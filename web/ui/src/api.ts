@@ -7,6 +7,7 @@ export interface Status {
   capacity_total: number
   capacity_free: number
   db_path: string
+  webdav: boolean
 }
 export interface Location {
   name: string

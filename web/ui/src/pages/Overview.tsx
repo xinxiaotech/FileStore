@@ -80,6 +80,31 @@ export function Overview({ go }: { go: (p: Page) => void }) {
           提示：有数据目前只有缓存副本。在持久存储位置上线并完成调和之前，这些数据没有持久保障。
         </p>
       )}
+      <h3>访问方式</h3>
+      <div className="access">
+        <div>
+          <b>网页界面</b> <code>{location.origin}/</code>
+        </div>
+        <div>
+          <b>WebDAV</b>{' '}
+          {d.webdav ? (
+            <>
+              <span className="badge good">已开启</span> <code>{location.origin}/dav/</code>
+              <div className="muted">
+                macOS 访达“连接服务器”、Windows 资源管理器“映射网络驱动器”、rclone 等都能连；认证与网页界面相同。
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="badge">未开启</span>
+              <div className="muted">需要时，重启服务并加上 <code>--webdav</code>。</div>
+            </>
+          )}
+        </div>
+        <div>
+          <b>挂载</b> <span className="muted">在“挂载”页把文件系统挂载成这台机器上的目录。</span>
+        </div>
+      </div>
       <h3>最近的任务结果</h3>
       {ev.data?.length ? (
         <ul>

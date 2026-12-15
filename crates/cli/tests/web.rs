@@ -400,7 +400,7 @@ fn commands_coexist_with_a_running_serve() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
+        .args(["serve", "--listen", "127.0.0.1:0", "--webdav"])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

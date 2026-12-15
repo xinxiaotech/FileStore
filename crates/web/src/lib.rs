@@ -46,6 +46,8 @@ pub struct Services {
     pub db_path: String,
     /// 管理挂载的能力；没有就没有挂载功能。
     pub mounts: Option<Arc<dyn MountControl>>,
+    /// 是否在 `/dav/` 下提供 WebDAV。
+    pub webdav: bool,
 }
 
 pub struct Server {
@@ -284,6 +286,9 @@ fn handle(svc: &Services, mut req: Request) -> Response {
         return r;
     }
     if req.path == "/dav" || req.path.starts_with("/dav/") {
+        if !svc.webdav {
+            return Response::error(404, "WebDAV 没有开启：启动时加 --webdav");
+        }
         return dav::handle(svc, req);
     }
     if req.method != "GET"
@@ -792,6 +797,7 @@ fn status(svc: &Services) -> Response {
             ("capacity_free", free.to_string()),
             ("root", ROOT.to_string()),
             ("db_path", json::string(&svc.db_path)),
+            ("webdav", svc.webdav.to_string()),
         ]),
     )
 }

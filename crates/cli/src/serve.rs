@@ -7,7 +7,7 @@ use crate::cli::Failure;
 use crate::daemon::start_daemon;
 use crate::open::*;
 
-pub(crate) fn serve(db: &Option<PathBuf>, listen: String) -> Result<(), Failure> {
+pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Result<(), Failure> {
     // 退出信号和“文件系统已创建”走同一个通道。
     enum Msg {
         Stop,
@@ -58,7 +58,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String) -> Result<(), Failure>
         }
         db = Some(chosen.lock().unwrap().clone());
     }
-    let daemon = start_daemon(open_all(&db, Need::Data)?, Some(&listen))?;
+    let daemon = start_daemon(open_all(&db, Need::Data)?, Some(&listen), webdav)?;
     let _ = rx.recv();
     daemon.fs.flush_all();
     daemon.stop();
@@ -75,10 +75,11 @@ pub(crate) fn mount(
     mountpoint: PathBuf,
     allow_other: bool,
     web: Option<String>,
+    webdav: bool,
     subtree: String,
     read_only: bool,
 ) -> Result<(), Failure> {
-    let daemon = start_daemon(open_all(db, Need::Data)?, web.as_deref())?;
+    let daemon = start_daemon(open_all(db, Need::Data)?, web.as_deref(), webdav)?;
     if let Err(e) = daemon
         .mounts
         .mount(&mountpoint, &subtree, read_only, allow_other)

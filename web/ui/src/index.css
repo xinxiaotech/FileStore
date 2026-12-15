@@ -81,3 +81,6 @@ main.setup { max-width:640px; margin:48px auto; padding:0 16px; }
 .form .actions { grid-column:1 / -1; }
 code { font-size:12.5px; background:var(--card); padding:1px 6px; border-radius:5px; }
 table + p { margin-top:12px; }
+.access { background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); padding:6px 16px; box-shadow:var(--shadow); }
+.access > div { padding:8px 0; border-bottom:1px solid var(--line); }
+.access > div:last-child { border-bottom:none; }

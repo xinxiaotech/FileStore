@@ -116,7 +116,7 @@ impl Daemon {
 }
 
 /// 启动后台维护，可选地启动网页界面。
-pub(crate) fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
+pub(crate) fn start_daemon(o: Opened, web: Option<&str>, webdav: bool) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
     let lock = DaemonLock::acquire(&o.db_path)?;
     eprintln!(
@@ -158,6 +158,7 @@ pub(crate) fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failu
                         web,
                         subtree,
                         read_only,
+                        ..
                     } => {
                         if web.is_some() {
                             return Err("服务已经在运行，网页界面请用它自己的地址".into());
@@ -237,10 +238,13 @@ pub(crate) fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failu
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
+                webdav,
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
-            eprintln!("WebDAV：http://{}/dav/", server.addr);
+            if webdav {
+                eprintln!("WebDAV：http://{}/dav/", server.addr);
+            }
             Some(server)
         }
         None => None,

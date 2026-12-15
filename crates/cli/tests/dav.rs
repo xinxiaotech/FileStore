@@ -26,11 +26,18 @@ fn cli(db: &Path, args: &[&str]) {
 }
 
 fn start(db: &Path, auth: Option<&str>) -> (Server, String) {
+    start_with(db, auth, true)
+}
+
+fn start_with(db: &Path, auth: Option<&str>, webdav: bool) -> (Server, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_filestore"));
     cmd.arg("--db")
         .arg(db)
         .args(["serve", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped());
+    if webdav {
+        cmd.arg("--webdav");
+    }
     if let Some(a) = auth {
         cmd.env("FILESTORE_AUTH", a);
     }
@@ -94,6 +101,21 @@ fn setup() -> (tempfile::TempDir, std::path::PathBuf) {
         ],
     );
     (dir, db)
+}
+
+#[test]
+fn webdav_is_off_unless_asked_for() {
+    let (_dir, db) = setup();
+    let (_s, a) = start_with(&db, None, false);
+    let (c, _, body) = req(&a, "OPTIONS", "/dav/", &[], b"");
+    assert_eq!(c, 404);
+    assert!(String::from_utf8_lossy(&body).contains("--webdav"));
+    let (_, _, status) = req(&a, "GET", "/api/status", &[], b"");
+    assert!(String::from_utf8_lossy(&status).contains("\"webdav\":false"));
+    drop(_s);
+    let (_s2, a2) = start(&db, None);
+    let (_, _, status) = req(&a2, "GET", "/api/status", &[], b"");
+    assert!(String::from_utf8_lossy(&status).contains("\"webdav\":true"));
 }
 
 #[test]

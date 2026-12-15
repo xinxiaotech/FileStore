@@ -47,14 +47,15 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         Command::Maintain(c) => maintain(db, c),
         Command::File(c) => file(db, c),
         Command::Blob(c) => blob_command(db, c),
-        Command::Serve { listen } => serve::serve(db, listen),
+        Command::Serve { listen, webdav } => serve::serve(db, listen, webdav),
         Command::Mount {
             mountpoint,
             allow_other,
             web,
+            webdav,
             subtree,
             read_only,
-        } => serve::mount(db, mountpoint, allow_other, web, subtree, read_only),
+        } => serve::mount(db, mountpoint, allow_other, web, webdav, subtree, read_only),
         // 上面已经处理：有常驻进程就转给它，没有就报错。
         Command::Umount { .. } | Command::Mounts => unreachable!(),
     }
