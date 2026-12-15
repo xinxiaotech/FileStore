@@ -25,5 +25,7 @@
   - [testing.md](testing.md) — 参照模型、随机测试、崩溃与故障注入、构建顺序、端到端场景
 - 实现状态
   - [status.md](status.md) — 设计里还没做完的部分：部分完成与未做
+- 界面
+  - 网页界面的预期样子在 `web/ui` 的展示页里（`npm run dev` 后打开 `/showcase.html`），不是文档
 - 测量
   - [benchmarks.md](benchmarks.md) — 一组粗略测量和发现的问题

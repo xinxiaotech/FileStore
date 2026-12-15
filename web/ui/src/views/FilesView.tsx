@@ -1,0 +1,157 @@
+import { size } from '../format'
+import type { FileDetail, FileEntry, Health, OfflineNotice } from '../model/files'
+import { Card, Chip, Kv, Note, PageHead, type Kind } from './parts'
+
+function health(h: Health): { kind: Kind; text: string } {
+  switch (h.state) {
+    case 'ok': return { kind: 'ok', text: `${h.have} / ${h.need} 份` }
+    case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}` }
+    case 'unreadable': return { kind: 'bad', text: '数据在离线盘 · 暂不可读' }
+    case 'cache-only': return { kind: 'warn', text: '仅在缓存 · 未落盘' }
+    case 'unmet-dir': return { kind: 'warn', text: '部分未达成' }
+    case 'offline-dir': return { kind: 'bad', text: '含离线数据' }
+  }
+}
+
+function KindIcon({ kind }: { kind: 'dir' | 'file' }) {
+  return (
+    <svg className="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-label={kind === 'dir' ? '目录' : '文件'} role="img">
+      <path d={kind === 'dir' ? 'M3 6a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z' : 'M6 3h8l5 5v13H6zM14 3v5h5'} />
+    </svg>
+  )
+}
+
+const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+
+export interface FilesViewProps {
+  /** 路径各段；最后一段是当前目录。 */
+  path: string[]
+  entries: FileEntry[]
+  selected?: string
+  detail?: FileDetail
+  offline?: OfflineNotice
+  onOpenDir: (pathIndex: number) => void
+  onSelect: (name: string) => void
+  onAction: (action: 'download' | 'rename' | 'move' | 'place' | 'delete' | 'mkdir' | 'upload', name?: string) => void
+}
+
+export function FilesView(p: FilesViewProps) {
+  return (
+    <div className="fs">
+      <PageHead title="文件" lead="浏览、上传、下载和整理。离线存储位置上的数据会灰显，名字、大小和属性照常可看。">
+        <button type="button" className="btn" onClick={() => p.onAction('mkdir')}>新建目录</button>
+        <button type="button" className="btn primary" onClick={() => p.onAction('upload')}>上传</button>
+      </PageHead>
+      <div className="row" style={{ gap: 12, marginBottom: 14 }}>
+        <nav className="crumbs" aria-label="路径" style={{ flex: 1, minWidth: 240 }}>
+          <a href="#root" onClick={(e) => { e.preventDefault(); p.onOpenDir(0) }}>根目录</a>
+          {p.path.map((seg, i) => (
+            <span key={i} className="row" style={{ gap: 6 }}>
+              <span className="muted">/</span>
+              {i === p.path.length - 1 ? <b>{seg}</b> : <a href={`#${seg}`} onClick={(e) => { e.preventDefault(); p.onOpenDir(i + 1) }}>{seg}</a>}
+            </span>
+          ))}
+        </nav>
+        <input className="search" type="text" placeholder="搜索名字" aria-label="搜索名字" />
+        <button type="button" className="btn">只看有问题的</button>
+      </div>
+      {p.offline && (
+        <Note kind="bad">
+          <b>{p.offline.dir}</b> 里有 {p.offline.files} 个文件的数据只在离线的 <b>{p.offline.location}</b> 上。接回并“上线”后即可读取；在此之前下载会失败并说明原因。
+        </Note>
+      )}
+      <div className="files">
+        <div className="list">
+          <Card>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>副本状态</th></tr></thead>
+                <tbody>
+                  {p.entries.length === 0 && (
+                    <tr><td colSpan={4} className="muted">这个目录是空的。点“上传”或把文件拖进来。</td></tr>
+                  )}
+                  {p.entries.map((e) => {
+                    const h = health(e.health)
+                    return (
+                      <tr key={e.name} className={(e.name === p.selected ? 'selected ' : '') + (e.health.state === 'unreadable' ? 'dim' : '')}>
+                        <td>
+                          <button type="button" className="btn small" style={{ border: 0, background: 'none', minHeight: 32, padding: 0, textAlign: 'left' }} onClick={() => p.onSelect(e.name)}>
+                            <KindIcon kind={e.kind} />
+                            {e.name}
+                          </button>
+                        </td>
+                        <td className="muted">{e.size == null ? '—' : size(e.size)}</td>
+                        <td className="muted">{date(e.mtime)}</td>
+                        <td><Chip kind={h.kind}>{h.text}</Chip></td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+        {p.detail && (
+          <aside className="side-detail">
+            <Card title="详情" right={<Chip kind="info">已选 1 项</Chip>}>
+              <FileDetailPanel d={p.detail} onAction={p.onAction} />
+            </Card>
+          </aside>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function FileDetailPanel({ d, onAction }: { d: FileDetail; onAction: FilesViewProps['onAction'] }) {
+  const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      <div>
+        <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-all' }}>{d.name}</div>
+        <span className="muted">{d.path} · {size(d.size)}</span>
+      </div>
+      <div>
+        <div className="label">放置状态</div>
+        <div className="stack" style={{ gap: 0 }}>
+          {d.placement.map((r) => (
+            <div key={r.requirement} style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
+              <div>{r.requirement}</div>
+              <div className="row" style={{ marginTop: 6, gap: 6 }}>
+                <span className="muted">需要 {r.need} · 已有 {r.have} · 在线</span>
+                <Chip kind={r.online >= r.need ? 'ok' : 'warn'}>{r.online + (r.onlineNote ? ` · ${r.onlineNote}` : '')}</Chip>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="label">副本所在位置</div>
+        <div className="stack" style={{ gap: 8 }}>
+          {d.replicas.map((r) => (
+            <div className="row" key={r.location}>
+              <Chip kind={r.role === 'cache' ? 'info' : roleKind[r.status]}>{r.location}</Chip>
+              <span className="muted">{r.note}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+      <Kv
+        label={84}
+        rows={[
+          ['策略来源', d.policySource],
+          ['手动指令', d.manualOverride ?? <span className="muted" key="m">无</span>],
+          ['所有者', `${d.owner} · ${d.mode}`],
+          ['校验', d.checksum],
+        ]}
+      />
+      <div className="row">
+        <button type="button" className="btn primary" onClick={() => onAction('download', d.name)}>下载</button>
+        <button type="button" className="btn" onClick={() => onAction('rename', d.name)}>改名</button>
+        <button type="button" className="btn" onClick={() => onAction('move', d.name)}>移动</button>
+        <button type="button" className="btn" onClick={() => onAction('place', d.name)}>指定存放位置</button>
+        <button type="button" className="btn danger" onClick={() => onAction('delete', d.name)}>删除</button>
+      </div>
+    </div>
+  )
+}

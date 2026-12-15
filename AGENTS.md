@@ -8,11 +8,13 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
 - `web/ui/src`：网页前端源码（React + TypeScript）。`App.tsx` 只切换页面，`pages/` 一个页面一个文件，`components/` 放对话框、目录选择器等共用部件，`common.ts` 是共用类型和加载用的钩子，`api.ts` 是接口调用。构建产物提交在 `crates/web/assets/index.html`。
+- `web/ui/src/views`、`model`、`fixtures`、`showcase`：网页界面的预期样子，也是重做后的新界面，各页面（概览、文件、存储位置及其对话框、放置策略、任务与维护、挂载、设置、首次创建）的视图都已做好。视图只收数据和回调，不取数据、不读时钟；`model` 是界面用的数据形状，`fixtures` 是示意数据，`showcase` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。新界面还没有接到后端，`App.tsx` 和 `pages/` 仍是旧界面，等新界面覆盖后整体替换。
 
 ## 文档
 
 - 设计文档只写意图，不写完成情况。哪些没做、哪些与设计不一致，记在 `docs/design/status.md`，只列部分完成和未做的。改动功能的提交要同步改它。
 - 代码和文档不一致时，同步文档。
+- 网页界面的预期样子是 `web/ui/src/views` 加展示页（见上）。改了界面的预期行为要同步改它和 `fixtures`；它和实现不一致的地方记在 `status.md`。
 - 每份设计文档独立、简洁：不引用其他项目、其他文档或仓库之外的路径；术语在文档内自己定义；不写讨论过程；不写实现用的语言。README 和 `status.md` 是索引，不受“互不引用”约束。
 - 用户看得见的文字暂一律用中文，“存储位置”不要简写成“位置”。
 
@@ -37,7 +39,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 ## 验证网页界面
 
-改了界面不要只看构建通过，要在真实浏览器里点一遍（打开对话框、进入目录、提交表单）。本机没有浏览器时，可以在一个干净的 Linux 环境里克隆仓库、编译，用无头 Chromium 的调试接口（CDP）打开页面、点击并截图。以后计划加 Storybook 或一个展示页面，集中看各页面在各种状态下的样子（见 `status.md`）。向这类环境上传大文件可能很慢，克隆仓库再只传补丁更快。
+改了界面不要只看构建通过，要在真实浏览器里点一遍（打开对话框、进入目录、提交表单）。本机没有浏览器时，可以在一个干净的 Linux 环境里克隆仓库、编译，用无头 Chromium 的调试接口（CDP）打开页面、点击并截图。各页面在各种状态下的样子集中在展示页（`/showcase.html`）。`sh web/check.sh [输出目录]` 在容器里起开发服务器，用无头 Chromium 给展示页的每个故事截图，并检查脚本错误和窄屏横向溢出；第一次会构建本地镜像 `filestore-ui-check`（`web/check/Dockerfile`），之后复用，整个检查约半分钟。它只检查展示页能渲染、没有报错，看版面要自己看截图，点击之类的交互要另外试。向这类环境上传大文件可能很慢，克隆仓库再只传补丁更快。
 
 网页接口的约定：写操作（非 GET）要带请求头 `X-Requested-With: filestore`；参数放在查询串里，不是 JSON 请求体；没有设置 `FILESTORE_AUTH` 时只接受本机的 `Host` 和 `Origin`。完整的接口见 `crates/web/src/lib.rs` 和 `mounts_api.rs`，没有单独的文档。
 

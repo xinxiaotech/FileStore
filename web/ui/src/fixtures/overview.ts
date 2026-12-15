@@ -1,0 +1,80 @@
+import type { OverviewData } from '../model/overview'
+import { NOW, mixed } from './locations'
+
+const GiB = 1024 ** 3
+const TiB = 1024 ** 4
+
+export const overviewBusy: OverviewData = {
+  quickStart: [
+    { text: '创建了文件系统', done: true },
+    { text: '添加了存储位置', done: true },
+    { text: '上传了第一个文件', done: true },
+    { text: '再加一块盘，让文件有两份副本', done: false },
+  ],
+  locationsOnline: 3,
+  locationsTotal: 5,
+  locationsNote: '1 离线 · 1 需要处理',
+  freeBytes: 6.4 * TiB,
+  totalBytes: 12.2 * TiB,
+  cacheOnlyBytes: 1.2 * GiB,
+  unmetObjects: 37,
+  unmetNote: '要求 2 份，现有 1 份',
+  attention: [
+    {
+      level: 'bad',
+      title: '外置盘 WD-8T 离线 3 天',
+      detail: '其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。接回后点“上线”。',
+      action: { label: '查看', page: 'locations' },
+    },
+    { level: 'warn', title: '网盘登录已过期', detail: '需要重新授权后才能继续同步；已有副本记为暂不可用。', action: { label: '重新登录', page: 'locations' } },
+    {
+      level: 'info',
+      title: '内置 SSD 触到保留空间',
+      detail: '剩余 48 GiB，低于保留的 50 GiB，暂时不再放入新数据；读和删除不受影响。',
+      action: { label: '调整', page: 'locations' },
+    },
+  ],
+  locations: mixed.slice(0, 5),
+  tasks: [
+    { label: '调和', value: '复制中 · 剩 142 个对象 1.8 GiB' },
+    { label: '整理', value: '空闲' },
+    { label: '回收', value: '下次 02:00，待删 3,081 项' },
+    { label: '上次检查', value: '6 天前 · 全部通过' },
+  ],
+  metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, lastBackup: NOW - 6 * 24 * 3600_000, integrity: '通过' },
+  access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mounts: 2, mountHost: 'nas-home', boost: false },
+}
+
+/** 一切正常，快速开始已收起。 */
+export const overviewCalm: OverviewData = {
+  ...overviewBusy,
+  quickStart: null,
+  locationsOnline: 3,
+  locationsTotal: 3,
+  locationsNote: '全部在线',
+  cacheOnlyBytes: 0,
+  unmetObjects: 0,
+  unmetNote: '全部达成',
+  attention: [],
+  locations: mixed.slice(0, 2),
+  metadata: { ...overviewBusy.metadata, lastBackup: NOW - 3600_000 },
+}
+
+/** 刚创建：只有一个存储位置，提示只有一份副本。 */
+export const overviewFresh: OverviewData = {
+  ...overviewBusy,
+  quickStart: [
+    { text: '创建了文件系统', done: true },
+    { text: '添加了存储位置', done: true },
+    { text: '上传第一个文件', done: false },
+    { text: '再加一块盘，让文件有两份副本', done: false },
+  ],
+  locationsOnline: 1,
+  locationsTotal: 1,
+  locationsNote: '全部在线',
+  attention: [{ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本。再添加一块盘，文件才能有两份副本。', action: { label: '添加', page: 'locations' } }],
+  locations: mixed.slice(1, 2),
+  tasks: [],
+  metadata: { ...overviewBusy.metadata, lastBackup: null },
+  access: { ...overviewBusy.access, webdav: null, mounts: 0 },
+}

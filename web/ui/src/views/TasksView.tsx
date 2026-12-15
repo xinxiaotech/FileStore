@@ -1,0 +1,114 @@
+import { useId } from 'react'
+import { size, span } from '../format'
+import type { BoostLevel, TasksData } from '../model/tasks'
+import { Bar, Card, Chip, Kv, Note, PageHead, Pending } from './parts'
+
+export interface TasksViewProps {
+  data: TasksData
+  now: number
+  onTask: (id: string, action: 'pause' | 'limit') => void
+  onPauseAll: () => void
+  onMaintain: (what: 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'check-repair' | 'orphans') => void
+  onBoost: (level: BoostLevel) => void
+}
+
+const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
+  { id: 'none', name: '不放松', desc: '只把并发的写入合并成一次落盘，不改变任何保证' },
+  { id: 'delay', name: '延迟落盘', desc: 'fsync、关闭先返回，后台成批落盘。崩溃后回到较早的一致状态，只丢最近一段写入' },
+  { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
+]
+
+export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoost }: TasksViewProps) {
+  const c = d.check
+  const boostName = useId()
+  return (
+    <div className="fs">
+      <PageHead title="任务与维护" lead="后台任务可见、可暂停、可限速；耗时操作都能中断、重启，重复执行不会出错。">
+        <button type="button" className="btn" onClick={() => onMaintain('replan')}>重新规划</button>
+        <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
+      </PageHead>
+      <div className="stack">
+        <Card title="后台任务" right={<button type="button" className="btn" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button>}>
+          {d.running.map((t) => (
+            <div className="progress-row" key={t.id}>
+              <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
+              <div><Bar percent={t.percent} /><div className="muted" style={{ marginTop: 6 }}>{t.paused ? '已暂停' : t.state}</div></div>
+              <div className="row" style={{ gap: 6 }}>
+                <button type="button" className="btn small" onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>
+                <button type="button" className="btn small" onClick={() => onTask(t.id, 'limit')}>限速</button>
+              </div>
+            </div>
+          ))}
+          <div className="row" style={{ paddingTop: 12 }}>
+            {d.idle.map((i) => <Chip key={i} kind="mute">{i}</Chip>)}
+            {d.queued > 0 && <span className="muted">队列还有 {d.queued} 项排队</span>}
+            {d.running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
+          </div>
+        </Card>
+        <div className="grid2">
+          <Card title="回收" right={<Pending>预览模式</Pending>}>
+            <div className="stack" style={{ gap: 12 }}>
+              <span className="muted">宽限期 {d.reclaim.graceHours} 小时，让可能还持有旧元数据的读者读完。默认只预览，不删除。</span>
+              <table style={{ minWidth: 0 }}>
+                <thead><tr><th>类别</th><th>项数</th><th>可释放</th></tr></thead>
+                <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.items.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
+              </table>
+              {d.reclaim.blocked && <Note kind="warn"><b>{d.reclaim.blocked.location} 离线</b>：其上的 {d.reclaim.blocked.items} 项待删除要等它上线后才能处理。</Note>}
+              <div className="row">
+                <button type="button" className="btn primary" onClick={() => onMaintain('reclaim')}>执行已到期的回收</button>
+                <button type="button" className="btn" onClick={() => onMaintain('shorten-grace')}>缩短宽限期</button>
+              </div>
+            </div>
+          </Card>
+          <Card title="完整性检查" right={<Chip kind="mute">{c.at ? `上次 ${span(now - c.at)}前` : '从未检查'}</Chip>}>
+            <div className="stack" style={{ gap: 12 }}>
+              <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
+              <div className="grid4">
+                {([['好', c.good], ['损坏', c.corrupt], ['丢失', c.lost], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
+                  <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
+                ))}
+              </div>
+              {c.lost > 0 && <Note kind="bad"><b>{c.lost} 个对象丢失</b>：所有副本都坏了或没了，数据已无法找回，只能从备份找回。先检查元数据库是否完好，再下结论。</Note>}
+              {c.corrupt > 0 && <Note kind="info">{c.corrupt} 个副本损坏，但各有一份通过的好副本，可修复：坏副本的记录移除、文件交待删除表，再由调和器补回。</Note>}
+              {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
+              <div className="row">
+                <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
+                <button type="button" className="btn" onClick={() => onMaintain('check-repair')} disabled={c.repairable === 0 && c.corrupt === 0}>检查并修复</button>
+              </div>
+            </div>
+          </Card>
+        </div>
+        <div className="grid2">
+          <Card title="加速模式" right={<Pending>范围与时限待定</Pending>}>
+            <div className="stack" style={{ gap: 12 }}>
+              <Note kind="warn">临时放松持久性，换取小文件批量写入的速度（解压、编译、批量导入）。默认关闭，随时可关；关闭时先把未落盘的数据落盘并报告结果。</Note>
+              <div role="radiogroup" aria-label="加速模式">
+                {LEVELS.map((l) => (
+                  <label className="radio" key={l.id}>
+                    <input type="radio" name={boostName} checked={d.boost.level === l.id} onChange={() => onBoost(l.id)} />
+                    <span><b>{l.name}</b><br /><span className="muted">{l.desc}</span></span>
+                  </label>
+                ))}
+              </div>
+              <Kv label={100} rows={[['范围', d.boost.scope], ['时限', d.boost.timeLimit], ['未落盘上限', d.boost.cap]]} />
+              <div className="row">
+                <Chip kind={d.boost.dirtyBytes ? 'warn' : 'mute'}>{`当前未落盘 ${size(d.boost.dirtyBytes)}`}</Chip>
+                <Chip kind="mute">{`最长窗口 ${d.boost.window}`}</Chip>
+              </div>
+            </div>
+          </Card>
+          <Card title="孤儿与一致性核对" right={<Pending>尚未设计</Pending>}>
+            <div className="stack" style={{ gap: 12 }}>
+              <span className="muted">发现元数据之外的问题：存储位置上有对象而元数据没有记录；记录指向不存在的数据；没有任何记录引用的 blob。</span>
+              <table style={{ minWidth: 0 }}>
+                <thead><tr><th>类型</th><th>发现</th><th>处理</th></tr></thead>
+                <tbody>{d.orphans.map((o) => <tr key={o.kind}><td>{o.kind}</td><td>{o.found ?? '—'}</td><td>{o.handling}</td></tr>)}</tbody>
+              </table>
+              <div><button type="button" className="btn" onClick={() => onMaintain('orphans')}>核对</button></div>
+            </div>
+          </Card>
+        </div>
+      </div>
+    </div>
+  )
+}
