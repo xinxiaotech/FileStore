@@ -442,7 +442,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     assert!(
         !list
             .lines()
-            .any(|l| l.contains("  d1 ") || l.starts_with("d1")),
+            .any(|l| l.split_whitespace().nth(1) == Some("d1")),
         "{list}"
     );
     assert!(list.contains("d2"));
