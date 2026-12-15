@@ -51,7 +51,7 @@ web UI 在 CLI 之后做；位置管理和驱动管理的表单界面由驱动�
 - 挂载：`mount <目录>` 前台运行并独占元数据库，把命名层挂成 FUSE 文件系统；Ctrl-C、终止信号或 `fusermount3 -u` 卸载，卸载时刷出所有未提交的数据。内核按 `default_permissions` 检查权限，命名层再检查一遍；属性和目录项缓存 1 秒。支持普通文件、目录、符号链接、硬链接、扩展属性、改名（含不覆盖和互换标志）、`fsync`、`statfs`；不支持设备、管道、套接字、文件锁、`fallocate`。
 - 命名层：`file` 下按路径的 `ls`、`mkdir`、`put`、`cat`、`rm`、`rmdir`、`mv`、`ln`、`stat`、`chmod`、`truncate`、`xattr`，例如 `filestore file put /a.txt`。
 - 管理：`fs`（创建、信息、备份、恢复、查看和设置策略）、`location`（添加、列出、状态、占用、改名、设置、移除）、`maintain`、`mount`、`serve`。
-- 还没有：机器可读输出、放置状态查看、位置的其余生命周期命令、手动整理、备份和恢复。
+- 还没有：机器可读输出、放置状态查看、位置的上线等其余生命周期命令、手动整理。（元数据库的备份、恢复和校验已有：`metadata backup|restore|verify`。）
 
 ## 待设计事项
 
