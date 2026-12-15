@@ -1,6 +1,6 @@
 # 设计文档
 
-状态：各文档开头标明自己的状态；已实现的部分见各文档的“第一版范围”一节，没有该节的为整体设计。
+状态：各文档是设计，只写意图；哪些已经做了、哪些没做见实现状态。
 
 - 总览
   - [layering.md](layering.md) — 三层划分与层间接口
@@ -22,5 +22,7 @@
   - 驱动管理：目前只在 [layering.md](layering.md) 的“驱动管理”一节中描述
 - 测试与验证
   - [testing.md](testing.md) — 参照模型、随机测试、崩溃与故障注入、构建顺序、端到端场景
+- 实现状态
+  - [status.md](status.md) — 设计里还没做完的部分：部分完成与未做
 - 测量
-  - [benchmarks.md](benchmarks.md) — 第一版的粗略测量和发现的问题
+  - [benchmarks.md](benchmarks.md) — 一组粗略测量和发现的问题
