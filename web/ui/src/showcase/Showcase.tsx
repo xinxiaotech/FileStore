@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from 'react'
+import { daemon, filesystem, nav } from '../fixtures/shell'
 import { NOW, healthy, mixed, none, oldDisk, readOnly, wd8t } from '../fixtures/locations'
 import { ACTION_LABEL, type LocationAction, type LocationInfo } from '../model/location'
+import { AppShell } from '../views/AppShell'
 import { ForceRemoveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { LocationsView } from '../views/LocationsView'
 
@@ -24,7 +26,7 @@ function LocationsStory({ locations, first }: { locations: LocationInfo[]; first
   const [sel, setSel] = useState(first)
   const [last, setLast] = useState('')
   return (
-    <>
+    <AppShell fs={filesystem} nav={nav({ locations: 3, tasks: 1 })} active="locations" daemon={daemon} onNavigate={(id) => setLast(`切换到：${id}`)}>
       <LocationsView
         locations={locations}
         selectedId={sel}
@@ -33,8 +35,8 @@ function LocationsStory({ locations, first }: { locations: LocationInfo[]; first
         onAction={(a: LocationAction, l) => setLast(`${ACTION_LABEL[a]}：${l.name}`)}
         onAdd={() => setLast('添加存储位置')}
       />
-      <p className="fs muted" style={{ marginTop: 12 }}>触发：{last || '（点一个按钮试试）'}</p>
-    </>
+      <p className="muted" style={{ marginTop: 12 }}>触发：{last || '（点一个按钮试试）'}</p>
+    </AppShell>
   )
 }
 

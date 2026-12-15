@@ -70,3 +70,29 @@
 .fs .dialog { background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 8px 28px rgba(29, 34, 39, .12); max-width: 480px; }
 .fs .dialog-body { padding: 18px 20px 16px; display: flex; flex-direction: column; gap: 12px; }
 .fs .dialog-foot { padding: 14px 20px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+
+/* 页面外框 */
+.fs.shell { display: flex; flex-wrap: wrap; min-height: 640px; background: var(--bg); }
+.fs .side { flex: 0 0 220px; width: 220px; background: #1d2227; color: #e9eae6; padding: 22px 14px; display: flex; flex-direction: column; gap: 20px; }
+.fs .side-top { padding: 0 8px; }
+.fs .brand { font-size: 18px; font-weight: 700; }
+.fs .fsbox { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #2a3138; }
+.fs .fsbox .small { font-size: 11px; color: #aeb4ba; margin-top: 2px; word-break: break-all; }
+.fs .fsbox .fsname { font-size: 14px; font-weight: 600; margin-top: 2px; }
+.fs .navlist { display: flex; flex-direction: column; gap: 2px; }
+.fs .navlist a { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border-radius: 8px; color: #c9cdd1; text-decoration: none; }
+.fs .navlist a:hover { background: #2a3138; }
+.fs .navlist a:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+.fs .navlist a.on { background: #34404a; color: #fff; font-weight: 600; }
+.fs .navlist .grow { flex: 1; }
+.fs .badge { min-width: 20px; padding: 0 6px; border-radius: 999px; background: #f2b766; color: #2b1a00; font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; }
+.fs .daemon { margin-top: auto; padding: 12px; border-radius: 8px; background: #2a3138; font-size: 12px; line-height: 1.7; color: #c9cdd1; }
+.fs .daemon-title { display: flex; align-items: center; gap: 8px; color: #fff; font-weight: 600; margin-bottom: 6px; }
+.fs .daemon-title i { width: 8px; height: 8px; border-radius: 50%; background: #5fc59b; }
+.fs .content { flex: 999 1 560px; min-width: 0; padding: 28px 36px 48px; }
+@media (max-width: 760px) {
+  .fs .side { flex-basis: 100%; width: 100%; gap: 12px; }
+  .fs .navlist { flex-direction: row; flex-wrap: wrap; }
+  .fs .daemon { margin-top: 0; }
+  .fs .content { padding: 20px 16px 32px; }
+}
