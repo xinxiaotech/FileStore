@@ -182,7 +182,7 @@ fn iso_date(ms: u64) -> String {
 // ---- 认证和入口 ----
 
 pub fn handle(svc: &Services, mut req: Request) -> Response {
-    let ctx = Ctx::root();
+    let ctx = svc.fs.admin_ctx();
     let path = fs_path(&req.path);
     let fs = &svc.fs;
     let result = match req.method.as_str() {

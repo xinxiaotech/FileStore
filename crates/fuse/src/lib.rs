@@ -85,6 +85,7 @@ fn ctx(req: &Request) -> Ctx {
         uid: req.uid().unwrap_or(0),
         gid: req.gid().unwrap_or(0),
         groups: vec![],
+        owner: None,
     }
 }
 

@@ -964,3 +964,42 @@ fn special_files_keep_type_and_device_number_and_follow_link_and_unlink_rules() 
         Err(FsError::Invalid)
     );
 }
+
+#[test]
+fn an_administrator_creates_entries_owned_by_the_given_owner() {
+    let w = World::new();
+    let admin = Ctx::administrator(1234, 5678);
+    let d = w.fs.mkdir(&admin, ROOT, "d", 0o755, 0).unwrap();
+    let f = w.fs.create(&admin, ROOT, "f", 0o644, 0).unwrap();
+    let s = w.fs.symlink(&admin, ROOT, "s", "f").unwrap();
+    for a in [&d, &f, &s] {
+        assert_eq!((a.uid, a.gid), (1234, 5678));
+    }
+    // 权限仍是超级用户的：别人的目录里照样能建。
+    let other = w.fs.mkdir(&Ctx::root(), ROOT, "o", 0o700, 0).unwrap();
+    let inner = w.fs.create(&admin, other.ino, "x", 0o644, 0).unwrap();
+    assert_eq!((inner.uid, inner.gid), (1234, 5678));
+    // 没有指定属主的身份，新建项归调用者自己（目录要对它开放）。
+    let open = w.fs.mkdir(&Ctx::root(), ROOT, "open", 0o777, 0).unwrap();
+    let mine =
+        w.fs.create(&Ctx::user(7, 8), open.ino, "m", 0o644, 0)
+            .unwrap();
+    assert_eq!((mine.uid, mine.gid), (7, 8));
+}
+
+#[test]
+fn the_admin_context_follows_the_owner_of_the_root_directory() {
+    let w = World::new();
+    w.meta
+        .with(|c| {
+            c.execute("UPDATE inodes SET uid=1000, gid=100 WHERE ino=1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let a = w.fs.mkdir(&w.fs.admin_ctx(), ROOT, "d", 0o755, 0).unwrap();
+    assert_eq!((a.uid, a.gid), (1000, 100));
+    assert_eq!(
+        crate::naming::root_owner(&w.meta).unwrap(),
+        Some((1000, 100))
+    );
+}

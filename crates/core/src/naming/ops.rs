@@ -126,7 +126,8 @@ impl Fs {
                 None
             };
             let setgid = dir.mode & 0o2000 != 0;
-            let gid = if setgid { dir.gid } else { ctx.gid };
+            let (owner_uid, owner_gid) = ctx.owner.unwrap_or((ctx.uid, ctx.gid));
+            let gid = if setgid { dir.gid } else { owner_gid };
             let mut mode = if kind == Kind::Symlink { 0o777 } else { mode & !umask & 0o7777 };
             if kind == Kind::Dir && setgid {
                 mode |= 0o2000;
@@ -138,7 +139,7 @@ impl Fs {
                 params![
                     kind.code(),
                     mode as i64,
-                    ctx.uid as i64,
+                    owner_uid as i64,
                     gid as i64,
                     now.0 as i64,
                     nlink,

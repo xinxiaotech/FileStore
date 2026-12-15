@@ -62,7 +62,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
 
 pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
     match cmd {
-        FsCommand::Create { tile_size } => {
+        FsCommand::Create { tile_size, owner } => {
             if tile_size == 0 {
                 return Err("tile 大小必须大于零".into());
             }
@@ -70,6 +70,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 db.as_ref()
                     .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?,
                 tile_size,
+                owner,
             )?;
             println!("已创建，tile 大小 {tile_size} 字节");
         }
@@ -81,7 +82,13 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 "tile 大小：{}",
                 tile.map_or("未初始化".to_string(), |t| t.to_string())
             );
+            if let Some((u, g)) =
+                filestore_core::naming::root_owner(&meta).map_err(|e| e.to_string())?
+            {
+                println!("所有者：{u}:{g}（根目录的属主；网页、WebDAV、命令行新建的文件归它）");
+            }
             println!("存储位置：{} 个", locs.len());
+
             let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
             for r in &p.durable {
                 println!(

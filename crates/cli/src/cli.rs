@@ -74,6 +74,10 @@ pub enum FsCommand {
         /// tile 大小（字节），创建后不可改
         #[arg(long, default_value_t = DEFAULT_TILE_SIZE)]
         tile_size: u64,
+        /// 文件系统的所有者，写成 UID 或 UID:GID（只写 UID 时 GID 同它）。
+        /// 根目录和网页、WebDAV、命令行新建的文件都归它；不指定时是运行本命令的用户
+        #[arg(long, value_parser = parse_owner)]
+        owner: Option<(u32, u32)>,
     },
     /// 查看文件系统信息
     Info,
@@ -200,3 +204,14 @@ pub enum MaintainCommand {
 }
 
 pub type Failure = String;
+
+fn parse_owner(s: &str) -> Result<(u32, u32), String> {
+    let num = |t: &str| t.parse::<u32>().map_err(|_| format!("“{t}”不是数字"));
+    match s.split_once(':') {
+        Some((u, g)) => Ok((num(u)?, num(g)?)),
+        None => {
+            let u = num(s)?;
+            Ok((u, u))
+        }
+    }
+}

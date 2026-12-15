@@ -100,11 +100,12 @@ impl Adapter {
         // 所有者和组是管理员，系统、管理员和所有人都完全访问。
         let sddl = U16CString::from_str("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")
             .map_err(|e| e.to_string())?;
+        let ctx = fs.admin_ctx();
         Ok(Self {
             fs,
             root,
             read_only,
-            ctx: Ctx::root(),
+            ctx,
             sd: SecurityDescriptor::from_wstr(&sddl)?,
         })
     }

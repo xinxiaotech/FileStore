@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Ctx, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrFlag};
+use filestore_core::naming::{Attr, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrFlag};
 
 #[derive(Subcommand)]
 pub enum FileCommand {
@@ -130,7 +130,7 @@ macro_rules! outln {
 pub(crate) use outln;
 
 pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
-    let ctx = Ctx::root();
+    let ctx = fs.admin_ctx();
     match cmd {
         FileCommand::Ls { path } => {
             let ino = resolve(fs, &ctx, &path)?;

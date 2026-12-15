@@ -544,3 +544,40 @@ fn default_database_location_is_used_without_db() {
     // 已经存在就不再创建。
     assert!(!run(&["fs", "create"]).status.success());
 }
+
+#[test]
+fn new_entries_belong_to_the_file_system_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let created = ok(&db, &["fs", "create", "--owner", "1234:5678"], None);
+    assert!(created.contains("已创建"), "{created}");
+    assert!(ok(&db, &["fs", "info"], None).contains("所有者：1234:5678"));
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let cfg = format!("path={}", disk.display());
+    ok(
+        &db,
+        &["location", "add", "d1", "--driver", "local-dir", "-c", &cfg],
+        None,
+    );
+    ok(&db, &["file", "mkdir", "/d"], None);
+    ok(&db, &["file", "put", "/d/f"], Some(b"x"));
+    for p in ["/", "/d", "/d/f"] {
+        let st = ok(&db, &["file", "stat", p], None);
+        assert!(st.contains(" 1234 ") && st.contains(" 5678 "), "{p}: {st}");
+    }
+}
+
+#[test]
+fn an_owner_given_as_only_a_uid_uses_it_for_the_group_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    ok(&db, &["fs", "create", "--owner", "42"], None);
+    assert!(ok(&db, &["fs", "info"], None).contains("所有者：42:42"));
+    let bad = run(
+        &dir.path().join("other.db"),
+        &["fs", "create", "--owner", "abc"],
+        None,
+    );
+    assert!(!bad.status.success());
+}

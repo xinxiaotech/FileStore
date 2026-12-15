@@ -12,8 +12,12 @@ use filestore_core::meta::Meta;
 use filestore_core::policy_store::StoredPolicy;
 use filestore_core::storage::builtin_drivers;
 
-/// 新建元数据库并定下 tile 大小，根目录属于当前用户（元数据库文件的属主）。
-pub(crate) fn create_fs(db: &std::path::Path, tile_size: u64) -> Result<(), Failure> {
+/// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
+pub(crate) fn create_fs(
+    db: &std::path::Path,
+    tile_size: u64,
+    owner: Option<(u32, u32)>,
+) -> Result<(), Failure> {
     if db.exists() {
         return Err(format!("{} 已经存在", db.display()));
     }
@@ -22,16 +26,17 @@ pub(crate) fn create_fs(db: &std::path::Path, tile_size: u64) -> Result<(), Fail
     }
     let meta = Meta::open(db).map_err(|e| e.to_string())?;
     meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
-    let owner = std::fs::metadata(db).map_err(|e| e.to_string())?;
+    let file = std::fs::metadata(db).map_err(|e| e.to_string())?;
+    let owner_override = owner;
     #[cfg(unix)]
-    let (uid, gid) = {
+    let (uid, gid) = owner_override.unwrap_or_else(|| {
         use std::os::unix::fs::MetadataExt;
-        (owner.uid(), owner.gid())
-    };
+        (file.uid(), file.gid())
+    });
     #[cfg(not(unix))]
     let (uid, gid) = {
-        let _ = &owner;
-        (0, 0)
+        let _ = &file;
+        owner_override.unwrap_or((0, 0))
     };
     filestore_core::naming::init_root(&meta, uid, gid, SystemClock.now()).map_err(|e| e.to_string())
 }

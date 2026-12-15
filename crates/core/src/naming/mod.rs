@@ -68,6 +68,10 @@ pub struct Ctx {
     pub uid: u32,
     pub gid: u32,
     pub groups: Vec<u32>,
+    /// 新建项的属主（uid、gid）；没有时就是调用方自己。
+    /// 用来把“检查权限用的身份”和“新建项归谁”分开：管理类入口以超级用户身份操作，
+    /// 但新建的文件和目录归文件系统的所有者。
+    pub owner: Option<(u32, u32)>,
 }
 
 impl Ctx {
@@ -76,6 +80,15 @@ impl Ctx {
             uid: 0,
             gid: 0,
             groups: vec![],
+            owner: None,
+        }
+    }
+
+    /// 超级用户的权限，新建项归 `uid`:`gid`。
+    pub fn administrator(uid: u32, gid: u32) -> Self {
+        Ctx {
+            owner: Some((uid, gid)),
+            ..Ctx::root()
         }
     }
 
@@ -84,6 +97,7 @@ impl Ctx {
             uid,
             gid,
             groups: vec![],
+            owner: None,
         }
     }
 
@@ -286,6 +300,19 @@ pub fn init_root(meta: &Meta, uid: u32, gid: u32, now: Timestamp) -> Result<(), 
     Ok(())
 }
 
+/// 根目录的属主，也就是文件系统的所有者；根目录还不存在时是 `None`。
+pub fn root_owner(meta: &Meta) -> Result<Option<(u32, u32)>, FsError> {
+    Ok(meta.with(|c| {
+        use rusqlite::OptionalExtension;
+        Ok(
+            c.query_row("SELECT uid, gid FROM inodes WHERE ino=1", [], |r| {
+                Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32))
+            })
+            .optional()?,
+        )
+    })?)
+}
+
 pub struct Fs {
     pub(crate) meta: Arc<Meta>,
     pub(crate) data: Arc<DataLayer>,
@@ -393,6 +420,15 @@ impl Fs {
     /// 刷出所有未提交的数据，返回失败的个数。
     pub fn flush_all(&self) -> usize {
         self.data.flush_all()
+    }
+
+    /// 管理类入口（网页、WebDAV、命令行、Windows 挂载）用的身份：有超级用户的权限，
+    /// 新建的文件和目录归根目录的属主（也就是文件系统的所有者）。
+    pub fn admin_ctx(&self) -> Ctx {
+        match self.getattr(ROOT) {
+            Ok(a) => Ctx::administrator(a.uid, a.gid),
+            Err(_) => Ctx::root(),
+        }
     }
 
     pub fn getattr(&self, ino: Ino) -> Result<Attr, FsError> {

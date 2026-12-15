@@ -343,7 +343,7 @@ fn need_post(req: &Request) -> Result<(), (u16, String)> {
 }
 
 fn route(svc: &Services, req: &mut Request) -> R {
-    let ctx = Ctx::root();
+    let ctx = svc.fs.admin_ctx();
     match req.path.as_str() {
         "/api/status" => Ok(status(svc)),
         "/api/locations" => Ok(Response::json(200, locations_json(svc))),

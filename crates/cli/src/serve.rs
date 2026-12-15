@@ -40,7 +40,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String) -> Result<(), Failure>
                     }
                     None => default.clone(),
                 };
-                create_fs(&target, tile)?;
+                create_fs(&target, tile, None)?;
                 *result.lock().unwrap() = target;
                 let _ = created.send(Msg::Created);
                 Ok(())
