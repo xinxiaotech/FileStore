@@ -1,0 +1,120 @@
+/**
+ * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
+ * 示意数据（fixtures）和将来的接口都按它来。
+ */
+
+/** 用户想要的目标状态。 */
+export type Intent = 'pending' | 'enabled' | 'read-only' | 'offline' | 'draining'
+
+/** 系统观察到的实际状态。 */
+export type Observation = 'online' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
+
+export interface LocationInfo {
+  id: string
+  name: string
+  driver: string
+  tags: Record<string, string>
+  intent: Intent
+  observation: Observation
+  /** 排空、下线这类需要时间的意图的进度；percent 为 null 表示不知道总量。 */
+  progress?: { label: string; percent: number | null }
+  /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
+  since?: number
+  total: number | null
+  free: number | null
+  /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。 */
+  reserve: number | null
+  objects: number
+  bytes: number
+  /** 只有这里有副本的数据：位置不可用时读不到。 */
+  uniqueBytes: number
+  uniqueFiles: number
+  /** 匹配到这个存储位置的放置要求。 */
+  matched: string[]
+  history: { at: number; text: string }[]
+  lastError: string | null
+}
+
+/** 对存储位置能做的操作。 */
+export type LocationAction =
+  | 'enable'
+  | 'online'
+  | 'read-only'
+  | 'read-write'
+  | 'take-offline'
+  | 'drain'
+  | 'cancel-drain'
+  | 'remove'
+
+export const INTENT_LABEL: Record<Intent, string> = {
+  pending: '待启用',
+  enabled: '启用',
+  'read-only': '只读',
+  offline: '下线',
+  draining: '排空',
+}
+
+export const OBSERVATION_LABEL: Record<Observation, string> = {
+  online: '在线',
+  offline: '离线',
+  'needs-action': '需要处理',
+  'read-only': '设备只读',
+  degraded: '降级',
+}
+
+export const ACTION_LABEL: Record<LocationAction, string> = {
+  enable: '启用',
+  online: '上线',
+  'read-only': '设为只读',
+  'read-write': '恢复读写',
+  'take-offline': '下线',
+  drain: '排空',
+  'cancel-drain': '取消排空',
+  remove: '移除',
+}
+
+export function reserveHit(l: LocationInfo): boolean {
+  return l.reserve != null && l.free != null && l.free < l.reserve
+}
+
+/** 能否往这里写：意图是启用且观察为在线；用一句话说明现在为什么不能写。能写时返回 null。 */
+export function writeBlock(l: LocationInfo): string | null {
+  switch (l.intent) {
+    case 'pending':
+      return '还没有启用，不接收数据。'
+    case 'read-only':
+      return '已设为只读，不再放入新数据；已有数据照常可读。'
+    case 'draining':
+      return '正在排空，不再放入新数据。'
+    case 'offline':
+      return '已下线，系统暂停访问它。接回后需要点“上线”。'
+    case 'enabled':
+      break
+  }
+  switch (l.observation) {
+    case 'offline':
+      return '意图是启用，但系统观察到它离线。系统不会自动恢复，接回后需要点“上线”。'
+    case 'needs-action':
+      return '需要处理后才能访问，例如重新登录。'
+    case 'read-only':
+      return '设备本身是只读的。'
+    case 'online':
+    case 'degraded':
+      break
+  }
+  return reserveHit(l) ? '剩余空间低于保留空间，暂时不接收新数据；空间回升后自动恢复。' : null
+}
+
+/** 当前状态下可以做的操作，按界面上出现的顺序。 */
+export function actionsOf(l: LocationInfo): LocationAction[] {
+  const out: LocationAction[] = []
+  if (l.intent === 'pending') return ['enable', 'remove']
+  if (l.intent === 'offline' || (l.intent !== 'draining' && l.observation === 'offline')) out.push('online')
+  if (l.intent === 'enabled') out.push('read-only')
+  if (l.intent === 'read-only') out.push('read-write')
+  if (l.intent === 'draining') out.push('cancel-drain')
+  else out.push('drain')
+  if (l.intent !== 'offline') out.push('take-offline')
+  out.push('remove')
+  return out
+}
