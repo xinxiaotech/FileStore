@@ -27,6 +27,7 @@ export function PolicyView(p: PolicyViewProps) {
     <div className="fs">
       <PageHead title="放置策略" lead="决定数据放在哪些存储位置、读写时怎样用缓存。规则按条件算出每个文件的策略；你的手动指令优先于规则，规则优先于默认值。">
         <button type="button" className="btn" onClick={p.onNewRule}>新建规则</button>
+        <button type="button" className="btn primary" onClick={p.onSave} disabled={!p.draft}>预览改动</button>
       </PageHead>
       <div className="stack">
         <Note kind="warn">放置规则的语法（条件、优先级、手动指令怎么表达）还没有定，下面的规则编辑器只是示意。</Note>

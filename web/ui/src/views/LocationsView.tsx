@@ -131,10 +131,14 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
               {why}
             </Note>}
           <dl className="kv">
-            <dt>标签</dt><dd><Tags tags={l.tags} /></dd>
+            <dt>名称</dt>
+            <dd className="row">{l.name}<button type="button" className="btn small" onClick={() => onAction('rename', l)}>改名</button></dd>
+            <dt>标签</dt>
+            <dd className="row"><Tags tags={l.tags} /><button type="button" className="btn small" onClick={() => onAction('edit-tags', l)}>编辑</button></dd>
             <dt>location_id</dt><dd className="mono">{l.id}</dd>
             <dt>驱动</dt><dd>{l.driver}</dd>
-            <dt>保留空间</dt><dd>{l.reserve == null ? '沿用全局' : size(l.reserve)}</dd>
+            <dt>保留空间</dt>
+            <dd className="row">{l.reserve == null ? '沿用全局' : size(l.reserve)}<button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
             <dt>匹配的要求</dt>
             <dd>{l.matched.length ? l.matched.join('；') : <span className="muted">没有要求匹配到它</span>}</dd>
           </dl>
@@ -192,6 +196,10 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             ) : (
               <span className="muted">没有变化记录</span>
             )}
+          </div>
+          <div>
+            <div className="label">进行中的任务</div>
+            {l.tasks.length ? l.tasks.map((t) => <div key={t}>{t}</div>) : <span className="muted">没有</span>}
           </div>
           <div>
             <div className="label">最近错误</div>

@@ -15,6 +15,7 @@ const base = {
   history: [],
   matched: [],
   lastError: null,
+  tasks: [],
   uniqueBytes: 0,
   uniqueFiles: 0,
 } satisfies Partial<LocationInfo>
@@ -76,6 +77,7 @@ export const wd8t: LocationInfo = {
     { at: ago(15 * DAY), text: '启用 → 只读 → 启用' },
   ],
   lastError: '读取超时：/mnt/wd8t：没有那个设备',
+  tasks: ['后台任务跳过离线位置；待删除队列 12 项，等上线后处理。'],
 }
 
 export const cloud: LocationInfo = {
@@ -105,6 +107,7 @@ export const oldDisk: LocationInfo = {
   intent: 'draining',
   observation: 'online',
   progress: { label: '已搬走 53 / 86 GiB', percent: 62 },
+  tasks: ['排空：40 MiB/s，剩约 14 分'],
   total: 500 * GiB,
   free: 120 * GiB,
   reserve: 20 * GiB,

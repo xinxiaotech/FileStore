@@ -33,6 +33,8 @@ export interface LocationInfo {
   matched: string[]
   history: { at: number; text: string }[]
   lastError: string | null
+  /** 进行中的任务和排队的待删除项，一句话一条。 */
+  tasks: string[]
 }
 
 /** 对存储位置能做的操作。 */
@@ -45,6 +47,9 @@ export type LocationAction =
   | 'drain'
   | 'cancel-drain'
   | 'remove'
+  | 'rename'
+  | 'edit-tags'
+  | 'set-reserve'
 
 export const INTENT_LABEL: Record<Intent, string> = {
   pending: '待启用',
@@ -71,6 +76,9 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   drain: '排空',
   'cancel-drain': '取消排空',
   remove: '移除',
+  rename: '改名',
+  'edit-tags': '编辑标签',
+  'set-reserve': '设置保留空间',
 }
 
 export function reserveHit(l: LocationInfo): boolean {
