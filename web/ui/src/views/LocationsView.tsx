@@ -94,7 +94,9 @@ export function LocationsView(p: LocationsViewProps) {
                     <tr key={l.id} className={l.id === p.selectedId ? 'selected' : ''}>
                       <td>
                         <div className="row-title">{l.name}</div>
-                        <div className="muted">{l.driver}</div>
+                        <div className="muted">
+                          {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '尚无标签'}
+                        </div>
                       </td>
                       <td><IntentChip l={l} /></td>
                       <td><ObservationChips l={l} now={p.now} /></td>

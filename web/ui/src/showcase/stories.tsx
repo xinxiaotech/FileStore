@@ -92,6 +92,7 @@ export function PolicyStory({ editing, preview: pv }: { editing: boolean; previe
       <PolicyView
         rules={rules}
         draft={draft}
+        draftLabel={draft ? '#1 “照片”' : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
         onNewRule={() => { setDraft(draftPhotos); setLast('新建规则') }}

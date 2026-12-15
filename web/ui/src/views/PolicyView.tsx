@@ -7,6 +7,8 @@ export interface PolicyViewProps {
   /** 正在编辑的规则；没有就不显示编辑区。 */
   draft?: RuleDraft
   preview?: PolicyPreview
+  /** 正在编辑的是哪条规则，例如“#1 “照片””；新建时为空。 */
+  draftLabel?: string
   onDraft: (d: RuleDraft) => void
   onNewRule: () => void
   onEdit: (id: string) => void
@@ -52,7 +54,7 @@ export function PolicyView(p: PolicyViewProps) {
         </Card>
         {d && (
           <Card
-            title="规则编辑"
+            title={`规则编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
             right={
               <>
                 <button type="button" className="btn small" onClick={p.onCancel}>取消</button>

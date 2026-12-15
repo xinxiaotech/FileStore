@@ -48,7 +48,7 @@ const stories: Story[] = [
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
   { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
-  { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }]} onCancel={noop} onNext={noop} /> },
+  { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} onCancel={noop} onNext={noop} /> },
   {
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
     el: <EnablePreviewDialog l={fresh} rows={[{ requirement: 'all of media=hdd，分散于 disk', objects: 18420, bytes: 612 * GiB }, { requirement: '照片 #1：2 of media=hdd', objects: 3102, bytes: 94 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 1 小时 20 分" onCancel={noop} onConfirm={noop} />,
