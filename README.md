@@ -29,21 +29,29 @@ cargo build --release
 ## 快速开始
 
 ```sh
-# 创建文件系统（元数据库放在各平台的默认位置，也可用 --db 或环境变量 FILESTORE_DB 指定）
-filestore fs create
-
-# 添加存储位置：一个本地目录、外置盘或分区
-filestore location add disk1 --driver local-dir -c path=/mnt/disk1
-filestore location add disk2 --driver local-dir -c path=/mnt/disk2
-
-# 在 http://127.0.0.1:8080 提供网页界面和 WebDAV
 filestore serve
-
-# 或者挂载成普通目录（挂载点是一个空目录）
-filestore mount /mnt/filestore
 ```
 
-网页界面里可以管理存储位置和放置策略、浏览和上传文件、创建和卸载挂载。命令行的 `file` 子命令可以直接操作文件，例如 `filestore file put /a.txt`。想让每份数据存两份，在网页的“存储位置”页把“每个 object 存几份”设成 2，或用 `filestore fs policy --copies 2`。
+然后在浏览器打开 <http://127.0.0.1:8080>：
+
+1. 第一次会进入创建页面，创建文件系统（元数据库放在各平台的默认位置）。
+2. 在“存储位置”页添加存储位置：一个本地目录、外置盘或分区。
+3. 在“文件”页上传文件。想让每份数据存两份，再添加一个存储位置，并在“存储位置”页把“每个 object 存几份”设成 2。
+4. 在“挂载”页可以把文件系统（或其中一个子目录）挂载成普通目录。
+
+同一个地址下的 `/dav/` 就是 WebDAV（<http://127.0.0.1:8080/dav/>），`serve` 启动时一起提供，不用另外开启：系统自带的“连接到服务器”或“映射网络驱动器”、`rclone` 等都能连。
+
+不想开浏览器的话，全部操作也都有命令行：
+
+```sh
+filestore fs create
+filestore location add disk1 --driver local-dir -c path=/mnt/disk1
+filestore file put /a.txt            # 从标准输入写入，或用 --file 指定本地文件
+filestore mount /mnt/filestore       # 挂载成普通目录（挂载点是一个空目录）
+filestore fs policy --copies 2       # 每个 object 存两份
+```
+
+元数据库的位置可以用 `--db` 或环境变量 `FILESTORE_DB` 指定。`file` 子命令还有 `ls`、`cat`、`mkdir`、`rm`、`mv` 等。
 
 **请定期备份元数据库**：没有它就还原不出目录结构和文件名。用 `filestore metadata backup <文件>`。
 
