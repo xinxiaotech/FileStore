@@ -287,28 +287,45 @@ fn serve_without_a_filesystem_offers_creating_one() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fresh.db");
     // 创建完成后服务要在同一个地址上重新起来，所以先挑一个空闲端口。
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = format!("127.0.0.1:{port}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", &addr])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let _server = Server(child);
-    loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0);
-        if l.contains("请在浏览器打开") {
+    // 挑出来到服务绑定之间端口可能被别的测试占走，这时服务会退出：换个端口重试，
+    // 全部失败时把服务的 stderr 一并报出来。
+    let mut attempts = Vec::new();
+    let mut started = None;
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", &addr])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap());
+        let server = Server(child);
+        let mut seen = String::new();
+        let ok = loop {
+            let mut l = String::new();
+            if lines.read_line(&mut l).unwrap() == 0 {
+                break false;
+            }
+            seen.push_str(&l);
+            if l.contains("请在浏览器打开") {
+                break true;
+            }
+        };
+        if ok {
+            started = Some((addr, lines, server));
             break;
         }
+        attempts.push(format!("{addr}: {seen}"));
     }
+    let (addr, lines, _server) =
+        started.unwrap_or_else(|| panic!("服务多次没有启动：\n{}", attempts.join("\n")));
     std::thread::spawn(move || for _ in lines.lines() {});
 
     let (c, body) = http(&addr, "GET", "/api/setup", &[], b"");
