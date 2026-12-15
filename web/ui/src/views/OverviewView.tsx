@@ -1,5 +1,5 @@
 import { size, span } from '../format'
-import { INTENT_LABEL, OBSERVATION_LABEL, reserveHit, type LocationInfo } from '../model/location'
+import { INTENT_LABEL, OBSERVATION_LABEL, reserveHit, usedPercent, type LocationInfo } from '../model/location'
 import type { OverviewData } from '../model/overview'
 import type { PageId } from '../model/shell'
 import { Bar, Card, Chip, Kv, PageHead, Stat } from './parts'
@@ -11,10 +11,6 @@ export interface OverviewViewProps {
   onUpload: () => void
   onAddLocation: () => void
   onBackup: () => void
-}
-
-function usedPercent(l: LocationInfo) {
-  return l.total && l.free != null ? (1 - l.free / l.total) * 100 : 0
 }
 
 function stateChip(l: LocationInfo) {

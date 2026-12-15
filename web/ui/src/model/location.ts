@@ -85,6 +85,12 @@ export function reserveHit(l: LocationInfo): boolean {
   return l.reserve != null && l.free != null && l.free < l.reserve
 }
 
+/** 已用百分比。拿不到剩余空间（例如离线）时，用最后一次所见的用量估算。 */
+export function usedPercent(l: LocationInfo): number {
+  if (!l.total) return 0
+  return l.free != null ? (1 - l.free / l.total) * 100 : (l.bytes / l.total) * 100
+}
+
 /** 能否往这里写：意图是启用且观察为在线；用一句话说明现在为什么不能写。能写时返回 null。 */
 export function writeBlock(l: LocationInfo): string | null {
   switch (l.intent) {

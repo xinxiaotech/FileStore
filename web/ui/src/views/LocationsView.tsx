@@ -5,6 +5,7 @@ import {
   OBSERVATION_LABEL,
   actionsOf,
   reserveHit,
+  usedPercent,
   writeBlock,
   type Intent,
   type LocationAction,
@@ -41,10 +42,6 @@ function ObservationChips({ l, now }: { l: LocationInfo; now: number }) {
       {reserveHit(l) && <Chip kind="warn">触到保留空间</Chip>}
     </span>
   )
-}
-
-function usedPercent(l: LocationInfo): number {
-  return l.total && l.free != null ? (1 - l.free / l.total) * 100 : 0
 }
 
 export interface LocationsViewProps {
