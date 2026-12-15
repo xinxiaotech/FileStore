@@ -41,3 +41,93 @@ export function Card({ title, right, children }: { title?: ReactNode; right?: Re
     </section>
   )
 }
+
+/** 设计里写了、但后端还没做或还没定的部分的标记。整合进真实界面时按 grep 找出来逐个去掉。 */
+export function Pending({ children }: { children: ReactNode }) {
+  return <Chip kind="warn">{children}</Chip>
+}
+
+export function Kv({ rows, label = 120 }: { rows: [ReactNode, ReactNode][]; label?: number }) {
+  return (
+    <dl className="kv" style={{ gridTemplateColumns: `${label}px minmax(0, 1fr)` }}>
+      {rows.map(([k, v], i) => (
+        <div key={i} style={{ display: 'contents' }}>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+export function Field(p: {
+  label: string
+  value: string
+  hint?: ReactNode
+  mono?: boolean
+  onChange?: (v: string) => void
+  placeholder?: string
+}) {
+  return (
+    <label className="field">
+      <span>{p.label}</span>
+      <input
+        type="text"
+        value={p.value}
+        placeholder={p.placeholder}
+        className={p.mono ? 'mono' : undefined}
+        onChange={(e) => p.onChange?.(e.target.value)}
+        readOnly={!p.onChange}
+      />
+      {p.hint && <small className="hint">{p.hint}</small>}
+    </label>
+  )
+}
+
+export function Check(p: { label: ReactNode; hint?: ReactNode; checked: boolean; onChange?: (v: boolean) => void }) {
+  return (
+    <label className="check">
+      <input type="checkbox" checked={p.checked} onChange={(e) => p.onChange?.(e.target.checked)} />
+      <span>
+        {p.label}
+        {p.hint && <small className="hint">{p.hint}</small>}
+      </span>
+    </label>
+  )
+}
+
+export function Select(p: { label: string; value: string; options: { value: string; label: string }[]; onChange?: (v: string) => void; hint?: ReactNode }) {
+  return (
+    <label className="field">
+      <span>{p.label}</span>
+      <select value={p.value} onChange={(e) => p.onChange?.(e.target.value)}>
+        {p.options.map((o) => (
+          <option key={o.value} value={o.value}>{o.label}</option>
+        ))}
+      </select>
+      {p.hint && <small className="hint">{p.hint}</small>}
+    </label>
+  )
+}
+
+export function Stat({ label, value, chip }: { label: string; value: ReactNode; chip?: ReactNode }) {
+  return (
+    <section className="card stat">
+      <div className="muted">{label}</div>
+      <div className="stat-value">{value}</div>
+      {chip}
+    </section>
+  )
+}
+
+export function PageHead({ title, lead, children }: { title: string; lead: ReactNode; children?: ReactNode }) {
+  return (
+    <header className="page-head">
+      <div>
+        <h1>{title}</h1>
+        <p className="lead">{lead}</p>
+      </div>
+      <div className="row">{children}</div>
+    </header>
+  )
+}

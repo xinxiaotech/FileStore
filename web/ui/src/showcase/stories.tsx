@@ -1,0 +1,138 @@
+import { useState, type ReactNode } from 'react'
+import { NOW } from '../fixtures/locations'
+import { detailOk, offlineNotice } from '../fixtures/files'
+import { draftPhotos, rules } from '../fixtures/policy'
+import { daemon, filesystem, nav } from '../fixtures/shell'
+import type { FileEntry } from '../model/files'
+import { ACTION_LABEL, type LocationInfo } from '../model/location'
+import type { MountsData } from '../model/mounts'
+import type { OverviewData } from '../model/overview'
+import type { RuleDraft } from '../model/policy'
+import type { SettingsData } from '../model/settings'
+import type { PageId } from '../model/shell'
+import type { TasksData } from '../model/tasks'
+import { AppShell } from '../views/AppShell'
+import { CreateView, type CreateForm } from '../views/CreateView'
+import { FilesView } from '../views/FilesView'
+import { LocationsView } from '../views/LocationsView'
+import { MountsView } from '../views/MountsView'
+import { OverviewView } from '../views/OverviewView'
+import { PolicyView } from '../views/PolicyView'
+import { SettingsView } from '../views/SettingsView'
+import { TasksView } from '../views/TasksView'
+import type { PolicyPreview } from '../model/policy'
+
+/** 把页面放进外框，并在底部记下“触发了什么”。视图本身不含逻辑，这里的状态只是让按钮有反应。 */
+function Framed({ active, badges, children, last }: { active: PageId; badges?: Partial<Record<PageId, number>>; children: ReactNode; last: string }) {
+  return (
+    <AppShell fs={filesystem} nav={nav(badges)} active={active} daemon={daemon} onNavigate={() => {}}>
+      {children}
+      <p className="muted" style={{ marginTop: 12 }}>触发：{last || '（点一个按钮试试）'}</p>
+    </AppShell>
+  )
+}
+
+export function OverviewStory({ data, badges }: { data: OverviewData; badges?: Partial<Record<PageId, number>> }) {
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="overview" badges={badges} last={last}>
+      <OverviewView
+        data={data}
+        now={NOW}
+        onGo={(p) => setLast(`去 ${p}`)}
+        onUpload={() => setLast('上传文件')}
+        onAddLocation={() => setLast('添加存储位置')}
+        onBackup={() => setLast('立即备份')}
+      />
+    </Framed>
+  )
+}
+
+export function LocationsStory({ locations, first }: { locations: LocationInfo[]; first?: string }) {
+  const [sel, setSel] = useState(first)
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="locations" badges={{ locations: 3, tasks: 1 }} last={last}>
+      <LocationsView
+        locations={locations}
+        selectedId={sel}
+        now={NOW}
+        onSelect={setSel}
+        onAction={(a, l) => setLast(`${ACTION_LABEL[a]}：${l.name}`)}
+        onAdd={() => setLast('添加存储位置')}
+      />
+    </Framed>
+  )
+}
+
+export function FilesStory({ entries, selected, offline = true, path }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[] }) {
+  const [sel, setSel] = useState(selected)
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="files" last={last}>
+      <FilesView
+        path={path}
+        entries={entries}
+        selected={sel}
+        detail={sel === detailOk.name ? detailOk : undefined}
+        offline={offline ? offlineNotice : undefined}
+        onOpenDir={(i) => setLast(`打开第 ${i} 层目录`)}
+        onSelect={setSel}
+        onAction={(a, n) => setLast(`${a}${n ? `：${n}` : ''}`)}
+      />
+    </Framed>
+  )
+}
+
+export function PolicyStory({ editing, preview: pv }: { editing: boolean; preview?: PolicyPreview }) {
+  const [draft, setDraft] = useState<RuleDraft | undefined>(editing ? draftPhotos : undefined)
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="policy" last={last}>
+      <PolicyView
+        rules={rules}
+        draft={draft}
+        preview={draft ? pv : undefined}
+        onDraft={setDraft}
+        onNewRule={() => { setDraft(draftPhotos); setLast('新建规则') }}
+        onEdit={(id) => { setDraft(draftPhotos); setLast(`编辑规则 ${id}`) }}
+        onSave={() => setLast('保存')}
+        onCancel={() => { setDraft(undefined); setLast('取消') }}
+      />
+    </Framed>
+  )
+}
+
+export function TasksStory({ data }: { data: TasksData }) {
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="tasks" badges={{ tasks: 1 }} last={last}>
+      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onBoost={(l) => setLast(`加速模式：${l}`)} />
+    </Framed>
+  )
+}
+
+export function MountsStory({ data }: { data: MountsData }) {
+  const [form, setForm] = useState(data.form)
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="mounts" last={last}>
+      <MountsView data={{ ...data, form }} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选择：${n}`)} />
+    </Framed>
+  )
+}
+
+export function SettingsStory({ data }: { data: SettingsData }) {
+  const [last, setLast] = useState('')
+  const l = (s: string) => () => setLast(s)
+  return (
+    <Framed active="settings" last={last}>
+      <SettingsView data={data} now={NOW} onBackup={l('立即备份')} onVerify={l('检查完整性')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onSave={l('保存')} />
+    </Framed>
+  )
+}
+
+export function CreateStory() {
+  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner: 'user（当前用户）', tileSize: '64 MiB' })
+  return <CreateView form={form} onForm={setForm} onCreate={() => {}} />
+}

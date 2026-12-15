@@ -1,0 +1,50 @@
+import type { TasksData } from '../model/tasks'
+import { NOW } from './locations'
+
+const GiB = 1024 ** 3
+
+export const tasksBusy: TasksData = {
+  running: [
+    { id: 'reconcile', name: '调和 · 复制副本', desc: '把外置盘 Seagate-4T 上的 142 个对象补到网盘', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
+    { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 剩约 14 分', paused: false },
+  ],
+  queued: 3,
+  idle: ['整理：空闲', '回收：下次 02:00'],
+  reclaim: {
+    graceHours: 24,
+    rows: [
+      { what: '被覆盖、截断的旧 object', items: 2114, bytes: 18.2 * GiB },
+      { what: '已撤销的副本', items: 812, bytes: 6.4 * GiB },
+      { what: '崩溃遗留（宽限期内）', items: 155, bytes: 2.1 * GiB },
+    ],
+    blocked: { location: '外置盘 WD-8T', items: 12 },
+  },
+  check: { good: 118_402, corrupt: 3, lost: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
+  boost: { level: 'none', scope: '挂载 /mnt/build', timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
+  orphans: [
+    { kind: '位置上有、元数据没有', found: null, handling: '未设计' },
+    { kind: '记录指向不存在的数据', found: null, handling: '未设计' },
+    { kind: '命令行创建的 blob 无所有者', found: 2, handling: '标记，不自动清理' },
+  ],
+}
+
+/** 空闲：没有任务在跑，检查有损坏和丢失。 */
+export const tasksIdle: TasksData = {
+  ...tasksBusy,
+  running: [],
+  queued: 0,
+  reclaim: { ...tasksBusy.reclaim, blocked: null },
+  check: { ...tasksBusy.check, corrupt: 0, repairable: 0, unreachable: 0, unreachableLocation: null, lost: 0 },
+}
+
+/** 检查发现有丢失的 object：所有副本都坏了或没了。 */
+export const tasksLoss: TasksData = {
+  ...tasksIdle,
+  check: { good: 118_402, corrupt: 5, lost: 2, unreachable: 0, at: NOW - 3600_000, repairable: 3, unreachableLocation: null },
+}
+
+/** 加速模式已开：延迟落盘。 */
+export const tasksBoosted: TasksData = {
+  ...tasksIdle,
+  boost: { level: 'delay', scope: '挂载 /mnt/build', timeLimit: '还剩 42 分钟', cap: '512 MiB，超过后退回同步写', dirtyBytes: 214 * 1024 ** 2, window: '38 秒' },
+}

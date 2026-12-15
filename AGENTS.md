@@ -8,7 +8,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
 - `web/ui/src`：网页前端源码（React + TypeScript）。`App.tsx` 只切换页面，`pages/` 一个页面一个文件，`components/` 放对话框、目录选择器等共用部件，`common.ts` 是共用类型和加载用的钩子，`api.ts` 是接口调用。构建产物提交在 `crates/web/assets/index.html`。
-- `web/ui/src/views`、`model`、`fixtures`、`showcase`：按 `docs/ui/` 重做的新界面，目前只有存储位置页。视图只收数据和回调，不取数据、不读时钟；`model` 是界面用的数据形状，`fixtures` 是示意数据，`showcase` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。新界面还没有接到后端，`App.tsx` 和 `pages/` 仍是旧界面，等新界面覆盖后整体替换。
+- `web/ui/src/views`、`model`、`fixtures`、`showcase`：按 `docs/ui/` 重做的新界面，各页面（概览、文件、存储位置及其对话框、放置策略、任务与维护、挂载、设置、首次创建）的视图都已做好。视图只收数据和回调，不取数据、不读时钟；`model` 是界面用的数据形状，`fixtures` 是示意数据，`showcase` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。新界面还没有接到后端，`App.tsx` 和 `pages/` 仍是旧界面，等新界面覆盖后整体替换。
 
 ## 文档
 

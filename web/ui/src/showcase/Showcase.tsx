@@ -1,10 +1,14 @@
-import { useState, type ReactNode } from 'react'
-import { daemon, filesystem, nav } from '../fixtures/shell'
-import { NOW, healthy, mixed, none, oldDisk, readOnly, wd8t } from '../fixtures/locations'
-import { ACTION_LABEL, type LocationAction, type LocationInfo } from '../model/location'
-import { AppShell } from '../views/AppShell'
-import { ForceRemoveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
-import { LocationsView } from '../views/LocationsView'
+import type { ReactNode } from 'react'
+import { filesystem } from '../fixtures/shell'
+import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
+import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
+import { preview, previewNoSpace } from '../fixtures/policy'
+import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
+import { settingsData, settingsRemote } from '../fixtures/settings'
+import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
+import { ForceRemoveDialog, AddLocationDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { CreateStory, FilesStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
+import { photos2024 } from '../fixtures/files'
 
 /**
  * 界面展示：把各个视图在各种状态下摆出来看。
@@ -12,64 +16,78 @@ import { LocationsView } from '../views/LocationsView'
  * 开发时 `npm run dev`，打开 /showcase.html。不进正式构建。
  */
 
-function Story({ id, title, desc, children }: { id: string; title: string; desc: string; children: ReactNode }) {
+interface Story { id: string; group: string; title: string; desc: string; el: ReactNode; bare?: boolean }
+
+const noop = () => {}
+const GiB = 1024 ** 3
+const MiB = 1024 ** 2
+
+const stories: Story[] = [
+  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间；快速开始还没做完。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
+  { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
+  { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} /> },
+  { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
+  { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },
+  { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
+  { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
+  { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
+  { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '', el: <LocationsStory locations={mixed} first={cloud.id} /> },
+  { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} /> },
+  { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '意图只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
+  { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} /> },
+  { id: 'pol-list', group: '放置策略', title: '规则列表', desc: '规则语法未定，只是示意。', el: <PolicyStory editing={false} /> },
+  { id: 'pol-edit', group: '放置策略', title: '编辑规则，目标空间足够', desc: '保存前预览。', el: <PolicyStory editing preview={preview} /> },
+  { id: 'pol-nospace', group: '放置策略', title: '编辑规则，目标空间不足', desc: '', el: <PolicyStory editing preview={previewNoSpace} /> },
+  { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
+  { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
+  { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '所有副本都坏了或没了。', el: <TasksStory data={tasksLoss} /> },
+  { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
+  { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
+  { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
+  { id: 'mnt-win', group: '挂载', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
+  { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
+  { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
+  { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
+  { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }]} onCancel={noop} onNext={noop} /> },
+  {
+    id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
+    el: <EnablePreviewDialog l={fresh} rows={[{ requirement: 'all of media=hdd，分散于 disk', objects: 18420, bytes: 612 * GiB }, { requirement: '照片 #1：2 of media=hdd', objects: 3102, bytes: 94 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 1 小时 20 分" onCancel={noop} onConfirm={noop} />,
+  },
+  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/原片/…', files: 612, bytes: 4.1 * GiB }, { what: '受保护的缓存副本', files: 3, bytes: 12 * MiB }]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-offline-safe', group: '对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain', group: '对话框', title: '排空预览（目标空间不足）', desc: '', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objects: 9340, text: '71 GiB' }, { name: wd8t.name + '（离线）', objects: null, text: '15 GiB 无法搬' }]} problem="要求“2 of media=hdd，分散于 disk”只剩 1 个在线的盘可选。" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-remove', group: '对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDisk} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force', group: '对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-reject', group: '对话框', title: '上线被拒绝', desc: '身份标记不符。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ name: seagate.name, id: seagate.id }} dir="/mnt/wd8t" onClose={noop} onRetry={noop} /> },
+  { id: 'dlg-action', group: '对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
+  { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} globalDefault="20 GiB" onCancel={noop} onSave={noop} /> },
+]
+
+function Item({ s }: { s: Story }) {
   return (
-    <section id={id} style={{ marginBottom: 40 }}>
-      <h2 style={{ margin: '0 0 4px', fontSize: 16 }}>{title}</h2>
-      <p style={{ margin: '0 0 12px', color: '#5a6169', fontSize: 13 }}>{desc}</p>
-      <div style={{ background: '#f4f4f0', border: '1px dashed #c9cac3', borderRadius: 12, padding: 24 }}>{children}</div>
+    <section id={s.id} style={{ marginBottom: 40 }}>
+      <h3 style={{ margin: '0 0 4px', fontSize: 16 }}>{s.group}：{s.title}</h3>
+      {s.desc && <p style={{ margin: '0 0 12px', color: '#5a6169', fontSize: 13 }}>{s.desc}</p>}
+      <div style={{ background: s.bare ? '#f4f4f0' : '#fff', border: '1px dashed #c9cac3', borderRadius: 12, padding: s.bare ? 24 : 0, overflow: 'hidden' }}>{s.el}</div>
     </section>
   )
 }
 
-function LocationsStory({ locations, first }: { locations: LocationInfo[]; first?: string }) {
-  const [sel, setSel] = useState(first)
-  const [last, setLast] = useState('')
-  return (
-    <AppShell fs={filesystem} nav={nav({ locations: 3, tasks: 1 })} active="locations" daemon={daemon} onNavigate={(id) => setLast(`切换到：${id}`)}>
-      <LocationsView
-        locations={locations}
-        selectedId={sel}
-        now={NOW}
-        onSelect={setSel}
-        onAction={(a: LocationAction, l) => setLast(`${ACTION_LABEL[a]}：${l.name}`)}
-        onAdd={() => setLast('添加存储位置')}
-      />
-      <p className="muted" style={{ marginTop: 12 }}>触发：{last || '（点一个按钮试试）'}</p>
-    </AppShell>
-  )
-}
-
-const noop = () => {}
-
-const stories = [
-  { id: 'loc-mixed', title: '存储位置：各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
-  { id: 'loc-draining', title: '存储位置：排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
-  { id: 'loc-healthy', title: '存储位置：全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} /> },
-  { id: 'loc-readonly', title: '存储位置：只读与降级', desc: '意图只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
-  { id: 'loc-empty', title: '存储位置：还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} /> },
-  {
-    id: 'dlg-offline', title: '对话框：下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。',
-    el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/原片/…', files: 612, bytes: 4.1 * 1024 ** 3 }, { what: '受保护的缓存副本', files: 3, bytes: 12 * 1024 ** 2 }]} onCancel={noop} onConfirm={noop} />,
-  },
-  { id: 'dlg-offline-safe', title: '对话框：下线前的检查（没有风险）', desc: '数据在别处都有副本。', el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-force', title: '对话框：强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', el: <ForceRemoveDialog l={wd8t} onCancel={noop} onConfirm={noop} /> },
-]
-
 export function Showcase() {
+  const groups = [...new Set(stories.map((s) => s.group))]
   return (
-    <div style={{ font: '14px/1.55 "Noto Sans SC", Inter, system-ui, sans-serif', color: '#1d2227', maxWidth: 1180, margin: '0 auto', padding: '32px 24px' }}>
+    <div style={{ font: '14px/1.55 "Noto Sans SC", Inter, system-ui, sans-serif', color: '#1d2227', maxWidth: 1280, margin: '0 auto', padding: '32px 24px' }}>
       <h1 style={{ margin: '0 0 6px' }}>界面展示</h1>
-      <p style={{ margin: '0 0 16px', color: '#5a6169' }}>各视图在各种状态下的样子。示意数据，不连接服务。</p>
-      <nav aria-label="目录" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 28 }}>
-        {stories.map((s) => (
-          <a key={s.id} href={`#${s.id}`} style={{ color: '#1b5e7a' }}>{s.title}</a>
+      <p style={{ margin: '0 0 16px', color: '#5a6169' }}>各视图在各种状态下的样子。示意数据，不连接服务。文件系统“{filesystem.name}”，示意时刻 {new Date(NOW).toISOString().slice(0, 16).replace('T', ' ')} UTC。</p>
+      <nav aria-label="目录" style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 28 }}>
+        {groups.map((g) => (
+          <div key={g} style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'baseline' }}>
+            <b style={{ minWidth: 88 }}>{g}</b>
+            {stories.filter((s) => s.group === g).map((s) => <a key={s.id} href={`#${s.id}`} style={{ color: '#1b5e7a' }}>{s.title}</a>)}
+          </div>
         ))}
       </nav>
-      {stories.map((s) => (
-        <Story key={s.id} id={s.id} title={s.title} desc={s.desc}>{s.el}</Story>
-      ))}
+      {stories.map((s) => <Item key={s.id} s={s} />)}
     </div>
   )
 }
-
