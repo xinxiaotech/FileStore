@@ -5,9 +5,9 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 ## 代码结构
 
 - `crates/core`：命名层、数据层、存储层、位置管理、调和与回收。
-- `crates/cli`：命令行、常驻进程（`serve`、`mount`）、命令转发、挂载管理。
+- `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
-- `web/ui`：网页前端源码（React + TypeScript），构建产物提交在 `crates/web/assets/index.html`。
+- `web/ui/src`：网页前端源码（React + TypeScript）。`App.tsx` 只切换页面，`pages/` 一个页面一个文件，`components/` 放对话框、目录选择器等共用部件，`common.ts` 是共用类型和加载用的钩子，`api.ts` 是接口调用。构建产物提交在 `crates/web/assets/index.html`。
 
 ## 文档
 
@@ -22,8 +22,24 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 - `cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
 - 改了 `web/ui`：运行 `sh web/build.sh`（在容器里构建），把生成的 `crates/web/assets/index.html` 一起提交；CI 会核对它与源码一致。
-- 改了 Windows 或 macOS 相关代码：在本机用交叉检查确认能编译，例如 `env CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --target x86_64-pc-windows-gnu -p filestore-cli [--features winfsp]`。macOS 的挂载前端需要临时把 `crates/fuse/Cargo.toml` 里 fuser 的特性设为 `["macos-no-mount"]` 才能交叉检查，检查完必须还原。
+- 改了 Windows 或 macOS 相关代码：在本机用交叉检查确认能编译，**带和不带 `--features winfsp` 两种都要查**（不带时用的是“不支持挂载”的桩函数，改了挂载相关函数的参数要同步改它）。例如 `env CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --target x86_64-pc-windows-gnu -p filestore-cli [--features winfsp]`。macOS 的挂载前端需要临时把 `crates/fuse/Cargo.toml` 里 fuser 的特性设为 `["macos-no-mount"]` 才能交叉检查，检查完必须还原。
 - CI（`.github/workflows/ci.yml`）有 Linux、macOS、Windows 的测试，网页前端核对，Windows 上用真实 WinFsp 的挂载冒烟测试。
+
+- 给会被转发的命令（`file`、`blob`、`mount`、`umount`、`mounts`）加参数时，要同时改 `client.rs`（重建转发的参数）和 `daemon.rs`（常驻进程里的处理）。
+- 改元数据库的表结构：把 `crates/core/src/meta.rs` 里的 `SCHEMA_VERSION` 加一，并在 `migrate` 里写从上一版升级的步骤。目前先保留这些升级步骤；第一个 release 之前可能会把开发期间的升级步骤删掉，不要依赖它们长期存在。
+
+## 其他测试
+
+- 挂载相关的测试（`crates/cli/tests/mount.rs` 等）需要系统装有 FUSE 和 `/dev/fuse`。
+- `tests/pjdfstest/run.sh`：在容器里挂载并跑 POSIX 一致性测试（需要 Docker 和 `/dev/fuse`，先 `cargo build --release -p filestore-cli`）。改了命名层或挂载前端要跑。
+- `tests/winfsp/smoke.ps1`：Windows 上真实 WinFsp 的冒烟测试，只在 CI 的 `windows-mount` 任务里跑。
+- 崩溃测试（`crates/cli/tests/crash.rs`）：持续上传时强杀服务进程，重启后核对数据。
+
+## 验证网页界面
+
+改了界面不要只看构建通过，要在真实浏览器里点一遍（打开对话框、进入目录、提交表单）。本机没有浏览器时，可以在一个干净的 Linux 环境里克隆仓库、编译，用无头 Chromium 的调试接口（CDP）打开页面、点击并截图。以后计划加 Storybook 或一个展示页面，集中看各页面在各种状态下的样子（见 `status.md`）。向这类环境上传大文件可能很慢，克隆仓库再只传补丁更快。
+
+网页接口的约定：写操作（非 GET）要带请求头 `X-Requested-With: filestore`；参数放在查询串里，不是 JSON 请求体；没有设置 `FILESTORE_AUTH` 时只接受本机的 `Host` 和 `Origin`。完整的接口见 `crates/web/src/lib.rs` 和 `mounts_api.rs`，没有单独的文档。
 
 ## 进程与测试注意
 
@@ -35,8 +51,15 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 - 仓库使用 SHA-256 对象格式。
 - 提交信息用 `feat:`、`fix:`、`refactor:`、`docs:` 等前缀，一个提交只做一件事，信息说明做了什么和为什么。
-- 不要强制推送，也不要改写已经推送的历史。需要改写时由仓库所有者来推送。
+- 不要强制推送，也不要改写已经推送的历史。需要改写时，请有权限的人（仓库所有者）来做。
 
-## 需要仓库所有者决定的事
+## 协作方式
 
-记在 `docs/design/status.md` 的“待所有者决定”和各设计文档的“待设计”“未决”里。遇到这类事先提出来，不要自行决定。
+- 先说结论，再说依据。不确定的地方如实说“没有验证”“没有核对”，不要把推测当结论；给建议要有依据，没有数据就说明是推测。汇报时写清验证了什么、没有验证什么。
+- 一个提交只做一件事。使用者说“先别提交”时，等确认再提交。
+- 有多种做法、会改变用户看得见的行为时，先说清各自的取舍并给出建议；使用者已经表明倾向的，按它做。
+- 只停止自己启动的进程；不修改仓库之外的文件。
+
+## 需要项目所有者决定的事
+
+记在 `docs/design/status.md` 的“待所有者决定”和各设计文档的“待设计”“未决”里。这些由项目所有者决定，遇到时先向使用者提出，不要自行选择。
