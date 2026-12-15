@@ -115,8 +115,9 @@ pub(crate) fn mount(
     _mountpoint: PathBuf,
     _allow_other: bool,
     _web: Option<String>,
+    _webdav: bool,
     _subtree: String,
     _read_only: bool,
 ) -> Result<(), Failure> {
-    Err("这个版本不带挂载；用 serve 启动后，在系统里连接 WebDAV 地址（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本".into())
+    Err("这个版本不带挂载；用 serve --webdav 启动后，在系统里连接 WebDAV 地址（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本".into())
 }
