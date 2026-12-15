@@ -135,3 +135,9 @@
 .fs .files table { min-width: 0; }
 .fs .files .list td .chip { white-space: normal; }
 .fs .ico { vertical-align: -3px; margin-right: 8px; color: var(--muted); }
+
+/* 提示条左侧的形状标记：和状态标签同一套，不只靠颜色区分 */
+.fs .note > i { flex: none; display: block; margin-top: 6px; background: currentColor; }
+.fs .note.warn > i { width: 9px; height: 8px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.fs .note.bad > i { width: 8px; height: 8px; transform: rotate(45deg); }
+.fs .note.info > i { width: 8px; height: 8px; border-radius: 50%; background: none; border: 2px solid currentColor; }

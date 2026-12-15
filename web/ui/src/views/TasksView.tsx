@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { size, span } from '../format'
 import type { BoostLevel, TasksData } from '../model/tasks'
 import { Bar, Card, Chip, Kv, Note, PageHead, Pending } from './parts'
@@ -19,6 +20,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 
 export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoost }: TasksViewProps) {
   const c = d.check
+  const boostName = useId()
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务可见、可暂停、可限速；耗时操作都能中断、重启，重复执行不会出错。">
@@ -83,7 +85,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               <div role="radiogroup" aria-label="加速模式">
                 {LEVELS.map((l) => (
                   <label className="radio" key={l.id}>
-                    <input type="radio" name="boost" checked={d.boost.level === l.id} onChange={() => onBoost(l.id)} />
+                    <input type="radio" name={boostName} checked={d.boost.level === l.id} onChange={() => onBoost(l.id)} />
                     <span><b>{l.name}</b><br /><span className="muted">{l.desc}</span></span>
                   </label>
                 ))}

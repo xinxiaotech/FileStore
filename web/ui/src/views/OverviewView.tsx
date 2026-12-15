@@ -13,9 +13,9 @@ export interface OverviewViewProps {
   onBackup: () => void
 }
 
-function stateChip(l: LocationInfo) {
+function stateChip(l: LocationInfo, now: number) {
   if (l.intent === 'draining') return <Chip kind="info">{`排空${l.progress?.percent != null ? ` ${l.progress.percent}%` : ''}`}</Chip>
-  if (l.observation === 'offline') return <Chip kind="bad">离线</Chip>
+  if (l.observation === 'offline') return <Chip kind="bad">{`离线${l.since ? ` ${span(now - l.since)}` : ''}`}</Chip>
   if (l.observation === 'needs-action') return <Chip kind="warn">需要处理</Chip>
   if (reserveHit(l)) return <Chip kind="warn">在线 · 触到保留</Chip>
   return <Chip kind="ok">{OBSERVATION_LABEL[l.observation]}</Chip>
@@ -67,13 +67,13 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                   <div className="title">{l.name}</div>
                   <div className="muted">{l.driver}</div>
                 </div>
-                <div style={{ width: 150 }}>
+                <div style={{ width: 120 }}>
                   <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
                   <div className="muted" style={{ marginTop: 4 }}>
                     {l.intent === 'draining' ? (l.progress?.label ?? INTENT_LABEL[l.intent]) : `已用 ${size(l.bytes)} / ${size(l.total)}`}
                   </div>
                 </div>
-                <div style={{ width: 120, textAlign: 'right' }}>{stateChip(l)}</div>
+                <div style={{ width: 120, textAlign: 'right' }}>{stateChip(l, now)}</div>
               </div>
             ))}
           </Card>

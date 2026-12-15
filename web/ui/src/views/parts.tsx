@@ -15,6 +15,7 @@ export function Chip({ kind, children }: { kind: Kind; children: ReactNode }) {
 export function Note({ kind, children }: { kind: 'info' | 'warn' | 'bad'; children: ReactNode }) {
   return (
     <div className={`note ${kind}`}>
+      <i aria-hidden="true" />
       <div>{children}</div>
     </div>
   )

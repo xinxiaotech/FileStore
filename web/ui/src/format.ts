@@ -8,7 +8,7 @@ export function size(n: number | null | undefined): string {
     v /= 1024
     i++
   }
-  return (i ? v.toFixed(1) : String(v)) + ' ' + units[i]
+  return (i ? v.toFixed(1).replace(/\.0$/, '') : String(v)) + ' ' + units[i]
 }
 
 /** 毫秒数 → “3 天”“5 小时”这样的粗略时长。 */
