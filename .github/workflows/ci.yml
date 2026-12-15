@@ -56,7 +56,7 @@ jobs:
           cmp dist/index.html ../../crates/web/assets/index.html
 
   # 可下载的构建产物：每次推送在三个平台各构建一份发布版命令行程序。
-  # 在 Actions 页面对应运行的底部 Artifacts 里下载，保留 14 天。
+  # 在 Actions 页面对应运行的底部 Artifacts 里下载，保留 3 天（组织设置的上限，超过会被压到 3 天并出警告）。
   build:
     name: build ${{ matrix.os }}
     needs: [linux, other-platforms]
@@ -83,7 +83,7 @@ jobs:
           name: filestore-${{ matrix.os }}
           path: target/release/${{ matrix.exe }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
 
   # 用真实的 WinFsp 挂载，在资源管理器同样的文件接口上做一遍读写。
   windows-mount:
@@ -99,4 +99,4 @@ jobs:
         with:
           name: filestore-windows-winfsp
           path: target/release/filestore.exe
-          retention-days: 14
+          retention-days: 3
