@@ -4,6 +4,9 @@ import { detailOk, offlineNotice } from '../fixtures/files'
 import { draftPhotos, rules } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
+import type { BlobFixture } from '../fixtures/structure'
+import { firstWritten } from '../model/structure'
+import { FileDetailView } from '../views/FileDetailView'
 import { ACTION_LABEL, type LocationInfo } from '../model/location'
 import type { MountsData } from '../model/mounts'
 import type { OverviewData } from '../model/overview'
@@ -76,9 +79,46 @@ export function FilesStory({ entries, selected, offline = true, path }: { entrie
         selected={sel}
         detail={sel === detailOk.name ? detailOk : undefined}
         offline={offline ? offlineNotice : undefined}
+        onEnter={(n) => setLast(`进入目录：${n}`)}
         onOpenDir={(i) => setLast(`打开第 ${i} 层目录`)}
         onSelect={setSel}
         onAction={(a, n) => setLast(`${a}${n ? `：${n}` : ''}`)}
+      />
+    </Framed>
+  )
+}
+
+/** 单独的文件详情页：选中的 tile 由这里记着，数据来自示意数据。 */
+export function FileDetailStory({ blob, firstTile }: { blob: BlobFixture; firstTile?: number }) {
+  const [tile, setTile] = useState<number | undefined>(firstTile ?? firstWritten(blob.detail.structure!))
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="files" last={last}>
+      <FileDetailView
+        detail={blob.detail}
+        tile={tile == null ? undefined : blob.tile(tile)}
+        onSelectTile={setTile}
+        onBack={() => setLast('返回文件列表')}
+        onAction={(a) => setLast(a)}
+      />
+    </Framed>
+  )
+}
+
+/** 文件页：边栏里是摘要，下面有“查看完整详情”入口。 */
+export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blob: BlobFixture }) {
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="files" last={last}>
+      <FilesView
+        path={['视频']}
+        entries={entries}
+        selected={blob.detail.name}
+        detail={blob.detail}
+        onOpenDetail={() => setLast('打开完整详情页')}
+        onOpenDir={() => {}}
+        onSelect={() => {}}
+        onAction={(a) => setLast(a)}
       />
     </Framed>
   )

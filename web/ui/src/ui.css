@@ -149,3 +149,30 @@
 .fs .note.warn > i { width: 9px; height: 8px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 .fs .note.bad > i { width: 8px; height: 8px; transform: rotate(45deg); }
 .fs .note.info > i { width: 8px; height: 8px; border-radius: 50%; background: none; border: 2px solid currentColor; }
+
+/* 存储结构：tile 格子、slice 叠层 */
+.fs .detailcols { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 900px) { .fs .detailcols { grid-template-columns: minmax(0, 1fr); } }
+.fs .legend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.fs .tilegrid { display: grid; grid-template-columns: repeat(auto-fill, 14px); gap: 3px; }
+.fs .tile { position: relative; display: inline-block; width: 14px; height: 14px; padding: 0; border-radius: 3px; border: 1px solid transparent; cursor: pointer; box-sizing: border-box; }
+.fs i.tile { cursor: default; vertical-align: middle; flex: none; }
+.fs .tile.sparse { background: none; border: 1px dashed #9a9d96; }
+.fs .tile.r-all { background: var(--accent); }
+.fs .tile.r-partial { background: linear-gradient(135deg, var(--accent) 50%, var(--bad) 50%); }
+.fs .tile.r-none { background: var(--bad); background-image: linear-gradient(45deg, transparent 43%, #fff 43% 57%, transparent 57%), linear-gradient(-45deg, transparent 43%, #fff 43% 57%, transparent 57%); }
+.fs .tile.frag::after { content: ''; position: absolute; top: -1px; right: -1px; width: 7px; height: 7px; background: #f0a030; clip-path: polygon(0 0, 100% 0, 100% 100%); border-top-right-radius: 3px; }
+.fs button.tile:hover, .fs button.tile:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.fs button.tile.on { outline: 2px solid var(--fg); outline-offset: 2px; }
+.fs .tilepanel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 1100px) { .fs .tilepanel { grid-template-columns: minmax(0, 1fr); } }
+.fs .slices { display: flex; flex-direction: column; gap: 3px; max-height: 340px; overflow-y: auto; }
+.fs .slice { display: flex; align-items: center; gap: 8px; width: 100%; padding: 2px 4px; border: 0; border-radius: 6px; background: none; font: inherit; cursor: pointer; text-align: left; }
+.fs .slice:hover, .fs .slice.on { background: var(--accent-soft); }
+.fs .slice .seq { flex: none; width: 34px; font-size: 11px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; }
+.fs .slice .track { position: relative; flex: 1; height: 12px; background: #eceeea; border-radius: 3px; }
+.fs .slice .ghost, .fs .slice .seg { position: absolute; top: 0; bottom: 0; border-radius: 2px; min-width: 2px; }
+.fs .slice .ghost { background: repeating-linear-gradient(45deg, #c4c7c1 0 3px, #e1e3de 3px 6px); }
+.fs .slice .seg { background: var(--accent); }
+.fs .slice.down .seg { background: var(--bad); }
+.fs .objbox { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }

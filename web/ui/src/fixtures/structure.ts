@@ -1,0 +1,135 @@
+import type { FileDetail, FileEntry } from '../model/files'
+import { visibleSegments, type BlobStructure, type ObjectInfo, type SliceInfo, type TileDetail, type TileInfo } from '../model/structure'
+import { detailOk } from './files'
+
+const KiB = 1024
+const MiB = 1024 ** 2
+const GiB = 1024 ** 3
+const TILE = 64 * MiB
+const MAX_OBJECT = 8 * MiB
+const COMPACT_AT = 16
+
+/** 固定种子的随机数，让示意数据每次一样。 */
+function rng(seed: number) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+const hexId = (r: () => number) => Array.from({ length: 12 }, () => Math.floor(r() * 16).toString(16)).join('')
+
+const SEAGATE = '外置盘 Seagate-4T'
+const WD = '外置盘 WD-8T'
+
+/** 一格的情形：没写过；被改得很碎（待整理）；有 object 的副本只在离线的盘上（全部或一部分）。 */
+interface Cond { sparse?: boolean; frag?: boolean; lost?: 'some' | 'all' }
+interface Spec { id: string; size: number; cond: (index: number) => Cond }
+
+/** 一格的 slice 和 object：先是按 object 上限切开、互不重叠的一排，再叠上若干次小改动。 */
+function buildTile(spec: Spec, index: number): TileDetail {
+  const offset = index * TILE
+  const length = Math.min(TILE, spec.size - offset)
+  const c = spec.cond(index)
+  if (c.sparse) return { index, offset, length, slices: [], objects: [] }
+  const r = rng(index * 7919 + (spec.size % 100003))
+  const slices: SliceInfo[] = []
+  const objects: ObjectInfo[] = []
+  const add = (start: number, len: number) => {
+    const id = hexId(r)
+    const n = slices.length
+    const down = c.lost === 'all' || (c.lost === 'some' && n % 3 === 1)
+    slices.push({ seq: n + 1, start, length: len, objectId: id, objectOffset: 0 })
+    objects.push({
+      id,
+      size: len,
+      liveBytes: len,
+      replicas: down ? [{ location: WD, status: 'offline' }] : [{ location: SEAGATE, status: 'online' }, { location: WD, status: 'offline' }],
+    })
+  }
+  for (let p = 0; p < length; p += MAX_OBJECT) add(p, Math.min(MAX_OBJECT, length - p))
+  const edits = c.frag ? 17 + Math.floor(r() * 8) : r() < 0.35 ? 1 + Math.floor(r() * 3) : 0
+  for (let i = 0; i < edits; i++) {
+    const len = Math.min(length, Math.round((4 * KiB + r() * 1.5 * MiB) / KiB) * KiB)
+    add(Math.floor((r() * (length - len)) / KiB) * KiB, len)
+  }
+  const vis = visibleSegments(slices)
+  for (const sl of slices) {
+    const live = (vis.get(sl.seq) ?? []).reduce((n, [x, y]) => n + y - x, 0)
+    const o = objects.find((x) => x.id === sl.objectId)
+    if (o) o.liveBytes = live
+  }
+  return { index, offset, length, slices, objects }
+}
+
+/** 从一格的细节算出它在格子图里的状态：能不能读只看没被遮住的部分。 */
+function infoOf(t: TileDetail): TileInfo {
+  const vis = visibleSegments(t.slices)
+  let up = 0
+  let down = 0
+  let hidden = 0
+  let total = 0
+  for (const sl of t.slices) {
+    const v = (vis.get(sl.seq) ?? []).reduce((n, [a, b]) => n + b - a, 0)
+    const o = t.objects.find((x) => x.id === sl.objectId)
+    const ok = o?.replicas.some((r) => r.status === 'online')
+    if (v > 0) (ok ? (up += v) : (down += v))
+    hidden += sl.length - v
+    total += sl.length
+  }
+  const readable = down === 0 ? 'all' : up === 0 ? 'none' : 'partial'
+  return { index: t.index, slices: t.slices.length, readable, fragmented: t.slices.length >= COMPACT_AT || (total > 0 && hidden / total >= 0.25) }
+}
+
+function structureOf(spec: Spec): { structure: BlobStructure; tile: (i: number) => TileDetail } {
+  const n = Math.ceil(spec.size / TILE)
+  const tiles: TileInfo[] = Array.from({ length: n }, (_, i) => (spec.cond(i).sparse ? { index: i, slices: 0, readable: 'all', fragmented: false } : infoOf(buildTile(spec, i))))
+  return { structure: { blobId: spec.id, tileSize: TILE, maxObjectSize: MAX_OBJECT, compactAt: COMPACT_AT, tiles }, tile: (i) => buildTile(spec, i) }
+}
+
+const file = (name: string, size: number, mtime: number): FileEntry => ({ name, kind: 'file', size, mtime, health: { state: 'ok', have: 2, need: 2 } })
+const T = Date.UTC(2024, 9, 3)
+
+function make(name: string, path: string, size: number, cond: Spec['cond']) {
+  const b = structureOf({ id: `blob-${name}`, size, cond })
+  const detail: FileDetail = { ...detailOk, name, path, size, structure: b.structure }
+  return { detail, tile: b.tile }
+}
+
+export interface BlobFixture { detail: FileDetail; tile: (i: number) => TileDetail }
+
+/** 31 MiB：一个 tile，slice 是按 object 上限切开的几段。 */
+const small = make('IMG_2041.CR3', '/照片/2024/IMG_2041.CR3', 31.4 * MiB, () => ({}))
+/** 86 MiB：两个 tile，第二个被反复小改过，而且其中一部分 object 只在离线的盘上（又待整理、又部分可读）。 */
+const pano = make('全景.jpg', '/照片/2024/全景.jpg', 86.7 * MiB, (i) => (i === 1 ? { frag: true, lost: 'some' } : {}))
+/** 40 GiB：640 个 tile。第 96–110 格被改得很碎；第 300–329 格在离线的盘上；第 480–481 格两样都有；第 560–579 格部分可读；末尾一段没写过。 */
+const video = make('婚礼-4K.mov', '/视频/婚礼-4K.mov', 40 * GiB, (i) =>
+  i >= 612 ? { sparse: true }
+    : i >= 300 && i < 330 ? { lost: 'all' }
+    : i === 480 || i === 481 ? { frag: true, lost: 'all' }
+    : i >= 560 && i < 580 ? { lost: 'some' }
+    : i >= 96 && i < 111 ? { frag: true }
+    : {})
+/** 24 GiB 的虚拟机磁盘：大半没写过，写过的地方零散。 */
+const vm = make('win10.qcow2', '/视频/win10.qcow2', 24 * GiB, (i) =>
+  i < 40 ? {}
+    : i % 29 === 3 || (i > 200 && i < 214) ? (i % 2 ? { frag: true } : {})
+    : i % 7 === 0 ? {}
+    : { sparse: true })
+/** 1 TiB：16384 个 tile，超过一屏能一格一个铺开的上限，改按组缩小。 */
+const huge = make('备份-2023.img', '/视频/备份-2023.img', 1024 * GiB, (i) =>
+  i > 15000 ? { sparse: true }
+    : i % 2500 < 40 ? { frag: true }
+    : i >= 8000 && i < 8060 ? { lost: 'all' }
+    : i >= 8040 && i < 8048 ? { frag: true, lost: 'all' }
+    : i >= 12000 && i < 12010 ? { lost: 'some' }
+    : {})
+
+export const photoBlobs: Record<string, BlobFixture> = { [small.detail.name]: small, [pano.detail.name]: pano }
+export const videoBlobs: Record<string, BlobFixture> = { [video.detail.name]: video, [vm.detail.name]: vm, [huge.detail.name]: huge }
+
+export const photoEntries: FileEntry[] = [file('IMG_2041.CR3', 31.4 * MiB, T), file('全景.jpg', 86.7 * MiB, T)]
+export const videoEntries: FileEntry[] = [file('婚礼-4K.mov', 40 * GiB, T), file('win10.qcow2', 24 * GiB, T), file('备份-2023.img', 1024 * GiB, T)]

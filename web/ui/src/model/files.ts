@@ -1,4 +1,5 @@
 /** 文件页的数据形状。 */
+import type { BlobStructure } from './structure'
 
 /** 一个文件或目录的副本状况，用于列表里的标签。 */
 export type Health =
@@ -45,6 +46,8 @@ export interface FileDetail {
   owner: string
   mode: string
   checksum: string
+  /** 存储结构（高级）：tile、slice、object。目录没有。 */
+  structure?: BlobStructure
 }
 
 /** 某个目录里有数据只在离线的存储位置上。 */
