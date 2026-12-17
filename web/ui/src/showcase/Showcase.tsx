@@ -10,6 +10,7 @@ import { ForceRemoveDialog, AddLocationDialog, DrainDialog, EnablePreviewDialog,
 import { CreateStory, FileDetailStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
+import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
 import { photoBlobs, videoBlobs, videoEntries } from '../fixtures/structure'
 
@@ -24,6 +25,17 @@ interface Story { id: string; group: string; title: string; desc: string; el: Re
 const noop = () => {}
 const GiB = 1024 ** 3
 const MiB = 1024 ** 2
+
+/** 提示部件：收起、展开（靠左、靠右对齐）、较长的说明。 */
+function InfoTipShowcase() {
+  return (
+    <div className="fs" style={{ padding: '20px 20px 150px', display: 'flex', flexDirection: 'column', gap: 36 }}>
+      <div>收起：词的旁边有一个小“i”，点它、聚焦后回车、触屏点按都能展开。 <span className="chip warn"><i aria-hidden="true" />接入不上 17</span><InfoTip label="接入不上">所在的存储位置暂时读不到。</InfoTip></div>
+      <div>展开，说明框靠左：<InfoTip label="待整理" defaultOpen>这一格的 slice 太多，或被后来的写入遮住的部分太多，整理之后读起来更快、占的空间更少。</InfoTip></div>
+      <div style={{ textAlign: 'right' }}>展开，靠右（用在靠近右边缘的地方）：<InfoTip label="接入不上" align="right" defaultOpen>这份副本所在的存储位置暂时读不到：离线、需要登录，或读取时出了错。没读到内容，就没法判断副本有没有问题，所以既不算无误，也不算有问题。让存储位置恢复后再核对。</InfoTip></div>
+    </div>
+  )
+}
 
 const stories: Story[] = [
   { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间；快速开始还没做完。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
@@ -73,6 +85,7 @@ const stories: Story[] = [
   { id: 'dlg-ni-min', group: '对话框', title: '尚未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="指定存放位置" onClose={noop} /> },
   { id: 'dlg-ni-live', group: '对话框', title: '尚未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('指定存放位置')}>指定存放位置</button><NotImplementedHost /></div></div> },
   { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} globalDefault="20 GiB" onCancel={noop} onSave={noop} /> },
+  { id: 'part-infotip', group: '部件', title: '说明提示（小“i”）', desc: '用来解释界面里的状态词，触屏和键盘都能用：点一下展开，再点一下、按 Esc、点别处或焦点移走收起；鼠标移上去也会展开。不再只靠浏览器自带的悬停提示。文件详情里 tile 格子的说明（鼠标移上去立即显示）是另一种：格子太多，整个格子区共用一个说明框。', el: <InfoTipShowcase /> },
 ]
 
 function Item({ s }: { s: Story }) {

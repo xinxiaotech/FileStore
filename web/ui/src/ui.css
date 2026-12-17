@@ -162,6 +162,14 @@
 .fs .tile.r-partial { background: linear-gradient(135deg, var(--accent) 50%, var(--bad) 50%); }
 .fs .tile.r-none { background: var(--bad); background-image: linear-gradient(45deg, transparent 43%, #fff 43% 57%, transparent 57%), linear-gradient(-45deg, transparent 43%, #fff 43% 57%, transparent 57%); }
 .fs .tile.frag::after { content: ''; position: absolute; top: -1px; right: -1px; width: 7px; height: 7px; background: #f0a030; clip-path: polygon(0 0, 100% 0, 100% 100%); border-top-right-radius: 3px; }
+.fs .infotip { position: relative; display: inline-flex; align-items: center; vertical-align: middle; margin-left: 4px; }
+.fs .infotip > button { position: relative; width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid #8b9097; background: #fff; color: var(--muted); font: italic 700 11px/1 Georgia, serif; cursor: pointer; }
+.fs .infotip > button::after { content: ''; position: absolute; inset: -8px; }
+.fs .infotip > button:hover, .fs .infotip > button[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.fs .infotip > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fs .tippop { position: absolute; z-index: 30; top: calc(100% + 8px); width: max-content; max-width: min(260px, calc(100vw - 64px)); padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; box-shadow: 0 6px 20px rgba(29, 34, 39, .14); color: var(--fg); font: 400 12px/1.6 'Noto Sans SC', Inter, system-ui, sans-serif; text-align: left; white-space: normal; }
+.fs .tippop.left { left: -8px; }
+.fs .tippop.right { right: -8px; }
 .fs button.tile:hover, .fs button.tile:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 .fs button.tile.on { outline: 2px solid var(--fg); outline-offset: 2px; }
 .fs .tilepanel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }

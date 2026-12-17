@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 
 export type Kind = 'ok' | 'warn' | 'bad' | 'info' | 'mute'
 
@@ -148,5 +148,37 @@ export function Dialog({ title, tag, foot, children }: { title: string; tag?: Re
         <div className="dialog-foot">{foot}</div>
       </section>
     </div>
+  )
+}
+
+/**
+ * 词旁边的小“i”：点一下（键盘聚焦后按回车、触屏点按）展开一段说明，再点一下、按 Esc、点别处或焦点移走就收起；
+ * 鼠标移上去也会展开。用来解释界面里的状态词，不要只靠浏览器自带的悬停提示（触屏和键盘看不到）。
+ * align：说明框靠左对齐还是靠右对齐，按这个小“i”在页面里的位置选，免得伸出屏幕。
+ */
+export function InfoTip({ label, align = 'left', defaultOpen = false, children }: { label: string; align?: 'left' | 'right'; defaultOpen?: boolean; children: ReactNode }) {
+  const [pinned, setPinned] = useState(defaultOpen)
+  const [hover, setHover] = useState(false)
+  const box = useRef<HTMLSpanElement>(null)
+  const id = useId()
+  useEffect(() => {
+    if (!pinned) return
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setPinned(false) }
+    document.addEventListener('pointerdown', away)
+    return () => document.removeEventListener('pointerdown', away)
+  }, [pinned])
+  const open = pinned || hover
+  return (
+    <span
+      className="infotip"
+      ref={box}
+      onPointerEnter={(e) => e.pointerType === 'mouse' && setHover(true)}
+      onPointerLeave={() => setHover(false)}
+      onKeyDown={(e) => { if (e.key === 'Escape') { setPinned(false); setHover(false) } }}
+      onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPinned(false) }}
+    >
+      <button type="button" aria-label={`说明：${label}`} aria-expanded={open} aria-controls={id} onClick={() => setPinned((p) => !p)}>i</button>
+      {open && <span id={id} role="note" className={`tippop ${align}`}>{children}</span>}
+    </span>
   )
 }
