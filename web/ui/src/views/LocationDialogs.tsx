@@ -1,24 +1,7 @@
-import { useState, type ReactNode } from 'react'
+import { useState } from 'react'
 import { size } from '../format'
 import type { LocationInfo } from '../model/location'
-import { Check, Chip, Field, Kv, Note, Select } from './parts'
-
-function Dialog({ title, tag, foot, children }: { title: string; tag?: ReactNode; foot: ReactNode; children: ReactNode }) {
-  return (
-    <div className="fs">
-      <section className="dialog" role="dialog" aria-label={title}>
-        <div className="dialog-body">
-          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap' }}>
-            <h2 style={{ fontSize: 16 }}>{title}</h2>
-            {tag}
-          </div>
-          {children}
-        </div>
-        <div className="dialog-foot">{foot}</div>
-      </section>
-    </div>
-  )
-}
+import { Check, Chip, Dialog, Field, Kv, Note, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
 export function TakeOfflineDialog(p: {

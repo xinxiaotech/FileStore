@@ -132,3 +132,21 @@ export function PageHead({ title, lead, children }: { title: string; lead: React
     </header>
   )
 }
+
+/** 对话框的外壳：标题、可选标签、正文和底部按钮。遮罩和定位由使用它的地方负责。 */
+export function Dialog({ title, tag, foot, children }: { title: string; tag?: ReactNode; foot: ReactNode; children: ReactNode }) {
+  return (
+    <div className="fs">
+      <section className="dialog" role="dialog" aria-label={title}>
+        <div className="dialog-body">
+          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap' }}>
+            <h2 style={{ fontSize: 16 }}>{title}</h2>
+            {tag}
+          </div>
+          {children}
+        </div>
+        <div className="dialog-foot">{foot}</div>
+      </section>
+    </div>
+  )
+}

@@ -8,6 +8,8 @@ import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
 import { ForceRemoveDialog, AddLocationDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { CreateStory, FileDetailStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
+import { NotImplementedHost, notImplemented } from '../components/notImplemented'
+import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { photos2024 } from '../fixtures/files'
 import { photoBlobs, videoBlobs, videoEntries } from '../fixtures/structure'
 
@@ -67,6 +69,9 @@ const stories: Story[] = [
   { id: 'dlg-force', group: '对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-reject', group: '对话框', title: '上线被拒绝', desc: '身份标记不符。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ name: seagate.name, id: seagate.id }} dir="/mnt/wd8t" onClose={noop} onRetry={noop} /> },
   { id: 'dlg-action', group: '对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
+  { id: 'dlg-ni', group: '对话框', title: '尚未实现（带原因和替代做法）', desc: '点了后端还没有的操作时弹出，只说明现在做不了。', bare: true, el: <NotImplementedDialog feature="下线存储位置" reason="（这里写为什么还没有，示意文字）" alternative="（这里写现在能用的替代做法；没有就不写）" onClose={noop} /> },
+  { id: 'dlg-ni-min', group: '对话框', title: '尚未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="指定存放位置" onClose={noop} /> },
+  { id: 'dlg-ni-live', group: '对话框', title: '尚未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('指定存放位置')}>指定存放位置</button><NotImplementedHost /></div></div> },
   { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} globalDefault="20 GiB" onCancel={noop} onSave={noop} /> },
 ]
 
