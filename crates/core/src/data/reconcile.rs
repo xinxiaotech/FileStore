@@ -6,7 +6,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{BlobId, DataError, DataLayer, to16, ts};
+use super::{BlobId, DataError, DataLayer, is_intact, to16, ts};
 use crate::placement::plan;
 use crate::storage::{LocationId, ObjectId};
 
@@ -154,7 +154,7 @@ impl DataLayer {
             Err(crate::storage::StorageError::AlreadyExists) => {
                 let same = store
                     .get(object)
-                    .map(|d| d.len() as u64 == stored_size && crc32fast::hash(&d) == checksum)
+                    .map(|d| is_intact(&d, stored_size, checksum))
                     .unwrap_or(false);
                 if !same {
                     return Err(DataError::Corrupt(object));

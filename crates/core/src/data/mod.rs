@@ -949,7 +949,7 @@ impl DataLayer {
                     continue;
                 };
                 if let Ok(data) = store.get(object_id) {
-                    if data.len() as u64 == stored_size && crc32fast::hash(&data) == checksum {
+                    if is_intact(&data, stored_size, checksum) {
                         if r.cache {
                             self.touches
                                 .lock()
@@ -1131,6 +1131,11 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
         row.locations = replica_locations(c, row.object_id)?;
     }
     Ok(out)
+}
+
+/// 取回的 object 内容是否完好：大小和校验和都对得上。读取、检查、复制共用这一处。
+pub(crate) fn is_intact(data: &[u8], stored_size: u64, checksum: u32) -> bool {
+    data.len() as u64 == stored_size && crc32fast::hash(data) == checksum
 }
 
 /// 一份副本：所在位置，以及它现在是不是带有效期的缓存副本。

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::params;
 
-use super::{DataError, DataLayer, to16, ts};
+use super::{DataError, DataLayer, is_intact, to16, ts};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,7 +68,7 @@ impl DataLayer {
             };
             report.checked += 1;
             match store.get(object) {
-                Ok(data) if data.len() as u64 == size && crc32fast::hash(&data) == sum => {
+                Ok(data) if is_intact(&data, size, sum) => {
                     entry.0 += 1;
                 }
                 Ok(_) => report.corrupt.push((object, loc)),
