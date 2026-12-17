@@ -83,14 +83,13 @@ export function LocationsView(p: LocationsViewProps) {
                     <th>观察</th>
                     <th>空间</th>
                     <th>唯一副本</th>
-                    <th />
                   </tr>
                 </thead>
                 <tbody>
                   {p.locations.map((l) => (
-                    <tr key={l.id} className={l.id === p.selectedId ? 'selected' : ''}>
+                    <tr key={l.id} className={'pick' + (l.id === p.selectedId ? ' selected' : '')} onClick={() => p.onSelect(l.id)}>
                       <td>
-                        <div className="row-title">{l.name}</div>
+                        <button type="button" className="row-title row-pick" aria-label={`${l.name} 的详情`} aria-pressed={l.id === p.selectedId} onClick={(e) => { e.stopPropagation(); p.onSelect(l.id) }}>{l.name}</button>
                         <div className="muted">
                           {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '尚无标签'}
                         </div>
@@ -102,9 +101,6 @@ export function LocationsView(p: LocationsViewProps) {
                         <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
                       </td>
                       <td>{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
-                      <td>
-                        <button type="button" className="btn small" aria-label={`${l.name} 的详情`} onClick={() => p.onSelect(l.id)}>详情</button>
-                      </td>
                     </tr>
                   ))}
                 </tbody>
