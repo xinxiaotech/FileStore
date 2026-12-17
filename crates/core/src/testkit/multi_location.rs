@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 
-use crate::clock::{ManualClock, Timestamp};
+use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::placement::{
@@ -134,6 +134,35 @@ impl Multi {
                     m.entry(ObjectId(o.try_into().unwrap()))
                         .or_default()
                         .insert(LocationId(l.try_into().unwrap()));
+                }
+                Ok(m)
+            })
+            .unwrap()
+    }
+
+    /// 每份副本的最后核对时间（毫秒），没核对过的是 `None`。
+    pub fn verified_times(&self) -> BTreeMap<(ObjectId, LocationId), Option<i64>> {
+        self.meta
+            .with(|c| {
+                let mut stmt =
+                    c.prepare("SELECT object_id, location_id, verified_at FROM replicas")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })?;
+                let mut m = BTreeMap::new();
+                for row in rows {
+                    let (o, l, at) = row?;
+                    m.insert(
+                        (
+                            ObjectId(o.try_into().unwrap()),
+                            LocationId(l.try_into().unwrap()),
+                        ),
+                        at,
+                    );
                 }
                 Ok(m)
             })
@@ -698,4 +727,74 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 2));
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
+}
+
+#[test]
+fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_does_not() {
+    let m = Multi::new(3, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+    // 新写的副本没有核对过。
+    assert!(m.verified_times().values().all(|t| t.is_none()));
+
+    // 读成功的副本记下时间；写回之前元数据库里还没有。
+    m.clock.advance(Duration::from_secs(10));
+    assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+    assert!(m.verified_times().values().all(|t| t.is_none()));
+    let read_at = m.clock.now().0 as i64;
+    assert!(m.layer.flush_verified() > 0);
+    let after_read = m.verified_times();
+    assert!(after_read.values().any(|t| *t == Some(read_at)));
+
+    // 检查让所有通过的副本都更新；损坏的那份保持原值。
+    let (o, locs) = m.replicas().into_iter().next().unwrap();
+    let bad = *locs.iter().next().unwrap();
+    m.controls[bad.0[0] as usize - 1].overwrite_directly(o, b"garbage".to_vec());
+    m.clock.advance(Duration::from_secs(10));
+    let check_at = m.clock.now().0 as i64;
+    let r = m.layer.check(false).unwrap();
+    assert_eq!(r.corrupt, vec![(o, bad)]);
+    let after_check = m.verified_times();
+    for (k, t) in &after_check {
+        if *k == (o, bad) {
+            assert_eq!(*t, after_read[k], "损坏的副本不更新");
+        } else {
+            assert_eq!(*t, Some(check_at));
+        }
+    }
+}
+
+#[test]
+fn the_verified_time_never_goes_backwards() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    let (o, locs) = m.replicas().into_iter().next().unwrap();
+    let l = *locs.iter().next().unwrap();
+    m.clock.advance(Duration::from_secs(10));
+    m.layer.note_verified(o, l);
+    let newer = m.clock.now().0 as i64;
+    m.layer.flush_verified();
+    // 一条更早的记录晚到，不能把时间改小。
+    m.layer
+        .verified
+        .lock()
+        .unwrap()
+        .insert((o, l), Timestamp((newer - 5000) as u64));
+    m.layer.flush_verified();
+    assert_eq!(m.verified_times()[&(o, l)], Some(newer));
+}
+
+#[test]
+fn a_verified_record_for_a_removed_replica_is_dropped_without_error() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    let (o, _) = m.replicas().into_iter().next().unwrap();
+    m.layer.note_verified(o, lid(7));
+    assert_eq!(m.layer.flush_verified(), 0);
+    assert_eq!(m.layer.flush_verified(), 0);
 }

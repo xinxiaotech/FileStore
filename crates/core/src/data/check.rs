@@ -70,6 +70,7 @@ impl DataLayer {
             match store.get(object) {
                 Ok(data) if is_intact(&data, size, sum) => {
                     entry.0 += 1;
+                    self.note_verified(object, loc);
                 }
                 Ok(_) => report.corrupt.push((object, loc)),
                 Err(StorageError::NotFound) => report.missing.push((object, loc)),
@@ -80,6 +81,7 @@ impl DataLayer {
                 }
             }
         }
+        self.flush_verified();
         for (object, (good, unknown)) in &tally {
             if *good == 0 && *unknown == 0 {
                 report.lost.push(*object);

@@ -136,6 +136,8 @@ pub struct DataLayer {
     dirty_drained: std::sync::Condvar,
     /// 最近从缓存副本读取的时间，批量写进元数据库续期。
     touches: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
+    /// 副本最后一次通过核对的时间，批量写进元数据库（`replicas.verified_at`）。
+    pub(crate) verified: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
@@ -177,6 +179,7 @@ impl DataLayer {
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
+            verified: Mutex::default(),
             cache_jobs: Mutex::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
@@ -950,6 +953,7 @@ impl DataLayer {
                 };
                 if let Ok(data) = store.get(object_id) {
                     if is_intact(&data, stored_size, checksum) {
+                        self.note_verified(object_id, r.loc);
                         if r.cache {
                             self.touches
                                 .lock()
@@ -1131,6 +1135,46 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
         row.locations = replica_locations(c, row.object_id)?;
     }
     Ok(out)
+}
+
+impl DataLayer {
+    /// 记下一份副本刚刚通过核对；由 `flush_verified` 批量写回。
+    pub(crate) fn note_verified(&self, object: ObjectId, loc: LocationId) {
+        self.verified
+            .lock()
+            .unwrap()
+            .insert((object, loc), self.clock.now());
+    }
+
+    /// 把记下的核对时间写进元数据库，只增不减。返回更新的行数。
+    /// 没写进去的（副本已被移除等）直接丢弃：最坏只是之后多核对一次。
+    pub fn flush_verified(&self) -> usize {
+        let pending: Vec<_> = std::mem::take(&mut *self.verified.lock().unwrap())
+            .into_iter()
+            .collect();
+        if pending.is_empty() {
+            return 0;
+        }
+        self.meta
+            .with(|c| {
+                let tx = c.transaction()?;
+                let mut n = 0;
+                {
+                    let mut stmt = tx.prepare(
+                        "UPDATE replicas SET verified_at=?1
+                         WHERE object_id=?2 AND location_id=?3
+                           AND (verified_at IS NULL OR verified_at < ?1)",
+                    )?;
+                    for ((object, loc), at) in &pending {
+                        n +=
+                            stmt.execute(params![ts(*at), object.0.as_slice(), loc.0.as_slice()])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(n)
+            })
+            .unwrap_or(0)
+    }
 }
 
 /// 取回的 object 内容是否完好：大小和校验和都对得上。读取、检查、复制共用这一处。

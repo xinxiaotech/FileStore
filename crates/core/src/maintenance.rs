@@ -110,6 +110,7 @@ impl Maintainer {
                 // 读缓存：建排队的缓存副本、给读过的缓存副本续期、淘汰过期的。
                 layer.run_cache_jobs(16);
                 layer.flush_touches();
+                layer.flush_verified();
                 if last_evict.elapsed() >= opts.reclaim_every {
                     last_evict = Instant::now();
                     match layer.evict_expired() {
@@ -126,6 +127,8 @@ impl Maintainer {
                     }
                 }
             }
+            // 停止前把还没写回的核对时间写回。
+            layer.flush_verified();
             done2.store(true, Ordering::SeqCst);
         });
         Maintainer {

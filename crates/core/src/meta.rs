@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS params(
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS replicas(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
     expire_at INTEGER,
+    verified_at INTEGER,
     PRIMARY KEY(object_id, location_id)
 );
 CREATE TABLE IF NOT EXISTS locations(
@@ -113,6 +114,17 @@ fn migrate(conn: &Connection, from: i64) -> Result<(), DataError> {
         )?;
         if has == 0 {
             conn.execute_batch("ALTER TABLE inodes ADD COLUMN rdev INTEGER NOT NULL DEFAULT 0")?;
+        }
+    }
+    // 版本 3：副本记录最后核对时间。
+    if from < 3 {
+        let has: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('replicas') WHERE name='verified_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has == 0 {
+            conn.execute_batch("ALTER TABLE replicas ADD COLUMN verified_at INTEGER")?;
         }
     }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
@@ -282,6 +294,33 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, rdev), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn a_version_2_database_gets_the_verified_time_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE params(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE replicas(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   expire_at INTEGER, PRIMARY KEY(object_id, location_id));
+                 INSERT INTO replicas VALUES(x'01', x'02', NULL);
+                 PRAGMA user_version=2;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, at): (i64, Option<i64>) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT verified_at FROM replicas", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, at), (SCHEMA_VERSION, None));
     }
 
     #[test]
