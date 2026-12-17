@@ -30,12 +30,17 @@ export interface FilesViewProps {
   selected?: string
   detail?: FileDetail
   offline?: OfflineNotice
+  /** 打开完整详情页（含存储结构）。 */
+  onOpenDetail?: () => void
+  /** 进入所选目录（双击或回车）。 */
+  onEnter?: (name: string) => void
   onOpenDir: (pathIndex: number) => void
   onSelect: (name: string) => void
   onAction: (action: 'download' | 'rename' | 'move' | 'place' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
 
 export function FilesView(p: FilesViewProps) {
+  const selectedDir = p.entries.find((e) => e.name === p.selected && e.kind === 'dir')
   return (
     <div className="fs">
       <PageHead title="文件" lead="浏览、上传、下载和整理。离线存储位置上的数据会灰显，名字、大小和属性照常可看。">
@@ -73,9 +78,20 @@ export function FilesView(p: FilesViewProps) {
                   {p.entries.map((e) => {
                     const h = health(e.health)
                     return (
-                      <tr key={e.name} className={(e.name === p.selected ? 'selected ' : '') + (e.health.state === 'unreadable' ? 'dim' : '')}>
+                      <tr
+                        key={e.name}
+                        className={'pick ' + (e.name === p.selected ? 'selected ' : '') + (e.health.state === 'unreadable' ? 'dim' : '')}
+                        onClick={() => p.onSelect(e.name)}
+                        onDoubleClick={() => e.kind === 'dir' && p.onEnter?.(e.name)}
+                      >
                         <td>
-                          <button type="button" className="btn small" style={{ border: 0, background: 'none', minHeight: 32, padding: 0, textAlign: 'left' }} onClick={() => p.onSelect(e.name)}>
+                          <button
+                            type="button"
+                            className="row-pick"
+                            style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 32 }}
+                            aria-pressed={e.name === p.selected}
+                            onKeyDown={(ev) => { if (ev.key === 'Enter' && e.kind === 'dir') { ev.preventDefault(); p.onEnter?.(e.name) } }}
+                          >
                             <KindIcon kind={e.kind} />
                             {e.name}
                           </button>
@@ -91,10 +107,27 @@ export function FilesView(p: FilesViewProps) {
             </div>
           </Card>
         </div>
+        {!p.detail && selectedDir && (
+          <aside className="side-detail">
+            <Card title="详情" right={<Chip kind="info">已选 1 项</Chip>}>
+              <div className="stack" style={{ gap: 14 }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-all' }}>{selectedDir.name}</div>
+                  <span className="muted">目录 · {health(selectedDir.health).text}</span>
+                </div>
+                <div className="row">
+                  <button type="button" className="btn primary" onClick={() => p.onEnter?.(selectedDir.name)}>打开</button>
+                  <button type="button" className="btn" onClick={() => p.onAction('rename', selectedDir.name)}>改名</button>
+                  <button type="button" className="btn danger" onClick={() => p.onAction('delete', selectedDir.name)}>删除</button>
+                </div>
+              </div>
+            </Card>
+          </aside>
+        )}
         {p.detail && (
           <aside className="side-detail">
             <Card title="详情" right={<Chip kind="info">已选 1 项</Chip>}>
-              <FileDetailPanel d={p.detail} onAction={p.onAction} />
+              <FileDetailPanel d={p.detail} onAction={p.onAction} onOpenDetail={p.onOpenDetail} />
             </Card>
           </aside>
         )}
@@ -103,55 +136,90 @@ export function FilesView(p: FilesViewProps) {
   )
 }
 
-function FileDetailPanel({ d, onAction }: { d: FileDetail; onAction: FilesViewProps['onAction'] }) {
-  const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
+type Action = (action: 'download' | 'rename' | 'move' | 'place' | 'delete', name: string) => void
+const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
+
+export function FileHeading({ d }: { d: FileDetail }) {
+  return (
+    <div>
+      <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-all' }}>{d.name}</div>
+      <span className="muted">{d.path} · {size(d.size)}</span>
+    </div>
+  )
+}
+
+export function PlacementBlock({ d }: { d: FileDetail }) {
+  return (
+    <div>
+      <div className="label">放置状态</div>
+      <div className="stack" style={{ gap: 0 }}>
+        {d.placement.map((r) => (
+          <div key={r.requirement} style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
+            <div>{r.requirement}</div>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <span className="muted">需要 {r.need} · 已有 {r.have} · 在线</span>
+              <Chip kind={r.online >= r.need ? 'ok' : 'warn'}>{r.online + (r.onlineNote ? ` · ${r.onlineNote}` : '')}</Chip>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function ReplicaBlock({ d }: { d: FileDetail }) {
+  return (
+    <div>
+      <div className="label">副本所在位置</div>
+      <div className="stack" style={{ gap: 8 }}>
+        {d.replicas.map((r) => (
+          <div className="row" key={r.location}>
+            <Chip kind={r.role === 'cache' ? 'info' : roleKind[r.status]}>{r.location}</Chip>
+            <span className="muted">{r.note}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function MetaBlock({ d }: { d: FileDetail }) {
+  return (
+    <Kv
+      label={84}
+      rows={[
+        ['策略来源', d.policySource],
+        ['手动指令', d.manualOverride ?? <span className="muted" key="m">无</span>],
+        ['所有者', `${d.owner} · ${d.mode}`],
+        ['校验', d.checksum],
+      ]}
+    />
+  )
+}
+
+export function ActionBar({ d, onAction }: { d: FileDetail; onAction: Action }) {
+  return (
+    <div className="row">
+      <button type="button" className="btn primary" onClick={() => onAction('download', d.name)}>下载</button>
+      <button type="button" className="btn" onClick={() => onAction('rename', d.name)}>改名</button>
+      <button type="button" className="btn" onClick={() => onAction('move', d.name)}>移动</button>
+      <button type="button" className="btn" onClick={() => onAction('place', d.name)}>指定存放位置</button>
+      <button type="button" className="btn danger" onClick={() => onAction('delete', d.name)}>删除</button>
+    </div>
+  )
+}
+
+function FileDetailPanel({ d, onAction, onOpenDetail }: { d: FileDetail; onAction: Action; onOpenDetail?: () => void }) {
   return (
     <div className="stack" style={{ gap: 14 }}>
-      <div>
-        <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-all' }}>{d.name}</div>
-        <span className="muted">{d.path} · {size(d.size)}</span>
-      </div>
-      <div>
-        <div className="label">放置状态</div>
-        <div className="stack" style={{ gap: 0 }}>
-          {d.placement.map((r) => (
-            <div key={r.requirement} style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
-              <div>{r.requirement}</div>
-              <div className="row" style={{ marginTop: 6, gap: 6 }}>
-                <span className="muted">需要 {r.need} · 已有 {r.have} · 在线</span>
-                <Chip kind={r.online >= r.need ? 'ok' : 'warn'}>{r.online + (r.onlineNote ? ` · ${r.onlineNote}` : '')}</Chip>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-      <div>
-        <div className="label">副本所在位置</div>
-        <div className="stack" style={{ gap: 8 }}>
-          {d.replicas.map((r) => (
-            <div className="row" key={r.location}>
-              <Chip kind={r.role === 'cache' ? 'info' : roleKind[r.status]}>{r.location}</Chip>
-              <span className="muted">{r.note}</span>
-            </div>
-          ))}
-        </div>
-      </div>
-      <Kv
-        label={84}
-        rows={[
-          ['策略来源', d.policySource],
-          ['手动指令', d.manualOverride ?? <span className="muted" key="m">无</span>],
-          ['所有者', `${d.owner} · ${d.mode}`],
-          ['校验', d.checksum],
-        ]}
-      />
-      <div className="row">
-        <button type="button" className="btn primary" onClick={() => onAction('download', d.name)}>下载</button>
-        <button type="button" className="btn" onClick={() => onAction('rename', d.name)}>改名</button>
-        <button type="button" className="btn" onClick={() => onAction('move', d.name)}>移动</button>
-        <button type="button" className="btn" onClick={() => onAction('place', d.name)}>指定存放位置</button>
-        <button type="button" className="btn danger" onClick={() => onAction('delete', d.name)}>删除</button>
-      </div>
+      <FileHeading d={d} />
+      <PlacementBlock d={d} />
+      <ReplicaBlock d={d} />
+      <MetaBlock d={d} />
+      {d.structure && onOpenDetail && (
+        <p style={{ margin: 0 }}><a href="#detail" onClick={(e) => { e.preventDefault(); onOpenDetail() }}>查看完整详情（存储结构）→</a></p>
+      )}
+      <ActionBar d={d} onAction={onAction} />
     </div>
   )
 }
