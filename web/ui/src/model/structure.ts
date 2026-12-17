@@ -40,11 +40,15 @@ export interface SliceInfo {
 export interface ObjectReplica {
   location: string
   status: 'online' | 'offline'
+  /** 这份副本最后一次通过校验的时间（毫秒时间戳）；null 表示没核对过。存在元数据库里，存储位置离线时也有。 */
+  verifiedAt: number | null
 }
 
 export interface ObjectInfo {
   id: string
   size: number
+  /** 校验和算法，如 CRC32。每个 object 各记各的，以后换算法时旧 object 仍按旧的校验。 */
+  checksumAlgo: string
   /** 仍被 slice 引用的字节数；小于 size 说明有一部分被遮住了。 */
   liveBytes: number
   replicas: ObjectReplica[]

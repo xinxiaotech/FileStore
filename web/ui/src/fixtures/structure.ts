@@ -1,6 +1,7 @@
 import type { FileDetail, FileEntry } from '../model/files'
 import { visibleSegments, type BlobStructure, type ObjectInfo, type SliceInfo, type TileDetail, type TileInfo } from '../model/structure'
 import { detailOk } from './files'
+import { NOW } from './locations'
 
 const KiB = 1024
 const MiB = 1024 ** 2
@@ -25,6 +26,12 @@ const hexId = (r: () => number) => Array.from({ length: 12 }, () => Math.floor(r
 const SEAGATE = '外置盘 Seagate-4T'
 const WD = '外置盘 WD-8T'
 
+/** 由 id 定下的核对时间：约一成没核对过，其余是 1 到 40 天前；每份副本各自一个值。 */
+function verifiedAt(id: string, salt: number): number | null {
+  const h = [...id].reduce((a, ch) => (Math.imul(a, 31) + ch.charCodeAt(0) + salt) >>> 0, 7)
+  return h % 10 === 0 ? null : NOW - (1 + (h >>> 4) % 40) * 24 * 3600_000
+}
+
 /** 一格的情形：没写过；被改得很碎（待整理）；有 object 的副本只在离线的盘上（全部或一部分）。 */
 interface Cond { sparse?: boolean; frag?: boolean; lost?: 'some' | 'all' }
 interface Spec { id: string; size: number; cond: (index: number) => Cond }
@@ -46,8 +53,11 @@ function buildTile(spec: Spec, index: number): TileDetail {
     objects.push({
       id,
       size: len,
+      checksumAlgo: 'CRC32',
       liveBytes: len,
-      replicas: down ? [{ location: WD, status: 'offline' }] : [{ location: SEAGATE, status: 'online' }, { location: WD, status: 'offline' }],
+      replicas: down
+        ? [{ location: WD, status: 'offline', verifiedAt: verifiedAt(id, 2) }]
+        : [{ location: SEAGATE, status: 'online', verifiedAt: verifiedAt(id, 1) }, { location: WD, status: 'offline', verifiedAt: verifiedAt(id, 2) }],
     })
   }
   for (let p = 0; p < length; p += MAX_OBJECT) add(p, Math.min(MAX_OBJECT, length - p))

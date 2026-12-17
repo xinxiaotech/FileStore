@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { size } from '../format'
+import { size, span } from '../format'
 import { visibleSegments, type BlobStructure, type Readable, type TileDetail, type TileInfo } from '../model/structure'
 import { Chip } from './parts'
 
@@ -20,9 +20,11 @@ export interface BlobStructureProps {
   /** 选中格子的细节；由使用者按 onSelectTile 取来。 */
   tile?: TileDetail
   onSelectTile: (index: number | undefined) => void
+  /** 当前时间（毫秒），用来写“核对于几天前”。 */
+  now: number
 }
 
-export function BlobStructurePanel({ s, tile, onSelectTile }: BlobStructureProps) {
+export function BlobStructurePanel({ s, tile, onSelectTile, now }: BlobStructureProps) {
   const n = (f: (t: TileInfo) => boolean) => s.tiles.filter(f).length
   return (
     <div className="stack" style={{ gap: 14 }}>
@@ -37,7 +39,7 @@ export function BlobStructurePanel({ s, tile, onSelectTile }: BlobStructureProps
         <span className="legend"><i className="tile r-all frag" aria-hidden="true" />右上角橙色：待整理 {n((t) => t.fragmented)}</span>
       </div>
       <TileMap tiles={s.tiles} selected={tile?.index} onSelect={onSelectTile} />
-      {tile ? <TilePanel key={tile.index} t={tile} compactAt={s.compactAt} /> : <div className="muted">点一格看它的 slice。</div>}
+      {tile ? <TilePanel key={tile.index} t={tile} compactAt={s.compactAt} now={now} /> : <div className="muted">点一格看它的 slice。</div>}
     </div>
   )
 }
@@ -103,7 +105,7 @@ function TileMap({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: 
 
 const hex = (id: string) => id.slice(0, 6)
 
-function TilePanel({ t, compactAt }: { t: TileDetail; compactAt: number }) {
+function TilePanel({ t, compactAt, now }: { t: TileDetail; compactAt: number; now: number }) {
   const [sel, setSel] = useState<number | undefined>(t.slices[0]?.seq)
   const vis = visibleSegments(t.slices)
   const rows = [...t.slices].sort((a, b) => a.seq - b.seq)
@@ -162,11 +164,17 @@ function TilePanel({ t, compactAt }: { t: TileDetail; compactAt: number }) {
                   <dt>object 范围</dt><dd>object 内 {size(slice.objectOffset)} 起</dd>
                   <dt>object 大小</dt><dd>{size(obj.size)}</dd>
                   <dt>仍在用</dt><dd>{size(obj.liveBytes)}（{Math.round((obj.liveBytes / obj.size) * 100)}%）</dd>
-                  <dt>副本</dt>
-                  <dd className="row" style={{ gap: 6 }}>
-                    {obj.replicas.map((r) => <Chip key={r.location} kind={r.status === 'online' ? 'ok' : 'bad'}>{r.location}{r.status === 'offline' ? ' · 离线' : ''}</Chip>)}
-                  </dd>
+                  <dt>校验和</dt><dd>{obj.checksumAlgo}</dd>
                 </dl>
+                <div className="label" style={{ margin: '10px 0 6px' }}>副本</div>
+                <div className="stack" style={{ gap: 6 }}>
+                  {obj.replicas.map((r) => (
+                    <div className="row" key={r.location} style={{ gap: 8 }}>
+                      <Chip kind={r.status === 'online' ? 'ok' : 'bad'}>{r.location}{r.status === 'offline' ? ' · 离线' : ''}</Chip>
+                      <span className="muted">{r.verifiedAt == null ? '没核对过' : `核对于 ${span(now - r.verifiedAt)}前`}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : <div className="muted">点左边一条 slice，这里显示它指向的 object。</div>}
           </div>

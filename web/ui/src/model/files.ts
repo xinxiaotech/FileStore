@@ -45,7 +45,6 @@ export interface FileDetail {
   manualOverride: string | null
   owner: string
   mode: string
-  checksum: string
   /** 存储结构（高级）：tile、slice、object。目录没有。 */
   structure?: BlobStructure
 }

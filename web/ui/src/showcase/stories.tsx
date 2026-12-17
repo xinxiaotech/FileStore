@@ -98,6 +98,7 @@ export function FileDetailStory({ blob, firstTile }: { blob: BlobFixture; firstT
         detail={blob.detail}
         tile={tile == null ? undefined : blob.tile(tile)}
         onSelectTile={setTile}
+        now={NOW}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
       />

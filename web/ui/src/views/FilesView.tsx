@@ -191,7 +191,6 @@ export function MetaBlock({ d }: { d: FileDetail }) {
         ['策略来源', d.policySource],
         ['手动指令', d.manualOverride ?? <span className="muted" key="m">无</span>],
         ['所有者', `${d.owner} · ${d.mode}`],
-        ['校验', d.checksum],
       ]}
     />
   )

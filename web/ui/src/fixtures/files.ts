@@ -28,7 +28,7 @@ export const detailOk: FileDetail = {
     { requirement: '1 of media=cloud', need: 1, have: 1, online: 0, onlineNote: '暂不可用' },
   ],
   replicas: [
-    { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久 · 校验 3 天前' },
+    { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
     { location: '外置盘 WD-8T', role: 'persistent', status: 'offline', note: '持久 · 离线' },
     { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 12 天后到期' },
     { location: '网盘', role: 'persistent', status: 'needs-action', note: '持久 · 需要登录' },
@@ -37,5 +37,4 @@ export const detailOk: FileDetail = {
   manualOverride: null,
   owner: 'user',
   mode: '0644',
-  checksum: 'CRC32 通过',
 }
