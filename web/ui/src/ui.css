@@ -80,6 +80,9 @@
 .fs .fsbox .small { font-size: 11px; color: #aeb4ba; margin-top: 2px; word-break: break-all; }
 .fs .fsbox .fsname { font-size: 14px; font-weight: 600; margin-top: 2px; }
 .fs .navlist { display: flex; flex-direction: column; gap: 2px; }
+.fs a { color: var(--accent); text-decoration: none; }
+.fs a:hover { text-decoration: underline; }
+.fs a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 .fs .navlist a { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border-radius: 8px; color: #c9cdd1; text-decoration: none; }
 .fs .navlist a:hover { background: #2a3138; }
 .fs .navlist a:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
