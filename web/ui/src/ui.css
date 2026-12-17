@@ -29,6 +29,14 @@
 .fs .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .fs .btn.danger { color: var(--bad); border-color: #d9a8a3; }
 .fs .btn.danger-fill { background: var(--bad); border-color: var(--bad); color: #fff; }
+.fs .infotip { position: relative; display: inline-flex; align-items: center; vertical-align: middle; margin-left: 4px; }
+.fs .infotip > button { position: relative; width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid #8b9097; background: #fff; color: var(--muted); font: italic 700 11px/1 Georgia, serif; cursor: pointer; }
+.fs .infotip > button::after { content: ''; position: absolute; inset: -8px; }
+.fs .infotip > button:hover, .fs .infotip > button[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.fs .infotip > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fs .tippop { position: absolute; z-index: 30; top: calc(100% + 8px); width: max-content; max-width: min(260px, calc(100vw - 64px)); padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; box-shadow: 0 6px 20px rgba(29, 34, 39, .14); color: var(--fg); font: 400 12px/1.6 'Noto Sans SC', Inter, system-ui, sans-serif; text-align: left; white-space: normal; }
+.fs .tippop.left { left: -8px; }
+.fs .tippop.right { right: -8px; }
 .fs .btn.small { min-height: 32px; padding: 0 10px; font-size: 12px; }
 
 .fs .chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; line-height: 20px; font-weight: 500; white-space: nowrap; }
@@ -162,14 +170,16 @@
 .fs .tile.r-partial { background: linear-gradient(135deg, var(--accent) 50%, var(--bad) 50%); }
 .fs .tile.r-none { background: var(--bad); background-image: linear-gradient(45deg, transparent 43%, #fff 43% 57%, transparent 57%), linear-gradient(-45deg, transparent 43%, #fff 43% 57%, transparent 57%); }
 .fs .tile.frag::after { content: ''; position: absolute; top: -1px; right: -1px; width: 7px; height: 7px; background: #f0a030; clip-path: polygon(0 0, 100% 0, 100% 100%); border-top-right-radius: 3px; }
-.fs .infotip { position: relative; display: inline-flex; align-items: center; vertical-align: middle; margin-left: 4px; }
-.fs .infotip > button { position: relative; width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid #8b9097; background: #fff; color: var(--muted); font: italic 700 11px/1 Georgia, serif; cursor: pointer; }
-.fs .infotip > button::after { content: ''; position: absolute; inset: -8px; }
-.fs .infotip > button:hover, .fs .infotip > button[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-.fs .infotip > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.fs .tippop { position: absolute; z-index: 30; top: calc(100% + 8px); width: max-content; max-width: min(260px, calc(100vw - 64px)); padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; box-shadow: 0 6px 20px rgba(29, 34, 39, .14); color: var(--fg); font: 400 12px/1.6 'Noto Sans SC', Inter, system-ui, sans-serif; text-align: left; white-space: normal; }
-.fs .tippop.left { left: -8px; }
-.fs .tippop.right { right: -8px; }
+.fs .btn.small { min-height: 32px; padding: 0 10px; font-size: 12px; }
+.fs .btn.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+/* 核对状态：靠图案区分，不只靠颜色 */
+.fs .tile.v-pending { background: #d9dad4; }
+.fs .tile.v-checking { background: repeating-linear-gradient(45deg, var(--accent) 0 3px, #cfe0e8 3px 6px); border-color: var(--accent); }
+.fs .tile.v-ok { background: var(--ok); }
+.fs .tile.v-problem { background: var(--bad); background-image: radial-gradient(circle, #fff 0 2px, transparent 2.6px); }
+.fs .tile.v-unreachable { background: repeating-linear-gradient(135deg, #e0a63a 0 3px, #fff3d6 3px 6px); border-color: #b87f1c; }
+.fs .tile.v-refill { background: #fff; border: 2px solid #c27a10; }
+.fs .vprob { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line-soft); font-size: 13px; }
 .fs button.tile:hover, .fs button.tile:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 .fs button.tile.on { outline: 2px solid var(--fg); outline-offset: 2px; }
 .fs .tilepanel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
@@ -183,6 +193,24 @@
 .fs .slice .ghost { background: repeating-linear-gradient(45deg, #c4c7c1 0 3px, #e1e3de 3px 6px); }
 .fs .slice .seg { background: var(--accent); }
 .fs .slice.down .seg { background: var(--bad); }
+.fs .slice.v-ok .seg { background: var(--ok); }
+.fs .slice.v-pending .seg { background: #b9bbb4; }
+.fs .slice.v-checking .seg { background: repeating-linear-gradient(45deg, var(--accent) 0 3px, #cfe0e8 3px 6px); }
+.fs .slice.v-problem .seg { background: var(--bad); }
+.fs .slice.v-unreachable .seg { background: repeating-linear-gradient(135deg, #e0a63a 0 3px, #fff3d6 3px 6px); }
+.fs .slice.v-refill .seg { background: #fff; box-shadow: inset 0 0 0 2px #c27a10; }
+.fs .slice .seq .mk { margin-left: 2px; color: var(--bad); }
+.fs .slice.v-unreachable .seq .mk, .fs .slice.v-refill .seq .mk { color: var(--warn); }
+.fs i.sw { display: inline-block; width: 18px; height: 8px; border-radius: 2px; flex: none; }
+.fs i.sw.seg { background: var(--accent); }
+.fs i.sw.seg.bad { background: var(--bad); }
+.fs i.sw.ghost { background: repeating-linear-gradient(45deg, #c4c7c1 0 3px, #e1e3de 3px 6px); }
+.fs i.sw.v-ok { background: var(--ok); }
+.fs i.sw.v-pending { background: #b9bbb4; }
+.fs i.sw.v-checking { background: repeating-linear-gradient(45deg, var(--accent) 0 3px, #cfe0e8 3px 6px); }
+.fs i.sw.v-problem { background: var(--bad); }
+.fs i.sw.v-unreachable { background: repeating-linear-gradient(135deg, #e0a63a 0 3px, #fff3d6 3px 6px); }
+.fs i.sw.v-refill { background: #fff; box-shadow: inset 0 0 0 2px #c27a10; }
 .fs .objbox { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
 
 /* 遮罩：盖住整个页面，把对话框摆在中间 */

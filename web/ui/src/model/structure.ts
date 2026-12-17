@@ -1,3 +1,5 @@
+import type { ReplicaCheck } from './verify'
+
 /** 文件的存储结构：blob 的 tile、tile 里的 slice、slice 指向的 object。只读。 */
 
 /**
@@ -42,6 +44,8 @@ export interface ObjectReplica {
   status: 'online' | 'offline'
   /** 这份副本最后一次通过校验的时间（毫秒时间戳）；null 表示没核对过。存在元数据库里，存储位置离线时也有。 */
   verifiedAt: number | null
+  /** 正在或刚做过核对时的状态；没有核对任务、或这个 object 被完全遮住（不核对）时为空。 */
+  check?: ReplicaCheck
 }
 
 export interface ObjectInfo {

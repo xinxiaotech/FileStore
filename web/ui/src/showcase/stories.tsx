@@ -6,6 +6,8 @@ import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
 import { firstWritten } from '../model/structure'
+import type { VerifyFixture } from '../fixtures/verify'
+import type { ColorBy } from '../views/BlobStructure'
 import { FileDetailView } from '../views/FileDetailView'
 import { ACTION_LABEL, type LocationInfo } from '../model/location'
 import type { MountsData } from '../model/mounts'
@@ -99,6 +101,29 @@ export function FileDetailStory({ blob, firstTile }: { blob: BlobFixture; firstT
         tile={tile == null ? undefined : blob.tile(tile)}
         onSelectTile={setTile}
         now={NOW}
+        onBack={() => setLast('返回文件列表')}
+        onAction={(a) => setLast(a)}
+      />
+    </Framed>
+  )
+}
+
+/** 文件详情页加核对：格子可以按“能不能读”或“核对状态”着色，左边是核对的控制和结果。 */
+export function FileVerifyStory({ blob, v, firstTile }: { blob: BlobFixture; v: VerifyFixture; firstTile?: number }) {
+  const [tile, setTile] = useState<number | undefined>(firstTile ?? v.run.problems[0]?.tile ?? firstWritten(blob.detail.structure!))
+  const [by, setBy] = useState<ColorBy>(v.run.phase === 'idle' ? 'read' : 'verify')
+  const [last, setLast] = useState('')
+  return (
+    <Framed active="files" last={last}>
+      <FileDetailView
+        detail={blob.detail}
+        tile={tile == null ? undefined : v.tile(tile)}
+        onSelectTile={setTile}
+        now={NOW}
+        verify={v.run}
+        colorBy={by}
+        onColorBy={setBy}
+        onVerify={(a) => setLast(a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '尝试修复')}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
       />

@@ -1,19 +1,35 @@
-import { useState } from 'react'
+import { createContext, useContext, useState } from 'react'
 import { size, span } from '../format'
-import { visibleSegments, type BlobStructure, type Readable, type TileDetail, type TileInfo } from '../model/structure'
-import { Chip } from './parts'
+import { visibleSegments, type BlobStructure, type ObjectInfo, type Readable, type TileDetail, type TileInfo } from '../model/structure'
+import { REPLICA_CHECK_TEXT, TILE_CHECK_TEXT, tileCheckOf, worstCheck, type ReplicaCheck, type TileCheck } from '../model/verify'
+import { Chip, type Kind } from './parts'
+import { UnreachableTip } from './VerifyTips'
 
 const READ_TEXT: Record<Readable, string> = { all: '可读', partial: '部分可读', none: '暂不可读' }
 /** 格子数不超过这个就一格一个 tile 全铺开；超过才按组缩小。 */
 export const MAX_CELLS = 1500
 
-function cellClass(t: Pick<TileInfo, 'slices' | 'readable' | 'fragmented'>) {
-  return t.slices === 0 ? 'sparse' : `r-${t.readable}${t.fragmented ? ' frag' : ''}`
+/** 格子按什么着色：能不能读，还是核对状态。 */
+export type ColorBy = 'read' | 'verify'
+
+function cellClass(t: Pick<TileInfo, 'slices' | 'readable' | 'fragmented'>, check?: TileCheck | null, by: ColorBy = 'read') {
+  if (t.slices === 0) return 'sparse'
+  if (by === 'verify' && check) return `v-${check}`
+  return `r-${t.readable}${t.fragmented ? ' frag' : ''}`
 }
-function cellText(t: TileInfo) {
+function cellText(t: TileInfo, check: TileCheck | null | undefined, by: ColorBy, texts: Record<TileCheck, string>) {
   if (t.slices === 0) return '没写过'
+  if (by === 'verify' && check) return `${texts[check]} · ${t.slices} 个 slice`
   return `${READ_TEXT[t.readable]}${t.fragmented ? ' · 待整理' : ''} · ${t.slices} 个 slice`
 }
+
+/** 状态的小标记，让条的状态不只靠颜色。 */
+const MARK: Partial<Record<TileCheck, string>> = { problem: '!', unreachable: '?', refill: '↻' }
+
+/** 各状态的文字。还没轮到的副本，进行中叫“等待核对”，取消之后叫“本次未核对”，由使用者给。 */
+const TextCtx = createContext({ tile: TILE_CHECK_TEXT, replica: REPLICA_CHECK_TEXT })
+
+const REPLICA_KIND: Record<ReplicaCheck, Kind> = { pending: 'mute', checking: 'info', ok: 'ok', missing: 'bad', corrupt: 'bad', unreachable: 'warn', removed: 'warn' }
 
 export interface BlobStructureProps {
   s: BlobStructure
@@ -22,38 +38,71 @@ export interface BlobStructureProps {
   onSelectTile: (index: number | undefined) => void
   /** 当前时间（毫秒），用来写“核对于几天前”。 */
   now: number
+  /** 有核对任务时给出每个 tile 的核对状态；没写过的 tile 是 null。 */
+  checks?: (TileCheck | null)[]
+  colorBy?: ColorBy
+  onColorBy?: (by: ColorBy) => void
+  /** “这次还没核对到”的说法；默认“本次未核对”。 */
+  pending?: string
 }
 
-export function BlobStructurePanel({ s, tile, onSelectTile, now }: BlobStructureProps) {
+export function BlobStructurePanel(p: BlobStructureProps) {
+  const { pending } = p
+  const texts = pending ? { tile: { ...TILE_CHECK_TEXT, pending }, replica: { ...REPLICA_CHECK_TEXT, pending } } : { tile: TILE_CHECK_TEXT, replica: REPLICA_CHECK_TEXT }
+  return <TextCtx.Provider value={texts}><StructureBody {...p} /></TextCtx.Provider>
+}
+
+function StructureBody({ s, tile, onSelectTile, now, checks, colorBy = 'read', onColorBy }: BlobStructureProps) {
+  const texts = useContext(TextCtx)
+  const by: ColorBy = checks ? colorBy : 'read'
   const n = (f: (t: TileInfo) => boolean) => s.tiles.filter(f).length
+  const nc = (c: TileCheck) => (checks ?? []).filter((x) => x === c).length
   return (
     <div className="stack" style={{ gap: 14 }}>
       <div className="muted">
         这个文件是一个 blob，被切成 {s.tiles.length.toLocaleString('en-US')} 个 tile（每个 {size(s.tileSize)}，格式化时定死）。每个 tile 里是若干 slice，每个 slice 指向一个不可变的 object（不超过 {size(s.maxObjectSize)}）。下面一格是一个 tile，从左到右、从上到下是文件从头到尾。
       </div>
+      {checks && onColorBy && (
+        <div className="row" role="group" aria-label="格子着色方式">
+          <span className="muted">格子颜色表示：</span>
+          <button type="button" className={`btn small${by === 'read' ? ' on' : ''}`} aria-pressed={by === 'read'} onClick={() => onColorBy('read')}>能不能读</button>
+          <button type="button" className={`btn small${by === 'verify' ? ' on' : ''}`} aria-pressed={by === 'verify'} onClick={() => onColorBy('verify')}>核对状态</button>
+        </div>
+      )}
       <div className="row" style={{ gap: 14 }}>
         <span className="legend"><i className="tile sparse" aria-hidden="true" />没写过 {n((t) => t.slices === 0)}</span>
-        <span className="legend"><i className="tile r-all" aria-hidden="true" />可读 {n((t) => t.slices > 0 && t.readable === 'all')}</span>
-        <span className="legend"><i className="tile r-partial" aria-hidden="true" />部分可读 {n((t) => t.slices > 0 && t.readable === 'partial')}</span>
-        <span className="legend"><i className="tile r-none" aria-hidden="true" />暂不可读 {n((t) => t.slices > 0 && t.readable === 'none')}</span>
-        <span className="legend"><i className="tile r-all frag" aria-hidden="true" />右上角橙色：待整理 {n((t) => t.fragmented)}</span>
+        {by === 'read' ? (
+          <>
+            <span className="legend"><i className="tile r-all" aria-hidden="true" />可读 {n((t) => t.slices > 0 && t.readable === 'all')}</span>
+            <span className="legend"><i className="tile r-partial" aria-hidden="true" />部分可读 {n((t) => t.slices > 0 && t.readable === 'partial')}</span>
+            <span className="legend"><i className="tile r-none" aria-hidden="true" />暂不可读 {n((t) => t.slices > 0 && t.readable === 'none')}</span>
+            <span className="legend"><i className="tile r-all frag" aria-hidden="true" />右上角橙色：待整理 {n((t) => t.fragmented)}</span>
+          </>
+        ) : (
+          (['ok', 'pending', 'checking', 'unreachable', 'problem', 'refill'] as TileCheck[])
+            .filter((c) => nc(c) > 0 || c === 'ok' || c === 'problem')
+            .map((c) => <span className="legend" key={c}><i className={`tile v-${c}`} aria-hidden="true" />{texts.tile[c]} {nc(c)}{c === 'unreachable' && <UnreachableTip />}</span>)
+        )}
       </div>
-      <TileMap tiles={s.tiles} selected={tile?.index} onSelect={onSelectTile} />
-      {tile ? <TilePanel key={tile.index} t={tile} compactAt={s.compactAt} now={now} /> : <div className="muted">点一格看它的 slice。</div>}
+      <TileMap tiles={s.tiles} selected={tile?.index} onSelect={onSelectTile} checks={checks} by={by} />
+      {tile ? <TilePanel key={tile.index} t={tile} compactAt={s.compactAt} now={now} by={by} /> : <div className="muted">点一格看它的 slice。</div>}
     </div>
   )
 }
 
-function Cells({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: number; onSelect: (i: number | undefined) => void }) {
+interface MapProps { checks?: (TileCheck | null)[]; by: ColorBy }
+
+function Cells({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[]; selected?: number; onSelect: (i: number | undefined) => void } & MapProps) {
+  const texts = useContext(TextCtx).tile
   return (
     <div className="tilegrid" role="group" aria-label="tile">
       {tiles.map((t) => (
         <button
           key={t.index}
           type="button"
-          className={`tile ${cellClass(t)}${t.index === selected ? ' on' : ''}`}
-          title={`tile ${t.index} · ${cellText(t)}`}
-          aria-label={`tile ${t.index}，${cellText(t)}`}
+          className={`tile ${cellClass(t, checks?.[t.index], by)}${t.index === selected ? ' on' : ''}`}
+          title={`tile ${t.index} · ${cellText(t, checks?.[t.index], by, texts)}`}
+          aria-label={`tile ${t.index}，${cellText(t, checks?.[t.index], by, texts)}`}
           aria-pressed={t.index === selected}
           onClick={() => onSelect(t.index === selected ? undefined : t.index)}
         />
@@ -63,10 +112,10 @@ function Cells({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: nu
 }
 
 /** 一格一个 tile；格子太多时一格代表一组，颜色取这一组里最差的，点一组再展开。 */
-function TileMap({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: number; onSelect: (i: number | undefined) => void }) {
+function TileMap({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[]; selected?: number; onSelect: (i: number | undefined) => void } & MapProps) {
   const per = tiles.length <= MAX_CELLS ? 1 : Math.ceil(tiles.length / (MAX_CELLS * 0.8))
   const [open, setOpen] = useState<number | undefined>(selected == null ? undefined : Math.floor(selected / per))
-  if (per === 1) return <Cells tiles={tiles} selected={selected} onSelect={onSelect} />
+  if (per === 1) return <Cells tiles={tiles} selected={selected} onSelect={onSelect} checks={checks} by={by} />
   const groups = Array.from({ length: Math.ceil(tiles.length / per) }, (_, g) => tiles.slice(g * per, (g + 1) * per))
   const opened = open == null ? undefined : groups[open]
   return (
@@ -75,6 +124,7 @@ function TileMap({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: 
       <div className="tilegrid" role="group" aria-label="tile 组">
         {groups.map((g, i) => {
           const written = g.filter((t) => t.slices > 0)
+          const aggCheck = checks && written.length > 0 ? worstCheck(written.map((t) => checks[t.index] ?? 'pending')) : null
           const agg = {
             slices: written.length,
             readable: (written.every((t) => t.readable === 'all') ? 'all' : written.every((t) => t.readable === 'none') ? 'none' : 'partial') as Readable,
@@ -84,7 +134,7 @@ function TileMap({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: 
             <button
               key={i}
               type="button"
-              className={`tile ${cellClass(agg)}${i === open ? ' on' : ''}`}
+              className={`tile ${cellClass(agg, aggCheck, by)}${i === open ? ' on' : ''}`}
               title={`tile ${g[0].index}–${g[g.length - 1].index}`}
               aria-label={`tile ${g[0].index} 到 ${g[g.length - 1].index}`}
               aria-pressed={i === open}
@@ -96,7 +146,7 @@ function TileMap({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: 
       {opened && (
         <div className="stack" style={{ gap: 6 }}>
           <div className="label" style={{ margin: 0 }}>tile {opened[0].index}–{opened[opened.length - 1].index}</div>
-          <Cells tiles={opened} selected={selected} onSelect={onSelect} />
+          <Cells tiles={opened} selected={selected} onSelect={onSelect} checks={checks} by={by} />
         </div>
       )}
     </div>
@@ -105,7 +155,8 @@ function TileMap({ tiles, selected, onSelect }: { tiles: TileInfo[]; selected?: 
 
 const hex = (id: string) => id.slice(0, 6)
 
-function TilePanel({ t, compactAt, now }: { t: TileDetail; compactAt: number; now: number }) {
+function TilePanel({ t, compactAt, now, by }: { t: TileDetail; compactAt: number; now: number; by: ColorBy }) {
+  const texts = useContext(TextCtx)
   const [sel, setSel] = useState<number | undefined>(t.slices[0]?.seq)
   const vis = visibleSegments(t.slices)
   const rows = [...t.slices].sort((a, b) => a.seq - b.seq)
@@ -114,6 +165,9 @@ function TilePanel({ t, compactAt, now }: { t: TileDetail; compactAt: number; no
   const obj = slice && t.objects.find((o) => o.id === slice.objectId)
   const pct = (n: number) => `${(n / t.length) * 100}%`
   const lost = t.objects.filter((o) => o.replicas.every((r) => r.status === 'offline'))
+  /** 核对状态下，一条 slice 的颜色取它的 object 里最差的副本；被完全遮住的 object 不核对，没有状态。 */
+  const stateOf = (o?: ObjectInfo): TileCheck | null => (o && o.replicas.length > 0 && o.replicas.every((r) => r.check) ? tileCheckOf(o.replicas.map((r) => r.check!)) : null)
+  const sliceStates = t.slices.map((sl) => stateOf(t.objects.find((x) => x.id === sl.objectId))).filter((x): x is TileCheck => x !== null)
   return (
     <div className="stack" style={{ gap: 10 }}>
       <div className="sep">
@@ -125,23 +179,37 @@ function TilePanel({ t, compactAt, now }: { t: TileDetail; compactAt: number; no
       ) : (
         <div className="tilepanel">
           <div className="stack" style={{ gap: 8 }}>
-            <div className="muted">
-              从上到下是写入的先后，越往下越新，新的遮住旧的。实心是读到的部分，斜纹是被遮住的{hidden > 0 ? `（共 ${size(hidden)}，整理时回收）` : '（没有）'}。点一条看它的 object。
+            <div className="stack" style={{ gap: 3 }}>
+              {by === 'read' ? (
+                <>
+                  <span className="legend"><i className="sw seg" aria-hidden="true" />读到的部分</span>
+                  <span className="legend"><i className="sw ghost" aria-hidden="true" />被遮住的部分{hidden > 0 ? `（共 ${size(hidden)}，整理时回收）` : '（没有）'}</span>
+                  <span className="legend"><i className="sw seg bad" aria-hidden="true" />副本都在离线的存储位置 {lost.length}</span>
+                </>
+              ) : (
+                <>
+                  {(['ok', 'pending', 'checking', 'unreachable', 'problem', 'refill'] as TileCheck[])
+                    .filter((c) => sliceStates.includes(c))
+                    .map((c) => <span className="legend" key={c}><i className={`sw seg v-${c}`} aria-hidden="true" />{texts.tile[c]}{c === 'unreachable' && <UnreachableTip />}</span>)}
+                  <span className="legend"><i className="sw ghost" aria-hidden="true" />被遮住的部分，读不到，不核对</span>
+                </>
+              )}
             </div>
             <div className="slices" role="group" aria-label="slice">
               {rows.map((sl) => {
                 const o = t.objects.find((x) => x.id === sl.objectId)
-                const down = o?.replicas.every((r) => r.status === 'offline')
+                const down = by === 'read' && o?.replicas.every((r) => r.status === 'offline')
+                const st = by === 'verify' ? stateOf(o) : null
                 return (
                   <button
                     key={sl.seq}
                     type="button"
-                    className={`slice${sl.seq === sel ? ' on' : ''}${down ? ' down' : ''}`}
+                    className={`slice${sl.seq === sel ? ' on' : ''}${down ? ' down' : ''}${st ? ` v-${st}` : ''}`}
                     aria-pressed={sl.seq === sel}
-                    aria-label={`slice ${sl.seq}，object ${hex(sl.objectId)}，${size(sl.length)}${down ? '，副本都在离线的存储位置' : ''}`}
+                    aria-label={`slice ${sl.seq}，object ${hex(sl.objectId)}，${size(sl.length)}${down ? '，副本都在离线的存储位置' : ''}${st ? `，${texts.tile[st]}` : ''}`}
                     onClick={() => setSel(sl.seq === sel ? undefined : sl.seq)}
                   >
-                    <span className="seq">#{sl.seq}</span>
+                    <span className="seq">#{sl.seq}{st && MARK[st] ? <b aria-hidden="true" className="mk">{MARK[st]}</b> : null}</span>
                     <span className="track">
                       <span className="ghost" style={{ left: pct(sl.start), width: pct(sl.length) }} />
                       {(vis.get(sl.seq) ?? []).map(([a, b]) => <span key={a} className="seg" style={{ left: pct(a), width: pct(b - a) }} />)}
@@ -150,7 +218,7 @@ function TilePanel({ t, compactAt, now }: { t: TileDetail; compactAt: number; no
                 )
               })}
             </div>
-            {lost.length > 0 && <div className="muted">红色的条：这个 slice 的 object 副本都在离线的存储位置（{lost.length} 个）。</div>}
+            <div className="muted">从上到下是写入的先后，越往下越新，新的遮住旧的。点一条看它的 object。</div>
           </div>
           <div>
             {slice && obj ? (
@@ -171,7 +239,11 @@ function TilePanel({ t, compactAt, now }: { t: TileDetail; compactAt: number; no
                   {obj.replicas.map((r) => (
                     <div className="row" key={r.location} style={{ gap: 8 }}>
                       <Chip kind={r.status === 'online' ? 'ok' : 'bad'}>{r.location}{r.status === 'offline' ? ' · 离线' : ''}</Chip>
-                      <span className="muted">{r.verifiedAt == null ? '没核对过' : `核对于 ${span(now - r.verifiedAt)}前`}</span>
+                      {by === 'verify' ? (
+                        r.check ? <><Chip kind={REPLICA_KIND[r.check]}>{texts.replica[r.check]}</Chip>{r.check === 'unreachable' && <UnreachableTip align="right" />}</> : <span className="muted">不核对（被完全遮住，读不到）</span>
+                      ) : (
+                        <span className="muted">{r.verifiedAt == null ? '没核对过' : `核对于 ${span(now - r.verifiedAt)}前`}</span>
+                      )}
                     </div>
                   ))}
                 </div>

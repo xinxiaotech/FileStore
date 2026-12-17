@@ -7,12 +7,13 @@ import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
 import { ForceRemoveDialog, AddLocationDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
-import { CreateStory, FileDetailStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
+import { CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
 import { photoBlobs, videoBlobs, videoEntries } from '../fixtures/structure'
+import { verifyOf, type Scenario } from '../fixtures/verify'
 
 /**
  * 界面展示：把各个视图在各种状态下摆出来看。
@@ -25,6 +26,19 @@ interface Story { id: string; group: string; title: string; desc: string; el: Re
 const noop = () => {}
 const GiB = 1024 ** 3
 const MiB = 1024 ** 2
+
+const pano = photoBlobs['全景.jpg']
+const wedding = videoBlobs['婚礼-4K.mov']
+/** 全景.jpg 第一个 tile 里第 2 个 object 的一份损坏（可修复）；第二个 tile 里：第 3 个 object 的一份损坏、第 8 个的一份丢失（都有另一份好的，可修复）；第 14 个两份都坏（无法修复）。 */
+const panoFaults: Scenario['faults'] = (t, o, r) => (t === 0 ? (o === 2 && r === 0 ? 'corrupt' : undefined) : t !== 1 ? undefined : o === 3 && r === 0 ? 'corrupt' : o === 8 && r === 1 ? 'missing' : o === 14 ? (r === 0 ? 'corrupt' : 'missing') : undefined)
+const vIdle = verifyOf(pano, { phase: 'idle', remote: ['网盘'] })
+const vRunning = verifyOf(wedding, { phase: 'running', progress: 0.42, allOnline: true, faults: (t, o, r) => (t === 50 && o === 2 && r === 0 ? 'corrupt' : undefined) })
+const vRunningOffline = verifyOf(pano, { phase: 'running', progress: 0.6 })
+const vCancelled = verifyOf(wedding, { phase: 'cancelled', progress: 0.3, allOnline: true })
+const vOk = verifyOf(pano, { phase: 'done', allOnline: true })
+const vUnreachable = verifyOf(pano, { phase: 'done' })
+const vProblems = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults })
+const vRepaired = verifyOf(pano, { phase: 'repaired', allOnline: true, faults: panoFaults })
 
 /** 提示部件：收起、展开（靠左、靠右对齐）、较长的说明。 */
 function InfoTipShowcase() {
@@ -48,6 +62,14 @@ const stories: Story[] = [
   { id: 'fd-video', group: '文件详情页', title: '大文件：640 个 tile 一格一个', desc: '预选的是第 480 格：待整理而且全部不可读。其余各段：96–110 待整理；300–329 不可读；560–579 部分可读；末尾没写过。', el: <FileDetailStory blob={videoBlobs['婚礼-4K.mov']} firstTile={480} /> },
   { id: 'fd-vm', group: '文件详情页', title: '稀疏的大文件', desc: '虚拟机磁盘，大半没写过（虚线空框）。', el: <FileDetailStory blob={videoBlobs['win10.qcow2']} /> },
   { id: 'fd-huge', group: '文件详情页', title: '超大文件：1 TiB，16384 个 tile', desc: '超过一屏能铺开的上限，一格代表一组 tile；点一组再展开。', el: <FileDetailStory blob={videoBlobs['备份-2023.img']} /> },
+  { id: 'fv-idle', group: '文件核对', title: '还没开始', desc: '先说明要读出多少份副本、多少字节；有在网络上的存储位置时提示会产生流量。没有开始时不提供“核对状态”着色（这时没有“本次”的状态），格子按“能不能读”着色；核对开始后出现切换，并自动切到“核对状态”。', el: <FileVerifyStory blob={pano} v={vIdle} /> },
+  { id: 'fv-running', group: '文件核对', title: '核对中（大文件）', desc: '40 GiB、640 个 tile，进度 42%：已核对的格子是绿色（无误），斜纹是正在核对的，灰色是等待核对的，红点是已经发现有问题的。可以取消，已得到的结果保留。', el: <FileVerifyStory blob={wedding} v={vRunning} /> },
+  { id: 'fv-running-offline', group: '文件核对', title: '核对中，有存储位置离线', desc: '离线的外置盘上的副本读不到，格子标成“接入不上”（黄色斜纹），不下结论。', el: <FileVerifyStory blob={pano} v={vRunningOffline} firstTile={1} /> },
+  { id: 'fv-cancelled', group: '文件核对', title: '已取消', desc: '已核对的结果保留，本次未核对的格子保持灰色；可以重新核对。', el: <FileVerifyStory blob={wedding} v={vCancelled} /> },
+  { id: 'fv-ok', group: '文件核对', title: '核对完成，全部无误', desc: '', el: <FileVerifyStory blob={pano} v={vOk} /> },
+  { id: 'fv-unreachable', group: '文件核对', title: '核对完成，一部分接入不上', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
+  { id: 'fv-problems', group: '文件核对', title: '核对完成，发现问题', desc: '只报告，不自动修复。能修复的有按钮；没有另一份完好副本的 object 只能报告，数据要从备份找回。', el: <FileVerifyStory blob={pano} v={vProblems} /> },
+  { id: 'fv-repaired', group: '文件核对', title: '已修复，等待补齐', desc: '修复只移除有问题的副本记录；空心框的格子是正在等后台补齐。第一个 tile 只有可修复的问题，修复后是空心框；第二个 tile 里仍无法修复的那个 object 让它保持红色。', el: <FileVerifyStory blob={pano} v={vRepaired} /> },
   { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
