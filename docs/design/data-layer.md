@@ -29,7 +29,7 @@ slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
     索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
 objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-replicas(object_id, location_id, expire_at)   -- expire_at 为空表示无有效期
+replicas(object_id, location_id, expire_at, verified_at)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过
 locations(location_id, name, tags, limits, ...)   -- 由位置管理维护，数据层通过位置视图读取
 gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
 ```
@@ -41,6 +41,7 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 - 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slices` 的 `object_id` 索引反查，`objects` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
 - `replicas` 中的每一行都表示该副本已完整落盘：副本行只在数据写完之后才插入。
 - `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不计入副本数。
+- `verified_at` 是副本最后一次通过大小和校验和核对的时间；为空表示没有核对过。只在检查或读取中通过核对时更新，写入时不设置。
 - 一个 blob 的所有 tile 默认尽量放在同一个存储位置，满了再溢出（粘性放置），平时 blob 的可读性只取决于少数几块盘。
 
 ## 写路径
