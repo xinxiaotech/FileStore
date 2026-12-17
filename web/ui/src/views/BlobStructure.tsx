@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from 'react'
+import { createContext, useContext, useState, type ReactNode } from 'react'
 import { size, span } from '../format'
 import { visibleSegments, type BlobStructure, type ObjectInfo, type Readable, type TileDetail, type TileInfo } from '../model/structure'
 import { REPLICA_CHECK_TEXT, TILE_CHECK_TEXT, tileCheckOf, worstCheck, type ReplicaCheck, type TileCheck } from '../model/verify'
@@ -28,6 +28,32 @@ const MARK: Partial<Record<TileCheck, string>> = { problem: '!', unreachable: '?
 
 /** 各状态的文字。还没轮到的副本，进行中叫“等待核对”，取消之后叫“本次未核对”，由使用者给。 */
 const TextCtx = createContext({ tile: TILE_CHECK_TEXT, replica: REPLICA_CHECK_TEXT })
+
+/**
+ * 格子很多（几百到上万个），每格放一个 ⓘ 不现实，所以整个格子区共用一个说明框：鼠标移到格子上或键盘聚焦到格子时立即显示，
+ * 不用浏览器自带的悬停提示（它有延迟）。触屏没有悬停，点一格之后下面会显示这一格的细节。
+ */
+function TipGrid({ label, children }: { label: string; children: ReactNode }) {
+  const [tip, setTip] = useState<{ text: string; x: number; y: number; edge: 'left' | 'right' | 'mid' } | null>(null)
+  const show = (el: HTMLElement | null, wrap: HTMLElement) => {
+    const text = el?.dataset.tip
+    if (!el || !text) return setTip(null)
+    const x = el.offsetLeft + el.offsetWidth / 2
+    setTip({ text, x, y: el.offsetTop, edge: x < 120 ? 'left' : x > wrap.clientWidth - 120 ? 'right' : 'mid' })
+  }
+  return (
+    <div
+      style={{ position: 'relative' }}
+      onPointerOver={(e) => e.pointerType === 'mouse' && show((e.target as HTMLElement).closest<HTMLElement>('[data-tip]'), e.currentTarget)}
+      onPointerLeave={() => setTip(null)}
+      onFocus={(e) => show((e.target as HTMLElement).closest<HTMLElement>('[data-tip]'), e.currentTarget)}
+      onBlur={() => setTip(null)}
+    >
+      <div className="tilegrid" role="group" aria-label={label}>{children}</div>
+      {tip && <span className={`gridtip ${tip.edge}`} style={{ left: tip.x, top: tip.y }} aria-hidden="true">{tip.text}</span>}
+    </div>
+  )
+}
 
 const REPLICA_KIND: Record<ReplicaCheck, Kind> = { pending: 'mute', checking: 'info', ok: 'ok', missing: 'bad', corrupt: 'bad', unreachable: 'warn', removed: 'warn' }
 
@@ -95,19 +121,19 @@ interface MapProps { checks?: (TileCheck | null)[]; by: ColorBy }
 function Cells({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[]; selected?: number; onSelect: (i: number | undefined) => void } & MapProps) {
   const texts = useContext(TextCtx).tile
   return (
-    <div className="tilegrid" role="group" aria-label="tile">
+    <TipGrid label="tile">
       {tiles.map((t) => (
         <button
           key={t.index}
           type="button"
           className={`tile ${cellClass(t, checks?.[t.index], by)}${t.index === selected ? ' on' : ''}`}
-          title={`tile ${t.index} · ${cellText(t, checks?.[t.index], by, texts)}`}
+          data-tip={`tile ${t.index} · ${cellText(t, checks?.[t.index], by, texts)}`}
           aria-label={`tile ${t.index}，${cellText(t, checks?.[t.index], by, texts)}`}
           aria-pressed={t.index === selected}
           onClick={() => onSelect(t.index === selected ? undefined : t.index)}
         />
       ))}
-    </div>
+    </TipGrid>
   )
 }
 
@@ -121,7 +147,7 @@ function TileMap({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[];
   return (
     <div className="stack" style={{ gap: 10 }}>
       <div className="muted">文件很大，一格代表 {per} 个 tile。写过的 tile 全可读的组算可读，全不可读的算暂不可读，其余算部分可读；组里只要有待整理的就标橙角；整组都没写过的是虚线框。点一格展开。</div>
-      <div className="tilegrid" role="group" aria-label="tile 组">
+      <TipGrid label="tile 组">
         {groups.map((g, i) => {
           const written = g.filter((t) => t.slices > 0)
           const aggCheck = checks && written.length > 0 ? worstCheck(written.map((t) => checks[t.index] ?? 'pending')) : null
@@ -135,14 +161,14 @@ function TileMap({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[];
               key={i}
               type="button"
               className={`tile ${cellClass(agg, aggCheck, by)}${i === open ? ' on' : ''}`}
-              title={`tile ${g[0].index}–${g[g.length - 1].index}`}
+              data-tip={`tile ${g[0].index}–${g[g.length - 1].index}`}
               aria-label={`tile ${g[0].index} 到 ${g[g.length - 1].index}`}
               aria-pressed={i === open}
               onClick={() => { setOpen(i === open ? undefined : i); onSelect(i === open ? undefined : (g.find((t) => t.slices > 0) ?? g[0]).index) }}
             />
           )
         })}
-      </div>
+      </TipGrid>
       {opened && (
         <div className="stack" style={{ gap: 6 }}>
           <div className="label" style={{ margin: 0 }}>tile {opened[0].index}–{opened[opened.length - 1].index}</div>

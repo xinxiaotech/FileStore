@@ -29,6 +29,9 @@
 .fs .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .fs .btn.danger { color: var(--bad); border-color: #d9a8a3; }
 .fs .btn.danger-fill { background: var(--bad); border-color: var(--bad); color: #fff; }
+.fs .gridtip { position: absolute; z-index: 30; transform: translate(-50%, calc(-100% - 6px)); padding: 3px 8px; border-radius: 6px; background: #1d2227; color: #fff; font-size: 12px; line-height: 1.5; white-space: nowrap; pointer-events: none; }
+.fs .gridtip.left { transform: translate(-8px, calc(-100% - 6px)); }
+.fs .gridtip.right { transform: translate(calc(-100% + 8px), calc(-100% - 6px)); }
 .fs .infotip { position: relative; display: inline-flex; align-items: center; vertical-align: middle; margin-left: 4px; }
 .fs .infotip > button { position: relative; width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid #8b9097; background: #fff; color: var(--muted); font: italic 700 11px/1 Georgia, serif; cursor: pointer; }
 .fs .infotip > button::after { content: ''; position: absolute; inset: -8px; }
