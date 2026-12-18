@@ -13,9 +13,14 @@ env:
 
 jobs:
   linux:
+    needs: [ui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: crates/web/assets
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -23,6 +28,7 @@ jobs:
 
   other-platforms:
     name: ${{ matrix.os }}
+    needs: [ui]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -30,6 +36,10 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: crates/web/assets
       - uses: Swatinem/rust-cache@v2
       # macOS 要先装 macFUSE（挂载用）和 pkg-config（找它）；只编译，不加载内核扩展。
       - name: macFUSE
@@ -41,25 +51,30 @@ jobs:
       - if: runner.os == 'macOS'
         run: cargo test --workspace
 
-  frontend:
+  # 构建网页界面（同时做类型检查），其余任务下载产物后再编译，界面产物不提交进仓库。
+  ui:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-      - name: 构建前端并检查提交的产物是最新的
-        working-directory: web/ui
+      - working-directory: web/ui
         run: |
           npm ci --no-audit --no-fund
           npm run build
-          cmp dist/index.html ../../crates/web/assets/index.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-ui
+          path: web/ui/dist/index.html
+          if-no-files-found: error
+          retention-days: 1
 
   # 可下载的构建产物：每次推送在三个平台各构建一份发布版命令行程序。
   # 在 Actions 页面对应运行的底部 Artifacts 里下载，保留 3 天（组织设置的上限，超过会被压到 3 天并出警告）。
   build:
     name: build ${{ matrix.os }}
-    needs: [linux, other-platforms]
+    needs: [ui, linux, other-platforms]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -73,6 +88,10 @@ jobs:
             exe: filestore.exe
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: crates/web/assets
       - uses: Swatinem/rust-cache@v2
       - name: macFUSE
         if: runner.os == 'macOS'
@@ -87,9 +106,14 @@ jobs:
 
   # 用真实的 WinFsp 挂载，在资源管理器同样的文件接口上做一遍读写。
   windows-mount:
+    needs: [ui]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-ui
+          path: crates/web/assets
       - uses: Swatinem/rust-cache@v2
       - name: 安装 WinFsp
         run: choco install winfsp -y --no-progress

@@ -1,1 +1,3 @@
 target/
+# 网页界面的构建产物，由 web/build.sh 生成
+/crates/web/assets/index.html

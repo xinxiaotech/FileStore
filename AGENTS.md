@@ -7,7 +7,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/core`：命名层、数据层、存储层、位置管理、调和与回收。
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
-- `web/ui/src`：网页前端源码（React + TypeScript）。`App.tsx` 只切换页面，`pages/` 一个页面一个文件，`components/` 放对话框、目录选择器等共用部件，`common.ts` 是共用类型和加载用的钩子，`api.ts` 是接口调用。构建产物提交在 `crates/web/assets/index.html`。
+- `web/ui/src`：网页前端源码（React + TypeScript）。`App.tsx` 只切换页面，`pages/` 一个页面一个文件，`components/` 放对话框、目录选择器等共用部件，`common.ts` 是共用类型和加载用的钩子，`api.ts` 是接口调用。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
 - `web/ui/src/views`、`model`、`fixtures`、`showcase`：网页界面的预期样子，也是重做后的新界面，各页面（概览、文件、存储位置及其对话框、放置策略、任务与维护、挂载、设置、首次创建）的视图都已做好。视图只收数据和回调，不取数据、不读时钟；`model` 是界面用的数据形状，`fixtures` 是示意数据，`showcase` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。新界面还没有接到后端，`App.tsx` 和 `pages/` 仍是旧界面，等新界面覆盖后整体替换。
 
 ## 文档
@@ -23,7 +23,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 提交前都要通过：
 
 - `cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
-- 改了 `web/ui`：运行 `sh web/build.sh`（在容器里构建），把生成的 `crates/web/assets/index.html` 一起提交；CI 会核对它与源码一致。
+- 新克隆的仓库、或改了 `web/ui` 之后：先运行 `sh web/build.sh`（在容器里构建，需要 Docker），再用 cargo 编译和检查；没有 `crates/web/assets/index.html` 时 cargo 会报错。CI 先构建界面，其余任务下载它再编译。
 - 改了 Windows 或 macOS 相关代码：在本机用交叉检查确认能编译，**带和不带 `--features winfsp` 两种都要查**（不带时用的是“不支持挂载”的桩函数，改了挂载相关函数的参数要同步改它）。例如 `env CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --target x86_64-pc-windows-gnu -p filestore-cli [--features winfsp]`。macOS 的挂载前端需要临时把 `crates/fuse/Cargo.toml` 里 fuser 的特性设为 `["macos-no-mount"]` 才能交叉检查，检查完必须还原。
 - CI（`.github/workflows/ci.yml`）有 Linux、macOS、Windows 的测试，网页前端核对，Windows 上用真实 WinFsp 的挂载冒烟测试。
 
