@@ -24,6 +24,8 @@
   - 驱动管理：目前只在 [layering.md](layering.md) 的“驱动管理”一节中描述
 - 测试与验证
   - [testing.md](testing.md) — 参照模型、随机测试、崩溃与故障注入、构建顺序、端到端场景
+- 术语
+  - [terms.md](terms.md) — 术语在文档、界面、代码、数据库里的统一叫法
 - 实现状态
   - [status.md](status.md) — 设计里还没做完的部分：部分完成与未做
 - 界面
