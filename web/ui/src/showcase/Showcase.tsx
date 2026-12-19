@@ -2,14 +2,16 @@ import type { ReactNode } from 'react'
 import { filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
-import { preview, previewNoSpace } from '../fixtures/policy'
+import { draftConflict, draftRecording, newFileRules, placements, preview, previewConflict, previewNoSpace } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
-import { ForceRemoveDialog, AddLocationDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
+import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
+import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
 import { photoBlobs, videoBlobs, videoEntries } from '../fixtures/structure'
@@ -78,9 +80,11 @@ const stories: Story[] = [
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '意图只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} /> },
-  { id: 'pol-list', group: '放置策略', title: '规则列表', desc: '规则语法未定，只是示意。', el: <PolicyStory editing={false} /> },
-  { id: 'pol-edit', group: '放置策略', title: '编辑规则，目标空间足够', desc: '保存前预览。', el: <PolicyStory editing preview={preview} /> },
-  { id: 'pol-nospace', group: '放置策略', title: '编辑规则，目标空间不足', desc: '', el: <PolicyStory editing preview={previewNoSpace} /> },
+  { id: 'pol-list', group: '放置策略', title: '绑定、预期位置、新文件规则', desc: '文件标签绑定到策略的四个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。', el: <PolicyStory /> },
+  { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余三部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
+  { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：写策略要的份数多于预期位置', desc: '保存时提示，但可以保存：按“全部”处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
+  { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={previewNoSpace} /> },
+  { id: 'pol-placement', group: '放置策略', title: '编辑命名的预期位置', desc: '每条要求一句填空的话；有一条的选择器没有匹配到任何存储位置。', el: <PolicyStory placement={placements[3]} /> },
   { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '所有副本都坏了或没了。', el: <TasksStory data={tasksLoss} /> },
@@ -92,9 +96,12 @@ const stories: Story[] = [
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
   { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
   { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} onCancel={noop} onNext={noop} /> },
+  { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags="" onBack={noop} onNext={noop} /> },
+  { id: 'dlg-labels', group: '对话框', title: '编辑文件标签', desc: '规则打的和手动打的分开标出；删掉规则打的标签试试，会提示记成“已手动移除”。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签；可以对已有的文件应用。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} existingFiles={6872} onCancel={noop} onSave={noop} /> },
   {
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
-    el: <EnablePreviewDialog l={fresh} rows={[{ requirement: 'all of media=hdd，分散于 disk', objects: 18420, bytes: 612 * GiB }, { requirement: '照片 #1：2 of media=hdd', objects: 3102, bytes: 94 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 1 小时 20 分" onCancel={noop} onConfirm={noop} />,
+    el: <EnablePreviewDialog l={fresh} rows={[{ requirement: 'all of media=hdd，分散于 disk', objects: 18420, bytes: 612 * GiB }, { requirement: '保留：2 of media=hdd，分散于 disk', objects: 3102, bytes: 94 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 1 小时 20 分" onCancel={noop} onConfirm={noop} />,
   },
   { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/原片/…', files: 612, bytes: 4.1 * GiB }, { what: '受保护的缓存副本', files: 3, bytes: 12 * MiB }]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
@@ -104,8 +111,8 @@ const stories: Story[] = [
   { id: 'dlg-reject', group: '对话框', title: '上线被拒绝', desc: '身份标记不符。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ name: seagate.name, id: seagate.id }} dir="/mnt/wd8t" onClose={noop} onRetry={noop} /> },
   { id: 'dlg-action', group: '对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
   { id: 'dlg-ni', group: '对话框', title: '尚未实现（带原因和替代做法）', desc: '点了后端还没有的操作时弹出，只说明现在做不了。', bare: true, el: <NotImplementedDialog feature="下线存储位置" reason="（这里写为什么还没有，示意文字）" alternative="（这里写现在能用的替代做法；没有就不写）" onClose={noop} /> },
-  { id: 'dlg-ni-min', group: '对话框', title: '尚未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="指定存放位置" onClose={noop} /> },
-  { id: 'dlg-ni-live', group: '对话框', title: '尚未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('指定存放位置')}>指定存放位置</button><NotImplementedHost /></div></div> },
+  { id: 'dlg-ni-min', group: '对话框', title: '尚未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="编辑文件标签" onClose={noop} /> },
+  { id: 'dlg-ni-live', group: '对话框', title: '尚未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('编辑文件标签')}>编辑标签</button><NotImplementedHost /></div></div> },
   { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} globalDefault="20 GiB" onCancel={noop} onSave={noop} /> },
   { id: 'part-infotip', group: '部件', title: '说明提示（小“i”）', desc: '用来解释界面里的状态词，触屏和键盘都能用：点一下展开，再点一下、按 Esc、点别处或焦点移走收起；鼠标移上去也会展开。不再只靠浏览器自带的悬停提示。文件详情里 tile 格子的说明（鼠标移上去立即显示）是另一种：格子太多，整个格子区共用一个说明框。', el: <InfoTipShowcase /> },
 ]

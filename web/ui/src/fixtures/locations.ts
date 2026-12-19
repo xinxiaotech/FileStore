@@ -51,7 +51,7 @@ export const seagate: LocationInfo = {
   bytes: 1.7 * TiB,
   uniqueBytes: 310 * GiB,
   uniqueFiles: 9_204,
-  matched: ['2 of media=hdd，分散于 disk', '照片 #1：2 of media=hdd，分散于 disk'],
+  matched: ['保留：2 of media=hdd，分散于 disk', '只存一份：1 of media=hdd'],
 }
 
 export const wd8t: LocationInfo = {
@@ -70,7 +70,7 @@ export const wd8t: LocationInfo = {
   bytes: 5.7 * TiB,
   uniqueBytes: 4.2 * GiB,
   uniqueFiles: 612,
-  matched: ['2 of media=hdd，分散于 disk', '照片 #1：2 of media=hdd，分散于 disk'],
+  matched: ['保留：2 of media=hdd，分散于 disk', '只存一份：1 of media=hdd'],
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
     { at: ago(6 * DAY), text: '离线 → 在线（用户上线）' },
@@ -94,7 +94,7 @@ export const cloud: LocationInfo = {
   reserve: null,
   objects: 18_330,
   bytes: 220 * GiB,
-  matched: ['照片 #1：1 of media=cloud'],
+  matched: ['异地：1 of media=cloud'],
   lastError: '登录已过期',
 }
 

@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
 import { detailOk, offlineNotice } from '../fixtures/files'
-import { draftPhotos, rules } from '../fixtures/policy'
+import { bindings, draftRecording, fsLevel, newFileRules, placements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -12,7 +12,7 @@ import { FileDetailView } from '../views/FileDetailView'
 import { ACTION_LABEL, type LocationInfo } from '../model/location'
 import type { MountsData } from '../model/mounts'
 import type { OverviewData } from '../model/overview'
-import type { RuleDraft } from '../model/policy'
+import type { BindingDraft, NamedPlacement } from '../model/policy'
 import type { SettingsData } from '../model/settings'
 import type { PageId } from '../model/shell'
 import type { TasksData } from '../model/tasks'
@@ -103,6 +103,7 @@ export function FileDetailStory({ blob, firstTile }: { blob: BlobFixture; firstT
         now={NOW}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
+        onRestoreLabel={(k) => setLast(`恢复由规则管理：${k}`)}
       />
     </Framed>
   )
@@ -126,6 +127,7 @@ export function FileVerifyStory({ blob, v, firstTile }: { blob: BlobFixture; v: 
         onVerify={(a) => setLast(a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '尝试修复')}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
+        onRestoreLabel={(k) => setLast(`恢复由规则管理：${k}`)}
       />
     </Framed>
   )
@@ -150,21 +152,42 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ editing, preview: pv }: { editing: boolean; preview?: PolicyPreview }) {
-  const [draft, setDraft] = useState<RuleDraft | undefined>(editing ? draftPhotos : undefined)
+export function PolicyStory({ draft: first, label, preview: pv, placement }: { draft?: BindingDraft; label?: string; preview?: PolicyPreview; placement?: NamedPlacement }) {
+  const [draft, setDraft] = useState<BindingDraft | undefined>(first)
+  const [rows, setRows] = useState(bindings)
+  const [editing, setEditing] = useState<NamedPlacement | undefined>(placement)
   const [last, setLast] = useState('')
+  const move = (id: string, by: -1 | 1) => {
+    const i = rows.findIndex((r) => r.id === id)
+    const next = [...rows]
+    ;[next[i], next[i + by]] = [next[i + by], next[i]]
+    setRows(next)
+    setLast(`第 ${i + 1} 条${by < 0 ? '上移' : '下移'}`)
+  }
   return (
     <Framed active="policy" last={last}>
       <PolicyView
-        rules={rules}
+        bindings={rows}
+        fsLevel={fsLevel}
+        placements={placements}
+        newFileRules={newFileRules}
         draft={draft}
-        draftLabel={draft ? '#1 “照片”' : undefined}
+        draftLabel={draft ? label : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
-        onNewRule={() => { setDraft(draftPhotos); setLast('新建规则') }}
-        onEdit={(id) => { setDraft(draftPhotos); setLast(`编辑规则 ${id}`) }}
-        onSave={() => setLast('保存')}
+        onNewBinding={() => { setDraft({ ...draftRecording, condition: '' }); setLast('新建绑定') }}
+        onEdit={(id) => { setDraft(draftRecording); setLast(id === 'fs' ? '编辑文件系统级设置' : `编辑绑定 ${id}`) }}
+        onMove={move}
+        onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
+        onNewPlacement={() => { setEditing({ name: '', requirements: [{ n: '1', selector: '', spread: '', matched: [] }], usedBy: 0 }); setLast('新建预期位置') }}
+        onEditPlacement={(name) => { setEditing(placements.find((x) => x.name === name)); setLast(`编辑预期位置 ${name}`) }}
+        placementDraft={editing}
+        onPlacementDraft={setEditing}
+        onSavePlacement={() => setLast('保存预期位置')}
+        onCancelPlacement={() => { setEditing(undefined); setLast('取消') }}
+        onEditRules={(dir) => setLast(`编辑 ${dir} 的新文件规则`)}
+        onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
       />
     </Framed>
   )

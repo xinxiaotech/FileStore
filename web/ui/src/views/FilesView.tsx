@@ -1,5 +1,5 @@
 import { size } from '../format'
-import type { FileDetail, FileEntry, Health, OfflineNotice } from '../model/files'
+import type { FileDetail, FileEntry, FileLabel, Health, OfflineNotice } from '../model/files'
 import { Card, Chip, Kv, Note, PageHead, type Kind } from './parts'
 
 function health(h: Health): { kind: Kind; text: string } {
@@ -36,7 +36,7 @@ export interface FilesViewProps {
   onEnter?: (name: string) => void
   onOpenDir: (pathIndex: number) => void
   onSelect: (name: string) => void
-  onAction: (action: 'download' | 'rename' | 'move' | 'place' | 'delete' | 'mkdir' | 'upload', name?: string) => void
+  onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
 
 export function FilesView(p: FilesViewProps) {
@@ -136,7 +136,7 @@ export function FilesView(p: FilesViewProps) {
   )
 }
 
-type Action = (action: 'download' | 'rename' | 'move' | 'place' | 'delete', name: string) => void
+type Action = (action: 'download' | 'rename' | 'move' | 'labels' | 'delete', name: string) => void
 const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
 
 export function FileHeading({ d }: { d: FileDetail }) {
@@ -183,17 +183,41 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
   )
 }
 
-export function MetaBlock({ d }: { d: FileDetail }) {
+/** 文件标签和各自的来源；“手动设为无”的键单独列出，可以恢复由规则管理。 */
+export function LabelsBlock({ d, onRestore }: { d: FileDetail; onRestore?: (key: string) => void }) {
+  const source = (l: FileLabel) =>
+    l.byRule
+      ? `规则 ${l.sourceName} · ${date(l.time)}`
+      : [l.sourceName || '手动', l.entry, date(l.time), l.note].filter(Boolean).join(' · ')
   return (
-    <Kv
-      label={84}
-      rows={[
-        ['策略来源', d.policySource],
-        ['手动指令', d.manualOverride ?? <span className="muted" key="m">无</span>],
-        ['所有者', `${d.owner} · ${d.mode}`],
-      ]}
-    />
+    <div>
+      <div className="label">文件标签</div>
+      {d.labels.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      <div className="stack" style={{ gap: 8 }}>
+        {d.labels.map((l) => (
+          <div className="row" key={l.key} style={{ gap: 6 }}>
+            {l.removed ? <Chip kind="warn">{`${l.key}：已手动移除`}</Chip> : <Chip kind={l.byRule ? 'info' : 'mute'}>{l.value ? `${l.key}=${l.value}` : l.key}</Chip>}
+            <span className="muted">{source(l)}</span>
+            {l.removed && onRestore && <button type="button" className="btn small" onClick={() => onRestore(l.key)}>恢复由规则管理</button>}
+          </div>
+        ))}
+      </div>
+    </div>
   )
+}
+
+/** 策略四部分各自的生效值，以及它来自哪条绑定、文件系统级设置还是内置默认。 */
+export function PolicyBlock({ d }: { d: FileDetail }) {
+  return (
+    <div>
+      <div className="label">策略</div>
+      <Kv label={64} rows={d.policy.map((x) => [x.part, <span key={x.part}>{x.value}<span className="muted"> · 来自{x.from}</span></span>])} />
+    </div>
+  )
+}
+
+export function MetaBlock({ d }: { d: FileDetail }) {
+  return <Kv label={64} rows={[['所有者', `${d.owner} · ${d.mode}`]]} />
 }
 
 export function ActionBar({ d, onAction }: { d: FileDetail; onAction: Action }) {
@@ -202,7 +226,7 @@ export function ActionBar({ d, onAction }: { d: FileDetail; onAction: Action }) 
       <button type="button" className="btn primary" onClick={() => onAction('download', d.name)}>下载</button>
       <button type="button" className="btn" onClick={() => onAction('rename', d.name)}>改名</button>
       <button type="button" className="btn" onClick={() => onAction('move', d.name)}>移动</button>
-      <button type="button" className="btn" onClick={() => onAction('place', d.name)}>指定存放位置</button>
+      <button type="button" className="btn" onClick={() => onAction('labels', d.name)}>编辑标签</button>
       <button type="button" className="btn danger" onClick={() => onAction('delete', d.name)}>删除</button>
     </div>
   )
@@ -212,6 +236,8 @@ function FileDetailPanel({ d, onAction, onOpenDetail }: { d: FileDetail; onActio
   return (
     <div className="stack" style={{ gap: 14 }}>
       <FileHeading d={d} />
+      <LabelsBlock d={d} />
+      <PolicyBlock d={d} />
       <PlacementBlock d={d} />
       <ReplicaBlock d={d} />
       <MetaBlock d={d} />

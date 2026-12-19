@@ -35,14 +35,42 @@ export interface ReplicaRow {
   note: string
 }
 
+/** 一条文件标签和它的来源。 */
+export interface FileLabel {
+  key: string
+  /** 可以为空：只做标记。 */
+  value: string
+  /** 是新文件规则打的，还是别的途径（界面、命令行、挂载、用户的程序）。 */
+  byRule: boolean
+  /** 规则打的：规则设在哪个目录；否则是写入的一方自报的名字，可以为空。 */
+  sourceName: string
+  /** 从哪里写入的；规则打的为空。 */
+  entry: '挂载' | '网页' | '命令行' | '接口' | ''
+  time: number
+  /** 写入的一方留的说明，可以为空。 */
+  note: string
+  /** 手动设为无：规则本会打上这个键，被用户移除了，规则不再打回来。 */
+  removed?: boolean
+}
+
+/** 策略的一个部分现在用的值，以及它来自哪里。 */
+export interface PolicySource {
+  part: '预期位置' | '读策略' | '写策略' | '存储形态'
+  value: string
+  /** 例如“绑定 2：重要度=高”“文件系统级设置”“内置默认”。 */
+  from: string
+}
+
 export interface FileDetail {
   name: string
   path: string
   size: number
   placement: PlacementRow[]
   replicas: ReplicaRow[]
-  policySource: string
-  manualOverride: string | null
+  /** 文件标签，以及被“手动设为无”的键。 */
+  labels: FileLabel[]
+  /** 策略四部分各自的生效值和来源。 */
+  policy: PolicySource[]
   owner: string
   mode: string
   /** 存储结构（高级）：tile、slice、object。目录没有。 */

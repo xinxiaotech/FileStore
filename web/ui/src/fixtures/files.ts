@@ -24,17 +24,25 @@ export const detailOk: FileDetail = {
   path: '/照片/2024/IMG_2041.CR3',
   size: 31.4 * MiB,
   placement: [
-    { requirement: '2 of media=hdd，分散于 disk', need: 2, have: 2, online: 2 },
-    { requirement: '1 of media=cloud', need: 1, have: 1, online: 0, onlineNote: '暂不可用' },
+    { requirement: '2 份，放在 media=hdd，disk 相同的至多一份', need: 2, have: 2, online: 1, onlineNote: '1 份暂不可用' },
   ],
   replicas: [
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
     { location: '外置盘 WD-8T', role: 'persistent', status: 'offline', note: '持久 · 离线' },
     { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 12 天后到期' },
-    { location: '网盘', role: 'persistent', status: 'needs-action', note: '持久 · 需要登录' },
   ],
-  policySource: '规则“照片”（#1）',
-  manualOverride: null,
+  labels: [
+    { key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2024, 9, 3), note: '' },
+    { key: '相册', value: '2024 旅行', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2024, 9, 12), note: '' },
+    { key: '已备份到光盘', value: '', byRule: false, sourceName: '刻录脚本', entry: '挂载', time: Date.UTC(2024, 10, 2), note: '第 14 张盘' },
+    { key: '类型', value: '', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2024, 9, 12), note: '', removed: true },
+  ],
+  policy: [
+    { part: '预期位置', value: '保留', from: '绑定 2：重要度=高' },
+    { part: '读策略', value: '读缓存 1 of media=ssd · 7 天', from: '文件系统级设置' },
+    { part: '写策略', value: '先写全部，至少写成 1 份', from: '内置默认' },
+    { part: '存储形态', value: 'object 最大 64 MiB', from: '内置默认' },
+  ],
   owner: 'user',
   mode: '0644',
 }
