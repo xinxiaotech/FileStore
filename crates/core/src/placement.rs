@@ -45,19 +45,19 @@ pub enum Count {
 
 /// 一条持久副本的要求：`n of 选择器`，可带分散条件。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Requirement {
+pub struct ReplicaRequirementClause {
     pub count: Count,
     pub selector: Selector,
     /// 标签 `键` 取值相同的位置至多选一个。
-    pub spread: Option<String>,
+    pub spread_by: Option<String>,
 }
 
-impl Requirement {
+impl ReplicaRequirementClause {
     pub fn n_of(n: usize, selector: Selector) -> Self {
         Self {
             count: Count::N(n),
             selector,
-            spread: None,
+            spread_by: None,
         }
     }
 
@@ -65,12 +65,12 @@ impl Requirement {
         Self {
             count: Count::All,
             selector,
-            spread: None,
+            spread_by: None,
         }
     }
 
     pub fn spread_over(mut self, key: &str) -> Self {
-        self.spread = Some(key.to_string());
+        self.spread_by = Some(key.to_string());
         self
     }
 }
@@ -137,27 +137,27 @@ impl Default for WriteAck {
 
 /// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期（从最后一次被读取起算）。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CacheSpec {
-    pub requirement: Requirement,
+pub struct CacheRequirement {
+    pub clause: ReplicaRequirementClause,
     pub ttl: std::time::Duration,
 }
 
 /// 策略是一个值：预期位置（一组要求）、读缓存、写缓存和写策略。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    pub durable: Vec<Requirement>,
+    pub expected_placement: Vec<ReplicaRequirementClause>,
     pub write_ack: WriteAck,
     /// 读到没有缓存副本的 object 时，按它在这些位置建缓存副本。
-    pub read_cache: Option<CacheSpec>,
+    pub read_cache: Option<CacheRequirement>,
     /// 新写入的 object 先写到这些位置（`write_ack` 为 `CacheDone` 时写完就回报）。
-    pub write_cache: Option<CacheSpec>,
+    pub write_cache: Option<CacheRequirement>,
 }
 
 impl Policy {
     /// 没有命名层时用的固定策略：任意一个存储位置存一份。
     pub fn single_copy_anywhere() -> Self {
         Self {
-            durable: vec![Requirement::n_of(1, Selector::any())],
+            expected_placement: vec![ReplicaRequirementClause::n_of(1, Selector::any())],
             write_ack: WriteAck::default(),
             read_cache: None,
             write_cache: None,
@@ -243,7 +243,7 @@ impl PolicyProvider for FixedPolicy {
 
 /// 每条要求的规划结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RequirementPlan {
+pub struct ClausePlan {
     /// 需要几份（`all` 为符合条件的位置数或取值数）。
     pub needed: usize,
     /// 已经分配到的位置数（已有副本加要新增的）。
@@ -268,20 +268,20 @@ pub struct Plan {
     pub add: Vec<LocationId>,
     /// 已有、但不满足任何要求的副本所在的位置。
     pub surplus: Vec<LocationId>,
-    pub requirements: Vec<RequirementPlan>,
+    pub clauses: Vec<ClausePlan>,
 }
 
 impl Plan {
     /// 每条要求都分配满了。
     pub fn satisfied(&self) -> bool {
-        self.requirements
+        self.clauses
             .iter()
             .all(|r| r.assigned >= r.needed && !r.no_match)
     }
 
     /// 已经分配的副本里，现在读不到的份数。
     pub fn unavailable(&self) -> usize {
-        self.requirements.iter().map(|r| r.have_unavailable).sum()
+        self.clauses.iter().map(|r| r.have_unavailable).sum()
     }
 }
 
@@ -382,10 +382,10 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
         rank_of[i] = r;
     }
 
-    let req_count = policy.durable.len();
+    let req_count = policy.expected_placement.len();
     let mut result = Plan {
         assigned: vec![Vec::new(); req_count],
-        requirements: vec![RequirementPlan::default(); req_count],
+        clauses: vec![ClausePlan::default(); req_count],
         ..Plan::default()
     };
 
@@ -407,17 +407,17 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
         .collect();
     // 每条要求的分组：键是分散取值（没有该键的位置各自一组），值是该组的位置下标。
     let mut group_defs: Vec<Vec<Vec<usize>>> = Vec::new();
-    for (ri, req) in policy.durable.iter().enumerate() {
+    for (ri, req) in policy.expected_placement.iter().enumerate() {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (li, loc) in locations.iter().enumerate() {
             if loc.intent == Intent::Draining || !req.selector.matches(&loc.tags) {
                 continue;
             }
-            let key = match &req.spread {
+            let key = match &req.spread_by {
                 Some(k) => match loc.tags.get(k) {
                     Some(v) => format!("v:{v}"),
                     None => {
-                        result.requirements[ri].spread_key_missing = true;
+                        result.clauses[ri].spread_key_missing = true;
                         format!("u:{li}")
                     }
                 },
@@ -441,15 +441,15 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
 
     let mut flow = Flow::new(next);
     let mut location_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); req_count]; // (边编号, 位置下标)
-    for (ri, req) in policy.durable.iter().enumerate() {
+    for (ri, req) in policy.expected_placement.iter().enumerate() {
         let groups = &group_defs[ri];
         let matching: usize = groups.iter().map(Vec::len).sum();
         let needed = match req.count {
             Count::N(n) => n,
             Count::All => groups.len().max(1),
         };
-        result.requirements[ri].needed = needed;
-        result.requirements[ri].no_match = matching == 0;
+        result.clauses[ri].needed = needed;
+        result.clauses[ri].no_match = matching == 0;
         flow.add(source, req_node[ri], needed as i64, 0);
         for (gi, members) in groups.iter().enumerate() {
             flow.add(req_node[ri], group_node[ri][gi], 1, 0);
@@ -481,7 +481,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
                 let loc = &locations[li];
                 result.assigned[ri].push(loc.id);
                 used.insert(loc.id);
-                let rp = &mut result.requirements[ri];
+                let rp = &mut result.clauses[ri];
                 rp.assigned += 1;
                 if existing.contains(&loc.id) {
                     rp.have += 1;
@@ -493,7 +493,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
                 }
             }
         }
-        let rp = &mut result.requirements[ri];
+        let rp = &mut result.clauses[ri];
         // 缺的份数里，符合条件但暂时不能写的位置（离线、只读、没空间）数量。
         let shortfall = rp.needed.saturating_sub(rp.assigned);
         let blocked = group_defs[ri]
@@ -546,9 +546,9 @@ mod tests {
         LocationInfo::new(lid(n), &format!("l{n}"))
     }
 
-    fn policy(reqs: Vec<Requirement>) -> Policy {
+    fn policy(reqs: Vec<ReplicaRequirementClause>) -> Policy {
         Policy {
-            durable: reqs,
+            expected_placement: reqs,
             write_ack: WriteAck::STRICT,
             read_cache: None,
             write_cache: None,
@@ -564,7 +564,7 @@ mod tests {
         let mut c = loc(3);
         c.free = Some(100);
         let p = plan(
-            &policy(vec![Requirement::n_of(2, Selector::any())]),
+            &policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]),
             &[a, b, c],
             &[],
         );
@@ -579,7 +579,7 @@ mod tests {
         let mut b = loc(2);
         b.free = Some(1000);
         let p = plan(
-            &policy(vec![Requirement::n_of(1, Selector::any())]),
+            &policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]),
             &[a, b],
             &[lid(1)],
         );
@@ -593,26 +593,31 @@ mod tests {
         let ssd = loc(1).tag("media", "ssd");
         let hdd = loc(2).tag("media", "hdd");
         let p = plan(
-            &policy(vec![Requirement::n_of(2, Selector::tag("media", "ssd"))]),
+            &policy(vec![ReplicaRequirementClause::n_of(
+                2,
+                Selector::tag("media", "ssd"),
+            )]),
             &[ssd, hdd],
             &[],
         );
         // 只有一个符合条件的位置：放一份，标为未达成。
         assert_eq!(p.add, vec![lid(1)]);
         assert!(!p.satisfied());
-        assert_eq!(p.requirements[0].needed, 2);
-        assert_eq!(p.requirements[0].assigned, 1);
+        assert_eq!(p.clauses[0].needed, 2);
+        assert_eq!(p.clauses[0].assigned, 1);
     }
 
     #[test]
     fn no_matching_location_is_never_satisfied() {
         let p = plan(
-            &policy(vec![Requirement::all_of(Selector::tag("media", "tape"))]),
+            &policy(vec![ReplicaRequirementClause::all_of(Selector::tag(
+                "media", "tape",
+            ))]),
             &[loc(1).tag("media", "ssd")],
             &[],
         );
         assert!(!p.satisfied());
-        assert!(p.requirements[0].no_match);
+        assert!(p.clauses[0].no_match);
     }
 
     #[test]
@@ -624,7 +629,7 @@ mod tests {
         ];
         let p = plan(
             &policy(vec![
-                Requirement::n_of(2, Selector::any()).spread_over("disk"),
+                ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk"),
             ]),
             &locs,
             &[],
@@ -647,13 +652,13 @@ mod tests {
         ];
         let p = plan(
             &policy(vec![
-                Requirement::all_of(Selector::any()).spread_over("disk"),
+                ReplicaRequirementClause::all_of(Selector::any()).spread_over("disk"),
             ]),
             &locs,
             &[lid(2)],
         );
         assert!(p.satisfied());
-        assert_eq!(p.requirements[0].needed, 2);
+        assert_eq!(p.clauses[0].needed, 2);
         // 已有的 2 号留着，另一块盘补一份。
         assert_eq!(p.add, vec![lid(3)]);
         assert!(p.surplus.is_empty());
@@ -664,13 +669,13 @@ mod tests {
         let locs = [loc(1), loc(2)];
         let p = plan(
             &policy(vec![
-                Requirement::n_of(2, Selector::any()).spread_over("disk"),
+                ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk"),
             ]),
             &locs,
             &[],
         );
         assert!(p.satisfied());
-        assert!(p.requirements[0].spread_key_missing);
+        assert!(p.clauses[0].spread_key_missing);
     }
 
     #[test]
@@ -679,7 +684,7 @@ mod tests {
         a.observed = Observed::Offline;
         let b = loc(2);
         let p = plan(
-            &policy(vec![Requirement::n_of(1, Selector::any())]),
+            &policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]),
             &[a, b],
             &[lid(1)],
         );
@@ -694,7 +699,7 @@ mod tests {
         a.intent = Intent::Draining;
         let b = loc(2);
         let p = plan(
-            &policy(vec![Requirement::n_of(1, Selector::any())]),
+            &policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]),
             &[a, b],
             &[lid(1)],
         );
@@ -710,7 +715,7 @@ mod tests {
         b.free = Some(0);
         let c = loc(3);
         let p = plan(
-            &policy(vec![Requirement::n_of(1, Selector::any())]),
+            &policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]),
             &[a, b, c],
             &[],
         );
@@ -723,13 +728,13 @@ mod tests {
         let mut b = loc(2);
         b.observed = Observed::Offline;
         let p = plan(
-            &policy(vec![Requirement::all_of(Selector::any())]),
+            &policy(vec![ReplicaRequirementClause::all_of(Selector::any())]),
             &[a, b],
             &[],
         );
         assert_eq!(p.add, vec![lid(1)]);
         assert!(!p.satisfied());
-        assert_eq!(p.requirements[0].waiting, 1);
+        assert_eq!(p.clauses[0].waiting, 1);
     }
 
     #[test]
@@ -739,8 +744,8 @@ mod tests {
             loc(1).tag("media", "ssd").tag("disk", "a"),
             loc(2).tag("disk", "a"),
         ];
-        let ssd_only = Requirement::n_of(1, Selector::tag("media", "ssd"));
-        let any = Requirement::n_of(1, Selector::any());
+        let ssd_only = ReplicaRequirementClause::n_of(1, Selector::tag("media", "ssd"));
+        let any = ReplicaRequirementClause::n_of(1, Selector::any());
         let p1 = plan(&policy(vec![any.clone(), ssd_only.clone()]), &locs, &[]);
         let p2 = plan(&policy(vec![ssd_only, any]), &locs, &[]);
         assert!(p1.satisfied() && p2.satisfied());
@@ -781,22 +786,22 @@ mod tests {
             })
     }
 
-    fn arb_requirement() -> impl Strategy<Value = Requirement> {
+    fn arb_requirement() -> impl Strategy<Value = ReplicaRequirementClause> {
         (
             prop_oneof![(1usize..4).prop_map(Count::N), Just(Count::All)],
             prop::option::of(prop::sample::select(vec!["ssd", "hdd"])),
             any::<bool>(),
         )
-            .prop_map(|(count, media, spread)| Requirement {
+            .prop_map(|(count, media, spread)| ReplicaRequirementClause {
                 count,
                 selector: media.map_or(Selector::any(), |m| Selector::tag("media", m)),
-                spread: spread.then(|| "disk".to_string()),
+                spread_by: spread.then(|| "disk".to_string()),
             })
     }
 
     /// 一个分配方案是否合法，以及它的（已分配的份数，费用）。
     fn evaluate(
-        reqs: &[Requirement],
+        reqs: &[ReplicaRequirementClause],
         locs: &[LocationInfo],
         existing: &BTreeSet<LocationId>,
         assignment: &[Option<usize>],
@@ -828,7 +833,7 @@ mod tests {
                         .filter(|(_, l)| {
                             l.intent != Intent::Draining && r.selector.matches(&l.tags)
                         })
-                        .map(|(li, l)| match &r.spread {
+                        .map(|(li, l)| match &r.spread_by {
                             Some(k) => l.tags.get(k).map_or(format!("u{li}"), |v| format!("v{v}")),
                             None => format!("u{li}"),
                         })
@@ -839,7 +844,7 @@ mod tests {
             if members.len() > need {
                 return None;
             }
-            if let Some(k) = &r.spread {
+            if let Some(k) = &r.spread_by {
                 let mut seen = BTreeSet::new();
                 for &li in members {
                     if let Some(v) = locs[li].tags.get(k)
@@ -872,7 +877,7 @@ mod tests {
                 .map(|(_, l)| l.id)
                 .collect();
             let existing_vec: Vec<_> = existing.iter().copied().collect();
-            let p = plan(&Policy { durable: reqs.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
+            let p = plan(&Policy { expected_placement: reqs.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
 
             // 规划结果自己的分配必须合法。
             let mut assignment = vec![None; locs.len()];
@@ -912,7 +917,7 @@ mod tests {
             // 与顺序无关：把要求反过来，份数和费用不变。
             let mut reversed = reqs.clone();
             reversed.reverse();
-            let q = plan(&Policy { durable: reversed.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
+            let q = plan(&Policy { expected_placement: reversed.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
             let mut assignment2 = vec![None; locs.len()];
             for (ri, ids) in q.assigned.iter().enumerate() {
                 for id in ids {

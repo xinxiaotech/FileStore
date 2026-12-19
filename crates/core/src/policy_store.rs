@@ -7,7 +7,9 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::data::{BlobId, DataError};
 use crate::meta::Meta;
-use crate::placement::{CacheSpec, Count, Policy, PolicyProvider, Requirement, Selector, WriteAck};
+use crate::placement::{
+    CacheRequirement, Count, Policy, PolicyProvider, ReplicaRequirementClause, Selector, WriteAck,
+};
 
 pub struct StoredPolicy(pub Arc<Meta>);
 
@@ -125,28 +127,28 @@ pub fn get(meta: &Meta) -> Result<Policy, DataError> {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1);
     let spread = get_param(meta, "policy.spread")?.filter(|s| !s.is_empty());
-    let mut req = Requirement::n_of(copies, Selector::any());
-    req.spread = spread;
+    let mut req = ReplicaRequirementClause::n_of(copies, Selector::any());
+    req.spread_by = spread;
     let ttl = std::time::Duration::from_secs(
         get_param(meta, "policy.cache_ttl")?
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(7 * 24 * 3600),
     );
-    let cache = |key: &str| -> Result<Option<CacheSpec>, DataError> {
+    let cache = |key: &str| -> Result<Option<CacheRequirement>, DataError> {
         Ok(get_param(meta, key)?
             .and_then(|s| {
                 s.split_once('=')
                     .map(|(k, v)| (k.to_string(), v.to_string()))
             })
-            .map(|(k, v)| CacheSpec {
-                requirement: Requirement::n_of(1, Selector::tag(&k, &v)),
+            .map(|(k, v)| CacheRequirement {
+                clause: ReplicaRequirementClause::n_of(1, Selector::tag(&k, &v)),
                 ttl,
             }))
     };
     let write_cache = cache("policy.write_cache")?;
     let (first, at_least) = write_counts(meta)?;
     Ok(Policy {
-        durable: vec![req],
+        expected_placement: vec![req],
         write_ack: if write_cache.is_some() {
             WriteAck::CacheDone
         } else {
@@ -226,10 +228,10 @@ mod tests {
         assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
         set(&meta, 3, Some("disk")).unwrap();
         let p = get(&meta).unwrap();
-        assert_eq!(p.durable[0].count, crate::placement::Count::N(3));
-        assert_eq!(p.durable[0].spread.as_deref(), Some("disk"));
+        assert_eq!(p.expected_placement[0].count, crate::placement::Count::N(3));
+        assert_eq!(p.expected_placement[0].spread_by.as_deref(), Some("disk"));
         set(&meta, 2, None).unwrap();
-        assert_eq!(get(&meta).unwrap().durable[0].spread, None);
+        assert_eq!(get(&meta).unwrap().expected_placement[0].spread_by, None);
         assert!(set(&meta, 0, None).is_err());
         set_cache(&meta, Some("tier=ssd"), Some("tier=ssd"), Some(60)).unwrap();
         let p = get(&meta).unwrap();

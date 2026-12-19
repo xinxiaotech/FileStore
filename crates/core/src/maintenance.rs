@@ -168,7 +168,7 @@ mod tests {
     use crate::clock::SystemClock;
     use crate::data::Options;
     use crate::meta::Meta;
-    use crate::placement::{LocationInfo, Policy, Requirement, Selector, WriteAck};
+    use crate::placement::{LocationInfo, Policy, ReplicaRequirementClause, Selector, WriteAck};
     use crate::storage::ObjectStore;
     use crate::storage::managed::{Health, ManagedOptions};
     use crate::storage::memory::{Control, MemoryStore};
@@ -223,7 +223,7 @@ mod tests {
         }
         let view = Arc::new(HealthView(health));
         let policy = Arc::new(Mutex::new(Policy {
-            durable: vec![Requirement::n_of(copies, Selector::any())],
+            expected_placement: vec![ReplicaRequirementClause::n_of(copies, Selector::any())],
             write_ack: WriteAck::STRICT,
             read_cache: None,
             write_cache: None,
@@ -271,7 +271,8 @@ mod tests {
         layer.write_at(id, 0, b"0123456789").unwrap();
         layer.flush(id).unwrap();
         // 策略提高到三份：只能放两份，等第三个位置。
-        policy.lock().unwrap().durable = vec![Requirement::n_of(3, Selector::any())];
+        policy.lock().unwrap().expected_placement =
+            vec![ReplicaRequirementClause::n_of(3, Selector::any())];
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();

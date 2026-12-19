@@ -26,7 +26,7 @@ pub(crate) fn cache_only(policy: &Policy) -> Option<(Policy, std::time::Duration
     let spec = policy.read_cache.as_ref()?;
     Some((
         Policy {
-            durable: vec![spec.requirement.clone()],
+            expected_placement: vec![spec.clause.clone()],
             write_ack: WriteAck::STRICT,
             read_cache: None,
             write_cache: None,

@@ -10,8 +10,8 @@ use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheSpec, Count, Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider,
-    Requirement, Selector, WriteAck,
+    CacheRequirement, Count, Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider,
+    ReplicaRequirementClause, Selector, WriteAck,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -205,7 +205,7 @@ impl Multi {
 
 fn copies(n: usize) -> Policy {
     Policy {
-        durable: vec![Requirement::n_of(n, Selector::any())],
+        expected_placement: vec![ReplicaRequirementClause::n_of(n, Selector::any())],
         write_ack: WriteAck::STRICT,
         read_cache: None,
         write_cache: None,
@@ -457,7 +457,9 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
 #[test]
 fn spread_requirement_puts_replicas_on_different_disks() {
     let p = Policy {
-        durable: vec![Requirement::n_of(2, Selector::any()).spread_over("disk")],
+        expected_placement: vec![
+            ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk"),
+        ],
         write_ack: WriteAck::STRICT,
         read_cache: None,
         write_cache: None,
@@ -756,12 +758,15 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
 }
 
 fn cached(read: bool, write: bool) -> Policy {
-    let spec = CacheSpec {
-        requirement: Requirement::n_of(1, Selector::tag("disk", "a")),
+    let spec = CacheRequirement {
+        clause: ReplicaRequirementClause::n_of(1, Selector::tag("disk", "a")),
         ttl: Duration::from_secs(100),
     };
     Policy {
-        durable: vec![Requirement::n_of(1, Selector::tag("disk", "b"))],
+        expected_placement: vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("disk", "b"),
+        )],
         write_ack: if write {
             WriteAck::CacheDone
         } else {

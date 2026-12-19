@@ -91,11 +91,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             println!("存储位置：{} 个", locs.len());
 
             let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
-            for r in &p.durable {
+            for r in &p.expected_placement {
                 println!(
                     "策略：{:?} 份，分散于 {}",
                     r.count,
-                    r.spread.as_deref().unwrap_or("（不限）")
+                    r.spread_by.as_deref().unwrap_or("（不限）")
                 );
             }
         }
@@ -271,7 +271,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             print_locations(&o);
             let copies = policy_store::get(&o.meta)
                 .ok()
-                .and_then(|p| p.durable.first().map(|r| r.count))
+                .and_then(|p| p.expected_placement.first().map(|r| r.count))
                 .map_or(1, |c| match c {
                     filestore_core::placement::Count::N(n) => n,
                     _ => 1,

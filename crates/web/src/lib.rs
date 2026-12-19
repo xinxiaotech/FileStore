@@ -496,15 +496,15 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let p = policy_store::get(&svc.meta).map_err(fs_err)?;
             let (write_first, write_at_least) =
                 policy_store::write_counts(&svc.meta).map_err(fs_err)?;
-            let req0 = &p.durable[0];
+            let req0 = &p.expected_placement[0];
             let copies = match req0.count {
                 filestore_core::placement::Count::N(n) => n.to_string(),
                 filestore_core::placement::Count::All => "0".into(),
             };
-            let show = |c: &Option<filestore_core::placement::CacheSpec>| {
+            let show = |c: &Option<filestore_core::placement::CacheRequirement>| {
                 c.as_ref().map_or("null".to_string(), |s| {
                     json::string(
-                        &s.requirement
+                        &s.clause
                             .selector
                             .0
                             .iter()
@@ -520,7 +520,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
                     ("copies", copies),
                     (
                         "spread",
-                        req0.spread.as_deref().map_or("null".into(), json::string),
+                        req0.spread_by
+                            .as_deref()
+                            .map_or("null".into(), json::string),
                     ),
                     ("read_cache", show(&p.read_cache)),
                     ("write_cache", show(&p.write_cache)),

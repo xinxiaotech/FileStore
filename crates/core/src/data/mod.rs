@@ -802,7 +802,7 @@ impl DataLayer {
         let view = self.view();
         let (mut targets, first, at_least, expire_at) = if let Some(spec) = write_cache {
             let only = Policy {
-                durable: vec![spec.requirement.clone()],
+                expected_placement: vec![spec.clause.clone()],
                 write_ack: WriteAck::STRICT,
                 read_cache: None,
                 write_cache: None,
