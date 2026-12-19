@@ -16,8 +16,12 @@ pub enum DataError {
     Storage(StorageError),
     /// 元数据库错误，或元数据不符合预期。
     Meta(String),
+    /// 给的设置不合理（例如份数为零）。内容是给用户看的说明。
+    Invalid(String),
     /// 没有配置任何存储位置。
     NoLocation,
+    /// 现在能写的存储位置不够写策略要求的最少份数。
+    TooFewLocations { need: usize, writable: usize },
     /// 内存里还没刷出的数据太多，刷出又没能成功，暂时不再接受写入。
     BufferFull,
 }
@@ -31,7 +35,12 @@ impl fmt::Display for DataError {
             Self::RegistrationLost => write!(f, "待删除表里的登记已失效"),
             Self::Storage(e) => write!(f, "存储层错误：{e}"),
             Self::Meta(m) => write!(f, "元数据库错误：{m}"),
+            Self::Invalid(m) => write!(f, "{m}"),
             Self::NoLocation => write!(f, "没有可用的存储位置"),
+            Self::TooFewLocations { need, writable } => write!(
+                f,
+                "写策略要求至少写成 {need} 份，现在能写的存储位置只有 {writable} 个"
+            ),
             Self::BufferFull => write!(f, "未刷出的数据太多，刷出失败，暂不接受写入"),
         }
     }

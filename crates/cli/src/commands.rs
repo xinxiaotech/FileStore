@@ -105,6 +105,8 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             write_cache,
             cache_ttl,
             spread,
+            write_first,
+            write_at_least,
         } => {
             let meta = open_meta(db, true)?;
             if copies.is_none()
@@ -112,6 +114,8 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 && write_cache.is_none()
                 && cache_ttl.is_none()
                 && spread.is_none()
+                && write_first.is_none()
+                && write_at_least.is_none()
             {
                 println!(
                     "{}",
@@ -119,6 +123,9 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 );
                 return Ok(());
             }
+            // 先核对写入的两个数，不合理时什么都不改。
+            policy_store::set_write(&meta, write_first, write_at_least)
+                .map_err(|e| e.to_string())?;
             if let Some(copies) = copies {
                 policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
             }

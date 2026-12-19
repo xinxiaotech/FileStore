@@ -27,7 +27,7 @@ pub(crate) fn cache_only(policy: &Policy) -> Option<(Policy, std::time::Duration
     Some((
         Policy {
             durable: vec![spec.requirement.clone()],
-            write_ack: WriteAck::All,
+            write_ack: WriteAck::STRICT,
             read_cache: None,
             write_cache: None,
         },

@@ -10,8 +10,8 @@ use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheSpec, Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider, Requirement,
-    Selector, WriteAck,
+    CacheSpec, Count, Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider,
+    Requirement, Selector, WriteAck,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -206,7 +206,7 @@ impl Multi {
 fn copies(n: usize) -> Policy {
     Policy {
         durable: vec![Requirement::n_of(n, Selector::any())],
-        write_ack: WriteAck::All,
+        write_ack: WriteAck::STRICT,
         read_cache: None,
         write_cache: None,
     }
@@ -248,7 +248,7 @@ fn a_write_that_cannot_reach_all_required_locations_fails_and_can_be_retried() {
 #[test]
 fn at_least_one_acknowledges_early_and_the_reconciler_fills_in_the_rest() {
     let mut p = copies(2);
-    p.write_ack = WriteAck::AtLeast(1);
+    p.write_ack = WriteAck::BEST_EFFORT;
     let m = Multi::new(2, p);
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
@@ -260,6 +260,128 @@ fn at_least_one_acknowledges_early_and_the_reconciler_fills_in_the_rest() {
     assert!(m.replicas().values().all(|l| l.len() == 2));
     m.reclaim_everything();
     m.check_consistent().unwrap();
+}
+
+#[test]
+fn an_offline_target_does_not_lower_what_the_write_policy_asks_for() {
+    // 全部：预期 2 份，一个存储位置离线，写入失败；它回来之后重试成功。
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.set_offline(1, true);
+    assert_eq!(
+        m.layer.flush(id),
+        Err(DataError::TooFewLocations {
+            need: 2,
+            writable: 1
+        })
+    );
+    assert!(m.replicas().is_empty());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    m.set_offline(1, false);
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+
+    // 至少 2 份：预期 3 份，离线一个还能写，离线两个就失败。
+    let mut p = copies(3);
+    p.write_ack = WriteAck::Durable {
+        first: Count::All,
+        at_least: Count::N(2),
+    };
+    let m = Multi::new(3, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.set_offline(2, true);
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.layer.write_at(id, 6, b"ghijkl").unwrap();
+    m.set_offline(1, true);
+    assert!(m.layer.flush(id).is_err());
+    // 只读和写满同样算暂时写不了。
+    m.set_offline(1, false);
+    m.edit_location(1, |l| l.intent = Intent::ReadOnly);
+    assert!(m.layer.flush(id).is_err());
+    m.edit_location(1, |l| {
+        l.intent = Intent::Enabled;
+        l.free = Some(0);
+    });
+    assert!(m.layer.flush(id).is_err());
+    m.edit_location(1, |l| l.free = None);
+    m.layer.flush(id).unwrap();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn asking_for_more_copies_than_the_expected_placement_has_means_all_of_them() {
+    // 预期位置永远只够 2 份（只有两个存储位置）：先写 5 份、至少 4 份等同于全部，不算做不到。
+    let mut p = copies(3);
+    p.write_ack = WriteAck::first(5, 4);
+    let m = Multi::new(2, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    // 等同于全部，所以少一份就失败。
+    m.layer.write_at(id, 0, b"ABCDEF").unwrap();
+    m.set_offline(0, true);
+    assert!(m.layer.flush(id).is_err());
+    // 排空中的存储位置不算在预期里。
+    m.set_offline(0, false);
+    m.edit_location(0, |l| l.intent = Intent::Draining);
+    m.layer.flush(id).unwrap();
+}
+
+#[test]
+fn writing_fewer_copies_first_leaves_the_rest_to_the_reconciler() {
+    let mut p = copies(3);
+    p.write_ack = WriteAck::first(1, 1);
+    let m = Multi::new(3, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 1));
+    // 没有同步写的存储位置没有被碰过。
+    let stored: usize = m.controls.iter().map(|c| c.object_count()).sum();
+    assert_eq!(stored, 1);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.failed, r.unsatisfied), (2, 0, 0));
+    assert!(m.replicas().values().all(|l| l.len() == 3));
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_failed_first_copy_is_replaced_only_until_the_minimum_is_reached() {
+    // 先写 2 份、至少 2 份，预期 3 份：先写的里有一份失败，换第三个存储位置补上。
+    let mut p = copies(3);
+    p.write_ack = WriteAck::first(2, 2);
+    let m = Multi::new(3, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+
+    // 先写 3 份、至少 1 份：失败一份不补写，也不失败。
+    let mut p = copies(3);
+    p.write_ack = WriteAck::BEST_EFFORT;
+    let m = Multi::new(3, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+
+    // 换完所有可写的存储位置仍不够：失败。
+    let mut p = copies(3);
+    p.write_ack = WriteAck::first(2, 2);
+    let m = Multi::new(3, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    assert!(m.layer.flush(id).is_err());
+    assert!(m.replicas().is_empty());
 }
 
 #[test]
@@ -336,7 +458,7 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
 fn spread_requirement_puts_replicas_on_different_disks() {
     let p = Policy {
         durable: vec![Requirement::n_of(2, Selector::any()).spread_over("disk")],
-        write_ack: WriteAck::All,
+        write_ack: WriteAck::STRICT,
         read_cache: None,
         write_cache: None,
     };
@@ -643,7 +765,7 @@ fn cached(read: bool, write: bool) -> Policy {
         write_ack: if write {
             WriteAck::CacheDone
         } else {
-            WriteAck::All
+            WriteAck::STRICT
         },
         read_cache: read.then(|| spec.clone()),
         write_cache: write.then_some(spec),

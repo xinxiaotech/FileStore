@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use filestore_core::placement::Count;
 
 use crate::files;
 
@@ -103,6 +104,12 @@ pub enum FsCommand {
         /// 分散条件：标签取值相同的存储位置至多放一份，例如 disk
         #[arg(long)]
         spread: Option<String>,
+        /// 写入时先同步写几份，其余在后台补齐：正整数，或 all（全部，默认）
+        #[arg(long, value_parser = parse_count)]
+        write_first: Option<Count>,
+        /// 同步写成的少于几份时写入失败：正整数（默认 1），或 all；不能大于 --write-first
+        #[arg(long, value_parser = parse_count)]
+        write_at_least: Option<Count>,
     },
 }
 
@@ -210,6 +217,10 @@ pub enum MaintainCommand {
 }
 
 pub type Failure = String;
+
+fn parse_count(s: &str) -> Result<Count, String> {
+    filestore_core::policy_store::parse_count(s).ok_or_else(|| "要写成正整数或 all".to_string())
+}
 
 fn parse_owner(s: &str) -> Result<(u32, u32), String> {
     let num = |t: &str| t.parse::<u32>().map_err(|_| format!("“{t}”不是数字"));

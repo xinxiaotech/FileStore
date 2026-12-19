@@ -465,6 +465,17 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/policy" => {
             if req.method == "POST" {
+                // 先核对写入的两个数，不合理时什么都不改。
+                let count = |key: &str| -> Result<Option<filestore_core::placement::Count>, _> {
+                    req.query
+                        .get(key)
+                        .map(|v| {
+                            policy_store::parse_count(v).ok_or_else(|| bad("份数要是正整数或 all"))
+                        })
+                        .transpose()
+                };
+                policy_store::set_write(&svc.meta, count("write_first")?, count("write_at_least")?)
+                    .map_err(fs_err)?;
                 if let Ok(c) = param(req, "copies") {
                     let copies: usize = c.parse().map_err(|_| bad("份数要是正整数"))?;
                     let spread = req
@@ -483,6 +494,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .map_err(fs_err)?;
             }
             let p = policy_store::get(&svc.meta).map_err(fs_err)?;
+            let (write_first, write_at_least) =
+                policy_store::write_counts(&svc.meta).map_err(fs_err)?;
             let req0 = &p.durable[0];
             let copies = match req0.count {
                 filestore_core::placement::Count::N(n) => n.to_string(),
@@ -511,6 +524,15 @@ fn route(svc: &Services, req: &mut Request) -> R {
                     ),
                     ("read_cache", show(&p.read_cache)),
                     ("write_cache", show(&p.write_cache)),
+                    // 数字，或 "all"。配了写缓存时这两个数不起作用。
+                    (
+                        "write_first",
+                        json::string(&policy_store::count_text(write_first)),
+                    ),
+                    (
+                        "write_at_least",
+                        json::string(&policy_store::count_text(write_at_least)),
+                    ),
                     (
                         "cache_ttl",
                         p.read_cache

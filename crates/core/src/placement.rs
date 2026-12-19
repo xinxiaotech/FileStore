@@ -75,16 +75,64 @@ impl Requirement {
     }
 }
 
-/// 写入何时回报完成。
+/// 写入时同步写几份持久副本、写成的少于几份算失败。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteAck {
-    /// 预期位置要求的持久副本全部写好。
-    All,
-    /// 持久副本达到这么多份就回报，其余由调和器补齐。
-    AtLeast(usize),
+    /// 写入时先同步写 `first` 份持久副本，其余由调和器补齐；写成的少于 `at_least` 份时写入失败。
+    ///
+    /// 两个数都以预期位置要求的份数为上限（`All` 就是这个份数），`at_least` 还以 `first`
+    /// 为上限。预期位置要求的份数按所有符合条件的存储位置都能写来算，不看它们现在是否
+    /// 在线、有没有空间：存储位置暂时写不了不会让这两个数变小。
+    Durable { first: Count, at_least: Count },
     /// 写缓存要求的副本写好就回报，持久副本之后由调和器补齐。
-    /// 此时还没有持久副本，有持久性窗口；需要策略里有写缓存要求，否则按 `All` 处理。
+    /// 此时还没有持久副本，有持久性窗口；需要策略里有写缓存要求，否则按默认值处理。
     CacheDone,
+}
+
+impl WriteAck {
+    /// 能写的都同步写，写成一份就算成功。
+    pub const BEST_EFFORT: WriteAck = WriteAck::Durable {
+        first: Count::All,
+        at_least: Count::N(1),
+    };
+
+    /// 预期位置要求的每一份都同步写好才算成功，少一份就失败。
+    pub const STRICT: WriteAck = WriteAck::Durable {
+        first: Count::All,
+        at_least: Count::All,
+    };
+
+    /// 先同步写 `first` 份，写成的少于 `at_least` 份时失败。
+    pub fn first(first: usize, at_least: usize) -> Self {
+        WriteAck::Durable {
+            first: Count::N(first),
+            at_least: Count::N(at_least),
+        }
+    }
+
+    /// 预期位置要求 `expected` 份时，实际同步写几份、至少几份：`(先写, 至少)`。
+    /// `expected` 不为零时两个数都不小于一。
+    pub fn resolve(&self, expected: usize) -> (usize, usize) {
+        let (first, at_least) = match *self {
+            WriteAck::Durable { first, at_least } => (first, at_least),
+            WriteAck::CacheDone => match WriteAck::default() {
+                WriteAck::Durable { first, at_least } => (first, at_least),
+                WriteAck::CacheDone => unreachable!(),
+            },
+        };
+        let cap = |c: Count, max: usize| match c {
+            Count::All => max,
+            Count::N(n) => n.clamp(1.min(max), max),
+        };
+        let first = cap(first, expected);
+        (first, cap(at_least, first))
+    }
+}
+
+impl Default for WriteAck {
+    fn default() -> Self {
+        WriteAck::BEST_EFFORT
+    }
 }
 
 /// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期（从最后一次被读取起算）。
@@ -106,11 +154,11 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// 没有命名层时用的固定策略：任意一个存储位置存一份，写完才回报。
+    /// 没有命名层时用的固定策略：任意一个存储位置存一份。
     pub fn single_copy_anywhere() -> Self {
         Self {
             durable: vec![Requirement::n_of(1, Selector::any())],
-            write_ack: WriteAck::All,
+            write_ack: WriteAck::default(),
             read_cache: None,
             write_cache: None,
         }
@@ -467,6 +515,24 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
     result
 }
 
+/// 预期位置要求的份数：按所有符合条件的存储位置都能写来算，不看它们现在是否在线、
+/// 是否只读、有没有空间；排空中的存储位置不算。符合条件的存储位置不够时，是够得着的份数。
+pub fn expected_copies(policy: &Policy, locations: &[LocationInfo]) -> usize {
+    let ideal: Vec<LocationInfo> = locations
+        .iter()
+        .cloned()
+        .map(|mut l| {
+            if l.intent != Intent::Draining {
+                l.intent = Intent::Enabled;
+            }
+            l.observed = Observed::Online;
+            l.free = None;
+            l
+        })
+        .collect();
+    plan(policy, &ideal, &[]).add.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,7 +549,7 @@ mod tests {
     fn policy(reqs: Vec<Requirement>) -> Policy {
         Policy {
             durable: reqs,
-            write_ack: WriteAck::All,
+            write_ack: WriteAck::STRICT,
             read_cache: None,
             write_cache: None,
         }
@@ -806,7 +872,7 @@ mod tests {
                 .map(|(_, l)| l.id)
                 .collect();
             let existing_vec: Vec<_> = existing.iter().copied().collect();
-            let p = plan(&Policy { durable: reqs.clone(), write_ack: WriteAck::All, read_cache: None, write_cache: None }, &locs, &existing_vec);
+            let p = plan(&Policy { durable: reqs.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
 
             // 规划结果自己的分配必须合法。
             let mut assignment = vec![None; locs.len()];
@@ -846,7 +912,7 @@ mod tests {
             // 与顺序无关：把要求反过来，份数和费用不变。
             let mut reversed = reqs.clone();
             reversed.reverse();
-            let q = plan(&Policy { durable: reversed.clone(), write_ack: WriteAck::All, read_cache: None, write_cache: None }, &locs, &existing_vec);
+            let q = plan(&Policy { durable: reversed.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
             let mut assignment2 = vec![None; locs.len()];
             for (ri, ids) in q.assigned.iter().enumerate() {
                 for id in ids {

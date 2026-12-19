@@ -222,6 +222,37 @@ fn browse_upload_download_delete_and_guard_rails() {
         pol.contains("\"copies\":2") && pol.contains("\"write_cache\":\"tier=ssd\""),
         "{pol}"
     );
+    // 写入时先写几份、至少写成几份：默认先写全部、至少一份；“至少”不能大于“先写”。
+    assert!(
+        pol.contains("\"write_first\":\"all\"") && pol.contains("\"write_at_least\":\"1\""),
+        "{pol}"
+    );
+    for (query, code) in [
+        ("write_first=2&write_at_least=2", 200),
+        ("write_first=1&write_at_least=2", 400),
+        ("write_first=0", 400),
+        ("write_at_least=some", 400),
+    ] {
+        let path = format!("/api/policy?{query}");
+        assert_eq!(http(&addr, "POST", &path, &[X], b"").0, code, "{query}");
+    }
+    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
+    let pol = String::from_utf8(pol).unwrap();
+    assert!(
+        pol.contains("\"write_first\":\"2\"") && pol.contains("\"write_at_least\":\"2\""),
+        "{pol}"
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/policy?write_first=all&write_at_least=1",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
     // 空的、已排空的位置可以直接移除；使用中的需要 force。
     let (c, _) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
     assert_eq!(c, 409);

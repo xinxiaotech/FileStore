@@ -197,6 +197,44 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     assert_eq!(count_objects(&disks[0]), before);
     assert_eq!(count_objects(&disks[1]), before);
 
+    // 写入时先写几份、至少写成几份：默认先写全部、至少一份；“至少”不能大于“先写”。
+    let out = ok(&db, &["fs", "policy"], None);
+    assert!(out.contains("先写 全部，至少写成 1 份"), "{out}");
+    for bad in [
+        &["--write-first", "1", "--write-at-least", "2"][..],
+        &["--write-first", "0"],
+        &["--write-at-least", "some"],
+    ] {
+        let out = run(&db, &[&["fs", "policy"], bad].concat(), None);
+        assert!(!out.status.success(), "{bad:?}");
+    }
+    ok(
+        &db,
+        &[
+            "fs",
+            "policy",
+            "--write-first",
+            "2",
+            "--write-at-least",
+            "2",
+        ],
+        None,
+    );
+    let out = ok(&db, &["fs", "policy"], None);
+    assert!(out.contains("先写 2 份，至少写成 2 份"), "{out}");
+    ok(
+        &db,
+        &[
+            "fs",
+            "policy",
+            "--write-first",
+            "all",
+            "--write-at-least",
+            "1",
+        ],
+        None,
+    );
+
     // 把一块盘的 object 全部删掉（模拟盘坏了又换了块空的）：读取回退到另一块盘，内容正确。
     std::fs::remove_dir_all(disks[0].join("objects")).unwrap();
     std::fs::create_dir(disks[0].join("objects")).unwrap();

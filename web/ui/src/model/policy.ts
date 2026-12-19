@@ -9,15 +9,18 @@ export interface Requirement {
   spread: string
 }
 
-export type AckMode = 'k-copies' | 'all-persistent' | 'write-cache'
 
 export interface RuleDraft {
   condition: string
   requirements: Requirement[]
   readCache: boolean
   readCacheText: string
+  /** 先写到写缓存，写缓存写完即回报；这时下面两个数不起作用。 */
   writeCache: boolean
-  ack: AckMode
+  /** 写入时先同步写几份持久副本：数字，或“全部”。 */
+  writeFirst: string
+  /** 同步写成的少于几份时写入失败：数字，或“全部”；不大于 writeFirst。 */
+  writeAtLeast: string
   objectMax: string
   compress: boolean
   encrypt: boolean

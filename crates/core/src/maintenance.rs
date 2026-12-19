@@ -224,7 +224,7 @@ mod tests {
         let view = Arc::new(HealthView(health));
         let policy = Arc::new(Mutex::new(Policy {
             durable: vec![Requirement::n_of(copies, Selector::any())],
-            write_ack: WriteAck::All,
+            write_ack: WriteAck::STRICT,
             read_cache: None,
             write_cache: None,
         }));

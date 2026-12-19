@@ -1,6 +1,6 @@
 import { size } from '../format'
-import type { AckMode, PolicyPreview, RuleDraft, RuleRow } from '../model/policy'
-import { Card, Check, Chip, Field, Note, PageHead, Pending, Select } from './parts'
+import type { PolicyPreview, RuleDraft, RuleRow } from '../model/policy'
+import { Card, Check, Chip, Field, Note, PageHead, Pending } from './parts'
 
 export interface PolicyViewProps {
   rules: RuleRow[]
@@ -15,12 +15,6 @@ export interface PolicyViewProps {
   onSave: () => void
   onCancel: () => void
 }
-
-const ACK: { value: AckMode; label: string }[] = [
-  { value: 'k-copies', label: '持久副本达到 1 份' },
-  { value: 'all-persistent', label: '全部持久副本写好' },
-  { value: 'write-cache', label: '写缓存完成（有持久性窗口）' },
-]
 
 export function PolicyView(p: PolicyViewProps) {
   const d = p.draft
@@ -81,9 +75,10 @@ export function PolicyView(p: PolicyViewProps) {
                 <div style={{ fontWeight: 500, fontSize: 13 }}>读策略</div>
                 <Check label="读到没有缓存副本的数据时建缓存" hint={d.readCacheText} checked={d.readCache} onChange={(v) => set('readCache', v)} />
                 <div style={{ fontWeight: 500, fontSize: 13 }}>写策略</div>
-                <Check label="先写到写缓存" checked={d.writeCache} onChange={(v) => set('writeCache', v)} />
-                <Select label="何时回报写完成" value={d.ack} options={ACK} onChange={(v) => set('ack', v as AckMode)} />
-                <Note kind="warn">回报条件无法满足时（例如要求全部副本但目标盘离线），写入会报错，不会悄悄降低持久性。</Note>
+                <Field label="写入时先写几份" value={d.writeFirst} onChange={(v) => set('writeFirst', v)} hint="数字，或“全部”。其余的在后台补齐。" />
+                <Field label="写成的少于几份时写入失败" value={d.writeAtLeast} onChange={(v) => set('writeAtLeast', v)} hint="数字，或“全部”，不能大于上一项。" />
+                <Note kind="info">存储位置离线或写满时，这两个数不会自动降低：能写的不够“先写”时有几个写几个，不够“至少”时写入失败。大于预期位置的份数时按“全部”算。</Note>
+                <Check label="先写到写缓存" hint="写缓存写完即回报，这时还没有持久副本；上面两项不起作用。" checked={d.writeCache} onChange={(v) => set('writeCache', v)} />
               </div>
               <div className="stack" style={{ gap: 12 }}>
                 <div style={{ fontWeight: 500, fontSize: 13 }}>存储形态（只影响之后新写入的数据）</div>

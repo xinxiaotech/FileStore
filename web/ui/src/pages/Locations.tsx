@@ -212,16 +212,25 @@ interface Policy {
   read_cache: string | null
   write_cache: string | null
   cache_ttl: number
+  /** 数字，或 "all"。 */
+  write_first: string
+  write_at_least: string
 }
+
+/** 份数在表单里的写法：数字，或“全部”。 */
+const countText = (v: string) => (v === 'all' ? '全部' : v)
+const countParam = (v: string) => (v.trim() === '全部' || v.trim() === '' ? 'all' : v.trim())
 
 function PolicyPanel({ notify }: { notify: Notify }) {
   const { data, reload } = useLoad(() => api<Policy>('/api/policy'))
-  const [f, setF] = useState<{ copies: string; spread: string; read: string; write: string; ttl: string }>()
+  const [f, setF] = useState<{ copies: string; spread: string; first: string; atLeast: string; read: string; write: string; ttl: string }>()
   useEffect(() => {
     if (data)
       setF({
         copies: String(data.copies),
         spread: data.spread ?? '',
+        first: countText(data.write_first),
+        atLeast: countText(data.write_at_least),
         read: data.read_cache ?? '',
         write: data.write_cache ?? '',
         ttl: String(data.cache_ttl),
@@ -230,11 +239,17 @@ function PolicyPanel({ notify }: { notify: Notify }) {
   if (!f) return null
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
   const save = async () => {
+    if (![f.first, f.atLeast].every((v) => /^(\d+|全部|)$/.test(v.trim()))) {
+      notify('“先写几份”和“至少几份”要填正整数或“全部”', true)
+      return
+    }
     if (f.write && !(await ask.confirm('写缓存让写入先只落在缓存位置，持久副本之后才补齐；在补齐之前数据没有持久保障。继续？', { danger: true }))) return
     try {
       await post('/api/policy', {
         copies: f.copies,
         spread: f.spread,
+        write_first: countParam(f.first),
+        write_at_least: countParam(f.atLeast),
         read_cache: f.read,
         write_cache: f.write,
         cache_ttl: f.ttl,
@@ -260,6 +275,16 @@ function PolicyPanel({ notify }: { notify: Notify }) {
           <small>副本尽量放在这个标签值不同的存储位置</small>
         </label>
         <label>
+          写入时先写几份
+          <input value={f.first} onChange={set('first')} placeholder="数字，或 全部" />
+          <small>写入时同步写这么多份，其余在后台补齐</small>
+        </label>
+        <label>
+          写成的少于几份时写入失败
+          <input value={f.atLeast} onChange={set('atLeast')} placeholder="数字，或 全部" />
+          <small>不能大于上一项；存储位置离线或写满时不会自动降低</small>
+        </label>
+        <label>
           读缓存位置
           <input value={f.read} onChange={set('read')} placeholder="标签=值，留空不用" />
           <small>读过的数据在这里留一份缓存副本</small>
@@ -267,7 +292,7 @@ function PolicyPanel({ notify }: { notify: Notify }) {
         <label>
           写缓存位置
           <input value={f.write} onChange={set('write')} placeholder="标签=值，留空不用" />
-          <small>新写入先落在这里，之后再补齐持久副本</small>
+          <small>新写入先落在这里，之后再补齐持久副本；设了它，上面两项“先写几份”不起作用</small>
         </label>
         <label>
           缓存有效期（秒）

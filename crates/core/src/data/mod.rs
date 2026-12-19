@@ -23,10 +23,13 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::placement::{
-    FixedPolicy, LocationInfo, Locations, Policy, PolicyProvider, WriteAck, plan,
+    FixedPolicy, LocationInfo, Locations, Policy, PolicyProvider, WriteAck, expected_copies, plan,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
+
+/// 往一个存储位置写一份副本的结果。
+type PutResult = (LocationId, Result<(), StorageError>);
 
 pub use check::CheckReport;
 pub use compact::CompactOutcome;
@@ -784,8 +787,10 @@ impl DataLayer {
 
     /// 生成 object id，按策略规划目标位置，对每个目标先登记、再写入。
     ///
-    /// 写成功的份数达到写策略要求就算成功，其余的由调和器补齐；达不到则失败，
-    /// 已经写下的 object 由登记兜底回收，不会悄悄降低持久性。
+    /// 写策略给出两个数：先同步写几份、写成的少于几份算失败。两个数都按预期位置要求的
+    /// 份数算，不按现在能写的存储位置数算：存储位置离线或写满时不会悄悄降低要求。
+    /// 先写的那几份里有失败的，只在成功数还不到“至少”时才换别的可写存储位置补写。
+    /// 没同步写的由调和器补齐；达不到“至少”则失败，已经写下的 object 由登记兜底回收。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
         // 写缓存：先写到写缓存要求指定的位置，这些副本是带有效期的缓存副本，
@@ -794,66 +799,68 @@ impl DataLayer {
             (WriteAck::CacheDone, Some(spec)) => Some(spec.clone()),
             _ => None,
         };
-        let (targets, want, expire_at) = if let Some(spec) = write_cache {
+        let view = self.view();
+        let (mut targets, first, at_least, expire_at) = if let Some(spec) = write_cache {
             let only = Policy {
                 durable: vec![spec.requirement.clone()],
-                write_ack: WriteAck::All,
+                write_ack: WriteAck::STRICT,
                 read_cache: None,
                 write_cache: None,
             };
-            let targets = plan(&only, &self.view(), &[]).add;
+            let targets = plan(&only, &view, &[]).add;
             let n = targets.len();
-            (targets, n, Some(ts(self.clock.now().plus(spec.ttl))))
+            (targets, n, n, Some(ts(self.clock.now().plus(spec.ttl))))
         } else {
-            let targets = plan(&policy, &self.view(), &[]).add;
-            let want = match policy.write_ack {
-                WriteAck::All | WriteAck::CacheDone => targets.len(),
-                WriteAck::AtLeast(k) => k.clamp(1, targets.len().max(1)),
+            let planned = plan(&policy, &view, &[]);
+            // 都分配满了时，预期的份数就是规划出的份数，不用再算一遍。
+            let expected = if planned.satisfied() {
+                planned.add.len()
+            } else {
+                expected_copies(&policy, &self.view.locations())
             };
-            (targets, want, None)
+            let (first, at_least) = policy.write_ack.resolve(expected);
+            (planned.add, first, at_least, None)
         };
         if targets.is_empty() {
             return Err(DataError::NoLocation);
         }
-        let object_id = ObjectId(random16());
-        // 先逐个登记，再并行写：各份副本落盘互不依赖，串行写会让多份副本的耗时相加。
-        let now_due = ts(self.clock.now().plus(self.options.lease));
-        for loc in &targets {
-            self.meta.with(|c| {
-                c.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object_id.0.as_slice(), loc.0.as_slice(), now_due],
-                )?;
-                Ok(())
-            })?;
+        if targets.len() < at_least {
+            return Err(DataError::TooFewLocations {
+                need: at_least,
+                writable: targets.len(),
+            });
         }
-        let results: Vec<(LocationId, Result<(), crate::storage::StorageError>)> =
-            if targets.len() == 1 {
-                let store = self.store(targets[0]).expect("视图已按 store 过滤");
-                vec![(targets[0], store.put(object_id, data))]
-            } else {
-                std::thread::scope(|sc| {
-                    let handles: Vec<_> = targets
-                        .iter()
-                        .map(|loc| {
-                            let store = self.store(*loc).expect("视图已按 store 过滤");
-                            let loc = *loc;
-                            sc.spawn(move || (loc, store.put(object_id, data)))
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                })
-            };
+        // 先写哪几份：可用空间多的在前，与规划挑位置的偏好一致。
+        let free_of = |id: &LocationId| {
+            view.iter()
+                .find(|l| l.id == *id)
+                .and_then(|l| l.free)
+                .unwrap_or(u64::MAX)
+        };
+        targets.sort_by(|a, b| free_of(b).cmp(&free_of(a)).then(a.cmp(b)));
+        let object_id = ObjectId(random16());
+        let mut pending = targets.into_iter();
         let mut done = Vec::new();
         let mut last = DataError::NoLocation;
-        for (loc, r) in results {
-            match r {
-                Ok(()) => done.push(loc),
-                // 这个位置写不进去。登记留在待删除表里，到期后回收。
-                Err(e) => last = DataError::Storage(e),
+        let mut batch = first;
+        loop {
+            let now: Vec<LocationId> = pending.by_ref().take(batch).collect();
+            if now.is_empty() {
+                break;
             }
+            for (loc, r) in self.put_registered(object_id, &now, data)? {
+                match r {
+                    Ok(()) => done.push(loc),
+                    // 这个位置写不进去。登记留在待删除表里，到期后回收。
+                    Err(e) => last = DataError::Storage(e),
+                }
+            }
+            if done.len() >= at_least {
+                break;
+            }
+            batch = at_least - done.len();
         }
-        if done.len() < want {
+        if done.len() < at_least {
             return Err(last);
         }
         Ok(Uploaded {
@@ -863,6 +870,42 @@ impl DataLayer {
             locations: done,
             checksum: crc32fast::hash(data),
             expire_at,
+        })
+    }
+
+    /// 对每个目标先在待删除表里登记，再并行写入，返回各自的结果。
+    fn put_registered(
+        &self,
+        object_id: ObjectId,
+        targets: &[LocationId],
+        data: &[u8],
+    ) -> Result<Vec<PutResult>, DataError> {
+        let now_due = ts(self.clock.now().plus(self.options.lease));
+        for loc in targets {
+            self.meta.with(|c| {
+                c.execute(
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                    params![object_id.0.as_slice(), loc.0.as_slice(), now_due],
+                )?;
+                Ok(())
+            })?;
+        }
+        // 各份副本落盘互不依赖，串行写会让多份副本的耗时相加。
+        Ok(if targets.len() == 1 {
+            let store = self.store(targets[0]).expect("视图已按 store 过滤");
+            vec![(targets[0], store.put(object_id, data))]
+        } else {
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|loc| {
+                        let store = self.store(*loc).expect("视图已按 store 过滤");
+                        let loc = *loc;
+                        sc.spawn(move || (loc, store.put(object_id, data)))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
         })
     }
 
