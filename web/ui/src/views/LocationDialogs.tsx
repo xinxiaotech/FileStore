@@ -122,7 +122,7 @@ export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string
         <Chip kind="mute">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="info">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
       </div>
       <Field label="名称" value={name} onChange={setName} />
-      <Field label="存储位置标签" mono value={tags} onChange={setTags} placeholder="键=值，多个用空格隔开" hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
+      <Field label="存储位置标签" mono value={tags} onChange={setTags} placeholder="键=值，多个用逗号隔开" hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Note kind="info">
         标签由你自己填，系统不会自动判断。常用的两个：<br />
         <span className="mono">disk=…</span>：这是哪一块物理盘。同一块盘上的几个分区填相同的值，“两份不放在同一块盘”才不会落空。例如 <span className="mono">disk=wd8t</span>。<br />

@@ -3,7 +3,7 @@
 export interface Requirement {
   /** 份数：数字，或 all。 */
   n: string
-  /** 选择器：键=值（多个用空格隔开），或点名的存储位置。 */
+  /** 选择器：键=值（多个用逗号隔开），或点名的存储位置。 */
   selector: string
   /** 分散条件：存储位置标签的键；没有就是空。 */
   spread: string
@@ -33,7 +33,7 @@ export interface PolicyParts {
 
 export interface BindingRow {
   id: string
-  /** 文件标签条件，写成 键=值；多个用空格隔开，全部符合才命中。 */
+  /** 文件标签条件，写成 键=值；多个用逗号隔开，全部符合才命中。 */
   condition: string
   parts: PolicyParts
   /** 带着符合条件的标签的文件数。 */
@@ -53,7 +53,7 @@ export interface FsLevel {
 export interface NewFileRules {
   dir: string
   rules: {
-    /** 扩展名条件，例如“.ts .flv”；空表示任何普通文件。 */
+    /** 扩展名条件，多个用逗号隔开，例如“.ts, .flv”；空表示任何普通文件。 */
     extensions: string
     labels: string[]
     /** 带着这条规则打的标签的文件数。 */

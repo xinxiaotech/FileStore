@@ -128,7 +128,7 @@ export function PolicyView(p: PolicyViewProps) {
             }
           >
             <div className="stack">
-              <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用空格隔开，文件的标签全部符合才命中。" />
+              <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />
               <div className="grid2" style={{ gap: 28 }}>
                 <PartSwitch label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个预期位置" value={d.placement} options={p.placements.map((x) => ({ value: x.name, label: x.name }))} onChange={(v) => set('placement', v)} />

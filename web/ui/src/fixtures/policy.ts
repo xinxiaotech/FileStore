@@ -54,8 +54,8 @@ export const newFileRules: NewFileRules[] = [
   {
     dir: '/录播',
     rules: [
-      { extensions: '.ts .flv', labels: ['类型=原始录像', '用途=录制'], files: 912 },
-      { extensions: '.jpg .png', labels: ['类型=封面'], files: 1840 },
+      { extensions: '.ts, .flv', labels: ['类型=原始录像', '用途=录制'], files: 912 },
+      { extensions: '.jpg, .png', labels: ['类型=封面'], files: 1840 },
       { extensions: '', labels: ['重要度=高'], files: 4120 },
     ],
   },

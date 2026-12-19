@@ -34,7 +34,7 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
 
 /** 编辑一个目录的新文件规则，并可以对已有的文件应用。 */
 export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; labels: string }[], applyToExisting: boolean) => void }) {
-  const [rows, setRows] = useState(p.rules.rules.map((r) => ({ extensions: r.extensions, labels: r.labels.join(' ') })))
+  const [rows, setRows] = useState(p.rules.rules.map((r) => ({ extensions: r.extensions, labels: r.labels.join(', ') })))
   const [apply, setApply] = useState(false)
   const edit = (i: number, patch: { extensions?: string; labels?: string }) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   return (
@@ -45,7 +45,7 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: numb
       {rows.map((r, i) => (
         <div className="row" key={i} style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
           <div style={{ flex: '0 0 150px' }}><Field label={i ? '' : '扩展名'} mono value={r.extensions} onChange={(v) => edit(i, { extensions: v })} placeholder="留空：其他所有文件" /></div>
-          <div style={{ flex: 1 }}><Field label={i ? '' : '自动加的标签'} mono value={r.labels} onChange={(v) => edit(i, { labels: v })} placeholder="键=值，多个用空格隔开" /></div>
+          <div style={{ flex: 1 }}><Field label={i ? '' : '自动加的标签'} mono value={r.labels} onChange={(v) => edit(i, { labels: v })} placeholder="键=值，多个用逗号隔开" /></div>
           <button type="button" className="btn" aria-label={`删除第 ${i + 1} 条`} onClick={() => setRows(rows.filter((_, j) => j !== i))}>删除</button>
         </div>
       ))}
