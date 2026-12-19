@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
-import { draftConflict, draftRecording, newFileRules, placements, preview, previewConflict, previewNoSpace } from '../fixtures/policy'
+import { draftConflict, draftRecording, manyOrphans, newFileRules, placements, preview, previewConflict, previewNoSpace } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
@@ -84,6 +84,7 @@ const stories: Story[] = [
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余三部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：写策略要的份数多于预期位置', desc: '保存时提示，但可以保存：按“全部”处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
   { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={previewNoSpace} /> },
+  { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑命名的预期位置', desc: '每条要求一句填空的话；有一条的选择器没有匹配到任何存储位置。', el: <PolicyStory placement={placements[3]} /> },
   { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
@@ -98,7 +99,7 @@ const stories: Story[] = [
   { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} onCancel={noop} onNext={noop} /> },
   { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags="" onBack={noop} onNext={noop} /> },
   { id: 'dlg-labels', group: '对话框', title: '编辑文件标签', desc: '规则打的和手动打的分开标出；删掉规则打的标签试试，会提示记成“已手动移除”。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
-  { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签；可以对已有的文件应用。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} existingFiles={6872} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。改了规则后以前打的标签怎么办由用户选：勾上“对已有的文件应用”就按新规则重算，不勾就保持原样。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} existingFiles={6872} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
   {
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
     el: <EnablePreviewDialog l={fresh} rows={[{ requirement: 'all of media=hdd，分散于 disk', objects: 18420, bytes: 612 * GiB }, { requirement: '保留：2 of media=hdd，分散于 disk', objects: 3102, bytes: 94 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 1 小时 20 分" onCancel={noop} onConfirm={noop} />,

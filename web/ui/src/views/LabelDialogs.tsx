@@ -33,7 +33,7 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
 }
 
 /** 编辑一个目录的新文件规则，并可以对已有的文件应用。 */
-export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; labels: string }[], applyToExisting: boolean) => void }) {
+export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: number; labelledFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; labels: string }[], applyToExisting: boolean) => void }) {
   const [rows, setRows] = useState(p.rules.rules.map((r) => ({ extensions: r.extensions, labels: r.labels.join(', ') })))
   const [apply, setApply] = useState(false)
   const edit = (i: number, patch: { extensions?: string; labels?: string }) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
@@ -53,7 +53,7 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: numb
       <Note kind="info">在这个目录及其子目录里新建的普通文件按第一条符合的规则加标签，带扩展名的先于“其他所有文件”。子目录另有规则时，同一个键以子目录的为准。文件自己改名或移动时重新算；移动整个目录不会改动里面文件的标签。</Note>
       <Check
         label={`保存后对已有的 ${p.existingFiles.toLocaleString()} 个文件应用`}
-        hint="作为后台任务执行，可以在任务页看进度。只改动规则打的标签和还没有的键，手动打的和“已手动移除”的不动。"
+        hint={`其中 ${p.labelledFiles.toLocaleString()} 个带着这里的规则以前打的标签。不勾：它们保持原样，等文件自己改名或移动时才按新规则重算。勾上：现在就按新规则重算，规则不再给出的标签会被去掉；手动打的和“已手动移除”的不动。作为后台任务执行，可以在任务页看进度。`}
         checked={apply}
         onChange={setApply}
       />

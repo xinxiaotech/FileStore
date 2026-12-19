@@ -12,7 +12,7 @@ import { FileDetailView } from '../views/FileDetailView'
 import { ACTION_LABEL, type LocationInfo } from '../model/location'
 import type { MountsData } from '../model/mounts'
 import type { OverviewData } from '../model/overview'
-import type { BindingDraft, NamedPlacement } from '../model/policy'
+import type { BindingDraft, NamedPlacement, NewFileRules } from '../model/policy'
 import type { SettingsData } from '../model/settings'
 import type { PageId } from '../model/shell'
 import type { TasksData } from '../model/tasks'
@@ -152,7 +152,7 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, label, preview: pv, placement }: { draft?: BindingDraft; label?: string; preview?: PolicyPreview; placement?: NamedPlacement }) {
+export function PolicyStory({ draft: first, label, preview: pv, placement, rules }: { draft?: BindingDraft; label?: string; preview?: PolicyPreview; placement?: NamedPlacement; rules?: NewFileRules[] }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
   const [rows, setRows] = useState(bindings)
   const [editing, setEditing] = useState<NamedPlacement | undefined>(placement)
@@ -170,7 +170,7 @@ export function PolicyStory({ draft: first, label, preview: pv, placement }: { d
         bindings={rows}
         fsLevel={fsLevel}
         placements={placements}
-        newFileRules={newFileRules}
+        newFileRules={rules ?? newFileRules}
         draft={draft}
         draftLabel={draft ? label : undefined}
         preview={draft ? pv : undefined}

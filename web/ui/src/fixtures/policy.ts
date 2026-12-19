@@ -63,6 +63,16 @@ export const newFileRules: NewFileRules[] = [
   { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: ['类型=镜像'], files: 37 }] },
 ]
 
+/** 失效的规则很多：界面把它们折叠起来。 */
+export const manyOrphans: NewFileRules[] = [
+  ...newFileRules,
+  ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
+    dir,
+    orphanedAt: Date.UTC(2024, 6 + i, 3),
+    rules: [{ extensions: '', labels: ['用途=临时'], files: 12 * (i + 1) }],
+  })),
+]
+
 export const draftRecording: BindingDraft = {
   condition: '类型=原始录像',
   setPlacement: true,

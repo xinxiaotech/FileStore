@@ -52,6 +52,9 @@ export function requirementText(r: Requirement): string {
   return `${count}，${where}${r.spread ? `，${r.spread} 相同的至多一份` : ''}`
 }
 
+/** 失效的规则不超过这么多条时直接列出，更多就折叠。 */
+const ORPHANS_SHOWN = 3
+
 const unset = <span className="muted">—</span>
 
 function PartSwitch(p: { label: string; on: boolean; onChange: (v: boolean) => void; children: ReactNode }) {
@@ -67,6 +70,43 @@ export function PolicyView(p: PolicyViewProps) {
   const d = p.draft
   const set = <K extends keyof BindingDraft>(k: K, v: BindingDraft[K]) => d && p.onDraft({ ...d, [k]: v })
   const picked = d && p.placements.find((x) => x.name === d.placement)
+  const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
+  const orphans = p.newFileRules.filter((x) => x.orphanedAt !== undefined)
+  const rulesOf = (x: NewFileRules) => (
+    <div key={x.dir} style={{ borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
+      <div className="row" style={{ justifyContent: 'space-between' }}>
+        <div className="row">
+          <span className="mono row-title">{x.dir}</span>
+          {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${new Date(x.orphanedAt).toISOString().slice(0, 10)} 删除，规则已失效`}</Chip>}
+        </div>
+        {x.orphanedAt === undefined ? (
+          <div className="row">
+            <button type="button" className="btn small" onClick={() => p.onEditRules(x.dir)}>编辑</button>
+            <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用</button>
+          </div>
+        ) : (
+          <div className="row">
+            <button type="button" className="btn small" onClick={() => p.onReattachRules(x.dir)}>重新设到别的目录</button>
+            <button type="button" className="btn small danger" onClick={() => p.onDeleteRules(x.dir)}>删除规则</button>
+          </div>
+        )}
+      </div>
+      <div className="table-wrap">
+        <table style={{ minWidth: 520 }}>
+          <thead><tr><th>扩展名</th><th>自动加的标签</th><th>带着这些标签的文件</th></tr></thead>
+          <tbody>
+            {x.rules.map((r) => (
+              <tr key={r.extensions}>
+                <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
+                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <Chip key={l} kind="mute">{l}</Chip>)}</div></td>
+                <td>{r.files.toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
   return (
     <div className="fs">
       <PageHead title="放置策略" lead="决定数据放在哪些存储位置、读写时怎样用缓存。给文件打标签，再把标签绑定到策略；没有绑定管到的部分用文件系统级设置。">
@@ -191,41 +231,14 @@ export function PolicyView(p: PolicyViewProps) {
         <Card title="新文件规则" right={<span className="muted">设在目录上，在文件页里对目录设置</span>}>
           <div className="stack" style={{ gap: 12 }}>
             <Note kind="info">在这些目录及其子目录里新建的普通文件会自动带上标签；文件自己改名或移动时按新名字和新目录重新算。已有的文件不受影响，要用“对已有文件应用”。手动打的标签不会被规则改动。目录被删除后规则不会跟着消失，而是列在这里等你处理；同名目录重建后不会自动接回。删除规则不会去掉它打过的标签。</Note>
-            {p.newFileRules.map((x) => (
-              <div key={x.dir} style={{ borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
-                <div className="row" style={{ justifyContent: 'space-between' }}>
-                  <div className="row">
-                    <span className="mono row-title">{x.dir}</span>
-                    {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${new Date(x.orphanedAt).toISOString().slice(0, 10)} 删除，规则已失效`}</Chip>}
-                  </div>
-                  {x.orphanedAt === undefined ? (
-                    <div className="row">
-                      <button type="button" className="btn small" onClick={() => p.onEditRules(x.dir)}>编辑</button>
-                      <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用</button>
-                    </div>
-                  ) : (
-                    <div className="row">
-                      <button type="button" className="btn small" onClick={() => p.onReattachRules(x.dir)}>重新设到别的目录</button>
-                      <button type="button" className="btn small danger" onClick={() => p.onDeleteRules(x.dir)}>删除规则</button>
-                    </div>
-                  )}
-                </div>
-                <div className="table-wrap">
-                  <table style={{ minWidth: 520 }}>
-                    <thead><tr><th>扩展名</th><th>自动加的标签</th><th>带着这些标签的文件</th></tr></thead>
-                    <tbody>
-                      {x.rules.map((r) => (
-                        <tr key={r.extensions}>
-                          <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
-                          <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <Chip key={l} kind="mute">{l}</Chip>)}</div></td>
-                          <td>{r.files.toLocaleString()}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ))}
+            {live.map(rulesOf)}
+            {orphans.length > 0 && orphans.length <= ORPHANS_SHOWN && orphans.map(rulesOf)}
+            {orphans.length > ORPHANS_SHOWN && (
+              <details style={{ borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
+                <summary style={{ cursor: 'pointer', fontWeight: 500 }}>{`失效的规则（${orphans.length} 条，目录已删除）`}</summary>
+                <div className="stack" style={{ gap: 12, marginTop: 12 }}>{orphans.map(rulesOf)}</div>
+              </details>
+            )}
           </div>
         </Card>
       </div>
