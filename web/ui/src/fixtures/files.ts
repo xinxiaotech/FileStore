@@ -26,6 +26,7 @@ export const detailOk: FileDetail = {
   placement: [
     { requirement: '2 份，放在 media=hdd，disk 相同的至多一份', need: 2, have: 2, online: 1, onlineNote: '1 份暂不可用' },
   ],
+  minCopies: { text: '2 份，按 disk 计', need: 2, have: 3, cached: 1 },
   replicas: [
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
     { location: '外置盘 WD-8T', role: 'persistent', status: 'offline', note: '持久 · 离线' },
@@ -40,8 +41,9 @@ export const detailOk: FileDetail = {
   ],
   policy: [
     { part: '预期位置', value: '保留', from: '绑定 2：重要度=高' },
-    { part: '读策略', value: '读缓存 1 of media=ssd · 7 天', from: '文件系统级设置' },
-    { part: '写策略', value: '先写全部，至少写成 1 份', from: '内置默认' },
+    { part: '保底份数', value: '2 份，按 disk 计', from: '绑定 2：重要度=高' },
+    { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
+    { part: '写策略', value: '同时写全部', from: '内置默认' },
     { part: '存储形态', value: 'object 最大 64 MiB', from: '内置默认' },
   ],
   owner: 'user',

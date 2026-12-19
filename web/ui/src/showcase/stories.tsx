@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
 import { detailOk, offlineNotice } from '../fixtures/files'
-import { bindings, draftRecording, fsLevel, newFileRules, placements } from '../fixtures/policy'
+import { bindings, draftRecording, fsLevel, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -12,7 +12,7 @@ import { FileDetailView } from '../views/FileDetailView'
 import { ACTION_LABEL, type LocationInfo } from '../model/location'
 import type { MountsData } from '../model/mounts'
 import type { OverviewData } from '../model/overview'
-import type { BindingDraft, NamedPlacement, NewFileRules } from '../model/policy'
+import type { BindingDraft, DraftNote, NewFileRules, ReplicaRequirement } from '../model/policy'
 import type { SettingsData } from '../model/settings'
 import type { PageId } from '../model/shell'
 import type { TasksData } from '../model/tasks'
@@ -152,10 +152,10 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, label, preview: pv, placement, rules }: { draft?: BindingDraft; label?: string; preview?: PolicyPreview; placement?: NamedPlacement; rules?: NewFileRules[] }) {
+export function PolicyStory({ draft: first, label, notes, preview: pv, requirement, rules }: { draft?: BindingDraft; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; rules?: NewFileRules[] }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
   const [rows, setRows] = useState(bindings)
-  const [editing, setEditing] = useState<NamedPlacement | undefined>(placement)
+  const [editing, setEditing] = useState<ReplicaRequirement | undefined>(requirement)
   const [last, setLast] = useState('')
   const move = (id: string, by: -1 | 1) => {
     const i = rows.findIndex((r) => r.id === id)
@@ -169,10 +169,11 @@ export function PolicyStory({ draft: first, label, preview: pv, placement, rules
       <PolicyView
         bindings={rows}
         fsLevel={fsLevel}
-        placements={placements}
+        replicaRequirements={replicaRequirements}
         newFileRules={rules ?? newFileRules}
         draft={draft}
         draftLabel={draft ? label : undefined}
+        draftNotes={draft ? notes : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
         onNewBinding={() => { setDraft({ ...draftRecording, condition: '' }); setLast('新建绑定') }}
@@ -180,12 +181,12 @@ export function PolicyStory({ draft: first, label, preview: pv, placement, rules
         onMove={move}
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
-        onNewPlacement={() => { setEditing({ name: '', requirements: [{ n: '1', selector: '', spread: '', matched: [] }], usedBy: 0 }); setLast('新建预期位置') }}
-        onEditPlacement={(name) => { setEditing(placements.find((x) => x.name === name)); setLast(`编辑预期位置 ${name}`) }}
-        placementDraft={editing}
-        onPlacementDraft={setEditing}
-        onSavePlacement={() => setLast('保存预期位置')}
-        onCancelPlacement={() => { setEditing(undefined); setLast('取消') }}
+        onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: '1', selector: '', spreadBy: '', matched: [] }], usedBy: 0 }); setLast('新建副本要求') }}
+        onEditReplicaRequirement={(name) => { setEditing(replicaRequirements.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
+        replicaRequirementDraft={editing}
+        onReplicaRequirementDraft={setEditing}
+        onSaveReplicaRequirement={() => setLast('保存副本要求')}
+        onCancelReplicaRequirement={() => { setEditing(undefined); setLast('取消') }}
         onEditRules={(dir) => setLast(`编辑 ${dir} 的新文件规则`)}
         onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
         onDeleteRules={(dir) => setLast(`删除失效的规则 ${dir}`)}

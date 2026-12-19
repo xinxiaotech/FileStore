@@ -27,6 +27,16 @@ export interface PlacementRow {
   onlineNote?: string
 }
 
+/** 保底份数的状况：按计数键去重后现有几份，持久副本和缓存副本都算。 */
+export interface MinCopiesRow {
+  /** 例如“2 份，按 disk 计”。 */
+  text: string
+  need: number
+  have: number
+  /** have 里有几份是缓存副本。 */
+  cached: number
+}
+
 export interface ReplicaRow {
   location: string
   /** persistent：满足某条要求的持久副本；cache：缓存副本。 */
@@ -57,7 +67,7 @@ export interface FileLabel {
 
 /** 策略的一个部分现在用的值，以及它来自哪里。 */
 export interface PolicySource {
-  part: '预期位置' | '读策略' | '写策略' | '存储形态'
+  part: '预期位置' | '保底份数' | '读策略' | '写策略' | '存储形态'
   value: string
   /** 例如“绑定 2：重要度=高”“文件系统级设置”“内置默认”。 */
   from: string
@@ -68,10 +78,12 @@ export interface FileDetail {
   path: string
   size: number
   placement: PlacementRow[]
+  /** 没有就不显示。 */
+  minCopies?: MinCopiesRow
   replicas: ReplicaRow[]
   /** 文件标签，以及被“手动设为无”的键。 */
   labels: FileLabel[]
-  /** 策略四部分各自的生效值和来源。 */
+  /** 策略五部分各自的生效值和来源。 */
   policy: PolicySource[]
   owner: string
   mode: string

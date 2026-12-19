@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
-import { draftConflict, draftRecording, manyOrphans, newFileRules, placements, preview, previewConflict, previewNoSpace } from '../fixtures/policy'
+import { draftConflict, draftRecording, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
@@ -80,12 +80,14 @@ const stories: Story[] = [
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '意图只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} /> },
-  { id: 'pol-list', group: '放置策略', title: '绑定、预期位置、新文件规则', desc: '文件标签绑定到策略的四个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
-  { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余三部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
-  { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：写策略要的份数多于预期位置', desc: '保存时提示，但可以保存：按“全部”处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
+  { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
+  { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余四部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
+  { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
   { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={previewNoSpace} /> },
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
-  { id: 'pol-placement', group: '放置策略', title: '编辑命名的预期位置', desc: '每条要求一句填空的话；有一条的选择器没有匹配到任何存储位置。', el: <PolicyStory placement={placements[3]} /> },
+  { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；回报时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
+  { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
+  { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements[4]} /> },
   { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '所有副本都坏了或没了。', el: <TasksStory data={tasksLoss} /> },

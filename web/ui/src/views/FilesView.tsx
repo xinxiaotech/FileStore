@@ -162,6 +162,15 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
             </div>
           </div>
         ))}
+        {d.minCopies && (
+          <div style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
+            <div>保底 {d.minCopies.text}</div>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <span className="muted">需要 {d.minCopies.need} · 现有</span>
+              <Chip kind={d.minCopies.have >= d.minCopies.need ? 'ok' : 'warn'}>{d.minCopies.have + (d.minCopies.cached ? ` · 其中缓存副本 ${d.minCopies.cached}` : '')}</Chip>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -206,7 +215,7 @@ export function LabelsBlock({ d, onRestore }: { d: FileDetail; onRestore?: (key:
   )
 }
 
-/** 策略四部分各自的生效值，以及它来自哪条绑定、文件系统级设置还是内置默认。 */
+/** 策略五部分各自的生效值，以及它来自哪条绑定、文件系统级设置还是内置默认。 */
 export function PolicyBlock({ d }: { d: FileDetail }) {
   return (
     <div>

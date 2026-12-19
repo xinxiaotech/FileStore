@@ -1,28 +1,31 @@
-/** 放置策略页的数据形状：绑定、命名的预期位置、文件系统级设置、新文件规则。 */
+/** 放置策略页的数据形状：绑定、副本要求、文件系统级设置、新文件规则。 */
 
-export interface Requirement {
+/** 副本要求条目：n of 选择器，可带分散条件。 */
+export interface ReplicaRequirementClause {
   /** 份数：数字，或 all。 */
   n: string
   /** 选择器：键=值（多个用逗号隔开），或点名的存储位置。 */
   selector: string
-  /** 分散条件：存储位置标签的键；没有就是空。 */
-  spread: string
+  /** 分散键：存储位置标签的键，取值相同的存储位置至多选一个；没有就是空。 */
+  spreadBy: string
   /** 选择器现在匹配到的存储位置的名字，给用户核对；一个都没有时为空。 */
   matched: string[]
 }
 
-/** 起了名字、可以被多条绑定引用的一组副本要求。 */
-export interface NamedPlacement {
+/** 起了名字的一组条目，被预期位置、读缓存、写缓存引用。 */
+export interface ReplicaRequirement {
   name: string
-  requirements: Requirement[]
-  /** 被几条绑定引用（文件系统级设置也算一处）。 */
+  clauses: ReplicaRequirementClause[]
+  /** 被几处引用：绑定和文件系统级设置里的预期位置、读缓存、写缓存，各算一处。 */
   usedBy: number
 }
 
-/** 策略的四个部分。绑定里没有给出的部分是 undefined，由排在后面的绑定或文件系统级设置决定。 */
+/** 策略的五个部分。绑定里没有给出的部分是 undefined，由排在后面的绑定或文件系统级设置决定。 */
 export interface PolicyParts {
-  /** 预期位置：命名的预期位置的名字。 */
+  /** 预期位置：副本要求的名字。 */
   placement?: string
+  /** 保底份数的一句话说明，例如“2 份，按 disk 计”。 */
+  minCopies?: string
   /** 读策略的一句话说明。 */
   read?: string
   /** 写策略的一句话说明。 */
@@ -41,11 +44,11 @@ export interface BindingRow {
   status: { kind: 'ok' | 'warn'; text: string }
 }
 
-/** 文件系统级设置：四部分都有值。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
-export interface FsLevel {
+/** 文件系统级设置：五部分都有值。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
+export interface FsLevelSettings {
   parts: Required<PolicyParts>
   fromBuiltin: (keyof PolicyParts)[]
-  /** 四部分都来自这里的文件数（没有任何绑定命中）。 */
+  /** 五部分都来自这里的文件数（没有任何绑定命中）。 */
   files: number
 }
 
@@ -64,25 +67,39 @@ export interface NewFileRules {
   }[]
 }
 
-/** 正在编辑的绑定。四个部分各有一个开关：关着表示这条绑定不管这一部分。 */
+/** 正在编辑的绑定。五个部分各有一个开关：关着表示这条绑定不管这一部分。 */
 export interface BindingDraft {
   condition: string
   setPlacement: boolean
+  /** 预期位置用的副本要求的名字。 */
   placement: string
+  setMinCopies: boolean
+  /** 保底份数：数字，或“全部”。持久副本和缓存副本都算。 */
+  minCopies: string
+  /** 计数键：这个存储位置标签相同的存储位置只算一份；空表示按存储位置计。 */
+  countBy: string
   setRead: boolean
-  readCache: boolean
-  readCacheText: string
+  /** 读缓存用的副本要求的名字；空表示不建缓存。 */
+  readCache: string
+  /** 读缓存的有效期，从最后一次读取起算。 */
+  readTtl: string
   setWrite: boolean
-  /** 写入时先同步写几份持久副本：数字，或“全部”。 */
-  writeFirst: string
-  /** 同步写成的少于几份时写入失败：数字，或“全部”；不大于 writeFirst。 */
-  writeAtLeast: string
-  /** 先写到写缓存，写缓存写完即回报；这时上面两个数不起作用。 */
-  writeCache: boolean
+  /** 写入时同时写几份持久副本：数字，或“全部”；配了写缓存时可以是 0，写入时只写写缓存。写缓存另外总是全部写，不算在内。 */
+  concurrentCopies: string
+  /** 写缓存用的副本要求的名字；空表示不用写缓存。 */
+  writeCache: string
+  /** 写缓存的有效期，从写入时起算，不续期。 */
+  writeTtl: string
   setForm: boolean
   objectMax: string
   compress: boolean
   encrypt: boolean
+}
+
+/** 按当前存储位置对正在编辑的绑定算出的提示。bad 的不能保存。 */
+export interface DraftNote {
+  kind: 'warn' | 'bad'
+  text: string
 }
 
 export interface PolicyPreview {
@@ -92,6 +109,6 @@ export interface PolicyPreview {
   from: string
   to: string
   space: { ok: boolean; text: string }
-  /** 保存时能看出的矛盾，例如写策略要的份数多于预期位置的份数；没有就是空。 */
+  /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */
   conflict?: string
 }

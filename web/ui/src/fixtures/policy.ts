@@ -1,31 +1,36 @@
-import type { BindingDraft, BindingRow, FsLevel, NamedPlacement, NewFileRules, PolicyPreview } from '../model/policy'
+import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyPreview, ReplicaRequirement } from '../model/policy'
 
 const GiB = 1024 ** 3
 
-export const placements: NamedPlacement[] = [
+export const replicaRequirements: ReplicaRequirement[] = [
   {
     name: '保留',
-    requirements: [{ n: '2', selector: 'media=hdd', spread: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
+    clauses: [{ n: '2', selector: 'media=hdd', spreadBy: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
+    usedBy: 2,
+  },
+  {
+    name: 'SSD 一份',
+    clauses: [{ n: '1', selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }],
     usedBy: 2,
   },
   {
     name: '常在线',
-    requirements: [
-      { n: '1', selector: 'media=ssd', spread: '', matched: ['内置 SSD'] },
-      { n: '1', selector: 'media=hdd', spread: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
+    clauses: [
+      { n: '1', selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] },
+      { n: '1', selector: 'media=hdd', spreadBy: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
     ],
     usedBy: 1,
   },
   {
     name: '只存一份',
-    requirements: [{ n: '1', selector: 'media=hdd', spread: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
+    clauses: [{ n: '1', selector: 'media=hdd', spreadBy: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
     usedBy: 1,
   },
   {
     name: '异地',
-    requirements: [
-      { n: '2', selector: 'media=hdd', spread: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
-      { n: '1', selector: 'media=tape', spread: '', matched: [] },
+    clauses: [
+      { n: '2', selector: 'media=hdd', spreadBy: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
+      { n: '1', selector: 'media=tape', spreadBy: '', matched: [] },
     ],
     usedBy: 0,
   },
@@ -33,20 +38,21 @@ export const placements: NamedPlacement[] = [
 
 export const bindings: BindingRow[] = [
   { id: '1', condition: '类型=封面', parts: { placement: '常在线', read: '不建缓存' }, files: 1840, status: { kind: 'ok', text: '达成' } },
-  { id: '2', condition: '重要度=高', parts: { placement: '保留' }, files: 20312, status: { kind: 'ok', text: '达成' } },
+  { id: '2', condition: '重要度=高', parts: { placement: '保留', minCopies: '2 份，按 disk 计' }, files: 20312, status: { kind: 'ok', text: '达成' } },
   { id: '3', condition: '类型=原始录像', parts: { placement: '只存一份' }, files: 912, status: { kind: 'warn', text: '37 个未达成' } },
-  { id: '4', condition: '用途=录制', parts: { write: '先写全部，至少写成 1 份' }, files: 2752, status: { kind: 'ok', text: '达成' } },
-  { id: '5', condition: '用途=导入', parts: { write: '先写全部，至少写成全部' }, files: 0, status: { kind: 'ok', text: '还没有文件' } },
+  { id: '4', condition: '用途=录制', parts: { write: '同时写 0 份持久副本；写缓存 SSD 一份 · 3 天' }, files: 2752, status: { kind: 'ok', text: '达成' } },
+  { id: '5', condition: '用途=导入', parts: { minCopies: '全部，按 disk 计' }, files: 0, status: { kind: 'ok', text: '还没有文件' } },
 ]
 
-export const fsLevel: FsLevel = {
+export const fsLevel: FsLevelSettings = {
   parts: {
     placement: '保留',
-    read: '读缓存 1 of media=ssd · 7 天',
-    write: '先写全部，至少写成 1 份',
+    minCopies: '1 份',
+    read: '读缓存 SSD 一份 · 7 天',
+    write: '同时写全部',
     form: 'object 最大 64 MiB',
   },
-  fromBuiltin: ['write', 'form'],
+  fromBuiltin: ['minCopies', 'write', 'form'],
   files: 61204,
 }
 
@@ -77,21 +83,46 @@ export const draftRecording: BindingDraft = {
   condition: '类型=原始录像',
   setPlacement: true,
   placement: '只存一份',
+  setMinCopies: false,
+  minCopies: '1',
+  countBy: '',
   setRead: false,
-  readCache: true,
-  readCacheText: '1 of media=ssd，有效期 7 天，被读取时续期',
+  readCache: 'SSD 一份',
+  readTtl: '7 天',
   setWrite: false,
-  writeFirst: '全部',
-  writeAtLeast: '1',
-  writeCache: false,
+  concurrentCopies: '全部',
+  writeCache: '',
+  writeTtl: '3 天',
   setForm: false,
   objectMax: '64 MiB',
   compress: false,
   encrypt: false,
 }
 
-/** 写策略要的份数多于预期位置的份数：保存时提示，照常可以保存。 */
-export const draftConflict: BindingDraft = { ...draftRecording, setWrite: true, writeFirst: '全部', writeAtLeast: '2' }
+/** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存。 */
+export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: '2', countBy: 'disk' }
+
+/** 写回缓存：同时写 0 份持久副本，写缓存写成就回报，有持久性窗口。 */
+export const draftWriteCache: BindingDraft = {
+  ...draftRecording,
+  condition: '用途=录制',
+  setPlacement: false,
+  setWrite: true,
+  concurrentCopies: '0',
+  writeCache: 'SSD 一份',
+}
+
+/** draftWriteCache 按当前存储位置算出的提示。 */
+export const writeCacheNotes: DraftNote[] = [
+  { kind: 'warn', text: '回报时还没有持久副本：写缓存“SSD 一份”独自就达到了保底份数（1 份），数据先只在内置 SSD 上，复制到持久位置之前这块盘坏了就会丢。要避免，把保底份数调到 2 份。' },
+]
+
+/** 没有写缓存却同时写 0 份持久副本：什么都没写，不能保存。 */
+export const draftZeroNoCache: BindingDraft = { ...draftWriteCache, writeCache: '' }
+
+export const zeroNoCacheNotes: DraftNote[] = [
+  { kind: 'bad', text: '没有写缓存时，同时写的持久副本不能是 0 份：写入时什么都不会写。填 1 份以上，或者选一个写缓存。' },
+]
 
 export const preview: PolicyPreview = {
   files: 912,
@@ -103,7 +134,7 @@ export const preview: PolicyPreview = {
 
 export const previewConflict: PolicyPreview = {
   ...preview,
-  conflict: '写策略要求至少写成 2 份，而预期位置“只存一份”只有 1 份。会按“全部”（1 份）处理，不会让写入失败。',
+  conflict: '保底份数要 2 份（按 disk 计），而预期位置“只存一份”最多凑出 1 份。会按 1 份处理，不会让写入失败。',
 }
 
 export const previewNoSpace: PolicyPreview = {

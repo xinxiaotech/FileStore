@@ -33,7 +33,7 @@ export const ssd: LocationInfo = {
   reserve: 50 * GiB,
   objects: 41_220,
   bytes: 541 * GiB,
-  matched: ['读缓存 1 of media=ssd'],
+  matched: ['读缓存 SSD 一份'],
 }
 
 export const seagate: LocationInfo = {
