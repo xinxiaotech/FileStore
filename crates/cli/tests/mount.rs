@@ -129,7 +129,7 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     unmount(&mnt, child);
     let count = |d: &str| {
         let mut n = 0;
-        let mut stack = vec![dir.path().join(d).join("objects")];
+        let mut stack = vec![dir.path().join(d).join("object")];
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(p).unwrap() {
                 let e = e.unwrap();

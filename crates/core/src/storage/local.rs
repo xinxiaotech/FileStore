@@ -6,7 +6,7 @@
 //!   .location                  身份标记，内容是 location_id
 //!   .lock                      独占锁文件
 //!   incoming/                  写入中、尚未放到最终位置的文件
-//!   objects/ab/<object_id>     object 文件
+//!   object/ab/<object_id>      object 文件
 //! ```
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -358,7 +358,7 @@ impl LocalStore {
 
     fn object_path(&self, id: ObjectId) -> PathBuf {
         let h = hex(&id.0);
-        self.root.join("objects").join(&h[0..2]).join(&h)
+        self.root.join("object").join(&h[0..2]).join(&h)
     }
 }
 
@@ -487,7 +487,7 @@ impl ObjectStore for LocalStore {
             .map_err(|e| classify(&e))?;
         f.sync_all().map_err(|e| classify(&e))?;
         make_dir(&self.root.join("incoming")).map_err(|e| classify(&e))?;
-        make_dir(&self.root.join("objects")).map_err(|e| classify(&e))?;
+        make_dir(&self.root.join("object")).map_err(|e| classify(&e))?;
         sync_dir(&self.root).map_err(|e| classify(&e))?;
         self.inner.lock().unwrap().expected = Some(id);
         Ok(())
@@ -546,7 +546,7 @@ mod tests {
         s.put(oid(0xab), b"hello").unwrap();
         assert_eq!(s.get(oid(0xab)).unwrap(), b"hello");
         let name = hex(&[0xab; 16]);
-        let path = dir.path().join("objects").join("ab").join(&name);
+        let path = dir.path().join("object").join("ab").join(&name);
         assert!(path.is_file(), "{path:?}");
         #[cfg(unix)]
         assert_eq!(

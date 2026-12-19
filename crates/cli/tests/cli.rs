@@ -132,7 +132,7 @@ fn count_objects(dir: &Path) -> usize {
         }
     }
     let mut n = 0;
-    walk(&dir.join("objects"), &mut n);
+    walk(&dir.join("object"), &mut n);
     n
 }
 
@@ -236,8 +236,8 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     );
 
     // 把一块盘的 object 全部删掉（模拟盘坏了又换了块空的）：读取回退到另一块盘，内容正确。
-    std::fs::remove_dir_all(disks[0].join("objects")).unwrap();
-    std::fs::create_dir(disks[0].join("objects")).unwrap();
+    std::fs::remove_dir_all(disks[0].join("object")).unwrap();
+    std::fs::create_dir(disks[0].join("object")).unwrap();
     let got = run(&db, &["blob", "read", &id], None);
     assert!(
         got.status.success(),
