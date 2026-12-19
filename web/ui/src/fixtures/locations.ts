@@ -17,7 +17,7 @@ const base = {
   lastError: null,
   tasks: [],
   uniqueBytes: 0,
-  uniqueFiles: 0,
+  uniqueFileCount: 0,
 } satisfies Partial<LocationInfo>
 
 export const ssd: LocationInfo = {
@@ -31,7 +31,7 @@ export const ssd: LocationInfo = {
   total: 953 * GiB,
   free: 48 * GiB,
   reserve: 50 * GiB,
-  objects: 41_220,
+  objectCount: 41_220,
   bytes: 541 * GiB,
   matched: ['读缓存 SSD 一份'],
 }
@@ -47,10 +47,10 @@ export const seagate: LocationInfo = {
   total: 3.6 * TiB,
   free: 1.9 * TiB,
   reserve: 20 * GiB,
-  objects: 128_904,
+  objectCount: 128_904,
   bytes: 1.7 * TiB,
   uniqueBytes: 310 * GiB,
-  uniqueFiles: 9_204,
+  uniqueFileCount: 9_204,
   matched: ['保留：2 of media=hdd，分散于 disk', '只存一份：1 of media=hdd'],
 }
 
@@ -66,10 +66,10 @@ export const wd8t: LocationInfo = {
   total: 8 * TiB,
   free: null,
   reserve: 20 * GiB,
-  objects: 214_903,
+  objectCount: 214_903,
   bytes: 5.7 * TiB,
   uniqueBytes: 4.2 * GiB,
-  uniqueFiles: 612,
+  uniqueFileCount: 612,
   matched: ['保留：2 of media=hdd，分散于 disk', '只存一份：1 of media=hdd'],
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
@@ -92,7 +92,7 @@ export const cloud: LocationInfo = {
   total: 1 * TiB,
   free: 804 * GiB,
   reserve: null,
-  objects: 18_330,
+  objectCount: 18_330,
   bytes: 220 * GiB,
   matched: ['异地：1 of media=cloud'],
   lastError: '登录已过期',
@@ -111,10 +111,10 @@ export const oldDisk: LocationInfo = {
   total: 500 * GiB,
   free: 120 * GiB,
   reserve: 20 * GiB,
-  objects: 9_340,
+  objectCount: 9_340,
   bytes: 86 * GiB,
   uniqueBytes: 15 * GiB,
-  uniqueFiles: 2_011,
+  uniqueFileCount: 2_011,
 }
 
 export const fresh: LocationInfo = {
@@ -128,21 +128,21 @@ export const fresh: LocationInfo = {
   total: 3.6 * TiB,
   free: 3.6 * TiB,
   reserve: null,
-  objects: 0,
+  objectCount: 0,
   bytes: 0,
 }
 
 /** 几块盘都正常。 */
 export const healthy: LocationInfo[] = [
   ssd,
-  { ...seagate, uniqueBytes: 0, uniqueFiles: 0 },
+  { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 },
   {
     ...wd8t,
     observation: 'online',
     since: undefined,
     free: 2.3 * TiB,
     uniqueBytes: 0,
-    uniqueFiles: 0,
+    uniqueFileCount: 0,
     history: [],
     lastError: null,
   },

@@ -51,9 +51,9 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               <span className="muted">宽限期 {d.reclaim.graceHours} 小时，让可能还持有旧元数据的读者读完。默认只预览，不删除。</span>
               <table style={{ minWidth: 0 }}>
                 <thead><tr><th>类别</th><th>项数</th><th>可释放</th></tr></thead>
-                <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.items.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
+                <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.itemCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
               </table>
-              {d.reclaim.blocked && <Note kind="warn"><b>{d.reclaim.blocked.location} 离线</b>：其上的 {d.reclaim.blocked.items} 项待删除要等它上线后才能处理。</Note>}
+              {d.reclaim.blocked && <Note kind="warn"><b>{d.reclaim.blocked.location} 离线</b>：其上的 {d.reclaim.blocked.itemCount} 项待删除要等它上线后才能处理。</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('reclaim')}>执行已到期的回收</button>
                 <button type="button" className="btn" onClick={() => onMaintain('shorten-grace')}>缩短宽限期</button>

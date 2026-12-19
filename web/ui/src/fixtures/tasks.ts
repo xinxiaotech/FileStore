@@ -13,11 +13,11 @@ export const tasksBusy: TasksData = {
   reclaim: {
     graceHours: 24,
     rows: [
-      { what: '被覆盖、截断的旧 object', items: 2114, bytes: 18.2 * GiB },
-      { what: '已撤销的副本', items: 812, bytes: 6.4 * GiB },
-      { what: '崩溃遗留（宽限期内）', items: 155, bytes: 2.1 * GiB },
+      { what: '被覆盖、截断的旧 object', itemCount: 2114, bytes: 18.2 * GiB },
+      { what: '已撤销的副本', itemCount: 812, bytes: 6.4 * GiB },
+      { what: '崩溃遗留（宽限期内）', itemCount: 155, bytes: 2.1 * GiB },
     ],
-    blocked: { location: '外置盘 WD-8T', items: 12 },
+    blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },
   check: { good: 118_402, corrupt: 3, lost: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
   boost: { level: 'none', scope: '挂载 /mnt/build', timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },

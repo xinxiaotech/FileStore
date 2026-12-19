@@ -20,14 +20,14 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
   const { phase, plan, done, counts, problems, unreachableAt, removed } = run
   const fixable = problems.filter((p) => p.repairable)
   const lost = new Set(problems.filter((p) => !p.repairable).map((p) => p.objectId))
-  const percent = plan.replicas === 0 ? 0 : Math.round((done / plan.replicas) * 100)
+  const percent = plan.replicaCount === 0 ? 0 : Math.round((done / plan.replicaCount) * 100)
   return (
     <Card title="完整性核对" right={phase === 'running' ? <Chip kind="info">核对中</Chip> : undefined}>
       <div className="stack" style={{ gap: 12 }}>
         {phase === 'idle' && (
           <>
             <div className="muted">逐个读出这个文件的所有副本，核对大小和校验和。只报告结果，不会改动任何数据。</div>
-            <div>要读出 {plan.replicas} 份副本，共 {size(plan.bytes)}。</div>
+            <div>要读出 {plan.replicaCount} 份副本，共 {size(plan.bytes)}。</div>
             {plan.remote.length > 0 && <Note kind="warn">其中 <b>{plan.remote.join('、')}</b> 在网络上，读出会产生流量，也会比较慢。</Note>}
             <div><button type="button" className="btn primary" onClick={() => onAction('start')}>核对这个文件</button></div>
           </>
@@ -35,17 +35,17 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
 
         {phase === 'running' && (
           <>
-            <div className="progress" role="progressbar" aria-label="核对进度" aria-valuemin={0} aria-valuemax={plan.replicas} aria-valuenow={done}>
+            <div className="progress" role="progressbar" aria-label="核对进度" aria-valuemin={0} aria-valuemax={plan.replicaCount} aria-valuenow={done}>
               <div className="bar"><b style={{ width: `${percent}%` }} /></div>
             </div>
-            <div>已核对 {done} / {plan.replicas} 份副本 · {percent}%</div>
+            <div>已核对 {done} / {plan.replicaCount} 份副本 · {percent}%</div>
             <div className="muted">右边的格子会随进度着色。取消之后，已经得到的结果保留。</div>
             <div><button type="button" className="btn" onClick={() => onAction('cancel')}>取消</button></div>
           </>
         )}
 
         {phase === 'cancelled' && (
-          <Note kind="info">已取消：核对了 {done} / {plan.replicas} 份副本，已得到的结果保留，本次未核对的格子保持灰色。</Note>
+          <Note kind="info">已取消：核对了 {done} / {plan.replicaCount} 份副本，已得到的结果保留，本次未核对的格子保持灰色。</Note>
         )}
 
         {phase !== 'idle' && (

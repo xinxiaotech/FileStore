@@ -40,7 +40,7 @@ export interface BindingRow {
   condition: string
   parts: PolicyParts
   /** 带着符合条件的标签的文件数。 */
-  files: number
+  fileCount: number
   status: { kind: 'ok' | 'warn'; text: string }
 }
 
@@ -49,7 +49,7 @@ export interface FsLevelSettings {
   parts: Required<PolicyParts>
   fromBuiltin: (keyof PolicyParts)[]
   /** 五部分都来自这里的文件数（没有任何绑定命中）。 */
-  files: number
+  fileCount: number
 }
 
 /** 目录上的新文件规则：在这个目录及子目录里新建的普通文件自动得到哪些标签。 */
@@ -63,7 +63,7 @@ export interface NewFileRules {
     extensions: string
     labels: string[]
     /** 带着这条规则打的标签的文件数。 */
-    files: number
+    fileCount: number
   }[]
 }
 
@@ -104,7 +104,7 @@ export interface DraftNote {
 
 export interface PolicyPreview {
   /** 受影响的文件数。 */
-  files: number
+  fileCount: number
   bytes: number
   from: string
   to: string

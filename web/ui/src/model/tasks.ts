@@ -11,9 +11,9 @@ export interface RunningTask {
 
 export interface ReclaimPreview {
   graceHours: number
-  rows: { what: string; items: number; bytes: number }[]
+  rows: { what: string; itemCount: number; bytes: number }[]
   /** 因为位置离线而暂时无法处理的待删除项。 */
-  blocked: { location: string; items: number } | null
+  blocked: { location: string; itemCount: number } | null
 }
 
 export interface CheckResult {

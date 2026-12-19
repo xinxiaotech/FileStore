@@ -14,7 +14,7 @@ export type Readable = 'all' | 'partial' | 'none'
 
 export interface TileInfo {
   index: number
-  slices: number
+  sliceCount: number
   readable: Readable
   fragmented: boolean
 }
@@ -97,5 +97,5 @@ function mergeRanges(r: [number, number][]): [number, number][] {
 
 /** 默认选中的 tile：第一个写过的。 */
 export function firstWritten(s: BlobStructure): number | undefined {
-  return s.tiles.find((t) => t.slices > 0)?.index
+  return s.tiles.find((t) => t.sliceCount > 0)?.index
 }

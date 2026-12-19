@@ -27,14 +27,14 @@ export function Locations({ notify }: { notify: Notify }) {
   const remove = async (l: Location) => {
     const typed = await ask.prompt(
       `移除存储位置 ${l.name} 的记录（里面的文件不会被删除）。\n` +
-        (l.only_copy > 0
-          ? `注意：有 ${l.only_copy} 个 object 只有这里一份，移除后它们的数据读不到。\n`
+        (l.only_copy_count > 0
+          ? `注意：有 ${l.only_copy_count} 个 object 只有这里一份，移除后它们的数据读不到。\n`
           : '') +
         '请输入名称确认：',
       { match: l.name, danger: true },
     )
     if (typed === null) return
-    const strict = l.intent === 'enabled' || l.intent === 'read-only' || l.replicas > 0 || l.pending_deletes > 0
+    const strict = l.intent === 'enabled' || l.intent === 'read-only' || l.replica_count > 0 || l.pending_delete_count > 0
     let force = false
     if (strict) {
       if (!(await ask.confirm(`${l.name} 还在使用中或还没排空。强制移除会丢掉这里的副本记录。确定？`, { danger: true }))) return
@@ -99,10 +99,10 @@ export function Locations({ notify }: { notify: Notify }) {
                 </a>
               </td>
               <td title="只有这一份的 object 数">
-                {l.replicas}
-                {l.only_copy > 0 && <span className="warn"> （{l.only_copy} 个只有这一份）</span>}
-                {l.intent === 'draining' && l.replicas === 0 && l.pending_deletes > 0 && (
-                  <span className="muted"> 已搬空，{l.pending_deletes} 个文件等待回收</span>
+                {l.replica_count}
+                {l.only_copy_count > 0 && <span className="warn"> （{l.only_copy_count} 个只有这一份）</span>}
+                {l.intent === 'draining' && l.replica_count === 0 && l.pending_delete_count > 0 && (
+                  <span className="muted"> 已搬空，{l.pending_delete_count} 个文件等待回收</span>
                 )}
               </td>
               <td>

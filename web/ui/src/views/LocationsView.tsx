@@ -141,7 +141,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <div className="label">容量</div>
             <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objects.toLocaleString()} 个对象
+              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objectCount.toLocaleString()} 个对象
             </div>
           </div>
           {l.progress && (
@@ -170,7 +170,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
           <div>
             <div className="label">唯一副本（这里不可用时读不到）</div>
             {unique ? (
-              <Chip kind="bad">{`${size(l.uniqueBytes)} · ${l.uniqueFiles.toLocaleString()} 个文件`}</Chip>
+              <Chip kind="bad">{`${size(l.uniqueBytes)} · ${l.uniqueFileCount.toLocaleString()} 个文件`}</Chip>
             ) : (
               <Chip kind="ok">没有，别处都有副本</Chip>
             )}

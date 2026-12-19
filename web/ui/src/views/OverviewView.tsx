@@ -41,10 +41,10 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
           </Card>
         )}
         <div className="grid4">
-          <Stat label="存储位置在线" value={`${d.locationsOnline} / ${d.locationsTotal}`} chip={<Chip kind={d.locationsOnline < d.locationsTotal ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
+          <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
           <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)} · 已扣保留空间`}</Chip>} />
           <Stat label="只在缓存里的数据" value={size(d.cacheOnlyBytes)} chip={<Chip kind={d.cacheOnlyBytes ? 'warn' : 'ok'}>{d.cacheOnlyBytes ? '尚未落到持久位置' : '没有'}</Chip>} />
-          <Stat label="放置未达成" value={`${d.unmetObjects.toLocaleString()} 个对象`} chip={<Chip kind={d.unmetObjects ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
+          <Stat label="放置未达成" value={`${d.unmetObjectCount.toLocaleString()} 个对象`} chip={<Chip kind={d.unmetObjectCount ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
         </div>
         <div className="grid2">
           <Card title="需要你处理" right={<span className="muted">{d.attention.length} 项</span>}>
@@ -101,7 +101,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
               rows={[
                 ['网页', d.access.web],
                 ['WebDAV', d.access.webdav ? `已开启  ${d.access.webdav}` : '未开启'],
-                ['挂载', `${d.access.mounts} 个，在 ${d.access.mountHost} 上`],
+                ['挂载', `${d.access.mountCount} 个，在 ${d.access.mountHost} 上`],
                 ['加速模式', <Chip kind={d.access.boost ? 'warn' : 'mute'} key="x">{d.access.boost ? '开启' : '关闭'}</Chip>],
               ]}
             />

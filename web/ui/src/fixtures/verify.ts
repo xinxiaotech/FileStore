@@ -30,7 +30,7 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
   const items: Item[] = []
   const details = new Map<number, TileDetail>()
   for (const t of st.tiles) {
-    if (t.slices === 0) continue
+    if (t.sliceCount === 0) continue
     const d = blob.tile(t.index)
     details.set(t.index, d)
     d.objects.forEach((obj, objIdx) => {
@@ -72,10 +72,10 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
     state.set(it, b)
   })
 
-  const tiles = st.tiles.map((t) => (t.slices === 0 ? null : tileCheckOf(items.filter((x) => x.tile === t.index).map((x) => state.get(x)!))))
+  const tiles = st.tiles.map((t) => (t.sliceCount === 0 ? null : tileCheckOf(items.filter((x) => x.tile === t.index).map((x) => state.get(x)!))))
   const run: VerifyRun = {
     phase: sc.phase,
-    plan: { replicas: total, bytes: items.reduce((n, x) => n + x.obj.size, 0), remote: sc.remote ?? [] },
+    plan: { replicaCount: total, bytes: items.reduce((n, x) => n + x.obj.size, 0), remote: sc.remote ?? [] },
     done: doneN,
     tiles,
     counts,

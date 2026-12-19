@@ -103,7 +103,7 @@ export function PolicyView(p: PolicyViewProps) {
               <tr key={r.extensions}>
                 <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
                 <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <Chip key={l} kind="mute">{l}</Chip>)}</div></td>
-                <td>{r.files.toLocaleString()}</td>
+                <td>{r.fileCount.toLocaleString()}</td>
               </tr>
             ))}
           </tbody>
@@ -141,7 +141,7 @@ export function PolicyView(p: PolicyViewProps) {
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>{r.condition}</td>
                       {PARTS.map((x) => <td key={x.key} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
-                      <td>{r.files.toLocaleString()}</td>
+                      <td>{r.fileCount.toLocaleString()}</td>
                       <td><Chip kind={r.status.kind}>{r.status.text}</Chip></td>
                       <td><button type="button" className="btn small" onClick={() => p.onEdit(r.id)}>编辑</button></td>
                     </tr>
@@ -155,7 +155,7 @@ export function PolicyView(p: PolicyViewProps) {
                         {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
                       </td>
                     ))}
-                    <td>{p.fsLevel.files.toLocaleString()}</td>
+                    <td>{p.fsLevel.fileCount.toLocaleString()}</td>
                     <td />
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
@@ -222,7 +222,7 @@ export function PolicyView(p: PolicyViewProps) {
             <div className="stack" style={{ gap: 14 }}>
               {p.preview.conflict && <Note kind="warn">{p.preview.conflict}</Note>}
               <div className="grid4">
-                <div><div className="muted">受影响的文件</div><div className="big">{p.preview.files.toLocaleString()}</div></div>
+                <div><div className="muted">受影响的文件</div><div className="big">{p.preview.fileCount.toLocaleString()}</div></div>
                 <div><div className="muted">涉及数据</div><div className="big">{size(p.preview.bytes)}</div></div>
                 <div><div className="muted">从哪里到哪里</div><div style={{ marginTop: 6 }}>{p.preview.from}<br />→ {p.preview.to}</div></div>
                 <div><div className="muted">目标空间</div><div style={{ marginTop: 6 }}><Chip kind={p.preview.space.ok ? 'ok' : 'bad'}>{p.preview.space.text}</Chip></div></div>

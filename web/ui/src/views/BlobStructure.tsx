@@ -12,15 +12,15 @@ export const MAX_CELLS = 1500
 /** 格子按什么着色：能不能读，还是核对状态。 */
 export type ColorBy = 'read' | 'verify'
 
-function cellClass(t: Pick<TileInfo, 'slices' | 'readable' | 'fragmented'>, check?: TileCheck | null, by: ColorBy = 'read') {
-  if (t.slices === 0) return 'sparse'
+function cellClass(t: Pick<TileInfo, 'sliceCount' | 'readable' | 'fragmented'>, check?: TileCheck | null, by: ColorBy = 'read') {
+  if (t.sliceCount === 0) return 'sparse'
   if (by === 'verify' && check) return `v-${check}`
   return `r-${t.readable}${t.fragmented ? ' frag' : ''}`
 }
 function cellText(t: TileInfo, check: TileCheck | null | undefined, by: ColorBy, texts: Record<TileCheck, string>) {
-  if (t.slices === 0) return '没写过'
-  if (by === 'verify' && check) return `${texts[check]} · ${t.slices} 个 slice`
-  return `${READ_TEXT[t.readable]}${t.fragmented ? ' · 待整理' : ''} · ${t.slices} 个 slice`
+  if (t.sliceCount === 0) return '没写过'
+  if (by === 'verify' && check) return `${texts[check]} · ${t.sliceCount} 个 slice`
+  return `${READ_TEXT[t.readable]}${t.fragmented ? ' · 待整理' : ''} · ${t.sliceCount} 个 slice`
 }
 
 /** 状态的小标记，让条的状态不只靠颜色。 */
@@ -96,12 +96,12 @@ function StructureBody({ s, tile, onSelectTile, now, checks, colorBy = 'read', o
         </div>
       )}
       <div className="row" style={{ gap: 14 }}>
-        <span className="legend"><i className="tile sparse" aria-hidden="true" />没写过 {n((t) => t.slices === 0)}</span>
+        <span className="legend"><i className="tile sparse" aria-hidden="true" />没写过 {n((t) => t.sliceCount === 0)}</span>
         {by === 'read' ? (
           <>
-            <span className="legend"><i className="tile r-all" aria-hidden="true" />可读 {n((t) => t.slices > 0 && t.readable === 'all')}</span>
-            <span className="legend"><i className="tile r-partial" aria-hidden="true" />部分可读 {n((t) => t.slices > 0 && t.readable === 'partial')}</span>
-            <span className="legend"><i className="tile r-none" aria-hidden="true" />暂不可读 {n((t) => t.slices > 0 && t.readable === 'none')}</span>
+            <span className="legend"><i className="tile r-all" aria-hidden="true" />可读 {n((t) => t.sliceCount > 0 && t.readable === 'all')}</span>
+            <span className="legend"><i className="tile r-partial" aria-hidden="true" />部分可读 {n((t) => t.sliceCount > 0 && t.readable === 'partial')}</span>
+            <span className="legend"><i className="tile r-none" aria-hidden="true" />暂不可读 {n((t) => t.sliceCount > 0 && t.readable === 'none')}</span>
             <span className="legend"><i className="tile r-all frag" aria-hidden="true" />右上角橙色：待整理 {n((t) => t.fragmented)}</span>
           </>
         ) : (
@@ -149,10 +149,10 @@ function TileMap({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[];
       <div className="muted">文件很大，一格代表 {per} 个 tile。写过的 tile 全可读的组算可读，全不可读的算暂不可读，其余算部分可读；组里只要有待整理的就标橙角；整组都没写过的是虚线框。点一格展开。</div>
       <TipGrid label="tile 组">
         {groups.map((g, i) => {
-          const written = g.filter((t) => t.slices > 0)
+          const written = g.filter((t) => t.sliceCount > 0)
           const aggCheck = checks && written.length > 0 ? worstCheck(written.map((t) => checks[t.index] ?? 'pending')) : null
           const agg = {
-            slices: written.length,
+            sliceCount: written.length,
             readable: (written.every((t) => t.readable === 'all') ? 'all' : written.every((t) => t.readable === 'none') ? 'none' : 'partial') as Readable,
             fragmented: written.some((t) => t.fragmented),
           }
@@ -164,7 +164,7 @@ function TileMap({ tiles, selected, onSelect, checks, by }: { tiles: TileInfo[];
               data-tip={`tile ${g[0].index}–${g[g.length - 1].index}`}
               aria-label={`tile ${g[0].index} 到 ${g[g.length - 1].index}`}
               aria-pressed={i === open}
-              onClick={() => { setOpen(i === open ? undefined : i); onSelect(i === open ? undefined : (g.find((t) => t.slices > 0) ?? g[0]).index) }}
+              onClick={() => { setOpen(i === open ? undefined : i); onSelect(i === open ? undefined : (g.find((t) => t.sliceCount > 0) ?? g[0]).index) }}
             />
           )
         })}

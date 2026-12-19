@@ -32,7 +32,7 @@ impl Default for ManagedOptions {
 
 #[derive(Default)]
 struct HealthState {
-    failures: u32,
+    failure_count: u32,
     offline_since: Option<Instant>,
     last_attempt: Option<Instant>,
     last_error: Option<String>,
@@ -143,7 +143,7 @@ impl ManagedStore {
         let mut h = self.health.state.lock().unwrap();
         match result {
             Ok(_) => {
-                h.failures = 0;
+                h.failure_count = 0;
                 h.offline_since = None;
             }
             // 访问不到或临时错误才算健康问题；找不到、已存在这类是正常的业务结果。
@@ -152,9 +152,9 @@ impl ManagedStore {
                 | StorageError::Transient(_)
                 | StorageError::NeedsAttention(_)),
             ) => {
-                h.failures += 1;
+                h.failure_count += 1;
                 h.last_error = Some(e.to_string());
-                if h.failures >= self.opts.fail_threshold && h.offline_since.is_none() {
+                if h.failure_count >= self.opts.fail_threshold && h.offline_since.is_none() {
                     h.offline_since = Some(Instant::now());
                 }
             }

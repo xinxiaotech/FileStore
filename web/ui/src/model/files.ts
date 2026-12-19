@@ -94,6 +94,6 @@ export interface FileDetail {
 /** 某个目录里有数据只在离线的存储位置上。 */
 export interface OfflineNotice {
   dir: string
-  files: number
+  fileCount: number
   location: string
 }

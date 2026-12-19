@@ -24,11 +24,11 @@ export interface LocationInfo {
   free: number | null
   /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。 */
   reserve: number | null
-  objects: number
+  objectCount: number
   bytes: number
   /** 只有这里有副本的数据：位置不可用时读不到。 */
   uniqueBytes: number
-  uniqueFiles: number
+  uniqueFileCount: number
   /** 匹配到这个存储位置的放置要求。 */
   matched: string[]
   history: { at: number; text: string }[]

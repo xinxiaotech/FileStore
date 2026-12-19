@@ -38,7 +38,7 @@ export interface VerifyProblem {
 /** 开始前要告诉用户的开销。 */
 export interface VerifyPlan {
   /** 要读出的副本数、总字节数。 */
-  replicas: number
+  replicaCount: number
   bytes: number
   /** 其中在网络上的存储位置（读出会产生流量）。 */
   remote: string[]

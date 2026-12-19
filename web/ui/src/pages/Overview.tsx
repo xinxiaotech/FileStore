@@ -5,9 +5,9 @@ import { useLoad, type Page } from '../common'
 function GettingStarted({ status, go }: { status: Status; go: (p: Page) => void }) {
   const root = useLoad(() => api<Listing>('/api/ls?path=/'), 10000)
   if (!root.data) return null
-  const hasLocation = status.locations_total > 0
+  const hasLocation = status.location_count > 0
   const hasFiles = root.data.entries.length > 0
-  const onlyOne = status.locations_total === 1
+  const onlyOne = status.location_count === 1
   if (hasLocation && hasFiles && !onlyOne) return null
   const Step = ({ done, text, action, page }: { done: boolean; text: string; action: string; page: Page }) => (
     <li className={done ? 'muted' : ''}>
@@ -66,16 +66,16 @@ export function Overview({ go }: { go: (p: Page) => void }) {
         元数据库：<code>{d.db_path}</code>（记录文件名和目录，请定期备份）
       </p>
       <div className="cards">
-        <Card title="存储位置在线" value={`${d.locations_online} / ${d.locations_total}`} />
+        <Card title="存储位置在线" value={`${d.online_location_count} / ${d.location_count}`} />
         <Card title="可用空间" value={size(d.capacity_free)} sub={'总 ' + size(d.capacity_total)} />
         <Card title="内存中未落盘的数据" value={size(d.dirty_bytes)} />
         <Card
           title="只在缓存里的数据"
           value={size(d.cache_only_bytes)}
-          sub={`${d.cache_only_objects} 个 object，还没有持久副本`}
+          sub={`${d.cache_only_object_count} 个 object，还没有持久副本`}
         />
       </div>
-      {d.cache_only_objects > 0 && (
+      {d.cache_only_object_count > 0 && (
         <p className="warn">
           提示：有数据目前只有缓存副本。在持久存储位置上线并完成调和之前，这些数据没有持久保障。
         </p>

@@ -220,14 +220,14 @@ fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
 /// 整个文件系统里数据的概况。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overview {
-    pub objects: u64,
+    pub object_count: u64,
     pub object_bytes: u64,
     /// 持久副本数少于要求的 object 数（不算缓存副本）。
-    pub under_replicated: u64,
+    pub under_replicated_count: u64,
     /// 没有任何持久副本、只在缓存里的 object 数。
-    pub cache_only: u64,
+    pub cache_only_count: u64,
     /// 等待物理删除的文件数。
-    pub pending_deletes: u64,
+    pub pending_delete_count: u64,
 }
 
 /// 数据概况；`copies` 是策略要求的副本数。
@@ -238,17 +238,17 @@ pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
         };
         let durable = "(SELECT COUNT(*) FROM replica r WHERE r.object_id = o.object_id AND r.expire_at IS NULL)";
         Ok(Overview {
-            objects: one("SELECT COUNT(*) FROM object", &[])? as u64,
+            object_count: one("SELECT COUNT(*) FROM object", &[])? as u64,
             object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM object", &[])? as u64,
-            under_replicated: one(
+            under_replicated_count: one(
                 &format!("SELECT COUNT(*) FROM object o WHERE {durable} < ?1"),
                 &[&(copies as i64)],
             )? as u64,
-            cache_only: one(
+            cache_only_count: one(
                 &format!("SELECT COUNT(*) FROM object o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id)"),
                 &[],
             )? as u64,
-            pending_deletes: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
+            pending_delete_count: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
         })
     })?)
 }
@@ -310,20 +310,20 @@ pub fn set_intent(meta: &Meta, name: &str, intent: Intent) -> Result<(), Control
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Occupancy {
     /// 这里登记的副本数。
-    pub replicas: usize,
+    pub replica_count: usize,
     /// 其中 object 在别处没有任何副本的数目：移除会丢失这些 object 的数据。
-    pub only_copy: usize,
+    pub only_copy_count: usize,
     /// 这些唯一副本占的字节数。
     pub only_copy_bytes: u64,
     /// 这里等待物理删除的文件数（已经不被引用，但还没回收）。
-    pub pending_deletes: usize,
+    pub pending_delete_count: usize,
 }
 
 pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
     let id = find_by_name(meta, name)?;
     Ok(meta.with(|c| {
         let loc = id.0.as_slice();
-        let replicas: i64 = c.query_row(
+        let replica_count: i64 = c.query_row(
             "SELECT COUNT(*) FROM replica WHERE location_id=?1",
             params![loc],
             |r| r.get(0),
@@ -342,10 +342,10 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
             |r| r.get(0),
         )?;
         Ok(Occupancy {
-            replicas: replicas as usize,
-            only_copy: only as usize,
+            replica_count: replica_count as usize,
+            only_copy_count: only as usize,
             only_copy_bytes: bytes as u64,
-            pending_deletes: pending as usize,
+            pending_delete_count: pending as usize,
         })
     })?)
 }
@@ -367,16 +367,16 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
                 "这个存储位置还在使用中：先设为排空（draining）或离线（offline）".into(),
             ));
         }
-        if occ.replicas > 0 {
+        if occ.replica_count > 0 {
             return Err(ControlError(format!(
                 "这里还有 {} 份副本（其中 {} 个 object 只有这一份），先排空",
-                occ.replicas, occ.only_copy
+                occ.replica_count, occ.only_copy_count
             )));
         }
-        if occ.pending_deletes > 0 {
+        if occ.pending_delete_count > 0 {
             return Err(ControlError(format!(
                 "这里还有 {} 个文件等待删除，等回收完成再移除",
-                occ.pending_deletes
+                occ.pending_delete_count
             )));
         }
     }
@@ -389,7 +389,7 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
         tx.commit()?;
         Ok(())
     })?;
-    Ok(occ.only_copy)
+    Ok(occ.only_copy_count)
 }
 
 /// 位置视图：记录里的标签和意图，加上这次启动的接入结果（接入成功算在线）。

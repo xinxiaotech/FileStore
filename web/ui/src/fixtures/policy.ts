@@ -37,11 +37,11 @@ export const replicaRequirements: ReplicaRequirement[] = [
 ]
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: '类型=封面', parts: { placement: '常在线', read: '不建缓存' }, files: 1840, status: { kind: 'ok', text: '达成' } },
-  { id: '2', condition: '重要度=高', parts: { placement: '保留', minCopies: '2 份，按 disk 计' }, files: 20312, status: { kind: 'ok', text: '达成' } },
-  { id: '3', condition: '类型=原始录像', parts: { placement: '只存一份' }, files: 912, status: { kind: 'warn', text: '37 个未达成' } },
-  { id: '4', condition: '用途=录制', parts: { write: '同时写 0 份持久副本；写缓存 SSD 一份 · 3 天' }, files: 2752, status: { kind: 'ok', text: '达成' } },
-  { id: '5', condition: '用途=导入', parts: { minCopies: '全部，按 disk 计' }, files: 0, status: { kind: 'ok', text: '还没有文件' } },
+  { id: '1', condition: '类型=封面', parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, status: { kind: 'ok', text: '达成' } },
+  { id: '2', condition: '重要度=高', parts: { placement: '保留', minCopies: '2 份，按 disk 计' }, fileCount: 20312, status: { kind: 'ok', text: '达成' } },
+  { id: '3', condition: '类型=原始录像', parts: { placement: '只存一份' }, fileCount: 912, status: { kind: 'warn', text: '37 个未达成' } },
+  { id: '4', condition: '用途=录制', parts: { write: '同时写 0 份持久副本；写缓存 SSD 一份 · 3 天' }, fileCount: 2752, status: { kind: 'ok', text: '达成' } },
+  { id: '5', condition: '用途=导入', parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, status: { kind: 'ok', text: '还没有文件' } },
 ]
 
 export const fsLevel: FsLevelSettings = {
@@ -53,20 +53,20 @@ export const fsLevel: FsLevelSettings = {
     form: 'object 最大 64 MiB',
   },
   fromBuiltin: ['minCopies', 'write', 'form'],
-  files: 61204,
+  fileCount: 61204,
 }
 
 export const newFileRules: NewFileRules[] = [
   {
     dir: '/录播',
     rules: [
-      { extensions: '.ts, .flv', labels: ['类型=原始录像', '用途=录制'], files: 912 },
-      { extensions: '.jpg, .png', labels: ['类型=封面'], files: 1840 },
-      { extensions: '', labels: ['重要度=高'], files: 4120 },
+      { extensions: '.ts, .flv', labels: ['类型=原始录像', '用途=录制'], fileCount: 912 },
+      { extensions: '.jpg, .png', labels: ['类型=封面'], fileCount: 1840 },
+      { extensions: '', labels: ['重要度=高'], fileCount: 4120 },
     ],
   },
-  { dir: '/照片', rules: [{ extensions: '', labels: ['重要度=高'], files: 16192 }] },
-  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: ['类型=镜像'], files: 37 }] },
+  { dir: '/照片', rules: [{ extensions: '', labels: ['重要度=高'], fileCount: 16192 }] },
+  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: ['类型=镜像'], fileCount: 37 }] },
 ]
 
 /** 失效的规则很多：界面把它们折叠起来。 */
@@ -75,7 +75,7 @@ export const manyOrphans: NewFileRules[] = [
   ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
     dir,
     orphanedAt: Date.UTC(2024, 6 + i, 3),
-    rules: [{ extensions: '', labels: ['用途=临时'], files: 12 * (i + 1) }],
+    rules: [{ extensions: '', labels: ['用途=临时'], fileCount: 12 * (i + 1) }],
   })),
 ]
 
@@ -125,7 +125,7 @@ export const zeroNoCacheNotes: DraftNote[] = [
 ]
 
 export const preview: PolicyPreview = {
-  files: 912,
+  fileCount: 912,
   bytes: 94 * GiB,
   from: '外置盘 WD-8T',
   to: '（不用复制，多出的一份会被回收）',
@@ -138,7 +138,7 @@ export const previewConflict: PolicyPreview = {
 }
 
 export const previewNoSpace: PolicyPreview = {
-  files: 912,
+  fileCount: 912,
   bytes: 94 * GiB,
   from: '外置盘 Seagate-4T',
   to: '网盘',

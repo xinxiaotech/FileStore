@@ -1,9 +1,9 @@
 export interface Status {
   dirty_bytes: number
-  cache_only_objects: number
+  cache_only_object_count: number
   cache_only_bytes: number
-  locations_total: number
-  locations_online: number
+  location_count: number
+  online_location_count: number
   capacity_total: number
   capacity_free: number
   db_path: string
@@ -16,9 +16,9 @@ export interface Location {
   tags: Record<string, string>
   online: boolean
   attached: boolean
-  replicas: number
-  only_copy: number
-  pending_deletes: number
+  replica_count: number
+  only_copy_count: number
+  pending_delete_count: number
   total: number | null
   free: number | null
   error: string | null

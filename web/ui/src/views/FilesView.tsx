@@ -62,7 +62,7 @@ export function FilesView(p: FilesViewProps) {
       </div>
       {p.offline && (
         <Note kind="bad">
-          <b>{p.offline.dir}</b> 里有 {p.offline.files} 个文件的数据只在离线的 <b>{p.offline.location}</b> 上。接回并“上线”后即可读取；在此之前下载会失败并说明原因。
+          <b>{p.offline.dir}</b> 里有 {p.offline.fileCount} 个文件的数据只在离线的 <b>{p.offline.location}</b> 上。接回并“上线”后即可读取；在此之前下载会失败并说明原因。
         </Note>
       )}
       <div className="files">

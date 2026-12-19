@@ -9,6 +9,6 @@ export const nav = (badges: Partial<Record<PageId, number>> = {}): NavItem[] =>
 
 export const filesystem: FilesystemInfo = { name: '家庭库', dbPath: '~/.local/share/filestore/fs.db' }
 
-export const daemon: DaemonInfo = { host: 'nas-home', web: '127.0.0.1:8080', webdav: '/dav/', mounts: 2 }
+export const daemon: DaemonInfo = { host: 'nas-home', web: '127.0.0.1:8080', webdav: '/dav/', mountCount: 2 }
 
-export const daemonNoWebdav: DaemonInfo = { ...daemon, webdav: null, mounts: 0 }
+export const daemonNoWebdav: DaemonInfo = { ...daemon, webdav: null, mountCount: 0 }

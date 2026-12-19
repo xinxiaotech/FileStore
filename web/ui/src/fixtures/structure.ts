@@ -91,12 +91,12 @@ function infoOf(t: TileDetail): TileInfo {
     total += sl.length
   }
   const readable = down === 0 ? 'all' : up === 0 ? 'none' : 'partial'
-  return { index: t.index, slices: t.slices.length, readable, fragmented: t.slices.length >= COMPACT_AT || (total > 0 && hidden / total >= 0.25) }
+  return { index: t.index, sliceCount: t.slices.length, readable, fragmented: t.slices.length >= COMPACT_AT || (total > 0 && hidden / total >= 0.25) }
 }
 
 function structureOf(spec: Spec): { structure: BlobStructure; tile: (i: number) => TileDetail } {
   const n = Math.ceil(spec.size / TILE)
-  const tiles: TileInfo[] = Array.from({ length: n }, (_, i) => (spec.cond(i).sparse ? { index: i, slices: 0, readable: 'all', fragmented: false } : infoOf(buildTile(spec, i))))
+  const tiles: TileInfo[] = Array.from({ length: n }, (_, i) => (spec.cond(i).sparse ? { index: i, sliceCount: 0, readable: 'all', fragmented: false } : infoOf(buildTile(spec, i))))
   return { structure: { blobId: spec.id, tileSize: TILE, maxObjectSize: MAX_OBJECT, compactAt: COMPACT_AT, tiles }, tile: (i) => buildTile(spec, i) }
 }
 

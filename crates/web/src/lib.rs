@@ -381,10 +381,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
             Ok(Response::json(
                 200,
                 json::object(&[
-                    ("replicas", o.replicas.to_string()),
-                    ("only_copy", o.only_copy.to_string()),
+                    ("replica_count", o.replica_count.to_string()),
+                    ("only_copy_count", o.only_copy_count.to_string()),
                     ("only_copy_bytes", o.only_copy_bytes.to_string()),
-                    ("pending_deletes", o.pending_deletes.to_string()),
+                    ("pending_delete_count", o.pending_delete_count.to_string()),
                 ]),
             ))
         }
@@ -808,13 +808,13 @@ fn status(svc: &Services) -> Response {
         200,
         json::object(&[
             ("dirty_bytes", svc.layer.dirty_bytes().to_string()),
-            ("cache_only_objects", cache_only.len().to_string()),
+            ("cache_only_object_count", cache_only.len().to_string()),
             (
                 "cache_only_bytes",
                 cache_only.iter().map(|(_, s)| *s).sum::<u64>().to_string(),
             ),
-            ("locations_total", locs.len().to_string()),
-            ("locations_online", online.to_string()),
+            ("location_count", locs.len().to_string()),
+            ("online_location_count", online.to_string()),
             ("capacity_total", total.to_string()),
             ("capacity_free", free.to_string()),
             ("root", ROOT.to_string()),
@@ -851,9 +851,9 @@ fn locations_json(svc: &Services) -> String {
                 health.as_ref().is_some_and(|h| h.online()).to_string(),
             ),
             ("attached", health.is_some().to_string()),
-            ("replicas", occ.replicas.to_string()),
-            ("only_copy", occ.only_copy.to_string()),
-            ("pending_deletes", occ.pending_deletes.to_string()),
+            ("replica_count", occ.replica_count.to_string()),
+            ("only_copy_count", occ.only_copy_count.to_string()),
+            ("pending_delete_count", occ.pending_delete_count.to_string()),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
             (

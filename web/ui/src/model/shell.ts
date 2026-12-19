@@ -21,7 +21,7 @@ export interface DaemonInfo {
   web: string
   /** WebDAV 的路径；没开就是 null。 */
   webdav: string | null
-  mounts: number
+  mountCount: number
 }
 
 export const PAGE_LABEL: Record<PageId, string> = {

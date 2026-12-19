@@ -6,7 +6,7 @@ import { Check, Chip, Dialog, Field, Kv, Note, Select } from './parts'
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
 export function TakeOfflineDialog(p: {
   l: LocationInfo
-  affected: { what: string; files: number; bytes: number }[]
+  affected: { what: string; fileCount: number; bytes: number }[]
   onCancel: () => void
   onConfirm: () => void
 }) {
@@ -30,7 +30,7 @@ export function TakeOfflineDialog(p: {
             <thead><tr><th>位置</th><th>文件</th><th>字节</th></tr></thead>
             <tbody>
               {p.affected.map((a) => (
-                <tr key={a.what}><td>{a.what}</td><td>{a.files.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>
+                <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>
               ))}
             </tbody>
           </table>
@@ -68,7 +68,7 @@ export function ForceRemoveDialog(p: { l: LocationInfo; onCancel: () => void; on
     >
       <Note kind="bad">
         它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除会丢掉这里的副本记录，之后{' '}
-        <b>{p.l.uniqueFiles.toLocaleString()} 个文件</b>永久读不到。
+        <b>{p.l.uniqueFileCount.toLocaleString()} 个文件</b>永久读不到。
       </Note>
       <label className="field">
         <span>输入名称确认</span>
@@ -135,14 +135,14 @@ export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string
 /** 启用前预览：会向它复制多少数据，用户确认后才生效。 */
 export function EnablePreviewDialog(p: {
   l: LocationInfo
-  rows: { requirement: string; objects: number; bytes: number }[]
+  rows: { requirement: string; objectCount: number; bytes: number }[]
   sources: string
   estimate: string
   onCancel: () => void
   onConfirm: () => void
 }) {
   const [limit, setLimit] = useState(true)
-  const objects = p.rows.reduce((a, r) => a + r.objects, 0)
+  const objects = p.rows.reduce((a, r) => a + r.objectCount, 0)
   const bytes = p.rows.reduce((a, r) => a + r.bytes, 0)
   return (
     <Dialog
@@ -152,7 +152,7 @@ export function EnablePreviewDialog(p: {
       <span className="muted">启用“{p.l.name}”后，这些要求会向它复制数据：</span>
       <table style={{ minWidth: 0 }}>
         <thead><tr><th>要求</th><th>对象</th><th>数据量</th></tr></thead>
-        <tbody>{p.rows.map((r) => <tr key={r.requirement}><td>{r.requirement}</td><td>{r.objects.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
+        <tbody>{p.rows.map((r) => <tr key={r.requirement}><td>{r.requirement}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
       </table>
       <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个对象 · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
       <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} />
@@ -163,7 +163,7 @@ export function EnablePreviewDialog(p: {
 /** 排空预览：搬到哪里；目标空间不足或没有符合条件的位置时只说明原因。 */
 export function DrainDialog(p: {
   l: LocationInfo
-  targets: { name: string; objects: number | null; text: string }[]
+  targets: { name: string; objectCount: number | null; text: string }[]
   problem: string | null
   onCancel: () => void
   onConfirm: () => void
@@ -176,7 +176,7 @@ export function DrainDialog(p: {
     >
       <table style={{ minWidth: 0 }}>
         <thead><tr><th>去向</th><th>对象</th><th>数据量</th></tr></thead>
-        <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objects?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
+        <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
       </table>
       {p.problem && <Note kind="warn">目标空间不足或没有符合条件的位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>

@@ -59,7 +59,7 @@ export function AppShell(p: AppShellProps) {
           <div>主机 {p.daemon.host}</div>
           <div>网页 {p.daemon.web}</div>
           <div>{p.daemon.webdav ? `WebDAV 已开启 ${p.daemon.webdav}` : 'WebDAV 未开启'}</div>
-          <div>挂载 {p.daemon.mounts} 个</div>
+          <div>挂载 {p.daemon.mountCount} 个</div>
         </div>
       </aside>
       <main className="content">{p.children}</main>

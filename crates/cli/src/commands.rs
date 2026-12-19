@@ -183,7 +183,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let o = locations::occupancy(&meta, &name).map_err(|e| e.to_string())?;
             println!(
                 "副本 {}，其中只有这一份的 object {}（{} 字节），等待删除的文件 {}",
-                o.replicas, o.only_copy, o.only_copy_bytes, o.pending_deletes
+                o.replica_count, o.only_copy_count, o.only_copy_bytes, o.pending_delete_count
             );
         }
         LocationCommand::Remove { name, force } => {
@@ -284,25 +284,25 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             );
             println!(
                 "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节",
-                v.objects, v.object_bytes
+                v.object_count, v.object_bytes
             );
             let mut todo = Vec::new();
-            if v.under_replicated > 0 {
+            if v.under_replicated_count > 0 {
                 todo.push(format!(
                     "{} 个 object 的副本不足：运行 maintain reconcile（存储位置都在线时才补得了）",
-                    v.under_replicated
+                    v.under_replicated_count
                 ));
             }
-            if v.cache_only > 0 {
+            if v.cache_only_count > 0 {
                 todo.push(format!(
                     "{} 个 object 只在缓存位置里，还没有持久副本：运行 maintain reconcile",
-                    v.cache_only
+                    v.cache_only_count
                 ));
             }
-            if v.pending_deletes > 0 {
+            if v.pending_delete_count > 0 {
                 todo.push(format!(
                     "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",
-                    v.pending_deletes
+                    v.pending_delete_count
                 ));
             }
             if todo.is_empty() {

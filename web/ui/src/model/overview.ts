@@ -12,8 +12,8 @@ export interface AttentionItem {
 export interface OverviewData {
   /** 快速开始清单；全部完成后为 null（清单收起）。 */
   quickStart: { text: string; done: boolean }[] | null
-  locationsOnline: number
-  locationsTotal: number
+  onlineLocationCount: number
+  locationCount: number
   /** 概览的副标题：几个离线、几个需要处理。 */
   locationsNote: string
   freeBytes: number
@@ -21,11 +21,11 @@ export interface OverviewData {
   /** 只在缓存里、还没落到持久位置的数据。 */
   cacheOnlyBytes: number
   /** 放置要求没有达成的对象数。 */
-  unmetObjects: number
+  unmetObjectCount: number
   unmetNote: string
   attention: AttentionItem[]
   locations: LocationInfo[]
   tasks: { label: string; value: string }[]
   metadata: { path: string; size: number; lastBackup: number | null; integrity: string }
-  access: { web: string; webdav: string | null; mounts: number; mountHost: string; boost: boolean }
+  access: { web: string; webdav: string | null; mountCount: number; mountHost: string; boost: boolean }
 }
