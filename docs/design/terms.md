@@ -4,7 +4,10 @@
 
 代码名的规则：
 
-- 类型用大驼峰（`ReplicaRequirement`）；字段、参数、变量、数据库的表和列、接口的字段用小写加下划线（`min_copies`）。
+- 大小写按各处的惯例，单词一一对应：
+  - Rust：类型用大驼峰（`ReplicaRequirement`），字段、变量、函数用小写加下划线（`min_copies`）。
+  - 数据库的表和列、网页接口 JSON 的字段：小写加下划线（`replica_count`）。
+  - TypeScript：类型用大驼峰，字段和变量用小驼峰（`replicaCount`）。界面和接口之间在接口调用那一层转换。
 - **单数**：某种东西的名字，以及专门存放这种东西的地方——类型、数据库的表、存储位置里的目录。和代码名只差大小写和下划线（类型 `Replica`、表 `replica`、目录 `object/`）。
 - **复数**：装着多个元素的值——数组字段、列表变量（`replicas: Vec<Replica>`）。
 - **数量和字节数**：写成 `名词_count`、`名词_bytes`，名词用单数（`replica_count`、`only_copy_bytes`），不用复数表示数量。
