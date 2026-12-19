@@ -10,20 +10,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS params(
+CREATE TABLE IF NOT EXISTS param(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS blobs(
+CREATE TABLE IF NOT EXISTS blob(
     blob_id BLOB PRIMARY KEY,
     length INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     delete_started_at INTEGER
 );
-CREATE TABLE IF NOT EXISTS slices(
+CREATE TABLE IF NOT EXISTS slice(
     blob_id BLOB NOT NULL,
     tile_idx INTEGER NOT NULL,
     blob_offset INTEGER NOT NULL,
@@ -32,8 +32,8 @@ CREATE TABLE IF NOT EXISTS slices(
     object_offset INTEGER NOT NULL,
     seq INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS slices_by_tile ON slices(blob_id, tile_idx, seq);
-CREATE INDEX IF NOT EXISTS slices_by_object ON slices(object_id);
+CREATE INDEX IF NOT EXISTS slice_by_tile ON slice(blob_id, tile_idx, seq);
+CREATE INDEX IF NOT EXISTS slice_by_object ON slice(object_id);
 CREATE TABLE IF NOT EXISTS tile_state(
     blob_id BLOB NOT NULL,
     tile_idx INTEGER NOT NULL,
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS tile_state(
     last_write INTEGER NOT NULL,
     PRIMARY KEY(blob_id, tile_idx)
 );
-CREATE TABLE IF NOT EXISTS objects(
+CREATE TABLE IF NOT EXISTS object(
     object_id BLOB PRIMARY KEY,
     size INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
@@ -50,14 +50,14 @@ CREATE TABLE IF NOT EXISTS objects(
     key_id TEXT,
     live_bytes INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS replicas(
+CREATE TABLE IF NOT EXISTS replica(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
     expire_at INTEGER,
     verified_at INTEGER,
     PRIMARY KEY(object_id, location_id)
 );
-CREATE TABLE IF NOT EXISTS locations(
+CREATE TABLE IF NOT EXISTS location(
     location_id BLOB PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     driver TEXT NOT NULL,
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS locations(
     tags TEXT NOT NULL DEFAULT '',
     intent TEXT NOT NULL DEFAULT 'enabled'
 );
-CREATE TABLE IF NOT EXISTS inodes(
+CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
     kind INTEGER NOT NULL,
     mode INTEGER NOT NULL,
@@ -81,14 +81,14 @@ CREATE TABLE IF NOT EXISTS inodes(
     target TEXT,
     rdev INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS dentries(
+CREATE TABLE IF NOT EXISTS dentry(
     parent INTEGER NOT NULL,
     name TEXT NOT NULL,
     ino INTEGER NOT NULL,
     PRIMARY KEY(parent, name)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS dentries_ino ON dentries(ino);
-CREATE TABLE IF NOT EXISTS xattrs(
+CREATE INDEX IF NOT EXISTS dentry_by_ino ON dentry(ino);
+CREATE TABLE IF NOT EXISTS xattr(
     ino INTEGER NOT NULL,
     name TEXT NOT NULL,
     value BLOB NOT NULL,
@@ -103,31 +103,66 @@ CREATE TABLE IF NOT EXISTS gc_queue(
 );
 ";
 
-/// 从 `from` 版本逐版升级到当前版本；全新的库 `from` 是 0，建表已经是最新结构。
-fn migrate(conn: &Connection, from: i64) -> Result<(), DataError> {
+/// 版本 4 之前的表名（复数）和现在的表名。
+const RENAMED_IN_4: [(&str, &str); 9] = [
+    ("params", "param"),
+    ("blobs", "blob"),
+    ("slices", "slice"),
+    ("objects", "object"),
+    ("replicas", "replica"),
+    ("locations", "location"),
+    ("inodes", "inode"),
+    ("dentries", "dentry"),
+    ("xattrs", "xattr"),
+];
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool, DataError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, DataError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// 从 `from` 版本逐版升级到当前版本，在建表之前执行：旧库里的表这时还是旧的名字和结构，
+/// 旧库里没有的表由之后的建表补上。全新的库 `from` 是 0，什么也不做。
+fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
+    let tx = conn.transaction()?;
     // 版本 2：inode 增加设备号，用来支持设备文件。
-    if from == 1 {
-        let has: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('inodes') WHERE name='rdev'",
-            [],
-            |r| r.get(0),
-        )?;
-        if has == 0 {
-            conn.execute_batch("ALTER TABLE inodes ADD COLUMN rdev INTEGER NOT NULL DEFAULT 0")?;
-        }
+    if from == 1 && has_table(&tx, "inodes")? && !has_column(&tx, "inodes", "rdev")? {
+        tx.execute_batch("ALTER TABLE inodes ADD COLUMN rdev INTEGER NOT NULL DEFAULT 0")?;
     }
     // 版本 3：副本记录最后核对时间。
-    if from < 3 {
-        let has: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('replicas') WHERE name='verified_at'",
-            [],
-            |r| r.get(0),
-        )?;
-        if has == 0 {
-            conn.execute_batch("ALTER TABLE replicas ADD COLUMN verified_at INTEGER")?;
-        }
+    if (1..3).contains(&from)
+        && has_table(&tx, "replicas")?
+        && !has_column(&tx, "replicas", "verified_at")?
+    {
+        tx.execute_batch("ALTER TABLE replicas ADD COLUMN verified_at INTEGER")?;
     }
-    conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+    // 版本 4：表名不变复数，和代码里的名字一致；索引跟着改名，由建表重新建出。
+    if (1..4).contains(&from) {
+        for (old, new) in RENAMED_IN_4 {
+            if has_table(&tx, old)? {
+                tx.execute_batch(&format!("ALTER TABLE {old} RENAME TO {new}"))?;
+            }
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS slices_by_tile;
+             DROP INDEX IF EXISTS slices_by_object;
+             DROP INDEX IF EXISTS dentries_ino;",
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -144,29 +179,22 @@ impl Meta {
         Self::setup(Connection::open(path)?)
     }
 
-    fn setup(conn: Connection) -> Result<Self, DataError> {
+    fn setup(mut conn: Connection) -> Result<Self, DataError> {
         // 内存数据库不支持 WAL，这条对它是空操作。
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let existing: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='params'",
-            [],
-            |r| r.get(0),
-        )?;
+        let existing = has_table(&conn, "params")? || has_table(&conn, "param")?;
         if version > SCHEMA_VERSION {
             return Err(DataError::Meta(format!(
                 "元数据库是更新的版本创建的（结构版本 {version}，本程序支持到 {SCHEMA_VERSION}），请升级程序"
             )));
         }
         // 没有版本号但已有表：第一版之前创建的，结构就是版本 1。
-        let from = if existing > 0 && version == 0 {
-            1
-        } else {
-            version
-        };
+        let from = if existing && version == 0 { 1 } else { version };
+        migrate(&mut conn, from)?;
         conn.execute_batch(SCHEMA)?;
-        migrate(&conn, from)?;
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -210,7 +238,7 @@ impl Meta {
         }
         let has: i64 = c
             .query_row(
-                "SELECT COUNT(*) FROM params WHERE key='tile_size'",
+                "SELECT COUNT(*) FROM param WHERE key='tile_size'",
                 [],
                 |r| r.get(0),
             )
@@ -234,7 +262,7 @@ impl Meta {
     pub fn init_tile_size(&self, tile_size: u64) -> Result<(), DataError> {
         self.with(|c| {
             let n = c.execute(
-                "INSERT OR IGNORE INTO params(key, value) VALUES('tile_size', ?1)",
+                "INSERT OR IGNORE INTO param(key, value) VALUES('tile_size', ?1)",
                 params![tile_size.to_string()],
             )?;
             if n == 0 {
@@ -247,7 +275,7 @@ impl Meta {
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
         self.with(|c| {
             let v: Option<String> = c
-                .query_row("SELECT value FROM params WHERE key='tile_size'", [], |r| {
+                .query_row("SELECT value FROM param WHERE key='tile_size'", [], |r| {
                     r.get(0)
                 })
                 .optional()?;
@@ -289,7 +317,7 @@ mod version_tests {
             .with(|c| {
                 Ok((
                     c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT rdev FROM inodes", [], |r| r.get(0))?,
+                    c.query_row("SELECT rdev FROM inode", [], |r| r.get(0))?,
                 ))
             })
             .unwrap();
@@ -316,11 +344,86 @@ mod version_tests {
             .with(|c| {
                 Ok((
                     c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT verified_at FROM replicas", [], |r| r.get(0))?,
+                    c.query_row("SELECT verified_at FROM replica", [], |r| r.get(0))?,
                 ))
             })
             .unwrap();
         assert_eq!((v, at), (SCHEMA_VERSION, None));
+    }
+
+    #[test]
+    fn a_version_3_database_gets_singular_table_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 3 的结构：表名是复数，索引是旧名字。
+            let old = SCHEMA
+                .replace("param(", "params(")
+                .replace("blob(", "blobs(")
+                .replace("slice(", "slices(")
+                .replace("slice_by_tile", "slices_by_tile")
+                .replace("slice_by_object", "slices_by_object")
+                .replace("object(", "objects(")
+                .replace("replica(", "replicas(")
+                .replace("location(", "locations(")
+                .replace("inode(", "inodes(")
+                .replace("dentry(", "dentries(")
+                .replace("dentry_by_ino", "dentries_ino")
+                .replace("xattr(", "xattrs(");
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&old).unwrap();
+            c.execute_batch(
+                "INSERT INTO params VALUES('tile_size', '65536');
+                 INSERT INTO replicas(object_id, location_id) VALUES(x'01', x'02');
+                 INSERT INTO dentries VALUES(1, 'a', 2);
+                 PRAGMA user_version=3;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        assert_eq!(m.tile_size().unwrap(), Some(65536));
+        let names = |kind: &str| -> Vec<String> {
+            m.with(|c| {
+                let mut st = c.prepare(
+                    "SELECT name FROM sqlite_master WHERE type=?1 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )?;
+                let v = st
+                    .query_map(params![kind], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                Ok(v)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            names("table"),
+            [
+                "blob",
+                "dentry",
+                "gc_queue",
+                "inode",
+                "location",
+                "object",
+                "param",
+                "replica",
+                "slice",
+                "tile_state",
+                "xattr"
+            ]
+        );
+        assert_eq!(
+            names("index"),
+            ["dentry_by_ino", "slice_by_object", "slice_by_tile"]
+        );
+        let (v, replicas, dentries): (i64, i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM replica", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM dentry", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, replicas, dentries), (SCHEMA_VERSION, 1, 1));
     }
 
     #[test]

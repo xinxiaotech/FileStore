@@ -166,14 +166,14 @@ impl Env {
             .meta
             .with(|c| {
                 let mut stmt = c.prepare(
-                    "SELECT blob_id, tile_idx, blob_offset, length, object_id, seq FROM slices ORDER BY blob_id, tile_idx, seq",
+                    "SELECT blob_id, tile_idx, blob_offset, length, object_id, seq FROM slice ORDER BY blob_id, tile_idx, seq",
                 )?;
                 let rows: Vec<Row> = stmt
                     .query_map([], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
                     })?
                     .collect::<Result<_, _>>()?;
-                let mut stmt = c.prepare("SELECT object_id, live_bytes FROM objects")?;
+                let mut stmt = c.prepare("SELECT object_id, live_bytes FROM object")?;
                 let recorded: Vec<(Vec<u8>, i64)> = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<Result<_, _>>()?;
@@ -225,8 +225,8 @@ impl Env {
                     }
                     Ok(set)
                 };
-                let objects = ids("SELECT object_id FROM objects")?;
-                let replicas = ids("SELECT object_id FROM replicas")?;
+                let objects = ids("SELECT object_id FROM object")?;
+                let replicas = ids("SELECT object_id FROM replica")?;
                 let queued: i64 = c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?;
                 Ok((objects, replicas, queued))
             })
@@ -248,7 +248,7 @@ impl Env {
             .meta
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT COUNT(*) FROM objects WHERE object_id NOT IN (SELECT object_id FROM slices)",
+                    "SELECT COUNT(*) FROM object WHERE object_id NOT IN (SELECT object_id FROM slice)",
                     [],
                     |r| r.get(0),
                 )?)
@@ -615,7 +615,7 @@ mod tests {
         // 阈值是 3：刷出之后会自动整理，tile 里不会堆到 6 个 slice。
         let slices: i64 = env
             .meta
-            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM slices", [], |r| r.get(0))?))
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM slice", [], |r| r.get(0))?))
             .unwrap();
         assert!(slices <= 3, "slice 数 {slices}");
         assert_eq!(env.layer.read_at(id, 0, 4).unwrap(), vec![5; 4]);
@@ -646,7 +646,7 @@ mod tests {
                 env.meta
                     .with(|c| {
                         Ok(c.query_row(
-                            "SELECT COUNT(*) FROM slices WHERE object_id=?1",
+                            "SELECT COUNT(*) FROM slice WHERE object_id=?1",
                             rusqlite::params![o.0.as_slice()],
                             |r| r.get::<_, i64>(0),
                         )?)

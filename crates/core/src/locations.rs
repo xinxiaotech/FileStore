@@ -94,7 +94,7 @@ pub fn add(
     }
     let taken: i64 = meta.with(|c| {
         Ok(c.query_row(
-            "SELECT COUNT(*) FROM locations WHERE name=?1",
+            "SELECT COUNT(*) FROM location WHERE name=?1",
             params![name],
             |r| r.get(0),
         )?)
@@ -124,7 +124,7 @@ pub fn add(
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
-                "INSERT INTO locations(location_id, name, driver, config, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO location(location_id, name, driver, config, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![id.0.as_slice(), name, driver, encode(&config), now],
             )?;
             Ok(())
@@ -146,7 +146,7 @@ pub fn add(
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT location_id, name, driver, config, tags, intent FROM locations ORDER BY created_at, name",
+            "SELECT location_id, name, driver, config, tags, intent FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -236,16 +236,16 @@ pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
         let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, crate::data::DataError> {
             Ok(c.query_row(sql, p, |r| r.get(0))?)
         };
-        let durable = "(SELECT COUNT(*) FROM replicas r WHERE r.object_id = o.object_id AND r.expire_at IS NULL)";
+        let durable = "(SELECT COUNT(*) FROM replica r WHERE r.object_id = o.object_id AND r.expire_at IS NULL)";
         Ok(Overview {
-            objects: one("SELECT COUNT(*) FROM objects", &[])? as u64,
-            object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM objects", &[])? as u64,
+            objects: one("SELECT COUNT(*) FROM object", &[])? as u64,
+            object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM object", &[])? as u64,
             under_replicated: one(
-                &format!("SELECT COUNT(*) FROM objects o WHERE {durable} < ?1"),
+                &format!("SELECT COUNT(*) FROM object o WHERE {durable} < ?1"),
                 &[&(copies as i64)],
             )? as u64,
             cache_only: one(
-                &format!("SELECT COUNT(*) FROM objects o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = o.object_id)"),
+                &format!("SELECT COUNT(*) FROM object o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id)"),
                 &[],
             )? as u64,
             pending_deletes: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
@@ -267,7 +267,7 @@ pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError
     let text: String = tags.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     meta.with(|c| {
         c.execute(
-            "UPDATE locations SET tags=?1 WHERE location_id=?2",
+            "UPDATE location SET tags=?1 WHERE location_id=?2",
             params![text, id.0.as_slice()],
         )?;
         Ok(())
@@ -286,7 +286,7 @@ pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlErro
     }
     meta.with(|c| {
         c.execute(
-            "UPDATE locations SET name=?1 WHERE location_id=?2",
+            "UPDATE location SET name=?1 WHERE location_id=?2",
             params![new_name, id.0.as_slice()],
         )?;
         Ok(())
@@ -298,7 +298,7 @@ pub fn set_intent(meta: &Meta, name: &str, intent: Intent) -> Result<(), Control
     let id = find_by_name(meta, name)?;
     meta.with(|c| {
         c.execute(
-            "UPDATE locations SET intent=?1 WHERE location_id=?2",
+            "UPDATE location SET intent=?1 WHERE location_id=?2",
             params![intent_name(intent), id.0.as_slice()],
         )?;
         Ok(())
@@ -324,15 +324,15 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
     Ok(meta.with(|c| {
         let loc = id.0.as_slice();
         let replicas: i64 = c.query_row(
-            "SELECT COUNT(*) FROM replicas WHERE location_id=?1",
+            "SELECT COUNT(*) FROM replica WHERE location_id=?1",
             params![loc],
             |r| r.get(0),
         )?;
         let (only, bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replicas r
-             JOIN objects o ON o.object_id = r.object_id
+            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
+             JOIN object o ON o.object_id = r.object_id
              WHERE r.location_id=?1
-               AND NOT EXISTS (SELECT 1 FROM replicas x WHERE x.object_id = r.object_id AND x.location_id <> ?1)",
+               AND NOT EXISTS (SELECT 1 FROM replica x WHERE x.object_id = r.object_id AND x.location_id <> ?1)",
             params![loc],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -383,9 +383,9 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
     meta.with(|c| {
         let tx = c.transaction()?;
         let loc = rec.id.0.as_slice();
-        tx.execute("DELETE FROM replicas WHERE location_id=?1", params![loc])?;
+        tx.execute("DELETE FROM replica WHERE location_id=?1", params![loc])?;
         tx.execute("DELETE FROM gc_queue WHERE location_id=?1", params![loc])?;
-        tx.execute("DELETE FROM locations WHERE location_id=?1", params![loc])?;
+        tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
         tx.commit()?;
         Ok(())
     })?;

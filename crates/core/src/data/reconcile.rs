@@ -29,7 +29,7 @@ impl DataLayer {
     /// 调和所有 object。
     pub fn reconcile(&self) -> Result<ReconcileReport, DataError> {
         let ids: Vec<ObjectId> = self.meta.with(|c| {
-            let mut stmt = c.prepare("SELECT object_id FROM objects ORDER BY object_id")?;
+            let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
             let mut v = Vec::new();
             for row in rows {
@@ -56,8 +56,8 @@ impl DataLayer {
         let mut report = ObjectReport::default();
         let info: Option<(Vec<u8>, i64, i64)> = self.meta.with(|c| {
             Ok(c.query_row(
-                "SELECT s.blob_id, o.stored_size, o.checksum FROM objects o
-                 JOIN slices s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
+                "SELECT s.blob_id, o.stored_size, o.checksum FROM object o
+                 JOIN slice s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
                 params![object.0.as_slice()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -114,7 +114,7 @@ impl DataLayer {
     fn promote_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
         self.meta.with(|c| {
             Ok(c.execute(
-                "UPDATE replicas SET expire_at=NULL WHERE object_id=?1 AND location_id=?2",
+                "UPDATE replica SET expire_at=NULL WHERE object_id=?1 AND location_id=?2",
                 params![object.0.as_slice(), loc.0.as_slice()],
             )? > 0)
         })
@@ -166,7 +166,7 @@ impl DataLayer {
             let tx = c.transaction()?;
             let alive: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM objects WHERE object_id=?1",
+                    "SELECT 1 FROM object WHERE object_id=?1",
                     params![object.0.as_slice()],
                     |r| r.get(0),
                 )
@@ -183,7 +183,7 @@ impl DataLayer {
                 return Err(DataError::RegistrationLost);
             }
             tx.execute(
-                "INSERT OR IGNORE INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
                 params![object.0.as_slice(), target.0.as_slice(), expire_at],
             )?;
             tx.commit()?;
@@ -197,7 +197,7 @@ impl DataLayer {
         self.meta.with(|c| {
             let tx = c.transaction()?;
             let n = tx.execute(
-                "DELETE FROM replicas WHERE object_id=?1 AND location_id=?2",
+                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
                 params![object.0.as_slice(), loc.0.as_slice()],
             )?;
             if n > 0 {

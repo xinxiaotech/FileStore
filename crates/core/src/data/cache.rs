@@ -46,8 +46,8 @@ impl DataLayer {
     pub(crate) fn object_info(&self, object: ObjectId) -> Result<Option<ObjectInfo>, DataError> {
         let row: Option<(Vec<u8>, i64, i64)> = self.meta.with(|c| {
             Ok(c.query_row(
-                "SELECT s.blob_id, o.stored_size, o.checksum FROM objects o
-                 JOIN slices s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
+                "SELECT s.blob_id, o.stored_size, o.checksum FROM object o
+                 JOIN slice s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
                 params![object.0.as_slice()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -150,7 +150,7 @@ impl DataLayer {
             let new_expire = ts(at.plus(ttl));
             let n = self.meta.with(|c| {
                 Ok(c.execute(
-                    "UPDATE replicas SET expire_at=?1
+                    "UPDATE replica SET expire_at=?1
                      WHERE object_id=?2 AND location_id=?3 AND expire_at IS NOT NULL AND expire_at < ?4",
                     params![new_expire, object.0.as_slice(), loc.0.as_slice(), ts(at) + half],
                 )?)
@@ -167,9 +167,9 @@ impl DataLayer {
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT r.object_id, r.location_id FROM replicas r
+                "SELECT r.object_id, r.location_id FROM replica r
                  WHERE r.expire_at IS NOT NULL AND r.expire_at <= ?1
-                   AND EXISTS (SELECT 1 FROM replicas d WHERE d.object_id = r.object_id AND d.expire_at IS NULL)",
+                   AND EXISTS (SELECT 1 FROM replica d WHERE d.object_id = r.object_id AND d.expire_at IS NULL)",
             )?;
             let rows = stmt.query_map(params![now], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -187,9 +187,9 @@ impl DataLayer {
             let n = self.meta.with(|c| {
                 let tx = c.transaction()?;
                 let n = tx.execute(
-                    "DELETE FROM replicas WHERE object_id=?1 AND location_id=?2
+                    "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
                        AND expire_at IS NOT NULL AND expire_at <= ?3
-                       AND EXISTS (SELECT 1 FROM replicas d WHERE d.object_id=?1 AND d.expire_at IS NULL)",
+                       AND EXISTS (SELECT 1 FROM replica d WHERE d.object_id=?1 AND d.expire_at IS NULL)",
                     params![object.0.as_slice(), loc.0.as_slice(), now],
                 )?;
                 if n > 0 {
@@ -210,9 +210,9 @@ impl DataLayer {
     pub fn cache_only_objects(&self) -> Result<Vec<(ObjectId, u64)>, DataError> {
         self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT o.object_id, o.stored_size FROM objects o
-                 WHERE EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = o.object_id)
-                   AND NOT EXISTS (SELECT 1 FROM replicas d WHERE d.object_id = o.object_id AND d.expire_at IS NULL)
+                "SELECT o.object_id, o.stored_size FROM object o
+                 WHERE EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id)
+                   AND NOT EXISTS (SELECT 1 FROM replica d WHERE d.object_id = o.object_id AND d.expire_at IS NULL)
                  ORDER BY o.object_id",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;

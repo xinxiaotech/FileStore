@@ -14,7 +14,7 @@ pub struct StoredPolicy(pub Arc<Meta>);
 fn get_param(meta: &Meta, key: &str) -> Result<Option<String>, DataError> {
     meta.with(|c| {
         Ok(
-            c.query_row("SELECT value FROM params WHERE key=?1", params![key], |r| {
+            c.query_row("SELECT value FROM param WHERE key=?1", params![key], |r| {
                 r.get(0)
             })
             .optional()?,
@@ -110,7 +110,7 @@ pub fn set_write(
             ("policy.write_at_least", at_least),
         ] {
             tx.execute(
-                "INSERT OR REPLACE INTO params(key, value) VALUES(?1, ?2)",
+                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
                 params![k, count_text(v)],
             )?;
         }
@@ -174,14 +174,14 @@ pub fn set_cache(
         for (k, v) in [("policy.read_cache", read), ("policy.write_cache", write)] {
             if let Some(v) = v {
                 tx.execute(
-                    "INSERT OR REPLACE INTO params(key, value) VALUES(?1, ?2)",
+                    "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
                     params![k, v],
                 )?;
             }
         }
         if let Some(t) = ttl_secs {
             tx.execute(
-                "INSERT OR REPLACE INTO params(key, value) VALUES('policy.cache_ttl', ?1)",
+                "INSERT OR REPLACE INTO param(key, value) VALUES('policy.cache_ttl', ?1)",
                 params![t.to_string()],
             )?;
         }
@@ -197,11 +197,11 @@ pub fn set(meta: &Meta, copies: usize, spread: Option<&str>) -> Result<(), DataE
     meta.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO params(key, value) VALUES('policy.copies', ?1)",
+            "INSERT OR REPLACE INTO param(key, value) VALUES('policy.copies', ?1)",
             params![copies.to_string()],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO params(key, value) VALUES('policy.spread', ?1)",
+            "INSERT OR REPLACE INTO param(key, value) VALUES('policy.spread', ?1)",
             params![spread.unwrap_or("")],
         )?;
         tx.commit()?;

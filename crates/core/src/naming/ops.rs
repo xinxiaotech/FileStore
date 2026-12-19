@@ -11,7 +11,7 @@ use crate::data::DataError;
 
 fn touch_dir(tx: &Connection, ino: Ino, now: Timestamp) -> Result<(), FsError> {
     tx.execute(
-        "UPDATE inodes SET mtime=?1, ctime=?1 WHERE ino=?2",
+        "UPDATE inode SET mtime=?1, ctime=?1 WHERE ino=?2",
         params![now.0 as i64, ino as i64],
     )?;
     Ok(())
@@ -19,7 +19,7 @@ fn touch_dir(tx: &Connection, ino: Ino, now: Timestamp) -> Result<(), FsError> {
 
 fn touch_ctime(tx: &Connection, ino: Ino, now: Timestamp) -> Result<(), FsError> {
     tx.execute(
-        "UPDATE inodes SET ctime=?1 WHERE ino=?2",
+        "UPDATE inode SET ctime=?1 WHERE ino=?2",
         params![now.0 as i64, ino as i64],
     )?;
     Ok(())
@@ -27,7 +27,7 @@ fn touch_ctime(tx: &Connection, ino: Ino, now: Timestamp) -> Result<(), FsError>
 
 fn add_nlink(tx: &Connection, ino: Ino, delta: i64) -> Result<(), FsError> {
     tx.execute(
-        "UPDATE inodes SET nlink = nlink + ?1 WHERE ino=?2",
+        "UPDATE inode SET nlink = nlink + ?1 WHERE ino=?2",
         params![delta, ino as i64],
     )?;
     Ok(())
@@ -61,7 +61,7 @@ fn within(c: &Connection, mut node: Ino, ancestor: Ino) -> Result<bool, FsError>
 
 fn is_empty_dir(c: &Connection, ino: Ino) -> Result<bool, FsError> {
     let any = c.query_row(
-        "SELECT 1 FROM dentries WHERE parent=?1 LIMIT 1",
+        "SELECT 1 FROM dentry WHERE parent=?1 LIMIT 1",
         params![ino as i64],
         |_| Ok(()),
     );
@@ -134,7 +134,7 @@ impl Fs {
             }
             let nlink = if kind == Kind::Dir { 2 } else { 1 };
             tx.execute(
-                "INSERT INTO inodes(kind, mode, uid, gid, atime, mtime, ctime, nlink, parent, blob_id, target, rdev)
+                "INSERT INTO inode(kind, mode, uid, gid, atime, mtime, ctime, nlink, parent, blob_id, target, rdev)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     kind.code(),
@@ -151,7 +151,7 @@ impl Fs {
             )?;
             let ino = tx.last_insert_rowid() as u64;
             tx.execute(
-                "INSERT INTO dentries(parent, name, ino) VALUES(?1, ?2, ?3)",
+                "INSERT INTO dentry(parent, name, ino) VALUES(?1, ?2, ?3)",
                 params![parent as i64, name, ino as i64],
             )?;
             if kind == Kind::Dir {
@@ -261,7 +261,7 @@ impl Fs {
                 return Err(FsError::Exists);
             }
             tx.execute(
-                "INSERT INTO dentries(parent, name, ino) VALUES(?1, ?2, ?3)",
+                "INSERT INTO dentry(parent, name, ino) VALUES(?1, ?2, ?3)",
                 params![parent as i64, name, ino as i64],
             )?;
             add_nlink(tx, ino, 1)?;
@@ -289,7 +289,7 @@ impl Fs {
                 return Err(FsError::Perm);
             }
             tx.execute(
-                "DELETE FROM dentries WHERE parent=?1 AND name=?2",
+                "DELETE FROM dentry WHERE parent=?1 AND name=?2",
                 params![parent as i64, name],
             )?;
             add_nlink(tx, ino, -1)?;
@@ -320,13 +320,10 @@ impl Fs {
                 return Err(FsError::NotEmpty);
             }
             tx.execute(
-                "DELETE FROM dentries WHERE parent=?1 AND name=?2",
+                "DELETE FROM dentry WHERE parent=?1 AND name=?2",
                 params![parent as i64, name],
             )?;
-            tx.execute(
-                "UPDATE inodes SET nlink=0 WHERE ino=?1",
-                params![ino as i64],
-            )?;
+            tx.execute("UPDATE inode SET nlink=0 WHERE ino=?1", params![ino as i64])?;
             add_nlink(tx, parent, -1)?;
             touch_dir(tx, parent, now)?;
             Ok(ino)
@@ -399,16 +396,16 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
                 tx.execute(
-                    "UPDATE dentries SET ino=?1 WHERE parent=?2 AND name=?3",
+                    "UPDATE dentry SET ino=?1 WHERE parent=?2 AND name=?3",
                     params![dst.ino as i64, src_parent as i64, src_name],
                 )?;
                 tx.execute(
-                    "UPDATE dentries SET ino=?1 WHERE parent=?2 AND name=?3",
+                    "UPDATE dentry SET ino=?1 WHERE parent=?2 AND name=?3",
                     params![src.ino as i64, dst_parent as i64, dst_name],
                 )?;
                 if src.kind == Kind::Dir {
                     tx.execute(
-                        "UPDATE inodes SET parent=?1 WHERE ino=?2",
+                        "UPDATE inode SET parent=?1 WHERE ino=?2",
                         params![dst_parent as i64, src.ino as i64],
                     )?;
                     add_nlink(tx, src_parent, -1)?;
@@ -416,7 +413,7 @@ impl Fs {
                 }
                 if dst.kind == Kind::Dir {
                     tx.execute(
-                        "UPDATE inodes SET parent=?1 WHERE ino=?2",
+                        "UPDATE inode SET parent=?1 WHERE ino=?2",
                         params![src_parent as i64, dst.ino as i64],
                     )?;
                     add_nlink(tx, dst_parent, -1)?;
@@ -450,12 +447,12 @@ impl Fs {
                     _ => {}
                 }
                 tx.execute(
-                    "DELETE FROM dentries WHERE parent=?1 AND name=?2",
+                    "DELETE FROM dentry WHERE parent=?1 AND name=?2",
                     params![dst_parent as i64, dst_name],
                 )?;
                 if d.kind == Kind::Dir {
                     tx.execute(
-                        "UPDATE inodes SET nlink=0 WHERE ino=?1",
+                        "UPDATE inode SET nlink=0 WHERE ino=?1",
                         params![d.ino as i64],
                     )?;
                     add_nlink(tx, dst_parent, -1)?;
@@ -466,12 +463,12 @@ impl Fs {
                 removed = Some(d.ino);
             }
             tx.execute(
-                "UPDATE dentries SET parent=?1, name=?2 WHERE parent=?3 AND name=?4",
+                "UPDATE dentry SET parent=?1, name=?2 WHERE parent=?3 AND name=?4",
                 params![dst_parent as i64, dst_name, src_parent as i64, src_name],
             )?;
             if src.kind == Kind::Dir {
                 tx.execute(
-                    "UPDATE inodes SET parent=?1 WHERE ino=?2",
+                    "UPDATE inode SET parent=?1 WHERE ino=?2",
                     params![dst_parent as i64, src.ino as i64],
                 )?;
                 add_nlink(tx, src_parent, -1)?;
@@ -502,7 +499,7 @@ impl Fs {
                 return Err(FsError::Access);
             }
             let mut stmt = c.prepare(
-                "SELECT d.name, d.ino, i.kind FROM dentries d JOIN inodes i ON i.ino = d.ino
+                "SELECT d.name, d.ino, i.kind FROM dentry d JOIN inode i ON i.ino = d.ino
                  WHERE d.parent=?1 AND d.name > ?2 ORDER BY d.name LIMIT ?3",
             )?;
             let rows = stmt.query_map(
@@ -538,7 +535,7 @@ impl Fs {
                     return Err(FsError::Perm);
                 }
                 tx.execute(
-                    "UPDATE inodes SET mode=?1 WHERE ino=?2",
+                    "UPDATE inode SET mode=?1 WHERE ino=?2",
                     params![(mode & 0o7777) as i64, ino as i64],
                 )?;
             }
@@ -554,7 +551,7 @@ impl Fs {
             }
             if set.uid.is_some() || set.gid.is_some() {
                 tx.execute(
-                    "UPDATE inodes SET uid=?1, gid=?2 WHERE ino=?3",
+                    "UPDATE inode SET uid=?1, gid=?2 WHERE ino=?3",
                     params![
                         set.uid.unwrap_or(node.uid) as i64,
                         set.gid.unwrap_or(node.gid) as i64,
@@ -563,7 +560,7 @@ impl Fs {
                 )?;
                 if node.kind != Kind::Dir && ctx.uid != 0 {
                     tx.execute(
-                        "UPDATE inodes SET mode = mode & ?1 WHERE ino=?2",
+                        "UPDATE inode SET mode = mode & ?1 WHERE ino=?2",
                         params![!0o6000i64 & 0o7777, ino as i64],
                     )?;
                 }
@@ -580,13 +577,13 @@ impl Fs {
                 }
                 if let Some(t) = set.atime {
                     tx.execute(
-                        "UPDATE inodes SET atime=?1 WHERE ino=?2",
+                        "UPDATE inode SET atime=?1 WHERE ino=?2",
                         params![t.0 as i64, ino as i64],
                     )?;
                 }
                 if let Some(t) = set.mtime {
                     tx.execute(
-                        "UPDATE inodes SET mtime=?1 WHERE ino=?2",
+                        "UPDATE inode SET mtime=?1 WHERE ino=?2",
                         params![t.0 as i64, ino as i64],
                     )?;
                 }
@@ -605,7 +602,7 @@ impl Fs {
                 }
                 truncate = node.blob.map(|b| (b, size));
                 tx.execute(
-                    "UPDATE inodes SET mtime=?1 WHERE ino=?2",
+                    "UPDATE inode SET mtime=?1 WHERE ino=?2",
                     params![now.0 as i64, ino as i64],
                 )?;
             }

@@ -33,7 +33,7 @@ impl DataLayer {
         let rows: Vec<(ObjectId, LocationId, u64, u32)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT r.object_id, r.location_id, o.stored_size, o.checksum
-                 FROM replicas r JOIN objects o ON o.object_id = r.object_id
+                 FROM replica r JOIN object o ON o.object_id = r.object_id
                  ORDER BY r.object_id, r.location_id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -100,7 +100,7 @@ impl DataLayer {
                 let removed = self.meta.with(|c| {
                     let tx = c.transaction()?;
                     let n = tx.execute(
-                        "DELETE FROM replicas WHERE object_id=?1 AND location_id=?2",
+                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
                         params![object.0.as_slice(), loc.0.as_slice()],
                     )?;
                     if n > 0 {

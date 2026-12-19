@@ -24,22 +24,22 @@
 ## 元数据（SQLite）
 
 ```
-blobs(blob_id, length, created_at, delete_started_at)   -- 记录在 Create 时建立；created_at 是 blob 的创建时间，不是文件的创建时间；delete_started_at 非空表示正在分批删除（记录的是开始时间），对外视同不存在
-slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
+blob(blob_id, length, created_at, delete_started_at)   -- 记录在 Create 时建立；created_at 是 blob 的创建时间，不是文件的创建时间；delete_started_at 非空表示正在分批删除（记录的是开始时间），对外视同不存在
+slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
     索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
-objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-replicas(object_id, location_id, expire_at, verified_at)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过
-locations(location_id, name, tags, limits, ...)   -- 由位置管理维护，数据层通过位置视图读取
+object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
+replica(object_id, location_id, expire_at, verified_at)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过
+location(location_id, name, tags, limits, ...)   -- 由位置管理维护，数据层通过位置视图读取
 gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
 ```
 
-- `object_id` 是 128 位随机数，是 `objects` 的主键。`Put` 只创建不覆盖：id 已存在时存储层或数据库报错，数据层换新 id 重试。完整性靠 `checksum` 列校验。
+- `object_id` 是 128 位随机数，是 `object` 的主键。`Put` 只创建不覆盖：id 已存在时存储层或数据库报错，数据层换新 id 重试。完整性靠 `checksum` 列校验。
 - `object_offset` 是 object 解压后的偏移；`checksum` 对存储的字节（压缩加密之后）计算，因此不必解密就能校验。
 - `last_write` 用于判断 tile 是否闲置（整理）。
 - `live_bytes` 是该 object 中仍被 slice 引用的字节数，用来计算垃圾比。
-- 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slices` 的 `object_id` 索引反查，`objects` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
-- `replicas` 中的每一行都表示该副本已完整落盘：副本行只在数据写完之后才插入。
+- 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slice` 的 `object_id` 索引反查，`object` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
+- `replica` 中的每一行都表示该副本已完整落盘：副本行只在数据写完之后才插入。
 - `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不计入副本数。
 - `verified_at` 是副本最后一次通过大小和校验和核对的时间；为空表示没有核对过。只在检查或读取中通过核对时更新，写入时不设置。
 - 一个 blob 的所有 tile 默认尽量放在同一个存储位置，满了再溢出（粘性放置），平时 blob 的可读性只取决于少数几块盘。
@@ -49,7 +49,7 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 1. `WriteAt` 把数据放入该 blob 的内存缓冲。
 2. 在 `Flush`、关闭、缓冲写满、定时器或内存压力时刷出。
 3. 刷出：按 tile 边界拆分 → 按 object 上限切分 →（压缩 → 加密，暂不做）→ 生成随机 `object_id` → 在待删除表登记 → 按放置策略规划出的目标存储位置 `Put`（有写缓存则同时写到写缓存要求指定的位置）。
-4. **数据落盘后**，在一个 SQLite 事务里写入 `objects`、`replicas`、新 slice（`seq` 递增）、更新 tile 的 `version` 和 blob 长度，并删除第 3 步的登记。事务里还要检查该 blob 仍然存在（有记录且 `delete_started_at` 为空）；已被删除则放弃提交，第 3 步写下的 object 由登记到期后回收，不会留下属于已删除 blob 的 slice。
+4. **数据落盘后**，在一个 SQLite 事务里写入 `object`、`replica`、新 slice（`seq` 递增）、更新 tile 的 `version` 和 blob 长度，并删除第 3 步的登记。事务里还要检查该 blob 仍然存在（有记录且 `delete_started_at` 为空）；已被删除则放弃提交，第 3 步写下的 object 由登记到期后回收，不会留下属于已删除 blob 的 slice。
 
 崩溃发生在第 3、4 步之间，只会留下没有元数据引用的 object，待删除表里的登记到期后会把它删除；已提交的数据完整。未 `Flush` 的缓冲丢失，符合常规文件系统语义。
 

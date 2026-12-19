@@ -38,7 +38,7 @@ gc_queue(object_id, location_id, due_at, claimed)
 
 ## 引用跟踪
 
-`objects.live_bytes` 在改动 slice 的同一个事务里维护。降为 0 的 object 即垃圾：在该事务里删除它的 `objects` 行和 `replicas` 行，并按规则 4 登记。`live_bytes` 大于 0 但小于 object 大小的，由整理改写之后再降为 0。
+`object.live_bytes` 在改动 slice 的同一个事务里维护。降为 0 的 object 即垃圾：在该事务里删除它的 `object` 行和 `replica` 行，并按规则 4 登记。`live_bytes` 大于 0 但小于 object 大小的，由整理改写之后再降为 0。
 
 ## 租约与宽限期
 

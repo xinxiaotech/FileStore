@@ -185,7 +185,7 @@ const INODE_COLS: &str =
 pub(crate) fn load(c: &Connection, ino: Ino) -> Result<Option<Inode>, FsError> {
     let row = c
         .query_row(
-            &format!("SELECT {INODE_COLS} FROM inodes WHERE ino=?1"),
+            &format!("SELECT {INODE_COLS} FROM inode WHERE ino=?1"),
             params![ino as i64],
             |r| {
                 Ok((
@@ -240,7 +240,7 @@ pub(crate) fn require(c: &Connection, ino: Ino) -> Result<Inode, FsError> {
 
 pub(crate) fn dentry(c: &Connection, parent: Ino, name: &str) -> Result<Option<Ino>, FsError> {
     Ok(c.query_row(
-        "SELECT ino FROM dentries WHERE parent=?1 AND name=?2",
+        "SELECT ino FROM dentry WHERE parent=?1 AND name=?2",
         params![parent as i64, name],
         |r| r.get::<_, i64>(0),
     )
@@ -291,7 +291,7 @@ struct OpenState {
 pub fn init_root(meta: &Meta, uid: u32, gid: u32, now: Timestamp) -> Result<(), FsError> {
     meta.with(|c| {
         c.execute(
-            "INSERT OR IGNORE INTO inodes(ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, parent)
+            "INSERT OR IGNORE INTO inode(ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, parent)
              VALUES(1, 2, 493, ?1, ?2, ?3, ?3, ?3, 2, 1)",
             params![uid as i64, gid as i64, now.0 as i64],
         )?;
@@ -305,7 +305,7 @@ pub fn root_owner(meta: &Meta) -> Result<Option<(u32, u32)>, FsError> {
     Ok(meta.with(|c| {
         use rusqlite::OptionalExtension;
         Ok(
-            c.query_row("SELECT uid, gid FROM inodes WHERE ino=1", [], |r| {
+            c.query_row("SELECT uid, gid FROM inode WHERE ino=1", [], |r| {
                 Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32))
             })
             .optional()?,
@@ -413,7 +413,7 @@ impl Fs {
     pub fn statfs(&self) -> Result<(u64, u64, u64), FsError> {
         let (total, free) = self.data.capacity();
         let inodes: i64 =
-            self.read_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM inodes", [], |r| r.get(0))?))?;
+            self.read_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM inode", [], |r| r.get(0))?))?;
         Ok((total, free, inodes as u64))
     }
 
@@ -482,7 +482,7 @@ impl Fs {
     fn persist_time(&self, ino: Ino, t: Timestamp) -> Result<(), FsError> {
         self.txn(|tx| {
             tx.execute(
-                "UPDATE inodes SET mtime=MAX(mtime, ?1), ctime=MAX(ctime, ?1) WHERE ino=?2",
+                "UPDATE inode SET mtime=MAX(mtime, ?1), ctime=MAX(ctime, ?1) WHERE ino=?2",
                 params![t.0 as i64, ino as i64],
             )?;
             Ok(())
@@ -518,7 +518,7 @@ impl Fs {
         if ctx.uid != 0 && node.mode & 0o6000 != 0 {
             self.txn(|tx| {
                 tx.execute(
-                    "UPDATE inodes SET mode = mode & ?1 WHERE ino=?2",
+                    "UPDATE inode SET mode = mode & ?1 WHERE ino=?2",
                     params![!0o6000i64 & 0o7777, ino as i64],
                 )?;
                 Ok(())
@@ -544,7 +544,7 @@ impl Fs {
                     blob,
                     Some(&move |tx: &rusqlite::Transaction<'_>| {
                         tx.execute(
-                            "UPDATE inodes SET mtime=MAX(mtime, ?1), ctime=MAX(ctime, ?1) WHERE ino=?2",
+                            "UPDATE inode SET mtime=MAX(mtime, ?1), ctime=MAX(ctime, ?1) WHERE ino=?2",
                             params![t.0 as i64, ino as i64],
                         )?;
                         Ok(())
@@ -573,7 +573,7 @@ impl Fs {
 
     fn purge_orphans(&self) -> Result<(), FsError> {
         let orphans: Vec<Ino> = self.read_conn(|c| {
-            let mut stmt = c.prepare("SELECT ino FROM inodes WHERE nlink=0")?;
+            let mut stmt = c.prepare("SELECT ino FROM inode WHERE nlink=0")?;
             let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
             let mut v = Vec::new();
             for row in rows {
@@ -600,8 +600,8 @@ impl Fs {
             if node.nlink != 0 {
                 return Ok(None);
             }
-            tx.execute("DELETE FROM xattrs WHERE ino=?1", params![ino as i64])?;
-            tx.execute("DELETE FROM inodes WHERE ino=?1", params![ino as i64])?;
+            tx.execute("DELETE FROM xattr WHERE ino=?1", params![ino as i64])?;
+            tx.execute("DELETE FROM inode WHERE ino=?1", params![ino as i64])?;
             Ok(node.blob)
         })?;
         drop(open);
@@ -635,7 +635,7 @@ impl Fs {
                 return Err(FsError::Access);
             }
             c.query_row(
-                "SELECT value FROM xattrs WHERE ino=?1 AND name=?2",
+                "SELECT value FROM xattr WHERE ino=?1 AND name=?2",
                 params![ino as i64, name],
                 |r| r.get::<_, Vec<u8>>(0),
             )
@@ -664,7 +664,7 @@ impl Fs {
             }
             let exists: bool = tx
                 .query_row(
-                    "SELECT 1 FROM xattrs WHERE ino=?1 AND name=?2",
+                    "SELECT 1 FROM xattr WHERE ino=?1 AND name=?2",
                     params![ino as i64, name],
                     |_| Ok(()),
                 )
@@ -676,11 +676,11 @@ impl Fs {
                 _ => {}
             }
             tx.execute(
-                "INSERT OR REPLACE INTO xattrs(ino, name, value) VALUES(?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO xattr(ino, name, value) VALUES(?1, ?2, ?3)",
                 params![ino as i64, name, value],
             )?;
             tx.execute(
-                "UPDATE inodes SET ctime=?1 WHERE ino=?2",
+                "UPDATE inode SET ctime=?1 WHERE ino=?2",
                 params![now, ino as i64],
             )?;
             Ok(())
@@ -690,7 +690,7 @@ impl Fs {
     pub fn list_xattr(&self, ino: Ino) -> Result<Vec<String>, FsError> {
         self.read_conn(|c| {
             require(c, ino)?;
-            let mut stmt = c.prepare("SELECT name FROM xattrs WHERE ino=?1 ORDER BY name")?;
+            let mut stmt = c.prepare("SELECT name FROM xattr WHERE ino=?1 ORDER BY name")?;
             let rows = stmt.query_map(params![ino as i64], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
@@ -705,14 +705,14 @@ impl Fs {
                 return Err(FsError::Access);
             }
             let n = tx.execute(
-                "DELETE FROM xattrs WHERE ino=?1 AND name=?2",
+                "DELETE FROM xattr WHERE ino=?1 AND name=?2",
                 params![ino as i64, name],
             )?;
             if n == 0 {
                 return Err(FsError::NoAttr);
             }
             tx.execute(
-                "UPDATE inodes SET ctime=?1 WHERE ino=?2",
+                "UPDATE inode SET ctime=?1 WHERE ino=?2",
                 params![now, ino as i64],
             )?;
             Ok(())

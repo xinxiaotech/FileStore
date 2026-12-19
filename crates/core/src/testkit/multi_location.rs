@@ -124,7 +124,7 @@ impl Multi {
     pub fn replicas(&self) -> BTreeMap<ObjectId, BTreeSet<LocationId>> {
         self.meta
             .with(|c| {
-                let mut stmt = c.prepare("SELECT object_id, location_id FROM replicas")?;
+                let mut stmt = c.prepare("SELECT object_id, location_id FROM replica")?;
                 let rows = stmt.query_map([], |r| {
                     Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
                 })?;
@@ -145,7 +145,7 @@ impl Multi {
         self.meta
             .with(|c| {
                 let mut stmt =
-                    c.prepare("SELECT object_id, location_id, verified_at FROM replicas")?;
+                    c.prepare("SELECT object_id, location_id, verified_at FROM replica")?;
                 let rows = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,

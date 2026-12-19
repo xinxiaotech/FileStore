@@ -594,7 +594,7 @@ fn compare(w: &World, m: &Model) -> Result<(), String> {
     // 不该存在的 inode 确实没了，blob 数量对得上。
     let inodes: i64 = w
         .meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM inodes", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM inode", [], |r| r.get(0))?))
         .unwrap();
     if inodes as usize != m.nodes.len() {
         return Err(format!("inode 表有 {inodes} 行，模型 {}", m.nodes.len()));
@@ -850,7 +850,7 @@ fn xattrs_follow_their_flags_and_die_with_the_inode() {
     w.fs.unlink(&root, ROOT, "f").unwrap();
     let left: i64 = w
         .meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM xattrs", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM xattr", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(left, 0);
 }
@@ -992,7 +992,7 @@ fn the_admin_context_follows_the_owner_of_the_root_directory() {
     let w = World::new();
     w.meta
         .with(|c| {
-            c.execute("UPDATE inodes SET uid=1000, gid=100 WHERE ino=1", [])?;
+            c.execute("UPDATE inode SET uid=1000, gid=100 WHERE ino=1", [])?;
             Ok(())
         })
         .unwrap();

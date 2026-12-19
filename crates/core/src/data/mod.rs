@@ -220,7 +220,7 @@ impl DataLayer {
     pub fn create_in(&self, tx: &Transaction<'_>) -> Result<BlobId, DataError> {
         let id = BlobId(random16());
         tx.execute(
-            "INSERT INTO blobs(blob_id, length, created_at) VALUES(?1, 0, ?2)",
+            "INSERT INTO blob(blob_id, length, created_at) VALUES(?1, 0, ?2)",
             params![id.0.as_slice(), ts(self.clock.now())],
         )?;
         Ok(id)
@@ -229,7 +229,7 @@ impl DataLayer {
     pub fn list(&self) -> Result<Vec<BlobId>, DataError> {
         self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT blob_id FROM blobs WHERE delete_started_at IS NULL ORDER BY blob_id",
+                "SELECT blob_id FROM blob WHERE delete_started_at IS NULL ORDER BY blob_id",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
             let mut out = Vec::new();
@@ -284,7 +284,7 @@ impl DataLayer {
             require_blob(&tx, id)?;
             let candidates = object_ids(&tx, id)?;
             tx.execute(
-                "DELETE FROM slices WHERE blob_id=?1",
+                "DELETE FROM slice WHERE blob_id=?1",
                 params![id.0.as_slice()],
             )?;
             tx.execute(
@@ -292,7 +292,7 @@ impl DataLayer {
                 params![id.0.as_slice()],
             )?;
             tx.execute(
-                "DELETE FROM blobs WHERE blob_id=?1",
+                "DELETE FROM blob WHERE blob_id=?1",
                 params![id.0.as_slice()],
             )?;
             release_unreferenced(&tx, &candidates, ts(now.plus(grace)))?;
@@ -481,7 +481,7 @@ impl DataLayer {
             require_blob(&tx, id)?;
             let cut: Vec<(i64, ObjectId, u64, u64)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT rowid, object_id, blob_offset, length FROM slices
+                    "SELECT rowid, object_id, blob_offset, length FROM slice
                      WHERE blob_id=?1 AND blob_offset + length > ?2",
                 )?;
                 let rows = stmt.query_map(params![id.0.as_slice(), new_len as i64], |r| {
@@ -503,10 +503,10 @@ impl DataLayer {
             let mut touched = BTreeSet::new();
             for (rowid, oid, off, _len) in cut {
                 if off >= new_len {
-                    tx.execute("DELETE FROM slices WHERE rowid=?1", params![rowid])?;
+                    tx.execute("DELETE FROM slice WHERE rowid=?1", params![rowid])?;
                 } else {
                     tx.execute(
-                        "UPDATE slices SET length=?1 WHERE rowid=?2",
+                        "UPDATE slice SET length=?1 WHERE rowid=?2",
                         params![(new_len - off) as i64, rowid],
                     )?;
                 }
@@ -518,7 +518,7 @@ impl DataLayer {
                 recompute_live_bytes(&tx, id, tile, tile_size)?;
             }
             tx.execute(
-                "UPDATE blobs SET length=?1 WHERE blob_id=?2",
+                "UPDATE blob SET length=?1 WHERE blob_id=?2",
                 params![new_len as i64, id.0.as_slice()],
             )?;
             release_unreferenced(&tx, &candidates, ts(now.plus(grace)))?;
@@ -623,12 +623,12 @@ impl DataLayer {
                 commit_object(&tx, u)?;
                 let tile = u.blob_offset / tile_size;
                 let seq: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM slices WHERE blob_id=?1 AND tile_idx=?2",
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM slice WHERE blob_id=?1 AND tile_idx=?2",
                     params![id.0.as_slice(), tile as i64],
                     |r| r.get(0),
                 )?;
                 tx.execute(
-                    "INSERT INTO slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
+                    "INSERT INTO slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
                      VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
                     params![
                         id.0.as_slice(),
@@ -646,7 +646,7 @@ impl DataLayer {
                 recompute_live_bytes(&tx, id, *tile, tile_size)?;
             }
             tx.execute(
-                "UPDATE blobs SET length=?1 WHERE blob_id=?2",
+                "UPDATE blob SET length=?1 WHERE blob_id=?2",
                 params![length as i64, id.0.as_slice()],
             )?;
             if let Some(f) = extra {
@@ -739,7 +739,7 @@ impl DataLayer {
         }
         let length: Option<i64> = self.meta.with(|c| {
             Ok(c.query_row(
-                "SELECT length FROM blobs WHERE blob_id=?1 AND delete_started_at IS NULL",
+                "SELECT length FROM blob WHERE blob_id=?1 AND delete_started_at IS NULL",
                 params![id.0.as_slice()],
                 |r| r.get(0),
             )
@@ -915,7 +915,7 @@ impl DataLayer {
         self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
-                 FROM slices s JOIN objects o ON o.object_id = s.object_id
+                 FROM slice s JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
                    AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
             )?;
@@ -1081,13 +1081,13 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
         }
     }
     tx.execute(
-        "INSERT INTO objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
+        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
          VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
         params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
     )?;
     for loc in &u.locations {
         tx.execute(
-            "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
+            "INSERT INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
             params![u.object_id.0.as_slice(), loc.0.as_slice(), u.expire_at],
         )?;
     }
@@ -1102,7 +1102,7 @@ fn to16(v: Vec<u8>) -> Result<[u8; 16], DataError> {
 fn require_blob(tx: &Transaction<'_>, id: BlobId) -> Result<(), DataError> {
     let found: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM blobs WHERE blob_id=?1 AND delete_started_at IS NULL",
+            "SELECT 1 FROM blob WHERE blob_id=?1 AND delete_started_at IS NULL",
             params![id.0.as_slice()],
             |r| r.get(0),
         )
@@ -1111,7 +1111,7 @@ fn require_blob(tx: &Transaction<'_>, id: BlobId) -> Result<(), DataError> {
 }
 
 fn object_ids(tx: &Transaction<'_>, id: BlobId) -> Result<Vec<ObjectId>, DataError> {
-    let mut stmt = tx.prepare("SELECT DISTINCT object_id FROM slices WHERE blob_id=?1")?;
+    let mut stmt = tx.prepare("SELECT DISTINCT object_id FROM slice WHERE blob_id=?1")?;
     let rows = stmt.query_map(params![id.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
     let mut v = Vec::new();
     for row in rows {
@@ -1135,7 +1135,7 @@ fn recompute_live_bytes(
     }
     for (oid, bytes) in live {
         tx.execute(
-            "UPDATE objects SET live_bytes=?1 WHERE object_id=?2",
+            "UPDATE object SET live_bytes=?1 WHERE object_id=?2",
             params![bytes as i64, oid.0.as_slice()],
         )?;
     }
@@ -1146,7 +1146,7 @@ fn recompute_live_bytes(
 fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<SliceRow>, DataError> {
     let mut stmt = c.prepare(
         "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
-         FROM slices s JOIN objects o ON o.object_id = s.object_id
+         FROM slice s JOIN object o ON o.object_id = s.object_id
          WHERE s.blob_id=?1 AND s.tile_idx=?2",
     )?;
     let rows = stmt.query_map(params![id.0.as_slice(), tile as i64], |r| {
@@ -1204,7 +1204,7 @@ impl DataLayer {
                 let mut n = 0;
                 {
                     let mut stmt = tx.prepare(
-                        "UPDATE replicas SET verified_at=?1
+                        "UPDATE replica SET verified_at=?1
                          WHERE object_id=?2 AND location_id=?3
                            AND (verified_at IS NULL OR verified_at < ?1)",
                     )?;
@@ -1236,7 +1236,7 @@ fn replica_locations(
     c: &rusqlite::Connection,
     object: ObjectId,
 ) -> Result<Vec<Replica>, DataError> {
-    let mut stmt = c.prepare("SELECT location_id, expire_at FROM replicas WHERE object_id=?1")?;
+    let mut stmt = c.prepare("SELECT location_id, expire_at FROM replica WHERE object_id=?1")?;
     let rows = stmt.query_map(params![object.0.as_slice()], |r| {
         Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?))
     })?;
@@ -1270,7 +1270,7 @@ fn release_unreferenced(
     for oid in candidates {
         let referenced: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM slices WHERE object_id=?1 LIMIT 1",
+                "SELECT 1 FROM slice WHERE object_id=?1 LIMIT 1",
                 params![oid.0.as_slice()],
                 |r| r.get(0),
             )
@@ -1280,15 +1280,15 @@ fn release_unreferenced(
         }
         tx.execute(
             "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
-             SELECT object_id, location_id, ?2, 0 FROM replicas WHERE object_id=?1",
+             SELECT object_id, location_id, ?2, 0 FROM replica WHERE object_id=?1",
             params![oid.0.as_slice(), due_at],
         )?;
         tx.execute(
-            "DELETE FROM replicas WHERE object_id=?1",
+            "DELETE FROM replica WHERE object_id=?1",
             params![oid.0.as_slice()],
         )?;
         tx.execute(
-            "DELETE FROM objects WHERE object_id=?1",
+            "DELETE FROM object WHERE object_id=?1",
             params![oid.0.as_slice()],
         )?;
     }

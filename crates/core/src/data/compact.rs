@@ -188,7 +188,7 @@ impl DataLayer {
             for (r, k) in rows.iter().zip(&keep) {
                 if !*k {
                     tx.execute(
-                        "DELETE FROM slices WHERE blob_id=?1 AND tile_idx=?2 AND seq=?3",
+                        "DELETE FROM slice WHERE blob_id=?1 AND tile_idx=?2 AND seq=?3",
                         params![id.0.as_slice(), tile as i64, r.seq as i64],
                     )?;
                 }
@@ -203,7 +203,7 @@ impl DataLayer {
                 .unwrap_or(0);
             for (i, u) in uploaded.iter().enumerate() {
                 tx.execute(
-                    "INSERT INTO slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
+                    "INSERT INTO slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
                      VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
                     params![
                         id.0.as_slice(),
@@ -231,7 +231,7 @@ impl DataLayer {
         let tiles: Vec<u64> = self.meta.with(|c| {
             require_blob(&c.transaction()?, id)?;
             let mut stmt = c.prepare(
-                "SELECT DISTINCT tile_idx FROM slices WHERE blob_id=?1 ORDER BY tile_idx",
+                "SELECT DISTINCT tile_idx FROM slice WHERE blob_id=?1 ORDER BY tile_idx",
             )?;
             let rows = stmt.query_map(params![id.0.as_slice()], |r| r.get::<_, i64>(0))?;
             let mut v = Vec::new();
