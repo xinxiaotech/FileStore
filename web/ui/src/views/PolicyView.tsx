@@ -32,6 +32,10 @@ export interface PolicyViewProps {
   onEditRules: (dir: string) => void
   /** 对这个目录下已有的文件按规则打一遍标签。 */
   onApplyRules: (dir: string) => void
+  /** 删除一条失效的规则（目录已删除）。它打过的标签保留。 */
+  onDeleteRules: (dir: string) => void
+  /** 把一条失效的规则重新设到另一个目录上。 */
+  onReattachRules: (dir: string) => void
 }
 
 const PARTS: { key: keyof PolicyParts; label: string }[] = [
@@ -186,15 +190,25 @@ export function PolicyView(p: PolicyViewProps) {
 
         <Card title="新文件规则" right={<span className="muted">设在目录上，在文件页里对目录设置</span>}>
           <div className="stack" style={{ gap: 12 }}>
-            <Note kind="info">在这些目录及其子目录里新建的普通文件会自动带上标签；文件自己改名或移动时按新名字和新目录重新算。已有的文件不受影响，要用“对已有文件应用”。手动打的标签不会被规则改动。</Note>
+            <Note kind="info">在这些目录及其子目录里新建的普通文件会自动带上标签；文件自己改名或移动时按新名字和新目录重新算。已有的文件不受影响，要用“对已有文件应用”。手动打的标签不会被规则改动。目录被删除后规则不会跟着消失，而是列在这里等你处理；同名目录重建后不会自动接回。删除规则不会去掉它打过的标签。</Note>
             {p.newFileRules.map((x) => (
               <div key={x.dir} style={{ borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
                 <div className="row" style={{ justifyContent: 'space-between' }}>
-                  <span className="mono row-title">{x.dir}</span>
                   <div className="row">
-                    <button type="button" className="btn small" onClick={() => p.onEditRules(x.dir)}>编辑</button>
-                    <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用</button>
+                    <span className="mono row-title">{x.dir}</span>
+                    {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${new Date(x.orphanedAt).toISOString().slice(0, 10)} 删除，规则已失效`}</Chip>}
                   </div>
+                  {x.orphanedAt === undefined ? (
+                    <div className="row">
+                      <button type="button" className="btn small" onClick={() => p.onEditRules(x.dir)}>编辑</button>
+                      <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用</button>
+                    </div>
+                  ) : (
+                    <div className="row">
+                      <button type="button" className="btn small" onClick={() => p.onReattachRules(x.dir)}>重新设到别的目录</button>
+                      <button type="button" className="btn small danger" onClick={() => p.onDeleteRules(x.dir)}>删除规则</button>
+                    </div>
+                  )}
                 </div>
                 <div className="table-wrap">
                   <table style={{ minWidth: 520 }}>

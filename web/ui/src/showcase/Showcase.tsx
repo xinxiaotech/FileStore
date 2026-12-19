@@ -80,7 +80,7 @@ const stories: Story[] = [
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '意图只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} /> },
-  { id: 'pol-list', group: '放置策略', title: '绑定、预期位置、新文件规则', desc: '文件标签绑定到策略的四个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。', el: <PolicyStory /> },
+  { id: 'pol-list', group: '放置策略', title: '绑定、预期位置、新文件规则', desc: '文件标签绑定到策略的四个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余三部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：写策略要的份数多于预期位置', desc: '保存时提示，但可以保存：按“全部”处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
   { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={previewNoSpace} /> },

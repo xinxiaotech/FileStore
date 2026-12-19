@@ -49,6 +49,8 @@ export interface FileLabel {
   time: number
   /** 写入的一方留的说明，可以为空。 */
   note: string
+  /** 打这个标签的规则已被删除；标签保留，sourceName 仍是规则原来设在的目录。 */
+  ruleDeleted?: boolean
   /** 手动设为无：规则本会打上这个键，被用户移除了，规则不再打回来。 */
   removed?: boolean
 }

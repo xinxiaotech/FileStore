@@ -51,7 +51,10 @@ export interface FsLevel {
 
 /** 目录上的新文件规则：在这个目录及子目录里新建的普通文件自动得到哪些标签。 */
 export interface NewFileRules {
+  /** 规则设在哪个目录；目录已删除时是它最后的路径。 */
   dir: string
+  /** 目录已被删除：规则失效，不再对新文件起作用，等用户删除或重新设到别的目录。值是删除的时间。 */
+  orphanedAt?: number
   rules: {
     /** 扩展名条件，多个用逗号隔开，例如“.ts, .flv”；空表示任何普通文件。 */
     extensions: string

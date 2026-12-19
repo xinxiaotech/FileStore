@@ -187,7 +187,7 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
 export function LabelsBlock({ d, onRestore }: { d: FileDetail; onRestore?: (key: string) => void }) {
   const source = (l: FileLabel) =>
     l.byRule
-      ? `规则 ${l.sourceName} · ${date(l.time)}`
+      ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
       : [l.sourceName || '手动', l.entry, date(l.time), l.note].filter(Boolean).join(' · ')
   return (
     <div>

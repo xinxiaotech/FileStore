@@ -188,6 +188,8 @@ export function PolicyStory({ draft: first, label, preview: pv, placement }: { d
         onCancelPlacement={() => { setEditing(undefined); setLast('取消') }}
         onEditRules={(dir) => setLast(`编辑 ${dir} 的新文件规则`)}
         onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
+        onDeleteRules={(dir) => setLast(`删除失效的规则 ${dir}`)}
+        onReattachRules={(dir) => setLast(`把 ${dir} 的规则重新设到别的目录`)}
       />
     </Framed>
   )

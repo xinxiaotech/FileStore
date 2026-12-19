@@ -60,6 +60,7 @@ export const newFileRules: NewFileRules[] = [
     ],
   },
   { dir: '/照片', rules: [{ extensions: '', labels: ['重要度=高'], files: 16192 }] },
+  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: ['类型=镜像'], files: 37 }] },
 ]
 
 export const draftRecording: BindingDraft = {
