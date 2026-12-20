@@ -150,7 +150,7 @@ export function PolicyView(p: PolicyViewProps) {
                       <td>
                         <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
                           {r.fileCount.toLocaleString()}
-                          <Chip kind={r.status.kind}>{r.status.text}</Chip>
+                          <PlacementState s={r.placement} files={r.fileCount} />
                         </div>
                       </td>
                       <td><button type="button" className="btn small" onClick={() => p.onEdit(r.id)}>编辑</button></td>
@@ -165,7 +165,7 @@ export function PolicyView(p: PolicyViewProps) {
                         {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
                       </td>
                     ))}
-                    <td>{p.fsLevel.fileCount.toLocaleString()}</td>
+                    <td>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中</div></td>
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
@@ -232,11 +232,19 @@ export function PolicyView(p: PolicyViewProps) {
               {p.preview.conflict && <Note kind="warn">{p.preview.conflict}</Note>}
               <div className="grid4">
                 <div><div className="muted">受影响的文件</div><div className="big">{p.preview.fileCount.toLocaleString()}</div></div>
-                <div><div className="muted">涉及数据</div><div className="big">{size(p.preview.bytes)}</div></div>
-                <div><div className="muted">从哪里到哪里</div><div style={{ marginTop: 6 }}>{p.preview.from}<br />→ {p.preview.to}</div></div>
-                <div><div className="muted">目标空间</div><div style={{ marginTop: 6 }}><Chip kind={p.preview.space.ok ? 'ok' : 'bad'}>{p.preview.space.text}</Chip></div></div>
+                <div>
+                  <div className="muted">要复制</div>
+                  <div className="big">{p.preview.copyBytes ? size(p.preview.copyBytes) : '不用复制'}</div>
+                  {p.preview.moves.length > 0 && <div className="muted">{p.preview.moves.join('；')}</div>}
+                </div>
+                <div>
+                  <div className="muted">要回收</div>
+                  <div className="big">{p.preview.reclaimBytes ? size(p.preview.reclaimBytes) : '没有'}</div>
+                  {p.preview.reclaimFrom.length > 0 && <div className="muted">{`多出的副本，在 ${p.preview.reclaimFrom.join('、')} 上`}</div>}
+                </div>
+                <div><div className="muted">目标空间</div><div style={{ marginTop: 6 }}>{p.preview.space ? <Chip kind={p.preview.space.ok ? 'ok' : 'bad'}>{p.preview.space.text}</Chip> : <span className="muted">不用复制</span>}</div></div>
               </div>
-              <Note kind="info">保存后不会立刻全部生效：新写入马上按新的绑定放，已有的文件等下一次全量调和时搬。搬完之前旧副本不会删。</Note>
+              <Note kind="info">新写入马上按新的绑定放；已有的文件保存后会尽快做一次全量调和来搬。新副本建好之前，旧副本不会删。</Note>
             </div>
           </Card>
         )}
@@ -287,7 +295,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
       {clauses.map((r, i) => (
         <div key={i}>
           <div>{clauseText(r)}</div>
-          {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">没有存储位置符合，这个条目永远达不成</Chip>}
+          {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip>}
         </div>
       ))}
     </div>
@@ -308,7 +316,7 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: {
             <div style={{ flex: '1 1 160px' }}><Field label="这个标签相同的至多一份" mono value={r.spreadBy} onChange={(v) => edit(i, { spreadBy: v })} placeholder="例如 disk；留空不限" /></div>
             <button type="button" className="btn" disabled={d.clauses.length === 1} title={d.clauses.length === 1 ? '至少要有一个条目' : undefined} onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
           </div>
-          {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">没有存储位置符合，这个条目永远达不成</Chip>}
+          {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip>}
         </div>
       ))}
       <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
@@ -322,4 +330,13 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: {
       {onDelete && d.usedBy > 0 && <span className="muted">还有 {d.usedBy} 处在用（预期位置、读缓存或写缓存），改掉这些引用后才能删除。</span>}
     </div>
   )
+}
+
+/** 绑定的预期位置是否达成。没有设置预期位置的绑定不谈达成。 */
+function PlacementState({ s, files }: { s: BindingRow['placement']; files: number }) {
+  if (s == null) return <span className="muted" title="这条绑定没有设置预期位置">—</span>
+  if (files === 0) return <Chip kind="mute">还没有文件</Chip>
+  if (s.state === 'met') return <Chip kind="ok">已达成</Chip>
+  if (s.state === 'met-unavailable') return <Chip kind="warn">{`已达成 · ${s.files.toLocaleString()} 个部分暂不可用`}</Chip>
+  return <Chip kind="warn">{`${s.files.toLocaleString()} 个未达成`}</Chip>
 }

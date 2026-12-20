@@ -60,7 +60,11 @@ export interface BindingRow {
   parts: PolicyParts
   /** 带着符合条件的标签的文件数。 */
   fileCount: number
-  status: { kind: 'ok' | 'warn'; text: string }
+  /**
+   * 预期位置是否达成；这条绑定没有设置预期位置时为 null。
+   * 副本在离线或需要处理的存储位置上仍算达成，但单独标为“部分暂不可用”。
+   */
+  placement: null | { state: 'met' } | { state: 'met-unavailable'; files: number } | { state: 'unmet'; files: number }
 }
 
 /** 文件系统级设置：五部分都有值。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
@@ -124,10 +128,14 @@ export interface DraftNote {
 export interface PolicyPreview {
   /** 受影响的文件数。 */
   fileCount: number
-  bytes: number
-  from: string
-  to: string
-  space: { ok: boolean; text: string }
+  /** 要复制的数据和去向（例如“外置盘 Seagate-4T → 网盘”）；不用复制时 0 和空。 */
+  copyBytes: number
+  moves: string[]
+  /** 多出、要回收的副本和它们所在的存储位置；没有时 0 和空。 */
+  reclaimBytes: number
+  reclaimFrom: string[]
+  /** 复制的目标空间够不够；不用复制时为 null。 */
+  space: { ok: boolean; text: string } | null
   /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */
   conflict?: string
 }

@@ -13,11 +13,11 @@ export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r
 }))
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, status: { kind: 'ok', text: '达成' } },
-  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, status: { kind: 'ok', text: '达成' } },
-  { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { placement: '只存一份' }, fileCount: 912, status: { kind: 'warn', text: '37 个未达成' } },
-  { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, status: { kind: 'ok', text: '达成' } },
-  { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, status: { kind: 'ok', text: '还没有文件' } },
+  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'met' } },
+  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'met-unavailable', files: 20312 } },
+  { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { placement: '只存一份' }, fileCount: 912, placement: { state: 'unmet', files: 37 } },
+  { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, placement: null },
+  { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, placement: null },
 ]
 
 export const fsLevel: FsLevelSettings = {
@@ -111,12 +111,14 @@ export const zeroNoCacheNotes: DraftNote[] = [
   { kind: 'bad', text: '没有写缓存时，同时写的持久副本不能是 0 份：写入时什么都不会写。填 1 份以上，或者选一个写缓存。' },
 ]
 
+/** 原始录像从“保留”（两份）改成“只存一份”：不用复制，回收多出的一份。 */
 export const preview: PolicyPreview = {
   fileCount: 912,
-  bytes: 94 * GiB,
-  from: '外置盘 WD-8T',
-  to: '（不用复制，多出的一份会被回收）',
-  space: { ok: true, text: '足够' },
+  copyBytes: 0,
+  moves: [],
+  reclaimBytes: 94 * GiB,
+  reclaimFrom: ['外置盘 WD-8T'],
+  space: null,
 }
 
 export const previewConflict: PolicyPreview = {
@@ -129,8 +131,9 @@ export const draftRecordingOffsite: BindingDraft = { ...draftRecording, placemen
 
 export const previewNoSpace: PolicyPreview = {
   fileCount: 912,
-  bytes: 2.4 * 1024 * GiB,
-  from: '外置盘 Seagate-4T',
-  to: '网盘',
+  copyBytes: 2.4 * 1024 * GiB,
+  moves: ['外置盘 Seagate-4T → 网盘'],
+  reclaimBytes: 0,
+  reclaimFrom: [],
   space: { ok: false, text: '不足 · 网盘最后一次所见剩 804 GiB，还差约 1.6 TiB' },
 }
