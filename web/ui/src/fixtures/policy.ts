@@ -36,6 +36,9 @@ export const fsLevel: FsLevelSettings = {
   fromBuiltin: ['minCopies', 'write', 'form'],
   builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部', form: 'object 最大 8 MiB' },
   fileCount: 61204,
+  // 默认不用备用存储位置。
+  fallback: { selector: '', matched: [] },
+  onFallback: null,
 }
 
 export const newFileRules: NewFileRules[] = [
@@ -78,6 +81,7 @@ export const draftRecording: BindingDraft = {
   writeTtl: { value: 3, unit: 'day' },
   setForm: false,
   objectMax: { value: 8, unit: 'MiB' },
+  fallback: '',
   compress: false,
   encrypt: false,
 }
@@ -91,6 +95,7 @@ export const draftFs: BindingDraft = {
   setRead: true,
   readCache: 'SSD 一份',
   readTtl: { value: 7, unit: 'day' },
+  fallback: 'media=ssd',
 }
 
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存；凑不够的部分靠写缓存和备用存储位置，都没有时写入会失败。 */

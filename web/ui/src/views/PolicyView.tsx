@@ -34,6 +34,8 @@ export interface PolicyViewProps {
   /** 删除正在编辑的绑定；新建的绑定和文件系统级设置不给。 */
   onDelete?: () => void
   onNewReplicaRequirement: () => void
+  /** 编辑文件系统级设置时，备用存储位置的选择器现在匹配到的存储位置。 */
+  fallbackMatched?: string[]
   onEditReplicaRequirement: (name: string) => void
   /** 正在编辑的副本要求；没有就不显示编辑区。 */
   replicaRequirementDraft?: ReplicaRequirement
@@ -173,6 +175,13 @@ export function PolicyView(p: PolicyViewProps) {
                 </tbody>
               </table>
             </div>
+            <div className="muted">
+              {p.fsLevel.fallback.selector
+                ? `备用存储位置：${p.fsLevel.fallback.selector}（现在匹配：${p.fsLevel.fallback.matched.join('、') || '没有'}）`
+                : '备用存储位置：不用。预期位置和写缓存凑不够保底份数时，写入会失败。'}
+              {p.fsLevel.onFallback && `现在有 ${p.fsLevel.onFallback.objectCount.toLocaleString()} 个 object（${size(p.fsLevel.onFallback.bytes)}）临时放在那里。`}
+              {' 在文件系统级设置里修改。'}
+            </div>
           </div>
         </Card>
 
@@ -217,6 +226,12 @@ export function PolicyView(p: PolicyViewProps) {
                   <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                 </PartSwitch>
               </div>
+              {fs && (
+                <div className="stack" style={{ gap: 6 }}>
+                  <Field label="备用存储位置" mono value={d.fallback} onChange={(v) => set('fallback', v)} placeholder="留空表示不用" hint="预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后回收。留空时凑不够就写入失败。填存储位置标签（键=值），或直接点名存储位置；不会自动包括以后新加的存储位置，除非标签正好符合。" />
+                  {d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
+                </div>
+              )}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               {p.preview && (
                 <div className="stack preview" style={{ gap: 14 }}>

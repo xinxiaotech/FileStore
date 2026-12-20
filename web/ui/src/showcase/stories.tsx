@@ -191,6 +191,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
         onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setLast('删除绑定') } : undefined}
+        fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
         onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] }); setLast('新建副本要求') }}
         onEditReplicaRequirement={(name) => { setEditing(replicaRequirements.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
