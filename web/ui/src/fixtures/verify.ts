@@ -1,6 +1,6 @@
 import type { ObjectInfo, ObjectReplica, TileDetail } from '../model/structure'
 import { tileCheckOf, type ReplicaCheck, type VerifyPhase, type VerifyProblem, type VerifyRun } from '../model/verify'
-import type { FileDetail } from '../model/files'
+import type { FullDetail } from './files'
 import type { BlobFixture } from './structure'
 
 /**
@@ -23,7 +23,7 @@ export interface VerifyFixture {
   run: VerifyRun
   tile: (i: number) => TileDetail
   /** 左边的基本信息：allOnline 时把离线的副本也改成在线，和右边的核对结果一致。 */
-  detail: FileDetail
+  detail: FullDetail
 }
 
 interface Item { tile: number; obj: ObjectInfo; objIdx: number; rep: ObjectReplica; repIdx: number }
@@ -104,7 +104,7 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
       })),
     }
   }
-  const detail: FileDetail = sc.allOnline
+  const detail: FullDetail = sc.allOnline
     ? {
         ...blob.detail,
         replicas: blob.detail.replicas.map((r) => ({ ...r, status: 'online', note: r.role === 'cache' ? r.note : '持久' })),

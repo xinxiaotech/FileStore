@@ -8,7 +8,7 @@ import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { Loading, LoadFailed, PageHead } from '../views/parts'
 import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
-import type { FileEntry } from '../model/files'
+import { filterEntries, type FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
 import { firstWritten } from '../model/structure'
 import type { VerifyFixture } from '../fixtures/verify'
@@ -20,9 +20,9 @@ import type { OverviewData } from '../model/overview'
 import type { BindingDraft, DraftNote, NewFileRules, ReplicaRequirement } from '../model/policy'
 import type { SettingsData } from '../model/settings'
 import type { DaemonInfo, PageId } from '../model/shell'
-import type { TasksData } from '../model/tasks'
+import type { MaintainAction, TasksData } from '../model/tasks'
 import { AppShell, type AppShellProps } from '../views/AppShell'
-import { CreateView, type CreateForm } from '../views/CreateView'
+import { CreateView, type CreateForm, type CreateViewProps } from '../views/CreateView'
 import { FilesView } from '../views/FilesView'
 import { LocationsView } from '../views/LocationsView'
 import { MountsView } from '../views/MountsView'
@@ -79,7 +79,7 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
   )
 }
 
-export function FilesStory({ entries, selected, offline = true, path, uploads }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[]; uploads?: UploadItem[] }) {
+export function FilesStory({ entries, selected, offline = true, path, uploads, failed }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[]; uploads?: UploadItem[]; failed?: string }) {
   const [sel, setSel] = useState(selected)
   const [last, setLast] = useState('')
   const [filter, setFilter] = useState({ query: '', problemsOnly: false })
@@ -89,7 +89,8 @@ export function FilesStory({ entries, selected, offline = true, path, uploads }:
         path={path}
         filter={filter}
         onFilter={setFilter}
-        entries={entries}
+        entries={filterEntries(entries, filter)}
+        placeholder={failed && <LoadFailed what={`目录 /${path.join('/')} `} error={failed} onRetry={() => setLast('重试')} />}
         selected={sel}
         detail={sel === detailOk.name ? detailOk : undefined}
         offline={offline ? offlineNotice : undefined}
@@ -274,21 +275,21 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
   )
 }
 
-export function TasksStory({ data }: { data: TasksData }) {
+export function TasksStory({ data, busy }: { data: TasksData; busy?: MaintainAction }) {
   const [last, setLast] = useState('')
   return (
-    <Framed active="tasks" badges={data.check.lostObjects > 0 || data.repairPaused.length > 0 || data.quarantined.length > 0 ? { tasks: 1 } : {}} last={last}>
-      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(ids) => setLast(`删除被隔离的副本 ${ids.length} 份（先弹出确认）：${ids.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
+    <Framed active="tasks" badges={(data.check?.lostObjects ?? 0) > 0 || data.repairPaused.length > 0 || (data.quarantined?.length ?? 0) > 0 ? { tasks: 1 } : {}} last={last}>
+      <TasksView data={data} now={NOW} busy={busy} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(ids) => setLast(`删除被隔离的副本 ${ids.length} 份（先弹出确认）：${ids.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
     </Framed>
   )
 }
 
-export function MountsStory({ data }: { data: MountsData }) {
+export function MountsStory({ data, busy }: { data: MountsData; busy?: boolean }) {
   const [form, setForm] = useState(data.form)
   const [last, setLast] = useState('')
   return (
     <Framed active="mounts" daemon={{ ...daemon, mountCount: data.mounts.filter((m) => m.status === 'mounted').length }} last={last}>
-      <MountsView data={{ ...data, form }} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRemount={(m) => setLast(`重新挂载：${m}`)} onForget={(m) => setLast(`清除记录：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选中：${n}`)} onOpen={(n) => setLast(`打开：${n}`)} onUp={() => setLast('上一级')} onMkdir={() => setLast('新建目录')} onChoose={() => setLast('用选中的作挂载点')} />
+      <MountsView data={{ ...data, form }} busy={busy} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRemount={(m) => setLast(`重新挂载：${m}`)} onForget={(m) => setLast(`清除记录：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选中：${n}`)} onOpen={(n) => setLast(`打开：${n}`)} onUp={() => setLast('上一级')} onMkdir={() => setLast('新建目录')} onChoose={() => setLast('用选中的作挂载点')} />
     </Framed>
   )
 }
@@ -304,9 +305,9 @@ export function SettingsStory({ data }: { data: SettingsData }) {
   )
 }
 
-export function CreateStory() {
-  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner: 'user', tileSize: '64 MiB' })
-  return <CreateView form={form} onForm={setForm} onCreate={() => {}} />
+export function CreateStory({ busy, error, pathEditable, owner = '' }: Pick<CreateViewProps, 'busy' | 'error' | 'pathEditable'> & { owner?: string }) {
+  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner, tileSize: '64 MiB' })
+  return <CreateView form={form} onForm={setForm} onCreate={() => {}} busy={busy} error={error} pathEditable={pathEditable} />
 }
 
 /** 对已有文件应用的确认页：勾选在这里记着，改了选择后放置影响稍后重算。 */

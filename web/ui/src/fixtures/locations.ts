@@ -181,7 +181,7 @@ export const readOnly: LocationInfo[] = [
     since: ago(25 * 60_000),
     free: 6.4 * TiB,
     lastError: '读速度明显变慢（平均 2 MiB/s）',
-    history: [{ at: ago(25 * 60_000), text: '在线 → 降级（读得明显变慢）' }, ...wd8t.history.slice(1)],
+    history: [{ at: ago(25 * 60_000), text: '在线 → 降级（读得明显变慢）' }, ...(wd8t.history ?? []).slice(1)],
     tasks: [],
   },
 ]

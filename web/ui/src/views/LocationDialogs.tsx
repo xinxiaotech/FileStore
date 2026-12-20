@@ -8,15 +8,26 @@ import { clauseRefText } from './clause'
 import { TagsField } from './TagsField'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Pending, ReserveField, Select } from './parts'
 
-/** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
+/** 唯一副本在某个存储位置上的数据，按目录或文件一行一行列出。 */
+export type AffectedData = { what: string; fileCount: number; bytes: number }[]
+
+/** 保存没有成功的原因，留在对话框里：填的东西还在，改了可以再试。 */
+function Failed({ error }: { error?: string }) {
+  return error ? <Note kind="bad"><b>没有成功：</b>{error}</Note> : null
+}
+
+/**
+ * 下线前的检查：列出唯一副本在这里的数据，由用户确认。
+ * affected：这些数据按目录或文件列出；后端还没有时不给，这时只按 l.uniqueBytes 说有多少，列表处标“未实现”。
+ */
 export function TakeOfflineDialog(p: {
   l: LocationInfo
-  affected: { what: string; fileCount: number; bytes: number }[]
+  affected?: AffectedData
   onCancel: () => void
   onConfirm: () => void
 }) {
   const [ok, setOk] = useState(false)
-  const risky = p.affected.length > 0
+  const risky = p.affected ? p.affected.length > 0 : p.l.uniqueBytes > 0
   return (
     <Dialog
       title={`下线“${p.l.name}”前的检查`}
@@ -30,15 +41,24 @@ export function TakeOfflineDialog(p: {
     >
       {risky ? (
         <>
-          <Note kind="bad">下线后这些数据<b>没有别处的副本</b>，在上线前读不到。</Note>
-          <table style={{ minWidth: 0 }}>
-            <thead><tr><th>数据</th><th>文件</th><th>字节</th></tr></thead>
-            <tbody>
-              {p.affected.map((a) => (
-                <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>
-              ))}
-            </tbody>
-          </table>
+          {p.affected ? (
+            <>
+              <Note kind="bad">下线后这些数据<b>没有别处的副本</b>，在上线前读不到。</Note>
+              <table style={{ minWidth: 0 }}>
+                <thead><tr><th>数据</th><th>文件</th><th>字节</th></tr></thead>
+                <tbody>
+                  {p.affected.map((a) => (
+                    <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          ) : (
+            <>
+              <Note kind="bad">这里有 <b>{size(p.l.uniqueBytes)}</b> 的数据<b>没有别处的副本</b>，下线后在上线前读不到。</Note>
+              <div><Pending state="未实现">按目录或文件列出这些数据</Pending></div>
+            </>
+          )}
         </>
       ) : (
         <Note kind="info">所有数据在别处都有副本，下线不会让任何文件读不到。</Note>
@@ -54,11 +74,14 @@ export function TakeOfflineDialog(p: {
   )
 }
 
-/** 强制移除：它还有唯一副本，要输入名称并确认。 */
-/** 强制移除：affected 是唯一副本在这里的数据（和下线前的检查一样按目录或文件列出），移除后读不到。 */
-export function ForceRemoveDialog(p: { l: LocationInfo; affected: { what: string; fileCount: number; bytes: number }[]; onCancel: () => void; onConfirm: () => void }) {
+/**
+ * 强制移除：没有排空就移除。要输入名称；它还有唯一副本时再确认一次。
+ * affected 是唯一副本在这里的数据（和下线前的检查一样按目录或文件列出），移除后读不到；后端还没有时不给，列表处标“未实现”。
+ */
+export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
   const [ok, setOk] = useState(false)
+  const unique = p.l.uniqueBytes > 0
   return (
     <Dialog
       title={`强制移除“${p.l.name}”`}
@@ -66,31 +89,40 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected: { what: string
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn danger-fill" disabled={typed !== p.l.name || !ok} onClick={p.onConfirm}>
+          <button type="button" className="btn danger-fill" disabled={typed !== p.l.name || (unique && !ok)} onClick={p.onConfirm}>
             强制移除
           </button>
         </>
       }
     >
-      <Note kind="bad">
-        它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
-        <b>{p.l.uniqueFileCount.toLocaleString()} 个文件</b>在 FileStore 里将永久读不到。
-      </Note>
-      {p.affected.length > 0 && (
+      {unique ? (
+        <Note kind="bad">
+          它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
+          <b>{p.l.uniqueFileCount == null ? '这些数据涉及的文件' : `${p.l.uniqueFileCount.toLocaleString()} 个文件`}</b>在 FileStore 里将永久读不到。
+        </Note>
+      ) : (
+        <Note kind="warn">
+          它没有排空。这里没有唯一副本，强制移除不会让文件读不到；系统不再管理它，存储位置里的文件不会被删除。
+        </Note>
+      )}
+      {unique && p.affected == null && <div><Pending state="未实现">按目录或文件列出读不到的数据</Pending></div>}
+      {p.affected != null && p.affected.length > 0 && (
         <table style={{ minWidth: 0 }}>
           <thead><tr><th>读不到的数据</th><th>文件</th><th>字节</th></tr></thead>
           <tbody>{p.affected.map((a) => <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>)}</tbody>
         </table>
       )}
-      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`其余 ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐。`}</span>}
+      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐。`}</span>}
       <label className="field">
         <span>输入名称确认</span>
         <input type="text" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={p.l.name} />
       </label>
-      <label className="check">
-        <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
-        <span>我明白这些数据将无法从 FileStore 找回</span>
-      </label>
+      {unique && (
+        <label className="check">
+          <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
+          <span>我明白这些数据将无法从 FileStore 找回</span>
+        </label>
+      )}
     </Dialog>
   )
 }
@@ -113,28 +145,32 @@ function LocationTagTips() {
 /** 存储位置标签：LocationInfo 里是键到值的表，编辑时按行。 */
 const tagRows = (tags: Record<string, string>): Tag[] => Object.entries(tags).map(([key, value]) => ({ key, value }))
 
-/** 改存储位置的名字。 */
-export function RenameLocationDialog(p: { l: LocationInfo; onCancel: () => void; onSave: (name: string) => void }) {
+/** 改存储位置的名字。busy：正在保存；error：上一次保存没成功的原因。 */
+export function RenameLocationDialog(p: { l: LocationInfo; busy?: boolean; error?: string; onCancel: () => void; onSave: (name: string) => void }) {
   const [name, setName] = useState(p.l.name)
   return (
     <Dialog
       title={`改名“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!name.trim() || name === p.l.name} onClick={() => p.onSave(name.trim())}>保存</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!name.trim() || name.trim() === p.l.name || p.busy} onClick={() => p.onSave(name.trim())}>保存</button></>}
     >
       <Field label="名称" value={name} onChange={setName} />
+      <Failed error={p.error} />
     </Dialog>
   )
 }
 
-/** 编辑存储位置标签。affected：按改动后的标签，哪些副本要求的条目匹配会变；由调用方按当前输入算出，没有变化就是空。 */
 /**
- * 编辑存储位置标签。affected：按改后的标签，匹配会变的条目；plan：由此要搬的数据，
+ * 编辑存储位置标签。affected：按改后的标签，匹配会变的条目，由调用方按当前输入算出，没有变化就是空；
+ * 后端还没有这个预览时不给，这时在那里标“未实现”。plan：由此要搬的数据，
  * 'computing' 表示还在算，null 表示匹配变了但不用搬数据。会引起迁移的改动先给出计划再保存。
+ * busy：正在保存；error：上一次保存没成功的原因。
  */
 export function EditLocationTagsDialog(p: {
   l: LocationInfo
   affected?: string[]
   plan?: { objectCount: number; bytes: number; moves: string[] } | null | 'computing'
+  busy?: boolean
+  error?: string
   onTags?: (tags: Tag[]) => void
   onCancel: () => void
   onSave: (tags: Tag[]) => void
@@ -145,9 +181,16 @@ export function EditLocationTagsDialog(p: {
   return (
     <Dialog
       title={`编辑“${p.l.name}”的标签`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={changed && p.plan === 'computing'} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={(changed && p.plan === 'computing') || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
     >
       <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
+      <Failed error={p.error} />
+      {p.affected == null && (
+        <div className="muted">
+          保存后立即生效。放置策略按标签挑存储位置：匹配变了的话，已有的数据会按新的匹配搬动。{' '}
+          <Pending state="未实现">保存前预览哪些条目的匹配会变、要搬多少数据</Pending>
+        </div>
+      )}
       {changed && (
         <Note kind="warn">
           <b>这些条目匹配到的存储位置会变：</b>
@@ -166,50 +209,64 @@ export function EditLocationTagsDialog(p: {
   )
 }
 
-/** 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。 */
-function AddSteps({ current }: { current: number }) {
+/**
+ * 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。
+ * enablesNow：没有最后一步（见 AddLocationDialog），那一步的地方标“未实现”。
+ */
+function AddSteps({ current, enablesNow }: { current: number; enablesNow?: boolean }) {
   return (
     <ol className="row steps" style={{ gap: 6 }}>
       {['选驱动', '配置', '名称与标签', '启用'].map((s, i) => (
         <li key={s} aria-current={i === current ? 'step' : undefined}>
-          <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>
+          {enablesNow && i === 3 ? <Pending state="未实现">④ 启用前预览</Pending> : <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>}
         </li>
       ))}
     </ol>
   )
 }
 
+/** 添加存储位置对话框右上角的标记：添加后处于什么期望状态。 */
+const addTag = (enablesNow?: boolean) => (enablesNow ? <Chip kind="info">添加后立即启用</Chip> : <Chip kind="mute">待启用</Chip>)
+
 /**
  * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
- * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。
+ * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。
+ * enablesNow：后端还没有“待启用”和启用前预览时为真，添加完立即启用；对话框里照实说，最后一步标“未实现”。
+ * busy：正在检查填的配置；error：这一步没通过的原因。
  */
 export function AddLocationDialog(p: {
   drivers: { value: string; label: string }[]
+  initialDriver?: string
   initialDir?: string
-  systemDisk: boolean
+  systemDisk?: boolean
+  enablesNow?: boolean
+  busy?: boolean
+  error?: string
   onDir?: (dir: string) => void
   onCancel: () => void
   onNext: (v: { driver: string; dir: string }) => void
-  /** 打开由服务器列出目录的选择器。 */
-  onBrowse: () => void
+  /** 打开由服务器列出目录的选择器；带上现在选的驱动和填的目录，选完回来时接着用。 */
+  onBrowse: (v: { driver: string; dir: string }) => void
 }) {
-  const [driver, setDriver] = useState(p.drivers[0]?.value ?? '')
+  const [driver, setDriver] = useState(p.initialDriver ?? p.drivers[0]?.value ?? '')
   const [dir, setDir] = useState(p.initialDir ?? '')
   return (
     <Dialog
       title="添加存储位置"
-      tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
+      tag={addTag(p.enablesNow)}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
-      <AddSteps current={0} />
+      <AddSteps current={0} enablesNow={p.enablesNow} />
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <div>
         <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
           <div style={{ flex: 1 }}><Field label="目录" mono value={dir} onChange={(v) => { setDir(v); p.onDir?.(v) }} /></div>
-          <button type="button" className="btn" onClick={p.onBrowse}>浏览…</button>
+          <button type="button" className="btn" onClick={() => p.onBrowse({ driver, dir })}>浏览…</button>
         </div>
         <small className="hint">这是运行服务的那台机器上的路径；点“浏览”由服务器列出子目录。</small>
       </div>
+      <Failed error={p.error} />
+      {p.systemDisk == null && <div><Pending state="未实现">目录在系统盘上时，提醒设置保留空间</Pending></div>}
       {p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
       <DesignNote>配置表单由驱动自己声明的配置项生成。</DesignNote>
       <Note kind="info">目录里会写入一个身份标记。若目录已有标记，说明它属于另一个文件系统，添加会被拒绝。</Note>
@@ -217,19 +274,34 @@ export function AddLocationDialog(p: {
   )
 }
 
-/** 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。 */
-export function NameTagsDialog(p: { suggestedName: string; suggestedTags: Tag[]; onCancel: () => void; onBack: () => void; onNext: (v: { name: string; tags: Tag[] }) => void }) {
+/**
+ * 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。
+ * enablesNow：没有后面的启用前预览（见 AddLocationDialog），这一步就是最后一步，按钮写“添加并启用”。
+ * busy：正在添加；error：没添加成的原因。回上一步时带上已经填的，回来接着填。
+ */
+export function NameTagsDialog(p: {
+  suggestedName: string
+  suggestedTags: Tag[]
+  enablesNow?: boolean
+  busy?: boolean
+  error?: string
+  onCancel: () => void
+  onBack: (v: { name: string; tags: Tag[] }) => void
+  onNext: (v: { name: string; tags: Tag[] }) => void
+}) {
   const [name, setName] = useState(p.suggestedName)
   const [tags, setTags] = useState(p.suggestedTags)
   return (
     <Dialog
       title="添加存储位置"
-      tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={() => p.onNext({ name, tags })}>下一步</button></>}
+      tag={addTag(p.enablesNow)}
+      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.enablesNow ? (p.busy ? '正在添加…' : '添加并启用') : '下一步'}</button></>}
     >
-      <AddSteps current={2} />
+      <AddSteps current={2} enablesNow={p.enablesNow} />
       <Field label="名称" value={name} onChange={setName} />
       <TagsField label="存储位置标签" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
+      <Failed error={p.error} />
+      {p.enablesNow && <Note kind="warn">添加后这个存储位置<b>立即启用</b>，开始接收新数据；有副本要求匹配到它时，也会马上开始向它复制已有的数据。先添加为“待启用”、启用前预览要复制多少数据，还没有实现。</Note>}
       <LocationTagTips />
     </Dialog>
   )
@@ -264,10 +336,13 @@ export function EnablePreviewDialog(p: {
   )
 }
 
-/** 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。 */
+/**
+ * 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。
+ * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
+ */
 export function DrainDialog(p: {
   l: LocationInfo
-  targets: { name: string; objectCount: number | null; text: string }[]
+  targets?: { name: string; objectCount: number | null; text: string }[]
   problem: string | null
   onCancel: () => void
   onConfirm: () => void
@@ -275,28 +350,48 @@ export function DrainDialog(p: {
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
-      tag={<Chip kind="info">预览</Chip>}
+      tag={p.targets ? <Chip kind="info">预览</Chip> : undefined}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onConfirm}>{p.problem ? '先搬能搬的' : '开始排空'}</button></>}
     >
-      <table style={{ minWidth: 0 }}>
-        <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
-        <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
-      </table>
+      {p.targets ? (
+        <table style={{ minWidth: 0 }}>
+          <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
+          <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
+        </table>
+      ) : (
+        <>
+          <div>
+            {p.l.objectCount > 0
+              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置；搬完之前照常可读。</>
+              : '这里现在没有副本，不用搬数据。排空后不再往这里放新数据，可以移除。'}
+          </div>
+          {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
+        </>
+      )}
       {p.problem && <Note kind="warn"><b>有一部分现在搬不了：</b>{p.problem}<br />可以先开始，能搬的先搬。这部分搬走之前排空不会完成，“{p.l.name}”会一直停在排空中，也不能移除。</Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
     </Dialog>
   )
 }
 
-/** 移除（已排空）：输入名称确认。 */
-export function RemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
+/**
+ * 移除（已排空，或者已下线并且这里没有副本）：输入名称确认。
+ * pendingDeleteCount：这里还等着回收的文件数（已经搬走或删掉、过了宽限期才真正删除的旧文件）；还有的时候不能移除，说明原因。
+ */
+export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
+  const waiting = (p.pendingDeleteCount ?? 0) > 0
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting} onClick={p.onConfirm}>移除</button></>}
     >
-      <span className="muted">{`“${p.l.name}”已排空。移除只是不再管理它，存储位置里的文件不会被删除。`}</span>
+      <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}</span>
+      {waiting && (
+        <Note kind="warn">
+          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 个已经不用的旧文件等着回收（过了宽限期才真正删除，一般几分钟）。回收完这里会自动更新，到时再移除。
+        </Note>
+      )}
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
     </Dialog>
   )

@@ -7,8 +7,11 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
-- `web/ui/src`：网页前端源码（React + TypeScript）。`App.tsx` 只切换页面，`pages/` 一个页面一个文件，`components/` 放对话框、目录选择器等共用部件，`common.ts` 是共用类型和加载用的钩子，`api.ts` 是接口调用。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
-- `web/ui/src/views`、`model`、`fixtures`、`showcase`：网页界面的预期样子，也是重做后的新界面，各页面（概览、文件、存储位置及其对话框、放置策略、任务与维护、挂载、设置、首次创建）的视图都已做好。视图只收数据和回调，不取数据、不读时钟；`model` 是界面用的数据形状，`fixtures` 是示意数据，`showcase` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。新界面还没有接到后端，`App.tsx` 和 `pages/` 仍是旧界面，等新界面覆盖后整体替换。
+- `web/ui/src`：网页前端源码（React + TypeScript）。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
+  - `views/`：各页面和对话框的视图，只收数据和回调，不取数据、不读时钟。`model/` 是界面用的数据形状（小驼峰），`fixtures/` 是示意数据，`showcase/` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。视图加展示页就是网页界面的预期样子。
+  - `pages/`：一个页面一个容器，取数据、调接口、管对话框，把结果交给视图。`App.tsx` 判断要不要先创建文件系统、装外框、切换页面；`route.ts` 是地址里 `#` 后面的页面和路径；`app.ts` 是各页面共用的数据（状态、存储位置、时间、提示条）。
+  - `api.ts` 是接口调用的底层（请求头、小写加下划线转小驼峰、连接状态），`api/` 按页面分文件，把接口的数据整理成 `model/` 的形状。`hooks.ts` 是加载和定时刷新用的钩子，`components/` 放容器共用的部件（遮罩层、服务端目录选择、“没有实现”的说明）。
+  - 后端还没有的数据：`model/` 里对应的字段写成可选并注明“后端还没有时不给”，视图在那里用 `<Pending state="未实现" />` 标出来，不隐藏、不填示意数据；后端没有的操作调用 `notImplemented(功能, {原因, 可以改用什么})`。`fixtures/` 和展示页保留完整的示意数据。接上后端后去掉标记，并同步 `docs/design/status.md`。
 
 ## 文档
 

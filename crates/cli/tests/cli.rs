@@ -96,6 +96,13 @@ fn clear_errors_for_common_mistakes() {
     ok(&db, &["fs", "create"], None);
     // 重复创建。
     assert!(!run(&db, &["fs", "create"], None).status.success());
+    // 没起名字的可以之后再起、再改，首尾的空白不算。
+    assert!(ok(&db, &["fs", "name"], None).contains("没有起名字"));
+    assert_eq!(ok(&db, &["fs", "name", " 家庭库 "], None).trim(), "家庭库");
+    assert!(ok(&db, &["fs", "info"], None).contains("名称：家庭库"));
+    let named = dir.path().join("named.db");
+    ok(&named, &["fs", "create", "--name", "备份库"], None);
+    assert_eq!(ok(&named, &["fs", "name"], None).trim(), "备份库");
     // 目录已有身份标记时拒绝添加。
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();

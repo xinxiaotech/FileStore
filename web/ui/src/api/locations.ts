@@ -1,0 +1,121 @@
+import { get, post } from '../api'
+import type { DesiredState, LocationInfo } from '../model/location'
+import type { Tag } from '../model/tag'
+
+/** `/api/locations` 的一项。 */
+export interface ApiLocation {
+  id: string
+  name: string
+  driver: string
+  desired: Exclude<DesiredState, 'pending'>
+  tags: Record<string, string>
+  online: boolean
+  /** 启动时接入成功了没有；没有接入的当作离线，原因在 error 里。 */
+  attached: boolean
+  replicaCount: number
+  replicaBytes: number
+  onlyCopyCount: number
+  onlyCopyBytes: number
+  pendingDeleteCount: number
+  total: number | null
+  free: number | null
+  error: string | null
+}
+
+/**
+ * 接口的存储位置 → 界面的数据形状。后端还没有的（保留空间、匹配的副本要求、状态历史、任务、唯一副本涉及的文件数）不给，
+ * 视图在那里标“未实现”；观察状态现在只分得出在线和离线。
+ */
+export function toLocationInfo(l: ApiLocation): LocationInfo {
+  const draining = l.desired === 'drained' && l.replicaCount > 0
+  return {
+    id: l.id,
+    name: l.name,
+    driver: l.driver,
+    tags: l.tags,
+    desired: l.desired,
+    observed: l.attached && l.online ? 'online' : 'offline',
+    progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走`, percent: null } : undefined,
+    total: l.total,
+    free: l.free,
+    reserve: null,
+    reserveSetting: null,
+    objectCount: l.replicaCount,
+    bytes: l.replicaBytes,
+    uniqueBytes: l.onlyCopyBytes,
+    lastError: l.error,
+  }
+}
+
+/** 接口原样的存储位置列表：要看界面的数据形状里没有的字段（例如启动时接入了没有）时用。 */
+export const getApiLocations = () => get<ApiLocation[]>('/api/locations')
+
+export const getLocations = async () => (await getApiLocations()).map(toLocationInfo)
+
+/** 一种驱动：name 是添加存储位置时用的名字，description 是一句说明。 */
+export interface ApiDriver {
+  name: string
+  description: string
+}
+
+export const getDrivers = () => get<ApiDriver[]>('/api/drivers')
+
+/** 配置里只有一个目录路径（配置项 path）的驱动。驱动还不能声明自己的配置项，界面只会填这一种。 */
+export const DIR_DRIVER = 'local-dir'
+
+/** 添加存储位置。config 是驱动的配置项；添加成功后立即接入并启用（后端还没有“待启用”）。 */
+export const addLocation = (name: string, driver: string, config: Record<string, string>) =>
+  post('/api/location/add', {
+    name,
+    driver,
+    config: Object.entries(config)
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n'),
+  })
+
+/** 设置期望状态。接口按名称找存储位置。 */
+export const setDesired = (name: string, desired: ApiLocation['desired']) => post('/api/location/desired', { name, desired })
+
+/**
+ * 接口把标签写成“键=值”、用逗号隔开，所以键里不能有 = 和逗号，值里不能有逗号。
+ * 返回第一处写不进去的原因；都能写时返回 null。键和值都空的行不算（保存时丢掉）。
+ */
+export function tagsProblem(tags: Tag[]): string | null {
+  const rows = tags.filter((t) => t.key.trim() || t.value.trim())
+  for (const [i, t] of rows.entries()) {
+    const key = t.key.trim()
+    if (!key) return `值“${t.value.trim()}”前面的键不能为空`
+    if (/[=,\n]/.test(key)) return `键“${key}”里不能有等号和逗号`
+    if (/[,\n]/.test(t.value)) return `标签 ${key} 的值里不能有逗号`
+    if (rows.findIndex((x) => x.key.trim() === key) !== i) return `键“${key}”写了不止一次，一个键只有一个值`
+  }
+  return null
+}
+
+/** 整体替换一个存储位置的标签。先用 tagsProblem 检查过再调。 */
+export const setLocationTags = (name: string, tags: Tag[]) =>
+  post('/api/location/tags', {
+    name,
+    tags: tags
+      .filter((t) => t.key.trim())
+      .map((t) => `${t.key.trim()}=${t.value.trim()}`)
+      .join(','),
+  })
+
+export const renameLocation = (name: string, newName: string) => post('/api/location/rename', { name, new_name: newName })
+
+/** 一个存储位置上还有多少东西（`/api/location/usage`）：排空的进度，也是下线和移除前要看的。 */
+export interface LocationUsage {
+  /** 这里的副本数。 */
+  replicaCount: number
+  /** 其中 object 在别处没有副本的数目和字节数。 */
+  onlyCopyCount: number
+  onlyCopyBytes: number
+  /** 这里等待回收的文件数；还有的时候不能移除。 */
+  pendingDeleteCount: number
+}
+
+export const getUsage = (name: string) => get<LocationUsage>('/api/location/usage', { name })
+
+/** 移除存储位置的记录（不动里面的文件）。force 时丢掉这里的副本记录；lost 是因此读不到的 object 数。 */
+export const removeLocation = (name: string, force: boolean) => post<{ lost: number }>('/api/location/remove', { name, force })

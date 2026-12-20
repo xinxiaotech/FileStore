@@ -48,6 +48,8 @@ pub struct Services {
     pub mounts: Option<Arc<dyn MountControl>>,
     /// 是否在 `/dav/` 下提供 WebDAV。
     pub webdav: bool,
+    /// 网页实际监听的地址，界面里显示；`serve` 绑定端口之后填上，创建时留空。
+    pub listen: std::sync::OnceLock<String>,
 }
 
 pub struct Server {
@@ -76,11 +78,37 @@ impl Drop for Server {
 }
 
 pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
-    spawn(addr, Arc::new(move |req| handle(&svc, req)))
+    let handler = svc.clone();
+    let server = spawn(addr, Arc::new(move |req| handle(&handler, req)))?;
+    let _ = svc.listen.set(server.addr.to_string());
+    Ok(server)
 }
 
-/// 创建文件系统的回调：参数是 tile 大小（字节）和用户在页面上改过的元数据库路径。
-pub type CreateFn = Arc<dyn Fn(u64, Option<String>) -> Result<(), String> + Send + Sync>;
+/// 创建页提交的内容。
+pub struct CreateRequest {
+    /// tile 大小（字节）。
+    pub tile_size: u64,
+    /// 用户在页面上改过的元数据库路径；没改时是 `None`，用默认的。
+    pub path: Option<String>,
+    /// 文件系统名称；没填时是 `None`。
+    pub name: Option<String>,
+    /// 所有者（uid, gid）；没填时是 `None`，用运行服务的用户。
+    pub owner: Option<(u32, u32)>,
+}
+
+/// 创建文件系统的回调。
+pub type CreateFn = Arc<dyn Fn(CreateRequest) -> Result<(), String> + Send + Sync>;
+
+/// 所有者写成 `UID` 或 `UID:GID`（只写 UID 时 GID 同它）。
+fn parse_owner(s: &str) -> Option<(u32, u32)> {
+    match s.split_once(':') {
+        Some((u, g)) => Some((u.trim().parse().ok()?, g.trim().parse().ok()?)),
+        None => {
+            let u = s.trim().parse().ok()?;
+            Some((u, u))
+        }
+    }
+}
 
 /// 监听地址是不是本机：只有本机的页面才允许改元数据库的路径。
 fn listen_is_loopback(addr: &str) -> bool {
@@ -133,7 +161,25 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
             if path.is_some() && !can_choose {
                 return Response::error(403, "服务没有监听在本机地址，不能在页面上改路径");
             }
-            match create(tile, path.map(str::to_string)) {
+            let name = param(&req, "name")
+                .ok()
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            let owner = match param(&req, "owner").ok().map(str::trim) {
+                None | Some("") => None,
+                Some(o) => match parse_owner(o) {
+                    Some(o) => Some(o),
+                    None => {
+                        return Response::error(400, "所有者要写成 UID 或 UID:GID，都是数字");
+                    }
+                },
+            };
+            match create(CreateRequest {
+                tile_size: tile,
+                path: path.map(str::to_string),
+                name: name.map(str::to_string),
+                owner,
+            }) {
                 Ok(()) => ok(),
                 Err(e) => Response::error(500, &e),
             }
@@ -405,6 +451,13 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 200,
                 json::object(&[("lost", lost.to_string())]),
             ))
+        }
+        "/api/location/rename" => {
+            need_post(req)?;
+            locations::rename(&svc.meta, param(req, "name")?, param(req, "new_name")?)
+                .map_err(fs_err)?;
+            svc.live.invalidate();
+            Ok(ok())
         }
         "/api/location/tags" => {
             need_post(req)?;
@@ -799,6 +852,7 @@ fn attr_json(name: &str, a: &Attr) -> String {
 }
 
 fn status(svc: &Services) -> Response {
+    let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let cache_only = svc.layer.cache_only_objects().unwrap_or_default();
     let (total, free) = svc.layer.capacity();
     let locs = svc.live.locations();
@@ -820,8 +874,44 @@ fn status(svc: &Services) -> Response {
             ("capacity_total", total.to_string()),
             ("capacity_free", free.to_string()),
             ("root", ROOT.to_string()),
+            (
+                "name",
+                json::string(&svc.meta.fs_name().ok().flatten().unwrap_or_default()),
+            ),
+            ("owner_uid", json::opt_u64(owner.map(|(u, _)| u as u64))),
+            ("owner_gid", json::opt_u64(owner.map(|(_, g)| g as u64))),
+            (
+                "created_at",
+                json::opt_u64(svc.meta.created_at().ok().flatten()),
+            ),
             ("db_path", json::string(&svc.db_path)),
+            (
+                "db_bytes",
+                json::opt_u64(std::fs::metadata(&svc.db_path).ok().map(|m| m.len())),
+            ),
             ("webdav", svc.webdav.to_string()),
+            ("host", json::string(&mounts_api::host_name())),
+            ("platform", json::string(mounts_api::platform())),
+            (
+                "listen",
+                json::string(svc.listen.get().map_or("", String::as_str)),
+            ),
+            ("auth", auth_configured().to_string()),
+            (
+                "mount_count",
+                svc.mounts
+                    .as_ref()
+                    .map_or(0, |m| m.list().len())
+                    .to_string(),
+            ),
+            (
+                "tile_size",
+                json::opt_u64(svc.meta.tile_size().ok().flatten()),
+            ),
+            (
+                "schema_version",
+                filestore_core::meta::SCHEMA_VERSION.to_string(),
+            ),
         ]),
     )
 }
@@ -844,6 +934,7 @@ fn locations_json(svc: &Services) -> String {
             .map(|(k, v)| format!("{}:{}", json::string(k), json::string(v)))
             .collect();
         out.push(json::object(&[
+            ("id", json::string(&r.id.to_string())),
             ("name", json::string(&r.name)),
             ("driver", json::string(&r.driver)),
             ("desired", json::string(locations::desired_name(r.desired))),
@@ -854,7 +945,9 @@ fn locations_json(svc: &Services) -> String {
             ),
             ("attached", health.is_some().to_string()),
             ("replica_count", occ.replica_count.to_string()),
+            ("replica_bytes", occ.replica_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),
+            ("only_copy_bytes", occ.only_copy_bytes.to_string()),
             ("pending_delete_count", occ.pending_delete_count.to_string()),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),

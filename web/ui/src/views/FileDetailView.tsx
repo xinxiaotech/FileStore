@@ -5,7 +5,7 @@ import type { VerifyRun } from '../model/verify'
 import { BlobStructurePanel, type ColorBy } from './BlobStructure'
 import { VerifyPanel, type VerifyAction } from './VerifyPanel'
 import { ActionBar, LabelsBlock, MetaBlock, PlacementBlock, PolicyBlock, ReplicaBlock } from './FilesView'
-import { Card, PageHead } from './parts'
+import { Card, PageHead, Pending } from './parts'
 
 export interface FileDetailViewProps {
   detail: FileDetail
@@ -15,6 +15,8 @@ export interface FileDetailViewProps {
   now: number
   /** 有核对任务（包括还没开始的）时给出；没有就不显示核对。 */
   verify?: VerifyRun
+  /** 后端还没有核对时给 true：核对那一块照常占位，标“未实现”。 */
+  verifyPending?: boolean
   colorBy?: ColorBy
   onColorBy?: (by: ColorBy) => void
   onVerify?: (a: VerifyAction) => void
@@ -24,7 +26,7 @@ export interface FileDetailViewProps {
 }
 
 /** 单独的文件详情页：左边是放置、副本等基本信息，右边是只读的存储结构。 */
-export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, colorBy, onColorBy, onVerify, onBack, onAction }: FileDetailViewProps) {
+export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, verifyPending, colorBy, onColorBy, onVerify, onBack, onAction }: FileDetailViewProps) {
   const dir = d.path.slice(0, d.path.lastIndexOf('/')) || '/'
   return (
     <div className="fs">
@@ -44,7 +46,9 @@ export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, col
             </div>
           </Card>
           {verify && onVerify && <VerifyPanel run={verify} onAction={onVerify} onSelectTile={onSelectTile} />}
+          {!verify && verifyPending && <Card title="完整性检查"><Pending state="未实现" /></Card>}
         </div>
+        {!d.structure && <Card title="存储结构" right={<span className="muted">只读</span>}><Pending state="未实现" /></Card>}
         {d.structure && (
           <Card title="存储结构" right={<span className="muted">只读</span>}>
             <BlobStructurePanel s={d.structure} tile={tile} onSelectTile={onSelectTile} now={now} checks={verify && verify.phase !== 'idle' ? verify.tiles : undefined} pending={verify?.phase === 'cancelled' ? '本次未核对' : '等待核对'} colorBy={colorBy} onColorBy={onColorBy} />

@@ -63,7 +63,11 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
 
 pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
     match cmd {
-        FsCommand::Create { tile_size, owner } => {
+        FsCommand::Create {
+            tile_size,
+            owner,
+            name,
+        } => {
             if tile_size == 0 {
                 return Err("tile 大小必须大于零".into());
             }
@@ -72,13 +76,30 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                     .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?,
                 tile_size,
                 owner,
+                name.as_deref(),
             )?;
             println!("已创建，tile 大小 {tile_size} 字节");
+        }
+        FsCommand::Name { name } => {
+            let meta = open_meta(db, true)?;
+            if let Some(name) = name {
+                meta.set_fs_name(&name).map_err(|e| e.to_string())?;
+            }
+            match meta.fs_name().map_err(|e| e.to_string())? {
+                Some(n) => println!("{n}"),
+                None => println!("（没有起名字）"),
+            }
         }
         FsCommand::Info => {
             let meta = open_meta(db, true)?;
             let tile = meta.tile_size().map_err(|e| e.to_string())?;
             let locs = locations::list(&meta).map_err(|e| e.to_string())?;
+            println!(
+                "名称：{}",
+                meta.fs_name()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_else(|| "（没有起名字）".into())
+            );
             println!(
                 "tile 大小：{}",
                 tile.map_or("未初始化".to_string(), |t| t.to_string())

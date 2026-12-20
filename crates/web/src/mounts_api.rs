@@ -48,7 +48,7 @@ fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
     }
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     for k in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(v) = std::env::var(k)
             && !v.is_empty()
@@ -70,6 +70,17 @@ fn host_name() -> String {
         .unwrap_or_default()
 }
 
+/// 运行服务的这台机器是什么系统。
+pub(crate) fn platform() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
 /// Windows 上还没被占用的盘符。
 fn free_drives() -> Vec<String> {
     if !cfg!(windows) {
@@ -82,13 +93,7 @@ fn free_drives() -> Vec<String> {
 }
 
 pub fn mounts(svc: &Services, req: &Request) -> R {
-    let platform = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
+    let platform = platform();
     let supported = svc.mounts.as_ref().is_some_and(|m| m.supported());
     let allowed = trusted(req);
     let list = match (&svc.mounts, allowed) {

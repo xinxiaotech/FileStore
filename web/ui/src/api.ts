@@ -1,78 +1,77 @@
-export interface Status {
-  dirty_bytes: number
-  cache_only_object_count: number
-  cache_only_bytes: number
-  location_count: number
-  online_location_count: number
-  capacity_total: number
-  capacity_free: number
-  db_path: string
-  webdav: boolean
-}
-export interface Location {
-  name: string
-  driver: string
-  desired: 'enabled' | 'read-only' | 'offline' | 'drained'
-  tags: Record<string, string>
-  online: boolean
-  attached: boolean
-  replica_count: number
-  only_copy_count: number
-  pending_delete_count: number
-  total: number | null
-  free: number | null
-  error: string | null
-}
-export interface MountsInfo {
-  supported: boolean
-  allowed: boolean
-  platform: 'linux' | 'macos' | 'windows'
-  host: string
-  mounts: { mountpoint: string; subtree: string; read_only: boolean }[]
-  free_drives: string[]
-}
-export interface Browse {
-  path: string
-  parent: string | null
-  dirs: string[]
-  empty: boolean
-}
-export interface Entry {
-  name: string
-  kind: 'file' | 'dir' | 'symlink' | 'special'
-  length: number
-  mtime: number
-}
-export interface Listing {
-  entry: Entry
-  entries: Entry[]
+/**
+ * 接口调用的底层：发请求、把接口的小写加下划线字段转成小驼峰、记下和常驻进程的连接是否正常。
+ * 各页面用的接口函数在 api/ 目录下，按页面分文件；它们把接口给的数据整理成 model/ 里的形状。
+ */
+
+/** 接口返回了错误（服务端有回应）。status 是 HTTP 状态码。 */
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
 }
 
-export async function api<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
-  const r = await fetch(path, {
-    ...init,
-    headers: { 'X-Requested-With': 'filestore', ...(init.headers ?? {}) },
-  })
+type ConnectionListener = (ok: boolean) => void
+const listeners = new Set<ConnectionListener>()
+
+/** 每个请求结束时通知一次：服务端有回应（不论成功失败）算连着，发不出去或收不到回应算断了。 */
+export function onConnection(l: ConnectionListener): () => void {
+  listeners.add(l)
+  return () => {
+    listeners.delete(l)
+  }
+}
+
+export const reportConnection = (ok: boolean) => listeners.forEach((l) => l(ok))
+
+/** 这些字段的值是用户写的键值表（存储位置标签），键不是字段名，不转换。 */
+const OPAQUE = new Set(['tags'])
+
+/** 把接口返回的小写加下划线字段名转成小驼峰，各层都转。 */
+export function camel(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(camel)
+  if (v && typeof v === 'object') {
+    return Object.fromEntries(
+      Object.entries(v).map(([k, x]) => [k.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase()), OPAQUE.has(k) ? x : camel(x)]),
+    )
+  }
+  return v
+}
+
+export type Query = Record<string, string | number | boolean | undefined>
+
+/** 查询串；undefined 和 false 的不带，true 写成 1。 */
+export function query(q: Query = {}): string {
+  const p = new URLSearchParams()
+  for (const [k, v] of Object.entries(q)) {
+    if (v === undefined || v === false) continue
+    p.set(k, v === true ? '1' : String(v))
+  }
+  const s = p.toString()
+  return s ? '?' + s : ''
+}
+
+async function request<T>(path: string, init: RequestInit): Promise<T> {
+  let r: Response
+  try {
+    r = await fetch(path, { ...init, headers: { 'X-Requested-With': 'filestore', ...(init.headers ?? {}) } })
+  } catch {
+    reportConnection(false)
+    throw new Error('连不上常驻进程')
+  }
+  reportConnection(true)
   const isJson = (r.headers.get('content-type') ?? '').includes('json')
   const body = isJson ? await r.json() : null
-  if (!r.ok) throw new Error(body?.error ?? r.statusText)
-  return body as T
+  if (!r.ok) throw new ApiError(r.status, body?.error ?? r.statusText)
+  return camel(body) as T
 }
 
-export const post = <T = unknown>(path: string, q: Record<string, string | number> = {}, body?: BodyInit) =>
-  api<T>(path + '?' + new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)])), {
-    method: 'POST',
-    body,
-  })
+/** 读接口。 */
+export const get = <T = unknown>(path: string, q?: Query) => request<T>(path + query(q), {})
 
-export function size(n: number | null | undefined): string {
-  if (n == null) return '未知'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
-  let i = 0
-  let v = Number(n)
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024
-    i++
-  }
-  return (i ? v.toFixed(1) : String(v)) + ' ' + units[i]
-}
+/** 写接口：参数放在查询串里，body 只用来传文件内容。 */
+export const post = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body })
+
+/** 错误 → 给用户看的一句话。 */
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))

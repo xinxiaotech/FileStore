@@ -85,9 +85,14 @@ pub enum FsCommand {
         /// 根目录和网页、WebDAV、命令行新建的文件都归它；不指定时是运行本命令的用户
         #[arg(long, value_parser = parse_owner)]
         owner: Option<(u32, u32)>,
+        /// 文件系统名称，只用来显示（网页界面的外框和设置页），可以之后用 fs name 改
+        #[arg(long)]
+        name: Option<String>,
     },
     /// 查看文件系统信息
     Info,
+    /// 查看或修改文件系统名称（不带名称时显示当前的；空串清除）
+    Name { name: Option<String> },
     /// 查看或设置放置策略（不带任何选项时显示当前策略）
     Policy {
         #[arg(long)]

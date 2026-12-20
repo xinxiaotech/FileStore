@@ -8,6 +8,7 @@ const GiB = 1024 ** 3
 const space = (ls: LocationInfo[]) => ({
   freeBytes: ls.reduce((a, l) => a + (l.free == null ? 0 : Math.max(0, l.free - (l.reserve ?? 0))), 0),
   totalBytes: ls.reduce((a, l) => a + (l.total ?? 0), 0),
+  freeMinusReserve: true,
 })
 
 /** 刚创建的文件系统里唯一的存储位置：新盘，已启用，还没有数据。 */
@@ -23,8 +24,7 @@ export const overviewBusy: OverviewData = {
   cacheOnlyBytes: 1.8 * GiB,
   cacheOnlyAt: ['内置 SSD'],
   // 写缓存里正在复制的 263 个，加上只有一份、要等 WD-8T 上线才能补第二份的（Seagate 上 936 个、WD-8T 上 615 个）。
-  unmetObjectCount: 1814,
-  unmetNote: '多数要等外置盘 WD-8T 上线',
+  unmet: { objectCount: 1814, note: '多数要等外置盘 WD-8T 上线' },
   attention: [
     {
       level: 'bad',
@@ -48,7 +48,7 @@ export const overviewBusy: OverviewData = {
     { label: '回收', value: '下次 02:00，待删 3,081 项' },
     { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份接入不上' },
   ],
-  metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, lastBackup: NOW - 6 * 24 * 3600_000, integrity: '通过' },
+  metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, integrity: '通过' },
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },
 }
 
@@ -60,8 +60,7 @@ export const overviewCalm: OverviewData = {
   locationsNote: '全部在线',
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
-  unmetObjectCount: 0,
-  unmetNote: '全部达成',
+  unmet: { objectCount: 0, note: '全部达成' },
   attention: [],
   locations: healthy,
   ...space(healthy),
@@ -71,7 +70,7 @@ export const overviewCalm: OverviewData = {
     { label: '回收', value: '下次 02:00，待删 3,081 项' },
     { label: '上次检查', value: '2 天前 · 全部通过' },
   ],
-  metadata: { ...overviewBusy.metadata, lastBackup: NOW - 3600_000 },
+  metadata: { ...overviewBusy.metadata, backup: { last: NOW - 3600_000 } },
 }
 
 /** 刚创建：只有一个存储位置，提示只有一份副本。 */
@@ -96,9 +95,8 @@ export const overviewFresh: OverviewData = {
   ...space([firstDisk]),
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
-  unmetObjectCount: 0,
-  unmetNote: '全部达成',
+  unmet: { objectCount: 0, note: '全部达成' },
   tasks: [],
-  metadata: { ...overviewBusy.metadata, lastBackup: null },
+  metadata: { ...overviewBusy.metadata, backup: { last: null } },
   access: { ...overviewBusy.access, webdav: null, mountCount: 0 },
 }

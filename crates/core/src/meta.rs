@@ -282,6 +282,49 @@ impl Meta {
         })
     }
 
+    fn param(&self, key: &str) -> Result<Option<String>, DataError> {
+        self.with(|c| {
+            Ok(
+                c.query_row("SELECT value FROM param WHERE key=?1", [key], |r| r.get(0))
+                    .optional()?,
+            )
+        })
+    }
+
+    fn set_param(&self, key: &str, value: &str) -> Result<(), DataError> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO param(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 文件系统名称：只用来显示，可以随时改；没起过名字时是 `None`。
+    pub fn fs_name(&self) -> Result<Option<String>, DataError> {
+        Ok(self.param("name")?.filter(|n| !n.is_empty()))
+    }
+
+    /// 设置文件系统名称；首尾的空白去掉，空串表示清除。
+    pub fn set_fs_name(&self, name: &str) -> Result<(), DataError> {
+        self.set_param("name", name.trim())
+    }
+
+    /// 记下文件系统的创建时间（毫秒）；已经记过的不改。
+    pub fn init_created_at(&self, now_ms: u64) -> Result<(), DataError> {
+        if self.param("created_at")?.is_none() {
+            self.set_param("created_at", &now_ms.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// 文件系统的创建时间（毫秒）；较早创建的元数据库没有记，是 `None`。
+    pub fn created_at(&self) -> Result<Option<u64>, DataError> {
+        Ok(self.param("created_at")?.and_then(|v| v.parse().ok()))
+    }
+
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
         self.with(|c| {
             let v: Option<String> = c

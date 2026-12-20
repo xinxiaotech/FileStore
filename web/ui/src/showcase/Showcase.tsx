@@ -5,8 +5,10 @@ import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, readO
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
-import { mountsData, mountsEmpty, mountsMac, mountsWindows } from '../fixtures/mounts'
-import { settingsData, settingsRemote } from '../fixtures/settings'
+import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
+import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
+import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
+import { WebdavHelpDialog } from '../views/SettingsView'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
@@ -14,6 +16,7 @@ import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadConflictDialog } from '../views/FileDialogs'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
+import { ServerDirDialog } from '../views/ServerDirDialog'
 import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
 import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
 import { detailOk } from '../fixtures/files'
@@ -59,7 +62,10 @@ function InfoTipShowcase() {
 }
 
 const stories: Story[] = [
-  { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
+  { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。所有者留空就是运行服务的用户。', el: <CreateStory />, bare: true },
+  { id: 'create-error', group: '首次使用', title: '创建失败', desc: '服务端给的原因显示在按钮上方，表单留着，改了可以再试。', el: <CreateStory owner="user" error="创建失败：所有者要写成 UID 或 UID:GID，都是数字" />, bare: true },
+  { id: 'create-busy', group: '首次使用', title: '创建好了，等服务换成正常的界面', desc: '创建和等待期间表单不能改，按钮不能再点；服务换好后页面自己刷新。', el: <CreateStory owner="1000:1000" busy="starting" />, bare: true },
+  { id: 'create-fixed-path', group: '首次使用', title: '不能改元数据库路径', desc: '服务没有监听在本机地址时，路径只显示、不能改，说明怎么换。', el: <CreateStory pathEditable={false} />, bare: true },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、检查发现损坏（已自动隔离）。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
@@ -68,6 +74,7 @@ const stories: Story[] = [
   { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="春节" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
+  { id: 'files-load-failed', group: '文件', title: '读取目录失败', desc: '例如刷新时这个目录已经被删掉。路径和页头照常显示，可以从路径走到上级目录；读取中也是在同一个地方显示。', el: <FilesStory entries={[]} offline={false} path={['照片', '2022']} failed="/照片/2022：不存在" /> },
   { id: 'files-uploading', group: '文件', title: '上传中', desc: '上传队列在页头下面：每个文件的进度；同名的先停下，等用户选覆盖还是跳过；失败的写明原因（这里是凑不够保底份数），可以重试。切到别的页面照常上传，关掉网页会中断。', el: <FilesStory entries={photos2024} path={['照片', '2024']} uploads={uploadsBusy} /> },
   { id: 'files-upload-done', group: '文件', title: '上传结束，有一个失败', desc: '全部结束后可以清除列表；失败的说明没有改动任何文件。', el: <FilesStory entries={photos2024} offline={false} path={['照片', '2024']} uploads={uploadsDone} /> },
   { id: 'dlg-labels', group: '文件 · 对话框', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
@@ -101,12 +108,15 @@ const stories: Story[] = [
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   { id: 'dlg-add', group: '存储位置 · 对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} initialDir="/mnt/new-disk" systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
+  { id: 'dlg-pick-dir', group: '存储位置 · 对话框', title: '添加存储位置：选目录', desc: '点“浏览…”后由服务端列出运行服务的那台机器上的目录：点目录名进入，选的是当前所在的目录；可以顺手新建一个。', bare: true, el: <ServerDirDialog title="选择存储位置的目录" host="nas" path="/mnt" dirs={['new-disk', 'seagate4t', 'wd8t']} canUp onUp={noop} onOpen={noop} onHome={noop} onMkdir={noop} onChoose={noop} onCancel={noop} /> },
+  { id: 'dlg-pick-dir-failed', group: '存储位置 · 对话框', title: '添加存储位置：目录列不出来', desc: '写明服务端给的原因，可以回到默认目录；也可以取消后自己填路径。', bare: true, el: <ServerDirDialog title="选择存储位置的目录" host="nas" path="/mnt/new-disk" error="/mnt/new-disk：权限不够" canUp={false} onUp={noop} onOpen={noop} onHome={noop} onMkdir={noop} onChoose={noop} onCancel={noop} /> },
   { id: 'dlg-add-tags', group: '存储位置 · 对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags={[]} onCancel={noop} onBack={noop} onNext={noop} /> },
   {
     id: 'dlg-enable', group: '存储位置 · 对话框', title: '启用前预览', desc: '', bare: true,
     el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '保留', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 2_950, bytes: 20.2 * GiB }, { ref: { requirement: '异地', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 175, bytes: 1.2 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 9 分钟" onCancel={noop} onConfirm={noop} />,
   },
   { id: 'dlg-rename', group: '存储位置 · 对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-rename-failed', group: '存储位置 · 对话框', title: '存储位置改名：没有成功', desc: '保存失败时对话框不关，原因写在里面，填的东西还在；添加存储位置和编辑标签也一样。', bare: true, el: <RenameLocationDialog l={wd8t} error={`已有名为“${seagate.name}”的存储位置，换一个名字。`} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-edit-tags', group: '存储位置 · 对话框', title: '编辑存储位置标签', desc: '逐行写键和值。改动会让匹配变化时，列出变化的条目和要搬的数据，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} plan={{ objectCount: 3102, bytes: 94 * GiB, moves: ['外置盘 WD-8T → 外置盘 Seagate-4T'] }} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-reserve', group: '存储位置 · 对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} global={{ size: { value: 20, unit: 'GiB' }, percent: null }} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-action', group: '存储位置 · 对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
@@ -115,7 +125,9 @@ const stories: Story[] = [
   { id: 'dlg-offline-safe', group: '存储位置 · 对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线，或启用一块新的机械硬盘后就能继续。" onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '存储位置 · 对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force', group: '存储位置 · 对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有唯一副本）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：持久副本变少时单独提醒，有一份在离线的盘上所以暂时不回收。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
@@ -134,14 +146,25 @@ const stories: Story[] = [
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份已自动修复（隔离）；另外 2 个 object 没有好副本，已丢失，记录不动。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
   { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查；确认真的丢了再照常修复。多少算大量还没定。', el: <TasksStory data={tasksPaused} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
+  { id: 'task-running-check', group: '任务与维护', title: '手动执行的检查还没做完', desc: '点了“检查”，请求要等常驻进程做完才返回：顶部说明正在做，“重新规划”“执行已到期的回收”“检查”都不能再点，免得重复提交。', el: <TasksStory data={tasksIdle} busy="check" /> },
   { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回也认不出；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog copies={tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
   { id: 'mnt-win', group: '挂载', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
   { id: 'mnt-mac', group: '挂载', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },
+  { id: 'mnt-busy', group: '挂载', title: '正在挂载', desc: '请求发出去了，“挂载”不能再点。', el: <MountsStory data={mountsData} busy /> },
+  { id: 'mnt-pick-notempty', group: '挂载', title: '选中的目录不空', desc: '不空的目录不能作挂载点（挂上去会盖住里面原来的内容），“用选中的目录作挂载点”不可点，并说明原因。', el: <MountsStory data={mountsPickerNotEmpty} /> },
+  { id: 'mnt-pick-error', group: '挂载', title: '有个目录读不了', desc: '打开一个没有权限的目录：列表留在原来的目录，上面写明原因。', el: <MountsStory data={mountsPickerError} /> },
+  { id: 'mnt-unsupported', group: '挂载', title: '这个版本不能挂载', desc: '不带挂载功能的版本：说明原因和怎么办，提示可以改用 WebDAV；不显示挂载列表和表单。', el: <MountsStory data={mountsUnsupported} /> },
+  { id: 'mnt-forbidden', group: '挂载', title: '不允许从这里管理挂载', desc: '没有设置登录，页面又是从别的机器打开的：只有本机能管理挂载和浏览服务器上的目录。', el: <MountsStory data={mountsForbidden} /> },
+  { id: 'dlg-unmount', group: '挂载 · 对话框', title: '卸载前确认', desc: '', bare: true, el: <UnmountDialog mountpoint="/mnt/filestore" host="nas-home" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-mount-mkdir', group: '挂载 · 对话框', title: '选挂载点时新建目录', desc: '建在服务器上正在浏览的目录里；名字为空、含分隔符、和已有的重名时不能新建。', bare: true, el: <NewMountDirDialog host="nas-home" parent="/mnt" siblings={['filestore', 'build', 'archive', 'backup-old']} onCancel={noop} onCreate={noop} /> },
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
+  { id: 'set-unnamed', group: '设置', title: '没有起名字、从未备份', desc: '名称处写“（没有起名字）”；所有者写成 UID:GID。', el: <SettingsStory data={settingsUnnamed} /> },
+  { id: 'dlg-webdav', group: '设置 · 对话框', title: 'WebDAV 使用说明', desc: '地址、登录用哪一组、由启动参数决定。', bare: true, el: <WebdavHelpDialog address="http://127.0.0.1:8080/dav/" enabled auth={false} onClose={noop} /> },
+  { id: 'dlg-webdav-off', group: '设置 · 对话框', title: 'WebDAV 使用说明（没有开启）', desc: '说明怎么开启。', bare: true, el: <WebdavHelpDialog address="https://nas.example/dav/" enabled={false} auth onClose={noop} /> },
   { id: 'shell-lost', group: '通用', title: '连不上常驻进程', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
   { id: 'shell-notices', group: '通用', title: '操作结果', desc: '页面顶部列出刚做的操作的结果：成功的几秒后自己消失，失败的写明原因，留着直到关掉（点“关闭”试试）。', el: <ShellStory state="notices" /> },
   { id: 'page-loading', group: '通用', title: '读取中', desc: '', el: <ShellStory state="loading" /> },

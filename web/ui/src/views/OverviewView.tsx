@@ -3,7 +3,7 @@ import { DESIRED_LABEL, reserveHit, spaceText, usedPercent } from '../model/loca
 import type { OverviewData } from '../model/overview'
 import type { PageId } from '../model/shell'
 import { DesiredChip, ObservedChips } from './LocationChips'
-import { Bar, Card, Chip, InfoTip, Kv, PageHead, Stat } from './parts'
+import { Bar, Card, Chip, InfoTip, Kv, PageHead, Pending, Stat } from './parts'
 
 export interface OverviewViewProps {
   data: OverviewData
@@ -15,7 +15,9 @@ export interface OverviewViewProps {
 }
 
 export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBackup }: OverviewViewProps) {
-  const backupKind = d.metadata.lastBackup == null ? 'bad' : now - d.metadata.lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'
+  const lastBackup = d.metadata.backup?.last ?? null
+  const backupKind = lastBackup == null ? 'bad' : now - lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'
+  const todo = <Pending state="未实现" />
   return (
     <div className="fs">
       <PageHead title="概览" lead="这个文件系统的整体状态。存储位置离线时目录仍可浏览，只有副本都在离线的存储位置上的数据读不了。">
@@ -42,13 +44,13 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
         )}
         <div className="grid4">
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
-          <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)} · 已扣保留空间`}</Chip>} />
+          <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? ' · 已扣保留空间' : ''}`}</Chip>} />
           <Stat
             label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
             value={size(d.cacheOnlyBytes)}
-            chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '没有'}</Chip>}
+            chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}</Chip>}
           />
-          <Stat label="放置未达成的 object" value={d.unmetObjectCount.toLocaleString()} chip={<Chip kind={d.unmetObjectCount ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
+          <Stat label="放置未达成的 object" value={d.unmet ? d.unmet.objectCount.toLocaleString() : '—'} chip={d.unmet ? <Chip kind={d.unmet.objectCount ? 'warn' : 'ok'}>{d.unmet.note}</Chip> : todo} />
         </div>
         <div className="grid2">
           <Card title="需要你处理" right={<span className="muted">{d.attention.length} 项</span>}>
@@ -87,7 +89,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
         </div>
         <div className="grid3">
           <Card title="后台任务">
-            {d.tasks.length ? <Kv label={84} rows={d.tasks.map((t) => [t.label, t.value])} /> : <span className="muted">没有后台任务。</span>}
+            {d.tasks == null ? todo : d.tasks.length ? <Kv label={84} rows={d.tasks.map((t) => [t.label, t.value])} /> : <span className="muted">没有后台任务。</span>}
             <p style={{ marginBottom: 0 }}><a href="#tasks" onClick={(e) => { e.preventDefault(); onGo('tasks') }}>任务与维护 →</a></p>
           </Card>
           <Card title="元数据库">
@@ -96,8 +98,8 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
               rows={[
                 ['路径', <span className="mono" key="p">{d.metadata.path}</span>],
                 ['大小', size(d.metadata.size)],
-                ['上次备份', d.metadata.lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <Chip kind={backupKind} key="b">{`${span(now - d.metadata.lastBackup)}前`}</Chip>],
-                ['数据库自检', d.metadata.integrity],
+                ['上次备份', !d.metadata.backup ? todo : lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <Chip kind={backupKind} key="b">{`${span(now - lastBackup)}前`}</Chip>],
+                ['数据库自检', d.metadata.integrity ?? todo],
               ]}
             />
             <p style={{ marginBottom: 0 }}><button type="button" className="btn small" onClick={onBackup}>立即备份</button></p>
@@ -109,7 +111,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 ['网页', d.access.web],
                 ['WebDAV', d.access.webdav ? `已开启 · ${d.access.webdav}` : '未开启'],
                 ['挂载', `${d.access.mountCount} 个，在 ${d.access.mountHost} 上`],
-                ['加速模式', <Chip kind={d.access.boost ? 'warn' : 'mute'} key="x">{d.access.boost ? '开启' : '关闭'}</Chip>],
+                ['加速模式', d.access.boost == null ? todo : <Chip kind={d.access.boost ? 'warn' : 'mute'} key="x">{d.access.boost ? '开启' : '关闭'}</Chip>],
               ]}
             />
           </Card>

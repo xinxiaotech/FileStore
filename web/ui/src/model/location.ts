@@ -14,7 +14,8 @@ export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '�
 
 /**
  * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
- * 示意数据（fixtures）和将来的接口都按它来。
+ * 示意数据（fixtures）和接口（api/locations.ts）都按它来。
+ * 写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。
  */
 
 /** 用户想要的目标状态。 */
@@ -38,21 +39,23 @@ export interface LocationInfo {
   free: number | null
   /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。不保留或总量未知时为 null。 */
   reserve: number | null
-  /** 生效值来自哪一层：这个存储位置自己的设置、全局设置，还是内置默认。 */
-  reserveFrom: ReserveLayer
+  /** 生效值来自哪一层：这个存储位置自己的设置、全局设置，还是内置默认。保留空间后端还没有时不给。 */
+  reserveFrom?: ReserveLayer
   /** 这个存储位置自己的设置；没有设置（沿用全局）时为 null。 */
   reserveSetting: Reserve | null
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
   uniqueBytes: number
-  uniqueFileCount: number
-  /** 有条目匹配到这个存储位置的副本要求。 */
-  matched: MatchedRequirement[]
-  history: { at: number; text: string }[]
+  /** 涉及的文件数；后端还没有时不给。 */
+  uniqueFileCount?: number
+  /** 有条目匹配到这个存储位置的副本要求；后端还没有时不给。 */
+  matched?: MatchedRequirement[]
+  /** 状态历史；后端还没有时不给。 */
+  history?: { at: number; text: string }[]
   lastError: string | null
-  /** 进行中的任务和排队的待删除项，一句话一条。 */
-  tasks: string[]
+  /** 进行中的任务和排队的待删除项，一句话一条；后端还没有时不给。 */
+  tasks?: string[]
   /** 把它用作写缓存的绑定，例如“第 4 条绑定（用途=录制）”；它不接收新数据时，这些文件改为直接写持久副本。没有就不写。 */
   writeCacheOf?: string[]
 }
