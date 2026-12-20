@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { FileLabel } from '../model/files'
 import type { NewFileRules } from '../model/policy'
 import type { Tag } from '../model/tag'
-import { Check, Chip, Dialog, Field, Note } from './parts'
+import { Check, Dialog, Field, Note } from './parts'
 import { TagsField } from './TagsField'
 
 /** 编辑一个文件的标签。规则打的标签改了之后就算手动的，规则不再改动它；删掉规则打的标签会记成“手动设为无”。 */
@@ -17,7 +17,7 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
       title={`编辑标签：${p.name}`}
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" onClick={() => p.onSave(rows, note)}>保存</button></>}
     >
-      <TagsField label="文件标签" tags={rows} onChange={setRows} valueOptional extra={(t) => (byRule(t) ? <Chip kind="info">规则</Chip> : <Chip kind="mute">手动</Chip>)} />
+      <TagsField label="文件标签" tags={rows} onChange={setRows} valueOptional extra={(t) => <span className="muted">{byRule(t) ? '规则' : '手动'}</span>} />
       <Field label="说明（可选）" value={note} onChange={setNote} hint="记在这次改动的标签上，以后能看出为什么这样设。" />
       {removedRule.length > 0 && (
         <Note kind="warn">{`${removedRule.map((l) => l.key).join('、')} 是规则打的。删掉后会记成“已手动移除”，规则不会再把它打回来；之后可以在文件详情里“恢复由规则管理”。`}</Note>

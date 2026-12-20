@@ -1,6 +1,6 @@
 import { date, size } from '../format'
 import type { FileDetail, FileEntry, FileLabel, Health, OfflineNotice } from '../model/files'
-import { Card, Chip, Kv, Note, PageHead, type Kind } from './parts'
+import { Card, Chip, Kv, Note, PageHead, TagChip, type Kind } from './parts'
 
 function health(h: Health): { kind: Kind; text: string } {
   switch (h.state) {
@@ -203,25 +203,51 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
   )
 }
 
-/** 文件标签和各自的来源；“手动设为无”的键单独列出，可以恢复由规则管理。 */
-export function LabelsBlock({ d, onRestore }: { d: FileDetail; onRestore?: (key: string) => void }) {
+/**
+ * 文件标签。顺序：手动的、规则打的、打它的规则已删除的；不起作用的（已手动移除）默认折叠。
+ * sources：逐个写出来源（完整详情页用）；不写时只给规则打的加一个小“规则”（边栏用）。
+ */
+export function LabelsBlock({ d, sources, onRestore }: { d: FileDetail; sources?: boolean; onRestore?: (key: string) => void }) {
+  const rank = (l: FileLabel) => (!l.byRule ? 0 : l.ruleDeleted ? 2 : 1)
+  const active = d.labels.filter((l) => !l.removed).sort((a, b) => rank(a) - rank(b))
+  const removed = d.labels.filter((l) => l.removed)
+  const text = (l: FileLabel) => (l.value ? `${l.key}=${l.value}` : l.key)
   const source = (l: FileLabel) =>
     l.byRule
       ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
-      : [l.sourceName || '手动', l.entry, date(l.time), l.note].filter(Boolean).join(' · ')
+      : [l.entry, l.sourceName, date(l.time), l.note].filter(Boolean).join(' · ')
   return (
     <div>
       <div className="label">文件标签</div>
-      {d.labels.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
-      <div className="stack" style={{ gap: 8 }}>
-        {d.labels.map((l) => (
-          <div className="row" key={l.key} style={{ gap: 6 }}>
-            {l.removed ? <Chip kind="warn">{`${l.key}：已手动移除`}</Chip> : <Chip kind={l.byRule ? 'info' : 'mute'}>{l.value ? `${l.key}=${l.value}` : l.key}</Chip>}
-            <span className="muted">{source(l)}</span>
-            {l.removed && onRestore && <button type="button" className="btn small" onClick={() => onRestore(l.key)}>恢复由规则管理</button>}
+      {active.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      {sources ? (
+        <div className="stack" style={{ gap: 8 }}>
+          {active.map((l) => (
+            <div className="row" key={l.key} style={{ gap: 8 }}>
+              <TagChip>{text(l)}</TagChip>
+              <span className="muted">{source(l)}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="row" style={{ gap: 6 }}>
+          {active.map((l) => <TagChip key={l.key} rule={l.byRule}>{text(l)}</TagChip>)}
+        </div>
+      )}
+      {removed.length > 0 && (
+        <details className="tags-off">
+          <summary className="muted">{`已手动移除 ${removed.length} 个`}</summary>
+          <div className="stack" style={{ gap: 8, marginTop: 8 }}>
+            {removed.map((l) => (
+              <div className="row" key={l.key} style={{ gap: 8 }}>
+                <TagChip off>{l.key}</TagChip>
+                {sources && <span className="muted">{source(l)}</span>}
+                {onRestore && <button type="button" className="btn small" onClick={() => onRestore(l.key)}>恢复由规则管理</button>}
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
+        </details>
+      )}
     </div>
   )
 }

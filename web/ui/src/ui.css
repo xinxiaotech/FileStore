@@ -49,6 +49,11 @@
 .fs .chip.bad { color: var(--bad); background: var(--bad-bg); } .fs .chip.bad i { width: 8px; height: 8px; transform: rotate(45deg); }
 .fs .chip.info { color: var(--accent); background: var(--accent-soft); } .fs .chip.info i { width: 8px; height: 8px; border-radius: 50%; background: none; border: 2px solid currentColor; }
 .fs .chip.mute { color: var(--mute); background: var(--mute-bg); } .fs .chip.mute i { width: 8px; height: 2px; }
+.fs .tag { display: inline-flex; align-items: baseline; gap: 6px; padding: 1px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 12px; line-height: 20px; white-space: nowrap; }
+.fs .tag .tag-src { font-size: 11px; color: var(--muted); }
+.fs .tag.off { border-style: dashed; color: var(--muted); }
+.fs .tags-off { margin-top: 8px; }
+.fs .tags-off summary { cursor: pointer; width: fit-content; }
 /* 设计期的状态和说明：虚线框、灰字，和运行时的状态、警告区分开 */
 .fs .steps { list-style: none; margin: 0; padding: 0; }
 .fs .chip.pending { color: var(--muted); background: none; border: 1px dashed currentColor; padding: 1px 8px; white-space: normal; }

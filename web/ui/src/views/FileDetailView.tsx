@@ -38,7 +38,7 @@ export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, col
         <div className="stack">
           <Card title="基本信息">
             <div className="stack" style={{ gap: 14 }}>
-              <LabelsBlock d={d} onRestore={onRestoreLabel} />
+              <LabelsBlock d={d} sources onRestore={onRestoreLabel} />
               <PolicyBlock d={d} />
               <PlacementBlock d={d} />
               <ReplicaBlock d={d} />
