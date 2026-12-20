@@ -46,7 +46,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           </div>
         </Card>
         <div className="grid2">
-          <Card title="回收" right={<Pending>预览模式</Pending>}>
+          <Card title="回收" right={<Chip kind="info">默认只预览</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">宽限期 {d.reclaim.graceHours} 小时，让可能还持有旧元数据的读者读完。默认只预览，不删除。</span>
               <table style={{ minWidth: 0 }}>
@@ -79,7 +79,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           </Card>
         </div>
         <div className="grid2">
-          <Card title="加速模式" right={<Pending>范围与时限待定</Pending>}>
+          <Card title="加速模式" right={<Pending state="待决定">范围与时限</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <Note kind="warn">临时放松持久性，换取小文件批量写入的速度（解压、编译、批量导入）。默认关闭，随时可关；关闭时先把未落盘的数据落盘并报告结果。</Note>
               <div role="radiogroup" aria-label="加速模式">
@@ -97,7 +97,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               </div>
             </div>
           </Card>
-          <Card title="孤儿与一致性核对" right={<Pending>尚未设计</Pending>}>
+          <Card title="孤儿与一致性核对" right={<Pending state="待设计" />}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">发现元数据之外的问题：存储位置上有对象而元数据没有记录；记录指向不存在的数据；没有任何记录引用的 blob。</span>
               <table style={{ minWidth: 0 }}>

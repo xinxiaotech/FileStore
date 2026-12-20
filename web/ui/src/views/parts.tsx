@@ -45,8 +45,19 @@ export function Card({ title, right, children }: { title?: ReactNode; right?: Re
 }
 
 /** 设计里写了、但后端还没做或还没定的部分的标记。整合进真实界面时按 grep 找出来逐个去掉。 */
-export function Pending({ children }: { children: ReactNode }) {
-  return <Chip kind="warn">{children}</Chip>
+/**
+ * 设计期的状态，只在界面还没定稿时出现，样式和运行时的状态区分开（虚线框、灰字）：
+ * 未实现：设计好了，还没做；待设计：还没有设计；待决定：等项目所有者决定。children 是补充说明，可省。
+ */
+export type PendingState = '未实现' | '待设计' | '待决定'
+
+export function Pending({ state, children }: { state: PendingState; children?: ReactNode }) {
+  return <span className="chip pending">{state}{children ? <>：{children}</> : null}</span>
+}
+
+/** 给看界面的人的设计说明（例如“这个表单由驱动声明的配置项生成”），不是给用户的提示。 */
+export function DesignNote({ children }: { children: ReactNode }) {
+  return <div className="design-note">设计说明：{children}</div>
 }
 
 export function Kv({ rows, label = 120 }: { rows: [ReactNode, ReactNode][]; label?: number }) {

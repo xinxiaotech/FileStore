@@ -9,7 +9,7 @@ export function NotImplementedDialog(p: { feature: string; reason?: string; alte
   return (
     <Dialog
       title={p.feature}
-      tag={<Pending>尚未实现</Pending>}
+      tag={<Pending state="未实现" />}
       foot={<button type="button" className="btn primary" autoFocus={p.autoFocus ?? true} onClick={p.onClose}>知道了</button>}
     >
       <div>这个功能还没有实现，现在点它不会有任何效果。</div>

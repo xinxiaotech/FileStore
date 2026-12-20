@@ -208,8 +208,8 @@ export function PolicyView(p: PolicyViewProps) {
                 </PartSwitch>
                 <PartSwitch label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
                   <Field label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
-                  <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending>未实现</Pending>} />
-                  <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending>未实现，需要先设计密钥管理</Pending>} />
+                  <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
+                  <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                 </PartSwitch>
               </div>
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}

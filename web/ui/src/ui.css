@@ -49,6 +49,9 @@
 .fs .chip.bad { color: var(--bad); background: var(--bad-bg); } .fs .chip.bad i { width: 8px; height: 8px; transform: rotate(45deg); }
 .fs .chip.info { color: var(--accent); background: var(--accent-soft); } .fs .chip.info i { width: 8px; height: 8px; border-radius: 50%; background: none; border: 2px solid currentColor; }
 .fs .chip.mute { color: var(--mute); background: var(--mute-bg); } .fs .chip.mute i { width: 8px; height: 2px; }
+/* 设计期的状态和说明：虚线框、灰字，和运行时的状态、警告区分开 */
+.fs .chip.pending { color: var(--muted); background: none; border: 1px dashed currentColor; padding: 1px 8px; white-space: normal; }
+.fs .design-note { padding: 8px 12px; border: 1px dashed #bdbeb6; border-radius: 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 
 .fs .note { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.6; }
 .fs .note.info { color: var(--accent); background: var(--accent-soft); }

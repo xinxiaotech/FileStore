@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { size } from '../format'
 import type { LocationInfo } from '../model/location'
-import { Check, Chip, Dialog, Field, Kv, Note, Select } from './parts'
+import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
 export function TakeOfflineDialog(p: {
@@ -102,7 +102,8 @@ export function AddLocationDialog(p: { drivers: { value: string; label: string }
       </div>
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <Field label="目录" value={dir} onChange={setDir} hint="点“浏览”由服务器列出子目录；这是运行服务的那台机器上的路径。" />
-      <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。<br />配置表单由驱动自己声明的配置项生成。</Note>
+      <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>
+      <DesignNote>配置表单由驱动自己声明的配置项生成。</DesignNote>
       <Note kind="info">目录里会写入一个身份标记。若目录已有标记，说明它属于另一个文件系统，添加会被拒绝。</Note>
     </Dialog>
   )
@@ -231,7 +232,7 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
         <button type="button" className="btn primary" onClick={p.onAuth}>用浏览器授权</button>
         <button type="button" className="btn" onClick={p.onScan}>扫码登录</button>
       </div>
-      <span className="muted">这类驱动特定的操作由驱动声明，在存储位置详情里出现。</span>
+      <DesignNote>这类驱动特定的操作由驱动声明，在存储位置详情里出现。</DesignNote>
     </Dialog>
   )
 }

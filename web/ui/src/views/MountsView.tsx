@@ -1,5 +1,5 @@
 import type { DirEntry, MountForm, MountsData } from '../model/mounts'
-import { Card, Check, Chip, Field, Note, PageHead } from './parts'
+import { Card, Check, Chip, Field, Note, PageHead, Pending } from './parts'
 
 export interface MountsViewProps {
   data: MountsData
@@ -77,7 +77,7 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onP
               <Check label="只读" checked={f.readOnly} onChange={(v) => set('readOnly', v)} />
               {!win && <Check label="允许其他用户访问" hint="需要系统允许（Linux：user_allow_other）" checked={f.allowOthers} onChange={(v) => set('allowOthers', v)} />}
               <Check label="开机时自动挂载" checked={f.autoMount} onChange={(v) => set('autoMount', v)} />
-              <Check label="按“扣掉保留空间”报告剩余空间（df）" hint="倾向扣掉；离线位置是否计入待定" checked={f.dfMinusReserve} onChange={(v) => set('dfMinusReserve', v)} />
+              <Check label="按“扣掉保留空间”报告剩余空间（df）" hint={<Pending state="待决定">是否扣掉保留空间（倾向扣掉），离线的存储位置是否计入</Pending>} checked={f.dfMinusReserve} onChange={(v) => set('dfMinusReserve', v)} />
               <div className="row"><button type="button" className="btn primary" onClick={onMount}>挂载</button></div>
             </div>
           </Card>

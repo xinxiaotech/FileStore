@@ -8,8 +8,8 @@ export const settingsData: SettingsData = {
   defaults: { reserve: '20 GiB', offlineThreshold: '连续失败 5 次，且持续 30 秒', notifyOffline: true },
   nodes: [
     { name: 'nas-home（本机）', role: '常驻进程', subtree: '全部', status: '在线' },
-    { name: 'node-2', role: '薄客户端', subtree: '/卷/ci', status: '示意' },
-    { name: 'node-3', role: '薄客户端', subtree: '/卷/db', status: '示意' },
+    { name: 'node-2', role: '薄客户端', subtree: '/卷/ci', status: '—' },
+    { name: 'node-3', role: '薄客户端', subtree: '/卷/db', status: '—' },
   ],
 }
 

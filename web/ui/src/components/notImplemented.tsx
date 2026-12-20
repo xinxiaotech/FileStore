@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 
 /**
- * 新界面里还没有后端的操作，在回调里调用 notImplemented(...)，弹出“尚未实现”的提示。
+ * 新界面里还没有后端的操作，在回调里调用 notImplemented(...)，弹出“未实现”的提示。
  * 功能做出来之后，把那一处换成真实调用即可。需要在页面外框里放一个 <NotImplementedHost />。
  */
 interface Req { feature: string; reason?: string; alternative?: string }
