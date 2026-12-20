@@ -17,7 +17,7 @@ export const photos2024: FileEntry[] = [
   file('全景.jpg', 86.7 * MiB, { state: 'partly-unreadable' }),
 ]
 
-export const offlineNotice: OfflineNotice = { dir: '原片', fileCount: 612, location: '外置盘 WD-8T' }
+export const offlineNotice: OfflineNotice = { dir: '原片', fileCount: 611, location: '外置盘 WD-8T' }
 
 export const detailOk: FileDetail = {
   name: 'IMG_2041.CR3',

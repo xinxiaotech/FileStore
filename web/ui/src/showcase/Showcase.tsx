@@ -114,7 +114,7 @@ const stories: Story[] = [
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
     el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '只存一份', clause: { n: 1, selector: 'media=hdd', spreadBy: '' } }, objectCount: 142, bytes: 1.8 * GiB }]} sources="内置 SSD（写缓存）" estimate="约 3 分钟" onCancel={noop} onConfirm={noop} />,
   },
-  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/2024/原片/…', fileCount: 612, bytes: 4.2 * GiB }]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/2024/原片/…', fileCount: 611, bytes: 4.17 * GiB }, { what: '/照片/2024/IMG_2043.CR3', fileCount: 1, bytes: 30.2 * 1024 ** 2 }]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-drain', group: '对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 7710, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”只剩 1 个在线的盘可选。" onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
