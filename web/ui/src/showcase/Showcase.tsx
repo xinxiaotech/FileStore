@@ -88,7 +88,7 @@ const stories: Story[] = [
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
   { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecordingOffsite} label="第 3 条" preview={previewNoSpace} /> },
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
-  { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动分四组，按子目录汇总；“覆盖手动的标签”默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
+  { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动分四组，按子目录汇总；“覆盖非规则的标签”默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
   { id: 'apply-nothing', group: '放置策略', title: '对已有文件应用：没有要改的', desc: '', el: <ApplyRulesStory data={applyNothing} /> },
   { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；回报时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
@@ -107,7 +107,7 @@ const stories: Story[] = [
   { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
   { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} initialDir="/mnt/new-disk" systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
   { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags={[]} onCancel={noop} onBack={noop} onNext={noop} /> },
-  { id: 'dlg-labels', group: '对话框', title: '编辑文件标签', desc: '每个标签旁边注明是规则打的还是手动的；删掉规则打的标签试试，会提示规则什么时候会重新打上。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-labels', group: '对话框', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
   {
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,

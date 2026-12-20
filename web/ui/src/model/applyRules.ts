@@ -2,7 +2,7 @@
 
 /**
  * 改动的四组。add：补上没有的键（包括用户删掉过的规则标签）；rewrite：改写值不同的规则标签；
- * remove：去掉规则已不再给出的规则标签；overwrite：用规则给的值覆盖手动的标签。
+ * remove：去掉规则已不再给出的规则标签；overwrite：用规则给的值覆盖非规则的标签。
  */
 export type ApplyGroupId = 'add' | 'rewrite' | 'remove' | 'overwrite'
 
@@ -10,7 +10,7 @@ export const APPLY_GROUPS: { id: ApplyGroupId; title: string; desc: string; defa
   { id: 'add', title: '补上没有的标签', desc: '文件还没有这个键。包括以前被删掉的规则标签。', defaultOn: true },
   { id: 'rewrite', title: '改写规则打的标签', desc: '规则以前打的，值和现在的规则给的不同。', defaultOn: true },
   { id: 'remove', title: '去掉规则不再给出的标签', desc: '规则以前打的，现在的规则不再给出这个键。打它的规则已被删除的不在此列。', defaultOn: true },
-  { id: 'overwrite', title: '覆盖手动的标签', desc: '键已经有，是手动或程序打的，值和规则给的不同。勾上后改成规则的值，并算作规则打的。', defaultOn: false },
+  { id: 'overwrite', title: '覆盖非规则的标签', desc: '键已经有，是在网页、挂载、命令行或别的程序里打的（包括改过的规则标签），值和规则给的不同。勾上后改成规则的值，并算作规则打的。', defaultOn: false },
 ]
 
 /** 一个键的改动。from 为 null：原来没有；to 为 null：去掉。 */

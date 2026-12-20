@@ -6,9 +6,9 @@ function health(h: Health): { kind: Kind; text: string } {
   switch (h.state) {
     case 'ok': return { kind: 'ok', text: `${h.have} / ${h.need} 份` }
     case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}` }
-    case 'unreadable': return { kind: 'bad', text: '数据在离线盘 · 暂不可读' }
+    case 'unreadable': return { kind: 'bad', text: '数据在离线的存储位置上 · 暂不可读' }
     case 'partly-unreadable': return { kind: 'bad', text: '部分暂不可读' }
-    case 'cache-only': return { kind: 'warn', text: '仅在缓存 · 未落盘' }
+    case 'cache-only': return { kind: 'warn', text: '仅有缓存副本 · 还没有持久副本' }
     case 'unmet-dir': return { kind: 'warn', text: '部分未达成' }
     case 'offline-dir': return { kind: 'bad', text: '含离线数据' }
   }
@@ -205,7 +205,7 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
 }
 
 /**
- * 文件标签。顺序：手动的、规则打的、打它的规则已删除的。
+ * 文件标签。顺序：非规则的、规则打的、打它的规则已删除的。
  * sources：逐个写出来源（完整详情页用）；不写时只给规则打的加一个小“规则”（边栏用）。
  */
 export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }) {

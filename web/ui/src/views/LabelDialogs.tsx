@@ -5,11 +5,11 @@ import type { Tag } from '../model/tag'
 import { Dialog, Field, Note } from './parts'
 import { TagsField } from './TagsField'
 
-/** 编辑一个文件的标签。改过的规则标签算手动的；删掉标签就是真的删掉。 */
+/** 编辑一个文件的标签。改过的规则标签就不算规则打的了；删掉标签就是真的删掉。 */
 export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCancel: () => void; onSave: (labels: Tag[], note: string) => void }) {
   const [rows, setRows] = useState<Tag[]>(p.labels.map((l) => ({ key: l.key, value: l.value })))
   const [note, setNote] = useState('')
-  /** 和规则打的一模一样的才还算规则打的；改过就算手动的。 */
+  /** 和规则打的一模一样的才还算规则打的；改过就不算了。 */
   const byRule = (t: Tag) => p.labels.some((l) => l.byRule && l.key === t.key && l.value === t.value)
   const removedRule = p.labels.filter((l) => l.byRule && !rows.some((r) => r.key === l.key))
   return (
@@ -17,12 +17,12 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
       title={`编辑标签：${p.name}`}
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" onClick={() => p.onSave(rows, note)}>保存</button></>}
     >
-      <TagsField label="文件标签" tags={rows} onChange={setRows} valueOptional extra={(t) => <span className="muted">{byRule(t) ? '规则' : '手动'}</span>} />
+      <TagsField label="文件标签" tags={rows} onChange={setRows} valueOptional extra={(t) => byRule(t) ? <span className="muted">规则</span> : null} />
       <Field label="说明（可选）" value={note} onChange={setNote} hint="记在这次改动的标签上，以后能看出为什么这样设。" />
       {removedRule.length > 0 && (
         <Note kind="info">{`${removedRule.map((l) => l.key).join('、')} 是规则打的。删掉后规则不会自己再打上；以后对所在目录执行“对已有文件应用”时会列出来，由你决定是否重新打上。`}</Note>
       )}
-      <Note kind="info">一个键只有一个值。改过的规则标签算手动的，“对已有文件应用”默认不会改它。标签变了，这个文件会按新的绑定重新放置。</Note>
+      <Note kind="info">一个键只有一个值。改过的规则标签就不算规则打的了，“对已有文件应用”默认不会改它。标签变了，这个文件会按新的绑定重新放置。</Note>
     </Dialog>
   )
 }
