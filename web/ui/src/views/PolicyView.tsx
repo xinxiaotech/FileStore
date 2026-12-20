@@ -337,6 +337,6 @@ function PlacementState({ s, files }: { s: BindingRow['placement']; files: numbe
   if (s == null) return <span className="muted" title="这条绑定没有设置预期位置">—</span>
   if (files === 0) return <Chip kind="mute">还没有文件</Chip>
   if (s.state === 'met') return <Chip kind="ok">已达成</Chip>
-  if (s.state === 'met-unavailable') return <Chip kind="warn">{`已达成 · ${s.files.toLocaleString()} 个部分暂不可用`}</Chip>
-  return <Chip kind="warn">{`${s.files.toLocaleString()} 个未达成`}</Chip>
+  if (s.state === 'met-unavailable') return <Chip kind="warn">{`已达成 · ${s.files.toLocaleString()} 个文件有副本暂不可用`}</Chip>
+  return <Chip kind="warn">{`${s.files.toLocaleString()} 个文件未达成`}</Chip>
 }
