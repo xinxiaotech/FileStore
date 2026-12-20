@@ -23,8 +23,8 @@ use std::time::Duration;
 use filestore_core::data::DataLayer;
 use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
-use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT, SetAttr};
+use filestore_core::naming::path::parent_of;
+use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT};
 use filestore_core::placement::{Locations, ObservedState, Tags};
 use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
@@ -638,76 +638,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/file/tile" => files_api::tile(svc, req),
         "/api/du" => files_api::du(svc, req),
         "/api/download/check" => files_api::download_check(svc, req),
-        "/api/download" => {
-            let path = param(req, "path")?;
-            let ino = resolve(&svc.fs, &ctx, path).map_err(fs_err)?;
-            let attr = svc.fs.getattr(ino).map_err(fs_err)?;
-            if attr.kind != Kind::File {
-                return Err(bad("不是普通文件"));
-            }
-            svc.fs.open(&ctx, ino, true, false).map_err(fs_err)?;
-            let data = svc.fs.read(ino, 0, attr.length);
-            let _ = svc.fs.close(ino);
-            let name = path.rsplit('/').next().unwrap_or("file");
-            Ok(Response {
-                status: 200,
-                content_type: "application/octet-stream".into(),
-                extra: vec![(
-                    "Content-Disposition".into(),
-                    format!("attachment; filename*=UTF-8''{}", encode_name(name)),
-                )],
-                body: data.map_err(fs_err)?,
-                stream: None,
-            })
-        }
-        "/api/upload" => {
-            need_post(req)?;
-            let path = param(req, "path")?.to_string();
-            let (dir, name) = parent_of(&svc.fs, &ctx, &path).map_err(fs_err)?;
-            let ino = match svc.fs.lookup(&ctx, dir, &name) {
-                Ok(a) => {
-                    if param(req, "overwrite").is_err() {
-                        return Err((409, "已存在；覆盖需要确认".into()));
-                    }
-                    a.ino
-                }
-                Err(_) => {
-                    svc.fs
-                        .create(&ctx, dir, &name, 0o644, 0o022)
-                        .map_err(fs_err)?
-                        .ino
-                }
-            };
-            svc.fs.open(&ctx, ino, false, true).map_err(fs_err)?;
-            let r = (|| -> Result<(), String> {
-                svc.fs
-                    .setattr(
-                        &ctx,
-                        ino,
-                        &SetAttr {
-                            size: Some(0),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                let mut off = 0u64;
-                let mut buf = vec![0u8; 1 << 20];
-                loop {
-                    let n = req.body.read(&mut buf).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        break;
-                    }
-                    svc.fs
-                        .write(&ctx, ino, off, &buf[..n])
-                        .map_err(|e| e.to_string())?;
-                    off += n as u64;
-                }
-                svc.fs.flush(ino).map_err(|e| e.to_string())
-            })();
-            let _ = svc.fs.close(ino);
-            r.map_err(fs_err)?;
-            Ok(ok())
-        }
+        "/api/download" => files_api::download(svc, req),
+        "/api/upload" => files_api::upload(svc, req),
         "/api/mkdir" => {
             need_post(req)?;
             let (dir, name) = parent_of(&svc.fs, &ctx, param(req, "path")?).map_err(fs_err)?;
@@ -788,18 +720,6 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
         }
     }
     fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
-}
-
-fn encode_name(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
 }
 
 fn status(svc: &Services) -> Response {

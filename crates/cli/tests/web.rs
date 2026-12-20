@@ -199,6 +199,31 @@ fn browse_upload_download_delete_and_guard_rails() {
         b"",
     );
     assert_eq!(String::from_utf8(check).unwrap(), "{\"readable\":true}");
+    // 覆盖上传传到一半断开：旧内容保持原样，不留下临时文件。
+    {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST /api/upload?path=/docs/%E4%B8%AD%20x.bin&overwrite=1 HTTP/1.1\r\nHost: {addr}\r\nX-Requested-With: filestore\r\nContent-Length: 100\r\n\r\nonly ten b"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+    }
+    let (c, body) = http(
+        &addr,
+        "GET",
+        "/api/download?path=/docs/%E4%B8%AD%20x.bin",
+        &[],
+        b"",
+    );
+    assert_eq!((c, body), (200, payload.clone()));
+    let (_, listing) = http(&addr, "GET", "/api/ls?path=/docs", &[], b"");
+    assert!(!String::from_utf8(listing).unwrap().contains(".upload-"));
 
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     let loc = String::from_utf8(loc).unwrap();
