@@ -56,11 +56,11 @@ export function OverviewStory({ data, badges, daemon: dm }: { data: OverviewData
   )
 }
 
-export function LocationsStory({ locations, first, badges = { locations: 3, tasks: 1 } }: { locations: LocationInfo[]; first?: string; badges?: Partial<Record<PageId, number>> }) {
+export function LocationsStory({ locations, first, badges = { locations: 3, tasks: 1 }, daemon: dm }: { locations: LocationInfo[]; first?: string; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo }) {
   const [sel, setSel] = useState(first)
   const [last, setLast] = useState('')
   return (
-    <Framed active="locations" badges={badges} last={last}>
+    <Framed active="locations" badges={badges} daemon={dm} last={last}>
       <LocationsView
         locations={locations}
         selectedId={sel}
@@ -220,7 +220,7 @@ export function MountsStory({ data }: { data: MountsData }) {
   const [form, setForm] = useState(data.form)
   const [last, setLast] = useState('')
   return (
-    <Framed active="mounts" last={last}>
+    <Framed active="mounts" daemon={{ ...daemon, mountCount: data.mounts.filter((m) => m.status === 'mounted').length }} last={last}>
       <MountsView data={{ ...data, form }} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRemount={(m) => setLast(`重新挂载：${m}`)} onForget={(m) => setLast(`清除记录：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选中：${n}`)} onOpen={(n) => setLast(`打开：${n}`)} onUp={() => setLast('上一级')} onMkdir={() => setLast('新建目录')} onChoose={() => setLast('用选中的作挂载点')} />
     </Framed>
   )
