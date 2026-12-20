@@ -75,11 +75,12 @@
 .fs .row-pick { display: block; border: 0; background: none; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
 .fs .row-pick:hover { color: var(--accent); }
 .fs .row-pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.fs .picker .pick:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 2px; }
 .fs tr.selected { background: var(--accent-soft); }
 .fs .note-list { margin: 0; padding-left: 16px; display: grid; gap: 4px; }
 .fs .note:has(> div > .note-list) > i { display: none; } /* 列表自己有圆点，不再加说明框的标记 */
 .fs tr.sub-row td { background: #fafaf7; padding-top: 8px; padding-bottom: 8px; }
-.fs tr.selected .chip, .fs .picker div.on .chip { background: var(--surface); } /* 选中行的底色和浅色标签的底色太近，标签换成白底 */
+.fs tr.selected .chip, .fs .picker li.on .chip { background: var(--surface); } /* 选中行的底色和浅色标签的底色太近，标签换成白底 */
 .fs .row-title { font-weight: 600; }
 
 .fs .kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; font-size: 13px; margin: 0; }
@@ -167,8 +168,13 @@
 .fs .progress-row { display: grid; grid-template-columns: minmax(0, 1fr) 220px auto; gap: 16px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line-soft); }
 @media (max-width: 700px) { .fs .progress-row { grid-template-columns: minmax(0, 1fr); } }
 .fs .picker { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.fs .picker div { display: flex; justify-content: space-between; align-items: center; padding: 0 12px; min-height: 44px; font-size: 13px; border-bottom: 1px solid var(--line-soft); }
-.fs .picker div.on { background: var(--accent-soft); }
+.fs .picker ul { list-style: none; margin: 0; padding: 0; }
+.fs .picker-head, .fs .picker li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 0 12px; min-height: 44px; font-size: 13px; border-bottom: 1px solid var(--line-soft); }
+.fs .picker li:last-child { border-bottom: 0; }
+.fs .picker li.on { background: var(--accent-soft); }
+.fs .picker .pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.fs .picker .mark { width: 1em; color: var(--accent); font-weight: 700; }
+.fs .picker li.on .pick { font-weight: 600; }
 .fs .center { max-width: 720px; margin: 0 auto; padding: 56px 24px 64px; }
 
 .fs .files table { min-width: 0; }
