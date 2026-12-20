@@ -130,18 +130,18 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dd className="row">{l.name}<button type="button" className="btn small" onClick={() => onAction('rename', l)}>改名</button></dd>
             <dt>标签</dt>
             <dd className="row"><Tags tags={l.tags} /><button type="button" className="btn small" onClick={() => onAction('edit-tags', l)}>编辑</button></dd>
-            <dt>location_id</dt><dd className="mono">{l.id}</dd>
+            <dt>存储位置 ID</dt><dd className="mono">{l.id}</dd>
             <dt>驱动</dt><dd>{l.driver}</dd>
             <dt>保留空间</dt>
             <dd className="row">{l.reserve == null ? '沿用全局' : size(l.reserve)}<button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
-            <dt>匹配的要求</dt>
-            <dd>{l.matched.length ? l.matched.join('；') : <span className="muted">没有要求匹配到它</span>}</dd>
+            <dt>匹配的副本要求</dt>
+            <dd>{l.matched.length ? l.matched.join('；') : <span className="muted">没有副本要求匹配到它</span>}</dd>
           </dl>
           <div>
             <div className="label">容量</div>
             <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objectCount.toLocaleString()} 个对象
+              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objectCount.toLocaleString()} 个 object
             </div>
           </div>
           {l.progress && (

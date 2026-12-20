@@ -22,7 +22,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
   const lost = new Set(problems.filter((p) => !p.repairable).map((p) => p.objectId))
   const percent = plan.replicaCount === 0 ? 0 : Math.round((done / plan.replicaCount) * 100)
   return (
-    <Card title="完整性核对" right={phase === 'running' ? <Chip kind="info">核对中</Chip> : undefined}>
+    <Card title="完整性检查" right={phase === 'running' ? <Chip kind="info">核对中</Chip> : undefined}>
       <div className="stack" style={{ gap: 12 }}>
         {phase === 'idle' && (
           <>
@@ -64,7 +64,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
         )}
 
         {phase === 'repaired' && removed > 0 && (
-          <Note kind="warn">已移除 {removed} 份有问题的副本记录，等待后台从完好的副本补齐。补齐之前，这些数据的副本数低于放置要求；格子里空心框的就是还在等待补齐的。</Note>
+          <Note kind="warn">已移除 {removed} 份有问题的副本记录，等待后台从完好的副本补齐。补齐之前，这些数据的副本数低于预期位置的要求；格子里空心框的就是还在等待补齐的。</Note>
         )}
 
         {problems.length > 0 && (

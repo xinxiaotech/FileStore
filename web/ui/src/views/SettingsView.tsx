@@ -26,7 +26,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               rows={[
                 ['名称', d.fs.name],
                 ['所有者', <span key="o">{d.fs.owner}{d.fs.uid != null ? `（uid ${d.fs.uid}）` : ''} <span className="muted">新建的文件都归它</span></span>],
-                ['分块大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
+                ['tile 大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
                 ['格式版本', d.fs.version],
                 ['创建于', new Date(d.fs.createdAt).toISOString().slice(0, 10)],
               ]}
@@ -37,7 +37,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               <Kv
                 label={110}
                 rows={[
-                  ['位置', <span className="mono" key="p">{m.path}</span>],
+                  ['路径', <span className="mono" key="p">{m.path}</span>],
                   ['大小', size(m.size)],
                   ['完整性', m.integrity],
                   ['上次备份', m.lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <span key="b"><Chip kind={now - m.lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.lastBackup)}前`}</Chip> {m.backupTarget && <span className="muted">→ {m.backupTarget}</span>}</span>],
@@ -46,7 +46,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里，请定期备份，并把备份放到别处。</Note>
               <div className="row">
                 <button type="button" className="btn primary" onClick={onBackup}>立即备份</button>
-                <button type="button" className="btn" onClick={onVerify}>检查完整性</button>
+                <button type="button" className="btn" onClick={onVerify}>检查元数据库</button>
                 <button type="button" className="btn" onClick={onRestore}>从备份恢复</button>
               </div>
               <div className="sep stack" style={{ gap: 8 }}>
@@ -84,7 +84,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
           </Card>
           <Card title="全局默认">
             <div className="stack" style={{ gap: 14 }}>
-              <Field label="保留空间（全局）" value={d.defaults.reserve} hint="位置自己没写时用它。写绝对值或比例，两种都写取较大者。" />
+              <Field label="保留空间（全局）" value={d.defaults.reserve} hint="存储位置自己没设置时用它。写绝对值或比例，两种都写取较大者。" />
               <Field label="判定离线的阈值" value={d.defaults.offlineThreshold} hint="短暂错误由驱动自己重试，不算离线。" />
               <Check label="离线时通知我" checked={d.defaults.notifyOffline} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
               <div className="row"><button type="button" className="btn primary" onClick={onSave}>保存</button></div>

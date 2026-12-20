@@ -20,7 +20,7 @@ export interface OverviewData {
   totalBytes: number
   /** 只有缓存副本、还没有持久副本的数据。 */
   cacheOnlyBytes: number
-  /** 放置要求没有达成的对象数。 */
+  /** 预期位置没有达成的 object 数。 */
   unmetObjectCount: number
   unmetNote: string
   attention: AttentionItem[]

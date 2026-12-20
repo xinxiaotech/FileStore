@@ -25,7 +25,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
   const backupKind = d.metadata.lastBackup == null ? 'bad' : now - d.metadata.lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'
   return (
     <div className="fs">
-      <PageHead title="概览" lead="这个文件系统的整体状态。存储位置离线时目录仍可浏览，只有落在离线位置上的数据读不了。">
+      <PageHead title="概览" lead="这个文件系统的整体状态。存储位置离线时目录仍可浏览，只有副本都在离线的存储位置上的数据读不了。">
         <button type="button" className="btn primary" onClick={onUpload}>上传文件</button>
         <button type="button" className="btn" onClick={onAddLocation}>添加存储位置</button>
       </PageHead>
@@ -44,7 +44,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
           <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)} · 已扣保留空间`}</Chip>} />
           <Stat label="只在缓存里的数据" value={size(d.cacheOnlyBytes)} chip={<Chip kind={d.cacheOnlyBytes ? 'warn' : 'ok'}>{d.cacheOnlyBytes ? '还没有持久副本' : '没有'}</Chip>} />
-          <Stat label="放置未达成" value={`${d.unmetObjectCount.toLocaleString()} 个对象`} chip={<Chip kind={d.unmetObjectCount ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
+          <Stat label="放置未达成" value={`${d.unmetObjectCount.toLocaleString()} 个 object`} chip={<Chip kind={d.unmetObjectCount ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
         </div>
         <div className="grid2">
           <Card title="需要你处理" right={<span className="muted">{d.attention.length} 项</span>}>
@@ -87,7 +87,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
             <Kv
               label={84}
               rows={[
-                ['位置', <span className="mono" key="p">{d.metadata.path}</span>],
+                ['路径', <span className="mono" key="p">{d.metadata.path}</span>],
                 ['大小', size(d.metadata.size)],
                 ['上次备份', d.metadata.lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <Chip kind={backupKind} key="b">{`${span(now - d.metadata.lastBackup)}前`}</Chip>],
                 ['完整性', d.metadata.integrity],

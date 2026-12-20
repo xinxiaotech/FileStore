@@ -36,7 +36,7 @@ export const overviewBusy: OverviewData = {
   ],
   locations: mixed.slice(0, 5),
   tasks: [
-    { label: '调和', value: '复制中 · 剩 142 个对象 1.8 GiB' },
+    { label: '调和', value: '复制中 · 剩 142 个 object 1.8 GiB' },
     { label: '整理', value: '空闲' },
     { label: '回收', value: '下次 02:00，待删 3,081 项' },
     { label: '上次检查', value: '6 天前 · 全部通过' },

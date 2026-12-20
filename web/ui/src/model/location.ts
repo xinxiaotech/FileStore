@@ -29,7 +29,7 @@ export interface LocationInfo {
   /** 只有这里有副本的数据：位置不可用时读不到。 */
   uniqueBytes: number
   uniqueFileCount: number
-  /** 匹配到这个存储位置的放置要求。 */
+  /** 匹配到这个存储位置的副本要求。 */
   matched: string[]
   history: { at: number; text: string }[]
   lastError: string | null

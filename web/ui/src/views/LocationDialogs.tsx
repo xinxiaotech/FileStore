@@ -27,7 +27,7 @@ export function TakeOfflineDialog(p: {
         <>
           <Note kind="bad">下线后这些数据<b>没有别处的副本</b>，在上线前读不到。</Note>
           <table style={{ minWidth: 0 }}>
-            <thead><tr><th>位置</th><th>文件</th><th>字节</th></tr></thead>
+            <thead><tr><th>数据</th><th>文件</th><th>字节</th></tr></thead>
             <tbody>
               {p.affected.map((a) => (
                 <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>
@@ -152,16 +152,16 @@ export function EnablePreviewDialog(p: {
     >
       <span className="muted">启用“{p.l.name}”后，这些要求会向它复制数据：</span>
       <table style={{ minWidth: 0 }}>
-        <thead><tr><th>要求</th><th>对象</th><th>数据量</th></tr></thead>
+        <thead><tr><th>副本要求</th><th>object</th><th>数据量</th></tr></thead>
         <tbody>{p.rows.map((r) => <tr key={r.requirement}><td>{r.requirement}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
       </table>
-      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个对象 · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
+      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
       <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} />
     </Dialog>
   )
 }
 
-/** 排空预览：搬到哪里；目标空间不足或没有符合条件的位置时只说明原因。 */
+/** 排空预览：搬到哪里；目标空间不足或没有符合条件的存储位置时只说明原因。 */
 export function DrainDialog(p: {
   l: LocationInfo
   targets: { name: string; objectCount: number | null; text: string }[]
@@ -176,10 +176,10 @@ export function DrainDialog(p: {
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.problem != null} onClick={p.onConfirm}>开始排空</button></>}
     >
       <table style={{ minWidth: 0 }}>
-        <thead><tr><th>去向</th><th>对象</th><th>数据量</th></tr></thead>
+        <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
         <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
       </table>
-      {p.problem && <Note kind="warn">目标空间不足或没有符合条件的位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
+      {p.problem && <Note kind="warn">目标空间不足或没有符合条件的存储位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
     </Dialog>
   )
@@ -194,7 +194,7 @@ export function RemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfi
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
     >
       <Kv label={110} rows={[['副本', '0（已排空）'], ['待删除文件', '0'], ['目录里的标记', '保留；要再用这个目录需手动删除']]} />
-      <span className="muted">移除只是不再管理它，位置上的文件不会被删除。</span>
+      <span className="muted">移除只是不再管理它，存储位置里的文件不会被删除。</span>
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
     </Dialog>
   )
@@ -214,7 +214,7 @@ export function OnlineRejectedDialog(p: {
       foot={<>{btnCancel('关闭', p.onClose)}<button type="button" className="btn primary" onClick={p.onRetry}>重试</button></>}
     >
       <Note kind="bad">身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</Note>
-      <Kv label={130} rows={[['期望的 location_id', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ['目录', <span className="mono" key="c">{p.dir}</span>]]} />
+      <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ['目录', <span className="mono" key="c">{p.dir}</span>]]} />
       <span className="muted">不会自动恢复；换回正确的盘后再点“上线”。</span>
     </Dialog>
   )
@@ -248,7 +248,7 @@ export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCan
     >
       <Field label="这块盘的保留空间" value={v} onChange={setV} hint="剩余可用空间低于它时，不再放入新数据；读、删除、回收、往外搬不受影响。" />
       <Check label="同时用比例（取较大者）：占总空间的 5%" checked={ratio} onChange={setRatio} />
-      <Kv label={90} rows={[['生效值', v ? `${v}（位置自己的设置）` : `${p.globalDefault}（沿用全局）`], ['全局默认', p.globalDefault], ['留空', '沿用全局；写 0 表示不保留']]} />
+      <Kv label={90} rows={[['生效值', v ? `${v}（这个存储位置自己的设置）` : `${p.globalDefault}（沿用全局）`], ['全局默认', p.globalDefault], ['留空', '沿用全局；写 0 表示不保留']]} />
     </Dialog>
   )
 }

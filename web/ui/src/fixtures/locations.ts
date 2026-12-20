@@ -77,7 +77,7 @@ export const wd8t: LocationInfo = {
     { at: ago(15 * DAY), text: '启用 → 只读 → 启用' },
   ],
   lastError: '读取超时：/mnt/wd8t：没有那个设备',
-  tasks: ['后台任务跳过离线位置；待删除队列 12 项，等上线后处理。'],
+  tasks: ['后台任务跳过这个离线的存储位置；待删除队列 12 项，等上线后处理。'],
 }
 
 export const cloud: LocationInfo = {

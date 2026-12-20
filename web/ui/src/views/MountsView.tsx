@@ -96,7 +96,7 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onP
                 ))}
               </div>
               <div className="row">
-                {!win && <button type="button" className="btn">新建文件夹</button>}
+                {!win && <button type="button" className="btn">新建目录</button>}
                 <button type="button" className="btn primary">选择此{win ? '盘符' : '目录'}</button>
               </div>
               <Note kind="warn">

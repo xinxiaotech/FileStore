@@ -179,7 +179,7 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
 export function ReplicaBlock({ d }: { d: FileDetail }) {
   return (
     <div>
-      <div className="label">副本所在位置</div>
+      <div className="label">副本所在的存储位置</div>
       <div className="stack" style={{ gap: 8 }}>
         {d.replicas.map((r) => (
           <div className="row" key={r.location}>
