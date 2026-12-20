@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { listDir, pathOf, toFileDetail } from '../api/files'
+import { getFileDetail, getTile, listDir, pathOf, toFileDetail } from '../api/files'
 import { takeIntent, useApp } from '../app'
 import { Overlay } from '../components/Overlay'
-import { notImplemented } from '../components/notImplemented'
 import { useLoad } from '../hooks'
-import { filterEntries, type FileFilter } from '../model/files'
+import { filterEntries, type FileFilter, type OfflineNotice } from '../model/files'
+import { firstWritten } from '../model/structure'
 import { navigate, routeHash } from '../route'
 import { UploadConflictDialog, UploadPanel } from '../views/FileDialogs'
 import { FileDetailView } from '../views/FileDetailView'
@@ -51,6 +51,15 @@ function DirPage({ path }: { path: string[] }) {
   const all = listing.data?.entries ?? []
   const entries = filterEntries(all, filter)
   const selectedEntry = entries.find((e) => e.name === selected)
+  const selectedFile = selectedEntry?.kind === 'file' ? selectedEntry.name : undefined
+  // 选中文件的放置状态和副本：读到之前边栏先显示列表里已有的（名字、大小、权限）。
+  const full = useLoad(() => (selectedFile ? getFileDetail([...path, selectedFile]) : Promise.resolve(undefined)), [path, selectedFile])
+  const detail = selectedEntry?.kind === 'file' ? (full.data?.name === selectedFile ? full.data : toFileDetail(path, selectedEntry)) : undefined
+
+  // 这个目录里有文件的数据在不可用的存储位置上：在列表上面提示。
+  const unreadable = all.filter((e) => e.unreadableAt.length > 0)
+  const offline: OfflineNotice | undefined =
+    unreadable.length > 0 ? { dir: pathOf(path), fileCount: unreadable.length, location: [...new Set(unreadable.flatMap((e) => e.unreadableAt))].join('、') } : undefined
 
   // 地址指的是一个文件：换到它的详情页。
   useEffect(() => {
@@ -121,22 +130,19 @@ function DirPage({ path }: { path: string[] }) {
         path={path}
         entries={entries}
         selected={selectedEntry?.name}
-        detail={selectedEntry?.kind === 'file' ? toFileDetail(path, selectedEntry) : undefined}
+        detail={detail}
+        offline={offline}
         onOpenDetail={() => selectedEntry && navigate('file', [...path, selectedEntry.name])}
         onEnter={(name) => navigate('files', [...path, name])}
         onOpenDir={(i) => navigate('files', path.slice(0, i))}
         onSelect={setSelected}
         filter={filter}
-        onFilter={(f) => {
-          // 接口还没有每个文件的副本状况，筛不出“有问题的”。
-          if (f.problemsOnly && all.every((e) => !e.health)) return notImplemented('只看有问题的', { reason: '接口还没有给出每个文件和目录的副本状态，分不出哪些有问题。' })
-          setFilter(f)
-        }}
+        onFilter={setFilter}
         placeholder={
           listing.data && self?.kind !== 'file' ? undefined : listing.error ? <LoadFailed what={`目录 ${pathOf(path)} `} error={listing.error} onRetry={reload} /> : <Loading what="目录" />
         }
         uploads={
-          uploads.items.length > 0 && <UploadPanel items={uploads.items} onCancel={cancel} onRetry={retry} onResolve={() => setResolving(true)} onClear={clear} notAtomic />
+          uploads.items.length > 0 && <UploadPanel items={uploads.items} onCancel={cancel} onRetry={retry} onResolve={() => setResolving(true)} onClear={clear} />
         }
         onAction={(action, name) => (action === 'upload' ? picker.current?.click() : ops.act(action, name))}
       />
@@ -148,7 +154,6 @@ function DirPage({ path }: { path: string[] }) {
             key={pending.conflicts.map((c) => c.id).join(' ')}
             dir={pending.dir}
             conflicts={pending.conflicts}
-            notAtomic
             onSkipAll={() => {
               resolve(pending.conflicts.map((c) => c.id), [])
               setResolving(false)
@@ -171,6 +176,14 @@ function FileDetailPage({ path }: { path: string[] }) {
   // 读它所在的目录：改名要查重名，移动从这个目录开始选。
   const listing = useLoad(() => listDir(dir), [dir])
   const entry = listing.data?.entries.find((e) => e.name === name)
+  const isFile = entry?.kind === 'file'
+  // 放置状态、副本和存储结构：存储位置上下线、后台补齐都会改变它们，隔一会儿重读。
+  const full = useLoad(() => (isFile ? getFileDetail(path) : Promise.resolve(undefined)), [path, isFile], 5000)
+  const structure = full.data?.structure
+  // 选中的 tile：没选过时是第一个写过的；选的那格后来没了（文件被截短）就不选。
+  const [picked, setPicked] = useState<number | null>()
+  const tileIndex = picked === null ? undefined : picked !== undefined && structure && picked < structure.tiles.length ? picked : structure ? firstWritten(structure) : undefined
+  const tile = useLoad(() => (tileIndex === undefined ? Promise.resolve(undefined) : getTile(path, tileIndex)), [path, tileIndex], 5000)
   const back = () => navigate('files', dir)
 
   // 地址指的是一个目录：换到它的列表。
@@ -204,9 +217,27 @@ function FileDetailPage({ path }: { path: string[] }) {
     )
   }
 
+  if (!full.data) {
+    return (
+      <div className="fs">
+        <p style={{ margin: '0 0 8px' }}><a href={routeHash('files', dir)}>← 返回 {pathOf(dir)}</a></p>
+        <PageHead title={name} lead={<span className="mono">{pathOf(path)}</span>} />
+        {full.error ? <LoadFailed what="文件的详情" error={full.error} onRetry={full.reload} /> : <Loading what="文件的详情" />}
+      </div>
+    )
+  }
+
   return (
     <>
-      <FileDetailView detail={toFileDetail(dir, entry)} onSelectTile={() => {}} now={now} verifyPending onBack={back} onAction={ops.act} />
+      <FileDetailView
+        detail={full.data}
+        tile={tile.data?.index === tileIndex ? tile.data : undefined}
+        onSelectTile={(i) => setPicked(i ?? null)}
+        now={now}
+        verifyPending
+        onBack={back}
+        onAction={ops.act}
+      />
       {ops.dialogs}
     </>
   )
