@@ -52,14 +52,17 @@ export const applyNothing: ApplyRulesData = {
 }
 
 /**
- * 示意用：按选中的文件粗略估出放置影响。只有“类型”和“重要度”出现在绑定的条件里，其余键的改动不换策略。
- * 重要度=高 命中第 2 条绑定（异地），要往网盘复制一份；类型=原始录像 命中第 3 条（只存一份），只会回收多出的副本，不复制。
+ * 示意用：按选中的文件粗略估出放置影响。只有改到绑定条件里的标签（类型=封面、重要度=高、类型=原始录像、用途=录制、用途=导入）才换策略。
+ * 重要度=高 命中第 2 条绑定（异地），要往网盘复制一份；类型=原始录像 命中第 3 条（不建读缓存）、用途=录制 命中第 4 条（写缓存，只影响以后的写入），都不用复制。
  * 同一个文件可能出现在几组里；这里各组的文件互不重叠，直接相加。
  */
+/** 绑定条件里用到的标签。 */
+const BOUND: [string, string][] = [['类型', '封面'], ['重要度', '高'], ['类型', '原始录像'], ['用途', '录制'], ['用途', '导入']]
+
 export function impactOf(groups: ApplyGroup[]): ApplyImpact {
   const dirs = groups.flatMap((g) => g.dirs)
-  const touches = (d: ApplyDir, key: string) => d.changes.some((c) => c.key === key)
-  const files = dirs.filter((d) => touches(d, '类型') || touches(d, '重要度')).reduce((a, d) => a + d.onCount, 0)
+  const inCondition = (key: string, value: string | null) => BOUND.some(([k, v]) => k === key && v === value)
+  const files = dirs.filter((d) => d.changes.some((c) => inCondition(c.key, c.from) || inCondition(c.key, c.to))).reduce((a, d) => a + d.onCount, 0)
   const toCloud = dirs.filter((d) => d.changes.some((c) => c.key === '重要度' && c.to === '高')).reduce((a, d) => a + d.onCount, 0)
   return { files, copyBytes: Math.round(toCloud * 0.35 * GiB), moves: toCloud ? ['外置盘 Seagate-4T → 网盘'] : [] }
 }
