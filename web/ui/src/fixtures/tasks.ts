@@ -1,7 +1,26 @@
-import type { TasksData } from '../model/tasks'
+import type { QuarantinedCopy, TasksData } from '../model/tasks'
 import { NOW } from './locations'
 
 const GiB = 1024 ** 3
+const MiB = 1024 ** 2
+const DAY = 24 * 3600_000
+
+/**
+ * 两天前那次检查隔离的 3 份损坏的副本（好副本在别的在线存储位置上）。
+ * 合同那份：它要放在一块外置盘上，WD-8T 离线，只剩 Seagate-4T，而 Seagate-4T 上就是被隔离的那份。
+ */
+const quarantinedBusy: QuarantinedCopy[] = [
+  { id: 'q1', location: '网盘', file: '/照片/2024/IMG_3310.CR3', fileCount: 1, objectId: '7c41e09a2b', reason: 'corrupt', bytes: 7.6 * MiB, at: NOW - 2 * DAY, refill: 'done' },
+  { id: 'q2', location: '外置盘 Seagate-4T', file: '/录播/2025/2025-06 直播 11.flv', fileCount: 1, objectId: 'e2093fd1c8', reason: 'corrupt', bytes: 8 * MiB, at: NOW - 2 * DAY, refill: 'waiting' },
+  { id: 'q3', location: '外置盘 Seagate-4T', file: '/文档/合同/2025-租房合同.pdf', fileCount: 2, objectId: '19bd6a7730', reason: 'corrupt', bytes: 2.3 * MiB, at: NOW - 2 * DAY, refill: 'blocked' },
+]
+
+/** 一小时前那次检查隔离的 3 份：2 份损坏、1 份丢失。 */
+const quarantinedLoss: QuarantinedCopy[] = [
+  { id: 'q4', location: '外置盘 WD-8T', file: '/照片/2023/IMG_0902.CR3', fileCount: 1, objectId: 'a80c55e41f', reason: 'corrupt', bytes: 7.9 * MiB, at: NOW - 3600_000, refill: 'waiting' },
+  { id: 'q5', location: '外置盘 WD-8T', file: '/照片/2023/IMG_0903.CR3', fileCount: 1, objectId: '3fd0b7192e', reason: 'corrupt', bytes: 7.7 * MiB, at: NOW - 3600_000, refill: 'waiting' },
+  { id: 'q6', location: '网盘', file: '/录播/2024/2024-02 直播 07.flv', fileCount: 1, objectId: 'c6e1240a9d', reason: 'missing', bytes: null, at: NOW - 3600_000, refill: 'done' },
+]
 
 export const tasksBusy: TasksData = {
   running: [
@@ -22,7 +41,9 @@ export const tasksBusy: TasksData = {
     blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },
   // 两天前检查时 WD-8T 已经离线：它上面的副本都接入不上；其余存储位置的副本数加起来是 302,663。
-  check: { good: 302_660, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 232_158, at: NOW - 2 * 24 * 3600_000, repairable: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
+  check: { good: 302_660, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 232_158, at: NOW - 2 * DAY, quarantinedNow: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
+  quarantined: quarantinedBusy,
+  repairPaused: [],
   boost: { level: 'none', scope: null, timeLimit: '开启后 1 小时自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
@@ -37,13 +58,22 @@ export const tasksIdle: TasksData = {
   running: [],
   queued: 0,
   reclaim: { ...tasksBusy.reclaim, blocked: null },
-  check: { ...tasksBusy.check, good: 534_821, corrupt: 0, missing: 0, repairable: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
+  check: { ...tasksBusy.check, good: 534_821, corrupt: 0, missing: 0, quarantinedNow: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
+  quarantined: [],
 }
 
-/** 检查发现 5 份副本有问题：3 份可修复；另外 2 份所在的 object 没有好副本，已丢失。 */
+/** 检查发现 5 份副本有问题：3 份已自动修复（隔离）；另外 2 份所在的 object 没有好副本，已丢失，记录不动。 */
 export const tasksLoss: TasksData = {
   ...tasksIdle,
-  check: { good: 534_816, corrupt: 4, missing: 1, lostObjects: 2, unreachable: 0, at: NOW - 3600_000, repairable: 3, unreachableLocations: [], lostFiles: ['/照片/2023/IMG_0815.CR3', '/录播/2023/2023-11 直播 03.flv'] },
+  check: { good: 534_816, corrupt: 4, missing: 1, lostObjects: 2, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 3, unreachableLocations: [], lostFiles: ['/照片/2023/IMG_0815.CR3', '/录播/2023/2023-11 直播 03.flv'] },
+  quarantined: quarantinedLoss,
+}
+
+/** 网盘一次丢了 12,480 份副本：自动修复暂停，这些副本没有隔离。 */
+export const tasksPaused: TasksData = {
+  ...tasksIdle,
+  check: { ...tasksIdle.check, good: 522_341, missing: 12_480, at: NOW - 3600_000 },
+  repairPaused: [{ location: '网盘', missing: 12_480 }],
 }
 
 /** 加速模式已开：延迟落盘。 */

@@ -7,12 +7,12 @@ import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsMac, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
-import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
+import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
-import { ShortenGraceDialog } from '../views/TasksView'
+import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
 import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
@@ -57,7 +57,7 @@ function InfoTipShowcase() {
 }
 
 const stories: Story[] = [
-  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、检查发现损坏。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
+  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、检查发现损坏（已自动隔离）。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
@@ -96,9 +96,10 @@ const stories: Story[] = [
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
-  { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
+  { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；两天前的检查发现 3 份损坏，已自动修复（隔离），另有一批接入不上。被隔离的副本列在下面：一份已在别处补齐，一份等待补齐，一份要删除后才能在原处补（它只能放在那块盘上）。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
-  { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份可修复；另外 2 个 object 没有好副本，已丢失。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
+  { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份已自动修复（隔离）；另外 2 个 object 没有好副本，已丢失，记录不动。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
+  { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查；确认真的丢了再照常修复。多少算大量还没定。', el: <TasksStory data={tasksPaused} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
   { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
@@ -127,6 +128,7 @@ const stories: Story[] = [
   { id: 'dlg-ni-live', group: '对话框', title: '未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('编辑文件标签')}>编辑标签</button><NotImplementedHost /></div></div> },
   { id: 'dlg-rename', group: '对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-edit-tags', group: '对话框', title: '编辑存储位置标签', desc: '逐行写键和值。改动会让匹配变化时，列出变化的条目和要搬的数据，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} plan={{ objectCount: 3102, bytes: 94 * GiB, moves: ['外置盘 WD-8T → 外置盘 Seagate-4T'] }} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-delete-quarantined', group: '对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回也认不出；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog copies={tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} global={{ size: { value: 20, unit: 'GiB' }, percent: null }} onCancel={noop} onSave={noop} /> },
   { id: 'part-infotip', group: '部件', title: '说明提示（小“i”）', desc: '用来解释界面里的状态词，触屏和键盘都能用：点一下展开，再点一下、按 Esc、点别处或焦点移走收起；鼠标移上去也会展开。不再只靠浏览器自带的悬停提示。文件详情里 tile 格子的说明（鼠标移上去立即显示）是另一种：格子太多，整个格子区共用一个说明框。', el: <InfoTipShowcase /> },
