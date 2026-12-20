@@ -127,9 +127,9 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRemount, onF
               </div>
               <Note kind="warn">
                 <b>常见失败的原因与办法</b><br />
-                没有安装 {win ? 'WinFsp' : 'FUSE'}：先安装{win ? '，并使用带 WinFsp 特性的版本' : ''}。<br />
-                没有权限：{win ? '以管理员身份运行服务' : '把用户加入 fuse 组，或用 sudo 启动服务'}。<br />
-                挂载点不空：换一个空目录。
+                {d.platform === 'windows' && <>没有安装 WinFsp：先安装，并使用带 WinFsp 特性的版本。<br />没有权限：以管理员身份运行服务。<br />盘符或目录已被占用：换一个空闲盘符，或一个还不存在的目录。</>}
+                {d.platform === 'macos' && <>没有安装 macFUSE：先安装，并在系统设置里允许它。<br />挂载点不空：换一个空目录。</>}
+                {d.platform === 'linux' && <>没有安装 FUSE：先安装。<br />没有权限：把用户加入 fuse 组，或用 sudo 启动服务。<br />挂载点不空：换一个空目录。</>}
               </Note>
             </div>
           </Card>

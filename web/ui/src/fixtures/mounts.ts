@@ -32,3 +32,6 @@ export const mountsWindows: MountsData = {
   form: { ...mountsData.form, mountpoint: 'Y:', subtree: '' },
   picker: { path: '可用盘符', entries: [{ name: 'Y:', state: 'free' }, { name: 'X:', state: 'free' }, { name: 'W:', state: 'free' }], selected: 'Y:' },
 }
+
+/** macOS：挂载前端是 macFUSE。 */
+export const mountsMac: MountsData = { ...mountsData, host: 'mac-mini', platform: 'macos', mounts: [{ ...mountsData.mounts[0], mountpoint: '/Users/user/FileStore', allowOthers: false }] }
