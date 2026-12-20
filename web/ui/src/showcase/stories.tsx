@@ -188,12 +188,14 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onMove={move}
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
+        onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setLast('删除绑定') } : undefined}
         onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: [] }], usedBy: 0 }); setLast('新建副本要求') }}
         onEditReplicaRequirement={(name) => { setEditing(replicaRequirements.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
         onReplicaRequirementDraft={setEditing}
         onSaveReplicaRequirement={() => setLast('保存副本要求')}
         onCancelReplicaRequirement={() => { setEditing(undefined); setLast('取消') }}
+        onDeleteReplicaRequirement={editing && replicaRequirements.some((x) => x.name === editing.name) ? () => { setEditing(undefined); setLast(`删除副本要求 ${editing.name}`) } : undefined}
         onEditRules={(dir) => setLast(`编辑 ${dir} 的新文件规则`)}
         onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
         onDeleteRules={(dir) => setLast(`删除失效的规则 ${dir}`)}

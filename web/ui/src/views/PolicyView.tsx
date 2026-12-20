@@ -27,6 +27,8 @@ export interface PolicyViewProps {
   onMove: (id: string, by: -1 | 1) => void
   onSave: () => void
   onCancel: () => void
+  /** 删除正在编辑的绑定；新建的绑定和文件系统级设置不给。 */
+  onDelete?: () => void
   onNewReplicaRequirement: () => void
   onEditReplicaRequirement: (name: string) => void
   /** 正在编辑的副本要求；没有就不显示编辑区。 */
@@ -34,6 +36,8 @@ export interface PolicyViewProps {
   onReplicaRequirementDraft: (d: ReplicaRequirement) => void
   onSaveReplicaRequirement: () => void
   onCancelReplicaRequirement: () => void
+  /** 删除正在编辑的副本要求；新建的不给。还被引用时按钮不可点。 */
+  onDeleteReplicaRequirement?: () => void
   onEditRules: (dir: string) => void
   /** 对这个目录下已有的文件按规则打一遍标签。 */
   onApplyRules: (dir: string) => void
@@ -208,6 +212,7 @@ export function PolicyView(p: PolicyViewProps) {
               </div>
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               <div className="row">
+                {p.onDelete && !fs && <button type="button" className="btn danger" onClick={p.onDelete}>删除这条绑定</button>}
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancel}>取消</button>
                 <button type="button" className="btn primary" disabled={p.draftNotes?.some((x) => x.kind === 'bad')} onClick={p.onSave}>保存</button>
@@ -244,7 +249,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} />}
           </div>
         </Card>
 
@@ -285,7 +290,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: ReplicaRequirement; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void }) {
+function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: { d: ReplicaRequirement; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
   return (
     <div className="stack" style={{ gap: 14, paddingTop: 16 }}>
@@ -304,10 +309,12 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: Replic
       <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
+        {onDelete && <button type="button" className="btn danger" disabled={d.usedBy > 0} onClick={onDelete}>删除这个副本要求</button>}
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" onClick={onCancel}>取消</button>
         <button type="button" className="btn primary" onClick={onSave}>保存</button>
       </div>
+      {onDelete && d.usedBy > 0 && <span className="muted">还有 {d.usedBy} 处在用（预期位置、读缓存或写缓存），改掉这些引用后才能删除。</span>}
     </div>
   )
 }
