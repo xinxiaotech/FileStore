@@ -109,6 +109,7 @@ export const cloud: LocationInfo = {
 export const oldDisk: LocationInfo = {
   ...base,
   id: '5be9…1c30',
+  history: [{ at: ago(2 * HOUR), text: '在线 → 需要处理（登录已过期）' }],
   name: '旧盘 sdb1',
   driver: '本地目录',
   tags: { media: 'hdd', disk: 'sdb' },
