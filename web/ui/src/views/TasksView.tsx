@@ -74,6 +74,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
                 <button type="button" className="btn" onClick={() => onMaintain('check-repair')} disabled={c.repairable === 0 && c.corrupt === 0}>检查并修复</button>
+                {c.repairable === 0 && c.corrupt === 0 && <span className="muted">上次检查没有发现可修复的副本</span>}
               </div>
             </div>
           </Card>
