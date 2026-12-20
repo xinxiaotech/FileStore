@@ -89,6 +89,19 @@ const btnCancel = (label: string, onClick: () => void) => (
   <button type="button" className="btn" onClick={onClick}>{label}</button>
 )
 
+/** 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。 */
+function AddSteps({ current }: { current: number }) {
+  return (
+    <ol className="row steps" style={{ gap: 6 }}>
+      {['选驱动', '配置', '名称与标签', '启用'].map((s, i) => (
+        <li key={s} aria-current={i === current ? 'step' : undefined}>
+          <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>
+        </li>
+      ))}
+    </ol>
+  )
+}
+
 /**
  * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
  * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。
@@ -111,9 +124,7 @@ export function AddLocationDialog(p: {
       tag={<Chip kind="mute">待启用</Chip>}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
-      <div className="row" style={{ gap: 6 }}>
-        <Chip kind="info">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="mute">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
-      </div>
+      <AddSteps current={0} />
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <div>
         <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
@@ -130,18 +141,16 @@ export function AddLocationDialog(p: {
 }
 
 /** 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。 */
-export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onBack: () => void; onNext: (v: { name: string; tags: string }) => void }) {
+export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onCancel: () => void; onBack: () => void; onNext: (v: { name: string; tags: string }) => void }) {
   const [name, setName] = useState(p.suggestedName)
   const [tags, setTags] = useState(p.suggestedTags)
   return (
     <Dialog
       title="添加存储位置"
       tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={() => p.onNext({ name, tags })}>下一步</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={() => p.onNext({ name, tags })}>下一步</button></>}
     >
-      <div className="row" style={{ gap: 6 }}>
-        <Chip kind="mute">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="info">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
-      </div>
+      <AddSteps current={2} />
       <Field label="名称" value={name} onChange={setName} />
       <Field label="存储位置标签" mono value={tags} onChange={setTags} placeholder="键=值，多个用逗号隔开" hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Note kind="info">

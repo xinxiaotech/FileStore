@@ -100,7 +100,7 @@ const stories: Story[] = [
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
   { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
   { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} initialDir="/mnt/new-disk" systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
-  { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags="" onBack={noop} onNext={noop} /> },
+  { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags="" onCancel={noop} onBack={noop} onNext={noop} /> },
   { id: 'dlg-labels', group: '对话框', title: '编辑文件标签', desc: '规则打的和手动打的分开标出；删掉规则打的标签试试，会提示记成“已手动移除”。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。改了规则后以前打的标签怎么办由用户选：勾上“对已有的文件应用”就按新规则重算，不勾就保持原样。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} existingFiles={6872} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
   {
