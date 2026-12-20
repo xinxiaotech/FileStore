@@ -152,6 +152,22 @@ fn browse_upload_download_delete_and_guard_rails() {
         loc.contains("\"name\":\"d1\"") && loc.contains("\"online\":true"),
         "{loc}"
     );
+    // 存储位置带着 ID 和占用的字节数（刚上传的 5000 字节只有这一份）。
+    assert!(
+        loc.contains("\"id\":\"")
+            && loc.contains("\"replica_bytes\":5000")
+            && loc.contains("\"only_copy_bytes\":5000"),
+        "{loc}"
+    );
+    let (_, st) = http(&addr, "GET", "/api/status", &[], b"");
+    let st = String::from_utf8(st).unwrap();
+    assert!(
+        st.contains(&format!("\"listen\":\"{addr}\""))
+            && st.contains("\"auth\":false")
+            && st.contains("\"tile_size\":1024")
+            && st.contains("\"mount_count\":0"),
+        "{st}"
+    );
     assert_eq!(
         http(
             &addr,
@@ -193,6 +209,46 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(
         loc.contains("\"name\":\"d2\"") && loc.contains("\"attached\":true"),
         "{loc}"
+    );
+    // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/rename?name=d2&new_name=second",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    let loc = String::from_utf8(loc).unwrap();
+    assert!(
+        loc.contains("\"name\":\"second\"") && !loc.contains("\"name\":\"d2\""),
+        "{loc}"
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/rename?name=second&new_name=d1",
+            &[X],
+            b""
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/rename?name=second&new_name=d2",
+            &[X],
+            b""
+        )
+        .0,
+        200
     );
     assert_eq!(
         http(

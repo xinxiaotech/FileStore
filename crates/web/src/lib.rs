@@ -48,8 +48,8 @@ pub struct Services {
     pub mounts: Option<Arc<dyn MountControl>>,
     /// 是否在 `/dav/` 下提供 WebDAV。
     pub webdav: bool,
-    /// 网页监听的地址（启动时给的），界面里显示。
-    pub listen: String,
+    /// 网页实际监听的地址，界面里显示；`serve` 绑定端口之后填上，创建时留空。
+    pub listen: std::sync::OnceLock<String>,
 }
 
 pub struct Server {
@@ -78,7 +78,10 @@ impl Drop for Server {
 }
 
 pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
-    spawn(addr, Arc::new(move |req| handle(&svc, req)))
+    let handler = svc.clone();
+    let server = spawn(addr, Arc::new(move |req| handle(&handler, req)))?;
+    let _ = svc.listen.set(server.addr.to_string());
+    Ok(server)
 }
 
 /// 创建文件系统的回调：参数是 tile 大小（字节）和用户在页面上改过的元数据库路径。
@@ -407,6 +410,13 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 200,
                 json::object(&[("lost", lost.to_string())]),
             ))
+        }
+        "/api/location/rename" => {
+            need_post(req)?;
+            locations::rename(&svc.meta, param(req, "name")?, param(req, "new_name")?)
+                .map_err(fs_err)?;
+            svc.live.invalidate();
+            Ok(ok())
         }
         "/api/location/tags" => {
             need_post(req)?;
@@ -830,7 +840,10 @@ fn status(svc: &Services) -> Response {
             ("webdav", svc.webdav.to_string()),
             ("host", json::string(&mounts_api::host_name())),
             ("platform", json::string(mounts_api::platform())),
-            ("listen", json::string(&svc.listen)),
+            (
+                "listen",
+                json::string(svc.listen.get().map_or("", String::as_str)),
+            ),
             ("auth", auth_configured().to_string()),
             (
                 "mount_count",
