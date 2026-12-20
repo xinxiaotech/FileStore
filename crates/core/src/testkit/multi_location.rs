@@ -10,8 +10,8 @@ use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider,
-    ReplicaRequirementClause, Selector, WriteAck,
+    CacheRequirement, Count, DesiredState, LocationInfo, Locations, ObservedState, Policy,
+    PolicyProvider, ReplicaRequirementClause, Selector, WriteAck,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -114,9 +114,9 @@ impl Multi {
         self.controls[i].set_offline(offline);
         self.edit_location(i, |l| {
             l.observed = if offline {
-                Observed::Offline
+                ObservedState::Offline
             } else {
-                Observed::Online
+                ObservedState::Online
             };
         });
     }
@@ -299,10 +299,10 @@ fn an_offline_target_does_not_lower_what_the_write_policy_asks_for() {
     assert!(m.layer.flush(id).is_err());
     // 只读和写满同样算暂时写不了。
     m.set_offline(1, false);
-    m.edit_location(1, |l| l.intent = Intent::ReadOnly);
+    m.edit_location(1, |l| l.desired = DesiredState::ReadOnly);
     assert!(m.layer.flush(id).is_err());
     m.edit_location(1, |l| {
-        l.intent = Intent::Enabled;
+        l.desired = DesiredState::Enabled;
         l.free = Some(0);
     });
     assert!(m.layer.flush(id).is_err());
@@ -327,7 +327,7 @@ fn asking_for_more_copies_than_the_expected_placement_has_means_all_of_them() {
     assert!(m.layer.flush(id).is_err());
     // 排空中的存储位置不算在预期里。
     m.set_offline(0, false);
-    m.edit_location(0, |l| l.intent = Intent::Draining);
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
     m.layer.flush(id).unwrap();
 }
 
@@ -425,7 +425,7 @@ fn a_draining_location_is_emptied_after_data_is_copied_elsewhere() {
         .copied()
         .unwrap();
     let from = (0..2).find(|i| lid(*i) == on).unwrap();
-    m.edit_location(from, |l| l.intent = Intent::Draining);
+    m.edit_location(from, |l| l.desired = DesiredState::Drained);
     m.layer.reconcile().unwrap();
     m.reclaim_everything();
     assert!(
@@ -448,7 +448,7 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
     // 不能把唯一读得到的副本删掉。
     m.set_policy(copies(1));
     m.set_offline(0, true);
-    m.edit_location(1, |l| l.intent = Intent::Draining);
+    m.edit_location(1, |l| l.desired = DesiredState::Drained);
     let r = m.layer.reconcile().unwrap();
     assert_eq!(r.removed, 0);
     assert_eq!(m.replicas().values().next().unwrap().len(), 2);
@@ -542,10 +542,10 @@ fn run(steps: &[Step]) -> Result<(), String> {
             Step::Policy(k) => m.set_policy(copies(*k)),
             Step::Offline(i, b) => m.set_offline(*i, *b),
             Step::Drain(i, b) => m.edit_location(*i, |l| {
-                l.intent = if *b {
-                    Intent::Draining
+                l.desired = if *b {
+                    DesiredState::Drained
                 } else {
-                    Intent::Enabled
+                    DesiredState::Enabled
                 }
             }),
             Step::Reconcile => {
@@ -575,7 +575,7 @@ fn run(steps: &[Step]) -> Result<(), String> {
     // 收尾：全部恢复、写出、调和到稳定，内容和副本分布都必须正确。
     for i in 0..4 {
         m.set_offline(i, false);
-        m.edit_location(i, |l| l.intent = Intent::Enabled);
+        m.edit_location(i, |l| l.desired = DesiredState::Enabled);
     }
     m.set_policy(copies(2));
     m.layer.flush(id).map_err(|e| format!("收尾 flush {e}"))?;

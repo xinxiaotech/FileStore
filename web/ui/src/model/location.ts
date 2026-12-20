@@ -11,19 +11,19 @@ export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '�
  */
 
 /** 用户想要的目标状态。 */
-export type Intent = 'pending' | 'enabled' | 'read-only' | 'offline' | 'draining'
+export type DesiredState = 'pending' | 'enabled' | 'read-only' | 'offline' | 'drained'
 
 /** 系统观察到的实际状态。 */
-export type Observation = 'online' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
+export type ObservedState = 'online' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
 
 export interface LocationInfo {
   id: string
   name: string
   driver: string
   tags: Record<string, string>
-  intent: Intent
-  observation: Observation
-  /** 排空、下线这类需要时间的意图的进度；percent 为 null 表示不知道总量。 */
+  desired: DesiredState
+  observed: ObservedState
+  /** 排空、下线这类需要时间的期望状态的进度；percent 为 null 表示不知道总量。 */
   progress?: { label: string; percent: number | null }
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
@@ -64,15 +64,15 @@ export type LocationAction =
   | 'edit-tags'
   | 'set-reserve'
 
-export const INTENT_LABEL: Record<Intent, string> = {
+export const DESIRED_LABEL: Record<DesiredState, string> = {
   pending: '待启用',
   enabled: '启用',
   'read-only': '只读',
   offline: '下线',
-  draining: '排空',
+  drained: '排空',
 }
 
-export const OBSERVATION_LABEL: Record<Observation, string> = {
+export const OBSERVED_LABEL: Record<ObservedState, string> = {
   online: '在线',
   offline: '离线',
   'needs-action': '需要处理',
@@ -114,21 +114,21 @@ export function usedPercent(l: LocationInfo): number {
   return l.free != null ? (1 - l.free / l.total) * 100 : (l.bytes / l.total) * 100
 }
 
-/** 能否往这里写：意图是启用且观察为在线；用一句话说明现在为什么不能写。能写时返回 null。 */
+/** 能否往这里写：期望状态是启用且观察状态为在线；用一句话说明现在为什么不能写。能写时返回 null。 */
 export function writeBlock(l: LocationInfo): string | null {
-  switch (l.intent) {
+  switch (l.desired) {
     case 'pending':
       return '还没有启用，不接收数据。'
     case 'read-only':
       return '已设为只读，不再放入新数据；已有数据照常可读。'
-    case 'draining':
+    case 'drained':
       return '正在排空，不再放入新数据。'
     case 'offline':
       return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'
     case 'enabled':
       break
   }
-  switch (l.observation) {
+  switch (l.observed) {
     case 'offline':
       return '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。'
     case 'needs-action':
@@ -145,15 +145,15 @@ export function writeBlock(l: LocationInfo): string | null {
 /** 当前状态下可以做的操作，按界面上出现的顺序。 */
 export function actionsOf(l: LocationInfo): LocationAction[] {
   const out: LocationAction[] = []
-  if (l.intent === 'pending') return ['enable', 'remove']
-  if (l.observation === 'needs-action') out.push('resolve')
-  // 下线的，或者意外离线的（意图不变，排空中的也一样）：都由用户上线。
-  if (l.intent === 'offline' || l.observation === 'offline') out.push('online')
-  if (l.intent === 'enabled') out.push('read-only')
-  if (l.intent === 'read-only') out.push('read-write')
-  if (l.intent === 'draining') out.push('cancel-drain')
+  if (l.desired === 'pending') return ['enable', 'remove']
+  if (l.observed === 'needs-action') out.push('resolve')
+  // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都由用户上线。
+  if (l.desired === 'offline' || l.observed === 'offline') out.push('online')
+  if (l.desired === 'enabled') out.push('read-only')
+  if (l.desired === 'read-only') out.push('read-write')
+  if (l.desired === 'drained') out.push('cancel-drain')
   else out.push('drain')
-  if (l.intent !== 'offline') out.push('take-offline')
+  if (l.desired !== 'offline') out.push('take-offline')
   out.push('remove')
   return out
 }

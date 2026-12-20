@@ -165,19 +165,19 @@ impl Policy {
     }
 }
 
-/// 用户设置的意图。
+/// 用户设置的期望状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Intent {
+pub enum DesiredState {
     Enabled,
     ReadOnly,
     /// 下线：按离线处理，已有副本仍算已满足、暂不可用。
     Offline,
     /// 排空：其上的副本不再算满足要求，会被放置到别处。
-    Draining,
+    Drained,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Observed {
+pub enum ObservedState {
     Online,
     Offline,
 }
@@ -188,8 +188,8 @@ pub struct LocationInfo {
     pub id: LocationId,
     pub name: String,
     pub tags: Tags,
-    pub intent: Intent,
-    pub observed: Observed,
+    pub desired: DesiredState,
+    pub observed: ObservedState,
     /// 可用空间；`None` 表示未知。
     pub free: Option<u64>,
 }
@@ -200,8 +200,8 @@ impl LocationInfo {
             id,
             name: name.to_string(),
             tags: Tags::new(),
-            intent: Intent::Enabled,
-            observed: Observed::Online,
+            desired: DesiredState::Enabled,
+            observed: ObservedState::Online,
             free: None,
         }
     }
@@ -211,14 +211,16 @@ impl LocationInfo {
         self
     }
 
-    /// 能接受新写入：意图是启用、在线、还有空间。
+    /// 能接受新写入：期望状态是启用、在线、还有空间。
     pub fn writable(&self) -> bool {
-        self.intent == Intent::Enabled && self.observed == Observed::Online && self.free != Some(0)
+        self.desired == DesiredState::Enabled
+            && self.observed == ObservedState::Online
+            && self.free != Some(0)
     }
 
     /// 其上的已有副本现在读得到。
     pub fn available(&self) -> bool {
-        self.observed == Observed::Online && self.intent != Intent::Offline
+        self.observed == ObservedState::Online && self.desired != DesiredState::Offline
     }
 }
 
@@ -410,7 +412,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
     for (ri, req) in policy.expected_placement.iter().enumerate() {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (li, loc) in locations.iter().enumerate() {
-            if loc.intent == Intent::Draining || !req.selector.matches(&loc.tags) {
+            if loc.desired == DesiredState::Drained || !req.selector.matches(&loc.tags) {
                 continue;
             }
             let key = match &req.spread_by {
@@ -522,10 +524,10 @@ pub fn expected_copies(policy: &Policy, locations: &[LocationInfo]) -> usize {
         .iter()
         .cloned()
         .map(|mut l| {
-            if l.intent != Intent::Draining {
-                l.intent = Intent::Enabled;
+            if l.desired != DesiredState::Drained {
+                l.desired = DesiredState::Enabled;
             }
-            l.observed = Observed::Online;
+            l.observed = ObservedState::Online;
             l.free = None;
             l
         })
@@ -681,7 +683,7 @@ mod tests {
     #[test]
     fn offline_replicas_still_count_but_are_reported_unavailable() {
         let mut a = loc(1);
-        a.observed = Observed::Offline;
+        a.observed = ObservedState::Offline;
         let b = loc(2);
         let p = plan(
             &policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]),
@@ -696,7 +698,7 @@ mod tests {
     #[test]
     fn draining_replicas_are_replaced_elsewhere_and_become_surplus() {
         let mut a = loc(1);
-        a.intent = Intent::Draining;
+        a.desired = DesiredState::Drained;
         let b = loc(2);
         let p = plan(
             &policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]),
@@ -710,7 +712,7 @@ mod tests {
     #[test]
     fn read_only_and_full_locations_take_no_new_replicas() {
         let mut a = loc(1);
-        a.intent = Intent::ReadOnly;
+        a.desired = DesiredState::ReadOnly;
         let mut b = loc(2);
         b.free = Some(0);
         let c = loc(3);
@@ -726,7 +728,7 @@ mod tests {
     fn all_waits_for_an_offline_location_instead_of_giving_up() {
         let a = loc(1);
         let mut b = loc(2);
-        b.observed = Observed::Offline;
+        b.observed = ObservedState::Offline;
         let p = plan(
             &policy(vec![ReplicaRequirementClause::all_of(Selector::any())]),
             &[a, b],
@@ -758,16 +760,16 @@ mod tests {
             prop::option::of(0u8..2),
             prop::option::of(0u8..2),
             prop::sample::select(vec![
-                Intent::Enabled,
-                Intent::Enabled,
-                Intent::ReadOnly,
-                Intent::Offline,
-                Intent::Draining,
+                DesiredState::Enabled,
+                DesiredState::Enabled,
+                DesiredState::ReadOnly,
+                DesiredState::Offline,
+                DesiredState::Drained,
             ]),
             any::<bool>(),
             prop::option::of(0u64..4),
         )
-            .prop_map(move |(media, disk, intent, online, free)| {
+            .prop_map(move |(media, disk, desired, online, free)| {
                 let mut l = loc(n);
                 if let Some(m) = media {
                     l = l.tag("media", if m == 0 { "ssd" } else { "hdd" });
@@ -775,11 +777,11 @@ mod tests {
                 if let Some(d) = disk {
                     l = l.tag("disk", if d == 0 { "a" } else { "b" });
                 }
-                l.intent = intent;
+                l.desired = desired;
                 l.observed = if online {
-                    Observed::Online
+                    ObservedState::Online
                 } else {
-                    Observed::Offline
+                    ObservedState::Offline
                 };
                 l.free = free;
                 l
@@ -812,7 +814,7 @@ mod tests {
             let Some(ri) = a else { continue };
             let (l, r) = (&locs[li], &reqs[*ri]);
             let has = existing.contains(&l.id);
-            if l.intent == Intent::Draining
+            if l.desired == DesiredState::Drained
                 || !r.selector.matches(&l.tags)
                 || (!has && !l.writable())
             {
@@ -831,7 +833,7 @@ mod tests {
                         .iter()
                         .enumerate()
                         .filter(|(_, l)| {
-                            l.intent != Intent::Draining && r.selector.matches(&l.tags)
+                            l.desired != DesiredState::Drained && r.selector.matches(&l.tags)
                         })
                         .map(|(li, l)| match &r.spread_by {
                             Some(k) => l.tags.get(k).map_or(format!("u{li}"), |v| format!("v{v}")),

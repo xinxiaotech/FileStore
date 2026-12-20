@@ -11,7 +11,7 @@ import {
   type LocationInfo,
 } from '../model/location'
 import { clauseRefText } from './clause'
-import { IntentChip, ObservationChips } from './LocationChips'
+import { DesiredChip, ObservedChips } from './LocationChips'
 import { Bar, Card, Chip, InfoTip, Note, TagChip } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
@@ -44,7 +44,7 @@ export function LocationsView(p: LocationsViewProps) {
         <div>
           <h1>存储位置</h1>
           <p className="lead">
-            一块盘、一个分区或一个网盘。意图是你想让它怎样，观察是系统看到的实际情况；能否写入取决于两者。
+            一块盘、一个分区或一个网盘。期望状态是你想让它怎样，观察状态是系统看到的实际情况；能否写入取决于两者。
           </p>
         </div>
         <button type="button" className="btn primary" onClick={p.onAdd}>添加存储位置</button>
@@ -61,10 +61,10 @@ export function LocationsView(p: LocationsViewProps) {
                 <thead>
                   <tr>
                     <th>名称 · 驱动 · 标签</th>
-                    <th><InfoTip label="意图">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
-                    <th><InfoTip label="观察">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
+                    <th>期望状态 <InfoTip label="期望状态">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
+                    <th>观察状态 <InfoTip label="观察状态">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
                     <th>空间</th>
-                    <th><InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
+                    <th>唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -76,11 +76,11 @@ export function LocationsView(p: LocationsViewProps) {
                           {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '没有标签'}
                         </div>
                       </td>
-                      <td><IntentChip l={l} /></td>
-                      <td><ObservationChips l={l} now={p.now} /></td>
+                      <td><DesiredChip l={l} /></td>
+                      <td><ObservedChips l={l} now={p.now} /></td>
                       <td>
                         <div className="muted" style={{ marginBottom: 4 }}>{spaceText(l)}</div>
-                        <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
+                        <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
                       </td>
                       <td>{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
                     </tr>
@@ -101,9 +101,9 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
   const unique = l.uniqueBytes > 0
   return (
     <div className="cols">
-      <Card title={`${l.name} 的详情`} right={<ObservationChips l={l} now={now} />}>
+      <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
         <div className="stack" style={{ gap: 16 }}>
-          {why && <Note kind={l.observation === 'offline' ? 'bad' : 'warn'}>
+          {why && <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
               <b>为什么现在不能写入：</b>
               {why}
             </Note>}
@@ -119,12 +119,12 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dt>匹配的副本要求</dt>
             <dd>
               {l.matched.length ? l.matched.map((m) => <div key={clauseRefText(m)}>{clauseRefText(m)}</div>) : <span className="muted">没有副本要求匹配到它</span>}
-              {l.matched.length > 0 && l.intent === 'draining' && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
+              {l.matched.length > 0 && l.desired === 'drained' && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
             </dd>
           </dl>
           <div>
             <div className="label">容量</div>
-            <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
+            <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
               {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)} · {l.objectCount.toLocaleString()} 个 object
             </div>

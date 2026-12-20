@@ -12,7 +12,7 @@ export interface Status {
 export interface Location {
   name: string
   driver: string
-  intent: 'enabled' | 'read-only' | 'offline' | 'draining'
+  desired: 'enabled' | 'read-only' | 'offline' | 'drained'
   tags: Record<string, string>
   online: boolean
   attached: boolean

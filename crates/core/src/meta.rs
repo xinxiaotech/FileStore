@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS location(
     config TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     tags TEXT NOT NULL DEFAULT '',
-    intent TEXT NOT NULL DEFAULT 'enabled'
+    desired TEXT NOT NULL DEFAULT 'enabled'
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +160,16 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
             "DROP INDEX IF EXISTS slices_by_tile;
              DROP INDEX IF EXISTS slices_by_object;
              DROP INDEX IF EXISTS dentries_ino;",
+        )?;
+    }
+    // 版本 5：存储位置的“意图”改叫“期望状态”，排空的值从进行时改成目标状态。
+    if (1..5).contains(&from)
+        && has_table(&tx, "location")?
+        && has_column(&tx, "location", "intent")?
+    {
+        tx.execute_batch(
+            "ALTER TABLE location RENAME COLUMN intent TO desired;
+             UPDATE location SET desired='drained' WHERE desired='draining';",
         )?;
     }
     tx.commit()?;
@@ -424,6 +434,40 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, replicas, dentries), (SCHEMA_VERSION, 1, 1));
+    }
+
+    #[test]
+    fn a_version_4_database_gets_the_desired_state_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 4 的 location 表：期望状态那一列叫 intent，排空存成 draining。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', intent TEXT NOT NULL DEFAULT 'enabled');
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'draining');
+                 INSERT INTO location VALUES(x'02', 'b', 'local', '', 2, '', 'read-only');
+                 PRAGMA user_version=4;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, desired): (i64, Vec<String>) = m
+            .with(|c| {
+                let mut st = c.prepare("SELECT desired FROM location ORDER BY name")?;
+                let d = st
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                Ok((c.query_row("PRAGMA user_version", [], |r| r.get(0))?, d))
+            })
+            .unwrap();
+        assert_eq!(
+            (v, desired),
+            (SCHEMA_VERSION, vec!["drained".into(), "read-only".into()])
+        );
     }
 
     #[test]

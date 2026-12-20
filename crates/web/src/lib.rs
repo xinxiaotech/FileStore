@@ -24,7 +24,7 @@ use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::{parent_of, resolve};
 use filestore_core::naming::{Attr, Ctx, Fs, Ino, Kind, ROOT, SetAttr};
-use filestore_core::placement::{Locations, Observed, Tags};
+use filestore_core::placement::{Locations, ObservedState, Tags};
 use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -359,11 +359,11 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 json::array(ev.iter().map(|e| json::string(e)).collect()),
             ))
         }
-        "/api/location/intent" => {
+        "/api/location/desired" => {
             need_post(req)?;
-            let intent = locations::parse_intent(param(req, "intent")?)
-                .ok_or_else(|| bad("意图只能是 enabled、read-only、offline、draining"))?;
-            locations::set_intent(&svc.meta, param(req, "name")?, intent).map_err(fs_err)?;
+            let desired = locations::parse_desired(param(req, "desired")?)
+                .ok_or_else(|| bad("期望状态只能是 enabled、read-only、offline、drained"))?;
+            locations::set_desired(&svc.meta, param(req, "name")?, desired).map_err(fs_err)?;
             svc.live.invalidate();
             Ok(ok())
         }
@@ -804,7 +804,7 @@ fn status(svc: &Services) -> Response {
     let locs = svc.live.locations();
     let online = locs
         .iter()
-        .filter(|l| l.observed == Observed::Online)
+        .filter(|l| l.observed == ObservedState::Online)
         .count();
     Response::json(
         200,
@@ -846,7 +846,7 @@ fn locations_json(svc: &Services) -> String {
         out.push(json::object(&[
             ("name", json::string(&r.name)),
             ("driver", json::string(&r.driver)),
-            ("intent", json::string(locations::intent_name(r.intent))),
+            ("desired", json::string(locations::desired_name(r.desired))),
             ("tags", format!("{{{}}}", tags.join(","))),
             (
                 "online",

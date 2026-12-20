@@ -1,8 +1,8 @@
 import { size, span } from '../format'
-import { INTENT_LABEL, reserveHit, spaceText, usedPercent } from '../model/location'
+import { DESIRED_LABEL, reserveHit, spaceText, usedPercent } from '../model/location'
 import type { OverviewData } from '../model/overview'
 import type { PageId } from '../model/shell'
-import { IntentChip, ObservationChips } from './LocationChips'
+import { DesiredChip, ObservedChips } from './LocationChips'
 import { Bar, Card, Chip, Kv, PageHead, Stat } from './parts'
 
 export interface OverviewViewProps {
@@ -61,14 +61,14 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                   <div className="muted">{l.driver}</div>
                 </div>
                 <div style={{ width: 120 }}>
-                  <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
+                  <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
                   <div className="muted" style={{ marginTop: 4 }}>
-                    {l.intent === 'draining' ? (l.progress?.label ?? INTENT_LABEL[l.intent]) : spaceText(l)}
+                    {l.desired === 'drained' ? (l.progress?.label ?? DESIRED_LABEL[l.desired]) : spaceText(l)}
                   </div>
                 </div>
                 <div className="stack" style={{ width: 130, gap: 4, alignItems: 'flex-end', textAlign: 'right' }}>
-                  {l.intent !== 'enabled' && <IntentChip l={l} />}
-                  <ObservationChips l={l} now={now} />
+                  {l.desired !== 'enabled' && <DesiredChip l={l} />}
+                  <ObservedChips l={l} now={now} />
                 </div>
               </div>
             ))}

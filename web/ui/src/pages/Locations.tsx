@@ -4,21 +4,21 @@ import { ask } from '../components/dialog'
 import { DirPicker } from '../components/DirPicker'
 import { useLoad, type Notify } from '../common'
 
-const INTENT_LABEL = { enabled: '启用', 'read-only': '只读', offline: '离线', draining: '排空' } as const
+const DESIRED_LABEL = { enabled: '启用', 'read-only': '只读', offline: '离线', drained: '排空' } as const
 
 export function Locations({ notify }: { notify: Notify }) {
   const { data, error, reload } = useLoad(() => api<Location[]>('/api/locations'), 5000)
-  const setIntent = async (l: Location, intent: Location['intent']) => {
+  const setDesired = async (l: Location, desired: Location['desired']) => {
     const warn =
-      intent === 'offline'
-        ? `把 ${l.name} 设为离线意图：系统不会再读写它，数据只剩它一份的文件会读不到。继续？`
-        : intent === 'draining'
+      desired === 'offline'
+        ? `把 ${l.name} 设为离线：系统不会再读写它，数据只剩它一份的文件会读不到。继续？`
+        : desired === 'drained'
           ? `排空 ${l.name}：系统会把它上面的数据按预期位置搬到别处，并不再往里写新数据。继续？`
           : null
     if (warn && !(await ask.confirm(warn, { danger: true }))) return
     try {
-      await post('/api/location/intent', { name: l.name, intent })
-      notify(`${l.name} 的意图已设为 ${INTENT_LABEL[intent]}`)
+      await post('/api/location/desired', { name: l.name, desired })
+      notify(`${l.name} 的期望状态已设为 ${DESIRED_LABEL[desired]}`)
     } catch (e) {
       notify((e as Error).message, true)
     }
@@ -34,7 +34,7 @@ export function Locations({ notify }: { notify: Notify }) {
       { match: l.name, danger: true },
     )
     if (typed === null) return
-    const strict = l.intent === 'enabled' || l.intent === 'read-only' || l.replica_count > 0 || l.pending_delete_count > 0
+    const strict = l.desired === 'enabled' || l.desired === 'read-only' || l.replica_count > 0 || l.pending_delete_count > 0
     let force = false
     if (strict) {
       if (!(await ask.confirm(`${l.name} 还在使用中或还没排空。强制移除会丢掉这里的副本记录。确定？`, { danger: true }))) return
@@ -67,12 +67,12 @@ export function Locations({ notify }: { notify: Notify }) {
   return (
     <>
       <p className="muted">
-        意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按预期位置搬走；离线意图让系统不再使用它。
+        期望状态是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按预期位置搬走；设为离线让系统不再使用它。
       </p>
       <table>
         <thead>
           <tr>
-            {['名称', '驱动', '状态', '意图', '标签', '副本', '可用 / 总空间', '最近错误', '操作'].map((t) => (
+            {['名称', '驱动', '状态', '期望状态', '标签', '副本', '可用 / 总空间', '最近错误', '操作'].map((t) => (
               <th key={t}>{t}</th>
             ))}
           </tr>
@@ -88,7 +88,7 @@ export function Locations({ notify }: { notify: Notify }) {
                 </span>
               </td>
               <td>
-                <span className={'badge' + (l.intent === 'enabled' ? '' : ' warn')}>{INTENT_LABEL[l.intent]}</span>
+                <span className={'badge' + (l.desired === 'enabled' ? '' : ' warn')}>{DESIRED_LABEL[l.desired]}</span>
               </td>
               <td>
                 {Object.entries(l.tags)
@@ -101,7 +101,7 @@ export function Locations({ notify }: { notify: Notify }) {
               <td title="只有这一份的 object 数">
                 {l.replica_count}
                 {l.only_copy_count > 0 && <span className="warn"> （{l.only_copy_count} 个只有这一份）</span>}
-                {l.intent === 'draining' && l.replica_count === 0 && l.pending_delete_count > 0 && (
+                {l.desired === 'drained' && l.replica_count === 0 && l.pending_delete_count > 0 && (
                   <span className="muted"> 已搬空，{l.pending_delete_count} 个文件等待回收</span>
                 )}
               </td>
@@ -115,11 +115,11 @@ export function Locations({ notify }: { notify: Notify }) {
               </td>
               <td className="bad">{l.error ?? ''}</td>
               <td>
-                {(Object.keys(INTENT_LABEL) as Location['intent'][])
-                  .filter((i) => i !== l.intent)
+                {(Object.keys(DESIRED_LABEL) as Location['desired'][])
+                  .filter((i) => i !== l.desired)
                   .map((i) => (
-                    <button key={i} className={i === 'offline' || i === 'draining' ? 'danger' : ''} onClick={() => setIntent(l, i)}>
-                      {INTENT_LABEL[i]}
+                    <button key={i} className={i === 'offline' || i === 'drained' ? 'danger' : ''} onClick={() => setDesired(l, i)}>
+                      {DESIRED_LABEL[i]}
                     </button>
                   ))}
                 <button className="danger" onClick={() => remove(l)}>移除</button>
