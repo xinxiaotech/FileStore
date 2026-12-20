@@ -8,7 +8,7 @@ const GiB = 1024 ** 3
 const inUse = [ssd, seagate, wd8t, cloud, oldDisk]
 /** 选择器现在匹配到的存储位置；排空中的列出来但注明不算。 */
 export function matchingLocations(selector: string): string[] {
-  return inUse.filter((l) => selectorMatches(selector, l.tags)).map((l) => (l.intent === 'draining' ? `${l.name}（排空中，不算）` : l.name))
+  return inUse.filter((l) => selectorMatches(selector, l.tags)).map((l) => (l.desired === 'drained' ? `${l.name}（排空中，不算）` : l.name))
 }
 
 export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r) => ({

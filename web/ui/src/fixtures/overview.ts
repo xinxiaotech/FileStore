@@ -11,7 +11,7 @@ const space = (ls: LocationInfo[]) => ({
 })
 
 /** 刚创建的文件系统里唯一的存储位置：新盘，已启用，还没有数据。 */
-const firstDisk: LocationInfo = { ...fresh, intent: 'enabled' }
+const firstDisk: LocationInfo = { ...fresh, desired: 'enabled' }
 
 export const overviewBusy: OverviewData = {
   quickStart: null,
