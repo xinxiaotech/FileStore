@@ -6,8 +6,9 @@ import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
-import { settingsData, settingsRemote } from '../fixtures/settings'
+import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
+import { WebdavHelpDialog } from '../views/SettingsView'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
@@ -151,6 +152,9 @@ const stories: Story[] = [
   { id: 'dlg-mount-mkdir', group: '挂载 · 对话框', title: '选挂载点时新建目录', desc: '建在服务器上正在浏览的目录里；名字为空、含分隔符、和已有的重名时不能新建。', bare: true, el: <NewMountDirDialog host="nas-home" parent="/mnt" siblings={['filestore', 'build', 'archive', 'backup-old']} onCancel={noop} onCreate={noop} /> },
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
+  { id: 'set-unnamed', group: '设置', title: '没有起名字、从未备份', desc: '名称处写“（没有起名字）”；所有者写成 UID:GID。', el: <SettingsStory data={settingsUnnamed} /> },
+  { id: 'dlg-webdav', group: '设置 · 对话框', title: 'WebDAV 使用说明', desc: '地址、登录用哪一组、由启动参数决定。', bare: true, el: <WebdavHelpDialog address="http://127.0.0.1:8080/dav/" enabled auth={false} onClose={noop} /> },
+  { id: 'dlg-webdav-off', group: '设置 · 对话框', title: 'WebDAV 使用说明（没有开启）', desc: '说明怎么开启。', bare: true, el: <WebdavHelpDialog address="https://nas.example/dav/" enabled={false} auth onClose={noop} /> },
   { id: 'shell-lost', group: '通用', title: '连不上常驻进程', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
   { id: 'shell-notices', group: '通用', title: '操作结果', desc: '页面顶部列出刚做的操作的结果：成功的几秒后自己消失，失败的写明原因，留着直到关掉（点“关闭”试试）。', el: <ShellStory state="notices" /> },
   { id: 'page-loading', group: '通用', title: '读取中', desc: '', el: <ShellStory state="loading" /> },
