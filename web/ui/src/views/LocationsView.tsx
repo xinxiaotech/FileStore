@@ -12,7 +12,7 @@ import {
 } from '../model/location'
 import { clauseRefText } from './clause'
 import { IntentChip, ObservationChips } from './LocationChips'
-import { Bar, Card, Chip, Note, TagChip } from './parts'
+import { Bar, Card, Chip, InfoTip, Note, TagChip } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -61,10 +61,10 @@ export function LocationsView(p: LocationsViewProps) {
                 <thead>
                   <tr>
                     <th>名称 · 驱动 · 标签</th>
-                    <th>意图</th>
-                    <th>观察</th>
+                    <th><InfoTip label="意图">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
+                    <th><InfoTip label="观察">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
                     <th>空间</th>
-                    <th>唯一副本</th>
+                    <th><InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>
                 <tbody>
