@@ -28,6 +28,8 @@ export interface CheckResult {
   unreachable: number
   /** 没有任何好副本、也没有接入不上的副本的 object：数据已无法找回。 */
   lostObjects: number
+  /** 丢失的 object 涉及的文件路径。 */
+  lostFiles: string[]
   /** 上次检查是什么时候（毫秒时间戳）。 */
   at: number | null
   /** 损坏或丢失的副本里，这个 object 另有一份好副本、因而可以修复的。 */
