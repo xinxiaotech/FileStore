@@ -1,22 +1,16 @@
-import { dateTime, size, span } from '../format'
+import { dateTime, size } from '../format'
 import {
   ACTION_LABEL,
-  INTENT_LABEL,
-  OBSERVATION_LABEL,
   actionsOf,
   reserveHit,
   usedPercent,
   writeBlock,
-  type Intent,
   type LocationAction,
   type LocationInfo,
-  type Observation,
 } from '../model/location'
 import { clauseRefText } from './clause'
-import { Bar, Card, Chip, Note, type Kind } from './parts'
-
-const INTENT_KIND: Record<Intent, Kind> = { pending: 'mute', enabled: 'ok', 'read-only': 'info', offline: 'mute', draining: 'info' }
-const OBS_KIND: Record<Observation, Kind> = { online: 'ok', offline: 'bad', 'needs-action': 'warn', 'read-only': 'info', degraded: 'warn' }
+import { IntentChip, ObservationChips } from './LocationChips'
+import { Bar, Card, Chip, Note } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -26,21 +20,6 @@ function Tags({ tags }: { tags: Record<string, string> }) {
       {e.map(([k, v]) => (
         <Chip key={k} kind="mute">{`${k}=${v}`}</Chip>
       ))}
-    </span>
-  )
-}
-
-function IntentChip({ l }: { l: LocationInfo }) {
-  const p = l.progress?.percent
-  return <Chip kind={INTENT_KIND[l.intent]}>{INTENT_LABEL[l.intent] + (l.intent === 'draining' && p != null ? ` ${p}%` : '')}</Chip>
-}
-
-function ObservationChips({ l, now }: { l: LocationInfo; now: number }) {
-  const since = l.since && l.observation !== 'online' ? ` ${span(now - l.since)}` : ''
-  return (
-    <span className="row" style={{ gap: 6 }}>
-      <Chip kind={OBS_KIND[l.observation]}>{OBSERVATION_LABEL[l.observation] + since}</Chip>
-      {reserveHit(l) && <Chip kind="warn">触到保留空间</Chip>}
     </span>
   )
 }

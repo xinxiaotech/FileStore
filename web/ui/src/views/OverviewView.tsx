@@ -1,7 +1,8 @@
 import { size, span } from '../format'
-import { INTENT_LABEL, OBSERVATION_LABEL, reserveHit, usedPercent, type LocationInfo } from '../model/location'
+import { INTENT_LABEL, reserveHit, usedPercent } from '../model/location'
 import type { OverviewData } from '../model/overview'
 import type { PageId } from '../model/shell'
+import { IntentChip, ObservationChips } from './LocationChips'
 import { Bar, Card, Chip, Kv, PageHead, Stat } from './parts'
 
 export interface OverviewViewProps {
@@ -11,14 +12,6 @@ export interface OverviewViewProps {
   onUpload: () => void
   onAddLocation: () => void
   onBackup: () => void
-}
-
-function stateChip(l: LocationInfo, now: number) {
-  if (l.intent === 'draining') return <Chip kind="info">{`排空${l.progress?.percent != null ? ` ${l.progress.percent}%` : ''}`}</Chip>
-  if (l.observation === 'offline') return <Chip kind="bad">{`离线${l.since ? ` ${span(now - l.since)}` : ''}`}</Chip>
-  if (l.observation === 'needs-action') return <Chip kind="warn">需要处理</Chip>
-  if (reserveHit(l)) return <Chip kind="warn">在线 · 触到保留</Chip>
-  return <Chip kind="ok">{OBSERVATION_LABEL[l.observation]}</Chip>
 }
 
 export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBackup }: OverviewViewProps) {
@@ -73,7 +66,10 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                     {l.intent === 'draining' ? (l.progress?.label ?? INTENT_LABEL[l.intent]) : `已用 ${size(l.bytes)} / ${size(l.total)}`}
                   </div>
                 </div>
-                <div style={{ width: 120, textAlign: 'right' }}>{stateChip(l, now)}</div>
+                <div className="stack" style={{ width: 130, gap: 4, alignItems: 'flex-end', textAlign: 'right' }}>
+                  {l.intent !== 'enabled' && <IntentChip l={l} />}
+                  <ObservationChips l={l} now={now} />
+                </div>
               </div>
             ))}
           </Card>
