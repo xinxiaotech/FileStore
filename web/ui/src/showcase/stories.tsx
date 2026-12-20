@@ -22,7 +22,7 @@ import type { SettingsData } from '../model/settings'
 import type { DaemonInfo, PageId } from '../model/shell'
 import type { MaintainAction, TasksData } from '../model/tasks'
 import { AppShell, type AppShellProps } from '../views/AppShell'
-import { CreateView, type CreateForm } from '../views/CreateView'
+import { CreateView, type CreateForm, type CreateViewProps } from '../views/CreateView'
 import { FilesView } from '../views/FilesView'
 import { LocationsView } from '../views/LocationsView'
 import { MountsView } from '../views/MountsView'
@@ -304,9 +304,9 @@ export function SettingsStory({ data }: { data: SettingsData }) {
   )
 }
 
-export function CreateStory() {
-  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner: 'user', tileSize: '64 MiB' })
-  return <CreateView form={form} onForm={setForm} onCreate={() => {}} />
+export function CreateStory({ busy, error, pathEditable, owner = '' }: Pick<CreateViewProps, 'busy' | 'error' | 'pathEditable'> & { owner?: string }) {
+  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner, tileSize: '64 MiB' })
+  return <CreateView form={form} onForm={setForm} onCreate={() => {}} busy={busy} error={error} pathEditable={pathEditable} />
 }
 
 /** 对已有文件应用的确认页：勾选在这里记着，改了选择后放置影响稍后重算。 */
