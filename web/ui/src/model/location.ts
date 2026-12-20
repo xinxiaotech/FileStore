@@ -54,6 +54,10 @@ export interface LocationInfo {
   /** 状态历史；后端还没有时不给。 */
   history?: { at: number; text: string }[]
   lastError: string | null
+  /** 这个错误发生的时间（毫秒）；不知道时不给或为 null。 */
+  lastErrorAt?: number | null
+  /** 出错之后的操作已经成功了：错误留着给人看，但不再算需要注意的事。 */
+  lastErrorResolved?: boolean
   /** 进行中的任务和排队的待删除项，一句话一条；后端还没有时不给。 */
   tasks?: string[]
   /** 把它用作写缓存的绑定，例如“第 4 条绑定（用途=录制）”；它不接收新数据时，这些文件改为直接写持久副本。没有就不写。 */

@@ -20,6 +20,10 @@ export interface ApiLocation {
   total: number | null
   free: number | null
   error: string | null
+  /** 这个错误发生的时间（毫秒）；启动时没接入的原因没有时间，为 null。 */
+  errorAt: number | null
+  /** 出错之后的操作已经成功了，这个问题过去了。 */
+  errorResolved: boolean
 }
 
 /**
@@ -44,6 +48,8 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
     lastError: l.error,
+    lastErrorAt: l.errorAt,
+    lastErrorResolved: l.errorResolved,
   }
 }
 

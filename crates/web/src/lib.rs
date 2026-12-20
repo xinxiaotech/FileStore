@@ -817,6 +817,7 @@ fn locations_json(svc: &Services) -> String {
             .find(|(n, _)| *n == r.name)
             .map(|(_, p)| p.clone());
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
+        let last_error = health.as_ref().and_then(|h| h.last_error());
         let tags: Vec<String> = r
             .tags
             .iter()
@@ -842,10 +843,19 @@ fn locations_json(svc: &Services) -> String {
             ("free", json::opt_u64(free)),
             (
                 "error",
-                health
-                    .and_then(|h| h.last_error())
+                last_error
+                    .as_ref()
+                    .map(|e| e.message.clone())
                     .or(problem)
                     .map_or("null".into(), |e| json::string(&e)),
+            ),
+            (
+                "error_at",
+                json::opt_u64(last_error.as_ref().map(|e| e.at_ms)),
+            ),
+            (
+                "error_resolved",
+                last_error.as_ref().is_some_and(|e| e.resolved).to_string(),
             ),
         ]));
     }

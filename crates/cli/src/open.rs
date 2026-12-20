@@ -157,7 +157,7 @@ pub(crate) fn print_locations(o: &Opened) {
             space.0.map_or("未知".into(), |v| v.to_string()),
             space.1.map_or("未知".into(), |v| v.to_string()),
             h.and_then(|h| h.last_error())
-                .map(|e| format!("  最近错误：{e}"))
+                .map(|e| format!("  最近错误：{}", e.message))
                 .unwrap_or_default()
         );
     }

@@ -315,7 +315,8 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(
         loc.contains("\"id\":\"")
             && loc.contains("\"replica_bytes\":5000")
-            && loc.contains("\"only_copy_bytes\":5000"),
+            && loc.contains("\"only_copy_bytes\":5000")
+            && loc.contains("\"error\":null,\"error_at\":null,\"error_resolved\":false"),
         "{loc}"
     );
     let (_, st) = http(&addr, "GET", "/api/status", &[], b"");

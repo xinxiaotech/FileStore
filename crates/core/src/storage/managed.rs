@@ -35,9 +35,22 @@ struct HealthState {
     failure_count: u32,
     offline_since: Option<Instant>,
     last_attempt: Option<Instant>,
-    last_error: Option<String>,
+    last_error: Option<LastError>,
     total: Option<u64>,
     free: Option<u64>,
+}
+
+/// 最近一次出错。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastError {
+    pub message: String,
+    /// 出错的时间：自 UNIX 纪元起的毫秒数。
+    pub at_ms: u64,
+    /// 之后的操作已经成功，说明这个问题过去了：访问不到之类的错误，之后任何一次成功都算；
+    /// 空间不足、只读这类写不进去的错误，要之后有一次写成功才算。
+    pub resolved: bool,
+    /// 是不是写不进去的那一类。
+    write_only: bool,
 }
 
 /// 一个存储位置的运行状态，可以在驱动实例之外读取（存储位置视图、界面）。
@@ -60,7 +73,7 @@ impl Health {
             .map(|t| t.elapsed())
     }
 
-    pub fn last_error(&self) -> Option<String> {
+    pub fn last_error(&self) -> Option<LastError> {
         self.state.lock().unwrap().last_error.clone()
     }
 
@@ -96,13 +109,15 @@ impl ManagedStore {
 
     /// 后台探测：离线与否都真的调用一次 `stat`，更新状态和空间。
     pub fn probe(&self) {
-        let r = self.call(true, |s| s.stat());
+        let r = self.call(true, false, |s| s.stat());
         self.remember_space(&r);
     }
 
+    /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。
     fn call<T>(
         &self,
         force: bool,
+        write: bool,
         op: impl FnOnce(&dyn ObjectStore) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         {
@@ -127,7 +142,7 @@ impl ManagedStore {
         let result = op(self.inner.as_ref());
         *self.in_flight.lock().unwrap() -= 1;
         self.freed.notify_one();
-        self.record(&result);
+        self.record(&result, write);
         result
     }
 
@@ -139,12 +154,25 @@ impl ManagedStore {
         }
     }
 
-    fn record<T>(&self, result: &Result<T, StorageError>) {
+    fn record<T>(&self, result: &Result<T, StorageError>, write: bool) {
         let mut h = self.health.state.lock().unwrap();
+        let failed = |e: &StorageError, write_only: bool| LastError {
+            message: e.to_string(),
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            resolved: false,
+            write_only,
+        };
         match result {
             Ok(_) => {
                 h.failure_count = 0;
                 h.offline_since = None;
+                if let Some(e) = &mut h.last_error
+                    && (write || !e.write_only)
+                {
+                    e.resolved = true;
+                }
             }
             // 访问不到或临时错误才算健康问题；找不到、已存在这类是正常的业务结果。
             Err(
@@ -153,13 +181,13 @@ impl ManagedStore {
                 | StorageError::NeedsAttention(_)),
             ) => {
                 h.failure_count += 1;
-                h.last_error = Some(e.to_string());
+                h.last_error = Some(failed(e, false));
                 if h.failure_count >= self.opts.fail_threshold && h.offline_since.is_none() {
                     h.offline_since = Some(Instant::now());
                 }
             }
             Err(e @ (StorageError::NoSpace | StorageError::ReadOnly)) => {
-                h.last_error = Some(e.to_string());
+                h.last_error = Some(failed(e, true));
             }
             Err(_) => {}
         }
@@ -168,19 +196,19 @@ impl ManagedStore {
 
 impl ObjectStore for ManagedStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
-        self.call(false, |s| s.put(id, data))
+        self.call(false, true, |s| s.put(id, data))
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        self.call(false, |s| s.get(id))
+        self.call(false, false, |s| s.get(id))
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.call(false, |s| s.delete(id))
+        self.call(false, false, |s| s.delete(id))
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
-        let r = self.call(false, |s| s.stat());
+        let r = self.call(false, false, |s| s.stat());
         self.remember_space(&r);
         r
     }
@@ -245,6 +273,24 @@ mod tests {
         m.put(oid(1), b"x").unwrap();
         assert!(m.health().online());
         assert_eq!(m.get(oid(1)).unwrap(), b"x");
+        // 错误还留着给人看，但标明之后已经成功了。
+        let e = m.health().last_error().unwrap();
+        assert!(e.resolved && e.at_ms > 0);
+    }
+
+    #[test]
+    fn a_write_error_is_only_resolved_by_a_later_successful_write() {
+        let (m, c) = managed(ManagedOptions::default());
+        m.put(oid(1), b"x").unwrap();
+        c.set_read_only(true);
+        assert_eq!(m.put(oid(2), b"y"), Err(StorageError::ReadOnly));
+        assert!(!m.health().last_error().unwrap().resolved);
+        // 读得到不说明写得进去。
+        assert_eq!(m.get(oid(1)).unwrap(), b"x");
+        assert!(!m.health().last_error().unwrap().resolved);
+        c.set_read_only(false);
+        m.put(oid(2), b"y").unwrap();
+        assert!(m.health().last_error().unwrap().resolved);
     }
 
     #[test]

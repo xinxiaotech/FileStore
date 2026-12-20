@@ -54,7 +54,7 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
           (l.lastError ? `原因：${l.lastError}` : ''),
         action: { label: '查看', page: 'locations' },
       })
-    } else if (l.lastError) {
+    } else if (l.lastError && !l.lastErrorResolved) {
       out.push({ level: 'warn', title: `${l.name} 最近出过错`, detail: l.lastError, action: { label: '查看', page: 'locations' } })
     }
   }

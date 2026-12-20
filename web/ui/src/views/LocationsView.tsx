@@ -1,4 +1,4 @@
-import { dateTime, size } from '../format'
+import { dateTime, size, span } from '../format'
 import {
   ACTION_LABEL,
   actionsOf,
@@ -200,7 +200,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
           </div>
           <div>
             <div className="label">最近错误</div>
-            {l.lastError ? <span>{l.lastError}</span> : <span className="muted">没有</span>}
+            {l.lastError ? <span>{l.lastError}{(l.lastErrorAt != null || l.lastErrorResolved) && <span className="muted">{l.lastErrorAt != null ? ` · ${span(Math.max(0, now - l.lastErrorAt))}前` : ''}{l.lastErrorResolved ? ' · 之后的操作已经成功' : ''}</span>}</span> : <span className="muted">没有</span>}
           </div>
         </div>
       </Card>
