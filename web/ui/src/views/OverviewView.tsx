@@ -1,5 +1,5 @@
 import { size, span } from '../format'
-import { INTENT_LABEL, reserveHit, usedPercent } from '../model/location'
+import { INTENT_LABEL, reserveHit, spaceText, usedPercent } from '../model/location'
 import type { OverviewData } from '../model/overview'
 import type { PageId } from '../model/shell'
 import { IntentChip, ObservationChips } from './LocationChips'
@@ -63,7 +63,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 <div style={{ width: 120 }}>
                   <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
                   <div className="muted" style={{ marginTop: 4 }}>
-                    {l.intent === 'draining' ? (l.progress?.label ?? INTENT_LABEL[l.intent]) : `已用 ${size(l.bytes)} / ${size(l.total)}`}
+                    {l.intent === 'draining' ? (l.progress?.label ?? INTENT_LABEL[l.intent]) : spaceText(l)}
                   </div>
                 </div>
                 <div className="stack" style={{ width: 130, gap: 4, alignItems: 'flex-end', textAlign: 'right' }}>

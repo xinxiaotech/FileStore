@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react'
 import { date, size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
+import { tagsText } from '../model/tag'
 import { clauseText } from './clause'
+import { TagsField } from './TagsField'
 import { Card, Check, Chip, CountField, Field, Note, PageHead, Pending, Select } from './parts'
 
 export interface PolicyViewProps {
@@ -106,7 +108,7 @@ export function PolicyView(p: PolicyViewProps) {
             {x.rules.map((r) => (
               <tr key={r.extensions}>
                 <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
-                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <Chip key={l} kind="mute">{l}</Chip>)}</div></td>
+                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <Chip key={l.key} kind="mute">{`${l.key}=${l.value}`}</Chip>)}</div></td>
                 <td>{r.fileCount.toLocaleString()}</td>
               </tr>
             ))}
@@ -143,7 +145,7 @@ export function PolicyView(p: PolicyViewProps) {
                           <button type="button" className="btn small" aria-label={`第 ${i + 1} 条下移`} disabled={i === p.bindings.length - 1} onClick={() => p.onMove(r.id, 1)}>↓</button>
                         </div>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>{r.condition}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{tagsText(r.condition)}</td>
                       {PARTS.map((x) => <td key={x.key} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
                       <td>
                         <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
@@ -177,7 +179,7 @@ export function PolicyView(p: PolicyViewProps) {
             title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
           >
             <div className="stack">
-              {!fs && <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />}
+              {!fs && <TagsField label="文件标签条件" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
                 <PartSwitch offText={offText} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个副本要求" value={d.placement} options={options} onChange={(v) => set('placement', v)} />

@@ -183,7 +183,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         draftNotes={draft ? notes : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
-        onNewBinding={() => { setDraft({ ...draftRecording, condition: '' }); setTarget('binding'); setLast('新建绑定') }}
+        onNewBinding={() => { setDraft({ ...draftRecording, condition: [] }); setTarget('binding'); setLast('新建绑定') }}
         onEdit={(id) => { setDraft(id === 'fs' ? draftFs : draftRecording); setTarget(id === 'fs' ? 'fs' : 'binding'); setLast(id === 'fs' ? '编辑文件系统级设置' : `编辑绑定 ${id}`) }}
         onMove={move}
         onSave={() => setLast('保存绑定')}

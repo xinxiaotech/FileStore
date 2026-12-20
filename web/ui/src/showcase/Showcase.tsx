@@ -7,7 +7,7 @@ import { draftConflict, draftFs, draftRecording, draftWriteCache, draftZeroNoCac
 import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
-import { ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
@@ -102,7 +102,7 @@ const stories: Story[] = [
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
   { id: 'create', group: '首次使用', title: '创建文件系统', desc: '元数据库还不存在时只提供这一页。', el: <CreateStory />, bare: true },
   { id: 'dlg-add', group: '对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} initialDir="/mnt/new-disk" systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
-  { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags="" onCancel={noop} onBack={noop} onNext={noop} /> },
+  { id: 'dlg-add-tags', group: '对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags={[]} onCancel={noop} onBack={noop} onNext={noop} /> },
   { id: 'dlg-labels', group: '对话框', title: '编辑文件标签', desc: '规则打的和手动打的分开标出；删掉规则打的标签试试，会提示记成“已手动移除”。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。改了规则后以前打的标签怎么办由用户选：勾上“对已有的文件应用”就按新规则重算，不勾就保持原样。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} existingFiles={6872} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
   {
@@ -119,6 +119,8 @@ const stories: Story[] = [
   { id: 'dlg-ni', group: '对话框', title: '未实现（带原因和替代做法）', desc: '点了后端还没有的操作时弹出，只说明现在做不了。', bare: true, el: <NotImplementedDialog feature="下线存储位置" reason="（这里写为什么还没有，示意文字）" alternative="（这里写现在能用的替代做法；没有就不写）" autoFocus={false} onClose={noop} /> },
   { id: 'dlg-ni-min', group: '对话框', title: '未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="编辑文件标签" autoFocus={false} onClose={noop} /> },
   { id: 'dlg-ni-live', group: '对话框', title: '未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('编辑文件标签')}>编辑标签</button><NotImplementedHost /></div></div> },
+  { id: 'dlg-rename', group: '对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags', group: '对话框', title: '编辑存储位置标签', desc: '逐行写键和值；保存后匹配会变的条目列出来。', bare: true, el: <EditLocationTagsDialog l={wd8t} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} globalDefault="20 GiB" onCancel={noop} onSave={noop} /> },
   { id: 'part-infotip', group: '部件', title: '说明提示（小“i”）', desc: '用来解释界面里的状态词，触屏和键盘都能用：点一下展开，再点一下、按 Esc、点别处或焦点移走收起；鼠标移上去也会展开。不再只靠浏览器自带的悬停提示。文件详情里 tile 格子的说明（鼠标移上去立即显示）是另一种：格子太多，整个格子区共用一个说明框。', el: <InfoTipShowcase /> },
 ]

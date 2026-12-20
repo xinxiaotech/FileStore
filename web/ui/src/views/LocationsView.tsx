@@ -3,6 +3,7 @@ import {
   ACTION_LABEL,
   actionsOf,
   reserveHit,
+  spaceText,
   usedPercent,
   writeBlock,
   type LocationAction,
@@ -77,7 +78,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td><IntentChip l={l} /></td>
                       <td><ObservationChips l={l} now={p.now} /></td>
                       <td>
-                        <div className="muted" style={{ marginBottom: 4 }}>{size(l.free)} 空 / {size(l.total)}</div>
+                        <div className="muted" style={{ marginBottom: 4 }}>{spaceText(l)}</div>
                         <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
                       </td>
                       <td>{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
@@ -121,7 +122,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <div className="label">容量</div>
             <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objectCount.toLocaleString()} 个 object
+              {l.free != null && <>{spaceText(l)}<br /></>}{l.observation === 'offline' ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)} · {l.objectCount.toLocaleString()} 个 object
             </div>
           </div>
           {l.progress && (

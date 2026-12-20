@@ -2,7 +2,9 @@ import { useState } from 'react'
 import { size } from '../format'
 import type { LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
+import type { Tag } from '../model/tag'
 import { clauseRefText } from './clause'
+import { TagsField } from './TagsField'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
@@ -89,6 +91,48 @@ const btnCancel = (label: string, onClick: () => void) => (
   <button type="button" className="btn" onClick={onClick}>{label}</button>
 )
 
+/** 存储位置标签的写法说明：添加存储位置和编辑标签时都显示。 */
+function LocationTagTips() {
+  return (
+    <Note kind="info">
+      标签由你自己填，系统不会自动判断。常用的两个：<br />
+      <span className="mono">disk</span>：这是哪一块物理盘。同一块盘上的几个分区填相同的值，“两份不放在同一块盘”才不会落空。例如 <span className="mono">disk=wd8t</span>。<br />
+      <span className="mono">media</span>：介质的种类，用来区分快慢和远近。例如 <span className="mono">media=ssd</span>、<span className="mono">media=hdd</span>、<span className="mono">media=cloud</span>。
+    </Note>
+  )
+}
+
+/** 存储位置标签：LocationInfo 里是键到值的表，编辑时按行。 */
+const tagRows = (tags: Record<string, string>): Tag[] => Object.entries(tags).map(([key, value]) => ({ key, value }))
+
+/** 改存储位置的名字。 */
+export function RenameLocationDialog(p: { l: LocationInfo; onCancel: () => void; onSave: (name: string) => void }) {
+  const [name, setName] = useState(p.l.name)
+  return (
+    <Dialog
+      title={`改名“${p.l.name}”`}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!name.trim() || name === p.l.name} onClick={() => p.onSave(name.trim())}>保存</button></>}
+    >
+      <Field label="名称" value={name} onChange={setName} />
+    </Dialog>
+  )
+}
+
+/** 编辑存储位置标签。affected：按改动后的标签，哪些副本要求的条目匹配会变；由调用方按当前输入算出，没有变化就是空。 */
+export function EditLocationTagsDialog(p: { l: LocationInfo; affected?: string[]; onTags?: (tags: Tag[]) => void; onCancel: () => void; onSave: (tags: Tag[]) => void }) {
+  const [tags, setTags] = useState(tagRows(p.l.tags))
+  return (
+    <Dialog
+      title={`编辑“${p.l.name}”的标签`}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave(tags)}>保存</button></>}
+    >
+      <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
+      {p.affected && p.affected.length > 0 && <Note kind="warn">保存后这些条目匹配到的存储位置会变，已有的数据会按新的匹配搬动：<br />{p.affected.join('；')}</Note>}
+      <LocationTagTips />
+    </Dialog>
+  )
+}
+
 /** 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。 */
 function AddSteps({ current }: { current: number }) {
   return (
@@ -141,7 +185,7 @@ export function AddLocationDialog(p: {
 }
 
 /** 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。 */
-export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onCancel: () => void; onBack: () => void; onNext: (v: { name: string; tags: string }) => void }) {
+export function NameTagsDialog(p: { suggestedName: string; suggestedTags: Tag[]; onCancel: () => void; onBack: () => void; onNext: (v: { name: string; tags: Tag[] }) => void }) {
   const [name, setName] = useState(p.suggestedName)
   const [tags, setTags] = useState(p.suggestedTags)
   return (
@@ -152,12 +196,8 @@ export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string
     >
       <AddSteps current={2} />
       <Field label="名称" value={name} onChange={setName} />
-      <Field label="存储位置标签" mono value={tags} onChange={setTags} placeholder="键=值，多个用逗号隔开" hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
-      <Note kind="info">
-        标签由你自己填，系统不会自动判断。常用的两个：<br />
-        <span className="mono">disk=…</span>：这是哪一块物理盘。同一块盘上的几个分区填相同的值，“两份不放在同一块盘”才不会落空。例如 <span className="mono">disk=wd8t</span>。<br />
-        <span className="mono">media=…</span>：介质的种类，用来区分快慢和远近。例如 <span className="mono">media=ssd</span>、<span className="mono">media=hdd</span>、<span className="mono">media=cloud</span>。
-      </Note>
+      <TagsField label="存储位置标签" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
+      <LocationTagTips />
     </Dialog>
   )
 }
