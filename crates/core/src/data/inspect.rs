@@ -1,0 +1,456 @@
+//! 只读地查看一个 blob 存成了什么样：它的 tile、slice、object 和副本，以及放置状态。
+//!
+//! 给界面和命令行看，不改动任何东西。看到的是已经提交的状态，还在内存里没刷出的写入不在其中。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use rusqlite::params;
+
+use super::compact::tile_shape;
+use super::resolve::resolve;
+use super::{BlobId, DataError, DataLayer, SliceRow, to16};
+use crate::placement::{ReplicaRequirementClause, plan};
+use crate::storage::{LocationId, ObjectId};
+
+/// 一段数据现在读不读得到。只看没被遮住的部分：被遮住的 object 读不到也不影响读。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readable {
+    /// 全部读得到（没有数据时也是）。
+    All,
+    /// 一部分读得到，另一部分的 object 没有可用的副本。
+    Partial,
+    /// 全都读不到。
+    None,
+}
+
+impl Readable {
+    fn of(readable: usize, total: usize) -> Readable {
+        if readable == total {
+            Readable::All
+        } else if readable == 0 {
+            Readable::None
+        } else {
+            Readable::Partial
+        }
+    }
+}
+
+/// 一个写过的 tile 的概况。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileSummary {
+    pub index: u64,
+    pub slice_count: usize,
+    pub readable: Readable,
+    /// 达到了整理的触发条件，并且整理之后确实会更好。
+    pub needs_compaction: bool,
+}
+
+/// 一个 blob 的存储结构概况。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobStructure {
+    pub blob: BlobId,
+    /// 已提交的长度。
+    pub length: u64,
+    pub tile_size: u64,
+    pub max_object_size: u64,
+    /// 一个 tile 里的 slice 达到这个数才可能触发整理。
+    pub compact_slice_threshold: usize,
+    /// 写过的 tile，按编号排；没写过的不在其中。
+    pub tiles: Vec<TileSummary>,
+}
+
+/// tile 里的一个 slice：blob 的一段指向某个 object 的一段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceInfo {
+    pub seq: u64,
+    /// 相对 tile 起点的偏移。
+    pub start: u64,
+    pub length: u64,
+    pub object: ObjectId,
+    pub object_offset: u64,
+}
+
+/// 一份副本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaInfo {
+    pub location: LocationId,
+    /// 带有效期的缓存副本。
+    pub cache: bool,
+    /// 所在的存储位置现在读得到。
+    pub available: bool,
+    /// 最后一次通过核对的时间（毫秒）；没核对过是 `None`。
+    pub verified_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectDetail {
+    pub id: ObjectId,
+    pub size: u64,
+    /// 仍被 slice 引用、没被遮住的字节数。
+    pub live_bytes: u64,
+    pub replicas: Vec<ReplicaInfo>,
+}
+
+/// 一个 tile 的细节。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileDetail {
+    pub index: u64,
+    /// 这个 tile 在 blob 里的起点和长度（最后一个可能不满）。
+    pub offset: u64,
+    pub length: u64,
+    pub slices: Vec<SliceInfo>,
+    pub objects: Vec<ObjectDetail>,
+}
+
+/// 预期位置里一个条目的达成情况。blob 有多个 object 时按最差的一个算。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClauseStatus {
+    pub clause: ReplicaRequirementClause,
+    /// 需要几份。
+    pub needed: usize,
+    /// 已有几份持久副本满足它。
+    pub have: usize,
+    /// 其中所在存储位置现在读得到的份数。
+    pub available: usize,
+    /// 没有任何存储位置符合选择器。
+    pub no_match: bool,
+    /// 有符合条件的存储位置缺少分散用的标签键。
+    pub spread_key_missing: bool,
+}
+
+/// 某个存储位置上有这个 blob 的多少个 object 的副本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaLocation {
+    pub location: LocationId,
+    pub cache: bool,
+    pub available: bool,
+    pub object_count: usize,
+}
+
+/// 一个 blob 的放置状态。只算没被完全遮住的 object。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementStatus {
+    pub object_count: usize,
+    pub clauses: Vec<ClauseStatus>,
+    /// 副本所在的存储位置；同一个存储位置上既有持久副本又有缓存副本时各列一项。
+    pub replicas: Vec<ReplicaLocation>,
+    pub readable: Readable,
+    /// 没有可用副本的 object 数。
+    pub unreadable_object_count: usize,
+    /// 这些读不到的 object 的副本所在的存储位置。
+    pub unreadable_at: Vec<LocationId>,
+    /// 只有缓存副本、还没有持久副本的 object 数。
+    pub cache_only_object_count: usize,
+}
+
+struct ReplicaRow {
+    loc: LocationId,
+    cache: bool,
+    verified_at: Option<u64>,
+}
+
+impl DataLayer {
+    /// 判断一个存储位置上的副本现在读不读得到：接入了，并且没有离线或被下线。
+    fn availability(&self) -> impl Fn(LocationId) -> bool + '_ {
+        let view = self.view.locations();
+        move |loc| {
+            self.store(loc).is_some()
+                && view
+                    .iter()
+                    .find(|l| l.id == loc)
+                    .is_none_or(|l| l.available())
+        }
+    }
+
+    /// 这个 blob 的各个 object 的副本。`visible_only` 时只要没被完全遮住的 object。
+    fn blob_replicas(
+        &self,
+        id: BlobId,
+        visible_only: bool,
+    ) -> Result<BTreeMap<ObjectId, Vec<ReplicaRow>>, DataError> {
+        self.meta.with(|c| {
+            let filter = if visible_only {
+                "AND o.live_bytes > 0"
+            } else {
+                ""
+            };
+            // 先列出 object，没有任何副本记录的也要在结果里。
+            let mut out: BTreeMap<ObjectId, Vec<ReplicaRow>> = BTreeMap::new();
+            let mut stmt = c.prepare(&format!(
+                "SELECT DISTINCT s.object_id FROM slice s
+                 JOIN object o ON o.object_id = s.object_id
+                 WHERE s.blob_id=?1 {filter}"
+            ))?;
+            let rows = stmt.query_map(params![id.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                out.insert(ObjectId(to16(row?)?), Vec::new());
+            }
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at FROM replica r
+                 WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)
+                 ORDER BY r.object_id, r.location_id",
+            )?;
+            let rows = stmt.query_map(params![id.0.as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (object, loc, expire, verified) = row?;
+                if let Some(list) = out.get_mut(&ObjectId(to16(object)?)) {
+                    list.push(ReplicaRow {
+                        loc: LocationId(to16(loc)?),
+                        cache: expire.is_some(),
+                        verified_at: verified.map(|v| v as u64),
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// blob 的存储结构概况：每个写过的 tile 有几个 slice、读不读得到、要不要整理。
+    pub fn blob_structure(&self, id: BlobId) -> Result<BlobStructure, DataError> {
+        let tile_size = self.tile_size;
+        let (length, by_tile) = self.meta.with(|c| {
+            let length: i64 = c
+                .query_row(
+                    "SELECT length FROM blob WHERE blob_id=?1 AND delete_started_at IS NULL",
+                    params![id.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => DataError::BlobNotFound,
+                    e => e.into(),
+                })?;
+            let mut stmt = c.prepare(
+                "SELECT s.tile_idx, s.blob_offset, s.length, s.object_offset, s.seq, s.object_id,
+                        o.checksum, o.stored_size
+                 FROM slice s JOIN object o ON o.object_id = s.object_id
+                 WHERE s.blob_id=?1 ORDER BY s.tile_idx",
+            )?;
+            let rows = stmt.query_map(params![id.0.as_slice()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, u32>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })?;
+            let mut by_tile: BTreeMap<u64, Vec<SliceRow>> = BTreeMap::new();
+            for row in rows {
+                let (tile, bo, len, oo, seq, oid, checksum, stored) = row?;
+                by_tile.entry(tile as u64).or_default().push(SliceRow {
+                    blob_offset: bo as u64,
+                    length: len as u64,
+                    object_offset: oo as u64,
+                    seq: seq as u64,
+                    object_id: ObjectId(to16(oid)?),
+                    checksum,
+                    stored_size: stored as u64,
+                    locations: Vec::new(),
+                });
+            }
+            Ok((length as u64, by_tile))
+        })?;
+        let replicas = self.blob_replicas(id, false)?;
+        let available = self.availability();
+        let readable_object = |object: &ObjectId| {
+            replicas
+                .get(object)
+                .is_some_and(|list| list.iter().any(|r| available(r.loc)))
+        };
+        let mut tiles = Vec::with_capacity(by_tile.len());
+        for (index, rows) in by_tile {
+            let (start, end) = (index * tile_size, (index + 1) * tile_size);
+            let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
+            let visible: BTreeSet<ObjectId> = resolve(&spans, start, end)
+                .iter()
+                .map(|seg| rows[seg.slice].object_id)
+                .collect();
+            let readable = visible.iter().filter(|o| readable_object(o)).count();
+            let shape = tile_shape(&rows, start, end, &self.options);
+            tiles.push(TileSummary {
+                index,
+                slice_count: rows.len(),
+                readable: Readable::of(readable, visible.len()),
+                needs_compaction: shape.triggered && shape.worthwhile,
+            });
+        }
+        Ok(BlobStructure {
+            blob: id,
+            length,
+            tile_size,
+            max_object_size: self.options.max_object_size,
+            compact_slice_threshold: self.options.compact_slice_threshold,
+            tiles,
+        })
+    }
+
+    /// 一个 tile 的细节：slice 的叠层，以及它们指向的 object 和各自的副本。
+    pub fn tile_detail(&self, id: BlobId, index: u64) -> Result<TileDetail, DataError> {
+        let tile_size = self.tile_size;
+        let offset = index * tile_size;
+        let (length, rows, live) = self.meta.with(|c| {
+            let length: i64 = c
+                .query_row(
+                    "SELECT length FROM blob WHERE blob_id=?1 AND delete_started_at IS NULL",
+                    params![id.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => DataError::BlobNotFound,
+                    e => e.into(),
+                })?;
+            let rows = super::tile_rows(c, id, index)?;
+            let mut live: HashMap<ObjectId, u64> = HashMap::new();
+            for row in &rows {
+                if let std::collections::hash_map::Entry::Vacant(e) = live.entry(row.object_id) {
+                    let bytes: i64 = c.query_row(
+                        "SELECT live_bytes FROM object WHERE object_id=?1",
+                        params![row.object_id.0.as_slice()],
+                        |r| r.get(0),
+                    )?;
+                    e.insert(bytes as u64);
+                }
+            }
+            Ok((length as u64, rows, live))
+        })?;
+        let replicas = self.blob_replicas(id, false)?;
+        let available = self.availability();
+        let mut slices: Vec<SliceInfo> = rows
+            .iter()
+            .map(|r| SliceInfo {
+                seq: r.seq,
+                start: r.blob_offset - offset,
+                length: r.length,
+                object: r.object_id,
+                object_offset: r.object_offset,
+            })
+            .collect();
+        slices.sort_by_key(|s| s.seq);
+        let mut objects: Vec<ObjectDetail> = Vec::new();
+        for row in &rows {
+            if objects.iter().any(|o| o.id == row.object_id) {
+                continue;
+            }
+            objects.push(ObjectDetail {
+                id: row.object_id,
+                size: row.stored_size,
+                live_bytes: live.get(&row.object_id).copied().unwrap_or(0),
+                replicas: replicas
+                    .get(&row.object_id)
+                    .map(|list| {
+                        list.iter()
+                            .map(|r| ReplicaInfo {
+                                location: r.loc,
+                                cache: r.cache,
+                                available: available(r.loc),
+                                verified_at: r.verified_at,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(TileDetail {
+            index,
+            offset,
+            length: length.saturating_sub(offset).min(tile_size),
+            slices,
+            objects,
+        })
+    }
+
+    /// blob 的放置状态：预期位置的每个条目达成了没有、副本在哪些存储位置上、读不读得到。
+    pub fn placement_status(&self, id: BlobId) -> Result<PlacementStatus, DataError> {
+        let replicas = self.blob_replicas(id, true)?;
+        let available = self.availability();
+        let policy = self.policy.policy_of(id);
+        let view = self.view();
+
+        // 很多 object 的副本在同一组存储位置上，同样的一组只规划一次。
+        let mut plans: HashMap<Vec<LocationId>, crate::placement::Plan> = HashMap::new();
+        let mut clauses: Vec<ClauseStatus> = Vec::new();
+        let mut merge = |p: &crate::placement::Plan, first: bool| {
+            for (i, c) in p.clauses.iter().enumerate() {
+                let have_available = c.have - c.have_unavailable.min(c.have);
+                if first {
+                    clauses.push(ClauseStatus {
+                        clause: policy.expected_placement[i].clone(),
+                        needed: c.needed,
+                        have: c.have,
+                        available: have_available,
+                        no_match: c.no_match,
+                        spread_key_missing: c.spread_key_missing,
+                    });
+                } else {
+                    let s = &mut clauses[i];
+                    s.needed = s.needed.max(c.needed);
+                    s.have = s.have.min(c.have);
+                    s.available = s.available.min(have_available);
+                    s.no_match |= c.no_match;
+                    s.spread_key_missing |= c.spread_key_missing;
+                }
+            }
+        };
+
+        let mut at: BTreeMap<(LocationId, bool), usize> = BTreeMap::new();
+        let mut unreadable_at: BTreeSet<LocationId> = BTreeSet::new();
+        let (mut unreadable, mut cache_only) = (0usize, 0usize);
+        let mut first = true;
+        for list in replicas.values() {
+            let mut durable: Vec<LocationId> =
+                list.iter().filter(|r| !r.cache).map(|r| r.loc).collect();
+            durable.sort();
+            let p = plans
+                .entry(durable)
+                .or_insert_with_key(|existing| plan(&policy, &view, existing));
+            merge(p, first);
+            first = false;
+            for r in list {
+                *at.entry((r.loc, r.cache)).or_default() += 1;
+            }
+            if !list.iter().any(|r| available(r.loc)) {
+                unreadable += 1;
+                unreadable_at.extend(list.iter().map(|r| r.loc));
+            }
+            if !list.is_empty() && list.iter().all(|r| r.cache) {
+                cache_only += 1;
+            }
+        }
+        if replicas.is_empty() {
+            // 没有数据：没有东西要放，各条目算已达成。
+            let p = plan(&policy, &view, &[]);
+            merge(&p, true);
+            for c in &mut clauses {
+                c.have = c.needed;
+                c.available = c.needed;
+            }
+        }
+        Ok(PlacementStatus {
+            object_count: replicas.len(),
+            clauses,
+            replicas: at
+                .into_iter()
+                .map(|((location, cache), object_count)| ReplicaLocation {
+                    location,
+                    cache,
+                    available: available(location),
+                    object_count,
+                })
+                .collect(),
+            readable: Readable::of(replicas.len() - unreadable, replicas.len()),
+            unreadable_object_count: unreadable,
+            unreadable_at: unreadable_at.into_iter().collect(),
+            cache_only_object_count: cache_only,
+        })
+    }
+}

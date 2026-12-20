@@ -489,6 +489,15 @@ impl Fs {
         })
     }
 
+    /// 普通文件的内容所在的 blob；不是普通文件时是 `None`。
+    pub fn blob_of(&self, ino: Ino) -> Result<Option<BlobId>, FsError> {
+        let node = self.read_conn(|c| require(c, ino))?;
+        Ok(match node.kind {
+            Kind::File => node.blob,
+            _ => None,
+        })
+    }
+
     fn file_blob(&self, ino: Ino) -> Result<(Inode, BlobId), FsError> {
         let node = self.read_conn(|c| require(c, ino))?;
         match node.kind {

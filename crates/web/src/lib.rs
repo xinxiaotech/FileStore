@@ -6,6 +6,7 @@
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod dav;
+mod files_api;
 mod http;
 mod json;
 mod mounts_api;
@@ -23,7 +24,7 @@ use filestore_core::data::DataLayer;
 use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Ctx, Fs, Ino, Kind, ROOT, SetAttr};
+use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT, SetAttr};
 use filestore_core::placement::{Locations, ObservedState, Tags};
 use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
@@ -632,44 +633,11 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 json::object(&[("message", json::string(&msg))]),
             ))
         }
-        "/api/ls" => {
-            let path = param(req, "path")?;
-            let ino = resolve(&svc.fs, &ctx, path).map_err(fs_err)?;
-            let attr = svc.fs.getattr(ino).map_err(fs_err)?;
-            if attr.kind != Kind::Dir {
-                return Ok(Response::json(
-                    200,
-                    json::object(&[("entry", attr_json(path, &attr)), ("entries", "[]".into())]),
-                ));
-            }
-            let mut out = Vec::new();
-            let mut after: Option<String> = None;
-            loop {
-                let page = svc
-                    .fs
-                    .readdir(&ctx, ino, after.as_deref(), 1000)
-                    .map_err(fs_err)?;
-                if page.is_empty() {
-                    break;
-                }
-                for e in &page {
-                    if e.name == "." || e.name == ".." {
-                        continue;
-                    }
-                    if let Ok(a) = svc.fs.getattr(e.ino) {
-                        out.push(attr_json(&e.name, &a));
-                    }
-                }
-                after = page.last().map(|e| e.name.clone());
-            }
-            Ok(Response::json(
-                200,
-                json::object(&[
-                    ("entry", attr_json(path, &attr)),
-                    ("entries", json::array(out)),
-                ]),
-            ))
-        }
+        "/api/ls" => files_api::ls(svc, req),
+        "/api/file" => files_api::file(svc, req),
+        "/api/file/tile" => files_api::tile(svc, req),
+        "/api/du" => files_api::du(svc, req),
+        "/api/download/check" => files_api::download_check(svc, req),
         "/api/download" => {
             let path = param(req, "path")?;
             let ino = resolve(&svc.fs, &ctx, path).map_err(fs_err)?;
@@ -832,23 +800,6 @@ fn encode_name(s: &str) -> String {
             }
         })
         .collect()
-}
-
-fn attr_json(name: &str, a: &Attr) -> String {
-    let kind = match a.kind {
-        Kind::File => "file",
-        Kind::Dir => "dir",
-        Kind::Symlink => "symlink",
-        Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => "special",
-    };
-    json::object(&[
-        ("name", json::string(name)),
-        ("kind", json::string(kind)),
-        ("length", a.length.to_string()),
-        ("mode", a.mode.to_string()),
-        ("mtime", a.mtime.0.to_string()),
-        ("nlink", a.nlink.to_string()),
-    ])
 }
 
 fn status(svc: &Services) -> Response {

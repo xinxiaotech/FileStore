@@ -1,0 +1,427 @@
+//! 文件的接口：列目录，以及查看一个文件的副本状态、放置状态和存储结构。
+
+use std::collections::HashMap;
+
+use filestore_core::data::{PlacementStatus, Readable};
+use filestore_core::locations;
+use filestore_core::naming::path::resolve;
+use filestore_core::naming::{Attr, Ctx, Fs, Ino, Kind};
+use filestore_core::placement::Count;
+use filestore_core::storage::LocationId;
+
+use crate::http::{Request, Response};
+use crate::{R, Services, bad, fs_err, json, param};
+
+/// 存储位置 id 对应的名字；已经移除的存储位置没有名字，用 id 代替。
+struct Names(HashMap<LocationId, String>);
+
+impl Names {
+    fn load(svc: &Services) -> Self {
+        Names(
+            locations::list(&svc.meta)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.id, r.name))
+                .collect(),
+        )
+    }
+
+    fn of(&self, id: LocationId) -> String {
+        self.0.get(&id).cloned().unwrap_or_else(|| id.to_string())
+    }
+}
+
+fn attr_fields(name: &str, a: &Attr) -> Vec<(&'static str, String)> {
+    let kind = match a.kind {
+        Kind::File => "file",
+        Kind::Dir => "dir",
+        Kind::Symlink => "symlink",
+        Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => "special",
+    };
+    vec![
+        ("name", json::string(name)),
+        ("kind", json::string(kind)),
+        ("length", a.length.to_string()),
+        ("mode", a.mode.to_string()),
+        ("uid", a.uid.to_string()),
+        ("gid", a.gid.to_string()),
+        ("mtime", a.mtime.0.to_string()),
+        ("nlink", a.nlink.to_string()),
+    ]
+}
+
+fn readable_name(r: Readable) -> &'static str {
+    match r {
+        Readable::All => "all",
+        Readable::Partial => "partial",
+        Readable::None => "none",
+    }
+}
+
+/// 一个文件的副本状况，按它最差的 object 算。状态从重到轻：
+/// `unreadable` 全都读不到；`partly-unreadable` 一部分读不到；`cache-only` 有数据还没有持久副本；
+/// `partial` 持久副本不够；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
+fn health_json(p: &PlacementStatus, names: &Names) -> String {
+    let need: usize = p.clauses.iter().map(|c| c.needed).sum();
+    let have: usize = p.clauses.iter().map(|c| c.have.min(c.needed)).sum();
+    let unavailable: usize = p
+        .clauses
+        .iter()
+        .map(|c| c.have.saturating_sub(c.available))
+        .sum();
+    let state = match p.readable {
+        Readable::None if p.object_count > 0 => "unreadable",
+        Readable::Partial => "partly-unreadable",
+        _ if p.cache_only_object_count > 0 => "cache-only",
+        _ if have < need => "partial",
+        _ => "ok",
+    };
+    json::object(&[
+        ("state", json::string(state)),
+        ("need", need.to_string()),
+        ("have", have.to_string()),
+        ("unavailable", unavailable.to_string()),
+        (
+            "unreadable_at",
+            json::array(
+                p.unreadable_at
+                    .iter()
+                    .map(|l| json::string(&names.of(*l)))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// 普通文件的放置状态；不是普通文件、或查不出来时是 `None`。
+fn placement_of(svc: &Services, ino: Ino) -> Option<PlacementStatus> {
+    let blob = svc.fs.blob_of(ino).ok()??;
+    svc.layer.placement_status(blob).ok()
+}
+
+fn entry_json(svc: &Services, names: &Names, name: &str, a: &Attr) -> String {
+    let mut fields = attr_fields(name, a);
+    let health = if a.kind == Kind::File {
+        placement_of(svc, a.ino).map(|p| health_json(&p, names))
+    } else {
+        None
+    };
+    fields.push(("health", health.unwrap_or_else(|| "null".into())));
+    json::object(&fields)
+}
+
+fn each_entry(
+    fs: &Fs,
+    ctx: &Ctx,
+    dir: Ino,
+    mut f: impl FnMut(&str, &Attr) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut after: Option<String> = None;
+    loop {
+        let page = fs
+            .readdir(ctx, dir, after.as_deref(), 1000)
+            .map_err(|e| e.to_string())?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for e in &page {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            if let Ok(a) = fs.getattr(e.ino) {
+                f(&e.name, &a)?;
+            }
+        }
+        after = page.last().map(|e| e.name.clone());
+    }
+}
+
+/// 列目录。每个普通文件带上副本状况（`health`）；目录和其他类型没有，是 null。
+pub(crate) fn ls(svc: &Services, req: &Request) -> R {
+    let ctx = svc.fs.admin_ctx();
+    let path = param(req, "path")?;
+    let ino = resolve(&svc.fs, &ctx, path).map_err(fs_err)?;
+    let attr = svc.fs.getattr(ino).map_err(fs_err)?;
+    let names = Names::load(svc);
+    let mut out = Vec::new();
+    if attr.kind == Kind::Dir {
+        each_entry(&svc.fs, &ctx, ino, |name, a| {
+            out.push(entry_json(svc, &names, name, a));
+            Ok(())
+        })
+        .map_err(fs_err)?;
+    }
+    Ok(Response::json(
+        200,
+        json::object(&[
+            ("entry", entry_json(svc, &names, path, &attr)),
+            ("entries", json::array(out)),
+        ]),
+    ))
+}
+
+fn file_at(svc: &Services, req: &Request) -> Result<(String, Attr), (u16, String)> {
+    let ctx = svc.fs.admin_ctx();
+    let path = param(req, "path")?;
+    let ino = resolve(&svc.fs, &ctx, path).map_err(fs_err)?;
+    let attr = svc.fs.getattr(ino).map_err(fs_err)?;
+    Ok((path.to_string(), attr))
+}
+
+fn count_json(c: Count) -> String {
+    match c {
+        Count::N(n) => n.to_string(),
+        Count::All => json::string("all"),
+    }
+}
+
+/// 一个文件的详情：属性、放置状态、副本所在的存储位置、存储结构的概况。
+/// 目录和其他类型只有属性，其余是 null。
+pub(crate) fn file(svc: &Services, req: &Request) -> R {
+    let (path, attr) = file_at(svc, req)?;
+    let names = Names::load(svc);
+    let mut fields = vec![("entry", entry_json(svc, &names, &path, &attr))];
+    let blob = svc.fs.blob_of(attr.ino).map_err(fs_err)?;
+    let (mut placement, mut structure) = ("null".to_string(), "null".to_string());
+    if let Some(blob) = blob {
+        let p = svc.layer.placement_status(blob).map_err(fs_err)?;
+        let clauses = p
+            .clauses
+            .iter()
+            .map(|c| {
+                let selector: Vec<String> = c
+                    .clause
+                    .selector
+                    .0
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                json::object(&[
+                    ("count", count_json(c.clause.count)),
+                    ("selector", json::string(&selector.join(","))),
+                    (
+                        "spread_by",
+                        c.clause
+                            .spread_by
+                            .as_deref()
+                            .map_or("null".into(), json::string),
+                    ),
+                    ("needed", c.needed.to_string()),
+                    ("have", c.have.to_string()),
+                    ("available", c.available.to_string()),
+                    ("no_match", c.no_match.to_string()),
+                    ("spread_key_missing", c.spread_key_missing.to_string()),
+                ])
+            })
+            .collect();
+        let replicas = p
+            .replicas
+            .iter()
+            .map(|r| {
+                json::object(&[
+                    ("location", json::string(&names.of(r.location))),
+                    ("location_id", json::string(&r.location.to_string())),
+                    ("cache", r.cache.to_string()),
+                    ("available", r.available.to_string()),
+                    ("object_count", r.object_count.to_string()),
+                ])
+            })
+            .collect();
+        placement = json::object(&[
+            ("object_count", p.object_count.to_string()),
+            ("readable", json::string(readable_name(p.readable))),
+            (
+                "unreadable_object_count",
+                p.unreadable_object_count.to_string(),
+            ),
+            (
+                "cache_only_object_count",
+                p.cache_only_object_count.to_string(),
+            ),
+            ("clauses", json::array(clauses)),
+            ("replicas", json::array(replicas)),
+        ]);
+        let s = svc.layer.blob_structure(blob).map_err(fs_err)?;
+        let tiles = s
+            .tiles
+            .iter()
+            .map(|t| {
+                json::object(&[
+                    ("index", t.index.to_string()),
+                    ("slice_count", t.slice_count.to_string()),
+                    ("readable", json::string(readable_name(t.readable))),
+                    ("needs_compaction", t.needs_compaction.to_string()),
+                ])
+            })
+            .collect();
+        structure = json::object(&[
+            ("blob_id", json::string(&s.blob.to_string())),
+            // 已经存到存储位置上的长度；还在内存里没刷出的写入不算。
+            ("length", s.length.to_string()),
+            ("tile_size", s.tile_size.to_string()),
+            ("max_object_size", s.max_object_size.to_string()),
+            (
+                "compact_slice_threshold",
+                s.compact_slice_threshold.to_string(),
+            ),
+            ("tile_count", s.length.div_ceil(s.tile_size).to_string()),
+            // 只列写过的 tile。
+            ("tiles", json::array(tiles)),
+        ]);
+    }
+    fields.push(("placement", placement));
+    fields.push(("structure", structure));
+    Ok(Response::json(200, json::object(&fields)))
+}
+
+/// 一个 tile 的细节：slice 的叠层、指向的 object 和各自的副本（含最后核对时间）。
+pub(crate) fn tile(svc: &Services, req: &Request) -> R {
+    let (_, attr) = file_at(svc, req)?;
+    let index: u64 = param(req, "index")?
+        .parse()
+        .map_err(|_| bad("index 要是非负整数"))?;
+    let blob = svc
+        .fs
+        .blob_of(attr.ino)
+        .map_err(fs_err)?
+        .ok_or_else(|| bad("不是普通文件"))?;
+    let names = Names::load(svc);
+    let t = svc.layer.tile_detail(blob, index).map_err(fs_err)?;
+    let slices = t
+        .slices
+        .iter()
+        .map(|s| {
+            json::object(&[
+                ("seq", s.seq.to_string()),
+                ("start", s.start.to_string()),
+                ("length", s.length.to_string()),
+                ("object_id", json::string(&s.object.to_string())),
+                ("object_offset", s.object_offset.to_string()),
+            ])
+        })
+        .collect();
+    let objects = t
+        .objects
+        .iter()
+        .map(|o| {
+            let replicas = o
+                .replicas
+                .iter()
+                .map(|r| {
+                    json::object(&[
+                        ("location", json::string(&names.of(r.location))),
+                        ("location_id", json::string(&r.location.to_string())),
+                        ("cache", r.cache.to_string()),
+                        ("available", r.available.to_string()),
+                        ("verified_at", json::opt_u64(r.verified_at)),
+                    ])
+                })
+                .collect();
+            json::object(&[
+                ("id", json::string(&o.id.to_string())),
+                ("size", o.size.to_string()),
+                ("live_bytes", o.live_bytes.to_string()),
+                ("checksum_algo", json::string("CRC32")),
+                ("replicas", json::array(replicas)),
+            ])
+        })
+        .collect();
+    Ok(Response::json(
+        200,
+        json::object(&[
+            ("index", t.index.to_string()),
+            ("offset", t.offset.to_string()),
+            ("length", t.length.to_string()),
+            ("slices", json::array(slices)),
+            ("objects", json::array(objects)),
+        ]),
+    ))
+}
+
+/// 一个目录里（含各层子目录）有多少东西：删除之前给用户看。文件本身则是它自己的大小。
+pub(crate) fn du(svc: &Services, req: &Request) -> R {
+    fn walk(fs: &Fs, ctx: &Ctx, dir: Ino, total: &mut (u64, u64, u64)) -> Result<(), String> {
+        let mut dirs = Vec::new();
+        each_entry(fs, ctx, dir, |_, a| {
+            if a.kind == Kind::Dir {
+                total.1 += 1;
+                dirs.push(a.ino);
+            } else {
+                total.0 += 1;
+                if a.kind == Kind::File {
+                    total.2 += a.length;
+                }
+            }
+            Ok(())
+        })?;
+        for d in dirs {
+            walk(fs, ctx, d, total)?;
+        }
+        Ok(())
+    }
+    let (_, attr) = file_at(svc, req)?;
+    // （文件数，目录数，字节数）
+    let mut total = (0u64, 0u64, 0u64);
+    if attr.kind == Kind::Dir {
+        walk(&svc.fs, &svc.fs.admin_ctx(), attr.ino, &mut total).map_err(fs_err)?;
+    } else if attr.kind == Kind::File {
+        total.2 = attr.length;
+    }
+    Ok(Response::json(
+        200,
+        json::object(&[
+            ("file_count", total.0.to_string()),
+            ("dir_count", total.1.to_string()),
+            ("bytes", total.2.to_string()),
+        ]),
+    ))
+}
+
+/// 这个文件现在读得全吗；读不全时是哪些存储位置不可用。
+fn unreadable(svc: &Services, attr: &Attr) -> Option<(Readable, Vec<String>)> {
+    let p = placement_of(svc, attr.ino)?;
+    if p.readable == Readable::All {
+        return None;
+    }
+    let names = Names::load(svc);
+    Some((
+        p.readable,
+        p.unreadable_at.iter().map(|l| names.of(*l)).collect(),
+    ))
+}
+
+fn unreadable_reason(r: Readable, locations: &[String]) -> String {
+    let part = if r == Readable::None {
+        "数据"
+    } else {
+        "一部分数据"
+    };
+    if locations.is_empty() {
+        format!("它的{part}没有任何副本，已经读不到")
+    } else {
+        format!(
+            "它的{part}只在现在不可用的存储位置上（{}）",
+            locations.join("、")
+        )
+    }
+}
+
+/// 下载之前先问一下读不读得到，读不到时说明原因，免得浏览器存下一个错误页。
+pub(crate) fn download_check(svc: &Services, req: &Request) -> R {
+    let (_, attr) = file_at(svc, req)?;
+    if attr.kind != Kind::File {
+        return Err(bad("不是普通文件"));
+    }
+    let body = match unreadable(svc, &attr) {
+        None => json::object(&[("readable", "true".into())]),
+        Some((r, locations)) => json::object(&[
+            ("readable", "false".into()),
+            ("reason", json::string(&unreadable_reason(r, &locations))),
+            (
+                "locations",
+                json::array(locations.iter().map(|l| json::string(l)).collect()),
+            ),
+        ]),
+    };
+    Ok(Response::json(200, body))
+}
