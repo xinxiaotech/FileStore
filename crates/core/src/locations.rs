@@ -311,6 +311,8 @@ pub fn set_desired(meta: &Meta, name: &str, desired: DesiredState) -> Result<(),
 pub struct Occupancy {
     /// 这里登记的副本数。
     pub replica_count: usize,
+    /// 这些副本占的字节数。
+    pub replica_bytes: u64,
     /// 其中 object 在别处没有任何副本的数目：移除会丢失这些 object 的数据。
     pub only_copy_count: usize,
     /// 这些唯一副本占的字节数。
@@ -323,10 +325,12 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
     let id = find_by_name(meta, name)?;
     Ok(meta.with(|c| {
         let loc = id.0.as_slice();
-        let replica_count: i64 = c.query_row(
-            "SELECT COUNT(*) FROM replica WHERE location_id=?1",
+        let (replica_count, replica_bytes): (i64, i64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
+             JOIN object o ON o.object_id = r.object_id
+             WHERE r.location_id=?1",
             params![loc],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let (only, bytes): (i64, i64) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
@@ -343,6 +347,7 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
         )?;
         Ok(Occupancy {
             replica_count: replica_count as usize,
+            replica_bytes: replica_bytes as u64,
             only_copy_count: only as usize,
             only_copy_bytes: bytes as u64,
             pending_delete_count: pending as usize,

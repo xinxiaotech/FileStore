@@ -48,6 +48,8 @@ pub struct Services {
     pub mounts: Option<Arc<dyn MountControl>>,
     /// 是否在 `/dav/` 下提供 WebDAV。
     pub webdav: bool,
+    /// 网页监听的地址（启动时给的），界面里显示。
+    pub listen: String,
 }
 
 pub struct Server {
@@ -821,7 +823,30 @@ fn status(svc: &Services) -> Response {
             ("capacity_free", free.to_string()),
             ("root", ROOT.to_string()),
             ("db_path", json::string(&svc.db_path)),
+            (
+                "db_bytes",
+                json::opt_u64(std::fs::metadata(&svc.db_path).ok().map(|m| m.len())),
+            ),
             ("webdav", svc.webdav.to_string()),
+            ("host", json::string(&mounts_api::host_name())),
+            ("platform", json::string(mounts_api::platform())),
+            ("listen", json::string(&svc.listen)),
+            ("auth", auth_configured().to_string()),
+            (
+                "mount_count",
+                svc.mounts
+                    .as_ref()
+                    .map_or(0, |m| m.list().len())
+                    .to_string(),
+            ),
+            (
+                "tile_size",
+                json::opt_u64(svc.meta.tile_size().ok().flatten()),
+            ),
+            (
+                "schema_version",
+                filestore_core::meta::SCHEMA_VERSION.to_string(),
+            ),
         ]),
     )
 }
@@ -844,6 +869,7 @@ fn locations_json(svc: &Services) -> String {
             .map(|(k, v)| format!("{}:{}", json::string(k), json::string(v)))
             .collect();
         out.push(json::object(&[
+            ("id", json::string(&r.id.to_string())),
             ("name", json::string(&r.name)),
             ("driver", json::string(&r.driver)),
             ("desired", json::string(locations::desired_name(r.desired))),
@@ -854,7 +880,9 @@ fn locations_json(svc: &Services) -> String {
             ),
             ("attached", health.is_some().to_string()),
             ("replica_count", occ.replica_count.to_string()),
+            ("replica_bytes", occ.replica_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),
+            ("only_copy_bytes", occ.only_copy_bytes.to_string()),
             ("pending_delete_count", occ.pending_delete_count.to_string()),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
