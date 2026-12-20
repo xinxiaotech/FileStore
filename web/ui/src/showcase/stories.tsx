@@ -1,6 +1,9 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
 import { detailOk, offlineNotice } from '../fixtures/files'
+import { dirTree } from '../fixtures/fileOps'
+import type { UploadItem } from '../model/fileOps'
+import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
@@ -74,7 +77,7 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
   )
 }
 
-export function FilesStory({ entries, selected, offline = true, path }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[] }) {
+export function FilesStory({ entries, selected, offline = true, path, uploads }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[]; uploads?: UploadItem[] }) {
   const [sel, setSel] = useState(selected)
   const [last, setLast] = useState('')
   const [filter, setFilter] = useState({ query: '', problemsOnly: false })
@@ -92,8 +95,38 @@ export function FilesStory({ entries, selected, offline = true, path }: { entrie
         onOpenDir={(i) => setLast(`打开第 ${i} 层目录`)}
         onSelect={setSel}
         onAction={(a, n) => setLast(`${a}${n ? `：${n}` : ''}`)}
+        uploads={uploads && (
+          <UploadPanel
+            items={uploads}
+            onCancel={(id) => setLast(id === 'all' ? '取消全部上传' : `取消上传：${id}`)}
+            onRetry={(id) => setLast(`重试：${id}`)}
+            onResolve={() => setLast('打开同名文件的确认')}
+            onClear={() => setLast('清除上传列表')}
+          />
+        )}
       />
     </Framed>
+  )
+}
+
+/** 移动对话框：在示意的目录树里逐层选。 */
+export function MoveStory({ from, kind, start, conflict }: { from: string; kind: 'file' | 'dir'; start: string[]; conflict?: boolean }) {
+  const [path, setPath] = useState(start)
+  const [last, setLast] = useState('')
+  return (
+    <div>
+      <MoveDialog
+        from={from}
+        kind={kind}
+        picker={{ path, dirs: dirTree[path.join('/')] ?? [] }}
+        conflict={conflict}
+        onOpen={(d) => setPath([...path, d])}
+        onUp={() => setPath(path.slice(0, -1))}
+        onCancel={() => setLast('取消')}
+        onMove={() => setLast(`移到 /${path.join('/')}`)}
+      />
+      <p className="muted">触发：{last || '（点一个按钮试试）'}</p>
+    </div>
   )
 }
 

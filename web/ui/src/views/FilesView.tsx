@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { date, size } from '../format'
 import type { FileDetail, FileEntry, FileLabel, Health, OfflineNotice } from '../model/files'
 import { Card, Chip, Kv, Note, PageHead, TagChip, type Kind } from './parts'
@@ -39,6 +40,8 @@ export interface FilesViewProps {
   /** 列表的筛选：按名字搜索、只看有问题的。 */
   filter: { query: string; problemsOnly: boolean }
   onFilter: (f: { query: string; problemsOnly: boolean }) => void
+  /** 上传队列（UploadPanel），放在页头下面；没有上传时不给。 */
+  uploads?: ReactNode
   /** rules：打开目录的新文件规则。 */
   onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'rules' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
@@ -51,6 +54,7 @@ export function FilesView(p: FilesViewProps) {
         <button type="button" className="btn" onClick={() => p.onAction('mkdir')}>新建目录</button>
         <button type="button" className="btn primary" onClick={() => p.onAction('upload')}>上传</button>
       </PageHead>
+      {p.uploads && <div style={{ marginBottom: 14 }}>{p.uploads}</div>}
       <div className="row" style={{ gap: 12, marginBottom: 14 }}>
         <nav className="crumbs" aria-label="路径" style={{ flex: 1, minWidth: 240 }}>
           <a href="#root" onClick={(e) => { e.preventDefault(); p.onOpenDir(0) }}>根目录</a>

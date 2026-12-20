@@ -9,7 +9,9 @@ import { mountsData, mountsEmpty, mountsMac, mountsWindows } from '../fixtures/m
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
-import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
+import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
+import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
+import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadConflictDialog } from '../views/FileDialogs'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
@@ -66,8 +68,19 @@ const stories: Story[] = [
   { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="春节" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
+  { id: 'files-uploading', group: '文件', title: '上传中', desc: '上传队列在页头下面：每个文件的进度；同名的先停下，等用户选覆盖还是跳过；失败的写明原因（这里是凑不够保底份数），可以重试。切到别的页面照常上传，关掉网页会中断。', el: <FilesStory entries={photos2024} path={['照片', '2024']} uploads={uploadsBusy} /> },
+  { id: 'files-upload-done', group: '文件', title: '上传结束，有一个失败', desc: '全部结束后可以清除列表；失败的说明没有改动任何文件。', el: <FilesStory entries={photos2024} offline={false} path={['照片', '2024']} uploads={uploadsDone} /> },
   { id: 'dlg-labels', group: '文件 · 对话框', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-newfile-rules', group: '文件 · 对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-upload-conflict', group: '文件 · 对话框', title: '上传时同名文件已存在', desc: '逐个勾选要覆盖的，其余跳过；默认一个都不勾。覆盖找不回原来的内容。', bare: true, el: <UploadConflictDialog dir="/照片/2024" conflicts={uploadConflicts} onSkipAll={noop} onOverwrite={noop} /> },
+  { id: 'dlg-delete-file', group: '文件 · 对话框', title: '删除文件', desc: '没有回收站，说清楚找不回来。', bare: true, el: <DeleteDialog t={deleteFile} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-delete-dir', group: '文件 · 对话框', title: '删除非空目录', desc: '列出里面有多少；要输入目录名才能删。里面有数据在离线存储位置上的，说明数据等它上线后才清理。', bare: true, el: <DeleteDialog t={deleteDir} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-delete-empty', group: '文件 · 对话框', title: '删除空目录', desc: '空目录不用输入目录名。', bare: true, el: <DeleteDialog t={deleteEmptyDir} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-mkdir', group: '文件 · 对话框', title: '新建目录', desc: '名字为空、含 /、和已有的重名时不能新建，提示原因。上级目录有新文件规则时说明新目录里也按它打标签。', bare: true, el: <MkdirDialog parent="/录播/2025" siblings={['2025-01 直播 01.flv']} rulesFrom="/录播" onCancel={noop} onCreate={noop} /> },
+  { id: 'dlg-rename-file', group: '文件 · 对话框', title: '改名文件', desc: '没改、为空或和同目录里的重名时不能保存。说明改名不搬数据、不改标签。', bare: true, el: <RenameDialog name="IMG_2041.CR3" kind="file" siblings={photos2024.map((e) => e.name)} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-move', group: '文件 · 对话框', title: '移动', desc: '逐层选目标目录（可以点“打开”和“上一级”试试）。还在原来的目录时不能移；说明移动不搬数据、不改标签，目标目录的新文件规则不管移进来的。', bare: true, el: <MoveStory from="/照片/2024/IMG_2041.CR3" kind="file" start={['照片', '2024']} /> },
+  { id: 'dlg-move-conflict', group: '文件 · 对话框', title: '移动：目标目录里有同名的', desc: '不覆盖，提示先改名。', bare: true, el: <MoveStory from="/照片/2024/IMG_2041.CR3" kind="file" start={['照片', '2023']} conflict /> },
+  { id: 'dlg-download-failed', group: '文件 · 对话框', title: '下载不了', desc: '下载前先检查读不读得到；读不到时说明原因、给出去存储位置的入口，而不是让浏览器存下一个错误页。', bare: true, el: <DownloadFailedDialog x={downloadOffline} onClose={noop} onGoLocations={noop} /> },
   { id: 'fd-small', group: '文件详情页', title: '小文件', desc: '左边基本信息，右边存储结构。1 个 tile；点格子看 slice，点 slice 看 object。', el: <FileDetailStory blob={photoBlobs['IMG_2044.CR3']} /> },
   { id: 'fd-pano', group: '文件详情页', title: '待整理，且一部分 object 在离线的盘上', desc: '第 2 个 tile 同时是“待整理”和“部分可读”：格子右上角橙色，填充一半蓝一半红；slice 里红色的条是副本都离线的。', el: <FileDetailStory blob={photoBlobs['全景.jpg']} firstTile={1} /> },
   { id: 'fd-video', group: '文件详情页', title: '大文件：640 个 tile 一格一个', desc: '预选的是第 480 格：待整理而且全部不可读。其余各段：96–110 待整理；300–329 不可读；560–579 部分可读；末尾没写过。', el: <FileDetailStory blob={videoBlobs['婚礼-4K.mov']} firstTile={480} /> },
