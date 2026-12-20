@@ -289,7 +289,7 @@ export function RemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfi
       title={`移除“${p.l.name}”`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
     >
-      <span className="muted">{`“${p.l.name}”已排空。移除只是不再管理它，存储位置里的文件不会被删除；目录里的身份标记也保留，要把这个目录再用作存储位置，先自己删掉它。`}</span>
+      <span className="muted">{`“${p.l.name}”已排空。移除只是不再管理它，存储位置里的文件不会被删除。`}</span>
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
     </Dialog>
   )

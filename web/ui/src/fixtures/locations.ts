@@ -126,6 +126,9 @@ export const oldDisk: LocationInfo = {
   matched: matchedClauses({ media: 'hdd', disk: 'sdb' }),
 }
 
+/** 排空完成的旧盘：没有副本了，可以移除。 */
+export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, uniqueBytes: 0, uniqueFileCount: 0, free: 480 * GiB }
+
 export const fresh: LocationInfo = {
   ...base,
   id: 'f7a2…09d1',
