@@ -6,7 +6,7 @@ function health(h: Health): { kind: Kind; text: string } {
   switch (h.state) {
     case 'ok': return h.unavailable ? { kind: 'warn', text: `${h.have} / ${h.need} 份 · ${h.unavailable} 份暂不可用` } : { kind: 'ok', text: `${h.have} / ${h.need} 份` }
     case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}` }
-    case 'unreadable': return { kind: 'bad', text: '数据在离线的存储位置上 · 暂不可读' }
+    case 'unreadable': return { kind: 'bad', text: '暂不可读 · 存储位置离线' }
     case 'partly-unreadable': return { kind: 'bad', text: '部分暂不可读' }
     case 'cache-only': return { kind: 'warn', text: '仅有缓存副本 · 还没有持久副本' }
     case 'unmet-dir': return { kind: 'warn', text: '部分未达成' }
@@ -101,7 +101,7 @@ export function FilesView(p: FilesViewProps) {
                           </button>
                         </td>
                         <td className="muted">{e.size == null ? '—' : size(e.size)}</td>
-                        <td className="muted">{date(e.mtime)}</td>
+                        <td className="muted" style={{ whiteSpace: 'nowrap' }}>{date(e.mtime)}</td>
                         <td><Chip kind={h.kind}>{h.text}</Chip></td>
                       </tr>
                     )
