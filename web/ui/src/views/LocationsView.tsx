@@ -138,7 +138,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
               <button
                 key={a}
                 type="button"
-                className={'btn' + (a === 'online' || a === 'enable' ? ' primary' : a === 'remove' ? ' danger' : '')}
+                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' ? ' primary' : a === 'remove' ? ' danger' : '')}
                 onClick={() => onAction(a, l)}
               >
                 {ACTION_LABEL[a]}
