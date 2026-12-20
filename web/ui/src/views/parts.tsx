@@ -157,7 +157,7 @@ export function CountField(p: { label: string; value: Count; min: number; onChan
 }
 
 /** 数字框：空表示没填（null）。 */
-function NumberBox(p: { value: number | null; onChange?: (v: number | null) => void; label: string; width?: number; min?: number }) {
+export function NumberBox(p: { value: number | null; onChange?: (v: number | null) => void; label: string; width?: number; min?: number }) {
   return (
     <input
       type="number"
@@ -219,7 +219,7 @@ export function SizeField(p: { label: string; value: SizeValue; onChange?: (v: S
 /** 保留空间：“[数][单位] 或总空间的 [比例]%”，两者取较大者，都可以留空。全局和单个存储位置都用它。 */
 export function ReserveField(p: { label: string; value: Reserve; onChange?: (v: Reserve) => void; hint?: ReactNode }) {
   return (
-    <Compound label={p.label} hint={p.hint ?? '两者取较大者；只想用其中一个就把另一个留空，都留空表示不保留。'}>
+    <Compound label={p.label} hint={p.hint ?? '绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。'}>
       <SizeInputs label={p.label} value={p.value.size} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, size: v }))} />
       <span>或总空间的</span>
       <NumberBox label={`${p.label}的比例`} width={64} value={p.value.percent} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, percent: v }))} />

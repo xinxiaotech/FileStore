@@ -237,7 +237,7 @@ export function SettingsStory({ data }: { data: SettingsData }) {
 }
 
 export function CreateStory() {
-  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner: 'user（当前用户）', tileSize: '64 MiB' })
+  const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner: 'user', tileSize: '64 MiB' })
   return <CreateView form={form} onForm={setForm} onCreate={() => {}} />
 }
 

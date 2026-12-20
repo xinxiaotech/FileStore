@@ -51,6 +51,8 @@ export interface LocationInfo {
 /** 对存储位置能做的操作。 */
 export type LocationAction =
   | 'enable'
+  /** 需要处理时，打开驱动给出的处理办法（例如重新登录）。 */
+  | 'resolve'
   | 'online'
   | 'read-only'
   | 'read-write'
@@ -80,6 +82,7 @@ export const OBSERVATION_LABEL: Record<Observation, string> = {
 
 export const ACTION_LABEL: Record<LocationAction, string> = {
   enable: '启用',
+  resolve: '处理…',
   online: '上线',
   'read-only': '设为只读',
   'read-write': '恢复读写',
@@ -143,7 +146,9 @@ export function writeBlock(l: LocationInfo): string | null {
 export function actionsOf(l: LocationInfo): LocationAction[] {
   const out: LocationAction[] = []
   if (l.intent === 'pending') return ['enable', 'remove']
-  if (l.intent === 'offline' || (l.intent !== 'draining' && l.observation === 'offline')) out.push('online')
+  if (l.observation === 'needs-action') out.push('resolve')
+  // 下线的，或者意外离线的（意图不变，排空中的也一样）：都由用户上线。
+  if (l.intent === 'offline' || l.observation === 'offline') out.push('online')
   if (l.intent === 'enabled') out.push('read-only')
   if (l.intent === 'read-only') out.push('read-write')
   if (l.intent === 'draining') out.push('cancel-drain')

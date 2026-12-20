@@ -120,15 +120,40 @@ export function RenameLocationDialog(p: { l: LocationInfo; onCancel: () => void;
 }
 
 /** 编辑存储位置标签。affected：按改动后的标签，哪些副本要求的条目匹配会变；由调用方按当前输入算出，没有变化就是空。 */
-export function EditLocationTagsDialog(p: { l: LocationInfo; affected?: string[]; onTags?: (tags: Tag[]) => void; onCancel: () => void; onSave: (tags: Tag[]) => void }) {
+/**
+ * 编辑存储位置标签。affected：按改后的标签，匹配会变的条目；plan：由此要搬的数据，
+ * 'computing' 表示还在算，null 表示匹配变了但不用搬数据。会引起迁移的改动先给出计划再保存。
+ */
+export function EditLocationTagsDialog(p: {
+  l: LocationInfo
+  affected?: string[]
+  plan?: { objectCount: number; bytes: number; moves: string[] } | null | 'computing'
+  onTags?: (tags: Tag[]) => void
+  onCancel: () => void
+  onSave: (tags: Tag[]) => void
+}) {
   const [tags, setTags] = useState(tagRows(p.l.tags))
+  const changed = (p.affected?.length ?? 0) > 0
+  const moving = changed && p.plan != null && p.plan !== 'computing'
   return (
     <Dialog
       title={`编辑“${p.l.name}”的标签`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave(tags)}>保存</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={changed && p.plan === 'computing'} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
     >
       <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
-      {p.affected && p.affected.length > 0 && <Note kind="warn">保存后这些条目匹配到的存储位置会变，已有的数据会按新的匹配搬动：<br />{p.affected.join('；')}</Note>}
+      {changed && (
+        <Note kind="warn">
+          <b>这些条目匹配到的存储位置会变：</b>
+          <br />
+          {p.affected!.join('；')}
+          <br />
+          {p.plan === 'computing'
+            ? '正在算要搬的数据…'
+            : p.plan == null
+              ? '不用搬数据。'
+              : `已有的数据会按新的匹配搬动：${p.plan.objectCount.toLocaleString()} 个 object，${size(p.plan.bytes)}，${p.plan.moves.join('；')}。`}
+        </Note>
+      )}
       <LocationTagTips />
     </Dialog>
   )
@@ -232,7 +257,7 @@ export function EnablePreviewDialog(p: {
   )
 }
 
-/** 排空预览：搬到哪里；目标空间不足或没有符合条件的存储位置时只说明原因。 */
+/** 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。 */
 export function DrainDialog(p: {
   l: LocationInfo
   targets: { name: string; objectCount: number | null; text: string }[]
@@ -244,13 +269,13 @@ export function DrainDialog(p: {
     <Dialog
       title={`排空“${p.l.name}”`}
       tag={<Chip kind="info">预览</Chip>}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.problem != null} onClick={p.onConfirm}>开始排空</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onConfirm}>{p.problem ? '先搬能搬的' : '开始排空'}</button></>}
     >
       <table style={{ minWidth: 0 }}>
         <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
         <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
       </table>
-      {p.problem && <Note kind="warn">目标空间不足或没有符合条件的存储位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
+      {p.problem && <Note kind="warn"><b>有一部分现在搬不了：</b>{p.problem}<br />可以先开始，能搬的先搬。这部分搬走之前排空不会完成，“{p.l.name}”会一直停在排空中，也不能移除。</Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
     </Dialog>
   )
@@ -309,16 +334,17 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 }
 
 /** 设置这个存储位置自己的保留空间，或沿用全局。onSave 的 null 表示沿用全局。 */
-export function ReserveDialog(p: { l: LocationInfo; global: Reserve; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
+/** global：全局设置，null 表示全局也没设置、用内置默认。 */
+export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
   const [inherit, setInherit] = useState(p.l.reserveSetting == null)
-  const [r, setR] = useState<Reserve>(p.l.reserveSetting ?? p.global)
+  const [r, setR] = useState<Reserve>(p.l.reserveSetting ?? p.global ?? { size: { value: 20, unit: 'GiB' }, percent: null })
   return (
     <Dialog
       title={`设置“${p.l.name}”的保留空间`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave(inherit ? null : r)}>保存</button></>}
     >
       <span className="muted">剩余可用空间低于保留空间时，不再往这里放新数据；读、删除、回收、往外搬不受影响。</span>
-      <Check label={`沿用全局设置（${reserveText(p.global)}）`} checked={inherit} onChange={setInherit} />
+      <Check label={p.global ? `沿用全局设置（${reserveText(p.global)}）` : '沿用全局设置（全局没设置，用内置默认）'} checked={inherit} onChange={setInherit} />
       {!inherit && <ReserveField label="这个存储位置的保留空间" value={r} onChange={setR} />}
     </Dialog>
   )

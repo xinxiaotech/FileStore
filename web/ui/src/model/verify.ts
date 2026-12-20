@@ -33,6 +33,8 @@ export interface VerifyProblem {
   state: 'missing' | 'corrupt'
   /** 这个 object 另有一份当下通过核对的副本，才能修复；否则只能报告。 */
   repairable: boolean
+  /** 不能修复，但这个 object 还有接入不上的副本：可能还在，恢复后再核对。不能修复又不是这种情况的，object 已丢失。 */
+  waiting: boolean
 }
 
 /** 开始前要告诉用户的开销。 */
@@ -53,8 +55,8 @@ export interface VerifyRun {
   done: number
   /** 按 tile 编号排；没写过的是 null。 */
   tiles: (TileCheck | null)[]
-  /** 已核对的结果。 */
-  counts: { ok: number; bad: number; unreachable: number }
+  /** 已核对的副本按结论计数；修复时已移除的不再计入。 */
+  counts: { ok: number; corrupt: number; missing: number; unreachable: number }
   /** 接入不上的副本在哪些存储位置上。 */
   unreachableAt: string[]
   problems: VerifyProblem[]

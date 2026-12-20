@@ -1,7 +1,7 @@
-import { useId } from 'react'
+import { useId, useState } from 'react'
 import { size, span } from '../format'
 import type { BoostLevel, TasksData } from '../model/tasks'
-import { Bar, Card, Chip, Kv, Note, PageHead, Pending } from './parts'
+import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 
 export interface TasksViewProps {
   data: TasksData
@@ -48,11 +48,16 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
         <div className="grid2">
           <Card title="回收" right={<Chip kind="info">默认只预览</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">宽限期 {d.reclaim.graceHours} 小时，让可能还持有旧元数据的读者读完。默认只预览，不删除。</span>
+              <span className="muted">
+                {`只处理已到期的记录。宽限期 ${d.reclaim.graceHours} 小时，让可能还持有旧元数据的读者读完；租约 ${d.reclaim.leaseMinutes} 分钟，保护进行中的写入和复制。默认只预览，不删除。`}
+              </span>
               <table style={{ minWidth: 0 }}>
-                <thead><tr><th>类别</th><th>项数</th><th>可释放</th></tr></thead>
-                <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.itemCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
+                <thead><tr><th>类别</th><th>已到期</th><th>可释放</th><th>未到期（排除）</th></tr></thead>
+                <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.itemCount.toLocaleString()}</td><td>{size(r.bytes)}</td><td>{r.notDue.toLocaleString()}</td></tr>)}</tbody>
               </table>
+              {d.running.length > 0 && (
+                <Note kind="warn">{`现在有任务在跑（${d.running.map((t) => t.name).join('、')}）。执行回收前最好等它们结束；它们登记的数据还在租约内，不会被删。`}</Note>
+              )}
               {d.reclaim.blocked && <Note kind="warn"><b>{d.reclaim.blocked.location} 离线</b>：其上的 {d.reclaim.blocked.itemCount} 项待删除要等它上线后才能处理。</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('reclaim')}>执行已到期的回收</button>
@@ -64,17 +69,17 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
               <div className="grid4">
-                {([['无误', c.good], ['有问题', c.corrupt], ['丢失', c.lost], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
+                {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
                   <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
                 ))}
               </div>
-              {c.lost > 0 && <Note kind="bad"><b>{c.lost} 个 object 丢失</b>：所有副本都坏了或没了，数据已无法找回，只能从备份找回。先检查元数据库是否完好，再下结论。</Note>}
-              {c.corrupt > 0 && <Note kind="info">{c.corrupt} 个副本有问题，但各有一份无误的副本，可修复：坏副本的记录移除、文件交待删除表，再由调和器补回。</Note>}
+              <span className="muted">上面按副本计。</span>
+              {c.lostObjects > 0 && <Note kind="bad"><b>{c.lostObjects} 个 object 丢失</b>：没有任何一份好副本，也没有接入不上的副本，数据已无法找回，只能从备份恢复。先检查元数据库是否完好，再下结论。</Note>}
+              {c.repairable > 0 && <Note kind="info">{c.repairable} 份损坏或丢失的副本可以修复（它们的 object 另有一份好副本）：移除坏副本的记录、文件交给待删除，再由调和器补回。</Note>}
               {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
-                <button type="button" className="btn" onClick={() => onMaintain('check-repair')} disabled={c.repairable === 0 && c.corrupt === 0}>检查并修复</button>
-                {c.repairable === 0 && c.corrupt === 0 && <span className="muted">上次检查没有发现可修复的副本</span>}
+                <button type="button" className="btn" onClick={() => onMaintain('check-repair')}>检查并修复</button>
               </div>
             </div>
           </Card>
@@ -111,5 +116,32 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
         </div>
       </div>
     </div>
+  )
+}
+
+/** 用更短的宽限期执行回收：必须显式确认，并说明正在读取的文件会读失败。 */
+export function ShortenGraceDialog(p: { graceHours: number; onCancel: () => void; onConfirm: (hours: number) => void }) {
+  const [hours, setHours] = useState<number | null>(1)
+  const [ok, setOk] = useState(false)
+  const valid = hours != null && hours >= 0 && hours < p.graceHours
+  return (
+    <Dialog
+      title="用更短的宽限期回收"
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn danger-fill" disabled={!valid || !ok} onClick={() => hours != null && p.onConfirm(hours)}>确认回收</button>
+        </>
+      }
+    >
+      <span className="muted">{`现在的宽限期是 ${p.graceHours} 小时。只对这一次回收生效，不改设置。`}</span>
+      <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+        <span>这次用</span>
+        <NumberBox label="这次用的宽限期（小时）" width={72} min={0} value={hours} onChange={setHours} />
+        <span>小时</span>
+      </div>
+      <Note kind="bad">宽限期内的旧数据可能还有读者在读。提前删掉，正在读这些数据的程序会读失败；重新打开文件后可以再读，不会丢数据。</Note>
+      <Check label="我知道正在读的文件可能会读失败" checked={ok} onChange={setOk} />
+    </Dialog>
   )
 }

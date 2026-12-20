@@ -22,9 +22,9 @@ export function CreateView({ form, onForm, onCreate }: { form: CreateForm; onFor
           <Note kind="warn"><b>元数据库很重要。</b>没有它，存储位置里的数据无法还原成文件。它不在存储位置里，创建后请定期备份并放到别处。</Note>
           <Card>
             <div className="stack" style={{ gap: 16 }}>
-              <Field label="文件系统名称" value={form.name} onChange={set('name')} />
+              <Field label="文件系统名称" value={form.name} onChange={set('name')} hint="只用来显示，让你分清不同的文件系统；不影响数据。" />
               <Field label="元数据库路径" value={form.dbPath} mono onChange={set('dbPath')} hint="只在监听本机地址时可以改；要是绝对路径，文件不能已存在。" />
-              <Field label="所有者" value={form.owner} onChange={set('owner')} hint="根目录的属主；从网页、WebDAV、命令行新建的文件都归它。Windows 上取不到用户时，请在这里填写。" />
+              <Field label="所有者" value={form.owner} onChange={set('owner')} hint="根目录的属主；从网页、WebDAV、命令行新建的文件都归它。默认是运行服务的用户；Windows 上取不到用户时，请在这里填写。" />
               <Select
                 label="tile 大小"
                 value={form.tileSize}
