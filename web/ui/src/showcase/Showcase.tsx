@@ -81,6 +81,7 @@ const stories: Story[] = [
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
   { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
+  { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
   { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '', el: <LocationsStory locations={mixed} first={cloud.id} /> },
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },

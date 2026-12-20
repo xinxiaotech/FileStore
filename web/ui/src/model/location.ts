@@ -60,6 +60,7 @@ export type LocationAction =
   | 'drain'
   | 'cancel-drain'
   | 'remove'
+  | 'force-remove'
   | 'rename'
   | 'edit-tags'
   | 'set-reserve'
@@ -90,6 +91,7 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   drain: '排空',
   'cancel-drain': '取消排空',
   remove: '移除',
+  'force-remove': '强制移除…',
   rename: '改名',
   'edit-tags': '编辑标签',
   'set-reserve': '设置保留空间',
@@ -122,7 +124,7 @@ export function writeBlock(l: LocationInfo): string | null {
     case 'read-only':
       return '已设为只读，不再放入新数据；已有数据照常可读。'
     case 'drained':
-      return '正在排空，不再放入新数据。'
+      return drainDone(l) ? '已经排空，这里没有副本了，可以移除。' : '正在排空，不再放入新数据。'
     case 'offline':
       return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'
     case 'enabled':
@@ -130,7 +132,7 @@ export function writeBlock(l: LocationInfo): string | null {
   }
   switch (l.observed) {
     case 'offline':
-      return '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。'
+      return '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。盘坏了、接不回来时，用“强制移除…”。'
     case 'needs-action':
       return `${l.lastError ?? '需要你处理'}，处理后才能访问。`
     case 'read-only':
@@ -142,10 +144,19 @@ export function writeBlock(l: LocationInfo): string | null {
   return reserveHit(l) ? '剩余空间低于保留空间，暂时不接收新数据；空间回升后自动恢复。' : null
 }
 
-/** 当前状态下可以做的操作，按界面上出现的顺序。 */
+/** 排空已经完成：这里没有副本了。 */
+export function drainDone(l: LocationInfo): boolean {
+  return l.desired === 'drained' && l.objectCount === 0
+}
+
+/**
+ * 当前状态下可以做的操作，按界面上出现的顺序。
+ * 移除要求已排空或下线、并且这里没有副本；不满足时只能强制移除。
+ */
 export function actionsOf(l: LocationInfo): LocationAction[] {
   const out: LocationAction[] = []
   if (l.desired === 'pending') return ['enable', 'remove']
+  if (drainDone(l)) return ['remove', 'cancel-drain']
   if (l.observed === 'needs-action') out.push('resolve')
   // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都由用户上线。
   if (l.desired === 'offline' || l.observed === 'offline') out.push('online')
@@ -154,6 +165,6 @@ export function actionsOf(l: LocationInfo): LocationAction[] {
   if (l.desired === 'drained') out.push('cancel-drain')
   else out.push('drain')
   if (l.desired !== 'offline') out.push('take-offline')
-  out.push('remove')
+  out.push((l.desired === 'drained' || l.desired === 'offline') && l.objectCount === 0 ? 'remove' : 'force-remove')
   return out
 }

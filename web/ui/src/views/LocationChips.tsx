@@ -1,5 +1,5 @@
 import { span } from '../format'
-import { DESIRED_LABEL, OBSERVED_LABEL, reserveHit, type DesiredState, type LocationInfo, type ObservedState } from '../model/location'
+import { DESIRED_LABEL, OBSERVED_LABEL, drainDone, reserveHit, type DesiredState, type LocationInfo, type ObservedState } from '../model/location'
 import { Chip, type Kind } from './parts'
 
 const DESIRED_KIND: Record<DesiredState, Kind> = { pending: 'mute', enabled: 'ok', 'read-only': 'info', offline: 'mute', drained: 'info' }
@@ -8,7 +8,8 @@ const OBSERVED_KIND: Record<ObservedState, Kind> = { online: 'ok', offline: 'bad
 /** 存储位置的期望状态：用户想要它怎样。 */
 export function DesiredChip({ l }: { l: LocationInfo }) {
   const p = l.progress?.percent
-  return <Chip kind={DESIRED_KIND[l.desired]}>{DESIRED_LABEL[l.desired] + (l.desired === 'drained' && p != null ? ` ${p}%` : '')}</Chip>
+  const extra = drainDone(l) ? ' · 完成' : l.desired === 'drained' && p != null ? ` ${p}%` : ''
+  return <Chip kind={drainDone(l) ? 'ok' : DESIRED_KIND[l.desired]}>{DESIRED_LABEL[l.desired] + extra}</Chip>
 }
 
 /** 存储位置的观察状态：系统看到它现在怎样，触到保留空间时另加一个。 */

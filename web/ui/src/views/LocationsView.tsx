@@ -2,6 +2,7 @@ import { dateTime, size } from '../format'
 import {
   ACTION_LABEL,
   actionsOf,
+  drainDone,
   RESERVE_LAYER_LABEL,
   reserveHit,
   spaceText,
@@ -103,10 +104,10 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
     <div className="cols">
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
         <div className="stack" style={{ gap: 16 }}>
-          {why && <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
-              <b>为什么现在不能写入：</b>
+          {why && (drainDone(l) ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
+              <b>{l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
               {why}
-            </Note>}
+            </Note>)}
           <dl className="kv">
             <dt>名称</dt>
             <dd className="row">{l.name}<button type="button" className="btn small" onClick={() => onAction('rename', l)}>改名</button></dd>
@@ -119,7 +120,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dt>匹配的副本要求</dt>
             <dd>
               {l.matched.length ? l.matched.map((m) => <div key={clauseRefText(m)}>{clauseRefText(m)}</div>) : <span className="muted">没有副本要求匹配到它</span>}
-              {l.matched.length > 0 && l.desired === 'drained' && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
+              {l.matched.length > 0 && l.desired === 'drained' && !drainDone(l) && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
             </dd>
           </dl>
           <div>
@@ -141,7 +142,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
               <button
                 key={a}
                 type="button"
-                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' ? ' primary' : a === 'remove' ? ' danger' : '')}
+                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l)) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
                 onClick={() => onAction(a, l)}
               >
                 {ACTION_LABEL[a]}
