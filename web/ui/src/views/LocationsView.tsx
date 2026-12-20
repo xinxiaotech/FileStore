@@ -13,7 +13,7 @@ import {
 } from '../model/location'
 import { clauseText } from './clause'
 import { DesiredChip, ObservedChips } from './LocationChips'
-import { Bar, Card, Chip, InfoTip, Note, TagChip } from './parts'
+import { Bar, Card, Chip, HoverTip, InfoTip, Note, TagChip } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -126,11 +126,9 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
                 <span className="row" style={{ gap: 4 }}>
                   {l.matched.map((m, i) => (
                     <span key={m.name}>
-                      <a
-                        href="#policy"
-                        title={m.clauses.map((c, j) => clauseText(c) + (m.hit.includes(j) ? '（匹配这里）' : '')).join('\n')}
-                        onClick={(e) => { e.preventDefault(); onOpenRequirement(m.name) }}
-                      >{m.name}</a>
+                      <HoverTip tip={m.clauses.map((c, j) => <div key={j}>{m.hit.includes(j) ? <b>{clauseText(c)}（匹配这里）</b> : clauseText(c)}</div>)}>
+                        {(tipId) => <a href="#policy" aria-describedby={tipId} onClick={(e) => { e.preventDefault(); onOpenRequirement(m.name) }}>{m.name}</a>}
+                      </HoverTip>
                       {i < l.matched.length - 1 && '、'}
                     </span>
                   ))}

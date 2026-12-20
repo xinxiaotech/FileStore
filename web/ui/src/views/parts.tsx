@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { Count } from '../model/policy'
 import { DURATION_UNIT_LABEL, SIZE_UNITS, type Duration, type DurationUnit, type Reserve, type SizeUnit, type SizeValue } from '../model/units'
 
@@ -72,6 +72,38 @@ export type PendingState = '未实现' | '待设计' | '待决定'
 
 export function Pending({ state, children }: { state: PendingState; children?: ReactNode }) {
   return <span className="chip pending">{state}{children ? <>：{children}</> : null}</span>
+}
+
+/**
+ * 悬停说明：鼠标移到里面的元素上或键盘聚焦到它时立即显示一个深色说明框，和文件格子上的一样；
+ * 不用浏览器自带的悬停提示（有延迟，键盘聚焦时不显示）。触屏没有悬停，里面的元素应当点了能看到同样的内容。
+ * 说明框一直在页面里（不显示时隐藏）；children 拿到它的 id，放到可聚焦元素的 aria-describedby 上，读屏软件会作为描述读出。
+ */
+export function HoverTip({ tip, children }: { tip: ReactNode; children: (describedBy: string) => ReactNode }) {
+  const [on, setOn] = useState(false)
+  // 显示后量一下：伸出窗口左右边缘时，往回挪到窗口里（窄屏上不能撑出横向滚动）。
+  const [shift, setShift] = useState(0)
+  const box = useRef<HTMLSpanElement>(null)
+  const id = useId()
+  useLayoutEffect(() => {
+    if (!on || !box.current) return
+    const r = box.current.getBoundingClientRect()
+    const room = window.innerWidth - 8
+    setShift(r.right > room ? Math.max(8 - r.left, room - r.right) : r.left < 8 ? 8 - r.left : 0)
+  }, [on])
+  const hide = () => { setOn(false); setShift(0) }
+  return (
+    <span
+      className="hovertip-wrap"
+      onPointerEnter={(e) => e.pointerType === 'mouse' && setOn(true)}
+      onPointerLeave={hide}
+      onFocus={() => setOn(true)}
+      onBlur={hide}
+    >
+      {children(id)}
+      <span id={id} ref={box} role="tooltip" className="hovertip" hidden={!on} style={shift ? { transform: `translateX(${shift}px)` } : undefined}>{tip}</span>
+    </span>
+  )
 }
 
 /** 给看界面的人的设计说明（例如“这个表单由驱动声明的配置项生成”），不是给用户的提示。 */
