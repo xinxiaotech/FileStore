@@ -270,7 +270,7 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 /** 设置这块盘的保留空间。 */
 /** onSave：value 为空表示沿用全局；ratio 表示同时用比例、取较大者。 */
 export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCancel: () => void; onSave: (v: { value: string; ratio: boolean }) => void }) {
-  const [v, setV] = useState(p.l.reserve == null ? '' : size(p.l.reserve).replace('.0', ''))
+  const [v, setV] = useState(p.l.reserve == null ? '' : size(p.l.reserve).replace('\u00a0', ' '))
   const [ratio, setRatio] = useState(true)
   return (
     <Dialog

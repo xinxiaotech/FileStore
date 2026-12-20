@@ -28,7 +28,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<button type="button" className="btn" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button>}>
+        <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button>}>
           {d.running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>

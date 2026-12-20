@@ -1,4 +1,4 @@
-/** 字节数 → 人读的字符串。 */
+/** 字节数 → 人读的字符串。数和单位之间是不换行的空格，“1.8 GiB”不会被拆到两行。 */
 export function size(n: number | null | undefined): string {
   if (n == null) return '未知'
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
@@ -8,7 +8,7 @@ export function size(n: number | null | undefined): string {
     v /= 1024
     i++
   }
-  return (i ? v.toFixed(1).replace(/\.0$/, '') : String(v)) + ' ' + units[i]
+  return (i ? v.toFixed(1).replace(/\.0$/, '') : String(v)) + '\u00a0' + units[i]
 }
 
 /** 毫秒数 → “3 天”“5 小时”这样的粗略时长。 */

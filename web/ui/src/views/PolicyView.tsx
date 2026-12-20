@@ -91,7 +91,8 @@ export function PolicyView(p: PolicyViewProps) {
         )}
       </div>
       <div className="table-wrap">
-        <table style={{ minWidth: 520 }}>
+        <table style={{ minWidth: 520, tableLayout: 'fixed' }}>
+          <colgroup><col style={{ width: '28%' }} /><col /><col style={{ width: 150 }} /></colgroup>
           <thead><tr><th>扩展名</th><th>自动加的标签</th><th>带着这些标签的文件</th></tr></thead>
           <tbody>
             {x.rules.map((r) => (
