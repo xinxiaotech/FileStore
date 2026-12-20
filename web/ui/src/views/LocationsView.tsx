@@ -117,7 +117,10 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dt>保留空间</dt>
             <dd className="row">{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
             <dt>匹配的副本要求</dt>
-            <dd>{l.matched.length ? l.matched.map(clauseRefText).join('；') : <span className="muted">没有副本要求匹配到它</span>}</dd>
+            <dd>
+              {l.matched.length ? l.matched.map(clauseRefText).join('；') : <span className="muted">没有副本要求匹配到它</span>}
+              {l.matched.length > 0 && l.intent === 'draining' && <><br /><span className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</span></>}
+            </dd>
           </dl>
           <div>
             <div className="label">容量</div>
