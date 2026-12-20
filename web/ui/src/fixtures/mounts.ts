@@ -8,6 +8,7 @@ export const mountsData: MountsData = {
     { mountpoint: '/mnt/build', subtree: '/构建', readOnly: false, allowOthers: false, autoMount: false, dfMinusReserve: true, status: 'mounted' },
     { mountpoint: '/mnt/photos-ro', subtree: '/照片', readOnly: true, allowOthers: false, autoMount: true, dfMinusReserve: false, status: 'unmounted-externally' },
   ],
+  persisted: true,
   form: { mountpoint: '/mnt/archive', subtree: '/档案', readOnly: false, allowOthers: false, autoMount: true, dfMinusReserve: true },
   picker: {
     path: '/mnt/',
@@ -41,3 +42,13 @@ export const mountsWindows: MountsData = {
 
 /** macOS：挂载前端是 macFUSE。 */
 export const mountsMac: MountsData = { ...mountsData, host: 'mac-mini', platform: 'macos', mounts: [{ ...mountsData.mounts[0], mountpoint: '/Users/user/FileStore', allowOthers: false }] }
+
+/** 这个版本不带挂载（Windows 上没有 WinFsp 特性的版本）；WebDAV 开着，提示可以改用它。 */
+export const mountsUnsupported: MountsData = { ...mountsWindows, unavailable: 'unsupported', webdav: 'http://127.0.0.1:8080/dav/', mounts: [] }
+
+/** 没有设置登录，页面又是从别的机器打开的：不能管理挂载，也不能浏览服务器上的目录。WebDAV 没开。 */
+export const mountsForbidden: MountsData = { ...mountsData, unavailable: 'forbidden', webdav: null, mounts: [] }
+
+/** 选挂载点：选中的目录不空，不能用；另一个目录读不了。 */
+export const mountsPickerNotEmpty: MountsData = { ...mountsData, picker: { ...mountsData.picker, selected: 'backup-old' } }
+export const mountsPickerError: MountsData = { ...mountsData, picker: { ...mountsData.picker, selected: null, error: '/mnt/private：Permission denied (os error 13)' } }

@@ -5,8 +5,9 @@ import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, readO
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
-import { mountsData, mountsEmpty, mountsMac, mountsWindows } from '../fixtures/mounts'
+import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
+import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
@@ -140,6 +141,13 @@ const stories: Story[] = [
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
   { id: 'mnt-win', group: '挂载', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
   { id: 'mnt-mac', group: '挂载', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },
+  { id: 'mnt-busy', group: '挂载', title: '正在挂载', desc: '请求发出去了，“挂载”不能再点。', el: <MountsStory data={mountsData} busy /> },
+  { id: 'mnt-pick-notempty', group: '挂载', title: '选中的目录不空', desc: '不空的目录不能作挂载点（挂上去会盖住里面原来的内容），“用选中的目录作挂载点”不可点，并说明原因。', el: <MountsStory data={mountsPickerNotEmpty} /> },
+  { id: 'mnt-pick-error', group: '挂载', title: '有个目录读不了', desc: '打开一个没有权限的目录：列表留在原来的目录，上面写明原因。', el: <MountsStory data={mountsPickerError} /> },
+  { id: 'mnt-unsupported', group: '挂载', title: '这个版本不能挂载', desc: '不带挂载功能的版本：说明原因和怎么办，提示可以改用 WebDAV；不显示挂载列表和表单。', el: <MountsStory data={mountsUnsupported} /> },
+  { id: 'mnt-forbidden', group: '挂载', title: '不允许从这里管理挂载', desc: '没有设置登录，页面又是从别的机器打开的：只有本机能管理挂载和浏览服务器上的目录。', el: <MountsStory data={mountsForbidden} /> },
+  { id: 'dlg-unmount', group: '挂载 · 对话框', title: '卸载前确认', desc: '', bare: true, el: <UnmountDialog mountpoint="/mnt/filestore" host="nas-home" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-mount-mkdir', group: '挂载 · 对话框', title: '选挂载点时新建目录', desc: '建在服务器上正在浏览的目录里；名字为空、含分隔符、和已有的重名时不能新建。', bare: true, el: <NewMountDirDialog host="nas-home" parent="/mnt" siblings={['filestore', 'build', 'archive', 'backup-old']} onCancel={noop} onCreate={noop} /> },
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
   { id: 'shell-lost', group: '通用', title: '连不上常驻进程', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
