@@ -293,7 +293,7 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: Replic
             <div style={{ flex: '0 0 auto' }}><CountField label="存几份" min={1} value={r.n} onChange={(v) => edit(i, { n: v })} /></div>
             <div style={{ flex: '1 1 200px' }}><Field label="放在哪些存储位置" mono value={r.selector} onChange={(v) => edit(i, { selector: v })} placeholder="留空表示任意存储位置" /></div>
             <div style={{ flex: '1 1 160px' }}><Field label="这个标签相同的至多一份" mono value={r.spreadBy} onChange={(v) => edit(i, { spreadBy: v })} placeholder="例如 disk；留空不限" /></div>
-            <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
+            <button type="button" className="btn" disabled={d.clauses.length === 1} title={d.clauses.length === 1 ? '至少要有一个条目' : undefined} onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
           </div>
           {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">没有存储位置符合，这个条目永远达不成</Chip>}
         </div>
