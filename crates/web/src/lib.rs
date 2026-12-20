@@ -5,6 +5,7 @@
 //! 只接受来自本机的连接。设置环境变量 `FILESTORE_AUTH=用户名:密码` 后，所有请求（界面、接口、
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
+mod admin_api;
 mod dav;
 mod files_api;
 mod http;
@@ -53,6 +54,10 @@ pub struct Services {
     pub listen: std::sync::OnceLock<String>,
     /// 对单个文件的核对：进行中的和留着的结果。
     pub verify: filestore_core::data::VerifyRuns,
+    /// 让常驻进程像收到退出信号一样停止（卸载全部挂载再退出）；没有就不能从网页停止。
+    pub stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 这次启动以来最近一次检查元数据库的结果。
+    pub db_check: Mutex<Option<admin_api::DbCheck>>,
 }
 
 pub struct Server {
@@ -692,6 +697,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .map_err(fs_err)?;
             Ok(ok())
         }
+        "/api/metadata/verify" => admin_api::metadata_verify(svc, req),
+        "/api/metadata/backup" => admin_api::metadata_backup(svc, req),
+        "/api/fs/name" => admin_api::fs_name(svc, req),
+        "/api/stop" => admin_api::stop(svc, req),
         _ => Err((404, "not found".into())),
     }
 }
@@ -789,6 +798,9 @@ fn status(svc: &Services) -> Response {
                 "schema_version",
                 filestore_core::meta::SCHEMA_VERSION.to_string(),
             ),
+            ("backup", admin_api::backup_json(svc)),
+            ("db_check", admin_api::db_check_json(svc)),
+            ("can_stop", svc.stop.is_some().to_string()),
         ]),
     )
 }

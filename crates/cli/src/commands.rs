@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use filestore_core::clock::SystemClock;
+use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::DesiredState;
@@ -265,6 +265,9 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
         MetadataCommand::Backup { dest } => {
             let meta = open_meta(db, true)?;
             meta.backup_to(&dest).map_err(|e| e.to_string())?;
+            // 记下这次备份，界面据此提醒多久没备份了。这一行只是给人看的记录，常驻进程不缓存它，
+            // 所以它运行着时也直接写；写不进去不算备份失败。
+            let _ = meta.record_backup(SystemClock.now().0, &dest.display().to_string());
             println!(
                 "已把元数据库备份到 {}（只有文件名、目录和存储位置记录，不含文件内容）",
                 dest.display()

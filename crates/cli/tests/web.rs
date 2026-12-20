@@ -863,3 +863,87 @@ fn commands_coexist_with_a_running_serve() {
     assert_eq!(run(&["file", "cat", "/after/a.txt"]).stdout, b"direct");
     // 进程是被强行结束的，留下的连接信息过期了，但不影响上面的直接执行：以锁为准。
 }
+
+#[test]
+fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let mut server = Server(child);
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0);
+        if let Some(rest) = l.strip_prefix("网页界面：http://") {
+            break rest.trim().trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let status = || String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
+    let post = |target: &str| {
+        let (c, body) = http(&addr, "POST", target, &[X], b"");
+        (c, String::from_utf8(body).unwrap())
+    };
+
+    // 还没备份、没检查过；这个进程可以从网页停止。
+    let st = status();
+    assert!(
+        st.contains("\"backup\":{\"last\":null,\"target\":null}")
+            && st.contains("\"db_check\":null")
+            && st.contains("\"can_stop\":true"),
+        "{st}"
+    );
+
+    // 检查元数据库：完好，结果记在状态里。
+    let (c, body) = post("/api/metadata/verify");
+    assert_eq!(c, 200, "{body}");
+    assert!(body.contains("\"ok\":true,\"message\":\"\""), "{body}");
+    assert!(status().contains("\"ok\":true"));
+
+    // 备份：路径要是绝对路径；写出的文件是完好的元数据库；已存在的不覆盖；记下时间和目标。
+    assert_eq!(post("/api/metadata/backup?path=relative.db").0, 400);
+    let (c, body) = post("/api/metadata/backup?path=/no-such-dir-for-this-test/x.db");
+    assert_eq!(c, 400);
+    assert!(
+        body.contains("目录 /no-such-dir-for-this-test 不存在"),
+        "{body}"
+    );
+    let dest = dir.path().join("backup.db");
+    let target = format!("/api/metadata/backup?path={}", dest.display());
+    let (c, body) = post(&target);
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains(&format!("\"target\":\"{}\"", dest.display()))
+            && !body.contains("\"last\":null"),
+        "{body}"
+    );
+    cli(&db, &["metadata", "verify", dest.to_str().unwrap()]);
+    assert_eq!(post(&target).0, 409);
+    assert!(status().contains(&format!("\"target\":\"{}\"", dest.display())));
+
+    // 改名，再清掉名字。
+    assert_eq!(post("/api/fs/name?name=%E5%AE%B6%E9%87%8C").0, 200);
+    assert!(status().contains("\"name\":\"家里\""));
+    assert_eq!(post("/api/fs/name?name=").0, 200);
+    assert!(status().contains("\"name\":\"\""));
+
+    // 停止：不带防跨站头不行；带上之后进程自己正常退出。
+    assert_eq!(http(&addr, "POST", "/api/stop", &[], b"").0, 403);
+    assert_eq!(post("/api/stop").0, 200);
+    let mut exited = None;
+    for _ in 0..100 {
+        if let Some(st) = server.0.try_wait().unwrap() {
+            exited = Some(st);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(exited.expect("停止之后进程没有退出").success());
+}

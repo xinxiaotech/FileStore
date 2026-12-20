@@ -325,6 +325,19 @@ impl Meta {
         Ok(self.param("created_at")?.and_then(|v| v.parse().ok()))
     }
 
+    /// 记下一次成功的备份：时间（毫秒）和备份到的文件。界面据此提醒多久没备份了。
+    pub fn record_backup(&self, now_ms: u64, target: &str) -> Result<(), DataError> {
+        self.set_param("last_backup_at", &now_ms.to_string())?;
+        self.set_param("last_backup_target", target)
+    }
+
+    /// 上一次备份的时间（毫秒）和目标；没有备份过是 `None`。
+    pub fn last_backup(&self) -> Result<Option<(u64, String)>, DataError> {
+        let at = self.param("last_backup_at")?.and_then(|v| v.parse().ok());
+        let target = self.param("last_backup_target")?;
+        Ok(at.map(|at| (at, target.unwrap_or_default())))
+    }
+
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
         self.with(|c| {
             let v: Option<String> = c
