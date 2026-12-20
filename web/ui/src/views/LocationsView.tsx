@@ -61,10 +61,10 @@ export function LocationsView(p: LocationsViewProps) {
                 <thead>
                   <tr>
                     <th>名称 · 驱动 · 标签</th>
-                    <th><InfoTip label="期望">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
-                    <th><InfoTip label="观察">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
+                    <th>期望状态 <InfoTip label="期望状态">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
+                    <th>观察状态 <InfoTip label="观察状态">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
                     <th>空间</th>
-                    <th><InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
+                    <th>唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>
                 <tbody>
