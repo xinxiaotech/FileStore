@@ -11,7 +11,7 @@ import {
   type LocationAction,
   type LocationInfo,
 } from '../model/location'
-import { clauseRefText } from './clause'
+import { clauseText } from './clause'
 import { DesiredChip, ObservedChips } from './LocationChips'
 import { Bar, Card, Chip, InfoTip, Note, TagChip } from './parts'
 
@@ -35,6 +35,8 @@ export interface LocationsViewProps {
   onSelect: (id: string) => void
   onAction: (action: LocationAction, l: LocationInfo) => void
   onAdd: () => void
+  /** 点详情里匹配的副本要求：到放置策略页，选中这个副本要求。 */
+  onOpenRequirement: (name: string) => void
 }
 
 export function LocationsView(p: LocationsViewProps) {
@@ -91,14 +93,14 @@ export function LocationsView(p: LocationsViewProps) {
               </table>
             </div>
           </Card>
-          {selected && <LocationDetail l={selected} now={p.now} onAction={p.onAction} />}
+          {selected && <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} />}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; onAction: LocationsViewProps['onAction'] }) {
+function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationInfo; now: number; onAction: LocationsViewProps['onAction']; onOpenRequirement: (name: string) => void }) {
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
   return (
@@ -120,7 +122,20 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dd className="row">{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
             <dt>匹配的副本要求</dt>
             <dd>
-              {l.matched.length ? l.matched.map((m) => <div key={clauseRefText(m)}>{clauseRefText(m)}</div>) : <span className="muted">没有副本要求匹配到它</span>}
+              {l.matched.length ? (
+                <span className="row" style={{ gap: 4 }}>
+                  {l.matched.map((m, i) => (
+                    <span key={m.name}>
+                      <a
+                        href="#policy"
+                        title={m.clauses.map((c, j) => clauseText(c) + (m.hit.includes(j) ? '（匹配这里）' : '')).join('\n')}
+                        onClick={(e) => { e.preventDefault(); onOpenRequirement(m.name) }}
+                      >{m.name}</a>
+                      {i < l.matched.length - 1 && '、'}
+                    </span>
+                  ))}
+                </span>
+              ) : <span className="muted">没有副本要求匹配到它</span>}
               {l.matched.length > 0 && l.desired === 'drained' && !drainDone(l) && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
             </dd>
           </dl>

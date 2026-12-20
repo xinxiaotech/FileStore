@@ -68,6 +68,7 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
         onSelect={setSel}
         onAction={(a, l) => setLast(`${ACTION_LABEL[a]}：${l.name}`)}
         onAdd={() => setLast('添加存储位置')}
+        onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
       />
     </Framed>
   )
@@ -158,7 +159,7 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, rules }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; rules?: NewFileRules[] }) {
+export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, rules, focus }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; rules?: NewFileRules[]; focus?: string }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
   const [target, setTarget] = useState(firstTarget)
   const [rows, setRows] = useState(bindings)
@@ -180,6 +181,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         bindings={rows}
         fsLevel={fsLevel}
         replicaRequirements={reqs}
+        focusRequirement={focus}
         newFileRules={rules ?? newFileRules}
         draft={draft}
         draftTarget={target}

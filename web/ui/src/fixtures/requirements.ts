@@ -1,4 +1,5 @@
-import type { Clause, ClauseRef } from '../model/policy'
+import type { MatchedRequirement } from '../model/location'
+import type { Clause } from '../model/policy'
 
 /**
  * 示意用的起了名字的副本要求，只在这里定义一次。
@@ -25,7 +26,7 @@ export function selectorMatches(selector: string, tags: Record<string, string>):
   })
 }
 
-/** 带这些标签的存储位置匹配到的条目。 */
-export function matchedClauses(tags: Record<string, string>): ClauseRef[] {
-  return REQUIREMENT_DEFS.flatMap((r) => r.clauses.filter((c) => selectorMatches(c.selector, tags)).map((clause) => ({ requirement: r.name, clause })))
+/** 带这些标签的存储位置匹配到的副本要求。 */
+export function matchedRequirements(tags: Record<string, string>): MatchedRequirement[] {
+  return REQUIREMENT_DEFS.map((r) => ({ name: r.name, clauses: r.clauses, hit: r.clauses.flatMap((c, i) => (selectorMatches(c.selector, tags) ? [i] : [])) })).filter((m) => m.hit.length > 0)
 }
