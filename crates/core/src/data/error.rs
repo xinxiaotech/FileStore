@@ -20,7 +20,7 @@ pub enum DataError {
     Invalid(String),
     /// 没有配置任何存储位置。
     NoLocation,
-    /// 现在能写的存储位置不够写策略要求的最少份数。
+    /// 现在能写的存储位置凑不够保底份数：要 `need` 份，按计数键算只凑得出 `writable` 份。
     TooFewLocations { need: usize, writable: usize },
     /// 内存里还没刷出的数据太多，刷出又没能成功，暂时不再接受写入。
     BufferFull,
@@ -39,7 +39,7 @@ impl fmt::Display for DataError {
             Self::NoLocation => write!(f, "没有可用的存储位置"),
             Self::TooFewLocations { need, writable } => write!(
                 f,
-                "写策略要求至少写成 {need} 份，现在能写的存储位置只有 {writable} 个"
+                "保底份数要求 {need} 份，现在能写的存储位置只凑得出 {writable} 份"
             ),
             Self::BufferFull => write!(f, "未刷出的数据太多，刷出失败，暂不接受写入"),
         }

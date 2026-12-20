@@ -95,6 +95,7 @@ pub enum FsCommand {
     Name { name: Option<String> },
     /// 查看或设置放置策略（不带任何选项时显示当前策略）
     Policy {
+        /// 预期位置：任意存储位置上存几份持久副本
         #[arg(long)]
         copies: Option<usize>,
         /// 读缓存放在哪些存储位置，写成 标签=值；空串表示不用读缓存
@@ -106,15 +107,21 @@ pub enum FsCommand {
         /// 缓存副本的有效期（秒，从最后一次读取起算）
         #[arg(long)]
         cache_ttl: Option<u64>,
-        /// 分散条件：标签取值相同的存储位置至多放一份，例如 disk
+        /// 分散条件：标签取值相同的存储位置至多放一份，例如 disk；和 --copies 一起给
         #[arg(long)]
         spread: Option<String>,
-        /// 写入时先同步写几份，其余在后台补齐：正整数，或 all（全部，默认）
-        #[arg(long, value_parser = parse_count)]
-        write_first: Option<Count>,
-        /// 同步写成的少于几份时写入失败：正整数（默认 1），或 all；不能大于 --write-first
-        #[arg(long, value_parser = parse_count)]
-        write_at_least: Option<Count>,
+        /// 保底份数：任何时候至少保有几份互相独立的副本（持久副本和缓存副本都算），
+        /// 写入时达到才回报完成。正整数，默认 1
+        #[arg(long)]
+        min_copies: Option<usize>,
+        /// 保底份数的计数键：这个存储位置标签取值相同的存储位置只算一份，例如 disk；
+        /// 空串表示按存储位置计（默认）
+        #[arg(long)]
+        count_by: Option<String>,
+        /// 写入时同时写几份持久副本，其余由后台补齐：非负整数，或 all（全部，默认）。
+        /// 0 表示只写写缓存，要先配写缓存
+        #[arg(long, value_parser = parse_concurrent_copies)]
+        concurrent_copies: Option<Count>,
     },
 }
 
@@ -223,8 +230,9 @@ pub enum MaintainCommand {
 
 pub type Failure = String;
 
-fn parse_count(s: &str) -> Result<Count, String> {
-    filestore_core::policy_store::parse_count(s).ok_or_else(|| "要写成正整数或 all".to_string())
+fn parse_concurrent_copies(s: &str) -> Result<Count, String> {
+    filestore_core::policy_store::parse_concurrent_copies(s)
+        .ok_or_else(|| "要写成非负整数或 all".to_string())
 }
 
 fn parse_owner(s: &str) -> Result<(u32, u32), String> {

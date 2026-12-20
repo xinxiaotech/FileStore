@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use rusqlite::{OptionalExtension, params};
 
 use super::{BlobId, DataError, DataLayer, SliceRow, replica_locations, to16, ts};
-use crate::placement::{Policy, WriteAck, plan};
+use crate::placement::{Policy, plan};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -24,15 +24,7 @@ pub(crate) struct Jobs {
 /// 把读缓存要求当作唯一的要求，用来规划缓存副本该在哪里。
 pub(crate) fn cache_only(policy: &Policy) -> Option<(Policy, std::time::Duration)> {
     let spec = policy.read_cache.as_ref()?;
-    Some((
-        Policy {
-            expected_placement: vec![spec.clause.clone()],
-            write_ack: WriteAck::STRICT,
-            read_cache: None,
-            write_cache: None,
-        },
-        spec.ttl,
-    ))
+    Some((Policy::new(vec![spec.clause.clone()]), spec.ttl))
 }
 
 pub(crate) struct ObjectInfo {

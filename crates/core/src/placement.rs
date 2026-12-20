@@ -75,93 +75,124 @@ impl ReplicaRequirementClause {
     }
 }
 
-/// 写入时同步写几份持久副本、写成的少于几份算失败。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteAck {
-    /// 写入时先同步写 `first` 份持久副本，其余由调和器补齐；写成的少于 `at_least` 份时写入失败。
-    ///
-    /// 两个数都以预期位置要求的份数为上限（`All` 就是这个份数），`at_least` 还以 `first`
-    /// 为上限。预期位置要求的份数按所有符合条件的存储位置都能写来算，不看它们现在是否
-    /// 在线、有没有空间：存储位置暂时写不了不会让这两个数变小。
-    Durable { first: Count, at_least: Count },
-    /// 写缓存要求的副本写好就回报，持久副本之后由调和器补齐。
-    /// 此时还没有持久副本，有持久性窗口；需要策略里有写缓存要求，否则按默认值处理。
-    CacheDone,
+/// 保底份数：任何时候至少保有几份互相独立的副本。持久副本和缓存副本都算。
+///
+/// 按存储位置数；写了计数键时，存储位置标签 `count_by` 取值相同的存储位置只算一份，
+/// 缺少这个键的存储位置各算一份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinCopies {
+    /// 正整数；零按一处理（至少要有一份）。
+    pub copies: usize,
+    pub count_by: Option<String>,
 }
 
-impl WriteAck {
-    /// 能写的都同步写，写成一份就算成功。
-    pub const BEST_EFFORT: WriteAck = WriteAck::Durable {
-        first: Count::All,
-        at_least: Count::N(1),
-    };
+impl Default for MinCopies {
+    fn default() -> Self {
+        MinCopies::of(1)
+    }
+}
 
-    /// 预期位置要求的每一份都同步写好才算成功，少一份就失败。
-    pub const STRICT: WriteAck = WriteAck::Durable {
-        first: Count::All,
-        at_least: Count::All,
-    };
+/// 按计数键算份数时，一个存储位置属于哪一组：同一组里的副本只算一份。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CopyGroup {
+    /// 计数键取这个值的所有存储位置。
+    Value(String),
+    /// 没有计数键、或缺少这个键的存储位置，自己一组。
+    Location(LocationId),
+}
 
-    /// 先同步写 `first` 份，写成的少于 `at_least` 份时失败。
-    pub fn first(first: usize, at_least: usize) -> Self {
-        WriteAck::Durable {
-            first: Count::N(first),
-            at_least: Count::N(at_least),
+impl MinCopies {
+    pub fn of(copies: usize) -> Self {
+        Self {
+            copies,
+            count_by: None,
         }
     }
 
-    /// 预期位置要求 `expected` 份时，实际同步写几份、至少几份：`(先写, 至少)`。
-    /// `expected` 不为零时两个数都不小于一。
-    pub fn resolve(&self, expected: usize) -> (usize, usize) {
-        let (first, at_least) = match *self {
-            WriteAck::Durable { first, at_least } => (first, at_least),
-            WriteAck::CacheDone => match WriteAck::default() {
-                WriteAck::Durable { first, at_least } => (first, at_least),
-                WriteAck::CacheDone => unreachable!(),
-            },
-        };
-        let cap = |c: Count, max: usize| match c {
-            Count::All => max,
-            Count::N(n) => n.clamp(1.min(max), max),
-        };
-        let first = cap(first, expected);
-        (first, cap(at_least, first))
+    pub fn counted_by(mut self, key: &str) -> Self {
+        self.count_by = Some(key.to_string());
+        self
+    }
+
+    /// 实际要求的份数：不少于一份。
+    pub fn required(&self) -> usize {
+        self.copies.max(1)
+    }
+
+    /// 存储位置 `id` 上的副本算在哪一组。视图里没有的存储位置自己一组。
+    pub fn group(&self, locations: &[LocationInfo], id: LocationId) -> CopyGroup {
+        self.count_by
+            .as_ref()
+            .and_then(|key| locations.iter().find(|l| l.id == id)?.tags.get(key))
+            .map_or(CopyGroup::Location(id), |v| CopyGroup::Value(v.clone()))
+    }
+
+    /// 这些存储位置上各有一份副本时，按计数键算是几份。
+    pub fn count(
+        &self,
+        locations: &[LocationInfo],
+        at: impl IntoIterator<Item = LocationId>,
+    ) -> usize {
+        at.into_iter()
+            .map(|id| self.group(locations, id))
+            .collect::<BTreeSet<_>>()
+            .len()
     }
 }
 
-impl Default for WriteAck {
-    fn default() -> Self {
-        WriteAck::BEST_EFFORT
-    }
-}
-
-/// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期（从最后一次被读取起算）。
+/// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheRequirement {
     pub clause: ReplicaRequirementClause,
     pub ttl: std::time::Duration,
 }
 
-/// 策略是一个值：预期位置（一组要求）、读缓存、写缓存和写策略。
+/// 写策略：写入时同时写哪些副本。写成的副本达到保底份数才回报完成。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritePolicy {
+    /// 写入时同时直接写几份持久副本，其余由调和器补齐。`All` 是预期位置规划出的全部；
+    /// 大于规划出的份数时等同于全部。`N(0)` 只在配了写缓存时有意义：写入时只写写缓存。
+    /// 这个份数不够达到保底份数时，按达到保底需要的份数写。
+    pub concurrent_copies: Count,
+    /// 写缓存：写入时总是同时按它写好全部缓存副本，不算在 `concurrent_copies` 里。
+    /// 它要求的存储位置现在都不能接收新数据时按没有处理。
+    pub cache: Option<CacheRequirement>,
+}
+
+impl Default for WritePolicy {
+    /// 同时写全部，不用写缓存。
+    fn default() -> Self {
+        Self {
+            concurrent_copies: Count::All,
+            cache: None,
+        }
+    }
+}
+
+/// 策略是一个值：预期位置（一组条目）、保底份数、读缓存和写策略。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub expected_placement: Vec<ReplicaRequirementClause>,
-    pub write_ack: WriteAck,
+    pub min_copies: MinCopies,
     /// 读到没有缓存副本的 object 时，按它在这些存储位置建缓存副本。
     pub read_cache: Option<CacheRequirement>,
-    /// 新写入的 object 先写到这些存储位置（`write_ack` 为 `CacheDone` 时写完就回报）。
-    pub write_cache: Option<CacheRequirement>,
+    pub write: WritePolicy,
 }
 
 impl Policy {
+    /// 只给出预期位置，其余取默认：保底一份、同时写全部、不用缓存。
+    pub fn new(expected_placement: Vec<ReplicaRequirementClause>) -> Self {
+        Self {
+            expected_placement,
+            min_copies: MinCopies::default(),
+            read_cache: None,
+            write: WritePolicy::default(),
+        }
+    }
+
     /// 没有命名层时用的固定策略：任意一个存储位置存一份。
     pub fn single_copy_anywhere() -> Self {
-        Self {
-            expected_placement: vec![ReplicaRequirementClause::n_of(1, Selector::any())],
-            write_ack: WriteAck::default(),
-            read_cache: None,
-            write_cache: None,
-        }
+        Self::new(vec![ReplicaRequirementClause::n_of(1, Selector::any())])
     }
 }
 
@@ -517,10 +548,10 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
     result
 }
 
-/// 预期位置要求的份数：按所有符合条件的存储位置都能写来算，不看它们现在是否在线、
-/// 是否只读、有没有空间；排空中的存储位置不算。符合条件的存储位置不够时，是够得着的份数。
-pub fn expected_copies(policy: &Policy, locations: &[LocationInfo]) -> usize {
-    let ideal: Vec<LocationInfo> = locations
+/// 按配置算时用的存储位置视图：所有存储位置都当作在线、可写、有空间，排空中的照旧不算。
+/// 用来判断一个策略按配置凑得出几份，不受存储位置暂时离线或写满的影响。
+pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
+    locations
         .iter()
         .cloned()
         .map(|mut l| {
@@ -531,8 +562,116 @@ pub fn expected_copies(policy: &Policy, locations: &[LocationInfo]) -> usize {
             l.free = None;
             l
         })
+        .collect()
+}
+
+/// 写入时要写的一份副本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteTarget {
+    pub location: LocationId,
+    /// 写成的是带有效期的缓存副本（写缓存要求的、预期位置没有选中的存储位置）。
+    pub cache: bool,
+}
+
+/// 写入一个新 object 时写哪些副本。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteTargets {
+    /// 同时写的副本：先是写缓存要求的全部，再是挑出的持久副本。
+    pub at_once: Vec<WriteTarget>,
+    /// 规划里有、这次不同时写的持久副本，按挑选的先后。留给调和器；同时写的有失败、
+    /// 还达不到保底份数时从这里补。
+    pub deferred: Vec<LocationId>,
+    /// 同时写的都写成时，按计数键算是几份。
+    pub copies: usize,
+    /// 连 `deferred` 也都写成时，按计数键算是几份。
+    pub reachable: usize,
+    /// 同时写的持久副本里，超出写策略给的份数、为达到保底份数才加上的份数。
+    pub raised_by: usize,
+    /// 配了写缓存，但它要求的存储位置现在都不能接收新数据：按没有写缓存处理。
+    pub cache_unavailable: bool,
+}
+
+/// 按写策略和保底份数挑出写入时同时写的副本。不改变任何状态。
+///
+/// 写缓存要求的存储位置总是全部写，其中被预期位置选中的直接写成持久副本。持久副本按写策略
+/// 给的份数挑，先挑能让保底计数多出一份的，其次可用空间多的；这些加上写缓存还达不到
+/// 保底份数时，接着挑能让保底计数多出一份的，直到达到或者挑完。
+pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTargets {
+    let min = &policy.min_copies;
+    let need = min.required();
+    let planned: BTreeSet<LocationId> = plan(policy, locations, &[]).add.into_iter().collect();
+    let cache_targets = match &policy.write.cache {
+        Some(spec) => {
+            let mut only = Policy::new(vec![spec.clause.clone()]);
+            only.min_copies = min.clone();
+            plan(&only, locations, &[]).add
+        }
+        None => Vec::new(),
+    };
+    let mut out = WriteTargets {
+        cache_unavailable: policy.write.cache.is_some() && cache_targets.is_empty(),
+        ..WriteTargets::default()
+    };
+    let mut groups: BTreeSet<CopyGroup> = BTreeSet::new();
+    for id in &cache_targets {
+        out.at_once.push(WriteTarget {
+            location: *id,
+            cache: !planned.contains(id),
+        });
+        groups.insert(min.group(locations, *id));
+    }
+    let free_of = |id: LocationId| {
+        locations
+            .iter()
+            .find(|l| l.id == id)
+            .and_then(|l| l.free)
+            .unwrap_or(u64::MAX)
+    };
+    let mut rest: Vec<LocationId> = planned
+        .into_iter()
+        .filter(|id| !cache_targets.contains(id))
         .collect();
-    plan(policy, &ideal, &[]).add.len()
+    let want = match policy.write.concurrent_copies {
+        Count::All => rest.len(),
+        Count::N(n) => n.min(rest.len()),
+    };
+    // 每挑一个，哪些还能让保底计数多出一份就变了，所以逐个重新挑。
+    let next = |rest: &[LocationId], groups: &BTreeSet<CopyGroup>| {
+        rest.iter()
+            .enumerate()
+            .min_by_key(|(_, id)| {
+                (
+                    groups.contains(&min.group(locations, **id)),
+                    std::cmp::Reverse(free_of(**id)),
+                    **id,
+                )
+            })
+            .map(|(i, id)| (i, !groups.contains(&min.group(locations, *id))))
+    };
+    let mut taken = 0;
+    while let Some((i, adds)) = next(&rest, &groups) {
+        if taken >= want && (groups.len() >= need || !adds) {
+            break;
+        }
+        let id = rest.remove(i);
+        groups.insert(min.group(locations, id));
+        out.at_once.push(WriteTarget {
+            location: id,
+            cache: false,
+        });
+        if taken >= want {
+            out.raised_by += 1;
+        }
+        taken += 1;
+    }
+    out.copies = groups.len();
+    while let Some((i, _)) = next(&rest, &groups) {
+        let id = rest.remove(i);
+        groups.insert(min.group(locations, id));
+        out.deferred.push(id);
+    }
+    out.reachable = groups.len();
+    out
 }
 
 #[cfg(test)]
@@ -549,12 +688,7 @@ mod tests {
     }
 
     fn policy(reqs: Vec<ReplicaRequirementClause>) -> Policy {
-        Policy {
-            expected_placement: reqs,
-            write_ack: WriteAck::STRICT,
-            read_cache: None,
-            write_cache: None,
-        }
+        Policy::new(reqs)
     }
 
     #[test]
@@ -753,6 +887,181 @@ mod tests {
         assert!(p1.satisfied() && p2.satisfied());
     }
 
+    // ---- 保底份数的计数、写入时同时写哪些副本 ----
+
+    #[test]
+    fn copies_are_counted_per_location_or_per_value_of_the_count_key() {
+        let locs = [
+            loc(1).tag("disk", "a"),
+            loc(2).tag("disk", "a"),
+            loc(3).tag("disk", "b"),
+            loc(4),
+        ];
+        let all = || locs.iter().map(|l| l.id);
+        assert_eq!(MinCopies::of(2).count(&locs, all()), 4);
+        let by_disk = MinCopies::of(2).counted_by("disk");
+        // 同一块盘上的两份只算一份；没有这个键的存储位置自己算一份。
+        assert_eq!(by_disk.count(&locs, all()), 3);
+        assert_eq!(by_disk.count(&locs, [lid(1), lid(2)]), 1);
+        // 视图里没有的存储位置也各算一份。
+        assert_eq!(by_disk.count(&locs, [lid(8), lid(9)]), 2);
+        assert_eq!(MinCopies::of(0).required(), 1);
+    }
+
+    fn at_once(t: &WriteTargets) -> Vec<(LocationId, bool)> {
+        t.at_once.iter().map(|w| (w.location, w.cache)).collect()
+    }
+
+    fn ssd_cache() -> Option<CacheRequirement> {
+        Some(CacheRequirement {
+            clause: ReplicaRequirementClause::n_of(1, Selector::tag("media", "ssd")),
+            ttl: std::time::Duration::from_secs(60),
+        })
+    }
+
+    #[test]
+    fn by_default_every_planned_durable_replica_is_written_at_once() {
+        let locs = [loc(1), loc(2), loc(3)];
+        let t = write_targets(
+            &policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]),
+            &locs,
+        );
+        assert_eq!(at_once(&t), vec![(lid(1), false), (lid(2), false)]);
+        assert!(t.deferred.is_empty());
+        assert_eq!((t.copies, t.reachable, t.raised_by), (2, 2, 0));
+    }
+
+    #[test]
+    fn a_lower_concurrent_count_defers_the_rest_and_prefers_roomier_locations() {
+        let mut locs = [loc(1), loc(2), loc(3)];
+        locs[2].free = Some(900);
+        locs[1].free = Some(500);
+        locs[0].free = Some(100);
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(3, Selector::any())]);
+        p.write.concurrent_copies = Count::N(1);
+        let t = write_targets(&p, &locs);
+        assert_eq!(at_once(&t), vec![(lid(3), false)]);
+        assert_eq!(t.deferred, vec![lid(2), lid(1)]);
+        assert_eq!((t.copies, t.reachable, t.raised_by), (1, 3, 0));
+        // 大于规划出的份数时等同于全部。
+        p.write.concurrent_copies = Count::N(9);
+        assert_eq!(write_targets(&p, &locs).at_once.len(), 3);
+    }
+
+    #[test]
+    fn the_concurrent_count_is_raised_to_what_min_copies_needs() {
+        let locs = [loc(1), loc(2), loc(3)];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(3, Selector::any())]);
+        p.write.concurrent_copies = Count::N(1);
+        p.min_copies = MinCopies::of(2);
+        let t = write_targets(&p, &locs);
+        assert_eq!(t.at_once.len(), 2);
+        assert_eq!((t.copies, t.raised_by), (2, 1));
+        assert_eq!(t.deferred.len(), 1);
+    }
+
+    #[test]
+    fn durable_targets_that_add_to_the_count_come_first() {
+        // 1 号和 2 号在同一块盘上，空间也最多；按盘计 2 份时要挑 3 号，而不是它们俩。
+        let mut locs = [
+            loc(1).tag("disk", "a"),
+            loc(2).tag("disk", "a"),
+            loc(3).tag("disk", "b"),
+        ];
+        locs[0].free = Some(900);
+        locs[1].free = Some(800);
+        locs[2].free = Some(100);
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(3, Selector::any())]);
+        p.write.concurrent_copies = Count::N(2);
+        p.min_copies = MinCopies::of(2).counted_by("disk");
+        let t = write_targets(&p, &locs);
+        assert_eq!(at_once(&t), vec![(lid(1), false), (lid(3), false)]);
+        assert_eq!(t.deferred, vec![lid(2)]);
+        assert_eq!((t.copies, t.reachable, t.raised_by), (2, 2, 0));
+        // 按存储位置计时就是空间多的两个。
+        p.min_copies = MinCopies::of(2);
+        let t = write_targets(&p, &locs);
+        assert_eq!(at_once(&t), vec![(lid(1), false), (lid(2), false)]);
+    }
+
+    #[test]
+    fn the_write_cache_is_always_written_and_zero_durable_copies_means_cache_only() {
+        let locs = [
+            loc(1).tag("media", "ssd"),
+            loc(2).tag("media", "hdd"),
+            loc(3).tag("media", "hdd"),
+        ];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(
+            2,
+            Selector::tag("media", "hdd"),
+        )]);
+        p.write.cache = ssd_cache();
+        // 默认同时写全部：写缓存一份加两份持久副本。
+        let t = write_targets(&p, &locs);
+        assert_eq!(
+            at_once(&t),
+            vec![(lid(1), true), (lid(2), false), (lid(3), false)]
+        );
+        // 0 份：只写写缓存。
+        p.write.concurrent_copies = Count::N(0);
+        let t = write_targets(&p, &locs);
+        assert_eq!(at_once(&t), vec![(lid(1), true)]);
+        assert_eq!((t.copies, t.reachable, t.raised_by), (1, 3, 0));
+        assert_eq!(t.deferred.len(), 2);
+        // 保底 2 份：写缓存算一份，另外直接写一份持久副本。
+        p.min_copies = MinCopies::of(2);
+        let t = write_targets(&p, &locs);
+        assert_eq!(t.at_once.len(), 2);
+        assert_eq!((t.copies, t.raised_by), (2, 1));
+    }
+
+    #[test]
+    fn an_unusable_write_cache_counts_as_none_and_durable_copies_are_written_directly() {
+        let mut locs = [loc(1).tag("media", "ssd"), loc(2).tag("media", "hdd")];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("media", "hdd"),
+        )]);
+        p.write.cache = ssd_cache();
+        p.write.concurrent_copies = Count::N(0);
+        for break_it in [
+            (|l: &mut LocationInfo| l.free = Some(0)) as fn(&mut LocationInfo),
+            |l| l.observed = ObservedState::Offline,
+            |l| l.desired = DesiredState::ReadOnly,
+        ] {
+            let mut broken = locs.clone();
+            break_it(&mut broken[0]);
+            let t = write_targets(&p, &broken);
+            assert!(t.cache_unavailable);
+            assert_eq!(at_once(&t), vec![(lid(2), false)]);
+            assert_eq!((t.copies, t.raised_by), (1, 1));
+        }
+        locs[0].free = Some(10);
+        assert!(!write_targets(&p, &locs).cache_unavailable);
+    }
+
+    #[test]
+    fn a_write_cache_location_the_expected_placement_also_picked_gets_a_durable_replica() {
+        let locs = [loc(1).tag("media", "ssd"), loc(2)];
+        let mut p = policy(vec![ReplicaRequirementClause::all_of(Selector::any())]);
+        p.write.cache = ssd_cache();
+        p.write.concurrent_copies = Count::N(0);
+        let t = write_targets(&p, &locs);
+        // 写缓存要求的 1 号同时是预期位置选中的：只写一份，是持久副本。
+        assert_eq!(at_once(&t), vec![(lid(1), false)]);
+        assert_eq!(t.deferred, vec![lid(2)]);
+    }
+
+    #[test]
+    fn min_copies_beyond_what_can_be_written_is_reported_as_unreachable() {
+        let locs = [loc(1).tag("disk", "a"), loc(2).tag("disk", "a")];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
+        p.min_copies = MinCopies::of(2).counted_by("disk");
+        let t = write_targets(&p, &locs);
+        assert_eq!((t.copies, t.reachable), (1, 1));
+        assert!(t.reachable < p.min_copies.required());
+    }
+
     // ---- 对着暴力枚举 ----
 
     fn arb_location(n: u8) -> impl Strategy<Value = LocationInfo> {
@@ -879,7 +1188,7 @@ mod tests {
                 .map(|(_, l)| l.id)
                 .collect();
             let existing_vec: Vec<_> = existing.iter().copied().collect();
-            let p = plan(&Policy { expected_placement: reqs.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
+            let p = plan(&Policy::new(reqs.clone()), &locs, &existing_vec);
 
             // 规划结果自己的分配必须合法。
             let mut assignment = vec![None; locs.len()];
@@ -919,7 +1228,7 @@ mod tests {
             // 与顺序无关：把要求反过来，份数和费用不变。
             let mut reversed = reqs.clone();
             reversed.reverse();
-            let q = plan(&Policy { expected_placement: reversed.clone(), write_ack: WriteAck::STRICT, read_cache: None, write_cache: None }, &locs, &existing_vec);
+            let q = plan(&Policy::new(reversed.clone()), &locs, &existing_vec);
             let mut assignment2 = vec![None; locs.len()];
             for (ri, ids) in q.assigned.iter().enumerate() {
                 for id in ids {

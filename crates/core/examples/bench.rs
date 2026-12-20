@@ -35,7 +35,13 @@ fn setup(
         )
         .unwrap();
     }
-    filestore_core::policy_store::set(&meta, copies, None).unwrap();
+    // 保底份数和份数一样：刷出要等每一份都写成，测到的是写满这几份的速度。
+    let change = filestore_core::policy_store::Change {
+        copies: Some(copies),
+        min_copies: Some(copies),
+        ..Default::default()
+    };
+    filestore_core::policy_store::update(&meta, &change).unwrap();
     let attached = locations::attach_all(&meta, &builtin_drivers()).unwrap();
     let layer = DataLayer::new(meta.clone(), attached.stores, Arc::new(SystemClock), opts)
         .unwrap()

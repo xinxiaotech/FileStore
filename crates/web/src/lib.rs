@@ -527,89 +527,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .map_err(|e| (500, e))?;
             Ok(ok())
         }
-        "/api/policy" => {
-            if req.method == "POST" {
-                // 先核对写入的两个数，不合理时什么都不改。
-                let count = |key: &str| -> Result<Option<filestore_core::placement::Count>, _> {
-                    req.query
-                        .get(key)
-                        .map(|v| {
-                            policy_store::parse_count(v).ok_or_else(|| bad("份数要是正整数或 all"))
-                        })
-                        .transpose()
-                };
-                policy_store::set_write(&svc.meta, count("write_first")?, count("write_at_least")?)
-                    .map_err(fs_err)?;
-                if let Ok(c) = param(req, "copies") {
-                    let copies: usize = c.parse().map_err(|_| bad("份数要是正整数"))?;
-                    let spread = req
-                        .query
-                        .get("spread")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty());
-                    policy_store::set(&svc.meta, copies, spread).map_err(fs_err)?;
-                }
-                policy_store::set_cache(
-                    &svc.meta,
-                    req.query.get("read_cache").map(String::as_str),
-                    req.query.get("write_cache").map(String::as_str),
-                    req.query.get("cache_ttl").and_then(|v| v.parse().ok()),
-                )
-                .map_err(fs_err)?;
-            }
-            let p = policy_store::get(&svc.meta).map_err(fs_err)?;
-            let (write_first, write_at_least) =
-                policy_store::write_counts(&svc.meta).map_err(fs_err)?;
-            let req0 = &p.expected_placement[0];
-            let copies = match req0.count {
-                filestore_core::placement::Count::N(n) => n.to_string(),
-                filestore_core::placement::Count::All => "0".into(),
-            };
-            let show = |c: &Option<filestore_core::placement::CacheRequirement>| {
-                c.as_ref().map_or("null".to_string(), |s| {
-                    json::string(
-                        &s.clause
-                            .selector
-                            .0
-                            .iter()
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    )
-                })
-            };
-            Ok(Response::json(
-                200,
-                json::object(&[
-                    ("copies", copies),
-                    (
-                        "spread",
-                        req0.spread_by
-                            .as_deref()
-                            .map_or("null".into(), json::string),
-                    ),
-                    ("read_cache", show(&p.read_cache)),
-                    ("write_cache", show(&p.write_cache)),
-                    // 数字，或 "all"。配了写缓存时这两个数不起作用。
-                    (
-                        "write_first",
-                        json::string(&policy_store::count_text(write_first)),
-                    ),
-                    (
-                        "write_at_least",
-                        json::string(&policy_store::count_text(write_at_least)),
-                    ),
-                    (
-                        "cache_ttl",
-                        p.read_cache
-                            .as_ref()
-                            .or(p.write_cache.as_ref())
-                            .map_or(7 * 24 * 3600, |s| s.ttl.as_secs())
-                            .to_string(),
-                    ),
-                ]),
-            ))
-        }
+        "/api/policy" => policy(svc, req),
         "/api/maintain" => {
             need_post(req)?;
             let kind =
@@ -718,6 +636,77 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
         }
     }
     fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
+}
+
+/// 查看全局策略；POST 时先修改（只改给出的参数，整体核对，不合理时什么都不改）。
+///
+/// 参数：`copies`、`spread`（和 `copies` 一起给）、`min_copies`、`count_by`（空串表示按存储位置计）、
+/// `concurrent_copies`（非负整数或 `all`）、`read_cache`、`write_cache`（`标签=值`，空串表示不用）、
+/// `cache_ttl`（秒）。回应里的 `warnings` 是按现有存储位置看得出的矛盾和需要知道的后果。
+fn policy(svc: &Services, req: &Request) -> R {
+    if req.method == "POST" {
+        let text = |key: &str| req.query.get(key).cloned();
+        let number = |key: &str, what: &str| -> Result<Option<usize>, (u16, String)> {
+            req.query
+                .get(key)
+                .map(|v| v.parse().map_err(|_| bad(what)))
+                .transpose()
+        };
+        let change = policy_store::Change {
+            copies: number("copies", "份数要是正整数")?,
+            spread_by: text("spread"),
+            min_copies: number("min_copies", "保底份数要是正整数")?,
+            count_by: text("count_by"),
+            concurrent_copies: req
+                .query
+                .get("concurrent_copies")
+                .map(|v| {
+                    policy_store::parse_concurrent_copies(v)
+                        .ok_or_else(|| bad("同时写几份持久副本要是非负整数或 all"))
+                })
+                .transpose()?,
+            read_cache: text("read_cache"),
+            write_cache: text("write_cache"),
+            cache_ttl: req
+                .query
+                .get("cache_ttl")
+                .map(|v| v.parse().map_err(|_| bad("缓存有效期要是秒数")))
+                .transpose()?,
+        };
+        policy_store::update(&svc.meta, &change).map_err(fs_err)?;
+    }
+    let s = policy_store::load(&svc.meta).map_err(fs_err)?;
+    let opt = |v: &Option<String>| v.as_deref().map_or("null".into(), json::string);
+    let warnings = policy_store::warnings(&s.policy(), &svc.live.locations())
+        .iter()
+        .map(|w| {
+            json::object(&[
+                ("code", json::string(w.code)),
+                ("text", json::string(&w.text)),
+            ])
+        })
+        .collect();
+    Ok(Response::json(
+        200,
+        json::object(&[
+            ("copies", s.copies.to_string()),
+            ("spread", opt(&s.spread_by)),
+            ("min_copies", s.min_copies.to_string()),
+            ("count_by", opt(&s.count_by)),
+            // 数字，或 "all"。
+            (
+                "concurrent_copies",
+                match s.concurrent_copies {
+                    filestore_core::placement::Count::N(n) => n.to_string(),
+                    filestore_core::placement::Count::All => json::string("all"),
+                },
+            ),
+            ("read_cache", opt(&s.read_cache)),
+            ("write_cache", opt(&s.write_cache)),
+            ("cache_ttl", s.cache_ttl.to_string()),
+            ("warnings", json::array(warnings)),
+        ]),
+    ))
 }
 
 fn status(svc: &Services) -> Response {

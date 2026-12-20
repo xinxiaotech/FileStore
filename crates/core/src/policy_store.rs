@@ -1,5 +1,5 @@
-//! 没有命名层时的策略：存在元数据库里的一个全局策略——几份、可选的分散键、
-//! 写入时先写几份和至少几份、读写缓存。
+//! 没有命名层时的策略：存在元数据库里的一个全局策略——预期位置（几份、可选的分散键）、
+//! 保底份数（可选的计数键）、写入时同时写几份持久副本、读写缓存。
 
 use std::sync::Arc;
 
@@ -8,207 +8,372 @@ use rusqlite::{OptionalExtension, params};
 use crate::data::{BlobId, DataError};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, Policy, PolicyProvider, ReplicaRequirementClause, Selector, WriteAck,
+    CacheRequirement, Count, LocationInfo, MinCopies, Policy, PolicyProvider,
+    ReplicaRequirementClause, Selector, WritePolicy, by_configuration, write_targets,
 };
 
 pub struct StoredPolicy(pub Arc<Meta>);
 
-fn get_param(meta: &Meta, key: &str) -> Result<Option<String>, DataError> {
-    meta.with(|c| {
-        Ok(
-            c.query_row("SELECT value FROM param WHERE key=?1", params![key], |r| {
-                r.get(0)
+const DEFAULT_CACHE_TTL: u64 = 7 * 24 * 3600;
+
+/// 全局策略的各项设置，和元数据库里存的一一对应。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// 预期位置：任意存储位置上存几份。
+    pub copies: usize,
+    /// 预期位置的分散键。
+    pub spread_by: Option<String>,
+    /// 保底份数。
+    pub min_copies: usize,
+    /// 保底份数的计数键；没有就是按存储位置计。
+    pub count_by: Option<String>,
+    /// 写入时同时写几份持久副本；零只在配了写缓存时允许。
+    pub concurrent_copies: Count,
+    /// 读缓存放在哪些存储位置，写成 `标签=值`。
+    pub read_cache: Option<String>,
+    /// 写缓存放在哪些存储位置，写成 `标签=值`。
+    pub write_cache: Option<String>,
+    /// 缓存副本的有效期（秒），读缓存和写缓存共用。
+    pub cache_ttl: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            copies: 1,
+            spread_by: None,
+            min_copies: 1,
+            count_by: None,
+            concurrent_copies: Count::All,
+            read_cache: None,
+            write_cache: None,
+            cache_ttl: DEFAULT_CACHE_TTL,
+        }
+    }
+}
+
+/// 一次修改：`None` 的项不改。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    pub copies: Option<usize>,
+    /// 分散键跟着份数一起设置：只在给了 `copies` 时起作用，不给或给空串表示不分散。
+    pub spread_by: Option<String>,
+    pub min_copies: Option<usize>,
+    /// 空串表示按存储位置计。
+    pub count_by: Option<String>,
+    pub concurrent_copies: Option<Count>,
+    /// 空串表示不用读缓存。
+    pub read_cache: Option<String>,
+    /// 空串表示不用写缓存。
+    pub write_cache: Option<String>,
+    pub cache_ttl: Option<u64>,
+}
+
+impl Change {
+    pub fn is_empty(&self) -> bool {
+        *self == Change::default()
+    }
+}
+
+/// 保存策略时指出的问题：不妨碍保存，但用户多半不是这个意思，或者需要知道后果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+    /// 固定的代号，给界面区分用。
+    pub code: &'static str,
+    /// 给用户看的说明。
+    pub text: String,
+}
+
+fn invalid(text: &str) -> DataError {
+    DataError::Invalid(text.into())
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty())
+}
+
+fn cache_tag(s: &str) -> Option<(&str, &str)> {
+    s.split_once('=').filter(|(k, _)| !k.is_empty())
+}
+
+impl Settings {
+    fn apply(&mut self, change: &Change) {
+        if let Some(copies) = change.copies {
+            self.copies = copies;
+            self.spread_by = non_empty(change.spread_by.clone());
+        }
+        if let Some(n) = change.min_copies {
+            self.min_copies = n;
+        }
+        if let Some(key) = &change.count_by {
+            self.count_by = non_empty(Some(key.clone()));
+        }
+        if let Some(c) = change.concurrent_copies {
+            self.concurrent_copies = c;
+        }
+        if let Some(v) = &change.read_cache {
+            self.read_cache = non_empty(Some(v.clone()));
+        }
+        if let Some(v) = &change.write_cache {
+            self.write_cache = non_empty(Some(v.clone()));
+        }
+        if let Some(t) = change.cache_ttl {
+            self.cache_ttl = t;
+        }
+    }
+
+    /// 这样的设置能不能保存。
+    pub fn validate(&self) -> Result<(), DataError> {
+        if self.copies == 0 {
+            return Err(invalid("份数必须大于零"));
+        }
+        if self.min_copies == 0 {
+            return Err(invalid("保底份数必须是正整数"));
+        }
+        if self.count_by.as_ref().is_some_and(|k| k.contains('=')) {
+            return Err(invalid("计数键是存储位置标签的键，不带等号和取值"));
+        }
+        for v in [&self.read_cache, &self.write_cache].into_iter().flatten() {
+            if cache_tag(v).is_none() {
+                return Err(invalid("读缓存、写缓存要写成 标签=值"));
+            }
+        }
+        if self.concurrent_copies == Count::N(0) && self.write_cache.is_none() {
+            return Err(invalid(
+                "没有写缓存时，同时写的持久副本不能是 0 份：那样写入时什么都没有写下。先设置写缓存，或把份数改成正整数或 all",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 这些设置对应的策略。
+    pub fn policy(&self) -> Policy {
+        let mut clause = ReplicaRequirementClause::n_of(self.copies, Selector::any());
+        clause.spread_by = self.spread_by.clone();
+        let ttl = std::time::Duration::from_secs(self.cache_ttl);
+        let cache = |v: &Option<String>| {
+            let (k, v) = cache_tag(v.as_deref()?)?;
+            Some(CacheRequirement {
+                clause: ReplicaRequirementClause::n_of(1, Selector::tag(k, v)),
+                ttl,
             })
-            .optional()?,
+        };
+        Policy {
+            expected_placement: vec![clause],
+            min_copies: MinCopies {
+                copies: self.min_copies,
+                count_by: self.count_by.clone(),
+            },
+            read_cache: cache(&self.read_cache),
+            write: WritePolicy {
+                concurrent_copies: self.concurrent_copies,
+                cache: cache(&self.write_cache),
+            },
+        }
+    }
+
+    /// 一行说明，给命令行显示。
+    pub fn describe(&self) -> String {
+        let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "无".into());
+        format!(
+            "副本 {}；分散 {}；保底 {} 份，{}；同时写持久副本 {}；读缓存 {}；写缓存 {}；缓存有效期 {} 秒",
+            self.copies,
+            or_none(&self.spread_by),
+            self.min_copies,
+            match &self.count_by {
+                Some(key) => format!("按 {key} 计"),
+                None => "按存储位置计".into(),
+            },
+            show_concurrent_copies(self.concurrent_copies),
+            or_none(&self.read_cache),
+            or_none(&self.write_cache),
+            self.cache_ttl,
         )
-    })
+    }
 }
 
-/// 当前策略的一行说明，给命令行显示。
-pub fn describe(meta: &Meta) -> Result<String, DataError> {
-    let p = |key: &str| get_param(meta, key);
-    let or_none = |v: Option<String>| v.filter(|s| !s.is_empty()).unwrap_or_else(|| "无".into());
-    let (first, at_least) = write_counts(meta)?;
-    Ok(format!(
-        "副本 {}；分散 {}；写入时先写 {}，至少写成 {}；读缓存 {}；写缓存 {}；缓存有效期 {} 秒",
-        p("policy.copies")?.unwrap_or_else(|| "1".into()),
-        or_none(p("policy.spread")?),
-        show_count(first),
-        show_count(at_least),
-        or_none(p("policy.read_cache")?),
-        or_none(p("policy.write_cache")?),
-        p("policy.cache_ttl")?.unwrap_or_else(|| (7 * 24 * 3600).to_string()),
-    ))
-}
-
-/// 份数的写法：正整数，或 `all`（预期位置要求的全部）。
-pub fn parse_count(s: &str) -> Option<Count> {
+/// 同时写几份持久副本的写法：非负整数，或 `all`（预期位置规划出的全部）。
+pub fn parse_concurrent_copies(s: &str) -> Option<Count> {
     match s {
         "all" => Some(Count::All),
-        _ => s.parse().ok().filter(|n| *n > 0).map(Count::N),
+        _ => s.parse().ok().map(Count::N),
     }
 }
 
 /// 给人看的份数：“2 份”，或“全部”。
-pub fn show_count(c: Count) -> String {
+pub fn show_concurrent_copies(c: Count) -> String {
     match c {
         Count::All => "全部".into(),
         Count::N(n) => format!("{n} 份"),
     }
 }
 
-/// 与 [`parse_count`] 对应的写法。
-pub fn count_text(c: Count) -> String {
-    match c {
-        Count::All => "all".into(),
-        Count::N(n) => n.to_string(),
-    }
+const KEYS: [&str; 8] = [
+    "policy.copies",
+    "policy.spread",
+    "policy.min_copies",
+    "policy.count_by",
+    "policy.concurrent_copies",
+    "policy.read_cache",
+    "policy.write_cache",
+    "policy.cache_ttl",
+];
+
+/// 读取当前的设置；没有设置过的项取默认值。
+pub fn load(meta: &Meta) -> Result<Settings, DataError> {
+    let mut stored = Vec::new();
+    meta.with(|c| {
+        for key in KEYS {
+            let v: Option<String> = c
+                .query_row("SELECT value FROM param WHERE key=?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            stored.push(v);
+        }
+        Ok(())
+    })?;
+    let mut it = stored.into_iter();
+    let mut next = || it.next().flatten();
+    let d = Settings::default();
+    Ok(Settings {
+        copies: next().and_then(|s| s.parse().ok()).unwrap_or(d.copies),
+        spread_by: non_empty(next()),
+        min_copies: next().and_then(|s| s.parse().ok()).unwrap_or(d.min_copies),
+        count_by: non_empty(next()),
+        concurrent_copies: next()
+            .and_then(|s| parse_concurrent_copies(&s))
+            .unwrap_or(d.concurrent_copies),
+        read_cache: non_empty(next()).filter(|s| cache_tag(s).is_some()),
+        write_cache: non_empty(next()).filter(|s| cache_tag(s).is_some()),
+        cache_ttl: next().and_then(|s| s.parse().ok()).unwrap_or(d.cache_ttl),
+    })
 }
 
-/// 写入时先同步写几份、写成的少于几份算失败。没有设置过时是先写全部、至少一份。
-pub fn write_counts(meta: &Meta) -> Result<(Count, Count), DataError> {
-    let WriteAck::Durable { first, at_least } = WriteAck::default() else {
-        unreachable!("默认的写策略不是写缓存");
-    };
-    let read = |key: &str, default: Count| -> Result<Count, DataError> {
-        Ok(get_param(meta, key)?
-            .and_then(|s| parse_count(&s))
-            .unwrap_or(default))
-    };
-    Ok((
-        read("policy.write_first", first)?,
-        read("policy.write_at_least", at_least)?,
-    ))
+/// 读取当前策略；没有设置过时是一份、任意存储位置、保底一份、同时写全部。
+pub fn get(meta: &Meta) -> Result<Policy, DataError> {
+    Ok(load(meta)?.policy())
 }
 
-/// 设置写入时先同步写几份、写成的少于几份算失败；`None` 表示不改。
-///
-/// “至少”不能大于“先写”，否则永远达不到。两个数大于预期位置的份数时等同于全部，
-/// 不算错误：份数以后可以调大，符合条件的存储位置也会增减。
-pub fn set_write(
-    meta: &Meta,
-    first: Option<Count>,
-    at_least: Option<Count>,
-) -> Result<(), DataError> {
-    if first.is_none() && at_least.is_none() {
-        return Ok(());
-    }
-    let (old_first, old_at_least) = write_counts(meta)?;
-    let (first, at_least) = (first.unwrap_or(old_first), at_least.unwrap_or(old_at_least));
-    let too_many = match (first, at_least) {
-        (Count::N(f), Count::N(a)) => a > f,
-        (Count::N(_), Count::All) => true,
-        (Count::All, _) => false,
-    };
-    if too_many {
-        return Err(DataError::Invalid(
-            "“至少几份”不能大于“先写几份”：没有同步写的那几份不算在内".into(),
-        ));
-    }
+/// 当前策略的一行说明，给命令行显示。
+pub fn describe(meta: &Meta) -> Result<String, DataError> {
+    Ok(load(meta)?.describe())
+}
+
+/// 修改策略：把 `change` 叠到当前设置上，核对整体是否合理，合理才在一个事务里写下。
+/// 不合理时什么都不改。返回改完的设置。
+pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
+    let mut s = load(meta)?;
+    s.apply(change);
+    s.validate()?;
+    let text = |v: &Option<String>| v.clone().unwrap_or_default();
+    let values = [
+        s.copies.to_string(),
+        text(&s.spread_by),
+        s.min_copies.to_string(),
+        text(&s.count_by),
+        match s.concurrent_copies {
+            Count::All => "all".into(),
+            Count::N(n) => n.to_string(),
+        },
+        text(&s.read_cache),
+        text(&s.write_cache),
+        s.cache_ttl.to_string(),
+    ];
     meta.with(|c| {
         let tx = c.transaction()?;
-        for (k, v) in [
-            ("policy.write_first", first),
-            ("policy.write_at_least", at_least),
-        ] {
+        for (key, value) in KEYS.iter().zip(&values) {
             tx.execute(
                 "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![k, count_text(v)],
+                params![key, value],
             )?;
         }
         tx.commit()?;
         Ok(())
-    })
+    })?;
+    Ok(s)
 }
 
-/// 读取当前策略；没有设置过时是一份、任意存储位置。
-pub fn get(meta: &Meta) -> Result<Policy, DataError> {
-    let copies = get_param(meta, "policy.copies")?
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1);
-    let spread = get_param(meta, "policy.spread")?.filter(|s| !s.is_empty());
-    let mut req = ReplicaRequirementClause::n_of(copies, Selector::any());
-    req.spread_by = spread;
-    let ttl = std::time::Duration::from_secs(
-        get_param(meta, "policy.cache_ttl")?
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(7 * 24 * 3600),
-    );
-    let cache = |key: &str| -> Result<Option<CacheRequirement>, DataError> {
-        Ok(get_param(meta, key)?
-            .and_then(|s| {
-                s.split_once('=')
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-            })
-            .map(|(k, v)| CacheRequirement {
-                clause: ReplicaRequirementClause::n_of(1, Selector::tag(&k, &v)),
-                ttl,
-            }))
+/// 按现有的存储位置核对一个策略，指出保存时就看得出的矛盾和需要知道的后果。
+///
+/// 按配置算：存储位置都当作在线、可写、有空间，暂时的状态不算矛盾。
+/// 一个存储位置都没有时无从判断，不提示。
+pub fn warnings(policy: &Policy, locations: &[LocationInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    if locations.is_empty() {
+        return out;
+    }
+    let ideal = by_configuration(locations);
+    let need = policy.min_copies.required();
+    let min = &policy.min_copies;
+    let counted = match &min.count_by {
+        Some(key) => format!("按 {key} 计"),
+        None => "按存储位置计".into(),
     };
-    let write_cache = cache("policy.write_cache")?;
-    let (first, at_least) = write_counts(meta)?;
-    Ok(Policy {
-        expected_placement: vec![req],
-        write_ack: if write_cache.is_some() {
-            WriteAck::CacheDone
-        } else {
-            WriteAck::Durable { first, at_least }
-        },
-        read_cache: cache("policy.read_cache")?,
-        write_cache,
-    })
-}
-
-/// 设置缓存：`read` / `write` 是 `标签=值`，选出读缓存、写缓存放在哪些存储位置（空串表示不用）；`ttl_secs` 是缓存副本的有效期。
-pub fn set_cache(
-    meta: &Meta,
-    read: Option<&str>,
-    write: Option<&str>,
-    ttl_secs: Option<u64>,
-) -> Result<(), DataError> {
-    for v in [read, write].into_iter().flatten() {
-        if !v.is_empty() && !v.contains('=') {
-            return Err(DataError::Invalid("读缓存、写缓存要写成 标签=值".into()));
-        }
+    let targets = write_targets(policy, &ideal);
+    // 预期位置自己凑得出几份：不看写策略，把规划出的持久副本都算上。
+    let durable = min.count(
+        &ideal,
+        targets
+            .at_once
+            .iter()
+            .filter(|t| !t.cache)
+            .map(|t| t.location)
+            .chain(targets.deferred.iter().copied()),
+    );
+    let cache_only = min.count(
+        &ideal,
+        targets
+            .at_once
+            .iter()
+            .filter(|t| t.cache)
+            .map(|t| t.location),
+    );
+    if targets.reachable < need {
+        out.push(Warning {
+            code: "min_copies_unreachable",
+            text: format!(
+                "保底 {need} 份（{counted}），而按现在的存储位置，预期位置{}最多只凑得出 {} 份：写入会失败。",
+                if policy.write.cache.is_some() {
+                    "和写缓存加起来"
+                } else {
+                    ""
+                },
+                targets.reachable
+            ),
+        });
+    } else if durable < need {
+        out.push(Warning {
+            code: "min_copies_needs_cache",
+            text: format!(
+                "保底 {need} 份（{counted}），预期位置最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。"
+            ),
+        });
     }
-    meta.with(|c| {
-        let tx = c.transaction()?;
-        for (k, v) in [("policy.read_cache", read), ("policy.write_cache", write)] {
-            if let Some(v) = v {
-                tx.execute(
-                    "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                    params![k, v],
-                )?;
-            }
-        }
-        if let Some(t) = ttl_secs {
-            tx.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES('policy.cache_ttl', ?1)",
-                params![t.to_string()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    })
-}
-
-pub fn set(meta: &Meta, copies: usize, spread: Option<&str>) -> Result<(), DataError> {
-    if copies == 0 {
-        return Err(DataError::Invalid("份数必须大于零".into()));
+    if targets.raised_by > 0 && targets.reachable >= need {
+        let asked = targets.at_once.iter().filter(|t| !t.cache).count() - targets.raised_by;
+        out.push(Warning {
+            code: "concurrent_copies_raised",
+            text: format!(
+                "同时写 {asked} 份持久副本{}达不到保底 {need} 份（{counted}）：写入时会同时写 {} 份持久副本。",
+                if policy.write.cache.is_some() {
+                    "加上写缓存"
+                } else {
+                    ""
+                },
+                asked + targets.raised_by
+            ),
+        });
     }
-    meta.with(|c| {
-        let tx = c.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES('policy.copies', ?1)",
-            params![copies.to_string()],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES('policy.spread', ?1)",
-            params![spread.unwrap_or("")],
-        )?;
-        tx.commit()?;
-        Ok(())
-    })
+    if cache_only >= need {
+        out.push(Warning {
+            code: "durability_window",
+            text: format!(
+                "写缓存的副本独自就能达到保底 {need} 份：回报写入完成时可能还没有持久副本，这时写缓存所在的盘损坏会丢数据。"
+            ),
+        });
+    }
+    out
 }
 
 impl PolicyProvider for StoredPolicy {
@@ -221,51 +386,230 @@ impl PolicyProvider for StoredPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::LocationId;
+
+    fn change(f: impl FnOnce(&mut Change)) -> Change {
+        let mut c = Change::default();
+        f(&mut c);
+        c
+    }
 
     #[test]
     fn defaults_and_round_trip() {
         let meta = Meta::open_memory().unwrap();
         assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
-        set(&meta, 3, Some("disk")).unwrap();
+        assert_eq!(load(&meta).unwrap(), Settings::default());
+        update(
+            &meta,
+            &change(|c| {
+                c.copies = Some(3);
+                c.spread_by = Some("disk".into());
+            }),
+        )
+        .unwrap();
         let p = get(&meta).unwrap();
-        assert_eq!(p.expected_placement[0].count, crate::placement::Count::N(3));
+        assert_eq!(p.expected_placement[0].count, Count::N(3));
         assert_eq!(p.expected_placement[0].spread_by.as_deref(), Some("disk"));
-        set(&meta, 2, None).unwrap();
+        // 分散键跟着份数走：只给份数就是不分散。
+        update(&meta, &change(|c| c.copies = Some(2))).unwrap();
         assert_eq!(get(&meta).unwrap().expected_placement[0].spread_by, None);
-        assert!(set(&meta, 0, None).is_err());
-        set_cache(&meta, Some("tier=ssd"), Some("tier=ssd"), Some(60)).unwrap();
+        assert!(update(&meta, &change(|c| c.copies = Some(0))).is_err());
+
+        update(
+            &meta,
+            &change(|c| {
+                c.read_cache = Some("tier=ssd".into());
+                c.write_cache = Some("tier=ssd".into());
+                c.cache_ttl = Some(60);
+            }),
+        )
+        .unwrap();
         let p = get(&meta).unwrap();
-        assert_eq!(p.write_ack, WriteAck::CacheDone);
         assert_eq!(p.read_cache.unwrap().ttl.as_secs(), 60);
-        set_cache(&meta, Some(""), Some(""), None).unwrap();
+        assert_eq!(
+            p.write.cache.unwrap().clause.selector,
+            Selector::tag("tier", "ssd")
+        );
+        update(
+            &meta,
+            &change(|c| {
+                c.read_cache = Some(String::new());
+                c.write_cache = Some(String::new());
+            }),
+        )
+        .unwrap();
         let p = get(&meta).unwrap();
-        assert!(p.read_cache.is_none() && p.write_cache.is_none());
-        assert_eq!(p.write_ack, WriteAck::BEST_EFFORT);
-        assert!(set_cache(&meta, Some("bad"), None, None).is_err());
+        assert!(p.read_cache.is_none() && p.write.cache.is_none());
+        assert!(update(&meta, &change(|c| c.read_cache = Some("bad".into()))).is_err());
     }
 
     #[test]
-    fn write_counts_default_to_all_and_one_and_reject_at_least_above_first() {
+    fn min_copies_and_concurrent_copies_are_stored_and_checked_as_a_whole() {
         let meta = Meta::open_memory().unwrap();
-        assert_eq!(write_counts(&meta).unwrap(), (Count::All, Count::N(1)));
-        set_write(&meta, Some(Count::N(3)), Some(Count::N(2))).unwrap();
-        assert_eq!(get(&meta).unwrap().write_ack, WriteAck::first(3, 2));
-        // 只改一个，另一个保持。
-        set_write(&meta, None, Some(Count::N(3))).unwrap();
-        assert_eq!(get(&meta).unwrap().write_ack, WriteAck::first(3, 3));
-        assert!(set_write(&meta, None, Some(Count::N(4))).is_err());
-        assert!(set_write(&meta, None, Some(Count::All)).is_err());
-        assert_eq!(get(&meta).unwrap().write_ack, WriteAck::first(3, 3));
-        set_write(&meta, Some(Count::All), Some(Count::All)).unwrap();
-        assert_eq!(get(&meta).unwrap().write_ack, WriteAck::STRICT);
+        let p = get(&meta).unwrap();
+        assert_eq!(p.min_copies, MinCopies::of(1));
+        assert_eq!(p.write.concurrent_copies, Count::All);
+
+        update(
+            &meta,
+            &change(|c| {
+                c.min_copies = Some(2);
+                c.count_by = Some("disk".into());
+                c.concurrent_copies = Some(Count::N(3));
+            }),
+        )
+        .unwrap();
+        let p = get(&meta).unwrap();
+        assert_eq!(p.min_copies, MinCopies::of(2).counted_by("disk"));
+        assert_eq!(p.write.concurrent_copies, Count::N(3));
+        // 只改一项，其余保持。
+        update(&meta, &change(|c| c.count_by = Some(String::new()))).unwrap();
+        let p = get(&meta).unwrap();
+        assert_eq!(p.min_copies, MinCopies::of(2));
+        assert_eq!(p.write.concurrent_copies, Count::N(3));
+
+        assert!(update(&meta, &change(|c| c.min_copies = Some(0))).is_err());
+        assert!(update(&meta, &change(|c| c.count_by = Some("disk=a".into()))).is_err());
+        // 没有写缓存时不能是 0 份；出错时什么都不改，同一次里别的项也不生效。
+        let before = load(&meta).unwrap();
+        let err = update(
+            &meta,
+            &change(|c| {
+                c.concurrent_copies = Some(Count::N(0));
+                c.min_copies = Some(5);
+            }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("写缓存"), "{err}");
+        assert_eq!(load(&meta).unwrap(), before);
+        // 配了写缓存就可以；之后去掉写缓存而份数还是 0 同样不行。
+        update(
+            &meta,
+            &change(|c| {
+                c.concurrent_copies = Some(Count::N(0));
+                c.write_cache = Some("tier=ssd".into());
+            }),
+        )
+        .unwrap();
+        assert_eq!(get(&meta).unwrap().write.concurrent_copies, Count::N(0));
+        assert!(update(&meta, &change(|c| c.write_cache = Some(String::new()))).is_err());
+        update(
+            &meta,
+            &change(|c| {
+                c.write_cache = Some(String::new());
+                c.concurrent_copies = Some(Count::All);
+            }),
+        )
+        .unwrap();
+
+        let text = describe(&meta).unwrap();
         assert!(
-            describe(&meta)
-                .unwrap()
-                .contains("先写 全部，至少写成 全部")
+            text.contains("保底 2 份，按存储位置计；同时写持久副本 全部"),
+            "{text}"
         );
-        assert_eq!(parse_count("all"), Some(Count::All));
-        assert_eq!(parse_count("2"), Some(Count::N(2)));
-        assert_eq!(parse_count("0"), None);
-        assert_eq!(parse_count("x"), None);
+        assert_eq!(parse_concurrent_copies("all"), Some(Count::All));
+        assert_eq!(parse_concurrent_copies("2"), Some(Count::N(2)));
+        assert_eq!(parse_concurrent_copies("0"), Some(Count::N(0)));
+        assert_eq!(parse_concurrent_copies("x"), None);
+        assert_eq!(parse_concurrent_copies("-1"), None);
+    }
+
+    fn loc(n: u8) -> LocationInfo {
+        LocationInfo::new(LocationId([n; 16]), &format!("l{n}"))
+    }
+
+    fn settings(f: impl FnOnce(&mut Settings)) -> Policy {
+        let mut s = Settings::default();
+        f(&mut s);
+        s.validate().unwrap();
+        s.policy()
+    }
+
+    fn codes(policy: &Policy, locations: &[LocationInfo]) -> Vec<&'static str> {
+        warnings(policy, locations)
+            .into_iter()
+            .map(|w| w.code)
+            .collect()
+    }
+
+    #[test]
+    fn saving_points_out_min_copies_that_the_configuration_cannot_reach() {
+        let two = [loc(1).tag("disk", "a"), loc(2).tag("disk", "a")];
+        // 默认策略没有可提示的。
+        assert!(codes(&settings(|_| {}), &two).is_empty());
+        // 预期位置一份、保底两份，没有写缓存：写入会失败。
+        let p = settings(|s| s.min_copies = 2);
+        assert_eq!(codes(&p, &two), vec!["min_copies_unreachable"]);
+        assert!(warnings(&p, &two)[0].text.contains("凑得出 1 份"));
+        // 两份都在同一块盘上、按盘计两份：同样凑不够。
+        let p = settings(|s| {
+            s.copies = 2;
+            s.min_copies = 2;
+            s.count_by = Some("disk".into());
+        });
+        assert_eq!(codes(&p, &two), vec!["min_copies_unreachable"]);
+        // 按存储位置计就够了。
+        let p = settings(|s| {
+            s.copies = 2;
+            s.min_copies = 2;
+        });
+        assert!(codes(&p, &two).is_empty());
+        // 存储位置暂时离线、写满不算矛盾：按配置算。
+        let mut down = two.clone();
+        down[1].observed = crate::placement::ObservedState::Offline;
+        down[0].free = Some(0);
+        assert!(codes(&p, &down).is_empty());
+        // 还没有存储位置时不提示。
+        assert!(codes(&settings(|s| s.min_copies = 3), &[]).is_empty());
+    }
+
+    #[test]
+    fn saving_points_out_a_concurrent_count_below_what_min_copies_needs() {
+        let three = [loc(1), loc(2), loc(3)];
+        let p = settings(|s| {
+            s.copies = 3;
+            s.min_copies = 2;
+            s.concurrent_copies = Count::N(1);
+        });
+        let w = warnings(&p, &three);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].code, "concurrent_copies_raised");
+        assert!(
+            w[0].text.contains("同时写 1 份") && w[0].text.contains("会同时写 2 份"),
+            "{}",
+            w[0].text
+        );
+        // 份数够了就不提示。
+        let p = settings(|s| {
+            s.copies = 3;
+            s.min_copies = 2;
+            s.concurrent_copies = Count::N(2);
+        });
+        assert!(codes(&p, &three).is_empty());
+    }
+
+    #[test]
+    fn saving_points_out_reliance_on_the_write_cache() {
+        let locs = [loc(1), loc(2), loc(3).tag("tier", "ssd")];
+        // 只写写缓存、保底一份：有持久性窗口。
+        let p = settings(|s| {
+            s.write_cache = Some("tier=ssd".into());
+            s.concurrent_copies = Count::N(0);
+        });
+        assert_eq!(codes(&p, &locs), vec!["durability_window"]);
+        // 保底两份：写缓存一份，还要直接写一份持久副本；不再有窗口。
+        let p = settings(|s| {
+            s.copies = 2;
+            s.min_copies = 2;
+            s.write_cache = Some("tier=ssd".into());
+            s.concurrent_copies = Count::N(0);
+        });
+        assert_eq!(codes(&p, &locs), vec!["concurrent_copies_raised"]);
+        // 预期位置只有一份、保底两份：靠写缓存的副本补足，它会一直留着。
+        let p = settings(|s| {
+            s.min_copies = 2;
+            s.write_cache = Some("tier=ssd".into());
+        });
+        assert_eq!(codes(&p, &locs), vec!["min_copies_needs_cache"]);
     }
 }

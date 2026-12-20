@@ -25,7 +25,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::placement::{
-    FixedPolicy, LocationInfo, Locations, Policy, PolicyProvider, WriteAck, expected_copies, plan,
+    FixedPolicy, LocationInfo, Locations, Policy, PolicyProvider, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
@@ -794,83 +794,62 @@ impl DataLayer {
             .collect()
     }
 
-    /// 生成 object id，按策略规划目标存储位置，对每个目标先登记、再写入。
+    /// 生成 object id，按策略挑出要写的副本，对每个目标先登记、再写入。
     ///
-    /// 写策略给出两个数：先同步写几份、写成的少于几份算失败。两个数都按预期位置要求的
-    /// 份数算，不按现在能写的存储位置数算：存储位置离线或写满时不会悄悄降低要求。
-    /// 先写的那几份里有失败的，只在成功数还不到“至少”时才换别的可写存储位置补写。
-    /// 没同步写的由调和器补齐；达不到“至少”则失败，已经写下的 object 由登记兜底回收。
+    /// 同时写写缓存要求的全部副本和写策略给出份数的持久副本，都结束后按计数键数写成了几份：
+    /// 达到保底份数就成功，没同时写的持久副本由调和器补齐。有写失败的，只在还达不到保底份数时
+    /// 才换规划里别的可写存储位置补写。达不到保底份数则失败，已经写下的 object 由登记兜底回收。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
-        // 写缓存：先写到写缓存要求指定的存储位置，这些副本是带有效期的缓存副本，
-        // 持久副本之后由调和器补齐。
-        let write_cache = match (&policy.write_ack, &policy.write_cache) {
-            (WriteAck::CacheDone, Some(spec)) => Some(spec.clone()),
-            _ => None,
-        };
         let view = self.view();
-        let (mut targets, first, at_least, expire_at) = if let Some(spec) = write_cache {
-            let only = Policy {
-                expected_placement: vec![spec.clause.clone()],
-                write_ack: WriteAck::STRICT,
-                read_cache: None,
-                write_cache: None,
-            };
-            let targets = plan(&only, &view, &[]).add;
-            let n = targets.len();
-            (targets, n, n, Some(ts(self.clock.now().plus(spec.ttl))))
-        } else {
-            let planned = plan(&policy, &view, &[]);
-            // 都分配满了时，预期的份数就是规划出的份数，不用再算一遍。
-            let expected = if planned.satisfied() {
-                planned.add.len()
-            } else {
-                expected_copies(&policy, &self.view.locations())
-            };
-            let (first, at_least) = policy.write_ack.resolve(expected);
-            (planned.add, first, at_least, None)
-        };
-        if targets.is_empty() {
+        let min = &policy.min_copies;
+        let need = min.required();
+        let targets = write_targets(&policy, &view);
+        if targets.at_once.is_empty() && targets.deferred.is_empty() {
             return Err(DataError::NoLocation);
         }
-        if targets.len() < at_least {
+        if targets.reachable < need {
             return Err(DataError::TooFewLocations {
-                need: at_least,
-                writable: targets.len(),
+                need,
+                writable: targets.reachable,
             });
         }
-        // 先写哪几份：可用空间多的在前，与规划挑存储位置的偏好一致。
-        let free_of = |id: &LocationId| {
-            view.iter()
-                .find(|l| l.id == *id)
-                .and_then(|l| l.free)
-                .unwrap_or(u64::MAX)
-        };
-        targets.sort_by(|a, b| free_of(b).cmp(&free_of(a)).then(a.cmp(b)));
+        // 写缓存写下的缓存副本的有效期从写入时起算。
+        let cache_expire = policy
+            .write
+            .cache
+            .as_ref()
+            .map(|spec| ts(self.clock.now().plus(spec.ttl)));
         let object_id = ObjectId(random16());
-        let mut pending = targets.into_iter();
-        let mut done = Vec::new();
+        let mut done: Vec<(LocationId, Option<i64>)> = Vec::new();
         let mut last = DataError::NoLocation;
-        let mut batch = first;
+        let mut batch: Vec<(LocationId, Option<i64>)> = targets
+            .at_once
+            .iter()
+            .map(|t| (t.location, if t.cache { cache_expire } else { None }))
+            .collect();
+        let mut spare = targets.deferred.into_iter();
         loop {
-            let now: Vec<LocationId> = pending.by_ref().take(batch).collect();
-            if now.is_empty() {
-                break;
-            }
+            let now: Vec<LocationId> = batch.iter().map(|(loc, _)| *loc).collect();
             for (loc, r) in self.put_registered(object_id, &now, data)? {
                 match r {
-                    Ok(()) => done.push(loc),
+                    Ok(()) => done.extend(batch.iter().find(|(l, _)| *l == loc)),
                     // 这个存储位置写不进去。登记留在待删除表里，到期后回收。
                     Err(e) => last = DataError::Storage(e),
                 }
             }
-            if done.len() >= at_least {
+            let have = min.count(&view, done.iter().map(|(loc, _)| *loc));
+            if have >= need {
                 break;
             }
-            batch = at_least - done.len();
-        }
-        if done.len() < at_least {
-            return Err(last);
+            batch = spare
+                .by_ref()
+                .take(need - have)
+                .map(|l| (l, None))
+                .collect();
+            if batch.is_empty() {
+                return Err(last);
+            }
         }
         Ok(Uploaded {
             blob_offset,
@@ -878,7 +857,6 @@ impl DataLayer {
             object_id,
             locations: done,
             checksum: crc32fast::hash(data),
-            expire_at,
         })
     }
 
@@ -1048,10 +1026,9 @@ struct Uploaded {
     blob_offset: u64,
     len: u64,
     object_id: ObjectId,
-    locations: Vec<LocationId>,
+    /// 写成的副本：所在的存储位置，以及缓存副本的到期时间（持久副本是 `None`）。
+    locations: Vec<(LocationId, Option<i64>)>,
     checksum: u32,
-    /// 这些副本是带有效期的缓存副本（写缓存）；`None` 表示持久副本。
-    expire_at: Option<i64>,
 }
 
 pub(crate) struct SliceRow {
@@ -1080,7 +1057,7 @@ impl SliceRow {
 
 /// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
-    for loc in &u.locations {
+    for (loc, _) in &u.locations {
         let n = tx.execute(
             "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
             params![u.object_id.0.as_slice(), loc.0.as_slice()],
@@ -1094,10 +1071,10 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
          VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
         params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
     )?;
-    for loc in &u.locations {
+    for (loc, expire_at) in &u.locations {
         tx.execute(
             "INSERT INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
-            params![u.object_id.0.as_slice(), loc.0.as_slice(), u.expire_at],
+            params![u.object_id.0.as_slice(), loc.0.as_slice(), expire_at],
         )?;
     }
     Ok(())

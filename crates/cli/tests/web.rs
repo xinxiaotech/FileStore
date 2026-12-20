@@ -438,16 +438,21 @@ fn browse_upload_download_delete_and_guard_rails() {
         pol.contains("\"copies\":2") && pol.contains("\"write_cache\":\"tier=ssd\""),
         "{pol}"
     );
-    // 写入时先写几份、至少写成几份：默认先写全部、至少一份；“至少”不能大于“先写”。
+    // 保底份数和写入时同时写几份持久副本：默认保底 1 份、按存储位置计、同时写全部；没有可提示的。
     assert!(
-        pol.contains("\"write_first\":\"all\"") && pol.contains("\"write_at_least\":\"1\""),
+        pol.contains("\"min_copies\":1")
+            && pol.contains("\"count_by\":null")
+            && pol.contains("\"concurrent_copies\":\"all\"")
+            && pol.contains("\"warnings\":[]"),
         "{pol}"
     );
     for (query, code) in [
-        ("write_first=2&write_at_least=2", 200),
-        ("write_first=1&write_at_least=2", 400),
-        ("write_first=0", 400),
-        ("write_at_least=some", 400),
+        ("min_copies=2&count_by=disk&concurrent_copies=2", 200),
+        ("min_copies=0", 400),
+        ("min_copies=some", 400),
+        ("concurrent_copies=some", 400),
+        // 去掉写缓存的同时把同时写的份数设成 0：写入时就什么都不写了，整体拒绝。
+        ("concurrent_copies=0&write_cache=&min_copies=9", 400),
     ] {
         let path = format!("/api/policy?{query}");
         assert_eq!(http(&addr, "POST", &path, &[X], b"").0, code, "{query}");
@@ -455,14 +460,41 @@ fn browse_upload_download_delete_and_guard_rails() {
     let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
     let pol = String::from_utf8(pol).unwrap();
     assert!(
-        pol.contains("\"write_first\":\"2\"") && pol.contains("\"write_at_least\":\"2\""),
+        pol.contains("\"min_copies\":2")
+            && pol.contains("\"count_by\":\"disk\"")
+            && pol.contains("\"concurrent_copies\":2")
+            && pol.contains("\"write_cache\":\"tier=ssd\""),
+        "{pol}"
+    );
+    // 保存时指出看得出的矛盾：两个存储位置凑不出 3 份；保存仍然成功，回应里带着提示。
+    let (c, pol) = http(&addr, "POST", "/api/policy?min_copies=3", &[X], b"");
+    let pol = String::from_utf8(pol).unwrap();
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"min_copies\":3")
+            && pol.contains("\"code\":\"min_copies_unreachable\"")
+            && pol.contains("写入会失败"),
+        "{pol}"
+    );
+    // 配了写缓存时同时写的持久副本可以是 0 份。
+    let (c, pol) = http(
+        &addr,
+        "POST",
+        "/api/policy?min_copies=1&count_by=&concurrent_copies=0",
+        &[X],
+        b"",
+    );
+    let pol = String::from_utf8(pol).unwrap();
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"concurrent_copies\":0") && pol.contains("\"count_by\":null"),
         "{pol}"
     );
     assert_eq!(
         http(
             &addr,
             "POST",
-            "/api/policy?write_first=all&write_at_least=1",
+            "/api/policy?concurrent_copies=all",
             &[X],
             b""
         )
