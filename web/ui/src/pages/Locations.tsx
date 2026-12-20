@@ -243,7 +243,7 @@ function PolicyPanel({ notify }: { notify: Notify }) {
       notify('“先写几份”和“至少几份”要填正整数或“全部”', true)
       return
     }
-    if (f.write && !(await ask.confirm('写缓存让写入先只落在缓存位置，持久副本之后才补齐；在补齐之前数据没有持久保障。继续？', { danger: true }))) return
+    if (f.write && !(await ask.confirm('写缓存让写入先只有缓存副本，持久副本之后才补齐；在补齐之前数据没有持久保障。继续？', { danger: true }))) return
     try {
       await post('/api/policy', {
         copies: f.copies,
@@ -285,12 +285,12 @@ function PolicyPanel({ notify }: { notify: Notify }) {
           <small>不能大于上一项；存储位置离线或写满时不会自动降低</small>
         </label>
         <label>
-          读缓存位置
+          读缓存放在哪些存储位置
           <input value={f.read} onChange={set('read')} placeholder="标签=值，留空不用" />
           <small>读过的数据在这里留一份缓存副本</small>
         </label>
         <label>
-          写缓存位置
+          写缓存放在哪些存储位置
           <input value={f.write} onChange={set('write')} placeholder="标签=值，留空不用" />
           <small>新写入先落在这里，之后再补齐持久副本；设了它，上面两项“先写几份”不起作用</small>
         </label>

@@ -159,7 +159,7 @@ pub fn get(meta: &Meta) -> Result<Policy, DataError> {
     })
 }
 
-/// 设置缓存：`read` / `write` 是 `标签=值`，选出缓存位置（空串表示不用）；`ttl_secs` 是缓存副本的有效期。
+/// 设置缓存：`read` / `write` 是 `标签=值`，选出读缓存、写缓存放在哪些存储位置（空串表示不用）；`ttl_secs` 是缓存副本的有效期。
 pub fn set_cache(
     meta: &Meta,
     read: Option<&str>,
@@ -168,7 +168,7 @@ pub fn set_cache(
 ) -> Result<(), DataError> {
     for v in [read, write].into_iter().flatten() {
         if !v.is_empty() && !v.contains('=') {
-            return Err(DataError::Invalid("缓存位置要写成 标签=值".into()));
+            return Err(DataError::Invalid("读缓存、写缓存要写成 标签=值".into()));
         }
     }
     meta.with(|c| {
