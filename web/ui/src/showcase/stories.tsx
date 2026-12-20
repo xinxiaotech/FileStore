@@ -73,10 +73,13 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
 export function FilesStory({ entries, selected, offline = true, path }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[] }) {
   const [sel, setSel] = useState(selected)
   const [last, setLast] = useState('')
+  const [filter, setFilter] = useState({ query: '', problemsOnly: false })
   return (
     <Framed active="files" last={last}>
       <FilesView
         path={path}
+        filter={filter}
+        onFilter={setFilter}
         entries={entries}
         selected={sel}
         detail={sel === detailOk.name ? detailOk : undefined}
@@ -143,6 +146,8 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
         entries={entries}
         selected={blob.detail.name}
         detail={blob.detail}
+        filter={{ query: '', problemsOnly: false }}
+        onFilter={() => {}}
         onOpenDetail={() => setLast('打开完整详情页')}
         onOpenDir={() => {}}
         onSelect={() => {}}
@@ -210,7 +215,7 @@ export function MountsStory({ data }: { data: MountsData }) {
   const [last, setLast] = useState('')
   return (
     <Framed active="mounts" last={last}>
-      <MountsView data={{ ...data, form }} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选择：${n}`)} />
+      <MountsView data={{ ...data, form }} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选择：${n}`)} onMkdir={() => setLast('新建目录')} onChoose={() => setLast('选择此目录')} />
     </Framed>
   )
 }
@@ -221,7 +226,7 @@ export function SettingsStory({ data }: { data: SettingsData }) {
   const l = (s: string) => () => setLast(s)
   return (
     <Framed active="settings" last={last}>
-      <SettingsView data={data} now={NOW} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
+      <SettingsView data={data} now={NOW} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onWebdavHelp={l('WebDAV 使用说明')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
     </Framed>
   )
 }

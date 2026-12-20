@@ -10,6 +10,7 @@ export interface SettingsViewProps {
   onRestore: () => void
   onSetAuth: () => void
   onStop: () => void
+  onWebdavHelp: () => void
   /** 正在编辑的全局默认，开始时等于 data.defaults。 */
   defaults: SettingsDefaults
   onDefaults: (d: SettingsDefaults) => void
@@ -17,7 +18,7 @@ export interface SettingsViewProps {
   onSave: () => void
 }
 
-export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, defaults: f, onDefaults, onSave }: SettingsViewProps) {
   const changed = (Object.keys(f) as (keyof SettingsDefaults)[]).some((k) => f[k] !== d.defaults[k])
   const m = d.metadata
   return (
@@ -82,7 +83,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               </Note>
               <div className="row">
                 <button type="button" className="btn" onClick={onSetAuth}>{d.access.auth ? '修改登录' : '设置登录'}</button>
-                <button type="button" className="btn">WebDAV 使用说明</button>
+                <button type="button" className="btn" onClick={onWebdavHelp}>WebDAV 使用说明</button>
               </div>
               <span className="muted">现在只有一组共用的 HTTP Basic 账号；多用户、会话、令牌，以及 WebDAV 单独的应用密码、只读密码都还没定。</span>
             </div>

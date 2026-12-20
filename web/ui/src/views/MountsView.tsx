@@ -8,6 +8,10 @@ export interface MountsViewProps {
   onUnmount: (mountpoint: string) => void
   onRefresh: () => void
   onPick: (name: string) => void
+  /** 在当前浏览的目录里新建一个目录。 */
+  onMkdir: () => void
+  /** 把当前浏览的目录（或盘符）填作挂载点。 */
+  onChoose: () => void
 }
 
 const PLATFORM = { linux: 'Linux', macos: 'macOS', windows: 'Windows' } as const
@@ -19,7 +23,7 @@ function entryChip(s: DirEntry['state']) {
   return null
 }
 
-export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onPick }: MountsViewProps) {
+export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onPick, onMkdir, onChoose }: MountsViewProps) {
   const win = d.platform === 'windows'
   const f = d.form
   const set = <K extends keyof MountForm>(k: K, v: MountForm[K]) => onForm({ ...f, [k]: v })
@@ -96,8 +100,8 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onP
                 ))}
               </div>
               <div className="row">
-                {!win && <button type="button" className="btn">新建目录</button>}
-                <button type="button" className="btn primary">选择此{win ? '盘符' : '目录'}</button>
+                {!win && <button type="button" className="btn" onClick={onMkdir}>新建目录</button>}
+                <button type="button" className="btn primary" onClick={onChoose}>选择此{win ? '盘符' : '目录'}</button>
               </div>
               <Note kind="warn">
                 <b>常见失败的原因与办法</b><br />

@@ -35,6 +35,9 @@ export interface FilesViewProps {
   onEnter?: (name: string) => void
   onOpenDir: (pathIndex: number) => void
   onSelect: (name: string) => void
+  /** 列表的筛选：按名字搜索、只看有问题的。 */
+  filter: { query: string; problemsOnly: boolean }
+  onFilter: (f: { query: string; problemsOnly: boolean }) => void
   onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
 
@@ -56,8 +59,8 @@ export function FilesView(p: FilesViewProps) {
             </span>
           ))}
         </nav>
-        <input className="search" type="text" placeholder="搜索名字" aria-label="搜索名字" />
-        <button type="button" className="btn">只看有问题的</button>
+        <input className="search" type="text" placeholder="搜索名字" aria-label="搜索名字" value={p.filter.query} onChange={(e) => p.onFilter({ ...p.filter, query: e.target.value })} />
+        <button type="button" className={`btn${p.filter.problemsOnly ? ' on' : ''}`} aria-pressed={p.filter.problemsOnly} onClick={() => p.onFilter({ ...p.filter, problemsOnly: !p.filter.problemsOnly })}>只看有问题的</button>
       </div>
       {p.offline && (
         <Note kind="bad">
