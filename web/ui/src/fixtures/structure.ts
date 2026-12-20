@@ -94,25 +94,74 @@ function infoOf(t: TileDetail): TileInfo {
   return { index: t.index, sliceCount: t.slices.length, readable, fragmented: t.slices.length >= COMPACT_AT || (total > 0 && hidden / total >= 0.25) }
 }
 
-function structureOf(spec: Spec): { structure: BlobStructure; tile: (i: number) => TileDetail } {
+/** 按 object 统计：最少的那个有几份、其中几份在线，以及有多少 object 现在读不到。 */
+interface ObjectStats { minHave: number; minOnline: number; downCount: number }
+
+function structureOf(spec: Spec): { structure: BlobStructure; tile: (i: number) => TileDetail; stats: ObjectStats } {
   const n = Math.ceil(spec.size / TILE)
-  const tiles: TileInfo[] = Array.from({ length: n }, (_, i) => (spec.cond(i).sparse ? { index: i, sliceCount: 0, readable: 'all', fragmented: false } : infoOf(buildTile(spec, i))))
-  return { structure: { blobId: spec.id, tileSize: TILE, maxObjectSize: MAX_OBJECT, compactAt: COMPACT_AT, tiles }, tile: (i) => buildTile(spec, i) }
+  const stats: ObjectStats = { minHave: Infinity, minOnline: Infinity, downCount: 0 }
+  const tiles: TileInfo[] = Array.from({ length: n }, (_, i) => {
+    if (spec.cond(i).sparse) return { index: i, sliceCount: 0, readable: 'all', fragmented: false }
+    const d = buildTile(spec, i)
+    for (const o of d.objects) {
+      if (o.liveBytes === 0) continue
+      const online = o.replicas.filter((x) => x.status === 'online').length
+      stats.minHave = Math.min(stats.minHave, o.replicas.length)
+      stats.minOnline = Math.min(stats.minOnline, online)
+      if (online === 0) stats.downCount++
+    }
+    return infoOf(d)
+  })
+  return { structure: { blobId: spec.id, tileSize: TILE, maxObjectSize: MAX_OBJECT, compactAt: COMPACT_AT, tiles }, tile: (i) => buildTile(spec, i), stats }
 }
 
-const file = (name: string, size: number, mtime: number): FileEntry => ({ name, kind: 'file', size, mtime, health: { state: 'ok', have: 2, need: 2 } })
+const file = (b: BlobFixture, mtime: number): FileEntry => ({ name: b.detail.name, kind: 'file', size: b.detail.size, mtime, health: b.health })
 const T = Date.UTC(2024, 9, 3)
 
-function make(name: string, path: string, size: number, cond: Spec['cond']) {
+/**
+ * 有存储结构的示意文件：没有文件标签，策略全部来自文件系统级设置（预期位置“保留”：两块机械硬盘各一份）。
+ * 副本只在外置盘 Seagate-4T 和外置盘 WD-8T（离线）上。放置状态和文件的状态按最差的 object 算。
+ */
+function make(name: string, path: string, size: number, cond: Spec['cond']): BlobFixture {
   const b = structureOf({ id: `blob-${name}`, size, cond })
-  const detail: FileDetail = { ...detailOk, name, path, size, structure: b.structure }
-  return { detail, tile: b.tile }
+  const { minHave, minOnline, downCount } = b.stats
+  const detail: FileDetail = {
+    ...detailOk,
+    name,
+    path,
+    size,
+    structure: b.structure,
+    labels: [],
+    policy: [
+      { part: '预期位置', value: '保留', from: '文件系统级设置' },
+      { part: '保底份数', value: '1 份', from: '内置默认' },
+      { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
+      { part: '写策略', value: '同时写全部', from: '内置默认' },
+      { part: '存储形态', value: 'object 最大 64 MiB', from: '内置默认' },
+    ],
+    placement: [
+      {
+        requirement: '2 份，放在 media=hdd，disk 相同的至多一份',
+        need: 2,
+        have: minHave,
+        online: minOnline,
+        onlineNote: downCount ? `${downCount.toLocaleString()} 个 object 的副本都在离线的存储位置上` : '1 份暂不可用',
+      },
+    ],
+    minCopies: { text: '1 份', need: 1, have: minHave, cached: 0 },
+    replicas: [
+      { location: SEAGATE, role: 'persistent', status: 'online', note: '持久' },
+      { location: WD, role: 'persistent', status: 'offline', note: '持久 · 离线' },
+    ],
+  }
+  const health: FileEntry['health'] = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2 }
+  return { detail, tile: b.tile, health }
 }
 
-export interface BlobFixture { detail: FileDetail; tile: (i: number) => TileDetail }
+export interface BlobFixture { detail: FileDetail; tile: (i: number) => TileDetail; health: FileEntry['health'] }
 
-/** 31 MiB：一个 tile，slice 是按 object 上限切开的几段。 */
-const small = make('IMG_2041.CR3', '/照片/2024/IMG_2041.CR3', 31.4 * MiB, () => ({}))
+/** 28 MiB：一个 tile，slice 是按 object 上限切开的几段。 */
+const small = make('IMG_2044.CR3', '/照片/2024/IMG_2044.CR3', 28.1 * MiB, () => ({}))
 /** 86 MiB：两个 tile，第二个被反复小改过，而且其中一部分 object 只在离线的盘上（又待整理、又部分可读）。 */
 const pano = make('全景.jpg', '/照片/2024/全景.jpg', 86.7 * MiB, (i) => (i === 1 ? { frag: true, lost: 'some' } : {}))
 /** 40 GiB：640 个 tile。第 96–110 格被改得很碎；第 300–329 格在离线的盘上；第 480–481 格两样都有；第 560–579 格部分可读；末尾一段没写过。 */
@@ -141,5 +190,5 @@ const huge = make('备份-2023.img', '/视频/备份-2023.img', 1024 * GiB, (i) 
 export const photoBlobs: Record<string, BlobFixture> = { [small.detail.name]: small, [pano.detail.name]: pano }
 export const videoBlobs: Record<string, BlobFixture> = { [video.detail.name]: video, [vm.detail.name]: vm, [huge.detail.name]: huge }
 
-export const photoEntries: FileEntry[] = [file('IMG_2041.CR3', 31.4 * MiB, T), file('全景.jpg', 86.7 * MiB, T)]
-export const videoEntries: FileEntry[] = [file('婚礼-4K.mov', 40 * GiB, T), file('win10.qcow2', 24 * GiB, T), file('备份-2023.img', 1024 * GiB, T)]
+export const photoEntries: FileEntry[] = [file(small, T), file(pano, T)]
+export const videoEntries: FileEntry[] = [file(video, T), file(vm, T), file(huge, T)]

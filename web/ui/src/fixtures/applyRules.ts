@@ -23,7 +23,7 @@ const recordingGroups: ApplyGroup[] = [
       dir('2024', 12, [{ key: '类型', from: null, to: '原始录像' }], true, files(5, '2024-03 直播', '.flv', [{ key: '类型', from: null, to: '原始录像' }], true)),
     ],
   },
-  { id: 'rewrite', dirs: [dir('2024', 1840, [{ key: '类型', from: '录像', to: '原始录像' }], true)] },
+  { id: 'rewrite', dirs: [dir('2024', 640, [{ key: '类型', from: '录像', to: '原始录像' }], true)] },
   { id: 'remove', dirs: [dir('2024', 37, [{ key: '用途', from: '直播', to: null }], true)] },
   {
     id: 'overwrite',
@@ -51,8 +51,15 @@ export const applyNothing: ApplyRulesData = {
   impact: { files: 0, copyBytes: 0, moves: [] },
 }
 
-/** 示意用：按选中的文件数粗略估出放置影响。 */
+/**
+ * 示意用：按选中的文件粗略估出放置影响。只有“类型”和“重要度”出现在绑定的条件里，其余键的改动不换策略。
+ * 重要度=高 命中第 2 条绑定（异地），要往网盘复制一份；类型=原始录像 命中第 3 条（只存一份），只会回收多出的副本，不复制。
+ * 同一个文件可能出现在几组里；这里各组的文件互不重叠，直接相加。
+ */
 export function impactOf(groups: ApplyGroup[]): ApplyImpact {
-  const on = groups.flatMap((g) => g.dirs).reduce((a, d) => a + d.onCount, 0)
-  return { files: on, copyBytes: Math.round(on * 0.17 * GiB), moves: on ? ['内置 SSD → 外置盘 WD-8T', '内置 SSD → 网盘'] : [] }
+  const dirs = groups.flatMap((g) => g.dirs)
+  const touches = (d: ApplyDir, key: string) => d.changes.some((c) => c.key === key)
+  const files = dirs.filter((d) => touches(d, '类型') || touches(d, '重要度')).reduce((a, d) => a + d.onCount, 0)
+  const toCloud = dirs.filter((d) => d.changes.some((c) => c.key === '重要度' && c.to === '高')).reduce((a, d) => a + d.onCount, 0)
+  return { files, copyBytes: Math.round(toCloud * 0.35 * GiB), moves: toCloud ? ['外置盘 Seagate-4T → 网盘'] : [] }
 }

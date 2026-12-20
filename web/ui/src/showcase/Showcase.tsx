@@ -4,7 +4,7 @@ import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
-import { draftConflict, draftFs, draftRecording, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
+import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss } from '../fixtures/tasks'
@@ -29,13 +29,12 @@ interface Story { id: string; group: string; title: string; desc: string; el: Re
 
 const noop = () => {}
 const GiB = 1024 ** 3
-const MiB = 1024 ** 2
 
 const pano = photoBlobs['全景.jpg']
 const wedding = videoBlobs['婚礼-4K.mov']
 /** 全景.jpg 第一个 tile 里第 2 个 object 的一份损坏（可修复）；第二个 tile 里：第 3 个 object 的一份损坏、第 8 个的一份丢失（都有另一份好的，可修复）；第 14 个两份都坏（无法修复）。 */
 const panoFaults: Scenario['faults'] = (t, o, r) => (t === 0 ? (o === 2 && r === 0 ? 'corrupt' : undefined) : t !== 1 ? undefined : o === 3 && r === 0 ? 'corrupt' : o === 8 && r === 1 ? 'missing' : o === 14 ? (r === 0 ? 'corrupt' : 'missing') : undefined)
-const vIdle = verifyOf(pano, { phase: 'idle', remote: ['网盘'] })
+const vIdle = verifyOf(pano, { phase: 'idle' })
 const vRunning = verifyOf(wedding, { phase: 'running', progress: 0.42, allOnline: true, faults: (t, o, r) => (t === 50 && o === 2 && r === 0 ? 'corrupt' : undefined) })
 const vRunningOffline = verifyOf(pano, { phase: 'running', progress: 0.6 })
 const vCancelled = verifyOf(wedding, { phase: 'cancelled', progress: 0.3, allOnline: true })
@@ -56,18 +55,18 @@ function InfoTipShowcase() {
 }
 
 const stories: Story[] = [
-  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间；快速开始还没做完。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
+  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
   { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="2023" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
-  { id: 'fd-small', group: '文件详情页', title: '小文件', desc: '左边基本信息，右边存储结构。1 个 tile；点格子看 slice，点 slice 看 object。', el: <FileDetailStory blob={photoBlobs['IMG_2041.CR3']} /> },
+  { id: 'fd-small', group: '文件详情页', title: '小文件', desc: '左边基本信息，右边存储结构。1 个 tile；点格子看 slice，点 slice 看 object。', el: <FileDetailStory blob={photoBlobs['IMG_2044.CR3']} /> },
   { id: 'fd-pano', group: '文件详情页', title: '待整理，且一部分 object 在离线的盘上', desc: '第 2 个 tile 同时是“待整理”和“部分可读”：格子右上角橙色，填充一半蓝一半红；slice 里红色的条是副本都离线的。', el: <FileDetailStory blob={photoBlobs['全景.jpg']} firstTile={1} /> },
   { id: 'fd-video', group: '文件详情页', title: '大文件：640 个 tile 一格一个', desc: '预选的是第 480 格：待整理而且全部不可读。其余各段：96–110 待整理；300–329 不可读；560–579 部分可读；末尾没写过。', el: <FileDetailStory blob={videoBlobs['婚礼-4K.mov']} firstTile={480} /> },
   { id: 'fd-vm', group: '文件详情页', title: '稀疏的大文件', desc: '虚拟机磁盘，大半没写过（虚线空框）。', el: <FileDetailStory blob={videoBlobs['win10.qcow2']} /> },
   { id: 'fd-huge', group: '文件详情页', title: '超大文件：1 TiB，16384 个 tile', desc: '超过一屏能铺开的上限，一格代表一组 tile；点一组再展开。', el: <FileDetailStory blob={videoBlobs['备份-2023.img']} /> },
-  { id: 'fv-idle', group: '文件核对', title: '还没开始', desc: '先说明要读出多少份副本、多少字节；有在网络上的存储位置时提示会产生流量。没有开始时不提供“核对状态”着色（这时没有“本次”的状态），格子按“能不能读”着色；核对开始后出现切换，并自动切到“核对状态”。', el: <FileVerifyStory blob={pano} v={vIdle} /> },
+  { id: 'fv-idle', group: '文件核对', title: '还没开始', desc: '先说明要读出多少份副本、多少字节（有副本在网络上的存储位置时还会提示产生流量，这个文件没有）。没有开始时不提供“核对状态”着色（这时没有“本次”的状态），格子按“能不能读”着色；核对开始后出现切换，并自动切到“核对状态”。', el: <FileVerifyStory blob={pano} v={vIdle} /> },
   { id: 'fv-running', group: '文件核对', title: '核对中（大文件）', desc: '40 GiB、640 个 tile，进度 42%：已核对的格子是绿色（无误），斜纹是正在核对的，灰色是等待核对的，红点是已经发现有问题的。可以取消，已得到的结果保留。', el: <FileVerifyStory blob={wedding} v={vRunning} /> },
   { id: 'fv-running-offline', group: '文件核对', title: '核对中，有存储位置离线', desc: '离线的外置盘上的副本读不到，格子标成“接入不上”（黄色斜纹），不下结论。', el: <FileVerifyStory blob={pano} v={vRunningOffline} firstTile={1} /> },
   { id: 'fv-cancelled', group: '文件核对', title: '已取消', desc: '已核对的结果保留，本次未核对的格子保持灰色；可以重新核对。', el: <FileVerifyStory blob={wedding} v={vCancelled} /> },
@@ -86,15 +85,15 @@ const stories: Story[] = [
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余四部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
-  { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={previewNoSpace} /> },
+  { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecordingOffsite} label="第 3 条" preview={previewNoSpace} /> },
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
   { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动分四组，按子目录汇总；“覆盖手动的标签”默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
   { id: 'apply-nothing', group: '放置策略', title: '对已有文件应用：没有要改的', desc: '', el: <ApplyRulesStory data={applyNothing} /> },
   { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；回报时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
-  { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements[4]} /> },
-  { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements[0]} /> },
+  { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
+  { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '所有副本都坏了或没了。', el: <TasksStory data={tasksLoss} /> },
@@ -111,9 +110,9 @@ const stories: Story[] = [
   { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
   {
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
-    el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '每块盘一份', clause: { n: 'all', selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 18420, bytes: 612 * GiB }, { ref: { requirement: '保留', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 3102, bytes: 94 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 1 小时 20 分" onCancel={noop} onConfirm={noop} />,
+    el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '只存一份', clause: { n: 1, selector: 'media=hdd', spreadBy: '' } }, objectCount: 142, bytes: 1.8 * GiB }]} sources="内置 SSD（写缓存）" estimate="约 3 分钟" onCancel={noop} onConfirm={noop} />,
   },
-  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/原片/…', fileCount: 612, bytes: 4.1 * GiB }, { what: '受保护的缓存副本', fileCount: 3, bytes: 12 * MiB }]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/2024/原片/…', fileCount: 612, bytes: 4.2 * GiB }]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-drain', group: '对话框', title: '排空预览（目标空间不足）', desc: '', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 9340, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”只剩 1 个在线的盘可选。" onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDisk} onCancel={noop} onConfirm={noop} /> },

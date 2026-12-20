@@ -9,12 +9,12 @@ export const photos2024: FileEntry[] = [
   dir('2023', { state: 'ok', have: 2, need: 2 }),
   dir('2024', { state: 'partial', have: 1, need: 2, repairing: true }),
   dir('原片', { state: 'offline-dir' }),
-  file('IMG_2041.CR3', 31.4 * MiB, { state: 'ok', have: 2, need: 2 }),
+  file('IMG_2041.CR3', 31.4 * MiB, { state: 'ok', have: 3, need: 3 }),
   file('IMG_2042.CR3', 29.8 * MiB, { state: 'partial', have: 1, need: 2, repairing: true }),
   file('IMG_2043.CR3', 30.2 * MiB, { state: 'unreadable' }),
   file('IMG_2044.CR3', 28.1 * MiB, { state: 'ok', have: 2, need: 2 }),
   file('旅行日志.md', 12 * 1024, { state: 'cache-only' }),
-  file('全景.jpg', 86.7 * MiB, { state: 'ok', have: 2, need: 2 }),
+  file('全景.jpg', 86.7 * MiB, { state: 'partly-unreadable' }),
 ]
 
 export const offlineNotice: OfflineNotice = { dir: '原片', fileCount: 612, location: '外置盘 WD-8T' }
@@ -25,13 +25,14 @@ export const detailOk: FileDetail = {
   size: 31.4 * MiB,
   placement: [
     { requirement: '2 份，放在 media=hdd，disk 相同的至多一份', need: 2, have: 2, online: 1, onlineNote: '1 份暂不可用' },
+    { requirement: '1 份，放在 media=cloud', need: 1, have: 1, online: 0, onlineNote: '网盘需要处理' },
   ],
-  minCopies: { text: '2 份，按 disk 计', need: 2, have: 4, cached: 2 },
+  minCopies: { text: '2 份，按 disk 计', need: 2, have: 4, cached: 1 },
   replicas: [
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
     { location: '外置盘 WD-8T', role: 'persistent', status: 'offline', note: '持久 · 离线' },
-    { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 12 天后到期' },
-    { location: '网盘', role: 'cache', status: 'needs-action', note: '读缓存 · 网盘需要处理，暂时读不到' },
+    { location: '网盘', role: 'persistent', status: 'needs-action', note: '持久 · 网盘需要处理，暂时读不到' },
+    { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 5 天后到期' },
   ],
   labels: [
     { key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2024, 9, 3), note: '' },
@@ -40,7 +41,7 @@ export const detailOk: FileDetail = {
     { key: '来源', value: '扫描仪', byRule: true, ruleDeleted: true, sourceName: '/扫描', entry: '', time: Date.UTC(2023, 4, 9), note: '' },
   ],
   policy: [
-    { part: '预期位置', value: '保留', from: '绑定 2：重要度=高' },
+    { part: '预期位置', value: '异地', from: '绑定 2：重要度=高' },
     { part: '保底份数', value: '2 份，按 disk 计', from: '绑定 2：重要度=高' },
     { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
     { part: '写策略', value: '同时写全部', from: '内置默认' },

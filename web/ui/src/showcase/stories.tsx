@@ -122,7 +122,7 @@ export function FileVerifyStory({ blob, v, firstTile }: { blob: BlobFixture; v: 
   return (
     <Framed active="files" last={last}>
       <FileDetailView
-        detail={blob.detail}
+        detail={v.detail}
         tile={tile == null ? undefined : v.tile(tile)}
         onSelectTile={setTile}
         now={NOW}

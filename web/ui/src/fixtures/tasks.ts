@@ -5,7 +5,7 @@ const GiB = 1024 ** 3
 
 export const tasksBusy: TasksData = {
   running: [
-    { id: 'reconcile', name: '调和 · 复制副本', desc: '把外置盘 Seagate-4T 上的 142 个 object 补到网盘', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
+    { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 142 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 剩约 14 分', paused: false },
   ],
   queued: 3,
@@ -28,7 +28,7 @@ export const tasksBusy: TasksData = {
   ],
 }
 
-/** 空闲：没有任务在跑，检查有损坏和丢失。 */
+/** 空闲：没有任务在跑，上次检查全部无误。 */
 export const tasksIdle: TasksData = {
   ...tasksBusy,
   running: [],

@@ -6,6 +6,8 @@ export type Health =
   | { state: 'ok'; have: number; need: number }
   | { state: 'partial'; have: number; need: number; repairing: boolean }
   | { state: 'unreadable' }
+  /** 一部分 object 的副本都在离线或需要处理的存储位置上：文件的状态按最差的 object 算。 */
+  | { state: 'partly-unreadable' }
   | { state: 'cache-only' }
   | { state: 'unmet-dir' }
   | { state: 'offline-dir' }

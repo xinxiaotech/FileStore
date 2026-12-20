@@ -3,29 +3,25 @@ import type { LocationInfo } from '../model/location'
 import { NOW, fresh, healthy, mixed } from './locations'
 
 const GiB = 1024 ** 3
-const TiB = 1024 ** 4
 
-/** 可用空间和总量按示意的存储位置算，免得和列出的存储位置对不上。 */
-const space = (ls: LocationInfo[]) => ({ freeBytes: ls.reduce((a, l) => a + (l.free ?? 0), 0), totalBytes: ls.reduce((a, l) => a + (l.total ?? 0), 0) })
+/** 可用空间和总量按示意的存储位置算，免得和列出的存储位置对不上。可用空间扣掉各自的保留空间；拿不到剩余空间的（离线、需要处理）不算。 */
+const space = (ls: LocationInfo[]) => ({
+  freeBytes: ls.reduce((a, l) => a + (l.free == null ? 0 : Math.max(0, l.free - (l.reserve ?? 0))), 0),
+  totalBytes: ls.reduce((a, l) => a + (l.total ?? 0), 0),
+})
 
 /** 刚创建的文件系统里唯一的存储位置：新盘，已启用，还没有数据。 */
-const firstDisk: LocationInfo = { ...fresh, intent: 'enabled', matched: [] }
+const firstDisk: LocationInfo = { ...fresh, intent: 'enabled' }
 
 export const overviewBusy: OverviewData = {
-  quickStart: [
-    { text: '创建了文件系统', done: true },
-    { text: '添加了存储位置', done: true },
-    { text: '上传了第一个文件', done: true },
-    { text: '再加一块盘，让文件有两份副本', done: false },
-  ],
+  quickStart: null,
   onlineLocationCount: 3,
   locationCount: 5,
   locationsNote: '1 离线 · 1 需要处理',
-  freeBytes: 6.4 * TiB,
-  totalBytes: 12.2 * TiB,
-  cacheOnlyBytes: 1.2 * GiB,
-  unmetObjectCount: 37,
-  unmetNote: '要求 2 份，现有 1 份',
+  ...space(mixed.slice(0, 5)),
+  cacheOnlyBytes: 1.8 * GiB,
+  unmetObjectCount: 142,
+  unmetNote: '还只在写缓存上，正在复制',
   attention: [
     {
       level: 'bad',
@@ -35,7 +31,7 @@ export const overviewBusy: OverviewData = {
     },
     { level: 'warn', title: '网盘登录已过期', detail: '需要重新授权后才能继续同步；已有副本记为暂不可用。', action: { label: '重新登录', page: 'locations' } },
     {
-      level: 'info',
+      level: 'warn',
       title: '内置 SSD 触到保留空间',
       detail: '剩余 48 GiB，低于保留的 50 GiB，暂时不再放入新数据；读和删除不受影响。',
       action: { label: '调整', page: 'locations' },
@@ -52,10 +48,9 @@ export const overviewBusy: OverviewData = {
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },
 }
 
-/** 一切正常，快速开始已收起。 */
+/** 一切正常。 */
 export const overviewCalm: OverviewData = {
   ...overviewBusy,
-  quickStart: null,
   onlineLocationCount: 3,
   locationCount: 3,
   locationsNote: '全部在线',
@@ -65,6 +60,12 @@ export const overviewCalm: OverviewData = {
   attention: [],
   locations: healthy,
   ...space(healthy),
+  tasks: [
+    { label: '调和', value: '空闲' },
+    { label: '整理', value: '空闲' },
+    { label: '回收', value: '下次 02:00，待删 3,081 项' },
+    { label: '上次检查', value: '6 天前 · 全部通过' },
+  ],
   metadata: { ...overviewBusy.metadata, lastBackup: NOW - 3600_000 },
 }
 

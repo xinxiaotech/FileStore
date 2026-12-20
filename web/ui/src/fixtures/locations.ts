@@ -1,5 +1,5 @@
 import type { LocationInfo } from '../model/location'
-import type { ClauseRef } from '../model/policy'
+import { matchedClauses } from './requirements'
 
 const GiB = 1024 ** 3
 const TiB = 1024 ** 4
@@ -7,11 +7,6 @@ const TiB = 1024 ** 4
 /** 示意数据里的“现在”：固定下来，页面每次看起来都一样。 */
 export const NOW = Date.UTC(2026, 11, 15, 10, 0, 0)
 
-/** 机械硬盘都匹配到的两个条目。 */
-const hddMatched: ClauseRef[] = [
-  { requirement: '保留', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } },
-  { requirement: '只存一份', clause: { n: 1, selector: 'media=hdd', spreadBy: '' } },
-]
 const ago = (ms: number) => NOW - ms
 const HOUR = 3600_000
 const DAY = 24 * HOUR
@@ -44,7 +39,7 @@ export const ssd: LocationInfo = {
   reserveSetting: { size: { value: 50, unit: 'GiB' }, percent: null },
   objectCount: 41_220,
   bytes: 541 * GiB,
-  matched: [{ requirement: 'SSD 一份', clause: { n: 1, selector: 'media=ssd', spreadBy: '' } }],
+  matched: matchedClauses({ media: 'ssd', disk: 'nvme0' }),
 }
 
 export const seagate: LocationInfo = {
@@ -62,7 +57,7 @@ export const seagate: LocationInfo = {
   bytes: 1.7 * TiB,
   uniqueBytes: 310 * GiB,
   uniqueFileCount: 9_204,
-  matched: hddMatched,
+  matched: matchedClauses({ media: 'hdd', disk: 'usb1' }),
 }
 
 export const wd8t: LocationInfo = {
@@ -81,7 +76,7 @@ export const wd8t: LocationInfo = {
   bytes: 5.7 * TiB,
   uniqueBytes: 4.2 * GiB,
   uniqueFileCount: 612,
-  matched: hddMatched,
+  matched: matchedClauses({ media: 'hdd', disk: 'usb2' }),
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
     { at: ago(6 * DAY), text: '离线 → 在线（用户上线）' },
@@ -101,13 +96,13 @@ export const cloud: LocationInfo = {
   observation: 'needs-action',
   since: ago(2 * HOUR),
   total: 1 * TiB,
-  free: 804 * GiB,
+  free: null,
   reserve: null,
   reserveFrom: 'location',
   reserveSetting: { size: { value: null, unit: 'GiB' }, percent: null },
   objectCount: 18_330,
   bytes: 220 * GiB,
-  matched: [{ requirement: '异地', clause: { n: 1, selector: 'media=cloud', spreadBy: '' } }],
+  matched: matchedClauses({ media: 'cloud' }),
   lastError: '登录已过期',
 }
 
@@ -128,6 +123,7 @@ export const oldDisk: LocationInfo = {
   bytes: 86 * GiB,
   uniqueBytes: 15 * GiB,
   uniqueFileCount: 2_011,
+  matched: matchedClauses({ media: 'hdd', disk: 'sdb' }),
 }
 
 export const fresh: LocationInfo = {
@@ -135,7 +131,7 @@ export const fresh: LocationInfo = {
   id: 'f7a2…09d1',
   name: '新买的盘',
   driver: '本地目录',
-  tags: {},
+  tags: { media: 'hdd', disk: 'usb3' },
   intent: 'pending',
   observation: 'online',
   total: 3.6 * TiB,
@@ -143,11 +139,12 @@ export const fresh: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 0,
   bytes: 0,
+  matched: matchedClauses({ media: 'hdd', disk: 'usb3' }),
 }
 
-/** 几块盘都正常。 */
+/** 几块盘都正常，也没有触到保留空间。 */
 export const healthy: LocationInfo[] = [
-  ssd,
+  { ...ssd, free: 120 * GiB },
   { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 },
   {
     ...wd8t,
@@ -168,7 +165,15 @@ export const mixed: LocationInfo[] = [ssd, seagate, wd8t, cloud, oldDisk, fresh]
 export const readOnly: LocationInfo[] = [
   { ...seagate, intent: 'read-only' },
   { ...ssd, observation: 'read-only', free: 400 * GiB, reserve: 50 * GiB },
-  { ...wd8t, observation: 'degraded', since: ago(25 * 60_000), free: 2.3 * TiB, lastError: '读速度明显变慢（平均 2 MiB/s）' },
+  {
+    ...wd8t,
+    observation: 'degraded',
+    since: ago(25 * 60_000),
+    free: 2.3 * TiB,
+    lastError: '读速度明显变慢（平均 2 MiB/s）',
+    history: [{ at: ago(25 * 60_000), text: '在线 → 降级（读得明显变慢）' }, ...wd8t.history.slice(1)],
+    tasks: [],
+  },
 ]
 
 /** 刚创建文件系统：一个存储位置都没有。 */
