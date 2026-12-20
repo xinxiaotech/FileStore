@@ -46,6 +46,8 @@ export interface LocationInfo {
   lastError: string | null
   /** 进行中的任务和排队的待删除项，一句话一条。 */
   tasks: string[]
+  /** 把它用作写缓存的绑定，例如“第 4 条绑定（用途=录制）”；它不接收新数据时，这些文件改为直接写持久副本。没有就不写。 */
+  writeCacheOf?: string[]
 }
 
 /** 对存储位置能做的操作。 */
@@ -116,8 +118,14 @@ export function usedPercent(l: LocationInfo): number {
   return l.free != null ? (1 - l.free / l.total) * 100 : (l.bytes / l.total) * 100
 }
 
-/** 能否往这里写：期望状态是启用且观察状态为在线；用一句话说明现在为什么不能写。能写时返回 null。 */
+/** 能否往这里写：期望状态是启用且观察状态为在线；用一句话说明现在为什么不能写，它是写缓存时再说明写入会怎样。能写时返回 null。 */
 export function writeBlock(l: LocationInfo): string | null {
+  const why = writeBlockReason(l)
+  if (why == null || !l.writeCacheOf?.length || drainDone(l)) return why
+  return `${why}它是${l.writeCacheOf.join('、')}的写缓存：这期间这些文件的写入不经过写缓存，直接写持久副本，会慢一些。`
+}
+
+function writeBlockReason(l: LocationInfo): string | null {
   switch (l.desired) {
     case 'pending':
       return '还没有启用，不接收数据。'

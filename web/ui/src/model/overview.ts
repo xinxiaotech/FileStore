@@ -11,7 +11,8 @@ export interface AttentionItem {
 
 export interface OverviewData {
   /** 快速开始清单；全部完成后为 null（清单收起）。 */
-  quickStart: { text: string; done: boolean }[] | null
+  /** 快速开始的几步；detail 是没做完时的说明，actions 是去哪个页面做。全部做完后为 null。 */
+  quickStart: { text: string; done: boolean; detail?: string; actions?: { label: string; page: PageId }[] }[] | null
   onlineLocationCount: number
   locationCount: number
   /** 概览的副标题：几个离线、几个需要处理。 */

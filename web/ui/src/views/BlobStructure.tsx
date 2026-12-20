@@ -55,7 +55,7 @@ function TipGrid({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-const REPLICA_KIND: Record<ReplicaCheck, Kind> = { pending: 'mute', checking: 'info', ok: 'ok', missing: 'bad', corrupt: 'bad', unreachable: 'warn', removed: 'warn' }
+const REPLICA_KIND: Record<ReplicaCheck, Kind> = { pending: 'mute', checking: 'info', ok: 'ok', missing: 'bad', corrupt: 'bad', unreachable: 'warn', quarantined: 'warn' }
 
 export interface BlobStructureProps {
   s: BlobStructure

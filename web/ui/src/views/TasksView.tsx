@@ -1,6 +1,6 @@
 import { useId, useState } from 'react'
-import { size, span } from '../format'
-import type { BoostLevel, TasksData } from '../model/tasks'
+import { dateTime, size, span } from '../format'
+import type { BoostLevel, QuarantinedCopy, TasksData } from '../model/tasks'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 
 export interface TasksViewProps {
@@ -8,7 +8,11 @@ export interface TasksViewProps {
   now: number
   onTask: (id: string, action: 'pause' | 'limit') => void
   onPauseAll: () => void
-  onMaintain: (what: 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'check-repair' | 'orphans') => void
+  onMaintain: (what: 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'orphans') => void
+  /** 删除被隔离的副本（要先确认，确认对话框由调用方弹出）。 */
+  onDeleteQuarantined: (ids: string[]) => void
+  /** 自动修复因大量丢失暂停后，用户确认照常修复这个存储位置。 */
+  onResumeRepair: (location: string) => void
   onBoost: (level: BoostLevel) => void
   /** 打开一个文件的详情（受影响的文件）。 */
   onOpenFile: (path: string) => void
@@ -20,8 +24,9 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
 
-export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoost, onOpenFile }: TasksViewProps) {
+export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
   const c = d.check
+  const paused = d.repairPaused
   const boostName = useId()
   return (
     <div className="fs">
@@ -68,9 +73,9 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               </div>
             </div>
           </Card>
-          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : c.corrupt + c.missing > 0 ? 'warn' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : c.corrupt + c.missing > 0 ? ' · 有副本要修复' : '')}</Chip>}>
+          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
+              <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
               <div className="grid4">
                 {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
                   <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
@@ -83,15 +88,23 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
                   <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
                 </Note>
               )}
-              {c.repairable > 0 && <Note kind="info">{c.repairable} 份损坏或丢失的副本可以修复（它们的 object 另有一份好副本）：移除坏副本的记录、文件交给待删除，再由调和器补回。</Note>}
+              {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
+              {paused.map((p) => (
+                <Note kind="warn" key={p.location}>
+                  <b>{`${p.location} 这次有 ${p.missing.toLocaleString()} 份副本丢失，已暂停对它的自动修复。`}</b>
+                  {'一次丢这么多，多半是这个存储位置的路径、挂载或账号出了问题，不是数据真没了；照常修复会把它上面的副本都隔离掉、再从别处复制一遍。这些副本现在没有隔离，也不会从别处补。先检查这个存储位置，放回去后重新检查；确认真的丢了，再照常修复。'}
+                  <div className="row" style={{ marginTop: 8 }}>
+                    <button type="button" className="btn" onClick={() => onResumeRepair(p.location)}>{`照常修复 ${p.location}`}</button>
+                    <Pending state="待决定">多少算大量</Pending>
+                  </div>
+                </Note>
+              ))}
               {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本接入不上（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
-              <div className="row">
-                <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
-                <button type="button" className="btn" onClick={() => onMaintain('check-repair')}>检查并修复</button>
-              </div>
+              <div><button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button></div>
             </div>
           </Card>
         </div>
+        {d.quarantined.length > 0 && <QuarantineCard copies={d.quarantined} onDelete={onDeleteQuarantined} onOpenFile={onOpenFile} />}
         <div className="grid2">
           <Card title="加速模式" right={<Pending state="待决定">范围、时限与未落盘上限</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
@@ -124,6 +137,80 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
         </div>
       </div>
     </div>
+  )
+}
+
+const REFILL_TEXT: Record<QuarantinedCopy['refill'], string> = { done: '已在别处补齐', waiting: '等待补齐', blocked: '删除后才能补' }
+const SHOWN = 20
+
+/** 被隔离的副本：修复时隔离，不再算数；用户确认后删除。 */
+function QuarantineCard({ copies, onDelete, onOpenFile }: { copies: QuarantinedCopy[]; onDelete: (ids: string[]) => void; onOpenFile: (path: string) => void }) {
+  const [picked, setPicked] = useState<Set<string>>(new Set())
+  const bytes = copies.reduce((n, q) => n + (q.bytes ?? 0), 0)
+  const blocked = copies.filter((q) => q.refill === 'blocked')
+  const toggle = (id: string, on: boolean) => setPicked((s) => { const t = new Set(s); if (on) t.add(id); else t.delete(id); return t })
+  return (
+    <Card title="被隔离的副本" right={<Chip kind="warn">{`${copies.length} 份 · 占用 ${size(bytes)}`}</Chip>}>
+      <div className="stack" style={{ gap: 12 }}>
+        <span className="muted">修复时被隔离的损坏或丢失的副本：不再算数，读取不用，文件留在存储位置里供查看。确认没用了再删除，删除时文件交给待删除，过了宽限期删掉；丢失的副本没有文件，只删记录。所属的数据被回收时，被隔离的副本随之删除。</span>
+        {blocked.length > 0 && (
+          <Note kind="warn">{`其中 ${blocked.length} 份所属的 object 现在只能放在被隔离的副本所在的存储位置上，而同一个 object 在一个存储位置上只能有一个文件：删除被隔离的副本后才能在那里补一份，在那之前这些文件副本不足。`}</Note>
+        )}
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th aria-label="选择" /><th>存储位置</th><th>文件</th><th>问题</th><th>占用</th><th>隔离于</th><th>补齐</th></tr></thead>
+            <tbody>
+              {copies.slice(0, SHOWN).map((q) => (
+                <tr key={q.id}>
+                  <td><input type="checkbox" aria-label={`选择 ${q.file} 在 ${q.location} 上的副本`} checked={picked.has(q.id)} onChange={(e) => toggle(q.id, e.target.checked)} /></td>
+                  <td>{q.location}</td>
+                  <td>
+                    <a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(q.file) }}>{q.file}</a>
+                    {q.fileCount > 1 && <span className="muted">{` 等 ${q.fileCount} 个文件`}</span>}
+                    <span className="muted" style={{ display: 'block' }}>object <span className="mono">{q.objectId.slice(0, 6)}</span></span>
+                  </td>
+                  <td><Chip kind="bad">{q.reason === 'corrupt' ? '损坏' : '丢失'}</Chip></td>
+                  <td>{q.bytes == null ? '—' : size(q.bytes)}</td>
+                  <td>{dateTime(q.at)}</td>
+                  <td><Chip kind={q.refill === 'done' ? 'ok' : q.refill === 'waiting' ? 'info' : 'warn'}>{REFILL_TEXT[q.refill]}</Chip></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {copies.length > SHOWN && <span className="muted">{`还有 ${copies.length - SHOWN} 份没有列出；“全部删除”会一起删除。`}</span>}
+        <div className="row">
+          <button type="button" className="btn danger" disabled={picked.size === 0} onClick={() => onDelete([...picked])}>{picked.size > 0 ? `删除选中的 ${picked.size} 份` : '删除选中的'}</button>
+          <button type="button" className="btn" onClick={() => onDelete(copies.map((q) => q.id))}>全部删除</button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+/** 确认删除被隔离的副本：说明删了找不回来，丢失的副本删记录后放回也认不出。 */
+export function DeleteQuarantinedDialog(p: { copies: QuarantinedCopy[]; onCancel: () => void; onConfirm: () => void }) {
+  const byLocation = new Map<string, number>()
+  for (const q of p.copies) byLocation.set(q.location, (byLocation.get(q.location) ?? 0) + 1)
+  const bytes = p.copies.reduce((n, q) => n + (q.bytes ?? 0), 0)
+  const missing = p.copies.filter((q) => q.reason === 'missing').length
+  const blocked = p.copies.filter((q) => q.refill === 'blocked').length
+  return (
+    <Dialog
+      title={`删除 ${p.copies.length} 份被隔离的副本`}
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn danger-fill" onClick={p.onConfirm}>删除</button>
+        </>
+      }
+    >
+      <Kv label={100} rows={[['在', [...byLocation].map(([l, n]) => `${l} ${n} 份`).join('、')], ['释放', size(bytes)]]} />
+      <span className="muted">被隔离的副本已经不算数，删除不会让任何文件的副本变少。</span>
+      <Note kind="warn">{'删除后文件交给待删除，过了宽限期删掉，之后找不回来。想先人工查看坏副本的，取消后到存储位置里看。'}</Note>
+      {missing > 0 && <Note kind="info">{`其中 ${missing} 份是丢失的副本，只删记录：删除后即使把文件放回原处，也不会再被认出来。`}</Note>}
+      {blocked > 0 && <span className="muted">{`删除后，其中 ${blocked} 份所属的 object 会在同一个存储位置补一份新的。`}</span>}
+    </Dialog>
   )
 }
 

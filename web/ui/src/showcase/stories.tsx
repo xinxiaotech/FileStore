@@ -22,7 +22,7 @@ import { FilesView } from '../views/FilesView'
 import { LocationsView } from '../views/LocationsView'
 import { MountsView } from '../views/MountsView'
 import { OverviewView } from '../views/OverviewView'
-import { PolicyView } from '../views/PolicyView'
+import { PolicyView, type RequirementPart } from '../views/PolicyView'
 import { SettingsView } from '../views/SettingsView'
 import { TasksView } from '../views/TasksView'
 import type { PolicyPreview } from '../model/policy'
@@ -129,7 +129,7 @@ export function FileVerifyStory({ blob, v, firstTile }: { blob: BlobFixture; v: 
         verify={v.run}
         colorBy={by}
         onColorBy={setBy}
-        onVerify={(a) => setLast(a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '尝试修复')}
+        onVerify={(a) => setLast(a === 'start' ? '开始核对' : '取消核对')}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
       />
@@ -163,7 +163,10 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
   const [target, setTarget] = useState(firstTarget)
   const [rows, setRows] = useState(bindings)
   const [editing, setEditing] = useState<ReplicaRequirement | undefined>(requirement)
+  const [fillsIn, setFillsIn] = useState<RequirementPart | undefined>()
+  const [reqs, setReqs] = useState(replicaRequirements)
   const [last, setLast] = useState('')
+  const blank = (): ReplicaRequirement => ({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] })
   const move = (id: string, by: -1 | 1) => {
     const i = rows.findIndex((r) => r.id === id)
     const next = [...rows]
@@ -176,7 +179,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
       <PolicyView
         bindings={rows}
         fsLevel={fsLevel}
-        replicaRequirements={replicaRequirements}
+        replicaRequirements={reqs}
         newFileRules={rules ?? newFileRules}
         draft={draft}
         draftTarget={target}
@@ -191,13 +194,22 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
         onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setLast('删除绑定') } : undefined}
-        onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] }); setLast('新建副本要求') }}
-        onEditReplicaRequirement={(name) => { setEditing(replicaRequirements.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
+        onNewReplicaRequirement={() => { setEditing(blank()); setFillsIn(undefined); setLast('新建副本要求') }}
+        onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
+        replicaRequirementFor={editing ? fillsIn : undefined}
+        fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
+        onEditReplicaRequirement={(name) => { setEditing(reqs.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
         onReplicaRequirementDraft={setEditing}
-        onSaveReplicaRequirement={() => setLast('保存副本要求')}
-        onCancelReplicaRequirement={() => { setEditing(undefined); setLast('取消') }}
-        onDeleteReplicaRequirement={editing && replicaRequirements.some((x) => x.name === editing.name) ? () => { setEditing(undefined); setLast(`删除副本要求 ${editing.name}`) } : undefined}
+        onSaveReplicaRequirement={() => {
+          if (editing && editing.name && !reqs.some((x) => x.name === editing.name)) setReqs([...reqs, editing])
+          if (fillsIn && draft && editing) setDraft({ ...draft, [fillsIn]: editing.name })
+          setEditing(undefined)
+          setFillsIn(undefined)
+          setLast('保存副本要求')
+        }}
+        onCancelReplicaRequirement={() => { setEditing(undefined); setFillsIn(undefined); setLast('取消') }}
+        onDeleteReplicaRequirement={editing && reqs.some((x) => x.name === editing.name) ? () => { setEditing(undefined); setLast(`删除副本要求 ${editing.name}`) } : undefined}
         onEditRules={(dir) => setLast(`编辑 ${dir} 的新文件规则`)}
         onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
         onDeleteRules={(dir) => setLast(`删除失效的规则 ${dir}`)}
@@ -210,8 +222,8 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
 export function TasksStory({ data }: { data: TasksData }) {
   const [last, setLast] = useState('')
   return (
-    <Framed active="tasks" badges={data.check.corrupt + data.check.missing > 0 ? { tasks: 1 } : {}} last={last}>
-      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
+    <Framed active="tasks" badges={data.check.lostObjects > 0 || data.repairPaused.length > 0 || data.quarantined.length > 0 ? { tasks: 1 } : {}} last={last}>
+      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(ids) => setLast(`删除被隔离的副本 ${ids.length} 份（先弹出确认）：${ids.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
     </Framed>
   )
 }

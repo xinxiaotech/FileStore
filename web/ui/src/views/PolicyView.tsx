@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { date, size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
 import { tagsText } from '../model/tag'
@@ -34,6 +34,12 @@ export interface PolicyViewProps {
   /** 删除正在编辑的绑定；新建的绑定和文件系统级设置不给。 */
   onDelete?: () => void
   onNewReplicaRequirement: () => void
+  /** 在编辑区的下拉框里选了“新建副本要求…”：打开下面的副本要求编辑器，保存后填回这一项。 */
+  onNewReplicaRequirementFor: (part: RequirementPart) => void
+  /** 正在新建的副本要求保存后要填回编辑区的哪一项；不是从下拉框来的为空。 */
+  replicaRequirementFor?: RequirementPart
+  /** 编辑文件系统级设置时，备用存储位置的选择器现在匹配到的存储位置。 */
+  fallbackMatched?: string[]
   onEditReplicaRequirement: (name: string) => void
   /** 正在编辑的副本要求；没有就不显示编辑区。 */
   replicaRequirementDraft?: ReplicaRequirement
@@ -50,6 +56,12 @@ export interface PolicyViewProps {
   /** 把一条失效的规则重新设到另一个目录上。 */
   onReattachRules: (dir: string) => void
 }
+
+/** 编辑区里选副本要求的三处。 */
+export type RequirementPart = 'placement' | 'readCache' | 'writeCache'
+const REQUIREMENT_PART_LABEL: Record<RequirementPart, string> = { placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }
+/** 下拉框里“新建副本要求…”的值；副本要求的名字不会是它。 */
+const NEW_REQUIREMENT = '__new__'
 
 const PARTS: { key: keyof PolicyParts; label: string }[] = [
   { key: 'placement', label: '预期位置' },
@@ -80,7 +92,8 @@ export function PolicyView(p: PolicyViewProps) {
   const find = (name: string) => p.replicaRequirements.find((x) => x.name === name)
   const fs = p.draftTarget === 'fs'
   const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.fsLevel.builtin[k]}）。` : '不设置：由排在后面的绑定或文件系统级设置决定。')
-  const options = p.replicaRequirements.map((x) => ({ value: x.name, label: x.name }))
+  const options = [...p.replicaRequirements.map((x) => ({ value: x.name, label: x.name })), { value: NEW_REQUIREMENT, label: '新建副本要求…' }]
+  const pick = (part: RequirementPart) => (v: string) => (v === NEW_REQUIREMENT ? p.onNewReplicaRequirementFor(part) : set(part, v))
   const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
   const orphans = p.newFileRules.filter((x) => x.orphanedAt !== undefined)
   const rulesOf = (x: NewFileRules) => (
@@ -173,6 +186,13 @@ export function PolicyView(p: PolicyViewProps) {
                 </tbody>
               </table>
             </div>
+            <div className="muted">
+              {p.fsLevel.fallback.selector
+                ? `备用存储位置：${p.fsLevel.fallback.selector}（现在匹配：${p.fsLevel.fallback.matched.join('、') || '没有'}）`
+                : '备用存储位置：不用。预期位置和写缓存凑不够保底份数时，写入会失败。'}
+              {p.fsLevel.onFallback && `现在有 ${p.fsLevel.onFallback.objectCount.toLocaleString()} 个 object（${size(p.fsLevel.onFallback.bytes)}）临时放在那里。`}
+              {' 在文件系统级设置里修改。'}
+            </div>
           </div>
         </Card>
 
@@ -184,16 +204,16 @@ export function PolicyView(p: PolicyViewProps) {
               {!fs && <TagsField label="文件标签条件" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
                 <PartSwitch offText={offText('placement')} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
-                  <Select label="用哪个副本要求" value={d.placement} options={options} onChange={(v) => set('placement', v)} />
+                  <Select label="用哪个副本要求" value={d.placement} options={options} onChange={pick('placement')} />
                   <Picked of={find(d.placement)} />
                 </PartSwitch>
                 <PartSwitch offText={offText('minCopies')} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
-                  <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
-                  <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
-                  <Note kind="info">大于预期位置最多能凑出的份数时，按能凑出的算。但存储位置离线或写满、一时凑不够时不会自动降低，写入会失败。</Note>
+                  <CountField label="至少保有几份" min={1} allowAll={false} value={d.minCopies} onChange={(v) => set('minCopies', v === 'all' ? 1 : v)} hint="持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
+                  <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份。没有这个标签的存储位置各算一份：每个存储位置本来就是独立的设备时不用打；同一块物理盘上的多个存储位置要打上相同的标签。" />
+                  <Note kind="info">预期位置和写缓存凑不够时（包括存储位置离线或写满），用备用存储位置补；还凑不够，写入会失败，不会悄悄少存。</Note>
                 </PartSwitch>
                 <PartSwitch offText={offText('read')} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
-                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到的数据不在所选副本要求的存储位置上时，在后台按它建缓存副本，过了有效期淘汰。" />
+                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={pick('readCache')} hint="读到的数据不在所选副本要求的存储位置上时，在后台按它建缓存副本，过了有效期淘汰。" />
                   {d.readCache && (
                     <>
                       <Picked of={find(d.readCache)} />
@@ -203,7 +223,7 @@ export function PolicyView(p: PolicyViewProps) {
                 </PartSwitch>
                 <PartSwitch offText={offText('write')} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
                   <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就算写好，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
-                  <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
+                  <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={pick('writeCache')} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。写缓存的存储位置不接收新数据时（写满、触到保留空间、离线），改为直接写持久副本。" />
                   {d.writeCache && (
                     <>
                       <Picked of={find(d.writeCache)} />
@@ -217,6 +237,12 @@ export function PolicyView(p: PolicyViewProps) {
                   <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                 </PartSwitch>
               </div>
+              {fs && (
+                <div className="stack" style={{ gap: 6 }}>
+                  <Field label="备用存储位置" mono value={d.fallback} onChange={(v) => set('fallback', v)} placeholder="留空表示不用" hint="预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后回收。留空时凑不够就写入失败。填存储位置标签（键=值），或直接点名存储位置；不会自动包括以后新加的存储位置，除非标签正好符合。" />
+                  {d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
+                </div>
+              )}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               {p.preview && (
                 <div className="stack preview" style={{ gap: 14 }}>
@@ -265,7 +291,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} />}
           </div>
         </Card>
 
@@ -306,10 +332,14 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: { d: ReplicaRequirement; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void }) {
+function ReplicaRequirementEditor({ d, fillsIn, onChange, onSave, onCancel, onDelete }: { d: ReplicaRequirement; fillsIn?: string; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
+  const box = useRef<HTMLDivElement>(null)
+  // 从上面的下拉框跳过来的：滚到编辑器这里。
+  useEffect(() => { if (fillsIn) box.current?.scrollIntoView({ block: 'nearest' }) }, [fillsIn])
   return (
-    <div className="stack" style={{ gap: 14, paddingTop: 16 }}>
+    <div ref={box} className="stack" style={{ gap: 14, paddingTop: 16 }}>
+      {fillsIn && <Note kind="info">{`保存后会填到上面正在编辑的“${fillsIn}”里。`}</Note>}
       <Field label="名称" value={d.name} onChange={(v) => onChange({ ...d, name: v })} />
       {d.clauses.map((r, i) => (
         <div key={i} className="stack" style={{ gap: 6 }}>
@@ -322,7 +352,7 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: {
           <Matched c={r} />
         </div>
       ))}
-      <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
+      <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。</Note>
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
         {onDelete && <button type="button" className="btn danger" disabled={d.usedBy.length > 0} onClick={onDelete}>删除这个副本要求</button>}

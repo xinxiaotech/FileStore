@@ -25,12 +25,19 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
       <div className="stack">
         {d.quickStart && (
           <Card title="快速开始">
-            <div className="row" style={{ gap: 10 }}>
+            <div className="stack" style={{ gap: 12 }}>
               {d.quickStart.map((s, i) => (
-                <Chip key={s.text} kind={s.done ? 'ok' : 'info'}>{`${'①②③④⑤'[i]} ${s.done ? '已' : ''}${s.text}`}</Chip>
+                <div key={s.text} className="row" style={{ alignItems: 'flex-start', flexWrap: 'nowrap', gap: 12 }}>
+                  <Chip kind={s.done ? 'ok' : 'info'}>{`${'①②③④⑤'[i]} ${s.done ? '已完成' : '待完成'}`}</Chip>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div>{s.text}</div>
+                    {!s.done && s.detail && <div className="muted">{s.detail}</div>}
+                  </div>
+                  {!s.done && s.actions?.map((a) => <button key={a.label} type="button" className="btn small" onClick={() => onGo(a.page)}>{a.label}</button>)}
+                </div>
               ))}
             </div>
-            <p className="muted" style={{ marginTop: 10 }}>全部完成后这个清单自动收起。只有一个存储位置时，页面会提示文件只有一份副本。</p>
+            <p className="muted" style={{ marginTop: 10 }}>全部完成后这个清单自动收起。</p>
           </Card>
         )}
         <div className="grid4">

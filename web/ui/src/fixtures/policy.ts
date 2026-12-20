@@ -22,7 +22,7 @@ export const bindings: BindingRow[] = [
   { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'unmet', files: 664 } },
   { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { read: '不建缓存' }, fileCount: 912, placement: null },
   { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, placement: null },
-  { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, placement: null },
+  { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '2 份，按 disk 计' }, fileCount: 0, placement: null },
 ]
 
 export const fsLevel: FsLevelSettings = {
@@ -36,6 +36,9 @@ export const fsLevel: FsLevelSettings = {
   fromBuiltin: ['minCopies', 'write', 'form'],
   builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部', form: 'object 最大 8 MiB' },
   fileCount: 61204,
+  // 默认不用备用存储位置。
+  fallback: { selector: '', matched: [] },
+  onFallback: null,
 }
 
 export const newFileRules: NewFileRules[] = [
@@ -78,6 +81,7 @@ export const draftRecording: BindingDraft = {
   writeTtl: { value: 3, unit: 'day' },
   setForm: false,
   objectMax: { value: 8, unit: 'MiB' },
+  fallback: '',
   compress: false,
   encrypt: false,
 }
@@ -91,9 +95,10 @@ export const draftFs: BindingDraft = {
   setRead: true,
   readCache: 'SSD 一份',
   readTtl: { value: 7, unit: 'day' },
+  fallback: 'media=ssd',
 }
 
-/** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存。 */
+/** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存；凑不够的部分靠写缓存和备用存储位置，都没有时写入会失败。 */
 export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: 2, countBy: 'disk' }
 
 /** 写回缓存：同时写 0 份持久副本，写缓存写成就算写好，有持久性窗口。 */
@@ -109,7 +114,7 @@ export const draftWriteCache: BindingDraft = {
 /** draftWriteCache 按当前存储位置算出的提示。 */
 export const writeCacheNotes: DraftNote[] = [
   { kind: 'warn', text: '写好时还没有持久副本：写缓存“SSD 一份”独自就达到了保底份数（1 份），数据先只在内置 SSD 上，复制出持久副本之前这块盘坏了就会丢。要避免，把保底份数调到 2 份。' },
-  { kind: 'warn', text: '内置 SSD 现在触到保留空间，暂时不接收新数据：保存后这些文件的写入会因空间不足失败，直到它空出来。' },
+  { kind: 'warn', text: '内置 SSD 现在触到保留空间，暂时不接收新数据：在它空出来之前，这些文件的写入不经过写缓存，直接写持久副本，会慢一些。' },
 ]
 
 /** 没有写缓存却同时写 0 份持久副本：什么都没写，不能保存。 */
@@ -135,7 +140,7 @@ export const preview: PolicyPreview = {
 
 export const previewConflict: PolicyPreview = {
   ...preview,
-  conflict: '保底份数要 2 份（按 disk 计），而预期位置“只存一份”最多凑出 1 份。会按 1 份处理，不会让写入失败。',
+  conflict: '保底份数要 2 份（按 disk 计），预期位置“只存一份”只放 1 份，多出的 1 份要靠写缓存或备用存储位置。现在没有设置备用存储位置：写缓存所在的内置 SSD 不接收新数据时，这些文件的写入会失败，不会悄悄只存 1 份。',
 }
 
 /** 把原始录像也放到“异地”：两块盘上已经各有一份（文件系统级的“保留”），还要往网盘复制一份，网盘放不下。 */

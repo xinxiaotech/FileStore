@@ -11,7 +11,7 @@ export interface Scenario {
   phase: VerifyPhase
   /** 已核对的比例（running、cancelled 用）。 */
   progress?: number
-  /** 示意数据里外置盘 WD-8T 是离线的；这里让它在线，才有“全部无误”和“可修复”的样子。 */
+  /** 示意数据里外置盘 WD-8T 是离线的；这里让它在线，才有“全部无误”和“已自动修复”的样子。 */
   allOnline?: boolean
   /** 哪些副本有问题：tile 编号、这一格里第几个 object、第几个副本。 */
   faults?: (tile: number, obj: number, rep: number) => 'missing' | 'corrupt' | undefined
@@ -54,7 +54,7 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
   const problems: VerifyProblem[] = []
   const counts = { ok: 0, corrupt: 0, missing: 0, unreachable: 0 }
   const unreachableAt = new Set<string>()
-  let removed = 0
+  let quarantined = 0
   items.forEach((it, i) => {
     if (i >= doneN) {
       state.set(it, i === doneN && sc.phase === 'running' ? 'checking' : 'pending')
@@ -64,15 +64,17 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
     if (b === 'ok') counts.ok++
     else if (b === 'unreachable') { counts.unreachable++; unreachableAt.add(it.rep.location) }
     else {
-      if (sc.phase === 'repaired' && repairable(it)) {
-        removed++
-        state.set(it, 'removed')
-        return
-      }
       if (b === 'corrupt') counts.corrupt++
       else counts.missing++
+      // 核对完才修复（修复前会重新核对一次）：完成时可修复的已被隔离。
+      const q = sc.phase === 'done' && repairable(it)
       const waiting = !repairable(it) && items.some((o) => o.tile === it.tile && o.objIdx === it.objIdx && base(o) === 'unreachable')
-      problems.push({ tile: it.tile, objectId: it.obj.id, location: it.rep.location, state: b as 'missing' | 'corrupt', repairable: repairable(it), waiting })
+      problems.push({ tile: it.tile, objectId: it.obj.id, location: it.rep.location, state: b as 'missing' | 'corrupt', quarantined: q, waiting })
+      if (q) {
+        quarantined++
+        state.set(it, 'quarantined')
+        return
+      }
     }
     state.set(it, b)
   })
@@ -86,7 +88,7 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
     counts,
     unreachableAt: [...unreachableAt],
     problems,
-    removed,
+    quarantined,
   }
   const tile = (i: number): TileDetail => {
     const d = details.get(i) ?? blob.tile(i)
