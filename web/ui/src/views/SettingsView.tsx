@@ -45,7 +45,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
                 rows={[
                   ['路径', <span className="mono" key="p">{m.path}</span>],
                   ['大小', size(m.size)],
-                  ['完整性', m.integrity],
+                  ['数据库自检', m.integrity],
                   ['上次备份', m.lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <span key="b"><Chip kind={now - m.lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.lastBackup)}前`}</Chip> {m.backupTarget && <span className="muted">→ {m.backupTarget}</span>}</span>],
                 ]}
               />
