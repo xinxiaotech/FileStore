@@ -109,6 +109,7 @@ export const draftWriteCache: BindingDraft = {
 /** draftWriteCache 按当前存储位置算出的提示。 */
 export const writeCacheNotes: DraftNote[] = [
   { kind: 'warn', text: '写好时还没有持久副本：写缓存“SSD 一份”独自就达到了保底份数（1 份），数据先只在内置 SSD 上，复制出持久副本之前这块盘坏了就会丢。要避免，把保底份数调到 2 份。' },
+  { kind: 'warn', text: '内置 SSD 现在触到保留空间，暂时不接收新数据：保存后这些文件的写入会因空间不足失败，直到它空出来。' },
 ]
 
 /** 没有写缓存却同时写 0 份持久副本：什么都没写，不能保存。 */
