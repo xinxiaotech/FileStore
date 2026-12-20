@@ -69,12 +69,13 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
               <div className="grid4">
-                {([['无误', c.good], ['有问题', c.corrupt], ['丢失', c.lost], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
+                {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
                   <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
                 ))}
               </div>
-              {c.lost > 0 && <Note kind="bad"><b>{c.lost} 个 object 丢失</b>：所有副本都坏了或没了，数据已无法找回，只能从备份找回。先检查元数据库是否完好，再下结论。</Note>}
-              {c.corrupt > 0 && <Note kind="info">{c.corrupt} 个副本有问题，但各有一份无误的副本，可修复：坏副本的记录移除、文件交待删除表，再由调和器补回。</Note>}
+              <span className="muted">上面按副本计。</span>
+              {c.lostObjects > 0 && <Note kind="bad"><b>{c.lostObjects} 个 object 丢失</b>：没有任何一份好副本，也没有接入不上的副本，数据已无法找回，只能从备份恢复。先检查元数据库是否完好，再下结论。</Note>}
+              {c.repairable > 0 && <Note kind="info">{c.repairable} 份损坏或丢失的副本可以修复（它们的 object 另有一份好副本）：移除坏副本的记录、文件交给待删除，再由调和器补回。</Note>}
               {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>

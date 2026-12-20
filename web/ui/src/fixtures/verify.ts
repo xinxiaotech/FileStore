@@ -52,7 +52,7 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
 
   const state = new Map<Item, ReplicaCheck>()
   const problems: VerifyProblem[] = []
-  const counts = { ok: 0, bad: 0, unreachable: 0 }
+  const counts = { ok: 0, corrupt: 0, missing: 0, unreachable: 0 }
   const unreachableAt = new Set<string>()
   let removed = 0
   items.forEach((it, i) => {
@@ -64,13 +64,15 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
     if (b === 'ok') counts.ok++
     else if (b === 'unreachable') { counts.unreachable++; unreachableAt.add(it.rep.location) }
     else {
-      counts.bad++
       if (sc.phase === 'repaired' && repairable(it)) {
         removed++
         state.set(it, 'removed')
         return
       }
-      problems.push({ tile: it.tile, objectId: it.obj.id, location: it.rep.location, state: b as 'missing' | 'corrupt', repairable: repairable(it) })
+      if (b === 'corrupt') counts.corrupt++
+      else counts.missing++
+      const waiting = !repairable(it) && items.some((o) => o.tile === it.tile && o.objIdx === it.objIdx && base(o) === 'unreachable')
+      problems.push({ tile: it.tile, objectId: it.obj.id, location: it.rep.location, state: b as 'missing' | 'corrupt', repairable: repairable(it), waiting })
     }
     state.set(it, b)
   })

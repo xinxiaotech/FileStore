@@ -20,7 +20,7 @@ export const tasksBusy: TasksData = {
     ],
     blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },
-  check: { good: 118_402, corrupt: 3, lost: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
+  check: { good: 118_402, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
   boost: { level: 'none', scope: null, timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
@@ -35,13 +35,13 @@ export const tasksIdle: TasksData = {
   running: [],
   queued: 0,
   reclaim: { ...tasksBusy.reclaim, blocked: null },
-  check: { ...tasksBusy.check, corrupt: 0, repairable: 0, unreachable: 0, unreachableLocation: null, lost: 0 },
+  check: { ...tasksBusy.check, corrupt: 0, missing: 0, repairable: 0, unreachable: 0, unreachableLocation: null, lostObjects: 0 },
 }
 
-/** 检查发现有丢失的 object：所有副本都坏了或没了。 */
+/** 检查发现 5 份副本有问题：3 份可修复；另外 2 份所在的 object 没有好副本，已丢失。 */
 export const tasksLoss: TasksData = {
   ...tasksIdle,
-  check: { good: 118_402, corrupt: 5, lost: 2, unreachable: 0, at: NOW - 3600_000, repairable: 3, unreachableLocation: null },
+  check: { good: 118_402, corrupt: 4, missing: 1, lostObjects: 2, unreachable: 0, at: NOW - 3600_000, repairable: 3, unreachableLocation: null },
 }
 
 /** 加速模式已开：延迟落盘。 */

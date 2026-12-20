@@ -19,7 +19,9 @@ const hex = (id: string) => id.slice(0, 6)
 export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
   const { phase, plan, done, counts, problems, unreachableAt, removed } = run
   const fixable = problems.filter((p) => p.repairable)
-  const lost = new Set(problems.filter((p) => !p.repairable).map((p) => p.objectId))
+  const lost = new Set(problems.filter((p) => !p.repairable && !p.waiting).map((p) => p.objectId))
+  const waiting = new Set(problems.filter((p) => p.waiting).map((p) => p.objectId))
+  const bad = counts.corrupt + counts.missing
   const percent = plan.replicaCount === 0 ? 0 : Math.round((done / plan.replicaCount) * 100)
   return (
     <Card title="完整性检查" right={phase === 'running' ? <Chip kind="info">核对中</Chip> : undefined}>
@@ -52,11 +54,12 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
           <>
             <div className="row" style={{ gap: 8 }}>
               <Chip kind="ok">无误 {counts.ok}</Chip>
-              <Chip kind={counts.bad > 0 ? 'bad' : 'mute'}>有问题 {counts.bad}</Chip>
+              <Chip kind={counts.corrupt > 0 ? 'bad' : 'mute'}>损坏 {counts.corrupt}</Chip>
+              <Chip kind={counts.missing > 0 ? 'bad' : 'mute'}>丢失 {counts.missing}</Chip>
               <Chip kind={counts.unreachable > 0 ? 'warn' : 'mute'}>接入不上 {counts.unreachable}</Chip>
               {counts.unreachable > 0 && <UnreachableTip />}
             </div>
-            {phase === 'done' && counts.bad === 0 && counts.unreachable === 0 && <div className="muted">所有副本的大小和校验和都对得上。</div>}
+            {phase === 'done' && bad === 0 && counts.unreachable === 0 && <div className="muted">所有副本的大小和校验和都对得上。</div>}
             {counts.unreachable > 0 && (
               <Note kind="warn">{counts.unreachable} 份副本所在的 <b>{unreachableAt.join('、')}</b> 暂时读不到（离线、需要登录或出错），没有核对，也不能说它们有没有问题。恢复之后再核对。</Note>
             )}
@@ -78,7 +81,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
                   {' · object '}<span className="mono">{hex(p.objectId)}</span>
                   <span className="muted" style={{ display: 'block' }}>{p.location}</span>
                 </span>
-                <span className="muted">{phase === 'running' ? '' : p.repairable ? '可修复' : '无法修复'}</span>
+                <span className="muted">{phase === 'running' ? '' : p.repairable ? '可修复' : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
               </div>
             ))}
             {problems.length > SHOWN && <div className="muted" style={{ marginTop: 6 }}>还有 {problems.length - SHOWN} 条。</div>}
@@ -87,7 +90,12 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
 
         {lost.size > 0 && (
           <Note kind="bad">
-            <b>{lost.size} 个 object 无法修复</b>：它们没有另一份完好的副本（或另一份接入不上），不会动任何记录。数据只能从备份找回；读取这部分文件会失败。
+            <b>{lost.size} 个 object 丢失</b>：没有任何一份完好的副本，也没有接入不上的副本，数据已无法找回，只能从备份恢复；读取这部分文件会失败。不会动任何记录。
+          </Note>
+        )}
+        {waiting.size > 0 && (
+          <Note kind="warn">
+            <b>{waiting.size} 个 object 暂时无法修复</b>：读到的副本有问题，另一份所在的存储位置接入不上。等它恢复后再核对；在那之前不会动任何记录。
           </Note>
         )}
 

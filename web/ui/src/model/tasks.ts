@@ -20,13 +20,17 @@ export interface ReclaimPreview {
   blocked: { location: string; itemCount: number } | null
 }
 
+/** 上次完整性检查：前四项按副本计（好、损坏、丢失、接入不上），lostObjects 按 object 计。 */
 export interface CheckResult {
   good: number
   corrupt: number
-  lost: number
+  missing: number
   unreachable: number
+  /** 没有任何好副本、也没有接入不上的副本的 object：数据已无法找回。 */
+  lostObjects: number
   /** 上次检查是什么时候（毫秒时间戳）。 */
   at: number | null
+  /** 损坏或丢失的副本里，这个 object 另有一份好副本、因而可以修复的。 */
   repairable: number
   unreachableLocation: string | null
 }
