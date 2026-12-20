@@ -33,17 +33,20 @@ export interface ReplicaRequirement {
   usedBy: number
 }
 
-/** 策略的五个部分。绑定里没有给出的部分是 undefined，由排在后面的绑定或文件系统级设置决定。 */
+/**
+ * 策略的五个部分，每部分是放在表格一格里的短摘要（十来个字，例如“只写写缓存 SSD 一份”），完整设置在编辑区里看。
+ * 绑定里没有给出的部分是 undefined，由排在后面的绑定或文件系统级设置决定。
+ */
 export interface PolicyParts {
   /** 预期位置：副本要求的名字。 */
   placement?: string
-  /** 保底份数的一句话说明，例如“2 份，按 disk 计”。 */
+  /** 保底份数的短摘要，例如“2 份，按 disk 计”。 */
   minCopies?: string
-  /** 读策略的一句话说明。 */
+  /** 读策略的短摘要。 */
   read?: string
-  /** 写策略的一句话说明。 */
+  /** 写策略的短摘要。 */
   write?: string
-  /** 存储形态的一句话说明。 */
+  /** 存储形态的短摘要。 */
   form?: string
 }
 

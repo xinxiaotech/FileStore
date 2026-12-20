@@ -40,7 +40,7 @@ export const bindings: BindingRow[] = [
   { id: '1', condition: '类型=封面', parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, status: { kind: 'ok', text: '达成' } },
   { id: '2', condition: '重要度=高', parts: { placement: '保留', minCopies: '2 份，按 disk 计' }, fileCount: 20312, status: { kind: 'ok', text: '达成' } },
   { id: '3', condition: '类型=原始录像', parts: { placement: '只存一份' }, fileCount: 912, status: { kind: 'warn', text: '37 个未达成' } },
-  { id: '4', condition: '用途=录制', parts: { write: '同时写 0 份持久副本；写缓存 SSD 一份 · 3 天' }, fileCount: 2752, status: { kind: 'ok', text: '达成' } },
+  { id: '4', condition: '用途=录制', parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, status: { kind: 'ok', text: '达成' } },
   { id: '5', condition: '用途=导入', parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, status: { kind: 'ok', text: '还没有文件' } },
 ]
 
@@ -97,6 +97,17 @@ export const draftRecording: BindingDraft = {
   objectMax: '64 MiB',
   compress: false,
   encrypt: false,
+}
+
+/** 编辑文件系统级设置：预期位置和读策略设置过，其余三部分用内置默认。没有文件标签条件。 */
+export const draftFs: BindingDraft = {
+  ...draftRecording,
+  condition: '',
+  setPlacement: true,
+  placement: '保留',
+  setRead: true,
+  readCache: 'SSD 一份',
+  readTtl: '7 天',
 }
 
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存。 */

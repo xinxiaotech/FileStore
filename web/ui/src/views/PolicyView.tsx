@@ -10,8 +10,10 @@ export interface PolicyViewProps {
   fsLevel: FsLevelSettings
   replicaRequirements: ReplicaRequirement[]
   newFileRules: NewFileRules[]
-  /** 正在编辑的绑定；没有就不显示编辑区。 */
+  /** 正在编辑的绑定或文件系统级设置；没有就不显示编辑区。 */
   draft?: BindingDraft
+  /** 编辑的是一条绑定，还是文件系统级设置。文件系统级设置没有文件标签条件，不设置的部分用内置默认。默认是绑定。 */
+  draftTarget?: 'binding' | 'fs'
   /** 正在编辑的是哪条绑定，例如“第 3 条”；新建时为空。 */
   draftLabel?: string
   /** 正在编辑的绑定按当前存储位置算出的提示，例如持久性窗口、没有写缓存却同时写 0 份；没有就是空。 */
@@ -25,6 +27,8 @@ export interface PolicyViewProps {
   onMove: (id: string, by: -1 | 1) => void
   onSave: () => void
   onCancel: () => void
+  /** 删除正在编辑的绑定；新建的绑定和文件系统级设置不给。 */
+  onDelete?: () => void
   onNewReplicaRequirement: () => void
   onEditReplicaRequirement: (name: string) => void
   /** 正在编辑的副本要求；没有就不显示编辑区。 */
@@ -32,6 +36,8 @@ export interface PolicyViewProps {
   onReplicaRequirementDraft: (d: ReplicaRequirement) => void
   onSaveReplicaRequirement: () => void
   onCancelReplicaRequirement: () => void
+  /** 删除正在编辑的副本要求；新建的不给。还被引用时按钮不可点。 */
+  onDeleteReplicaRequirement?: () => void
   onEditRules: (dir: string) => void
   /** 对这个目录下已有的文件按规则打一遍标签。 */
   onApplyRules: (dir: string) => void
@@ -55,11 +61,11 @@ const ORPHANS_SHOWN = 3
 
 const unset = <span className="muted">—</span>
 
-function PartSwitch(p: { label: string; on: boolean; onChange: (v: boolean) => void; children: ReactNode }) {
+function PartSwitch(p: { label: string; on: boolean; offText: string; onChange: (v: boolean) => void; children: ReactNode }) {
   return (
     <div className="stack" style={{ gap: 12 }}>
       <Check label={<b>{`设置${p.label}`}</b>} checked={p.on} onChange={p.onChange} />
-      {p.on ? p.children : <span className="muted">不设置：由排在后面的绑定或文件系统级设置决定。</span>}
+      {p.on ? p.children : <span className="muted">{p.offText}</span>}
     </div>
   )
 }
@@ -68,6 +74,8 @@ export function PolicyView(p: PolicyViewProps) {
   const d = p.draft
   const set = <K extends keyof BindingDraft>(k: K, v: BindingDraft[K]) => d && p.onDraft({ ...d, [k]: v })
   const find = (name: string) => p.replicaRequirements.find((x) => x.name === name)
+  const fs = p.draftTarget === 'fs'
+  const offText = fs ? '不设置：用内置默认。' : '不设置：由排在后面的绑定或文件系统级设置决定。'
   const options = p.replicaRequirements.map((x) => ({ value: x.name, label: x.name }))
   const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
   const orphans = p.newFileRules.filter((x) => x.orphanedAt !== undefined)
@@ -122,7 +130,7 @@ export function PolicyView(p: PolicyViewProps) {
                   <tr>
                     <th>顺序</th><th>文件标签</th>
                     {PARTS.map((x) => <th key={x.key}>{x.label}</th>)}
-                    <th>命中的文件</th><th>状态</th><th />
+                    <th>命中的文件</th><th />
                   </tr>
                 </thead>
                 <tbody>
@@ -137,14 +145,18 @@ export function PolicyView(p: PolicyViewProps) {
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>{r.condition}</td>
                       {PARTS.map((x) => <td key={x.key} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
-                      <td>{r.fileCount.toLocaleString()}</td>
-                      <td><Chip kind={r.status.kind}>{r.status.text}</Chip></td>
+                      <td>
+                        <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
+                          {r.fileCount.toLocaleString()}
+                          <Chip kind={r.status.kind}>{r.status.text}</Chip>
+                        </div>
+                      </td>
                       <td><button type="button" className="btn small" onClick={() => p.onEdit(r.id)}>编辑</button></td>
                     </tr>
                   ))}
                   <tr>
                     <td><b>最后</b></td>
-                    <td>文件系统级设置</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
                     {PARTS.map((x) => (
                       <td key={x.key}>
                         {p.fsLevel.parts[x.key]}
@@ -152,7 +164,6 @@ export function PolicyView(p: PolicyViewProps) {
                       </td>
                     ))}
                     <td>{p.fsLevel.fileCount.toLocaleString()}</td>
-                    <td />
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
@@ -163,27 +174,30 @@ export function PolicyView(p: PolicyViewProps) {
 
         {d && (
           <Card
-            title={`绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
-            right={
-              <>
-                <button type="button" className="btn small" onClick={p.onCancel}>取消</button>
-                <button type="button" className="btn small primary" disabled={p.draftNotes?.some((x) => x.kind === 'bad')} onClick={p.onSave}>保存</button>
-              </>
-            }
+            title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
           >
             <div className="stack">
-              <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />
+              {!fs && <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
-                <PartSwitch label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
+                <PartSwitch offText={offText} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个副本要求" value={d.placement} options={options} onChange={(v) => set('placement', v)} />
                   <Picked of={find(d.placement)} />
                 </PartSwitch>
-                <PartSwitch label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
+                <PartSwitch offText={offText} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
                   <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入时达到它才回报；淘汰缓存、回收多余的副本都不会让副本少于它。" />
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
                   <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
                 </PartSwitch>
-                <PartSwitch label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
+                <PartSwitch offText={offText} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
+                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到这里没有副本的数据时，在后台建一份缓存副本。" />
+                  {d.readCache && (
+                    <>
+                      <Picked of={find(d.readCache)} />
+                      <Field label="读缓存有效期" value={d.readTtl} onChange={(v) => set('readTtl', v)} hint="从最后一次读取起算：读到读缓存这里的副本时续期，写缓存写下的也算。" />
+                    </>
+                  )}
+                </PartSwitch>
+                <PartSwitch offText={offText} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
                   <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
                   {d.writeCache && (
@@ -193,22 +207,19 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                <PartSwitch label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
-                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到这里没有副本的数据时，在后台建一份缓存副本。" />
-                  {d.readCache && (
-                    <>
-                      <Picked of={find(d.readCache)} />
-                      <Field label="读缓存有效期" value={d.readTtl} onChange={(v) => set('readTtl', v)} hint="从最后一次读取起算：读到读缓存这里的副本时续期，写缓存写下的也算。" />
-                    </>
-                  )}
-                </PartSwitch>
-                <PartSwitch label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
+                <PartSwitch offText={offText} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
                   <Field label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
                   <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
                   <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                 </PartSwitch>
               </div>
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
+              <div className="row">
+                {p.onDelete && !fs && <button type="button" className="btn danger" onClick={p.onDelete}>删除这条绑定</button>}
+                <span style={{ flex: 1 }} />
+                <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+                <button type="button" className="btn primary" disabled={p.draftNotes?.some((x) => x.kind === 'bad')} onClick={p.onSave}>保存</button>
+              </div>
             </div>
           </Card>
         )}
@@ -241,7 +252,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} />}
           </div>
         </Card>
 
@@ -282,7 +293,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: ReplicaRequirement; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void }) {
+function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: { d: ReplicaRequirement; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
   return (
     <div className="stack" style={{ gap: 14, paddingTop: 16 }}>
@@ -301,10 +312,12 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: Replic
       <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
+        {onDelete && <button type="button" className="btn danger" disabled={d.usedBy > 0} onClick={onDelete}>删除这个副本要求</button>}
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" onClick={onCancel}>取消</button>
         <button type="button" className="btn primary" onClick={onSave}>保存</button>
       </div>
+      {onDelete && d.usedBy > 0 && <span className="muted">还有 {d.usedBy} 处在用（预期位置、读缓存或写缓存），改掉这些引用后才能删除。</span>}
     </div>
   )
 }
