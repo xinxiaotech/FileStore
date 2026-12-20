@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { date, size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
+import { clauseText } from './clause'
 import { Card, Check, Chip, CountField, Field, Note, PageHead, Pending, Select } from './parts'
 
 export interface PolicyViewProps {
@@ -48,12 +49,6 @@ const PARTS: { key: keyof PolicyParts; label: string }[] = [
   { key: 'form', label: '存储形态' },
 ]
 
-/** 一个副本要求条目写成一句话。 */
-export function clauseText(r: ReplicaRequirementClause): string {
-  const count = r.n === 'all' ? '每个各一份' : `${r.n} 份`
-  const where = r.selector ? `放在 ${r.selector}` : '放在任意存储位置'
-  return `${count}，${where}${r.spreadBy ? `，${r.spreadBy} 相同的至多一份` : ''}`
-}
 
 /** 失效的规则不超过这么多条时直接列出，更多就折叠。 */
 const ORPHANS_SHOWN = 3

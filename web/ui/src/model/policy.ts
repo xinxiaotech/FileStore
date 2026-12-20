@@ -15,6 +15,16 @@ export interface ReplicaRequirementClause {
   matched: string[]
 }
 
+/** 条目本身：份数、选择器、分散键，不带“现在匹配到谁”。 */
+export type Clause = Pick<ReplicaRequirementClause, 'n' | 'selector' | 'spreadBy'>
+
+/** 某个副本要求里的一个条目，用在别的页面提到它时（例如存储位置匹配到的条目）。 */
+export interface ClauseRef {
+  /** 副本要求的名字。 */
+  requirement: string
+  clause: Clause
+}
+
 /** 起了名字的一组条目，被预期位置、读缓存、写缓存引用。 */
 export interface ReplicaRequirement {
   name: string

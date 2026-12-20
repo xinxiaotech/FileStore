@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { size } from '../format'
 import type { LocationInfo } from '../model/location'
+import type { ClauseRef } from '../model/policy'
+import { clauseRefText } from './clause'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
@@ -142,7 +144,7 @@ export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string
 /** 启用前预览：会向它复制多少数据，用户确认后才生效。 */
 export function EnablePreviewDialog(p: {
   l: LocationInfo
-  rows: { requirement: string; objectCount: number; bytes: number }[]
+  rows: { ref: ClauseRef; objectCount: number; bytes: number }[]
   sources: string
   estimate: string
   onCancel: () => void
@@ -156,10 +158,10 @@ export function EnablePreviewDialog(p: {
       title="启用前预览"
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onConfirm}>确认并启用</button></>}
     >
-      <span className="muted">启用“{p.l.name}”后，这些要求会向它复制数据：</span>
+      <span className="muted">启用“{p.l.name}”后，这些副本要求会向它复制数据：</span>
       <table style={{ minWidth: 0 }}>
         <thead><tr><th>副本要求</th><th>object</th><th>数据量</th></tr></thead>
-        <tbody>{p.rows.map((r) => <tr key={r.requirement}><td>{r.requirement}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
+        <tbody>{p.rows.map((r) => <tr key={clauseRefText(r.ref)}><td>{clauseRefText(r.ref)}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
       </table>
       <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
       <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} />

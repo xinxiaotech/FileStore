@@ -12,6 +12,7 @@ import {
   type LocationInfo,
   type Observation,
 } from '../model/location'
+import { clauseRefText } from './clause'
 import { Bar, Card, Chip, Note, type Kind } from './parts'
 
 const INTENT_KIND: Record<Intent, Kind> = { pending: 'mute', enabled: 'ok', 'read-only': 'info', offline: 'mute', draining: 'info' }
@@ -135,7 +136,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dt>保留空间</dt>
             <dd className="row">{l.reserve == null ? '沿用全局' : size(l.reserve)}<button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
             <dt>匹配的副本要求</dt>
-            <dd>{l.matched.length ? l.matched.join('；') : <span className="muted">没有副本要求匹配到它</span>}</dd>
+            <dd>{l.matched.length ? l.matched.map(clauseRefText).join('；') : <span className="muted">没有副本要求匹配到它</span>}</dd>
           </dl>
           <div>
             <div className="label">容量</div>

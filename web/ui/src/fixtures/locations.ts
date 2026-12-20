@@ -1,10 +1,17 @@
 import type { LocationInfo } from '../model/location'
+import type { ClauseRef } from '../model/policy'
 
 const GiB = 1024 ** 3
 const TiB = 1024 ** 4
 
 /** 示意数据里的“现在”：固定下来，页面每次看起来都一样。 */
 export const NOW = Date.UTC(2026, 11, 15, 10, 0, 0)
+
+/** 机械硬盘都匹配到的两个条目。 */
+const hddMatched: ClauseRef[] = [
+  { requirement: '保留', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } },
+  { requirement: '只存一份', clause: { n: 1, selector: 'media=hdd', spreadBy: '' } },
+]
 const ago = (ms: number) => NOW - ms
 const HOUR = 3600_000
 const DAY = 24 * HOUR
@@ -33,7 +40,7 @@ export const ssd: LocationInfo = {
   reserve: 50 * GiB,
   objectCount: 41_220,
   bytes: 541 * GiB,
-  matched: ['读缓存 SSD 一份'],
+  matched: [{ requirement: 'SSD 一份', clause: { n: 1, selector: 'media=ssd', spreadBy: '' } }],
 }
 
 export const seagate: LocationInfo = {
@@ -51,7 +58,7 @@ export const seagate: LocationInfo = {
   bytes: 1.7 * TiB,
   uniqueBytes: 310 * GiB,
   uniqueFileCount: 9_204,
-  matched: ['保留：2 of media=hdd，分散于 disk', '只存一份：1 of media=hdd'],
+  matched: hddMatched,
 }
 
 export const wd8t: LocationInfo = {
@@ -70,7 +77,7 @@ export const wd8t: LocationInfo = {
   bytes: 5.7 * TiB,
   uniqueBytes: 4.2 * GiB,
   uniqueFileCount: 612,
-  matched: ['保留：2 of media=hdd，分散于 disk', '只存一份：1 of media=hdd'],
+  matched: hddMatched,
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
     { at: ago(6 * DAY), text: '离线 → 在线（用户上线）' },
@@ -94,7 +101,7 @@ export const cloud: LocationInfo = {
   reserve: null,
   objectCount: 18_330,
   bytes: 220 * GiB,
-  matched: ['异地：1 of media=cloud'],
+  matched: [{ requirement: '异地', clause: { n: 1, selector: 'media=cloud', spreadBy: '' } }],
   lastError: '登录已过期',
 }
 

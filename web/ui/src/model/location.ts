@@ -1,3 +1,5 @@
+import type { ClauseRef } from './policy'
+
 /**
  * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
  * 示意数据（fixtures）和将来的接口都按它来。
@@ -26,11 +28,11 @@ export interface LocationInfo {
   reserve: number | null
   objectCount: number
   bytes: number
-  /** 只有这里有副本的数据：位置不可用时读不到。 */
+  /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
   uniqueBytes: number
   uniqueFileCount: number
-  /** 匹配到这个存储位置的副本要求。 */
-  matched: string[]
+  /** 选择器匹配到这个存储位置的条目。 */
+  matched: ClauseRef[]
   history: { at: number; text: string }[]
   lastError: string | null
   /** 进行中的任务和排队的待删除项，一句话一条。 */
