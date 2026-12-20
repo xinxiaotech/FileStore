@@ -1,4 +1,5 @@
 import { get } from '../api'
+import { span } from '../format'
 
 /** 常驻进程和文件系统的整体状态（`/api/status`）。 */
 export interface Status {
@@ -32,9 +33,21 @@ export interface Status {
   tileSize: number | null
   /** 元数据库的结构版本。 */
   schemaVersion: number
+  /** 上次备份元数据库的时间（毫秒）和备份到的文件；没有备份过时都是 null。 */
+  backup: { last: number | null; target: string | null }
+  /** 这次启动以来最近一次检查元数据库的结果；没检查过是 null。 */
+  dbCheck: { at: number; ok: boolean; message: string } | null
+  /** 能不能从网页停止常驻进程。 */
+  canStop: boolean
 }
 
 export const getStatus = () => get<Status>('/api/status')
+
+/** 元数据库自检的结果写成一句话。 */
+export function dbCheckText(check: Status['dbCheck'], now: number): string {
+  if (!check) return '这次启动以来还没有检查过'
+  return check.ok ? `完好（${span(Math.max(0, now - check.at))}前检查）` : `有问题：${check.message}`
+}
 
 /** 还没有文件系统时，服务只提供创建页。 */
 export interface SetupInfo {

@@ -1,10 +1,13 @@
 import { date, size, span } from '../format'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
-import { Card, Check, Chip, Dialog, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
+import { useState } from 'react'
+import { Card, Check, Chip, Dialog, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
 
 export interface SettingsViewProps {
   data: SettingsData
   now: number
+  /** 给文件系统起名或改名。 */
+  onRename: () => void
   onBackup: () => void
   onVerify: () => void
   onRestore: () => void
@@ -18,7 +21,7 @@ export interface SettingsViewProps {
   onSave: () => void
 }
 
-export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, defaults: f, onDefaults, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const m = d.metadata
   const todo = <Pending state="未实现" />
@@ -31,7 +34,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
             <Kv
               label={110}
               rows={[
-                ['名称', <span key="n">{d.fs.name || '（没有起名字）'}<span className="muted" style={{ display: 'block' }}>只用来显示；起名或改名用命令行 <span className="mono">{'filestore fs name <名称>'}</span></span></span>],
+                ['名称', <span key="n" className="row" style={{ gap: 8 }}>{d.fs.name || <span className="muted">（没有起名字）</span>}<button type="button" className="btn small" onClick={onRename}>{d.fs.name ? '改名' : '起名'}</button></span>],
                 ['所有者', d.fs.owner == null ? '—' : <span key="o">{d.fs.owner}{d.fs.uid != null ? `（uid ${d.fs.uid}）` : ''} <span className="muted">新建的文件都归它</span></span>],
                 ['tile 大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
                 ['格式版本', d.fs.version],
@@ -148,6 +151,55 @@ export function WebdavHelpDialog(p: { address: string; enabled: boolean; auth: b
         <Note kind="info">现在没有开启，上面的地址连不上。启动服务时加 <span className="mono">--webdav</span> 才有（例如 <span className="mono">filestore serve --webdav</span>）；开不开由启动参数决定，不保存在元数据库里。</Note>
       )}
       <span className="muted">WebDAV 不区分用户：新建的文件都归文件系统的所有者。</span>
+    </Dialog>
+  )
+}
+
+/** 给文件系统起名或改名。名称只用来显示（外框、设置页），留空就是去掉名字。 */
+export function FsNameDialog(p: { name: string; busy?: boolean; error?: string; onCancel: () => void; onSave: (name: string) => void }) {
+  const [name, setName] = useState(p.name)
+  const next = name.trim()
+  return (
+    <Dialog
+      title={p.name ? '给文件系统改名' : '给文件系统起名'}
+      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" disabled={p.busy || next === p.name} onClick={() => p.onSave(next)}>{p.busy ? '正在保存…' : '保存'}</button></>}
+    >
+      <Field label="名称" value={name} onChange={setName} placeholder="例如：家里的文件" hint="只用来显示，方便认出是哪一个文件系统；留空就是不起名字。改名不影响文件和存储位置。" />
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
+  )
+}
+
+/**
+ * 立即备份元数据库：写到运行服务的机器上的一个文件。suggested 是先填好的路径；
+ * besideDb：这个路径和元数据库在同一个目录里（没有更好的建议时），提醒换到别的盘。
+ */
+export function BackupDialog(p: { host: string; suggested: string; besideDb?: boolean; busy?: boolean; error?: string; onCancel: () => void; onBackup: (path: string) => void }) {
+  const [path, setPath] = useState(p.suggested)
+  const next = path.trim()
+  return (
+    <Dialog
+      title="备份元数据库"
+      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" disabled={p.busy || !next} onClick={() => p.onBackup(next)}>{p.busy ? '正在备份…' : '备份'}</button></>}
+    >
+      <div>把元数据库现在的样子完整地写成一个文件，写完后检查它是否完好。服务照常运行，不用停。</div>
+      <Field label={`备份到（${p.host} 上的文件路径）`} value={path} onChange={setPath} mono hint="要写绝对路径；这个文件已经存在时不会覆盖，请换一个名字。" />
+      {p.besideDb && <Note kind="warn">先填的路径和元数据库在同一个目录里。备份最好放到另一块盘上：这块盘坏了，两份会一起丢。</Note>}
+      <span className="muted">备份里只有文件名、目录和文件在哪些存储位置的记录，不含文件内容。</span>
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
+  )
+}
+
+/** 停止常驻进程前的确认。mountCount：现在有几个挂载。 */
+export function StopDialog(p: { host: string; mountCount: number; busy?: boolean; onCancel: () => void; onStop: () => void }) {
+  return (
+    <Dialog
+      title="停止常驻进程？"
+      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn danger" disabled={p.busy} onClick={p.onStop}>{p.busy ? '正在停止…' : '停止'}</button></>}
+    >
+      <div>它会先把还没写完的数据写完{p.mountCount > 0 ? `、卸载 ${p.mountCount} 个挂载` : ''}，再退出。文件和存储位置里的数据不受影响。</div>
+      <Note kind="warn">停止之后这个网页、WebDAV 和挂载都不能用了，后台的补齐和回收也停下。要再用，得到 <b>{p.host}</b> 上重新启动服务（<span className="mono">filestore serve</span> 或 <span className="mono">filestore mount</span>）；网页上没法启动它。</Note>
     </Dialog>
   )
 }

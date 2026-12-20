@@ -28,7 +28,7 @@ export function useApp(): App {
  * 换页时顺便交代的一件事（例如从概览点“上传文件”：到文件页并打开文件选择）。
  * 目标页面挂载时取走，只生效一次。
  */
-export type Intent = 'upload' | 'add-location'
+export type Intent = 'upload' | 'add-location' | 'backup'
 let pending: Intent | undefined
 export const setIntent = (i: Intent) => {
   pending = i
