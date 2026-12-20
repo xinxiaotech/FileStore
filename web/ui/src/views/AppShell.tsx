@@ -2,7 +2,6 @@ import type { ReactNode } from 'react'
 import { dateTime } from '../format'
 import type { Connection, Notice } from '../model/fileOps'
 import type { DaemonInfo, FilesystemInfo, NavItem, PageId } from '../model/shell'
-import { Pending } from './parts'
 
 const ICON: Record<PageId, string> = {
   overview: 'M3 11l9-8 9 8M5 10v10h14V10',
@@ -40,7 +39,7 @@ export function AppShell(p: AppShellProps) {
           <div className="brand">FileStore</div>
           <div className="fsbox">
             <div className="small">文件系统</div>
-            <div className="fsname">{p.fs.name ?? <Pending state="未实现">名称</Pending>}</div>
+            <div className="fsname">{p.fs.name}</div>
             <div className="small mono">{p.fs.dbPath}</div>
           </div>
         </div>

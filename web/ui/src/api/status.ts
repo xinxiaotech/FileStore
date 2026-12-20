@@ -2,6 +2,13 @@ import { get } from '../api'
 
 /** 常驻进程和文件系统的整体状态（`/api/status`）。 */
 export interface Status {
+  /** 文件系统名称；没起过名字时是空串。 */
+  name: string
+  /** 所有者（根目录的属主）；取不到时为 null。 */
+  ownerUid: number | null
+  ownerGid: number | null
+  /** 创建时间（毫秒）；较早创建的文件系统没有记，为 null。 */
+  createdAt: number | null
   /** 还在内存里、没有存到盘上的字节数。 */
   dirtyBytes: number
   cacheOnlyObjectCount: number

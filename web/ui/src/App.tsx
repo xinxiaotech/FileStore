@@ -82,7 +82,7 @@ function Main() {
   return (
     <AppContext.Provider value={app}>
       <AppShell
-        fs={{ dbPath: s.dbPath }}
+        fs={{ name: s.name || '（没有起名字）', dbPath: s.dbPath }}
         nav={nav}
         active={route.page}
         daemon={{ host: s.host, web: s.listen, webdav: s.webdav ? '/dav/' : null, mountCount: s.mountCount }}
