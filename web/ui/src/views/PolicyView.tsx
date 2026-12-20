@@ -191,7 +191,7 @@ export function PolicyView(p: PolicyViewProps) {
                   <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
                 </PartSwitch>
                 <PartSwitch offText={offText} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
-                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到这里没有副本的数据时，在后台建一份缓存副本。" />
+                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到的数据不在所选副本要求的存储位置上时，在后台按它建缓存副本，过了有效期淘汰。" />
                   {d.readCache && (
                     <>
                       <Picked of={find(d.readCache)} />
