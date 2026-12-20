@@ -69,7 +69,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
         <div className="stack">
           <Card title="访问与登录" right={<Pending state="待决定">登录方案</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
-              <Kv label={110} rows={[['网页监听', d.access.listen], ['登录', d.access.auth ? '已设置' : '未设置'], ['WebDAV', d.access.webdav ? `已开启  ${d.access.webdav}` : '未开启']]} />
+              <Kv label={110} rows={[['网页监听', d.access.listen], ['登录', d.access.auth ? '已设置' : '未设置'], ['WebDAV', d.access.webdav ? `已开启 · ${d.access.webdav}` : '未开启']]} />
               <Note kind="info">
                 {d.access.auth
                   ? '已设置登录：所有请求（界面、接口、WebDAV）都要通过 HTTP Basic 认证。它在明文 HTTP 上不安全，请放在加密的代理之后。'

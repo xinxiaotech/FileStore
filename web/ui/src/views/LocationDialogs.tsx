@@ -232,7 +232,7 @@ export function OnlineRejectedDialog(p: {
 export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onScan: () => void; onLater: () => void; onCheck: () => void }) {
   return (
     <Dialog
-      title={`${p.l.name}需要处理`}
+      title={`“${p.l.name}”需要处理`}
       foot={<>{btnCancel('稍后', p.onLater)}{btnCancel('检查连接', p.onCheck)}</>}
     >
       <Note kind="warn">{p.l.lastError ?? '需要处理'}，系统无法访问它。授权前，它上面的副本记为暂不可用。</Note>
@@ -251,7 +251,7 @@ export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCan
   const [ratio, setRatio] = useState(true)
   return (
     <Dialog
-      title="设置保留空间"
+      title={`设置“${p.l.name}”的保留空间`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onSave}>保存</button></>}
     >
       <Field label="这块盘的保留空间" value={v} onChange={setV} hint="剩余可用空间低于它时，不再放入新数据；读、删除、回收、往外搬不受影响。" />

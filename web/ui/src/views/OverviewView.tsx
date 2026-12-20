@@ -100,7 +100,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
               label={84}
               rows={[
                 ['网页', d.access.web],
-                ['WebDAV', d.access.webdav ? `已开启  ${d.access.webdav}` : '未开启'],
+                ['WebDAV', d.access.webdav ? `已开启 · ${d.access.webdav}` : '未开启'],
                 ['挂载', `${d.access.mountCount} 个，在 ${d.access.mountHost} 上`],
                 ['加速模式', <Chip kind={d.access.boost ? 'warn' : 'mute'} key="x">{d.access.boost ? '开启' : '关闭'}</Chip>],
               ]}
