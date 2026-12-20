@@ -206,7 +206,7 @@ impl DataLayer {
         Ok(evicted)
     }
 
-    /// 只有缓存副本（没有任何持久副本）的 object 及其大小：这些数据还没落到持久位置。
+    /// 只有缓存副本（没有任何持久副本）的 object 及其大小。
     pub fn cache_only_objects(&self) -> Result<Vec<(ObjectId, u64)>, DataError> {
         self.meta.with(|c| {
             let mut stmt = c.prepare(

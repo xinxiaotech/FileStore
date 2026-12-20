@@ -92,10 +92,10 @@ pub enum FsCommand {
     Policy {
         #[arg(long)]
         copies: Option<usize>,
-        /// 读缓存位置，写成 标签=值；空串表示不用读缓存
+        /// 读缓存放在哪些存储位置，写成 标签=值；空串表示不用读缓存
         #[arg(long)]
         read_cache: Option<String>,
-        /// 写缓存位置，写成 标签=值；空串表示不用写缓存
+        /// 写缓存放在哪些存储位置，写成 标签=值；空串表示不用写缓存
         #[arg(long)]
         write_cache: Option<String>,
         /// 缓存副本的有效期（秒，从最后一次读取起算）

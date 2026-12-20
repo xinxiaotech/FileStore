@@ -43,7 +43,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
         <div className="grid4">
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
           <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)} · 已扣保留空间`}</Chip>} />
-          <Stat label="只在缓存里的数据" value={size(d.cacheOnlyBytes)} chip={<Chip kind={d.cacheOnlyBytes ? 'warn' : 'ok'}>{d.cacheOnlyBytes ? '尚未落到持久位置' : '没有'}</Chip>} />
+          <Stat label="只在缓存里的数据" value={size(d.cacheOnlyBytes)} chip={<Chip kind={d.cacheOnlyBytes ? 'warn' : 'ok'}>{d.cacheOnlyBytes ? '还没有持久副本' : '没有'}</Chip>} />
           <Stat label="放置未达成" value={`${d.unmetObjectCount.toLocaleString()} 个对象`} chip={<Chip kind={d.unmetObjectCount ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
         </div>
         <div className="grid2">

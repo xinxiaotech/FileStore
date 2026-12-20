@@ -804,7 +804,7 @@ fn reading_builds_a_cache_replica_that_survives_the_durable_one_going_offline_an
     // 调和不会把缓存副本当多余的删掉，也不会因为它而少建持久副本。
     m.layer.reconcile().unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (2, 2));
-    // 持久位置离线，缓存副本还能读。
+    // 存放持久副本的存储位置离线，缓存副本还能读。
     m.set_offline(2, true);
     m.set_offline(3, true);
     assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
@@ -830,7 +830,7 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     let m = Multi::new(4, cached(false, true));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdefghijkl").unwrap();
-    // 持久位置全部离线时写入也成功：数据先落在缓存位置。
+    // 存放持久副本的存储位置全部离线时写入也成功：数据先只有缓存副本。
     m.set_offline(2, true);
     m.set_offline(3, true);
     m.layer.flush(id).unwrap();
@@ -841,8 +841,8 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     m.clock.advance(Duration::from_secs(1000));
     assert_eq!(m.layer.evict_expired().unwrap(), 0);
     m.layer.reconcile().unwrap();
-    assert_eq!(on_disk(&m, "b"), 0, "持久位置仍然离线");
-    // 持久位置回来后调和补上持久副本，之后缓存副本才可以淘汰。
+    assert_eq!(on_disk(&m, "b"), 0, "存放持久副本的存储位置仍然离线");
+    // 这些存储位置回来后调和补上持久副本，之后缓存副本才可以淘汰。
     m.set_offline(2, false);
     m.set_offline(3, false);
     m.layer.reconcile().unwrap();

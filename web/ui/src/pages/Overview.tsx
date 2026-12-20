@@ -77,7 +77,7 @@ export function Overview({ go }: { go: (p: Page) => void }) {
       </div>
       {d.cache_only_object_count > 0 && (
         <p className="warn">
-          提示：有数据目前只有缓存副本。在持久存储位置上线并完成调和之前，这些数据没有持久保障。
+          提示：有数据目前只有缓存副本。在存放持久副本的存储位置上线并完成调和之前，这些数据没有持久保障。
         </p>
       )}
       <h3>访问方式</h3>

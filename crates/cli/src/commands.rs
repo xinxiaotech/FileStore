@@ -295,7 +295,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
             if v.cache_only_count > 0 {
                 todo.push(format!(
-                    "{} 个 object 只在缓存位置里，还没有持久副本：运行 maintain reconcile",
+                    "{} 个 object 只有缓存副本，还没有持久副本：运行 maintain reconcile",
                     v.cache_only_count
                 ));
             }
