@@ -31,7 +31,8 @@ export type BoostLevel = 'none' | 'delay' | 'memory'
 
 export interface BoostState {
   level: BoostLevel
-  scope: string
+  /** 加速的范围。按挂载、按进程还是按目录还没有定，暂为 null。 */
+  scope: string | null
   timeLimit: string
   cap: string
   dirtyBytes: number

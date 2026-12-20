@@ -20,7 +20,7 @@ export const tasksBusy: TasksData = {
     blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },
   check: { good: 118_402, corrupt: 3, lost: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
-  boost: { level: 'none', scope: '挂载 /mnt/build', timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
+  boost: { level: 'none', scope: null, timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
     { kind: '记录指向不存在的数据', found: null, handling: '待设计' },
@@ -46,5 +46,5 @@ export const tasksLoss: TasksData = {
 /** 加速模式已开：延迟落盘。 */
 export const tasksBoosted: TasksData = {
   ...tasksIdle,
-  boost: { level: 'delay', scope: '挂载 /mnt/build', timeLimit: '还剩 42 分钟', cap: '512 MiB，超过后退回同步写', dirtyBytes: 214 * 1024 ** 2, window: '38 秒' },
+  boost: { level: 'delay', scope: null, timeLimit: '还剩 42 分钟', cap: '512 MiB，超过后退回同步写', dirtyBytes: 214 * 1024 ** 2, window: '38 秒' },
 }

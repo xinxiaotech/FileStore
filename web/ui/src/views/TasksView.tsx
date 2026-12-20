@@ -91,7 +91,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
                   </label>
                 ))}
               </div>
-              <Kv label={100} rows={[['范围', d.boost.scope], ['时限', d.boost.timeLimit], ['未落盘上限', d.boost.cap]]} />
+              <Kv label={100} rows={[['范围', d.boost.scope ?? <Pending state="待决定" key="s">按挂载、按进程还是按目录</Pending>], ['时限', d.boost.timeLimit], ['未落盘上限', d.boost.cap]]} />
               <div className="row">
                 <Chip kind={d.boost.dirtyBytes ? 'warn' : 'mute'}>{`当前未落盘 ${size(d.boost.dirtyBytes)}`}</Chip>
                 <Chip kind="mute">{`最长窗口 ${d.boost.window}`}</Chip>

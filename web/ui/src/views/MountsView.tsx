@@ -50,7 +50,6 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onP
                           {m.allowOthers && <Chip kind="mute">其他用户可访问</Chip>}
                           {m.autoMount && <Chip kind="mute">开机自动挂载</Chip>}
                           {!m.dfMinusReserve && <Chip kind="mute">剩余空间不扣保留空间</Chip>}
-                          {m.boost && <Chip kind="warn">{`加速模式 ${m.boost}`}</Chip>}
                         </span>
                       </td>
                       <td>{m.status === 'mounted' ? <Chip kind="ok">已挂载</Chip> : <Chip kind="warn">已被外部卸载</Chip>}</td>
