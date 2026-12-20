@@ -18,8 +18,8 @@ export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r
 }))
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'unmet', files: 37 } },
-  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'met-unavailable', files: 20312 } },
+  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'met-unavailable', files: 902 } },
+  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'unmet', files: 664 } },
   { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { read: '不建缓存' }, fileCount: 912, placement: null },
   { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, placement: null },
   { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, placement: null },
@@ -48,7 +48,7 @@ export const newFileRules: NewFileRules[] = [
     ],
   },
   { dir: '/照片', rules: [{ extensions: '', labels: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
-  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
+  { dir: '/下载/整理中', orphanedAt: Date.UTC(2026, 10, 20), rules: [{ extensions: '.iso, .img', labels: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
 ]
 
 /** 失效的规则很多：界面把它们折叠起来。 */
@@ -56,7 +56,7 @@ export const manyOrphans: NewFileRules[] = [
   ...newFileRules,
   ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
     dir,
-    orphanedAt: Date.UTC(2024, 6 + i, 3),
+    orphanedAt: Date.UTC(2026, 9, 3 + 7 * i),
     rules: [{ extensions: '', labels: [{ key: '用途', value: '临时' }], fileCount: 12 * (i + 1) }],
   })),
 ]
@@ -109,6 +109,7 @@ export const draftWriteCache: BindingDraft = {
 /** draftWriteCache 按当前存储位置算出的提示。 */
 export const writeCacheNotes: DraftNote[] = [
   { kind: 'warn', text: '写好时还没有持久副本：写缓存“SSD 一份”独自就达到了保底份数（1 份），数据先只在内置 SSD 上，复制出持久副本之前这块盘坏了就会丢。要避免，把保底份数调到 2 份。' },
+  { kind: 'warn', text: '内置 SSD 现在触到保留空间，暂时不接收新数据：保存后这些文件的写入会因空间不足失败，直到它空出来。' },
 ]
 
 /** 没有写缓存却同时写 0 份持久副本：什么都没写，不能保存。 */
@@ -126,7 +127,7 @@ export const preview: PolicyPreview = {
   fileCount: 912,
   copyBytes: 0,
   moves: [],
-  reclaimBytes: 2.4 * 1024 * GiB,
+  reclaimBytes: 1.2 * 1024 * GiB,
   reclaimFrom: [],
   fewerCopies: '这 912 个文件的持久副本会从 2 份减到 1 份，多出的一份会被回收。外置盘 WD-8T 现在离线，它上线、每份副本都读得到之后才会回收。',
   space: null,
@@ -142,9 +143,9 @@ export const draftRecordingOffsite: BindingDraft = { ...draftRecording, placemen
 
 export const previewNoSpace: PolicyPreview = {
   fileCount: 912,
-  copyBytes: 2.4 * 1024 * GiB,
+  copyBytes: 1.2 * 1024 * GiB,
   moves: ['外置盘 Seagate-4T → 网盘'],
   reclaimBytes: 0,
   reclaimFrom: [],
-  space: { ok: false, text: '不足 · 网盘最后一次所见剩 804 GiB，还差约 1.6 TiB' },
+  space: { ok: false, text: '不足 · 网盘最后一次所见剩 804 GiB，还差约 430 GiB' },
 }

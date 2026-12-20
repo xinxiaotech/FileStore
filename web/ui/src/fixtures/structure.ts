@@ -120,6 +120,7 @@ const T = Date.UTC(2024, 9, 3)
 
 /**
  * 有存储结构的示意文件：没有文件标签，策略全部来自文件系统级设置（预期位置“保留”：两块机械硬盘各一份）。
+ * /照片 下的两个是从别的目录移进来的：新文件规则只在创建时生效，所以没有 /照片 给的“重要度=高”。
  * 副本只在外置盘 Seagate-4T 和外置盘 WD-8T（离线）上。放置状态和文件的状态按最差的 object 算。
  */
 function make(name: string, path: string, size: number, cond: Spec['cond']): BlobFixture {

@@ -5,8 +5,8 @@ const GiB = 1024 ** 3
 
 export const tasksBusy: TasksData = {
   running: [
-    { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 142 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
-    { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 剩约 14 分', paused: false },
+    { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 424 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
+    { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 能搬的约 8 分搬完；另有 15 GiB 要等外置盘 WD-8T 上线', paused: false },
   ],
   queued: 3,
   idle: ['整理：空闲', '回收：下次 02:00'],
@@ -21,8 +21,8 @@ export const tasksBusy: TasksData = {
     ],
     blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },
-  // 两天前检查时 WD-8T 已经离线：它上面的副本都接入不上；其余存储位置的副本数加起来是 197,794。
-  check: { good: 197_791, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 214_903, at: NOW - 2 * 24 * 3600_000, repairable: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
+  // 两天前检查时 WD-8T 已经离线：它上面的副本都接入不上；其余存储位置的副本数加起来是 302,663。
+  check: { good: 302_660, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 232_158, at: NOW - 2 * 24 * 3600_000, repairable: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
   boost: { level: 'none', scope: null, timeLimit: '开启后 1 小时自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
@@ -37,13 +37,13 @@ export const tasksIdle: TasksData = {
   running: [],
   queued: 0,
   reclaim: { ...tasksBusy.reclaim, blocked: null },
-  check: { ...tasksBusy.check, corrupt: 0, missing: 0, repairable: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
+  check: { ...tasksBusy.check, good: 534_821, corrupt: 0, missing: 0, repairable: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
 }
 
 /** 检查发现 5 份副本有问题：3 份可修复；另外 2 份所在的 object 没有好副本，已丢失。 */
 export const tasksLoss: TasksData = {
   ...tasksIdle,
-  check: { good: 197_786, corrupt: 4, missing: 1, lostObjects: 2, unreachable: 0, at: NOW - 3600_000, repairable: 3, unreachableLocations: [], lostFiles: ['/照片/2023/IMG_0815.CR3', '/录播/2023/2023-11 直播 03.flv'] },
+  check: { good: 534_816, corrupt: 4, missing: 1, lostObjects: 2, unreachable: 0, at: NOW - 3600_000, repairable: 3, unreachableLocations: [], lostFiles: ['/照片/2023/IMG_0815.CR3', '/录播/2023/2023-11 直播 03.flv'] },
 }
 
 /** 加速模式已开：延迟落盘。 */

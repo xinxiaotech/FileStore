@@ -30,6 +30,8 @@ interface Story { id: string; group: string; title: string; desc: string; el: Re
 
 const noop = () => {}
 const GiB = 1024 ** 3
+/** WD-8T 上的唯一副本：下线前的检查和强制移除列出的同一批。 */
+const wd8tOnly = [{ what: '/照片/2024/原片/…', fileCount: 611, bytes: 4.17 * GiB }, { what: '/照片/2024/IMG_2043.CR3', fileCount: 1, bytes: 30.2 * 1024 ** 2 }]
 
 const pano = photoBlobs['全景.jpg']
 const wedding = videoBlobs['婚礼-4K.mov']
@@ -79,10 +81,11 @@ const stories: Story[] = [
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
   { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
+  { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
   { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '', el: <LocationsStory locations={mixed} first={cloud.id} /> },
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
-  { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} /> },
+  { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：持久副本变少时单独提醒，有一份在离线的盘上所以暂时不回收。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
@@ -112,13 +115,13 @@ const stories: Story[] = [
   { id: 'dlg-newfile-rules', group: '对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
   {
     id: 'dlg-enable', group: '对话框', title: '启用前预览', desc: '', bare: true,
-    el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '只存一份', clause: { n: 1, selector: 'media=hdd', spreadBy: '' } }, objectCount: 142, bytes: 1.8 * GiB }]} sources="内置 SSD（写缓存）" estimate="约 3 分钟" onCancel={noop} onConfirm={noop} />,
+    el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '保留', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 2_950, bytes: 20.2 * GiB }, { ref: { requirement: '异地', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 175, bytes: 1.2 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 9 分钟" onCancel={noop} onConfirm={noop} />,
   },
-  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/2024/原片/…', fileCount: 611, bytes: 4.17 * GiB }, { what: '/照片/2024/IMG_2043.CR3', fileCount: 1, bytes: 30.2 * 1024 ** 2 }]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain', group: '对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 7710, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”只剩 1 个在线的盘可选。" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain', group: '对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线，或启用一块新的机械硬盘后就能继续。" onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-force', group: '对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force', group: '对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-reject', group: '对话框', title: '上线被拒绝', desc: '身份标记不符。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ name: seagate.name, id: seagate.id }} dir="/mnt/wd8t" onClose={noop} onRetry={noop} /> },
   { id: 'dlg-action', group: '对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
   { id: 'dlg-ni', group: '对话框', title: '未实现（带原因和替代做法）', desc: '点了后端还没有的操作时弹出，只说明现在做不了。', bare: true, el: <NotImplementedDialog feature="下线存储位置" reason="（这里写为什么还没有，示意文字）" alternative="（这里写现在能用的替代做法；没有就不写）" autoFocus={false} onClose={noop} /> },

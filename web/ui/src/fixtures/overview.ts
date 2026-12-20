@@ -17,11 +17,13 @@ export const overviewBusy: OverviewData = {
   quickStart: null,
   onlineLocationCount: 3,
   locationCount: 5,
+  // 待启用的新买的盘还没投入使用，不算在内。
   locationsNote: '1 离线 · 1 需要处理',
   ...space(mixed.slice(0, 5)),
   cacheOnlyBytes: 1.8 * GiB,
-  unmetObjectCount: 142,
-  unmetNote: '还只在写缓存上，正在复制',
+  // 写缓存里正在复制的 263 个，加上只有一份、要等 WD-8T 上线才能补第二份的（Seagate 上 936 个、WD-8T 上 615 个）。
+  unmetObjectCount: 1814,
+  unmetNote: '多数要等外置盘 WD-8T 上线',
   attention: [
     {
       level: 'bad',
@@ -40,10 +42,10 @@ export const overviewBusy: OverviewData = {
   ],
   locations: mixed.slice(0, 5),
   tasks: [
-    { label: '调和', value: '复制中 · 剩 142 个 object 1.8 GiB' },
+    { label: '调和', value: '复制中 · 剩 263 个 object 1.8 GiB' },
     { label: '整理', value: '空闲' },
     { label: '回收', value: '下次 02:00，待删 3,081 项' },
-    { label: '上次检查', value: '2 天前 · 3 份副本损坏（可修复）· 214,903 份接入不上' },
+    { label: '上次检查', value: '2 天前 · 3 份副本损坏（可修复）· 232,158 份接入不上' },
   ],
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, lastBackup: NOW - 6 * 24 * 3600_000, integrity: '通过' },
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },

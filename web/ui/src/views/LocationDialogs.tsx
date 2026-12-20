@@ -55,7 +55,8 @@ export function TakeOfflineDialog(p: {
 }
 
 /** 强制移除：它还有唯一副本，要输入名称并确认。 */
-export function ForceRemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
+/** 强制移除：affected 是唯一副本在这里的数据（和下线前的检查一样按目录或文件列出），移除后读不到。 */
+export function ForceRemoveDialog(p: { l: LocationInfo; affected: { what: string; fileCount: number; bytes: number }[]; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
   const [ok, setOk] = useState(false)
   return (
@@ -75,13 +76,20 @@ export function ForceRemoveDialog(p: { l: LocationInfo; onCancel: () => void; on
         它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
         <b>{p.l.uniqueFileCount.toLocaleString()} 个文件</b>在 FileStore 里将永久读不到。
       </Note>
+      {p.affected.length > 0 && (
+        <table style={{ minWidth: 0 }}>
+          <thead><tr><th>读不到的数据</th><th>文件</th><th>字节</th></tr></thead>
+          <tbody>{p.affected.map((a) => <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>)}</tbody>
+        </table>
+      )}
+      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`其余 ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐。`}</span>}
       <label className="field">
         <span>输入名称确认</span>
         <input type="text" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={p.l.name} />
       </label>
       <label className="check">
         <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
-        <span>我明白这些数据将无法找回，已确认备份</span>
+        <span>我明白这些数据将无法从 FileStore 找回</span>
       </label>
     </Dialog>
   )

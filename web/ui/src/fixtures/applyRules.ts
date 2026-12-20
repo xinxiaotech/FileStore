@@ -40,7 +40,7 @@ const recordingGroups: ApplyGroup[] = [
 export const applyRecordings: ApplyRulesData = {
   dir: '/录播',
   fileTotal: 6872,
-  computedAt: Date.UTC(2024, 11, 14, 9, 30),
+  computedAt: Date.UTC(2026, 11, 15, 9, 30),
   groups: recordingGroups,
   impact: impactOf(recordingGroups),
 }
@@ -49,7 +49,7 @@ export const applyRecordings: ApplyRulesData = {
 export const applyNothing: ApplyRulesData = {
   dir: '/照片',
   fileTotal: 16192,
-  computedAt: Date.UTC(2024, 11, 14, 9, 30),
+  computedAt: Date.UTC(2026, 11, 15, 9, 30),
   groups: APPLY_GROUPS.map((g) => ({ id: g.id, dirs: [] })),
   impact: { files: 0, copyBytes: 0, moves: [] },
 }

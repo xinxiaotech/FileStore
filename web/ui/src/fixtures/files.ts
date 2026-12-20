@@ -13,7 +13,8 @@ export const photos2024: FileEntry[] = [
   file('IMG_2042.CR3', 29.8 * MiB, { state: 'partial', have: 1, need: 2, repairing: true }),
   file('IMG_2043.CR3', 30.2 * MiB, { state: 'unreadable' }),
   file('IMG_2044.CR3', 28.1 * MiB, { state: 'ok', have: 2, need: 2, unavailable: 1 }),
-  file('旅行日志.md', 12 * 1024, { state: 'cache-only' }),
+  // 手动加了“用途=录制”，按第 4 条绑定只写写缓存，持久副本还在复制。
+  file('vlog 12-14.mp4', 1.2 * 1024 * MiB, { state: 'cache-only' }),
   file('全景.jpg', 86.7 * MiB, { state: 'partly-unreadable' }),
 ]
 
@@ -35,10 +36,10 @@ export const detailOk: FileDetail = {
     { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 5 天后到期' },
   ],
   labels: [
-    { key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2024, 9, 3), note: '' },
-    { key: '相册', value: '2024 旅行', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2024, 9, 12), note: '' },
-    { key: '已备份到光盘', value: '', byRule: false, sourceName: '刻录脚本', entry: '挂载', time: Date.UTC(2024, 10, 2), note: '第 14 张盘' },
-    { key: '来源', value: '扫描仪', byRule: true, ruleDeleted: true, sourceName: '/扫描', entry: '', time: Date.UTC(2023, 4, 9), note: '' },
+    { key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2026, 9, 5), note: '' },
+    { key: '相册', value: '2024 旅行', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2026, 9, 12), note: '' },
+    { key: '已备份到光盘', value: '', byRule: false, sourceName: '刻录脚本', entry: '挂载', time: Date.UTC(2026, 10, 2), note: '第 14 张盘' },
+    { key: '来源', value: '扫描仪', byRule: true, ruleDeleted: true, sourceName: '/扫描', entry: '', time: Date.UTC(2026, 9, 4), note: '' },
   ],
   policy: [
     { part: '预期位置', value: '异地', from: '绑定 2：重要度=高' },

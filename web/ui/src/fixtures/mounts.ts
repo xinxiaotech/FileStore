@@ -21,7 +21,13 @@ export const mountsData: MountsData = {
   },
 }
 
-export const mountsEmpty: MountsData = { ...mountsData, mounts: [] }
+/** 还没有挂载：表单从空的子目录开始（挂整个文件系统），/mnt 下也没有被占用的目录。 */
+export const mountsEmpty: MountsData = {
+  ...mountsData,
+  mounts: [],
+  form: { ...mountsData.form, mountpoint: '/mnt/filestore', subtree: '' },
+  picker: { path: '/mnt/', entries: [{ name: 'filestore', state: 'free' }, { name: 'backup-old', state: 'notEmpty' }], selected: 'filestore' },
+}
 
 /** Windows：挂载点是盘符。 */
 export const mountsWindows: MountsData = {

@@ -2,7 +2,7 @@ import type { SettingsData } from '../model/settings'
 import { NOW } from './locations'
 
 export const settingsData: SettingsData = {
-  fs: { name: '家庭库', owner: 'user', uid: 1000, tileSize: '64 MiB', version: 7, createdAt: Date.UTC(2026, 9, 2) },
+  fs: { name: '家庭库', owner: 'user', uid: 1000, tileSize: '64 MiB', version: 5, createdAt: Date.UTC(2026, 9, 2) },
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, integrity: '通过', lastBackup: NOW - 6 * 24 * 3600_000, backupTarget: '/mnt/backup/fs.db.bak' },
   access: { listen: '127.0.0.1:8080', auth: false, webdav: 'http://127.0.0.1:8080/dav/' },
   defaults: { reserve: { size: { value: 20, unit: 'GiB' }, percent: null }, offlineThreshold: { failures: 5, seconds: 30 }, notifyOffline: true },
