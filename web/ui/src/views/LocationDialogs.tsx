@@ -88,7 +88,7 @@ const btnCancel = (label: string, onClick: () => void) => (
 )
 
 /** 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。 */
-export function AddLocationDialog(p: { drivers: { value: string; label: string }[]; onCancel: () => void; onNext: () => void }) {
+export function AddLocationDialog(p: { drivers: { value: string; label: string }[]; onCancel: () => void; onNext: () => void; /** 打开由服务器列出目录的选择器。 */ onBrowse: () => void }) {
   const [driver, setDriver] = useState(p.drivers[0]?.value ?? '')
   const [dir, setDir] = useState('/mnt/new-disk')
   return (
@@ -101,7 +101,13 @@ export function AddLocationDialog(p: { drivers: { value: string; label: string }
         <Chip kind="info">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="mute">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
       </div>
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
-      <Field label="目录" value={dir} onChange={setDir} hint="点“浏览”由服务器列出子目录；这是运行服务的那台机器上的路径。" />
+      <div>
+        <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
+          <div style={{ flex: 1 }}><Field label="目录" mono value={dir} onChange={setDir} /></div>
+          <button type="button" className="btn" onClick={p.onBrowse}>浏览…</button>
+        </div>
+        <small className="hint">这是运行服务的那台机器上的路径；点“浏览”由服务器列出子目录。</small>
+      </div>
       <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>
       <DesignNote>配置表单由驱动自己声明的配置项生成。</DesignNote>
       <Note kind="info">目录里会写入一个身份标记。若目录已有标记，说明它属于另一个文件系统，添加会被拒绝。</Note>
