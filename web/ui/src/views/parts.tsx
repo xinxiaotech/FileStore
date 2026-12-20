@@ -16,11 +16,11 @@ export function Chip({ kind, children }: { kind: Kind; children: ReactNode }) {
 
 /**
  * 标签（键=值）。标签是数据不是状态，所以不带状态标签的形状标记。
- * rule：规则打的，后面加一个小“规则”；off：不起作用（例如已手动移除），虚线框、浅色字。
+ * rule：规则打的，后面加一个小“规则”。
  */
-export function TagChip({ rule, off, children }: { rule?: boolean; off?: boolean; children: ReactNode }) {
+export function TagChip({ rule, children }: { rule?: boolean; children: ReactNode }) {
   return (
-    <span className={`tag${off ? ' off' : ''}`}>
+    <span className="tag">
       {children}
       {rule && <span className="tag-src">规则</span>}
     </span>

@@ -37,7 +37,6 @@ export const detailOk: FileDetail = {
     { key: '相册', value: '2024 旅行', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2024, 9, 12), note: '' },
     { key: '已备份到光盘', value: '', byRule: false, sourceName: '刻录脚本', entry: '挂载', time: Date.UTC(2024, 10, 2), note: '第 14 张盘' },
     { key: '来源', value: '扫描仪', byRule: true, ruleDeleted: true, sourceName: '/扫描', entry: '', time: Date.UTC(2023, 4, 9), note: '' },
-    { key: '类型', value: '', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2024, 9, 12), note: '', removed: true },
   ],
   policy: [
     { part: '预期位置', value: '保留', from: '绑定 2：重要度=高' },

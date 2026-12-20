@@ -106,7 +106,6 @@ export function FileDetailStory({ blob, firstTile }: { blob: BlobFixture; firstT
         now={NOW}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
-        onRestoreLabel={(k) => setLast(`恢复由规则管理：${k}`)}
       />
     </Framed>
   )
@@ -130,7 +129,6 @@ export function FileVerifyStory({ blob, v, firstTile }: { blob: BlobFixture; v: 
         onVerify={(a) => setLast(a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '尝试修复')}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
-        onRestoreLabel={(k) => setLast(`恢复由规则管理：${k}`)}
       />
     </Framed>
   )

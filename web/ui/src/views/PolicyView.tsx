@@ -260,7 +260,7 @@ export function PolicyView(p: PolicyViewProps) {
 
         <Card title="新文件规则" right={<span className="muted">设在目录上，在文件页里对目录设置</span>}>
           <div className="stack" style={{ gap: 12 }}>
-            <Note kind="info">在这些目录及其子目录里新建的普通文件会自动带上标签；文件自己改名或移动时按新名字和新目录重新算。已有的文件不受影响，要用“对已有文件应用”。手动打的标签不会被规则改动。目录被删除后规则不会跟着消失，而是列在这里等你处理；同名目录重建后不会自动接回。删除规则不会去掉它打过的标签。</Note>
+            <Note kind="info">在这些目录及其子目录里新建的普通文件会自动带上标签。规则只在文件新建时打一次，之后改名、移动都不会再算；已有的文件和移进来的文件不受影响，要用“对已有文件应用”。手动打的标签不会被规则改动。目录被删除后规则不会跟着消失，而是列在这里等你处理；同名目录重建后不会自动接回。删除规则不会去掉它打过的标签。</Note>
             {live.map(rulesOf)}
             {orphans.length > 0 && orphans.length <= ORPHANS_SHOWN && orphans.map(rulesOf)}
             {orphans.length > ORPHANS_SHOWN && (
