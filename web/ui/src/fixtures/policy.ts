@@ -18,8 +18,8 @@ export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r
 }))
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'unmet', files: 37 } },
-  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'met-unavailable', files: 20312 } },
+  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'met-unavailable', files: 902 } },
+  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'unmet', files: 664 } },
   { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { read: '不建缓存' }, fileCount: 912, placement: null },
   { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, placement: null },
   { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, placement: null },
@@ -127,7 +127,7 @@ export const preview: PolicyPreview = {
   fileCount: 912,
   copyBytes: 0,
   moves: [],
-  reclaimBytes: 2.4 * 1024 * GiB,
+  reclaimBytes: 1.2 * 1024 * GiB,
   reclaimFrom: [],
   fewerCopies: '这 912 个文件的持久副本会从 2 份减到 1 份，多出的一份会被回收。外置盘 WD-8T 现在离线，它上线、每份副本都读得到之后才会回收。',
   space: null,
@@ -143,9 +143,9 @@ export const draftRecordingOffsite: BindingDraft = { ...draftRecording, placemen
 
 export const previewNoSpace: PolicyPreview = {
   fileCount: 912,
-  copyBytes: 2.4 * 1024 * GiB,
+  copyBytes: 1.2 * 1024 * GiB,
   moves: ['外置盘 Seagate-4T → 网盘'],
   reclaimBytes: 0,
   reclaimFrom: [],
-  space: { ok: false, text: '不足 · 网盘最后一次所见剩 804 GiB，还差约 1.6 TiB' },
+  space: { ok: false, text: '不足 · 网盘最后一次所见剩 804 GiB，还差约 430 GiB' },
 }

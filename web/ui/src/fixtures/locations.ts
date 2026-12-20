@@ -37,8 +37,11 @@ export const ssd: LocationInfo = {
   reserve: 50 * GiB,
   reserveFrom: 'location',
   reserveSetting: { size: { value: 50, unit: 'GiB' }, percent: null },
-  objectCount: 41_220,
-  bytes: 541 * GiB,
+  objectCount: 18_286,
+  bytes: 125 * GiB,
+  // 写缓存里还没有持久副本的 1.8 GiB（受保护的缓存副本，算唯一副本）。
+  uniqueBytes: 1.8 * GiB,
+  uniqueFileCount: 4,
   matched: matchedClauses({ media: 'ssd', disk: 'nvme0' }),
 }
 
@@ -53,10 +56,11 @@ export const seagate: LocationInfo = {
   total: 3.6 * TiB,
   free: 1.9 * TiB,
   reserve: 20 * GiB,
-  objectCount: 128_904,
-  bytes: 1.7 * TiB,
-  uniqueBytes: 310 * GiB,
-  uniqueFileCount: 9_204,
+  objectCount: 239_614,
+  bytes: 1.6 * TiB,
+  // WD-8T 离线这 3 天里写入的：另一块可用的机械硬盘只有它（旧盘在排空），第二份要等。
+  uniqueBytes: 6.4 * GiB,
+  uniqueFileCount: 1_204,
   matched: matchedClauses({ media: 'hdd', disk: 'usb1' }),
 }
 
@@ -72,8 +76,9 @@ export const wd8t: LocationInfo = {
   total: 8 * TiB,
   free: null,
   reserve: 20 * GiB,
-  objectCount: 214_903,
-  bytes: 5.7 * TiB,
+  objectCount: 232_158,
+  bytes: 1.55 * TiB,
+  // 4 天前导入的原片：第二份还没复制完，它就离线了。
   uniqueBytes: 4.2 * GiB,
   uniqueFileCount: 612,
   matched: matchedClauses({ media: 'hdd', disk: 'usb2' }),
@@ -100,30 +105,29 @@ export const cloud: LocationInfo = {
   reserve: null,
   reserveFrom: 'location',
   reserveSetting: { size: { value: null, unit: 'GiB' }, percent: null },
-  objectCount: 18_330,
+  objectCount: 32_183,
   bytes: 220 * GiB,
   matched: matchedClauses({ media: 'cloud' }),
   lastError: '登录已过期',
+  history: [{ at: ago(2 * HOUR), text: '在线 → 需要处理（登录已过期）' }],
 }
 
 export const oldDisk: LocationInfo = {
   ...base,
   id: '5be9…1c30',
-  history: [{ at: ago(2 * HOUR), text: '在线 → 需要处理（登录已过期）' }],
   name: '旧盘 sdb1',
   driver: '本地目录',
   tags: { media: 'hdd', disk: 'sdb' },
   desired: 'drained',
   observed: 'online',
   progress: { label: '已搬走 53 / 86 GiB', percent: 62 },
-  tasks: ['排空：40 MiB/s，剩约 14 分'],
+  // 搬不了的 15 GiB 另一份在 Seagate 上，新的一份要放到别的盘，只剩离线的 WD-8T。
+  tasks: ['排空：40 MiB/s，能搬的还剩 18 GiB，约 8 分', '另有 15 GiB 搬不了：要放到 Seagate 以外的机械硬盘，现在只有离线的外置盘 WD-8T。让它上线，或启用新的机械硬盘。'],
   total: 500 * GiB,
   free: 120 * GiB,
   reserve: 20 * GiB,
-  objectCount: 9_340,
+  objectCount: 12_580,
   bytes: 86 * GiB,
-  uniqueBytes: 15 * GiB,
-  uniqueFileCount: 2_011,
   matched: matchedClauses({ media: 'hdd', disk: 'sdb' }),
 }
 
@@ -148,17 +152,18 @@ export const fresh: LocationInfo = {
 
 /** 几块盘都正常，也没有触到保留空间。 */
 export const healthy: LocationInfo[] = [
-  { ...ssd, free: 120 * GiB },
+  { ...ssd, free: 120 * GiB, uniqueBytes: 0, uniqueFileCount: 0 },
   { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 },
   {
     ...wd8t,
     observed: 'online',
     since: undefined,
-    free: 2.3 * TiB,
+    free: 6.4 * TiB,
     uniqueBytes: 0,
     uniqueFileCount: 0,
     history: [],
     lastError: null,
+    tasks: [],
   },
 ]
 
@@ -173,7 +178,7 @@ export const readOnly: LocationInfo[] = [
     ...wd8t,
     observed: 'degraded',
     since: ago(25 * 60_000),
-    free: 2.3 * TiB,
+    free: 6.4 * TiB,
     lastError: '读速度明显变慢（平均 2 MiB/s）',
     history: [{ at: ago(25 * 60_000), text: '在线 → 降级（读得明显变慢）' }, ...wd8t.history.slice(1)],
     tasks: [],
