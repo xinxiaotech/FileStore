@@ -45,7 +45,7 @@ export const detailOk: FileDetail = {
     { part: '保底份数', value: '2 份，按 disk 计', from: '绑定 2：重要度=高' },
     { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
     { part: '写策略', value: '同时写全部', from: '内置默认' },
-    { part: '存储形态', value: 'object 最大 64 MiB', from: '内置默认' },
+    { part: '存储形态', value: 'object 最大 8 MiB', from: '内置默认' },
   ],
   owner: 'user',
   mode: '0644',

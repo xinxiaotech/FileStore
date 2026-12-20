@@ -26,7 +26,7 @@ export const fsLevel: FsLevelSettings = {
     minCopies: '1 份',
     read: '读缓存 SSD 一份 · 7 天',
     write: '同时写全部',
-    form: 'object 最大 64 MiB',
+    form: 'object 最大 8 MiB',
   },
   fromBuiltin: ['minCopies', 'write', 'form'],
   fileCount: 61204,
@@ -70,7 +70,7 @@ export const draftRecording: BindingDraft = {
   writeCache: '',
   writeTtl: { value: 3, unit: 'day' },
   setForm: false,
-  objectMax: { value: 64, unit: 'MiB' },
+  objectMax: { value: 8, unit: 'MiB' },
   compress: false,
   encrypt: false,
 }
