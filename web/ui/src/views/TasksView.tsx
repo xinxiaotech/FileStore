@@ -104,7 +104,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               </div>
             </div>
           </Card>
-          <Card title="孤儿与一致性核对" right={<Pending state="待设计" />}>
+          <Card title="孤儿与一致性检查" right={<Pending state="待设计" />}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">发现元数据之外的问题：存储位置里有 object 而元数据没有记录；记录指向不存在的数据；没有任何记录引用的 blob。</span>
               <table style={{ minWidth: 0 }}>
