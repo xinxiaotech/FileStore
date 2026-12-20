@@ -1,9 +1,12 @@
 /** 放置策略页的数据形状：绑定、副本要求、文件系统级设置、新文件规则。 */
 
+/** 份数：一个数字，或“全部”（all）。“全部”在副本要求条目里是符合条件的每个存储位置各一份，在保底份数、同时写几份持久副本里是能达到的上限。 */
+export type Count = number | 'all'
+
 /** 副本要求条目：n of 选择器，可带分散条件。 */
 export interface ReplicaRequirementClause {
-  /** 份数：数字，或 all。 */
-  n: string
+  /** 份数，至少 1。 */
+  n: Count
   /** 选择器：键=值（多个用逗号隔开），或点名的存储位置。 */
   selector: string
   /** 分散键：存储位置标签的键，取值相同的存储位置至多选一个；没有就是空。 */
@@ -74,8 +77,8 @@ export interface BindingDraft {
   /** 预期位置用的副本要求的名字。 */
   placement: string
   setMinCopies: boolean
-  /** 保底份数：数字，或“全部”。持久副本和缓存副本都算。 */
-  minCopies: string
+  /** 保底份数，至少 1。持久副本和缓存副本都算。 */
+  minCopies: Count
   /** 计数键：这个存储位置标签相同的存储位置只算一份；空表示按存储位置计。 */
   countBy: string
   setRead: boolean
@@ -84,8 +87,8 @@ export interface BindingDraft {
   /** 读缓存的有效期，从最后一次读取起算。 */
   readTtl: string
   setWrite: boolean
-  /** 写入时同时写几份持久副本：数字，或“全部”；配了写缓存时可以是 0，写入时只写写缓存。写缓存另外总是全部写，不算在内。 */
-  concurrentCopies: string
+  /** 写入时同时写几份持久副本；配了写缓存时可以是 0，写入时只写写缓存。写缓存另外总是全部写，不算在内。 */
+  concurrentCopies: Count
   /** 写缓存用的副本要求的名字；空表示不用写缓存。 */
   writeCache: string
   /** 写缓存的有效期，从写入时起算，不续期。 */

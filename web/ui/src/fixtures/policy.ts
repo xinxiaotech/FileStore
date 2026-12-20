@@ -5,32 +5,32 @@ const GiB = 1024 ** 3
 export const replicaRequirements: ReplicaRequirement[] = [
   {
     name: '保留',
-    clauses: [{ n: '2', selector: 'media=hdd', spreadBy: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
+    clauses: [{ n: 2, selector: 'media=hdd', spreadBy: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
     usedBy: 2,
   },
   {
     name: 'SSD 一份',
-    clauses: [{ n: '1', selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }],
+    clauses: [{ n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }],
     usedBy: 2,
   },
   {
     name: '常在线',
     clauses: [
-      { n: '1', selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] },
-      { n: '1', selector: 'media=hdd', spreadBy: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
+      { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] },
+      { n: 1, selector: 'media=hdd', spreadBy: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
     ],
     usedBy: 1,
   },
   {
     name: '只存一份',
-    clauses: [{ n: '1', selector: 'media=hdd', spreadBy: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
+    clauses: [{ n: 1, selector: 'media=hdd', spreadBy: '', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] }],
     usedBy: 1,
   },
   {
     name: '异地',
     clauses: [
-      { n: '2', selector: 'media=hdd', spreadBy: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
-      { n: '1', selector: 'media=tape', spreadBy: '', matched: [] },
+      { n: 2, selector: 'media=hdd', spreadBy: 'disk', matched: ['外置盘 Seagate-4T', '外置盘 WD-8T', '旧盘 2T'] },
+      { n: 1, selector: 'media=tape', spreadBy: '', matched: [] },
     ],
     usedBy: 0,
   },
@@ -84,13 +84,13 @@ export const draftRecording: BindingDraft = {
   setPlacement: true,
   placement: '只存一份',
   setMinCopies: false,
-  minCopies: '1',
+  minCopies: 1,
   countBy: '',
   setRead: false,
   readCache: 'SSD 一份',
   readTtl: '7 天',
   setWrite: false,
-  concurrentCopies: '全部',
+  concurrentCopies: 'all',
   writeCache: '',
   writeTtl: '3 天',
   setForm: false,
@@ -100,7 +100,7 @@ export const draftRecording: BindingDraft = {
 }
 
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存。 */
-export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: '2', countBy: 'disk' }
+export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: 2, countBy: 'disk' }
 
 /** 写回缓存：同时写 0 份持久副本，写缓存写成就回报，有持久性窗口。 */
 export const draftWriteCache: BindingDraft = {
@@ -108,7 +108,7 @@ export const draftWriteCache: BindingDraft = {
   condition: '用途=录制',
   setPlacement: false,
   setWrite: true,
-  concurrentCopies: '0',
+  concurrentCopies: 0,
   writeCache: 'SSD 一份',
 }
 

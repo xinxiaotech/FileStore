@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import type { Count } from '../model/policy'
 
 export type Kind = 'ok' | 'warn' | 'bad' | 'info' | 'mute'
 
@@ -82,6 +83,51 @@ export function Field(p: {
       />
       {p.hint && <small className="hint">{p.hint}</small>}
     </label>
+  )
+}
+
+/**
+ * 填份数：一个框分两段，前一段是数字，后一段是“全部”，选中的一段高亮。
+ * 点数字那段或在里面输入就是按数字；选了“全部”时数字留在框里，再点回来时恢复它。
+ * 数字框里暂时不是合法的数（例如清空了正在改）时不回报，离开时恢复成当前的值。
+ */
+export function CountField(p: { label: string; value: Count; min: number; onChange?: (v: Count) => void; hint?: ReactNode }) {
+  const id = useId()
+  const all = p.value === 'all'
+  const fallback = Math.max(p.min, 1)
+  const [text, setText] = useState(all ? String(fallback) : String(p.value))
+  const parse = (t: string) => (/^\d+$/.test(t) && Number(t) >= p.min ? Number(t) : undefined)
+  // 外面换了值（例如换了一条在编辑的绑定）时跟着显示新值；正在输入、还不合法时显示输入的内容。
+  const shown = all || parse(text) === undefined || parse(text) === p.value ? text : String(p.value)
+  const toNumber = () => { if (all) p.onChange?.(parse(text) ?? fallback) }
+  return (
+    <div className="count-field">
+      <label htmlFor={id}>{p.label}</label>
+      <div className="count">
+        <span className={all ? 'seg' : 'seg on'} onClick={toNumber}>
+          <input
+            id={id}
+            type="number"
+            inputMode="numeric"
+            min={p.min}
+            step={1}
+            value={shown}
+            readOnly={!p.onChange}
+            onChange={(e) => {
+              setText(e.target.value)
+              const n = parse(e.target.value)
+              if (n !== undefined) p.onChange?.(n)
+            }}
+            onBlur={() => { if (parse(text) === undefined) setText(all ? String(fallback) : String(p.value)) }}
+          />
+          份
+        </span>
+        <button type="button" className={all ? 'seg on' : 'seg'} aria-pressed={all} disabled={!p.onChange} onClick={() => p.onChange?.(all ? (parse(text) ?? fallback) : 'all')}>
+          全部
+        </button>
+      </div>
+      {p.hint && <small className="hint">{p.hint}</small>}
+    </div>
   )
 }
 

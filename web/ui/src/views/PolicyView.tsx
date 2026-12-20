@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
-import { Card, Check, Chip, Field, Note, PageHead, Pending, Select } from './parts'
+import { Card, Check, Chip, CountField, Field, Note, PageHead, Pending, Select } from './parts'
 
 export interface PolicyViewProps {
   /** 按先后顺序。 */
@@ -183,12 +183,12 @@ export function PolicyView(p: PolicyViewProps) {
                   <Picked of={find(d.placement)} />
                 </PartSwitch>
                 <PartSwitch label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
-                  <Field label="至少保有几份" value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="数字，或“全部”。持久副本和缓存副本都算。写入时达到它才回报；淘汰缓存、回收多余的副本都不会让副本少于它。" />
+                  <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入时达到它才回报；淘汰缓存、回收多余的副本都不会让副本少于它。" />
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
                   <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
                 </PartSwitch>
                 <PartSwitch label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
-                  <Field label="同时写几份持久副本" value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="数字，或“全部”。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，完全不碰持久存储位置，持久副本由后台从写缓存复制。" />
+                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，完全不碰持久存储位置，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
                   {d.writeCache && (
                     <>
@@ -294,7 +294,7 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: Replic
       {d.clauses.map((r, i) => (
         <div key={i} className="stack" style={{ gap: 6 }}>
           <div className="row" style={{ alignItems: 'flex-end' }}>
-            <div style={{ flex: '0 0 88px' }}><Field label="存几份" value={r.n} onChange={(v) => edit(i, { n: v })} /></div>
+            <div style={{ flex: '0 0 auto' }}><CountField label="存几份" min={1} value={r.n} onChange={(v) => edit(i, { n: v })} /></div>
             <div style={{ flex: '1 1 200px' }}><Field label="放在哪些存储位置" mono value={r.selector} onChange={(v) => edit(i, { selector: v })} placeholder="留空表示任意存储位置" /></div>
             <div style={{ flex: '1 1 160px' }}><Field label="这个标签相同的至多一份" mono value={r.spreadBy} onChange={(v) => edit(i, { spreadBy: v })} placeholder="例如 disk；留空不限" /></div>
             <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
@@ -302,9 +302,9 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: Replic
           {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">没有存储位置符合，这个条目永远达不成</Chip>}
         </div>
       ))}
-      <Note kind="info">“存几份”填数字，或 all（符合的每个存储位置各一份）。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
+      <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
       <div className="row">
-        <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: '1', selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
+        <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" onClick={onCancel}>取消</button>
         <button type="button" className="btn primary" onClick={onSave}>保存</button>

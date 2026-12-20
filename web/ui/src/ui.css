@@ -82,6 +82,16 @@
 .fs .field input { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }
 .fs .check { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; min-height: 28px; }
 .fs .check input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
+.fs .count-field > label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 500; white-space: nowrap; }
+.fs .count { display: inline-flex; min-height: 44px; border: 1px solid #bdbeb6; border-radius: 8px; background: #fff; overflow: hidden; font-size: 13px; }
+.fs .count:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fs .count .seg { display: flex; align-items: center; gap: 4px; padding: 0 12px; border: 0; background: #fff; color: var(--muted); font: inherit; cursor: pointer; }
+.fs .count .seg + .seg { border-left: 1px solid #bdbeb6; }
+.fs .count .seg:not(.on):hover { color: var(--fg); background: var(--line-soft); }
+.fs .count .seg.on { background: var(--accent-soft); color: var(--accent); }
+.fs .count input { width: 4ch; min-width: 24px; padding: 0; border: 0; background: transparent; font: inherit; color: inherit; text-align: right; appearance: textfield; -moz-appearance: textfield; }
+.fs .count input::-webkit-inner-spin-button, .fs .count input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.fs .count input:focus-visible, .fs .count button:focus-visible { outline: none; }
 
 .fs .dialog { background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 8px 28px rgba(29, 34, 39, .12); max-width: 480px; }
 .fs .dialog-body { padding: 18px 20px 16px; display: flex; flex-direction: column; gap: 12px; }
