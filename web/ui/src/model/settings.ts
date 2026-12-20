@@ -1,7 +1,10 @@
+import type { Reserve } from './units'
+
 /** 全局默认：存储位置自己没设置时用的值。 */
 export interface SettingsDefaults {
-  reserve: string
-  offlineThreshold: string
+  reserve: Reserve
+  /** 连续失败几次、且持续几秒，两个都满足才判定离线。 */
+  offlineThreshold: { failures: number | null; seconds: number | null }
   notifyOffline: boolean
 }
 

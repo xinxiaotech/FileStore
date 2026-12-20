@@ -1,6 +1,6 @@
 import { date, size, span } from '../format'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
-import { Card, Check, Chip, Field, Kv, Note, PageHead, Pending } from './parts'
+import { Card, Check, Chip, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
 
 export interface SettingsViewProps {
   data: SettingsData
@@ -19,7 +19,7 @@ export interface SettingsViewProps {
 }
 
 export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, defaults: f, onDefaults, onSave }: SettingsViewProps) {
-  const changed = (Object.keys(f) as (keyof SettingsDefaults)[]).some((k) => f[k] !== d.defaults[k])
+  const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const m = d.metadata
   return (
     <div className="fs">
@@ -90,8 +90,8 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
           </Card>
           <Card title="全局默认">
             <div className="stack" style={{ gap: 14 }}>
-              <Field label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。写绝对值或比例，两种都写取较大者。" />
-              <Field label="判定离线的阈值" value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint="短暂错误由驱动自己重试，不算离线。" />
+              <ReserveField label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。两者取较大者；只想用其中一个就把另一个留空，都留空表示不保留。" />
+              <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint="两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。" />
               <Check label="离线时通知我" checked={f.notifyOffline} onChange={(v) => onDefaults({ ...f, notifyOffline: v })} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
               <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>
             </div>

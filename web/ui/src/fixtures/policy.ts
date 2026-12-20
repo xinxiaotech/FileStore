@@ -88,13 +88,13 @@ export const draftRecording: BindingDraft = {
   countBy: '',
   setRead: false,
   readCache: 'SSD 一份',
-  readTtl: '7 天',
+  readTtl: { value: 7, unit: 'day' },
   setWrite: false,
   concurrentCopies: 'all',
   writeCache: '',
-  writeTtl: '3 天',
+  writeTtl: { value: 3, unit: 'day' },
   setForm: false,
-  objectMax: '64 MiB',
+  objectMax: { value: 64, unit: 'MiB' },
   compress: false,
   encrypt: false,
 }
@@ -107,7 +107,7 @@ export const draftFs: BindingDraft = {
   placement: '保留',
   setRead: true,
   readCache: 'SSD 一份',
-  readTtl: '7 天',
+  readTtl: { value: 7, unit: 'day' },
 }
 
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存。 */

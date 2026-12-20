@@ -5,7 +5,7 @@ export const settingsData: SettingsData = {
   fs: { name: '家庭库', owner: 'user', uid: 1000, tileSize: '64 MiB', version: 7, createdAt: Date.UTC(2026, 9, 2) },
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, integrity: '通过 · 今天 03:00', lastBackup: NOW - 6 * 24 * 3600_000, backupTarget: '外置盘 Seagate-4T' },
   access: { listen: '127.0.0.1:8080', auth: false, webdav: 'http://127.0.0.1:8080/dav/' },
-  defaults: { reserve: '20 GiB', offlineThreshold: '连续失败 5 次，且持续 30 秒', notifyOffline: true },
+  defaults: { reserve: { size: { value: 20, unit: 'GiB' }, percent: null }, offlineThreshold: { failures: 5, seconds: 30 }, notifyOffline: true },
   nodes: [
     { name: 'nas-home（本机）', role: '常驻进程', subtree: '全部', status: '在线' },
     { name: 'node-2', role: '薄客户端', subtree: '/卷/ci', status: '—' },

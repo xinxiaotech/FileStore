@@ -25,6 +25,8 @@ const base = {
   tasks: [],
   uniqueBytes: 0,
   uniqueFileCount: 0,
+  reserveFrom: 'global',
+  reserveSetting: null,
 } satisfies Partial<LocationInfo>
 
 export const ssd: LocationInfo = {
@@ -38,6 +40,8 @@ export const ssd: LocationInfo = {
   total: 953 * GiB,
   free: 48 * GiB,
   reserve: 50 * GiB,
+  reserveFrom: 'location',
+  reserveSetting: { size: { value: 50, unit: 'GiB' }, percent: null },
   objectCount: 41_220,
   bytes: 541 * GiB,
   matched: [{ requirement: 'SSD 一份', clause: { n: 1, selector: 'media=ssd', spreadBy: '' } }],
@@ -99,6 +103,8 @@ export const cloud: LocationInfo = {
   total: 1 * TiB,
   free: 804 * GiB,
   reserve: null,
+  reserveFrom: 'location',
+  reserveSetting: { size: { value: null, unit: 'GiB' }, percent: null },
   objectCount: 18_330,
   bytes: 220 * GiB,
   matched: [{ requirement: '异地', clause: { n: 1, selector: 'media=cloud', spreadBy: '' } }],
@@ -134,7 +140,7 @@ export const fresh: LocationInfo = {
   observation: 'online',
   total: 3.6 * TiB,
   free: 3.6 * TiB,
-  reserve: null,
+  reserve: 20 * GiB,
   objectCount: 0,
   bytes: 0,
 }

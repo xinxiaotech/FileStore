@@ -1,4 +1,5 @@
 import type { Tag } from './tag'
+import type { Duration, SizeValue } from './units'
 
 /** 放置策略页的数据形状：绑定、副本要求、文件系统级设置、新文件规则。 */
 
@@ -100,16 +101,16 @@ export interface BindingDraft {
   /** 读缓存用的副本要求的名字；空表示不建缓存。 */
   readCache: string
   /** 读缓存的有效期，从最后一次读取起算。 */
-  readTtl: string
+  readTtl: Duration
   setWrite: boolean
   /** 写入时同时写几份持久副本；配了写缓存时可以是 0，写入时只写写缓存。写缓存另外总是全部写，不算在内。 */
   concurrentCopies: Count
   /** 写缓存用的副本要求的名字；空表示不用写缓存。 */
   writeCache: string
   /** 写缓存的有效期，从写入时起算，不续期。 */
-  writeTtl: string
+  writeTtl: Duration
   setForm: boolean
-  objectMax: string
+  objectMax: SizeValue
   compress: boolean
   encrypt: boolean
 }
