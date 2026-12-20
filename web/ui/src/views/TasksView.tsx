@@ -68,7 +68,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               </div>
             </div>
           </Card>
-          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 发现丢失' : '')}</Chip>}>
+          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : c.corrupt + c.missing > 0 ? 'warn' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : c.corrupt + c.missing > 0 ? ' · 有副本要修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
               <div className="grid4">
@@ -79,7 +79,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               <span className="muted">上面按副本计。</span>
               {c.lostObjects > 0 && (
                 <Note kind="bad">
-                  <b>{c.lostObjects} 个 object 丢失</b>：没有任何一份好副本，也没有接入不上的副本，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再从备份找回下面这些文件、重新上传覆盖它们。
+                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有接入不上的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再从备份找回下面这些文件、重新上传覆盖它们。
                   <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
                 </Note>
               )}
