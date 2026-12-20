@@ -1,5 +1,5 @@
 import type { LocationInfo } from '../model/location'
-import { matchedClauses } from './requirements'
+import { matchedRequirements } from './requirements'
 
 const GiB = 1024 ** 3
 const TiB = 1024 ** 4
@@ -43,7 +43,7 @@ export const ssd: LocationInfo = {
   // 写缓存里还没有持久副本的 1.8 GiB（受保护的缓存副本，算唯一副本）。
   uniqueBytes: 1.8 * GiB,
   uniqueFileCount: 4,
-  matched: matchedClauses({ media: 'ssd', disk: 'nvme0' }),
+  matched: matchedRequirements({ media: 'ssd', disk: 'nvme0' }),
 }
 
 export const seagate: LocationInfo = {
@@ -62,7 +62,7 @@ export const seagate: LocationInfo = {
   // WD-8T 离线这 3 天里写入的：另一块可用的机械硬盘只有它（旧盘在排空），第二份要等。
   uniqueBytes: 6.4 * GiB,
   uniqueFileCount: 1_204,
-  matched: matchedClauses({ media: 'hdd', disk: 'usb1' }),
+  matched: matchedRequirements({ media: 'hdd', disk: 'usb1' }),
 }
 
 export const wd8t: LocationInfo = {
@@ -82,7 +82,7 @@ export const wd8t: LocationInfo = {
   // 4 天前导入的原片：第二份还没复制完，它就离线了。
   uniqueBytes: 4.2 * GiB,
   uniqueFileCount: 612,
-  matched: matchedClauses({ media: 'hdd', disk: 'usb2' }),
+  matched: matchedRequirements({ media: 'hdd', disk: 'usb2' }),
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
     { at: ago(6 * DAY), text: '离线 → 在线（用户上线）' },
@@ -108,7 +108,7 @@ export const cloud: LocationInfo = {
   reserveSetting: { size: { value: null, unit: 'GiB' }, percent: null },
   objectCount: 32_183,
   bytes: 220 * GiB,
-  matched: matchedClauses({ media: 'cloud' }),
+  matched: matchedRequirements({ media: 'cloud' }),
   lastError: '登录已过期',
   history: [{ at: ago(2 * HOUR), text: '在线 → 需要处理（登录已过期）' }],
 }
@@ -129,7 +129,7 @@ export const oldDisk: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 12_580,
   bytes: 86 * GiB,
-  matched: matchedClauses({ media: 'hdd', disk: 'sdb' }),
+  matched: matchedRequirements({ media: 'hdd', disk: 'sdb' }),
 }
 
 /** 排空完成的旧盘：没有副本了，可以移除。 */
@@ -148,7 +148,7 @@ export const fresh: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 0,
   bytes: 0,
-  matched: matchedClauses({ media: 'hdd', disk: 'usb3' }),
+  matched: matchedRequirements({ media: 'hdd', disk: 'usb3' }),
 }
 
 /** 几块盘都正常，也没有触到保留空间。 */

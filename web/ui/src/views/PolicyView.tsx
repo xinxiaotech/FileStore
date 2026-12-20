@@ -41,6 +41,11 @@ export interface PolicyViewProps {
   /** 编辑文件系统级设置时，备用存储位置的选择器现在匹配到的存储位置。 */
   fallbackMatched?: string[]
   onEditReplicaRequirement: (name: string) => void
+  /**
+   * 从别的页面点了某个副本要求过来（例如存储位置详情）：这一行加底色。
+   * 滚到它由切换页面的外层做（行上有 data-requirement），视图不在挂载时滚动页面。
+   */
+  focusRequirement?: string
   /** 正在编辑的副本要求；没有就不显示编辑区。 */
   replicaRequirementDraft?: ReplicaRequirement
   onReplicaRequirementDraft: (d: ReplicaRequirement) => void
@@ -123,7 +128,7 @@ export function PolicyView(p: PolicyViewProps) {
             {x.rules.map((r) => (
               <tr key={r.extensions}>
                 <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
-                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <TagChip key={l.key}>{`${l.key}=${l.value}`}</TagChip>)}</div></td>
+                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <TagChip key={l.key} k={l.key} v={l.value} />)}</div></td>
                 <td>{r.fileCount.toLocaleString()}</td>
               </tr>
             ))}
@@ -282,7 +287,7 @@ export function PolicyView(p: PolicyViewProps) {
           <div className="stack" style={{ gap: 0 }}>
             <Note kind="info">副本要求描述在哪些存储位置各放一份。预期位置、读缓存、写缓存都从这里选。</Note>
             {p.replicaRequirements.map((x) => (
-              <div key={x.name} className="row" style={{ padding: '12px 0', borderBottom: '1px solid var(--line-soft)', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 16 }}>
+              <div key={x.name} data-requirement={x.name} className={'row' + (x.name === p.focusRequirement ? ' focused' : '')} style={{ padding: '12px 0', borderBottom: '1px solid var(--line-soft)', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 16 }}>
                 <div style={{ flex: '0 0 96px' }}>
                   <div className="row-title">{x.name}</div>
                   <span className="muted">{x.usedBy.length ? x.usedBy.map((u) => <div key={u}>{u}</div>) : '没有用到'}</span>

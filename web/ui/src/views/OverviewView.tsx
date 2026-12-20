@@ -3,7 +3,7 @@ import { DESIRED_LABEL, reserveHit, spaceText, usedPercent } from '../model/loca
 import type { OverviewData } from '../model/overview'
 import type { PageId } from '../model/shell'
 import { DesiredChip, ObservedChips } from './LocationChips'
-import { Bar, Card, Chip, Kv, PageHead, Stat } from './parts'
+import { Bar, Card, Chip, InfoTip, Kv, PageHead, Stat } from './parts'
 
 export interface OverviewViewProps {
   data: OverviewData
@@ -43,7 +43,11 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
         <div className="grid4">
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
           <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)} · 已扣保留空间`}</Chip>} />
-          <Stat label="只在缓存里的数据" value={size(d.cacheOnlyBytes)} chip={<Chip kind={d.cacheOnlyBytes ? 'warn' : 'ok'}>{d.cacheOnlyBytes ? '还没有持久副本' : '没有'}</Chip>} />
+          <Stat
+            label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
+            value={size(d.cacheOnlyBytes)}
+            chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '没有'}</Chip>}
+          />
           <Stat label="放置未达成的 object" value={d.unmetObjectCount.toLocaleString()} chip={<Chip kind={d.unmetObjectCount ? 'warn' : 'ok'}>{d.unmetNote}</Chip>} />
         </div>
         <div className="grid2">

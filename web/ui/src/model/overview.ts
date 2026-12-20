@@ -21,6 +21,8 @@ export interface OverviewData {
   totalBytes: number
   /** 只有缓存副本、还没有持久副本的数据。 */
   cacheOnlyBytes: number
+  /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）。 */
+  cacheOnlyAt: string[]
   /** 预期位置没有达成的 object 数。 */
   unmetObjectCount: number
   unmetNote: string

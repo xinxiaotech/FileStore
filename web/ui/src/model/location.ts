@@ -1,6 +1,13 @@
 import { size } from '../format'
-import type { ClauseRef } from './policy'
+import type { Clause } from './policy'
 import type { Reserve } from './units'
+
+/** 匹配到某个存储位置的副本要求：名字、全部条目，和其中匹配到它的条目（序号）。 */
+export interface MatchedRequirement {
+  name: string
+  clauses: Clause[]
+  hit: number[]
+}
 
 export type ReserveLayer = 'location' | 'global' | 'builtin'
 export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用全局设置', builtin: '内置默认' }
@@ -40,8 +47,8 @@ export interface LocationInfo {
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
   uniqueBytes: number
   uniqueFileCount: number
-  /** 选择器匹配到这个存储位置的条目。 */
-  matched: ClauseRef[]
+  /** 有条目匹配到这个存储位置的副本要求。 */
+  matched: MatchedRequirement[]
   history: { at: number; text: string }[]
   lastError: string | null
   /** 进行中的任务和排队的待删除项，一句话一条。 */
