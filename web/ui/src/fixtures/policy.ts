@@ -48,7 +48,7 @@ export const newFileRules: NewFileRules[] = [
     ],
   },
   { dir: '/照片', rules: [{ extensions: '', labels: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
-  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
+  { dir: '/下载/整理中', orphanedAt: Date.UTC(2026, 10, 20), rules: [{ extensions: '.iso, .img', labels: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
 ]
 
 /** 失效的规则很多：界面把它们折叠起来。 */
@@ -56,7 +56,7 @@ export const manyOrphans: NewFileRules[] = [
   ...newFileRules,
   ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
     dir,
-    orphanedAt: Date.UTC(2024, 6 + i, 3),
+    orphanedAt: Date.UTC(2026, 9, 3 + 7 * i),
     rules: [{ extensions: '', labels: [{ key: '用途', value: '临时' }], fileCount: 12 * (i + 1) }],
   })),
 ]
