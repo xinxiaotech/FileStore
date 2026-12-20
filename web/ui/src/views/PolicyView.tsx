@@ -4,7 +4,7 @@ import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules
 import { tagsText } from '../model/tag'
 import { clauseText } from './clause'
 import { TagsField } from './TagsField'
-import { Card, Check, Chip, CountField, Field, Note, PageHead, Pending, Select } from './parts'
+import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pending, Select, SizeField } from './parts'
 
 export interface PolicyViewProps {
   /** 按先后顺序。 */
@@ -195,7 +195,7 @@ export function PolicyView(p: PolicyViewProps) {
                   {d.readCache && (
                     <>
                       <Picked of={find(d.readCache)} />
-                      <Field label="读缓存有效期" value={d.readTtl} onChange={(v) => set('readTtl', v)} hint="从最后一次读取起算：读到读缓存这里的副本时续期，写缓存写下的也算。" />
+                      <DurationField label="读缓存有效期" value={d.readTtl} onChange={(v) => set('readTtl', v)} hint="从最后一次读取起算：读到读缓存这里的副本时续期，写缓存写下的也算。" />
                     </>
                   )}
                 </PartSwitch>
@@ -205,12 +205,12 @@ export function PolicyView(p: PolicyViewProps) {
                   {d.writeCache && (
                     <>
                       <Picked of={find(d.writeCache)} />
-                      <Field label="写缓存有效期" value={d.writeTtl} onChange={(v) => set('writeTtl', v)} hint="从写入时起算，不随读取续期。到期后，副本少于保底份数时仍不淘汰。" />
+                      <DurationField label="写缓存有效期" value={d.writeTtl} onChange={(v) => set('writeTtl', v)} hint="从写入时起算，不随读取续期。到期后，副本少于保底份数时仍不淘汰。" />
                     </>
                   )}
                 </PartSwitch>
                 <PartSwitch offText={offText} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
-                  <Field label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
+                  <SizeField label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
                   <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
                   <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                 </PartSwitch>

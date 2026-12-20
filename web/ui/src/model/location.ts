@@ -1,5 +1,9 @@
 import { size } from '../format'
 import type { ClauseRef } from './policy'
+import type { Reserve } from './units'
+
+export type ReserveLayer = 'location' | 'global' | 'builtin'
+export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用全局设置', builtin: '内置默认' }
 
 /**
  * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
@@ -25,8 +29,12 @@ export interface LocationInfo {
   since?: number
   total: number | null
   free: number | null
-  /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。 */
+  /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。不保留或总量未知时为 null。 */
   reserve: number | null
+  /** 生效值来自哪一层：这个存储位置自己的设置、全局设置，还是内置默认。 */
+  reserveFrom: ReserveLayer
+  /** 这个存储位置自己的设置；没有设置（沿用全局）时为 null。 */
+  reserveSetting: Reserve | null
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */

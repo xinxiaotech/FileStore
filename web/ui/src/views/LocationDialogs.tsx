@@ -3,9 +3,10 @@ import { size } from '../format'
 import type { LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
+import { reserveText, type Reserve } from '../model/units'
 import { clauseRefText } from './clause'
 import { TagsField } from './TagsField'
-import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Select } from './parts'
+import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, ReserveField, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
 export function TakeOfflineDialog(p: {
@@ -307,19 +308,18 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
   )
 }
 
-/** 设置这块盘的保留空间。 */
-/** onSave：value 为空表示沿用全局；ratio 表示同时用比例、取较大者。 */
-export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCancel: () => void; onSave: (v: { value: string; ratio: boolean }) => void }) {
-  const [v, setV] = useState(p.l.reserve == null ? '' : size(p.l.reserve).replace('\u00a0', ' '))
-  const [ratio, setRatio] = useState(true)
+/** 设置这个存储位置自己的保留空间，或沿用全局。onSave 的 null 表示沿用全局。 */
+export function ReserveDialog(p: { l: LocationInfo; global: Reserve; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
+  const [inherit, setInherit] = useState(p.l.reserveSetting == null)
+  const [r, setR] = useState<Reserve>(p.l.reserveSetting ?? p.global)
   return (
     <Dialog
       title={`设置“${p.l.name}”的保留空间`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave({ value: v, ratio })}>保存</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave(inherit ? null : r)}>保存</button></>}
     >
-      <Field label="这块盘的保留空间" value={v} onChange={setV} hint="剩余可用空间低于它时，不再放入新数据；读、删除、回收、往外搬不受影响。" />
-      <Check label="同时用比例（取较大者）：占总空间的 5%" checked={ratio} onChange={setRatio} />
-      <Kv label={90} rows={[['生效值', v ? `${v}（这个存储位置自己的设置）` : `${p.globalDefault}（沿用全局）`], ['全局默认', p.globalDefault], ['留空', '沿用全局；写 0 表示不保留']]} />
+      <span className="muted">剩余可用空间低于保留空间时，不再往这里放新数据；读、删除、回收、往外搬不受影响。</span>
+      <Check label={`沿用全局设置（${reserveText(p.global)}）`} checked={inherit} onChange={setInherit} />
+      {!inherit && <ReserveField label="这个存储位置的保留空间" value={r} onChange={setR} />}
     </Dialog>
   )
 }

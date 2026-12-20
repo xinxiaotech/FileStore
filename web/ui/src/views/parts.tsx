@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { Count } from '../model/policy'
+import { DURATION_UNIT_LABEL, SIZE_UNITS, type Duration, type DurationUnit, type Reserve, type SizeUnit, type SizeValue } from '../model/units'
 
 export type Kind = 'ok' | 'warn' | 'bad' | 'info' | 'mute'
 
@@ -139,6 +140,91 @@ export function CountField(p: { label: string; value: Count; min: number; onChan
       </div>
       {p.hint && <small className="hint">{p.hint}</small>}
     </div>
+  )
+}
+
+/** 数字框：空表示没填（null）。 */
+function NumberBox(p: { value: number | null; onChange?: (v: number | null) => void; label: string; width?: number; min?: number }) {
+  return (
+    <input
+      type="number"
+      inputMode="decimal"
+      min={p.min ?? 0}
+      aria-label={p.label}
+      className="num-box"
+      style={{ width: p.width ?? 80 }}
+      value={p.value ?? ''}
+      readOnly={!p.onChange}
+      onChange={(e) => p.onChange?.(e.target.value === '' ? null : Number(e.target.value))}
+    />
+  )
+}
+
+/** 字段的外框：标题、一行控件、说明。用在由几个小控件拼成的字段上。 */
+function Compound(p: { label: string; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="field compound" role="group" aria-label={p.label}>
+      <span>{p.label}</span>
+      <div className="compound-row">{p.children}</div>
+      {p.hint && <small className="hint">{p.hint}</small>}
+    </div>
+  )
+}
+
+/** 时长：数字加单位（分钟、小时、天）。 */
+export function DurationField(p: { label: string; value: Duration; onChange?: (v: Duration) => void; hint?: ReactNode }) {
+  return (
+    <Compound label={p.label} hint={p.hint}>
+      <NumberBox label={`${p.label}的数值`} value={p.value.value} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, value: v }))} />
+      <select aria-label={`${p.label}的单位`} value={p.value.unit} disabled={!p.onChange} onChange={(e) => p.onChange?.({ ...p.value, unit: e.target.value as DurationUnit })}>
+        {(Object.keys(DURATION_UNIT_LABEL) as DurationUnit[]).map((u) => <option key={u} value={u}>{DURATION_UNIT_LABEL[u]}</option>)}
+      </select>
+    </Compound>
+  )
+}
+
+function SizeInputs(p: { label: string; value: SizeValue; onChange?: (v: SizeValue) => void }) {
+  return (
+    <>
+      <NumberBox label={`${p.label}的数值`} value={p.value.value} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, value: v }))} />
+      <select aria-label={`${p.label}的单位`} value={p.value.unit} disabled={!p.onChange} onChange={(e) => p.onChange?.({ ...p.value, unit: e.target.value as SizeUnit })}>
+        {SIZE_UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
+      </select>
+    </>
+  )
+}
+
+/** 大小：数字加单位（MiB、GiB、TiB）。 */
+export function SizeField(p: { label: string; value: SizeValue; onChange?: (v: SizeValue) => void; hint?: ReactNode }) {
+  return (
+    <Compound label={p.label} hint={p.hint}>
+      <SizeInputs label={p.label} value={p.value} onChange={p.onChange} />
+    </Compound>
+  )
+}
+
+/** 保留空间：“[数][单位] 或总空间的 [比例]%”，两者取较大者，都可以留空。全局和单个存储位置都用它。 */
+export function ReserveField(p: { label: string; value: Reserve; onChange?: (v: Reserve) => void; hint?: ReactNode }) {
+  return (
+    <Compound label={p.label} hint={p.hint ?? '两者取较大者；只想用其中一个就把另一个留空，都留空表示不保留。'}>
+      <SizeInputs label={p.label} value={p.value.size} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, size: v }))} />
+      <span>或总空间的</span>
+      <NumberBox label={`${p.label}的比例`} width={64} value={p.value.percent} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, percent: v }))} />
+      <span>%</span>
+    </Compound>
+  )
+}
+
+/** 判定离线的阈值：连续失败几次，且持续几秒，两个条件都满足才算离线。 */
+export function OfflineThresholdField(p: { value: { failures: number | null; seconds: number | null }; onChange?: (v: { failures: number | null; seconds: number | null }) => void; hint?: ReactNode }) {
+  return (
+    <Compound label="判定离线的阈值" hint={p.hint}>
+      <span>连续失败</span>
+      <NumberBox label="连续失败的次数" width={64} min={1} value={p.value.failures} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, failures: v }))} />
+      <span>次，且持续</span>
+      <NumberBox label="持续的秒数" width={72} value={p.value.seconds} onChange={p.onChange && ((v) => p.onChange?.({ ...p.value, seconds: v }))} />
+      <span>秒</span>
+    </Compound>
   )
 }
 

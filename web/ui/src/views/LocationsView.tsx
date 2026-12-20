@@ -2,6 +2,7 @@ import { dateTime, size } from '../format'
 import {
   ACTION_LABEL,
   actionsOf,
+  RESERVE_LAYER_LABEL,
   reserveHit,
   spaceText,
   usedPercent,
@@ -114,7 +115,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dt>存储位置 ID</dt><dd className="mono">{l.id}</dd>
             <dt>驱动</dt><dd>{l.driver}</dd>
             <dt>保留空间</dt>
-            <dd className="row">{l.reserve == null ? '沿用全局' : size(l.reserve)}<button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
+            <dd className="row">{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
             <dt>匹配的副本要求</dt>
             <dd>{l.matched.length ? l.matched.map(clauseRefText).join('；') : <span className="muted">没有副本要求匹配到它</span>}</dd>
           </dl>
