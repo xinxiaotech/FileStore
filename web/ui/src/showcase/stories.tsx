@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
 import { detailOk, offlineNotice } from '../fixtures/files'
-import { bindings, draftRecording, fsLevel, newFileRules, replicaRequirements } from '../fixtures/policy'
+import { bindings, draftFs, draftRecording, fsLevel, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -157,8 +157,9 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, label, notes, preview: pv, requirement, rules }: { draft?: BindingDraft; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; rules?: NewFileRules[] }) {
+export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, rules }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; rules?: NewFileRules[] }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
+  const [target, setTarget] = useState(firstTarget)
   const [rows, setRows] = useState(bindings)
   const [editing, setEditing] = useState<ReplicaRequirement | undefined>(requirement)
   const [last, setLast] = useState('')
@@ -177,12 +178,13 @@ export function PolicyStory({ draft: first, label, notes, preview: pv, requireme
         replicaRequirements={replicaRequirements}
         newFileRules={rules ?? newFileRules}
         draft={draft}
+        draftTarget={target}
         draftLabel={draft ? label : undefined}
         draftNotes={draft ? notes : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
-        onNewBinding={() => { setDraft({ ...draftRecording, condition: '' }); setLast('新建绑定') }}
-        onEdit={(id) => { setDraft(draftRecording); setLast(id === 'fs' ? '编辑文件系统级设置' : `编辑绑定 ${id}`) }}
+        onNewBinding={() => { setDraft({ ...draftRecording, condition: '' }); setTarget('binding'); setLast('新建绑定') }}
+        onEdit={(id) => { setDraft(id === 'fs' ? draftFs : draftRecording); setTarget(id === 'fs' ? 'fs' : 'binding'); setLast(id === 'fs' ? '编辑文件系统级设置' : `编辑绑定 ${id}`) }}
         onMove={move}
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}

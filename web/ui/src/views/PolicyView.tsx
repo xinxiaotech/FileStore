@@ -10,8 +10,10 @@ export interface PolicyViewProps {
   fsLevel: FsLevelSettings
   replicaRequirements: ReplicaRequirement[]
   newFileRules: NewFileRules[]
-  /** 正在编辑的绑定；没有就不显示编辑区。 */
+  /** 正在编辑的绑定或文件系统级设置；没有就不显示编辑区。 */
   draft?: BindingDraft
+  /** 编辑的是一条绑定，还是文件系统级设置。文件系统级设置没有文件标签条件，不设置的部分用内置默认。默认是绑定。 */
+  draftTarget?: 'binding' | 'fs'
   /** 正在编辑的是哪条绑定，例如“第 3 条”；新建时为空。 */
   draftLabel?: string
   /** 正在编辑的绑定按当前存储位置算出的提示，例如持久性窗口、没有写缓存却同时写 0 份；没有就是空。 */
@@ -55,11 +57,11 @@ const ORPHANS_SHOWN = 3
 
 const unset = <span className="muted">—</span>
 
-function PartSwitch(p: { label: string; on: boolean; onChange: (v: boolean) => void; children: ReactNode }) {
+function PartSwitch(p: { label: string; on: boolean; offText: string; onChange: (v: boolean) => void; children: ReactNode }) {
   return (
     <div className="stack" style={{ gap: 12 }}>
       <Check label={<b>{`设置${p.label}`}</b>} checked={p.on} onChange={p.onChange} />
-      {p.on ? p.children : <span className="muted">不设置：由排在后面的绑定或文件系统级设置决定。</span>}
+      {p.on ? p.children : <span className="muted">{p.offText}</span>}
     </div>
   )
 }
@@ -68,6 +70,8 @@ export function PolicyView(p: PolicyViewProps) {
   const d = p.draft
   const set = <K extends keyof BindingDraft>(k: K, v: BindingDraft[K]) => d && p.onDraft({ ...d, [k]: v })
   const find = (name: string) => p.replicaRequirements.find((x) => x.name === name)
+  const fs = p.draftTarget === 'fs'
+  const offText = fs ? '不设置：用内置默认。' : '不设置：由排在后面的绑定或文件系统级设置决定。'
   const options = p.replicaRequirements.map((x) => ({ value: x.name, label: x.name }))
   const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
   const orphans = p.newFileRules.filter((x) => x.orphanedAt !== undefined)
@@ -163,7 +167,7 @@ export function PolicyView(p: PolicyViewProps) {
 
         {d && (
           <Card
-            title={`绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
+            title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
             right={
               <>
                 <button type="button" className="btn small" onClick={p.onCancel}>取消</button>
@@ -172,18 +176,18 @@ export function PolicyView(p: PolicyViewProps) {
             }
           >
             <div className="stack">
-              <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />
+              {!fs && <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
-                <PartSwitch label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
+                <PartSwitch offText={offText} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个副本要求" value={d.placement} options={options} onChange={(v) => set('placement', v)} />
                   <Picked of={find(d.placement)} />
                 </PartSwitch>
-                <PartSwitch label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
+                <PartSwitch offText={offText} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
                   <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入时达到它才回报；淘汰缓存、回收多余的副本都不会让副本少于它。" />
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
                   <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
                 </PartSwitch>
-                <PartSwitch label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
+                <PartSwitch offText={offText} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
                   <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
                   {d.writeCache && (
@@ -193,7 +197,7 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                <PartSwitch label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
+                <PartSwitch offText={offText} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
                   <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到这里没有副本的数据时，在后台建一份缓存副本。" />
                   {d.readCache && (
                     <>
@@ -202,7 +206,7 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                <PartSwitch label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
+                <PartSwitch offText={offText} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
                   <Field label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
                   <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
                   <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
