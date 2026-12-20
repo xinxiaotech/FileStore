@@ -89,15 +89,27 @@ const btnCancel = (label: string, onClick: () => void) => (
   <button type="button" className="btn" onClick={onClick}>{label}</button>
 )
 
-/** 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。 */
-export function AddLocationDialog(p: { drivers: { value: string; label: string }[]; onCancel: () => void; onNext: () => void; /** 打开由服务器列出目录的选择器。 */ onBrowse: () => void }) {
+/**
+ * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
+ * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。
+ */
+export function AddLocationDialog(p: {
+  drivers: { value: string; label: string }[]
+  initialDir?: string
+  systemDisk: boolean
+  onDir?: (dir: string) => void
+  onCancel: () => void
+  onNext: (v: { driver: string; dir: string }) => void
+  /** 打开由服务器列出目录的选择器。 */
+  onBrowse: () => void
+}) {
   const [driver, setDriver] = useState(p.drivers[0]?.value ?? '')
-  const [dir, setDir] = useState('/mnt/new-disk')
+  const [dir, setDir] = useState(p.initialDir ?? '')
   return (
     <Dialog
       title="添加存储位置"
       tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onNext}>下一步</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
       <div className="row" style={{ gap: 6 }}>
         <Chip kind="info">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="mute">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
@@ -105,12 +117,12 @@ export function AddLocationDialog(p: { drivers: { value: string; label: string }
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <div>
         <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
-          <div style={{ flex: 1 }}><Field label="目录" mono value={dir} onChange={setDir} /></div>
+          <div style={{ flex: 1 }}><Field label="目录" mono value={dir} onChange={(v) => { setDir(v); p.onDir?.(v) }} /></div>
           <button type="button" className="btn" onClick={p.onBrowse}>浏览…</button>
         </div>
         <small className="hint">这是运行服务的那台机器上的路径；点“浏览”由服务器列出子目录。</small>
       </div>
-      <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>
+      {p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
       <DesignNote>配置表单由驱动自己声明的配置项生成。</DesignNote>
       <Note kind="info">目录里会写入一个身份标记。若目录已有标记，说明它属于另一个文件系统，添加会被拒绝。</Note>
     </Dialog>
@@ -118,14 +130,14 @@ export function AddLocationDialog(p: { drivers: { value: string; label: string }
 }
 
 /** 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。 */
-export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onBack: () => void; onNext: () => void }) {
+export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onBack: () => void; onNext: (v: { name: string; tags: string }) => void }) {
   const [name, setName] = useState(p.suggestedName)
   const [tags, setTags] = useState(p.suggestedTags)
   return (
     <Dialog
       title="添加存储位置"
       tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={p.onNext}>下一步</button></>}
+      foot={<>{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={() => p.onNext({ name, tags })}>下一步</button></>}
     >
       <div className="row" style={{ gap: 6 }}>
         <Chip kind="mute">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="info">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
@@ -148,7 +160,8 @@ export function EnablePreviewDialog(p: {
   sources: string
   estimate: string
   onCancel: () => void
-  onConfirm: () => void
+  /** limit：复制时限速，不占满带宽。 */
+  onConfirm: (v: { limit: boolean }) => void
 }) {
   const [limit, setLimit] = useState(true)
   const objects = p.rows.reduce((a, r) => a + r.objectCount, 0)
@@ -156,7 +169,7 @@ export function EnablePreviewDialog(p: {
   return (
     <Dialog
       title="启用前预览"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onConfirm}>确认并启用</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onConfirm({ limit })}>确认并启用</button></>}
     >
       <span className="muted">启用“{p.l.name}”后，这些副本要求会向它复制数据：</span>
       <table style={{ minWidth: 0 }}>
@@ -246,13 +259,14 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 }
 
 /** 设置这块盘的保留空间。 */
-export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCancel: () => void; onSave: () => void }) {
+/** onSave：value 为空表示沿用全局；ratio 表示同时用比例、取较大者。 */
+export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCancel: () => void; onSave: (v: { value: string; ratio: boolean }) => void }) {
   const [v, setV] = useState(p.l.reserve == null ? '' : size(p.l.reserve).replace('.0', ''))
   const [ratio, setRatio] = useState(true)
   return (
     <Dialog
       title={`设置“${p.l.name}”的保留空间`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onSave}>保存</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave({ value: v, ratio })}>保存</button></>}
     >
       <Field label="这块盘的保留空间" value={v} onChange={setV} hint="剩余可用空间低于它时，不再放入新数据；读、删除、回收、往外搬不受影响。" />
       <Check label="同时用比例（取较大者）：占总空间的 5%" checked={ratio} onChange={setRatio} />
