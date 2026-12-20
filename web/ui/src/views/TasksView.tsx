@@ -113,7 +113,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           </Card>
           <Card title="孤儿与一致性检查" right={<Pending state="待设计" />}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">发现元数据之外的问题：存储位置里有 object 而元数据没有记录；记录指向不存在的数据；没有任何记录引用的 blob。</span>
+              <span className="muted">发现元数据之外的问题：存储位置里有 object 而元数据没有记录；记录指向不存在的 blob；没有任何记录引用的 blob。</span>
               <table style={{ minWidth: 0 }}>
                 <thead><tr><th>类型</th><th>发现</th><th>处理</th></tr></thead>
                 <tbody>{d.orphans.map((o) => <tr key={o.kind}><td>{o.kind}</td><td>{o.found ?? '—'}</td><td>{o.handling}</td></tr>)}</tbody>

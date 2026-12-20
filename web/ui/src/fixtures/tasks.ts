@@ -26,7 +26,7 @@ export const tasksBusy: TasksData = {
   boost: { level: 'none', scope: null, timeLimit: '开启后 1 小时自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
-    { kind: '记录指向不存在的数据', found: null, handling: '待设计' },
+    { kind: '记录指向不存在的 blob', found: null, handling: '待设计' },
     { kind: '命令行创建的 blob 无所有者', found: null, handling: '待设计（现在会被当作孤儿）' },
   ],
 }
