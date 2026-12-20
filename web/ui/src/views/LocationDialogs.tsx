@@ -21,7 +21,7 @@ export function TakeOfflineDialog(p: {
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={risky && !ok} onClick={p.onConfirm}>下线</button>
+          <button type="button" className={risky ? 'btn danger-fill' : 'btn primary'} disabled={risky && !ok} onClick={p.onConfirm}>下线</button>
         </>
       }
     >
