@@ -40,7 +40,7 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 - `live_bytes` 是该 object 中仍被 slice 引用的字节数，用来计算垃圾比。
 - 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slice` 的 `object_id` 索引反查，`object` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
 - `replica` 中的每一行都表示该副本已完整落盘：副本行只在数据写完之后才插入。
-- `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不计入副本数。
+- `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不满足预期位置的条目，但算进保底份数。
 - `verified_at` 是副本最后一次通过大小和校验和核对的时间；为空表示没有核对过。只在检查或读取中通过核对时更新，写入时不设置。
 - 一个 blob 的所有 tile 默认尽量放在同一个存储位置，满了再溢出（粘性放置），平时 blob 的可读性只取决于少数几块盘。
 
