@@ -20,7 +20,7 @@ import type { OverviewData } from '../model/overview'
 import type { BindingDraft, DraftNote, NewFileRules, ReplicaRequirement } from '../model/policy'
 import type { SettingsData } from '../model/settings'
 import type { DaemonInfo, PageId } from '../model/shell'
-import type { TasksData } from '../model/tasks'
+import type { MaintainAction, TasksData } from '../model/tasks'
 import { AppShell, type AppShellProps } from '../views/AppShell'
 import { CreateView, type CreateForm } from '../views/CreateView'
 import { FilesView } from '../views/FilesView'
@@ -274,11 +274,11 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
   )
 }
 
-export function TasksStory({ data }: { data: TasksData }) {
+export function TasksStory({ data, busy }: { data: TasksData; busy?: MaintainAction }) {
   const [last, setLast] = useState('')
   return (
-    <Framed active="tasks" badges={data.check.lostObjects > 0 || data.repairPaused.length > 0 || data.quarantined.length > 0 ? { tasks: 1 } : {}} last={last}>
-      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(ids) => setLast(`删除被隔离的副本 ${ids.length} 份（先弹出确认）：${ids.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
+    <Framed active="tasks" badges={(data.check?.lostObjects ?? 0) > 0 || data.repairPaused.length > 0 || (data.quarantined?.length ?? 0) > 0 ? { tasks: 1 } : {}} last={last}>
+      <TasksView data={data} now={NOW} busy={busy} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(ids) => setLast(`删除被隔离的副本 ${ids.length} 份（先弹出确认）：${ids.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
     </Framed>
   )
 }

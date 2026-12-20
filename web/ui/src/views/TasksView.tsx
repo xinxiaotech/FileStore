@@ -1,14 +1,16 @@
 import { useId, useState } from 'react'
 import { dateTime, size, span } from '../format'
-import type { BoostLevel, QuarantinedCopy, TasksData } from '../model/tasks'
+import type { BoostLevel, MaintainAction, QuarantinedCopy, TasksData } from '../model/tasks'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 
 export interface TasksViewProps {
   data: TasksData
   now: number
+  /** 正在执行的手动操作：请求发出去了，等常驻进程做完。这期间几个执行按钮都不能点，免得重复提交。 */
+  busy?: MaintainAction
   onTask: (id: string, action: 'pause' | 'limit') => void
   onPauseAll: () => void
-  onMaintain: (what: 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'orphans') => void
+  onMaintain: (what: MaintainAction) => void
   /** 删除被隔离的副本（要先确认，确认对话框由调用方弹出）。 */
   onDeleteQuarantined: (ids: string[]) => void
   /** 自动修复因大量丢失暂停后，用户确认照常修复这个存储位置。 */
@@ -24,20 +26,32 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
 
-export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
+/** 手动操作执行中的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
+const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在重新规划…', reclaim: '正在回收…', check: '正在检查…' }
+
+export function TasksView({ data: d, now, busy, onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
+  const todo = <Pending state="未实现" />
+  const running = d.running ?? []
+  /** 一个执行按钮：有操作在执行时都不能点，正在执行的那个换成“正在…”。 */
+  const run = (what: MaintainAction, label: string, cls = 'btn') => (
+    <button type="button" className={cls} disabled={busy != null} onClick={() => onMaintain(what)}>{busy === what ? (BUSY_LABEL[what] ?? label) : label}</button>
+  )
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
         <Pending state="待决定">是否能手动触发</Pending>
-        <button type="button" className="btn" onClick={() => onMaintain('replan')}>重新规划</button>
+        {run('replan', '重新规划')}
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="待设计">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button></span>}>
-          {d.running.map((t) => (
+        {busy && BUSY_LABEL[busy] && (
+          <Note kind="info"><b>{BUSY_LABEL[busy]}</b>要等常驻进程做完，数据多时可能要很久；做完后结果显示在页面顶部。可以先去别的页面，不会中断它。</Note>
+        )}
+        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="待设计">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
+          {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
               <div><Bar percent={t.percent} /><div className="muted" style={{ marginTop: 6 }}>{t.paused ? '已暂停' : t.state}</div></div>
@@ -47,32 +61,52 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onDele
               </div>
             </div>
           ))}
-          <div className="row" style={{ paddingTop: 12 }}>
-            {d.idle.map((i) => <Chip key={i} kind="mute">{i}</Chip>)}
-            {d.queued > 0 && <span className="muted">队列还有 {d.queued} 项排队</span>}
-            {d.running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
-          </div>
+          {d.running == null ? (
+            <div className="row"><span className="muted">进行中的任务、进度和队列</span>{todo}</div>
+          ) : (
+            <div className="row" style={{ paddingTop: 12 }}>
+              {d.idle.map((i) => <Chip key={i} kind="mute">{i}</Chip>)}
+              {d.queued > 0 && <span className="muted">队列还有 {d.queued} 项排队</span>}
+              {running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
+            </div>
+          )}
+          {d.events && (
+            <div className="sep stack" style={{ gap: 6, marginTop: 12 }}>
+              <span className="muted">最近的后台事件（常驻进程启动以来，新的在前）</span>
+              {d.events.length === 0 ? <span>还没有。</span> : (
+                <ul className="note-list">{d.events.slice(-EVENTS_SHOWN).reverse().map((e, i) => <li key={d.events!.length - i}>{e}</li>)}</ul>
+              )}
+              {d.events.length > EVENTS_SHOWN && <span className="muted">{`更早的 ${d.events.length - EVENTS_SHOWN} 条没有列出。`}</span>}
+            </div>
+          )}
         </Card>
         <div className="grid2">
-          <Card title="回收" right={<Chip kind="info">默认只预览</Chip>}>
+          <Card title="回收" right={d.reclaim ? <Chip kind="info">默认只预览</Chip> : <Pending state="未实现">预览</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">
-                {`只清理已到期的旧数据。不再用的数据会多留 ${d.reclaim.graceMinutes} 分钟（宽限期），免得正在读的程序读到一半失败；正在写入和复制的数据有 ${d.reclaim.leaseMinutes} 分钟的租约保护。默认只预览，不删除。`}
+                {d.reclaim
+                  ? `只清理已到期的旧数据。不再用的数据会多留 ${d.reclaim.graceMinutes} 分钟（宽限期），免得正在读的程序读到一半失败；正在写入和复制的数据有 ${d.reclaim.leaseMinutes} 分钟的租约保护。默认只预览，不删除。`
+                  : '只清理已到期的旧数据。不再用的数据会多留一段时间（宽限期），免得正在读的程序读到一半失败；正在写入和复制的数据有租约保护。常驻进程也会定期自己回收。'}
               </span>
-              <table style={{ minWidth: 0 }}>
-                <thead><tr><th>类别</th><th>已到期</th><th>可释放</th><th>未到期（排除）</th></tr></thead>
-                <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.itemCount.toLocaleString()}</td><td>{size(r.bytes)}</td><td>{r.notDue.toLocaleString()}</td></tr>)}</tbody>
-              </table>
-              {d.running.length > 0 && (
-                <Note kind="warn">{`现在有任务在跑（${d.running.map((t) => t.name).join('、')}）。执行回收前最好等它们结束；它们登记的数据还在租约内，不会被删。`}</Note>
+              {d.reclaim ? (
+                <table style={{ minWidth: 0 }}>
+                  <thead><tr><th>类别</th><th>已到期</th><th>可释放</th><th>未到期（排除）</th></tr></thead>
+                  <tbody>{d.reclaim.rows.map((r) => <tr key={r.what}><td>{r.what}</td><td>{r.itemCount.toLocaleString()}</td><td>{size(r.bytes)}</td><td>{r.notDue.toLocaleString()}</td></tr>)}</tbody>
+                </table>
+              ) : (
+                <div className="row"><span className="muted">已到期和未到期的各有多少、能释放多少空间</span>{todo}</div>
               )}
-              {d.reclaim.blocked && <Note kind="warn"><b>{d.reclaim.blocked.location} 离线</b>：其上的 {d.reclaim.blocked.itemCount} 项待删除要等它上线后才能处理。</Note>}
+              {running.length > 0 && (
+                <Note kind="warn">{`现在有任务在跑（${running.map((t) => t.name).join('、')}）。执行回收前最好等它们结束；它们登记的数据还在租约内，不会被删。`}</Note>
+              )}
+              {d.reclaim?.blocked && <Note kind="warn"><b>{d.reclaim.blocked.location} 离线</b>：其上的 {d.reclaim.blocked.itemCount} 项待删除要等它上线后才能处理。</Note>}
               <div className="row">
-                <button type="button" className="btn primary" onClick={() => onMaintain('reclaim')}>执行已到期的回收</button>
+                {run('reclaim', '执行已到期的回收', 'btn primary')}
                 <button type="button" className="btn" onClick={() => onMaintain('shorten-grace')}>缩短宽限期</button>
               </div>
             </div>
           </Card>
+          {c ? (
           <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
@@ -100,37 +134,61 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onDele
                 </Note>
               ))}
               {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本接入不上（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
-              <div><button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button></div>
+              <div>{run('check', '检查', 'btn primary')}</div>
             </div>
           </Card>
+          ) : (
+          <Card title="完整性检查" right={todo}>
+            <div className="stack" style={{ gap: 12 }}>
+              <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。现在的检查只报告结果，不改动任何副本。</span>
+              <div className="row"><span className="muted">上次检查的时间和结果、受影响的文件</span>{todo}</div>
+              <div className="row"><span className="muted">自动修复：隔离有问题的副本，再由调和器从好副本补一份</span>{todo}</div>
+              <div>{run('check', '检查', 'btn primary')}</div>
+            </div>
+          </Card>
+          )}
         </div>
-        {d.quarantined.length > 0 && <QuarantineCard copies={d.quarantined} onDelete={onDeleteQuarantined} onOpenFile={onOpenFile} />}
+        {d.quarantined == null ? (
+          <Card title="被隔离的副本" right={todo}>
+            <span className="muted">修复时被隔离的损坏或丢失的副本列在这里，确认没用了再删除。</span>
+          </Card>
+        ) : d.quarantined.length > 0 && <QuarantineCard copies={d.quarantined} onDelete={onDeleteQuarantined} onOpenFile={onOpenFile} />}
         <div className="grid2">
           <Card title="加速模式" right={<Pending state="待决定">范围、时限与未落盘上限</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <Note kind="warn">临时放松持久性，换取小文件批量写入的速度（解压、编译、批量导入）。默认关闭，随时可关；关闭时先把未落盘的数据落盘并报告结果。</Note>
-              <div role="radiogroup" aria-label="加速模式">
-                {LEVELS.map((l) => (
-                  <label className="radio" key={l.id}>
-                    <input type="radio" name={boostName} checked={d.boost.level === l.id} onChange={() => onBoost(l.id)} />
-                    <span><b>{l.name}</b><br /><span className="muted">{l.desc}</span></span>
-                  </label>
-                ))}
-              </div>
-              <Kv label={100} rows={[['范围', d.boost.scope ?? <Pending state="待决定" key="s">按挂载、按进程还是按目录</Pending>], ['时限', d.boost.timeLimit], ['未落盘上限', d.boost.cap]]} />
-              <div className="row">
-                <Chip kind={d.boost.dirtyBytes ? 'warn' : 'mute'}>{`当前未落盘 ${size(d.boost.dirtyBytes)}`}</Chip>
-                <Chip kind="mute">{`最长窗口 ${d.boost.window}`}</Chip>
-              </div>
+              {d.boost ? (
+                <>
+                  <div role="radiogroup" aria-label="加速模式">
+                    {LEVELS.map((l) => (
+                      <label className="radio" key={l.id}>
+                        <input type="radio" name={boostName} checked={d.boost!.level === l.id} onChange={() => onBoost(l.id)} />
+                        <span><b>{l.name}</b><br /><span className="muted">{l.desc}</span></span>
+                      </label>
+                    ))}
+                  </div>
+                  <Kv label={100} rows={[['范围', d.boost.scope ?? <Pending state="待决定" key="s">按挂载、按进程还是按目录</Pending>], ['时限', d.boost.timeLimit], ['未落盘上限', d.boost.cap]]} />
+                  <div className="row">
+                    <Chip kind={d.boost.dirtyBytes ? 'warn' : 'mute'}>{`当前未落盘 ${size(d.boost.dirtyBytes)}`}</Chip>
+                    <Chip kind="mute">{`最长窗口 ${d.boost.window}`}</Chip>
+                  </div>
+                </>
+              ) : (
+                <div className="row"><span className="muted">开关、范围、时限和未落盘的数据</span>{todo}</div>
+              )}
             </div>
           </Card>
           <Card title="孤儿与一致性检查" right={<Pending state="待设计" />}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">发现元数据之外的问题：存储位置里有 object 而元数据没有记录；记录指向不存在的 blob；没有任何记录引用的 blob。</span>
-              <table style={{ minWidth: 0 }}>
-                <thead><tr><th>类型</th><th>发现</th><th>处理</th></tr></thead>
-                <tbody>{d.orphans.map((o) => <tr key={o.kind}><td>{o.kind}</td><td>{o.found ?? '—'}</td><td>{o.handling}</td></tr>)}</tbody>
-              </table>
+              {d.orphans ? (
+                <table style={{ minWidth: 0 }}>
+                  <thead><tr><th>类型</th><th>发现</th><th>处理</th></tr></thead>
+                  <tbody>{d.orphans.map((o) => <tr key={o.kind}><td>{o.kind}</td><td>{o.found ?? '—'}</td><td>{o.handling}</td></tr>)}</tbody>
+                </table>
+              ) : (
+                <div className="row"><span className="muted">各类问题发现了多少、怎么处理</span>{todo}</div>
+              )}
               <div><button type="button" className="btn" onClick={() => onMaintain('orphans')}>检查</button></div>
             </div>
           </Card>
@@ -139,6 +197,9 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onDele
     </div>
   )
 }
+
+/** 后台事件最多列出这么多条。 */
+const EVENTS_SHOWN = 12
 
 const REFILL_TEXT: Record<QuarantinedCopy['refill'], string> = { done: '已在别处补齐', waiting: '等待补齐', blocked: '删除后才能补' }
 const SHOWN = 20

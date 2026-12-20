@@ -22,13 +22,17 @@ const quarantinedLoss: QuarantinedCopy[] = [
   { id: 'q6', location: '网盘', file: '/录播/2024/2024-02 直播 07.flv', fileCount: 1, objectId: 'c6e1240a9d', reason: 'missing', bytes: null, at: NOW - 3600_000, refill: 'done' },
 ]
 
-export const tasksBusy: TasksData = {
+/** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
+type FullTasks = Required<TasksData>
+
+export const tasksBusy: FullTasks = {
   running: [
     { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 424 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 能搬的约 8 分搬完；另有 15 GiB 要等外置盘 WD-8T 上线', paused: false },
   ],
   queued: 3,
   idle: ['整理：空闲', '回收：下次 02:00'],
+  events: ['存储位置状态有变化，开始调和', '调和：复制 212，移除 0，未满足 0，出错 0', '回收了 96 个 object', '淘汰了 14 份过期的缓存副本'],
   reclaim: {
     // 和代码里的初值一致（未实测）。
     graceMinutes: 5,
@@ -53,7 +57,7 @@ export const tasksBusy: TasksData = {
 }
 
 /** 空闲：没有任务在跑，上次检查全部无误。 */
-export const tasksIdle: TasksData = {
+export const tasksIdle: FullTasks = {
   ...tasksBusy,
   running: [],
   queued: 0,
@@ -63,21 +67,21 @@ export const tasksIdle: TasksData = {
 }
 
 /** 检查发现 5 份副本有问题：3 份已自动修复（隔离）；另外 2 份所在的 object 没有好副本，已丢失，记录不动。 */
-export const tasksLoss: TasksData = {
+export const tasksLoss: FullTasks = {
   ...tasksIdle,
   check: { good: 534_816, corrupt: 4, missing: 1, lostObjects: 2, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 3, unreachableLocations: [], lostFiles: ['/照片/2023/IMG_0815.CR3', '/录播/2023/2023-11 直播 03.flv'] },
   quarantined: quarantinedLoss,
 }
 
 /** 网盘一次丢了 12,480 份副本：自动修复暂停，这些副本没有隔离。 */
-export const tasksPaused: TasksData = {
+export const tasksPaused: FullTasks = {
   ...tasksIdle,
   check: { ...tasksIdle.check, good: 522_341, missing: 12_480, at: NOW - 3600_000 },
   repairPaused: [{ location: '网盘', missing: 12_480 }],
 }
 
 /** 加速模式已开：延迟落盘。 */
-export const tasksBoosted: TasksData = {
+export const tasksBoosted: FullTasks = {
   ...tasksIdle,
   boost: { level: 'delay', scope: null, timeLimit: '还剩 42 分钟', cap: '512 MiB，超过后退回同步写', dirtyBytes: 214 * 1024 ** 2, window: '38 秒' },
 }

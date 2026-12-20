@@ -1,4 +1,4 @@
-/** 任务与维护页的数据形状。 */
+/** 任务与维护页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 
 export interface RunningTask {
   id: string
@@ -85,16 +85,26 @@ export interface OrphanRow {
   handling: string
 }
 
+/** 可以在页面上手动执行的维护操作。 */
+export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'orphans'
+
 export interface TasksData {
-  running: RunningTask[]
+  /** 进行中的后台任务；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
+  running?: RunningTask[]
   queued: number
   idle: string[]
-  reclaim: ReclaimPreview
-  check: CheckResult
-  /** 现在被隔离、还没删除的副本（跨多次检查累积）。 */
-  quarantined: QuarantinedCopy[]
+  /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */
+  events?: string[]
+  /** 回收的预览和两个时限；后端还没有时不给。 */
+  reclaim?: ReclaimPreview
+  /** 上次完整性检查的结果；后端还没有时不给（这时检查只报告，不自动修复）。 */
+  check?: CheckResult
+  /** 现在被隔离、还没删除的副本（跨多次检查累积）；后端还没有时不给。 */
+  quarantined?: QuarantinedCopy[]
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPause[]
-  boost: BoostState
-  orphans: OrphanRow[]
+  /** 加速模式；后端还没有时不给。 */
+  boost?: BoostState
+  /** 孤儿与一致性检查的各类结果；后端还没有时不给。 */
+  orphans?: OrphanRow[]
 }
