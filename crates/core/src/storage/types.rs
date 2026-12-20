@@ -24,7 +24,7 @@ impl fmt::Debug for ObjectId {
     }
 }
 
-/// 存储位置的 id，写在位置的身份标记里。
+/// 存储位置的 id，写在存储位置的身份标记里。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocationId(pub [u8; 16]);
 
@@ -91,7 +91,7 @@ impl Config {
 pub struct DriverInfo {
     pub name: String,
     pub description: String,
-    /// 默认限制；用户可以在位置配置里覆盖。
+    /// 默认限制；用户可以在存储位置配置里覆盖。
     pub default_limits: Limits,
     pub capabilities: Capabilities,
 }

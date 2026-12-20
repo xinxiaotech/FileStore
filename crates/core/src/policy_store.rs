@@ -121,7 +121,7 @@ pub fn set_write(
     })
 }
 
-/// 读取当前策略；没有设置过时是一份、任意位置。
+/// 读取当前策略；没有设置过时是一份、任意存储位置。
 pub fn get(meta: &Meta) -> Result<Policy, DataError> {
     let copies = get_param(meta, "policy.copies")?
         .and_then(|s| s.parse::<usize>().ok())

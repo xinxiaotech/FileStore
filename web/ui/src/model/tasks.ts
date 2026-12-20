@@ -16,7 +16,7 @@ export interface ReclaimPreview {
   leaseMinutes: number
   /** itemCount、bytes 是已到期的；notDue 是还没到期、这次会排除的记录数。 */
   rows: { what: string; itemCount: number; bytes: number; notDue: number }[]
-  /** 因为位置离线而暂时无法处理的待删除项。 */
+  /** 因为存储位置离线而暂时无法处理的待删除项。 */
   blocked: { location: string; itemCount: number } | null
 }
 

@@ -55,7 +55,7 @@ pub trait ObjectStore: Send + Sync {
     /// 读出身份标记；没有标记返回 `None`。
     fn identity(&self) -> Result<Option<LocationId>, StorageError>;
 
-    /// 新建位置时写入身份标记。
+    /// 新建存储位置时写入身份标记。
     fn init(&self, id: LocationId) -> Result<(), StorageError>;
 
     /// 释放所有资源，用于下线。

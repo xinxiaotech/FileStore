@@ -63,7 +63,7 @@ impl DataLayer {
         .transpose()
     }
 
-    /// 读之后调用：缓存要求的位置上还缺副本的 object 排进队列。
+    /// 读之后调用：缓存要求的存储位置上还缺副本的 object 排进队列。
     pub(crate) fn queue_read_cache(&self, blob: BlobId, slices: &[SliceRow]) {
         let policy = self.policy.policy_of(blob);
         let Some((only, _)) = cache_only(&policy) else {
@@ -160,7 +160,7 @@ impl DataLayer {
         renewed
     }
 
-    /// 淘汰已过期的缓存副本，但 object 没有任何持久副本（连离线位置上的也没有）时不动。
+    /// 淘汰已过期的缓存副本，但 object 没有任何持久副本（连离线存储位置上的也没有）时不动。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());

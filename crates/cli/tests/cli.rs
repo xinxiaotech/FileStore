@@ -1,4 +1,4 @@
-//! 端到端：用真实的命令行进程走一遍创建文件系统、添加位置、blob 读写。
+//! 端到端：用真实的命令行进程走一遍创建文件系统、添加存储位置、blob 读写。
 
 use std::io::Write;
 use std::path::Path;
@@ -546,7 +546,7 @@ fn maintain_status_points_at_what_needs_doing() {
         "{s}"
     );
 
-    // 策略要两份，但只有一个位置：副本不足。
+    // 策略要两份，但只有一个存储位置：副本不足。
     ok(&db, &["fs", "policy", "--copies", "2"], None);
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("1 个 object 的副本不足"), "{s}");

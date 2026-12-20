@@ -189,13 +189,13 @@ impl DataLayer {
         })
     }
 
-    /// 换掉策略提供方（默认是“一份、任意位置、写完才回报”）。
+    /// 换掉策略提供方（默认是“一份、任意存储位置、写完才回报”）。
     pub fn with_policy(mut self, policy: Arc<dyn PolicyProvider>) -> Self {
         self.policy = policy;
         self
     }
 
-    /// 换掉存储位置视图（默认是所有已接入的位置，全部启用、在线、没有标签）。
+    /// 换掉存储位置视图（默认是所有已接入的存储位置，全部启用、在线、没有标签）。
     pub fn with_locations(mut self, view: Arc<dyn Locations>) -> Self {
         self.view = view;
         self
@@ -240,7 +240,7 @@ impl DataLayer {
         })
     }
 
-    /// 所有已接入存储位置的总空间和可用空间（只算报告了数值的位置，查询失败的跳过）。
+    /// 所有已接入存储位置的总空间和可用空间（只算报告了数值的存储位置，查询失败的跳过）。
     pub fn capacity(&self) -> (u64, u64) {
         let (mut total, mut free) = (0u64, 0u64);
         let stores = self.stores.read().unwrap().clone();
@@ -452,7 +452,7 @@ impl DataLayer {
             let dst = (seg.start - offset) as usize;
             out[dst..dst + seg.len as usize].copy_from_slice(&data[from..to]);
         }
-        // 读到的 object 如果在读缓存要求的位置上还没有副本，排队建缓存（不阻塞这次读）。
+        // 读到的 object 如果在读缓存要求的存储位置上还没有副本，排队建缓存（不阻塞这次读）。
         self.queue_read_cache(id, &slices);
         // 刷出中缓冲在下，脏缓冲在上。
         if let Some(f) = flushing {
@@ -721,7 +721,7 @@ impl DataLayer {
         self.stores.write().unwrap().retain(|(i, _)| *i != id);
     }
 
-    /// 运行中接入一个新的存储位置。已经接入的位置不能重复接入。
+    /// 运行中接入一个新的存储位置。已经接入的存储位置不能重复接入。
     pub fn attach(&self, id: LocationId, store: Arc<dyn ObjectStore>) -> bool {
         let mut stores = self.stores.write().unwrap();
         if stores.iter().any(|(i, _)| *i == id) {
@@ -776,7 +776,7 @@ impl DataLayer {
         out
     }
 
-    /// 当前存储位置视图里已接入（有 store）的位置。
+    /// 当前存储位置视图里已接入（有 store）的存储位置。
     fn view(&self) -> Vec<LocationInfo> {
         self.view
             .locations()
@@ -785,7 +785,7 @@ impl DataLayer {
             .collect()
     }
 
-    /// 生成 object id，按策略规划目标位置，对每个目标先登记、再写入。
+    /// 生成 object id，按策略规划目标存储位置，对每个目标先登记、再写入。
     ///
     /// 写策略给出两个数：先同步写几份、写成的少于几份算失败。两个数都按预期位置要求的
     /// 份数算，不按现在能写的存储位置数算：存储位置离线或写满时不会悄悄降低要求。
@@ -793,7 +793,7 @@ impl DataLayer {
     /// 没同步写的由调和器补齐；达不到“至少”则失败，已经写下的 object 由登记兜底回收。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
-        // 写缓存：先写到写缓存要求指定的位置，这些副本是带有效期的缓存副本，
+        // 写缓存：先写到写缓存要求指定的存储位置，这些副本是带有效期的缓存副本，
         // 持久副本之后由调和器补齐。
         let write_cache = match (&policy.write_ack, &policy.write_cache) {
             (WriteAck::CacheDone, Some(spec)) => Some(spec.clone()),
@@ -830,7 +830,7 @@ impl DataLayer {
                 writable: targets.len(),
             });
         }
-        // 先写哪几份：可用空间多的在前，与规划挑位置的偏好一致。
+        // 先写哪几份：可用空间多的在前，与规划挑存储位置的偏好一致。
         let free_of = |id: &LocationId| {
             view.iter()
                 .find(|l| l.id == *id)
@@ -851,7 +851,7 @@ impl DataLayer {
             for (loc, r) in self.put_registered(object_id, &now, data)? {
                 match r {
                     Ok(()) => done.push(loc),
-                    // 这个位置写不进去。登记留在待删除表里，到期后回收。
+                    // 这个存储位置写不进去。登记留在待删除表里，到期后回收。
                     Err(e) => last = DataError::Storage(e),
                 }
             }
@@ -963,7 +963,7 @@ impl DataLayer {
     /// 从某个副本取整个 object 并校验。
     ///
     /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
-    /// object 搬到了别处并删掉了旧副本。在线的位置排在前面。
+    /// object 搬到了别处并删掉了旧副本。在线的存储位置排在前面。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
         self.fetch_replica(s.object_id, s.stored_size, s.checksum, s.locations.clone())
     }
@@ -1023,7 +1023,7 @@ impl DataLayer {
 /// 和刷出同一次提交里执行的附加操作。
 pub type CommitHook = dyn Fn(&Transaction<'_>) -> Result<(), DataError>;
 
-/// 默认的存储位置视图：给定的位置全部启用、在线、没有标签。
+/// 默认的存储位置视图：给定的存储位置全部启用、在线、没有标签。
 struct AllOnline(Vec<LocationId>);
 
 impl Locations for AllOnline {
@@ -1225,7 +1225,7 @@ pub(crate) fn is_intact(data: &[u8], stored_size: u64, checksum: u32) -> bool {
     data.len() as u64 == stored_size && crc32fast::hash(data) == checksum
 }
 
-/// 一份副本：所在位置，以及它现在是不是带有效期的缓存副本。
+/// 一份副本：所在存储位置，以及它现在是不是带有效期的缓存副本。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Replica {
     pub loc: LocationId,

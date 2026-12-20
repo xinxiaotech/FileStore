@@ -1,9 +1,9 @@
-//! 放置规划：给定策略、存储位置视图和一个 object 已有的副本，算出应该在哪些位置
+//! 放置规划：给定策略、存储位置视图和一个 object 已有的副本，算出应该在哪些存储位置
 //! 新增副本、哪些副本多余，以及每条要求的状态。
 //!
 //! 规划是不改变任何状态的纯函数。把它建模成最小费用最大流求精确解：
 //! 先让尽可能多的要求得到满足（与要求的书写顺序无关），再在这些方案里尽量保留已有的
-//! 副本，其次选可用空间多的位置。
+//! 副本，其次选可用空间多的存储位置。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,7 @@ use crate::storage::LocationId;
 /// 存储位置的标签：键值对，全部由用户设置。
 pub type Tags = BTreeMap<String, String>;
 
-/// 按标签筛选存储位置：所有条件都满足才匹配；没有条件时匹配所有位置。
+/// 按标签筛选存储位置：所有条件都满足才匹配；没有条件时匹配所有存储位置。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selector(pub Vec<(String, String)>);
 
@@ -37,9 +37,9 @@ impl Selector {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
-    /// 从符合条件的位置里挑 n 个。
+    /// 从符合条件的存储位置里挑 n 个。
     N(usize),
-    /// 每个符合条件的位置各一份（带分散条件时，每个取值一份）。
+    /// 每个符合条件的存储位置各一份（带分散条件时，每个取值一份）。
     All,
 }
 
@@ -48,7 +48,7 @@ pub enum Count {
 pub struct ReplicaRequirementClause {
     pub count: Count,
     pub selector: Selector,
-    /// 标签 `键` 取值相同的位置至多选一个。
+    /// 标签 `键` 取值相同的存储位置至多选一个。
     pub spread_by: Option<String>,
 }
 
@@ -147,9 +147,9 @@ pub struct CacheRequirement {
 pub struct Policy {
     pub expected_placement: Vec<ReplicaRequirementClause>,
     pub write_ack: WriteAck,
-    /// 读到没有缓存副本的 object 时，按它在这些位置建缓存副本。
+    /// 读到没有缓存副本的 object 时，按它在这些存储位置建缓存副本。
     pub read_cache: Option<CacheRequirement>,
-    /// 新写入的 object 先写到这些位置（`write_ack` 为 `CacheDone` 时写完就回报）。
+    /// 新写入的 object 先写到这些存储位置（`write_ack` 为 `CacheDone` 时写完就回报）。
     pub write_cache: Option<CacheRequirement>,
 }
 
@@ -244,29 +244,29 @@ impl PolicyProvider for FixedPolicy {
 /// 每条要求的规划结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClausePlan {
-    /// 需要几份（`all` 为符合条件的位置数或取值数）。
+    /// 需要几份（`all` 为符合条件的存储位置数或取值数）。
     pub needed: usize,
-    /// 已经分配到的位置数（已有副本加要新增的）。
+    /// 已经分配到的存储位置数（已有副本加要新增的）。
     pub assigned: usize,
-    /// 其中已有副本的位置数。
+    /// 其中已有副本的存储位置数。
     pub have: usize,
-    /// 已有副本里，所在位置现在读不到的份数。
+    /// 已有副本里，所在存储位置现在读不到的份数。
     pub have_unavailable: usize,
-    /// 还缺的份数里，因为符合条件的位置离线或不可写而暂时补不了的份数。
+    /// 还缺的份数里，因为符合条件的存储位置离线或不可写而暂时补不了的份数。
     pub waiting: usize,
     /// 没有任何存储位置符合选择器。
     pub no_match: bool,
-    /// 有符合条件的位置缺少分散用的标签键。
+    /// 有符合条件的存储位置缺少分散用的标签键。
     pub spread_key_missing: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
-    /// 每条要求分到的位置（与策略里的要求同序）。
+    /// 每条要求分到的存储位置（与策略里的要求同序）。
     pub assigned: Vec<Vec<LocationId>>,
-    /// 需要新增副本的位置。
+    /// 需要新增副本的存储位置。
     pub add: Vec<LocationId>,
-    /// 已有、但不满足任何要求的副本所在的位置。
+    /// 已有、但不满足任何要求的副本所在的存储位置。
     pub surplus: Vec<LocationId>,
     pub clauses: Vec<ClausePlan>,
 }
@@ -361,11 +361,11 @@ impl Flow {
     }
 }
 
-/// 已有副本优先于一切，其次是可用空间多的位置。
+/// 已有副本优先于一切，其次是可用空间多的存储位置。
 const EXISTING_COST: i64 = 0;
 const NEW_COST_BASE: i64 = 1;
 
-/// 规划。`existing` 是该 object 已有副本所在的位置。
+/// 规划。`existing` 是该 object 已有副本所在的存储位置。
 pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]) -> Plan {
     let existing: BTreeSet<LocationId> = existing.iter().copied().collect();
     // 可用空间多的排在前面，空间相同按 id，结果确定。
@@ -389,7 +389,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
         ..Plan::default()
     };
 
-    // 节点编号：0 源，1 汇，之后是 要求、(要求,组)、位置。
+    // 节点编号：0 源，1 汇，之后是 要求、(要求,组)、存储位置。
     let mut next = 2;
     let source = 0;
     let sink = 1;
@@ -405,7 +405,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
             next - 1
         })
         .collect();
-    // 每条要求的分组：键是分散取值（没有该键的位置各自一组），值是该组的位置下标。
+    // 每条要求的分组：键是分散取值（没有该键的存储位置各自一组），值是该组的存储位置下标。
     let mut group_defs: Vec<Vec<Vec<usize>>> = Vec::new();
     for (ri, req) in policy.expected_placement.iter().enumerate() {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -440,7 +440,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
         .collect();
 
     let mut flow = Flow::new(next);
-    let mut location_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); req_count]; // (边编号, 位置下标)
+    let mut location_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); req_count]; // (边编号, 存储位置下标)
     for (ri, req) in policy.expected_placement.iter().enumerate() {
         let groups = &group_defs[ri];
         let matching: usize = groups.iter().map(Vec::len).sum();
@@ -494,7 +494,7 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
             }
         }
         let rp = &mut result.clauses[ri];
-        // 缺的份数里，符合条件但暂时不能写的位置（离线、只读、没空间）数量。
+        // 缺的份数里，符合条件但暂时不能写的存储位置（离线、只读、没空间）数量。
         let shortfall = rp.needed.saturating_sub(rp.assigned);
         let blocked = group_defs[ri]
             .iter()
@@ -600,7 +600,7 @@ mod tests {
             &[ssd, hdd],
             &[],
         );
-        // 只有一个符合条件的位置：放一份，标为未达成。
+        // 只有一个符合条件的存储位置：放一份，标为未达成。
         assert_eq!(p.add, vec![lid(1)]);
         assert!(!p.satisfied());
         assert_eq!(p.clauses[0].needed, 2);
@@ -884,7 +884,7 @@ mod tests {
             for (ri, ids) in p.assigned.iter().enumerate() {
                 for id in ids {
                     let li = locs.iter().position(|l| l.id == *id).unwrap();
-                    prop_assert!(assignment[li].is_none(), "一个位置被分给了两条要求");
+                    prop_assert!(assignment[li].is_none(), "一个存储位置被分给了两条要求");
                     assignment[li] = Some(ri);
                 }
             }

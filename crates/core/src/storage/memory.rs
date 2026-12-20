@@ -1,6 +1,6 @@
 //! 内存驱动：object 存在内存里。
 //!
-//! 它既是第一个驱动，也是测试替身：可以让整个位置离线、变成只读、限制容量，
+//! 它既是第一个驱动，也是测试替身：可以让整个存储位置离线、变成只读、限制容量，
 //! 让指定的调用失败，或者给每次调用加上延迟。
 
 use std::collections::{HashMap, VecDeque};
@@ -108,7 +108,7 @@ impl Control {
         self.disk.lock().objects.contains_key(&id)
     }
 
-    /// 直接改写一个已有 object 的内容，用来模拟位置里的文件损坏。
+    /// 直接改写一个已有 object 的内容，用来模拟存储位置里的文件损坏。
     pub fn overwrite_directly(&self, id: ObjectId, data: Vec<u8>) {
         let mut st = self.disk.lock();
         if let Some(old) = st.objects.insert(id, data.clone()) {
@@ -116,7 +116,7 @@ impl Control {
         }
     }
 
-    /// 直接取走一个 object，不经过接口，用来模拟位置里的文件被手工删掉。
+    /// 直接取走一个 object，不经过接口，用来模拟存储位置里的文件被手工删掉。
     pub fn remove_directly(&self, id: ObjectId) -> bool {
         let mut st = self.disk.lock();
         match st.objects.remove(&id) {

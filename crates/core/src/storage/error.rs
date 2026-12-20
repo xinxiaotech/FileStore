@@ -3,7 +3,7 @@ use std::fmt;
 /// 驱动返回的错误，必须落在这些类别里。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageError {
-    /// object 不在这个位置。
+    /// object 不在这个存储位置。
     NotFound,
     /// `put` 的 id 已存在。
     AlreadyExists,
@@ -17,7 +17,7 @@ pub enum StorageError {
     ReadOnly,
     /// 需要用户介入，例如无权限、网盘登录过期。
     NeedsAttention(String),
-    /// 身份标记与位置记录不一致。
+    /// 身份标记与存储位置记录不一致。
     IdentityMismatch,
     /// 调用了驱动没有声明的能力。
     Unsupported,

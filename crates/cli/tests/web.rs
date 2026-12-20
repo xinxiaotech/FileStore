@@ -253,7 +253,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         .0,
         200
     );
-    // 空的、已排空的位置可以直接移除；使用中的需要 force。
+    // 空的、已排空的存储位置可以直接移除；使用中的需要 force。
     let (c, _) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
     assert_eq!(c, 409);
     assert_eq!(
@@ -478,7 +478,7 @@ fn commands_coexist_with_a_running_serve() {
             String::from_utf8_lossy(&o.stderr)
         )
     };
-    // 只读元数据，以及位置和策略的设置：成功，而且没有任何警告。
+    // 只读元数据，以及存储位置和策略的设置：成功，而且没有任何警告。
     for args in [
         &["blob", "list"][..],
         &["file", "ls", "/"],
@@ -588,7 +588,7 @@ fn commands_coexist_with_a_running_serve() {
             text(&o)
         );
     }
-    // 查看状态：成功，并说明这个位置被占用。
+    // 查看状态：成功，并说明这个存储位置被占用。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
         assert!(o.status.success(), "{args:?}: {}", text(&o));

@@ -245,7 +245,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             let meta = open_meta(db, true)?;
             meta.backup_to(&dest).map_err(|e| e.to_string())?;
             println!(
-                "已把元数据库备份到 {}（只有文件名、目录和位置记录，不含文件内容）",
+                "已把元数据库备份到 {}（只有文件名、目录和存储位置记录，不含文件内容）",
                 dest.display()
             );
         }

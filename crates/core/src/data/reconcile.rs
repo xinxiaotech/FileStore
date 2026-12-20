@@ -1,6 +1,6 @@
 //! 调和：让每个 object 的副本分布符合它所属 blob 的策略。
 //!
-//! 对每个 object：取策略和存储位置视图规划，向缺的位置复制，满足要求之后再删多余的副本。
+//! 对每个 object：取策略和存储位置视图规划，向缺的存储位置复制，满足要求之后再删多余的副本。
 //! 复制先登记再写入、提交时再撤销登记，崩溃或放弃留下的文件由待删除表回收，
 //! 与刷出的写入是同一套保护。
 
@@ -19,7 +19,7 @@ pub struct ReconcileReport {
     pub copied: usize,
     /// 移除（交给待删除表）的多余副本数。
     pub removed: usize,
-    /// 要求没有满足的 object 数（位置不够、离线、没有空间等）。
+    /// 要求没有满足的 object 数（存储位置不够、离线、没有空间等）。
     pub unsatisfied: usize,
     /// 复制或检查时出错、留待下次重试的 object 数。
     pub failed: usize,
@@ -82,7 +82,7 @@ impl DataLayer {
 
         let mut all_added = true;
         for loc in &p.add {
-            // 目标位置上已有缓存副本：直接转成持久副本，不用再复制。
+            // 目标存储位置上已有缓存副本：直接转成持久副本，不用再复制。
             if replicas.iter().any(|r| r.cache && r.loc == *loc) {
                 if self.promote_replica(object, *loc)? {
                     report.copied += 1;
@@ -134,7 +134,7 @@ impl DataLayer {
         let data = self.fetch_replica(object, stored_size, checksum, sources.to_vec())?;
         let store = self.store(target).ok_or(DataError::NoLocation)?;
         let due = ts(self.clock.now().plus(self.options.lease));
-        // 登记这次写入。这个位置上已有该 object 的未认领记录（上次失败的写入、或刚被移除
+        // 登记这次写入。这个存储位置上已有该 object 的未认领记录（上次失败的写入、或刚被移除
         // 还没回收的副本）时延长它的期限，沿用；已被回收认领的则放弃，等回收完成后再来。
         // 即使认领发生在这之后，提交时撤销登记会失败，复制随之放弃，不会留下记录对不上的副本。
         let registered = self.meta.with(|c| {
@@ -149,7 +149,7 @@ impl DataLayer {
         }
         match store.put(object, &data) {
             Ok(()) => {}
-            // 上一次复制写下了文件但没来得及提交，或者这个位置上留着一份损坏的旧文件。
+            // 上一次复制写下了文件但没来得及提交，或者这个存储位置上留着一份损坏的旧文件。
             // 核对内容：相同就接着提交；不同就放弃，登记到期后由回收删掉，之后再复制。
             Err(crate::storage::StorageError::AlreadyExists) => {
                 let same = store

@@ -1,4 +1,4 @@
-//! 后台维护线程：探测位置状态、位置状态变化时立即调和、定期调和和回收。
+//! 后台维护线程：探测存储位置状态、存储位置状态变化时立即调和、定期调和和回收。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,7 +12,7 @@ use crate::storage::managed::ManagedStore;
 
 #[derive(Clone, Debug)]
 pub struct MaintenanceOptions {
-    /// 检查位置状态变化的间隔；离线的位置在这里被探测。
+    /// 检查存储位置状态变化的间隔；离线的存储位置在这里被探测。
     pub probe_every: Duration,
     /// 没有状态变化时，定期全量调和的间隔。
     pub reconcile_every: Duration,
@@ -34,7 +34,7 @@ impl Default for MaintenanceOptions {
 /// 一次后台任务的结果，交给调用方记录。
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// 位置状态发生变化，将立即调和。
+    /// 存储位置状态发生变化，将立即调和。
     ViewChanged,
     Reconciled(crate::data::ReconcileReport),
     Reclaimed(usize),
@@ -88,7 +88,7 @@ impl Maintainer {
                         break;
                     }
                 }
-                // 只探测离线的位置；在线的位置靠正常调用发现问题。
+                // 只探测离线的存储位置；在线的存储位置靠正常调用发现问题。
                 for s in &stores() {
                     if !s.health().online() {
                         s.probe();
@@ -263,14 +263,14 @@ mod tests {
     #[test]
     fn a_location_coming_back_triggers_reconcile_without_anyone_asking() {
         let (layer, managed, controls, view, policy) = setup(3, 2);
-        // 第三个位置先离线：一次失败的调用就把它标成离线。
+        // 第三个存储位置先离线：一次失败的调用就把它标成离线。
         controls[2].set_offline(true);
         let _ = managed[2].put(crate::storage::ObjectId([0; 16]), b"x");
         assert!(!managed[2].health().online());
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"0123456789").unwrap();
         layer.flush(id).unwrap();
-        // 策略提高到三份：只能放两份，等第三个位置。
+        // 策略提高到三份：只能放两份，等第三个存储位置。
         policy.lock().unwrap().expected_placement =
             vec![ReplicaRequirementClause::n_of(3, Selector::any())];
 

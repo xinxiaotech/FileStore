@@ -3,7 +3,7 @@
 //! 修复只移除有问题的副本记录（物理文件交给待删除表），并且只在该 object 另有一份
 //! 本次核对通过的副本时才这么做；之后调和器会从好的副本补回来。
 //! 没有任何好副本的 object 报告为丢失，不改动任何记录。
-//! 接入不上的位置上的副本无法核对，只计数。
+//! 接入不上的存储位置上的副本无法核对，只计数。
 
 use std::collections::BTreeMap;
 
@@ -20,7 +20,7 @@ pub struct CheckReport {
     pub missing: Vec<(ObjectId, LocationId)>,
     /// 大小或校验和不符的副本。
     pub corrupt: Vec<(ObjectId, LocationId)>,
-    /// 位置接入不上、没能核对的副本数。
+    /// 存储位置接入不上、没能核对的副本数。
     pub unreachable: usize,
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object：数据已经丢失。
     pub lost: Vec<ObjectId>,

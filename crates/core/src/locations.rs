@@ -253,7 +253,7 @@ pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
     })?)
 }
 
-/// 整体替换一个位置的标签。
+/// 整体替换一个存储位置的标签。
 pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
     if tags
         .iter()
@@ -414,8 +414,8 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
         .collect())
 }
 
-/// 运行时的存储位置视图：记录里的标签和意图（短暂缓存），加上各位置当前的健康状态和空间。
-/// 接入失败的位置、离线的位置都是离线。
+/// 运行时的存储位置视图：记录里的标签和意图（短暂缓存），加上各存储位置当前的健康状态和空间。
+/// 接入失败的存储位置、离线的存储位置都是离线。
 pub struct LiveLocations {
     meta: Arc<Meta>,
     managed: std::sync::RwLock<Vec<(LocationId, Arc<ManagedStore>)>>,
@@ -528,13 +528,13 @@ impl crate::placement::Locations for LiveLocations {
 pub struct Attached {
     /// 数据层用的存储位置（已经包上并发限制和健康状态）。
     pub stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
-    /// 同一批位置的管理句柄，后台探测和存储位置视图用。
+    /// 同一批存储位置的管理句柄，后台探测和存储位置视图用。
     pub managed: Vec<(LocationId, Arc<ManagedStore>)>,
-    /// 没能接入的位置及原因。数据层只会用接入成功的位置。
+    /// 没能接入的存储位置及原因。数据层只会用接入成功的存储位置。
     pub problems: Vec<(String, String)>,
 }
 
-/// 对每个记录的位置尝试接入一次，并核对身份标记。
+/// 对每个记录的存储位置尝试接入一次，并核对身份标记。
 /// 接入一个存储位置：打开实例并核对身份标记。
 fn attach_one(
     rec: &LocationRecord,

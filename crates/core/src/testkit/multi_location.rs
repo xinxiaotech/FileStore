@@ -48,7 +48,7 @@ pub struct Multi {
 }
 
 impl Multi {
-    /// `n` 个位置，标签 `disk` 依次为 a、a、b、b……
+    /// `n` 个存储位置，标签 `disk` 依次为 a、a、b、b……
     pub fn new(n: usize, policy: Policy) -> Self {
         Self::with_times(
             n,
@@ -174,7 +174,7 @@ impl Multi {
         self.layer.reclaim().unwrap();
     }
 
-    /// 每个位置里的文件恰好等于元数据里记录在该位置的副本，待删除表为空。
+    /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
     pub fn check_consistent(&self) -> Result<(), String> {
         let recorded = self.replicas();
         for (i, control) in self.controls.iter().enumerate() {
@@ -186,7 +186,7 @@ impl Multi {
             let have: HashSet<ObjectId> = control.object_ids().into_iter().collect();
             if want != have {
                 return Err(format!(
-                    "位置 {i}：记录 {} 个，实际 {} 个",
+                    "存储位置 {i}：记录 {} 个，实际 {} 个",
                     want.len(),
                     have.len()
                 ));
@@ -221,7 +221,7 @@ fn writes_the_required_number_of_replicas_and_reads_survive_one_going_offline() 
     for locs in m.replicas().values() {
         assert_eq!(locs.len(), 2);
     }
-    // 任何一个位置离线，数据都还读得到。
+    // 任何一个存储位置离线，数据都还读得到。
     for i in 0..3 {
         m.set_offline(i, true);
         assert_eq!(m.layer.read_at(id, 0, 100).unwrap(), b"hello world, twice");
@@ -444,7 +444,7 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.layer.flush(id).unwrap();
-    // 需求降到一份，但存着数据的两个位置里，有一个所在的位置被排空、另一个离线：
+    // 需求降到一份，但存着数据的两个存储位置一个被排空、另一个离线：
     // 不能把唯一读得到的副本删掉。
     m.set_policy(copies(1));
     m.set_offline(0, true);
@@ -479,7 +479,7 @@ fn an_unsatisfiable_policy_is_reported_not_hidden() {
     let m = Multi::new(1, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abc").unwrap();
-    // 只有一个位置：能放一份。写策略要求全部持久副本，所以刷出失败而不是悄悄降级。
+    // 只有一个存储位置：能放一份。写策略要求全部持久副本，所以刷出失败而不是悄悄降级。
     // 此处按规划，目标数为 1，达成；调和器报告未满足。
     m.layer.flush(id).unwrap();
     let r = m.layer.reconcile().unwrap();
@@ -531,7 +531,7 @@ fn run(steps: &[Step]) -> Result<(), String> {
                 model[*off as usize..end].copy_from_slice(data);
             }
             Step::Flush => {
-                // 位置离线或被排空时刷出可以失败，但失败后内容必须不变。
+                // 存储位置离线或被排空时刷出可以失败，但失败后内容必须不变。
                 let _ = m.layer.flush(id);
             }
             Step::Truncate(len) => match m.layer.truncate(id, *len) {
@@ -643,7 +643,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_plus_reconcile_restores_t
 
     let fixed = m.layer.check(true).unwrap();
     assert_eq!(fixed.repaired, 2);
-    // 损坏的旧文件还留在原位置时，调和器不会把它当成新副本；回收之后再补。
+    // 损坏的旧文件还留在原来的存储位置里时，调和器不会把它当成新副本；回收之后再补。
     for _ in 0..3 {
         m.layer.reconcile().unwrap();
         m.reclaim_everything();

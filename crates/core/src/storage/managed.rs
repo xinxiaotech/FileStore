@@ -1,7 +1,7 @@
 //! 存储管理：包在驱动实例外面，加上并发限制、健康状态和快速失败。
 //!
 //! 驱动的调用是阻塞的、没法中途取消，所以不做抢占式超时：调用多久都等它返回，
-//! 但连续失败达到阈值后这个位置记为离线，之后的调用立刻失败，不再拖住调用者；
+//! 但连续失败达到阈值后这个存储位置记为离线，之后的调用立刻失败，不再拖住调用者；
 //! 离线期间每隔一段时间放行一次试探，成功就恢复在线。后台的探测也走同一个入口。
 
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,7 +11,7 @@ use super::{Capabilities, Limits, LocationId, ObjectId, ObjectStore, Stat, Stora
 
 #[derive(Clone, Debug)]
 pub struct ManagedOptions {
-    /// 同时进行的调用数上限（每个位置各自一份）。
+    /// 同时进行的调用数上限（每个存储位置各自一份）。
     pub max_concurrent: usize,
     /// 连续失败多少次记为离线。
     pub fail_threshold: u32,
@@ -40,7 +40,7 @@ struct HealthState {
     free: Option<u64>,
 }
 
-/// 一个位置的运行状态，可以在驱动实例之外读取（存储位置视图、界面）。
+/// 一个存储位置的运行状态，可以在驱动实例之外读取（存储位置视图、界面）。
 #[derive(Default)]
 pub struct Health {
     state: Mutex<HealthState>,
