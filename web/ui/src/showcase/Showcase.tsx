@@ -90,7 +90,7 @@ const stories: Story[] = [
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
   { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动分四组，按子目录汇总；“覆盖非规则的标签”默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
   { id: 'apply-nothing', group: '放置策略', title: '对已有文件应用：没有要改的', desc: '', el: <ApplyRulesStory data={applyNothing} /> },
-  { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；回报时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
+  { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；写好时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },

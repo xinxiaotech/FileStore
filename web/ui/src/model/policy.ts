@@ -71,6 +71,8 @@ export interface BindingRow {
 export interface FsLevelSettings {
   parts: Required<PolicyParts>
   fromBuiltin: (keyof PolicyParts)[]
+  /** 内置默认的值：文件系统级设置不设置某一部分时用它。 */
+  builtin: Required<PolicyParts>
   /** 五部分都来自这里的文件数（没有任何绑定命中）。 */
   fileCount: number
 }

@@ -34,6 +34,7 @@ export const fsLevel: FsLevelSettings = {
     form: 'object 最大 8 MiB',
   },
   fromBuiltin: ['minCopies', 'write', 'form'],
+  builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部', form: 'object 最大 8 MiB' },
   fileCount: 61204,
 }
 
@@ -95,7 +96,7 @@ export const draftFs: BindingDraft = {
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存。 */
 export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: 2, countBy: 'disk' }
 
-/** 写回缓存：同时写 0 份持久副本，写缓存写成就回报，有持久性窗口。 */
+/** 写回缓存：同时写 0 份持久副本，写缓存写成就算写好，有持久性窗口。 */
 export const draftWriteCache: BindingDraft = {
   ...draftRecording,
   condition: [{ key: '用途', value: '录制' }],
@@ -107,7 +108,7 @@ export const draftWriteCache: BindingDraft = {
 
 /** draftWriteCache 按当前存储位置算出的提示。 */
 export const writeCacheNotes: DraftNote[] = [
-  { kind: 'warn', text: '回报时还没有持久副本：写缓存“SSD 一份”独自就达到了保底份数（1 份），数据先只在内置 SSD 上，复制出持久副本之前这块盘坏了就会丢。要避免，把保底份数调到 2 份。' },
+  { kind: 'warn', text: '写好时还没有持久副本：写缓存“SSD 一份”独自就达到了保底份数（1 份），数据先只在内置 SSD 上，复制出持久副本之前这块盘坏了就会丢。要避免，把保底份数调到 2 份。' },
 ]
 
 /** 没有写缓存却同时写 0 份持久副本：什么都没写，不能保存。 */

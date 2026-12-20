@@ -181,6 +181,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         draft={draft}
         draftTarget={target}
         draftLabel={draft ? label : undefined}
+        draftId={target === 'fs' ? 'fs' : label?.match(/\d+/)?.[0]}
         draftNotes={draft ? notes : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
