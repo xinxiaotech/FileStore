@@ -90,7 +90,15 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
           </Card>
           <Card title="全局默认">
             <div className="stack" style={{ gap: 14 }}>
-              <ReserveField label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。两者取较大者；只想用其中一个就把另一个留空，都留空表示不保留。" />
+              <Check
+                label="保留空间用内置默认"
+                hint={<>存储位置自己没设置时用全局设置；全局也不设置，就用内置默认：一个小的固定值，不是零。<Pending state="待决定">内置默认的数值，待实测</Pending></>}
+                checked={f.reserve == null}
+                onChange={(v) => onDefaults({ ...f, reserve: v ? null : { size: { value: 20, unit: 'GiB' }, percent: null } })}
+              />
+              {f.reserve != null && (
+                <ReserveField label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
+              )}
               <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint="两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。" />
               <Check label="离线时通知我" checked={f.notifyOffline} onChange={(v) => onDefaults({ ...f, notifyOffline: v })} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
               <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>

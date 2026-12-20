@@ -14,7 +14,7 @@ export interface SizeValue {
   unit: SizeUnit
 }
 
-/** 保留空间的一层设置：绝对值和比例可以只写一个，都写时取较大者。两个都没填就是“不保留”。 */
+/** 保留空间的一层设置：绝对值和比例可以只写一个，都写时取较大者。写 0（或两个都不填）表示不保留。 */
 export interface Reserve {
   size: SizeValue
   percent: number | null
@@ -23,10 +23,10 @@ export interface Reserve {
 export const durationText = (d: Duration) => (d.value == null ? '—' : `${d.value} ${DURATION_UNIT_LABEL[d.unit]}`)
 export const sizeText = (s: SizeValue) => (s.value == null ? '—' : `${s.value} ${s.unit}`)
 
-/** “20 GiB 或总空间的 5%，取较大者”这样的一句话。 */
+/** “20 GiB 或总空间的 5%，取较大者”这样的一句话；都是 0 或都没填时是“不保留”。 */
 export function reserveText(r: Reserve): string {
-  const a = r.size.value != null ? sizeText(r.size) : null
-  const b = r.percent != null ? `总空间的 ${r.percent}%` : null
+  const a = r.size.value ? sizeText(r.size) : null
+  const b = r.percent ? `总空间的 ${r.percent}%` : null
   if (a && b) return `${a} 或${b}，取较大者`
   return a ?? b ?? '不保留'
 }

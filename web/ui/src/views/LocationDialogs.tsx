@@ -334,16 +334,17 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 }
 
 /** 设置这个存储位置自己的保留空间，或沿用全局。onSave 的 null 表示沿用全局。 */
-export function ReserveDialog(p: { l: LocationInfo; global: Reserve; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
+/** global：全局设置，null 表示全局也没设置、用内置默认。 */
+export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
   const [inherit, setInherit] = useState(p.l.reserveSetting == null)
-  const [r, setR] = useState<Reserve>(p.l.reserveSetting ?? p.global)
+  const [r, setR] = useState<Reserve>(p.l.reserveSetting ?? p.global ?? { size: { value: 20, unit: 'GiB' }, percent: null })
   return (
     <Dialog
       title={`设置“${p.l.name}”的保留空间`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave(inherit ? null : r)}>保存</button></>}
     >
       <span className="muted">剩余可用空间低于保留空间时，不再往这里放新数据；读、删除、回收、往外搬不受影响。</span>
-      <Check label={`沿用全局设置（${reserveText(p.global)}）`} checked={inherit} onChange={setInherit} />
+      <Check label={p.global ? `沿用全局设置（${reserveText(p.global)}）` : '沿用全局设置（全局没设置，用内置默认）'} checked={inherit} onChange={setInherit} />
       {!inherit && <ReserveField label="这个存储位置的保留空间" value={r} onChange={setR} />}
     </Dialog>
   )
