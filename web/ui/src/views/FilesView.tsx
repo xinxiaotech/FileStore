@@ -147,6 +147,8 @@ export function FilesView(p: FilesViewProps) {
 
 type Action = (action: 'download' | 'rename' | 'move' | 'labels' | 'delete', name: string) => void
 const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
+/** 缓存副本离线只是暂时用不上，不像持久副本离线那样标成问题；需要处理时照样提示。 */
+const cacheKind = { online: 'info', offline: 'mute', 'needs-action': 'warn' } as const
 
 export function FileHeading({ d }: { d: FileDetail }) {
   return (
@@ -192,7 +194,7 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
       <div className="stack" style={{ gap: 8 }}>
         {d.replicas.map((r) => (
           <div className="row" key={r.location}>
-            <Chip kind={r.role === 'cache' ? 'info' : roleKind[r.status]}>{r.location}</Chip>
+            <Chip kind={r.role === 'cache' ? cacheKind[r.status] : roleKind[r.status]}>{r.location}</Chip>
             <span className="muted">{r.note}</span>
           </div>
         ))}
