@@ -120,15 +120,40 @@ export function RenameLocationDialog(p: { l: LocationInfo; onCancel: () => void;
 }
 
 /** 编辑存储位置标签。affected：按改动后的标签，哪些副本要求的条目匹配会变；由调用方按当前输入算出，没有变化就是空。 */
-export function EditLocationTagsDialog(p: { l: LocationInfo; affected?: string[]; onTags?: (tags: Tag[]) => void; onCancel: () => void; onSave: (tags: Tag[]) => void }) {
+/**
+ * 编辑存储位置标签。affected：按改后的标签，匹配会变的条目；plan：由此要搬的数据，
+ * 'computing' 表示还在算，null 表示匹配变了但不用搬数据。会引起迁移的改动先给出计划再保存。
+ */
+export function EditLocationTagsDialog(p: {
+  l: LocationInfo
+  affected?: string[]
+  plan?: { objectCount: number; bytes: number; moves: string[] } | null | 'computing'
+  onTags?: (tags: Tag[]) => void
+  onCancel: () => void
+  onSave: (tags: Tag[]) => void
+}) {
   const [tags, setTags] = useState(tagRows(p.l.tags))
+  const changed = (p.affected?.length ?? 0) > 0
+  const moving = changed && p.plan != null && p.plan !== 'computing'
   return (
     <Dialog
       title={`编辑“${p.l.name}”的标签`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave(tags)}>保存</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={changed && p.plan === 'computing'} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
     >
       <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
-      {p.affected && p.affected.length > 0 && <Note kind="warn">保存后这些条目匹配到的存储位置会变，已有的数据会按新的匹配搬动：<br />{p.affected.join('；')}</Note>}
+      {changed && (
+        <Note kind="warn">
+          <b>这些条目匹配到的存储位置会变：</b>
+          <br />
+          {p.affected!.join('；')}
+          <br />
+          {p.plan === 'computing'
+            ? '正在算要搬的数据…'
+            : p.plan == null
+              ? '不用搬数据。'
+              : `已有的数据会按新的匹配搬动：${p.plan.objectCount.toLocaleString()} 个 object，${size(p.plan.bytes)}，${p.plan.moves.join('；')}。`}
+        </Note>
+      )}
       <LocationTagTips />
     </Dialog>
   )
