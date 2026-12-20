@@ -270,7 +270,7 @@ export function Select(p: { label: string; value: string; options: { value: stri
   )
 }
 
-export function Stat({ label, value, chip }: { label: string; value: ReactNode; chip?: ReactNode }) {
+export function Stat({ label, value, chip }: { label: ReactNode; value: ReactNode; chip?: ReactNode }) {
   return (
     <section className="card stat">
       <div className="muted">{label}</div>
