@@ -281,7 +281,7 @@ function FileDetailPanel({ d, onAction, onOpenDetail }: { d: FileDetail; onActio
       <PlacementBlock d={d} />
       <ReplicaBlock d={d} />
       <MetaBlock d={d} />
-      {d.structure && onOpenDetail && (
+      {d.structure && d.structure.tiles.length > 0 && onOpenDetail && (
         <p style={{ margin: 0 }}><a href="#detail" onClick={(e) => { e.preventDefault(); onOpenDetail() }}>查看完整详情（存储结构）→</a></p>
       )}
       <ActionBar d={d} onAction={onAction} stacked />

@@ -4,7 +4,7 @@ import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules
 import { tagsText } from '../model/tag'
 import { clauseText } from './clause'
 import { TagsField } from './TagsField'
-import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pending, Select, SizeField } from './parts'
+import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pending, Select, SizeField, TagChip } from './parts'
 
 export interface PolicyViewProps {
   /** 按先后顺序。 */
@@ -108,7 +108,7 @@ export function PolicyView(p: PolicyViewProps) {
             {x.rules.map((r) => (
               <tr key={r.extensions}>
                 <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
-                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <Chip key={l.key} kind="mute">{`${l.key}=${l.value}`}</Chip>)}</div></td>
+                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <TagChip key={l.key}>{`${l.key}=${l.value}`}</TagChip>)}</div></td>
                 <td>{r.fileCount.toLocaleString()}</td>
               </tr>
             ))}

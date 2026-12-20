@@ -287,10 +287,9 @@ export function RemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfi
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
     >
-      <Kv label={110} rows={[['副本', '0（已排空）'], ['待删除文件', '0'], ['目录里的标记', '保留；要再用这个目录需手动删除']]} />
-      <span className="muted">移除只是不再管理它，存储位置里的文件不会被删除。</span>
+      <span className="muted">{`“${p.l.name}”已排空。移除只是不再管理它，存储位置里的文件不会被删除；目录里的身份标记也保留，要把这个目录再用作存储位置，先自己删掉它。`}</span>
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
     </Dialog>
   )
@@ -321,12 +320,13 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
   return (
     <Dialog
       title={`“${p.l.name}”需要处理`}
-      foot={<>{btnCancel('稍后', p.onLater)}{btnCancel('检查连接', p.onCheck)}</>}
+      foot={btnCancel('稍后', p.onLater)}
     >
       <Note kind="warn">{p.l.lastError ?? '需要处理'}，系统无法访问它。授权前，它上面的副本记为暂不可用。</Note>
       <div className="row">
         <button type="button" className="btn primary" onClick={p.onAuth}>用浏览器授权</button>
         <button type="button" className="btn" onClick={p.onScan}>扫码登录</button>
+        <button type="button" className="btn" onClick={p.onCheck}>处理完了，检查连接</button>
       </div>
       <DesignNote>这类驱动特定的操作由驱动声明，在存储位置详情里出现。</DesignNote>
     </Dialog>

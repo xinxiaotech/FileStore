@@ -27,6 +27,13 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
   )
 }
 
+/** 把第 i 项和它前面（by = -1）或后面（by = 1）的一项对调。 */
+function move<T>(xs: T[], i: number, by: -1 | 1): T[] {
+  const ys = [...xs]
+  ;[ys[i], ys[i + by]] = [ys[i + by], ys[i]]
+  return ys
+}
+
 /** 编辑一个目录的新文件规则。保存不改动已有的文件；thenApply：保存后进入“对已有文件应用”的确认页。 */
 export function NewFileRulesDialog(p: { rules: NewFileRules; labelledFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; labels: Tag[] }[], thenApply: boolean) => void }) {
   const [rows, setRows] = useState(p.rules.rules.map((r) => ({ extensions: r.extensions, labels: r.labels })))
@@ -46,15 +53,17 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; labelledFiles: numb
         <div className="stack rule-block" key={i} style={{ gap: 10 }}>
           <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
             <div style={{ flex: 1 }}><Field label={`第 ${i + 1} 条 · 扩展名`} mono value={r.extensions} onChange={(v) => edit(i, { extensions: v })} placeholder="留空：其他所有文件" /></div>
+            <button type="button" className="btn" aria-label={`第 ${i + 1} 条上移`} disabled={i === 0} onClick={() => setRows(move(rows, i, -1))}>↑</button>
+            <button type="button" className="btn" aria-label={`第 ${i + 1} 条下移`} disabled={i === rows.length - 1} onClick={() => setRows(move(rows, i, 1))}>↓</button>
             <button type="button" className="btn" aria-label={`删除第 ${i + 1} 条`} onClick={() => setRows(rows.filter((_, j) => j !== i))}>删除这条</button>
           </div>
-          <TagsField label="自动加的标签" tags={r.labels} onChange={(v) => edit(i, { labels: v })} valueOptional />
+          <TagsField label="自动加的标签" name={`第 ${i + 1} 条自动加的标签`} tags={r.labels} onChange={(v) => edit(i, { labels: v })} valueOptional />
         </div>
       ))}
       <div><button type="button" className="btn small" onClick={() => setRows([...rows, { extensions: '', labels: [] }])}>＋ 添加一条规则</button></div>
       <Note kind="info">
         <ul className="note-list">
-          <li>在这个目录及其子目录里新建的普通文件，按第一条符合的规则加标签；带扩展名的先于“其他所有文件”。</li>
+          <li>在这个目录及其子目录里新建的普通文件，按第一条符合的规则加标签（↑↓ 调整先后）；带扩展名的总是先于“其他所有文件”。</li>
           <li>子目录另有规则时，同一个键以子目录的为准。</li>
           <li>规则只在文件新建时打一次标签，之后改名、移动都不会再算。例如先写成 <span className="mono">电影.mkv.part</span>、完成后才改名的下载，<span className="mono">.mkv</span> 的规则不会命中；从别的目录移进来的文件也不会得到这里的标签。</li>
           <li>{`保存不改动已有的文件。其中 ${p.labelledFiles.toLocaleString()} 个带着这里的规则以前打的标签；要按新规则重算或补上，用“保存并对已有文件应用…”，在确认页里查看和挑选。`}</li>
