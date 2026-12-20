@@ -188,9 +188,9 @@ export function PolicyView(p: PolicyViewProps) {
                   <Picked of={find(d.placement)} />
                 </PartSwitch>
                 <PartSwitch offText={offText('minCopies')} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
-                  <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
-                  <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
-                  <Note kind="info">大于预期位置最多能凑出的份数时，按能凑出的算。但存储位置离线或写满、一时凑不够时不会自动降低，写入会失败。</Note>
+                  <CountField label="至少保有几份" min={1} allowAll={false} value={d.minCopies} onChange={(v) => set('minCopies', v === 'all' ? 1 : v)} hint="持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
+                  <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份。没有这个标签的存储位置各算一份：每个存储位置本来就是独立的设备时不用打；同一块物理盘上的多个存储位置要打上相同的标签。" />
+                  <Note kind="info">预期位置和写缓存凑不够时（包括存储位置离线或写满），用备用存储位置补；还凑不够，写入会失败，不会悄悄少存。</Note>
                 </PartSwitch>
                 <PartSwitch offText={offText('read')} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
                   <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到的数据不在所选副本要求的存储位置上时，在后台按它建缓存副本，过了有效期淘汰。" />
@@ -322,7 +322,7 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: {
           <Matched c={r} />
         </div>
       ))}
-      <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
+      <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。</Note>
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
         {onDelete && <button type="button" className="btn danger" disabled={d.usedBy.length > 0} onClick={onDelete}>删除这个副本要求</button>}

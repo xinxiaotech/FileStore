@@ -116,7 +116,8 @@ export function Field(p: {
  * 点数字那段或在里面输入就是按数字；选了“全部”时数字留在框里，再点回来时恢复它。
  * 数字框里暂时不是合法的数（例如清空了正在改）时不回报，离开时恢复成当前的值。
  */
-export function CountField(p: { label: string; value: Count; min: number; onChange?: (v: Count) => void; hint?: ReactNode }) {
+/** 份数：一个数，allowAll 时另有“全部”（默认有）。 */
+export function CountField(p: { label: string; value: Count; min: number; allowAll?: boolean; onChange?: (v: Count) => void; hint?: ReactNode }) {
   const id = useId()
   const all = p.value === 'all'
   const fallback = Math.max(p.min, 1)
@@ -147,9 +148,11 @@ export function CountField(p: { label: string; value: Count; min: number; onChan
           />
           份
         </span>
-        <button type="button" className={all ? 'seg on' : 'seg'} aria-pressed={all} disabled={!p.onChange} onClick={() => p.onChange?.(all ? (parse(text) ?? fallback) : 'all')}>
-          全部
-        </button>
+        {p.allowAll !== false && (
+          <button type="button" className={all ? 'seg on' : 'seg'} aria-pressed={all} disabled={!p.onChange} onClick={() => p.onChange?.(all ? (parse(text) ?? fallback) : 'all')}>
+            全部
+          </button>
+        )}
       </div>
       {p.hint && <small className="hint">{p.hint}</small>}
     </div>

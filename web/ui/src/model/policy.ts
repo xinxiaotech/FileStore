@@ -99,8 +99,8 @@ export interface BindingDraft {
   /** 预期位置用的副本要求的名字。 */
   placement: string
   setMinCopies: boolean
-  /** 保底份数，至少 1。持久副本和缓存副本都算。 */
-  minCopies: Count
+  /** 保底份数，至少 1，没有“全部”。持久副本和缓存副本都算。 */
+  minCopies: number
   /** 计数键：这个存储位置标签相同的存储位置只算一份；空表示按存储位置计。 */
   countBy: string
   setRead: boolean
