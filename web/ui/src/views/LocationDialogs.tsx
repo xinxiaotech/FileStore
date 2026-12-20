@@ -232,7 +232,7 @@ export function EnablePreviewDialog(p: {
   )
 }
 
-/** 排空预览：搬到哪里；目标空间不足或没有符合条件的存储位置时只说明原因。 */
+/** 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。 */
 export function DrainDialog(p: {
   l: LocationInfo
   targets: { name: string; objectCount: number | null; text: string }[]
@@ -244,13 +244,13 @@ export function DrainDialog(p: {
     <Dialog
       title={`排空“${p.l.name}”`}
       tag={<Chip kind="info">预览</Chip>}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.problem != null} onClick={p.onConfirm}>开始排空</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onConfirm}>{p.problem ? '先搬能搬的' : '开始排空'}</button></>}
     >
       <table style={{ minWidth: 0 }}>
         <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
         <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
       </table>
-      {p.problem && <Note kind="warn">目标空间不足或没有符合条件的存储位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
+      {p.problem && <Note kind="warn"><b>有一部分现在搬不了：</b>{p.problem}<br />可以先开始，能搬的先搬。这部分搬走之前排空不会完成，“{p.l.name}”会一直停在排空中，也不能移除。</Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
     </Dialog>
   )
