@@ -11,8 +11,9 @@ export const tasksBusy: TasksData = {
   queued: 3,
   idle: ['整理：空闲', '回收：下次 02:00'],
   reclaim: {
-    graceHours: 24,
-    leaseMinutes: 5,
+    // 和代码里的初值一致（未实测）。
+    graceMinutes: 5,
+    leaseMinutes: 10,
     rows: [
       { what: '文件改写、截断后不再用的旧数据', itemCount: 2114, bytes: 18.2 * GiB, notDue: 340 },
       { what: '搬走后多出的副本、过期的缓存副本', itemCount: 812, bytes: 6.4 * GiB, notDue: 96 },

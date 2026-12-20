@@ -52,7 +52,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           <Card title="回收" right={<Chip kind="info">默认只预览</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">
-                {`只清理已到期的旧数据。不再用的数据会多留 ${d.reclaim.graceHours} 小时（宽限期），免得正在读的程序读到一半失败；正在写入和复制的数据有 ${d.reclaim.leaseMinutes} 分钟的租约保护。默认只预览，不删除。`}
+                {`只清理已到期的旧数据。不再用的数据会多留 ${d.reclaim.graceMinutes} 分钟（宽限期），免得正在读的程序读到一半失败；正在写入和复制的数据有 ${d.reclaim.leaseMinutes} 分钟的租约保护。默认只预览，不删除。`}
               </span>
               <table style={{ minWidth: 0 }}>
                 <thead><tr><th>类别</th><th>已到期</th><th>可释放</th><th>未到期（排除）</th></tr></thead>
@@ -128,25 +128,25 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
 }
 
 /** 用更短的宽限期执行回收：必须显式确认，并说明正在读取的文件会读失败。 */
-export function ShortenGraceDialog(p: { graceHours: number; onCancel: () => void; onConfirm: (hours: number) => void }) {
-  const [hours, setHours] = useState<number | null>(1)
+export function ShortenGraceDialog(p: { graceMinutes: number; onCancel: () => void; onConfirm: (minutes: number) => void }) {
+  const [minutes, setMinutes] = useState<number | null>(1)
   const [ok, setOk] = useState(false)
-  const valid = hours != null && hours >= 0 && hours < p.graceHours
+  const valid = minutes != null && minutes >= 0 && minutes < p.graceMinutes
   return (
     <Dialog
       title="用更短的宽限期回收"
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn danger-fill" disabled={!valid || !ok} onClick={() => hours != null && p.onConfirm(hours)}>确认回收</button>
+          <button type="button" className="btn danger-fill" disabled={!valid || !ok} onClick={() => minutes != null && p.onConfirm(minutes)}>确认回收</button>
         </>
       }
     >
-      <span className="muted">{`现在的宽限期是 ${p.graceHours} 小时。只对这一次回收生效，不改设置。`}</span>
+      <span className="muted">{`现在的宽限期是 ${p.graceMinutes} 分钟。只对这一次回收生效，不改设置。`}</span>
       <div className="row" style={{ alignItems: 'center', gap: 8 }}>
         <span>这次用</span>
-        <NumberBox label="这次用的宽限期（小时）" width={72} min={0} value={hours} onChange={setHours} />
-        <span>小时</span>
+        <NumberBox label="这次用的宽限期（分钟）" width={72} min={0} value={minutes} onChange={setMinutes} />
+        <span>分钟</span>
       </div>
       <Note kind="bad">宽限期内的旧数据可能还有读者在读。提前删掉，正在读这些数据的程序会读失败；重新打开文件后可以再读，不会丢数据。</Note>
       <Check label="我知道正在读的文件可能会读失败" checked={ok} onChange={setOk} />
