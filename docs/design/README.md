@@ -20,7 +20,7 @@
   - [integrity.md](integrity.md) — 数据完整性：校验和、读路径上的校验、检查与修复、局限
   - （未设计）核对孤儿 blob、孤儿 object、指向不存在 blob 的记录
 - 控制面（与上面各层并列，不在数据路径上）
-  - [locations.md](locations.md) — 位置管理：存储位置的状态，以及添加、只读、下线、上线、排空、移除
+  - [locations.md](locations.md) — 存储位置管理：存储位置的状态，以及添加、只读、下线、上线、排空、移除
   - 驱动管理：目前只在 [layering.md](layering.md) 的“驱动管理”一节中描述
 - 测试与验证
   - [testing.md](testing.md) — 参照模型、随机测试、崩溃与故障注入、构建顺序、端到端场景

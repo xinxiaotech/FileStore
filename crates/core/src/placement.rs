@@ -182,7 +182,7 @@ pub enum Observed {
     Offline,
 }
 
-/// 位置视图里的一个存储位置。
+/// 存储位置视图里的一个存储位置。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocationInfo {
     pub id: LocationId,
@@ -222,7 +222,7 @@ impl LocationInfo {
     }
 }
 
-/// 提供位置视图。由位置管理实现，数据层只读取。
+/// 提供存储位置视图。由存储位置管理实现，数据层只读取。
 pub trait Locations: Send + Sync {
     fn locations(&self) -> Vec<LocationInfo>;
 }

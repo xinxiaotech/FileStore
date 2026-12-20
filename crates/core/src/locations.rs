@@ -1,4 +1,4 @@
-//! 位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入。
+//! 存储位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入。
 //!
 //! 记录里带标签和意图（启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
 //! 由启动时的接入结果决定。
@@ -392,7 +392,7 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
     Ok(occ.only_copy_count)
 }
 
-/// 位置视图：记录里的标签和意图，加上这次启动的接入结果（接入成功算在线）。
+/// 存储位置视图：记录里的标签和意图，加上这次启动的接入结果（接入成功算在线）。
 pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, ControlError> {
     Ok(list(meta)?
         .into_iter()
@@ -414,7 +414,7 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
         .collect())
 }
 
-/// 运行时的位置视图：记录里的标签和意图（短暂缓存），加上各位置当前的健康状态和空间。
+/// 运行时的存储位置视图：记录里的标签和意图（短暂缓存），加上各位置当前的健康状态和空间。
 /// 接入失败的位置、离线的位置都是离线。
 pub struct LiveLocations {
     meta: Arc<Meta>,
@@ -528,7 +528,7 @@ impl crate::placement::Locations for LiveLocations {
 pub struct Attached {
     /// 数据层用的存储位置（已经包上并发限制和健康状态）。
     pub stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
-    /// 同一批位置的管理句柄，后台探测和位置视图用。
+    /// 同一批位置的管理句柄，后台探测和存储位置视图用。
     pub managed: Vec<(LocationId, Arc<ManagedStore>)>,
     /// 没能接入的位置及原因。数据层只会用接入成功的位置。
     pub problems: Vec<(String, String)>,

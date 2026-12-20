@@ -40,7 +40,7 @@ struct HealthState {
     free: Option<u64>,
 }
 
-/// 一个位置的运行状态，可以在驱动实例之外读取（位置视图、界面）。
+/// 一个位置的运行状态，可以在驱动实例之外读取（存储位置视图、界面）。
 #[derive(Default)]
 pub struct Health {
     state: Mutex<HealthState>,

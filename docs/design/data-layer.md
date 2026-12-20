@@ -30,7 +30,7 @@ slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
 object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
 replica(object_id, location_id, expire_at, verified_at)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过
-location(location_id, name, tags, limits, ...)   -- 由位置管理维护，数据层通过位置视图读取
+location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
 gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
 ```
 
@@ -65,7 +65,7 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 4. 所有副本都不可用的 object，只让对应范围返回错误。
 5. 最后用内存缓冲里尚未刷出的写入覆盖结果，保证 `ReadAt` 总能读到自己刚写入的数据。
 
-读者在取 slice 列表的同一时刻记下每个 object 的副本位置，之后用它读取，不再查询副本表：object 被整理替换后副本记录立即删除，物理文件在宽限期内仍然在。
+读者在取 slice 列表的同一时刻记下每个 object 的副本所在的存储位置，之后用它读取，不再查询副本表：object 被整理替换后副本记录立即删除，物理文件在宽限期内仍然在。
 
 每个正在读写的 blob 在内存里保留最近读过的一两个 object，并做顺序预读；否则小块的顺序读会反复取同一个大 object。该缓冲不落盘、无淘汰策略。
 

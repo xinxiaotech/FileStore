@@ -195,7 +195,7 @@ impl DataLayer {
         self
     }
 
-    /// 换掉位置视图（默认是所有已接入的位置，全部启用、在线、没有标签）。
+    /// 换掉存储位置视图（默认是所有已接入的位置，全部启用、在线、没有标签）。
     pub fn with_locations(mut self, view: Arc<dyn Locations>) -> Self {
         self.view = view;
         self
@@ -776,7 +776,7 @@ impl DataLayer {
         out
     }
 
-    /// 当前位置视图里已接入（有 store）的位置。
+    /// 当前存储位置视图里已接入（有 store）的位置。
     fn view(&self) -> Vec<LocationInfo> {
         self.view
             .locations()
@@ -1023,7 +1023,7 @@ impl DataLayer {
 /// 和刷出同一次提交里执行的附加操作。
 pub type CommitHook = dyn Fn(&Transaction<'_>) -> Result<(), DataError>;
 
-/// 默认的位置视图：给定的位置全部启用、在线、没有标签。
+/// 默认的存储位置视图：给定的位置全部启用、在线、没有标签。
 struct AllOnline(Vec<LocationId>);
 
 impl Locations for AllOnline {
@@ -1053,7 +1053,7 @@ pub(crate) struct SliceRow {
     object_id: ObjectId,
     checksum: u32,
     stored_size: u64,
-    /// 取 slice 列表的同一时刻记下的副本位置。读者之后用它读 object，不再查询副本表：
+    /// 取 slice 列表的同一时刻记下的副本所在的存储位置。读者之后用它读 object，不再查询副本表：
     /// object 被整理替换之后副本记录会立刻删除，但物理文件在宽限期内仍然在。
     locations: Vec<Replica>,
 }
