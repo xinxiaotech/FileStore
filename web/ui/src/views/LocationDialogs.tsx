@@ -74,7 +74,7 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected: { what: string
     >
       <Note kind="bad">
         它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
-        <b>{p.l.uniqueFileCount.toLocaleString()} 个文件</b>在 FileStore 里将永久读不到。
+        <b>{p.l.uniqueFileCount == null ? '这些数据涉及的文件' : `${p.l.uniqueFileCount.toLocaleString()} 个文件`}</b>在 FileStore 里将永久读不到。
       </Note>
       {p.affected.length > 0 && (
         <table style={{ minWidth: 0 }}>

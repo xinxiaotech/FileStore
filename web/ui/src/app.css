@@ -1,0 +1,5 @@
+/* 只在正式页面里用的样式：占满窗口。展示页不引入它。 */
+html, body { margin: 0; background: var(--bg); }
+.fs.shell { min-height: 100vh; }
+.fs-overlay { overflow: auto; }
+.fs-overlay > div { margin: auto; max-width: 100%; }

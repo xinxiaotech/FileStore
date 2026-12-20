@@ -9,6 +9,7 @@ export interface AttentionItem {
   action: { label: string; page: PageId }
 }
 
+/** 写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 export interface OverviewData {
   /** 快速开始清单；全部完成后为 null（清单收起）。 */
   /** 快速开始的几步；detail 是没做完时的说明，actions 是去哪个页面做。全部做完后为 null。 */
@@ -19,16 +20,20 @@ export interface OverviewData {
   locationsNote: string
   freeBytes: number
   totalBytes: number
+  /** 可用空间是否已经扣掉各存储位置的保留空间。 */
+  freeMinusReserve: boolean
   /** 只有缓存副本、还没有持久副本的数据。 */
   cacheOnlyBytes: number
-  /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）。 */
-  cacheOnlyAt: string[]
-  /** 预期位置没有达成的 object 数。 */
-  unmetObjectCount: number
-  unmetNote: string
+  /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）；后端还没有时不给。 */
+  cacheOnlyAt?: string[]
+  /** 预期位置没有达成的 object 数和一句说明；后端还没有时不给。 */
+  unmet?: { objectCount: number; note: string }
   attention: AttentionItem[]
   locations: LocationInfo[]
-  tasks: { label: string; value: string }[]
-  metadata: { path: string; size: number; lastBackup: number | null; integrity: string }
-  access: { web: string; webdav: string | null; mountCount: number; mountHost: string; boost: boolean }
+  /** 各后台任务一句话的状态；后端还没有时不给。 */
+  tasks?: { label: string; value: string }[]
+  /** size：元数据库文件的大小，取不到时为 null。lastBackup：上次备份的时间，null 是从未备份；backup 整个不给表示后端还没有记录备份时间。integrity：数据库自检的结果，后端还没有时不给。 */
+  metadata: { path: string; size: number | null; backup?: { last: number | null }; integrity?: string }
+  /** boost：加速模式是否开启；后端还没有时不给。 */
+  access: { web: string; webdav: string | null; mountCount: number; mountHost: string; boost?: boolean }
 }

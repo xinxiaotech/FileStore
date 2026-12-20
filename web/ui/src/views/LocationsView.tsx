@@ -13,7 +13,7 @@ import {
 } from '../model/location'
 import { clauseText } from './clause'
 import { DesiredChip, ObservedChips } from './LocationChips'
-import { Bar, Card, Chip, HoverTip, InfoTip, Note, TagChip } from './parts'
+import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -119,22 +119,24 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
             <dt>存储位置 ID</dt><dd className="mono">{l.id}</dd>
             <dt>驱动</dt><dd>{l.driver}</dd>
             <dt>保留空间</dt>
-            <dd className="row">{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
+            <dd className="row">
+              {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}
+            </dd>
             <dt>匹配的副本要求</dt>
             <dd>
-              {l.matched.length ? (
+              {l.matched == null ? <Pending state="未实现" /> : l.matched.length ? (
                 <span className="row" style={{ gap: 4 }}>
                   {l.matched.map((m, i) => (
                     <span key={m.name}>
                       <HoverTip tip={m.clauses.map((c, j) => <div key={j}>{m.hit.includes(j) ? <b>{clauseText(c)}（匹配这里）</b> : clauseText(c)}</div>)}>
                         {(tipId) => <a href="#policy" aria-describedby={tipId} onClick={(e) => { e.preventDefault(); onOpenRequirement(m.name) }}>{m.name}</a>}
                       </HoverTip>
-                      {i < l.matched.length - 1 && '、'}
+                      {i < (l.matched?.length ?? 0) - 1 && '、'}
                     </span>
                   ))}
                 </span>
               ) : <span className="muted">没有副本要求匹配到它</span>}
-              {l.matched.length > 0 && l.desired === 'drained' && !drainDone(l) && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
+              {l.matched != null && l.matched.length > 0 && l.desired === 'drained' && !drainDone(l) && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
             </dd>
           </dl>
           <div>
@@ -170,14 +172,14 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
           <div>
             <div className="label">唯一副本（这里不可用时读不到）</div>
             {unique ? (
-              <Chip kind="bad">{`${size(l.uniqueBytes)} · ${l.uniqueFileCount.toLocaleString()} 个文件`}</Chip>
+              <Chip kind="bad">{size(l.uniqueBytes) + (l.uniqueFileCount == null ? '' : ` · ${l.uniqueFileCount.toLocaleString()} 个文件`)}</Chip>
             ) : (
               <Chip kind="ok">没有，别处都有副本</Chip>
             )}
           </div>
           <div>
             <div className="label">状态历史</div>
-            {l.history.length ? (
+            {l.history == null ? <Pending state="未实现" /> : l.history.length ? (
               <table style={{ minWidth: 0 }}>
                 <tbody>
                   {l.history.map((h) => (
@@ -194,7 +196,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
           </div>
           <div>
             <div className="label">进行中的任务</div>
-            {l.tasks.length ? l.tasks.map((t) => <div key={t}>{t}</div>) : <span className="muted">没有</span>}
+            {l.tasks == null ? <Pending state="未实现" /> : l.tasks.length ? l.tasks.map((t) => <div key={t}>{t}</div>) : <span className="muted">没有</span>}
           </div>
           <div>
             <div className="label">最近错误</div>

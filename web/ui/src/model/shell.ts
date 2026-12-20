@@ -10,7 +10,8 @@ export interface NavItem {
 }
 
 export interface FilesystemInfo {
-  name: string
+  /** 文件系统名称；后端还没有时不给，外框在那里标“未实现”。 */
+  name?: string
   /** 元数据库的位置。 */
   dbPath: string
 }
