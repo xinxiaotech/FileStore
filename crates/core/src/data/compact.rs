@@ -8,9 +8,10 @@ use std::collections::hash_map::Entry;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::resolve::resolve;
+use super::resolve::{Segment, resolve};
 use super::{
-    BlobId, DataError, DataLayer, SliceRow, release_unreferenced, require_blob, tile_rows, ts,
+    BlobId, DataError, DataLayer, Options, SliceRow, release_unreferenced, require_blob, tile_rows,
+    ts,
 };
 use crate::storage::ObjectId;
 
@@ -25,6 +26,83 @@ pub enum CompactOutcome {
     Empty,
     /// 整理期间这个 tile 被改动，放弃了这次整理。
     Conflict,
+}
+
+/// 一个 tile 整理之后会是什么样，以及值不值得整理。整理和只读的查看共用这一处判断。
+pub(super) struct TileShape {
+    /// 每个 slice 是否原样保留、不重写。
+    pub keep: Vec<bool>,
+    /// 要重写的可见段。
+    pub segments: Vec<Segment>,
+    /// 这些段合并成的连续范围：（起点，长度）。
+    pub runs: Vec<(u64, u64)>,
+    /// 达到了触发条件：slice 多而且整理后能少掉不少，或者被遮住的部分占比高。
+    pub triggered: bool,
+    /// 整理之后确实会更好（slice 变少或有垃圾可清）。
+    pub worthwhile: bool,
+}
+
+pub(super) fn tile_shape(rows: &[SliceRow], start: u64, end: u64, options: &Options) -> TileShape {
+    let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
+    let all_segments = resolve(&spans, start, end);
+    // 已经完整可见、又足够大的 slice 原样保留，不重写：只整理它们之间零碎和被遮住的部分，
+    // 否则在一个大 tile 里反复写小块，每次都要把整个 tile 重写一遍。
+    let mut visible_parts = vec![0usize; rows.len()];
+    for seg in &all_segments {
+        visible_parts[seg.slice] += 1;
+    }
+    let keep: Vec<bool> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            visible_parts[i] == 1
+                && r.object_offset == 0
+                && r.length >= options.max_object_size / 2
+                && all_segments
+                    .iter()
+                    .any(|g| g.slice == i && g.len == r.length)
+        })
+        .collect();
+    let segments: Vec<_> = all_segments
+        .iter()
+        .copied()
+        .filter(|g| !keep[g.slice])
+        .collect();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for seg in &segments {
+        match runs.last_mut() {
+            Some((s, len)) if *s + *len == seg.start => *len += seg.len,
+            _ => runs.push((seg.start, seg.len)),
+        }
+    }
+    let visible: u64 = runs.iter().map(|(_, l)| *l).sum();
+    let total: u64 = rows
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| !**k)
+        .map(|(r, _)| r.length)
+        .sum();
+    let garbage = total - visible;
+    let work_rows = keep.iter().filter(|k| !**k).count();
+    let new_count: u64 = runs
+        .iter()
+        .map(|(_, l)| l.div_ceil(options.max_object_size))
+        .sum();
+
+    // slice 多要整理后能少掉不少才算触发条件（至少阈值的一半）：许多互不相连的
+    // 小段，整理之后还是同样多的段，反复整理只是白白重写。
+    let gain = (work_rows as u64).saturating_sub(new_count);
+    let triggered = (rows.len() >= options.compact_slice_threshold
+        && gain >= (options.compact_slice_threshold as u64 / 2).max(1))
+        || (total > 0 && garbage as f64 / total as f64 >= options.compact_garbage_ratio);
+    let worthwhile = !(work_rows == 0 || (garbage == 0 && work_rows as u64 <= new_count));
+    TileShape {
+        keep,
+        segments,
+        runs,
+        triggered,
+        worthwhile,
+    }
 }
 
 impl DataLayer {
@@ -60,62 +138,17 @@ impl DataLayer {
         }
 
         // 2. 算出整理之后的样子：可见部分合并成连续的段，空洞保持为空洞。
-        let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
-        let all_segments = resolve(&spans, start, end);
-        // 已经完整可见、又足够大的 slice 原样保留，不重写：只整理它们之间零碎和被遮住的部分，
-        // 否则在一个大 tile 里反复写小块，每次都要把整个 tile 重写一遍。
-        let mut visible_parts = vec![0usize; rows.len()];
-        for seg in &all_segments {
-            visible_parts[seg.slice] += 1;
-        }
-        let keep: Vec<bool> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                visible_parts[i] == 1
-                    && r.object_offset == 0
-                    && r.length >= self.options.max_object_size / 2
-                    && all_segments
-                        .iter()
-                        .any(|g| g.slice == i && g.len == r.length)
-            })
-            .collect();
-        let segments: Vec<_> = all_segments
-            .iter()
-            .copied()
-            .filter(|g| !keep[g.slice])
-            .collect();
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        for seg in &segments {
-            match runs.last_mut() {
-                Some((s, len)) if *s + *len == seg.start => *len += seg.len,
-                _ => runs.push((seg.start, seg.len)),
-            }
-        }
-        let visible: u64 = runs.iter().map(|(_, l)| *l).sum();
-        let total: u64 = rows
-            .iter()
-            .zip(&keep)
-            .filter(|(_, k)| !**k)
-            .map(|(r, _)| r.length)
-            .sum();
-        let garbage = total - visible;
-        let work_rows = keep.iter().filter(|k| !**k).count();
-        let new_count: u64 = runs
-            .iter()
-            .map(|(_, l)| l.div_ceil(self.options.max_object_size))
-            .sum();
-
-        // slice 多要整理后能少掉不少才算触发条件（至少阈值的一半）：许多互不相连的
-        // 小段，整理之后还是同样多的段，反复整理只是白白重写。
-        let gain = (work_rows as u64).saturating_sub(new_count);
-        let triggered = (rows.len() >= self.options.compact_slice_threshold
-            && gain >= (self.options.compact_slice_threshold as u64 / 2).max(1))
-            || (total > 0 && garbage as f64 / total as f64 >= self.options.compact_garbage_ratio);
+        let TileShape {
+            keep,
+            segments,
+            runs,
+            triggered,
+            worthwhile,
+        } = tile_shape(&rows, start, end, &self.options);
         if !force && !triggered {
             return Ok(CompactOutcome::NotNeeded);
         }
-        if work_rows == 0 || (garbage == 0 && work_rows as u64 <= new_count) {
+        if !worthwhile {
             return Ok(CompactOutcome::NotNeeded);
         }
 
