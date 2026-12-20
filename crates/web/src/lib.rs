@@ -51,6 +51,8 @@ pub struct Services {
     pub webdav: bool,
     /// 网页实际监听的地址，界面里显示；`serve` 绑定端口之后填上，创建时留空。
     pub listen: std::sync::OnceLock<String>,
+    /// 对单个文件的核对：进行中的和留着的结果。
+    pub verify: filestore_core::data::VerifyRuns,
 }
 
 pub struct Server {
@@ -636,6 +638,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tile" => files_api::tile(svc, req),
+        "/api/file/verify" => files_api::verify(svc, req),
+        "/api/file/verify/start" => files_api::verify_control(svc, req, "start"),
+        "/api/file/verify/cancel" => files_api::verify_control(svc, req, "cancel"),
+        "/api/file/verify/close" => files_api::verify_control(svc, req, "close"),
         "/api/du" => files_api::du(svc, req),
         "/api/download/check" => files_api::download_check(svc, req),
         "/api/download" => files_api::download(svc, req),

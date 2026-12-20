@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::params;
 
+use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, to16, ts};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
@@ -29,6 +30,29 @@ pub struct CheckReport {
 }
 
 impl DataLayer {
+    /// 读出一份副本，核对大小和校验和；通过时记下最后核对时间。整体检查和核对单个 blob 共用。
+    /// 结果只会是无误、丢失、损坏、接入不上之一。
+    pub(super) fn check_replica(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+    ) -> ReplicaCheck {
+        let Some(store) = self.store(loc) else {
+            return ReplicaCheck::Unreachable;
+        };
+        match store.get(object) {
+            Ok(data) if is_intact(&data, size, checksum) => {
+                self.note_verified(object, loc);
+                ReplicaCheck::Ok
+            }
+            Ok(_) => ReplicaCheck::Corrupt,
+            Err(StorageError::NotFound) => ReplicaCheck::Missing,
+            Err(_) => ReplicaCheck::Unreachable,
+        }
+    }
+
     pub fn check(&self, repair: bool) -> Result<CheckReport, DataError> {
         let rows: Vec<(ObjectId, LocationId, u64, u32)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
@@ -61,21 +85,18 @@ impl DataLayer {
         let mut tally: BTreeMap<ObjectId, (usize, usize)> = BTreeMap::new();
         for (object, loc, size, sum) in rows {
             let entry = tally.entry(object).or_default();
-            let Some(store) = self.store(loc) else {
+            if self.store(loc).is_none() {
                 report.unreachable += 1;
                 entry.1 += 1;
                 continue;
-            };
+            }
             report.checked += 1;
-            match store.get(object) {
-                Ok(data) if is_intact(&data, size, sum) => {
-                    entry.0 += 1;
-                    self.note_verified(object, loc);
-                }
-                Ok(_) => report.corrupt.push((object, loc)),
-                Err(StorageError::NotFound) => report.missing.push((object, loc)),
+            match self.check_replica(object, loc, size, sum) {
+                ReplicaCheck::Ok => entry.0 += 1,
+                ReplicaCheck::Corrupt => report.corrupt.push((object, loc)),
+                ReplicaCheck::Missing => report.missing.push((object, loc)),
                 // 暂时读不出来（离线、超时等）：不下结论。
-                Err(_) => {
+                _ => {
                     report.unreachable += 1;
                     entry.1 += 1;
                 }

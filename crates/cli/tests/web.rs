@@ -199,6 +199,86 @@ fn browse_upload_download_delete_and_guard_rails() {
         b"",
     );
     assert_eq!(String::from_utf8(check).unwrap(), "{\"readable\":true}");
+    // 核对这个文件：先看要读多少，开始后等它核对完，每份副本都无误。
+    let verify = "/api/file/verify?path=/docs/%E4%B8%AD%20x.bin";
+    let get = |method: &str, url: &str| {
+        let (c, body) = http(&addr, method, url, &[X], b"");
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(c, 200, "{body}");
+        body
+    };
+    let wait_done = || {
+        for _ in 0..200 {
+            let v = get("GET", verify);
+            if v.contains("\"phase\":\"done\"") {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("核对没有结束");
+    };
+    let v = get("GET", verify);
+    assert!(
+        v.starts_with("{\"phase\":\"idle\",\"plan\":{\"replica_count\":5,\"bytes\":5000}"),
+        "{v}"
+    );
+    get(
+        "POST",
+        "/api/file/verify/start?path=/docs/%E4%B8%AD%20x.bin",
+    );
+    let v = wait_done();
+    assert!(
+        v.contains("\"done\":5")
+            && v.contains("\"counts\":{\"ok\":5,\"corrupt\":0,\"missing\":0,\"unreachable\":0}")
+            && v.contains("{\"index\":4,\"check\":\"ok\"}"),
+        "{v}"
+    );
+    let tile = get("GET", "/api/file/tile?path=/docs/%E4%B8%AD%20x.bin&index=4");
+    assert!(tile.contains("\"check\":\"ok\""), "{tile}");
+    // 把最后一个 tile 的 object（904 字节）在存储位置里改坏，再核对：报告损坏，唯一的一份坏了就是丢失。
+    fn files_under(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                files_under(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    let mut objects = Vec::new();
+    files_under(&disk, &mut objects);
+    let victim = objects
+        .iter()
+        .find(|p| p.metadata().unwrap().len() == 904)
+        .expect("没找到 904 字节的 object");
+    let good = std::fs::read(victim).unwrap();
+    let mut bad = good.clone();
+    bad[0] ^= 0xff;
+    std::fs::write(victim, &bad).unwrap();
+    get(
+        "POST",
+        "/api/file/verify/start?path=/docs/%E4%B8%AD%20x.bin",
+    );
+    let v = wait_done();
+    assert!(
+        v.contains("\"counts\":{\"ok\":4,\"corrupt\":1,\"missing\":0,\"unreachable\":0}")
+            && v.contains("{\"index\":4,\"check\":\"problem\"}")
+            && v.contains("\"location\":\"d1\"")
+            && v.contains("\"state\":\"corrupt\",\"has_good\":false,\"waiting\":false"),
+        "{v}"
+    );
+    let tile = get("GET", "/api/file/tile?path=/docs/%E4%B8%AD%20x.bin&index=4");
+    assert!(tile.contains("\"check\":\"corrupt\""), "{tile}");
+    // 放回原样，关闭结果：回到没有核对过的样子，tile 细节里也不再带核对状态。
+    std::fs::write(victim, &good).unwrap();
+    let v = get(
+        "POST",
+        "/api/file/verify/close?path=/docs/%E4%B8%AD%20x.bin",
+    );
+    assert!(v.starts_with("{\"phase\":\"idle\""), "{v}");
+    let tile = get("GET", "/api/file/tile?path=/docs/%E4%B8%AD%20x.bin&index=4");
+    assert!(tile.contains("\"check\":null"), "{tile}");
     // 覆盖上传传到一半断开：旧内容保持原样，不留下临时文件。
     {
         let mut s = TcpStream::connect(&addr).unwrap();

@@ -184,7 +184,7 @@ export function FileVerifyStory({ blob, v, firstTile }: { blob: BlobFixture; v: 
         verify={v.run}
         colorBy={by}
         onColorBy={setBy}
-        onVerify={(a) => setLast(a === 'start' ? '开始核对' : '取消核对')}
+        onVerify={(a) => setLast(a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '关闭结果')}
         onBack={() => setLast('返回文件列表')}
         onAction={(a) => setLast(a)}
       />

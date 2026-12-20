@@ -1,9 +1,11 @@
-//! 文件的接口：列目录、上传、下载，以及查看一个文件的副本状态、放置状态和存储结构。
+//! 文件的接口：列目录、上传、下载，查看一个文件的副本状态、放置状态和存储结构，以及核对单个文件。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
-use filestore_core::data::{PlacementStatus, Readable};
+use filestore_core::data::{
+    BlobId, PlacementStatus, Readable, ReplicaCheck, TileCheck, VerifyPhase, VerifyReport,
+};
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
 use filestore_core::naming::{Attr, Ctx, Fs, Ino, Kind, RenameFlags};
@@ -300,6 +302,8 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
         .ok_or_else(|| bad("不是普通文件"))?;
     let names = Names::load(svc);
     let t = svc.layer.tile_detail(blob, index).map_err(fs_err)?;
+    // 有核对（进行中或留着结果）时带上每份副本的核对状态；被完全遮住的 object 不核对，不带。
+    let checks = svc.verify.replica_checks(blob);
     let slices = t
         .slices
         .iter()
@@ -321,12 +325,21 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
                 .replicas
                 .iter()
                 .map(|r| {
+                    let check = checks.as_ref().filter(|_| o.live_bytes > 0).map(|c| {
+                        c.get(&(o.id, r.location))
+                            .copied()
+                            .unwrap_or(ReplicaCheck::Pending)
+                    });
                     json::object(&[
                         ("location", json::string(&names.of(r.location))),
                         ("location_id", json::string(&r.location.to_string())),
                         ("cache", r.cache.to_string()),
                         ("available", r.available.to_string()),
                         ("verified_at", json::opt_u64(r.verified_at)),
+                        (
+                            "check",
+                            check.map_or("null".into(), |c| json::string(replica_check_name(c))),
+                        ),
                     ])
                 })
                 .collect();
@@ -349,6 +362,114 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
             ("objects", json::array(objects)),
         ]),
     ))
+}
+
+fn replica_check_name(c: ReplicaCheck) -> &'static str {
+    match c {
+        ReplicaCheck::Pending => "pending",
+        ReplicaCheck::Checking => "checking",
+        ReplicaCheck::Ok => "ok",
+        ReplicaCheck::Missing => "missing",
+        ReplicaCheck::Corrupt => "corrupt",
+        ReplicaCheck::Unreachable => "unreachable",
+    }
+}
+
+fn verify_json(r: &VerifyReport, names: &Names) -> String {
+    let phase = match r.phase {
+        VerifyPhase::Idle => "idle",
+        VerifyPhase::Running => "running",
+        VerifyPhase::Cancelled => "cancelled",
+        VerifyPhase::Done => "done",
+    };
+    let tiles = r
+        .tiles
+        .iter()
+        .map(|(index, check)| {
+            let check = match check {
+                TileCheck::Problem => "problem",
+                TileCheck::Unreachable => "unreachable",
+                TileCheck::Checking => "checking",
+                TileCheck::Pending => "pending",
+                TileCheck::Ok => "ok",
+            };
+            json::object(&[("index", index.to_string()), ("check", json::string(check))])
+        })
+        .collect();
+    let problems = r
+        .problems
+        .iter()
+        .map(|p| {
+            json::object(&[
+                ("tile", p.tile.to_string()),
+                ("object_id", json::string(&p.object.to_string())),
+                ("location", json::string(&names.of(p.location))),
+                ("location_id", json::string(&p.location.to_string())),
+                ("state", json::string(replica_check_name(p.state))),
+                ("has_good", p.has_good.to_string()),
+                ("waiting", p.waiting.to_string()),
+            ])
+        })
+        .collect();
+    json::object(&[
+        ("phase", json::string(phase)),
+        (
+            "plan",
+            json::object(&[
+                ("replica_count", r.replica_count.to_string()),
+                ("bytes", r.bytes.to_string()),
+            ]),
+        ),
+        ("done", r.done.to_string()),
+        ("tiles", json::array(tiles)),
+        (
+            "counts",
+            json::object(&[
+                ("ok", r.ok.to_string()),
+                ("corrupt", r.corrupt.to_string()),
+                ("missing", r.missing.to_string()),
+                ("unreachable", r.unreachable.to_string()),
+            ]),
+        ),
+        (
+            "unreachable_at",
+            json::array(
+                r.unreachable_at
+                    .iter()
+                    .map(|l| json::string(&names.of(*l)))
+                    .collect(),
+            ),
+        ),
+        ("problems", json::array(problems)),
+    ])
+}
+
+fn blob_at(svc: &Services, req: &Request) -> Result<BlobId, (u16, String)> {
+    let (_, attr) = file_at(svc, req)?;
+    svc.fs
+        .blob_of(attr.ino)
+        .map_err(fs_err)?
+        .ok_or_else(|| bad("不是普通文件"))
+}
+
+/// 对一个文件的核对的进度和结果；没有核对过时给出核对要读多少。
+pub(crate) fn verify(svc: &Services, req: &Request) -> R {
+    let blob = blob_at(svc, req)?;
+    let report = svc.verify.report(&svc.layer, blob).map_err(fs_err)?;
+    Ok(Response::json(200, verify_json(&report, &Names::load(svc))))
+}
+
+/// 开始、取消核对，或者关闭结果。返回之后的状态。
+pub(crate) fn verify_control(svc: &Services, req: &Request, action: &str) -> R {
+    need_post(req)?;
+    let blob = blob_at(svc, req)?;
+    match action {
+        "start" => svc.verify.start(&svc.layer, blob).map_err(fs_err)?,
+        "cancel" => svc.verify.cancel(blob),
+        _ => svc.verify.close(blob),
+    }
+    let report = svc.verify.report(&svc.layer, blob).map_err(fs_err)?;
+    Ok(Response::json(200, verify_json(&report, &Names::load(svc))))
 }
 
 /// 一个目录里（含各层子目录）有多少东西：删除之前给用户看。文件本身则是它自己的大小。

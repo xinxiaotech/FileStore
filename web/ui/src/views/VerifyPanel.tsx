@@ -1,9 +1,10 @@
 import { size } from '../format'
 import type { VerifyRun } from '../model/verify'
-import { Card, Chip, Note } from './parts'
+import { Card, Chip, Note, Pending } from './parts'
 import { UnreachableTip } from './VerifyTips'
 
-export type VerifyAction = 'start' | 'cancel'
+/** close：关掉结果，回到没有核对过的样子。 */
+export type VerifyAction = 'start' | 'cancel' | 'close'
 
 export interface VerifyPanelProps {
   run: VerifyRun
@@ -15,11 +16,16 @@ export interface VerifyPanelProps {
 const SHOWN = 5
 const hex = (id: string) => id.slice(0, 6)
 
-/** 核对单个文件：开始前说明开销，进行中有进度和取消；核对完自动修复能修的（隔离有问题的副本），其余只报告。 */
+/**
+ * 核对单个文件：开始前说明开销，进行中有进度和取消；核对完自动修复能修的（隔离有问题的副本），其余只报告。
+ * 后端还没有自动修复时（run.autoRepair 为 false）只报告，并在说到修复的地方标“未实现”。
+ */
 export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
   const { phase, plan, done, counts, problems, unreachableAt, quarantined } = run
+  const noRepair = run.autoRepair === false
+  const unrepaired = problems.filter((p) => p.unrepaired).length
   // 还没核对完的不下“丢失”的结论：这个 object 剩下的副本可能是好的。
-  const lost = phase === 'done' ? new Set(problems.filter((p) => !p.quarantined && !p.waiting).map((p) => p.objectId)) : new Set<string>()
+  const lost = phase === 'done' ? new Set(problems.filter((p) => !p.quarantined && !p.unrepaired && !p.waiting).map((p) => p.objectId)) : new Set<string>()
   const waiting = new Set(problems.filter((p) => p.waiting).map((p) => p.objectId))
   const bad = counts.corrupt + counts.missing
   const percent = plan.replicaCount === 0 ? 0 : Math.round((done / plan.replicaCount) * 100)
@@ -28,7 +34,11 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
       <div className="stack" style={{ gap: 12 }}>
         {phase === 'idle' && (
           <>
-            <div className="muted">逐个读出这个文件的所有副本，核对大小和校验和。核对完，损坏或丢失的副本只要它的 object 另有一份好副本，就自动修复：有问题的副本被隔离（不再算数，文件留着），再由调和器补一份；没有好副本的只报告。</div>
+            {noRepair ? (
+              <div className="muted">逐个读出这个文件的所有副本，核对大小和校验和。只报告结果，不改动任何记录。 <Pending state="未实现">核对完自动修复（隔离有问题的副本，再由调和器补一份）</Pending></div>
+            ) : (
+              <div className="muted">逐个读出这个文件的所有副本，核对大小和校验和。核对完，损坏或丢失的副本只要它的 object 另有一份好副本，就自动修复：有问题的副本被隔离（不再算数，文件留着），再由调和器补一份；没有好副本的只报告。</div>
+            )}
             <div>要读出 {plan.replicaCount} 份副本，共 {size(plan.bytes)}。</div>
             {plan.remote.length > 0 && <Note kind="warn">其中 <b>{plan.remote.join('、')}</b> 在网络上，读出会产生流量，也会比较慢。</Note>}
             <div><button type="button" className="btn primary" onClick={() => onAction('start')}>核对这个文件</button></div>
@@ -82,13 +92,18 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
                   {' · object '}<span className="mono">{hex(p.objectId)}</span>
                   <span className="muted" style={{ display: 'block' }}>{p.location}</span>
                 </span>
-                <span className="muted">{phase !== 'done' ? '' : p.quarantined ? '已隔离，等待补齐' : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
+                <span className="muted">{phase !== 'done' ? '' : p.quarantined ? '已隔离，等待补齐' : p.unrepaired ? '另有好副本' : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
               </div>
             ))}
             {problems.length > SHOWN && <div className="muted" style={{ marginTop: 6 }}>还有 {problems.length - SHOWN} 条。</div>}
           </div>
         )}
 
+        {phase === 'done' && unrepaired > 0 && (
+          <Note kind="warn">
+            <b>{unrepaired} 份有问题的副本还没有修复</b>：它们的 object 另有通过核对的副本，数据还在，读取会自动用好的那份。 <Pending state="未实现">自动隔离有问题的副本并补齐</Pending>
+          </Note>
+        )}
         {lost.size > 0 && (
           <Note kind="bad">
             <b>{lost.size} 个 object 丢失</b>：没有任何一份完好的副本，也没有接入不上的副本，这部分数据已无法找回，读到它（上面列出的 tile）会失败。请从备份找回这个文件，重新上传覆盖它。系统不会自动删除或改动这部分的记录。
@@ -101,7 +116,10 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
         )}
 
         {(phase === 'cancelled' || phase === 'done') && (
-          <div><button type="button" className="btn" onClick={() => onAction('start')}>重新核对</button></div>
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn" onClick={() => onAction('start')}>重新核对</button>
+            <button type="button" className="btn" onClick={() => onAction('close')}>关闭结果</button>
+          </div>
         )}
       </div>
     </Card>

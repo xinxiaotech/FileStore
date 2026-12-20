@@ -143,15 +143,22 @@ pub struct PlacementStatus {
     pub cache_only_object_count: usize,
 }
 
-struct ReplicaRow {
-    loc: LocationId,
-    cache: bool,
-    verified_at: Option<u64>,
+pub(super) struct ReplicaRow {
+    pub loc: LocationId,
+    pub cache: bool,
+    pub verified_at: Option<u64>,
+}
+
+/// 一个 tile 里读得到的 object。
+pub(super) struct VisibleObject {
+    pub id: ObjectId,
+    pub size: u64,
+    pub checksum: u32,
 }
 
 impl DataLayer {
     /// 判断一个存储位置上的副本现在读不读得到：接入了，并且没有离线或被下线。
-    fn availability(&self) -> impl Fn(LocationId) -> bool + '_ {
+    pub(super) fn availability(&self) -> impl Fn(LocationId) -> bool + '_ {
         let view = self.view.locations();
         move |loc| {
             self.store(loc).is_some()
@@ -163,7 +170,7 @@ impl DataLayer {
     }
 
     /// 这个 blob 的各个 object 的副本。`visible_only` 时只要没被完全遮住的 object。
-    fn blob_replicas(
+    pub(super) fn blob_replicas(
         &self,
         id: BlobId,
         visible_only: bool,
@@ -212,10 +219,12 @@ impl DataLayer {
         })
     }
 
-    /// blob 的存储结构概况：每个写过的 tile 有几个 slice、读不读得到、要不要整理。
-    pub fn blob_structure(&self, id: BlobId) -> Result<BlobStructure, DataError> {
-        let tile_size = self.tile_size;
-        let (length, by_tile) = self.meta.with(|c| {
+    /// 一个 blob 的长度和它的全部 slice，按 tile 分组。blob 不存在或正在删除时报错。
+    pub(super) fn blob_rows(
+        &self,
+        id: BlobId,
+    ) -> Result<(u64, BTreeMap<u64, Vec<SliceRow>>), DataError> {
+        self.meta.with(|c| {
             let length: i64 = c
                 .query_row(
                     "SELECT length FROM blob WHERE blob_id=?1 AND delete_started_at IS NULL",
@@ -259,7 +268,40 @@ impl DataLayer {
                 });
             }
             Ok((length as u64, by_tile))
-        })?;
+        })
+    }
+
+    /// 每个写过的 tile 里读得到的（没被完全遮住的）object，连同核对用的大小和校验和。
+    pub(super) fn visible_objects(
+        &self,
+        id: BlobId,
+    ) -> Result<(u64, BTreeMap<u64, Vec<VisibleObject>>), DataError> {
+        let tile_size = self.tile_size;
+        let (length, by_tile) = self.blob_rows(id)?;
+        let mut out = BTreeMap::new();
+        for (index, rows) in by_tile {
+            let (start, end) = (index * tile_size, (index + 1) * tile_size);
+            let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
+            let mut list: Vec<VisibleObject> = Vec::new();
+            for seg in resolve(&spans, start, end) {
+                let row = &rows[seg.slice];
+                if !list.iter().any(|o| o.id == row.object_id) {
+                    list.push(VisibleObject {
+                        id: row.object_id,
+                        size: row.stored_size,
+                        checksum: row.checksum,
+                    });
+                }
+            }
+            out.insert(index, list);
+        }
+        Ok((length, out))
+    }
+
+    /// blob 的存储结构概况：每个写过的 tile 有几个 slice、读不读得到、要不要整理。
+    pub fn blob_structure(&self, id: BlobId) -> Result<BlobStructure, DataError> {
+        let tile_size = self.tile_size;
+        let (length, by_tile) = self.blob_rows(id)?;
         let replicas = self.blob_replicas(id, false)?;
         let available = self.availability();
         let readable_object = |object: &ObjectId| {

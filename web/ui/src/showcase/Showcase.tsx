@@ -49,6 +49,8 @@ const vCancelled = verifyOf(wedding, { phase: 'cancelled', progress: 0.3, allOnl
 const vOk = verifyOf(pano, { phase: 'done', allOnline: true })
 const vUnreachable = verifyOf(pano, { phase: 'done' })
 const vProblems = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults })
+const vIdleNoRepair = verifyOf(pano, { phase: 'idle', noRepair: true })
+const vProblemsNoRepair = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults, noRepair: true })
 
 /** 提示部件：收起、展开（靠左、靠右对齐）、较长的说明。 */
 function InfoTipShowcase() {
@@ -100,6 +102,8 @@ const stories: Story[] = [
   { id: 'fv-ok', group: '文件核对', title: '核对完成，全部无误', desc: '', el: <FileVerifyStory blob={pano} v={vOk} /> },
   { id: 'fv-unreachable', group: '文件核对', title: '核对完成，一部分接入不上', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
   { id: 'fv-problems', group: '文件核对', title: '核对完成，发现问题', desc: '核对完自动修复：另有完好副本的，有问题的副本被隔离，格子变成空心框（等待补齐）；第一个 tile 只有能修的问题，是空心框。没有另一份完好副本的 object 只能报告，数据要从备份找回；第二个 tile 里有一个这样的 object，保持红色。', el: <FileVerifyStory blob={pano} v={vProblems} /> },
+  { id: 'fv-idle-norepair', group: '文件核对', title: '还没开始（后端还没有自动修复）', desc: '现在接到后端时的样子：核对只报告，不改动任何记录，说到自动修复的地方标“未实现”。', el: <FileVerifyStory blob={pano} v={vIdleNoRepair} /> },
+  { id: 'fv-problems-norepair', group: '文件核对', title: '核对完成，发现问题（后端还没有自动修复）', desc: '有问题的副本不会被隔离，格子保持红色。另有好副本的标“另有好副本”，并说明自动修复未实现；没有好副本的照常报告丢失。结果可以关闭。', el: <FileVerifyStory blob={pano} v={vProblemsNoRepair} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
   { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
   { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },

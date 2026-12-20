@@ -12,6 +12,7 @@ mod extents;
 mod inspect;
 mod reconcile;
 mod resolve;
+mod verify;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
@@ -42,6 +43,9 @@ pub use inspect::{
 };
 pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
+pub use verify::{
+    ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
+};
 
 /// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

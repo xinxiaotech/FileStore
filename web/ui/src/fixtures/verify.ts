@@ -17,6 +17,8 @@ export interface Scenario {
   faults?: (tile: number, obj: number, rep: number) => 'missing' | 'corrupt' | undefined
   /** 开始前提示会产生流量的网络存储位置。 */
   remote?: string[]
+  /** 后端还没有自动修复时的样子：只报告，不隔离。 */
+  noRepair?: boolean
 }
 
 export interface VerifyFixture {
@@ -67,9 +69,9 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
       if (b === 'corrupt') counts.corrupt++
       else counts.missing++
       // 核对完才修复（修复前会重新核对一次）：完成时可修复的已被隔离。
-      const q = sc.phase === 'done' && repairable(it)
+      const q = sc.phase === 'done' && repairable(it) && !sc.noRepair
       const waiting = !repairable(it) && items.some((o) => o.tile === it.tile && o.objIdx === it.objIdx && base(o) === 'unreachable')
-      problems.push({ tile: it.tile, objectId: it.obj.id, location: it.rep.location, state: b as 'missing' | 'corrupt', quarantined: q, waiting })
+      problems.push({ tile: it.tile, objectId: it.obj.id, location: it.rep.location, state: b as 'missing' | 'corrupt', quarantined: q, unrepaired: sc.noRepair && repairable(it), waiting })
       if (q) {
         quarantined++
         state.set(it, 'quarantined')
@@ -89,6 +91,7 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
     unreachableAt: [...unreachableAt],
     problems,
     quarantined,
+    ...(sc.noRepair ? { autoRepair: false as const } : {}),
   }
   const tile = (i: number): TileDetail => {
     const d = details.get(i) ?? blob.tile(i)
