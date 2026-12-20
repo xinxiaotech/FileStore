@@ -86,7 +86,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           </Card>
         </div>
         <div className="grid2">
-          <Card title="加速模式" right={<Pending state="待决定">范围与时限</Pending>}>
+          <Card title="加速模式" right={<Pending state="待决定">范围、时限与未落盘上限</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <Note kind="warn">临时放松持久性，换取小文件批量写入的速度（解压、编译、批量导入）。默认关闭，随时可关；关闭时先把未落盘的数据落盘并报告结果。</Note>
               <div role="radiogroup" aria-label="加速模式">

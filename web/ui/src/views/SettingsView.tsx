@@ -99,7 +99,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               {f.reserve != null && (
                 <ReserveField label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
               )}
-              <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint="两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。" />
+              <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint={<>两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。<Pending state="待决定">阈值，以及是否让用户设置</Pending></>} />
               <Check label="离线时通知我" checked={f.notifyOffline} onChange={(v) => onDefaults({ ...f, notifyOffline: v })} hint={<Pending state="待设计">怎么通知、多久提醒一次</Pending>} />
               <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>
             </div>

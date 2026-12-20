@@ -54,7 +54,7 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRemount, onF
                       <td className="mono">{m.mountpoint}</td>
                       <td>{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
                       <td>
-                        {[m.readOnly ? '只读' : '读写', m.allowOthers && '其他用户可访问', m.autoMount && '开机自动挂载', !m.dfMinusReserve && '剩余空间不扣保留空间'].filter(Boolean).join(' · ')}
+                        {[m.readOnly ? '只读' : '读写', m.allowOthers && '其他用户可访问', m.autoMount && '开机自动挂载'].filter(Boolean).join(' · ')}
                       </td>
                       <td>{m.status === 'mounted' ? <Chip kind="ok">已挂载</Chip> : <Chip kind="warn">已被外部卸载</Chip>}</td>
                       <td>
