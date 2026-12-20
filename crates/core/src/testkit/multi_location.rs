@@ -1105,3 +1105,197 @@ fn data_that_only_has_cache_replicas_is_reported_until_durable_copies_exist() {
     assert_eq!((p.clauses[0].needed, p.clauses[0].have), (1, 1));
     assert!(p.replicas.iter().any(|r| r.cache) && p.replicas.iter().any(|r| !r.cache));
 }
+
+/// 把一次核对跑到底。
+fn run_verify(m: &Multi, runs: &crate::data::VerifyRuns, id: BlobId) {
+    let run = runs.begin(&m.layer, id).unwrap().expect("没有在核对");
+    while run.step(&m.layer) {}
+}
+
+#[test]
+fn verifying_one_blob_reads_each_replica_once_and_reports_progress_tile_by_tile() {
+    use crate::data::{TileCheck, VerifyPhase, VerifyRuns};
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    // tile 0 有 3 个 object（6+6+4 字节），tile 1 有 1 个；每个两份副本。
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+    let other = m.layer.create().unwrap();
+    m.layer.write_at(other, 0, b"other").unwrap();
+    m.layer.flush(other).unwrap();
+
+    let runs = VerifyRuns::default();
+    let idle = runs.report(&m.layer, id).unwrap();
+    assert_eq!(idle.phase, VerifyPhase::Idle);
+    assert_eq!((idle.replica_count, idle.bytes, idle.done), (8, 40, 0));
+    assert!(idle.tiles.is_empty());
+
+    let run = runs.begin(&m.layer, id).unwrap().unwrap();
+    // 已经在核对的不重新开始。
+    assert!(runs.begin(&m.layer, id).unwrap().is_none());
+    assert!(run.step(&m.layer));
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!((r.phase, r.done, r.ok), (VerifyPhase::Running, 1, 1));
+    assert_eq!(
+        r.tiles,
+        vec![(0, TileCheck::Checking), (1, TileCheck::Pending)]
+    );
+    while run.step(&m.layer) {}
+
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!((r.phase, r.done, r.ok), (VerifyPhase::Done, 8, 8));
+    assert_eq!((r.corrupt, r.missing, r.unreachable), (0, 0, 0));
+    assert_eq!(r.tiles, vec![(0, TileCheck::Ok), (1, TileCheck::Ok)]);
+    assert!(r.problems.is_empty());
+
+    // 通过的副本记下了最后核对时间；别的 blob 没有被读。
+    let mine: BTreeSet<ObjectId> = (0..2)
+        .flat_map(|t| m.layer.tile_detail(id, t).unwrap().objects)
+        .map(|o| o.id)
+        .collect();
+    for ((object, _), at) in m.verified_times() {
+        assert_eq!(at.is_some(), mine.contains(&object));
+    }
+
+    // 关闭之后回到没有核对过的样子。
+    runs.close(id);
+    assert_eq!(runs.report(&m.layer, id).unwrap().phase, VerifyPhase::Idle);
+}
+
+#[test]
+fn verifying_tells_repairable_waiting_and_lost_apart_and_changes_no_records() {
+    use crate::data::{ReplicaCheck, TileCheck, VerifyPhase, VerifyRuns};
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+    let t0 = m.layer.tile_detail(id, 0).unwrap();
+    let t1 = m.layer.tile_detail(id, 1).unwrap();
+    let (a, b, c) = (t0.objects[0].id, t0.objects[1].id, t1.objects[0].id);
+    // a 在 loc0 上的文件没了；c 的两份都被改坏。
+    assert!(m.controls[0].remove_directly(a));
+    m.controls[0].overwrite_directly(c, b"bad!".to_vec());
+    m.controls[1].overwrite_directly(c, b"bad?".to_vec());
+    let before = m.replicas();
+
+    let runs = VerifyRuns::default();
+    run_verify(&m, &runs, id);
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!(r.phase, VerifyPhase::Done);
+    assert_eq!((r.ok, r.missing, r.corrupt, r.unreachable), (5, 1, 2, 0));
+    assert_eq!(
+        r.tiles,
+        vec![(0, TileCheck::Problem), (1, TileCheck::Problem)]
+    );
+    let brief: Vec<_> = r
+        .problems
+        .iter()
+        .map(|p| (p.tile, p.object, p.location, p.state, p.has_good, p.waiting))
+        .collect();
+    assert_eq!(
+        brief,
+        vec![
+            // 另一份是好的：可以修复。
+            (0, a, lid(0), ReplicaCheck::Missing, true, false),
+            // 两份都坏了：已经丢失。
+            (1, c, lid(0), ReplicaCheck::Corrupt, false, false),
+            (1, c, lid(1), ReplicaCheck::Corrupt, false, false),
+        ]
+    );
+    let checks = runs.replica_checks(id).unwrap();
+    assert_eq!(checks[&(b, lid(0))], ReplicaCheck::Ok);
+    assert_eq!(checks[&(a, lid(0))], ReplicaCheck::Missing);
+
+    // loc1 接入不上时再核对：a 剩下的那份没法确认，不能说丢失。
+    m.set_offline(1, true);
+    run_verify(&m, &runs, id);
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!((r.ok, r.missing, r.corrupt, r.unreachable), (2, 1, 1, 4));
+    assert_eq!(r.unreachable_at, vec![lid(1)]);
+    let of_a = r.problems.iter().find(|p| p.object == a).unwrap();
+    assert!(!of_a.has_good && of_a.waiting);
+    let of_c = r.problems.iter().find(|p| p.object == c).unwrap();
+    assert!(!of_c.has_good && of_c.waiting);
+
+    // 核对只读，不改副本记录。
+    assert_eq!(m.replicas(), before);
+}
+
+#[test]
+fn a_cancelled_verify_keeps_what_it_found_and_leaves_the_rest_unchecked() {
+    use crate::data::{TileCheck, VerifyPhase, VerifyRuns};
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+
+    let runs = VerifyRuns::default();
+    let run = runs.begin(&m.layer, id).unwrap().unwrap();
+    assert!(run.step(&m.layer));
+    assert!(run.step(&m.layer));
+    runs.cancel(id);
+    assert!(!run.step(&m.layer));
+    assert!(!run.step(&m.layer));
+
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!((r.phase, r.done, r.ok), (VerifyPhase::Cancelled, 2, 2));
+    assert_eq!((r.replica_count, r.bytes), (8, 40));
+    // 第一个 tile 里核对了一个 object 的两份，其余没轮到。
+    assert_eq!(
+        r.tiles,
+        vec![(0, TileCheck::Checking), (1, TileCheck::Pending)]
+    );
+    // 已经通过的两份记下了核对时间。
+    let verified = m.verified_times().values().filter(|v| v.is_some()).count();
+    assert_eq!(verified, 2);
+
+    // 取消之后可以重新核对，从头开始。
+    run_verify(&m, &runs, id);
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!((r.phase, r.done, r.ok), (VerifyPhase::Done, 8, 8));
+}
+
+#[test]
+fn a_verify_skips_fully_covered_objects_and_drops_results_for_replaced_ones() {
+    use crate::data::{TileCheck, VerifyPhase, VerifyRuns};
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"aaaa").unwrap();
+    m.layer.flush(id).unwrap();
+    let old = m.layer.tile_detail(id, 0).unwrap().objects[0].id;
+    // 整个盖住上一次写的：旧 object 读不到了，记录还在等回收。
+    m.layer.write_at(id, 0, b"bbbb").unwrap();
+    m.layer.flush(id).unwrap();
+    let new = m
+        .layer
+        .tile_detail(id, 0)
+        .unwrap()
+        .objects
+        .iter()
+        .map(|o| o.id)
+        .find(|o| *o != old)
+        .unwrap();
+    // 被遮住的那个坏了也不算问题：读不到它。
+    m.controls[0].overwrite_directly(old, b"junk".to_vec());
+    m.controls[1].overwrite_directly(new, b"junk".to_vec());
+
+    let runs = VerifyRuns::default();
+    assert_eq!(runs.report(&m.layer, id).unwrap().replica_count, 2);
+    run_verify(&m, &runs, id);
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!((r.done, r.ok, r.corrupt), (2, 1, 1));
+    assert_eq!(r.problems.len(), 1);
+    assert_eq!(
+        (r.problems[0].object, r.problems[0].location),
+        (new, lid(1))
+    );
+
+    // 核对完之后文件被改写：换掉的 object 的结果丢弃，新写的这次没有核对。
+    m.layer.write_at(id, 0, b"cccc").unwrap();
+    m.layer.flush(id).unwrap();
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!(r.phase, VerifyPhase::Done);
+    assert_eq!((r.ok, r.corrupt), (0, 0));
+    assert!(r.problems.is_empty());
+    assert_eq!(r.tiles, vec![(0, TileCheck::Pending)]);
+}
