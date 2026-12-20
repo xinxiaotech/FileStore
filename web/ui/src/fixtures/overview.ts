@@ -35,7 +35,7 @@ export const overviewBusy: OverviewData = {
     {
       level: 'warn',
       title: '内置 SSD 触到保留空间',
-      detail: '剩余 48 GiB，低于保留的 50 GiB，暂时不再放入新数据；读和删除不受影响。',
+      detail: '剩余 48 GiB，低于保留的 50 GiB，暂时不再放入新数据；读和删除不受影响。它是第 4 条绑定（用途=录制）的写缓存，这期间录制的文件直接写持久副本，会慢一些。',
       action: { label: '调整', page: 'locations' },
     },
     { level: 'warn', title: '完整性检查发现 3 份副本损坏', detail: '这些 object 另有好副本，可以修复：用“检查并修复”。', action: { label: '去处理', page: 'tasks' } },
