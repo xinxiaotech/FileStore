@@ -1,11 +1,11 @@
 //! 内存驱动：object 存在内存里。
 //!
 //! 它既是第一个驱动，也是测试替身：可以让整个存储位置离线、变成只读、限制容量，
-//! 让指定的调用失败，或者给每次调用加上延迟。
+//! 让指定的调用失败、停住不返回，或者给每次调用加上延迟。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::{
@@ -44,12 +44,17 @@ struct State {
     read_only: bool,
     delay: Duration,
     failures: HashMap<Op, VecDeque<StorageError>>,
+    /// 被停住的调用：进来之后等到放行才继续。
+    held: HashSet<Op>,
+    /// 正停着等放行的调用数。
+    waiting: usize,
 }
 
 /// 一块“盘”的内容。同一块盘可以被关闭后重新打开，数据还在。
 #[derive(Default)]
 struct Disk {
     state: Mutex<State>,
+    released: Condvar,
 }
 
 impl Disk {
@@ -86,6 +91,26 @@ impl Control {
         let queue = st.failures.entry(op).or_default();
         for _ in 0..times {
             queue.push_back(error.clone());
+        }
+    }
+
+    /// 让之后对 `op` 的调用停住不返回，直到 [`release`](Self::release)。
+    /// 用来模拟很慢的存储位置，又不让测试依赖时间。
+    pub fn hold(&self, op: Op) {
+        self.disk.lock().held.insert(op);
+    }
+
+    /// 放行被 [`hold`](Self::hold) 停住的调用。它们接着按盘现在的状态执行
+    /// （这期间盘被设成离线的话就失败）。
+    pub fn release(&self, op: Op) {
+        self.disk.lock().held.remove(&op);
+        self.disk.released.notify_all();
+    }
+
+    /// 等到有 `n` 个调用停在 [`hold`](Self::hold) 上。
+    pub fn wait_held(&self, n: usize) {
+        while self.disk.lock().waiting < n {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -225,6 +250,11 @@ impl MemoryStore {
             return Err(StorageError::Unavailable);
         }
         let mut st = self.disk.lock();
+        while st.held.contains(&op) {
+            st.waiting += 1;
+            st = self.disk.released.wait(st).unwrap();
+            st.waiting -= 1;
+        }
         if st.offline {
             return Err(StorageError::Unavailable);
         }

@@ -262,6 +262,11 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let id3 = ok(&db, &["blob", "create"], None).trim().to_string();
     let failed = run(&db, &["blob", "write", &id3], Some(&payload));
     assert!(!failed.status.success());
+    let why = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        why.contains("凑不够保底份数：要 3 份，只凑得出 2 份"),
+        "{why}"
+    );
     assert_eq!(ok(&db, &["blob", "read", &id3], None), "");
     let out = ok(
         &db,
@@ -278,6 +283,13 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
         None,
     );
     assert!(!out.contains("提示："), "{out}");
+    // 保底 1 份、同时写两份：写成一份就算完成，另一份在后台写。命令退出之前等它写完。
+    let id4 = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id4], Some(&payload));
+    assert_eq!(count_objects(&disks[0]), before * 3);
+    assert_eq!(count_objects(&disks[1]), before * 3);
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("复制 0"), "{out}");
 
     // 把一块盘的 object 全部删掉（模拟盘坏了又换了块空的）：读取回退到另一块盘，内容正确。
     std::fs::remove_dir_all(disks[0].join("object")).unwrap();

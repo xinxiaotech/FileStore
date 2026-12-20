@@ -668,9 +668,30 @@ pub struct WriteTargets {
 /// 给的份数挑，先挑能让保底计数多出一份的，其次可用空间多的；这些加上写缓存还达不到
 /// 保底份数时，接着挑能让保底计数多出一份的，直到达到或者挑完。
 pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTargets {
+    pick_write_targets(policy, locations, None)
+}
+
+/// 只挑达到保底份数必须写的那几份：回报之后还在写的副本要把数据留在内存里，这些内存
+/// 占满时用它，别的副本这次不写。写缓存和持久副本都只在能让保底计数多出一份时才挑，
+/// 并且先挑不在 `busy` 里的存储位置——`busy` 是还有写入没结束的存储位置，多半就是慢的那些，
+/// 等它们会拖住这次写入。
+pub fn needed_write_targets(
+    policy: &Policy,
+    locations: &[LocationInfo],
+    busy: &BTreeSet<LocationId>,
+) -> WriteTargets {
+    pick_write_targets(policy, locations, Some(busy))
+}
+
+fn pick_write_targets(
+    policy: &Policy,
+    locations: &[LocationInfo],
+    needed_only: Option<&BTreeSet<LocationId>>,
+) -> WriteTargets {
     let min = &policy.min_copies;
     let need = min.required();
-    let cache_targets = match &policy.write.cache {
+    let is_busy = |id: &LocationId| needed_only.is_some_and(|busy| busy.contains(id));
+    let mut cache_targets = match &policy.write.cache {
         Some(spec) => {
             let mut only = Policy::new(vec![spec.clause.clone()]);
             only.min_copies = min.clone();
@@ -678,26 +699,28 @@ pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTarget
         }
         None => Vec::new(),
     };
+    let cache_unavailable = policy.write.cache.is_some() && cache_targets.is_empty();
+    let mut groups: BTreeSet<CopyGroup> = BTreeSet::new();
+    if needed_only.is_some() {
+        cache_targets.sort_by_key(|id| (is_busy(id), *id));
+        cache_targets.retain(|id| groups.len() < need && groups.insert(min.group(locations, *id)));
+    } else {
+        groups.extend(cache_targets.iter().map(|id| min.group(locations, *id)));
+    }
     // 持久副本尽量不和写缓存的副本落在同一个计数组里，两者合起来才凑得出更多份。
-    let beside: BTreeSet<CopyGroup> = cache_targets
-        .iter()
-        .map(|id| min.group(locations, *id))
-        .collect();
-    let planned: BTreeSet<LocationId> = plan_beside(policy, locations, &[], &beside)
+    let planned: BTreeSet<LocationId> = plan_beside(policy, locations, &[], &groups)
         .add
         .into_iter()
         .collect();
     let mut out = WriteTargets {
-        cache_unavailable: policy.write.cache.is_some() && cache_targets.is_empty(),
+        cache_unavailable,
         ..WriteTargets::default()
     };
-    let mut groups: BTreeSet<CopyGroup> = BTreeSet::new();
     for id in &cache_targets {
         out.at_once.push(WriteTarget {
             location: *id,
             cache: !planned.contains(id),
         });
-        groups.insert(min.group(locations, *id));
     }
     let free_of = |id: LocationId| {
         locations
@@ -710,9 +733,10 @@ pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTarget
         .into_iter()
         .filter(|id| !cache_targets.contains(id))
         .collect();
-    let want = match policy.write.concurrent_copies {
-        Count::All => rest.len(),
-        Count::N(n) => n.min(rest.len()),
+    let want = match (needed_only, policy.write.concurrent_copies) {
+        (Some(_), _) => 0,
+        (None, Count::All) => rest.len(),
+        (None, Count::N(n)) => n.min(rest.len()),
     };
     // 每挑一个，哪些还能让保底计数多出一份就变了，所以逐个重新挑。
     let next = |rest: &[LocationId], groups: &BTreeSet<CopyGroup>| {
@@ -721,6 +745,7 @@ pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTarget
             .min_by_key(|(_, id)| {
                 (
                     groups.contains(&min.group(locations, **id)),
+                    is_busy(id),
                     std::cmp::Reverse(free_of(**id)),
                     **id,
                 )
@@ -1139,6 +1164,55 @@ mod tests {
         let t = write_targets(&p, &locs);
         assert_eq!((t.copies, t.reachable), (1, 1));
         assert!(t.reachable < p.min_copies.required());
+    }
+
+    #[test]
+    fn only_what_min_copies_needs_is_picked_when_asked_and_idle_locations_come_first() {
+        let mut locs = [
+            loc(1).tag("media", "ssd"),
+            loc(2).tag("media", "ssd"),
+            loc(3).tag("media", "hdd"),
+            loc(4).tag("media", "hdd"),
+        ];
+        locs[3].free = Some(900);
+        locs[2].free = Some(100);
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(
+            2,
+            Selector::tag("media", "hdd"),
+        )]);
+        p.write.cache = Some(CacheRequirement {
+            clause: ReplicaRequirementClause::n_of(2, Selector::tag("media", "ssd")),
+            ttl: std::time::Duration::from_secs(60),
+        });
+        // 平时：写缓存两份加两份持久副本。
+        assert_eq!(write_targets(&p, &locs).at_once.len(), 4);
+        // 只挑必须的、保底 1 份：写缓存一份就够了。
+        let none = BTreeSet::new();
+        let t = needed_write_targets(&p, &locs, &none);
+        assert_eq!(at_once(&t), vec![(lid(1), true)]);
+        // 1 号还有写入没结束：换成 2 号。
+        let t = needed_write_targets(&p, &locs, &BTreeSet::from([lid(1)]));
+        assert_eq!(at_once(&t), vec![(lid(2), true)]);
+        // 保底 3 份：写缓存两份，持久副本一份，先挑空着的，再看可用空间。
+        p.min_copies = MinCopies::of(3);
+        let t = needed_write_targets(&p, &locs, &none);
+        assert_eq!(
+            at_once(&t),
+            vec![(lid(1), true), (lid(2), true), (lid(4), false)]
+        );
+        assert_eq!(t.deferred, vec![lid(3)]);
+        let t = needed_write_targets(&p, &locs, &BTreeSet::from([lid(4)]));
+        assert_eq!(
+            at_once(&t),
+            vec![(lid(1), true), (lid(2), true), (lid(3), false)]
+        );
+        // 没有写缓存、同时写全部、保底 1 份：只写一份。
+        p.write.cache = None;
+        p.min_copies = MinCopies::of(1);
+        assert_eq!(write_targets(&p, &locs).at_once.len(), 2);
+        let t = needed_write_targets(&p, &locs, &BTreeSet::from([lid(4)]));
+        assert_eq!(t.at_once.len(), 1);
+        assert_ne!(t.at_once[0].location, lid(4));
     }
 
     // ---- 规划里的保底份数 ----

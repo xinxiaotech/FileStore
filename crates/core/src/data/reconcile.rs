@@ -81,7 +81,13 @@ impl DataLayer {
         let p = plan(&policy, &view, &existing);
 
         let mut all_added = true;
+        // 刷出回报之后还在后台写的那几份：不重复复制，等它写完；这期间也不删多余的副本。
+        let mut pending = false;
         for loc in &p.add {
+            if self.background.is_writing(object, *loc) {
+                pending = true;
+                continue;
+            }
             // 目标存储位置上已有缓存副本：直接转成持久副本，不用再复制。
             if replicas.iter().any(|r| r.cache && r.loc == *loc) {
                 if self.promote_replica(object, *loc)? {
@@ -96,7 +102,7 @@ impl DataLayer {
             }
         }
         // 只有要求都已用现有副本满足、没有哪份暂时读不到时，才删多余的副本。
-        if all_added && p.satisfied() && p.unavailable() == 0 {
+        if all_added && !pending && p.satisfied() && p.unavailable() == 0 {
             for loc in &p.surplus {
                 if self.drop_replica(object, *loc)? {
                     report.removed += 1;

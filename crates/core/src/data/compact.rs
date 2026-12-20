@@ -9,6 +9,7 @@ use std::collections::hash_map::Entry;
 use rusqlite::{OptionalExtension, params};
 
 use super::resolve::{Segment, resolve};
+use super::writes::Committing;
 use super::{
     BlobId, DataError, DataLayer, Options, SliceRow, release_unreferenced, require_blob, tile_rows,
     ts,
@@ -202,7 +203,9 @@ impl DataLayer {
             v
         };
         let grace_due = ts(self.clock.now().plus(self.options.gc_grace));
-        self.meta.with(|c| {
+        // 提交期间结束的后台写要等提交有了结果才知道怎么记。
+        let committing = Committing::begin(uploaded.iter().map(|u| &*u.writes));
+        let outcome = self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
             let current: Option<i64> = tx
@@ -215,8 +218,8 @@ impl DataLayer {
             if current != Some(version) {
                 return Ok(CompactOutcome::Conflict);
             }
-            for u in &uploaded {
-                super::commit_object(&tx, u)?;
+            for (i, u) in uploaded.iter().enumerate() {
+                super::commit_object(&tx, u, committing.written(i))?;
             }
             for (r, k) in rows.iter().zip(&keep) {
                 if !*k {
@@ -256,7 +259,10 @@ impl DataLayer {
             release_unreferenced(&tx, &old_objects, grace_due)?;
             tx.commit()?;
             Ok(CompactOutcome::Compacted)
-        })
+        });
+        // 版本冲突时没有提交：新 object 作废，它们还在后台写的副本也不记。
+        committing.finish(matches!(outcome, Ok(CompactOutcome::Compacted)));
+        outcome
     }
 
     /// 整理一个 blob 里所有 slice 的 tile，返回实际整理了几个。

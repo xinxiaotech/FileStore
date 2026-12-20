@@ -138,4 +138,21 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
         assert!(text.contains("丢失 0，损坏 0"), "{text}");
     }
     assert!(!acked.lock().unwrap().is_empty());
+
+    // 保底一份、同时写两份：回报之后另一份还在后台写，进程就可能被杀掉。留下的要么是登记过
+    // 但没写完的文件，要么是写完了没来得及记的文件。调和器把缺的副本都补上，之后没有可做的。
+    let out = cli(&db, &["maintain", "reconcile"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("未满足 0，出错 0"), "{text}");
+    let out = cli(&db, &["maintain", "reconcile"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        text.contains("复制 0，移除多余 0，未满足 0，出错 0"),
+        "{text}"
+    );
+    let out = cli(&db, &["maintain", "check"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("丢失 0，损坏 0"), "{text}");
 }

@@ -38,6 +38,8 @@ impl FsError {
             Self::NoAttr => 61,
             // 未刷出的数据太多，暂时不接受写入：对应“空间不足”。
             Self::Data(DataError::BufferFull) => 28,
+            // 凑不够保底份数，缺的只是空间。
+            Self::Data(DataError::MinCopiesNotMet { no_space: true, .. }) => 28,
             Self::Data(_) | Self::Meta(_) => 5,
         }
     }

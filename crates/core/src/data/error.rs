@@ -20,8 +20,15 @@ pub enum DataError {
     Invalid(String),
     /// 没有配置任何存储位置。
     NoLocation,
-    /// 现在能写的存储位置凑不够保底份数：要 `need` 份，按计数键算只凑得出 `writable` 份。
-    TooFewLocations { need: usize, writable: usize },
+    /// 写成的副本凑不够保底份数，写入失败，数据没有存下：要 `need` 份，按计数键算只凑得出
+    /// `reached` 份。`reason` 是给用户看的原因（哪些存储位置写失败、离线、只读、没有空间）；
+    /// `no_space` 表示缺的只是空间。
+    MinCopiesNotMet {
+        need: usize,
+        reached: usize,
+        no_space: bool,
+        reason: String,
+    },
     /// 内存里还没刷出的数据太多，刷出又没能成功，暂时不再接受写入。
     BufferFull,
 }
@@ -37,9 +44,15 @@ impl fmt::Display for DataError {
             Self::Meta(m) => write!(f, "元数据库错误：{m}"),
             Self::Invalid(m) => write!(f, "{m}"),
             Self::NoLocation => write!(f, "没有可用的存储位置"),
-            Self::TooFewLocations { need, writable } => write!(
+            Self::MinCopiesNotMet {
+                need,
+                reached,
+                no_space,
+                reason,
+            } => write!(
                 f,
-                "保底份数要求 {need} 份，现在能写的存储位置只凑得出 {writable} 份"
+                "{}凑不够保底份数：要 {need} 份，只凑得出 {reached} 份。{reason}",
+                if *no_space { "空间不足，" } else { "" }
             ),
             Self::BufferFull => write!(f, "未刷出的数据太多，刷出失败，暂不接受写入"),
         }
