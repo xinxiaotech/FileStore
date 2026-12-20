@@ -48,6 +48,8 @@ export function MountsView({ data: d, onForm, onMount, onUnmount, onRefresh, onP
                         <span className="row" style={{ gap: 6 }}>
                           <Chip kind={m.readOnly ? 'info' : 'mute'}>{m.readOnly ? '只读' : '读写'}</Chip>
                           {m.allowOthers && <Chip kind="mute">其他用户可访问</Chip>}
+                          {m.autoMount && <Chip kind="mute">开机自动挂载</Chip>}
+                          {!m.dfMinusReserve && <Chip kind="mute">剩余空间不扣保留空间</Chip>}
                           {m.boost && <Chip kind="warn">{`加速模式 ${m.boost}`}</Chip>}
                         </span>
                       </td>

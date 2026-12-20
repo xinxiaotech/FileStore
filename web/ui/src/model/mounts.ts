@@ -6,6 +6,9 @@ export interface MountRow {
   subtree: string
   readOnly: boolean
   allowOthers: boolean
+  autoMount: boolean
+  /** 报告剩余空间（df）时扣掉保留空间。界面上只在不扣时标出来。 */
+  dfMinusReserve: boolean
   /** 这个挂载开着加速模式时，写它的档位名。 */
   boost: string | null
   status: 'mounted' | 'unmounted-externally'
