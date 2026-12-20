@@ -4,7 +4,7 @@ import { Card, Chip, Kv, Note, PageHead, TagChip, type Kind } from './parts'
 
 function health(h: Health): { kind: Kind; text: string } {
   switch (h.state) {
-    case 'ok': return { kind: 'ok', text: `${h.have} / ${h.need} 份` }
+    case 'ok': return h.unavailable ? { kind: 'warn', text: `${h.have} / ${h.need} 份 · ${h.unavailable} 份暂不可用` } : { kind: 'ok', text: `${h.have} / ${h.need} 份` }
     case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}` }
     case 'unreadable': return { kind: 'bad', text: '数据在离线的存储位置上 · 暂不可读' }
     case 'partly-unreadable': return { kind: 'bad', text: '部分暂不可读' }
@@ -164,23 +164,26 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
   return (
     <div>
       <div className="label">放置状态</div>
+      {d.structure && d.structure.tiles.length > 1 && <div className="muted">文件分成多个 object 存放时，按最差的一个算。</div>}
       <div className="stack" style={{ gap: 0 }}>
         {d.placement.map((r) => (
           <div key={r.requirement} style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
             <div>{r.requirement}</div>
             <div className="row" style={{ marginTop: 6, gap: 6 }}>
-              <span className="muted">需要 {r.need} · 已有 {r.have} · 在线</span>
-              <Chip kind={r.online >= r.need ? 'ok' : 'warn'}>{r.online + (r.onlineNote ? ` · ${r.onlineNote}` : '')}</Chip>
+              <span className="muted">需要 {r.need} 份 · 已有 {r.have} 份</span>
+              <Chip kind={r.online >= r.need ? 'ok' : 'warn'}>{`在线 ${r.online} 份${r.onlineNote ? ` · ${r.onlineNote}` : ''}`}</Chip>
             </div>
+            {r.missingKey && <div className="muted" style={{ marginTop: 4 }}>{r.missingKey}</div>}
           </div>
         ))}
         {d.minCopies && (
           <div style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
             <div>保底 {d.minCopies.text}</div>
             <div className="row" style={{ marginTop: 6, gap: 6 }}>
-              <span className="muted">需要 {d.minCopies.need} · 现有</span>
-              <Chip kind={d.minCopies.have >= d.minCopies.need ? 'ok' : 'warn'}>{d.minCopies.have + (d.minCopies.cached ? ` · 其中缓存副本 ${d.minCopies.cached}` : '')}</Chip>
+              <span className="muted">需要 {d.minCopies.need} 份</span>
+              <Chip kind={d.minCopies.have >= d.minCopies.need ? 'ok' : 'warn'}>{`已有 ${d.minCopies.have} 份${d.minCopies.cached ? ` · 其中缓存副本 ${d.minCopies.cached} 份` : ''}`}</Chip>
             </div>
+            {d.minCopies.missingKey && <div className="muted" style={{ marginTop: 4 }}>{d.minCopies.missingKey}</div>}
           </div>
         )}
       </div>

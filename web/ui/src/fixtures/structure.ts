@@ -151,10 +151,10 @@ function make(name: string, path: string, size: number, cond: Spec['cond']): Blo
     minCopies: { text: '1 份', need: 1, have: minHave, cached: 0 },
     replicas: [
       { location: SEAGATE, role: 'persistent', status: 'online', note: '持久' },
-      { location: WD, role: 'persistent', status: 'offline', note: '持久 · 离线' },
+      { location: WD, role: 'persistent', status: 'offline', note: '持久 · 离线 3 天' },
     ],
   }
-  const health: FileEntry['health'] = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2 }
+  const health: FileEntry['health'] = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2, unavailable: minHave - minOnline }
   return { detail, tile: b.tile, health }
 }
 
