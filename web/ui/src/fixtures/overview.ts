@@ -76,10 +76,15 @@ export const overviewCalm: OverviewData = {
 export const overviewFresh: OverviewData = {
   ...overviewBusy,
   quickStart: [
-    { text: '创建了文件系统', done: true },
-    { text: '添加了存储位置', done: true },
-    { text: '上传第一个文件', done: false },
-    { text: '再加一块盘，并在放置策略里设成两份', done: false },
+    { text: '创建文件系统', done: true },
+    { text: '添加存储位置', done: true },
+    { text: '上传第一个文件', done: false, detail: '用右上角的“上传文件”，或者挂载之后直接往里拷。', actions: [{ label: '挂载', page: 'mounts' }] },
+    {
+      text: '每个文件存两份',
+      done: false,
+      detail: '再加一块盘，然后在“放置策略 → 文件系统级设置”里把预期位置改成 2 份：两块盘各存一份，坏一块不丢数据。',
+      actions: [{ label: '添加存储位置', page: 'locations' }, { label: '去放置策略', page: 'policy' }],
+    },
   ],
   onlineLocationCount: 1,
   locationCount: 1,
