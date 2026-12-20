@@ -2,8 +2,8 @@
 //! 新增副本、哪些副本多余，以及每条要求的状态。
 //!
 //! 规划是不改变任何状态的纯函数。把它建模成最小费用最大流求精确解：
-//! 先让尽可能多的要求得到满足（与要求的书写顺序无关），再在这些方案里尽量保留已有的
-//! 副本，其次选可用空间多的存储位置。
+//! 先让尽可能多的要求得到满足（与要求的书写顺序无关），再在这些方案里尽量达到保底份数
+//! （持久副本按计数键算的份数），再尽量保留已有的副本，其次选可用空间多的存储位置。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,10 +121,20 @@ impl MinCopies {
 
     /// 存储位置 `id` 上的副本算在哪一组。视图里没有的存储位置自己一组。
     pub fn group(&self, locations: &[LocationInfo], id: LocationId) -> CopyGroup {
+        match locations.iter().find(|l| l.id == id) {
+            Some(l) => self.group_of(l),
+            None => CopyGroup::Location(id),
+        }
+    }
+
+    /// 这个存储位置上的副本算在哪一组。
+    pub fn group_of(&self, location: &LocationInfo) -> CopyGroup {
         self.count_by
             .as_ref()
-            .and_then(|key| locations.iter().find(|l| l.id == id)?.tags.get(key))
-            .map_or(CopyGroup::Location(id), |v| CopyGroup::Value(v.clone()))
+            .and_then(|key| location.tags.get(key))
+            .map_or(CopyGroup::Location(location.id), |v| {
+                CopyGroup::Value(v.clone())
+            })
     }
 
     /// 这些存储位置上各有一份副本时，按计数键算是几份。
@@ -394,12 +404,24 @@ impl Flow {
     }
 }
 
-/// 已有副本优先于一切，其次是可用空间多的存储位置。
-const EXISTING_COST: i64 = 0;
-const NEW_COST_BASE: i64 = 1;
-
-/// 规划。`existing` 是该 object 已有副本所在的存储位置。
+/// 规划。`existing` 是该 object 已有的持久副本所在的存储位置。
+///
+/// 目标按先后：让尽可能多的要求得到满足；规划出的副本按计数键算尽量达到保底份数；
+/// 尽量保留已有的副本；选可用空间多的存储位置。前一个目标分不出高下时才看后一个。
 pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]) -> Plan {
+    plan_beside(policy, locations, existing, &BTreeSet::new())
+}
+
+/// 同 [`plan`]，另外知道 `covered` 这几组里已经有别的副本（写入时同时写的写缓存副本）：
+/// 在保底份数的目标分不出高下时，优先选不在这几组里的存储位置，让持久副本和那些副本合起来
+/// 按计数键算的份数尽量多。它排在保底份数之后，所以不会让规划出的持久副本自己凑出的份数变少，
+/// 调和器之后不带 `covered` 重新规划时不会因此搬动副本。
+pub fn plan_beside(
+    policy: &Policy,
+    locations: &[LocationInfo],
+    existing: &[LocationId],
+    covered: &BTreeSet<CopyGroup>,
+) -> Plan {
     let existing: BTreeSet<LocationId> = existing.iter().copied().collect();
     // 可用空间多的排在前面，空间相同按 id，结果确定。
     let mut rank: Vec<usize> = (0..locations.len()).collect();
@@ -472,6 +494,36 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
         })
         .collect();
 
+    // 保底份数用的节点：每个计数组一个，另加 `fresh` 和 `join`。
+    let min = &policy.min_copies;
+    let need = min.required() as i64;
+    let mut copy_groups: Vec<CopyGroup> = Vec::new();
+    let copy_group_of: Vec<usize> = locations
+        .iter()
+        .map(|l| {
+            let g = min.group_of(l);
+            copy_groups.iter().position(|x| *x == g).unwrap_or_else(|| {
+                copy_groups.push(g);
+                copy_groups.len() - 1
+            })
+        })
+        .collect();
+    let copy_node: Vec<usize> = (0..copy_groups.len())
+        .map(|_| {
+            next += 1;
+            next - 1
+        })
+        .collect();
+    let (fresh, join) = (next, next + 1);
+    next += 2;
+    // 费用分层，上一层的一份抵得过下面各层的总和：
+    // 新增一份副本（`new_cost`）大于所有可用空间名次之和；`beside_bonus` 大于新增副本的费用总和；
+    // `copy_bonus` 大于 `beside_bonus` 的总和加新增副本的费用总和。
+    let count = locations.len() as i64;
+    let new_cost = count * count + 1;
+    let beside_bonus = count * (new_cost + count) + 1;
+    let copy_bonus = (count + 1) * beside_bonus;
+
     let mut flow = Flow::new(next);
     let mut location_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); req_count]; // (边编号, 存储位置下标)
     for (ri, req) in policy.expected_placement.iter().enumerate() {
@@ -493,18 +545,36 @@ pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]
                     continue;
                 }
                 let cost = if has {
-                    EXISTING_COST
+                    0
                 } else {
-                    NEW_COST_BASE + rank_of[li] as i64
+                    new_cost + rank_of[li] as i64
                 };
                 let e = flow.add(group_node[ri][gi], loc_node[li], 1, cost);
                 location_edges[ri].push((e, li));
             }
         }
     }
-    for &n in &loc_node {
-        flow.add(n, sink, 1, 0);
+    // 保底份数：存储位置按计数键分组，每组的第一份经过 `gate` 到 `join` 再到汇，其余直接到汇。
+    // `join` 到汇有 `need` 个带奖励的容量：有副本的组里至多 `need` 组拿到奖励。
+    // 不在 `covered` 里的组，第一份先经过 `fresh`，那里另有一份较小的奖励，
+    // 至多给 `need - covered.len()` 组。
+    for (li, &n) in loc_node.iter().enumerate() {
+        flow.add(n, copy_node[copy_group_of[li]], 1, 0);
     }
+    for (g, group) in copy_groups.iter().enumerate() {
+        flow.add(copy_node[g], sink, count, 0);
+        let gate = if covered.contains(group) { join } else { fresh };
+        flow.add(copy_node[g], gate, 1, 0);
+    }
+    flow.add(
+        fresh,
+        join,
+        need.saturating_sub(covered.len() as i64),
+        -beside_bonus,
+    );
+    flow.add(fresh, join, count, 0);
+    flow.add(join, sink, need, -copy_bonus);
+    flow.add(join, sink, count, 0);
     flow.run(source, sink);
 
     let mut used: BTreeSet<LocationId> = BTreeSet::new();
@@ -593,13 +663,13 @@ pub struct WriteTargets {
 
 /// 按写策略和保底份数挑出写入时同时写的副本。不改变任何状态。
 ///
-/// 写缓存要求的存储位置总是全部写，其中被预期位置选中的直接写成持久副本。持久副本按写策略
+/// 写缓存要求的存储位置总是全部写，其中被预期位置选中的直接写成持久副本；规划持久副本时
+/// 尽量避开写缓存副本所在的计数组（见 [`plan_beside`]）。持久副本按写策略
 /// 给的份数挑，先挑能让保底计数多出一份的，其次可用空间多的；这些加上写缓存还达不到
 /// 保底份数时，接着挑能让保底计数多出一份的，直到达到或者挑完。
 pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTargets {
     let min = &policy.min_copies;
     let need = min.required();
-    let planned: BTreeSet<LocationId> = plan(policy, locations, &[]).add.into_iter().collect();
     let cache_targets = match &policy.write.cache {
         Some(spec) => {
             let mut only = Policy::new(vec![spec.clause.clone()]);
@@ -608,6 +678,15 @@ pub fn write_targets(policy: &Policy, locations: &[LocationInfo]) -> WriteTarget
         }
         None => Vec::new(),
     };
+    // 持久副本尽量不和写缓存的副本落在同一个计数组里，两者合起来才凑得出更多份。
+    let beside: BTreeSet<CopyGroup> = cache_targets
+        .iter()
+        .map(|id| min.group(locations, *id))
+        .collect();
+    let planned: BTreeSet<LocationId> = plan_beside(policy, locations, &[], &beside)
+        .add
+        .into_iter()
+        .collect();
     let mut out = WriteTargets {
         cache_unavailable: policy.write.cache.is_some() && cache_targets.is_empty(),
         ..WriteTargets::default()
@@ -1062,6 +1141,109 @@ mod tests {
         assert!(t.reachable < p.min_copies.required());
     }
 
+    // ---- 规划里的保底份数 ----
+
+    #[test]
+    fn planning_reaches_min_copies_before_keeping_replicas_or_looking_at_free_space() {
+        // 1、2 号是同一块盘的两个分区，空间最多；3 号在另一块盘上。
+        let mut locs = [
+            loc(1).tag("disk", "a"),
+            loc(2).tag("disk", "a"),
+            loc(3).tag("disk", "b"),
+        ];
+        locs[0].free = Some(900);
+        locs[1].free = Some(800);
+        locs[2].free = Some(100);
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
+        // 不按盘计：挑空间多的两个，都在 a 盘上。
+        assert_eq!(plan(&p, &locs, &[]).add, vec![lid(1), lid(2)]);
+        // 保底 2 份、按盘计：条目照样满足，但两份要在不同的盘上。
+        p.min_copies = MinCopies::of(2).counted_by("disk");
+        let planned = plan(&p, &locs, &[]);
+        assert!(planned.satisfied());
+        assert_eq!(planned.add, vec![lid(1), lid(3)]);
+        // 已有的两份都在 a 盘：保底优先于保留已有副本，挪一份到 b 盘，只挪必要的那一份。
+        let moved = plan(&p, &locs, &[lid(1), lid(2)]);
+        assert_eq!(moved.add, vec![lid(3)]);
+        assert_eq!(moved.surplus.len(), 1);
+        // 已经分在两块盘上的不动，哪怕另一个分区空间更多。
+        let kept = plan(&p, &locs, &[lid(2), lid(3)]);
+        assert!(kept.add.is_empty() && kept.surplus.is_empty());
+        // 保底 1 份时已有的都留着。
+        p.min_copies = MinCopies::of(1).counted_by("disk");
+        let kept = plan(&p, &locs, &[lid(1), lid(2)]);
+        assert!(kept.add.is_empty() && kept.surplus.is_empty());
+    }
+
+    #[test]
+    fn min_copies_never_costs_a_clause_its_replicas() {
+        // 两份都只能放在 ssd 上，两个 ssd 在同一块盘：条目优先，保底达不到就达不到。
+        let locs = [
+            loc(1).tag("media", "ssd").tag("disk", "a"),
+            loc(2).tag("media", "ssd").tag("disk", "a"),
+            loc(3).tag("media", "hdd").tag("disk", "b"),
+        ];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(
+            2,
+            Selector::tag("media", "ssd"),
+        )]);
+        p.min_copies = MinCopies::of(2).counted_by("disk");
+        let planned = plan(&p, &locs, &[]);
+        assert!(planned.satisfied());
+        assert_eq!(planned.add, vec![lid(1), lid(2)]);
+        assert_eq!(p.min_copies.count(&locs, planned.add.iter().copied()), 1);
+    }
+
+    #[test]
+    fn the_count_key_works_across_clauses_where_spread_does_not() {
+        // 两个条目各一份：分散条件管不到条目之间，计数键可以。
+        let locs = [
+            loc(1).tag("media", "ssd").tag("host", "x"),
+            loc(2).tag("media", "hdd").tag("host", "x"),
+            loc(3).tag("media", "hdd").tag("host", "y"),
+        ];
+        let mut p = policy(vec![
+            ReplicaRequirementClause::n_of(1, Selector::tag("media", "ssd")),
+            ReplicaRequirementClause::n_of(1, Selector::tag("media", "hdd")),
+        ]);
+        assert_eq!(plan(&p, &locs, &[]).add, vec![lid(1), lid(2)]);
+        p.min_copies = MinCopies::of(2).counted_by("host");
+        assert_eq!(plan(&p, &locs, &[]).add, vec![lid(1), lid(3)]);
+    }
+
+    #[test]
+    fn durable_replicas_avoid_the_groups_the_write_cache_already_covers() {
+        // 预期位置任意一份、保底 2 份、写缓存在 ssd 上：持久副本不能也落在 ssd 上，
+        // 否则只有一份。
+        let locs = [loc(1).tag("media", "ssd"), loc(2), loc(3)];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]);
+        p.write.cache = ssd_cache();
+        // 保底 1 份时不用避开：1 号空间名次最前，写缓存要求的也是它，只写一份持久副本。
+        assert_eq!(at_once(&write_targets(&p, &locs)), vec![(lid(1), false)]);
+        p.min_copies = MinCopies::of(2);
+        let t = write_targets(&p, &locs);
+        assert_eq!(at_once(&t), vec![(lid(1), true), (lid(2), false)]);
+        assert_eq!((t.copies, t.reachable), (2, 2));
+
+        // 避开只在保底份数分不出高下时起作用：持久副本自己能凑出的份数不会因此变少。
+        // 两份持久副本、按盘计 2 份，写缓存在 a 盘：仍然是 a、b 各一份，而不是都去 b 盘。
+        let locs = [
+            loc(1).tag("media", "ssd").tag("disk", "a"),
+            loc(2).tag("disk", "a"),
+            loc(3).tag("disk", "b"),
+            loc(4).tag("disk", "b"),
+        ];
+        let mut p = policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
+        p.write.cache = ssd_cache();
+        p.min_copies = MinCopies::of(2).counted_by("disk");
+        let beside: BTreeSet<CopyGroup> = [CopyGroup::Value("a".into())].into();
+        let planned = plan_beside(&p, &locs, &[], &beside);
+        assert_eq!(p.min_copies.count(&locs, planned.add.iter().copied()), 2);
+        // 调和器不知道写缓存，按这些持久副本重新规划时一份也不动。
+        let again = plan(&p, &locs, &planned.add);
+        assert!(again.add.is_empty() && again.surplus.is_empty());
+    }
+
     // ---- 对着暴力枚举 ----
 
     fn arb_location(n: u8) -> impl Strategy<Value = LocationInfo> {
@@ -1110,15 +1292,23 @@ mod tests {
             })
     }
 
-    /// 一个分配方案是否合法，以及它的（已分配的份数，费用）。
+    /// 一个分配方案的各项指标，按规划目标的先后排，越大越好：已分配的份数；按计数键算的份数
+    /// （封顶在保底份数）；其中不在 `covered` 里的（封顶在除去 `covered` 还缺的份数）；
+    /// 新增的份数（越少越好）。
+    type Score = (usize, usize, usize, std::cmp::Reverse<usize>);
+
+    /// 一个分配方案是否合法，以及它的指标。
     fn evaluate(
-        reqs: &[ReplicaRequirementClause],
+        policy: &Policy,
         locs: &[LocationInfo],
         existing: &BTreeSet<LocationId>,
+        covered: &BTreeSet<CopyGroup>,
         assignment: &[Option<usize>],
-    ) -> Option<(usize, i64)> {
+    ) -> Option<Score> {
+        let reqs = &policy.expected_placement;
         let mut by_req: Vec<Vec<usize>> = vec![Vec::new(); reqs.len()];
-        let mut cost = 0i64;
+        let mut new = 0;
+        let mut groups: BTreeSet<CopyGroup> = BTreeSet::new();
         for (li, a) in assignment.iter().enumerate() {
             let Some(ri) = a else { continue };
             let (l, r) = (&locs[li], &reqs[*ri]);
@@ -1130,7 +1320,8 @@ mod tests {
                 return None;
             }
             by_req[*ri].push(li);
-            cost += if has { 0 } else { 1 };
+            new += usize::from(!has);
+            groups.insert(policy.min_copies.group_of(l));
         }
         let mut total = 0;
         for (ri, r) in reqs.iter().enumerate() {
@@ -1167,19 +1358,57 @@ mod tests {
             }
             total += members.len();
         }
-        Some((total, cost))
+        let need = policy.min_copies.required();
+        Some((
+            total,
+            groups.len().min(need),
+            groups
+                .difference(covered)
+                .count()
+                .min(need.saturating_sub(covered.len())),
+            std::cmp::Reverse(new),
+        ))
+    }
+
+    /// 把规划结果写成“每个存储位置分给了哪条要求”。
+    fn assignment_of(p: &Plan, locs: &[LocationInfo]) -> Result<Vec<Option<usize>>, String> {
+        let mut assignment = vec![None; locs.len()];
+        for (ri, ids) in p.assigned.iter().enumerate() {
+            for id in ids {
+                let li = locs.iter().position(|l| l.id == *id).unwrap();
+                if assignment[li].is_some() {
+                    return Err("一个存储位置被分给了两条要求".into());
+                }
+                assignment[li] = Some(ri);
+            }
+        }
+        Ok(assignment)
+    }
+
+    fn arb_min_copies() -> impl Strategy<Value = MinCopies> {
+        (
+            1usize..4,
+            prop::option::of(prop::sample::select(vec!["disk", "media"])),
+        )
+            .prop_map(|(copies, key)| MinCopies {
+                copies,
+                count_by: key.map(str::to_string),
+            })
     }
 
     proptest! {
-        /// 规划结果是合法的，分配的份数最多，并且在份数最多的方案里，新增的副本最少。
-        /// （这里的费用只数新增了几份；空间多少的偏好另有测试。）
+        /// 规划结果是合法的，并且按目标的先后是最优的：分配的份数最多；其中按计数键算的份数
+        /// 最接近保底份数；其中避开 `covered` 的最多；其中新增的副本最少。
+        /// （空间多少的偏好另有测试。）
         #[test]
         fn plan_matches_brute_force(
             locs in (1usize..6).prop_flat_map(|n| {
                 (0..n).map(|i| arb_location(i as u8 + 1)).collect::<Vec<_>>()
             }),
             reqs in prop::collection::vec(arb_requirement(), 1..3),
+            min_copies in arb_min_copies(),
             existing_mask in 0u32..64,
+            covered_mask in 0u32..64,
         ) {
             let existing: BTreeSet<LocationId> = locs
                 .iter()
@@ -1188,23 +1417,27 @@ mod tests {
                 .map(|(_, l)| l.id)
                 .collect();
             let existing_vec: Vec<_> = existing.iter().copied().collect();
-            let p = plan(&Policy::new(reqs.clone()), &locs, &existing_vec);
+            let mut policy = Policy::new(reqs.clone());
+            policy.min_copies = min_copies;
+            // 一半的例子不带 `covered`（调和器的用法），其余从这些存储位置的计数组里任取几组。
+            let all_groups: BTreeSet<CopyGroup> =
+                locs.iter().map(|l| policy.min_copies.group_of(l)).collect();
+            let covered: BTreeSet<CopyGroup> = all_groups
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| covered_mask & 32 != 0 && covered_mask & (1 << i) != 0)
+                .map(|(_, g)| g.clone())
+                .collect();
+            let p = plan_beside(&policy, &locs, &existing_vec, &covered);
 
             // 规划结果自己的分配必须合法。
-            let mut assignment = vec![None; locs.len()];
-            for (ri, ids) in p.assigned.iter().enumerate() {
-                for id in ids {
-                    let li = locs.iter().position(|l| l.id == *id).unwrap();
-                    prop_assert!(assignment[li].is_none(), "一个存储位置被分给了两条要求");
-                    assignment[li] = Some(ri);
-                }
-            }
-            let (planned_total, planned_cost) = evaluate(&reqs, &locs, &existing, &assignment)
+            let assignment = assignment_of(&p, &locs).map_err(TestCaseError::fail)?;
+            let planned = evaluate(&policy, &locs, &existing, &covered, &assignment)
                 .expect("规划出的分配不合法");
 
             // 暴力枚举所有分配方案，找最优。
             let r = reqs.len();
-            let mut best: Option<(usize, i64)> = None;
+            let mut best: Option<Score> = None;
             let combos = (r + 1).pow(locs.len() as u32);
             for code in 0..combos {
                 let mut c = code;
@@ -1214,30 +1447,31 @@ mod tests {
                     c /= r + 1;
                     a.push(if d == 0 { None } else { Some(d - 1) });
                 }
-                if let Some((total, cost)) = evaluate(&reqs, &locs, &existing, &a) {
-                    best = Some(match best {
-                        None => (total, cost),
-                        Some((bt, bc)) => if total > bt || (total == bt && cost < bc) { (total, cost) } else { (bt, bc) },
-                    });
+                if let Some(score) = evaluate(&policy, &locs, &existing, &covered, &a) {
+                    best = best.max(Some(score));
                 }
             }
-            let (best_total, best_cost) = best.unwrap();
-            prop_assert_eq!(planned_total, best_total, "分配的份数不是最多的");
-            prop_assert_eq!(planned_cost, best_cost, "新增的副本不是最少的");
+            let best = best.unwrap();
+            prop_assert_eq!(planned.0, best.0, "分配的份数不是最多的");
+            prop_assert_eq!(planned.1, best.1, "按计数键算的份数不是最多的");
+            prop_assert_eq!(planned.2, best.2, "避开已有别的副本的组的份数不是最多的");
+            prop_assert_eq!(planned.3, best.3, "新增的副本不是最少的");
 
-            // 与顺序无关：把要求反过来，份数和费用不变。
-            let mut reversed = reqs.clone();
-            reversed.reverse();
-            let q = plan(&Policy::new(reversed.clone()), &locs, &existing_vec);
-            let mut assignment2 = vec![None; locs.len()];
-            for (ri, ids) in q.assigned.iter().enumerate() {
-                for id in ids {
-                    assignment2[locs.iter().position(|l| l.id == *id).unwrap()] = Some(ri);
-                }
-            }
-            let (t2, c2) = evaluate(&reversed, &locs, &existing, &assignment2).unwrap();
-            prop_assert_eq!((t2, c2), (planned_total, planned_cost));
+            // 与顺序无关：把要求反过来，各项指标不变。
+            let mut reversed = policy.clone();
+            reversed.expected_placement.reverse();
+            let q = plan_beside(&reversed, &locs, &existing_vec, &covered);
+            let assignment2 = assignment_of(&q, &locs).map_err(TestCaseError::fail)?;
+            let again = evaluate(&reversed, &locs, &existing, &covered, &assignment2).unwrap();
+            prop_assert_eq!(again, planned);
             prop_assert_eq!(p.satisfied(), q.satisfied());
+
+            // 稳定：把规划出的副本都建好之后再规划（调和器不带 `covered`），一份也不动。
+            // 写入时避开写缓存所在的组，不会让调和器之后搬动副本。
+            let placed: Vec<LocationId> = p.assigned.iter().flatten().copied().collect();
+            let settled = plan(&policy, &locs, &placed);
+            prop_assert!(settled.add.is_empty(), "建好之后又要新增 {:?}", settled.add);
+            prop_assert!(settled.surplus.is_empty(), "建好之后又多出 {:?}", settled.surplus);
         }
     }
 }

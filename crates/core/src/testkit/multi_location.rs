@@ -487,6 +487,42 @@ fn spread_requirement_puts_replicas_on_different_disks() {
 }
 
 #[test]
+fn replicas_land_on_different_disks_when_min_copies_counts_by_disk() {
+    let disks_of = |m: &Multi| -> Vec<BTreeSet<usize>> {
+        m.replicas()
+            .values()
+            .map(|locs| locs.iter().map(|l| (l.0[0] as usize - 1) / 2).collect())
+            .collect()
+    };
+    // 0、1 号在 a 盘，2、3 号在 b 盘。两份、按存储位置计：落在名次最前的两个上，都在 a 盘。
+    let m = Multi::new(4, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    assert_eq!(disks_of(&m), vec![BTreeSet::from([0])]);
+
+    // 保底 2 份、按盘计：调和把一份挪到 b 盘，建好之后才移除 a 盘上多出的那份。
+    let mut by_disk = copies_min(2, 2);
+    by_disk.min_copies = MinCopies::of(2).counted_by("disk");
+    m.set_policy(by_disk);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.unsatisfied), (1, 1, 0));
+    assert_eq!(disks_of(&m), vec![BTreeSet::from([0, 1])]);
+    // 再调和一次什么都不做：规划稳定。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed), (0, 0));
+
+    // 新写入直接落在两块盘上，回报时已经是两份。
+    m.layer.write_at(id, 6, b"ghijkl").unwrap();
+    m.layer.flush(id).unwrap();
+    assert_eq!(disks_of(&m), vec![BTreeSet::from([0, 1]); 2]);
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
+}
+
+#[test]
 fn an_unsatisfiable_policy_is_reported_not_hidden() {
     let m = Multi::new(1, copies(2));
     let id = m.layer.create().unwrap();
