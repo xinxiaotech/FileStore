@@ -59,6 +59,7 @@ const stories: Story[] = [
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
+  { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="2023" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
   { id: 'fd-small', group: '文件详情页', title: '小文件', desc: '左边基本信息，右边存储结构。1 个 tile；点格子看 slice，点 slice 看 object。', el: <FileDetailStory blob={photoBlobs['IMG_2041.CR3']} /> },
   { id: 'fd-pano', group: '文件详情页', title: '待整理，且一部分 object 在离线的盘上', desc: '第 2 个 tile 同时是“待整理”和“部分可读”：格子右上角橙色，填充一半蓝一半红；slice 里红色的条是副本都离线的。', el: <FileDetailStory blob={photoBlobs['全景.jpg']} firstTile={1} /> },

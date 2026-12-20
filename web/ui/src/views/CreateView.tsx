@@ -30,7 +30,7 @@ export function CreateView({ form, onForm, onCreate }: { form: CreateForm; onFor
                 value={form.tileSize}
                 onChange={set('tileSize')}
                 options={[{ value: '64 MiB', label: '64 MiB（默认）' }, { value: '16 MiB', label: '16 MiB' }, { value: '256 MiB', label: '256 MiB' }]}
-                hint={<span style={{ color: 'var(--bad)' }}>创建后不能再改。不确定就用默认值。</span>}
+                hint={<><b>创建后不能再改。</b>不确定就用默认值。</>}
               />
               <div><button type="button" className="btn primary" onClick={onCreate}>创建</button></div>
             </div>
