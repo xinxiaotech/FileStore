@@ -29,8 +29,8 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         let setup = filestore_web::serve_setup(
             &listen,
             path.display().to_string(),
-            Arc::new(move |tile, custom| {
-                let target = match custom {
+            Arc::new(move |req: filestore_web::CreateRequest| {
+                let target = match req.path {
                     Some(p) => {
                         let p = PathBuf::from(p);
                         if !p.is_absolute() {
@@ -40,7 +40,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
                     }
                     None => default.clone(),
                 };
-                create_fs(&target, tile, None)?;
+                create_fs(&target, req.tile_size, req.owner, req.name.as_deref())?;
                 *result.lock().unwrap() = target;
                 let _ = created.send(Msg::Created);
                 Ok(())

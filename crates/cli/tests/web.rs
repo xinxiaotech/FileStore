@@ -456,8 +456,29 @@ fn serve_without_a_filesystem_offers_creating_one() {
     );
     assert_eq!(http(&addr, "POST", &target, &[X], b"").0, 500);
     assert_eq!(std::fs::read(&existing).unwrap(), b"x");
+    // 所有者要是数字。
     assert_eq!(
-        http(&addr, "POST", "/api/setup/create?tile_size=4096", &[X], b"").0,
+        http(
+            &addr,
+            "POST",
+            "/api/setup/create?tile_size=4096&owner=someone",
+            &[X],
+            b""
+        )
+        .0,
+        400
+    );
+    assert!(!db.exists());
+    // 带上名称（“家庭库”）和所有者创建。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/setup/create?tile_size=4096&name=%E5%AE%B6%E5%BA%AD%E5%BA%93&owner=1234:5678",
+            &[X],
+            b""
+        )
+        .0,
         200
     );
     // 换成正常服务后 needed 变成 false，其他接口可用。
@@ -476,7 +497,17 @@ fn serve_without_a_filesystem_offers_creating_one() {
         }
     }
     assert!(ready, "创建之后服务没有换成正常模式");
-    assert_eq!(http(&addr, "GET", "/api/status", &[], b"").0, 200);
+    let (c, st) = http(&addr, "GET", "/api/status", &[], b"");
+    assert_eq!(c, 200);
+    let st = String::from_utf8(st).unwrap();
+    // 名称、所有者、创建时间都记下了。
+    assert!(
+        st.contains("\"name\":\"家庭库\"")
+            && st.contains("\"owner_uid\":1234")
+            && st.contains("\"owner_gid\":5678")
+            && !st.contains("\"created_at\":null"),
+        "{st}"
+    );
     assert!(db.exists());
 }
 

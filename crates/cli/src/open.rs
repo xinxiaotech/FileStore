@@ -13,10 +13,12 @@ use filestore_core::policy_store::StoredPolicy;
 use filestore_core::storage::builtin_drivers;
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
+/// `name` 是文件系统名称，只用来显示，可以不起。
 pub(crate) fn create_fs(
     db: &std::path::Path,
     tile_size: u64,
     owner: Option<(u32, u32)>,
+    name: Option<&str>,
 ) -> Result<(), Failure> {
     if db.exists() {
         return Err(format!("{} 已经存在", db.display()));
@@ -26,6 +28,11 @@ pub(crate) fn create_fs(
     }
     let meta = Meta::open(db).map_err(|e| e.to_string())?;
     meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
+    meta.init_created_at(SystemClock.now().0)
+        .map_err(|e| e.to_string())?;
+    if let Some(name) = name {
+        meta.set_fs_name(name).map_err(|e| e.to_string())?;
+    }
     let file = std::fs::metadata(db).map_err(|e| e.to_string())?;
     let owner_override = owner;
     #[cfg(unix)]
