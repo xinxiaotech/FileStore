@@ -77,7 +77,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               <span className="muted">上面按副本计。</span>
               {c.lostObjects > 0 && <Note kind="bad"><b>{c.lostObjects} 个 object 丢失</b>：没有任何一份好副本，也没有接入不上的副本，数据已无法找回，只能从备份恢复。先检查元数据库是否完好，再下结论。</Note>}
               {c.repairable > 0 && <Note kind="info">{c.repairable} 份损坏或丢失的副本可以修复（它们的 object 另有一份好副本）：移除坏副本的记录、文件交给待删除，再由调和器补回。</Note>}
-              {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
+              {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本接入不上（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
                 <button type="button" className="btn" onClick={() => onMaintain('check-repair')}>检查并修复</button>

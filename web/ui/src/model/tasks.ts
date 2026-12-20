@@ -32,7 +32,8 @@ export interface CheckResult {
   at: number | null
   /** 损坏或丢失的副本里，这个 object 另有一份好副本、因而可以修复的。 */
   repairable: number
-  unreachableLocation: string | null
+  /** 接入不上的副本所在的存储位置（离线或暂时读不出来）。 */
+  unreachableLocations: string[]
 }
 
 export type BoostLevel = 'none' | 'delay' | 'memory'
