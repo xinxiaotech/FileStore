@@ -168,12 +168,6 @@ export function PolicyView(p: PolicyViewProps) {
         {d && (
           <Card
             title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
-            right={
-              <>
-                <button type="button" className="btn small" onClick={p.onCancel}>取消</button>
-                <button type="button" className="btn small primary" disabled={p.draftNotes?.some((x) => x.kind === 'bad')} onClick={p.onSave}>保存</button>
-              </>
-            }
           >
             <div className="stack">
               {!fs && <Field label="文件标签" mono value={d.condition} onChange={(v) => set('condition', v)} hint="写成 键=值；写多个用逗号隔开，文件的标签全部符合才命中。" />}
@@ -187,6 +181,15 @@ export function PolicyView(p: PolicyViewProps) {
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
                   <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
                 </PartSwitch>
+                <PartSwitch offText={offText} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
+                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到这里没有副本的数据时，在后台建一份缓存副本。" />
+                  {d.readCache && (
+                    <>
+                      <Picked of={find(d.readCache)} />
+                      <Field label="读缓存有效期" value={d.readTtl} onChange={(v) => set('readTtl', v)} hint="从最后一次读取起算：读到读缓存这里的副本时续期，写缓存写下的也算。" />
+                    </>
+                  )}
+                </PartSwitch>
                 <PartSwitch offText={offText} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
                   <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
@@ -197,15 +200,6 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                <PartSwitch offText={offText} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
-                  <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到这里没有副本的数据时，在后台建一份缓存副本。" />
-                  {d.readCache && (
-                    <>
-                      <Picked of={find(d.readCache)} />
-                      <Field label="读缓存有效期" value={d.readTtl} onChange={(v) => set('readTtl', v)} hint="从最后一次读取起算：读到读缓存这里的副本时续期，写缓存写下的也算。" />
-                    </>
-                  )}
-                </PartSwitch>
                 <PartSwitch offText={offText} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
                   <Field label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
                   <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
@@ -213,6 +207,11 @@ export function PolicyView(p: PolicyViewProps) {
                 </PartSwitch>
               </div>
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
+              <div className="row">
+                <span style={{ flex: 1 }} />
+                <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+                <button type="button" className="btn primary" disabled={p.draftNotes?.some((x) => x.kind === 'bad')} onClick={p.onSave}>保存</button>
+              </div>
             </div>
           </Card>
         )}
