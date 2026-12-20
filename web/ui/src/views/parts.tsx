@@ -307,6 +307,23 @@ export function Select(p: { label: string; value: string; options: { value: stri
   )
 }
 
+/** 页面或卡片的数据还在路上。 */
+export function Loading({ what }: { what: string }) {
+  return <div className="card loading muted" role="status">{`正在读取${what}…`}</div>
+}
+
+/** 读数据失败：说明读的是什么、服务端给的原因，可以重试。 */
+export function LoadFailed({ what, error, onRetry }: { what: string; error: string; onRetry: () => void }) {
+  return (
+    <div className="card" role="alert">
+      <Note kind="bad">
+        <b>{`读取${what}失败：`}</b>{error}
+        <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={onRetry}>重试</button></div>
+      </Note>
+    </div>
+  )
+}
+
 export function Stat({ label, value, chip }: { label: ReactNode; value: ReactNode; chip?: ReactNode }) {
   return (
     <section className="card stat">

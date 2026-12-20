@@ -1,4 +1,6 @@
 import type { ReactNode } from 'react'
+import { dateTime } from '../format'
+import type { Connection, Notice } from '../model/fileOps'
 import type { DaemonInfo, FilesystemInfo, NavItem, PageId } from '../model/shell'
 
 const ICON: Record<PageId, string> = {
@@ -18,11 +20,18 @@ export interface AppShellProps {
   active: PageId
   daemon: DaemonInfo
   onNavigate: (id: PageId) => void
+  /** 和常驻进程的连接；没给就当连着。 */
+  connection?: Connection
+  onReconnect?: () => void
+  /** 操作结果（成功的几秒后由调用方移走，失败的等用户关掉）。 */
+  notices?: Notice[]
+  onDismiss?: (id: string) => void
   children: ReactNode
 }
 
 /** 页面外框：左侧导航加文件系统信息和常驻进程状态，右侧是页面内容。 */
 export function AppShell(p: AppShellProps) {
+  const lost = p.connection?.state === 'lost' ? p.connection : null
   return (
     <div className="fs shell">
       <aside className="side">
@@ -55,14 +64,41 @@ export function AppShell(p: AppShellProps) {
           ))}
         </nav>
         <div className="daemon">
-          <div className="daemon-title"><i aria-hidden="true" />常驻进程运行中</div>
+          <div className={'daemon-title' + (lost ? ' lost' : '')}><i aria-hidden="true" />{lost ? '连不上常驻进程' : '常驻进程运行中'}</div>
           <div>主机 {p.daemon.host}</div>
           <div>网页 {p.daemon.web}</div>
           <div>{p.daemon.webdav ? `WebDAV 已开启 ${p.daemon.webdav}` : 'WebDAV 未开启'}</div>
           <div>挂载 {p.daemon.mountCount} 个</div>
         </div>
       </aside>
-      <main className="content">{p.children}</main>
+      <main className="content">
+        {(lost || (p.notices && p.notices.length > 0)) && (
+          <div className="shell-notices" role="status">
+            {lost && (
+              <div className="note bad">
+                <i aria-hidden="true" />
+                <div>
+                  <b>{`连不上 ${p.daemon.host} 上的常驻进程。`}</b>
+                  {`它可能已经停止，或者网络断了。页面上显示的是 ${dateTime(lost.lastOk)} 的数据，现在做的操作会失败。`}
+                  <div className="row" style={{ marginTop: 8 }}>
+                    {lost.retrying ? <span className="muted">正在重新连接…</span> : <button type="button" className="btn small" onClick={p.onReconnect}>重新连接</button>}
+                  </div>
+                </div>
+              </div>
+            )}
+            {p.notices?.map((n) => (
+              <div className={`note ${n.kind === 'ok' ? 'info' : 'bad'}`} key={n.id}>
+                <i aria-hidden="true" />
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap', width: '100%' }}>
+                  <span>{n.text}</span>
+                  <button type="button" className="btn small" aria-label={`关闭：${n.text}`} onClick={() => p.onDismiss?.(n.id)}>关闭</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {p.children}
+      </main>
     </div>
   )
 }
