@@ -84,7 +84,7 @@
 .fs .field > span { display: block; margin-bottom: 6px; font-weight: 500; }
 .fs .field input { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }
 .fs .check { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; min-height: 28px; }
-.fs .check input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
+.fs .check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
 .fs .count-field > label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 500; white-space: nowrap; }
 .fs .count { display: inline-flex; min-height: 44px; border: 1px solid #bdbeb6; border-radius: 8px; background: #fff; overflow: hidden; font-size: 13px; }
 .fs .count:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -134,7 +134,7 @@
 .fs .field select { width: 100%; min-height: 44px; padding: 0 10px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }
 .fs .field input.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .fs .radio { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; min-height: 44px; }
-.fs .radio input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
+.fs .radio input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
 .fs .radio b { font-weight: 600; }
 .fs .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .fs .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
