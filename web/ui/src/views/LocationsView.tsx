@@ -93,7 +93,7 @@ export function LocationsView(p: LocationsViewProps) {
               </table>
             </div>
           </Card>
-          {selected && <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} />}
+          {selected ? <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>

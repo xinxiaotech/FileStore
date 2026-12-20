@@ -1,6 +1,191 @@
-import { Loading } from '../views/parts'
+import { useState } from 'react'
+import { errorText } from '../api'
+import { getApiLocations, getUsage, removeLocation, renameLocation, setDesired, setLocationTags, tagsProblem, type ApiLocation } from '../api/locations'
+import { takeIntent, useApp } from '../app'
+import { AddLocationFlow } from '../components/AddLocationFlow'
+import { notImplemented } from '../components/notImplemented'
+import { Overlay } from '../components/Overlay'
+import { useLoad } from '../hooks'
+import type { LocationAction, LocationInfo } from '../model/location'
+import type { Tag } from '../model/tag'
+import { navigate } from '../route'
+import { DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { LocationsView } from '../views/LocationsView'
 
-/** 占位，等接线。 */
-export function LocationsPage(_p: { selectedId?: string }) {
-  return <div className="fs"><Loading what="页面" /></div>
+/** 要先确认的操作：对话框开着的时候每隔两秒重读这个存储位置上还有多少东西。 */
+type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
+/** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
+type EditKind = 'rename' | 'edit-tags'
+
+type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
+
+/**
+ * 下线、排空、移除、强制移除前的确认。后端给不出涉及哪些文件、会搬到哪里，对话框在那些地方标“未实现”；
+ * 给得出的（副本数、唯一副本的字节数、等待回收的文件数）用刚读到的。
+ */
+function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
+  const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data
+  const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes } : l
+  switch (kind) {
+    case 'take-offline':
+      return <TakeOfflineDialog l={now} onCancel={onCancel} onConfirm={onConfirm} />
+    case 'drain':
+      return <DrainDialog l={now} problem={null} onCancel={onCancel} onConfirm={onConfirm} />
+    case 'remove':
+      return <RemoveDialog l={now} pendingDeleteCount={usage?.pendingDeleteCount} onCancel={onCancel} onConfirm={onConfirm} />
+    case 'force-remove':
+      return <ForceRemoveDialog l={now} onCancel={onCancel} onConfirm={onConfirm} />
+  }
+}
+
+/** 存储位置页：列表和选中那个的详情，各个操作接到接口上；后端还没有的操作弹“未实现”的说明。 */
+export function LocationsPage({ selectedId }: { selectedId?: string }) {
+  const { locations, now, notify, reload } = useApp()
+  // 从别的页面点“添加存储位置”过来的：一进来就打开添加。
+  const [open, setOpen] = useState<Open | null>(() => (takeIntent('add-location') ? { kind: 'add' } : null))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+
+  const show = (o: Open | null) => {
+    setBusy(false)
+    setError(undefined)
+    setOpen(o)
+  }
+
+  /** 做一件不用再填东西的事，在页面顶部报告结果。 */
+  const run = async (what: string, fn: () => Promise<unknown>, done: string) => {
+    try {
+      await fn()
+      notify('ok', done)
+    } catch (e) {
+      notify('bad', `${what}没有成功：${errorText(e)}`)
+    } finally {
+      reload()
+    }
+  }
+
+  const remove = async (l: LocationInfo, force: boolean) => {
+    try {
+      const { lost } = await removeLocation(l.name, force)
+      if (lost > 0) notify('bad', `已强制移除“${l.name}”：有 ${lost.toLocaleString()} 个 object 只在它上面有副本，这些数据在 FileStore 里从此读不到。存储位置里的文件没有删除。`)
+      else notify('ok', `已${force ? '强制' : ''}移除“${l.name}”${force ? '，没有数据因此读不到' : ''}。存储位置里的文件没有删除。`)
+      if (selectedId === l.id) navigate('locations')
+    } catch (e) {
+      notify('bad', `移除“${l.name}”没有成功：${errorText(e)}`)
+    } finally {
+      reload()
+    }
+  }
+
+  /** 意外离线的存储位置：后端没有“上线”，按它现在实际会怎样恢复来说明。 */
+  const explainOnline = async (l: LocationInfo) => {
+    const raw: ApiLocation | undefined = await getApiLocations().then((ls) => ls.find((x) => x.id === l.id), () => undefined)
+    const feature = `让意外离线的“${l.name}”上线`
+    if (raw && !raw.attached) {
+      notImplemented(feature, {
+        reason: '后端还没有“上线”这个操作。常驻进程启动时没能接入它（原因在详情的“最近错误”里），运行中不会再尝试接入。',
+        alternative: '把盘接回并挂载好，然后重启常驻进程；启动时会重新接入并核对身份标记。',
+      })
+    } else {
+      notImplemented(feature, {
+        reason: '后端还没有“上线”这个操作。现在的做法和页面上说的不一样：常驻进程每隔几秒探测一次，访问得到了就自己恢复在线，不用点“上线”。',
+        alternative: '把盘接回并挂载好，等几秒钟。',
+      })
+    }
+  }
+
+  const confirmed = (kind: ConfirmKind, l: LocationInfo) => {
+    show(null)
+    switch (kind) {
+      case 'take-offline':
+        return void run(`下线“${l.name}”`, () => setDesired(l.name, 'offline'), `“${l.name}”已下线：系统不再读写它，记录和数据都保留，随时可以上线。常驻进程还开着它目录里的锁文件（下线后释放它还没有实现），要在操作系统里卸载这块盘，得先停止常驻进程。`)
+      case 'drain':
+        return void run(`排空“${l.name}”`, () => setDesired(l.name, 'drained'), `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。`)
+      case 'remove':
+        return void remove(l, false)
+      case 'force-remove':
+        return void remove(l, true)
+    }
+  }
+
+  const onAction = (a: LocationAction, l: LocationInfo) => {
+    switch (a) {
+      case 'read-only':
+        return void run(`把“${l.name}”设为只读`, () => setDesired(l.name, 'read-only'), `“${l.name}”已设为只读：不再放入新数据，已有数据照常可读。`)
+      case 'read-write':
+        return void run(`恢复“${l.name}”读写`, () => setDesired(l.name, 'enabled'), `“${l.name}”已恢复读写。`)
+      case 'cancel-drain':
+        return void run(`取消排空“${l.name}”`, () => setDesired(l.name, 'enabled'), `已取消排空“${l.name}”，它恢复启用；已经搬走的数据不会搬回。`)
+      case 'online':
+        // 用户自己下线的：把期望状态改回启用。意外离线的：后端没有对应的操作。
+        if (l.desired === 'offline') return void run(`上线“${l.name}”`, () => setDesired(l.name, 'enabled'), `“${l.name}”已上线，恢复启用。`)
+        return void explainOnline(l)
+      case 'take-offline':
+      case 'drain':
+      case 'remove':
+      case 'force-remove':
+      case 'rename':
+      case 'edit-tags':
+        return show({ kind: a, id: l.id })
+      case 'enable':
+        return notImplemented(`启用“${l.name}”`, { reason: '后端还没有“待启用”这个期望状态和启用前的预览；存储位置添加后就是启用的。' })
+      case 'resolve':
+        return notImplemented(`处理“${l.name}”`, { reason: '驱动还不能声明自己的处理办法（例如网盘重新登录），后端也还不会报告“需要处理”这个观察状态。' })
+      case 'set-reserve':
+        return notImplemented('设置保留空间', { reason: '保留空间还没有实现：现在只有可用空间为 0 时才不往一个存储位置放新数据。' })
+    }
+  }
+
+  /** 保存要填东西的对话框：成功就关掉并报告，失败留在对话框里。 */
+  const save = async (fn: () => Promise<unknown>, done: string) => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await fn()
+      notify('ok', done)
+      show(null)
+    } catch (e) {
+      setBusy(false)
+      setError(errorText(e))
+    } finally {
+      reload()
+    }
+  }
+
+  const rename = (l: LocationInfo, name: string) => {
+    if (locations.some((x) => x.id !== l.id && x.name === name)) return setError(`已有名为“${name}”的存储位置，换一个名字。`)
+    void save(() => renameLocation(l.name, name), `“${l.name}”已改名为“${name}”。`)
+  }
+
+  const saveTags = (l: LocationInfo, tags: Tag[]) => {
+    const problem = tagsProblem(tags)
+    if (problem) return setError(problem)
+    void save(() => setLocationTags(l.name, tags), `“${l.name}”的标签已更新。`)
+  }
+
+  const close = () => show(null)
+  // 对话框开着的时候，它说的那个存储位置被移除了（例如在别的窗口里）：对话框跟着消失。
+  const target = open && open.kind !== 'add' ? locations.find((l) => l.id === open.id) : undefined
+
+  const dialogFor = (kind: ConfirmKind | EditKind, l: LocationInfo) => {
+    if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
+    if (kind === 'edit-tags') return <EditLocationTagsDialog l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
+    return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={() => confirmed(kind, l)} />
+  }
+
+  return (
+    <>
+      <LocationsView
+        locations={locations}
+        selectedId={selectedId}
+        now={now}
+        onSelect={(id) => navigate('locations', [id])}
+        onAction={onAction}
+        onAdd={() => show({ kind: 'add' })}
+        onOpenRequirement={() => navigate('policy')}
+      />
+      {open?.kind === 'add' && <AddLocationFlow onAdded={(id) => id && navigate('locations', [id])} onClose={close} />}
+      {open && open.kind !== 'add' && target && <Overlay onClose={close}>{dialogFor(open.kind, target)}</Overlay>}
+    </>
+  )
 }

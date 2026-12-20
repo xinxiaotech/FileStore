@@ -16,6 +16,7 @@ import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadConflictDialog } from '../views/FileDialogs'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
+import { ServerDirDialog } from '../views/ServerDirDialog'
 import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
 import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
 import { detailOk } from '../fixtures/files'
@@ -107,12 +108,15 @@ const stories: Story[] = [
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   { id: 'dlg-add', group: '存储位置 · 对话框', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} initialDir="/mnt/new-disk" systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
+  { id: 'dlg-pick-dir', group: '存储位置 · 对话框', title: '添加存储位置：选目录', desc: '点“浏览…”后由服务端列出运行服务的那台机器上的目录：点目录名进入，选的是当前所在的目录；可以顺手新建一个。', bare: true, el: <ServerDirDialog title="选择存储位置的目录" host="nas" path="/mnt" dirs={['new-disk', 'seagate4t', 'wd8t']} canUp onUp={noop} onOpen={noop} onHome={noop} onMkdir={noop} onChoose={noop} onCancel={noop} /> },
+  { id: 'dlg-pick-dir-failed', group: '存储位置 · 对话框', title: '添加存储位置：目录列不出来', desc: '写明服务端给的原因，可以回到默认目录；也可以取消后自己填路径。', bare: true, el: <ServerDirDialog title="选择存储位置的目录" host="nas" path="/mnt/new-disk" error="/mnt/new-disk：权限不够" canUp={false} onUp={noop} onOpen={noop} onHome={noop} onMkdir={noop} onChoose={noop} onCancel={noop} /> },
   { id: 'dlg-add-tags', group: '存储位置 · 对话框', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags={[]} onCancel={noop} onBack={noop} onNext={noop} /> },
   {
     id: 'dlg-enable', group: '存储位置 · 对话框', title: '启用前预览', desc: '', bare: true,
     el: <EnablePreviewDialog l={fresh} rows={[{ ref: { requirement: '保留', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 2_950, bytes: 20.2 * GiB }, { ref: { requirement: '异地', clause: { n: 2, selector: 'media=hdd', spreadBy: 'disk' } }, objectCount: 175, bytes: 1.2 * GiB }]} sources="外置盘 Seagate-4T、旧盘 sdb1" estimate="约 9 分钟" onCancel={noop} onConfirm={noop} />,
   },
   { id: 'dlg-rename', group: '存储位置 · 对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-rename-failed', group: '存储位置 · 对话框', title: '存储位置改名：没有成功', desc: '保存失败时对话框不关，原因写在里面，填的东西还在；添加存储位置和编辑标签也一样。', bare: true, el: <RenameLocationDialog l={wd8t} error={`已有名为“${seagate.name}”的存储位置，换一个名字。`} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-edit-tags', group: '存储位置 · 对话框', title: '编辑存储位置标签', desc: '逐行写键和值。改动会让匹配变化时，列出变化的条目和要搬的数据，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} plan={{ objectCount: 3102, bytes: 94 * GiB, moves: ['外置盘 WD-8T → 外置盘 Seagate-4T'] }} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-reserve', group: '存储位置 · 对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} global={{ size: { value: 20, unit: 'GiB' }, percent: null }} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-action', group: '存储位置 · 对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
@@ -121,7 +125,9 @@ const stories: Story[] = [
   { id: 'dlg-offline-safe', group: '存储位置 · 对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线，或启用一块新的机械硬盘后就能继续。" onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '存储位置 · 对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force', group: '存储位置 · 对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有唯一副本）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：持久副本变少时单独提醒，有一份在离线的盘上所以暂时不回收。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
