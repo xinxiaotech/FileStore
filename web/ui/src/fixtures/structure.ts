@@ -1,6 +1,6 @@
-import type { FileDetail, FileEntry } from '../model/files'
+import type { FileEntry, Health } from '../model/files'
 import { visibleSegments, type BlobStructure, type ObjectInfo, type SliceInfo, type TileDetail, type TileInfo } from '../model/structure'
-import { detailOk } from './files'
+import { detailOk, type FullDetail } from './files'
 import { NOW } from './locations'
 
 const KiB = 1024
@@ -129,7 +129,7 @@ const T = Date.UTC(2024, 9, 3)
 function make(name: string, path: string, size: number, cond: Spec['cond']): BlobFixture {
   const b = structureOf({ id: `blob-${name}`, size, cond })
   const { minHave, minOnline, downCount } = b.stats
-  const detail: FileDetail = {
+  const detail: FullDetail = {
     ...detailOk,
     name,
     path,
@@ -158,11 +158,11 @@ function make(name: string, path: string, size: number, cond: Spec['cond']): Blo
       { location: WD, role: 'persistent', status: 'offline', note: '持久 · 离线 3 天' },
     ],
   }
-  const health: FileEntry['health'] = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2, unavailable: minHave - minOnline }
+  const health: Health = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2, unavailable: minHave - minOnline }
   return { detail, tile: b.tile, health }
 }
 
-export interface BlobFixture { detail: FileDetail; tile: (i: number) => TileDetail; health: FileEntry['health'] }
+export interface BlobFixture { detail: FullDetail; tile: (i: number) => TileDetail; health: Health }
 
 /** 28 MiB：一个 tile，slice 是按 object 上限切开的几段。 */
 const small = make('IMG_2044.CR3', '/照片/2024/IMG_2044.CR3', 28.1 * MiB, () => ({}))

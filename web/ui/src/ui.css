@@ -168,7 +168,7 @@
 .fs .big { font-size: 22px; font-weight: 700; }
 .fs .num { text-align: right; }
 .fs tr.dim { opacity: .62; }
-.fs .crumbs { display: flex; gap: 6px; align-items: center; font-size: 14px; flex-wrap: wrap; }
+.fs .crumbs { display: flex; gap: 6px; align-items: center; font-size: 14px; flex-wrap: wrap; overflow-wrap: anywhere; } /* 很长的目录名在窄屏上折行，不撑出横向滚动 */
 .fs .crumbs a { color: var(--accent); }
 .fs .search { min-height: 44px; width: 220px; padding: 0 12px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; }
 .fs .files { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin-top: 14px; }
@@ -192,6 +192,7 @@
 
 /* 提示条左侧的形状标记：和状态标签同一套，不只靠颜色区分 */
 .fs .note > i { flex: none; display: block; margin-top: 6px; background: currentColor; }
+.fs .note > div { min-width: 0; overflow-wrap: break-word; } /* 说明里很长的路径或报错在窄屏上折行，不撑出横向滚动 */
 .fs .note.warn > i { width: 9px; height: 8px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 .fs .note.bad > i { width: 8px; height: 8px; transform: rotate(45deg); }
 .fs .note.info > i { width: 8px; height: 8px; border-radius: 50%; background: none; border: 2px solid currentColor; }

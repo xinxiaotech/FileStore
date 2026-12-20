@@ -28,11 +28,13 @@ export interface UploadConflict {
 export interface DeleteTarget {
   path: string
   kind: 'file' | 'dir'
-  /** 文件的大小，或目录里所有文件加起来的大小。 */
-  bytes: number
-  /** 目录里的文件数、子目录数（含各层）；文件为 0。 */
-  fileCount: number
-  dirCount: number
+  /** 目录是不是空的（只看它的下一层就知道）；文件不用给。 */
+  empty?: boolean
+  /** 文件的大小，或目录里所有文件加起来的大小。目录各层的统计后端还没有时不给。 */
+  bytes?: number
+  /** 目录里的文件数、子目录数（含各层）；文件为 0。目录各层的统计后端还没有时不给。 */
+  fileCount?: number
+  dirCount?: number
   /** 其中数据只在离线存储位置上的文件：记录马上删，数据等那个存储位置上线后才清理。 */
   offline?: { fileCount: number; location: string }
 }

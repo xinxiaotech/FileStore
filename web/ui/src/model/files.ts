@@ -18,7 +18,23 @@ export interface FileEntry {
   kind: 'dir' | 'file'
   size: number | null
   mtime: number
-  health: Health
+  /** 副本状况；后端还没有时不给。 */
+  health?: Health
+}
+
+/** 列表的筛选：按名字搜索、只看有问题的。 */
+export interface FileFilter {
+  query: string
+  problemsOnly: boolean
+}
+
+/** 副本状况算不算有问题：没达成、读不到、还没有持久副本，或者已达成但有几份暂不可用。 */
+export const isProblem = (h: Health) => h.state !== 'ok' || !!h.unavailable
+
+/** 按筛选留下列表项：名字里含搜索词（不分大小写）；只看有问题的时，还不知道副本状况的不算。 */
+export function filterEntries<T extends FileEntry>(entries: T[], f: FileFilter): T[] {
+  const q = f.query.trim().toLowerCase()
+  return entries.filter((e) => (!q || e.name.toLowerCase().includes(q)) && (!f.problemsOnly || (e.health != null && isProblem(e.health))))
 }
 
 export interface PlacementRow {
@@ -82,17 +98,21 @@ export interface FileDetail {
   name: string
   path: string
   size: number
-  placement: PlacementRow[]
+  /** 放置状态；后端还没有时不给。 */
+  placement?: PlacementRow[]
   /** 没有就不显示。 */
   minCopies?: MinCopiesRow
-  replicas: ReplicaRow[]
-  /** 文件标签。 */
-  labels: FileLabel[]
-  /** 策略五部分各自的生效值和来源。 */
-  policy: PolicySource[]
-  owner: string
+  /** 副本所在的存储位置；后端还没有时不给。 */
+  replicas?: ReplicaRow[]
+  /** 文件标签；后端还没有时不给。 */
+  labels?: FileLabel[]
+  /** 策略五部分各自的生效值和来源；后端还没有时不给。 */
+  policy?: PolicySource[]
+  /** 所有者的名字；后端还没有时不给。 */
+  owner?: string
+  /** 权限位，写成“0644”。 */
   mode: string
-  /** 存储结构（高级）：tile、slice、object。目录没有。 */
+  /** 存储结构（高级）：tile、slice、object；后端还没有时不给。 */
   structure?: BlobStructure
 }
 

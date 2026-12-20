@@ -1,0 +1,165 @@
+import { useCallback, useRef, useState, type ReactNode } from 'react'
+import { ApiError, errorText } from '../api'
+import { download, listDir, mkdir, pathOf, remove, rename, type DirEntry } from '../api/files'
+import { useApp } from '../app'
+import { Overlay } from '../components/Overlay'
+import { notImplemented } from '../components/notImplemented'
+import type { DeleteTarget, DownloadProblem, MovePicker } from '../model/fileOps'
+import { navigate } from '../route'
+import { DeleteDialog, DownloadFailedDialog, MkdirDialog, MoveDialog, RenameDialog } from '../views/FileDialogs'
+
+/** 对一个文件或目录能做的事，和视图的 onAction 一致（上传由文件页自己管）。 */
+export type FileAction = 'download' | 'rename' | 'move' | 'labels' | 'rules' | 'delete' | 'mkdir'
+
+/** 做成了的改动，交给页面：列表页重读并调整选中，详情页换到新的地址。 */
+export type FileChange =
+  | { kind: 'mkdir'; name: string }
+  | { kind: 'rename'; name: string; to: string }
+  | { kind: 'move'; name: string; to: string[] }
+  | { kind: 'delete'; name: string }
+
+type Op =
+  | { kind: 'mkdir' }
+  | { kind: 'rename'; entry: DirEntry }
+  | { kind: 'move'; entry: DirEntry; picker: MovePicker; conflict: boolean }
+  | { kind: 'delete'; entry: DirEntry; target: DeleteTarget }
+  | { kind: 'download-failed'; problem: DownloadProblem }
+
+/**
+ * 文件页和文件详情页共用的操作：新建目录、改名、移动、删除、下载，以及它们的对话框。
+ * dir 是这些文件所在的目录，entries 是它里面的各项（查重名、作移动的起点用）。
+ */
+export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (c: FileChange) => void }): { act: (action: FileAction, name?: string) => void; dialogs: ReactNode } {
+  const { notify } = useApp()
+  const [op, setOp] = useState<Op>()
+  /** 一个请求还没回来时，不再发第二个（连点两下“删除”）。 */
+  const busy = useRef(false)
+  /** 目录选择器读到第几次了：晚到的旧结果不要盖掉新的。 */
+  const pickerTurn = useRef(0)
+  const close = useCallback(() => setOp(undefined), [])
+  const names = o.entries.map((e) => e.name)
+
+  /** 发一个写请求：成了就关对话框、报告、通知页面；不成就报告原因。onError 返回 true 表示它自己处理了。 */
+  const submit = (request: Promise<unknown>, done: string, failed: string, change: FileChange, onError?: (e: unknown) => boolean) => {
+    if (busy.current) return
+    busy.current = true
+    request
+      .then(
+        () => {
+          close()
+          notify('ok', done)
+          o.onChanged(change)
+        },
+        (e: unknown) => {
+          if (onError?.(e)) return
+          close()
+          notify('bad', `${failed}：${errorText(e)}`)
+        },
+      )
+      .finally(() => {
+        busy.current = false
+      })
+  }
+
+  const openPicker = (path: string[]) => {
+    const turn = ++pickerTurn.current
+    listDir(path).then(
+      (l) => {
+        if (turn !== pickerTurn.current) return
+        const picker = { path, dirs: l.entries.filter((e) => e.kind === 'dir').map((e) => e.name) }
+        setOp((cur) => (cur?.kind === 'move' ? { ...cur, picker, conflict: false } : cur))
+      },
+      (e: unknown) => notify('bad', `读取 ${pathOf(path)} 失败：${errorText(e)}`),
+    )
+  }
+
+  const act = (action: FileAction, name?: string) => {
+    if (action === 'mkdir') return setOp({ kind: 'mkdir' })
+    if (action === 'labels') return notImplemented('编辑文件标签', { reason: '文件标签和按标签决定放置策略还没有实现。', alternative: '放置策略现在对所有文件相同，用命令行 filestore fs policy 查看和修改。' })
+    if (action === 'rules') return notImplemented('新文件规则', { reason: '按目录给新文件自动加标签的规则还没有实现。' })
+    const entry = o.entries.find((e) => e.name === name)
+    if (!entry) return
+    const path = [...o.dir, entry.name]
+    if (action === 'rename') return setOp({ kind: 'rename', entry })
+    if (action === 'move') {
+      pickerTurn.current++
+      return setOp({ kind: 'move', entry, conflict: false, picker: { path: o.dir, dirs: o.entries.filter((e) => e.kind === 'dir').map((e) => e.name) } })
+    }
+    if (action === 'download') {
+      return download(path, (reason) => setOp({ kind: 'download-failed', problem: { name: entry.name, reason, locations: [] } }))
+    }
+    if (entry.kind === 'file') {
+      return setOp({ kind: 'delete', entry, target: { path: pathOf(path), kind: 'file', bytes: entry.size ?? 0, fileCount: 0, dirCount: 0 } })
+    }
+    // 目录：先看一眼里面有没有东西。各层的文件数和总大小接口还没有，非空时不给。
+    listDir(path).then(
+      (l) => {
+        const empty = l.entries.length === 0
+        setOp({ kind: 'delete', entry, target: { path: pathOf(path), kind: 'dir', empty, ...(empty ? { bytes: 0, fileCount: 0, dirCount: 0 } : {}) } })
+      },
+      (e: unknown) => notify('bad', `读取 ${pathOf(path)} 失败：${errorText(e)}`),
+    )
+  }
+
+  let dialog: ReactNode = null
+  if (op?.kind === 'mkdir') {
+    dialog = (
+      <MkdirDialog
+        parent={pathOf(o.dir)}
+        siblings={names}
+        onCancel={close}
+        onCreate={(name) => submit(mkdir([...o.dir, name]), `已新建目录“${name}”。`, '新建目录失败', { kind: 'mkdir', name })}
+      />
+    )
+  } else if (op?.kind === 'rename') {
+    const from = op.entry.name
+    dialog = (
+      <RenameDialog
+        name={from}
+        kind={op.entry.kind}
+        siblings={names}
+        onCancel={close}
+        onSave={(to) => submit(rename([...o.dir, from], [...o.dir, to]), `已把“${from}”改名为“${to}”。`, '改名失败', { kind: 'rename', name: from, to })}
+      />
+    )
+  } else if (op?.kind === 'move') {
+    const name = op.entry.name
+    const to = op.picker.path
+    dialog = (
+      <MoveDialog
+        from={pathOf([...o.dir, name])}
+        kind={op.entry.kind}
+        picker={op.picker}
+        conflict={op.conflict}
+        onOpen={(d) => openPicker([...to, d])}
+        onUp={() => openPicker(to.slice(0, -1))}
+        onCancel={close}
+        onMove={() =>
+          submit(rename([...o.dir, name], [...to, name]), `已把“${name}”移到 ${pathOf(to)}。`, '移动失败', { kind: 'move', name, to }, (e) => {
+            // 目标目录里有同名的：留在对话框里说明，让用户换一个目录或先去改名。
+            if (!(e instanceof ApiError && e.status === 409)) return false
+            setOp((cur) => (cur?.kind === 'move' ? { ...cur, conflict: true } : cur))
+            return true
+          })
+        }
+      />
+    )
+  } else if (op?.kind === 'delete') {
+    const name = op.entry.name
+    const recursive = op.target.kind === 'dir' && !op.target.empty
+    dialog = <DeleteDialog t={op.target} onCancel={close} onConfirm={() => submit(remove([...o.dir, name], recursive), `已删除“${name}”。`, '删除失败', { kind: 'delete', name })} />
+  } else if (op?.kind === 'download-failed') {
+    dialog = (
+      <DownloadFailedDialog
+        x={op.problem}
+        onClose={close}
+        onGoLocations={() => {
+          close()
+          navigate('locations')
+        }}
+      />
+    )
+  }
+
+  return { act, dialogs: dialog && <Overlay onClose={close}>{dialog}</Overlay> }
+}

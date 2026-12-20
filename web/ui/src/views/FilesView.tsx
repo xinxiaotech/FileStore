@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { date, size } from '../format'
-import type { FileDetail, FileEntry, FileLabel, Health, OfflineNotice } from '../model/files'
-import { Card, Chip, Kv, Note, PageHead, TagChip, type Kind } from './parts'
+import type { FileDetail, FileEntry, FileFilter, FileLabel, Health, OfflineNotice } from '../model/files'
+import { Card, Chip, Kv, Note, PageHead, Pending, TagChip, type Kind } from './parts'
 
 function health(h: Health): { kind: Kind; text: string } {
   switch (h.state) {
@@ -37,9 +37,11 @@ export interface FilesViewProps {
   onEnter?: (name: string) => void
   onOpenDir: (pathIndex: number) => void
   onSelect: (name: string) => void
-  /** 列表的筛选：按名字搜索、只看有问题的。 */
-  filter: { query: string; problemsOnly: boolean }
-  onFilter: (f: { query: string; problemsOnly: boolean }) => void
+  /** 列表的筛选：按名字搜索、只看有问题的。entries 是筛选之后的。 */
+  filter: FileFilter
+  onFilter: (f: FileFilter) => void
+  /** 目录还没读到或读取失败时，代替列表显示的内容（读取中、读取失败）；路径和页头照常显示，可以走到别的目录。 */
+  placeholder?: ReactNode
   /** 上传队列（UploadPanel），放在页头下面；没有上传时不给。 */
   uploads?: ReactNode
   /** rules：打开目录的新文件规则。 */
@@ -48,6 +50,8 @@ export interface FilesViewProps {
 
 export function FilesView(p: FilesViewProps) {
   const selectedDir = p.entries.find((e) => e.name === p.selected && e.kind === 'dir')
+  // 后端还没有副本状况时，在表头标一次“未实现”，不在每一行里标。
+  const noHealth = p.entries.some((e) => !e.health)
   return (
     <div className="fs">
       <PageHead title="文件" lead="浏览、上传、下载和整理。离线存储位置上的数据会灰显，名字、大小和属性照常可看。">
@@ -73,22 +77,23 @@ export function FilesView(p: FilesViewProps) {
           <b>{p.offline.dir}</b> 里有 {p.offline.fileCount} 个文件的数据只在离线的 <b>{p.offline.location}</b> 上。接回并“上线”后即可读取；在此之前下载会失败并说明原因。
         </Note>
       )}
-      <div className="files">
+      {p.placeholder}
+      {!p.placeholder && <div className="files">
         <div className="list">
           <Card>
             <div className="table-wrap">
               <table>
-                <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>副本状态</th></tr></thead>
+                <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>副本状态{noHealth && <> <Pending state="未实现" /></>}</th></tr></thead>
                 <tbody>
                   {p.entries.length === 0 && (
-                    <tr><td colSpan={4} className="muted">这个目录是空的。点“上传”或把文件拖进来。</td></tr>
+                    <tr><td colSpan={4} className="muted">{p.filter.query.trim() || p.filter.problemsOnly ? '没有符合筛选条件的文件或目录。' : '这个目录是空的。点“上传”或把文件拖进来。'}</td></tr>
                   )}
                   {p.entries.map((e) => {
-                    const h = health(e.health)
+                    const h = e.health && health(e.health)
                     return (
                       <tr
                         key={e.name}
-                        className={'pick ' + (e.name === p.selected ? 'selected ' : '') + (e.health.state === 'unreadable' ? 'dim' : '')}
+                        className={'pick ' + (e.name === p.selected ? 'selected ' : '') + (e.health?.state === 'unreadable' ? 'dim' : '')}
                         onClick={() => p.onSelect(e.name)}
                         onDoubleClick={() => e.kind === 'dir' && p.onEnter?.(e.name)}
                       >
@@ -106,7 +111,7 @@ export function FilesView(p: FilesViewProps) {
                         </td>
                         <td className="muted">{e.size == null ? '—' : size(e.size)}</td>
                         <td className="muted" style={{ whiteSpace: 'nowrap' }}>{date(e.mtime)}</td>
-                        <td><Chip kind={h.kind}>{h.text}</Chip></td>
+                        <td>{h ? <Chip kind={h.kind}>{h.text}</Chip> : <span className="muted">—</span>}</td>
                       </tr>
                     )
                   })}
@@ -121,7 +126,7 @@ export function FilesView(p: FilesViewProps) {
               <div className="stack" style={{ gap: 14 }}>
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-all' }}>{selectedDir.name}</div>
-                  <span className="muted">目录 · {health(selectedDir.health).text}</span>
+                  <span className="muted">目录{selectedDir.health && ` · ${health(selectedDir.health).text}`}</span>
                 </div>
                 <div className="stack" style={{ gap: 8 }}>
                   <div className="row">
@@ -145,7 +150,7 @@ export function FilesView(p: FilesViewProps) {
             </Card>
           </aside>
         )}
-      </div>
+      </div>}
     </div>
   )
 }
@@ -168,9 +173,10 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
   return (
     <div>
       <div className="label">放置状态</div>
+      {!d.placement && <Pending state="未实现" />}
       {d.structure && d.structure.tiles.length > 1 && <div className="muted">文件分成多个 object 存放时，按最差的一个算。</div>}
       <div className="stack" style={{ gap: 0 }}>
-        {d.placement.map((r) => (
+        {d.placement?.map((r) => (
           <div key={r.requirement} style={{ padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
             <div>{r.requirement}</div>
             <div className="row" style={{ marginTop: 6, gap: 6 }}>
@@ -199,8 +205,9 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
   return (
     <div>
       <div className="label">副本所在的存储位置</div>
+      {!d.replicas && <Pending state="未实现" />}
       <div className="stack" style={{ gap: 8 }}>
-        {d.replicas.map((r) => (
+        {d.replicas?.map((r) => (
           <div className="row" key={r.location}>
             <Chip kind={r.role === 'cache' ? cacheKind[r.status] : roleKind[r.status]}>{r.location}</Chip>
             <span className="muted">{r.note}</span>
@@ -217,7 +224,7 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
  */
 export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }) {
   const rank = (l: FileLabel) => (!l.byRule ? 0 : l.ruleDeleted ? 2 : 1)
-  const labels = [...d.labels].sort((a, b) => rank(a) - rank(b))
+  const labels = [...(d.labels ?? [])].sort((a, b) => rank(a) - rank(b))
   const source = (l: FileLabel) =>
     l.byRule
       ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
@@ -225,7 +232,8 @@ export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }
   return (
     <div>
       <div className="label">文件标签</div>
-      {labels.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      {!d.labels && <Pending state="未实现" />}
+      {d.labels && labels.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
       {sources ? (
         <div className="stack" style={{ gap: 8 }}>
           {labels.map((l) => (
@@ -249,13 +257,14 @@ export function PolicyBlock({ d }: { d: FileDetail }) {
   return (
     <div>
       <div className="label">策略</div>
-      <Kv label={64} rows={d.policy.map((x) => [x.part, <span key={x.part}>{x.value}<span className="muted"> · 来自{x.from}</span></span>])} />
+      {!d.policy && <Pending state="未实现" />}
+      <Kv label={64} rows={(d.policy ?? []).map((x) => [x.part, <span key={x.part}>{x.value}<span className="muted"> · 来自{x.from}</span></span>])} />
     </div>
   )
 }
 
 export function MetaBlock({ d }: { d: FileDetail }) {
-  return <Kv label={64} rows={[['所有者', `${d.owner} · ${d.mode}`]]} />
+  return <Kv label={64} rows={[['所有者', <span key="o">{d.owner ?? <Pending state="未实现" />} · {d.mode}</span>]]} />
 }
 
 /** stacked：窄的边栏里分两行，删除靠右，免得按钮参差折行。 */
@@ -287,7 +296,7 @@ function FileDetailPanel({ d, onAction, onOpenDetail }: { d: FileDetail; onActio
       <PlacementBlock d={d} />
       <ReplicaBlock d={d} />
       <MetaBlock d={d} />
-      {d.structure && d.structure.tiles.length > 0 && onOpenDetail && (
+      {(!d.structure || d.structure.tiles.length > 0) && onOpenDetail && (
         <p style={{ margin: 0 }}><a href="#detail" onClick={(e) => { e.preventDefault(); onOpenDetail() }}>查看完整详情（存储结构）→</a></p>
       )}
       <ActionBar d={d} onAction={onAction} stacked />

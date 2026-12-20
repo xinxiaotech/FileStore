@@ -8,7 +8,7 @@ import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { Loading, LoadFailed, PageHead } from '../views/parts'
 import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
-import type { FileEntry } from '../model/files'
+import { filterEntries, type FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
 import { firstWritten } from '../model/structure'
 import type { VerifyFixture } from '../fixtures/verify'
@@ -79,7 +79,7 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
   )
 }
 
-export function FilesStory({ entries, selected, offline = true, path, uploads }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[]; uploads?: UploadItem[] }) {
+export function FilesStory({ entries, selected, offline = true, path, uploads, failed }: { entries: FileEntry[]; selected?: string; offline?: boolean; path: string[]; uploads?: UploadItem[]; failed?: string }) {
   const [sel, setSel] = useState(selected)
   const [last, setLast] = useState('')
   const [filter, setFilter] = useState({ query: '', problemsOnly: false })
@@ -89,7 +89,8 @@ export function FilesStory({ entries, selected, offline = true, path, uploads }:
         path={path}
         filter={filter}
         onFilter={setFilter}
-        entries={entries}
+        entries={filterEntries(entries, filter)}
+        placeholder={failed && <LoadFailed what={`目录 /${path.join('/')} `} error={failed} onRetry={() => setLast('重试')} />}
         selected={sel}
         detail={sel === detailOk.name ? detailOk : undefined}
         offline={offline ? offlineNotice : undefined}

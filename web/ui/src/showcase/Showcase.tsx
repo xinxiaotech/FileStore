@@ -73,6 +73,7 @@ const stories: Story[] = [
   { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="春节" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
+  { id: 'files-load-failed', group: '文件', title: '读取目录失败', desc: '例如刷新时这个目录已经被删掉。路径和页头照常显示，可以从路径走到上级目录；读取中也是在同一个地方显示。', el: <FilesStory entries={[]} offline={false} path={['照片', '2022']} failed="/照片/2022：不存在" /> },
   { id: 'files-uploading', group: '文件', title: '上传中', desc: '上传队列在页头下面：每个文件的进度；同名的先停下，等用户选覆盖还是跳过；失败的写明原因（这里是凑不够保底份数），可以重试。切到别的页面照常上传，关掉网页会中断。', el: <FilesStory entries={photos2024} path={['照片', '2024']} uploads={uploadsBusy} /> },
   { id: 'files-upload-done', group: '文件', title: '上传结束，有一个失败', desc: '全部结束后可以清除列表；失败的说明没有改动任何文件。', el: <FilesStory entries={photos2024} offline={false} path={['照片', '2024']} uploads={uploadsDone} /> },
   { id: 'dlg-labels', group: '文件 · 对话框', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },

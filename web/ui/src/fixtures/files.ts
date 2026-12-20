@@ -1,11 +1,15 @@
-import type { FileDetail, FileEntry, OfflineNotice } from '../model/files'
+import type { FileDetail, FileEntry, Health, OfflineNotice } from '../model/files'
+
+/** 示意数据里各部分都有；真实界面里后端还没有的部分会缺（那里标“未实现”）。 */
+export type FullEntry = FileEntry & { health: Health }
+export type FullDetail = FileDetail & Required<Pick<FileDetail, 'placement' | 'replicas' | 'labels' | 'policy' | 'owner'>>
 
 const MiB = 1024 ** 2
 const t = Date.UTC(2024, 9, 3)
-const dir = (name: string, health: FileEntry['health'], mtime = t): FileEntry => ({ name, kind: 'dir', size: null, mtime, health })
-const file = (name: string, size: number, health: FileEntry['health']): FileEntry => ({ name, kind: 'file', size, mtime: t, health })
+const dir = (name: string, health: Health, mtime = t): FullEntry => ({ name, kind: 'dir', size: null, mtime, health })
+const file = (name: string, size: number, health: Health): FullEntry => ({ name, kind: 'file', size, mtime: t, health })
 
-export const photos2024: FileEntry[] = [
+export const photos2024: FullEntry[] = [
   dir('春节', { state: 'ok', have: 2, need: 2 }),
   dir('旅行', { state: 'partial', have: 1, need: 2, repairing: true }),
   dir('原片', { state: 'offline-dir' }),
@@ -20,7 +24,7 @@ export const photos2024: FileEntry[] = [
 
 export const offlineNotice: OfflineNotice = { dir: '原片', fileCount: 611, location: '外置盘 WD-8T' }
 
-export const detailOk: FileDetail = {
+export const detailOk: FullDetail = {
   name: 'IMG_2041.CR3',
   path: '/照片/2024/IMG_2041.CR3',
   size: 31.4 * MiB,
