@@ -1,3 +1,4 @@
+import { size } from '../format'
 import type { ClauseRef } from './policy'
 
 /**
@@ -88,6 +89,15 @@ export function reserveHit(l: LocationInfo): boolean {
 }
 
 /** 已用百分比。拿不到剩余空间（例如离线）时，用最后一次所见的用量估算。 */
+/**
+ * 空间写成“已用 X / 总量”，和用量条说的是同一个数：知道剩余空间时，已用 = 总量 − 剩余（含别的程序占的）；
+ * 不知道时（例如离线）只能写这个文件系统自己的数据量。
+ */
+export function spaceText(l: LocationInfo): string {
+  if (l.total != null && l.free != null) return `已用 ${size(l.total - l.free)} / ${size(l.total)}`
+  return `这个文件系统的数据 ${size(l.bytes)} / ${size(l.total)}`
+}
+
 export function usedPercent(l: LocationInfo): number {
   if (!l.total) return 0
   return l.free != null ? (1 - l.free / l.total) * 100 : (l.bytes / l.total) * 100
