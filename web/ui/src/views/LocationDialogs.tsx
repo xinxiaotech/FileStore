@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { size } from '../format'
 import type { LocationInfo } from '../model/location'
+import type { ClauseRef } from '../model/policy'
+import { clauseRefText } from './clause'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
@@ -19,7 +21,7 @@ export function TakeOfflineDialog(p: {
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={risky && !ok} onClick={p.onConfirm}>下线</button>
+          <button type="button" className={risky ? 'btn danger-fill' : 'btn primary'} disabled={risky && !ok} onClick={p.onConfirm}>下线</button>
         </>
       }
     >
@@ -27,7 +29,7 @@ export function TakeOfflineDialog(p: {
         <>
           <Note kind="bad">下线后这些数据<b>没有别处的副本</b>，在上线前读不到。</Note>
           <table style={{ minWidth: 0 }}>
-            <thead><tr><th>位置</th><th>文件</th><th>字节</th></tr></thead>
+            <thead><tr><th>数据</th><th>文件</th><th>字节</th></tr></thead>
             <tbody>
               {p.affected.map((a) => (
                 <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>
@@ -87,22 +89,51 @@ const btnCancel = (label: string, onClick: () => void) => (
   <button type="button" className="btn" onClick={onClick}>{label}</button>
 )
 
-/** 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。 */
-export function AddLocationDialog(p: { drivers: { value: string; label: string }[]; onCancel: () => void; onNext: () => void }) {
+/** 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。 */
+function AddSteps({ current }: { current: number }) {
+  return (
+    <ol className="row steps" style={{ gap: 6 }}>
+      {['选驱动', '配置', '名称与标签', '启用'].map((s, i) => (
+        <li key={s} aria-current={i === current ? 'step' : undefined}>
+          <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+/**
+ * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
+ * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。
+ */
+export function AddLocationDialog(p: {
+  drivers: { value: string; label: string }[]
+  initialDir?: string
+  systemDisk: boolean
+  onDir?: (dir: string) => void
+  onCancel: () => void
+  onNext: (v: { driver: string; dir: string }) => void
+  /** 打开由服务器列出目录的选择器。 */
+  onBrowse: () => void
+}) {
   const [driver, setDriver] = useState(p.drivers[0]?.value ?? '')
-  const [dir, setDir] = useState('/mnt/new-disk')
+  const [dir, setDir] = useState(p.initialDir ?? '')
   return (
     <Dialog
       title="添加存储位置"
       tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onNext}>下一步</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
-      <div className="row" style={{ gap: 6 }}>
-        <Chip kind="info">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="mute">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
-      </div>
+      <AddSteps current={0} />
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
-      <Field label="目录" value={dir} onChange={setDir} hint="点“浏览”由服务器列出子目录；这是运行服务的那台机器上的路径。" />
-      <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>
+      <div>
+        <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
+          <div style={{ flex: 1 }}><Field label="目录" mono value={dir} onChange={(v) => { setDir(v); p.onDir?.(v) }} /></div>
+          <button type="button" className="btn" onClick={p.onBrowse}>浏览…</button>
+        </div>
+        <small className="hint">这是运行服务的那台机器上的路径；点“浏览”由服务器列出子目录。</small>
+      </div>
+      {p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
       <DesignNote>配置表单由驱动自己声明的配置项生成。</DesignNote>
       <Note kind="info">目录里会写入一个身份标记。若目录已有标记，说明它属于另一个文件系统，添加会被拒绝。</Note>
     </Dialog>
@@ -110,18 +141,16 @@ export function AddLocationDialog(p: { drivers: { value: string; label: string }
 }
 
 /** 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。 */
-export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onBack: () => void; onNext: () => void }) {
+export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string; onCancel: () => void; onBack: () => void; onNext: (v: { name: string; tags: string }) => void }) {
   const [name, setName] = useState(p.suggestedName)
   const [tags, setTags] = useState(p.suggestedTags)
   return (
     <Dialog
       title="添加存储位置"
       tag={<Chip kind="mute">待启用</Chip>}
-      foot={<>{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={p.onNext}>下一步</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', p.onBack)}<button type="button" className="btn primary" onClick={() => p.onNext({ name, tags })}>下一步</button></>}
     >
-      <div className="row" style={{ gap: 6 }}>
-        <Chip kind="mute">① 选驱动</Chip><Chip kind="mute">② 配置</Chip><Chip kind="info">③ 名称与标签</Chip><Chip kind="mute">④ 启用</Chip>
-      </div>
+      <AddSteps current={2} />
       <Field label="名称" value={name} onChange={setName} />
       <Field label="存储位置标签" mono value={tags} onChange={setTags} placeholder="键=值，多个用逗号隔开" hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Note kind="info">
@@ -136,11 +165,12 @@ export function NameTagsDialog(p: { suggestedName: string; suggestedTags: string
 /** 启用前预览：会向它复制多少数据，用户确认后才生效。 */
 export function EnablePreviewDialog(p: {
   l: LocationInfo
-  rows: { requirement: string; objectCount: number; bytes: number }[]
+  rows: { ref: ClauseRef; objectCount: number; bytes: number }[]
   sources: string
   estimate: string
   onCancel: () => void
-  onConfirm: () => void
+  /** limit：复制时限速，不占满带宽。 */
+  onConfirm: (v: { limit: boolean }) => void
 }) {
   const [limit, setLimit] = useState(true)
   const objects = p.rows.reduce((a, r) => a + r.objectCount, 0)
@@ -148,20 +178,20 @@ export function EnablePreviewDialog(p: {
   return (
     <Dialog
       title="启用前预览"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onConfirm}>确认并启用</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onConfirm({ limit })}>确认并启用</button></>}
     >
-      <span className="muted">启用“{p.l.name}”后，这些要求会向它复制数据：</span>
+      <span className="muted">启用“{p.l.name}”后，这些副本要求会向它复制数据：</span>
       <table style={{ minWidth: 0 }}>
-        <thead><tr><th>要求</th><th>对象</th><th>数据量</th></tr></thead>
-        <tbody>{p.rows.map((r) => <tr key={r.requirement}><td>{r.requirement}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
+        <thead><tr><th>副本要求</th><th>object</th><th>数据量</th></tr></thead>
+        <tbody>{p.rows.map((r) => <tr key={clauseRefText(r.ref)}><td>{clauseRefText(r.ref)}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
       </table>
-      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个对象 · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
+      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
       <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} />
     </Dialog>
   )
 }
 
-/** 排空预览：搬到哪里；目标空间不足或没有符合条件的位置时只说明原因。 */
+/** 排空预览：搬到哪里；目标空间不足或没有符合条件的存储位置时只说明原因。 */
 export function DrainDialog(p: {
   l: LocationInfo
   targets: { name: string; objectCount: number | null; text: string }[]
@@ -176,10 +206,10 @@ export function DrainDialog(p: {
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.problem != null} onClick={p.onConfirm}>开始排空</button></>}
     >
       <table style={{ minWidth: 0 }}>
-        <thead><tr><th>去向</th><th>对象</th><th>数据量</th></tr></thead>
+        <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
         <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
       </table>
-      {p.problem && <Note kind="warn">目标空间不足或没有符合条件的位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
+      {p.problem && <Note kind="warn">目标空间不足或没有符合条件的存储位置时，只说明原因，排空保持未完成：<br /><b>{p.problem}</b></Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
     </Dialog>
   )
@@ -194,7 +224,7 @@ export function RemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfi
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
     >
       <Kv label={110} rows={[['副本', '0（已排空）'], ['待删除文件', '0'], ['目录里的标记', '保留；要再用这个目录需手动删除']]} />
-      <span className="muted">移除只是不再管理它，位置上的文件不会被删除。</span>
+      <span className="muted">移除只是不再管理它，存储位置里的文件不会被删除。</span>
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
     </Dialog>
   )
@@ -214,7 +244,7 @@ export function OnlineRejectedDialog(p: {
       foot={<>{btnCancel('关闭', p.onClose)}<button type="button" className="btn primary" onClick={p.onRetry}>重试</button></>}
     >
       <Note kind="bad">身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</Note>
-      <Kv label={130} rows={[['期望的 location_id', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ['目录', <span className="mono" key="c">{p.dir}</span>]]} />
+      <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ['目录', <span className="mono" key="c">{p.dir}</span>]]} />
       <span className="muted">不会自动恢复；换回正确的盘后再点“上线”。</span>
     </Dialog>
   )
@@ -224,7 +254,7 @@ export function OnlineRejectedDialog(p: {
 export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onScan: () => void; onLater: () => void; onCheck: () => void }) {
   return (
     <Dialog
-      title={`${p.l.name}需要处理`}
+      title={`“${p.l.name}”需要处理`}
       foot={<>{btnCancel('稍后', p.onLater)}{btnCancel('检查连接', p.onCheck)}</>}
     >
       <Note kind="warn">{p.l.lastError ?? '需要处理'}，系统无法访问它。授权前，它上面的副本记为暂不可用。</Note>
@@ -238,17 +268,18 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 }
 
 /** 设置这块盘的保留空间。 */
-export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCancel: () => void; onSave: () => void }) {
-  const [v, setV] = useState(p.l.reserve == null ? '' : size(p.l.reserve).replace('.0', ''))
+/** onSave：value 为空表示沿用全局；ratio 表示同时用比例、取较大者。 */
+export function ReserveDialog(p: { l: LocationInfo; globalDefault: string; onCancel: () => void; onSave: (v: { value: string; ratio: boolean }) => void }) {
+  const [v, setV] = useState(p.l.reserve == null ? '' : size(p.l.reserve).replace('\u00a0', ' '))
   const [ratio, setRatio] = useState(true)
   return (
     <Dialog
-      title="设置保留空间"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={p.onSave}>保存</button></>}
+      title={`设置“${p.l.name}”的保留空间`}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onSave({ value: v, ratio })}>保存</button></>}
     >
       <Field label="这块盘的保留空间" value={v} onChange={setV} hint="剩余可用空间低于它时，不再放入新数据；读、删除、回收、往外搬不受影响。" />
       <Check label="同时用比例（取较大者）：占总空间的 5%" checked={ratio} onChange={setRatio} />
-      <Kv label={90} rows={[['生效值', v ? `${v}（位置自己的设置）` : `${p.globalDefault}（沿用全局）`], ['全局默认', p.globalDefault], ['留空', '沿用全局；写 0 表示不保留']]} />
+      <Kv label={90} rows={[['生效值', v ? `${v}（这个存储位置自己的设置）` : `${p.globalDefault}（沿用全局）`], ['全局默认', p.globalDefault], ['留空', '沿用全局；写 0 表示不保留']]} />
     </Dialog>
   )
 }

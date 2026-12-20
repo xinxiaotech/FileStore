@@ -5,7 +5,7 @@ const GiB = 1024 ** 3
 
 export const tasksBusy: TasksData = {
   running: [
-    { id: 'reconcile', name: '调和 · 复制副本', desc: '把外置盘 Seagate-4T 上的 142 个对象补到网盘', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
+    { id: 'reconcile', name: '调和 · 复制副本', desc: '把外置盘 Seagate-4T 上的 142 个 object 补到网盘', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 剩约 14 分', paused: false },
   ],
   queued: 3,
@@ -22,7 +22,7 @@ export const tasksBusy: TasksData = {
   check: { good: 118_402, corrupt: 3, lost: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
   boost: { level: 'none', scope: '挂载 /mnt/build', timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
-    { kind: '位置上有、元数据没有', found: null, handling: '待设计' },
+    { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
     { kind: '记录指向不存在的数据', found: null, handling: '待设计' },
     { kind: '命令行创建的 blob 无所有者', found: 2, handling: '标记，不自动清理' },
   ],

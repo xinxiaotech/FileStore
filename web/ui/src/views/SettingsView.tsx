@@ -1,5 +1,5 @@
-import { size, span } from '../format'
-import type { SettingsData } from '../model/settings'
+import { date, size, span } from '../format'
+import type { SettingsData, SettingsDefaults } from '../model/settings'
 import { Card, Check, Chip, Field, Kv, Note, PageHead, Pending } from './parts'
 
 export interface SettingsViewProps {
@@ -10,10 +10,16 @@ export interface SettingsViewProps {
   onRestore: () => void
   onSetAuth: () => void
   onStop: () => void
+  onWebdavHelp: () => void
+  /** 正在编辑的全局默认，开始时等于 data.defaults。 */
+  defaults: SettingsDefaults
+  onDefaults: (d: SettingsDefaults) => void
+  /** 保存全局默认；没有改动时按钮不可点。 */
   onSave: () => void
 }
 
-export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+  const changed = (Object.keys(f) as (keyof SettingsDefaults)[]).some((k) => f[k] !== d.defaults[k])
   const m = d.metadata
   return (
     <div className="fs">
@@ -26,9 +32,9 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               rows={[
                 ['名称', d.fs.name],
                 ['所有者', <span key="o">{d.fs.owner}{d.fs.uid != null ? `（uid ${d.fs.uid}）` : ''} <span className="muted">新建的文件都归它</span></span>],
-                ['分块大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
+                ['tile 大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
                 ['格式版本', d.fs.version],
-                ['创建于', new Date(d.fs.createdAt).toISOString().slice(0, 10)],
+                ['创建于', date(d.fs.createdAt)],
               ]}
             />
           </Card>
@@ -37,7 +43,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               <Kv
                 label={110}
                 rows={[
-                  ['位置', <span className="mono" key="p">{m.path}</span>],
+                  ['路径', <span className="mono" key="p">{m.path}</span>],
                   ['大小', size(m.size)],
                   ['完整性', m.integrity],
                   ['上次备份', m.lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <span key="b"><Chip kind={now - m.lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.lastBackup)}前`}</Chip> {m.backupTarget && <span className="muted">→ {m.backupTarget}</span>}</span>],
@@ -46,7 +52,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里，请定期备份，并把备份放到别处。</Note>
               <div className="row">
                 <button type="button" className="btn primary" onClick={onBackup}>立即备份</button>
-                <button type="button" className="btn" onClick={onVerify}>检查完整性</button>
+                <button type="button" className="btn" onClick={onVerify}>检查元数据库</button>
                 <button type="button" className="btn" onClick={onRestore}>从备份恢复</button>
               </div>
               <div className="sep stack" style={{ gap: 8 }}>
@@ -69,7 +75,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
         <div className="stack">
           <Card title="访问与登录" right={<Pending state="待决定">登录方案</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
-              <Kv label={110} rows={[['网页监听', d.access.listen], ['登录', d.access.auth ? '已设置' : '未设置'], ['WebDAV', d.access.webdav ? `已开启  ${d.access.webdav}` : '未开启']]} />
+              <Kv label={110} rows={[['网页监听', d.access.listen], ['登录', d.access.auth ? '已设置' : '未设置'], ['WebDAV', d.access.webdav ? `已开启 · ${d.access.webdav}` : '未开启']]} />
               <Note kind="info">
                 {d.access.auth
                   ? '已设置登录：所有请求（界面、接口、WebDAV）都要通过 HTTP Basic 认证。它在明文 HTTP 上不安全，请放在加密的代理之后。'
@@ -77,17 +83,17 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
               </Note>
               <div className="row">
                 <button type="button" className="btn" onClick={onSetAuth}>{d.access.auth ? '修改登录' : '设置登录'}</button>
-                <button type="button" className="btn">WebDAV 使用说明</button>
+                <button type="button" className="btn" onClick={onWebdavHelp}>WebDAV 使用说明</button>
               </div>
               <span className="muted">现在只有一组共用的 HTTP Basic 账号；多用户、会话、令牌，以及 WebDAV 单独的应用密码、只读密码都还没定。</span>
             </div>
           </Card>
           <Card title="全局默认">
             <div className="stack" style={{ gap: 14 }}>
-              <Field label="保留空间（全局）" value={d.defaults.reserve} hint="位置自己没写时用它。写绝对值或比例，两种都写取较大者。" />
-              <Field label="判定离线的阈值" value={d.defaults.offlineThreshold} hint="短暂错误由驱动自己重试，不算离线。" />
-              <Check label="离线时通知我" checked={d.defaults.notifyOffline} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
-              <div className="row"><button type="button" className="btn primary" onClick={onSave}>保存</button></div>
+              <Field label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。写绝对值或比例，两种都写取较大者。" />
+              <Field label="判定离线的阈值" value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint="短暂错误由驱动自己重试，不算离线。" />
+              <Check label="离线时通知我" checked={f.notifyOffline} onChange={(v) => onDefaults({ ...f, notifyOffline: v })} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
+              <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>
             </div>
           </Card>
           <Card title="危险操作">

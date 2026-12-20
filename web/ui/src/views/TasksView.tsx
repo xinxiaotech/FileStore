@@ -13,7 +13,7 @@ export interface TasksViewProps {
 }
 
 const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
-  { id: 'none', name: '不放松', desc: '只把并发的写入合并成一次落盘，不改变任何保证' },
+  { id: 'none', name: '关闭', desc: '只把并发的写入合并成一次落盘，不改变任何保证' },
   { id: 'delay', name: '延迟落盘', desc: 'fsync、关闭先返回，后台成批落盘。崩溃后回到较早的一致状态，只丢最近一段写入' },
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
@@ -28,7 +28,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<button type="button" className="btn" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button>}>
+        <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button>}>
           {d.running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
@@ -64,16 +64,17 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
               <div className="grid4">
-                {([['好', c.good], ['损坏', c.corrupt], ['丢失', c.lost], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
+                {([['无误', c.good], ['有问题', c.corrupt], ['丢失', c.lost], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
                   <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
                 ))}
               </div>
-              {c.lost > 0 && <Note kind="bad"><b>{c.lost} 个对象丢失</b>：所有副本都坏了或没了，数据已无法找回，只能从备份找回。先检查元数据库是否完好，再下结论。</Note>}
-              {c.corrupt > 0 && <Note kind="info">{c.corrupt} 个副本损坏，但各有一份通过的好副本，可修复：坏副本的记录移除、文件交待删除表，再由调和器补回。</Note>}
+              {c.lost > 0 && <Note kind="bad"><b>{c.lost} 个 object 丢失</b>：所有副本都坏了或没了，数据已无法找回，只能从备份找回。先检查元数据库是否完好，再下结论。</Note>}
+              {c.corrupt > 0 && <Note kind="info">{c.corrupt} 个副本有问题，但各有一份无误的副本，可修复：坏副本的记录移除、文件交待删除表，再由调和器补回。</Note>}
               {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
                 <button type="button" className="btn" onClick={() => onMaintain('check-repair')} disabled={c.repairable === 0 && c.corrupt === 0}>检查并修复</button>
+                {c.repairable === 0 && c.corrupt === 0 && <span className="muted">上次检查没有发现可修复的副本</span>}
               </div>
             </div>
           </Card>
@@ -99,7 +100,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           </Card>
           <Card title="孤儿与一致性核对" right={<Pending state="待设计" />}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">发现元数据之外的问题：存储位置上有对象而元数据没有记录；记录指向不存在的数据；没有任何记录引用的 blob。</span>
+              <span className="muted">发现元数据之外的问题：存储位置里有 object 而元数据没有记录；记录指向不存在的数据；没有任何记录引用的 blob。</span>
               <table style={{ minWidth: 0 }}>
                 <thead><tr><th>类型</th><th>发现</th><th>处理</th></tr></thead>
                 <tbody>{d.orphans.map((o) => <tr key={o.kind}><td>{o.kind}</td><td>{o.found ?? '—'}</td><td>{o.handling}</td></tr>)}</tbody>

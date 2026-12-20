@@ -13,7 +13,7 @@ export function Locations({ notify }: { notify: Notify }) {
       intent === 'offline'
         ? `把 ${l.name} 设为离线意图：系统不会再读写它，数据只剩它一份的文件会读不到。继续？`
         : intent === 'draining'
-          ? `排空 ${l.name}：系统会把它上面的数据按放置要求搬到别处，并不再往里写新数据。继续？`
+          ? `排空 ${l.name}：系统会把它上面的数据按预期位置搬到别处，并不再往里写新数据。继续？`
           : null
     if (warn && !(await ask.confirm(warn, { danger: true }))) return
     try {
@@ -67,7 +67,7 @@ export function Locations({ notify }: { notify: Notify }) {
   return (
     <>
       <p className="muted">
-        意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按放置要求搬走；离线意图让系统不再使用它。
+        意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按预期位置搬走；离线意图让系统不再使用它。
       </p>
       <table>
         <thead>

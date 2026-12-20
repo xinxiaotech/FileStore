@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
-import { size } from '../format'
+import { date, size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
+import { clauseText } from './clause'
 import { Card, Check, Chip, CountField, Field, Note, PageHead, Pending, Select } from './parts'
 
 export interface PolicyViewProps {
@@ -48,12 +49,6 @@ const PARTS: { key: keyof PolicyParts; label: string }[] = [
   { key: 'form', label: '存储形态' },
 ]
 
-/** 一个副本要求条目写成一句话。 */
-export function clauseText(r: ReplicaRequirementClause): string {
-  const count = r.n === 'all' ? '每个各一份' : `${r.n} 份`
-  const where = r.selector ? `放在 ${r.selector}` : '放在任意存储位置'
-  return `${count}，${where}${r.spreadBy ? `，${r.spreadBy} 相同的至多一份` : ''}`
-}
 
 /** 失效的规则不超过这么多条时直接列出，更多就折叠。 */
 const ORPHANS_SHOWN = 3
@@ -81,7 +76,7 @@ export function PolicyView(p: PolicyViewProps) {
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <div className="row">
           <span className="mono row-title">{x.dir}</span>
-          {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${new Date(x.orphanedAt).toISOString().slice(0, 10)} 删除，规则已失效`}</Chip>}
+          {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${date(x.orphanedAt)} 删除，规则已失效`}</Chip>}
         </div>
         {x.orphanedAt === undefined ? (
           <div className="row">
@@ -96,7 +91,8 @@ export function PolicyView(p: PolicyViewProps) {
         )}
       </div>
       <div className="table-wrap">
-        <table style={{ minWidth: 520 }}>
+        <table style={{ minWidth: 520, tableLayout: 'fixed' }}>
+          <colgroup><col style={{ width: '28%' }} /><col /><col style={{ width: 150 }} /></colgroup>
           <thead><tr><th>扩展名</th><th>自动加的标签</th><th>带着这些标签的文件</th></tr></thead>
           <tbody>
             {x.rules.map((r) => (
@@ -297,7 +293,7 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel }: { d: Replic
             <div style={{ flex: '0 0 auto' }}><CountField label="存几份" min={1} value={r.n} onChange={(v) => edit(i, { n: v })} /></div>
             <div style={{ flex: '1 1 200px' }}><Field label="放在哪些存储位置" mono value={r.selector} onChange={(v) => edit(i, { selector: v })} placeholder="留空表示任意存储位置" /></div>
             <div style={{ flex: '1 1 160px' }}><Field label="这个标签相同的至多一份" mono value={r.spreadBy} onChange={(v) => edit(i, { spreadBy: v })} placeholder="例如 disk；留空不限" /></div>
-            <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
+            <button type="button" className="btn" disabled={d.clauses.length === 1} title={d.clauses.length === 1 ? '至少要有一个条目' : undefined} onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
           </div>
           {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">没有存储位置符合，这个条目永远达不成</Chip>}
         </div>

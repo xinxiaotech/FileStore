@@ -145,7 +145,7 @@ export function CountField(p: { label: string; value: Count; min: number; onChan
 export function Check(p: { label: ReactNode; hint?: ReactNode; checked: boolean; onChange?: (v: boolean) => void }) {
   return (
     <label className="check">
-      <input type="checkbox" checked={p.checked} onChange={(e) => p.onChange?.(e.target.checked)} />
+      <input type="checkbox" checked={p.checked} disabled={!p.onChange} onChange={(e) => p.onChange?.(e.target.checked)} />
       <span>
         {p.label}
         {p.hint && <small className="hint">{p.hint}</small>}
@@ -158,7 +158,7 @@ export function Select(p: { label: string; value: string; options: { value: stri
   return (
     <label className="field">
       <span>{p.label}</span>
-      <select value={p.value} onChange={(e) => p.onChange?.(e.target.value)}>
+      <select value={p.value} disabled={!p.onChange} onChange={(e) => p.onChange?.(e.target.value)}>
         {p.options.map((o) => (
           <option key={o.value} value={o.value}>{o.label}</option>
         ))}

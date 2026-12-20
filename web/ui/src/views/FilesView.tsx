@@ -1,4 +1,4 @@
-import { size } from '../format'
+import { date, size } from '../format'
 import type { FileDetail, FileEntry, FileLabel, Health, OfflineNotice } from '../model/files'
 import { Card, Chip, Kv, Note, PageHead, type Kind } from './parts'
 
@@ -21,7 +21,6 @@ function KindIcon({ kind }: { kind: 'dir' | 'file' }) {
   )
 }
 
-const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 
 export interface FilesViewProps {
   /** 路径各段；最后一段是当前目录。 */
@@ -36,6 +35,9 @@ export interface FilesViewProps {
   onEnter?: (name: string) => void
   onOpenDir: (pathIndex: number) => void
   onSelect: (name: string) => void
+  /** 列表的筛选：按名字搜索、只看有问题的。 */
+  filter: { query: string; problemsOnly: boolean }
+  onFilter: (f: { query: string; problemsOnly: boolean }) => void
   onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
 
@@ -57,8 +59,8 @@ export function FilesView(p: FilesViewProps) {
             </span>
           ))}
         </nav>
-        <input className="search" type="text" placeholder="搜索名字" aria-label="搜索名字" />
-        <button type="button" className="btn">只看有问题的</button>
+        <input className="search" type="text" placeholder="搜索名字" aria-label="搜索名字" value={p.filter.query} onChange={(e) => p.onFilter({ ...p.filter, query: e.target.value })} />
+        <button type="button" className={`btn${p.filter.problemsOnly ? ' on' : ''}`} aria-pressed={p.filter.problemsOnly} onClick={() => p.onFilter({ ...p.filter, problemsOnly: !p.filter.problemsOnly })}>只看有问题的</button>
       </div>
       {p.offline && (
         <Note kind="bad">
@@ -179,7 +181,7 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
 export function ReplicaBlock({ d }: { d: FileDetail }) {
   return (
     <div>
-      <div className="label">副本所在位置</div>
+      <div className="label">副本所在的存储位置</div>
       <div className="stack" style={{ gap: 8 }}>
         {d.replicas.map((r) => (
           <div className="row" key={r.location}>

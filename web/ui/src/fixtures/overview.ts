@@ -1,8 +1,15 @@
 import type { OverviewData } from '../model/overview'
-import { NOW, mixed } from './locations'
+import type { LocationInfo } from '../model/location'
+import { NOW, fresh, healthy, mixed } from './locations'
 
 const GiB = 1024 ** 3
 const TiB = 1024 ** 4
+
+/** 可用空间和总量按示意的存储位置算，免得和列出的存储位置对不上。 */
+const space = (ls: LocationInfo[]) => ({ freeBytes: ls.reduce((a, l) => a + (l.free ?? 0), 0), totalBytes: ls.reduce((a, l) => a + (l.total ?? 0), 0) })
+
+/** 刚创建的文件系统里唯一的存储位置：新盘，已启用，还没有数据。 */
+const firstDisk: LocationInfo = { ...fresh, intent: 'enabled', matched: [] }
 
 export const overviewBusy: OverviewData = {
   quickStart: [
@@ -36,7 +43,7 @@ export const overviewBusy: OverviewData = {
   ],
   locations: mixed.slice(0, 5),
   tasks: [
-    { label: '调和', value: '复制中 · 剩 142 个对象 1.8 GiB' },
+    { label: '调和', value: '复制中 · 剩 142 个 object 1.8 GiB' },
     { label: '整理', value: '空闲' },
     { label: '回收', value: '下次 02:00，待删 3,081 项' },
     { label: '上次检查', value: '6 天前 · 全部通过' },
@@ -56,7 +63,8 @@ export const overviewCalm: OverviewData = {
   unmetObjectCount: 0,
   unmetNote: '全部达成',
   attention: [],
-  locations: mixed.slice(0, 2),
+  locations: healthy,
+  ...space(healthy),
   metadata: { ...overviewBusy.metadata, lastBackup: NOW - 3600_000 },
 }
 
@@ -73,7 +81,11 @@ export const overviewFresh: OverviewData = {
   locationCount: 1,
   locationsNote: '全部在线',
   attention: [{ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本。再添加一块盘，文件才能有两份副本。', action: { label: '添加', page: 'locations' } }],
-  locations: mixed.slice(1, 2),
+  locations: [firstDisk],
+  ...space([firstDisk]),
+  cacheOnlyBytes: 0,
+  unmetObjectCount: 0,
+  unmetNote: '全部达成',
   tasks: [],
   metadata: { ...overviewBusy.metadata, lastBackup: null },
   access: { ...overviewBusy.access, webdav: null, mountCount: 0 },

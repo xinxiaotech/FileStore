@@ -1,21 +1,16 @@
-import { size, span } from '../format'
+import { dateTime, size } from '../format'
 import {
   ACTION_LABEL,
-  INTENT_LABEL,
-  OBSERVATION_LABEL,
   actionsOf,
   reserveHit,
   usedPercent,
   writeBlock,
-  type Intent,
   type LocationAction,
   type LocationInfo,
-  type Observation,
 } from '../model/location'
-import { Bar, Card, Chip, Note, type Kind } from './parts'
-
-const INTENT_KIND: Record<Intent, Kind> = { pending: 'mute', enabled: 'ok', 'read-only': 'info', offline: 'mute', draining: 'info' }
-const OBS_KIND: Record<Observation, Kind> = { online: 'ok', offline: 'bad', 'needs-action': 'warn', 'read-only': 'info', degraded: 'warn' }
+import { clauseRefText } from './clause'
+import { IntentChip, ObservationChips } from './LocationChips'
+import { Bar, Card, Chip, Note } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -25,21 +20,6 @@ function Tags({ tags }: { tags: Record<string, string> }) {
       {e.map(([k, v]) => (
         <Chip key={k} kind="mute">{`${k}=${v}`}</Chip>
       ))}
-    </span>
-  )
-}
-
-function IntentChip({ l }: { l: LocationInfo }) {
-  const p = l.progress?.percent
-  return <Chip kind={INTENT_KIND[l.intent]}>{INTENT_LABEL[l.intent] + (l.intent === 'draining' && p != null ? ` ${p}%` : '')}</Chip>
-}
-
-function ObservationChips({ l, now }: { l: LocationInfo; now: number }) {
-  const since = l.since && l.observation !== 'online' ? ` ${span(now - l.since)}` : ''
-  return (
-    <span className="row" style={{ gap: 6 }}>
-      <Chip kind={OBS_KIND[l.observation]}>{OBSERVATION_LABEL[l.observation] + since}</Chip>
-      {reserveHit(l) && <Chip kind="warn">触到保留空间</Chip>}
     </span>
   )
 }
@@ -91,7 +71,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td>
                         <button type="button" className="row-title row-pick" aria-label={`${l.name} 的详情`} aria-pressed={l.id === p.selectedId} onClick={(e) => { e.stopPropagation(); p.onSelect(l.id) }}>{l.name}</button>
                         <div className="muted">
-                          {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '尚无标签'}
+                          {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '没有标签'}
                         </div>
                       </td>
                       <td><IntentChip l={l} /></td>
@@ -130,18 +110,18 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
             <dd className="row">{l.name}<button type="button" className="btn small" onClick={() => onAction('rename', l)}>改名</button></dd>
             <dt>标签</dt>
             <dd className="row"><Tags tags={l.tags} /><button type="button" className="btn small" onClick={() => onAction('edit-tags', l)}>编辑</button></dd>
-            <dt>location_id</dt><dd className="mono">{l.id}</dd>
+            <dt>存储位置 ID</dt><dd className="mono">{l.id}</dd>
             <dt>驱动</dt><dd>{l.driver}</dd>
             <dt>保留空间</dt>
             <dd className="row">{l.reserve == null ? '沿用全局' : size(l.reserve)}<button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></dd>
-            <dt>匹配的要求</dt>
-            <dd>{l.matched.length ? l.matched.join('；') : <span className="muted">没有要求匹配到它</span>}</dd>
+            <dt>匹配的副本要求</dt>
+            <dd>{l.matched.length ? l.matched.map(clauseRefText).join('；') : <span className="muted">没有副本要求匹配到它</span>}</dd>
           </dl>
           <div>
             <div className="label">容量</div>
             <Bar percent={usedPercent(l)} tone={l.observation === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objectCount.toLocaleString()} 个对象
+              {l.observation === 'offline' ? '最后一次所见：' : ''}已用 {size(l.bytes)} / {size(l.total)} · {l.objectCount.toLocaleString()} 个 object
             </div>
           </div>
           {l.progress && (
@@ -182,7 +162,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
                 <tbody>
                   {l.history.map((h) => (
                     <tr key={h.at}>
-                      <td className="muted" style={{ width: 110 }}>{new Date(h.at).toISOString().slice(5, 16).replace('T', ' ')}</td>
+                      <td className="muted" style={{ width: 110 }}>{dateTime(h.at)}</td>
                       <td>{h.text}</td>
                     </tr>
                   ))}

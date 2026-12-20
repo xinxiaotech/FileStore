@@ -1,8 +1,16 @@
+/** 全局默认：存储位置自己没设置时用的值。 */
+export interface SettingsDefaults {
+  reserve: string
+  offlineThreshold: string
+  notifyOffline: boolean
+}
+
 /** 设置页的数据形状。 */
 export interface SettingsData {
   fs: { name: string; owner: string; uid: number | null; tileSize: string; version: number; createdAt: number }
   metadata: { path: string; size: number; integrity: string; lastBackup: number | null; backupTarget: string | null }
   access: { listen: string; auth: boolean; webdav: string | null }
-  defaults: { reserve: string; offlineThreshold: string; notifyOffline: boolean }
+  /** 全局默认现在保存着的值；页面上正在改的在 SettingsDefaults 表单里。 */
+  defaults: SettingsDefaults
   nodes: { name: string; role: string; subtree: string; status: string }[]
 }

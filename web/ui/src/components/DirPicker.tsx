@@ -48,7 +48,7 @@ export function DirPicker({ title, emptyOnly, start, onPick, onClose }: { title:
             </div>
             {dir.data.path && (
               <div className="row">
-                <input placeholder="新建文件夹" value={name} onChange={(e) => setName(e.target.value)} />
+                <input placeholder="新建目录" value={name} onChange={(e) => setName(e.target.value)} />
                 <button disabled={!name} onClick={make}>新建</button>
               </div>
             )}

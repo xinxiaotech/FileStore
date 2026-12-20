@@ -1,4 +1,4 @@
-/** 字节数 → 人读的字符串。 */
+/** 字节数 → 人读的字符串。数和单位之间是不换行的空格，“1.8 GiB”不会被拆到两行。 */
 export function size(n: number | null | undefined): string {
   if (n == null) return '未知'
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
@@ -8,7 +8,7 @@ export function size(n: number | null | undefined): string {
     v /= 1024
     i++
   }
-  return (i ? v.toFixed(1).replace(/\.0$/, '') : String(v)) + ' ' + units[i]
+  return (i ? v.toFixed(1).replace(/\.0$/, '') : String(v)) + '\u00a0' + units[i]
 }
 
 /** 毫秒数 → “3 天”“5 小时”这样的粗略时长。 */
@@ -18,4 +18,18 @@ export function span(ms: number): string {
   if (m < 60) return `${m} 分钟`
   if (m < 60 * 24) return `${Math.floor(m / 60)} 小时`
   return `${Math.floor(m / 60 / 24)} 天`
+}
+
+const pad = (n: number) => String(n).padStart(2, '0')
+
+/** 毫秒时间戳 → 本地时区的“2026-10-02”。 */
+export function date(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+/** 毫秒时间戳 → 本地时区的“10-02 14:05”，用在同一年内的近期事件。 */
+export function dateTime(ms: number): string {
+  const d = new Date(ms)
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
