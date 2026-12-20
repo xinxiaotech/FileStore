@@ -1,4 +1,4 @@
-import type { DeleteTarget, DownloadProblem, UploadConflict, UploadItem } from '../model/fileOps'
+import type { Connection, DeleteTarget, DownloadProblem, Notice, UploadConflict, UploadItem } from '../model/fileOps'
 import { NOW } from './locations'
 
 const MiB = 1024 ** 2
@@ -68,3 +68,10 @@ export const downloadOffline: DownloadProblem = {
   reason: '这个文件的数据只在外置盘 WD-8T 上，它已经离线 3 天。',
   locations: ['外置盘 WD-8T'],
 }
+
+export const notices: Notice[] = [
+  { id: 'n1', kind: 'ok', text: '已把“IMG_2041.CR3”移到 /照片/2023。' },
+  { id: 'n2', kind: 'bad', text: '改名失败：这个目录里已经有叫“IMG_2042.CR3”的文件。' },
+]
+
+export const connectionLost: Connection = { state: 'lost', lastOk: NOW - 40_000, retrying: false }

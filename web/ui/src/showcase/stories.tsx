@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
-import { detailOk, offlineNotice } from '../fixtures/files'
-import { dirTree } from '../fixtures/fileOps'
+import { detailOk, offlineNotice, photos2024 } from '../fixtures/files'
+import { connectionLost, dirTree, notices } from '../fixtures/fileOps'
+import { mixed } from '../fixtures/locations'
 import type { UploadItem } from '../model/fileOps'
 import { MoveDialog, UploadPanel } from '../views/FileDialogs'
+import { Loading, LoadFailed, PageHead } from '../views/parts'
 import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
@@ -19,7 +21,7 @@ import type { BindingDraft, DraftNote, NewFileRules, ReplicaRequirement } from '
 import type { SettingsData } from '../model/settings'
 import type { DaemonInfo, PageId } from '../model/shell'
 import type { TasksData } from '../model/tasks'
-import { AppShell } from '../views/AppShell'
+import { AppShell, type AppShellProps } from '../views/AppShell'
 import { CreateView, type CreateForm } from '../views/CreateView'
 import { FilesView } from '../views/FilesView'
 import { LocationsView } from '../views/LocationsView'
@@ -34,9 +36,9 @@ import type { ApplyDir, ApplyGroupId, ApplyRulesData } from '../model/applyRules
 import { ApplyRulesView } from '../views/ApplyRulesView'
 
 /** 把页面放进外框，并在底部记下“触发了什么”。视图本身不含逻辑，这里的状态只是让按钮有反应。 */
-function Framed({ active, badges, daemon: dm = daemon, children, last }: { active: PageId; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo; children: ReactNode; last: string }) {
+function Framed({ active, badges, daemon: dm = daemon, children, last, shell }: { active: PageId; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo; children: ReactNode; last: string; shell?: Partial<AppShellProps> }) {
   return (
-    <AppShell fs={filesystem} nav={nav(badges)} active={active} daemon={dm} onNavigate={() => {}}>
+    <AppShell fs={filesystem} nav={nav(badges)} active={active} daemon={dm} onNavigate={() => {}} {...shell}>
       {children}
       <p className="muted" style={{ marginTop: 12 }}>触发：{last || '（点一个按钮试试）'}</p>
     </AppShell>
@@ -127,6 +129,24 @@ export function MoveStory({ from, kind, start, conflict }: { from: string; kind:
       />
       <p className="muted">触发：{last || '（点一个按钮试试）'}</p>
     </div>
+  )
+}
+
+/** 页面外框的状态：连不上常驻进程、操作结果、读取中、读取失败。 */
+export function ShellStory({ state }: { state: 'lost' | 'notices' | 'loading' | 'failed' }) {
+  const [last, setLast] = useState('')
+  const [shown, setShown] = useState(notices)
+  const shell: Partial<AppShellProps> =
+    state === 'lost' ? { connection: connectionLost, onReconnect: () => setLast('重新连接') }
+      : state === 'notices' ? { notices: shown, onDismiss: (id) => setShown(shown.filter((n) => n.id !== id)) }
+      : {}
+  return (
+    <Framed active={state === 'notices' ? 'files' : 'locations'} last={last} shell={shell}>
+      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} />}
+      {state === 'notices' && <FilesView path={['照片', '2024']} filter={{ query: '', problemsOnly: false }} onFilter={() => {}} entries={photos2024} offline={offlineNotice} onOpenDir={() => {}} onSelect={() => {}} onAction={(a) => setLast(a)} />}
+      {state === 'loading' && <div className="fs"><PageHead title="存储位置" lead="" /><Loading what="存储位置列表" /></div>}
+      {state === 'failed' && <div className="fs"><PageHead title="存储位置" lead="" /><LoadFailed what="存储位置列表" error="常驻进程返回 500：元数据库被另一个进程锁着（database is locked）。" onRetry={() => setLast('重试')} /></div>}
+    </Framed>
   )
 }
 

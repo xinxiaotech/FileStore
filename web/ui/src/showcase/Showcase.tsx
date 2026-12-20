@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsMac, mountsWindows } from '../fixtures/m
 import { settingsData, settingsRemote } from '../fixtures/settings'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
-import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, TasksStory } from './stories'
+import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadConflictDialog } from '../views/FileDialogs'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
@@ -142,6 +142,10 @@ const stories: Story[] = [
   { id: 'mnt-mac', group: '挂载', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
+  { id: 'shell-lost', group: '通用', title: '连不上常驻进程', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
+  { id: 'shell-notices', group: '通用', title: '操作结果', desc: '页面顶部列出刚做的操作的结果：成功的几秒后自己消失，失败的写明原因，留着直到关掉（点“关闭”试试）。', el: <ShellStory state="notices" /> },
+  { id: 'page-loading', group: '通用', title: '读取中', desc: '', el: <ShellStory state="loading" /> },
+  { id: 'page-load-failed', group: '通用', title: '读取失败', desc: '写明读的是什么、服务端给的原因，可以重试。', el: <ShellStory state="failed" /> },
   { id: 'dlg-ni', group: '通用', title: '未实现（带原因和替代做法）', desc: '点了后端还没有的操作时弹出，只说明现在做不了。', bare: true, el: <NotImplementedDialog feature="下线存储位置" reason="（这里写为什么还没有，示意文字）" alternative="（这里写现在能用的替代做法；没有就不写）" autoFocus={false} onClose={noop} /> },
   { id: 'dlg-ni-min', group: '通用', title: '未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="编辑文件标签" autoFocus={false} onClose={noop} /> },
   { id: 'dlg-ni-live', group: '通用', title: '未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('编辑文件标签')}>编辑标签</button><NotImplementedHost /></div></div> },

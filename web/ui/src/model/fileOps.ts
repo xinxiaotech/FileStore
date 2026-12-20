@@ -52,3 +52,15 @@ export interface DownloadProblem {
   locations: string[]
 }
 
+/** 页面顶部的操作结果：成功的几秒后自己消失，失败的留着直到关掉。 */
+export interface Notice {
+  id: string
+  kind: 'ok' | 'bad'
+  text: string
+}
+
+/**
+ * 网页和常驻进程的连接。lost：连续几次请求失败，可能进程已停止或网络断了；
+ * 页面上的数据停在 lastOk 那一刻。
+ */
+export type Connection = { state: 'ok' } | { state: 'lost'; lastOk: number; retrying: boolean }
