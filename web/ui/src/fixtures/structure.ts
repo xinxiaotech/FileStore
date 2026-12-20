@@ -86,7 +86,10 @@ function infoOf(t: TileDetail): TileInfo {
     const v = (vis.get(sl.seq) ?? []).reduce((n, [a, b]) => n + b - a, 0)
     const o = t.objects.find((x) => x.id === sl.objectId)
     const ok = o?.replicas.some((r) => r.status === 'online')
-    if (v > 0) (ok ? (up += v) : (down += v))
+    if (v > 0) {
+      if (ok) up += v
+      else down += v
+    }
     hidden += sl.length - v
     total += sl.length
   }
