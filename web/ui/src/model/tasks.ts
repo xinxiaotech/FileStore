@@ -10,8 +10,12 @@ export interface RunningTask {
 }
 
 export interface ReclaimPreview {
+  /** 宽限期：保护还持有旧元数据的读者。 */
   graceHours: number
-  rows: { what: string; itemCount: number; bytes: number }[]
+  /** 租约：保护进行中的写入和复制，由操作自己续期。 */
+  leaseMinutes: number
+  /** itemCount、bytes 是已到期的；notDue 是还没到期、这次会排除的记录数。 */
+  rows: { what: string; itemCount: number; bytes: number; notDue: number }[]
   /** 因为位置离线而暂时无法处理的待删除项。 */
   blocked: { location: string; itemCount: number } | null
 }

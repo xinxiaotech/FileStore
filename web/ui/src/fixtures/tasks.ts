@@ -12,10 +12,11 @@ export const tasksBusy: TasksData = {
   idle: ['整理：空闲', '回收：下次 02:00'],
   reclaim: {
     graceHours: 24,
+    leaseMinutes: 5,
     rows: [
-      { what: '被覆盖、截断的旧 object', itemCount: 2114, bytes: 18.2 * GiB },
-      { what: '已撤销的副本', itemCount: 812, bytes: 6.4 * GiB },
-      { what: '崩溃遗留（宽限期内）', itemCount: 155, bytes: 2.1 * GiB },
+      { what: '被覆盖、截断的旧 object', itemCount: 2114, bytes: 18.2 * GiB, notDue: 340 },
+      { what: '已撤销的副本', itemCount: 812, bytes: 6.4 * GiB, notDue: 96 },
+      { what: '中断的写入和复制留下的', itemCount: 155, bytes: 2.1 * GiB, notDue: 4 },
     ],
     blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },

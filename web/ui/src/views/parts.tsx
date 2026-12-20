@@ -157,7 +157,7 @@ export function CountField(p: { label: string; value: Count; min: number; onChan
 }
 
 /** 数字框：空表示没填（null）。 */
-function NumberBox(p: { value: number | null; onChange?: (v: number | null) => void; label: string; width?: number; min?: number }) {
+export function NumberBox(p: { value: number | null; onChange?: (v: number | null) => void; label: string; width?: number; min?: number }) {
   return (
     <input
       type="number"
