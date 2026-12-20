@@ -21,12 +21,10 @@ export interface FileDetailViewProps {
   /** 回到文件列表（所在目录）。 */
   onBack: () => void
   onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'delete', name: string) => void
-  /** 清掉某个键的“手动设为无”，让规则重新管它。 */
-  onRestoreLabel?: (key: string) => void
 }
 
 /** 单独的文件详情页：左边是放置、副本等基本信息，右边是只读的存储结构。 */
-export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, colorBy, onColorBy, onVerify, onBack, onAction, onRestoreLabel }: FileDetailViewProps) {
+export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, colorBy, onColorBy, onVerify, onBack, onAction }: FileDetailViewProps) {
   const dir = d.path.slice(0, d.path.lastIndexOf('/')) || '/'
   return (
     <div className="fs">
@@ -38,7 +36,7 @@ export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, col
         <div className="stack">
           <Card title="基本信息">
             <div className="stack" style={{ gap: 14 }}>
-              <LabelsBlock d={d} sources onRestore={onRestoreLabel} />
+              <LabelsBlock d={d} sources />
               <PolicyBlock d={d} />
               <PlacementBlock d={d} />
               <ReplicaBlock d={d} />

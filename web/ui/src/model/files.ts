@@ -61,8 +61,6 @@ export interface FileLabel {
   note: string
   /** 打这个标签的规则已被删除；标签保留，sourceName 仍是规则原来设在的目录。 */
   ruleDeleted?: boolean
-  /** 手动设为无：规则本会打上这个键，被用户移除了，规则不再打回来。 */
-  removed?: boolean
 }
 
 /** 策略的一个部分现在用的值，以及它来自哪里。 */
@@ -81,7 +79,7 @@ export interface FileDetail {
   /** 没有就不显示。 */
   minCopies?: MinCopiesRow
   replicas: ReplicaRow[]
-  /** 文件标签，以及被“手动设为无”的键。 */
+  /** 文件标签。 */
   labels: FileLabel[]
   /** 策略五部分各自的生效值和来源。 */
   policy: PolicySource[]

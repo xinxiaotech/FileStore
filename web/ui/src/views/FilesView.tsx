@@ -204,13 +204,12 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
 }
 
 /**
- * 文件标签。顺序：手动的、规则打的、打它的规则已删除的；不起作用的（已手动移除）默认折叠。
+ * 文件标签。顺序：手动的、规则打的、打它的规则已删除的。
  * sources：逐个写出来源（完整详情页用）；不写时只给规则打的加一个小“规则”（边栏用）。
  */
-export function LabelsBlock({ d, sources, onRestore }: { d: FileDetail; sources?: boolean; onRestore?: (key: string) => void }) {
+export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }) {
   const rank = (l: FileLabel) => (!l.byRule ? 0 : l.ruleDeleted ? 2 : 1)
-  const active = d.labels.filter((l) => !l.removed).sort((a, b) => rank(a) - rank(b))
-  const removed = d.labels.filter((l) => l.removed)
+  const labels = [...d.labels].sort((a, b) => rank(a) - rank(b))
   const text = (l: FileLabel) => (l.value ? `${l.key}=${l.value}` : l.key)
   const source = (l: FileLabel) =>
     l.byRule
@@ -219,10 +218,10 @@ export function LabelsBlock({ d, sources, onRestore }: { d: FileDetail; sources?
   return (
     <div>
       <div className="label">文件标签</div>
-      {active.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      {labels.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
       {sources ? (
         <div className="stack" style={{ gap: 8 }}>
-          {active.map((l) => (
+          {labels.map((l) => (
             <div className="row" key={l.key} style={{ gap: 8 }}>
               <TagChip>{text(l)}</TagChip>
               <span className="muted">{source(l)}</span>
@@ -231,22 +230,8 @@ export function LabelsBlock({ d, sources, onRestore }: { d: FileDetail; sources?
         </div>
       ) : (
         <div className="row" style={{ gap: 6 }}>
-          {active.map((l) => <TagChip key={l.key} rule={l.byRule}>{text(l)}</TagChip>)}
+          {labels.map((l) => <TagChip key={l.key} rule={l.byRule}>{text(l)}</TagChip>)}
         </div>
-      )}
-      {removed.length > 0 && (
-        <details className="tags-off">
-          <summary className="muted">{`已手动移除 ${removed.length} 个`}</summary>
-          <div className="stack" style={{ gap: 8, marginTop: 8 }}>
-            {removed.map((l) => (
-              <div className="row" key={l.key} style={{ gap: 8 }}>
-                <TagChip off>{l.key}</TagChip>
-                {sources && <span className="muted">{source(l)}</span>}
-                {onRestore && <button type="button" className="btn small" onClick={() => onRestore(l.key)}>恢复由规则管理</button>}
-              </div>
-            ))}
-          </div>
-        </details>
       )}
     </div>
   )
