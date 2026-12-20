@@ -38,7 +38,8 @@ export interface FilesViewProps {
   /** 列表的筛选：按名字搜索、只看有问题的。 */
   filter: { query: string; problemsOnly: boolean }
   onFilter: (f: { query: string; problemsOnly: boolean }) => void
-  onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'delete' | 'mkdir' | 'upload', name?: string) => void
+  /** rules：打开目录的新文件规则。 */
+  onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'rules' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
 
 export function FilesView(p: FilesViewProps) {
@@ -117,10 +118,16 @@ export function FilesView(p: FilesViewProps) {
                   <div style={{ fontWeight: 600, fontSize: 15, wordBreak: 'break-all' }}>{selectedDir.name}</div>
                   <span className="muted">目录 · {health(selectedDir.health).text}</span>
                 </div>
-                <div className="row">
-                  <button type="button" className="btn primary" onClick={() => p.onEnter?.(selectedDir.name)}>打开</button>
-                  <button type="button" className="btn" onClick={() => p.onAction('rename', selectedDir.name)}>改名</button>
-                  <button type="button" className="btn danger" onClick={() => p.onAction('delete', selectedDir.name)}>删除</button>
+                <div className="stack" style={{ gap: 8 }}>
+                  <div className="row">
+                    <button type="button" className="btn primary" onClick={() => p.onEnter?.(selectedDir.name)}>打开</button>
+                    <button type="button" className="btn" onClick={() => p.onAction('rename', selectedDir.name)}>改名</button>
+                    <button type="button" className="btn" onClick={() => p.onAction('move', selectedDir.name)}>移动</button>
+                  </div>
+                  <div className="row">
+                    <button type="button" className="btn" onClick={() => p.onAction('rules', selectedDir.name)}>新文件规则…</button>
+                    <button type="button" className="btn danger" style={{ marginLeft: 'auto' }} onClick={() => p.onAction('delete', selectedDir.name)}>删除</button>
+                  </div>
                 </div>
               </div>
             </Card>
@@ -231,14 +238,22 @@ export function MetaBlock({ d }: { d: FileDetail }) {
   return <Kv label={64} rows={[['所有者', `${d.owner} · ${d.mode}`]]} />
 }
 
-export function ActionBar({ d, onAction }: { d: FileDetail; onAction: Action }) {
-  return (
-    <div className="row">
+/** stacked：窄的边栏里分两行，删除靠右，免得按钮参差折行。 */
+export function ActionBar({ d, onAction, stacked }: { d: FileDetail; onAction: Action; stacked?: boolean }) {
+  const main = (
+    <>
       <button type="button" className="btn primary" onClick={() => onAction('download', d.name)}>下载</button>
       <button type="button" className="btn" onClick={() => onAction('rename', d.name)}>改名</button>
       <button type="button" className="btn" onClick={() => onAction('move', d.name)}>移动</button>
-      <button type="button" className="btn" onClick={() => onAction('labels', d.name)}>编辑标签</button>
-      <button type="button" className="btn danger" onClick={() => onAction('delete', d.name)}>删除</button>
+    </>
+  )
+  const labels = <button type="button" className="btn" onClick={() => onAction('labels', d.name)}>编辑标签</button>
+  const del = <button type="button" className="btn danger" style={stacked ? { marginLeft: 'auto' } : undefined} onClick={() => onAction('delete', d.name)}>删除</button>
+  if (!stacked) return <div className="row">{main}{labels}{del}</div>
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      <div className="row">{main}</div>
+      <div className="row">{labels}{del}</div>
     </div>
   )
 }
@@ -255,7 +270,7 @@ function FileDetailPanel({ d, onAction, onOpenDetail }: { d: FileDetail; onActio
       {d.structure && onOpenDetail && (
         <p style={{ margin: 0 }}><a href="#detail" onClick={(e) => { e.preventDefault(); onOpenDetail() }}>查看完整详情（存储结构）→</a></p>
       )}
-      <ActionBar d={d} onAction={onAction} />
+      <ActionBar d={d} onAction={onAction} stacked />
     </div>
   )
 }
