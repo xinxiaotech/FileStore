@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { errorText } from '../api'
 import { getFileDetail, getTile, listDir, pathOf, toFileDetail } from '../api/files'
+import { getVerify, verifyControl } from '../api/verify'
 import { takeIntent, useApp } from '../app'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
 import { filterEntries, type FileFilter, type OfflineNotice } from '../model/files'
 import { firstWritten } from '../model/structure'
+import type { VerifyRun } from '../model/verify'
 import { navigate, routeHash } from '../route'
 import { UploadConflictDialog, UploadPanel } from '../views/FileDialogs'
+import type { ColorBy } from '../views/BlobStructure'
 import { FileDetailView } from '../views/FileDetailView'
+import type { VerifyAction } from '../views/VerifyPanel'
 import { FilesView } from '../views/FilesView'
 import { LoadFailed, Loading, Note, PageHead } from '../views/parts'
 import { useFileOps, type FileChange } from './fileOps'
@@ -169,8 +174,43 @@ function DirPage({ path }: { path: string[] }) {
   )
 }
 
+/**
+ * 一个文件的核对状态：进行中每秒读一次进度，否则 5 秒一次（核对在常驻进程里跑，可能是别的窗口开始的）。
+ * tileCount 还不知道时不读。
+ */
+function useVerify(path: string[], tileCount: number | undefined): { data?: VerifyRun; reload: () => void } {
+  const key = JSON.stringify([path, tileCount ?? null])
+  const [state, setState] = useState<{ key: string; data: VerifyRun }>()
+  const [turn, setTurn] = useState(0)
+  useEffect(() => {
+    const [p, n] = JSON.parse(key) as [string[], number | null]
+    if (n === null) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = () => {
+      getVerify(p, n).then(
+        (data) => {
+          if (stopped) return
+          setState({ key, data })
+          timer = setTimeout(tick, data.phase === 'running' ? 1000 : 5000)
+        },
+        () => {
+          if (!stopped) timer = setTimeout(tick, 5000)
+        },
+      )
+    }
+    tick()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [key, turn])
+  const reload = useCallback(() => setTurn((t) => t + 1), [])
+  return { data: state?.key === key ? state.data : undefined, reload }
+}
+
 function FileDetailPage({ path }: { path: string[] }) {
-  const { now } = useApp()
+  const { now, notify } = useApp()
   const dir = path.slice(0, -1)
   const name = path[path.length - 1]
   // 读它所在的目录：改名要查重名，移动从这个目录开始选。
@@ -185,6 +225,26 @@ function FileDetailPage({ path }: { path: string[] }) {
   const tileIndex = picked === null ? undefined : picked !== undefined && structure && picked < structure.tiles.length ? picked : structure ? firstWritten(structure) : undefined
   const tile = useLoad(() => (tileIndex === undefined ? Promise.resolve(undefined) : getTile(path, tileIndex)), [path, tileIndex], 5000)
   const back = () => navigate('files', dir)
+
+  // 核对：进行中每秒读一次进度，否则跟着别的数据一起重读。核对在常驻进程里跑，离开这一页再回来还在。
+  const tileCount = structure?.tiles.length
+  const verify = useVerify(path, tileCount)
+  // 格子按什么着色：没选过时，有核对结果就按核对状态，否则按能不能读。
+  const [colorPicked, setColorPicked] = useState<ColorBy>()
+  const colorBy = colorPicked ?? (verify.data && verify.data.phase !== 'idle' ? 'verify' : 'read')
+  const reloadVerify = verify.reload
+  const reloadTile = tile.reload
+  const onVerify = (a: VerifyAction) => {
+    if (tileCount === undefined) return
+    verifyControl(path, a, tileCount).then(
+      () => {
+        setColorPicked(undefined)
+        reloadVerify()
+        reloadTile()
+      },
+      (e: unknown) => notify('bad', `${a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '关闭核对结果'}失败：${errorText(e)}`),
+    )
+  }
 
   // 地址指的是一个目录：换到它的列表。
   useEffect(() => {
@@ -234,7 +294,10 @@ function FileDetailPage({ path }: { path: string[] }) {
         tile={tile.data?.index === tileIndex ? tile.data : undefined}
         onSelectTile={(i) => setPicked(i ?? null)}
         now={now}
-        verifyPending
+        verify={verify.data}
+        colorBy={colorBy}
+        onColorBy={setColorPicked}
+        onVerify={onVerify}
         onBack={back}
         onAction={ops.act}
       />

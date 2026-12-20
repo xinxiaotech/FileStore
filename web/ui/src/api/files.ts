@@ -2,6 +2,7 @@ import { ApiError, get, post, query, reportConnection } from '../api'
 import type { DownloadProblem } from '../model/fileOps'
 import type { FileDetail, FileEntry, Health } from '../model/files'
 import type { BlobStructure, Readable, TileDetail, TileInfo } from '../model/structure'
+import type { ReplicaCheck } from '../model/verify'
 import { clauseText } from '../views/clause'
 
 /** `/api/ls` 的一项。 */
@@ -172,7 +173,7 @@ interface ApiTile {
   offset: number
   length: number
   slices: { seq: number; start: number; length: number; objectId: string; objectOffset: number }[]
-  objects: { id: string; size: number; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null }[] }[]
+  objects: { id: string; size: number; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[] }[]
 }
 
 /** 一个 tile 的细节：slice 的叠层、它们指向的 object 和各份副本。 */
@@ -188,7 +189,7 @@ export async function getTile(path: string[], index: number): Promise<TileDetail
       size: o.size,
       checksumAlgo: o.checksumAlgo,
       liveBytes: o.liveBytes,
-      replicas: o.replicas.map((x) => ({ location: x.location, status: x.available ? 'online' : 'offline', verifiedAt: x.verifiedAt })),
+      replicas: o.replicas.map((x) => ({ location: x.location, status: x.available ? 'online' : 'offline', verifiedAt: x.verifiedAt, check: x.check ?? undefined })),
     })),
   }
 }
