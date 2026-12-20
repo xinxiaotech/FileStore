@@ -18,6 +18,8 @@ export interface PolicyViewProps {
   draftTarget?: 'binding' | 'fs'
   /** 正在编辑的是哪条绑定，例如“第 3 条”；新建时为空。 */
   draftLabel?: string
+  /** 正在编辑的绑定的 id（文件系统级设置是 'fs'），表格里高亮这一行；新建时为空。 */
+  draftId?: string
   /** 正在编辑的绑定按当前存储位置算出的提示，例如持久性窗口、没有写缓存却同时写 0 份；没有就是空。 */
   draftNotes?: DraftNote[]
   preview?: PolicyPreview
@@ -77,7 +79,7 @@ export function PolicyView(p: PolicyViewProps) {
   const set = <K extends keyof BindingDraft>(k: K, v: BindingDraft[K]) => d && p.onDraft({ ...d, [k]: v })
   const find = (name: string) => p.replicaRequirements.find((x) => x.name === name)
   const fs = p.draftTarget === 'fs'
-  const offText = fs ? '不设置：用内置默认。' : '不设置：由排在后面的绑定或文件系统级设置决定。'
+  const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.fsLevel.builtin[k]}）。` : '不设置：由排在后面的绑定或文件系统级设置决定。')
   const options = p.replicaRequirements.map((x) => ({ value: x.name, label: x.name }))
   const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
   const orphans = p.newFileRules.filter((x) => x.orphanedAt !== undefined)
@@ -131,13 +133,13 @@ export function PolicyView(p: PolicyViewProps) {
                 <thead>
                   <tr>
                     <th>顺序</th><th>文件标签</th>
-                    {PARTS.map((x) => <th key={x.key}>{x.label}</th>)}
+                    {PARTS.map((x) => <th key={x.key} style={{ minWidth: 76 }}>{x.label}</th>)}
                     <th>命中的文件</th><th />
                   </tr>
                 </thead>
                 <tbody>
                   {p.bindings.map((r, i) => (
-                    <tr key={r.id}>
+                    <tr key={r.id} className={d && p.draftId === r.id ? 'selected' : undefined}>
                       <td>
                         <div className="row" style={{ flexWrap: 'nowrap', gap: 4 }}>
                           <b style={{ minWidth: 14 }}>{i + 1}</b>
@@ -156,7 +158,7 @@ export function PolicyView(p: PolicyViewProps) {
                       <td><button type="button" className="btn small" onClick={() => p.onEdit(r.id)}>编辑</button></td>
                     </tr>
                   ))}
-                  <tr>
+                  <tr className={d && p.draftId === 'fs' ? 'selected' : undefined}>
                     <td><b>最后</b></td>
                     <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
                     {PARTS.map((x) => (
@@ -181,16 +183,16 @@ export function PolicyView(p: PolicyViewProps) {
             <div className="stack">
               {!fs && <TagsField label="文件标签条件" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
-                <PartSwitch offText={offText} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
+                <PartSwitch offText={offText('placement')} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个副本要求" value={d.placement} options={options} onChange={(v) => set('placement', v)} />
                   <Picked of={find(d.placement)} />
                 </PartSwitch>
-                <PartSwitch offText={offText} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
-                  <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入时达到它才回报；淘汰缓存、回收多余的副本都不会让副本少于它。" />
+                <PartSwitch offText={offText('minCopies')} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
+                  <CountField label="至少保有几份" min={1} value={d.minCopies} onChange={(v) => set('minCopies', v)} hint="“全部”是预期位置能凑出的份数。持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份，例如同一块盘的两个分区。" />
-                  <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
+                  <Note kind="info">大于预期位置最多能凑出的份数时，按能凑出的算。但存储位置离线或写满、一时凑不够时不会自动降低，写入会失败。</Note>
                 </PartSwitch>
-                <PartSwitch offText={offText} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
+                <PartSwitch offText={offText('read')} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
                   <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={(v) => set('readCache', v)} hint="读到的数据不在所选副本要求的存储位置上时，在后台按它建缓存副本，过了有效期淘汰。" />
                   {d.readCache && (
                     <>
@@ -199,8 +201,8 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                <PartSwitch offText={offText} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
-                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
+                <PartSwitch offText={offText('write')} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
+                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就算写好，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
                   {d.writeCache && (
                     <>
@@ -209,42 +211,43 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                <PartSwitch offText={offText} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
+                <PartSwitch offText={offText('form')} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
                   <SizeField label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
                   <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
                   <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                 </PartSwitch>
               </div>
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
+              {p.preview && (
+                <div className="stack preview" style={{ gap: 14 }}>
+                  <div className="label">保存后会怎样</div>
+                  {p.preview.conflict && <Note kind="warn">{p.preview.conflict}</Note>}
+                  {p.preview.space && !p.preview.space.ok && <Note kind="bad">{p.preview.space.text}</Note>}
+                  {p.preview.fewerCopies && <Note kind="warn">{p.preview.fewerCopies}</Note>}
+                  <div className="grid4">
+                    <div><div className="muted">受影响的文件</div><div className="big">{p.preview.fileCount.toLocaleString()}</div></div>
+                    <div>
+                      <div className="muted">要复制</div>
+                      <div className="big">{p.preview.copyBytes ? size(p.preview.copyBytes) : '不用复制'}</div>
+                      {p.preview.moves.length > 0 && <div className="muted">{p.preview.moves.join('；')}</div>}
+                    </div>
+                    <div>
+                      <div className="muted">要回收</div>
+                      <div className="big">{p.preview.reclaimBytes ? size(p.preview.reclaimBytes) : '没有'}</div>
+                      {p.preview.reclaimFrom.length > 0 && <div className="muted">{`多出的副本，在 ${p.preview.reclaimFrom.join('、')} 上`}</div>}
+                    </div>
+                    <div><div className="muted">目标空间</div><div style={{ marginTop: 6 }}>{p.preview.space ? <Chip kind={p.preview.space.ok ? 'ok' : 'bad'}>{p.preview.space.ok ? p.preview.space.text : '不足'}</Chip> : <span className="muted">不用复制</span>}</div></div>
+                  </div>
+                  <Note kind="info">新写入马上按新的绑定放；已有的文件保存后会尽快做一次全量调和来搬。新副本建好之前，旧副本不会删。</Note>
+                </div>
+              )}
+
               <div className="row">
                 {p.onDelete && !fs && <button type="button" className="btn danger" onClick={p.onDelete}>删除这条绑定</button>}
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancel}>取消</button>
                 <button type="button" className="btn primary" disabled={p.draftNotes?.some((x) => x.kind === 'bad')} onClick={p.onSave}>保存</button>
               </div>
-            </div>
-          </Card>
-        )}
-
-        {p.preview && (
-          <Card title="保存前预览">
-            <div className="stack" style={{ gap: 14 }}>
-              {p.preview.conflict && <Note kind="warn">{p.preview.conflict}</Note>}
-              <div className="grid4">
-                <div><div className="muted">受影响的文件</div><div className="big">{p.preview.fileCount.toLocaleString()}</div></div>
-                <div>
-                  <div className="muted">要复制</div>
-                  <div className="big">{p.preview.copyBytes ? size(p.preview.copyBytes) : '不用复制'}</div>
-                  {p.preview.moves.length > 0 && <div className="muted">{p.preview.moves.join('；')}</div>}
-                </div>
-                <div>
-                  <div className="muted">要回收</div>
-                  <div className="big">{p.preview.reclaimBytes ? size(p.preview.reclaimBytes) : '没有'}</div>
-                  {p.preview.reclaimFrom.length > 0 && <div className="muted">{`多出的副本，在 ${p.preview.reclaimFrom.join('、')} 上`}</div>}
-                </div>
-                <div><div className="muted">目标空间</div><div style={{ marginTop: 6 }}>{p.preview.space ? <Chip kind={p.preview.space.ok ? 'ok' : 'bad'}>{p.preview.space.text}</Chip> : <span className="muted">不用复制</span>}</div></div>
-              </div>
-              <Note kind="info">新写入马上按新的绑定放；已有的文件保存后会尽快做一次全量调和来搬。新副本建好之前，旧副本不会删。</Note>
             </div>
           </Card>
         )}
@@ -256,7 +259,7 @@ export function PolicyView(p: PolicyViewProps) {
               <div key={x.name} className="row" style={{ padding: '12px 0', borderBottom: '1px solid var(--line-soft)', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 16 }}>
                 <div style={{ flex: '0 0 96px' }}>
                   <div className="row-title">{x.name}</div>
-                  <span className="muted">{x.usedBy ? `${x.usedBy} 处在用` : '没有用到'}</span>
+                  <span className="muted">{x.usedBy.length ? x.usedBy.map((u) => <div key={u}>{u}</div>) : '没有用到'}</span>
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}><ClauseList clauses={x.clauses} /></div>
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
@@ -295,7 +298,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
       {clauses.map((r, i) => (
         <div key={i}>
           <div>{clauseText(r)}</div>
-          {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip>}
+          <Matched c={r} />
         </div>
       ))}
     </div>
@@ -316,18 +319,18 @@ function ReplicaRequirementEditor({ d, onChange, onSave, onCancel, onDelete }: {
             <div style={{ flex: '1 1 160px' }}><Field label="这个标签相同的至多一份" mono value={r.spreadBy} onChange={(v) => edit(i, { spreadBy: v })} placeholder="例如 disk；留空不限" /></div>
             <button type="button" className="btn" disabled={d.clauses.length === 1} title={d.clauses.length === 1 ? '至少要有一个条目' : undefined} onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
           </div>
-          {r.matched.length ? <span className="muted">现在匹配：{r.matched.join('、')}</span> : <Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip>}
+          <Matched c={r} />
         </div>
       ))}
       <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。</Note>
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
-        {onDelete && <button type="button" className="btn danger" disabled={d.usedBy > 0} onClick={onDelete}>删除这个副本要求</button>}
+        {onDelete && <button type="button" className="btn danger" disabled={d.usedBy.length > 0} onClick={onDelete}>删除这个副本要求</button>}
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" onClick={onCancel}>取消</button>
         <button type="button" className="btn primary" onClick={onSave}>保存</button>
       </div>
-      {onDelete && d.usedBy > 0 && <span className="muted">还有 {d.usedBy} 处在用（预期位置、读缓存或写缓存），改掉这些引用后才能删除。</span>}
+      {onDelete && d.usedBy.length > 0 && <span className="muted">{`还在用：${d.usedBy.join('、')}。改掉这些引用后才能删除。`}</span>}
     </div>
   )
 }
@@ -337,6 +340,20 @@ function PlacementState({ s, files }: { s: BindingRow['placement']; files: numbe
   if (s == null) return <span className="muted" title="这条绑定没有设置预期位置">—</span>
   if (files === 0) return <Chip kind="mute">还没有文件</Chip>
   if (s.state === 'met') return <Chip kind="ok">已达成</Chip>
-  if (s.state === 'met-unavailable') return <Chip kind="warn">{`已达成 · ${s.files.toLocaleString()} 个文件有副本暂不可用`}</Chip>
+  if (s.state === 'met-unavailable') {
+    return (
+      <>
+        <Chip kind="warn">已达成 · 部分暂不可用</Chip>
+        {s.files < files && <span className="muted">{`其中 ${s.files.toLocaleString()} 个文件有副本暂不可用`}</span>}
+      </>
+    )
+  }
   return <Chip kind="warn">{`${s.files.toLocaleString()} 个文件未达成`}</Chip>
+}
+
+/** 条目现在匹配到的存储位置。选择器留空时匹配任意存储位置，新加的条目在算出匹配之前也这样说。 */
+function Matched({ c }: { c: ReplicaRequirementClause }) {
+  if (!c.selector.trim()) return <span className="muted">没写条件：任意存储位置都符合</span>
+  if (!c.matched.length) return <Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip>
+  return <span className="muted">现在匹配：{c.matched.join('、')}</span>
 }

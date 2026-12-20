@@ -14,7 +14,7 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
   const removedRule = p.labels.filter((l) => l.byRule && !rows.some((r) => r.key === l.key))
   return (
     <Dialog
-      title={`编辑标签：${p.name}`}
+      title={`编辑“${p.name}”的标签`}
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" onClick={() => p.onSave(rows, note)}>保存</button></>}
     >
       <TagsField label="文件标签" tags={rows} onChange={setRows} valueOptional extra={(t) => byRule(t) ? <span className="muted">规则</span> : null} />
@@ -40,7 +40,7 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; labelledFiles: numb
   const edit = (i: number, patch: { extensions?: string; labels?: Tag[] }) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   return (
     <Dialog
-      title={`新文件规则：${p.rules.dir}`}
+      title={`编辑“${p.rules.dir}”的新文件规则`}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>

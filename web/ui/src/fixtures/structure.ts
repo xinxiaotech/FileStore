@@ -137,7 +137,7 @@ function make(name: string, path: string, size: number, cond: Spec['cond']): Blo
       { part: '保底份数', value: '1 份', from: '内置默认' },
       { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
       { part: '写策略', value: '同时写全部', from: '内置默认' },
-      { part: '存储形态', value: 'object 最大 64 MiB', from: '内置默认' },
+      { part: '存储形态', value: 'object 最大 8 MiB', from: '内置默认' },
     ],
     placement: [
       {
@@ -151,10 +151,10 @@ function make(name: string, path: string, size: number, cond: Spec['cond']): Blo
     minCopies: { text: '1 份', need: 1, have: minHave, cached: 0 },
     replicas: [
       { location: SEAGATE, role: 'persistent', status: 'online', note: '持久' },
-      { location: WD, role: 'persistent', status: 'offline', note: '持久 · 离线' },
+      { location: WD, role: 'persistent', status: 'offline', note: '持久 · 离线 3 天' },
     ],
   }
-  const health: FileEntry['health'] = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2 }
+  const health: FileEntry['health'] = downCount ? { state: 'partly-unreadable' } : { state: 'ok', have: minHave, need: 2, unavailable: minHave - minOnline }
   return { detail, tile: b.tile, health }
 }
 

@@ -10,15 +10,17 @@ export interface TasksViewProps {
   onPauseAll: () => void
   onMaintain: (what: 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'check-repair' | 'orphans') => void
   onBoost: (level: BoostLevel) => void
+  /** 打开一个文件的详情（受影响的文件）。 */
+  onOpenFile: (path: string) => void
 }
 
 const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
-  { id: 'none', name: '关闭', desc: '只把并发的写入合并成一次落盘，不改变任何保证' },
-  { id: 'delay', name: '延迟落盘', desc: 'fsync、关闭先返回，后台成批落盘。崩溃后回到较早的一致状态，只丢最近一段写入' },
+  { id: 'none', name: '关闭', desc: '正常写入：程序得知写好时，数据已经存到盘上' },
+  { id: 'delay', name: '延迟落盘', desc: '程序得知写好时数据可能还在内存里，后台成批存到盘上。崩溃或断电后回到较早的一致状态，丢最近一段写入' },
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
 
-export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoost }: TasksViewProps) {
+export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoost, onOpenFile }: TasksViewProps) {
   const c = d.check
   const boostName = useId()
   return (
@@ -50,7 +52,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           <Card title="回收" right={<Chip kind="info">默认只预览</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">
-                {`只处理已到期的记录。宽限期 ${d.reclaim.graceHours} 小时，让可能还持有旧元数据的读者读完；租约 ${d.reclaim.leaseMinutes} 分钟，保护进行中的写入和复制。默认只预览，不删除。`}
+                {`只清理已到期的旧数据。不再用的数据会多留 ${d.reclaim.graceMinutes} 分钟（宽限期），免得正在读的程序读到一半失败；正在写入和复制的数据有 ${d.reclaim.leaseMinutes} 分钟的租约保护。默认只预览，不删除。`}
               </span>
               <table style={{ minWidth: 0 }}>
                 <thead><tr><th>类别</th><th>已到期</th><th>可释放</th><th>未到期（排除）</th></tr></thead>
@@ -66,7 +68,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               </div>
             </div>
           </Card>
-          <Card title="完整性检查" right={<Chip kind="mute">{c.at ? `上次 ${span(now - c.at)}前` : '从未检查'}</Chip>}>
+          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 发现丢失' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。</span>
               <div className="grid4">
@@ -75,9 +77,14 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
                 ))}
               </div>
               <span className="muted">上面按副本计。</span>
-              {c.lostObjects > 0 && <Note kind="bad"><b>{c.lostObjects} 个 object 丢失</b>：没有任何一份好副本，也没有接入不上的副本，数据已无法找回，只能从备份恢复。先检查元数据库是否完好，再下结论。</Note>}
+              {c.lostObjects > 0 && (
+                <Note kind="bad">
+                  <b>{c.lostObjects} 个 object 丢失</b>：没有任何一份好副本，也没有接入不上的副本，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再从备份找回下面这些文件、重新上传覆盖它们。
+                  <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
+                </Note>
+              )}
               {c.repairable > 0 && <Note kind="info">{c.repairable} 份损坏或丢失的副本可以修复（它们的 object 另有一份好副本）：移除坏副本的记录、文件交给待删除，再由调和器补回。</Note>}
-              {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
+              {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本接入不上（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
                 <button type="button" className="btn" onClick={() => onMaintain('check-repair')}>检查并修复</button>
@@ -86,7 +93,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
           </Card>
         </div>
         <div className="grid2">
-          <Card title="加速模式" right={<Pending state="待决定">范围与时限</Pending>}>
+          <Card title="加速模式" right={<Pending state="待决定">范围、时限与未落盘上限</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <Note kind="warn">临时放松持久性，换取小文件批量写入的速度（解压、编译、批量导入）。默认关闭，随时可关；关闭时先把未落盘的数据落盘并报告结果。</Note>
               <div role="radiogroup" aria-label="加速模式">
@@ -121,25 +128,25 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
 }
 
 /** 用更短的宽限期执行回收：必须显式确认，并说明正在读取的文件会读失败。 */
-export function ShortenGraceDialog(p: { graceHours: number; onCancel: () => void; onConfirm: (hours: number) => void }) {
-  const [hours, setHours] = useState<number | null>(1)
+export function ShortenGraceDialog(p: { graceMinutes: number; onCancel: () => void; onConfirm: (minutes: number) => void }) {
+  const [minutes, setMinutes] = useState<number | null>(1)
   const [ok, setOk] = useState(false)
-  const valid = hours != null && hours >= 0 && hours < p.graceHours
+  const valid = minutes != null && minutes >= 0 && minutes < p.graceMinutes
   return (
     <Dialog
       title="用更短的宽限期回收"
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn danger-fill" disabled={!valid || !ok} onClick={() => hours != null && p.onConfirm(hours)}>确认回收</button>
+          <button type="button" className="btn danger-fill" disabled={!valid || !ok} onClick={() => minutes != null && p.onConfirm(minutes)}>确认回收</button>
         </>
       }
     >
-      <span className="muted">{`现在的宽限期是 ${p.graceHours} 小时。只对这一次回收生效，不改设置。`}</span>
+      <span className="muted">{`现在的宽限期是 ${p.graceMinutes} 分钟。只对这一次回收生效，不改设置。`}</span>
       <div className="row" style={{ alignItems: 'center', gap: 8 }}>
         <span>这次用</span>
-        <NumberBox label="这次用的宽限期（小时）" width={72} min={0} value={hours} onChange={setHours} />
-        <span>小时</span>
+        <NumberBox label="这次用的宽限期（分钟）" width={72} min={0} value={minutes} onChange={setMinutes} />
+        <span>分钟</span>
       </div>
       <Note kind="bad">宽限期内的旧数据可能还有读者在读。提前删掉，正在读这些数据的程序会读失败；重新打开文件后可以再读，不会丢数据。</Note>
       <Check label="我知道正在读的文件可能会读失败" checked={ok} onChange={setOk} />

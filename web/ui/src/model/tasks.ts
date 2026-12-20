@@ -11,7 +11,7 @@ export interface RunningTask {
 
 export interface ReclaimPreview {
   /** 宽限期：保护还持有旧元数据的读者。 */
-  graceHours: number
+  graceMinutes: number
   /** 租约：保护进行中的写入和复制，由操作自己续期。 */
   leaseMinutes: number
   /** itemCount、bytes 是已到期的；notDue 是还没到期、这次会排除的记录数。 */
@@ -28,11 +28,14 @@ export interface CheckResult {
   unreachable: number
   /** 没有任何好副本、也没有接入不上的副本的 object：数据已无法找回。 */
   lostObjects: number
+  /** 丢失的 object 涉及的文件路径。 */
+  lostFiles: string[]
   /** 上次检查是什么时候（毫秒时间戳）。 */
   at: number | null
   /** 损坏或丢失的副本里，这个 object 另有一份好副本、因而可以修复的。 */
   repairable: number
-  unreachableLocation: string | null
+  /** 接入不上的副本所在的存储位置（离线或暂时读不出来）。 */
+  unreachableLocations: string[]
 }
 
 export type BoostLevel = 'none' | 'delay' | 'memory'

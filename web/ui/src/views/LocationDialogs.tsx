@@ -43,7 +43,7 @@ export function TakeOfflineDialog(p: {
       ) : (
         <Note kind="info">所有数据在别处都有副本，下线不会让任何文件读不到。</Note>
       )}
-      <span className="muted">系统会停止向它路由读写，等进行中的操作结束；超时会提示，不强行中断。</span>
+      <span className="muted">系统会停止读写它，先等进行中的操作结束；等太久会提示你，不会强行中断。</span>
       {risky && (
         <label className="check">
           <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
@@ -72,8 +72,8 @@ export function ForceRemoveDialog(p: { l: LocationInfo; onCancel: () => void; on
       }
     >
       <Note kind="bad">
-        它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除会丢掉这里的副本记录，之后{' '}
-        <b>{p.l.uniqueFileCount.toLocaleString()} 个文件</b>永久读不到。
+        它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
+        <b>{p.l.uniqueFileCount.toLocaleString()} 个文件</b>在 FileStore 里将永久读不到。
       </Note>
       <label className="field">
         <span>输入名称确认</span>
@@ -83,7 +83,6 @@ export function ForceRemoveDialog(p: { l: LocationInfo; onCancel: () => void; on
         <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
         <span>我明白这些数据将无法找回，已确认备份</span>
       </label>
-      <span className="muted">移除不删除这块盘上的文件，只是不再管理它。</span>
     </Dialog>
   )
 }
@@ -289,7 +288,7 @@ export function RemoveDialog(p: { l: LocationInfo; onCancel: () => void; onConfi
       title={`移除“${p.l.name}”`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name} onClick={p.onConfirm}>移除</button></>}
     >
-      <span className="muted">{`“${p.l.name}”已排空。移除只是不再管理它，存储位置里的文件不会被删除；目录里的身份标记也保留，要把这个目录再用作存储位置，先自己删掉它。`}</span>
+      <span className="muted">{`“${p.l.name}”已排空。移除只是不再管理它，存储位置里的文件不会被删除。`}</span>
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
     </Dialog>
   )

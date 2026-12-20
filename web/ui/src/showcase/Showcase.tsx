@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
-import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
+import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
@@ -56,7 +56,7 @@ function InfoTipShowcase() {
 }
 
 const stories: Story[] = [
-  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
+  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、检查发现损坏。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
@@ -84,20 +84,20 @@ const stories: Story[] = [
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '意图只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
-  { id: 'pol-edit', group: '放置策略', title: '编辑绑定：只设置预期位置', desc: '其余四部分关着，由后面的绑定或文件系统级设置决定。保存前预览。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
+  { id: 'pol-edit', group: '放置策略', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：持久副本变少时单独提醒，有一份在离线的盘上所以暂时不回收。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
   { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecordingOffsite} label="第 3 条" preview={previewNoSpace} /> },
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
   { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动分四组，按子目录汇总；“覆盖非规则的标签”默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
   { id: 'apply-nothing', group: '放置策略', title: '对已有文件应用：没有要改的', desc: '', el: <ApplyRulesStory data={applyNothing} /> },
-  { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；回报时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
+  { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；写好时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；检查发现损坏（可修复）和接入不上。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
-  { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份可修复；另外 2 个 object 没有好副本，已丢失。副本的结论和 object 的结论分开写。', el: <TasksStory data={tasksLoss} /> },
+  { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份可修复；另外 2 个 object 没有好副本，已丢失。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
   { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
@@ -116,8 +116,8 @@ const stories: Story[] = [
   },
   { id: 'dlg-offline', group: '对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={[{ what: '/照片/2024/原片/…', fileCount: 612, bytes: 4.2 * GiB }]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain', group: '对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 9340, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”只剩 1 个在线的盘可选。" onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-remove', group: '对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDisk} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain', group: '对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 7710, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”只剩 1 个在线的盘可选。" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-remove', group: '对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force', group: '对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-reject', group: '对话框', title: '上线被拒绝', desc: '身份标记不符。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ name: seagate.name, id: seagate.id }} dir="/mnt/wd8t" onClose={noop} onRetry={noop} /> },
   { id: 'dlg-action', group: '对话框', title: '需要处理（网盘重新登录）', desc: '', bare: true, el: <NeedsActionDialog l={cloud} onAuth={noop} onScan={noop} onLater={noop} onCheck={noop} /> },
@@ -126,7 +126,7 @@ const stories: Story[] = [
   { id: 'dlg-ni-live', group: '对话框', title: '未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('编辑文件标签')}>编辑标签</button><NotImplementedHost /></div></div> },
   { id: 'dlg-rename', group: '对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-edit-tags', group: '对话框', title: '编辑存储位置标签', desc: '逐行写键和值。改动会让匹配变化时，列出变化的条目和要搬的数据，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} plan={{ objectCount: 3102, bytes: 94 * GiB, moves: ['外置盘 WD-8T → 外置盘 Seagate-4T'] }} onCancel={noop} onSave={noop} /> },
-  { id: 'dlg-shorten-grace', group: '对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceHours={24} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-shorten-grace', group: '对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-reserve', group: '对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} global={{ size: { value: 20, unit: 'GiB' }, percent: null }} onCancel={noop} onSave={noop} /> },
   { id: 'part-infotip', group: '部件', title: '说明提示（小“i”）', desc: '用来解释界面里的状态词，触屏和键盘都能用：点一下展开，再点一下、按 Esc、点别处或焦点移走收起；鼠标移上去也会展开。不再只靠浏览器自带的悬停提示。文件详情里 tile 格子的说明（鼠标移上去立即显示）是另一种：格子太多，整个格子区共用一个说明框。', el: <InfoTipShowcase /> },
 ]

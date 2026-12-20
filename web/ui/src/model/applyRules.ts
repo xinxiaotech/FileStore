@@ -64,6 +64,6 @@ export interface ApplyRulesData {
 }
 
 export function changeText(c: LabelChange): string {
-  if (c.to === null) return `${c.key}=${c.from ?? ''} 去掉`
+  if (c.to === null) return `${c.key}：${c.from || '（空）'} → 无`
   return `${c.key}：${c.from === null ? '无' : c.from || '（空）'} → ${c.to || '（空）'}`
 }

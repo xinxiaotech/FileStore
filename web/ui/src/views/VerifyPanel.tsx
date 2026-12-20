@@ -58,6 +58,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
               <Chip kind={counts.missing > 0 ? 'bad' : 'mute'}>丢失 {counts.missing}</Chip>
               <Chip kind={counts.unreachable > 0 ? 'warn' : 'mute'}>接入不上 {counts.unreachable}</Chip>
               {counts.unreachable > 0 && <UnreachableTip />}
+              <span className="muted">按副本计</span>
             </div>
             {phase === 'done' && bad === 0 && counts.unreachable === 0 && <div className="muted">所有副本的大小和校验和都对得上。</div>}
             {counts.unreachable > 0 && (
@@ -90,12 +91,12 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
 
         {lost.size > 0 && (
           <Note kind="bad">
-            <b>{lost.size} 个 object 丢失</b>：没有任何一份完好的副本，也没有接入不上的副本，数据已无法找回，只能从备份恢复；读取这部分文件会失败。不会动任何记录。
+            <b>{lost.size} 个 object 丢失</b>：没有任何一份完好的副本，也没有接入不上的副本，这部分数据已无法找回，读到它（上面列出的 tile）会失败。请从备份找回这个文件，重新上传覆盖它。系统不会自动删除或改动这部分的记录。
           </Note>
         )}
         {waiting.size > 0 && (
           <Note kind="warn">
-            <b>{waiting.size} 个 object 暂时无法修复</b>：读到的副本有问题，另一份所在的存储位置接入不上。等它恢复后再核对；在那之前不会动任何记录。
+            <b>{waiting.size} 个 object 暂时无法修复</b>：读到的副本有问题，另一份所在的存储位置接入不上。等它恢复后再核对；在那之前系统不会删除或改动这些副本的记录。
           </Note>
         )}
 

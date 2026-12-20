@@ -124,15 +124,15 @@ export function writeBlock(l: LocationInfo): string | null {
     case 'draining':
       return '正在排空，不再放入新数据。'
     case 'offline':
-      return '已下线，系统暂停访问它。接回后需要你点“上线”，上线时会核对这块盘的身份标记。'
+      return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'
     case 'enabled':
       break
   }
   switch (l.observation) {
     case 'offline':
-      return '意图是启用，但观察为离线。系统不会自动恢复，接回后需要你点“上线”，上线时会核对这块盘的身份标记。'
+      return '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。'
     case 'needs-action':
-      return '需要处理后才能访问，例如重新登录。'
+      return `${l.lastError ?? '需要你处理'}，处理后才能访问。`
     case 'read-only':
       return '设备本身是只读的。'
     case 'online':

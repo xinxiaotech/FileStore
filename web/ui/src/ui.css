@@ -257,4 +257,4 @@
 
 /* 由几个小控件拼成的字段：数字加单位、保留空间、离线阈值 */
 .fs .compound-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.fs .compound-row .num-box, .fs .compound-row select { width: auto; min-height: 44px; padding: 0 10px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }
+.fs .num-box, .fs .compound-row select { width: auto; min-height: 44px; padding: 0 10px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }

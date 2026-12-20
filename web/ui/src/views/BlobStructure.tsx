@@ -96,6 +96,7 @@ function StructureBody({ s, tile, onSelectTile, now, checks, colorBy = 'read', o
         </div>
       )}
       <div className="row" style={{ gap: 14 }}>
+        <span className="muted">按格子（tile）计：</span>
         <span className="legend"><i className="tile sparse" aria-hidden="true" />没写过 {n((t) => t.sliceCount === 0)}</span>
         {by === 'read' ? (
           <>

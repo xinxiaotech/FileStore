@@ -3,7 +3,8 @@ import type { BlobStructure } from './structure'
 
 /** 一个文件或目录的副本状况，用于列表里的标签。 */
 export type Health =
-  | { state: 'ok'; have: number; need: number }
+  /** 已达成。unavailable：其中有几份在离线或需要处理的存储位置上，暂时读不到（已达成但部分暂不可用）。 */
+  | { state: 'ok'; have: number; need: number; unavailable?: number }
   | { state: 'partial'; have: number; need: number; repairing: boolean }
   | { state: 'unreadable' }
   /** 一部分 object 的副本都在离线或需要处理的存储位置上：文件的状态按最差的 object 算。 */
@@ -27,6 +28,8 @@ export interface PlacementRow {
   online: number
   /** 在线数不足的原因，例如“暂不可用”。 */
   onlineNote?: string
+  /** 有符合条件的存储位置缺少分散用的标签键时的提示，例如“网盘 没有 disk 标签，各算一份”。 */
+  missingKey?: string
 }
 
 /** 保底份数的状况：按计数键去重后现有几份，持久副本和缓存副本都算。 */
@@ -37,6 +40,8 @@ export interface MinCopiesRow {
   have: number
   /** have 里有几份是缓存副本。 */
   cached: number
+  /** 有存储位置缺少计数键时的提示，例如“网盘 没有 disk 标签，各算一份”。 */
+  missingKey?: string
 }
 
 export interface ReplicaRow {

@@ -86,7 +86,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 ['路径', <span className="mono" key="p">{d.metadata.path}</span>],
                 ['大小', size(d.metadata.size)],
                 ['上次备份', d.metadata.lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <Chip kind={backupKind} key="b">{`${span(now - d.metadata.lastBackup)}前`}</Chip>],
-                ['完整性', d.metadata.integrity],
+                ['数据库自检', d.metadata.integrity],
               ]}
             />
             <p style={{ marginBottom: 0 }}><button type="button" className="btn small" onClick={onBackup}>立即备份</button></p>

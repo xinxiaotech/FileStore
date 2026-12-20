@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
 import { detailOk, offlineNotice } from '../fixtures/files'
-import { bindings, draftFs, draftRecording, fsLevel, newFileRules, replicaRequirements } from '../fixtures/policy'
+import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -181,6 +181,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         draft={draft}
         draftTarget={target}
         draftLabel={draft ? label : undefined}
+        draftId={target === 'fs' ? 'fs' : label?.match(/\d+/)?.[0]}
         draftNotes={draft ? notes : undefined}
         preview={draft ? pv : undefined}
         onDraft={setDraft}
@@ -190,7 +191,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
         onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setLast('删除绑定') } : undefined}
-        onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: [] }], usedBy: 0 }); setLast('新建副本要求') }}
+        onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] }); setLast('新建副本要求') }}
         onEditReplicaRequirement={(name) => { setEditing(replicaRequirements.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
         onReplicaRequirementDraft={setEditing}
@@ -209,8 +210,8 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
 export function TasksStory({ data }: { data: TasksData }) {
   const [last, setLast] = useState('')
   return (
-    <Framed active="tasks" badges={{ tasks: 1 }} last={last}>
-      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onBoost={(l) => setLast(`加速模式：${l}`)} />
+    <Framed active="tasks" badges={data.check.corrupt + data.check.missing > 0 ? { tasks: 1 } : {}} last={last}>
+      <TasksView data={data} now={NOW} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} />
     </Framed>
   )
 }
@@ -230,7 +231,7 @@ export function SettingsStory({ data }: { data: SettingsData }) {
   const [defaults, setDefaults] = useState(data.defaults)
   const l = (s: string) => () => setLast(s)
   return (
-    <Framed active="settings" last={last}>
+    <Framed active="settings" daemon={{ ...daemon, web: data.access.listen }} last={last}>
       <SettingsView data={data} now={NOW} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onWebdavHelp={l('WebDAV 使用说明')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
     </Framed>
   )
