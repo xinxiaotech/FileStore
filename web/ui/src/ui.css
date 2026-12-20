@@ -51,6 +51,8 @@
 .fs .chip.mute { color: var(--mute); background: var(--mute-bg); } .fs .chip.mute i { width: 8px; height: 2px; }
 .fs .tag { display: inline-flex; align-items: baseline; gap: 6px; padding: 1px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 12px; line-height: 20px; white-space: nowrap; }
 .fs .tag .tag-src { font-size: 11px; color: var(--muted); }
+.fs .tag .tag-k { color: var(--muted); }
+.fs .tag .tag-v { padding-left: 6px; border-left: 1px solid var(--line); }
 /* 设计期的状态和说明：虚线框、灰字，和运行时的状态、警告区分开 */
 .fs .steps { list-style: none; margin: 0; padding: 0; }
 .fs .chip.pending { color: var(--muted); background: none; border: 1px dashed currentColor; padding: 1px 8px; white-space: normal; }

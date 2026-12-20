@@ -18,10 +18,15 @@ export function Chip({ kind, children }: { kind: Kind; children: ReactNode }) {
  * 标签（键=值）。标签是数据不是状态，所以不带状态标签的形状标记。
  * rule：规则打的，后面加一个小“规则”。
  */
-export function TagChip({ rule, children }: { rule?: boolean; children: ReactNode }) {
+/**
+ * 一个标签（存储位置的或文件的）：键浅色、值正常，中间一条细线，不写等号。
+ * 选择器和文件标签条件是条件，照常写成“键=值”的文字，不用它，免得标签和条件长得一样。
+ */
+export function TagChip({ k, v, rule }: { k: string; v?: string; rule?: boolean }) {
   return (
     <span className="tag">
-      {children}
+      <span className={v ? 'tag-k' : undefined}>{k}</span>
+      {v && <span className="tag-v">{v}</span>}
       {rule && <span className="tag-src">规则</span>}
     </span>
   )

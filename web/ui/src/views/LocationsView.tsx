@@ -21,7 +21,7 @@ function Tags({ tags }: { tags: Record<string, string> }) {
   return (
     <span className="row" style={{ gap: 6 }}>
       {e.map(([k, v]) => (
-        <TagChip key={k}>{`${k}=${v}`}</TagChip>
+        <TagChip key={k} k={k} v={v} />
       ))}
     </span>
   )
@@ -73,8 +73,9 @@ export function LocationsView(p: LocationsViewProps) {
                     <tr key={l.id} className={'pick' + (l.id === p.selectedId ? ' selected' : '')} onClick={() => p.onSelect(l.id)}>
                       <td>
                         <button type="button" className="row-title row-pick" aria-label={`${l.name} 的详情`} aria-pressed={l.id === p.selectedId} onClick={(e) => { e.stopPropagation(); p.onSelect(l.id) }}>{l.name}</button>
-                        <div className="muted">
-                          {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '没有标签'}
+                        <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                          <span className="muted">{l.driver}</span>
+                          <Tags tags={l.tags} />
                         </div>
                       </td>
                       <td><DesiredChip l={l} /></td>

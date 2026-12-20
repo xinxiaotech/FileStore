@@ -214,7 +214,6 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
 export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }) {
   const rank = (l: FileLabel) => (!l.byRule ? 0 : l.ruleDeleted ? 2 : 1)
   const labels = [...d.labels].sort((a, b) => rank(a) - rank(b))
-  const text = (l: FileLabel) => (l.value ? `${l.key}=${l.value}` : l.key)
   const source = (l: FileLabel) =>
     l.byRule
       ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
@@ -227,14 +226,14 @@ export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }
         <div className="stack" style={{ gap: 8 }}>
           {labels.map((l) => (
             <div className="row" key={l.key} style={{ gap: 8 }}>
-              <TagChip>{text(l)}</TagChip>
+              <TagChip k={l.key} v={l.value} />
               <span className="muted">{source(l)}</span>
             </div>
           ))}
         </div>
       ) : (
         <div className="row" style={{ gap: 6 }}>
-          {labels.map((l) => <TagChip key={l.key} rule={l.byRule}>{text(l)}</TagChip>)}
+          {labels.map((l) => <TagChip key={l.key} k={l.key} v={l.value} rule={l.byRule} />)}
         </div>
       )}
     </div>
