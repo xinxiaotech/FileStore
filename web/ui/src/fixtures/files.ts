@@ -13,7 +13,8 @@ export const photos2024: FileEntry[] = [
   file('IMG_2042.CR3', 29.8 * MiB, { state: 'partial', have: 1, need: 2, repairing: true }),
   file('IMG_2043.CR3', 30.2 * MiB, { state: 'unreadable' }),
   file('IMG_2044.CR3', 28.1 * MiB, { state: 'ok', have: 2, need: 2, unavailable: 1 }),
-  file('旅行日志.md', 12 * 1024, { state: 'cache-only' }),
+  // 手动加了“用途=录制”，按第 4 条绑定只写写缓存，持久副本还在复制。
+  file('vlog 12-14.mp4', 1.2 * 1024 * MiB, { state: 'cache-only' }),
   file('全景.jpg', 86.7 * MiB, { state: 'partly-unreadable' }),
 ]
 
