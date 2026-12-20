@@ -232,3 +232,13 @@
 
 /* 遮罩：盖住整个页面，把对话框摆在中间 */
 .fs-overlay { position: fixed; inset: 0; z-index: 50; background: rgba(29, 34, 39, .45); display: flex; align-items: center; justify-content: center; padding: 16px; }
+
+/* 逐行编辑标签 */
+.fs .tags-field { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.fs .tags-head > span { font-weight: 500; }
+.fs .tags-grid { display: grid; grid-template-columns: minmax(0, 2fr) 12px minmax(0, 3fr) auto auto; gap: 8px; align-items: center; }
+.fs .tags-col { font-size: 12px; margin-bottom: -4px; }
+.fs .tags-grid input { min-height: 44px; padding: 0 12px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); min-width: 0; }
+.fs .tags-grid input.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.fs .tags-grid input[aria-invalid='true']:not(:placeholder-shown), .fs .tags-grid input[aria-invalid='true']:focus { border-color: var(--bad); }
+.fs .tags-err { grid-column: 1 / -1; color: var(--bad); font-size: 12px; }

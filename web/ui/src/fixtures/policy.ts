@@ -37,11 +37,11 @@ export const replicaRequirements: ReplicaRequirement[] = [
 ]
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: '类型=封面', parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, status: { kind: 'ok', text: '达成' } },
-  { id: '2', condition: '重要度=高', parts: { placement: '保留', minCopies: '2 份，按 disk 计' }, fileCount: 20312, status: { kind: 'ok', text: '达成' } },
-  { id: '3', condition: '类型=原始录像', parts: { placement: '只存一份' }, fileCount: 912, status: { kind: 'warn', text: '37 个未达成' } },
-  { id: '4', condition: '用途=录制', parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, status: { kind: 'ok', text: '达成' } },
-  { id: '5', condition: '用途=导入', parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, status: { kind: 'ok', text: '还没有文件' } },
+  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, status: { kind: 'ok', text: '达成' } },
+  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '保留', minCopies: '2 份，按 disk 计' }, fileCount: 20312, status: { kind: 'ok', text: '达成' } },
+  { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { placement: '只存一份' }, fileCount: 912, status: { kind: 'warn', text: '37 个未达成' } },
+  { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, status: { kind: 'ok', text: '达成' } },
+  { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, status: { kind: 'ok', text: '还没有文件' } },
 ]
 
 export const fsLevel: FsLevelSettings = {
@@ -60,13 +60,13 @@ export const newFileRules: NewFileRules[] = [
   {
     dir: '/录播',
     rules: [
-      { extensions: '.ts, .flv', labels: ['类型=原始录像', '用途=录制'], fileCount: 912 },
-      { extensions: '.jpg, .png', labels: ['类型=封面'], fileCount: 1840 },
-      { extensions: '', labels: ['重要度=高'], fileCount: 4120 },
+      { extensions: '.ts, .flv', labels: [{ key: '类型', value: '原始录像' }, { key: '用途', value: '录制' }], fileCount: 912 },
+      { extensions: '.jpg, .png', labels: [{ key: '类型', value: '封面' }], fileCount: 1840 },
+      { extensions: '', labels: [{ key: '重要度', value: '高' }], fileCount: 4120 },
     ],
   },
-  { dir: '/照片', rules: [{ extensions: '', labels: ['重要度=高'], fileCount: 16192 }] },
-  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: ['类型=镜像'], fileCount: 37 }] },
+  { dir: '/照片', rules: [{ extensions: '', labels: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
+  { dir: '/下载/整理中', orphanedAt: Date.UTC(2024, 10, 20), rules: [{ extensions: '.iso, .img', labels: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
 ]
 
 /** 失效的规则很多：界面把它们折叠起来。 */
@@ -75,12 +75,12 @@ export const manyOrphans: NewFileRules[] = [
   ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
     dir,
     orphanedAt: Date.UTC(2024, 6 + i, 3),
-    rules: [{ extensions: '', labels: ['用途=临时'], fileCount: 12 * (i + 1) }],
+    rules: [{ extensions: '', labels: [{ key: '用途', value: '临时' }], fileCount: 12 * (i + 1) }],
   })),
 ]
 
 export const draftRecording: BindingDraft = {
-  condition: '类型=原始录像',
+  condition: [{ key: '类型', value: '原始录像' }],
   setPlacement: true,
   placement: '只存一份',
   setMinCopies: false,
@@ -102,7 +102,7 @@ export const draftRecording: BindingDraft = {
 /** 编辑文件系统级设置：预期位置和读策略设置过，其余三部分用内置默认。没有文件标签条件。 */
 export const draftFs: BindingDraft = {
   ...draftRecording,
-  condition: '',
+  condition: [],
   setPlacement: true,
   placement: '保留',
   setRead: true,
@@ -116,7 +116,7 @@ export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: tr
 /** 写回缓存：同时写 0 份持久副本，写缓存写成就回报，有持久性窗口。 */
 export const draftWriteCache: BindingDraft = {
   ...draftRecording,
-  condition: '用途=录制',
+  condition: [{ key: '用途', value: '录制' }],
   setPlacement: false,
   setWrite: true,
   concurrentCopies: 0,

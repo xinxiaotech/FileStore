@@ -1,3 +1,5 @@
+import type { Tag } from './tag'
+
 /** 放置策略页的数据形状：绑定、副本要求、文件系统级设置、新文件规则。 */
 
 /** 份数：一个数字，或“全部”（all）。“全部”在副本要求条目里是符合条件的每个存储位置各一份，在保底份数、同时写几份持久副本里是能达到的上限。 */
@@ -53,7 +55,7 @@ export interface PolicyParts {
 export interface BindingRow {
   id: string
   /** 文件标签条件，写成 键=值；多个用逗号隔开，全部符合才命中。 */
-  condition: string
+  condition: Tag[]
   parts: PolicyParts
   /** 带着符合条件的标签的文件数。 */
   fileCount: number
@@ -77,7 +79,7 @@ export interface NewFileRules {
   rules: {
     /** 扩展名条件，多个用逗号隔开，例如“.ts, .flv”；空表示任何普通文件。 */
     extensions: string
-    labels: string[]
+    labels: Tag[]
     /** 带着这条规则打的标签的文件数。 */
     fileCount: number
   }[]
@@ -85,7 +87,7 @@ export interface NewFileRules {
 
 /** 正在编辑的绑定。五个部分各有一个开关：关着表示这条绑定不管这一部分。 */
 export interface BindingDraft {
-  condition: string
+  condition: Tag[]
   setPlacement: boolean
   /** 预期位置用的副本要求的名字。 */
   placement: string
