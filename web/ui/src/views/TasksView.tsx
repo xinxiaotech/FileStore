@@ -79,8 +79,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
               {c.unreachable > 0 && <Note kind="warn">{c.unreachable.toLocaleString()} 个副本在离线的 {c.unreachableLocation} 上，没核对。让它上线后再查。</Note>}
               <div className="row">
                 <button type="button" className="btn primary" onClick={() => onMaintain('check')}>检查</button>
-                <button type="button" className="btn" onClick={() => onMaintain('check-repair')} disabled={c.repairable === 0 && c.corrupt === 0}>检查并修复</button>
-                {c.repairable === 0 && c.corrupt === 0 && <span className="muted">上次检查没有发现可修复的副本</span>}
+                <button type="button" className="btn" onClick={() => onMaintain('check-repair')}>检查并修复</button>
               </div>
             </div>
           </Card>
