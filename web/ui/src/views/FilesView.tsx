@@ -51,7 +51,9 @@ export interface FilesViewProps {
 export function FilesView(p: FilesViewProps) {
   const selectedDir = p.entries.find((e) => e.name === p.selected && e.kind === 'dir')
   // 后端还没有副本状况时，在表头标一次“未实现”，不在每一行里标。
-  const noHealth = p.entries.some((e) => !e.health)
+  // 副本状况后端还没有时在表头标出来：文件的没有就整列标；只有目录的没有（目录里有没有未达成、离线的数据）就只标目录的汇总。
+  const noFileHealth = p.entries.some((e) => e.kind === 'file' && !e.health)
+  const noDirHealth = p.entries.some((e) => e.kind === 'dir' && !e.health)
   return (
     <div className="fs">
       <PageHead title="文件" lead="浏览、上传、下载和整理。离线存储位置上的数据会灰显，名字、大小和属性照常可看。">
@@ -83,7 +85,7 @@ export function FilesView(p: FilesViewProps) {
           <Card>
             <div className="table-wrap">
               <table>
-                <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>副本状态{noHealth && <> <Pending state="未实现" /></>}</th></tr></thead>
+                <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>副本状态{noFileHealth ? <> <Pending state="未实现" /></> : noDirHealth && <> <Pending state="未实现">目录的汇总</Pending></>}</th></tr></thead>
                 <tbody>
                   {p.entries.length === 0 && (
                     <tr><td colSpan={4} className="muted">{p.filter.query.trim() || p.filter.problemsOnly ? '没有符合筛选条件的文件或目录。' : '这个目录是空的。点“上传”或把文件拖进来。'}</td></tr>

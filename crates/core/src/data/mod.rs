@@ -9,6 +9,7 @@ mod check;
 mod compact;
 mod error;
 mod extents;
+mod inspect;
 mod reconcile;
 mod resolve;
 
@@ -35,6 +36,10 @@ pub use check::CheckReport;
 pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
+pub use inspect::{
+    BlobStructure, ClauseStatus, ObjectDetail, PlacementStatus, Readable, ReplicaInfo,
+    ReplicaLocation, SliceInfo, TileDetail, TileSummary,
+};
 pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
 

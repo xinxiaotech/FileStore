@@ -925,3 +925,183 @@ fn a_verified_record_for_a_removed_replica_is_dropped_without_error() {
     assert_eq!(m.layer.flush_verified(), 0);
     assert_eq!(m.layer.flush_verified(), 0);
 }
+
+// ---- 只读的查看：存储结构和放置状态 ----
+
+#[test]
+fn structure_lists_written_tiles_their_slices_objects_and_replicas() {
+    use crate::data::Readable;
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    // 20 字节跨两个 tile（16 + 4），object 上限 6 字节：第一个 tile 三个 object，第二个一个。
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+
+    let s = m.layer.blob_structure(id).unwrap();
+    assert_eq!((s.length, s.tile_size, s.max_object_size), (20, 16, 6));
+    let shape: Vec<_> = s.tiles.iter().map(|t| (t.index, t.slice_count)).collect();
+    assert_eq!(shape, vec![(0, 3), (1, 1)]);
+    assert!(s.tiles.iter().all(|t| t.readable == Readable::All));
+
+    let t0 = m.layer.tile_detail(id, 0).unwrap();
+    assert_eq!((t0.offset, t0.length), (0, 16));
+    assert_eq!(t0.slices.len(), 3);
+    assert_eq!(t0.objects.len(), 3);
+    for o in &t0.objects {
+        assert_eq!(o.live_bytes, o.size);
+        assert_eq!(o.replicas.len(), 2);
+        assert!(
+            o.replicas
+                .iter()
+                .all(|r| r.available && !r.cache && r.verified_at.is_none())
+        );
+    }
+    // 最后一个 tile 不满。
+    let t1 = m.layer.tile_detail(id, 1).unwrap();
+    assert_eq!((t1.offset, t1.length, t1.slices.len()), (16, 4, 1));
+    assert_eq!(t1.slices[0].start, 0);
+
+    // 覆盖写：新的 slice 叠在上面，被遮住的 object 仍被引用的字节数变少。
+    m.layer.write_at(id, 2, b"XX").unwrap();
+    m.layer.flush(id).unwrap();
+    let t0 = m.layer.tile_detail(id, 0).unwrap();
+    assert_eq!(t0.slices.len(), 4);
+    assert!(t0.slices.windows(2).all(|w| w[0].seq < w[1].seq));
+    let top = t0.slices.last().unwrap();
+    assert_eq!((top.start, top.length), (2, 2));
+    assert!(t0.objects.iter().any(|o| o.live_bytes == o.size - 2));
+
+    // 检查通过之后，副本带上最后核对时间。
+    m.layer.check(false).unwrap();
+    let now = m.clock.now().0;
+    let t0 = m.layer.tile_detail(id, 0).unwrap();
+    assert!(
+        t0.objects
+            .iter()
+            .flat_map(|o| &o.replicas)
+            .all(|r| r.verified_at == Some(now))
+    );
+
+    assert!(matches!(
+        m.layer.blob_structure(BlobId([9; 16])),
+        Err(DataError::BlobNotFound)
+    ));
+}
+
+#[test]
+fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locations() {
+    use crate::data::Readable;
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+
+    // 还没有数据：没有东西要放，算达成。
+    let empty = m.layer.placement_status(id).unwrap();
+    assert_eq!((empty.object_count, empty.readable), (0, Readable::All));
+    assert_eq!((empty.clauses[0].needed, empty.clauses[0].have), (2, 2));
+
+    m.layer.write_at(id, 0, b"0123456789").unwrap();
+    m.layer.flush(id).unwrap();
+    let ok = m.layer.placement_status(id).unwrap();
+    assert_eq!(ok.object_count, 2);
+    let c = &ok.clauses[0];
+    assert_eq!((c.needed, c.have, c.available), (2, 2, 2));
+    assert_eq!(ok.readable, Readable::All);
+    assert_eq!(ok.replicas.len(), 2);
+    assert!(
+        ok.replicas
+            .iter()
+            .all(|r| r.object_count == 2 && r.available)
+    );
+
+    // 一个存储位置离线：副本还算有，但只有一份读得到；数据仍然可读。
+    m.set_offline(0, true);
+    let one = m.layer.placement_status(id).unwrap();
+    let c = &one.clauses[0];
+    assert_eq!((c.needed, c.have, c.available), (2, 2, 1));
+    assert_eq!(one.readable, Readable::All);
+    assert!(one.unreadable_at.is_empty());
+
+    // 都离线：读不到，并指出副本在哪些存储位置上。
+    m.set_offline(1, true);
+    let none = m.layer.placement_status(id).unwrap();
+    assert_eq!(none.readable, Readable::None);
+    assert_eq!(none.unreadable_object_count, 2);
+    assert_eq!(none.unreadable_at, vec![lid(0), lid(1)]);
+    m.set_offline(0, false);
+    m.set_offline(1, false);
+
+    // 要求三份而只有两个存储位置：缺一份。
+    m.set_policy(copies(3));
+    let short = m.layer.placement_status(id).unwrap();
+    let c = &short.clauses[0];
+    assert!(c.have < c.needed, "{c:?}");
+
+    // 一个 object 丢了一份副本：按最差的 object 算。
+    m.set_policy(copies(2));
+    let (object, _) = m.replicas().into_iter().next().unwrap();
+    m.meta
+        .with(|c| {
+            c.execute(
+                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
+                rusqlite::params![object.0.as_slice(), lid(0).0.as_slice()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let worst = m.layer.placement_status(id).unwrap();
+    assert_eq!((worst.clauses[0].needed, worst.clauses[0].have), (2, 1));
+}
+
+#[test]
+fn a_file_with_data_on_an_offline_location_is_partly_readable_tile_by_tile() {
+    use crate::data::Readable;
+    let m = Multi::new(2, copies(1));
+    let id = m.layer.create().unwrap();
+    // 第一个 tile 写到 loc0，第二个 tile 写到 loc1。
+    m.edit_location(1, |l| l.desired = DesiredState::ReadOnly);
+    m.layer.write_at(id, 0, b"aaaa").unwrap();
+    m.layer.flush(id).unwrap();
+    m.edit_location(1, |l| l.desired = DesiredState::Enabled);
+    m.edit_location(0, |l| l.desired = DesiredState::ReadOnly);
+    m.layer.write_at(id, 16, b"bbbb").unwrap();
+    m.layer.flush(id).unwrap();
+    m.edit_location(0, |l| l.desired = DesiredState::Enabled);
+
+    m.set_offline(0, true);
+    let s = m.layer.blob_structure(id).unwrap();
+    let readable: Vec<_> = s.tiles.iter().map(|t| (t.index, t.readable)).collect();
+    assert_eq!(readable, vec![(0, Readable::None), (1, Readable::All)]);
+    let p = m.layer.placement_status(id).unwrap();
+    assert_eq!(p.readable, Readable::Partial);
+    assert_eq!(p.unreadable_at, vec![lid(0)]);
+    let t0 = m.layer.tile_detail(id, 0).unwrap();
+    assert!(t0.objects[0].replicas.iter().all(|r| !r.available));
+
+    // 被完全遮住的 object 读不到也不影响：把第一个 tile 整个重写到在线的存储位置上。
+    m.layer.write_at(id, 0, b"cccc").unwrap();
+    m.layer.flush(id).unwrap();
+    let s = m.layer.blob_structure(id).unwrap();
+    assert!(s.tiles.iter().all(|t| t.readable == Readable::All));
+    assert_eq!(
+        m.layer.placement_status(id).unwrap().readable,
+        Readable::All
+    );
+}
+
+#[test]
+fn data_that_only_has_cache_replicas_is_reported_until_durable_copies_exist() {
+    let m = Multi::new(4, cached(false, true));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"hello").unwrap();
+    m.layer.flush(id).unwrap();
+    let p = m.layer.placement_status(id).unwrap();
+    assert_eq!((p.object_count, p.cache_only_object_count), (1, 1));
+    assert!(p.replicas.iter().all(|r| r.cache));
+    assert_eq!(p.clauses[0].have, 0);
+
+    m.layer.reconcile().unwrap();
+    let p = m.layer.placement_status(id).unwrap();
+    assert_eq!(p.cache_only_object_count, 0);
+    assert_eq!((p.clauses[0].needed, p.clauses[0].have), (1, 1));
+    assert!(p.replicas.iter().any(|r| r.cache) && p.replicas.iter().any(|r| !r.cache));
+}

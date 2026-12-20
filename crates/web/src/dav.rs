@@ -400,7 +400,7 @@ fn put(fs: &Fs, ctx: &Ctx, req: &mut Request, path: &str) -> R {
     Ok(status(if created { 201 } else { 204 }))
 }
 
-fn rand_u64() -> u64 {
+pub(crate) fn rand_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(

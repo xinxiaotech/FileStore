@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { ApiError, errorText } from '../api'
-import { download, listDir, mkdir, pathOf, remove, rename, type DirEntry } from '../api/files'
+import { download, downloadProblem, du, listDir, mkdir, pathOf, remove, rename, type DirEntry } from '../api/files'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
 import { notImplemented } from '../components/notImplemented'
@@ -86,17 +86,20 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
       return setOp({ kind: 'move', entry, conflict: false, picker: { path: o.dir, dirs: o.entries.filter((e) => e.kind === 'dir').map((e) => e.name) } })
     }
     if (action === 'download') {
-      return download(path, (reason) => setOp({ kind: 'download-failed', problem: { name: entry.name, reason, locations: [] } }))
+      // 先问能不能完整读出来：读不了时说明原因和要接回哪些存储位置，不让浏览器存下半个文件。
+      const failed = (reason: string) => setOp({ kind: 'download-failed', problem: { name: entry.name, reason, locations: [] } })
+      downloadProblem(path).then(
+        (problem) => (problem ? setOp({ kind: 'download-failed', problem }) : download(path, failed)),
+        (e: unknown) => failed(errorText(e)),
+      )
+      return
     }
     if (entry.kind === 'file') {
       return setOp({ kind: 'delete', entry, target: { path: pathOf(path), kind: 'file', bytes: entry.size ?? 0, fileCount: 0, dirCount: 0 } })
     }
-    // 目录：先看一眼里面有没有东西。各层的文件数和总大小接口还没有，非空时不给。
-    listDir(path).then(
-      (l) => {
-        const empty = l.entries.length === 0
-        setOp({ kind: 'delete', entry, target: { path: pathOf(path), kind: 'dir', empty, ...(empty ? { bytes: 0, fileCount: 0, dirCount: 0 } : {}) } })
-      },
+    // 目录：先数一下里面（含各层）有多少东西，给用户看清楚要删掉什么。
+    du(path).then(
+      (n) => setOp({ kind: 'delete', entry, target: { path: pathOf(path), kind: 'dir', empty: n.fileCount + n.dirCount === 0, bytes: n.bytes, fileCount: n.fileCount, dirCount: n.dirCount } }),
       (e: unknown) => notify('bad', `读取 ${pathOf(path)} 失败：${errorText(e)}`),
     )
   }

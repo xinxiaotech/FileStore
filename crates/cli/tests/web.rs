@@ -144,7 +144,86 @@ fn browse_upload_download_delete_and_guard_rails() {
         &[],
         b"",
     );
-    assert_eq!((c, body), (200, payload));
+    assert_eq!((c, body), (200, payload.clone()));
+
+    // 列表里每个文件带副本状况；一份的策略、一个存储位置：已达成。
+    let (_, listing) = http(&addr, "GET", "/api/ls?path=/docs", &[], b"");
+    let listing = String::from_utf8(listing).unwrap();
+    assert!(
+        listing.contains("\"health\":{\"state\":\"ok\",\"need\":1,\"have\":1,\"unavailable\":0"),
+        "{listing}"
+    );
+    // 文件详情：放置状态、副本所在的存储位置、存储结构（5000 字节、tile 1024 字节，5 个 tile）。
+    let file = "/api/file?path=/docs/%E4%B8%AD%20x.bin";
+    let (c, detail) = http(&addr, "GET", file, &[], b"");
+    let detail = String::from_utf8(detail).unwrap();
+    assert_eq!(c, 200, "{detail}");
+    for want in [
+        "\"tile_size\":1024",
+        "\"tile_count\":5",
+        "\"readable\":\"all\"",
+        "\"location\":\"d1\"",
+        "\"needed\":1,\"have\":1,\"available\":1",
+        "\"index\":4,\"slice_count\":1",
+    ] {
+        assert!(detail.contains(want), "缺少 {want}：{detail}");
+    }
+    // 最后一个 tile 不满；object 带校验和算法和各副本。
+    let (c, tile) = http(
+        &addr,
+        "GET",
+        "/api/file/tile?path=/docs/%E4%B8%AD%20x.bin&index=4",
+        &[],
+        b"",
+    );
+    let tile = String::from_utf8(tile).unwrap();
+    assert_eq!(c, 200, "{tile}");
+    assert!(
+        tile.contains("\"offset\":4096,\"length\":904")
+            && tile.contains("\"checksum_algo\":\"CRC32\"")
+            && tile.contains("\"location\":\"d1\""),
+        "{tile}"
+    );
+    // 目录里有多少东西（删除前给用户看）。
+    let (_, du) = http(&addr, "GET", "/api/du?path=/", &[], b"");
+    assert_eq!(
+        String::from_utf8(du).unwrap(),
+        "{\"file_count\":1,\"dir_count\":1,\"bytes\":5000}"
+    );
+    // 下载前的检查：读得到。
+    let (_, check) = http(
+        &addr,
+        "GET",
+        "/api/download/check?path=/docs/%E4%B8%AD%20x.bin",
+        &[],
+        b"",
+    );
+    assert_eq!(String::from_utf8(check).unwrap(), "{\"readable\":true}");
+    // 覆盖上传传到一半断开：旧内容保持原样，不留下临时文件。
+    {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST /api/upload?path=/docs/%E4%B8%AD%20x.bin&overwrite=1 HTTP/1.1\r\nHost: {addr}\r\nX-Requested-With: filestore\r\nContent-Length: 100\r\n\r\nonly ten b"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+    }
+    let (c, body) = http(
+        &addr,
+        "GET",
+        "/api/download?path=/docs/%E4%B8%AD%20x.bin",
+        &[],
+        b"",
+    );
+    assert_eq!((c, body), (200, payload.clone()));
+    let (_, listing) = http(&addr, "GET", "/api/ls?path=/docs", &[], b"");
+    assert!(!String::from_utf8(listing).unwrap().contains(".upload-"));
 
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     let loc = String::from_utf8(loc).unwrap();

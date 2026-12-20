@@ -1,5 +1,8 @@
 import { ApiError, get, post, query, reportConnection } from '../api'
-import type { FileDetail, FileEntry } from '../model/files'
+import type { DownloadProblem } from '../model/fileOps'
+import type { FileDetail, FileEntry, Health } from '../model/files'
+import type { BlobStructure, Readable, TileDetail, TileInfo } from '../model/structure'
+import { clauseText } from '../views/clause'
 
 /** `/api/ls` 的一项。 */
 interface ApiEntry {
@@ -11,12 +14,30 @@ interface ApiEntry {
   /** 毫秒时间戳。 */
   mtime: number
   nlink: number
+  uid: number
+  gid: number
+  /** 普通文件的副本状况；目录和别的东西是 null。 */
+  health: ApiHealth | null
+}
+
+/** 文件的副本状况：各条目加起来需要几份、已有几份（按最差的 object 算），其中几份暂时读不到。 */
+interface ApiHealth {
+  state: 'ok' | 'partial' | 'unreadable' | 'partly-unreadable' | 'cache-only'
+  need: number
+  have: number
+  unavailable: number
+  /** 读不到的部分在哪些存储位置上。 */
+  unreadableAt: string[]
 }
 
 /** 列表的一项，外加详情里要用的权限位。 */
 export interface DirEntry extends FileEntry {
   /** 写成“0644”。 */
   mode: string
+  /** 所有者，写成“UID:GID”。 */
+  owner: string
+  /** 读不到的部分在哪些存储位置上；都读得到时是空的。 */
+  unreadableAt: string[]
 }
 
 /** 一次 `/api/ls`：路径本身，和它是目录时里面的各项（目录在前，再按名字排）。 */
@@ -28,13 +49,29 @@ export interface Listing {
 /** 路径各段 → “/照片/2024”；根目录是“/”。 */
 export const pathOf = (segments: string[]) => '/' + segments.join('/')
 
+/** 接口没有“正在补齐”这个信息（要等任务进度），份数不够时只报份数。 */
+function toHealth(h: ApiHealth): Health {
+  if (h.state === 'ok') return { state: 'ok', have: h.have, need: h.need, unavailable: h.unavailable || undefined }
+  if (h.state === 'partial') return { state: 'partial', have: h.have, need: h.need, repairing: false }
+  return { state: h.state }
+}
+
 /**
- * 接口的一项 → 界面的数据形状。副本状况接口还没有，不给，视图在那里标“未实现”。
+ * 接口的一项 → 界面的数据形状。目录的副本状况（里面有没有未达成、离线的）接口没有，不给。
  * 符号链接和特殊文件界面里没有单独的样子，当文件显示。
  */
 function toEntry(e: ApiEntry): DirEntry {
   const dir = e.kind === 'dir'
-  return { name: e.name, kind: dir ? 'dir' : 'file', size: dir ? null : e.length, mtime: e.mtime, mode: (e.mode & 0o7777).toString(8).padStart(4, '0') }
+  return {
+    name: e.name,
+    kind: dir ? 'dir' : 'file',
+    size: dir ? null : e.length,
+    mtime: e.mtime,
+    mode: (e.mode & 0o7777).toString(8).padStart(4, '0'),
+    owner: `${e.uid}:${e.gid}`,
+    health: e.health ? toHealth(e.health) : undefined,
+    unreadableAt: e.health?.unreadableAt ?? [],
+  }
 }
 
 const collator = new Intl.Collator('zh-CN', { numeric: true })
@@ -55,12 +92,114 @@ export async function stat(path: string[]): Promise<DirEntry | null> {
   }
 }
 
-/**
- * 文件详情：接口现在只有名字、大小和权限位。放置状态、副本所在的存储位置、文件标签、策略来源、所有者的名字、
- * 存储结构都还没有，不给，视图在那里标“未实现”。
- */
+/** 列表里已有的信息拼成的详情：完整的（放置状态、副本、存储结构）读到之前先显示它。 */
 export function toFileDetail(dir: string[], e: DirEntry): FileDetail {
-  return { name: e.name, path: pathOf([...dir, e.name]), size: e.size ?? 0, mode: e.mode }
+  return { name: e.name, path: pathOf([...dir, e.name]), size: e.size ?? 0, mode: e.mode, owner: e.owner }
+}
+
+interface ApiClause {
+  count: number | 'all'
+  /** “键=值,键=值”，空串是任意存储位置。 */
+  selector: string
+  spreadBy: string | null
+  needed: number
+  have: number
+  available: number
+  /** 没有符合选择器的存储位置。 */
+  noMatch: boolean
+  /** 有符合条件的存储位置缺少分散用的标签键。 */
+  spreadKeyMissing: boolean
+}
+
+interface ApiFile {
+  entry: ApiEntry
+  /** 不是普通文件时是 null。 */
+  placement: {
+    objectCount: number
+    clauses: ApiClause[]
+    replicas: { location: string; locationId: string; cache: boolean; available: boolean; objectCount: number }[]
+  } | null
+  structure: {
+    blobId: string
+    length: number
+    tileSize: number
+    maxObjectSize: number
+    compactSliceThreshold: number
+    tileCount: number
+    /** 只有写过的 tile。 */
+    tiles: { index: number; sliceCount: number; readable: Readable; needsCompaction: boolean }[]
+  } | null
+}
+
+/**
+ * 一个文件的完整详情：放置状态、副本所在的存储位置、存储结构。
+ * 文件标签和策略各部分的来源接口还没有，不给，视图在那里标“未实现”。
+ */
+export async function getFileDetail(path: string[]): Promise<FileDetail> {
+  const r = await get<ApiFile>('/api/file', { path: pathOf(path) })
+  const base = toFileDetail(path.slice(0, -1), { ...toEntry(r.entry), name: path[path.length - 1] })
+  const p = r.placement
+  const st = r.structure
+  let structure: BlobStructure | undefined
+  if (st) {
+    // 接口只列写过的 tile；没写过的格子在这里补上。
+    const tiles: TileInfo[] = Array.from({ length: st.tileCount }, (_, index) => ({ index, sliceCount: 0, readable: 'all', fragmented: false }))
+    for (const t of st.tiles) if (t.index < tiles.length) tiles[t.index] = { index: t.index, sliceCount: t.sliceCount, readable: t.readable, fragmented: t.needsCompaction }
+    structure = { blobId: st.blobId, tileSize: st.tileSize, maxObjectSize: st.maxObjectSize, compactAt: st.compactSliceThreshold, tiles }
+  }
+  return {
+    ...base,
+    placement: p?.clauses.map((c) => ({
+      requirement: clauseText({ n: c.count, selector: c.selector, spreadBy: c.spreadBy ?? '' }),
+      need: c.needed,
+      have: c.have,
+      online: c.available,
+      onlineNote: c.noMatch ? '没有符合条件的存储位置' : c.available < c.have ? '其余暂不可用' : undefined,
+      missingKey: c.spreadKeyMissing && c.spreadBy ? `有符合条件的存储位置没有 ${c.spreadBy} 标签，各算一份` : undefined,
+    })),
+    replicas: p?.replicas.map((x) => ({
+      location: x.location,
+      role: x.cache ? 'cache' : 'persistent',
+      status: x.available ? 'online' : 'offline',
+      note: [x.cache ? '缓存' : '持久', x.available ? null : '暂时读不到', x.objectCount < p.objectCount ? `只有 ${x.objectCount} / ${p.objectCount} 个 object` : null].filter(Boolean).join(' · '),
+    })),
+    structure,
+  }
+}
+
+interface ApiTile {
+  index: number
+  offset: number
+  length: number
+  slices: { seq: number; start: number; length: number; objectId: string; objectOffset: number }[]
+  objects: { id: string; size: number; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null }[] }[]
+}
+
+/** 一个 tile 的细节：slice 的叠层、它们指向的 object 和各份副本。 */
+export async function getTile(path: string[], index: number): Promise<TileDetail> {
+  const t = await get<ApiTile>('/api/file/tile', { path: pathOf(path), index })
+  return {
+    index: t.index,
+    offset: t.offset,
+    length: t.length,
+    slices: t.slices,
+    objects: t.objects.map((o) => ({
+      id: o.id,
+      size: o.size,
+      checksumAlgo: o.checksumAlgo,
+      liveBytes: o.liveBytes,
+      replicas: o.replicas.map((x) => ({ location: x.location, status: x.available ? 'online' : 'offline', verifiedAt: x.verifiedAt })),
+    })),
+  }
+}
+
+/** 一个路径下面（含各层）有多少文件、目录和字节；目录本身不算。 */
+export const du = (path: string[]) => get<{ fileCount: number; dirCount: number; bytes: number }>('/api/du', { path: pathOf(path) })
+
+/** 下载前问一下现在能不能完整读出来；不能时给出原因和要接回的存储位置。 */
+export async function downloadProblem(path: string[]): Promise<DownloadProblem | null> {
+  const r = await get<{ readable: boolean; reason?: string; locations?: string[] }>('/api/download/check', { path: pathOf(path) })
+  return r.readable ? null : { name: path[path.length - 1], reason: r.reason ?? '现在读不出来。', locations: r.locations ?? [] }
 }
 
 export const mkdir = (path: string[]) => post('/api/mkdir', { path: pathOf(path) })
@@ -105,11 +244,11 @@ export function upload(path: string[], file: File, o: { overwrite: boolean; onPr
   return { done, abort: () => xhr.abort() }
 }
 
-/** 下载用的隐藏框架留多久：服务端读完文件才开始回应，大文件要等。 */
+/** 下载用的隐藏框架留多久：大文件要传很久，中途出错时还要靠它发现。 */
 const DOWNLOAD_FRAME_MS = 30 * 60_000
 
 /**
- * 让浏览器下载一个文件。接口还没有“下载前先确认读得到”的检查，所以直接请求下载地址，放在一个隐藏的框架里：
+ * 让浏览器下载一个文件（调用前先用 downloadProblem 确认读得到）。请求放在一个隐藏的框架里：
  * 成功时回应是附件，浏览器存成文件，框架里不会载入页面；读不了时服务端回的是错误说明，框架会载入它，
  * 这时把原因交给 onFailed，而不是让浏览器存下或显示一个错误页。
  */

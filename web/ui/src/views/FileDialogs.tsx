@@ -40,7 +40,6 @@ export function UploadPanel(p: {
    * 后端还做不到“先写临时名、传完再改名”时给 true：这时中断、取消或失败会留下没传完的文件，
    * 覆盖时旧内容一开始就没了；在说“保持原样”的地方标“未实现”。
    */
-  notAtomic?: boolean
 }) {
   const active = p.items.filter((i) => i.state === 'queued' || i.state === 'uploading')
   const exists = p.items.filter((i) => i.state === 'exists')
@@ -48,7 +47,6 @@ export function UploadPanel(p: {
   const finished = p.items.filter((i) => i.state === 'done' || i.state === 'skipped').length
   const total = p.items.reduce((n, i) => n + i.size, 0)
   const sent = p.items.reduce((n, i) => n + (i.state === 'done' ? i.size : i.sent), 0)
-  const notAtomic = p.notAtomic && <> <Pending state="未实现">现在中断、取消或失败会留下没传完的文件；覆盖时旧内容一开始就没了</Pending></>
   return (
     <Card
       title="上传"
@@ -70,7 +68,7 @@ export function UploadPanel(p: {
             <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onResolve}>选择覆盖还是跳过…</button></div>
           </Note>
         )}
-        {active.length > 0 && <span className="muted">切到别的页面照常上传；关掉或刷新这个网页，还没传完的文件会中断，已有的同名文件保持原样。{notAtomic}</span>}
+        {active.length > 0 && <span className="muted">切到别的页面照常上传；关掉或刷新这个网页，还没传完的文件会中断，已有的同名文件保持原样。</span>}
         <div>
           {p.items.map((i) => {
             const st = UPLOAD_STATE[i.state]
@@ -97,7 +95,7 @@ export function UploadPanel(p: {
             )
           })}
         </div>
-        {failed.length > 0 && active.length === 0 && <span className="muted">失败的文件没有改动：新文件没有建出来，同名的旧文件保持原样。{notAtomic}</span>}
+        {failed.length > 0 && active.length === 0 && <span className="muted">失败的文件没有改动：新文件没有建出来，同名的旧文件保持原样。</span>}
       </div>
     </Card>
   )
@@ -109,8 +107,6 @@ export function UploadConflictDialog(p: {
   conflicts: UploadConflict[]
   onSkipAll: () => void
   onOverwrite: (ids: string[]) => void
-  /** 后端还做不到“传完之前旧文件保持原样”时给 true，在那句话旁标“未实现”。 */
-  notAtomic?: boolean
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const all = picked.size === p.conflicts.length
@@ -147,7 +143,7 @@ export function UploadConflictDialog(p: {
           </tbody>
         </table>
       </div>
-      <Note kind="bad">覆盖后原来的内容找不回来。上传没传完时，旧文件保持原样。{p.notAtomic && <> <Pending state="未实现">现在覆盖一开始旧内容就没了，没传完也找不回来</Pending></>}</Note>
+      <Note kind="bad">覆盖后原来的内容找不回来。上传没传完时，旧文件保持原样。</Note>
     </Dialog>
   )
 }
