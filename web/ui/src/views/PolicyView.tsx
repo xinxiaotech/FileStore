@@ -188,7 +188,7 @@ export function PolicyView(p: PolicyViewProps) {
                   <Note kind="info">大于预期位置能凑出的份数时按能凑出的算。存储位置离线或写满时不会自动降低：能写的不够时写入失败。</Note>
                 </PartSwitch>
                 <PartSwitch label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
-                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，完全不碰持久存储位置，持久副本由后台从写缓存复制。" />
+                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就回报，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={(v) => set('writeCache', v)} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。" />
                   {d.writeCache && (
                     <>

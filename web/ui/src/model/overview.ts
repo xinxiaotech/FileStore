@@ -18,7 +18,7 @@ export interface OverviewData {
   locationsNote: string
   freeBytes: number
   totalBytes: number
-  /** 只在缓存里、还没落到持久位置的数据。 */
+  /** 只有缓存副本、还没有持久副本的数据。 */
   cacheOnlyBytes: number
   /** 放置要求没有达成的对象数。 */
   unmetObjectCount: number
