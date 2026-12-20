@@ -26,11 +26,12 @@ export const detailOk: FileDetail = {
   placement: [
     { requirement: '2 份，放在 media=hdd，disk 相同的至多一份', need: 2, have: 2, online: 1, onlineNote: '1 份暂不可用' },
   ],
-  minCopies: { text: '2 份，按 disk 计', need: 2, have: 3, cached: 1 },
+  minCopies: { text: '2 份，按 disk 计', need: 2, have: 4, cached: 2 },
   replicas: [
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
     { location: '外置盘 WD-8T', role: 'persistent', status: 'offline', note: '持久 · 离线' },
     { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 12 天后到期' },
+    { location: '网盘', role: 'cache', status: 'needs-action', note: '读缓存 · 网盘需要处理，暂时读不到' },
   ],
   labels: [
     { key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2024, 9, 3), note: '' },
