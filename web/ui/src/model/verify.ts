@@ -1,7 +1,7 @@
-/** 核对单个文件：从文件出发，逐个副本读出并核对大小和校验和。只报告，修复要用户另外确认。 */
+/** 核对单个文件：从文件出发，逐个副本读出并核对大小和校验和。核对完自动修复，规则同整体检查。 */
 
-/** 一份副本的核对状态。removed：修复时已移除这条副本记录，等后台补齐。 */
-export type ReplicaCheck = 'pending' | 'checking' | 'ok' | 'missing' | 'corrupt' | 'unreachable' | 'removed'
+/** 一份副本的核对状态。quarantined：修复时已被隔离（不再算数），等调和器补齐。 */
+export type ReplicaCheck = 'pending' | 'checking' | 'ok' | 'missing' | 'corrupt' | 'unreachable' | 'quarantined'
 
 /**
  * 一格 tile 的核对状态，取这一格里最差的：有问题 > 等待补齐 > 接入不上 > 还没完成 > 全部无误。
@@ -19,7 +19,7 @@ export function worstCheck(states: TileCheck[]): TileCheck {
 export function tileCheckOf(replicas: ReplicaCheck[]): TileCheck {
   const has = (...s: ReplicaCheck[]) => replicas.some((r) => s.includes(r))
   if (has('missing', 'corrupt')) return 'problem'
-  if (has('removed')) return 'refill'
+  if (has('quarantined')) return 'refill'
   if (has('unreachable')) return 'unreachable'
   if (has('checking')) return 'checking'
   if (has('pending')) return has('ok') ? 'checking' : 'pending'
@@ -31,8 +31,8 @@ export interface VerifyProblem {
   objectId: string
   location: string
   state: 'missing' | 'corrupt'
-  /** 这个 object 另有一份当下通过核对的副本，才能修复；否则只能报告。 */
-  repairable: boolean
+  /** 核对完已自动修复（隔离）：这个 object 另有一份当下通过核对的副本。核对还没完成时为 false。 */
+  quarantined: boolean
   /** 不能修复，但这个 object 还有接入不上的副本：可能还在，恢复后再核对。不能修复又不是这种情况的，object 已丢失。 */
   waiting: boolean
 }
@@ -46,7 +46,7 @@ export interface VerifyPlan {
   remote: string[]
 }
 
-export type VerifyPhase = 'idle' | 'running' | 'cancelled' | 'done' | 'repaired'
+export type VerifyPhase = 'idle' | 'running' | 'cancelled' | 'done'
 
 export interface VerifyRun {
   phase: VerifyPhase
@@ -55,13 +55,13 @@ export interface VerifyRun {
   done: number
   /** 按 tile 编号排；没写过的是 null。 */
   tiles: (TileCheck | null)[]
-  /** 已核对的副本按结论计数；修复时已移除的不再计入。 */
+  /** 已核对的副本按结论计数（被隔离的按发现时的结论计）。 */
   counts: { ok: number; corrupt: number; missing: number; unreachable: number }
   /** 接入不上的副本在哪些存储位置上。 */
   unreachableAt: string[]
   problems: VerifyProblem[]
-  /** 修复时移除的副本记录数（phase 为 repaired 时）。 */
-  removed: number
+  /** 核对完自动隔离的副本数。 */
+  quarantined: number
 }
 
 export const REPLICA_CHECK_TEXT: Record<ReplicaCheck, string> = {
@@ -71,7 +71,7 @@ export const REPLICA_CHECK_TEXT: Record<ReplicaCheck, string> = {
   missing: '丢失',
   corrupt: '损坏',
   unreachable: '接入不上',
-  removed: '已移除，等待补齐',
+  quarantined: '已隔离，等待补齐',
 }
 
 export const TILE_CHECK_TEXT: Record<TileCheck, string> = {

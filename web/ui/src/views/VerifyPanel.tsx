@@ -3,7 +3,7 @@ import type { VerifyRun } from '../model/verify'
 import { Card, Chip, Note } from './parts'
 import { UnreachableTip } from './VerifyTips'
 
-export type VerifyAction = 'start' | 'cancel' | 'repair'
+export type VerifyAction = 'start' | 'cancel'
 
 export interface VerifyPanelProps {
   run: VerifyRun
@@ -15,11 +15,11 @@ export interface VerifyPanelProps {
 const SHOWN = 5
 const hex = (id: string) => id.slice(0, 6)
 
-/** 核对单个文件：开始前说明开销，进行中有进度和取消，结束后只报告；修复要用户另外确认。 */
+/** 核对单个文件：开始前说明开销，进行中有进度和取消；核对完自动修复能修的（隔离有问题的副本），其余只报告。 */
 export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
-  const { phase, plan, done, counts, problems, unreachableAt, removed } = run
-  const fixable = problems.filter((p) => p.repairable)
-  const lost = new Set(problems.filter((p) => !p.repairable && !p.waiting).map((p) => p.objectId))
+  const { phase, plan, done, counts, problems, unreachableAt, quarantined } = run
+  // 还没核对完的不下“丢失”的结论：这个 object 剩下的副本可能是好的。
+  const lost = phase === 'done' ? new Set(problems.filter((p) => !p.quarantined && !p.waiting).map((p) => p.objectId)) : new Set<string>()
   const waiting = new Set(problems.filter((p) => p.waiting).map((p) => p.objectId))
   const bad = counts.corrupt + counts.missing
   const percent = plan.replicaCount === 0 ? 0 : Math.round((done / plan.replicaCount) * 100)
@@ -28,7 +28,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
       <div className="stack" style={{ gap: 12 }}>
         {phase === 'idle' && (
           <>
-            <div className="muted">逐个读出这个文件的所有副本，核对大小和校验和。只报告结果，不会改动任何数据。</div>
+            <div className="muted">逐个读出这个文件的所有副本，核对大小和校验和。核对完，损坏或丢失的副本只要它的 object 另有一份好副本，就自动修复：有问题的副本被隔离（不再算数，文件留着），再由调和器补一份；没有好副本的只报告。</div>
             <div>要读出 {plan.replicaCount} 份副本，共 {size(plan.bytes)}。</div>
             {plan.remote.length > 0 && <Note kind="warn">其中 <b>{plan.remote.join('、')}</b> 在网络上，读出会产生流量，也会比较慢。</Note>}
             <div><button type="button" className="btn primary" onClick={() => onAction('start')}>核对这个文件</button></div>
@@ -67,13 +67,13 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
           </>
         )}
 
-        {phase === 'repaired' && removed > 0 && (
-          <Note kind="warn">已移除 {removed} 份有问题的副本记录，等待后台从完好的副本补齐。补齐之前，这些数据的副本数低于预期位置的要求；格子里空心框的就是还在等待补齐的。</Note>
+        {phase === 'done' && quarantined > 0 && (
+          <Note kind="warn">已自动修复 {quarantined} 份有问题的副本：它们被隔离，等待调和器从好副本补齐。补齐之前，这些数据的副本数低于预期位置的要求；格子里空心框的就是还在等待补齐的。被隔离的副本列在任务页，确认后删除。</Note>
         )}
 
         {problems.length > 0 && (
           <div>
-            <div className="label">{phase === 'repaired' ? '仍然有问题的副本' : '有问题的副本'}（{problems.length}）</div>
+            <div className="label">有问题的副本（{problems.length}）</div>
             {problems.slice(0, SHOWN).map((p) => (
               <div className="vprob" key={`${p.objectId}-${p.location}`}>
                 <Chip kind="bad">{p.state === 'missing' ? '丢失' : '损坏'}</Chip>
@@ -82,7 +82,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
                   {' · object '}<span className="mono">{hex(p.objectId)}</span>
                   <span className="muted" style={{ display: 'block' }}>{p.location}</span>
                 </span>
-                <span className="muted">{phase === 'running' ? '' : p.repairable ? '可修复' : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
+                <span className="muted">{phase !== 'done' ? '' : p.quarantined ? '已隔离，等待补齐' : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
               </div>
             ))}
             {problems.length > SHOWN && <div className="muted" style={{ marginTop: 6 }}>还有 {problems.length - SHOWN} 条。</div>}
@@ -100,16 +100,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
           </Note>
         )}
 
-        {phase === 'done' && fixable.length > 0 && (
-          <div className="stack" style={{ gap: 8 }}>
-            <div className="muted">
-              修复会移除有问题的副本记录（物理文件先交给待删除，保留一段宽限期），再由后台从完好的副本补齐。修复前会对这些副本重新核对一次，已经好了的不会被移除。
-            </div>
-            <div><button type="button" className="btn primary" onClick={() => onAction('repair')}>尝试修复 {fixable.length} 份</button></div>
-          </div>
-        )}
-
-        {(phase === 'cancelled' || phase === 'done' || phase === 'repaired') && (
+        {(phase === 'cancelled' || phase === 'done') && (
           <div><button type="button" className="btn" onClick={() => onAction('start')}>重新核对</button></div>
         )}
       </div>
