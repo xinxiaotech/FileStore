@@ -21,7 +21,7 @@ export const tasksBusy: TasksData = {
     blocked: { location: '外置盘 WD-8T', itemCount: 12 },
   },
   check: { good: 118_402, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 9_310, at: NOW - 6 * 24 * 3600_000, repairable: 3, unreachableLocation: '外置盘 WD-8T' },
-  boost: { level: 'none', scope: null, timeLimit: '1 小时后自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
+  boost: { level: 'none', scope: null, timeLimit: '开启后 1 小时自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
     { kind: '记录指向不存在的数据', found: null, handling: '待设计' },

@@ -13,7 +13,7 @@ export function IntentChip({ l }: { l: LocationInfo }) {
 
 /** 存储位置的观察状态：系统看到它现在怎样，触到保留空间时另加一个。 */
 export function ObservationChips({ l, now }: { l: LocationInfo; now: number }) {
-  const since = l.since && l.observation !== 'online' ? ` ${span(now - l.since)}` : ''
+  const since = l.since && l.observation !== 'online' ? ` · 已 ${span(now - l.since)}` : ''
   return (
     <span className="row" style={{ gap: 6 }}>
       <Chip kind={OBS_KIND[l.observation]}>{OBSERVATION_LABEL[l.observation] + since}</Chip>
