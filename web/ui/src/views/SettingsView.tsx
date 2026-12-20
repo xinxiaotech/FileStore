@@ -1,5 +1,5 @@
 import { date, size, span } from '../format'
-import type { SettingsData } from '../model/settings'
+import type { SettingsData, SettingsDefaults } from '../model/settings'
 import { Card, Check, Chip, Field, Kv, Note, PageHead, Pending } from './parts'
 
 export interface SettingsViewProps {
@@ -10,10 +10,15 @@ export interface SettingsViewProps {
   onRestore: () => void
   onSetAuth: () => void
   onStop: () => void
+  /** 正在编辑的全局默认，开始时等于 data.defaults。 */
+  defaults: SettingsDefaults
+  onDefaults: (d: SettingsDefaults) => void
+  /** 保存全局默认；没有改动时按钮不可点。 */
   onSave: () => void
 }
 
-export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSetAuth, onStop, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+  const changed = (Object.keys(f) as (keyof SettingsDefaults)[]).some((k) => f[k] !== d.defaults[k])
   const m = d.metadata
   return (
     <div className="fs">
@@ -84,10 +89,10 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
           </Card>
           <Card title="全局默认">
             <div className="stack" style={{ gap: 14 }}>
-              <Field label="保留空间（全局）" value={d.defaults.reserve} hint="存储位置自己没设置时用它。写绝对值或比例，两种都写取较大者。" />
-              <Field label="判定离线的阈值" value={d.defaults.offlineThreshold} hint="短暂错误由驱动自己重试，不算离线。" />
-              <Check label="离线时通知我" checked={d.defaults.notifyOffline} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
-              <div className="row"><button type="button" className="btn primary" onClick={onSave}>保存</button></div>
+              <Field label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。写绝对值或比例，两种都写取较大者。" />
+              <Field label="判定离线的阈值" value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint="短暂错误由驱动自己重试，不算离线。" />
+              <Check label="离线时通知我" checked={f.notifyOffline} onChange={(v) => onDefaults({ ...f, notifyOffline: v })} hint="外置盘经常离线时，同一块盘不反复提醒（每天最多一次）" />
+              <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>
             </div>
           </Card>
           <Card title="危险操作">
