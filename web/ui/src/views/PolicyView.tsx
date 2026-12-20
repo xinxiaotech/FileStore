@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { size } from '../format'
+import { date, size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
 import { Card, Check, Chip, CountField, Field, Note, PageHead, Pending, Select } from './parts'
 
@@ -81,7 +81,7 @@ export function PolicyView(p: PolicyViewProps) {
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <div className="row">
           <span className="mono row-title">{x.dir}</span>
-          {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${new Date(x.orphanedAt).toISOString().slice(0, 10)} 删除，规则已失效`}</Chip>}
+          {x.orphanedAt !== undefined && <Chip kind="warn">{`目录已于 ${date(x.orphanedAt)} 删除，规则已失效`}</Chip>}
         </div>
         {x.orphanedAt === undefined ? (
           <div className="row">

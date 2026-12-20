@@ -1,4 +1,4 @@
-import { size } from '../format'
+import { date, size } from '../format'
 import type { FileDetail, FileEntry, FileLabel, Health, OfflineNotice } from '../model/files'
 import { Card, Chip, Kv, Note, PageHead, type Kind } from './parts'
 
@@ -21,7 +21,6 @@ function KindIcon({ kind }: { kind: 'dir' | 'file' }) {
   )
 }
 
-const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 
 export interface FilesViewProps {
   /** 路径各段；最后一段是当前目录。 */

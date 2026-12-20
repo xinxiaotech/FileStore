@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { date, dateTime } from '../format'
 import { filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
@@ -135,7 +136,7 @@ export function Showcase() {
   return (
     <div style={{ font: '14px/1.55 "Noto Sans SC", Inter, system-ui, sans-serif', color: '#1d2227', maxWidth: 1280, margin: '0 auto', padding: '32px 24px' }}>
       <h1 style={{ margin: '0 0 6px' }}>界面展示</h1>
-      <p style={{ margin: '0 0 16px', color: '#5a6169' }}>各视图在各种状态下的样子。示意数据，不连接服务。文件系统“{filesystem.name}”，示意时刻 {new Date(NOW).toISOString().slice(0, 16).replace('T', ' ')} UTC。</p>
+      <p style={{ margin: '0 0 16px', color: '#5a6169' }}>各视图在各种状态下的样子。示意数据，不连接服务。文件系统“{filesystem.name}”，示意时刻 {date(NOW)} {dateTime(NOW).slice(6)}（本地时间）。</p>
       <nav aria-label="目录" style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 28 }}>
         {groups.map((g) => (
           <div key={g} style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'baseline' }}>

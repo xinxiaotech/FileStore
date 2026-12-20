@@ -1,4 +1,4 @@
-import { size, span } from '../format'
+import { dateTime, size, span } from '../format'
 import {
   ACTION_LABEL,
   INTENT_LABEL,
@@ -182,7 +182,7 @@ function LocationDetail({ l, now, onAction }: { l: LocationInfo; now: number; on
                 <tbody>
                   {l.history.map((h) => (
                     <tr key={h.at}>
-                      <td className="muted" style={{ width: 110 }}>{new Date(h.at).toISOString().slice(5, 16).replace('T', ' ')}</td>
+                      <td className="muted" style={{ width: 110 }}>{dateTime(h.at)}</td>
                       <td>{h.text}</td>
                     </tr>
                   ))}

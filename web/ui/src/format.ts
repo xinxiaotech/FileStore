@@ -19,3 +19,17 @@ export function span(ms: number): string {
   if (m < 60 * 24) return `${Math.floor(m / 60)} 小时`
   return `${Math.floor(m / 60 / 24)} 天`
 }
+
+const pad = (n: number) => String(n).padStart(2, '0')
+
+/** 毫秒时间戳 → 本地时区的“2026-10-02”。 */
+export function date(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+/** 毫秒时间戳 → 本地时区的“10-02 14:05”，用在同一年内的近期事件。 */
+export function dateTime(ms: number): string {
+  const d = new Date(ms)
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}

@@ -1,4 +1,4 @@
-import { size, span } from '../format'
+import { date, size, span } from '../format'
 import type { SettingsData } from '../model/settings'
 import { Card, Check, Chip, Field, Kv, Note, PageHead, Pending } from './parts'
 
@@ -28,7 +28,7 @@ export function SettingsView({ data: d, now, onBackup, onVerify, onRestore, onSe
                 ['所有者', <span key="o">{d.fs.owner}{d.fs.uid != null ? `（uid ${d.fs.uid}）` : ''} <span className="muted">新建的文件都归它</span></span>],
                 ['tile 大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
                 ['格式版本', d.fs.version],
-                ['创建于', new Date(d.fs.createdAt).toISOString().slice(0, 10)],
+                ['创建于', date(d.fs.createdAt)],
               ]}
             />
           </Card>
