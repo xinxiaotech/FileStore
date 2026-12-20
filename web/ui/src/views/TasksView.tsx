@@ -23,12 +23,13 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
   const boostName = useId()
   return (
     <div className="fs">
-      <PageHead title="任务与维护" lead="后台任务可见、可暂停、可限速；耗时操作都能中断、重启，重复执行不会出错。">
+      <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
+        <Pending state="待决定">是否能手动触发</Pending>
         <button type="button" className="btn" onClick={() => onMaintain('replan')}>重新规划</button>
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button>}>
+        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="待设计">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!d.running.length}>全部暂停</button></span>}>
           {d.running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
@@ -110,7 +111,7 @@ export function TasksView({ data: d, now, onTask, onPauseAll, onMaintain, onBoos
                 <thead><tr><th>类型</th><th>发现</th><th>处理</th></tr></thead>
                 <tbody>{d.orphans.map((o) => <tr key={o.kind}><td>{o.kind}</td><td>{o.found ?? '—'}</td><td>{o.handling}</td></tr>)}</tbody>
               </table>
-              <div><button type="button" className="btn" onClick={() => onMaintain('orphans')}>核对</button></div>
+              <div><button type="button" className="btn" onClick={() => onMaintain('orphans')}>检查</button></div>
             </div>
           </Card>
         </div>

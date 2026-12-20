@@ -25,7 +25,7 @@ export const tasksBusy: TasksData = {
   orphans: [
     { kind: '存储位置里有、元数据没有', found: null, handling: '待设计' },
     { kind: '记录指向不存在的数据', found: null, handling: '待设计' },
-    { kind: '命令行创建的 blob 无所有者', found: 2, handling: '标记，不自动清理' },
+    { kind: '命令行创建的 blob 无所有者', found: null, handling: '待设计（现在会被当作孤儿）' },
   ],
 }
 

@@ -6,7 +6,7 @@ import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { clauseRefText } from './clause'
 import { TagsField } from './TagsField'
-import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, ReserveField, Select } from './parts'
+import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Pending, ReserveField, Select } from './parts'
 
 /** 下线前的检查：列出唯一副本在这里的数据，由用户确认。 */
 export function TakeOfflineDialog(p: {
@@ -251,8 +251,8 @@ export function EnablePreviewDialog(p: {
         <thead><tr><th>副本要求</th><th>object</th><th>数据量</th></tr></thead>
         <tbody>{p.rows.map((r) => <tr key={clauseRefText(r.ref)}><td>{clauseRefText(r.ref)}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
       </table>
-      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}，可暂停、限速</span>]]} />
-      <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} />
+      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}</span>]]} />
+      <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} hint={<Pending state="待设计">后台任务的限速</Pending>} />
     </Dialog>
   )
 }
