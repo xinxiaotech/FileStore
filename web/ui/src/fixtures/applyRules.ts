@@ -1,6 +1,9 @@
 import type { ApplyDir, ApplyFile, ApplyGroup, ApplyImpact, ApplyRulesData, LabelChange } from '../model/applyRules'
 import { APPLY_GROUPS } from '../model/applyRules'
 
+/** 绑定条件里用到的标签。 */
+const BOUND: [string, string][] = [['类型', '封面'], ['重要度', '高'], ['类型', '原始录像'], ['用途', '录制'], ['用途', '导入']]
+
 const GiB = 1024 ** 3
 
 const ts: LabelChange[] = [{ key: '类型', from: null, to: '原始录像' }, { key: '用途', from: null, to: '录制' }]
@@ -56,9 +59,6 @@ export const applyNothing: ApplyRulesData = {
  * 重要度=高 命中第 2 条绑定（异地），要往网盘复制一份；类型=原始录像 命中第 3 条（不建读缓存）、用途=录制 命中第 4 条（写缓存，只影响以后的写入），都不用复制。
  * 同一个文件可能出现在几组里；这里各组的文件互不重叠，直接相加。
  */
-/** 绑定条件里用到的标签。 */
-const BOUND: [string, string][] = [['类型', '封面'], ['重要度', '高'], ['类型', '原始录像'], ['用途', '录制'], ['用途', '导入']]
-
 export function impactOf(groups: ApplyGroup[]): ApplyImpact {
   const dirs = groups.flatMap((g) => g.dirs)
   const inCondition = (key: string, value: string | null) => BOUND.some(([k, v]) => k === key && v === value)
