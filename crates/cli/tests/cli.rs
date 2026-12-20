@@ -456,7 +456,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
 
     ok(
         &db,
-        &["location", "set", "d1", "--intent", "draining"],
+        &["location", "set", "d1", "--desired", "drained"],
         None,
     );
     // 排空前这里的数据是唯一副本：仍然拒绝。

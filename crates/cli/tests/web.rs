@@ -156,7 +156,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(
             &addr,
             "POST",
-            "/api/location/intent?name=d1&intent=read-only",
+            "/api/location/desired?name=d1&desired=read-only",
             &[X],
             b""
         )
@@ -167,7 +167,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(
             &addr,
             "POST",
-            "/api/location/intent?name=d1&intent=bogus",
+            "/api/location/desired?name=d1&desired=bogus",
             &[X],
             b""
         )
@@ -178,7 +178,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(
         String::from_utf8(loc)
             .unwrap()
-            .contains("\"intent\":\"read-only\"")
+            .contains("\"desired\":\"read-only\"")
     );
     // 运行中添加存储位置，立即接入；策略可以读写。
     let disk2 = dir.path().join("disk2");
@@ -260,7 +260,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(
             &addr,
             "POST",
-            "/api/location/intent?name=d2&intent=draining",
+            "/api/location/desired?name=d2&desired=drained",
             &[X],
             b""
         )

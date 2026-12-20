@@ -6,7 +6,7 @@ use std::sync::Arc;
 use filestore_core::clock::SystemClock;
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::Intent;
+use filestore_core::placement::DesiredState;
 use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -169,7 +169,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     r.id,
                     r.name,
                     r.driver,
-                    locations::intent_name(r.intent),
+                    locations::desired_name(r.desired),
                     tags.join(",")
                 );
             }
@@ -204,7 +204,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             name,
             tags,
             clear_tags,
-            intent,
+            desired,
         } => {
             let meta = open_meta(db, true)?;
             if clear_tags || !tags.is_empty() {
@@ -215,10 +215,10 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 }
                 locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
             }
-            if let Some(i) = intent {
-                let i: Intent = locations::parse_intent(&i)
-                    .ok_or("意图只能是 enabled、read-only、offline、draining")?;
-                locations::set_intent(&meta, &name, i).map_err(|e| e.to_string())?;
+            if let Some(i) = desired {
+                let i: DesiredState = locations::parse_desired(&i)
+                    .ok_or("期望状态只能是 enabled、read-only、offline、drained")?;
+                locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
             }
         }
     }

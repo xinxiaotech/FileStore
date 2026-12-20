@@ -153,7 +153,7 @@ pub enum LocationCommand {
     },
     /// 改名
     Rename { name: String, new_name: String },
-    /// 设置存储位置的标签（整体替换）或意图
+    /// 设置存储位置的标签（整体替换）或期望状态
     Set {
         name: String,
         /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
@@ -161,9 +161,9 @@ pub enum LocationCommand {
         tags: Vec<String>,
         #[arg(long)]
         clear_tags: bool,
-        /// enabled、read-only、offline 或 draining
+        /// enabled、read-only、offline 或 drained
         #[arg(long)]
-        intent: Option<String>,
+        desired: Option<String>,
     },
 }
 

@@ -141,12 +141,12 @@ pub(crate) fn print_locations(o: &Opened) {
         println!(
             "{}  {}  {}  总 {}  可用 {}{}",
             l.name,
-            if l.observed == filestore_core::placement::Observed::Online {
+            if l.observed == filestore_core::placement::ObservedState::Online {
                 "在线"
             } else {
                 "离线"
             },
-            locations::intent_name(l.intent),
+            locations::desired_name(l.desired),
             space.0.map_or("未知".into(), |v| v.to_string()),
             space.1.map_or("未知".into(), |v| v.to_string()),
             h.and_then(|h| h.last_error())

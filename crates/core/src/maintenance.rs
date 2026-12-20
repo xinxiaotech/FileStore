@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::data::DataLayer;
-use crate::placement::{Intent, Locations, Observed};
+use crate::placement::{DesiredState, Locations, ObservedState};
 use crate::storage::LocationId;
 use crate::storage::managed::ManagedStore;
 
@@ -49,13 +49,18 @@ pub struct Maintainer {
     handle: Option<JoinHandle<()>>,
 }
 
-type Signature = Vec<(LocationId, Observed, Intent, Vec<(String, String)>)>;
+type Signature = Vec<(
+    LocationId,
+    ObservedState,
+    DesiredState,
+    Vec<(String, String)>,
+)>;
 
 fn signature(view: &dyn Locations) -> Signature {
     let mut v: Signature = view
         .locations()
         .into_iter()
-        .map(|l| (l.id, l.observed, l.intent, l.tags.into_iter().collect()))
+        .map(|l| (l.id, l.observed, l.desired, l.tags.into_iter().collect()))
         .collect();
     v.sort_by_key(|x| x.0);
     v
@@ -182,9 +187,9 @@ mod tests {
                 .map(|(id, h)| {
                     let mut l = LocationInfo::new(*id, "x");
                     l.observed = if h.online() {
-                        Observed::Online
+                        ObservedState::Online
                     } else {
-                        Observed::Offline
+                        ObservedState::Offline
                     };
                     l
                 })
