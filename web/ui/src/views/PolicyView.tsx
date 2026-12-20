@@ -130,7 +130,7 @@ export function PolicyView(p: PolicyViewProps) {
                   <tr>
                     <th>顺序</th><th>文件标签</th>
                     {PARTS.map((x) => <th key={x.key}>{x.label}</th>)}
-                    <th>命中的文件</th><th>状态</th><th />
+                    <th>命中的文件</th><th />
                   </tr>
                 </thead>
                 <tbody>
@@ -145,14 +145,18 @@ export function PolicyView(p: PolicyViewProps) {
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>{r.condition}</td>
                       {PARTS.map((x) => <td key={x.key} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
-                      <td>{r.fileCount.toLocaleString()}</td>
-                      <td><Chip kind={r.status.kind}>{r.status.text}</Chip></td>
+                      <td>
+                        <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
+                          {r.fileCount.toLocaleString()}
+                          <Chip kind={r.status.kind}>{r.status.text}</Chip>
+                        </div>
+                      </td>
                       <td><button type="button" className="btn small" onClick={() => p.onEdit(r.id)}>编辑</button></td>
                     </tr>
                   ))}
                   <tr>
                     <td><b>最后</b></td>
-                    <td>文件系统级设置</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
                     {PARTS.map((x) => (
                       <td key={x.key}>
                         {p.fsLevel.parts[x.key]}
@@ -160,7 +164,6 @@ export function PolicyView(p: PolicyViewProps) {
                       </td>
                     ))}
                     <td>{p.fsLevel.fileCount.toLocaleString()}</td>
-                    <td />
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
