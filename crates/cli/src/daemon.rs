@@ -116,7 +116,13 @@ impl Daemon {
 }
 
 /// 启动后台维护，可选地启动网页界面。
-pub(crate) fn start_daemon(o: Opened, web: Option<&str>, webdav: bool) -> Result<Daemon, Failure> {
+/// `stop`：让这个进程像收到退出信号一样停止，网页上的“停止”用它。
+pub(crate) fn start_daemon(
+    o: Opened,
+    web: Option<&str>,
+    webdav: bool,
+    stop: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
     let lock = DaemonLock::acquire(&o.db_path)?;
     eprintln!(
@@ -241,6 +247,8 @@ pub(crate) fn start_daemon(o: Opened, web: Option<&str>, webdav: bool) -> Result
                 webdav,
                 listen: Default::default(),
                 verify: Default::default(),
+                stop: Some(stop),
+                db_check: Default::default(),
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);

@@ -1,17 +1,58 @@
 import { useState } from 'react'
-import { useApp } from '../app'
+import { errorText } from '../api'
+import { backupMetadata, setFsName, stopDaemon, verifyMetadata } from '../api/settings'
+import { dbCheckText } from '../api/status'
+import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { size } from '../format'
 import type { SettingsData } from '../model/settings'
-import { SettingsView, WebdavHelpDialog } from '../views/SettingsView'
+import { BackupDialog, FsNameDialog, SettingsView, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
+
+/** 路径所在的目录（带结尾的分隔符）和文件名；Windows 的反斜杠也认。 */
+function splitPath(path: string): [string, string] {
+  const i = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  return [path.slice(0, i + 1), path.slice(i + 1)]
+}
+
+/** 时间写成文件名里用的“20261220-153000”（本地时间）。 */
+function stamp(ms: number): string {
+  const d = new Date(ms)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+}
+
+type Open = 'webdav' | 'name' | 'backup' | 'stop'
 
 export function SettingsPage() {
-  const { status: s, now } = useApp()
-  const [webdavHelp, setWebdavHelp] = useState(false)
+  const { status: s, now, notify, reload } = useApp()
+  // 从概览点“立即备份”过来的：直接打开备份的对话框。
+  const [open, setOpen] = useState<Open | undefined>(() => (takeIntent('backup') ? 'backup' : undefined))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
   const davAddress = `${location.origin}/dav/`
+  const show = (o?: Open) => {
+    setOpen(o)
+    setError(undefined)
+  }
 
-  // 数据库自检、备份记录、全局默认、多机访问的节点后端都还没有，不给，视图标“未实现”。
+  /** 发一个请求：成了关对话框并报告；不成把原因留在对话框里（没有对话框的直接报告）。 */
+  const run = (request: Promise<unknown>, done: string, failed: string) => {
+    if (busy) return
+    setBusy(true)
+    request
+      .then(
+        () => {
+          show(undefined)
+          notify('ok', done)
+          reload()
+        },
+        (e: unknown) => (open ? setError(`${failed}：${errorText(e)}`) : notify('bad', `${failed}：${errorText(e)}`)),
+      )
+      .finally(() => setBusy(false))
+  }
+
+  // 全局默认、多机访问的节点后端都还没有，不给，视图标“未实现”。
   const data: SettingsData = {
     fs: {
       name: s.name,
@@ -21,8 +62,32 @@ export function SettingsPage() {
       version: s.schemaVersion,
       createdAt: s.createdAt,
     },
-    metadata: { path: s.dbPath, size: s.dbBytes },
+    metadata: {
+      path: s.dbPath,
+      size: s.dbBytes,
+      integrity: dbCheckText(s.dbCheck, now),
+      backup: s.backup,
+    },
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
+  }
+
+  // 先填的备份路径：上次备份所在的目录；没有备份过就先填元数据库旁边，并提醒换到别的盘。
+  const [dbDir, dbFile] = splitPath(s.dbPath)
+  const lastDir = s.backup.target ? splitPath(s.backup.target)[0] : undefined
+  const suggested = `${lastDir ?? dbDir}${dbFile}.backup-${stamp(now)}`
+
+  const verify = () => {
+    if (busy) return
+    setBusy(true)
+    verifyMetadata()
+      .then(
+        (r) => notify(r.ok ? 'ok' : 'bad', r.ok ? '元数据库完好。' : `元数据库有问题：${r.message}。请尽快从最近的备份恢复。`),
+        (e: unknown) => notify('bad', `检查元数据库失败：${errorText(e)}`),
+      )
+      .finally(() => {
+        setBusy(false)
+        reload()
+      })
   }
 
   const onMachine = '在运行服务的机器上用命令行 '
@@ -31,18 +96,28 @@ export function SettingsPage() {
       <SettingsView
         data={data}
         now={now}
-        onBackup={() => notImplemented('在网页上备份元数据库', { alternative: `${onMachine}filestore metadata backup <目标文件>；服务运行时也可以备份。` })}
-        onVerify={() => notImplemented('在网页上检查元数据库', { alternative: `${onMachine}filestore metadata verify。` })}
+        onRename={() => show('name')}
+        onBackup={() => show('backup')}
+        onVerify={verify}
         onRestore={() => notImplemented('在网页上从备份恢复', { reason: '恢复是把备份校验后写成一个新的元数据库文件，服务要改用它启动。', alternative: `${onMachine}filestore --db <新的元数据库路径> metadata restore <备份文件>（新路径上不能已有文件），再用它启动服务。` })}
         onSetAuth={() => notImplemented(s.auth ? '在网页上修改登录' : '在网页上设置登录', { reason: '登录由启动服务时的环境变量决定，不保存在元数据库里。', alternative: '设置环境变量 FILESTORE_AUTH=用户名:密码 后重新启动服务。' })}
-        onStop={() => notImplemented('在网页上停止常驻进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' })}
-        onWebdavHelp={() => setWebdavHelp(true)}
+        onStop={() => (s.canStop ? show('stop') : notImplemented('在网页上停止这个进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' }))}
+        onWebdavHelp={() => show('webdav')}
         onDefaults={() => {}}
         onSave={() => notImplemented('保存全局默认')}
       />
-      {webdavHelp && (
-        <Overlay onClose={() => setWebdavHelp(false)}>
-          <WebdavHelpDialog address={davAddress} enabled={s.webdav} auth={s.auth} onClose={() => setWebdavHelp(false)} />
+      {open && (
+        <Overlay onClose={() => show(undefined)}>
+          {open === 'webdav' && <WebdavHelpDialog address={davAddress} enabled={s.webdav} auth={s.auth} onClose={() => show(undefined)} />}
+          {open === 'name' && (
+            <FsNameDialog name={s.name} busy={busy} error={error} onCancel={() => show(undefined)} onSave={(name) => run(setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
+          )}
+          {open === 'backup' && (
+            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={busy} error={error} onCancel={() => show(undefined)} onBackup={(path) => run(backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
+          )}
+          {open === 'stop' && (
+            <StopDialog host={s.host} mountCount={s.mountCount} busy={busy} onCancel={() => show(undefined)} onStop={() => run(stopDaemon(), '常驻进程正在停止。', '停止失败')} />
+          )}
         </Overlay>
       )}
     </>

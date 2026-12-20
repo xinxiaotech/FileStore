@@ -58,7 +58,15 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         }
         db = Some(chosen.lock().unwrap().clone());
     }
-    let daemon = start_daemon(open_all(&db, Need::Data)?, Some(&listen), webdav)?;
+    let stop = tx.clone();
+    let daemon = start_daemon(
+        open_all(&db, Need::Data)?,
+        Some(&listen),
+        webdav,
+        Arc::new(move || {
+            let _ = stop.send(Msg::Stop);
+        }),
+    )?;
     let _ = rx.recv();
     daemon.fs.flush_all();
     daemon.stop();
@@ -79,7 +87,16 @@ pub(crate) fn mount(
     subtree: String,
     read_only: bool,
 ) -> Result<(), Failure> {
-    let daemon = start_daemon(open_all(db, Need::Data)?, web.as_deref(), webdav)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = tx.clone();
+    let daemon = start_daemon(
+        open_all(db, Need::Data)?,
+        web.as_deref(),
+        webdav,
+        Arc::new(move || {
+            let _ = stop.send(());
+        }),
+    )?;
     if let Err(e) = daemon
         .mounts
         .mount(&mountpoint, &subtree, read_only, allow_other)
@@ -87,7 +104,6 @@ pub(crate) fn mount(
         daemon.stop();
         return Err(e);
     }
-    let (tx, rx) = std::sync::mpsc::channel();
     ctrlc::set_handler(move || {
         let _ = tx.send(());
     })

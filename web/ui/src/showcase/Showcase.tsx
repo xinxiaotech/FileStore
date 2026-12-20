@@ -8,7 +8,7 @@ import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWri
 import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
-import { WebdavHelpDialog } from '../views/SettingsView'
+import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
 import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
@@ -169,6 +169,10 @@ const stories: Story[] = [
   { id: 'set-unnamed', group: '设置', title: '没有起名字、从未备份', desc: '名称处写“（没有起名字）”；所有者写成 UID:GID。', el: <SettingsStory data={settingsUnnamed} /> },
   { id: 'dlg-webdav', group: '设置 · 对话框', title: 'WebDAV 使用说明', desc: '地址、登录用哪一组、由启动参数决定。', bare: true, el: <WebdavHelpDialog address="http://127.0.0.1:8080/dav/" enabled auth={false} onClose={noop} /> },
   { id: 'dlg-webdav-off', group: '设置 · 对话框', title: 'WebDAV 使用说明（没有开启）', desc: '说明怎么开启。', bare: true, el: <WebdavHelpDialog address="https://nas.example/dav/" enabled={false} auth onClose={noop} /> },
+  { id: 'dlg-fs-name', group: '设置 · 对话框', title: '给文件系统改名', desc: '名称只用来显示；没改动时不能保存，留空是去掉名字。', bare: true, el: <FsNameDialog name="家里的文件" onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-backup', group: '设置 · 对话框', title: '备份元数据库', desc: '先填好上次备份所在的目录和一个带时间的文件名。', bare: true, el: <BackupDialog host="nas" suggested="/mnt/backup/fs.db.backup-20261005-093000" onCancel={noop} onBackup={noop} /> },
+  { id: 'dlg-backup-first', group: '设置 · 对话框', title: '备份元数据库（第一次，目标已存在）', desc: '没有备份过时先填元数据库旁边，并提醒换到别的盘；目标文件已经存在时不覆盖，原因留在对话框里。', bare: true, el: <BackupDialog host="nas" suggested="/home/user/.local/share/filestore/fs.db.backup-20261005-093000" besideDb error="备份失败：/home/user/.local/share/filestore/fs.db.backup-20261005-093000 已存在，不覆盖；换一个文件名" onCancel={noop} onBackup={noop} /> },
+  { id: 'dlg-stop', group: '设置 · 对话框', title: '停止常驻进程', desc: '说明停止之后什么不能用、要到哪台机器上重新启动。', bare: true, el: <StopDialog host="nas" mountCount={2} onCancel={noop} onStop={noop} /> },
   { id: 'shell-lost', group: '通用', title: '连不上常驻进程', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
   { id: 'shell-notices', group: '通用', title: '操作结果', desc: '页面顶部列出刚做的操作的结果：成功的几秒后自己消失，失败的写明原因，留着直到关掉（点“关闭”试试）。', el: <ShellStory state="notices" /> },
   { id: 'page-loading', group: '通用', title: '读取中', desc: '', el: <ShellStory state="loading" /> },

@@ -1,6 +1,6 @@
 import { get } from '../api'
+import { dbCheckText } from '../api/status'
 import { locationAttention, setIntent, useApp } from '../app'
-import { notImplemented } from '../components/notImplemented'
 import { useLoad } from '../hooks'
 import type { AttentionItem, OverviewData } from '../model/overview'
 import { navigate } from '../route'
@@ -51,7 +51,12 @@ export function OverviewPage() {
     cacheOnlyBytes: status.cacheOnlyBytes,
     attention,
     locations,
-    metadata: { path: status.dbPath, size: status.dbBytes },
+    metadata: {
+      path: status.dbPath,
+      size: status.dbBytes,
+      backup: { last: status.backup.last },
+      integrity: dbCheckText(status.dbCheck, now),
+    },
     access: {
       web: `${status.listen}${status.auth ? '，已设置登录' : '，无登录'}`,
       webdav: status.webdav ? '/dav/' : null,
@@ -73,7 +78,11 @@ export function OverviewPage() {
         setIntent('add-location')
         navigate('locations')
       }}
-      onBackup={() => notImplemented('在网页上备份元数据库', { alternative: '在运行服务的机器上用命令行 filestore metadata backup <目标文件>。' })}
+      // 备份的对话框在设置页：带着意图过去，到了直接打开。
+      onBackup={() => {
+        setIntent('backup')
+        navigate('settings')
+      }}
     />
   )
 }
