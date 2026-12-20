@@ -26,6 +26,9 @@ import { PolicyView } from '../views/PolicyView'
 import { SettingsView } from '../views/SettingsView'
 import { TasksView } from '../views/TasksView'
 import type { PolicyPreview } from '../model/policy'
+import { impactOf } from '../fixtures/applyRules'
+import type { ApplyDir, ApplyGroupId, ApplyRulesData } from '../model/applyRules'
+import { ApplyRulesView } from '../views/ApplyRulesView'
 
 /** 把页面放进外框，并在底部记下“触发了什么”。视图本身不含逻辑，这里的状态只是让按钮有反应。 */
 function Framed({ active, badges, daemon: dm = daemon, children, last }: { active: PageId; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo; children: ReactNode; last: string }) {
@@ -236,4 +239,33 @@ export function SettingsStory({ data }: { data: SettingsData }) {
 export function CreateStory() {
   const [form, setForm] = useState<CreateForm>({ name: '家庭库', dbPath: '/home/user/.local/share/filestore/fs.db', owner: 'user（当前用户）', tileSize: '64 MiB' })
   return <CreateView form={form} onForm={setForm} onCreate={() => {}} />
+}
+
+/** 对已有文件应用的确认页：勾选在这里记着，改了选择后放置影响稍后重算。 */
+export function ApplyRulesStory({ data: first, open = [] }: { data: ApplyRulesData; open?: string[] }) {
+  const [data, setData] = useState(first)
+  const [expanded, setExpanded] = useState(open)
+  const [last, setLast] = useState('')
+  const update = (id: ApplyGroupId, fn: (d: ApplyDir) => ApplyDir) => {
+    const groups = data.groups.map((g) => (g.id === id ? { ...g, dirs: g.dirs.map(fn) } : g))
+    setData({ ...data, groups, impact: null })
+    setTimeout(() => setData((d) => ({ ...d, impact: impactOf(d.groups) })), 600)
+  }
+  const all = (d: ApplyDir, on: boolean): ApplyDir => ({ ...d, onCount: on ? d.fileCount : 0, files: d.files?.map((f) => ({ ...f, on })) })
+  return (
+    <Framed active="policy" last={last}>
+      <ApplyRulesView
+        data={data}
+        expanded={expanded}
+        onGroup={(id, on) => update(id, (d) => all(d, on))}
+        onDir={(id, path, on) => update(id, (d) => (d.path === path ? all(d, on) : d))}
+        onFile={(id, path, name, on) =>
+          update(id, (d) => (d.path === path ? { ...d, onCount: d.onCount + (on ? 1 : -1), files: d.files?.map((f) => (f.name === name ? { ...f, on } : f)) } : d))
+        }
+        onExpand={(id, path) => { const k = `${id}:${path}`; setExpanded(expanded.includes(k) ? expanded.filter((x) => x !== k) : [...expanded, k]) }}
+        onBack={() => setLast('返回放置策略')}
+        onStart={() => setLast('开始应用（后台任务）')}
+      />
+    </Framed>
+  )
 }

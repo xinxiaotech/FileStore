@@ -91,7 +91,7 @@ export function PolicyView(p: PolicyViewProps) {
         {x.orphanedAt === undefined ? (
           <div className="row">
             <button type="button" className="btn small" onClick={() => p.onEditRules(x.dir)}>编辑</button>
-            <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用</button>
+            <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用…</button>
           </div>
         ) : (
           <div className="row">

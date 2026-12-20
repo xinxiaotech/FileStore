@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { FileLabel } from '../model/files'
 import type { NewFileRules } from '../model/policy'
 import type { Tag } from '../model/tag'
-import { Check, Dialog, Field, Note } from './parts'
+import { Dialog, Field, Note } from './parts'
 import { TagsField } from './TagsField'
 
 /** 编辑一个文件的标签。改过的规则标签算手动的；删掉标签就是真的删掉。 */
@@ -27,15 +27,20 @@ export function EditLabelsDialog(p: { name: string; labels: FileLabel[]; onCance
   )
 }
 
-/** 编辑一个目录的新文件规则，并可以对已有的文件应用。 */
-export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: number; labelledFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; labels: Tag[] }[], applyToExisting: boolean) => void }) {
+/** 编辑一个目录的新文件规则。保存不改动已有的文件；thenApply：保存后进入“对已有文件应用”的确认页。 */
+export function NewFileRulesDialog(p: { rules: NewFileRules; labelledFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; labels: Tag[] }[], thenApply: boolean) => void }) {
   const [rows, setRows] = useState(p.rules.rules.map((r) => ({ extensions: r.extensions, labels: r.labels })))
-  const [apply, setApply] = useState(false)
   const edit = (i: number, patch: { extensions?: string; labels?: Tag[] }) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   return (
     <Dialog
       title={`新文件规则：${p.rules.dir}`}
-      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" onClick={() => p.onSave(rows, apply)}>保存</button></>}
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn" onClick={() => p.onSave(rows, true)}>保存并对已有文件应用…</button>
+          <button type="button" className="btn primary" onClick={() => p.onSave(rows, false)}>保存</button>
+        </>
+      }
     >
       {rows.map((r, i) => (
         <div className="stack rule-block" key={i} style={{ gap: 10 }}>
@@ -47,13 +52,14 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; existingFiles: numb
         </div>
       ))}
       <div><button type="button" className="btn small" onClick={() => setRows([...rows, { extensions: '', labels: [] }])}>＋ 添加一条规则</button></div>
-      <Note kind="info">在这个目录及其子目录里新建的普通文件按第一条符合的规则加标签，带扩展名的先于“其他所有文件”。子目录另有规则时，同一个键以子目录的为准。规则只在文件新建时打一次标签，之后改名、移动都不会再算：例如下载时先写成 电影.mkv.part、完成后才改名的文件，.mkv 的规则不会命中；从别的目录移进来的文件也不会得到这里的标签。要补上，用下面的“对已有文件应用”。</Note>
-      <Check
-        label={`保存后对已有的 ${p.existingFiles.toLocaleString()} 个文件应用`}
-        hint={`其中 ${p.labelledFiles.toLocaleString()} 个带着这里的规则以前打的标签。不勾：它们保持原样。勾上：现在就按新规则重算，规则不再给出的标签会被去掉，以前删掉的规则标签会重新打上；手动打的不动。作为后台任务执行，可以在任务页看进度。`}
-        checked={apply}
-        onChange={setApply}
-      />
+      <Note kind="info">
+        <ul className="note-list">
+          <li>在这个目录及其子目录里新建的普通文件，按第一条符合的规则加标签；带扩展名的先于“其他所有文件”。</li>
+          <li>子目录另有规则时，同一个键以子目录的为准。</li>
+          <li>规则只在文件新建时打一次标签，之后改名、移动都不会再算。例如先写成 <span className="mono">电影.mkv.part</span>、完成后才改名的下载，<span className="mono">.mkv</span> 的规则不会命中；从别的目录移进来的文件也不会得到这里的标签。</li>
+          <li>{`保存不改动已有的文件。其中 ${p.labelledFiles.toLocaleString()} 个带着这里的规则以前打的标签；要按新规则重算或补上，用“保存并对已有文件应用…”，在确认页里查看和挑选。`}</li>
+        </ul>
+      </Note>
     </Dialog>
   )
 }
