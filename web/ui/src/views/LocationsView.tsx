@@ -71,7 +71,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td>
                         <button type="button" className="row-title row-pick" aria-label={`${l.name} 的详情`} aria-pressed={l.id === p.selectedId} onClick={(e) => { e.stopPropagation(); p.onSelect(l.id) }}>{l.name}</button>
                         <div className="muted">
-                          {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '尚无标签'}
+                          {l.driver} · {Object.keys(l.tags).length ? Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(' ') : '没有标签'}
                         </div>
                       </td>
                       <td><IntentChip l={l} /></td>
