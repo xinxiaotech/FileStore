@@ -12,7 +12,7 @@ import {
 } from '../model/location'
 import { clauseRefText } from './clause'
 import { IntentChip, ObservationChips } from './LocationChips'
-import { Bar, Card, Chip, Note } from './parts'
+import { Bar, Card, Chip, Note, TagChip } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -20,7 +20,7 @@ function Tags({ tags }: { tags: Record<string, string> }) {
   return (
     <span className="row" style={{ gap: 6 }}>
       {e.map(([k, v]) => (
-        <Chip key={k} kind="mute">{`${k}=${v}`}</Chip>
+        <TagChip key={k}>{`${k}=${v}`}</TagChip>
       ))}
     </span>
   )
