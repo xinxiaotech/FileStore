@@ -6,16 +6,21 @@ const GiB = 1024 ** 3
 
 /** 由 requirements.ts 的定义和示意的存储位置算出“匹配到谁”；待启用的存储位置不算。 */
 const inUse = [ssd, seagate, wd8t, cloud, oldDisk]
+/** 选择器现在匹配到的存储位置；排空中的列出来但注明不算。 */
+export function matchingLocations(selector: string): string[] {
+  return inUse.filter((l) => selectorMatches(selector, l.tags)).map((l) => (l.intent === 'draining' ? `${l.name}（排空中，不算）` : l.name))
+}
+
 export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r) => ({
   name: r.name,
   usedBy: r.usedBy,
-  clauses: r.clauses.map((c) => ({ ...c, matched: inUse.filter((l) => selectorMatches(c.selector, l.tags)).map((l) => l.name) })),
+  clauses: r.clauses.map((c) => ({ ...c, matched: matchingLocations(c.selector) })),
 }))
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'met' } },
+  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'unmet', files: 37 } },
   { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'met-unavailable', files: 20312 } },
-  { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { placement: '只存一份' }, fileCount: 912, placement: { state: 'unmet', files: 37 } },
+  { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { read: '不建缓存' }, fileCount: 912, placement: null },
   { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, placement: null },
   { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '全部，按 disk 计' }, fileCount: 0, placement: null },
 ]
@@ -55,6 +60,7 @@ export const manyOrphans: NewFileRules[] = [
   })),
 ]
 
+/** 编辑第 3 条（原始录像，原来只设了不建读缓存），加上预期位置“只存一份”。 */
 export const draftRecording: BindingDraft = {
   condition: [{ key: '类型', value: '原始录像' }],
   setPlacement: true,
@@ -62,8 +68,8 @@ export const draftRecording: BindingDraft = {
   setMinCopies: false,
   minCopies: 1,
   countBy: '',
-  setRead: false,
-  readCache: 'SSD 一份',
+  setRead: true,
+  readCache: '',
   readTtl: { value: 7, unit: 'day' },
   setWrite: false,
   concurrentCopies: 'all',
@@ -111,13 +117,17 @@ export const zeroNoCacheNotes: DraftNote[] = [
   { kind: 'bad', text: '没有写缓存时，同时写的持久副本不能是 0 份：写入时什么都不会写。填 1 份以上，或者选一个写缓存。' },
 ]
 
-/** 原始录像从“保留”（两份）改成“只存一份”：不用复制，回收多出的一份。 */
+/**
+ * 原始录像从文件系统级的“保留”（两块盘各一份）改成“只存一份”：不用复制，回收多出的一份。
+ * 有一份在离线的 WD-8T 上：每份副本都读得到之前不删多余的，所以不说回收哪一份。
+ */
 export const preview: PolicyPreview = {
   fileCount: 912,
   copyBytes: 0,
   moves: [],
-  reclaimBytes: 94 * GiB,
-  reclaimFrom: ['外置盘 WD-8T'],
+  reclaimBytes: 2.4 * 1024 * GiB,
+  reclaimFrom: [],
+  fewerCopies: '这 912 个文件的持久副本会从 2 份减到 1 份，多出的一份会被回收。外置盘 WD-8T 现在离线，它上线、每份副本都读得到之后才会回收。',
   space: null,
 }
 
@@ -126,7 +136,7 @@ export const previewConflict: PolicyPreview = {
   conflict: '保底份数要 2 份（按 disk 计），而预期位置“只存一份”最多凑出 1 份。会按 1 份处理，不会让写入失败。',
 }
 
-/** 把原始录像也放到“异地”：要往网盘复制一份，网盘放不下。 */
+/** 把原始录像也放到“异地”：两块盘上已经各有一份（文件系统级的“保留”），还要往网盘复制一份，网盘放不下。 */
 export const draftRecordingOffsite: BindingDraft = { ...draftRecording, placement: '异地' }
 
 export const previewNoSpace: PolicyPreview = {

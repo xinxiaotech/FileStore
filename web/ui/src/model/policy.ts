@@ -32,8 +32,8 @@ export interface ClauseRef {
 export interface ReplicaRequirement {
   name: string
   clauses: ReplicaRequirementClause[]
-  /** 被几处引用：绑定和文件系统级设置里的预期位置、读缓存、写缓存，各算一处。 */
-  usedBy: number
+  /** 被哪些地方引用，例如“第 2 条 · 预期位置”“文件系统级设置 · 读缓存”。 */
+  usedBy: string[]
 }
 
 /**
@@ -134,6 +134,8 @@ export interface PolicyPreview {
   /** 多出、要回收的副本和它们所在的存储位置；没有时 0 和空。 */
   reclaimBytes: number
   reclaimFrom: string[]
+  /** 持久副本会变少时的提醒，例如“这 912 个文件的持久副本会从 2 份减到 1 份”；不会变少时没有。 */
+  fewerCopies?: string
   /** 复制的目标空间够不够；不用复制时为 null。 */
   space: { ok: boolean; text: string } | null
   /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */

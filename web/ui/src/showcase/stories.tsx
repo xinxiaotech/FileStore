@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
 import { detailOk, offlineNotice } from '../fixtures/files'
-import { bindings, draftFs, draftRecording, fsLevel, newFileRules, replicaRequirements } from '../fixtures/policy'
+import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import type { FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -190,7 +190,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
         onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setLast('删除绑定') } : undefined}
-        onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: [] }], usedBy: 0 }); setLast('新建副本要求') }}
+        onNewReplicaRequirement={() => { setEditing({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] }); setLast('新建副本要求') }}
         onEditReplicaRequirement={(name) => { setEditing(replicaRequirements.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
         onReplicaRequirementDraft={setEditing}
