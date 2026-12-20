@@ -6,8 +6,8 @@ const dir = (name: string, health: FileEntry['health'], mtime = t): FileEntry =>
 const file = (name: string, size: number, health: FileEntry['health']): FileEntry => ({ name, kind: 'file', size, mtime: t, health })
 
 export const photos2024: FileEntry[] = [
-  dir('2023', { state: 'ok', have: 2, need: 2 }),
-  dir('2024', { state: 'partial', have: 1, need: 2, repairing: true }),
+  dir('春节', { state: 'ok', have: 2, need: 2 }),
+  dir('旅行', { state: 'partial', have: 1, need: 2, repairing: true }),
   dir('原片', { state: 'offline-dir' }),
   file('IMG_2041.CR3', 31.4 * MiB, { state: 'ok', have: 3, need: 3, unavailable: 2 }),
   file('IMG_2042.CR3', 29.8 * MiB, { state: 'partial', have: 1, need: 2, repairing: true }),
