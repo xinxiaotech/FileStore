@@ -14,7 +14,7 @@ import type { MountsData } from '../model/mounts'
 import type { OverviewData } from '../model/overview'
 import type { BindingDraft, DraftNote, NewFileRules, ReplicaRequirement } from '../model/policy'
 import type { SettingsData } from '../model/settings'
-import type { PageId } from '../model/shell'
+import type { DaemonInfo, PageId } from '../model/shell'
 import type { TasksData } from '../model/tasks'
 import { AppShell } from '../views/AppShell'
 import { CreateView, type CreateForm } from '../views/CreateView'
@@ -28,19 +28,19 @@ import { TasksView } from '../views/TasksView'
 import type { PolicyPreview } from '../model/policy'
 
 /** 把页面放进外框，并在底部记下“触发了什么”。视图本身不含逻辑，这里的状态只是让按钮有反应。 */
-function Framed({ active, badges, children, last }: { active: PageId; badges?: Partial<Record<PageId, number>>; children: ReactNode; last: string }) {
+function Framed({ active, badges, daemon: dm = daemon, children, last }: { active: PageId; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo; children: ReactNode; last: string }) {
   return (
-    <AppShell fs={filesystem} nav={nav(badges)} active={active} daemon={daemon} onNavigate={() => {}}>
+    <AppShell fs={filesystem} nav={nav(badges)} active={active} daemon={dm} onNavigate={() => {}}>
       {children}
       <p className="muted" style={{ marginTop: 12 }}>触发：{last || '（点一个按钮试试）'}</p>
     </AppShell>
   )
 }
 
-export function OverviewStory({ data, badges }: { data: OverviewData; badges?: Partial<Record<PageId, number>> }) {
+export function OverviewStory({ data, badges, daemon: dm }: { data: OverviewData; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo }) {
   const [last, setLast] = useState('')
   return (
-    <Framed active="overview" badges={badges} last={last}>
+    <Framed active="overview" badges={badges} daemon={dm} last={last}>
       <OverviewView
         data={data}
         now={NOW}
@@ -53,11 +53,11 @@ export function OverviewStory({ data, badges }: { data: OverviewData; badges?: P
   )
 }
 
-export function LocationsStory({ locations, first }: { locations: LocationInfo[]; first?: string }) {
+export function LocationsStory({ locations, first, badges = { locations: 3, tasks: 1 } }: { locations: LocationInfo[]; first?: string; badges?: Partial<Record<PageId, number>> }) {
   const [sel, setSel] = useState(first)
   const [last, setLast] = useState('')
   return (
-    <Framed active="locations" badges={{ locations: 3, tasks: 1 }} last={last}>
+    <Framed active="locations" badges={badges} last={last}>
       <LocationsView
         locations={locations}
         selectedId={sel}
