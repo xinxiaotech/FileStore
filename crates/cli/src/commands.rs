@@ -608,7 +608,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 policy_store::describe(&o.meta).map_err(|e| e.to_string())?
             );
             println!(
-                "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节",
+                "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节（只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
                 v.object_count, v.object_bytes
             );
             // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。

@@ -187,6 +187,61 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     assert!(count("d1") >= 1);
 }
 
+/// `stat -f`：（块大小，总块数，普通用户可用的块数）。
+fn statfs(path: &Path) -> (u64, u64, u64) {
+    let out = Command::new("stat")
+        .args(["-f", "-c", "%S %b %a"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let v: Vec<u64> = text
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
+    (v[0], v[1], v[2])
+}
+
+#[test]
+fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    cli(&db, &["fs", "create"]);
+    // 两个存储位置在同一个文件系统上。
+    for d in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(d)).unwrap();
+        let path = format!("path={}", dir.path().join(d).display());
+        cli(
+            &db,
+            &["location", "add", d, "--driver", "local-dir", "-c", &path],
+        );
+    }
+    cli(&db, &["fs", "reserve", "0"]);
+    let child = mount(&db, &mnt);
+    let bytes = |(bs, blocks, avail): (u64, u64, u64)| (bs * blocks, bs * avail);
+    let (host_total, host_free) = bytes(statfs(dir.path()));
+    let (total, free) = bytes(statfs(&mnt));
+    // 只算一次，不是两倍；块大小取整的误差之内。别的程序同时在写，可用空间留些余地。
+    assert!(host_total.abs_diff(total) < 1 << 20, "{host_total} {total}");
+    assert!(host_free.abs_diff(free) < 256 << 20, "{host_free} {free}");
+    // 整个盘都保留：可用空间是 0，总空间照算。保留空间的设置一秒之内生效。
+    cli(&db, &["fs", "reserve", "100%"]);
+    wait_until("可用空间变成 0", || bytes(statfs(&mnt)).1 == 0);
+    assert!(host_total.abs_diff(bytes(statfs(&mnt)).0) < 1 << 20);
+    // 只读、排空的不算。
+    cli(&db, &["fs", "reserve", "0"]);
+    cli(&db, &["location", "set", "d1", "--desired", "read-only"]);
+    cli(&db, &["location", "set", "d2", "--desired", "drained"]);
+    wait_until("总空间变成 0", || bytes(statfs(&mnt)) == (0, 0));
+    unmount(&mnt, child);
+}
+
 /// 一个运行中的 serve 同时挂载多个目录：整个文件系统、两个不同的子目录（其中一个只读），
 /// 和网页并存；命令行向它发出挂载、卸载和列表请求。被外部卸载的挂载留在列表里，
 /// 可以按原来的选项重新挂载，或清除记录。

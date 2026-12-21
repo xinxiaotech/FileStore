@@ -133,7 +133,6 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
               <Check label="只读" checked={f.readOnly} onChange={(v) => set('readOnly', v)} />
               {!win && <Check label="允许其他用户访问" hint="需要系统允许（Linux：user_allow_other）" checked={f.allowOther} onChange={(v) => set('allowOther', v)} />}
               <Check label="开机时自动挂载" hint={f.autoMount == null ? <Pending state="未实现" /> : undefined} checked={f.autoMount ?? false} onChange={f.autoMount == null ? undefined : (v) => set('autoMount', v)} />
-              <Check label="按“扣掉保留空间”报告剩余空间（df）" hint={<Pending state="待决定">是否扣掉保留空间（倾向扣掉），离线的存储位置是否计入</Pending>} checked={f.dfMinusReserve ?? false} onChange={f.dfMinusReserve == null ? undefined : (v) => set('dfMinusReserve', v)} />
               <div className="row"><button type="button" className="btn primary" disabled={busy || !f.mountpoint.trim()} onClick={onMount}>{busy ? '正在挂载…' : '挂载'}</button></div>
             </div>
           </Card>

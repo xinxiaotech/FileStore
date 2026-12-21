@@ -9,8 +9,6 @@ export interface MountRow {
   allowOther: boolean
   /** 是否开机自动挂载；后端还没有时不给。 */
   autoMount?: boolean
-  /** 报告剩余空间（df）时扣掉保留空间。界面上只在不扣时标出来。后端还没有时不给。 */
-  dfMinusReserve?: boolean
   status: 'mounted' | 'unmounted-externally'
 }
 
@@ -21,8 +19,6 @@ export interface MountForm {
   allowOther: boolean
   /** 开机自动挂载；后端还没有时不给，这一项不能选。 */
   autoMount?: boolean
-  /** 报告剩余空间时扣掉保留空间；后端还没有时不给，这一项不能选。 */
-  dfMinusReserve?: boolean
 }
 
 export interface DirEntry {

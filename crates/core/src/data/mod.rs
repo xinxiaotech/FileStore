@@ -291,17 +291,39 @@ impl DataLayer {
         })
     }
 
-    /// 所有已接入存储位置的总空间和可用空间（只算报告了数值的存储位置，查询失败的跳过）。
+    /// 报告给使用方（挂载的 `df`、状态页）的总空间和可用空间，整个文件系统一种口径：
+    ///
+    /// - 只算现在能接收新数据的存储位置：启用、在线、已接入。只读、下线、排空中、离线的总空间
+    ///   和可用空间都不算；查询失败、给不出数值的也不算。
+    /// - 可用空间扣掉保留空间，不低于 0；触到保留空间的存储位置的总空间照算，可用空间是 0。
+    /// - 不按份数折算：写一份要占几份的空间，由使用方自己理解。
+    /// - 同一个底层文件系统上的几个存储位置（驱动给出相同的标识）只算一次：总空间和可用空间
+    ///   取那个文件系统的，扣掉其中最小的保留空间（数据经保留空间最小的那个还能放进去）。
     pub fn capacity(&self) -> (u64, u64) {
-        let (mut total, mut free) = (0u64, 0u64);
-        let stores = self.stores.read().unwrap().clone();
-        for (_, store) in &stores {
-            if let Ok(st) = store.stat() {
-                total = total.saturating_add(st.total.unwrap_or(0));
-                free = free.saturating_add(st.free.unwrap_or(0));
+        // 文件系统的标识（给不出的按存储位置算）→（总空间，可用空间，最小的保留空间）
+        let mut seen: BTreeMap<Result<u64, LocationId>, (u64, u64, u64)> = BTreeMap::new();
+        for l in self.view.locations() {
+            if l.desired != DesiredState::Enabled || l.observed != ObservedState::Online {
+                continue;
             }
+            let Some(store) = self.store(l.id) else {
+                continue;
+            };
+            let Ok(st) = store.stat() else { continue };
+            let (Some(total), Some(free)) = (st.total, st.free) else {
+                continue;
+            };
+            let key = st.filesystem.ok_or(l.id);
+            let e = seen.entry(key).or_insert((total, free, l.reserve));
+            e.2 = e.2.min(l.reserve);
         }
-        (total, free)
+        seen.values()
+            .fold((0u64, 0u64), |(t, f), (total, free, reserve)| {
+                (
+                    t.saturating_add(*total),
+                    f.saturating_add(free.saturating_sub(*reserve)),
+                )
+            })
     }
 
     /// 刷出所有有未提交数据的 blob，返回失败的个数。卸载或退出之前调用。

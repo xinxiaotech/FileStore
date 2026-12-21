@@ -316,6 +316,7 @@ impl ObjectStore for MemoryStore {
             Some(cap) => Stat {
                 total: Some(cap),
                 free: Some(cap.saturating_sub(st.used)),
+                filesystem: None,
             },
             None => Stat::default(),
         })
@@ -405,7 +406,8 @@ mod tests {
             s.stat().unwrap(),
             Stat {
                 total: Some(10),
-                free: Some(4)
+                free: Some(4),
+                filesystem: None,
             }
         );
         s.delete(oid(1)).unwrap();
@@ -415,13 +417,7 @@ mod tests {
     #[test]
     fn stat_is_unknown_without_capacity() {
         let (s, _) = MemoryStore::standalone(None);
-        assert_eq!(
-            s.stat().unwrap(),
-            Stat {
-                total: None,
-                free: None
-            }
-        );
+        assert_eq!(s.stat().unwrap(), Stat::default());
     }
 
     #[test]

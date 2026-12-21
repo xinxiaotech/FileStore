@@ -259,3 +259,125 @@ fn hitting_the_reserve_evicts_cache_replicas_oldest_first_but_never_protected_on
     assert_eq!(count_on(&m, 0), 2);
     m.check_consistent().unwrap();
 }
+
+/// 只报告固定空间的存储位置，用来看报告给 `df` 的数。
+struct FixedSpace(crate::storage::Stat);
+
+impl crate::storage::ObjectStore for FixedSpace {
+    fn put(
+        &self,
+        _: crate::storage::ObjectId,
+        _: &[u8],
+    ) -> Result<(), crate::storage::StorageError> {
+        Ok(())
+    }
+    fn get(&self, _: crate::storage::ObjectId) -> Result<Vec<u8>, crate::storage::StorageError> {
+        Err(crate::storage::StorageError::NotFound)
+    }
+    fn delete(&self, _: crate::storage::ObjectId) -> Result<(), crate::storage::StorageError> {
+        Ok(())
+    }
+    fn stat(&self) -> Result<crate::storage::Stat, crate::storage::StorageError> {
+        Ok(self.0)
+    }
+    fn limits(&self) -> crate::storage::Limits {
+        crate::storage::Limits {
+            min: 0,
+            max: u64::MAX,
+            preferred: 1 << 20,
+        }
+    }
+    fn capabilities(&self) -> crate::storage::Capabilities {
+        crate::storage::Capabilities::default()
+    }
+    fn identity(&self) -> Result<Option<crate::storage::LocationId>, crate::storage::StorageError> {
+        Ok(None)
+    }
+    fn init(&self, _: crate::storage::LocationId) -> Result<(), crate::storage::StorageError> {
+        Ok(())
+    }
+    fn close(&self) -> Result<(), crate::storage::StorageError> {
+        Ok(())
+    }
+}
+
+struct FixedView(Vec<crate::placement::LocationInfo>);
+
+impl crate::placement::Locations for FixedView {
+    fn locations(&self) -> Vec<crate::placement::LocationInfo> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn the_space_reported_to_df_counts_what_can_take_data_less_the_reserve_and_each_file_system_once() {
+    use crate::placement::{DesiredState, LocationInfo, ObservedState};
+    use crate::storage::Stat;
+    let stat = |total, free, filesystem| Stat {
+        total: Some(total),
+        free: Some(free),
+        filesystem,
+    };
+    // (存储位置的状态, 报告的空间, 保留空间)
+    type Case = (&'static str, Box<dyn Fn(&mut LocationInfo)>, Stat, u64);
+    let cases: Vec<Case> = vec![
+        // 两个在同一个文件系统上：只算一次，扣较小的保留空间。
+        ("a", Box::new(|_| {}), stat(1000, 600, Some(7)), 100),
+        ("b", Box::new(|_| {}), stat(1000, 600, Some(7)), 50),
+        // 触到保留空间：总空间算，可用空间是 0。
+        ("c", Box::new(|_| {}), stat(500, 30, None), 40),
+        // 不能接收新数据的都不算。
+        (
+            "ro",
+            Box::new(|l| l.desired = DesiredState::ReadOnly),
+            stat(1 << 20, 1 << 20, None),
+            0,
+        ),
+        (
+            "drain",
+            Box::new(|l| l.desired = DesiredState::Drained),
+            stat(1 << 20, 1 << 20, None),
+            0,
+        ),
+        (
+            "down",
+            Box::new(|l| l.desired = DesiredState::Offline),
+            stat(1 << 20, 1 << 20, None),
+            0,
+        ),
+        (
+            "gone",
+            Box::new(|l| l.observed = ObservedState::Offline),
+            stat(1 << 20, 1 << 20, None),
+            0,
+        ),
+        // 给不出空间的不算。
+        ("unknown", Box::new(|_| {}), Stat::default(), 0),
+        // 不在同一个文件系统上的各算各的；不按份数折算。
+        ("d", Box::new(|_| {}), stat(2000, 900, Some(8)), 0),
+    ];
+    let meta = std::sync::Arc::new(crate::meta::Meta::open_memory().unwrap());
+    meta.init_tile_size(16).unwrap();
+    let mut stores: Vec<(
+        crate::storage::LocationId,
+        std::sync::Arc<dyn crate::storage::ObjectStore>,
+    )> = Vec::new();
+    let mut infos = Vec::new();
+    for (i, (name, edit, st, reserve)) in cases.into_iter().enumerate() {
+        let mut l = LocationInfo::new(lid(i), name);
+        l.free = st.free;
+        l.reserve = reserve;
+        edit(&mut l);
+        infos.push(l);
+        stores.push((lid(i), std::sync::Arc::new(FixedSpace(st))));
+    }
+    let layer = crate::data::DataLayer::new(
+        meta,
+        stores,
+        std::sync::Arc::new(crate::clock::ManualClock::new(crate::clock::Timestamp(1))),
+        crate::data::Options::default(),
+    )
+    .unwrap()
+    .with_locations(std::sync::Arc::new(FixedView(infos)));
+    assert_eq!(layer.capacity(), (1000 + 500 + 2000, 550 + 900));
+}

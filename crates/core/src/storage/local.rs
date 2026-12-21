@@ -80,6 +80,42 @@ mod sys {
         Ok(())
     }
 
+    /// 目录所在的文件系统的标识：Unix 上是设备号，Windows 上是卷的序列号。
+    #[cfg(unix)]
+    pub fn filesystem_of(path: &Path) -> Option<u64> {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| std::os::unix::fs::MetadataExt::dev(&m))
+    }
+    #[cfg(windows)]
+    pub fn filesystem_of(path: &Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut volume = [0u16; 1024];
+        // SAFETY: `wide` 以 0 结尾；`volume` 的长度如实传入。
+        let ok =
+            unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+        if ok == 0 {
+            return None;
+        }
+        let mut serial = 0u32;
+        // SAFETY: `volume` 由上一步填成以 0 结尾的卷路径；不要的输出传空指针和 0 长度。
+        let ok = unsafe {
+            GetVolumeInformationW(
+                volume.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut serial,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ok != 0).then_some(u64::from(serial))
+    }
+
     /// （总空间，普通用户可用空间），单位字节。
     #[cfg(unix)]
     pub fn space(path: &Path) -> io::Result<(u64, u64)> {
@@ -451,6 +487,7 @@ impl ObjectStore for LocalStore {
         Ok(Stat {
             total: Some(total),
             free: Some(free),
+            filesystem: sys::filesystem_of(&self.root),
         })
     }
 
@@ -654,6 +691,10 @@ mod tests {
         let st = s.stat().unwrap();
         assert!(st.total.unwrap() > 0);
         assert!(st.free.unwrap() <= st.total.unwrap());
+        // 同一个文件系统上的另一个目录：标识相同。
+        let (_other, t) = fresh();
+        assert!(st.filesystem.is_some());
+        assert_eq!(t.stat().unwrap().filesystem, st.filesystem);
     }
 
     #[test]
