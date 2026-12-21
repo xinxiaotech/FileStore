@@ -652,6 +652,18 @@ fn the_web_api_manages_mounts_and_browses_directories() {
         400
     );
 
+    // 开关只认 1 或 true，不要时不给：read_only=0 不能被当成“只读”。
+    for opt in ["read_only=0", "allow_other=false"] {
+        let (c, body) = http(
+            &addr,
+            "POST",
+            &format!("/api/mounts/mount?mountpoint={}&{opt}", m1.display()),
+            auth,
+        );
+        assert_eq!(c, 400, "{opt}：{body}");
+        assert!(!is_mounted(&m1), "{opt}");
+    }
+
     // 挂载一个子目录、只读；列表里出现；卸载后消失。
     let q = format!(
         "/api/mounts/mount?mountpoint={}&subtree=/docs&read_only=1",

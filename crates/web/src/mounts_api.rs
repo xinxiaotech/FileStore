@@ -188,8 +188,8 @@ pub fn mount(svc: &Services, req: &Request) -> R {
         .mount(
             param(req, "mountpoint")?,
             if subtree.is_empty() { "/" } else { subtree },
-            req.query.contains_key("read_only"),
-            req.query.contains_key("allow_other"),
+            crate::flag(req, "read_only")?,
+            crate::flag(req, "allow_other")?,
             crate::flag(req, "auto_mount")?,
         )
         .map_err(|e| (409, e))?;
