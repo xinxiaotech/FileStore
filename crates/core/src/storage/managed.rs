@@ -39,6 +39,10 @@ struct HealthState {
     last_error: Option<LastError>,
     total: Option<u64>,
     free: Option<u64>,
+    /// 正在写的字节数：开始写时已经从 `free` 里扣掉，写完之前查到的空间里可能还没有它们。
+    writing: u64,
+    /// 写成了的字节数的累计（回绕）。查空间期间写成的，查到的数里可能没有，也要扣掉。
+    written: u64,
 }
 
 /// 最近一次出错。
@@ -113,8 +117,9 @@ impl ManagedStore {
 
     /// 后台探测：离线与否都真的调用一次 `stat`，更新状态和空间。
     pub fn probe(&self) {
+        let since = self.written();
         let r = self.call(true, false, |s| s.stat());
-        self.remember_space(&r);
+        self.remember_space(&r, since);
     }
 
     /// 在后台重新查一次空间，不等它查完：驱动卡住时不拖住调用者。上一次还没查完就不再查。
@@ -130,16 +135,27 @@ impl ManagedStore {
         });
     }
 
-    /// 写成 `len` 字节之后，记下的可用空间先减掉它，不等下次查询：两次查询之间连续写入时，
-    /// 判断保留空间用的数不至于一直停在写之前。写的时候报空间不足，就记成没有可用空间，
-    /// 下次查询再更新。
-    fn account_put(&self, len: u64, result: &Result<(), StorageError>) {
+    /// 开始写 `len` 字节之前，记下的可用空间先减掉它，不等下次查询：同时写的几个互相看得到，
+    /// 两次查询之间连续写入时，判断保留空间用的数也不至于一直停在写之前。
+    fn begin_put(&self, len: u64) {
         let mut h = self.health.state.lock().unwrap();
+        h.free = h.free.map(|f| f.saturating_sub(len));
+        h.writing += len;
+    }
+
+    /// 写完了：没写成的加回来；写的时候报空间不足，就记成没有可用空间，下次查询再更新。
+    fn end_put(&self, len: u64, result: &Result<(), StorageError>) {
+        let mut h = self.health.state.lock().unwrap();
+        h.writing -= len;
         match result {
-            Ok(()) => h.free = h.free.map(|f| f.saturating_sub(len)),
+            Ok(()) => h.written = h.written.wrapping_add(len),
             Err(StorageError::NoSpace) => h.free = Some(0),
-            Err(_) => {}
+            Err(_) => h.free = h.free.map(|f| f.saturating_add(len)),
         }
+    }
+
+    fn written(&self) -> u64 {
+        self.health.state.lock().unwrap().written
     }
 
     /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。
@@ -175,11 +191,14 @@ impl ManagedStore {
         result
     }
 
-    fn remember_space(&self, r: &Result<Stat, StorageError>) {
+    /// 记下查到的空间。`since` 是开始查时的 `written`：正在写的和查的期间写成的，查到的数里
+    /// 可能还没有，照样扣掉（查的期间写成、其实已经算进去的会多扣一次，下次查询时更正）。
+    fn remember_space(&self, r: &Result<Stat, StorageError>, since: u64) {
         if let Ok(st) = r {
             let mut h = self.health.state.lock().unwrap();
+            let pending = h.writing.saturating_add(h.written.wrapping_sub(since));
             h.total = st.total;
-            h.free = st.free;
+            h.free = st.free.map(|f| f.saturating_sub(pending));
         }
     }
 
@@ -225,8 +244,10 @@ impl ManagedStore {
 
 impl ObjectStore for ManagedStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
+        let len = data.len() as u64;
+        self.begin_put(len);
         let r = self.call(false, true, |s| s.put(id, data));
-        self.account_put(data.len() as u64, &r);
+        self.end_put(len, &r);
         r
     }
 
@@ -239,8 +260,9 @@ impl ObjectStore for ManagedStore {
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
+        let since = self.written();
         let r = self.call(false, false, |s| s.stat());
-        self.remember_space(&r);
+        self.remember_space(&r, since);
         r
     }
 
@@ -386,6 +408,38 @@ mod tests {
             assert!(Instant::now() < deadline, "后台的查询没有更新空间");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn writes_in_flight_count_against_the_free_space_on_record() {
+        let (m, c) = managed(ManagedOptions::default());
+        m.stat().unwrap();
+        let m = Arc::new(m);
+        // 三个写同时进行、都还没写完：记下的可用空间已经扣掉三份，后来的写入看得到它们。
+        c.hold(Op::Put);
+        let handles: Vec<_> = (0..3u8)
+            .map(|i| {
+                let m = m.clone();
+                std::thread::spawn(move || m.put(oid(i + 1), &[0; 100]))
+            })
+            .collect();
+        c.wait_held(3);
+        assert_eq!(m.health().space().1, Some(700));
+        // 这时查一次空间：盘上还没有它们，查到的数不能把正在写的冲掉。
+        m.stat().unwrap();
+        assert_eq!(m.health().space().1, Some(700));
+        // 一个失败了：扣掉的加回来；写成的照旧扣着。
+        c.fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+        c.release(Op::Put);
+        let failed = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(failed, 1);
+        assert_eq!(m.health().space().1, Some(800));
+        m.stat().unwrap();
+        assert_eq!(m.health().space().1, Some(800));
     }
 
     #[test]
