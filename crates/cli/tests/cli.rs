@@ -612,6 +612,66 @@ fn maintain_status_points_at_what_needs_doing() {
     assert!(s.contains("没有待处理的事"), "{s}");
 }
 
+/// 两个存储位置、要两份的文件系统，里面有一个文件。
+fn two_copies(dir: &Path) -> std::path::PathBuf {
+    let db = dir.join("fs.db");
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for n in ["d1", "d2"] {
+        std::fs::create_dir(dir.join(n)).unwrap();
+        let p = format!("path={}", dir.join(n).display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    ok(&db, &["file", "mkdir", "/照片"], None);
+    ok(&db, &["file", "put", "/照片/a.jpg"], Some(&[7u8; 300]));
+    db
+}
+
+#[test]
+fn quarantined_replicas_are_listed_and_deleted_only_with_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = two_copies(dir.path());
+    let fails = |args: &[&str]| {
+        let out = run(&db, args, None);
+        assert!(!out.status.success(), "{args:?} 不该成功");
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+
+    // 没有被隔离的副本。
+    let s = ok(&db, &["maintain", "quarantine", "list"], None);
+    assert!(s.contains("没有被隔离的副本"), "{s}");
+    let s = ok(&db, &["maintain", "quarantine", "delete", "--all"], None);
+    assert!(s.contains("没有被隔离的副本"), "{s}");
+    let s = ok(&db, &["location", "usage", "d1"], None);
+    assert!(s.contains("被隔离的副本 0"), "{s}");
+
+    // 要说清删哪些。
+    fails(&["maintain", "quarantine", "delete"]);
+    fails(&["maintain", "quarantine", "delete", "--location", "d1"]);
+    let id = "0".repeat(32);
+    fails(&["maintain", "quarantine", "delete", &id, "d1", "--all"]);
+    assert!(fails(&["maintain", "quarantine", "delete", "xyz", "d1"]).contains("认不出"));
+    assert!(fails(&["maintain", "quarantine", "delete", &id, "nope"]).contains("没有名为 nope"));
+    assert!(
+        fails(&["maintain", "quarantine", "delete", &id, "d1", "--yes"]).contains("没有 object")
+    );
+    assert!(
+        fails(&[
+            "maintain",
+            "quarantine",
+            "delete",
+            "--all",
+            "--location",
+            "nope"
+        ])
+        .contains("没有名为 nope")
+    );
+}
+
 /// 不带 --db 时用各平台的默认位置；只有创建命令会建出它。
 #[cfg(target_os = "linux")]
 #[test]

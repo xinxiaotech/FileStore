@@ -1047,6 +1047,8 @@ fn commands_coexist_with_a_running_serve() {
         &["location", "remove", "disk1"][..],
         &["maintain", "reconcile"],
         &["maintain", "reclaim"],
+        &["maintain", "quarantine", "list"],
+        &["maintain", "quarantine", "delete", "--all", "--yes"],
     ] {
         let o = run(args);
         assert!(!o.status.success(), "{args:?}");

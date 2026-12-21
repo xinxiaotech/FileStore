@@ -27,7 +27,7 @@ pub(crate) fn list(svc: &Services) -> R {
         .collect();
     let name = |id: LocationId| names.get(&id).cloned().unwrap_or_else(|| id.to_string());
     let blobs: Vec<_> = list.copies.iter().filter_map(|q| q.blob).collect();
-    let files = files_of_blobs(&svc.fs, &blobs).map_err(fs_err)?;
+    let files = files_of_blobs(&svc.meta, &blobs).map_err(fs_err)?;
     let copies = list
         .copies
         .iter()

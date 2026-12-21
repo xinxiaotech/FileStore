@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use crate::data::BlobId;
+use crate::meta::Meta;
 
 pub fn split(path: &str) -> Result<(&str, &str), String> {
     let trimmed = path.trim_end_matches('/');
@@ -60,14 +61,19 @@ pub struct BlobFiles {
 ///
 /// inode 表没有按 blob 的索引（有了会拖慢每一次建文件），这里每 500 个 blob 扫一遍 inode 表：
 /// 给列表里有限的几项用，不要拿它查大批的 blob。
-pub fn files_of_blobs(fs: &Fs, blobs: &[BlobId]) -> Result<HashMap<BlobId, BlobFiles>, FsError> {
+///
+/// 只要元数据库，不要打开文件系统：常驻进程在运行时，别的进程也可以拿它来查。
+pub fn files_of_blobs(
+    meta: &Meta,
+    blobs: &[BlobId],
+) -> Result<HashMap<BlobId, BlobFiles>, FsError> {
     let wanted: Vec<BlobId> = blobs
         .iter()
         .copied()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    fs.read_conn(|c| {
+    let found = |c: &Connection| -> Result<HashMap<BlobId, BlobFiles>, FsError> {
         let mut out: HashMap<BlobId, BlobFiles> = HashMap::new();
         for chunk in wanted.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
@@ -103,7 +109,8 @@ pub fn files_of_blobs(fs: &Fs, blobs: &[BlobId]) -> Result<HashMap<BlobId, BlobF
             }
         }
         Ok(out)
-    })
+    };
+    meta.with(|c| Ok(found(c))).map_err(FsError::from)?
 }
 
 /// 目录 `parent` 里名为 `name` 的那一项的完整路径；往上走不到根目录时没有。

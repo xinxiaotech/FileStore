@@ -808,7 +808,7 @@ fn the_files_of_a_blob_are_found_by_walking_up_from_its_inode() {
     let (ba, bb, bgone) = (blob(a.ino), blob(b.ino), blob(gone.ino));
     let unknown = crate::data::BlobId([9; 16]);
 
-    let found = files_of_blobs(&w.fs, &[ba, bb, bgone, unknown, ba]).unwrap();
+    let found = files_of_blobs(&w.meta, &[ba, bb, bgone, unknown, ba]).unwrap();
     assert_eq!(found.len(), 2);
     // 有硬链接时给其中一条路径（按所在目录和名字排最前的），并报一共几条。
     assert_eq!(
@@ -821,12 +821,12 @@ fn the_files_of_a_blob_are_found_by_walking_up_from_its_inode() {
     w.fs.unlink(&root, ROOT, "a 的硬链接").unwrap();
     w.fs.rename(&root, ROOT, "照片", ROOT, "相册", Default::default())
         .unwrap();
-    let found = files_of_blobs(&w.fs, &[ba]).unwrap();
+    let found = files_of_blobs(&w.meta, &[ba]).unwrap();
     assert_eq!(
         (found[&ba].path.as_str(), found[&ba].count),
         ("/相册/2024/a.jpg", 1)
     );
-    assert!(files_of_blobs(&w.fs, &[]).unwrap().is_empty());
+    assert!(files_of_blobs(&w.meta, &[]).unwrap().is_empty());
     w.fs.close(gone.ino).unwrap();
 }
 
