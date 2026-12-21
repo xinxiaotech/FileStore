@@ -43,7 +43,7 @@ export interface LocationInfo {
   since?: number
   total: number | null
   free: number | null
-  /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。不保留或总量未知时为 null。 */
+  /** 保留空间的生效值（字节）；剩余空间不高于它就不再放入新数据（触到保留空间）。生效值是 0（不保留，或只按比例而总空间不知道）时为 null。 */
   reserve: number | null
   /** 生效值来自哪一层：这个存储位置自己的设置、全局设置，还是内置默认。保留空间后端还没有时不给。 */
   reserveFrom?: ReserveLayer
