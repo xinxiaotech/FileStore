@@ -1341,9 +1341,17 @@ fn run(steps: &[Step]) -> Result<(), String> {
     if got != model {
         return Err("收尾内容不同".into());
     }
+    // 有被隔离副本的存储位置，在用户删掉那份副本之前不再放这个 object 的新副本，
+    // 所以期望的份数是 2 和剩下能放的存储位置数里小的那个。
+    let quarantined = m.quarantined();
     for (o, locs) in m.replicas() {
-        if locs.len() != 2 {
-            return Err(format!("object {o:?} 有 {} 份副本，期望 2", locs.len()));
+        let blocked = quarantined.keys().filter(|(q, _)| *q == o).count();
+        let want = 2.min(4 - blocked);
+        if locs.len() != want {
+            return Err(format!(
+                "object {o:?} 有 {} 份副本，期望 {want}（{blocked} 个存储位置有它被隔离的副本）",
+                locs.len()
+            ));
         }
     }
     m.check_consistent()
