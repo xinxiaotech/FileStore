@@ -6,15 +6,50 @@
 //!
 //! 被隔离的副本这次又通过核对（文件被放回、网盘恢复一致）时，重新读一次确认，恢复成算数的
 //! 副本。object 这时已经补够了的话，它就是一份多余的副本，由调和按移除多余副本的规则处理。
+//!
+//! 一个存储位置一次出现大量丢失（份数和比例都达到，只数丢失、不数损坏），多半是路径或挂载
+//! 出了问题：暂停对它的自动修复。暂停期间它上面有问题的副本（丢失的和损坏的）都不隔离，记成
+//! 暂缓修复的副本（`repair_held` 表），等用户照常修复或者重新检查；它上面丢失的副本也不让
+//! object 被判为丢失。暂停的状态就是这张表：存储位置上有还算数的暂缓修复的副本，就是暂停着。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::params;
 
 use super::quarantine::QuarantineReason;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, replica_locations, ts};
+use super::{DataError, DataLayer, replica_locations, to16, ts};
 use crate::storage::{LocationId, ObjectId};
+
+/// 一次检查里一个存储位置上至少丢失这么多份副本，才可能算大量丢失。初值，是推测。
+pub const PAUSE_MIN_MISSING: usize = 10;
+/// 并且丢失的份数不低于这个存储位置这次核对了的副本数的百分之几。初值，是推测。
+pub const PAUSE_MIN_PERCENT: usize = 5;
+
+/// 一个存储位置这次核对了 `checked` 份副本（无误、丢失、损坏的都算，接入不上的不算），
+/// 其中丢失 `missing` 份：算不算大量丢失。
+pub fn mass_loss(missing: usize, checked: usize) -> bool {
+    missing >= PAUSE_MIN_MISSING && missing * 100 >= checked * PAUSE_MIN_PERCENT
+}
+
+/// 这次核对覆盖了多少：整体检查能重新判定各存储位置暂停与否；检查单个文件、读到损坏之后
+/// 核对几个 object 只看了一小部分，只会让存储位置暂停，不解除。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+    All,
+    Part,
+}
+
+/// 暂停了自动修复的一个存储位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairPause {
+    pub location: LocationId,
+    /// 暂缓修复的副本里丢失的和损坏的份数（只算还记着、还算数的副本）。
+    pub missing: usize,
+    pub corrupt: usize,
+    /// 最近一次发现其中的副本有问题的时间（毫秒）。
+    pub found_at: u64,
+}
 
 /// 一次核对里一份副本的结论。
 #[derive(Clone, Debug)]
@@ -38,19 +73,108 @@ pub(super) struct Settled {
     pub repaired: usize,
     /// 恢复成算数的份数。
     pub restored: usize,
+    /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本数。
+    pub held: usize,
+    /// 这次之后暂停了自动修复的存储位置。
+    pub paused: Vec<LocationId>,
 }
 
 impl DataLayer {
     /// 按一次做完的核对的结论下结论；`repair` 时再修复：先恢复又通过核对的被隔离的副本
-    /// （恢复的那份可以当修复用的好副本），再隔离另有好副本的有问题的副本。
-    pub(super) fn settle(&self, found: &[Found], repair: bool) -> Result<Settled, DataError> {
+    /// （恢复的那份可以当修复用的好副本），再隔离另有好副本的有问题的副本。暂停了自动修复的
+    /// 存储位置上的有问题的副本不隔离，记成暂缓修复的副本。
+    pub(super) fn settle(
+        &self,
+        found: &[Found],
+        repair: bool,
+        scope: Scope,
+    ) -> Result<Settled, DataError> {
         let mut out = Settled::default();
-        // 每个 object：好副本数（含这次通过的被隔离的副本）、无法下结论的副本数。
+        // 每个存储位置这次核对了几份算数的副本、其中丢失几份。
+        let mut per_loc: BTreeMap<LocationId, (usize, usize)> = BTreeMap::new();
+        for f in found.iter().filter(|f| !f.quarantined) {
+            let entry = per_loc.entry(f.loc).or_default();
+            match f.result {
+                ReplicaCheck::Ok | ReplicaCheck::Corrupt => entry.0 += 1,
+                ReplicaCheck::Missing => {
+                    entry.0 += 1;
+                    entry.1 += 1;
+                }
+                _ => {}
+            }
+        }
+        let before = self.paused_locations()?;
+        let decided = |l: &LocationId| per_loc.get(l).is_some_and(|(checked, _)| *checked > 0);
+        let mut paused: BTreeSet<LocationId> = per_loc
+            .iter()
+            .filter(|(_, (checked, missing))| mass_loss(*missing, *checked))
+            .map(|(l, _)| *l)
+            .collect();
+        // 整体检查重新判定它核对到了的存储位置；一份都没核对到的（离线）沿用原来的状态。
+        // 只看了一小部分的核对不解除暂停。
+        paused.extend(
+            before
+                .iter()
+                .filter(|l| scope == Scope::Part || !decided(l))
+                .copied(),
+        );
+        let bad = |f: &Found| {
+            !f.quarantined && matches!(f.result, ReplicaCheck::Missing | ReplicaCheck::Corrupt)
+        };
+        let held: Vec<&Found> = found
+            .iter()
+            .filter(|f| bad(f) && paused.contains(&f.loc))
+            .collect();
+        let now = ts(self.clock.now());
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            if scope == Scope::All {
+                for l in per_loc.keys().filter(|l| decided(l)) {
+                    tx.execute(
+                        "DELETE FROM repair_held WHERE location_id=?1",
+                        params![l.0.as_slice()],
+                    )?;
+                }
+                // 副本记录已经不在、或者已经被隔离的，不再算暂缓修复。
+                tx.execute(
+                    "DELETE FROM repair_held WHERE NOT EXISTS
+                       (SELECT 1 FROM replica r WHERE r.object_id = repair_held.object_id
+                          AND r.location_id = repair_held.location_id
+                          AND r.quarantined_at IS NULL)",
+                    [],
+                )?;
+            }
+            for f in &held {
+                let reason = if f.result == ReplicaCheck::Missing {
+                    QuarantineReason::Missing
+                } else {
+                    QuarantineReason::Corrupt
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO repair_held(object_id, location_id, reason, found_at)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![
+                        f.object.0.as_slice(),
+                        f.loc.0.as_slice(),
+                        reason.name(),
+                        now
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        out.held = held.len();
+        out.paused = self.paused_locations()?.into_iter().collect();
+        let paused: BTreeSet<LocationId> = out.paused.iter().copied().collect();
+        // 每个 object：好副本数（含这次通过的被隔离的副本）、无法下结论的副本数。暂停了自动
+        // 修复的存储位置上丢失的副本也无法下结论：多半是那里的路径或挂载不对。
         let mut tally: BTreeMap<ObjectId, (usize, usize)> = BTreeMap::new();
         for f in found {
             let entry = tally.entry(f.object).or_default();
             match f.result {
                 ReplicaCheck::Ok => entry.0 += 1,
+                ReplicaCheck::Missing if paused.contains(&f.loc) => entry.1 += 1,
                 ReplicaCheck::Missing | ReplicaCheck::Corrupt => {}
                 _ => entry.1 += 1,
             }
@@ -71,10 +195,7 @@ impl DataLayer {
         // 每个 object 现在核对通过的那份副本在哪；找不到是 `None`。一个 object 只找一次。
         let mut good_at: HashMap<ObjectId, Option<LocationId>> = HashMap::new();
         for f in found {
-            if f.quarantined
-                || !matches!(f.result, ReplicaCheck::Missing | ReplicaCheck::Corrupt)
-                || tally[&f.object].0 == 0
-            {
+            if !bad(f) || paused.contains(&f.loc) || tally[&f.object].0 == 0 {
                 continue;
             }
             // 重新读一次：扫描可能过去很久了，那时的结论可能只是一时读错。
@@ -166,6 +287,50 @@ impl DataLayer {
                     good.0.as_slice()
                 ],
             )?)
+        })
+    }
+}
+
+impl DataLayer {
+    /// 暂停了自动修复的存储位置：上面有还记着、还算数的暂缓修复的副本。
+    fn paused_locations(&self) -> Result<BTreeSet<LocationId>, DataError> {
+        Ok(self
+            .repair_pauses()?
+            .into_iter()
+            .map(|p| p.location)
+            .collect())
+    }
+
+    /// 暂停了自动修复的存储位置，以及各自暂缓修复的副本数。
+    pub fn repair_pauses(&self) -> Result<Vec<RepairPause>, DataError> {
+        self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT h.location_id, SUM(h.reason = 'missing'), SUM(h.reason <> 'missing'),
+                        MAX(h.found_at)
+                 FROM repair_held h JOIN replica r
+                   ON r.object_id = h.object_id AND r.location_id = h.location_id
+                 WHERE r.quarantined_at IS NULL
+                 GROUP BY h.location_id ORDER BY h.location_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (loc, missing, corrupt, at) = row?;
+                out.push(RepairPause {
+                    location: LocationId(to16(loc)?),
+                    missing: missing as usize,
+                    corrupt: corrupt as usize,
+                    found_at: at as u64,
+                });
+            }
+            Ok(out)
         })
     }
 }

@@ -197,14 +197,15 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}淘汰了 {} 份过期的缓存副本", r.evicted),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}",
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
-                r.unreachable
+                r.unreachable,
+                paused_note(r)
             ),
             Report::Repair(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}",
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -214,10 +215,23 @@ impl Report {
                     format!("，{} 份被隔离的副本又通过核对，已恢复", r.restored)
                 } else {
                     String::new()
-                }
+                },
+                paused_note(r)
             ),
         }
     }
+}
+
+/// 检查之后有存储位置暂停了自动修复时补的一句。
+fn paused_note(r: &CheckReport) -> String {
+    if r.paused.is_empty() {
+        return String::new();
+    }
+    format!(
+        "；{} 个存储位置一次丢失大量副本，暂停了对它们的自动修复，{} 份有问题的副本没有隔离",
+        r.paused.len(),
+        r.held
+    )
 }
 
 #[derive(Default)]

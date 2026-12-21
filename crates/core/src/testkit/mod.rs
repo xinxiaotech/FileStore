@@ -5,3 +5,4 @@ pub mod multi_location;
 pub mod naming;
 pub mod object_store;
 mod quarantine;
+mod repair_pause;

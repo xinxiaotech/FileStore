@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use super::repair::Found;
+use super::repair::{Found, Scope};
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, to16};
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -28,6 +28,10 @@ pub struct CheckReport {
     pub repaired: usize,
     /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
     pub restored: usize,
+    /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本数。
+    pub held: usize,
+    /// 这次检查之后暂停了自动修复的存储位置（一次出现大量丢失）。
+    pub paused: Vec<LocationId>,
     /// 没能核对的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
     /// 中途被取消：只核对了一部分，不下“丢失”的结论，也不修复。
@@ -243,10 +247,12 @@ impl DataLayer {
         if report.cancelled {
             return Ok(report);
         }
-        let settled = self.settle(&found, repair)?;
+        let settled = self.settle(&found, repair, Scope::All)?;
         report.lost = settled.lost;
         report.repaired = settled.repaired;
         report.restored = settled.restored;
+        report.held = settled.held;
+        report.paused = settled.paused;
         Ok(report)
     }
 }

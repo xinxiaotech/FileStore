@@ -33,6 +33,8 @@ replica(object_id, location_id, expire_at, verified_at, quarantined_at, quaranti
     索引 (location_id, object_id)，只含被隔离的行
 location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
 gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
+repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本：所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本，详见完整性设计
+    主键 (location_id, object_id)
 ```
 
 - `object_id` 是 128 位随机数，是 `object` 的主键。`Put` 只创建不覆盖：id 已存在时存储层或数据库报错，数据层换新 id 重试。完整性靠 `checksum` 列校验。
@@ -41,7 +43,7 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 - `live_bytes` 是该 object 中仍被 slice 引用的字节数，用来计算垃圾比。
 - 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slice` 的 `object_id` 索引反查，`object` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
 - 副本行只在数据写完之后才插入：`replica` 中没有被隔离的每一行都表示该副本已完整落盘，这些是**算数的副本**。
-- 被隔离的行（`quarantined_at` 非空，记的是隔离的时间；`quarantine_reason` 是原因，`corrupt` 表示文件在但内容对不上，`missing` 表示文件不在）不算副本：不满足预期位置的条目，不算进保底份数，读取、检查、淘汰、移除多余副本都不碰它，统计副本数和唯一副本时也不算。它的记录和文件留到用户确认删除，或者所属的 object 被回收。它所在的存储位置上不再放这个 object 的新副本：规划时那个存储位置仍算符合条件（所以“全部”的条目不会显示成已满足），只是不能新增；复制在登记之前再看一次副本表，发现是被隔离的行就放弃。
+- 被隔离的行（`quarantined_at` 非空，记的是隔离的时间；`quarantine_reason` 是原因，`corrupt` 表示文件在但内容对不上，`missing` 表示文件不在）不算副本：不满足预期位置的条目，不算进保底份数，读取、淘汰、移除多余副本都不碰它，统计副本数和唯一副本时也不算；检查会读它，又通过核对的恢复成算数的副本。它的记录和文件留到用户确认删除，或者所属的 object 被回收。它所在的存储位置上不再放这个 object 的新副本：规划时那个存储位置仍算符合条件（所以“全部”的条目不会显示成已满足），只是不能新增；复制在登记之前再看一次副本表，发现是被隔离的行就放弃。
 - `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不满足预期位置的条目，但算进保底份数。
 - `verified_at` 是副本最后一次通过大小和校验和核对的时间；为空表示没有核对过。只在检查或读取中通过核对时更新，写入时不设置。
 - 一个 blob 的所有 tile 默认尽量放在同一个存储位置，满了再溢出（粘性放置），平时 blob 的可读性只取决于少数几块盘。

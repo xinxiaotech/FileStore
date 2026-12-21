@@ -464,6 +464,20 @@ pub(crate) fn print_tasks(
             w(out, line)?;
         }
     }
+    for p in layer.repair_pauses().map_err(|e| e.to_string())? {
+        w(
+            out,
+            format!(
+                "暂停了自动修复：{}（{}发现 {} 份副本丢失、{} 份损坏，没有隔离）",
+                names
+                    .get(&p.location)
+                    .map_or("已移除的存储位置", |n| n.as_str()),
+                ago(now, p.found_at),
+                p.missing,
+                p.corrupt
+            ),
+        )?;
+    }
     Ok(())
 }
 
@@ -541,8 +555,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             println!("已回收 {n} 个 object");
         }
         MaintainCommand::Check { repair } => {
-            let layer = open_layer(db, Need::Data)?;
-            let r = layer.check(repair).map_err(|e| e.to_string())?;
+            let o = open_all(db, Need::Data)?;
+            let names: std::collections::HashMap<_, _> = locations::list(&o.meta)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|l| (l.id, l.name))
+                .collect();
+            let r = o.layer.check(repair).map_err(|e| e.to_string())?;
             println!(
                 "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
                 r.checked,
@@ -567,6 +586,14 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 println!(
                     "{} 份被隔离的副本又通过了核对，已恢复成算数的副本；多出来的副本由调和移除",
                     r.restored
+                );
+            }
+            for p in o.layer.repair_pauses().map_err(|e| e.to_string())? {
+                let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
+                println!(
+                    "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
+                     这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查",
+                    p.missing, p.corrupt
                 );
             }
             if !r.lost.is_empty() {

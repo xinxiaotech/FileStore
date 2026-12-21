@@ -48,6 +48,7 @@ pub use quarantine::{
     QuarantinedAt, QuarantinedCopy, Refill,
 };
 pub use reconcile::ReconcileReport;
+pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, mass_loss};
 use resolve::{SliceSpan, resolve};
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,

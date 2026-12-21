@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -98,6 +98,13 @@ CREATE TABLE IF NOT EXISTS xattr(
     value BLOB NOT NULL,
     PRIMARY KEY(ino, name)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS repair_held(
+    object_id BLOB NOT NULL,
+    location_id BLOB NOT NULL,
+    reason TEXT NOT NULL,
+    found_at INTEGER NOT NULL,
+    PRIMARY KEY(location_id, object_id)
+);
 CREATE TABLE IF NOT EXISTS gc_queue(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
@@ -186,6 +193,7 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
              ALTER TABLE replica ADD COLUMN quarantine_reason TEXT;",
         )?;
     }
+    // 版本 7：暂停了自动修复的存储位置上没有隔离的有问题的副本（`repair_held`），新表由建表建出。
     tx.commit()?;
     Ok(())
 }
@@ -493,6 +501,7 @@ mod version_tests {
                 "location",
                 "object",
                 "param",
+                "repair_held",
                 "replica",
                 "slice",
                 "tile_state",
@@ -597,6 +606,30 @@ mod version_tests {
             (v, verified, at, reason, indexed),
             (SCHEMA_VERSION, Some(7), None, None, 1)
         );
+    }
+
+    #[test]
+    fn upgrading_from_version_6_adds_the_table_of_replicas_held_from_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 PRAGMA user_version=6;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, rows): (i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM repair_held", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, rows), (SCHEMA_VERSION, 0));
     }
 
     #[test]
