@@ -33,8 +33,19 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         }
         return forward(&cli.command, &ep);
     }
+    if let Command::Mounts { action: None } = &cli.command {
+        return recorded_mounts(&cli.db);
+    }
     if matches!(cli.command, Command::Umount { .. } | Command::Mounts { .. }) {
         return Err("没有运行中的 serve 或 mount".into());
+    }
+    if let Command::Mount {
+        auto_mount: true, ..
+    } = &cli.command
+    {
+        return Err("没有运行中的 serve 或 mount：前台运行的 mount 给的挂载只在这次运行里有效，不能自动挂载。\
+            要自动挂载，请先启动 serve（或另一个 mount），再用 mount --auto-mount 请它挂载"
+            .into());
     }
     let _guard = match &cli.db {
         Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
@@ -56,10 +67,43 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             webdav,
             subtree,
             read_only,
+            auto_mount: _,
         } => serve::mount(db, mountpoint, allow_other, web, webdav, subtree, read_only),
         // 上面已经处理：有常驻进程就转给它，没有就报错。
         Command::Umount { .. } | Command::Mounts { .. } => unreachable!(),
     }
+}
+
+/// 没有运行中的常驻进程时的 `mounts`：列出本机配置里要自动挂载的挂载。
+fn recorded_mounts(db: &Option<PathBuf>) -> Result<(), Failure> {
+    let db = db
+        .as_ref()
+        .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?;
+    if !db.exists() {
+        return Err(format!("{} 不存在", db.display()));
+    }
+    let records = crate::local_config::AutoMounts::for_db(db)?.load()?;
+    if records.is_empty() {
+        println!("没有运行中的 serve 或 mount，这台机器上也没有要自动挂载的挂载");
+        return Ok(());
+    }
+    println!(
+        "没有运行中的 serve 或 mount。下面这些记在这台机器的本机配置里，serve 或 mount 启动时自动挂载："
+    );
+    for m in records {
+        println!(
+            "{}",
+            crate::mounts::line(
+                &m.mountpoint,
+                None,
+                &m.subtree,
+                m.read_only,
+                m.allow_other,
+                true
+            )
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {

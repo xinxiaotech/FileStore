@@ -43,6 +43,7 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             allow_other,
             subtree,
             read_only,
+            auto_mount,
             ..
         } => {
             let mut v = vec![
@@ -57,6 +58,9 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             if *read_only {
                 v.push("--read-only".into());
             }
+            if *auto_mount {
+                v.push("--auto-mount".into());
+            }
             v
         }
         Command::Umount { mountpoint } => vec!["umount".to_string(), abs(mountpoint)?],
@@ -70,6 +74,12 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
                 }
                 Some(MountsCommand::Forget { mountpoint }) => {
                     v.extend(["forget".to_string(), abs(mountpoint)?]);
+                }
+                Some(MountsCommand::Auto { mountpoint, off }) => {
+                    v.extend(["auto".to_string(), abs(mountpoint)?]);
+                    if *off {
+                        v.push("--off".into());
+                    }
                 }
             }
             v

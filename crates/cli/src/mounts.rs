@@ -1,7 +1,8 @@
 //! 常驻进程里的挂载：可以同时有多个，把文件系统（或其中一个子目录）挂到不同的目录
 //! （Windows 上是盘符），共用同一个文件系统对象。挂载的状态以系统里实际的为准：
 //! 用户在外面卸载了，它仍留在列表里，标为“被外部卸载”，可以按原来的选项重新挂载，
-//! 或清除记录。列表只在内存里，常驻进程退出就没有了。
+//! 或清除记录。勾了“自动挂载”的记在本机配置里，常驻进程启动时挂上；没挂上的留在列表里，
+//! 写明原因，可以重试。没勾的只在这次运行里有效，常驻进程退出就没有了。
 //!
 //! 各平台的差别都在下面的 `sys` 模块里：Linux 和 macOS 用 FUSE，Windows 用 WinFsp。
 
@@ -12,7 +13,10 @@ use std::time::{Duration, Instant};
 use filestore_core::naming::path::resolve;
 use filestore_core::naming::{Ctx, Fs, Kind};
 
-/// 列表里一个挂载的状态：挂着，或者被外部卸载了（现在没有挂着，记录还在）。
+use crate::local_config::{AutoMount, AutoMounts};
+
+/// 列表里一个挂载的状态：挂着；被外部卸载了（现在没有挂着，记录还在）；或者没有挂上
+/// （常驻进程启动时自动挂载失败）。
 pub use filestore_web::MountStatus as Status;
 
 /// 列表里的一个挂载：挂载点、挂载时的选项和现在的状态。
@@ -22,7 +26,11 @@ pub struct Info {
     pub read_only: bool,
     /// 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。
     pub allow_other: bool,
+    /// 记在本机配置里，常驻进程启动时自动挂载。
+    pub auto_mount: bool,
     pub status: Status,
+    /// 没有挂上的原因（状态是“没有挂上”时才有）。
+    pub error: Option<String>,
 }
 
 /// 一个挂载的记录：挂载点和挂载时的选项。重新挂载时照它再挂一次。
@@ -32,6 +40,19 @@ struct Record {
     subtree: String,
     read_only: bool,
     allow_other: bool,
+    /// 记在本机配置里。
+    auto: bool,
+}
+
+impl Record {
+    fn saved(&self) -> AutoMount {
+        AutoMount {
+            mountpoint: self.mountpoint.clone(),
+            subtree: self.subtree.clone(),
+            read_only: self.read_only,
+            allow_other: self.allow_other,
+        }
+    }
 }
 
 struct Entry {
@@ -41,6 +62,18 @@ struct Entry {
     handle: Option<sys::Handle>,
     /// 这一次是什么时候挂上的。
     since: Instant,
+    /// 自动挂载没挂上的原因。没有挂着、又没有原因的，是被外部卸载了。
+    failure: Option<String>,
+}
+
+impl Entry {
+    fn status(&self) -> Status {
+        match (&self.handle, &self.failure) {
+            (Some(_), _) => Status::Mounted,
+            (None, Some(_)) => Status::NotMounted,
+            (None, None) => Status::UnmountedExternally,
+        }
+    }
 }
 
 /// 刚挂上的这段时间里不判断挂载是否还在：有的系统挂载点要过一会儿才在系统里显示出来。
@@ -49,6 +82,42 @@ const SETTLE: Duration = Duration::from_secs(3);
 pub struct Mounts {
     fs: Arc<Fs>,
     list: Mutex<Vec<Entry>>,
+    /// 这个文件系统在本机配置里的自动挂载记录；用不了时是原因（找不到配置目录，
+    /// 或者启动时读不了、看不懂那个文件）。用不了时不能勾选自动挂载，那个文件也不会被改写。
+    config: Mutex<Result<AutoMounts, String>>,
+}
+
+/// `mounts` 命令里的一行：挂载点、状态（没有运行中的常驻进程时不写）、子目录和选项。
+pub fn line(
+    mountpoint: &Path,
+    status: Option<(Status, Option<&str>)>,
+    subtree: &str,
+    read_only: bool,
+    allow_other: bool,
+    auto_mount: bool,
+) -> String {
+    let mut s = mountpoint.display().to_string();
+    if let Some((status, _)) = status {
+        s.push_str(match status {
+            Status::Mounted => "  已挂载",
+            Status::UnmountedExternally => "  被外部卸载",
+            Status::NotMounted => "  没有挂上",
+        });
+    }
+    s.push_str(&format!("  文件系统的 {subtree}"));
+    if read_only {
+        s.push_str("  只读");
+    }
+    if allow_other {
+        s.push_str("  允许其他用户访问");
+    }
+    if auto_mount {
+        s.push_str("  自动挂载");
+    }
+    if let Some((_, Some(e))) = status {
+        s.push_str(&format!("  原因：{e}"));
+    }
+    s
 }
 
 /// 挂载点的规范写法：Linux 和 macOS 是绝对路径，Windows 的盘符写成 `Z:`。
@@ -58,11 +127,97 @@ pub fn normalize(p: &Path) -> Result<PathBuf, String> {
 }
 
 impl Mounts {
-    pub fn new(fs: Arc<Fs>) -> Self {
+    /// `config`：这个文件系统在本机配置里的自动挂载记录，或者找不到它的原因。
+    pub fn new(fs: Arc<Fs>, config: Result<AutoMounts, String>) -> Self {
         Self {
             fs,
             list: Mutex::new(Vec::new()),
+            config: Mutex::new(config),
         }
+    }
+
+    /// 自动挂载的记录在哪个文件，和现在能不能用（不能用时是原因）。
+    pub fn config(&self) -> (Option<PathBuf>, Option<String>) {
+        match &*self.config.lock().unwrap() {
+            Ok(c) => (Some(c.file.clone()), None),
+            Err(e) => (None, Some(e.clone())),
+        }
+    }
+
+    /// 改本机配置里的记录；用不了时返回原因。
+    fn with_config(&self, f: impl FnOnce(&AutoMounts) -> Result<(), String>) -> Result<(), String> {
+        match &*self.config.lock().unwrap() {
+            Ok(c) => f(c),
+            Err(e) => Err(format!("自动挂载现在用不了：{e}")),
+        }
+    }
+
+    /// 常驻进程启动时：照本机配置里的记录挂上。没挂上的留在列表里，写明原因。
+    /// 返回要告诉用户的话（挂上了哪些、哪些没挂上、记录读不了）。
+    pub fn mount_recorded(&self) -> Vec<String> {
+        let records = {
+            let mut config = self.config.lock().unwrap();
+            let loaded = match &*config {
+                Ok(c) => c.load(),
+                Err(_) => return Vec::new(),
+            };
+            match loaded {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("没有自动挂载：{e}");
+                    *config = Err(e);
+                    return vec![msg];
+                }
+            }
+        };
+        let mut said = Vec::new();
+        let mut list = self.list.lock().unwrap();
+        for r in records {
+            let record = Record {
+                mountpoint: r.mountpoint,
+                subtree: r.subtree,
+                read_only: r.read_only,
+                allow_other: r.allow_other,
+                auto: true,
+            };
+            let attached = if sys::SUPPORTED {
+                self.attach(&record)
+            } else {
+                Err(sys::UNSUPPORTED.to_string())
+            };
+            let shown = record.mountpoint.display().to_string();
+            let (handle, failure) = match attached {
+                Ok(h) => {
+                    said.push(format!("已自动挂载 {shown}"));
+                    (Some(h), None)
+                }
+                Err(e) => {
+                    said.push(format!("自动挂载 {shown} 没有挂上：{e}"));
+                    (None, Some(e))
+                }
+            };
+            list.push(Entry {
+                record,
+                handle,
+                since: Instant::now(),
+                failure,
+            });
+        }
+        said
+    }
+
+    /// 列表里有没有这个挂载点。前台运行的 mount 用它，不带挂载的版本里没有。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "winfsp")
+    ))]
+    pub fn listed(&self, mountpoint: &Path) -> bool {
+        let Ok(mountpoint) = sys::normalize(mountpoint) else {
+            return false;
+        };
+        let list = self.list.lock().unwrap();
+        list.iter().any(|e| e.record.mountpoint == mountpoint)
     }
 
     pub fn supported(&self) -> bool {
@@ -109,14 +264,15 @@ impl Mounts {
         sys::mount(&self.fs, &r.mountpoint, ino, r.read_only, r.allow_other)
     }
 
-    /// 挂载。这个挂载点上要是留着一条被外部卸载的记录，挂上之后新的选项取代它；
-    /// 没挂上时那条记录不动。
+    /// 挂载。`auto`：记进本机配置，常驻进程启动时自动挂载。这个挂载点上要是留着一条
+    /// 没有挂着的记录，挂上之后新的选项（包括自动挂载）取代它；没挂上时那条记录不动。
     pub fn mount(
         &self,
         mountpoint: &Path,
         subtree: &str,
         read_only: bool,
         allow_other: bool,
+        auto: bool,
     ) -> Result<(), String> {
         if !sys::SUPPORTED {
             return Err(sys::UNSUPPORTED.into());
@@ -126,28 +282,75 @@ impl Mounts {
             subtree: subtree.to_string(),
             read_only,
             allow_other: allow_other && sys::HAS_ALLOW_OTHER,
+            auto,
         };
+        let shown = record.mountpoint.display().to_string();
         let mut list = self.list.lock().unwrap();
         Self::refresh(&mut list);
         let old = list
             .iter()
             .position(|e| e.record.mountpoint == record.mountpoint);
         if old.is_some_and(|i| list[i].handle.is_some()) {
-            return Err(format!("{} 已经挂载了", record.mountpoint.display()));
+            return Err(format!("{shown} 已经挂载了"));
         }
-        let entry = Entry {
+        let was_auto = old.is_some_and(|i| list[i].record.auto);
+        // 要改本机配置却改不了的，先不挂。
+        if auto || was_auto {
+            self.with_config(|_| Ok(()))?;
+        }
+        let mut entry = Entry {
             handle: Some(self.attach(&record)?),
             record,
             since: Instant::now(),
+            failure: None,
         };
+        let saved = if auto {
+            self.with_config(|c| c.set(entry.record.saved()))
+        } else if was_auto {
+            self.with_config(|c| c.remove(&entry.record.mountpoint))
+        } else {
+            Ok(())
+        };
+        // 没改成时，列表里如实写本机配置里现在的样子。
+        if saved.is_err() {
+            entry.record.auto = was_auto;
+        }
         match old {
             Some(i) => list[i] = entry,
             None => list.push(entry),
         }
+        saved.map_err(|e| {
+            if auto {
+                format!("记进本机配置失败：{e}（{shown} 已经挂上，但常驻进程下次启动时不会自动挂载它）")
+            } else {
+                format!("从本机配置里去掉原来的自动挂载记录失败：{e}（{shown} 已经挂上，常驻进程下次启动时仍会按原来的记录自动挂载它）")
+            }
+        })
+    }
+
+    /// 让列表里的一个挂载在常驻进程启动时自动挂载（`on`），或者不再自动挂载。
+    /// 只改本机配置里的记录，不挂载也不卸载。
+    pub fn set_auto(&self, mountpoint: &Path, on: bool) -> Result<(), String> {
+        let mountpoint = sys::normalize(mountpoint)?;
+        let mut list = self.list.lock().unwrap();
+        let Some(e) = list.iter_mut().find(|e| e.record.mountpoint == mountpoint) else {
+            return Err(format!("{} 不在挂载列表里", mountpoint.display()));
+        };
+        if e.record.auto == on {
+            return Ok(());
+        }
+        self.with_config(|c| {
+            if on {
+                c.set(e.record.saved())
+            } else {
+                c.remove(&mountpoint)
+            }
+        })?;
+        e.record.auto = on;
         Ok(())
     }
 
-    /// 卸载并从列表里去掉。
+    /// 卸载并从列表里去掉；勾了自动挂载的，本机配置里的记录也去掉，之后不再自动挂载。
     pub fn umount(&self, mountpoint: &Path) -> Result<(), String> {
         let mountpoint = sys::normalize(mountpoint)?;
         let mut list = self.list.lock().unwrap();
@@ -157,8 +360,13 @@ impl Mounts {
         };
         if list[i].handle.is_none() {
             return Err(format!(
-                "{} 已经被外部卸载，现在没有挂着；可以重新挂载它，或清除它的记录",
-                mountpoint.display()
+                "{} {}，现在没有挂着；可以重新挂载它，或清除它的记录",
+                mountpoint.display(),
+                if list[i].failure.is_some() {
+                    "没有挂上"
+                } else {
+                    "已经被外部卸载"
+                }
             ));
         }
         Self::take_down(&mountpoint, &mut list[i].handle).map_err(|e| {
@@ -167,11 +375,20 @@ impl Mounts {
                 mountpoint.display()
             )
         })?;
-        list.remove(i);
+        let e = list.remove(i);
+        if e.record.auto {
+            self.with_config(|c| c.remove(&mountpoint)).map_err(|err| {
+                format!(
+                    "已卸载 {}，但从本机配置里去掉它的自动挂载记录失败：{err}（常驻进程下次启动时还会自动挂载它）",
+                    mountpoint.display()
+                )
+            })?;
+        }
         Ok(())
     }
 
-    /// 把一个被外部卸载的挂载按原来的选项重新挂上。没挂上时记录不动。
+    /// 把一个没有挂着的挂载（被外部卸载的，或者自动挂载没挂上的）按原来的选项重新挂上。
+    /// 没挂上时记录不动，自动挂载没挂上的换成这次的原因。
     pub fn remount(&self, mountpoint: &Path) -> Result<(), String> {
         if !sys::SUPPORTED {
             return Err(sys::UNSUPPORTED.into());
@@ -185,12 +402,24 @@ impl Mounts {
         if e.handle.is_some() {
             return Err(format!("{} 还挂着，不用重新挂载", mountpoint.display()));
         }
-        e.handle = Some(self.attach(&e.record)?);
-        e.since = Instant::now();
-        Ok(())
+        match self.attach(&e.record) {
+            Ok(h) => {
+                e.handle = Some(h);
+                e.since = Instant::now();
+                e.failure = None;
+                Ok(())
+            }
+            Err(err) => {
+                if e.failure.is_some() {
+                    e.failure = Some(err.clone());
+                }
+                Err(err)
+            }
+        }
     }
 
-    /// 清除一个被外部卸载的挂载的记录。还挂着的不能清除，要先卸载。
+    /// 清除一个没有挂着的挂载的记录（自动挂载的，本机配置里的也去掉）。还挂着的不能清除，
+    /// 要先卸载。
     pub fn forget(&self, mountpoint: &Path) -> Result<(), String> {
         let mountpoint = sys::normalize(mountpoint)?;
         let mut list = self.list.lock().unwrap();
@@ -204,11 +433,16 @@ impl Mounts {
                 mountpoint.display()
             ));
         }
+        if list[i].record.auto {
+            self.with_config(|c| c.remove(&mountpoint)).map_err(|e| {
+                format!("从本机配置里去掉 {} 的记录失败：{e}", mountpoint.display())
+            })?;
+        }
         list.remove(i);
         Ok(())
     }
 
-    /// 列表里的全部挂载，被外部卸载的也在里面。
+    /// 列表里的全部挂载，没有挂着的也在里面。
     pub fn list(&self) -> Vec<Info> {
         let mut list = self.list.lock().unwrap();
         Self::refresh(&mut list);
@@ -218,15 +452,14 @@ impl Mounts {
                 subtree: e.record.subtree.clone(),
                 read_only: e.record.read_only,
                 allow_other: e.record.allow_other,
-                status: match e.handle {
-                    Some(_) => Status::Mounted,
-                    None => Status::UnmountedExternally,
-                },
+                auto_mount: e.record.auto,
+                status: e.status(),
+                error: e.failure.clone(),
             })
             .collect()
     }
 
-    /// 退出前卸载全部；忙的卸不掉，返回它们的说明。
+    /// 退出前卸载全部；忙的卸不掉，返回它们的说明。本机配置里的记录不动，下次启动时照样自动挂载。
     pub fn unmount_all(&self) -> Vec<String> {
         let mut list = self.list.lock().unwrap();
         Self::refresh(&mut list);
@@ -253,9 +486,16 @@ impl filestore_web::MountControl for Mounts {
                 subtree: m.subtree,
                 read_only: m.read_only,
                 allow_other: m.allow_other,
+                auto_mount: m.auto_mount,
                 status: m.status,
+                error: m.error,
             })
             .collect()
+    }
+
+    fn config(&self) -> (Option<String>, Option<String>) {
+        let (file, error) = Mounts::config(self);
+        (file.map(|f| f.display().to_string()), error)
     }
 
     fn mount(
@@ -264,8 +504,20 @@ impl filestore_web::MountControl for Mounts {
         subtree: &str,
         read_only: bool,
         allow_other: bool,
+        auto_mount: bool,
     ) -> Result<(), String> {
-        Mounts::mount(self, Path::new(mountpoint), subtree, read_only, allow_other)
+        Mounts::mount(
+            self,
+            Path::new(mountpoint),
+            subtree,
+            read_only,
+            allow_other,
+            auto_mount,
+        )
+    }
+
+    fn set_auto_mount(&self, mountpoint: &str, on: bool) -> Result<(), String> {
+        Mounts::set_auto(self, Path::new(mountpoint), on)
     }
 
     fn umount(&self, mountpoint: &str) -> Result<(), String> {

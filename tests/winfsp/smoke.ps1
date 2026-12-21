@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("fs-smoke-" + [guid]::NewGuid())
 New-Item -ItemType Directory "$work\disk" | Out-Null
 $db = "$work\fs.db"
+# 本机配置（自动挂载的记录）也放在临时目录里，不碰这台机器上的。
+$env:FILESTORE_CONFIG_DIR = "$work\config"
 function Fs { & $Exe --db $db @args; if ($LASTEXITCODE -ne 0) { throw "filestore $args 失败" } }
 function Check($cond, $msg) { if (-not $cond) { throw "失败：$msg" } else { Write-Host "ok: $msg" } }
 function Annotate($text) { Write-Host ("::error::" + ($text -replace "`r?`n", " | ")) }
@@ -67,8 +69,9 @@ try {
     $up = $false
     while (-not $up -and (Get-Date) -lt $deadline) {
         if ($srv.HasExited) { throw "serve 提前退出：$(Get-Content "$work\serve.err" -Raw)" }
-        & $Exe --db $db mounts *> $null
-        $up = ($LASTEXITCODE -eq 0)
+        # 没有常驻进程时 mounts 也成功（列出本机配置里的自动挂载），要等到它回答“没有挂载”。
+        $said = (& $Exe --db $db mounts 2>$null) -join "`n"
+        $up = ($LASTEXITCODE -eq 0) -and ($said -match '没有挂载') -and -not ($said -match '没有运行中的')
         if (-not $up) { Start-Sleep -Milliseconds 300 }
     }
     Check $up "serve 起来了，命令行能连上它"

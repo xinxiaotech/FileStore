@@ -97,10 +97,19 @@ pub(crate) fn mount(
             let _ = stop.send(());
         }),
     )?;
-    if let Err(e) = daemon
-        .mounts
-        .mount(&mountpoint, &subtree, read_only, allow_other)
-    {
+    // 命令行给的这个挂载只在这次运行里有效，不记进本机配置。它的挂载点上已经有一条
+    // 自动挂载的记录时不挂：换掉那条记录就等于悄悄取消了它的自动挂载。
+    let mounted = if daemon.mounts.listed(&mountpoint) {
+        Err(format!(
+            "{} 记在这台机器的自动挂载里，启动时已经按记录处理过（见上面）；要换选项，请用 serve 启动后先清除它的记录再挂载",
+            mountpoint.display()
+        ))
+    } else {
+        daemon
+            .mounts
+            .mount(&mountpoint, &subtree, read_only, allow_other, false)
+    };
+    if let Err(e) = mounted {
         daemon.stop();
         return Err(e);
     }

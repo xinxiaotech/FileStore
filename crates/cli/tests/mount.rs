@@ -533,8 +533,9 @@ fn a_foreground_mount_exits_once_nothing_is_mounted_any_more() {
     unmount_from_outside(&m1);
     wait_until("挂载进程退出", || fg.0.try_wait().unwrap().is_some());
     assert!(fg.0.wait().unwrap().success(), "挂载进程应正常退出");
+    // 没有常驻进程时，`mounts` 只说明这一点（这次运行里的挂载都没有记进本机配置）。
     let (ok, text) = run(&["mounts"]);
-    assert!(!ok && text.contains("没有运行中的"), "{text}");
+    assert!(ok && text.contains("没有运行中的"), "{text}");
     let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
@@ -924,4 +925,319 @@ fn unmounting_a_mount_that_was_just_unmounted_from_outside_succeeds() {
     let (ok, text) = run(&["mount", s]);
     assert!(ok, "{text}");
     assert!(is_mounted(&m2));
+}
+
+/// 自动挂载：勾了的记进本机配置（每台机器、每个文件系统一个文件），常驻进程启动时挂上；
+/// 没挂上的留在列表里写明原因，可以重试；用户卸载、清除记录、取消勾选都去掉记录，
+/// 被外部卸载的不去掉。本机配置读不了时只报告，不覆盖。
+#[test]
+fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts() {
+    use std::io::{BufRead, BufReader};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let (m1, m2, m3) = (
+        dir.path().join("m1"),
+        dir.path().join("m2"),
+        dir.path().join("m3"),
+    );
+    for m in [&m1, &m2, &m3] {
+        std::fs::create_dir(m).unwrap();
+    }
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    // 每条命令都把本机配置指到临时目录；`conf_dir` 换成别的目录就像换了一台机器。
+    let run_in = |conf_dir: &Path, args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .env("FILESTORE_CONFIG_DIR", conf_dir)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let run = |args: &[&str]| run_in(&conf, args);
+    let line = |m: &Path| {
+        let prefix = format!("{}  ", s(m));
+        run(&["mounts"])
+            .1
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let start = |conf_dir: &Path| {
+        let mut child = Stop(
+            Command::new(env!("CARGO_BIN_EXE_filestore"))
+                .arg("--db")
+                .arg(&db)
+                .args(["serve", "--listen", "127.0.0.1:0"])
+                .env("FILESTORE_CONFIG_DIR", conf_dir)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = BufReader::new(child.0.stderr.take().unwrap());
+        let mut said = String::new();
+        let web = loop {
+            let mut l = String::new();
+            assert!(
+                lines.read_line(&mut l).unwrap() > 0,
+                "serve 没有起来：{said}"
+            );
+            said.push_str(&l);
+            if let Some(rest) = l.strip_prefix("网页界面：http://") {
+                break rest.trim().trim_end_matches('/').to_string();
+            }
+        };
+        std::thread::spawn(move || for _ in lines.lines() {});
+        (child, web)
+    };
+    let stop = |mut child: Stop| {
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(child.0.wait().unwrap().success());
+    };
+    let files = || -> Vec<_> {
+        std::fs::read_dir(conf.join("mounts"))
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    };
+
+    // 没有常驻进程时，前台的 mount 不能自动挂载。
+    let (ok, text) = run(&["mount", &s(&m1), "--auto-mount"]);
+    assert!(!ok && text.contains("不能自动挂载"), "{text}");
+
+    let (serve, web) = start(&conf);
+    cli(&db, &["file", "mkdir", "/a"]);
+    // 勾了自动挂载的记进本机配置；没勾的不记，常驻进程一次也没写过时连目录都没有。
+    let (ok, text) = run(&["mount", &s(&m2)]);
+    assert!(ok, "{text}");
+    assert!(files().is_empty());
+    let (ok, text) = run(&[
+        "mount",
+        &s(&m1),
+        "--subtree",
+        "/a",
+        "--read-only",
+        "--auto-mount",
+    ]);
+    assert!(ok, "{text}");
+    assert_eq!(files().len(), 1);
+    let file = files().remove(0);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(&s(&m1)) && !text.contains(&s(&m2)), "{text}");
+    assert!(
+        file.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("fs-")
+    );
+    let l = line(&m1);
+    assert!(
+        l.contains("已挂载") && l.contains("自动挂载") && l.contains("只读"),
+        "{l}"
+    );
+    assert!(!line(&m2).contains("自动挂载"));
+    // 网页接口：列表里带着自动挂载和记录所在的文件；挂 m3 时勾上，再取消。
+    let (code, body) = http(&web, "GET", "/api/mounts", "");
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        body.contains(r#""auto_mount":true"#) && body.contains(r#""auto_mount":false"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(r#""config_file":"{}""#, file.display())),
+        "{body}"
+    );
+    assert!(body.contains(r#""config_error":null"#), "{body}");
+    let (code, body) = http(
+        &web,
+        "POST",
+        &format!("/api/mounts/mount?mountpoint={}&auto_mount=1", s(&m3)),
+        "",
+    );
+    assert_eq!(code, 200, "{body}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&s(&m3)));
+    let (code, body) = http(
+        &web,
+        "POST",
+        &format!("/api/mounts/auto-mount?mountpoint={}", s(&m3)),
+        "",
+    );
+    assert_eq!(code, 200, "{body}");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&s(&m3)));
+    assert!(is_mounted(&m3), "取消自动挂载不卸载");
+    // 命令行也能改：m2 勾上再取消。
+    let (ok, text) = run(&["mounts", "auto", &s(&m2)]);
+    assert!(ok, "{text}");
+    assert!(line(&m2).contains("自动挂载"));
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "--off"]);
+    assert!(ok, "{text}");
+    assert!(!line(&m2).contains("自动挂载"));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&s(&m2)));
+
+    // 被外部卸载的自动挂载：记录还在。
+    unmount_from_outside(&m1);
+    wait_until("m1 标为被外部卸载", || {
+        line(&m1).contains("被外部卸载")
+    });
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&s(&m1)));
+    let (ok, text) = run(&["mounts", "remount", &s(&m1)]);
+    assert!(ok, "{text}");
+
+    // 常驻进程退出时卸载全部，记录留着；没有常驻进程时 `mounts` 列出记录。
+    stop(serve);
+    assert!(!is_mounted(&m1) && !is_mounted(&m2) && !is_mounted(&m3));
+    let (ok, text) = run(&["mounts"]);
+    assert!(ok && text.contains("没有运行中的"), "{text}");
+    assert!(text.contains(&s(&m1)) && !text.contains(&s(&m2)), "{text}");
+    // 换一台机器（另一个本机配置目录）：什么也不自动挂载。
+    let other = dir.path().join("other-conf");
+    let (serve, _) = start(&other);
+    assert_eq!(run_in(&other, &["mounts"]).1.trim(), "没有挂载");
+    assert!(!is_mounted(&m1));
+    stop(serve);
+
+    // 再启动：按记录挂上，还是原来的子目录、只读。
+    cli(
+        &db,
+        &["file", "put", "/a/x.txt", "--file", file.to_str().unwrap()],
+    );
+    let (serve, _) = start(&conf);
+    // 自动挂载在网页开好之后才做，要等一会儿。
+    wait_until("按记录挂上 m1", || line(&m1).contains("已挂载"));
+    assert!(is_mounted(&m1));
+    let l = line(&m1);
+    assert!(
+        l.contains("已挂载") && l.contains("只读") && l.contains("自动挂载"),
+        "{l}"
+    );
+    assert!(m1.join("x.txt").exists());
+    assert!(std::fs::write(m1.join("new"), b"x").is_err());
+    assert!(!is_mounted(&m2) && line(&m2).is_empty(), "没勾的不留");
+    // 用户卸载：记录一起去掉，之后不再自动挂载。
+    let (ok, text) = run(&["umount", &s(&m1)]);
+    assert!(ok, "{text}");
+    assert!(!file.exists(), "最后一条记录去掉后文件删掉");
+    stop(serve);
+    let (serve, _) = start(&conf);
+    assert!(!is_mounted(&m1));
+    // 启动时没挂上（挂载点不空）：常驻进程照常运行，列表里写明原因；不能卸载，能重试、能清除。
+    let (ok, text) = run(&["mount", &s(&m1), "--auto-mount"]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(&["mount", &s(&m2), "--auto-mount"]);
+    assert!(ok, "{text}");
+    stop(serve);
+    std::fs::write(m1.join("stray"), b"x").unwrap();
+    std::fs::write(m2.join("stray"), b"x").unwrap();
+    let (serve, _) = start(&conf);
+    wait_until("m1 标为没有挂上", || line(&m1).contains("没有挂上"));
+    wait_until("m2 标为没有挂上", || line(&m2).contains("没有挂上"));
+    let l = line(&m1);
+    assert!(
+        l.contains("没有挂上") && l.contains("不是空目录") && l.contains("自动挂载"),
+        "{l}"
+    );
+    let (ok, text) = run(&["umount", &s(&m1)]);
+    assert!(!ok && text.contains("没有挂上"), "{text}");
+    let (ok, text) = run(&["mounts", "remount", &s(&m1)]);
+    assert!(!ok && text.contains("不是空目录"), "{text}");
+    assert!(line(&m1).contains("没有挂上"));
+    std::fs::remove_file(m1.join("stray")).unwrap();
+    let (ok, text) = run(&["mounts", "remount", &s(&m1)]);
+    assert!(ok, "{text}");
+    assert!(is_mounted(&m1) && line(&m1).contains("已挂载"));
+    // 清除没挂上的那条：本机配置里的也去掉。
+    let (ok, text) = run(&["mounts", "forget", &s(&m2)]);
+    assert!(ok, "{text}");
+    assert!(line(&m2).is_empty());
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(&s(&m1)) && !text.contains(&s(&m2)), "{text}");
+    std::fs::remove_file(m2.join("stray")).unwrap();
+    stop(serve);
+
+    // 前台的 mount 也挂上记录里的；命令行给的那个不记进去。挂载点和记录重了的不挂。
+    let mut fg = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .arg("mount")
+            .arg(&m2)
+            .env("FILESTORE_CONFIG_DIR", &conf)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("前台的 mount 挂上两个", || {
+        is_mounted(&m1) && is_mounted(&m2)
+    });
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&s(&m2)));
+    let (ok, text) = run(&["umount", &s(&m2)]);
+    assert!(ok, "{text}");
+    assert!(
+        fg.0.try_wait().unwrap().is_none(),
+        "自动挂载的还挂着，不该退出"
+    );
+    stop(fg);
+    let (ok, text) = run(&["mount", &s(&m1)]);
+    assert!(!ok && text.contains("自动挂载"), "{text}");
+    assert!(!is_mounted(&m1));
+
+    // 本机配置看不懂：照常启动，说明原因；不能勾自动挂载，文件不被改写。
+    std::fs::write(&file, b"garbage\n").unwrap();
+    let (serve, web) = start(&conf);
+    wait_until("说明本机配置用不了", || {
+        run(&["mounts"]).1.contains("用不了")
+    });
+    assert!(!is_mounted(&m1));
+    let (_, text) = run(&["mounts"]);
+    assert!(
+        text.contains("自动挂载现在用不了") && text.contains("看不懂"),
+        "{text}"
+    );
+    let (ok, text) = run(&["mount", &s(&m2), "--auto-mount"]);
+    assert!(!ok && text.contains("自动挂载现在用不了"), "{text}");
+    assert!(!is_mounted(&m2));
+    let (_, body) = http(&web, "GET", "/api/mounts", "");
+    assert!(
+        body.contains(r#""config_file":null"#) && body.contains("看不懂"),
+        "{body}"
+    );
+    let (ok, text) = run(&["mount", &s(&m2)]);
+    assert!(ok, "没勾自动挂载的照常能挂：{text}");
+    stop(serve);
+    assert_eq!(std::fs::read(&file).unwrap(), b"garbage\n");
 }

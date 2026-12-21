@@ -481,6 +481,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/mounts/umount" => mounts_api::umount(svc, req),
         "/api/mounts/remount" => mounts_api::remount(svc, req),
         "/api/mounts/forget" => mounts_api::forget(svc, req),
+        "/api/mounts/auto-mount" => mounts_api::auto_mount(svc, req),
         "/api/browse" => mounts_api::browse(req),
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {

@@ -39,6 +39,8 @@ pub enum Command {
     /// 把文件系统挂载到一个目录（Windows 上是盘符，如 Z:），前台运行；Ctrl-C 卸载
     ///
     /// Linux 用 FUSE，macOS 用 macFUSE，Windows 用 WinFsp（需要带 winfsp 特性的版本）。
+    /// 有运行中的 serve 或 mount 时，改为请它挂载，命令立即返回。前台运行时也会挂上
+    /// 本机配置里要自动挂载的挂载。
     Mount {
         mountpoint: PathBuf,
         /// 允许其他用户访问（需要 /etc/fuse.conf 启用 user_allow_other，超级用户除外）
@@ -56,12 +58,16 @@ pub enum Command {
         /// 只读挂载
         #[arg(long)]
         read_only: bool,
+        /// 记进本机配置，以后 serve 或 mount 启动时自动挂载（只能请运行中的 serve 或 mount 挂载时用）
+        #[arg(long)]
+        auto_mount: bool,
     },
-    /// 卸载运行中的 serve 或 mount 挂载的目录，并把它从挂载列表里去掉
+    /// 卸载运行中的 serve 或 mount 挂载的目录，并把它从挂载列表里去掉（自动挂载的记录也去掉）
     Umount { mountpoint: PathBuf },
-    /// 列出运行中的 serve 或 mount 的挂载和各自的状态
+    /// 列出运行中的 serve 或 mount 的挂载和各自的状态；没有运行中的时列出本机配置里要自动挂载的
     ///
-    /// 不是用 umount 卸载的（例如在终端里直接卸载了）仍留在列表里，标为“被外部卸载”，可以重新挂载或清除记录。
+    /// 不是用 umount 卸载的（例如在终端里直接卸载了）仍留在列表里，标为“被外部卸载”；要自动挂载、
+    /// 启动时没挂上的标为“没有挂上”并写明原因。这两种都可以重新挂载或清除记录。
     Mounts {
         #[command(subcommand)]
         action: Option<MountsCommand>,
@@ -81,10 +87,17 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum MountsCommand {
-    /// 把一个被外部卸载的挂载按原来的选项重新挂上
+    /// 把一个没有挂着的挂载（被外部卸载、没有挂上）按原来的选项重新挂上
     Remount { mountpoint: PathBuf },
-    /// 清除一个被外部卸载的挂载的记录（还挂着的要用 umount 卸载）
+    /// 清除一个没有挂着的挂载的记录，自动挂载的记录也去掉（还挂着的要用 umount 卸载）
     Forget { mountpoint: PathBuf },
+    /// 让列表里的一个挂载在 serve 或 mount 启动时自动挂载（记进本机配置）；--off 取消
+    Auto {
+        mountpoint: PathBuf,
+        /// 不再自动挂载：从本机配置里去掉它的记录，不卸载
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Subcommand)]

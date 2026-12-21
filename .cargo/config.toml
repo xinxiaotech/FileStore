@@ -1,0 +1,4 @@
+# 经 cargo 启动的 filestore（测试、cargo run）把本机配置写在 target 里，不碰使用者自己的配置目录。
+# 自己设置了 FILESTORE_CONFIG_DIR 时以它为准。
+[env]
+FILESTORE_CONFIG_DIR = { value = "target/dev-config", relative = true }
