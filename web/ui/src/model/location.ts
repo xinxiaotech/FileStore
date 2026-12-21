@@ -124,8 +124,9 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'set-reserve': '设置保留空间',
 }
 
+/** 触到保留空间：可用空间已经不高于保留空间（和后端放数据时的判断一样）。 */
 export function reserveHit(l: LocationInfo): boolean {
-  return l.reserve != null && l.free != null && l.free < l.reserve
+  return l.reserve != null && l.free != null && l.free <= l.reserve
 }
 
 /** 已用百分比。拿不到剩余空间（例如离线）时，用最后一次所见的用量估算。 */
@@ -176,7 +177,7 @@ function writeBlockReason(l: LocationInfo): string | null {
     case 'degraded':
       break
   }
-  return reserveHit(l) ? '剩余空间低于保留空间，暂时不接收新数据；空间回升后自动恢复。' : null
+  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里可淘汰的缓存副本会被淘汰，文件过了宽限期删掉、空间回升之后自动恢复。' : null
 }
 
 /** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */

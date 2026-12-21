@@ -13,6 +13,7 @@ import {
   type LocationAction,
   type LocationInfo,
 } from '../model/location'
+import { reserveText } from '../model/units'
 import { clauseText } from './clause'
 import { DesiredChip, ObservedChips } from './LocationChips'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
@@ -122,7 +123,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
             <dt>驱动</dt><dd>{l.driver}</dd>
             <dt>保留空间</dt>
             <dd className="row">
-              {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}
+              {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}{l.reserveFrom === 'location' && l.reserveSetting?.percent != null ? `：${reserveText(l.reserveSetting)}` : ''}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}
             </dd>
             <dt>匹配的副本要求</dt>
             <dd>

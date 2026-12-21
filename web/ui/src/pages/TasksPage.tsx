@@ -24,7 +24,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
     auto: { name: '调和', desc: (every) => `常驻进程自己发起（存储位置状态有变化时，另外每 ${every}一次）：补缺的副本，满足后清多余的` },
   },
   reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: { name: '回收', desc: (every) => `常驻进程每 ${every}一次：物理删除已到期的旧数据` } },
-  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份过期的缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次：移走过期的缓存副本` } },
+  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次（存储位置新触到保留空间时马上一次）：移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本` } },
   recheck: { name: '读到损坏之后的核对', desc: '读取时读到了损坏的副本：核对那些 object 的每份副本，按检查的规则修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
