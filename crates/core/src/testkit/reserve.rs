@@ -49,6 +49,12 @@ fn an_object_goes_only_where_it_fits_above_the_reserve() {
         matches!(err, DataError::MinCopiesNotMet { no_space: true, .. }),
         "{err:?}"
     );
+    // 还没触到保留空间：说的是放下之后会低于它。
+    assert!(
+        err.to_string()
+            .contains("存储位置 loc0 放下之后会低于保留空间（可用 1005 B，保留 1000 B）"),
+        "{err}"
+    );
     // 多 6 字节正好放得下；更小的 object 也放得下。
     m.edit_location(0, |l| l.free = Some(1006));
     m.flush(id).unwrap();

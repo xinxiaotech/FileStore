@@ -1138,11 +1138,16 @@ impl DataLayer {
             if state == "空间" {
                 space += 1;
                 let free = l.free.unwrap_or(0);
-                // 保留空间说清楚：盘没有写满，是触到了保留空间。
+                // 保留空间说清楚：盘没有写满，是触到了保留空间，或者还没触到、放下之后会低于它。
                 reasons.push(if l.reserve > 0 && free > 0 {
                     format!(
-                        "存储位置 {} 触到保留空间（可用 {}，保留 {}）",
+                        "存储位置 {} {}（可用 {}，保留 {}）",
                         l.name,
+                        if free > l.reserve {
+                            "放下之后会低于保留空间"
+                        } else {
+                            "触到保留空间"
+                        },
                         crate::reserve::size_text(free),
                         crate::reserve::size_text(l.reserve)
                     )
