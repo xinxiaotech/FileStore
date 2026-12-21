@@ -57,10 +57,15 @@ pub enum Command {
         #[arg(long)]
         read_only: bool,
     },
-    /// 卸载运行中的 serve 或 mount 挂载的目录
+    /// 卸载运行中的 serve 或 mount 挂载的目录，并把它从挂载列表里去掉
     Umount { mountpoint: PathBuf },
-    /// 列出运行中的 serve 或 mount 当前的挂载
-    Mounts,
+    /// 列出运行中的 serve 或 mount 的挂载和各自的状态
+    ///
+    /// 不是用 umount 卸载的（例如在终端里直接卸载了）仍留在列表里，标为“被外部卸载”，可以重新挂载或清除记录。
+    Mounts {
+        #[command(subcommand)]
+        action: Option<MountsCommand>,
+    },
     /// 不挂载，只运行后台维护和网页界面，Ctrl-C 退出
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -72,6 +77,14 @@ pub enum Command {
     /// 文件和目录的操作：ls、cat、put、mkdir、rm、mv 等
     #[command(subcommand)]
     File(files::FileCommand),
+}
+
+#[derive(Subcommand)]
+pub enum MountsCommand {
+    /// 把一个被外部卸载的挂载按原来的选项重新挂上
+    Remount { mountpoint: PathBuf },
+    /// 清除一个被外部卸载的挂载的记录（还挂着的要用 umount 卸载）
+    Forget { mountpoint: PathBuf },
 }
 
 #[derive(Subcommand)]

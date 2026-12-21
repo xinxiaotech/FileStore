@@ -109,11 +109,16 @@ pub(crate) fn mount(
     })
     .map_err(|e| e.to_string())?;
     eprintln!("已挂载 {}，Ctrl-C 卸载", mountpoint.display());
-    // Ctrl-C，或者用户在外面把它卸载了，都结束。
+    // Ctrl-C，或者已经没有挂着的了（用户在外面把它卸载了），都结束。被外部卸载的挂载
+    // 留在列表里，但不算挂着：只剩这样的记录时也结束。
+    let any_mounted = || {
+        let list = daemon.mounts.list();
+        list.iter()
+            .any(|m| m.status == crate::mounts::Status::Mounted)
+    };
     loop {
         match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !daemon.mounts.list().is_empty() => {
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if any_mounted() => {}
             _ => break,
         }
     }
