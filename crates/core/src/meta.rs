@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS location(
     tags TEXT NOT NULL DEFAULT '',
     desired TEXT NOT NULL DEFAULT 'enabled',
     drain_fallback INTEGER,
-    reserve TEXT
+    reserve TEXT,
+    check_every TEXT
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -230,6 +231,14 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         && !has_column(&tx, "gc_queue", "lease")?
     {
         tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN lease INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // 版本 12：存储位置自己的定期检查周期（`check_every`），空表示跟随文件系统级的设置；
+    // 已有的都跟随。
+    if (1..12).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "check_every")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN check_every TEXT")?;
     }
     tx.commit()?;
     Ok(())
@@ -404,6 +413,15 @@ impl Meta {
 
     pub(crate) fn last_check(&self) -> Result<Option<String>, DataError> {
         self.param("last_check")
+    }
+
+    /// 记下一轮做完的定期检查的结果（写法和整体检查的一样）。
+    pub(crate) fn record_periodic_check(&self, line: &str) -> Result<(), DataError> {
+        self.set_param("last_periodic_check", line)
+    }
+
+    pub(crate) fn last_periodic_check(&self) -> Result<Option<String>, DataError> {
+        self.param("last_periodic_check")
     }
 
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
@@ -709,6 +727,39 @@ mod version_tests {
             .unwrap();
         // 已有的存储位置没有自己的设置，沿用文件系统级的。
         assert_eq!((v, reserve), (SCHEMA_VERSION, None));
+    }
+
+    #[test]
+    fn a_version_11_database_leaves_every_storage_location_on_the_shared_check_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 11 的 location 表：没有定期检查周期的列。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                   drain_fallback INTEGER, reserve TEXT);
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'enabled', NULL, '0');
+                 PRAGMA user_version=11;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, row): (i64, (Option<String>, Option<String>)) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT reserve, check_every FROM location", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                ))
+            })
+            .unwrap();
+        // 已有的存储位置没有自己的周期，跟随文件系统级的；别的列不动。
+        assert_eq!((v, row), (SCHEMA_VERSION, (Some("0".into()), None)));
     }
 
     #[test]

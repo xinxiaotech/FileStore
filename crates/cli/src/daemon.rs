@@ -309,6 +309,10 @@ pub(crate) fn start_daemon(
                     let report = filestore_core::tasks::Report::Recheck(r);
                     (report.cancelled() || report.changed_anything()).then(|| report.message())
                 }
+                Event::PeriodicChecked(r) => {
+                    let report = filestore_core::tasks::Report::PeriodicCheck(r);
+                    (report.cancelled() || report.changed_anything()).then(|| report.message())
+                }
                 Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
                     "回收了 {} 个 object{}",
                     r.removed,

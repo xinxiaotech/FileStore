@@ -1101,3 +1101,68 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
     }
     assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
 }
+
+#[test]
+fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &["--tile-size", "1024"]);
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+        None,
+    );
+    assert!(ok(&db, &["fs", "check-every"], None).contains("没有设置，用内置默认（每 30 天）"));
+    assert!(ok(&db, &["location", "status"], None).contains("定期检查 每 30 天（内置默认）"));
+    assert!(ok(&db, &["fs", "check-every", "7d"], None).contains("每 7 天"));
+    assert!(
+        ok(&db, &["location", "status"], None).contains("定期检查 每 7 天（文件系统级的设置）")
+    );
+    // 存储位置自己的整体替换文件系统级的。
+    ok(
+        &db,
+        &["location", "set", "d1", "--check-every", "off"],
+        None,
+    );
+    assert!(
+        ok(&db, &["location", "status"], None)
+            .contains("定期检查 不定期检查（这个存储位置自己的设置）")
+    );
+    ok(&db, &["fs", "check-every", "off"], None);
+    ok(
+        &db,
+        &["location", "set", "d1", "--check-every", "12h"],
+        None,
+    );
+    assert!(
+        ok(&db, &["location", "status"], None)
+            .contains("定期检查 每 12 小时（这个存储位置自己的设置）")
+    );
+    ok(
+        &db,
+        &["location", "set", "d1", "--inherit-check-every"],
+        None,
+    );
+    assert!(
+        ok(&db, &["location", "status"], None).contains("定期检查 不定期检查（文件系统级的设置）")
+    );
+    assert!(ok(&db, &["fs", "check-every", "--builtin"], None).contains("用内置默认"));
+    // 写错了的不改任何东西。
+    for bad in [
+        &["fs", "check-every", "30 minutes"][..],
+        &["location", "set", "d1", "--check-every", "0"],
+    ] {
+        assert!(!run(&db, bad, None).status.success(), "{bad:?}");
+    }
+    assert!(ok(&db, &["location", "status"], None).contains("定期检查 每 30 天（内置默认）"));
+}

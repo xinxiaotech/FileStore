@@ -141,6 +141,7 @@ pub(crate) fn print_locations(o: &Opened) {
     use filestore_core::reserve::{resolve, size_text};
     let records = locations::list(&o.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&o.meta).ok().flatten();
+    let check_global = filestore_core::periodic::global(&o.meta).ok().flatten();
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
         println!("注意：{w}");
     }
@@ -178,6 +179,16 @@ pub(crate) fn print_locations(o: &Opened) {
             } else {
                 ""
             }
+        );
+        let own_check = records
+            .iter()
+            .find(|r| r.id == l.id)
+            .and_then(|r| r.check_every);
+        let (every, every_layer) = filestore_core::periodic::resolve(own_check, check_global);
+        let reserve = format!(
+            "{reserve}  定期检查 {}（{}）",
+            every.describe(),
+            every_layer.label()
         );
         println!(
             "{}  {}  {}  总 {}  可用 {}{reserve}{}",

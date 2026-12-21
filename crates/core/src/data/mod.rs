@@ -36,7 +36,7 @@ use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
 
 pub use cache::EvictReport;
-pub use check::{CheckReport, LastCheck};
+pub use check::{CheckReport, LastCheck, PeriodicDue};
 pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
@@ -254,6 +254,11 @@ impl DataLayer {
 
     pub fn tile_size(&self) -> u64 {
         self.tile_size
+    }
+
+    /// 元数据库：同一个库里别的模块（后台任务、定期检查的设置）要用。
+    pub(crate) fn meta(&self) -> &Arc<Meta> {
+        &self.meta
     }
 
     // ---- blob 的生命周期 ----

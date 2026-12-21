@@ -68,12 +68,20 @@ pub(crate) fn cancel(svc: &Services, req: &Request) -> R {
 
 /// 上一次做完的整体检查的结果（JSON），没有做完过是 `null`；任务页和整体状态都用它。
 pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
+    let last = svc.layer.last_check().map_err(|e| (500, e.to_string()))?;
+    check_json(svc, last)
+}
+
+/// 一次做完的检查（整体检查或一轮定期检查）的结果（JSON），没有是 `null`。
+pub(crate) fn check_json(
+    svc: &Services,
+    last: Option<filestore_core::data::LastCheck>,
+) -> Result<String, (u16, String)> {
     let names: std::collections::HashMap<_, _> = locations::list(&svc.meta)
         .map_err(|e| (500, e.to_string()))?
         .into_iter()
         .map(|l| (l.id, l.name))
         .collect();
-    let last = svc.layer.last_check().map_err(|e| (500, e.to_string()))?;
     Ok(last.map_or("null".into(), |c| {
         json::object(&[
             ("at", c.at_ms.to_string()),

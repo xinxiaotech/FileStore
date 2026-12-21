@@ -9,6 +9,8 @@
 //! 检查修复改动了副本之后，经登记处请求马上调和（见 [`Tasks::request`]），也交给执行线程，
 //! 和到时候的调和合并成一次。读取时读到损坏的副本由数据层记下，巡视线程看到有记下的就让
 //! 执行线程核对那些 object、按检查的规则修复（读到损坏之后的核对）。
+//! 定期检查由第三个线程做：它每隔一会儿看有没有到期的副本（见 [`crate::periodic`]），有就做一轮，
+//! 两轮之间至少隔 [`MaintenanceOptions::periodic_gap`]；一轮可能很久，不耽误调和、淘汰和回收。
 //! 停止时取消正在做的任务，它在下一个取消点停下。
 
 use std::panic::AssertUnwindSafe;
@@ -30,6 +32,10 @@ pub struct MaintenanceOptions {
     pub reconcile_every: Duration,
     /// 回收的间隔。
     pub reclaim_every: Duration,
+    /// 多久看一次有没有到期要定期检查的副本。
+    pub periodic_poll: Duration,
+    /// 两轮定期检查之间至少隔多久（从上一轮结束或被取消算起）。
+    pub periodic_gap: Duration,
 }
 
 impl Default for MaintenanceOptions {
@@ -39,6 +45,8 @@ impl Default for MaintenanceOptions {
             probe_every: Duration::from_secs(5),
             reconcile_every: Duration::from_secs(300),
             reclaim_every: Duration::from_secs(60),
+            periodic_poll: Duration::from_secs(60),
+            periodic_gap: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -54,6 +62,8 @@ pub enum Event {
     Evicted(crate::data::EvictReport),
     /// 读到损坏之后核对并修复了。
     Rechecked(crate::data::CheckReport),
+    /// 做了一轮定期检查（可能被取消）。
+    PeriodicChecked(crate::data::CheckReport),
     Failed(String),
 }
 
@@ -63,6 +73,7 @@ pub struct Maintainer {
     tasks: Arc<Tasks>,
     ticker: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
+    checker: Option<JoinHandle<()>>,
 }
 
 /// 两个线程共享的状态：要不要停，哪些任务到时候了还没做，执行线程正在做哪一个。
@@ -74,6 +85,8 @@ struct Wanted {
     reclaim: bool,
     recheck: bool,
     current: Option<Arc<Task>>,
+    /// 定期检查的线程正在做的那一轮。
+    checking: Option<Arc<Task>>,
 }
 
 #[derive(Default)]
@@ -112,7 +125,7 @@ fn mark(st: &mut Wanted, kind: Kind) {
         Kind::Evict => st.evict = true,
         Kind::Reclaim => st.reclaim = true,
         Kind::Recheck => st.recheck = true,
-        Kind::Check | Kind::ResumeRepair => {}
+        Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck => {}
     }
 }
 
@@ -147,7 +160,7 @@ impl Maintainer {
                     Kind::Evict => st.evict = true,
                     Kind::Reclaim => st.reclaim = true,
                     Kind::Recheck => st.recheck = true,
-                    Kind::Check | Kind::ResumeRepair => return,
+                    Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck => return,
                 }
                 shared.cv.notify_all();
             })));
@@ -236,6 +249,18 @@ impl Maintainer {
                         shared.cv.notify_all();
                     }
                 }
+            })
+        };
+        let checker = {
+            let (shared, layer, tasks, on_event, opts) = (
+                shared.clone(),
+                layer.clone(),
+                tasks.clone(),
+                on_event.clone(),
+                opts.clone(),
+            );
+            std::thread::spawn(move || {
+                periodic_checks(&shared, &layer, &tasks, &opts, &*on_event);
             })
         };
         let worker = {
@@ -333,8 +358,12 @@ impl Maintainer {
                             Ok(Report::Evict(r)) => Event::Evicted(r),
                             Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
                             Ok(Report::Recheck(r)) => Event::Rechecked(r),
-                            Ok(Report::Check(_) | Report::ResumeRepair(_)) => {
-                                unreachable!("维护循环不做检查")
+                            Ok(
+                                Report::Check(_)
+                                | Report::ResumeRepair(_)
+                                | Report::PeriodicCheck(_),
+                            ) => {
+                                unreachable!("这个线程不做检查")
                             }
                             Err(e) => Event::Failed(format!("{what}：{e}")),
                         });
@@ -348,6 +377,7 @@ impl Maintainer {
             tasks,
             ticker: Some(ticker),
             worker: Some(worker),
+            checker: Some(checker),
         }
     }
 
@@ -361,13 +391,13 @@ impl Maintainer {
         {
             let mut st = self.shared.state.lock().unwrap();
             st.stop = true;
-            if let Some(t) = &st.current {
+            for t in st.current.iter().chain(st.checking.iter()) {
                 t.request_cancel();
             }
             self.shared.cv.notify_all();
         }
         let joined = self.ticker.is_some();
-        for h in [self.ticker.take(), self.worker.take()]
+        for h in [self.ticker.take(), self.worker.take(), self.checker.take()]
             .into_iter()
             .flatten()
         {
@@ -377,6 +407,99 @@ impl Maintainer {
             // 停止前把还没写回的核对时间写回。
             self.layer.flush_verified();
         }
+    }
+}
+
+/// 定期检查的线程：每隔 `periodic_poll` 看一次在线的存储位置上有没有到期的副本，有、并且离
+/// 上一轮结束已经过了 `periodic_gap`，就做一轮（常驻进程发起的后台任务）。同组的任务（检查、
+/// 照常修复、读到损坏之后的核对）正在进行时这次不做，下次再看。也在登记处记下下一轮的时间。
+fn periodic_checks(
+    shared: &Shared,
+    layer: &DataLayer,
+    tasks: &Tasks,
+    opts: &MaintenanceOptions,
+    on_event: &(dyn Fn(Event) + Send + Sync),
+) {
+    let gap = opts.periodic_gap.as_millis() as u64;
+    // 上一轮结束（做完或被取消）的时间：做完的记在元数据库里，重启之后也算。
+    let mut last_end = layer
+        .last_periodic_check()
+        .ok()
+        .flatten()
+        .map_or(0, |c| c.at_ms);
+    loop {
+        {
+            let guard = shared.state.lock().unwrap();
+            let (guard, _) = shared
+                .cv
+                .wait_timeout_while(guard, opts.periodic_poll, |s| !s.stop)
+                .unwrap();
+            if guard.stop {
+                break;
+            }
+        }
+        let due = match layer.periodic_due() {
+            Ok(d) => d,
+            Err(e) => {
+                on_event(Event::Failed(format!("定期检查：{e}")));
+                continue;
+            }
+        };
+        let Some(next) = due.next_at else {
+            // 没有要定期检查的副本（都不定期检查、离线，或者还没有数据）。
+            tasks.remove_schedule(Kind::PeriodicCheck);
+            continue;
+        };
+        let every = crate::periodic::global(layer.meta())
+            .ok()
+            .flatten()
+            .unwrap_or(crate::periodic::BUILTIN);
+        let next = next.max(last_end.saturating_add(gap));
+        tasks.set_schedule(Schedule {
+            kind: Kind::PeriodicCheck,
+            every_ms: every.api_ms(),
+            next_at_ms: next,
+        });
+        if next > now_ms() || due.count == 0 {
+            continue;
+        }
+        let task = {
+            let mut st = shared.state.lock().unwrap();
+            if st.stop {
+                break;
+            }
+            match tasks.begin(Kind::PeriodicCheck, Origin::Auto) {
+                Ok(t) => {
+                    st.checking = Some(t.task().clone());
+                    t
+                }
+                // 同组的任务在跑：下次再看。
+                Err(_) => continue,
+            }
+        };
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            crate::tasks::execute(layer, Kind::PeriodicCheck, &mut |done, total| {
+                task.progress(done, total)
+            })
+        }));
+        let result = match result {
+            Ok(result) => {
+                task.end(&result);
+                Ok(result)
+            }
+            Err(_) => {
+                drop(task);
+                Err(crate::tasks::ABORTED)
+            }
+        };
+        shared.state.lock().unwrap().checking = None;
+        last_end = now_ms();
+        on_event(match result {
+            Ok(Ok(Report::PeriodicCheck(r))) => Event::PeriodicChecked(r),
+            Ok(Ok(_)) => unreachable!("只做定期检查"),
+            Ok(Err(e)) => Event::Failed(format!("定期检查：{e}")),
+            Err(e) => Event::Failed(format!("定期检查：{e}")),
+        });
     }
 }
 
@@ -509,6 +632,7 @@ mod tests {
                 probe_every: Duration::from_millis(20),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
+                ..Default::default()
             },
             move |e| log.lock().unwrap().push(e),
         );
@@ -547,6 +671,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_millis(30),
                 reclaim_every: Duration::from_millis(30),
+                ..Default::default()
             },
             move |e| match e {
                 Event::Reconciled(_) => c.lock().unwrap().0 += 1,
@@ -578,6 +703,7 @@ mod tests {
             probe_every: Duration::from_millis(10),
             reconcile_every: Duration::from_millis(10),
             reclaim_every: Duration::from_secs(3600),
+            ..Default::default()
         }
     }
 
@@ -687,6 +813,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_millis(30),
                 reclaim_every: Duration::from_millis(30),
+                ..Default::default()
             },
             move |e| log.lock().unwrap().push(e),
         );
@@ -781,6 +908,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
+                ..Default::default()
             },
             |_| {},
         );
@@ -841,6 +969,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
+                ..Default::default()
             },
             move |e| log.lock().unwrap().push(e),
         );
@@ -867,5 +996,94 @@ mod tests {
         let now = layer.tile_detail(id, 0).unwrap().objects[0].clone();
         assert_eq!(now.replicas.len(), 2);
         assert!(now.replicas.iter().all(|r| r.location != bad));
+    }
+
+    /// 给 `setup` 的存储位置补上记录：定期检查按记录里的周期选副本。
+    fn records(layer: &DataLayer, n: usize) {
+        layer
+            .meta()
+            .with(|c| {
+                for i in 0..n {
+                    c.execute(
+                        "INSERT INTO location(location_id, name, driver, config, created_at)
+                         VALUES(?1, ?2, 'memory', '', ?3)",
+                        rusqlite::params![[i as u8 + 1; 16].as_slice(), format!("l{i}"), i as i64],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn periodic_rounds(tasks: &Tasks) -> usize {
+        tasks
+            .finished()
+            .iter()
+            .filter(|f| f.kind == Kind::PeriodicCheck && f.origin == Origin::Auto && f.ok)
+            .count()
+    }
+
+    #[test]
+    fn due_replicas_get_a_periodic_round_and_the_next_one_waits_for_the_gap() {
+        let (layer, managed, _controls, view, _policy) = setup(2, 2);
+        records(&layer, 2);
+        let tasks = Arc::new(Tasks::default());
+        // 同组的检查在跑：定期检查不开始。
+        let manual = tasks.begin(Kind::Check, Origin::Manual).unwrap();
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        layer.wait_background_writes();
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+                periodic_poll: Duration::from_millis(10),
+                periodic_gap: Duration::from_secs(3600),
+            },
+            |_| {},
+        );
+        wait_for("记下下一轮的时间", || {
+            tasks
+                .schedules()
+                .iter()
+                .any(|s| s.kind == Kind::PeriodicCheck)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(periodic_rounds(&tasks), 0, "同组的任务在跑");
+        manual.end(&Ok(Report::Check(Default::default())));
+        wait_for("到期的副本做一轮", || periodic_rounds(&tasks) == 1);
+        let f = tasks.finished();
+        let round = f.iter().find(|f| f.kind == Kind::PeriodicCheck).unwrap();
+        assert!(round.message.contains("核对 2 份"), "{}", round.message);
+        assert!(
+            layer.tile_detail(id, 0).unwrap().objects[0]
+                .replicas
+                .iter()
+                .all(|r| r.verified_at.is_some())
+        );
+        // 新写的副本又到期了，但离上一轮不到间隔：不做。
+        let id2 = layer.create().unwrap();
+        layer.write_at(id2, 0, b"ghijkl").unwrap();
+        layer.flush(id2).unwrap();
+        layer.wait_background_writes();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(periodic_rounds(&tasks), 1);
+        let next = tasks
+            .schedules()
+            .into_iter()
+            .find(|s| s.kind == Kind::PeriodicCheck)
+            .unwrap()
+            .next_at_ms;
+        assert!(next > now_ms() + 3000 * 1000, "下一轮在间隔之后");
+        m.stop();
     }
 }

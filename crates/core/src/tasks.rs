@@ -28,6 +28,8 @@ pub enum Kind {
     ResumeRepair,
     /// 读到损坏之后的核对：常驻进程核对读取时读到损坏的副本的那些 object，按检查的规则修复。
     Recheck,
+    /// 一轮定期检查：常驻进程核对到期的副本，按检查的规则修复。
+    PeriodicCheck,
 }
 
 impl Kind {
@@ -39,6 +41,7 @@ impl Kind {
             "check" => Kind::Check,
             "resume-repair" => Kind::ResumeRepair,
             "recheck" => Kind::Recheck,
+            "periodic-check" => Kind::PeriodicCheck,
             _ => return None,
         })
     }
@@ -51,6 +54,7 @@ impl Kind {
             Kind::Check => "check",
             Kind::ResumeRepair => "resume-repair",
             Kind::Recheck => "recheck",
+            Kind::PeriodicCheck => "periodic-check",
         }
     }
 
@@ -64,17 +68,18 @@ impl Kind {
             (Kind::Check, _) => "完整性检查",
             (Kind::ResumeRepair, _) => "照常修复",
             (Kind::Recheck, _) => "读到损坏之后的核对",
+            (Kind::PeriodicCheck, _) => "定期检查",
         }
     }
 
-    /// 同一组的任务不同时跑：检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停的状态，
-    /// 算一组。
+    /// 同一组的任务不同时跑：检查、定期检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停
+    /// 的状态，算一组。
     fn group(self) -> u8 {
         match self {
             Kind::Reconcile => 0,
             Kind::Reclaim => 1,
             Kind::Evict => 2,
-            Kind::Check | Kind::ResumeRepair | Kind::Recheck => 3,
+            Kind::Check | Kind::ResumeRepair | Kind::Recheck | Kind::PeriodicCheck => 3,
         }
     }
 }
@@ -189,6 +194,8 @@ pub enum Report {
     ResumeRepair(ResumeReport),
     /// 读到损坏之后的核对，做完时已经修复。
     Recheck(CheckReport),
+    /// 一轮定期检查，做完时已经修复。
+    PeriodicCheck(CheckReport),
 }
 
 impl Report {
@@ -198,7 +205,7 @@ impl Report {
             Report::Reconcile(r) => r.cancelled,
             Report::Reclaim(r) => r.cancelled,
             Report::Evict(r) => r.cancelled,
-            Report::Check(r) | Report::Recheck(r) => r.cancelled,
+            Report::Check(r) | Report::Recheck(r) | Report::PeriodicCheck(r) => r.cancelled,
             Report::ResumeRepair(r) => r.cancelled,
         }
     }
@@ -212,6 +219,8 @@ impl Report {
             Report::Reclaim(r) => r.removed > 0,
             Report::Evict(r) => r.evicted > 0,
             Report::Check(_) => true,
+            // 只在有到期的副本时才做，核对了就留着（一天最多一轮）。
+            Report::PeriodicCheck(r) => r.checked + r.unreachable > 0,
             Report::ResumeRepair(r) => r.checked > 0,
             Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
         }
@@ -220,7 +229,9 @@ impl Report {
     /// 做完之后要马上调和：检查隔离或恢复了副本，要补齐或移除多余的副本。
     pub fn wants_reconcile(&self) -> bool {
         match self {
-            Report::Check(r) | Report::Recheck(r) => !r.cancelled && r.changed_replicas(),
+            Report::Check(r) | Report::Recheck(r) | Report::PeriodicCheck(r) => {
+                !r.cancelled && r.changed_replicas()
+            }
             // 取消之前隔离了的也要补。
             Report::ResumeRepair(r) => r.changed_replicas(),
             _ => false,
@@ -263,6 +274,20 @@ impl Report {
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
+                paused_note(r)
+            ),
+            Report::PeriodicCheck(r) => format!(
+                "{cancelled}定期检查核对 {} 份到期的副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                r.checked,
+                r.missing.len(),
+                r.corrupt.len(),
+                r.unreachable,
+                r.repaired,
+                if r.lost.is_empty() {
+                    String::new()
+                } else {
+                    format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len())
+                },
                 paused_note(r)
             ),
             Report::ResumeRepair(r) => format!(
@@ -490,6 +515,11 @@ impl Tasks {
         st.schedules.sort_by_key(|s| s.kind);
     }
 
+    /// 去掉一种定期任务的安排（定期检查没有要查的副本时）。
+    pub fn remove_schedule(&self, kind: Kind) {
+        lock(&self.state).schedules.retain(|s| s.kind != kind);
+    }
+
     /// 维护循环登记（或者停止时撤销）接收“尽快做一次”的请求的一方。
     pub fn set_requester(&self, requester: Option<Requester>) {
         lock(&self.state).requester = requester;
@@ -526,6 +556,7 @@ pub fn execute(
         Kind::Evict => Report::Evict(layer.evict_with(&mut track)?),
         Kind::Check => Report::Check(layer.check_with(&mut track)?),
         Kind::Recheck => Report::Recheck(layer.recheck_suspects_with(&mut track)?),
+        Kind::PeriodicCheck => Report::PeriodicCheck(layer.periodic_check_with(&mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }

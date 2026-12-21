@@ -130,6 +130,16 @@ pub enum FsCommand {
         #[arg(long)]
         builtin: bool,
     },
+    /// 查看或设置文件系统级的定期检查周期：存储位置自己没有设置时用它（不带参数时显示当前的）。
+    /// 写成天数（30d 或 30）、小时数（12h），或 off（不定期检查）。常驻进程按轮做定期检查，
+    /// 每轮读出最后核对时间早于周期的副本核对，要把整份数据读出来：网盘上是流量和时间
+    CheckEvery {
+        #[arg(value_name = "周期", conflicts_with = "builtin")]
+        value: Option<String>,
+        /// 去掉文件系统级的设置，用内置默认（每 30 天）
+        #[arg(long)]
+        builtin: bool,
+    },
     /// 查看或设置放置策略（不带任何选项时显示当前策略）
     Policy {
         /// 预期位置：任意存储位置上存几份持久副本
@@ -208,7 +218,7 @@ pub enum LocationCommand {
     },
     /// 改名
     Rename { name: String, new_name: String },
-    /// 设置存储位置的标签（整体替换）、期望状态或保留空间
+    /// 设置存储位置的标签（整体替换）、期望状态、保留空间或定期检查周期
     Set {
         name: String,
         /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
@@ -230,6 +240,13 @@ pub enum LocationCommand {
         /// 去掉这个存储位置自己的保留空间，沿用文件系统级的设置（没有时用内置默认）
         #[arg(long)]
         inherit_reserve: bool,
+        /// 这个存储位置自己的定期检查周期：天数（30d）、小时数（12h），或 off（不定期检查：
+        /// 这里的冷数据坏了不会被发现）
+        #[arg(long, value_name = "周期", conflicts_with = "inherit_check_every")]
+        check_every: Option<String>,
+        /// 去掉这个存储位置自己的定期检查周期，跟随文件系统级的设置
+        #[arg(long)]
+        inherit_check_every: bool,
     },
 }
 

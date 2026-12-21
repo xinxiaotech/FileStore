@@ -1888,4 +1888,60 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     assert!(
         get("/api/locations").contains("\"reserve_from\":\"builtin\",\"reserve_setting\":null")
     );
+    // 定期检查：都没设置，内置默认每 30 天；/a.bin 在 d1 上的副本从来没核对过，已经到期。
+    let p = get("/api/periodic-check");
+    assert!(
+        p.starts_with(
+            "{\"setting\":null,\"builtin\":2592000000,\"due_count\":1,\"due_bytes\":5,\"offline_due_count\":0,"
+        ),
+        "{p}"
+    );
+    assert!(p.contains("\"gap\":86400000,\"last\":null"), "{p}");
+    assert!(get("/api/locations").contains(
+        "\"check_every\":2592000000,\"check_every_from\":\"builtin\",\"check_every_setting\":null"
+    ));
+    // 文件系统级不定期检查：没有要查的。
+    let (c, body) = post("/api/periodic-check?every=0");
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.starts_with("{\"setting\":0,") && body.contains("\"due_count\":0,"),
+        "{body}"
+    );
+    assert!(body.contains("\"next_at\":null"), "{body}");
+    // d1 自己每天一次，整体替换文件系统级的。
+    assert_eq!(
+        post("/api/location/check-every?name=d1&every=86400000").0,
+        200
+    );
+    let locs = get("/api/locations");
+    let (d1, d2) = locs.split_at(locs.find("\"name\":\"d2\"").unwrap());
+    assert!(
+        d1.contains("\"check_every\":86400000,\"check_every_from\":\"location\",\"check_every_setting\":86400000"),
+        "{d1}"
+    );
+    assert!(
+        d2.contains(
+            "\"check_every\":0,\"check_every_from\":\"global\",\"check_every_setting\":null"
+        ),
+        "{d2}"
+    );
+    assert!(get("/api/periodic-check").contains("\"due_count\":1,"));
+    // 写错了：拒绝，不改。
+    for bad in [
+        "/api/location/check-every?name=d1&every=60000",
+        "/api/location/check-every?name=d1&every=abc",
+        "/api/location/check-every?name=d1",
+        "/api/location/check-every?name=d1&inherit=yes",
+        "/api/location/check-every?name=nope&every=0",
+        "/api/periodic-check?every=-1",
+        "/api/periodic-check",
+    ] {
+        assert!(post(bad).0 >= 400, "{bad}");
+    }
+    assert!(get("/api/locations").contains("\"check_every_setting\":86400000"));
+    assert_eq!(post("/api/location/check-every?name=d1&inherit=1").0, 200);
+    assert!(get("/api/locations").contains("\"check_every_from\":\"global\""));
+    let (c, body) = post("/api/periodic-check?builtin=1");
+    assert_eq!(c, 200, "{body}");
+    assert!(body.starts_with("{\"setting\":null,"), "{body}");
 }

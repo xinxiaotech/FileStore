@@ -11,6 +11,7 @@ mod files_api;
 mod http;
 mod json;
 mod mounts_api;
+mod periodic_api;
 mod quarantine_api;
 mod repair_api;
 mod tasks_api;
@@ -606,6 +607,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        "/api/periodic-check" => periodic_api::periodic(svc, req),
+        "/api/location/check-every" => periodic_api::location(svc, req),
         "/api/location/rename" => {
             need_post(req)?;
             locations::rename(&svc.meta, param(req, "name")?, param(req, "new_name")?)
@@ -981,6 +984,7 @@ fn status(svc: &Services) -> Response {
 fn locations_json(svc: &Services) -> String {
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
+    let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
@@ -1006,6 +1010,8 @@ fn locations_json(svc: &Services) -> String {
             .map(|(_, p)| p.clone());
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
+        let (check_every, check_from) =
+            filestore_core::periodic::resolve(r.check_every, check_global);
         // 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。
         let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         // 和存储位置视图同一个判断：可用空间不高于保留空间。
@@ -1040,6 +1046,14 @@ fn locations_json(svc: &Services) -> String {
             ),
             ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
             ("tags", format!("{{{}}}", tags.join(","))),
+            // 定期检查：生效的周期（毫秒，0 是不定期检查）、来自哪一层、存储位置自己的设置
+            // （没有是 null，跟随文件系统级的）。
+            ("check_every", check_every.api_ms().to_string()),
+            ("check_every_from", json::string(check_from.name())),
+            (
+                "check_every_setting",
+                json::opt_u64(r.check_every.map(|c| c.api_ms())),
+            ),
             (
                 "online",
                 health.as_ref().is_some_and(|h| h.online()).to_string(),

@@ -219,6 +219,23 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 ),
             }
         }
+        FsCommand::CheckEvery { value, builtin } => {
+            use filestore_core::periodic::{self, CheckEvery};
+            let meta = open_meta(db, true)?;
+            if let Some(v) = value {
+                periodic::set_global(&meta, Some(CheckEvery::parse(&v)?))
+                    .map_err(|e| e.to_string())?;
+            } else if builtin {
+                periodic::set_global(&meta, None).map_err(|e| e.to_string())?;
+            }
+            match periodic::global(&meta).map_err(|e| e.to_string())? {
+                Some(c) => println!("文件系统级的定期检查：{}", c.describe()),
+                None => println!(
+                    "文件系统级的定期检查：没有设置，用内置默认（{}）",
+                    periodic::BUILTIN.describe()
+                ),
+            }
+        }
         FsCommand::Policy {
             copies,
             read_cache,
@@ -378,9 +395,14 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             no_fallback,
             reserve,
             inherit_reserve,
+            check_every,
+            inherit_check_every,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
             let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
+            let check_every = check_every
+                .map(|v| filestore_core::periodic::CheckEvery::parse(&v))
+                .transpose()?;
             let desired = desired
                 .map(|i| {
                     locations::parse_desired(&i)
@@ -410,6 +432,9 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             }
             if reserve.is_some() || inherit_reserve {
                 locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;
+            }
+            if check_every.is_some() || inherit_check_every {
+                locations::set_check_every(&meta, &name, check_every).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -533,7 +558,7 @@ pub(crate) fn print_tasks(
         Kind::Evict => "份过期的缓存副本",
         Kind::Check => "份副本",
         Kind::ResumeRepair => "份暂缓修复的副本",
-        Kind::Recheck => "份副本",
+        Kind::Recheck | Kind::PeriodicCheck => "份副本",
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",
@@ -585,13 +610,19 @@ pub(crate) fn print_tasks(
                     } else {
                         "等同种任务结束后就做".into()
                     };
+                    let every = if s.kind == Kind::PeriodicCheck {
+                        // 各存储位置可以另设周期；两轮之间至少隔一天。
+                        format!(
+                            "按各存储位置的周期（文件系统级的是{}），到期的副本一轮查完",
+                            filestore_core::periodic::CheckEvery::from_api_ms(s.every_ms)
+                                .describe()
+                        )
+                    } else {
+                        format!("每 {}一次", length(s.every_ms))
+                    };
                     w(
                         out,
-                        format!(
-                            "  {}：每 {}一次，{next}",
-                            name(s.kind, Origin::Auto),
-                            length(s.every_ms)
-                        ),
+                        format!("  {}：{every}，{next}", name(s.kind, Origin::Auto)),
                     )?;
                 }
             }

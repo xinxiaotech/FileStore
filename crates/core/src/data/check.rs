@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use super::repair::{Found, Scope};
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, to16};
+use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
+use rusqlite::params;
 
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
 type Row = (ObjectId, LocationId, u64, u32, bool);
@@ -46,6 +48,19 @@ impl CheckReport {
     pub fn changed_replicas(&self) -> bool {
         self.repaired + self.restored > 0
     }
+}
+
+/// 定期检查现在的情况，给界面说明一轮要读多少、下一轮什么时候。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeriodicDue {
+    /// 在线的存储位置上已经到期的算数的副本：份数和大小（下一轮要读的数据量）。
+    pub count: usize,
+    pub bytes: u64,
+    /// 离线的存储位置上到期的副本份数：这些等存储位置上线之后再查。
+    pub offline_count: usize,
+    /// 在线的存储位置上最早什么时候有副本到期（毫秒），已经有到期的就是现在；没有要定期检查
+    /// 的副本（都不定期检查，或者没有副本）时是 `None`。
+    pub next_at: Option<u64>,
 }
 
 /// 上一次做完的整体检查的结果，记在元数据库里：界面据此显示多久没检查了、上次查出了什么。
@@ -176,6 +191,132 @@ impl DataLayer {
         // 被隔离的副本也读：文件被放回、网盘恢复一致之后，它可能又通过核对。
         let rows = self.replica_rows(None)?;
         self.check_rows(rows, Scope::All, progress)
+    }
+
+    /// 一轮定期检查：只核对在线的存储位置上到期的算数的副本（最后核对时间早于那里生效的
+    /// 周期，从来没核对过的也算），最久没核对的先查；离线的存储位置这一轮跳过，不定期检查的
+    /// 存储位置不查，被隔离的副本不读（它们的恢复留给整体检查）。核对的规则、修复和暂停同整体
+    /// 检查，但只看了一部分副本：只会让存储位置暂停、不解除。被取消时不修复。不算“上次检查”，
+    /// 做完（没有被取消）时记成“上一轮定期检查”。
+    pub fn periodic_check_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CheckReport, DataError> {
+        // 读取时记下、还没写回的核对时间先写回：刚读过的不必再查。
+        self.flush_verified();
+        let now = self.clock.now().0;
+        let mut rows: Vec<(Option<i64>, Row)> = Vec::new();
+        for (loc, every, online) in self.periodic_plan()? {
+            if !online {
+                continue;
+            }
+            let cutoff = now as i64 - every as i64;
+            self.meta.with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT r.object_id, o.stored_size, o.checksum, r.verified_at
+                     FROM replica r JOIN object o ON o.object_id = r.object_id
+                     WHERE r.location_id = ?1 AND r.quarantined_at IS NULL
+                       AND (r.verified_at IS NULL OR r.verified_at <= ?2)",
+                )?;
+                let found = stmt.query_map(params![loc.0.as_slice(), cutoff], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                })?;
+                for row in found {
+                    let (o, size, sum, at) = row?;
+                    rows.push((
+                        at,
+                        (ObjectId(to16(o)?), loc, size as u64, sum as u32, false),
+                    ));
+                }
+                Ok(())
+            })?;
+        }
+        // 最久没核对的先查，从来没核对过的最先。
+        rows.sort_by_key(|(at, r)| (*at, r.0, r.1));
+        let rows = rows.into_iter().map(|(_, r)| r).collect();
+        let report = self.check_rows(rows, Scope::Part, progress)?;
+        if !report.cancelled {
+            self.meta.record_periodic_check(
+                &LastCheck {
+                    at_ms: self.clock.now().0,
+                    good: report.good,
+                    corrupt: report.corrupt.len(),
+                    missing: report.missing.len(),
+                    unreachable: report.unreachable,
+                    lost: report.lost.len(),
+                    repaired: report.repaired,
+                    unreachable_at: report.unreachable_at.clone(),
+                }
+                .encode(),
+            )?;
+        }
+        Ok(report)
+    }
+
+    /// 上一轮做完的定期检查的结果；没有做完过是 `None`。
+    pub fn last_periodic_check(&self) -> Result<Option<LastCheck>, DataError> {
+        Ok(self
+            .meta
+            .last_periodic_check()?
+            .and_then(|line| LastCheck::decode(&line)))
+    }
+
+    /// 定期检查现在的情况：到期的副本有几份、多大，下一份什么时候到期。
+    pub fn periodic_due(&self) -> Result<PeriodicDue, DataError> {
+        let now = self.clock.now().0;
+        let mut out = PeriodicDue::default();
+        for (loc, every, online) in self.periodic_plan()? {
+            let cutoff = now as i64 - every as i64;
+            let (due, bytes, oldest): (i64, i64, Option<i64>) = self.meta.with(|c| {
+                Ok(c.query_row(
+                    "SELECT COALESCE(SUM(due), 0), COALESCE(SUM(CASE WHEN due THEN size ELSE 0 END), 0),
+                            MIN(CASE WHEN due THEN NULL ELSE verified_at END)
+                     FROM (SELECT (r.verified_at IS NULL OR r.verified_at <= ?2) AS due,
+                                  o.stored_size AS size, r.verified_at
+                           FROM replica r JOIN object o ON o.object_id = r.object_id
+                           WHERE r.location_id = ?1 AND r.quarantined_at IS NULL)",
+                    params![loc.0.as_slice(), cutoff],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })?;
+            if !online {
+                out.offline_count += due as usize;
+                continue;
+            }
+            out.count += due as usize;
+            out.bytes += bytes as u64;
+            let next = if due > 0 {
+                Some(now)
+            } else {
+                oldest.map(|at| (at as u64).saturating_add(every))
+            };
+            out.next_at = match (out.next_at, next) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(out)
+    }
+
+    /// 要定期检查的存储位置：生效的周期（毫秒），现在在不在线（接入了、视图里在线）。
+    fn periodic_plan(&self) -> Result<Vec<(LocationId, u64, bool)>, DataError> {
+        let online: BTreeSet<LocationId> = self
+            .view
+            .locations()
+            .into_iter()
+            .filter(|l| l.observed == ObservedState::Online)
+            .map(|l| l.id)
+            .filter(|id| self.store(*id).is_some())
+            .collect();
+        Ok(crate::periodic::effective(&self.meta)?
+            .into_iter()
+            .filter_map(|(loc, every)| every.ms().map(|ms| (loc, ms, online.contains(&loc))))
+            .collect())
     }
 
     /// 读取时读到损坏的副本的 object 有没有在等核对。
