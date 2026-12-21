@@ -373,8 +373,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let layer = open_layer(db, Need::Data)?;
             let r = layer.reconcile().map_err(|e| e.to_string())?;
             println!(
-                "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}",
-                r.checked, r.copied, r.removed, r.unsatisfied, r.failed
+                "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
+                r.checked,
+                r.copied,
+                r.removed,
+                r.unsatisfied,
+                r.failed,
+                r.protected_note()
             );
         }
     }

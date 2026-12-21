@@ -2,15 +2,17 @@
 //!
 //! 缓存副本是带有效期（`expire_at`）的副本。读到没有缓存副本的 object 时排队建缓存，
 //! 由后台线程取走执行，不阻塞读；从缓存副本读取会记下时间，批量续期。
-//! 过期的缓存副本被淘汰，**唯一的例外**：object 一份持久副本也没有时，缓存副本就是
-//! 数据本身，不淘汰。
+//! 过期的缓存副本被淘汰，**唯一的例外**：去掉它之后剩下的副本会少于保底份数（或者一份
+//! 都不剩）时不淘汰，它是保底的一部分，叫受保护的缓存副本。别处的副本补够之后照常淘汰。
 
 use std::collections::{HashSet, VecDeque};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{BlobId, DataError, DataLayer, SliceRow, replica_locations, to16, ts};
-use crate::placement::{Policy, plan};
+use super::{
+    BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replica_locations, to16, ts,
+};
+use crate::placement::{MinCopies, Policy, plan};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -152,16 +154,18 @@ impl DataLayer {
         renewed
     }
 
-    /// 淘汰已过期的缓存副本，但 object 没有任何持久副本（连离线存储位置上的也没有）时不动。
+    /// 淘汰已过期的缓存副本，受保底份数保护的除外：去掉之后剩下的副本（持久副本和缓存副本
+    /// 都算，离线存储位置上的也算，按计数键数）会少于保底份数时不动，过期多久都一样。
+    /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT r.object_id, r.location_id FROM replica r
-                 WHERE r.expire_at IS NOT NULL AND r.expire_at <= ?1
-                   AND EXISTS (SELECT 1 FROM replica d WHERE d.object_id = r.object_id AND d.expire_at IS NULL)",
+                "SELECT object_id, location_id FROM replica
+                 WHERE expire_at IS NOT NULL AND expire_at <= ?1
+                 ORDER BY object_id, expire_at, location_id",
             )?;
             let rows = stmt.query_map(params![now], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -173,15 +177,31 @@ impl DataLayer {
             }
             Ok(v)
         })?;
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        let locations = self.view.locations();
         let mut evicted = 0;
+        let mut current: Option<(ObjectId, MinCopies)> = None;
         for (object, loc) in victims {
-            // 删除时再确认一次：仍然过期、仍然有持久副本。
+            if current.as_ref().is_none_or(|(o, _)| *o != object) {
+                // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
+                let min = self
+                    .object_info(object)?
+                    .map(|info| self.policy.policy_of(info.blob).min_copies)
+                    .unwrap_or_default();
+                current = Some((object, min));
+            }
+            let min = &current.as_ref().unwrap().1;
+            // 删除的事务里再确认一次：仍然过期，去掉之后仍然够保底份数。
             let n = self.meta.with(|c| {
                 let tx = c.transaction()?;
+                if !min_copies_kept_without(&tx, min, &locations, object, loc)? {
+                    return Ok(0);
+                }
                 let n = tx.execute(
                     "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                       AND expire_at IS NOT NULL AND expire_at <= ?3
-                       AND EXISTS (SELECT 1 FROM replica d WHERE d.object_id=?1 AND d.expire_at IS NULL)",
+                       AND expire_at IS NOT NULL AND expire_at <= ?3",
                     params![object.0.as_slice(), loc.0.as_slice(), now],
                 )?;
                 if n > 0 {

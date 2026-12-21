@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc b6631176aaeeb8982f1c9b01e914705b705c7f4bb1dec912870808bf74689c0b # shrinks to steps = [Write { off: 0, data: [0] }, Flush, Offline(0, true), Drain(0, true), Reconcile]
+cc d0192091a16b73c31e042dc0eaf7672a9ce79a30e777c82b61796fd212b136fa # shrinks to steps = [Policy(1), Write { off: 0, data: [0] }, Flush, Policy(7), Reconcile]

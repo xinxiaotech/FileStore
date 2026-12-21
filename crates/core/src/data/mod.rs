@@ -26,8 +26,8 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::placement::{
-    CopyGroup, DesiredState, FixedPolicy, LocationInfo, Locations, ObservedState, Policy,
-    PolicyProvider, needed_write_targets, plan_beside, write_targets,
+    CopyGroup, DesiredState, FixedPolicy, LocationInfo, Locations, MinCopies, ObservedState,
+    Policy, PolicyProvider, needed_write_targets, plan_beside, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
@@ -1408,6 +1408,25 @@ fn replica_locations(
         });
     }
     Ok(v)
+}
+
+/// 去掉 `loc` 上那份之后，`object` 剩下的副本按计数键算还够不够保底份数（至少一份）。
+///
+/// 持久副本和缓存副本都算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
+/// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
+/// 计数键分组），不只是已接入的。
+fn min_copies_kept_without(
+    c: &rusqlite::Connection,
+    min: &MinCopies,
+    locations: &[LocationInfo],
+    object: ObjectId,
+    loc: LocationId,
+) -> Result<bool, DataError> {
+    let rest = replica_locations(c, object)?
+        .into_iter()
+        .map(|r| r.loc)
+        .filter(|l| *l != loc);
+    Ok(min.count(locations, rest) >= min.required())
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。
