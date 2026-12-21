@@ -66,7 +66,11 @@ export interface TaskList {
 export const getTasks = () => get<TaskList>('/api/tasks')
 
 /** 常驻进程定期做、现在没在做的任务：下次大约什么时候做。 */
-export const nextRun = (s: ScheduledTaskInfo, now: number) => (s.nextAt > now ? `下次约 ${span(s.nextAt - now)}后` : '等同种任务结束后就做')
+export function nextRun(s: ScheduledTaskInfo, now: number): string {
+  if (s.nextAt <= now) return '等同种任务结束后就做'
+  const left = span(s.nextAt - now)
+  return left.startsWith('不到') ? `下次${left}后` : `下次约 ${left}后`
+}
 
 /** 概览里一种任务的一句话：在做的给进度（手动开始的注明），没在做的说下次什么时候做。 */
 export function taskStateText(list: TaskList, task: MaintainTask, now: number): string {

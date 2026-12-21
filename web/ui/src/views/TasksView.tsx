@@ -6,7 +6,7 @@ import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending 
 export interface TasksViewProps {
   data: TasksData
   now: number
-  /** 正在执行的手动操作：它们的按钮不能再点，免得重复提交；进度看“后台任务”。 */
+  /** 正在执行的操作（手动开始的，或常驻进程自己发起的同种任务）：它们的按钮不能再点，免得重复提交或撞上；进度看“后台任务”。 */
   busy?: MaintainAction[]
   onTask: (id: string, action: 'pause' | 'limit' | 'cancel') => void
   onPauseAll: () => void
@@ -27,7 +27,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 ]
 
 /** 手动操作执行中，按钮上的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
-const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在重新规划…', reclaim: '正在回收…', check: '正在检查…' }
+const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在调和…', reclaim: '正在回收…', check: '正在检查…' }
 
 export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
   const c = d.check
