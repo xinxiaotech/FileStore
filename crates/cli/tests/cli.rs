@@ -843,6 +843,12 @@ fn a_paused_location_is_shown_and_resumed_from_the_cli() {
         s.contains("暂停了自动修复：d1") && s.contains("12 份副本丢失、0 份损坏"),
         "{s}"
     );
+    // 概况里列成待处理的事。
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(
+        s.contains("d1 暂停了自动修复") && s.contains("maintain resume-repair d1"),
+        "{s}"
+    );
     let s = ok(&db, &["maintain", "resume-repair", "d1"], None);
     assert!(
         s.contains("照常修复 d1：处理 12 份暂缓修复的副本，隔离 12") && s.contains("调和："),
@@ -850,6 +856,7 @@ fn a_paused_location_is_shown_and_resumed_from_the_cli() {
     );
     let s = ok(&db, &["maintain", "tasks"], None);
     assert!(!s.contains("暂停了自动修复"), "{s}");
+    assert!(!ok(&db, &["maintain", "status"], None).contains("暂停了自动修复"));
     let s = ok(&db, &["maintain", "quarantine", "list"], None);
     assert!(s.contains("被隔离的副本 12 份"), "{s}");
 }

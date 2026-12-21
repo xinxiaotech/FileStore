@@ -536,6 +536,21 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     v.quarantined_count
                 ));
             }
+            let pauses = o.layer.repair_pauses().map_err(|e| e.to_string())?;
+            if !pauses.is_empty() {
+                let names: std::collections::HashMap<_, _> = locations::list(&o.meta)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|l| (l.id, l.name))
+                    .collect();
+                for p in pauses {
+                    let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
+                    todo.push(format!(
+                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
+                        p.missing, p.corrupt
+                    ));
+                }
+            }
             if todo.is_empty() {
                 println!("没有待处理的事。");
             } else {
