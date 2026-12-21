@@ -548,6 +548,8 @@ impl LiveLocations {
         }
         let store = attach_one(&rec, drivers)?;
         let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+        // 先查一次空间：保留空间的判断从第一次写入起就要用。
+        let _ = m.stat();
         layer.attach(rec.id, m.clone());
         self.managed.write().unwrap().push((rec.id, m));
         self.invalidate();
@@ -654,6 +656,8 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
         match attempt {
             Ok(store) => {
                 let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+                // 先查一次空间：保留空间的判断从第一次写入起就要用，一次性的命令没有后台的查询。
+                let _ = m.stat();
                 out.stores.push((rec.id, m.clone()));
                 out.managed.push((rec.id, m));
             }

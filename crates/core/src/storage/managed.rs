@@ -4,6 +4,7 @@
 //! 但连续失败达到阈值后这个存储位置记为离线，之后的调用立刻失败，不再拖住调用者；
 //! 离线期间每隔一段时间放行一次试探，成功就恢复在线。后台的探测也走同一个入口。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,8 @@ pub struct ManagedStore {
     opts: ManagedOptions,
     in_flight: Mutex<usize>,
     freed: Condvar,
+    /// 后台正在查空间（[`ManagedStore::refresh_space`]），不再另起一次。
+    refreshing: AtomicBool,
 }
 
 impl ManagedStore {
@@ -100,6 +103,7 @@ impl ManagedStore {
             opts,
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
+            refreshing: AtomicBool::new(false),
         }
     }
 
@@ -111,6 +115,31 @@ impl ManagedStore {
     pub fn probe(&self) {
         let r = self.call(true, false, |s| s.stat());
         self.remember_space(&r);
+    }
+
+    /// 在后台重新查一次空间，不等它查完：驱动卡住时不拖住调用者。上一次还没查完就不再查。
+    /// 离线的存储位置这次调用会立刻失败（见 `call`），空间不变。
+    pub fn refresh_space(self: &Arc<Self>) {
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _ = me.stat();
+            me.refreshing.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// 写成 `len` 字节之后，记下的可用空间先减掉它，不等下次查询：两次查询之间连续写入时，
+    /// 判断保留空间用的数不至于一直停在写之前。写的时候报空间不足，就记成没有可用空间，
+    /// 下次查询再更新。
+    fn account_put(&self, len: u64, result: &Result<(), StorageError>) {
+        let mut h = self.health.state.lock().unwrap();
+        match result {
+            Ok(()) => h.free = h.free.map(|f| f.saturating_sub(len)),
+            Err(StorageError::NoSpace) => h.free = Some(0),
+            Err(_) => {}
+        }
     }
 
     /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。
@@ -196,7 +225,9 @@ impl ManagedStore {
 
 impl ObjectStore for ManagedStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
-        self.call(false, true, |s| s.put(id, data))
+        let r = self.call(false, true, |s| s.put(id, data));
+        self.account_put(data.len() as u64, &r);
+        r
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
@@ -332,6 +363,29 @@ mod tests {
         m.probe();
         assert!(m.health().online());
         assert_eq!(m.health().space().0, Some(1000));
+    }
+
+    #[test]
+    fn the_free_space_on_record_follows_writes_until_the_next_query() {
+        let (m, c) = managed(ManagedOptions::default());
+        assert_eq!(m.health().space(), (None, None));
+        m.stat().unwrap();
+        assert_eq!(m.health().space(), (Some(1000), Some(1000)));
+        m.put(oid(1), &[0; 300]).unwrap();
+        assert_eq!(m.health().space().1, Some(700));
+        // 写不进去：记成没有可用空间。
+        c.fail_next(Op::Put, StorageError::NoSpace, 1);
+        assert_eq!(m.put(oid(2), b"x"), Err(StorageError::NoSpace));
+        assert_eq!(m.health().space().1, Some(0));
+        // 下次查询按实际的数更新（删掉之后空间回来了）。
+        m.delete(oid(1)).unwrap();
+        let m = Arc::new(m);
+        m.refresh_space();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while m.health().space().1 != Some(1000) {
+            assert!(Instant::now() < deadline, "后台的查询没有更新空间");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
