@@ -17,6 +17,8 @@ export interface ApiLocation {
   onlyCopyCount: number
   onlyCopyBytes: number
   pendingDeleteCount: number
+  /** 这里被隔离的副本数；它们不算在 replicaCount 里。 */
+  quarantinedCount: number
   total: number | null
   free: number | null
   error: string | null
@@ -47,6 +49,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
+    quarantinedCount: l.quarantinedCount,
     lastError: l.error,
     lastErrorAt: l.errorAt,
     lastErrorResolved: l.errorResolved,
@@ -119,9 +122,12 @@ export interface LocationUsage {
   onlyCopyBytes: number
   /** 这里等待回收的文件数；还有的时候不能移除。 */
   pendingDeleteCount: number
+  /** 这里被隔离的副本数和它们所属 object 的字节数；还有的时候不带强制不能移除。 */
+  quarantinedCount: number
+  quarantinedBytes: number
 }
 
 export const getUsage = (name: string) => get<LocationUsage>('/api/location/usage', { name })
 
-/** 移除存储位置的记录（不动里面的文件）。force 时丢掉这里的副本记录；lost 是因此读不到的 object 数。 */
+/** 移除存储位置的记录（不动里面的文件）。force 时丢掉这里的副本记录（被隔离的也是，文件留在原处）；lost 是因此读不到的 object 数。 */
 export const removeLocation = (name: string, force: boolean) => post<{ lost: number }>('/api/location/remove', { name, force })

@@ -25,7 +25,7 @@ type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
  */
 function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
   const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data
-  const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes } : l
+  const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
   switch (kind) {
     case 'take-offline':
       return <TakeOfflineDialog l={now} onCancel={onCancel} onConfirm={onConfirm} />
