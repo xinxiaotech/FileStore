@@ -177,6 +177,13 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
               <Chip kind="ok">没有，别处都有副本</Chip>
             )}
           </div>
+          {l.fallbackReplicaCount != null && l.fallbackReplicaCount > 0 && (
+            <div>
+              <div className="label">备用副本（凑不够保底份数时临时放在这里）</div>
+              <Chip kind="info">{`${l.fallbackReplicaCount.toLocaleString()} 份 · ${size(l.fallbackReplicaBytes ?? 0)}`}</Chip>
+              <div className="muted" style={{ marginTop: 6 }}>预期位置补上之后，这些副本由淘汰去掉；文件详情里写着各自为什么放在这里。</div>
+            </div>
+          )}
           <div>
             <div className="label">状态历史</div>
             {l.history == null ? <Pending state="未实现" /> : l.history.length ? (

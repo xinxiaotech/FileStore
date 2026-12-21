@@ -366,6 +366,7 @@ export function DrainDialog(p: {
               ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置；搬完之前照常可读。</>
               : '这里现在没有副本，不用搬数据。排空后不再往这里放新数据，可以移除。'}
           </div>
+          {p.l.objectCount > 0 && <div className="muted">保底份数需要、而别处按策略放不下的副本，搬到备用存储位置；没有设置备用存储位置时它们留在这里，排空不会完成。</div>}
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}

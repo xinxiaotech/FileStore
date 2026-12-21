@@ -51,6 +51,9 @@ export interface LocationInfo {
   uniqueFileCount?: number
   /** 这里被隔离的副本数（检查时发现损坏或丢失的，不算副本，不在 objectCount 里）；不挡移除，移除时记录一并丢掉。没有时可以不给。 */
   quarantinedCount?: number
+  /** 这里的备用副本（凑不够保底份数时临时放在这里的副本）的份数和字节数；它们也算在 objectCount 和 bytes 里。没有时可以不给。 */
+  fallbackReplicaCount?: number
+  fallbackReplicaBytes?: number
   /** 有条目匹配到这个存储位置的副本要求；后端还没有时不给。 */
   matched?: MatchedRequirement[]
   /** 状态历史；后端还没有时不给。 */

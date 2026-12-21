@@ -172,6 +172,21 @@ export const healthy: LocationInfo[] = [
 /** 有离线、需要处理、排空、待启用：各种状态都出现。 */
 export const mixed: LocationInfo[] = [ssd, seagate, wd8t, cloud, oldDisk, fresh]
 
+/**
+ * 同样的存储位置，但设置了备用存储位置 media=ssd：WD-8T 离线这 3 天里写入的第二份临时放在内置 SSD 上，
+ * Seagate-4T 上就没有唯一副本了。WD-8T 回来、补上第二份之后，这些备用副本由淘汰去掉。
+ */
+export const ssdFallback: LocationInfo = {
+  ...ssd,
+  objectCount: ssd.objectCount + 1_204,
+  bytes: ssd.bytes + 6.4 * GiB,
+  // 这个场景里 SSD 没有触到保留空间，备用副本才放得下。
+  free: 96 * GiB,
+  fallbackReplicaCount: 1_204,
+  fallbackReplicaBytes: 6.4 * GiB,
+}
+export const withFallback: LocationInfo[] = mixed.map((l) => (l.id === ssd.id ? ssdFallback : l.id === seagate.id ? { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 } : l))
+
 /** 只读的和设备本身只读的。 */
 export const readOnly: LocationInfo[] = [
   { ...seagate, desired: 'read-only' },
