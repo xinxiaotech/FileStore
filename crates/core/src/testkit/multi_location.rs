@@ -631,7 +631,7 @@ fn reclaim_spares_a_file_recorded_as_a_replica_after_it_listed_what_is_due() {
     // 一个已删除的 blob：它的 object 在两个存储位置上各有一条待删除记录，回收会先处理它们。
     let gone = m.layer.create().unwrap();
     m.layer.write_at(gone, 0, b"old data").unwrap();
-    m.layer.flush(gone).unwrap();
+    m.flush(gone).unwrap();
     m.layer.delete(gone).unwrap();
     m.clock.advance(Duration::from_secs(1));
     // 第二份在后台写，很慢：比登记的租约还久。
@@ -665,7 +665,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let (object, locs) = m.replicas().into_iter().next().unwrap();
     let locs: Vec<LocationId> = locs.into_iter().collect();
     let (size, checksum): (i64, i64) = m
@@ -2078,7 +2078,7 @@ fn verifying_one_blob_reads_each_replica_once_and_reports_progress_tile_by_tile(
     m.flush(id).unwrap();
     let other = m.layer.create().unwrap();
     m.layer.write_at(other, 0, b"other").unwrap();
-    m.layer.flush(other).unwrap();
+    m.flush(other).unwrap();
 
     let runs = VerifyRuns::default();
     let idle = runs.report(&m.layer, id).unwrap();
@@ -2261,7 +2261,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     // 一个 object 的两份都坏了：整体检查会报告它丢失，并且修复不动它；另一个 object 坏一份。
     let t0 = m.layer.tile_detail(id, 0).unwrap();
     let (a, b) = (t0.objects[0].id, t0.objects[1].id);
