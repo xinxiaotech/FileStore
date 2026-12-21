@@ -546,7 +546,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
             };
             if !yes {
                 return Err(format!(
-                    "会删除 {what}。删除后损坏的副本的文件交给待删除，过了宽限期删掉，之后找不回来；丢失的副本只删记录，之后即使把文件放回原处也不会被认出来。确认要删就加上 --yes"
+                    "会删除 {what}。删除后损坏的副本的文件交给待删除，过了宽限期删掉，之后找不回来；丢失的副本只删记录，之后把文件放回原处也不会自动认回，只有调和往那里补这个 object 时会核对它，内容对就沿用。确认要删就加上 --yes"
                 ));
             }
             let done = o

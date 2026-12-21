@@ -270,7 +270,7 @@ function QuarantineCard({ copies, total, onDelete, onOpenFile }: { copies: Quara
   )
 }
 
-/** 确认删除被隔离的副本：说明删了找不回来，丢失的副本删记录后放回也认不出。`summary` 是要删的那一批的合计。 */
+/** 确认删除被隔离的副本：说明删了找不回来，丢失的副本删记录后放回不会自动认回。`summary` 是要删的那一批的合计。 */
 export function DeleteQuarantinedDialog(p: { summary: QuarantineSummary; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   const { byLocation, bytes, missing, blocked } = p.summary
   return (
@@ -286,7 +286,7 @@ export function DeleteQuarantinedDialog(p: { summary: QuarantineSummary; busy?: 
       <Kv label={100} rows={[['在', byLocation.map((l) => `${l.location} ${l.count.toLocaleString()} 份`).join('、')], ['释放', size(bytes)]]} />
       <span className="muted">被隔离的副本已经不算数，删除不会让任何文件的副本变少。</span>
       <Note kind="warn">{'删除后文件交给待删除，过了宽限期删掉，之后找不回来。想先人工查看坏副本的，取消后到存储位置里看。'}</Note>
-      {missing > 0 && <Note kind="info">{`其中 ${missing} 份是丢失的副本，只删记录：删除后即使把文件放回原处，也不会再被认出来。`}</Note>}
+      {missing > 0 && <Note kind="info">{`其中 ${missing} 份是丢失的副本，只删记录：删除后把文件放回原处，也不会自动认回；只有调和往那个存储位置补这份数据时会核对放回的文件，内容对就沿用。`}</Note>}
       {blocked > 0 && <span className="muted">{`删除后，其中 ${blocked.toLocaleString()} 份所属的 object 会在同一个存储位置补一份新的。`}</span>}
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
