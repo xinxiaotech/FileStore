@@ -36,6 +36,15 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     if let Command::Mounts { action: None } = &cli.command {
         return recorded_mounts(&cli.db);
     }
+    if let Command::Mounts {
+        action: Some(MountsCommand::Auto {
+            mountpoint,
+            off: true,
+        }),
+    } = &cli.command
+    {
+        return drop_recorded_mount(&cli.db, mountpoint);
+    }
     if matches!(cli.command, Command::Umount { .. } | Command::Mounts { .. }) {
         return Err("没有运行中的 serve 或 mount".into());
     }
@@ -104,6 +113,30 @@ fn recorded_mounts(db: &Option<PathBuf>) -> Result<(), Failure> {
             )
         );
     }
+    Ok(())
+}
+
+/// 没有运行中的常驻进程时的 `mounts auto <目录> --off`：直接从本机配置里去掉这条记录。
+fn drop_recorded_mount(db: &Option<PathBuf>, mountpoint: &std::path::Path) -> Result<(), Failure> {
+    let db = db
+        .as_ref()
+        .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?;
+    if !db.exists() {
+        return Err(format!("{} 不存在", db.display()));
+    }
+    let mountpoint = crate::mounts::normalize(mountpoint)?;
+    let config = crate::local_config::AutoMounts::for_db(db)?;
+    if !config.load()?.iter().any(|m| m.mountpoint == mountpoint) {
+        return Err(format!(
+            "没有运行中的 serve 或 mount，本机配置里也没有 {} 的自动挂载记录",
+            mountpoint.display()
+        ));
+    }
+    config.remove(&mountpoint)?;
+    println!(
+        "{} 不再自动挂载（已从本机配置里去掉它的记录）",
+        mountpoint.display()
+    );
     Ok(())
 }
 

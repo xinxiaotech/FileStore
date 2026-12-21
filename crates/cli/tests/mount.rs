@@ -1396,3 +1396,100 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
     stop(fg);
     assert!(recorded().contains(&s(&m2)) && !recorded().contains(&s(&m1)));
 }
+
+/// 没有常驻进程时，`mounts auto <目录> --off` 直接去掉本机配置里的记录；没有这条记录时说明。
+#[test]
+fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
+    use std::io::{BufRead, BufReader};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let (m1, m2) = (dir.path().join("m1"), dir.path().join("m2"));
+    for m in [&m1, &m2] {
+        std::fs::create_dir(m).unwrap();
+    }
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .env("FILESTORE_CONFIG_DIR", &conf)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let mut serve = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .env("FILESTORE_CONFIG_DIR", &conf)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(serve.0.stderr.take().unwrap());
+    loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "serve 没有起来");
+        if l.starts_with("网页界面：") {
+            break;
+        }
+    }
+    std::thread::spawn(move || for _ in lines.lines() {});
+    for m in [&m1, &m2] {
+        let (ok, text) = run(&["mount", &s(m), "--auto-mount"]);
+        assert!(ok, "{text}");
+    }
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &serve.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(serve.0.wait().unwrap().success());
+
+    let (ok, text) = run(&["mounts", "auto", &s(&m1), "--off"]);
+    assert!(ok && text.contains("不再自动挂载"), "{text}");
+    let (ok, text) = run(&["mounts"]);
+    assert!(
+        ok && !text.contains(&s(&m1)) && text.contains(&s(&m2)),
+        "{text}"
+    );
+    let (ok, text) = run(&["mounts", "auto", &s(&m1), "--off"]);
+    assert!(
+        !ok && text.contains("没有") && text.contains(&s(&m1)),
+        "{text}"
+    );
+    // 勾上要有常驻进程：没有列表，不知道照什么选项挂。
+    let (ok, text) = run(&["mounts", "auto", &s(&m1)]);
+    assert!(!ok && text.contains("没有运行中的"), "{text}");
+}

@@ -92,6 +92,8 @@ pub enum MountsCommand {
     /// 清除一个没有挂着的挂载的记录，自动挂载的记录也去掉（还挂着的要用 umount 卸载）
     Forget { mountpoint: PathBuf },
     /// 让列表里的一个挂载在 serve 或 mount 启动时自动挂载（记进本机配置）；--off 取消
+    ///
+    /// 没有运行中的 serve 或 mount 时只能 --off：直接从本机配置里去掉这条记录。
     Auto {
         mountpoint: PathBuf,
         /// 不再自动挂载：从本机配置里去掉它的记录，不卸载
