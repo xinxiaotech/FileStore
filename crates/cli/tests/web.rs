@@ -1312,6 +1312,8 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
             && last.contains("\"repaired\":1"),
         "{last}"
     );
+    let events = get("/api/events");
+    assert!(events.contains("损坏 1，接入不上 0，隔离 1"), "{events}");
     let list = get("/api/quarantine");
     let d1 = String::from_utf8(http(&addr, "GET", "/api/locations", &[], b"").1).unwrap();
     assert!(d1.contains("\"quarantined_count\":1"), "{d1}");
@@ -1343,6 +1345,11 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
     assert_eq!(
         post(&format!("/api/quarantine/delete?ids={id}")),
         (200, "{\"deleted\":1,\"files\":1,\"bytes\":500}".to_string())
+    );
+    let events = get("/api/events");
+    assert!(
+        events.contains("删除了 1 份被隔离的副本：1 份的文件交给回收，0 份只删了记录"),
+        "{events}"
     );
     assert!(get("/api/quarantine").starts_with("{\"count\":0,"));
     assert!(get("/api/status").contains("\"quarantined_count\":0"));

@@ -118,6 +118,14 @@ pub(crate) fn delete(svc: &Services, req: &Request) -> R {
         QuarantineSelection::These(ids)
     };
     let done = svc.layer.delete_quarantined(&which).map_err(fs_err)?;
+    if done.count > 0 {
+        svc.events.push(format!(
+            "删除了 {} 份被隔离的副本：{} 份的文件交给回收，{} 份只删了记录",
+            done.count,
+            done.files,
+            done.count - done.files
+        ));
+    }
     Ok(Response::json(
         200,
         json::object(&[
