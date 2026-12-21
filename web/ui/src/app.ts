@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { Status } from './api/status'
-import type { LocationInfo } from './model/location'
+import { reserveHit, type LocationInfo } from './model/location'
 import type { AttentionItem } from './model/overview'
 import { size, span } from './format'
 
@@ -83,6 +83,14 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
       })
     } else if (l.lastError && !l.lastErrorResolved) {
       out.push({ level: 'warn', title: `${l.name} 最近出过错`, detail: l.lastError, action: { label: '查看', page: 'locations' } })
+    }
+    if (l.observed !== 'offline' && l.desired === 'enabled' && reserveHit(l)) {
+      out.push({
+        level: 'warn',
+        title: `${l.name} 触到保留空间`,
+        detail: `剩余 ${size(l.free)}，保留 ${size(l.reserve)}，暂时不再放入新数据；读和删除不受影响。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。`,
+        action: { label: '调整', page: 'locations' },
+      })
     }
   }
   return out

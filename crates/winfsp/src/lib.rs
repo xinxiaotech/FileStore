@@ -32,6 +32,7 @@ const STATUS_FILE_IS_A_DIRECTORY: NTSTATUS = nt(0xC000_00BA);
 const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = nt(0xC000_00E9);
 const STATUS_NOT_A_DIRECTORY: NTSTATUS = nt(0xC000_0103);
 const STATUS_DIRECTORY_NOT_EMPTY: NTSTATUS = nt(0xC000_0101);
+const STATUS_DISK_FULL: NTSTATUS = nt(0xC000_007F);
 
 fn status(e: FsError) -> NTSTATUS {
     match e {
@@ -43,6 +44,8 @@ fn status(e: FsError) -> NTSTATUS {
         FsError::Access | FsError::Perm => STATUS_ACCESS_DENIED,
         FsError::Invalid => STATUS_INVALID_PARAMETER,
         FsError::NameTooLong => STATUS_OBJECT_NAME_INVALID,
+        // 缺的只是空间（写满、触到保留空间）：和 FUSE 上的 ENOSPC 一样报空间不足。
+        ref e if e.errno() == 28 => STATUS_DISK_FULL,
         _ => STATUS_UNEXPECTED_IO_ERROR,
     }
 }

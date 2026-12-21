@@ -8,6 +8,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::DesiredState;
 use filestore_core::policy_store;
+use filestore_core::reserve::{self, Reserve};
 use filestore_core::storage::{Config, builtin_drivers};
 
 use crate::cli::*;
@@ -199,6 +200,25 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 );
             }
         }
+        FsCommand::Reserve { value, builtin } => {
+            let meta = open_meta(db, true)?;
+            if let Some(v) = value {
+                let r = Reserve::parse(&v)?;
+                reserve::set_global(&meta, Some(r)).map_err(|e| e.to_string())?;
+            } else if builtin {
+                reserve::set_global(&meta, None).map_err(|e| e.to_string())?;
+            }
+            for w in reserve::unreadable(&meta).map_err(|e| e.to_string())? {
+                println!("注意：{w}");
+            }
+            match reserve::global(&meta).map_err(|e| e.to_string())? {
+                Some(r) => println!("文件系统级的保留空间：{}", r.describe()),
+                None => println!(
+                    "文件系统级的保留空间：没有设置，用内置默认（{}）",
+                    reserve::BUILTIN_RESERVE.describe()
+                ),
+            }
+        }
         FsCommand::Policy {
             copies,
             read_cache,
@@ -356,8 +376,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             clear_tags,
             desired,
             no_fallback,
+            reserve,
+            inherit_reserve,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
+            let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
             let desired = desired
                 .map(|i| {
                     locations::parse_desired(&i)
@@ -385,6 +408,9 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 }
                 None => {}
             }
+            if reserve.is_some() || inherit_reserve {
+                locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())
@@ -406,13 +432,13 @@ fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -
             "这次排空不放到备用存储位置；其中保底份数需要的，重新排空并允许用备用存储位置后会放到那里"
         };
         out += &format!(
-            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线或放满），{why}。它们留在这里，能放下之前排空不会完成",
+            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间），{why}。它们留在这里，能放下之前排空不会完成",
             unplaced.0, unplaced.1
         );
     }
     if protected.0 > 0 {
         let why = if fallback {
-            "别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线或放满）"
+            "别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线、写满或触到保留空间）"
         } else {
             "别处放不下，这次排空不放到备用存储位置；要让排空完成，可以重新排空并允许用备用存储位置"
         };
@@ -663,7 +689,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 policy_store::describe(&o.meta).map_err(|e| e.to_string())?
             );
             println!(
-                "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节",
+                "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节（只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
                 v.object_count, v.object_bytes
             );
             // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。

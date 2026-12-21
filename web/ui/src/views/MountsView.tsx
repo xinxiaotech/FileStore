@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { DirEntry, MountForm, MountRow, MountsData } from '../model/mounts'
-import { Card, Check, Chip, Dialog, Field, Note, PageHead, Pending } from './parts'
+import { Card, Check, Chip, Dialog, Field, Note, PageHead } from './parts'
 
 export interface MountsViewProps {
   data: MountsData
@@ -165,7 +165,6 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                 checked={f.autoMount && !d.configError}
                 onChange={d.configError ? undefined : (v) => set('autoMount', v)}
               />
-              <Check label="按“扣掉保留空间”报告剩余空间（df）" hint={<Pending state="待决定">是否扣掉保留空间（倾向扣掉），离线的存储位置是否计入</Pending>} checked={f.dfMinusReserve ?? false} onChange={f.dfMinusReserve == null ? undefined : (v) => set('dfMinusReserve', v)} />
               <div className="row"><button type="button" className="btn primary" disabled={busy || !f.mountpoint.trim()} onClick={onMount}>{busy ? '正在挂载…' : '挂载'}</button></div>
             </div>
           </Card>

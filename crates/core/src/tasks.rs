@@ -241,7 +241,7 @@ impl Report {
                 r.protected_note()
             ),
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
-            Report::Evict(r) => format!("{cancelled}淘汰了 {} 份过期的缓存副本", r.evicted),
+            Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
                 "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
                 r.checked,
@@ -523,7 +523,7 @@ pub fn execute(
     let report = match kind {
         Kind::Reconcile => Report::Reconcile(layer.reconcile_with(&mut track)?),
         Kind::Reclaim => Report::Reclaim(layer.reclaim_with(&mut track)?),
-        Kind::Evict => Report::Evict(layer.evict_expired_with(&mut track)?),
+        Kind::Evict => Report::Evict(layer.evict_with(&mut track)?),
         Kind::Check => Report::Check(layer.check_with(&mut track)?),
         Kind::Recheck => Report::Recheck(layer.recheck_suspects_with(&mut track)?),
         Kind::ResumeRepair => {

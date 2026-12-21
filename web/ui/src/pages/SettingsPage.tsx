@@ -1,12 +1,15 @@
 import { useState } from 'react'
 import { errorText } from '../api'
+import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
 import { backupMetadata, setFsName, stopDaemon, verifyMetadata } from '../api/settings'
 import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { size } from '../format'
-import type { SettingsData } from '../model/settings'
+import { useLoad } from '../hooks'
+import type { SettingsData, SettingsDefaults } from '../model/settings'
+import { reserveText } from '../model/units'
 import { BackupDialog, FsNameDialog, SettingsView, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
 
 /** 路径所在的目录（带结尾的分隔符）和文件名；Windows 的反斜杠也认。 */
@@ -52,7 +55,27 @@ export function SettingsPage() {
       .finally(() => setBusy(false))
   }
 
-  // 全局默认、多机访问的节点后端都还没有，不给，视图标“未实现”。
+  // 文件系统级设置里只有保留空间接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
+  const fsReserve = useLoad(getFsReserve, [])
+  const saved: SettingsDefaults | undefined = fsReserve.data && { reserve: fsReserve.data.setting && toReserve(fsReserve.data.setting) }
+  // 正在改的文件系统级设置；没改过时跟着保存着的值。
+  const [editing, setEditing] = useState<SettingsDefaults>()
+  const defaults = editing ?? saved
+  const saveDefaults = () => {
+    if (busy || !defaults) return
+    setBusy(true)
+    const r = defaults.reserve
+    setFsReserve(r)
+      .then(
+        () => {
+          notify('ok', r == null ? '文件系统级的保留空间改回内置默认。' : `文件系统级的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
+          void fsReserve.reload().then(() => setEditing(undefined))
+          reload()
+        },
+        (e: unknown) => notify('bad', `保存文件系统级设置没有成功：${errorText(e)}`),
+      )
+      .finally(() => setBusy(false))
+  }
   const data: SettingsData = {
     fs: {
       name: s.name,
@@ -69,6 +92,9 @@ export function SettingsPage() {
       backup: s.backup,
     },
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
+    defaults: saved,
+    defaultsError: fsReserve.error,
+    builtinReserve: fsReserve.data && toReserve(fsReserve.data.builtin),
   }
 
   // 先填的备份路径：上次备份所在的目录；没有备份过就先填元数据库旁边，并提醒换到别的盘。
@@ -103,8 +129,9 @@ export function SettingsPage() {
         onSetAuth={() => notImplemented(s.auth ? '在网页上修改登录' : '在网页上设置登录', { reason: '登录由启动服务时的环境变量决定，不保存在元数据库里。', alternative: '设置环境变量 FILESTORE_AUTH=用户名:密码 后重新启动服务。' })}
         onStop={() => (s.canStop ? show('stop') : notImplemented('在网页上停止这个进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' }))}
         onWebdavHelp={() => show('webdav')}
-        onDefaults={() => {}}
-        onSave={() => notImplemented('保存全局默认')}
+        defaults={defaults}
+        onDefaults={setEditing}
+        onSave={saveDefaults}
       />
       {open && (
         <Overlay onClose={() => show(undefined)}>

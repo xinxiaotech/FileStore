@@ -33,6 +33,14 @@ fn ok(db: &Path, args: &[&str], stdin: Option<&[u8]>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
+fn create_fs(db: &Path, args: &[&str]) -> String {
+    let out = ok(db, &[&["fs", "create"], args].concat(), None);
+    ok(db, &["fs", "reserve", "0"], None);
+    out
+}
+
 #[test]
 fn create_add_location_write_read_across_processes() {
     let dir = tempfile::tempdir().unwrap();
@@ -40,7 +48,7 @@ fn create_add_location_write_read_across_processes() {
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
 
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     ok(
         &db,
         &[
@@ -93,7 +101,7 @@ fn clear_errors_for_common_mistakes() {
     let out = run(&db, &["blob", "create"], None);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("fs create"));
-    ok(&db, &["fs", "create"], None);
+    create_fs(&db, &[]);
     // 重复创建。
     assert!(!run(&db, &["fs", "create"], None).status.success());
     // 没起名字的可以之后再起、再改，首尾的空白不算。
@@ -101,7 +109,7 @@ fn clear_errors_for_common_mistakes() {
     assert_eq!(ok(&db, &["fs", "name", " 家庭库 "], None).trim(), "家庭库");
     assert!(ok(&db, &["fs", "info"], None).contains("名称：家庭库"));
     let named = dir.path().join("named.db");
-    ok(&named, &["fs", "create", "--name", "备份库"], None);
+    create_fs(&named, &["--name", "备份库"]);
     assert_eq!(ok(&named, &["fs", "name"], None).trim(), "备份库");
     // 目录已有身份标记时拒绝添加。
     let disk = dir.path().join("disk");
@@ -113,7 +121,7 @@ fn clear_errors_for_common_mistakes() {
         None,
     );
     let other = dir.path().join("other.db");
-    ok(&other, &["fs", "create"], None);
+    create_fs(&other, &[]);
     let out = run(
         &other,
         &["location", "add", "b", "--driver", "local-dir", "-c", &cfg],
@@ -150,7 +158,7 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
     let disks: Vec<_> = (0..2)
         .map(|i| dir.path().join(format!("disk{i}")))
         .collect();
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     for (i, d) in disks.iter().enumerate() {
         std::fs::create_dir(d).unwrap();
         let name = format!("d{i}");
@@ -220,7 +228,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let disks: Vec<_> = (0..2)
         .map(|i| dir.path().join(format!("disk{i}")))
         .collect();
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     for (i, d) in disks.iter().enumerate() {
         std::fs::create_dir(d).unwrap();
         ok(
@@ -383,7 +391,7 @@ fn files_and_directories_by_path() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     ok(
         &db,
         &[
@@ -475,7 +483,7 @@ fn backup_and_restore_round_trip() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     ok(
         &db,
         &[
@@ -552,7 +560,7 @@ fn backup_and_restore_round_trip() {
 fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     for n in ["d1", "d2"] {
         std::fs::create_dir(dir.path().join(n)).unwrap();
         let p = format!("path={}", dir.path().join(n).display());
@@ -654,7 +662,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
             None,
         );
     };
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     add("d1");
     ok(&db, &["file", "put", "/a.txt"], Some(b"drain me"));
     add("d2");
@@ -711,7 +719,7 @@ fn policy_is_shown_and_locations_can_be_renamed() {
         std::fs::create_dir(dir.path().join(d)).unwrap();
         let p = format!("path={}", dir.path().join(d).display());
         if d == "d1" {
-            ok(&db, &["fs", "create"], None);
+            create_fs(&db, &[]);
         }
         ok(
             &db,
@@ -746,7 +754,7 @@ fn maintain_status_points_at_what_needs_doing() {
     for d in ["d1", "d2"] {
         std::fs::create_dir(dir.path().join(d)).unwrap();
     }
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     let add = |n: &str| {
         let p = format!("path={}", dir.path().join(n).display());
         ok(
@@ -776,7 +784,7 @@ fn maintain_status_points_at_what_needs_doing() {
 /// 两个存储位置、要两份的文件系统，里面有一个文件。
 fn two_copies(dir: &Path) -> std::path::PathBuf {
     let db = dir.join("fs.db");
-    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    create_fs(&db, &["--tile-size", "1024"]);
     for n in ["d1", "d2"] {
         std::fs::create_dir(dir.join(n)).unwrap();
         let p = format!("path={}", dir.join(n).display());
@@ -937,7 +945,7 @@ fn default_database_location_is_used_without_db() {
 fn new_entries_belong_to_the_file_system_owner() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    let created = ok(&db, &["fs", "create", "--owner", "1234:5678"], None);
+    let created = create_fs(&db, &["--owner", "1234:5678"]);
     assert!(created.contains("已创建"), "{created}");
     assert!(ok(&db, &["fs", "info"], None).contains("所有者：1234:5678"));
     let disk = dir.path().join("disk");
@@ -960,7 +968,7 @@ fn new_entries_belong_to_the_file_system_owner() {
 fn an_owner_given_as_only_a_uid_uses_it_for_the_group_too() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    ok(&db, &["fs", "create", "--owner", "42"], None);
+    create_fs(&db, &["--owner", "42"]);
     assert!(ok(&db, &["fs", "info"], None).contains("所有者：42:42"));
     let bad = run(
         &dir.path().join("other.db"),
@@ -1020,4 +1028,76 @@ fn a_paused_location_is_shown_and_resumed_from_the_cli() {
     assert!(!ok(&db, &["maintain", "status"], None).contains("暂停了自动修复"));
     let s = ok(&db, &["maintain", "quarantine", "list"], None);
     assert!(s.contains("被隔离的副本 12 份"), "{s}");
+}
+
+#[test]
+fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    // 不用 create_fs：这里要看到没有设置时的内置默认。之后不在内置默认下写入，
+    // 测试不取决于机器上还剩多少空间。
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+        None,
+    );
+    // 都没设置：内置默认。
+    assert!(ok(&db, &["fs", "reserve"], None).contains("没有设置，用内置默认（1 GiB）"));
+    assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
+
+    // 文件系统级的设置：整个盘都保留，写不进去，错误说明是触到了保留空间。
+    assert!(ok(&db, &["fs", "reserve", "100%"], None).contains("总空间的 100%"));
+    let status = ok(&db, &["location", "status"], None);
+    assert!(
+        status.contains("文件系统级的设置：总空间的 100%"),
+        "{status}"
+    );
+    assert!(status.contains("触到保留空间"), "{status}");
+    assert!(status.contains("--reserve 调低保留空间"), "{status}");
+    let out = run(&db, &["file", "put", "/a.txt"], Some(b"hello"));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("存储位置 d1 触到保留空间"), "{err}");
+
+    // 存储位置自己写 0：不保留，整体替换文件系统级的设置。
+    ok(&db, &["location", "set", "d1", "--reserve", "0"], None);
+    assert!(
+        ok(&db, &["location", "status"], None).contains("保留 不保留（这个存储位置自己的设置）")
+    );
+    ok(&db, &["file", "put", "/a.txt"], Some(b"hello"));
+    assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "hello");
+
+    // 去掉自己的设置：又沿用文件系统级的。
+    ok(&db, &["location", "set", "d1", "--inherit-reserve"], None);
+    assert!(
+        !run(&db, &["file", "put", "/b.txt"], Some(b"x"))
+            .status
+            .success()
+    );
+    // 文件系统级写 0：不保留，写得进去。
+    ok(&db, &["fs", "reserve", "0"], None);
+    ok(&db, &["file", "put", "/b.txt"], Some(b"x"));
+    // 去掉文件系统级的设置：用内置默认。
+    assert!(ok(&db, &["fs", "reserve", "--builtin"], None).contains("没有设置，用内置默认"));
+
+    // 写错了的不改任何东西。
+    for bad in [
+        &["fs", "reserve", "5 parsecs"][..],
+        &["location", "set", "d1", "--reserve", "101%"],
+    ] {
+        let out = run(&db, bad, None);
+        assert!(!out.status.success(), "{bad:?}");
+    }
+    assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
 }

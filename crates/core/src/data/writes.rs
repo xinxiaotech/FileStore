@@ -240,8 +240,10 @@ fn record_late_write(
                 )
                 .optional()?;
             if is_replica.is_none() {
+                // 写已经结束，登记不再是进行中的写入：成了要删的文件。
                 tx.execute(
-                    "INSERT OR IGNORE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 0)",
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 0)
+                     ON CONFLICT(object_id, location_id) DO UPDATE SET lease=0",
                     key,
                 )?;
             }

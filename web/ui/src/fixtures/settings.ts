@@ -6,6 +6,7 @@ export const settingsData: SettingsData = {
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, integrity: '通过', backup: { last: NOW - 6 * 24 * 3600_000, target: '/mnt/backup/fs.db.bak' } },
   access: { listen: '127.0.0.1:8080', auth: false, webdav: 'http://127.0.0.1:8080/dav/' },
   defaults: { reserve: { size: { value: 20, unit: 'GiB' }, percent: null }, offlineThreshold: { failures: 5, seconds: 30 }, notifyOffline: true },
+  builtinReserve: { size: { value: 1, unit: 'GiB' }, percent: null },
   nodes: [
     { name: 'nas-home（本机）', role: '常驻进程', subtree: '全部', status: '在线' },
     { name: 'node-2', role: '薄客户端', subtree: '/卷/ci', status: '—' },

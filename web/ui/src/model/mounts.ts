@@ -11,8 +11,6 @@ export interface MountRow {
   autoMount: boolean
   /** 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能勾选自动挂载。 */
   thisRunOnly: boolean
-  /** 报告剩余空间（df）时扣掉保留空间。界面上只在不扣时标出来。后端还没有时不给。 */
-  dfMinusReserve?: boolean
   /** 已挂载；被外部卸载；没有挂上（常驻进程启动时自动挂载失败，原因在 error）。 */
   status: 'mounted' | 'unmounted-externally' | 'not-mounted'
   /** 没有挂上的原因。 */
@@ -26,8 +24,6 @@ export interface MountForm {
   allowOther: boolean
   /** 自动挂载：记进本机配置，常驻进程启动时挂上。 */
   autoMount: boolean
-  /** 报告剩余空间时扣掉保留空间；后端还没有时不给，这一项不能选。 */
-  dfMinusReserve?: boolean
 }
 
 export interface DirEntry {

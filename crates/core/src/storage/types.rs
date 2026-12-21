@@ -59,6 +59,9 @@ impl fmt::Debug for LocationId {
 pub struct Stat {
     pub total: Option<u64>,
     pub free: Option<u64>,
+    /// 所在的底层文件系统的标识：同一个文件系统（分区）上的几个存储位置相同，它们共享空间。
+    /// 报告剩余空间时这样的几个只算一次。给不出时 `None`，各算各的。
+    pub filesystem: Option<u64>,
 }
 
 /// object 大小的限制，单位字节。

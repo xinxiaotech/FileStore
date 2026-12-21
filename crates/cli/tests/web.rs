@@ -15,6 +15,13 @@ fn cli(db: &Path, args: &[&str]) {
     assert!(st.success(), "{args:?}");
 }
 
+/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
+fn create_fs(db: &Path, args: &[&str]) {
+    cli(db, &[&["fs", "create"], args].concat());
+    cli(db, &["fs", "reserve", "0"]);
+}
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -62,7 +69,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     cli(
         &db,
         &[
@@ -677,7 +684,7 @@ fn browse_upload_download_delete_and_guard_rails() {
 fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     for (name, tier) in [("d1", "hdd"), ("d2", "ssd")] {
         let disk = dir.path().join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -790,7 +797,7 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
 fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     for name in ["d1", "d2"] {
         let disk = dir.path().join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -1055,7 +1062,7 @@ fn commands_coexist_with_a_running_serve() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     cli(
         &db,
         &[
@@ -1276,7 +1283,7 @@ fn commands_coexist_with_a_running_serve() {
 fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
@@ -1460,7 +1467,7 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
 /// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。
 fn serve_two_copies(dir: &Path) -> (Server, String) {
     let db = dir.join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     for name in ["d1", "d2"] {
         let disk = dir.join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -1728,4 +1735,157 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
             vec![i as u8; 500]
         );
     }
+}
+
+#[test]
+fn reserved_space_is_set_and_reported_through_the_web_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("d1");
+    std::fs::create_dir(&disk).unwrap();
+    // 不用 create_fs：这里要看到没有设置时的内置默认，之后不在内置默认下写入。
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    // d2 接入不了（目录没了）：总空间不知道。
+    let gone = dir.path().join("d2");
+    std::fs::create_dir(&gone).unwrap();
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d2",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", gone.display()),
+        ],
+    );
+    std::fs::remove_dir_all(&gone).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let _server = Server(child);
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+
+    // 都没设置：内置默认 1 GiB。
+    assert_eq!(
+        get("/api/fs/reserve"),
+        "{\"setting\":null,\"builtin\":{\"bytes\":1073741824,\"percent\":null}}"
+    );
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains(
+            "\"reserve\":1073741824,\"reserve_from\":\"builtin\",\"reserve_setting\":null"
+        ),
+        "{locs}"
+    );
+    // 写操作要带请求头、用 POST。
+    assert_eq!(
+        http(&addr, "POST", "/api/fs/reserve?percent=100", &[], b"").0,
+        403
+    );
+    // 文件系统级：整个盘都保留，触到了，写入失败并说明原因。
+    let (c, body) = post("/api/fs/reserve?percent=100");
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains("\"setting\":{\"bytes\":null,\"percent\":100}"),
+        "{body}"
+    );
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains("\"reserve_from\":\"global\"") && locs.contains("\"reserve_hit\":true"),
+        "{locs}"
+    );
+    // 按比例保留：d1 知道总空间，d2 不知道，比例暂按 0 算并说明。
+    let (d1, d2) = locs.split_at(locs.find("\"name\":\"d2\"").unwrap());
+    assert!(d1.contains("\"reserve_share_unknown\":false"), "{d1}");
+    assert!(
+        d2.contains("\"reserve\":0,") && d2.contains("\"reserve_share_unknown\":true"),
+        "{d2}"
+    );
+    let (c, body) = http(&addr, "POST", "/api/upload?path=/a.bin", &[X], b"hello");
+    let body = String::from_utf8(body).unwrap();
+    assert_ne!(c, 200);
+    assert!(body.contains("存储位置 d1 触到保留空间"), "{body}");
+    let status = get("/api/status");
+    assert!(status.contains("\"capacity_free\":0"), "{status}");
+    // 两个都不给不算“不保留”：拒绝，免得漏了参数的请求把保留空间去掉。
+    for target in [
+        "/api/location/reserve?name=d1",
+        "/api/location/reserve?name=d1&bytes=&percent=",
+        "/api/fs/reserve",
+    ] {
+        let (c, body) = post(target);
+        assert_eq!(c, 400, "{target}: {body}");
+    }
+    assert!(get("/api/locations").contains("\"reserve_from\":\"global\""));
+    // 存储位置自己的设置：不保留（明说 bytes=0），整体替换文件系统级的。
+    assert_eq!(post("/api/location/reserve?name=d1&bytes=0").0, 200);
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains("\"reserve\":0,\"reserve_from\":\"location\",\"reserve_setting\":{\"bytes\":0,\"percent\":null},\"reserve_hit\":false"),
+        "{locs}"
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], b"hello").0,
+        200
+    );
+    // 两种都写。
+    assert_eq!(
+        post("/api/location/reserve?name=d1&bytes=1048576&percent=2.5").0,
+        200
+    );
+    assert!(
+        get("/api/locations").contains("\"reserve_setting\":{\"bytes\":1048576,\"percent\":2.5}")
+    );
+    // 写错了：拒绝，不改。
+    for bad in [
+        "/api/location/reserve?name=d1&percent=101",
+        "/api/location/reserve?name=d1&bytes=-1",
+        "/api/location/reserve?name=d1&inherit=yes",
+        "/api/location/reserve?name=nope&bytes=1",
+        "/api/fs/reserve?percent=abc",
+    ] {
+        assert!(post(bad).0 >= 400, "{bad}");
+    }
+    assert!(
+        get("/api/locations").contains("\"reserve_setting\":{\"bytes\":1048576,\"percent\":2.5}")
+    );
+    // 沿用文件系统级的；文件系统级改回内置默认。
+    assert_eq!(post("/api/location/reserve?name=d1&inherit=1").0, 200);
+    let (c, body) = post("/api/fs/reserve?builtin=1");
+    assert_eq!(c, 200, "{body}");
+    assert!(body.starts_with("{\"setting\":null"), "{body}");
+    assert!(
+        get("/api/locations").contains("\"reserve_from\":\"builtin\",\"reserve_setting\":null")
+    );
 }

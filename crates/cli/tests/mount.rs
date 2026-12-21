@@ -29,6 +29,13 @@ fn cli(db: &Path, args: &[&str]) {
     );
 }
 
+/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
+fn create_fs(db: &Path, args: &[&str]) {
+    cli(db, &[&["fs", "create"], args].concat());
+    cli(db, &["fs", "reserve", "0"]);
+}
+
 /// 前台运行一个 mount，等它挂上。
 fn mount(db: &Path, mnt: &Path) -> Stop {
     let child = Stop(
@@ -120,7 +127,7 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     for d in ["d1", "d2"] {
         std::fs::create_dir(dir.path().join(d)).unwrap();
     }
-    cli(&db, &["fs", "create", "--tile-size", "1048576"]);
+    create_fs(&db, &["--tile-size", "1048576"]);
     for d in ["d1", "d2"] {
         let path = format!("path={}", dir.path().join(d).display());
         cli(
@@ -187,6 +194,60 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     assert!(count("d1") >= 1);
 }
 
+/// `stat -f`：（块大小，总块数，普通用户可用的块数）。
+fn statfs(path: &Path) -> (u64, u64, u64) {
+    let out = Command::new("stat")
+        .args(["-f", "-c", "%S %b %a"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let v: Vec<u64> = text
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
+    (v[0], v[1], v[2])
+}
+
+#[test]
+fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    create_fs(&db, &[]);
+    // 两个存储位置在同一个文件系统上。
+    for d in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(d)).unwrap();
+        let path = format!("path={}", dir.path().join(d).display());
+        cli(
+            &db,
+            &["location", "add", d, "--driver", "local-dir", "-c", &path],
+        );
+    }
+    let child = mount(&db, &mnt);
+    let bytes = |(bs, blocks, avail): (u64, u64, u64)| (bs * blocks, bs * avail);
+    let (host_total, host_free) = bytes(statfs(dir.path()));
+    let (total, free) = bytes(statfs(&mnt));
+    // 只算一次，不是两倍；块大小取整的误差之内。别的程序同时在写，可用空间留些余地。
+    assert!(host_total.abs_diff(total) < 1 << 20, "{host_total} {total}");
+    assert!(host_free.abs_diff(free) < 256 << 20, "{host_free} {free}");
+    // 整个盘都保留：可用空间是 0，总空间照算。保留空间的设置一秒之内生效。
+    cli(&db, &["fs", "reserve", "100%"]);
+    wait_until("可用空间变成 0", || bytes(statfs(&mnt)).1 == 0);
+    assert!(host_total.abs_diff(bytes(statfs(&mnt)).0) < 1 << 20);
+    // 只读、排空的不算。
+    cli(&db, &["fs", "reserve", "0"]);
+    cli(&db, &["location", "set", "d1", "--desired", "read-only"]);
+    cli(&db, &["location", "set", "d2", "--desired", "drained"]);
+    wait_until("总空间变成 0", || bytes(statfs(&mnt)) == (0, 0));
+    unmount(&mnt, child);
+}
+
 /// 一个运行中的 serve 同时挂载多个目录：整个文件系统、两个不同的子目录（其中一个只读），
 /// 和网页并存；命令行向它发出挂载、卸载和列表请求。被外部卸载的挂载留在列表里，
 /// 可以按原来的选项重新挂载，或清除记录。
@@ -201,7 +262,7 @@ fn one_running_service_hosts_several_mounts_at_once() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -472,7 +533,7 @@ fn a_foreground_mount_exits_once_nothing_is_mounted_any_more() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -573,7 +634,7 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -790,7 +851,7 @@ fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now(
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -886,7 +947,7 @@ fn unmounting_a_mount_that_was_just_unmounted_from_outside_succeeds() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -954,7 +1015,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
     let disk = dir.path().join("disk");
     let conf = dir.path().join("conf");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -1270,7 +1331,7 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
     let disk = dir.path().join("disk");
     let conf = dir.path().join("conf");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -1451,7 +1512,7 @@ fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
     let disk = dir.path().join("disk");
     let conf = dir.path().join("conf");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[

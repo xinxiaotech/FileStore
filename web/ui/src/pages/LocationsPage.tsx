@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { errorText } from '../api'
-import { drainLocation, getApiLocations, getUsage, removeLocation, renameLocation, setDesired, setLocationTags, tagsProblem, type ApiLocation } from '../api/locations'
+import { drainLocation, getApiLocations, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationReserve, setLocationTags, tagsProblem, toReserve, type ApiLocation } from '../api/locations'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
@@ -9,14 +9,15 @@ import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
 import type { LocationAction, LocationInfo } from '../model/location'
 import type { Tag } from '../model/tag'
+import { reserveText, type Reserve } from '../model/units'
 import { navigate } from '../route'
-import { DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { LocationsView } from '../views/LocationsView'
 
 /** 要先确认的操作：对话框开着的时候每隔两秒重读这个存储位置上还有多少东西。 */
 type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
-type EditKind = 'rename' | 'edit-tags'
+type EditKind = 'rename' | 'edit-tags' | 'set-reserve'
 
 type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
 
@@ -26,6 +27,14 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
   // 读不到放置策略时照样问，对话框里说明读不到。
   if (policy.data == null && policy.error == null) return null
   return <DrainDialog l={l} problem={null} fallback={policy.data?.fallback ?? null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onCancel={onCancel} onConfirm={onConfirm} />
+}
+
+/** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
+function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
+  const fs = useLoad(getFsReserve, [])
+  if (fs.data == null && fs.error == null) return null
+  const global = fs.data?.setting ? toReserve(fs.data.setting) : null
+  return <ReserveDialog l={l} global={global} globalError={fs.error} builtin={fs.data && toReserve(fs.data.builtin)} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
 /**
@@ -140,13 +149,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'force-remove':
       case 'rename':
       case 'edit-tags':
+      case 'set-reserve':
         return show({ kind: a, id: l.id })
       case 'enable':
         return notImplemented(`启用“${l.name}”`, { reason: '后端还没有“待启用”这个期望状态和启用前的预览；存储位置添加后就是启用的。' })
       case 'resolve':
         return notImplemented(`处理“${l.name}”`, { reason: '驱动还不能声明自己的处理办法（例如网盘重新登录），后端也还不会报告“需要处理”这个观察状态。' })
-      case 'set-reserve':
-        return notImplemented('设置保留空间', { reason: '保留空间还没有实现：现在只有可用空间为 0 时才不往一个存储位置放新数据。' })
     }
   }
 
@@ -177,6 +185,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     void save(() => setLocationTags(l.name, tags), `“${l.name}”的标签已更新。`)
   }
 
+  const saveReserve = (l: LocationInfo, setting: Reserve | null) =>
+    void save(
+      () => setLocationReserve(l.name, setting),
+      setting == null ? `“${l.name}”的保留空间改为沿用文件系统级设置。` : reserveText(setting) === '不保留' ? `“${l.name}”不再保留空间。` : `“${l.name}”的保留空间设为 ${reserveText(setting)}。`,
+    )
+
   const close = () => show(null)
   // 对话框开着的时候，它说的那个存储位置被移除了（例如在别的窗口里）：对话框跟着消失。
   const target = open && open.kind !== 'add' ? locations.find((l) => l.id === open.id) : undefined
@@ -184,6 +198,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const dialogFor = (kind: ConfirmKind | EditKind, l: LocationInfo) => {
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
     if (kind === 'edit-tags') return <EditLocationTagsDialog l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
+    if (kind === 'set-reserve') return <ReserveEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveReserve(l, setting)} />
     return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={(allowFallback) => confirmed(kind, l, allowFallback)} />
   }
 

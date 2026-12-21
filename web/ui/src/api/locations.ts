@@ -1,6 +1,7 @@
 import { get, post } from '../api'
-import type { DesiredState, LocationInfo } from '../model/location'
+import type { DesiredState, LocationInfo, ReserveLayer } from '../model/location'
 import type { Tag } from '../model/tag'
+import type { Reserve, SizeUnit } from '../model/units'
 
 /** `/api/locations` 的一项。 */
 export interface ApiLocation {
@@ -32,6 +33,16 @@ export interface ApiLocation {
   fallbackReplicaBytes: number
   total: number | null
   free: number | null
+  /** 生效的保留空间（字节），0 是不保留。 */
+  reserve: number
+  /** 生效值来自哪一层。 */
+  reserveFrom: ReserveLayer
+  /** 这个存储位置自己的设置；沿用文件系统级的设置时为 null。 */
+  reserveSetting: ApiReserve | null
+  /** 可用空间已经不高于保留空间，不接收新数据。 */
+  reserveHit: boolean
+  /** 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。 */
+  reserveShareUnknown: boolean
   error: string | null
   /** 这个错误发生的时间（毫秒）；启动时没接入的原因没有时间，为 null。 */
   errorAt: number | null
@@ -39,8 +50,34 @@ export interface ApiLocation {
   errorResolved: boolean
 }
 
+/** 接口里的一层保留空间：字节数和占总空间的百分比，都可以没有；都没有或都是 0 是不保留。 */
+export interface ApiReserve {
+  bytes: number | null
+  percent: number | null
+}
+
+const UNIT_BYTES: Record<SizeUnit, number> = { MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4 }
+
+/** 接口的字节数 → 表单里的“数 + 单位”：取能整除的最大单位，都不能整除时用 MiB 写成小数。 */
+export function toReserve(r: ApiReserve): Reserve {
+  const b = r.bytes
+  if (b == null) return { size: { value: null, unit: 'GiB' }, percent: r.percent }
+  const unit = (['TiB', 'GiB', 'MiB'] as SizeUnit[]).find((u) => b > 0 && b % UNIT_BYTES[u] === 0)
+  return {
+    size: unit ? { value: b / UNIT_BYTES[unit], unit } : { value: b === 0 ? 0 : Math.round((b / UNIT_BYTES.MiB) * 1000) / 1000, unit: b === 0 ? 'GiB' : 'MiB' },
+    percent: r.percent,
+  }
+}
+
+/** 表单里的保留空间 → 接口的参数（没填的不带；两个都没填是不保留，明说 bytes=0，接口不收两个都不带的）。 */
+export function reserveQuery(r: Reserve): { bytes?: number; percent?: number } {
+  const bytes = r.size.value == null ? undefined : Math.round(r.size.value * UNIT_BYTES[r.size.unit])
+  const percent = r.percent ?? undefined
+  return bytes == null && percent == null ? { bytes: 0 } : { bytes, percent }
+}
+
 /**
- * 接口的存储位置 → 界面的数据形状。后端还没有的（保留空间、匹配的副本要求、状态历史、任务、唯一副本涉及的文件数）不给，
+ * 接口的存储位置 → 界面的数据形状。后端还没有的（匹配的副本要求、状态历史、任务、唯一副本涉及的文件数）不给，
  * 视图在那里标“未实现”；观察状态现在只分得出在线和离线。
  */
 export function toLocationInfo(l: ApiLocation): LocationInfo {
@@ -64,8 +101,10 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0 },
     total: l.total,
     free: l.free,
-    reserve: null,
-    reserveSetting: null,
+    reserve: l.reserve > 0 ? l.reserve : null,
+    reserveFrom: l.reserveFrom,
+    reserveSetting: l.reserveSetting && toReserve(l.reserveSetting),
+    reserveShareUnknown: l.reserveShareUnknown,
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
@@ -159,3 +198,18 @@ export const getUsage = (name: string) => get<LocationUsage>('/api/location/usag
  * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数。
  */
 export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number }>('/api/location/remove', { name, force })
+
+/** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
+export const setLocationReserve = (name: string, setting: Reserve | null) =>
+  post('/api/location/reserve', setting == null ? { name, inherit: true } : { name, ...reserveQuery(setting) })
+
+/** 文件系统级的保留空间（null 是没有设置）和内置默认值。 */
+export interface FsReserve {
+  setting: ApiReserve | null
+  builtin: ApiReserve
+}
+
+export const getFsReserve = () => get<FsReserve>('/api/fs/reserve')
+
+/** 设置文件系统级的保留空间；null 是去掉设置，用内置默认。 */
+export const setFsReserve = (setting: Reserve | null) => post<FsReserve>('/api/fs/reserve', setting == null ? { builtin: true } : reserveQuery(setting))

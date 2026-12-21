@@ -40,10 +40,33 @@ pub(crate) struct ObjectInfo {
 /// 一次淘汰的统计。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EvictReport {
-    /// 淘汰了的缓存副本数。
+    /// 淘汰了的缓存副本数（含为腾出空间淘汰的）。
     pub evicted: usize,
+    /// 其中为触到保留空间的存储位置腾出空间而淘汰的（没到期也淘汰）。
+    pub for_space: usize,
     /// 中途被取消：没处理的过期缓存副本留给下一次。
     pub cancelled: bool,
+}
+
+impl EvictReport {
+    /// 给人看的一句话（不含“已取消”）。
+    pub fn message(&self) -> String {
+        let expired = self.evicted - self.for_space;
+        if self.for_space == 0 {
+            format!("淘汰了 {expired} 份过期的缓存副本")
+        } else {
+            format!(
+                "淘汰了 {expired} 份过期的缓存副本，另为触到保留空间的存储位置腾出空间淘汰了 {} 份",
+                self.for_space
+            )
+        }
+    }
+}
+
+/// 为触到保留空间的存储位置腾空间时，淘汰到预计的可用空间比保留空间多出这么多：保留值的
+/// 四分之一。免得刚回到保留值之上又触到。
+pub fn eviction_margin(reserve: u64) -> u64 {
+    reserve / 4
 }
 
 impl DataLayer {
@@ -130,7 +153,8 @@ impl DataLayer {
             quarantined,
         } = self.meta.with(|c| replicas_of(c, object))?;
         let existing: Vec<LocationId> = replicas.iter().map(|r| r.loc).collect();
-        let p = plan_avoiding(&only, &self.view(), &existing, &quarantined);
+        let view = self.room_for(&self.view(), info.stored_size, super::Purpose::Write);
+        let p = plan_avoiding(&only, &view, &existing, &quarantined);
         let expire = Some(ts(self.clock.now().plus(ttl)));
         let mut made = 0;
         for loc in p.add {
@@ -296,6 +320,129 @@ impl DataLayer {
                 Ok(n)
             })?;
             report.evicted += n;
+        }
+        Ok(report)
+    }
+
+    /// 淘汰缓存副本：先淘汰过期的（见 [`DataLayer::evict_expired_with`]），再为触到保留空间的
+    /// 存储位置腾空间（见 [`DataLayer::evict_for_space_with`]）。后台的淘汰任务做的就是它。
+    pub fn evict_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<EvictReport, DataError> {
+        let mut report = self.evict_expired_with(progress)?;
+        if report.cancelled {
+            return Ok(report);
+        }
+        let more = self.evict_for_space_with(progress)?;
+        report.evicted += more.evicted;
+        report.for_space += more.for_space;
+        report.cancelled = more.cancelled;
+        Ok(report)
+    }
+
+    /// 为触到保留空间的存储位置腾空间：淘汰那里的缓存副本，没到期的也淘汰，直到预计的可用空间
+    /// （现在的可用空间，加上那里已经等着回收的文件，加上这次淘汰的）比保留空间多出一段余量
+    /// （[`eviction_margin`]）。先淘汰到期早的。受保底份数保护的不淘汰，规则和过期淘汰一样
+    /// （排空不用备用存储位置时，备用副本不算进剩下的；暂缓修复的副本不算）。被隔离的副本
+    /// 不淘汰。
+    ///
+    /// 淘汰只是去掉记录，文件经宽限期才由回收删掉，这段时间可用空间不会回升，这个存储位置
+    /// 照样不接收新数据。可用空间不知道的存储位置不处理。每处理一份之前调用 `progress`，
+    /// 它返回假就取消。
+    pub fn evict_for_space_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<EvictReport, DataError> {
+        let mut report = EvictReport::default();
+        let locations = self.view.locations();
+        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        // (存储位置, 还要腾出的字节数, 那里的缓存副本：object、大小)
+        type Work = (LocationId, u64, Vec<(ObjectId, u64)>);
+        let mut work: Vec<Work> = Vec::new();
+        for l in &locations {
+            let Some(free) = l.free else { continue };
+            if !l.reserve_hit() || self.store(l.id).is_none() {
+                continue;
+            }
+            let (pending, candidates) = self.meta.with(|c| {
+                // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。进行中的写入和
+                // 复制的登记不算：写成之后是副本，不会腾出空间。
+                let pending: i64 = c.query_row(
+                    "SELECT COALESCE(SUM(o.stored_size), 0) FROM gc_queue g
+                     JOIN object o ON o.object_id = g.object_id
+                     WHERE g.location_id=?1 AND g.lease=0
+                       AND NOT EXISTS (SELECT 1 FROM replica r
+                                       WHERE r.object_id = g.object_id
+                                         AND r.location_id = g.location_id)",
+                    params![l.id.0.as_slice()],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = c.prepare(
+                    "SELECT r.object_id, o.stored_size FROM replica r
+                     JOIN object o ON o.object_id = r.object_id
+                     WHERE r.location_id=?1 AND r.expire_at IS NOT NULL
+                       AND r.quarantined_at IS NULL
+                     ORDER BY r.expire_at, r.object_id",
+                )?;
+                let rows = stmt.query_map(params![l.id.0.as_slice()], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                let mut v = Vec::new();
+                for row in rows {
+                    let (o, size) = row?;
+                    v.push((ObjectId(to16(o)?), size as u64));
+                }
+                Ok((pending as u64, v))
+            })?;
+            let target = l.reserve.saturating_add(eviction_margin(l.reserve));
+            let expected = free.saturating_add(pending);
+            if expected < target && !candidates.is_empty() {
+                work.push((l.id, target - expected, candidates));
+            }
+        }
+        let total: usize = work.iter().map(|(_, _, v)| v.len()).sum();
+        let mut done = 0;
+        for (loc, mut short, candidates) in work {
+            for (object, size) in candidates {
+                if short == 0 {
+                    break;
+                }
+                if !progress(done, total) {
+                    report.cancelled = true;
+                    return Ok(report);
+                }
+                done += 1;
+                // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
+                let min = self
+                    .object_info(object)?
+                    .map(|info| self.policy.policy_of(info.blob).min_copies)
+                    .unwrap_or_default();
+                let n = self.meta.with(|c| {
+                    let tx = c.transaction()?;
+                    if !min_copies_kept_without(&tx, &min, &locations, object, loc)? {
+                        return Ok(0);
+                    }
+                    let n = tx.execute(
+                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
+                           AND expire_at IS NOT NULL AND quarantined_at IS NULL",
+                        params![object.0.as_slice(), loc.0.as_slice()],
+                    )?;
+                    if n > 0 {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                            params![object.0.as_slice(), loc.0.as_slice(), due],
+                        )?;
+                    }
+                    tx.commit()?;
+                    Ok(n)
+                })?;
+                if n > 0 {
+                    report.evicted += n;
+                    report.for_space += n;
+                    short = short.saturating_sub(size);
+                }
+            }
         }
         Ok(report)
     }

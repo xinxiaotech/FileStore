@@ -134,6 +134,9 @@ pub(crate) fn start_daemon(
         "元数据库：{}（记录文件名、目录和文件在哪些存储位置，请定期备份：filestore metadata backup）",
         o.db_path.display()
     );
+    for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
+        eprintln!("注意：{w}");
+    }
     let fs = Arc::new(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
@@ -311,11 +314,9 @@ pub(crate) fn start_daemon(
                     r.removed,
                     cancelled(r.cancelled)
                 )),
-                Event::Evicted(r) if r.cancelled || r.evicted > 0 => Some(format!(
-                    "淘汰了 {} 份过期的缓存副本{}",
-                    r.evicted,
-                    cancelled(r.cancelled)
-                )),
+                Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
+                    Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
+                }
                 Event::Failed(m) => Some(format!("后台任务出错：{m}")),
                 _ => None,
             };

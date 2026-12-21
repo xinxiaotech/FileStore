@@ -121,6 +121,15 @@ pub enum FsCommand {
     Info,
     /// 查看或修改文件系统名称（不带名称时显示当前的；空串清除）
     Name { name: Option<String> },
+    /// 查看或设置文件系统级的保留空间：存储位置自己没有设置时用它（不带参数时显示当前的）。
+    /// 写成大小（50GiB）、占总空间的比例（5%），或两者用逗号连起来（取较大者）；0 表示不保留
+    Reserve {
+        #[arg(value_name = "大小或比例", conflicts_with = "builtin")]
+        value: Option<String>,
+        /// 去掉文件系统级的设置，用内置默认
+        #[arg(long)]
+        builtin: bool,
+    },
     /// 查看或设置放置策略（不带任何选项时显示当前策略）
     Policy {
         /// 预期位置：任意存储位置上存几份持久副本
@@ -199,7 +208,7 @@ pub enum LocationCommand {
     },
     /// 改名
     Rename { name: String, new_name: String },
-    /// 设置存储位置的标签（整体替换）或期望状态
+    /// 设置存储位置的标签（整体替换）、期望状态或保留空间
     Set {
         name: String,
         /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
@@ -214,6 +223,13 @@ pub enum LocationCommand {
         /// 副本留在这里，排空不会完成。不给时可以用；正在排空的再排空一次就改这一项
         #[arg(long, requires = "desired")]
         no_fallback: bool,
+        /// 这个存储位置自己的保留空间：可用空间不高于它时不再往这里放新数据。写成大小（50GiB、
+        /// 512MiB）、占总空间的比例（5%），或两者用逗号连起来（取较大者）；0 表示不保留
+        #[arg(long, value_name = "大小或比例", conflicts_with = "inherit_reserve")]
+        reserve: Option<String>,
+        /// 去掉这个存储位置自己的保留空间，沿用文件系统级的设置（没有时用内置默认）
+        #[arg(long)]
+        inherit_reserve: bool,
     },
 }
 

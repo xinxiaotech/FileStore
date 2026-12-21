@@ -49,7 +49,8 @@ export function OverviewPage() {
     locationsNote: status.locationCount === 0 ? '还没有' : offline ? `${offline} 离线` : '全部在线',
     freeBytes: status.capacityFree,
     totalBytes: status.capacityTotal,
-    freeMinusReserve: false,
+    // 后端报告的可用空间只算能接收新数据的存储位置，已经扣掉保留空间。
+    freeMinusReserve: true,
     cacheOnlyBytes: status.cacheOnlyBytes,
     attention,
     locations,

@@ -10,7 +10,7 @@ export interface MatchedRequirement {
 }
 
 export type ReserveLayer = 'location' | 'global' | 'builtin'
-export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用全局设置', builtin: '内置默认' }
+export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用文件系统级设置', builtin: '内置默认' }
 
 /**
  * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
@@ -37,18 +37,20 @@ export interface LocationInfo {
   drainFallback?: boolean
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
   drainProtected?: { count: number; bytes: number }
-  /** 排空中：预期位置放不下（符合条件的存储位置不够、离线或放满）而留在这里的副本，排空等着它们。不在排空时不给。 */
+  /** 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。 */
   drainUnplaced?: { count: number; bytes: number }
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
   total: number | null
   free: number | null
-  /** 保留空间的生效值（字节）；剩余空间低于它就不再放入新数据。不保留或总量未知时为 null。 */
+  /** 保留空间的生效值（字节）；剩余空间不高于它就不再放入新数据（触到保留空间）。生效值是 0（不保留，或只按比例而总空间不知道）时为 null。 */
   reserve: number | null
-  /** 生效值来自哪一层：这个存储位置自己的设置、全局设置，还是内置默认。保留空间后端还没有时不给。 */
+  /** 生效值来自哪一层：这个存储位置自己的设置、文件系统级设置，还是内置默认。保留空间后端还没有时不给。 */
   reserveFrom?: ReserveLayer
-  /** 这个存储位置自己的设置；没有设置（沿用全局）时为 null。 */
+  /** 这个存储位置自己的设置；没有设置（沿用文件系统级设置）时为 null。 */
   reserveSetting: Reserve | null
+  /** 生效的设置里有比例，总空间却不知道（例如离线），比例这部分暂按 0 算；不给等于没有这种情况。 */
+  reserveShareUnknown?: boolean
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
@@ -124,8 +126,9 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'set-reserve': '设置保留空间',
 }
 
+/** 触到保留空间：可用空间已经不高于保留空间（和后端放数据时的判断一样）。 */
 export function reserveHit(l: LocationInfo): boolean {
-  return l.reserve != null && l.free != null && l.free < l.reserve
+  return l.reserve != null && l.free != null && l.free <= l.reserve
 }
 
 /** 已用百分比。拿不到剩余空间（例如离线）时，用最后一次所见的用量估算。 */
@@ -176,7 +179,7 @@ function writeBlockReason(l: LocationInfo): string | null {
     case 'degraded':
       break
   }
-  return reserveHit(l) ? '剩余空间低于保留空间，暂时不接收新数据；空间回升后自动恢复。' : null
+  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。' : null
 }
 
 /** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
@@ -186,7 +189,7 @@ export function drainUnplacedText(l: LocationInfo): string | null {
   const fallback = l.drainFallback === false
     ? '这次排空没有允许放到备用存储位置；其中保底份数需要的，取消排空后再排空一次并勾上“保底份数需要、别处放不下的副本放到备用存储位置”，会放到那里。'
     : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者备用存储位置也放不下。'
-  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线或放满），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
+  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
 }
 
 /** 排空中有副本因为保底份数留在这里时，说明为什么、怎样让排空完成；没有时返回 null。 */
@@ -195,7 +198,7 @@ export function drainProtectedText(l: LocationInfo): string | null {
   const n = `${l.drainProtected.count.toLocaleString()} 份副本（${size(l.drainProtected.bytes)}）`
   return l.drainFallback === false
     ? `${n}保底份数还要靠它们、别处放不下。这次排空没有允许放到备用存储位置，它们留在这里，排空不会完成；要让排空完成，取消排空后再排空一次，勾上“保底份数需要、别处放不下的副本放到备用存储位置”。`
-    : `${n}保底份数还要靠它们、别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线或放满）。它们留在这里，排空不会完成。`
+    : `${n}保底份数还要靠它们、别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线、写满或触到保留空间）。它们留在这里，排空不会完成。`
 }
 
 /** 排空已经完成：这里没有副本了。 */

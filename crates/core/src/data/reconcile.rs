@@ -140,7 +140,9 @@ impl DataLayer {
             .map(|r| r.loc)
             .collect();
         let policy = self.policy.policy_of(blob);
-        let view = self.view();
+        // 放下这个 object 之后会低于保留空间的存储位置不放新副本。
+        let size = stored_size as u64;
+        let view = self.room_for(&self.view(), size, super::Purpose::Write);
         let p = plan_avoiding(&policy, &view, &existing, &quarantined);
 
         let mut all_added = true;
@@ -180,7 +182,7 @@ impl DataLayer {
         let settled = all_added && !pending && p.unavailable() == 0;
         // 多余的副本只在要求都已满足时才移除，移除前受保底份数保护。
         let removing = settled && p.satisfied();
-        let all = self.view.locations();
+        let all = self.room_for(&self.view.locations(), size, super::Purpose::Write);
         // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
         // 不用备用存储位置的排空：那里的副本照旧算，不为搬走它们往备用存储位置复制。
         let leaving: BTreeSet<LocationId> = all
@@ -354,8 +356,8 @@ impl DataLayer {
                 )
                 .optional()?;
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)
-                 ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3 WHERE claimed=0",
+                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)
+                 ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), due],
             )?;
             tx.commit()?;
@@ -373,7 +375,7 @@ impl DataLayer {
             if let Some(previous) = previous {
                 let _ = self.meta.with(|c| {
                     c.execute(
-                        "UPDATE gc_queue SET due_at=?3
+                        "UPDATE gc_queue SET due_at=?3, lease=0
                          WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4",
                         params![object.0.as_slice(), target.0.as_slice(), previous, due],
                     )?;

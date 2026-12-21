@@ -60,7 +60,7 @@
 | 调和 | reconcile | 后台按策略补缺的副本、删多余的副本 |
 | 整理 | compact | 把 tile 里零碎、被遮住的 slice 重写成新 object |
 | 回收 | reclaim | 物理删除到期的待删除记录对应的文件 |
-| 淘汰 | evict | 去掉到期的缓存副本的记录，文件交给回收 |
+| 淘汰 | evict | 去掉到期的缓存副本的记录（所在的存储位置触到保留空间时没到期的也去掉），文件交给回收 |
 | 后台任务 | `Task`，种类 `Kind`，登记处 `Tasks`（模块 `tasks`） | 常驻进程在后台执行的维护（调和、回收、淘汰缓存、完整性检查）；看得到进度，可以取消，同一种同时只有一个 |
 | 发起方 | `Origin`，字段 `origin`：`manual`（手动开始）、`auto`（常驻进程自己发起） | 后台任务是谁开始的 |
 | 重新规划 | 任务种类 `reconcile`，发起方 `manual` | 用户手动开始的调和在界面上的叫法 |
@@ -80,6 +80,8 @@
 | 预期位置 | `expected_placement` | 策略里描述持久副本的那个副本要求 |
 | 保底份数 | `MinCopies`，字段 `min_copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | 保底份数按哪个存储位置标签的键去重计数 |
+| 保留空间 | `Reserve`，列 `location.reserve`（存储位置自己的设置），`param` 里的键 `reserve`（文件系统级设置）；字段 `reserve`（生效的字节数）、`reserve_setting`（存储位置自己的设置）、`reserve_from`（生效值来自哪一层：`location`、`global`、`builtin`）、`reserve_share_unknown`（有比例而总空间不知道） | 存储位置的可用空间不高于它时不再往那里放新数据；绝对值、占总空间的比例或两者（取较大者） |
+| 触到保留空间 | `reserve_hit` | 存储位置设了保留空间，可用空间已经不高于它 |
 | 备用存储位置 | `fallback_locations`（一个 `Selector`） | 预期位置和写缓存凑不够保底份数时，临时放副本的存储位置；文件系统级设置，默认为空 |
 | 排空时用备用存储位置 | 列 `location.drain_fallback`，字段 `drain_fallback`；命令行 `--no-fallback`、网页接口参数 `no_fallback` 表示不用 | 这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置；只在排空期间记着，默认可以 |
 | 备用副本 | fallback replica，列 `replica.fallback`，字段 `fallback`、`fallback_replica_count`、`fallback_replica_bytes`、`fallback_object_count` | 因为凑不够保底份数而放在备用存储位置上的缓存副本，副本记录上带标记 |
@@ -97,7 +99,7 @@
 | 中文 | 代码名 | 说明 |
 |---|---|---|
 | 绑定 | `Binding` | 文件标签条件，加上策略里的任意几部分 |
-| 文件系统级设置 | `FsLevelSettings` | 没有绑定给出某一部分时用的值 |
+| 文件系统级设置 | `FsLevelSettings`；保留空间的来源里写作 `global`（`reserve_from`），代码里是 `ReserveLayer::Global`、`reserve::global` | 没有绑定给出某一部分时用的值 |
 | 内置默认 | builtin | 文件系统级设置也没有给出时的固定值 |
 | 新文件规则 | `NewFileRule` | 设在目录上，新建的普通文件自动得到哪些文件标签 |
 | 失效的规则 | orphaned rule | 目录已删除的新文件规则 |

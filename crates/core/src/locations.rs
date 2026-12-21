@@ -12,6 +12,7 @@ use crate::clock::Clock;
 use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState, Tags};
+use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore};
 use crate::storage::{Config, Driver, LocationId, ObjectStore};
 use crate::util::{hex, random16};
@@ -39,7 +40,7 @@ impl From<rusqlite::Error> for ControlError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LocationRecord {
     pub id: LocationId,
     pub name: String,
@@ -49,6 +50,8 @@ pub struct LocationRecord {
     pub desired: DesiredState,
     /// 排空时可以用备用存储位置。只在期望状态是排空时有意义，其余时候是真。
     pub drain_fallback: bool,
+    /// 这个存储位置自己的保留空间；`None` 表示沿用文件系统级的设置。
+    pub reserve: Option<Reserve>,
 }
 
 fn encode(config: &Config) -> String {
@@ -139,6 +142,7 @@ pub fn add(
             tags: Tags::new(),
             desired: DesiredState::Enabled,
             drain_fallback: true,
+            reserve: None,
         })
     })();
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
@@ -149,7 +153,7 @@ pub fn add(
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT location_id, name, driver, config, tags, desired, drain_fallback
+            "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve
              FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -161,6 +165,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<bool>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -171,7 +176,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     })?;
     rows.into_iter()
         .map(
-            |(id, name, driver, config, tags, desired, drain_fallback)| {
+            |(id, name, driver, config, tags, desired, drain_fallback, reserve)| {
                 let id: [u8; 16] = id
                     .try_into()
                     .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
@@ -185,6 +190,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                         ControlError(format!("存储位置 {name} 的期望状态无法识别：{desired}"))
                     })?,
                     drain_fallback: drain_fallback.unwrap_or(true),
+                    reserve: crate::reserve::decode(reserve),
                 })
             },
         )
@@ -306,6 +312,32 @@ pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlErro
         Ok(())
     })?;
     Ok(())
+}
+
+/// 设置存储位置自己的保留空间；`None` 表示沿用文件系统级的设置。
+pub fn set_reserve(meta: &Meta, name: &str, reserve: Option<Reserve>) -> Result<(), ControlError> {
+    if let Some(r) = &reserve {
+        r.validate().map_err(ControlError)?;
+    }
+    let id = find_by_name(meta, name)?;
+    meta.with(|c| {
+        c.execute(
+            "UPDATE location SET reserve=?1 WHERE location_id=?2",
+            params![reserve.map(|r| r.to_string()), id.0.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 一个存储位置生效的保留空间：设置的值、来自哪一层、按总空间算出的字节数。
+pub fn effective_reserve(
+    own: Option<Reserve>,
+    global: Option<Reserve>,
+    total: Option<u64>,
+) -> (Reserve, ReserveLayer, u64) {
+    let (r, layer) = crate::reserve::resolve(own, global);
+    (r, layer, r.effective(total))
 }
 
 /// 设置期望状态。设为排空时可以用备用存储位置，要不用时用 [`drain`]。
@@ -472,10 +504,16 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。
 pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, ControlError> {
+    let global = crate::reserve::global(meta)?;
     Ok(list(meta)?
         .into_iter()
         .map(|r| {
             let online = attached.stores.iter().any(|(id, _)| *id == r.id);
+            let space = attached
+                .managed
+                .iter()
+                .find(|(id, _)| *id == r.id)
+                .map_or((None, None), |(_, m)| m.health().space());
             LocationInfo {
                 id: r.id,
                 name: r.name,
@@ -487,7 +525,8 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
                 } else {
                     ObservedState::Offline
                 },
-                free: None,
+                free: space.1,
+                reserve: effective_reserve(r.reserve, global, space.0).2,
             }
         })
         .collect())
@@ -498,7 +537,8 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
 pub struct LiveLocations {
     meta: Arc<Meta>,
     managed: std::sync::RwLock<Vec<(LocationId, Arc<ManagedStore>)>>,
-    cache: std::sync::Mutex<Option<(std::time::Instant, Vec<LocationRecord>)>>,
+    /// 记录和文件系统级的保留空间（短暂缓存）。
+    cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
 }
 
@@ -548,6 +588,8 @@ impl LiveLocations {
         }
         let store = attach_one(&rec, drivers)?;
         let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+        // 先查一次空间：保留空间的判断从第一次写入起就要用。
+        let _ = m.stat();
         layer.attach(rec.id, m.clone());
         self.managed.write().unwrap().push((rec.id, m));
         self.invalidate();
@@ -566,26 +608,34 @@ impl LiveLocations {
         *self.cache.lock().unwrap() = None;
     }
 
-    fn records(&self) -> Vec<LocationRecord> {
+    fn records(&self) -> Records {
         let mut c = self.cache.lock().unwrap();
         if let Some((at, recs)) = c.as_ref()
             && at.elapsed() < self.ttl
         {
             return recs.clone();
         }
-        let recs = list(&self.meta).unwrap_or_default();
+        let recs = (
+            list(&self.meta).unwrap_or_default(),
+            crate::reserve::global(&self.meta).unwrap_or_default(),
+        );
         *c = Some((std::time::Instant::now(), recs.clone()));
         recs
     }
 }
 
+/// 存储位置的记录，和文件系统级的保留空间。
+type Records = (Vec<LocationRecord>, Option<Reserve>);
+
 impl crate::placement::Locations for LiveLocations {
     fn locations(&self) -> Vec<LocationInfo> {
-        self.records()
+        let (records, global) = self.records();
+        records
             .into_iter()
             .map(|r| {
                 let h = self.health_of(r.id);
                 let online = h.as_ref().is_some_and(|h| h.online());
+                let (total, free) = h.as_ref().map_or((None, None), |h| h.space());
                 LocationInfo {
                     id: r.id,
                     name: r.name,
@@ -597,7 +647,8 @@ impl crate::placement::Locations for LiveLocations {
                     } else {
                         ObservedState::Offline
                     },
-                    free: h.and_then(|h| h.space().1),
+                    free,
+                    reserve: effective_reserve(r.reserve, global, total).2,
                 }
             })
             .collect()
@@ -654,6 +705,8 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
         match attempt {
             Ok(store) => {
                 let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+                // 先查一次空间：保留空间的判断从第一次写入起就要用，一次性的命令没有后台的查询。
+                let _ = m.stat();
                 out.stores.push((rec.id, m.clone()));
                 out.managed.push((rec.id, m));
             }
@@ -714,6 +767,56 @@ mod tests {
         let attached = attach_all(&meta, &drivers).unwrap();
         assert_eq!(attached.stores.len(), 2);
         assert!(attached.problems.is_empty());
+    }
+
+    #[test]
+    fn the_view_carries_free_space_from_attach_and_the_reserve_of_the_first_layer_set() {
+        use crate::placement::Locations;
+        use crate::reserve::{BUILTIN_RESERVE, set_global};
+        let (meta, drivers, clock) = setup();
+        let a = tempfile::tempdir().unwrap();
+        add(
+            &meta,
+            &drivers,
+            &clock,
+            "a",
+            "local-dir",
+            dir_config(a.path()),
+        )
+        .unwrap();
+        let meta = Arc::new(meta);
+        let attached = attach_all(&meta, &drivers).unwrap();
+        let live = LiveLocations::new(meta.clone(), &attached);
+        let total = attached.managed[0].1.health().space().0.unwrap();
+        let reserve = || {
+            live.invalidate();
+            let v = live.locations();
+            assert!(v[0].free.is_some(), "接入时已经查过空间");
+            v[0].reserve
+        };
+        // 都没设置：内置默认。
+        assert_eq!(reserve(), BUILTIN_RESERVE.effective(None));
+        // 文件系统级的设置整体替换内置默认。
+        set_global(&meta, Some(Reserve::parse("5%").unwrap())).unwrap();
+        assert_eq!(reserve(), (total as f64 * 0.05).ceil() as u64);
+        // 存储位置自己的设置整体替换文件系统级的；写 0 是不保留。
+        set_reserve(&meta, "a", Some(Reserve::parse("3MiB").unwrap())).unwrap();
+        assert_eq!(reserve(), 3 << 20);
+        assert_eq!(
+            list(&meta).unwrap()[0].reserve,
+            Some(Reserve::parse("3MiB").unwrap())
+        );
+        set_reserve(&meta, "a", Some(Reserve::NONE)).unwrap();
+        assert_eq!(reserve(), 0);
+        // 去掉自己的设置：沿用文件系统级的。
+        set_reserve(&meta, "a", None).unwrap();
+        assert_eq!(reserve(), (total as f64 * 0.05).ceil() as u64);
+        assert!(set_reserve(&meta, "nope", None).is_err());
+        let bad = Reserve {
+            bytes: None,
+            percent: Some(101.0),
+        };
+        assert!(set_reserve(&meta, "a", Some(bad)).is_err());
     }
 
     #[test]

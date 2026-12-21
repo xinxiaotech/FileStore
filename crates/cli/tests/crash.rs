@@ -79,6 +79,8 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
             .status
             .success()
     );
+    // 存储位置在临时目录里：不保留空间，测试不取决于机器上还剩多少空间。
+    assert!(cli(&db, &["fs", "reserve", "0"]).status.success());
     for d in ["d1", "d2"] {
         let p = format!("path={}", dir.path().join(d).display());
         assert!(

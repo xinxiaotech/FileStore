@@ -30,7 +30,7 @@ use crate::meta::Meta;
 use crate::placement::{
     CopyGroup, DesiredState, FallbackProvider, FixedFallback, FixedPolicy, LocationInfo, Locations,
     MinCopies, ObservedState, Policy, PolicyProvider, Selector, fallback_targets,
-    needed_write_targets, plan_beside, write_targets,
+    needed_write_targets, needing_room, plan_beside, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
@@ -291,17 +291,39 @@ impl DataLayer {
         })
     }
 
-    /// 所有已接入存储位置的总空间和可用空间（只算报告了数值的存储位置，查询失败的跳过）。
+    /// 报告给使用方（挂载的 `df`、状态页）的总空间和可用空间，整个文件系统一种口径：
+    ///
+    /// - 只算现在能接收新数据的存储位置：启用、在线、已接入。只读、下线、排空中、离线的总空间
+    ///   和可用空间都不算；查询失败、给不出数值的也不算。
+    /// - 可用空间扣掉保留空间，不低于 0；触到保留空间的存储位置的总空间照算，可用空间是 0。
+    /// - 不按份数折算：写一份要占几份的空间，由使用方自己理解。
+    /// - 同一个底层文件系统上的几个存储位置（驱动给出相同的标识）只算一次：总空间和可用空间
+    ///   取那个文件系统的，扣掉其中最小的保留空间（数据经保留空间最小的那个还能放进去）。
     pub fn capacity(&self) -> (u64, u64) {
-        let (mut total, mut free) = (0u64, 0u64);
-        let stores = self.stores.read().unwrap().clone();
-        for (_, store) in &stores {
-            if let Ok(st) = store.stat() {
-                total = total.saturating_add(st.total.unwrap_or(0));
-                free = free.saturating_add(st.free.unwrap_or(0));
+        // 文件系统的标识（给不出的按存储位置算）→（总空间，可用空间，最小的保留空间）
+        let mut seen: BTreeMap<Result<u64, LocationId>, (u64, u64, u64)> = BTreeMap::new();
+        for l in self.view.locations() {
+            if l.desired != DesiredState::Enabled || l.observed != ObservedState::Online {
+                continue;
             }
+            let Some(store) = self.store(l.id) else {
+                continue;
+            };
+            let Ok(st) = store.stat() else { continue };
+            let (Some(total), Some(free)) = (st.total, st.free) else {
+                continue;
+            };
+            let key = st.filesystem.ok_or(l.id);
+            let e = seen.entry(key).or_insert((total, free, l.reserve));
+            e.2 = e.2.min(l.reserve);
         }
-        (total, free)
+        seen.values()
+            .fold((0u64, 0u64), |(t, f), (total, free, reserve)| {
+                (
+                    t.saturating_add(*total),
+                    f.saturating_add(free.saturating_sub(*reserve)),
+                )
+            })
     }
 
     /// 刷出所有有未提交数据的 blob，返回失败的个数。卸载或退出之前调用。
@@ -663,7 +685,7 @@ impl DataLayer {
         let mut uploaded = Vec::new();
         for (start, data) in taken.iter() {
             for (chunk_start, chunk) in self.split(start, data) {
-                uploaded.push(self.upload(id, chunk_start, chunk)?);
+                uploaded.push(self.upload(id, chunk_start, chunk, Purpose::Write)?);
             }
         }
         let now = self.clock.now();
@@ -894,6 +916,16 @@ impl DataLayer {
             .collect()
     }
 
+    /// 要往存储位置放 `size` 字节的新数据时用的视图（见 [`needing_room`]）：放下之后可用空间
+    /// 会低于保留空间的存储位置算没有空间。整理可以占用保留空间的一小部分。
+    fn room_for(&self, view: &[LocationInfo], size: u64, purpose: Purpose) -> Vec<LocationInfo> {
+        let tile_size = self.tile_size;
+        needing_room(view, size, |reserve| match purpose {
+            Purpose::Write => 0,
+            Purpose::Compact => crate::reserve::Reserve::compaction_allowance(reserve, tile_size),
+        })
+    }
+
     /// 生成 object id，按策略挑出要写的副本，对每个目标先登记、再写入。
     ///
     /// 同时发起写缓存要求的全部副本和写策略给出份数的持久副本，写成的副本按计数键算达到
@@ -903,10 +935,16 @@ impl DataLayer {
     ///
     /// 规划时就知道预期位置和写缓存凑不够时，缺的那几份和规划里的同时写到备用存储位置：
     /// 它们反正都要写，等规划里的写完再写只会更慢。
-    fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
+    fn upload(
+        &self,
+        blob: BlobId,
+        blob_offset: u64,
+        data: &[u8],
+        purpose: Purpose,
+    ) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
         let fallback = self.fallback_selector();
-        let view = self.view();
+        let view = self.room_for(&self.view(), data.len() as u64, purpose);
         if view.is_empty() {
             return Err(DataError::NoLocation);
         }
@@ -943,7 +981,7 @@ impl DataLayer {
             }
             let reached = min.count(&view, planned.iter().chain(&spare).copied());
             if reached < need {
-                return Err(self.min_copies_not_met(&policy, need, reached, &[]));
+                return Err(self.min_copies_not_met(&policy, &view, need, reached, &[]));
             }
         }
         // 写缓存写下的缓存副本的有效期从写入时起算。
@@ -1010,19 +1048,20 @@ impl DataLayer {
                 now,
             );
             if batch.is_empty() {
-                return Err(self.min_copies_not_met(&policy, need, have, &progress.failed));
+                return Err(self.min_copies_not_met(&policy, &view, need, have, &progress.failed));
             }
         }
     }
 
     /// 写入之前在待删除表里登记：写到一半崩溃、或者这次刷出没能提交时，文件由回收删掉。
+    /// 登记标为进行中的写入（`lease`）：写成之后它是副本，不会腾出空间。
     fn register_writes(&self, object_id: ObjectId, targets: &[Written]) -> Result<(), DataError> {
         let due = ts(self.clock.now().plus(self.options.lease));
         self.meta.with(|c| {
             let tx = c.transaction()?;
             for w in targets {
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)",
                     params![object_id.0.as_slice(), w.loc.0.as_slice(), due],
                 )?;
             }
@@ -1034,16 +1073,24 @@ impl DataLayer {
     /// 凑不够保底份数的错误：要几份、凑出了几份、缺在哪里。
     ///
     /// `failed` 是这次写失败的存储位置。另外列出预期位置、写缓存和备用存储位置本来会用到、
-    /// 现在不能写的存储位置（没有接入、下线、离线、只读、没有空间），并说明备用存储位置的情况：
-    /// 没有设置，或者没有存储位置符合。
+    /// 现在不能写的存储位置（没有接入、下线、离线、只读、没有空间、触到保留空间），并说明
+    /// 备用存储位置的情况：没有设置，或者没有存储位置符合。`sized` 是这次写入用的视图
+    /// （见 [`DataLayer::room_for`]），按它判断有没有空间。
     fn min_copies_not_met(
         &self,
         policy: &Policy,
+        sized: &[LocationInfo],
         need: usize,
         reached: usize,
         failed: &[(LocationId, StorageError)],
     ) -> DataError {
         let all = self.view.locations();
+        let short_of_space = |l: &LocationInfo| {
+            sized
+                .iter()
+                .find(|s| s.id == l.id)
+                .is_some_and(|s| !s.has_room())
+        };
         let name = |id: LocationId| {
             all.iter()
                 .find(|l| l.id == id)
@@ -1083,16 +1130,39 @@ impl DataLayer {
                 "离线"
             } else if l.desired == DesiredState::ReadOnly {
                 "只读"
-            } else if l.free == Some(0) {
-                "没有空间"
+            } else if short_of_space(l) {
+                "空间"
             } else {
                 continue;
             };
-            if l.free == Some(0) && state == "没有空间" {
+            if state == "空间" {
                 space += 1;
-            } else {
-                other += 1;
+                let free = l.free.unwrap_or(0);
+                // 保留空间说清楚：盘没有写满，是触到了保留空间，或者还没触到、放下之后会低于它。
+                reasons.push(if l.reserve > 0 && free > 0 {
+                    format!(
+                        "存储位置 {} {}（可用 {}，保留 {}）",
+                        l.name,
+                        if free > l.reserve {
+                            "放下之后会低于保留空间"
+                        } else {
+                            "触到保留空间"
+                        },
+                        crate::reserve::size_text(free),
+                        crate::reserve::size_text(l.reserve)
+                    )
+                } else if l.reserve > 0 || free == 0 {
+                    format!("存储位置 {} 没有空间", l.name)
+                } else {
+                    format!(
+                        "存储位置 {} 空间不够（可用 {}）",
+                        l.name,
+                        crate::reserve::size_text(free)
+                    )
+                });
+                continue;
             }
+            other += 1;
             reasons.push(format!("存储位置 {} {state}", l.name));
         }
         if reasons.is_empty() {
@@ -1270,6 +1340,15 @@ impl Locations for AllOnline {
             .map(|id| LocationInfo::new(*id, &crate::util::hex(&id.0)))
             .collect()
     }
+}
+
+/// 往存储位置写新 object 是为了什么：整理可以占用保留空间的一小部分，别的写入不行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// 刷出用户写的数据。
+    Write,
+    /// 整理重写 tile。
+    Compact,
 }
 
 /// 一个刚写好、等着提交的 object。

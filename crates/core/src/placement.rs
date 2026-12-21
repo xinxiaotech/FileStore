@@ -249,6 +249,8 @@ pub struct LocationInfo {
     pub observed: ObservedState,
     /// 可用空间；`None` 表示未知。
     pub free: Option<u64>,
+    /// 生效的保留空间（字节）：可用空间不高于它时不再往这里放新数据。0 表示不保留。
+    pub reserve: u64,
 }
 
 impl LocationInfo {
@@ -261,6 +263,7 @@ impl LocationInfo {
             drain_fallback: true,
             observed: ObservedState::Online,
             free: None,
+            reserve: 0,
         }
     }
 
@@ -269,11 +272,21 @@ impl LocationInfo {
         self
     }
 
-    /// 能接受新写入：期望状态是启用、在线、还有空间。
+    /// 能接受新写入：期望状态是启用、在线、可用空间高于保留空间（不知道可用空间时算有）。
     pub fn writable(&self) -> bool {
         self.desired == DesiredState::Enabled
             && self.observed == ObservedState::Online
-            && self.free != Some(0)
+            && self.has_room()
+    }
+
+    /// 可用空间高于保留空间（不保留时就是还没满）；不知道可用空间时算有。
+    pub fn has_room(&self) -> bool {
+        self.free.is_none_or(|f| f > self.reserve)
+    }
+
+    /// 触到保留空间：设了保留空间，可用空间已经不高于它。
+    pub fn reserve_hit(&self) -> bool {
+        self.reserve > 0 && !self.has_room()
     }
 
     /// 正在排空，而且这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里。
@@ -688,6 +701,28 @@ fn plan_with(
     result
 }
 
+/// 要放 `size` 字节时用的存储位置视图：放下之后可用空间仍不低于保留空间的存储位置才算有空间
+/// （`writable`）。`allowance` 给出每个存储位置这次可以占用的那部分保留空间（整理用），
+/// 参数是那里生效的保留空间。只改 `reserve`，可用空间和别的都不变，挑选的先后照旧。
+pub fn needing_room(
+    locations: &[LocationInfo],
+    size: u64,
+    allowance: impl Fn(u64) -> u64,
+) -> Vec<LocationInfo> {
+    locations
+        .iter()
+        .cloned()
+        .map(|mut l| {
+            // 可用空间要高于“保留值减可占用的部分，再加 size - 1”，即放下之后不低于前者。
+            l.reserve = l
+                .reserve
+                .saturating_sub(allowance(l.reserve))
+                .saturating_add(size.saturating_sub(1));
+            l
+        })
+        .collect()
+}
+
 /// 按配置算时用的存储位置视图：所有存储位置都当作在线、可写、有空间，排空中的照旧不算。
 /// 用来判断一个策略按配置凑得出几份，不受存储位置暂时离线或写满的影响。
 pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
@@ -906,6 +941,38 @@ mod tests {
 
     fn policy(reqs: Vec<ReplicaRequirementClause>) -> Policy {
         Policy::new(reqs)
+    }
+
+    #[test]
+    fn a_location_at_or_below_its_reserve_is_not_writable() {
+        let mut a = loc(1);
+        assert!(a.writable() && !a.reserve_hit());
+        a.free = Some(0);
+        assert!(
+            !a.writable() && !a.reserve_hit(),
+            "写满了，不是触到保留空间"
+        );
+        a.reserve = 100;
+        a.free = Some(101);
+        assert!(a.writable() && !a.reserve_hit());
+        a.free = Some(100);
+        assert!(!a.writable() && a.reserve_hit());
+        a.free = None;
+        assert!(a.writable(), "不知道可用空间时照旧算有");
+        // 要放 10 字节：放下之后不低于保留空间才算有空间；整理可以占用的部分从保留值里扣。
+        a.free = Some(109);
+        assert!(!needing_room(std::slice::from_ref(&a), 10, |_| 0)[0].writable());
+        a.free = Some(110);
+        assert!(needing_room(std::slice::from_ref(&a), 10, |_| 0)[0].writable());
+        a.free = Some(85);
+        assert!(needing_room(std::slice::from_ref(&a), 10, |r| r / 4)[0].writable());
+        a.free = Some(84);
+        assert!(!needing_room(std::slice::from_ref(&a), 10, |r| r / 4)[0].writable());
+        // 不保留时就是放得下。
+        let mut b = loc(2);
+        b.free = Some(10);
+        assert!(needing_room(std::slice::from_ref(&b), 10, |_| 0)[0].writable());
+        assert!(!needing_room(std::slice::from_ref(&b), 11, |_| 0)[0].writable());
     }
 
     #[test]

@@ -40,7 +40,10 @@ fn code_of(e: &FsError) -> u16 {
         FsError::Access | FsError::Perm => 403,
         FsError::Invalid => 400,
         FsError::NameTooLong => 414,
-        FsError::Data(_) => 507,
+        // 空间不足（包括缺的只是空间、凑不够保底份数）才是 507；别的数据层错误多半是存储位置
+        // 离线、下线或读不到，是暂时的，回答 503。
+        FsError::Data(_) if e.errno() == 28 => 507,
+        FsError::Data(_) => 503,
         _ => 500,
     }
 }
@@ -371,27 +374,32 @@ fn put(fs: &Fs, ctx: &Ctx, req: &mut Request, path: &str) -> R {
     let tmp = format!(".dav-upload-{:016x}", rand_u64());
     let a = fs.create(ctx, dir, &tmp, 0o644, 0o022)?;
     fs.open(ctx, a.ino, false, true)?;
-    let result = (|| -> Result<(), String> {
+    // 读请求体出错是请求的问题（400）；写入和刷出出错按文件系统的错误回答：空间不足是 507，
+    // 存储位置离线之类是 503。
+    let result = (|| -> Result<(), Response> {
+        let failed = |e: FsError| Response::error(code_of(&e), &e.to_string());
         let mut off = 0u64;
         let mut buf = vec![0u8; 1 << 20];
         loop {
-            let n = req.body.read(&mut buf).map_err(|e| e.to_string())?;
+            let n = req
+                .body
+                .read(&mut buf)
+                .map_err(|e| Response::error(400, &e.to_string()))?;
             if n == 0 {
                 break;
             }
-            fs.write(ctx, a.ino, off, &buf[..n])
-                .map_err(|e| e.to_string())?;
+            fs.write(ctx, a.ino, off, &buf[..n]).map_err(failed)?;
             off += n as u64;
         }
         if off != req.body_len {
-            return Err("请求体不完整".into());
+            return Err(Response::error(400, "请求体不完整"));
         }
-        fs.flush(a.ino).map_err(|e| e.to_string())
+        fs.flush(a.ino).map_err(failed)
     })();
     let _ = fs.close(a.ino);
-    if let Err(msg) = result {
+    if let Err(r) = result {
         let _ = fs.unlink(ctx, dir, &tmp);
-        return Ok(Response::error(400, &msg));
+        return Ok(r);
     }
     if let Err(e) = fs.rename(ctx, dir, &tmp, dir, &name, RenameFlags::default()) {
         let _ = fs.unlink(ctx, dir, &tmp);

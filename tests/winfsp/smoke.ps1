@@ -16,6 +16,8 @@ function Annotate($text) { Write-Host ("::error::" + ($text -replace "`r?`n", " 
 trap { Annotate ("失败：" + $_.Exception.Message + " @ 第 " + $_.InvocationInfo.ScriptLineNumber + " 行"); exit 1 }
 
 Fs fs create
+# 不保留空间：测试结果不取决于运行机器上还剩多少磁盘空间。
+Fs fs reserve 0
 Fs location add d1 --driver local-dir -c "path=$work\disk"
 
 $log = "$work\mount.log"

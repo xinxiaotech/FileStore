@@ -1,12 +1,13 @@
 import type { Reserve } from './units'
 
-/** 全局默认：存储位置自己没设置时用的值。 */
+/** 文件系统级设置：存储位置自己没设置时用的值。 */
 export interface SettingsDefaults {
-  /** null：全局没设置，用内置默认（一个小的固定值，不是零）。 */
+  /** null：文件系统级没设置，用内置默认（一个小的固定值，不是零）。 */
   reserve: Reserve | null
-  /** 连续失败几次、且持续几秒，两个都满足才判定离线。 */
-  offlineThreshold: { failures: number | null; seconds: number | null }
-  notifyOffline: boolean
+  /** 连续失败几次、且持续几秒，两个都满足才判定离线。后端还没有时不给。 */
+  offlineThreshold?: { failures: number | null; seconds: number | null }
+  /** 离线时是否通知。后端还没有时不给。 */
+  notifyOffline?: boolean
 }
 
 /** 设置页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
@@ -29,8 +30,12 @@ export interface SettingsData {
    */
   metadata: { path: string; size: number | null; integrity?: string; backup?: { last: number | null; target: string | null } }
   access: { listen: string; auth: boolean; webdav: string | null }
-  /** 全局默认现在保存着的值；页面上正在改的在 SettingsDefaults 表单里。后端还没有时不给。 */
+  /** 文件系统级设置现在保存着的值；页面上正在改的在 SettingsDefaults 表单里。后端还没有时不给。 */
   defaults?: SettingsDefaults
+  /** 读文件系统级设置没有成功时的原因；这时 defaults 不给，卡片上说明读不到，不当成没实现。 */
+  defaultsError?: string
+  /** 内置默认的保留空间；后端还没有时不给。 */
+  builtinReserve?: Reserve
   /** 多机访问的节点；后端还没有时不给。 */
   nodes?: { name: string; role: string; subtree: string; status: string }[]
 }
