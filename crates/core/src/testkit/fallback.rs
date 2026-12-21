@@ -487,6 +487,18 @@ fn the_placement_status_lists_fallback_replicas_and_says_why() {
     let on_spare: Vec<_> = s.replicas.iter().filter(|r| r.fallback).collect();
     assert_eq!(on_spare.len(), 1);
     assert!(on_spare[0].cache && on_spare[0].location == lid(2));
+    // 放下的时间就是它的有效期；别的副本没有。
+    assert_eq!(
+        on_spare[0].placed_at,
+        expire_of(&m, lid(2)).map(|t| t as u64)
+    );
+    assert!(on_spare[0].placed_at.is_some());
+    assert!(
+        s.replicas
+            .iter()
+            .filter(|r| !r.fallback)
+            .all(|r| r.placed_at.is_none())
+    );
     // 备用副本也算进保底份数，算作缓存副本补上的那一份。
     assert_eq!((s.min_copies.have, s.min_copies.cache), (2, 1));
     assert_eq!(m.layer.fallback_objects().unwrap(), (1, 6));

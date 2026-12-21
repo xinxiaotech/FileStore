@@ -841,6 +841,12 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     ] {
         assert!(detail.contains(want), "缺少 {want}：{detail}");
     }
+    // 备用副本带放下的时间，别的副本没有。
+    assert!(
+        detail.contains("\"cache\":true,\"fallback\":true,\"placed_at\":1")
+            && detail.contains("\"cache\":false,\"fallback\":false,\"placed_at\":null"),
+        "{detail}"
+    );
     let locs = get("/api/locations");
     assert!(
         locs.contains("\"fallback_replica_count\":1,\"fallback_replica_bytes\":500")

@@ -176,6 +176,8 @@ pub struct ReplicaLocation {
     pub cache: bool,
     /// 这些是备用副本。
     pub fallback: bool,
+    /// 备用副本里最早放下的时间（毫秒）；不是备用副本时为 `None`。
+    pub placed_at: Option<u64>,
     pub available: bool,
     pub object_count: usize,
 }
@@ -220,6 +222,8 @@ pub(super) struct ReplicaRow {
     pub loc: LocationId,
     pub cache: bool,
     pub fallback: bool,
+    /// 备用副本放下的时间（它的有效期就记成这个时间）；别的副本是 `None`。
+    pub placed_at: Option<u64>,
     pub verified_at: Option<u64>,
 }
 
@@ -290,6 +294,7 @@ impl DataLayer {
                         loc: LocationId(to16(loc)?),
                         cache: expire.is_some(),
                         fallback,
+                        placed_at: expire.filter(|_| fallback).map(|e| e as u64),
                         verified_at: verified.map(|v| v as u64),
                     });
                 }
@@ -571,7 +576,8 @@ impl DataLayer {
             }
         };
 
-        let mut at: BTreeMap<(LocationId, bool, bool), usize> = BTreeMap::new();
+        // (存储位置, 缓存副本, 备用副本) → (object 数, 最早放下的时间)
+        let mut at: BTreeMap<(LocationId, bool, bool), (usize, Option<u64>)> = BTreeMap::new();
         let mut unreadable_at: BTreeSet<LocationId> = BTreeSet::new();
         let (mut unreadable, mut cache_only, mut protected) = (0usize, 0usize, 0usize);
         let mut on_fallback = 0usize;
@@ -609,7 +615,12 @@ impl DataLayer {
             merge(p, first);
             first = false;
             for r in list {
-                *at.entry((r.loc, r.cache, r.fallback)).or_default() += 1;
+                let e = at.entry((r.loc, r.cache, r.fallback)).or_default();
+                e.0 += 1;
+                e.1 = match (e.1, r.placed_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
             }
             if list.iter().any(|r| r.fallback) {
                 on_fallback += 1;
@@ -651,10 +662,11 @@ impl DataLayer {
             replicas: at
                 .into_iter()
                 .map(
-                    |((location, cache, fallback), object_count)| ReplicaLocation {
+                    |((location, cache, fallback), (object_count, placed_at))| ReplicaLocation {
                         location,
                         cache,
                         fallback,
+                        placed_at,
                         available: available(location),
                         object_count,
                     },

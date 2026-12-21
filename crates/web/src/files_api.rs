@@ -230,7 +230,8 @@ fn fallback_reason_json(names: &Names, r: &FallbackReason) -> String {
 }
 
 /// 一个文件的详情：属性、放置状态、副本所在的存储位置、存储结构的概况。
-/// 目录和其他类型只有属性，其余是 null。
+/// 目录和其他类型只有属性，其余是 null。副本的每一行里，备用副本带 `placed_at`（这些备用副本里
+/// 最早放下的时间，毫秒），别的是 null。
 pub(crate) fn file(svc: &Services, req: &Request) -> R {
     let (path, attr) = file_at(svc, req)?;
     let names = Names::load(svc);
@@ -277,6 +278,7 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
                     ("location_id", json::string(&r.location.to_string())),
                     ("cache", r.cache.to_string()),
                     ("fallback", r.fallback.to_string()),
+                    ("placed_at", json::opt_u64(r.placed_at)),
                     ("available", r.available.to_string()),
                     ("object_count", r.object_count.to_string()),
                 ])
