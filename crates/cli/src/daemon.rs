@@ -226,7 +226,7 @@ pub(crate) fn start_daemon(
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let events = Arc::new(filestore_web::Events::default());
-    // 后台任务的登记处：不开网页界面时也有，常驻进程和命令行接口共用。
+    // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
     let tasks = Arc::new(filestore_core::tasks::Tasks::default());
     let log = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
@@ -236,13 +236,18 @@ pub(crate) fn start_daemon(
             move || live.managed()
         },
         o.live.clone(),
+        tasks.clone(),
         Default::default(),
         move |e| {
+            let cancelled = |c: bool| if c { "（已取消）" } else { "" };
             let line = match e {
                 Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
-                Event::Reconciled(r) if r.copied + r.removed + r.protected + r.failed > 0 => {
+                Event::Reconciled(r)
+                    if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
+                {
                     Some(format!(
-                        "调和：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                        "调和{}：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                        cancelled(r.cancelled),
                         r.copied,
                         r.removed,
                         r.unsatisfied,
@@ -250,8 +255,16 @@ pub(crate) fn start_daemon(
                         r.protected_note()
                     ))
                 }
-                Event::Reclaimed(n) if n > 0 => Some(format!("回收了 {n} 个 object")),
-                Event::Evicted(n) => Some(format!("淘汰了 {n} 份过期的缓存副本")),
+                Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
+                    "回收了 {} 个 object{}",
+                    r.removed,
+                    cancelled(r.cancelled)
+                )),
+                Event::Evicted(r) if r.cancelled || r.evicted > 0 => Some(format!(
+                    "淘汰了 {} 份过期的缓存副本{}",
+                    r.evicted,
+                    cancelled(r.cancelled)
+                )),
                 Event::Failed(m) => Some(format!("后台任务出错：{m}")),
                 _ => None,
             };

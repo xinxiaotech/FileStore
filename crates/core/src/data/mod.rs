@@ -685,6 +685,13 @@ impl DataLayer {
 
     // ---- 回收 ----
 
+    /// 待删除表里的记录数：到期和没到期的都算。
+    pub fn pending_delete_count(&self) -> Result<u64, DataError> {
+        self.meta.with(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get::<_, i64>(0))? as u64)
+        })
+    }
+
     /// 物理删除待删除表里已到期的 object，返回删除的个数，先到期的先删。
     /// 先认领再删除；删除失败则保留已认领的记录，下次继续。
     ///

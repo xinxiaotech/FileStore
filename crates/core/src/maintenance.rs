@@ -1,6 +1,12 @@
-//! 后台维护线程：探测存储位置状态、存储位置状态变化时立即调和、定期调和和回收。
+//! 后台维护：探测存储位置状态、存储位置状态变化时立即调和、定期调和、淘汰缓存和回收。
+//!
+//! 分两个线程。巡视线程每隔一小段时间探测离线的存储位置、看存储位置状态变没变、处理读缓存
+//! 的排队、写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
+//! 耗时的事。到时候的任务交给执行线程，按调和、淘汰、回收的顺序一个一个做，每个都作为常驻
+//! 进程发起的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同种任务不会
+//! 同时跑。同种任务已经在跑（多半是手动开始的）时，这一次先不做，等它结束再做。
+//! 停止时取消正在做的任务，它在下一个取消点停下。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -9,6 +15,7 @@ use crate::data::DataLayer;
 use crate::placement::{DesiredState, Locations, ObservedState};
 use crate::storage::LocationId;
 use crate::storage::managed::ManagedStore;
+use crate::tasks::{Kind, Origin, Report, Schedule, Task, Tasks};
 
 #[derive(Clone, Debug)]
 pub struct MaintenanceOptions {
@@ -37,16 +44,33 @@ pub enum Event {
     /// 存储位置状态发生变化，将立即调和。
     ViewChanged,
     Reconciled(crate::data::ReconcileReport),
-    Reclaimed(usize),
-    /// 淘汰了这么多份过期的缓存副本。
-    Evicted(usize),
+    Reclaimed(crate::data::ReclaimReport),
+    /// 淘汰了过期的缓存副本。
+    Evicted(crate::data::EvictReport),
     Failed(String),
 }
 
 pub struct Maintainer {
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    done: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
+    layer: Arc<DataLayer>,
+    ticker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+/// 两个线程共享的状态：要不要停，哪些任务到时候了还没做，执行线程正在做哪一个。
+#[derive(Default)]
+struct Wanted {
+    stop: bool,
+    reconcile: bool,
+    evict: bool,
+    reclaim: bool,
+    current: Option<Arc<Task>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<Wanted>,
+    cv: Condvar,
 }
 
 type Signature = Vec<(
@@ -66,98 +90,226 @@ fn signature(view: &dyn Locations) -> Signature {
     v
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// 记下一种定期任务的安排：`every` 之后再做。
+fn schedule(tasks: &Tasks, kind: Kind, every: Duration) {
+    let every_ms = every.as_millis() as u64;
+    tasks.set_schedule(Schedule {
+        kind,
+        every_ms,
+        next_at_ms: now_ms().saturating_add(every_ms),
+    });
+}
+
 impl Maintainer {
     pub fn start(
         layer: Arc<DataLayer>,
         stores: impl Fn() -> Vec<Arc<ManagedStore>> + Send + 'static,
         view: Arc<dyn Locations>,
+        tasks: Arc<Tasks>,
         opts: MaintenanceOptions,
-        on_event: impl Fn(Event) + Send + 'static,
+        on_event: impl Fn(Event) + Send + Sync + 'static,
     ) -> Self {
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let done = Arc::new(AtomicBool::new(false));
-        let (stop2, done2) = (stop.clone(), done.clone());
-        let handle = std::thread::spawn(move || {
-            let mut last_sig = signature(view.as_ref());
-            let mut last_reconcile = Instant::now();
-            let mut last_reclaim = Instant::now();
-            let mut last_evict = Instant::now();
-            loop {
-                {
-                    let (lock, cv) = &*stop2;
-                    let guard = lock.lock().unwrap();
-                    let (guard, _) = cv
-                        .wait_timeout_while(guard, opts.probe_every, |s| !*s)
-                        .unwrap();
-                    if *guard {
-                        break;
+        let shared = Arc::new(Shared::default());
+        let on_event = Arc::new(on_event);
+        // 一开始先不做：和以前一样，过了间隔才第一次调和、淘汰、回收。
+        schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
+        schedule(&tasks, Kind::Evict, opts.reclaim_every);
+        schedule(&tasks, Kind::Reclaim, opts.reclaim_every);
+        let ticker = {
+            let (shared, layer, tasks, on_event) = (
+                shared.clone(),
+                layer.clone(),
+                tasks.clone(),
+                on_event.clone(),
+            );
+            std::thread::spawn(move || {
+                let mut last_sig = signature(view.as_ref());
+                let mut last_reconcile = Instant::now();
+                let mut last_reclaim = Instant::now();
+                let mut last_evict = Instant::now();
+                loop {
+                    {
+                        let guard = shared.state.lock().unwrap();
+                        let (guard, _) = shared
+                            .cv
+                            .wait_timeout_while(guard, opts.probe_every, |s| !s.stop)
+                            .unwrap();
+                        if guard.stop {
+                            break;
+                        }
+                    }
+                    // 只探测离线的存储位置；在线的存储位置靠正常调用发现问题。
+                    for s in &stores() {
+                        if !s.health().online() {
+                            s.probe();
+                        }
+                    }
+                    let sig = signature(view.as_ref());
+                    let changed = sig != last_sig;
+                    if changed {
+                        last_sig = sig;
+                        on_event(Event::ViewChanged);
+                    }
+                    let mut due = Vec::new();
+                    if changed || last_reconcile.elapsed() >= opts.reconcile_every {
+                        last_reconcile = Instant::now();
+                        schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
+                        due.push(Kind::Reconcile);
+                    }
+                    // 读缓存：建排队的缓存副本、给读过的缓存副本续期；写回核对时间。
+                    layer.run_cache_jobs(16);
+                    layer.flush_touches();
+                    layer.flush_verified();
+                    if last_evict.elapsed() >= opts.reclaim_every {
+                        last_evict = Instant::now();
+                        schedule(&tasks, Kind::Evict, opts.reclaim_every);
+                        due.push(Kind::Evict);
+                    }
+                    if last_reclaim.elapsed() >= opts.reclaim_every {
+                        last_reclaim = Instant::now();
+                        schedule(&tasks, Kind::Reclaim, opts.reclaim_every);
+                        due.push(Kind::Reclaim);
+                    }
+                    if !due.is_empty() {
+                        let mut st = shared.state.lock().unwrap();
+                        for kind in due {
+                            match kind {
+                                Kind::Reconcile => st.reconcile = true,
+                                Kind::Evict => st.evict = true,
+                                _ => st.reclaim = true,
+                            }
+                        }
+                        shared.cv.notify_all();
                     }
                 }
-                // 只探测离线的存储位置；在线的存储位置靠正常调用发现问题。
-                for s in &stores() {
-                    if !s.health().online() {
-                        s.probe();
+            })
+        };
+        let worker = {
+            let (shared, layer) = (shared.clone(), layer.clone());
+            std::thread::spawn(move || {
+                // 上一轮有任务因为同种任务在跑而没做：过一会儿再试，不必等巡视线程再叫。
+                let mut retry = false;
+                loop {
+                    let wanted = {
+                        let guard = shared.state.lock().unwrap();
+                        let mut guard = if retry {
+                            // 留着没做的那几项不算新的请求：等满这一段时间（或者要停止）再试。
+                            shared
+                                .cv
+                                .wait_timeout_while(guard, opts.probe_every, |s| !s.stop)
+                                .unwrap()
+                                .0
+                        } else {
+                            shared
+                                .cv
+                                .wait_while(guard, |s| {
+                                    !s.stop && !(s.reconcile || s.evict || s.reclaim)
+                                })
+                                .unwrap()
+                        };
+                        if guard.stop {
+                            break;
+                        }
+                        let w = [
+                            (Kind::Reconcile, guard.reconcile),
+                            (Kind::Evict, guard.evict),
+                            (Kind::Reclaim, guard.reclaim),
+                        ];
+                        guard.reconcile = false;
+                        guard.evict = false;
+                        guard.reclaim = false;
+                        w
+                    };
+                    retry = false;
+                    for (kind, want) in wanted {
+                        if !want {
+                            continue;
+                        }
+                        // 登记和记下“正在做”在同一把锁里，停止时一定取消得到它。
+                        let task = {
+                            let mut st = shared.state.lock().unwrap();
+                            if st.stop {
+                                break;
+                            }
+                            match tasks.begin(kind, Origin::Auto) {
+                                Ok(t) => {
+                                    st.current = Some(t.clone());
+                                    t
+                                }
+                                Err(_) => {
+                                    // 同种任务在跑（多半是手动开始的）：等它结束再做这一次。
+                                    match kind {
+                                        Kind::Reconcile => st.reconcile = true,
+                                        Kind::Evict => st.evict = true,
+                                        _ => st.reclaim = true,
+                                    }
+                                    retry = true;
+                                    continue;
+                                }
+                            }
+                        };
+                        let result = crate::tasks::execute(&layer, kind, &mut |done, total| {
+                            task.progress(done, total)
+                        });
+                        tasks.end(&task, &result);
+                        shared.state.lock().unwrap().current = None;
+                        on_event(match result {
+                            Ok(Report::Reconcile(r)) => Event::Reconciled(r),
+                            Ok(Report::Evict(r)) => Event::Evicted(r),
+                            Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
+                            Ok(Report::Check(_)) => unreachable!("维护循环不做检查"),
+                            Err(e) => Event::Failed(format!(
+                                "{}：{e}",
+                                match kind {
+                                    Kind::Reconcile => "调和",
+                                    Kind::Evict => "淘汰缓存",
+                                    _ => "回收",
+                                }
+                            )),
+                        });
                     }
                 }
-                let sig = signature(view.as_ref());
-                let changed = sig != last_sig;
-                if changed {
-                    last_sig = sig;
-                    on_event(Event::ViewChanged);
-                }
-                if changed || last_reconcile.elapsed() >= opts.reconcile_every {
-                    last_reconcile = Instant::now();
-                    match layer.reconcile() {
-                        Ok(r) => on_event(Event::Reconciled(r)),
-                        Err(e) => on_event(Event::Failed(format!("调和：{e}"))),
-                    }
-                }
-                // 读缓存：建排队的缓存副本、给读过的缓存副本续期、淘汰过期的。
-                layer.run_cache_jobs(16);
-                layer.flush_touches();
-                layer.flush_verified();
-                if last_evict.elapsed() >= opts.reclaim_every {
-                    last_evict = Instant::now();
-                    match layer.evict_expired() {
-                        Ok(n) if n > 0 => on_event(Event::Evicted(n)),
-                        Ok(_) => {}
-                        Err(e) => on_event(Event::Failed(format!("淘汰缓存：{e}"))),
-                    }
-                }
-                if last_reclaim.elapsed() >= opts.reclaim_every {
-                    last_reclaim = Instant::now();
-                    match layer.reclaim() {
-                        Ok(n) => on_event(Event::Reclaimed(n)),
-                        Err(e) => on_event(Event::Failed(format!("回收：{e}"))),
-                    }
-                }
-            }
-            // 停止前把还没写回的核对时间写回。
-            layer.flush_verified();
-            done2.store(true, Ordering::SeqCst);
-        });
+            })
+        };
         Maintainer {
-            stop,
-            done,
-            handle: Some(handle),
+            shared,
+            layer,
+            ticker: Some(ticker),
+            worker: Some(worker),
         }
     }
 
-    /// 停止并等线程结束。
+    /// 停止：取消正在做的任务，等两个线程结束。
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
         {
-            let (lock, cv) = &*self.stop;
-            *lock.lock().unwrap() = true;
-            cv.notify_all();
+            let mut st = self.shared.state.lock().unwrap();
+            st.stop = true;
+            if let Some(t) = &st.current {
+                t.request_cancel();
+            }
+            self.shared.cv.notify_all();
         }
-        if let Some(h) = self.handle.take() {
+        let joined = self.ticker.is_some();
+        for h in [self.ticker.take(), self.worker.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = h.join();
         }
-        debug_assert!(self.done.load(Ordering::SeqCst));
+        if joined {
+            // 停止前把还没写回的核对时间写回。
+            self.layer.flush_verified();
+        }
     }
 }
 
@@ -176,7 +328,7 @@ mod tests {
     use crate::placement::{LocationInfo, Policy, ReplicaRequirementClause, Selector};
     use crate::storage::ObjectStore;
     use crate::storage::managed::{Health, ManagedOptions};
-    use crate::storage::memory::{Control, MemoryStore};
+    use crate::storage::memory::{Control, MemoryStore, Op};
 
     struct HealthView(Vec<(LocationId, Arc<Health>)>);
 
@@ -285,6 +437,7 @@ mod tests {
                 move || m.clone()
             },
             view,
+            Arc::new(Tasks::default()),
             MaintenanceOptions {
                 probe_every: Duration::from_millis(20),
                 reconcile_every: Duration::from_secs(3600),
@@ -322,6 +475,7 @@ mod tests {
                 move || m.clone()
             },
             view,
+            Arc::new(Tasks::default()),
             MaintenanceOptions {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_millis(30),
@@ -340,5 +494,142 @@ mod tests {
         let t = Instant::now();
         m.stop();
         assert!(t.elapsed() < Duration::from_secs(1), "停止要及时");
+    }
+
+    /// 写一个分成几个 object 的文件，然后把策略提高到三份：调和要复制好几次。
+    fn needs_copies(layer: &DataLayer, policy: &Mutex<Policy>) -> crate::data::BlobId {
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"0123456789abcdefghij").unwrap();
+        layer.flush(id).unwrap();
+        policy.lock().unwrap().expected_placement =
+            vec![ReplicaRequirementClause::n_of(3, Selector::any())];
+        id
+    }
+
+    fn fast() -> MaintenanceOptions {
+        MaintenanceOptions {
+            probe_every: Duration::from_millis(10),
+            reconcile_every: Duration::from_millis(10),
+            reclaim_every: Duration::from_secs(3600),
+        }
+    }
+
+    #[test]
+    fn the_automatic_reconcile_is_listed_and_the_rest_of_the_loop_keeps_going() {
+        let (layer, managed, controls, view, policy) = setup(3, 1);
+        let id = needs_copies(&layer, &policy);
+        // 往第三个存储位置的写入停住：调和卡在第一次复制上。
+        controls[2].hold(Op::Put);
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            fast(),
+            |_| {},
+        );
+        controls[2].wait_held(1);
+        let running = tasks.running();
+        assert_eq!(running.len(), 1);
+        assert_eq!(
+            (running[0].kind, running[0].origin),
+            (Kind::Reconcile, Origin::Auto)
+        );
+        assert!(running[0].total() >= 3, "按 object 报进度");
+        // 手动开始的调和和它撞上，被拒绝。
+        assert!(tasks.begin(Kind::Reconcile, Origin::Manual).is_err());
+        // 巡视照常进行：读取记下的核对时间被写回元数据库。
+        assert_eq!(layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdefghij");
+        wait_for("核对时间写回", || {
+            layer.tile_detail(id, 0).unwrap().objects[0].replicas[0]
+                .verified_at
+                .is_some()
+        });
+        assert_eq!(tasks.running().len(), 1, "调和还卡着");
+        controls[2].release(Op::Put);
+        wait_for("调和做完", || {
+            tasks
+                .finished()
+                .iter()
+                .any(|f| f.kind == Kind::Reconcile && f.origin == Origin::Auto && f.ok)
+        });
+        m.stop();
+        assert_eq!(controls[2].object_count(), controls[0].object_count());
+    }
+
+    #[test]
+    fn a_reconcile_waits_for_a_manual_one_of_the_same_kind_and_then_runs() {
+        let (layer, managed, _controls, view, policy) = setup(3, 1);
+        needs_copies(&layer, &policy);
+        let tasks = Arc::new(Tasks::default());
+        // 手动开始的调和还没结束。
+        let manual = tasks.begin(Kind::Reconcile, Origin::Manual).unwrap();
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            fast(),
+            |_| {},
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(tasks.finished().is_empty(), "同种任务在跑，不做");
+        assert_eq!(tasks.running().len(), 1);
+        tasks.end(
+            &manual,
+            &Ok(Report::Reconcile(crate::data::ReconcileReport::default())),
+        );
+        wait_for("手动的结束之后自己做一次", || {
+            tasks.finished().iter().any(|f| f.origin == Origin::Auto)
+        });
+        m.stop();
+    }
+
+    #[test]
+    fn stopping_cancels_a_slow_automatic_reconcile() {
+        let (layer, managed, controls, view, policy) = setup(3, 1);
+        needs_copies(&layer, &policy);
+        // 每次调用都慢：整轮调和要好几秒。
+        for c in &controls {
+            c.set_delay(Duration::from_millis(100));
+        }
+        let tasks = Arc::new(Tasks::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let m = Maintainer::start(
+            layer,
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            fast(),
+            move |e| log.lock().unwrap().push(e),
+        );
+        wait_for("调和开始", || {
+            tasks.running().iter().any(|t| t.done() >= 1)
+        });
+        let t = Instant::now();
+        m.stop();
+        assert!(t.elapsed() < Duration::from_secs(1), "停止要及时");
+        // 它被取消了，记成取消的任务。
+        let f = tasks.finished();
+        assert!(f.iter().any(|f| f.kind == Kind::Reconcile && f.cancelled));
+        assert!(tasks.running().is_empty());
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::Reconciled(r) if r.cancelled))
+        );
     }
 }

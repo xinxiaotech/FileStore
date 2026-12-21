@@ -566,11 +566,15 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
         200
     );
-    // 等着做完的检查也记下了结果。
+    // 等着做完的检查也登记成结束的任务，记下了结果；常驻进程定期做的几种任务列出安排。
     let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
     let t = tasks();
     assert!(
-        t.starts_with("{\"running\":[],\"finished\":[],\"last_check\":{\"at\":")
+        t.starts_with(
+            "{\"running\":[],\"finished\":[{\"id\":1,\"task\":\"check\",\"origin\":\"manual\","
+        ) && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
+            && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
+            && t.contains("\"last_check\":{\"at\":")
             && t.contains("\"repair\":false,\"good\":"),
         "{t}"
     );
@@ -593,27 +597,27 @@ fn browse_upload_download_delete_and_guard_rails() {
         403
     );
     let (c, started) = http(&addr, "POST", "/api/tasks/start?task=check", &[X], b"");
-    assert_eq!((c, started.as_slice()), (200, b"{\"id\":1}".as_slice()));
+    assert_eq!((c, started.as_slice()), (200, b"{\"id\":2}".as_slice()));
     let mut done = String::new();
     for _ in 0..200 {
         done = tasks();
-        if done.contains("\"running\":[]") && done.contains("\"finished\":[{") {
+        if done.contains("\"running\":[]") && done.contains("\"id\":2,") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        done.contains("\"id\":1,\"task\":\"check\"")
+        done.contains("\"id\":2,\"task\":\"check\",\"origin\":\"manual\"")
             && done.contains("\"ok\":true,\"cancelled\":false,\"message\":\"核对 ")
             && done
                 .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
         "{done}"
     );
     let (c, started) = http(&addr, "POST", "/api/tasks/start?task=reclaim", &[X], b"");
-    assert_eq!((c, started.as_slice()), (200, b"{\"id\":2}".as_slice()));
+    assert_eq!((c, started.as_slice()), (200, b"{\"id\":3}".as_slice()));
     // 已经结束的任务取消不了。
     assert_eq!(
-        http(&addr, "POST", "/api/tasks/cancel?id=1", &[X], b"").0,
+        http(&addr, "POST", "/api/tasks/cancel?id=2", &[X], b"").0,
         404
     );
 

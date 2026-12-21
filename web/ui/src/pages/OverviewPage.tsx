@@ -1,5 +1,6 @@
 import { get } from '../api'
 import { dbCheckText, lastCheckText } from '../api/status'
+import { getTasks, taskStateText } from '../api/tasks'
 import { checkAttention, locationAttention, setIntent, useApp } from '../app'
 import { useLoad } from '../hooks'
 import type { AttentionItem, OverviewData } from '../model/overview'
@@ -18,6 +19,7 @@ async function loadProgress(): Promise<{ hasFiles: boolean; copies: number }> {
 export function OverviewPage() {
   const { status, locations, now } = useApp()
   const progress = useLoad(loadProgress, [], 10_000).data
+  const tasks = useLoad(getTasks, [], 5000).data
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now)]
@@ -51,8 +53,13 @@ export function OverviewPage() {
     cacheOnlyBytes: status.cacheOnlyBytes,
     attention,
     locations,
-    // 调和、整理、回收的状态后端还没有，不给值，视图标“未实现”。
-    tasks: [{ label: '调和' }, { label: '整理' }, { label: '回收' }, { label: '上次检查', value: lastCheckText(status.lastCheck, now) }],
+    // 整理不是后台任务（只在刷出之后顺带做），没有状态可给，视图标“未实现”。调和和回收的状态读到之前先空着。
+    tasks: [
+      { label: '调和', value: tasks ? taskStateText(tasks, 'reconcile', now) : '' },
+      { label: '整理' },
+      { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (tasks.pendingDeleteCount > 0 ? `，待删 ${tasks.pendingDeleteCount.toLocaleString()} 项` : '') : '' },
+      { label: '上次检查', value: lastCheckText(status.lastCheck, now) },
+    ],
     metadata: {
       path: status.dbPath,
       size: status.dbBytes,

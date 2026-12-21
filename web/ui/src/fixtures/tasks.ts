@@ -23,7 +23,7 @@ const quarantinedLoss: QuarantinedCopy[] = [
 ]
 
 /** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
-type FullTasks = Required<Omit<TasksData, 'manualOnly'>>
+type FullTasks = Required<TasksData>
 
 export const tasksBusy: FullTasks = {
   running: [
@@ -31,7 +31,7 @@ export const tasksBusy: FullTasks = {
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 能搬的约 8 分搬完；另有 15 GiB 要等外置盘 WD-8T 上线', paused: false },
   ],
   queued: 3,
-  idle: ['整理：空闲', '回收：下次 02:00'],
+  idle: ['整理：空闲', '回收：下次约 1 分钟后'],
   events: [
     { at: NOW - 26 * 3600_000, text: '存储位置状态有变化，开始调和' },
     { at: NOW - 25 * 3600_000, text: '调和：复制 212，移除 0，未满足 0，出错 0' },
@@ -78,14 +78,16 @@ export const tasksChecking: FullTasks = {
 }
 
 /**
- * 现在的后端给得出的：只有手动开始的任务，检查只报告、不自动修复，也给不出受影响的文件；其余各块没有。
- * 上次检查发现 3 份副本有问题，其中一个 object 没有好副本。重新规划按 object 报进度，可以取消。
+ * 现在的后端给得出的：手动开始的和常驻进程自己发起的任务，按 object、副本或记录报进度，都能取消；检查只报告、不自动修复，
+ * 也给不出受影响的文件；其余各块没有。上次检查发现 3 份副本有问题，其中一个 object 没有好副本。
  */
 export const tasksReportOnly: TasksData = {
-  running: [{ id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true }],
-  manualOnly: true,
+  running: [
+    { id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
+    { id: '9', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
+  ],
   queued: 0,
-  idle: [],
+  idle: ['淘汰缓存：下次不到 1 分钟后'],
   events: tasksBusy.events,
   check: { good: 534_818, corrupt: 2, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 0, unreachableLocations: [], autoRepair: false },
   repairPaused: [],
