@@ -1021,3 +1021,69 @@ fn a_paused_location_is_shown_and_resumed_from_the_cli() {
     let s = ok(&db, &["maintain", "quarantine", "list"], None);
     assert!(s.contains("被隔离的副本 12 份"), "{s}");
 }
+
+#[test]
+fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+        None,
+    );
+    // 都没设置：内置默认。
+    assert!(ok(&db, &["fs", "reserve"], None).contains("没有设置，用内置默认（1 GiB）"));
+    assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
+
+    // 文件系统级的设置：整个盘都保留，写不进去，错误说明是触到了保留空间。
+    assert!(ok(&db, &["fs", "reserve", "100%"], None).contains("总空间的 100%"));
+    let status = ok(&db, &["location", "status"], None);
+    assert!(
+        status.contains("文件系统级的设置：总空间的 100%"),
+        "{status}"
+    );
+    assert!(status.contains("触到保留空间"), "{status}");
+    let out = run(&db, &["file", "put", "/a.txt"], Some(b"hello"));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("存储位置 d1 触到保留空间"), "{err}");
+
+    // 存储位置自己写 0：不保留，整体替换文件系统级的设置。
+    ok(&db, &["location", "set", "d1", "--reserve", "0"], None);
+    assert!(
+        ok(&db, &["location", "status"], None).contains("保留 不保留（这个存储位置自己的设置）")
+    );
+    ok(&db, &["file", "put", "/a.txt"], Some(b"hello"));
+    assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "hello");
+
+    // 去掉自己的设置：又沿用文件系统级的。
+    ok(&db, &["location", "set", "d1", "--inherit-reserve"], None);
+    assert!(
+        !run(&db, &["file", "put", "/b.txt"], Some(b"x"))
+            .status
+            .success()
+    );
+    ok(&db, &["fs", "reserve", "--builtin"], None);
+    ok(&db, &["file", "put", "/b.txt"], Some(b"x"));
+
+    // 写错了的不改任何东西。
+    for bad in [
+        &["fs", "reserve", "5 parsecs"][..],
+        &["location", "set", "d1", "--reserve", "101%"],
+    ] {
+        let out = run(&db, bad, None);
+        assert!(!out.status.success(), "{bad:?}");
+    }
+    assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
+}

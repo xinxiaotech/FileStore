@@ -8,6 +8,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::DesiredState;
 use filestore_core::policy_store;
+use filestore_core::reserve::{self, Reserve};
 use filestore_core::storage::{Config, builtin_drivers};
 
 use crate::cli::*;
@@ -119,6 +120,22 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                     r.count,
                     r.spread_by.as_deref().unwrap_or("（不限）")
                 );
+            }
+        }
+        FsCommand::Reserve { value, builtin } => {
+            let meta = open_meta(db, true)?;
+            if let Some(v) = value {
+                let r = Reserve::parse(&v)?;
+                reserve::set_global(&meta, Some(r)).map_err(|e| e.to_string())?;
+            } else if builtin {
+                reserve::set_global(&meta, None).map_err(|e| e.to_string())?;
+            }
+            match reserve::global(&meta).map_err(|e| e.to_string())? {
+                Some(r) => println!("文件系统级的保留空间：{}", r.describe()),
+                None => println!(
+                    "文件系统级的保留空间：没有设置，用内置默认（{}）",
+                    reserve::BUILTIN_RESERVE.describe()
+                ),
             }
         }
         FsCommand::Policy {
@@ -278,8 +295,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             clear_tags,
             desired,
             no_fallback,
+            reserve,
+            inherit_reserve,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
+            let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
             let desired = desired
                 .map(|i| {
                     locations::parse_desired(&i)
@@ -306,6 +326,9 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
                 }
                 None => {}
+            }
+            if reserve.is_some() || inherit_reserve {
+                locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;
             }
         }
     }

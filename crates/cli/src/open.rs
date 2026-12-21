@@ -138,7 +138,34 @@ pub(crate) fn print_locations(o: &Opened) {
         m.probe();
     }
     use filestore_core::placement::Locations;
+    use filestore_core::reserve::{resolve, size_text};
+    let records = locations::list(&o.meta).unwrap_or_default();
+    let global = filestore_core::reserve::global(&o.meta).ok().flatten();
     for l in o.live.locations() {
+        let own = records
+            .iter()
+            .find(|r| r.id == l.id)
+            .and_then(|r| r.reserve);
+        let (setting, layer) = resolve(own, global);
+        let reserve = format!(
+            "  保留 {}（{}{}）{}",
+            if l.reserve == 0 {
+                "不保留".to_string()
+            } else {
+                size_text(l.reserve)
+            },
+            layer.label(),
+            if setting.percent.is_some() {
+                format!("：{}", setting.describe())
+            } else {
+                String::new()
+            },
+            if l.reserve_hit() {
+                "，触到保留空间：暂不接收新数据"
+            } else {
+                ""
+            }
+        );
         let h = o
             .attached
             .managed
@@ -147,7 +174,7 @@ pub(crate) fn print_locations(o: &Opened) {
             .map(|(_, m)| m.health());
         let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
         println!(
-            "{}  {}  {}  总 {}  可用 {}{}",
+            "{}  {}  {}  总 {}  可用 {}{reserve}{}",
             l.name,
             if l.observed == filestore_core::placement::ObservedState::Online {
                 "在线"
