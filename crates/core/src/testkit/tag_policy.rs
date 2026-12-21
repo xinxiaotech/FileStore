@@ -25,6 +25,11 @@ impl Locations for Fixed {
 
 /// 两个 `tier=hdd`、一个 `tier=ssd` 的存储位置。
 fn world() -> (Arc<Meta>, Fs) {
+    let (meta, fs, _) = world_with_locations();
+    (meta, fs)
+}
+
+fn world_with_locations() -> (Arc<Meta>, Fs, Vec<LocationInfo>) {
     let meta = Arc::new(Meta::open_memory().unwrap());
     meta.init_tile_size(16).unwrap();
     let clock = ManualClock::new(Timestamp(1_000_000));
@@ -34,7 +39,9 @@ fn world() -> (Arc<Meta>, Fs) {
         let id = LocationId([i as u8 + 1; 16]);
         let (store, _) = MemoryStore::standalone(None);
         stores.push((id, Arc::new(store)));
-        infos.push(LocationInfo::new(id, &format!("loc{i}")).tag("tier", tier));
+        let mut info = LocationInfo::new(id, &format!("loc{i}")).tag("tier", tier);
+        info.free = Some(1 << 30);
+        infos.push(info);
     }
     let options = Options {
         max_object_size: 6,
@@ -43,9 +50,9 @@ fn world() -> (Arc<Meta>, Fs) {
     let data = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
         .unwrap()
         .with_policy(Arc::new(TagPolicy::new(meta.clone())))
-        .with_locations(Arc::new(Fixed(infos)));
+        .with_locations(Arc::new(Fixed(infos.clone())));
     let fs = Fs::new(meta.clone(), Arc::new(data), Arc::new(clock)).unwrap();
-    (meta, fs)
+    (meta, fs, infos)
 }
 
 /// 一个 blob 的持久副本所在的层（`hdd`、`ssd`）。
@@ -171,4 +178,112 @@ fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
     assert_eq!(tiers(&meta, hot_blob), set(&["hdd"]));
     assert_eq!(tiers(&meta, plain), set(&["ssd"]));
     assert_eq!(tiers(&meta, orphan), set(&["ssd"]));
+}
+
+#[test]
+fn a_preview_tells_what_reconcile_then_does() {
+    use crate::policy_preview::preview_change;
+    let (meta, fs, locations) = world_with_locations();
+    let root = Ctx::root();
+    let hdd = one_on(&meta, "机械盘一份", "hdd");
+    let ssd = one_on(&meta, "固态盘一份", "ssd");
+    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    let cli = TagOrigin::new(Entry::Cli);
+    let mut blobs = Vec::new();
+    for (name, tag) in [("a", Some("热")), ("b", Some("热")), ("c", None)] {
+        let ino = fs.create(&root, ROOT, name, 0o644, 0).unwrap().ino;
+        fs.write(&root, ino, 0, b"0123456789").unwrap();
+        fs.flush(ino).unwrap();
+        if let Some(v) = tag {
+            fs.set_tag(&root, ino, "类型", v, XattrFlag::Any, &cli)
+                .unwrap();
+        }
+        blobs.push(fs.blob_of(ino).unwrap().unwrap());
+    }
+    // 没有数据的文件策略也会变，只是不用复制。
+    let empty = fs.create(&root, ROOT, "empty", 0o644, 0).unwrap().ino;
+    fs.set_tag(&root, empty, "类型", "热", XattrFlag::Any, &cli)
+        .unwrap();
+    fs.data.wait_background_writes();
+    replan(&fs);
+    let add = ConfigChange::AddBinding {
+        condition: vec![("类型".into(), "热".into())],
+        parts: placement(ssd),
+    };
+    let p = preview_change(&meta, &locations, None, &add).unwrap();
+    assert_eq!(p.files, 3);
+    assert!(p.copy_bytes > 0);
+    assert_eq!(p.copy_bytes, p.reclaim_bytes);
+    assert!(
+        p.routes
+            .iter()
+            .all(|r| r.to == "loc2" && r.from.as_deref() != Some("loc2"))
+    );
+    assert!(p.reclaim_from.iter().all(|(l, _)| l != "loc2"));
+    assert!(p.short.is_empty() && p.fewer.is_none() && p.conflicts.is_empty());
+    // 照着做：预览里要复制的数据正是调和之后多出来的。
+    let stored = |tier: &str| -> u64 {
+        meta.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(o.stored_size), 0) FROM replica r
+                 JOIN object o ON o.object_id=r.object_id
+                 WHERE r.location_id=?1 AND r.expire_at IS NULL",
+                params![vec![if tier == "ssd" { 3u8 } else { 1u8 }; 16]],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })
+        .unwrap()
+    };
+    assert_eq!(stored("ssd"), 0);
+    policy_store::change(&meta, &add).unwrap();
+    fs.data.reconcile().unwrap();
+    assert_eq!(stored("ssd"), p.copy_bytes);
+    assert_eq!(tiers(&meta, blobs[2]), set(&["hdd"]));
+
+    // 删掉这条绑定：同样的文件回到机械盘。
+    let id = policy_store::config(&meta).unwrap().bindings[0].id;
+    let p = preview_change(&meta, &locations, None, &ConfigChange::DeleteBinding(id)).unwrap();
+    assert_eq!((p.files, p.reclaim_bytes), (3, stored("ssd")));
+    // 被引用的副本要求不能删，预览和保存一样报错。
+    assert!(
+        preview_change(
+            &meta,
+            &locations,
+            None,
+            &ConfigChange::DeleteRequirement(ssd)
+        )
+        .is_err()
+    );
+    // 改名不改条目：没有文件的策略变。
+    let rename = ConfigChange::UpdateRequirement {
+        id: ssd,
+        name: "快".into(),
+        clauses: vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("tier", "ssd"),
+        )],
+    };
+    assert_eq!(
+        preview_change(&meta, &locations, None, &rename)
+            .unwrap()
+            .files,
+        0
+    );
+    // 两份都要放在固态盘上：凑不出来，列为矛盾；持久副本不会变少。
+    let two = ConfigChange::UpdateRequirement {
+        id: ssd,
+        name: "固态盘一份".into(),
+        clauses: vec![ReplicaRequirementClause::n_of(
+            2,
+            Selector::tag("tier", "ssd"),
+        )],
+    };
+    let p = preview_change(&meta, &locations, None, &two).unwrap();
+    assert_eq!((p.files, p.copy_bytes), (3, 0));
+    assert_eq!(
+        p.conflicts,
+        ["预期位置的条目“2 份，放在 tier=ssd”按现在的存储位置凑不满：要 2 份，只凑得出 1 份"],
+        "{:?}",
+        p.lines()
+    );
 }

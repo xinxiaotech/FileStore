@@ -7,6 +7,7 @@ pub mod maintenance;
 pub mod meta;
 pub mod naming;
 pub mod placement;
+pub mod policy_preview;
 pub mod policy_store;
 pub mod reserve;
 pub mod storage;
