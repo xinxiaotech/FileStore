@@ -9,6 +9,7 @@ pub mod naming;
 pub mod placement;
 pub mod policy_store;
 pub mod storage;
+pub mod tasks;
 mod util;
 
 #[cfg(test)]

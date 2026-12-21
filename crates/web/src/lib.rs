@@ -11,7 +11,7 @@ mod files_api;
 mod http;
 mod json;
 mod mounts_api;
-pub mod tasks_api;
+mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo, MountStatus};
 
@@ -59,8 +59,8 @@ pub struct Services {
     pub stop: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 这次启动以来最近一次检查元数据库的结果。
     pub db_check: Mutex<Option<admin_api::DbCheck>>,
-    /// 手动执行的维护任务：进行中的、最近结束的，和上次检查的结果。
-    pub tasks: Arc<tasks_api::Tasks>,
+    /// 后台任务的登记处：进行中的、最近结束的。常驻进程创建，和命令行接口共用。
+    pub tasks: Arc<filestore_core::tasks::Tasks>,
 }
 
 pub struct Server {
@@ -558,8 +558,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/policy" => policy(svc, req),
         "/api/maintain" => {
             need_post(req)?;
-            let kind =
-                tasks_api::Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))?;
+            let kind = tasks_api::parse_kind(req)?;
             let msg = tasks_api::run_blocking(svc, kind)?;
             Ok(Response::json(
                 200,

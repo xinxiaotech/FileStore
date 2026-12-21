@@ -226,6 +226,8 @@ pub(crate) fn start_daemon(
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let events = Arc::new(filestore_web::Events::default());
+    // 后台任务的登记处：不开网页界面时也有，常驻进程和命令行接口共用。
+    let tasks = Arc::new(filestore_core::tasks::Tasks::default());
     let log = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
@@ -275,7 +277,7 @@ pub(crate) fn start_daemon(
                 verify: Default::default(),
                 stop: Some(stop),
                 db_check: Default::default(),
-                tasks: Default::default(),
+                tasks: tasks.clone(),
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
