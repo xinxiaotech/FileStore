@@ -1284,4 +1284,66 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
         post("/api/quarantine/delete?all=1&until=99999999999999&location=d1"),
         (200, "{\"deleted\":0,\"files\":0,\"bytes\":0}".to_string())
     );
+
+    // 把 d1 里的 object 文件改坏，做一次带修复的检查：它被隔离。
+    let mut stack = vec![dir.path().join("d1").join("object")];
+    let mut files = Vec::new();
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    assert_eq!(files.len(), 1, "{files:?}");
+    let victim = &files[0];
+    let object = victim.file_name().unwrap().to_str().unwrap().to_string();
+    let mut bytes = std::fs::read(victim).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(victim, &bytes).unwrap();
+    assert_eq!(post("/api/maintain?task=repair").0, 200);
+    let last = get("/api/tasks");
+    assert!(
+        last.contains("\"repair\":true")
+            && last.contains("\"corrupt\":1")
+            && last.contains("\"repaired\":1"),
+        "{last}"
+    );
+    let list = get("/api/quarantine");
+    let d1 = String::from_utf8(http(&addr, "GET", "/api/locations", &[], b"").1).unwrap();
+    assert!(d1.contains("\"quarantined_count\":1"), "{d1}");
+    assert!(
+        list.starts_with("{\"count\":1,\"bytes\":")
+            && list.contains("\"missing_count\":0,\"blocked_count\":1")
+            && list.contains(&format!("\"object_id\":\"{object}\",\"location\":\"d1\""))
+            && list.contains("\"file\":\"/a.bin\",\"file_count\":1,\"reason\":\"corrupt\"")
+            && list.contains("\"refill\":\"blocked\""),
+        "{list}"
+    );
+    assert!(get("/api/status").contains("\"quarantined_count\":1"));
+    assert!(
+        get("/api/file/tile?path=/a.bin&index=0").contains("\"quarantined\":[{\"location\":\"d1\""),
+    );
+    // 读取用好的那份；被隔离的文件不动。
+    assert_eq!(
+        http(&addr, "GET", "/api/download?path=/a.bin", &[], b"").1,
+        vec![7u8; 500]
+    );
+    assert_eq!(std::fs::read(victim).unwrap(), bytes);
+    // 按列表里的 id 删除：文件交给待删除。
+    let id = list
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        post(&format!("/api/quarantine/delete?ids={id}")),
+        (200, "{\"deleted\":1,\"files\":1,\"bytes\":500}".to_string())
+    );
+    assert!(get("/api/quarantine").starts_with("{\"count\":0,"));
+    assert!(get("/api/status").contains("\"quarantined_count\":0"));
 }

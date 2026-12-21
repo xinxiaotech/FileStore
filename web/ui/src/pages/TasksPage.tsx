@@ -12,7 +12,7 @@ import { TasksView } from '../views/TasksView'
 /** 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮。 */
 const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction }> = {
   check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check' },
-  repair: { name: '检查并修复', desc: '逐个副本核对，移除另有好副本的有问题的副本记录' },
+  repair: { name: '检查并修复', desc: '逐个副本核对，隔离另有好副本的有问题的副本' },
   reconcile: { name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', action: 'replan' },
   reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim' },
   evict: { name: '淘汰缓存', desc: '移走过期的缓存副本' },

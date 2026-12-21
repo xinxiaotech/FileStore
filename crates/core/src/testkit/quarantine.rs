@@ -479,3 +479,111 @@ fn deleting_all_can_be_limited_to_one_location_and_to_what_was_listed() {
     m.check_consistent().unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
 }
+
+// ---- 检查时修复 ----
+
+/// 写两个 object（各两份），返回按检查的顺序（object id、存储位置）排好的副本。
+fn two_objects(m: &Multi) -> Vec<(ObjectId, LocationId)> {
+    one_object(m);
+    one_object(m);
+    m.replicas()
+        .into_iter()
+        .flat_map(|(o, locs)| locs.into_iter().map(move |l| (o, l)))
+        .collect()
+}
+
+#[test]
+fn a_replica_that_reads_fine_again_before_the_repair_is_not_quarantined() {
+    let m = Multi::new(2, copies(2));
+    let rows = two_objects(&m);
+    let (object, loc) = rows[0];
+    let control = &m.controls[Multi::index_of(loc)];
+    let original = control.read_directly(object).unwrap();
+    control.overwrite_directly(object, b"garbage".to_vec());
+    // 扫描读过它之后、修复之前，文件又好了（例如一时读错）。
+    let r = m
+        .layer
+        .check_with(true, &mut |done, _| {
+            if done == 1 {
+                control.overwrite_directly(object, original.clone());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(r.corrupt, vec![(object, loc)], "扫描时是坏的");
+    assert_eq!(r.repaired, 0, "修复前重新读一遍，好了就不隔离");
+    assert!(m.quarantined().is_empty());
+    assert_eq!(m.replicas()[&object].len(), 2);
+}
+
+#[test]
+fn nothing_is_quarantined_when_the_good_replica_cannot_be_read_at_repair_time() {
+    let m = Multi::new(2, copies(2));
+    let rows = two_objects(&m);
+    let (object, bad) = rows[0];
+    let good = rows[1].1;
+    assert_eq!(rows[1].0, object);
+    m.controls[Multi::index_of(bad)].overwrite_directly(object, b"garbage".to_vec());
+    // 好的那份在扫描时通过了，之后它所在的存储位置离线：修复时找不到当下通过的副本。
+    let r = m
+        .layer
+        .check_with(true, &mut |done, _| {
+            if done == 2 {
+                m.set_offline(Multi::index_of(good), true);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(r.corrupt, vec![(object, bad)]);
+    assert!(r.lost.is_empty());
+    assert_eq!(r.repaired, 0);
+    assert!(m.quarantined().is_empty());
+}
+
+#[test]
+fn a_bad_replica_of_an_object_without_durable_replicas_is_only_reported() {
+    let m = Multi::new(2, copies(2));
+    let (id, object, locs) = one_object(&m);
+    // 两份都是缓存副本（例如写缓存还没转存），其中一份坏了。
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET expire_at=?1",
+                rusqlite::params![(m.clock.now().0 + 1_000_000) as i64],
+            )?)
+        })
+        .unwrap();
+    m.controls[Multi::index_of(locs[0])].overwrite_directly(object, b"garbage".to_vec());
+    let r = m.layer.check(true).unwrap();
+    assert_eq!(r.corrupt, vec![(object, locs[0])]);
+    assert_eq!(r.repaired, 0);
+    assert!(m.quarantined().is_empty());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_bad_durable_replica_is_quarantined_when_the_good_one_is_a_cache_replica() {
+    let m = Multi::new(3, copies(2));
+    let (id, object, locs) = one_object(&m);
+    // 好的那份是缓存副本，坏的是持久副本：隔离坏的，留下的缓存副本受保底份数保护。
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET expire_at=?1 WHERE location_id=?2",
+                rusqlite::params![(m.clock.now().0 + 1000) as i64, locs[1].0.as_slice()],
+            )?)
+        })
+        .unwrap();
+    m.controls[Multi::index_of(locs[0])].overwrite_directly(object, b"garbage".to_vec());
+    assert_eq!(m.layer.check(true).unwrap().repaired, 1);
+    assert_eq!(m.quarantined().len(), 1);
+    m.clock.advance(Duration::from_secs(3600));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0, "唯一算数的副本不淘汰");
+    // 调和从缓存副本补出两份持久副本（不放在被隔离的那个存储位置上）。
+    m.layer.reconcile().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    let now: Vec<LocationId> = m.replicas()[&object].iter().copied().collect();
+    assert!(!now.contains(&locs[0]));
+    let s = m.layer.placement_status(id).unwrap();
+    assert!(s.clauses[0].have >= 1);
+}

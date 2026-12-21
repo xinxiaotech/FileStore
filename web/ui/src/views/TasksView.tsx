@@ -136,7 +136,7 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
                 </Note>
               )}
               {c.autoRepair === false && badCopies > 0 && (
-                <Note kind="warn">{`有 ${badCopies.toLocaleString()} 份副本损坏或丢失，没有动它们。object 另有好副本的，数据还读得出；命令行的 maintain check --repair 会移除这类有问题的副本的记录，之后由调和补回来。`}</Note>
+                <Note kind="warn">{`有 ${badCopies.toLocaleString()} 份副本损坏或丢失，没有动它们。object 另有好副本的，数据还读得出；命令行的 maintain check --repair 会隔离这类有问题的副本，之后由调和从好的副本补一份。`}</Note>
               )}
               {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
               {paused.map((p) => (

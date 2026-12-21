@@ -222,7 +222,8 @@ pub enum MaintainCommand {
     Reconcile,
     /// 逐个副本核对大小和校验和，找出丢失和损坏的副本
     Check {
-        /// 移除有问题的副本记录（另有好副本时才移除），之后调和会补回来
+        /// 隔离有问题的副本（这个 object 另有一份当下核对通过的副本时才隔离，没有持久副本的只报告）：
+        /// 它不再算数，记录和文件留着，用 maintain quarantine 查看和删除；之后调和从好的副本补一份
         #[arg(long)]
         repair: bool,
     },

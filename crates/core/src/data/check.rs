@@ -1,16 +1,18 @@
 //! 检查：逐个副本读出来核对大小和校验和，找出丢失和损坏的副本；可选修复。
 //!
-//! 修复只移除有问题的副本记录（物理文件交给待删除表），并且只在该 object 另有一份
-//! 本次核对通过的副本时才这么做；之后调和器会从好的副本补回来。
-//! 没有任何好副本的 object 报告为丢失，不改动任何记录。
-//! 接入不上的存储位置上的副本无法核对，只计数。
+//! 修复把有问题的副本标为隔离：它不再算数，记录和文件留着，等用户确认后删除；之后调和器
+//! 从好的副本补一份。隔离之前重新读一次这份副本，并且要这个 object 另有一份当下核对通过的
+//! 副本，才动手。没有任何好副本的 object 报告为丢失，不改动任何记录；没有持久副本的 object
+//! 上的坏缓存副本也只报告。接入不上的存储位置上的副本无法核对，只计数。
+//! 已经被隔离的副本不再核对。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::params;
 
+use super::quarantine::QuarantineReason;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, to16, ts};
+use super::{DataError, DataLayer, is_intact, replica_locations, to16, ts};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,7 +29,7 @@ pub struct CheckReport {
     pub unreachable: usize,
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object：数据已经丢失。
     pub lost: Vec<ObjectId>,
-    /// 修复时移除的副本记录数。
+    /// 修复时隔离的副本数。
     pub repaired: usize,
     /// 没能核对的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
@@ -47,6 +49,7 @@ pub struct LastCheck {
     pub missing: usize,
     pub unreachable: usize,
     pub lost: usize,
+    /// 这次检查隔离的副本数；不修复的检查是 0。
     pub repaired: usize,
     pub unreachable_at: Vec<LocationId>,
 }
@@ -190,6 +193,8 @@ impl DataLayer {
             Ok(v)
         })?;
         let mut report = CheckReport::default();
+        // 有问题的副本所属 object 的大小和校验和：修复前重新核对要用。
+        let mut expected: HashMap<ObjectId, (u64, u32)> = HashMap::new();
         // 每个 object：好副本数、接入不上的副本数。
         let mut tally: BTreeMap<ObjectId, (usize, usize)> = BTreeMap::new();
         let total = rows.len();
@@ -212,8 +217,14 @@ impl DataLayer {
                     entry.0 += 1;
                     report.good += 1;
                 }
-                ReplicaCheck::Corrupt => report.corrupt.push((object, loc)),
-                ReplicaCheck::Missing => report.missing.push((object, loc)),
+                ReplicaCheck::Corrupt => {
+                    report.corrupt.push((object, loc));
+                    expected.insert(object, (size, sum));
+                }
+                ReplicaCheck::Missing => {
+                    report.missing.push((object, loc));
+                    expected.insert(object, (size, sum));
+                }
                 // 暂时读不出来（离线、超时等）：不下结论。
                 _ => {
                     report.unreachable += 1;
@@ -233,7 +244,6 @@ impl DataLayer {
             }
         }
         if repair {
-            let due = ts(self.clock.now().plus(self.options.gc_grace));
             let bad: Vec<(ObjectId, LocationId)> = report
                 .missing
                 .iter()
@@ -241,26 +251,78 @@ impl DataLayer {
                 .filter(|(o, _)| tally[o].0 > 0)
                 .copied()
                 .collect();
+            // 每个 object 现在核对通过的那份副本在哪；找不到是 `None`。一个 object 只找一次。
+            let mut good_at: HashMap<ObjectId, Option<LocationId>> = HashMap::new();
             for (object, loc) in bad {
-                let removed = self.meta.with(|c| {
-                    let tx = c.transaction()?;
-                    let n = tx.execute(
-                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
-                        params![object.0.as_slice(), loc.0.as_slice()],
-                    )?;
-                    if n > 0 {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
-                             VALUES(?1, ?2, ?3, 0)",
-                            params![object.0.as_slice(), loc.0.as_slice(), due],
-                        )?;
+                let (size, sum) = expected[&object];
+                // 重新读一次：扫描可能过去很久了，那时的结论可能只是一时读错。
+                let reason = match self.check_replica(object, loc, size, sum) {
+                    ReplicaCheck::Corrupt => QuarantineReason::Corrupt,
+                    ReplicaCheck::Missing => QuarantineReason::Missing,
+                    _ => continue,
+                };
+                let good = match good_at.get(&object) {
+                    Some(g) => *g,
+                    None => {
+                        let g = self.passing_replica(object, size, sum)?;
+                        good_at.insert(object, g);
+                        g
                     }
-                    tx.commit()?;
-                    Ok(n)
-                })?;
-                report.repaired += removed;
+                };
+                let Some(good) = good else {
+                    continue;
+                };
+                report.repaired += self.quarantine(object, loc, reason, good)?;
             }
+            self.flush_verified();
         }
         Ok(report)
+    }
+
+    /// `object` 现在核对通过的一份副本所在的存储位置，持久副本先试。没有持久副本的 object
+    /// 不找：它上面的坏副本只报告，不隔离。
+    fn passing_replica(
+        &self,
+        object: ObjectId,
+        size: u64,
+        checksum: u32,
+    ) -> Result<Option<LocationId>, DataError> {
+        let mut replicas = self.meta.with(|c| replica_locations(c, object))?;
+        if replicas.iter().all(|r| r.cache) {
+            return Ok(None);
+        }
+        replicas.sort_by_key(|r| r.cache);
+        Ok(replicas
+            .into_iter()
+            .map(|r| r.loc)
+            .find(|loc| self.check_replica(object, *loc, size, checksum) == ReplicaCheck::Ok))
+    }
+
+    /// 把 `loc` 上那份副本标为隔离，前提是 `good` 上那份还记着、还算数。返回隔离了几份（0 或 1）。
+    /// 不动存储位置里的文件，也不登记待删除：文件留到用户确认删除。
+    fn quarantine(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        reason: QuarantineReason,
+        good: LocationId,
+    ) -> Result<usize, DataError> {
+        let now = ts(self.clock.now());
+        self.meta.with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET quarantined_at=?3, quarantine_reason=?4
+                 WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL
+                   AND EXISTS (SELECT 1 FROM replica g
+                               WHERE g.object_id=?1 AND g.location_id=?5
+                                 AND g.quarantined_at IS NULL)",
+                params![
+                    object.0.as_slice(),
+                    loc.0.as_slice(),
+                    now,
+                    reason.name(),
+                    good.0.as_slice()
+                ],
+            )?)
+        })
     }
 }

@@ -367,7 +367,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let layer = open_layer(db, Need::Data)?;
             let r = layer.check(repair).map_err(|e| e.to_string())?;
             println!(
-                "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已移除记录 {}",
+                "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -380,6 +380,11 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
             for o in &r.lost {
                 println!("  已丢失：object {o}");
+            }
+            if r.repaired > 0 {
+                println!(
+                    "已隔离的副本不再算数，调和会从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除"
+                );
             }
             if !r.lost.is_empty() {
                 return Err("有 object 的所有副本都已丢失".into());
