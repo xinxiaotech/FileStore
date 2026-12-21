@@ -42,7 +42,7 @@ export interface MountsData {
   /** WebDAV 的地址，没开就是 null；不能挂载时提示可以改用它。 */
   webdav?: string | null
   mounts: MountRow[]
-  /** 挂载列表是否存在本机配置里（记得被外部卸载的挂载、用于开机自动挂载）；后端还没有时不给。 */
+  /** 挂载列表是否存在本机配置里（常驻进程重启后还在、用于开机自动挂载）；后端还没有时不给，这时列表只在常驻进程运行期间有。 */
   persisted?: boolean
   form: MountForm
   /** loading：正在读这个目录；error：读不了的原因（entries 仍是上一个读到的目录）。 */

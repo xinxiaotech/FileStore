@@ -5,7 +5,7 @@ import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, readO
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftFsNow, draftFsNowNotes, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
-import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
+import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsNow, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
@@ -158,6 +158,7 @@ const stories: Story[] = [
   { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回也认不出；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog copies={tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
+  { id: 'mnt-now', group: '挂载', title: '现在的后端：列表不存盘', desc: '后端现在给得出的样子：被外部卸载的挂载留在列表里，可以重新挂载或清除记录，但列表只在常驻进程运行期间有；把列表存进本机配置、开机自动挂载标“未实现”，df 的口径待决定。', el: <MountsStory data={mountsNow} /> },
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
   { id: 'mnt-win', group: '挂载', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
   { id: 'mnt-mac', group: '挂载', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },

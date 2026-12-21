@@ -22,6 +22,14 @@ export const mountsData: MountsData = {
   },
 }
 
+/** 现在的后端：列表只在常驻进程运行期间有，开机自动挂载和 df 的口径都不给。 */
+export const mountsNow: MountsData = {
+  ...mountsData,
+  mounts: mountsData.mounts.map(({ mountpoint, subtree, readOnly, allowOther, status }) => ({ mountpoint, subtree, readOnly, allowOther, status })),
+  persisted: undefined,
+  form: { mountpoint: '/mnt/archive', subtree: '/档案', readOnly: false, allowOther: false },
+}
+
 /** 还没有挂载：表单从空的子目录开始（挂整个文件系统），/mnt 下也没有被占用的目录。 */
 export const mountsEmpty: MountsData = {
   ...mountsData,

@@ -111,7 +111,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
           )}
           {d.persisted == null ? (
             <p className="muted" style={{ margin: '12px 0 0' }}>
-              状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新。常驻进程退出时卸载全部挂载。 <Pending state="未实现">记住挂载列表：被外部卸载的留在列表里（重新挂载、清除记录），开机自动挂载</Pending>
+              状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。常驻进程退出时卸载全部挂载，列表也随之清空。 <Pending state="未实现">把挂载列表存进本机配置（常驻进程重启后还在），开机自动挂载</Pending>
             </p>
           ) : (
             <p className="muted" style={{ margin: '12px 0 0' }}>
