@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::multi_location::{Multi, lid, spare_selector};
-use crate::data::{BlobId, DataError, QuarantineReason, QuarantineSelection};
+use crate::data::{BlobId, DataError, FallbackReason, QuarantineReason, QuarantineSelection};
 use crate::placement::{
     CacheRequirement, DesiredState, MinCopies, Policy, ReplicaRequirementClause, Selector,
 };
@@ -417,4 +417,49 @@ fn expire_of(m: &Multi, loc: LocationId) -> Option<i64> {
             )?)
         })
         .unwrap()
+}
+
+#[test]
+fn the_placement_status_lists_fallback_replicas_and_says_why() {
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    m.set_offline(1, true);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!(s.fallback_object_count, 1);
+    assert_eq!(
+        s.fallback_reason,
+        Some(FallbackReason::Unavailable(vec![lid(1)]))
+    );
+    let on_spare: Vec<_> = s.replicas.iter().filter(|r| r.fallback).collect();
+    assert_eq!(on_spare.len(), 1);
+    assert!(on_spare[0].cache && on_spare[0].location == lid(2));
+    // 备用副本也算进保底份数，算作缓存副本补上的那一份。
+    assert_eq!((s.min_copies.have, s.min_copies.cache), (2, 1));
+    assert_eq!(m.layer.fallback_objects().unwrap(), (1, 6));
+    // 存储结构里每份副本也标出来。
+    let tile = m.layer.tile_detail(id, 0).unwrap();
+    assert!(
+        tile.objects[0]
+            .replicas
+            .iter()
+            .any(|r| r.fallback && r.location == lid(2))
+    );
+
+    // 预期位置补上、还没淘汰：等下一次淘汰。
+    m.set_offline(1, false);
+    m.layer.reconcile().unwrap();
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!(s.fallback_reason, Some(FallbackReason::Settled));
+    m.layer.evict_expired().unwrap();
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!((s.fallback_object_count, s.fallback_reason), (0, None));
+    assert_eq!(m.layer.fallback_objects().unwrap(), (0, 0));
+
+    // 按配置就凑不够。
+    m.set_policy(expected(1, 2));
+    let (id, r) = write(&m, b"ghijkl");
+    r.unwrap();
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!(s.fallback_reason, Some(FallbackReason::ByConfiguration));
 }

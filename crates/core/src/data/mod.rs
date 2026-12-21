@@ -39,7 +39,7 @@ pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
 pub use inspect::{
-    BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus,
+    BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
 pub use quarantine::{

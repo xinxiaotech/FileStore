@@ -191,6 +191,17 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
     ok(&db, &["blob", "write", &id], Some(b"hello"));
     assert_eq!((count_objects(&disks[0]), count_objects(&disks[1])), (1, 1));
     assert_eq!(ok(&db, &["blob", "read", &id], None), "hello");
+    // 存储位置的用量和维护状态里看得到备用副本。
+    let usage: String = ["d0", "d1"]
+        .iter()
+        .map(|n| ok(&db, &["location", "usage", n], None))
+        .collect();
+    assert!(usage.contains("备用副本 1（5 字节）"), "{usage}");
+    let status = ok(&db, &["maintain", "status"], None);
+    assert!(
+        status.contains("1 个 object（5 字节）有副本临时放在备用存储位置上"),
+        "{status}"
+    );
     // 写错的不保存；空串表示不用。
     assert!(
         !run(&db, &["fs", "policy", "--fallback", "spare"], None)

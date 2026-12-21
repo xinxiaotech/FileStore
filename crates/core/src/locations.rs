@@ -329,6 +329,10 @@ pub struct Occupancy {
     pub quarantined_count: usize,
     /// 这些被隔离的副本所属 object 的字节数（文件丢失的也按 object 的大小算）。
     pub quarantined_bytes: u64,
+    /// 其中备用副本的数目：因为预期位置和写缓存凑不够保底份数而临时放在这里的缓存副本。
+    pub fallback_replica_count: usize,
+    /// 这些备用副本占的字节数。
+    pub fallback_replica_bytes: u64,
 }
 
 pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
@@ -359,6 +363,13 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
             params![loc],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let (fallback, fallback_bytes): (i64, i64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
+             JOIN object o ON o.object_id = r.object_id
+             WHERE r.location_id=?1 AND r.quarantined_at IS NULL AND r.fallback=1",
+            params![loc],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let pending: i64 = c.query_row(
             "SELECT COUNT(*) FROM gc_queue WHERE location_id=?1",
             params![loc],
@@ -372,6 +383,8 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
             pending_delete_count: pending as usize,
             quarantined_count: quarantined as usize,
             quarantined_bytes: quarantined_bytes as u64,
+            fallback_replica_count: fallback as usize,
+            fallback_replica_bytes: fallback_bytes as u64,
         })
     })?)
 }
@@ -881,6 +894,24 @@ mod tests {
         let ob = occupancy(&meta, "b").unwrap();
         assert_eq!((ob.replica_count, ob.only_copy_count), (2, 1));
         assert_eq!(ob.quarantined_count, 0);
+        assert_eq!(ob.fallback_replica_count, 0);
+        // b 上 2 号的那份是备用副本：另外数出来，仍算在副本里。
+        meta.with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET expire_at=5, fallback=1 WHERE location_id=?1 AND object_id=?2",
+                params![rb.id.0.as_slice(), [2u8; 16].as_slice()],
+            )?)
+        })
+        .unwrap();
+        let ob = occupancy(&meta, "b").unwrap();
+        assert_eq!(ob.replica_count, 2);
+        assert_eq!(
+            (ob.fallback_replica_count, ob.fallback_replica_bytes),
+            (1, 4)
+        );
+        assert_eq!(occupancy(&meta, "a").unwrap().fallback_replica_count, 0);
+        meta.with(|c| Ok(c.execute("UPDATE replica SET expire_at=NULL, fallback=0", [])?))
+            .unwrap();
 
         // 概况：1 号只有一份持久副本；被隔离的另外计数。
         let v = overview(&meta, 2).unwrap();

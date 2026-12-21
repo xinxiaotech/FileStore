@@ -210,10 +210,12 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let meta = open_meta(db, true)?;
             let o = locations::occupancy(&meta, &name).map_err(|e| e.to_string())?;
             println!(
-                "副本 {}，其中只有这一份的 object {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
+                "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
                 o.replica_count,
                 o.only_copy_count,
                 o.only_copy_bytes,
+                o.fallback_replica_count,
+                o.fallback_replica_bytes,
                 o.pending_delete_count,
                 o.quarantined_count
             );
@@ -329,6 +331,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节",
                 v.object_count, v.object_bytes
             );
+            // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
+            let (fallback, fallback_bytes) = o.layer.fallback_objects().unwrap_or_default();
+            if fallback > 0 {
+                println!(
+                    "{fallback} 个 object（{fallback_bytes} 字节）有副本临时放在备用存储位置上：预期位置补上之后淘汰"
+                );
+            }
             let mut todo = Vec::new();
             if v.under_replicated_count > 0 {
                 todo.push(format!(

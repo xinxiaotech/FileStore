@@ -317,6 +317,21 @@ impl DataLayer {
         Ok(found)
     }
 
+    /// 有备用副本的 object 数和它们的大小。被隔离的副本不算。
+    pub fn fallback_objects(&self) -> Result<(usize, u64), DataError> {
+        self.meta.with(|c| {
+            let (n, bytes): (i64, i64) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM object o
+                 WHERE EXISTS (SELECT 1 FROM replica r
+                               WHERE r.object_id = o.object_id AND r.fallback=1
+                                 AND r.quarantined_at IS NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((n as usize, bytes as u64))
+        })
+    }
+
     /// 只有缓存副本（没有任何持久副本）的 object 及其大小。被隔离的副本不算。
     pub fn cache_only_objects(&self) -> Result<Vec<(ObjectId, u64)>, DataError> {
         self.meta.with(|c| {
