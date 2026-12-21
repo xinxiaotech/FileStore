@@ -23,9 +23,9 @@ type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
 /** 排空前的确认：设置了备用存储位置时，对话框问这次排空可不可以用它，所以先读放置策略。 */
 function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
   const policy = useLoad(getPolicy, [])
-  // 读不到放置策略时不问，按默认（可以用）排空。
+  // 读不到放置策略时照样问，对话框里说明读不到。
   if (policy.data == null && policy.error == null) return null
-  return <DrainDialog l={l} problem={null} fallback={policy.data?.fallback ?? null} fallbackMatched={policy.data?.fallbackMatched} onCancel={onCancel} onConfirm={onConfirm} />
+  return <DrainDialog l={l} problem={null} fallback={policy.data?.fallback ?? null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onCancel={onCancel} onConfirm={onConfirm} />
 }
 
 /**

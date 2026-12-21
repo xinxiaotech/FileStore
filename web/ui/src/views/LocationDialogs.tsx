@@ -342,6 +342,7 @@ export function EnablePreviewDialog(p: {
  * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
  * fallback：文件系统设置的备用存储位置（选择器的写法）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
  * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
+ * policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
  * onConfirm 收到的是这次排空可不可以用备用存储位置（不问时是 true）。
  */
 export function DrainDialog(p: {
@@ -350,15 +351,19 @@ export function DrainDialog(p: {
   problem: string | null
   fallback: string | null
   fallbackMatched?: string[]
+  policyError?: string | null
   onCancel: () => void
   onConfirm: (allowFallback: boolean) => void
 }) {
   const [allowFallback, setAllowFallback] = useState(true)
   const hasReplicas = p.l.objectCount > 0
-  const ask = hasReplicas && p.fallback != null
+  const unknown = p.policyError != null
+  const ask = hasReplicas && (p.fallback != null || unknown)
   const useFallback = !ask || allowFallback
   const matched = p.fallbackMatched?.filter((n) => n !== p.l.name)
-  const where = `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。保底份数需要、别处放不下的副本放到那里`
+  const where = p.fallback == null
+    ? '设置了备用存储位置时，保底份数需要、别处放不下的副本放到那里'
+    : `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。保底份数需要、别处放不下的副本放到那里`
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
@@ -377,10 +382,11 @@ export function DrainDialog(p: {
               ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置；搬完之前照常可读。</>
               : '这里现在没有副本，不用搬数据。排空后不再往这里放新数据，可以移除。'}
           </div>
-          {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
+          {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null && !unknown ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}
+      {ask && unknown && <Note kind="warn">读不到放置策略，不知道有没有设置备用存储位置：{p.policyError}。下面这一项照样记下，设置了备用存储位置时按它做。</Note>}
       {ask && (
         <Check
           label="保底份数需要、别处放不下的副本放到备用存储位置"
