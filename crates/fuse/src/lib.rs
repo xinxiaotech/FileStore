@@ -901,11 +901,22 @@ fn mounted_paths() -> Vec<std::path::PathBuf> {
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return vec![];
     };
-    text.lines()
+    filestore_mounts(&text)
+}
+
+/// 从 mountinfo 的内容里挑出本程序的挂载点。经 `fusermount` 挂载时文件系统类型是
+/// `fuse.filestore`；有权限直接挂载时（例如 root）类型只是 `fuse`，要看来源是不是 `filestore`。
+#[cfg(target_os = "linux")]
+fn filestore_mounts(mountinfo: &str) -> Vec<std::path::PathBuf> {
+    mountinfo
+        .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
             let dash = f.iter().position(|x| *x == "-")?;
-            if !f.get(dash + 1)?.starts_with("fuse.filestore") {
+            let fstype = *f.get(dash + 1)?;
+            let source = *f.get(dash + 2)?;
+            if !(fstype.starts_with("fuse.filestore") || fstype == "fuse" && source == "filestore")
+            {
                 return None;
             }
             Some(std::path::PathBuf::from(unescape(f.get(4)?)))
@@ -932,4 +943,28 @@ fn unescape(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::filestore_mounts;
+    use std::path::PathBuf;
+
+    #[test]
+    fn finds_our_mounts_however_they_were_mounted() {
+        let mountinfo = "\
+36 29 0:31 / /home rw,relatime - ext4 /dev/sda2 rw
+86 199 0:44 / /mnt/direct rw,nosuid,nodev,relatime - fuse filestore rw,user_id=0,group_id=0
+87 29 0:45 / /mnt/via\\040helper rw,nosuid,nodev,relatime - fuse.filestore filestore rw,user_id=1000
+88 29 0:46 / /mnt/other rw,nosuid,nodev,relatime - fuse sshfs#host: rw,user_id=1000
+89 29 0:47 / /mnt/other2 rw,nosuid,nodev,relatime - fuse.sshfs host: rw,user_id=1000
+";
+        assert_eq!(
+            filestore_mounts(mountinfo),
+            vec![
+                PathBuf::from("/mnt/direct"),
+                PathBuf::from("/mnt/via helper")
+            ]
+        );
+    }
 }
