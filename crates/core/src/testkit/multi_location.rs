@@ -30,7 +30,14 @@ impl Locations for SharedView {
     }
 }
 
-struct SharedPolicy(Arc<Mutex<Policy>>);
+/// 测试里的策略：所有 blob 默认用同一个，可以给个别 blob 另设，也可以让询问一律失败。
+struct Policies {
+    default: Policy,
+    of_blob: BTreeMap<BlobId, Policy>,
+    failing: bool,
+}
+
+struct SharedPolicy(Arc<Mutex<Policies>>);
 
 struct SharedFallback(Arc<Mutex<Option<Selector>>>);
 
@@ -41,8 +48,12 @@ impl FallbackProvider for SharedFallback {
 }
 
 impl PolicyProvider for SharedPolicy {
-    fn policy_of(&self, _: BlobId) -> Policy {
-        self.0.lock().unwrap().clone()
+    fn policy_of(&self, blob: BlobId) -> Result<Policy, crate::data::DataError> {
+        let p = self.0.lock().unwrap();
+        if p.failing {
+            return Err(DataError::Meta("读不出策略（测试）".into()));
+        }
+        Ok(p.of_blob.get(&blob).unwrap_or(&p.default).clone())
     }
 }
 
@@ -52,7 +63,7 @@ pub struct Multi {
     pub clock: ManualClock,
     pub controls: Vec<Control>,
     view: Arc<Mutex<Vec<LocationInfo>>>,
-    policy: Arc<Mutex<Policy>>,
+    policy: Arc<Mutex<Policies>>,
     fallback: Arc<Mutex<Option<Selector>>>,
 }
 
@@ -106,7 +117,11 @@ impl Multi {
             );
         }
         let view = Arc::new(Mutex::new(infos));
-        let policy = Arc::new(Mutex::new(policy));
+        let policy = Arc::new(Mutex::new(Policies {
+            default: policy,
+            of_blob: BTreeMap::new(),
+            failing: false,
+        }));
         let fallback = Arc::new(Mutex::new(None));
         let options = Options {
             max_object_size: 6,
@@ -143,8 +158,14 @@ impl Multi {
         result
     }
 
+    /// 改所有 blob 默认的策略；另设了策略的 blob 不受影响。
     pub fn set_policy(&self, p: Policy) {
-        *self.policy.lock().unwrap() = p;
+        self.policy.lock().unwrap().default = p;
+    }
+
+    /// 让询问策略一律失败（元数据库一时读不出），或恢复。
+    pub fn set_policy_failing(&self, failing: bool) {
+        self.policy.lock().unwrap().failing = failing;
     }
 
     /// 设置备用存储位置；`None` 表示不用。
@@ -660,6 +681,29 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
     let r = m.layer.reconcile().unwrap();
     assert_eq!(r.removed, 0);
     assert_eq!(m.replicas().values().next().unwrap().len(), 2);
+}
+
+#[test]
+fn a_policy_that_cannot_be_read_changes_nothing_and_fails_writes() {
+    let m = Multi::new(3, copies(3));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    m.set_policy(copies(1));
+    m.set_policy_failing(true);
+    // 读不出策略时不按某个默认值调和：三份都留着，记成失败留给下一次。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.removed, r.failed), (0, 1));
+    assert_eq!(m.replicas().values().next().unwrap().len(), 3);
+    assert_eq!(m.layer.evict_expired().unwrap_or(0), 0);
+    // 写入失败，数据留在缓冲里等重试。
+    m.layer.write_at(id, 0, b"ABCDEF").unwrap();
+    assert!(m.layer.flush(id).is_err());
+    m.set_policy_failing(false);
+    m.flush(id).unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"ABCDEF");
+    m.layer.reconcile().unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 1));
 }
 
 #[test]

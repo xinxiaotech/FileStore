@@ -478,9 +478,8 @@ pub fn warnings(
 }
 
 impl PolicyProvider for StoredPolicy {
-    fn policy_of(&self, _: BlobId) -> Policy {
-        // 读不出来时退回最保守的一份，不让读写路径因此失败。
-        get(&self.0).unwrap_or_else(|_| Policy::single_copy_anywhere())
+    fn policy_of(&self, _: BlobId) -> Result<Policy, DataError> {
+        get(&self.0)
     }
 }
 

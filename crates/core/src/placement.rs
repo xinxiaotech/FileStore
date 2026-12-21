@@ -306,8 +306,11 @@ pub trait Locations: Send + Sync {
 }
 
 /// 提供策略。由使用数据层的一方实现，数据层不保存策略定义。
+///
+/// 读不出策略时返回错误，不退回某个默认值：按错的策略调和会把多出的副本当多余的去掉。
+/// 数据层遇到错误时，写入失败，调和、淘汰跳过这个 object，留到下一次。
 pub trait PolicyProvider: Send + Sync {
-    fn policy_of(&self, blob: crate::data::BlobId) -> Policy;
+    fn policy_of(&self, blob: crate::data::BlobId) -> Result<Policy, crate::data::DataError>;
 }
 
 /// 提供备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的存储位置。它是文件系统级的
@@ -329,8 +332,8 @@ impl FallbackProvider for FixedFallback {
 pub struct FixedPolicy(pub Policy);
 
 impl PolicyProvider for FixedPolicy {
-    fn policy_of(&self, _: crate::data::BlobId) -> Policy {
-        self.0.clone()
+    fn policy_of(&self, _: crate::data::BlobId) -> Result<Policy, crate::data::DataError> {
+        Ok(self.0.clone())
     }
 }
 

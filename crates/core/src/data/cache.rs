@@ -93,7 +93,10 @@ impl DataLayer {
 
     /// 读之后调用：缓存要求的存储位置上还缺副本的 object 排进队列。
     pub(crate) fn queue_read_cache(&self, blob: BlobId, slices: &[SliceRow]) {
-        let policy = self.policy.policy_of(blob);
+        // 读不出策略时这次不建缓存：缓存不影响数据的安全，下次读到再排。
+        let Ok(policy) = self.policy.policy_of(blob) else {
+            return;
+        };
         let Some((only, _)) = cache_only(&policy) else {
             return;
         };
@@ -144,7 +147,7 @@ impl DataLayer {
         let Some(info) = self.object_info(object)? else {
             return Ok(0);
         };
-        let policy = self.policy.policy_of(info.blob);
+        let policy = self.policy.policy_of(info.blob)?;
         let Some((only, ttl)) = cache_only(&policy) else {
             return Ok(0);
         };
@@ -185,7 +188,11 @@ impl DataLayer {
             let Ok(Some(info)) = self.object_info(object) else {
                 continue;
             };
-            let Some((_, ttl)) = cache_only(&self.policy.policy_of(info.blob)) else {
+            // 读不出策略时这次不续期：续期丢了只会让缓存早些到期。
+            let Ok(policy) = self.policy.policy_of(info.blob) else {
+                continue;
+            };
+            let Some((_, ttl)) = cache_only(&policy) else {
                 continue;
             };
             let half = ttl.as_millis() as i64 / 2;
@@ -294,7 +301,8 @@ impl DataLayer {
                 // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
                 let min = self
                     .object_info(object)?
-                    .map(|info| self.policy.policy_of(info.blob).min_copies)
+                    .map(|info| self.policy.policy_of(info.blob).map(|p| p.min_copies))
+                    .transpose()?
                     .unwrap_or_default();
                 current = Some((object, min));
             }
@@ -416,7 +424,8 @@ impl DataLayer {
                 // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
                 let min = self
                     .object_info(object)?
-                    .map(|info| self.policy.policy_of(info.blob).min_copies)
+                    .map(|info| self.policy.policy_of(info.blob).map(|p| p.min_copies))
+                    .transpose()?
                     .unwrap_or_default();
                 let n = self.meta.with(|c| {
                     let tx = c.transaction()?;
@@ -493,9 +502,12 @@ impl DataLayer {
         let mut policies: std::collections::HashMap<BlobId, MinCopies> = Default::default();
         let mut found = Vec::new();
         for (object, size, blob, replicas) in candidates {
-            let min = policies
-                .entry(blob)
-                .or_insert_with(|| self.policy.policy_of(blob).min_copies);
+            let min = match policies.entry(blob) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(self.policy.policy_of(blob)?.min_copies)
+                }
+            };
             let (have, cache) = MinCopiesStatus::count(min, &locations, replicas);
             if cache > 0 && have - cache < min.required() {
                 found.push((object, size));
@@ -537,9 +549,12 @@ impl DataLayer {
         let mut policies: std::collections::HashMap<BlobId, MinCopies> = Default::default();
         let (mut count, mut bytes) = (0, 0);
         for (object, size, blob) in candidates {
-            let min = policies
-                .entry(blob)
-                .or_insert_with(|| self.policy.policy_of(blob).min_copies);
+            let min = match policies.entry(blob) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(self.policy.policy_of(blob)?.min_copies)
+                }
+            };
             if !self
                 .meta
                 .with(|c| min_copies_kept_without(c, min, &locations, object, loc))?

@@ -451,8 +451,8 @@ mod tests {
         ])));
         struct P(Arc<Mutex<Policy>>);
         impl crate::placement::PolicyProvider for P {
-            fn policy_of(&self, _: crate::data::BlobId) -> Policy {
-                self.0.lock().unwrap().clone()
+            fn policy_of(&self, _: crate::data::BlobId) -> Result<Policy, crate::data::DataError> {
+                Ok(self.0.lock().unwrap().clone())
             }
         }
         let layer = DataLayer::new(

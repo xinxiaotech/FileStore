@@ -139,7 +139,7 @@ impl DataLayer {
             .filter(|r| !r.cache)
             .map(|r| r.loc)
             .collect();
-        let policy = self.policy.policy_of(blob);
+        let policy = self.policy.policy_of(blob)?;
         // 放下这个 object 之后会低于保留空间的存储位置不放新副本。
         let size = stored_size as u64;
         let view = self.room_for(&self.view(), size, super::Purpose::Write);
@@ -521,16 +521,21 @@ impl DataLayer {
         let mut plans: HashMap<Key, bool> = HashMap::new();
         let (mut count, mut bytes) = (0, 0);
         for (object, size, blob) in candidates {
-            let k = *policy_of.entry(blob).or_insert_with(|| {
-                let p = self.policy.policy_of(blob);
-                match policies.iter().position(|q| *q == p) {
-                    Some(i) => i,
-                    None => {
-                        policies.push(p);
-                        policies.len() - 1
-                    }
+            let k = match policy_of.get(&blob) {
+                Some(k) => *k,
+                None => {
+                    let p = self.policy.policy_of(blob)?;
+                    let k = match policies.iter().position(|q| *q == p) {
+                        Some(i) => i,
+                        None => {
+                            policies.push(p);
+                            policies.len() - 1
+                        }
+                    };
+                    policy_of.insert(blob, k);
+                    k
                 }
-            });
+            };
             let super::ObjectReplicas {
                 counted,
                 quarantined,

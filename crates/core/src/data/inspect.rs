@@ -546,7 +546,7 @@ impl DataLayer {
             .collect();
         let nowhere = BTreeSet::new();
         let available = self.availability();
-        let policy = self.policy.policy_of(id);
+        let policy = self.policy.policy_of(id)?;
         let view = self.view();
 
         // 很多 object 的副本在同一组存储位置上，同样的一组只规划一次。

@@ -942,7 +942,7 @@ impl DataLayer {
         data: &[u8],
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
-        let policy = self.policy.policy_of(blob);
+        let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
         if view.is_empty() {
