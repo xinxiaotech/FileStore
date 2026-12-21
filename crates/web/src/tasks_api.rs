@@ -36,15 +36,16 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let kind = parse_kind(req)?;
     let task = svc.tasks.begin(kind, Origin::Manual).map_err(busy)?;
-    let (layer, events, tasks) = (svc.layer.clone(), svc.events.clone(), svc.tasks.clone());
+    let (layer, events) = (svc.layer.clone(), svc.events.clone());
     let id = task.id;
+    // 这个线程异常退出时，`task` 被丢掉，登记处把它记成失败，不会一直占着“进行中”。
     std::thread::spawn(move || {
         let result = execute(&layer, kind, &mut |done, total| task.progress(done, total));
         events.push(match &result {
             Ok(r) => r.message(),
             Err(e) => format!("{} 失败：{e}", kind.name()),
         });
-        tasks.end(&task, &result);
+        task.end(&result);
     });
     Ok(Response::json(200, json::object(&[("id", id.to_string())])))
 }

@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::data::{CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport};
 
@@ -225,7 +225,96 @@ struct State {
 
 #[derive(Default)]
 pub struct Tasks {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+}
+
+/// 任务异常退出（比如程序错误导致执行它的线程中止）时记下的原因。
+pub const ABORTED: &str = "中途异常退出";
+
+/// 不管别的线程在持锁时有没有异常退出都照样取用：登记处的每次改动都在锁里一步做完，
+/// 不会留下做了一半的状态。
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 一个正在执行的任务，由 [`Tasks::begin`] 交给执行它的一方。用 [`Running::end`] 记下结果；
+/// 没有记下结果就被丢掉（执行它的线程异常退出）时，记成失败，原因是 [`ABORTED`]，
+/// 这样它不会一直占着“进行中”，同组的任务也能再开始。
+pub struct Running {
+    task: Arc<Task>,
+    state: Arc<Mutex<State>>,
+    ended: bool,
+}
+
+impl std::ops::Deref for Running {
+    type Target = Task;
+    fn deref(&self) -> &Task {
+        &self.task
+    }
+}
+
+impl Running {
+    /// 任务结束：从进行中移到结束的列表里。
+    pub fn end(mut self, result: &Result<Report, DataError>) {
+        self.ended = true;
+        let (ok, cancelled, message) = match result {
+            Ok(r) => (true, r.cancelled(), r.message()),
+            Err(e) => (false, false, e.to_string()),
+        };
+        // 常驻进程发起、做完了却什么也没改的不留：它们每隔一两分钟就有一次，留着会把手动
+        // 开始的任务的结果挤出列表。
+        let idle_run = self.task.origin == Origin::Auto
+            && matches!(result, Ok(r) if !r.cancelled() && !r.changed_anything());
+        finish(&self.state, &self.task, ok, cancelled, message, idle_run);
+    }
+
+    /// 要求取消的句柄，给要在别处取消它的一方（常驻进程停止时）。
+    pub fn task(&self) -> &Arc<Task> {
+        &self.task
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.ended {
+            finish(
+                &self.state,
+                &self.task,
+                false,
+                false,
+                ABORTED.to_string(),
+                false,
+            );
+        }
+    }
+}
+
+fn finish(
+    state: &Mutex<State>,
+    task: &Task,
+    ok: bool,
+    cancelled: bool,
+    message: String,
+    drop_record: bool,
+) {
+    let mut st = lock(state);
+    st.running.retain(|t| t.id != task.id);
+    if drop_record {
+        return;
+    }
+    st.finished.push_back(Finished {
+        id: task.id,
+        kind: task.kind,
+        origin: task.origin,
+        started_at_ms: task.started_at_ms,
+        finished_at_ms: now_ms(),
+        ok,
+        cancelled,
+        message,
+    });
+    while st.finished.len() > KEEP_FINISHED {
+        st.finished.pop_front();
+    }
 }
 
 fn now_ms() -> u64 {
@@ -236,8 +325,8 @@ fn now_ms() -> u64 {
 
 impl Tasks {
     /// 登记一个开始的任务。同一组的任务已经在进行时拒绝。
-    pub fn begin(&self, kind: Kind, origin: Origin) -> Result<Arc<Task>, Busy> {
-        let mut st = self.state.lock().unwrap();
+    pub fn begin(&self, kind: Kind, origin: Origin) -> Result<Running, Busy> {
+        let mut st = lock(&self.state);
         if st.running.iter().any(|t| t.kind.group() == kind.group()) {
             return Err(Busy);
         }
@@ -252,36 +341,11 @@ impl Tasks {
             cancel: AtomicBool::new(false),
         });
         st.running.push(task.clone());
-        Ok(task)
-    }
-
-    /// 任务结束：从进行中移到结束的列表里。常驻进程发起、做完了却什么也没改的不留：它们每隔
-    /// 一两分钟就有一次，留着会把手动开始的任务的结果挤出列表。
-    pub fn end(&self, task: &Task, result: &Result<Report, DataError>) {
-        let (ok, cancelled, message) = match result {
-            Ok(r) => (true, r.cancelled(), r.message()),
-            Err(e) => (false, false, e.to_string()),
-        };
-        let mut st = self.state.lock().unwrap();
-        st.running.retain(|t| t.id != task.id);
-        let idle_run = task.origin == Origin::Auto
-            && matches!(result, Ok(r) if !r.cancelled() && !r.changed_anything());
-        if idle_run {
-            return;
-        }
-        st.finished.push_back(Finished {
-            id: task.id,
-            kind: task.kind,
-            origin: task.origin,
-            started_at_ms: task.started_at_ms,
-            finished_at_ms: now_ms(),
-            ok,
-            cancelled,
-            message,
-        });
-        while st.finished.len() > KEEP_FINISHED {
-            st.finished.pop_front();
-        }
+        Ok(Running {
+            task,
+            state: self.state.clone(),
+            ended: false,
+        })
     }
 
     /// 在当前线程里执行一个任务并登记，做完才返回。同一组的任务已经在进行时拒绝。
@@ -293,14 +357,14 @@ impl Tasks {
     ) -> Result<Result<Report, DataError>, Busy> {
         let task = self.begin(kind, origin)?;
         let result = execute(layer, kind, &mut |done, total| task.progress(done, total));
-        self.end(&task, &result);
+        task.end(&result);
         Ok(result)
     }
 
     /// 要求一个进行中的任务停下。
     /// 各种任务都能取消，都在两份之间停下，停下时没有做了一半的事。
     pub fn cancel(&self, id: u64) -> Result<(), NotRunning> {
-        let st = self.state.lock().unwrap();
+        let st = lock(&self.state);
         let task = st.running.iter().find(|t| t.id == id).ok_or(NotRunning)?;
         task.request_cancel();
         Ok(())
@@ -308,23 +372,17 @@ impl Tasks {
 
     /// 进行中的任务，先开始的在前。
     pub fn running(&self) -> Vec<Arc<Task>> {
-        self.state.lock().unwrap().running.clone()
+        lock(&self.state).running.clone()
     }
 
     /// 最近结束的任务，旧的在前。
     pub fn finished(&self) -> Vec<Finished> {
-        self.state
-            .lock()
-            .unwrap()
-            .finished
-            .iter()
-            .cloned()
-            .collect()
+        lock(&self.state).finished.iter().cloned().collect()
     }
 
     /// 记下常驻进程定期做的一种任务的安排，取代这种任务原来的。
     pub fn set_schedule(&self, schedule: Schedule) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         st.schedules.retain(|s| s.kind != schedule.kind);
         st.schedules.push(schedule);
         st.schedules.sort_by_key(|s| s.kind);
@@ -332,7 +390,7 @@ impl Tasks {
 
     /// 常驻进程定期做的任务的安排；没有维护循环时是空的。
     pub fn schedules(&self) -> Vec<Schedule> {
-        self.state.lock().unwrap().schedules.clone()
+        lock(&self.state).schedules.clone()
     }
 }
 
@@ -364,18 +422,35 @@ mod tests {
         let reconcile = tasks.begin(Kind::Reconcile, Origin::Auto).unwrap();
         assert_ne!(check.id, reconcile.id);
         assert_eq!(tasks.running().len(), 2);
-        tasks.end(
-            &check,
-            &Ok(Report::Reclaim(ReclaimReport {
-                removed: 2,
-                cancelled: false,
-            })),
-        );
+        check.end(&Ok(Report::Reclaim(ReclaimReport {
+            removed: 2,
+            cancelled: false,
+        })));
         assert_eq!(tasks.running().len(), 1);
-        tasks.begin(Kind::Repair, Origin::Auto).unwrap();
+        let _repair = tasks.begin(Kind::Repair, Origin::Auto).unwrap();
         let f = tasks.finished();
         assert_eq!(f.len(), 1);
         assert!(f[0].ok && f[0].message == "回收了 2 个 object" && f[0].kind == Kind::Check);
+    }
+
+    #[test]
+    fn a_task_whose_thread_panics_ends_as_failed_and_frees_its_group() {
+        let tasks = Arc::new(Tasks::default());
+        let t = tasks.begin(Kind::Reconcile, Origin::Manual).unwrap();
+        let id = t.id;
+        let h = std::thread::spawn(move || {
+            let _t = t;
+            panic!("执行任务时出错");
+        });
+        assert!(h.join().is_err());
+        assert!(tasks.running().is_empty());
+        let f = tasks.finished();
+        assert_eq!(f.len(), 1);
+        assert!(f[0].id == id && !f[0].ok && !f[0].cancelled && f[0].message == ABORTED);
+        // 同组的任务又能开始了。
+        let again = tasks.begin(Kind::Reconcile, Origin::Manual).unwrap();
+        again.end(&Ok(Report::Reconcile(Default::default())));
+        assert_eq!(tasks.finished().len(), 2);
     }
 
     #[test]
@@ -383,7 +458,7 @@ mod tests {
         let tasks = Tasks::default();
         for _ in 0..KEEP_FINISHED + 5 {
             let t = tasks.begin(Kind::Reclaim, Origin::Manual).unwrap();
-            tasks.end(&t, &Err(DataError::NoLocation));
+            t.end(&Err(DataError::NoLocation));
         }
         let f = tasks.finished();
         assert_eq!(f.len(), KEEP_FINISHED);
@@ -410,26 +485,26 @@ mod tests {
         let tasks = Tasks::default();
         let nothing = Ok(Report::Reclaim(ReclaimReport::default()));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
-        tasks.end(&t, &nothing);
+        t.end(&nothing);
         assert!(tasks.finished().is_empty());
         assert!(tasks.running().is_empty());
         // 手动开始的照样留着；常驻进程发起、删了东西、被取消或者失败的也留着。
         let t = tasks.begin(Kind::Reclaim, Origin::Manual).unwrap();
-        tasks.end(&t, &nothing);
+        t.end(&nothing);
         let some = Ok(Report::Reclaim(ReclaimReport {
             removed: 1,
             cancelled: false,
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
-        tasks.end(&t, &some);
+        t.end(&some);
         let cancelled = Ok(Report::Reclaim(ReclaimReport {
             removed: 0,
             cancelled: true,
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
-        tasks.end(&t, &cancelled);
+        t.end(&cancelled);
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
-        tasks.end(&t, &Err(DataError::NoLocation));
+        t.end(&Err(DataError::NoLocation));
         assert_eq!(tasks.finished().len(), 4);
     }
 }

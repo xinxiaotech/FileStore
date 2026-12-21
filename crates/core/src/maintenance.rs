@@ -7,6 +7,7 @@
 //! 同时跑。同种任务已经在跑（多半是手动开始的）时，这一次先不做，等它结束再做。
 //! 停止时取消正在做的任务，它在下一个取消点停下。
 
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -239,7 +240,7 @@ impl Maintainer {
                             }
                             match tasks.begin(kind, Origin::Auto) {
                                 Ok(t) => {
-                                    st.current = Some(t.clone());
+                                    st.current = Some(t.task().clone());
                                     t
                                 }
                                 Err(_) => {
@@ -254,11 +255,33 @@ impl Maintainer {
                                 }
                             }
                         };
-                        let result = crate::tasks::execute(&layer, kind, &mut |done, total| {
-                            task.progress(done, total)
-                        });
-                        tasks.end(&task, &result);
+                        // 一个任务异常退出不连累这个线程：后面的定期任务照常做。登记处里它
+                        // 记成失败（见 `Running` 被丢掉时）。
+                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            crate::tasks::execute(&layer, kind, &mut |done, total| {
+                                task.progress(done, total)
+                            })
+                        }));
+                        let result = match result {
+                            Ok(result) => {
+                                task.end(&result);
+                                Ok(result)
+                            }
+                            Err(_) => {
+                                drop(task);
+                                Err(crate::tasks::ABORTED)
+                            }
+                        };
                         shared.state.lock().unwrap().current = None;
+                        let what = match kind {
+                            Kind::Reconcile => "调和",
+                            Kind::Evict => "淘汰缓存",
+                            _ => "回收",
+                        };
+                        let Ok(result) = result else {
+                            on_event(Event::Failed(format!("{what}：{}", crate::tasks::ABORTED)));
+                            continue;
+                        };
                         on_event(match result {
                             Ok(Report::Reconcile(r)) => Event::Reconciled(r),
                             Ok(Report::Evict(r)) => Event::Evicted(r),
@@ -266,14 +289,7 @@ impl Maintainer {
                             Ok(Report::Check(_) | Report::Repair(_)) => {
                                 unreachable!("维护循环不做检查")
                             }
-                            Err(e) => Event::Failed(format!(
-                                "{}：{e}",
-                                match kind {
-                                    Kind::Reconcile => "调和",
-                                    Kind::Evict => "淘汰缓存",
-                                    _ => "回收",
-                                }
-                            )),
+                            Err(e) => Event::Failed(format!("{what}：{e}")),
                         });
                     }
                 }
@@ -584,14 +600,70 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(tasks.finished().is_empty(), "同种任务在跑，不做");
         assert_eq!(tasks.running().len(), 1);
-        tasks.end(
-            &manual,
-            &Ok(Report::Reconcile(crate::data::ReconcileReport::default())),
-        );
+        manual.end(&Ok(Report::Reconcile(
+            crate::data::ReconcileReport::default(),
+        )));
         wait_for("手动的结束之后自己做一次", || {
             tasks.finished().iter().any(|f| f.origin == Origin::Auto)
         });
         m.stop();
+    }
+
+    #[test]
+    fn a_task_that_panics_is_recorded_and_the_loop_keeps_going() {
+        let (layer, managed, _controls, view, policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        // 弄坏策略的锁：调和问策略时就会异常退出。
+        let p = policy.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = p.lock().unwrap();
+            panic!("弄坏策略的锁");
+        })
+        .join();
+        assert!(policy.is_poisoned());
+        let tasks = Arc::new(Tasks::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let m = Maintainer::start(
+            layer,
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_millis(30),
+                reclaim_every: Duration::from_millis(30),
+            },
+            move |e| log.lock().unwrap().push(e),
+        );
+        // 调和一次次异常退出，回收照样一次次做：执行线程还活着。
+        wait_for("异常退出之后照常做", || {
+            let e = events.lock().unwrap();
+            let failed = e
+                .iter()
+                .filter(|e| matches!(e, Event::Failed(m) if m.contains(crate::tasks::ABORTED)))
+                .count();
+            let reclaimed = e
+                .iter()
+                .filter(|e| matches!(e, Event::Reclaimed(_)))
+                .count();
+            failed >= 2 && reclaimed >= 2
+        });
+        m.stop();
+        assert!(tasks.running().is_empty(), "异常退出的任务不留在进行中");
+        assert!(
+            tasks
+                .finished()
+                .iter()
+                .any(|f| f.kind == Kind::Reconcile && !f.ok && f.message == crate::tasks::ABORTED)
+        );
+        // 手动开始的调和也不会被一直拒绝。
+        drop(tasks.begin(Kind::Reconcile, Origin::Manual).unwrap());
     }
 
     #[test]
