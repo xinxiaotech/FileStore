@@ -44,7 +44,7 @@ pub struct Services {
     /// 启动时没接入的存储位置：（名字，原因）。
     pub problems: Vec<(String, String)>,
     /// 界面里最近的后台事件（新的在后）。
-    pub events: Arc<Mutex<Vec<String>>>,
+    pub events: Arc<Events>,
     /// 元数据库文件的路径，界面里提醒用户备份。
     pub db_path: String,
     /// 管理挂载的能力；没有就没有挂载功能。
@@ -404,18 +404,44 @@ fn need_post(req: &Request) -> Result<(), (u16, String)> {
     }
 }
 
+/// 留多少条后台事件。
+const KEEP_EVENTS: usize = 200;
+
+/// 常驻进程最近记下的后台事件：一条一句话，带着记下的时间（毫秒）。只在内存里，旧的在前。
+#[derive(Default)]
+pub struct Events(Mutex<std::collections::VecDeque<(u64, String)>>);
+
+impl Events {
+    pub fn push(&self, text: String) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let mut events = self.0.lock().unwrap();
+        events.push_back((at, text));
+        while events.len() > KEEP_EVENTS {
+            events.pop_front();
+        }
+    }
+
+    fn json(&self) -> String {
+        let events = self.0.lock().unwrap();
+        json::array(
+            events
+                .iter()
+                .map(|(at, text)| {
+                    json::object(&[("at", at.to_string()), ("text", json::string(text))])
+                })
+                .collect(),
+        )
+    }
+}
+
 fn route(svc: &Services, req: &mut Request) -> R {
     let ctx = svc.fs.admin_ctx();
     match req.path.as_str() {
         "/api/status" => Ok(status(svc)),
         "/api/locations" => Ok(Response::json(200, locations_json(svc))),
-        "/api/events" => {
-            let ev = svc.events.lock().unwrap();
-            Ok(Response::json(
-                200,
-                json::array(ev.iter().map(|e| json::string(e)).collect()),
-            ))
-        }
+        "/api/events" => Ok(Response::json(200, svc.events.json())),
         "/api/location/desired" => {
             need_post(req)?;
             let desired = locations::parse_desired(param(req, "desired")?)

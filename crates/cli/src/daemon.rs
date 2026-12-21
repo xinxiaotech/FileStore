@@ -201,7 +201,7 @@ pub(crate) fn start_daemon(
     };
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
-    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let events = Arc::new(filestore_web::Events::default());
     let log = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
@@ -231,11 +231,7 @@ pub(crate) fn start_daemon(
             };
             if let Some(line) = line {
                 eprintln!("{line}");
-                let mut l = log.lock().unwrap();
-                l.push(line);
-                if l.len() > 200 {
-                    l.remove(0);
-                }
+                log.push(line);
             }
         },
     );

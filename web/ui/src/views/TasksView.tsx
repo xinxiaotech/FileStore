@@ -74,7 +74,7 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
             <div className="sep stack" style={{ gap: 6, marginTop: 12 }}>
               <span className="muted">最近的后台事件（常驻进程启动以来，新的在前）</span>
               {d.events.length === 0 ? <span>还没有。</span> : (
-                <ul className="note-list">{d.events.slice(-EVENTS_SHOWN).reverse().map((e, i) => <li key={d.events!.length - i}>{e}</li>)}</ul>
+                <ul className="note-list">{d.events.slice(-EVENTS_SHOWN).reverse().map((e, i) => <li key={d.events!.length - i}><span className="muted" title={dateTime(e.at)}>{`${span(Math.max(0, now - e.at))}前`}</span> {e.text}</li>)}</ul>
               )}
               {d.events.length > EVENTS_SHOWN && <span className="muted">{`更早的 ${d.events.length - EVENTS_SHOWN} 条没有列出。`}</span>}
             </div>

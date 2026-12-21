@@ -103,7 +103,7 @@ export interface TasksData {
   queued: number
   idle: string[]
   /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */
-  events?: string[]
+  events?: { at: number; text: string }[]
   /** 回收的预览和两个时限；后端还没有时不给。 */
   reclaim?: ReclaimPreview
   /** 上次完整性检查的结果；后端还没有时不给。 */

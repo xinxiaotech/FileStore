@@ -54,5 +54,5 @@ export const startTask = async (task: MaintainTask) => (await post<{ id: number 
 /** 要求一个进行中的任务停下；现在只有检查能取消。 */
 export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })
 
-/** 常驻进程最近记下的后台事件（启动以来，最多留两百条），一条一句话，旧的在前。 */
-export const getEvents = () => get<string[]>('/api/events')
+/** 常驻进程最近记下的后台事件（启动以来，最多留两百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
+export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')

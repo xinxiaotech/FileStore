@@ -156,7 +156,7 @@ fn execute(
 /// 执行一个任务并等它做完（`/api/maintain`，给脚本用）。结果同样记进事件。
 pub(crate) fn run_blocking(svc: &Services, kind: Kind) -> Result<String, (u16, String)> {
     let (msg, _) = execute(&svc.layer, kind, &mut |_, _| true).map_err(|e| (500, e))?;
-    svc.events.lock().unwrap().push(msg.clone());
+    svc.events.push(msg.clone());
     Ok(msg)
 }
 
@@ -197,7 +197,7 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
             ),
             Err(e) => (false, false, e.clone()),
         };
-        events.lock().unwrap().push(if ok {
+        events.push(if ok {
             message.clone()
         } else {
             format!("{} 失败：{message}", kind.name())

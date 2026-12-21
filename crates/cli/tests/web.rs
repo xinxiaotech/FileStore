@@ -569,6 +569,12 @@ fn browse_upload_download_delete_and_guard_rails() {
             && t.contains("\"repair\":false,\"good\":"),
         "{t}"
     );
+    // 结果记进后台事件，带着时间。
+    let events = String::from_utf8(http(&addr, "GET", "/api/events", &[], b"").1).unwrap();
+    assert!(
+        events.starts_with("[{\"at\":1") && events.contains(",\"text\":\"核对 "),
+        "{events}"
+    );
     // 整体状态里也有上次检查。
     let status = String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
     assert!(status.contains("\"last_check\":{\"at\":"), "{status}");
