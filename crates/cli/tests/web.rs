@@ -566,11 +566,15 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
         200
     );
-    // 等着做完的检查也记下了结果。
+    // 等着做完的检查也登记成结束的任务，记下了结果；常驻进程定期做的几种任务列出安排。
     let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
     let t = tasks();
     assert!(
-        t.starts_with("{\"running\":[],\"finished\":[],\"last_check\":{\"at\":")
+        t.starts_with(
+            "{\"running\":[],\"finished\":[{\"id\":1,\"task\":\"check\",\"origin\":\"manual\","
+        ) && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
+            && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
+            && t.contains("\"last_check\":{\"at\":")
             && t.contains("\"repair\":false,\"good\":"),
         "{t}"
     );
@@ -593,27 +597,27 @@ fn browse_upload_download_delete_and_guard_rails() {
         403
     );
     let (c, started) = http(&addr, "POST", "/api/tasks/start?task=check", &[X], b"");
-    assert_eq!((c, started.as_slice()), (200, b"{\"id\":1}".as_slice()));
+    assert_eq!((c, started.as_slice()), (200, b"{\"id\":2}".as_slice()));
     let mut done = String::new();
     for _ in 0..200 {
         done = tasks();
-        if done.contains("\"running\":[]") && done.contains("\"finished\":[{") {
+        if done.contains("\"running\":[]") && done.contains("\"id\":2,") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        done.contains("\"id\":1,\"task\":\"check\"")
+        done.contains("\"id\":2,\"task\":\"check\",\"origin\":\"manual\"")
             && done.contains("\"ok\":true,\"cancelled\":false,\"message\":\"核对 ")
             && done
                 .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
         "{done}"
     );
     let (c, started) = http(&addr, "POST", "/api/tasks/start?task=reclaim", &[X], b"");
-    assert_eq!((c, started.as_slice()), (200, b"{\"id\":2}".as_slice()));
+    assert_eq!((c, started.as_slice()), (200, b"{\"id\":3}".as_slice()));
     // 已经结束的任务取消不了。
     assert_eq!(
-        http(&addr, "POST", "/api/tasks/cancel?id=1", &[X], b"").0,
+        http(&addr, "POST", "/api/tasks/cancel?id=2", &[X], b"").0,
         404
     );
 
@@ -1177,6 +1181,27 @@ fn commands_coexist_with_a_running_serve() {
             text(&o)
         );
     }
+    // 查看后台任务：转给 serve 回答，列出网页上开始的任务和定期任务的安排。
+    let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
+    assert_eq!(c, 200);
+    let mut listed = String::new();
+    for _ in 0..200 {
+        let o = run(&["maintain", "tasks"]);
+        assert!(o.status.success(), "{}", text(&o));
+        listed = text(&o);
+        if listed.contains("最近结束的") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        listed.contains("完整性检查（手动开始，")
+            && listed.contains("结束）：核对 ")
+            && listed.contains("调和：每 5 分钟一次，下次约 ")
+            && listed.contains("回收：每 1 分钟一次，")
+            && listed.contains("上次检查（"),
+        "{listed}"
+    );
     // 查看状态：成功，并说明这个存储位置被占用。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
@@ -1197,6 +1222,14 @@ fn commands_coexist_with_a_running_serve() {
     );
     // serve 停掉之后一切恢复。
     drop(server);
+    // 没有常驻进程时查看后台任务：说明它们只在常驻进程里进行，给出记在元数据库里的上次检查。
+    let o = run(&["maintain", "tasks"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("没有运行中的 serve 或 mount") && text(&o).contains("上次检查（"),
+        "{}",
+        text(&o)
+    );
     assert!(run(&["file", "mkdir", "/after"]).status.success());
     assert!(
         run_in(&["file", "put", "/after/a.txt"], b"direct")

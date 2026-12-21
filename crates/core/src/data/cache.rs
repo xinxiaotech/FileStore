@@ -37,6 +37,15 @@ pub(crate) struct ObjectInfo {
     pub checksum: u32,
 }
 
+/// 一次淘汰的统计。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvictReport {
+    /// 淘汰了的缓存副本数。
+    pub evicted: usize,
+    /// 中途被取消：没处理的过期缓存副本留给下一次。
+    pub cancelled: bool,
+}
+
 impl DataLayer {
     /// 某个 object 所属的 blob 和校验信息；没有被引用则 `None`。
     pub(crate) fn object_info(&self, object: ObjectId) -> Result<Option<ObjectInfo>, DataError> {
@@ -184,6 +193,16 @@ impl DataLayer {
     ///
     /// 被隔离的副本不淘汰（它留到用户确认删除），也不算进剩下的副本。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
+        Ok(self.evict_expired_with(&mut |_, _| true)?.evicted)
+    }
+
+    /// 同 [`DataLayer::evict_expired`]，每处理一份过期的缓存副本之前调用
+    /// `progress(已处理的份数, 总数)`；它返回假就取消。取消在两份副本之间生效，每一份的淘汰
+    /// 都在自己的事务里，没处理的下次照常处理。
+    pub fn evict_expired_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<EvictReport, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let locations = self.view.locations();
@@ -230,16 +249,21 @@ impl DataLayer {
             }
             Ok(v)
         })?;
+        let mut report = EvictReport::default();
         if victims.is_empty() {
-            return Ok(0);
+            return Ok(report);
         }
         let is_drained = |loc: &LocationId| drained.contains(loc);
         victims.sort_by_key(|(object, loc, fallback, expire_at)| {
             (*object, !is_drained(loc), !*fallback, *expire_at, *loc)
         });
-        let mut evicted = 0;
         let mut current: Option<(ObjectId, MinCopies)> = None;
-        for (object, loc, _, _) in victims {
+        let total = victims.len();
+        for (done, (object, loc, _, _)) in victims.into_iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                break;
+            }
             // 排空中的存储位置上的缓存副本过没过期都能去掉。
             let until = if is_drained(&loc) { i64::MAX } else { now };
             if current.as_ref().is_none_or(|(o, _)| *o != object) {
@@ -271,9 +295,9 @@ impl DataLayer {
                 tx.commit()?;
                 Ok(n)
             })?;
-            evicted += n;
+            report.evicted += n;
         }
-        Ok(evicted)
+        Ok(report)
     }
 
     /// 靠缓存副本才达到保底份数的 object 及其大小：持久副本按计数键算不够保底份数，有缓存

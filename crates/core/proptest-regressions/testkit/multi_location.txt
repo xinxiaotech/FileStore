@@ -7,3 +7,4 @@
 cc b6631176aaeeb8982f1c9b01e914705b705c7f4bb1dec912870808bf74689c0b # shrinks to steps = [Write { off: 0, data: [0] }, Flush, Offline(0, true), Drain(0, true), Reconcile]
 cc d0192091a16b73c31e042dc0eaf7672a9ce79a30e777c82b61796fd212b136fa # shrinks to steps = [Policy(1), Write { off: 0, data: [0] }, Flush, Policy(7), Reconcile]
 cc f46d4bb7e3ea2d161ce7c889330c90830dfab315563a17cce6726268276a519d # shrinks to steps = [Spare(1, true), Fallback(true), Write { off: 0, data: [0] }, Policy(7), Flush]
+cc 56efd552baaae55acdc15c2d05b10d27a83c50f32f98e6592ca31d9c43ef5551 # shrinks to steps = [Write { off: 0, data: [0] }, Policy(1), Flush, Damage(0), Reconcile, Damage(1), Reconcile, Damage(2)]

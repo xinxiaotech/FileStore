@@ -38,6 +38,8 @@ pub struct ReconcileReport {
     pub unsatisfied: usize,
     /// 复制或检查时出错、留待下次重试的 object 数。
     pub failed: usize,
+    /// 中途被取消：只调和了前 `checked` 个 object，其余的留给下一次。
+    pub cancelled: bool,
 }
 
 impl ReconcileReport {
@@ -61,6 +63,16 @@ impl ReconcileReport {
 impl DataLayer {
     /// 调和所有 object。
     pub fn reconcile(&self) -> Result<ReconcileReport, DataError> {
+        self.reconcile_with(&mut |_, _| true)
+    }
+
+    /// 同 [`DataLayer::reconcile`]，每调和一个 object 之前调用 `progress(已调和的个数, 总数)`；
+    /// 它返回假就取消。取消在两个 object 之间生效：一个 object 的复制登记、写入、提交和移除
+    /// 都在它自己的那一步里做完，停下时没有做了一半的复制，剩下的 object 留给下一次调和。
+    pub fn reconcile_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<ReconcileReport, DataError> {
         let ids: Vec<ObjectId> = self.meta.with(|c| {
             let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
@@ -71,7 +83,12 @@ impl DataLayer {
             Ok(v)
         })?;
         let mut report = ReconcileReport::default();
-        for id in ids {
+        let total = ids.len();
+        for (done, id) in ids.into_iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                break;
+            }
             report.checked += 1;
             match self.reconcile_object(id) {
                 Ok(r) => {

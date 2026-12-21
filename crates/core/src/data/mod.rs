@@ -34,6 +34,7 @@ use crate::placement::{
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
 
+pub use cache::EvictReport;
 pub use check::{CheckReport, LastCheck};
 pub use compact::CompactOutcome;
 pub use error::DataError;
@@ -707,6 +708,13 @@ impl DataLayer {
 
     // ---- 回收 ----
 
+    /// 待删除表里的记录数：到期和没到期的都算。
+    pub fn pending_delete_count(&self) -> Result<u64, DataError> {
+        self.meta.with(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get::<_, i64>(0))? as u64)
+        })
+    }
+
     /// 物理删除待删除表里已到期的 object，返回删除的个数，先到期的先删。
     /// 先认领再删除；删除失败则保留已认领的记录，下次继续。
     ///
@@ -716,6 +724,16 @@ impl DataLayer {
     /// 认领之前还要复核副本表：这个存储位置上记着这个 object 的副本（不管什么状态）时，
     /// 文件是那条副本记录的，丢弃待删除记录，不删文件。
     pub fn reclaim(&self) -> Result<usize, DataError> {
+        Ok(self.reclaim_with(&mut |_, _| true)?.removed)
+    }
+
+    /// 同 [`DataLayer::reclaim`]，每处理一条到期记录之前调用 `progress(已处理的条数, 总数)`；
+    /// 它返回假就取消。取消在两条记录之间生效，认领、删除文件、删除记录不会做到一半就停；
+    /// 没处理的记录留在待删除表里，下次照常处理。
+    pub fn reclaim_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<ReclaimReport, DataError> {
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt =
@@ -730,8 +748,13 @@ impl DataLayer {
             }
             Ok(v)
         })?;
-        let mut removed = 0;
-        for (oid, loc) in due {
+        let mut report = ReclaimReport::default();
+        let total = due.len();
+        for (done, (oid, loc)) in due.into_iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                break;
+            }
             let Some(store) = self.store(loc) else {
                 continue;
             };
@@ -776,9 +799,9 @@ impl DataLayer {
                 )?;
                 Ok(())
             })?;
-            removed += 1;
+            report.removed += 1;
         }
-        Ok(removed)
+        Ok(report)
     }
 
     // ---- 内部 ----
@@ -1502,6 +1525,15 @@ impl DataLayer {
 /// 取回的 object 内容是否完好：大小和校验和都对得上。读取、检查、复制共用这一处。
 pub(crate) fn is_intact(data: &[u8], stored_size: u64, checksum: u32) -> bool {
     data.len() as u64 == stored_size && crc32fast::hash(data) == checksum
+}
+
+/// 一次回收的统计。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimReport {
+    /// 删除了的文件数。
+    pub removed: usize,
+    /// 中途被取消：没处理的到期记录留在待删除表里。
+    pub cancelled: bool,
 }
 
 /// 一份副本：所在存储位置，以及它现在是不是带有效期的缓存副本。

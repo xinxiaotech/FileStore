@@ -4,11 +4,11 @@ export interface RunningTask {
   id: string
   name: string
   desc: string
-  /** 做了百分之几；这种任务不报进度时为 null，只显示状态的那句话。 */
+  /** 做了百分之几；还不知道总数时为 null，只显示状态的那句话。 */
   percent: number | null
   state: string
   paused: boolean
-  /** 能中途取消：现在只有完整性检查能，它在两份副本之间停下。 */
+  /** 能中途取消：在两份之间停下，停下时没有做了一半的事。 */
   cancellable?: boolean
   /** 已经要求取消，等它停下。 */
   cancelling?: boolean
@@ -125,11 +125,10 @@ export interface OrphanRow {
 export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'orphans'
 
 export interface TasksData {
-  /** 进行中的后台任务；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
+  /** 进行中的后台任务，包括常驻进程自己发起的；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
   running?: RunningTask[]
-  /** 只列得出在页面上手动开始的任务：常驻进程自己做的调和、排空、整理还看不到进度。后端补上后去掉。 */
-  manualOnly?: true
   queued: number
+  /** 现在没在做的后台任务，各一句话（例如下次什么时候做）。 */
   idle: string[]
   /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */
   events?: { at: number; text: string }[]

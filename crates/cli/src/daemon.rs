@@ -9,6 +9,7 @@ use filestore_core::clock::SystemClock;
 
 use crate::blob::blob;
 use crate::cli::*;
+use crate::commands::print_tasks;
 use crate::open::*;
 use crate::{files, mounts, remote};
 
@@ -87,7 +88,7 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         ) => false,
         Command::Blob(_) => true,
         Command::Location(LocationCommand::Remove { .. }) => true,
-        Command::Maintain(MaintainCommand::Status) => false,
+        Command::Maintain(MaintainCommand::Status | MaintainCommand::Tasks) => false,
         Command::Maintain(_) => true,
         _ => false,
     }
@@ -99,6 +100,7 @@ pub(crate) struct Daemon {
     pub(crate) mounts: Arc<mounts::Mounts>,
     pub(crate) fs: Arc<filestore_core::naming::Fs>,
     pub(crate) maintainer: filestore_core::maintenance::Maintainer,
+    pub(crate) tasks: Arc<filestore_core::tasks::Tasks>,
     pub(crate) web: Option<filestore_web::Server>,
 }
 
@@ -111,6 +113,9 @@ impl Daemon {
         if let Some(w) = self.web {
             w.stop();
         }
+        // 网页停了，不会再有手动开始的任务。进行中的后台任务（包括手动开始的）都要求停下：
+        // 它们在下一个取消点停下，停下时没有做了一半的事。
+        self.tasks.cancel_all();
         self.maintainer.stop();
     }
 }
@@ -133,10 +138,18 @@ pub(crate) fn start_daemon(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
     );
+    // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
+    let tasks = Arc::new(filestore_core::tasks::Tasks::default());
     // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
     let mounts = Arc::new(mounts::Mounts::new(fs.clone()));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts) = (fs.clone(), o.layer.clone(), mounts.clone());
+        let (fs, layer, mounts, tasks, meta) = (
+            fs.clone(),
+            o.layer.clone(),
+            mounts.clone(),
+            tasks.clone(),
+            o.meta.clone(),
+        );
         Arc::new(
             move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
                 let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
@@ -218,6 +231,9 @@ pub(crate) fn start_daemon(
                         files::outln!(io, "已清除 {} 的记录", mountpoint.display());
                         Ok(())
                     }
+                    Command::Maintain(MaintainCommand::Tasks) => {
+                        print_tasks(Some(&tasks), &layer, &meta, io.out)
+                    }
                     _ => Err("这条命令不能转给运行中的服务".into()),
                 }
             },
@@ -234,13 +250,18 @@ pub(crate) fn start_daemon(
             move || live.managed()
         },
         o.live.clone(),
+        tasks.clone(),
         Default::default(),
         move |e| {
+            let cancelled = |c: bool| if c { "（已取消）" } else { "" };
             let line = match e {
                 Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
-                Event::Reconciled(r) if r.copied + r.removed + r.protected + r.failed > 0 => {
+                Event::Reconciled(r)
+                    if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
+                {
                     Some(format!(
-                        "调和：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                        "调和{}：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                        cancelled(r.cancelled),
                         r.copied,
                         r.removed,
                         r.unsatisfied,
@@ -248,8 +269,16 @@ pub(crate) fn start_daemon(
                         r.protected_note()
                     ))
                 }
-                Event::Reclaimed(n) if n > 0 => Some(format!("回收了 {n} 个 object")),
-                Event::Evicted(n) => Some(format!("淘汰了 {n} 份过期的缓存副本")),
+                Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
+                    "回收了 {} 个 object{}",
+                    r.removed,
+                    cancelled(r.cancelled)
+                )),
+                Event::Evicted(r) if r.cancelled || r.evicted > 0 => Some(format!(
+                    "淘汰了 {} 份过期的缓存副本{}",
+                    r.evicted,
+                    cancelled(r.cancelled)
+                )),
                 Event::Failed(m) => Some(format!("后台任务出错：{m}")),
                 _ => None,
             };
@@ -275,7 +304,7 @@ pub(crate) fn start_daemon(
                 verify: Default::default(),
                 stop: Some(stop),
                 db_check: Default::default(),
-                tasks: Default::default(),
+                tasks: tasks.clone(),
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
@@ -292,6 +321,7 @@ pub(crate) fn start_daemon(
         mounts,
         fs,
         maintainer,
+        tasks,
         web,
     })
 }
