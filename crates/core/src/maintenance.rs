@@ -748,6 +748,8 @@ mod tests {
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"abcdef").unwrap();
         layer.flush(id).unwrap();
+        // 回报之后第二份还可能在后台写：等它写完，副本表里才有两份。
+        layer.wait_background_writes();
         let object = layer.tile_detail(id, 0).unwrap().objects[0].clone();
         let bad = object.replicas[0].location;
         controls[bad.0[0] as usize - 1].overwrite_directly(object.id, b"garbage".to_vec());
@@ -793,6 +795,8 @@ mod tests {
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"abcdef").unwrap();
         layer.flush(id).unwrap();
+        // 回报之后第二份还可能在后台写：等它写完，副本表里才有两份。
+        layer.wait_background_writes();
         let object = layer.tile_detail(id, 0).unwrap().objects[0].clone();
         // 改坏读取时先读的那一份：读照样成功（换一份读），损坏的那份记下了。
         let mut bad = None;
