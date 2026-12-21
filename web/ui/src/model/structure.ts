@@ -56,6 +56,16 @@ export interface ObjectInfo {
   /** 仍被 slice 引用的字节数；小于 size 说明有一部分被遮住了。 */
   liveBytes: number
   replicas: ObjectReplica[]
+  /** 这个 object 被隔离的副本：不算数、读取不用，等用户在任务页确认删除。没有时可以不给。 */
+  quarantined?: QuarantinedReplica[]
+}
+
+/** 一份被隔离的副本（损坏：文件在，内容不对；丢失：没有文件，只有记录）。 */
+export interface QuarantinedReplica {
+  location: string
+  reason: 'corrupt' | 'missing'
+  /** 什么时候隔离的（毫秒时间戳）。 */
+  at: number
 }
 
 /** 选中一格之后要的细节。 */
