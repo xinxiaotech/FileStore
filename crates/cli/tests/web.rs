@@ -1364,6 +1364,28 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
     let (c, msg) = post("/api/location/desired?name=d1&desired=read-only&no_fallback=1");
     assert_eq!(c, 400, "{msg}");
     assert!(loc("d1").contains("\"desired\":\"enabled\""));
+    // no_fallback 只认 1 和 true：别的值（例如 0）拒绝，什么都不改。
+    for v in ["0", "false", "", "yes"] {
+        let (c, msg) = post(&format!(
+            "/api/location/desired?name=d1&desired=drained&no_fallback={v}"
+        ));
+        assert_eq!(c, 400, "no_fallback={v}: {msg}");
+        assert!(
+            loc("d1").contains("\"desired\":\"enabled\""),
+            "{}",
+            loc("d1")
+        );
+    }
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=drained&no_fallback=true").0,
+        200
+    );
+    assert!(
+        loc("d1").contains("\"desired\":\"drained\",\"drain_fallback\":false"),
+        "{}",
+        loc("d1")
+    );
+    assert_eq!(post("/api/location/desired?name=d1&desired=enabled").0, 200);
     // 不用备用存储位置的排空：记下来；别处放不下第二份，调和之后那份原样留着，挡着排空完成。
     assert_eq!(
         post("/api/location/desired?name=d1&desired=drained&no_fallback=1").0,

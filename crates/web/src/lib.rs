@@ -397,6 +397,17 @@ fn param<'a>(req: &'a Request, name: &str) -> Result<&'a str, (u16, String)> {
         .ok_or_else(|| bad(format!("缺少参数 {name}")))
 }
 
+/// 开关参数：不给是假，`1` 或 `true` 是真，别的值拒绝（免得 `0`、`false` 被当成给了）。
+fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
+    match req.query.get(name).map(String::as_str) {
+        None => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some(v) => Err(bad(format!(
+            "参数 {name} 只能是 1 或 true，不要关时不给：{v}"
+        ))),
+    }
+}
+
 fn need_post(req: &Request) -> Result<(), (u16, String)> {
     if req.method == "POST" {
         Ok(())
@@ -448,8 +459,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let desired = locations::parse_desired(param(req, "desired")?)
                 .ok_or_else(|| bad("期望状态只能是 enabled、read-only、offline、drained"))?;
             let name = param(req, "name")?;
-            // 给了 no_fallback：这次排空不用备用存储位置。只和排空一起用。
-            let no_fallback = param(req, "no_fallback").is_ok();
+            // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
+            let no_fallback = flag(req, "no_fallback")?;
             if desired == DesiredState::Drained {
                 locations::drain(&svc.meta, name, !no_fallback).map_err(fs_err)?;
             } else if no_fallback {
