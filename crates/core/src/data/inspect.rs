@@ -11,8 +11,8 @@ use super::quarantine::QuarantineReason;
 use super::resolve::resolve;
 use super::{BlobId, DataError, DataLayer, SliceRow, to16};
 use crate::placement::{
-    LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan, plan_avoiding,
-    write_targets,
+    DesiredState, LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan,
+    plan_avoiding, write_targets,
 };
 use crate::storage::{LocationId, ObjectId};
 
@@ -209,8 +209,8 @@ pub struct PlacementStatus {
 pub enum FallbackReason {
     /// 按配置，预期位置和写缓存就凑不够保底份数：这些副本会一直留在那里。
     ByConfiguration,
-    /// 预期位置和写缓存里，这些存储位置现在放不下新副本（离线、只读、下线、写满、排空中、
-    /// 没有接入）。
+    /// 预期位置和写缓存里，还缺副本的 object 本来可以放、现在放不下新副本的存储位置（离线、
+    /// 只读、下线、写满、没有接入，或者那里有它被隔离的副本）。
     Unavailable(Vec<LocationId>),
     /// 预期位置已经补上：备用副本不再需要，等下一次淘汰。
     Settled,
@@ -575,6 +575,9 @@ impl DataLayer {
         let mut unreadable_at: BTreeSet<LocationId> = BTreeSet::new();
         let (mut unreadable, mut cache_only, mut protected) = (0usize, 0usize, 0usize);
         let mut on_fallback = 0usize;
+        // 有备用副本、去掉备用副本就不够保底份数的 object：它们缺的那几份能放到哪些存储位置
+        // 之外（已有副本的、有被隔离的副本的）。
+        let mut short: Vec<(BTreeSet<LocationId>, BTreeSet<LocationId>)> = Vec::new();
         // 保底份数按所有存储位置的标签分组，不只是已接入的。
         let all = self.view.locations();
         let min = &policy.min_copies;
@@ -610,6 +613,10 @@ impl DataLayer {
             }
             if list.iter().any(|r| r.fallback) {
                 on_fallback += 1;
+                let kept = list.iter().filter(|r| !r.fallback).map(|r| r.loc);
+                if min.count(&all, kept) < need {
+                    short.push((list.iter().map(|r| r.loc).collect(), avoid.clone()));
+                }
             }
             if !list.iter().any(|r| available(r.loc)) {
                 unreadable += 1;
@@ -659,16 +666,21 @@ impl DataLayer {
             cache_only_object_count: cache_only,
             protected_cache_object_count: protected,
             fallback_object_count: on_fallback,
-            fallback_reason: (on_fallback > 0).then(|| self.fallback_reason(&policy, &all)),
+            fallback_reason: (on_fallback > 0).then(|| self.fallback_reason(&policy, &all, &short)),
         })
     }
 
     /// 为什么有副本放在备用存储位置上：按配置凑不够；或者列出预期位置和写缓存里现在
-    /// 放不下新副本的存储位置；都不是时备用副本等着淘汰。
+    /// 放不下新副本、而还缺副本的 object 本来可以放过去的存储位置；都不是时备用副本等着淘汰。
+    ///
+    /// `short` 是去掉备用副本就不够保底份数的 object，各带已有副本的存储位置和有被隔离的
+    /// 副本的存储位置。排空中的存储位置不列：它们本来就不在规划里，因为排空才凑不够时
+    /// 按配置就凑不够。
     fn fallback_reason(
         &self,
         policy: &crate::placement::Policy,
         all: &[LocationInfo],
+        short: &[(BTreeSet<LocationId>, BTreeSet<LocationId>)],
     ) -> FallbackReason {
         let need = policy.min_copies.required();
         if write_targets(policy, &by_configuration(all)).reachable < need {
@@ -678,12 +690,17 @@ impl DataLayer {
         let blocked: Vec<LocationId> = all
             .iter()
             .filter(|l| {
-                policy
-                    .expected_placement
-                    .iter()
-                    .chain(cache)
-                    .any(|c| c.selector.matches(&l.tags))
-                    && (!l.writable() || self.store(l.id).is_none())
+                l.desired != DesiredState::Drained
+                    && policy
+                        .expected_placement
+                        .iter()
+                        .chain(cache)
+                        .any(|c| c.selector.matches(&l.tags))
+                    && short.iter().any(|(holding, avoid)| {
+                        avoid.contains(&l.id)
+                            || (!holding.contains(&l.id)
+                                && (!l.writable() || self.store(l.id).is_none()))
+                    })
             })
             .map(|l| l.id)
             .collect();

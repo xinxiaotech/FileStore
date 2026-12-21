@@ -557,3 +557,26 @@ fn an_unexpired_cache_replica_on_a_drained_location_does_not_make_the_fallback_c
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 2])]);
     m.check_consistent().unwrap();
 }
+
+#[test]
+fn the_fallback_reason_names_only_locations_that_keep_this_object_short() {
+    // 预期位置在 0、1、3 里挑两份，保底 2 份；备用存储位置是 2。3 排空中，1 离线：
+    // 原因里只有 1，排空中的 3 本来就不在规划里。
+    let m = setup(4, expected(2, 2), &[0, 1, 3], &[2]);
+    m.edit_location(3, |l| l.desired = DesiredState::Drained);
+    m.set_offline(1, true);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!(
+        s.fallback_reason,
+        Some(FallbackReason::Unavailable(vec![lid(1)]))
+    );
+    // 1 回来、调和补上：3 改成离线也和这个文件无关，备用副本等下一次淘汰。
+    m.set_offline(1, false);
+    m.edit_location(3, |l| l.desired = DesiredState::Enabled);
+    m.set_offline(3, true);
+    m.layer.reconcile().unwrap();
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!(s.fallback_reason, Some(FallbackReason::Settled));
+}
