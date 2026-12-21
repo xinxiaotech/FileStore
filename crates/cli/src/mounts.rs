@@ -402,8 +402,11 @@ mod sys {
         }
         Ok(())
     }
-    pub fn discard(h: Handle) {
-        drop(h);
+    /// 看起来已经不在的挂载：停掉它。WinFsp 的挂载丢掉句柄不会撤掉，而“盘符或目录不存在”
+    /// 也可能只是一次读根目录出错，这时直接丢掉会留下一个还挂着、却不在列表里的盘符。
+    /// 停掉时撤的是这个挂载自己的挂载点，不是按路径找，不会碰到别的东西。
+    pub fn discard(mut h: Handle) {
+        let _ = unmount(&mut h);
     }
 }
 
