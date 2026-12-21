@@ -438,28 +438,9 @@ fn periodic_checks(
                 break;
             }
         }
-        let due = match layer.periodic_due() {
-            Ok(d) => d,
-            Err(e) => {
-                on_event(Event::Failed(format!("定期检查：{e}")));
-                continue;
-            }
-        };
-        let Some(next) = due.next_at else {
-            // 没有要定期检查的副本（都不定期检查、离线，或者还没有数据）。
-            tasks.remove_schedule(Kind::PeriodicCheck);
+        let Some((due, next)) = periodic_schedule(layer, tasks, last_end, gap, on_event) else {
             continue;
         };
-        let every = crate::periodic::global(layer.meta())
-            .ok()
-            .flatten()
-            .unwrap_or(crate::periodic::BUILTIN);
-        let next = next.max(last_end.saturating_add(gap));
-        tasks.set_schedule(Schedule {
-            kind: Kind::PeriodicCheck,
-            every_ms: every.api_ms(),
-            next_at_ms: next,
-        });
         if next > now_ms() || due.count == 0 {
             continue;
         }
@@ -494,6 +475,8 @@ fn periodic_checks(
         };
         shared.state.lock().unwrap().checking = None;
         last_end = now_ms();
+        // 马上更新排程，不等下一次查看：界面上的“下一轮”不该停在刚做完的这一轮。
+        periodic_schedule(layer, tasks, last_end, gap, on_event);
         on_event(match result {
             Ok(Ok(Report::PeriodicCheck(r))) => Event::PeriodicChecked(r),
             Ok(Ok(_)) => unreachable!("只做定期检查"),
@@ -501,6 +484,40 @@ fn periodic_checks(
             Err(e) => Event::Failed(format!("定期检查：{e}")),
         });
     }
+}
+
+/// 看看现在有多少到期的副本，更新定期检查的排程。没有要定期检查的副本时去掉排程，
+/// 返回 `None`；否则返回到期的情况和下一轮最早什么时候开始（离上一轮结束至少 `gap`）。
+fn periodic_schedule(
+    layer: &DataLayer,
+    tasks: &Tasks,
+    last_end: u64,
+    gap: u64,
+    on_event: &(dyn Fn(Event) + Send + Sync),
+) -> Option<(crate::data::PeriodicDue, u64)> {
+    let due = match layer.periodic_due() {
+        Ok(d) => d,
+        Err(e) => {
+            on_event(Event::Failed(format!("定期检查：{e}")));
+            return None;
+        }
+    };
+    let Some(next) = due.next_at else {
+        // 没有要定期检查的副本（都不定期检查、离线，或者还没有数据）。
+        tasks.remove_schedule(Kind::PeriodicCheck);
+        return None;
+    };
+    let every = crate::periodic::global(layer.meta())
+        .ok()
+        .flatten()
+        .unwrap_or(crate::periodic::BUILTIN);
+    let next = next.max(last_end.saturating_add(gap));
+    tasks.set_schedule(Schedule {
+        kind: Kind::PeriodicCheck,
+        every_ms: every.api_ms(),
+        next_at_ms: next,
+    });
+    Some((due, next))
 }
 
 impl Drop for Maintainer {
