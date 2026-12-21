@@ -5,12 +5,20 @@
 //! 但还是保底的一部分，由淘汰的规则保护，别处补够之后到期淘汰。
 //! 复制先登记再写入、提交时再撤销登记，崩溃或放弃留下的文件由待删除表回收，
 //! 与刷出的写入是同一套保护。
+//!
+//! 规划里的复制做完了、保有的副本仍少于保底份数时，往备用存储位置复制，能放几份放几份。
+//! 排空中的存储位置上要搬走的副本这时不算：它们之后会被移除或淘汰。备用副本不再需要时
+//! 由淘汰去掉，不另做搬回。
 
 use rusqlite::{OptionalExtension, params};
 
+use std::collections::BTreeSet;
+
 use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, is_intact, min_copies_kept_without, to16, ts};
-use crate::placement::{LocationInfo, MinCopies, plan_avoiding};
+use crate::placement::{
+    DesiredState, LocationInfo, MinCopies, Policy, Selector, fallback_targets, plan_avoiding,
+};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一次调和的统计。
@@ -18,8 +26,10 @@ use crate::storage::{LocationId, ObjectId};
 pub struct ReconcileReport {
     /// 检查了几个 object。
     pub checked: usize,
-    /// 新建的副本数。
+    /// 新建的副本数（包括放到备用存储位置上的）。
     pub copied: usize,
+    /// 其中放到备用存储位置上的副本数。
+    pub fallback: usize,
     /// 移除（交给待删除表）的多余副本数。
     pub removed: usize,
     /// 多余、但移除了剩下的副本就少于保底份数，因而转成缓存副本留下的副本数。
@@ -31,16 +41,20 @@ pub struct ReconcileReport {
 }
 
 impl ReconcileReport {
-    /// 给用户看的补充说明：有多余的副本为保底份数留下时说明几份，没有时是空的。
+    /// 给用户看的、和保底份数有关的补充说明：有副本放到了备用存储位置、有多余的副本为保底份数
+    /// 留下时各说几份，都没有时是空的。
     pub fn protected_note(&self) -> String {
-        if self.protected == 0 {
-            String::new()
-        } else {
-            format!(
+        let mut out = String::new();
+        if self.fallback > 0 {
+            out += &format!("；其中 {} 份放到了备用存储位置", self.fallback);
+        }
+        if self.protected > 0 {
+            out += &format!(
                 "；{} 份多余的副本为保底份数留下，转成了缓存副本",
                 self.protected
-            )
+            );
         }
+        out
     }
 }
 
@@ -62,6 +76,7 @@ impl DataLayer {
             match self.reconcile_object(id) {
                 Ok(r) => {
                     report.copied += r.copied;
+                    report.fallback += r.fallback;
                     report.removed += r.removed;
                     report.protected += r.protected;
                     report.unsatisfied += usize::from(r.unsatisfied);
@@ -132,8 +147,27 @@ impl DataLayer {
             }
         }
         // 只有要求都已用现有副本满足、没有哪份暂时读不到时，才删多余的副本。
-        if all_added && !pending && p.satisfied() && p.unavailable() == 0 {
-            let all = self.view.locations();
+        let removing = all_added && !pending && p.satisfied() && p.unavailable() == 0;
+        let all = self.view.locations();
+        // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
+        if !pending && let Some(selector) = self.fallback_selector() {
+            match self.copy_to_fallback(
+                object,
+                stored_size as u64,
+                checksum,
+                &policy,
+                &selector,
+                &all,
+                removing,
+            ) {
+                Ok(n) => {
+                    report.copied += n;
+                    report.fallback += n;
+                }
+                Err(_) => all_added = false,
+            }
+        }
+        if removing && all_added {
             for loc in &p.surplus {
                 match self.drop_replica(object, *loc, &policy.min_copies, &all)? {
                     Dropped::Removed => report.removed += 1,
@@ -147,6 +181,71 @@ impl DataLayer {
             return Err(DataError::ObjectUnavailable(object));
         }
         Ok(report)
+    }
+
+    /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份。
+    ///
+    /// 排空中的存储位置上的副本要搬走的不算：缓存副本会被淘汰，持久副本在 `removing`
+    /// （这一轮要移除多余的副本）时会被移除。所在存储位置离线的照旧算。
+    /// 有一份复制失败就返回错误，已经放下的照旧算数。
+    #[allow(clippy::too_many_arguments)]
+    fn copy_to_fallback(
+        &self,
+        object: ObjectId,
+        stored_size: u64,
+        checksum: u32,
+        policy: &Policy,
+        selector: &Selector,
+        all: &[LocationInfo],
+        removing: bool,
+    ) -> Result<usize, DataError> {
+        let min = &policy.min_copies;
+        let super::ObjectReplicas {
+            counted,
+            quarantined,
+        } = self.meta.with(|c| super::replicas_of(c, object))?;
+        let drained: BTreeSet<_> = all
+            .iter()
+            .filter(|l| l.desired == DesiredState::Drained)
+            .map(|l| l.id)
+            .collect();
+        let staying: Vec<_> = counted
+            .iter()
+            .filter(|r| !(drained.contains(&r.loc) && (r.cache || removing)))
+            .map(|r| r.loc)
+            .collect();
+        if min.count(all, staying.iter().copied()) >= min.required() {
+            return Ok(0);
+        }
+        // 已经有副本的（包括要搬走的）、有被隔离的副本的、没有接入的存储位置不放。
+        let mut exclude = quarantined;
+        exclude.extend(counted.iter().map(|r| r.loc));
+        exclude.extend(
+            all.iter()
+                .filter(|l| self.store(l.id).is_none())
+                .map(|l| l.id),
+        );
+        let picks = fallback_targets(selector, min, all, &staying, &exclude, min.required());
+        let now = ts(self.clock.now());
+        let mut placed = 0;
+        let mut failed = None;
+        for loc in picks {
+            match self.copy_replica(
+                object,
+                stored_size,
+                checksum,
+                &counted,
+                Written::fallback(loc, now),
+            ) {
+                Ok(true) => placed += 1,
+                Ok(false) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        match failed {
+            Some(e) if placed == 0 => Err(e),
+            Some(_) | None => Ok(placed),
+        }
     }
 
     /// 把缓存副本转成持久副本（去掉有效期；是备用副本的，标记一起去掉）。
@@ -346,6 +445,7 @@ enum Dropped {
 #[derive(Default)]
 pub(crate) struct ObjectReport {
     pub copied: usize,
+    pub fallback: usize,
     pub removed: usize,
     pub protected: usize,
     pub unsatisfied: bool,

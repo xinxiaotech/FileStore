@@ -14,7 +14,7 @@ use super::writes::Written;
 use super::{
     BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replicas_of, to16, ts,
 };
-use crate::placement::{MinCopies, Policy, plan_avoiding};
+use crate::placement::{DesiredState, MinCopies, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -142,6 +142,7 @@ impl DataLayer {
     }
 
     /// 把记下的读取时间写进元数据库续期：剩余有效期不足一半才续，续成“读取时间加有效期”。
+    /// 备用副本不续期：它不再被保底份数需要时就该淘汰，之后的读取再按读缓存建一份。
     pub fn flush_touches(&self) -> usize {
         let touched: Vec<_> = std::mem::take(&mut *self.touches.lock().unwrap())
             .into_iter()
@@ -160,7 +161,7 @@ impl DataLayer {
                 Ok(c.execute(
                     "UPDATE replica SET expire_at=?1
                      WHERE object_id=?2 AND location_id=?3 AND quarantined_at IS NULL
-                       AND expire_at IS NOT NULL AND expire_at < ?4",
+                       AND fallback=0 AND expire_at IS NOT NULL AND expire_at < ?4",
                     params![
                         new_expire,
                         object.0.as_slice(),
@@ -176,26 +177,37 @@ impl DataLayer {
 
     /// 淘汰已过期的缓存副本，受保底份数保护的除外：去掉之后剩下的副本（持久副本和缓存副本
     /// 都算，离线存储位置上的也算，按计数键数）会少于保底份数时不动，过期多久都一样。
-    /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉过期早的。
+    /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉排空中的存储位置上的（它们
+    /// 本来就要搬走），其次是备用副本（备用存储位置只是临时放），其次过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     ///
     /// 被隔离的副本不淘汰（它留到用户确认删除），也不算进剩下的副本。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
-        let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
+        // (object, 存储位置, 是不是备用副本, 到期时间)
+        let mut victims: Vec<(ObjectId, LocationId, bool, i64)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT object_id, location_id FROM replica
-                 WHERE expire_at IS NOT NULL AND expire_at <= ?1 AND quarantined_at IS NULL
-                 ORDER BY object_id, expire_at, location_id",
+                "SELECT object_id, location_id, fallback, expire_at FROM replica
+                 WHERE expire_at IS NOT NULL AND expire_at <= ?1 AND quarantined_at IS NULL",
             )?;
             let rows = stmt.query_map(params![now], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
             })?;
             let mut v = Vec::new();
             for row in rows {
-                let (o, l) = row?;
-                v.push((ObjectId(to16(o)?), LocationId(to16(l)?)));
+                let (o, l, fallback, expire_at) = row?;
+                v.push((
+                    ObjectId(to16(o)?),
+                    LocationId(to16(l)?),
+                    fallback,
+                    expire_at,
+                ));
             }
             Ok(v)
         })?;
@@ -203,9 +215,17 @@ impl DataLayer {
             return Ok(0);
         }
         let locations = self.view.locations();
+        let drained = |loc: &LocationId| {
+            locations
+                .iter()
+                .any(|l| l.id == *loc && l.desired == DesiredState::Drained)
+        };
+        victims.sort_by_key(|(object, loc, fallback, expire_at)| {
+            (*object, !drained(loc), !*fallback, *expire_at, *loc)
+        });
         let mut evicted = 0;
         let mut current: Option<(ObjectId, MinCopies)> = None;
-        for (object, loc) in victims {
+        for (object, loc, _, _) in victims {
             if current.as_ref().is_none_or(|(o, _)| *o != object) {
                 // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
                 let min = self

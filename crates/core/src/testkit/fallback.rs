@@ -1,10 +1,13 @@
 //! 备用存储位置：预期位置和写缓存凑不够保底份数时，临时放副本的存储位置。
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use super::multi_location::{Multi, lid, spare_selector};
-use crate::data::{BlobId, DataError};
-use crate::placement::{MinCopies, Policy, ReplicaRequirementClause, Selector};
+use crate::data::{BlobId, DataError, QuarantineReason, QuarantineSelection};
+use crate::placement::{
+    CacheRequirement, DesiredState, MinCopies, Policy, ReplicaRequirementClause, Selector,
+};
 use crate::storage::memory::Op;
 use crate::storage::{LocationId, ObjectId, StorageError};
 
@@ -233,4 +236,185 @@ fn compaction_while_an_expected_location_is_offline_also_uses_the_fallback_locat
     // 整理出的新 object 有一份在备用存储位置上。
     assert!(!on_fallback(&m).is_empty());
     assert!(placed(&m).iter().all(|s| s.len() == 2));
+}
+
+/// 只有一个 object 的 blob 的那个 object。
+fn only_object(m: &Multi) -> ObjectId {
+    let objects: Vec<ObjectId> = m.replicas().into_keys().collect();
+    assert_eq!(objects.len(), 1);
+    objects[0]
+}
+
+#[test]
+fn reconcile_puts_a_lost_copy_on_a_fallback_location_and_eviction_takes_it_back_off() {
+    // 预期位置两份（0、1），保底 2 份，备用存储位置是 2。
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let object = only_object(&m);
+    // 1 上那份丢了、被隔离：那里删掉它之前放不了新的，预期位置一时补不上。
+    m.controls[1].remove_directly(object);
+    m.quarantine(object, lid(1), QuarantineReason::Missing);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.failed), (1, 1, 0));
+    assert!(r.protected_note().contains("1 份放到了备用存储位置"));
+    assert_eq!(on_fallback(&m), vec![(object, 2)]);
+    // 它受保底份数保护：淘汰、再调和都不动它。
+    m.clock.advance(Duration::from_secs(100_000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback), (0, 0));
+
+    // 用户删掉被隔离的那份：调和在 1 上补回持久副本，备用副本随后淘汰、回收。
+    m.layer
+        .delete_quarantined(&QuarantineSelection::These(vec![(object, lid(1))]))
+        .unwrap();
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback), (1, 0));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    m.reclaim_everything();
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn copies_written_to_a_fallback_location_move_back_when_the_expected_location_returns() {
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    m.set_offline(1, true);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    assert_eq!(on_fallback(&m).len(), 1);
+    // 离线期间调和、淘汰反复进行，什么都不变。
+    for _ in 0..3 {
+        let r = m.layer.reconcile().unwrap();
+        assert_eq!((r.copied, r.removed), (0, 0));
+        m.clock.advance(Duration::from_secs(3600));
+        assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    }
+    // 回来之后：复制到 1，备用副本淘汰；之后再调和、淘汰什么都不做。
+    m.set_offline(1, false);
+    m.run_like_the_daemon(Duration::from_secs(3600));
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.reconcile().unwrap().copied, 0);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_fallback_replica_that_min_copies_always_needs_stays_and_is_not_renewed_by_reads() {
+    // 预期位置一份、保底 2 份：备用副本一直要留着。备用存储位置同时也是读缓存的存储位置。
+    let mut p = expected(1, 2);
+    p.read_cache = Some(CacheRequirement {
+        clause: ReplicaRequirementClause::n_of(1, spare_selector()),
+        ttl: Duration::from_secs(100),
+    });
+    let m = setup(3, p, &[0, 1], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let placed_at = expire_of(&m, lid(2));
+    m.run_like_the_daemon(Duration::from_secs(5 * 24 * 3600));
+    assert_eq!(on_fallback(&m).len(), 1);
+    // 读取不给它续期：有效期仍是放下的时间。
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    m.layer.flush_touches();
+    assert_eq!(expire_of(&m, lid(2)), placed_at);
+    // 保底降到 1 份：不再需要它，下一次淘汰就去掉；之后的读取再按读缓存建一份。
+    let mut p = expected(1, 1);
+    p.read_cache = Some(CacheRequirement {
+        clause: ReplicaRequirementClause::n_of(1, spare_selector()),
+        ttl: Duration::from_secs(100),
+    });
+    m.set_policy(p);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(m.layer.run_cache_jobs(10), 1);
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 2])]);
+}
+
+#[test]
+fn a_fallback_replica_the_plan_picks_becomes_durable() {
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    m.set_offline(1, true);
+    let (_, r) = write(&m, b"abcdef");
+    r.unwrap();
+    // 备用存储位置也进了预期位置：调和直接把那份转成持久副本，标记去掉。
+    m.edit_location(2, |l| {
+        l.tags.insert("exp".into(), "y".into());
+    });
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback), (1, 0));
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(expire_of(&m, lid(2)), None);
+}
+
+#[test]
+fn draining_moves_copies_that_min_copies_needs_to_a_fallback_location() {
+    // 0、1 上各一份。之后预期位置一份、保底 2 份，排空 0：预期位置放不下第二份，
+    // 备用存储位置 2 接下它，排空能完成。
+    let m = setup(3, expected(2, 1), &[0, 1], &[]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    m.set_policy(expected(1, 2));
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    // 没有备用存储位置：那份留着，转成受保护的缓存副本。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (0, 0, 1));
+    // 设了备用存储位置：复制过去，排空中的那份随后淘汰。
+    m.mark_spare(2);
+    m.set_fallback(Some(spare_selector()));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback), (1, 1));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 0);
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    // 之后反复调和、淘汰都不再动它。
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+
+    // 排空中的是持久副本、设了备用存储位置：同一轮里复制过去并移除它。
+    let m = setup(3, expected(2, 1), &[0, 1], &[2]);
+    let (_, r) = write(&m, b"abcdef");
+    r.unwrap();
+    m.set_policy(expected(1, 2));
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.removed, r.protected), (1, 1, 1, 0));
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 0);
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_draining_replica_is_not_copied_to_a_fallback_location_while_the_expected_placement_is_short() {
+    // 预期位置要两份，只剩 1 一个符合条件的存储位置：条目凑不满，排空中的持久副本不移除，
+    // 也就不为它往备用存储位置复制。
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    let (_, r) = write(&m, b"abcdef");
+    r.unwrap();
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.unsatisfied), (0, 0, 1));
+    assert!(on_fallback(&m).is_empty());
+}
+
+/// `loc` 上那份副本的到期时间。
+fn expire_of(m: &Multi, loc: LocationId) -> Option<i64> {
+    m.meta
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT expire_at FROM replica WHERE location_id=?1",
+                rusqlite::params![loc.0.as_slice()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
 }
