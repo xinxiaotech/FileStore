@@ -356,3 +356,16 @@ fn an_upload_with_no_room_is_answered_as_insufficient_storage() {
     );
     assert_eq!(req(&addr, "GET", "/dav/full.bin", &[], b"").0, 404);
 }
+
+#[test]
+fn an_upload_with_no_storage_location_to_take_it_is_not_called_insufficient_storage() {
+    let (_dir, db) = setup();
+    // 唯一的存储位置下线了：缺的不是空间，不能回答 507 让客户端以为盘满了。
+    cli(&db, &["location", "set", "d1", "--desired", "offline"]);
+    let (_server, addr) = start(&db, None);
+    let (c, _, body) = req(&addr, "PUT", "/dav/off.bin", &[], &[7u8; 5000]);
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(c, 503, "{body}");
+    assert!(body.contains("已下线"), "{body}");
+    assert_eq!(req(&addr, "GET", "/dav/off.bin", &[], b"").0, 404);
+}

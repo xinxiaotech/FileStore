@@ -159,6 +159,7 @@ pub fn write_response(mut stream: &TcpStream, resp: Response) {
         412 => "Precondition Failed",
         416 => "Range Not Satisfiable",
         423 => "Locked",
+        503 => "Service Unavailable",
         507 => "Insufficient Storage",
         400 => "Bad Request",
         403 => "Forbidden",
