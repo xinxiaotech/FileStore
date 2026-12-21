@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use filestore_core::data::{
-    BlobId, MinCopiesStatus, PlacementStatus, Readable, ReplicaCheck, TileCheck, VerifyPhase,
-    VerifyReport,
+    BlobId, FallbackReason, MinCopiesStatus, PlacementStatus, Readable, ReplicaCheck, TileCheck,
+    VerifyPhase, VerifyReport,
 };
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
@@ -207,8 +207,31 @@ fn count_json(c: Count) -> String {
     }
 }
 
+/// 副本为什么在备用存储位置上：`kind` 是 `by_configuration`（按配置预期位置和写缓存就凑不够）、
+/// `unavailable`（`locations` 里的存储位置现在放不下新副本）或 `settled`（已经补上，等淘汰）。
+fn fallback_reason_json(names: &Names, r: &FallbackReason) -> String {
+    let (kind, locations): (&str, &[LocationId]) = match r {
+        FallbackReason::ByConfiguration => ("by_configuration", &[]),
+        FallbackReason::Unavailable(at) => ("unavailable", at),
+        FallbackReason::Settled => ("settled", &[]),
+    };
+    json::object(&[
+        ("kind", json::string(kind)),
+        (
+            "locations",
+            json::array(
+                locations
+                    .iter()
+                    .map(|id| json::string(&names.of(*id)))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
 /// 一个文件的详情：属性、放置状态、副本所在的存储位置、存储结构的概况。
-/// 目录和其他类型只有属性，其余是 null。
+/// 目录和其他类型只有属性，其余是 null。副本的每一行里，备用副本带 `placed_at`（这些备用副本里
+/// 最早放下的时间，毫秒），别的是 null。
 pub(crate) fn file(svc: &Services, req: &Request) -> R {
     let (path, attr) = file_at(svc, req)?;
     let names = Names::load(svc);
@@ -254,6 +277,8 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
                     ("location", json::string(&names.of(r.location))),
                     ("location_id", json::string(&r.location.to_string())),
                     ("cache", r.cache.to_string()),
+                    ("fallback", r.fallback.to_string()),
+                    ("placed_at", json::opt_u64(r.placed_at)),
                     ("available", r.available.to_string()),
                     ("object_count", r.object_count.to_string()),
                 ])
@@ -273,6 +298,13 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
             (
                 "protected_cache_object_count",
                 p.protected_cache_object_count.to_string(),
+            ),
+            ("fallback_object_count", p.fallback_object_count.to_string()),
+            (
+                "fallback_reason",
+                p.fallback_reason
+                    .as_ref()
+                    .map_or("null".into(), |r| fallback_reason_json(&names, r)),
             ),
             ("min_copies", min_copies_json(&p.min_copies, true)),
             ("clauses", json::array(clauses)),
@@ -356,6 +388,7 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
                         ("location", json::string(&names.of(r.location))),
                         ("location_id", json::string(&r.location.to_string())),
                         ("cache", r.cache.to_string()),
+                        ("fallback", r.fallback.to_string()),
                         ("available", r.available.to_string()),
                         ("verified_at", json::opt_u64(r.verified_at)),
                         (

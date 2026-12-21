@@ -10,8 +10,8 @@ use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options, QuarantineReason};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, DesiredState, LocationInfo, Locations, MinCopies, ObservedState,
-    Policy, PolicyProvider, ReplicaRequirementClause, Selector, WritePolicy,
+    CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, Locations, MinCopies,
+    ObservedState, Policy, PolicyProvider, ReplicaRequirementClause, Selector, WritePolicy,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -32,6 +32,14 @@ impl Locations for SharedView {
 
 struct SharedPolicy(Arc<Mutex<Policy>>);
 
+struct SharedFallback(Arc<Mutex<Option<Selector>>>);
+
+impl FallbackProvider for SharedFallback {
+    fn fallback_locations(&self) -> Option<Selector> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 impl PolicyProvider for SharedPolicy {
     fn policy_of(&self, _: BlobId) -> Policy {
         self.0.lock().unwrap().clone()
@@ -45,6 +53,7 @@ pub struct Multi {
     pub controls: Vec<Control>,
     view: Arc<Mutex<Vec<LocationInfo>>>,
     policy: Arc<Mutex<Policy>>,
+    fallback: Arc<Mutex<Option<Selector>>>,
 }
 
 impl Multi {
@@ -98,6 +107,7 @@ impl Multi {
         }
         let view = Arc::new(Mutex::new(infos));
         let policy = Arc::new(Mutex::new(policy));
+        let fallback = Arc::new(Mutex::new(None));
         let options = Options {
             max_object_size: 6,
             compact_slice_threshold: usize::MAX,
@@ -112,6 +122,7 @@ impl Multi {
         let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
             .unwrap()
             .with_policy(Arc::new(SharedPolicy(policy.clone())))
+            .with_fallback(Arc::new(SharedFallback(fallback.clone())))
             .with_locations(Arc::new(SharedView(view.clone())));
         Multi {
             meta,
@@ -120,6 +131,7 @@ impl Multi {
             controls,
             view,
             policy,
+            fallback,
         }
     }
 
@@ -133,6 +145,48 @@ impl Multi {
 
     pub fn set_policy(&self, p: Policy) {
         *self.policy.lock().unwrap() = p;
+    }
+
+    /// 设置备用存储位置；`None` 表示不用。
+    pub fn set_fallback(&self, selector: Option<Selector>) {
+        *self.fallback.lock().unwrap() = selector;
+    }
+
+    /// 给第 `i` 个存储位置打上 `spare=y`，让 `spare_selector()` 选中它。
+    pub fn mark_spare(&self, i: usize) {
+        self.edit_location(i, |l| {
+            l.tags.insert("spare".into(), "y".into());
+        });
+    }
+
+    /// 备用副本：(object, 所在的存储位置)。
+    pub fn fallback_replicas(&self) -> BTreeSet<(ObjectId, LocationId)> {
+        self.meta
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT object_id, location_id, expire_at IS NOT NULL FROM replica
+                     WHERE fallback=1 AND quarantined_at IS NULL",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })?;
+                let mut out = BTreeSet::new();
+                for row in rows {
+                    let (o, l, cache) = row?;
+                    // 备用副本总是缓存副本。
+                    assert!(cache, "备用副本没有有效期");
+                    out.insert((
+                        ObjectId(o.try_into().unwrap()),
+                        LocationId(l.try_into().unwrap()),
+                    ));
+                }
+                Ok(out)
+            })
+            .unwrap()
     }
 
     pub fn edit_location(&self, i: usize, f: impl FnOnce(&mut LocationInfo)) {
@@ -334,6 +388,11 @@ pub(super) fn copies(n: usize) -> Policy {
     Policy::new(vec![ReplicaRequirementClause::n_of(n, Selector::any())])
 }
 
+/// 选中打了 `spare=y` 的存储位置（见 [`Multi::mark_spare`]）。
+pub(super) fn spare_selector() -> Selector {
+    Selector::tag("spare", "y")
+}
+
 /// 任意存储位置上 `n` 份，保底 `min` 份（按存储位置计）。
 pub(super) fn copies_min(n: usize, min: usize) -> Policy {
     let mut p = copies(n);
@@ -403,7 +462,7 @@ fn a_location_that_cannot_be_written_does_not_lower_min_copies() {
             need: 2,
             reached: 1,
             no_space: false,
-            reason: "存储位置 loc1 离线".into(),
+            reason: "存储位置 loc1 离线；没有设置备用存储位置".into(),
         })
     );
     // 确定达不到时一份都不写。
@@ -458,7 +517,7 @@ fn a_concurrent_count_above_the_planned_copies_means_all_but_min_copies_has_no_c
             need: 3,
             reached: 2,
             no_space: false,
-            reason: "预期位置选得出的存储位置按计数键算只有这么多份".into(),
+            reason: "预期位置选得出的存储位置按计数键算只有这么多份；没有设置备用存储位置".into(),
         })
     );
     // 排空中的存储位置不在规划里：保底 1 份时写到剩下的那个。
@@ -814,8 +873,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
         size as u64,
         checksum as u32,
         &sources,
-        locs[1],
-        None,
+        crate::data::Written::durable(locs[1]),
     );
     m.controls[1].clear_failures();
     m.reclaim_everything();
@@ -1015,7 +1073,7 @@ fn a_write_that_cannot_reach_min_copies_says_how_many_and_why() {
             need: 2,
             reached: 1,
             no_space: true,
-            reason: "存储位置 loc1 没有空间".into(),
+            reason: "存储位置 loc1 没有空间；没有设置备用存储位置".into(),
         })
     );
     // 有的没空间、有的离线：不算只缺空间。
@@ -1030,7 +1088,7 @@ fn a_write_that_cannot_reach_min_copies_says_how_many_and_why() {
             need: 3,
             reached: 1,
             no_space: false,
-            reason: "存储位置 loc1 没有空间；存储位置 loc2 只读".into(),
+            reason: "存储位置 loc1 没有空间；存储位置 loc2 只读；没有设置备用存储位置".into(),
         })
     );
 }
@@ -1097,6 +1155,8 @@ enum Step {
     Policy(usize),
     Offline(usize, bool),
     Drain(usize, bool),
+    /// 排空第几个存储位置，这次排空不用备用存储位置。
+    DrainWithoutFallback(usize),
     Reconcile,
     Reclaim,
     Compact,
@@ -1108,6 +1168,10 @@ enum Step {
     Damage(usize),
     /// 确认删除全部被隔离的副本。
     DeleteQuarantined,
+    /// 给第几个存储位置打上或去掉 `spare=y`。
+    Spare(usize, bool),
+    /// 备用存储位置设为 `spare=y`，或者不用。
+    Fallback(bool),
 }
 
 /// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
@@ -1136,6 +1200,8 @@ fn policy_variant(k: usize) -> Policy {
             p.min_copies = MinCopies::of(2);
             p
         }
+        // 预期位置两份，保底三份：只有备用存储位置能补上第三份。
+        10 => copies_min(2, 3),
         _ => {
             let mut p = cached(true, false);
             p.min_copies = MinCopies::of(2).counted_by("disk");
@@ -1144,7 +1210,7 @@ fn policy_variant(k: usize) -> Policy {
     }
 }
 
-const POLICY_VARIANTS: usize = 11;
+const POLICY_VARIANTS: usize = 12;
 
 /// 每个被引用的 object 的副本按当前策略的计数键算是几份；一份副本都没有的也在里面（0 份）。
 fn copy_counts(m: &Multi, policy: &Policy) -> BTreeMap<ObjectId, usize> {
@@ -1182,6 +1248,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
+        1 => (0usize..4).prop_map(Step::DrainWithoutFallback),
         3 => Just(Step::Reconcile),
         2 => Just(Step::Reclaim),
         1 => Just(Step::Compact),
@@ -1189,6 +1256,8 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::CacheJobs),
         1 => (0usize..4).prop_map(Step::Damage),
         1 => Just(Step::DeleteQuarantined),
+        1 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Spare(i, b)),
+        1 => any::<bool>().prop_map(Step::Fallback),
     ]
 }
 
@@ -1212,7 +1281,15 @@ fn run(steps: &[Step]) -> Result<(), String> {
             }
             Step::Flush => {
                 // 存储位置离线或被排空时刷出可以失败，但失败后内容必须不变。
-                let _ = m.flush(id);
+                // 成功时新写的 object 都达到了保底份数（必要时靠备用存储位置）。
+                if m.flush(id).is_ok() {
+                    let need = policy.min_copies.required();
+                    for (o, have) in copy_counts(&m, &policy) {
+                        if !before.contains_key(&o) && have < need {
+                            return Err(format!("{n} 刷出成功，新的 object {o:?} 只有 {have} 份"));
+                        }
+                    }
+                }
             }
             Step::Truncate(len) => match m.layer.truncate(id, *len) {
                 Ok(()) => model.resize(*len as usize, 0),
@@ -1229,12 +1306,20 @@ fn run(steps: &[Step]) -> Result<(), String> {
                     DesiredState::Drained
                 } else {
                     DesiredState::Enabled
-                }
+                };
+                l.drain_fallback = true;
+            }),
+            Step::DrainWithoutFallback(i) => m.edit_location(*i, |l| {
+                l.desired = DesiredState::Drained;
+                l.drain_fallback = false;
             }),
             Step::Reconcile => {
+                let before = replica_rows(&m);
                 m.layer
                     .reconcile()
                     .map_err(|e| format!("{n} reconcile {e}"))?;
+                check_drain_removals(&m, &policy, &before, &replica_rows(&m))
+                    .map_err(|e| format!("{n} {e}"))?;
             }
             Step::Reclaim => {
                 m.clock.advance(Duration::from_secs(3600));
@@ -1279,6 +1364,14 @@ fn run(steps: &[Step]) -> Result<(), String> {
                     })
                     .map_err(|e| format!("{n} delete quarantined {e}"))?;
             }
+            Step::Spare(i, b) => m.edit_location(*i, |l| {
+                if *b {
+                    l.tags.insert("spare".into(), "y".into());
+                } else {
+                    l.tags.remove("spare");
+                }
+            }),
+            Step::Fallback(b) => m.set_fallback(b.then(spare_selector)),
         }
         // 等后台的写结束再往下走：每一步之后的状态只由步骤决定，失败的用例才能重现和缩小。
         m.layer.wait_background_writes();
@@ -1287,6 +1380,10 @@ fn run(steps: &[Step]) -> Result<(), String> {
         let after = copy_counts(&m, &policy);
         if let Some((o, _)) = after.iter().find(|(_, have)| **have == 0) {
             return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
+        }
+        // 备用副本的标记只在缓存副本上。
+        if durable_fallback_replicas(&m) > 0 {
+            return Err(format!("{n} {step:?} 之后有持久副本带着备用副本的标记"));
         }
         // 因为损坏而隔离的副本，文件一直留着，直到用户确认删除。
         for ((o, l), reason) in m.quarantined() {
@@ -1354,7 +1451,103 @@ fn run(steps: &[Step]) -> Result<(), String> {
             ));
         }
     }
+    // 全部在线、策略凑得够：不再有备用副本。
+    if !m.fallback_replicas().is_empty() || durable_fallback_replicas(&m) > 0 {
+        return Err("收尾之后还有备用副本".into());
+    }
     m.check_consistent()
+}
+
+/// 每个 object 算数的副本：(所在的存储位置, 是缓存副本, 是备用副本)。
+type ReplicaRows = BTreeMap<ObjectId, Vec<(LocationId, bool, bool)>>;
+
+fn replica_rows(m: &Multi) -> ReplicaRows {
+    m.meta
+        .with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT object_id, location_id, expire_at IS NOT NULL, fallback FROM replica
+                 WHERE quarantined_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?;
+            let mut out = ReplicaRows::new();
+            for row in rows {
+                let (o, l, cache, fallback) = row?;
+                out.entry(ObjectId(o.try_into().unwrap()))
+                    .or_default()
+                    .push((LocationId(l.try_into().unwrap()), cache, fallback));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// 调和去掉了排空中的存储位置上的持久副本（移除或转成缓存副本）时：要么要求已经满足（它是
+/// 多余的），要么这次排空可以用备用存储位置、而且保底份数靠备用副本才够（备用副本接下了它）。
+/// 预期位置放不下、又没有备用副本接下的，排空不能去掉它。
+fn check_drain_removals(
+    m: &Multi,
+    policy: &Policy,
+    before: &ReplicaRows,
+    after: &ReplicaRows,
+) -> Result<(), String> {
+    let view = m.view.lock().unwrap().clone();
+    let quarantined = m.quarantined();
+    let min = &policy.min_copies;
+    for (o, rows) in before {
+        let now = after.get(o).cloned().unwrap_or_default();
+        for &(loc, cache, _) in rows {
+            let Some(info) = view.iter().find(|l| l.id == loc) else {
+                continue;
+            };
+            if cache
+                || info.desired != DesiredState::Drained
+                || now.iter().any(|&(l, c, _)| l == loc && !c)
+            {
+                continue;
+            }
+            let durable: Vec<LocationId> = now.iter().filter(|r| !r.1).map(|r| r.0).collect();
+            let blocked: BTreeSet<LocationId> = quarantined
+                .keys()
+                .filter(|(q, _)| q == o)
+                .map(|(_, l)| *l)
+                .collect();
+            let plan = crate::placement::plan_avoiding(policy, &view, &durable, &blocked);
+            if plan.satisfied() {
+                continue;
+            }
+            let with = now.iter().map(|r| r.0);
+            let without = now.iter().filter(|r| !r.2).map(|r| r.0);
+            let replaced = info.drain_fallback
+                && min.count(&view, with) >= min.required()
+                && min.count(&view, without) < min.required();
+            if !replaced {
+                return Err(format!(
+                    "调和去掉了排空中的 {loc:?} 上 {o:?} 的副本，要求没有满足，也不是备用副本接下了它"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 带着备用副本标记的持久副本的份数（应该总是 0）。
+fn durable_fallback_replicas(m: &Multi) -> i64 {
+    m.meta
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM replica WHERE fallback=1 AND expire_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
 }
 
 proptest! {

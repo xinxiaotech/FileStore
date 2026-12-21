@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS replica(
     verified_at INTEGER,
     quarantined_at INTEGER,
     quarantine_reason TEXT,
+    fallback INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(object_id, location_id)
 );
 CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
@@ -68,7 +69,8 @@ CREATE TABLE IF NOT EXISTS location(
     config TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     tags TEXT NOT NULL DEFAULT '',
-    desired TEXT NOT NULL DEFAULT 'enabled'
+    desired TEXT NOT NULL DEFAULT 'enabled',
+    drain_fallback INTEGER
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -184,6 +186,24 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         tx.execute_batch(
             "ALTER TABLE replica ADD COLUMN quarantined_at INTEGER;
              ALTER TABLE replica ADD COLUMN quarantine_reason TEXT;",
+        )?;
+    }
+    // 版本 7：副本记录增加备用副本的标记；已有的副本都不是。
+    if (1..7).contains(&from)
+        && has_table(&tx, "replica")?
+        && !has_column(&tx, "replica", "fallback")?
+    {
+        tx.execute_batch("ALTER TABLE replica ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // 版本 8：存储位置记下排空时可不可以用备用存储位置，只在排空时有值。已经在排空的
+    // 照旧可以用（这一版之前的排空都是这样）。
+    if (1..8).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "drain_fallback")?
+    {
+        tx.execute_batch(
+            "ALTER TABLE location ADD COLUMN drain_fallback INTEGER;
+             UPDATE location SET drain_fallback=1 WHERE desired='drained';",
         )?;
     }
     tx.commit()?;
@@ -596,6 +616,83 @@ mod version_tests {
         assert_eq!(
             (v, verified, at, reason, indexed),
             (SCHEMA_VERSION, Some(7), None, None, 1)
+        );
+    }
+
+    #[test]
+    fn a_version_6_database_gets_the_fallback_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 6 的 replica 表：没有备用副本的标记。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   expire_at INTEGER, verified_at INTEGER, quarantined_at INTEGER,
+                   quarantine_reason TEXT, PRIMARY KEY(object_id, location_id));
+                 INSERT INTO replica VALUES(x'01', x'02', 5, 7, NULL, NULL);
+                 PRAGMA user_version=6;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, expire, fallback): (i64, Option<i64>, i64) = m
+            .with(|c| {
+                let (expire, fallback) =
+                    c.query_row("SELECT expire_at, fallback FROM replica", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    expire,
+                    fallback,
+                ))
+            })
+            .unwrap();
+        // 已有的缓存副本不是备用副本。
+        assert_eq!((v, expire, fallback), (SCHEMA_VERSION, Some(5), 0));
+    }
+
+    #[test]
+    fn a_version_7_database_records_that_ongoing_drains_may_use_fallback_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 7 的 location 表：没有排空时用不用备用存储位置的记录。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled');
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'drained');
+                 INSERT INTO location VALUES(x'02', 'b', 'local', '', 2, '', 'enabled');
+                 INSERT INTO location VALUES(x'03', 'c', 'local', '', 3, '', 'offline');
+                 PRAGMA user_version=7;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, rows): (i64, Vec<(String, Option<i64>)>) = m
+            .with(|c| {
+                let mut st =
+                    c.prepare("SELECT desired, drain_fallback FROM location ORDER BY name")?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((c.query_row("PRAGMA user_version", [], |r| r.get(0))?, rows))
+            })
+            .unwrap();
+        // 正在排空的照旧可以用备用存储位置；没有在排空的没有这一项。
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(
+            rows,
+            vec![
+                ("drained".to_string(), Some(1)),
+                ("enabled".to_string(), None),
+                ("offline".to_string(), None),
+            ]
         );
     }
 

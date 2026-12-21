@@ -755,6 +755,125 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
 }
 
 #[test]
+fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    for name in ["d1", "d2"] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        cli(
+            &db,
+            &[
+                "location",
+                "add",
+                name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", disk.display()),
+            ],
+        );
+        cli(&db, &["location", "set", name, "--tag", "spare=y"]);
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let _server = Server(child);
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+
+    // 默认不用。
+    let pol = get("/api/policy");
+    assert!(
+        pol.contains("\"fallback\":null")
+            && pol.contains("\"fallback_matched\":[]")
+            && pol.contains("\"fallback_object_count\":0"),
+        "{pol}"
+    );
+    // 只核对：选择器写错了（没有匹配的存储位置），保底份数也凑不够；不保存。
+    let (c, pol) = post("/api/policy?check=1&min_copies=2&fallback=spare%3Dyes");
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"fallback\":\"spare=yes\"")
+            && pol.contains("\"fallback_matched\":[]")
+            && pol.contains("\"code\":\"fallback_no_match\"")
+            && pol.contains("\"code\":\"min_copies_unreachable\""),
+        "{pol}"
+    );
+    assert!(get("/api/policy").contains("\"fallback\":null"));
+    // 写法不对：拒绝，什么都不改。
+    assert_eq!(post("/api/policy?min_copies=2&fallback=spare").0, 400);
+    assert!(get("/api/policy").contains("\"min_copies\":1"));
+    // 保存：一直要靠备用存储位置补的提示，现在匹配到的存储位置。
+    let (c, pol) = post("/api/policy?min_copies=2&fallback=spare%3Dy");
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"fallback\":\"spare=y\"")
+            && pol.contains("\"fallback_matched\":[\"d1\",\"d2\"]")
+            && pol.contains("\"code\":\"min_copies_needs_fallback\""),
+        "{pol}"
+    );
+
+    // 写入成功，一份放在备用存储位置上。
+    let payload = vec![7u8; 500];
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &payload).0,
+        200
+    );
+    let detail = get("/api/file?path=/a.bin");
+    for want in [
+        "\"fallback_object_count\":1",
+        "\"fallback_reason\":{\"kind\":\"by_configuration\",\"locations\":[]}",
+        "\"cache\":true,\"fallback\":true",
+    ] {
+        assert!(detail.contains(want), "缺少 {want}：{detail}");
+    }
+    // 备用副本带放下的时间，别的副本没有。
+    assert!(
+        detail.contains("\"cache\":true,\"fallback\":true,\"placed_at\":1")
+            && detail.contains("\"cache\":false,\"fallback\":false,\"placed_at\":null"),
+        "{detail}"
+    );
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains("\"fallback_replica_count\":1,\"fallback_replica_bytes\":500")
+            && locs.contains("\"fallback_replica_count\":0"),
+        "{locs}"
+    );
+    let usage: String = ["d1", "d2"]
+        .iter()
+        .map(|n| get(&format!("/api/location/usage?name={n}")))
+        .collect();
+    assert!(usage.contains("\"fallback_replica_count\":1"), "{usage}");
+    let pol = get("/api/policy");
+    assert!(
+        pol.contains("\"fallback_object_count\":1") && pol.contains("\"fallback_bytes\":500"),
+        "{pol}"
+    );
+    // 空串表示不用。
+    let (c, pol) = post("/api/policy?min_copies=1&fallback=");
+    assert_eq!(c, 200, "{pol}");
+    assert!(pol.contains("\"fallback\":null"), "{pol}");
+}
+
+#[test]
 fn serve_without_a_filesystem_offers_creating_one() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fresh.db");
@@ -1208,6 +1327,102 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(exited.expect("停止之后进程没有退出").success());
+}
+
+#[test]
+fn draining_through_the_web_api_can_leave_out_fallback_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+    // 只有一个存储位置的那一项。
+    let loc = |name: &str| {
+        let all = get("/api/locations");
+        let at = all
+            .find(&format!("\"name\":\"{name}\""))
+            .unwrap_or_else(|| panic!("{all}"));
+        let end = all[at..].find('}').unwrap() + at;
+        all[at..end].to_string()
+    };
+    assert_eq!(post("/api/policy?min_copies=2").0, 200);
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &[5u8; 300]).0,
+        200
+    );
+    // 没在排空：没有这几项。
+    assert!(
+        loc("d1")
+            .contains("\"drain_fallback\":null,\"protected_count\":null,\"protected_bytes\":null,\"unplaced_count\":null,\"unplaced_bytes\":null"),
+        "{}",
+        loc("d1")
+    );
+    // no_fallback 只和排空一起用。
+    let (c, msg) = post("/api/location/desired?name=d1&desired=read-only&no_fallback=1");
+    assert_eq!(c, 400, "{msg}");
+    assert!(loc("d1").contains("\"desired\":\"enabled\""));
+    // no_fallback 只认 1 和 true：别的值（例如 0）拒绝，什么都不改。
+    for v in ["0", "false", "", "yes"] {
+        let (c, msg) = post(&format!(
+            "/api/location/desired?name=d1&desired=drained&no_fallback={v}"
+        ));
+        assert_eq!(c, 400, "no_fallback={v}: {msg}");
+        assert!(
+            loc("d1").contains("\"desired\":\"enabled\""),
+            "{}",
+            loc("d1")
+        );
+    }
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=drained&no_fallback=true").0,
+        200
+    );
+    assert!(
+        loc("d1").contains("\"desired\":\"drained\",\"drain_fallback\":false"),
+        "{}",
+        loc("d1")
+    );
+    assert_eq!(post("/api/location/desired?name=d1&desired=enabled").0, 200);
+    // 不用备用存储位置的排空：记下来；别处放不下第二份，调和之后那份原样留着，挡着排空完成。
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=drained&no_fallback=1").0,
+        200
+    );
+    assert!(
+        loc("d1").contains("\"desired\":\"drained\",\"drain_fallback\":false"),
+        "{}",
+        loc("d1")
+    );
+    loop {
+        match post("/api/maintain?task=reconcile") {
+            (200, _) => break,
+            (409, _) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        loc("d1").contains(
+            "\"protected_count\":0,\"protected_bytes\":0,\"unplaced_count\":1,\"unplaced_bytes\":300"
+        ),
+        "{}",
+        loc("d1")
+    );
+    // 不给 no_fallback 再排空一次：改成可以用。
+    assert_eq!(post("/api/location/desired?name=d1&desired=drained").0, 200);
+    assert!(
+        loc("d1").contains("\"drain_fallback\":true"),
+        "{}",
+        loc("d1")
+    );
+    // 取消排空就清掉。
+    assert_eq!(post("/api/location/desired?name=d1&desired=enabled").0, 200);
+    assert!(
+        loc("d1").contains("\"drain_fallback\":null"),
+        "{}",
+        loc("d1")
+    );
 }
 
 /// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。

@@ -8,6 +8,14 @@ export interface ApiLocation {
   name: string
   driver: string
   desired: Exclude<DesiredState, 'pending'>
+  /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
+  drainFallback: boolean | null
+  /** 排空中：这里受保护的缓存副本（保底份数还要它们）的份数和字节数，排空等着它们；不在排空时为 null。 */
+  protectedCount: number | null
+  protectedBytes: number | null
+  /** 排空中：这里预期位置放不下的副本的份数和字节数，排空等着它们；不在排空时为 null。 */
+  unplacedCount: number | null
+  unplacedBytes: number | null
   tags: Record<string, string>
   online: boolean
   /** 启动时接入成功了没有；没有接入的当作离线，原因在 error 里。 */
@@ -19,6 +27,9 @@ export interface ApiLocation {
   pendingDeleteCount: number
   /** 这里被隔离的副本数；它们不算在 replicaCount 里。 */
   quarantinedCount: number
+  /** 这里的备用副本的份数和字节数；它们也算在 replicaCount、replicaBytes 里。 */
+  fallbackReplicaCount: number
+  fallbackReplicaBytes: number
   total: number | null
   free: number | null
   error: string | null
@@ -34,6 +45,12 @@ export interface ApiLocation {
  */
 export function toLocationInfo(l: ApiLocation): LocationInfo {
   const draining = l.desired === 'drained' && l.replicaCount > 0
+  const protectedCount = l.protectedCount ?? 0
+  const unplacedCount = l.unplacedCount ?? 0
+  const waiting = [
+    unplacedCount > 0 ? `${unplacedCount.toLocaleString()} 份预期位置放不下` : '',
+    protectedCount > 0 ? `${protectedCount.toLocaleString()} 份为保底份数留着` : '',
+  ].filter(Boolean).join('，')
   return {
     id: l.id,
     name: l.name,
@@ -41,7 +58,10 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     tags: l.tags,
     desired: l.desired,
     observed: l.attached && l.online ? 'online' : 'offline',
-    progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走`, percent: null } : undefined,
+    progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
+    drainFallback: l.drainFallback ?? undefined,
+    drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
+    drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0 },
     total: l.total,
     free: l.free,
     reserve: null,
@@ -50,6 +70,8 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
     quarantinedCount: l.quarantinedCount,
+    fallbackReplicaCount: l.fallbackReplicaCount,
+    fallbackReplicaBytes: l.fallbackReplicaBytes,
     lastError: l.error,
     lastErrorAt: l.errorAt,
     lastErrorResolved: l.errorResolved,
@@ -84,6 +106,9 @@ export const addLocation = (name: string, driver: string, config: Record<string,
 
 /** 设置期望状态。接口按名称找存储位置。 */
 export const setDesired = (name: string, desired: ApiLocation['desired']) => post('/api/location/desired', { name, desired })
+
+/** 排空。allowFallback 为假时这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里，排空不会完成。 */
+export const drainLocation = (name: string, allowFallback: boolean) => post('/api/location/desired', { name, desired: 'drained', no_fallback: !allowFallback })
 
 /**
  * 接口把标签写成“键=值”、用逗号隔开，所以键里不能有 = 和逗号，值里不能有逗号。

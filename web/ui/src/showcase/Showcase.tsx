@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
-import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
+import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskUnplaced, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftFsNow, draftFsNowNotes, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
@@ -74,6 +74,7 @@ const stories: Story[] = [
   { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、检查发现损坏（已自动隔离）。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 1 }} /> },
   { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
+  { id: 'files-fallback', group: '文件', title: '选中一个有备用副本的文件', desc: '设置了备用存储位置 media=ssd：外置盘 WD-8T 离线时写入，第二份临时放在内置 SSD 上。副本列表里标“备用”，保底份数下面说明为什么、什么时候淘汰。', el: <FilesStory entries={photos2024} selected="IMG_2045.CR3" path={['照片', '2024']} /> },
   { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="春节" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
@@ -108,7 +109,10 @@ const stories: Story[] = [
   { id: 'fv-problems-norepair', group: '文件核对', title: '核对完成，发现问题（后端还没有自动修复）', desc: '有问题的副本不会被隔离，格子保持红色。另有好副本的标“另有好副本”，并说明自动修复未实现；没有好副本的照常报告丢失。结果可以关闭。', el: <FileVerifyStory blob={pano} v={vProblemsNoRepair} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
   { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
+  { id: 'loc-draining-held', group: '存储位置', title: '排空中（没有允许用备用存储位置）', desc: '排空时没勾“放到备用存储位置”：能搬的都搬走了，保底份数需要、别处放不下的 2,140 份留在这里，进度下面说明原因和怎样让排空完成。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskHeld : l))} first={oldDisk.id} /> },
+  { id: 'loc-draining-unplaced', group: '存储位置', title: '排空中（预期位置放不下）', desc: '要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T：能搬的都搬走了，剩下的 1,870 份留在这里，保底份数不缺它们，不放到备用存储位置；进度下面说明原因和怎样让排空接着进行。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskUnplaced : l))} first={oldDisk.id} /> },
   { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
+  { id: 'loc-fallback', group: '存储位置', title: '上面有备用副本', desc: '设置了备用存储位置 media=ssd，外置盘 WD-8T 离线这 3 天写入的第二份临时放在内置 SSD 上：详情里写出份数和大小，预期位置补上之后淘汰。没有备用副本的存储位置不显示这一项。', el: <LocationsStory locations={withFallback} first={ssdFallback.id} /> },
   { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '', el: <LocationsStory locations={mixed} first={cloud.id} /> },
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
@@ -129,7 +133,13 @@ const stories: Story[] = [
   { id: 'dlg-reject', group: '存储位置 · 对话框', title: '上线被拒绝', desc: '身份标记不符。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ name: seagate.name, id: seagate.id }} dir="/mnt/wd8t" onClose={noop} onRetry={noop} /> },
   { id: 'dlg-offline', group: '存储位置 · 对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '存储位置 · 对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线，或启用一块新的机械硬盘后就能继续。" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain-plain', group: '存储位置 · 对话框', title: '排空（没有设置备用存储位置）', desc: '现在的后端：没有预览，标“未实现”。没有设置备用存储位置，不问用不用，说明别处放不下的副本会留在这里，排空不会完成。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback={null} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain-ask', group: '存储位置 · 对话框', title: '排空（问用不用备用存储位置）', desc: '现在的后端，设置了备用存储位置 media=ssd：问这次排空可不可以把保底份数需要、别处放不下的副本放到那里，默认勾上，说明现在符合的存储位置、那里放得下时才不挡着排空；取消勾选时提示说明它们会留在这里、排空不会完成。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback="media=ssd" fallbackMatched={[ssd.name]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain-ask-none', group: '存储位置 · 对话框', title: '排空（备用存储位置没有符合的）', desc: '设置了备用存储位置 media=ssd，但现在没有符合的存储位置：照样问，勾着时提醒这样的副本放不下、排空不会完成。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback="media=ssd" fallbackMatched={[]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain-policy-unknown', group: '存储位置 · 对话框', title: '排空（读不到放置策略）', desc: '读不到放置策略，不知道有没有设置备用存储位置：照样问（默认勾上），并说明读不到；设置了时按勾选做。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback={null} policyError="连不上常驻进程" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain-empty', group: '存储位置 · 对话框', title: '排空（这里没有副本）', desc: '设置了备用存储位置，但这里没有副本，没有要搬的：不问用不用备用存储位置。', bare: true, el: <DrainDialog l={oldDiskDrained} problem={null} fallback="media=ssd" fallbackMatched={[ssd.name]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain-fallback', group: '存储位置 · 对话框', title: '排空预览（一部分放到备用存储位置）', desc: '设置了备用存储位置 media=ssd：另一块机械硬盘离线，保底份数需要的那部分先放到内置 SSD 上，排空能完成；WD-8T 回来补上之后淘汰。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: `${ssd.name}（备用存储位置）`, objectCount: 2_140, text: '15 GiB · 预期位置补上之后淘汰' }]} problem={null} fallback="media=ssd" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线、启用一块新的机械硬盘，或者设置备用存储位置之后就能继续。" fallback={null} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '存储位置 · 对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-quarantined', group: '存储位置 · 对话框', title: '移除（还有被隔离的副本）', desc: '已经排空，这里还有检查时隔离的副本：它们不挡移除，对话框先说明有几份，移除时记录丢掉、文件留在存储位置里。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, quarantinedCount: 3 }} onCancel={noop} onConfirm={noop} /> },
@@ -137,13 +147,13 @@ const stories: Story[] = [
   { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有唯一副本）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：持久副本变少时单独提醒，有一份在离线的盘上所以暂时不回收。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
-  { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：按能凑出的份数处理，不让写入失败。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
+  { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：多出的份数靠写缓存或备用存储位置补，都凑不够时这些文件的写入失败，不悄悄少存。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
   { id: 'pol-nospace', group: '放置策略', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecordingOffsite} label="第 3 条" preview={previewNoSpace} /> },
   { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；写好时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
-  { id: 'pol-now', group: '放置策略', title: '现在的后端：只有文件系统级设置', desc: '后端现在给得出的样子：所有文件都用文件系统级设置；绑定、起了名字的副本要求、新文件规则、备用存储位置、存储形态标“未实现”。按现在的存储位置看得出的问题（这里是保底份数凑不出）列在表格下面。', el: <PolicyNowStory saved={[{ kind: 'warn', text: '保底 3 份（按存储位置计），而按现在的存储位置，预期位置和写缓存加起来最多只凑得出 2 份：写入会失败。' }]} /> },
-  { id: 'pol-now-edit', group: '放置策略', title: '现在的后端：编辑文件系统级设置', desc: '没有起了名字的副本要求：预期位置的份数和分散键、读缓存和写缓存放在哪些存储位置直接填，两个缓存共用一个有效期。提示由后端按当前存储位置算出；保存后的预览还没有。', el: <PolicyNowStory draft={draftFsNow} notes={draftFsNowNotes} /> },
+  { id: 'pol-now', group: '放置策略', title: '现在的后端：只有文件系统级设置', desc: '后端现在给得出的样子：所有文件都用文件系统级设置；绑定、起了名字的副本要求、新文件规则、存储形态标“未实现”。备用存储位置和现在放在那里的副本写在表格下面，按现在的存储位置看得出的问题（这里是保底份数要靠备用存储位置补）也列在那里。', el: <PolicyNowStory saved={[{ kind: 'warn', text: '保底 3 份（按存储位置计），而按现在的存储位置，预期位置和写缓存加起来最多只凑得出 2 份，缺的要靠备用存储位置补：这些副本会一直留在备用存储位置上。' }]} /> },
+  { id: 'pol-now-edit', group: '放置策略', title: '现在的后端：编辑文件系统级设置', desc: '没有起了名字的副本要求：预期位置的份数和分散键、读缓存和写缓存放在哪些存储位置直接填，两个缓存共用一个有效期。备用存储位置在编辑区最下面，写成逗号分隔的 键=值。提示由后端按当前存储位置算出；保存后的预览还没有。', el: <PolicyNowStory draft={draftFsNow} notes={draftFsNowNotes} /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'pol-focus', group: '放置策略', title: '从存储位置详情点了一个副本要求', desc: '存储位置详情里“匹配的副本要求”只写名字（悬停看完整定义），点了到这里，那个副本要求加底色；滚到它由切换页面的外层做。', el: <PolicyStory focus="异地" /> },

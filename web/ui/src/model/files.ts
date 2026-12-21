@@ -58,12 +58,14 @@ export interface MinCopiesRow {
   cached: number
   /** 有存储位置缺少计数键时的提示，例如“网盘 没有 disk 标签，各算一份”。 */
   missingKey?: string
+  /** 有副本临时放在备用存储位置上时：为什么，什么时候淘汰。没有就不给。 */
+  fallbackNote?: string
 }
 
 export interface ReplicaRow {
   location: string
-  /** persistent：满足某条要求的持久副本；cache：缓存副本。 */
-  role: 'persistent' | 'cache'
+  /** persistent：满足某条要求的持久副本；cache：缓存副本；fallback：备用副本（凑不够保底份数时临时放在备用存储位置上的缓存副本）。 */
+  role: 'persistent' | 'cache' | 'fallback'
   status: 'online' | 'offline' | 'needs-action'
   note: string
 }

@@ -144,6 +144,76 @@ fn count_objects(dir: &Path) -> usize {
 }
 
 #[test]
+fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disks: Vec<_> = (0..2)
+        .map(|i| dir.path().join(format!("disk{i}")))
+        .collect();
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for (i, d) in disks.iter().enumerate() {
+        std::fs::create_dir(d).unwrap();
+        let name = format!("d{i}");
+        let path = format!("path={}", d.display());
+        ok(
+            &db,
+            &[
+                "location",
+                "add",
+                &name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &path,
+            ],
+            None,
+        );
+        ok(&db, &["location", "set", &name, "--tag", "spare=y"], None);
+    }
+    // 预期位置一份、保底两份：没有备用存储位置时写入失败，错误里说没有设置。
+    let out = ok(&db, &["fs", "policy", "--min-copies", "2"], None);
+    assert!(
+        out.contains("备用存储位置 不用") && out.contains("写入会失败"),
+        "{out}"
+    );
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    let failed = run(&db, &["blob", "write", &id], Some(b"hello"));
+    assert!(!failed.status.success());
+    let why = String::from_utf8_lossy(&failed.stderr);
+    assert!(why.contains("没有设置备用存储位置"), "{why}");
+
+    // 设了备用存储位置：保存时说明副本会一直留在那里；写入成功，两块盘上各一份。
+    let out = ok(&db, &["fs", "policy", "--fallback", "spare=y"], None);
+    assert!(
+        out.contains("备用存储位置 spare=y") && out.contains("一直留在备用存储位置上"),
+        "{out}"
+    );
+    ok(&db, &["blob", "write", &id], Some(b"hello"));
+    assert_eq!((count_objects(&disks[0]), count_objects(&disks[1])), (1, 1));
+    assert_eq!(ok(&db, &["blob", "read", &id], None), "hello");
+    // 存储位置的用量和维护状态里看得到备用副本。
+    let usage: String = ["d0", "d1"]
+        .iter()
+        .map(|n| ok(&db, &["location", "usage", n], None))
+        .collect();
+    assert!(usage.contains("备用副本 1（5 字节）"), "{usage}");
+    let status = ok(&db, &["maintain", "status"], None);
+    assert!(
+        status.contains("1 个 object（5 字节）有副本临时放在备用存储位置上"),
+        "{status}"
+    );
+    // 写错的不保存；空串表示不用。
+    assert!(
+        !run(&db, &["fs", "policy", "--fallback", "spare"], None)
+            .status
+            .success()
+    );
+    assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置 spare=y"));
+    let out = ok(&db, &["fs", "policy", "--fallback", ""], None);
+    assert!(out.contains("备用存储位置 不用"), "{out}");
+}
+
+#[test]
 fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
@@ -476,6 +546,97 @@ fn backup_and_restore_round_trip() {
         .success()
     );
     assert!(!other.exists());
+}
+
+#[test]
+fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for n in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(n)).unwrap();
+        let p = format!("path={}", dir.path().join(n).display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    ok(
+        &db,
+        &["fs", "policy", "--copies", "2", "--min-copies", "2"],
+        None,
+    );
+    ok(&db, &["file", "put", "/a.txt"], Some(b"keep me"));
+    // --no-fallback 只和排空一起用。
+    assert!(
+        !run(
+            &db,
+            &[
+                "location",
+                "set",
+                "d1",
+                "--desired",
+                "enabled",
+                "--no-fallback"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run(&db, &["location", "set", "d1", "--no-fallback"], None)
+            .status
+            .success()
+    );
+    // 组合不对时什么都不改：标签也不写，期望状态写错时也一样。
+    for desired in ["enabled", "nonsense"] {
+        let args = [
+            "location",
+            "set",
+            "d1",
+            "--tag",
+            "k=v",
+            "--desired",
+            desired,
+            "--no-fallback",
+        ];
+        assert!(!run(&db, &args, None).status.success());
+        let list = ok(&db, &["location", "list"], None);
+        assert!(!list.contains("k=v"), "{list}");
+    }
+    ok(
+        &db,
+        &[
+            "location",
+            "set",
+            "d1",
+            "--desired",
+            "drained",
+            "--no-fallback",
+        ],
+        None,
+    );
+    ok(&db, &["maintain", "reconcile"], None);
+    // 别处放不下第二份：那份留着，用量里说明排空在等什么。
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(
+        usage.contains("排空：不用备用存储位置；预期位置放不下的副本 1"),
+        "{usage}"
+    );
+    // 不给 --no-fallback 再排空一次：可以用。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "drained"],
+        None,
+    );
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(
+        usage.contains("排空：可以用备用存储位置；预期位置放不下的副本 1"),
+        "{usage}"
+    );
+    assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "keep me");
 }
 
 #[test]

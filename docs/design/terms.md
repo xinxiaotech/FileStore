@@ -33,6 +33,7 @@
 | 持久副本 | durable replica | 满足预期位置里某个条目的副本 |
 | 缓存副本 | cached replica | 不满足任何条目的副本，带有效期 |
 | 受保护的缓存副本 | protected cached replica，字段里写作 `protected`、`protected_cache` | 去掉它剩下的副本就少于保底份数（或一份都不剩）的缓存副本：过了有效期也不淘汰 |
+| 预期位置放不下的副本 | unplaced replica，字段 `unplaced_count`、`unplaced_bytes`，界面 `drainUnplaced` | 排空中的存储位置上的持久副本，它的 object 按现在的存储位置规划，预期位置的条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）：它留在那里，挡着排空完成 |
 | 存储位置管理 | 模块 `locations` | 保存存储位置的记录、执行生命周期操作的控制面组件 |
 | 存储位置视图 | 接口 `Locations`，元素 `LocationInfo` | 数据层读到的各存储位置的名称、标签、期望状态和观察状态 |
 | 存储位置标签 | `LocationTag`，字段 `location_tags` | 打在存储位置上的 `键=值`，用来挑存储位置 |
@@ -74,6 +75,8 @@
 | 保底份数 | `MinCopies`，字段 `min_copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | 保底份数按哪个存储位置标签的键去重计数 |
 | 备用存储位置 | `fallback_locations`（一个 `Selector`） | 预期位置和写缓存凑不够保底份数时，临时放副本的存储位置；文件系统级设置，默认为空 |
+| 排空时用备用存储位置 | 列 `location.drain_fallback`，字段 `drain_fallback`；命令行 `--no-fallback`、网页接口参数 `no_fallback` 表示不用 | 这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置；只在排空期间记着，默认可以 |
+| 备用副本 | fallback replica，列 `replica.fallback`，字段 `fallback`、`fallback_replica_count`、`fallback_replica_bytes`、`fallback_object_count` | 因为凑不够保底份数而放在备用存储位置上的缓存副本，副本记录上带标记 |
 | 缓存要求 | `CacheRequirement` | 一个副本要求加有效期 |
 | 有效期 | `ttl` | 缓存副本留多久 |
 | 读策略 | `ReadPolicy`，字段 `read` | 读缓存：一个缓存要求，或不建缓存 |

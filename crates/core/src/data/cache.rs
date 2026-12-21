@@ -10,10 +10,11 @@ use std::collections::{HashSet, VecDeque};
 use rusqlite::{OptionalExtension, params};
 
 use super::inspect::MinCopiesStatus;
+use super::writes::Written;
 use super::{
     BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replicas_of, to16, ts,
 };
-use crate::placement::{MinCopies, Policy, plan_avoiding};
+use crate::placement::{DesiredState, MinCopies, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -139,8 +140,7 @@ impl DataLayer {
                     info.stored_size,
                     info.checksum,
                     &replicas,
-                    loc,
-                    expire,
+                    Written::cache(loc, expire),
                 )
                 .unwrap_or(false)
             {
@@ -151,6 +151,7 @@ impl DataLayer {
     }
 
     /// 把记下的读取时间写进元数据库续期：剩余有效期不足一半才续，续成“读取时间加有效期”。
+    /// 备用副本不续期：它不再被保底份数需要时就该淘汰，之后的读取再按读缓存建一份。
     pub fn flush_touches(&self) -> usize {
         let touched: Vec<_> = std::mem::take(&mut *self.touches.lock().unwrap())
             .into_iter()
@@ -169,7 +170,7 @@ impl DataLayer {
                 Ok(c.execute(
                     "UPDATE replica SET expire_at=?1
                      WHERE object_id=?2 AND location_id=?3 AND quarantined_at IS NULL
-                       AND expire_at IS NOT NULL AND expire_at < ?4",
+                       AND fallback=0 AND expire_at IS NOT NULL AND expire_at < ?4",
                     params![
                         new_expire,
                         object.0.as_slice(),
@@ -185,7 +186,9 @@ impl DataLayer {
 
     /// 淘汰已过期的缓存副本，受保底份数保护的除外：去掉之后剩下的副本（持久副本和缓存副本
     /// 都算，离线存储位置上的也算，按计数键数）会少于保底份数时不动，过期多久都一样。
-    /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉过期早的。
+    /// 排空中的存储位置上的缓存副本不等有效期：它们本来就要搬走，同样受保底份数保护。
+    /// 一个 object 有几份能淘汰的缓存副本、只能去掉一部分时，先去掉排空中的存储位置上的，
+    /// 其次是备用副本（备用存储位置只是临时放），其次过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     ///
     /// 被隔离的副本不淘汰（它留到用户确认删除），也不算进剩下的副本。
@@ -202,19 +205,47 @@ impl DataLayer {
     ) -> Result<EvictReport, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
-        let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT object_id, location_id FROM replica
-                 WHERE expire_at IS NOT NULL AND expire_at <= ?1 AND quarantined_at IS NULL
-                 ORDER BY object_id, expire_at, location_id",
-            )?;
-            let rows = stmt.query_map(params![now], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?;
+        let locations = self.view.locations();
+        let drained: Vec<LocationId> = locations
+            .iter()
+            .filter(|l| l.desired == DesiredState::Drained)
+            .map(|l| l.id)
+            .collect();
+        // (object, 存储位置, 是不是备用副本, 到期时间)
+        let mut victims: Vec<(ObjectId, LocationId, bool, i64)> = self.meta.with(|c| {
             let mut v = Vec::new();
-            for row in rows {
-                let (o, l) = row?;
-                v.push((ObjectId(to16(o)?), LocationId(to16(l)?)));
+            let mut collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<(), DataError> {
+                let mut stmt = c.prepare(sql)?;
+                let rows = stmt.query_map(p, |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (o, l, fallback, expire_at) = row?;
+                    v.push((
+                        ObjectId(to16(o)?),
+                        LocationId(to16(l)?),
+                        fallback,
+                        expire_at,
+                    ));
+                }
+                Ok(())
+            };
+            collect(
+                "SELECT object_id, location_id, fallback, expire_at FROM replica
+                 WHERE expire_at IS NOT NULL AND expire_at <= ?1 AND quarantined_at IS NULL",
+                &[&now],
+            )?;
+            for loc in &drained {
+                collect(
+                    "SELECT object_id, location_id, fallback, expire_at FROM replica
+                     WHERE location_id=?1 AND expire_at > ?2 AND quarantined_at IS NULL",
+                    &[&loc.0.as_slice(), &now],
+                )?;
             }
             Ok(v)
         })?;
@@ -222,14 +253,19 @@ impl DataLayer {
         if victims.is_empty() {
             return Ok(report);
         }
-        let locations = self.view.locations();
+        let is_drained = |loc: &LocationId| drained.contains(loc);
+        victims.sort_by_key(|(object, loc, fallback, expire_at)| {
+            (*object, !is_drained(loc), !*fallback, *expire_at, *loc)
+        });
         let mut current: Option<(ObjectId, MinCopies)> = None;
         let total = victims.len();
-        for (done, (object, loc)) in victims.into_iter().enumerate() {
+        for (done, (object, loc, _, _)) in victims.into_iter().enumerate() {
             if !progress(done, total) {
                 report.cancelled = true;
                 break;
             }
+            // 排空中的存储位置上的缓存副本过没过期都能去掉。
+            let until = if is_drained(&loc) { i64::MAX } else { now };
             if current.as_ref().is_none_or(|(o, _)| *o != object) {
                 // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
                 let min = self
@@ -239,7 +275,7 @@ impl DataLayer {
                 current = Some((object, min));
             }
             let min = &current.as_ref().unwrap().1;
-            // 删除的事务里再确认一次：仍然过期，去掉之后仍然够保底份数。
+            // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数。
             let n = self.meta.with(|c| {
                 let tx = c.transaction()?;
                 if !min_copies_kept_without(&tx, min, &locations, object, loc)? {
@@ -248,7 +284,7 @@ impl DataLayer {
                 let n = tx.execute(
                     "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
                        AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL",
-                    params![object.0.as_slice(), loc.0.as_slice(), now],
+                    params![object.0.as_slice(), loc.0.as_slice(), until],
                 )?;
                 if n > 0 {
                     tx.execute(
@@ -319,6 +355,68 @@ impl DataLayer {
             }
         }
         Ok(found)
+    }
+
+    /// `loc` 上受保护的缓存副本的份数和大小：去掉它剩下的副本就少于保底份数，淘汰不会去掉它。
+    /// 和淘汰用同一个判断，所以在不用备用存储位置的排空中的存储位置上，备用副本不算进剩下的。
+    /// 排空中的存储位置上的这些副本就是排空等着的：别处放不下、保底份数还要它们。
+    ///
+    /// 只看这里的缓存副本，每份问一次保底份数；没有被引用的 object 等着被回收，不算。
+    pub fn protected_on(&self, loc: LocationId) -> Result<(usize, u64), DataError> {
+        let candidates: Vec<(ObjectId, u64, BlobId)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, o.stored_size,
+                        (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
+                 FROM replica r JOIN object o ON o.object_id = r.object_id
+                 WHERE r.location_id=?1 AND r.expire_at IS NOT NULL AND r.quarantined_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![loc.0.as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (object, size, blob) = row?;
+                if let Some(blob) = blob {
+                    v.push((ObjectId(to16(object)?), size as u64, BlobId(to16(blob)?)));
+                }
+            }
+            Ok(v)
+        })?;
+        let locations = self.view.locations();
+        let mut policies: std::collections::HashMap<BlobId, MinCopies> = Default::default();
+        let (mut count, mut bytes) = (0, 0);
+        for (object, size, blob) in candidates {
+            let min = policies
+                .entry(blob)
+                .or_insert_with(|| self.policy.policy_of(blob).min_copies);
+            if !self
+                .meta
+                .with(|c| min_copies_kept_without(c, min, &locations, object, loc))?
+            {
+                count += 1;
+                bytes += size;
+            }
+        }
+        Ok((count, bytes))
+    }
+
+    /// 有备用副本的 object 数和它们的大小。被隔离的副本不算。
+    pub fn fallback_objects(&self) -> Result<(usize, u64), DataError> {
+        self.meta.with(|c| {
+            let (n, bytes): (i64, i64) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM object o
+                 WHERE EXISTS (SELECT 1 FROM replica r
+                               WHERE r.object_id = o.object_id AND r.fallback=1
+                                 AND r.quarantined_at IS NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((n as usize, bytes as u64))
+        })
     }
 
     /// 只有缓存副本（没有任何持久副本）的 object 及其大小。被隔离的副本不算。

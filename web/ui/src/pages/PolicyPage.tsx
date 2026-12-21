@@ -11,7 +11,7 @@ import { LoadFailed, Loading } from '../views/parts'
 import { PolicyView } from '../views/PolicyView'
 
 /** 没有设置过时的值，和后端的默认一致。 */
-const DEFAULTS: FsPolicyChange = { copies: 1, spread: '', minCopies: 1, countBy: '', concurrentCopies: 'all', readCache: '', writeCache: '', cacheTtl: 7 * 24 * 3600 }
+const DEFAULTS: FsPolicyChange = { copies: 1, spread: '', minCopies: 1, countBy: '', concurrentCopies: 'all', readCache: '', writeCache: '', cacheTtl: 7 * 24 * 3600, fallback: '' }
 
 const toChange = (p: FsPolicy): FsPolicyChange => ({
   copies: p.copies,
@@ -22,6 +22,7 @@ const toChange = (p: FsPolicy): FsPolicyChange => ({
   readCache: p.readCache ?? '',
   writeCache: p.writeCache ?? '',
   cacheTtl: p.cacheTtl,
+  fallback: p.fallback ?? '',
 })
 
 /** 秒数写成表单里的“数 + 单位”：能整除就用大的单位。 */
@@ -55,12 +56,14 @@ function fromBuiltin(c: FsPolicyChange): (keyof PolicyParts)[] {
   return out
 }
 
-/** 缓存的条件（一个 键=值）现在匹配到的存储位置。 */
+/** 条件（逗号分隔的 键=值，全部符合才算）现在匹配到的存储位置；有一段写得不对就什么都不匹配。 */
 function matching(selector: string, locations: LocationInfo[]): string[] {
-  const at = selector.indexOf('=')
-  if (at <= 0) return []
-  const [key, value] = [selector.slice(0, at).trim(), selector.slice(at + 1).trim()]
-  return locations.filter((l) => l.tags[key] === value).map((l) => l.name)
+  const conditions = selector.split(',').map((c) => {
+    const at = c.indexOf('=')
+    return at > 0 ? [c.slice(0, at).trim(), c.slice(at + 1).trim()] : null
+  })
+  if (!conditions.length || conditions.some((c) => c == null || !c[0])) return []
+  return locations.filter((l) => conditions.every((c) => l.tags[c![0]] === c![1])).map((l) => l.name)
 }
 
 /** 编辑区的初值：和默认一样的部分开关关着。 */
@@ -84,7 +87,7 @@ function toDraft(c: FsPolicyChange): BindingDraft {
     objectMax: { value: null, unit: 'MiB' },
     compress: false,
     encrypt: false,
-    fallback: '',
+    fallback: c.fallback,
     inline: { copies: c.copies, spreadBy: c.spread, readCache: c.readCache, writeCache: c.writeCache, readCacheMatched: [], writeCacheMatched: [] },
   }
 }
@@ -104,6 +107,7 @@ function fromDraft(d: BindingDraft, saved: FsPolicyChange): FsPolicyChange {
     writeCache,
     // 两个缓存都不用时有效期不起作用，留着原来的。
     cacheTtl: readCache || writeCache ? toSeconds(d.readTtl) : saved.cacheTtl,
+    fallback: d.fallback.trim(),
   }
 }
 
@@ -148,8 +152,15 @@ export function PolicyPage() {
     return <div className="fs">{policy.error ? <LoadFailed what="放置策略" error={policy.error} onRetry={policy.reload} /> : <Loading what="放置策略" />}</div>
   }
 
-  // 后端只有文件系统级设置：绑定、起了名字的副本要求、新文件规则、备用存储位置、存储形态、文件数都不给，视图标“未实现”。
-  const fsLevel: FsLevelSettings = { parts: parts(saved), fromBuiltin: fromBuiltin(saved), builtin: parts(DEFAULTS), onFallback: null }
+  // 后端只有文件系统级设置和备用存储位置：绑定、起了名字的副本要求、新文件规则、存储形态、文件数都不给，视图标“未实现”。
+  const data = policy.data
+  const fsLevel: FsLevelSettings = {
+    parts: parts(saved),
+    fromBuiltin: fromBuiltin(saved),
+    builtin: parts(DEFAULTS),
+    fallback: { selector: data.fallback ?? '', matched: data.fallbackMatched },
+    onFallback: data.fallbackObjectCount > 0 ? { objectCount: data.fallbackObjectCount, bytes: data.fallbackBytes } : null,
+  }
   const shown = draft?.inline && {
     ...draft,
     inline: { ...draft.inline, readCacheMatched: matching(draft.inline.readCache, app.locations), writeCacheMatched: matching(draft.inline.writeCache, app.locations) },
@@ -182,6 +193,7 @@ export function PolicyPage() {
       draftTarget="fs"
       draftId="fs"
       draftNotes={draftNotes}
+      fallbackMatched={draft ? matching(draft.fallback, app.locations) : undefined}
       onDraft={setDraft}
       onEdit={() => setDraft(toDraft(saved))}
       onSave={save}

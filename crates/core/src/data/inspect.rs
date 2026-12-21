@@ -10,7 +10,10 @@ use super::compact::tile_shape;
 use super::quarantine::QuarantineReason;
 use super::resolve::resolve;
 use super::{BlobId, DataError, DataLayer, SliceRow, to16};
-use crate::placement::{LocationInfo, MinCopies, ReplicaRequirementClause, plan, plan_avoiding};
+use crate::placement::{
+    DesiredState, LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan,
+    plan_avoiding, write_targets,
+};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一段数据现在读不读得到。只看没被遮住的部分：被遮住的 object 读不到也不影响读。
@@ -77,6 +80,8 @@ pub struct ReplicaInfo {
     pub location: LocationId,
     /// 带有效期的缓存副本。
     pub cache: bool,
+    /// 放在备用存储位置上的备用副本（总是缓存副本）。
+    pub fallback: bool,
     /// 所在的存储位置现在读得到。
     pub available: bool,
     /// 最后一次通过核对的时间（毫秒）；没核对过是 `None`。
@@ -169,6 +174,10 @@ impl MinCopiesStatus {
 pub struct ReplicaLocation {
     pub location: LocationId,
     pub cache: bool,
+    /// 这些是备用副本。
+    pub fallback: bool,
+    /// 备用副本里最早放下的时间（毫秒）；不是备用副本时为 `None`。
+    pub placed_at: Option<u64>,
     pub available: bool,
     pub object_count: usize,
 }
@@ -179,7 +188,7 @@ pub struct PlacementStatus {
     pub object_count: usize,
     pub clauses: Vec<ClauseStatus>,
     pub min_copies: MinCopiesStatus,
-    /// 副本所在的存储位置；同一个存储位置上既有持久副本又有缓存副本时各列一项。
+    /// 副本所在的存储位置；同一个存储位置上既有持久副本又有缓存副本（或备用副本）时各列一项。
     pub replicas: Vec<ReplicaLocation>,
     pub readable: Readable,
     /// 没有可用副本的 object 数。
@@ -191,11 +200,30 @@ pub struct PlacementStatus {
     /// 靠缓存副本才达到保底份数的 object 数：持久副本按计数键算不够保底份数，有缓存副本补着。
     /// 这些缓存副本受保护，过了有效期也不淘汰。只有缓存副本的 object 也在其中。
     pub protected_cache_object_count: usize,
+    /// 有备用副本的 object 数。
+    pub fallback_object_count: usize,
+    /// 为什么有副本在备用存储位置上；没有备用副本时 `None`。
+    pub fallback_reason: Option<FallbackReason>,
+}
+
+/// 副本为什么放在备用存储位置上。显示时按现在的策略和存储位置算，不是放下时记的。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FallbackReason {
+    /// 按配置，预期位置和写缓存就凑不够保底份数：这些副本会一直留在那里。
+    ByConfiguration,
+    /// 预期位置和写缓存里，还缺副本的 object 本来可以放、现在放不下新副本的存储位置（离线、
+    /// 只读、下线、写满、没有接入，或者那里有它被隔离的副本）。
+    Unavailable(Vec<LocationId>),
+    /// 预期位置已经补上：备用副本不再需要，等下一次淘汰。
+    Settled,
 }
 
 pub(super) struct ReplicaRow {
     pub loc: LocationId,
     pub cache: bool,
+    pub fallback: bool,
+    /// 备用副本放下的时间（它的有效期就记成这个时间）；别的副本是 `None`。
+    pub placed_at: Option<u64>,
     pub verified_at: Option<u64>,
 }
 
@@ -244,7 +272,8 @@ impl DataLayer {
                 out.insert(ObjectId(to16(row?)?), Vec::new());
             }
             let mut stmt = c.prepare(
-                "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at FROM replica r
+                "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at, r.fallback
+                 FROM replica r
                  WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)
                    AND r.quarantined_at IS NULL
                  ORDER BY r.object_id, r.location_id",
@@ -255,14 +284,17 @@ impl DataLayer {
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             })?;
             for row in rows {
-                let (object, loc, expire, verified) = row?;
+                let (object, loc, expire, verified, fallback) = row?;
                 if let Some(list) = out.get_mut(&ObjectId(to16(object)?)) {
                     list.push(ReplicaRow {
                         loc: LocationId(to16(loc)?),
                         cache: expire.is_some(),
+                        fallback,
+                        placed_at: expire.filter(|_| fallback).map(|e| e as u64),
                         verified_at: verified.map(|v| v as u64),
                     });
                 }
@@ -484,6 +516,7 @@ impl DataLayer {
                             .map(|r| ReplicaInfo {
                                 location: r.loc,
                                 cache: r.cache,
+                                fallback: r.fallback,
                                 available: available(r.loc),
                                 verified_at: r.verified_at,
                             })
@@ -543,9 +576,14 @@ impl DataLayer {
             }
         };
 
-        let mut at: BTreeMap<(LocationId, bool), usize> = BTreeMap::new();
+        // (存储位置, 缓存副本, 备用副本) → (object 数, 最早放下的时间)
+        let mut at: BTreeMap<(LocationId, bool, bool), (usize, Option<u64>)> = BTreeMap::new();
         let mut unreadable_at: BTreeSet<LocationId> = BTreeSet::new();
         let (mut unreadable, mut cache_only, mut protected) = (0usize, 0usize, 0usize);
+        let mut on_fallback = 0usize;
+        // 有备用副本、去掉备用副本就不够保底份数的 object：它们缺的那几份能放到哪些存储位置
+        // 之外（已有副本的、有被隔离的副本的）。
+        let mut short: Vec<(BTreeSet<LocationId>, BTreeSet<LocationId>)> = Vec::new();
         // 保底份数按所有存储位置的标签分组，不只是已接入的。
         let all = self.view.locations();
         let min = &policy.min_copies;
@@ -577,7 +615,19 @@ impl DataLayer {
             merge(p, first);
             first = false;
             for r in list {
-                *at.entry((r.loc, r.cache)).or_default() += 1;
+                let e = at.entry((r.loc, r.cache, r.fallback)).or_default();
+                e.0 += 1;
+                e.1 = match (e.1, r.placed_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            if list.iter().any(|r| r.fallback) {
+                on_fallback += 1;
+                let kept = list.iter().filter(|r| !r.fallback).map(|r| r.loc);
+                if min.count(&all, kept) < need {
+                    short.push((list.iter().map(|r| r.loc).collect(), avoid.clone()));
+                }
             }
             if !list.iter().any(|r| available(r.loc)) {
                 unreadable += 1;
@@ -611,18 +661,65 @@ impl DataLayer {
             },
             replicas: at
                 .into_iter()
-                .map(|((location, cache), object_count)| ReplicaLocation {
-                    location,
-                    cache,
-                    available: available(location),
-                    object_count,
-                })
+                .map(
+                    |((location, cache, fallback), (object_count, placed_at))| ReplicaLocation {
+                        location,
+                        cache,
+                        fallback,
+                        placed_at,
+                        available: available(location),
+                        object_count,
+                    },
+                )
                 .collect(),
             readable: Readable::of(replicas.len() - unreadable, replicas.len()),
             unreadable_object_count: unreadable,
             unreadable_at: unreadable_at.into_iter().collect(),
             cache_only_object_count: cache_only,
             protected_cache_object_count: protected,
+            fallback_object_count: on_fallback,
+            fallback_reason: (on_fallback > 0).then(|| self.fallback_reason(&policy, &all, &short)),
         })
+    }
+
+    /// 为什么有副本放在备用存储位置上：按配置凑不够；或者列出预期位置和写缓存里现在
+    /// 放不下新副本、而还缺副本的 object 本来可以放过去的存储位置；都不是时备用副本等着淘汰。
+    ///
+    /// `short` 是去掉备用副本就不够保底份数的 object，各带已有副本的存储位置和有被隔离的
+    /// 副本的存储位置。排空中的存储位置不列：它们本来就不在规划里，因为排空才凑不够时
+    /// 按配置就凑不够。
+    fn fallback_reason(
+        &self,
+        policy: &crate::placement::Policy,
+        all: &[LocationInfo],
+        short: &[(BTreeSet<LocationId>, BTreeSet<LocationId>)],
+    ) -> FallbackReason {
+        let need = policy.min_copies.required();
+        if write_targets(policy, &by_configuration(all)).reachable < need {
+            return FallbackReason::ByConfiguration;
+        }
+        let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let blocked: Vec<LocationId> = all
+            .iter()
+            .filter(|l| {
+                l.desired != DesiredState::Drained
+                    && policy
+                        .expected_placement
+                        .iter()
+                        .chain(cache)
+                        .any(|c| c.selector.matches(&l.tags))
+                    && short.iter().any(|(holding, avoid)| {
+                        avoid.contains(&l.id)
+                            || (!holding.contains(&l.id)
+                                && (!l.writable() || self.store(l.id).is_none()))
+                    })
+            })
+            .map(|l| l.id)
+            .collect();
+        if blocked.is_empty() {
+            FallbackReason::Settled
+        } else {
+            FallbackReason::Unavailable(blocked)
+        }
     }
 }
