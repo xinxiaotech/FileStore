@@ -1,66 +1,154 @@
-import { useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { getEvents, maintain, type MaintainTask } from '../api/tasks'
-import { useApp, type App } from '../app'
+import { cancelTask, getEvents, getTasks, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type TaskList } from '../api/tasks'
+import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
+import { dateTime } from '../format'
 import { useLoad } from '../hooks'
-import type { MaintainAction, TasksData } from '../model/tasks'
+import type { MaintainAction, RunningTask, TasksData } from '../model/tasks'
 import { navigate } from '../route'
 import { TasksView } from '../views/TasksView'
 
-/** 能在页面上执行的三个操作：接口里的任务名，和报告结果时的说法。 */
-const RUN: Partial<Record<MaintainAction, { task: MaintainTask; label: string }>> = {
-  check: { task: 'check', label: '检查' },
-  reclaim: { task: 'reclaim', label: '回收' },
-  replan: { task: 'reconcile', label: '重新规划' },
+/** 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮。 */
+const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction }> = {
+  check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check' },
+  repair: { name: '检查并修复', desc: '逐个副本核对，移除另有好副本的有问题的副本记录' },
+  reconcile: { name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', action: 'replan' },
+  reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim' },
+  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本' },
 }
 
+const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile' }
+
 /**
- * 正在执行的操作记在页面之外：请求要等常驻进程做完才返回，这期间切到别的页面再回来，
- * 仍然显示“正在…”，也不能重复提交。刷新网页后就不知道了（后端还没有任务列表）。
+ * 这个网页开始的任务的编号：它们结束时在页面顶部报告结果。记在页面之外，
+ * 这样切到别的页面再回来仍然会报告；别处（另一个网页、脚本）开始的任务只在列表和事件里看得到。
  */
-let current: MaintainAction | undefined
-const watchers = new Set<() => void>()
-const setCurrent = (a: MaintainAction | undefined) => {
-  current = a
-  watchers.forEach((w) => w())
-}
-const watch = (w: () => void) => {
-  watchers.add(w)
-  return () => {
-    watchers.delete(w)
+const mine = new Set<number>()
+
+function toRunning(t: RunningTaskInfo): RunningTask {
+  const about = TASKS[t.task]
+  return {
+    id: String(t.id),
+    name: about.name,
+    desc: about.desc,
+    percent: t.total > 0 ? (t.done / t.total) * 100 : null,
+    state: t.total > 0 ? `已核对 ${t.done.toLocaleString()} / ${t.total.toLocaleString()} 份副本` : `进行中，${dateTime(t.startedAt)} 开始`,
+    paused: false,
+    cancellable: t.cancellable,
+    cancelling: t.cancelling,
   }
 }
 
-function run(what: MaintainAction, app: Pick<App, 'notify' | 'reload'>, done: () => void) {
-  const r = RUN[what]
-  if (!r || current) return
-  setCurrent(what)
-  maintain(r.task)
-    .then(
-      (message) => app.notify('ok', `${r.label}完成。${message}`),
-      (e: unknown) => app.notify('bad', `${r.label}失败：${errorText(e)}`),
-    )
-    .finally(() => {
-      setCurrent(undefined)
-      app.reload()
-      done()
-    })
+/** 任务列表：有任务在跑时每秒读一次，否则五秒一次；每次读到都交给 onData（报告结束的任务）。 */
+function useTasks(onData: (list: TaskList) => void): { data?: TaskList; reload: () => void } {
+  const [data, setData] = useState<TaskList>()
+  const [turn, setTurn] = useState(0)
+  const onDataRef = useRef(onData)
+  useEffect(() => {
+    onDataRef.current = onData
+  })
+  useEffect(() => {
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = () => {
+      getTasks().then(
+        (list) => {
+          if (stopped) return
+          setData(list)
+          onDataRef.current(list)
+          timer = setTimeout(tick, list.running.length > 0 ? 1000 : 5000)
+        },
+        () => {
+          if (!stopped) timer = setTimeout(tick, 5000)
+        },
+      )
+    }
+    tick()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [turn])
+  const reload = useCallback(() => setTurn((t) => t + 1), [])
+  return { data, reload }
 }
 
 export function TasksPage() {
   const app = useApp()
-  const busy = useSyncExternalStore(watch, () => current)
   const events = useLoad(getEvents, [], 5000)
+  // 开始任务的请求发出去、还没出现在列表里的那一小会儿，按钮也不能再点。
+  const [starting, setStarting] = useState<MaintainAction[]>([])
 
-  // 后端现在只有三个手动操作和一份事件记录；任务进度、回收预览、检查结果、被隔离的副本、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
-  const data: TasksData = { queued: 0, idle: [], repairPaused: [], events: events.data }
+  const report = (t: FinishedTaskInfo) => {
+    const name = TASKS[t.task].name
+    if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
+    else app.notify('ok', t.cancelled ? `${name}：${t.message}` : `${name}完成。${t.message}`)
+  }
+  const tasks = useTasks((list) => {
+    const done = list.finished.filter((t) => mine.has(t.id))
+    if (done.length === 0) return
+    for (const t of done) {
+      mine.delete(t.id)
+      report(t)
+    }
+    app.reload()
+    events.reload()
+  })
+
+  const list = tasks.data
+  const busy = [...starting, ...(list?.running ?? []).flatMap((t) => TASKS[t.task].action ?? [])]
+  const last = list?.lastCheck
+  const data: TasksData = {
+    // 任务列表读到之前不给，免得先闪一下“没有进行中的任务”。
+    running: list?.running.map(toRunning),
+    manualOnly: true,
+    queued: 0,
+    idle: [],
+    repairPaused: [],
+    events: events.data,
+    // 检查只报告：没有自动修复和隔离，也给不出受影响的文件。回收预览、被隔离的副本、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
+    check: list && {
+      good: last?.good ?? 0,
+      corrupt: last?.corrupt ?? 0,
+      missing: last?.missing ?? 0,
+      unreachable: last?.unreachable ?? 0,
+      lostObjects: last?.lostObjectCount ?? 0,
+      at: last?.at ?? null,
+      quarantinedNow: 0,
+      unreachableLocations: last?.unreachableAt ?? [],
+      autoRepair: false,
+    },
+  }
+
+  const start = (what: MaintainAction, task: MaintainTask) => {
+    if (busy.includes(what)) return
+    setStarting((s) => [...s, what])
+    startTask(task)
+      .then(
+        (id) => {
+          mine.add(id)
+          tasks.reload()
+        },
+        (e: unknown) => app.notify('bad', `没能开始${TASKS[task].name}：${errorText(e)}`),
+      )
+      .finally(() => setStarting((s) => s.filter((a) => a !== what)))
+  }
 
   const onMaintain = (what: MaintainAction) => {
-    if (RUN[what]) return run(what, app, events.reload)
+    const task = TASK_OF[what]
+    if (task) return start(what, task)
     if (what === 'compact') return notImplemented('手动整理', { reason: '整理还不能从网页或命令行手动触发。' })
     if (what === 'shorten-grace') return notImplemented('用更短的宽限期回收', { reason: '网页接口现在只能按设定的宽限期回收。' })
     notImplemented('孤儿与一致性检查')
+  }
+
+  const onTask = (id: string, action: 'pause' | 'limit' | 'cancel') => {
+    if (action !== 'cancel') return notImplemented('暂停或限速后台任务')
+    cancelTask(Number(id)).then(tasks.reload, (e: unknown) => {
+      app.notify('bad', `取消失败：${errorText(e)}`)
+      tasks.reload()
+    })
   }
 
   return (
@@ -69,8 +157,8 @@ export function TasksPage() {
       now={app.now}
       busy={busy}
       onMaintain={onMaintain}
+      onTask={onTask}
       // 下面这些操作对应的区块现在都标着“未实现”，按钮出不来；留着是为了后端有了之后只改这里。
-      onTask={() => notImplemented('暂停或限速后台任务')}
       onPauseAll={() => notImplemented('暂停全部后台任务')}
       onDeleteQuarantined={() => notImplemented('删除被隔离的副本')}
       onResumeRepair={() => notImplemented('恢复自动修复')}

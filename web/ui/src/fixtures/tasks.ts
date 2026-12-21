@@ -23,7 +23,7 @@ const quarantinedLoss: QuarantinedCopy[] = [
 ]
 
 /** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
-type FullTasks = Required<TasksData>
+type FullTasks = Required<Omit<TasksData, 'manualOnly'>>
 
 export const tasksBusy: FullTasks = {
   running: [
@@ -64,6 +64,33 @@ export const tasksIdle: FullTasks = {
   reclaim: { ...tasksBusy.reclaim, blocked: null },
   check: { ...tasksBusy.check, good: 534_821, corrupt: 0, missing: 0, quarantinedNow: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
   quarantined: [],
+}
+
+/** 手动开始的检查做到一半：有进度，可以取消。 */
+export const tasksChecking: FullTasks = {
+  ...tasksIdle,
+  running: [{ id: '7', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', percent: 41, state: '已核对 219,276 / 534,821 份副本', paused: false, cancellable: true }],
+}
+
+/**
+ * 现在的后端给得出的：只有手动开始的任务，检查只报告、不自动修复，也给不出受影响的文件；其余各块没有。
+ * 上次检查发现 3 份副本有问题，其中一个 object 没有好副本。重新规划不报进度。
+ */
+export const tasksReportOnly: TasksData = {
+  running: [{ id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: null, state: '进行中，2026-03-14 09:26 开始', paused: false, cancellable: false }],
+  manualOnly: true,
+  queued: 0,
+  idle: [],
+  events: tasksBusy.events,
+  check: { good: 534_818, corrupt: 2, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 0, unreachableLocations: [], autoRepair: false },
+  repairPaused: [],
+}
+
+/** 现在的后端、还没有做完过一次检查：没有任务在跑。 */
+export const tasksNeverChecked: TasksData = {
+  ...tasksReportOnly,
+  running: [],
+  check: { good: 0, corrupt: 0, missing: 0, lostObjects: 0, unreachable: 0, at: null, quarantinedNow: 0, unreachableLocations: [], autoRepair: false },
 }
 
 /** 检查发现 5 份副本有问题：3 份已自动修复（隔离）；另外 2 份所在的 object 没有好副本，已丢失，记录不动。 */

@@ -39,6 +39,21 @@ export function takeIntent(i: Intent): boolean {
   return true
 }
 
+/** 上次完整性检查查出的、需要用户处理的事，概览页列出，导航上计数。重新检查通过后消失。 */
+export function checkAttention(status: Status): AttentionItem[] {
+  const c = status.lastCheck
+  if (!c) return []
+  const bad = c.corrupt + c.missing
+  const action = { label: '查看', page: 'tasks' as const }
+  if (c.lostObjectCount > 0) {
+    return [{ level: 'bad', title: `上次检查发现 ${c.lostObjectCount.toLocaleString()} 个 object 没有好副本`, detail: '它们的副本都损坏或丢失，这部分数据读不出来，要从备份找回。', action }]
+  }
+  if (bad > 0) {
+    return [{ level: 'warn', title: `上次检查发现 ${bad.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；有问题的副本还没有处理。', action }]
+  }
+  return []
+}
+
 /** 存储位置里需要用户处理的事，概览页列出，导航上计数。 */
 export function locationAttention(locations: LocationInfo[], now: number): AttentionItem[] {
   const out: AttentionItem[] = []

@@ -1,6 +1,6 @@
 import { get } from '../api'
-import { dbCheckText } from '../api/status'
-import { locationAttention, setIntent, useApp } from '../app'
+import { dbCheckText, lastCheckText } from '../api/status'
+import { checkAttention, locationAttention, setIntent, useApp } from '../app'
 import { useLoad } from '../hooks'
 import type { AttentionItem, OverviewData } from '../model/overview'
 import { navigate } from '../route'
@@ -20,7 +20,7 @@ export function OverviewPage() {
   const progress = useLoad(loadProgress, [], 10_000).data
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
-  const attention: AttentionItem[] = locationAttention(locations, now)
+  const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now)]
   if (locations.length === 0) {
     attention.push({ level: 'info', title: '还没有存储位置', detail: '添加一块盘或一个目录后，文件才有地方存放。', action: { label: '添加', page: 'locations' } })
   } else if (locations.length === 1) {
@@ -51,6 +51,8 @@ export function OverviewPage() {
     cacheOnlyBytes: status.cacheOnlyBytes,
     attention,
     locations,
+    // 调和、整理、回收的状态后端还没有，不给值，视图标“未实现”。
+    tasks: [{ label: '调和' }, { label: '整理' }, { label: '回收' }, { label: '上次检查', value: lastCheckText(status.lastCheck, now) }],
     metadata: {
       path: status.dbPath,
       size: status.dbBytes,

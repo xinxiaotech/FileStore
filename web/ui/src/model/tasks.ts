@@ -4,9 +4,14 @@ export interface RunningTask {
   id: string
   name: string
   desc: string
-  percent: number
+  /** 做了百分之几；这种任务不报进度时为 null，只显示状态的那句话。 */
+  percent: number | null
   state: string
   paused: boolean
+  /** 能中途取消：现在只有完整性检查能，它在两份副本之间停下。 */
+  cancellable?: boolean
+  /** 已经要求取消，等它停下。 */
+  cancelling?: boolean
 }
 
 export interface ReclaimPreview {
@@ -28,14 +33,16 @@ export interface CheckResult {
   unreachable: number
   /** 没有任何好副本、也没有接入不上的副本的 object：数据已无法找回。 */
   lostObjects: number
-  /** 丢失的 object 涉及的文件路径。 */
-  lostFiles: string[]
-  /** 上次检查是什么时候（毫秒时间戳）。 */
+  /** 丢失的 object 涉及的文件路径；后端还没有时不给。 */
+  lostFiles?: string[]
+  /** 上次做完的检查是什么时候（毫秒时间戳）；没有做完过是 null，这时上面几个数不显示。中途取消的检查不算。 */
   at: number | null
   /** 这次检查新隔离的副本数：损坏或丢失、而 object 另有一份当下通过的副本，已自动修复。 */
   quarantinedNow: number
   /** 接入不上的副本所在的存储位置（离线或暂时读不出来）。 */
   unreachableLocations: string[]
+  /** 自动修复后端还没有时为 false：检查只报告，不隔离也不补。后端补上后去掉。 */
+  autoRepair?: false
 }
 
 /**
@@ -91,13 +98,15 @@ export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'shorten-grace' 
 export interface TasksData {
   /** 进行中的后台任务；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
   running?: RunningTask[]
+  /** 只列得出在页面上手动开始的任务：常驻进程自己做的调和、排空、整理还看不到进度。后端补上后去掉。 */
+  manualOnly?: true
   queued: number
   idle: string[]
   /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */
   events?: string[]
   /** 回收的预览和两个时限；后端还没有时不给。 */
   reclaim?: ReclaimPreview
-  /** 上次完整性检查的结果；后端还没有时不给（这时检查只报告，不自动修复）。 */
+  /** 上次完整性检查的结果；后端还没有时不给。 */
   check?: CheckResult
   /** 现在被隔离、还没删除的副本（跨多次检查累积）；后端还没有时不给。 */
   quarantined?: QuarantinedCopy[]

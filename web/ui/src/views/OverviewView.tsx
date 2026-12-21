@@ -89,7 +89,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
         </div>
         <div className="grid3">
           <Card title="后台任务">
-            {d.tasks == null ? todo : d.tasks.length ? <Kv label={84} rows={d.tasks.map((t) => [t.label, t.value])} /> : <span className="muted">没有后台任务。</span>}
+            {d.tasks == null ? todo : d.tasks.length ? <Kv label={84} rows={d.tasks.map((t) => [t.label, t.value ?? <Pending state="未实现" key={t.label} />])} /> : <span className="muted">没有后台任务。</span>}
             <p style={{ marginBottom: 0 }}><a href="#tasks" onClick={(e) => { e.preventDefault(); onGo('tasks') }}>任务与维护 →</a></p>
           </Card>
           <Card title="元数据库">

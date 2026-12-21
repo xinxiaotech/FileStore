@@ -30,8 +30,8 @@ export interface OverviewData {
   unmet?: { objectCount: number; note: string }
   attention: AttentionItem[]
   locations: LocationInfo[]
-  /** 各后台任务一句话的状态；后端还没有时不给。 */
-  tasks?: { label: string; value: string }[]
+  /** 各后台任务一句话的状态；后端还没有时不给。其中某一项的状态还没有时，那一项不给 value。 */
+  tasks?: { label: string; value?: string }[]
   /** size：元数据库文件的大小，取不到时为 null。lastBackup：上次备份的时间，null 是从未备份；backup 整个不给表示后端还没有记录备份时间。integrity：数据库自检的结果，后端还没有时不给。 */
   metadata: { path: string; size: number | null; backup?: { last: number | null }; integrity?: string }
   /** boost：加速模式是否开启；后端还没有时不给。 */

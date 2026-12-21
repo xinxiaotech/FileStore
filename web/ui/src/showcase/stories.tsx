@@ -275,7 +275,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
   )
 }
 
-export function TasksStory({ data, busy }: { data: TasksData; busy?: MaintainAction }) {
+export function TasksStory({ data, busy }: { data: TasksData; busy?: MaintainAction[] }) {
   const [last, setLast] = useState('')
   return (
     <Framed active="tasks" badges={(data.check?.lostObjects ?? 0) > 0 || data.repairPaused.length > 0 || (data.quarantined?.length ?? 0) > 0 ? { tasks: 1 } : {}} last={last}>

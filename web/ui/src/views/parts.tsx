@@ -41,9 +41,9 @@ export function Note({ kind, children }: { kind: 'info' | 'warn' | 'bad'; childr
   )
 }
 
-export function Bar({ percent, tone }: { percent: number; tone?: 'warn' | 'off' }) {
+export function Bar({ percent, tone, label = '已用' }: { percent: number; tone?: 'warn' | 'off'; label?: string }) {
   return (
-    <div className={`bar ${tone ?? ''}`} role="img" aria-label={`已用 ${Math.round(percent)}%`}>
+    <div className={`bar ${tone ?? ''}`} role="img" aria-label={`${label} ${Math.round(percent)}%`}>
       <b style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
     </div>
   )
