@@ -204,12 +204,17 @@ impl Report {
                 r.unreachable
             ),
             Report::Repair(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}",
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
-                r.repaired
+                r.repaired,
+                if r.restored > 0 {
+                    format!("，{} 份被隔离的副本又通过核对，已恢复", r.restored)
+                } else {
+                    String::new()
+                }
             ),
         }
     }

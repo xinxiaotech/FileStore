@@ -1,18 +1,13 @@
 //! 检查：逐个副本读出来核对大小和校验和，找出丢失和损坏的副本；可选修复。
 //!
-//! 修复把有问题的副本标为隔离：它不再算数，记录和文件留着，等用户确认后删除；之后调和器
-//! 从好的副本补一份。隔离之前重新读一次这份副本，并且要这个 object 另有一份当下核对通过的
-//! 副本，才动手。没有任何好副本的 object 报告为丢失，不改动任何记录；没有持久副本的 object
-//! 上的坏缓存副本也只报告。接入不上的存储位置上的副本无法核对，只计数。
-//! 已经被隔离的副本不再核对。
+//! 被隔离的副本也读一遍：通过的在修复时恢复成算数的副本。读完之后怎样下结论、怎样修复
+//! 见 `repair` 模块。接入不上的存储位置上的副本无法核对，只计数。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeSet;
 
-use rusqlite::params;
-
-use super::quarantine::QuarantineReason;
+use super::repair::Found;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, replica_locations, to16, ts};
+use super::{DataError, DataLayer, is_intact, to16};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,12 +20,14 @@ pub struct CheckReport {
     pub missing: Vec<(ObjectId, LocationId)>,
     /// 大小或校验和不符的副本。
     pub corrupt: Vec<(ObjectId, LocationId)>,
-    /// 存储位置接入不上、没能核对的副本数。
+    /// 存储位置接入不上、没能核对的副本数。以上几项只算算数的副本，不算被隔离的。
     pub unreachable: usize,
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object：数据已经丢失。
     pub lost: Vec<ObjectId>,
     /// 修复时隔离的副本数。
     pub repaired: usize,
+    /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
+    pub restored: usize,
     /// 没能核对的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
     /// 中途被取消：只核对了一部分，不下“丢失”的结论，也不修复。
@@ -165,11 +162,12 @@ impl DataLayer {
         repair: bool,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
-        let rows: Vec<(ObjectId, LocationId, u64, u32)> = self.meta.with(|c| {
+        // 被隔离的副本也读：文件被放回、网盘恢复一致之后，它可能又通过核对。
+        let rows: Vec<(ObjectId, LocationId, u64, u32, bool)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT r.object_id, r.location_id, o.stored_size, o.checksum
+                "SELECT r.object_id, r.location_id, o.stored_size, o.checksum,
+                        r.quarantined_at IS NOT NULL
                  FROM replica r JOIN object o ON o.object_id = r.object_id
-                 WHERE r.quarantined_at IS NULL
                  ORDER BY r.object_id, r.location_id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -178,58 +176,65 @@ impl DataLayer {
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             })?;
             let mut v = Vec::new();
             for row in rows {
-                let (o, l, size, sum) = row?;
+                let (o, l, size, sum, quarantined) = row?;
                 v.push((
                     ObjectId(to16(o)?),
                     LocationId(to16(l)?),
                     size as u64,
                     sum as u32,
+                    quarantined,
                 ));
             }
             Ok(v)
         })?;
         let mut report = CheckReport::default();
-        // 有问题的副本所属 object 的大小和校验和：修复前重新核对要用。
-        let mut expected: HashMap<ObjectId, (u64, u32)> = HashMap::new();
-        // 每个 object：好副本数、接入不上的副本数。
-        let mut tally: BTreeMap<ObjectId, (usize, usize)> = BTreeMap::new();
         let total = rows.len();
-        let mut unreachable_at: std::collections::BTreeSet<LocationId> = Default::default();
-        for (done, (object, loc, size, sum)) in rows.into_iter().enumerate() {
+        let mut found = Vec::with_capacity(total);
+        let mut unreachable_at: BTreeSet<LocationId> = BTreeSet::new();
+        for (done, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
             if !progress(done, total) {
                 report.cancelled = true;
                 break;
             }
-            let entry = tally.entry(object).or_default();
-            if self.store(loc).is_none() {
-                report.unreachable += 1;
-                unreachable_at.insert(loc);
-                entry.1 += 1;
+            let result = if self.store(loc).is_none() {
+                ReplicaCheck::Unreachable
+            } else {
+                self.check_replica(object, loc, size, checksum)
+            };
+            found.push(Found {
+                object,
+                loc,
+                size,
+                checksum,
+                result,
+                quarantined,
+            });
+            // 下面的数字只算算数的副本：被隔离的本来就是有问题的。
+            if quarantined {
                 continue;
             }
-            report.checked += 1;
-            match self.check_replica(object, loc, size, sum) {
+            match result {
                 ReplicaCheck::Ok => {
-                    entry.0 += 1;
+                    report.checked += 1;
                     report.good += 1;
                 }
                 ReplicaCheck::Corrupt => {
+                    report.checked += 1;
                     report.corrupt.push((object, loc));
-                    expected.insert(object, (size, sum));
                 }
                 ReplicaCheck::Missing => {
+                    report.checked += 1;
                     report.missing.push((object, loc));
-                    expected.insert(object, (size, sum));
                 }
-                // 暂时读不出来（离线、超时等）：不下结论。
+                // 没有接入，或暂时读不出来（离线、超时等）：不下结论。
                 _ => {
                     report.unreachable += 1;
                     unreachable_at.insert(loc);
-                    entry.1 += 1;
                 }
             }
         }
@@ -238,92 +243,10 @@ impl DataLayer {
         if report.cancelled {
             return Ok(report);
         }
-        for (object, (good, unknown)) in &tally {
-            if *good == 0 && *unknown == 0 {
-                report.lost.push(*object);
-            }
-        }
-        if repair {
-            let bad: Vec<(ObjectId, LocationId)> = report
-                .missing
-                .iter()
-                .chain(report.corrupt.iter())
-                .filter(|(o, _)| tally[o].0 > 0)
-                .copied()
-                .collect();
-            // 每个 object 现在核对通过的那份副本在哪；找不到是 `None`。一个 object 只找一次。
-            let mut good_at: HashMap<ObjectId, Option<LocationId>> = HashMap::new();
-            for (object, loc) in bad {
-                let (size, sum) = expected[&object];
-                // 重新读一次：扫描可能过去很久了，那时的结论可能只是一时读错。
-                let reason = match self.check_replica(object, loc, size, sum) {
-                    ReplicaCheck::Corrupt => QuarantineReason::Corrupt,
-                    ReplicaCheck::Missing => QuarantineReason::Missing,
-                    _ => continue,
-                };
-                // 记下的好副本正是这一份时不能用：一份副本不能凭它自己被隔离。
-                let good = match good_at.get(&object) {
-                    Some(g) if *g != Some(loc) => *g,
-                    _ => {
-                        let g = self.passing_replica(object, loc, size, sum)?;
-                        good_at.insert(object, g);
-                        g
-                    }
-                };
-                let Some(good) = good else {
-                    continue;
-                };
-                report.repaired += self.quarantine(object, loc, reason, good)?;
-            }
-            self.flush_verified();
-        }
+        let settled = self.settle(&found, repair)?;
+        report.lost = settled.lost;
+        report.repaired = settled.repaired;
+        report.restored = settled.restored;
         Ok(report)
-    }
-
-    /// `object` 除了 `bad` 上那份之外，现在核对通过的一份副本所在的存储位置，持久副本先试。
-    /// 缓存副本也算：没有持久副本的 object（写缓存还没转存）有一份缓存副本通过，也能隔离坏的那份。
-    fn passing_replica(
-        &self,
-        object: ObjectId,
-        bad: LocationId,
-        size: u64,
-        checksum: u32,
-    ) -> Result<Option<LocationId>, DataError> {
-        let mut replicas = self.meta.with(|c| replica_locations(c, object))?;
-        replicas.retain(|r| r.loc != bad);
-        replicas.sort_by_key(|r| r.cache);
-        Ok(replicas
-            .into_iter()
-            .map(|r| r.loc)
-            .find(|loc| self.check_replica(object, *loc, size, checksum) == ReplicaCheck::Ok))
-    }
-
-    /// 把 `loc` 上那份副本标为隔离，前提是 `good` 是另一个存储位置、上面那份还记着、还算数。返回隔离了几份（0 或 1）。
-    /// 不动存储位置里的文件，也不登记待删除：文件留到用户确认删除。
-    fn quarantine(
-        &self,
-        object: ObjectId,
-        loc: LocationId,
-        reason: QuarantineReason,
-        good: LocationId,
-    ) -> Result<usize, DataError> {
-        let now = ts(self.clock.now());
-        self.meta.with(|c| {
-            Ok(c.execute(
-                "UPDATE replica SET quarantined_at=?3, quarantine_reason=?4
-                 WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL
-                   AND ?5 <> ?2
-                   AND EXISTS (SELECT 1 FROM replica g
-                               WHERE g.object_id=?1 AND g.location_id=?5
-                                 AND g.quarantined_at IS NULL)",
-                params![
-                    object.0.as_slice(),
-                    loc.0.as_slice(),
-                    now,
-                    reason.name(),
-                    good.0.as_slice()
-                ],
-            )?)
-        })
     }
 }

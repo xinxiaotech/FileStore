@@ -268,21 +268,142 @@ fn deleting_the_blob_hands_the_file_of_a_quarantined_replica_to_reclaim() {
 }
 
 #[test]
-fn check_and_verify_skip_quarantined_replicas() {
+fn check_and_verify_do_not_report_quarantined_replicas_again() {
     let m = Multi::new(2, copies(2));
     let (id, object, locs) = one_object(&m);
     damage_and_quarantine(&m, object, locs[0]);
-    // 整体检查不再读它，也不再把它报成损坏。
-    let r = m.layer.check(false).unwrap();
+    // 整体检查读它（看它是不是又好了），但它还是坏的：不再把它报成损坏，也不算进各项数字。
+    let r = m.layer.check(true).unwrap();
     assert_eq!((r.checked, r.good), (1, 1));
     assert!(r.corrupt.is_empty() && r.missing.is_empty() && r.lost.is_empty());
-    // 核对单个文件也一样。
+    assert_eq!((r.repaired, r.restored), (0, 0));
+    assert_eq!(m.quarantined().len(), 1);
+    // 核对单个文件只读算数的副本。
     let runs = crate::data::VerifyRuns::default();
     let run = runs.begin(&m.layer, id).unwrap().expect("没有在核对");
     while run.step(&m.layer) {}
     let report = runs.report(&m.layer, id).unwrap();
     assert_eq!((report.replica_count, report.ok), (1, 1));
     assert!(report.problems.is_empty());
+}
+
+// ---- 又通过核对时恢复 ----
+
+#[test]
+fn a_quarantined_replica_whose_file_is_good_again_is_restored_and_then_extra() {
+    let m = Multi::new(3, copies(2));
+    let (id, object, locs) = one_object(&m);
+    let bad = locs[0];
+    let control = &m.controls[Multi::index_of(bad)];
+    let original = control.read_directly(object).unwrap();
+    damage_and_quarantine(&m, object, bad);
+    // 调和在别处补了一份：object 又有两份算数的副本。
+    assert_eq!(m.layer.reconcile().unwrap().copied, 1);
+    assert_eq!(m.replicas()[&object].len(), 2);
+    // 文件被换回好的（例如从别处拷回来）。
+    control.overwrite_directly(object, original);
+    // 不修复的检查和被取消的检查都不恢复。
+    assert_eq!(m.layer.check(false).unwrap().restored, 0);
+    let r = m.layer.check_with(true, &mut |done, _| done < 1).unwrap();
+    assert!(r.cancelled && r.restored == 0);
+    assert_eq!(m.quarantined().len(), 1);
+    // 修复时恢复：它又算数了，记下核对时间；被隔离的副本列表里没有它了。
+    let r = m.layer.check(true).unwrap();
+    assert_eq!((r.restored, r.repaired), (1, 0));
+    assert!(m.quarantined().is_empty());
+    assert_eq!(m.replicas()[&object].len(), 3);
+    assert!(m.verified_times()[&(object, bad)].is_some());
+    // 它是多余的一份，调和按移除多余副本的规则处理。
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+    assert_eq!(m.replicas()[&object].len(), 2);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_replica_quarantined_as_missing_is_restored_when_its_file_is_put_back() {
+    let m = Multi::new(2, copies(2));
+    let (id, object, locs) = one_object(&m);
+    let control = &m.controls[Multi::index_of(locs[0])];
+    let original = control.read_directly(object).unwrap();
+    assert!(control.remove_directly(object));
+    let r = m.layer.check(true).unwrap();
+    assert_eq!((r.missing.len(), r.repaired), (1, 1));
+    assert_eq!(
+        m.quarantined().into_values().collect::<Vec<_>>(),
+        [QuarantineReason::Missing]
+    );
+    // 还没放回：再查一次，照旧被隔离。
+    assert_eq!(m.layer.check(true).unwrap().restored, 0);
+    // 放回之后恢复成算数的副本，要求又满足了。
+    control.overwrite_directly(object, original);
+    let r = m.layer.check(true).unwrap();
+    assert_eq!((r.restored, r.checked, r.good), (1, 1, 1));
+    assert!(m.quarantined().is_empty());
+    let s = m.layer.placement_status(id).unwrap();
+    assert_eq!((s.clauses[0].needed, s.clauses[0].have), (2, 2));
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_restored_replica_can_be_the_good_one_that_lets_another_be_quarantined() {
+    let m = Multi::new(2, copies(2));
+    let (id, object, locs) = one_object(&m);
+    let (a, b) = (locs[0], locs[1]);
+    let original = m.controls[Multi::index_of(a)]
+        .read_directly(object)
+        .unwrap();
+    damage_and_quarantine(&m, object, a);
+    // 被隔离的 A 的文件被换回好的，算数的 B 却坏了。
+    m.controls[Multi::index_of(a)].overwrite_directly(object, original);
+    m.controls[Multi::index_of(b)].overwrite_directly(object, b"garbage".to_vec());
+    let r = m.layer.check(true).unwrap();
+    assert!(r.lost.is_empty(), "A 这次通过了，数据还在");
+    assert_eq!((r.restored, r.repaired), (1, 1));
+    assert_eq!(
+        m.quarantined().into_keys().collect::<Vec<_>>(),
+        [(object, b)]
+    );
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_quarantined_replica_is_not_restored_while_its_file_is_due_for_deletion() {
+    let m = Multi::new(2, copies(2));
+    let (_, object, locs) = one_object(&m);
+    let bad = locs[0];
+    let original = m.controls[Multi::index_of(bad)]
+        .read_directly(object)
+        .unwrap();
+    damage_and_quarantine(&m, object, bad);
+    m.controls[Multi::index_of(bad)].overwrite_directly(object, original);
+    // 待删除表里有这个文件的记录（不该和副本记录同时存在，这里人为造出来）：不恢复成算数的副本，
+    // 免得回收删掉一份算数的副本的文件。
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 1)",
+                rusqlite::params![object.0.as_slice(), bad.0.as_slice()],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(m.layer.check(true).unwrap().restored, 0);
+    assert_eq!(m.quarantined().len(), 1);
+}
+
+#[test]
+fn an_object_whose_every_replica_is_quarantined_and_bad_is_lost() {
+    let m = Multi::new(2, copies(2));
+    let (_, object, locs) = one_object(&m);
+    for loc in &locs {
+        m.controls[Multi::index_of(*loc)].overwrite_directly(object, b"garbage".to_vec());
+    }
+    m.quarantine(object, locs[0], QuarantineReason::Corrupt);
+    m.quarantine(object, locs[1], QuarantineReason::Corrupt);
+    let r = m.layer.check(true).unwrap();
+    assert_eq!(r.lost, vec![object]);
+    assert_eq!(r.checked, 0);
 }
 
 // ---- 列出和删除 ----

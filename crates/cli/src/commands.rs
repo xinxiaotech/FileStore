@@ -563,6 +563,12 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     "已隔离的副本不再算数，调和会从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除"
                 );
             }
+            if r.restored > 0 {
+                println!(
+                    "{} 份被隔离的副本又通过了核对，已恢复成算数的副本；多出来的副本由调和移除",
+                    r.restored
+                );
+            }
             if !r.lost.is_empty() {
                 return Err("有 object 的所有副本都已丢失".into());
             }
