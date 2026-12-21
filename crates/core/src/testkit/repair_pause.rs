@@ -346,7 +346,7 @@ fn a_corrupt_replica_met_while_reading_is_rechecked_under_the_pause_rule() {
     let last = m.layer.last_check().unwrap();
     // 读到 A 上第一个 object 损坏的那份（B 上的好）：记下，等核对。
     m.controls[0].overwrite_directly(objs[0], b"garbage".to_vec());
-    m.layer.note_suspect(objs[0]);
+    m.layer.note_suspect(objs[0], &[a]);
     assert!(m.layer.has_suspects());
     // 取消的核对什么都不改，记下的留着下次再核对。
     let r = m.layer.recheck_suspects_with(&mut |_, _| false).unwrap();
@@ -362,7 +362,7 @@ fn a_corrupt_replica_met_while_reading_is_rechecked_under_the_pause_rule() {
     assert_eq!(m.layer.last_check().unwrap(), last, "不算上次检查");
     // 没有暂停的存储位置上读到损坏：照常隔离。
     m.controls[1].overwrite_directly(objs[1], b"garbage".to_vec());
-    m.layer.note_suspect(objs[1]);
+    m.layer.note_suspect(objs[1], &[b]);
     let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
     assert_eq!(r.repaired, 1);
     assert_eq!(
@@ -375,13 +375,21 @@ fn a_corrupt_replica_met_while_reading_is_rechecked_under_the_pause_rule() {
 fn reading_a_corrupt_replica_notes_its_object() {
     let m = Multi::new(2, copies(2));
     let (id, data, objs) = objects(&m, 1);
-    m.controls[0].overwrite_directly(objs[0], b"garbage".to_vec());
-    m.controls[1].overwrite_directly(objs[0], b"garbage".to_vec());
-    assert!(m.layer.read_at(id, 0, data.len() as u64).is_err());
-    assert!(m.layer.has_suspects());
-    // 两份都坏：核对之后判为丢失，不隔离。
+    // 两份里改坏一份：读照样成功（换一份读），读到了损坏的那份时记下。
+    let mut noted = None;
+    for (i, c) in m.controls.iter().enumerate() {
+        let good = c.read_directly(objs[0]).unwrap();
+        c.overwrite_directly(objs[0], b"garbage".to_vec());
+        assert_eq!(m.layer.read_at(id, 0, data.len() as u64).unwrap(), data);
+        if m.layer.has_suspects() {
+            noted = Some(lid(i));
+            break;
+        }
+        c.overwrite_directly(objs[0], good);
+    }
+    let bad = noted.expect("读取没有碰到损坏的副本");
     let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
-    assert_eq!((r.lost.clone(), r.repaired), (vec![objs[0]], 0));
+    assert_eq!((r.corrupt.clone(), r.repaired), (vec![(objs[0], bad)], 1));
 }
 
 /// 读得出的 blob 个数。
@@ -568,4 +576,25 @@ fn a_file_check_cancelled_while_waiting_for_a_resume_repairs_nothing() {
         (crate::data::VerifyPhase::Cancelled, 1)
     );
     assert!(!m.quarantined().contains_key(&(*o, b)));
+}
+
+#[test]
+fn a_held_or_unrepairable_corrupt_replica_is_not_noted_again_when_read() {
+    let m = Multi::new(2, copies(2));
+    let (ids, objs) = blobs(&m, 13);
+    let a = lid(0);
+    // A 暂停着：11 份丢失，objs[0] 在 A 上那份损坏、暂缓修复。
+    remove_files(&m, a, &objs[1..12]);
+    m.controls[0].overwrite_directly(objs[0], b"garbage".to_vec());
+    let r = m.layer.check().unwrap();
+    assert_eq!((r.paused.clone(), r.held), (vec![a], 12));
+    // 读它（从 B 读到好的）：A 上那份已经知道有问题、暂缓修复，不再记下，免得维护循环
+    // 每一轮都核对一次什么也改不了的 object。
+    assert_eq!(m.layer.read_at(ids[0], 0, 6).unwrap(), b"abcdef");
+    assert!(!m.layer.has_suspects());
+    // 两份都坏的：没有好副本，修复不了，也不记下（之后的检查报告为丢失）。
+    m.controls[0].overwrite_directly(objs[12], b"garbage".to_vec());
+    m.controls[1].overwrite_directly(objs[12], b"garbage".to_vec());
+    assert!(m.layer.read_at(ids[12], 0, 6).is_err());
+    assert!(!m.layer.has_suspects());
 }

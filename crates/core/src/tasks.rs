@@ -182,7 +182,8 @@ impl Report {
     }
 
     /// 改动了什么：复制、移除、删除、淘汰了东西，或者调和时有 object 出错。检查总算改动了
-    /// （它记下了“上次检查”）。
+    /// （它记下了“上次检查”）。读到损坏之后的核对只在隔离或恢复了副本、暂缓修复了副本或者
+    /// 发现了丢失的 object 时算：只是核对了一遍、结论和原来一样的不算。
     pub fn changed_anything(&self) -> bool {
         match self {
             Report::Reconcile(r) => r.copied + r.removed + r.protected + r.failed > 0,
@@ -190,7 +191,7 @@ impl Report {
             Report::Evict(r) => r.evicted > 0,
             Report::Check(_) => true,
             Report::ResumeRepair(r) => r.checked > 0,
-            Report::Recheck(r) => r.checked > 0,
+            Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
         }
     }
 
@@ -617,6 +618,24 @@ mod tests {
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&Err(DataError::NoLocation));
         assert_eq!(tasks.finished().len(), 4);
+        // 读到损坏之后的核对：核对了，但什么也没改的不留。
+        let recheck = |repaired, held| {
+            Ok(Report::Recheck(CheckReport {
+                checked: 2,
+                good: 1,
+                repaired,
+                held,
+                ..Default::default()
+            }))
+        };
+        let t = tasks.begin(Kind::Recheck, Origin::Auto).unwrap();
+        t.end(&recheck(0, 0));
+        assert_eq!(tasks.finished().len(), 4);
+        for (repaired, held) in [(1, 0), (0, 1)] {
+            let t = tasks.begin(Kind::Recheck, Origin::Auto).unwrap();
+            t.end(&recheck(repaired, held));
+        }
+        assert_eq!(tasks.finished().len(), 6);
     }
 
     #[test]

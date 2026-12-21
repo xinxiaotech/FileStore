@@ -1136,7 +1136,8 @@ impl DataLayer {
         mut candidates: Vec<Replica>,
     ) -> Result<Vec<u8>, DataError> {
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
-        let mut corrupt = false;
+        // 读到损坏的副本所在的存储位置。
+        let mut corrupt: Vec<LocationId> = Vec::new();
         for round in 0..2 {
             let online: BTreeSet<LocationId> = self
                 .view
@@ -1163,17 +1164,19 @@ impl DataLayer {
                                 .unwrap()
                                 .insert((object_id, r.loc), self.clock.now());
                         }
+                        if !corrupt.is_empty() {
+                            self.note_suspect(object_id, &corrupt);
+                        }
                         return Ok(data);
                     }
-                    corrupt = true;
-                    self.note_suspect(object_id);
+                    corrupt.push(r.loc);
                 }
             }
             if round == 0 {
                 candidates = self.meta.with(|c| replica_locations(c, object_id))?;
             }
         }
-        if corrupt {
+        if !corrupt.is_empty() {
             Err(DataError::Corrupt(object_id))
         } else {
             Err(DataError::ObjectUnavailable(object_id))
@@ -1418,10 +1421,22 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
 }
 
 impl DataLayer {
-    /// 记下读取时读到了这个 object 的一份损坏的副本，等常驻进程的维护循环核对它、按检查的
-    /// 规则修复。只在内存里；最多记这么多个，再多的不记（之后的检查照样会发现）。
-    pub(crate) fn note_suspect(&self, object: ObjectId) {
+    /// 记下读取时读到了这个 object 在 `corrupt` 上的损坏的副本、又从别的副本读到了好的，
+    /// 等常驻进程的维护循环核对它、按检查的规则修复。只在内存里；最多记这么多个，再多的不记
+    /// （之后的检查照样会发现）。
+    ///
+    /// 损坏的副本都已经是暂缓修复的（存储位置暂停了自动修复）或确认丢失的，就不记：核对
+    /// 也只会照旧暂缓，而读到它的每一次都会再记一次。调用方也只在读到了好副本时才记：
+    /// 没有好副本就修复不了，同样只会一遍遍核对。
+    pub(crate) fn note_suspect(&self, object: ObjectId, corrupt: &[LocationId]) {
         const MAX_SUSPECTS: usize = 10_000;
+        let held = self
+            .meta
+            .with(|c| repair::held_locations(c, object))
+            .unwrap_or_default();
+        if corrupt.iter().all(|l| held.contains(l)) {
+            return;
+        }
         let mut s = self.suspects.lock().unwrap();
         if s.len() < MAX_SUSPECTS {
             s.insert(object);
