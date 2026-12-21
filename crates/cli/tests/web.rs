@@ -1329,7 +1329,6 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     assert!(exited.expect("停止之后进程没有退出").success());
 }
 
-/// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。
 #[test]
 fn draining_through_the_web_api_can_leave_out_fallback_locations() {
     let dir = tempfile::tempdir().unwrap();
@@ -1426,6 +1425,7 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
     );
 }
 
+/// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。
 fn serve_two_copies(dir: &Path) -> (Server, String) {
     let db = dir.join("fs.db");
     cli(&db, &["fs", "create", "--tile-size", "1024"]);
