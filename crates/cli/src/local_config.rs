@@ -268,6 +268,11 @@ impl AutoMounts {
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        // 改名记在目录里：目录也落盘，断电后才不会回到原来的文件。做不到不算失败。
+        #[cfg(unix)]
+        if written.is_ok() {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
         written.map_err(fail)
     }
 
