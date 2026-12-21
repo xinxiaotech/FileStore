@@ -51,6 +51,11 @@ fn http(
 
 const X: (&str, &str) = ("X-Requested-With", "filestore");
 
+/// 路径在 JSON 字符串里的写法：反斜杠要转义。
+fn in_json(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
 #[test]
 fn browse_upload_download_delete_and_guard_rails() {
     let dir = tempfile::tempdir().unwrap();
@@ -1125,25 +1130,30 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     assert!(status().contains("\"ok\":true"));
 
     // 备份：路径要是绝对路径；写出的文件是完好的元数据库；已存在的不覆盖；记下时间和目标。
+    // 路径从临时目录拼出来：什么样的写法算绝对路径各平台不同。
     assert_eq!(post("/api/metadata/backup?path=relative.db").0, 400);
-    let (c, body) = post("/api/metadata/backup?path=/no-such-dir-for-this-test/x.db");
+    let missing = dir.path().join("no-such-dir");
+    let (c, body) = post(&format!(
+        "/api/metadata/backup?path={}",
+        missing.join("x.db").display()
+    ));
     assert_eq!(c, 400);
     assert!(
-        body.contains("目录 /no-such-dir-for-this-test 不存在"),
+        body.contains(&format!("目录 {} 不存在", in_json(&missing))),
         "{body}"
     );
     let dest = dir.path().join("backup.db");
     let target = format!("/api/metadata/backup?path={}", dest.display());
     let (c, body) = post(&target);
     assert_eq!(c, 200, "{body}");
+    let recorded = format!("\"target\":\"{}\"", in_json(&dest));
     assert!(
-        body.contains(&format!("\"target\":\"{}\"", dest.display()))
-            && !body.contains("\"last\":null"),
+        body.contains(&recorded) && !body.contains("\"last\":null"),
         "{body}"
     );
     cli(&db, &["metadata", "verify", dest.to_str().unwrap()]);
     assert_eq!(post(&target).0, 409);
-    assert!(status().contains(&format!("\"target\":\"{}\"", dest.display())));
+    assert!(status().contains(&recorded));
 
     // 改名，再清掉名字。
     assert_eq!(post("/api/fs/name?name=%E5%AE%B6%E9%87%8C").0, 200);
