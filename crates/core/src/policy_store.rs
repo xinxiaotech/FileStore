@@ -358,17 +358,22 @@ pub fn warnings(policy: &Policy, locations: &[LocationInfo]) -> Vec<Warning> {
         });
     }
     if targets.raised_by > 0 && targets.reachable >= need {
-        let asked = targets.at_once.iter().filter(|t| !t.cache).count() - targets.raised_by;
+        // 说用户填的份数：写缓存所在的存储位置也被预期位置选中时，那一份直接写成持久副本，
+        // 同时写的持久副本比填的多，但那不是为保底加的。
+        let asked = match policy.write.concurrent_copies {
+            Count::N(n) => n,
+            Count::All => targets.at_once.iter().filter(|t| !t.cache).count() - targets.raised_by,
+        };
         out.push(Warning {
             code: "concurrent_copies_raised",
             text: format!(
-                "同时写 {asked} 份持久副本{}达不到保底 {need} 份（{counted}）：写入时会同时写 {} 份持久副本。",
+                "同时写 {asked} 份持久副本{}达不到保底 {need} 份（{counted}）：写入时会多写 {} 份持久副本。",
                 if policy.write.cache.is_some() {
                     "加上写缓存"
                 } else {
                     ""
                 },
-                asked + targets.raised_by
+                targets.raised_by
             ),
         });
     }
@@ -582,7 +587,7 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].code, "concurrent_copies_raised");
         assert!(
-            w[0].text.contains("同时写 1 份") && w[0].text.contains("会同时写 2 份"),
+            w[0].text.contains("同时写 1 份") && w[0].text.contains("会多写 1 份"),
             "{}",
             w[0].text
         );
@@ -593,6 +598,21 @@ mod tests {
             s.concurrent_copies = Count::N(2);
         });
         assert!(codes(&p, &three).is_empty());
+        // 写缓存所在的存储位置也被预期位置选中：那一份直接写成持久副本，提示里说的仍是填的份数。
+        let two = [loc(1).tag("tier", "ssd"), loc(2)];
+        let p = settings(|s| {
+            s.copies = 2;
+            s.min_copies = 2;
+            s.write_cache = Some("tier=ssd".into());
+            s.concurrent_copies = Count::N(0);
+        });
+        let w = warnings(&p, &two);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].text.contains("同时写 0 份") && w[0].text.contains("会多写 1 份"),
+            "{}",
+            w[0].text
+        );
     }
 
     #[test]

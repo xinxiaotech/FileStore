@@ -225,7 +225,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
         ok(&db, &["fs", "policy"], None).contains("保底 1 份，按存储位置计；同时写持久副本 全部"),
         "出错的修改什么都不改"
     );
-    // 保底 2 份、按盘计，同时只写 1 份：可以保存，并指出写入时会同时写 2 份。
+    // 保底 2 份、按盘计，同时只写 1 份：可以保存，并指出写入时要多写 1 份。
     let out = ok(
         &db,
         &[
@@ -245,7 +245,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
         "{out}"
     );
     assert!(
-        out.contains("提示：") && out.contains("会同时写 2 份持久副本"),
+        out.contains("提示：") && out.contains("会多写 1 份持久副本"),
         "{out}"
     );
     // 写入回报时两块盘上都已经有了。
