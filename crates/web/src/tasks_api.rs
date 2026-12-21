@@ -8,10 +8,12 @@ use filestore_core::tasks::{Busy, Kind, NotRunning, Origin, execute};
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, json, need_post, ok, param};
 
-/// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`。
+/// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
+/// 核对只由常驻进程发起。
 pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     match Kind::parse(param(req, "task")?) {
         Some(Kind::ResumeRepair) => Err(bad("照常修复要指定存储位置，用 /api/repair/resume")),
+        Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由常驻进程自己发起")),
         Some(k) => Ok(k),
         None => Err(bad("未知任务")),
     }

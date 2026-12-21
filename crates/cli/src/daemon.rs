@@ -269,6 +269,7 @@ pub(crate) fn start_daemon(
                         r.protected_note()
                     ))
                 }
+                Event::Rechecked(r) => Some(filestore_core::tasks::Report::Recheck(r).message()),
                 Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
                     "回收了 {} 个 object{}",
                     r.removed,

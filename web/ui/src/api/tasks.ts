@@ -2,8 +2,8 @@ import { get, post } from '../api'
 import { span } from '../format'
 import type { QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
-/** 能手动执行的维护任务。 */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair'
+/** 后台任务的种类。recheck（读到损坏之后的核对）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck'
 
 /** 谁发起的：manual 手动开始（网页、接口），auto 常驻进程自己发起（定期，或存储位置状态变化时）。 */
 export type TaskOrigin = 'manual' | 'auto'

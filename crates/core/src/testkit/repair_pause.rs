@@ -333,3 +333,53 @@ fn replicas_with_no_other_copy_are_called_lost_after_resuming_and_do_not_pause_a
     remove_files(&m, a, &again.iter().map(|(o, _)| *o).collect::<Vec<_>>());
     assert_eq!(m.layer.check().unwrap().paused, vec![a]);
 }
+
+#[test]
+fn a_corrupt_replica_met_while_reading_is_rechecked_under_the_pause_rule() {
+    let m = Multi::new(2, copies(2));
+    let (_, _, objs) = objects(&m, 12);
+    let (a, b) = (lid(0), lid(1));
+    // A 已经因为大量丢失暂停了。
+    let files = remove_files(&m, a, &objs[1..]);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    put_back(&m, a, files);
+    let last = m.layer.last_check().unwrap();
+    // 读到 A 上第一个 object 损坏的那份（B 上的好）：记下，等核对。
+    m.controls[0].overwrite_directly(objs[0], b"garbage".to_vec());
+    m.layer.note_suspect(objs[0]);
+    assert!(m.layer.has_suspects());
+    // 取消的核对什么都不改，记下的留着下次再核对。
+    let r = m.layer.recheck_suspects_with(&mut |_, _| false).unwrap();
+    assert!(r.cancelled && r.repaired == 0);
+    assert!(m.layer.has_suspects());
+    let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+    assert!(!m.layer.has_suspects());
+    assert_eq!((r.checked, r.corrupt.len()), (2, 1));
+    // A 暂停着：不隔离，记成暂缓修复；只看了一个 object，也不解除暂停。
+    assert_eq!((r.repaired, r.held), (0, 1));
+    assert!(m.quarantined().is_empty());
+    assert_eq!(m.layer.repair_pauses().unwrap()[0].location, a);
+    assert_eq!(m.layer.last_check().unwrap(), last, "不算上次检查");
+    // 没有暂停的存储位置上读到损坏：照常隔离。
+    m.controls[1].overwrite_directly(objs[1], b"garbage".to_vec());
+    m.layer.note_suspect(objs[1]);
+    let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+    assert_eq!(r.repaired, 1);
+    assert_eq!(
+        m.quarantined().into_iter().collect::<Vec<_>>(),
+        [((objs[1], b), QuarantineReason::Corrupt)]
+    );
+}
+
+#[test]
+fn reading_a_corrupt_replica_notes_its_object() {
+    let m = Multi::new(2, copies(2));
+    let (id, data, objs) = objects(&m, 1);
+    m.controls[0].overwrite_directly(objs[0], b"garbage".to_vec());
+    m.controls[1].overwrite_directly(objs[0], b"garbage".to_vec());
+    assert!(m.layer.read_at(id, 0, data.len() as u64).is_err());
+    assert!(m.layer.has_suspects());
+    // 两份都坏：核对之后判为丢失，不隔离。
+    let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.lost.clone(), r.repaired), (vec![objs[0]], 0));
+}

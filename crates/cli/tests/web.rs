@@ -1447,6 +1447,11 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
         400,
         "照常修复不能不指定存储位置"
     );
+    assert_eq!(
+        post("/api/tasks/start?task=recheck").0,
+        400,
+        "读到损坏之后的核对只由常驻进程发起"
+    );
     let (code, body) = post("/api/repair/resume?location=d1");
     assert_eq!(code, 200, "{body}");
     assert!(body.starts_with("{\"id\":"), "{body}");

@@ -32,6 +32,7 @@
 | 恢复（被隔离的副本） | restore，字段 `restored` | 被隔离的副本又通过核对，重新成为算数的副本 |
 | 暂停自动修复 | `RepairPause`，字段 `repair_paused`、`paused` | 一个存储位置一次出现大量丢失时，不再隔离它上面有问题的副本，等用户处理 |
 | 暂缓修复的副本 | held replica，表 `repair_held`，字段 `held` | 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本（丢失的或损坏的） |
+| 读到损坏之后的核对 | recheck，任务 `recheck` | 读取时读到损坏的副本之后，常驻进程核对那些 object 的每份副本、按检查的规则修复 |
 | 照常修复 | resume repair，任务 `resume-repair`，命令 `maintain resume-repair` | 用户确认之后，把一个暂停了自动修复的存储位置上暂缓修复的副本按修复的规则处理，并解除暂停 |
 | 确认丢失的副本 | confirmed，`repair_held` 里 reason 为 `confirmed` 的行 | 照常修复时没能隔离（找不到另一份好副本）的暂缓修复的副本：不再暂缓，也不计入大量丢失的判定 |
 | 算数的副本 | counted replica，字段里写作 `counted` | 没有被隔离的副本：满足条目、算进保底份数、可以读的只有它们 |

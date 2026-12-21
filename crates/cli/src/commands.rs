@@ -346,6 +346,7 @@ pub(crate) fn print_tasks(
         (Kind::Evict, _) => "淘汰缓存",
         (Kind::Check, _) => "完整性检查",
         (Kind::ResumeRepair, _) => "照常修复",
+        (Kind::Recheck, _) => "读到损坏之后的核对",
     };
     let unit = |k: Kind| match k {
         Kind::Reconcile => "个 object",
@@ -353,6 +354,7 @@ pub(crate) fn print_tasks(
         Kind::Evict => "份过期的缓存副本",
         Kind::Check => "份副本",
         Kind::ResumeRepair => "份暂缓修复的副本",
+        Kind::Recheck => "份副本",
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",

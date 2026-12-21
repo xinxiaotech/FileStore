@@ -165,6 +165,8 @@ pub struct DataLayer {
     pub(crate) verified: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
+    /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
+    pub(crate) suspects: Mutex<BTreeSet<ObjectId>>,
     /// 写入回报之后还在后台写的副本。
     background: Arc<Background>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
@@ -208,6 +210,7 @@ impl DataLayer {
             touches: Mutex::default(),
             verified: Mutex::default(),
             cache_jobs: Mutex::default(),
+            suspects: Mutex::default(),
             background: Arc::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
@@ -1158,6 +1161,7 @@ impl DataLayer {
                         return Ok(data);
                     }
                     corrupt = true;
+                    self.note_suspect(object_id);
                 }
             }
             if round == 0 {
@@ -1409,6 +1413,16 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
 }
 
 impl DataLayer {
+    /// 记下读取时读到了这个 object 的一份损坏的副本，等常驻进程的维护循环核对它、按检查的
+    /// 规则修复。只在内存里；最多记这么多个，再多的不记（之后的检查照样会发现）。
+    pub(crate) fn note_suspect(&self, object: ObjectId) {
+        const MAX_SUSPECTS: usize = 10_000;
+        let mut s = self.suspects.lock().unwrap();
+        if s.len() < MAX_SUSPECTS {
+            s.insert(object);
+        }
+    }
+
     /// 记下一份副本刚刚通过核对；由 `flush_verified` 批量写回。
     pub(crate) fn note_verified(&self, object: ObjectId, loc: LocationId) {
         self.verified

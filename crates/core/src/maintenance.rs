@@ -6,7 +6,8 @@
 //! 进程发起的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同种任务不会
 //! 同时跑。同种任务已经在跑（多半是手动开始的）时，这一次先不做，等它结束再做。
 //! 检查修复改动了副本之后，经登记处请求马上调和（见 [`Tasks::request`]），也交给执行线程，
-//! 和到时候的调和合并成一次。
+//! 和到时候的调和合并成一次。读取时读到损坏的副本由数据层记下，巡视线程看到有记下的就让
+//! 执行线程核对那些 object、按检查的规则修复（读到损坏之后的核对）。
 //! 停止时取消正在做的任务，它在下一个取消点停下。
 
 use std::panic::AssertUnwindSafe;
@@ -50,6 +51,8 @@ pub enum Event {
     Reclaimed(crate::data::ReclaimReport),
     /// 淘汰了过期的缓存副本。
     Evicted(crate::data::EvictReport),
+    /// 读到损坏之后核对并修复了。
+    Rechecked(crate::data::CheckReport),
     Failed(String),
 }
 
@@ -68,6 +71,7 @@ struct Wanted {
     reconcile: bool,
     evict: bool,
     reclaim: bool,
+    recheck: bool,
     current: Option<Arc<Task>>,
 }
 
@@ -100,6 +104,17 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// 记下这种任务要做。
+fn mark(st: &mut Wanted, kind: Kind) {
+    match kind {
+        Kind::Reconcile => st.reconcile = true,
+        Kind::Evict => st.evict = true,
+        Kind::Reclaim => st.reclaim = true,
+        Kind::Recheck => st.recheck = true,
+        Kind::Check | Kind::ResumeRepair => {}
+    }
+}
+
 /// 记下一种定期任务的安排：`every` 之后再做。
 fn schedule(tasks: &Tasks, kind: Kind, every: Duration) {
     let every_ms = every.as_millis() as u64;
@@ -130,6 +145,7 @@ impl Maintainer {
                     Kind::Reconcile => st.reconcile = true,
                     Kind::Evict => st.evict = true,
                     Kind::Reclaim => st.reclaim = true,
+                    Kind::Recheck => st.recheck = true,
                     Kind::Check | Kind::ResumeRepair => return,
                 }
                 shared.cv.notify_all();
@@ -194,14 +210,14 @@ impl Maintainer {
                         schedule(&tasks, Kind::Reclaim, opts.reclaim_every);
                         due.push(Kind::Reclaim);
                     }
+                    // 读取时读到了损坏的副本：尽快核对。
+                    if layer.has_suspects() {
+                        due.push(Kind::Recheck);
+                    }
                     if !due.is_empty() {
                         let mut st = shared.state.lock().unwrap();
                         for kind in due {
-                            match kind {
-                                Kind::Reconcile => st.reconcile = true,
-                                Kind::Evict => st.evict = true,
-                                _ => st.reclaim = true,
-                            }
+                            mark(&mut st, kind);
                         }
                         shared.cv.notify_all();
                     }
@@ -227,7 +243,7 @@ impl Maintainer {
                             shared
                                 .cv
                                 .wait_while(guard, |s| {
-                                    !s.stop && !(s.reconcile || s.evict || s.reclaim)
+                                    !s.stop && !(s.reconcile || s.evict || s.reclaim || s.recheck)
                                 })
                                 .unwrap()
                         };
@@ -238,10 +254,12 @@ impl Maintainer {
                             (Kind::Reconcile, guard.reconcile),
                             (Kind::Evict, guard.evict),
                             (Kind::Reclaim, guard.reclaim),
+                            (Kind::Recheck, guard.recheck),
                         ];
                         guard.reconcile = false;
                         guard.evict = false;
                         guard.reclaim = false;
+                        guard.recheck = false;
                         w
                     };
                     retry = false;
@@ -262,11 +280,7 @@ impl Maintainer {
                                 }
                                 Err(_) => {
                                     // 同种任务在跑（多半是手动开始的）：等它结束再做这一次。
-                                    match kind {
-                                        Kind::Reconcile => st.reconcile = true,
-                                        Kind::Evict => st.evict = true,
-                                        _ => st.reclaim = true,
-                                    }
+                                    mark(&mut st, kind);
                                     retry = true;
                                     continue;
                                 }
@@ -293,6 +307,7 @@ impl Maintainer {
                         let what = match kind {
                             Kind::Reconcile => "调和",
                             Kind::Evict => "淘汰缓存",
+                            Kind::Recheck => "读到损坏之后的核对",
                             _ => "回收",
                         };
                         let Ok(result) = result else {
@@ -303,6 +318,7 @@ impl Maintainer {
                             Ok(Report::Reconcile(r)) => Event::Reconciled(r),
                             Ok(Report::Evict(r)) => Event::Evicted(r),
                             Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
+                            Ok(Report::Recheck(r)) => Event::Rechecked(r),
                             Ok(Report::Check(_) | Report::ResumeRepair(_)) => {
                                 unreachable!("维护循环不做检查")
                             }
@@ -769,5 +785,69 @@ mod tests {
         assert!(now.replicas.iter().all(|r| r.location != bad));
         // 停止之后没有维护循环接收请求了。
         assert!(!tasks.request(Kind::Reconcile));
+    }
+
+    #[test]
+    fn a_corrupt_replica_met_while_reading_is_checked_and_repaired() {
+        let (layer, managed, controls, view, _policy) = setup(3, 2);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        let object = layer.tile_detail(id, 0).unwrap().objects[0].clone();
+        // 改坏读取时先读的那一份：读照样成功（换一份读），损坏的那份记下了。
+        let mut bad = None;
+        for r in &object.replicas {
+            let c = &controls[r.location.0[0] as usize - 1];
+            let good = c.read_directly(object.id).unwrap();
+            c.overwrite_directly(object.id, b"garbage".to_vec());
+            assert_eq!(layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+            if layer.has_suspects() {
+                bad = Some(r.location);
+                break;
+            }
+            c.overwrite_directly(object.id, good);
+        }
+        let bad = bad.expect("读取没有碰到损坏的副本");
+        let tasks = Arc::new(Tasks::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+            },
+            move |e| log.lock().unwrap().push(e),
+        );
+        wait_for(
+            "读到损坏之后核对、隔离，接着调和补齐",
+            || {
+                tasks
+                    .finished()
+                    .iter()
+                    .any(|f| f.kind == Kind::Reconcile && f.origin == Origin::Auto && f.ok)
+            },
+        );
+        m.stop();
+        assert!(!layer.has_suspects());
+        let f = tasks.finished();
+        let recheck = f.iter().find(|f| f.kind == Kind::Recheck).unwrap();
+        assert_eq!(recheck.origin, Origin::Auto);
+        assert!(recheck.message.contains("隔离 1"), "{}", recheck.message);
+        assert!(
+            events.lock().unwrap().iter().any(
+                |e| matches!(e, Event::Rechecked(r) if r.repaired == 1 && r.corrupt.len() == 1)
+            )
+        );
+        let now = layer.tile_detail(id, 0).unwrap().objects[0].clone();
+        assert_eq!(now.replicas.len(), 2);
+        assert!(now.replicas.iter().all(|r| r.location != bad));
     }
 }

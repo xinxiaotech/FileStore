@@ -26,6 +26,8 @@ pub enum Kind {
     Check,
     /// 照常修复一个暂停了自动修复的存储位置。要指定存储位置，不经 [`execute`] 执行。
     ResumeRepair,
+    /// 读到损坏之后的核对：常驻进程核对读取时读到损坏的副本的那些 object，按检查的规则修复。
+    Recheck,
 }
 
 impl Kind {
@@ -36,6 +38,7 @@ impl Kind {
             "evict" => Kind::Evict,
             "check" => Kind::Check,
             "resume-repair" => Kind::ResumeRepair,
+            "recheck" => Kind::Recheck,
             _ => return None,
         })
     }
@@ -47,16 +50,18 @@ impl Kind {
             Kind::Evict => "evict",
             Kind::Check => "check",
             Kind::ResumeRepair => "resume-repair",
+            Kind::Recheck => "recheck",
         }
     }
 
-    /// 同一组的任务不同时跑：照常修复和检查都会隔离副本、改暂停的状态，算一组。
+    /// 同一组的任务不同时跑：检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停的状态，
+    /// 算一组。
     fn group(self) -> u8 {
         match self {
             Kind::Reconcile => 0,
             Kind::Reclaim => 1,
             Kind::Evict => 2,
-            Kind::Check | Kind::ResumeRepair => 3,
+            Kind::Check | Kind::ResumeRepair | Kind::Recheck => 3,
         }
     }
 }
@@ -160,6 +165,8 @@ pub enum Report {
     /// 检查，做完时已经修复。
     Check(CheckReport),
     ResumeRepair(ResumeReport),
+    /// 读到损坏之后的核对，做完时已经修复。
+    Recheck(CheckReport),
 }
 
 impl Report {
@@ -169,7 +176,7 @@ impl Report {
             Report::Reconcile(r) => r.cancelled,
             Report::Reclaim(r) => r.cancelled,
             Report::Evict(r) => r.cancelled,
-            Report::Check(r) => r.cancelled,
+            Report::Check(r) | Report::Recheck(r) => r.cancelled,
             Report::ResumeRepair(r) => r.cancelled,
         }
     }
@@ -183,13 +190,14 @@ impl Report {
             Report::Evict(r) => r.evicted > 0,
             Report::Check(_) => true,
             Report::ResumeRepair(r) => r.checked > 0,
+            Report::Recheck(r) => r.checked > 0,
         }
     }
 
     /// 做完之后要马上调和：检查隔离或恢复了副本，要补齐或移除多余的副本。
     pub fn wants_reconcile(&self) -> bool {
         match self {
-            Report::Check(r) => !r.cancelled && r.changed_replicas(),
+            Report::Check(r) | Report::Recheck(r) => !r.cancelled && r.changed_replicas(),
             // 取消之前隔离了的也要补。
             Report::ResumeRepair(r) => r.changed_replicas(),
             _ => false,
@@ -223,6 +231,15 @@ impl Report {
                 } else {
                     String::new()
                 },
+                paused_note(r)
+            ),
+            Report::Recheck(r) => format!(
+                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}",
+                r.checked,
+                r.missing.len(),
+                r.corrupt.len(),
+                r.unreachable,
+                r.repaired,
                 paused_note(r)
             ),
             Report::ResumeRepair(r) => format!(
@@ -482,6 +499,7 @@ pub fn execute(
         Kind::Reclaim => Report::Reclaim(layer.reclaim_with(&mut track)?),
         Kind::Evict => Report::Evict(layer.evict_expired_with(&mut track)?),
         Kind::Check => Report::Check(layer.check_with(&mut track)?),
+        Kind::Recheck => Report::Recheck(layer.recheck_suspects_with(&mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }

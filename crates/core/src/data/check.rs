@@ -10,6 +10,9 @@ use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, to16};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
+/// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
+type Row = (ObjectId, LocationId, u64, u32, bool);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckReport {
     /// 核对了几份副本。
@@ -170,25 +173,76 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         // 被隔离的副本也读：文件被放回、网盘恢复一致之后，它可能又通过核对。
-        let rows: Vec<(ObjectId, LocationId, u64, u32, bool)> = self.meta.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT r.object_id, r.location_id, o.stored_size, o.checksum,
-                        r.quarantined_at IS NOT NULL
-                 FROM replica r JOIN object o ON o.object_id = r.object_id
-                 ORDER BY r.object_id, r.location_id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, bool>(4)?,
-                ))
-            })?;
-            let mut v = Vec::new();
-            for row in rows {
-                let (o, l, size, sum, quarantined) = row?;
+        let rows = self.replica_rows(None)?;
+        self.check_rows(rows, Scope::All, progress)
+    }
+
+    /// 读取时读到损坏的副本的 object 有没有在等核对。
+    pub fn has_suspects(&self) -> bool {
+        !self.suspects.lock().unwrap().is_empty()
+    }
+
+    /// 读到损坏之后的核对：核对读取时读到损坏的那些 object 的每份算数的副本，按检查的规则
+    /// 修复，同样受大量丢失时暂停的约束（只看了一小部分，只会让存储位置暂停、不解除）。
+    /// 不算“上次检查”。被取消时不修复，这些 object 放回去等下一次。
+    pub fn recheck_suspects_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CheckReport, DataError> {
+        let objects = std::mem::take(&mut *self.suspects.lock().unwrap());
+        if objects.is_empty() {
+            return Ok(CheckReport::default());
+        }
+        let rows: Vec<_> = match self.replica_rows(Some(&objects)) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.suspects.lock().unwrap().extend(&objects);
+                return Err(e);
+            }
+        }
+        .into_iter()
+        .filter(|r| !r.4)
+        .collect();
+        let report = self.check_rows(rows, Scope::Part, progress);
+        if report.as_ref().map_or(true, |r| r.cancelled) {
+            self.suspects.lock().unwrap().extend(&objects);
+        }
+        report
+    }
+
+    /// 副本表的行（`only` 给了时只要这些 object 的）：object、存储位置、大小、校验和、
+    /// 是不是被隔离的。
+    fn replica_rows(&self, only: Option<&BTreeSet<ObjectId>>) -> Result<Vec<Row>, DataError> {
+        const SELECT: &str = "SELECT r.object_id, r.location_id, o.stored_size, o.checksum,
+                                     r.quarantined_at IS NOT NULL
+                              FROM replica r JOIN object o ON o.object_id = r.object_id";
+        type Raw = (Vec<u8>, Vec<u8>, i64, i64, bool);
+        let raw = |r: &rusqlite::Row| -> rusqlite::Result<Raw> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        };
+        self.meta.with(|c| {
+            let mut rows: Vec<Raw> = Vec::new();
+            match only {
+                None => {
+                    let mut stmt =
+                        c.prepare(&format!("{SELECT} ORDER BY r.object_id, r.location_id"))?;
+                    for row in stmt.query_map([], raw)? {
+                        rows.push(row?);
+                    }
+                }
+                Some(objects) => {
+                    let mut stmt = c.prepare(&format!(
+                        "{SELECT} WHERE r.object_id = ?1 ORDER BY r.location_id"
+                    ))?;
+                    for o in objects {
+                        for row in stmt.query_map([o.0.as_slice()], raw)? {
+                            rows.push(row?);
+                        }
+                    }
+                }
+            }
+            let mut v = Vec::with_capacity(rows.len());
+            for (o, l, size, sum, quarantined) in rows {
                 v.push((
                     ObjectId(to16(o)?),
                     LocationId(to16(l)?),
@@ -198,7 +252,16 @@ impl DataLayer {
                 ));
             }
             Ok(v)
-        })?;
+        })
+    }
+
+    /// 核对这些副本，没有被取消时按 `scope` 下结论并修复。
+    fn check_rows(
+        &self,
+        rows: Vec<Row>,
+        scope: Scope,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CheckReport, DataError> {
         let mut report = CheckReport::default();
         let total = rows.len();
         let mut found = Vec::with_capacity(total);
@@ -250,7 +313,7 @@ impl DataLayer {
         if report.cancelled {
             return Ok(report);
         }
-        let settled = self.settle(&found, Scope::All)?;
+        let settled = self.settle(&found, scope)?;
         report.lost = settled.lost;
         report.repaired = settled.repaired.len();
         report.restored = settled.restored;
