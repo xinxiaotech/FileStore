@@ -840,6 +840,14 @@ impl Mounted {
         self.fs.flush_all();
         Ok(())
     }
+
+    /// 挂载已经被外部卸载了：放手，不再卸载。丢掉句柄会按路径再卸载一次，可那时挂在这个
+    /// 目录上的可能已经是别的文件系统（macOS 上总会卸；Linux 上懒卸载后还有程序开着里面的
+    /// 东西时也会卸）。所以这里不让它运行收尾：会话线程等内核连接断开后自己结束，结束时把
+    /// 没刷出的数据写出去；留下的只有一个设备句柄和一点内存，到进程退出为止。
+    pub fn abandon(mut self) {
+        std::mem::forget(self.session.take());
+    }
 }
 
 fn system_unmount(path: &Path) -> std::io::Result<()> {

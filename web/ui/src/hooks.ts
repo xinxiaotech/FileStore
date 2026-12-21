@@ -6,7 +6,8 @@ export interface Loaded<T> {
   data: T | undefined
   /** 最近一次读取失败的原因；成功后清掉。 */
   error: string | undefined
-  reload: () => void
+  /** 重读一次；返回的 Promise 在这次读完（不论成败）之后完成。 */
+  reload: () => Promise<void>
 }
 
 /**
@@ -27,17 +28,21 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = [], every?:
   const reload = useCallback(() => {
     const mine = turn.current
     const k = keyRef.current
-    loadRef.current().then(
-      (data) => mine === turn.current && setState({ key: k, data }),
-      (e: unknown) => mine === turn.current && setState((s) => (s.key === k ? { ...s, error: errorText(e) } : { key: k, error: errorText(e) })),
+    return loadRef.current().then(
+      (data) => {
+        if (mine === turn.current) setState({ key: k, data })
+      },
+      (e: unknown) => {
+        if (mine === turn.current) setState((s) => (s.key === k ? { ...s, error: errorText(e) } : { key: k, error: errorText(e) }))
+      },
     )
   }, [])
   useEffect(() => {
     turn.current++
     keyRef.current = key
-    reload()
+    void reload()
     if (!every) return
-    const t = setInterval(reload, every)
+    const t = setInterval(() => void reload(), every)
     return () => clearInterval(t)
   }, [reload, every, key])
   const fresh = state.key === key

@@ -14,7 +14,7 @@ mod mounts_api;
 mod quarantine_api;
 pub mod tasks_api;
 
-pub use mounts_api::{MountControl, MountInfo};
+pub use mounts_api::{MountControl, MountInfo, MountStatus};
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
@@ -458,6 +458,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/mounts" => mounts_api::mounts(svc, req),
         "/api/mounts/mount" => mounts_api::mount(svc, req),
         "/api/mounts/umount" => mounts_api::umount(svc, req),
+        "/api/mounts/remount" => mounts_api::remount(svc, req),
+        "/api/mounts/forget" => mounts_api::forget(svc, req),
         "/api/browse" => mounts_api::browse(req),
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
@@ -803,10 +805,16 @@ fn status(svc: &Services) -> Response {
             ),
             ("auth", auth_configured().to_string()),
             (
+                // 只数挂着的：被外部卸载的留在列表里，但不算。
                 "mount_count",
                 svc.mounts
                     .as_ref()
-                    .map_or(0, |m| m.list().len())
+                    .map_or(0, |m| {
+                        let list = m.list();
+                        list.iter()
+                            .filter(|m| m.status == MountStatus::Mounted)
+                            .count()
+                    })
                     .to_string(),
             ),
             (

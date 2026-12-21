@@ -23,7 +23,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Blob(_)
             | Command::Mount { .. }
             | Command::Umount { .. }
-            | Command::Mounts
+            | Command::Mounts { .. }
     ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
@@ -32,7 +32,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         }
         return forward(&cli.command, &ep);
     }
-    if matches!(cli.command, Command::Umount { .. } | Command::Mounts) {
+    if matches!(cli.command, Command::Umount { .. } | Command::Mounts { .. }) {
         return Err("没有运行中的 serve 或 mount".into());
     }
     let _guard = match &cli.db {
@@ -57,7 +57,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             read_only,
         } => serve::mount(db, mountpoint, allow_other, web, webdav, subtree, read_only),
         // 上面已经处理：有常驻进程就转给它，没有就报错。
-        Command::Umount { .. } | Command::Mounts => unreachable!(),
+        Command::Umount { .. } | Command::Mounts { .. } => unreachable!(),
     }
 }
 

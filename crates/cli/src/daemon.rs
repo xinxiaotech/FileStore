@@ -178,20 +178,44 @@ pub(crate) fn start_daemon(
                         files::outln!(io, "已卸载 {}", mountpoint.display());
                         Ok(())
                     }
-                    Command::Mounts => {
+                    Command::Mounts { action: None } => {
                         let list = mounts.list();
                         if list.is_empty() {
                             files::outln!(io, "没有挂载");
                         }
+                        // 一个挂载一行。
                         for m in list {
                             files::outln!(
                                 io,
-                                "{}  文件系统的 {}{}",
+                                "{}  {}  文件系统的 {}{}{}",
                                 m.mountpoint.display(),
+                                match m.status {
+                                    mounts::Status::Mounted => "已挂载",
+                                    mounts::Status::UnmountedExternally => "被外部卸载",
+                                },
                                 m.subtree,
-                                if m.read_only { "  只读" } else { "" }
+                                if m.read_only { "  只读" } else { "" },
+                                if m.allow_other {
+                                    "  允许其他用户访问"
+                                } else {
+                                    ""
+                                }
                             );
                         }
+                        Ok(())
+                    }
+                    Command::Mounts {
+                        action: Some(MountsCommand::Remount { mountpoint }),
+                    } => {
+                        mounts.remount(&mountpoint)?;
+                        files::outln!(io, "已重新挂载 {}", mountpoint.display());
+                        Ok(())
+                    }
+                    Command::Mounts {
+                        action: Some(MountsCommand::Forget { mountpoint }),
+                    } => {
+                        mounts.forget(&mountpoint)?;
+                        files::outln!(io, "已清除 {} 的记录", mountpoint.display());
                         Ok(())
                     }
                     _ => Err("这条命令不能转给运行中的服务".into()),
