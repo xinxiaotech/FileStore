@@ -197,7 +197,13 @@ impl Maintainer {
                         on_event(Event::ViewChanged);
                     }
                     let mut due = Vec::new();
-                    if changed || last_reconcile.elapsed() >= opts.reconcile_every {
+                    // 设置改了（可能是别的进程改的）要求尽快全量调和：和到时候的一样做，
+                    // 做完才清掉请求。已经有调和在做或排着时不再叫：它开始之后才来的请求
+                    // 留着，它做完之后这里再看到。
+                    let reconciling = shared.state.lock().unwrap().reconcile
+                        || tasks.running().iter().any(|t| t.kind == Kind::Reconcile);
+                    let requested = !reconciling && layer.full_reconcile_requested();
+                    if changed || last_reconcile.elapsed() >= opts.reconcile_every || requested {
                         last_reconcile = Instant::now();
                         schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
                         due.push(Kind::Reconcile);
@@ -626,6 +632,40 @@ mod tests {
         });
         m.stop();
         assert_eq!(controls[2].object_count(), controls[0].object_count());
+    }
+
+    #[test]
+    fn a_requested_full_reconcile_runs_soon_and_clears_the_request() {
+        let (layer, managed, controls, view, policy) = setup(3, 1);
+        needs_copies(&layer, &policy);
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+            },
+            |_| {},
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(controls[2].object_count(), 0, "没有请求时等定期的");
+        // 别的连接（例如命令行改了设置）记下的请求也看得到。
+        layer
+            .meta()
+            .with(|c| crate::data::request_full_reconcile(c))
+            .unwrap();
+        wait_for("调和做完", || {
+            controls[2].object_count() == controls[0].object_count()
+                && !layer.full_reconcile_requested()
+        });
+        m.stop();
     }
 
     #[test]

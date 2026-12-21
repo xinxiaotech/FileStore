@@ -49,6 +49,7 @@ pub use quarantine::{
     QuarantinedAt, QuarantinedCopy, Refill,
 };
 pub use reconcile::ReconcileReport;
+pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};
 pub use verify::{
@@ -254,6 +255,11 @@ impl DataLayer {
 
     pub fn tile_size(&self) -> u64 {
         self.tile_size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meta(&self) -> &Arc<Meta> {
+        &self.meta
     }
 
     // ---- blob 的生命周期 ----

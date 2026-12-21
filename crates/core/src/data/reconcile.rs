@@ -67,10 +67,56 @@ impl ReconcileReport {
     }
 }
 
+/// `param` 里全量调和的请求：值是一个计数，每次请求加一。
+const REQUEST_KEY: &str = "reconcile_requested";
+
+/// 记下需要一次全量调和：绑定、副本要求、文件系统级设置改了时调用，和改动在同一个事务里。
+/// 记在元数据库里，别的进程（命令行改的设置）和重启之后也看得到；常驻进程的维护循环看到
+/// 就尽快调和一次，开始之后没有新的请求、调和又做完了才清掉。
+pub fn request_full_reconcile(c: &rusqlite::Connection) -> Result<(), DataError> {
+    c.execute(
+        "INSERT INTO param(key, value) VALUES(?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        params![REQUEST_KEY],
+    )?;
+    Ok(())
+}
+
+/// 有没有还没做的全量调和的请求；有时返回它的计数。
+pub fn full_reconcile_requested(meta: &crate::meta::Meta) -> Result<Option<String>, DataError> {
+    meta.with(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM param WHERE key=?1",
+            params![REQUEST_KEY],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+}
+
 impl DataLayer {
+    /// 有没有还没做的全量调和的请求（见 [`request_full_reconcile`]）。读不出来时按没有算，
+    /// 定期的调和照样会做。
+    pub fn full_reconcile_requested(&self) -> bool {
+        full_reconcile_requested(&self.meta).is_ok_and(|v| v.is_some())
+    }
+
     /// 调和所有 object。
     pub fn reconcile(&self) -> Result<ReconcileReport, DataError> {
         self.reconcile_with(&mut |_, _| true)
+    }
+
+    fn add_object_report(&self, report: &mut ReconcileReport, id: ObjectId) {
+        match self.reconcile_object(id) {
+            Ok(r) => {
+                report.copied += r.copied;
+                report.fallback += r.fallback;
+                report.removed += r.removed;
+                report.protected += r.protected;
+                report.unsatisfied += usize::from(r.unsatisfied);
+            }
+            Err(_) => report.failed += 1,
+        }
     }
 
     /// 同 [`DataLayer::reconcile`]，每调和一个 object 之前调用 `progress(已调和的个数, 总数)`；
@@ -80,6 +126,7 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReconcileReport, DataError> {
+        let requested = full_reconcile_requested(&self.meta)?;
         let ids: Vec<ObjectId> = self.meta.with(|c| {
             let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
@@ -97,16 +144,19 @@ impl DataLayer {
                 break;
             }
             report.checked += 1;
-            match self.reconcile_object(id) {
-                Ok(r) => {
-                    report.copied += r.copied;
-                    report.fallback += r.fallback;
-                    report.removed += r.removed;
-                    report.protected += r.protected;
-                    report.unsatisfied += usize::from(r.unsatisfied);
+            self.add_object_report(&mut report, id);
+        }
+        if !report.cancelled {
+            // 开始时记着的请求已经按开始之后读到的策略调和过；这期间新来的请求留着，下一次再做。
+            self.meta.with(|c| {
+                if let Some(v) = &requested {
+                    c.execute(
+                        "DELETE FROM param WHERE key=?1 AND value=?2",
+                        params![REQUEST_KEY, v],
+                    )?;
                 }
-                Err(_) => report.failed += 1,
-            }
+                Ok(())
+            })?;
         }
         Ok(report)
     }

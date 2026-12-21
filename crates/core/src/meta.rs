@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -107,6 +107,58 @@ CREATE TABLE IF NOT EXISTS repair_held(
     reason TEXT NOT NULL,
     found_at INTEGER NOT NULL,
     PRIMARY KEY(location_id, object_id)
+);
+CREATE INDEX IF NOT EXISTS inode_by_blob ON inode(blob_id);
+CREATE TABLE IF NOT EXISTS file_tag(
+    ino INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source_name TEXT NOT NULL DEFAULT '',
+    entry TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL,
+    PRIMARY KEY(ino, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS file_tag_by_value ON file_tag(key, value);
+CREATE TABLE IF NOT EXISTS replica_requirement(
+    requirement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS replica_requirement_clause(
+    requirement_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    count INTEGER,
+    selector TEXT NOT NULL,
+    spread_by TEXT,
+    PRIMARY KEY(requirement_id, position)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS binding(
+    binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position INTEGER NOT NULL,
+    condition TEXT NOT NULL,
+    expected_placement INTEGER,
+    min_copies INTEGER,
+    count_by TEXT,
+    read_set INTEGER NOT NULL DEFAULT 0,
+    read_cache INTEGER,
+    read_ttl INTEGER,
+    write_set INTEGER NOT NULL DEFAULT 0,
+    concurrent_copies TEXT,
+    write_cache INTEGER,
+    write_ttl INTEGER
+);
+CREATE TABLE IF NOT EXISTS fs_level_settings(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    expected_placement INTEGER,
+    min_copies INTEGER,
+    count_by TEXT,
+    read_set INTEGER NOT NULL DEFAULT 0,
+    read_cache INTEGER,
+    read_ttl INTEGER,
+    write_set INTEGER NOT NULL DEFAULT 0,
+    concurrent_copies TEXT,
+    write_cache INTEGER,
+    write_ttl INTEGER
 );
 CREATE TABLE IF NOT EXISTS gc_queue(
     object_id BLOB NOT NULL,
@@ -230,6 +282,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         && !has_column(&tx, "gc_queue", "lease")?
     {
         tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN lease INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
+    // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
+    // 自动生成的副本要求；没有存过的部分不设置，用内置默认（和原来没有存过时的默认值相同）。
+    if (1..12).contains(&from) && has_table(&tx, "param")? {
+        tx.execute_batch(SCHEMA)?;
+        crate::policy_store::migrate_params(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -531,8 +590,11 @@ mod version_tests {
         assert_eq!(
             names("table"),
             [
+                "binding",
                 "blob",
                 "dentry",
+                "file_tag",
+                "fs_level_settings",
                 "gc_queue",
                 "inode",
                 "location",
@@ -540,6 +602,8 @@ mod version_tests {
                 "param",
                 "repair_held",
                 "replica",
+                "replica_requirement",
+                "replica_requirement_clause",
                 "slice",
                 "tile_state",
                 "xattr"
@@ -549,6 +613,8 @@ mod version_tests {
             names("index"),
             [
                 "dentry_by_ino",
+                "file_tag_by_value",
+                "inode_by_blob",
                 "replica_quarantined",
                 "slice_by_object",
                 "slice_by_tile"
@@ -740,6 +806,89 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, row), (SCHEMA_VERSION, (5, 0)));
+    }
+
+    #[test]
+    fn a_version_11_database_turns_the_global_policy_into_file_system_level_settings() {
+        use crate::placement::{Count, MinCopies, ReplicaRequirementClause, Selector};
+        use crate::policy_store;
+        let open = |params: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m.db");
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(&format!(
+                    "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     {params}
+                     PRAGMA user_version=11;"
+                ))
+                .unwrap();
+            }
+            (dir, Meta::open(&path).unwrap())
+        };
+        let (_dir, m) = open(
+            "INSERT INTO param VALUES('policy.copies', '2');
+             INSERT INTO param VALUES('policy.spread', 'disk');
+             INSERT INTO param VALUES('policy.min_copies', '2');
+             INSERT INTO param VALUES('policy.count_by', '');
+             INSERT INTO param VALUES('policy.concurrent_copies', '0');
+             INSERT INTO param VALUES('policy.read_cache', 'tier=ssd');
+             INSERT INTO param VALUES('policy.write_cache', 'tier=ssd');
+             INSERT INTO param VALUES('policy.cache_ttl', '60');
+             INSERT INTO param VALUES('fallback_locations', 'spare=y');",
+        );
+        let v: i64 = m
+            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let config = policy_store::config(&m).unwrap();
+        let fs = &config.fs_level;
+        let clauses = |id: Option<i64>| config.requirement(id.unwrap()).unwrap().clauses.clone();
+        assert_eq!(
+            clauses(fs.expected_placement),
+            vec![ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk")]
+        );
+        assert_eq!(fs.min_copies, Some(MinCopies::of(2)));
+        let ssd = vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("tier", "ssd"),
+        )];
+        // 读缓存和写缓存引用同一个自动生成的副本要求。
+        let read = fs.read.clone().unwrap();
+        assert_eq!((clauses(read.cache), read.ttl), (ssd.clone(), 60));
+        let write = fs.write.clone().unwrap();
+        assert_eq!(write.cache, read.cache);
+        assert_eq!((write.concurrent_copies, write.ttl), (Count::N(0), 60));
+        assert_eq!(config.requirements.len(), 2);
+        // 原来的参数去掉了，备用存储位置不变。
+        let left: Vec<String> = m
+            .with(|c| {
+                let mut st = c.prepare("SELECT key FROM param WHERE key LIKE 'policy.%'")?;
+                let v = st
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(v)
+            })
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(
+            policy_store::fallback(&m).unwrap().as_deref(),
+            Some("spare=y")
+        );
+
+        // 没有存过的部分不设置，用内置默认。
+        let (_dir, m) = open("INSERT INTO param VALUES('policy.min_copies', '3');");
+        let config = policy_store::config(&m).unwrap();
+        assert_eq!(
+            config.fs_level,
+            policy_store::PolicyParts {
+                min_copies: Some(MinCopies::of(3)),
+                ..Default::default()
+            }
+        );
+        assert!(config.requirements.is_empty());
+        let (_dir, m) = open("");
+        assert_eq!(policy_store::config(&m).unwrap(), Default::default());
     }
 
     #[test]

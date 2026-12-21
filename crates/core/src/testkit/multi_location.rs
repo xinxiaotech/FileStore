@@ -707,6 +707,34 @@ fn a_policy_that_cannot_be_read_changes_nothing_and_fails_writes() {
 }
 
 #[test]
+fn a_full_reconcile_clears_only_the_request_made_before_it_started() {
+    use crate::data::{full_reconcile_requested, request_full_reconcile};
+    let m = Multi::new(2, copies(1));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let request = || m.meta.with(|c| request_full_reconcile(c)).unwrap();
+    let requested = || full_reconcile_requested(&m.meta).unwrap().is_some();
+    request();
+    // 取消了的不算做完。
+    assert!(m.layer.reconcile_with(&mut |_, _| false).unwrap().cancelled);
+    assert!(requested());
+    m.layer.reconcile().unwrap();
+    assert!(!requested());
+    // 调和开始之后才来的请求留着，下一次再做。
+    request();
+    m.layer
+        .reconcile_with(&mut |_, _| {
+            request();
+            true
+        })
+        .unwrap();
+    assert!(requested());
+    m.layer.reconcile().unwrap();
+    assert!(!requested());
+}
+
+#[test]
 fn spread_requirement_puts_replicas_on_different_disks() {
     let p = Policy::new(vec![
         ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk"),

@@ -58,6 +58,7 @@
 | 排空 | 期望状态的值 `Drained`（`drained`） | 目标是存储位置上不再有副本：把副本放到别处，完成后才能移除 |
 | 唯一副本 | only copy，字段 `only_copy_bytes` | 某个 object 只在这一个存储位置上有的副本 |
 | 调和 | reconcile | 后台按策略补缺的副本、删多余的副本 |
+| 全量调和的请求 | `param` 里的键 `reconcile_requested`，`request_full_reconcile` | 绑定、副本要求、文件系统级设置改了之后记下的“尽快对所有 object 调和一次”，做完才清掉 |
 | 整理 | compact | 把 tile 里零碎、被遮住的 slice 重写成新 object |
 | 回收 | reclaim | 物理删除到期的待删除记录对应的文件 |
 | 淘汰 | evict | 去掉到期的缓存副本的记录（所在的存储位置触到保留空间时没到期的也去掉），文件交给回收 |
