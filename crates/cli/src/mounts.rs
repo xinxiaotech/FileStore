@@ -36,8 +36,8 @@ struct Record {
 
 struct Entry {
     record: Record,
-    /// 挂着时才有。发现被外部卸载时立即丢掉，只留记录：留到以后再丢，会把那时挂在这个
-    /// 目录上的东西卸掉。
+    /// 挂着时才有。发现被外部卸载时交给 `sys::discard` 放手，只留记录；放手时不按路径卸载，
+    /// 因为从被卸载到被发现之间，这个目录上可能已经挂了别的东西。
     handle: Option<sys::Handle>,
     /// 这一次是什么时候挂上的。
     since: Instant,
@@ -75,8 +75,9 @@ impl Mounts {
             if e.handle.is_some()
                 && e.since.elapsed() >= SETTLE
                 && !sys::alive(&e.record.mountpoint)
+                && let Some(h) = e.handle.take()
             {
-                e.handle = None;
+                sys::discard(h);
             }
         }
     }
@@ -324,6 +325,11 @@ mod sys {
     pub fn unmount(h: &mut Handle) -> Result<(), String> {
         h.unmount().map_err(|e| e.to_string())
     }
+
+    /// 已经不在的挂载：放手，不按路径卸载。
+    pub fn discard(h: Handle) {
+        h.abandon();
+    }
 }
 
 #[cfg(all(windows, feature = "winfsp"))]
@@ -396,6 +402,9 @@ mod sys {
         }
         Ok(())
     }
+    pub fn discard(h: Handle) {
+        drop(h);
+    }
 }
 
 #[cfg(not(any(
@@ -426,4 +435,5 @@ mod sys {
     pub fn unmount(_: &mut Handle) -> Result<(), String> {
         Ok(())
     }
+    pub fn discard(_: Handle) {}
 }

@@ -758,3 +758,105 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert!(body.contains("\"mounts\":[]"), "{body}");
     assert_eq!(http(&addr, "POST", &u, auth).0, 409);
 }
+
+/// 一个什么都不做的 FUSE 文件系统，名字不是 filestore：在外面挂到同一个目录上的“别的东西”。
+struct Other;
+impl fuser::Filesystem for Other {}
+
+/// 被外部卸载的挂载，常驻进程发现它不在了之后放手，不再按路径卸载：那时挂在这个目录上的
+/// 可能已经是别的文件系统。懒卸载（`fusermount3 -uz`）且还有程序开着里面的东西时，内核
+/// 连接还在，按路径卸载就会卸掉别人的。
+#[test]
+fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now() {
+    use std::io::{BufRead, BufReader};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let mut serve = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(serve.0.stderr.take().unwrap());
+    loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "serve 没有起来");
+        if l.starts_with("网页界面：") {
+            break;
+        }
+    }
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+
+    let m = dir.path().join("m");
+    std::fs::create_dir(&m).unwrap();
+    let s = m.to_str().unwrap();
+    let (ok, text) = run(&["mount", s]);
+    assert!(ok, "{text}");
+    // 开着挂载的根目录，懒卸载之后内核连接还在。
+    let held = std::fs::File::open(&m).unwrap();
+    let st = Command::new("fusermount3")
+        .args(["-u", "-z"])
+        .arg(&m)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!is_mounted(&m));
+    let mut cfg = fuser::Config::default();
+    cfg.mount_options = vec![fuser::MountOption::FSName("other".into())];
+    let other = fuser::spawn_mount(Other, &m, &cfg).unwrap();
+    let other_there = || {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .lines()
+            .any(|l| l.contains(&format!(" {s} ")) && l.contains(" other "))
+    };
+    assert!(other_there());
+
+    let prefix = format!("{s}  被外部卸载  ");
+    wait_until("标为被外部卸载", || {
+        run(&["mounts"]).1.lines().any(|l| l.starts_with(&prefix))
+    });
+    assert!(other_there(), "别的文件系统被卸掉了");
+
+    drop(held);
+    drop(other);
+    drop(serve);
+}
