@@ -508,6 +508,50 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
         200
     );
+    // 等着做完的检查也记下了结果。
+    let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
+    let t = tasks();
+    assert!(
+        t.starts_with("{\"running\":[],\"finished\":[],\"last_check\":{\"at\":")
+            && t.contains("\"repair\":false,\"good\":"),
+        "{t}"
+    );
+    // 整体状态里也有上次检查。
+    let status = String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
+    assert!(status.contains("\"last_check\":{\"at\":"), "{status}");
+    // 在后台执行：立刻返回编号，做完后出现在结束的任务里，带着结果。
+    assert_eq!(
+        http(&addr, "POST", "/api/tasks/start?task=nope", &[X], b"").0,
+        400
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/tasks/start?task=check", &[], b"").0,
+        403
+    );
+    let (c, started) = http(&addr, "POST", "/api/tasks/start?task=check", &[X], b"");
+    assert_eq!((c, started.as_slice()), (200, b"{\"id\":1}".as_slice()));
+    let mut done = String::new();
+    for _ in 0..200 {
+        done = tasks();
+        if done.contains("\"running\":[]") && done.contains("\"finished\":[{") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        done.contains("\"id\":1,\"task\":\"check\"")
+            && done.contains("\"ok\":true,\"cancelled\":false,\"message\":\"核对 ")
+            && done
+                .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
+        "{done}"
+    );
+    let (c, started) = http(&addr, "POST", "/api/tasks/start?task=reclaim", &[X], b"");
+    assert_eq!((c, started.as_slice()), (200, b"{\"id\":2}".as_slice()));
+    // 已经结束的任务取消不了。
+    assert_eq!(
+        http(&addr, "POST", "/api/tasks/cancel?id=1", &[X], b"").0,
+        404
+    );
 
     // 非空目录：不带 recursive 删不掉，带了才删。
     assert_eq!(

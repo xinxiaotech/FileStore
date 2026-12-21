@@ -249,6 +249,7 @@ pub(crate) fn start_daemon(
                 verify: Default::default(),
                 stop: Some(stop),
                 db_check: Default::default(),
+                tasks: Default::default(),
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);

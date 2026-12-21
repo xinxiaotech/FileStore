@@ -11,6 +11,7 @@ mod files_api;
 mod http;
 mod json;
 mod mounts_api;
+pub mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo};
 
@@ -58,6 +59,8 @@ pub struct Services {
     pub stop: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 这次启动以来最近一次检查元数据库的结果。
     pub db_check: Mutex<Option<admin_api::DbCheck>>,
+    /// 手动执行的维护任务：进行中的、最近结束的，和上次检查的结果。
+    pub tasks: Arc<tasks_api::Tasks>,
 }
 
 pub struct Server {
@@ -609,37 +612,17 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/maintain" => {
             need_post(req)?;
-            let msg = match param(req, "task")? {
-                "reconcile" => {
-                    let r = svc.layer.reconcile().map_err(fs_err)?;
-                    format!(
-                        "调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}",
-                        r.checked, r.copied, r.removed, r.unsatisfied, r.failed
-                    )
-                }
-                "reclaim" => format!("回收了 {} 个 object", svc.layer.reclaim().map_err(fs_err)?),
-                "evict" => format!(
-                    "淘汰了 {} 份过期的缓存副本",
-                    svc.layer.evict_expired().map_err(fs_err)?
-                ),
-                t @ ("check" | "repair") => {
-                    let r = svc.layer.check(t == "repair").map_err(fs_err)?;
-                    format!(
-                        "核对 {} 份副本：缺失 {}，损坏 {}，没能核对 {}",
-                        r.checked,
-                        r.missing.len(),
-                        r.corrupt.len(),
-                        r.unreachable
-                    )
-                }
-                _ => return Err(bad("未知任务")),
-            };
-            svc.events.lock().unwrap().push(msg.clone());
+            let kind =
+                tasks_api::Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))?;
+            let msg = tasks_api::run_blocking(svc, kind)?;
             Ok(Response::json(
                 200,
                 json::object(&[("message", json::string(&msg))]),
             ))
         }
+        "/api/tasks" => tasks_api::list(svc),
+        "/api/tasks/start" => tasks_api::start(svc, req),
+        "/api/tasks/cancel" => tasks_api::cancel(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tile" => files_api::tile(svc, req),
@@ -801,6 +784,10 @@ fn status(svc: &Services) -> Response {
             ("backup", admin_api::backup_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
             ("can_stop", svc.stop.is_some().to_string()),
+            (
+                "last_check",
+                tasks_api::last_check_json(svc).unwrap_or_else(|_| "null".into()),
+            ),
         ]),
     )
 }

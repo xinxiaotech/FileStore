@@ -1299,3 +1299,53 @@ fn a_verify_skips_fully_covered_objects_and_drops_results_for_replaced_ones() {
     assert!(r.problems.is_empty());
     assert_eq!(r.tiles, vec![(0, TileCheck::Pending)]);
 }
+
+#[test]
+fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+    // 一个 object 的两份都坏了：整体检查会报告它丢失，并且修复不动它；另一个 object 坏一份。
+    let t0 = m.layer.tile_detail(id, 0).unwrap();
+    let (a, b) = (t0.objects[0].id, t0.objects[1].id);
+    m.controls[0].overwrite_directly(a, b"bad!".to_vec());
+    m.controls[1].overwrite_directly(a, b"bad?".to_vec());
+    m.controls[0].overwrite_directly(b, b"bad.".to_vec());
+    let before = m.replicas();
+
+    // 进度从 0 报到总数减一；读了 3 份之后取消。
+    let mut seen = Vec::new();
+    let r = m
+        .layer
+        .check_with(true, &mut |done, total| {
+            seen.push((done, total));
+            done < 3
+        })
+        .unwrap();
+    assert_eq!(seen, vec![(0, 8), (1, 8), (2, 8), (3, 8)]);
+    assert!(r.cancelled);
+    assert_eq!(r.checked, 3);
+    // 只看了一部分，不能说哪个 object 丢了，也不修复。
+    assert!(r.lost.is_empty());
+    assert_eq!(r.repaired, 0);
+    assert_eq!(m.replicas(), before);
+    // 没做完的检查不算“上次检查”。
+    assert_eq!(m.layer.last_check().unwrap(), None);
+
+    // 不取消：跑完，报告丢失的那个，修复另一个。
+    let r = m.layer.check_with(true, &mut |_, _| true).unwrap();
+    assert!(!r.cancelled);
+    assert_eq!((r.checked, r.good, r.corrupt.len()), (8, 5, 3));
+    assert_eq!(r.lost, vec![a]);
+    assert_eq!(r.repaired, 1);
+    // 做完的检查记进元数据库。
+    let last = m.layer.last_check().unwrap().unwrap();
+    assert!(last.repair);
+    assert_eq!(
+        (last.good, last.corrupt, last.missing, last.unreachable),
+        (5, 3, 0, 0)
+    );
+    assert_eq!((last.lost, last.repaired), (1, 1));
+    assert!(last.unreachable_at.is_empty());
+}
