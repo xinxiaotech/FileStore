@@ -273,6 +273,12 @@ function TilePanel({ t, compactAt, now, by }: { t: TileDetail; compactAt: number
                       )}
                     </div>
                   ))}
+                  {obj.quarantined?.map((q) => (
+                    <div className="row" key={`q-${q.location}`} style={{ gap: 8 }}>
+                      <Chip kind="warn">{`${q.location} · 已隔离`}</Chip>
+                      <span className="muted">{`${q.reason === 'corrupt' ? '损坏' : '丢失'}，${span(Math.max(0, now - q.at))}前隔离；不算数，读取不用，在任务页确认后删除`}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
             ) : <div className="muted">点左边一条 slice，这里显示它指向的 object。</div>}

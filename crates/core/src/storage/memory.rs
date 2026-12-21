@@ -133,6 +133,11 @@ impl Control {
         self.disk.lock().objects.contains_key(&id)
     }
 
+    /// 直接读出一个 object 的内容，不经过接口（不受离线和注入的故障影响）。
+    pub fn read_directly(&self, id: ObjectId) -> Option<Vec<u8>> {
+        self.disk.lock().objects.get(&id).cloned()
+    }
+
     /// 直接改写一个已有 object 的内容，用来模拟存储位置里的文件损坏。
     pub fn overwrite_directly(&self, id: ObjectId, data: Vec<u8>) {
         let mut st = self.disk.lock();

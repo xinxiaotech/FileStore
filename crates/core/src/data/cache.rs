@@ -11,9 +11,9 @@ use rusqlite::{OptionalExtension, params};
 
 use super::inspect::MinCopiesStatus;
 use super::{
-    BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replica_locations, to16, ts,
+    BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replicas_of, to16, ts,
 };
-use crate::placement::{MinCopies, Policy, plan};
+use crate::placement::{MinCopies, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -80,11 +80,21 @@ impl DataLayer {
                 continue;
             }
             let existing: Vec<LocationId> = s.locations.iter().map(|r| r.loc).collect();
-            if !plan(&only, &view, &existing).add.is_empty() {
+            // 有这个 object 被隔离的副本的存储位置上建不了缓存副本，不为它排队。
+            if !plan_avoiding(&only, &view, &existing, &s.quarantined)
+                .add
+                .is_empty()
+            {
                 jobs.queued.insert(s.object_id);
                 jobs.queue.push_back(s.object_id);
             }
         }
+    }
+
+    /// 排着队等建读缓存副本的 object 数。
+    #[cfg(test)]
+    pub(crate) fn queued_cache_jobs(&self) -> usize {
+        self.cache_jobs.lock().unwrap().queue.len()
     }
 
     /// 取走最多 `max` 个排队的任务，建读缓存副本，返回新建的副本数。
@@ -114,9 +124,12 @@ impl DataLayer {
         let Some((only, ttl)) = cache_only(&policy) else {
             return Ok(0);
         };
-        let replicas = self.meta.with(|c| replica_locations(c, object))?;
+        let super::ObjectReplicas {
+            counted: replicas,
+            quarantined,
+        } = self.meta.with(|c| replicas_of(c, object))?;
         let existing: Vec<LocationId> = replicas.iter().map(|r| r.loc).collect();
-        let p = plan(&only, &self.view(), &existing);
+        let p = plan_avoiding(&only, &self.view(), &existing, &quarantined);
         let expire = Some(ts(self.clock.now().plus(ttl)));
         let mut made = 0;
         for loc in p.add {
@@ -155,8 +168,14 @@ impl DataLayer {
             let n = self.meta.with(|c| {
                 Ok(c.execute(
                     "UPDATE replica SET expire_at=?1
-                     WHERE object_id=?2 AND location_id=?3 AND expire_at IS NOT NULL AND expire_at < ?4",
-                    params![new_expire, object.0.as_slice(), loc.0.as_slice(), ts(at) + half],
+                     WHERE object_id=?2 AND location_id=?3 AND quarantined_at IS NULL
+                       AND expire_at IS NOT NULL AND expire_at < ?4",
+                    params![
+                        new_expire,
+                        object.0.as_slice(),
+                        loc.0.as_slice(),
+                        ts(at) + half
+                    ],
                 )?)
             });
             renewed += n.unwrap_or(0);
@@ -168,6 +187,8 @@ impl DataLayer {
     /// 都算，离线存储位置上的也算，按计数键数）会少于保底份数时不动，过期多久都一样。
     /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
+    ///
+    /// 被隔离的副本不淘汰（它留到用户确认删除），也不算进剩下的副本。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
         Ok(self.evict_expired_with(&mut |_, _| true)?.evicted)
     }
@@ -184,7 +205,7 @@ impl DataLayer {
         let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT object_id, location_id FROM replica
-                 WHERE expire_at IS NOT NULL AND expire_at <= ?1
+                 WHERE expire_at IS NOT NULL AND expire_at <= ?1 AND quarantined_at IS NULL
                  ORDER BY object_id, expire_at, location_id",
             )?;
             let rows = stmt.query_map(params![now], |r| {
@@ -226,7 +247,7 @@ impl DataLayer {
                 }
                 let n = tx.execute(
                     "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                       AND expire_at IS NOT NULL AND expire_at <= ?3",
+                       AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL",
                     params![object.0.as_slice(), loc.0.as_slice(), now],
                 )?;
                 if n > 0 {
@@ -256,7 +277,9 @@ impl DataLayer {
                 "SELECT r.object_id, r.location_id, r.expire_at IS NOT NULL, o.stored_size,
                         (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
                  FROM replica r JOIN object o ON o.object_id = r.object_id
-                 WHERE r.object_id IN (SELECT object_id FROM replica WHERE expire_at IS NOT NULL)
+                 WHERE r.quarantined_at IS NULL
+                   AND r.object_id IN (SELECT object_id FROM replica
+                                       WHERE expire_at IS NOT NULL AND quarantined_at IS NULL)
                  ORDER BY r.object_id, r.location_id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -298,16 +321,20 @@ impl DataLayer {
         Ok(found)
     }
 
-    /// 只有缓存副本（没有任何持久副本）的 object 及其大小。
+    /// 只有缓存副本（没有任何持久副本）的 object 及其大小。被隔离的副本不算。
     pub fn cache_only_objects(&self) -> Result<Vec<(ObjectId, u64)>, DataError> {
         self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT o.object_id, o.stored_size FROM object o
-                 WHERE EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id)
-                   AND NOT EXISTS (SELECT 1 FROM replica d WHERE d.object_id = o.object_id AND d.expire_at IS NULL)
+                 WHERE EXISTS (SELECT 1 FROM replica r
+                               WHERE r.object_id = o.object_id AND r.quarantined_at IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM replica d
+                                   WHERE d.object_id = o.object_id AND d.expire_at IS NULL
+                                     AND d.quarantined_at IS NULL)
                  ORDER BY o.object_id",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
             let mut v = Vec::new();
             for row in rows {
                 let (o, size) = row?;

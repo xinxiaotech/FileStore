@@ -208,17 +208,29 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let meta = open_meta(db, true)?;
             let o = locations::occupancy(&meta, &name).map_err(|e| e.to_string())?;
             println!(
-                "副本 {}，其中只有这一份的 object {}（{} 字节），等待删除的文件 {}",
-                o.replica_count, o.only_copy_count, o.only_copy_bytes, o.pending_delete_count
+                "副本 {}，其中只有这一份的 object {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
+                o.replica_count,
+                o.only_copy_count,
+                o.only_copy_bytes,
+                o.pending_delete_count,
+                o.quarantined_count
             );
         }
         LocationCommand::Remove { name, force } => {
             let meta = open_meta(db, true)?;
-            let lost = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
-            if lost > 0 {
-                println!("已移除 {name}；有 {lost} 个 object 只在这里有副本，它们的数据现在读不到");
-            } else {
-                println!("已移除 {name}");
+            let r = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
+            println!("已移除 {name}");
+            if r.lost > 0 {
+                println!(
+                    "有 {} 个 object 只在这里有副本，它们的数据现在读不到",
+                    r.lost
+                );
+            }
+            if r.quarantined > 0 {
+                println!(
+                    "这里的 {} 份被隔离的副本的记录一并丢掉了，它们的文件留在存储位置里",
+                    r.quarantined
+                );
             }
         }
         LocationCommand::Rename { name, new_name } => {
@@ -508,6 +520,12 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     v.pending_delete_count
                 ));
             }
+            if v.quarantined_count > 0 {
+                todo.push(format!(
+                    "{} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除",
+                    v.quarantined_count
+                ));
+            }
             if todo.is_empty() {
                 println!("没有待处理的事。");
             } else {
@@ -526,7 +544,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let layer = open_layer(db, Need::Data)?;
             let r = layer.check(repair).map_err(|e| e.to_string())?;
             println!(
-                "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已移除记录 {}",
+                "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -540,10 +558,16 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             for o in &r.lost {
                 println!("  已丢失：object {o}");
             }
+            if r.repaired > 0 {
+                println!(
+                    "已隔离的副本不再算数，调和会从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除"
+                );
+            }
             if !r.lost.is_empty() {
                 return Err("有 object 的所有副本都已丢失".into());
             }
         }
+        MaintainCommand::Quarantine(c) => quarantine(db, c)?,
         MaintainCommand::Reconcile => {
             let layer = open_layer(db, Need::Data)?;
             let r = layer.reconcile().map_err(|e| e.to_string())?;
@@ -555,6 +579,166 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 r.unsatisfied,
                 r.failed,
                 r.protected_note()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 列出最多这么多份被隔离的副本；合计仍然是全部的。
+const QUARANTINE_LIST_LIMIT: usize = 1000;
+
+/// 从 `at` 到 `now`（都是毫秒）过了多久，说法和网页界面一样：“不到 1 分钟”“3 小时”“2 天”。
+fn elapsed(at: u64, now: u64) -> String {
+    let minutes = now.saturating_sub(at) / 60_000;
+    match minutes {
+        0 => "不到 1 分钟".into(),
+        1..60 => format!("{minutes} 分钟"),
+        60..1440 => format!("{} 小时", minutes / 60),
+        _ => format!("{} 天", minutes / 1440),
+    }
+}
+
+fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failure> {
+    use filestore_core::data::{QuarantineReason, QuarantineSelection, Refill};
+    use filestore_core::storage::ObjectId;
+    // 补齐了没有要按接入的存储位置现算，所以和别的维护命令一样要接入存储位置。
+    let o = open_all(db, Need::Data)?;
+    let records = locations::list(&o.meta).map_err(|e| e.to_string())?;
+    let name_of = |id| {
+        records
+            .iter()
+            .find(|r| r.id == id)
+            .map_or_else(|| id.to_string(), |r| r.name.clone())
+    };
+    let id_of = |name: &str| {
+        records
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.id)
+            .ok_or_else(|| format!("没有名为 {name} 的存储位置"))
+    };
+    match cmd {
+        QuarantineCommand::List => {
+            let list = o
+                .layer
+                .quarantined_replicas(QUARANTINE_LIST_LIMIT)
+                .map_err(|e| e.to_string())?;
+            let t = &list.totals;
+            if t.count == 0 {
+                println!("没有被隔离的副本。");
+                return Ok(());
+            }
+            println!(
+                "被隔离的副本 {} 份，文件占用 {} 字节；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
+                t.count, t.bytes, t.missing_count, t.blocked_count
+            );
+            for (id, at) in &t.by_location {
+                println!("  {}：{} 份，{} 字节", name_of(*id), at.count, at.bytes);
+            }
+            let blobs: Vec<_> = list.copies.iter().filter_map(|q| q.blob).collect();
+            let files = filestore_core::naming::path::files_of_blobs(&o.meta, &blobs)
+                .map_err(|e| e.to_string())?;
+            for q in &list.copies {
+                let file = match q.blob.and_then(|b| files.get(&b)) {
+                    Some(f) if f.count > 1 => format!("{} 等 {} 个文件", f.path, f.count),
+                    Some(f) => f.path.clone(),
+                    None => "（没有文件指向它）".into(),
+                };
+                println!(
+                    "{} {}  {}  {}  {}  {}",
+                    q.object,
+                    name_of(q.location),
+                    match q.reason {
+                        QuarantineReason::Corrupt => format!("损坏 {} 字节", q.size),
+                        QuarantineReason::Missing => "丢失".into(),
+                    },
+                    match q.refill {
+                        Refill::Done => "已在别处补齐",
+                        Refill::Waiting => "等待补齐",
+                        Refill::Blocked => "删除后才能补",
+                    },
+                    file,
+                    format_args!("{}前隔离", elapsed(q.at, SystemClock.now().0))
+                );
+            }
+            if t.count > list.copies.len() {
+                println!("还有 {} 份没有列出。", t.count - list.copies.len());
+            }
+        }
+        QuarantineCommand::Delete {
+            object,
+            location,
+            all: _,
+            on,
+            yes,
+        } => {
+            let (which, what) = match (object, location) {
+                (Some(object), Some(location)) => {
+                    let id = ObjectId::parse(&object)
+                        .ok_or_else(|| format!("认不出的 object id：{object}"))?;
+                    let loc = id_of(&location)?;
+                    let listed = o
+                        .layer
+                        .quarantined_replicas(usize::MAX)
+                        .map_err(|e| e.to_string())?;
+                    if !listed
+                        .copies
+                        .iter()
+                        .any(|q| q.object == id && q.location == loc)
+                    {
+                        return Err(format!("{location} 上没有 object {object} 被隔离的副本"));
+                    }
+                    (
+                        QuarantineSelection::These(vec![(id, loc)]),
+                        format!("{location} 上 object {object} 被隔离的副本"),
+                    )
+                }
+                _ => {
+                    let loc = on.as_deref().map(id_of).transpose()?;
+                    let t = o
+                        .layer
+                        .quarantined_replicas(0)
+                        .map_err(|e| e.to_string())?
+                        .totals;
+                    let (count, bytes) = match loc {
+                        Some(l) => t
+                            .by_location
+                            .get(&l)
+                            .map_or((0, 0), |at| (at.count, at.bytes)),
+                        None => (t.count, t.bytes),
+                    };
+                    if count == 0 {
+                        println!("没有被隔离的副本。");
+                        return Ok(());
+                    }
+                    (
+                        QuarantineSelection::All {
+                            location: loc,
+                            until: t.latest_at,
+                        },
+                        format!(
+                            "{}{count} 份被隔离的副本（文件占用 {bytes} 字节）",
+                            on.map_or(String::new(), |n| format!("{n} 上的 "))
+                        ),
+                    )
+                }
+            };
+            if !yes {
+                return Err(format!(
+                    "会删除 {what}。删除后损坏的副本的文件交给待删除，过了宽限期删掉，之后找不回来；丢失的副本只删记录，之后把文件放回原处也不会自动认回，只有调和往那里补这个 object 时会核对它，内容对就沿用。确认要删就加上 --yes"
+                ));
+            }
+            let done = o
+                .layer
+                .delete_quarantined(&which)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "已删除 {} 份被隔离的副本：{} 个文件（{} 字节）交给待删除，{} 份只删了记录",
+                done.count,
+                done.files,
+                done.bytes,
+                done.count - done.files
             );
         }
     }
@@ -604,4 +788,21 @@ pub(crate) fn blob_command(db: &Option<PathBuf>, cmd: BlobCommand) -> Result<(),
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elapsed;
+
+    #[test]
+    fn elapsed_time_reads_like_the_web_interface() {
+        let min = 60_000;
+        assert_eq!(elapsed(0, 59_999), "不到 1 分钟");
+        assert_eq!(elapsed(0, 59 * min), "59 分钟");
+        assert_eq!(elapsed(0, 60 * min), "1 小时");
+        assert_eq!(elapsed(0, 1439 * min), "23 小时");
+        assert_eq!(elapsed(0, 3 * 1440 * min), "3 天");
+        // 时钟往回调过：不出负数。
+        assert_eq!(elapsed(5 * min, 0), "不到 1 分钟");
+    }
 }

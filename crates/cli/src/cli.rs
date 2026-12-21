@@ -169,7 +169,8 @@ pub enum LocationCommand {
     Status,
     /// 这个存储位置上还有多少副本、其中多少只有这一份（排空的进度，也是移除前的预览）
     Usage { name: String },
-    /// 移除存储位置的记录（不动里面的文件）。默认要求已经排空
+    /// 移除存储位置的记录（不动里面的文件）。默认要求已经排空；这里被隔离的副本不挡移除，
+    /// 它们的记录一并丢掉，文件留着（有几份先用 usage 查看）
     Remove {
         name: String,
         /// 即使这里还有副本也移除：只在这里有副本的数据从此读不到
@@ -238,9 +239,40 @@ pub enum MaintainCommand {
     Reconcile,
     /// 逐个副本核对大小和校验和，找出丢失和损坏的副本
     Check {
-        /// 移除有问题的副本记录（另有好副本时才移除），之后调和会补回来
+        /// 隔离有问题的副本（这个 object 另有一份当下核对通过的副本时才隔离，缓存副本也算）：
+        /// 它不再算数，记录和文件留着，用 maintain quarantine 查看和删除；之后调和从好的副本补一份
         #[arg(long)]
         repair: bool,
+    },
+    /// 被隔离的副本：列出，确认后删除
+    #[command(subcommand)]
+    Quarantine(QuarantineCommand),
+}
+
+#[derive(Subcommand)]
+pub enum QuarantineCommand {
+    /// 列出被隔离的副本：所在的存储位置、所属的文件、原因、占用，以及补齐了没有
+    List,
+    /// 删除被隔离的副本：损坏的副本的文件交给待删除，过了宽限期删掉；丢失的副本只删记录
+    ///
+    /// 给出 object 和存储位置删一份，或者用 --all 删全部（可以用 --location 限定在一个
+    /// 存储位置上）。不带 --yes 时只说明会删掉什么，不删。
+    Delete {
+        /// 要删的那一份属于哪个 object（列表里的 id）
+        #[arg(requires = "location", conflicts_with_all = ["all", "on"])]
+        object: Option<String>,
+        /// 要删的那一份在哪个存储位置上
+        #[arg(value_name = "存储位置")]
+        location: Option<String>,
+        /// 删除全部被隔离的副本
+        #[arg(long, required_unless_present = "object")]
+        all: bool,
+        /// 和 --all 一起用：只删这个存储位置上的
+        #[arg(long = "location", value_name = "存储位置", requires = "all")]
+        on: Option<String>,
+        /// 确认删除
+        #[arg(long)]
+        yes: bool,
     },
 }
 

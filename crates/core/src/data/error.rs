@@ -31,6 +31,8 @@ pub enum DataError {
     },
     /// 内存里还没刷出的数据太多，刷出又没能成功，暂时不再接受写入。
     BufferFull,
+    /// 要放副本的存储位置上有这个 object 被隔离的副本：用户删掉它之前不能再放一份。
+    Quarantined(ObjectId),
 }
 
 impl fmt::Display for DataError {
@@ -55,6 +57,10 @@ impl fmt::Display for DataError {
                 if *no_space { "空间不足，" } else { "" }
             ),
             Self::BufferFull => write!(f, "未刷出的数据太多，刷出失败，暂不接受写入"),
+            Self::Quarantined(id) => write!(
+                f,
+                "这个存储位置上有 object {id} 被隔离的副本，删掉它之前不能再放一份"
+            ),
         }
     }
 }

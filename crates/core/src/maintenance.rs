@@ -263,7 +263,9 @@ impl Maintainer {
                             Ok(Report::Reconcile(r)) => Event::Reconciled(r),
                             Ok(Report::Evict(r)) => Event::Evicted(r),
                             Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
-                            Ok(Report::Check(_)) => unreachable!("维护循环不做检查"),
+                            Ok(Report::Check(_) | Report::Repair(_)) => {
+                                unreachable!("维护循环不做检查")
+                            }
                             Err(e) => Event::Failed(format!(
                                 "{}：{e}",
                                 match kind {

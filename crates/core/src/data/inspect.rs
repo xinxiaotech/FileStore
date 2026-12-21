@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use rusqlite::params;
 
 use super::compact::tile_shape;
+use super::quarantine::QuarantineReason;
 use super::resolve::resolve;
 use super::{BlobId, DataError, DataLayer, SliceRow, to16};
-use crate::placement::{LocationInfo, MinCopies, ReplicaRequirementClause, plan};
+use crate::placement::{LocationInfo, MinCopies, ReplicaRequirementClause, plan, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一段数据现在读不读得到。只看没被遮住的部分：被遮住的 object 读不到也不影响读。
@@ -82,13 +83,25 @@ pub struct ReplicaInfo {
     pub verified_at: Option<u64>,
 }
 
+/// 一份被隔离的副本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantinedReplica {
+    pub location: LocationId,
+    pub reason: QuarantineReason,
+    /// 隔离的时间（毫秒）。
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectDetail {
     pub id: ObjectId,
     pub size: u64,
     /// 仍被 slice 引用、没被遮住的字节数。
     pub live_bytes: u64,
+    /// 算数的副本；被隔离的不在其中。
     pub replicas: Vec<ReplicaInfo>,
+    /// 被隔离的副本。
+    pub quarantined: Vec<QuarantinedReplica>,
 }
 
 /// 一个 tile 的细节。
@@ -206,7 +219,8 @@ impl DataLayer {
         }
     }
 
-    /// 这个 blob 的各个 object 的副本。`visible_only` 时只要没被完全遮住的 object。
+    /// 这个 blob 的各个 object 算数的副本（被隔离的不在其中）。`visible_only` 时只要没被完全
+    /// 遮住的 object。
     pub(super) fn blob_replicas(
         &self,
         id: BlobId,
@@ -232,6 +246,7 @@ impl DataLayer {
             let mut stmt = c.prepare(
                 "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at FROM replica r
                  WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)
+                   AND r.quarantined_at IS NULL
                  ORDER BY r.object_id, r.location_id",
             )?;
             let rows = stmt.query_map(params![id.0.as_slice()], |r| {
@@ -251,6 +266,42 @@ impl DataLayer {
                         verified_at: verified.map(|v| v as u64),
                     });
                 }
+            }
+            Ok(out)
+        })
+    }
+
+    /// 这个 blob 的各个 object 被隔离的副本；没有的 object 不在结果里。
+    pub(super) fn blob_quarantined(
+        &self,
+        id: BlobId,
+    ) -> Result<BTreeMap<ObjectId, Vec<QuarantinedReplica>>, DataError> {
+        self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, r.location_id, r.quarantined_at, r.quarantine_reason
+                 FROM replica r
+                 WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)
+                   AND r.quarantined_at IS NOT NULL
+                 ORDER BY r.object_id, r.location_id",
+            )?;
+            let rows = stmt.query_map(params![id.0.as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            let mut out: BTreeMap<ObjectId, Vec<QuarantinedReplica>> = BTreeMap::new();
+            for row in rows {
+                let (object, loc, at, reason) = row?;
+                out.entry(ObjectId(to16(object)?))
+                    .or_default()
+                    .push(QuarantinedReplica {
+                        location: LocationId(to16(loc)?),
+                        reason: super::quarantine::reason_of(reason.as_deref())?,
+                        at: at as u64,
+                    });
             }
             Ok(out)
         })
@@ -302,6 +353,7 @@ impl DataLayer {
                     checksum,
                     stored_size: stored as u64,
                     locations: Vec::new(),
+                    quarantined: BTreeSet::new(),
                 });
             }
             Ok((length as u64, by_tile))
@@ -403,6 +455,7 @@ impl DataLayer {
             Ok((length as u64, rows, live))
         })?;
         let replicas = self.blob_replicas(id, false)?;
+        let mut quarantined = self.blob_quarantined(id)?;
         let available = self.availability();
         let mut slices: Vec<SliceInfo> = rows
             .iter()
@@ -437,6 +490,7 @@ impl DataLayer {
                             .collect()
                     })
                     .unwrap_or_default(),
+                quarantined: quarantined.remove(&row.object_id).unwrap_or_default(),
             });
         }
         Ok(TileDetail {
@@ -451,12 +505,20 @@ impl DataLayer {
     /// blob 的放置状态：预期位置的每个条目达成了没有、副本在哪些存储位置上、读不读得到。
     pub fn placement_status(&self, id: BlobId) -> Result<PlacementStatus, DataError> {
         let replicas = self.blob_replicas(id, true)?;
+        // 有被隔离的副本的存储位置上不能再放那个 object 的副本，规划时要知道。
+        let no_new: BTreeMap<ObjectId, BTreeSet<LocationId>> = self
+            .blob_quarantined(id)?
+            .into_iter()
+            .map(|(object, list)| (object, list.into_iter().map(|q| q.location).collect()))
+            .collect();
+        let nowhere = BTreeSet::new();
         let available = self.availability();
         let policy = self.policy.policy_of(id);
         let view = self.view();
 
         // 很多 object 的副本在同一组存储位置上，同样的一组只规划一次。
-        let mut plans: HashMap<Vec<LocationId>, crate::placement::Plan> = HashMap::new();
+        type Key = (Vec<LocationId>, BTreeSet<LocationId>);
+        let mut plans: HashMap<Key, crate::placement::Plan> = HashMap::new();
         let mut clauses: Vec<ClauseStatus> = Vec::new();
         let mut merge = |p: &crate::placement::Plan, first: bool| {
             for (i, c) in p.clauses.iter().enumerate() {
@@ -491,7 +553,7 @@ impl DataLayer {
         // 最差的 object 有几份、其中几份靠缓存副本。
         let mut worst: Option<(usize, usize)> = None;
         let mut first = true;
-        for list in replicas.values() {
+        for (object, list) in &replicas {
             let (have, cache) =
                 MinCopiesStatus::count(min, &all, list.iter().map(|r| (r.loc, r.cache)));
             if worst
@@ -505,9 +567,13 @@ impl DataLayer {
             let mut durable: Vec<LocationId> =
                 list.iter().filter(|r| !r.cache).map(|r| r.loc).collect();
             durable.sort();
-            let p = plans
-                .entry(durable)
-                .or_insert_with_key(|existing| plan(&policy, &view, existing));
+            let avoid = no_new.get(object).unwrap_or(&nowhere);
+            let p =
+                plans
+                    .entry((durable, avoid.clone()))
+                    .or_insert_with_key(|(existing, avoid)| {
+                        plan_avoiding(&policy, &view, existing, avoid)
+                    });
             merge(p, first);
             first = false;
             for r in list {

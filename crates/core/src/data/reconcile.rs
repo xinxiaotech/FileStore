@@ -9,7 +9,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::{BlobId, DataError, DataLayer, is_intact, min_copies_kept_without, to16, ts};
-use crate::placement::{LocationInfo, MinCopies, plan};
+use crate::placement::{LocationInfo, MinCopies, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一次调和的统计。
@@ -105,8 +105,12 @@ impl DataLayer {
         };
         let blob = BlobId(to16(blob)?);
         let checksum = checksum as u32;
-        let replicas = self.meta.with(|c| super::replica_locations(c, object))?;
+        let super::ObjectReplicas {
+            counted: replicas,
+            quarantined,
+        } = self.meta.with(|c| super::replicas_of(c, object))?;
         // 持久要求只看持久副本；缓存副本由有效期管理，不算数也不当多余的删。
+        // 被隔离的副本不算数，它所在的存储位置上也不再放这个 object 的新副本。
         let existing: Vec<LocationId> = replicas
             .iter()
             .filter(|r| !r.cache)
@@ -114,7 +118,7 @@ impl DataLayer {
             .collect();
         let policy = self.policy.policy_of(blob);
         let view = self.view();
-        let p = plan(&policy, &view, &existing);
+        let p = plan_avoiding(&policy, &view, &existing, &quarantined);
 
         let mut all_added = true;
         // 刷出回报之后还在后台写的那几份：不重复复制，等它写完；这期间也不删多余的副本。
@@ -159,7 +163,8 @@ impl DataLayer {
     fn promote_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
         self.meta.with(|c| {
             Ok(c.execute(
-                "UPDATE replica SET expire_at=NULL WHERE object_id=?1 AND location_id=?2",
+                "UPDATE replica SET expire_at=NULL
+                 WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
                 params![object.0.as_slice(), loc.0.as_slice()],
             )? > 0)
         })
@@ -186,31 +191,61 @@ impl DataLayer {
         // 这个存储位置上已经记着这个 object 的副本时不登记，也不用复制：调用方看副本表之后，
         // 后台的写入可能刚把它记上。给一份已经记成副本的文件留下登记，这次复制一旦失败，
         // 登记到期后回收会把副本的文件删掉。
+        //
+        // 记着的是被隔离的副本时同样不登记（登记到期会删掉要留给用户确认的文件），但也不能
+        // 当成已经有了：这次复制放弃。调用方看副本表之后，检查可能刚把它隔离。
         let registered = self.meta.with(|c| {
             let tx = c.transaction()?;
-            let recorded: Option<i64> = tx
+            let recorded: Option<bool> = tx
                 .query_row(
-                    "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
+                    "SELECT quarantined_at IS NOT NULL FROM replica
+                     WHERE object_id=?1 AND location_id=?2",
                     params![object.0.as_slice(), target.0.as_slice()],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if recorded.is_some() {
-                return Ok(None);
+            match recorded {
+                Some(true) => return Err(DataError::Quarantined(object)),
+                Some(false) => return Ok(None),
+                None => {}
             }
+            // 原来就有登记时记下它的期限：这次复制放弃时要放回去。
+            let previous: Option<i64> = tx
+                .query_row(
+                    "SELECT due_at FROM gc_queue WHERE object_id=?1 AND location_id=?2",
+                    params![object.0.as_slice(), target.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let n = tx.execute(
                 "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)
                  ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3 WHERE claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), due],
             )?;
             tx.commit()?;
-            Ok(Some(n))
+            Ok(Some((n, previous)))
         })?;
-        match registered {
+        let previous = match registered {
             None => return Ok(true),
-            Some(0) => return Err(DataError::RegistrationLost),
-            Some(_) => {}
-        }
+            Some((0, _)) => return Err(DataError::RegistrationLost),
+            Some((_, previous)) => previous,
+        };
+        // 放弃这次复制：登记留给回收，原来就有的登记把期限放回原样。不放回的话，调和每来
+        // 一次就把期限往后推一个租约，只要调和的间隔比租约短，这条登记永远到不了期：
+        // 挡在这里的旧文件删不掉，复制也一直写不进去。
+        let give_up = |e: DataError| -> DataError {
+            if let Some(previous) = previous {
+                let _ = self.meta.with(|c| {
+                    c.execute(
+                        "UPDATE gc_queue SET due_at=?3
+                         WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4",
+                        params![object.0.as_slice(), target.0.as_slice(), previous, due],
+                    )?;
+                    Ok(())
+                });
+            }
+            e
+        };
         match store.put(object, &data) {
             Ok(()) => {}
             // 上一次复制写下了文件但没来得及提交，或者这个存储位置上留着一份损坏的旧文件。
@@ -221,10 +256,10 @@ impl DataLayer {
                     .map(|d| is_intact(&d, stored_size, checksum))
                     .unwrap_or(false);
                 if !same {
-                    return Err(DataError::Corrupt(object));
+                    return Err(give_up(DataError::Corrupt(object)));
                 }
             }
-            Err(e) => return Err(DataError::Storage(e)),
+            Err(e) => return Err(give_up(DataError::Storage(e))),
         }
         self.meta.with(|c| {
             let tx = c.transaction()?;
@@ -274,7 +309,8 @@ impl DataLayer {
             let outcome = if !min_copies_kept_without(&tx, min, locations, object, loc)? {
                 let n = tx.execute(
                     "UPDATE replica SET expire_at=?3
-                     WHERE object_id=?1 AND location_id=?2 AND expire_at IS NULL",
+                     WHERE object_id=?1 AND location_id=?2 AND expire_at IS NULL
+                       AND quarantined_at IS NULL",
                     params![object.0.as_slice(), loc.0.as_slice(), now],
                 )?;
                 if n > 0 {
@@ -283,7 +319,8 @@ impl DataLayer {
                     Dropped::Gone
                 }
             } else if tx.execute(
-                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
+                "DELETE FROM replica
+                 WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
                 key,
             )? > 0
             {

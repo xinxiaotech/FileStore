@@ -155,6 +155,8 @@ pub enum Report {
     Reclaim(ReclaimReport),
     Evict(EvictReport),
     Check(CheckReport),
+    /// 检查并修复：结果和检查一样，另外说隔离了几份。
+    Repair(CheckReport),
 }
 
 impl Report {
@@ -164,7 +166,7 @@ impl Report {
             Report::Reconcile(r) => r.cancelled,
             Report::Reclaim(r) => r.cancelled,
             Report::Evict(r) => r.cancelled,
-            Report::Check(r) => r.cancelled,
+            Report::Check(r) | Report::Repair(r) => r.cancelled,
         }
     }
 
@@ -175,7 +177,7 @@ impl Report {
             Report::Reconcile(r) => r.copied + r.removed + r.protected + r.failed > 0,
             Report::Reclaim(r) => r.removed > 0,
             Report::Evict(r) => r.evicted > 0,
-            Report::Check(_) => true,
+            Report::Check(_) | Report::Repair(_) => true,
         }
     }
 
@@ -200,6 +202,14 @@ impl Report {
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable
+            ),
+            Report::Repair(r) => format!(
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}",
+                r.checked,
+                r.missing.len(),
+                r.corrupt.len(),
+                r.unreachable,
+                r.repaired
             ),
         }
     }
@@ -336,9 +346,8 @@ pub fn execute(
         Kind::Reconcile => Report::Reconcile(layer.reconcile_with(progress)?),
         Kind::Reclaim => Report::Reclaim(layer.reclaim_with(progress)?),
         Kind::Evict => Report::Evict(layer.evict_expired_with(progress)?),
-        Kind::Check | Kind::Repair => {
-            Report::Check(layer.check_with(kind == Kind::Repair, progress)?)
-        }
+        Kind::Check => Report::Check(layer.check_with(false, progress)?),
+        Kind::Repair => Report::Repair(layer.check_with(true, progress)?),
     })
 }
 

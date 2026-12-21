@@ -791,6 +791,46 @@ fn an_unlinked_file_lives_until_the_last_handle_closes() {
 }
 
 #[test]
+fn the_files_of_a_blob_are_found_by_walking_up_from_its_inode() {
+    use crate::naming::path::files_of_blobs;
+    let w = World::new();
+    let root = Ctx::root();
+    let dir = w.fs.mkdir(&root, ROOT, "照片", 0o755, 0).unwrap();
+    let sub = w.fs.mkdir(&root, dir.ino, "2024", 0o755, 0).unwrap();
+    let a = w.fs.create(&root, sub.ino, "a.jpg", 0o644, 0).unwrap();
+    let b = w.fs.create(&root, ROOT, "b.txt", 0o644, 0).unwrap();
+    let gone = w.fs.create(&root, ROOT, "tmp", 0o644, 0).unwrap();
+    // a 另有一个硬链接；tmp 删掉了但还开着。
+    w.fs.link(&root, a.ino, ROOT, "a 的硬链接").unwrap();
+    w.fs.open(&root, gone.ino, true, true).unwrap();
+    w.fs.unlink(&root, ROOT, "tmp").unwrap();
+    let blob = |ino| w.fs.blob_of(ino).unwrap().unwrap();
+    let (ba, bb, bgone) = (blob(a.ino), blob(b.ino), blob(gone.ino));
+    let unknown = crate::data::BlobId([9; 16]);
+
+    let found = files_of_blobs(&w.meta, &[ba, bb, bgone, unknown, ba]).unwrap();
+    assert_eq!(found.len(), 2);
+    // 有硬链接时给其中一条路径（按所在目录和名字排最前的），并报一共几条。
+    assert_eq!(
+        (found[&ba].path.as_str(), found[&ba].count),
+        ("/a 的硬链接", 2)
+    );
+    assert_eq!((found[&bb].path.as_str(), found[&bb].count), ("/b.txt", 1));
+
+    // 去掉硬链接、把目录改名之后，路径跟着变。
+    w.fs.unlink(&root, ROOT, "a 的硬链接").unwrap();
+    w.fs.rename(&root, ROOT, "照片", ROOT, "相册", Default::default())
+        .unwrap();
+    let found = files_of_blobs(&w.meta, &[ba]).unwrap();
+    assert_eq!(
+        (found[&ba].path.as_str(), found[&ba].count),
+        ("/相册/2024/a.jpg", 1)
+    );
+    assert!(files_of_blobs(&w.meta, &[]).unwrap().is_empty());
+    w.fs.close(gone.ino).unwrap();
+}
+
+#[test]
 fn orphans_left_by_a_crash_are_collected_at_startup() {
     let mut w = World::new();
     let root = Ctx::root();

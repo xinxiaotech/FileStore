@@ -612,6 +612,140 @@ fn maintain_status_points_at_what_needs_doing() {
     assert!(s.contains("没有待处理的事"), "{s}");
 }
 
+/// 两个存储位置、要两份的文件系统，里面有一个文件。
+fn two_copies(dir: &Path) -> std::path::PathBuf {
+    let db = dir.join("fs.db");
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for n in ["d1", "d2"] {
+        std::fs::create_dir(dir.join(n)).unwrap();
+        let p = format!("path={}", dir.join(n).display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    ok(&db, &["file", "mkdir", "/照片"], None);
+    ok(&db, &["file", "put", "/照片/a.jpg"], Some(&[7u8; 300]));
+    db
+}
+
+#[test]
+fn quarantined_replicas_are_listed_and_deleted_only_with_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = two_copies(dir.path());
+    let fails = |args: &[&str]| {
+        let out = run(&db, args, None);
+        assert!(!out.status.success(), "{args:?} 不该成功");
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+
+    // 没有被隔离的副本。
+    let s = ok(&db, &["maintain", "quarantine", "list"], None);
+    assert!(s.contains("没有被隔离的副本"), "{s}");
+    let s = ok(&db, &["maintain", "quarantine", "delete", "--all"], None);
+    assert!(s.contains("没有被隔离的副本"), "{s}");
+    let s = ok(&db, &["location", "usage", "d1"], None);
+    assert!(s.contains("被隔离的副本 0"), "{s}");
+
+    // 要说清删哪些。
+    fails(&["maintain", "quarantine", "delete"]);
+    fails(&["maintain", "quarantine", "delete", "--location", "d1"]);
+    let id = "0".repeat(32);
+    fails(&["maintain", "quarantine", "delete", &id, "d1", "--all"]);
+    assert!(fails(&["maintain", "quarantine", "delete", "xyz", "d1"]).contains("认不出"));
+    assert!(fails(&["maintain", "quarantine", "delete", &id, "nope"]).contains("没有名为 nope"));
+    assert!(
+        fails(&["maintain", "quarantine", "delete", &id, "d1", "--yes"]).contains("没有 object")
+    );
+    assert!(
+        fails(&[
+            "maintain",
+            "quarantine",
+            "delete",
+            "--all",
+            "--location",
+            "nope"
+        ])
+        .contains("没有名为 nope")
+    );
+}
+
+#[test]
+fn a_repairing_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = two_copies(dir.path());
+    // 把 d1 里那个 object 的文件改坏（文件只有一个 tile，只有一个 object）。
+    let mut stack = vec![dir.path().join("d1").join("object")];
+    let mut files = Vec::new();
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    assert_eq!(files.len(), 1, "{files:?}");
+    let victim = &files[0];
+    let object = victim.file_name().unwrap().to_str().unwrap().to_string();
+    let mut bytes = std::fs::read(victim).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(victim, &bytes).unwrap();
+
+    // 不修复的检查只报告。
+    let s = ok(&db, &["maintain", "check"], None);
+    assert!(s.contains("损坏 1") && s.contains("已隔离 0"), "{s}");
+    let s = ok(&db, &["maintain", "quarantine", "list"], None);
+    assert!(s.contains("没有被隔离的副本"), "{s}");
+    // 修复：隔离，文件留着。
+    let s = ok(&db, &["maintain", "check", "--repair"], None);
+    assert!(s.contains("损坏 1") && s.contains("已隔离 1"), "{s}");
+    assert!(victim.exists());
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(s.contains("1 份副本被隔离"), "{s}");
+    let s = ok(&db, &["maintain", "quarantine", "list"], None);
+    assert!(
+        s.contains("被隔离的副本 1 份")
+            && s.contains(&object)
+            && s.contains("d1")
+            && s.contains("/照片/a.jpg")
+            && s.contains("删除后才能补")
+            && s.contains("不到 1 分钟前隔离"),
+        "{s}"
+    );
+    // 只有两个存储位置：调和补不了，被隔离的文件不动；检查也不再报告它。
+    ok(&db, &["maintain", "reconcile"], None);
+    assert_eq!(std::fs::read(victim).unwrap(), bytes);
+    let s = ok(&db, &["maintain", "check", "--repair"], None);
+    assert!(s.contains("损坏 0") && s.contains("已隔离 0"), "{s}");
+    // 读取用好的那份。
+    assert_eq!(
+        ok(&db, &["file", "cat", "/照片/a.jpg"], None).into_bytes(),
+        vec![7u8; 300]
+    );
+
+    // 不带 --yes 只说明，不删。
+    let out = run(
+        &db,
+        &["maintain", "quarantine", "delete", &object, "d1"],
+        None,
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    let s = ok(
+        &db,
+        &["maintain", "quarantine", "delete", &object, "d1", "--yes"],
+        None,
+    );
+    assert!(s.contains("已删除 1 份") && s.contains("1 个文件"), "{s}");
+    let s = ok(&db, &["maintain", "quarantine", "list"], None);
+    assert!(s.contains("没有被隔离的副本"), "{s}");
+}
+
 /// 不带 --db 时用各平台的默认位置；只有创建命令会建出它。
 #[cfg(target_os = "linux")]
 #[test]

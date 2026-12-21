@@ -295,7 +295,8 @@ pub struct ClausePlan {
     pub have: usize,
     /// 已有副本里，所在存储位置现在读不到的份数。
     pub have_unavailable: usize,
-    /// 还缺的份数里，因为符合条件的存储位置离线或不可写而暂时补不了的份数。
+    /// 还缺的份数里，因为符合条件的存储位置离线、不可写，或者那里有这个 object 被隔离的副本
+    /// 而暂时补不了的份数。
     pub waiting: usize,
     /// 没有任何存储位置符合选择器。
     pub no_match: bool,
@@ -409,7 +410,26 @@ impl Flow {
 /// 目标按先后：让尽可能多的要求得到满足；规划出的副本按计数键算尽量达到保底份数；
 /// 尽量保留已有的副本；选可用空间多的存储位置。前一个目标分不出高下时才看后一个。
 pub fn plan(policy: &Policy, locations: &[LocationInfo], existing: &[LocationId]) -> Plan {
-    plan_beside(policy, locations, existing, &BTreeSet::new())
+    plan_with(
+        policy,
+        locations,
+        existing,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
+}
+
+/// 同 [`plan`]，另外知道 `no_new` 这几个存储位置上不能给这个 object 放新副本（那里有它被隔离的
+/// 副本，同一个 object 在一个存储位置上只能有一个文件）。它们照旧算符合条件的存储位置：
+/// `all` 的条目把它们算进需要的份数，所以这样的条目不会显示成已经满足；缺的份数里
+/// 它们算作暂时补不了的。
+pub fn plan_avoiding(
+    policy: &Policy,
+    locations: &[LocationInfo],
+    existing: &[LocationId],
+    no_new: &BTreeSet<LocationId>,
+) -> Plan {
+    plan_with(policy, locations, existing, &BTreeSet::new(), no_new)
 }
 
 /// 同 [`plan`]，另外知道 `covered` 这几组里已经有别的副本（写入时同时写的写缓存副本）：
@@ -422,7 +442,19 @@ pub fn plan_beside(
     existing: &[LocationId],
     covered: &BTreeSet<CopyGroup>,
 ) -> Plan {
+    plan_with(policy, locations, existing, covered, &BTreeSet::new())
+}
+
+fn plan_with(
+    policy: &Policy,
+    locations: &[LocationInfo],
+    existing: &[LocationId],
+    covered: &BTreeSet<CopyGroup>,
+    no_new: &BTreeSet<LocationId>,
+) -> Plan {
     let existing: BTreeSet<LocationId> = existing.iter().copied().collect();
+    // 能不能往这里放一份新的。
+    let can_add = |loc: &LocationInfo| loc.writable() && !no_new.contains(&loc.id);
     // 可用空间多的排在前面，空间相同按 id，结果确定。
     let mut rank: Vec<usize> = (0..locations.len()).collect();
     rank.sort_by(|&a, &b| {
@@ -541,7 +573,7 @@ pub fn plan_beside(
             for &li in members {
                 let loc = &locations[li];
                 let has = existing.contains(&loc.id);
-                if !has && !loc.writable() {
+                if !has && !can_add(loc) {
                     continue;
                 }
                 let cost = if has {
@@ -597,14 +629,15 @@ pub fn plan_beside(
             }
         }
         let rp = &mut result.clauses[ri];
-        // 缺的份数里，符合条件但暂时不能写的存储位置（离线、只读、没空间）数量。
+        // 缺的份数里，符合条件但暂时不能放新副本的存储位置（离线、只读、没空间，或者那里有
+        // 这个 object 被隔离的副本）数量。
         let shortfall = rp.needed.saturating_sub(rp.assigned);
         let blocked = group_defs[ri]
             .iter()
             .flatten()
             .filter(|&&li| {
                 let loc = &locations[li];
-                !used.contains(&loc.id) && !existing.contains(&loc.id) && !loc.writable()
+                !used.contains(&loc.id) && !existing.contains(&loc.id) && !can_add(loc)
             })
             .count();
         rp.waiting = shortfall.min(blocked);
@@ -973,6 +1006,40 @@ mod tests {
             &[],
         );
         assert_eq!(p.add, vec![lid(1)]);
+        assert!(!p.satisfied());
+        assert_eq!(p.clauses[0].waiting, 1);
+    }
+
+    #[test]
+    fn a_location_that_takes_no_new_replica_of_this_object_is_passed_over() {
+        // 1 号空间最多，本来会先选它；那里有这个 object 被隔离的副本，改选别处。
+        let mut a = loc(1);
+        a.free = Some(1 << 40);
+        let locs = [a, loc(2), loc(3)];
+        let two = policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
+        let p = plan_avoiding(&two, &locs, &[lid(2)], &BTreeSet::from([lid(1)]));
+        assert_eq!(p.add, vec![lid(3)]);
+        assert!(p.satisfied());
+        assert!(p.surplus.is_empty());
+
+        // 没有别处可放时不满足，缺的那份算作暂时补不了的。
+        let p = plan_avoiding(&two, &locs[..2], &[lid(2)], &BTreeSet::from([lid(1)]));
+        assert!(p.add.is_empty());
+        assert!(!p.satisfied());
+        assert_eq!(p.clauses[0].waiting, 1);
+    }
+
+    #[test]
+    fn all_stays_unsatisfied_while_one_location_takes_no_new_replica() {
+        let locs = [loc(1), loc(2)];
+        let p = plan_avoiding(
+            &policy(vec![ReplicaRequirementClause::all_of(Selector::any())]),
+            &locs,
+            &[lid(2)],
+            &BTreeSet::from([lid(1)]),
+        );
+        assert!(p.add.is_empty());
+        assert_eq!(p.clauses[0].needed, 2);
         assert!(!p.satisfied());
         assert_eq!(p.clauses[0].waiting, 1);
     }
@@ -1377,6 +1444,7 @@ mod tests {
         locs: &[LocationInfo],
         existing: &BTreeSet<LocationId>,
         covered: &BTreeSet<CopyGroup>,
+        no_new: &BTreeSet<LocationId>,
         assignment: &[Option<usize>],
     ) -> Option<Score> {
         let reqs = &policy.expected_placement;
@@ -1389,7 +1457,7 @@ mod tests {
             let has = existing.contains(&l.id);
             if l.desired == DesiredState::Drained
                 || !r.selector.matches(&l.tags)
-                || (!has && !l.writable())
+                || (!has && (!l.writable() || no_new.contains(&l.id)))
             {
                 return None;
             }
@@ -1483,6 +1551,7 @@ mod tests {
             min_copies in arb_min_copies(),
             existing_mask in 0u32..64,
             covered_mask in 0u32..64,
+            no_new_mask in 0u32..64,
         ) {
             let existing: BTreeSet<LocationId> = locs
                 .iter()
@@ -1502,11 +1571,26 @@ mod tests {
                 .filter(|(i, _)| covered_mask & 32 != 0 && covered_mask & (1 << i) != 0)
                 .map(|(_, g)| g.clone())
                 .collect();
-            let p = plan_beside(&policy, &locs, &existing_vec, &covered);
+            // 一半的例子里有几个存储位置不能放新副本（那里有这个 object 被隔离的副本）；
+            // 这样的存储位置上没有算数的副本。
+            let no_new: BTreeSet<LocationId> = locs
+                .iter()
+                .enumerate()
+                .filter(|(i, l)| {
+                    no_new_mask & 32 != 0
+                        && no_new_mask & (1 << i) != 0
+                        && !existing.contains(&l.id)
+                })
+                .map(|(_, l)| l.id)
+                .collect();
+            let p = plan_with(&policy, &locs, &existing_vec, &covered, &no_new);
+            for id in &no_new {
+                prop_assert!(!p.add.contains(id), "往不能放新副本的存储位置 {id:?} 新增了副本");
+            }
 
             // 规划结果自己的分配必须合法。
             let assignment = assignment_of(&p, &locs).map_err(TestCaseError::fail)?;
-            let planned = evaluate(&policy, &locs, &existing, &covered, &assignment)
+            let planned = evaluate(&policy, &locs, &existing, &covered, &no_new, &assignment)
                 .expect("规划出的分配不合法");
 
             // 暴力枚举所有分配方案，找最优。
@@ -1521,7 +1605,7 @@ mod tests {
                     c /= r + 1;
                     a.push(if d == 0 { None } else { Some(d - 1) });
                 }
-                if let Some(score) = evaluate(&policy, &locs, &existing, &covered, &a) {
+                if let Some(score) = evaluate(&policy, &locs, &existing, &covered, &no_new, &a) {
                     best = best.max(Some(score));
                 }
             }
@@ -1534,16 +1618,17 @@ mod tests {
             // 与顺序无关：把要求反过来，各项指标不变。
             let mut reversed = policy.clone();
             reversed.expected_placement.reverse();
-            let q = plan_beside(&reversed, &locs, &existing_vec, &covered);
+            let q = plan_with(&reversed, &locs, &existing_vec, &covered, &no_new);
             let assignment2 = assignment_of(&q, &locs).map_err(TestCaseError::fail)?;
-            let again = evaluate(&reversed, &locs, &existing, &covered, &assignment2).unwrap();
+            let again =
+                evaluate(&reversed, &locs, &existing, &covered, &no_new, &assignment2).unwrap();
             prop_assert_eq!(again, planned);
             prop_assert_eq!(p.satisfied(), q.satisfied());
 
             // 稳定：把规划出的副本都建好之后再规划（调和器不带 `covered`），一份也不动。
             // 写入时避开写缓存所在的组，不会让调和器之后搬动副本。
             let placed: Vec<LocationId> = p.assigned.iter().flatten().copied().collect();
-            let settled = plan(&policy, &locs, &placed);
+            let settled = plan_avoiding(&policy, &locs, &placed, &no_new);
             prop_assert!(settled.add.is_empty(), "建好之后又要新增 {:?}", settled.add);
             prop_assert!(settled.surplus.is_empty(), "建好之后又多出 {:?}", settled.surplus);
         }
