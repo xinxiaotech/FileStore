@@ -751,6 +751,119 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
 }
 
 #[test]
+fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    for name in ["d1", "d2"] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        cli(
+            &db,
+            &[
+                "location",
+                "add",
+                name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", disk.display()),
+            ],
+        );
+        cli(&db, &["location", "set", name, "--tag", "spare=y"]);
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let _server = Server(child);
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+
+    // 默认不用。
+    let pol = get("/api/policy");
+    assert!(
+        pol.contains("\"fallback\":null")
+            && pol.contains("\"fallback_matched\":[]")
+            && pol.contains("\"fallback_object_count\":0"),
+        "{pol}"
+    );
+    // 只核对：选择器写错了（没有匹配的存储位置），保底份数也凑不够；不保存。
+    let (c, pol) = post("/api/policy?check=1&min_copies=2&fallback=spare%3Dyes");
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"fallback\":\"spare=yes\"")
+            && pol.contains("\"fallback_matched\":[]")
+            && pol.contains("\"code\":\"fallback_no_match\"")
+            && pol.contains("\"code\":\"min_copies_unreachable\""),
+        "{pol}"
+    );
+    assert!(get("/api/policy").contains("\"fallback\":null"));
+    // 写法不对：拒绝，什么都不改。
+    assert_eq!(post("/api/policy?min_copies=2&fallback=spare").0, 400);
+    assert!(get("/api/policy").contains("\"min_copies\":1"));
+    // 保存：一直要靠备用存储位置补的提示，现在匹配到的存储位置。
+    let (c, pol) = post("/api/policy?min_copies=2&fallback=spare%3Dy");
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"fallback\":\"spare=y\"")
+            && pol.contains("\"fallback_matched\":[\"d1\",\"d2\"]")
+            && pol.contains("\"code\":\"min_copies_needs_fallback\""),
+        "{pol}"
+    );
+
+    // 写入成功，一份放在备用存储位置上。
+    let payload = vec![7u8; 500];
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &payload).0,
+        200
+    );
+    let detail = get("/api/file?path=/a.bin");
+    for want in [
+        "\"fallback_object_count\":1",
+        "\"fallback_reason\":{\"kind\":\"by_configuration\",\"locations\":[]}",
+        "\"cache\":true,\"fallback\":true",
+    ] {
+        assert!(detail.contains(want), "缺少 {want}：{detail}");
+    }
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains("\"fallback_replica_count\":1,\"fallback_replica_bytes\":500")
+            && locs.contains("\"fallback_replica_count\":0"),
+        "{locs}"
+    );
+    let usage: String = ["d1", "d2"]
+        .iter()
+        .map(|n| get(&format!("/api/location/usage?name={n}")))
+        .collect();
+    assert!(usage.contains("\"fallback_replica_count\":1"), "{usage}");
+    let pol = get("/api/policy");
+    assert!(
+        pol.contains("\"fallback_object_count\":1") && pol.contains("\"fallback_bytes\":500"),
+        "{pol}"
+    );
+    // 空串表示不用。
+    let (c, pol) = post("/api/policy?min_copies=1&fallback=");
+    assert_eq!(c, 200, "{pol}");
+    assert!(pol.contains("\"fallback\":null"), "{pol}");
+}
+
+#[test]
 fn serve_without_a_filesystem_offers_creating_one() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fresh.db");
