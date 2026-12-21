@@ -473,3 +473,99 @@ fn replicas_deleted_during_a_check_do_not_count_as_missing() {
     assert_eq!(r.repaired, 1);
     assert_eq!(m.layer.last_check().unwrap().unwrap().missing, 1);
 }
+
+#[test]
+fn a_file_check_finishing_during_a_resume_does_not_hold_again() {
+    use std::sync::mpsc;
+    let m = Multi::new(2, copies(2));
+    let (ids, objs) = blobs(&m, 12);
+    let a = lid(0);
+    let mut files = remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // 照常修复按 object 的顺序处理：第一个处理的是 `x`。
+    let (i, x) = objs.iter().enumerate().min_by_key(|(_, o)| **o).unwrap();
+    let runs = crate::data::VerifyRuns::default();
+    let run = runs.begin(&m.layer, ids[i]).unwrap().unwrap();
+    // 单个文件的核对读完了两份（A 上丢失），还没修复。
+    assert!(run.step(&m.layer));
+    assert!(run.step(&m.layer));
+    // 之后 `x` 在 A 上的文件被放回：照常修复读到它是好的，不再暂缓。
+    files.retain(|(o, _)| o == x);
+    put_back(&m, a, files);
+    let (reached, wait_reached) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel::<()>();
+    let layer = &m.layer;
+    std::thread::scope(|s| {
+        let resume = s.spawn(move || {
+            layer
+                .resume_repair_with(a, &mut |done, _| {
+                    // 处理完 `x` 之后停一下。
+                    if done == 1 {
+                        reached.send(()).unwrap();
+                        wait_release.recv().unwrap();
+                    }
+                    true
+                })
+                .unwrap()
+        });
+        wait_reached.recv().unwrap();
+        let settle = s.spawn(|| while run.step(layer) {});
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+        let r = resume.join().unwrap();
+        assert_eq!((r.repaired, r.fine), (11, 1));
+        settle.join().unwrap();
+    });
+    // 单个文件的核对在照常修复之后才下结论：暂停已经解除，它重新读 `x` 也是好的，不再暂缓。
+    assert_eq!(m.layer.repair_pauses().unwrap(), vec![]);
+    assert_eq!(m.quarantined().len(), 11);
+    assert!(!m.quarantined().contains_key(&(*x, a)));
+}
+
+#[test]
+fn a_file_check_cancelled_while_waiting_for_a_resume_repairs_nothing() {
+    use std::sync::mpsc;
+    let m = Multi::new(2, copies(2));
+    let (_, objs) = blobs(&m, 12);
+    let (a, b) = (lid(0), lid(1));
+    remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // 单个文件的核对：另一个文件，B 上那份坏了（B 没有暂停，本来会隔离它）。
+    let (ids, other) = blobs(&m, 1);
+    let (i, o) = (0, &other[0]);
+    m.controls[1].overwrite_directly(*o, b"garbage".to_vec());
+    let runs = crate::data::VerifyRuns::default();
+    let run = runs.begin(&m.layer, ids[i]).unwrap().unwrap();
+    assert!(run.step(&m.layer));
+    assert!(run.step(&m.layer));
+    let (reached, wait_reached) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel::<()>();
+    let layer = &m.layer;
+    std::thread::scope(|s| {
+        let resume = s.spawn(move || {
+            layer
+                .resume_repair_with(a, &mut |done, _| {
+                    if done == 1 {
+                        reached.send(()).unwrap();
+                        wait_release.recv().unwrap();
+                    }
+                    true
+                })
+                .unwrap()
+        });
+        wait_reached.recv().unwrap();
+        let settle = s.spawn(|| while run.step(layer) {});
+        std::thread::sleep(Duration::from_millis(100));
+        // 它在等照常修复做完：这时取消，之后就不修复。
+        runs.cancel(ids[i]);
+        release.send(()).unwrap();
+        resume.join().unwrap();
+        settle.join().unwrap();
+    });
+    let r = runs.report(&m.layer, ids[i]).unwrap();
+    assert_eq!(
+        (r.phase, r.corrupt),
+        (crate::data::VerifyPhase::Cancelled, 1)
+    );
+    assert!(!m.quarantined().contains_key(&(*o, b)));
+}

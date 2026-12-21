@@ -97,7 +97,19 @@ impl DataLayer {
     /// 只看副本记录现在还在的结论：核对是从开始时的副本表出发的，期间文件被删除并回收、
     /// 缓存副本被淘汰、副本被排空或整理换掉的，读的时候已经没有文件，不能算丢失，否则会
     /// 让存储位置误判为大量丢失，object 误判为丢失。
-    pub(super) fn settle(&self, found: Vec<Found>, scope: Scope) -> Result<Settled, DataError> {
+    ///
+    /// 和别的修复错开：等它们做完才开始。等完之后 `cancelled` 返回真（等的时候被取消了）时
+    /// 不修复，返回 `None`。
+    pub(super) fn settle(
+        &self,
+        found: Vec<Found>,
+        scope: Scope,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Settled>, DataError> {
+        let _one_at_a_time = self.repair_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() {
+            return Ok(None);
+        }
         let found = self.still_recorded(found)?;
         let found = found.as_slice();
         let mut out = Settled::default();
@@ -244,7 +256,7 @@ impl DataLayer {
         }
         self.flush_verified();
         out.found = found.to_vec();
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// 去掉副本记录已经不在的结论。
@@ -417,6 +429,7 @@ impl DataLayer {
         loc: LocationId,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ResumeReport, DataError> {
+        let _one_at_a_time = self.repair_lock.lock().unwrap_or_else(|e| e.into_inner());
         let held: Vec<(ObjectId, u64, u32)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT h.object_id, o.stored_size, o.checksum

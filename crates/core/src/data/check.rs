@@ -291,7 +291,9 @@ impl DataLayer {
         }
         // 检查期间被删掉的副本（文件被删除并回收、淘汰、排空、整理）不算：下结论的只是现在
         // 还记着的。
-        let settled = self.settle(found, scope)?;
+        let Some(settled) = self.settle(found, scope, &|| false)? else {
+            unreachable!("没有取消的办法");
+        };
         count(&mut report, &settled.found);
         report.lost = settled.lost;
         report.repaired = settled.repaired.len();

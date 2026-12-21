@@ -203,10 +203,12 @@ impl VerifyRun {
                 })
                 .collect()
         };
-        let settled = if self.cancel.load(Ordering::Relaxed) {
+        // 等别的修复做完的时候被取消，也不修复。
+        let cancelled = || self.cancel.load(Ordering::Relaxed);
+        let settled = if cancelled() {
             None
         } else {
-            layer.settle(found, Scope::Part).ok()
+            layer.settle(found, Scope::Part, &cancelled).ok().flatten()
         };
         let mut st = self.state.lock().unwrap();
         match settled {

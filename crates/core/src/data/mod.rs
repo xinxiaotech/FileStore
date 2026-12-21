@@ -167,6 +167,10 @@ pub struct DataLayer {
     cache_jobs: Mutex<cache::Jobs>,
     /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
     pub(crate) suspects: Mutex<BTreeSet<ObjectId>>,
+    /// 修复（核对之后下结论、照常修复）一次只做一个：它们都按暂停的状态决定隔离还是暂缓，
+    /// 又会改暂停的状态。检查、照常修复和读到损坏之后的核对在任务登记处里已经互斥，检查
+    /// 单个文件不在那里，靠这把锁和它们错开。
+    repair_lock: Mutex<()>,
     /// 写入回报之后还在后台写的副本。
     background: Arc<Background>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
@@ -211,6 +215,7 @@ impl DataLayer {
             verified: Mutex::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
+            repair_lock: Mutex::default(),
             background: Arc::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
