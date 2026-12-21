@@ -206,7 +206,7 @@ impl VerifyRun {
         let settled = if self.cancel.load(Ordering::Relaxed) {
             None
         } else {
-            layer.settle(&found, Scope::Part).ok()
+            layer.settle(found, Scope::Part).ok()
         };
         let mut st = self.state.lock().unwrap();
         match settled {

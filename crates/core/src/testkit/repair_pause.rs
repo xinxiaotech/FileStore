@@ -444,3 +444,32 @@ fn eviction_while_paused_does_not_count_the_held_replica() {
     m.reclaim_everything();
     assert_eq!(readable(&m, &ids), 12, "暂停期间淘汰掉了唯一的好副本");
 }
+
+#[test]
+fn replicas_deleted_during_a_check_do_not_count_as_missing() {
+    let m = Multi::new(2, copies(2));
+    let (ids, objs) = blobs(&m, 30);
+    let a = lid(0);
+    // A 上真丢了一份，属于留着的文件。
+    remove_files(&m, a, &objs[29..]);
+    // 检查开始之后删掉 12 个文件并回收：它们的副本记录和文件都没了。
+    let mut once = false;
+    let r = m
+        .layer
+        .check_with(&mut |_, _| {
+            if !once {
+                once = true;
+                for id in &ids[..12] {
+                    m.layer.delete(*id).unwrap();
+                }
+                m.reclaim_everything();
+            }
+            true
+        })
+        .unwrap();
+    assert!(r.paused.is_empty(), "检查期间删掉的副本让 A 暂停了");
+    assert_eq!(r.missing, vec![(objs[29], a)]);
+    assert!(r.lost.is_empty(), "检查期间删掉的文件被判为丢失");
+    assert_eq!(r.repaired, 1);
+    assert_eq!(m.layer.last_check().unwrap().unwrap().missing, 1);
+}

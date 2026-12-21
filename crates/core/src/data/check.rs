@@ -265,7 +265,6 @@ impl DataLayer {
         let mut report = CheckReport::default();
         let total = rows.len();
         let mut found = Vec::with_capacity(total);
-        let mut unreachable_at: BTreeSet<LocationId> = BTreeSet::new();
         for (done, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
             if !progress(done, total) {
                 report.cancelled = true;
@@ -284,36 +283,16 @@ impl DataLayer {
                 result,
                 quarantined,
             });
-            // 下面的数字只算算数的副本：被隔离的本来就是有问题的。
-            if quarantined {
-                continue;
-            }
-            match result {
-                ReplicaCheck::Ok => {
-                    report.checked += 1;
-                    report.good += 1;
-                }
-                ReplicaCheck::Corrupt => {
-                    report.checked += 1;
-                    report.corrupt.push((object, loc));
-                }
-                ReplicaCheck::Missing => {
-                    report.checked += 1;
-                    report.missing.push((object, loc));
-                }
-                // 没有接入，或暂时读不出来（离线、超时等）：不下结论。
-                _ => {
-                    report.unreachable += 1;
-                    unreachable_at.insert(loc);
-                }
-            }
         }
         self.flush_verified();
-        report.unreachable_at = unreachable_at.into_iter().collect();
         if report.cancelled {
+            count(&mut report, &found);
             return Ok(report);
         }
-        let settled = self.settle(&found, scope)?;
+        // 检查期间被删掉的副本（文件被删除并回收、淘汰、排空、整理）不算：下结论的只是现在
+        // 还记着的。
+        let settled = self.settle(found, scope)?;
+        count(&mut report, &settled.found);
         report.lost = settled.lost;
         report.repaired = settled.repaired.len();
         report.restored = settled.restored;
@@ -321,4 +300,31 @@ impl DataLayer {
         report.paused = settled.paused;
         Ok(report)
     }
+}
+
+/// 按核对的结论给各类副本计数。只算算数的副本：被隔离的本来就是有问题的。
+fn count(report: &mut CheckReport, found: &[Found]) {
+    let mut unreachable_at: BTreeSet<LocationId> = BTreeSet::new();
+    for f in found.iter().filter(|f| !f.quarantined) {
+        match f.result {
+            ReplicaCheck::Ok => {
+                report.checked += 1;
+                report.good += 1;
+            }
+            ReplicaCheck::Corrupt => {
+                report.checked += 1;
+                report.corrupt.push((f.object, f.loc));
+            }
+            ReplicaCheck::Missing => {
+                report.checked += 1;
+                report.missing.push((f.object, f.loc));
+            }
+            // 没有接入，或暂时读不出来（离线、超时等）：不下结论。
+            _ => {
+                report.unreachable += 1;
+                unreachable_at.insert(f.loc);
+            }
+        }
+    }
+    report.unreachable_at = unreachable_at.into_iter().collect();
 }

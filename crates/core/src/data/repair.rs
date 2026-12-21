@@ -85,13 +85,21 @@ pub(super) struct Settled {
     pub held: Vec<(ObjectId, LocationId)>,
     /// 这次之后暂停了自动修复的存储位置。
     pub paused: Vec<LocationId>,
+    /// 下结论时副本记录还在的那些核对结论：核对期间被删掉的副本不算。
+    pub found: Vec<Found>,
 }
 
 impl DataLayer {
     /// 按一次做完的核对的结论下结论并修复：先恢复又通过核对的被隔离的副本
     /// （恢复的那份可以当修复用的好副本），再隔离另有好副本的有问题的副本。暂停了自动修复的
     /// 存储位置上的有问题的副本不隔离，记成暂缓修复的副本。
-    pub(super) fn settle(&self, found: &[Found], scope: Scope) -> Result<Settled, DataError> {
+    ///
+    /// 只看副本记录现在还在的结论：核对是从开始时的副本表出发的，期间文件被删除并回收、
+    /// 缓存副本被淘汰、副本被排空或整理换掉的，读的时候已经没有文件，不能算丢失，否则会
+    /// 让存储位置误判为大量丢失，object 误判为丢失。
+    pub(super) fn settle(&self, found: Vec<Found>, scope: Scope) -> Result<Settled, DataError> {
+        let found = self.still_recorded(found)?;
+        let found = found.as_slice();
         let mut out = Settled::default();
         // 每个存储位置这次核对了几份算数的副本、其中丢失几份。
         let confirmed = self.confirmed_replicas()?;
@@ -235,7 +243,23 @@ impl DataLayer {
             }
         }
         self.flush_verified();
+        out.found = found.to_vec();
         Ok(out)
+    }
+
+    /// 去掉副本记录已经不在的结论。
+    fn still_recorded(&self, found: Vec<Found>) -> Result<Vec<Found>, DataError> {
+        self.meta.with(|c| {
+            let mut stmt =
+                c.prepare_cached("SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2")?;
+            let mut out = Vec::with_capacity(found.len());
+            for f in found {
+                if stmt.exists(params![f.object.0.as_slice(), f.loc.0.as_slice()])? {
+                    out.push(f);
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// 把一份这次通过核对的被隔离的副本恢复成算数的副本：先重新读一次确认。返回恢复了没有。
