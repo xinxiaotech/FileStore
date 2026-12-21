@@ -860,3 +860,68 @@ fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now(
     drop(other);
     drop(serve);
 }
+
+/// 刚挂上的几秒内不判断挂载是否还在；这时它已经被外部卸载了，用户再卸载它，结果就是
+/// 它不在了，不该报“卸载失败”、让它留在列表里显示已挂载。
+#[test]
+fn unmounting_a_mount_that_was_just_unmounted_from_outside_succeeds() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let (m1, m2) = (dir.path().join("m1"), dir.path().join("m2"));
+    for m in [&m1, &m2] {
+        std::fs::create_dir(m).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let _fg = mount(&db, &m1);
+    let s = m2.to_str().unwrap();
+    let start = Instant::now();
+    let (ok, text) = run(&["mount", s]);
+    assert!(ok, "{text}");
+    unmount_from_outside(&m2);
+    let (ok, text) = run(&["umount", s]);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "太慢，没有落在刚挂上的那几秒里"
+    );
+    assert!(ok, "{text}");
+    let (_, listed) = run(&["mounts"]);
+    assert!(!listed.contains(s), "{listed}");
+    // 之后照常可以再挂上。
+    let (ok, text) = run(&["mount", s]);
+    assert!(ok, "{text}");
+    assert!(is_mounted(&m2));
+}

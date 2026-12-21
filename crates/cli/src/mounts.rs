@@ -82,6 +82,23 @@ impl Mounts {
         }
     }
 
+    /// 卸载一个挂着的挂载。卸载失败时再看一眼它还在不在：刚挂上的几秒内被外部卸载的，
+    /// 列表还没发现，卸载会因为“没有挂着”而失败；它已经不在了，结果和卸载成功一样，放手。
+    fn take_down(mountpoint: &Path, handle: &mut Option<sys::Handle>) -> Result<(), String> {
+        let Some(h) = handle else {
+            return Ok(());
+        };
+        match sys::unmount(h) {
+            Err(_) if !sys::alive(mountpoint) => {
+                if let Some(h) = handle.take() {
+                    sys::discard(h);
+                }
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
     /// 照记录挂上：挂载点要可用，子目录要还在。
     fn attach(&self, r: &Record) -> Result<sys::Handle, String> {
         sys::check_mountpoint(&r.mountpoint)?;
@@ -138,13 +155,13 @@ impl Mounts {
         let Some(i) = list.iter().position(|e| e.record.mountpoint == mountpoint) else {
             return Err(format!("{} 不是这个服务挂载的", mountpoint.display()));
         };
-        let Some(handle) = &mut list[i].handle else {
+        if list[i].handle.is_none() {
             return Err(format!(
                 "{} 已经被外部卸载，现在没有挂着；可以重新挂载它，或清除它的记录",
                 mountpoint.display()
             ));
-        };
-        sys::unmount(handle).map_err(|e| {
+        }
+        Self::take_down(&mountpoint, &mut list[i].handle).map_err(|e| {
             format!(
                 "卸载 {} 失败：{e}（可能有程序正在使用它，关掉后再试）",
                 mountpoint.display()
@@ -215,9 +232,7 @@ impl Mounts {
         Self::refresh(&mut list);
         let mut failed = Vec::new();
         for mut e in list.drain(..) {
-            if let Some(h) = &mut e.handle
-                && let Err(err) = sys::unmount(h)
-            {
+            if let Err(err) = Self::take_down(&e.record.mountpoint, &mut e.handle) {
                 failed.push(format!("{}：{err}", e.record.mountpoint.display()));
             }
         }
