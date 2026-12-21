@@ -11,8 +11,8 @@ use rusqlite::{OptionalExtension, params};
 use super::resolve::{Segment, resolve};
 use super::writes::Committing;
 use super::{
-    BlobId, DataError, DataLayer, Options, SliceRow, release_unreferenced, require_blob, tile_rows,
-    ts,
+    BlobId, DataError, DataLayer, Options, Purpose, SliceRow, release_unreferenced, require_blob,
+    tile_rows, ts,
 };
 use crate::storage::ObjectId;
 
@@ -177,7 +177,7 @@ impl DataLayer {
         let mut uploaded = Vec::new();
         for (run_start, buf) in &new_data {
             for (chunk_start, chunk) in self.split(*run_start, buf) {
-                uploaded.push(self.upload(id, chunk_start, chunk)?);
+                uploaded.push(self.upload(id, chunk_start, chunk, Purpose::Compact)?);
             }
         }
 

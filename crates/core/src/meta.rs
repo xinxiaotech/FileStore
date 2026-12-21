@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS location(
     created_at INTEGER NOT NULL,
     tags TEXT NOT NULL DEFAULT '',
     desired TEXT NOT NULL DEFAULT 'enabled',
-    drain_fallback INTEGER
+    drain_fallback INTEGER,
+    reserve TEXT
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -214,6 +215,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         )?;
     }
     // 版本 9：暂停了自动修复的存储位置上没有隔离的有问题的副本（`repair_held`），新表由建表建出。
+    // 版本 10：存储位置自己的保留空间（`reserve`），空表示沿用文件系统级的设置；已有的都沿用。
+    if (1..10).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "reserve")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN reserve TEXT")?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -661,6 +669,37 @@ mod version_tests {
             .unwrap();
         // 已有的缓存副本不是备用副本。
         assert_eq!((v, expire, fallback), (SCHEMA_VERSION, Some(5), 0));
+    }
+
+    #[test]
+    fn a_version_9_database_leaves_every_storage_location_on_the_shared_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 9 的 location 表：没有保留空间的列。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                   drain_fallback INTEGER);
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'enabled', NULL);
+                 PRAGMA user_version=9;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, reserve): (i64, Option<String>) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT reserve FROM location", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        // 已有的存储位置没有自己的设置，沿用文件系统级的。
+        assert_eq!((v, reserve), (SCHEMA_VERSION, None));
     }
 
     #[test]

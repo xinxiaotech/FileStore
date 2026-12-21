@@ -80,6 +80,8 @@
 | 预期位置 | `expected_placement` | 策略里描述持久副本的那个副本要求 |
 | 保底份数 | `MinCopies`，字段 `min_copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | 保底份数按哪个存储位置标签的键去重计数 |
+| 保留空间 | `Reserve`，列 `location.reserve`（存储位置自己的设置），`param` 里的键 `reserve`（全局设置）；字段 `reserve`（生效的字节数）、`reserve_setting`（存储位置自己的设置）、`reserve_from`（生效值来自哪一层：`location`、`global`、`builtin`） | 存储位置的可用空间不高于它时不再往那里放新数据；绝对值、占总空间的比例或两者（取较大者） |
+| 触到保留空间 | `reserve_hit` | 存储位置设了保留空间，可用空间已经不高于它 |
 | 备用存储位置 | `fallback_locations`（一个 `Selector`） | 预期位置和写缓存凑不够保底份数时，临时放副本的存储位置；文件系统级设置，默认为空 |
 | 排空时用备用存储位置 | 列 `location.drain_fallback`，字段 `drain_fallback`；命令行 `--no-fallback`、网页接口参数 `no_fallback` 表示不用 | 这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置；只在排空期间记着，默认可以 |
 | 备用副本 | fallback replica，列 `replica.fallback`，字段 `fallback`、`fallback_replica_count`、`fallback_replica_bytes`、`fallback_object_count` | 因为凑不够保底份数而放在备用存储位置上的缓存副本，副本记录上带标记 |

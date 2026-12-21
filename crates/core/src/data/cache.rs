@@ -130,7 +130,8 @@ impl DataLayer {
             quarantined,
         } = self.meta.with(|c| replicas_of(c, object))?;
         let existing: Vec<LocationId> = replicas.iter().map(|r| r.loc).collect();
-        let p = plan_avoiding(&only, &self.view(), &existing, &quarantined);
+        let view = self.room_for(&self.view(), info.stored_size, super::Purpose::Write);
+        let p = plan_avoiding(&only, &view, &existing, &quarantined);
         let expire = Some(ts(self.clock.now().plus(ttl)));
         let mut made = 0;
         for loc in p.add {
