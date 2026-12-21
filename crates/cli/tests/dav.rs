@@ -316,3 +316,20 @@ fn webdav_requires_the_password_when_configured_and_relaxes_host_checks_only_wit
     let out = raw(&b, "");
     assert!(out.starts_with("HTTP/1.1 403"), "{out}");
 }
+
+#[test]
+fn a_chunked_upload_is_refused_instead_of_stored_empty() {
+    let (_dir, db) = setup();
+    let (_server, addr) = start(&db, None);
+    // 不带长度、分块传输的 PUT（例如 `curl -T -`）：要明确拒绝，不能回 201 而存成空文件。
+    let mut s = TcpStream::connect(&addr).unwrap();
+    let head =
+        format!("PUT /dav/c.txt HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(b"e\r\nhello chunked\n\r\n0\r\n\r\n").unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 411"), "{text}");
+    assert_eq!(req(&addr, "GET", "/dav/c.txt", &[], b"").0, 404);
+}
