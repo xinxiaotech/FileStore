@@ -284,12 +284,14 @@ pub(crate) fn start_daemon(
                     Command::Maintain(
                         c @ (MaintainCommand::Check { wait }
                         | MaintainCommand::Reconcile { wait }
-                        | MaintainCommand::Reclaim { wait }),
+                        | MaintainCommand::Reclaim { wait }
+                        | MaintainCommand::Compact { wait }),
                     ) => {
                         use filestore_core::tasks::Kind;
                         let kind = match c {
                             MaintainCommand::Check { .. } => Kind::Check,
                             MaintainCommand::Reconcile { .. } => Kind::Reconcile,
+                            MaintainCommand::Compact { .. } => Kind::Compact,
                             _ => Kind::Reclaim,
                         };
                         crate::commands::run_in_daemon(

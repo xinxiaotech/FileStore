@@ -58,10 +58,10 @@ export function OverviewPage() {
     cacheOnlyBytes: status.cacheOnlyBytes,
     attention,
     locations,
-    // 整理不是后台任务（只在刷出之后顺带做），没有状态可给，视图标“未实现”。调和和回收的状态读到之前先空着。
+    // 整理在刷出之后顺带做，另外可以在任务页手动整理（后台任务）。各项的状态读到之前先空着。
     tasks: [
       { label: '调和', value: tasks ? taskStateText(tasks, 'reconcile', now) : '' },
-      { label: '整理' },
+      { label: '整理', value: tasks ? (tasks.running.some((t) => t.task === 'compact') ? taskStateText(tasks, 'compact', now) : '刷出之后顺带做') : '' },
       { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (tasks.pendingDeleteCount > 0 ? `，待删 ${tasks.pendingDeleteCount.toLocaleString()} 项` : '') : '' },
       { label: '上次检查', value: lastCheckText(status.lastCheck, now) },
     ],

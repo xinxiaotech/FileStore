@@ -48,8 +48,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
         {run('replan', '重新规划')}
-        <Pending state="未实现">手动整理</Pending>
-        <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
+        {run('compact', '整理')}
       </PageHead>
       <div className="stack">
         <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>{running.length > 0 && running.every((t) => t.paused) ? '全部继续' : '全部暂停'}</button>}>

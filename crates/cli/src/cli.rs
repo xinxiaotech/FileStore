@@ -310,6 +310,12 @@ pub enum MaintainCommand {
         #[command(flatten)]
         wait: NoWait,
     },
+    /// 整理整个文件系统：达到触发条件的 tile 合并成互不重叠的完整 object（和刷出之后顺带做的
+    /// 一样，只是看遍所有 tile）。serve 或 mount 在运行时交给它作为后台任务执行
+    Compact {
+        #[command(flatten)]
+        wait: NoWait,
+    },
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),

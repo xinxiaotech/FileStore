@@ -17,7 +17,8 @@ use std::time::Duration;
 use rusqlite::params;
 
 use crate::data::{
-    CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport, ResumeReport,
+    CheckReport, CompactReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport,
+    ResumeReport,
 };
 use crate::meta::Meta;
 
@@ -37,6 +38,8 @@ pub enum Kind {
     Recheck,
     /// 一轮定期检查：常驻进程核对到期的副本，按检查的规则修复。
     PeriodicCheck,
+    /// 手动整理：整理整个文件系统里达到触发条件的 tile。
+    Compact,
 }
 
 impl Kind {
@@ -49,6 +52,7 @@ impl Kind {
             "resume-repair" => Kind::ResumeRepair,
             "recheck" => Kind::Recheck,
             "periodic-check" => Kind::PeriodicCheck,
+            "compact" => Kind::Compact,
             _ => return None,
         })
     }
@@ -62,6 +66,7 @@ impl Kind {
             Kind::ResumeRepair => "resume-repair",
             Kind::Recheck => "recheck",
             Kind::PeriodicCheck => "periodic-check",
+            Kind::Compact => "compact",
         }
     }
 
@@ -76,6 +81,7 @@ impl Kind {
             (Kind::ResumeRepair, _) => "照常修复",
             (Kind::Recheck, _) => "读到损坏之后的核对",
             (Kind::PeriodicCheck, _) => "定期检查",
+            (Kind::Compact, _) => "整理",
         }
     }
 
@@ -93,6 +99,7 @@ impl Kind {
             Kind::Reclaim => 1,
             Kind::Evict => 2,
             Kind::Check | Kind::ResumeRepair | Kind::Recheck | Kind::PeriodicCheck => 3,
+            Kind::Compact => 4,
         }
     }
 }
@@ -403,6 +410,7 @@ pub enum Report {
     Recheck(CheckReport),
     /// 一轮定期检查，做完时已经修复。
     PeriodicCheck(CheckReport),
+    Compact(CompactReport),
 }
 
 impl Report {
@@ -414,6 +422,7 @@ impl Report {
             Report::Evict(r) => r.cancelled,
             Report::Check(r) | Report::Recheck(r) | Report::PeriodicCheck(r) => r.cancelled,
             Report::ResumeRepair(r) => r.cancelled,
+            Report::Compact(r) => r.cancelled,
         }
     }
 
@@ -430,6 +439,7 @@ impl Report {
             Report::PeriodicCheck(r) => r.checked + r.unreachable > 0,
             Report::ResumeRepair(r) => r.checked > 0,
             Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
+            Report::Compact(r) => r.compacted + r.failed > 0,
         }
     }
 
@@ -496,6 +506,20 @@ impl Report {
                     format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len())
                 },
                 paused_note(r)
+            ),
+            Report::Compact(r) => format!(
+                "{cancelled}整理：看了 {} 个 tile，整理了 {}{}{}",
+                r.checked,
+                r.compacted,
+                if r.conflicts > 0 {
+                    format!("，{} 个整理期间有写入、这次放弃", r.conflicts)
+                } else {
+                    String::new()
+                },
+                match &r.first_error {
+                    Some(e) => format!("，{} 个没整理成（{e}）", r.failed),
+                    None => String::new(),
+                }
             ),
             Report::ResumeRepair(r) => format!(
                 "{cancelled}照常修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
@@ -1259,6 +1283,7 @@ pub fn execute(
         Kind::Check => Report::Check(layer.check_with(&mut track)?),
         Kind::Recheck => Report::Recheck(layer.recheck_suspects_with(&mut track)?),
         Kind::PeriodicCheck => Report::PeriodicCheck(layer.periodic_check_with(&mut track)?),
+        Kind::Compact => Report::Compact(layer.compact_all_with(&mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }

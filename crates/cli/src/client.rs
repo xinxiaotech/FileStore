@@ -68,11 +68,13 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
         Command::Maintain(
             c @ (MaintainCommand::Check { wait }
             | MaintainCommand::Reconcile { wait }
-            | MaintainCommand::Reclaim { wait }),
+            | MaintainCommand::Reclaim { wait }
+            | MaintainCommand::Compact { wait }),
         ) => {
             let name = match c {
                 MaintainCommand::Check { .. } => "check",
                 MaintainCommand::Reconcile { .. } => "reconcile",
+                MaintainCommand::Compact { .. } => "compact",
                 _ => "reclaim",
             };
             let mut v = vec!["maintain".to_string(), name.into()];

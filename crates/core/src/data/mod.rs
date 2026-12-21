@@ -37,7 +37,7 @@ use crate::util::random16;
 
 pub use cache::EvictReport;
 pub use check::{CheckReport, LastCheck, PeriodicDue};
-pub use compact::CompactOutcome;
+pub use compact::{CompactOutcome, CompactReport};
 pub use error::DataError;
 use extents::Extents;
 pub use inspect::{

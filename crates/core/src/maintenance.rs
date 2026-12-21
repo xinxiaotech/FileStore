@@ -125,7 +125,7 @@ fn mark(st: &mut Wanted, kind: Kind) {
         Kind::Evict => st.evict = true,
         Kind::Reclaim => st.reclaim = true,
         Kind::Recheck => st.recheck = true,
-        Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck => {}
+        Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck | Kind::Compact => {}
     }
 }
 
@@ -160,7 +160,9 @@ impl Maintainer {
                     Kind::Evict => st.evict = true,
                     Kind::Reclaim => st.reclaim = true,
                     Kind::Recheck => st.recheck = true,
-                    Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck => return,
+                    Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck | Kind::Compact => {
+                        return;
+                    }
                 }
                 shared.cv.notify_all();
             })));
@@ -361,9 +363,10 @@ impl Maintainer {
                             Ok(
                                 Report::Check(_)
                                 | Report::ResumeRepair(_)
-                                | Report::PeriodicCheck(_),
+                                | Report::PeriodicCheck(_)
+                                | Report::Compact(_),
                             ) => {
-                                unreachable!("这个线程不做检查")
+                                unreachable!("这个线程不做检查和整理")
                             }
                             Err(e) => Event::Failed(format!("{what}：{e}")),
                         });

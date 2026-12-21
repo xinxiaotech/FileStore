@@ -16,6 +16,21 @@ use super::{
 };
 use crate::storage::ObjectId;
 
+/// 手动整理整个文件系统的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    /// 看过的 tile 数。
+    pub checked: usize,
+    /// 整理了的 tile 数。
+    pub compacted: usize,
+    /// 整理期间被改动、这次放弃了的 tile 数（下次再整理）。
+    pub conflicts: usize,
+    /// 没整理成的 tile 数（例如需要的存储位置离线），和其中一个的原因。
+    pub failed: usize,
+    pub first_error: Option<String>,
+    pub cancelled: bool,
+}
+
 /// 一次整理的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactOutcome {
@@ -263,6 +278,49 @@ impl DataLayer {
         // 版本冲突时没有提交：新 object 作废，它们还在后台写的副本也不记。
         committing.finish(matches!(outcome, Ok(CompactOutcome::Compacted)));
         outcome
+    }
+
+    /// 手动整理：看一遍整个文件系统里有 slice 的 tile，达到触发条件、整理之后会更好的就整理
+    /// （和刷出之后顺带做的一样）。每看一个 tile 之前调用 `progress(已看的个数, 总数)`，它返回
+    /// 假就在两个 tile 之间停下。一个 tile 没整理成不影响别的。
+    pub fn compact_all_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CompactReport, DataError> {
+        let tiles: Vec<(BlobId, u64)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT blob_id, tile_idx FROM slice ORDER BY blob_id, tile_idx",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (b, t) = row?;
+                v.push((BlobId(super::to16(b)?), t as u64));
+            }
+            Ok(v)
+        })?;
+        let mut report = CompactReport::default();
+        let total = tiles.len();
+        for (done, (id, tile)) in tiles.into_iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                break;
+            }
+            report.checked += 1;
+            match self.compact_tile(id, tile, false) {
+                Ok(CompactOutcome::Compacted) => report.compacted += 1,
+                Ok(CompactOutcome::Conflict) => report.conflicts += 1,
+                Ok(_) => {}
+                // 看的时候还在、现在已经删掉的 blob：不算没整理成。
+                Err(DataError::BlobNotFound) => {}
+                Err(e) => {
+                    report.failed += 1;
+                    report.first_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// 整理一个 blob 里所有 slice 的 tile，返回实际整理了几个。

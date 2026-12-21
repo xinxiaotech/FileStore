@@ -1231,6 +1231,13 @@ fn commands_coexist_with_a_running_serve() {
     let o = run(&["maintain", "reconcile"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(text(&o).contains("个 object：复制 "), "{}", text(&o));
+    let o = run(&["maintain", "compact"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("整理（任务 ") && text(&o).contains("整理：看了 "),
+        "{}",
+        text(&o)
+    );
     let o = run(&["maintain", "reclaim", "--no-wait"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(
@@ -1309,6 +1316,13 @@ fn commands_coexist_with_a_running_serve() {
     let o = run(&["maintain", "check", "--no-wait"]);
     assert!(
         !o.status.success() && text(&o).contains("--no-wait 只在"),
+        "{}",
+        text(&o)
+    );
+    // 没有常驻进程时直接整理。
+    let o = run(&["maintain", "compact"]);
+    assert!(
+        o.status.success() && text(&o).contains("整理：看了 "),
         "{}",
         text(&o)
     );

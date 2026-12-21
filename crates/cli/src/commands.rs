@@ -31,6 +31,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                     | MaintainCommand::Check { .. }
                     | MaintainCommand::Reconcile { .. }
                     | MaintainCommand::Reclaim { .. }
+                    | MaintainCommand::Compact { .. }
             )
     ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
@@ -58,7 +59,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     if let Command::Maintain(
         MaintainCommand::Check { wait }
         | MaintainCommand::Reconcile { wait }
-        | MaintainCommand::Reclaim { wait },
+        | MaintainCommand::Reclaim { wait }
+        | MaintainCommand::Compact { wait },
     ) = &cli.command
         && wait.no_wait
     {
@@ -568,6 +570,7 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
         Kind::Check => "份副本",
         Kind::ResumeRepair => "份暂缓修复的副本",
         Kind::Recheck | Kind::PeriodicCheck => "份副本",
+        Kind::Compact => "个 tile",
     }
 }
 
@@ -910,6 +913,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     c.protected_note()
                 );
             }
+        }
+        MaintainCommand::Compact { .. } => {
+            let layer = open_layer(db, Need::Data)?;
+            let r = layer
+                .compact_all_with(&mut |_, _| true)
+                .map_err(|e| e.to_string())?;
+            println!("{}", filestore_core::tasks::Report::Compact(r).message());
         }
         MaintainCommand::Reconcile { .. } => {
             let layer = open_layer(db, Need::Data)?;
