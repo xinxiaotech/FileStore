@@ -124,7 +124,7 @@ export const oldDisk: LocationInfo = {
   observed: 'online',
   progress: { label: '已搬走 53 / 86 GiB', percent: 62 },
   drainFallback: true,
-  drainHeld: { count: 0, bytes: 0 },
+  drainProtected: { count: 0, bytes: 0 },
   // 搬不了的 15 GiB 另一份在 Seagate 上，新的一份要放到别的盘，只剩离线的 WD-8T。
   tasks: ['排空：40 MiB/s，能搬的还剩 18 GiB，约 8 分', '另有 15 GiB 搬不了：要放到 Seagate 以外的机械硬盘，现在只有离线的外置盘 WD-8T。让它上线，或启用新的机械硬盘。'],
   total: 500 * GiB,
@@ -140,7 +140,7 @@ export const oldDiskHeld: LocationInfo = {
   ...oldDisk,
   progress: { label: '还有 2,140 份副本没搬走（其中 2,140 份为保底份数留着）', percent: 83 },
   drainFallback: false,
-  drainHeld: { count: 2_140, bytes: 15 * GiB },
+  drainProtected: { count: 2_140, bytes: 15 * GiB },
   tasks: [],
   objectCount: 2_140,
   bytes: 15 * GiB,

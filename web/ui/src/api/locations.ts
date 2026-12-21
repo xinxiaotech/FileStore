@@ -42,7 +42,7 @@ export interface ApiLocation {
  */
 export function toLocationInfo(l: ApiLocation): LocationInfo {
   const draining = l.desired === 'drained' && l.replicaCount > 0
-  const held = l.protectedCount ?? 0
+  const protectedCount = l.protectedCount ?? 0
   return {
     id: l.id,
     name: l.name,
@@ -50,9 +50,9 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     tags: l.tags,
     desired: l.desired,
     observed: l.attached && l.online ? 'online' : 'offline',
-    progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${held > 0 ? `（其中 ${held.toLocaleString()} 份为保底份数留着）` : ''}`, percent: null } : undefined,
+    progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${protectedCount > 0 ? `（其中 ${protectedCount.toLocaleString()} 份为保底份数留着）` : ''}`, percent: null } : undefined,
     drainFallback: l.drainFallback ?? undefined,
-    drainHeld: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
+    drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
     total: l.total,
     free: l.free,
     reserve: null,
