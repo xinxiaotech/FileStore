@@ -252,3 +252,84 @@ fn a_cancelled_file_check_repairs_nothing() {
     assert_eq!((r.missing, r.quarantined), (1, 0));
     assert!(m.quarantined().is_empty());
 }
+
+#[test]
+fn resuming_repair_quarantines_the_held_replicas_and_lifts_the_pause() {
+    let m = Multi::new(2, copies(2));
+    let (_, _, objs) = objects(&m, 12);
+    let a = lid(0);
+    let files = remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // 用户照常修复之前，有两份又回来了：重新读通过的不隔离。
+    put_back(&m, a, files.into_iter().take(2).collect());
+    let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
+    assert_eq!((r.checked, r.repaired, r.fine), (12, 10, 2));
+    assert_eq!((r.unrepairable, r.unreachable, r.cancelled), (0, 0, false));
+    assert!(r.changed_replicas());
+    assert_eq!(m.quarantined().len(), 10);
+    assert!(m.layer.repair_pauses().unwrap().is_empty());
+    // 调和从 B 补齐；之后的检查不再暂停。
+    m.layer.reconcile().unwrap();
+    let r = m.layer.check().unwrap();
+    assert!(r.paused.is_empty() && r.missing.is_empty() && r.lost.is_empty());
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn resuming_repair_on_an_unreachable_location_keeps_the_pause() {
+    let m = Multi::new(2, copies(2));
+    let (_, _, objs) = objects(&m, 12);
+    let a = lid(0);
+    remove_files(&m, a, &objs);
+    m.layer.check().unwrap();
+    m.set_offline(0, true);
+    let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
+    assert_eq!((r.unreachable, r.repaired), (12, 0));
+    assert!(!r.changed_replicas());
+    assert_eq!(m.layer.repair_pauses().unwrap()[0].missing, 12);
+    assert!(m.quarantined().is_empty());
+}
+
+#[test]
+fn a_cancelled_resume_keeps_the_rest_held() {
+    let m = Multi::new(2, copies(2));
+    let (_, _, objs) = objects(&m, 12);
+    let a = lid(0);
+    remove_files(&m, a, &objs);
+    m.layer.check().unwrap();
+    let r = m
+        .layer
+        .resume_repair_with(a, &mut |done, _| done < 3)
+        .unwrap();
+    assert!(r.cancelled);
+    assert_eq!((r.checked, r.repaired), (3, 3));
+    assert_eq!(m.layer.repair_pauses().unwrap()[0].missing, 9);
+}
+
+#[test]
+fn replicas_with_no_other_copy_are_called_lost_after_resuming_and_do_not_pause_again() {
+    // 每个 object 只有一份：一个存储位置丢了一大片，暂停；用户确认之后照常修复。
+    let m = Multi::new(1, copies(1));
+    let (_, _, objs) = objects(&m, 12);
+    let a = lid(0);
+    let files = remove_files(&m, a, &objs);
+    let r = m.layer.check().unwrap();
+    assert_eq!(r.paused, vec![a]);
+    assert!(r.lost.is_empty(), "暂停时不判为丢失");
+    let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
+    assert_eq!((r.repaired, r.unrepairable), (0, 12), "最后一份不隔离");
+    assert!(!r.changed_replicas());
+    assert!(m.layer.repair_pauses().unwrap().is_empty());
+    assert!(m.quarantined().is_empty());
+    // 已确认丢失的不再计入大量丢失：下一次检查按平常的规则判为丢失。
+    let r = m.layer.check().unwrap();
+    assert!(r.paused.is_empty());
+    assert_eq!(r.lost.len(), 12);
+    // 后来文件又找回来了：通过核对，不再是确认丢失的。再丢一次又会暂停。
+    let again = files.clone();
+    put_back(&m, a, files);
+    let r = m.layer.check().unwrap();
+    assert!(r.lost.is_empty() && r.missing.is_empty());
+    remove_files(&m, a, &again.iter().map(|(o, _)| *o).collect::<Vec<_>>());
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+}

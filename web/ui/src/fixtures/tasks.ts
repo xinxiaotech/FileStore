@@ -137,7 +137,7 @@ export const tasksLoss: FullTasks = {
 export const tasksPaused: FullTasks = {
   ...tasksIdle,
   check: { ...tasksIdle.check, good: 522_341, missing: 12_480, at: NOW - 3600_000 },
-  repairPaused: [{ location: '网盘', missing: 12_480 }],
+  repairPaused: [{ location: '网盘', missing: 12_480, corrupt: 0 }],
 }
 
 /** 加速模式已开：延迟落盘。 */

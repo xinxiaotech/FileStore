@@ -345,12 +345,14 @@ pub(crate) fn print_tasks(
         (Kind::Reclaim, _) => "回收",
         (Kind::Evict, _) => "淘汰缓存",
         (Kind::Check, _) => "完整性检查",
+        (Kind::ResumeRepair, _) => "照常修复",
     };
     let unit = |k: Kind| match k {
         Kind::Reconcile => "个 object",
         Kind::Reclaim => "项到期的待删除",
         Kind::Evict => "份过期的缓存副本",
         Kind::Check => "份副本",
+        Kind::ResumeRepair => "份暂缓修复的副本",
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",
@@ -464,13 +466,14 @@ pub(crate) fn print_tasks(
         }
     }
     for p in layer.repair_pauses().map_err(|e| e.to_string())? {
+        let name = names
+            .get(&p.location)
+            .map_or("已移除的存储位置", |n| n.as_str());
         w(
             out,
             format!(
-                "暂停了自动修复：{}（{}发现 {} 份副本丢失、{} 份损坏，没有隔离）",
-                names
-                    .get(&p.location)
-                    .map_or("已移除的存储位置", |n| n.as_str()),
+                "暂停了自动修复：{name}（{}发现 {} 份副本丢失、{} 份损坏，没有隔离）。\
+                 修好路径或挂载后重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
                 ago(now, p.found_at),
                 p.missing,
                 p.corrupt
@@ -591,7 +594,8 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
                 println!(
                     "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
-                     这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查",
+                     这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查；\
+                     确认真的丢了，用 maintain resume-repair {name} 照常修复",
                     p.missing, p.corrupt
                 );
             }
@@ -613,6 +617,43 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
         }
         MaintainCommand::Quarantine(c) => quarantine(db, c)?,
+        MaintainCommand::ResumeRepair { location } => {
+            let o = open_all(db, Need::Data)?;
+            let id = locations::list(&o.meta)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|l| l.name == location)
+                .map(|l| l.id)
+                .ok_or_else(|| format!("没有名为 {location} 的存储位置"))?;
+            if !o.layer.repair_paused_at(id).map_err(|e| e.to_string())? {
+                return Err(format!("{location} 没有暂停自动修复"));
+            }
+            let r = o
+                .layer
+                .resume_repair_with(id, &mut |_, _| true)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "照常修复 {location}：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
+                r.checked, r.repaired, r.fine, r.unrepairable, r.unreachable
+            );
+            if r.unreachable > 0 {
+                println!(
+                    "接入不上的副本仍然暂缓修复，{location} 仍然暂停自动修复：等它能访问后再照常修复"
+                );
+            }
+            if r.changed_replicas() {
+                let c = o.layer.reconcile().map_err(|e| e.to_string())?;
+                println!(
+                    "调和：检查 {} 个 object，复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
+                    c.checked,
+                    c.copied,
+                    c.removed,
+                    c.unsatisfied,
+                    c.failed,
+                    c.protected_note()
+                );
+            }
+        }
         MaintainCommand::Reconcile => {
             let layer = open_layer(db, Need::Data)?;
             let r = layer.reconcile().map_err(|e| e.to_string())?;

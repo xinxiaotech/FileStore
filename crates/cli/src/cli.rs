@@ -245,6 +245,14 @@ pub enum MaintainCommand {
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),
+    /// 照常修复一个暂停了自动修复的存储位置（它一次丢失了大量副本）：确认那些副本真的丢了之后用。
+    /// 它上面暂缓修复的副本按修复的规则处理：重新读一遍，这个 object 另有一份当下通过的副本才隔离；
+    /// 然后解除暂停，接着调和。路径或挂载出了问题的，应该先修好再重新检查
+    ResumeRepair {
+        /// 存储位置的名字
+        #[arg(value_name = "存储位置")]
+        location: String,
+    },
 }
 
 #[derive(Subcommand)]

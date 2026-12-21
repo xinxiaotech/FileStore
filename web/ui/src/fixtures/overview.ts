@@ -39,6 +39,7 @@ export const overviewBusy: OverviewData = {
       detail: '剩余 48 GiB，低于保留的 50 GiB，暂时不再放入新数据；读和删除不受影响。它是第 4 条绑定（用途=录制）的写缓存，这期间录制的文件直接写持久副本，会慢一些。',
       action: { label: '调整', page: 'locations' },
     },
+    { level: 'warn', title: 'Seagate 一次丢失了大量副本，已暂停对它的自动修复', detail: '它上面 1,204 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页照常修复。', action: { label: '查看', page: 'tasks' } },
     { level: 'warn', title: '完整性检查发现 3 份副本损坏，已自动隔离', detail: '它们的 object 另有好副本，调和器在补齐。其中 1 份要先删除被隔离的副本，才能在原来的存储位置补一份，在那之前这个文件副本不足。', action: { label: '去处理', page: 'tasks' } },
   ],
   locations: mixed.slice(0, 5),

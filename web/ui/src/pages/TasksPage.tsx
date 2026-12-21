@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, getEvents, getQuarantine, getTasks, nextRun, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type ScheduledTaskInfo, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, getEvents, getQuarantine, getTasks, nextRun, resumeRepair, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type ScheduledTaskInfo, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
@@ -25,6 +25,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   },
   reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: { name: '回收', desc: (every) => `常驻进程每 ${every}一次：物理删除已到期的旧数据` } },
   evict: { name: '淘汰缓存', desc: '移走过期的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份过期的缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次：移走过期的缓存副本` } },
+  'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
 /** 任务在页面上的名字：常驻进程自己发起的调和叫“调和”，手动开始的叫“重新规划”。 */
@@ -123,7 +124,7 @@ export function TasksPage() {
     queued: 0,
     // 常驻进程定期做、现在没在做的任务，各一句下次什么时候做。
     idle: (list?.scheduled ?? []).filter((s) => !list?.running.some((t) => t.task === s.task)).map((s) => `${taskName(s.task, 'auto')}：${nextRun(s, app.now)}`),
-    repairPaused: [],
+    repairPaused: (list?.repairPaused ?? []).map((p) => ({ location: p.location, missing: p.missing, corrupt: p.corrupt })),
     events: events.data,
     // 读到之前（或读不到时）当作没有，不显示这一块。
     quarantined: quarantine.data?.copies ?? [],
@@ -185,6 +186,22 @@ export function TasksPage() {
   }
   const deletingSummary = deleting && quarantine.data && (deleting.which === 'all' ? quarantine.data.total : summarize(quarantine.data.copies.filter((q) => deleting.which.includes(q.id))))
 
+  // 照常修复：请求发出去、任务还没出现在列表里时不重复发。
+  const resuming = useRef(new Set<string>())
+  const onResumeRepair = (location: string) => {
+    if (resuming.current.has(location) || list?.running.some((t) => t.task === 'resume-repair')) return
+    resuming.current.add(location)
+    resumeRepair(location)
+      .then(
+        (id) => {
+          mine.add(id)
+          tasks.reload()
+        },
+        (e: unknown) => app.notify('bad', `没能照常修复 ${location}：${errorText(e)}`),
+      )
+      .finally(() => resuming.current.delete(location))
+  }
+
   const onTask = (id: string, action: 'pause' | 'limit' | 'cancel') => {
     if (action !== 'cancel') return notImplemented('暂停或限速后台任务')
     cancelTask(Number(id)).then(tasks.reload, (e: unknown) => {
@@ -201,10 +218,10 @@ export function TasksPage() {
       busy={busy}
       onMaintain={onMaintain}
       onTask={onTask}
+      onDeleteQuarantined={(which) => setDeleting({ which })}
+      onResumeRepair={onResumeRepair}
       // 下面这些操作对应的区块现在都标着“未实现”或“待决定”，按钮出不来；留着是为了后端有了之后只改这里。
       onPauseAll={() => notImplemented('暂停全部后台任务')}
-      onDeleteQuarantined={(which) => setDeleting({ which })}
-      onResumeRepair={() => notImplemented('恢复自动修复')}
       onBoost={() => notImplemented('加速模式')}
       onOpenFile={(path) => navigate('file', path.split('/').filter(Boolean))}
     />

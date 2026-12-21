@@ -130,7 +130,7 @@ impl Maintainer {
                     Kind::Reconcile => st.reconcile = true,
                     Kind::Evict => st.evict = true,
                     Kind::Reclaim => st.reclaim = true,
-                    Kind::Check => return,
+                    Kind::Check | Kind::ResumeRepair => return,
                 }
                 shared.cv.notify_all();
             })));
@@ -303,7 +303,7 @@ impl Maintainer {
                             Ok(Report::Reconcile(r)) => Event::Reconciled(r),
                             Ok(Report::Evict(r)) => Event::Evicted(r),
                             Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
-                            Ok(Report::Check(_)) => {
+                            Ok(Report::Check(_) | Report::ResumeRepair(_)) => {
                                 unreachable!("维护循环不做检查")
                             }
                             Err(e) => Event::Failed(format!("{what}：{e}")),

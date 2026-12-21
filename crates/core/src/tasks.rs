@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::data::{CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport};
+use crate::data::{
+    CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport, ResumeReport,
+};
 
 /// 留多少条已经结束的任务。
 const KEEP_FINISHED: usize = 20;
@@ -22,6 +24,8 @@ pub enum Kind {
     Reclaim,
     Evict,
     Check,
+    /// 照常修复一个暂停了自动修复的存储位置。要指定存储位置，不经 [`execute`] 执行。
+    ResumeRepair,
 }
 
 impl Kind {
@@ -31,6 +35,7 @@ impl Kind {
             "reclaim" => Kind::Reclaim,
             "evict" => Kind::Evict,
             "check" => Kind::Check,
+            "resume-repair" => Kind::ResumeRepair,
             _ => return None,
         })
     }
@@ -41,16 +46,17 @@ impl Kind {
             Kind::Reclaim => "reclaim",
             Kind::Evict => "evict",
             Kind::Check => "check",
+            Kind::ResumeRepair => "resume-repair",
         }
     }
 
-    /// 同一组的任务不同时跑。
+    /// 同一组的任务不同时跑：照常修复和检查都会隔离副本、改暂停的状态，算一组。
     fn group(self) -> u8 {
         match self {
             Kind::Reconcile => 0,
             Kind::Reclaim => 1,
             Kind::Evict => 2,
-            Kind::Check => 3,
+            Kind::Check | Kind::ResumeRepair => 3,
         }
     }
 }
@@ -153,6 +159,7 @@ pub enum Report {
     Evict(EvictReport),
     /// 检查，做完时已经修复。
     Check(CheckReport),
+    ResumeRepair(ResumeReport),
 }
 
 impl Report {
@@ -163,6 +170,7 @@ impl Report {
             Report::Reclaim(r) => r.cancelled,
             Report::Evict(r) => r.cancelled,
             Report::Check(r) => r.cancelled,
+            Report::ResumeRepair(r) => r.cancelled,
         }
     }
 
@@ -174,12 +182,18 @@ impl Report {
             Report::Reclaim(r) => r.removed > 0,
             Report::Evict(r) => r.evicted > 0,
             Report::Check(_) => true,
+            Report::ResumeRepair(r) => r.checked > 0,
         }
     }
 
     /// 做完之后要马上调和：检查隔离或恢复了副本，要补齐或移除多余的副本。
     pub fn wants_reconcile(&self) -> bool {
-        matches!(self, Report::Check(r) if !r.cancelled && r.changed_replicas())
+        match self {
+            Report::Check(r) => !r.cancelled && r.changed_replicas(),
+            // 取消之前隔离了的也要补。
+            Report::ResumeRepair(r) => r.changed_replicas(),
+            _ => false,
+        }
     }
 
     /// 给人看的一句话。
@@ -210,6 +224,10 @@ impl Report {
                     String::new()
                 },
                 paused_note(r)
+            ),
+            Report::ResumeRepair(r) => format!(
+                "{cancelled}照常修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
+                r.checked, r.repaired, r.fine, r.unrepairable, r.unreachable
             ),
         }
     }
@@ -464,6 +482,9 @@ pub fn execute(
         Kind::Reclaim => Report::Reclaim(layer.reclaim_with(&mut track)?),
         Kind::Evict => Report::Evict(layer.evict_expired_with(&mut track)?),
         Kind::Check => Report::Check(layer.check_with(&mut track)?),
+        Kind::ResumeRepair => {
+            return Err(DataError::Invalid("照常修复要指定存储位置".into()));
+        }
     };
     if let (Some(n), false) = (total, report.cancelled()) {
         // 做完了，这时要求取消已经不起作用。
@@ -614,6 +635,25 @@ mod tests {
             .unwrap()
             .end(&check(2, false));
         assert_eq!(*asked.lock().unwrap(), [Kind::Reconcile]);
+        // 照常修复隔离了副本的（取消之前隔离的也算）也要马上调和。
+        let resume = |repaired, cancelled| {
+            Ok(Report::ResumeRepair(ResumeReport {
+                checked: 3,
+                repaired,
+                cancelled,
+                ..Default::default()
+            }))
+        };
+        tasks
+            .begin(Kind::ResumeRepair, Origin::Manual)
+            .unwrap()
+            .end(&resume(0, false));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        tasks
+            .begin(Kind::ResumeRepair, Origin::Manual)
+            .unwrap()
+            .end(&resume(1, true));
+        assert_eq!(*asked.lock().unwrap(), [Kind::Reconcile, Kind::Reconcile]);
         tasks.set_requester(None);
         assert!(!tasks.request(Kind::Reconcile));
     }

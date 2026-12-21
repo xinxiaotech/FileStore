@@ -98,7 +98,9 @@ export function summarize(copies: QuarantinedCopy[]): QuarantineSummary {
 /** 一个存储位置一次出现大量丢失，自动修复暂停：多半是挂载或路径出了问题。 */
 export interface RepairPause {
   location: string
+  /** 没有隔离的（暂缓修复的）副本里丢失和损坏的份数。 */
   missing: number
+  corrupt: number
 }
 
 export type BoostLevel = 'none' | 'delay' | 'memory'

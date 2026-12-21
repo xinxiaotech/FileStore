@@ -8,8 +8,13 @@ use filestore_core::tasks::{Busy, Kind, NotRunning, Origin, execute};
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, json, need_post, ok, param};
 
+/// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`。
 pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
-    Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))
+    match Kind::parse(param(req, "task")?) {
+        Some(Kind::ResumeRepair) => Err(bad("照常修复要指定存储位置，用 /api/repair/resume")),
+        Some(k) => Ok(k),
+        None => Err(bad("未知任务")),
+    }
 }
 
 const BUSY: &str = "这个任务已经在进行，等它结束";
@@ -91,7 +96,7 @@ pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
 }
 
 /// 进行中的任务、最近结束的任务（旧的在前）、常驻进程定期做的任务的安排、待删除表里的
-/// 记录数和上次检查的结果。
+/// 记录数、上次检查的结果和暂停了自动修复的存储位置。
 /// `origin` 是谁发起的：`manual` 手动开始，`auto` 常驻进程自己发起。
 pub(crate) fn list(svc: &Services) -> R {
     let running = svc
@@ -156,6 +161,7 @@ pub(crate) fn list(svc: &Services) -> R {
                     .to_string(),
             ),
             ("last_check", last_check),
+            ("repair_paused", crate::repair_api::paused_json(svc)?),
         ]),
     ))
 }

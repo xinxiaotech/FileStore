@@ -1,6 +1,6 @@
 import { get } from '../api'
 import { span } from '../format'
-import type { LastCheckInfo } from './tasks'
+import type { LastCheckInfo, RepairPauseInfo } from './tasks'
 
 /** 常驻进程和文件系统的整体状态（`/api/status`）。 */
 export interface Status {
@@ -44,6 +44,8 @@ export interface Status {
   lastCheck: LastCheckInfo | null
   /** 现在被隔离、还没删除的副本数。 */
   quarantinedCount: number
+  /** 暂停了自动修复的存储位置。 */
+  repairPaused: RepairPauseInfo[]
 }
 
 export const getStatus = () => get<Status>('/api/status')

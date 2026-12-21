@@ -11,6 +11,11 @@
 //! 出了问题：暂停对它的自动修复。暂停期间它上面有问题的副本（丢失的和损坏的）都不隔离，记成
 //! 暂缓修复的副本（`repair_held` 表），等用户照常修复或者重新检查；它上面丢失的副本也不让
 //! object 被判为丢失。暂停的状态就是这张表：存储位置上有还算数的暂缓修复的副本，就是暂停着。
+//!
+//! 照常修复之后没能修复的副本（这个 object 没有另一份当下通过的副本）在表里记成“已确认”
+//! （`CONFIRMED`）：用户已经确认它们真的丢了，它们不再计入大量丢失的判定，也不再暂缓修复，
+//! 按平常的规则下结论；它们又通过核对时这一条去掉。否则只有一份副本的 object 丢了一大片时，
+//! 照常修复之后的下一次检查又会暂停。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -20,6 +25,9 @@ use super::quarantine::QuarantineReason;
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, replica_locations, to16, ts};
 use crate::storage::{LocationId, ObjectId};
+
+/// `repair_held` 里照常修复之后没能修复、用户已确认丢失的副本的标记（放在 reason 列）。
+const CONFIRMED: &str = "confirmed";
 
 /// 一次检查里一个存储位置上至少丢失这么多份副本，才可能算大量丢失。初值，是推测。
 pub const PAUSE_MIN_MISSING: usize = 10;
@@ -86,8 +94,10 @@ impl DataLayer {
     pub(super) fn settle(&self, found: &[Found], scope: Scope) -> Result<Settled, DataError> {
         let mut out = Settled::default();
         // 每个存储位置这次核对了几份算数的副本、其中丢失几份。
+        let confirmed = self.confirmed_replicas()?;
+        let is_confirmed = |f: &Found| confirmed.contains(&(f.object, f.loc));
         let mut per_loc: BTreeMap<LocationId, (usize, usize)> = BTreeMap::new();
-        for f in found.iter().filter(|f| !f.quarantined) {
+        for f in found.iter().filter(|f| !f.quarantined && !is_confirmed(f)) {
             let entry = per_loc.entry(f.loc).or_default();
             match f.result {
                 ReplicaCheck::Ok | ReplicaCheck::Corrupt => entry.0 += 1,
@@ -118,7 +128,7 @@ impl DataLayer {
         };
         let held: Vec<&Found> = found
             .iter()
-            .filter(|f| bad(f) && paused.contains(&f.loc))
+            .filter(|f| bad(f) && paused.contains(&f.loc) && !is_confirmed(f))
             .collect();
         let now = ts(self.clock.now());
         self.meta.with(|c| {
@@ -126,8 +136,8 @@ impl DataLayer {
             if scope == Scope::All {
                 for l in per_loc.keys().filter(|l| decided(l)) {
                     tx.execute(
-                        "DELETE FROM repair_held WHERE location_id=?1",
-                        params![l.0.as_slice()],
+                        "DELETE FROM repair_held WHERE location_id=?1 AND reason <> ?2",
+                        params![l.0.as_slice(), CONFIRMED],
                     )?;
                 }
                 // 副本记录已经不在、或者已经被隔离的，不再算暂缓修复。
@@ -137,6 +147,16 @@ impl DataLayer {
                           AND r.location_id = repair_held.location_id
                           AND r.quarantined_at IS NULL)",
                     [],
+                )?;
+            }
+            // 已确认丢失的副本又通过了核对：不再是确认丢失的。
+            for f in found
+                .iter()
+                .filter(|f| f.result == ReplicaCheck::Ok && is_confirmed(f))
+            {
+                tx.execute(
+                    "DELETE FROM repair_held WHERE object_id=?1 AND location_id=?2",
+                    params![f.object.0.as_slice(), f.loc.0.as_slice()],
                 )?;
             }
             for f in &held {
@@ -169,7 +189,9 @@ impl DataLayer {
             let entry = tally.entry(f.object).or_default();
             match f.result {
                 ReplicaCheck::Ok => entry.0 += 1,
-                ReplicaCheck::Missing if paused.contains(&f.loc) => entry.1 += 1,
+                ReplicaCheck::Missing if paused.contains(&f.loc) && !is_confirmed(f) => {
+                    entry.1 += 1
+                }
                 ReplicaCheck::Missing | ReplicaCheck::Corrupt => {}
                 _ => entry.1 += 1,
             }
@@ -187,7 +209,7 @@ impl DataLayer {
         // 每个 object 现在核对通过的那份副本在哪；找不到是 `None`。一个 object 只找一次。
         let mut good_at: HashMap<ObjectId, Option<LocationId>> = HashMap::new();
         for f in found {
-            if !bad(f) || paused.contains(&f.loc) || tally[&f.object].0 == 0 {
+            if !bad(f) || (paused.contains(&f.loc) && !is_confirmed(f)) || tally[&f.object].0 == 0 {
                 continue;
             }
             // 重新读一次：扫描可能过去很久了，那时的结论可能只是一时读错。
@@ -303,7 +325,7 @@ impl DataLayer {
                         MAX(h.found_at)
                  FROM repair_held h JOIN replica r
                    ON r.object_id = h.object_id AND r.location_id = h.location_id
-                 WHERE r.quarantined_at IS NULL
+                 WHERE r.quarantined_at IS NULL AND h.reason <> 'confirmed'
                  GROUP BY h.location_id ORDER BY h.location_id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -326,5 +348,137 @@ impl DataLayer {
             }
             Ok(out)
         })
+    }
+}
+
+/// 照常修复一个存储位置的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResumeReport {
+    /// 处理了几份暂缓修复的副本。
+    pub checked: usize,
+    /// 其中隔离的份数。
+    pub repaired: usize,
+    /// 重新读时又通过了核对的份数：不用修复。
+    pub fine: usize,
+    /// 找不到另一份当下通过的副本、没法隔离的份数：和平常的修复一样留着不动。
+    pub unrepairable: usize,
+    /// 重新读时接入不上的份数：仍然暂缓修复，暂停不解除。
+    pub unreachable: usize,
+    /// 中途被取消：没处理的仍然暂缓修复，暂停不解除。
+    pub cancelled: bool,
+}
+
+impl DataLayer {
+    /// 照常修复一个暂停了自动修复的存储位置：它上面暂缓修复的副本按修复的规则处理（重新读一遍，
+    /// 仍有问题、并且这个 object 另有一份当下通过的副本，才隔离），处理过的不再暂缓。全部处理完
+    /// （没有接入不上的）暂停就解除了。每处理一份之前调用 `progress(已处理的份数, 总数)`，
+    /// 它返回假就取消，取消在两份之间生效，已经处理的不撤回。
+    pub fn resume_repair_with(
+        &self,
+        loc: LocationId,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<ResumeReport, DataError> {
+        let held: Vec<(ObjectId, u64, u32)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT h.object_id, o.stored_size, o.checksum
+                 FROM repair_held h
+                 JOIN replica r ON r.object_id = h.object_id AND r.location_id = h.location_id
+                 JOIN object o ON o.object_id = h.object_id
+                 WHERE h.location_id = ?1 AND r.quarantined_at IS NULL AND h.reason <> ?2
+                 ORDER BY h.object_id",
+            )?;
+            let rows = stmt.query_map(params![loc.0.as_slice(), CONFIRMED], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (o, size, sum) = row?;
+                v.push((ObjectId(to16(o)?), size as u64, sum as u32));
+            }
+            Ok(v)
+        })?;
+        let mut out = ResumeReport::default();
+        let total = held.len();
+        for (done, (object, size, checksum)) in held.into_iter().enumerate() {
+            if !progress(done, total) {
+                out.cancelled = true;
+                break;
+            }
+            out.checked += 1;
+            let reason = match self.check_replica(object, loc, size, checksum) {
+                ReplicaCheck::Ok => {
+                    out.fine += 1;
+                    None
+                }
+                ReplicaCheck::Corrupt => Some(QuarantineReason::Corrupt),
+                ReplicaCheck::Missing => Some(QuarantineReason::Missing),
+                _ => {
+                    out.unreachable += 1;
+                    continue;
+                }
+            };
+            let mut keep = false;
+            if let Some(reason) = reason {
+                match self.passing_replica(object, loc, size, checksum)? {
+                    Some(good) if self.quarantine(object, loc, reason, good)? > 0 => {
+                        out.repaired += 1
+                    }
+                    _ => {
+                        out.unrepairable += 1;
+                        keep = true;
+                    }
+                }
+            }
+            // 没能修复的记成已确认丢失：不再暂缓，之后的检查按平常的规则对它下结论。
+            self.meta.with(|c| {
+                if keep {
+                    c.execute(
+                        "UPDATE repair_held SET reason=?3 WHERE location_id=?1 AND object_id=?2",
+                        params![loc.0.as_slice(), object.0.as_slice(), CONFIRMED],
+                    )?;
+                } else {
+                    c.execute(
+                        "DELETE FROM repair_held WHERE location_id=?1 AND object_id=?2",
+                        params![loc.0.as_slice(), object.0.as_slice()],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        self.flush_verified();
+        Ok(out)
+    }
+
+    /// 用户已确认丢失的副本。
+    fn confirmed_replicas(&self) -> Result<BTreeSet<(ObjectId, LocationId)>, DataError> {
+        self.meta.with(|c| {
+            let mut stmt =
+                c.prepare("SELECT object_id, location_id FROM repair_held WHERE reason = ?1")?;
+            let rows = stmt.query_map(params![CONFIRMED], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut out = BTreeSet::new();
+            for row in rows {
+                let (o, l) = row?;
+                out.insert((ObjectId(to16(o)?), LocationId(to16(l)?)));
+            }
+            Ok(out)
+        })
+    }
+
+    /// 这个存储位置是不是暂停了自动修复。
+    pub fn repair_paused_at(&self, loc: LocationId) -> Result<bool, DataError> {
+        Ok(self.paused_locations()?.contains(&loc))
+    }
+}
+
+impl ResumeReport {
+    /// 修复改动了副本表：要调和补齐。
+    pub fn changed_replicas(&self) -> bool {
+        self.repaired > 0
     }
 }

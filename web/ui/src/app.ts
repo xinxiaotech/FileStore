@@ -41,7 +41,8 @@ export function takeIntent(i: Intent): boolean {
 
 /**
  * 完整性方面需要用户处理的事，概览页列出，导航上计数：上次检查发现没有好副本的 object，
- * 上次检查发现、但没有隔离的有问题的副本（重新检查通过后消失），现在被隔离、等待确认删除的副本（删除后消失）。
+ * 暂停了自动修复的存储位置（照常修复或者重新检查之后消失），上次检查发现、但没有隔离的其他有问题的副本
+ * （重新检查通过后消失），现在被隔离、等待确认删除的副本（删除后消失）。
  */
 export function checkAttention(status: Status): AttentionItem[] {
   const c = status.lastCheck
@@ -49,9 +50,15 @@ export function checkAttention(status: Status): AttentionItem[] {
   const action = { label: '查看', page: 'tasks' as const }
   if (c && c.lostObjectCount > 0) {
     out.push({ level: 'bad', title: `上次检查发现 ${c.lostObjectCount.toLocaleString()} 个 object 没有好副本`, detail: '它们的副本都损坏或丢失，这部分数据读不出来，要从备份找回。', action })
-  } else if (c) {
-    const unhandled = c.corrupt + c.missing - c.repaired
-    if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；修复时没有隔离它们（所在的存储位置暂停了自动修复，或者修复前重新核对时情况变了），再检查一次。', action })
+  }
+  for (const p of status.repairPaused) {
+    out.push({ level: 'warn', title: `${p.location} 一次丢失了大量副本，已暂停对它的自动修复`, detail: `它上面 ${(p.missing + p.corrupt).toLocaleString()} 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页照常修复。`, action })
+  }
+  if (c && c.lostObjectCount === 0) {
+    // 暂缓修复的那些上面已经单独列出。
+    const held = status.repairPaused.reduce((n, p) => n + p.missing + p.corrupt, 0)
+    const unhandled = c.corrupt + c.missing - c.repaired - held
+    if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；修复时没有隔离它们（修复前重新核对时情况变了，或者找不到当下通过的另一份），再检查一次。', action })
   }
   if (status.quarantinedCount > 0) {
     out.push({ level: 'warn', title: `${status.quarantinedCount.toLocaleString()} 份被隔离的副本等待确认删除`, detail: '检查时发现它们损坏或丢失，已经隔离：不再算数，调和器从好副本补一份。确认没用了在任务页删除；有的要删除后才能在原来的存储位置补一份。', action: { label: '去处理', page: 'tasks' } })

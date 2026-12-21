@@ -12,6 +12,7 @@ mod http;
 mod json;
 mod mounts_api;
 mod quarantine_api;
+mod repair_api;
 mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo, MountStatus};
@@ -576,6 +577,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/tasks/cancel" => tasks_api::cancel(svc, req),
         "/api/quarantine" => quarantine_api::list(svc),
         "/api/quarantine/delete" => quarantine_api::delete(svc, req),
+        "/api/repair/resume" => repair_api::resume(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tile" => files_api::tile(svc, req),
@@ -838,6 +840,11 @@ fn status(svc: &Services) -> Response {
             (
                 "last_check",
                 tasks_api::last_check_json(svc).unwrap_or_else(|_| "null".into()),
+            ),
+            // 暂停了自动修复的存储位置。
+            (
+                "repair_paused",
+                repair_api::paused_json(svc).unwrap_or_else(|_| "[]".into()),
             ),
         ]),
     )
