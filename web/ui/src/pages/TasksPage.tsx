@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type ScheduledTaskInfo, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
 import { useLoad } from '../hooks'
 import { checkEveryText, type CheckEvery } from '../model/location'
-import { summarize, type MaintainAction, type RunningTask, type TasksData } from '../model/tasks'
+import { summarize, type MaintainAction, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import { navigate } from '../route'
 import { DeleteQuarantinedDialog, PeriodicCheckDialog, TasksView } from '../views/TasksView'
 
@@ -31,8 +31,8 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
-/** 任务在页面上的名字：常驻进程自己发起的调和叫“调和”，手动开始的叫“重新规划”。 */
-const taskName = (task: MaintainTask, origin: 'manual' | 'auto') => (origin === 'auto' && TASKS[task].auto?.name) || TASKS[task].name
+/** 任务在页面上的名字：常驻进程自己发起的调和叫“调和”，手动开始的叫“重新规划”；照常修复带上存储位置。 */
+const taskName = (task: MaintainTask, origin: 'manual' | 'auto', target?: string | null) => ((origin === 'auto' && TASKS[task].auto?.name) || TASKS[task].name) + (target ? ` ${target}` : '')
 
 
 const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile' }
@@ -48,7 +48,7 @@ function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningT
   const every = scheduled.find((s) => s.task === t.task)?.every
   return {
     id: String(t.id),
-    name: taskName(t.task, t.origin),
+    name: taskName(t.task, t.origin, t.target),
     desc: t.origin === 'auto' && about.auto && every != null ? about.auto.desc(span(every)) : about.desc,
     percent: t.total > 0 ? (t.done / t.total) * 100 : null,
     state: t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
@@ -56,6 +56,24 @@ function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningT
     cancellable: t.cancellable,
     cancelling: t.cancelling,
   }
+}
+
+function toQueued(t: QueuedTaskInfo, running: RunningTaskInfo[], now: number): QueuedTask {
+  const before = running.find((r) => taskGroup(r.task) === taskGroup(t.task))
+  const ago = span(Math.max(0, now - t.queuedAt))
+  return {
+    id: String(t.id),
+    name: taskName(t.task, t.origin, t.target),
+    desc: TASKS[t.task].desc,
+    state: `排队：等${before ? taskName(before.task, before.origin, before.target) : '同组的任务'}结束后开始（${ago.startsWith('不到') ? ago : `约 ${ago}`}前交来）`,
+  }
+}
+
+/** 交来任务之后的一句话：排着的说等谁；马上开始的不说，进度看“后台任务”。 */
+function submittedNote(s: Submitted, name: string): string | null {
+  if (s.merged) return `${name}已经排着，这次并进那一次。`
+  if (s.queued) return `${name}排在同组的任务后面，等它结束后开始；排着时可以取消。`
+  return null
 }
 
 /** 任务列表：有任务在跑时每秒读一次，否则五秒一次；每次读到都交给 onData（报告结束的任务）。 */
@@ -105,7 +123,7 @@ export function TasksPage() {
   const [starting, setStarting] = useState<MaintainAction[]>([])
 
   const report = (t: FinishedTaskInfo) => {
-    const name = taskName(t.task, t.origin)
+    const name = taskName(t.task, t.origin, t.target)
     if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
     else app.notify('ok', t.cancelled ? `${name}：${t.message}` : `${name}完成。${t.message}`)
   }
@@ -123,12 +141,14 @@ export function TasksPage() {
   })
 
   const list = tasks.data
-  const busy = [...starting, ...(list?.running ?? []).flatMap((t) => TASKS[t.task].action ?? [])]
+  const busy = starting
+  // 手动开始、排着的操作：按钮显示已排队。
+  const queuedActions = (list?.queued ?? []).filter((t) => t.origin === 'manual').flatMap((t) => TASKS[t.task].action ?? [])
   const last = list?.lastCheck
   const data: TasksData = {
     // 任务列表读到之前不给，免得先闪一下“没有进行中的任务”。
     running: list?.running.map((t) => toRunning(t, list.scheduled)),
-    queued: 0,
+    queued: (list?.queued ?? []).map((t) => toQueued(t, list?.running ?? [], app.now)),
     // 常驻进程定期做、现在没在做的任务，各一句下次什么时候做。
     idle: (list?.scheduled ?? []).filter((s) => !list?.running.some((t) => t.task === s.task)).map((s) => `${taskName(s.task, 'auto')}：${nextRun(s, app.now)}`),
     repairPaused: (list?.repairPaused ?? []).map((p) => ({ location: p.location, missing: p.missing, corrupt: p.corrupt })),
@@ -155,8 +175,10 @@ export function TasksPage() {
     setStarting((s) => [...s, what])
     startTask(task)
       .then(
-        (id) => {
-          mine.add(id)
+        (s) => {
+          mine.add(s.id)
+          const note = submittedNote(s, TASKS[task].name)
+          if (note) app.notify('ok', note)
           tasks.reload()
         },
         (e: unknown) => app.notify('bad', `没能开始${TASKS[task].name}：${errorText(e)}`),
@@ -197,12 +219,14 @@ export function TasksPage() {
   // 照常修复：请求发出去、任务还没出现在列表里时不重复发。
   const resuming = useRef(new Set<string>())
   const onResumeRepair = (location: string) => {
-    if (resuming.current.has(location) || list?.running.some((t) => t.task === 'resume-repair')) return
+    if (resuming.current.has(location)) return
     resuming.current.add(location)
     resumeRepair(location)
       .then(
-        (id) => {
-          mine.add(id)
+        (s) => {
+          mine.add(s.id)
+          const note = submittedNote(s, `照常修复 ${location}`)
+          if (note) app.notify('ok', note)
           tasks.reload()
         },
         (e: unknown) => app.notify('bad', `没能照常修复 ${location}：${errorText(e)}`),
@@ -237,6 +261,7 @@ export function TasksPage() {
       data={data}
       now={app.now}
       busy={busy}
+      queuedActions={queuedActions}
       onMaintain={onMaintain}
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}

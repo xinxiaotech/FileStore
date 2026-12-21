@@ -57,7 +57,7 @@ export const tasksBusy: FullTasks = {
     { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 424 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 能搬的约 8 分搬完；另有 15 GiB 要等外置盘 WD-8T 上线', paused: false },
   ],
-  queued: 3,
+  queued: [{ id: 'q1', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', state: '排队：等调和结束后开始（3 分钟前交来）' }],
   idle: ['整理：空闲', '回收：下次约 1 分钟后'],
   events: [
     { at: NOW - 26 * 3600_000, text: '存储位置状态有变化，开始调和' },
@@ -93,7 +93,7 @@ export const tasksBusy: FullTasks = {
 export const tasksIdle: FullTasks = {
   ...tasksBusy,
   running: [],
-  queued: 0,
+  queued: [],
   reclaim: { ...tasksBusy.reclaim, blocked: null },
   check: { ...tasksBusy.check, good: 534_821, corrupt: 0, missing: 0, quarantinedNow: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
   quarantined: [],
@@ -103,6 +103,15 @@ export const tasksIdle: FullTasks = {
 export const tasksChecking: FullTasks = {
   ...tasksIdle,
   running: [{ id: '7', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', percent: 41, state: '已核对 219,276 / 534,821 份副本', paused: false, cancellable: true }],
+}
+
+/** 检查在跑时又点了“检查”、又照常修复网盘：两个都排在它后面，“检查”按钮显示已排队。 */
+export const tasksQueued: FullTasks = {
+  ...tasksChecking,
+  queued: [
+    { id: '11', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', state: '排队：等完整性检查结束后开始（不到 1 分钟前交来）' },
+    { id: '12', name: '照常修复 网盘', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', state: '排队：等完整性检查结束后开始（不到 1 分钟前交来）' },
+  ],
 }
 
 /**
@@ -115,7 +124,7 @@ export const tasksBackend: TasksData = {
     { id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
     { id: '9', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
   ],
-  queued: 0,
+  queued: [],
   idle: ['淘汰缓存：下次不到 1 分钟后'],
   events: tasksBusy.events,
   check: { good: 534_817, corrupt: 3, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 2, unreachableLocations: [] },

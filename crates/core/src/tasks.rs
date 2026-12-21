@@ -1,14 +1,16 @@
 //! 后台任务：在常驻进程里执行的维护（调和、回收、淘汰缓存、完整性检查）的登记处。
 //!
-//! 进行中的任务带着进度和取消的请求；结束的任务留最近若干条。同一组的任务同时只有一个：
-//! 已经有一个在跑时，再开始一个会被拒绝，不论哪一个是手动开始的、哪一个是常驻进程自己
-//! 发起的。网页、命令行和常驻进程的维护循环共用一个登记处；维护循环还在这里登记它定期做的
+//! 进行中的任务带着进度和取消的请求；结束的任务留最近若干条。同一组的任务同时只有一个。
+//! 手动开始的任务用 [`Tasks::submit`] 交给登记处：同组的任务在跑时排在后面，和排着的一模一样的
+//! 那次合并，等前面的结束由登记处在新线程里开始。常驻进程的维护循环用 [`Tasks::begin`]，同组的
+//! 任务在跑（或者有手动开始的排着）时被拒绝，它自己过一会儿再试。网页、命令行和常驻进程的维护循环共用一个登记处；维护循环还在这里登记它定期做的
 //! 任务多久做一次、下次什么时候做。
 //! 记录只在内存里，常驻进程重启后没有了；上次检查的结果由数据层记在元数据库里。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::data::{
     CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport, ResumeReport,
@@ -117,6 +119,8 @@ pub struct Task {
     pub id: u64,
     pub kind: Kind,
     pub origin: Origin,
+    /// 同种任务里它针对什么（照常修复的存储位置名）；没有是 `None`。
+    pub target: Option<String>,
     /// 开始的时间（毫秒）。
     pub started_at_ms: u64,
     /// 进度：已经处理的份数和总数；总数为 0 表示这种任务不报进度。
@@ -158,12 +162,55 @@ pub struct Finished {
     pub id: u64,
     pub kind: Kind,
     pub origin: Origin,
+    pub target: Option<String>,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
     pub ok: bool,
     pub cancelled: bool,
     /// 结果的一句话；失败时是原因。
     pub message: String,
+}
+
+/// 手动开始的任务要做的事：在登记处给它开的线程里执行，拿着登记处里的任务（报进度、看取消）。
+pub type Job = Box<dyn FnOnce(&Task) -> Result<Report, DataError> + Send>;
+
+/// 一个排着的任务：同组的任务在跑，等它结束再开始。
+pub struct Queued {
+    pub id: u64,
+    pub kind: Kind,
+    pub origin: Origin,
+    pub target: Option<String>,
+    /// 交给登记处的时间（毫秒）。
+    pub queued_at_ms: u64,
+    job: Job,
+}
+
+/// 排着的任务给人看的样子（不带要做的事）。
+#[derive(Clone, Debug)]
+pub struct QueuedInfo {
+    pub id: u64,
+    pub kind: Kind,
+    pub origin: Origin,
+    pub target: Option<String>,
+    pub queued_at_ms: u64,
+}
+
+/// [`Tasks::submit`] 的结果：任务的编号，是马上开始了还是排着，排着的是不是并进了原来排着的那一次。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Submitted {
+    pub id: u64,
+    pub queued: bool,
+    pub merged: bool,
+}
+
+/// 一个任务现在怎样。
+#[derive(Clone, Debug)]
+pub enum Status {
+    Queued(QueuedInfo),
+    Running(Arc<Task>),
+    Finished(Finished),
+    /// 没有这个任务，或者它结束得早、记录已经不在了。
+    Unknown,
 }
 
 /// 同一组的任务已经在进行：是哪一种、谁发起的。
@@ -317,6 +364,8 @@ pub type Requester = Arc<dyn Fn(Kind) + Send + Sync>;
 struct State {
     next_id: u64,
     running: Vec<Arc<Task>>,
+    /// 手动开始、在等同组的任务结束的，先交来的在前。
+    queued: Vec<Queued>,
     finished: VecDeque<Finished>,
     schedules: Vec<Schedule>,
     /// 维护循环在运行时，由它登记。
@@ -324,8 +373,15 @@ struct State {
 }
 
 #[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// 有任务结束时通知等结果的一方。
+    ended: Condvar,
+}
+
+#[derive(Default)]
 pub struct Tasks {
-    state: Arc<Mutex<State>>,
+    state: Arc<Shared>,
 }
 
 /// 任务异常退出（比如程序错误导致执行它的线程中止）时记下的原因。
@@ -333,8 +389,8 @@ pub const ABORTED: &str = "中途异常退出";
 
 /// 不管别的线程在持锁时有没有异常退出都照样取用：登记处的每次改动都在锁里一步做完，
 /// 不会留下做了一半的状态。
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+    shared.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 一个正在执行的任务，由 [`Tasks::begin`] 交给执行它的一方。用 [`Running::end`] 记下结果；
@@ -342,7 +398,7 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 /// 这样它不会一直占着“进行中”，同组的任务也能再开始。
 pub struct Running {
     task: Arc<Task>,
-    state: Arc<Mutex<State>>,
+    state: Arc<Shared>,
     ended: bool,
 }
 
@@ -395,35 +451,101 @@ impl Drop for Running {
 }
 
 fn finish(
-    state: &Mutex<State>,
+    shared: &Arc<Shared>,
     task: &Task,
     ok: bool,
     cancelled: bool,
     message: String,
     drop_record: bool,
 ) {
-    let mut st = lock(state);
+    let mut st = lock(shared);
     st.running.retain(|t| t.id != task.id);
-    if drop_record {
-        return;
+    if !drop_record {
+        record(
+            &mut st,
+            Finished {
+                id: task.id,
+                kind: task.kind,
+                origin: task.origin,
+                target: task.target.clone(),
+                started_at_ms: task.started_at_ms,
+                finished_at_ms: now_ms(),
+                ok,
+                cancelled,
+                message,
+            },
+        );
     }
-    st.finished.push_back(Finished {
-        id: task.id,
-        kind: task.kind,
-        origin: task.origin,
-        started_at_ms: task.started_at_ms,
-        finished_at_ms: now_ms(),
-        ok,
-        cancelled,
-        message,
-    });
+    // 在同一把锁里开始排着的：维护循环不会在这中间抢先开始同组的任务。
+    let next = start_queued(&mut st, shared);
+    drop(st);
+    shared.ended.notify_all();
+    for (run, job) in next {
+        spawn(run, job);
+    }
+}
+
+fn record(st: &mut State, f: Finished) {
+    st.finished.push_back(f);
     while st.finished.len() > KEEP_FINISHED {
         st.finished.pop_front();
     }
 }
 
+/// 登记一个开始的任务（调用方已经确认同组没有在跑的）。
+fn start_locked(
+    st: &mut State,
+    shared: &Arc<Shared>,
+    id: u64,
+    kind: Kind,
+    origin: Origin,
+    target: Option<String>,
+) -> Running {
+    let task = Arc::new(Task {
+        id,
+        kind,
+        origin,
+        target,
+        started_at_ms: now_ms(),
+        done: AtomicU64::new(0),
+        total: AtomicU64::new(0),
+        cancel: AtomicBool::new(false),
+    });
+    st.running.push(task.clone());
+    Running {
+        task,
+        state: shared.clone(),
+        ended: false,
+    }
+}
+
+/// 排着的任务里，同组没有在跑的，按交来的先后开始（每组一个）。返回要开线程执行的。
+fn start_queued(st: &mut State, shared: &Arc<Shared>) -> Vec<(Running, Job)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < st.queued.len() {
+        let group = st.queued[i].kind.group();
+        if st.running.iter().any(|t| t.kind.group() == group) {
+            i += 1;
+            continue;
+        }
+        let q = st.queued.remove(i);
+        let run = start_locked(st, shared, q.id, q.kind, q.origin, q.target);
+        out.push((run, q.job));
+    }
+    out
+}
+
+/// 在新线程里执行一个已经登记为开始的任务。线程异常退出时 `run` 被丢掉，记成失败。
+fn spawn(run: Running, job: Job) {
+    std::thread::spawn(move || {
+        let result = job(&run);
+        run.end(&result);
+    });
+}
+
 /// 请维护循环尽快做一次 `kind`。没有维护循环时返回假。
-fn request(state: &Mutex<State>, kind: Kind) -> bool {
+fn request(state: &Shared, kind: Kind) -> bool {
     let requester = lock(state).requester.clone();
     match requester {
         Some(r) => {
@@ -442,33 +564,30 @@ fn now_ms() -> u64 {
 
 impl Tasks {
     /// 登记一个开始的任务。同一组的任务已经在进行时拒绝。
+    /// 登记一个开始的任务（常驻进程的维护循环用）。同一组的任务在进行、或者有手动开始的排着
+    /// 时拒绝。
     pub fn begin(&self, kind: Kind, origin: Origin) -> Result<Running, Busy> {
         let mut st = lock(&self.state);
-        if let Some(t) = st.running.iter().find(|t| t.kind.group() == kind.group()) {
-            return Err(Busy {
-                kind: t.kind,
-                origin: t.origin,
+        let busy = st
+            .running
+            .iter()
+            .find(|t| t.kind.group() == kind.group())
+            .map(|t| (t.kind, t.origin))
+            .or_else(|| {
+                st.queued
+                    .iter()
+                    .find(|q| q.kind.group() == kind.group())
+                    .map(|q| (q.kind, q.origin))
             });
+        if let Some((kind, origin)) = busy {
+            return Err(Busy { kind, origin });
         }
         st.next_id += 1;
-        let task = Arc::new(Task {
-            id: st.next_id,
-            kind,
-            origin,
-            started_at_ms: now_ms(),
-            done: AtomicU64::new(0),
-            total: AtomicU64::new(0),
-            cancel: AtomicBool::new(false),
-        });
-        st.running.push(task.clone());
-        Ok(Running {
-            task,
-            state: self.state.clone(),
-            ended: false,
-        })
+        let id = st.next_id;
+        Ok(start_locked(&mut st, &self.state, id, kind, origin, None))
     }
 
-    /// 在当前线程里执行一个任务并登记，做完才返回。同一组的任务已经在进行时拒绝。
+    /// 在当前线程里执行一个任务并登记，做完才返回。同一组的任务已经在进行时拒绝，不排队。
     pub fn run(
         &self,
         layer: &DataLayer,
@@ -481,25 +600,160 @@ impl Tasks {
         Ok(result)
     }
 
-    /// 要求一个进行中的任务停下。
+    /// 交来一个手动开始的任务：同组没有在跑（也没有排着）的，马上在新线程里开始；否则排在
+    /// 后面，同种、针对同一个对象、同样由谁发起的已经排着时并进那一次，返回那一次的编号。
+    pub fn submit(
+        &self,
+        kind: Kind,
+        origin: Origin,
+        target: Option<String>,
+        job: Job,
+    ) -> Submitted {
+        let mut st = lock(&self.state);
+        if let Some(q) = st
+            .queued
+            .iter()
+            .find(|q| q.kind == kind && q.origin == origin && q.target == target)
+        {
+            return Submitted {
+                id: q.id,
+                queued: true,
+                merged: true,
+            };
+        }
+        st.next_id += 1;
+        let id = st.next_id;
+        let group = kind.group();
+        let busy = st.running.iter().any(|t| t.kind.group() == group)
+            || st.queued.iter().any(|q| q.kind.group() == group);
+        if busy {
+            st.queued.push(Queued {
+                id,
+                kind,
+                origin,
+                target,
+                queued_at_ms: now_ms(),
+                job,
+            });
+            return Submitted {
+                id,
+                queued: true,
+                merged: false,
+            };
+        }
+        let run = start_locked(&mut st, &self.state, id, kind, origin, target);
+        drop(st);
+        spawn(run, job);
+        Submitted {
+            id,
+            queued: false,
+            merged: false,
+        }
+    }
+
+    /// 要求一个进行中的任务停下，或者取消一个排着的任务（它不再开始，记成已取消）。
     /// 各种任务都能取消，都在两份之间停下，停下时没有做了一半的事。
     pub fn cancel(&self, id: u64) -> Result<(), NotRunning> {
-        let st = lock(&self.state);
-        let task = st.running.iter().find(|t| t.id == id).ok_or(NotRunning)?;
-        task.request_cancel();
+        let mut st = lock(&self.state);
+        if let Some(task) = st.running.iter().find(|t| t.id == id) {
+            task.request_cancel();
+            return Ok(());
+        }
+        let i = st
+            .queued
+            .iter()
+            .position(|q| q.id == id)
+            .ok_or(NotRunning)?;
+        let q = st.queued.remove(i);
+        let now = now_ms();
+        record(
+            &mut st,
+            Finished {
+                id: q.id,
+                kind: q.kind,
+                origin: q.origin,
+                target: q.target,
+                started_at_ms: q.queued_at_ms,
+                finished_at_ms: now,
+                ok: true,
+                cancelled: true,
+                message: "已取消，排着时就取消了，没有开始".into(),
+            },
+        );
+        drop(st);
+        self.state.ended.notify_all();
         Ok(())
     }
 
-    /// 要求所有进行中的任务停下（常驻进程停止时）。
+    /// 要求所有进行中的任务停下，排着的不再开始（常驻进程停止时）。
     pub fn cancel_all(&self) {
-        for t in &lock(&self.state).running {
+        let mut st = lock(&self.state);
+        for t in &st.running {
             t.request_cancel();
         }
+        let now = now_ms();
+        for q in std::mem::take(&mut st.queued) {
+            record(
+                &mut st,
+                Finished {
+                    id: q.id,
+                    kind: q.kind,
+                    origin: q.origin,
+                    target: q.target,
+                    started_at_ms: q.queued_at_ms,
+                    finished_at_ms: now,
+                    ok: true,
+                    cancelled: true,
+                    message: "已取消，排着时常驻进程停止，没有开始".into(),
+                },
+            );
+        }
+        drop(st);
+        self.state.ended.notify_all();
     }
 
     /// 进行中的任务，先开始的在前。
     pub fn running(&self) -> Vec<Arc<Task>> {
         lock(&self.state).running.clone()
+    }
+
+    /// 排着的任务，先交来的在前。
+    pub fn queued(&self) -> Vec<QueuedInfo> {
+        lock(&self.state)
+            .queued
+            .iter()
+            .map(|q| QueuedInfo {
+                id: q.id,
+                kind: q.kind,
+                origin: q.origin,
+                target: q.target.clone(),
+                queued_at_ms: q.queued_at_ms,
+            })
+            .collect()
+    }
+
+    /// 一个任务现在怎样。
+    pub fn status(&self, id: u64) -> Status {
+        status(&lock(&self.state), id)
+    }
+
+    /// 等一个任务结束，最多等 `timeout`；返回那时它怎样（没结束就是排着或进行中）。
+    pub fn wait(&self, id: u64, timeout: Duration) -> Status {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = lock(&self.state);
+        loop {
+            let s = status(&st, id);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if !matches!(s, Status::Queued(_) | Status::Running(_)) || left.is_zero() {
+                return s;
+            }
+            st = self
+                .state
+                .ended
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     /// 最近结束的任务，旧的在前。
@@ -535,6 +789,25 @@ impl Tasks {
     /// 常驻进程定期做的任务的安排；没有维护循环时是空的。
     pub fn schedules(&self) -> Vec<Schedule> {
         lock(&self.state).schedules.clone()
+    }
+}
+
+fn status(st: &State, id: u64) -> Status {
+    if let Some(t) = st.running.iter().find(|t| t.id == id) {
+        return Status::Running(t.clone());
+    }
+    if let Some(q) = st.queued.iter().find(|q| q.id == id) {
+        return Status::Queued(QueuedInfo {
+            id: q.id,
+            kind: q.kind,
+            origin: q.origin,
+            target: q.target.clone(),
+            queued_at_ms: q.queued_at_ms,
+        });
+    }
+    match st.finished.iter().rev().find(|f| f.id == id) {
+        Some(f) => Status::Finished(f.clone()),
+        None => Status::Unknown,
     }
 }
 
@@ -755,5 +1028,140 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), [Kind::Reconcile, Kind::Reconcile]);
         tasks.set_requester(None);
         assert!(!tasks.request(Kind::Reconcile));
+    }
+    /// 一个手动开始的任务：执行时把编号记进 `ran`，报告回收了 `n` 个。
+    fn job(ran: &Arc<Mutex<Vec<u64>>>, n: usize) -> Job {
+        let ran = ran.clone();
+        Box::new(move |t: &Task| {
+            ran.lock().unwrap().push(t.id);
+            Ok(Report::Reclaim(ReclaimReport {
+                removed: n,
+                cancelled: false,
+            }))
+        })
+    }
+
+    #[test]
+    fn a_manual_task_waits_behind_its_group_and_identical_ones_merge() {
+        let tasks = Tasks::default();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let auto = tasks.begin(Kind::Check, Origin::Auto).unwrap();
+        let a = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 1));
+        assert!(a.queued && !a.merged);
+        // 一模一样的并进排着的那一次；针对别的存储位置的照常修复不合并。
+        let b = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 2));
+        assert_eq!(
+            b,
+            Submitted {
+                id: a.id,
+                queued: true,
+                merged: true
+            }
+        );
+        let c = tasks.submit(
+            Kind::ResumeRepair,
+            Origin::Manual,
+            Some("disk-a".into()),
+            job(&ran, 3),
+        );
+        let d = tasks.submit(
+            Kind::ResumeRepair,
+            Origin::Manual,
+            Some("disk-b".into()),
+            job(&ran, 4),
+        );
+        assert!(c.queued && d.queued && c.id != d.id);
+        // 别的组不受影响，马上开始。
+        let e = tasks.submit(Kind::Reclaim, Origin::Manual, None, job(&ran, 5));
+        assert!(!e.queued);
+        assert!(matches!(tasks.wait(e.id, Duration::from_secs(10)), Status::Finished(f) if f.ok));
+        // 维护循环在有排着的时也不插队。
+        assert!(tasks.begin(Kind::Recheck, Origin::Auto).is_err());
+        assert_eq!(tasks.queued().len(), 3);
+        auto.end(&Ok(Report::Check(Default::default())));
+        for id in [a.id, c.id, d.id] {
+            let Status::Finished(f) = tasks.wait(id, Duration::from_secs(10)) else {
+                panic!("{id} 没有做完");
+            };
+            assert!(f.ok && !f.cancelled);
+        }
+        // 按交来的先后一个接一个做，合并的那次只做了一回。
+        assert_eq!(*ran.lock().unwrap(), [e.id, a.id, c.id, d.id]);
+        let f = tasks.finished();
+        assert_eq!(
+            f.iter().find(|f| f.id == c.id).unwrap().target.as_deref(),
+            Some("disk-a")
+        );
+        assert!(tasks.queued().is_empty() && tasks.running().is_empty());
+    }
+
+    #[test]
+    fn a_queued_task_can_be_cancelled_and_never_starts() {
+        let tasks = Tasks::default();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let first = tasks.begin(Kind::Reconcile, Origin::Auto).unwrap();
+        let a = tasks.submit(Kind::Reconcile, Origin::Manual, None, job(&ran, 1));
+        tasks.cancel(a.id).unwrap();
+        assert!(
+            matches!(tasks.status(a.id), Status::Finished(f) if f.cancelled && f.message.contains("排着时就取消了"))
+        );
+        assert_eq!(tasks.cancel(a.id), Err(NotRunning));
+        // 常驻进程停止：排着的记成已取消，不再开始。
+        let b = tasks.submit(Kind::Reconcile, Origin::Manual, None, job(&ran, 2));
+        assert_ne!(a.id, b.id, "取消了的不再合并");
+        tasks.cancel_all();
+        assert!(first.cancelling());
+        assert!(matches!(tasks.status(b.id), Status::Finished(f) if f.cancelled));
+        first.end(&Ok(Report::Reconcile(Default::default())));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(ran.lock().unwrap().is_empty());
+        assert!(tasks.running().is_empty());
+    }
+
+    #[test]
+    fn waiting_returns_when_the_task_ends_or_the_time_is_up() {
+        let tasks = Arc::new(Tasks::default());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = gate.clone();
+        let s = tasks.submit(
+            Kind::Check,
+            Origin::Manual,
+            None,
+            Box::new(move |_| {
+                let (m, cv) = &*g;
+                let _open = cv.wait_while(m.lock().unwrap(), |open| !*open).unwrap();
+                Ok(Report::Check(Default::default()))
+            }),
+        );
+        assert!(matches!(
+            tasks.wait(s.id, Duration::from_millis(50)),
+            Status::Running(_)
+        ));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(matches!(tasks.wait(s.id, Duration::from_secs(10)), Status::Finished(f) if f.ok));
+        assert!(matches!(tasks.status(s.id + 100), Status::Unknown));
+    }
+
+    #[test]
+    fn a_job_that_panics_ends_as_failed_and_starts_the_next_one() {
+        let tasks = Tasks::default();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let a = tasks.submit(
+            Kind::Reclaim,
+            Origin::Manual,
+            None,
+            Box::new(|_| panic!("执行任务时出错")),
+        );
+        let b = tasks.submit(
+            Kind::Reclaim,
+            Origin::Manual,
+            Some("x".into()),
+            job(&ran, 1),
+        );
+        assert!(
+            matches!(tasks.wait(a.id, Duration::from_secs(10)), Status::Finished(f) if !f.ok && f.message == ABORTED)
+        );
+        assert!(matches!(tasks.wait(b.id, Duration::from_secs(10)), Status::Finished(f) if f.ok));
     }
 }

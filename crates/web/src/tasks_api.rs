@@ -3,7 +3,7 @@
 //! 任务本身登记在核心库的 `tasks` 里。
 
 use filestore_core::locations;
-use filestore_core::tasks::{Busy, Kind, NotRunning, Origin, execute};
+use filestore_core::tasks::{Kind, NotRunning, Origin, Status, Submitted, execute};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, json, need_post, ok, param};
@@ -19,50 +19,64 @@ pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     }
 }
 
-/// 同组的任务正在进行：说清是哪一个（检查、照常修复和读到损坏之后的核对算一组）。
-pub(crate) fn busy(b: Busy) -> (u16, String) {
-    (409, b.to_string())
-}
-
-/// 执行一个任务并等它做完（`/api/maintain`，给脚本用）。和在后台开始的一样登记，同一种任务
-/// 已经在跑时同样拒绝。结果同样记进事件。
+/// 执行一个任务并等它做完（`/api/maintain`，给脚本用）。和在后台开始的一样登记：同组的任务
+/// 在进行时排在后面。结果同样记进事件。
 pub(crate) fn run_blocking(svc: &Services, kind: Kind) -> Result<String, (u16, String)> {
-    let msg = svc
-        .tasks
-        .run(&svc.layer, kind, Origin::Manual)
-        .map_err(busy)?
-        .map_err(|e| (500, e.to_string()))?
-        .message();
-    svc.events.push(msg.clone());
-    Ok(msg)
+    let id = submit(svc, kind, Origin::Manual).id;
+    loop {
+        match svc.tasks.wait(id, std::time::Duration::from_secs(3600)) {
+            Status::Finished(f) if f.ok => return Ok(f.message),
+            Status::Finished(f) => return Err((500, f.message)),
+            Status::Unknown => return Err((500, "任务的记录已经不在了".into())),
+            Status::Queued(_) | Status::Running(_) => {}
+        }
+    }
 }
 
-/// 开始一个任务，立刻返回它的编号。同一种任务已经在跑时拒绝。
+/// 交给登记处一个手动开始的任务：同组的任务在进行时排在后面。做完把结果记进事件。
+pub(crate) fn submit(svc: &Services, kind: Kind, origin: Origin) -> Submitted {
+    let (layer, events) = (svc.layer.clone(), svc.events.clone());
+    svc.tasks.submit(
+        kind,
+        origin,
+        None,
+        Box::new(move |task| {
+            let result = execute(&layer, kind, &mut |done, total| task.progress(done, total));
+            events.push(match &result {
+                Ok(r) => r.message(),
+                Err(e) => format!("{}失败：{e}", kind.label(origin)),
+            });
+            result
+        }),
+    )
+}
+
+/// 交来的任务的编号、是不是排着、是不是并进了原来排着的那一次（JSON）。
+pub(crate) fn submitted_json(s: Submitted) -> Response {
+    Response::json(
+        200,
+        json::object(&[
+            ("id", s.id.to_string()),
+            ("queued", s.queued.to_string()),
+            ("merged", s.merged.to_string()),
+        ]),
+    )
+}
+
+/// 开始一个任务，立刻返回它的编号。同组的任务在进行时排在它后面，和排着的一模一样的合并。
 pub(crate) fn start(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let kind = parse_kind(req)?;
-    let task = svc.tasks.begin(kind, Origin::Manual).map_err(busy)?;
-    let (layer, events) = (svc.layer.clone(), svc.events.clone());
-    let id = task.id;
-    // 这个线程异常退出时，`task` 被丢掉，登记处把它记成失败，不会一直占着“进行中”。
-    std::thread::spawn(move || {
-        let result = execute(&layer, kind, &mut |done, total| task.progress(done, total));
-        events.push(match &result {
-            Ok(r) => r.message(),
-            Err(e) => format!("{} 失败：{e}", kind.name()),
-        });
-        task.end(&result);
-    });
-    Ok(Response::json(200, json::object(&[("id", id.to_string())])))
+    Ok(submitted_json(submit(svc, kind, Origin::Manual)))
 }
 
-/// 取消一个进行中的任务。
+/// 取消一个进行中或者排着的任务。
 pub(crate) fn cancel(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let id: u64 = param(req, "id")?.parse().map_err(|_| bad("id 要是数字"))?;
     svc.tasks
         .cancel(id)
-        .map_err(|NotRunning| (404, "没有这个进行中的任务（可能已经结束）".into()))?;
+        .map_err(|NotRunning| (404, "没有这个进行中或排着的任务（可能已经结束）".into()))?;
     Ok(ok())
 }
 
@@ -104,7 +118,7 @@ pub(crate) fn check_json(
     }))
 }
 
-/// 进行中的任务、最近结束的任务（旧的在前）、常驻进程定期做的任务的安排、待删除表里的
+/// 进行中的任务、排着的任务（先交来的在前）、最近结束的任务（旧的在前）、常驻进程定期做的任务的安排、待删除表里的
 /// 记录数、上次检查的结果和暂停了自动修复的存储位置。
 /// `origin` 是谁发起的：`manual` 手动开始，`auto` 常驻进程自己发起。
 pub(crate) fn list(svc: &Services) -> R {
@@ -117,6 +131,7 @@ pub(crate) fn list(svc: &Services) -> R {
                 ("id", t.id.to_string()),
                 ("task", json::string(t.kind.name())),
                 ("origin", json::string(t.origin.name())),
+                ("target", json::opt_string(t.target.as_deref())),
                 ("started_at", t.started_at_ms.to_string()),
                 ("done", t.done().to_string()),
                 ("total", t.total().to_string()),
@@ -135,11 +150,26 @@ pub(crate) fn list(svc: &Services) -> R {
                 ("id", t.id.to_string()),
                 ("task", json::string(t.kind.name())),
                 ("origin", json::string(t.origin.name())),
+                ("target", json::opt_string(t.target.as_deref())),
                 ("started_at", t.started_at_ms.to_string()),
                 ("finished_at", t.finished_at_ms.to_string()),
                 ("ok", t.ok.to_string()),
                 ("cancelled", t.cancelled.to_string()),
                 ("message", json::string(&t.message)),
+            ])
+        })
+        .collect();
+    let queued = svc
+        .tasks
+        .queued()
+        .iter()
+        .map(|q| {
+            json::object(&[
+                ("id", q.id.to_string()),
+                ("task", json::string(q.kind.name())),
+                ("origin", json::string(q.origin.name())),
+                ("target", json::opt_string(q.target.as_deref())),
+                ("queued_at", q.queued_at_ms.to_string()),
             ])
         })
         .collect();
@@ -160,6 +190,7 @@ pub(crate) fn list(svc: &Services) -> R {
         200,
         json::object(&[
             ("running", json::array(running)),
+            ("queued", json::array(queued)),
             ("finished", json::array(finished)),
             ("scheduled", json::array(scheduled)),
             (

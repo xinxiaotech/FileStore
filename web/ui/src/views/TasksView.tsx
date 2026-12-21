@@ -7,8 +7,10 @@ import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending 
 export interface TasksViewProps {
   data: TasksData
   now: number
-  /** 正在执行的操作（手动开始的，或常驻进程自己发起的同种任务）：它们的按钮不能再点，免得重复提交或撞上；进度看“后台任务”。 */
+  /** 请求已经发出、还没有回音的操作：按钮暂时不能再点，免得重复提交。同组的任务在进行时照常能点，点了排在它后面；进度看“后台任务”。 */
   busy?: MaintainAction[]
+  /** 手动开始、排在同组的任务后面的操作：按钮不能再点，显示“已排队”（再点也只是并进排着的那一次）。 */
+  queuedActions?: MaintainAction[]
   onTask: (id: string, action: 'pause' | 'limit' | 'cancel') => void
   onPauseAll: () => void
   onMaintain: (what: MaintainAction) => void
@@ -29,10 +31,8 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
 
-/** 手动操作执行中，按钮上的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
-const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在调和…', reclaim: '正在回收…', check: '正在检查…' }
 
-export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
@@ -40,7 +40,7 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
   const running = d.running ?? []
   /** 一个执行按钮：这个操作正在执行时不能点，换成“正在…”。 */
   const run = (what: MaintainAction, label: string, cls = 'btn') => (
-    <button type="button" className={cls} disabled={busy.includes(what)} onClick={() => onMaintain(what)}>{busy.includes(what) ? (BUSY_LABEL[what] ?? label) : label}</button>
+    <button type="button" className={cls} disabled={busy.includes(what) || queuedActions.includes(what)} onClick={() => onMaintain(what)}>{queuedActions.includes(what) ? `${label}（已排队）` : label}</button>
   )
   return (
     <div className="fs">
@@ -50,7 +50,7 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="未实现">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
+        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="未实现">暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
@@ -62,13 +62,21 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
               </div>
             </div>
           ))}
+          {d.queued.map((t) => (
+            <div className="progress-row" key={t.id}>
+              <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
+              <div className="muted">{t.state}</div>
+              <div className="row" style={{ gap: 6 }}>
+                <button type="button" className="btn small" onClick={() => onTask(t.id, 'cancel')}>取消</button>
+              </div>
+            </div>
+          ))}
           {d.running == null ? (
             <div className="row"><span className="muted">进行中的任务、进度和队列</span>{todo}</div>
           ) : (
             <div className="row" style={{ paddingTop: 12 }}>
               {d.idle.map((i) => <Chip key={i} kind="mute">{i}</Chip>)}
-              {d.queued > 0 && <span className="muted">队列还有 {d.queued} 项排队</span>}
-              {running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
+              {running.length === 0 && d.queued.length === 0 && <span className="muted">现在没有进行中的任务。</span>}
             </div>
           )}
           {d.events && (

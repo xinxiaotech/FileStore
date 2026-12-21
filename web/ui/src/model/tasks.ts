@@ -16,6 +16,15 @@ export interface RunningTask {
   cancelling?: boolean
 }
 
+/** 手动开始、排在同组的任务后面的任务：等它结束再开始，可以取消。 */
+export interface QueuedTask {
+  id: string
+  name: string
+  desc: string
+  /** 等谁、什么时候交来的。 */
+  state: string
+}
+
 export interface ReclaimPreview {
   /** 宽限期：保护还持有旧元数据的读者。 */
   graceMinutes: number
@@ -150,7 +159,8 @@ export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'shorten-grace' 
 export interface TasksData {
   /** 进行中的后台任务，包括常驻进程自己发起的；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
   running?: RunningTask[]
-  queued: number
+  /** 排着的任务，先交来的在前。 */
+  queued: QueuedTask[]
   /** 现在没在做的后台任务，各一句话（例如下次什么时候做）。 */
   idle: string[]
   /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */

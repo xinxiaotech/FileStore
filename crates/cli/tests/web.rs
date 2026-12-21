@@ -577,7 +577,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
     let t = tasks();
     assert!(
-        t.starts_with("{\"running\":[],\"finished\":[{\"id\":")
+        t.starts_with("{\"running\":[],\"queued\":[],\"finished\":[{\"id\":")
             && t.contains(",\"task\":\"check\",\"origin\":\"manual\",")
             && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
             && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
@@ -608,7 +608,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let task_id = |started: &[u8]| -> u64 {
         let s = std::str::from_utf8(started).unwrap();
         s.strip_prefix("{\"id\":")
-            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| s.split(',').next())
             .and_then(|n| n.parse().ok())
             .unwrap_or_else(|| panic!("{s}"))
     };

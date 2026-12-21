@@ -14,6 +14,8 @@ export interface RunningTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
+  /** 同种任务里它针对什么（照常修复的存储位置名）；没有是 null。 */
+  target: string | null
   startedAt: number
   /** 进度：已经处理的份数和总数（检查按副本、调和按 object、回收按待删除记录、淘汰按缓存副本）；total 为 0 表示还没有算出总数。 */
   done: number
@@ -22,10 +24,20 @@ export interface RunningTaskInfo {
   cancelling: boolean
 }
 
+/** 手动开始、排在同组的任务后面的任务。 */
+export interface QueuedTaskInfo {
+  id: number
+  task: MaintainTask
+  origin: TaskOrigin
+  target: string | null
+  queuedAt: number
+}
+
 export interface FinishedTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
+  target: string | null
   startedAt: number
   finishedAt: number
   ok: boolean
@@ -67,6 +79,8 @@ export interface ScheduledTaskInfo {
 export interface TaskList {
   /** 进行中的任务，包括常驻进程自己发起的。 */
   running: RunningTaskInfo[]
+  /** 排着的任务，先交来的在前。 */
+  queued: QueuedTaskInfo[]
   /** 常驻进程启动以来最近结束的任务，旧的在前。 */
   finished: FinishedTaskInfo[]
   scheduled: ScheduledTaskInfo[]
@@ -94,13 +108,23 @@ export function taskStateText(list: TaskList, task: MaintainTask, now: number): 
   return s ? `空闲 · ${nextRun(s, now)}` : '空闲'
 }
 
-/** 在后台开始一个任务，立刻返回它的编号；同一种任务已经在跑时失败。 */
-export const startTask = async (task: MaintainTask) => (await post<{ id: number }>('/api/tasks/start', { task })).id
+/** 交来的任务：编号，是不是排在同组的任务后面，是不是并进了原来排着的那一次（这时编号是那一次的）。 */
+export interface Submitted {
+  id: number
+  queued: boolean
+  merged: boolean
+}
 
-/** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回任务编号；它没有暂停、或者检查正在进行时失败。 */
-export const resumeRepair = async (location: string) => (await post<{ id: number }>('/api/repair/resume', { location })).id
+/** 在后台开始一个任务，立刻返回；同组的任务在进行时排在它后面。 */
+export const startTask = (task: MaintainTask) => post<Submitted>('/api/tasks/start', { task })
 
-/** 要求一个进行中的任务停下；各种任务都能取消，在两份之间停下。 */
+/** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回；它没有暂停时失败，检查之类同组的任务在进行时排在后面。 */
+export const resumeRepair = (location: string) => post<Submitted>('/api/repair/resume', { location })
+
+/** 同组：检查、定期检查、照常修复和读到损坏之后的核对同时只跑一个；别的每种自成一组。 */
+export const taskGroup = (task: MaintainTask) => (['check', 'resume-repair', 'recheck', 'periodic-check'].includes(task) ? 'check' : task)
+
+/** 要求一个进行中的任务停下，或者取消一个排着的任务；各种任务都能取消，在两份之间停下。 */
 export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })
 
 /** 常驻进程最近记下的后台事件（启动以来，最多留两百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */

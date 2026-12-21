@@ -3,7 +3,7 @@
 use filestore_core::locations;
 use filestore_core::tasks::{Kind, Origin, Report};
 
-use crate::http::{Request, Response};
+use crate::http::Request;
 use crate::{R, Services, fs_err, json, need_post, param};
 
 /// 暂停了自动修复的存储位置（JSON 数组）：名字、id、暂缓修复的副本里丢失和损坏的份数、
@@ -39,7 +39,8 @@ pub(crate) fn paused_json(svc: &Services) -> Result<String, (u16, String)> {
 }
 
 /// 照常修复一个存储位置（`location` 是名字）：在后台按修复的规则处理它上面暂缓修复的副本，
-/// 立刻返回任务编号。它没有暂停时、检查、另一次照常修复或读到损坏之后的核对在进行时拒绝。
+/// 立刻返回任务编号。它没有暂停时拒绝；检查、另一次照常修复或读到损坏之后的核对在进行时排在
+/// 后面，同一个存储位置的照常修复已经排着时并进那一次。
 /// 隔离了副本的，做完之后调和马上开始（由任务登记处发起）。
 pub(crate) fn resume(svc: &Services, req: &Request) -> R {
     need_post(req)?;
@@ -53,25 +54,23 @@ pub(crate) fn resume(svc: &Services, req: &Request) -> R {
     if !svc.layer.repair_paused_at(id).map_err(fs_err)? {
         return Err((409, format!("{name} 没有暂停自动修复")));
     }
-    let task = svc
-        .tasks
-        .begin(Kind::ResumeRepair, Origin::Manual)
-        .map_err(crate::tasks_api::busy)?;
     let (layer, events) = (svc.layer.clone(), svc.events.clone());
-    let task_id = task.id;
-    let name = name.to_string();
-    std::thread::spawn(move || {
-        let result = layer
-            .resume_repair_with(id, &mut |done, total| task.progress(done, total))
-            .map(Report::ResumeRepair);
-        events.push(match &result {
-            Ok(r) => format!("{name}：{}", r.message()),
-            Err(e) => format!("照常修复 {name} 失败：{e}"),
-        });
-        task.end(&result);
-    });
-    Ok(Response::json(
-        200,
-        json::object(&[("id", task_id.to_string())]),
-    ))
+    let target = name.to_string();
+    let name = target.clone();
+    let submitted = svc.tasks.submit(
+        Kind::ResumeRepair,
+        Origin::Manual,
+        Some(target),
+        Box::new(move |task| {
+            let result = layer
+                .resume_repair_with(id, &mut |done, total| task.progress(done, total))
+                .map(Report::ResumeRepair);
+            events.push(match &result {
+                Ok(r) => format!("{name}：{}", r.message()),
+                Err(e) => format!("照常修复 {name} 失败：{e}"),
+            });
+            result
+        }),
+    );
+    Ok(crate::tasks_api::submitted_json(submitted))
 }
