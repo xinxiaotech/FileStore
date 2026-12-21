@@ -811,6 +811,49 @@ fn pick_write_targets(
     out
 }
 
+/// 往备用存储位置放哪几份，让保底计数达到 `need`。不改变任何状态。
+///
+/// `holding` 是这个 object 已有（或这次已经要写）副本的存储位置：它们的计数组已经算过，
+/// 它们自己也不再挑。`exclude` 是这次不能放的存储位置（试过没写成的、有这个 object 被隔离的
+/// 副本的）。只在符合选择器、能接受新写入（启用、在线、有空间；排空中的不算）的存储位置里挑，
+/// 每次挑可用空间最多的、能让保底计数多出一份的那个，空间相同按 id；够了就停。
+/// 凑不够时返回能挑出的全部，由调用方决定用不用。没有条件的选择器不挑任何存储位置：
+/// 备用存储位置没有“所有存储位置”的写法。
+pub fn fallback_targets(
+    selector: &Selector,
+    min: &MinCopies,
+    locations: &[LocationInfo],
+    holding: &[LocationId],
+    exclude: &BTreeSet<LocationId>,
+    need: usize,
+) -> Vec<LocationId> {
+    if selector.0.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: BTreeSet<CopyGroup> =
+        holding.iter().map(|id| min.group(locations, *id)).collect();
+    let mut candidates: Vec<&LocationInfo> = locations
+        .iter()
+        .filter(|l| {
+            selector.matches(&l.tags)
+                && l.writable()
+                && !holding.contains(&l.id)
+                && !exclude.contains(&l.id)
+        })
+        .collect();
+    candidates.sort_by_key(|l| (std::cmp::Reverse(l.free.unwrap_or(u64::MAX)), l.id));
+    let mut picked = Vec::new();
+    for l in candidates {
+        if groups.len() >= need {
+            break;
+        }
+        if groups.insert(min.group_of(l)) {
+            picked.push(l.id);
+        }
+    }
+    picked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1536,6 +1579,122 @@ mod tests {
                 copies,
                 count_by: key.map(str::to_string),
             })
+    }
+
+    #[test]
+    fn fallback_targets_pick_only_usable_matching_locations_that_add_a_copy() {
+        let fast = Selector::tag("media", "ssd");
+        let mut locs: Vec<LocationInfo> = (1..=7)
+            .map(|n| loc(n).tag("media", "ssd").tag("disk", &format!("d{n}")))
+            .collect();
+        locs[0].observed = ObservedState::Offline;
+        locs[1].desired = DesiredState::ReadOnly;
+        locs[2].desired = DesiredState::Drained;
+        locs[3].free = Some(0);
+        locs[4].free = Some(10);
+        locs[5].free = Some(500);
+        locs[6].free = Some(100);
+        let hdd = loc(8).tag("media", "hdd");
+        locs.push(hdd);
+        let min = MinCopies::of(3);
+        let none = BTreeSet::new();
+        // 离线、只读、排空中、写满、不符合选择器的都不挑；空间多的先挑，够了就停。
+        assert_eq!(
+            fallback_targets(&fast, &min, &locs, &[lid(8)], &none, 3),
+            vec![lid(6), lid(7)]
+        );
+        // 已有副本的、这次不能放的不挑；凑不够时给出能挑的全部。
+        assert_eq!(
+            fallback_targets(&fast, &min, &locs, &[lid(6)], &BTreeSet::from([lid(7)]), 3),
+            vec![lid(5)]
+        );
+        // 已经够了：一个也不挑。
+        assert!(
+            fallback_targets(&fast, &min, &locs, &[lid(1), lid(2), lid(3)], &none, 3).is_empty()
+        );
+        // 没有条件的选择器不挑任何存储位置。
+        assert!(fallback_targets(&Selector::any(), &min, &locs, &[], &none, 3).is_empty());
+    }
+
+    #[test]
+    fn fallback_targets_skip_locations_in_a_group_that_already_counts() {
+        // 按 disk 计：和已有副本同一块盘的不算多一份，不挑。
+        let a1 = loc(1).tag("disk", "a").tag("spare", "y");
+        let mut a2 = loc(2).tag("disk", "a").tag("spare", "y");
+        a2.free = Some(1000);
+        let mut b1 = loc(3).tag("disk", "b").tag("spare", "y");
+        b1.free = Some(5);
+        let mut b2 = loc(4).tag("disk", "b").tag("spare", "y");
+        b2.free = Some(50);
+        let locs = [a1, a2, b1, b2];
+        let min = MinCopies::of(2).counted_by("disk");
+        let picked = fallback_targets(
+            &Selector::tag("spare", "y"),
+            &min,
+            &locs,
+            &[lid(1)],
+            &BTreeSet::new(),
+            2,
+        );
+        // b 盘上两个里挑空间多的那个。
+        assert_eq!(picked, vec![lid(4)]);
+        // 要三份也只凑得出两块盘：只多挑一份。
+        let picked = fallback_targets(
+            &Selector::tag("spare", "y"),
+            &MinCopies::of(3).counted_by("disk"),
+            &locs,
+            &[lid(1)],
+            &BTreeSet::new(),
+            3,
+        );
+        assert_eq!(picked, vec![lid(4)]);
+    }
+
+    proptest! {
+        /// 挑出的都合格、每份都让保底计数多一份；挑出的份数和穷举能达到的一样多（到 `need` 为止）。
+        #[test]
+        fn fallback_targets_reach_as_far_as_brute_force(
+            locs in (1usize..7).prop_flat_map(|n| {
+                (0..n).map(|i| arb_location(i as u8 + 1)).collect::<Vec<_>>()
+            }),
+            min in arb_min_copies(),
+            holding_mask in 0u32..128,
+            exclude_mask in 0u32..128,
+            ssd_only in any::<bool>(),
+        ) {
+            let selector = if ssd_only { Selector::tag("media", "ssd") } else { Selector::tag("media", "hdd") };
+            let pick = |mask: u32| -> Vec<LocationId> {
+                locs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l.id).collect()
+            };
+            let holding = pick(holding_mask);
+            let exclude: BTreeSet<LocationId> = pick(exclude_mask).into_iter().collect();
+            let need = min.required();
+            let picked = fallback_targets(&selector, &min, &locs, &holding, &exclude, need);
+            let mut groups: BTreeSet<CopyGroup> = holding.iter().map(|id| min.group(&locs, *id)).collect();
+            let start = groups.len();
+            for id in &picked {
+                let l = locs.iter().find(|l| l.id == *id).unwrap();
+                prop_assert!(selector.matches(&l.tags) && l.writable());
+                prop_assert!(!holding.contains(id) && !exclude.contains(id));
+                prop_assert!(groups.insert(min.group_of(l)), "{:?} 没有多出一份", id);
+            }
+            // 穷举候选的所有子集：能达到的最多份数。
+            let usable: Vec<&LocationInfo> = locs
+                .iter()
+                .filter(|l| selector.matches(&l.tags) && l.writable() && !holding.contains(&l.id) && !exclude.contains(&l.id))
+                .collect();
+            let mut best = start;
+            for mask in 0u32..(1 << usable.len()) {
+                let mut g: BTreeSet<CopyGroup> = holding.iter().map(|id| min.group(&locs, *id)).collect();
+                for (i, l) in usable.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        g.insert(min.group_of(l));
+                    }
+                }
+                best = best.max(g.len());
+            }
+            prop_assert_eq!(groups.len(), best.min(need.max(start)));
+        }
     }
 
     proptest! {
