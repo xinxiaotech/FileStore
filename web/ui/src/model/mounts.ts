@@ -7,11 +7,16 @@ export interface MountRow {
   readOnly: boolean
   /** 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。 */
   allowOther: boolean
-  /** 是否开机自动挂载；后端还没有时不给。 */
-  autoMount?: boolean
+  /** 自动挂载：记在本机配置里，常驻进程启动时挂上。 */
+  autoMount: boolean
+  /** 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能勾选自动挂载。 */
+  thisRunOnly: boolean
   /** 报告剩余空间（df）时扣掉保留空间。界面上只在不扣时标出来。后端还没有时不给。 */
   dfMinusReserve?: boolean
-  status: 'mounted' | 'unmounted-externally'
+  /** 已挂载；被外部卸载；没有挂上（常驻进程启动时自动挂载失败，原因在 error）。 */
+  status: 'mounted' | 'unmounted-externally' | 'not-mounted'
+  /** 没有挂上的原因。 */
+  error?: string | null
 }
 
 export interface MountForm {
@@ -19,8 +24,8 @@ export interface MountForm {
   subtree: string
   readOnly: boolean
   allowOther: boolean
-  /** 开机自动挂载；后端还没有时不给，这一项不能选。 */
-  autoMount?: boolean
+  /** 自动挂载：记进本机配置，常驻进程启动时挂上。 */
+  autoMount: boolean
   /** 报告剩余空间时扣掉保留空间；后端还没有时不给，这一项不能选。 */
   dfMinusReserve?: boolean
 }
@@ -42,8 +47,10 @@ export interface MountsData {
   /** WebDAV 的地址，没开就是 null；不能挂载时提示可以改用它。 */
   webdav?: string | null
   mounts: MountRow[]
-  /** 挂载列表是否存在本机配置里（常驻进程重启后还在、用于开机自动挂载）；后端还没有时不给，这时列表只在常驻进程运行期间有。 */
-  persisted?: boolean
+  /** 自动挂载的记录在本机配置的哪个文件里；本机配置用不了时没有。 */
+  configFile?: string | null
+  /** 本机配置用不了的原因（读不了、看不懂、找不到配置目录）；这时不能勾选自动挂载。 */
+  configError?: string | null
   form: MountForm
   /** loading：正在读这个目录；error：读不了的原因（entries 仍是上一个读到的目录）。 */
   picker: { path: string; entries: DirEntry[]; selected: string | null; loading?: boolean; error?: string }

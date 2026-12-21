@@ -53,6 +53,54 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 元数据库的位置可以用 `--db` 或环境变量 `FILESTORE_DB` 指定。`file` 子命令还有 `ls`、`cat`、`mkdir`、`rm`、`mv` 等。
 
+## 自动挂载与随系统启动
+
+挂载时勾上“常驻进程启动时自动挂载”（命令行是 `filestore mount <目录> --auto-mount`，要先有运行中的 `serve`），这个挂载就记在这台机器的用户配置目录里（Linux `~/.config/filestore`，macOS `~/Library/Application Support/FileStore`，Windows `%LOCALAPPDATA%\FileStore`），不进元数据库；以后 `serve` 每次启动时自动挂上。`filestore mounts` 列出挂载和自动挂载的记录。
+
+FileStore 不会自己随系统启动。要开机或登录后就有网页界面和挂载，用系统自带的办法让 `filestore serve` 随登录启动，例如（把路径换成自己的；元数据库不在默认位置时加上 `--db`）：
+
+Linux（systemd 用户服务）：写入 `~/.config/systemd/user/filestore.service`，再运行 `systemctl --user enable --now filestore`。要在登录之前就启动，再运行一次 `loginctl enable-linger`。
+
+```ini
+[Unit]
+Description=FileStore
+
+[Service]
+ExecStart=/usr/local/bin/filestore serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+macOS（launchd）：写入 `~/Library/LaunchAgents/filestore.plist`，再运行 `launchctl load ~/Library/LaunchAgents/filestore.plist`。
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>filestore</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/filestore</string>
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+```
+
+Windows（任务计划程序）：在命令提示符里运行下面这一行，登录后启动。
+
+```bat
+schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\filestore.exe\" serve"
+```
+
+这几个例子没有在真机上逐一试过；Windows 上这样启动的进程在注销、关机时能不能把没落盘的数据写完，也还没有核对过，停止之前可以先在网页的设置页里停止常驻进程。
+
 **请定期备份元数据库**：没有它就还原不出目录结构和文件名。用 `filestore metadata backup <文件>`。
 
 ## 安全

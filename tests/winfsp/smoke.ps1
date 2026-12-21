@@ -2,9 +2,13 @@
 # 用法：pwsh -File tests/winfsp/smoke.ps1 <filestore.exe 的路径>
 param([string]$Exe = "target\release\filestore.exe")
 $ErrorActionPreference = 'Stop'
+# 程序的输出是 UTF-8；不设的话按系统代码页解码，中文会乱。
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("fs-smoke-" + [guid]::NewGuid())
 New-Item -ItemType Directory "$work\disk" | Out-Null
 $db = "$work\fs.db"
+# 本机配置（自动挂载的记录）也放在临时目录里，不碰这台机器上的。
+$env:FILESTORE_CONFIG_DIR = "$work\config"
 function Fs { & $Exe --db $db @args; if ($LASTEXITCODE -ne 0) { throw "filestore $args 失败" } }
 function Check($cond, $msg) { if (-not $cond) { throw "失败：$msg" } else { Write-Host "ok: $msg" } }
 function Annotate($text) { Write-Host ("::error::" + ($text -replace "`r?`n", " | ")) }
@@ -60,6 +64,10 @@ try {
 }
 
 # 第二部分：一个运行中的 serve 同时管理多个挂载（子目录、只读），命令行的请求转给它。
+# 常驻进程拿到锁之后才写连接信息文件；第一部分被强行结束的 mount 留下的旧文件先删掉，
+# 文件出现就说明 serve 起来了。不看输出的文字：没有常驻进程时 mounts 也成功。
+$addr = "$db.daemon.addr"
+Remove-Item $addr -ErrorAction SilentlyContinue
 $srv = Start-Process $Exe -ArgumentList @("--db", $db, "serve", "--listen", "127.0.0.1:0") -PassThru `
     -RedirectStandardOutput "$work\serve.out" -RedirectStandardError "$work\serve.err"
 try {
@@ -67,8 +75,10 @@ try {
     $up = $false
     while (-not $up -and (Get-Date) -lt $deadline) {
         if ($srv.HasExited) { throw "serve 提前退出：$(Get-Content "$work\serve.err" -Raw)" }
-        & $Exe --db $db mounts *> $null
-        $up = ($LASTEXITCODE -eq 0)
+        if (Test-Path $addr) {
+            & $Exe --db $db mounts *> $null
+            $up = ($LASTEXITCODE -eq 0)
+        }
         if (-not $up) { Start-Sleep -Milliseconds 300 }
     }
     Check $up "serve 起来了，命令行能连上它"

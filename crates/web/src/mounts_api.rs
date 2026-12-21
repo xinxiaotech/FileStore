@@ -17,6 +17,8 @@ pub enum MountStatus {
     Mounted,
     /// 不是经常驻进程卸载的（用户在终端里卸载了，或系统把它卸了）：现在没有挂着，记录还在。
     UnmountedExternally,
+    /// 要自动挂载、常驻进程启动时没能挂上（原因另给）：现在没有挂着，记录还在。
+    NotMounted,
 }
 
 impl MountStatus {
@@ -25,6 +27,7 @@ impl MountStatus {
         match self {
             MountStatus::Mounted => "mounted",
             MountStatus::UnmountedExternally => "unmounted-externally",
+            MountStatus::NotMounted => "not-mounted",
         }
     }
 }
@@ -36,27 +39,39 @@ pub struct MountInfo {
     pub read_only: bool,
     /// 是否允许其他用户访问。
     pub allow_other: bool,
+    /// 记在本机配置里，常驻进程启动时自动挂载。
+    pub auto_mount: bool,
+    /// 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能自动挂载。
+    pub this_run_only: bool,
     pub status: MountStatus,
+    /// 没有挂上的原因（状态是 `NotMounted` 时才有）。
+    pub error: Option<String>,
 }
 
 /// 由运行服务的程序提供：真正的挂载在它那里完成。
 pub trait MountControl: Send + Sync {
     /// 这个版本在这个系统上能不能挂载。
     fn supported(&self) -> bool;
-    /// 列表里的全部挂载，被外部卸载的也在里面。
+    /// 列表里的全部挂载，没有挂着的也在里面。
     fn list(&self) -> Vec<MountInfo>;
+    /// 自动挂载的记录在本机配置的哪个文件里，和用不了的原因。
+    fn config(&self) -> (Option<String>, Option<String>);
+    /// 挂载；`auto_mount`：记进本机配置，常驻进程启动时自动挂载。
     fn mount(
         &self,
         mountpoint: &str,
         subtree: &str,
         read_only: bool,
         allow_other: bool,
+        auto_mount: bool,
     ) -> Result<(), String>;
-    /// 卸载并从列表里去掉。
+    /// 让列表里的一个挂载自动挂载，或不再自动挂载（只改本机配置里的记录）。
+    fn set_auto_mount(&self, mountpoint: &str, on: bool) -> Result<(), String>;
+    /// 卸载并从列表里去掉（自动挂载的记录也去掉）。
     fn umount(&self, mountpoint: &str) -> Result<(), String>;
-    /// 把一个被外部卸载的挂载按原来的选项重新挂上。
+    /// 把一个没有挂着的挂载按原来的选项重新挂上。
     fn remount(&self, mountpoint: &str) -> Result<(), String>;
-    /// 清除一个被外部卸载的挂载的记录。
+    /// 清除一个没有挂着的挂载的记录。
     fn forget(&self, mountpoint: &str) -> Result<(), String>;
 }
 
@@ -127,7 +142,10 @@ fn mount_json(m: &MountInfo) -> String {
         ("subtree", json::string(&m.subtree)),
         ("read_only", m.read_only.to_string()),
         ("allow_other", m.allow_other.to_string()),
+        ("auto_mount", m.auto_mount.to_string()),
+        ("this_run_only", m.this_run_only.to_string()),
         ("status", json::string(m.status.name())),
+        ("error", json::opt_string(m.error.as_deref())),
     ])
 }
 
@@ -135,9 +153,9 @@ pub fn mounts(svc: &Services, req: &Request) -> R {
     let platform = platform();
     let supported = svc.mounts.as_ref().is_some_and(|m| m.supported());
     let allowed = trusted(req);
-    let list = match (&svc.mounts, allowed) {
-        (Some(m), true) => m.list(),
-        _ => vec![],
+    let (list, (config_file, config_error)) = match (&svc.mounts, allowed) {
+        (Some(m), true) => (m.list(), m.config()),
+        _ => (vec![], (None, None)),
     };
     let items = list.iter().map(mount_json).collect();
     Ok(Response::json(
@@ -148,6 +166,8 @@ pub fn mounts(svc: &Services, req: &Request) -> R {
             ("platform", json::string(platform)),
             ("host", json::string(&host_name())),
             ("mounts", json::array(items)),
+            ("config_file", json::opt_string(config_file.as_deref())),
+            ("config_error", json::opt_string(config_error.as_deref())),
             (
                 "free_drives",
                 json::array(free_drives().iter().map(|d| json::string(d)).collect()),
@@ -171,9 +191,20 @@ pub fn mount(svc: &Services, req: &Request) -> R {
         .mount(
             param(req, "mountpoint")?,
             if subtree.is_empty() { "/" } else { subtree },
-            req.query.contains_key("read_only"),
-            req.query.contains_key("allow_other"),
+            crate::flag(req, "read_only")?,
+            crate::flag(req, "allow_other")?,
+            crate::flag(req, "auto_mount")?,
         )
+        .map_err(|e| (409, e))?;
+    Ok(crate::ok())
+}
+
+/// 让列表里的一个挂载自动挂载（`auto_mount=1`），或不再自动挂载（不给 `auto_mount`）。
+pub fn auto_mount(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    need_trusted(req)?;
+    control(svc)?
+        .set_auto_mount(param(req, "mountpoint")?, crate::flag(req, "auto_mount")?)
         .map_err(|e| (409, e))?;
     Ok(crate::ok())
 }
@@ -298,13 +329,22 @@ mod tests {
             subtree: "/照片".into(),
             read_only: true,
             allow_other: true,
+            auto_mount: true,
+            this_run_only: false,
             status: MountStatus::Mounted,
+            error: None,
         };
         assert_eq!(
             mount_json(&m),
-            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"status":"mounted"}"#
+            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"auto_mount":true,"this_run_only":false,"status":"mounted","error":null}"#
         );
         m.status = MountStatus::UnmountedExternally;
-        assert!(mount_json(&m).ends_with(r#","status":"unmounted-externally"}"#));
+        assert!(mount_json(&m).ends_with(r#","status":"unmounted-externally","error":null}"#));
+        m.status = MountStatus::NotMounted;
+        m.error = Some("挂载点 /mnt/a b 不是空目录".into());
+        assert!(
+            mount_json(&m)
+                .ends_with(r#","status":"not-mounted","error":"挂载点 /mnt/a b 不是空目录"}"#)
+        );
     }
 }

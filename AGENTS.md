@@ -5,7 +5,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 ## 代码结构
 
 - `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。
-- `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`files.rs`、`blob.rs` 文件和 blob 命令。
+- `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`local_config.rs` 本机配置（自动挂载的记录，不进元数据库）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
 - `web/ui/src`：网页前端源码（React + TypeScript）。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
   - `views/`：各页面和对话框的视图，只收数据和回调，不取数据、不读时钟。`model/` 是界面用的数据形状（小驼峰），`fixtures/` 是示意数据，`showcase/` 把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）。视图加展示页就是网页界面的预期样子。
@@ -50,6 +50,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 ## 进程与测试注意
 
 - 同一时刻只有一个进程能改元数据库：常驻进程持有 `<元数据库>.daemon` 的独占锁，会改动数据的命令持有共享锁。写测试和手工试验时用独立的临时目录和元数据库。
+- 本机配置（自动挂载的记录）默认在用户配置目录里。经 cargo 运行的（`cargo run`、`cargo test`）由 `.cargo/config.toml` 指到 `target/dev-config`；不经 cargo 直接运行程序做手工试验时（例如 `target/release/filestore`），要把环境变量 `FILESTORE_CONFIG_DIR` 设成临时目录（`tests/pjdfstest/run.sh` 在容器里运行，不受影响）。
 - 挂载测试需要系统装有 FUSE。只停止你自己启动的进程，用 SIGINT 让它们自行卸载，不要强杀。
 - 不要往仓库里提交 `target/`、临时文件和仓库之外的参考项目。
 - 不要把使用者的个人信息（姓名、登录名、真实家目录路径等）写进仓库里的文件、示意数据和提交信息；示意数据用 `user`、`/home/user/` 这类通用值。提交作者来自 git 配置，不在此列。
