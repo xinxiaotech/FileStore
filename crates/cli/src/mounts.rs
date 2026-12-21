@@ -154,7 +154,12 @@ impl Mounts {
 
     /// 常驻进程启动时：照本机配置里的记录挂上。没挂上的留在列表里，写明原因。
     /// 返回要告诉用户的话（挂上了哪些、哪些没挂上、记录读不了）。
+    ///
+    /// 这时网页和命令行接口已经开着，可能已经有请求挂上了同一个挂载点：那次挂载和在一条
+    /// 没有挂着的记录上再挂载一样，它的选项（包括勾没勾自动挂载）取代记录，这里不再挂。
+    /// 整个过程拿着列表的锁，和挂载请求一个一个来。
     pub fn mount_recorded(&self) -> Vec<String> {
+        let mut list = self.list.lock().unwrap();
         let records = {
             let mut config = self.config.lock().unwrap();
             let loaded = match &*config {
@@ -171,8 +176,22 @@ impl Mounts {
             }
         };
         let mut said = Vec::new();
-        let mut list = self.list.lock().unwrap();
         for r in records {
+            if let Some(e) = list.iter().find(|e| e.record.mountpoint == r.mountpoint) {
+                let shown = r.mountpoint.display().to_string();
+                // 勾了自动挂载的，挂载时已经把记录换成了它的选项。
+                if !e.record.auto {
+                    said.push(match self.with_config(|c| c.remove(&r.mountpoint)) {
+                        Ok(()) => format!(
+                            "{shown} 在自动挂载之前已经按请求挂上，没有勾自动挂载，它的自动挂载记录去掉了"
+                        ),
+                        Err(err) => format!(
+                            "{shown} 在自动挂载之前已经按请求挂上，没有勾自动挂载，但去掉它的自动挂载记录失败：{err}"
+                        ),
+                    });
+                }
+                continue;
+            }
             let record = Record {
                 mountpoint: r.mountpoint,
                 subtree: r.subtree,
@@ -706,4 +725,73 @@ mod sys {
         Ok(())
     }
     pub fn discard(_: Handle) {}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::local_config::AutoMounts;
+    use crate::open::{Need, create_fs, open_all};
+    use filestore_core::clock::SystemClock;
+
+    fn fuse_available() -> bool {
+        Path::new("/dev/fuse").exists()
+            && std::process::Command::new("fusermount3")
+                .arg("-V")
+                .output()
+                .is_ok_and(|o| o.status.success())
+    }
+
+    /// 自动挂载在网页和命令行接口开好之后才做：这中间先来了一个挂载同一个挂载点的请求时，
+    /// 照记录挂载时不再挂它，列表里只有一条；那次挂载的选项取代记录，没勾自动挂载的记录去掉。
+    #[test]
+    fn a_mount_requested_before_the_recorded_ones_are_mounted_takes_their_place() {
+        if !fuse_available() {
+            eprintln!("没有 FUSE，跳过");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fs.db");
+        create_fs(&db, 4096, None, None).unwrap();
+        let o = open_all(&Some(db.clone()), Need::Nothing).unwrap();
+        let fs = Arc::new(Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock)).unwrap());
+        let conf = d.path().join("conf");
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let config = AutoMounts::in_dir(&conf, &db).unwrap();
+        for m in [&a, &b] {
+            config
+                .set(AutoMount {
+                    mountpoint: m.clone(),
+                    subtree: "/".into(),
+                    read_only: true,
+                    allow_other: false,
+                })
+                .unwrap();
+        }
+        let mounts = Mounts::new(fs, AutoMounts::in_dir(&conf, &db));
+        // a：挂上，不勾自动挂载；b：挂上，勾了自动挂载、读写。
+        mounts.mount(&a, "/", false, false, false).unwrap();
+        mounts.mount(&b, "/", false, false, true).unwrap();
+        let said = mounts.mount_recorded();
+        let list = mounts.list();
+        let got: Vec<_> = list
+            .iter()
+            .map(|m| (m.mountpoint.clone(), m.status, m.read_only, m.auto_mount))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (a.clone(), Status::Mounted, false, false),
+                (b.clone(), Status::Mounted, false, true),
+            ],
+            "{said:?}"
+        );
+        let left = config.load().unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].mountpoint, b);
+        assert!(!left[0].read_only);
+        assert!(mounts.unmount_all().is_empty());
+    }
 }

@@ -115,7 +115,7 @@ impl AutoMounts {
         Self::in_dir(&dir()?, db)
     }
 
-    fn in_dir(dir: &Path, db: &Path) -> Result<Self, String> {
+    pub(crate) fn in_dir(dir: &Path, db: &Path) -> Result<Self, String> {
         let canonical = std::fs::canonicalize(db).map_err(|e| format!("{}：{e}", db.display()))?;
         let db = canonical
             .to_str()
