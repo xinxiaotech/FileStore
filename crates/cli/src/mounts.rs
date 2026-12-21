@@ -14,6 +14,8 @@ pub struct Info {
     pub mountpoint: PathBuf,
     pub subtree: String,
     pub read_only: bool,
+    /// 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。
+    pub allow_other: bool,
 }
 
 struct Entry {
@@ -80,6 +82,7 @@ impl Mounts {
                 mountpoint,
                 subtree: subtree.to_string(),
                 read_only,
+                allow_other: allow_other && sys::HAS_ALLOW_OTHER,
             },
             handle,
             since: std::time::Instant::now(),
@@ -112,6 +115,7 @@ impl Mounts {
                 mountpoint: e.info.mountpoint.clone(),
                 subtree: e.info.subtree.clone(),
                 read_only: e.info.read_only,
+                allow_other: e.info.allow_other,
             })
             .collect()
     }
@@ -141,6 +145,7 @@ impl filestore_web::MountControl for Mounts {
                 mountpoint: m.mountpoint.display().to_string(),
                 subtree: m.subtree,
                 read_only: m.read_only,
+                allow_other: m.allow_other,
             })
             .collect()
     }
@@ -166,6 +171,7 @@ mod sys {
 
     pub const SUPPORTED: bool = true;
     pub const UNSUPPORTED: &str = "";
+    pub const HAS_ALLOW_OTHER: bool = true;
     pub type Handle = filestore_fuse::Mounted;
 
     pub fn normalize(p: &Path) -> Result<PathBuf, String> {
@@ -226,6 +232,8 @@ mod sys {
 
     pub const SUPPORTED: bool = true;
     pub const UNSUPPORTED: &str = "";
+    /// WinFsp 的挂载对所有人开放，没有“允许其他用户访问”这个选项。
+    pub const HAS_ALLOW_OTHER: bool = false;
     pub struct Handle(Option<filestore_winfsp::Mounted>);
 
     fn drive(p: &Path) -> Option<String> {
@@ -300,6 +308,7 @@ mod sys {
 
     pub const SUPPORTED: bool = false;
     pub const UNSUPPORTED: &str = "这个版本不带挂载；请用 WebDAV（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本";
+    pub const HAS_ALLOW_OTHER: bool = false;
     pub struct Handle;
 
     pub fn normalize(p: &Path) -> Result<PathBuf, String> {

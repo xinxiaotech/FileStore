@@ -482,7 +482,9 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert!(is_mounted(&m1));
     let (_, body) = http(&addr, "GET", "/api/mounts", auth);
     assert!(
-        body.contains("/docs") && body.contains("\"read_only\":true"),
+        body.contains("/docs")
+            && body.contains("\"read_only\":true")
+            && body.contains("\"allow_other\":false"),
         "{body}"
     );
     // 同一个目录不能挂两次；不存在的子树被拒绝；缺少认证头的变更请求被拒绝。

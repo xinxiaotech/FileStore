@@ -14,6 +14,8 @@ pub struct MountInfo {
     pub mountpoint: String,
     pub subtree: String,
     pub read_only: bool,
+    /// 是否允许其他用户访问。
+    pub allow_other: bool,
 }
 
 /// 由运行服务的程序提供：真正的挂载在它那里完成。
@@ -92,6 +94,15 @@ fn free_drives() -> Vec<String> {
         .collect()
 }
 
+fn mount_json(m: &MountInfo) -> String {
+    json::object(&[
+        ("mountpoint", json::string(&m.mountpoint)),
+        ("subtree", json::string(&m.subtree)),
+        ("read_only", m.read_only.to_string()),
+        ("allow_other", m.allow_other.to_string()),
+    ])
+}
+
 pub fn mounts(svc: &Services, req: &Request) -> R {
     let platform = platform();
     let supported = svc.mounts.as_ref().is_some_and(|m| m.supported());
@@ -100,16 +111,7 @@ pub fn mounts(svc: &Services, req: &Request) -> R {
         (Some(m), true) => m.list(),
         _ => vec![],
     };
-    let items = list
-        .into_iter()
-        .map(|m| {
-            json::object(&[
-                ("mountpoint", json::string(&m.mountpoint)),
-                ("subtree", json::string(&m.subtree)),
-                ("read_only", m.read_only.to_string()),
-            ])
-        })
-        .collect();
+    let items = list.iter().map(mount_json).collect();
     Ok(Response::json(
         200,
         json::object(&[
@@ -237,4 +239,23 @@ pub fn make_dir(req: &Request) -> R {
     }
     std::fs::create_dir(dir.join(name)).map_err(|e| bad(e.to_string()))?;
     Ok(crate::ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listed_mount_carries_its_options() {
+        let m = MountInfo {
+            mountpoint: "/mnt/a b".into(),
+            subtree: "/照片".into(),
+            read_only: true,
+            allow_other: true,
+        };
+        assert_eq!(
+            mount_json(&m),
+            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true}"#
+        );
+    }
 }

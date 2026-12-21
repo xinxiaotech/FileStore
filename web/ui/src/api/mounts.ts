@@ -15,20 +15,20 @@ export interface MountsInfo {
 }
 
 interface ApiMounts extends Omit<MountsInfo, 'mounts'> {
-  mounts: { mountpoint: string; subtree: string; readOnly: boolean }[]
+  mounts: { mountpoint: string; subtree: string; readOnly: boolean; allowOther: boolean }[]
 }
 
 /**
- * 后端只记着现在挂着的挂载，给出挂载点、子目录、是否只读；
- * 是否允许其他用户访问、开机自动挂载、df 的口径都不给，视图在那里标“未实现”。
+ * 后端只记着现在挂着的挂载，给出挂载点、子目录、是否只读、是否允许其他用户访问；
+ * 开机自动挂载、df 的口径都不给，视图在那里标“未实现”。
  */
 export async function getMounts(): Promise<MountsInfo> {
   const r = await get<ApiMounts>('/api/mounts')
   return { ...r, mounts: r.mounts.map((m) => ({ ...m, status: 'mounted' as const })) }
 }
 
-export const mount = (q: { mountpoint: string; subtree: string; readOnly: boolean; allowOthers: boolean }) =>
-  post('/api/mounts/mount', { mountpoint: q.mountpoint, subtree: q.subtree, read_only: q.readOnly, allow_other: q.allowOthers })
+export const mount = (q: { mountpoint: string; subtree: string; readOnly: boolean; allowOther: boolean }) =>
+  post('/api/mounts/mount', { mountpoint: q.mountpoint, subtree: q.subtree, read_only: q.readOnly, allow_other: q.allowOther })
 
 export const unmount = (mountpoint: string) => post('/api/mounts/umount', { mountpoint })
 

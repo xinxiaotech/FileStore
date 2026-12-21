@@ -5,8 +5,8 @@ export interface MountRow {
   /** 挂载的子目录；根目录表示整个文件系统。 */
   subtree: string
   readOnly: boolean
-  /** 是否允许其他用户访问；后端还没有时不给。 */
-  allowOthers?: boolean
+  /** 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。 */
+  allowOther: boolean
   /** 是否开机自动挂载；后端还没有时不给。 */
   autoMount?: boolean
   /** 报告剩余空间（df）时扣掉保留空间。界面上只在不扣时标出来。后端还没有时不给。 */
@@ -18,7 +18,7 @@ export interface MountForm {
   mountpoint: string
   subtree: string
   readOnly: boolean
-  allowOthers: boolean
+  allowOther: boolean
   /** 开机自动挂载；后端还没有时不给，这一项不能选。 */
   autoMount?: boolean
   /** 报告剩余空间时扣掉保留空间；后端还没有时不给，这一项不能选。 */

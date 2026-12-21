@@ -4,12 +4,12 @@ export const mountsData: MountsData = {
   host: 'nas-home',
   platform: 'linux',
   mounts: [
-    { mountpoint: '/mnt/filestore', subtree: '/', readOnly: false, allowOthers: true, autoMount: true, dfMinusReserve: true, status: 'mounted' },
-    { mountpoint: '/mnt/build', subtree: '/构建', readOnly: false, allowOthers: false, autoMount: false, dfMinusReserve: true, status: 'mounted' },
-    { mountpoint: '/mnt/photos-ro', subtree: '/照片', readOnly: true, allowOthers: false, autoMount: true, dfMinusReserve: false, status: 'unmounted-externally' },
+    { mountpoint: '/mnt/filestore', subtree: '/', readOnly: false, allowOther: true, autoMount: true, dfMinusReserve: true, status: 'mounted' },
+    { mountpoint: '/mnt/build', subtree: '/构建', readOnly: false, allowOther: false, autoMount: false, dfMinusReserve: true, status: 'mounted' },
+    { mountpoint: '/mnt/photos-ro', subtree: '/照片', readOnly: true, allowOther: false, autoMount: true, dfMinusReserve: false, status: 'unmounted-externally' },
   ],
   persisted: true,
-  form: { mountpoint: '/mnt/archive', subtree: '/档案', readOnly: false, allowOthers: false, autoMount: true, dfMinusReserve: true },
+  form: { mountpoint: '/mnt/archive', subtree: '/档案', readOnly: false, allowOther: false, autoMount: true, dfMinusReserve: true },
   picker: {
     path: '/mnt/',
     entries: [
@@ -35,13 +35,13 @@ export const mountsWindows: MountsData = {
   ...mountsData,
   host: 'DESKTOP-7K2',
   platform: 'windows',
-  mounts: [{ mountpoint: 'Z:', subtree: '/', readOnly: false, allowOthers: false, autoMount: true, dfMinusReserve: true, status: 'mounted' }],
+  mounts: [{ mountpoint: 'Z:', subtree: '/', readOnly: false, allowOther: false, autoMount: true, dfMinusReserve: true, status: 'mounted' }],
   form: { ...mountsData.form, mountpoint: 'Y:', subtree: '' },
   picker: { path: '可用盘符', entries: [{ name: 'Y:', state: 'free' }, { name: 'X:', state: 'free' }, { name: 'W:', state: 'free' }], selected: 'Y:' },
 }
 
 /** macOS：挂载前端是 macFUSE。 */
-export const mountsMac: MountsData = { ...mountsData, host: 'mac-mini', platform: 'macos', mounts: [{ ...mountsData.mounts[0], mountpoint: '/Users/user/FileStore', allowOthers: false }] }
+export const mountsMac: MountsData = { ...mountsData, host: 'mac-mini', platform: 'macos', mounts: [{ ...mountsData.mounts[0], mountpoint: '/Users/user/FileStore', allowOther: false }] }
 
 /** 这个版本不带挂载（Windows 上没有 WinFsp 特性的版本）；WebDAV 开着，提示可以改用它。 */
 export const mountsUnsupported: MountsData = { ...mountsWindows, unavailable: 'unsupported', webdav: 'http://127.0.0.1:8080/dav/', mounts: [] }

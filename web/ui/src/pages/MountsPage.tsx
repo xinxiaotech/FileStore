@@ -19,7 +19,7 @@ function failed(what: string, e: unknown): string {
 }
 
 /** 开机自动挂载和 df 的口径后端还没有，表单里不给这两项。 */
-const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOthers: false }
+const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false }
 
 type DialogState = { kind: 'unmount'; mountpoint: string; busy: boolean } | { kind: 'mkdir' }
 
@@ -128,7 +128,7 @@ export function MountsPage() {
     const sub = form.subtree.trim()
     const subtree = !sub ? '/' : sub.startsWith('/') ? sub : `/${sub}`
     setBusy(true)
-    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOthers: form.allowOthers && !windows })
+    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows })
       .then(
         () => {
           notify('ok', `已把${subtree === '/' ? '整个文件系统' : ` ${subtree} `}挂载到 ${data.host} 的 ${mountpoint}`)

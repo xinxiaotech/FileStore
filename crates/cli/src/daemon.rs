@@ -186,10 +186,15 @@ pub(crate) fn start_daemon(
                         for m in list {
                             files::outln!(
                                 io,
-                                "{}  文件系统的 {}{}",
+                                "{}  文件系统的 {}{}{}",
                                 m.mountpoint.display(),
                                 m.subtree,
-                                if m.read_only { "  只读" } else { "" }
+                                if m.read_only { "  只读" } else { "" },
+                                if m.allow_other {
+                                    "  允许其他用户访问"
+                                } else {
+                                    ""
+                                }
                             );
                         }
                         Ok(())
