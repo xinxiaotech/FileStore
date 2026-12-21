@@ -66,9 +66,10 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
 
   const remove = async (l: LocationInfo, force: boolean) => {
     try {
-      const { lost } = await removeLocation(l.name, force)
-      if (lost > 0) notify('bad', `已强制移除“${l.name}”：有 ${lost.toLocaleString()} 个 object 只在它上面有副本，这些数据在 FileStore 里从此读不到。存储位置里的文件没有删除。`)
-      else notify('ok', `已${force ? '强制' : ''}移除“${l.name}”${force ? '，没有数据因此读不到' : ''}。存储位置里的文件没有删除。`)
+      const { lost, quarantined } = await removeLocation(l.name, force)
+      const q = quarantined > 0 ? `${quarantined.toLocaleString()} 份被隔离的副本的记录一并丢掉了。` : ''
+      if (lost > 0) notify('bad', `已强制移除“${l.name}”：有 ${lost.toLocaleString()} 个 object 只在它上面有副本，这些数据在 FileStore 里从此读不到。${q}存储位置里的文件没有删除。`)
+      else notify('ok', `已${force ? '强制' : ''}移除“${l.name}”${force ? '，没有数据因此读不到' : ''}。${q}存储位置里的文件没有删除。`)
       if (selectedId === l.id) navigate('locations')
     } catch (e) {
       notify('bad', `移除“${l.name}”没有成功：${errorText(e)}`)

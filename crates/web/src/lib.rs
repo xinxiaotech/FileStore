@@ -484,14 +484,17 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            let lost = locations::remove(&svc.meta, name, param(req, "force").is_ok())
+            let removed = locations::remove(&svc.meta, name, param(req, "force").is_ok())
                 .map_err(|e| (409, e.to_string()))?;
             if let Some(id) = id {
                 svc.live.detach(&svc.layer, id);
             }
             Ok(Response::json(
                 200,
-                json::object(&[("lost", lost.to_string())]),
+                json::object(&[
+                    ("lost", removed.lost.to_string()),
+                    ("quarantined", removed.quarantined.to_string()),
+                ]),
             ))
         }
         "/api/location/rename" => {

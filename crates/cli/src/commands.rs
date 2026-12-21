@@ -217,11 +217,19 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         }
         LocationCommand::Remove { name, force } => {
             let meta = open_meta(db, true)?;
-            let lost = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
-            if lost > 0 {
-                println!("已移除 {name}；有 {lost} 个 object 只在这里有副本，它们的数据现在读不到");
-            } else {
-                println!("已移除 {name}");
+            let r = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
+            println!("已移除 {name}");
+            if r.lost > 0 {
+                println!(
+                    "有 {} 个 object 只在这里有副本，它们的数据现在读不到",
+                    r.lost
+                );
+            }
+            if r.quarantined > 0 {
+                println!(
+                    "这里的 {} 份被隔离的副本的记录一并丢掉了，它们的文件留在存储位置里",
+                    r.quarantined
+                );
             }
         }
         LocationCommand::Rename { name, new_name } => {

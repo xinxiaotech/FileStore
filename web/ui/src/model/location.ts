@@ -49,7 +49,7 @@ export interface LocationInfo {
   uniqueBytes: number
   /** 涉及的文件数；后端还没有时不给。 */
   uniqueFileCount?: number
-  /** 这里被隔离的副本数（检查时发现损坏或丢失的，不算副本，不在 objectCount 里）；还有的时候不能移除。没有时可以不给。 */
+  /** 这里被隔离的副本数（检查时发现损坏或丢失的，不算副本，不在 objectCount 里）；不挡移除，移除时记录一并丢掉。没有时可以不给。 */
   quarantinedCount?: number
   /** 有条目匹配到这个存储位置的副本要求；后端还没有时不给。 */
   matched?: MatchedRequirement[]
@@ -149,9 +149,7 @@ function writeBlockReason(l: LocationInfo): string | null {
       return '已设为只读，不再放入新数据；已有数据照常可读。'
     case 'drained':
       return drainDone(l)
-        ? (l.quarantinedCount ?? 0) > 0
-          ? `已经排空，这里没有副本了；还有 ${l.quarantinedCount!.toLocaleString()} 份被隔离的副本，在任务页确认删除之后才能移除。`
-          : '已经排空，这里没有副本了，可以移除。'
+        ? '已经排空，这里没有副本了，可以移除。'
         : '正在排空，不再放入新数据。'
     case 'offline':
       return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'
@@ -179,14 +177,12 @@ export function drainDone(l: LocationInfo): boolean {
 
 /**
  * 当前状态下可以做的操作，按界面上出现的顺序。
- * 移除要求已排空或下线、并且这里没有副本；不满足时只能强制移除。还有被隔离的副本时，移除会被拒绝（对话框里说明），
- * 所以同时给出强制移除。
+ * 移除要求已排空或下线、并且这里没有副本；不满足时只能强制移除。被隔离的副本不挡移除（对话框里说明有几份）。
  */
 export function actionsOf(l: LocationInfo): LocationAction[] {
   const out: LocationAction[] = []
   if (l.desired === 'pending') return ['enable', 'remove']
-  const quarantined = (l.quarantinedCount ?? 0) > 0
-  if (drainDone(l)) return quarantined ? ['remove', 'force-remove', 'cancel-drain'] : ['remove', 'cancel-drain']
+  if (drainDone(l)) return ['remove', 'cancel-drain']
   if (l.observed === 'needs-action') out.push('resolve')
   // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都由用户上线。
   if (l.desired === 'offline' || l.observed === 'offline') out.push('online')
@@ -195,7 +191,7 @@ export function actionsOf(l: LocationInfo): LocationAction[] {
   if (l.desired === 'drained') out.push('cancel-drain')
   else out.push('drain')
   if (l.desired !== 'offline') out.push('take-offline')
-  if ((l.desired === 'drained' || l.desired === 'offline') && l.objectCount === 0) out.push(...(quarantined ? ['remove', 'force-remove'] as const : ['remove'] as const))
+  if ((l.desired === 'drained' || l.desired === 'offline') && l.objectCount === 0) out.push('remove')
   else out.push('force-remove')
   return out
 }

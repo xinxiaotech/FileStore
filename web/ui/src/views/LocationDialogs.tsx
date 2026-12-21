@@ -378,12 +378,12 @@ export function DrainDialog(p: {
 /**
  * 移除（已排空，或者已下线并且这里没有副本）：输入名称确认。
  * pendingDeleteCount：这里还等着回收的文件数（已经搬走或删掉、过了宽限期才真正删除的旧文件）；还有的时候不能移除，说明原因。
- * 这里还有被隔离的副本（l.quarantinedCount）时也不能移除：先在任务页确认删除它们，或者强制移除。
+ * 这里还有被隔离的副本（l.quarantinedCount）时照样能移除，先说明有几份：它们的记录随之丢掉，文件留在存储位置里。
  */
 export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
   const quarantined = p.l.quarantinedCount ?? 0
-  const waiting = (p.pendingDeleteCount ?? 0) > 0 || quarantined > 0
+  const waiting = (p.pendingDeleteCount ?? 0) > 0
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
@@ -392,7 +392,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}</span>
       {quarantined > 0 && (
         <Note kind="warn">
-          <b>现在还不能移除：</b>这里还有 {quarantined.toLocaleString()} 份被隔离的副本（检查时发现损坏或丢失的，已经不算副本）。先到任务页确认删除它们；或者用“强制移除…”，它们的记录随之丢掉，文件留在存储位置里。
+          这里还有 <b>{quarantined.toLocaleString()} 份被隔离的副本</b>（检查时发现损坏或丢失的，已经不算副本）。移除时它们的记录随之丢掉，文件留在存储位置里，之后不会再被 FileStore 列出或删除。
         </Note>
       )}
       {(p.pendingDeleteCount ?? 0) > 0 && (

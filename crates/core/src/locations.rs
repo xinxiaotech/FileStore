@@ -376,12 +376,21 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
     })?)
 }
 
+/// 移除存储位置的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Removed {
+    /// 只在这里有副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。
+    pub lost: usize,
+    /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
+    pub quarantined: usize,
+}
+
 /// 移除一个存储位置的记录（不动里面的文件）。
 ///
-/// 默认只在它已经空了（没有副本、没有被隔离的副本、没有待删除的文件）、并且期望状态不是
-/// 启用或只读（还可能有新的写入）时才允许。`force` 时丢掉这里的副本记录（被隔离的也在内，
-/// 它们的文件留在原处）和待删除记录：只在这里有副本的 object 从此读不到，返回丢失的 object 数。
-pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlError> {
+/// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
+/// 新的写入）时才允许。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
+/// 还丢掉这里的副本记录和待删除记录：只在这里有副本的 object 从此读不到。
+pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlError> {
     let rec = list(meta)?
         .into_iter()
         .find(|r| r.name == name)
@@ -397,12 +406,6 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
             return Err(ControlError(format!(
                 "这里还有 {} 份副本（其中 {} 个 object 只有这一份），先排空",
                 occ.replica_count, occ.only_copy_count
-            )));
-        }
-        if occ.quarantined_count > 0 {
-            return Err(ControlError(format!(
-                "这里还有 {} 份被隔离的副本，先确认删除它们；强制移除会丢掉它们的记录，文件留在原处",
-                occ.quarantined_count
             )));
         }
         if occ.pending_delete_count > 0 {
@@ -421,7 +424,10 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
         tx.commit()?;
         Ok(())
     })?;
-    Ok(occ.only_copy_count)
+    Ok(Removed {
+        lost: occ.only_copy_count,
+        quarantined: occ.quarantined_count,
+    })
 }
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。
@@ -842,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn quarantined_replicas_are_counted_apart_and_hold_up_removal_unless_forced() {
+    fn quarantined_replicas_are_counted_apart_and_do_not_hold_up_removal() {
         let (meta, drivers, clock) = setup();
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ra = add(
@@ -881,7 +887,7 @@ mod tests {
         assert_eq!((v.object_count, v.under_replicated_count), (2, 1));
         assert_eq!((v.cache_only_count, v.quarantined_count), (0, 1));
 
-        // 移除：副本搬空了，被隔离的那份还在时不让移除，除非强制。
+        // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉。
         set_desired(&meta, "a", DesiredState::Drained).unwrap();
         meta.with(|c| {
             Ok(c.execute(
@@ -890,11 +896,13 @@ mod tests {
             )?)
         })
         .unwrap();
-        let refused = remove(&meta, "a", false).unwrap_err().0;
-        assert!(refused.contains("1 份被隔离的副本"), "{refused}");
-        assert_eq!(list(&meta).unwrap().len(), 2);
-        // 强制移除丢掉它的记录；没有因此读不到的 object。
-        assert_eq!(remove(&meta, "a", true).unwrap(), 0);
+        assert_eq!(
+            remove(&meta, "a", false).unwrap(),
+            Removed {
+                lost: 0,
+                quarantined: 1
+            }
+        );
         assert_eq!(list(&meta).unwrap().len(), 1);
         assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
     }

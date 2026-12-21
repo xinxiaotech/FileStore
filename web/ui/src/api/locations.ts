@@ -129,5 +129,8 @@ export interface LocationUsage {
 
 export const getUsage = (name: string) => get<LocationUsage>('/api/location/usage', { name })
 
-/** 移除存储位置的记录（不动里面的文件）。force 时丢掉这里的副本记录（被隔离的也是，文件留在原处）；lost 是因此读不到的 object 数。 */
-export const removeLocation = (name: string, force: boolean) => post<{ lost: number }>('/api/location/remove', { name, force })
+/**
+ * 移除存储位置的记录（不动里面的文件）。这里被隔离的副本不挡移除，记录一并丢掉、文件留在原处（quarantined 是份数）；
+ * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数。
+ */
+export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number }>('/api/location/remove', { name, force })
