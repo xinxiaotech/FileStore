@@ -163,6 +163,15 @@ impl Multi {
         self.policy.lock().unwrap().default = p;
     }
 
+    /// 给一个 blob 另设策略（像它的文件标签命中了一条绑定）；`None` 回到默认的。
+    pub fn set_blob_policy(&self, blob: BlobId, p: Option<Policy>) {
+        let mut policies = self.policy.lock().unwrap();
+        match p {
+            Some(p) => policies.of_blob.insert(blob, p),
+            None => policies.of_blob.remove(&blob),
+        };
+    }
+
     /// 让询问策略一律失败（元数据库一时读不出），或恢复。
     pub fn set_policy_failing(&self, failing: bool) {
         self.policy.lock().unwrap().failing = failing;
@@ -1216,22 +1225,33 @@ fn an_unsatisfiable_policy_is_reported_not_hidden() {
     assert_eq!(r.unsatisfied, 1);
 }
 
+/// 随机测试里有两个文件：第 0 个总是用默认的策略，第 1 个可以另有自己的（像它的文件标签
+/// 命中了一条绑定）。
+const FILES: usize = 2;
+
 #[derive(Clone, Debug)]
 enum Step {
     Write {
+        file: usize,
         off: u64,
         data: Vec<u8>,
     },
-    Flush,
-    Truncate(u64),
+    Flush(usize),
+    Truncate(usize, u64),
+    /// 默认的策略（文件系统级设置）换成第几种。
     Policy(usize),
+    /// 第 1 个文件的策略换成第几种，或者回到默认的（像改了它的标签或绑定）；随后像命名层那样
+    /// 请数据层重新规划它。
+    FilePolicy(Option<usize>),
+    /// 只调和请求了重新规划的 blob。
+    ReconcileInvalidated,
     Offline(usize, bool),
     Drain(usize, bool),
     /// 排空第几个存储位置，这次排空不用备用存储位置。
     DrainWithoutFallback(usize),
     Reconcile,
     Reclaim,
-    Compact,
+    Compact(usize),
     /// 过一段时间（缓存副本的有效期是 100 秒）之后淘汰过期的缓存副本。
     Evict(u64),
     CacheJobs,
@@ -1284,46 +1304,79 @@ fn policy_variant(k: usize) -> Policy {
 
 const POLICY_VARIANTS: usize = 12;
 
-/// 每个被引用的 object 的副本按当前策略的计数键算是几份；一份副本都没有的也在里面（0 份）。
-fn copy_counts(m: &Multi, policy: &Policy) -> BTreeMap<ObjectId, usize> {
+/// 两个文件各自当前的策略。
+struct FilePolicies {
+    ids: [BlobId; FILES],
+    default: Policy,
+    own: Option<Policy>,
+}
+
+impl FilePolicies {
+    fn of_file(&self, file: usize) -> &Policy {
+        match (file, &self.own) {
+            (1, Some(p)) => p,
+            _ => &self.default,
+        }
+    }
+
+    fn of_blob(&self, blob: BlobId) -> &Policy {
+        self.of_file(self.ids.iter().position(|b| *b == blob).unwrap_or(0))
+    }
+}
+
+/// 被引用的 object 属于哪个 blob。
+fn blob_of_objects(m: &Multi) -> BTreeMap<ObjectId, BlobId> {
+    m.meta
+        .with(|c| {
+            let mut stmt = c.prepare("SELECT DISTINCT object_id, blob_id FROM slice")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (o, b) = row?;
+                out.insert(
+                    ObjectId(o.try_into().unwrap()),
+                    BlobId(b.try_into().unwrap()),
+                );
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// 每个被引用的 object 的副本按它所属文件当前策略的计数键算是几份，和那个策略要的保底份数；
+/// 一份副本都没有的也在里面（0 份）。
+fn copy_counts(m: &Multi, policies: &FilePolicies) -> BTreeMap<ObjectId, (usize, usize)> {
     let view = m.view.lock().unwrap().clone();
     let replicas = m.replicas();
-    let referenced: Vec<ObjectId> = m
-        .meta
-        .with(|c| {
-            let mut stmt = c.prepare("SELECT DISTINCT object_id FROM slice")?;
-            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(ObjectId(row?.try_into().unwrap()));
-            }
-            Ok(v)
-        })
-        .unwrap();
-    referenced
+    blob_of_objects(m)
         .into_iter()
-        .map(|o| {
-            let n = replicas.get(&o).map_or(0, |locs| {
-                policy.min_copies.count(&view, locs.iter().copied())
-            });
-            (o, n)
+        .map(|(o, blob)| {
+            let min = &policies.of_blob(blob).min_copies;
+            let n = replicas
+                .get(&o)
+                .map_or(0, |locs| min.count(&view, locs.iter().copied()));
+            (o, (n, min.required()))
         })
         .collect()
 }
 
 fn arb_step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        4 => (0u64..40, prop::collection::vec(any::<u8>(), 1..14))
-            .prop_map(|(off, data)| Step::Write { off, data }),
-        3 => Just(Step::Flush),
-        1 => (0u64..50).prop_map(Step::Truncate),
+        4 => (0..FILES, 0u64..40, prop::collection::vec(any::<u8>(), 1..14))
+            .prop_map(|(file, off, data)| Step::Write { file, off, data }),
+        3 => (0..FILES).prop_map(Step::Flush),
+        1 => (0..FILES, 0u64..50).prop_map(|(f, len)| Step::Truncate(f, len)),
         3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
+        2 => prop::option::of(0..POLICY_VARIANTS).prop_map(Step::FilePolicy),
+        1 => Just(Step::ReconcileInvalidated),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
         1 => (0usize..4).prop_map(Step::DrainWithoutFallback),
         3 => Just(Step::Reconcile),
         2 => Just(Step::Reclaim),
-        1 => Just(Step::Compact),
+        1 => (0..FILES).prop_map(Step::Compact),
         2 => (0u64..300).prop_map(Step::Evict),
         1 => Just(Step::CacheJobs),
         1 => (0usize..4).prop_map(Step::Damage),
@@ -1335,42 +1388,59 @@ fn arb_step() -> impl Strategy<Value = Step> {
 
 fn run(steps: &[Step]) -> Result<(), String> {
     let m = Multi::new(4, copies(1));
-    let id = m.layer.create().unwrap();
-    let mut model: Vec<u8> = Vec::new();
-    let mut policy = copies(1);
+    let ids = [m.layer.create().unwrap(), m.layer.create().unwrap()];
+    let mut models: [Vec<u8>; FILES] = Default::default();
+    let mut policies = FilePolicies {
+        ids,
+        default: copies(1),
+        own: None,
+    };
     for (n, step) in steps.iter().enumerate() {
-        let before = copy_counts(&m, &policy);
+        let before = copy_counts(&m, &policies);
         match step {
-            Step::Write { off, data } => {
+            Step::Write { file, off, data } => {
                 m.layer
-                    .write_at(id, *off, data)
+                    .write_at(ids[*file], *off, data)
                     .map_err(|e| format!("{n} write {e}"))?;
+                let model = &mut models[*file];
                 let end = *off as usize + data.len();
                 if model.len() < end {
                     model.resize(end, 0);
                 }
                 model[*off as usize..end].copy_from_slice(data);
             }
-            Step::Flush => {
+            Step::Flush(file) => {
                 // 存储位置离线或被排空时刷出可以失败，但失败后内容必须不变。
-                // 成功时新写的 object 都达到了保底份数（必要时靠备用存储位置）。
-                if m.flush(id).is_ok() {
-                    let need = policy.min_copies.required();
-                    for (o, have) in copy_counts(&m, &policy) {
+                // 成功时新写的 object 都达到了它所属文件的保底份数（必要时靠备用存储位置）。
+                if m.flush(ids[*file]).is_ok() {
+                    for (o, (have, need)) in copy_counts(&m, &policies) {
                         if !before.contains_key(&o) && have < need {
                             return Err(format!("{n} 刷出成功，新的 object {o:?} 只有 {have} 份"));
                         }
                     }
                 }
             }
-            Step::Truncate(len) => match m.layer.truncate(id, *len) {
-                Ok(()) => model.resize(*len as usize, 0),
+            Step::Truncate(file, len) => match m.layer.truncate(ids[*file], *len) {
+                Ok(()) => models[*file].resize(*len as usize, 0),
                 Err(DataError::NoLocation) | Err(DataError::MinCopiesNotMet { .. }) => {}
                 Err(e) => return Err(format!("{n} truncate {e}")),
             },
             Step::Policy(k) => {
-                policy = policy_variant(*k);
-                m.set_policy(policy.clone());
+                policies.default = policy_variant(*k);
+                m.set_policy(policies.default.clone());
+            }
+            Step::FilePolicy(k) => {
+                policies.own = k.map(policy_variant);
+                m.set_blob_policy(ids[1], policies.own.clone());
+                m.layer.invalidate(&[ids[1]]);
+            }
+            Step::ReconcileInvalidated => {
+                let before = replica_rows(&m);
+                m.layer
+                    .reconcile_invalidated_with(&mut |_, _| true)
+                    .map_err(|e| format!("{n} reconcile invalidated {e}"))?;
+                check_drain_removals(&m, &policies, &before, &replica_rows(&m))
+                    .map_err(|e| format!("{n} {e}"))?;
             }
             Step::Offline(i, b) => m.set_offline(*i, *b),
             Step::Drain(i, b) => m.edit_location(*i, |l| {
@@ -1390,15 +1460,15 @@ fn run(steps: &[Step]) -> Result<(), String> {
                 m.layer
                     .reconcile()
                     .map_err(|e| format!("{n} reconcile {e}"))?;
-                check_drain_removals(&m, &policy, &before, &replica_rows(&m))
+                check_drain_removals(&m, &policies, &before, &replica_rows(&m))
                     .map_err(|e| format!("{n} {e}"))?;
             }
             Step::Reclaim => {
                 m.clock.advance(Duration::from_secs(3600));
                 m.layer.reclaim().map_err(|e| format!("{n} reclaim {e}"))?;
             }
-            Step::Compact => {
-                let _ = m.layer.compact_blob(id, true);
+            Step::Compact(file) => {
+                let _ = m.layer.compact_blob(ids[*file], true);
             }
             Step::Evict(secs) => {
                 m.clock.advance(Duration::from_secs(*secs));
@@ -1449,8 +1519,8 @@ fn run(steps: &[Step]) -> Result<(), String> {
         m.layer.wait_background_writes();
         // 不管哪一步，被引用的 object 都至少有一份副本；调和、淘汰、回收不会让一个 object
         // 的副本（按计数键算）降到保底份数以下，本来就不够的不会更少。
-        let after = copy_counts(&m, &policy);
-        if let Some((o, _)) = after.iter().find(|(_, have)| **have == 0) {
+        let after = copy_counts(&m, &policies);
+        if let Some((o, _)) = after.iter().find(|(_, (have, _))| *have == 0) {
             return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
         }
         // 备用副本的标记只在缓存副本上。
@@ -1464,11 +1534,13 @@ fn run(steps: &[Step]) -> Result<(), String> {
             }
         }
         // 隔离会让算数的副本变少，那是检查的本意，不在这一条之内。
-        if matches!(step, Step::Reconcile | Step::Evict(_) | Step::Reclaim) {
-            let need = policy.min_copies.required();
-            for (o, had) in &before {
-                let have = after.get(o).copied().unwrap_or(0);
-                if have < need.min(*had) {
+        if matches!(
+            step,
+            Step::Reconcile | Step::ReconcileInvalidated | Step::Evict(_) | Step::Reclaim
+        ) {
+            for (o, (had, need)) in &before {
+                let have = after.get(o).map_or(0, |a| a.0);
+                if have < (*need).min(*had) {
                     return Err(format!(
                         "{n} {step:?} 让 object {o:?} 从 {had} 份降到 {have} 份，保底 {need} 份"
                     ));
@@ -1476,14 +1548,16 @@ fn run(steps: &[Step]) -> Result<(), String> {
             }
         }
         // 读：数据层在可读时必须给出模型的内容；读不到只能是“暂不可用”，不能是错的内容。
-        match m.layer.read_at(id, 0, model.len() as u64 + 5) {
-            Ok(got) => {
-                if got != model {
-                    return Err(format!("{n} 读到的内容与模型不同 {step:?}"));
+        for (id, model) in ids.iter().zip(&models) {
+            match m.layer.read_at(*id, 0, model.len() as u64 + 5) {
+                Ok(got) => {
+                    if got != *model {
+                        return Err(format!("{n} 读到的内容与模型不同 {step:?}"));
+                    }
                 }
+                Err(DataError::ObjectUnavailable(_)) => {}
+                Err(e) => return Err(format!("{n} read {e}")),
             }
-            Err(DataError::ObjectUnavailable(_)) => {}
-            Err(e) => return Err(format!("{n} read {e}")),
         }
     }
     // 收尾：全部恢复、写出、调和到稳定，内容和副本分布都必须正确。
@@ -1492,7 +1566,10 @@ fn run(steps: &[Step]) -> Result<(), String> {
         m.edit_location(i, |l| l.desired = DesiredState::Enabled);
     }
     m.set_policy(copies(2));
-    m.flush(id).map_err(|e| format!("收尾 flush {e}"))?;
+    m.set_blob_policy(ids[1], None);
+    for id in ids {
+        m.flush(id).map_err(|e| format!("收尾 flush {e}"))?;
+    }
     m.layer.wait_background_writes();
     for _ in 0..3 {
         m.layer
@@ -1503,12 +1580,14 @@ fn run(steps: &[Step]) -> Result<(), String> {
         m.layer.evict_expired().map_err(|e| e.to_string())?;
         m.layer.reclaim().map_err(|e| e.to_string())?;
     }
-    let got = m
-        .layer
-        .read_at(id, 0, model.len() as u64 + 5)
-        .map_err(|e| format!("收尾读 {e}"))?;
-    if got != model {
-        return Err("收尾内容不同".into());
+    for (id, model) in ids.iter().zip(&models) {
+        let got = m
+            .layer
+            .read_at(*id, 0, model.len() as u64 + 5)
+            .map_err(|e| format!("收尾读 {e}"))?;
+        if got != *model {
+            return Err("收尾内容不同".into());
+        }
     }
     // 有被隔离副本的存储位置，在用户删掉那份副本之前不再放这个 object 的新副本，
     // 所以期望的份数是 2 和剩下能放的存储位置数里小的那个。
@@ -1565,14 +1644,19 @@ fn replica_rows(m: &Multi) -> ReplicaRows {
 /// 预期位置放不下、又没有备用副本接下的，排空不能去掉它。
 fn check_drain_removals(
     m: &Multi,
-    policy: &Policy,
+    policies: &FilePolicies,
     before: &ReplicaRows,
     after: &ReplicaRows,
 ) -> Result<(), String> {
     let view = m.view.lock().unwrap().clone();
     let quarantined = m.quarantined();
-    let min = &policy.min_copies;
+    let blobs = blob_of_objects(m);
     for (o, rows) in before {
+        let Some(blob) = blobs.get(o) else {
+            continue;
+        };
+        let policy = policies.of_blob(*blob);
+        let min = &policy.min_copies;
         let now = after.get(o).cloned().unwrap_or_default();
         for &(loc, cache, _) in rows {
             let Some(info) = view.iter().find(|l| l.id == loc) else {

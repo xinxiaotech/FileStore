@@ -6,8 +6,8 @@ use filestore_core::clock::SystemClock;
 use filestore_core::data::{DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
+use filestore_core::naming::TagPolicy;
 use filestore_core::naming::{Ctx, Fs, ROOT};
-use filestore_core::policy_store::StoredPolicy;
 use filestore_core::storage::{Config, builtin_drivers};
 
 fn main() {
@@ -38,7 +38,7 @@ fn main() {
             Options::default(),
         )
         .unwrap()
-        .with_policy(Arc::new(StoredPolicy(meta.clone()))),
+        .with_policy(Arc::new(TagPolicy::new(meta.clone()))),
     );
     let fs = Fs::new(meta, layer, Arc::new(SystemClock)).unwrap();
     let ctx = Ctx::root();

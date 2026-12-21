@@ -6,6 +6,7 @@
 mod error;
 mod ops;
 pub mod path;
+mod policy;
 mod tags;
 
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use crate::clock::{Clock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer};
 use crate::meta::Meta;
 
+pub use policy::TagPolicy;
 pub use tags::{Entry, FileTag, TagOrigin, TagSource};
 
 pub use error::FsError;

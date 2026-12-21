@@ -14,16 +14,13 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::data::{BlobId, DataError};
+use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy, PolicyProvider,
+    CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy,
     ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
     write_targets,
 };
-
-/// 不看文件标签、对所有 blob 都用文件系统级设置的策略。没有命名层时用它。
-pub struct StoredPolicy(pub Arc<Meta>);
 
 /// 存在元数据库里的备用存储位置设置。
 pub struct StoredFallback(pub Arc<Meta>);
@@ -1515,12 +1512,6 @@ pub fn warnings(
         });
     }
     out
-}
-
-impl PolicyProvider for StoredPolicy {
-    fn policy_of(&self, _: BlobId) -> Result<Policy, DataError> {
-        get(&self.0)
-    }
 }
 
 impl FallbackProvider for StoredFallback {
