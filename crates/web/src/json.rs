@@ -22,6 +22,10 @@ pub fn opt_u64(v: Option<u64>) -> String {
     v.map_or("null".into(), |v| v.to_string())
 }
 
+pub fn opt_string(v: Option<&str>) -> String {
+    v.map_or("null".into(), string)
+}
+
 /// `{"k":v,...}`，值已经是 JSON 文本。
 pub fn object(fields: &[(&str, String)]) -> String {
     let parts: Vec<String> = fields

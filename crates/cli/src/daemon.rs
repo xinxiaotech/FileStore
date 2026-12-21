@@ -144,7 +144,10 @@ pub(crate) fn start_daemon(
     // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
     let tasks = Arc::new(filestore_core::tasks::Tasks::default());
     // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
-    let mounts = Arc::new(mounts::Mounts::new(fs.clone()));
+    let mounts = Arc::new(mounts::Mounts::new(
+        fs.clone(),
+        crate::local_config::AutoMounts::for_db(&o.db_path),
+    ));
     let handler: Arc<remote::Handler> = {
         let (fs, layer, mounts, tasks, meta) = (
             fs.clone(),
@@ -180,13 +183,23 @@ pub(crate) fn start_daemon(
                         web,
                         subtree,
                         read_only,
+                        auto_mount,
                         ..
                     } => {
                         if web.is_some() {
                             return Err("服务已经在运行，网页界面请用它自己的地址".into());
                         }
-                        mounts.mount(&mountpoint, &subtree, read_only, allow_other)?;
-                        files::outln!(io, "已挂载 {}", mountpoint.display());
+                        mounts.mount(&mountpoint, &subtree, read_only, allow_other, auto_mount)?;
+                        files::outln!(
+                            io,
+                            "已挂载 {}{}",
+                            mountpoint.display(),
+                            if auto_mount {
+                                "，以后 serve 或 mount 启动时自动挂载"
+                            } else {
+                                ""
+                            }
+                        );
                         Ok(())
                     }
                     Command::Umount { mountpoint } => {
@@ -203,20 +216,20 @@ pub(crate) fn start_daemon(
                         for m in list {
                             files::outln!(
                                 io,
-                                "{}  {}  文件系统的 {}{}{}",
-                                m.mountpoint.display(),
-                                match m.status {
-                                    mounts::Status::Mounted => "已挂载",
-                                    mounts::Status::UnmountedExternally => "被外部卸载",
-                                },
-                                m.subtree,
-                                if m.read_only { "  只读" } else { "" },
-                                if m.allow_other {
-                                    "  允许其他用户访问"
-                                } else {
-                                    ""
-                                }
+                                "{}",
+                                mounts::line(
+                                    &m.mountpoint,
+                                    Some((m.status, m.error.as_deref())),
+                                    &m.subtree,
+                                    m.read_only,
+                                    m.allow_other,
+                                    m.auto_mount,
+                                    m.this_run_only
+                                )
                             );
+                        }
+                        if let (_, Some(e)) = mounts.config() {
+                            files::outln!(io, "自动挂载现在用不了：{e}");
                         }
                         Ok(())
                     }
@@ -234,6 +247,24 @@ pub(crate) fn start_daemon(
                         files::outln!(io, "已清除 {} 的记录", mountpoint.display());
                         Ok(())
                     }
+                    Command::Mounts {
+                        action: Some(MountsCommand::Auto { mountpoint, off }),
+                    } => {
+                        let dropped = mounts.set_auto(&mountpoint, !off)?;
+                        files::outln!(
+                            io,
+                            "{} {}",
+                            mountpoint.display(),
+                            if dropped {
+                                "不再自动挂载；它启动时没有挂上，也就从列表里去掉了"
+                            } else if off {
+                                "不再自动挂载"
+                            } else {
+                                "以后 serve 或 mount 启动时自动挂载"
+                            }
+                        );
+                        Ok(())
+                    }
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)
                     }
@@ -246,6 +277,7 @@ pub(crate) fn start_daemon(
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let events = Arc::new(filestore_web::Events::default());
     let log = events.clone();
+    let notes = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
         {
@@ -321,6 +353,11 @@ pub(crate) fn start_daemon(
         }
         None => None,
     };
+    // 本机配置里要自动挂载的：网页和命令行接口都开好之后再挂，没挂上的也能马上看到、重试。
+    for line in mounts.mount_recorded() {
+        eprintln!("{line}");
+        notes.push(line);
+    }
     Ok(Daemon {
         _lock: lock,
         listener,

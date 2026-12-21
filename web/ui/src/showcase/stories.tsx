@@ -325,7 +325,7 @@ export function MountsStory({ data, busy }: { data: MountsData; busy?: boolean }
   const [last, setLast] = useState('')
   return (
     <Framed active="mounts" daemon={{ ...daemon, mountCount: data.mounts.filter((m) => m.status === 'mounted').length }} last={last}>
-      <MountsView data={{ ...data, form }} busy={busy} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRemount={(m) => setLast(`重新挂载：${m}`)} onForget={(m) => setLast(`清除记录：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选中：${n}`)} onOpen={(n) => setLast(`打开：${n}`)} onUp={() => setLast('上一级')} onMkdir={() => setLast('新建目录')} onChoose={() => setLast('用选中的作挂载点')} />
+      <MountsView data={{ ...data, form }} busy={busy} onForm={setForm} onMount={() => setLast('挂载')} onUnmount={(m) => setLast(`卸载：${m}`)} onRemount={(m) => setLast(`重新挂载：${m}`)} onForget={(m) => setLast(`清除记录：${m}`)} onAutoMount={(m, on) => setLast(`${on ? '勾上' : '取消'}自动挂载：${m}`)} onRefresh={() => setLast('刷新')} onPick={(n) => setLast(`选中：${n}`)} onOpen={(n) => setLast(`打开：${n}`)} onUp={() => setLast('上一级')} onMkdir={() => setLast('新建目录')} onChoose={() => setLast('用选中的作挂载点')} />
     </Framed>
   )
 }

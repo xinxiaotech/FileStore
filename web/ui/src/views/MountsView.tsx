@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { DirEntry, MountForm, MountRow, MountsData } from '../model/mounts'
-import { Card, Check, Chip, Dialog, Field, Note, PageHead, Pending } from './parts'
+import { Card, Check, Chip, Dialog, Field, Note, PageHead } from './parts'
 
 export interface MountsViewProps {
   data: MountsData
@@ -9,10 +9,12 @@ export interface MountsViewProps {
   onForm: (f: MountForm) => void
   onMount: () => void
   onUnmount: (mountpoint: string) => void
-  /** 重新挂载一条被外部卸载的记录。 */
+  /** 重新挂载一条没有挂着的记录（被外部卸载、没有挂上）。 */
   onRemount: (mountpoint: string) => void
-  /** 清除一条被外部卸载的记录。 */
+  /** 清除一条没有挂着的记录（被外部卸载、没有挂上）。 */
   onForget: (mountpoint: string) => void
+  /** 勾选或取消一个挂载的自动挂载（只改本机配置里的记录，不挂载也不卸载）。 */
+  onAutoMount: (mountpoint: string, on: boolean) => void
   onRefresh: () => void
   /** 选中当前目录里的一项（或一个盘符）。 */
   onPick: (name: string) => void
@@ -35,12 +37,23 @@ function entryChip(s: DirEntry['state']) {
   return null
 }
 
-/** 一个挂载的选项，一句话。后端没给的选项不写，由调用处另标“未实现”。 */
+/** 一个挂载的选项，一句话（自动挂载另有勾选框）。 */
 function optionsText(m: MountRow): string {
-  return [m.readOnly ? '只读' : '读写', m.allowOther && '其他用户可访问', m.autoMount && '开机自动挂载'].filter(Boolean).join(' · ')
+  return [m.readOnly ? '只读' : '读写', m.allowOther && '其他用户可访问'].filter(Boolean).join(' · ')
 }
 
-export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemount, onForget, onRefresh, onPick, onOpen, onUp, onMkdir, onChoose }: MountsViewProps) {
+function statusCell(m: MountRow) {
+  if (m.status === 'mounted') return <Chip kind="ok">已挂载</Chip>
+  if (m.status === 'unmounted-externally') return <Chip kind="warn">已被外部卸载</Chip>
+  return (
+    <span className="stack" style={{ gap: 4 }}>
+      <span><Chip kind="bad">没有挂上</Chip></span>
+      {m.error && <small className="muted" style={{ overflowWrap: 'anywhere' }}>{m.error}</small>}
+    </span>
+  )
+}
+
+export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemount, onForget, onAutoMount, onRefresh, onPick, onOpen, onUp, onMkdir, onChoose }: MountsViewProps) {
   const win = d.platform === 'windows'
   const f = d.form
   const set = <K extends keyof MountForm>(k: K, v: MountForm[K]) => onForm({ ...f, [k]: v })
@@ -89,10 +102,16 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                       <td className="mono">{m.mountpoint}</td>
                       <td>{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
                       <td>
-                        {optionsText(m)}
-                        {m.autoMount == null && <> <Pending state="未实现">开机自动挂载</Pending></>}
+                        <span className="stack" style={{ gap: 4 }}>
+                          <span>{optionsText(m)}</span>
+                          <label className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                            <input type="checkbox" checked={m.autoMount} disabled={m.thisRunOnly || (!!d.configError && !m.autoMount)} onChange={(e) => onAutoMount(m.mountpoint, e.target.checked)} />
+                            <span>自动挂载</span>
+                          </label>
+                          {m.thisRunOnly && <small className="muted">前台运行的 mount 在命令行上给的，只在这次运行里有效</small>}
+                        </span>
                       </td>
-                      <td>{m.status === 'mounted' ? <Chip kind="ok">已挂载</Chip> : <Chip kind="warn">已被外部卸载</Chip>}</td>
+                      <td>{statusCell(m)}</td>
                       <td>
                         {m.status === 'mounted' ? (
                           <button type="button" className="btn small" onClick={() => onUnmount(m.mountpoint)}>卸载</button>
@@ -109,15 +128,23 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
               </table>
             </div>
           )}
-          {d.persisted == null ? (
-            <p className="muted" style={{ margin: '12px 0 0' }}>
-              状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。常驻进程退出时卸载全部挂载，列表也随之清空。 <Pending state="未实现">把挂载列表存进本机配置（常驻进程重启后还在），开机自动挂载</Pending>
-            </p>
-          ) : (
-            <p className="muted" style={{ margin: '12px 0 0' }}>
-              状态以系统里实际的挂载为准；在终端里卸载或进程被杀后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。挂载列表存在这台机器的本机配置里，用于开机自动挂载，不进元数据库。
-            </p>
+          {d.configError && (
+            <div style={{ marginTop: 12 }}>
+              <Note kind="bad"><b>自动挂载现在用不了：</b>{d.configError}</Note>
+            </div>
           )}
+          <p className="muted" style={{ margin: '12px 0 0' }}>
+            状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。
+            {d.configError ? (
+              <>自动挂载现在用不了（见上面的说明）：这次运行里挂上的都不会记进本机配置，常驻进程退出时卸载。</>
+            ) : (
+              <>
+                勾了“自动挂载”的记在 {d.host} 的本机配置里{d.configFile && <>（<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>）</>}，不进元数据库；常驻进程（serve 或 mount）每次启动时挂上它们，没挂上的写明原因，可以重新挂载。
+                没勾的只在这次运行里有效。卸载或清除记录会一并去掉自动挂载；常驻进程退出时卸载全部挂载，自动挂载的记录留着。
+                要开机就挂上，需要让常驻进程随系统启动（在系统里自己设置）。
+              </>
+            )}
+          </p>
         </Card>
         <div className="grid2">
           <Card title="新建挂载">
@@ -132,7 +159,12 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
               <Field label="只挂载子目录" value={f.subtree} onChange={(v) => set('subtree', v)} hint="这个目录在挂载点上就是根目录，.. 走不出去。留空挂载整个文件系统。" />
               <Check label="只读" checked={f.readOnly} onChange={(v) => set('readOnly', v)} />
               {!win && <Check label="允许其他用户访问" hint="需要系统允许（Linux：user_allow_other）" checked={f.allowOther} onChange={(v) => set('allowOther', v)} />}
-              <Check label="开机时自动挂载" hint={f.autoMount == null ? <Pending state="未实现" /> : undefined} checked={f.autoMount ?? false} onChange={f.autoMount == null ? undefined : (v) => set('autoMount', v)} />
+              <Check
+                label="常驻进程启动时自动挂载"
+                hint={d.configError ? '本机配置用不了，见上面的说明' : '记在这台机器上；常驻进程（serve 或 mount）每次启动时挂上。随系统启动要另外设置'}
+                checked={f.autoMount && !d.configError}
+                onChange={d.configError ? undefined : (v) => set('autoMount', v)}
+              />
               <div className="row"><button type="button" className="btn primary" disabled={busy || !f.mountpoint.trim()} onClick={onMount}>{busy ? '正在挂载…' : '挂载'}</button></div>
             </div>
           </Card>
@@ -188,8 +220,8 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
   )
 }
 
-/** 确认卸载：正在用它的程序会出错。 */
-export function UnmountDialog(p: { mountpoint: string; host: string; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
+/** 确认卸载：正在用它的程序会出错。autoMount：它是自动挂载的，卸载会一并去掉记录。 */
+export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?: boolean; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
       title="卸载"
@@ -202,6 +234,7 @@ export function UnmountDialog(p: { mountpoint: string; host: string; busy?: bool
     >
       <div>卸载 {p.host} 上的 <span className="mono">{p.mountpoint}</span>？</div>
       <Note kind="warn">正在使用这个挂载点的程序会出错；有文件开着时可能卸载不掉，要先关掉它们。文件系统里的数据不受影响。</Note>
+      {p.autoMount && <Note kind="info">它是自动挂载的：卸载之后自动挂载的记录一起去掉，常驻进程下次启动时不再挂它。以后还要自动挂载，就重新挂载并勾上“自动挂载”。</Note>}
     </Dialog>
   )
 }

@@ -5,7 +5,7 @@ import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDi
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftFsNow, draftFsNowNotes, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
-import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsNow, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
+import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
@@ -173,8 +173,9 @@ const stories: Story[] = [
   { id: 'task-never-checked', group: '任务与维护', title: '现在的后端：还没有检查过', desc: '没有做完过一次检查时不显示数字。', el: <TasksStory data={tasksNeverChecked} /> },
   { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回不会自动认回；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog summary={summarize(tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2)))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
-  { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
-  { id: 'mnt-now', group: '挂载', title: '现在的后端：列表不存盘', desc: '后端现在给得出的样子：被外部卸载的挂载留在列表里，可以重新挂载或清除记录，但列表只在常驻进程运行期间有；把列表存进本机配置、开机自动挂载标“未实现”；df 扣掉保留空间、整个文件系统一种口径，已经决定，还没做。', el: <MountsStory data={mountsNow} /> },
+  { id: 'mnt-normal', group: '挂载', title: '有四个挂载', desc: '一个被外部卸载；一个要自动挂载、常驻进程启动时没挂上（挂载点不在了），写明原因。两种都可以重新挂载或清除记录。每一行都可以勾选或取消自动挂载。', el: <MountsStory data={mountsData} /> },
+  { id: 'mnt-config-error', group: '挂载', title: '本机配置看不懂', desc: '记自动挂载的文件读不了或看不懂：常驻进程照常运行，启动时没有自动挂载；说明原因和怎么办，不能勾选自动挂载，那个文件不会被改写。', el: <MountsStory data={mountsConfigError} /> },
+  { id: 'mnt-foreground', group: '挂载', title: '前台运行的 mount', desc: '没有 serve，由前台运行的 mount 管理挂载：命令行上给的那个只在这次运行里有效，“自动挂载”不能勾选并说明原因；本机配置里记着的照常自动挂上。', el: <MountsStory data={mountsForeground} /> },
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
   { id: 'mnt-win', group: '挂载', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
   { id: 'mnt-mac', group: '挂载', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },
@@ -183,7 +184,8 @@ const stories: Story[] = [
   { id: 'mnt-pick-error', group: '挂载', title: '有个目录读不了', desc: '打开一个没有权限的目录：列表留在原来的目录，上面写明原因。', el: <MountsStory data={mountsPickerError} /> },
   { id: 'mnt-unsupported', group: '挂载', title: '这个版本不能挂载', desc: '不带挂载功能的版本：说明原因和怎么办，提示可以改用 WebDAV；不显示挂载列表和表单。', el: <MountsStory data={mountsUnsupported} /> },
   { id: 'mnt-forbidden', group: '挂载', title: '不允许从这里管理挂载', desc: '没有设置登录，页面又是从别的机器打开的：只有本机能管理挂载和浏览服务器上的目录。', el: <MountsStory data={mountsForbidden} /> },
-  { id: 'dlg-unmount', group: '挂载 · 对话框', title: '卸载前确认', desc: '', bare: true, el: <UnmountDialog mountpoint="/mnt/filestore" host="nas-home" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-unmount', group: '挂载 · 对话框', title: '卸载前确认', desc: '', bare: true, el: <UnmountDialog mountpoint="/mnt/build" host="nas-home" onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-unmount-auto', group: '挂载 · 对话框', title: '卸载一个自动挂载的挂载', desc: '卸载之后它的自动挂载记录一起去掉，常驻进程下次启动时不再挂它。', bare: true, el: <UnmountDialog mountpoint="/mnt/filestore" host="nas-home" autoMount onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-mount-mkdir', group: '挂载 · 对话框', title: '选挂载点时新建目录', desc: '建在服务器上正在浏览的目录里；名字为空、含分隔符、和已有的重名时不能新建。', bare: true, el: <NewMountDirDialog host="nas-home" parent="/mnt" siblings={['filestore', 'build', 'archive', 'backup-old']} onCancel={noop} onCreate={noop} /> },
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
