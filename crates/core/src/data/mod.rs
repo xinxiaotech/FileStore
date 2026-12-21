@@ -50,7 +50,8 @@ use resolve::{SliceSpan, resolve};
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
-use writes::{Background, Committing, ObjectWrites, WriteJob, Written};
+pub(crate) use writes::Written;
+use writes::{Background, Committing, ObjectWrites, WriteJob};
 
 /// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -894,19 +895,24 @@ impl DataLayer {
         let mut batch: Vec<Written> = targets
             .at_once
             .iter()
-            .map(|t| (t.location, if t.cache { cache_expire } else { None }))
+            .map(|t| {
+                if t.cache {
+                    Written::cache(t.location, cache_expire)
+                } else {
+                    Written::durable(t.location)
+                }
+            })
             .collect();
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         let mut shared = None;
         loop {
-            tried.extend(batch.iter().map(|(loc, _)| *loc));
+            tried.extend(batch.iter().map(|w| w.loc));
             self.register_writes(object_id, &batch)?;
             let jobs = batch
                 .iter()
-                .map(|&(loc, expire_at)| WriteJob {
-                    loc,
-                    expire_at,
-                    store: self.store(loc),
+                .map(|&replica| WriteJob {
+                    replica,
+                    store: self.store(replica.loc),
                 })
                 .collect();
             writes::start(
@@ -918,7 +924,7 @@ impl DataLayer {
                 &mut shared,
                 reservation.take(),
             );
-            let count = |done: &[Written]| min.count(&view, done.iter().map(|(loc, _)| *loc));
+            let count = |done: &[Written]| min.count(&view, done.iter().map(|w| w.loc));
             let progress = uploaded.writes.wait(|done| count(done) >= need);
             let have = count(&progress.done);
             if have >= need {
@@ -937,10 +943,10 @@ impl DataLayer {
         let due = ts(self.clock.now().plus(self.options.lease));
         self.meta.with(|c| {
             let tx = c.transaction()?;
-            for (loc, _) in targets {
+            for w in targets {
                 tx.execute(
                     "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object_id.0.as_slice(), loc.0.as_slice(), due],
+                    params![object_id.0.as_slice(), w.loc.0.as_slice(), due],
                 )?;
             }
             tx.commit()?;
@@ -1201,14 +1207,14 @@ fn replacement_writes(
     let need = min.required();
     let durable: Vec<LocationId> = done
         .iter()
-        .filter(|(_, expire_at)| expire_at.is_none())
-        .map(|(loc, _)| *loc)
+        .filter(|w| w.expire_at.is_none())
+        .map(|w| w.loc)
         .collect();
     // 已经有缓存副本的存储位置不能再放一份；它们占着的计数组让持久副本尽量避开。
     let beside: BTreeSet<CopyGroup> = done
         .iter()
-        .filter(|(_, expire_at)| expire_at.is_some())
-        .map(|(loc, _)| min.group(view, *loc))
+        .filter(|w| w.expire_at.is_some())
+        .map(|w| min.group(view, w.loc))
         .collect();
     let usable: Vec<LocationInfo> = view
         .iter()
@@ -1216,8 +1222,7 @@ fn replacement_writes(
         .cloned()
         .collect();
     let mut candidates = plan_beside(policy, &usable, &durable, &beside).add;
-    let mut groups: BTreeSet<CopyGroup> =
-        done.iter().map(|(loc, _)| min.group(view, *loc)).collect();
+    let mut groups: BTreeSet<CopyGroup> = done.iter().map(|w| min.group(view, w.loc)).collect();
     let free: BTreeMap<LocationId, u64> = view
         .iter()
         .map(|l| (l.id, l.free.unwrap_or(u64::MAX)))
@@ -1229,7 +1234,7 @@ fn replacement_writes(
             break;
         }
         if groups.insert(min.group(view, id)) {
-            picked.push((id, None));
+            picked.push(Written::durable(id));
         }
     }
     if groups.len() < need {
@@ -1273,10 +1278,10 @@ impl SliceRow {
 /// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
 /// `written` 是到提交时为止写成的副本。
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
-    for (loc, _) in written {
+    for w in written {
         let n = tx.execute(
             "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-            params![u.object_id.0.as_slice(), loc.0.as_slice()],
+            params![u.object_id.0.as_slice(), w.loc.0.as_slice()],
         )?;
         if n == 0 {
             return Err(DataError::RegistrationLost);
@@ -1287,10 +1292,10 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
          VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
         params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
     )?;
-    for (loc, expire_at) in written {
+    for w in written {
         tx.execute(
-            "INSERT INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
-            params![u.object_id.0.as_slice(), loc.0.as_slice(), expire_at],
+            "INSERT INTO replica(object_id, location_id, expire_at, fallback) VALUES(?1, ?2, ?3, ?4)",
+            params![u.object_id.0.as_slice(), w.loc.0.as_slice(), w.expire_at, w.fallback],
         )?;
     }
     Ok(())

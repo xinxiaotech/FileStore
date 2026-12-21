@@ -10,6 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use rusqlite::{OptionalExtension, params};
 
 use super::inspect::MinCopiesStatus;
+use super::writes::Written;
 use super::{
     BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replicas_of, to16, ts,
 };
@@ -130,8 +131,7 @@ impl DataLayer {
                     info.stored_size,
                     info.checksum,
                     &replicas,
-                    loc,
-                    expire,
+                    Written::cache(loc, expire),
                 )
                 .unwrap_or(false)
             {

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS replica(
     verified_at INTEGER,
     quarantined_at INTEGER,
     quarantine_reason TEXT,
+    fallback INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(object_id, location_id)
 );
 CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
@@ -185,6 +186,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
             "ALTER TABLE replica ADD COLUMN quarantined_at INTEGER;
              ALTER TABLE replica ADD COLUMN quarantine_reason TEXT;",
         )?;
+    }
+    // 版本 7：副本记录增加备用副本的标记；已有的副本都不是。
+    if (1..7).contains(&from)
+        && has_table(&tx, "replica")?
+        && !has_column(&tx, "replica", "fallback")?
+    {
+        tx.execute_batch("ALTER TABLE replica ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0")?;
     }
     tx.commit()?;
     Ok(())
@@ -597,6 +605,41 @@ mod version_tests {
             (v, verified, at, reason, indexed),
             (SCHEMA_VERSION, Some(7), None, None, 1)
         );
+    }
+
+    #[test]
+    fn a_version_6_database_gets_the_fallback_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 6 的 replica 表：没有备用副本的标记。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   expire_at INTEGER, verified_at INTEGER, quarantined_at INTEGER,
+                   quarantine_reason TEXT, PRIMARY KEY(object_id, location_id));
+                 INSERT INTO replica VALUES(x'01', x'02', 5, 7, NULL, NULL);
+                 PRAGMA user_version=6;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, expire, fallback): (i64, Option<i64>, i64) = m
+            .with(|c| {
+                let (expire, fallback) =
+                    c.query_row("SELECT expire_at, fallback FROM replica", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    expire,
+                    fallback,
+                ))
+            })
+            .unwrap();
+        // 已有的缓存副本不是备用副本。
+        assert_eq!((v, expire, fallback), (SCHEMA_VERSION, Some(5), 0));
     }
 
     #[test]

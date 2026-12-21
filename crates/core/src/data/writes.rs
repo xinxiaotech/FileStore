@@ -28,8 +28,32 @@ use super::DataError;
 use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 
-/// 一份写成的副本：所在的存储位置，以及缓存副本的到期时间（持久副本是 `None`）。
-pub(crate) type Written = (LocationId, Option<i64>);
+/// 要写或写成的一份副本：所在的存储位置、缓存副本的到期时间（持久副本是 `None`），
+/// 以及它是不是放在备用存储位置上的备用副本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub loc: LocationId,
+    pub expire_at: Option<i64>,
+    pub fallback: bool,
+}
+
+impl Written {
+    pub(crate) fn durable(loc: LocationId) -> Self {
+        Self {
+            loc,
+            expire_at: None,
+            fallback: false,
+        }
+    }
+
+    pub(crate) fn cache(loc: LocationId, expire_at: Option<i64>) -> Self {
+        Self {
+            loc,
+            expire_at,
+            fallback: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -77,23 +101,17 @@ impl ObjectWrites {
     }
 
     /// 一份写结束了。按所属刷出的进展决定怎么记（见模块说明）。
-    fn finished(
-        &self,
-        meta: &Meta,
-        loc: LocationId,
-        expire_at: Option<i64>,
-        result: Result<(), StorageError>,
-    ) {
+    fn finished(&self, meta: &Meta, w: Written, result: Result<(), StorageError>) {
         let late = {
             let mut st = self.state.lock().unwrap();
             st.in_flight -= 1;
             match (st.phase, result) {
                 (Phase::Open, Ok(())) => {
-                    st.done.push((loc, expire_at));
+                    st.done.push(w);
                     None
                 }
                 (Phase::Open, Err(e)) => {
-                    st.failed.push((loc, e));
+                    st.failed.push((w.loc, e));
                     None
                 }
                 (Phase::Committed, Ok(())) => Some(true),
@@ -105,7 +123,7 @@ impl ObjectWrites {
         self.changed.notify_all();
         if let Some(committed) = late {
             // 元数据库出错时什么都没记：文件由登记兜底回收，缺的副本由调和器补。
-            let _ = record_late_write(meta, self.object, loc, expire_at, committed);
+            let _ = record_late_write(meta, self.object, w, committed);
         }
     }
 
@@ -177,10 +195,10 @@ impl Drop for Committing<'_> {
 fn record_late_write(
     meta: &Meta,
     object: ObjectId,
-    loc: LocationId,
-    expire_at: Option<i64>,
+    w: Written,
     committed: bool,
 ) -> Result<bool, DataError> {
+    let loc = w.loc;
     meta.with(|c| {
         let tx = c.transaction()?;
         let key = params![object.0.as_slice(), loc.0.as_slice()];
@@ -199,8 +217,9 @@ fn record_late_write(
             )? > 0;
         if recorded {
             tx.execute(
-                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
-                params![object.0.as_slice(), loc.0.as_slice(), expire_at],
+                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at, fallback)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![object.0.as_slice(), loc.0.as_slice(), w.expire_at, w.fallback],
             )?;
         } else {
             // 调和器可能已经把同一份文件记成了副本：那就不是要删的文件。
@@ -301,8 +320,7 @@ pub(crate) struct Payload {
 
 /// 要发起的一份写。
 pub(crate) struct WriteJob {
-    pub loc: LocationId,
-    pub expire_at: Option<i64>,
+    pub replica: Written,
     /// `None`：这个存储位置刚被卸下，按写失败算。
     pub store: Option<Arc<dyn ObjectStore>>,
 }
@@ -312,8 +330,7 @@ struct Finish {
     writes: Arc<ObjectWrites>,
     background: Arc<Background>,
     meta: Arc<Meta>,
-    loc: LocationId,
-    expire_at: Option<i64>,
+    replica: Written,
     result: Option<Result<(), StorageError>>,
 }
 
@@ -323,10 +340,9 @@ impl Drop for Finish {
             .result
             .take()
             .unwrap_or_else(|| Err(StorageError::Transient("写入没有正常结束".into())));
-        self.writes
-            .finished(&self.meta, self.loc, self.expire_at, result);
+        self.writes.finished(&self.meta, self.replica, result);
         let mut st = self.background.state.lock().unwrap();
-        st.writing.remove(&(self.loc, self.writes.object));
+        st.writing.remove(&(self.replica.loc, self.writes.object));
         drop(st);
         self.background.idle.notify_all();
     }
@@ -361,7 +377,7 @@ pub(crate) fn start(
     writes.state.lock().unwrap().in_flight += jobs.len();
     if let [job] = jobs.as_slice() {
         let result = put(&job.store, writes.object, data);
-        writes.finished(meta, job.loc, job.expire_at, result);
+        writes.finished(meta, job.replica, result);
         return;
     }
     let payload = shared
@@ -378,13 +394,12 @@ pub(crate) fn start(
             .lock()
             .unwrap()
             .writing
-            .insert((job.loc, writes.object));
+            .insert((job.replica.loc, writes.object));
         let finish = Finish {
             writes: writes.clone(),
             background: background.clone(),
             meta: meta.clone(),
-            loc: job.loc,
-            expire_at: job.expire_at,
+            replica: job.replica,
             result: None,
         };
         let payload = payload.clone();
@@ -451,15 +466,19 @@ mod tests {
     fn a_write_that_ends_before_the_commit_is_handed_to_the_commit() {
         let meta = meta_with_object(oid(1), &[lid(1), lid(2)]);
         let w = in_flight(oid(1), 2);
-        w.finished(&meta, lid(1), None, Ok(()));
-        w.finished(&meta, lid(2), Some(7), Err(StorageError::NoSpace));
+        w.finished(&meta, Written::durable(lid(1)), Ok(()));
+        w.finished(
+            &meta,
+            Written::cache(lid(2), Some(7)),
+            Err(StorageError::NoSpace),
+        );
         // 它自己不动元数据库。
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
         let p = w.wait(|_| false);
-        assert_eq!(p.done, vec![(lid(1), None)]);
+        assert_eq!(p.done, vec![Written::durable(lid(1))]);
         assert_eq!(p.failed, vec![(lid(2), StorageError::NoSpace)]);
         let committing = Committing::begin([&w].into_iter());
-        assert_eq!(committing.written(0), &[(lid(1), None)]);
+        assert_eq!(committing.written(0), &[Written::durable(lid(1))]);
     }
 
     #[test]
@@ -467,19 +486,29 @@ mod tests {
         let meta = meta_with_object(oid(1), &[lid(1), lid(2)]);
         let w = in_flight(oid(1), 2);
         Committing::begin([&w].into_iter()).finish(true);
-        w.finished(&meta, lid(1), Some(42), Ok(()));
-        let expire: Option<i64> = meta
+        let fallback = Written {
+            loc: lid(1),
+            expire_at: Some(42),
+            fallback: true,
+        };
+        w.finished(&meta, fallback, Ok(()));
+        // 记下的是这份写原样的到期时间和备用副本的标记。
+        let row: (Option<i64>, bool) = meta
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT expire_at FROM replica WHERE location_id=?1",
+                    "SELECT expire_at, fallback FROM replica WHERE location_id=?1",
                     params![lid(1).0.as_slice()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?)
             })
             .unwrap();
-        assert_eq!(expire, Some(42));
+        assert_eq!(row, (Some(42), true));
         // 它的登记撤销了；另一份写失败，登记留着等回收。
-        w.finished(&meta, lid(2), None, Err(StorageError::Unavailable));
+        w.finished(
+            &meta,
+            Written::durable(lid(2)),
+            Err(StorageError::Unavailable),
+        );
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (1, 1));
     }
 
@@ -491,10 +520,10 @@ mod tests {
             .unwrap();
         let w = in_flight(oid(1), 3);
         Committing::begin([&w].into_iter()).finish(true);
-        w.finished(&meta, lid(1), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(1)), Ok(()));
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 1));
         // 登记已经不在（写得比租约还久，回收来过了）：文件是这之后才写下的，补一条登记。
-        w.finished(&meta, lid(2), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(2)), Ok(()));
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
         // 登记不在是因为调和器已经把这份文件记成了副本：不能再登记删除。
         meta.with(|c| {
@@ -504,7 +533,7 @@ mod tests {
             )?)
         })
         .unwrap();
-        w.finished(&meta, lid(3), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(3)), Ok(()));
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (1, 2));
 
         // object 已经被整理或删除：登记留给回收。
@@ -513,7 +542,7 @@ mod tests {
             .unwrap();
         let w = in_flight(oid(2), 1);
         Committing::begin([&w].into_iter()).finish(true);
-        w.finished(&meta, lid(1), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(1)), Ok(()));
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 1));
     }
 
@@ -523,29 +552,33 @@ mod tests {
         // 提交没有成功。
         let w = in_flight(oid(1), 1);
         Committing::begin([&w].into_iter()).finish(false);
-        w.finished(&meta, lid(1), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(1)), Ok(()));
         // 提交中途出错返回，没来得及说结果。
         let w = in_flight(oid(1), 1);
         drop(Committing::begin([&w].into_iter()));
-        w.finished(&meta, lid(2), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(2)), Ok(()));
         // 还没走到提交就放弃了。
         let w = in_flight(oid(1), 1);
         w.abandon();
-        w.finished(&meta, lid(3), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(3)), Ok(()));
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 3));
         // 放弃的刷出，登记又过了租约被回收用掉：晚写下的文件补一条登记。
         let w = in_flight(oid(1), 2);
         w.abandon();
-        w.finished(&meta, lid(4), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(4)), Ok(()));
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 4));
         // 写失败的没有留下文件，不用登记。
-        w.finished(&meta, lid(5), None, Err(StorageError::Unavailable));
+        w.finished(
+            &meta,
+            Written::durable(lid(5)),
+            Err(StorageError::Unavailable),
+        );
         assert_eq!(count(&meta, "gc_queue"), 4);
         // 放弃不会改掉已经提交的。
         let w = in_flight(oid(1), 1);
         Committing::begin([&w].into_iter()).finish(true);
         w.abandon();
-        w.finished(&meta, lid(1), None, Ok(()));
+        w.finished(&meta, Written::durable(lid(1)), Ok(()));
         assert_eq!(count(&meta, "replica"), 1);
     }
 

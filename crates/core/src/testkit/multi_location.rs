@@ -814,8 +814,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
         size as u64,
         checksum as u32,
         &sources,
-        locs[1],
-        None,
+        crate::data::Written::durable(locs[1]),
     );
     m.controls[1].clear_failures();
     m.reclaim_everything();

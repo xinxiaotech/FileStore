@@ -8,6 +8,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, is_intact, min_copies_kept_without, to16, ts};
 use crate::placement::{LocationInfo, MinCopies, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
@@ -118,7 +119,13 @@ impl DataLayer {
                 }
                 continue;
             }
-            match self.copy_replica(object, stored_size as u64, checksum, &replicas, *loc, None) {
+            match self.copy_replica(
+                object,
+                stored_size as u64,
+                checksum,
+                &replicas,
+                Written::durable(*loc),
+            ) {
                 Ok(true) => report.copied += 1,
                 Ok(false) => {}
                 Err(_) => all_added = false,
@@ -142,28 +149,28 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// 把缓存副本转成持久副本（去掉有效期）。
+    /// 把缓存副本转成持久副本（去掉有效期；是备用副本的，标记一起去掉）。
     fn promote_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
         self.meta.with(|c| {
             Ok(c.execute(
-                "UPDATE replica SET expire_at=NULL
+                "UPDATE replica SET expire_at=NULL, fallback=0
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
                 params![object.0.as_slice(), loc.0.as_slice()],
             )? > 0)
         })
     }
 
-    /// 把 object 复制到 `target`，`expire_at` 为 `Some` 时是缓存副本。
-    /// 返回 false 表示 object 已不存在，没有复制。
+    /// 把 object 复制成 `target` 描述的那份副本（所在存储位置、缓存副本的到期时间、
+    /// 是不是备用副本）。返回 false 表示 object 已不存在，没有复制。
     pub(crate) fn copy_replica(
         &self,
         object: ObjectId,
         stored_size: u64,
         checksum: u32,
         sources: &[super::Replica],
-        target: LocationId,
-        expire_at: Option<i64>,
+        replica: Written,
     ) -> Result<bool, DataError> {
+        let target = replica.loc;
         let data = self.fetch_replica(object, stored_size, checksum, sources.to_vec())?;
         let store = self.store(target).ok_or(DataError::NoLocation)?;
         let due = ts(self.clock.now().plus(self.options.lease));
@@ -265,8 +272,14 @@ impl DataLayer {
                 return Err(DataError::RegistrationLost);
             }
             tx.execute(
-                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
-                params![object.0.as_slice(), target.0.as_slice(), expire_at],
+                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at, fallback)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    object.0.as_slice(),
+                    target.0.as_slice(),
+                    replica.expire_at,
+                    replica.fallback
+                ],
             )?;
             tx.commit()?;
             Ok(true)
