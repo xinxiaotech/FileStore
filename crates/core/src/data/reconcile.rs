@@ -146,9 +146,17 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        // 只有要求都已用现有副本满足、没有哪份暂时读不到时，才删多余的副本。
-        let removing = all_added && !pending && p.satisfied() && p.unavailable() == 0;
+        // 规划里的复制都做成了、没有后台还在写的、没有哪份暂时读不到：这一轮能移除副本。
+        let settled = all_added && !pending && p.unavailable() == 0;
+        // 多余的副本只在要求都已满足时才移除；排空中的存储位置上的不等要求满足，
+        // 它们本来就要搬走，移除前照样受保底份数保护。
+        let removing = settled && p.satisfied();
         let all = self.view.locations();
+        let drained: BTreeSet<LocationId> = all
+            .iter()
+            .filter(|l| l.desired == DesiredState::Drained)
+            .map(|l| l.id)
+            .collect();
         // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
         if !pending && let Some(selector) = self.fallback_selector() {
             match self.copy_to_fallback(
@@ -158,7 +166,8 @@ impl DataLayer {
                 &policy,
                 &selector,
                 &all,
-                removing,
+                &drained,
+                settled,
             ) {
                 Ok(n) => {
                     report.copied += n;
@@ -167,8 +176,12 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        if removing && all_added {
-            for loc in &p.surplus {
+        if settled && all_added {
+            for loc in p
+                .surplus
+                .iter()
+                .filter(|loc| removing || drained.contains(loc))
+            {
                 match self.drop_replica(object, *loc, &policy.min_copies, &all)? {
                     Dropped::Removed => report.removed += 1,
                     Dropped::Protected => report.protected += 1,
@@ -185,8 +198,9 @@ impl DataLayer {
 
     /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份。
     ///
-    /// 排空中的存储位置上的副本要搬走的不算：缓存副本会被淘汰，持久副本在 `removing`
-    /// （这一轮要移除多余的副本）时会被移除。所在存储位置离线的照旧算。
+    /// 排空中的存储位置上的副本要搬走的不算：缓存副本会被淘汰，持久副本在 `settled`
+    /// （这一轮能移除副本）时会被移除；不能移除时它照旧算，等能移除的那一轮再复制，
+    /// 免得复制出的备用副本因为它还在又被淘汰。所在存储位置离线的照旧算。
     /// 有一份复制失败就返回错误，已经放下的照旧算数。
     #[allow(clippy::too_many_arguments)]
     fn copy_to_fallback(
@@ -197,21 +211,17 @@ impl DataLayer {
         policy: &Policy,
         selector: &Selector,
         all: &[LocationInfo],
-        removing: bool,
+        drained: &BTreeSet<LocationId>,
+        settled: bool,
     ) -> Result<usize, DataError> {
         let min = &policy.min_copies;
         let super::ObjectReplicas {
             counted,
             quarantined,
         } = self.meta.with(|c| super::replicas_of(c, object))?;
-        let drained: BTreeSet<_> = all
-            .iter()
-            .filter(|l| l.desired == DesiredState::Drained)
-            .map(|l| l.id)
-            .collect();
         let staying: Vec<_> = counted
             .iter()
-            .filter(|r| !(drained.contains(&r.loc) && (r.cache || removing)))
+            .filter(|r| !(drained.contains(&r.loc) && (r.cache || settled)))
             .map(|r| r.loc)
             .collect();
         if min.count(all, staying.iter().copied()) >= min.required() {

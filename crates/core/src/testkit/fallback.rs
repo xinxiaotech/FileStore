@@ -394,16 +394,69 @@ fn draining_moves_copies_that_min_copies_needs_to_a_fallback_location() {
 }
 
 #[test]
-fn a_draining_replica_is_not_copied_to_a_fallback_location_while_the_expected_placement_is_short() {
-    // 预期位置要两份，只剩 1 一个符合条件的存储位置：条目凑不满，排空中的持久副本不移除，
-    // 也就不为它往备用存储位置复制。
+fn a_draining_replica_goes_to_a_fallback_location_even_while_the_expected_placement_is_short() {
+    // 预期位置要两份，排空 0 之后只剩 1 一个符合条件的存储位置：条目凑不满，但保底份数要的
+    // 那份照样搬到备用存储位置 2，排空能完成。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
-    let (_, r) = write(&m, b"abcdef");
+    let (id, r) = write(&m, b"abcdef");
     r.unwrap();
     m.edit_location(0, |l| l.desired = DesiredState::Drained);
     let r = m.layer.reconcile().unwrap();
-    assert_eq!((r.copied, r.removed, r.unsatisfied), (0, 0, 1));
-    assert!(on_fallback(&m).is_empty());
+    assert_eq!(
+        (r.copied, r.fallback, r.removed, r.protected, r.unsatisfied),
+        (1, 1, 1, 0, 1)
+    );
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 0);
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    // 之后反复调和、淘汰都不再动它。
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_draining_replica_goes_to_a_fallback_location_when_spreading_leaves_the_clause_short() {
+    // 两份分散在不同的 disk 上，保底 2 份（按存储位置计）。0（disk=a）、1（disk=b）各一份，
+    // 2 也是 disk=a，同时是备用存储位置。排空 1：条目凑不出第二个 disk，但 0 和 2 够保底份数。
+    let mut p = Policy::new(vec![
+        ReplicaRequirementClause::n_of(2, Selector::tag("exp", "y")).spread_over("disk"),
+    ]);
+    p.min_copies = MinCopies::of(2);
+    let m = setup(3, p, &[0, 1, 2], &[2]);
+    for (i, disk) in [(0, "a"), (1, "b"), (2, "a")] {
+        m.edit_location(i, |l| {
+            l.tags.insert("disk".into(), disk.into());
+        });
+    }
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    m.edit_location(1, |l| l.desired = DesiredState::Drained);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.removed), (1, 1, 1));
+    m.reclaim_everything();
+    assert_eq!(m.controls[1].object_count(), 0);
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 2])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_draining_replica_is_not_dropped_below_min_copies_when_no_fallback_location_can_take_it() {
+    // 条目凑不满、备用存储位置离线：排空中的那份不移除，转成受保护的缓存副本留着。
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    let (_, r) = write(&m, b"abcdef");
+    r.unwrap();
+    m.set_offline(2, true);
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (0, 0, 1));
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
 }
 
 /// `loc` 上那份副本的到期时间。
