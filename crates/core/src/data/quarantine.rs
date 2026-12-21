@@ -142,6 +142,18 @@ fn assigned(p: &Plan) -> usize {
 }
 
 impl DataLayer {
+    /// 现在有多少份被隔离的副本。
+    pub fn quarantined_count(&self) -> Result<usize, DataError> {
+        self.meta.with(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM replica WHERE quarantined_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n as usize)
+        })
+    }
+
     /// 现在被隔离的副本：合计，以及最晚隔离的 `limit` 份。只读。
     ///
     /// 补齐的情况按当前的策略和存储位置现算：不看被隔离的那份，要求都满足、没有要新增的

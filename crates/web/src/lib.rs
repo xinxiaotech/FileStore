@@ -11,6 +11,7 @@ mod files_api;
 mod http;
 mod json;
 mod mounts_api;
+mod quarantine_api;
 pub mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo};
@@ -468,6 +469,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                     ("only_copy_count", o.only_copy_count.to_string()),
                     ("only_copy_bytes", o.only_copy_bytes.to_string()),
                     ("pending_delete_count", o.pending_delete_count.to_string()),
+                    ("quarantined_count", o.quarantined_count.to_string()),
+                    ("quarantined_bytes", o.quarantined_bytes.to_string()),
                 ]),
             ))
         }
@@ -567,6 +570,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/tasks" => tasks_api::list(svc),
         "/api/tasks/start" => tasks_api::start(svc, req),
         "/api/tasks/cancel" => tasks_api::cancel(svc, req),
+        "/api/quarantine" => quarantine_api::list(svc),
+        "/api/quarantine/delete" => quarantine_api::delete(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tile" => files_api::tile(svc, req),
@@ -815,6 +820,11 @@ fn status(svc: &Services) -> Response {
             ("backup", admin_api::backup_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
             ("can_stop", svc.stop.is_some().to_string()),
+            // 现在被隔离、还没删除的副本数。
+            (
+                "quarantined_count",
+                svc.layer.quarantined_count().unwrap_or(0).to_string(),
+            ),
             (
                 "last_check",
                 tasks_api::last_check_json(svc).unwrap_or_else(|_| "null".into()),
@@ -857,6 +867,7 @@ fn locations_json(svc: &Services) -> String {
             ("only_copy_count", occ.only_copy_count.to_string()),
             ("only_copy_bytes", occ.only_copy_bytes.to_string()),
             ("pending_delete_count", occ.pending_delete_count.to_string()),
+            ("quarantined_count", occ.quarantined_count.to_string()),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
             (

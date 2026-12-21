@@ -12,6 +12,13 @@ fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; 16]) -> fmt::Result {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(pub [u8; 16]);
 
+impl ObjectId {
+    /// 从 32 位十六进制的写法读回来。
+    pub fn parse(s: &str) -> Option<Self> {
+        crate::util::parse_hex16(s).map(Self)
+    }
+}
+
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_hex(f, &self.0)
@@ -27,6 +34,13 @@ impl fmt::Debug for ObjectId {
 /// 存储位置的 id，写在存储位置的身份标记里。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocationId(pub [u8; 16]);
+
+impl LocationId {
+    /// 从 32 位十六进制的写法读回来。
+    pub fn parse(s: &str) -> Option<Self> {
+        crate::util::parse_hex16(s).map(Self)
+    }
+}
 
 impl fmt::Display for LocationId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
