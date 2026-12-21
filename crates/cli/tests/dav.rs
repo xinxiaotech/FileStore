@@ -333,3 +333,19 @@ fn a_chunked_upload_is_refused_instead_of_stored_empty() {
     assert!(text.starts_with("HTTP/1.1 411"), "{text}");
     assert_eq!(req(&addr, "GET", "/dav/c.txt", &[], b"").0, 404);
 }
+
+#[test]
+fn an_upload_with_no_room_is_answered_as_insufficient_storage() {
+    let (_dir, db) = setup();
+    // 唯一的存储位置保留全部空间：放不下新数据。
+    cli(&db, &["fs", "reserve", "100%"]);
+    let (_server, addr) = start(&db, None);
+    let (c, _, body) = req(&addr, "PUT", "/dav/full.bin", &[], &[7u8; 5000]);
+    assert_eq!(c, 507, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("触到保留空间"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(req(&addr, "GET", "/dav/full.bin", &[], b"").0, 404);
+}
