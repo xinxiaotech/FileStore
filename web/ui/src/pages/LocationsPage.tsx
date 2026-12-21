@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { errorText } from '../api'
-import { getApiLocations, getUsage, removeLocation, renameLocation, setDesired, setLocationTags, tagsProblem, type ApiLocation } from '../api/locations'
+import { drainLocation, getApiLocations, getUsage, removeLocation, renameLocation, setDesired, setLocationTags, tagsProblem, type ApiLocation } from '../api/locations'
+import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
 import { notImplemented } from '../components/notImplemented'
@@ -19,22 +20,30 @@ type EditKind = 'rename' | 'edit-tags'
 
 type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
 
+/** 排空前的确认：设置了备用存储位置时，对话框问这次排空可不可以用它，所以先读放置策略。 */
+function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
+  const policy = useLoad(getPolicy, [])
+  // 读不到放置策略时不问，按默认（可以用）排空。
+  if (policy.data == null && policy.error == null) return null
+  return <DrainDialog l={l} problem={null} fallback={policy.data?.fallback ?? null} onCancel={onCancel} onConfirm={onConfirm} />
+}
+
 /**
  * 下线、排空、移除、强制移除前的确认。后端给不出涉及哪些文件、会搬到哪里，对话框在那些地方标“未实现”；
- * 给得出的（副本数、唯一副本的字节数、等待回收的文件数）用刚读到的。
+ * 给得出的（副本数、唯一副本的字节数、等待回收的文件数）用刚读到的。排空时 onConfirm 收到这次排空可不可以用备用存储位置。
  */
-function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
+function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void }) {
   const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data
   const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
   switch (kind) {
     case 'take-offline':
-      return <TakeOfflineDialog l={now} onCancel={onCancel} onConfirm={onConfirm} />
+      return <TakeOfflineDialog l={now} onCancel={onCancel} onConfirm={() => onConfirm()} />
     case 'drain':
-      return <DrainDialog l={now} problem={null} onCancel={onCancel} onConfirm={onConfirm} />
+      return <DrainConfirm l={now} onCancel={onCancel} onConfirm={onConfirm} />
     case 'remove':
-      return <RemoveDialog l={now} pendingDeleteCount={usage?.pendingDeleteCount} onCancel={onCancel} onConfirm={onConfirm} />
+      return <RemoveDialog l={now} pendingDeleteCount={usage?.pendingDeleteCount} onCancel={onCancel} onConfirm={() => onConfirm()} />
     case 'force-remove':
-      return <ForceRemoveDialog l={now} onCancel={onCancel} onConfirm={onConfirm} />
+      return <ForceRemoveDialog l={now} onCancel={onCancel} onConfirm={() => onConfirm()} />
   }
 }
 
@@ -95,13 +104,17 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
-  const confirmed = (kind: ConfirmKind, l: LocationInfo) => {
+  const confirmed = (kind: ConfirmKind, l: LocationInfo, allowFallback = true) => {
     show(null)
     switch (kind) {
       case 'take-offline':
         return void run(`下线“${l.name}”`, () => setDesired(l.name, 'offline'), `“${l.name}”已下线：系统不再读写它，记录和数据都保留，随时可以上线。常驻进程还开着它目录里的锁文件（下线后释放它还没有实现），要在操作系统里卸载这块盘，得先停止常驻进程。`)
       case 'drain':
-        return void run(`排空“${l.name}”`, () => setDesired(l.name, 'drained'), `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。`)
+        return void run(
+          `排空“${l.name}”`,
+          () => drainLocation(l.name, allowFallback),
+          `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
+        )
       case 'remove':
         return void remove(l, false)
       case 'force-remove':
@@ -171,7 +184,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const dialogFor = (kind: ConfirmKind | EditKind, l: LocationInfo) => {
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
     if (kind === 'edit-tags') return <EditLocationTagsDialog l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
-    return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={() => confirmed(kind, l)} />
+    return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={(allowFallback) => confirmed(kind, l, allowFallback)} />
   }
 
   return (
