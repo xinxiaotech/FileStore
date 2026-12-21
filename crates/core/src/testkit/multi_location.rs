@@ -1166,6 +1166,10 @@ enum Step {
     Damage(usize),
     /// 确认删除全部被隔离的副本。
     DeleteQuarantined,
+    /// 给第几个存储位置打上或去掉 `spare=y`。
+    Spare(usize, bool),
+    /// 备用存储位置设为 `spare=y`，或者不用。
+    Fallback(bool),
 }
 
 /// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
@@ -1194,6 +1198,8 @@ fn policy_variant(k: usize) -> Policy {
             p.min_copies = MinCopies::of(2);
             p
         }
+        // 预期位置两份，保底三份：只有备用存储位置能补上第三份。
+        10 => copies_min(2, 3),
         _ => {
             let mut p = cached(true, false);
             p.min_copies = MinCopies::of(2).counted_by("disk");
@@ -1202,7 +1208,7 @@ fn policy_variant(k: usize) -> Policy {
     }
 }
 
-const POLICY_VARIANTS: usize = 11;
+const POLICY_VARIANTS: usize = 12;
 
 /// 每个被引用的 object 的副本按当前策略的计数键算是几份；一份副本都没有的也在里面（0 份）。
 fn copy_counts(m: &Multi, policy: &Policy) -> BTreeMap<ObjectId, usize> {
@@ -1247,6 +1253,8 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::CacheJobs),
         1 => (0usize..4).prop_map(Step::Damage),
         1 => Just(Step::DeleteQuarantined),
+        1 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Spare(i, b)),
+        1 => any::<bool>().prop_map(Step::Fallback),
     ]
 }
 
@@ -1270,7 +1278,15 @@ fn run(steps: &[Step]) -> Result<(), String> {
             }
             Step::Flush => {
                 // 存储位置离线或被排空时刷出可以失败，但失败后内容必须不变。
-                let _ = m.flush(id);
+                // 成功时新写的 object 都达到了保底份数（必要时靠备用存储位置）。
+                if m.flush(id).is_ok() {
+                    let need = policy.min_copies.required();
+                    for (o, have) in copy_counts(&m, &policy) {
+                        if !before.contains_key(&o) && have < need {
+                            return Err(format!("{n} 刷出成功，新的 object {o:?} 只有 {have} 份"));
+                        }
+                    }
+                }
             }
             Step::Truncate(len) => match m.layer.truncate(id, *len) {
                 Ok(()) => model.resize(*len as usize, 0),
@@ -1337,6 +1353,14 @@ fn run(steps: &[Step]) -> Result<(), String> {
                     })
                     .map_err(|e| format!("{n} delete quarantined {e}"))?;
             }
+            Step::Spare(i, b) => m.edit_location(*i, |l| {
+                if *b {
+                    l.tags.insert("spare".into(), "y".into());
+                } else {
+                    l.tags.remove("spare");
+                }
+            }),
+            Step::Fallback(b) => m.set_fallback(b.then(spare_selector)),
         }
         // 等后台的写结束再往下走：每一步之后的状态只由步骤决定，失败的用例才能重现和缩小。
         m.layer.wait_background_writes();
@@ -1345,6 +1369,10 @@ fn run(steps: &[Step]) -> Result<(), String> {
         let after = copy_counts(&m, &policy);
         if let Some((o, _)) = after.iter().find(|(_, have)| **have == 0) {
             return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
+        }
+        // 备用副本的标记只在缓存副本上。
+        if durable_fallback_replicas(&m) > 0 {
+            return Err(format!("{n} {step:?} 之后有持久副本带着备用副本的标记"));
         }
         // 因为损坏而隔离的副本，文件一直留着，直到用户确认删除。
         for ((o, l), reason) in m.quarantined() {
@@ -1404,7 +1432,24 @@ fn run(steps: &[Step]) -> Result<(), String> {
             return Err(format!("object {o:?} 有 {} 份副本，期望 2", locs.len()));
         }
     }
+    // 全部在线、策略凑得够：不再有备用副本。
+    if !m.fallback_replicas().is_empty() || durable_fallback_replicas(&m) > 0 {
+        return Err("收尾之后还有备用副本".into());
+    }
     m.check_consistent()
+}
+
+/// 带着备用副本标记的持久副本的份数（应该总是 0）。
+fn durable_fallback_replicas(m: &Multi) -> i64 {
+    m.meta
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM replica WHERE fallback=1 AND expire_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
 }
 
 proptest! {
