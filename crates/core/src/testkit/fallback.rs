@@ -516,3 +516,44 @@ fn the_placement_status_lists_fallback_replicas_and_says_why() {
     let s = m.layer.placement_status(id).unwrap();
     assert_eq!(s.fallback_reason, Some(FallbackReason::ByConfiguration));
 }
+
+#[test]
+fn an_unexpired_cache_replica_on_a_drained_location_does_not_make_the_fallback_copy_repeat() {
+    // 预期位置一份（0），读缓存在 1（rc=y），备用存储位置是 2。排空 1 时那里的缓存副本
+    // 还没到期：它不等有效期就被淘汰，备用副本只复制一次，读取也不让它留下来。
+    let mut p = expected(1, 1);
+    let rc = CacheRequirement {
+        clause: ReplicaRequirementClause::n_of(1, Selector::tag("rc", "y")),
+        ttl: Duration::from_secs(7 * 24 * 3600),
+    };
+    p.read_cache = Some(rc.clone());
+    let m = setup(3, p.clone(), &[0], &[2]);
+    m.edit_location(1, |l| {
+        l.tags.insert("rc".into(), "y".into());
+    });
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(m.layer.run_cache_jobs(10), 1);
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    // 保底 2 份，排空 1（那里是一份还没到期的读缓存副本）。
+    let mut p2 = expected(1, 2);
+    p2.read_cache = Some(rc);
+    m.set_policy(p2);
+    m.edit_location(1, |l| l.desired = DesiredState::Drained);
+    let mut copies = Vec::new();
+    let mut evictions = Vec::new();
+    for _ in 0..4 {
+        let r = m.layer.reconcile().unwrap();
+        copies.push(r.fallback);
+        assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+        m.layer.flush_touches();
+        m.clock.advance(Duration::from_secs(60));
+        evictions.push(m.layer.evict_expired().unwrap());
+        m.reclaim_everything();
+    }
+    assert_eq!((copies, evictions), (vec![1, 0, 0, 0], vec![1, 0, 0, 0]));
+    assert_eq!(m.controls[1].object_count(), 0);
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 2])]);
+    m.check_consistent().unwrap();
+}
