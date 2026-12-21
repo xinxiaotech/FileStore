@@ -1608,27 +1608,47 @@ fn min_copies_kept_without(
     let without_fallback = locations
         .iter()
         .any(|l| l.id == loc && l.drains_without_fallback());
-    let rest: Vec<LocationId> = if without_fallback {
-        let mut stmt = c.prepare(
-            "SELECT location_id FROM replica
-             WHERE object_id=?1 AND location_id<>?2 AND quarantined_at IS NULL AND fallback=0",
-        )?;
-        let rows = stmt.query_map(params![object.0.as_slice(), loc.0.as_slice()], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })?;
-        let mut v = Vec::new();
-        for row in rows {
-            v.push(LocationId(to16(row?)?));
-        }
-        v
-    } else {
-        replica_locations(c, object)?
-            .into_iter()
-            .map(|r| r.loc)
-            .filter(|l| *l != loc)
-            .collect()
-    };
+    let rest = replicas_besides(c, object, loc, !without_fallback)?;
     Ok(min.count(locations, rest) >= min.required())
+}
+
+/// 去掉 `loc` 上那份之后够保底份数、而且只是靠备用副本才够：这份的角色已经由备用副本接下。
+/// 排空中的存储位置上的副本在预期位置放不下时，只有这样才能去掉（排空可以用备用存储位置时）。
+/// 计法同 [`min_copies_kept_without`]，在删副本记录的同一个事务里问。
+fn min_copies_held_by_fallback(
+    c: &rusqlite::Connection,
+    min: &MinCopies,
+    locations: &[LocationInfo],
+    object: ObjectId,
+    loc: LocationId,
+) -> Result<bool, DataError> {
+    let with = replicas_besides(c, object, loc, true)?;
+    let without = replicas_besides(c, object, loc, false)?;
+    Ok(min.count(locations, with) >= min.required()
+        && min.count(locations, without) < min.required())
+}
+
+/// `object` 在 `loc` 之外算数的副本所在的存储位置；`fallback` 为假时不含备用副本。
+fn replicas_besides(
+    c: &rusqlite::Connection,
+    object: ObjectId,
+    loc: LocationId,
+    fallback: bool,
+) -> Result<Vec<LocationId>, DataError> {
+    let mut stmt = c.prepare(
+        "SELECT location_id FROM replica
+         WHERE object_id=?1 AND location_id<>?2 AND quarantined_at IS NULL
+           AND (?3 OR fallback=0)",
+    )?;
+    let rows = stmt.query_map(
+        params![object.0.as_slice(), loc.0.as_slice(), fallback],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let mut v = Vec::new();
+    for row in rows {
+        v.push(LocationId(to16(row?)?));
+    }
+    Ok(v)
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。

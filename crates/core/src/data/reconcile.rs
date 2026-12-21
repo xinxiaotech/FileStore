@@ -9,13 +9,20 @@
 //! 规划里的复制做完了、保有的副本仍少于保底份数时，往备用存储位置复制，能放几份放几份。
 //! 排空中的存储位置上要搬走的副本这时不算：它们之后会被移除或淘汰。这次排空不用备用存储
 //! 位置时它们照旧算，要别处放得下才移除。备用副本不再需要时由淘汰去掉，不另做搬回。
+//!
+//! 排空中的存储位置上的副本，要求都满足了才按多余的移除；要求没有满足（预期位置放不下）时
+//! 留着，只有一种例外：这次排空可以用备用存储位置，而且去掉它之后保底份数靠备用副本才够，
+//! 即它的角色已经由备用副本接下。
 
 use rusqlite::{OptionalExtension, params};
 
 use std::collections::BTreeSet;
 
 use super::writes::Written;
-use super::{BlobId, DataError, DataLayer, is_intact, min_copies_kept_without, to16, ts};
+use super::{
+    BlobId, DataError, DataLayer, is_intact, min_copies_held_by_fallback, min_copies_kept_without,
+    to16, ts,
+};
 use crate::placement::{
     DesiredState, LocationInfo, MinCopies, Policy, Selector, fallback_targets, plan_avoiding,
 };
@@ -165,15 +172,9 @@ impl DataLayer {
         }
         // 规划里的复制都做成了、没有后台还在写的、没有哪份暂时读不到：这一轮能移除副本。
         let settled = all_added && !pending && p.unavailable() == 0;
-        // 多余的副本只在要求都已满足时才移除；排空中的存储位置上的不等要求满足，
-        // 它们本来就要搬走，移除前照样受保底份数保护。
+        // 多余的副本只在要求都已满足时才移除，移除前受保底份数保护。
         let removing = settled && p.satisfied();
         let all = self.view.locations();
-        let drained: BTreeSet<LocationId> = all
-            .iter()
-            .filter(|l| l.desired == DesiredState::Drained)
-            .map(|l| l.id)
-            .collect();
         // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
         // 不用备用存储位置的排空：那里的副本照旧算，不为搬走它们往备用存储位置复制。
         let leaving: BTreeSet<LocationId> = all
@@ -200,15 +201,20 @@ impl DataLayer {
             }
         }
         if settled && all_added {
-            for loc in p
-                .surplus
-                .iter()
-                .filter(|loc| removing || drained.contains(loc))
-            {
-                match self.drop_replica(object, *loc, &policy.min_copies, &all)? {
+            for loc in &p.surplus {
+                let outcome = if removing {
+                    self.drop_replica(object, *loc, &policy.min_copies, &all)?
+                } else if leaving.contains(loc) {
+                    // 要求没有满足：预期位置放不下排空中的这份。只有备用副本接下了它的角色
+                    // 时才移除，否则留着，排空不完成。
+                    self.drop_replaced_by_fallback(object, *loc, &policy.min_copies, &all)?
+                } else {
+                    continue;
+                };
+                match outcome {
                     Dropped::Removed => report.removed += 1,
                     Dropped::Protected => report.protected += 1,
-                    Dropped::Gone => {}
+                    Dropped::Gone | Dropped::Kept => {}
                 }
             }
         }
@@ -222,7 +228,8 @@ impl DataLayer {
     /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份。
     ///
     /// `leaving` 是可以用备用存储位置的、排空中的存储位置，那里的副本要搬走的不算：缓存副本
-    /// 会被淘汰，持久副本在 `settled`（这一轮能移除副本）时会被移除；不能移除时它照旧算，
+    /// 会被淘汰，持久副本在 `settled`（这一轮能移除副本）时会被移除（预期位置放不下它时，
+    /// 正是因为备用副本接下了它才移除）；不能移除时它照旧算，
     /// 等能移除的那一轮再复制，免得复制出的备用副本因为它还在又被淘汰。不用备用存储位置的
     /// 排空中的存储位置上的副本照旧算：它们要别处放得下才搬走。所在存储位置离线的照旧算。
     /// 有一份复制失败就返回错误，已经放下的照旧算数。
@@ -467,6 +474,43 @@ impl DataLayer {
     }
 }
 
+impl DataLayer {
+    /// 移除排空中的存储位置上的一份持久副本，前提是去掉它之后保底份数靠备用副本才够（见
+    /// [`super::min_copies_held_by_fallback`]），在删记录的同一个事务里判断。不是这样时它原样
+    /// 留着：预期位置放不下它、保底份数又不靠备用副本，或者备用存储位置也没接下它。
+    fn drop_replaced_by_fallback(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        min: &MinCopies,
+        locations: &[LocationInfo],
+    ) -> Result<Dropped, DataError> {
+        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            let outcome = if !min_copies_held_by_fallback(&tx, min, locations, object, loc)? {
+                Dropped::Kept
+            } else if tx.execute(
+                "DELETE FROM replica
+                 WHERE object_id=?1 AND location_id=?2 AND expire_at IS NULL
+                   AND quarantined_at IS NULL",
+                params![object.0.as_slice(), loc.0.as_slice()],
+            )? > 0
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                    params![object.0.as_slice(), loc.0.as_slice(), due],
+                )?;
+                Dropped::Removed
+            } else {
+                Dropped::Gone
+            };
+            tx.commit()?;
+            Ok(outcome)
+        })
+    }
+}
+
 /// 移除一份多余副本的结果。
 enum Dropped {
     Removed,
@@ -474,6 +518,8 @@ enum Dropped {
     Protected,
     /// 这份副本的记录已经不在（或者已经不是持久副本）。
     Gone,
+    /// 没有动：排空中的存储位置上预期位置放不下的那份，备用副本没有接下它的角色。
+    Kept,
 }
 
 #[derive(Default)]

@@ -446,14 +446,14 @@ fn a_draining_replica_goes_to_a_fallback_location_when_spreading_leaves_the_clau
 
 #[test]
 fn a_draining_replica_is_not_dropped_below_min_copies_when_no_fallback_location_can_take_it() {
-    // 条目凑不满、备用存储位置离线：排空中的那份不移除，转成受保护的缓存副本留着。
+    // 条目凑不满、备用存储位置离线：排空中的那份不移除，原样留着。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     let (_, r) = write(&m, b"abcdef");
     r.unwrap();
     m.set_offline(2, true);
     m.edit_location(0, |l| l.desired = DesiredState::Drained);
     let r = m.layer.reconcile().unwrap();
-    assert_eq!((r.copied, r.removed, r.protected), (0, 0, 1));
+    assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
     m.check_consistent().unwrap();
@@ -647,33 +647,24 @@ fn drain(m: &Multi, i: usize, fallback: bool) {
 #[test]
 fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallback_is_allowed() {
     // 预期位置两份（0、1），保底 2 份，备用存储位置是 2。排空 0、不用备用存储位置：预期位置
-    // 放不下第二份，0 上那份留着，转成受保护的缓存副本，什么都不放到 2 上。
+    // 放不下第二份，0 上那份原样留着，什么都不放到 2 上。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
     r.unwrap();
-    let size = m
-        .layer
-        .object_info(only_object(&m))
-        .unwrap()
-        .unwrap()
-        .stored_size;
     drain(&m, 0, false);
     let r = m.layer.reconcile().unwrap();
-    assert_eq!((r.copied, r.fallback, r.removed, r.protected), (0, 0, 0, 1));
+    assert_eq!((r.copied, r.fallback, r.removed, r.protected), (0, 0, 0, 0));
     // 调和、淘汰、回收反复进行：0 上那份一直留着，备用存储位置上一直没有；排空等着的就是它。
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     assert!(on_fallback(&m).is_empty());
     assert_eq!(m.controls[2].object_count(), 0);
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
-    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (1, size));
-    assert_eq!(m.layer.protected_on(lid(1)).unwrap(), (0, 0));
     m.check_consistent().unwrap();
 
-    // 重新排空、这次可以用备用存储位置：复制到 2，0 上那份随后淘汰，排空完成。
+    // 重新排空、这次可以用备用存储位置：复制到 2，同一轮移除 0 上那份，排空完成。
     drain(&m, 0, true);
     let r = m.layer.reconcile().unwrap();
-    assert_eq!((r.copied, r.fallback), (1, 1));
-    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!((r.copied, r.fallback, r.removed), (1, 1, 1));
     m.reclaim_everything();
     assert_eq!(m.controls[0].object_count(), 0);
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
@@ -731,4 +722,72 @@ fn a_drain_without_fallback_does_not_lean_on_a_fallback_replica_that_is_already_
     assert_eq!(on_fallback(&m).len(), 1);
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_when_no_fallback_is_set() {
+    // 预期位置两份（0、1），保底 1 份，没有设置备用存储位置。排空 0：别处放不下第二份，
+    // 去掉它也还够保底份数，但它是策略要的那份：留在 0 上，排空不完成。
+    let m = setup(2, expected(2, 1), &[0, 1], &[]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    drain(&m, 0, true);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!(
+        (r.copied, r.removed, r.protected, r.unsatisfied),
+        (0, 0, 0, 1)
+    );
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    m.reclaim_everything();
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_and_min_copies_does_not_need() {
+    // 同上，设置了备用存储位置 2：排空时可以用也好、不可以也好，保底份数不缺，
+    // 备用存储位置不接它，它留在 0 上。
+    for fallback in [true, false] {
+        let m = setup(3, expected(2, 1), &[0, 1], &[2]);
+        let (_, r) = write(&m, b"abcdef");
+        r.unwrap();
+        assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+        drain(&m, 0, fallback);
+        m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+        m.reclaim_everything();
+        assert_eq!(
+            placed(&m),
+            vec![BTreeSet::from([0, 1])],
+            "fallback={fallback}"
+        );
+        assert!(on_fallback(&m).is_empty());
+        m.check_consistent().unwrap();
+    }
+}
+
+#[test]
+fn a_drain_keeps_a_replica_whose_only_target_is_full() {
+    // 预期位置在 0、1、2 里挑两份，保底 1 份。副本在 0、1 上，2 写满了。排空 0：
+    // 唯一能去的 2 放不下，0 上那份留着。
+    let m = setup(3, expected(2, 1), &[0, 1, 2], &[]);
+    m.set_offline(2, true);
+    let (_, r) = write(&m, b"abcdef");
+    r.unwrap();
+    m.set_offline(2, false);
+    m.layer.reconcile().unwrap();
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    m.edit_location(2, |l| l.free = Some(0));
+    drain(&m, 0, true);
+    m.layer.reconcile().unwrap();
+    m.reclaim_everything();
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    // 2 腾出空间：搬过去，排空完成。
+    m.edit_location(2, |l| l.free = None);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed), (1, 1));
+    m.reclaim_everything();
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    m.check_consistent().unwrap();
 }

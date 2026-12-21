@@ -603,12 +603,9 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
         None,
     );
     ok(&db, &["maintain", "reconcile"], None);
-    // 别处放不下第二份：那份为保底份数留着，用量里说明排空在等什么。
+    // 别处放不下第二份：那份留着，用量里说明这次排空用不用备用存储位置。
     let usage = ok(&db, &["location", "usage", "d1"], None);
-    assert!(
-        usage.contains("排空：不用备用存储位置；受保护的缓存副本 1"),
-        "{usage}"
-    );
+    assert!(usage.contains("排空：不用备用存储位置"), "{usage}");
     // 不给 --no-fallback 再排空一次：可以用。
     ok(
         &db,
@@ -616,10 +613,7 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
         None,
     );
     let usage = ok(&db, &["location", "usage", "d1"], None);
-    assert!(
-        usage.contains("排空：可以用备用存储位置；受保护的缓存副本 1"),
-        "{usage}"
-    );
+    assert!(usage.contains("排空：可以用备用存储位置"), "{usage}");
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "keep me");
 }
 

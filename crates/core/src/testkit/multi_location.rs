@@ -1314,9 +1314,12 @@ fn run(steps: &[Step]) -> Result<(), String> {
                 l.drain_fallback = false;
             }),
             Step::Reconcile => {
+                let before = replica_rows(&m);
                 m.layer
                     .reconcile()
                     .map_err(|e| format!("{n} reconcile {e}"))?;
+                check_drain_removals(&m, &policy, &before, &replica_rows(&m))
+                    .map_err(|e| format!("{n} {e}"))?;
             }
             Step::Reclaim => {
                 m.clock.advance(Duration::from_secs(3600));
@@ -1453,6 +1456,85 @@ fn run(steps: &[Step]) -> Result<(), String> {
         return Err("收尾之后还有备用副本".into());
     }
     m.check_consistent()
+}
+
+/// 每个 object 算数的副本：(所在的存储位置, 是缓存副本, 是备用副本)。
+type ReplicaRows = BTreeMap<ObjectId, Vec<(LocationId, bool, bool)>>;
+
+fn replica_rows(m: &Multi) -> ReplicaRows {
+    m.meta
+        .with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT object_id, location_id, expire_at IS NOT NULL, fallback FROM replica
+                 WHERE quarantined_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?;
+            let mut out = ReplicaRows::new();
+            for row in rows {
+                let (o, l, cache, fallback) = row?;
+                out.entry(ObjectId(o.try_into().unwrap()))
+                    .or_default()
+                    .push((LocationId(l.try_into().unwrap()), cache, fallback));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// 调和去掉了排空中的存储位置上的持久副本（移除或转成缓存副本）时：要么要求已经满足（它是
+/// 多余的），要么这次排空可以用备用存储位置、而且保底份数靠备用副本才够（备用副本接下了它）。
+/// 预期位置放不下、又没有备用副本接下的，排空不能去掉它。
+fn check_drain_removals(
+    m: &Multi,
+    policy: &Policy,
+    before: &ReplicaRows,
+    after: &ReplicaRows,
+) -> Result<(), String> {
+    let view = m.view.lock().unwrap().clone();
+    let quarantined = m.quarantined();
+    let min = &policy.min_copies;
+    for (o, rows) in before {
+        let now = after.get(o).cloned().unwrap_or_default();
+        for &(loc, cache, _) in rows {
+            let Some(info) = view.iter().find(|l| l.id == loc) else {
+                continue;
+            };
+            if cache
+                || info.desired != DesiredState::Drained
+                || now.iter().any(|&(l, c, _)| l == loc && !c)
+            {
+                continue;
+            }
+            let durable: Vec<LocationId> = now.iter().filter(|r| !r.1).map(|r| r.0).collect();
+            let blocked: BTreeSet<LocationId> = quarantined
+                .keys()
+                .filter(|(q, _)| q == o)
+                .map(|(_, l)| *l)
+                .collect();
+            let plan = crate::placement::plan_avoiding(policy, &view, &durable, &blocked);
+            if plan.satisfied() {
+                continue;
+            }
+            let with = now.iter().map(|r| r.0);
+            let without = now.iter().filter(|r| !r.2).map(|r| r.0);
+            let replaced = info.drain_fallback
+                && min.count(&view, with) >= min.required()
+                && min.count(&view, without) < min.required();
+            if !replaced {
+                return Err(format!(
+                    "调和去掉了排空中的 {loc:?} 上 {o:?} 的副本，要求没有满足，也不是备用副本接下了它"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 带着备用副本标记的持久副本的份数（应该总是 0）。
