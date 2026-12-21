@@ -165,15 +165,34 @@ impl DataLayer {
         // 登记这次写入。这个存储位置上已有该 object 的未认领记录（上次失败的写入、或刚被移除
         // 还没回收的副本）时延长它的期限，沿用；已被回收认领的则放弃，等回收完成后再来。
         // 即使认领发生在这之后，提交时撤销登记会失败，复制随之放弃，不会留下记录对不上的副本。
+        //
+        // 这个存储位置上已经记着这个 object 的副本时不登记，也不用复制：调用方看副本表之后，
+        // 后台的写入可能刚把它记上。给一份已经记成副本的文件留下登记，这次复制一旦失败，
+        // 登记到期后回收会把副本的文件删掉。
         let registered = self.meta.with(|c| {
-            Ok(c.execute(
+            let tx = c.transaction()?;
+            let recorded: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
+                    params![object.0.as_slice(), target.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if recorded.is_some() {
+                return Ok(None);
+            }
+            let n = tx.execute(
                 "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)
                  ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3 WHERE claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), due],
-            )?)
+            )?;
+            tx.commit()?;
+            Ok(Some(n))
         })?;
-        if registered == 0 {
-            return Err(DataError::RegistrationLost);
+        match registered {
+            None => return Ok(true),
+            Some(0) => return Err(DataError::RegistrationLost),
+            Some(_) => {}
         }
         match store.put(object, &data) {
             Ok(()) => {}

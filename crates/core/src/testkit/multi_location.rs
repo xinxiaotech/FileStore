@@ -661,6 +661,45 @@ fn reclaim_spares_a_file_recorded_as_a_replica_after_it_listed_what_is_due() {
 }
 
 #[test]
+fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing_for_reclaim() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    let (object, locs) = m.replicas().into_iter().next().unwrap();
+    let locs: Vec<LocationId> = locs.into_iter().collect();
+    let (size, checksum): (i64, i64) = m
+        .meta
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT stored_size, checksum FROM object WHERE object_id=?1",
+                [object.0.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    // 调和器看副本表时第二份还没记上，之后后台的写入把它记上了；调和器照旧往那里复制，
+    // 而这次复制写不进去。不能因此给已经记成副本的文件留下一条待删除的登记。
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    let sources = [crate::data::Replica {
+        loc: locs[0],
+        cache: false,
+    }];
+    let _ = m.layer.copy_replica(
+        object,
+        size as u64,
+        checksum as u32,
+        &sources,
+        locs[1],
+        None,
+    );
+    m.controls[1].clear_failures();
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+}
+
+#[test]
 fn a_background_write_that_fails_is_cleaned_up_and_redone_by_the_reconciler() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
