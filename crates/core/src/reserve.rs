@@ -211,9 +211,42 @@ pub fn resolve(own: Option<Reserve>, global: Option<Reserve>) -> (Reserve, Reser
     }
 }
 
-/// 存在元数据库里的写法解析回来；坏了的当作没有设置。
+/// 存在元数据库里的写法解析回来；坏了的当作没有设置（[`unreadable`] 列出它们，给人看）。
 pub(crate) fn decode(s: Option<String>) -> Option<Reserve> {
     s.and_then(|s| Reserve::parse(&s).ok())
+}
+
+/// 元数据库里读不懂的保留空间设置（例如手工改坏了），每条一句话。它们按没有设置算，用下一层；
+/// 这里把它们说出来，免得用户以为自己的设置在起作用。
+pub fn unreadable(meta: &Meta) -> Result<Vec<String>, DataError> {
+    meta.with(|c| {
+        let mut out = Vec::new();
+        let global: Option<String> = c
+            .query_row(
+                "SELECT value FROM param WHERE key=?1",
+                params![PARAM_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(v) = global.filter(|v| Reserve::parse(v).is_err()) {
+            out.push(format!(
+                "文件系统级的保留空间“{v}”读不懂，按没有设置算（用内置默认）；重新设置一次就好"
+            ));
+        }
+        let mut stmt = c.prepare(
+            "SELECT name, reserve FROM location WHERE reserve IS NOT NULL ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (name, v) = row?;
+            if Reserve::parse(&v).is_err() {
+                out.push(format!(
+                    "存储位置 {name} 的保留空间“{v}”读不懂，按没有设置算（沿用文件系统级的设置）；重新设置一次就好"
+                ));
+            }
+        }
+        Ok(out)
+    })
 }
 
 /// 文件系统级的保留空间；没有设置时 `None`（用内置默认）。
@@ -341,6 +374,33 @@ mod tests {
             percent: Some(120.0),
         };
         assert!(set_global(&meta, Some(bad)).is_err());
+    }
+
+    #[test]
+    fn unreadable_settings_count_as_unset_and_are_listed() {
+        let meta = Meta::open_memory().unwrap();
+        assert!(unreadable(&meta).unwrap().is_empty());
+        meta.with(|c| {
+            c.execute(
+                "INSERT INTO param(key, value) VALUES('reserve', 'lots')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO location(location_id, name, driver, config, created_at, reserve)
+                 VALUES(x'01', 'd1', 'local-dir', '', 0, '200%')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(global(&meta).unwrap(), None);
+        let found = unreadable(&meta).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("文件系统级的保留空间“lots”读不懂"));
+        assert!(found[1].contains("存储位置 d1 的保留空间“200%”读不懂"));
+        // 重新设置之后不再列出。
+        set_global(&meta, Some(Reserve::NONE)).unwrap();
+        assert_eq!(unreadable(&meta).unwrap().len(), 1);
     }
 
     #[test]

@@ -130,6 +130,9 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             } else if builtin {
                 reserve::set_global(&meta, None).map_err(|e| e.to_string())?;
             }
+            for w in reserve::unreadable(&meta).map_err(|e| e.to_string())? {
+                println!("注意：{w}");
+            }
             match reserve::global(&meta).map_err(|e| e.to_string())? {
                 Some(r) => println!("文件系统级的保留空间：{}", r.describe()),
                 None => println!(

@@ -141,6 +141,9 @@ pub(crate) fn print_locations(o: &Opened) {
     use filestore_core::reserve::{resolve, size_text};
     let records = locations::list(&o.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&o.meta).ok().flatten();
+    for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
+        println!("注意：{w}");
+    }
     for l in o.live.locations() {
         let own = records
             .iter()
