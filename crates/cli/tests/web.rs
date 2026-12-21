@@ -626,6 +626,19 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(&addr, "POST", "/api/delete?path=/docs", &[X], b"").0,
         409
     );
+    // 开关只认 1 和 true：recursive=0 不能当成“连同目录里的一切”。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/delete?path=/docs&recursive=0",
+            &[X],
+            b""
+        )
+        .0,
+        400
+    );
+    assert_eq!(http(&addr, "GET", "/api/ls?path=/docs", &[], b"").0, 200);
     assert_eq!(
         http(
             &addr,

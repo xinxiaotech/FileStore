@@ -14,7 +14,7 @@ use filestore_core::placement::Count;
 use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, fs_err, json, need_post, ok, param};
+use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
 
 /// 存储位置 id 对应的名字；已经移除的存储位置没有名字，用 id 代替。
 struct Names(HashMap<LocationId, String>);
@@ -683,7 +683,7 @@ pub(crate) fn upload(svc: &Services, req: &mut Request) -> R {
     let ctx = svc.fs.admin_ctx();
     let fs = &svc.fs;
     let path = param(req, "path")?.to_string();
-    let overwrite = param(req, "overwrite").is_ok();
+    let overwrite = flag(req, "overwrite")?;
     let (dir, name) = parent_of(fs, &ctx, &path).map_err(fs_err)?;
     match fs.lookup(&ctx, dir, &name) {
         Ok(a) if a.kind == Kind::Dir => return Err((409, "已存在同名的目录".into())),

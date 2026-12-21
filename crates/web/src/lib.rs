@@ -398,7 +398,7 @@ fn param<'a>(req: &'a Request, name: &str) -> Result<&'a str, (u16, String)> {
 }
 
 /// 开关参数：不给是假，`1` 或 `true` 是真，别的值拒绝（免得 `0`、`false` 被当成给了）。
-fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
+pub(crate) fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
     match req.query.get(name).map(String::as_str) {
         None => Ok(false),
         Some("1" | "true") => Ok(true),
@@ -512,7 +512,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            let removed = locations::remove(&svc.meta, name, param(req, "force").is_ok())
+            let removed = locations::remove(&svc.meta, name, flag(req, "force")?)
                 .map_err(|e| (409, e.to_string()))?;
             if let Some(id) = id {
                 svc.live.detach(&svc.layer, id);
@@ -632,7 +632,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let (dir, name) = parent_of(&svc.fs, &ctx, path).map_err(fs_err)?;
             let attr = svc.fs.lookup(&ctx, dir, &name).map_err(fs_err)?;
             if attr.kind == Kind::Dir {
-                if param(req, "recursive").is_err() {
+                if !flag(req, "recursive")? {
                     svc.fs.rmdir(&ctx, dir, &name).map_err(fs_err)?;
                 } else {
                     remove_tree(&svc.fs, &ctx, dir, &name, attr.ino).map_err(fs_err)?;
