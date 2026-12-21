@@ -1,4 +1,5 @@
-//! 网页里管理挂载：挂载、卸载、列表，以及选挂载点用的服务端目录浏览。
+//! 网页里管理挂载：挂载、卸载、列表（被外部卸载的也在里面，可以重新挂载或清除记录），
+//! 以及选挂载点用的服务端目录浏览。
 //!
 //! 这些操作会在运行服务的这台机器上做事，所以只对“可信的请求”开放：设置了登录
 //! （`FILESTORE_AUTH`）并且通过了认证，或者连接本身来自本机。浏览器的文件选择器拿不到真实路径，
@@ -9,19 +10,40 @@ use std::path::{Path, PathBuf};
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, json, need_post, param};
 
-/// 一个挂载。
+/// 列表里一个挂载的状态，以系统里实际的为准。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MountStatus {
+    /// 挂着。
+    Mounted,
+    /// 不是经常驻进程卸载的（用户在终端里卸载了，或系统把它卸了）：现在没有挂着，记录还在。
+    UnmountedExternally,
+}
+
+impl MountStatus {
+    /// 接口里的写法。
+    pub fn name(self) -> &'static str {
+        match self {
+            MountStatus::Mounted => "mounted",
+            MountStatus::UnmountedExternally => "unmounted-externally",
+        }
+    }
+}
+
+/// 列表里的一个挂载：挂载点、挂载时的选项和现在的状态。
 pub struct MountInfo {
     pub mountpoint: String,
     pub subtree: String,
     pub read_only: bool,
     /// 是否允许其他用户访问。
     pub allow_other: bool,
+    pub status: MountStatus,
 }
 
 /// 由运行服务的程序提供：真正的挂载在它那里完成。
 pub trait MountControl: Send + Sync {
     /// 这个版本在这个系统上能不能挂载。
     fn supported(&self) -> bool;
+    /// 列表里的全部挂载，被外部卸载的也在里面。
     fn list(&self) -> Vec<MountInfo>;
     fn mount(
         &self,
@@ -30,7 +52,12 @@ pub trait MountControl: Send + Sync {
         read_only: bool,
         allow_other: bool,
     ) -> Result<(), String>;
+    /// 卸载并从列表里去掉。
     fn umount(&self, mountpoint: &str) -> Result<(), String>;
+    /// 把一个被外部卸载的挂载按原来的选项重新挂上。
+    fn remount(&self, mountpoint: &str) -> Result<(), String>;
+    /// 清除一个被外部卸载的挂载的记录。
+    fn forget(&self, mountpoint: &str) -> Result<(), String>;
 }
 
 /// 请求可信吗：设置了登录就已经在入口处验证过了；没有登录时只信本机的连接。
@@ -100,6 +127,7 @@ fn mount_json(m: &MountInfo) -> String {
         ("subtree", json::string(&m.subtree)),
         ("read_only", m.read_only.to_string()),
         ("allow_other", m.allow_other.to_string()),
+        ("status", json::string(m.status.name())),
     ])
 }
 
@@ -155,6 +183,24 @@ pub fn umount(svc: &Services, req: &Request) -> R {
     need_trusted(req)?;
     control(svc)?
         .umount(param(req, "mountpoint")?)
+        .map_err(|e| (409, e))?;
+    Ok(crate::ok())
+}
+
+pub fn remount(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    need_trusted(req)?;
+    control(svc)?
+        .remount(param(req, "mountpoint")?)
+        .map_err(|e| (409, e))?;
+    Ok(crate::ok())
+}
+
+pub fn forget(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    need_trusted(req)?;
+    control(svc)?
+        .forget(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
     Ok(crate::ok())
 }
@@ -246,16 +292,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_listed_mount_carries_its_options() {
-        let m = MountInfo {
+    fn a_listed_mount_carries_its_options_and_status() {
+        let mut m = MountInfo {
             mountpoint: "/mnt/a b".into(),
             subtree: "/照片".into(),
             read_only: true,
             allow_other: true,
+            status: MountStatus::Mounted,
         };
         assert_eq!(
             mount_json(&m),
-            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true}"#
+            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"status":"mounted"}"#
         );
+        m.status = MountStatus::UnmountedExternally;
+        assert!(mount_json(&m).ends_with(r#","status":"unmounted-externally"}"#));
     }
 }

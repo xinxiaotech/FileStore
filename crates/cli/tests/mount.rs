@@ -559,7 +559,8 @@ fn http(addr: &str, method: &str, path: &str, extra: &str) -> (u16, String) {
     (code, body)
 }
 
-/// 网页接口：挂载、卸载、列表和服务器目录浏览；设置了登录后，没有认证的请求被拒绝。
+/// 网页接口：挂载、卸载、列表和服务器目录浏览；被外部卸载的挂载留在列表里，可以重新挂载
+/// 或清除记录；设置了登录后，没有认证的请求被拒绝。
 #[test]
 fn the_web_api_manages_mounts_and_browses_directories() {
     use std::io::{BufRead, BufReader};
@@ -662,7 +663,8 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert!(
         body.contains("/docs")
             && body.contains("\"read_only\":true")
-            && body.contains("\"allow_other\":false"),
+            && body.contains("\"allow_other\":false")
+            && body.contains("\"status\":\"mounted\""),
         "{body}"
     );
     // 同一个目录不能挂两次；不存在的子树被拒绝；缺少认证头的变更请求被拒绝。
@@ -684,7 +686,72 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert_eq!(c, 409, "{body}");
     assert!(body.contains("不是空目录"), "{body}");
 
+    // 状态以系统里实际的为准：被外部卸载的留在列表里，选项还记着，但不再算作挂载。
     let u = format!("/api/mounts/umount?mountpoint={}", m1.display());
+    let remount = format!("/api/mounts/remount?mountpoint={}", m1.display());
+    let forget = format!("/api/mounts/forget?mountpoint={}", m1.display());
+    let listed = || http(&addr, "GET", "/api/mounts", auth).1;
+    let mount_count = |n: u32| {
+        let (_, st) = http(&addr, "GET", "/api/status", auth);
+        st.contains(&format!("\"mount_count\":{n},"))
+    };
+    assert!(mount_count(1));
+    // 还挂着的不能重新挂载，也不能清除记录。
+    assert_eq!(http(&addr, "POST", &remount, auth).0, 409);
+    let (c, body) = http(&addr, "POST", &forget, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("还挂着"), "{body}");
+    unmount_from_outside(&m1);
+    wait_until("m1 标为被外部卸载", || {
+        listed().contains("\"status\":\"unmounted-externally\"")
+    });
+    let body = listed();
+    assert!(
+        body.contains(m1.to_str().unwrap())
+            && body.contains("/docs")
+            && body.contains("\"read_only\":true"),
+        "{body}"
+    );
+    assert!(mount_count(0));
+    // 没有可卸载的：说明原因，记录不动。
+    let (c, body) = http(&addr, "POST", &u, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("被外部卸载"), "{body}");
+    // 重新挂载和清除记录同样要认证、要用 POST、要给挂载点。
+    for path in [&remount, &forget] {
+        assert_eq!(http(&addr, "POST", path, "").0, 401);
+        assert_eq!(http(&addr, "GET", path, auth).0, 405);
+    }
+    assert_eq!(http(&addr, "POST", "/api/mounts/remount", auth).0, 400);
+    assert_eq!(http(&addr, "POST", "/api/mounts/forget", auth).0, 400);
+    assert!(listed().contains("\"status\":\"unmounted-externally\""));
+    // 重新挂载：按原来的选项挂回去。
+    let (c, body) = http(&addr, "POST", &remount, auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(is_mounted(&m1));
+    let body = listed();
+    assert!(
+        body.contains("\"status\":\"mounted\"")
+            && body.contains("/docs")
+            && body.contains("\"read_only\":true"),
+        "{body}"
+    );
+    assert!(mount_count(1));
+    // 再被外部卸载，这次清除记录；清除之后它不在列表里，再清除、再重新挂载都被拒绝。
+    unmount_from_outside(&m1);
+    wait_until("m1 再次标为被外部卸载", || {
+        listed().contains("\"status\":\"unmounted-externally\"")
+    });
+    let (c, body) = http(&addr, "POST", &forget, auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(listed().contains("\"mounts\":[]"));
+    let (c, body) = http(&addr, "POST", &forget, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("不在挂载列表里"), "{body}");
+    assert_eq!(http(&addr, "POST", &remount, auth).0, 409);
+
+    // 挂回去，再经接口卸载：从列表里去掉。
+    assert_eq!(http(&addr, "POST", &q, auth).0, 200);
     assert_eq!(http(&addr, "POST", &u, auth).0, 200);
     assert!(!is_mounted(&m1));
     let (_, body) = http(&addr, "GET", "/api/mounts", auth);

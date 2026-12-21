@@ -12,14 +12,8 @@ use std::time::{Duration, Instant};
 use filestore_core::naming::path::resolve;
 use filestore_core::naming::{Ctx, Fs, Kind};
 
-/// 列表里一个挂载的状态。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Status {
-    /// 挂着。
-    Mounted,
-    /// 不是经常驻进程卸载的（用户在终端里卸载了，或系统把它卸了）：现在没有挂着，记录还在。
-    UnmountedExternally,
-}
+/// 列表里一个挂载的状态：挂着，或者被外部卸载了（现在没有挂着，记录还在）。
+pub use filestore_web::MountStatus as Status;
 
 /// 列表里的一个挂载：挂载点、挂载时的选项和现在的状态。
 pub struct Info {
@@ -236,15 +230,14 @@ impl filestore_web::MountControl for Mounts {
     }
 
     fn list(&self) -> Vec<filestore_web::MountInfo> {
-        // 网页接口还不报告状态，所以只给挂着的。
         Mounts::list(self)
             .into_iter()
-            .filter(|m| m.status == Status::Mounted)
             .map(|m| filestore_web::MountInfo {
                 mountpoint: m.mountpoint.display().to_string(),
                 subtree: m.subtree,
                 read_only: m.read_only,
                 allow_other: m.allow_other,
+                status: m.status,
             })
             .collect()
     }
@@ -261,6 +254,14 @@ impl filestore_web::MountControl for Mounts {
 
     fn umount(&self, mountpoint: &str) -> Result<(), String> {
         Mounts::umount(self, Path::new(mountpoint))
+    }
+
+    fn remount(&self, mountpoint: &str) -> Result<(), String> {
+        Mounts::remount(self, Path::new(mountpoint))
+    }
+
+    fn forget(&self, mountpoint: &str) -> Result<(), String> {
+        Mounts::forget(self, Path::new(mountpoint))
     }
 }
 
