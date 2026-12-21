@@ -886,15 +886,20 @@ fn locations_json(svc: &Services) -> String {
     for r in records {
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
-        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的受保护的缓存副本。
+        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、
+        // 受保护的缓存副本）。
         let draining = r.desired == DesiredState::Drained;
-        let protected = if draining && occ.replica_count > 0 {
-            svc.layer.protected_on(r.id).ok()
-        } else if draining {
-            Some((0, 0))
-        } else {
-            None
+        let waiting = |f: &dyn Fn() -> Result<(usize, u64), _>| {
+            if draining && occ.replica_count > 0 {
+                f().ok()
+            } else if draining {
+                Some((0, 0))
+            } else {
+                None
+            }
         };
+        let protected = waiting(&|| svc.layer.protected_on(r.id));
+        let unplaced = waiting(&|| svc.layer.unplaced_on(r.id));
         let problem = svc
             .problems
             .iter()
@@ -925,6 +930,11 @@ fn locations_json(svc: &Services) -> String {
                 json::opt_u64(protected.map(|p| p.0 as u64)),
             ),
             ("protected_bytes", json::opt_u64(protected.map(|p| p.1))),
+            (
+                "unplaced_count",
+                json::opt_u64(unplaced.map(|p| p.0 as u64)),
+            ),
+            ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
             ("tags", format!("{{{}}}", tags.join(","))),
             (
                 "online",

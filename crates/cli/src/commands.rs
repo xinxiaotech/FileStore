@@ -208,7 +208,20 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             print_locations(&o);
         }
         LocationCommand::Usage { name } => {
-            let opened = open_all(db, Need::Nothing)?;
+            // 排空中的要按规划算预期位置放不下的副本，规划要看存储位置现在的状态：接入它们，
+            // 像 `location status` 一样如实报告接不上的。
+            let draining = locations::list(&*open_meta(db, true)?)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|r| r.name == name && r.desired == DesiredState::Drained);
+            let opened = open_all(
+                db,
+                if draining {
+                    Need::Report
+                } else {
+                    Need::Nothing
+                },
+            )?;
             let o = locations::occupancy(&opened.meta, &name).map_err(|e| e.to_string())?;
             println!(
                 "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
@@ -226,11 +239,15 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 .find(|r| r.name == name)
                 .ok_or(format!("没有名为 {name} 的存储位置"))?;
             if rec.desired == DesiredState::Drained {
-                let (held, bytes) = opened
+                let protected = opened
                     .layer
                     .protected_on(rec.id)
                     .map_err(|e| e.to_string())?;
-                println!("{}", drain_note(rec.drain_fallback, held, bytes));
+                let unplaced = opened
+                    .layer
+                    .unplaced_on(rec.id)
+                    .map_err(|e| e.to_string())?;
+                println!("{}", drain_note(rec.drain_fallback, protected, unplaced));
             }
         }
         LocationCommand::Remove { name, force } => {
@@ -287,25 +304,38 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
     Ok(())
 }
 
-/// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，有几份
-/// 受保护的缓存副本（保底份数还要它们、别处放不下）挡着排空完成。
-fn drain_note(fallback: bool, held: usize, bytes: u64) -> String {
-    let mode = if fallback {
-        "排空：可以用备用存储位置"
+/// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，挡着排空
+/// 完成的副本：预期位置放不下的副本，和受保护的缓存副本（保底份数还要它们、别处放不下）。
+/// 两个都是（份数, 字节数）。
+fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -> String {
+    let mut out = if fallback {
+        "排空：可以用备用存储位置".to_string()
     } else {
-        "排空：不用备用存储位置"
+        "排空：不用备用存储位置".to_string()
     };
-    if held == 0 {
-        return mode.to_string();
+    if unplaced.0 > 0 {
+        let why = if fallback {
+            "备用存储位置只接下保底份数需要的副本，它们保底份数不缺，或者备用存储位置也放不下"
+        } else {
+            "这次排空不放到备用存储位置；其中保底份数需要的，重新排空并允许用备用存储位置后会放到那里"
+        };
+        out += &format!(
+            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线或放满），{why}。它们留在这里，能放下之前排空不会完成",
+            unplaced.0, unplaced.1
+        );
     }
-    let why = if fallback {
-        "别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线或放满）"
-    } else {
-        "别处放不下，这次排空不放到备用存储位置；要让排空完成，可以重新排空并允许用备用存储位置"
-    };
-    format!(
-        "{mode}；受保护的缓存副本 {held}（{bytes} 字节）：保底份数还要它们，{why}。它们留在这里，排空不会完成"
-    )
+    if protected.0 > 0 {
+        let why = if fallback {
+            "别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线或放满）"
+        } else {
+            "别处放不下，这次排空不放到备用存储位置；要让排空完成，可以重新排空并允许用备用存储位置"
+        };
+        out += &format!(
+            "；受保护的缓存副本 {}（{} 字节）：保底份数还要它们，{why}。它们留在这里，排空不会完成",
+            protected.0, protected.1
+        );
+    }
+    out
 }
 
 pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(), Failure> {

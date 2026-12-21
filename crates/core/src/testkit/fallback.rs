@@ -456,6 +456,7 @@ fn a_draining_replica_is_not_dropped_below_min_copies_when_no_fallback_location_
     assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    assert_eq!(m.layer.unplaced_on(lid(0)).unwrap().0, 1);
     m.check_consistent().unwrap();
 }
 
@@ -659,6 +660,8 @@ fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallb
     assert!(on_fallback(&m).is_empty());
     assert_eq!(m.controls[2].object_count(), 0);
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    assert_eq!(m.layer.unplaced_on(lid(0)).unwrap(), (1, stored_size(&m)));
+    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
     m.check_consistent().unwrap();
 
     // 重新排空、这次可以用备用存储位置：复制到 2，同一轮移除 0 上那份，排空完成。
@@ -669,6 +672,7 @@ fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallb
     assert_eq!(m.controls[0].object_count(), 0);
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
     assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
+    assert_eq!(m.layer.unplaced_on(lid(0)).unwrap(), (0, 0));
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
     m.check_consistent().unwrap();
@@ -741,8 +745,20 @@ fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_when_no_fallback_i
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     m.reclaim_everything();
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    // 排空等着的就是它：预期位置放不下，不是受保护的缓存副本。
+    assert_eq!(m.layer.unplaced_on(lid(0)).unwrap(), (1, stored_size(&m)));
+    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+/// 唯一一个 object 存下的大小。
+fn stored_size(m: &Multi) -> u64 {
+    m.layer
+        .object_info(only_object(m))
+        .unwrap()
+        .unwrap()
+        .stored_size
 }
 
 #[test]
@@ -763,6 +779,7 @@ fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_and_min_copies_doe
             "fallback={fallback}"
         );
         assert!(on_fallback(&m).is_empty());
+        assert_eq!(m.layer.unplaced_on(lid(0)).unwrap().0, 1);
         m.check_consistent().unwrap();
     }
 }
@@ -783,8 +800,10 @@ fn a_drain_keeps_a_replica_whose_only_target_is_full() {
     m.layer.reconcile().unwrap();
     m.reclaim_everything();
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
-    // 2 腾出空间：搬过去，排空完成。
+    assert_eq!(m.layer.unplaced_on(lid(0)).unwrap().0, 1);
+    // 2 腾出空间：不再算放不下，搬过去，排空完成。
     m.edit_location(2, |l| l.free = None);
+    assert_eq!(m.layer.unplaced_on(lid(0)).unwrap().0, 0);
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed), (1, 1));
     m.reclaim_everything();

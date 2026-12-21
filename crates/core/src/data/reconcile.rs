@@ -16,7 +16,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::writes::Written;
 use super::{
@@ -475,6 +475,72 @@ impl DataLayer {
 }
 
 impl DataLayer {
+    /// 排空中的存储位置 `loc` 上预期位置放不下的副本的份数和大小：这里的持久副本，它的 object
+    /// 按现在的存储位置视图规划，预期位置的条目凑不满（符合条件的存储位置不够、分散不开、离线
+    /// 或写满）。调和不移除它们（备用副本接下了的除外，那时它已经不在了），排空等着它们。
+    ///
+    /// 和调和用同一个规划、同一个视图（接入了的存储位置），按显示时算，不记下来。
+    /// 被隔离的副本、没有被引用的 object 不算。
+    pub fn unplaced_on(&self, loc: LocationId) -> Result<(usize, u64), DataError> {
+        let candidates: Vec<(ObjectId, u64, BlobId)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, o.stored_size,
+                        (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
+                 FROM replica r JOIN object o ON o.object_id = r.object_id
+                 WHERE r.location_id=?1 AND r.expire_at IS NULL AND r.quarantined_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![loc.0.as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (object, size, blob) = row?;
+                if let Some(blob) = blob {
+                    v.push((ObjectId(to16(object)?), size as u64, BlobId(to16(blob)?)));
+                }
+            }
+            Ok(v)
+        })?;
+        let view = self.view();
+        // 很多 object 的策略和副本分布相同：同样的规划只算一次。
+        let mut policies: Vec<Policy> = Vec::new();
+        let mut policy_of: HashMap<BlobId, usize> = HashMap::new();
+        type Key = (usize, Vec<LocationId>, Vec<LocationId>);
+        let mut plans: HashMap<Key, bool> = HashMap::new();
+        let (mut count, mut bytes) = (0, 0);
+        for (object, size, blob) in candidates {
+            let k = *policy_of.entry(blob).or_insert_with(|| {
+                let p = self.policy.policy_of(blob);
+                match policies.iter().position(|q| *q == p) {
+                    Some(i) => i,
+                    None => {
+                        policies.push(p);
+                        policies.len() - 1
+                    }
+                }
+            });
+            let super::ObjectReplicas {
+                counted,
+                quarantined,
+            } = self.meta.with(|c| super::replicas_of(c, object))?;
+            let existing: Vec<LocationId> =
+                counted.iter().filter(|r| !r.cache).map(|r| r.loc).collect();
+            let key = (k, existing, quarantined.iter().copied().collect());
+            let satisfied = *plans.entry(key).or_insert_with_key(|(_, existing, _)| {
+                plan_avoiding(&policies[k], &view, existing, &quarantined).satisfied()
+            });
+            if !satisfied {
+                count += 1;
+                bytes += size;
+            }
+        }
+        Ok((count, bytes))
+    }
+
     /// 移除排空中的存储位置上的一份持久副本，前提是去掉它之后保底份数靠备用副本才够（见
     /// [`super::min_copies_held_by_fallback`]），在删记录的同一个事务里判断。不是这样时它原样
     /// 留着：预期位置放不下它、保底份数又不靠备用副本，或者备用存储位置也没接下它。

@@ -37,6 +37,8 @@ export interface LocationInfo {
   drainFallback?: boolean
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
   drainProtected?: { count: number; bytes: number }
+  /** 排空中：预期位置放不下（符合条件的存储位置不够、离线或放满）而留在这里的副本，排空等着它们。不在排空时不给。 */
+  drainUnplaced?: { count: number; bytes: number }
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
   total: number | null
@@ -175,6 +177,16 @@ function writeBlockReason(l: LocationInfo): string | null {
       break
   }
   return reserveHit(l) ? '剩余空间低于保留空间，暂时不接收新数据；空间回升后自动恢复。' : null
+}
+
+/** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
+export function drainUnplacedText(l: LocationInfo): string | null {
+  if (l.desired !== 'drained' || !l.drainUnplaced?.count) return null
+  const n = `${l.drainUnplaced.count.toLocaleString()} 份副本（${size(l.drainUnplaced.bytes)}）`
+  const fallback = l.drainFallback === false
+    ? '这次排空没有允许放到备用存储位置；其中保底份数需要的，取消排空后再排空一次并勾上“保底份数需要、别处放不下的副本放到备用存储位置”，会放到那里。'
+    : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者备用存储位置也放不下。'
+  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线或放满），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
 }
 
 /** 排空中有副本因为保底份数留在这里时，说明为什么、怎样让排空完成；没有时返回 null。 */
