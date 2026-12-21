@@ -4,16 +4,23 @@ use std::time::Duration;
 
 use super::multi_location::{Multi, cached, copies, lid};
 use crate::clock::Clock;
-use crate::data::{BlobId, DataError, QuarantineReason, Readable};
+use crate::data::{
+    BlobId, DataError, QuarantineReason, QuarantineSelection, QuarantinedAt, Readable, Refill,
+};
 use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId};
 
 /// 写一个只有一个 object 的 blob，返回它、它的 object 和副本所在的存储位置。
 fn one_object(m: &Multi) -> (BlobId, ObjectId, Vec<LocationId>) {
+    let before = m.replicas();
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
-    let (object, locs) = m.replicas().into_iter().next().unwrap();
+    let (object, locs) = m
+        .replicas()
+        .into_iter()
+        .find(|(o, _)| !before.contains_key(o))
+        .unwrap();
     (id, object, locs.into_iter().collect())
 }
 
@@ -273,4 +280,202 @@ fn check_and_verify_skip_quarantined_replicas() {
     let report = runs.report(&m.layer, id).unwrap();
     assert_eq!((report.replica_count, report.ok), (1, 1));
     assert!(report.problems.is_empty());
+}
+
+// ---- 列出和删除 ----
+
+#[test]
+fn the_list_tells_blocked_waiting_and_done_apart() {
+    // 两个存储位置、要两份：缺的那份只能放在被隔离的副本所在的存储位置上。
+    let m = Multi::new(2, copies(2));
+    let (id, object, locs) = one_object(&m);
+    m.clock.advance(Duration::from_secs(3));
+    damage_and_quarantine(&m, object, locs[0]);
+    let list = m.layer.quarantined_replicas(10).unwrap();
+    assert_eq!(list.copies.len(), 1);
+    let q = &list.copies[0];
+    assert_eq!((q.object, q.location, q.blob), (object, locs[0], Some(id)));
+    assert_eq!((q.size, q.reason), (6, QuarantineReason::Corrupt));
+    assert_eq!((q.at, q.refill), (m.clock.now().0, Refill::Blocked));
+    let t = &list.totals;
+    assert_eq!((t.count, t.bytes, t.missing_count), (1, 6, 0));
+    assert_eq!((t.blocked_count, t.latest_at), (1, Some(q.at)));
+    assert_eq!(
+        t.by_location.iter().collect::<Vec<_>>(),
+        [(&locs[0], &QuarantinedAt { count: 1, bytes: 6 })]
+    );
+
+    // 三个存储位置：别处还能放，调和之前是等待补齐，调和之后是已补齐。
+    let m = Multi::new(3, copies(2));
+    let (_, object, locs) = one_object(&m);
+    damage_and_quarantine(&m, object, locs[0]);
+    let refill = |m: &Multi| m.layer.quarantined_replicas(10).unwrap().copies[0].refill;
+    assert_eq!(refill(&m), Refill::Waiting);
+    assert_eq!(
+        m.layer
+            .quarantined_replicas(10)
+            .unwrap()
+            .totals
+            .blocked_count,
+        0
+    );
+    m.layer.reconcile().unwrap();
+    assert_eq!(refill(&m), Refill::Done);
+
+    // 别处的那个存储位置写不了的时候，现在能补的地方只剩被隔离的副本这里。
+    let m = Multi::new(3, copies(2));
+    let (_, object, locs) = one_object(&m);
+    let third = (0..3).find(|i| !locs.contains(&lid(*i))).unwrap();
+    m.set_offline(third, true);
+    damage_and_quarantine(&m, object, locs[0]);
+    assert_eq!(refill(&m), Refill::Blocked);
+}
+
+#[test]
+fn totals_cover_every_quarantined_replica_while_the_list_is_capped() {
+    let m = Multi::new(2, copies(2));
+    let mut made = Vec::new();
+    for i in 0..3 {
+        let (_, object, locs) = one_object(&m);
+        m.clock.advance(Duration::from_secs(10));
+        if i == 1 {
+            // 这一份是丢失的：没有文件，不算占用。
+            assert!(m.controls[Multi::index_of(locs[1])].remove_directly(object));
+            m.quarantine(object, locs[1], QuarantineReason::Missing);
+            made.push((object, locs[1]));
+        } else {
+            damage_and_quarantine(&m, object, locs[0]);
+            made.push((object, locs[0]));
+        }
+    }
+    let list = m.layer.quarantined_replicas(2).unwrap();
+    // 晚隔离的在前，只列两份；合计是全部三份的。
+    assert_eq!(
+        list.copies
+            .iter()
+            .map(|q| (q.object, q.location))
+            .collect::<Vec<_>>(),
+        [made[2], made[1]]
+    );
+    let t = &list.totals;
+    assert_eq!((t.count, t.bytes, t.missing_count), (3, 12, 1));
+    assert_eq!(t.blocked_count, 3);
+    assert_eq!(t.latest_at, Some(m.clock.now().0));
+    assert_eq!(
+        t.by_location[&lid(0)],
+        QuarantinedAt {
+            count: 2,
+            bytes: 12
+        }
+    );
+    assert_eq!(t.by_location[&lid(1)], QuarantinedAt { count: 1, bytes: 0 });
+    // 没有被隔离的副本时什么都没有。
+    let empty = Multi::new(2, copies(2));
+    one_object(&empty);
+    assert_eq!(
+        empty.layer.quarantined_replicas(10).unwrap(),
+        Default::default()
+    );
+}
+
+#[test]
+fn deleting_a_quarantined_corrupt_replica_lets_the_daemon_refill_in_place() {
+    let m = Multi::new(2, copies(2));
+    let (id, object, locs) = one_object(&m);
+    let (bad, good) = (locs[0], locs[1]);
+    damage_and_quarantine(&m, object, bad);
+
+    let done = m
+        .layer
+        .delete_quarantined(&QuarantineSelection::These(vec![(object, bad)]))
+        .unwrap();
+    assert_eq!((done.count, done.files, done.bytes), (1, 1, 6));
+    assert!(m.quarantined().is_empty());
+    assert_eq!(m.layer.quarantined_replicas(10).unwrap().totals.count, 0);
+    // 文件交给了待删除表，宽限期内还在。
+    assert_eq!(pending_deletes(&m), 1);
+    assert!(m.controls[Multi::index_of(bad)].contains(object));
+    // 再删一次什么也不做。
+    let again = m
+        .layer
+        .delete_quarantined(&QuarantineSelection::These(vec![(object, bad)]))
+        .unwrap();
+    assert_eq!(again.count, 0);
+
+    // 按常驻进程的节奏过二十分钟：坏文件过了宽限期被回收，调和在原处补上一份好的。
+    m.run_like_the_daemon(Duration::from_secs(1200));
+    assert_eq!(m.replicas()[&object].iter().copied().collect::<Vec<_>>(), {
+        let mut v = vec![bad, good];
+        v.sort();
+        v
+    });
+    m.check_consistent().unwrap();
+    m.set_offline(Multi::index_of(good), true);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn deleting_a_quarantined_missing_replica_removes_only_the_record() {
+    let m = Multi::new(2, copies(2));
+    let (id, object, locs) = one_object(&m);
+    let (bad, good) = (locs[0], locs[1]);
+    assert!(m.controls[Multi::index_of(bad)].remove_directly(object));
+    m.quarantine(object, bad, QuarantineReason::Missing);
+
+    // 指到一份算数的副本上：不是被隔离的，不删。
+    let done = m
+        .layer
+        .delete_quarantined(&QuarantineSelection::These(vec![(object, good)]))
+        .unwrap();
+    assert_eq!(done.count, 0);
+    assert!(m.replicas()[&object].contains(&good));
+
+    let done = m
+        .layer
+        .delete_quarantined(&QuarantineSelection::These(vec![(object, bad)]))
+        .unwrap();
+    assert_eq!((done.count, done.files, done.bytes), (1, 0, 0));
+    assert_eq!(pending_deletes(&m), 0, "没有文件，不登记待删除");
+    // 没有文件挡着，下一次调和就补上。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.failed, r.unsatisfied), (1, 0, 0));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn deleting_all_can_be_limited_to_one_location_and_to_what_was_listed() {
+    let m = Multi::new(2, copies(2));
+    let mut at = Vec::new();
+    for i in 0..3 {
+        let (_, object, _) = one_object(&m);
+        m.clock.advance(Duration::from_secs(10));
+        damage_and_quarantine(&m, object, lid(usize::from(i == 2)));
+        at.push(m.clock.now().0);
+    }
+    let all = |location, until| QuarantineSelection::All { location, until };
+    // 0 号存储位置上、第一次看列表时已经在的：只有一份。
+    let done = m
+        .layer
+        .delete_quarantined(&all(Some(lid(0)), Some(at[0])))
+        .unwrap();
+    assert_eq!(done.count, 1);
+    assert_eq!(m.quarantined().len(), 2);
+    // 1 号存储位置上的全部。
+    let done = m
+        .layer
+        .delete_quarantined(&all(Some(lid(1)), None))
+        .unwrap();
+    assert_eq!(done.count, 1);
+    assert_eq!(
+        m.quarantined().keys().map(|(_, l)| *l).collect::<Vec<_>>(),
+        [lid(0)]
+    );
+    // 剩下的全部。
+    let done = m.layer.delete_quarantined(&all(None, None)).unwrap();
+    assert_eq!((done.count, done.files, done.bytes), (1, 1, 6));
+    assert!(m.quarantined().is_empty());
+    m.run_like_the_daemon(Duration::from_secs(1200));
+    m.check_consistent().unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
 }

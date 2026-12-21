@@ -41,7 +41,10 @@ pub use inspect::{
     BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
-pub use quarantine::QuarantineReason;
+pub use quarantine::{
+    QuarantineDeleted, QuarantineList, QuarantineReason, QuarantineSelection, QuarantineTotals,
+    QuarantinedAt, QuarantinedCopy, Refill,
+};
 pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
 pub use verify::{
