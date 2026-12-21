@@ -204,6 +204,33 @@ impl Multi {
         self.layer.reclaim().unwrap();
     }
 
+    /// 像常驻进程的维护循环那样过 `total` 这么久：每个探测间隔走一圈，按默认的间隔调和、
+    /// 淘汰缓存和回收，一圈里的先后和维护循环一样。时钟一小步一小步走，不像
+    /// `reclaim_everything` 那样一跳一小时：靠“隔了很久”才成立的行为在这里会露出来。
+    pub fn run_like_the_daemon(&self, total: Duration) {
+        let every = crate::maintenance::MaintenanceOptions::default();
+        let (mut elapsed, mut reconciled, mut reclaimed) =
+            (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        while elapsed < total {
+            self.clock.advance(every.probe_every);
+            elapsed += every.probe_every;
+            reconciled += every.probe_every;
+            reclaimed += every.probe_every;
+            if reconciled >= every.reconcile_every {
+                reconciled = Duration::ZERO;
+                self.layer.reconcile().unwrap();
+            }
+            self.layer.run_cache_jobs(16);
+            self.layer.flush_touches();
+            self.layer.flush_verified();
+            if reclaimed >= every.reclaim_every {
+                reclaimed = Duration::ZERO;
+                self.layer.evict_expired().unwrap();
+                self.layer.reclaim().unwrap();
+            }
+        }
+    }
+
     /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
     pub fn check_consistent(&self) -> Result<(), String> {
         let recorded = self.replicas();
@@ -1265,6 +1292,27 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_plus_reconcile_restores_t
     let again = m.layer.check(false).unwrap();
     assert_eq!((again.missing.len(), again.corrupt.len()), (0, 0));
     assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+}
+
+#[test]
+fn a_damaged_file_in_the_way_is_reclaimed_and_the_copy_redone_at_the_pace_of_the_daemon() {
+    // 两个存储位置、两份：坏掉的那份只能补回原来的存储位置。
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let (object, _) = m.replicas().into_iter().next().unwrap();
+    m.controls[0].overwrite_directly(object, b"garbage".to_vec());
+    // 修复移除它的记录，文件交给待删除表，过了宽限期才删；这期间坏文件还占着这个 id。
+    assert_eq!(m.layer.check(true).unwrap().repaired, 1);
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([1])]);
+    // 调和的间隔比租约短：每次复制失败都不能把这条登记的期限再往后推，否则它永远到不了期。
+    m.run_like_the_daemon(Duration::from_secs(20 * 60));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
+    // 补回来的是好的：另一份读不到时靠它读。
+    m.set_offline(1, true);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
 #[test]

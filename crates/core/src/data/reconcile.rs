@@ -181,19 +181,43 @@ impl DataLayer {
             if recorded.is_some() {
                 return Ok(None);
             }
+            // 原来就有登记时记下它的期限：这次复制放弃时要放回去。
+            let previous: Option<i64> = tx
+                .query_row(
+                    "SELECT due_at FROM gc_queue WHERE object_id=?1 AND location_id=?2",
+                    params![object.0.as_slice(), target.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let n = tx.execute(
                 "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)
                  ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3 WHERE claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), due],
             )?;
             tx.commit()?;
-            Ok(Some(n))
+            Ok(Some((n, previous)))
         })?;
-        match registered {
+        let previous = match registered {
             None => return Ok(true),
-            Some(0) => return Err(DataError::RegistrationLost),
-            Some(_) => {}
-        }
+            Some((0, _)) => return Err(DataError::RegistrationLost),
+            Some((_, previous)) => previous,
+        };
+        // 放弃这次复制：登记留给回收，原来就有的登记把期限放回原样。不放回的话，调和每来
+        // 一次就把期限往后推一个租约，只要调和的间隔比租约短，这条登记永远到不了期：
+        // 挡在这里的旧文件删不掉，复制也一直写不进去。
+        let give_up = |e: DataError| -> DataError {
+            if let Some(previous) = previous {
+                let _ = self.meta.with(|c| {
+                    c.execute(
+                        "UPDATE gc_queue SET due_at=?3
+                         WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4",
+                        params![object.0.as_slice(), target.0.as_slice(), previous, due],
+                    )?;
+                    Ok(())
+                });
+            }
+            e
+        };
         match store.put(object, &data) {
             Ok(()) => {}
             // 上一次复制写下了文件但没来得及提交，或者这个存储位置上留着一份损坏的旧文件。
@@ -204,10 +228,10 @@ impl DataLayer {
                     .map(|d| is_intact(&d, stored_size, checksum))
                     .unwrap_or(false);
                 if !same {
-                    return Err(DataError::Corrupt(object));
+                    return Err(give_up(DataError::Corrupt(object)));
                 }
             }
-            Err(e) => return Err(DataError::Storage(e)),
+            Err(e) => return Err(give_up(DataError::Storage(e))),
         }
         self.meta.with(|c| {
             let tx = c.transaction()?;
