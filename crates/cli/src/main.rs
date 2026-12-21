@@ -16,6 +16,7 @@ mod files;
 mod local_config;
 mod mounts;
 mod open;
+mod policy_cmd;
 mod remote;
 mod serve;
 

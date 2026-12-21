@@ -43,6 +43,8 @@ pub struct Fewer {
 pub struct Preview {
     /// 策略会变的文件数（有 inode 的普通文件）。
     pub files: usize,
+    /// 策略会变的、不属于任何文件的 blob（没有文件时用文件系统级设置）。
+    pub orphan_blobs: usize,
     /// 其中有数据（有 object）的文件和没有文件的 blob 一起算出下面的量。
     pub copy_bytes: u64,
     pub routes: Vec<Route>,
@@ -57,9 +59,19 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// 给人看的几句话。
+    /// 给人看的几句话，不含矛盾（[`Preview::conflicts`]）。
     pub fn lines(&self) -> Vec<String> {
-        let mut out = vec![format!("{} 个文件的策略会变", self.files)];
+        let mut out = vec![if self.files == 0 {
+            "没有文件的策略会变".to_string()
+        } else {
+            format!("{} 个文件的策略会变", self.files)
+        }];
+        if self.orphan_blobs > 0 {
+            out.push(format!(
+                "另有 {} 个不属于任何文件的 blob 的策略会变",
+                self.orphan_blobs
+            ));
+        }
         if self.copy_bytes > 0 {
             let routes: Vec<String> = self
                 .routes
@@ -109,7 +121,6 @@ impl Preview {
                 ),
             });
         }
-        out.extend(self.conflicts.iter().cloned());
         out
     }
 }
@@ -224,6 +235,9 @@ pub fn preview(
             };
             if old == new {
                 continue;
+            }
+            if ino.is_none() {
+                out.orphan_blobs += 1;
             }
             if !new_policies.contains(&new) {
                 new_policies.push(new.clone());

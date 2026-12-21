@@ -354,6 +354,34 @@ pub fn clauses_text(clauses: &[ReplicaRequirementClause]) -> String {
         .join("；")
 }
 
+/// 策略的一个部分写成一句话（没有给出时 `None`）：引用的副本要求写名字和条目。
+pub fn part_text(config: &PolicyConfig, parts: &PolicyParts, part: Part) -> Option<String> {
+    let req = |id: RequirementId| match config.requirement(id) {
+        Some(r) if r.name == clauses_text(&r.clauses) => r.name.clone(),
+        Some(r) => format!("{}（{}）", r.name, clauses_text(&r.clauses)),
+        None => format!("（不存在的副本要求 {id}）"),
+    };
+    let cache = |id: Option<RequirementId>, ttl: u64| match id {
+        Some(id) => format!("{}，有效期 {ttl} 秒", req(id)),
+        None => "不用".into(),
+    };
+    match part {
+        Part::ExpectedPlacement => parts.expected_placement.map(req),
+        Part::MinCopies => parts.min_copies.as_ref().map(min_copies_text),
+        Part::Read => parts
+            .read
+            .as_ref()
+            .map(|r| format!("读缓存 {}", cache(r.cache, r.ttl))),
+        Part::Write => parts.write.as_ref().map(|w| {
+            format!(
+                "同时写持久副本 {}；写缓存 {}",
+                show_concurrent_copies(w.concurrent_copies),
+                cache(w.cache, w.ttl)
+            )
+        }),
+    }
+}
+
 /// 保底份数写成一句话。
 pub fn min_copies_text(m: &MinCopies) -> String {
     match &m.count_by {
@@ -542,15 +570,55 @@ impl PolicyConfig {
         Ok(())
     }
 
-    /// 改动之后的设置；改动不合理时返回错误，什么都不改。新建的副本要求和绑定的 id 是 0，
-    /// 保存时才有编号。
+    /// 还没保存的副本要求或绑定用的临时编号（负数），保存时换成正式的。
+    fn temp_id(ids: impl Iterator<Item = i64>) -> i64 {
+        ids.min().unwrap_or(0).min(0) - 1
+    }
+
+    /// 用这些条目的副本要求：有一模一样的就用它，没有就加一个，名字由条目写成（重名时加
+    /// 序号），编号是临时的，保存时才有正式的。命令行的简写（`--copies`、`--read-cache 标签=值`）
+    /// 用它。
+    pub fn auto_requirement(&mut self, clauses: &[ReplicaRequirementClause]) -> RequirementId {
+        if let Some(r) = self.requirements.iter().find(|r| r.clauses == clauses) {
+            return r.id;
+        }
+        let base = clauses_text(clauses);
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.requirement_named(&name).is_some() {
+            name = format!("{base}（{n}）");
+            n += 1;
+        }
+        let id = Self::temp_id(self.requirements.iter().map(|r| r.id));
+        self.requirements.push(NamedRequirement {
+            id,
+            name,
+            clauses: clauses.to_vec(),
+        });
+        id
+    }
+
+    /// 整套设置是否合理：保存一套整体编辑过的设置之前核对。
+    pub fn check(&self) -> Result<(), DataError> {
+        for (i, r) in self.requirements.iter().enumerate() {
+            check_requirement(&r.name, &r.clauses, &self.requirements[..i])?;
+        }
+        for b in &self.bindings {
+            check_binding(&b.condition, &b.parts)?;
+            self.check_parts(&b.parts)?;
+        }
+        self.check_parts(&self.fs_level)
+    }
+
+    /// 改动之后的设置；改动不合理时返回错误，什么都不改。新建的副本要求和绑定的编号是临时的
+    /// （负数），保存时才有正式的。
     pub fn apply(&self, change: &ConfigChange) -> Result<PolicyConfig, DataError> {
         let mut out = self.clone();
         match change {
             ConfigChange::CreateRequirement { name, clauses } => {
                 check_requirement(name, clauses, &self.requirements)?;
                 out.requirements.push(NamedRequirement {
-                    id: 0,
+                    id: Self::temp_id(self.requirements.iter().map(|r| r.id)),
                     name: name.clone(),
                     clauses: clauses.clone(),
                 });
@@ -593,7 +661,7 @@ impl PolicyConfig {
                 check_binding(condition, parts)?;
                 self.check_parts(parts)?;
                 out.bindings.push(Binding {
-                    id: 0,
+                    id: Self::temp_id(self.bindings.iter().map(|b| b.id)),
                     condition: condition.clone(),
                     parts: parts.clone(),
                 });
@@ -810,21 +878,26 @@ pub fn version(c: &Connection) -> Result<String, DataError> {
     .unwrap_or_default())
 }
 
-/// 把整套设置写下，替换原来的；新建的（id 为 0）在这里得到编号。返回写下之后的设置。
-/// 同时让版本号加一，并记下需要一次全量调和。
+/// 把整套设置写下，替换原来的；新建的（编号不是正数）在这里得到编号，引用它们的地方跟着
+/// 换。返回写下之后的设置。同时让版本号加一，并记下需要一次全量调和。
 fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError> {
     let mut out = config.clone();
     c.execute_batch(
         "DELETE FROM replica_requirement_clause; DELETE FROM replica_requirement;
          DELETE FROM binding;",
     )?;
+    let mut renumbered: BTreeMap<RequirementId, RequirementId> = BTreeMap::new();
     for r in &mut out.requirements {
-        let id = (r.id != 0).then_some(r.id);
+        let id = (r.id > 0).then_some(r.id);
         c.execute(
             "INSERT INTO replica_requirement(requirement_id, name) VALUES(?1, ?2)",
             params![id, r.name],
         )?;
-        r.id = c.last_insert_rowid();
+        let new_id = c.last_insert_rowid();
+        if new_id != r.id {
+            renumbered.insert(r.id, new_id);
+        }
+        r.id = new_id;
         for (i, clause) in r.clauses.iter().enumerate() {
             c.execute(
                 "INSERT INTO replica_requirement_clause(requirement_id, position, count, selector,
@@ -842,8 +915,24 @@ fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError
             )?;
         }
     }
+    let renumber = |parts: &mut PolicyParts| {
+        let fix = |id: &mut Option<RequirementId>| {
+            if let Some(new) = id.and_then(|i| renumbered.get(&i)) {
+                *id = Some(*new);
+            }
+        };
+        fix(&mut parts.expected_placement);
+        if let Some(r) = &mut parts.read {
+            fix(&mut r.cache);
+        }
+        if let Some(w) = &mut parts.write {
+            fix(&mut w.cache);
+        }
+    };
+    renumber(&mut out.fs_level);
     for (i, b) in out.bindings.iter_mut().enumerate() {
-        let id = (b.id != 0).then_some(b.id);
+        renumber(&mut b.parts);
+        let id = (b.id > 0).then_some(b.id);
         let mut values: Vec<rusqlite::types::Value> = vec![
             id.map_or(
                 rusqlite::types::Value::Null,
@@ -872,6 +961,8 @@ fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError
         rusqlite::params_from_iter(values),
     )?;
     bump(c)?;
+    // 和读出来时一样按名字排。
+    out.requirements.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -888,6 +979,27 @@ fn bump(c: &Connection) -> Result<(), DataError> {
 /// 读出整套设置。
 pub fn config(meta: &Meta) -> Result<PolicyConfig, DataError> {
     meta.with(|c| load_config(c))
+}
+
+/// 现在的设置和它的版本号：整体编辑之后用 [`commit`] 保存。
+pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
+    meta.with(|c| Ok((version(c)?, load_config(c)?)))
+}
+
+/// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
+/// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
+/// 返回写下之后的设置（新建的有了正式编号）。
+pub fn commit(meta: &Meta, base: &str, config: &PolicyConfig) -> Result<PolicyConfig, DataError> {
+    config.check()?;
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        if version(&tx)? != base {
+            return Err(invalid("放置设置在这期间被别处改过，请重新查看后再改"));
+        }
+        let out = save(&tx, config)?;
+        tx.commit()?;
+        Ok(out)
+    })
 }
 
 /// 改动设置：在一个事务里读出、改、核对、写下。改动不合理时什么都不改。返回改完的设置，
@@ -931,24 +1043,13 @@ fn ensure_requirement_in(
     c: &Connection,
     clauses: &[ReplicaRequirementClause],
 ) -> Result<RequirementId, DataError> {
-    let config = load_config(c)?;
-    if let Some(r) = config.requirements.iter().find(|r| r.clauses == clauses) {
-        return Ok(r.id);
+    let mut config = load_config(c)?;
+    let id = config.auto_requirement(clauses);
+    if id > 0 {
+        return Ok(id);
     }
-    let base = clauses_text(clauses);
-    let mut name = base.clone();
-    let mut n = 2;
-    while config.requirement_named(&name).is_some() {
-        name = format!("{base}（{n}）");
-        n += 1;
-    }
-    let after = save(
-        c,
-        &config.apply(&ConfigChange::CreateRequirement {
-            name: name.clone(),
-            clauses: clauses.to_vec(),
-        })?,
-    )?;
+    let name = config.requirement(id).expect("刚加的").name.clone();
+    let after = save(c, &config)?;
     Ok(after.requirement_named(&name).expect("刚建的").id)
 }
 
@@ -1530,6 +1631,54 @@ mod tests {
         let mut c = Change::default();
         f(&mut c);
         c
+    }
+
+    #[test]
+    fn new_requirements_get_their_numbers_on_commit_and_a_stale_edit_is_refused() {
+        let meta = Meta::open_memory().unwrap();
+        let (version, mut config) = snapshot(&meta).unwrap();
+        let two = config.auto_requirement(&[ReplicaRequirementClause::n_of(2, Selector::any())]);
+        let ssd = config.auto_requirement(&[ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("tier", "ssd"),
+        )]);
+        assert!(two < 0 && ssd < 0 && two != ssd);
+        assert_eq!(
+            config.auto_requirement(&[ReplicaRequirementClause::n_of(2, Selector::any())]),
+            two,
+            "一样的条目用同一个"
+        );
+        config.fs_level.expected_placement = Some(two);
+        let config = config
+            .apply(&ConfigChange::AddBinding {
+                condition: vec![("类型".into(), "热".into())],
+                parts: PolicyParts {
+                    expected_placement: Some(ssd),
+                    ..PolicyParts::default()
+                },
+            })
+            .unwrap();
+        let saved = commit(&meta, &version, &config).unwrap();
+        assert_eq!(saved, policy_store_config(&meta));
+        let name = |id: Option<i64>| saved.requirement(id.unwrap()).unwrap().name.clone();
+        assert_eq!(
+            name(saved.fs_level.expected_placement),
+            "2 份，放在任意存储位置"
+        );
+        assert_eq!(
+            name(saved.bindings[0].parts.expected_placement),
+            "1 份，放在 tier=ssd"
+        );
+        assert!(saved.bindings[0].id > 0);
+        // 拿着旧版本号再保存：设置已经变了，拒绝。
+        assert!(matches!(
+            commit(&meta, &version, &config),
+            Err(DataError::Invalid(_))
+        ));
+    }
+
+    fn policy_store_config(meta: &Meta) -> PolicyConfig {
+        config(meta).unwrap()
     }
 
     #[test]
