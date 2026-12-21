@@ -292,7 +292,7 @@ export function PolicyView(p: PolicyViewProps) {
               {fs && !p.fsLevel.fallback && <div className="row"><span className="muted">备用存储位置</span>{todo}</div>}
               {fs && p.fsLevel.fallback && (
                 <div className="stack" style={{ gap: 6 }}>
-                  <Field label="备用存储位置" mono value={d.fallback} onChange={(v) => set('fallback', v)} placeholder="留空表示不用" hint={`预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后回收。留空时凑不够就写入失败。${inline ? '填存储位置标签，写成 键=值，几个条件用逗号分隔，全部符合才算；直接点名存储位置还没有实现。' : '填存储位置标签（键=值），或直接点名存储位置；不会自动包括以后新加的存储位置，除非标签正好符合。'}`} />
+                  <Field label="备用存储位置" mono value={d.fallback} onChange={(v) => set('fallback', v)} placeholder="留空表示不用" hint={`预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后淘汰。留空时凑不够就写入失败。${inline ? '填存储位置标签，写成 键=值，几个条件用逗号分隔，全部符合才算；直接点名存储位置还没有实现。' : '填存储位置标签（键=值），或直接点名存储位置；不会自动包括以后新加的存储位置，除非标签正好符合。'}`} />
                   {d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
                 </div>
               )}
