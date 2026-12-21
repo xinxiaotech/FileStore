@@ -1,5 +1,7 @@
 //! 被隔离的副本：不算数、读取不用、文件留着，它所在的存储位置上不再放那个 object 的新副本。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::multi_location::{Multi, cached, copies, lid};
@@ -8,7 +10,8 @@ use crate::data::{
     BlobId, DataError, QuarantineReason, QuarantineSelection, QuarantinedAt, Readable, Refill,
 };
 use crate::placement::DesiredState;
-use crate::storage::{LocationId, ObjectId};
+use crate::storage::memory::MemoryStore;
+use crate::storage::{Capabilities, Limits, LocationId, ObjectId, ObjectStore, Stat, StorageError};
 
 /// 写一个只有一个 object 的 blob，返回它、它的 object 和副本所在的存储位置。
 fn one_object(m: &Multi) -> (BlobId, ObjectId, Vec<LocationId>) {
@@ -514,6 +517,84 @@ fn a_replica_that_reads_fine_again_before_the_repair_is_not_quarantined() {
     assert_eq!(r.repaired, 0, "修复前重新读一遍，好了就不隔离");
     assert!(m.quarantined().is_empty());
     assert_eq!(m.replicas()[&object].len(), 2);
+}
+
+/// 按脚本回答读取的存储位置：第 n 次 `get` 按脚本的第 n 项回答，`Some(true)` 给真内容，
+/// `Some(false)` 给坏内容，`None` 报接入不上；脚本用完之后都给真内容。其余操作交给内存盘。
+struct Scripted {
+    inner: MemoryStore,
+    script: Vec<Option<bool>>,
+    reads: AtomicUsize,
+}
+
+impl ObjectStore for Scripted {
+    fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        match self.script.get(n).copied().unwrap_or(Some(true)) {
+            Some(true) => self.inner.get(id),
+            Some(false) => Ok(b"garbage".to_vec()),
+            None => Err(StorageError::Unavailable),
+        }
+    }
+    fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
+        self.inner.delete(id)
+    }
+    fn stat(&self) -> Result<Stat, StorageError> {
+        self.inner.stat()
+    }
+    fn limits(&self) -> Limits {
+        self.inner.limits()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn identity(&self) -> Result<Option<LocationId>, StorageError> {
+        self.inner.identity()
+    }
+    fn init(&self, id: LocationId) -> Result<(), StorageError> {
+        self.inner.init(id)
+    }
+    fn close(&self) -> Result<(), StorageError> {
+        self.inner.close()
+    }
+}
+
+/// 把 `loc` 换成按 `script` 回答读取的存储位置，内容和原来一样。
+fn script_reads(m: &Multi, object: ObjectId, loc: LocationId, script: Vec<Option<bool>>) {
+    let (inner, _control) = MemoryStore::standalone(None);
+    let data = m.controls[Multi::index_of(loc)]
+        .read_directly(object)
+        .unwrap();
+    inner.put(object, &data).unwrap();
+    m.layer.detach(loc);
+    let reads = AtomicUsize::new(0);
+    assert!(m.layer.attach(
+        loc,
+        Arc::new(Scripted {
+            inner,
+            script,
+            reads
+        })
+    ));
+}
+
+#[test]
+fn a_replica_is_never_quarantined_on_the_strength_of_itself() {
+    let m = Multi::new(2, copies(2));
+    let (_, object, locs) = one_object(&m);
+    let (a, b) = (locs[0], locs[1]);
+    // A：扫描读坏、修复前重读也坏，之后读好（一时读错）。
+    script_reads(&m, object, a, vec![Some(false), Some(false)]);
+    // B：扫描时通过，之后接入不上。
+    script_reads(&m, object, b, vec![Some(true), None, None, None]);
+    let r = m.layer.check(true).unwrap();
+    assert_eq!(r.corrupt, vec![(object, a)]);
+    // 修复时当下通过核对的只有 A 自己，不能拿它当好副本把它隔离。
+    assert_eq!(r.repaired, 0);
+    assert!(m.quarantined().is_empty());
 }
 
 #[test]

@@ -261,10 +261,11 @@ impl DataLayer {
                     ReplicaCheck::Missing => QuarantineReason::Missing,
                     _ => continue,
                 };
+                // 记下的好副本正是这一份时不能用：一份副本不能凭它自己被隔离。
                 let good = match good_at.get(&object) {
-                    Some(g) => *g,
-                    None => {
-                        let g = self.passing_replica(object, size, sum)?;
+                    Some(g) if *g != Some(loc) => *g,
+                    _ => {
+                        let g = self.passing_replica(object, loc, size, sum)?;
                         good_at.insert(object, g);
                         g
                     }
@@ -279,11 +280,12 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// `object` 现在核对通过的一份副本所在的存储位置，持久副本先试。没有持久副本的 object
-    /// 不找：它上面的坏副本只报告，不隔离。
+    /// `object` 除了 `bad` 上那份之外，现在核对通过的一份副本所在的存储位置，持久副本先试。
+    /// 没有持久副本的 object 不找：它上面的坏副本只报告，不隔离。
     fn passing_replica(
         &self,
         object: ObjectId,
+        bad: LocationId,
         size: u64,
         checksum: u32,
     ) -> Result<Option<LocationId>, DataError> {
@@ -291,6 +293,7 @@ impl DataLayer {
         if replicas.iter().all(|r| r.cache) {
             return Ok(None);
         }
+        replicas.retain(|r| r.loc != bad);
         replicas.sort_by_key(|r| r.cache);
         Ok(replicas
             .into_iter()
@@ -298,7 +301,7 @@ impl DataLayer {
             .find(|loc| self.check_replica(object, *loc, size, checksum) == ReplicaCheck::Ok))
     }
 
-    /// 把 `loc` 上那份副本标为隔离，前提是 `good` 上那份还记着、还算数。返回隔离了几份（0 或 1）。
+    /// 把 `loc` 上那份副本标为隔离，前提是 `good` 是另一个存储位置、上面那份还记着、还算数。返回隔离了几份（0 或 1）。
     /// 不动存储位置里的文件，也不登记待删除：文件留到用户确认删除。
     fn quarantine(
         &self,
@@ -312,6 +315,7 @@ impl DataLayer {
             Ok(c.execute(
                 "UPDATE replica SET quarantined_at=?3, quarantine_reason=?4
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL
+                   AND ?5 <> ?2
                    AND EXISTS (SELECT 1 FROM replica g
                                WHERE g.object_id=?1 AND g.location_id=?5
                                  AND g.quarantined_at IS NULL)",
