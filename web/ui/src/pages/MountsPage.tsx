@@ -201,7 +201,7 @@ export function MountsPage() {
         onAutoMount={(mountpoint, on) =>
           on
             ? act(mountpoint, '勾选自动挂载', (m) => setAutoMount(m, true), `常驻进程以后每次启动时自动挂载 ${mountpoint}`)
-            : act(mountpoint, '取消自动挂载', (m) => setAutoMount(m, false), `${mountpoint} 不再自动挂载（现在的状态不变）`)
+            : act(mountpoint, '取消自动挂载', (m) => setAutoMount(m, false), d.mounts.some((m) => m.mountpoint === mountpoint && m.status === 'not-mounted') ? `${mountpoint} 不再自动挂载；它启动时没有挂上，也就从列表里去掉了` : `${mountpoint} 不再自动挂载（现在的状态不变）`)
         }
         onRefresh={refresh}
         onPick={pick}

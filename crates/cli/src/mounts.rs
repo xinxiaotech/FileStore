@@ -400,15 +400,17 @@ impl Mounts {
     }
 
     /// 让列表里的一个挂载在常驻进程启动时自动挂载（`on`），或者不再自动挂载。
-    /// 只改本机配置里的记录，不挂载也不卸载。
-    pub fn set_auto(&self, mountpoint: &Path, on: bool) -> Result<(), String> {
+    /// 只改本机配置里的记录，不挂载也不卸载。启动时没有挂上的取消之后，既没有挂着也没有
+    /// 记录，从列表里去掉，这时返回 true。
+    pub fn set_auto(&self, mountpoint: &Path, on: bool) -> Result<bool, String> {
         let mountpoint = sys::normalize(mountpoint)?;
         let mut list = self.list.lock().unwrap();
-        let Some(e) = list.iter_mut().find(|e| e.record.mountpoint == mountpoint) else {
+        let Some(i) = list.iter().position(|e| e.record.mountpoint == mountpoint) else {
             return Err(format!("{} 不在挂载列表里", mountpoint.display()));
         };
+        let e = &mut list[i];
         if e.record.auto == on {
-            return Ok(());
+            return Ok(false);
         }
         if on && e.record.this_run_only {
             return Err(format!(
@@ -425,7 +427,11 @@ impl Mounts {
             }
         })?;
         e.record.auto = on;
-        Ok(())
+        if e.status() == Status::NotMounted {
+            list.remove(i);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// 卸载并从列表里去掉；勾了自动挂载的，本机配置里的记录也去掉，之后不再自动挂载。
@@ -441,7 +447,7 @@ impl Mounts {
                 "{} {}，现在没有挂着；可以重新挂载它，或清除它的记录",
                 mountpoint.display(),
                 if list[i].failure.is_some() {
-                    "没有挂上"
+                    "启动时自动挂载没有挂上"
                 } else {
                     "已经被外部卸载"
                 }
@@ -597,7 +603,7 @@ impl filestore_web::MountControl for Mounts {
     }
 
     fn set_auto_mount(&self, mountpoint: &str, on: bool) -> Result<(), String> {
-        Mounts::set_auto(self, Path::new(mountpoint), on)
+        Mounts::set_auto(self, Path::new(mountpoint), on).map(|_| ())
     }
 
     fn umount(&self, mountpoint: &str) -> Result<(), String> {
@@ -854,5 +860,42 @@ mod tests {
         assert_eq!(left[0].mountpoint, b);
         assert!(!left[0].read_only);
         assert!(mounts.unmount_all().is_empty());
+    }
+
+    /// 启动时没挂上的自动挂载取消勾选后，既没有挂着，也没有记录，从列表里去掉；
+    /// 不会留下一条“没有挂上”、却不是自动挂载的。
+    #[test]
+    fn turning_auto_mount_off_for_one_that_did_not_come_up_drops_it_from_the_list() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fs.db");
+        create_fs(&db, 4096, None, None).unwrap();
+        let o = open_all(&Some(db.clone()), Need::Nothing).unwrap();
+        let fs = Arc::new(Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock)).unwrap());
+        let conf = d.path().join("conf");
+        // 挂载点不存在：启动时挂不上，用不着 FUSE。
+        let gone = d.path().join("gone");
+        AutoMounts::in_dir(&conf, &db)
+            .unwrap()
+            .set(AutoMount {
+                mountpoint: gone.clone(),
+                subtree: "/".into(),
+                read_only: false,
+                allow_other: false,
+            })
+            .unwrap();
+        let mounts = Mounts::new(fs, AutoMounts::in_dir(&conf, &db));
+        mounts.mount_recorded();
+        let list = mounts.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, Status::NotMounted);
+        assert!(mounts.set_auto(&gone, false).unwrap(), "说它从列表里去掉了");
+        assert!(mounts.list().is_empty());
+        assert!(
+            AutoMounts::in_dir(&conf, &db)
+                .unwrap()
+                .load()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

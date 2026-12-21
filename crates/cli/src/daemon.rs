@@ -247,12 +247,14 @@ pub(crate) fn start_daemon(
                     Command::Mounts {
                         action: Some(MountsCommand::Auto { mountpoint, off }),
                     } => {
-                        mounts.set_auto(&mountpoint, !off)?;
+                        let dropped = mounts.set_auto(&mountpoint, !off)?;
                         files::outln!(
                             io,
                             "{} {}",
                             mountpoint.display(),
-                            if off {
+                            if dropped {
+                                "不再自动挂载；它启动时没有挂上，也就从列表里去掉了"
+                            } else if off {
                                 "不再自动挂载"
                             } else {
                                 "以后 serve 或 mount 启动时自动挂载"

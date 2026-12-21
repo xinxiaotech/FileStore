@@ -1184,7 +1184,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
         "{l}"
     );
     let (ok, text) = run(&["umount", &s(&m1)]);
-    assert!(!ok && text.contains("没有挂上"), "{text}");
+    assert!(!ok && text.contains("启动时自动挂载没有挂上"), "{text}");
     let (ok, text) = run(&["mounts", "remount", &s(&m1)]);
     assert!(!ok && text.contains("不是空目录"), "{text}");
     assert!(line(&m1).contains("没有挂上"));
