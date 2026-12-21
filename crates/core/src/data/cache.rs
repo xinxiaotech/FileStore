@@ -366,11 +366,12 @@ impl DataLayer {
                 continue;
             }
             let (pending, candidates) = self.meta.with(|c| {
-                // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。
+                // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。进行中的写入和
+                // 复制的登记不算：写成之后是副本，不会腾出空间。
                 let pending: i64 = c.query_row(
                     "SELECT COALESCE(SUM(o.stored_size), 0) FROM gc_queue g
                      JOIN object o ON o.object_id = g.object_id
-                     WHERE g.location_id=?1
+                     WHERE g.location_id=?1 AND g.lease=0
                        AND NOT EXISTS (SELECT 1 FROM replica r
                                        WHERE r.object_id = g.object_id
                                          AND r.location_id = g.location_id)",

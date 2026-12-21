@@ -32,7 +32,7 @@ object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
 replica(object_id, location_id, expire_at, verified_at, quarantined_at, quarantine_reason, fallback)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离；fallback 为 1 表示是放在备用存储位置上的备用副本
     索引 (location_id, object_id)，只含被隔离的行
 location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
-gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
+gc_queue(object_id, location_id, due_at, claimed, lease)   -- 待物理删除的 object，详见回收设计；lease 为 1 表示进行中的写入或复制的登记
 repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本：所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本，详见完整性设计
     主键 (location_id, object_id)
 ```

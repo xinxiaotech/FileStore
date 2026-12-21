@@ -356,8 +356,8 @@ impl DataLayer {
                 )
                 .optional()?;
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)
-                 ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3 WHERE claimed=0",
+                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)
+                 ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), due],
             )?;
             tx.commit()?;
@@ -375,7 +375,7 @@ impl DataLayer {
             if let Some(previous) = previous {
                 let _ = self.meta.with(|c| {
                     c.execute(
-                        "UPDATE gc_queue SET due_at=?3
+                        "UPDATE gc_queue SET due_at=?3, lease=0
                          WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4",
                         params![object.0.as_slice(), target.0.as_slice(), previous, due],
                     )?;

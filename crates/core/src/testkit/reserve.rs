@@ -381,3 +381,39 @@ fn the_space_reported_to_df_counts_what_can_take_data_less_the_reserve_and_each_
     .with_locations(std::sync::Arc::new(FixedView(infos)));
     assert_eq!(layer.capacity(), (1000 + 500 + 2000, 550 + 900));
 }
+
+#[test]
+fn a_copy_in_progress_is_not_counted_as_space_about_to_be_freed() {
+    // 读缓存在 a 盘（loc0、loc1），持久副本在 b 盘。loc1 设成只读，读缓存都建在 loc0。
+    let m = Multi::new(4, super::multi_location::cached(true, false));
+    m.edit_location(1, |l| l.desired = crate::placement::DesiredState::ReadOnly);
+    let mut blobs = Vec::new();
+    for data in [b"aaaaaa", b"bbbbbb", b"cccccc"] {
+        let (id, r) = write(&m, data);
+        r.unwrap();
+        blobs.push(id);
+    }
+    // 读前两个：loc0 上建出两份读缓存副本。
+    for id in &blobs[..2] {
+        m.layer.read_at(*id, 0, 6).unwrap();
+    }
+    assert!(m.layer.run_cache_jobs(10) > 0);
+    assert_eq!(count_on(&m, 0), 2);
+    // 读第三个，往 loc0 复制的那一份停在写入上：它在待删除表里登记着，但写成之后是副本，
+    // 不会腾出空间。
+    m.layer.read_at(blobs[2], 0, 6).unwrap();
+    m.controls[0].hold(crate::storage::memory::Op::Put);
+    std::thread::scope(|s| {
+        let job = s.spawn(|| m.layer.run_cache_jobs(10));
+        m.controls[0].wait_held(1);
+        // 触到保留空间：要腾出 10 字节（保留 40，余量 10），两份都要淘汰。
+        m.edit_location(0, |l| {
+            l.free = Some(40);
+            l.reserve = 40;
+        });
+        let r = m.layer.evict_for_space_with(&mut |_, _| true).unwrap();
+        m.controls[0].release(crate::storage::memory::Op::Put);
+        job.join().unwrap();
+        assert_eq!(r.for_space, 2);
+    });
+}

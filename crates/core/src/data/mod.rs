@@ -1054,13 +1054,14 @@ impl DataLayer {
     }
 
     /// 写入之前在待删除表里登记：写到一半崩溃、或者这次刷出没能提交时，文件由回收删掉。
+    /// 登记标为进行中的写入（`lease`）：写成之后它是副本，不会腾出空间。
     fn register_writes(&self, object_id: ObjectId, targets: &[Written]) -> Result<(), DataError> {
         let due = ts(self.clock.now().plus(self.options.lease));
         self.meta.with(|c| {
             let tx = c.transaction()?;
             for w in targets {
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)",
                     params![object_id.0.as_slice(), w.loc.0.as_slice(), due],
                 )?;
             }

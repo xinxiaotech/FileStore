@@ -19,10 +19,10 @@
 ## 待删除表
 
 ```
-gc_queue(object_id, location_id, due_at, claimed)
+gc_queue(object_id, location_id, due_at, claimed, lease)
 ```
 
-一条记录表示"到了 `due_at` 就物理删除这个存储位置上的这个 object"。所有垃圾都通过它回收。
+一条记录表示"到了 `due_at` 就物理删除这个存储位置上的这个 object"。所有垃圾都通过它回收。`lease` 标出按第 1 条为进行中的写入或复制做的登记（租约）：操作成功时它取消，文件成为副本，不会腾出空间；其余的记录对应要删的文件，估计回收会腾出多少空间时只算这些。复制放弃时，它的登记改成要删的文件。
 
 规则：
 

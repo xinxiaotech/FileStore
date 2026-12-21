@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     location_id BLOB NOT NULL,
     due_at INTEGER NOT NULL,
     claimed INTEGER NOT NULL DEFAULT 0,
+    lease INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(object_id, location_id)
 );
 ";
@@ -221,6 +222,14 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         && !has_column(&tx, "location", "reserve")?
     {
         tx.execute_batch("ALTER TABLE location ADD COLUMN reserve TEXT")?;
+    }
+    // 版本 11：待删除表标出进行中的写入和复制的登记（`lease`）。升级时没有进行中的操作，
+    // 已有的记录都是要删的文件。
+    if (1..11).contains(&from)
+        && has_table(&tx, "gc_queue")?
+        && !has_column(&tx, "gc_queue", "lease")?
+    {
+        tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN lease INTEGER NOT NULL DEFAULT 0")?;
     }
     tx.commit()?;
     Ok(())
@@ -700,6 +709,37 @@ mod version_tests {
             .unwrap();
         // 已有的存储位置没有自己的设置，沿用文件系统级的。
         assert_eq!((v, reserve), (SCHEMA_VERSION, None));
+    }
+
+    #[test]
+    fn a_version_10_database_marks_every_pending_deletion_as_a_file_to_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 10 的待删除表：没有 lease 列。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE gc_queue(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   due_at INTEGER NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY(object_id, location_id));
+                 INSERT INTO gc_queue VALUES(x'01', x'02', 5, 0);
+                 PRAGMA user_version=10;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, row): (i64, (i64, i64)) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT due_at, lease FROM gc_queue", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, row), (SCHEMA_VERSION, (5, 0)));
     }
 
     #[test]
