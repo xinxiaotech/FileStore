@@ -1201,7 +1201,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
     std::fs::remove_file(m2.join("stray")).unwrap();
     stop(serve);
 
-    // 前台的 mount 也挂上记录里的；命令行给的那个不记进去。挂载点和记录重了的不挂。
+    // 前台的 mount 也挂上记录里的；命令行给的那个不记进去。
     let mut fg = Stop(
         Command::new(env!("CARGO_BIN_EXE_filestore"))
             .arg("--db")
@@ -1224,7 +1224,8 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
         "自动挂载的还挂着，不该退出"
     );
     stop(fg);
-    let (ok, text) = run(&["mount", &s(&m1)]);
+    // 挂载点和一条自动挂载的记录相同、选项不同：什么也不挂（选项相同的另有测试）。
+    let (ok, text) = run(&["mount", &s(&m1), "--read-only"]);
     assert!(!ok && text.contains("自动挂载"), "{text}");
     assert!(!is_mounted(&m1));
 
@@ -1255,6 +1256,8 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
 }
 
 /// 前台运行的 mount 在命令行上给的挂载只在这次运行里有效：命令行和网页都不能给它勾自动挂载。
+/// 它的挂载点有一条自动挂载的记录时：记录挂上了、选项也相同，照常运行；不同的，什么也不挂，
+/// 说明怎么办（没有常驻进程时 `mounts auto <目录> --off` 直接去掉本机配置里的记录）。
 #[test]
 fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpoint() {
     use std::io::{BufRead, BufReader};
@@ -1395,6 +1398,44 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
     assert!(!line(&m2).contains("只在这次运行里有效"));
     stop(fg);
     assert!(recorded().contains(&s(&m2)) && !recorded().contains(&s(&m1)));
+
+    // 记录挂上了、选项相同：照常运行，它就是那个自动挂载，能取消勾选。
+    let (fg, said) = foreground(&[&s(&m2), "--subtree", "/a"]);
+    assert!(said.contains("已自动挂载"), "{said}");
+    assert!(is_mounted(&m2));
+    let l = line(&m2);
+    assert!(
+        l.contains("自动挂载") && !l.contains("只在这次运行里有效"),
+        "{l}"
+    );
+    // 再记一个 m1，下面看拒绝时它也没有被挂上。
+    let (ok, text) = run(&["mount", &s(&m1), "--auto-mount"]);
+    assert!(ok, "{text}");
+    stop(fg);
+    assert!(recorded().contains(&s(&m2)) && recorded().contains(&s(&m1)));
+
+    // 选项相同，但启动时没挂上（挂载点不空）：说明，整个进程退出，别的自动挂载也卸掉。
+    std::fs::write(m2.join("stray"), b"x").unwrap();
+    let (ok, text) = run(&["mount", &s(&m2), "--subtree", "/a"]);
+    assert!(!ok && text.contains("启动时没有挂上"), "{text}");
+    assert!(!is_mounted(&m1) && !is_mounted(&m2));
+    std::fs::remove_file(m2.join("stray")).unwrap();
+
+    // 选项不同：什么也不挂，说明怎么办；记录不动。
+    let (ok, text) = run(&["mount", &s(&m2)]);
+    assert!(!ok && text.contains("mounts auto"), "{text}");
+    assert!(!text.contains("已自动挂载"), "{text}");
+    assert!(!is_mounted(&m1) && !is_mounted(&m2));
+    assert!(recorded().contains(&s(&m2)));
+    // 照说明做：没有常驻进程时也能取消勾选；之后再运行就能挂上。
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "--off"]);
+    assert!(ok, "{text}");
+    assert!(!recorded().contains(&s(&m2)) && recorded().contains(&s(&m1)));
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "--off"]);
+    assert!(!ok && text.contains("没有"), "没有这条记录时说明：{text}");
+    let (fg, _) = foreground(&[&s(&m2)]);
+    assert!(is_mounted(&m1) && is_mounted(&m2));
+    stop(fg);
 }
 
 /// 没有常驻进程时，`mounts auto <目录> --off` 直接去掉本机配置里的记录；没有这条记录时说明。

@@ -128,6 +128,18 @@ pub fn line(
     s
 }
 
+/// 一条自动挂载的记录和这些选项是不是同一个挂载（这个系统上没有的选项不算）。
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "winfsp")
+))]
+pub fn same_options(r: &AutoMount, subtree: &str, read_only: bool, allow_other: bool) -> bool {
+    r.subtree == subtree
+        && r.read_only == read_only
+        && r.allow_other == (allow_other && sys::HAS_ALLOW_OTHER)
+}
+
 /// 挂载点的规范写法：Linux 和 macOS 是绝对路径，Windows 的盘符写成 `Z:`。
 /// 命令行和常驻进程的当前目录不同，所以发请求之前要先规范化。
 pub fn normalize(p: &Path) -> Result<PathBuf, String> {
@@ -234,18 +246,20 @@ impl Mounts {
         said
     }
 
-    /// 列表里有没有这个挂载点。前台运行的 mount 用它，不带挂载的版本里没有。
+    /// 列表里这个挂载点现在的状态，不在列表里时是 `None`。前台运行的 mount 用它，
+    /// 不带挂载的版本里没有。
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
         all(windows, feature = "winfsp")
     ))]
-    pub fn listed(&self, mountpoint: &Path) -> bool {
-        let Ok(mountpoint) = sys::normalize(mountpoint) else {
-            return false;
-        };
-        let list = self.list.lock().unwrap();
-        list.iter().any(|e| e.record.mountpoint == mountpoint)
+    pub fn status_of(&self, mountpoint: &Path) -> Option<Status> {
+        let mountpoint = sys::normalize(mountpoint).ok()?;
+        let mut list = self.list.lock().unwrap();
+        Self::refresh(&mut list);
+        list.iter()
+            .find(|e| e.record.mountpoint == mountpoint)
+            .map(Entry::status)
     }
 
     pub fn supported(&self) -> bool {
