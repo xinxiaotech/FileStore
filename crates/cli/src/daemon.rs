@@ -100,6 +100,7 @@ pub(crate) struct Daemon {
     pub(crate) mounts: Arc<mounts::Mounts>,
     pub(crate) fs: Arc<filestore_core::naming::Fs>,
     pub(crate) maintainer: filestore_core::maintenance::Maintainer,
+    pub(crate) tasks: Arc<filestore_core::tasks::Tasks>,
     pub(crate) web: Option<filestore_web::Server>,
 }
 
@@ -112,6 +113,9 @@ impl Daemon {
         if let Some(w) = self.web {
             w.stop();
         }
+        // 网页停了，不会再有手动开始的任务。进行中的后台任务（包括手动开始的）都要求停下：
+        // 它们在下一个取消点停下，停下时没有做了一半的事。
+        self.tasks.cancel_all();
         self.maintainer.stop();
     }
 }
@@ -317,6 +321,7 @@ pub(crate) fn start_daemon(
         mounts,
         fs,
         maintainer,
+        tasks,
         web,
     })
 }

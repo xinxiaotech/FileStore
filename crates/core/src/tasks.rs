@@ -370,6 +370,13 @@ impl Tasks {
         Ok(())
     }
 
+    /// 要求所有进行中的任务停下（常驻进程停止时）。
+    pub fn cancel_all(&self) {
+        for t in &lock(&self.state).running {
+            t.request_cancel();
+        }
+    }
+
     /// 进行中的任务，先开始的在前。
     pub fn running(&self) -> Vec<Arc<Task>> {
         lock(&self.state).running.clone()
@@ -451,6 +458,15 @@ mod tests {
         let again = tasks.begin(Kind::Reconcile, Origin::Manual).unwrap();
         again.end(&Ok(Report::Reconcile(Default::default())));
         assert_eq!(tasks.finished().len(), 2);
+    }
+
+    #[test]
+    fn stopping_cancels_every_running_task() {
+        let tasks = Tasks::default();
+        let a = tasks.begin(Kind::Check, Origin::Manual).unwrap();
+        let b = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
+        tasks.cancel_all();
+        assert!(a.cancelling() && b.cancelling());
     }
 
     #[test]
