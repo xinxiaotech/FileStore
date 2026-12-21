@@ -341,6 +341,7 @@ export function EnablePreviewDialog(p: {
  * 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。
  * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
  * fallback：文件系统设置的备用存储位置（选择器的写法）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
+ * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
  * onConfirm 收到的是这次排空可不可以用备用存储位置（不问时是 true）。
  */
 export function DrainDialog(p: {
@@ -348,12 +349,16 @@ export function DrainDialog(p: {
   targets?: { name: string; objectCount: number | null; text: string }[]
   problem: string | null
   fallback: string | null
+  fallbackMatched?: string[]
   onCancel: () => void
   onConfirm: (allowFallback: boolean) => void
 }) {
   const [allowFallback, setAllowFallback] = useState(true)
-  const ask = p.l.objectCount > 0 && p.fallback != null
+  const hasReplicas = p.l.objectCount > 0
+  const ask = hasReplicas && p.fallback != null
   const useFallback = !ask || allowFallback
+  const matched = p.fallbackMatched?.filter((n) => n !== p.l.name)
+  const where = `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。保底份数需要、别处放不下的副本放到那里`
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
@@ -372,7 +377,7 @@ export function DrainDialog(p: {
               ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置；搬完之前照常可读。</>
               : '这里现在没有副本，不用搬数据。排空后不再往这里放新数据，可以移除。'}
           </div>
-          {p.l.objectCount > 0 && p.fallback == null && <div className="muted">保底份数需要、而别处按策略放不下的副本留在这里，排空不会完成；设置了备用存储位置时可以放到那里。</div>}
+          {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}
@@ -382,10 +387,11 @@ export function DrainDialog(p: {
           checked={allowFallback}
           onChange={setAllowFallback}
           hint={allowFallback
-            ? `备用存储位置是 ${p.fallback}。这样的副本放到那里，排空能完成；预期位置之后能放下时，它们从备用存储位置上淘汰。`
+            ? `${where}，那里放得下（在线、有空间）时，这部分不挡着排空完成；预期位置之后能放下时，它们从备用存储位置上淘汰。保底份数不缺的副本不放过去。`
             : `这样的副本留在“${p.l.name}”上，排空不会完成，它一直停在排空中，也不能移除。`}
         />
       )}
+      {ask && allowFallback && matched?.length === 0 && <Note kind="warn">现在没有别的存储位置符合 {p.fallback}，这样的副本放不下，会留在“{p.l.name}”上，排空不会完成。</Note>}
       {p.problem && <Note kind="warn"><b>有一部分现在搬不了：</b>{p.problem}<br />可以先开始，能搬的先搬。这部分搬走之前排空不会完成，“{p.l.name}”会一直停在排空中，也不能移除。</Note>}
       <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
     </Dialog>
