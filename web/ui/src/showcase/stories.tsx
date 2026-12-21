@@ -289,6 +289,7 @@ export function PolicyNowStory({ draft: first, notes, saved }: { draft?: Binding
         draftTarget="fs"
         draftId="fs"
         draftNotes={draft ? notes : undefined}
+        fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
         onDraft={setDraft}
         onEdit={() => { setDraft(first); setLast('编辑文件系统级设置') }}
         onSave={() => setLast('保存文件系统级设置')}

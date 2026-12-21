@@ -74,7 +74,7 @@ export const detailFallback: FullDetail = {
     need: 2,
     have: 2,
     cached: 1,
-    fallbackNote: '其中 1 份临时放在备用存储位置上：预期位置里的外置盘 WD-8T 现在放不下新副本，补上之后备用副本会淘汰。',
+    fallbackNote: '有副本临时放在备用存储位置上：预期位置和写缓存要用的存储位置里，外置盘 WD-8T 现在放不下新副本，补上之后备用副本会淘汰。',
   },
   replicas: [
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },

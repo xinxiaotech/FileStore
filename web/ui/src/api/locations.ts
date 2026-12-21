@@ -19,6 +19,9 @@ export interface ApiLocation {
   pendingDeleteCount: number
   /** 这里被隔离的副本数；它们不算在 replicaCount 里。 */
   quarantinedCount: number
+  /** 这里的备用副本的份数和字节数；它们也算在 replicaCount、replicaBytes 里。 */
+  fallbackReplicaCount: number
+  fallbackReplicaBytes: number
   total: number | null
   free: number | null
   error: string | null
@@ -50,6 +53,8 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
     quarantinedCount: l.quarantinedCount,
+    fallbackReplicaCount: l.fallbackReplicaCount,
+    fallbackReplicaBytes: l.fallbackReplicaBytes,
     lastError: l.error,
     lastErrorAt: l.errorAt,
     lastErrorResolved: l.errorResolved,

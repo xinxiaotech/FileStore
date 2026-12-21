@@ -211,7 +211,7 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
       {!d.replicas && <Pending state="未实现" />}
       <div className="stack" style={{ gap: 8 }}>
         {d.replicas?.map((r) => (
-          <div className="row" key={r.location}>
+          <div className="row" key={`${r.location}:${r.role}`}>
             <Chip kind={r.role === 'persistent' ? roleKind[r.status] : cacheKind[r.status]}>{r.location}</Chip>
             <span className="muted">{r.note}</span>
           </div>

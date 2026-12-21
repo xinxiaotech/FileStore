@@ -99,14 +99,16 @@ export const draftFs: BindingDraft = {
 }
 
 /**
- * 现在的后端给得出的：只有文件系统级设置，预期位置和缓存直接填（没有起了名字的副本要求），
- * 没有绑定、新文件规则、备用存储位置、存储形态和文件数。两份持久副本按 disk 分散，写缓存放在 SSD 上。
+ * 现在的后端给得出的：只有文件系统级设置和备用存储位置，预期位置和缓存直接填（没有起了名字的副本要求），
+ * 没有绑定、新文件规则、存储形态和文件数。两份持久副本按 disk 分散，写缓存放在 SSD 上；
+ * 备用存储位置是网盘，现在有一些副本临时放在那里。
  */
 export const fsLevelNow: FsLevelSettings = {
   parts: { placement: '2 份，任意存储位置，按 disk 分散', minCopies: '1 份', read: '不建缓存', write: '同时写全部；写缓存 media=ssd · 7 天' },
   fromBuiltin: ['minCopies', 'read'],
   builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' },
-  onFallback: null,
+  fallback: { selector: 'media=cloud', matched: ['网盘'] },
+  onFallback: { objectCount: 312, bytes: 2.1 * 1024 ** 3 },
 }
 
 /** 现在的后端：编辑文件系统级设置，把同时写的持久副本改成 0 份（只写写缓存）。 */
@@ -125,7 +127,7 @@ export const draftFsNow: BindingDraft = {
   concurrentCopies: 0,
   writeCache: '',
   setForm: false,
-  fallback: '',
+  fallback: 'media=cloud',
   inline: { copies: 2, spreadBy: 'disk', readCache: '', writeCache: 'media=ssd', readCacheMatched: [], writeCacheMatched: ['内置 SSD'] },
 }
 
