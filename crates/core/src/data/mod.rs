@@ -1533,7 +1533,9 @@ fn replica_locations(
 
 /// 去掉 `loc` 上那份之后，`object` 剩下的副本按计数键算还够不够保底份数（至少一份）。
 ///
-/// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
+/// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。暂缓修复的副本
+/// （检查发现有问题、因为存储位置暂停了自动修复而没有隔离的，以及照常修复之后确认丢失的）
+/// 也不算：它们多半是坏的，不能靠它们让别的副本被删。淘汰缓存副本、移除多余的副本
 /// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
 /// 计数键分组），不只是已接入的。
 fn min_copies_kept_without(
@@ -1543,10 +1545,11 @@ fn min_copies_kept_without(
     object: ObjectId,
     loc: LocationId,
 ) -> Result<bool, DataError> {
+    let held = repair::held_locations(c, object)?;
     let rest = replica_locations(c, object)?
         .into_iter()
         .map(|r| r.loc)
-        .filter(|l| *l != loc);
+        .filter(|l| *l != loc && !held.contains(l));
     Ok(min.count(locations, rest) >= min.required())
 }
 

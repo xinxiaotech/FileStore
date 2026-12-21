@@ -141,8 +141,13 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        // 只有要求都已用现有副本满足、没有哪份暂时读不到时，才删多余的副本。
-        if all_added && !pending && p.satisfied() && p.unavailable() == 0 {
+        // 只有要求都已用现有副本满足、没有哪份暂时读不到时，才删多余的副本。有暂缓修复的副本
+        // （检查发现有问题、还没隔离）时也不删：规划把它当成好副本，可能留下它、删掉好的。
+        let held = !self
+            .meta
+            .with(|c| super::repair::held_locations(c, object))?
+            .is_empty();
+        if all_added && !pending && !held && p.satisfied() && p.unavailable() == 0 {
             let all = self.view.locations();
             for loc in &p.surplus {
                 match self.drop_replica(object, *loc, &policy.min_copies, &all)? {

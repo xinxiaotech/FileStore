@@ -307,6 +307,21 @@ impl DataLayer {
     }
 }
 
+/// `object` 记在暂缓修复表里的副本所在的存储位置（暂缓修复的和已确认丢失的都算）：这些副本
+/// 还算数，但检查发现它们有问题，不能当保底，也不能让好副本因为它们被当成多余的。
+pub(super) fn held_locations(
+    c: &rusqlite::Connection,
+    object: ObjectId,
+) -> Result<BTreeSet<LocationId>, DataError> {
+    let mut stmt = c.prepare_cached("SELECT location_id FROM repair_held WHERE object_id=?1")?;
+    let rows = stmt.query_map(params![object.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = BTreeSet::new();
+    for row in rows {
+        out.insert(LocationId(to16(row?)?));
+    }
+    Ok(out)
+}
+
 impl DataLayer {
     /// 暂停了自动修复的存储位置：上面有还记着、还算数的暂缓修复的副本。
     fn paused_locations(&self) -> Result<BTreeSet<LocationId>, DataError> {

@@ -383,3 +383,64 @@ fn reading_a_corrupt_replica_notes_its_object() {
     let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
     assert_eq!((r.lost.clone(), r.repaired), (vec![objs[0]], 0));
 }
+
+/// 读得出的 blob 个数。
+fn readable(m: &Multi, ids: &[BlobId]) -> usize {
+    ids.iter()
+        .filter(|id| m.layer.read_at(**id, 0, 6).is_ok())
+        .count()
+}
+
+/// 写 `n` 个 blob，返回它们和各自唯一的 object。
+fn blobs(m: &Multi, n: usize) -> (Vec<BlobId>, Vec<ObjectId>) {
+    let ids: Vec<BlobId> = (0..n)
+        .map(|_| {
+            let id = m.layer.create().unwrap();
+            m.layer.write_at(id, 0, b"abcdef").unwrap();
+            m.flush(id).unwrap();
+            id
+        })
+        .collect();
+    let objs = ids
+        .iter()
+        .map(|id| m.layer.tile_detail(*id, 0).unwrap().objects[0].id)
+        .collect();
+    (ids, objs)
+}
+
+#[test]
+fn lowering_the_copies_while_paused_keeps_the_good_replicas() {
+    let m = Multi::new(3, copies(3));
+    let (ids, objs) = blobs(&m, 12);
+    let a = lid(0);
+    remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // 暂停期间把份数调低：A 上暂缓修复的那份不能让好副本被当成多余的移除。
+    m.set_policy(copies(1));
+    m.layer.reconcile().unwrap();
+    m.reclaim_everything();
+    assert_eq!(readable(&m, &ids), 12, "暂停期间丢了数据");
+}
+
+#[test]
+fn eviction_while_paused_does_not_count_the_held_replica() {
+    let m = Multi::new(2, copies(2));
+    let (ids, objs) = blobs(&m, 12);
+    let (a, b) = (lid(0), lid(1));
+    remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // B 上的好副本成了过期的缓存副本（比如移除多余副本时为保底留下的）：A 上暂缓修复的
+    // 那份丢失的副本不能算保底，B 上的不能淘汰。
+    m.set_policy(copies(1));
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET expire_at=0 WHERE location_id=?1",
+                [b.0.as_slice()],
+            )?)
+        })
+        .unwrap();
+    m.layer.evict_expired().unwrap();
+    m.reclaim_everything();
+    assert_eq!(readable(&m, &ids), 12, "暂停期间淘汰掉了唯一的好副本");
+}
