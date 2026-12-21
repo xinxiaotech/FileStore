@@ -268,6 +268,9 @@ fn resuming_repair_quarantines_the_held_replicas_and_lifts_the_pause() {
     assert!(r.changed_replicas());
     assert_eq!(m.quarantined().len(), 10);
     assert!(m.layer.repair_pauses().unwrap().is_empty());
+    // 上次检查发现的那些里隔离了几份，记进上次检查的结果：界面据此算还有几份没有隔离。
+    let last = m.layer.last_check().unwrap().unwrap();
+    assert_eq!((last.missing, last.repaired), (12, 10));
     // 调和从 B 补齐；之后的检查不再暂停。
     m.layer.reconcile().unwrap();
     let r = m.layer.check().unwrap();
@@ -597,4 +600,29 @@ fn a_held_or_unrepairable_corrupt_replica_is_not_noted_again_when_read() {
     m.controls[1].overwrite_directly(objs[12], b"garbage".to_vec());
     assert!(m.layer.read_at(ids[12], 0, 6).is_err());
     assert!(!m.layer.has_suspects());
+}
+
+#[test]
+fn resuming_counts_only_what_the_last_check_found_into_its_record() {
+    let m = Multi::new(2, copies(2));
+    let (_, objs) = blobs(&m, 13);
+    let a = lid(0);
+    remove_files(&m, a, &objs[1..]);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // 上次检查之后读到 A 上 objs[0] 损坏，核对之后暂缓修复。
+    m.clock.advance(Duration::from_secs(5));
+    m.controls[0].overwrite_directly(objs[0], b"garbage".to_vec());
+    m.layer.note_suspect(objs[0], &[a]);
+    assert_eq!(
+        m.layer
+            .recheck_suspects_with(&mut |_, _| true)
+            .unwrap()
+            .held,
+        1
+    );
+    let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
+    assert_eq!(r.repaired, 13);
+    // 记进上次检查的只是它发现的那 12 份。
+    let last = m.layer.last_check().unwrap().unwrap();
+    assert_eq!((last.missing, last.corrupt, last.repaired), (12, 0, 12));
 }

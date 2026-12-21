@@ -59,14 +59,15 @@ pub struct LastCheck {
     pub missing: usize,
     pub unreachable: usize,
     pub lost: usize,
-    /// 这次检查隔离的副本数。
+    /// 这次检查发现的有问题的副本里隔离了的份数：检查时修复隔离的，加上之后照常修复隔离的
+    /// （暂停期间这次检查发现、暂缓修复的那些）。
     pub repaired: usize,
     pub unreachable_at: Vec<LocationId>,
 }
 
 impl LastCheck {
     /// 第三项是以前“这次检查要求了修复”的标记，现在检查总是修复，写 1、读时不看。
-    fn encode(&self) -> String {
+    pub(super) fn encode(&self) -> String {
         let at: Vec<String> = self.unreachable_at.iter().map(|l| l.to_string()).collect();
         format!(
             "1 {} 1 {} {} {} {} {} {} {}",

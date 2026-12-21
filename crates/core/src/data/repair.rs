@@ -430,9 +430,9 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ResumeReport, DataError> {
         let _one_at_a_time = self.repair_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let held: Vec<(ObjectId, u64, u32)> = self.meta.with(|c| {
+        let held: Vec<(ObjectId, u64, u32, u64)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT h.object_id, o.stored_size, o.checksum
+                "SELECT h.object_id, o.stored_size, o.checksum, h.found_at
                  FROM repair_held h
                  JOIN replica r ON r.object_id = h.object_id AND r.location_id = h.location_id
                  JOIN object o ON o.object_id = h.object_id
@@ -444,18 +444,22 @@ impl DataLayer {
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })?;
             let mut v = Vec::new();
             for row in rows {
-                let (o, size, sum) = row?;
-                v.push((ObjectId(to16(o)?), size as u64, sum as u32));
+                let (o, size, sum, at) = row?;
+                v.push((ObjectId(to16(o)?), size as u64, sum as u32, at as u64));
             }
             Ok(v)
         })?;
         let mut out = ResumeReport::default();
+        let last = self.last_check()?;
+        // 上次检查发现、这次隔离了的份数：记进上次检查的结果。
+        let mut repaired_from_last = 0;
         let total = held.len();
-        for (done, (object, size, checksum)) in held.into_iter().enumerate() {
+        for (done, (object, size, checksum, found_at)) in held.into_iter().enumerate() {
             if !progress(done, total) {
                 out.cancelled = true;
                 break;
@@ -477,7 +481,10 @@ impl DataLayer {
             if let Some(reason) = reason {
                 match self.passing_replica(object, loc, size, checksum)? {
                     Some(good) if self.quarantine(object, loc, reason, good)? > 0 => {
-                        out.repaired += 1
+                        out.repaired += 1;
+                        if last.as_ref().is_some_and(|l| found_at <= l.at_ms) {
+                            repaired_from_last += 1;
+                        }
                     }
                     _ => {
                         out.unrepairable += 1;
@@ -502,6 +509,12 @@ impl DataLayer {
             })?;
         }
         self.flush_verified();
+        // 上次检查的结果里“隔离了几份”跟着加上，界面按它算上次发现的还有几份没有隔离；
+        // 不加的话，暂停解除之后这些副本会被说成“修复时没有隔离”。
+        if let Some(mut l) = last.filter(|_| repaired_from_last > 0) {
+            l.repaired = (l.repaired + repaired_from_last).min(l.corrupt + l.missing);
+            self.meta.record_check(&l.encode())?;
+        }
         Ok(out)
     }
 
