@@ -126,6 +126,10 @@ pub fn read_request(stream: &TcpStream) -> Result<Request, u16> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    // 分块传输的请求体按长度读不出来：不支持就明说，不能当成空的内容收下。
+    if headers.contains_key("transfer-encoding") {
+        return Err(411);
+    }
     let body_len: u64 = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
@@ -162,6 +166,7 @@ pub fn write_response(mut stream: &TcpStream, resp: Response) {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        411 => "Length Required",
         _ => "Error",
     };
     let mut head = format!(
