@@ -5,4 +5,5 @@ set -e
 cd "$(dirname "$0")/ui"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/app -w /app node:lts \
   sh -c "npm ci --no-audit --no-fund && npm run build"
+mkdir -p ../../crates/web/assets
 cp dist/index.html ../../crates/web/assets/index.html
