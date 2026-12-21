@@ -122,6 +122,10 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>
             </div>
           </Card>
+          ) : d.defaultsError ? (
+          <Card title="文件系统级设置">
+            <Note kind="bad">读不到文件系统级设置：{d.defaultsError}。刷新页面再试；读到之前不能在这里修改。</Note>
+          </Card>
           ) : (
           <Card title="文件系统级设置" right={todo}>
             <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知。</span>

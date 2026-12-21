@@ -32,6 +32,8 @@ export interface SettingsData {
   access: { listen: string; auth: boolean; webdav: string | null }
   /** 文件系统级设置现在保存着的值；页面上正在改的在 SettingsDefaults 表单里。后端还没有时不给。 */
   defaults?: SettingsDefaults
+  /** 读文件系统级设置没有成功时的原因；这时 defaults 不给，卡片上说明读不到，不当成没实现。 */
+  defaultsError?: string
   /** 内置默认的保留空间；后端还没有时不给。 */
   builtinReserve?: Reserve
   /** 多机访问的节点；后端还没有时不给。 */

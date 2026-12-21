@@ -93,6 +93,7 @@ export function SettingsPage() {
     },
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
     defaults: saved,
+    defaultsError: fsReserve.error,
     builtinReserve: fsReserve.data && toReserve(fsReserve.data.builtin),
   }
 

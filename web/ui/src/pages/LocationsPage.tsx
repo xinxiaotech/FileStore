@@ -34,7 +34,7 @@ function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; bu
   const fs = useLoad(getFsReserve, [])
   if (fs.data == null && fs.error == null) return null
   const global = fs.data?.setting ? toReserve(fs.data.setting) : null
-  return <ReserveDialog l={l} global={global} builtin={fs.data && toReserve(fs.data.builtin)} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
+  return <ReserveDialog l={l} global={global} globalError={fs.error} builtin={fs.data && toReserve(fs.data.builtin)} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
 /**

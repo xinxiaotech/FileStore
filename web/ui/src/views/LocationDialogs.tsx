@@ -475,9 +475,10 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 /**
  * 设置这个存储位置自己的保留空间，或沿用文件系统级设置。onSave 的 null 表示沿用。
  * global：文件系统级设置，null 表示它也没设置、用内置默认；builtin：内置默认值，不知道时不给。
+ * globalError：读文件系统级设置没有成功的原因，这时不知道沿用的是什么，照实说。
  * busy：正在保存；error：上一次保存没成功的原因。
  */
-export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; builtin?: Reserve; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
+export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; globalError?: string; builtin?: Reserve; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
   const [inherit, setInherit] = useState(p.l.reserveSetting == null)
   const [r, setR] = useState<Reserve>(p.l.reserveSetting ?? p.global ?? { size: { value: 20, unit: 'GiB' }, percent: null })
   const builtin = p.builtin ? `用内置默认 ${reserveText(p.builtin)}` : '用内置默认'
@@ -487,7 +488,7 @@ export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; buil
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onSave(inherit ? null : r)}>保存</button></>}
     >
       <span className="muted">剩余可用空间到了保留空间时，不再往这里放新数据，并淘汰这里可淘汰的缓存副本；读、删除、回收、往外搬不受影响。</span>
-      <Check label={p.global ? `沿用文件系统级设置（${reserveText(p.global)}）` : `沿用文件系统级设置（它没有设置，${builtin}）`} checked={inherit} onChange={setInherit} />
+      <Check label={p.globalError ? `沿用文件系统级设置（读不到它现在的值：${p.globalError}）` : p.global ? `沿用文件系统级设置（${reserveText(p.global)}）` : `沿用文件系统级设置（它没有设置，${builtin}）`} checked={inherit} onChange={setInherit} />
       {!inherit && <ReserveField label="这个存储位置的保留空间" value={r} onChange={setR} />}
       <Failed error={p.error} />
     </Dialog>
