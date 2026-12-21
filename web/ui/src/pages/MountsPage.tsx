@@ -38,7 +38,8 @@ export function MountsPage() {
   // 查过的目录空不空（完整路径 → 是否为空）。接口只说当前目录空不空，所以选中一项时再查它。
   const [emptiness, setEmptiness] = useState<Record<string, boolean>>({})
   const turn = useRef(0)
-  // 正在重新挂载或清除记录的挂载点：请求回来之前，同一行再点不重复发。
+  // 正在重新挂载或清除记录的挂载点：请求回来、重读的列表也到了之前，同一行再点不重复发。
+  // 只等请求回来不够：那时列表里它还是旧的状态，再点一次会发出注定失败的第二个请求。
   const acting = useRef(new Set<string>())
 
   /** 读服务器上的一个目录（不给路径时从家目录开始），读到后选中 select。晚到的旧结果不要。 */
@@ -83,11 +84,13 @@ export function MountsPage() {
     )
   }
 
+  /** 重读列表和其他数据；返回的 Promise 在挂载列表重读完之后完成。 */
   const refresh = () => {
-    info.reload()
+    const listed = info.reload()
     reloadApp()
     setEmptiness({})
     if (canBrowse) open(dir?.path, selected)
+    return listed
   }
 
   // 被外部卸载的挂载留在列表里，但它的目录现在没有被占用。
@@ -178,10 +181,8 @@ export function MountsPage() {
         () => notify('ok', done),
         (e: unknown) => notify('bad', failed(what, e)),
       )
-      .finally(() => {
-        acting.current.delete(mountpoint)
-        refresh()
-      })
+      .finally(() => refresh())
+      .finally(() => acting.current.delete(mountpoint))
   }
 
   return (
