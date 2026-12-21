@@ -8,14 +8,20 @@ use filestore_core::tasks::{Busy, Kind, NotRunning, Origin, execute};
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, json, need_post, ok, param};
 
+/// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
+/// 核对只由常驻进程发起。
 pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
-    Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))
+    match Kind::parse(param(req, "task")?) {
+        Some(Kind::ResumeRepair) => Err(bad("照常修复要指定存储位置，用 /api/repair/resume")),
+        Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由常驻进程自己发起")),
+        Some(k) => Ok(k),
+        None => Err(bad("未知任务")),
+    }
 }
 
-const BUSY: &str = "这个任务已经在进行，等它结束";
-
-fn busy(_: Busy) -> (u16, String) {
-    (409, BUSY.into())
+/// 同组的任务正在进行：说清是哪一个（检查、照常修复和读到损坏之后的核对算一组）。
+pub(crate) fn busy(b: Busy) -> (u16, String) {
+    (409, b.to_string())
 }
 
 /// 执行一个任务并等它做完（`/api/maintain`，给脚本用）。和在后台开始的一样登记，同一种任务
@@ -71,7 +77,6 @@ pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
     Ok(last.map_or("null".into(), |c| {
         json::object(&[
             ("at", c.at_ms.to_string()),
-            ("repair", c.repair.to_string()),
             ("good", c.good.to_string()),
             ("corrupt", c.corrupt.to_string()),
             ("missing", c.missing.to_string()),
@@ -92,7 +97,7 @@ pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
 }
 
 /// 进行中的任务、最近结束的任务（旧的在前）、常驻进程定期做的任务的安排、待删除表里的
-/// 记录数和上次检查的结果。
+/// 记录数、上次检查的结果和暂停了自动修复的存储位置。
 /// `origin` 是谁发起的：`manual` 手动开始，`auto` 常驻进程自己发起。
 pub(crate) fn list(svc: &Services) -> R {
     let running = svc
@@ -157,6 +162,7 @@ pub(crate) fn list(svc: &Services) -> R {
                     .to_string(),
             ),
             ("last_check", last_check),
+            ("repair_paused", crate::repair_api::paused_json(svc)?),
         ]),
     ))
 }

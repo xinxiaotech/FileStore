@@ -269,6 +269,11 @@ pub(crate) fn start_daemon(
                         r.protected_note()
                     ))
                 }
+                // 什么也没改的不记（和任务页的最近结束的任务一样）。
+                Event::Rechecked(r) => {
+                    let report = filestore_core::tasks::Report::Recheck(r);
+                    (report.cancelled() || report.changed_anything()).then(|| report.message())
+                }
                 Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
                     "回收了 {} 个 object{}",
                     r.removed,

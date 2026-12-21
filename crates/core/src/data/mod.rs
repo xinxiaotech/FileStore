@@ -12,6 +12,7 @@ mod extents;
 mod inspect;
 mod quarantine;
 mod reconcile;
+mod repair;
 mod resolve;
 mod verify;
 mod writes;
@@ -48,6 +49,7 @@ pub use quarantine::{
     QuarantinedAt, QuarantinedCopy, Refill,
 };
 pub use reconcile::ReconcileReport;
+pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
@@ -167,6 +169,12 @@ pub struct DataLayer {
     pub(crate) verified: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
+    /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
+    pub(crate) suspects: Mutex<BTreeSet<ObjectId>>,
+    /// 修复（核对之后下结论、照常修复）一次只做一个：它们都按暂停的状态决定隔离还是暂缓，
+    /// 又会改暂停的状态。检查、照常修复和读到损坏之后的核对在任务登记处里已经互斥，检查
+    /// 单个文件不在那里，靠这把锁和它们错开。
+    repair_lock: Mutex<()>,
     /// 写入回报之后还在后台写的副本。
     background: Arc<Background>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
@@ -211,6 +219,8 @@ impl DataLayer {
             touches: Mutex::default(),
             verified: Mutex::default(),
             cache_jobs: Mutex::default(),
+            suspects: Mutex::default(),
+            repair_lock: Mutex::default(),
             background: Arc::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
@@ -1191,7 +1201,8 @@ impl DataLayer {
         mut candidates: Vec<Replica>,
     ) -> Result<Vec<u8>, DataError> {
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
-        let mut corrupt = false;
+        // 读到损坏的副本所在的存储位置。
+        let mut corrupt: Vec<LocationId> = Vec::new();
         for round in 0..2 {
             let online: BTreeSet<LocationId> = self
                 .view
@@ -1218,16 +1229,19 @@ impl DataLayer {
                                 .unwrap()
                                 .insert((object_id, r.loc), self.clock.now());
                         }
+                        if !corrupt.is_empty() {
+                            self.note_suspect(object_id, &corrupt);
+                        }
                         return Ok(data);
                     }
-                    corrupt = true;
+                    corrupt.push(r.loc);
                 }
             }
             if round == 0 {
                 candidates = self.meta.with(|c| replica_locations(c, object_id))?;
             }
         }
-        if corrupt {
+        if !corrupt.is_empty() {
             Err(DataError::Corrupt(object_id))
         } else {
             Err(DataError::ObjectUnavailable(object_id))
@@ -1482,6 +1496,28 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
 }
 
 impl DataLayer {
+    /// 记下读取时读到了这个 object 在 `corrupt` 上的损坏的副本、又从别的副本读到了好的，
+    /// 等常驻进程的维护循环核对它、按检查的规则修复。只在内存里；最多记这么多个，再多的不记
+    /// （之后的检查照样会发现）。
+    ///
+    /// 损坏的副本都已经是暂缓修复的（存储位置暂停了自动修复）或确认丢失的，就不记：核对
+    /// 也只会照旧暂缓，而读到它的每一次都会再记一次。调用方也只在读到了好副本时才记：
+    /// 没有好副本就修复不了，同样只会一遍遍核对。
+    pub(crate) fn note_suspect(&self, object: ObjectId, corrupt: &[LocationId]) {
+        const MAX_SUSPECTS: usize = 10_000;
+        let held = self
+            .meta
+            .with(|c| repair::held_locations(c, object))
+            .unwrap_or_default();
+        if corrupt.iter().all(|l| held.contains(l)) {
+            return;
+        }
+        let mut s = self.suspects.lock().unwrap();
+        if s.len() < MAX_SUSPECTS {
+            s.insert(object);
+        }
+    }
+
     /// 记下一份副本刚刚通过核对；由 `flush_verified` 批量写回。
     pub(crate) fn note_verified(&self, object: ObjectId, loc: LocationId) {
         self.verified
@@ -1592,7 +1628,9 @@ fn replica_locations(
 
 /// 去掉 `loc` 上那份之后，`object` 剩下的副本按计数键算还够不够保底份数（至少一份）。
 ///
-/// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
+/// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。暂缓修复的副本
+/// （检查发现有问题、因为存储位置暂停了自动修复而没有隔离的，以及照常修复之后确认丢失的）
+/// 也不算：它们多半是坏的，不能靠它们让别的副本被删。淘汰缓存副本、移除多余的副本
 /// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
 /// 计数键分组），不只是已接入的。
 ///
@@ -1629,6 +1667,8 @@ fn min_copies_held_by_fallback(
 }
 
 /// `object` 在 `loc` 之外算数的副本所在的存储位置；`fallback` 为假时不含备用副本。
+/// 暂缓修复的和确认丢失的副本（记在 `repair_held` 里）不在其中：检查发现它们有问题，
+/// 不能靠它们凑保底份数。
 fn replicas_besides(
     c: &rusqlite::Connection,
     object: ObjectId,
@@ -1636,9 +1676,11 @@ fn replicas_besides(
     fallback: bool,
 ) -> Result<Vec<LocationId>, DataError> {
     let mut stmt = c.prepare(
-        "SELECT location_id FROM replica
+        "SELECT location_id FROM replica r
          WHERE object_id=?1 AND location_id<>?2 AND quarantined_at IS NULL
-           AND (?3 OR fallback=0)",
+           AND (?3 OR fallback=0)
+           AND NOT EXISTS (SELECT 1 FROM repair_held h
+                           WHERE h.object_id = r.object_id AND h.location_id = r.location_id)",
     )?;
     let rows = stmt.query_map(
         params![object.0.as_slice(), loc.0.as_slice(), fallback],

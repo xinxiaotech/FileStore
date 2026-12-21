@@ -867,3 +867,28 @@ fn cancelling_a_drain_and_draining_again_with_fallback_moves_nothing_twice() {
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
+
+#[test]
+fn draining_with_a_fallback_location_keeps_the_good_replicas_while_another_location_is_paused() {
+    // 0、1 上各一份，保底 2 份。1 上的文件都不见了，检查之后 1 暂停了自动修复，那些副本
+    // 暂缓修复。这时排空 0：1 上暂缓修复的副本不能当保底，0 上的好副本不能因此移除。
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    let ids: Vec<BlobId> = (0..12)
+        .map(|i| {
+            let (id, r) = write(&m, format!("abcdef{i:02}").as_bytes());
+            r.unwrap();
+            id
+        })
+        .collect();
+    let n = m.replicas().len();
+    for o in m.replicas().keys() {
+        assert!(m.controls[1].remove_directly(*o));
+    }
+    assert_eq!(m.layer.check().unwrap().paused, vec![lid(1)]);
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert_eq!(m.controls[0].object_count(), n, "排空移除了好副本");
+    for id in &ids {
+        assert_eq!(m.layer.read_at(*id, 0, 8).unwrap().len(), 8);
+    }
+}

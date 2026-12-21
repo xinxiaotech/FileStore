@@ -2,8 +2,8 @@ import { get, post } from '../api'
 import { span } from '../format'
 import type { QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
-/** 能手动执行的维护任务。 */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'repair'
+/** 后台任务的种类。recheck（读到损坏之后的核对）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck'
 
 /** 谁发起的：manual 手动开始（网页、接口），auto 常驻进程自己发起（定期，或存储位置状态变化时）。 */
 export type TaskOrigin = 'manual' | 'auto'
@@ -35,15 +35,24 @@ export interface FinishedTaskInfo {
 /** 上次做完的整体检查：前四个数按副本计，lostObjectCount 按 object 计。 */
 export interface LastCheckInfo {
   at: number
-  repair: boolean
   good: number
   corrupt: number
   missing: number
   unreachable: number
   lostObjectCount: number
+  /** 这次检查做完修复时隔离的份数。 */
   repaired: number
   /** 接入不上的副本所在的存储位置的名字。 */
   unreachableAt: string[]
+}
+
+/** 暂停了自动修复的一个存储位置：暂缓修复的副本里丢失和损坏的份数，最近一次发现其中的副本有问题的时间（毫秒）。 */
+export interface RepairPauseInfo {
+  location: string
+  locationId: string
+  missing: number
+  corrupt: number
+  foundAt: number
 }
 
 /** 常驻进程定期做的一种任务：多久一次（毫秒），下次什么时候（毫秒时间戳；已经过了表示到期了、在等同种任务结束）。 */
@@ -62,6 +71,8 @@ export interface TaskList {
   /** 待删除表里的记录数，到期和没到期的都算。 */
   pendingDeleteCount: number
   lastCheck: LastCheckInfo | null
+  /** 暂停了自动修复的存储位置。 */
+  repairPaused: RepairPauseInfo[]
 }
 
 export const getTasks = () => get<TaskList>('/api/tasks')
@@ -83,6 +94,9 @@ export function taskStateText(list: TaskList, task: MaintainTask, now: number): 
 
 /** 在后台开始一个任务，立刻返回它的编号；同一种任务已经在跑时失败。 */
 export const startTask = async (task: MaintainTask) => (await post<{ id: number }>('/api/tasks/start', { task })).id
+
+/** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回任务编号；它没有暂停、或者检查正在进行时失败。 */
+export const resumeRepair = async (location: string) => (await post<{ id: number }>('/api/repair/resume', { location })).id
 
 /** 要求一个进行中的任务停下；各种任务都能取消，在两份之间停下。 */
 export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })

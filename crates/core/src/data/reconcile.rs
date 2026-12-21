@@ -170,6 +170,12 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
+        // 有暂缓修复的副本（检查发现有问题、还没隔离）时不移除任何副本：规划和保底份数的
+        // 核对把它当成好副本，可能留下它、删掉好的。
+        let held = !self
+            .meta
+            .with(|c| super::repair::held_locations(c, object))?
+            .is_empty();
         // 规划里的复制都做成了、没有后台还在写的、没有哪份暂时读不到：这一轮能移除副本。
         let settled = all_added && !pending && p.unavailable() == 0;
         // 多余的副本只在要求都已满足时才移除，移除前受保底份数保护。
@@ -200,7 +206,7 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        if settled && all_added {
+        if settled && all_added && !held {
             for loc in &p.surplus {
                 let outcome = if removing {
                     self.drop_replica(object, *loc, &policy.min_copies, &all)?

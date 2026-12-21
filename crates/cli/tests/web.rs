@@ -575,7 +575,8 @@ fn browse_upload_download_delete_and_guard_rails() {
         ) && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
             && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
             && t.contains("\"last_check\":{\"at\":")
-            && t.contains("\"repair\":false,\"good\":"),
+            && t.contains("\"last_check\":{\"at\":")
+            && t.contains(",\"good\":"),
         "{t}"
     );
     // 结果记进后台事件，带着时间。
@@ -1546,7 +1547,7 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
         (200, "{\"deleted\":0,\"files\":0,\"bytes\":0}".to_string())
     );
 
-    // 把 d1 里的 object 文件改坏，做一次带修复的检查：它被隔离。
+    // 把 d1 里的 object 文件改坏，做一次检查：做完就修复，它被隔离。
     let mut stack = vec![dir.path().join("d1").join("object")];
     let mut files = Vec::new();
     while let Some(p) = stack.pop() {
@@ -1565,12 +1566,15 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
     let mut bytes = std::fs::read(victim).unwrap();
     bytes[0] ^= 0xff;
     std::fs::write(victim, &bytes).unwrap();
-    assert_eq!(post("/api/maintain?task=repair").0, 200);
+    assert_eq!(
+        post("/api/maintain?task=repair").0,
+        400,
+        "没有单独的修复任务了"
+    );
+    assert_eq!(post("/api/maintain?task=check").0, 200);
     let last = get("/api/tasks");
     assert!(
-        last.contains("\"repair\":true")
-            && last.contains("\"corrupt\":1")
-            && last.contains("\"repaired\":1"),
+        last.contains("\"corrupt\":1") && last.contains("\"repaired\":1"),
         "{last}"
     );
     let events = get("/api/events");
@@ -1614,4 +1618,96 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
     );
     assert!(get("/api/quarantine").starts_with("{\"count\":0,"));
     assert!(get("/api/status").contains("\"quarantined_count\":0"));
+}
+
+#[test]
+fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let get = |target: &str| {
+        let (code, body) = http(&addr, "GET", target, &[], b"");
+        assert_eq!(code, 200, "{target}");
+        String::from_utf8(body).unwrap()
+    };
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    for i in 0..12 {
+        assert_eq!(
+            http(
+                &addr,
+                "POST",
+                &format!("/api/upload?path=/f{i}.bin"),
+                &[X],
+                &[i as u8; 500]
+            )
+            .0,
+            200
+        );
+    }
+    assert!(get("/api/tasks").contains("\"repair_paused\":[]"));
+    assert!(get("/api/status").contains("\"repair_paused\":[]"));
+    // d1 上的文件都不见了（像是路径指错了）：检查之后暂停对它的自动修复，什么都不隔离。
+    std::fs::remove_dir_all(dir.path().join("d1").join("object")).unwrap();
+    assert_eq!(post("/api/maintain?task=check").0, 200);
+    let tasks = get("/api/tasks");
+    assert!(
+        tasks.contains("\"repair_paused\":[{\"location\":\"d1\",\"location_id\":\"")
+            && tasks.contains("\"missing\":12,\"corrupt\":0,\"found_at\":"),
+        "{tasks}"
+    );
+    assert!(get("/api/status").contains("\"repair_paused\":[{\"location\":\"d1\""));
+    assert!(get("/api/quarantine").starts_with("{\"count\":0,"));
+    let events = get("/api/events");
+    assert!(events.contains("暂停"), "{events}");
+
+    // 照常修复：要 POST、带防跨站头，要说清哪个存储位置，它要暂停着。
+    assert_eq!(
+        http(&addr, "POST", "/api/repair/resume?location=d1", &[], b"").0,
+        403
+    );
+    assert_eq!(post("/api/repair/resume").0, 400);
+    assert_eq!(post("/api/repair/resume?location=nope").0, 404);
+    assert_eq!(post("/api/repair/resume?location=d2").0, 409);
+    assert_eq!(
+        post("/api/tasks/start?task=resume-repair").0,
+        400,
+        "照常修复不能不指定存储位置"
+    );
+    assert_eq!(
+        post("/api/tasks/start?task=recheck").0,
+        400,
+        "读到损坏之后的核对只由常驻进程发起"
+    );
+    let (code, body) = post("/api/repair/resume?location=d1");
+    assert_eq!(code, 200, "{body}");
+    assert!(body.starts_with("{\"id\":"), "{body}");
+    // 做完：12 份都隔离了，暂停解除。（只有两个存储位置，要删除被隔离的副本之后才能在 d1 补回。）
+    let mut done = false;
+    for _ in 0..200 {
+        let events = get("/api/events");
+        if events.contains("d1：照常修复：处理 12 份暂缓修复的副本，隔离 12") {
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(done, "{}", get("/api/events"));
+    assert!(get("/api/tasks").contains("\"repair_paused\":[]"));
+    assert!(get("/api/quarantine").starts_with("{\"count\":12,"));
+    assert_eq!(post("/api/repair/resume?location=d1").0, 409, "不再暂停");
+    for i in 0..12 {
+        assert_eq!(
+            http(
+                &addr,
+                "GET",
+                &format!("/api/download?path=/f{i}.bin"),
+                &[],
+                b""
+            )
+            .1,
+            vec![i as u8; 500]
+        );
+    }
 }
