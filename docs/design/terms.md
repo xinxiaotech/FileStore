@@ -80,7 +80,7 @@
 | 预期位置 | `expected_placement` | 策略里描述持久副本的那个副本要求 |
 | 保底份数 | `MinCopies`，字段 `min_copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | 保底份数按哪个存储位置标签的键去重计数 |
-| 保留空间 | `Reserve`，列 `location.reserve`（存储位置自己的设置），`param` 里的键 `reserve`（全局设置）；字段 `reserve`（生效的字节数）、`reserve_setting`（存储位置自己的设置）、`reserve_from`（生效值来自哪一层：`location`、`global`、`builtin`） | 存储位置的可用空间不高于它时不再往那里放新数据；绝对值、占总空间的比例或两者（取较大者） |
+| 保留空间 | `Reserve`，列 `location.reserve`（存储位置自己的设置），`param` 里的键 `reserve`（文件系统级设置）；字段 `reserve`（生效的字节数）、`reserve_setting`（存储位置自己的设置）、`reserve_from`（生效值来自哪一层：`location`、`global`、`builtin`） | 存储位置的可用空间不高于它时不再往那里放新数据；绝对值、占总空间的比例或两者（取较大者） |
 | 触到保留空间 | `reserve_hit` | 存储位置设了保留空间，可用空间已经不高于它 |
 | 备用存储位置 | `fallback_locations`（一个 `Selector`） | 预期位置和写缓存凑不够保底份数时，临时放副本的存储位置；文件系统级设置，默认为空 |
 | 排空时用备用存储位置 | 列 `location.drain_fallback`，字段 `drain_fallback`；命令行 `--no-fallback`、网页接口参数 `no_fallback` 表示不用 | 这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置；只在排空期间记着，默认可以 |
@@ -99,7 +99,7 @@
 | 中文 | 代码名 | 说明 |
 |---|---|---|
 | 绑定 | `Binding` | 文件标签条件，加上策略里的任意几部分 |
-| 文件系统级设置 | `FsLevelSettings` | 没有绑定给出某一部分时用的值 |
+| 文件系统级设置 | `FsLevelSettings`；保留空间的来源里写作 `global`（`reserve_from`），代码里是 `ReserveLayer::Global`、`reserve::global` | 没有绑定给出某一部分时用的值 |
 | 内置默认 | builtin | 文件系统级设置也没有给出时的固定值 |
 | 新文件规则 | `NewFileRule` | 设在目录上，新建的普通文件自动得到哪些文件标签 |
 | 失效的规则 | orphaned rule | 目录已删除的新文件规则 |

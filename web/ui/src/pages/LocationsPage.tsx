@@ -188,7 +188,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const saveReserve = (l: LocationInfo, setting: Reserve | null) =>
     void save(
       () => setLocationReserve(l.name, setting),
-      setting == null ? `“${l.name}”的保留空间改为沿用全局设置。` : reserveText(setting) === '不保留' ? `“${l.name}”不再保留空间。` : `“${l.name}”的保留空间设为 ${reserveText(setting)}。`,
+      setting == null ? `“${l.name}”的保留空间改为沿用文件系统级设置。` : reserveText(setting) === '不保留' ? `“${l.name}”不再保留空间。` : `“${l.name}”的保留空间设为 ${reserveText(setting)}。`,
     )
 
   const close = () => show(null)

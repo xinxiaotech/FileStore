@@ -55,10 +55,10 @@ export function SettingsPage() {
       .finally(() => setBusy(false))
   }
 
-  // 全局默认里只有保留空间接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
+  // 文件系统级设置里只有保留空间接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
   const fsReserve = useLoad(getFsReserve, [])
   const saved: SettingsDefaults | undefined = fsReserve.data && { reserve: fsReserve.data.setting && toReserve(fsReserve.data.setting) }
-  // 正在改的全局默认；没改过时跟着保存着的值。
+  // 正在改的文件系统级设置；没改过时跟着保存着的值。
   const [editing, setEditing] = useState<SettingsDefaults>()
   const defaults = editing ?? saved
   const saveDefaults = () => {
@@ -68,11 +68,11 @@ export function SettingsPage() {
     setFsReserve(r)
       .then(
         () => {
-          notify('ok', r == null ? '全局的保留空间改回内置默认。' : `全局的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
+          notify('ok', r == null ? '文件系统级的保留空间改回内置默认。' : `文件系统级的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
           void fsReserve.reload().then(() => setEditing(undefined))
           reload()
         },
-        (e: unknown) => notify('bad', `保存全局默认没有成功：${errorText(e)}`),
+        (e: unknown) => notify('bad', `保存文件系统级设置没有成功：${errorText(e)}`),
       )
       .finally(() => setBusy(false))
   }

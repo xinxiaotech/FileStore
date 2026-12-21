@@ -15,10 +15,10 @@ export interface SettingsViewProps {
   onSetAuth: () => void
   onStop: () => void
   onWebdavHelp: () => void
-  /** 正在编辑的全局默认，开始时等于 data.defaults；data.defaults 没有时不用给。 */
+  /** 正在编辑的文件系统级设置，开始时等于 data.defaults；data.defaults 没有时不用给。 */
   defaults?: SettingsDefaults
   onDefaults: (d: SettingsDefaults) => void
-  /** 保存全局默认；没有改动时按钮不可点。 */
+  /** 保存文件系统级设置；没有改动时按钮不可点。 */
   onSave: () => void
 }
 
@@ -28,7 +28,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
   const todo = <Pending state="未实现" />
   return (
     <div className="fs">
-      <PageHead title="设置" lead="文件系统本身的信息、备份、访问方式和全局默认值。" />
+      <PageHead title="设置" lead="文件系统本身的信息、备份、访问方式和文件系统级设置。" />
       <div className="grid2">
         <div className="stack">
           <Card title="文件系统">
@@ -98,16 +98,16 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
             </div>
           </Card>
           {f && d.defaults ? (
-          <Card title="全局默认">
+          <Card title="文件系统级设置">
             <div className="stack" style={{ gap: 14 }}>
               <Check
                 label="保留空间用内置默认"
-                hint={`存储位置自己没设置时用全局设置；全局也不设置，就用内置默认${d.builtinReserve ? `（${reserveText(d.builtinReserve)}，初值，待实测）` : ''}：一个小的固定值，不是零。`}
+                hint={`存储位置自己没设置时用文件系统级设置；这里也不设置，就用内置默认${d.builtinReserve ? `（${reserveText(d.builtinReserve)}，初值，待实测）` : ''}：一个小的固定值，不是零。`}
                 checked={f.reserve == null}
                 onChange={(v) => onDefaults({ ...f, reserve: v ? null : { size: { value: 20, unit: 'GiB' }, percent: null } })}
               />
               {f.reserve != null && (
-                <ReserveField label="保留空间（全局）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
+                <ReserveField label="保留空间（文件系统级）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
               )}
               {f.offlineThreshold ? (
                 <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint={<>两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。<Pending state="待决定">阈值，以及是否让用户设置</Pending></>} />
@@ -123,7 +123,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
             </div>
           </Card>
           ) : (
-          <Card title="全局默认" right={todo}>
+          <Card title="文件系统级设置" right={todo}>
             <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知。</span>
           </Card>
           )}

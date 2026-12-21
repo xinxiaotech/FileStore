@@ -10,7 +10,7 @@ export interface MatchedRequirement {
 }
 
 export type ReserveLayer = 'location' | 'global' | 'builtin'
-export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用全局设置', builtin: '内置默认' }
+export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用文件系统级设置', builtin: '内置默认' }
 
 /**
  * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
@@ -45,9 +45,9 @@ export interface LocationInfo {
   free: number | null
   /** 保留空间的生效值（字节）；剩余空间不高于它就不再放入新数据（触到保留空间）。生效值是 0（不保留，或只按比例而总空间不知道）时为 null。 */
   reserve: number | null
-  /** 生效值来自哪一层：这个存储位置自己的设置、全局设置，还是内置默认。保留空间后端还没有时不给。 */
+  /** 生效值来自哪一层：这个存储位置自己的设置、文件系统级设置，还是内置默认。保留空间后端还没有时不给。 */
   reserveFrom?: ReserveLayer
-  /** 这个存储位置自己的设置；没有设置（沿用全局）时为 null。 */
+  /** 这个存储位置自己的设置；没有设置（沿用文件系统级设置）时为 null。 */
   reserveSetting: Reserve | null
   objectCount: number
   bytes: number
