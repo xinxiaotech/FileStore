@@ -689,6 +689,9 @@ impl DataLayer {
     ///
     /// 认领时记录必须还在、还是到期的：列出到期记录之后，写入可能已经提交（登记被撤销，
     /// 文件成了副本），复制可能沿用了这条登记并延长了期限。这时文件有主，不能删。
+    ///
+    /// 认领之前还要复核副本表：这个存储位置上记着这个 object 的副本（不管什么状态）时，
+    /// 文件是那条副本记录的，丢弃待删除记录，不删文件。
     pub fn reclaim(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
@@ -710,11 +713,31 @@ impl DataLayer {
                 continue;
             };
             let claimed = self.meta.with(|c| {
-                Ok(c.execute(
-                    "UPDATE gc_queue SET claimed=1
-                     WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
-                    params![oid.0.as_slice(), loc.0.as_slice(), now],
-                )?)
+                let tx = c.transaction()?;
+                let key = params![oid.0.as_slice(), loc.0.as_slice(), now];
+                let recorded: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
+                        params![oid.0.as_slice(), loc.0.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let n = if recorded.is_some() {
+                    tx.execute(
+                        "DELETE FROM gc_queue
+                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
+                        key,
+                    )?;
+                    0
+                } else {
+                    tx.execute(
+                        "UPDATE gc_queue SET claimed=1
+                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
+                        key,
+                    )?
+                };
+                tx.commit()?;
+                Ok(n)
             })?;
             if claimed == 0 {
                 continue;

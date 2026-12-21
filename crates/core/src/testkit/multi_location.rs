@@ -661,6 +661,34 @@ fn reclaim_spares_a_file_recorded_as_a_replica_after_it_listed_what_is_due() {
 }
 
 #[test]
+fn reclaim_leaves_a_file_alone_when_the_location_records_a_replica_of_the_object() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let (object, _) = m.replicas().into_iter().next().unwrap();
+    // 两条不该有的待删除记录：这两个存储位置上都记着这个 object 的副本。一条没被认领，
+    // 一条像是上次回收认领之后没做完。
+    m.meta
+        .with(|c| {
+            for (loc, claimed) in [(lid(0), 0), (lid(1), 1)] {
+                c.execute(
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, ?3)",
+                    rusqlite::params![object.0.as_slice(), loc.0.as_slice(), claimed],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // 回收复核副本表：文件有副本记录，不删，记录丢弃。
+    assert_eq!(m.layer.reclaim().unwrap(), 0);
+    assert!(m.controls[0].contains(object) && m.controls[1].contains(object));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
 fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing_for_reclaim() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
