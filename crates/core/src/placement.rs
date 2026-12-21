@@ -35,6 +35,19 @@ impl Selector {
     }
 }
 
+/// 写成 `键=值`，几个条件用逗号分隔。
+impl std::fmt::Display for Selector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (k, v)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{k}={v}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
     /// 从符合条件的存储位置里挑 n 个。
@@ -273,6 +286,21 @@ pub trait Locations: Send + Sync {
 /// 提供策略。由使用数据层的一方实现，数据层不保存策略定义。
 pub trait PolicyProvider: Send + Sync {
     fn policy_of(&self, blob: crate::data::BlobId) -> Policy;
+}
+
+/// 提供备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的存储位置。它是文件系统级的
+/// 一个设置，不属于策略，由使用数据层的一方实现；`None` 表示不用。
+pub trait FallbackProvider: Send + Sync {
+    fn fallback_locations(&self) -> Option<Selector>;
+}
+
+/// 固定的备用存储位置设置。
+pub struct FixedFallback(pub Option<Selector>);
+
+impl FallbackProvider for FixedFallback {
+    fn fallback_locations(&self) -> Option<Selector> {
+        self.0.clone()
+    }
 }
 
 /// 对所有 blob 返回同一个策略。

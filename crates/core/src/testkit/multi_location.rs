@@ -10,8 +10,8 @@ use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options, QuarantineReason};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, DesiredState, LocationInfo, Locations, MinCopies, ObservedState,
-    Policy, PolicyProvider, ReplicaRequirementClause, Selector, WritePolicy,
+    CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, Locations, MinCopies,
+    ObservedState, Policy, PolicyProvider, ReplicaRequirementClause, Selector, WritePolicy,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -32,6 +32,14 @@ impl Locations for SharedView {
 
 struct SharedPolicy(Arc<Mutex<Policy>>);
 
+struct SharedFallback(Arc<Mutex<Option<Selector>>>);
+
+impl FallbackProvider for SharedFallback {
+    fn fallback_locations(&self) -> Option<Selector> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 impl PolicyProvider for SharedPolicy {
     fn policy_of(&self, _: BlobId) -> Policy {
         self.0.lock().unwrap().clone()
@@ -45,6 +53,7 @@ pub struct Multi {
     pub controls: Vec<Control>,
     view: Arc<Mutex<Vec<LocationInfo>>>,
     policy: Arc<Mutex<Policy>>,
+    fallback: Arc<Mutex<Option<Selector>>>,
 }
 
 impl Multi {
@@ -98,6 +107,7 @@ impl Multi {
         }
         let view = Arc::new(Mutex::new(infos));
         let policy = Arc::new(Mutex::new(policy));
+        let fallback = Arc::new(Mutex::new(None));
         let options = Options {
             max_object_size: 6,
             compact_slice_threshold: usize::MAX,
@@ -112,6 +122,7 @@ impl Multi {
         let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
             .unwrap()
             .with_policy(Arc::new(SharedPolicy(policy.clone())))
+            .with_fallback(Arc::new(SharedFallback(fallback.clone())))
             .with_locations(Arc::new(SharedView(view.clone())));
         Multi {
             meta,
@@ -120,6 +131,7 @@ impl Multi {
             controls,
             view,
             policy,
+            fallback,
         }
     }
 
@@ -133,6 +145,48 @@ impl Multi {
 
     pub fn set_policy(&self, p: Policy) {
         *self.policy.lock().unwrap() = p;
+    }
+
+    /// 设置备用存储位置；`None` 表示不用。
+    pub fn set_fallback(&self, selector: Option<Selector>) {
+        *self.fallback.lock().unwrap() = selector;
+    }
+
+    /// 给第 `i` 个存储位置打上 `spare=y`，让 `spare_selector()` 选中它。
+    pub fn mark_spare(&self, i: usize) {
+        self.edit_location(i, |l| {
+            l.tags.insert("spare".into(), "y".into());
+        });
+    }
+
+    /// 备用副本：(object, 所在的存储位置)。
+    pub fn fallback_replicas(&self) -> BTreeSet<(ObjectId, LocationId)> {
+        self.meta
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT object_id, location_id, expire_at IS NOT NULL FROM replica
+                     WHERE fallback=1 AND quarantined_at IS NULL",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })?;
+                let mut out = BTreeSet::new();
+                for row in rows {
+                    let (o, l, cache) = row?;
+                    // 备用副本总是缓存副本。
+                    assert!(cache, "备用副本没有有效期");
+                    out.insert((
+                        ObjectId(o.try_into().unwrap()),
+                        LocationId(l.try_into().unwrap()),
+                    ));
+                }
+                Ok(out)
+            })
+            .unwrap()
     }
 
     pub fn edit_location(&self, i: usize, f: impl FnOnce(&mut LocationInfo)) {
@@ -334,6 +388,11 @@ pub(super) fn copies(n: usize) -> Policy {
     Policy::new(vec![ReplicaRequirementClause::n_of(n, Selector::any())])
 }
 
+/// 选中打了 `spare=y` 的存储位置（见 [`Multi::mark_spare`]）。
+pub(super) fn spare_selector() -> Selector {
+    Selector::tag("spare", "y")
+}
+
 /// 任意存储位置上 `n` 份，保底 `min` 份（按存储位置计）。
 pub(super) fn copies_min(n: usize, min: usize) -> Policy {
     let mut p = copies(n);
@@ -403,7 +462,7 @@ fn a_location_that_cannot_be_written_does_not_lower_min_copies() {
             need: 2,
             reached: 1,
             no_space: false,
-            reason: "存储位置 loc1 离线".into(),
+            reason: "存储位置 loc1 离线；没有设置备用存储位置".into(),
         })
     );
     // 确定达不到时一份都不写。
@@ -458,7 +517,7 @@ fn a_concurrent_count_above_the_planned_copies_means_all_but_min_copies_has_no_c
             need: 3,
             reached: 2,
             no_space: false,
-            reason: "预期位置选得出的存储位置按计数键算只有这么多份".into(),
+            reason: "预期位置选得出的存储位置按计数键算只有这么多份；没有设置备用存储位置".into(),
         })
     );
     // 排空中的存储位置不在规划里：保底 1 份时写到剩下的那个。
@@ -1014,7 +1073,7 @@ fn a_write_that_cannot_reach_min_copies_says_how_many_and_why() {
             need: 2,
             reached: 1,
             no_space: true,
-            reason: "存储位置 loc1 没有空间".into(),
+            reason: "存储位置 loc1 没有空间；没有设置备用存储位置".into(),
         })
     );
     // 有的没空间、有的离线：不算只缺空间。
@@ -1029,7 +1088,7 @@ fn a_write_that_cannot_reach_min_copies_says_how_many_and_why() {
             need: 3,
             reached: 1,
             no_space: false,
-            reason: "存储位置 loc1 没有空间；存储位置 loc2 只读".into(),
+            reason: "存储位置 loc1 没有空间；存储位置 loc2 只读；没有设置备用存储位置".into(),
         })
     );
 }

@@ -53,6 +53,15 @@ impl Written {
             fallback: false,
         }
     }
+
+    /// 备用副本：缓存副本，有效期是放下的时间 `now`（一放下就已过期，只靠保底份数留着）。
+    pub(crate) fn fallback(loc: LocationId, now: i64) -> Self {
+        Self {
+            loc,
+            expire_at: Some(now),
+            fallback: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -27,8 +27,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::placement::{
-    CopyGroup, DesiredState, FixedPolicy, LocationInfo, Locations, MinCopies, ObservedState,
-    Policy, PolicyProvider, needed_write_targets, plan_beside, write_targets,
+    CopyGroup, DesiredState, FallbackProvider, FixedFallback, FixedPolicy, LocationInfo, Locations,
+    MinCopies, ObservedState, Policy, PolicyProvider, Selector, fallback_targets,
+    needed_write_targets, plan_beside, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
@@ -149,6 +150,8 @@ pub struct DataLayer {
     meta: Arc<Meta>,
     stores: std::sync::RwLock<Vec<(LocationId, Arc<dyn ObjectStore>)>>,
     policy: Arc<dyn PolicyProvider>,
+    /// 备用存储位置的设置（文件系统级，不属于策略）。
+    fallback: Arc<dyn FallbackProvider>,
     view: Arc<dyn Locations>,
     clock: Arc<dyn Clock>,
     tile_size: u64,
@@ -196,6 +199,7 @@ impl DataLayer {
             meta,
             stores: std::sync::RwLock::new(stores),
             policy: Arc::new(FixedPolicy(Policy::single_copy_anywhere())),
+            fallback: Arc::new(FixedFallback(None)),
             view,
             clock,
             tile_size,
@@ -216,6 +220,19 @@ impl DataLayer {
     pub fn with_policy(mut self, policy: Arc<dyn PolicyProvider>) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// 换掉备用存储位置的设置（默认不用）。
+    pub fn with_fallback(mut self, fallback: Arc<dyn FallbackProvider>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// 现在设置的备用存储位置；没有设置时 `None`。没有条件的选择器按没有设置算。
+    pub(crate) fn fallback_selector(&self) -> Option<Selector> {
+        self.fallback
+            .fallback_locations()
+            .filter(|s| !s.0.is_empty())
     }
 
     /// 换掉存储位置视图（默认是所有已接入的存储位置，全部启用、在线、没有标签）。
@@ -849,19 +866,21 @@ impl DataLayer {
     /// 同时发起写缓存要求的全部副本和写策略给出份数的持久副本，写成的副本按计数键算达到
     /// 保底份数就返回，其余已经发起的在后台继续写（见 `writes`），没发起的持久副本由调和器补齐。
     /// 发起的都结束了还达不到保底份数时，换规划里别的可写存储位置补写，补到够为止；
-    /// 确定达不到则失败，已经写下的文件由登记兜底回收。
+    /// 规划里的不够时再用备用存储位置。确定达不到则失败，已经写下的文件由登记兜底回收。
+    ///
+    /// 规划时就知道预期位置和写缓存凑不够时，缺的那几份和规划里的同时写到备用存储位置：
+    /// 它们反正都要写，等规划里的写完再写只会更慢。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
+        let fallback = self.fallback_selector();
         let view = self.view();
         if view.is_empty() {
             return Err(DataError::NoLocation);
         }
         let min = &policy.min_copies;
         let need = min.required();
+        let now = ts(self.clock.now());
         let mut targets = write_targets(&policy, &view);
-        if targets.reachable < need {
-            return Err(self.min_copies_not_met(&policy, need, targets.reachable, &[]));
-        }
         // 回报之后还在写的副本要把数据留在内存里。同时写的比达到保底必须的多时，先为这份数据
         // 占额度；占不到（留在内存里的已经到上限）就只写必须的那几份，其余留给调和器，
         // 不让这次和之后的写入等那些慢的存储位置。
@@ -875,6 +894,23 @@ impl DataLayer {
                 if reservation.is_none() {
                     targets = needed;
                 }
+            }
+        }
+        // 预期位置和写缓存凑不够：缺的同时写到备用存储位置，加上它们也不够就一份都不写。
+        let mut spare: Vec<LocationId> = Vec::new();
+        if targets.reachable < need {
+            let planned: Vec<LocationId> = targets
+                .at_once
+                .iter()
+                .map(|t| t.location)
+                .chain(targets.deferred.iter().copied())
+                .collect();
+            if let Some(selector) = &fallback {
+                spare = fallback_targets(selector, min, &view, &planned, &BTreeSet::new(), need);
+            }
+            let reached = min.count(&view, planned.iter().chain(&spare).copied());
+            if reached < need {
+                return Err(self.min_copies_not_met(&policy, need, reached, &[]));
             }
         }
         // 写缓存写下的缓存副本的有效期从写入时起算。
@@ -902,6 +938,7 @@ impl DataLayer {
                     Written::durable(t.location)
                 }
             })
+            .chain(spare.iter().map(|loc| Written::fallback(*loc, now)))
             .collect();
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         let mut shared = None;
@@ -931,7 +968,14 @@ impl DataLayer {
                 return Ok(uploaded);
             }
             // 发起的都结束了还不够：换规划里别的可写存储位置补写。
-            batch = replacement_writes(&policy, &view, &progress.done, &tried);
+            batch = replacement_writes(
+                &policy,
+                fallback.as_ref(),
+                &view,
+                &progress.done,
+                &tried,
+                now,
+            );
             if batch.is_empty() {
                 return Err(self.min_copies_not_met(&policy, need, have, &progress.failed));
             }
@@ -956,8 +1000,9 @@ impl DataLayer {
 
     /// 凑不够保底份数的错误：要几份、凑出了几份、缺在哪里。
     ///
-    /// `failed` 是这次写失败的存储位置。另外列出预期位置和写缓存本来会用到、现在不能写的
-    /// 存储位置（没有接入、下线、离线、只读、没有空间）。
+    /// `failed` 是这次写失败的存储位置。另外列出预期位置、写缓存和备用存储位置本来会用到、
+    /// 现在不能写的存储位置（没有接入、下线、离线、只读、没有空间），并说明备用存储位置的情况：
+    /// 没有设置，或者没有存储位置符合。
     fn min_copies_not_met(
         &self,
         policy: &Policy,
@@ -982,12 +1027,14 @@ impl DataLayer {
             }
         }
         let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let fallback = self.fallback_selector();
         for l in &all {
             let wanted = policy
                 .expected_placement
                 .iter()
                 .chain(cache)
-                .any(|clause| clause.selector.matches(&l.tags));
+                .any(|clause| clause.selector.matches(&l.tags))
+                || fallback.as_ref().is_some_and(|s| s.matches(&l.tags));
             // 排空中的存储位置本来就不在规划里。
             if !wanted
                 || l.desired == DesiredState::Drained
@@ -1017,9 +1064,21 @@ impl DataLayer {
         }
         if reasons.is_empty() {
             reasons.push(format!(
-                "预期位置{}选得出的存储位置按计数键算只有这么多份",
-                if cache.is_some() { "和写缓存" } else { "" }
+                "预期位置{}{}选得出的存储位置按计数键算只有这么多份",
+                if cache.is_some() { "和写缓存" } else { "" },
+                if fallback.is_some() {
+                    "加上备用存储位置"
+                } else {
+                    ""
+                }
             ));
+        }
+        match &fallback {
+            None => reasons.push("没有设置备用存储位置".into()),
+            Some(s) if !all.iter().any(|l| s.matches(&l.tags)) => {
+                reasons.push(format!("没有存储位置符合备用存储位置 {s}"))
+            }
+            Some(_) => {}
         }
         DataError::MinCopiesNotMet {
             need,
@@ -1195,13 +1254,15 @@ impl Drop for Uploaded {
 }
 
 /// 发起的写都结束了还达不到保底份数时，再写哪几份：重新规划（去掉试过没写成的存储位置，
-/// 写成的持久副本算已有），从新增的里先挑能让保底计数多出一份的，够了为止。
-/// 凑不够时返回空：确定达不到，不再多写。
+/// 写成的持久副本算已有），从新增的里先挑能让保底计数多出一份的，够了为止；规划里的不够时
+/// 再从备用存储位置挑（备用副本的放下时间是 `now`）。凑不够时返回空：确定达不到，不再多写。
 fn replacement_writes(
     policy: &Policy,
+    fallback: Option<&Selector>,
     view: &[LocationInfo],
     done: &[Written],
     tried: &BTreeSet<LocationId>,
+    now: i64,
 ) -> Vec<Written> {
     let min = &policy.min_copies;
     let need = min.required();
@@ -1235,6 +1296,15 @@ fn replacement_writes(
         }
         if groups.insert(min.group(view, id)) {
             picked.push(Written::durable(id));
+        }
+    }
+    if groups.len() < need
+        && let Some(selector) = fallback
+    {
+        let holding: Vec<LocationId> = done.iter().chain(&picked).map(|w| w.loc).collect();
+        for id in fallback_targets(selector, min, view, &holding, tried, need) {
+            groups.insert(min.group(view, id));
+            picked.push(Written::fallback(id, now));
         }
     }
     if groups.len() < need {
