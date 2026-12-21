@@ -29,6 +29,13 @@ fn cli(db: &Path, args: &[&str]) {
     );
 }
 
+/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
+fn create_fs(db: &Path, args: &[&str]) {
+    cli(db, &[&["fs", "create"], args].concat());
+    cli(db, &["fs", "reserve", "0"]);
+}
+
 /// 前台运行一个 mount，等它挂上。
 fn mount(db: &Path, mnt: &Path) -> Stop {
     let child = Stop(
@@ -120,7 +127,7 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     for d in ["d1", "d2"] {
         std::fs::create_dir(dir.path().join(d)).unwrap();
     }
-    cli(&db, &["fs", "create", "--tile-size", "1048576"]);
+    create_fs(&db, &["--tile-size", "1048576"]);
     for d in ["d1", "d2"] {
         let path = format!("path={}", dir.path().join(d).display());
         cli(
@@ -212,7 +219,7 @@ fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
     let db = dir.path().join("fs.db");
     let mnt = dir.path().join("mnt");
     std::fs::create_dir(&mnt).unwrap();
-    cli(&db, &["fs", "create"]);
+    create_fs(&db, &[]);
     // 两个存储位置在同一个文件系统上。
     for d in ["d1", "d2"] {
         std::fs::create_dir(dir.path().join(d)).unwrap();
@@ -222,7 +229,6 @@ fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
             &["location", "add", d, "--driver", "local-dir", "-c", &path],
         );
     }
-    cli(&db, &["fs", "reserve", "0"]);
     let child = mount(&db, &mnt);
     let bytes = |(bs, blocks, avail): (u64, u64, u64)| (bs * blocks, bs * avail);
     let (host_total, host_free) = bytes(statfs(dir.path()));
@@ -256,7 +262,7 @@ fn one_running_service_hosts_several_mounts_at_once() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -527,7 +533,7 @@ fn a_foreground_mount_exits_once_nothing_is_mounted_any_more() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -627,7 +633,7 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -832,7 +838,7 @@ fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now(
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[
@@ -928,7 +934,7 @@ fn unmounting_a_mount_that_was_just_unmounted_from_outside_succeeds() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    create_fs(&db, &["--tile-size", "4096"]);
     cli(
         &db,
         &[

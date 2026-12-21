@@ -25,6 +25,13 @@ fn cli(db: &Path, args: &[&str]) {
     );
 }
 
+/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
+fn create_fs(db: &Path, args: &[&str]) {
+    cli(db, &[&["fs", "create"], args].concat());
+    cli(db, &["fs", "reserve", "0"]);
+}
+
 fn start(db: &Path, auth: Option<&str>) -> (Server, String) {
     start_with(db, auth, true)
 }
@@ -87,7 +94,7 @@ fn setup() -> (tempfile::TempDir, std::path::PathBuf) {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     cli(
         &db,
         &[
@@ -311,7 +318,7 @@ fn webdav_requires_the_password_when_configured_and_relaxes_host_checks_only_wit
     assert!(raw(&a, "").starts_with("HTTP/1.1 401"));
     // 没设置登录：外来的主机名一律拒绝，防止别的网页借浏览器访问。
     let db2 = _dir.path().join("plain.db");
-    cli(&db2, &["fs", "create"]);
+    create_fs(&db2, &[]);
     let (_s2, b) = start(&db2, None);
     let out = raw(&b, "");
     assert!(out.starts_with("HTTP/1.1 403"), "{out}");

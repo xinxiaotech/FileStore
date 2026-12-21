@@ -15,6 +15,13 @@ fn cli(db: &Path, args: &[&str]) {
     assert!(st.success(), "{args:?}");
 }
 
+/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
+fn create_fs(db: &Path, args: &[&str]) {
+    cli(db, &[&["fs", "create"], args].concat());
+    cli(db, &["fs", "reserve", "0"]);
+}
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -62,7 +69,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     cli(
         &db,
         &[
@@ -677,7 +684,7 @@ fn browse_upload_download_delete_and_guard_rails() {
 fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     for (name, tier) in [("d1", "hdd"), ("d2", "ssd")] {
         let disk = dir.path().join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -790,7 +797,7 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
 fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     for name in ["d1", "d2"] {
         let disk = dir.path().join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -1055,7 +1062,7 @@ fn commands_coexist_with_a_running_serve() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     cli(
         &db,
         &[
@@ -1276,7 +1283,7 @@ fn commands_coexist_with_a_running_serve() {
 fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
@@ -1460,7 +1467,7 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
 /// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。
 fn serve_two_copies(dir: &Path) -> (Server, String) {
     let db = dir.join("fs.db");
-    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", "1024"]);
     for name in ["d1", "d2"] {
         let disk = dir.join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -1736,6 +1743,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("d1");
     std::fs::create_dir(&disk).unwrap();
+    // 不用 create_fs：这里要看到没有设置时的内置默认，之后不在内置默认下写入。
     cli(&db, &["fs", "create", "--tile-size", "1024"]);
     cli(
         &db,
