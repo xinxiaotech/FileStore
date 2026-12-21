@@ -401,8 +401,10 @@ impl Maintainer {
             let _ = h.join();
         }
         if joined {
-            // 停止前把还没写回的核对时间写回。
+            // 停止前把还没写回的核对时间写回；还等着重新规划的 blob 记成全量调和的请求，
+            // 下次启动时做（记不下时等定期的全量调和）。
             self.layer.flush_verified();
+            let _ = self.layer.persist_invalidated();
         }
     }
 }

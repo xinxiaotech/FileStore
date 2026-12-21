@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrFlag};
+use filestore_core::naming::{
+    Attr, Entry, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrFlag,
+};
 
 #[derive(Subcommand)]
 pub enum FileCommand {
@@ -321,8 +323,15 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
             }
             XattrCommand::Set { path, name, value } => {
                 let ino = resolve(fs, &ctx, &path)?;
-                fs.set_xattr(&ctx, ino, &name, value.as_bytes(), XattrFlag::Any)
-                    .map_err(e)?;
+                fs.set_xattr(
+                    &ctx,
+                    ino,
+                    &name,
+                    value.as_bytes(),
+                    XattrFlag::Any,
+                    Entry::Cli,
+                )
+                .map_err(e)?;
             }
             XattrCommand::List { path } => {
                 let ino = resolve(fs, &ctx, &path)?;

@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use crate::clock::{ManualClock, Timestamp};
 use crate::data::{DataLayer, Options};
 use crate::meta::Meta;
-use crate::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT, RenameFlags};
+use crate::naming::{Ctx, Entry, Fs, FsError, Ino, Kind, ROOT, RenameFlags};
 use crate::storage::memory::MemoryStore;
 use crate::storage::{LocationId, ObjectStore};
 
@@ -925,19 +925,47 @@ fn xattrs_follow_their_flags_and_die_with_the_inode() {
         w.fs.get_xattr(&root, f.ino, "user.a").unwrap_err(),
         FsError::NoAttr
     );
-    w.fs.set_xattr(&root, f.ino, "user.a", b"1", XattrFlag::Create)
-        .unwrap();
+    w.fs.set_xattr(
+        &root,
+        f.ino,
+        "user.a",
+        b"1",
+        XattrFlag::Create,
+        Entry::Mount,
+    )
+    .unwrap();
     assert_eq!(
-        w.fs.set_xattr(&root, f.ino, "user.a", b"2", XattrFlag::Create),
+        w.fs.set_xattr(
+            &root,
+            f.ino,
+            "user.a",
+            b"2",
+            XattrFlag::Create,
+            Entry::Mount
+        ),
         Err(FsError::Exists)
     );
     assert_eq!(
-        w.fs.set_xattr(&root, f.ino, "user.b", b"2", XattrFlag::Replace),
+        w.fs.set_xattr(
+            &root,
+            f.ino,
+            "user.b",
+            b"2",
+            XattrFlag::Replace,
+            Entry::Mount
+        ),
         Err(FsError::NoAttr)
     );
-    w.fs.set_xattr(&root, f.ino, "user.a", b"3", XattrFlag::Replace)
-        .unwrap();
-    w.fs.set_xattr(&root, f.ino, "user.b", b"x", XattrFlag::Any)
+    w.fs.set_xattr(
+        &root,
+        f.ino,
+        "user.a",
+        b"3",
+        XattrFlag::Replace,
+        Entry::Mount,
+    )
+    .unwrap();
+    w.fs.set_xattr(&root, f.ino, "user.b", b"x", XattrFlag::Any, Entry::Mount)
         .unwrap();
     assert_eq!(w.fs.get_xattr(&root, f.ino, "user.a").unwrap(), b"3");
     assert_eq!(w.fs.list_xattr(f.ino).unwrap(), vec!["user.a", "user.b"]);
@@ -952,6 +980,60 @@ fn xattrs_follow_their_flags_and_die_with_the_inode() {
         .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM xattr", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn file_tags_are_extended_attributes_with_a_prefix() {
+    let w = World::new();
+    let root = Ctx::root();
+    let f = w.fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;
+    let tag = "user.filestore.tag.类型";
+    w.fs.set_xattr(
+        &root,
+        f,
+        tag,
+        "照片".as_bytes(),
+        XattrFlag::Create,
+        Entry::Mount,
+    )
+    .unwrap();
+    w.fs.set_xattr(&root, f, "user.z", b"1", XattrFlag::Any, Entry::Mount)
+        .unwrap();
+    let t = w.fs.tag(&root, f, "类型").unwrap();
+    assert_eq!((t.value.as_str(), t.source.entry), ("照片", Entry::Mount));
+    assert_eq!(w.fs.get_xattr(&root, f, tag).unwrap(), "照片".as_bytes());
+    assert_eq!(w.fs.list_xattr(f).unwrap(), vec![tag, "user.z"]);
+    assert_eq!(
+        w.fs.set_xattr(&root, f, tag, b"x", XattrFlag::Create, Entry::Mount),
+        Err(FsError::Exists)
+    );
+    // 标签的值是文本，键和值的写法和别的入口一样。
+    for (name, value) in [
+        (tag, &b"\xff"[..]),
+        (tag, b"a,b"),
+        ("user.filestore.tag.", b"x"),
+        ("user.filestore.tag.a=b", b"x"),
+    ] {
+        assert_eq!(
+            w.fs.set_xattr(&root, f, name, value, XattrFlag::Any, Entry::Mount),
+            Err(FsError::Invalid)
+        );
+    }
+    // 标签不进普通的扩展属性表。
+    let plain: i64 = w
+        .meta
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM xattr", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(plain, 1);
+    // 权限和别的扩展属性一样。
+    assert_eq!(
+        w.fs.set_xattr(&alice(), f, tag, b"x", XattrFlag::Any, Entry::Mount),
+        Err(FsError::Access)
+    );
+    w.fs.remove_xattr(&root, f, tag).unwrap();
+    assert_eq!(w.fs.get_xattr(&root, f, tag), Err(FsError::NoAttr));
+    assert_eq!(w.fs.remove_xattr(&root, f, tag), Err(FsError::NoAttr));
+    assert_eq!(w.fs.list_xattr(f).unwrap(), vec!["user.z"]);
 }
 
 #[test]

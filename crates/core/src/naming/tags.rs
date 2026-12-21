@@ -84,6 +84,10 @@ pub struct FileTag {
     pub source: TagSource,
 }
 
+/// 文件标签经扩展属性读写时的名字前缀：`user.filestore.tag.<键>`。用 `user` 命名空间，
+/// 普通用户按文件权限就能读写；普通的扩展属性表里不会有带这个前缀的名字。
+pub const TAG_XATTR_PREFIX: &str = "user.filestore.tag.";
+
 /// 自报的名字和说明最长多少字节。
 const MAX_SOURCE_TEXT: usize = 1024;
 

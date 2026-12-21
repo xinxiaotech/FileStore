@@ -19,7 +19,7 @@ use crate::data::{BlobId, DataError, DataLayer};
 use crate::meta::Meta;
 
 pub use policy::TagPolicy;
-pub use tags::{Entry, FileTag, TagOrigin, TagSource};
+pub use tags::{Entry, FileTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
 
 pub use error::FsError;
 
@@ -642,8 +642,23 @@ impl Fs {
         Ok(())
     }
 
+    /// 扩展属性名里的文件标签：前缀之后是键。键的写法不对时是 [`FsError::Invalid`]。
+    fn tag_key(name: &str) -> Result<Option<&str>, FsError> {
+        match name.strip_prefix(TAG_XATTR_PREFIX) {
+            Some(key) => {
+                crate::policy_store::check_tag_key(key).map_err(|_| FsError::Invalid)?;
+                Ok(Some(key))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// 带 [`TAG_XATTR_PREFIX`] 的是文件标签，值是标签的值。
     pub fn get_xattr(&self, ctx: &Ctx, ino: Ino, name: &str) -> Result<Vec<u8>, FsError> {
         Self::xattr_name(name)?;
+        if let Some(key) = Self::tag_key(name)? {
+            return Ok(self.tag(ctx, ino, key)?.value.into_bytes());
+        }
         self.read_conn(|c| {
             let node = require(c, ino)?;
             if !allowed(ctx, &node, READ_MASK) {
@@ -659,6 +674,8 @@ impl Fs {
         })
     }
 
+    /// 带 [`TAG_XATTR_PREFIX`] 的是打文件标签，来源记成从 `entry` 写入；值要是合乎写法的文本，
+    /// 否则是 [`FsError::Invalid`]。
     pub fn set_xattr(
         &self,
         ctx: &Ctx,
@@ -666,8 +683,14 @@ impl Fs {
         name: &str,
         value: &[u8],
         flag: XattrFlag,
+        entry: Entry,
     ) -> Result<(), FsError> {
         Self::xattr_name(name)?;
+        if let Some(key) = Self::tag_key(name)? {
+            let value = std::str::from_utf8(value).map_err(|_| FsError::Invalid)?;
+            crate::policy_store::check_tag_value(value).map_err(|_| FsError::Invalid)?;
+            return self.set_tag(ctx, ino, key, value, flag, &TagOrigin::new(entry));
+        }
         if value.len() > MAX_XATTR_VALUE {
             return Err(FsError::Invalid);
         }
@@ -702,17 +725,29 @@ impl Fs {
         })
     }
 
+    /// 扩展属性的名字，文件标签以 [`TAG_XATTR_PREFIX`] 加键的形式列在里面，按名字排序。
     pub fn list_xattr(&self, ino: Ino) -> Result<Vec<String>, FsError> {
         self.read_conn(|c| {
             require(c, ino)?;
             let mut stmt = c.prepare("SELECT name FROM xattr WHERE ino=?1 ORDER BY name")?;
             let rows = stmt.query_map(params![ino as i64], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            let mut names = rows.collect::<Result<Vec<_>, _>>()?;
+            let mut stmt = c.prepare("SELECT key FROM file_tag WHERE ino=?1")?;
+            let rows = stmt.query_map(params![ino as i64], |r| r.get::<_, String>(0))?;
+            for key in rows {
+                names.push(format!("{TAG_XATTR_PREFIX}{}", key?));
+            }
+            names.sort();
+            Ok(names)
         })
     }
 
+    /// 带 [`TAG_XATTR_PREFIX`] 的是去掉文件标签。
     pub fn remove_xattr(&self, ctx: &Ctx, ino: Ino, name: &str) -> Result<(), FsError> {
         Self::xattr_name(name)?;
+        if let Some(key) = Self::tag_key(name)? {
+            return self.remove_tag(ctx, ino, key);
+        }
         let now = self.now().0 as i64;
         self.txn(|tx| {
             let node = require(tx, ino)?;

@@ -1047,16 +1047,20 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
         Need::Nothing
     };
     let o = open_all(db, need)?;
+    let layer = o.layer.clone();
     let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
         .map_err(|e| e.to_string())?;
-    files::run(
+    let result = files::run(
         &fs,
         cmd,
         &mut files::Io {
             stdin: &mut std::io::stdin(),
             out: &mut std::io::stdout().lock(),
         },
-    )?;
+    );
+    // 改了标签的文件要重新规划：没有常驻进程接着做，记成全量调和的请求留给下一个。
+    layer.persist_invalidated().map_err(|e| e.to_string())?;
+    result?;
     Ok(())
 }
 
