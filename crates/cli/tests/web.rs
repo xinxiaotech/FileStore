@@ -570,9 +570,9 @@ fn browse_upload_download_delete_and_guard_rails() {
     let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
     let t = tasks();
     assert!(
-        t.starts_with(
-            "{\"running\":[],\"finished\":[{\"id\":1,\"task\":\"check\",\"origin\":\"manual\","
-        ) && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
+        t.starts_with("{\"running\":[],\"finished\":[{\"id\":")
+            && t.contains(",\"task\":\"check\",\"origin\":\"manual\",")
+            && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
             && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
             && t.contains("\"last_check\":{\"at\":")
             && t.contains("\"last_check\":{\"at\":")
@@ -597,28 +597,46 @@ fn browse_upload_download_delete_and_guard_rails() {
         http(&addr, "POST", "/api/tasks/start?task=check", &[], b"").0,
         403
     );
+    // 编号不一定接着上一个：常驻进程自己发起的任务（调和、淘汰缓存、回收）也占编号。
+    let task_id = |started: &[u8]| -> u64 {
+        let s = std::str::from_utf8(started).unwrap();
+        s.strip_prefix("{\"id\":")
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{s}"))
+    };
     let (c, started) = http(&addr, "POST", "/api/tasks/start?task=check", &[X], b"");
-    assert_eq!((c, started.as_slice()), (200, b"{\"id\":2}".as_slice()));
+    assert_eq!(c, 200);
+    let check = task_id(&started);
     let mut done = String::new();
     for _ in 0..200 {
         done = tasks();
-        if done.contains("\"running\":[]") && done.contains("\"id\":2,") {
+        if done.contains("\"running\":[]") && done.contains(&format!("\"id\":{check},")) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        done.contains("\"id\":2,\"task\":\"check\",\"origin\":\"manual\"")
-            && done.contains("\"ok\":true,\"cancelled\":false,\"message\":\"核对 ")
+        done.contains(&format!(
+            "\"id\":{check},\"task\":\"check\",\"origin\":\"manual\""
+        )) && done.contains("\"ok\":true,\"cancelled\":false,\"message\":\"核对 ")
             && done
                 .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
         "{done}"
     );
     let (c, started) = http(&addr, "POST", "/api/tasks/start?task=reclaim", &[X], b"");
-    assert_eq!((c, started.as_slice()), (200, b"{\"id\":3}".as_slice()));
+    assert_eq!(c, 200);
+    assert!(task_id(&started) > check, "{started:?}");
     // 已经结束的任务取消不了。
     assert_eq!(
-        http(&addr, "POST", "/api/tasks/cancel?id=2", &[X], b"").0,
+        http(
+            &addr,
+            "POST",
+            &format!("/api/tasks/cancel?id={check}"),
+            &[X],
+            b""
+        )
+        .0,
         404
     );
 
