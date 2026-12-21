@@ -340,8 +340,8 @@ export function EnablePreviewDialog(p: {
 /**
  * 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。
  * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
- * fallback：文件系统设置的备用存储位置（选择器的写法）；设置了时问这次排空可不可以用它，默认勾上，没有设置时不问。
- * onConfirm 收到的是这次排空可不可以用备用存储位置（没有设置时是 true）。
+ * fallback：文件系统设置的备用存储位置（选择器的写法）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
+ * onConfirm 收到的是这次排空可不可以用备用存储位置（不问时是 true）。
  */
 export function DrainDialog(p: {
   l: LocationInfo
@@ -352,7 +352,8 @@ export function DrainDialog(p: {
   onConfirm: (allowFallback: boolean) => void
 }) {
   const [allowFallback, setAllowFallback] = useState(true)
-  const useFallback = p.fallback == null || allowFallback
+  const ask = p.l.objectCount > 0 && p.fallback != null
+  const useFallback = !ask || allowFallback
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
@@ -375,7 +376,7 @@ export function DrainDialog(p: {
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}
-      {p.fallback != null && (
+      {ask && (
         <Check
           label="保底份数需要、别处放不下的副本放到备用存储位置"
           checked={allowFallback}
