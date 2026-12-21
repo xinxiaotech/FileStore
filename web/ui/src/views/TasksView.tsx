@@ -6,9 +6,9 @@ import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending 
 export interface TasksViewProps {
   data: TasksData
   now: number
-  /** 正在执行的手动操作：请求发出去了，等常驻进程做完。这期间几个执行按钮都不能点，免得重复提交。 */
-  busy?: MaintainAction
-  onTask: (id: string, action: 'pause' | 'limit') => void
+  /** 正在执行的手动操作：它们的按钮不能再点，免得重复提交；进度看“后台任务”。 */
+  busy?: MaintainAction[]
+  onTask: (id: string, action: 'pause' | 'limit' | 'cancel') => void
   onPauseAll: () => void
   onMaintain: (what: MaintainAction) => void
   /** 删除被隔离的副本（要先确认，确认对话框由调用方弹出）。 */
@@ -26,19 +26,20 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
 
-/** 手动操作执行中的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
+/** 手动操作执行中，按钮上的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
 const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在重新规划…', reclaim: '正在回收…', check: '正在检查…' }
 
-export function TasksView({ data: d, now, busy, onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
   const todo = <Pending state="未实现" />
   const running = d.running ?? []
-  /** 一个执行按钮：有操作在执行时都不能点，正在执行的那个换成“正在…”。 */
+  /** 一个执行按钮：这个操作正在执行时不能点，换成“正在…”。 */
   const run = (what: MaintainAction, label: string, cls = 'btn') => (
-    <button type="button" className={cls} disabled={busy != null} onClick={() => onMaintain(what)}>{busy === what ? (BUSY_LABEL[what] ?? label) : label}</button>
+    <button type="button" className={cls} disabled={busy.includes(what)} onClick={() => onMaintain(what)}>{busy.includes(what) ? (BUSY_LABEL[what] ?? label) : label}</button>
   )
+  const badCopies = c ? c.corrupt + c.missing : 0
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
@@ -47,15 +48,13 @@ export function TasksView({ data: d, now, busy, onTask, onPauseAll, onMaintain, 
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        {busy && BUSY_LABEL[busy] && (
-          <Note kind="info"><b>{BUSY_LABEL[busy]}</b>要等常驻进程做完，数据多时可能要很久；做完后结果显示在页面顶部。可以先去别的页面，不会中断它。</Note>
-        )}
         <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="待设计">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
-              <div><Bar percent={t.percent} /><div className="muted" style={{ marginTop: 6 }}>{t.paused ? '已暂停' : t.state}</div></div>
+              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.paused ? '已暂停' : t.state}</div></div>
               <div className="row" style={{ gap: 6 }}>
+                {t.cancellable && <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'cancel')}>取消</button>}
                 <button type="button" className="btn small" onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>
                 <button type="button" className="btn small" onClick={() => onTask(t.id, 'limit')}>限速</button>
               </div>
@@ -70,6 +69,7 @@ export function TasksView({ data: d, now, busy, onTask, onPauseAll, onMaintain, 
               {running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
             </div>
           )}
+          {d.manualOnly && <div className="row" style={{ paddingTop: 8 }}><span className="muted">上面只有在这一页手动开始的任务。常驻进程自己发起的调和、排空、整理的进度</span>{todo}</div>}
           {d.events && (
             <div className="sep stack" style={{ gap: 6, marginTop: 12 }}>
               <span className="muted">最近的后台事件（常驻进程启动以来，新的在前）</span>
@@ -107,20 +107,36 @@ export function TasksView({ data: d, now, busy, onTask, onPauseAll, onMaintain, 
             </div>
           </Card>
           {c ? (
-          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
+          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 || (c.autoRepair === false && badCopies > 0) ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : c.autoRepair === false && badCopies > 0 ? ' · 有副本损坏或丢失' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
-              <div className="grid4">
-                {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
-                  <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
-                ))}
-              </div>
-              <span className="muted">上面按副本计。</span>
+              {c.autoRepair === false ? (
+                <>
+                  <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。现在的检查只报告结果，不改动任何副本。</span>
+                  <div className="row"><span className="muted">自动修复：隔离有问题的副本，再由调和器从好副本补一份</span>{todo}</div>
+                </>
+              ) : (
+                <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
+              )}
+              {c.at == null ? <span>还没有做完过一次检查。</span> : (
+                <>
+                  <div className="grid4">
+                    {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
+                      <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
+                    ))}
+                  </div>
+                  <span className="muted">上面按副本计。</span>
+                </>
+              )}
               {c.lostObjects > 0 && (
                 <Note kind="bad">
-                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有接入不上的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再从备份找回下面这些文件、重新上传覆盖它们。
-                  <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
+                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有接入不上的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再从备份找回{c.lostFiles ? '下面这些' : '受影响的'}文件、重新上传覆盖它们。
+                  {c.lostFiles
+                    ? <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
+                    : <div className="row" style={{ marginTop: 8 }}><span>受影响的文件</span>{todo}</div>}
                 </Note>
+              )}
+              {c.autoRepair === false && badCopies > 0 && (
+                <Note kind="warn">{`有 ${badCopies.toLocaleString()} 份副本损坏或丢失，没有动它们。object 另有好副本的，数据还读得出；命令行的 maintain check --repair 会移除这类有问题的副本的记录，之后由调和补回来。`}</Note>
               )}
               {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
               {paused.map((p) => (

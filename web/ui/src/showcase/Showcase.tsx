@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError,
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
-import { tasksBoosted, tasksBusy, tasksIdle, tasksLoss, tasksPaused } from '../fixtures/tasks'
+import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksReportOnly } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
@@ -150,7 +150,9 @@ const stories: Story[] = [
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份已自动修复（隔离）；另外 2 个 object 没有好副本，已丢失，记录不动。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
   { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查；确认真的丢了再照常修复。多少算大量还没定。', el: <TasksStory data={tasksPaused} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
-  { id: 'task-running-check', group: '任务与维护', title: '手动执行的检查还没做完', desc: '点了“检查”，请求要等常驻进程做完才返回：顶部说明正在做，“重新规划”“执行已到期的回收”“检查”都不能再点，免得重复提交。', el: <TasksStory data={tasksIdle} busy="check" /> },
+  { id: 'task-running-check', group: '任务与维护', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮在它结束前不能再点，别的操作照常能点。', el: <TasksStory data={tasksChecking} busy={['check']} /> },
+  { id: 'task-report-only', group: '任务与维护', title: '现在的后端：检查只报告', desc: '后端现在给得出的样子：只列手动开始的任务（重新规划不报进度，也不能取消），检查发现有问题的副本只报告、不自动修复，受影响的文件给不出；回收预览、被隔离的副本、加速模式、孤儿检查标“未实现”。', el: <TasksStory data={tasksReportOnly} busy={['replan']} /> },
+  { id: 'task-never-checked', group: '任务与维护', title: '现在的后端：还没有检查过', desc: '没有做完过一次检查时不显示数字。', el: <TasksStory data={tasksNeverChecked} /> },
   { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回也认不出；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog copies={tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },

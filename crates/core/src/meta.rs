@@ -338,6 +338,15 @@ impl Meta {
         Ok(at.map(|at| (at, target.unwrap_or_default())))
     }
 
+    /// 记下一次整体检查的结果（数据层编码的一行文字）。
+    pub(crate) fn record_check(&self, line: &str) -> Result<(), DataError> {
+        self.set_param("last_check", line)
+    }
+
+    pub(crate) fn last_check(&self) -> Result<Option<String>, DataError> {
+        self.param("last_check")
+    }
+
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
         self.with(|c| {
             let v: Option<String> = c

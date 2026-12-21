@@ -1,5 +1,6 @@
 import { get } from '../api'
 import { span } from '../format'
+import type { LastCheckInfo } from './tasks'
 
 /** 常驻进程和文件系统的整体状态（`/api/status`）。 */
 export interface Status {
@@ -39,6 +40,8 @@ export interface Status {
   dbCheck: { at: number; ok: boolean; message: string } | null
   /** 能不能从网页停止常驻进程。 */
   canStop: boolean
+  /** 上次做完的完整性检查的结果；没有做完过是 null。 */
+  lastCheck: LastCheckInfo | null
 }
 
 export const getStatus = () => get<Status>('/api/status')
@@ -47,6 +50,14 @@ export const getStatus = () => get<Status>('/api/status')
 export function dbCheckText(check: Status['dbCheck'], now: number): string {
   if (!check) return '这次启动以来还没有检查过'
   return check.ok ? `完好（${span(Math.max(0, now - check.at))}前检查）` : `有问题：${check.message}`
+}
+
+/** 上次完整性检查的结果写成一句话。 */
+export function lastCheckText(c: LastCheckInfo | null, now: number): string {
+  if (!c) return '从未检查'
+  const bad = c.corrupt + c.missing
+  const found = c.lostObjectCount > 0 ? `${c.lostObjectCount.toLocaleString()} 个 object 没有好副本` : bad > 0 ? `${bad.toLocaleString()} 份副本损坏或丢失` : '全部通过'
+  return `${span(Math.max(0, now - c.at))}前 · ${found}${c.unreachable > 0 ? ` · ${c.unreachable.toLocaleString()} 份接入不上` : ''}`
 }
 
 /** 还没有文件系统时，服务只提供创建页。 */

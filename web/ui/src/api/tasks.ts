@@ -1,10 +1,58 @@
 import { get, post } from '../api'
 
-/** `/api/maintain` 能执行的任务。 */
+/** 能手动执行的维护任务。 */
 export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'repair'
 
-/** 执行一个维护任务：做完才返回，结果是一句话。数据多时要很久。 */
-export const maintain = async (task: MaintainTask) => (await post<{ message: string }>('/api/maintain', { task })).message
+export interface RunningTaskInfo {
+  id: number
+  task: MaintainTask
+  startedAt: number
+  /** 进度：已经处理的份数和总数；total 为 0 表示这种任务不报进度。 */
+  done: number
+  total: number
+  cancellable: boolean
+  cancelling: boolean
+}
+
+export interface FinishedTaskInfo {
+  id: number
+  task: MaintainTask
+  startedAt: number
+  finishedAt: number
+  ok: boolean
+  cancelled: boolean
+  /** 结果的一句话；失败时是原因。 */
+  message: string
+}
+
+/** 上次做完的整体检查：前四个数按副本计，lostObjectCount 按 object 计。 */
+export interface LastCheckInfo {
+  at: number
+  repair: boolean
+  good: number
+  corrupt: number
+  missing: number
+  unreachable: number
+  lostObjectCount: number
+  repaired: number
+  /** 接入不上的副本所在的存储位置的名字。 */
+  unreachableAt: string[]
+}
+
+export interface TaskList {
+  running: RunningTaskInfo[]
+  /** 常驻进程启动以来最近结束的任务，旧的在前。 */
+  finished: FinishedTaskInfo[]
+  lastCheck: LastCheckInfo | null
+}
+
+export const getTasks = () => get<TaskList>('/api/tasks')
+
+/** 在后台开始一个任务，立刻返回它的编号；同一种任务已经在跑时失败。 */
+export const startTask = async (task: MaintainTask) => (await post<{ id: number }>('/api/tasks/start', { task })).id
+
+/** 要求一个进行中的任务停下；现在只有检查能取消。 */
+export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })
 
 /** 常驻进程最近记下的后台事件（启动以来，最多留两百条），一条一句话，旧的在前。 */
 export const getEvents = () => get<string[]>('/api/events')

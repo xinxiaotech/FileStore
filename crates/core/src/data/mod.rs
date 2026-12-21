@@ -33,7 +33,7 @@ use crate::util::random16;
 /// 往一个存储位置写一份副本的结果。
 type PutResult = (LocationId, Result<(), StorageError>);
 
-pub use check::CheckReport;
+pub use check::{CheckReport, LastCheck};
 pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;

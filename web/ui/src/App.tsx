@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { onConnection } from './api'
 import { getLocations } from './api/locations'
 import { getSetup, getStatus } from './api/status'
-import { AppContext, locationAttention, type App as AppState } from './app'
+import { AppContext, checkAttention, locationAttention, type App as AppState } from './app'
 import { NotImplementedHost } from './components/notImplemented'
 import { useLoad, useNow } from './hooks'
 import type { Connection, Notice } from './model/fileOps'
@@ -77,7 +77,8 @@ function Main() {
   }
 
   const badge = locationAttention(app.locations, now).length
-  const nav: NavItem[] = PAGES.map((id) => ({ id, label: PAGE_LABEL[id], badge: id === 'locations' && badge ? badge : undefined }))
+  const taskBadge = checkAttention(app.status).length
+  const nav: NavItem[] = PAGES.map((id) => ({ id, label: PAGE_LABEL[id], badge: (id === 'locations' ? badge : id === 'tasks' ? taskBadge : 0) || undefined }))
   const s = app.status
   return (
     <AppContext.Provider value={app}>
