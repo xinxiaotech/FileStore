@@ -135,9 +135,15 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
           )}
           <p className="muted" style={{ margin: '12px 0 0' }}>
             状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。
-            勾了“自动挂载”的记在 {d.host} 的本机配置里{d.configFile && <>（<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>）</>}，不进元数据库；常驻进程（serve 或 mount）每次启动时挂上它们，没挂上的写明原因，可以重新挂载。
-            没勾的只在这次运行里有效。卸载或清除记录会一并去掉自动挂载；常驻进程退出时卸载全部挂载，自动挂载的记录留着。
-            要开机就挂上，需要让常驻进程随系统启动（在系统里自己设置）。
+            {d.configError ? (
+              <>自动挂载现在用不了（见上面的说明）：这次运行里挂上的都不会记进本机配置，常驻进程退出时卸载。</>
+            ) : (
+              <>
+                勾了“自动挂载”的记在 {d.host} 的本机配置里{d.configFile && <>（<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>）</>}，不进元数据库；常驻进程（serve 或 mount）每次启动时挂上它们，没挂上的写明原因，可以重新挂载。
+                没勾的只在这次运行里有效。卸载或清除记录会一并去掉自动挂载；常驻进程退出时卸载全部挂载，自动挂载的记录留着。
+                要开机就挂上，需要让常驻进程随系统启动（在系统里自己设置）。
+              </>
+            )}
           </p>
         </Card>
         <div className="grid2">
