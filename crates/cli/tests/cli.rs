@@ -713,7 +713,8 @@ fn a_repairing_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_i
             && s.contains(&object)
             && s.contains("d1")
             && s.contains("/照片/a.jpg")
-            && s.contains("删除后才能补"),
+            && s.contains("删除后才能补")
+            && s.contains("不到 1 分钟前隔离"),
         "{s}"
     );
     // 只有两个存储位置：调和补不了，被隔离的文件不动；检查也不再报告它。
