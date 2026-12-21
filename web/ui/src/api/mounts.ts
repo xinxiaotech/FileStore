@@ -1,8 +1,8 @@
 import { get, post } from '../api'
 import type { MountRow } from '../model/mounts'
 
-/** 接口给出的一个挂载：`MountRow` 里后端现在有的那几项。 */
-type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'status'>
+/** 接口给出的一个挂载：`MountRow` 里后端现在有的那几项（没有 df 的口径）。 */
+type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'autoMount' | 'status' | 'error'>
 
 /** `/api/mounts`：这台机器能不能挂载、这个请求能不能管理挂载，以及挂载列表。 */
 export interface MountsInfo {
@@ -13,25 +13,32 @@ export interface MountsInfo {
   platform: 'linux' | 'macos' | 'windows'
   host: string
   mounts: ApiMount[]
+  /** 自动挂载的记录在本机配置的哪个文件里；用不了时为 null。 */
+  configFile: string | null
+  /** 本机配置用不了的原因。 */
+  configError: string | null
   /** Windows 上还没被占用的盘符。 */
   freeDrives: string[]
 }
 
 /**
- * 后端给出列表里每个挂载的挂载点、子目录、是否只读、是否允许其他用户访问和状态，被外部卸载的也在里面；
- * 开机自动挂载、df 的口径都不给，列表也只在常驻进程的内存里，视图在那里标“未实现”。
+ * 后端给出列表里每个挂载的挂载点、子目录、选项（包括自动挂载）和状态，没有挂着的也在里面；
+ * df 的口径不给。
  */
 export const getMounts = () => get<MountsInfo>('/api/mounts')
 
-export const mount = (q: { mountpoint: string; subtree: string; readOnly: boolean; allowOther: boolean }) =>
-  post('/api/mounts/mount', { mountpoint: q.mountpoint, subtree: q.subtree, read_only: q.readOnly, allow_other: q.allowOther })
+export const mount = (q: { mountpoint: string; subtree: string; readOnly: boolean; allowOther: boolean; autoMount: boolean }) =>
+  post('/api/mounts/mount', { mountpoint: q.mountpoint, subtree: q.subtree, read_only: q.readOnly, allow_other: q.allowOther, auto_mount: q.autoMount })
+
+/** 让列表里的一个挂载自动挂载，或不再自动挂载（只改本机配置里的记录，不挂载也不卸载）。 */
+export const setAutoMount = (mountpoint: string, on: boolean) => post('/api/mounts/auto-mount', { mountpoint, auto_mount: on })
 
 export const unmount = (mountpoint: string) => post('/api/mounts/umount', { mountpoint })
 
-/** 把一个被外部卸载的挂载按原来的选项重新挂上。 */
+/** 把一个没有挂着的挂载（被外部卸载、没有挂上）按原来的选项重新挂上。 */
 export const remount = (mountpoint: string) => post('/api/mounts/remount', { mountpoint })
 
-/** 清除一个被外部卸载的挂载的记录。 */
+/** 清除一个没有挂着的挂载的记录（自动挂载的记录也去掉）。 */
 export const forget = (mountpoint: string) => post('/api/mounts/forget', { mountpoint })
 
 /** 服务器上一个目录的子目录（隐藏的不列）。empty：这个目录里什么都没有（文件也没有）。 */

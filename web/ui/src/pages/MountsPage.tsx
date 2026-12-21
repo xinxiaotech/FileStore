@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { browse, forget, getMounts, makeServerDir, mount, remount, unmount, type ServerDir } from '../api/mounts'
+import { browse, forget, getMounts, makeServerDir, mount, remount, setAutoMount, unmount, type ServerDir } from '../api/mounts'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
@@ -17,10 +17,10 @@ function failed(what: string, e: unknown): string {
   return text.includes('失败') ? text : `${what}失败：${text}`
 }
 
-/** 开机自动挂载和 df 的口径后端还没有，表单里不给这两项。 */
-const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false }
+/** df 的口径后端还没有，表单里不给这一项。 */
+const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false, autoMount: false }
 
-type DialogState = { kind: 'unmount'; mountpoint: string; busy: boolean } | { kind: 'mkdir' }
+type DialogState = { kind: 'unmount'; mountpoint: string; autoMount: boolean; busy: boolean } | { kind: 'mkdir' }
 
 export function MountsPage() {
   const { status, notify, reload: reloadApp } = useApp()
@@ -109,6 +109,8 @@ export function MountsPage() {
     unavailable: !d.supported ? 'unsupported' : !d.allowed ? 'forbidden' : undefined,
     webdav: status.webdav ? `${location.origin}/dav/` : null,
     mounts: d.mounts,
+    configFile: d.configFile,
+    configError: d.configError,
     form,
     picker: {
       path: windows ? '可用盘符' : (dir?.path ?? ''),
@@ -133,10 +135,11 @@ export function MountsPage() {
     const sub = form.subtree.trim()
     const subtree = !sub ? '/' : sub.startsWith('/') ? sub : `/${sub}`
     setBusy(true)
-    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows })
+    const autoMount = form.autoMount && !d.configError
+    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows, autoMount })
       .then(
         () => {
-          notify('ok', `已把${subtree === '/' ? '整个文件系统' : ` ${subtree} `}挂载到 ${data.host} 的 ${mountpoint}`)
+          notify('ok', `已把${subtree === '/' ? '整个文件系统' : ` ${subtree} `}挂载到 ${data.host} 的 ${mountpoint}${autoMount ? '，常驻进程以后每次启动时自动挂载' : ''}`)
           setForm((f) => ({ ...f, mountpoint: '' }))
           refresh()
         },
@@ -145,12 +148,12 @@ export function MountsPage() {
       .finally(() => setBusy(false))
   }
 
-  const doUnmount = (mountpoint: string) => {
-    setDialog({ kind: 'unmount', mountpoint, busy: true })
+  const doUnmount = (mountpoint: string, autoMount: boolean) => {
+    setDialog({ kind: 'unmount', mountpoint, autoMount, busy: true })
     unmount(mountpoint)
       .then(
         () => {
-          notify('ok', `已卸载 ${mountpoint}`)
+          notify('ok', `已卸载 ${mountpoint}${autoMount ? '，它的自动挂载记录一起去掉了' : ''}`)
           refresh()
         },
         (e: unknown) => notify('bad', failed('卸载', e)),
@@ -172,7 +175,7 @@ export function MountsPage() {
     )
   }
 
-  /** 对一条被外部卸载的记录做一件事（重新挂载、清除记录）；不论成败都重读列表，它的状态可能已经变了。 */
+  /** 对列表里的一条做一件事（重新挂载、清除记录、勾选或取消自动挂载）；不论成败都重读列表，它的状态可能已经变了。 */
   const act = (mountpoint: string, what: string, call: (mountpoint: string) => Promise<unknown>, done: string) => {
     if (acting.current.has(mountpoint)) return
     acting.current.add(mountpoint)
@@ -192,9 +195,14 @@ export function MountsPage() {
         busy={busy}
         onForm={setForm}
         onMount={doMount}
-        onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, busy: false })}
+        onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, autoMount: d.mounts.some((m) => m.mountpoint === mountpoint && m.autoMount), busy: false })}
         onRemount={(mountpoint) => act(mountpoint, '重新挂载', remount, `已重新挂载 ${mountpoint}`)}
         onForget={(mountpoint) => act(mountpoint, '清除记录', forget, `已清除 ${mountpoint} 的记录`)}
+        onAutoMount={(mountpoint, on) =>
+          on
+            ? act(mountpoint, '勾选自动挂载', (m) => setAutoMount(m, true), `常驻进程以后每次启动时自动挂载 ${mountpoint}`)
+            : act(mountpoint, '取消自动挂载', (m) => setAutoMount(m, false), `${mountpoint} 不再自动挂载（现在的状态不变）`)
+        }
         onRefresh={refresh}
         onPick={pick}
         onOpen={(name) => dir && open(join(dir.path, name))}
@@ -207,7 +215,7 @@ export function MountsPage() {
       />
       {dialog?.kind === 'unmount' && (
         <Overlay onClose={closeDialog}>
-          <UnmountDialog mountpoint={dialog.mountpoint} host={data.host} busy={dialog.busy} onCancel={closeDialog} onConfirm={() => doUnmount(dialog.mountpoint)} />
+          <UnmountDialog mountpoint={dialog.mountpoint} host={data.host} autoMount={dialog.autoMount} busy={dialog.busy} onCancel={closeDialog} onConfirm={() => doUnmount(dialog.mountpoint, dialog.autoMount)} />
         </Overlay>
       )}
       {dialog?.kind === 'mkdir' && dir && (
