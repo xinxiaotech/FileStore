@@ -1711,3 +1711,122 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
         );
     }
 }
+
+#[test]
+fn reserved_space_is_set_and_reported_through_the_web_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("d1");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let _server = Server(child);
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+
+    // 都没设置：内置默认 1 GiB。
+    assert_eq!(
+        get("/api/fs/reserve"),
+        "{\"setting\":null,\"builtin\":{\"bytes\":1073741824,\"percent\":null}}"
+    );
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains(
+            "\"reserve\":1073741824,\"reserve_from\":\"builtin\",\"reserve_setting\":null"
+        ),
+        "{locs}"
+    );
+    // 写操作要带请求头、用 POST。
+    assert_eq!(
+        http(&addr, "POST", "/api/fs/reserve?percent=100", &[], b"").0,
+        403
+    );
+    // 文件系统级：整个盘都保留，触到了，写入失败并说明原因。
+    let (c, body) = post("/api/fs/reserve?percent=100");
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains("\"setting\":{\"bytes\":null,\"percent\":100}"),
+        "{body}"
+    );
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains("\"reserve_from\":\"global\"") && locs.contains("\"reserve_hit\":true"),
+        "{locs}"
+    );
+    let (c, body) = http(&addr, "POST", "/api/upload?path=/a.bin", &[X], b"hello");
+    let body = String::from_utf8(body).unwrap();
+    assert_ne!(c, 200);
+    assert!(body.contains("存储位置 d1 触到保留空间"), "{body}");
+    let status = get("/api/status");
+    assert!(status.contains("\"capacity_free\":0"), "{status}");
+    // 存储位置自己的设置：不保留（两个都不给），整体替换文件系统级的。
+    assert_eq!(post("/api/location/reserve?name=d1").0, 200);
+    let locs = get("/api/locations");
+    assert!(
+        locs.contains("\"reserve\":0,\"reserve_from\":\"location\",\"reserve_setting\":{\"bytes\":0,\"percent\":null},\"reserve_hit\":false"),
+        "{locs}"
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], b"hello").0,
+        200
+    );
+    // 两种都写。
+    assert_eq!(
+        post("/api/location/reserve?name=d1&bytes=1048576&percent=2.5").0,
+        200
+    );
+    assert!(
+        get("/api/locations").contains("\"reserve_setting\":{\"bytes\":1048576,\"percent\":2.5}")
+    );
+    // 写错了：拒绝，不改。
+    for bad in [
+        "/api/location/reserve?name=d1&percent=101",
+        "/api/location/reserve?name=d1&bytes=-1",
+        "/api/location/reserve?name=d1&inherit=yes",
+        "/api/location/reserve?name=nope&bytes=1",
+        "/api/fs/reserve?percent=abc",
+    ] {
+        assert!(post(bad).0 >= 400, "{bad}");
+    }
+    assert!(
+        get("/api/locations").contains("\"reserve_setting\":{\"bytes\":1048576,\"percent\":2.5}")
+    );
+    // 沿用文件系统级的；文件系统级改回内置默认。
+    assert_eq!(post("/api/location/reserve?name=d1&inherit=1").0, 200);
+    let (c, body) = post("/api/fs/reserve?builtin=1");
+    assert_eq!(c, 200, "{body}");
+    assert!(body.starts_with("{\"setting\":null"), "{body}");
+    assert!(
+        get("/api/locations").contains("\"reserve_from\":\"builtin\",\"reserve_setting\":null")
+    );
+}

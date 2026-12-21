@@ -31,6 +31,7 @@ use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
 use filestore_core::policy_store;
+use filestore_core::reserve::Reserve;
 use filestore_core::storage::{Config, builtin_drivers};
 
 use http::{Request, Response};
@@ -409,6 +410,42 @@ pub(crate) fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
     }
 }
 
+/// 保留空间的一层设置：`bytes`（字节数）和 `percent`（占总空间的百分比）都可以不给，
+/// 都不给或都是 0 表示不保留。
+fn reserve_param(req: &Request) -> Result<Reserve, (u16, String)> {
+    let get = |name: &str| req.query.get(name).filter(|v| !v.is_empty());
+    let bytes = get("bytes")
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| bad(format!("bytes 要是非负整数：{v}")))
+        })
+        .transpose()?;
+    let percent = get("percent")
+        .map(|v| {
+            v.parse::<f64>()
+                .map_err(|_| bad(format!("percent 要是数：{v}")))
+        })
+        .transpose()?;
+    let text = match (bytes, percent) {
+        (Some(b), Some(p)) => format!("{b},{p}%"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(p)) => format!("{p}%"),
+        (None, None) => "0".into(),
+    };
+    Reserve::parse(&text).map_err(bad)
+}
+
+/// 一层保留空间的设置：`{"bytes": 字节数或 null, "percent": 百分比或 null}`。
+fn reserve_json(r: &Reserve) -> String {
+    json::object(&[
+        ("bytes", json::opt_u64(r.bytes)),
+        (
+            "percent",
+            r.percent.map_or("null".into(), |p| p.to_string()),
+        ),
+    ])
+}
+
 fn need_post(req: &Request) -> Result<(), (u16, String)> {
     if req.method == "POST" {
         Ok(())
@@ -523,6 +560,44 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 json::object(&[
                     ("lost", removed.lost.to_string()),
                     ("quarantined", removed.quarantined.to_string()),
+                ]),
+            ))
+        }
+        "/api/location/reserve" => {
+            need_post(req)?;
+            // inherit=1：去掉这个存储位置自己的设置，沿用文件系统级的。
+            let setting = if flag(req, "inherit")? {
+                None
+            } else {
+                Some(reserve_param(req)?)
+            };
+            locations::set_reserve(&svc.meta, param(req, "name")?, setting).map_err(fs_err)?;
+            svc.live.invalidate();
+            Ok(ok())
+        }
+        "/api/fs/reserve" => {
+            if req.method == "POST" {
+                // builtin=1：去掉文件系统级的设置，用内置默认。
+                let setting = if flag(req, "builtin")? {
+                    None
+                } else {
+                    Some(reserve_param(req)?)
+                };
+                filestore_core::reserve::set_global(&svc.meta, setting).map_err(fs_err)?;
+                svc.live.invalidate();
+            }
+            let global = filestore_core::reserve::global(&svc.meta).map_err(fs_err)?;
+            Ok(Response::json(
+                200,
+                json::object(&[
+                    (
+                        "setting",
+                        global.map_or("null".into(), |r| reserve_json(&r)),
+                    ),
+                    (
+                        "builtin",
+                        reserve_json(&filestore_core::reserve::BUILTIN_RESERVE),
+                    ),
                 ]),
             ))
         }
@@ -900,6 +975,7 @@ fn status(svc: &Services) -> Response {
 
 fn locations_json(svc: &Services) -> String {
     let records = locations::list(&svc.meta).unwrap_or_default();
+    let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
@@ -924,6 +1000,9 @@ fn locations_json(svc: &Services) -> String {
             .find(|(n, _)| *n == r.name)
             .map(|(_, p)| p.clone());
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
+        let (_, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
+        // 和存储位置视图同一个判断：可用空间不高于保留空间。
+        let reserve_hit = reserve > 0 && free.is_some_and(|f| f <= reserve);
         let last_error = health.as_ref().and_then(|h| h.last_error());
         let tags: Vec<String> = r
             .tags
@@ -975,6 +1054,15 @@ fn locations_json(svc: &Services) -> String {
             ),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
+            // 保留空间：生效的字节数（0 是不保留），来自哪一层，这个存储位置自己的设置，
+            // 是否已经触到。
+            ("reserve", reserve.to_string()),
+            ("reserve_from", json::string(layer.name())),
+            (
+                "reserve_setting",
+                r.reserve.map_or("null".into(), |x| reserve_json(&x)),
+            ),
+            ("reserve_hit", reserve_hit.to_string()),
             (
                 "error",
                 last_error
