@@ -93,6 +93,31 @@ fn parse_query(q: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// 表单编码（`application/x-www-form-urlencoded`）的请求体最长多少字节。
+const MAX_FORM: u64 = 1 << 20;
+
+/// 读出表单编码的请求体：按出现的顺序，同一个键可以出现几次。整组一起保存的设置放在请求体里
+/// （见 `AGENTS.md` 的网页接口约定）。
+pub fn read_form(req: &mut Request) -> Result<Vec<(String, String)>, (u16, String)> {
+    if req.body_len > MAX_FORM {
+        return Err((413, "请求体太大".into()));
+    }
+    let mut body = String::new();
+    req.body
+        .by_ref()
+        .take(MAX_FORM)
+        .read_to_string(&mut body)
+        .map_err(|_| (400, "请求体要是 UTF-8 的表单编码".to_string()))?;
+    Ok(body
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect())
+}
+
 /// 读一个请求；格式不对返回 `Err(要回的状态码)`。
 pub fn read_request(stream: &TcpStream) -> Result<Request, u16> {
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();

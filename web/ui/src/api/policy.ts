@@ -1,65 +1,156 @@
 import { get, post } from '../api'
 
 /**
- * 文件系统级的放置策略（`/api/policy`）：整个文件系统一个，所有文件都用它。
- * 按文件标签的绑定、起了名字的副本要求后端还没有。备用存储位置也在这里读写。
+ * 放置设置（`/api/policy`）：起了名字的副本要求、按文件标签的绑定、文件系统级设置、备用存储位置。
+ * 副本要求和绑定用编号互相引用；改动经 `/api/policy/change` 先预览、再保存，保存时带上读出时的版本号。
  */
-export interface FsPolicy {
-  /** 预期位置：每个 object 在任意存储位置上存几份持久副本。 */
-  copies: number
-  /** 分散键：这个标签取值相同的存储位置至多放一份；没有就是 null。 */
-  spread: string | null
-  /** 保底份数。 */
-  minCopies: number
-  /** 保底份数的计数键：这个标签相同的存储位置只算一份；null 是按存储位置计。 */
-  countBy: string | null
-  /** 写入时同时写几份持久副本：数字，或 all（预期位置的全部）。 */
-  concurrentCopies: number | 'all'
-  /** 读缓存、写缓存放在哪些存储位置，写成“键=值”；不用就是 null。 */
-  readCache: string | null
-  writeCache: string | null
-  /** 缓存副本的有效期（秒），读缓存和写缓存共用。 */
-  cacheTtl: number
-  /** 备用存储位置，写成“键=值,键=值”；不用就是 null。它是文件系统级的设置，不属于策略。 */
+
+export interface ApiClause {
+  /** 份数，或 all（符合条件的每个存储位置各一份）。 */
+  count: number | 'all'
+  /** 存储位置条件，写成 键=值,键=值；空表示任意存储位置。 */
+  selector: string
+  spreadBy: string | null
+  /** 条件现在匹配到的存储位置的名字。 */
+  matched: string[]
+}
+
+export interface ApiRequirement {
+  id: number
+  name: string
+  clauses: ApiClause[]
+  /** 被哪些地方引用，例如“第 2 条 · 预期位置”。 */
+  usedBy: string[]
+}
+
+/** 策略的几个部分：没有给出的是 null。副本要求写编号。 */
+export interface ApiParts {
+  expectedPlacement: number | null
+  minCopies: { copies: number; countBy: string | null } | null
+  read: { cache: number | null; ttl: number } | null
+  write: { concurrentCopies: number | 'all'; cache: number | null; ttl: number } | null
+}
+
+export interface ApiBinding {
+  id: number
+  condition: { key: string; value: string }[]
+  parts: ApiParts
+  /** 命中的普通文件数：符合条件、而且前面的绑定没有先命中。 */
+  fileCount: number
+}
+
+export interface ApiPolicy {
+  /** 读出时的版本号，保存时带上；这期间设置被别处改过时保存被拒绝。 */
+  version: string
+  requirements: ApiRequirement[]
+  bindings: ApiBinding[]
+  fsLevel: ApiParts
+  /** 一条绑定都没命中的普通文件数。 */
+  fsLevelFileCount: number
+  /** 备用存储位置，写成 键=值,键=值；不用就是 null。它是文件系统级的设置，不属于策略。 */
   fallback: string | null
-  /** 备用存储位置现在匹配到的存储位置的名字。 */
   fallbackMatched: string[]
   /** 现在有副本放在备用存储位置上的 object 数和字节数。 */
   fallbackObjectCount: number
   fallbackBytes: number
-  /** 按现在的存储位置看得出的矛盾和需要知道的后果。 */
+  /** 按现在的存储位置，文件系统级设置看得出的矛盾和需要知道的后果。 */
   warnings: { code: string; text: string }[]
 }
 
-/** 要保存的各项；空串表示不用（不分散、按存储位置计、不用缓存）。 */
-export interface FsPolicyChange {
-  copies: number
-  spread: string
-  minCopies: number
-  countBy: string
-  concurrentCopies: number | 'all'
-  readCache: string
-  writeCache: string
-  cacheTtl: number
-  fallback: string
+export interface ApiPreview {
+  /** 规划会变的普通文件数。 */
+  fileCount: number
+  /** 规划会变、但不属于任何文件的数据（例如等着回收的）。 */
+  orphanBlobCount: number
+  copyBytes: number
+  /** 要复制的数据从哪里到哪里；from 为 null 时说不出从哪里读（例如现在没有可读的副本）。 */
+  routes: { from: string | null; to: string; bytes: number }[]
+  reclaimBytes: number
+  reclaimFrom: { location: string; bytes: number }[]
+  /** 持久副本会变少的文件数和变化前后的份数；不会变少时为 null。 */
+  fewer: { files: number; from: number; to: number } | null
+  /** 放不下的存储位置：要放的字节数和现在的余量（不知道时为 null）。 */
+  short: { location: string; need: number; room: number | null }[]
+  /** 保存后看得出的矛盾，例如保底份数多于预期位置能凑出的。 */
+  conflicts: string[]
 }
 
-const query = (c: FsPolicyChange) => ({
-  copies: c.copies,
-  spread: c.spread,
-  min_copies: c.minCopies,
-  count_by: c.countBy,
-  concurrent_copies: c.concurrentCopies,
-  read_cache: c.readCache,
-  write_cache: c.writeCache,
-  cache_ttl: c.cacheTtl,
-  fallback: c.fallback,
-})
+/** 一次改动。副本要求和绑定的内容整组放在请求体里。 */
+export type PolicyChange =
+  | { op: 'create_requirement'; name: string; clauses: ApiClauseInput[] }
+  | { op: 'update_requirement'; id: number; name: string; clauses: ApiClauseInput[] }
+  | { op: 'delete_requirement'; id: number }
+  | { op: 'set_fs_level'; parts: ApiParts; fallback: string }
+  | { op: 'add_binding'; condition: string; parts: ApiParts }
+  | { op: 'update_binding'; id: number; condition: string; parts: ApiParts }
+  | { op: 'delete_binding'; id: number }
+  | { op: 'reorder_bindings'; order: number[] }
 
-export const getPolicy = () => get<FsPolicy>('/api/policy')
+export interface ApiClauseInput {
+  count: number | 'all'
+  selector: string
+  spread: string
+}
 
-/** 保存；不合理的设置被拒绝（抛出原因），提示随结果返回。 */
-export const savePolicy = (c: FsPolicyChange) => post<FsPolicy>('/api/policy', query(c))
+function partsBody(b: URLSearchParams, p: ApiParts) {
+  if (p.expectedPlacement != null) b.append('placement', String(p.expectedPlacement))
+  if (p.minCopies) {
+    b.append('min_copies', String(p.minCopies.copies))
+    b.append('count_by', p.minCopies.countBy ?? '')
+  }
+  if (p.read) {
+    b.append('read', '1')
+    b.append('read_cache', p.read.cache == null ? '' : String(p.read.cache))
+    b.append('read_ttl', String(p.read.ttl))
+  }
+  if (p.write) {
+    b.append('write', '1')
+    b.append('concurrent_copies', String(p.write.concurrentCopies))
+    b.append('write_cache', p.write.cache == null ? '' : String(p.write.cache))
+    b.append('write_ttl', String(p.write.ttl))
+  }
+}
 
-/** 只核对：返回改完会是什么样和提示，不保存；不合理时抛出原因。 */
-export const checkPolicy = (c: FsPolicyChange) => post<FsPolicy>('/api/policy', { ...query(c), check: 1 })
+function request(c: PolicyChange): { q: Record<string, string | number>; body: URLSearchParams } {
+  const body = new URLSearchParams()
+  const q: Record<string, string | number> = { op: c.op }
+  if ('id' in c) q.id = c.id
+  switch (c.op) {
+    case 'create_requirement':
+    case 'update_requirement':
+      body.append('name', c.name)
+      for (const x of c.clauses) {
+        body.append('count', String(x.count))
+        body.append('selector', x.selector)
+        body.append('spread', x.spread)
+      }
+      break
+    case 'set_fs_level':
+      partsBody(body, c.parts)
+      body.append('fallback', c.fallback)
+      break
+    case 'add_binding':
+    case 'update_binding':
+      body.append('condition', c.condition)
+      partsBody(body, c.parts)
+      break
+    case 'reorder_bindings':
+      body.append('order', c.order.join(','))
+      break
+  }
+  return { q, body }
+}
+
+export const getPolicy = () => get<ApiPolicy>('/api/policy')
+
+/** 改完会怎样：不保存；改动不合理时抛出原因。 */
+export async function previewChange(c: PolicyChange): Promise<ApiPreview> {
+  const { q, body } = request(c)
+  return (await post<{ preview: ApiPreview }>('/api/policy/change', { ...q, action: 'preview' }, body)).preview
+}
+
+/** 保存。version 是读出设置时的版本号；这期间被别处改过时被拒绝（409）。新建的副本要求和绑定的编号在 newId。 */
+export function saveChange(c: PolicyChange, version: string) {
+  const { q, body } = request(c)
+  return post<{ preview: ApiPreview; newId: number | null; policy: ApiPolicy }>('/api/policy/change', { ...q, action: 'save', version }, body)
+}

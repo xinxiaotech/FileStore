@@ -1,6 +1,6 @@
 import { cloud, oldDisk, seagate, ssd, wd8t } from './locations'
 import { REQUIREMENT_DEFS, selectorMatches } from './requirements'
-import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PolicyPreview, ReplicaRequirement } from '../model/policy'
+import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../model/policy'
 
 const GiB = 1024 ** 3
 
@@ -99,42 +99,49 @@ export const draftFs: BindingDraft = {
 }
 
 /**
- * 现在的后端给得出的：只有文件系统级设置和备用存储位置，预期位置和缓存直接填（没有起了名字的副本要求），
- * 没有绑定、新文件规则、存储形态和文件数。两份持久副本按 disk 分散，写缓存放在 SSD 上；
+ * 现在的后端给得出的：绑定、副本要求、文件系统级设置都有，但没有存储形态、绑定的“预期位置是否达成”和新文件规则。
  * 备用存储位置是网盘，现在有一些副本临时放在那里。
  */
+export const bindingsNow: BindingRow[] = bindings.map((r) => ({ id: r.id, condition: r.condition, parts: r.parts, fileCount: r.fileCount }))
+
 export const fsLevelNow: FsLevelSettings = {
-  parts: { placement: '2 份，任意存储位置，按 disk 分散', minCopies: '1 份', read: '不建缓存', write: '同时写全部；写缓存 media=ssd · 7 天' },
-  fromBuiltin: ['minCopies', 'read'],
+  parts: { placement: fsLevel.parts.placement, minCopies: fsLevel.parts.minCopies, read: fsLevel.parts.read, write: fsLevel.parts.write },
+  fromBuiltin: ['minCopies', 'write'],
   builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' },
+  fileCount: fsLevel.fileCount,
   fallback: { selector: 'media=cloud', matched: ['网盘'] },
   onFallback: { objectCount: 312, bytes: 2.1 * 1024 ** 3 },
 }
 
-/** 现在的后端：编辑文件系统级设置，把同时写的持久副本改成 0 份（只写写缓存）。 */
-export const draftFsNow: BindingDraft = {
-  ...draftRecording,
-  condition: [],
-  setPlacement: true,
-  placement: '',
-  setMinCopies: false,
-  minCopies: 1,
-  countBy: '',
-  setRead: false,
-  readCache: '',
-  readTtl: { value: 7, unit: 'day' },
-  setWrite: true,
-  concurrentCopies: 0,
-  writeCache: '',
-  setForm: false,
-  fallback: 'media=cloud',
-  inline: { copies: 2, spreadBy: 'disk', readCache: '', writeCache: 'media=ssd', readCacheMatched: [], writeCacheMatched: ['内置 SSD'] },
+/** 第 3 条（原始录像，只设了读策略）上移到第 2 条（重要度=高，没设读策略）前面：两条设置的部分不重叠，换顺序不影响任何文件。 */
+export const pendingMove: PendingChange = {
+  title: '第 3 条上移',
+  preview: { fileCount: 0, copyBytes: 0, moves: [], reclaimBytes: 0, reclaimFrom: [], space: null },
 }
 
-/** 上面那份设置保存前的提示：写入只落在写缓存上，有一段时间没有持久副本。 */
-export const draftFsNowNotes: DraftNote[] = [
-  { kind: 'warn', text: '写入时只写写缓存：写缓存写成就算写好，这时还没有持久副本，要等后台复制完。这段时间里写缓存所在的存储位置坏了，刚写的数据就没了。' },
-]
+/** 删除第 2 条（重要度=高 → 异地）：这些文件改用文件系统级的“保留”，网盘上的一份会被回收。 */
+export const pendingDelete: PendingChange = {
+  title: '删除第 2 条绑定',
+  preview: {
+    fileCount: 20312,
+    copyBytes: 0,
+    moves: [],
+    reclaimBytes: 3.4 * 1024 * GiB,
+    reclaimFrom: ['网盘'],
+    fewerCopies: '这 20,312 个文件的持久副本会从 3 份减到 2 份，多出的一份会被回收。',
+    space: null,
+  },
+}
+
+/** 给“异地”加上一份放在 SSD 上：用它的第 2 条绑定命中的文件都要往 SSD 复制一份，SSD 放不下。 */
+export const requirementPreview: PolicyPreview = {
+  fileCount: 20312,
+  copyBytes: 3.4 * 1024 * GiB,
+  moves: ['外置盘 Seagate-4T → 内置 SSD'],
+  reclaimBytes: 0,
+  reclaimFrom: [],
+  space: { ok: false, text: '不足 · 内置 SSD 剩 410 GiB，还差约 3.0 TiB' },
+}
 
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存；凑不够的部分靠写缓存和备用存储位置，都没有时写入会失败。 */
 export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: 2, countBy: 'disk' }

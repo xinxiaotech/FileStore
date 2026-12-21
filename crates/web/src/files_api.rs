@@ -9,7 +9,7 @@ use filestore_core::data::{
 };
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Ctx, Fs, Ino, Kind, RenameFlags};
+use filestore_core::naming::{Attr, Ctx, Entry, Fs, Ino, Kind, RenameFlags, TagOrigin};
 use filestore_core::placement::Count;
 use filestore_core::storage::LocationId;
 
@@ -340,7 +340,126 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
     }
     fields.push(("placement", placement));
     fields.push(("structure", structure));
+    fields.push(("file_tags", tags_json(svc, attr.ino)?));
+    fields.push((
+        "policy",
+        if attr.kind == Kind::File {
+            policy_json(svc, attr.ino)?
+        } else {
+            "null".into()
+        },
+    ));
     Ok(Response::json(200, json::object(&fields)))
+}
+
+/// 文件标签和各自的来源。
+fn tags_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
+    let tags = svc.fs.tags(&svc.fs.admin_ctx(), ino).map_err(fs_err)?;
+    Ok(json::array(
+        tags.iter()
+            .map(|t| {
+                json::object(&[
+                    ("key", json::string(&t.key)),
+                    ("value", json::string(&t.value)),
+                    ("entry", json::string(t.source.entry.code())),
+                    ("source_name", json::string(&t.source.name)),
+                    ("note", json::string(&t.source.note)),
+                    ("at", t.source.at.0.to_string()),
+                ])
+            })
+            .collect(),
+    ))
+}
+
+/// 这个文件的策略：各部分的值写成一句话，以及来自哪里（第几条绑定、文件系统级设置、内置默认）。
+fn policy_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
+    use filestore_core::policy_store::{self, Part, PartOrigin};
+    let tags: filestore_core::placement::Tags = svc
+        .fs
+        .tags(&svc.fs.admin_ctx(), ino)
+        .map_err(fs_err)?
+        .into_iter()
+        .map(|t| (t.key, t.value))
+        .collect();
+    let config = policy_store::config(&svc.meta).map_err(fs_err)?;
+    let resolved = config.resolve(&tags).map_err(fs_err)?;
+    let parts = Part::ALL
+        .iter()
+        .zip(resolved.origins)
+        .map(|(part, origin)| {
+            let (kind, number, condition, text) = match origin {
+                PartOrigin::Binding(i, _) => {
+                    let b = &config.bindings[i];
+                    (
+                        "binding",
+                        (i + 1).to_string(),
+                        json::string(&policy_store::condition_text(&b.condition)),
+                        policy_store::part_text(&config, &b.parts, *part),
+                    )
+                }
+                PartOrigin::FsLevel => (
+                    "fs_level",
+                    "null".into(),
+                    "null".into(),
+                    policy_store::part_text(&config, &config.fs_level, *part),
+                ),
+                PartOrigin::Builtin => ("builtin", "null".into(), "null".into(), None),
+            };
+            let text = text.unwrap_or_else(|| policy_store::builtin_part_text(*part).into());
+            json::object(&[
+                ("part", json::string(part.code())),
+                ("text", json::string(&text)),
+                ("from", json::string(kind)),
+                ("binding_number", number),
+                ("binding_condition", condition),
+            ])
+        })
+        .collect();
+    Ok(json::array(parts))
+}
+
+/// 整组替换一个文件的标签：`POST /api/file/tags?path=…&entry=web|api`，请求体（表单编码）里
+/// 每个 `tag` 是一条 `键=值`，另有来源的 `name`、`note`。没给 `entry` 按别的程序调用接口算。
+pub(crate) fn set_tags(svc: &Services, req: &mut Request) -> R {
+    need_post(req)?;
+    let (_, attr) = file_at(svc, req)?;
+    let entry = match req.query.get("entry").map(String::as_str) {
+        None | Some("api") => Entry::Api,
+        Some("web") => Entry::Web,
+        Some(v) => return Err(bad(format!("entry 只能是 web 或 api：{v}"))),
+    };
+    let form = crate::http::read_form(req)?;
+    let get = |key: &str| {
+        form.iter()
+            .find(|(k, _)| k == key)
+            .map_or(String::new(), |(_, v)| v.clone())
+    };
+    let mut tags = Vec::new();
+    for (k, v) in &form {
+        if k != "tag" {
+            continue;
+        }
+        let (key, value) = v
+            .split_once('=')
+            .ok_or_else(|| bad(format!("标签要写成 键=值：{v}")))?;
+        tags.push((key.to_string(), value.to_string()));
+    }
+    let origin = TagOrigin {
+        entry,
+        name: get("name"),
+        note: get("note"),
+    };
+    let changed = svc
+        .fs
+        .replace_tags(&svc.fs.admin_ctx(), attr.ino, &tags, &origin)
+        .map_err(fs_err)?;
+    Ok(Response::json(
+        200,
+        json::object(&[
+            ("changed", changed.to_string()),
+            ("file_tags", tags_json(svc, attr.ino)?),
+        ]),
+    ))
 }
 
 /// 一个 tile 的细节：slice 的叠层、指向的 object 和各自的副本（含最后核对时间）。

@@ -354,6 +354,16 @@ pub fn clauses_text(clauses: &[ReplicaRequirementClause]) -> String {
         .join("；")
 }
 
+/// 内置默认的各部分写成一句话，写法同 [`part_text`]。
+pub fn builtin_part_text(part: Part) -> &'static str {
+    match part {
+        Part::ExpectedPlacement => "1 份，放在任意存储位置",
+        Part::MinCopies => "1 份，按存储位置计",
+        Part::Read => "读缓存 不用",
+        Part::Write => "同时写持久副本 全部；写缓存 不用",
+    }
+}
+
 /// 策略的一个部分写成一句话（没有给出时 `None`）：引用的副本要求写名字和条目。
 pub fn part_text(config: &PolicyConfig, parts: &PolicyParts, part: Part) -> Option<String> {
     let req = |id: RequirementId| match config.requirement(id) {
@@ -1160,7 +1170,8 @@ pub fn set_fallback(meta: &Meta, value: &str) -> Result<Option<String>, DataErro
             "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
             params![FALLBACK_KEY, v.clone().unwrap_or_default()],
         )?;
-        Ok(())
+        // 和策略的其他设置一样，改了尽快全量调和。
+        crate::data::request_full_reconcile(c)
     })?;
     Ok(v)
 }
@@ -1181,8 +1192,9 @@ pub struct Warning {
 
 // ---- 简单写法 ----
 //
-// 命令行 `fs policy` 和网页接口 `/api/policy` 原来的写法：预期位置是“任意存储位置上存几份”，
-// 缓存是一个 `标签=值`，两个缓存共用一个有效期。保存时换成引用自动生成的副本要求。
+// 文件系统级设置的一种简写：预期位置是“任意存储位置上存几份”，缓存是一个 `标签=值`，两个
+// 缓存共用一个有效期。保存时换成引用自动生成的副本要求。`maintain status` 的一行说明、性能
+// 测试的程序和测试用它；命令行和网页接口改用副本要求和策略的各部分。
 
 /// 文件系统级设置的简单写法。
 #[derive(Clone, Debug, PartialEq, Eq)]

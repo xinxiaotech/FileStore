@@ -265,23 +265,17 @@ fn edit_parts(
     Ok(())
 }
 
-/// 内置默认的各部分，给人看的写法。
-fn builtin_text(part: Part) -> &'static str {
-    match part {
-        Part::ExpectedPlacement => "1 份，放在任意存储位置",
-        Part::MinCopies => "1 份，按存储位置计",
-        Part::Read => "读缓存 不用",
-        Part::Write => "同时写持久副本 全部；写缓存 不用",
-    }
-}
-
 /// 文件系统级设置，没设置的部分写出内置默认。
 fn print_fs_level(config: &PolicyConfig, fallback: Option<&str>) {
     println!("文件系统级设置：");
     for part in Part::ALL {
         match policy_store::part_text(config, &config.fs_level, part) {
             Some(t) => println!("  {}：{t}", part.label()),
-            None => println!("  {}：{}（内置默认）", part.label(), builtin_text(part)),
+            None => println!(
+                "  {}：{}（内置默认）",
+                part.label(),
+                policy_store::builtin_part_text(part)
+            ),
         }
     }
     println!("  备用存储位置：{}", fallback.unwrap_or("不用"));
@@ -533,10 +527,11 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
             if before.bindings.is_empty() {
                 println!("还没有绑定：所有文件都用文件系统级设置");
             }
-            let hits = policy_preview::binding_hits(meta, &before).map_err(err)?;
+            let (hits, unmatched) = policy_preview::binding_hits(meta, &before).map_err(err)?;
             for (i, b) in before.bindings.iter().enumerate() {
                 print_binding(&before, i, b, hits.get(i).copied());
             }
+            println!("一条都没命中、全部用文件系统级设置的文件：{unmatched} 个");
             return Ok(());
         }
         BindingCommand::Add {

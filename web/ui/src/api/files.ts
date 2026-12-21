@@ -1,6 +1,7 @@
 import { ApiError, get, post, query, reportConnection } from '../api'
 import type { DownloadProblem } from '../model/fileOps'
-import type { FileDetail, FileEntry, Health } from '../model/files'
+import type { FileDetail, FileEntry, FileLabel, Health } from '../model/files'
+import type { Tag } from '../model/tag'
 import type { BlobStructure, Readable, TileDetail, TileInfo } from '../model/structure'
 import type { ReplicaCheck } from '../model/verify'
 import { clauseText } from '../views/clause'
@@ -128,6 +129,10 @@ interface ApiFile {
     fallbackObjectCount: number
     fallbackReason: { kind: 'by_configuration' | 'unavailable' | 'settled'; locations: string[] } | null
   } | null
+  /** 文件标签和来源：entry 是 mount、web、cli、api。 */
+  fileTags: ApiFileTag[]
+  /** 策略各部分的值和来源；不是普通文件时是 null。 */
+  policy: { part: 'expected_placement' | 'min_copies' | 'read' | 'write'; text: string; from: 'binding' | 'fs_level' | 'builtin'; bindingNumber: number | null; bindingCondition: string | null }[] | null
   structure: {
     blobId: string
     length: number
@@ -139,6 +144,22 @@ interface ApiFile {
     tiles: { index: number; sliceCount: number; readable: Readable; needsCompaction: boolean }[]
   } | null
 }
+
+interface ApiFileTag {
+  key: string
+  value: string
+  entry: 'mount' | 'web' | 'cli' | 'api'
+  sourceName: string
+  note: string
+  at: number
+}
+
+const ENTRY_LABEL: Record<ApiFileTag['entry'], FileLabel['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口' }
+const PART_LABEL = { expected_placement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
+
+/** 接口的文件标签 → 界面的形状。新文件规则还没有，标签都不是规则打的。 */
+const toLabels = (tags: ApiFileTag[]): FileLabel[] =>
+  tags.map((t) => ({ key: t.key, value: t.value, byRule: false, sourceName: t.sourceName, entry: ENTRY_LABEL[t.entry] ?? '接口', time: t.at, note: t.note }))
 
 /** 保底份数下面的一句：有副本临时放在备用存储位置上时，为什么、什么时候淘汰。 */
 function fallbackNote(objects: number, count: number, reason: { kind: 'by_configuration' | 'unavailable' | 'settled'; locations: string[] } | null): string | undefined {
@@ -155,8 +176,8 @@ function fallbackNote(objects: number, count: number, reason: { kind: 'by_config
 }
 
 /**
- * 一个文件的完整详情：放置状态、副本所在的存储位置、存储结构。
- * 文件标签和策略各部分的来源接口还没有，不给，视图在那里标“未实现”。
+ * 一个文件的完整详情：放置状态、副本所在的存储位置、存储结构、文件标签和策略各部分的来源。
+ * 存储形态后端还没有，策略里不列这一部分。
  */
 export async function getFileDetail(path: string[], now: number): Promise<FileDetail> {
   const r = await get<ApiFile>('/api/file', { path: pathOf(path) })
@@ -188,8 +209,23 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
       status: x.available ? 'online' : 'offline',
       note: [x.fallback ? '备用' : x.cache ? '缓存' : '持久', x.placedAt != null ? `放了 ${span(Math.max(0, now - x.placedAt))}` : null, x.available ? null : '暂时读不到', x.objectCount < p.objectCount ? `只有 ${x.objectCount} / ${p.objectCount} 个 object` : null].filter(Boolean).join(' · '),
     })),
+    labels: toLabels(r.fileTags),
+    policy: r.policy?.map((x) => ({
+      part: PART_LABEL[x.part],
+      value: x.text,
+      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'fs_level' ? '文件系统级设置' : '内置默认',
+    })),
     structure,
   }
+}
+
+/** 整组替换一个文件的标签，来源记成网页；note 是这次改动的说明。返回改完的标签。 */
+export async function setLabels(path: string[], labels: Tag[], note: string): Promise<FileLabel[]> {
+  const body = new URLSearchParams()
+  for (const t of labels) body.append('tag', `${t.key}=${t.value}`)
+  body.append('note', note)
+  const r = await post<{ changed: boolean; fileTags: ApiFileTag[] }>('/api/file/tags', { path: pathOf(path), entry: 'web' }, body)
+  return toLabels(r.fileTags)
 }
 
 interface ApiTile {

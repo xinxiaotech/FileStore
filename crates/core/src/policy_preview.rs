@@ -372,10 +372,15 @@ fn changes(
     Ok(v)
 }
 
-/// 每条绑定的条件命中多少个普通文件（不论前面的绑定是否已经给出了各部分），按绑定的顺序。
-pub fn binding_hits(meta: &Meta, config: &PolicyConfig) -> Result<Vec<usize>, DataError> {
+/// 每条绑定的条件命中多少个普通文件（不论前面的绑定是否已经给出了各部分），按绑定的顺序；
+/// 以及一条绑定都没命中、全部用文件系统级设置的普通文件数。
+pub fn binding_hits(meta: &Meta, config: &PolicyConfig) -> Result<(Vec<usize>, usize), DataError> {
     meta.with(|c| {
         let mut tags: HashMap<i64, Tags> = HashMap::new();
+        let mut st = c.prepare("SELECT ino FROM inode WHERE blob_id IS NOT NULL")?;
+        for row in st.query_map([], |r| r.get::<_, i64>(0))? {
+            tags.insert(row?, Tags::new());
+        }
         let mut st = c.prepare(
             "SELECT t.ino, t.key, t.value FROM file_tag t
              JOIN inode i ON i.ino=t.ino WHERE i.blob_id IS NOT NULL",
@@ -391,10 +396,23 @@ pub fn binding_hits(meta: &Meta, config: &PolicyConfig) -> Result<Vec<usize>, Da
             let (ino, k, v) = row?;
             tags.entry(ino).or_default().insert(k, v);
         }
-        Ok(config
-            .bindings
-            .iter()
-            .map(|b| tags.values().filter(|t| b.matches(t)).count())
-            .collect())
+        let mut hits = vec![0; config.bindings.len()];
+        let mut unmatched = 0;
+        for t in tags.values() {
+            let mut any = false;
+            // 没有标签的文件不参与绑定。
+            if !t.is_empty() {
+                for (i, b) in config.bindings.iter().enumerate() {
+                    if b.matches(t) {
+                        hits[i] += 1;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                unmatched += 1;
+            }
+        }
+        Ok((hits, unmatched))
     })
 }
