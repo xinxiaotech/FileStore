@@ -129,6 +129,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             min_copies,
             count_by,
             concurrent_copies,
+            fallback,
         } => {
             let meta = open_meta(db, true)?;
             let change = policy_store::Change {
@@ -140,6 +141,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 read_cache,
                 write_cache,
                 cache_ttl,
+                fallback,
             };
             if change.is_empty() {
                 println!(
@@ -158,7 +160,8 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 problems: Vec::new(),
             };
             let view = locations::view(&meta, &nothing_attached).map_err(|e| e.to_string())?;
-            for w in policy_store::warnings(&saved.policy(), &view) {
+            let fallback = saved.fallback_selector();
+            for w in policy_store::warnings(&saved.policy(), fallback.as_ref(), &view) {
                 println!("提示：{}", w.text);
             }
         }

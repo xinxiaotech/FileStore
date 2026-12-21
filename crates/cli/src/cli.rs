@@ -135,6 +135,11 @@ pub enum FsCommand {
         /// 0 表示只写写缓存，要先配写缓存
         #[arg(long, value_parser = parse_concurrent_copies)]
         concurrent_copies: Option<Count>,
+        /// 备用存储位置：预期位置和写缓存凑不够保底份数时（存储位置离线、写满，或按配置就不够）
+        /// 临时放副本的存储位置，写成 标签=值，几个条件用逗号分隔、全部符合才算；
+        /// 预期位置补上之后那里的副本会淘汰。空串表示不用（默认）：凑不够时写入失败
+        #[arg(long)]
+        fallback: Option<String>,
     },
 }
 

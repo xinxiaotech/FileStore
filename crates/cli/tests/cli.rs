@@ -144,6 +144,65 @@ fn count_objects(dir: &Path) -> usize {
 }
 
 #[test]
+fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disks: Vec<_> = (0..2)
+        .map(|i| dir.path().join(format!("disk{i}")))
+        .collect();
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for (i, d) in disks.iter().enumerate() {
+        std::fs::create_dir(d).unwrap();
+        let name = format!("d{i}");
+        let path = format!("path={}", d.display());
+        ok(
+            &db,
+            &[
+                "location",
+                "add",
+                &name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &path,
+            ],
+            None,
+        );
+        ok(&db, &["location", "set", &name, "--tag", "spare=y"], None);
+    }
+    // 预期位置一份、保底两份：没有备用存储位置时写入失败，错误里说没有设置。
+    let out = ok(&db, &["fs", "policy", "--min-copies", "2"], None);
+    assert!(
+        out.contains("备用存储位置 不用") && out.contains("写入会失败"),
+        "{out}"
+    );
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    let failed = run(&db, &["blob", "write", &id], Some(b"hello"));
+    assert!(!failed.status.success());
+    let why = String::from_utf8_lossy(&failed.stderr);
+    assert!(why.contains("没有设置备用存储位置"), "{why}");
+
+    // 设了备用存储位置：保存时说明副本会一直留在那里；写入成功，两块盘上各一份。
+    let out = ok(&db, &["fs", "policy", "--fallback", "spare=y"], None);
+    assert!(
+        out.contains("备用存储位置 spare=y") && out.contains("一直留在备用存储位置上"),
+        "{out}"
+    );
+    ok(&db, &["blob", "write", &id], Some(b"hello"));
+    assert_eq!((count_objects(&disks[0]), count_objects(&disks[1])), (1, 1));
+    assert_eq!(ok(&db, &["blob", "read", &id], None), "hello");
+    // 写错的不保存；空串表示不用。
+    assert!(
+        !run(&db, &["fs", "policy", "--fallback", "spare"], None)
+            .status
+            .success()
+    );
+    assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置 spare=y"));
+    let out = ok(&db, &["fs", "policy", "--fallback", ""], None);
+    assert!(out.contains("备用存储位置 不用"), "{out}");
+}
+
+#[test]
 fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");

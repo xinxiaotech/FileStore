@@ -710,6 +710,7 @@ fn policy(svc: &Services, req: &Request) -> R {
                 .get("cache_ttl")
                 .map(|v| v.parse().map_err(|_| bad("缓存有效期要是秒数")))
                 .transpose()?,
+            fallback: None,
         };
         if req.query.get("check").is_some_and(|v| v == "1") {
             previewed = Some(policy_store::preview(&svc.meta, &change).map_err(fs_err)?);
@@ -722,7 +723,8 @@ fn policy(svc: &Services, req: &Request) -> R {
         None => policy_store::load(&svc.meta).map_err(fs_err)?,
     };
     let opt = |v: &Option<String>| v.as_deref().map_or("null".into(), json::string);
-    let warnings = policy_store::warnings(&s.policy(), &svc.live.locations())
+    let fallback = s.fallback_selector();
+    let warnings = policy_store::warnings(&s.policy(), fallback.as_ref(), &svc.live.locations())
         .iter()
         .map(|w| {
             json::object(&[
