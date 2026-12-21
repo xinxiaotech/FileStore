@@ -2579,6 +2579,36 @@ fn a_cancelled_reconcile_stops_between_objects_and_a_rerun_does_the_rest() {
 }
 
 #[test]
+fn a_finished_task_reports_all_units_done() {
+    use crate::tasks::{Kind, execute};
+    let m = Multi::new(3, copies(1));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdefghij").unwrap();
+    m.flush(id).unwrap();
+    let objects = m.replicas().len();
+    m.set_policy(copies(2));
+    // 每份之前报一次，做完再报一次：最后看到的是全部做完。
+    let mut seen = Vec::new();
+    execute(&m.layer, Kind::Reconcile, &mut |done, total| {
+        seen.push((done, total));
+        true
+    })
+    .unwrap();
+    assert_eq!(seen.len(), objects + 1);
+    assert_eq!(seen.last(), Some(&(objects, objects)));
+    // 被取消的停在取消的地方。
+    m.set_policy(copies(3));
+    let mut seen = Vec::new();
+    let r = execute(&m.layer, Kind::Reconcile, &mut |done, total| {
+        seen.push((done, total));
+        done < 1
+    })
+    .unwrap();
+    assert!(r.cancelled());
+    assert_eq!(seen.last(), Some(&(1, objects)));
+}
+
+#[test]
 fn a_cancelled_reclaim_leaves_the_rest_of_the_records_for_next_time() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();

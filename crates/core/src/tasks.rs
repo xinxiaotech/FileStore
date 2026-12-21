@@ -402,18 +402,29 @@ impl Tasks {
 }
 
 /// 执行一个任务：每处理一份之前调用 `progress(已处理的份数, 总数)`，它返回假时在下一个取消点停下。
+/// 做完（没有被取消）时再调用一次 `progress(总数, 总数)`，进度停在全部做完。
 pub fn execute(
     layer: &DataLayer,
     kind: Kind,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Report, DataError> {
-    Ok(match kind {
-        Kind::Reconcile => Report::Reconcile(layer.reconcile_with(progress)?),
-        Kind::Reclaim => Report::Reclaim(layer.reclaim_with(progress)?),
-        Kind::Evict => Report::Evict(layer.evict_expired_with(progress)?),
-        Kind::Check => Report::Check(layer.check_with(false, progress)?),
-        Kind::Repair => Report::Repair(layer.check_with(true, progress)?),
-    })
+    let mut total = None;
+    let mut track = |done, n| {
+        total = Some(n);
+        progress(done, n)
+    };
+    let report = match kind {
+        Kind::Reconcile => Report::Reconcile(layer.reconcile_with(&mut track)?),
+        Kind::Reclaim => Report::Reclaim(layer.reclaim_with(&mut track)?),
+        Kind::Evict => Report::Evict(layer.evict_expired_with(&mut track)?),
+        Kind::Check => Report::Check(layer.check_with(false, &mut track)?),
+        Kind::Repair => Report::Repair(layer.check_with(true, &mut track)?),
+    };
+    if let (Some(n), false) = (total, report.cancelled()) {
+        // 做完了，这时要求取消已经不起作用。
+        progress(n, n);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
