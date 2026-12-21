@@ -810,3 +810,60 @@ fn a_drain_keeps_a_replica_whose_only_target_is_full() {
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
     m.check_consistent().unwrap();
 }
+
+/// 像常驻进程那样调和、淘汰、回收 `rounds` 轮（每轮过十分钟），返回这期间新建的副本数和
+/// 去掉的副本数（调和移除的加上淘汰的）。
+fn settle(m: &Multi, rounds: usize) -> (usize, usize) {
+    let (mut copied, mut dropped) = (0, 0);
+    for _ in 0..rounds {
+        m.clock.advance(Duration::from_secs(600));
+        let r = m.layer.reconcile().unwrap();
+        copied += r.copied;
+        dropped += r.removed;
+        dropped += m.layer.evict_expired().unwrap();
+        m.layer.reclaim().unwrap();
+    }
+    (copied, dropped)
+}
+
+#[test]
+fn cancelling_a_drain_and_draining_again_with_fallback_moves_nothing_twice() {
+    // 详情里教的做法：不用备用存储位置的排空停住之后，取消排空、勾着再排空一次。取消期间
+    // 调和照常进行，不能把留着的副本搬来搬去：每份只搬一次。
+    //
+    // 一、受保护的缓存副本：预期位置在 0、1 里挑一份，保底 2 份，备用存储位置是 2。
+    let m = setup(3, expected(1, 2), &[0, 1], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let from = *placed(&m)[0].iter().find(|&&i| i != 2).unwrap();
+    let other = 1 - from;
+    drain(&m, from, false);
+    // 持久副本搬到另一个预期位置，排空中的那份转成受保护的缓存副本，多余的备用副本淘汰。
+    assert_eq!(settle(&m, 12), (1, 1));
+    assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);
+    assert_eq!(m.layer.protected_on(lid(from)).unwrap().0, 1);
+    m.edit_location(from, |l| l.desired = DesiredState::Enabled);
+    assert_eq!(settle(&m, 12), (0, 0), "取消排空之后什么都不该动");
+    assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);
+    drain(&m, from, true);
+    assert_eq!(settle(&m, 12), (1, 1));
+    assert_eq!(placed(&m), vec![BTreeSet::from([other, 2])]);
+    assert_eq!(settle(&m, 12), (0, 0));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+
+    // 二、预期位置放不下的持久副本：预期位置两份（0、1），保底 2 份，备用存储位置是 2。
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    drain(&m, 0, false);
+    assert_eq!(settle(&m, 12), (0, 0));
+    m.edit_location(0, |l| l.desired = DesiredState::Enabled);
+    assert_eq!(settle(&m, 12), (0, 0), "取消排空之后什么都不该动");
+    drain(&m, 0, true);
+    assert_eq!(settle(&m, 12), (1, 1));
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    assert_eq!(settle(&m, 12), (0, 0));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
