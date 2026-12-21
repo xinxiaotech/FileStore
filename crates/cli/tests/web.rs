@@ -1815,8 +1815,18 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     assert!(body.contains("存储位置 d1 触到保留空间"), "{body}");
     let status = get("/api/status");
     assert!(status.contains("\"capacity_free\":0"), "{status}");
-    // 存储位置自己的设置：不保留（两个都不给），整体替换文件系统级的。
-    assert_eq!(post("/api/location/reserve?name=d1").0, 200);
+    // 两个都不给不算“不保留”：拒绝，免得漏了参数的请求把保留空间去掉。
+    for target in [
+        "/api/location/reserve?name=d1",
+        "/api/location/reserve?name=d1&bytes=&percent=",
+        "/api/fs/reserve",
+    ] {
+        let (c, body) = post(target);
+        assert_eq!(c, 400, "{target}: {body}");
+    }
+    assert!(get("/api/locations").contains("\"reserve_from\":\"global\""));
+    // 存储位置自己的设置：不保留（明说 bytes=0），整体替换文件系统级的。
+    assert_eq!(post("/api/location/reserve?name=d1&bytes=0").0, 200);
     let locs = get("/api/locations");
     assert!(
         locs.contains("\"reserve\":0,\"reserve_from\":\"location\",\"reserve_setting\":{\"bytes\":0,\"percent\":null},\"reserve_hit\":false"),

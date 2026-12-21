@@ -410,8 +410,8 @@ pub(crate) fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
     }
 }
 
-/// 保留空间的一层设置：`bytes`（字节数）和 `percent`（占总空间的百分比）都可以不给，
-/// 都不给或都是 0 表示不保留。
+/// 保留空间的一层设置：`bytes`（字节数）和 `percent`（占总空间的百分比）至少给一个，
+/// 都给时取较大者；不保留要明说（`bytes=0`）。两个都不给的拒绝：漏了参数不能当成不保留。
 fn reserve_param(req: &Request) -> Result<Reserve, (u16, String)> {
     let get = |name: &str| req.query.get(name).filter(|v| !v.is_empty());
     let bytes = get("bytes")
@@ -430,7 +430,11 @@ fn reserve_param(req: &Request) -> Result<Reserve, (u16, String)> {
         (Some(b), Some(p)) => format!("{b},{p}%"),
         (Some(b), None) => b.to_string(),
         (None, Some(p)) => format!("{p}%"),
-        (None, None) => "0".into(),
+        (None, None) => {
+            return Err(bad(
+                "要给 bytes 或 percent（不保留写 bytes=0）；改回沿用、用内置默认分别用 inherit=1、builtin=1",
+            ));
+        }
     };
     Reserve::parse(&text).map_err(bad)
 }

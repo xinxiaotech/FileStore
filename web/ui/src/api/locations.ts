@@ -67,12 +67,11 @@ export function toReserve(r: ApiReserve): Reserve {
   }
 }
 
-/** 表单里的保留空间 → 接口的参数（没填的不带；两个都没填是不保留）。 */
+/** 表单里的保留空间 → 接口的参数（没填的不带；两个都没填是不保留，明说 bytes=0，接口不收两个都不带的）。 */
 export function reserveQuery(r: Reserve): { bytes?: number; percent?: number } {
-  return {
-    bytes: r.size.value == null ? undefined : Math.round(r.size.value * UNIT_BYTES[r.size.unit]),
-    percent: r.percent ?? undefined,
-  }
+  const bytes = r.size.value == null ? undefined : Math.round(r.size.value * UNIT_BYTES[r.size.unit])
+  const percent = r.percent ?? undefined
+  return bytes == null && percent == null ? { bytes: 0 } : { bytes, percent }
 }
 
 /**
