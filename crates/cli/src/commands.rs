@@ -451,7 +451,7 @@ pub(crate) fn print_tasks(
                 c.lost
             );
             if c.repair {
-                line.push_str(&format!("；修复了 {} 份", c.repaired));
+                line.push_str(&format!("；隔离了 {} 份", c.repaired));
             }
             if !c.unreachable_at.is_empty() {
                 let at: Vec<&str> = c
