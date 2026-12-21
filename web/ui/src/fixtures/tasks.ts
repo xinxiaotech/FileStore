@@ -140,6 +140,12 @@ export const tasksPaused: FullTasks = {
   repairPaused: [{ location: '网盘', missing: 12_480, corrupt: 0 }],
 }
 
+/** 网盘暂停时丢失的副本都已经没有记录了（文件被删除），只剩 3 份暂缓修复的损坏副本。 */
+export const tasksPausedCorruptOnly: FullTasks = {
+  ...tasksPaused,
+  repairPaused: [{ location: '网盘', missing: 0, corrupt: 3 }],
+}
+
 /** 加速模式已开：延迟落盘。 */
 export const tasksBoosted: FullTasks = {
   ...tasksIdle,

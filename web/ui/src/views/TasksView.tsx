@@ -129,8 +129,17 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
               {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow.toLocaleString()} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
               {paused.map((p) => (
                 <Note kind="warn" key={p.location}>
-                  <b>{`${p.location} 一次丢失了 ${p.missing.toLocaleString()} 份副本，已暂停对它的自动修复。`}</b>
-                  {`一次丢这么多，多半是这个存储位置的路径、挂载或账号出了问题，不是数据真没了。它上面这些副本${p.corrupt > 0 ? `（另有 ${p.corrupt.toLocaleString()} 份损坏的）` : ''}现在没有隔离，也不会从别处补，相关的 object 也不因此判为丢失。先检查这个存储位置，修好后重新检查；确认真的丢了，再照常修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。`}
+                  {p.missing > 0 ? (
+                    <>
+                      <b>{`${p.location} 一次丢失了 ${p.missing.toLocaleString()} 份副本，已暂停对它的自动修复。`}</b>
+                      {`一次丢这么多，多半是这个存储位置的路径、挂载或账号出了问题，不是数据真没了。它上面这些副本${p.corrupt > 0 ? `（另有 ${p.corrupt.toLocaleString()} 份损坏的）` : ''}现在没有隔离，也不会从别处补，相关的 object 也不因此判为丢失。先检查这个存储位置，修好后重新检查；确认真的丢了，再照常修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。`}
+                    </>
+                  ) : (
+                    <>
+                      <b>{`${p.location} 的自动修复仍然暂停着，它上面 ${p.corrupt.toLocaleString()} 份损坏的副本没有隔离。`}</b>
+                      {'它之前一次丢失了大量副本，因此暂停了自动修复；当时丢失的那些副本已经没有记录了，剩下这些损坏的副本也不会从别处补。重新检查一次，会按那次的结果重新判定；不想等检查，可以照常修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。'}
+                    </>
+                  )}
                   <div className="row" style={{ marginTop: 8 }}>
                     <button type="button" className="btn" onClick={() => onResumeRepair(p.location)}>{`照常修复 ${p.location}`}</button>
                   </div>
