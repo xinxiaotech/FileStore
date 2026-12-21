@@ -153,6 +153,11 @@ fn browse_upload_download_delete_and_guard_rails() {
         listing.contains("\"health\":{\"state\":\"ok\",\"need\":1,\"have\":1,\"unavailable\":0"),
         "{listing}"
     );
+    // 保底份数：要求 1 份，有 1 份，没有靠缓存副本。
+    assert!(
+        listing.contains("\"min_copies\":{\"required\":1,\"have\":1,\"cache\":0}"),
+        "{listing}"
+    );
     // 文件详情：放置状态、副本所在的存储位置、存储结构（5000 字节、tile 1024 字节，5 个 tile）。
     let file = "/api/file?path=/docs/%E4%B8%AD%20x.bin";
     let (c, detail) = http(&addr, "GET", file, &[], b"");
@@ -164,6 +169,8 @@ fn browse_upload_download_delete_and_guard_rails() {
         "\"readable\":\"all\"",
         "\"location\":\"d1\"",
         "\"needed\":1,\"have\":1,\"available\":1",
+        "\"min_copies\":{\"required\":1,\"count_by\":null,\"have\":1,\"cache\":0}",
+        "\"protected_cache_object_count\":0",
         "\"index\":4,\"slice_count\":1",
     ] {
         assert!(detail.contains(want), "缺少 {want}：{detail}");
@@ -603,6 +610,119 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     assert_eq!(http(&addr, "GET", "/api/ls?path=/docs", &[], b"").0, 404);
     assert_eq!(http(&addr, "POST", "/api/delete?path=/", &[X], b"").0, 400);
+}
+
+#[test]
+fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    for (name, tier) in [("d1", "hdd"), ("d2", "ssd")] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        cli(
+            &db,
+            &[
+                "location",
+                "add",
+                name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", disk.display()),
+            ],
+        );
+        cli(
+            &db,
+            &["location", "set", name, "--tag", &format!("tier={tier}")],
+        );
+    }
+    // 预期位置一份，写缓存一份（在 ssd 上），保底 2 份：持久副本和写缓存的副本一起才够。
+    cli(
+        &db,
+        &[
+            "fs",
+            "policy",
+            "--copies",
+            "1",
+            "--min-copies",
+            "2",
+            "--write-cache",
+            "tier=ssd",
+        ],
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    let _server = Server(child);
+
+    let payload = vec![7u8; 500];
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &payload).0,
+        200
+    );
+    // 回报时已经有两份：一份持久副本、一份缓存副本。
+    let (_, listing) = http(&addr, "GET", "/api/ls?path=/", &[], b"");
+    let listing = String::from_utf8(listing).unwrap();
+    assert!(
+        listing.contains("\"state\":\"ok\",\"need\":1,\"have\":1")
+            && listing.contains("\"min_copies\":{\"required\":2,\"have\":2,\"cache\":1}"),
+        "{listing}"
+    );
+    let (c, detail) = http(&addr, "GET", "/api/file?path=/a.bin", &[], b"");
+    let detail = String::from_utf8(detail).unwrap();
+    assert_eq!(c, 200, "{detail}");
+    for want in [
+        "\"min_copies\":{\"required\":2,\"count_by\":null,\"have\":2,\"cache\":1}",
+        "\"protected_cache_object_count\":1",
+        "\"cache_only_object_count\":0",
+    ] {
+        assert!(detail.contains(want), "缺少 {want}：{detail}");
+    }
+    // 概况里能数出靠缓存副本才达到保底份数的 object 和它们的大小。
+    let (_, st) = http(&addr, "GET", "/api/status", &[], b"");
+    let st = String::from_utf8(st).unwrap();
+    assert!(
+        st.contains("\"protected_cache_object_count\":1")
+            && st.contains("\"protected_cache_bytes\":500")
+            && st.contains("\"cache_only_object_count\":0"),
+        "{st}"
+    );
+    // 保底降到 1 份、按 tier 计：两份副本在不同的 tier 上，仍算两份，但不再靠缓存副本。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/policy?min_copies=1&count_by=tier",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    let (_, detail) = http(&addr, "GET", "/api/file?path=/a.bin", &[], b"");
+    let detail = String::from_utf8(detail).unwrap();
+    for want in [
+        "\"min_copies\":{\"required\":1,\"count_by\":\"tier\",\"have\":2,\"cache\":1}",
+        "\"protected_cache_object_count\":0",
+    ] {
+        assert!(detail.contains(want), "缺少 {want}：{detail}");
+    }
+    let (_, st) = http(&addr, "GET", "/api/status", &[], b"");
+    let st = String::from_utf8(st).unwrap();
+    assert!(st.contains("\"protected_cache_object_count\":0"), "{st}");
 }
 
 #[test]

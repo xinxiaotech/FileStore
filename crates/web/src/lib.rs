@@ -712,6 +712,7 @@ fn policy(svc: &Services, req: &Request) -> R {
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let cache_only = svc.layer.cache_only_objects().unwrap_or_default();
+    let protected = svc.layer.protected_cache_objects().unwrap_or_default();
     let (total, free) = svc.layer.capacity();
     let locs = svc.live.locations();
     let online = locs
@@ -726,6 +727,12 @@ fn status(svc: &Services) -> Response {
             (
                 "cache_only_bytes",
                 cache_only.iter().map(|(_, s)| *s).sum::<u64>().to_string(),
+            ),
+            // 靠缓存副本才达到保底份数的 object（只有缓存副本的也在其中）。
+            ("protected_cache_object_count", protected.len().to_string()),
+            (
+                "protected_cache_bytes",
+                protected.iter().map(|(_, s)| *s).sum::<u64>().to_string(),
             ),
             ("location_count", locs.len().to_string()),
             ("online_location_count", online.to_string()),

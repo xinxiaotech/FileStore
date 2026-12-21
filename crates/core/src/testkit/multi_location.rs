@@ -1783,6 +1783,11 @@ fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locatio
     let empty = m.layer.placement_status(id).unwrap();
     assert_eq!((empty.object_count, empty.readable), (0, Readable::All));
     assert_eq!((empty.clauses[0].needed, empty.clauses[0].have), (2, 2));
+    let floor = |s: &crate::data::PlacementStatus| {
+        let m = &s.min_copies;
+        (m.required, m.have, m.cache)
+    };
+    assert_eq!(floor(&empty), (1, 1, 0));
 
     m.layer.write_at(id, 0, b"0123456789").unwrap();
     m.flush(id).unwrap();
@@ -1805,6 +1810,9 @@ fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locatio
     assert_eq!((c.needed, c.have, c.available), (2, 2, 1));
     assert_eq!(one.readable, Readable::All);
     assert!(one.unreadable_at.is_empty());
+    // 保底份数数的是保有的副本，读不读得到都算。
+    assert_eq!(floor(&ok), (1, 2, 0));
+    assert_eq!(floor(&one), (1, 2, 0));
 
     // 都离线：读不到，并指出副本在哪些存储位置上。
     m.set_offline(1, true);
@@ -1835,6 +1843,95 @@ fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locatio
         .unwrap();
     let worst = m.layer.placement_status(id).unwrap();
     assert_eq!((worst.clauses[0].needed, worst.clauses[0].have), (2, 1));
+    m.set_policy(copies_min(2, 2));
+    let worst = m.layer.placement_status(id).unwrap();
+    assert_eq!(floor(&worst), (2, 1, 0));
+    assert_eq!(worst.protected_cache_object_count, 0);
+}
+
+#[test]
+fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_cache() {
+    let floor = |m: &Multi, id: BlobId| {
+        let s = m.layer.placement_status(id).unwrap();
+        (
+            s.min_copies.required,
+            s.min_copies.have,
+            s.min_copies.cache,
+            s.protected_cache_object_count,
+        )
+    };
+    // 预期位置一份（b 盘）、写缓存一份（a 盘）一起写，保底 2 份。
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = Count::All;
+    p.min_copies = MinCopies::of(2);
+    let m = Multi::new(4, p.clone());
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    // 两份，其中一份是缓存副本；这个 object 靠它才达到保底。
+    assert_eq!(floor(&m, id), (2, 2, 1, 1));
+    let listed = m.layer.protected_cache_objects().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1, 6);
+    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(
+        m.layer.placement_status(id).unwrap().min_copies.count_by,
+        None
+    );
+
+    // 保底 1 份：持久副本自己就够，缓存副本不再受保护。
+    p.min_copies = MinCopies::of(1);
+    m.set_policy(p.clone());
+    assert_eq!(floor(&m, id), (1, 2, 1, 0));
+    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
+
+    // 保底 3 份：加上缓存副本也不够，缓存副本照样受保护。
+    p.min_copies = MinCopies::of(3);
+    m.set_policy(p.clone());
+    assert_eq!(floor(&m, id), (3, 2, 1, 1));
+    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+
+    // 按盘计、预期位置两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
+    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+        2,
+        Selector::tag("disk", "b"),
+    )];
+    p.min_copies = MinCopies::of(2).counted_by("disk");
+    m.set_policy(p.clone());
+    m.layer.reconcile().unwrap();
+    assert_eq!(roles(&m), vec![(1, 2)]);
+    assert_eq!(floor(&m, id), (2, 2, 1, 1));
+    assert_eq!(
+        m.layer.placement_status(id).unwrap().min_copies.count_by,
+        Some("disk".to_string())
+    );
+    // b 盘上的一份也变成缓存副本：它和持久副本在同一块盘上，那一份不算靠缓存副本。
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET expire_at=1 WHERE location_id=?1",
+                rusqlite::params![lid(3).0.as_slice()],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(roles(&m), vec![(2, 1)]);
+    assert_eq!(floor(&m, id), (2, 2, 1, 1));
+
+    // 只有缓存副本的 object 也算靠缓存副本达到保底；按最差的 object 报。
+    let m = Multi::new(4, cached(false, true));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    m.layer.reconcile().unwrap();
+    m.layer.write_at(id, 6, b"ghijkl").unwrap();
+    m.flush(id).unwrap();
+    // 第一个 object 有持久副本了，第二个还只有写缓存那份。
+    assert_eq!(floor(&m, id), (1, 1, 1, 1));
+    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    m.layer.reconcile().unwrap();
+    assert_eq!(floor(&m, id), (1, 2, 1, 0));
+    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
 }
 
 #[test]

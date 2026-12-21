@@ -327,6 +327,12 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     v.cache_only_count
                 ));
             }
+            let protected = o.layer.protected_cache_objects().map_or(0, |v| v.len());
+            if protected > 0 {
+                todo.push(format!(
+                    "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"
+                ));
+            }
             if v.pending_delete_count > 0 {
                 todo.push(format!(
                     "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",

@@ -9,6 +9,7 @@ use std::collections::{HashSet, VecDeque};
 
 use rusqlite::{OptionalExtension, params};
 
+use super::inspect::MinCopiesStatus;
 use super::{
     BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replica_locations, to16, ts,
 };
@@ -216,6 +217,61 @@ impl DataLayer {
             evicted += n;
         }
         Ok(evicted)
+    }
+
+    /// 靠缓存副本才达到保底份数的 object 及其大小：持久副本按计数键算不够保底份数，有缓存
+    /// 副本补着（补上之后够不够都算）。这些缓存副本受保护，过了有效期也不淘汰。只有缓存副本的
+    /// object 也在其中。
+    ///
+    /// 只看有缓存副本的 object，不扫全部；没有被引用的 object 等着被回收，不算。
+    pub fn protected_cache_objects(&self) -> Result<Vec<(ObjectId, u64)>, DataError> {
+        // (object, 大小, 所属 blob, 各副本所在的存储位置和是不是缓存副本)
+        type Row = (ObjectId, u64, BlobId, Vec<(LocationId, bool)>);
+        let candidates: Vec<Row> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, r.location_id, r.expire_at IS NOT NULL, o.stored_size,
+                        (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
+                 FROM replica r JOIN object o ON o.object_id = r.object_id
+                 WHERE r.object_id IN (SELECT object_id FROM replica WHERE expire_at IS NOT NULL)
+                 ORDER BY r.object_id, r.location_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })?;
+            let mut out: Vec<Row> = Vec::new();
+            for row in rows {
+                let (object, loc, cache, size, blob) = row?;
+                let Some(blob) = blob else {
+                    continue;
+                };
+                let object = ObjectId(to16(object)?);
+                let replica = (LocationId(to16(loc)?), cache);
+                match out.last_mut() {
+                    Some(last) if last.0 == object => last.3.push(replica),
+                    _ => out.push((object, size as u64, BlobId(to16(blob)?), vec![replica])),
+                }
+            }
+            Ok(out)
+        })?;
+        let locations = self.view.locations();
+        let mut policies: std::collections::HashMap<BlobId, MinCopies> = Default::default();
+        let mut found = Vec::new();
+        for (object, size, blob, replicas) in candidates {
+            let min = policies
+                .entry(blob)
+                .or_insert_with(|| self.policy.policy_of(blob).min_copies);
+            let (have, cache) = MinCopiesStatus::count(min, &locations, replicas);
+            if cache > 0 && have - cache < min.required() {
+                found.push((object, size));
+            }
+        }
+        Ok(found)
     }
 
     /// 只有缓存副本（没有任何持久副本）的 object 及其大小。

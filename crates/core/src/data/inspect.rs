@@ -9,7 +9,7 @@ use rusqlite::params;
 use super::compact::tile_shape;
 use super::resolve::resolve;
 use super::{BlobId, DataError, DataLayer, SliceRow, to16};
-use crate::placement::{ReplicaRequirementClause, plan};
+use crate::placement::{LocationInfo, MinCopies, ReplicaRequirementClause, plan};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一段数据现在读不读得到。只看没被遮住的部分：被遮住的 object 读不到也不影响读。
@@ -118,6 +118,39 @@ pub struct ClauseStatus {
     pub spread_key_missing: bool,
 }
 
+/// 保底份数的达成情况。blob 有多个 object 时按最差的一个算：份数最少的，
+/// 一样少时取靠缓存副本更多的。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinCopiesStatus {
+    /// 要求几份。
+    pub required: usize,
+    /// 计数键；按存储位置数时是 `None`。
+    pub count_by: Option<String>,
+    /// 现在按计数键算有几份。持久副本和缓存副本都算，所在存储位置读不到的也算。
+    pub have: usize,
+    /// 其中几份是缓存副本：去掉缓存副本，份数会少这么多。
+    pub cache: usize,
+}
+
+impl MinCopiesStatus {
+    /// 一个 object 的副本按计数键算有几份、其中几份只靠缓存副本。
+    pub(super) fn count(
+        min: &MinCopies,
+        locations: &[LocationInfo],
+        replicas: impl IntoIterator<Item = (LocationId, bool)> + Clone,
+    ) -> (usize, usize) {
+        let have = min.count(locations, replicas.clone().into_iter().map(|(loc, _)| loc));
+        let durable = min.count(
+            locations,
+            replicas
+                .into_iter()
+                .filter(|(_, cache)| !cache)
+                .map(|(loc, _)| loc),
+        );
+        (have, have - durable)
+    }
+}
+
 /// 某个存储位置上有这个 blob 的多少个 object 的副本。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaLocation {
@@ -132,6 +165,7 @@ pub struct ReplicaLocation {
 pub struct PlacementStatus {
     pub object_count: usize,
     pub clauses: Vec<ClauseStatus>,
+    pub min_copies: MinCopiesStatus,
     /// 副本所在的存储位置；同一个存储位置上既有持久副本又有缓存副本时各列一项。
     pub replicas: Vec<ReplicaLocation>,
     pub readable: Readable,
@@ -141,6 +175,9 @@ pub struct PlacementStatus {
     pub unreadable_at: Vec<LocationId>,
     /// 只有缓存副本、还没有持久副本的 object 数。
     pub cache_only_object_count: usize,
+    /// 靠缓存副本才达到保底份数的 object 数：持久副本按计数键算不够保底份数，有缓存副本补着。
+    /// 这些缓存副本受保护，过了有效期也不淘汰。只有缓存副本的 object 也在其中。
+    pub protected_cache_object_count: usize,
 }
 
 pub(super) struct ReplicaRow {
@@ -446,9 +483,25 @@ impl DataLayer {
 
         let mut at: BTreeMap<(LocationId, bool), usize> = BTreeMap::new();
         let mut unreadable_at: BTreeSet<LocationId> = BTreeSet::new();
-        let (mut unreadable, mut cache_only) = (0usize, 0usize);
+        let (mut unreadable, mut cache_only, mut protected) = (0usize, 0usize, 0usize);
+        // 保底份数按所有存储位置的标签分组，不只是已接入的。
+        let all = self.view.locations();
+        let min = &policy.min_copies;
+        let need = min.required();
+        // 最差的 object 有几份、其中几份靠缓存副本。
+        let mut worst: Option<(usize, usize)> = None;
         let mut first = true;
         for list in replicas.values() {
+            let (have, cache) =
+                MinCopiesStatus::count(min, &all, list.iter().map(|r| (r.loc, r.cache)));
+            if worst
+                .is_none_or(|(h, c)| (have, std::cmp::Reverse(cache)) < (h, std::cmp::Reverse(c)))
+            {
+                worst = Some((have, cache));
+            }
+            if cache > 0 && have - cache < need {
+                protected += 1;
+            }
             let mut durable: Vec<LocationId> =
                 list.iter().filter(|r| !r.cache).map(|r| r.loc).collect();
             durable.sort();
@@ -480,6 +533,16 @@ impl DataLayer {
         Ok(PlacementStatus {
             object_count: replicas.len(),
             clauses,
+            // 没有数据：没有东西要保，算已达成。
+            min_copies: {
+                let (have, cache) = worst.unwrap_or((need, 0));
+                MinCopiesStatus {
+                    required: need,
+                    count_by: min.count_by.clone(),
+                    have,
+                    cache,
+                }
+            },
             replicas: at
                 .into_iter()
                 .map(|((location, cache), object_count)| ReplicaLocation {
@@ -493,6 +556,7 @@ impl DataLayer {
             unreadable_object_count: unreadable,
             unreadable_at: unreadable_at.into_iter().collect(),
             cache_only_object_count: cache_only,
+            protected_cache_object_count: protected,
         })
     }
 }

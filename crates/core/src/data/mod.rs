@@ -37,8 +37,8 @@ pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
 pub use inspect::{
-    BlobStructure, ClauseStatus, ObjectDetail, PlacementStatus, Readable, ReplicaInfo,
-    ReplicaLocation, SliceInfo, TileDetail, TileSummary,
+    BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus, Readable,
+    ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
 pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
