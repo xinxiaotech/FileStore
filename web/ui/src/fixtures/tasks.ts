@@ -79,10 +79,10 @@ export const tasksChecking: FullTasks = {
 
 /**
  * 现在的后端给得出的：只有手动开始的任务，检查只报告、不自动修复，也给不出受影响的文件；其余各块没有。
- * 上次检查发现 3 份副本有问题，其中一个 object 没有好副本。重新规划不报进度。
+ * 上次检查发现 3 份副本有问题，其中一个 object 没有好副本。重新规划按 object 报进度，可以取消。
  */
 export const tasksReportOnly: TasksData = {
-  running: [{ id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: null, state: '进行中，2026-03-14 09:26 开始', paused: false, cancellable: false }],
+  running: [{ id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true }],
   manualOnly: true,
   queued: 0,
   idle: [],

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::data::{CheckReport, DataError, DataLayer};
+use crate::data::{CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport};
 
 /// 留多少条已经结束的任务。
 const KEEP_FINISHED: usize = 20;
@@ -53,11 +53,6 @@ impl Kind {
             Kind::Evict => 2,
             Kind::Check | Kind::Repair => 3,
         }
-    }
-
-    /// 能不能中途取消：只有检查能，它在两份副本之间停下。
-    pub fn cancellable(self) -> bool {
-        matches!(self, Kind::Check | Kind::Repair)
     }
 }
 
@@ -113,20 +108,54 @@ pub struct Finished {
 #[derive(Debug)]
 pub struct Busy;
 
+/// 没有这个进行中的任务（可能已经结束）。
 #[derive(Debug, PartialEq, Eq)]
-pub enum CancelError {
-    /// 没有这个进行中的任务（可能已经结束）。
-    NotRunning,
-    /// 这种任务不能中途取消。
-    NotCancellable,
+pub struct NotRunning;
+
+/// 一个任务做完的结果。
+#[derive(Clone, Debug)]
+pub enum Report {
+    Reconcile(ReconcileReport),
+    Reclaim(ReclaimReport),
+    Evict(EvictReport),
+    Check(CheckReport),
 }
 
-/// 一个任务做完的结果：给人看的一句话，检查另外给出完整的报告。
-#[derive(Clone, Debug)]
-pub struct Outcome {
-    pub message: String,
-    pub cancelled: bool,
-    pub check: Option<CheckReport>,
+impl Report {
+    /// 中途被取消，只做了一部分。
+    pub fn cancelled(&self) -> bool {
+        match self {
+            Report::Reconcile(r) => r.cancelled,
+            Report::Reclaim(r) => r.cancelled,
+            Report::Evict(r) => r.cancelled,
+            Report::Check(r) => r.cancelled,
+        }
+    }
+
+    /// 给人看的一句话。
+    pub fn message(&self) -> String {
+        let cancelled = if self.cancelled() { "已取消，" } else { "" };
+        match self {
+            Report::Reconcile(r) => format!(
+                "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                r.checked,
+                r.copied,
+                r.removed,
+                r.unsatisfied,
+                r.failed,
+                r.protected_note()
+            ),
+            Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
+            Report::Evict(r) => format!("{cancelled}淘汰了 {} 份过期的缓存副本", r.evicted),
+            Report::Check(r) => format!(
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}",
+                r.checked,
+                r.missing.len(),
+                r.corrupt.len(),
+                r.unreachable
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -168,9 +197,9 @@ impl Tasks {
     }
 
     /// 任务结束：从进行中移到结束的列表里。
-    pub fn end(&self, task: &Task, result: &Result<Outcome, DataError>) {
+    pub fn end(&self, task: &Task, result: &Result<Report, DataError>) {
         let (ok, cancelled, message) = match result {
-            Ok(o) => (true, o.cancelled, o.message.clone()),
+            Ok(r) => (true, r.cancelled(), r.message()),
             Err(e) => (false, false, e.to_string()),
         };
         let mut st = self.state.lock().unwrap();
@@ -190,16 +219,10 @@ impl Tasks {
     }
 
     /// 要求一个进行中的任务停下。
-    pub fn cancel(&self, id: u64) -> Result<(), CancelError> {
+    /// 各种任务都能取消，都在两份之间停下，停下时没有做了一半的事。
+    pub fn cancel(&self, id: u64) -> Result<(), NotRunning> {
         let st = self.state.lock().unwrap();
-        let task = st
-            .running
-            .iter()
-            .find(|t| t.id == id)
-            .ok_or(CancelError::NotRunning)?;
-        if !task.kind.cancellable() {
-            return Err(CancelError::NotCancellable);
-        }
+        let task = st.running.iter().find(|t| t.id == id).ok_or(NotRunning)?;
         task.cancel.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -226,48 +249,13 @@ pub fn execute(
     layer: &DataLayer,
     kind: Kind,
     progress: &mut dyn FnMut(usize, usize) -> bool,
-) -> Result<Outcome, DataError> {
+) -> Result<Report, DataError> {
     Ok(match kind {
-        Kind::Reconcile => {
-            let r = layer.reconcile()?;
-            Outcome {
-                message: format!(
-                    "调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
-                    r.checked,
-                    r.copied,
-                    r.removed,
-                    r.unsatisfied,
-                    r.failed,
-                    r.protected_note()
-                ),
-                cancelled: false,
-                check: None,
-            }
-        }
-        Kind::Reclaim => Outcome {
-            message: format!("回收了 {} 个 object", layer.reclaim()?),
-            cancelled: false,
-            check: None,
-        },
-        Kind::Evict => Outcome {
-            message: format!("淘汰了 {} 份过期的缓存副本", layer.evict_expired()?),
-            cancelled: false,
-            check: None,
-        },
+        Kind::Reconcile => Report::Reconcile(layer.reconcile_with(progress)?),
+        Kind::Reclaim => Report::Reclaim(layer.reclaim_with(progress)?),
+        Kind::Evict => Report::Evict(layer.evict_expired_with(progress)?),
         Kind::Check | Kind::Repair => {
-            let r = layer.check_with(kind == Kind::Repair, progress)?;
-            Outcome {
-                message: format!(
-                    "{}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}",
-                    if r.cancelled { "已取消，" } else { "" },
-                    r.checked,
-                    r.missing.len(),
-                    r.corrupt.len(),
-                    r.unreachable
-                ),
-                cancelled: r.cancelled,
-                check: Some(r),
-            }
+            Report::Check(layer.check_with(kind == Kind::Repair, progress)?)
         }
     })
 }
@@ -287,17 +275,16 @@ mod tests {
         assert_eq!(tasks.running().len(), 2);
         tasks.end(
             &check,
-            &Ok(Outcome {
-                message: "好".into(),
+            &Ok(Report::Reclaim(ReclaimReport {
+                removed: 2,
                 cancelled: false,
-                check: None,
-            }),
+            })),
         );
         assert_eq!(tasks.running().len(), 1);
         tasks.begin(Kind::Repair).unwrap();
         let f = tasks.finished();
         assert_eq!(f.len(), 1);
-        assert!(f[0].ok && f[0].message == "好" && f[0].kind == Kind::Check);
+        assert!(f[0].ok && f[0].message == "回收了 2 个 object" && f[0].kind == Kind::Check);
     }
 
     #[test]
@@ -320,12 +307,10 @@ mod tests {
         let tasks = Tasks::default();
         let t = tasks.begin(Kind::Check).unwrap();
         assert!(t.progress(1, 10));
-        assert_eq!(tasks.cancel(t.id + 1), Err(CancelError::NotRunning));
+        assert_eq!(tasks.cancel(t.id + 1), Err(NotRunning));
         tasks.cancel(t.id).unwrap();
         assert!(t.cancelling());
         assert!(!t.progress(2, 10));
         assert_eq!((t.done(), t.total()), (2, 10));
-        let r = tasks.begin(Kind::Reconcile).unwrap();
-        assert_eq!(tasks.cancel(r.id), Err(CancelError::NotCancellable));
     }
 }

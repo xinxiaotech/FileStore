@@ -2305,3 +2305,128 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert_eq!((last.lost, last.repaired), (1, 1));
     assert!(last.unreachable_at.is_empty());
 }
+
+/// 待删除表里的记录数。
+fn queued(m: &Multi) -> i64 {
+    m.meta
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+#[test]
+fn a_cancelled_reconcile_stops_between_objects_and_a_rerun_does_the_rest() {
+    let m = Multi::new(3, copies(1));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdefghij").unwrap();
+    m.flush(id).unwrap();
+    let objects = m.replicas().len();
+    assert!(objects >= 3);
+    m.set_policy(copies(3));
+
+    // 调和完两个 object 之后取消：进度从 0 报起，总数是 object 数。
+    let mut seen = Vec::new();
+    let r = m
+        .layer
+        .reconcile_with(&mut |done, total| {
+            seen.push((done, total));
+            done < 2
+        })
+        .unwrap();
+    assert_eq!(seen, vec![(0, objects), (1, objects), (2, objects)]);
+    assert!(r.cancelled);
+    assert_eq!((r.checked, r.copied), (2, 4));
+    // 前两个补齐了，其余的没动；没有做了一半的复制，也没有留下登记。
+    let counts: Vec<usize> = m.replicas().values().map(|l| l.len()).collect();
+    assert_eq!(counts.iter().filter(|&&n| n == 3).count(), 2);
+    assert_eq!(counts.iter().filter(|&&n| n == 1).count(), objects - 2);
+    m.check_consistent().unwrap();
+
+    // 再调和一次把剩下的做完。
+    let r = m.layer.reconcile().unwrap();
+    assert!(!r.cancelled);
+    assert_eq!(r.copied, 2 * (objects - 2));
+    assert!(m.replicas().values().all(|l| l.len() == 3));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdefghij");
+}
+
+#[test]
+fn a_cancelled_reclaim_leaves_the_rest_of_the_records_for_next_time() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdefghij").unwrap();
+    m.flush(id).unwrap();
+    let objects = m.replicas().len();
+    m.set_policy(copies(1));
+    assert_eq!(m.layer.reconcile().unwrap().removed, objects);
+    assert_eq!(queued(&m), objects as i64);
+    let files = || m.controls.iter().map(|c| c.object_count()).sum::<usize>();
+    assert_eq!(files(), 2 * objects);
+
+    // 过了宽限期；回收一条之后取消。
+    m.clock.advance(Duration::from_secs(3600));
+    let mut seen = Vec::new();
+    let r = m
+        .layer
+        .reclaim_with(&mut |done, total| {
+            seen.push((done, total));
+            done < 1
+        })
+        .unwrap();
+    assert_eq!(seen, vec![(0, objects), (1, objects)]);
+    assert!(r.cancelled);
+    assert_eq!(r.removed, 1);
+    // 删掉了一个文件和它的记录；其余的记录留着，没有被认领，文件也还在。
+    assert_eq!(files(), 2 * objects - 1);
+    assert_eq!(queued(&m), objects as i64 - 1);
+    let claimed: i64 = m
+        .meta
+        .with(|c| {
+            Ok(
+                c.query_row("SELECT COUNT(*) FROM gc_queue WHERE claimed=1", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(claimed, 0);
+
+    let r = m.layer.reclaim_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.removed, r.cancelled), (objects - 1, false));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdefghij");
+}
+
+#[test]
+fn a_cancelled_eviction_leaves_the_other_expired_cache_replicas_for_next_time() {
+    let m = Multi::new(4, cached(true, false));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"hello world").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
+    assert_eq!(m.layer.run_cache_jobs(10), 2);
+    m.clock.advance(Duration::from_secs(1000));
+
+    let mut seen = Vec::new();
+    let r = m
+        .layer
+        .evict_expired_with(&mut |done, total| {
+            seen.push((done, total));
+            done < 1
+        })
+        .unwrap();
+    assert_eq!(seen, vec![(0, 2), (1, 2)]);
+    assert_eq!((r.evicted, r.cancelled), (1, true));
+    // 一份的记录去掉了，文件交给回收；另一份原样留着。
+    assert_eq!(on_disk(&m, "a"), 1);
+    assert_eq!(queued(&m), 1);
+    let files = m.controls[0].object_count() + m.controls[1].object_count();
+    assert_eq!(files, 2, "文件过了宽限期才删");
+
+    let r = m.layer.evict_expired_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.evicted, r.cancelled), (1, false));
+    m.reclaim_everything();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 2));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
+}

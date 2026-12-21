@@ -9,13 +9,13 @@ import type { MaintainAction, RunningTask, TasksData } from '../model/tasks'
 import { navigate } from '../route'
 import { TasksView } from '../views/TasksView'
 
-/** 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮。 */
-const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction }> = {
-  check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check' },
-  repair: { name: '检查并修复', desc: '逐个副本核对，移除另有好副本的有问题的副本记录' },
-  reconcile: { name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', action: 'replan' },
-  reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim' },
-  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本' },
+/** 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。 */
+const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string }> = {
+  check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
+  repair: { name: '检查并修复', desc: '逐个副本核对，移除另有好副本的有问题的副本记录', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
+  reconcile: { name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', action: 'replan', unit: (d, t) => `已调和 ${d} / ${t} 个 object` },
+  reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除` },
+  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份过期的缓存副本` },
 }
 
 const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile' }
@@ -33,7 +33,7 @@ function toRunning(t: RunningTaskInfo): RunningTask {
     name: about.name,
     desc: about.desc,
     percent: t.total > 0 ? (t.done / t.total) * 100 : null,
-    state: t.total > 0 ? `已核对 ${t.done.toLocaleString()} / ${t.total.toLocaleString()} 份副本` : `进行中，${dateTime(t.startedAt)} 开始`,
+    state: t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
     paused: false,
     cancellable: t.cancellable,
     cancelling: t.cancelling,

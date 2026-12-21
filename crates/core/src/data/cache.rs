@@ -36,6 +36,15 @@ pub(crate) struct ObjectInfo {
     pub checksum: u32,
 }
 
+/// 一次淘汰的统计。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvictReport {
+    /// 淘汰了的缓存副本数。
+    pub evicted: usize,
+    /// 中途被取消：没处理的过期缓存副本留给下一次。
+    pub cancelled: bool,
+}
+
 impl DataLayer {
     /// 某个 object 所属的 blob 和校验信息；没有被引用则 `None`。
     pub(crate) fn object_info(&self, object: ObjectId) -> Result<Option<ObjectInfo>, DataError> {
@@ -160,6 +169,16 @@ impl DataLayer {
     /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
+        Ok(self.evict_expired_with(&mut |_, _| true)?.evicted)
+    }
+
+    /// 同 [`DataLayer::evict_expired`]，每处理一份过期的缓存副本之前调用
+    /// `progress(已处理的份数, 总数)`；它返回假就取消。取消在两份副本之间生效，每一份的淘汰
+    /// 都在自己的事务里，没处理的下次照常处理。
+    pub fn evict_expired_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<EvictReport, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
@@ -178,13 +197,18 @@ impl DataLayer {
             }
             Ok(v)
         })?;
+        let mut report = EvictReport::default();
         if victims.is_empty() {
-            return Ok(0);
+            return Ok(report);
         }
         let locations = self.view.locations();
-        let mut evicted = 0;
         let mut current: Option<(ObjectId, MinCopies)> = None;
-        for (object, loc) in victims {
+        let total = victims.len();
+        for (done, (object, loc)) in victims.into_iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                break;
+            }
             if current.as_ref().is_none_or(|(o, _)| *o != object) {
                 // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
                 let min = self
@@ -214,9 +238,9 @@ impl DataLayer {
                 tx.commit()?;
                 Ok(n)
             })?;
-            evicted += n;
+            report.evicted += n;
         }
-        Ok(evicted)
+        Ok(report)
     }
 
     /// 靠缓存副本才达到保底份数的 object 及其大小：持久副本按计数键算不够保底份数，有缓存

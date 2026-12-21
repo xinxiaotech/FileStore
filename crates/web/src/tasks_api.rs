@@ -2,7 +2,7 @@
 //! 最近的结果和上次检查的结果。任务本身登记在核心库的 `tasks` 里。
 
 use filestore_core::locations;
-use filestore_core::tasks::{Busy, CancelError, Kind, execute};
+use filestore_core::tasks::{Busy, Kind, NotRunning, execute};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, json, need_post, ok, param};
@@ -21,7 +21,7 @@ fn busy(_: Busy) -> (u16, String) {
 pub(crate) fn run_blocking(svc: &Services, kind: Kind) -> Result<String, (u16, String)> {
     let msg = execute(&svc.layer, kind, &mut |_, _| true)
         .map_err(|e| (500, e.to_string()))?
-        .message;
+        .message();
     svc.events.push(msg.clone());
     Ok(msg)
 }
@@ -36,7 +36,7 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
     std::thread::spawn(move || {
         let result = execute(&layer, kind, &mut |done, total| task.progress(done, total));
         events.push(match &result {
-            Ok(o) => o.message.clone(),
+            Ok(r) => r.message(),
             Err(e) => format!("{} 失败：{e}", kind.name()),
         });
         tasks.end(&task, &result);
@@ -48,11 +48,10 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
 pub(crate) fn cancel(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let id: u64 = param(req, "id")?.parse().map_err(|_| bad("id 要是数字"))?;
-    match svc.tasks.cancel(id) {
-        Ok(()) => Ok(ok()),
-        Err(CancelError::NotRunning) => Err((404, "没有这个进行中的任务（可能已经结束）".into())),
-        Err(CancelError::NotCancellable) => Err((409, "这种任务不能中途取消".into())),
-    }
+    svc.tasks
+        .cancel(id)
+        .map_err(|NotRunning| (404, "没有这个进行中的任务（可能已经结束）".into()))?;
+    Ok(ok())
 }
 
 /// 上一次做完的整体检查的结果（JSON），没有做完过是 `null`；任务页和整体状态都用它。
@@ -99,7 +98,8 @@ pub(crate) fn list(svc: &Services) -> R {
                 ("started_at", t.started_at_ms.to_string()),
                 ("done", t.done().to_string()),
                 ("total", t.total().to_string()),
-                ("cancellable", t.kind.cancellable().to_string()),
+                // 现在各种任务都能取消；字段留着，界面按它决定显示不显示“取消”。
+                ("cancellable", "true".into()),
                 ("cancelling", t.cancelling().to_string()),
             ])
         })

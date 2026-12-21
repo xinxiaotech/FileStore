@@ -4,11 +4,11 @@ export interface RunningTask {
   id: string
   name: string
   desc: string
-  /** 做了百分之几；这种任务不报进度时为 null，只显示状态的那句话。 */
+  /** 做了百分之几；还不知道总数时为 null，只显示状态的那句话。 */
   percent: number | null
   state: string
   paused: boolean
-  /** 能中途取消：现在只有完整性检查能，它在两份副本之间停下。 */
+  /** 能中途取消：在两份之间停下，停下时没有做了一半的事。 */
   cancellable?: boolean
   /** 已经要求取消，等它停下。 */
   cancelling?: boolean
