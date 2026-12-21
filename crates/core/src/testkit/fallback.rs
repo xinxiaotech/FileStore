@@ -635,3 +635,100 @@ fn a_failed_planned_copy_uses_a_fallback_location_only_when_min_copies_is_short(
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 3])]);
     m.check_consistent().unwrap();
 }
+
+/// 排空第 `i` 个存储位置；`fallback` 是这次排空可不可以用备用存储位置。
+fn drain(m: &Multi, i: usize, fallback: bool) {
+    m.edit_location(i, |l| {
+        l.desired = DesiredState::Drained;
+        l.drain_fallback = fallback;
+    });
+}
+
+#[test]
+fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallback_is_allowed() {
+    // 预期位置两份（0、1），保底 2 份，备用存储位置是 2。排空 0、不用备用存储位置：预期位置
+    // 放不下第二份，0 上那份留着，转成受保护的缓存副本，什么都不放到 2 上。
+    let m = setup(3, expected(2, 2), &[0, 1], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let size = m
+        .layer
+        .object_info(only_object(&m))
+        .unwrap()
+        .unwrap()
+        .stored_size;
+    drain(&m, 0, false);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.removed, r.protected), (0, 0, 0, 1));
+    // 调和、淘汰、回收反复进行：0 上那份一直留着，备用存储位置上一直没有；排空等着的就是它。
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(m.controls[2].object_count(), 0);
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (1, size));
+    assert_eq!(m.layer.protected_on(lid(1)).unwrap(), (0, 0));
+    m.check_consistent().unwrap();
+
+    // 重新排空、这次可以用备用存储位置：复制到 2，0 上那份随后淘汰，排空完成。
+    drain(&m, 0, true);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback), (1, 1));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 0);
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_drain_without_fallback_moves_what_the_expected_placement_can_take() {
+    // 预期位置在 0、1、2 里挑两份，保底 2 份；备用存储位置是 3。排空 0、不用备用存储位置：
+    // 别处放得下，照常搬走，排空完成，用不着备用存储位置。
+    let m = setup(4, expected(2, 2), &[0, 1, 2], &[3]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let from = *placed(&m)[0].iter().next().unwrap();
+    drain(&m, from, false);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.removed), (1, 0, 1));
+    m.reclaim_everything();
+    assert_eq!(m.controls[from].object_count(), 0);
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_drain_without_fallback_does_not_lean_on_a_fallback_replica_that_is_already_there() {
+    // 预期位置在 0、1 里挑一份，保底 2 份：每次写入一份在预期位置，一份在备用存储位置 2。
+    let m = setup(3, expected(1, 2), &[0, 1], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let from = *placed(&m)[0].iter().find(|&&i| i != 2).unwrap();
+    let other = 1 - from;
+    assert_eq!(on_fallback(&m).len(), 1);
+    // 排空它、不用备用存储位置：持久副本搬到另一个预期位置，但它不靠已有的备用副本凑够保底
+    // 份数而去掉，转成受保护的缓存副本留着；备用副本这时多余了，淘汰时去掉。
+    drain(&m, from, false);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.removed, r.protected), (1, 0, 0, 1));
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    m.reclaim_everything();
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);
+    assert_eq!(m.layer.protected_on(lid(from)).unwrap().0, 1);
+    m.check_consistent().unwrap();
+
+    // 改成可以用：放回备用存储位置，排空中的那份淘汰。
+    drain(&m, from, true);
+    m.run_like_the_daemon(Duration::from_secs(24 * 3600));
+    m.reclaim_everything();
+    assert_eq!(m.controls[from].object_count(), 0);
+    assert_eq!(placed(&m), vec![BTreeSet::from([other, 2])]);
+    assert_eq!(on_fallback(&m).len(), 1);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}

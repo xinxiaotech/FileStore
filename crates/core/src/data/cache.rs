@@ -357,6 +357,53 @@ impl DataLayer {
         Ok(found)
     }
 
+    /// `loc` 上受保护的缓存副本的份数和大小：去掉它剩下的副本就少于保底份数，淘汰不会去掉它。
+    /// 和淘汰用同一个判断，所以在不用备用存储位置的排空中的存储位置上，备用副本不算进剩下的。
+    /// 排空中的存储位置上的这些副本就是排空等着的：别处放不下、保底份数还要它们。
+    ///
+    /// 只看这里的缓存副本，每份问一次保底份数；没有被引用的 object 等着被回收，不算。
+    pub fn protected_on(&self, loc: LocationId) -> Result<(usize, u64), DataError> {
+        let candidates: Vec<(ObjectId, u64, BlobId)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, o.stored_size,
+                        (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
+                 FROM replica r JOIN object o ON o.object_id = r.object_id
+                 WHERE r.location_id=?1 AND r.expire_at IS NOT NULL AND r.quarantined_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![loc.0.as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (object, size, blob) = row?;
+                if let Some(blob) = blob {
+                    v.push((ObjectId(to16(object)?), size as u64, BlobId(to16(blob)?)));
+                }
+            }
+            Ok(v)
+        })?;
+        let locations = self.view.locations();
+        let mut policies: std::collections::HashMap<BlobId, MinCopies> = Default::default();
+        let (mut count, mut bytes) = (0, 0);
+        for (object, size, blob) in candidates {
+            let min = policies
+                .entry(blob)
+                .or_insert_with(|| self.policy.policy_of(blob).min_copies);
+            if !self
+                .meta
+                .with(|c| min_copies_kept_without(c, min, &locations, object, loc))?
+            {
+                count += 1;
+                bytes += size;
+            }
+        }
+        Ok((count, bytes))
+    }
+
     /// 有备用副本的 object 数和它们的大小。被隔离的副本不算。
     pub fn fallback_objects(&self) -> Result<(usize, u64), DataError> {
         self.meta.with(|c| {

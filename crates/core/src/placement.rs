@@ -243,6 +243,9 @@ pub struct LocationInfo {
     pub name: String,
     pub tags: Tags,
     pub desired: DesiredState,
+    /// 排空时可以用备用存储位置：保底份数需要、别处放不下的副本放到那里，排空因此能完成。
+    /// 只在期望状态是排空时有意义；为假时这样的副本留在这里，排空不会完成。
+    pub drain_fallback: bool,
     pub observed: ObservedState,
     /// 可用空间；`None` 表示未知。
     pub free: Option<u64>,
@@ -255,6 +258,7 @@ impl LocationInfo {
             name: name.to_string(),
             tags: Tags::new(),
             desired: DesiredState::Enabled,
+            drain_fallback: true,
             observed: ObservedState::Online,
             free: None,
         }
@@ -270,6 +274,11 @@ impl LocationInfo {
         self.desired == DesiredState::Enabled
             && self.observed == ObservedState::Online
             && self.free != Some(0)
+    }
+
+    /// 正在排空，而且这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里。
+    pub fn drains_without_fallback(&self) -> bool {
+        self.desired == DesiredState::Drained && !self.drain_fallback
     }
 
     /// 其上的已有副本现在读得到。

@@ -1595,6 +1595,9 @@ fn replica_locations(
 /// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
 /// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
 /// 计数键分组），不只是已接入的。
+///
+/// `loc` 正在排空、而这次排空不用备用存储位置时，备用副本不算：这里的副本不能靠备用存储位置
+/// 上的副本凑够保底份数而去掉，要别处有了才去掉。
 fn min_copies_kept_without(
     c: &rusqlite::Connection,
     min: &MinCopies,
@@ -1602,10 +1605,29 @@ fn min_copies_kept_without(
     object: ObjectId,
     loc: LocationId,
 ) -> Result<bool, DataError> {
-    let rest = replica_locations(c, object)?
-        .into_iter()
-        .map(|r| r.loc)
-        .filter(|l| *l != loc);
+    let without_fallback = locations
+        .iter()
+        .any(|l| l.id == loc && l.drains_without_fallback());
+    let rest: Vec<LocationId> = if without_fallback {
+        let mut stmt = c.prepare(
+            "SELECT location_id FROM replica
+             WHERE object_id=?1 AND location_id<>?2 AND quarantined_at IS NULL AND fallback=0",
+        )?;
+        let rows = stmt.query_map(params![object.0.as_slice(), loc.0.as_slice()], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(LocationId(to16(row?)?));
+        }
+        v
+    } else {
+        replica_locations(c, object)?
+            .into_iter()
+            .map(|r| r.loc)
+            .filter(|l| *l != loc)
+            .collect()
+    };
     Ok(min.count(locations, rest) >= min.required())
 }
 

@@ -7,8 +7,8 @@
 //! 与刷出的写入是同一套保护。
 //!
 //! 规划里的复制做完了、保有的副本仍少于保底份数时，往备用存储位置复制，能放几份放几份。
-//! 排空中的存储位置上要搬走的副本这时不算：它们之后会被移除或淘汰。备用副本不再需要时
-//! 由淘汰去掉，不另做搬回。
+//! 排空中的存储位置上要搬走的副本这时不算：它们之后会被移除或淘汰。这次排空不用备用存储
+//! 位置时它们照旧算，要别处放得下才移除。备用副本不再需要时由淘汰去掉，不另做搬回。
 
 use rusqlite::{OptionalExtension, params};
 
@@ -175,6 +175,12 @@ impl DataLayer {
             .map(|l| l.id)
             .collect();
         // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
+        // 不用备用存储位置的排空：那里的副本照旧算，不为搬走它们往备用存储位置复制。
+        let leaving: BTreeSet<LocationId> = all
+            .iter()
+            .filter(|l| l.desired == DesiredState::Drained && l.drain_fallback)
+            .map(|l| l.id)
+            .collect();
         if !pending && let Some(selector) = self.fallback_selector() {
             match self.copy_to_fallback(
                 object,
@@ -183,7 +189,7 @@ impl DataLayer {
                 &policy,
                 &selector,
                 &all,
-                &drained,
+                &leaving,
                 settled,
             ) {
                 Ok(n) => {
@@ -215,9 +221,10 @@ impl DataLayer {
 
     /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份。
     ///
-    /// 排空中的存储位置上的副本要搬走的不算：缓存副本会被淘汰，持久副本在 `settled`
-    /// （这一轮能移除副本）时会被移除；不能移除时它照旧算，等能移除的那一轮再复制，
-    /// 免得复制出的备用副本因为它还在又被淘汰。所在存储位置离线的照旧算。
+    /// `leaving` 是可以用备用存储位置的、排空中的存储位置，那里的副本要搬走的不算：缓存副本
+    /// 会被淘汰，持久副本在 `settled`（这一轮能移除副本）时会被移除；不能移除时它照旧算，
+    /// 等能移除的那一轮再复制，免得复制出的备用副本因为它还在又被淘汰。不用备用存储位置的
+    /// 排空中的存储位置上的副本照旧算：它们要别处放得下才搬走。所在存储位置离线的照旧算。
     /// 有一份复制失败就返回错误，已经放下的照旧算数。
     #[allow(clippy::too_many_arguments)]
     fn copy_to_fallback(
@@ -228,7 +235,7 @@ impl DataLayer {
         policy: &Policy,
         selector: &Selector,
         all: &[LocationInfo],
-        drained: &BTreeSet<LocationId>,
+        leaving: &BTreeSet<LocationId>,
         settled: bool,
     ) -> Result<usize, DataError> {
         let min = &policy.min_copies;
@@ -238,7 +245,7 @@ impl DataLayer {
         } = self.meta.with(|c| super::replicas_of(c, object))?;
         let staying: Vec<_> = counted
             .iter()
-            .filter(|r| !(drained.contains(&r.loc) && (r.cache || settled)))
+            .filter(|r| !(leaving.contains(&r.loc) && (r.cache || settled)))
             .map(|r| r.loc)
             .collect();
         if min.count(all, staying.iter().copied()) >= min.required() {

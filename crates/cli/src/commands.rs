@@ -208,8 +208,8 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             print_locations(&o);
         }
         LocationCommand::Usage { name } => {
-            let meta = open_meta(db, true)?;
-            let o = locations::occupancy(&meta, &name).map_err(|e| e.to_string())?;
+            let opened = open_all(db, Need::Nothing)?;
+            let o = locations::occupancy(&opened.meta, &name).map_err(|e| e.to_string())?;
             println!(
                 "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
                 o.replica_count,
@@ -220,6 +220,18 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 o.pending_delete_count,
                 o.quarantined_count
             );
+            let rec = locations::list(&opened.meta)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|r| r.name == name)
+                .ok_or(format!("没有名为 {name} 的存储位置"))?;
+            if rec.desired == DesiredState::Drained {
+                let (held, bytes) = opened
+                    .layer
+                    .protected_on(rec.id)
+                    .map_err(|e| e.to_string())?;
+                println!("{}", drain_note(rec.drain_fallback, held, bytes));
+            }
         }
         LocationCommand::Remove { name, force } => {
             let meta = open_meta(db, true)?;
@@ -248,6 +260,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             tags,
             clear_tags,
             desired,
+            no_fallback,
         } => {
             let meta = open_meta(db, true)?;
             if clear_tags || !tags.is_empty() {
@@ -261,11 +274,38 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if let Some(i) = desired {
                 let i: DesiredState = locations::parse_desired(&i)
                     .ok_or("期望状态只能是 enabled、read-only、offline、drained")?;
-                locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
+                if i == DesiredState::Drained {
+                    locations::drain(&meta, &name, !no_fallback).map_err(|e| e.to_string())?;
+                } else if no_fallback {
+                    return Err("--no-fallback 只能和 --desired drained 一起用".into());
+                } else {
+                    locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
+                }
             }
         }
     }
     Ok(())
+}
+
+/// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，有几份
+/// 受保护的缓存副本（保底份数还要它们、别处放不下）挡着排空完成。
+fn drain_note(fallback: bool, held: usize, bytes: u64) -> String {
+    let mode = if fallback {
+        "排空：可以用备用存储位置"
+    } else {
+        "排空：不用备用存储位置"
+    };
+    if held == 0 {
+        return mode.to_string();
+    }
+    let why = if fallback {
+        "别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线或放满）"
+    } else {
+        "别处放不下，这次排空不放到备用存储位置；要让排空完成，可以重新排空并允许用备用存储位置"
+    };
+    format!(
+        "{mode}；受保护的缓存副本 {held}（{bytes} 字节）：保底份数还要它们，{why}。它们留在这里，排空不会完成"
+    )
 }
 
 pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(), Failure> {

@@ -28,7 +28,7 @@ use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT};
-use filestore_core::placement::{Locations, ObservedState, Tags};
+use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
 use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -447,7 +447,16 @@ fn route(svc: &Services, req: &mut Request) -> R {
             need_post(req)?;
             let desired = locations::parse_desired(param(req, "desired")?)
                 .ok_or_else(|| bad("期望状态只能是 enabled、read-only、offline、drained"))?;
-            locations::set_desired(&svc.meta, param(req, "name")?, desired).map_err(fs_err)?;
+            let name = param(req, "name")?;
+            // 给了 no_fallback：这次排空不用备用存储位置。只和排空一起用。
+            let no_fallback = param(req, "no_fallback").is_ok();
+            if desired == DesiredState::Drained {
+                locations::drain(&svc.meta, name, !no_fallback).map_err(fs_err)?;
+            } else if no_fallback {
+                return Err(bad("no_fallback 只能和 desired=drained 一起用"));
+            } else {
+                locations::set_desired(&svc.meta, name, desired).map_err(fs_err)?;
+            }
             svc.live.invalidate();
             Ok(ok())
         }
@@ -877,6 +886,15 @@ fn locations_json(svc: &Services) -> String {
     for r in records {
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
+        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的受保护的缓存副本。
+        let draining = r.desired == DesiredState::Drained;
+        let protected = if draining && occ.replica_count > 0 {
+            svc.layer.protected_on(r.id).ok()
+        } else if draining {
+            Some((0, 0))
+        } else {
+            None
+        };
         let problem = svc
             .problems
             .iter()
@@ -894,6 +912,19 @@ fn locations_json(svc: &Services) -> String {
             ("name", json::string(&r.name)),
             ("driver", json::string(&r.driver)),
             ("desired", json::string(locations::desired_name(r.desired))),
+            (
+                "drain_fallback",
+                if draining {
+                    r.drain_fallback.to_string()
+                } else {
+                    "null".into()
+                },
+            ),
+            (
+                "protected_count",
+                json::opt_u64(protected.map(|p| p.0 as u64)),
+            ),
+            ("protected_bytes", json::opt_u64(protected.map(|p| p.1))),
             ("tags", format!("{{{}}}", tags.join(","))),
             (
                 "online",

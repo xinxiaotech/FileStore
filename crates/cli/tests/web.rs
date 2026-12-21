@@ -1330,6 +1330,78 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
 }
 
 /// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。
+#[test]
+fn draining_through_the_web_api_can_leave_out_fallback_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+    // 只有一个存储位置的那一项。
+    let loc = |name: &str| {
+        let all = get("/api/locations");
+        let at = all
+            .find(&format!("\"name\":\"{name}\""))
+            .unwrap_or_else(|| panic!("{all}"));
+        let end = all[at..].find('}').unwrap() + at;
+        all[at..end].to_string()
+    };
+    assert_eq!(post("/api/policy?min_copies=2").0, 200);
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &[5u8; 300]).0,
+        200
+    );
+    // 没在排空：没有这几项。
+    assert!(
+        loc("d1")
+            .contains("\"drain_fallback\":null,\"protected_count\":null,\"protected_bytes\":null"),
+        "{}",
+        loc("d1")
+    );
+    // no_fallback 只和排空一起用。
+    let (c, msg) = post("/api/location/desired?name=d1&desired=read-only&no_fallback=1");
+    assert_eq!(c, 400, "{msg}");
+    assert!(loc("d1").contains("\"desired\":\"enabled\""));
+    // 不用备用存储位置的排空：记下来；调和之后那份为保底份数留着，挡着排空完成。
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=drained&no_fallback=1").0,
+        200
+    );
+    assert!(
+        loc("d1").contains("\"desired\":\"drained\",\"drain_fallback\":false"),
+        "{}",
+        loc("d1")
+    );
+    loop {
+        match post("/api/maintain?task=reconcile") {
+            (200, _) => break,
+            (409, _) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        loc("d1").contains("\"protected_count\":1,\"protected_bytes\":300"),
+        "{}",
+        loc("d1")
+    );
+    // 不给 no_fallback 再排空一次：改成可以用。
+    assert_eq!(post("/api/location/desired?name=d1&desired=drained").0, 200);
+    assert!(
+        loc("d1").contains("\"drain_fallback\":true"),
+        "{}",
+        loc("d1")
+    );
+    // 取消排空就清掉。
+    assert_eq!(post("/api/location/desired?name=d1&desired=enabled").0, 200);
+    assert!(
+        loc("d1").contains("\"drain_fallback\":null"),
+        "{}",
+        loc("d1")
+    );
+}
+
 fn serve_two_copies(dir: &Path) -> (Server, String) {
     let db = dir.join("fs.db");
     cli(&db, &["fs", "create", "--tile-size", "1024"]);

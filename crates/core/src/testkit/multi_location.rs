@@ -1155,6 +1155,8 @@ enum Step {
     Policy(usize),
     Offline(usize, bool),
     Drain(usize, bool),
+    /// 排空第几个存储位置，这次排空不用备用存储位置。
+    DrainWithoutFallback(usize),
     Reconcile,
     Reclaim,
     Compact,
@@ -1246,6 +1248,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
+        1 => (0usize..4).prop_map(Step::DrainWithoutFallback),
         3 => Just(Step::Reconcile),
         2 => Just(Step::Reclaim),
         1 => Just(Step::Compact),
@@ -1303,7 +1306,12 @@ fn run(steps: &[Step]) -> Result<(), String> {
                     DesiredState::Drained
                 } else {
                     DesiredState::Enabled
-                }
+                };
+                l.drain_fallback = true;
+            }),
+            Step::DrainWithoutFallback(i) => m.edit_location(*i, |l| {
+                l.desired = DesiredState::Drained;
+                l.drain_fallback = false;
             }),
             Step::Reconcile => {
                 m.layer

@@ -47,6 +47,8 @@ pub struct LocationRecord {
     pub config: Config,
     pub tags: Tags,
     pub desired: DesiredState,
+    /// 排空时可以用备用存储位置。只在期望状态是排空时有意义，其余时候是真。
+    pub drain_fallback: bool,
 }
 
 fn encode(config: &Config) -> String {
@@ -136,6 +138,7 @@ pub fn add(
             config,
             tags: Tags::new(),
             desired: DesiredState::Enabled,
+            drain_fallback: true,
         })
     })();
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
@@ -146,7 +149,8 @@ pub fn add(
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT location_id, name, driver, config, tags, desired FROM location ORDER BY created_at, name",
+            "SELECT location_id, name, driver, config, tags, desired, drain_fallback
+             FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -156,6 +160,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, Option<bool>>(6)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -165,21 +170,24 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
         Ok(v)
     })?;
     rows.into_iter()
-        .map(|(id, name, driver, config, tags, desired)| {
-            let id: [u8; 16] = id
-                .try_into()
-                .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
-            Ok(LocationRecord {
-                id: LocationId(id),
-                name: name.clone(),
-                driver,
-                config: decode(&config),
-                tags: decode_tags(&tags),
-                desired: parse_desired(&desired).ok_or_else(|| {
-                    ControlError(format!("存储位置 {name} 的期望状态无法识别：{desired}"))
-                })?,
-            })
-        })
+        .map(
+            |(id, name, driver, config, tags, desired, drain_fallback)| {
+                let id: [u8; 16] = id
+                    .try_into()
+                    .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
+                Ok(LocationRecord {
+                    id: LocationId(id),
+                    name: name.clone(),
+                    driver,
+                    config: decode(&config),
+                    tags: decode_tags(&tags),
+                    desired: parse_desired(&desired).ok_or_else(|| {
+                        ControlError(format!("存储位置 {name} 的期望状态无法识别：{desired}"))
+                    })?,
+                    drain_fallback: drain_fallback.unwrap_or(true),
+                })
+            },
+        )
         .collect()
 }
 
@@ -300,12 +308,31 @@ pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlErro
     Ok(())
 }
 
+/// 设置期望状态。设为排空时可以用备用存储位置，要不用时用 [`drain`]。
 pub fn set_desired(meta: &Meta, name: &str, desired: DesiredState) -> Result<(), ControlError> {
+    write_desired(meta, name, desired, true)
+}
+
+/// 排空一个存储位置。`fallback` 是这次排空可不可以用备用存储位置：可以时，保底份数需要、
+/// 别处放不下的副本放到那里，排空能完成；不可以时它们留在这里，排空不会完成。正在排空的
+/// 再排空一次就是改这一项。
+pub fn drain(meta: &Meta, name: &str, fallback: bool) -> Result<(), ControlError> {
+    write_desired(meta, name, DesiredState::Drained, fallback)
+}
+
+/// 期望状态和排空时用不用备用存储位置一起写：后者只在排空时记下，改成别的期望状态就清掉。
+fn write_desired(
+    meta: &Meta,
+    name: &str,
+    desired: DesiredState,
+    drain_fallback: bool,
+) -> Result<(), ControlError> {
     let id = find_by_name(meta, name)?;
+    let drain_fallback = (desired == DesiredState::Drained).then_some(drain_fallback);
     meta.with(|c| {
         c.execute(
-            "UPDATE location SET desired=?1 WHERE location_id=?2",
-            params![desired_name(desired), id.0.as_slice()],
+            "UPDATE location SET desired=?1, drain_fallback=?2 WHERE location_id=?3",
+            params![desired_name(desired), drain_fallback, id.0.as_slice()],
         )?;
         Ok(())
     })?;
@@ -454,6 +481,7 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
                 name: r.name,
                 tags: r.tags,
                 desired: r.desired,
+                drain_fallback: r.drain_fallback,
                 observed: if online {
                     ObservedState::Online
                 } else {
@@ -563,6 +591,7 @@ impl crate::placement::Locations for LiveLocations {
                     name: r.name,
                     tags: r.tags,
                     desired: r.desired,
+                    drain_fallback: r.drain_fallback,
                     observed: if online {
                         ObservedState::Online
                     } else {
@@ -733,6 +762,59 @@ mod tests {
             (vb.observed, vb.desired),
             (ObservedState::Online, DesiredState::Drained)
         );
+    }
+
+    #[test]
+    fn whether_a_drain_may_use_fallback_locations_is_kept_only_while_draining() {
+        let (_, drivers, clock) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let a = tempfile::tempdir().unwrap();
+        let meta = Meta::open(&path).unwrap();
+        add(
+            &meta,
+            &drivers,
+            &clock,
+            "a",
+            "local-dir",
+            dir_config(a.path()),
+        )
+        .unwrap();
+        let stored = |meta: &Meta| -> (DesiredState, bool, Option<bool>) {
+            let r = &list(meta).unwrap()[0];
+            let raw = meta
+                .with(|c| Ok(c.query_row("SELECT drain_fallback FROM location", [], |r| r.get(0))?))
+                .unwrap();
+            (r.desired, r.drain_fallback, raw)
+        };
+        // 没有在排空时没有这一项，按可以用算。
+        assert_eq!(stored(&meta), (DesiredState::Enabled, true, None));
+        // 不用备用存储位置的排空：记下来，重新打开元数据库之后还在，视图里也是。
+        drain(&meta, "a", false).unwrap();
+        drop(meta);
+        let meta = Meta::open(&path).unwrap();
+        assert_eq!(stored(&meta), (DesiredState::Drained, false, Some(false)));
+        let attached = attach_all(&meta, &drivers).unwrap();
+        let v = &view(&meta, &attached).unwrap()[0];
+        assert!(v.drains_without_fallback());
+        drop(attached);
+        // 再排空一次就是改这一项；不说的排空可以用。
+        drain(&meta, "a", true).unwrap();
+        assert_eq!(stored(&meta), (DesiredState::Drained, true, Some(true)));
+        drain(&meta, "a", false).unwrap();
+        set_desired(&meta, "a", DesiredState::Drained).unwrap();
+        assert_eq!(stored(&meta), (DesiredState::Drained, true, Some(true)));
+        // 改成别的期望状态就清掉；之后再排空，按新的选择。
+        for desired in [
+            DesiredState::Enabled,
+            DesiredState::ReadOnly,
+            DesiredState::Offline,
+        ] {
+            drain(&meta, "a", false).unwrap();
+            set_desired(&meta, "a", desired).unwrap();
+            assert_eq!(stored(&meta), (desired, true, None));
+        }
+        assert!(drain(&meta, "nope", false).is_err());
     }
 
     #[test]

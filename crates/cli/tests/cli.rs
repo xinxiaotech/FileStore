@@ -549,6 +549,81 @@ fn backup_and_restore_round_trip() {
 }
 
 #[test]
+fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for n in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(n)).unwrap();
+        let p = format!("path={}", dir.path().join(n).display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    ok(
+        &db,
+        &["fs", "policy", "--copies", "2", "--min-copies", "2"],
+        None,
+    );
+    ok(&db, &["file", "put", "/a.txt"], Some(b"keep me"));
+    // --no-fallback 只和排空一起用。
+    assert!(
+        !run(
+            &db,
+            &[
+                "location",
+                "set",
+                "d1",
+                "--desired",
+                "enabled",
+                "--no-fallback"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run(&db, &["location", "set", "d1", "--no-fallback"], None)
+            .status
+            .success()
+    );
+    ok(
+        &db,
+        &[
+            "location",
+            "set",
+            "d1",
+            "--desired",
+            "drained",
+            "--no-fallback",
+        ],
+        None,
+    );
+    ok(&db, &["maintain", "reconcile"], None);
+    // 别处放不下第二份：那份为保底份数留着，用量里说明排空在等什么。
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(
+        usage.contains("排空：不用备用存储位置；受保护的缓存副本 1"),
+        "{usage}"
+    );
+    // 不给 --no-fallback 再排空一次：可以用。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "drained"],
+        None,
+    );
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(
+        usage.contains("排空：可以用备用存储位置；受保护的缓存副本 1"),
+        "{usage}"
+    );
+    assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "keep me");
+}
+
+#[test]
 fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");

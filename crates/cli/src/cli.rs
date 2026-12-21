@@ -195,6 +195,10 @@ pub enum LocationCommand {
         /// enabled、read-only、offline 或 drained
         #[arg(long)]
         desired: Option<String>,
+        /// 和 --desired drained 一起用：这次排空不用备用存储位置。保底份数需要、别处放不下的
+        /// 副本留在这里，排空不会完成。不给时可以用；正在排空的再排空一次就改这一项
+        #[arg(long, requires = "desired")]
+        no_fallback: bool,
     },
 }
 
