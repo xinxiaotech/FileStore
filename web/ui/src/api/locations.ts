@@ -122,7 +122,7 @@ export interface LocationUsage {
   onlyCopyBytes: number
   /** 这里等待回收的文件数；还有的时候不能移除。 */
   pendingDeleteCount: number
-  /** 这里被隔离的副本数和它们所属 object 的字节数；还有的时候不带强制不能移除。 */
+  /** 这里被隔离的副本数和它们所属 object 的字节数；不挡移除，移除时记录一并丢掉。 */
   quarantinedCount: number
   quarantinedBytes: number
 }
