@@ -590,6 +590,22 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
             .status
             .success()
     );
+    // 组合不对时什么都不改：标签也不写，期望状态写错时也一样。
+    for desired in ["enabled", "nonsense"] {
+        let args = [
+            "location",
+            "set",
+            "d1",
+            "--tag",
+            "k=v",
+            "--desired",
+            desired,
+            "--no-fallback",
+        ];
+        assert!(!run(&db, &args, None).status.success());
+        let list = ok(&db, &["location", "list"], None);
+        assert!(!list.contains("k=v"), "{list}");
+    }
     ok(
         &db,
         &[

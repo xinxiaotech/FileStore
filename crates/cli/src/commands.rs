@@ -279,25 +279,33 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             desired,
             no_fallback,
         } => {
+            // 先核对全部参数再改：有一项不对时什么都不写。
+            let desired = desired
+                .map(|i| {
+                    locations::parse_desired(&i)
+                        .ok_or("期望状态只能是 enabled、read-only、offline、drained")
+                })
+                .transpose()?;
+            if no_fallback && desired != Some(DesiredState::Drained) {
+                return Err("--no-fallback 只能和 --desired drained 一起用".into());
+            }
+            let mut map = filestore_core::placement::Tags::new();
+            for t in &tags {
+                let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
+                map.insert(k.to_string(), v.to_string());
+            }
             let meta = open_meta(db, true)?;
             if clear_tags || !tags.is_empty() {
-                let mut map = filestore_core::placement::Tags::new();
-                for t in tags {
-                    let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
-                    map.insert(k.to_string(), v.to_string());
-                }
                 locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
             }
-            if let Some(i) = desired {
-                let i: DesiredState = locations::parse_desired(&i)
-                    .ok_or("期望状态只能是 enabled、read-only、offline、drained")?;
-                if i == DesiredState::Drained {
+            match desired {
+                Some(DesiredState::Drained) => {
                     locations::drain(&meta, &name, !no_fallback).map_err(|e| e.to_string())?;
-                } else if no_fallback {
-                    return Err("--no-fallback 只能和 --desired drained 一起用".into());
-                } else {
+                }
+                Some(i) => {
                     locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
                 }
+                None => {}
             }
         }
     }
