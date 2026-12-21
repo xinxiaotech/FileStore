@@ -1,3 +1,5 @@
+import type { CheckEvery } from './location'
+
 /** 任务与维护页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 
 export interface RunningTask {
@@ -95,6 +97,27 @@ export function summarize(copies: QuarantinedCopy[]): QuarantineSummary {
   }
 }
 
+/**
+ * 定期检查：常驻进程按轮核对最后核对时间早于周期的副本（从来没核对过的也算），做完自动修复。
+ * 周期按存储位置自己的设置、文件系统级设置、内置默认逐层取；这里是文件系统级的。
+ */
+export interface PeriodicCheckInfo {
+  /** 文件系统级设置；没有设置（用内置默认）时为 null。 */
+  setting: CheckEvery | null
+  builtin: CheckEvery
+  /** 在线的存储位置上已经到期的副本：份数和大小，下一轮要读这么多。 */
+  dueCount: number
+  dueBytes: number
+  /** 离线的存储位置上到期的份数：这一轮跳过，上线之后再查。 */
+  offlineDueCount: number
+  /** 下一轮大约什么时候（毫秒时间戳；已经过了表示到期了，等同组的任务结束或常驻进程下一次看）；没有要定期检查的副本时为 null。 */
+  nextAt: number | null
+  /** 两轮之间至少隔多久（毫秒）。 */
+  gap: number
+  /** 上一轮做完的结果（按副本计；lostObjects 按 object 计，quarantined 是隔离的份数）；没有做完过是 null。 */
+  last: { at: number; good: number; corrupt: number; missing: number; unreachable: number; lostObjects: number; quarantined: number } | null
+}
+
 /** 一个存储位置一次出现大量丢失，自动修复暂停：多半是挂载或路径出了问题。 */
 export interface RepairPause {
   location: string
@@ -136,6 +159,8 @@ export interface TasksData {
   reclaim?: ReclaimPreview
   /** 上次完整性检查的结果；后端还没有时不给。 */
   check?: CheckResult
+  /** 定期检查；后端还没有时不给。 */
+  periodic?: PeriodicCheckInfo
   /** 现在被隔离、还没删除的副本（跨多次检查累积），晚隔离的在前；后端还没有时不给。可以只是其中一部分，这时要给 quarantineTotal。 */
   quarantined?: QuarantinedCopy[]
   /** 全部被隔离的副本的合计；不给时按 quarantined 算（它就是全部）。 */

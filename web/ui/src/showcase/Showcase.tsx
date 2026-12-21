@@ -9,8 +9,8 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsFore
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
-import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
-import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { periodicOff, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
+import { CheckEveryDialog, EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyNowStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadConflictDialog } from '../views/FileDialogs'
@@ -18,7 +18,7 @@ import { NotImplementedHost, notImplemented } from '../components/notImplemented
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { ServerDirDialog } from '../views/ServerDirDialog'
 import { summarize } from '../model/tasks'
-import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
+import { DeleteQuarantinedDialog, PeriodicCheckDialog, ShortenGraceDialog } from '../views/TasksView'
 import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
@@ -112,7 +112,8 @@ const stories: Story[] = [
   { id: 'loc-draining-unplaced', group: '存储位置', title: '排空中（预期位置放不下）', desc: '要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T：能搬的都搬走了，剩下的 1,870 份留在这里，保底份数不缺它们，不放到备用存储位置；进度下面说明原因和怎样让排空接着进行。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskUnplaced : l))} first={oldDisk.id} /> },
   { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
   { id: 'loc-fallback', group: '存储位置', title: '上面有备用副本', desc: '设置了备用存储位置 media=ssd，外置盘 WD-8T 离线这 3 天写入的第二份临时放在内置 SSD 上：详情里写出份数和大小，预期位置补上之后淘汰。没有备用副本的存储位置不显示这一项。', el: <LocationsStory locations={withFallback} first={ssdFallback.id} /> },
-  { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '', el: <LocationsStory locations={mixed} first={cloud.id} /> },
+  { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '网盘自己把定期检查设成了每 90 天（读要花流量）。', el: <LocationsStory locations={mixed} first={cloud.id} /> },
+  { id: 'loc-check-off', group: '存储位置', title: '不定期检查', desc: '外置盘 Seagate-4T 自己设成不定期检查：详情里写明这里的冷数据坏了不会被发现。', el: <LocationsStory locations={mixed.map((l) => (l.id === seagate.id ? { ...l, checkEvery: 'off', checkEveryFrom: 'location', checkEverySetting: 'off' } : l))} first={seagate.id} /> },
   { id: 'loc-healthy', group: '存储位置', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
   { id: 'loc-readonly', group: '存储位置', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
   { id: 'loc-empty', group: '存储位置', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
@@ -127,6 +128,9 @@ const stories: Story[] = [
   { id: 'dlg-rename', group: '存储位置 · 对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-rename-failed', group: '存储位置 · 对话框', title: '存储位置改名：没有成功', desc: '保存失败时对话框不关，原因写在里面，填的东西还在；添加存储位置和编辑标签也一样。', bare: true, el: <RenameLocationDialog l={wd8t} error={`已有名为“${seagate.name}”的存储位置，换一个名字。`} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-edit-tags', group: '存储位置 · 对话框', title: '编辑存储位置标签', desc: '逐行写键和值。改动会让匹配变化时，列出变化的条目和要搬的数据，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} plan={{ objectCount: 3102, bytes: 94 * GiB, moves: ['外置盘 WD-8T → 外置盘 Seagate-4T'] }} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-check-every', group: '存储位置 · 对话框', title: '设置定期检查', desc: '网盘自己设了每 90 天：说明一轮读多少、网盘上是流量和时间。', bare: true, el: <CheckEveryDialog l={cloud} global={null} builtin={30 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-check-every-off', group: '存储位置 · 对话框', title: '设置定期检查：不定期检查', desc: '选了不定期检查：说明冷数据坏了不会被发现。', bare: true, el: <CheckEveryDialog l={{ ...ssd, checkEvery: 'off', checkEveryFrom: 'location', checkEverySetting: 'off' }} global={7 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-check-every-unread', group: '存储位置 · 对话框', title: '设置定期检查：读不到文件系统级设置、保存失败', desc: '不知道跟随的是什么时照实说；保存没成功时原因留在对话框里。', bare: true, el: <CheckEveryDialog l={ssd} global={null} globalError="连不上常驻进程" error="周期至少 1 小时" onCancel={noop} onSave={noop} /> },
   { id: 'dlg-reserve', group: '存储位置 · 对话框', title: '设置保留空间', desc: '', bare: true, el: <ReserveDialog l={ssd} global={{ size: { value: 20, unit: 'GiB' }, percent: null }} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-reserve-unread', group: '存储位置 · 对话框', title: '设置保留空间：读不到文件系统级设置', desc: '不知道沿用的是什么时照实说，不说成没有设置。', bare: true, el: <ReserveDialog l={ssd} global={null} globalError="连不上常驻进程" onCancel={noop} onSave={noop} /> },
   { id: 'dlg-reserve-builtin-failed', group: '存储位置 · 对话框', title: '设置保留空间：文件系统级没设置、保存失败', desc: '文件系统级设置没有时写出内置默认；保存没成功时原因留在对话框里。', bare: true, el: <ReserveDialog l={ssd} global={null} builtin={{ size: { value: 1, unit: 'GiB' }, percent: null }} error="设置保留空间没有成功：比例要在 0 到 100 之间" onCancel={noop} onSave={noop} /> },
@@ -170,6 +174,9 @@ const stories: Story[] = [
   { id: 'task-running-check', group: '任务与维护', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮在它结束前不能再点，别的操作照常能点。', el: <TasksStory data={tasksChecking} busy={['check']} /> },
   { id: 'task-backend', group: '任务与维护', title: '现在的后端：检查发现丢失', desc: '后端现在给得出的样子：手动开始的和常驻进程自己发起的任务都列出，有进度、能取消，没在做的说下次什么时候做；检查做完自动修复（隔离了 2 份），一个 object 没有好副本，受影响的文件给不出；回收预览、加速模式、孤儿检查标“未实现”。没有被隔离的副本时不显示那一块。', el: <TasksStory data={tasksBackend} busy={['replan']} /> },
   { id: 'task-backend-quarantined', group: '任务与维护', title: '现在的后端：被隔离的副本很多', desc: '上次检查隔离了 2 份。被隔离的副本有 245 份，接口只给最晚隔离的一部分，卡片的合计、“要删除后才能补”的份数和“还有几份没有列出”按全部算；“全部删除”删全部。有一份没有文件指向它。', el: <TasksStory data={tasksBackendQuarantined} /> },
+  { id: 'task-periodic-off', group: '任务与维护', title: '定期检查关掉了', desc: '文件系统级设成了不定期检查：说明没有另设周期的存储位置都不查、冷数据坏了不会被发现；上一轮（关掉之前）发现一个 object 没有好副本，照实写出来，还有一份没有隔离。', el: <TasksStory data={{ ...tasksIdle, periodic: periodicOff }} /> },
+  { id: 'dlg-periodic', group: '任务与维护 · 对话框', title: '设置定期检查（文件系统级）', desc: '用内置默认、每几天、不定期检查三选一；说明开销。', bare: true, el: <PeriodicCheckDialog setting={null} builtin={30 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-periodic-off', group: '任务与维护 · 对话框', title: '设置定期检查：不定期检查、保存失败', desc: '选了不定期检查时说明后果；保存没成功时原因留在对话框里。', bare: true, el: <PeriodicCheckDialog setting="off" builtin={30 * 24 * 3600_000} error="保存没有成功：周期至少 1 小时" onCancel={noop} onSave={noop} /> },
   { id: 'task-never-checked', group: '任务与维护', title: '现在的后端：还没有检查过', desc: '没有做完过一次检查时不显示数字。', el: <TasksStory data={tasksNeverChecked} /> },
   { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回不会自动认回；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog summary={summarize(tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2)))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },

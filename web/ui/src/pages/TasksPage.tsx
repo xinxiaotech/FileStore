@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, getEvents, getQuarantine, getTasks, nextRun, resumeRepair, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type ScheduledTaskInfo, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type ScheduledTaskInfo, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
 import { useLoad } from '../hooks'
+import { checkEveryText, type CheckEvery } from '../model/location'
 import { summarize, type MaintainAction, type RunningTask, type TasksData } from '../model/tasks'
 import { navigate } from '../route'
-import { DeleteQuarantinedDialog, TasksView } from '../views/TasksView'
+import { DeleteQuarantinedDialog, PeriodicCheckDialog, TasksView } from '../views/TasksView'
 
 /**
  * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
@@ -26,6 +27,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: { name: '回收', desc: (every) => `常驻进程每 ${every}一次：物理删除已到期的旧数据` } },
   evict: { name: '淘汰缓存', desc: '移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次（存储位置新触到保留空间时马上一次）：移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本` } },
   recheck: { name: '读到损坏之后的核对', desc: '读取时读到了损坏的副本：核对那些 object 的每份副本，按检查的规则修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
+  'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份到期的副本` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
@@ -94,6 +96,9 @@ export function TasksPage() {
   const app = useApp()
   const events = useLoad(getEvents, [], 5000)
   const quarantine = useLoad(getQuarantine, [], 15000)
+  const periodic = useLoad(getPeriodic, [], 15000)
+  // 设置文件系统级定期检查周期的对话框：开着时是它的状态。
+  const [periodicEdit, setPeriodicEdit] = useState<{ busy?: boolean; error?: string } | null>(null)
   // 正在确认删除的被隔离的副本：选中的几份，或者全部。
   const [deleting, setDeleting] = useState<{ which: string[] | 'all'; busy?: boolean; error?: string } | null>(null)
   // 开始任务的请求发出去、还没出现在列表里的那一小会儿，按钮也不能再点。
@@ -114,6 +119,7 @@ export function TasksPage() {
     app.reload()
     events.reload()
     quarantine.reload()
+    periodic.reload()
   })
 
   const list = tasks.data
@@ -131,6 +137,7 @@ export function TasksPage() {
     quarantined: quarantine.data?.copies ?? [],
     quarantineTotal: quarantine.data?.total,
     // 检查做完就修复；给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
+    periodic: periodic.data,
     check: list && {
       good: last?.good ?? 0,
       corrupt: last?.corrupt ?? 0,
@@ -203,6 +210,19 @@ export function TasksPage() {
       .finally(() => resuming.current.delete(location))
   }
 
+  const savePeriodic = (setting: CheckEvery | null) => {
+    setPeriodicEdit({ busy: true })
+    setPeriodic(setting).then(
+      () => {
+        setPeriodicEdit(null)
+        app.notify('ok', setting == null ? '文件系统级的定期检查改为内置默认。' : setting === 'off' ? '文件系统级改为不定期检查：没有另设周期的存储位置不再定期检查。' : `文件系统级的定期检查改为${checkEveryText(setting)}。`)
+        periodic.reload()
+        tasks.reload()
+      },
+      (e: unknown) => setPeriodicEdit({ error: `保存没有成功：${errorText(e)}` }),
+    )
+  }
+
   const onTask = (id: string, action: 'pause' | 'limit' | 'cancel') => {
     if (action !== 'cancel') return notImplemented('暂停或限速后台任务')
     cancelTask(Number(id)).then(tasks.reload, (e: unknown) => {
@@ -225,7 +245,13 @@ export function TasksPage() {
       onPauseAll={() => notImplemented('暂停全部后台任务')}
       onBoost={() => notImplemented('加速模式')}
       onOpenFile={(path) => navigate('file', path.split('/').filter(Boolean))}
+      onSetPeriodic={() => setPeriodicEdit({})}
     />
+    {periodicEdit && periodic.data && (
+      <Overlay onClose={() => setPeriodicEdit(null)}>
+        <PeriodicCheckDialog setting={periodic.data.setting} builtin={periodic.data.builtin} busy={periodicEdit.busy} error={periodicEdit.error} onCancel={() => setPeriodicEdit(null)} onSave={savePeriodic} />
+      </Overlay>
+    )}
     {deleting && deletingSummary && (
       <Overlay onClose={() => setDeleting(null)}>
         <DeleteQuarantinedDialog summary={deletingSummary} busy={deleting.busy} error={deleting.error} onCancel={() => setDeleting(null)} onConfirm={confirmDelete} />

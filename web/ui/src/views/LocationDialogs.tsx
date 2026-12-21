@@ -1,12 +1,12 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { size } from '../format'
-import type { LocationInfo } from '../model/location'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery, type LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { clauseRefText } from './clause'
 import { TagsField } from './TagsField'
-import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, Pending, ReserveField, Select } from './parts'
+import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, NumberBox, Pending, ReserveField, Select } from './parts'
 
 /** 唯一副本在某个存储位置上的数据，按目录或文件一行一行列出。 */
 export type AffectedData = { what: string; fileCount: number; bytes: number }[]
@@ -490,6 +490,43 @@ export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; glob
       <span className="muted">剩余可用空间到了保留空间时，不再往这里放新数据，并淘汰这里可淘汰的缓存副本；读、删除、回收、往外搬不受影响。</span>
       <Check label={p.globalError ? `沿用文件系统级设置（读不到它现在的值：${p.globalError}）` : p.global ? `沿用文件系统级设置（${reserveText(p.global)}）` : `沿用文件系统级设置（它没有设置，${builtin}）`} checked={inherit} onChange={setInherit} />
       {!inherit && <ReserveField label="这个存储位置的保留空间" value={r} onChange={setR} />}
+      <Failed error={p.error} />
+    </Dialog>
+  )
+}
+
+/**
+ * 设置这个存储位置自己的定期检查周期，或跟随文件系统级设置。onSave 的 null 表示跟随。
+ * global：文件系统级设置，null 表示它也没设置、用内置默认；builtin：内置默认，不知道时不给。
+ * globalError：读文件系统级设置没有成功的原因，这时不知道跟随的是什么，照实说。
+ */
+export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null; globalError?: string; builtin?: CheckEvery; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
+  const own = p.l.checkEverySetting ?? null
+  const [inherit, setInherit] = useState(own == null)
+  const [off, setOff] = useState(own === 'off')
+  const [days, setDays] = useState<number | null>(checkEveryDays(own ?? p.global ?? p.builtin))
+  const name = useId()
+  const valid = inherit || off || (days != null && Number.isInteger(days) && days >= 1)
+  const builtin = p.builtin ? `用内置默认 ${checkEveryText(p.builtin)}` : '用内置默认'
+  const followed = p.globalError ? `跟随文件系统级设置（读不到它现在的值：${p.globalError}）` : p.global ? `跟随文件系统级设置（${checkEveryText(p.global)}）` : `跟随文件系统级设置（它没有设置，${builtin}）`
+  return (
+    <Dialog
+      title={`设置“${p.l.name}”的定期检查`}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!valid || p.busy} onClick={() => p.onSave(inherit ? null : off ? 'off' : daysToCheckEvery(days ?? 1))}>保存</button></>}
+    >
+      <span className="muted">这里的副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。这里的设置整体替换文件系统级设置，包括不定期检查。</span>
+      <Check label={followed} checked={inherit} onChange={setInherit} />
+      {!inherit && (
+        <div role="radiogroup" aria-label={`${p.l.name} 的定期检查周期`}>
+          <label className="radio"><input type="radio" name={name} checked={!off} onChange={() => setOff(false)} /><span>按周期检查</span></label>
+          {!off && (
+            <div className="row" style={{ alignItems: 'center', gap: 8, margin: '4px 0 8px 28px' }}>每<NumberBox label="周期（天）" width={72} min={1} value={days} onChange={setDays} />天</div>
+          )}
+          <label className="radio"><input type="radio" name={name} checked={off} onChange={() => setOff(true)} /><span>不定期检查</span></label>
+        </div>
+      )}
+      <Note kind="info">{CHECK_COST_NOTE}</Note>
+      {!inherit && off && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
       <Failed error={p.error} />
     </Dialog>
   )

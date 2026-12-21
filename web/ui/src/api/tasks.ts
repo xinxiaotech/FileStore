@@ -1,9 +1,11 @@
 import { get, post } from '../api'
+import type { CheckEvery } from '../model/location'
+import { checkEveryQuery, toCheckEvery } from './locations'
 import { span } from '../format'
-import type { QuarantinedCopy, QuarantineSummary } from '../model/tasks'
+import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
-/** 后台任务的种类。recheck（读到损坏之后的核对）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck'
+/** 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check'
 
 /** 谁发起的：manual 手动开始（网页、接口），auto 常驻进程自己发起（定期，或存储位置状态变化时）。 */
 export type TaskOrigin = 'manual' | 'auto'
@@ -141,3 +143,36 @@ export function deleteQuarantined(which: { ids: string[] } | { until: number }) 
   const q = 'ids' in which ? { ids: which.ids.join(',') } : { all: true, until: which.until }
   return post<{ deleted: number; files: number; bytes: number }>('/api/quarantine/delete', q)
 }
+
+/** `/api/periodic-check` 的原样。周期都是毫秒，0 是不定期检查。 */
+interface ApiPeriodic {
+  setting: number | null
+  builtin: number
+  dueCount: number
+  dueBytes: number
+  offlineDueCount: number
+  nextAt: number | null
+  gap: number
+  last: LastCheckInfo | null
+}
+
+function toPeriodic(p: ApiPeriodic): PeriodicCheckInfo {
+  const l = p.last
+  return {
+    setting: p.setting == null ? null : toCheckEvery(p.setting),
+    builtin: toCheckEvery(p.builtin),
+    dueCount: p.dueCount,
+    dueBytes: p.dueBytes,
+    offlineDueCount: p.offlineDueCount,
+    nextAt: p.nextAt,
+    gap: p.gap,
+    last: l && { at: l.at, good: l.good, corrupt: l.corrupt, missing: l.missing, unreachable: l.unreachable, lostObjects: l.lostObjectCount, quarantined: l.repaired },
+  }
+}
+
+/** 定期检查：文件系统级的周期、现在到期的副本、下一轮、上一轮的结果。 */
+export const getPeriodic = async () => toPeriodic(await get<ApiPeriodic>('/api/periodic-check'))
+
+/** 设置文件系统级的定期检查周期；null 是去掉设置，用内置默认。 */
+export const setPeriodic = async (setting: CheckEvery | null) =>
+  toPeriodic(await post<ApiPeriodic>('/api/periodic-check', setting == null ? { builtin: true } : { every: checkEveryQuery(setting) }))

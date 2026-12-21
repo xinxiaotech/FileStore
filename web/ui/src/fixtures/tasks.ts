@@ -1,4 +1,4 @@
-import type { QuarantinedCopy, TasksData } from '../model/tasks'
+import type { PeriodicCheckInfo, QuarantinedCopy, TasksData } from '../model/tasks'
 import { NOW } from './locations'
 
 const GiB = 1024 ** 3
@@ -21,6 +21,33 @@ const quarantinedLoss: QuarantinedCopy[] = [
   { id: 'q5', location: '外置盘 WD-8T', file: '/照片/2023/IMG_0903.CR3', fileCount: 1, objectId: '3fd0b7192e', reason: 'corrupt', bytes: 7.7 * MiB, at: NOW - 3600_000, refill: 'waiting' },
   { id: 'q6', location: '网盘', file: '/录播/2024/2024-02 直播 07.flv', fileCount: 1, objectId: 'c6e1240a9d', reason: 'missing', bytes: null, at: NOW - 3600_000, refill: 'done' },
 ]
+
+/**
+ * 定期检查：文件系统级用内置默认每 30 天；昨天那一轮核对了 18,240 份，全部无误。现在在线的存储位置上
+ * 到期 2,310 份（新写的和 30 天前核对过的），离线的 WD-8T 上另有 9,800 份等它上线。
+ */
+export const periodicNormal: PeriodicCheckInfo = {
+  setting: null,
+  builtin: 30 * DAY,
+  dueCount: 2_310,
+  dueBytes: 14.2 * GiB,
+  offlineDueCount: 9_800,
+  nextAt: NOW + 7 * 3600_000,
+  gap: DAY,
+  last: { at: NOW - 17 * 3600_000, good: 18_240, corrupt: 0, missing: 0, unreachable: 0, lostObjects: 0, quarantined: 0 },
+}
+
+/** 定期检查在文件系统级关掉了；上一轮（关掉之前）发现 2 份损坏，隔离了 1 份，另一份没有好副本、一个 object 丢了。 */
+export const periodicOff: PeriodicCheckInfo = {
+  setting: 'off',
+  builtin: 30 * DAY,
+  dueCount: 0,
+  dueBytes: 0,
+  offlineDueCount: 0,
+  nextAt: NOW + 52 * DAY,
+  gap: DAY,
+  last: { at: NOW - 3 * DAY, good: 40_112, corrupt: 2, missing: 0, unreachable: 0, lostObjects: 1, quarantined: 1 },
+}
 
 /** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
 type FullTasks = Required<Omit<TasksData, 'quarantineTotal'>>
@@ -51,6 +78,7 @@ export const tasksBusy: FullTasks = {
   },
   // 两天前检查时 WD-8T 已经离线：它上面的副本都接入不上；其余存储位置的副本数加起来是 302,663。
   check: { good: 302_660, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 232_158, at: NOW - 2 * DAY, quarantinedNow: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
+  periodic: periodicNormal,
   quarantined: quarantinedBusy,
   repairPaused: [],
   boost: { level: 'none', scope: null, timeLimit: '开启后 1 小时自动关闭', cap: '512 MiB，超过后退回同步写', dirtyBytes: 0, window: '—' },
@@ -91,6 +119,7 @@ export const tasksBackend: TasksData = {
   idle: ['淘汰缓存：下次不到 1 分钟后'],
   events: tasksBusy.events,
   check: { good: 534_817, corrupt: 3, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 2, unreachableLocations: [] },
+  periodic: { ...periodicNormal, nextAt: NOW - 60_000, offlineDueCount: 0, last: null },
   quarantined: [],
   repairPaused: [],
 }

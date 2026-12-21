@@ -1,6 +1,7 @@
 import { useId, useState } from 'react'
 import { dateTime, size, span } from '../format'
-import { summarize, type BoostLevel, type MaintainAction, type QuarantinedCopy, type QuarantineSummary, type TasksData } from '../model/tasks'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery } from '../model/location'
+import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type TasksData } from '../model/tasks'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 
 export interface TasksViewProps {
@@ -18,6 +19,8 @@ export interface TasksViewProps {
   onBoost: (level: BoostLevel) => void
   /** 打开一个文件的详情（受影响的文件）。 */
   onOpenFile: (path: string) => void
+  /** 打开设置文件系统级定期检查周期的对话框（对话框由调用方弹出）。 */
+  onSetPeriodic: () => void
 }
 
 const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
@@ -29,7 +32,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 /** 手动操作执行中，按钮上的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
 const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在调和…', reclaim: '正在回收…', check: '正在检查…' }
 
-export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
@@ -159,6 +162,11 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
           </Card>
           )}
         </div>
+        {d.periodic ? <PeriodicCard p={d.periodic} now={now} onSet={onSetPeriodic} /> : (
+          <Card title="定期检查" right={todo}>
+            <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对，做完自动修复。</span>
+          </Card>
+        )}
         {d.quarantined == null ? (
           <Card title="被隔离的副本" right={todo}>
             <span className="muted">修复时被隔离的损坏或丢失的副本列在这里，确认没用了再删除。</span>
@@ -206,6 +214,68 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
         </div>
       </div>
     </div>
+  )
+}
+
+/** 定期检查：文件系统级的周期、现在到期多少、下一轮和上一轮。 */
+function PeriodicCard({ p, now, onSet }: { p: PeriodicCheckInfo; now: number; onSet: () => void }) {
+  const every = p.setting ?? p.builtin
+  const last = p.last
+  const problems = last ? last.corrupt + last.missing : 0
+  return (
+    <Card title="定期检查" right={<Chip kind={every === 'off' ? 'warn' : 'mute'}>{`文件系统级：${checkEveryText(every)}`}</Chip>}>
+      <div className="stack" style={{ gap: 12 }}>
+        <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对（从来没核对过的也算，最久没核对的先查），做完自动修复，规则和检查一样。各存储位置可以在详情里另设周期或不定期检查，没设的用这里的。离线的存储位置这一轮跳过，上线之后再查。</span>
+        <Kv
+          label={130}
+          rows={[
+            ['文件系统级周期', <span className="row" key="e">{checkEveryText(every)}<span className="muted">{p.setting == null ? '内置默认' : '文件系统级设置'}</span><button type="button" className="btn small" onClick={onSet}>设置</button></span>],
+            ['现在到期', p.dueCount > 0 ? `${p.dueCount.toLocaleString()} 份副本，${size(p.dueBytes)}：下一轮要读这么多` : '没有'],
+            ['下一轮', p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：常驻进程看到就开始（同组的检查类任务在进行时等它结束）' : `约 ${span(p.nextAt - now)}后（两轮之间至少隔 ${span(p.gap)}）`],
+            ['上一轮', last == null ? '还没有做完过一轮' : `${span(Math.max(0, now - last.at))}前：无误 ${last.good.toLocaleString()}，损坏 ${last.corrupt.toLocaleString()}，丢失 ${last.missing.toLocaleString()}，接入不上 ${last.unreachable.toLocaleString()}（按副本计）${problems > 0 ? `；隔离了 ${last.quarantined.toLocaleString()} 份` : ''}`],
+          ]}
+        />
+        {p.offlineDueCount > 0 && <span className="muted">{`离线的存储位置上另有 ${p.offlineDueCount.toLocaleString()} 份到期的副本，这一轮跳过，上线之后再查。`}</span>}
+        {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
+        {last && problems > last.quarantined && <span className="muted">{`上一轮发现的有问题的副本里，${(problems - last.quarantined).toLocaleString()} 份没有隔离（没有另一份好副本，或者所在的存储位置暂停了自动修复）。`}</span>}
+        <Note kind="info">{CHECK_COST_NOTE}</Note>
+        {every === 'off' && <Note kind="warn">{`文件系统级设成了不定期检查：没有另设周期的存储位置都不定期检查。${CHECK_OFF_NOTE}`}</Note>}
+        <span className="muted">一轮定期检查只看到期的副本，不算“上次检查”；它发现大量丢失时同样暂停对那个存储位置的自动修复，但不解除暂停（解除要整体检查或照常修复）。</span>
+      </div>
+    </Card>
+  )
+}
+
+/** 设置文件系统级的定期检查周期：用内置默认、每几天、不定期检查。onSave 的 null 表示用内置默认。 */
+export function PeriodicCheckDialog(p: { setting: CheckEvery | null; builtin: CheckEvery; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
+  const [mode, setMode] = useState<'builtin' | 'every' | 'off'>(p.setting == null ? 'builtin' : p.setting === 'off' ? 'off' : 'every')
+  const [days, setDays] = useState<number | null>(checkEveryDays(p.setting ?? p.builtin))
+  const name = useId()
+  const valid = mode !== 'every' || (days != null && Number.isInteger(days) && days >= 1)
+  const save = () => p.onSave(mode === 'builtin' ? null : mode === 'off' ? 'off' : daysToCheckEvery(days ?? 1))
+  return (
+    <Dialog
+      title="设置定期检查"
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn primary" disabled={!valid || p.busy} onClick={save}>{p.busy ? '正在保存…' : '保存'}</button>
+        </>
+      }
+    >
+      <span className="muted">文件系统级的周期：副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。存储位置自己设了周期或不定期检查的，不受这里影响。</span>
+      <div role="radiogroup" aria-label="文件系统级的定期检查周期">
+        <label className="radio"><input type="radio" name={name} checked={mode === 'builtin'} onChange={() => setMode('builtin')} /><span>{`用内置默认（${checkEveryText(p.builtin)}）`}</span></label>
+        <label className="radio"><input type="radio" name={name} checked={mode === 'every'} onChange={() => setMode('every')} /><span>按周期检查</span></label>
+        {mode === 'every' && (
+          <div className="row" style={{ alignItems: 'center', gap: 8, margin: '4px 0 8px 28px' }}>每<NumberBox label="周期（天）" width={72} min={1} value={days} onChange={setDays} />天</div>
+        )}
+        <label className="radio"><input type="radio" name={name} checked={mode === 'off'} onChange={() => setMode('off')} /><span>不定期检查</span></label>
+      </div>
+      <Note kind="info">{CHECK_COST_NOTE}</Note>
+      {mode === 'off' && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
   )
 }
 

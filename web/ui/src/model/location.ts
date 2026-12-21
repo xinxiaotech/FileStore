@@ -12,6 +12,29 @@ export interface MatchedRequirement {
 export type ReserveLayer = 'location' | 'global' | 'builtin'
 export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用文件系统级设置', builtin: '内置默认' }
 
+/** 定期检查的一层设置：周期（毫秒），或 'off'（不定期检查）。 */
+export type CheckEvery = number | 'off'
+
+const DAY_MS = 24 * 3600_000
+
+/** 定期检查周期的说法：“每 30 天”“每 12 小时”“不定期检查”。 */
+export function checkEveryText(c: CheckEvery): string {
+  if (c === 'off') return '不定期检查'
+  return c % DAY_MS === 0 ? `每 ${c / DAY_MS} 天` : `每 ${Math.ceil(c / 3600_000)} 小时`
+}
+
+/** 周期按天数编辑时的初值：不满一天的算一天。 */
+export const checkEveryDays = (c: CheckEvery | null | undefined, fallback = 30) => (typeof c === 'number' ? Math.max(1, Math.round(c / DAY_MS)) : fallback)
+
+/** 天数换成周期（毫秒）。 */
+export const daysToCheckEvery = (days: number): CheckEvery => days * DAY_MS
+
+/** 定期检查的开销，设置的地方都要说明。 */
+export const CHECK_COST_NOTE = '定期检查把到期的副本整份读出来核对（校验和是对整份数据算的，只能整份读）：一轮读的数据量等于到期副本的总大小，在网盘上是流量和时间。新写下、还没核对过的副本也算到期，大约一天内会被读回核对一次。'
+
+/** 不定期检查的后果。 */
+export const CHECK_OFF_NOTE = '不定期检查：这里长期不读的数据坏了不会被发现，只有读到它、或者手动检查时才发现；那时如果别处的副本也坏了，就来不及修复了。'
+
 /**
  * 存储位置在界面里的数据形状。视图只认这里的类型，不关心数据从哪来；
  * 示意数据（fixtures）和接口（api/locations.ts）都按它来。
@@ -51,6 +74,11 @@ export interface LocationInfo {
   reserveSetting: Reserve | null
   /** 生效的设置里有比例，总空间却不知道（例如离线），比例这部分暂按 0 算；不给等于没有这种情况。 */
   reserveShareUnknown?: boolean
+  /** 定期检查生效的周期，和来自哪一层（这个存储位置自己的设置、文件系统级设置、内置默认）；后端还没有时不给。 */
+  checkEvery?: CheckEvery
+  checkEveryFrom?: ReserveLayer
+  /** 这个存储位置自己的定期检查周期；没有设置（跟随文件系统级设置）时为 null。 */
+  checkEverySetting?: CheckEvery | null
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
@@ -93,6 +121,7 @@ export type LocationAction =
   | 'rename'
   | 'edit-tags'
   | 'set-reserve'
+  | 'set-check-every'
 
 export const DESIRED_LABEL: Record<DesiredState, string> = {
   pending: '待启用',
@@ -124,6 +153,7 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   rename: '改名',
   'edit-tags': '编辑标签',
   'set-reserve': '设置保留空间',
+  'set-check-every': '设置定期检查',
 }
 
 /** 触到保留空间：可用空间已经不高于保留空间（和后端放数据时的判断一样）。 */
