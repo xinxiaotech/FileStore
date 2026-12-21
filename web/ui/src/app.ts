@@ -50,8 +50,8 @@ export function checkAttention(status: Status): AttentionItem[] {
   if (c && c.lostObjectCount > 0) {
     out.push({ level: 'bad', title: `上次检查发现 ${c.lostObjectCount.toLocaleString()} 个 object 没有好副本`, detail: '它们的副本都损坏或丢失，这部分数据读不出来，要从备份找回。', action })
   } else if (c) {
-    const unhandled = c.corrupt + c.missing - (c.repair ? c.repaired : 0)
-    if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；有问题的副本还没有处理。', action })
+    const unhandled = c.corrupt + c.missing - c.repaired
+    if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；修复时没有隔离它们（所在的存储位置暂停了自动修复，或者修复前重新核对时情况变了），再检查一次。', action })
   }
   if (status.quarantinedCount > 0) {
     out.push({ level: 'warn', title: `${status.quarantinedCount.toLocaleString()} 份被隔离的副本等待确认删除`, detail: '检查时发现它们损坏或丢失，已经隔离：不再算数，调和器从好副本补一份。确认没用了在任务页删除；有的要删除后才能在原来的存储位置补一份。', action: { label: '去处理', page: 'tasks' } })

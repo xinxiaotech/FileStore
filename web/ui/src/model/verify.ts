@@ -33,9 +33,17 @@ export interface VerifyProblem {
   state: 'missing' | 'corrupt'
   /** 核对完已自动修复（隔离）：这个 object 另有一份当下通过核对的副本。核对还没完成时为 false。 */
   quarantined: boolean
-  /** 这个 object 另有一份通过核对的副本，数据还在，但有问题的这份没有被隔离：后端还没有自动修复时是这样。 */
+  /**
+   * 这个 object 另有一份通过核对的副本，数据还在，但有问题的这份没有被隔离：所在的存储位置暂停了自动修复（held），
+   * 或者修复前重新核对时情况变了（它又好了、好的那份读不到了）。
+   */
   unrepaired?: boolean
-  /** 不能修复，但这个 object 还有接入不上的副本：可能还在，恢复后再核对。不能修复又不是这种情况的，object 已丢失。 */
+  /** 所在的存储位置暂停了自动修复（一次丢失大量副本），没有隔离。 */
+  held?: boolean
+  /**
+   * 不能修复，但这个 object 还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本：可能还在，恢复后再核对。
+   * 不能修复又不是这种情况的，object 已丢失。
+   */
   waiting: boolean
 }
 
@@ -64,8 +72,6 @@ export interface VerifyRun {
   problems: VerifyProblem[]
   /** 核对完自动隔离的副本数。 */
   quarantined: number
-  /** 后端还没有自动修复（隔离）时给 false：只报告，不改动副本的记录。 */
-  autoRepair?: false
 }
 
 export const REPLICA_CHECK_TEXT: Record<ReplicaCheck, string> = {

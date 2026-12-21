@@ -1263,7 +1263,7 @@ fn run(steps: &[Step]) -> Result<(), String> {
                     let control = &m.controls[*i];
                     let original = control.read_directly(object);
                     control.overwrite_directly(object, b"garbage".to_vec());
-                    m.layer.check(true).map_err(|e| format!("{n} check {e}"))?;
+                    m.layer.check().map_err(|e| format!("{n} check {e}"))?;
                     if !m.quarantined().contains_key(&(object, lid(*i)))
                         && let Some(original) = original
                     {
@@ -1372,7 +1372,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
     m.flush(id).unwrap();
-    let clean = m.layer.check(false).unwrap();
+    let clean = m.layer.check().unwrap();
     assert_eq!(
         (clean.missing.len(), clean.corrupt.len(), clean.lost.len()),
         (0, 0, 0)
@@ -1389,17 +1389,14 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     assert!(m.controls[a.0[0] as usize - 1].remove_directly(*o1));
     m.controls[b.0[0] as usize - 1].overwrite_directly(*o2, b"garbage".to_vec());
 
-    let found = m.layer.check(false).unwrap();
-    assert_eq!(found.missing, vec![(*o1, a)]);
-    assert_eq!(found.corrupt, vec![(*o2, b)]);
-    assert!(found.lost.is_empty());
-    assert_eq!(found.repaired, 0);
-    assert!(m.quarantined().is_empty(), "不修复的检查不动记录");
     // 内容读取仍然正确（回退到好的副本）。
     assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
 
-    // 修复把两份都隔离：记录留着，损坏的那份文件也留着，不登记待删除。
-    let fixed = m.layer.check(true).unwrap();
+    // 检查做完就修复，把两份都隔离：记录留着，损坏的那份文件也留着，不登记待删除。
+    let fixed = m.layer.check().unwrap();
+    assert_eq!(fixed.missing, vec![(*o1, a)]);
+    assert_eq!(fixed.corrupt, vec![(*o2, b)]);
+    assert!(fixed.lost.is_empty());
     assert_eq!(fixed.repaired, 2);
     assert_eq!(
         m.quarantined(),
@@ -1422,8 +1419,8 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     m.reclaim_everything();
     assert!(m.controls[b.0[0] as usize - 1].contains(*o2));
     m.check_consistent().unwrap();
-    // 再检查：被隔离的不再核对，其余都好；修复是幂等的。
-    let again = m.layer.check(true).unwrap();
+    // 再检查：被隔离的照旧是坏的，不再报告；其余都好；修复是幂等的。
+    let again = m.layer.check().unwrap();
     assert_eq!(
         (again.missing.len(), again.corrupt.len(), again.repaired),
         (0, 0, 0)
@@ -1442,7 +1439,7 @@ fn a_quarantined_file_in_the_way_stays_until_deleted_and_then_the_daemon_refills
     let (object, _) = m.replicas().into_iter().next().unwrap();
     m.controls[0].overwrite_directly(object, b"garbage".to_vec());
     // 修复把它隔离：不算数，文件留着。
-    assert_eq!(m.layer.check(true).unwrap().repaired, 1);
+    assert_eq!(m.layer.check().unwrap().repaired, 1);
     assert_eq!(replica_sets(&m), vec![BTreeSet::from([1])]);
     // 按常驻进程的节奏过很久：调和不往那里放新副本，回收不删被隔离的文件。
     m.run_like_the_daemon(Duration::from_secs(60 * 60));
@@ -1476,7 +1473,7 @@ fn check_reports_lost_objects_and_leaves_their_records_alone() {
     let (o, locs) = m.replicas().into_iter().next().unwrap();
     let l = *locs.iter().next().unwrap();
     assert!(m.controls[l.0[0] as usize - 1].remove_directly(o));
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert_eq!(r.lost, vec![o]);
     assert_eq!(r.repaired, 0);
     assert_eq!(m.replicas()[&o].len(), 1);
@@ -1496,7 +1493,7 @@ fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
     let (o, _) = m.replicas().into_iter().next().unwrap();
     assert!(m.controls[0].remove_directly(o));
     m.set_offline(1, true);
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert!(r.lost.is_empty());
     assert_eq!(
         r.repaired, 0,
@@ -1969,7 +1966,7 @@ fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_does_no
     m.controls[bad.0[0] as usize - 1].overwrite_directly(o, b"garbage".to_vec());
     m.clock.advance(Duration::from_secs(10));
     let check_at = m.clock.now().0 as i64;
-    let r = m.layer.check(false).unwrap();
+    let r = m.layer.check().unwrap();
     assert_eq!(r.corrupt, vec![(o, bad)]);
     let after_check = m.verified_times();
     for (k, t) in &after_check {
@@ -2061,7 +2058,7 @@ fn structure_lists_written_tiles_their_slices_objects_and_replicas() {
     assert!(t0.objects.iter().any(|o| o.live_bytes == o.size - 2));
 
     // 检查通过之后，副本带上最后核对时间。
-    m.layer.check(false).unwrap();
+    m.layer.check().unwrap();
     let now = m.clock.now().0;
     let t0 = m.layer.tile_detail(id, 0).unwrap();
     assert!(
@@ -2349,7 +2346,7 @@ fn verifying_one_blob_reads_each_replica_once_and_reports_progress_tile_by_tile(
 }
 
 #[test]
-fn verifying_tells_repairable_waiting_and_lost_apart_and_changes_no_records() {
+fn verifying_tells_repairable_waiting_and_lost_apart_and_repairs_what_it_can() {
     use crate::data::{ReplicaCheck, TileCheck, VerifyPhase, VerifyRuns};
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
@@ -2369,42 +2366,58 @@ fn verifying_tells_repairable_waiting_and_lost_apart_and_changes_no_records() {
     let r = runs.report(&m.layer, id).unwrap();
     assert_eq!(r.phase, VerifyPhase::Done);
     assert_eq!((r.ok, r.missing, r.corrupt, r.unreachable), (5, 1, 2, 0));
+    // a 丢的那份已经隔离，等待补齐；c 没有好副本，不动。
     assert_eq!(
         r.tiles,
-        vec![(0, TileCheck::Problem), (1, TileCheck::Problem)]
+        vec![(0, TileCheck::Refill), (1, TileCheck::Problem)]
     );
+    assert_eq!(r.quarantined, 1);
     let brief: Vec<_> = r
         .problems
         .iter()
-        .map(|p| (p.tile, p.object, p.location, p.state, p.has_good, p.waiting))
+        .map(|p| {
+            (
+                p.tile,
+                p.object,
+                p.location,
+                p.state,
+                p.has_good,
+                p.waiting,
+                p.quarantined,
+            )
+        })
         .collect();
     assert_eq!(
         brief,
         vec![
-            // 另一份是好的：可以修复。
-            (0, a, lid(0), ReplicaCheck::Missing, true, false),
+            // 另一份是好的：修复了（隔离），结论仍是丢失。
+            (0, a, lid(0), ReplicaCheck::Missing, true, false, true),
             // 两份都坏了：已经丢失。
-            (1, c, lid(0), ReplicaCheck::Corrupt, false, false),
-            (1, c, lid(1), ReplicaCheck::Corrupt, false, false),
+            (1, c, lid(0), ReplicaCheck::Corrupt, false, false, false),
+            (1, c, lid(1), ReplicaCheck::Corrupt, false, false, false),
         ]
     );
     let checks = runs.replica_checks(id).unwrap();
     assert_eq!(checks[&(b, lid(0))], ReplicaCheck::Ok);
-    assert_eq!(checks[&(a, lid(0))], ReplicaCheck::Missing);
+    assert_eq!(checks[&(a, lid(0))], ReplicaCheck::Quarantined);
+    let mut after = before.clone();
+    after.get_mut(&a).unwrap().remove(&lid(0));
+    assert_eq!(m.replicas(), after);
+    assert_eq!(
+        m.quarantined().into_iter().collect::<Vec<_>>(),
+        [((a, lid(0)), crate::data::QuarantineReason::Missing)]
+    );
 
-    // loc1 接入不上时再核对：a 剩下的那份没法确认，不能说丢失。
+    // loc1 接入不上时再核对：c 剩下的那份没法确认，不能说丢失；被隔离的那份 a 不再核对。
     m.set_offline(1, true);
     run_verify(&m, &runs, id);
     let r = runs.report(&m.layer, id).unwrap();
-    assert_eq!((r.ok, r.missing, r.corrupt, r.unreachable), (2, 1, 1, 4));
+    assert_eq!((r.ok, r.missing, r.corrupt, r.unreachable), (2, 0, 1, 4));
     assert_eq!(r.unreachable_at, vec![lid(1)]);
-    let of_a = r.problems.iter().find(|p| p.object == a).unwrap();
-    assert!(!of_a.has_good && of_a.waiting);
+    assert!(r.problems.iter().all(|p| p.object == c));
     let of_c = r.problems.iter().find(|p| p.object == c).unwrap();
-    assert!(!of_c.has_good && of_c.waiting);
-
-    // 核对只读，不改副本记录。
-    assert_eq!(m.replicas(), before);
+    assert!(!of_c.has_good && of_c.waiting && !of_c.quarantined);
+    assert_eq!(m.quarantined().len(), 1);
 }
 
 #[test]
@@ -2504,7 +2517,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     let mut seen = Vec::new();
     let r = m
         .layer
-        .check_with(true, &mut |done, total| {
+        .check_with(&mut |done, total| {
             seen.push((done, total));
             done < 3
         })
@@ -2521,7 +2534,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert_eq!(m.layer.last_check().unwrap(), None);
 
     // 不取消：跑完，报告丢失的那个，修复另一个。
-    let r = m.layer.check_with(true, &mut |_, _| true).unwrap();
+    let r = m.layer.check_with(&mut |_, _| true).unwrap();
     assert!(!r.cancelled);
     assert_eq!((r.checked, r.good, r.corrupt.len()), (8, 5, 3));
     assert_eq!(r.lost, vec![a]);
@@ -2533,7 +2546,6 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     );
     // 做完的检查记进元数据库。
     let last = m.layer.last_check().unwrap().unwrap();
-    assert!(last.repair);
     assert_eq!(
         (last.good, last.corrupt, last.missing, last.unreachable),
         (5, 3, 0, 0)

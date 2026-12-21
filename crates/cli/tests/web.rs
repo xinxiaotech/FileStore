@@ -575,7 +575,8 @@ fn browse_upload_download_delete_and_guard_rails() {
         ) && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
             && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
             && t.contains("\"last_check\":{\"at\":")
-            && t.contains("\"repair\":false,\"good\":"),
+            && t.contains("\"last_check\":{\"at\":")
+            && t.contains(",\"good\":"),
         "{t}"
     );
     // 结果记进后台事件，带着时间。
@@ -1318,7 +1319,7 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
         (200, "{\"deleted\":0,\"files\":0,\"bytes\":0}".to_string())
     );
 
-    // 把 d1 里的 object 文件改坏，做一次带修复的检查：它被隔离。
+    // 把 d1 里的 object 文件改坏，做一次检查：做完就修复，它被隔离。
     let mut stack = vec![dir.path().join("d1").join("object")];
     let mut files = Vec::new();
     while let Some(p) = stack.pop() {
@@ -1337,12 +1338,15 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
     let mut bytes = std::fs::read(victim).unwrap();
     bytes[0] ^= 0xff;
     std::fs::write(victim, &bytes).unwrap();
-    assert_eq!(post("/api/maintain?task=repair").0, 200);
+    assert_eq!(
+        post("/api/maintain?task=repair").0,
+        400,
+        "没有单独的修复任务了"
+    );
+    assert_eq!(post("/api/maintain?task=check").0, 200);
     let last = get("/api/tasks");
     assert!(
-        last.contains("\"repair\":true")
-            && last.contains("\"corrupt\":1")
-            && last.contains("\"repaired\":1"),
+        last.contains("\"corrupt\":1") && last.contains("\"repaired\":1"),
         "{last}"
     );
     let events = get("/api/events");

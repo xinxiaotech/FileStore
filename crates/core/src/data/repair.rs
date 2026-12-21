@@ -69,26 +69,21 @@ pub(super) struct Found {
 pub(super) struct Settled {
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object。
     pub lost: Vec<ObjectId>,
-    /// 隔离的份数。
-    pub repaired: usize,
+    /// 隔离的副本。
+    pub repaired: Vec<(ObjectId, LocationId)>,
     /// 恢复成算数的份数。
     pub restored: usize,
-    /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本数。
-    pub held: usize,
+    /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本。
+    pub held: Vec<(ObjectId, LocationId)>,
     /// 这次之后暂停了自动修复的存储位置。
     pub paused: Vec<LocationId>,
 }
 
 impl DataLayer {
-    /// 按一次做完的核对的结论下结论；`repair` 时再修复：先恢复又通过核对的被隔离的副本
+    /// 按一次做完的核对的结论下结论并修复：先恢复又通过核对的被隔离的副本
     /// （恢复的那份可以当修复用的好副本），再隔离另有好副本的有问题的副本。暂停了自动修复的
     /// 存储位置上的有问题的副本不隔离，记成暂缓修复的副本。
-    pub(super) fn settle(
-        &self,
-        found: &[Found],
-        repair: bool,
-        scope: Scope,
-    ) -> Result<Settled, DataError> {
+    pub(super) fn settle(&self, found: &[Found], scope: Scope) -> Result<Settled, DataError> {
         let mut out = Settled::default();
         // 每个存储位置这次核对了几份算数的副本、其中丢失几份。
         let mut per_loc: BTreeMap<LocationId, (usize, usize)> = BTreeMap::new();
@@ -164,7 +159,7 @@ impl DataLayer {
             tx.commit()?;
             Ok(())
         })?;
-        out.held = held.len();
+        out.held = held.iter().map(|f| (f.object, f.loc)).collect();
         out.paused = self.paused_locations()?.into_iter().collect();
         let paused: BTreeSet<LocationId> = out.paused.iter().copied().collect();
         // 每个 object：好副本数（含这次通过的被隔离的副本）、无法下结论的副本数。暂停了自动
@@ -184,9 +179,6 @@ impl DataLayer {
             .filter(|(_, (good, unknown))| *good == 0 && *unknown == 0)
             .map(|(o, _)| *o)
             .collect();
-        if !repair {
-            return Ok(out);
-        }
         for f in found {
             if f.quarantined && f.result == ReplicaCheck::Ok && self.restore(f)? {
                 out.restored += 1;
@@ -216,7 +208,9 @@ impl DataLayer {
             let Some(good) = good else {
                 continue;
             };
-            out.repaired += self.quarantine(f.object, f.loc, reason, good)?;
+            if self.quarantine(f.object, f.loc, reason, good)? > 0 {
+                out.repaired.push((f.object, f.loc));
+            }
         }
         self.flush_verified();
         Ok(out)

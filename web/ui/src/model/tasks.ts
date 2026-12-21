@@ -41,8 +41,6 @@ export interface CheckResult {
   quarantinedNow: number
   /** 接入不上的副本所在的存储位置（离线或暂时读不出来）。 */
   unreachableLocations: string[]
-  /** 自动修复后端还没有时为 false：检查只报告，不隔离也不补。后端补上后去掉。 */
-  autoRepair?: false
 }
 
 /**

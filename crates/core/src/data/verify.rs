@@ -1,10 +1,13 @@
-//! 核对单个 blob：从它当前读得到的 object 出发，逐份副本读出来核对大小和校验和。
+//! 核对单个 blob：从它当前读得到的 object 出发，逐份算数的副本读出来核对大小和校验和；
+//! 做完（没有被取消）时按整体检查的规则修复，同样受“大量丢失时暂停”约束（见 `repair` 模块）。
 //!
 //! 一次核对的状态只在内存里，保留到被关闭或再次核对；进程重启后没有了，重新核对即可，
-//! 已经记下的最后核对时间不受影响。核对只读存储位置，不改副本表，所以随时可以取消。
-//! 核对期间被改写或整理换掉的 object 不再属于这个 blob，汇总时不算它们。
+//! 已经记下的最后核对时间、做过的修复不受影响。核对的过程只读存储位置，所以随时可以取消，
+//! 取消的不修复。核对期间被改写或整理换掉的 object 不再属于这个 blob，汇总时不算它们。
 
 use std::collections::{BTreeSet, HashMap};
+
+use super::repair::{Found, Scope};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,12 +29,16 @@ pub enum ReplicaCheck {
     Corrupt,
     /// 所在的存储位置没有接入，或者读它时出了“不存在”以外的错误：不能说无误，也不能说有问题。
     Unreachable,
+    /// 核对之后修复时被隔离了，等调和器补齐。
+    Quarantined,
 }
 
-/// 一个 tile 的核对状态，取其中最差的：有问题、接入不上、还没完成、全部无误。
+/// 一个 tile 的核对状态，取其中最差的：有问题、等待补齐、接入不上、还没完成、全部无误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileCheck {
     Problem,
+    /// 有问题的副本已经隔离，等调和器补齐。
+    Refill,
     Unreachable,
     Checking,
     Pending,
@@ -43,6 +50,8 @@ impl TileCheck {
         let has = |s: ReplicaCheck| replicas.contains(&s);
         if has(ReplicaCheck::Missing) || has(ReplicaCheck::Corrupt) {
             TileCheck::Problem
+        } else if has(ReplicaCheck::Quarantined) {
+            TileCheck::Refill
         } else if has(ReplicaCheck::Unreachable) {
             TileCheck::Unreachable
         } else if has(ReplicaCheck::Checking)
@@ -78,9 +87,13 @@ pub struct VerifyProblem {
     pub state: ReplicaCheck,
     /// 这个 object 另有一份这次核对通过的副本：数据还在，可以修复。
     pub has_good: bool,
-    /// 没有通过的副本，但还有接入不上的副本：可能还在，恢复之后再核对。
-    /// 两者都不是、并且核对已经完成时，这个 object 已经丢失。
+    /// 没有通过的副本，但还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本：
+    /// 可能还在，恢复之后再核对。两者都不是、并且核对已经完成时，这个 object 已经丢失。
     pub waiting: bool,
+    /// 核对完已经隔离（修复了）。
+    pub quarantined: bool,
+    /// 所在的存储位置暂停了自动修复，没有隔离。
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +114,8 @@ pub struct VerifyReport {
     /// 接入不上的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
     pub problems: Vec<VerifyProblem>,
+    /// 核对完隔离的份数。
+    pub quarantined: usize,
 }
 
 struct Target {
@@ -114,7 +129,12 @@ struct RunState {
     phase: VerifyPhase,
     /// 下一份要核对的副本在 `targets` 里的位置，也就是已经核对的份数。
     next: usize,
+    /// 每份副本核对的结论（无误、丢失、损坏、接入不上）；修复之后也不改。
     results: HashMap<(ObjectId, LocationId), ReplicaCheck>,
+    /// 核对完修复时隔离的副本。
+    quarantined: BTreeSet<(ObjectId, LocationId)>,
+    /// 所在的存储位置暂停了自动修复、没有隔离的有问题的副本。
+    held: BTreeSet<(ObjectId, LocationId)>,
 }
 
 /// 对一个 blob 的一次核对。
@@ -127,7 +147,7 @@ pub struct VerifyRun {
 }
 
 impl VerifyRun {
-    /// 核对下一份副本。还有要核对的返回真；核对完或被取消返回假。
+    /// 核对下一份副本。还有要核对的返回真；核对完（并且修复完）或被取消返回假。
     pub fn step(&self, layer: &DataLayer) -> bool {
         let index = {
             let mut st = self.state.lock().unwrap();
@@ -136,12 +156,13 @@ impl VerifyRun {
             }
             if self.cancel.load(Ordering::Relaxed) {
                 st.phase = VerifyPhase::Cancelled;
-            } else if st.next >= self.targets.len() {
-                st.phase = VerifyPhase::Done;
-            }
-            if st.phase != VerifyPhase::Running {
                 drop(st);
                 layer.flush_verified();
+                return false;
+            }
+            if st.next >= self.targets.len() {
+                drop(st);
+                self.settle(layer);
                 return false;
             }
             st.next
@@ -158,13 +179,51 @@ impl VerifyRun {
             st.results.insert((t.object, t.location), r);
         }
         st.next = index + 1;
-        if st.next >= self.targets.len() {
-            st.phase = VerifyPhase::Done;
-            drop(st);
-            layer.flush_verified();
-            return false;
-        }
         true
+    }
+
+    /// 全部核对完：按整体检查的规则修复，然后标为做完。修复出错时只是不修复，结果照样给出。
+    /// 修复期间仍算在核对，不会被再次开始。
+    fn settle(&self, layer: &DataLayer) {
+        layer.flush_verified();
+        let found: Vec<Found> = {
+            let st = self.state.lock().unwrap();
+            self.targets
+                .iter()
+                .filter_map(|t| {
+                    let result = *st.results.get(&(t.object, t.location))?;
+                    Some(Found {
+                        object: t.object,
+                        loc: t.location,
+                        size: t.size,
+                        checksum: t.checksum,
+                        result,
+                        quarantined: false,
+                    })
+                })
+                .collect()
+        };
+        let settled = if self.cancel.load(Ordering::Relaxed) {
+            None
+        } else {
+            layer.settle(&found, Scope::Part).ok()
+        };
+        let mut st = self.state.lock().unwrap();
+        match settled {
+            Some(s) => {
+                st.quarantined = s.repaired.into_iter().collect();
+                st.held = s.held.into_iter().collect();
+                st.phase = VerifyPhase::Done;
+            }
+            // 修复之前被取消（或者修复出错）：不修复，结果照样留着。
+            None if self.cancel.load(Ordering::Relaxed) => st.phase = VerifyPhase::Cancelled,
+            None => st.phase = VerifyPhase::Done,
+        }
+    }
+
+    /// 核对完的修复隔离了副本：要调和补齐。
+    pub fn quarantined_any(&self) -> bool {
+        !self.state.lock().unwrap().quarantined.is_empty()
     }
 
     fn finished(&self) -> bool {
@@ -218,17 +277,30 @@ impl VerifyRuns {
                 phase: VerifyPhase::Running,
                 next: 0,
                 results: HashMap::new(),
+                quarantined: BTreeSet::new(),
+                held: BTreeSet::new(),
             }),
         });
         runs.insert(blob, run.clone());
         Ok(Some(run))
     }
 
-    /// 开始核对，在后台线程里跑完。已经在核对的不重新开始。
-    pub fn start(&self, layer: &Arc<DataLayer>, blob: BlobId) -> Result<(), DataError> {
+    /// 开始核对，在后台线程里跑完。已经在核对的不重新开始。核对完的修复隔离了副本时调用
+    /// `after_repair`（常驻进程用它马上开始调和）。
+    pub fn start(
+        &self,
+        layer: &Arc<DataLayer>,
+        blob: BlobId,
+        after_repair: impl FnOnce() + Send + 'static,
+    ) -> Result<(), DataError> {
         if let Some(run) = self.begin(layer, blob)? {
             let layer = layer.clone();
-            std::thread::spawn(move || while run.step(&layer) {});
+            std::thread::spawn(move || {
+                while run.step(&layer) {}
+                if run.quarantined_any() {
+                    after_repair();
+                }
+            });
         }
         Ok(())
     }
@@ -255,6 +327,9 @@ impl VerifyRuns {
         let run = self.runs.lock().unwrap().get(&blob).cloned()?;
         let st = run.state.lock().unwrap();
         let mut out = st.results.clone();
+        for key in &st.quarantined {
+            out.insert(*key, ReplicaCheck::Quarantined);
+        }
         if st.phase == VerifyPhase::Running
             && let Some(t) = run.targets.get(st.next)
         {
@@ -282,12 +357,24 @@ impl VerifyRuns {
                 unreachable: 0,
                 unreachable_at: Vec::new(),
                 problems: Vec::new(),
+                quarantined: 0,
             });
         };
-        let (phase, done) = {
+        let (phase, done, results, quarantined, held) = {
             let st = run.state.lock().unwrap();
-            (st.phase, st.next)
+            (
+                st.phase,
+                st.next,
+                st.results.clone(),
+                st.quarantined.clone(),
+                st.held.clone(),
+            )
         };
+        // 这次核对过的 object 只看核对过的副本：之后才有的（比如修复后补齐的）不算，免得
+        // 显示成“没核对”。这次没有核对的 object（核对之后才写的）照常算“本次未核对”。
+        let targets: BTreeSet<(ObjectId, LocationId)> =
+            run.targets.iter().map(|t| (t.object, t.location)).collect();
+        let checked_objects: BTreeSet<ObjectId> = run.targets.iter().map(|t| t.object).collect();
         let checks = self.replica_checks(blob).unwrap_or_default();
         let state_of = |object: ObjectId, loc: LocationId| {
             checks
@@ -307,27 +394,57 @@ impl VerifyRuns {
             unreachable: 0,
             unreachable_at: Vec::new(),
             problems: Vec::new(),
+            quarantined: quarantined.len(),
         };
         let mut seen: BTreeSet<ObjectId> = BTreeSet::new();
         let mut unreachable_at: BTreeSet<LocationId> = BTreeSet::new();
         for (tile, objects) in &visible {
             let mut states = Vec::new();
             for o in objects {
-                let list = replicas.get(&o.id).map(Vec::as_slice).unwrap_or_default();
+                // 现在还算数的副本加上这次隔离的，只要这次核对过的。
+                let mut list: Vec<LocationId> = replicas
+                    .get(&o.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| r.loc)
+                    .chain(
+                        quarantined
+                            .iter()
+                            .filter(|(q, _)| *q == o.id)
+                            .map(|(_, l)| *l),
+                    )
+                    .filter(|l| !checked_objects.contains(&o.id) || targets.contains(&(o.id, *l)))
+                    .collect();
+                list.sort();
+                list.dedup();
                 let of_object: Vec<ReplicaCheck> =
-                    list.iter().map(|r| state_of(o.id, r.loc)).collect();
+                    list.iter().map(|l| state_of(o.id, *l)).collect();
                 states.extend(&of_object);
                 if !seen.insert(o.id) {
                     continue;
                 }
-                let has_good = of_object.contains(&ReplicaCheck::Ok);
-                let waiting = !has_good && of_object.contains(&ReplicaCheck::Unreachable);
-                for (r, state) in list.iter().zip(&of_object) {
+                let verdicts: Vec<ReplicaCheck> = list
+                    .iter()
+                    .map(|l| {
+                        results
+                            .get(&(o.id, *l))
+                            .copied()
+                            .unwrap_or(ReplicaCheck::Pending)
+                    })
+                    .collect();
+                let has_good = verdicts.contains(&ReplicaCheck::Ok);
+                let waiting = !has_good
+                    && list.iter().zip(&verdicts).any(|(l, v)| {
+                        *v == ReplicaCheck::Unreachable
+                            || (*v == ReplicaCheck::Missing && held.contains(&(o.id, *l)))
+                    });
+                for (loc, state) in list.iter().zip(&verdicts) {
                     match state {
                         ReplicaCheck::Ok => report.ok += 1,
                         ReplicaCheck::Unreachable => {
                             report.unreachable += 1;
-                            unreachable_at.insert(r.loc);
+                            unreachable_at.insert(*loc);
                         }
                         ReplicaCheck::Missing | ReplicaCheck::Corrupt => {
                             if *state == ReplicaCheck::Missing {
@@ -338,13 +455,15 @@ impl VerifyRuns {
                             report.problems.push(VerifyProblem {
                                 tile: *tile,
                                 object: o.id,
-                                location: r.loc,
+                                location: *loc,
                                 state: *state,
                                 has_good,
                                 waiting,
+                                quarantined: quarantined.contains(&(o.id, *loc)),
+                                held: held.contains(&(o.id, *loc)),
                             });
                         }
-                        ReplicaCheck::Pending | ReplicaCheck::Checking => {}
+                        _ => {}
                     }
                 }
             }

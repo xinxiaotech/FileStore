@@ -60,7 +60,7 @@ fn many_missing_on_one_location_pause_its_repair_and_nothing_there_is_quarantine
     m.controls[0].overwrite_directly(objs[11], b"garbage".to_vec());
     m.clock.advance(Duration::from_secs(5));
     let at = m.clock.now().0;
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert_eq!((r.missing.len(), r.corrupt.len()), (11, 1));
     assert_eq!(r.repaired, 0, "暂停期间损坏的副本也不隔离");
     assert_eq!((r.held, r.paused.clone()), (12, vec![a]));
@@ -86,7 +86,7 @@ fn objects_missing_on_a_paused_location_are_not_called_lost() {
     remove_files(&m, a, &objs);
     // 第一个 object 在 B 上那份也坏了：按理没有好副本，但 A 上那份只是暂停了、不下结论。
     m.controls[1].overwrite_directly(objs[0], b"garbage".to_vec());
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert_eq!(r.paused, vec![a]);
     assert!(r.lost.is_empty());
     // B 上那份坏的照常修复不了（没有当下通过的另一份），也不被隔离。
@@ -99,7 +99,7 @@ fn fewer_missing_than_the_threshold_are_repaired_as_usual() {
     let (_, _, objs) = objects(&m, PAUSE_MIN_MISSING - 1);
     let a = lid(0);
     remove_files(&m, a, &objs);
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert!(r.paused.is_empty());
     assert_eq!((r.repaired, r.held), (PAUSE_MIN_MISSING - 1, 0));
     assert!(m.layer.repair_pauses().unwrap().is_empty());
@@ -118,15 +118,15 @@ fn the_next_check_decides_again_and_an_offline_location_keeps_its_pause() {
         .collect();
     assert!(on_a.len() >= PAUSE_MIN_MISSING, "{} 份在 A 上", on_a.len());
     let files = remove_files(&m, a, &on_a);
-    assert_eq!(m.layer.check(true).unwrap().paused, vec![a]);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
     // A 离线时检查：一份都没核对到，暂停照旧。
     m.set_offline(0, true);
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert_eq!((r.paused.clone(), r.repaired), (vec![a], 0));
     m.set_offline(0, false);
     // 路径修好了（文件都回来了）：重新检查按这次的结果判定，暂停解除。
     put_back(&m, a, files);
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert!(r.paused.is_empty() && r.missing.is_empty());
     assert!(m.layer.repair_pauses().unwrap().is_empty());
     m.check_consistent().unwrap();
@@ -139,10 +139,10 @@ fn a_check_that_finds_few_missing_lifts_the_pause_and_repairs_them() {
     let (_, _, objs) = objects(&m, 12);
     let a = lid(0);
     let files = remove_files(&m, a, &objs);
-    assert_eq!(m.layer.check(true).unwrap().paused, vec![a]);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
     // 大部分放回去了，只剩两份真丢了：不再算大量丢失，照常隔离这两份。
     put_back(&m, a, files.into_iter().skip(2).collect());
-    let r = m.layer.check(true).unwrap();
+    let r = m.layer.check().unwrap();
     assert!(r.paused.is_empty());
     assert_eq!(r.repaired, 2);
     assert_eq!(
@@ -157,15 +157,15 @@ fn a_cancelled_check_does_not_change_the_pause() {
     let (_, _, objs) = objects(&m, 12);
     let a = lid(0);
     let files = remove_files(&m, a, &objs);
-    let r = m.layer.check_with(true, &mut |done, _| done < 20).unwrap();
+    let r = m.layer.check_with(&mut |done, _| done < 20).unwrap();
     assert!(r.cancelled && r.paused.is_empty());
     assert!(
         m.layer.repair_pauses().unwrap().is_empty(),
         "取消的检查不暂停"
     );
-    assert_eq!(m.layer.check(true).unwrap().paused, vec![a]);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
     put_back(&m, a, files);
-    let r = m.layer.check_with(true, &mut |done, _| done < 20).unwrap();
+    let r = m.layer.check_with(&mut |done, _| done < 20).unwrap();
     assert!(r.cancelled);
     assert_eq!(m.layer.repair_pauses().unwrap().len(), 1, "也不解除");
 }
@@ -175,9 +175,80 @@ fn held_replicas_that_are_gone_no_longer_count_toward_the_pause() {
     let m = Multi::new(2, copies(2));
     let (id, _, objs) = objects(&m, 12);
     remove_files(&m, lid(0), &objs);
-    m.layer.check(true).unwrap();
+    m.layer.check().unwrap();
     assert_eq!(m.layer.repair_pauses().unwrap()[0].missing, 12);
     // 文件被删除：副本记录随之没有了，不再算暂缓修复的副本。
     m.layer.delete(id).unwrap();
     assert_eq!(m.layer.repair_pauses().unwrap()[0].missing, 11);
+}
+
+/// 把一次单个文件的核对跑到底，返回结果。
+fn verify(m: &Multi, id: BlobId) -> crate::data::VerifyReport {
+    let runs = crate::data::VerifyRuns::default();
+    let run = runs.begin(&m.layer, id).unwrap().unwrap();
+    while run.step(&m.layer) {}
+    runs.report(&m.layer, id).unwrap()
+}
+
+#[test]
+fn checking_one_file_obeys_the_pause_and_does_not_lift_it() {
+    let m = Multi::new(2, copies(2));
+    let (first, _, objs) = objects(&m, 12);
+    let a = lid(0);
+    let first_object = m.layer.tile_detail(first, 0).unwrap().objects[0].id;
+    let files = remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    // 只放回别的文件：第一个文件在 A 上那份还是丢的。
+    put_back(
+        &m,
+        a,
+        files
+            .into_iter()
+            .filter(|(o, _)| *o != first_object)
+            .collect(),
+    );
+    let r = verify(&m, first);
+    assert_eq!((r.missing, r.quarantined), (1, 0));
+    let p = &r.problems[0];
+    assert!(p.held && !p.quarantined && p.has_good);
+    assert!(m.quarantined().is_empty(), "暂停期间不隔离");
+    // 只看了一个文件，不解除暂停。
+    assert_eq!(m.layer.repair_pauses().unwrap()[0].location, a);
+}
+
+#[test]
+fn checking_one_file_with_many_missing_pauses_the_location() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    // 一个文件分成好几个 tile、十几个 object。
+    let data: Vec<u8> = (0..200).map(|i| i as u8).collect();
+    m.layer.write_at(id, 0, &data).unwrap();
+    m.flush(id).unwrap();
+    let objs: Vec<ObjectId> = m.replicas().into_keys().collect();
+    assert!(objs.len() >= PAUSE_MIN_MISSING);
+    remove_files(&m, lid(1), &objs);
+    let r = verify(&m, id);
+    assert_eq!(r.quarantined, 0);
+    assert!(r.problems.iter().all(|p| p.held && p.has_good));
+    let p = m.layer.repair_pauses().unwrap();
+    assert_eq!((p[0].location, p[0].missing), (lid(1), objs.len()));
+    assert_eq!(m.layer.read_at(id, 0, 200).unwrap(), data);
+}
+
+#[test]
+fn a_cancelled_file_check_repairs_nothing() {
+    let m = Multi::new(2, copies(2));
+    let (id, _, objs) = objects(&m, 1);
+    remove_files(&m, lid(0), &objs);
+    let runs = crate::data::VerifyRuns::default();
+    let run = runs.begin(&m.layer, id).unwrap().unwrap();
+    assert!(run.step(&m.layer));
+    assert!(run.step(&m.layer));
+    // 两份都核对了，还没修复时取消。
+    runs.cancel(id);
+    assert!(!run.step(&m.layer));
+    let r = runs.report(&m.layer, id).unwrap();
+    assert_eq!(r.phase, crate::data::VerifyPhase::Cancelled);
+    assert_eq!((r.missing, r.quarantined), (1, 0));
+    assert!(m.quarantined().is_empty());
 }

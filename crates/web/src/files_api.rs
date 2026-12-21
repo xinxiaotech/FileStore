@@ -411,6 +411,7 @@ fn replica_check_name(c: ReplicaCheck) -> &'static str {
         ReplicaCheck::Missing => "missing",
         ReplicaCheck::Corrupt => "corrupt",
         ReplicaCheck::Unreachable => "unreachable",
+        ReplicaCheck::Quarantined => "quarantined",
     }
 }
 
@@ -427,6 +428,7 @@ fn verify_json(r: &VerifyReport, names: &Names) -> String {
         .map(|(index, check)| {
             let check = match check {
                 TileCheck::Problem => "problem",
+                TileCheck::Refill => "refill",
                 TileCheck::Unreachable => "unreachable",
                 TileCheck::Checking => "checking",
                 TileCheck::Pending => "pending",
@@ -447,6 +449,8 @@ fn verify_json(r: &VerifyReport, names: &Names) -> String {
                 ("state", json::string(replica_check_name(p.state))),
                 ("has_good", p.has_good.to_string()),
                 ("waiting", p.waiting.to_string()),
+                ("quarantined", p.quarantined.to_string()),
+                ("held", p.held.to_string()),
             ])
         })
         .collect();
@@ -480,6 +484,7 @@ fn verify_json(r: &VerifyReport, names: &Names) -> String {
             ),
         ),
         ("problems", json::array(problems)),
+        ("quarantined", r.quarantined.to_string()),
     ])
 }
 
@@ -503,7 +508,15 @@ pub(crate) fn verify_control(svc: &Services, req: &Request, action: &str) -> R {
     need_post(req)?;
     let blob = blob_at(svc, req)?;
     match action {
-        "start" => svc.verify.start(&svc.layer, blob).map_err(fs_err)?,
+        "start" => {
+            // 核对完的修复隔离了副本时马上调和，不等下一轮。
+            let tasks = svc.tasks.clone();
+            svc.verify
+                .start(&svc.layer, blob, move || {
+                    tasks.request(filestore_core::tasks::Kind::Reconcile);
+                })
+                .map_err(fs_err)?
+        }
         "cancel" => svc.verify.cancel(blob),
         _ => svc.verify.close(blob),
     }

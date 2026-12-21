@@ -673,7 +673,7 @@ fn quarantined_replicas_are_listed_and_deleted_only_with_yes() {
 }
 
 #[test]
-fn a_repairing_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_it() {
+fn the_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = two_copies(dir.path());
     // 把 d1 里那个 object 的文件改坏（文件只有一个 tile，只有一个 object）。
@@ -696,14 +696,12 @@ fn a_repairing_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_i
     bytes[0] ^= 0xff;
     std::fs::write(victim, &bytes).unwrap();
 
-    // 不修复的检查只报告。
-    let s = ok(&db, &["maintain", "check"], None);
-    assert!(s.contains("损坏 1") && s.contains("已隔离 0"), "{s}");
     let s = ok(&db, &["maintain", "quarantine", "list"], None);
     assert!(s.contains("没有被隔离的副本"), "{s}");
-    // 修复：隔离，文件留着。
-    let s = ok(&db, &["maintain", "check", "--repair"], None);
+    // 检查做完就修复：隔离，文件留着；接着调和（只有两个存储位置，补不了）。
+    let s = ok(&db, &["maintain", "check"], None);
     assert!(s.contains("损坏 1") && s.contains("已隔离 1"), "{s}");
+    assert!(s.contains("调和：") && s.contains("未满足 1"), "{s}");
     assert!(victim.exists());
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("1 份副本被隔离"), "{s}");
@@ -720,8 +718,9 @@ fn a_repairing_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_i
     // 只有两个存储位置：调和补不了，被隔离的文件不动；检查也不再报告它。
     ok(&db, &["maintain", "reconcile"], None);
     assert_eq!(std::fs::read(victim).unwrap(), bytes);
-    let s = ok(&db, &["maintain", "check", "--repair"], None);
+    let s = ok(&db, &["maintain", "check"], None);
     assert!(s.contains("损坏 0") && s.contains("已隔离 0"), "{s}");
+    assert!(!s.contains("调和："), "没有改动副本，不调和：{s}");
     // 读取用好的那份。
     assert_eq!(
         ok(&db, &["file", "cat", "/照片/a.jpg"], None).into_bytes(),

@@ -237,13 +237,11 @@ pub enum MaintainCommand {
     Reclaim,
     /// 让每个 object 的副本符合策略：补缺的，满足后清多余的
     Reconcile,
-    /// 逐个副本核对大小和校验和，找出丢失和损坏的副本
-    Check {
-        /// 隔离有问题的副本（这个 object 另有一份当下核对通过的副本时才隔离，缓存副本也算）：
-        /// 它不再算数，记录和文件留着，用 maintain quarantine 查看和删除；之后调和从好的副本补一份
-        #[arg(long)]
-        repair: bool,
-    },
+    /// 逐个副本核对大小和校验和，找出丢失和损坏的副本，做完之后修复：隔离有问题的副本
+    /// （这个 object 另有一份当下核对通过的副本时才隔离，缓存副本也算），恢复又通过核对的
+    /// 被隔离的副本，然后调和。被隔离的副本不再算数，记录和文件留着，用 maintain quarantine
+    /// 查看和删除。一个存储位置一次丢失大量副本时暂停对它的修复
+    Check,
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),

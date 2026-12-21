@@ -22,7 +22,6 @@ pub enum Kind {
     Reclaim,
     Evict,
     Check,
-    Repair,
 }
 
 impl Kind {
@@ -32,7 +31,6 @@ impl Kind {
             "reclaim" => Kind::Reclaim,
             "evict" => Kind::Evict,
             "check" => Kind::Check,
-            "repair" => Kind::Repair,
             _ => return None,
         })
     }
@@ -43,17 +41,16 @@ impl Kind {
             Kind::Reclaim => "reclaim",
             Kind::Evict => "evict",
             Kind::Check => "check",
-            Kind::Repair => "repair",
         }
     }
 
-    /// 检查和修复读的是同一批副本，算同一件事，不同时跑两个。
+    /// 同一组的任务不同时跑。
     fn group(self) -> u8 {
         match self {
             Kind::Reconcile => 0,
             Kind::Reclaim => 1,
             Kind::Evict => 2,
-            Kind::Check | Kind::Repair => 3,
+            Kind::Check => 3,
         }
     }
 }
@@ -154,9 +151,8 @@ pub enum Report {
     Reconcile(ReconcileReport),
     Reclaim(ReclaimReport),
     Evict(EvictReport),
+    /// 检查，做完时已经修复。
     Check(CheckReport),
-    /// 检查并修复：结果和检查一样，另外说隔离了几份。
-    Repair(CheckReport),
 }
 
 impl Report {
@@ -166,7 +162,7 @@ impl Report {
             Report::Reconcile(r) => r.cancelled,
             Report::Reclaim(r) => r.cancelled,
             Report::Evict(r) => r.cancelled,
-            Report::Check(r) | Report::Repair(r) => r.cancelled,
+            Report::Check(r) => r.cancelled,
         }
     }
 
@@ -177,8 +173,13 @@ impl Report {
             Report::Reconcile(r) => r.copied + r.removed + r.protected + r.failed > 0,
             Report::Reclaim(r) => r.removed > 0,
             Report::Evict(r) => r.evicted > 0,
-            Report::Check(_) | Report::Repair(_) => true,
+            Report::Check(_) => true,
         }
+    }
+
+    /// 做完之后要马上调和：检查隔离或恢复了副本，要补齐或移除多余的副本。
+    pub fn wants_reconcile(&self) -> bool {
+        matches!(self, Report::Check(r) if !r.cancelled && r.changed_replicas())
     }
 
     /// 给人看的一句话。
@@ -197,14 +198,6 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}淘汰了 {} 份过期的缓存副本", r.evicted),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}{}",
-                r.checked,
-                r.missing.len(),
-                r.corrupt.len(),
-                r.unreachable,
-                paused_note(r)
-            ),
-            Report::Repair(r) => format!(
                 "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
                 r.checked,
                 r.missing.len(),
@@ -234,12 +227,17 @@ fn paused_note(r: &CheckReport) -> String {
     )
 }
 
+/// 请常驻进程的维护循环尽快做一种任务。
+pub type Requester = Arc<dyn Fn(Kind) + Send + Sync>;
+
 #[derive(Default)]
 struct State {
     next_id: u64,
     running: Vec<Arc<Task>>,
     finished: VecDeque<Finished>,
     schedules: Vec<Schedule>,
+    /// 维护循环在运行时，由它登记。
+    requester: Option<Requester>,
 }
 
 #[derive(Default)]
@@ -285,6 +283,11 @@ impl Running {
         let idle_run = self.task.origin == Origin::Auto
             && matches!(result, Ok(r) if !r.cancelled() && !r.changed_anything());
         finish(&self.state, &self.task, ok, cancelled, message, idle_run);
+        // 修复改动了副本表：马上调和，不等下一轮。在登记处的锁外面请求，维护循环收到请求时
+        // 要拿它自己的锁。
+        if matches!(result, Ok(r) if r.wants_reconcile()) {
+            request(&self.state, Kind::Reconcile);
+        }
     }
 
     /// 要求取消的句柄，给要在别处取消它的一方（常驻进程停止时）。
@@ -333,6 +336,18 @@ fn finish(
     });
     while st.finished.len() > KEEP_FINISHED {
         st.finished.pop_front();
+    }
+}
+
+/// 请维护循环尽快做一次 `kind`。没有维护循环时返回假。
+fn request(state: &Mutex<State>, kind: Kind) -> bool {
+    let requester = lock(state).requester.clone();
+    match requester {
+        Some(r) => {
+            r(kind);
+            true
+        }
+        None => false,
     }
 }
 
@@ -414,6 +429,18 @@ impl Tasks {
         st.schedules.sort_by_key(|s| s.kind);
     }
 
+    /// 维护循环登记（或者停止时撤销）接收“尽快做一次”的请求的一方。
+    pub fn set_requester(&self, requester: Option<Requester>) {
+        lock(&self.state).requester = requester;
+    }
+
+    /// 请维护循环尽快做一次 `kind`（现在用于修复之后马上调和）：它登记成常驻进程发起的任务，
+    /// 看得到进度；同种任务正在进行时等它结束再做，排着的几次合并成一次。没有维护循环时
+    /// 返回假，什么也不做。
+    pub fn request(&self, kind: Kind) -> bool {
+        request(&self.state, kind)
+    }
+
     /// 常驻进程定期做的任务的安排；没有维护循环时是空的。
     pub fn schedules(&self) -> Vec<Schedule> {
         lock(&self.state).schedules.clone()
@@ -436,8 +463,7 @@ pub fn execute(
         Kind::Reconcile => Report::Reconcile(layer.reconcile_with(&mut track)?),
         Kind::Reclaim => Report::Reclaim(layer.reclaim_with(&mut track)?),
         Kind::Evict => Report::Evict(layer.evict_expired_with(&mut track)?),
-        Kind::Check => Report::Check(layer.check_with(false, &mut track)?),
-        Kind::Repair => Report::Repair(layer.check_with(true, &mut track)?),
+        Kind::Check => Report::Check(layer.check_with(&mut track)?),
     };
     if let (Some(n), false) = (total, report.cancelled()) {
         // 做完了，这时要求取消已经不起作用。
@@ -454,8 +480,8 @@ mod tests {
     fn a_second_task_of_the_same_group_is_refused_until_the_first_ends() {
         let tasks = Tasks::default();
         let check = tasks.begin(Kind::Check, Origin::Manual).unwrap();
-        // 检查和修复算同一组；手动开始的和常驻进程发起的一样算。
-        assert!(tasks.begin(Kind::Repair, Origin::Auto).is_err());
+        // 手动开始的和常驻进程发起的一样算。
+        assert!(tasks.begin(Kind::Check, Origin::Auto).is_err());
         let reconcile = tasks.begin(Kind::Reconcile, Origin::Auto).unwrap();
         assert_ne!(check.id, reconcile.id);
         assert_eq!(tasks.running().len(), 2);
@@ -464,7 +490,7 @@ mod tests {
             cancelled: false,
         })));
         assert_eq!(tasks.running().len(), 1);
-        let _repair = tasks.begin(Kind::Repair, Origin::Auto).unwrap();
+        let _again = tasks.begin(Kind::Check, Origin::Auto).unwrap();
         let f = tasks.finished();
         assert_eq!(f.len(), 1);
         assert!(f[0].ok && f[0].message == "回收了 2 个 object" && f[0].kind == Kind::Check);
@@ -552,5 +578,43 @@ mod tests {
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&Err(DataError::NoLocation));
         assert_eq!(tasks.finished().len(), 4);
+    }
+
+    #[test]
+    fn a_check_that_changed_replicas_asks_for_a_reconcile() {
+        let tasks = Tasks::default();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let check = |repaired, cancelled| {
+            Ok(Report::Check(CheckReport {
+                repaired,
+                cancelled,
+                ..Default::default()
+            }))
+        };
+        // 没有维护循环时什么也不做。
+        assert!(!tasks.request(Kind::Reconcile));
+        tasks
+            .begin(Kind::Check, Origin::Manual)
+            .unwrap()
+            .end(&check(1, false));
+        tasks.set_requester(Some(Arc::new(move |k| log.lock().unwrap().push(k))));
+        tasks
+            .begin(Kind::Check, Origin::Manual)
+            .unwrap()
+            .end(&check(0, false));
+        assert!(asked.lock().unwrap().is_empty(), "没有隔离也没有恢复");
+        tasks
+            .begin(Kind::Check, Origin::Manual)
+            .unwrap()
+            .end(&check(2, true));
+        assert!(asked.lock().unwrap().is_empty(), "被取消的检查不修复");
+        tasks
+            .begin(Kind::Check, Origin::Auto)
+            .unwrap()
+            .end(&check(2, false));
+        assert_eq!(*asked.lock().unwrap(), [Kind::Reconcile]);
+        tasks.set_requester(None);
+        assert!(!tasks.request(Kind::Reconcile));
     }
 }

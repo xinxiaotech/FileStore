@@ -78,11 +78,11 @@ export const tasksChecking: FullTasks = {
 }
 
 /**
- * 现在的后端给得出的：手动开始的和常驻进程自己发起的任务，按 object、副本或记录报进度，都能取消；检查只报告、不自动修复，
- * 也给不出受影响的文件；回收预览、加速模式、孤儿检查没有。上次检查发现 3 份副本有问题，其中一个 object 没有好副本；
- * 没有被隔离的副本。
+ * 现在的后端给得出的：手动开始的和常驻进程自己发起的任务，按 object、副本或记录报进度，都能取消；检查做完自动修复，
+ * 但给不出受影响的文件；回收预览、加速模式、孤儿检查没有。上次检查发现 3 份副本有问题：2 份已隔离，
+ * 另一个 object 两份都坏了（没有好副本）；被隔离的副本已经删掉了。
  */
-export const tasksReportOnly: TasksData = {
+export const tasksBackend: TasksData = {
   running: [
     { id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
     { id: '9', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
@@ -90,19 +90,18 @@ export const tasksReportOnly: TasksData = {
   queued: 0,
   idle: ['淘汰缓存：下次不到 1 分钟后'],
   events: tasksBusy.events,
-  check: { good: 534_818, corrupt: 2, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 0, unreachableLocations: [], autoRepair: false },
+  check: { good: 534_817, corrupt: 3, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 2, unreachableLocations: [] },
   quarantined: [],
   repairPaused: [],
 }
 
 /**
- * 现在的后端，上次检查要求了修复（命令行的 maintain check --repair）：3 份有问题的副本里 2 份被隔离，
- * 剩下 1 份修复时找不到另一份当下核对通过的副本，只报告。被隔离的副本累积了 245 份，接口只给最晚隔离的一部分，合计是全部的。
+ * 现在的后端，上次检查隔离了 2 份有问题的副本。被隔离的副本累积了 245 份，接口只给最晚隔离的一部分，合计是全部的。
  */
-export const tasksReportOnlyRepaired: TasksData = {
-  ...tasksReportOnly,
+export const tasksBackendQuarantined: TasksData = {
+  ...tasksBackend,
   running: [],
-  check: { ...tasksReportOnly.check!, lostObjects: 0, quarantinedNow: 2 },
+  check: { ...tasksBackend.check!, corrupt: 1, lostObjects: 0, quarantinedNow: 2 },
   quarantined: [
     { id: 'q7', location: '外置盘 Seagate-4T', file: '/文档/合同/2025-购房合同.pdf', fileCount: 1, objectId: '8e5f02b4a6', reason: 'corrupt', bytes: 3.1 * MiB, at: NOW - 3600_000, refill: 'waiting' },
     { id: 'q8', location: '网盘', file: null, fileCount: 0, objectId: '5a0e77c3d1', reason: 'missing', bytes: null, at: NOW - 3600_000, refill: 'waiting' },
@@ -122,9 +121,9 @@ export const tasksReportOnlyRepaired: TasksData = {
 
 /** 现在的后端、还没有做完过一次检查：没有任务在跑。 */
 export const tasksNeverChecked: TasksData = {
-  ...tasksReportOnly,
+  ...tasksBackend,
   running: [],
-  check: { good: 0, corrupt: 0, missing: 0, lostObjects: 0, unreachable: 0, at: null, quarantinedNow: 0, unreachableLocations: [], autoRepair: false },
+  check: { good: 0, corrupt: 0, missing: 0, lostObjects: 0, unreachable: 0, at: null, quarantinedNow: 0, unreachableLocations: [] },
 }
 
 /** 检查发现 5 份副本有问题：3 份已自动修复（隔离）；另外 2 份所在的 object 没有好副本，已丢失，记录不动。 */

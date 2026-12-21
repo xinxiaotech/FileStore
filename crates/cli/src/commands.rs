@@ -345,13 +345,12 @@ pub(crate) fn print_tasks(
         (Kind::Reclaim, _) => "回收",
         (Kind::Evict, _) => "淘汰缓存",
         (Kind::Check, _) => "完整性检查",
-        (Kind::Repair, _) => "检查并修复",
     };
     let unit = |k: Kind| match k {
         Kind::Reconcile => "个 object",
         Kind::Reclaim => "项到期的待删除",
         Kind::Evict => "份过期的缓存副本",
-        Kind::Check | Kind::Repair => "份副本",
+        Kind::Check => "份副本",
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",
@@ -450,7 +449,7 @@ pub(crate) fn print_tasks(
                 c.unreachable,
                 c.lost
             );
-            if c.repair {
+            if c.repaired > 0 {
                 line.push_str(&format!("；隔离了 {} 份", c.repaired));
             }
             if !c.unreachable_at.is_empty() {
@@ -554,14 +553,14 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let n = layer.reclaim().map_err(|e| e.to_string())?;
             println!("已回收 {n} 个 object");
         }
-        MaintainCommand::Check { repair } => {
+        MaintainCommand::Check => {
             let o = open_all(db, Need::Data)?;
             let names: std::collections::HashMap<_, _> = locations::list(&o.meta)
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(|l| (l.id, l.name))
                 .collect();
-            let r = o.layer.check(repair).map_err(|e| e.to_string())?;
+            let r = o.layer.check().map_err(|e| e.to_string())?;
             println!(
                 "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
                 r.checked,
@@ -579,7 +578,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
             if r.repaired > 0 {
                 println!(
-                    "已隔离的副本不再算数，调和会从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除"
+                    "已隔离的副本不再算数，接着调和从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除"
                 );
             }
             if r.restored > 0 {
@@ -594,6 +593,19 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
                      这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查",
                     p.missing, p.corrupt
+                );
+            }
+            // 修复改动了副本表：马上调和，补齐被隔离的、移除恢复之后多出来的。
+            if r.changed_replicas() {
+                let c = o.layer.reconcile().map_err(|e| e.to_string())?;
+                println!(
+                    "调和：检查 {} 个 object，复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
+                    c.checked,
+                    c.copied,
+                    c.removed,
+                    c.unsatisfied,
+                    c.failed,
+                    c.protected_note()
                 );
             }
             if !r.lost.is_empty() {

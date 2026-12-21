@@ -58,7 +58,7 @@ export function dbCheckText(check: Status['dbCheck'], now: number): string {
 export function lastCheckText(c: LastCheckInfo | null, now: number): string {
   if (!c) return '从未检查'
   const bad = c.corrupt + c.missing
-  const isolated = c.repair && c.repaired > 0 ? `（已隔离 ${c.repaired.toLocaleString()} 份）` : ''
+  const isolated = c.repaired > 0 ? `（已隔离 ${c.repaired.toLocaleString()} 份）` : ''
   const found = c.lostObjectCount > 0 ? `${c.lostObjectCount.toLocaleString()} 个 object 没有好副本` : bad > 0 ? `${bad.toLocaleString()} 份副本损坏或丢失${isolated}` : '全部通过'
   return `${span(Math.max(0, now - c.at))}前 · ${found}${c.unreachable > 0 ? ` · ${c.unreachable.toLocaleString()} 份接入不上` : ''}`
 }

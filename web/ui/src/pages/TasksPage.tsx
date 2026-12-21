@@ -16,7 +16,6 @@ import { DeleteQuarantinedDialog, TasksView } from '../views/TasksView'
  */
 const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string; auto?: { name: string; desc: (every: string) => string } }> = {
   check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
-  repair: { name: '检查并修复', desc: '逐个副本核对，隔离另有好副本的有问题的副本', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   reconcile: {
     name: '重新规划',
     desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的',
@@ -129,7 +128,7 @@ export function TasksPage() {
     // 读到之前（或读不到时）当作没有，不显示这一块。
     quarantined: quarantine.data?.copies ?? [],
     quarantineTotal: quarantine.data?.total,
-    // 检查只报告，修复要用户要求（命令行或接口的 repair 任务），给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
+    // 检查做完就修复；给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
     check: list && {
       good: last?.good ?? 0,
       corrupt: last?.corrupt ?? 0,
@@ -137,10 +136,8 @@ export function TasksPage() {
       unreachable: last?.unreachable ?? 0,
       lostObjects: last?.lostObjectCount ?? 0,
       at: last?.at ?? null,
-      // 上次检查要求了修复时，它隔离的份数。
-      quarantinedNow: last?.repair ? last.repaired : 0,
+      quarantinedNow: last?.repaired ?? 0,
       unreachableLocations: last?.unreachableAt ?? [],
-      autoRepair: false,
     },
   }
 

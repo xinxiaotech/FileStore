@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsNow, mountsP
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
-import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksReportOnly, tasksReportOnlyRepaired } from '../fixtures/tasks'
+import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyNowStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
@@ -50,8 +50,7 @@ const vCancelled = verifyOf(wedding, { phase: 'cancelled', progress: 0.3, allOnl
 const vOk = verifyOf(pano, { phase: 'done', allOnline: true })
 const vUnreachable = verifyOf(pano, { phase: 'done' })
 const vProblems = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults })
-const vIdleNoRepair = verifyOf(pano, { phase: 'idle', noRepair: true })
-const vProblemsNoRepair = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults, noRepair: true })
+const vProblemsPaused = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults, paused: true })
 
 /** 提示部件：收起、展开（靠左、靠右对齐）、较长的说明。 */
 function InfoTipShowcase() {
@@ -104,8 +103,7 @@ const stories: Story[] = [
   { id: 'fv-ok', group: '文件核对', title: '核对完成，全部无误', desc: '', el: <FileVerifyStory blob={pano} v={vOk} /> },
   { id: 'fv-unreachable', group: '文件核对', title: '核对完成，一部分接入不上', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
   { id: 'fv-problems', group: '文件核对', title: '核对完成，发现问题', desc: '核对完自动修复：另有完好副本的，有问题的副本被隔离，格子变成空心框（等待补齐）；第一个 tile 只有能修的问题，是空心框。没有另一份完好副本的 object 只能报告，数据要从备份找回；第二个 tile 里有一个这样的 object，保持红色。', el: <FileVerifyStory blob={pano} v={vProblems} /> },
-  { id: 'fv-idle-norepair', group: '文件核对', title: '还没开始（后端还没有自动修复）', desc: '现在接到后端时的样子：核对只报告，不改动任何记录，说到自动修复的地方标“未实现”。', el: <FileVerifyStory blob={pano} v={vIdleNoRepair} /> },
-  { id: 'fv-problems-norepair', group: '文件核对', title: '核对完成，发现问题（后端还没有自动修复）', desc: '有问题的副本不会被隔离，格子保持红色。另有好副本的标“另有好副本”，并说明自动修复未实现；没有好副本的照常报告丢失。结果可以关闭。', el: <FileVerifyStory blob={pano} v={vProblemsNoRepair} /> },
+  { id: 'fv-problems-paused', group: '文件核对', title: '核对完成，有存储位置暂停了自动修复', desc: '和上一个是同样的问题，但丢失的副本所在的存储位置一次丢失了大量副本，暂停了自动修复：丢失的那份不隔离，格子保持红色，标“暂停了自动修复，没有隔离”，并说明到任务页处理；损坏的照常隔离。两份都有问题的 object 里丢失的那份不下结论，算“暂时无法修复”，不报告丢失。', el: <FileVerifyStory blob={pano} v={vProblemsPaused} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
   { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
   { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
@@ -156,8 +154,8 @@ const stories: Story[] = [
   { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查；确认真的丢了再照常修复。多少算大量还没定。', el: <TasksStory data={tasksPaused} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
   { id: 'task-running-check', group: '任务与维护', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮在它结束前不能再点，别的操作照常能点。', el: <TasksStory data={tasksChecking} busy={['check']} /> },
-  { id: 'task-report-only', group: '任务与维护', title: '现在的后端：检查只报告', desc: '后端现在给得出的样子：手动开始的和常驻进程自己发起的任务都列出，有进度、能取消，没在做的说下次什么时候做；检查发现有问题的副本只报告、不自动修复，受影响的文件给不出；回收预览、加速模式、孤儿检查标“未实现”。没有被隔离的副本时不显示那一块。', el: <TasksStory data={tasksReportOnly} busy={['replan']} /> },
-  { id: 'task-report-only-repaired', group: '任务与维护', title: '现在的后端：命令行修复之后', desc: '上次检查要求了修复（maintain check --repair）：隔离了 2 份，剩下 1 份（修复时找不到另一份当下核对通过的副本）只报告。被隔离的副本有 245 份，接口只给最晚隔离的一部分，卡片的合计、“要删除后才能补”的份数和“还有几份没有列出”按全部算；“全部删除”删全部。有一份没有文件指向它。', el: <TasksStory data={tasksReportOnlyRepaired} /> },
+  { id: 'task-backend', group: '任务与维护', title: '现在的后端：检查发现丢失', desc: '后端现在给得出的样子：手动开始的和常驻进程自己发起的任务都列出，有进度、能取消，没在做的说下次什么时候做；检查做完自动修复（隔离了 2 份），一个 object 没有好副本，受影响的文件给不出；回收预览、加速模式、孤儿检查标“未实现”。没有被隔离的副本时不显示那一块。', el: <TasksStory data={tasksBackend} busy={['replan']} /> },
+  { id: 'task-backend-quarantined', group: '任务与维护', title: '现在的后端：被隔离的副本很多', desc: '上次检查隔离了 2 份。被隔离的副本有 245 份，接口只给最晚隔离的一部分，卡片的合计、“要删除后才能补”的份数和“还有几份没有列出”按全部算；“全部删除”删全部。有一份没有文件指向它。', el: <TasksStory data={tasksBackendQuarantined} /> },
   { id: 'task-never-checked', group: '任务与维护', title: '现在的后端：还没有检查过', desc: '没有做完过一次检查时不显示数字。', el: <TasksStory data={tasksNeverChecked} /> },
   { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回不会自动认回；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog summary={summarize(tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2)))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },

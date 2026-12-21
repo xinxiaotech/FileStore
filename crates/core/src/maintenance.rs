@@ -5,6 +5,8 @@
 //! 耗时的事。到时候的任务交给执行线程，按调和、淘汰、回收的顺序一个一个做，每个都作为常驻
 //! 进程发起的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同种任务不会
 //! 同时跑。同种任务已经在跑（多半是手动开始的）时，这一次先不做，等它结束再做。
+//! 检查修复改动了副本之后，经登记处请求马上调和（见 [`Tasks::request`]），也交给执行线程，
+//! 和到时候的调和合并成一次。
 //! 停止时取消正在做的任务，它在下一个取消点停下。
 
 use std::panic::AssertUnwindSafe;
@@ -54,6 +56,7 @@ pub enum Event {
 pub struct Maintainer {
     shared: Arc<Shared>,
     layer: Arc<DataLayer>,
+    tasks: Arc<Tasks>,
     ticker: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -118,6 +121,20 @@ impl Maintainer {
     ) -> Self {
         let shared = Arc::new(Shared::default());
         let on_event = Arc::new(on_event);
+        // 别处（修复之后）请求尽快做的任务，和到时候的一样交给执行线程。
+        {
+            let shared = shared.clone();
+            tasks.set_requester(Some(Arc::new(move |kind| {
+                let mut st = shared.state.lock().unwrap();
+                match kind {
+                    Kind::Reconcile => st.reconcile = true,
+                    Kind::Evict => st.evict = true,
+                    Kind::Reclaim => st.reclaim = true,
+                    Kind::Check => return,
+                }
+                shared.cv.notify_all();
+            })));
+        }
         // 一开始先不做：和以前一样，过了间隔才第一次调和、淘汰、回收。
         schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
         schedule(&tasks, Kind::Evict, opts.reclaim_every);
@@ -192,7 +209,7 @@ impl Maintainer {
             })
         };
         let worker = {
-            let (shared, layer) = (shared.clone(), layer.clone());
+            let (shared, layer, tasks) = (shared.clone(), layer.clone(), tasks.clone());
             std::thread::spawn(move || {
                 // 上一轮有任务因为同种任务在跑而没做：过一会儿再试，不必等巡视线程再叫。
                 let mut retry = false;
@@ -286,7 +303,7 @@ impl Maintainer {
                             Ok(Report::Reconcile(r)) => Event::Reconciled(r),
                             Ok(Report::Evict(r)) => Event::Evicted(r),
                             Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
-                            Ok(Report::Check(_) | Report::Repair(_)) => {
+                            Ok(Report::Check(_)) => {
                                 unreachable!("维护循环不做检查")
                             }
                             Err(e) => Event::Failed(format!("{what}：{e}")),
@@ -298,6 +315,7 @@ impl Maintainer {
         Maintainer {
             shared,
             layer,
+            tasks,
             ticker: Some(ticker),
             worker: Some(worker),
         }
@@ -309,6 +327,7 @@ impl Maintainer {
     }
 
     fn shutdown(&mut self) {
+        self.tasks.set_requester(None);
         {
             let mut st = self.shared.state.lock().unwrap();
             st.stop = true;
@@ -705,5 +724,50 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::Reconciled(r) if r.cancelled))
         );
+    }
+
+    #[test]
+    fn a_check_that_quarantines_starts_a_reconcile_right_away() {
+        let (layer, managed, controls, view, _policy) = setup(3, 2);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        let object = layer.tile_detail(id, 0).unwrap().objects[0].clone();
+        let bad = object.replicas[0].location;
+        controls[bad.0[0] as usize - 1].overwrite_directly(object.id, b"garbage".to_vec());
+        let tasks = Arc::new(Tasks::default());
+        // 定期调和要一小时之后：马上出现的调和只能是检查请求的。
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+            },
+            |_| {},
+        );
+        let r = tasks
+            .run(&layer, Kind::Check, Origin::Manual)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&r, Report::Check(c) if c.repaired == 1));
+        wait_for("检查之后马上调和", || {
+            tasks
+                .finished()
+                .iter()
+                .any(|f| f.kind == Kind::Reconcile && f.origin == Origin::Auto && f.ok)
+        });
+        m.stop();
+        let now = layer.tile_detail(id, 0).unwrap().objects[0].clone();
+        assert_eq!(now.replicas.len(), 2, "在第三个存储位置补了一份");
+        assert!(now.replicas.iter().all(|r| r.location != bad));
+        // 停止之后没有维护循环接收请求了。
+        assert!(!tasks.request(Kind::Reconcile));
     }
 }

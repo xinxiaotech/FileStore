@@ -71,7 +71,6 @@ pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
     Ok(last.map_or("null".into(), |c| {
         json::object(&[
             ("at", c.at_ms.to_string()),
-            ("repair", c.repair.to_string()),
             ("good", c.good.to_string()),
             ("corrupt", c.corrupt.to_string()),
             ("missing", c.missing.to_string()),

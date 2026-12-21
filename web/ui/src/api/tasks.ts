@@ -3,7 +3,7 @@ import { span } from '../format'
 import type { QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
 /** 能手动执行的维护任务。 */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'repair'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check'
 
 /** 谁发起的：manual 手动开始（网页、接口），auto 常驻进程自己发起（定期，或存储位置状态变化时）。 */
 export type TaskOrigin = 'manual' | 'auto'
@@ -35,12 +35,12 @@ export interface FinishedTaskInfo {
 /** 上次做完的整体检查：前四个数按副本计，lostObjectCount 按 object 计。 */
 export interface LastCheckInfo {
   at: number
-  repair: boolean
   good: number
   corrupt: number
   missing: number
   unreachable: number
   lostObjectCount: number
+  /** 这次检查做完修复时隔离的份数。 */
   repaired: number
   /** 接入不上的副本所在的存储位置的名字。 */
   unreachableAt: string[]

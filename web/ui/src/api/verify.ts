@@ -11,12 +11,14 @@ interface ApiVerify {
   tiles: { index: number; check: TileCheck }[]
   counts: { ok: number; corrupt: number; missing: number; unreachable: number }
   unreachableAt: string[]
-  problems: { tile: number; objectId: string; location: string; state: 'missing' | 'corrupt'; hasGood: boolean; waiting: boolean }[]
+  problems: { tile: number; objectId: string; location: string; state: 'missing' | 'corrupt'; hasGood: boolean; waiting: boolean; quarantined: boolean; held: boolean }[]
+  /** 核对完修复时隔离的份数。 */
+  quarantined: number
 }
 
 /**
  * 接口的核对状态 → 界面的数据形状。tileCount 是这个文件一共多少格（没写过的格子是 null）。
- * 后端还没有自动修复（隔离）：只报告，所以没有被隔离的副本；另有好副本的那些标成“没有修复”。
+ * 另有好副本却没有隔离的（所在的存储位置暂停了自动修复，或修复前重新核对时情况变了）标成“没有修复”。
  * 哪些存储位置在网络上（读出要流量）接口也没有；现在只有本地目录这一种驱动，都不在网络上。
  */
 function toRun(v: ApiVerify, tileCount: number): VerifyRun {
@@ -29,9 +31,8 @@ function toRun(v: ApiVerify, tileCount: number): VerifyRun {
     tiles,
     counts: v.counts,
     unreachableAt: v.unreachableAt,
-    problems: v.problems.map((p) => ({ tile: p.tile, objectId: p.objectId, location: p.location, state: p.state, quarantined: false, unrepaired: p.hasGood, waiting: p.waiting })),
-    quarantined: 0,
-    autoRepair: false,
+    problems: v.problems.map((p) => ({ tile: p.tile, objectId: p.objectId, location: p.location, state: p.state, quarantined: p.quarantined, unrepaired: p.hasGood && !p.quarantined, held: p.held, waiting: p.waiting })),
+    quarantined: v.quarantined,
   }
 }
 

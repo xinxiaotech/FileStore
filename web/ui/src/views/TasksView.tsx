@@ -39,9 +39,6 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
   const run = (what: MaintainAction, label: string, cls = 'btn') => (
     <button type="button" className={cls} disabled={busy.includes(what)} onClick={() => onMaintain(what)}>{busy.includes(what) ? (BUSY_LABEL[what] ?? label) : label}</button>
   )
-  const badCopies = c ? c.corrupt + c.missing : 0
-  /** 只报告的检查之后还没处理的有问题的副本：上次检查要求了修复时，隔离掉的不算。 */
-  const unhandled = c?.autoRepair === false ? Math.max(0, badCopies - c.quarantinedNow) : 0
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
@@ -108,16 +105,9 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
             </div>
           </Card>
           {c ? (
-          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 || unhandled > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : unhandled > 0 ? ' · 有副本损坏或丢失' : c.quarantinedNow > 0 ? (c.autoRepair === false ? ' · 已修复' : ' · 已自动修复') : '')}</Chip>}>
+          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
-              {c.autoRepair === false ? (
-                <>
-                  <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。这里的检查只报告结果，不改动任何副本；要修复用命令行的 maintain check --repair。</span>
-                  <div className="row"><span className="muted">自动修复：隔离有问题的副本，再由调和器从好副本补一份</span>{todo}</div>
-                </>
-              ) : (
-                <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
-              )}
+              <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
               {c.at == null ? <span>还没有做完过一次检查。</span> : (
                 <>
                   <div className="grid4">
@@ -136,12 +126,7 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
                     : <div className="row" style={{ marginTop: 8 }}><span>受影响的文件</span>{todo}</div>}
                 </Note>
               )}
-              {unhandled > 0 && (
-                <Note kind="warn">{c.quarantinedNow > 0
-                  ? `另有 ${unhandled.toLocaleString()} 份副本损坏或丢失，修复时没有隔离：所属的 object 找不到另一份当下核对通过的副本，只能报告。数据还读得出的，读取会用好的那份。`
-                  : `有 ${unhandled.toLocaleString()} 份副本损坏或丢失，没有动它们。object 另有好副本的，数据还读得出；命令行的 maintain check --repair 会隔离这类有问题的副本，之后由调和从好的副本补一份。`}</Note>
-              )}
-              {c.quarantinedNow > 0 && <Note kind="info">{`${c.autoRepair === false ? '上次检查要求了修复，修复了' : '已自动修复'} ${c.quarantinedNow.toLocaleString()} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
+              {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow.toLocaleString()} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
               {paused.map((p) => (
                 <Note kind="warn" key={p.location}>
                   <b>{`${p.location} 这次有 ${p.missing.toLocaleString()} 份副本丢失，已暂停对它的自动修复。`}</b>
@@ -159,9 +144,8 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
           ) : (
           <Card title="完整性检查" right={todo}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和。接入不上的副本只计数，不下结论。现在的检查只报告结果，不改动任何副本。</span>
+              <span className="muted">逐个副本读出并核对大小和校验和，做完自动修复。接入不上的副本只计数，不下结论。</span>
               <div className="row"><span className="muted">上次检查的时间和结果、受影响的文件</span>{todo}</div>
-              <div className="row"><span className="muted">自动修复：隔离有问题的副本，再由调和器从好副本补一份</span>{todo}</div>
               <div>{run('check', '检查', 'btn primary')}</div>
             </div>
           </Card>
