@@ -29,7 +29,7 @@ use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT};
-use filestore_core::placement::{Locations, ObservedState, Tags};
+use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
 use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -398,6 +398,17 @@ fn param<'a>(req: &'a Request, name: &str) -> Result<&'a str, (u16, String)> {
         .ok_or_else(|| bad(format!("缺少参数 {name}")))
 }
 
+/// 开关参数：不给是假，`1` 或 `true` 是真，别的值拒绝（免得 `0`、`false` 被当成给了）。
+pub(crate) fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
+    match req.query.get(name).map(String::as_str) {
+        None => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some(v) => Err(bad(format!(
+            "参数 {name} 只能是 1 或 true，不要关时不给：{v}"
+        ))),
+    }
+}
+
 fn need_post(req: &Request) -> Result<(), (u16, String)> {
     if req.method == "POST" {
         Ok(())
@@ -448,7 +459,16 @@ fn route(svc: &Services, req: &mut Request) -> R {
             need_post(req)?;
             let desired = locations::parse_desired(param(req, "desired")?)
                 .ok_or_else(|| bad("期望状态只能是 enabled、read-only、offline、drained"))?;
-            locations::set_desired(&svc.meta, param(req, "name")?, desired).map_err(fs_err)?;
+            let name = param(req, "name")?;
+            // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
+            let no_fallback = flag(req, "no_fallback")?;
+            if desired == DesiredState::Drained {
+                locations::drain(&svc.meta, name, !no_fallback).map_err(fs_err)?;
+            } else if no_fallback {
+                return Err(bad("no_fallback 只能和 desired=drained 一起用"));
+            } else {
+                locations::set_desired(&svc.meta, name, desired).map_err(fs_err)?;
+            }
             svc.live.invalidate();
             Ok(ok())
         }
@@ -474,6 +494,14 @@ fn route(svc: &Services, req: &mut Request) -> R {
                     ("pending_delete_count", o.pending_delete_count.to_string()),
                     ("quarantined_count", o.quarantined_count.to_string()),
                     ("quarantined_bytes", o.quarantined_bytes.to_string()),
+                    (
+                        "fallback_replica_count",
+                        o.fallback_replica_count.to_string(),
+                    ),
+                    (
+                        "fallback_replica_bytes",
+                        o.fallback_replica_bytes.to_string(),
+                    ),
                 ]),
             ))
         }
@@ -485,7 +513,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            let removed = locations::remove(&svc.meta, name, param(req, "force").is_ok())
+            let removed = locations::remove(&svc.meta, name, flag(req, "force")?)
                 .map_err(|e| (409, e.to_string()))?;
             if let Some(id) = id {
                 svc.live.detach(&svc.layer, id);
@@ -606,7 +634,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let (dir, name) = parent_of(&svc.fs, &ctx, path).map_err(fs_err)?;
             let attr = svc.fs.lookup(&ctx, dir, &name).map_err(fs_err)?;
             if attr.kind == Kind::Dir {
-                if param(req, "recursive").is_err() {
+                if !flag(req, "recursive")? {
                     svc.fs.rmdir(&ctx, dir, &name).map_err(fs_err)?;
                 } else {
                     remove_tree(&svc.fs, &ctx, dir, &name, attr.ino).map_err(fs_err)?;
@@ -679,7 +707,10 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
 ///
 /// 参数：`copies`、`spread`（和 `copies` 一起给）、`min_copies`、`count_by`（空串表示按存储位置计）、
 /// `concurrent_copies`（非负整数或 `all`）、`read_cache`、`write_cache`（`标签=值`，空串表示不用）、
-/// `cache_ttl`（秒）。回应里的 `warnings` 是按现有存储位置看得出的矛盾和需要知道的后果。
+/// `cache_ttl`（秒）、`fallback`（备用存储位置，`键=值[,键=值]`，空串表示不用；它不属于策略，
+/// 是文件系统级的设置，和这些一起保存）。回应里的 `warnings` 是按现有存储位置看得出的矛盾和
+/// 需要知道的后果；`fallback_matched` 是备用存储位置现在匹配到的存储位置的名字，
+/// `fallback_object_count`、`fallback_bytes` 是现在有副本放在备用存储位置上的 object 数和字节数。
 fn policy(svc: &Services, req: &Request) -> R {
     // 带 `check=1`：只核对、算出提示，不保存。
     let mut previewed = None;
@@ -711,6 +742,7 @@ fn policy(svc: &Services, req: &Request) -> R {
                 .get("cache_ttl")
                 .map(|v| v.parse().map_err(|_| bad("缓存有效期要是秒数")))
                 .transpose()?,
+            fallback: text("fallback"),
         };
         if req.query.get("check").is_some_and(|v| v == "1") {
             previewed = Some(policy_store::preview(&svc.meta, &change).map_err(fs_err)?);
@@ -723,7 +755,19 @@ fn policy(svc: &Services, req: &Request) -> R {
         None => policy_store::load(&svc.meta).map_err(fs_err)?,
     };
     let opt = |v: &Option<String>| v.as_deref().map_or("null".into(), json::string);
-    let warnings = policy_store::warnings(&s.policy(), &svc.live.locations())
+    let fallback = s.fallback_selector();
+    let locs = svc.live.locations();
+    let matched: Vec<String> = fallback
+        .as_ref()
+        .map(|sel| {
+            locs.iter()
+                .filter(|l| sel.matches(&l.tags))
+                .map(|l| json::string(&l.name))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (on_fallback, on_fallback_bytes) = svc.layer.fallback_objects().unwrap_or_default();
+    let warnings = policy_store::warnings(&s.policy(), fallback.as_ref(), &locs)
         .iter()
         .map(|w| {
             json::object(&[
@@ -750,6 +794,10 @@ fn policy(svc: &Services, req: &Request) -> R {
             ("read_cache", opt(&s.read_cache)),
             ("write_cache", opt(&s.write_cache)),
             ("cache_ttl", s.cache_ttl.to_string()),
+            ("fallback", opt(&s.fallback)),
+            ("fallback_matched", json::array(matched)),
+            ("fallback_object_count", on_fallback.to_string()),
+            ("fallback_bytes", on_fallback_bytes.to_string()),
             ("warnings", json::array(warnings)),
         ]),
     ))
@@ -856,6 +904,20 @@ fn locations_json(svc: &Services) -> String {
     for r in records {
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
+        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、
+        // 受保护的缓存副本）。
+        let draining = r.desired == DesiredState::Drained;
+        let waiting = |f: &dyn Fn() -> Result<(usize, u64), _>| {
+            if draining && occ.replica_count > 0 {
+                f().ok()
+            } else if draining {
+                Some((0, 0))
+            } else {
+                None
+            }
+        };
+        let protected = waiting(&|| svc.layer.protected_on(r.id));
+        let unplaced = waiting(&|| svc.layer.unplaced_on(r.id));
         let problem = svc
             .problems
             .iter()
@@ -873,6 +935,24 @@ fn locations_json(svc: &Services) -> String {
             ("name", json::string(&r.name)),
             ("driver", json::string(&r.driver)),
             ("desired", json::string(locations::desired_name(r.desired))),
+            (
+                "drain_fallback",
+                if draining {
+                    r.drain_fallback.to_string()
+                } else {
+                    "null".into()
+                },
+            ),
+            (
+                "protected_count",
+                json::opt_u64(protected.map(|p| p.0 as u64)),
+            ),
+            ("protected_bytes", json::opt_u64(protected.map(|p| p.1))),
+            (
+                "unplaced_count",
+                json::opt_u64(unplaced.map(|p| p.0 as u64)),
+            ),
+            ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
             ("tags", format!("{{{}}}", tags.join(","))),
             (
                 "online",
@@ -885,6 +965,14 @@ fn locations_json(svc: &Services) -> String {
             ("only_copy_bytes", occ.only_copy_bytes.to_string()),
             ("pending_delete_count", occ.pending_delete_count.to_string()),
             ("quarantined_count", occ.quarantined_count.to_string()),
+            (
+                "fallback_replica_count",
+                occ.fallback_replica_count.to_string(),
+            ),
+            (
+                "fallback_replica_bytes",
+                occ.fallback_replica_bytes.to_string(),
+            ),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
             (

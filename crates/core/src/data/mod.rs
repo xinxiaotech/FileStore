@@ -28,8 +28,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::placement::{
-    CopyGroup, DesiredState, FixedPolicy, LocationInfo, Locations, MinCopies, ObservedState,
-    Policy, PolicyProvider, needed_write_targets, plan_beside, write_targets,
+    CopyGroup, DesiredState, FallbackProvider, FixedFallback, FixedPolicy, LocationInfo, Locations,
+    MinCopies, ObservedState, Policy, PolicyProvider, Selector, fallback_targets,
+    needed_write_targets, plan_beside, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
@@ -40,7 +41,7 @@ pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
 pub use inspect::{
-    BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus,
+    BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
 pub use quarantine::{
@@ -53,7 +54,8 @@ use resolve::{SliceSpan, resolve};
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
-use writes::{Background, Committing, ObjectWrites, WriteJob, Written};
+pub(crate) use writes::Written;
+use writes::{Background, Committing, ObjectWrites, WriteJob};
 
 /// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -151,6 +153,8 @@ pub struct DataLayer {
     meta: Arc<Meta>,
     stores: std::sync::RwLock<Vec<(LocationId, Arc<dyn ObjectStore>)>>,
     policy: Arc<dyn PolicyProvider>,
+    /// 备用存储位置的设置（文件系统级，不属于策略）。
+    fallback: Arc<dyn FallbackProvider>,
     view: Arc<dyn Locations>,
     clock: Arc<dyn Clock>,
     tile_size: u64,
@@ -204,6 +208,7 @@ impl DataLayer {
             meta,
             stores: std::sync::RwLock::new(stores),
             policy: Arc::new(FixedPolicy(Policy::single_copy_anywhere())),
+            fallback: Arc::new(FixedFallback(None)),
             view,
             clock,
             tile_size,
@@ -226,6 +231,19 @@ impl DataLayer {
     pub fn with_policy(mut self, policy: Arc<dyn PolicyProvider>) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// 换掉备用存储位置的设置（默认不用）。
+    pub fn with_fallback(mut self, fallback: Arc<dyn FallbackProvider>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// 现在设置的备用存储位置；没有设置时 `None`。没有条件的选择器按没有设置算。
+    pub(crate) fn fallback_selector(&self) -> Option<Selector> {
+        self.fallback
+            .fallback_locations()
+            .filter(|s| !s.0.is_empty())
     }
 
     /// 换掉存储位置视图（默认是所有已接入的存储位置，全部启用、在线、没有标签）。
@@ -881,19 +899,21 @@ impl DataLayer {
     /// 同时发起写缓存要求的全部副本和写策略给出份数的持久副本，写成的副本按计数键算达到
     /// 保底份数就返回，其余已经发起的在后台继续写（见 `writes`），没发起的持久副本由调和器补齐。
     /// 发起的都结束了还达不到保底份数时，换规划里别的可写存储位置补写，补到够为止；
-    /// 确定达不到则失败，已经写下的文件由登记兜底回收。
+    /// 规划里的不够时再用备用存储位置。确定达不到则失败，已经写下的文件由登记兜底回收。
+    ///
+    /// 规划时就知道预期位置和写缓存凑不够时，缺的那几份和规划里的同时写到备用存储位置：
+    /// 它们反正都要写，等规划里的写完再写只会更慢。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
+        let fallback = self.fallback_selector();
         let view = self.view();
         if view.is_empty() {
             return Err(DataError::NoLocation);
         }
         let min = &policy.min_copies;
         let need = min.required();
+        let now = ts(self.clock.now());
         let mut targets = write_targets(&policy, &view);
-        if targets.reachable < need {
-            return Err(self.min_copies_not_met(&policy, need, targets.reachable, &[]));
-        }
         // 回报之后还在写的副本要把数据留在内存里。同时写的比达到保底必须的多时，先为这份数据
         // 占额度；占不到（留在内存里的已经到上限）就只写必须的那几份，其余留给调和器，
         // 不让这次和之后的写入等那些慢的存储位置。
@@ -907,6 +927,23 @@ impl DataLayer {
                 if reservation.is_none() {
                     targets = needed;
                 }
+            }
+        }
+        // 预期位置和写缓存凑不够：缺的同时写到备用存储位置，加上它们也不够就一份都不写。
+        let mut spare: Vec<LocationId> = Vec::new();
+        if targets.reachable < need {
+            let planned: Vec<LocationId> = targets
+                .at_once
+                .iter()
+                .map(|t| t.location)
+                .chain(targets.deferred.iter().copied())
+                .collect();
+            if let Some(selector) = &fallback {
+                spare = fallback_targets(selector, min, &view, &planned, &BTreeSet::new(), need);
+            }
+            let reached = min.count(&view, planned.iter().chain(&spare).copied());
+            if reached < need {
+                return Err(self.min_copies_not_met(&policy, need, reached, &[]));
             }
         }
         // 写缓存写下的缓存副本的有效期从写入时起算。
@@ -927,19 +964,25 @@ impl DataLayer {
         let mut batch: Vec<Written> = targets
             .at_once
             .iter()
-            .map(|t| (t.location, if t.cache { cache_expire } else { None }))
+            .map(|t| {
+                if t.cache {
+                    Written::cache(t.location, cache_expire)
+                } else {
+                    Written::durable(t.location)
+                }
+            })
+            .chain(spare.iter().map(|loc| Written::fallback(*loc, now)))
             .collect();
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         let mut shared = None;
         loop {
-            tried.extend(batch.iter().map(|(loc, _)| *loc));
+            tried.extend(batch.iter().map(|w| w.loc));
             self.register_writes(object_id, &batch)?;
             let jobs = batch
                 .iter()
-                .map(|&(loc, expire_at)| WriteJob {
-                    loc,
-                    expire_at,
-                    store: self.store(loc),
+                .map(|&replica| WriteJob {
+                    replica,
+                    store: self.store(replica.loc),
                 })
                 .collect();
             writes::start(
@@ -951,14 +994,21 @@ impl DataLayer {
                 &mut shared,
                 reservation.take(),
             );
-            let count = |done: &[Written]| min.count(&view, done.iter().map(|(loc, _)| *loc));
+            let count = |done: &[Written]| min.count(&view, done.iter().map(|w| w.loc));
             let progress = uploaded.writes.wait(|done| count(done) >= need);
             let have = count(&progress.done);
             if have >= need {
                 return Ok(uploaded);
             }
             // 发起的都结束了还不够：换规划里别的可写存储位置补写。
-            batch = replacement_writes(&policy, &view, &progress.done, &tried);
+            batch = replacement_writes(
+                &policy,
+                fallback.as_ref(),
+                &view,
+                &progress.done,
+                &tried,
+                now,
+            );
             if batch.is_empty() {
                 return Err(self.min_copies_not_met(&policy, need, have, &progress.failed));
             }
@@ -970,10 +1020,10 @@ impl DataLayer {
         let due = ts(self.clock.now().plus(self.options.lease));
         self.meta.with(|c| {
             let tx = c.transaction()?;
-            for (loc, _) in targets {
+            for w in targets {
                 tx.execute(
                     "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object_id.0.as_slice(), loc.0.as_slice(), due],
+                    params![object_id.0.as_slice(), w.loc.0.as_slice(), due],
                 )?;
             }
             tx.commit()?;
@@ -983,8 +1033,9 @@ impl DataLayer {
 
     /// 凑不够保底份数的错误：要几份、凑出了几份、缺在哪里。
     ///
-    /// `failed` 是这次写失败的存储位置。另外列出预期位置和写缓存本来会用到、现在不能写的
-    /// 存储位置（没有接入、下线、离线、只读、没有空间）。
+    /// `failed` 是这次写失败的存储位置。另外列出预期位置、写缓存和备用存储位置本来会用到、
+    /// 现在不能写的存储位置（没有接入、下线、离线、只读、没有空间），并说明备用存储位置的情况：
+    /// 没有设置，或者没有存储位置符合。
     fn min_copies_not_met(
         &self,
         policy: &Policy,
@@ -1009,12 +1060,14 @@ impl DataLayer {
             }
         }
         let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let fallback = self.fallback_selector();
         for l in &all {
             let wanted = policy
                 .expected_placement
                 .iter()
                 .chain(cache)
-                .any(|clause| clause.selector.matches(&l.tags));
+                .any(|clause| clause.selector.matches(&l.tags))
+                || fallback.as_ref().is_some_and(|s| s.matches(&l.tags));
             // 排空中的存储位置本来就不在规划里。
             if !wanted
                 || l.desired == DesiredState::Drained
@@ -1044,9 +1097,21 @@ impl DataLayer {
         }
         if reasons.is_empty() {
             reasons.push(format!(
-                "预期位置{}选得出的存储位置按计数键算只有这么多份",
-                if cache.is_some() { "和写缓存" } else { "" }
+                "预期位置{}{}选得出的存储位置按计数键算只有这么多份",
+                if cache.is_some() { "和写缓存" } else { "" },
+                if fallback.is_some() {
+                    "加上备用存储位置"
+                } else {
+                    ""
+                }
             ));
+        }
+        match &fallback {
+            None => reasons.push("没有设置备用存储位置".into()),
+            Some(s) if !all.iter().any(|l| s.matches(&l.tags)) => {
+                reasons.push(format!("没有存储位置符合备用存储位置 {s}"))
+            }
+            Some(_) => {}
         }
         DataError::MinCopiesNotMet {
             need,
@@ -1226,26 +1291,28 @@ impl Drop for Uploaded {
 }
 
 /// 发起的写都结束了还达不到保底份数时，再写哪几份：重新规划（去掉试过没写成的存储位置，
-/// 写成的持久副本算已有），从新增的里先挑能让保底计数多出一份的，够了为止。
-/// 凑不够时返回空：确定达不到，不再多写。
+/// 写成的持久副本算已有），从新增的里先挑能让保底计数多出一份的，够了为止；规划里的不够时
+/// 再从备用存储位置挑（备用副本的放下时间是 `now`）。凑不够时返回空：确定达不到，不再多写。
 fn replacement_writes(
     policy: &Policy,
+    fallback: Option<&Selector>,
     view: &[LocationInfo],
     done: &[Written],
     tried: &BTreeSet<LocationId>,
+    now: i64,
 ) -> Vec<Written> {
     let min = &policy.min_copies;
     let need = min.required();
     let durable: Vec<LocationId> = done
         .iter()
-        .filter(|(_, expire_at)| expire_at.is_none())
-        .map(|(loc, _)| *loc)
+        .filter(|w| w.expire_at.is_none())
+        .map(|w| w.loc)
         .collect();
     // 已经有缓存副本的存储位置不能再放一份；它们占着的计数组让持久副本尽量避开。
     let beside: BTreeSet<CopyGroup> = done
         .iter()
-        .filter(|(_, expire_at)| expire_at.is_some())
-        .map(|(loc, _)| min.group(view, *loc))
+        .filter(|w| w.expire_at.is_some())
+        .map(|w| min.group(view, w.loc))
         .collect();
     let usable: Vec<LocationInfo> = view
         .iter()
@@ -1253,8 +1320,7 @@ fn replacement_writes(
         .cloned()
         .collect();
     let mut candidates = plan_beside(policy, &usable, &durable, &beside).add;
-    let mut groups: BTreeSet<CopyGroup> =
-        done.iter().map(|(loc, _)| min.group(view, *loc)).collect();
+    let mut groups: BTreeSet<CopyGroup> = done.iter().map(|w| min.group(view, w.loc)).collect();
     let free: BTreeMap<LocationId, u64> = view
         .iter()
         .map(|l| (l.id, l.free.unwrap_or(u64::MAX)))
@@ -1266,7 +1332,16 @@ fn replacement_writes(
             break;
         }
         if groups.insert(min.group(view, id)) {
-            picked.push((id, None));
+            picked.push(Written::durable(id));
+        }
+    }
+    if groups.len() < need
+        && let Some(selector) = fallback
+    {
+        let holding: Vec<LocationId> = done.iter().chain(&picked).map(|w| w.loc).collect();
+        for id in fallback_targets(selector, min, view, &holding, tried, need) {
+            groups.insert(min.group(view, id));
+            picked.push(Written::fallback(id, now));
         }
     }
     if groups.len() < need {
@@ -1310,10 +1385,10 @@ impl SliceRow {
 /// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
 /// `written` 是到提交时为止写成的副本。
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
-    for (loc, _) in written {
+    for w in written {
         let n = tx.execute(
             "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-            params![u.object_id.0.as_slice(), loc.0.as_slice()],
+            params![u.object_id.0.as_slice(), w.loc.0.as_slice()],
         )?;
         if n == 0 {
             return Err(DataError::RegistrationLost);
@@ -1324,10 +1399,10 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
          VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
         params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
     )?;
-    for (loc, expire_at) in written {
+    for w in written {
         tx.execute(
-            "INSERT INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
-            params![u.object_id.0.as_slice(), loc.0.as_slice(), expire_at],
+            "INSERT INTO replica(object_id, location_id, expire_at, fallback) VALUES(?1, ?2, ?3, ?4)",
+            params![u.object_id.0.as_slice(), w.loc.0.as_slice(), w.expire_at, w.fallback],
         )?;
     }
     Ok(())
@@ -1558,6 +1633,9 @@ fn replica_locations(
 /// 也不算：它们多半是坏的，不能靠它们让别的副本被删。淘汰缓存副本、移除多余的副本
 /// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
 /// 计数键分组），不只是已接入的。
+///
+/// `loc` 正在排空、而这次排空不用备用存储位置时，备用副本不算：这里的副本不能靠备用存储位置
+/// 上的副本凑够保底份数而去掉，要别处有了才去掉。
 fn min_copies_kept_without(
     c: &rusqlite::Connection,
     min: &MinCopies,
@@ -1565,12 +1643,54 @@ fn min_copies_kept_without(
     object: ObjectId,
     loc: LocationId,
 ) -> Result<bool, DataError> {
-    let held = repair::held_locations(c, object)?;
-    let rest = replica_locations(c, object)?
-        .into_iter()
-        .map(|r| r.loc)
-        .filter(|l| *l != loc && !held.contains(l));
+    let without_fallback = locations
+        .iter()
+        .any(|l| l.id == loc && l.drains_without_fallback());
+    let rest = replicas_besides(c, object, loc, !without_fallback)?;
     Ok(min.count(locations, rest) >= min.required())
+}
+
+/// 去掉 `loc` 上那份之后够保底份数、而且只是靠备用副本才够：这份的角色已经由备用副本接下。
+/// 排空中的存储位置上的副本在预期位置放不下时，只有这样才能去掉（排空可以用备用存储位置时）。
+/// 计法同 [`min_copies_kept_without`]，在删副本记录的同一个事务里问。
+fn min_copies_held_by_fallback(
+    c: &rusqlite::Connection,
+    min: &MinCopies,
+    locations: &[LocationInfo],
+    object: ObjectId,
+    loc: LocationId,
+) -> Result<bool, DataError> {
+    let with = replicas_besides(c, object, loc, true)?;
+    let without = replicas_besides(c, object, loc, false)?;
+    Ok(min.count(locations, with) >= min.required()
+        && min.count(locations, without) < min.required())
+}
+
+/// `object` 在 `loc` 之外算数的副本所在的存储位置；`fallback` 为假时不含备用副本。
+/// 暂缓修复的和确认丢失的副本（记在 `repair_held` 里）不在其中：检查发现它们有问题，
+/// 不能靠它们凑保底份数。
+fn replicas_besides(
+    c: &rusqlite::Connection,
+    object: ObjectId,
+    loc: LocationId,
+    fallback: bool,
+) -> Result<Vec<LocationId>, DataError> {
+    let mut stmt = c.prepare(
+        "SELECT location_id FROM replica r
+         WHERE object_id=?1 AND location_id<>?2 AND quarantined_at IS NULL
+           AND (?3 OR fallback=0)
+           AND NOT EXISTS (SELECT 1 FROM repair_held h
+                           WHERE h.object_id = r.object_id AND h.location_id = r.location_id)",
+    )?;
+    let rows = stmt.query_map(
+        params![object.0.as_slice(), loc.0.as_slice(), fallback],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let mut v = Vec::new();
+    for row in rows {
+        v.push(LocationId(to16(row?)?));
+    }
+    Ok(v)
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。

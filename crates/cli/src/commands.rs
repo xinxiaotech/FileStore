@@ -130,6 +130,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             min_copies,
             count_by,
             concurrent_copies,
+            fallback,
         } => {
             let meta = open_meta(db, true)?;
             let change = policy_store::Change {
@@ -141,6 +142,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 read_cache,
                 write_cache,
                 cache_ttl,
+                fallback,
             };
             if change.is_empty() {
                 println!(
@@ -159,7 +161,8 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 problems: Vec::new(),
             };
             let view = locations::view(&meta, &nothing_attached).map_err(|e| e.to_string())?;
-            for w in policy_store::warnings(&saved.policy(), &view) {
+            let fallback = saved.fallback_selector();
+            for w in policy_store::warnings(&saved.policy(), fallback.as_ref(), &view) {
                 println!("提示：{}", w.text);
             }
         }
@@ -205,16 +208,47 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             print_locations(&o);
         }
         LocationCommand::Usage { name } => {
-            let meta = open_meta(db, true)?;
-            let o = locations::occupancy(&meta, &name).map_err(|e| e.to_string())?;
+            // 排空中的要按规划算预期位置放不下的副本，规划要看存储位置现在的状态：接入它们，
+            // 像 `location status` 一样如实报告接不上的。
+            let draining = locations::list(&*open_meta(db, true)?)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|r| r.name == name && r.desired == DesiredState::Drained);
+            let opened = open_all(
+                db,
+                if draining {
+                    Need::Report
+                } else {
+                    Need::Nothing
+                },
+            )?;
+            let o = locations::occupancy(&opened.meta, &name).map_err(|e| e.to_string())?;
             println!(
-                "副本 {}，其中只有这一份的 object {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
+                "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
                 o.replica_count,
                 o.only_copy_count,
                 o.only_copy_bytes,
+                o.fallback_replica_count,
+                o.fallback_replica_bytes,
                 o.pending_delete_count,
                 o.quarantined_count
             );
+            let rec = locations::list(&opened.meta)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|r| r.name == name)
+                .ok_or(format!("没有名为 {name} 的存储位置"))?;
+            if rec.desired == DesiredState::Drained {
+                let protected = opened
+                    .layer
+                    .protected_on(rec.id)
+                    .map_err(|e| e.to_string())?;
+                let unplaced = opened
+                    .layer
+                    .unplaced_on(rec.id)
+                    .map_err(|e| e.to_string())?;
+                println!("{}", drain_note(rec.drain_fallback, protected, unplaced));
+            }
         }
         LocationCommand::Remove { name, force } => {
             let meta = open_meta(db, true)?;
@@ -243,24 +277,73 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             tags,
             clear_tags,
             desired,
+            no_fallback,
         } => {
+            // 先核对全部参数再改：有一项不对时什么都不写。
+            let desired = desired
+                .map(|i| {
+                    locations::parse_desired(&i)
+                        .ok_or("期望状态只能是 enabled、read-only、offline、drained")
+                })
+                .transpose()?;
+            if no_fallback && desired != Some(DesiredState::Drained) {
+                return Err("--no-fallback 只能和 --desired drained 一起用".into());
+            }
+            let mut map = filestore_core::placement::Tags::new();
+            for t in &tags {
+                let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
+                map.insert(k.to_string(), v.to_string());
+            }
             let meta = open_meta(db, true)?;
             if clear_tags || !tags.is_empty() {
-                let mut map = filestore_core::placement::Tags::new();
-                for t in tags {
-                    let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
-                    map.insert(k.to_string(), v.to_string());
-                }
                 locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
             }
-            if let Some(i) = desired {
-                let i: DesiredState = locations::parse_desired(&i)
-                    .ok_or("期望状态只能是 enabled、read-only、offline、drained")?;
-                locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
+            match desired {
+                Some(DesiredState::Drained) => {
+                    locations::drain(&meta, &name, !no_fallback).map_err(|e| e.to_string())?;
+                }
+                Some(i) => {
+                    locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
+                }
+                None => {}
             }
         }
     }
     Ok(())
+}
+
+/// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，挡着排空
+/// 完成的副本：预期位置放不下的副本，和受保护的缓存副本（保底份数还要它们、别处放不下）。
+/// 两个都是（份数, 字节数）。
+fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -> String {
+    let mut out = if fallback {
+        "排空：可以用备用存储位置".to_string()
+    } else {
+        "排空：不用备用存储位置".to_string()
+    };
+    if unplaced.0 > 0 {
+        let why = if fallback {
+            "备用存储位置只接下保底份数需要的副本，它们保底份数不缺，或者备用存储位置也放不下"
+        } else {
+            "这次排空不放到备用存储位置；其中保底份数需要的，重新排空并允许用备用存储位置后会放到那里"
+        };
+        out += &format!(
+            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线或放满），{why}。它们留在这里，能放下之前排空不会完成",
+            unplaced.0, unplaced.1
+        );
+    }
+    if protected.0 > 0 {
+        let why = if fallback {
+            "别处放不下，也没有能放的备用存储位置（没有设置、没有符合的、离线或放满）"
+        } else {
+            "别处放不下，这次排空不放到备用存储位置；要让排空完成，可以重新排空并允许用备用存储位置"
+        };
+        out += &format!(
+            "；受保护的缓存副本 {}（{} 字节）：保底份数还要它们，{why}。它们留在这里，排空不会完成",
+            protected.0, protected.1
+        );
+    }
+    out
 }
 
 pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(), Failure> {
@@ -505,6 +588,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节",
                 v.object_count, v.object_bytes
             );
+            // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
+            let (fallback, fallback_bytes) = o.layer.fallback_objects().unwrap_or_default();
+            if fallback > 0 {
+                println!(
+                    "{fallback} 个 object（{fallback_bytes} 字节）有副本临时放在备用存储位置上：预期位置补上之后淘汰"
+                );
+            }
             let mut todo = Vec::new();
             if v.under_replicated_count > 0 {
                 todo.push(format!(

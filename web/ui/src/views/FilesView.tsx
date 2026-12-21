@@ -159,7 +159,7 @@ export function FilesView(p: FilesViewProps) {
 
 type Action = (action: 'download' | 'rename' | 'move' | 'labels' | 'delete', name: string) => void
 const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
-/** 缓存副本离线只是暂时用不上，不像持久副本离线那样标成问题；需要处理时照样提示。 */
+/** 缓存副本（包括备用副本）离线只是暂时用不上，不像持久副本离线那样标成问题；需要处理时照样提示。 */
 const cacheKind = { online: 'info', offline: 'mute', 'needs-action': 'warn' } as const
 
 export function FileHeading({ d }: { d: FileDetail }) {
@@ -196,6 +196,7 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
               <Chip kind={d.minCopies.have >= d.minCopies.need ? 'ok' : 'warn'}>{`已有 ${d.minCopies.have} 份${d.minCopies.cached ? ` · 其中缓存副本 ${d.minCopies.cached} 份` : ''}`}</Chip>
             </div>
             {d.minCopies.missingKey && <div className="muted" style={{ marginTop: 4 }}>{d.minCopies.missingKey}</div>}
+            {d.minCopies.fallbackNote && <div className="muted" style={{ marginTop: 4 }}>{d.minCopies.fallbackNote}</div>}
           </div>
         )}
       </div>
@@ -210,8 +211,8 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
       {!d.replicas && <Pending state="未实现" />}
       <div className="stack" style={{ gap: 8 }}>
         {d.replicas?.map((r) => (
-          <div className="row" key={r.location}>
-            <Chip kind={r.role === 'cache' ? cacheKind[r.status] : roleKind[r.status]}>{r.location}</Chip>
+          <div className="row" key={`${r.location}:${r.role}`}>
+            <Chip kind={r.role === 'persistent' ? roleKind[r.status] : cacheKind[r.status]}>{r.location}</Chip>
             <span className="muted">{r.note}</span>
           </div>
         ))}

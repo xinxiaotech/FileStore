@@ -137,8 +137,13 @@ fn a_copy_refuses_a_location_whose_replica_was_just_quarantined() {
     }];
     damage_and_quarantine(&m, object, bad);
     assert_eq!(
-        m.layer
-            .copy_replica(object, info.stored_size, info.checksum, &sources, bad, None),
+        m.layer.copy_replica(
+            object,
+            info.stored_size,
+            info.checksum,
+            &sources,
+            crate::data::Written::durable(bad)
+        ),
         Err(DataError::Quarantined(object))
     );
     assert_eq!(pending_deletes(&m), 0);

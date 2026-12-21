@@ -2,7 +2,7 @@ import { get, post } from '../api'
 
 /**
  * 文件系统级的放置策略（`/api/policy`）：整个文件系统一个，所有文件都用它。
- * 按文件标签的绑定、起了名字的副本要求后端还没有。
+ * 按文件标签的绑定、起了名字的副本要求后端还没有。备用存储位置也在这里读写。
  */
 export interface FsPolicy {
   /** 预期位置：每个 object 在任意存储位置上存几份持久副本。 */
@@ -20,6 +20,13 @@ export interface FsPolicy {
   writeCache: string | null
   /** 缓存副本的有效期（秒），读缓存和写缓存共用。 */
   cacheTtl: number
+  /** 备用存储位置，写成“键=值,键=值”；不用就是 null。它是文件系统级的设置，不属于策略。 */
+  fallback: string | null
+  /** 备用存储位置现在匹配到的存储位置的名字。 */
+  fallbackMatched: string[]
+  /** 现在有副本放在备用存储位置上的 object 数和字节数。 */
+  fallbackObjectCount: number
+  fallbackBytes: number
   /** 按现在的存储位置看得出的矛盾和需要知道的后果。 */
   warnings: { code: string; text: string }[]
 }
@@ -34,6 +41,7 @@ export interface FsPolicyChange {
   readCache: string
   writeCache: string
   cacheTtl: number
+  fallback: string
 }
 
 const query = (c: FsPolicyChange) => ({
@@ -45,6 +53,7 @@ const query = (c: FsPolicyChange) => ({
   read_cache: c.readCache,
   write_cache: c.writeCache,
   cache_ttl: c.cacheTtl,
+  fallback: c.fallback,
 })
 
 export const getPolicy = () => get<FsPolicy>('/api/policy')

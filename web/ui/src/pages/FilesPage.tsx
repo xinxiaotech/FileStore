@@ -43,7 +43,7 @@ function droppedFiles(data: DataTransfer): { files: File[]; dirs: string[] } {
 }
 
 function DirPage({ path }: { path: string[] }) {
-  const { notify } = useApp()
+  const { now, notify } = useApp()
   const listing = useLoad(() => listDir(path), [path])
   const [selected, setSelected] = useState<string>()
   const [filter, setFilter] = useState<FileFilter>({ query: '', problemsOnly: false })
@@ -58,7 +58,7 @@ function DirPage({ path }: { path: string[] }) {
   const selectedEntry = entries.find((e) => e.name === selected)
   const selectedFile = selectedEntry?.kind === 'file' ? selectedEntry.name : undefined
   // 选中文件的放置状态和副本：读到之前边栏先显示列表里已有的（名字、大小、权限）。
-  const full = useLoad(() => (selectedFile ? getFileDetail([...path, selectedFile]) : Promise.resolve(undefined)), [path, selectedFile])
+  const full = useLoad(() => (selectedFile ? getFileDetail([...path, selectedFile], now) : Promise.resolve(undefined)), [path, selectedFile])
   const detail = selectedEntry?.kind === 'file' ? (full.data?.name === selectedFile ? full.data : toFileDetail(path, selectedEntry)) : undefined
 
   // 这个目录里有文件的数据在不可用的存储位置上：在列表上面提示。
@@ -218,7 +218,7 @@ function FileDetailPage({ path }: { path: string[] }) {
   const entry = listing.data?.entries.find((e) => e.name === name)
   const isFile = entry?.kind === 'file'
   // 放置状态、副本和存储结构：存储位置上下线、后台补齐都会改变它们，隔一会儿重读。
-  const full = useLoad(() => (isFile ? getFileDetail(path) : Promise.resolve(undefined)), [path, isFile], 5000)
+  const full = useLoad(() => (isFile ? getFileDetail(path, now) : Promise.resolve(undefined)), [path, isFile], 5000)
   const structure = full.data?.structure
   // 选中的 tile：没选过时是第一个写过的；选的那格后来没了（文件被截短）就不选。
   const [picked, setPicked] = useState<number | null>()

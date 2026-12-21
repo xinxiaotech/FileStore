@@ -123,6 +123,9 @@ export const oldDisk: LocationInfo = {
   desired: 'drained',
   observed: 'online',
   progress: { label: '已搬走 53 / 86 GiB', percent: 62 },
+  drainFallback: true,
+  drainProtected: { count: 0, bytes: 0 },
+  drainUnplaced: { count: 0, bytes: 0 },
   // 搬不了的 15 GiB 另一份在 Seagate 上，新的一份要放到别的盘，只剩离线的 WD-8T。
   tasks: ['排空：40 MiB/s，能搬的还剩 18 GiB，约 8 分', '另有 15 GiB 搬不了：要放到 Seagate 以外的机械硬盘，现在只有离线的外置盘 WD-8T。让它上线，或启用新的机械硬盘。'],
   total: 500 * GiB,
@@ -131,6 +134,29 @@ export const oldDisk: LocationInfo = {
   objectCount: 12_580,
   bytes: 86 * GiB,
   matched: matchedRequirements({ media: 'hdd', disk: 'sdb' }),
+}
+
+/** 排空时没有允许用备用存储位置的旧盘：别的都搬走了，保底份数需要、别处放不下的那些留着，排空停在这里。 */
+export const oldDiskHeld: LocationInfo = {
+  ...oldDisk,
+  progress: { label: '还有 2,140 份副本没搬走（其中 2,140 份为保底份数留着）', percent: 83 },
+  drainFallback: false,
+  drainProtected: { count: 2_140, bytes: 15 * GiB },
+  tasks: [],
+  objectCount: 2_140,
+  bytes: 15 * GiB,
+  free: 465 * GiB,
+}
+
+/** 预期位置放不下的旧盘：要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T，能搬的都搬走了，剩下的留着。 */
+export const oldDiskUnplaced: LocationInfo = {
+  ...oldDisk,
+  progress: { label: '还有 1,870 份副本没搬走（其中 1,870 份预期位置放不下）', percent: 85 },
+  drainUnplaced: { count: 1_870, bytes: 15 * GiB },
+  tasks: [],
+  objectCount: 1_870,
+  bytes: 15 * GiB,
+  free: 465 * GiB,
 }
 
 /** 排空完成的旧盘：没有副本了，可以移除。 */
@@ -171,6 +197,21 @@ export const healthy: LocationInfo[] = [
 
 /** 有离线、需要处理、排空、待启用：各种状态都出现。 */
 export const mixed: LocationInfo[] = [ssd, seagate, wd8t, cloud, oldDisk, fresh]
+
+/**
+ * 同样的存储位置，但设置了备用存储位置 media=ssd：WD-8T 离线这 3 天里写入的第二份临时放在内置 SSD 上，
+ * Seagate-4T 上就没有唯一副本了。WD-8T 回来、补上第二份之后，这些备用副本由淘汰去掉。
+ */
+export const ssdFallback: LocationInfo = {
+  ...ssd,
+  objectCount: ssd.objectCount + 1_204,
+  bytes: ssd.bytes + 6.4 * GiB,
+  // 这个场景里 SSD 没有触到保留空间，备用副本才放得下。
+  free: 96 * GiB,
+  fallbackReplicaCount: 1_204,
+  fallbackReplicaBytes: 6.4 * GiB,
+}
+export const withFallback: LocationInfo[] = mixed.map((l) => (l.id === ssd.id ? ssdFallback : l.id === seagate.id ? { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 } : l))
 
 /** 只读的和设备本身只读的。 */
 export const readOnly: LocationInfo[] = [

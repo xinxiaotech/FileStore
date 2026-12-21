@@ -1,5 +1,6 @@
 //! 没有命名层时的策略：存在元数据库里的一个全局策略——预期位置（几份、可选的分散键）、
-//! 保底份数（可选的计数键）、写入时同时写几份持久副本、读写缓存。
+//! 保底份数（可选的计数键）、写入时同时写几份持久副本、读写缓存；以及文件系统级的备用存储位置
+//! （不属于策略，和它们一起设置）。
 
 use std::sync::Arc;
 
@@ -8,11 +9,15 @@ use rusqlite::{OptionalExtension, params};
 use crate::data::{BlobId, DataError};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, LocationInfo, MinCopies, Policy, PolicyProvider,
-    ReplicaRequirementClause, Selector, WritePolicy, by_configuration, write_targets,
+    CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy, PolicyProvider,
+    ReplicaRequirementClause, Selector, WritePolicy, by_configuration, fallback_targets,
+    write_targets,
 };
 
 pub struct StoredPolicy(pub Arc<Meta>);
+
+/// 存在元数据库里的备用存储位置设置。
+pub struct StoredFallback(pub Arc<Meta>);
 
 const DEFAULT_CACHE_TTL: u64 = 7 * 24 * 3600;
 
@@ -35,6 +40,8 @@ pub struct Settings {
     pub write_cache: Option<String>,
     /// 缓存副本的有效期（秒），读缓存和写缓存共用。
     pub cache_ttl: u64,
+    /// 备用存储位置，写成 `键=值[,键=值]`；`None` 表示不用。不属于策略。
+    pub fallback: Option<String>,
 }
 
 impl Default for Settings {
@@ -48,6 +55,7 @@ impl Default for Settings {
             read_cache: None,
             write_cache: None,
             cache_ttl: DEFAULT_CACHE_TTL,
+            fallback: None,
         }
     }
 }
@@ -67,6 +75,8 @@ pub struct Change {
     /// 空串表示不用写缓存。
     pub write_cache: Option<String>,
     pub cache_ttl: Option<u64>,
+    /// 空串表示不用备用存储位置。
+    pub fallback: Option<String>,
 }
 
 impl Change {
@@ -96,6 +106,26 @@ fn cache_tag(s: &str) -> Option<(&str, &str)> {
     s.split_once('=').filter(|(k, _)| !k.is_empty())
 }
 
+/// 备用存储位置的写法：`键=值`，几个条件用逗号分隔，全部符合才算；至少一个条件。
+/// 条件前后的空白去掉；键不能为空。
+pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(invalid(
+                "备用存储位置要写成 键=值，几个条件用逗号分隔，例如 media=hdd,place=home",
+            ));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty() {
+            return Err(invalid("备用存储位置的条件里，等号前的键不能为空"));
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(Selector(out))
+}
+
 impl Settings {
     fn apply(&mut self, change: &Change) {
         if let Some(copies) = change.copies {
@@ -120,6 +150,17 @@ impl Settings {
         if let Some(t) = change.cache_ttl {
             self.cache_ttl = t;
         }
+        if let Some(v) = &change.fallback {
+            // 写法不对的原样留着，由 `validate` 报错；写对了的统一成同一种写法。
+            let v = v.trim();
+            self.fallback = (!v.is_empty())
+                .then(|| parse_selector(v).map_or_else(|_| v.to_string(), |sel| sel.to_string()));
+        }
+    }
+
+    /// 备用存储位置的选择器；没有设置时 `None`。
+    pub fn fallback_selector(&self) -> Option<Selector> {
+        parse_selector(self.fallback.as_deref()?).ok()
     }
 
     /// 这样的设置能不能保存。
@@ -137,6 +178,9 @@ impl Settings {
             if cache_tag(v).is_none() {
                 return Err(invalid("读缓存、写缓存要写成 标签=值"));
             }
+        }
+        if let Some(v) = &self.fallback {
+            parse_selector(v)?;
         }
         if self.concurrent_copies == Count::N(0) && self.write_cache.is_none() {
             return Err(invalid(
@@ -176,7 +220,7 @@ impl Settings {
     pub fn describe(&self) -> String {
         let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "无".into());
         format!(
-            "副本 {}；分散 {}；保底 {} 份，{}；同时写持久副本 {}；读缓存 {}；写缓存 {}；缓存有效期 {} 秒",
+            "副本 {}；分散 {}；保底 {} 份，{}；同时写持久副本 {}；读缓存 {}；写缓存 {}；缓存有效期 {} 秒；备用存储位置 {}",
             self.copies,
             or_none(&self.spread_by),
             self.min_copies,
@@ -188,6 +232,7 @@ impl Settings {
             or_none(&self.read_cache),
             or_none(&self.write_cache),
             self.cache_ttl,
+            self.fallback.as_deref().unwrap_or("不用"),
         )
     }
 }
@@ -208,7 +253,8 @@ pub fn show_concurrent_copies(c: Count) -> String {
     }
 }
 
-const KEYS: [&str; 8] = [
+/// 各项设置在 `param` 表里的键。备用存储位置不属于策略，不在 `policy.` 下面。
+const KEYS: [&str; 9] = [
     "policy.copies",
     "policy.spread",
     "policy.min_copies",
@@ -217,6 +263,7 @@ const KEYS: [&str; 8] = [
     "policy.read_cache",
     "policy.write_cache",
     "policy.cache_ttl",
+    "fallback_locations",
 ];
 
 /// 读取当前的设置；没有设置过的项取默认值。
@@ -247,6 +294,7 @@ pub fn load(meta: &Meta) -> Result<Settings, DataError> {
         read_cache: non_empty(next()).filter(|s| cache_tag(s).is_some()),
         write_cache: non_empty(next()).filter(|s| cache_tag(s).is_some()),
         cache_ttl: next().and_then(|s| s.parse().ok()).unwrap_or(d.cache_ttl),
+        fallback: non_empty(next()).filter(|s| parse_selector(s).is_ok()),
     })
 }
 
@@ -286,6 +334,7 @@ pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
         text(&s.read_cache),
         text(&s.write_cache),
         s.cache_ttl.to_string(),
+        text(&s.fallback),
     ];
     meta.with(|c| {
         let tx = c.transaction()?;
@@ -301,14 +350,28 @@ pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     Ok(s)
 }
 
-/// 按现有的存储位置核对一个策略，指出保存时就看得出的矛盾和需要知道的后果。
+/// 按现有的存储位置核对一个策略和备用存储位置，指出保存时就看得出的矛盾和需要知道的后果。
 ///
 /// 按配置算：存储位置都当作在线、可写、有空间，暂时的状态不算矛盾。
 /// 一个存储位置都没有时无从判断，不提示。
-pub fn warnings(policy: &Policy, locations: &[LocationInfo]) -> Vec<Warning> {
+pub fn warnings(
+    policy: &Policy,
+    fallback: Option<&Selector>,
+    locations: &[LocationInfo],
+) -> Vec<Warning> {
     let mut out = Vec::new();
     if locations.is_empty() {
         return out;
+    }
+    if let Some(sel) = fallback
+        && !locations.iter().any(|l| sel.matches(&l.tags))
+    {
+        out.push(Warning {
+            code: "fallback_no_match",
+            text: format!(
+                "备用存储位置 {sel} 没有匹配任何存储位置，多半是标签写错了：凑不够保底份数时写入仍会失败。"
+            ),
+        });
     }
     let ideal = by_configuration(locations);
     let need = policy.min_copies.required();
@@ -336,16 +399,42 @@ pub fn warnings(policy: &Policy, locations: &[LocationInfo]) -> Vec<Warning> {
             .filter(|t| t.cache)
             .map(|t| t.location),
     );
-    if targets.reachable < need {
+    // 预期位置和写缓存凑不够时，加上备用存储位置按配置凑得出几份。
+    let with_fallback = match fallback {
+        Some(sel) if targets.reachable < need => {
+            let planned: Vec<_> = targets
+                .at_once
+                .iter()
+                .map(|t| t.location)
+                .chain(targets.deferred.iter().copied())
+                .collect();
+            let spare = fallback_targets(sel, min, &ideal, &planned, &Default::default(), need);
+            min.count(&ideal, planned.into_iter().chain(spare))
+        }
+        _ => targets.reachable,
+    };
+    let planned_by = if policy.write.cache.is_some() {
+        "预期位置和写缓存加起来"
+    } else {
+        "预期位置"
+    };
+    if with_fallback < need {
         out.push(Warning {
             code: "min_copies_unreachable",
             text: format!(
-                "保底 {need} 份（{counted}），而按现在的存储位置，预期位置{}最多只凑得出 {} 份：写入会失败。",
-                if policy.write.cache.is_some() {
-                    "和写缓存加起来"
+                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}{}最多只凑得出 {with_fallback} 份：写入会失败。",
+                if fallback.is_some() {
+                    "再加上备用存储位置"
                 } else {
                     ""
                 },
+            ),
+        });
+    } else if targets.reachable < need {
+        out.push(Warning {
+            code: "min_copies_needs_fallback",
+            text: format!(
+                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}最多只凑得出 {} 份，缺的要靠备用存储位置补：这些副本会一直留在备用存储位置上。",
                 targets.reachable
             ),
         });
@@ -392,6 +481,13 @@ impl PolicyProvider for StoredPolicy {
     fn policy_of(&self, _: BlobId) -> Policy {
         // 读不出来时退回最保守的一份，不让读写路径因此失败。
         get(&self.0).unwrap_or_else(|_| Policy::single_copy_anywhere())
+    }
+}
+
+impl FallbackProvider for StoredFallback {
+    fn fallback_locations(&self) -> Option<Selector> {
+        // 读不出来时按没有设置算：数据不去用户没说的地方。
+        load(&self.0).ok()?.fallback_selector()
     }
 }
 
@@ -538,7 +634,7 @@ mod tests {
     }
 
     fn codes(policy: &Policy, locations: &[LocationInfo]) -> Vec<&'static str> {
-        warnings(policy, locations)
+        warnings(policy, None, locations)
             .into_iter()
             .map(|w| w.code)
             .collect()
@@ -552,7 +648,7 @@ mod tests {
         // 预期位置一份、保底两份，没有写缓存：写入会失败。
         let p = settings(|s| s.min_copies = 2);
         assert_eq!(codes(&p, &two), vec!["min_copies_unreachable"]);
-        assert!(warnings(&p, &two)[0].text.contains("凑得出 1 份"));
+        assert!(warnings(&p, None, &two)[0].text.contains("凑得出 1 份"));
         // 两份都在同一块盘上、按盘计两份：同样凑不够。
         let p = settings(|s| {
             s.copies = 2;
@@ -576,6 +672,114 @@ mod tests {
     }
 
     #[test]
+    fn the_fallback_setting_is_stored_normalised_and_checked() {
+        let meta = Meta::open_memory().unwrap();
+        assert_eq!(load(&meta).unwrap().fallback, None);
+        assert!(
+            StoredFallback(Arc::new(Meta::open_memory().unwrap()))
+                .fallback_locations()
+                .is_none()
+        );
+        let s = update(
+            &meta,
+            &change(|c| c.fallback = Some(" media=hdd , place=home ".into())),
+        )
+        .unwrap();
+        assert_eq!(s.fallback.as_deref(), Some("media=hdd,place=home"));
+        assert_eq!(
+            load(&meta).unwrap().fallback_selector(),
+            Some(Selector::tag("media", "hdd").and("place", "home"))
+        );
+        assert!(s.describe().ends_with("备用存储位置 media=hdd,place=home"));
+        // 它不属于策略。
+        assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
+        // 写法不对：什么都不改。
+        for bad in ["media", "=hdd", "media=hdd,", "media=hdd,,a=b"] {
+            assert!(
+                update(
+                    &meta,
+                    &change(|c| {
+                        c.fallback = Some(bad.into());
+                        c.copies = Some(2);
+                    })
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(load(&meta).unwrap().copies, 1);
+        assert_eq!(
+            load(&meta).unwrap().fallback.as_deref(),
+            Some("media=hdd,place=home")
+        );
+        // 不给就不改，空串表示不用。
+        update(&meta, &change(|c| c.copies = Some(2))).unwrap();
+        assert!(load(&meta).unwrap().fallback.is_some());
+        update(&meta, &change(|c| c.fallback = Some(String::new()))).unwrap();
+        assert_eq!(load(&meta).unwrap().fallback, None);
+        assert!(
+            load(&meta)
+                .unwrap()
+                .describe()
+                .ends_with("备用存储位置 不用")
+        );
+    }
+
+    #[test]
+    fn saving_points_out_what_the_fallback_locations_change() {
+        let three = [
+            loc(1).tag("disk", "a"),
+            loc(2).tag("disk", "a"),
+            loc(3).tag("disk", "b").tag("spare", "y"),
+        ];
+        let spare = Selector::tag("spare", "y");
+        let codes = |p: &Policy, f: Option<&Selector>| -> Vec<&'static str> {
+            warnings(p, f, &three).into_iter().map(|w| w.code).collect()
+        };
+        // 预期位置一份（只在 a 盘上）、保底两份按盘计：没有备用存储位置时写入会失败；
+        // 有了就靠它补，副本会一直留在那里。
+        let mut p = settings(|s| {
+            s.min_copies = 2;
+            s.count_by = Some("disk".into());
+        });
+        p.expected_placement[0].selector = Selector::tag("disk", "a");
+        assert_eq!(codes(&p, None), vec!["min_copies_unreachable"]);
+        assert_eq!(codes(&p, Some(&spare)), vec!["min_copies_needs_fallback"]);
+        let w = warnings(&p, Some(&spare), &three);
+        assert!(
+            w[0].text.contains("一直留在备用存储位置上"),
+            "{}",
+            w[0].text
+        );
+        // 备用存储位置和预期位置在同一块盘上：算不上多一份，仍会失败。
+        let same_disk = Selector::tag("disk", "a");
+        assert_eq!(codes(&p, Some(&same_disk)), vec!["min_copies_unreachable"]);
+        assert!(
+            warnings(&p, Some(&same_disk), &three)[0]
+                .text
+                .contains("再加上备用存储位置最多只凑得出 1 份")
+        );
+        // 备用存储位置离线不算矛盾：按配置算。
+        let mut down = three.clone();
+        down[2].observed = crate::placement::ObservedState::Offline;
+        assert_eq!(
+            warnings(&p, Some(&spare), &down)
+                .into_iter()
+                .map(|w| w.code)
+                .collect::<Vec<_>>(),
+            vec!["min_copies_needs_fallback"]
+        );
+        // 选择器没有匹配任何存储位置：多半写错了。
+        let typo = Selector::tag("spare", "yes");
+        assert_eq!(
+            codes(&p, Some(&typo)),
+            vec!["fallback_no_match", "min_copies_unreachable"]
+        );
+        // 预期位置自己就够：备用存储位置用不上，不提示。
+        assert!(codes(&settings(|_| {}), Some(&spare)).is_empty());
+    }
+
+    #[test]
     fn saving_points_out_a_concurrent_count_below_what_min_copies_needs() {
         let three = [loc(1), loc(2), loc(3)];
         let p = settings(|s| {
@@ -583,7 +787,7 @@ mod tests {
             s.min_copies = 2;
             s.concurrent_copies = Count::N(1);
         });
-        let w = warnings(&p, &three);
+        let w = warnings(&p, None, &three);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].code, "concurrent_copies_raised");
         assert!(
@@ -606,7 +810,7 @@ mod tests {
             s.write_cache = Some("tier=ssd".into());
             s.concurrent_copies = Count::N(0);
         });
-        let w = warnings(&p, &two);
+        let w = warnings(&p, None, &two);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
             w[0].text.contains("同时写 0 份") && w[0].text.contains("会多写 1 份"),

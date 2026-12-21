@@ -29,7 +29,7 @@ slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
     索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
 object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-replica(object_id, location_id, expire_at, verified_at, quarantined_at, quarantine_reason)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离
+replica(object_id, location_id, expire_at, verified_at, quarantined_at, quarantine_reason, fallback)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离；fallback 为 1 表示是放在备用存储位置上的备用副本
     索引 (location_id, object_id)，只含被隔离的行
 location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
 gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
@@ -45,6 +45,7 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 - 副本行只在数据写完之后才插入：`replica` 中没有被隔离的每一行都表示该副本已完整落盘，这些是**算数的副本**。
 - 被隔离的行（`quarantined_at` 非空，记的是隔离的时间；`quarantine_reason` 是原因，`corrupt` 表示文件在但内容对不上，`missing` 表示文件不在）不算副本：不满足预期位置的条目，不算进保底份数，读取、淘汰、移除多余副本都不碰它，统计副本数和唯一副本时也不算；检查会读它，又通过核对的恢复成算数的副本。它的记录和文件留到用户确认删除，或者所属的 object 被回收。它所在的存储位置上不再放这个 object 的新副本：规划时那个存储位置仍算符合条件（所以“全部”的条目不会显示成已满足），只是不能新增；复制在登记之前再看一次副本表，发现是被隔离的行就放弃。
 - `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不满足预期位置的条目，但算进保底份数。
+- `fallback` 只在缓存副本上为 1：因为预期位置和写缓存凑不够保底份数，写入或调和把它放到了备用存储位置。它的 `expire_at` 是放下的时间；转成持久副本时清掉。
 - `verified_at` 是副本最后一次通过大小和校验和核对的时间；为空表示没有核对过。只在检查或读取中通过核对时更新，写入时不设置。
 - 一个 blob 的所有 tile 默认尽量放在同一个存储位置，满了再溢出（粘性放置），平时 blob 的可读性只取决于少数几块盘。
 

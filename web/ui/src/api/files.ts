@@ -4,6 +4,7 @@ import type { FileDetail, FileEntry, Health } from '../model/files'
 import type { BlobStructure, Readable, TileDetail, TileInfo } from '../model/structure'
 import type { ReplicaCheck } from '../model/verify'
 import { clauseText } from '../views/clause'
+import { span } from '../format'
 
 /** `/api/ls` 的一项。 */
 interface ApiEntry {
@@ -120,7 +121,12 @@ interface ApiFile {
     /** 保底份数：要求几份、按计数键算现在有几份（按最差的 object）、其中几份是缓存副本。 */
     minCopies: { required: number; countBy: string | null; have: number; cache: number }
     clauses: ApiClause[]
-    replicas: { location: string; locationId: string; cache: boolean; available: boolean; objectCount: number }[]
+    /** fallback：这份是备用副本（也是缓存副本）。同一个存储位置上备用和非备用的副本分两行。 */
+    /** placedAt：备用副本里最早放下的时间（毫秒），不是备用副本时为 null。 */
+    replicas: { location: string; locationId: string; cache: boolean; fallback: boolean; placedAt: number | null; available: boolean; objectCount: number }[]
+    /** 有几个 object 有备用副本，和为什么；没有时 reason 是 null。 */
+    fallbackObjectCount: number
+    fallbackReason: { kind: 'by_configuration' | 'unavailable' | 'settled'; locations: string[] } | null
   } | null
   structure: {
     blobId: string
@@ -134,11 +140,25 @@ interface ApiFile {
   } | null
 }
 
+/** 保底份数下面的一句：有副本临时放在备用存储位置上时，为什么、什么时候淘汰。 */
+function fallbackNote(objects: number, count: number, reason: { kind: 'by_configuration' | 'unavailable' | 'settled'; locations: string[] } | null): string | undefined {
+  if (count === 0 || !reason) return undefined
+  const which = objects > 1 ? `${count} / ${objects} 个 object 有副本临时放在备用存储位置上` : '有副本临时放在备用存储位置上'
+  switch (reason.kind) {
+    case 'by_configuration':
+      return `${which}：按配置，预期位置和写缓存就凑不够保底份数，这些副本会一直留在那里。`
+    case 'unavailable':
+      return `${which}：预期位置和写缓存要用的存储位置里，${reason.locations.join('、')}现在放不下新副本，补上之后备用副本会淘汰。`
+    case 'settled':
+      return `${which}：预期位置已经补上，备用副本等下一次淘汰。`
+  }
+}
+
 /**
  * 一个文件的完整详情：放置状态、副本所在的存储位置、存储结构。
  * 文件标签和策略各部分的来源接口还没有，不给，视图在那里标“未实现”。
  */
-export async function getFileDetail(path: string[]): Promise<FileDetail> {
+export async function getFileDetail(path: string[], now: number): Promise<FileDetail> {
   const r = await get<ApiFile>('/api/file', { path: pathOf(path) })
   const base = toFileDetail(path.slice(0, -1), { ...toEntry(r.entry), name: path[path.length - 1] })
   const p = r.placement
@@ -161,12 +181,12 @@ export async function getFileDetail(path: string[]): Promise<FileDetail> {
       missingKey: c.spreadKeyMissing && c.spreadBy ? `有符合条件的存储位置没有 ${c.spreadBy} 标签，各算一份` : undefined,
     })),
     // 空文件没有 object，谈不上保底份数。
-    minCopies: p && p.objectCount > 0 ? { text: `${p.minCopies.required} 份${p.minCopies.countBy ? `，按 ${p.minCopies.countBy} 计` : ''}`, need: p.minCopies.required, have: p.minCopies.have, cached: p.minCopies.cache } : undefined,
+    minCopies: p && p.objectCount > 0 ? { text: `${p.minCopies.required} 份${p.minCopies.countBy ? `，按 ${p.minCopies.countBy} 计` : ''}`, need: p.minCopies.required, have: p.minCopies.have, cached: p.minCopies.cache, fallbackNote: fallbackNote(p.objectCount, p.fallbackObjectCount, p.fallbackReason) } : undefined,
     replicas: p?.replicas.map((x) => ({
       location: x.location,
-      role: x.cache ? 'cache' : 'persistent',
+      role: x.fallback ? 'fallback' : x.cache ? 'cache' : 'persistent',
       status: x.available ? 'online' : 'offline',
-      note: [x.cache ? '缓存' : '持久', x.available ? null : '暂时读不到', x.objectCount < p.objectCount ? `只有 ${x.objectCount} / ${p.objectCount} 个 object` : null].filter(Boolean).join(' · '),
+      note: [x.fallback ? '备用' : x.cache ? '缓存' : '持久', x.placedAt != null ? `放了 ${span(Math.max(0, now - x.placedAt))}` : null, x.available ? null : '暂时读不到', x.objectCount < p.objectCount ? `只有 ${x.objectCount} / ${p.objectCount} 个 object` : null].filter(Boolean).join(' · '),
     })),
     structure,
   }
