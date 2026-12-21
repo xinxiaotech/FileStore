@@ -173,7 +173,7 @@ mod tests {
     use crate::clock::SystemClock;
     use crate::data::Options;
     use crate::meta::Meta;
-    use crate::placement::{LocationInfo, Policy, ReplicaRequirementClause, Selector, WriteAck};
+    use crate::placement::{LocationInfo, Policy, ReplicaRequirementClause, Selector};
     use crate::storage::ObjectStore;
     use crate::storage::managed::{Health, ManagedOptions};
     use crate::storage::memory::{Control, MemoryStore};
@@ -227,12 +227,9 @@ mod tests {
             controls.push(c);
         }
         let view = Arc::new(HealthView(health));
-        let policy = Arc::new(Mutex::new(Policy {
-            expected_placement: vec![ReplicaRequirementClause::n_of(copies, Selector::any())],
-            write_ack: WriteAck::STRICT,
-            read_cache: None,
-            write_cache: None,
-        }));
+        let policy = Arc::new(Mutex::new(Policy::new(vec![
+            ReplicaRequirementClause::n_of(copies, Selector::any()),
+        ])));
         struct P(Arc<Mutex<Policy>>);
         impl crate::placement::PolicyProvider for P {
             fn policy_of(&self, _: crate::data::BlobId) -> Policy {

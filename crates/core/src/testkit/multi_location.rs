@@ -10,8 +10,8 @@ use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, DesiredState, LocationInfo, Locations, ObservedState, Policy,
-    PolicyProvider, ReplicaRequirementClause, Selector, WriteAck,
+    CacheRequirement, Count, DesiredState, LocationInfo, Locations, MinCopies, ObservedState,
+    Policy, PolicyProvider, ReplicaRequirementClause, Selector, WritePolicy,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -60,6 +60,27 @@ impl Multi {
 
     /// 指定登记的租约和回收的宽限期。
     pub fn with_times(n: usize, policy: Policy, lease: Duration, gc_grace: Duration) -> Self {
+        Self::build(n, policy, lease, gc_grace, 64 << 20)
+    }
+
+    /// 指定为回报之后还在写的副本最多留多少字节在内存里。
+    pub fn with_background_cap(n: usize, policy: Policy, cap: u64) -> Self {
+        Self::build(
+            n,
+            policy,
+            Duration::from_secs(600),
+            Duration::from_secs(300),
+            cap,
+        )
+    }
+
+    fn build(
+        n: usize,
+        policy: Policy,
+        lease: Duration,
+        gc_grace: Duration,
+        max_background_write_bytes: u64,
+    ) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.init_tile_size(TILE_SIZE).unwrap();
         let clock = ManualClock::new(Timestamp(1_000_000));
@@ -86,6 +107,7 @@ impl Multi {
             max_dirty_total: u64::MAX,
             lease,
             gc_grace,
+            max_background_write_bytes,
         };
         let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
             .unwrap()
@@ -99,6 +121,14 @@ impl Multi {
             view,
             policy,
         }
+    }
+
+    /// 刷出，并等回报之后还在后台写的副本写完：之后副本表不再自己变化，可以核对。
+    /// 要看回报那一刻的样子时直接用 `layer.flush`。
+    pub fn flush(&self, id: BlobId) -> Result<(), DataError> {
+        let result = self.layer.flush(id);
+        self.layer.wait_background_writes();
+        result
     }
 
     pub fn set_policy(&self, p: Policy) {
@@ -203,13 +233,16 @@ impl Multi {
     }
 }
 
+/// 任意存储位置上 `n` 份；保底一份，写入时同时写全部。
 fn copies(n: usize) -> Policy {
-    Policy {
-        expected_placement: vec![ReplicaRequirementClause::n_of(n, Selector::any())],
-        write_ack: WriteAck::STRICT,
-        read_cache: None,
-        write_cache: None,
-    }
+    Policy::new(vec![ReplicaRequirementClause::n_of(n, Selector::any())])
+}
+
+/// 任意存储位置上 `n` 份，保底 `min` 份（按存储位置计）。
+fn copies_min(n: usize, min: usize) -> Policy {
+    let mut p = copies(n);
+    p.min_copies = MinCopies::of(min);
+    p
 }
 
 #[test]
@@ -217,7 +250,7 @@ fn writes_the_required_number_of_replicas_and_reads_survive_one_going_offline() 
     let m = Multi::new(3, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"hello world, twice").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     for locs in m.replicas().values() {
         assert_eq!(locs.len(), 2);
     }
@@ -231,29 +264,28 @@ fn writes_the_required_number_of_replicas_and_reads_survive_one_going_offline() 
 }
 
 #[test]
-fn a_write_that_cannot_reach_all_required_locations_fails_and_can_be_retried() {
-    let m = Multi::new(2, copies(2));
+fn a_write_that_cannot_reach_min_copies_fails_and_can_be_retried() {
+    let m = Multi::new(2, copies_min(2, 2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
-    assert!(m.layer.flush(id).is_err());
-    // 数据还在缓冲里，可读。
+    assert!(m.flush(id).is_err());
+    // 数据不保留：没有副本记录；它还在缓冲里，可读。
+    assert!(m.replicas().is_empty());
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     m.reclaim_everything();
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
 #[test]
-fn at_least_one_acknowledges_early_and_the_reconciler_fills_in_the_rest() {
-    let mut p = copies(2);
-    p.write_ack = WriteAck::BEST_EFFORT;
-    let m = Multi::new(2, p);
+fn a_failed_copy_beyond_min_copies_is_left_to_the_reconciler() {
+    let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 1));
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.failed, r.unsatisfied), (1, 0, 0));
@@ -263,84 +295,92 @@ fn at_least_one_acknowledges_early_and_the_reconciler_fills_in_the_rest() {
 }
 
 #[test]
-fn an_offline_target_does_not_lower_what_the_write_policy_asks_for() {
-    // 全部：预期 2 份，一个存储位置离线，写入失败；它回来之后重试成功。
-    let m = Multi::new(2, copies(2));
+fn a_location_that_cannot_be_written_does_not_lower_min_copies() {
+    // 保底 2 份，一个存储位置离线：写入失败；它回来之后重试成功。
+    let m = Multi::new(2, copies_min(2, 2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.set_offline(1, true);
     assert_eq!(
-        m.layer.flush(id),
-        Err(DataError::TooFewLocations {
+        m.flush(id),
+        Err(DataError::MinCopiesNotMet {
             need: 2,
-            writable: 1
+            reached: 1,
+            no_space: false,
+            reason: "存储位置 loc1 离线".into(),
         })
     );
+    // 确定达不到时一份都不写。
+    assert_eq!(m.controls[0].object_count(), 0);
     assert!(m.replicas().is_empty());
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     m.set_offline(1, false);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
 
-    // 至少 2 份：预期 3 份，离线一个还能写，离线两个就失败。
-    let mut p = copies(3);
-    p.write_ack = WriteAck::Durable {
-        first: Count::All,
-        at_least: Count::N(2),
-    };
-    let m = Multi::new(3, p);
+    // 预期 3 份、保底 2 份：离线一个还能写，离线两个就失败。
+    let m = Multi::new(3, copies_min(3, 2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.set_offline(2, true);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
     m.layer.write_at(id, 6, b"ghijkl").unwrap();
     m.set_offline(1, true);
-    assert!(m.layer.flush(id).is_err());
+    assert!(m.flush(id).is_err());
     // 只读和写满同样算暂时写不了。
     m.set_offline(1, false);
     m.edit_location(1, |l| l.desired = DesiredState::ReadOnly);
-    assert!(m.layer.flush(id).is_err());
+    assert!(m.flush(id).is_err());
     m.edit_location(1, |l| {
         l.desired = DesiredState::Enabled;
         l.free = Some(0);
     });
-    assert!(m.layer.flush(id).is_err());
+    assert!(m.flush(id).is_err());
     m.edit_location(1, |l| l.free = None);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     m.check_consistent().unwrap();
 }
 
 #[test]
-fn asking_for_more_copies_than_the_expected_placement_has_means_all_of_them() {
-    // 预期位置永远只够 2 份（只有两个存储位置）：先写 5 份、至少 4 份等同于全部，不算做不到。
+fn a_concurrent_count_above_the_planned_copies_means_all_but_min_copies_has_no_cap() {
+    // 预期位置永远只够 2 份（只有两个存储位置）：同时写 5 份等同于全部。
     let mut p = copies(3);
-    p.write_ack = WriteAck::first(5, 4);
-    let m = Multi::new(2, p);
+    p.write.concurrent_copies = Count::N(5);
+    let m = Multi::new(2, p.clone());
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
-    // 等同于全部，所以少一份就失败。
+    // 保底份数不按预期位置凑得出的份数降低：要 3 份、只凑得出 2 份，写入失败。
+    p.min_copies = MinCopies::of(3);
+    m.set_policy(p);
     m.layer.write_at(id, 0, b"ABCDEF").unwrap();
-    m.set_offline(0, true);
-    assert!(m.layer.flush(id).is_err());
-    // 排空中的存储位置不算在预期里。
-    m.set_offline(0, false);
+    assert_eq!(
+        m.flush(id),
+        Err(DataError::MinCopiesNotMet {
+            need: 3,
+            reached: 2,
+            no_space: false,
+            reason: "预期位置选得出的存储位置按计数键算只有这么多份".into(),
+        })
+    );
+    // 排空中的存储位置不在规划里：保底 1 份时写到剩下的那个。
+    m.set_policy(copies(3));
     m.edit_location(0, |l| l.desired = DesiredState::Drained);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
 }
 
 #[test]
-fn writing_fewer_copies_first_leaves_the_rest_to_the_reconciler() {
+fn writing_fewer_copies_at_once_leaves_the_rest_to_the_reconciler() {
     let mut p = copies(3);
-    p.write_ack = WriteAck::first(1, 1);
+    p.write.concurrent_copies = Count::N(1);
     let m = Multi::new(3, p);
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 1));
-    // 没有同步写的存储位置没有被碰过。
+    // 没有同时写的存储位置没有被碰过。
     let stored: usize = m.controls.iter().map(|c| c.object_count()).sum();
     assert_eq!(stored, 1);
     let r = m.layer.reconcile().unwrap();
@@ -351,37 +391,50 @@ fn writing_fewer_copies_first_leaves_the_rest_to_the_reconciler() {
 }
 
 #[test]
-fn a_failed_first_copy_is_replaced_only_until_the_minimum_is_reached() {
-    // 先写 2 份、至少 2 份，预期 3 份：先写的里有一份失败，换第三个存储位置补上。
-    let mut p = copies(3);
-    p.write_ack = WriteAck::first(2, 2);
-    let m = Multi::new(3, p);
+fn a_failed_copy_is_replaced_only_until_min_copies_is_reached() {
+    // 同时写 2 份、保底 2 份，预期 3 份：同时写的里有一份失败，换第三个存储位置补上。
+    let two_of_three = || {
+        let mut p = copies_min(3, 2);
+        p.write.concurrent_copies = Count::N(2);
+        p
+    };
+    let m = Multi::new(3, two_of_three());
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
 
-    // 先写 3 份、至少 1 份：失败一份不补写，也不失败。
-    let mut p = copies(3);
-    p.write_ack = WriteAck::BEST_EFFORT;
-    let m = Multi::new(3, p);
+    // 同时写 3 份、保底 1 份：失败一份不补写，也不失败。
+    let m = Multi::new(3, copies(3));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
 
     // 换完所有可写的存储位置仍不够：失败。
-    let mut p = copies(3);
-    p.write_ack = WriteAck::first(2, 2);
-    let m = Multi::new(3, p);
+    let m = Multi::new(3, two_of_three());
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
     m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
-    assert!(m.layer.flush(id).is_err());
+    assert!(m.flush(id).is_err());
     assert!(m.replicas().is_empty());
+}
+
+#[test]
+fn the_concurrent_count_is_raised_to_what_min_copies_needs() {
+    // 同时写 1 份、保底 2 份：同时写 2 份，第三份留给调和器。
+    let mut p = copies_min(3, 2);
+    p.write.concurrent_copies = Count::N(1);
+    let m = Multi::new(3, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    let stored: usize = m.controls.iter().map(|c| c.object_count()).sum();
+    assert_eq!(stored, 2);
 }
 
 #[test]
@@ -389,7 +442,7 @@ fn raising_and_lowering_the_copy_count_adds_and_removes_replicas() {
     let m = Multi::new(3, copies(1));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789ab").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
 
     m.set_policy(copies(3));
     let r = m.layer.reconcile().unwrap();
@@ -414,7 +467,7 @@ fn a_draining_location_is_emptied_after_data_is_copied_elsewhere() {
     let m = Multi::new(2, copies(1));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789ab").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let on = m
         .replicas()
         .values()
@@ -443,7 +496,7 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     // 需求降到一份，但存着数据的两个存储位置一个被排空、另一个离线：
     // 不能把唯一读得到的副本删掉。
     m.set_policy(copies(1));
@@ -456,18 +509,13 @@ fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
 
 #[test]
 fn spread_requirement_puts_replicas_on_different_disks() {
-    let p = Policy {
-        expected_placement: vec![
-            ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk"),
-        ],
-        write_ack: WriteAck::STRICT,
-        read_cache: None,
-        write_cache: None,
-    };
+    let p = Policy::new(vec![
+        ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk"),
+    ]);
     let m = Multi::new(4, p);
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdefgh").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     for locs in m.replicas().values() {
         let disks: BTreeSet<usize> = locs.iter().map(|l| (l.0[0] as usize - 1) / 2).collect();
         assert_eq!(disks.len(), 2);
@@ -475,20 +523,451 @@ fn spread_requirement_puts_replicas_on_different_disks() {
 }
 
 #[test]
+fn replicas_land_on_different_disks_when_min_copies_counts_by_disk() {
+    let disks_of = |m: &Multi| -> Vec<BTreeSet<usize>> {
+        m.replicas()
+            .values()
+            .map(|locs| locs.iter().map(|l| (l.0[0] as usize - 1) / 2).collect())
+            .collect()
+    };
+    // 0、1 号在 a 盘，2、3 号在 b 盘。两份、按存储位置计：落在名次最前的两个上，都在 a 盘。
+    let m = Multi::new(4, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!(disks_of(&m), vec![BTreeSet::from([0])]);
+
+    // 保底 2 份、按盘计：调和把一份挪到 b 盘，建好之后才移除 a 盘上多出的那份。
+    let mut by_disk = copies_min(2, 2);
+    by_disk.min_copies = MinCopies::of(2).counted_by("disk");
+    m.set_policy(by_disk);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.unsatisfied), (1, 1, 0));
+    assert_eq!(disks_of(&m), vec![BTreeSet::from([0, 1])]);
+    // 再调和一次什么都不做：规划稳定。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed), (0, 0));
+
+    // 新写入直接落在两块盘上，回报时已经是两份。
+    m.layer.write_at(id, 6, b"ghijkl").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!(disks_of(&m), vec![BTreeSet::from([0, 1]); 2]);
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
+}
+
+/// 所有 object 的副本所在的存储位置编号。
+fn replica_sets(m: &Multi) -> Vec<BTreeSet<usize>> {
+    m.replicas()
+        .values()
+        .map(|locs| locs.iter().map(|l| l.0[0] as usize - 1).collect())
+        .collect()
+}
+
+#[test]
+fn a_flush_reports_at_min_copies_and_the_other_copies_finish_in_the_background() {
+    // 预期 3 份、保底 1 份，三份同时写；后两个存储位置很慢。
+    let m = Multi::new(3, copies(3));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.controls[2].hold(Op::Put);
+    // 第一份写成就回报，不等另外两份。
+    m.layer.flush(id).unwrap();
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0])]);
+    assert_eq!(m.layer.background_write_bytes(), 6);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    // 调和器不重复去写还在写的那两份，也不把它们算成出错。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.failed), (0, 0, 0));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0])]);
+
+    m.controls[1].release(Op::Put);
+    m.controls[2].release(Op::Put);
+    m.layer.wait_background_writes();
+    // 写完的自己记成副本，留在内存里的数据放掉。
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1, 2])]);
+    assert_eq!(m.layer.background_write_bytes(), 0);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.failed, r.unsatisfied), (0, 0, 0, 0));
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_flush_waits_until_min_copies_is_reached_but_no_longer() {
+    // 保底 2 份：第一份写成不够，要等到第二份；第三份留在后台。
+    let m = Multi::new(3, copies_min(3, 2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.controls[2].hold(Op::Put);
+    std::thread::scope(|s| {
+        let flush = s.spawn(|| m.layer.flush(id));
+        m.controls[1].wait_held(1);
+        m.controls[2].wait_held(1);
+        while m.controls[0].object_count() == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!flush.is_finished(), "只有一份时不能回报");
+        assert!(m.replicas().is_empty());
+        m.controls[1].release(Op::Put);
+        flush.join().unwrap().unwrap();
+    });
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.controls[2].release(Op::Put);
+    m.layer.wait_background_writes();
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1, 2])]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn reclaim_spares_a_file_recorded_as_a_replica_after_it_listed_what_is_due() {
+    let m = Multi::new(2, copies_min(2, 1));
+    // 一个已删除的 blob：它的 object 在两个存储位置上各有一条待删除记录，回收会先处理它们。
+    let gone = m.layer.create().unwrap();
+    m.layer.write_at(gone, 0, b"old data").unwrap();
+    m.layer.flush(gone).unwrap();
+    m.layer.delete(gone).unwrap();
+    m.clock.advance(Duration::from_secs(1));
+    // 第二份在后台写，很慢：比登记的租约还久。
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    m.controls[1].wait_held(1);
+    m.clock.advance(Duration::from_secs(3600));
+    // 回收列出到期的记录（含那份还在写的登记），在删第一个文件时停住。
+    m.controls[0].hold(Op::Delete);
+    std::thread::scope(|s| {
+        let reclaim = s.spawn(|| m.layer.reclaim());
+        m.controls[0].wait_held(1);
+        // 这时后台的写完成，撤销登记，把文件记成副本。
+        m.controls[1].release(Op::Put);
+        m.layer.wait_background_writes();
+        assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+        m.controls[0].release(Op::Delete);
+        reclaim.join().unwrap().unwrap();
+    });
+    // 回收轮到那条登记时它已经不在了：文件是副本，不能删。
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing_for_reclaim() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    let (object, locs) = m.replicas().into_iter().next().unwrap();
+    let locs: Vec<LocationId> = locs.into_iter().collect();
+    let (size, checksum): (i64, i64) = m
+        .meta
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT stored_size, checksum FROM object WHERE object_id=?1",
+                [object.0.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    // 调和器看副本表时第二份还没记上，之后后台的写入把它记上了；调和器照旧往那里复制，
+    // 而这次复制写不进去。不能因此给已经记成副本的文件留下一条待删除的登记。
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    let sources = [crate::data::Replica {
+        loc: locs[0],
+        cache: false,
+    }];
+    let _ = m.layer.copy_replica(
+        object,
+        size as u64,
+        checksum as u32,
+        &sources,
+        locs[1],
+        None,
+    );
+    m.controls[1].clear_failures();
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+}
+
+#[test]
+fn a_background_write_that_fails_is_cleaned_up_and_redone_by_the_reconciler() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    // 回报之后那个存储位置掉线了：后台的写失败，不影响已经回报的写入。
+    m.controls[1].set_offline(true);
+    m.controls[1].release(Op::Put);
+    m.layer.wait_background_writes();
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0])]);
+    assert_eq!(m.layer.background_write_bytes(), 0);
+    m.controls[1].set_offline(false);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.failed), (1, 0));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_background_write_that_outlives_its_object_records_nothing() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    // 后台那份还没写完，文件就被截断到空：object 不再被引用，记录随之删除。
+    m.layer.truncate(id, 0).unwrap();
+    assert!(m.replicas().is_empty());
+    m.controls[1].release(Op::Put);
+    m.layer.wait_background_writes();
+    // 晚写完的那份不记成副本，文件由登记兜底回收。
+    assert!(m.replicas().is_empty());
+    assert_eq!(m.controls[1].object_count(), 1);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.controls[1].object_count(), 0);
+}
+
+#[test]
+fn writes_still_running_when_a_flush_is_given_up_record_nothing() {
+    let m = Multi::new(3, copies(3));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    for c in &m.controls {
+        c.hold(Op::Put);
+    }
+    std::thread::scope(|s| {
+        let flush = s.spawn(|| m.layer.flush(id));
+        for c in &m.controls {
+            c.wait_held(1);
+        }
+        // 刷出还在写，blob 被删了：第一份写成之后提交时发现 blob 不在，放弃。
+        m.layer.delete(id).unwrap();
+        m.controls[0].release(Op::Put);
+        assert_eq!(flush.join().unwrap(), Err(DataError::BlobNotFound));
+    });
+    // 另外两份这时才写完：所属的刷出没有提交，它们不记成副本。
+    m.controls[1].release(Op::Put);
+    m.controls[2].release(Op::Put);
+    m.layer.wait_background_writes();
+    assert!(m.replicas().is_empty());
+    let stored: usize = m.controls.iter().map(|c| c.object_count()).sum();
+    assert_eq!(stored, 3);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn past_the_memory_cap_only_the_copies_min_copies_needs_are_written() {
+    // 上限正好够留一个 object 的数据。后两个存储位置很慢。
+    let m = Multi::with_background_cap(3, copies(3), 6);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdefghijkl").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.controls[2].hold(Op::Put);
+    // 第一个 object 三份同时写，回报后两份留在后台、数据留在内存里。第二个 object 占不到
+    // 额度：只写达到保底必须的一份，并且挑没有写入在进行的存储位置，所以刷出不被慢的拖住。
+    m.layer.flush(id).unwrap();
+    assert_eq!(m.layer.background_write_bytes(), 6);
+    assert_eq!(m.controls[0].object_count(), 2);
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0]); 2]);
+    m.controls[1].release(Op::Put);
+    m.controls[2].release(Op::Put);
+    m.layer.wait_background_writes();
+    let mut sizes: Vec<usize> = m.replicas().values().map(BTreeSet::len).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![1, 3]);
+    assert_eq!(m.layer.background_write_bytes(), 0);
+    // 没写的那两份由调和器补。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.failed), (2, 0));
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+
+    // 上限为零：从不在后台写，每个 object 只写保底需要的份数。
+    let m = Multi::with_background_cap(3, copies_min(3, 2), 0);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdefghijkl").unwrap();
+    m.layer.flush(id).unwrap();
+    assert_eq!(m.layer.background_write_bytes(), 0);
+    let stored: usize = m.controls.iter().map(|c| c.object_count()).sum();
+    assert_eq!(stored, 4);
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+}
+
+#[test]
+fn closing_the_data_layer_waits_for_background_writes() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    let Multi {
+        meta,
+        layer,
+        controls,
+        ..
+    } = m;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            controls[1].wait_held(1);
+            std::thread::sleep(Duration::from_millis(20));
+            controls[1].release(Op::Put);
+        });
+        drop(layer);
+    });
+    let recorded: i64 = meta
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM replica", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(recorded, 2);
+}
+
+#[test]
+fn a_write_that_cannot_reach_min_copies_says_how_many_and_why() {
+    let m = Multi::new(2, copies_min(2, 2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("连接断开".into()), 1);
+    let err = m.flush(id).unwrap_err();
+    let DataError::MinCopiesNotMet {
+        need,
+        reached,
+        no_space,
+        reason,
+    } = &err
+    else {
+        panic!("{err:?}");
+    };
+    assert_eq!((*need, *reached, *no_space), (2, 1, false));
+    assert!(
+        reason.contains("loc1") && reason.contains("连接断开"),
+        "{reason}"
+    );
+    assert_eq!(crate::naming::FsError::from(err).errno(), 5);
+    // 写成的那一份不留：没有记录，文件由登记兜底回收。
+    assert!(m.replicas().is_empty());
+    assert_eq!(m.controls[0].object_count(), 1);
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 0);
+    m.check_consistent().unwrap();
+
+    // 缺的只是空间：错误说明空间不足，对应“空间不足”的错误号。
+    m.controls[1].fail_next(Op::Put, StorageError::NoSpace, 1);
+    let err = m.flush(id).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            DataError::MinCopiesNotMet {
+                need: 2,
+                reached: 1,
+                no_space: true,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("空间不足，凑不够保底份数：要 2 份，只凑得出 1 份。")
+    );
+    assert_eq!(crate::naming::FsError::from(err).errno(), 28);
+    // 写之前就知道写满了的也一样。
+    m.edit_location(1, |l| l.free = Some(0));
+    assert_eq!(
+        m.flush(id),
+        Err(DataError::MinCopiesNotMet {
+            need: 2,
+            reached: 1,
+            no_space: true,
+            reason: "存储位置 loc1 没有空间".into(),
+        })
+    );
+    // 有的没空间、有的离线：不算只缺空间。
+    let m = Multi::new(3, copies_min(3, 3));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.edit_location(1, |l| l.free = Some(0));
+    m.edit_location(2, |l| l.desired = DesiredState::ReadOnly);
+    assert_eq!(
+        m.flush(id),
+        Err(DataError::MinCopiesNotMet {
+            need: 3,
+            reached: 1,
+            no_space: false,
+            reason: "存储位置 loc1 没有空间；存储位置 loc2 只读".into(),
+        })
+    );
+}
+
+#[test]
+fn a_failed_copy_is_replaced_within_the_group_min_copies_still_lacks() {
+    // 两份、保底 2 份按盘计：同时写的是 a 盘、b 盘各一份。
+    let mut p = copies_min(2, 2);
+    p.min_copies = MinCopies::of(2).counted_by("disk");
+    let m = Multi::new(4, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let first = replica_sets(&m).remove(0);
+    let on_b = *first.iter().find(|i| **i >= 2).unwrap();
+    // b 盘上那份写失败：补写的必须还在 b 盘，a 盘的另一个存储位置不让保底计数增加。
+    let old: Vec<ObjectId> = m.replicas().into_keys().collect();
+    m.layer.write_at(id, 0, b"ABCDEF").unwrap();
+    m.controls[on_b].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    m.flush(id).unwrap();
+    let other_b = lid(if on_b == 2 { 3 } else { 2 });
+    let new: Vec<BTreeSet<LocationId>> = m
+        .replicas()
+        .into_iter()
+        .filter(|(o, _)| !old.contains(o))
+        .map(|(_, locs)| locs)
+        .collect();
+    assert_eq!(new.len(), 1);
+    assert!(new[0].contains(&other_b) && new[0].len() == 2, "{new:?}");
+    // b 盘两个都写不了：只凑得出一份，写入失败。
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[2].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    m.controls[3].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    assert!(matches!(
+        m.flush(id),
+        Err(DataError::MinCopiesNotMet {
+            need: 2,
+            reached: 1,
+            ..
+        })
+    ));
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
 fn an_unsatisfiable_policy_is_reported_not_hidden() {
     let m = Multi::new(1, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abc").unwrap();
-    // 只有一个存储位置：能放一份。写策略要求全部持久副本，所以刷出失败而不是悄悄降级。
-    // 此处按规划，目标数为 1，达成；调和器报告未满足。
-    m.layer.flush(id).unwrap();
+    // 只有一个存储位置：能放一份。保底一份已经达到，写入成功；调和器报告预期位置未满足。
+    m.flush(id).unwrap();
     let r = m.layer.reconcile().unwrap();
     assert_eq!(r.unsatisfied, 1);
 }
 
 #[derive(Clone, Debug)]
 enum Step {
-    Write { off: u64, data: Vec<u8> },
+    Write {
+        off: u64,
+        data: Vec<u8>,
+    },
     Flush,
     Truncate(u64),
     Policy(usize),
@@ -497,6 +976,72 @@ enum Step {
     Reconcile,
     Reclaim,
     Compact,
+    /// 过一段时间（缓存副本的有效期是 100 秒）之后淘汰过期的缓存副本。
+    Evict(u64),
+    CacheJobs,
+}
+
+/// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
+/// 也有按配置凑不够保底份数的（写入会失败）。
+fn policy_variant(k: usize) -> Policy {
+    match k {
+        0..=2 => copies(k + 1),
+        3 => copies_min(2, 2),
+        4 => copies_min(3, 2),
+        5 => {
+            let mut p = copies_min(2, 2);
+            p.min_copies = MinCopies::of(2).counted_by("disk");
+            p
+        }
+        6 => {
+            let mut p = copies(3);
+            p.write.concurrent_copies = Count::N(1);
+            p
+        }
+        // 预期位置只有一份，保底两份：没有写缓存时凑不够。
+        7 => copies_min(1, 2),
+        8 => cached(true, true),
+        9 => {
+            let mut p = cached(false, true);
+            p.write.concurrent_copies = Count::All;
+            p.min_copies = MinCopies::of(2);
+            p
+        }
+        _ => {
+            let mut p = cached(true, false);
+            p.min_copies = MinCopies::of(2).counted_by("disk");
+            p
+        }
+    }
+}
+
+const POLICY_VARIANTS: usize = 11;
+
+/// 每个被引用的 object 的副本按当前策略的计数键算是几份；一份副本都没有的也在里面（0 份）。
+fn copy_counts(m: &Multi, policy: &Policy) -> BTreeMap<ObjectId, usize> {
+    let view = m.view.lock().unwrap().clone();
+    let replicas = m.replicas();
+    let referenced: Vec<ObjectId> = m
+        .meta
+        .with(|c| {
+            let mut stmt = c.prepare("SELECT DISTINCT object_id FROM slice")?;
+            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(ObjectId(row?.try_into().unwrap()));
+            }
+            Ok(v)
+        })
+        .unwrap();
+    referenced
+        .into_iter()
+        .map(|o| {
+            let n = replicas.get(&o).map_or(0, |locs| {
+                policy.min_copies.count(&view, locs.iter().copied())
+            });
+            (o, n)
+        })
+        .collect()
 }
 
 fn arb_step() -> impl Strategy<Value = Step> {
@@ -505,12 +1050,14 @@ fn arb_step() -> impl Strategy<Value = Step> {
             .prop_map(|(off, data)| Step::Write { off, data }),
         3 => Just(Step::Flush),
         1 => (0u64..50).prop_map(Step::Truncate),
-        2 => (1usize..4).prop_map(Step::Policy),
+        3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
         3 => Just(Step::Reconcile),
         2 => Just(Step::Reclaim),
         1 => Just(Step::Compact),
+        2 => (0u64..300).prop_map(Step::Evict),
+        1 => Just(Step::CacheJobs),
     ]
 }
 
@@ -518,7 +1065,9 @@ fn run(steps: &[Step]) -> Result<(), String> {
     let m = Multi::new(4, copies(1));
     let id = m.layer.create().unwrap();
     let mut model: Vec<u8> = Vec::new();
+    let mut policy = copies(1);
     for (n, step) in steps.iter().enumerate() {
+        let before = copy_counts(&m, &policy);
         match step {
             Step::Write { off, data } => {
                 m.layer
@@ -532,14 +1081,17 @@ fn run(steps: &[Step]) -> Result<(), String> {
             }
             Step::Flush => {
                 // 存储位置离线或被排空时刷出可以失败，但失败后内容必须不变。
-                let _ = m.layer.flush(id);
+                let _ = m.flush(id);
             }
             Step::Truncate(len) => match m.layer.truncate(id, *len) {
                 Ok(()) => model.resize(*len as usize, 0),
-                Err(DataError::NoLocation) | Err(DataError::Storage(_)) => {}
+                Err(DataError::NoLocation) | Err(DataError::MinCopiesNotMet { .. }) => {}
                 Err(e) => return Err(format!("{n} truncate {e}")),
             },
-            Step::Policy(k) => m.set_policy(copies(*k)),
+            Step::Policy(k) => {
+                policy = policy_variant(*k);
+                m.set_policy(policy.clone());
+            }
             Step::Offline(i, b) => m.set_offline(*i, *b),
             Step::Drain(i, b) => m.edit_location(*i, |l| {
                 l.desired = if *b {
@@ -560,6 +1112,35 @@ fn run(steps: &[Step]) -> Result<(), String> {
             Step::Compact => {
                 let _ = m.layer.compact_blob(id, true);
             }
+            Step::Evict(secs) => {
+                m.clock.advance(Duration::from_secs(*secs));
+                m.layer.flush_touches();
+                m.layer
+                    .evict_expired()
+                    .map_err(|e| format!("{n} evict {e}"))?;
+            }
+            Step::CacheJobs => {
+                m.layer.run_cache_jobs(10);
+            }
+        }
+        // 等后台的写结束再往下走：每一步之后的状态只由步骤决定，失败的用例才能重现和缩小。
+        m.layer.wait_background_writes();
+        // 不管哪一步，被引用的 object 都至少有一份副本；调和、淘汰、回收不会让一个 object
+        // 的副本（按计数键算）降到保底份数以下，本来就不够的不会更少。
+        let after = copy_counts(&m, &policy);
+        if let Some((o, _)) = after.iter().find(|(_, have)| **have == 0) {
+            return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
+        }
+        if matches!(step, Step::Reconcile | Step::Evict(_) | Step::Reclaim) {
+            let need = policy.min_copies.required();
+            for (o, had) in &before {
+                let have = after.get(o).copied().unwrap_or(0);
+                if have < need.min(*had) {
+                    return Err(format!(
+                        "{n} {step:?} 让 object {o:?} 从 {had} 份降到 {have} 份，保底 {need} 份"
+                    ));
+                }
+            }
         }
         // 读：数据层在可读时必须给出模型的内容；读不到只能是“暂不可用”，不能是错的内容。
         match m.layer.read_at(id, 0, model.len() as u64 + 5) {
@@ -578,12 +1159,15 @@ fn run(steps: &[Step]) -> Result<(), String> {
         m.edit_location(i, |l| l.desired = DesiredState::Enabled);
     }
     m.set_policy(copies(2));
-    m.layer.flush(id).map_err(|e| format!("收尾 flush {e}"))?;
+    m.flush(id).map_err(|e| format!("收尾 flush {e}"))?;
+    m.layer.wait_background_writes();
     for _ in 0..3 {
         m.layer
             .reconcile()
             .map_err(|e| format!("收尾 reconcile {e}"))?;
         m.clock.advance(Duration::from_secs(3600));
+        // 持久副本补齐之后，留下的缓存副本（写缓存、读缓存、为保底份数留下的）都到期淘汰。
+        m.layer.evict_expired().map_err(|e| e.to_string())?;
         m.layer.reclaim().map_err(|e| e.to_string())?;
     }
     let got = m
@@ -615,7 +1199,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_plus_reconcile_restores_t
     let m = Multi::new(3, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let clean = m.layer.check(false).unwrap();
     assert_eq!(
         (clean.missing.len(), clean.corrupt.len(), clean.lost.len()),
@@ -660,7 +1244,7 @@ fn check_reports_lost_objects_and_leaves_their_records_alone() {
     let m = Multi::new(2, copies(1));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let (o, locs) = m.replicas().into_iter().next().unwrap();
     let l = *locs.iter().next().unwrap();
     assert!(m.controls[l.0[0] as usize - 1].remove_directly(o));
@@ -679,7 +1263,7 @@ fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let (o, _) = m.replicas().into_iter().next().unwrap();
     assert!(m.controls[0].remove_directly(o));
     m.set_offline(1, true);
@@ -741,6 +1325,7 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
         let lasts: Vec<u8> = results.into_iter().map(|r| r.unwrap()).collect();
         background.unwrap();
         layer.flush(id).unwrap();
+        layer.wait_background_writes();
         for (t, last) in lasts.iter().enumerate() {
             assert_eq!(
                 layer.read_at(id, t as u64 * 30, 30).unwrap(),
@@ -757,6 +1342,8 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
     m.check_consistent().unwrap();
 }
 
+/// 持久副本一份在 b 盘；读缓存、写缓存各一份在 a 盘，有效期 100 秒。
+/// 用写缓存时写入只写写缓存（同时写 0 份持久副本）。
 fn cached(read: bool, write: bool) -> Policy {
     let spec = CacheRequirement {
         clause: ReplicaRequirementClause::n_of(1, Selector::tag("disk", "a")),
@@ -767,13 +1354,16 @@ fn cached(read: bool, write: bool) -> Policy {
             1,
             Selector::tag("disk", "b"),
         )],
-        write_ack: if write {
-            WriteAck::CacheDone
-        } else {
-            WriteAck::STRICT
-        },
+        min_copies: MinCopies::default(),
         read_cache: read.then(|| spec.clone()),
-        write_cache: write.then_some(spec),
+        write: if write {
+            WritePolicy {
+                concurrent_copies: Count::N(0),
+                cache: Some(spec),
+            }
+        } else {
+            WritePolicy::default()
+        },
     }
 }
 
@@ -795,7 +1385,7 @@ fn reading_builds_a_cache_replica_that_survives_the_durable_one_going_offline_an
     let m = Multi::new(4, cached(true, false));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"hello world").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 2));
     // 读一次：排队，建缓存副本。
     assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
@@ -833,7 +1423,7 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     // 存放持久副本的存储位置全部离线时写入也成功：数据先只有缓存副本。
     m.set_offline(2, true);
     m.set_offline(3, true);
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (2, 0));
     assert_eq!(m.layer.cache_only_objects().unwrap().len(), 2);
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
@@ -857,11 +1447,280 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
 }
 
 #[test]
+fn the_write_cache_and_the_durable_copies_are_written_together() {
+    // 同时写全部：写缓存一份（a 盘，带有效期）加一份持久副本（b 盘）。
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = Count::All;
+    let m = Multi::new(4, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
+    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    let status = m.layer.placement_status(id).unwrap();
+    assert_eq!(status.clauses[0].have, 1);
+    assert!(status.replicas.iter().any(|r| r.cache) && status.replicas.iter().any(|r| !r.cache));
+    // 持久副本已经有了：写缓存的副本到期就淘汰。
+    m.clock.advance(Duration::from_secs(200));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+}
+
+#[test]
+fn a_flush_reports_on_the_write_cache_alone_while_durable_copies_are_still_being_written() {
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = Count::All;
+    let m = Multi::new(4, p.clone());
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    // 存放持久副本的存储位置很慢：写缓存那份写成就达到保底一份，回报。
+    m.controls[2].hold(Op::Put);
+    m.controls[3].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 0));
+    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    m.controls[2].release(Op::Put);
+    m.controls[3].release(Op::Put);
+    m.layer.wait_background_writes();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
+    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+
+    // 反过来写缓存慢：持久副本写成就回报，晚写完的那份仍然记成带有效期的缓存副本。
+    let m = Multi::new(4, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[0].hold(Op::Put);
+    m.controls[1].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 1));
+    m.controls[0].release(Op::Put);
+    m.controls[1].release(Op::Put);
+    m.layer.wait_background_writes();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
+    let status = m.layer.placement_status(id).unwrap();
+    assert_eq!(status.replicas.iter().filter(|r| r.cache).count(), 1);
+    m.clock.advance(Duration::from_secs(200));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+/// 每个 object 的缓存副本数和持久副本数。
+fn roles(m: &Multi) -> Vec<(usize, usize)> {
+    m.meta
+        .with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT COUNT(expire_at), COUNT(*) - COUNT(expire_at) FROM replica
+                 GROUP BY object_id ORDER BY object_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (cache, durable) = row?;
+                v.push((cache as usize, durable as usize));
+            }
+            Ok(v)
+        })
+        .unwrap()
+}
+
+#[test]
+fn an_expired_cache_replica_stays_while_min_copies_needs_it() {
+    // 预期位置一份（b 盘），写缓存一份（a 盘），保底 2 份：两份一起才够。
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = Count::All;
+    p.min_copies = MinCopies::of(2);
+    let m = Multi::new(4, p.clone());
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!(roles(&m), vec![(1, 1)]);
+    // 过期多久都不淘汰：去掉它就只剩一份。持久副本在不在线不影响。
+    m.clock.advance(Duration::from_secs(100_000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    m.set_offline(2, true);
+    m.set_offline(3, true);
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    m.set_offline(2, false);
+    m.set_offline(3, false);
+    // 调和也不动它。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
+    assert_eq!(roles(&m), vec![(1, 1)]);
+    // 别处补够了（这里是预期位置改成两份）之后照常淘汰。
+    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+        2,
+        Selector::tag("disk", "b"),
+    )];
+    m.set_policy(p);
+    assert_eq!(m.layer.reconcile().unwrap().copied, 1);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!(roles(&m), vec![(0, 2)]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn eviction_counts_copies_by_the_count_key() {
+    // 保底 2 份按盘计。持久副本在 b 盘两个存储位置上各一份，写缓存在 a 盘。
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = Count::All;
+    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+        2,
+        Selector::tag("disk", "b"),
+    )];
+    p.min_copies = MinCopies::of(2).counted_by("disk");
+    let m = Multi::new(4, p.clone());
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!(roles(&m), vec![(1, 2)]);
+    // 三份副本，但去掉 a 盘那份就只剩 b 盘：按盘算只有一份。
+    m.clock.advance(Duration::from_secs(1000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    // 按存储位置计就够了。
+    p.min_copies = MinCopies::of(2);
+    m.set_policy(p);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!(roles(&m), vec![(0, 2)]);
+}
+
+#[test]
+fn of_several_expired_cache_replicas_only_as_many_go_as_min_copies_allows() {
+    // 写缓存两份（a 盘两个存储位置），写入只写写缓存；存放持久副本的存储位置离线。
+    let mut p = cached(false, true);
+    p.write.cache.as_mut().unwrap().clause =
+        ReplicaRequirementClause::n_of(2, Selector::tag("disk", "a"));
+    let m = Multi::new(4, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.set_offline(2, true);
+    m.set_offline(3, true);
+    m.flush(id).unwrap();
+    assert_eq!(roles(&m), vec![(2, 0)]);
+    // 保底 1 份：过期之后去掉一份，最后一份留着，它是数据本身。
+    m.clock.advance(Duration::from_secs(1000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    assert_eq!(roles(&m), vec![(1, 0)]);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    // 持久副本补上之后它才淘汰。
+    m.set_offline(2, false);
+    m.layer.reconcile().unwrap();
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!(roles(&m), vec![(0, 1)]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_surplus_replica_that_min_copies_needs_is_kept_as_a_cache_replica() {
+    // 三份都写好之后，预期位置改成一份、保底 2 份：多出两份，只能移除一份。
+    let m = Multi::new(3, copies(3));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    m.set_policy(copies_min(1, 2));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (0, 1, 1));
+    assert!(r.protected_note().contains("1 份多余的副本为保底份数留下"));
+    // 留下的那份不满足任何条目，成了缓存副本；它受保护，不淘汰，再调和也没有可做的。
+    assert_eq!(roles(&m), vec![(1, 1)]);
+    m.clock.advance(Duration::from_secs(100_000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
+    assert!(r.protected_note().is_empty());
+    assert_eq!(roles(&m), vec![(1, 1)]);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    // 预期位置又要两份：持久副本补够两份之后，留下的那份不再受保护，到期淘汰。
+    m.set_policy(copies_min(2, 2));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (1, 0, 0));
+    let (cache, durable) = roles(&m)[0];
+    assert_eq!(durable, 2);
+    assert_eq!(m.layer.evict_expired().unwrap(), cache);
+    assert_eq!(roles(&m), vec![(0, 2)]);
+    // 保底降到 1 份、预期一份：多出的那份直接移除。
+    m.set_policy(copies(1));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.protected), (0, 1, 0));
+    assert_eq!(roles(&m), vec![(0, 1)]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn draining_does_not_take_the_copies_below_min_copies() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    // 预期位置一份、保底 2 份，排空其中一个存储位置：别处凑不出第二份，它上面那份留着。
+    m.set_policy(copies_min(1, 2));
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.removed, r.protected), (0, 1));
+    assert_eq!(m.controls[0].object_count(), 1);
+    m.clock.advance(Duration::from_secs(100_000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 1);
+    // 保底降到 1 份之后才迁走。
+    m.set_policy(copies(1));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    m.reclaim_everything();
+    assert_eq!(m.controls[0].object_count(), 0);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn write_cache_replicas_count_towards_min_copies() {
+    // 只写写缓存、保底 2 份：写缓存算一份，另外直接写一份持久副本。
+    let mut p = cached(false, true);
+    p.min_copies = MinCopies::of(2);
+    let m = Multi::new(4, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
+    // 存放持久副本的存储位置都写不了：只有写缓存那一份，达不到保底，写入失败。
+    m.layer.write_at(id, 0, b"ABCDEF").unwrap();
+    m.set_offline(2, true);
+    m.set_offline(3, true);
+    assert!(m.flush(id).is_err());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"ABCDEF");
+    m.set_offline(2, false);
+    m.flush(id).unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"ABCDEF");
+}
+
+#[test]
+fn an_unusable_write_cache_makes_the_write_go_straight_to_durable_copies() {
+    let m = Multi::new(4, cached(false, true));
+    let id = m.layer.create().unwrap();
+    // 写缓存要求的存储位置（a 盘的两个）一个离线、一个写满：写缓存按没有算，直接写持久副本。
+    m.set_offline(0, true);
+    m.edit_location(1, |l| l.free = Some(0));
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 1));
+    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    // 写缓存恢复之后照常只写写缓存。
+    m.set_offline(0, false);
+    m.layer.write_at(id, 6, b"ghijkl").unwrap();
+    m.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
+    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+}
+
+#[test]
 fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_does_not() {
     let m = Multi::new(3, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     // 新写的副本没有核对过。
     assert!(m.verified_times().values().all(|t| t.is_none()));
 
@@ -897,7 +1756,7 @@ fn the_verified_time_never_goes_backwards() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let (o, locs) = m.replicas().into_iter().next().unwrap();
     let l = *locs.iter().next().unwrap();
     m.clock.advance(Duration::from_secs(10));
@@ -919,7 +1778,7 @@ fn a_verified_record_for_a_removed_replica_is_dropped_without_error() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let (o, _) = m.replicas().into_iter().next().unwrap();
     m.layer.note_verified(o, lid(7));
     assert_eq!(m.layer.flush_verified(), 0);
@@ -935,7 +1794,7 @@ fn structure_lists_written_tiles_their_slices_objects_and_replicas() {
     let id = m.layer.create().unwrap();
     // 20 字节跨两个 tile（16 + 4），object 上限 6 字节：第一个 tile 三个 object，第二个一个。
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
 
     let s = m.layer.blob_structure(id).unwrap();
     assert_eq!((s.length, s.tile_size, s.max_object_size), (20, 16, 6));
@@ -963,7 +1822,7 @@ fn structure_lists_written_tiles_their_slices_objects_and_replicas() {
 
     // 覆盖写：新的 slice 叠在上面，被遮住的 object 仍被引用的字节数变少。
     m.layer.write_at(id, 2, b"XX").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let t0 = m.layer.tile_detail(id, 0).unwrap();
     assert_eq!(t0.slices.len(), 4);
     assert!(t0.slices.windows(2).all(|w| w[0].seq < w[1].seq));
@@ -998,9 +1857,14 @@ fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locatio
     let empty = m.layer.placement_status(id).unwrap();
     assert_eq!((empty.object_count, empty.readable), (0, Readable::All));
     assert_eq!((empty.clauses[0].needed, empty.clauses[0].have), (2, 2));
+    let floor = |s: &crate::data::PlacementStatus| {
+        let m = &s.min_copies;
+        (m.required, m.have, m.cache)
+    };
+    assert_eq!(floor(&empty), (1, 1, 0));
 
     m.layer.write_at(id, 0, b"0123456789").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let ok = m.layer.placement_status(id).unwrap();
     assert_eq!(ok.object_count, 2);
     let c = &ok.clauses[0];
@@ -1020,6 +1884,9 @@ fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locatio
     assert_eq!((c.needed, c.have, c.available), (2, 2, 1));
     assert_eq!(one.readable, Readable::All);
     assert!(one.unreadable_at.is_empty());
+    // 保底份数数的是保有的副本，读不读得到都算。
+    assert_eq!(floor(&ok), (1, 2, 0));
+    assert_eq!(floor(&one), (1, 2, 0));
 
     // 都离线：读不到，并指出副本在哪些存储位置上。
     m.set_offline(1, true);
@@ -1050,6 +1917,95 @@ fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locatio
         .unwrap();
     let worst = m.layer.placement_status(id).unwrap();
     assert_eq!((worst.clauses[0].needed, worst.clauses[0].have), (2, 1));
+    m.set_policy(copies_min(2, 2));
+    let worst = m.layer.placement_status(id).unwrap();
+    assert_eq!(floor(&worst), (2, 1, 0));
+    assert_eq!(worst.protected_cache_object_count, 0);
+}
+
+#[test]
+fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_cache() {
+    let floor = |m: &Multi, id: BlobId| {
+        let s = m.layer.placement_status(id).unwrap();
+        (
+            s.min_copies.required,
+            s.min_copies.have,
+            s.min_copies.cache,
+            s.protected_cache_object_count,
+        )
+    };
+    // 预期位置一份（b 盘）、写缓存一份（a 盘）一起写，保底 2 份。
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = Count::All;
+    p.min_copies = MinCopies::of(2);
+    let m = Multi::new(4, p.clone());
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    // 两份，其中一份是缓存副本；这个 object 靠它才达到保底。
+    assert_eq!(floor(&m, id), (2, 2, 1, 1));
+    let listed = m.layer.protected_cache_objects().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1, 6);
+    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(
+        m.layer.placement_status(id).unwrap().min_copies.count_by,
+        None
+    );
+
+    // 保底 1 份：持久副本自己就够，缓存副本不再受保护。
+    p.min_copies = MinCopies::of(1);
+    m.set_policy(p.clone());
+    assert_eq!(floor(&m, id), (1, 2, 1, 0));
+    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
+
+    // 保底 3 份：加上缓存副本也不够，缓存副本照样受保护。
+    p.min_copies = MinCopies::of(3);
+    m.set_policy(p.clone());
+    assert_eq!(floor(&m, id), (3, 2, 1, 1));
+    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+
+    // 按盘计、预期位置两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
+    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+        2,
+        Selector::tag("disk", "b"),
+    )];
+    p.min_copies = MinCopies::of(2).counted_by("disk");
+    m.set_policy(p.clone());
+    m.layer.reconcile().unwrap();
+    assert_eq!(roles(&m), vec![(1, 2)]);
+    assert_eq!(floor(&m, id), (2, 2, 1, 1));
+    assert_eq!(
+        m.layer.placement_status(id).unwrap().min_copies.count_by,
+        Some("disk".to_string())
+    );
+    // b 盘上的一份也变成缓存副本：它和持久副本在同一块盘上，那一份不算靠缓存副本。
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE replica SET expire_at=1 WHERE location_id=?1",
+                rusqlite::params![lid(3).0.as_slice()],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(roles(&m), vec![(2, 1)]);
+    assert_eq!(floor(&m, id), (2, 2, 1, 1));
+
+    // 只有缓存副本的 object 也算靠缓存副本达到保底；按最差的 object 报。
+    let m = Multi::new(4, cached(false, true));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    m.layer.reconcile().unwrap();
+    m.layer.write_at(id, 6, b"ghijkl").unwrap();
+    m.flush(id).unwrap();
+    // 第一个 object 有持久副本了，第二个还只有写缓存那份。
+    assert_eq!(floor(&m, id), (1, 1, 1, 1));
+    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    m.layer.reconcile().unwrap();
+    assert_eq!(floor(&m, id), (1, 2, 1, 0));
+    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
 }
 
 #[test]
@@ -1060,11 +2016,11 @@ fn a_file_with_data_on_an_offline_location_is_partly_readable_tile_by_tile() {
     // 第一个 tile 写到 loc0，第二个 tile 写到 loc1。
     m.edit_location(1, |l| l.desired = DesiredState::ReadOnly);
     m.layer.write_at(id, 0, b"aaaa").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     m.edit_location(1, |l| l.desired = DesiredState::Enabled);
     m.edit_location(0, |l| l.desired = DesiredState::ReadOnly);
     m.layer.write_at(id, 16, b"bbbb").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     m.edit_location(0, |l| l.desired = DesiredState::Enabled);
 
     m.set_offline(0, true);
@@ -1079,7 +2035,7 @@ fn a_file_with_data_on_an_offline_location_is_partly_readable_tile_by_tile() {
 
     // 被完全遮住的 object 读不到也不影响：把第一个 tile 整个重写到在线的存储位置上。
     m.layer.write_at(id, 0, b"cccc").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let s = m.layer.blob_structure(id).unwrap();
     assert!(s.tiles.iter().all(|t| t.readable == Readable::All));
     assert_eq!(
@@ -1093,7 +2049,7 @@ fn data_that_only_has_cache_replicas_is_reported_until_durable_copies_exist() {
     let m = Multi::new(4, cached(false, true));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"hello").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let p = m.layer.placement_status(id).unwrap();
     assert_eq!((p.object_count, p.cache_only_object_count), (1, 1));
     assert!(p.replicas.iter().all(|r| r.cache));
@@ -1119,7 +2075,7 @@ fn verifying_one_blob_reads_each_replica_once_and_reports_progress_tile_by_tile(
     let id = m.layer.create().unwrap();
     // tile 0 有 3 个 object（6+6+4 字节），tile 1 有 1 个；每个两份副本。
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let other = m.layer.create().unwrap();
     m.layer.write_at(other, 0, b"other").unwrap();
     m.layer.flush(other).unwrap();
@@ -1168,7 +2124,7 @@ fn verifying_tells_repairable_waiting_and_lost_apart_and_changes_no_records() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let t0 = m.layer.tile_detail(id, 0).unwrap();
     let t1 = m.layer.tile_detail(id, 1).unwrap();
     let (a, b, c) = (t0.objects[0].id, t0.objects[1].id, t1.objects[0].id);
@@ -1227,7 +2183,7 @@ fn a_cancelled_verify_keeps_what_it_found_and_leaves_the_rest_unchecked() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
 
     let runs = VerifyRuns::default();
     let run = runs.begin(&m.layer, id).unwrap().unwrap();
@@ -1261,11 +2217,11 @@ fn a_verify_skips_fully_covered_objects_and_drops_results_for_replaced_ones() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"aaaa").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let old = m.layer.tile_detail(id, 0).unwrap().objects[0].id;
     // 整个盖住上一次写的：旧 object 读不到了，记录还在等回收。
     m.layer.write_at(id, 0, b"bbbb").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let new = m
         .layer
         .tile_detail(id, 0)
@@ -1292,7 +2248,7 @@ fn a_verify_skips_fully_covered_objects_and_drops_results_for_replaced_ones() {
 
     // 核对完之后文件被改写：换掉的 object 的结果丢弃，新写的这次没有核对。
     m.layer.write_at(id, 0, b"cccc").unwrap();
-    m.layer.flush(id).unwrap();
+    m.flush(id).unwrap();
     let r = runs.report(&m.layer, id).unwrap();
     assert_eq!(r.phase, VerifyPhase::Done);
     assert_eq!((r.ok, r.corrupt), (0, 0));

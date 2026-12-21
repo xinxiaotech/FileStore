@@ -4,14 +4,14 @@ import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, readOnly, seagate, ssd, wd8t } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
-import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
+import { draftConflict, draftFs, draftFsNow, draftFsNowNotes, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
 import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksReportOnly } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
-import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
+import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyNowStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadConflictDialog } from '../views/FileDialogs'
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
@@ -139,6 +139,8 @@ const stories: Story[] = [
   { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；写好时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
+  { id: 'pol-now', group: '放置策略', title: '现在的后端：只有文件系统级设置', desc: '后端现在给得出的样子：所有文件都用文件系统级设置；绑定、起了名字的副本要求、新文件规则、备用存储位置、存储形态标“未实现”。按现在的存储位置看得出的问题（这里是保底份数凑不出）列在表格下面。', el: <PolicyNowStory saved={[{ kind: 'warn', text: '保底 3 份（按存储位置计），而按现在的存储位置，预期位置和写缓存加起来最多只凑得出 2 份：写入会失败。' }]} /> },
+  { id: 'pol-now-edit', group: '放置策略', title: '现在的后端：编辑文件系统级设置', desc: '没有起了名字的副本要求：预期位置的份数和分散键、读缓存和写缓存放在哪些存储位置直接填，两个缓存共用一个有效期。提示由后端按当前存储位置算出；保存后的预览还没有。', el: <PolicyNowStory draft={draftFsNow} notes={draftFsNowNotes} /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'pol-focus', group: '放置策略', title: '从存储位置详情点了一个副本要求', desc: '存储位置详情里“匹配的副本要求”只写名字（悬停看完整定义），点了到这里，那个副本要求加底色；滚到它由切换页面的外层做。', el: <PolicyStory focus="异地" /> },

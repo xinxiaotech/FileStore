@@ -1,13 +1,15 @@
 //! 调和：让每个 object 的副本分布符合它所属 blob 的策略。
 //!
 //! 对每个 object：取策略和存储位置视图规划，向缺的存储位置复制，满足要求之后再删多余的副本。
+//! 删了会让剩下的副本少于保底份数的那份不删，转成缓存副本留着：它不满足任何条目，
+//! 但还是保底的一部分，由淘汰的规则保护，别处补够之后到期淘汰。
 //! 复制先登记再写入、提交时再撤销登记，崩溃或放弃留下的文件由待删除表回收，
 //! 与刷出的写入是同一套保护。
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{BlobId, DataError, DataLayer, is_intact, to16, ts};
-use crate::placement::plan;
+use super::{BlobId, DataError, DataLayer, is_intact, min_copies_kept_without, to16, ts};
+use crate::placement::{LocationInfo, MinCopies, plan};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一次调和的统计。
@@ -19,10 +21,26 @@ pub struct ReconcileReport {
     pub copied: usize,
     /// 移除（交给待删除表）的多余副本数。
     pub removed: usize,
+    /// 多余、但移除了剩下的副本就少于保底份数，因而转成缓存副本留下的副本数。
+    pub protected: usize,
     /// 要求没有满足的 object 数（存储位置不够、离线、没有空间等）。
     pub unsatisfied: usize,
     /// 复制或检查时出错、留待下次重试的 object 数。
     pub failed: usize,
+}
+
+impl ReconcileReport {
+    /// 给用户看的补充说明：有多余的副本为保底份数留下时说明几份，没有时是空的。
+    pub fn protected_note(&self) -> String {
+        if self.protected == 0 {
+            String::new()
+        } else {
+            format!(
+                "；{} 份多余的副本为保底份数留下，转成了缓存副本",
+                self.protected
+            )
+        }
+    }
 }
 
 impl DataLayer {
@@ -44,6 +62,7 @@ impl DataLayer {
                 Ok(r) => {
                     report.copied += r.copied;
                     report.removed += r.removed;
+                    report.protected += r.protected;
                     report.unsatisfied += usize::from(r.unsatisfied);
                 }
                 Err(_) => report.failed += 1,
@@ -81,7 +100,13 @@ impl DataLayer {
         let p = plan(&policy, &view, &existing);
 
         let mut all_added = true;
+        // 刷出回报之后还在后台写的那几份：不重复复制，等它写完；这期间也不删多余的副本。
+        let mut pending = false;
         for loc in &p.add {
+            if self.background.is_writing(object, *loc) {
+                pending = true;
+                continue;
+            }
             // 目标存储位置上已有缓存副本：直接转成持久副本，不用再复制。
             if replicas.iter().any(|r| r.cache && r.loc == *loc) {
                 if self.promote_replica(object, *loc)? {
@@ -96,10 +121,13 @@ impl DataLayer {
             }
         }
         // 只有要求都已用现有副本满足、没有哪份暂时读不到时，才删多余的副本。
-        if all_added && p.satisfied() && p.unavailable() == 0 {
+        if all_added && !pending && p.satisfied() && p.unavailable() == 0 {
+            let all = self.view.locations();
             for loc in &p.surplus {
-                if self.drop_replica(object, *loc)? {
-                    report.removed += 1;
+                match self.drop_replica(object, *loc, &policy.min_copies, &all)? {
+                    Dropped::Removed => report.removed += 1,
+                    Dropped::Protected => report.protected += 1,
+                    Dropped::Gone => {}
                 }
             }
         }
@@ -137,15 +165,34 @@ impl DataLayer {
         // 登记这次写入。这个存储位置上已有该 object 的未认领记录（上次失败的写入、或刚被移除
         // 还没回收的副本）时延长它的期限，沿用；已被回收认领的则放弃，等回收完成后再来。
         // 即使认领发生在这之后，提交时撤销登记会失败，复制随之放弃，不会留下记录对不上的副本。
+        //
+        // 这个存储位置上已经记着这个 object 的副本时不登记，也不用复制：调用方看副本表之后，
+        // 后台的写入可能刚把它记上。给一份已经记成副本的文件留下登记，这次复制一旦失败，
+        // 登记到期后回收会把副本的文件删掉。
         let registered = self.meta.with(|c| {
-            Ok(c.execute(
+            let tx = c.transaction()?;
+            let recorded: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
+                    params![object.0.as_slice(), target.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if recorded.is_some() {
+                return Ok(None);
+            }
+            let n = tx.execute(
                 "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)
                  ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3 WHERE claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), due],
-            )?)
+            )?;
+            tx.commit()?;
+            Ok(Some(n))
         })?;
-        if registered == 0 {
-            return Err(DataError::RegistrationLost);
+        match registered {
+            None => return Ok(true),
+            Some(0) => return Err(DataError::RegistrationLost),
+            Some(_) => {}
         }
         match store.put(object, &data) {
             Ok(()) => {}
@@ -191,30 +238,65 @@ impl DataLayer {
         })
     }
 
-    /// 去掉一份副本的记录，物理文件在宽限期后由回收删除（读者可能还在用）。
-    fn drop_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
+    /// 去掉一份多余的持久副本的记录，物理文件在宽限期后由回收删除（读者可能还在用）。
+    ///
+    /// 去掉之后剩下的副本会少于保底份数（或者一份都不剩）时不去掉，把它转成已到期的缓存副本：
+    /// 之后归淘汰管，受保底份数保护，别处的副本补够了才淘汰。
+    fn drop_replica(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        min: &MinCopies,
+        locations: &[LocationInfo],
+    ) -> Result<Dropped, DataError> {
+        let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
-            let n = tx.execute(
+            let key = params![object.0.as_slice(), loc.0.as_slice()];
+            let outcome = if !min_copies_kept_without(&tx, min, locations, object, loc)? {
+                let n = tx.execute(
+                    "UPDATE replica SET expire_at=?3
+                     WHERE object_id=?1 AND location_id=?2 AND expire_at IS NULL",
+                    params![object.0.as_slice(), loc.0.as_slice(), now],
+                )?;
+                if n > 0 {
+                    Dropped::Protected
+                } else {
+                    Dropped::Gone
+                }
+            } else if tx.execute(
                 "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
-                params![object.0.as_slice(), loc.0.as_slice()],
-            )?;
-            if n > 0 {
+                key,
+            )? > 0
+            {
                 tx.execute(
                     "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
                     params![object.0.as_slice(), loc.0.as_slice(), due],
                 )?;
-            }
+                Dropped::Removed
+            } else {
+                Dropped::Gone
+            };
             tx.commit()?;
-            Ok(n > 0)
+            Ok(outcome)
         })
     }
+}
+
+/// 移除一份多余副本的结果。
+enum Dropped {
+    Removed,
+    /// 没有移除：它还是保底的一部分，转成了缓存副本。
+    Protected,
+    /// 这份副本的记录已经不在（或者已经不是持久副本）。
+    Gone,
 }
 
 #[derive(Default)]
 pub(crate) struct ObjectReport {
     pub copied: usize,
     pub removed: usize,
+    pub protected: usize,
     pub unsatisfied: bool,
 }

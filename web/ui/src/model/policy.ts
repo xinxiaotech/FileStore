@@ -41,7 +41,7 @@ export interface ReplicaRequirement {
  * 绑定里没有给出的部分是 undefined，由排在后面的绑定或文件系统级设置决定。
  */
 export interface PolicyParts {
-  /** 预期位置：副本要求的名字。 */
+  /** 预期位置：副本要求的名字；副本要求还不能起名字时是它的短摘要，例如“2 份，按 disk 分散”。 */
   placement?: string
   /** 保底份数的短摘要，例如“2 份，按 disk 计”。 */
   minCopies?: string
@@ -67,16 +67,19 @@ export interface BindingRow {
   placement: null | { state: 'met' } | { state: 'met-unavailable'; files: number } | { state: 'unmet'; files: number }
 }
 
-/** 文件系统级设置：五部分都有值。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
+/** 文件系统级设置的五部分：都有值，只有存储形态在后端还没有时不给。 */
+export type FsLevelParts = Required<Omit<PolicyParts, 'form'>> & Pick<PolicyParts, 'form'>
+
+/** 文件系统级设置。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
 export interface FsLevelSettings {
-  parts: Required<PolicyParts>
+  parts: FsLevelParts
   fromBuiltin: (keyof PolicyParts)[]
   /** 内置默认的值：文件系统级设置不设置某一部分时用它。 */
-  builtin: Required<PolicyParts>
-  /** 五部分都来自这里的文件数（没有任何绑定命中）。 */
-  fileCount: number
-  /** 备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。selector 空表示不用；matched 是它现在匹配到的存储位置。 */
-  fallback: { selector: string; matched: string[] }
+  builtin: FsLevelParts
+  /** 五部分都来自这里的文件数（没有任何绑定命中）；后端还没有时不给。 */
+  fileCount?: number
+  /** 备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。selector 空表示不用；matched 是它现在匹配到的存储位置。后端还没有时不给。 */
+  fallback?: { selector: string; matched: string[] }
   /** 现在放在备用存储位置上的副本：object 数和字节数；没有时为 null。 */
   onFallback: { objectCount: number; bytes: number } | null
 }
@@ -94,6 +97,23 @@ export interface NewFileRules {
     /** 带着这条规则打的标签的文件数。 */
     fileCount: number
   }[]
+}
+
+/**
+ * 副本要求还不能起名字时（后端还没有），预期位置、读缓存、写缓存直接填在这里，
+ * 编辑区不用 placement、readCache、writeCache 三个名字，两个缓存的有效期共用 readTtl。后端补上后去掉。
+ */
+export interface InlineRequirements {
+  /** 预期位置：在任意存储位置上存几份持久副本。 */
+  copies: number
+  /** 预期位置的分散键：这个标签相同的存储位置至多放一份；空表示不限。 */
+  spreadBy: string
+  /** 读缓存、写缓存放在哪些存储位置，写成一个 键=值；空表示不用。 */
+  readCache: string
+  writeCache: string
+  /** 上面两个条件现在匹配到的存储位置的名字。 */
+  readCacheMatched: string[]
+  writeCacheMatched: string[]
 }
 
 /** 正在编辑的绑定。五个部分各有一个开关：关着表示这条绑定不管这一部分。 */
@@ -125,6 +145,8 @@ export interface BindingDraft {
   encrypt: boolean
   /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空表示不用。 */
   fallback: string
+  /** 副本要求还不能起名字时，预期位置和缓存直接填在这里；见 InlineRequirements。 */
+  inline?: InlineRequirements
 }
 
 /** 按当前存储位置对正在编辑的绑定算出的提示。bad 的不能保存。 */

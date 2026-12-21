@@ -13,9 +13,10 @@ mod inspect;
 mod reconcile;
 mod resolve;
 mod verify;
+mod writes;
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,27 +26,26 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::placement::{
-    FixedPolicy, LocationInfo, Locations, Policy, PolicyProvider, WriteAck, expected_copies, plan,
+    CopyGroup, DesiredState, FixedPolicy, LocationInfo, Locations, MinCopies, ObservedState,
+    Policy, PolicyProvider, needed_write_targets, plan_beside, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
-
-/// 往一个存储位置写一份副本的结果。
-type PutResult = (LocationId, Result<(), StorageError>);
 
 pub use check::{CheckReport, LastCheck};
 pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
 pub use inspect::{
-    BlobStructure, ClauseStatus, ObjectDetail, PlacementStatus, Readable, ReplicaInfo,
-    ReplicaLocation, SliceInfo, TileDetail, TileSummary,
+    BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus, Readable,
+    ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
 pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
+use writes::{Background, Committing, ObjectWrites, WriteJob, Written};
 
 /// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,6 +90,9 @@ pub struct Options {
     pub max_dirty_per_blob: u64,
     /// 所有 blob 的未提交数据总和超过这个字节数，写入的线程先刷出最大的缓冲、必要时等待。
     pub max_dirty_total: u64,
+    /// 写入回报完成之后还在写的副本，数据留在内存里直到写完；这些数据的总量上限。
+    /// 占满时新的写入只写达到保底份数必须的那几份，别的副本留给调和器。
+    pub max_background_write_bytes: u64,
 }
 
 impl Default for Options {
@@ -103,6 +106,7 @@ impl Default for Options {
             compact_garbage_ratio: 0.5,
             max_dirty_per_blob: 32 << 20,
             max_dirty_total: 256 << 20,
+            max_background_write_bytes: 64 << 20,
         }
     }
 }
@@ -126,7 +130,8 @@ struct BlobState {
 
 /// 一个 blob 在内存里的全部状态。
 ///
-/// 加锁顺序：`gate`，然后 `state`，然后元数据库；不能反过来。
+/// 加锁顺序：`gate`，然后 `state`，然后刚写好的 object 的写状态（见 `writes`），然后元数据库；
+/// 不能反过来。
 struct Blob {
     state: Mutex<BlobState>,
     /// 串行化同一个 blob 的刷出和截断：后一个要等前一个提交完成。
@@ -152,6 +157,8 @@ pub struct DataLayer {
     pub(crate) verified: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
+    /// 写入回报之后还在后台写的副本。
+    background: Arc<Background>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
@@ -193,6 +200,7 @@ impl DataLayer {
             touches: Mutex::default(),
             verified: Mutex::default(),
             cache_jobs: Mutex::default(),
+            background: Arc::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
         })
@@ -542,6 +550,9 @@ impl DataLayer {
 
     /// 把缓冲里的写入落到存储位置，并在一个事务里切换元数据。
     ///
+    /// 返回成功时，每个 object 写成的副本都已达到保底份数；写策略同时发起的其余副本可能
+    /// 还在后台写（见 [`wait_background_writes`](Self::wait_background_writes)）。
+    ///
     /// 同一个 blob 的刷出串行执行。物理写入期间不持有 blob 的状态锁，新的写入进入新的
     /// 脏缓冲。失败时数据退回脏缓冲（在新写入之下），可以重试；已经写入存储位置的
     /// object 由待删除表里的登记兜底回收。
@@ -624,12 +635,14 @@ impl DataLayer {
         let now = self.clock.now();
         let tile_size = self.tile_size;
         let mut touched = BTreeSet::new();
-        self.meta.with(|c| {
+        // 提交期间结束的后台写要等提交有了结果才知道怎么记。
+        let committing = Committing::begin(uploaded.iter().map(|u| &*u.writes));
+        let result = self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
-            for u in &uploaded {
+            for (i, u) in uploaded.iter().enumerate() {
                 let size = u.len as i64;
-                commit_object(&tx, u)?;
+                commit_object(&tx, u, committing.written(i))?;
                 let tile = u.blob_offset / tile_size;
                 let seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM slice WHERE blob_id=?1 AND tile_idx=?2",
@@ -663,19 +676,24 @@ impl DataLayer {
             }
             tx.commit()?;
             Ok(())
-        })?;
+        });
+        committing.finish(result.is_ok());
+        result?;
         Ok(touched)
     }
 
     // ---- 回收 ----
 
-    /// 物理删除待删除表里已到期的 object，返回删除的个数。
+    /// 物理删除待删除表里已到期的 object，返回删除的个数，先到期的先删。
     /// 先认领再删除；删除失败则保留已认领的记录，下次继续。
+    ///
+    /// 认领时记录必须还在、还是到期的：列出到期记录之后，写入可能已经提交（登记被撤销，
+    /// 文件成了副本），复制可能沿用了这条登记并延长了期限。这时文件有主，不能删。
     pub fn reclaim(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt =
-                c.prepare("SELECT object_id, location_id FROM gc_queue WHERE due_at <= ?1")?;
+                c.prepare("SELECT object_id, location_id FROM gc_queue WHERE due_at <= ?1 ORDER BY due_at, object_id, location_id")?;
             let rows = stmt.query_map(params![now], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
@@ -691,13 +709,16 @@ impl DataLayer {
             let Some(store) = self.store(loc) else {
                 continue;
             };
-            self.meta.with(|c| {
-                c.execute(
-                    "UPDATE gc_queue SET claimed=1 WHERE object_id=?1 AND location_id=?2",
-                    params![oid.0.as_slice(), loc.0.as_slice()],
-                )?;
-                Ok(())
+            let claimed = self.meta.with(|c| {
+                Ok(c.execute(
+                    "UPDATE gc_queue SET claimed=1
+                     WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
+                    params![oid.0.as_slice(), loc.0.as_slice(), now],
+                )?)
             })?;
+            if claimed == 0 {
+                continue;
+            }
             match store.delete(oid) {
                 Ok(()) | Err(StorageError::NotFound) => {}
                 Err(_) => continue,
@@ -794,128 +815,196 @@ impl DataLayer {
             .collect()
     }
 
-    /// 生成 object id，按策略规划目标存储位置，对每个目标先登记、再写入。
+    /// 生成 object id，按策略挑出要写的副本，对每个目标先登记、再写入。
     ///
-    /// 写策略给出两个数：先同步写几份、写成的少于几份算失败。两个数都按预期位置要求的
-    /// 份数算，不按现在能写的存储位置数算：存储位置离线或写满时不会悄悄降低要求。
-    /// 先写的那几份里有失败的，只在成功数还不到“至少”时才换别的可写存储位置补写。
-    /// 没同步写的由调和器补齐；达不到“至少”则失败，已经写下的 object 由登记兜底回收。
+    /// 同时发起写缓存要求的全部副本和写策略给出份数的持久副本，写成的副本按计数键算达到
+    /// 保底份数就返回，其余已经发起的在后台继续写（见 `writes`），没发起的持久副本由调和器补齐。
+    /// 发起的都结束了还达不到保底份数时，换规划里别的可写存储位置补写，补到够为止；
+    /// 确定达不到则失败，已经写下的文件由登记兜底回收。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
-        // 写缓存：先写到写缓存要求指定的存储位置，这些副本是带有效期的缓存副本，
-        // 持久副本之后由调和器补齐。
-        let write_cache = match (&policy.write_ack, &policy.write_cache) {
-            (WriteAck::CacheDone, Some(spec)) => Some(spec.clone()),
-            _ => None,
-        };
         let view = self.view();
-        let (mut targets, first, at_least, expire_at) = if let Some(spec) = write_cache {
-            let only = Policy {
-                expected_placement: vec![spec.clause.clone()],
-                write_ack: WriteAck::STRICT,
-                read_cache: None,
-                write_cache: None,
-            };
-            let targets = plan(&only, &view, &[]).add;
-            let n = targets.len();
-            (targets, n, n, Some(ts(self.clock.now().plus(spec.ttl))))
-        } else {
-            let planned = plan(&policy, &view, &[]);
-            // 都分配满了时，预期的份数就是规划出的份数，不用再算一遍。
-            let expected = if planned.satisfied() {
-                planned.add.len()
-            } else {
-                expected_copies(&policy, &self.view.locations())
-            };
-            let (first, at_least) = policy.write_ack.resolve(expected);
-            (planned.add, first, at_least, None)
-        };
-        if targets.is_empty() {
+        if view.is_empty() {
             return Err(DataError::NoLocation);
         }
-        if targets.len() < at_least {
-            return Err(DataError::TooFewLocations {
-                need: at_least,
-                writable: targets.len(),
-            });
+        let min = &policy.min_copies;
+        let need = min.required();
+        let mut targets = write_targets(&policy, &view);
+        if targets.reachable < need {
+            return Err(self.min_copies_not_met(&policy, need, targets.reachable, &[]));
         }
-        // 先写哪几份：可用空间多的在前，与规划挑存储位置的偏好一致。
-        let free_of = |id: &LocationId| {
-            view.iter()
-                .find(|l| l.id == *id)
-                .and_then(|l| l.free)
-                .unwrap_or(u64::MAX)
-        };
-        targets.sort_by(|a, b| free_of(b).cmp(&free_of(a)).then(a.cmp(b)));
-        let object_id = ObjectId(random16());
-        let mut pending = targets.into_iter();
-        let mut done = Vec::new();
-        let mut last = DataError::NoLocation;
-        let mut batch = first;
-        loop {
-            let now: Vec<LocationId> = pending.by_ref().take(batch).collect();
-            if now.is_empty() {
-                break;
-            }
-            for (loc, r) in self.put_registered(object_id, &now, data)? {
-                match r {
-                    Ok(()) => done.push(loc),
-                    // 这个存储位置写不进去。登记留在待删除表里，到期后回收。
-                    Err(e) => last = DataError::Storage(e),
+        // 回报之后还在写的副本要把数据留在内存里。同时写的比达到保底必须的多时，先为这份数据
+        // 占额度；占不到（留在内存里的已经到上限）就只写必须的那几份，其余留给调和器，
+        // 不让这次和之后的写入等那些慢的存储位置。
+        let mut reservation = None;
+        if targets.at_once.len() > 1 {
+            let needed = needed_write_targets(&policy, &view, &self.background.busy());
+            if needed.at_once.len() < targets.at_once.len() {
+                reservation = self
+                    .background
+                    .reserve(data.len() as u64, self.options.max_background_write_bytes);
+                if reservation.is_none() {
+                    targets = needed;
                 }
             }
-            if done.len() >= at_least {
-                break;
-            }
-            batch = at_least - done.len();
         }
-        if done.len() < at_least {
-            return Err(last);
-        }
-        Ok(Uploaded {
+        // 写缓存写下的缓存副本的有效期从写入时起算。
+        let cache_expire = policy
+            .write
+            .cache
+            .as_ref()
+            .map(|spec| ts(self.clock.now().plus(spec.ttl)));
+        let object_id = ObjectId(random16());
+        // 中途出错返回时它被丢弃，这个 object 的写随之作废（见 `Uploaded` 的 `Drop`）。
+        let uploaded = Uploaded {
             blob_offset,
             len: data.len() as u64,
             object_id,
-            locations: done,
             checksum: crc32fast::hash(data),
-            expire_at,
+            writes: Arc::new(ObjectWrites::new(object_id)),
+        };
+        let mut batch: Vec<Written> = targets
+            .at_once
+            .iter()
+            .map(|t| (t.location, if t.cache { cache_expire } else { None }))
+            .collect();
+        let mut tried: BTreeSet<LocationId> = BTreeSet::new();
+        let mut shared = None;
+        loop {
+            tried.extend(batch.iter().map(|(loc, _)| *loc));
+            self.register_writes(object_id, &batch)?;
+            let jobs = batch
+                .iter()
+                .map(|&(loc, expire_at)| WriteJob {
+                    loc,
+                    expire_at,
+                    store: self.store(loc),
+                })
+                .collect();
+            writes::start(
+                &uploaded.writes,
+                &self.background,
+                &self.meta,
+                jobs,
+                data,
+                &mut shared,
+                reservation.take(),
+            );
+            let count = |done: &[Written]| min.count(&view, done.iter().map(|(loc, _)| *loc));
+            let progress = uploaded.writes.wait(|done| count(done) >= need);
+            let have = count(&progress.done);
+            if have >= need {
+                return Ok(uploaded);
+            }
+            // 发起的都结束了还不够：换规划里别的可写存储位置补写。
+            batch = replacement_writes(&policy, &view, &progress.done, &tried);
+            if batch.is_empty() {
+                return Err(self.min_copies_not_met(&policy, need, have, &progress.failed));
+            }
+        }
+    }
+
+    /// 写入之前在待删除表里登记：写到一半崩溃、或者这次刷出没能提交时，文件由回收删掉。
+    fn register_writes(&self, object_id: ObjectId, targets: &[Written]) -> Result<(), DataError> {
+        let due = ts(self.clock.now().plus(self.options.lease));
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            for (loc, _) in targets {
+                tx.execute(
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                    params![object_id.0.as_slice(), loc.0.as_slice(), due],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         })
     }
 
-    /// 对每个目标先在待删除表里登记，再并行写入，返回各自的结果。
-    fn put_registered(
+    /// 凑不够保底份数的错误：要几份、凑出了几份、缺在哪里。
+    ///
+    /// `failed` 是这次写失败的存储位置。另外列出预期位置和写缓存本来会用到、现在不能写的
+    /// 存储位置（没有接入、下线、离线、只读、没有空间）。
+    fn min_copies_not_met(
         &self,
-        object_id: ObjectId,
-        targets: &[LocationId],
-        data: &[u8],
-    ) -> Result<Vec<PutResult>, DataError> {
-        let now_due = ts(self.clock.now().plus(self.options.lease));
-        for loc in targets {
-            self.meta.with(|c| {
-                c.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object_id.0.as_slice(), loc.0.as_slice(), now_due],
-                )?;
-                Ok(())
-            })?;
+        policy: &Policy,
+        need: usize,
+        reached: usize,
+        failed: &[(LocationId, StorageError)],
+    ) -> DataError {
+        let all = self.view.locations();
+        let name = |id: LocationId| {
+            all.iter()
+                .find(|l| l.id == id)
+                .map_or_else(|| id.to_string(), |l| l.name.clone())
+        };
+        let mut reasons: Vec<String> = Vec::new();
+        let (mut space, mut other) = (0, 0);
+        for (loc, e) in failed {
+            reasons.push(format!("存储位置 {} 写入失败（{e}）", name(*loc)));
+            if *e == StorageError::NoSpace {
+                space += 1;
+            } else {
+                other += 1;
+            }
         }
-        // 各份副本落盘互不依赖，串行写会让多份副本的耗时相加。
-        Ok(if targets.len() == 1 {
-            let store = self.store(targets[0]).expect("视图已按 store 过滤");
-            vec![(targets[0], store.put(object_id, data))]
-        } else {
-            std::thread::scope(|sc| {
-                let handles: Vec<_> = targets
-                    .iter()
-                    .map(|loc| {
-                        let store = self.store(*loc).expect("视图已按 store 过滤");
-                        let loc = *loc;
-                        sc.spawn(move || (loc, store.put(object_id, data)))
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            })
-        })
+        let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        for l in &all {
+            let wanted = policy
+                .expected_placement
+                .iter()
+                .chain(cache)
+                .any(|clause| clause.selector.matches(&l.tags));
+            // 排空中的存储位置本来就不在规划里。
+            if !wanted
+                || l.desired == DesiredState::Drained
+                || failed.iter().any(|(id, _)| *id == l.id)
+            {
+                continue;
+            }
+            let state = if self.store(l.id).is_none() {
+                "没有接入"
+            } else if l.desired == DesiredState::Offline {
+                "已下线"
+            } else if l.observed == ObservedState::Offline {
+                "离线"
+            } else if l.desired == DesiredState::ReadOnly {
+                "只读"
+            } else if l.free == Some(0) {
+                "没有空间"
+            } else {
+                continue;
+            };
+            if l.free == Some(0) && state == "没有空间" {
+                space += 1;
+            } else {
+                other += 1;
+            }
+            reasons.push(format!("存储位置 {} {state}", l.name));
+        }
+        if reasons.is_empty() {
+            reasons.push(format!(
+                "预期位置{}选得出的存储位置按计数键算只有这么多份",
+                if cache.is_some() { "和写缓存" } else { "" }
+            ));
+        }
+        DataError::MinCopiesNotMet {
+            need,
+            reached,
+            no_space: space > 0 && other == 0,
+            reason: reasons.join("；"),
+        }
+    }
+
+    /// 等回报之后还在后台写的副本都写完（或失败），并且写成的都记进了副本表。
+    ///
+    /// 平时不需要调用：没写完的由调和器补齐。一次性的命令在退出之前、测试在核对副本之前用它。
+    pub fn wait_background_writes(&self) {
+        self.background.wait_idle();
+    }
+
+    /// 为回报之后还在写的副本留在内存里的数据的字节数。
+    pub fn background_write_bytes(&self) -> u64 {
+        self.background.bytes()
     }
 
     fn load_slices(&self, id: BlobId, start: u64, end: u64) -> Result<Vec<SliceRow>, DataError> {
@@ -1029,6 +1118,14 @@ impl DataLayer {
     }
 }
 
+impl Drop for DataLayer {
+    /// 关闭数据层之前等后台的写结束：正常退出的进程不留下写到一半的副本。
+    /// 进程被强行结束时没写完的由登记兜底回收、调和器补齐，同样安全。
+    fn drop(&mut self) {
+        self.background.wait_idle();
+    }
+}
+
 /// 和刷出同一次提交里执行的附加操作。
 pub type CommitHook = dyn Fn(&Transaction<'_>) -> Result<(), DataError>;
 
@@ -1044,14 +1141,72 @@ impl Locations for AllOnline {
     }
 }
 
+/// 一个刚写好、等着提交的 object。
 struct Uploaded {
     blob_offset: u64,
     len: u64,
     object_id: ObjectId,
-    locations: Vec<LocationId>,
     checksum: u32,
-    /// 这些副本是带有效期的缓存副本（写缓存）；`None` 表示持久副本。
-    expire_at: Option<i64>,
+    /// 各份副本写得怎样了。回报时已经达到保底份数，其余可能还在后台写。
+    writes: Arc<ObjectWrites>,
+}
+
+impl Drop for Uploaded {
+    /// 没有提交就被丢弃（刷出中途失败）：它的写作废，之后写完的也不记成副本。
+    /// 已经提交的不受影响。
+    fn drop(&mut self) {
+        self.writes.abandon();
+    }
+}
+
+/// 发起的写都结束了还达不到保底份数时，再写哪几份：重新规划（去掉试过没写成的存储位置，
+/// 写成的持久副本算已有），从新增的里先挑能让保底计数多出一份的，够了为止。
+/// 凑不够时返回空：确定达不到，不再多写。
+fn replacement_writes(
+    policy: &Policy,
+    view: &[LocationInfo],
+    done: &[Written],
+    tried: &BTreeSet<LocationId>,
+) -> Vec<Written> {
+    let min = &policy.min_copies;
+    let need = min.required();
+    let durable: Vec<LocationId> = done
+        .iter()
+        .filter(|(_, expire_at)| expire_at.is_none())
+        .map(|(loc, _)| *loc)
+        .collect();
+    // 已经有缓存副本的存储位置不能再放一份；它们占着的计数组让持久副本尽量避开。
+    let beside: BTreeSet<CopyGroup> = done
+        .iter()
+        .filter(|(_, expire_at)| expire_at.is_some())
+        .map(|(loc, _)| min.group(view, *loc))
+        .collect();
+    let usable: Vec<LocationInfo> = view
+        .iter()
+        .filter(|l| durable.contains(&l.id) || !tried.contains(&l.id))
+        .cloned()
+        .collect();
+    let mut candidates = plan_beside(policy, &usable, &durable, &beside).add;
+    let mut groups: BTreeSet<CopyGroup> =
+        done.iter().map(|(loc, _)| min.group(view, *loc)).collect();
+    let free: BTreeMap<LocationId, u64> = view
+        .iter()
+        .map(|l| (l.id, l.free.unwrap_or(u64::MAX)))
+        .collect();
+    candidates.sort_by_key(|id| (std::cmp::Reverse(free[id]), *id));
+    let mut picked = Vec::new();
+    for id in candidates {
+        if groups.len() >= need {
+            break;
+        }
+        if groups.insert(min.group(view, id)) {
+            picked.push((id, None));
+        }
+    }
+    if groups.len() < need {
+        picked.clear();
+    }
+    picked
 }
 
 pub(crate) struct SliceRow {
@@ -1079,8 +1234,9 @@ impl SliceRow {
 }
 
 /// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
-fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
-    for loc in &u.locations {
+/// `written` 是到提交时为止写成的副本。
+fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
+    for (loc, _) in written {
         let n = tx.execute(
             "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
             params![u.object_id.0.as_slice(), loc.0.as_slice()],
@@ -1094,10 +1250,10 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
          VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
         params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
     )?;
-    for loc in &u.locations {
+    for (loc, expire_at) in written {
         tx.execute(
             "INSERT INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
-            params![u.object_id.0.as_slice(), loc.0.as_slice(), u.expire_at],
+            params![u.object_id.0.as_slice(), loc.0.as_slice(), expire_at],
         )?;
     }
     Ok(())
@@ -1258,6 +1414,25 @@ fn replica_locations(
         });
     }
     Ok(v)
+}
+
+/// 去掉 `loc` 上那份之后，`object` 剩下的副本按计数键算还够不够保底份数（至少一份）。
+///
+/// 持久副本和缓存副本都算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
+/// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
+/// 计数键分组），不只是已接入的。
+fn min_copies_kept_without(
+    c: &rusqlite::Connection,
+    min: &MinCopies,
+    locations: &[LocationInfo],
+    object: ObjectId,
+    loc: LocationId,
+) -> Result<bool, DataError> {
+    let rest = replica_locations(c, object)?
+        .into_iter()
+        .map(|r| r.loc)
+        .filter(|l| *l != loc);
+    Ok(min.count(locations, rest) >= min.required())
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。

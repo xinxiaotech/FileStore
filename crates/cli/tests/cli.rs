@@ -204,43 +204,92 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     assert_eq!(count_objects(&disks[0]), before);
     assert_eq!(count_objects(&disks[1]), before);
 
-    // 写入时先写几份、至少写成几份：默认先写全部、至少一份；“至少”不能大于“先写”。
+    // 保底份数和写入时同时写几份持久副本：默认保底 1 份、按存储位置计、同时写全部。
     let out = ok(&db, &["fs", "policy"], None);
-    assert!(out.contains("先写 全部，至少写成 1 份"), "{out}");
+    assert!(
+        out.contains("保底 1 份，按存储位置计；同时写持久副本 全部"),
+        "{out}"
+    );
     for bad in [
-        &["--write-first", "1", "--write-at-least", "2"][..],
-        &["--write-first", "0"],
-        &["--write-at-least", "some"],
+        &["--min-copies", "0"][..],
+        &["--min-copies", "all"],
+        &["--count-by", "disk=1"],
+        &["--concurrent-copies", "some"],
+        // 没有写缓存时不能是 0 份：那样写入时什么都没写。
+        &["--concurrent-copies", "0"],
     ] {
         let out = run(&db, &[&["fs", "policy"], bad].concat(), None);
         assert!(!out.status.success(), "{bad:?}");
     }
-    ok(
-        &db,
-        &[
-            "fs",
-            "policy",
-            "--write-first",
-            "2",
-            "--write-at-least",
-            "2",
-        ],
-        None,
+    assert!(
+        ok(&db, &["fs", "policy"], None).contains("保底 1 份，按存储位置计；同时写持久副本 全部"),
+        "出错的修改什么都不改"
     );
-    let out = ok(&db, &["fs", "policy"], None);
-    assert!(out.contains("先写 2 份，至少写成 2 份"), "{out}");
-    ok(
+    // 保底 2 份、按盘计，同时只写 1 份：可以保存，并指出写入时要多写 1 份。
+    let out = ok(
         &db,
         &[
             "fs",
             "policy",
-            "--write-first",
-            "all",
-            "--write-at-least",
+            "--min-copies",
+            "2",
+            "--count-by",
+            "disk",
+            "--concurrent-copies",
             "1",
         ],
         None,
     );
+    assert!(
+        out.contains("保底 2 份，按 disk 计；同时写持久副本 1 份"),
+        "{out}"
+    );
+    assert!(
+        out.contains("提示：") && out.contains("会多写 1 份持久副本"),
+        "{out}"
+    );
+    // 写入回报时两块盘上都已经有了。
+    let id2 = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id2], Some(&payload));
+    assert_eq!(count_objects(&disks[0]), before * 2);
+    assert_eq!(count_objects(&disks[1]), before * 2);
+    // 保底 3 份而只有两块盘：保存时指出写入会失败，写入也确实失败，什么都不留下。
+    let out = ok(&db, &["fs", "policy", "--min-copies", "3"], None);
+    assert!(
+        out.contains("提示：") && out.contains("写入会失败"),
+        "{out}"
+    );
+    let id3 = ok(&db, &["blob", "create"], None).trim().to_string();
+    let failed = run(&db, &["blob", "write", &id3], Some(&payload));
+    assert!(!failed.status.success());
+    let why = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        why.contains("凑不够保底份数：要 3 份，只凑得出 2 份"),
+        "{why}"
+    );
+    assert_eq!(ok(&db, &["blob", "read", &id3], None), "");
+    let out = ok(
+        &db,
+        &[
+            "fs",
+            "policy",
+            "--min-copies",
+            "1",
+            "--count-by",
+            "",
+            "--concurrent-copies",
+            "all",
+        ],
+        None,
+    );
+    assert!(!out.contains("提示："), "{out}");
+    // 保底 1 份、同时写两份：写成一份就算完成，另一份在后台写。命令退出之前等它写完。
+    let id4 = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id4], Some(&payload));
+    assert_eq!(count_objects(&disks[0]), before * 3);
+    assert_eq!(count_objects(&disks[1]), before * 3);
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("复制 0"), "{out}");
 
     // 把一块盘的 object 全部删掉（模拟盘坏了又换了块空的）：读取回退到另一块盘，内容正确。
     std::fs::remove_dir_all(disks[0].join("object")).unwrap();

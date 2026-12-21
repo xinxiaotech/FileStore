@@ -1,23 +1,56 @@
-import { get } from '../api'
+import { get, post } from '../api'
 
 /**
- * 现在生效的放置策略（`/api/policy`，旧接口）：整个文件系统一个策略。
- * 新的放置策略（按文件标签绑定、副本要求）做出来之后这个接口会换掉，这里只读它。
+ * 文件系统级的放置策略（`/api/policy`）：整个文件系统一个，所有文件都用它。
+ * 按文件标签的绑定、起了名字的副本要求后端还没有。
  */
-export interface CurrentPolicy {
-  /** 每个 object 存几份持久副本；0 表示每个存储位置各一份。 */
+export interface FsPolicy {
+  /** 预期位置：每个 object 在任意存储位置上存几份持久副本。 */
   copies: number
   /** 分散键：这个标签取值相同的存储位置至多放一份；没有就是 null。 */
   spread: string | null
-  /** 读缓存、写缓存放在哪些存储位置，写成“键=值”（几个条件用逗号隔开）；不用就是 null。 */
+  /** 保底份数。 */
+  minCopies: number
+  /** 保底份数的计数键：这个标签相同的存储位置只算一份；null 是按存储位置计。 */
+  countBy: string | null
+  /** 写入时同时写几份持久副本：数字，或 all（预期位置的全部）。 */
+  concurrentCopies: number | 'all'
+  /** 读缓存、写缓存放在哪些存储位置，写成“键=值”；不用就是 null。 */
   readCache: string | null
   writeCache: string | null
-  /** 写入时同时写几份：数字，或 all。配了写缓存时不起作用。 */
-  writeFirst: string
-  /** 同步写成的少于这么多份时写入失败：数字，或 all。配了写缓存时不起作用。 */
-  writeAtLeast: string
-  /** 缓存副本的有效期（秒），从最后一次读取起算。 */
+  /** 缓存副本的有效期（秒），读缓存和写缓存共用。 */
+  cacheTtl: number
+  /** 按现在的存储位置看得出的矛盾和需要知道的后果。 */
+  warnings: { code: string; text: string }[]
+}
+
+/** 要保存的各项；空串表示不用（不分散、按存储位置计、不用缓存）。 */
+export interface FsPolicyChange {
+  copies: number
+  spread: string
+  minCopies: number
+  countBy: string
+  concurrentCopies: number | 'all'
+  readCache: string
+  writeCache: string
   cacheTtl: number
 }
 
-export const getPolicy = () => get<CurrentPolicy>('/api/policy')
+const query = (c: FsPolicyChange) => ({
+  copies: c.copies,
+  spread: c.spread,
+  min_copies: c.minCopies,
+  count_by: c.countBy,
+  concurrent_copies: c.concurrentCopies,
+  read_cache: c.readCache,
+  write_cache: c.writeCache,
+  cache_ttl: c.cacheTtl,
+})
+
+export const getPolicy = () => get<FsPolicy>('/api/policy')
+
+/** 保存；不合理的设置被拒绝（抛出原因），提示随结果返回。 */
+export const savePolicy = (c: FsPolicyChange) => post<FsPolicy>('/api/policy', query(c))
+
+/** 只核对：返回改完会是什么样和提示，不保存；不合理时抛出原因。 */
+export const checkPolicy = (c: FsPolicyChange) => post<FsPolicy>('/api/policy', { ...query(c), check: 1 })

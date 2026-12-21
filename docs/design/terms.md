@@ -29,6 +29,7 @@
 | 隔离 | 副本状态 `quarantined` | 修复时给损坏或丢失的副本的状态：不再算数、读取不用，记录和文件留着，用户确认后删除 |
 | 持久副本 | durable replica | 满足预期位置里某个条目的副本 |
 | 缓存副本 | cached replica | 不满足任何条目的副本，带有效期 |
+| 受保护的缓存副本 | protected cached replica，字段里写作 `protected`、`protected_cache` | 去掉它剩下的副本就少于保底份数（或一份都不剩）的缓存副本：过了有效期也不淘汰 |
 | 存储位置管理 | 模块 `locations` | 保存存储位置的记录、执行生命周期操作的控制面组件 |
 | 存储位置视图 | 接口 `Locations`，元素 `LocationInfo` | 数据层读到的各存储位置的名称、标签、期望状态和观察状态 |
 | 存储位置标签 | `LocationTag`，字段 `location_tags` | 打在存储位置上的 `键=值`，用来挑存储位置 |

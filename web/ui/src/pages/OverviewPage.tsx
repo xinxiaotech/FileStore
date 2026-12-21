@@ -34,7 +34,7 @@ export function OverviewPage() {
     {
       text: '每个文件存两份',
       done: locations.length >= 2 && (progress?.copies ?? 1) >= 2,
-      detail: '再加一块盘，然后把每个 object 存的份数改成 2 份：两块盘各存一份，坏一块不丢数据。现在份数要用命令行 fs policy 改。',
+      detail: '再加一块盘，然后在放置策略页把文件系统级设置里的持久副本改成 2 份：两块盘各存一份，坏一块不丢数据。',
       actions: [{ label: '添加存储位置', page: 'locations' }, { label: '去放置策略', page: 'policy' }],
     },
   ]

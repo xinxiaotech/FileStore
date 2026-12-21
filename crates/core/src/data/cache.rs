@@ -2,15 +2,18 @@
 //!
 //! 缓存副本是带有效期（`expire_at`）的副本。读到没有缓存副本的 object 时排队建缓存，
 //! 由后台线程取走执行，不阻塞读；从缓存副本读取会记下时间，批量续期。
-//! 过期的缓存副本被淘汰，**唯一的例外**：object 一份持久副本也没有时，缓存副本就是
-//! 数据本身，不淘汰。
+//! 过期的缓存副本被淘汰，**唯一的例外**：去掉它之后剩下的副本会少于保底份数（或者一份
+//! 都不剩）时不淘汰，它是保底的一部分，叫受保护的缓存副本。别处的副本补够之后照常淘汰。
 
 use std::collections::{HashSet, VecDeque};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{BlobId, DataError, DataLayer, SliceRow, replica_locations, to16, ts};
-use crate::placement::{Policy, WriteAck, plan};
+use super::inspect::MinCopiesStatus;
+use super::{
+    BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replica_locations, to16, ts,
+};
+use crate::placement::{MinCopies, Policy, plan};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -24,15 +27,7 @@ pub(crate) struct Jobs {
 /// 把读缓存要求当作唯一的要求，用来规划缓存副本该在哪里。
 pub(crate) fn cache_only(policy: &Policy) -> Option<(Policy, std::time::Duration)> {
     let spec = policy.read_cache.as_ref()?;
-    Some((
-        Policy {
-            expected_placement: vec![spec.clause.clone()],
-            write_ack: WriteAck::STRICT,
-            read_cache: None,
-            write_cache: None,
-        },
-        spec.ttl,
-    ))
+    Some((Policy::new(vec![spec.clause.clone()]), spec.ttl))
 }
 
 pub(crate) struct ObjectInfo {
@@ -160,16 +155,18 @@ impl DataLayer {
         renewed
     }
 
-    /// 淘汰已过期的缓存副本，但 object 没有任何持久副本（连离线存储位置上的也没有）时不动。
+    /// 淘汰已过期的缓存副本，受保底份数保护的除外：去掉之后剩下的副本（持久副本和缓存副本
+    /// 都算，离线存储位置上的也算，按计数键数）会少于保底份数时不动，过期多久都一样。
+    /// 一个 object 有几份过期的缓存副本、只能去掉一部分时，先去掉过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let victims: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT r.object_id, r.location_id FROM replica r
-                 WHERE r.expire_at IS NOT NULL AND r.expire_at <= ?1
-                   AND EXISTS (SELECT 1 FROM replica d WHERE d.object_id = r.object_id AND d.expire_at IS NULL)",
+                "SELECT object_id, location_id FROM replica
+                 WHERE expire_at IS NOT NULL AND expire_at <= ?1
+                 ORDER BY object_id, expire_at, location_id",
             )?;
             let rows = stmt.query_map(params![now], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -181,15 +178,31 @@ impl DataLayer {
             }
             Ok(v)
         })?;
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        let locations = self.view.locations();
         let mut evicted = 0;
+        let mut current: Option<(ObjectId, MinCopies)> = None;
         for (object, loc) in victims {
-            // 删除时再确认一次：仍然过期、仍然有持久副本。
+            if current.as_ref().is_none_or(|(o, _)| *o != object) {
+                // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
+                let min = self
+                    .object_info(object)?
+                    .map(|info| self.policy.policy_of(info.blob).min_copies)
+                    .unwrap_or_default();
+                current = Some((object, min));
+            }
+            let min = &current.as_ref().unwrap().1;
+            // 删除的事务里再确认一次：仍然过期，去掉之后仍然够保底份数。
             let n = self.meta.with(|c| {
                 let tx = c.transaction()?;
+                if !min_copies_kept_without(&tx, min, &locations, object, loc)? {
+                    return Ok(0);
+                }
                 let n = tx.execute(
                     "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                       AND expire_at IS NOT NULL AND expire_at <= ?3
-                       AND EXISTS (SELECT 1 FROM replica d WHERE d.object_id=?1 AND d.expire_at IS NULL)",
+                       AND expire_at IS NOT NULL AND expire_at <= ?3",
                     params![object.0.as_slice(), loc.0.as_slice(), now],
                 )?;
                 if n > 0 {
@@ -204,6 +217,61 @@ impl DataLayer {
             evicted += n;
         }
         Ok(evicted)
+    }
+
+    /// 靠缓存副本才达到保底份数的 object 及其大小：持久副本按计数键算不够保底份数，有缓存
+    /// 副本补着（补上之后够不够都算）。这些缓存副本受保护，过了有效期也不淘汰。只有缓存副本的
+    /// object 也在其中。
+    ///
+    /// 只看有缓存副本的 object，不扫全部；没有被引用的 object 等着被回收，不算。
+    pub fn protected_cache_objects(&self) -> Result<Vec<(ObjectId, u64)>, DataError> {
+        // (object, 大小, 所属 blob, 各副本所在的存储位置和是不是缓存副本)
+        type Row = (ObjectId, u64, BlobId, Vec<(LocationId, bool)>);
+        let candidates: Vec<Row> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.object_id, r.location_id, r.expire_at IS NOT NULL, o.stored_size,
+                        (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
+                 FROM replica r JOIN object o ON o.object_id = r.object_id
+                 WHERE r.object_id IN (SELECT object_id FROM replica WHERE expire_at IS NOT NULL)
+                 ORDER BY r.object_id, r.location_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })?;
+            let mut out: Vec<Row> = Vec::new();
+            for row in rows {
+                let (object, loc, cache, size, blob) = row?;
+                let Some(blob) = blob else {
+                    continue;
+                };
+                let object = ObjectId(to16(object)?);
+                let replica = (LocationId(to16(loc)?), cache);
+                match out.last_mut() {
+                    Some(last) if last.0 == object => last.3.push(replica),
+                    _ => out.push((object, size as u64, BlobId(to16(blob)?), vec![replica])),
+                }
+            }
+            Ok(out)
+        })?;
+        let locations = self.view.locations();
+        let mut policies: std::collections::HashMap<BlobId, MinCopies> = Default::default();
+        let mut found = Vec::new();
+        for (object, size, blob, replicas) in candidates {
+            let min = policies
+                .entry(blob)
+                .or_insert_with(|| self.policy.policy_of(blob).min_copies);
+            let (have, cache) = MinCopiesStatus::count(min, &locations, replicas);
+            if cache > 0 && have - cache < min.required() {
+                found.push((object, size));
+            }
+        }
+        Ok(found)
     }
 
     /// 只有缓存副本（没有任何持久副本）的 object 及其大小。

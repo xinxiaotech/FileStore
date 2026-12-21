@@ -429,7 +429,8 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
                         env.control()
                             .fail_next(Op::Put, StorageError::Transient("注入".into()), 1);
                         match env.layer.flush(b.id) {
-                            Err(DataError::Storage(StorageError::Transient(_))) => {}
+                            // 唯一的存储位置写失败：一份都没有，达不到保底份数。
+                            Err(DataError::MinCopiesNotMet { reached: 0, .. }) => {}
                             Ok(()) => {
                                 // 缓冲是空的，没有发生 Put，所以此时当前内容必须等于持久内容。
                                 check(step, "空缓冲时刷出", &b.current, &b.durable)?;
@@ -813,7 +814,10 @@ mod tests {
             // 刷出进行中的写入，覆盖其中一部分。
             layer.write_at(id, 2, b"XY").unwrap();
             assert_eq!(layer.read_at(id, 0, 8).unwrap(), b"aaXYaaaa");
-            assert!(matches!(flush.join().unwrap(), Err(DataError::Storage(_))));
+            assert!(matches!(
+                flush.join().unwrap(),
+                Err(DataError::MinCopiesNotMet { .. })
+            ));
         });
         env.control().set_delay(Duration::ZERO);
         // 失败的刷出把数据退回缓冲，新写入仍然盖在上面。

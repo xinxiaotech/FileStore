@@ -98,6 +98,42 @@ export const draftFs: BindingDraft = {
   fallback: 'media=ssd',
 }
 
+/**
+ * 现在的后端给得出的：只有文件系统级设置，预期位置和缓存直接填（没有起了名字的副本要求），
+ * 没有绑定、新文件规则、备用存储位置、存储形态和文件数。两份持久副本按 disk 分散，写缓存放在 SSD 上。
+ */
+export const fsLevelNow: FsLevelSettings = {
+  parts: { placement: '2 份，任意存储位置，按 disk 分散', minCopies: '1 份', read: '不建缓存', write: '同时写全部；写缓存 media=ssd · 7 天' },
+  fromBuiltin: ['minCopies', 'read'],
+  builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' },
+  onFallback: null,
+}
+
+/** 现在的后端：编辑文件系统级设置，把同时写的持久副本改成 0 份（只写写缓存）。 */
+export const draftFsNow: BindingDraft = {
+  ...draftRecording,
+  condition: [],
+  setPlacement: true,
+  placement: '',
+  setMinCopies: false,
+  minCopies: 1,
+  countBy: '',
+  setRead: false,
+  readCache: '',
+  readTtl: { value: 7, unit: 'day' },
+  setWrite: true,
+  concurrentCopies: 0,
+  writeCache: '',
+  setForm: false,
+  fallback: '',
+  inline: { copies: 2, spreadBy: 'disk', readCache: '', writeCache: 'media=ssd', readCacheMatched: [], writeCacheMatched: ['内置 SSD'] },
+}
+
+/** 上面那份设置保存前的提示：写入只落在写缓存上，有一段时间没有持久副本。 */
+export const draftFsNowNotes: DraftNote[] = [
+  { kind: 'warn', text: '写入时只写写缓存：写缓存写成就算写好，这时还没有持久副本，要等后台复制完。这段时间里写缓存所在的存储位置坏了，刚写的数据就没了。' },
+]
+
 /** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存；凑不够的部分靠写缓存和备用存储位置，都没有时写入会失败。 */
 export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: 2, countBy: 'disk' }
 

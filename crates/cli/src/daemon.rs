@@ -214,10 +214,16 @@ pub(crate) fn start_daemon(
         move |e| {
             let line = match e {
                 Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
-                Event::Reconciled(r) if r.copied + r.removed + r.failed > 0 => Some(format!(
-                    "调和：复制 {}，移除 {}，未满足 {}，出错 {}",
-                    r.copied, r.removed, r.unsatisfied, r.failed
-                )),
+                Event::Reconciled(r) if r.copied + r.removed + r.protected + r.failed > 0 => {
+                    Some(format!(
+                        "调和：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                        r.copied,
+                        r.removed,
+                        r.unsatisfied,
+                        r.failed,
+                        r.protected_note()
+                    ))
+                }
                 Event::Reclaimed(n) if n > 0 => Some(format!("回收了 {n} 个 object")),
                 Event::Evicted(n) => Some(format!("淘汰了 {n} 份过期的缓存副本")),
                 Event::Failed(m) => Some(format!("后台任务出错：{m}")),

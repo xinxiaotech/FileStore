@@ -126,37 +126,41 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             write_cache,
             cache_ttl,
             spread,
-            write_first,
-            write_at_least,
+            min_copies,
+            count_by,
+            concurrent_copies,
         } => {
             let meta = open_meta(db, true)?;
-            if copies.is_none()
-                && read_cache.is_none()
-                && write_cache.is_none()
-                && cache_ttl.is_none()
-                && spread.is_none()
-                && write_first.is_none()
-                && write_at_least.is_none()
-            {
+            let change = policy_store::Change {
+                copies,
+                spread_by: spread,
+                min_copies,
+                count_by,
+                concurrent_copies,
+                read_cache,
+                write_cache,
+                cache_ttl,
+            };
+            if change.is_empty() {
                 println!(
                     "{}",
                     policy_store::describe(&meta).map_err(|e| e.to_string())?
                 );
                 return Ok(());
             }
-            // 先核对写入的两个数，不合理时什么都不改。
-            policy_store::set_write(&meta, write_first, write_at_least)
-                .map_err(|e| e.to_string())?;
-            if let Some(copies) = copies {
-                policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
+            // 整体核对，不合理时什么都不改。
+            let saved = policy_store::update(&meta, &change).map_err(|e| e.to_string())?;
+            println!("{}", saved.describe());
+            // 按现有的存储位置指出看得出的矛盾；只看配置，不用接入存储位置。
+            let nothing_attached = locations::Attached {
+                stores: Vec::new(),
+                managed: Vec::new(),
+                problems: Vec::new(),
+            };
+            let view = locations::view(&meta, &nothing_attached).map_err(|e| e.to_string())?;
+            for w in policy_store::warnings(&saved.policy(), &view) {
+                println!("提示：{}", w.text);
             }
-            policy_store::set_cache(
-                &meta,
-                read_cache.as_deref(),
-                write_cache.as_deref(),
-                cache_ttl,
-            )
-            .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -323,6 +327,12 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     v.cache_only_count
                 ));
             }
+            let protected = o.layer.protected_cache_objects().map_or(0, |v| v.len());
+            if protected > 0 {
+                todo.push(format!(
+                    "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"
+                ));
+            }
             if v.pending_delete_count > 0 {
                 todo.push(format!(
                     "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",
@@ -369,8 +379,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let layer = open_layer(db, Need::Data)?;
             let r = layer.reconcile().map_err(|e| e.to_string())?;
             println!(
-                "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}",
-                r.checked, r.copied, r.removed, r.unsatisfied, r.failed
+                "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
+                r.checked,
+                r.copied,
+                r.removed,
+                r.unsatisfied,
+                r.failed,
+                r.protected_note()
             );
         }
     }

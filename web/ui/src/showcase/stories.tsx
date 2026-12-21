@@ -6,7 +6,7 @@ import { mixed } from '../fixtures/locations'
 import type { UploadItem } from '../model/fileOps'
 import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { Loading, LoadFailed, PageHead } from '../views/parts'
-import { bindings, draftFs, draftRecording, fsLevel, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
+import { bindings, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import { filterEntries, type FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -270,6 +270,41 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
         onDeleteRules={(dir) => setLast(`删除失效的规则 ${dir}`)}
         onReattachRules={(dir) => setLast(`把 ${dir} 的规则重新设到别的目录`)}
+      />
+    </Framed>
+  )
+}
+
+/** 现在的后端给得出的放置策略页：只有文件系统级设置，其余各块标“未实现”。 */
+export function PolicyNowStory({ draft: first, notes, saved }: { draft?: BindingDraft; notes?: DraftNote[]; saved?: DraftNote[] }) {
+  const [draft, setDraft] = useState<BindingDraft | undefined>(first)
+  const [last, setLast] = useState('')
+  const no = (what: string) => () => setLast(`${what}（没有实现，弹出说明）`)
+  return (
+    <Framed active="policy" last={last}>
+      <PolicyView
+        fsLevel={fsLevelNow}
+        notes={draft ? undefined : saved}
+        draft={draft}
+        draftTarget="fs"
+        draftId="fs"
+        draftNotes={draft ? notes : undefined}
+        onDraft={setDraft}
+        onEdit={() => { setDraft(first); setLast('编辑文件系统级设置') }}
+        onSave={() => setLast('保存文件系统级设置')}
+        onCancel={() => { setDraft(undefined); setLast('取消') }}
+        onNewBinding={no('新建绑定')}
+        onMove={no('调整顺序')}
+        onNewReplicaRequirement={no('新建副本要求')}
+        onNewReplicaRequirementFor={no('新建副本要求')}
+        onEditReplicaRequirement={no('编辑副本要求')}
+        onReplicaRequirementDraft={no('编辑副本要求')}
+        onSaveReplicaRequirement={no('保存副本要求')}
+        onCancelReplicaRequirement={no('取消')}
+        onEditRules={no('编辑新文件规则')}
+        onApplyRules={no('对已有文件应用')}
+        onDeleteRules={no('删除规则')}
+        onReattachRules={no('重新设到别的目录')}
       />
     </Framed>
   )

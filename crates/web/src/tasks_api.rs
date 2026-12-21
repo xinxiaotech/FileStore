@@ -112,8 +112,13 @@ fn execute(
             let r = layer.reconcile().map_err(e)?;
             (
                 format!(
-                    "调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}",
-                    r.checked, r.copied, r.removed, r.unsatisfied, r.failed
+                    "调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                    r.checked,
+                    r.copied,
+                    r.removed,
+                    r.unsatisfied,
+                    r.failed,
+                    r.protected_note()
                 ),
                 None,
             )

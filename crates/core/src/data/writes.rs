@@ -1,0 +1,576 @@
+//! 写入一个新 object 的各份副本：同时发起，够了就回报，其余在后台继续。
+//!
+//! 刷出同时发起写策略挑出的那几份副本，写成的副本按计数键算达到保底份数时就继续往下走
+//! （回报完成），其余已经发起的写在各自的线程里继续，数据留在内存里直到它们结束。
+//! 一份写结束时，看它所属的那次刷出走到了哪一步：
+//!
+//! - 还没有提交：记在这个 object 名下，提交时一起写进副本表；
+//! - 已经提交：自己在一个事务里撤销待删除登记、写进副本表，和调和器复制副本的提交一样，
+//!   object 已经不在或登记已经失效时什么都不记；
+//! - 失败或放弃了：什么都不记，待删除表里的登记到期后由回收删掉文件。
+//!
+//! 进程在后台的写结束之前退出，等同于最后一种：副本表里没有它，文件由登记兜底回收，
+//! 缺的副本由调和器补。所以副本表里的每一行都对应一份完整写下的文件。
+//!
+//! 写得比登记的租约还久时，登记可能已经被回收用掉，而文件这时才写下。所以写成了却没有
+//! 记成副本的，都确认待删除表里有它的登记，没有就补一条，不留下没有记录的文件。
+//!
+//! 加锁顺序：blob 的 `gate`、`state`，然后 object 的写状态（[`ObjectWrites`]），然后元数据库。
+//! 写线程只用 object 的写状态和元数据库，并且不同时持有两者。[`Background`] 的锁在最里层，
+//! 持有它时不再拿别的锁。
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use rusqlite::{OptionalExtension, params};
+
+use super::DataError;
+use crate::meta::Meta;
+use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
+
+/// 一份写成的副本：所在的存储位置，以及缓存副本的到期时间（持久副本是 `None`）。
+pub(crate) type Written = (LocationId, Option<i64>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// 所属的刷出还没有提交。
+    Open,
+    Committed,
+    /// 所属的刷出失败或放弃了。
+    Abandoned,
+}
+
+pub(crate) struct WritesState {
+    phase: Phase,
+    /// 已经发起、还没结束的写。
+    in_flight: usize,
+    /// 写成了、等提交时写进副本表的副本。
+    done: Vec<Written>,
+    failed: Vec<(LocationId, StorageError)>,
+}
+
+/// 一个新 object 的各份写入的进展，刷出和写线程共用。
+pub(crate) struct ObjectWrites {
+    object: ObjectId,
+    state: Mutex<WritesState>,
+    changed: Condvar,
+}
+
+/// 等待之后看到的进展。
+pub(crate) struct Progress {
+    pub done: Vec<Written>,
+    pub failed: Vec<(LocationId, StorageError)>,
+}
+
+impl ObjectWrites {
+    pub(crate) fn new(object: ObjectId) -> Self {
+        Self {
+            object,
+            state: Mutex::new(WritesState {
+                phase: Phase::Open,
+                in_flight: 0,
+                done: Vec::new(),
+                failed: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// 一份写结束了。按所属刷出的进展决定怎么记（见模块说明）。
+    fn finished(
+        &self,
+        meta: &Meta,
+        loc: LocationId,
+        expire_at: Option<i64>,
+        result: Result<(), StorageError>,
+    ) {
+        let late = {
+            let mut st = self.state.lock().unwrap();
+            st.in_flight -= 1;
+            match (st.phase, result) {
+                (Phase::Open, Ok(())) => {
+                    st.done.push((loc, expire_at));
+                    None
+                }
+                (Phase::Open, Err(e)) => {
+                    st.failed.push((loc, e));
+                    None
+                }
+                (Phase::Committed, Ok(())) => Some(true),
+                (Phase::Abandoned, Ok(())) => Some(false),
+                // 写失败的：登记留在待删除表里，到期后回收。
+                (Phase::Committed | Phase::Abandoned, Err(_)) => None,
+            }
+        };
+        self.changed.notify_all();
+        if let Some(committed) = late {
+            // 元数据库出错时什么都没记：文件由登记兜底回收，缺的副本由调和器补。
+            let _ = record_late_write(meta, self.object, loc, expire_at, committed);
+        }
+    }
+
+    /// 等到写成的副本让 `enough` 满意，或者发起的写都结束了。
+    pub(crate) fn wait(&self, enough: impl Fn(&[Written]) -> bool) -> Progress {
+        let mut st = self.state.lock().unwrap();
+        while st.in_flight > 0 && !enough(&st.done) {
+            st = self.changed.wait(st).unwrap();
+        }
+        Progress {
+            done: st.done.clone(),
+            failed: st.failed.clone(),
+        }
+    }
+
+    /// 所属的刷出不会提交了。已经提交的不受影响。
+    pub(crate) fn abandon(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st.phase == Phase::Open {
+            st.phase = Phase::Abandoned;
+        }
+    }
+}
+
+/// 提交一批刚写好的 object 期间持有它们的写状态：这期间结束的写要等提交有了结果，
+/// 才知道是记进这次提交、自己补记，还是不记。
+pub(crate) struct Committing<'a> {
+    guards: Vec<MutexGuard<'a, WritesState>>,
+    committed: bool,
+}
+
+impl<'a> Committing<'a> {
+    pub(crate) fn begin(writes: impl Iterator<Item = &'a ObjectWrites>) -> Self {
+        Self {
+            guards: writes.map(|w| w.state.lock().unwrap()).collect(),
+            committed: false,
+        }
+    }
+
+    /// 第 `i` 个 object 到现在为止写成的副本：提交要把它们写进副本表。
+    pub(crate) fn written(&self, i: usize) -> &[Written] {
+        &self.guards[i].done
+    }
+
+    /// 提交有了结果。没有调用它就丢弃（中途出错返回）时按没有提交算。
+    pub(crate) fn finish(mut self, committed: bool) {
+        self.committed = committed;
+    }
+}
+
+impl Drop for Committing<'_> {
+    fn drop(&mut self) {
+        for st in &mut self.guards {
+            st.phase = if self.committed {
+                Phase::Committed
+            } else {
+                Phase::Abandoned
+            };
+            st.done.clear();
+        }
+    }
+}
+
+/// 所属的刷出有了结果之后才写完的一份：记成副本，或者留给回收。返回是否记成了副本。
+///
+/// 所属的刷出提交了（`committed`）、object 还在、它的登记还在并且没有被回收认领时，撤销登记、
+/// 写进副本表。否则不记成副本（刷出放弃了，object 已被整理或删除，登记被回收认领或者过了
+/// 租约已经被回收用掉）；这时副本表里没有它的话，确认待删除表里有它的登记，让回收删掉文件。
+fn record_late_write(
+    meta: &Meta,
+    object: ObjectId,
+    loc: LocationId,
+    expire_at: Option<i64>,
+    committed: bool,
+) -> Result<bool, DataError> {
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        let key = params![object.0.as_slice(), loc.0.as_slice()];
+        let alive: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM object WHERE object_id=?1",
+                params![object.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let recorded = committed
+            && alive.is_some()
+            && tx.execute(
+                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
+                key,
+            )? > 0;
+        if recorded {
+            tx.execute(
+                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
+                params![object.0.as_slice(), loc.0.as_slice(), expire_at],
+            )?;
+        } else {
+            // 调和器可能已经把同一份文件记成了副本：那就不是要删的文件。
+            let is_replica: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
+                    key,
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if is_replica.is_none() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 0)",
+                    key,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(recorded)
+    })
+}
+
+#[derive(Default)]
+struct BackgroundState {
+    /// 在自己的线程里、还没结束的写。
+    writing: BTreeSet<(LocationId, ObjectId)>,
+    /// 为回报之后可能还在写的副本留在内存里的数据的字节数。
+    bytes: u64,
+}
+
+/// 回报之后还在写的份数到这么多时，新的写入不再留副本在后台写（和内存占满时一样处理）：
+/// object 很小、某个存储位置很慢时，内存上限拦不住线程越积越多。
+const MAX_BACKGROUND_WRITES: usize = 64;
+
+/// 所有还没结束的写线程，以及为它们留在内存里的数据量。
+#[derive(Default)]
+pub(crate) struct Background {
+    state: Mutex<BackgroundState>,
+    idle: Condvar,
+}
+
+impl Background {
+    /// 还有写入没结束的存储位置。
+    pub(crate) fn busy(&self) -> BTreeSet<LocationId> {
+        let st = self.state.lock().unwrap();
+        st.writing.iter().map(|(loc, _)| *loc).collect()
+    }
+
+    /// 这个 object 往这个存储位置的写是不是还没结束。
+    pub(crate) fn is_writing(&self, object: ObjectId, loc: LocationId) -> bool {
+        self.state.lock().unwrap().writing.contains(&(loc, object))
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.state.lock().unwrap().bytes
+    }
+
+    /// 为一个 object 的数据占 `len` 字节的额度；加上它会超过 `cap`、或者还没结束的写
+    /// 已经太多时不占，返回 `None`。
+    pub(crate) fn reserve(self: &Arc<Self>, len: u64, cap: u64) -> Option<Reservation> {
+        let mut st = self.state.lock().unwrap();
+        if st.bytes.saturating_add(len) > cap || st.writing.len() >= MAX_BACKGROUND_WRITES {
+            return None;
+        }
+        st.bytes += len;
+        Some(Reservation {
+            background: self.clone(),
+            bytes: len,
+        })
+    }
+
+    /// 等所有写线程结束（包括它们补记副本）。
+    pub(crate) fn wait_idle(&self) {
+        let mut st = self.state.lock().unwrap();
+        while !st.writing.is_empty() {
+            st = self.idle.wait(st).unwrap();
+        }
+    }
+}
+
+/// 占着的额度，丢弃时归还。和数据放在一起，数据释放时额度一起还。
+pub(crate) struct Reservation {
+    background: Arc<Background>,
+    bytes: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.background.state.lock().unwrap().bytes -= self.bytes;
+    }
+}
+
+/// 写线程共用的一份数据。最后一个用它的线程结束时释放，占着的额度随之归还。
+pub(crate) struct Payload {
+    data: Box<[u8]>,
+    _reservation: Option<Reservation>,
+}
+
+/// 要发起的一份写。
+pub(crate) struct WriteJob {
+    pub loc: LocationId,
+    pub expire_at: Option<i64>,
+    /// `None`：这个存储位置刚被卸下，按写失败算。
+    pub store: Option<Arc<dyn ObjectStore>>,
+}
+
+/// 写线程结束时（正常返回、驱动崩溃、线程没能启动）都要报告结果，否则刷出会一直等。
+struct Finish {
+    writes: Arc<ObjectWrites>,
+    background: Arc<Background>,
+    meta: Arc<Meta>,
+    loc: LocationId,
+    expire_at: Option<i64>,
+    result: Option<Result<(), StorageError>>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err(StorageError::Transient("写入没有正常结束".into())));
+        self.writes
+            .finished(&self.meta, self.loc, self.expire_at, result);
+        let mut st = self.background.state.lock().unwrap();
+        st.writing.remove(&(self.loc, self.writes.object));
+        drop(st);
+        self.background.idle.notify_all();
+    }
+}
+
+/// 写一个存储位置；没有接入的按不可用算。
+fn put(
+    store: &Option<Arc<dyn ObjectStore>>,
+    object: ObjectId,
+    data: &[u8],
+) -> Result<(), StorageError> {
+    match store {
+        Some(s) => s.put(object, data),
+        None => Err(StorageError::Unavailable),
+    }
+}
+
+/// 发起一批写（调用方已经为每一份在待删除表里登记）。
+///
+/// 只有一份时就在当前线程里写完再返回。多份时各自一个线程，立刻返回，之后用
+/// [`ObjectWrites::wait`] 等；数据拷贝一份由这些线程共用（`shared`，同一个 object 的几批写
+/// 用同一份），`reservation` 是为它占的额度。
+pub(crate) fn start(
+    writes: &Arc<ObjectWrites>,
+    background: &Arc<Background>,
+    meta: &Arc<Meta>,
+    jobs: Vec<WriteJob>,
+    data: &[u8],
+    shared: &mut Option<Arc<Payload>>,
+    reservation: Option<Reservation>,
+) {
+    writes.state.lock().unwrap().in_flight += jobs.len();
+    if let [job] = jobs.as_slice() {
+        let result = put(&job.store, writes.object, data);
+        writes.finished(meta, job.loc, job.expire_at, result);
+        return;
+    }
+    let payload = shared
+        .get_or_insert_with(|| {
+            Arc::new(Payload {
+                data: data.into(),
+                _reservation: reservation,
+            })
+        })
+        .clone();
+    for job in jobs {
+        background
+            .state
+            .lock()
+            .unwrap()
+            .writing
+            .insert((job.loc, writes.object));
+        let finish = Finish {
+            writes: writes.clone(),
+            background: background.clone(),
+            meta: meta.clone(),
+            loc: job.loc,
+            expire_at: job.expire_at,
+            result: None,
+        };
+        let payload = payload.clone();
+        let object = writes.object;
+        // 线程没能启动时闭包被丢弃，`finish` 照样报告失败。
+        let _ = std::thread::Builder::new()
+            .name("filestore-write".into())
+            .spawn(move || {
+                let mut finish = finish;
+                let result = put(&job.store, object, &payload.data);
+                // 先放开数据再报告：等到“没有写线程了”的人看到的是内存已经归还。
+                drop(payload);
+                finish.result = Some(result);
+                drop(finish);
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(n: u8) -> ObjectId {
+        ObjectId([n; 16])
+    }
+
+    fn lid(n: u8) -> LocationId {
+        LocationId([n; 16])
+    }
+
+    fn meta_with_object(object: ObjectId, registered_at: &[LocationId]) -> Arc<Meta> {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        meta.with(|c| {
+            c.execute(
+                "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
+                 VALUES(?1, 3, 3, 0, 'none', NULL, 3)",
+                params![object.0.as_slice()],
+            )?;
+            for loc in registered_at {
+                c.execute(
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 99, 0)",
+                    params![object.0.as_slice(), loc.0.as_slice()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        meta
+    }
+
+    fn count(meta: &Meta, table: &str) -> i64 {
+        meta.with(|c| Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    /// 发起了 `n` 份写、还一份都没结束的 object。
+    fn in_flight(object: ObjectId, n: usize) -> ObjectWrites {
+        let w = ObjectWrites::new(object);
+        w.state.lock().unwrap().in_flight = n;
+        w
+    }
+
+    #[test]
+    fn a_write_that_ends_before_the_commit_is_handed_to_the_commit() {
+        let meta = meta_with_object(oid(1), &[lid(1), lid(2)]);
+        let w = in_flight(oid(1), 2);
+        w.finished(&meta, lid(1), None, Ok(()));
+        w.finished(&meta, lid(2), Some(7), Err(StorageError::NoSpace));
+        // 它自己不动元数据库。
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
+        let p = w.wait(|_| false);
+        assert_eq!(p.done, vec![(lid(1), None)]);
+        assert_eq!(p.failed, vec![(lid(2), StorageError::NoSpace)]);
+        let committing = Committing::begin([&w].into_iter());
+        assert_eq!(committing.written(0), &[(lid(1), None)]);
+    }
+
+    #[test]
+    fn a_write_that_ends_after_the_commit_records_its_own_replica() {
+        let meta = meta_with_object(oid(1), &[lid(1), lid(2)]);
+        let w = in_flight(oid(1), 2);
+        Committing::begin([&w].into_iter()).finish(true);
+        w.finished(&meta, lid(1), Some(42), Ok(()));
+        let expire: Option<i64> = meta
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT expire_at FROM replica WHERE location_id=?1",
+                    params![lid(1).0.as_slice()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(expire, Some(42));
+        // 它的登记撤销了；另一份写失败，登记留着等回收。
+        w.finished(&meta, lid(2), None, Err(StorageError::Unavailable));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (1, 1));
+    }
+
+    #[test]
+    fn a_late_write_records_nothing_without_its_registration_or_its_object() {
+        // 登记已经被回收认领：文件随时会被删，不能记成副本。
+        let meta = meta_with_object(oid(1), &[lid(1)]);
+        meta.with(|c| Ok(c.execute("UPDATE gc_queue SET claimed=1", [])?))
+            .unwrap();
+        let w = in_flight(oid(1), 3);
+        Committing::begin([&w].into_iter()).finish(true);
+        w.finished(&meta, lid(1), None, Ok(()));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 1));
+        // 登记已经不在（写得比租约还久，回收来过了）：文件是这之后才写下的，补一条登记。
+        w.finished(&meta, lid(2), None, Ok(()));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
+        // 登记不在是因为调和器已经把这份文件记成了副本：不能再登记删除。
+        meta.with(|c| {
+            Ok(c.execute(
+                "INSERT INTO replica(object_id, location_id) VALUES(?1, ?2)",
+                params![oid(1).0.as_slice(), lid(3).0.as_slice()],
+            )?)
+        })
+        .unwrap();
+        w.finished(&meta, lid(3), None, Ok(()));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (1, 2));
+
+        // object 已经被整理或删除：登记留给回收。
+        let meta = meta_with_object(oid(2), &[lid(1)]);
+        meta.with(|c| Ok(c.execute("DELETE FROM object", [])?))
+            .unwrap();
+        let w = in_flight(oid(2), 1);
+        Committing::begin([&w].into_iter()).finish(true);
+        w.finished(&meta, lid(1), None, Ok(()));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 1));
+    }
+
+    #[test]
+    fn writes_of_an_abandoned_flush_record_nothing() {
+        let meta = meta_with_object(oid(1), &[lid(1), lid(2), lid(3)]);
+        // 提交没有成功。
+        let w = in_flight(oid(1), 1);
+        Committing::begin([&w].into_iter()).finish(false);
+        w.finished(&meta, lid(1), None, Ok(()));
+        // 提交中途出错返回，没来得及说结果。
+        let w = in_flight(oid(1), 1);
+        drop(Committing::begin([&w].into_iter()));
+        w.finished(&meta, lid(2), None, Ok(()));
+        // 还没走到提交就放弃了。
+        let w = in_flight(oid(1), 1);
+        w.abandon();
+        w.finished(&meta, lid(3), None, Ok(()));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 3));
+        // 放弃的刷出，登记又过了租约被回收用掉：晚写下的文件补一条登记。
+        let w = in_flight(oid(1), 2);
+        w.abandon();
+        w.finished(&meta, lid(4), None, Ok(()));
+        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 4));
+        // 写失败的没有留下文件，不用登记。
+        w.finished(&meta, lid(5), None, Err(StorageError::Unavailable));
+        assert_eq!(count(&meta, "gc_queue"), 4);
+        // 放弃不会改掉已经提交的。
+        let w = in_flight(oid(1), 1);
+        Committing::begin([&w].into_iter()).finish(true);
+        w.abandon();
+        w.finished(&meta, lid(1), None, Ok(()));
+        assert_eq!(count(&meta, "replica"), 1);
+    }
+
+    #[test]
+    fn the_reservation_is_refused_past_the_cap_and_returned_when_dropped() {
+        let bg = Arc::new(Background::default());
+        let a = bg.reserve(6, 10).unwrap();
+        assert!(bg.reserve(6, 10).is_none());
+        let b = bg.reserve(4, 10).unwrap();
+        assert_eq!(bg.bytes(), 10);
+        drop(a);
+        assert_eq!(bg.bytes(), 4);
+        drop(b);
+        assert_eq!(bg.bytes(), 0);
+        // 上限为零：什么都不留。
+        assert!(bg.reserve(1, 0).is_none());
+        // 还没结束的写太多时也不占。
+        {
+            let mut st = bg.state.lock().unwrap();
+            for n in 0..MAX_BACKGROUND_WRITES {
+                st.writing.insert((lid(1), ObjectId([n as u8; 16])));
+            }
+        }
+        assert!(bg.reserve(1, 10).is_none());
+        bg.state.lock().unwrap().writing.pop_first();
+        assert!(bg.reserve(1, 10).is_some());
+    }
+}

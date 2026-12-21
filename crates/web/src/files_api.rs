@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use filestore_core::data::{
-    BlobId, PlacementStatus, Readable, ReplicaCheck, TileCheck, VerifyPhase, VerifyReport,
+    BlobId, MinCopiesStatus, PlacementStatus, Readable, ReplicaCheck, TileCheck, VerifyPhase,
+    VerifyReport,
 };
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
@@ -76,6 +77,7 @@ fn readable_name(r: Readable) -> &'static str {
 /// 一个文件的副本状况，按它最差的 object 算。状态从重到轻：
 /// `unreadable` 全都读不到；`partly-unreadable` 一部分读不到；`cache-only` 有数据还没有持久副本；
 /// `partial` 持久副本不够；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
+/// `min_copies` 是保底份数：要求几份、按计数键算现在有几份、其中几份是缓存副本。
 fn health_json(p: &PlacementStatus, names: &Names) -> String {
     let need: usize = p.clauses.iter().map(|c| c.needed).sum();
     let have: usize = p.clauses.iter().map(|c| c.have.min(c.needed)).sum();
@@ -105,7 +107,22 @@ fn health_json(p: &PlacementStatus, names: &Names) -> String {
                     .collect(),
             ),
         ),
+        ("min_copies", min_copies_json(&p.min_copies, false)),
     ])
+}
+
+/// 保底份数的达成情况。`with_key` 时带上计数键（按存储位置数时是 `null`）。
+fn min_copies_json(m: &MinCopiesStatus, with_key: bool) -> String {
+    let mut fields = vec![("required", m.required.to_string())];
+    if with_key {
+        fields.push((
+            "count_by",
+            m.count_by.as_deref().map_or("null".into(), json::string),
+        ));
+    }
+    fields.push(("have", m.have.to_string()));
+    fields.push(("cache", m.cache.to_string()));
+    json::object(&fields)
 }
 
 /// 普通文件的放置状态；不是普通文件、或查不出来时是 `None`。
@@ -253,6 +270,11 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
                 "cache_only_object_count",
                 p.cache_only_object_count.to_string(),
             ),
+            (
+                "protected_cache_object_count",
+                p.protected_cache_object_count.to_string(),
+            ),
+            ("min_copies", min_copies_json(&p.min_copies, true)),
             ("clauses", json::array(clauses)),
             ("replicas", json::array(replicas)),
         ]);
