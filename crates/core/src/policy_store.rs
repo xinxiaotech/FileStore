@@ -260,12 +260,19 @@ pub fn describe(meta: &Meta) -> Result<String, DataError> {
     Ok(load(meta)?.describe())
 }
 
-/// 修改策略：把 `change` 叠到当前设置上，核对整体是否合理，合理才在一个事务里写下。
-/// 不合理时什么都不改。返回改完的设置。
-pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
+/// 试着修改：把 `change` 叠到当前设置上，核对整体是否合理，返回改完会是什么样，不写下。
+/// 界面在保存之前用它给出提示。
+pub fn preview(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     let mut s = load(meta)?;
     s.apply(change);
     s.validate()?;
+    Ok(s)
+}
+
+/// 修改策略：把 `change` 叠到当前设置上，核对整体是否合理，合理才在一个事务里写下。
+/// 不合理时什么都不改。返回改完的设置。
+pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
+    let s = preview(meta, change)?;
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
     let values = [
         s.copies.to_string(),

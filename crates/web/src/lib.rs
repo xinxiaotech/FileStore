@@ -644,6 +644,8 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
 /// `concurrent_copies`（非负整数或 `all`）、`read_cache`、`write_cache`（`标签=值`，空串表示不用）、
 /// `cache_ttl`（秒）。回应里的 `warnings` 是按现有存储位置看得出的矛盾和需要知道的后果。
 fn policy(svc: &Services, req: &Request) -> R {
+    // 带 `check=1`：只核对、算出提示，不保存。
+    let mut previewed = None;
     if req.method == "POST" {
         let text = |key: &str| req.query.get(key).cloned();
         let number = |key: &str, what: &str| -> Result<Option<usize>, (u16, String)> {
@@ -673,9 +675,16 @@ fn policy(svc: &Services, req: &Request) -> R {
                 .map(|v| v.parse().map_err(|_| bad("缓存有效期要是秒数")))
                 .transpose()?,
         };
-        policy_store::update(&svc.meta, &change).map_err(fs_err)?;
+        if req.query.get("check").is_some_and(|v| v == "1") {
+            previewed = Some(policy_store::preview(&svc.meta, &change).map_err(fs_err)?);
+        } else {
+            policy_store::update(&svc.meta, &change).map_err(fs_err)?;
+        }
     }
-    let s = policy_store::load(&svc.meta).map_err(fs_err)?;
+    let s = match previewed {
+        Some(s) => s,
+        None => policy_store::load(&svc.meta).map_err(fs_err)?,
+    };
     let opt = |v: &Option<String>| v.as_deref().map_or("null".into(), json::string);
     let warnings = policy_store::warnings(&s.policy(), &svc.live.locations())
         .iter()

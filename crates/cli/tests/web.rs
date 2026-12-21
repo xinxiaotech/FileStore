@@ -473,6 +473,20 @@ fn browse_upload_download_delete_and_guard_rails() {
             && pol.contains("\"write_cache\":\"tier=ssd\""),
         "{pol}"
     );
+    // 只核对、不保存：回应是改完会是什么样和提示，再读还是原来的。
+    let (c, pol) = http(&addr, "POST", "/api/policy?check=1&min_copies=3", &[X], b"");
+    let pol = String::from_utf8(pol).unwrap();
+    assert_eq!(c, 200, "{pol}");
+    assert!(
+        pol.contains("\"min_copies\":3") && pol.contains("\"code\":\"min_copies_unreachable\""),
+        "{pol}"
+    );
+    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
+    assert!(String::from_utf8(pol).unwrap().contains("\"min_copies\":2"));
+    assert_eq!(
+        http(&addr, "POST", "/api/policy?check=1&copies=0", &[X], b"").0,
+        400
+    );
     // 保存时指出看得出的矛盾：两个存储位置凑不出 3 份；保存仍然成功，回应里带着提示。
     let (c, pol) = http(&addr, "POST", "/api/policy?min_copies=3", &[X], b"");
     let pol = String::from_utf8(pol).unwrap();
