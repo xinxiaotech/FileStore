@@ -1,23 +1,36 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, getEvents, getQuarantine, getTasks, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, getEvents, getQuarantine, getTasks, nextRun, startTask, type FinishedTaskInfo, type MaintainTask, type RunningTaskInfo, type ScheduledTaskInfo, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
-import { dateTime, size } from '../format'
+import { dateTime, size, span } from '../format'
 import { useLoad } from '../hooks'
 import { summarize, type MaintainAction, type RunningTask, type TasksData } from '../model/tasks'
 import { navigate } from '../route'
 import { DeleteQuarantinedDialog, TasksView } from '../views/TasksView'
 
-/** 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮。 */
-const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction }> = {
-  check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check' },
-  repair: { name: '检查并修复', desc: '逐个副本核对，隔离另有好副本的有问题的副本' },
-  reconcile: { name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', action: 'replan' },
-  reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim' },
-  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本' },
+/**
+ * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
+ * auto 是常驻进程自己发起时的名字和说明（every 是它多久做一次）。
+ */
+const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string; auto?: { name: string; desc: (every: string) => string } }> = {
+  check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
+  repair: { name: '检查并修复', desc: '逐个副本核对，隔离另有好副本的有问题的副本', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
+  reconcile: {
+    name: '重新规划',
+    desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的',
+    action: 'replan',
+    unit: (d, t) => `已调和 ${d} / ${t} 个 object`,
+    auto: { name: '调和', desc: (every) => `常驻进程自己发起（存储位置状态有变化时，另外每 ${every}一次）：补缺的副本，满足后清多余的` },
+  },
+  reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: { name: '回收', desc: (every) => `常驻进程每 ${every}一次：物理删除已到期的旧数据` } },
+  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份过期的缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次：移走过期的缓存副本` } },
 }
+
+/** 任务在页面上的名字：常驻进程自己发起的调和叫“调和”，手动开始的叫“重新规划”。 */
+const taskName = (task: MaintainTask, origin: 'manual' | 'auto') => (origin === 'auto' && TASKS[task].auto?.name) || TASKS[task].name
+
 
 const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile' }
 
@@ -27,14 +40,15 @@ const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check',
  */
 const mine = new Set<number>()
 
-function toRunning(t: RunningTaskInfo): RunningTask {
+function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningTask {
   const about = TASKS[t.task]
+  const every = scheduled.find((s) => s.task === t.task)?.every
   return {
     id: String(t.id),
-    name: about.name,
-    desc: about.desc,
+    name: taskName(t.task, t.origin),
+    desc: t.origin === 'auto' && about.auto && every != null ? about.auto.desc(span(every)) : about.desc,
     percent: t.total > 0 ? (t.done / t.total) * 100 : null,
-    state: t.total > 0 ? `已核对 ${t.done.toLocaleString()} / ${t.total.toLocaleString()} 份副本` : `进行中，${dateTime(t.startedAt)} 开始`,
+    state: t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
     paused: false,
     cancellable: t.cancellable,
     cancelling: t.cancelling,
@@ -85,7 +99,7 @@ export function TasksPage() {
   const [starting, setStarting] = useState<MaintainAction[]>([])
 
   const report = (t: FinishedTaskInfo) => {
-    const name = TASKS[t.task].name
+    const name = taskName(t.task, t.origin)
     if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
     else app.notify('ok', t.cancelled ? `${name}：${t.message}` : `${name}完成。${t.message}`)
   }
@@ -106,10 +120,10 @@ export function TasksPage() {
   const last = list?.lastCheck
   const data: TasksData = {
     // 任务列表读到之前不给，免得先闪一下“没有进行中的任务”。
-    running: list?.running.map(toRunning),
-    manualOnly: true,
+    running: list?.running.map((t) => toRunning(t, list.scheduled)),
     queued: 0,
-    idle: [],
+    // 常驻进程定期做、现在没在做的任务，各一句下次什么时候做。
+    idle: (list?.scheduled ?? []).filter((s) => !list?.running.some((t) => t.task === s.task)).map((s) => `${taskName(s.task, 'auto')}：${nextRun(s, app.now)}`),
     repairPaused: [],
     events: events.data,
     // 读到之前（或读不到时）当作没有，不显示这一块。

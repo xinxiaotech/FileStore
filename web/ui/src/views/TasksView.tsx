@@ -6,7 +6,7 @@ import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending 
 export interface TasksViewProps {
   data: TasksData
   now: number
-  /** 正在执行的手动操作：它们的按钮不能再点，免得重复提交；进度看“后台任务”。 */
+  /** 正在执行的操作（手动开始的，或常驻进程自己发起的同种任务）：它们的按钮不能再点，免得重复提交或撞上；进度看“后台任务”。 */
   busy?: MaintainAction[]
   onTask: (id: string, action: 'pause' | 'limit' | 'cancel') => void
   onPauseAll: () => void
@@ -27,7 +27,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 ]
 
 /** 手动操作执行中，按钮上的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
-const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在重新规划…', reclaim: '正在回收…', check: '正在检查…' }
+const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在调和…', reclaim: '正在回收…', check: '正在检查…' }
 
 export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
   const c = d.check
@@ -45,12 +45,12 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
-        <Pending state="待决定">是否能手动触发</Pending>
         {run('replan', '重新规划')}
+        <Pending state="未实现">手动整理</Pending>
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="待设计">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
+        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="未实现">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
@@ -71,7 +71,6 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
               {running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
             </div>
           )}
-          {d.manualOnly && <div className="row" style={{ paddingTop: 8 }}><span className="muted">上面只有在这一页手动开始的任务。常驻进程自己发起的调和、排空、整理的进度</span>{todo}</div>}
           {d.events && (
             <div className="sep stack" style={{ gap: 6, marginTop: 12 }}>
               <span className="muted">最近的后台事件（常驻进程启动以来，新的在前）</span>
