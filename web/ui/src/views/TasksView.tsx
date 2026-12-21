@@ -11,7 +11,9 @@ export interface TasksViewProps {
   busy?: MaintainAction[]
   /** 手动开始、排在同组的任务后面的操作：按钮不能再点，显示“已排队”（再点也只是并进排着的那一次）。 */
   queuedActions?: MaintainAction[]
+  /** 对一个任务：暂停或继续（按它现在暂停着没有）、限速（弹出对话框由调用方做）、取消。 */
   onTask: (id: string, action: 'pause' | 'limit' | 'cancel') => void
+  /** 全部暂停；都暂停着时是全部继续。 */
   onPauseAll: () => void
   onMaintain: (what: MaintainAction) => void
   /** 删除被隔离的副本：选中的几份，或者 all（全部，包括没有列出的）。要先确认，确认对话框由调用方弹出。 */
@@ -50,15 +52,15 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="未实现">暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
+        <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>{running.length > 0 && running.every((t) => t.paused) ? '全部继续' : '全部暂停'}</button>}>
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
-              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.paused ? '已暂停' : t.state}</div></div>
+              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.paused ? `已暂停：停在两份之间，点“继续”接着做 · ${t.state}` : t.state}</div></div>
               <div className="row" style={{ gap: 6 }}>
                 {t.cancellable && <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'cancel')}>取消</button>}
-                <button type="button" className="btn small" onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>
-                <button type="button" className="btn small" onClick={() => onTask(t.id, 'limit')}>限速</button>
+                <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>
+                {t.limitable !== false && <button type="button" className="btn small" onClick={() => onTask(t.id, 'limit')}>限速</button>}
               </div>
             </div>
           ))}
@@ -286,6 +288,41 @@ export function PeriodicCheckDialog(p: { setting: CheckEvery | null; builtin: Ch
     </Dialog>
   )
 }
+
+/**
+ * 设置一种任务的限速：每秒最多读写多少 MiB，或者不限。限速按任务种类记在文件系统的设置里，
+ * 以后的同种任务也按它；前台的读写不受限。onSave 的 null 是不限。
+ */
+export function TaskLimitDialog(p: { kindName: string; limit: number | null; busy?: boolean; error?: string; onCancel: () => void; onSave: (bytesPerSec: number | null) => void }) {
+  const [limited, setLimited] = useState(p.limit != null)
+  const [mib, setMib] = useState<number | null>(p.limit != null ? Math.max(1, Math.round(p.limit / MiB)) : 20)
+  const name = useId()
+  const valid = !limited || (mib != null && Number.isInteger(mib) && mib >= 1)
+  return (
+    <Dialog
+      title={`${p.kindName}的限速`}
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn primary" disabled={!valid || p.busy} onClick={() => p.onSave(limited ? (mib ?? 1) * MiB : null)}>{p.busy ? '正在保存…' : '保存'}</button>
+        </>
+      }
+    >
+      <span className="muted">{`限速按任务种类记在文件系统的设置里：进行中的${p.kindName}马上按它读写，以后的${p.kindName}也一样，常驻进程重启后仍然有效。前台的读写（打开文件、上传、挂载）不受限。`}</span>
+      <div role="radiogroup" aria-label={`${p.kindName}的限速`}>
+        <label className="radio"><input type="radio" name={name} checked={!limited} onChange={() => setLimited(false)} /><span>不限速</span></label>
+        <label className="radio"><input type="radio" name={name} checked={limited} onChange={() => setLimited(true)} /><span>限速</span></label>
+        {limited && (
+          <div className="row" style={{ alignItems: 'center', gap: 8, margin: '4px 0 8px 28px' }}>每秒最多<NumberBox label="每秒最多读写（MiB）" width={72} min={1} value={mib} onChange={setMib} />MiB</div>
+        )}
+      </div>
+      <span className="muted">算的是这个任务从存储位置读出和写入的数据量（复制一份要先读后写，算两次）；按份停顿，一份很大时会先超出、再多停一会儿。</span>
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
+  )
+}
+
+const MiB = 1024 * 1024
 
 /** 后台事件最多列出这么多条。 */
 const EVENTS_SHOWN = 12

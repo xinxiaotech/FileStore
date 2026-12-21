@@ -8,6 +8,25 @@ mod types;
 
 pub use error::StorageError;
 
+/// 每个线程经存储管理器读写了多少字节：后台任务在自己的线程里执行，靠它按任务限速。
+pub mod meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// 记下这个线程读写了 `n` 字节。
+    pub fn add(n: u64) {
+        BYTES.with(|b| b.set(b.get().saturating_add(n)));
+    }
+
+    /// 这个线程上次取走之后读写的字节数，取走后清零。
+    pub fn take() -> u64 {
+        BYTES.with(|b| b.replace(0))
+    }
+}
+
 /// 目录正被另一个实例（运行中的 serve 或 mount）独占时的说明，调用方靠它认出这种情况。
 pub const BUSY: &str = "目录已被另一个实例占用";
 

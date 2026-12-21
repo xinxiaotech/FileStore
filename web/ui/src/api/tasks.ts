@@ -22,6 +22,12 @@ export interface RunningTaskInfo {
   total: number
   cancellable: boolean
   cancelling: boolean
+  /** 暂停着：在两份之间等着，继续之后接着做。 */
+  paused: boolean
+  /** 限速（每秒字节数），null 是不限。 */
+  limit: number | null
+  /** 已经读写的字节数。 */
+  moved: number
 }
 
 /** 手动开始、排在同组的任务后面的任务。 */
@@ -91,6 +97,10 @@ export interface TaskList {
   lastCheck: LastCheckInfo | null
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPauseInfo[]
+  /** 设了限速的任务种类：每秒最多读写的字节数。 */
+  limits: { task: MaintainTask; bytesPerSec: number }[]
+  /** 调和被暂停时副本不足的 object 数；没有暂停的调和时是 null。 */
+  reconcilePausedShort: number | null
 }
 
 export const getTasks = () => get<TaskList>('/api/tasks')
@@ -128,6 +138,18 @@ export const taskGroup = (task: MaintainTask) => (['check', 'resume-repair', 're
 
 /** 要求一个进行中的任务停下，或者取消一个排着的任务；各种任务都能取消，在两份之间停下。 */
 export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })
+
+/** 暂停或继续一个进行中的任务。 */
+export const pauseTask = (id: number, paused: boolean) => post('/api/tasks/pause', paused ? { id, paused: 1 } : { id })
+
+/** 暂停或继续所有进行中的任务。 */
+export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', paused ? { paused: 1 } : {})
+
+/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和淘汰缓存不能限速。 */
+export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
+
+/** 能限速的任务：读写数据的。回收和淘汰缓存只删东西。 */
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'evict'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')

@@ -14,6 +14,8 @@ export interface RunningTask {
   cancellable?: boolean
   /** 已经要求取消，等它停下。 */
   cancelling?: boolean
+  /** 能限速（读写数据的任务；回收和淘汰缓存只删东西）；不给时不显示“限速”。 */
+  limitable?: boolean
 }
 
 /** 手动开始、排在同组的任务后面的任务：等它结束再开始，可以取消。 */

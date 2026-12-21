@@ -6,7 +6,7 @@ use filestore_core::locations;
 use filestore_core::tasks::{Kind, NotRunning, Origin, Status, Submitted, execute};
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, json, need_post, ok, param};
+use crate::{R, Services, bad, flag, json, need_post, ok, param};
 
 /// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
 /// 核对只由常驻进程发起。
@@ -80,6 +80,44 @@ pub(crate) fn cancel(svc: &Services, req: &Request) -> R {
     Ok(ok())
 }
 
+/// 暂停（`paused=1`）或继续（不给 `paused`）一个进行中的任务：它在下一个取消点（两份之间）等着，
+/// 只在这次运行里有效。
+pub(crate) fn pause(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    let id: u64 = param(req, "id")?.parse().map_err(|_| bad("id 要是数字"))?;
+    svc.tasks
+        .pause(id, flag(req, "paused")?)
+        .map_err(|NotRunning| (404, "没有这个进行中的任务（可能已经结束）".into()))?;
+    Ok(ok())
+}
+
+/// 暂停（`paused=1`）或继续（不给 `paused`）所有进行中的任务。
+pub(crate) fn pause_all(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    svc.tasks.pause_all(flag(req, "paused")?);
+    Ok(ok())
+}
+
+/// 设置一种任务的限速：`bytes` 是每秒最多读写的字节数，0 或不给是不限。记在文件系统的设置里，
+/// 进行中的这种任务马上按它限速。回收和淘汰缓存只删东西，不能限速。
+pub(crate) fn limit(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    let kind = Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))?;
+    let bytes = match req.query.get("bytes").filter(|v| !v.is_empty()) {
+        Some(v) => v
+            .parse::<u64>()
+            .map_err(|_| bad("bytes 要是非负整数（每秒字节数）"))?,
+        None => 0,
+    };
+    svc.tasks
+        .set_limit(kind, Some(bytes).filter(|&b| b > 0))
+        .map_err(|e| match e {
+            filestore_core::data::DataError::Invalid(m) => bad(m),
+            e => (500, e.to_string()),
+        })?;
+    Ok(ok())
+}
+
 /// 上一次做完的整体检查的结果（JSON），没有做完过是 `null`；任务页和整体状态都用它。
 pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
     let last = svc.layer.last_check().map_err(|e| (500, e.to_string()))?;
@@ -138,6 +176,9 @@ pub(crate) fn list(svc: &Services) -> R {
                 // 现在各种任务都能取消；字段留着，界面按它决定显示不显示“取消”。
                 ("cancellable", "true".into()),
                 ("cancelling", t.cancelling().to_string()),
+                ("paused", t.paused().to_string()),
+                ("limit", json::opt_u64(t.limit())),
+                ("moved", t.moved().to_string()),
             ])
         })
         .collect();
@@ -187,6 +228,26 @@ pub(crate) fn list(svc: &Services) -> R {
         })
         .collect();
     let last_check = last_check_json(svc)?;
+    // 调和被暂停时，副本不足的 object 有多少（概览据此提醒）；没有暂停的调和时不算（要数全部
+    // object，不在每次刷新时做）。
+    let reconcile_paused = svc
+        .tasks
+        .running()
+        .iter()
+        .any(|t| t.kind == Kind::Reconcile && t.paused());
+    let paused_short = if reconcile_paused {
+        let copies = filestore_core::policy_store::get(&svc.meta)
+            .ok()
+            .and_then(|p| p.expected_placement.first().map(|r| r.count))
+            .map_or(1, |c| match c {
+                filestore_core::placement::Count::N(n) => n,
+                _ => 1,
+            });
+        let v = locations::overview(&svc.meta, copies).map_err(|e| (500, e.to_string()))?;
+        v.under_replicated_count.to_string()
+    } else {
+        "null".into()
+    };
     Ok(Response::json(
         200,
         json::object(&[
@@ -202,6 +263,22 @@ pub(crate) fn list(svc: &Services) -> R {
                     .to_string(),
             ),
             ("last_check", last_check),
+            ("reconcile_paused_short", paused_short),
+            (
+                "limits",
+                json::array(
+                    svc.tasks
+                        .limits()
+                        .iter()
+                        .map(|(k, l)| {
+                            json::object(&[
+                                ("task", json::string(k.name())),
+                                ("bytes_per_sec", l.to_string()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
             ("repair_paused", crate::repair_api::paused_json(svc)?),
         ]),
     ))

@@ -23,6 +23,10 @@ export function OverviewPage() {
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now)]
+  // 调和被暂停，又有副本不足的数据：它们要等调和继续才补。
+  if (tasks?.reconcilePausedShort) {
+    attention.push({ level: 'warn', title: '调和已暂停', detail: `${tasks.reconcilePausedShort.toLocaleString()} 个 object 的副本不足，要等调和继续才会补齐。`, action: { label: '去继续', page: 'tasks' } })
+  }
   if (locations.length === 0) {
     attention.push({ level: 'info', title: '还没有存储位置', detail: '添加一块盘或一个目录后，文件才有地方存放。', action: { label: '添加', page: 'locations' } })
   } else if (locations.length === 1) {

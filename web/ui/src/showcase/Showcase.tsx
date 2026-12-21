@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsFore
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
-import { periodicOff, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
+import { periodicOff, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
 import { CheckEveryDialog, EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyNowStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
@@ -18,7 +18,7 @@ import { NotImplementedHost, notImplemented } from '../components/notImplemented
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { ServerDirDialog } from '../views/ServerDirDialog'
 import { summarize } from '../model/tasks'
-import { DeleteQuarantinedDialog, PeriodicCheckDialog, ShortenGraceDialog } from '../views/TasksView'
+import { DeleteQuarantinedDialog, PeriodicCheckDialog, ShortenGraceDialog, TaskLimitDialog } from '../views/TasksView'
 import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
@@ -172,10 +172,12 @@ const stories: Story[] = [
   { id: 'task-paused-corrupt-only', group: '任务与维护', title: '自动修复暂停着，只剩损坏的副本', desc: '暂停时丢失的副本后来都没有记录了（比如文件被删除），暂停的存储位置上只剩暂缓修复的损坏副本：不再说“一次丢失了 0 份”，说明为什么还暂停着、怎样解除。', el: <TasksStory data={tasksPausedCorruptOnly} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
   { id: 'task-running-check', group: '任务与维护', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮照常能点，再点会排在它后面。', el: <TasksStory data={tasksChecking} /> },
+  { id: 'task-paused-limited', group: '任务与维护', title: '暂停和限速', desc: '调和暂停着（停在两份之间，点“继续”接着做），检查限速 20 MiB/s；回收只删东西，没有“限速”。全部暂停时按钮变成“全部继续”。', el: <TasksStory data={tasksPausedLimited} /> },
   { id: 'task-queued', group: '任务与维护', title: '手动开始的任务在排队', desc: '检查在跑时又点了“检查”、又照常修复网盘：同组的任务同时只跑一个，它们排在后面，等它结束按先后开始，排着时可以取消；“检查”已经排着，按钮显示已排队（再点也只是并进那一次）。', el: <TasksStory data={tasksQueued} queuedActions={['check']} /> },
   { id: 'task-backend', group: '任务与维护', title: '现在的后端：检查发现丢失', desc: '后端现在给得出的样子：手动开始的和常驻进程自己发起的任务都列出，有进度、能取消，没在做的说下次什么时候做；检查做完自动修复（隔离了 2 份），一个 object 没有好副本，受影响的文件给不出；回收预览、加速模式、孤儿检查标“未实现”。没有被隔离的副本时不显示那一块。', el: <TasksStory data={tasksBackend} /> },
   { id: 'task-backend-quarantined', group: '任务与维护', title: '现在的后端：被隔离的副本很多', desc: '上次检查隔离了 2 份。被隔离的副本有 245 份，接口只给最晚隔离的一部分，卡片的合计、“要删除后才能补”的份数和“还有几份没有列出”按全部算；“全部删除”删全部。有一份没有文件指向它。', el: <TasksStory data={tasksBackendQuarantined} /> },
   { id: 'task-periodic-off', group: '任务与维护', title: '定期检查关掉了', desc: '文件系统级设成了不定期检查：说明没有另设周期的存储位置都不查、冷数据坏了不会被发现；上一轮（关掉之前）发现一个 object 没有好副本，照实写出来，还有一份没有隔离。', el: <TasksStory data={{ ...tasksIdle, periodic: periodicOff }} /> },
+  { id: 'dlg-task-limit', group: '任务与维护 · 对话框', title: '给一种任务限速', desc: '不限速或每秒最多几 MiB；说明限速按任务种类记在文件系统的设置里，以后的同种任务也按它，前台的读写不受限。', bare: true, el: <TaskLimitDialog kindName="完整性检查" limit={20 * 1024 * 1024} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-periodic', group: '任务与维护 · 对话框', title: '设置定期检查（文件系统级）', desc: '用内置默认、每几天、不定期检查三选一；说明开销。', bare: true, el: <PeriodicCheckDialog setting={null} builtin={30 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-periodic-off', group: '任务与维护 · 对话框', title: '设置定期检查：不定期检查、保存失败', desc: '选了不定期检查时说明后果；保存没成功时原因留在对话框里。', bare: true, el: <PeriodicCheckDialog setting="off" builtin={30 * 24 * 3600_000} error="保存没有成功：周期至少 1 小时" onCancel={noop} onSave={noop} /> },
   { id: 'task-never-checked', group: '任务与维护', title: '现在的后端：还没有检查过', desc: '没有做完过一次检查时不显示数字。', el: <TasksStory data={tasksNeverChecked} /> },

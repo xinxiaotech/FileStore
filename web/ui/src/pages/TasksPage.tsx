@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
@@ -9,7 +9,7 @@ import { useLoad } from '../hooks'
 import { checkEveryText, type CheckEvery } from '../model/location'
 import { summarize, type MaintainAction, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import { navigate } from '../route'
-import { DeleteQuarantinedDialog, PeriodicCheckDialog, TasksView } from '../views/TasksView'
+import { DeleteQuarantinedDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
 
 /**
  * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
@@ -51,10 +51,15 @@ function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningT
     name: taskName(t.task, t.origin, t.target),
     desc: t.origin === 'auto' && about.auto && every != null ? about.auto.desc(span(every)) : about.desc,
     percent: t.total > 0 ? (t.done / t.total) * 100 : null,
-    state: t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
-    paused: false,
+    state: [
+      t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
+      t.moved > 0 ? `已读写 ${size(t.moved)}` : null,
+      t.limit != null ? `限速 ${size(t.limit)}/s` : null,
+    ].filter(Boolean).join(' · '),
+    paused: t.paused,
     cancellable: t.cancellable,
     cancelling: t.cancelling,
+    limitable: limitable(t.task),
   }
 }
 
@@ -115,6 +120,8 @@ export function TasksPage() {
   const events = useLoad(getEvents, [], 5000)
   const quarantine = useLoad(getQuarantine, [], 15000)
   const periodic = useLoad(getPeriodic, [], 15000)
+  // 设置一种任务限速的对话框：开着时是哪种任务和它的状态。
+  const [limitEdit, setLimitEdit] = useState<{ task: MaintainTask; name: string; busy?: boolean; error?: string } | null>(null)
   // 设置文件系统级定期检查周期的对话框：开着时是它的状态。
   const [periodicEdit, setPeriodicEdit] = useState<{ busy?: boolean; error?: string } | null>(null)
   // 正在确认删除的被隔离的副本：选中的几份，或者全部。
@@ -249,11 +256,40 @@ export function TasksPage() {
   }
 
   const onTask = (id: string, action: 'pause' | 'limit' | 'cancel') => {
-    if (action !== 'cancel') return notImplemented('暂停或限速后台任务')
-    cancelTask(Number(id)).then(tasks.reload, (e: unknown) => {
-      app.notify('bad', `取消失败：${errorText(e)}`)
+    const t = list?.running.find((r) => String(r.id) === id)
+    if (action === 'limit') {
+      if (t) setLimitEdit({ task: t.task, name: TASKS[t.task].name })
+      return
+    }
+    const failed = (what: string) => (e: unknown) => {
+      app.notify('bad', `${what}失败：${errorText(e)}`)
       tasks.reload()
-    })
+    }
+    if (action === 'pause') {
+      if (t) pauseTask(t.id, !t.paused).then(tasks.reload, failed(t.paused ? '继续' : '暂停'))
+      return
+    }
+    cancelTask(Number(id)).then(tasks.reload, failed('取消'))
+  }
+
+  const onPauseAll = () => {
+    const running = list?.running ?? []
+    const pause = !(running.length > 0 && running.every((t) => t.paused))
+    pauseAllTasks(pause).then(tasks.reload, (e: unknown) => app.notify('bad', `${pause ? '全部暂停' : '全部继续'}失败：${errorText(e)}`))
+  }
+
+  const saveLimit = (bytesPerSec: number | null) => {
+    if (!limitEdit) return
+    const { task, name } = limitEdit
+    setLimitEdit({ ...limitEdit, busy: true, error: undefined })
+    setTaskLimit(task, bytesPerSec).then(
+      () => {
+        setLimitEdit(null)
+        app.notify('ok', bytesPerSec == null ? `${name}不再限速。` : `${name}限速每秒 ${size(bytesPerSec)}，以后的${name}也按它。`)
+        tasks.reload()
+      },
+      (e: unknown) => setLimitEdit({ task, name, error: `保存没有成功：${errorText(e)}` }),
+    )
   }
 
   return (
@@ -268,11 +304,16 @@ export function TasksPage() {
       onDeleteQuarantined={(which) => setDeleting({ which })}
       onResumeRepair={onResumeRepair}
       // 下面这些操作对应的区块现在都标着“未实现”或“待决定”，按钮出不来；留着是为了后端有了之后只改这里。
-      onPauseAll={() => notImplemented('暂停全部后台任务')}
+      onPauseAll={onPauseAll}
       onBoost={() => notImplemented('加速模式')}
       onOpenFile={(path) => navigate('file', path.split('/').filter(Boolean))}
       onSetPeriodic={() => setPeriodicEdit({})}
     />
+    {limitEdit && list && (
+      <Overlay onClose={() => setLimitEdit(null)}>
+        <TaskLimitDialog kindName={limitEdit.name} limit={list.limits.find((l) => l.task === limitEdit.task)?.bytesPerSec ?? null} busy={limitEdit.busy} error={limitEdit.error} onCancel={() => setLimitEdit(null)} onSave={saveLimit} />
+      </Overlay>
+    )}
     {periodicEdit && periodic.data && (
       <Overlay onClose={() => setPeriodicEdit(null)}>
         <PeriodicCheckDialog setting={periodic.data.setting} builtin={periodic.data.builtin} busy={periodicEdit.busy} error={periodicEdit.error} onCancel={() => setPeriodicEdit(null)} onSave={savePeriodic} />

@@ -648,6 +648,21 @@ fn browse_upload_download_delete_and_guard_rails() {
         404
     );
 
+    // 限速按任务种类记在文件系统的设置里；只删东西的任务不能限速。暂停只对进行中的任务。
+    let post = |q: &str| http(&addr, "POST", q, &[X], b"").0;
+    assert_eq!(post("/api/tasks/limit?task=check&bytes=1000"), 200);
+    assert!(
+        tasks().contains("\"limits\":[{\"task\":\"check\",\"bytes_per_sec\":1000}]"),
+        "{}",
+        tasks()
+    );
+    assert_eq!(post("/api/tasks/limit?task=reclaim&bytes=1000"), 400);
+    assert_eq!(post("/api/tasks/limit?task=check&bytes=x"), 400);
+    assert_eq!(post("/api/tasks/limit?task=check&bytes=0"), 200);
+    assert!(tasks().contains("\"limits\":[]"), "{}", tasks());
+    assert_eq!(post(&format!("/api/tasks/pause?id={check}&paused=1")), 404);
+    assert_eq!(post("/api/tasks/pause-all?paused=1"), 200);
+    assert_eq!(post("/api/tasks/pause-all"), 200);
     // 非空目录：不带 recursive 删不掉，带了才删。
     assert_eq!(
         http(&addr, "POST", "/api/delete?path=/docs", &[X], b"").0,

@@ -79,6 +79,12 @@ impl Kind {
         }
     }
 
+    /// 能限速的任务：读写数据的（调和复制副本，检查类的读出副本）。回收和淘汰缓存只删东西，
+    /// 不限速。
+    pub fn limitable(self) -> bool {
+        !matches!(self, Kind::Reclaim | Kind::Evict)
+    }
+
     /// 同一组的任务不同时跑：检查、定期检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停
     /// 的状态，算一组。
     fn group(self) -> u8 {
@@ -132,6 +138,14 @@ pub struct Task {
     done: AtomicU64,
     total: AtomicU64,
     cancel: AtomicBool,
+    /// 暂停着：在下一个取消点等，直到继续或取消。
+    paused: AtomicBool,
+    /// 限速：每秒最多读写多少字节，0 是不限。
+    limit: AtomicU64,
+    /// 已经读写的字节数（经存储管理器，在执行它的线程里）。
+    moved: AtomicU64,
+    /// 限速用的额度：还能读写多少字节、上次补额度的时间；`None` 是还没开始计。
+    bucket: Mutex<Option<(f64, std::time::Instant)>>,
 }
 
 impl Task {
@@ -153,12 +167,136 @@ impl Task {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// 交给数据层的进度回调：记下进度，返回假表示要求取消。
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// 暂停或继续：暂停的任务在下一个取消点（两份之间）等着。
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// 限速（每秒字节数），`None` 是不限。
+    pub fn limit(&self) -> Option<u64> {
+        Some(self.limit.load(Ordering::Relaxed)).filter(|&l| l > 0)
+    }
+
+    fn set_limit(&self, limit: Option<u64>) {
+        self.limit.store(limit.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// 已经读写的字节数。
+    pub fn moved(&self) -> u64 {
+        self.moved.load(Ordering::Relaxed)
+    }
+
+    /// 交给数据层的进度回调：记下进度，返回假表示要求取消。只能在执行这个任务的线程里调用：
+    /// 它按这个线程读写的字节数限速（超出额度就在这里等），暂停时也在这里等。
     pub fn progress(&self, done: usize, total: usize) -> bool {
         self.done.store(done as u64, Ordering::Relaxed);
         self.total.store(total as u64, Ordering::Relaxed);
+        self.throttle();
+        let mut was_paused = false;
+        while self.paused() && !self.cancelling() {
+            was_paused = true;
+            std::thread::sleep(PAUSE_POLL);
+        }
+        // 暂停期间不攒额度：继续之后不会一下子超出限速。
+        if was_paused
+            && let Some((_, at)) = &mut *self.bucket.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            *at = std::time::Instant::now();
+        }
         !self.cancelling()
     }
+
+    /// 按限速等：额度按每秒 `limit` 字节补，最多攒一秒的；读写超出额度就等到补回来。
+    fn throttle(&self) {
+        let bytes = crate::storage::meter::take();
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((credit, at)) = &mut *bucket else {
+            // 第一次：之前这个线程读写的不算这个任务的。
+            *bucket = Some((0.0, std::time::Instant::now()));
+            return;
+        };
+        self.moved.fetch_add(bytes, Ordering::Relaxed);
+        let now = std::time::Instant::now();
+        let Some(limit) = self.limit() else {
+            *credit = 0.0;
+            *at = now;
+            return;
+        };
+        let limit = limit as f64;
+        *credit = (*credit + now.duration_since(*at).as_secs_f64() * limit)
+            .min(limit * BURST.as_secs_f64())
+            - bytes as f64;
+        *at = now;
+        if *credit >= 0.0 {
+            return;
+        }
+        let wait = Duration::from_secs_f64(-*credit / limit);
+        drop(bucket);
+        let until = now + wait;
+        while !self.cancelling() {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(PAUSE_POLL));
+        }
+    }
+}
+
+/// 暂停或等限速时多久看一次要不要继续、有没有被取消。
+const PAUSE_POLL: Duration = Duration::from_millis(100);
+
+/// 限速时最多攒多少时间的额度。
+const BURST: Duration = Duration::from_secs(1);
+
+/// 记在文件系统设置里的一种任务的限速的键。
+fn limit_key(kind: Kind) -> String {
+    format!("task_limit.{}", kind.name())
+}
+
+/// 每种任务的限速（每秒字节数），没有设的不在里面。
+pub fn limits(meta: &Meta) -> Result<Vec<(Kind, u64)>, DataError> {
+    meta.with(|c| {
+        let mut stmt = c.prepare("SELECT key, value FROM param WHERE key LIKE 'task_limit.%'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut v = Vec::new();
+        for row in rows {
+            let (k, value) = row?;
+            if let (Some(kind), Ok(n)) = (
+                k.strip_prefix("task_limit.").and_then(Kind::parse),
+                value.parse::<u64>(),
+            ) && n > 0
+            {
+                v.push((kind, n));
+            }
+        }
+        v.sort();
+        Ok(v)
+    })
+}
+
+/// 设置一种任务的限速，`None` 是不限。
+pub fn set_limit(meta: &Meta, kind: Kind, limit: Option<u64>) -> Result<(), DataError> {
+    if !kind.limitable() {
+        return Err(DataError::Invalid(format!(
+            "{}只删除东西，不读写数据，不能限速",
+            kind.label(Origin::Manual)
+        )));
+    }
+    meta.with(|c| {
+        match limit.filter(|&l| l > 0) {
+            Some(l) => c.execute(
+                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+                params![limit_key(kind), l.to_string()],
+            )?,
+            None => c.execute("DELETE FROM param WHERE key=?1", params![limit_key(kind)])?,
+        };
+        Ok(())
+    })
 }
 
 /// 一个结束了的任务。
@@ -396,6 +534,8 @@ struct State {
     store: Option<Arc<Meta>>,
     /// 常驻进程在停止：这之后被取消的任务记成被中断。
     stopping: bool,
+    /// 每种任务的限速（每秒字节数）；开始的任务按它限速。
+    limits: std::collections::HashMap<Kind, u64>,
 }
 
 #[derive(Default)]
@@ -682,6 +822,10 @@ fn start_locked(
         done: AtomicU64::new(0),
         total: AtomicU64::new(0),
         cancel: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
+        limit: AtomicU64::new(st.limits.get(&kind).copied().unwrap_or(0)),
+        moved: AtomicU64::new(0),
+        bucket: Mutex::new(None),
     });
     st.running.push(task.clone());
     Running {
@@ -744,6 +888,7 @@ impl Tasks {
             let mut st = lock(&tasks.state);
             st.next_id = max;
             st.finished = finished;
+            st.limits = limits(&meta)?.into_iter().collect();
             st.store = Some(meta);
         }
         Ok(tasks)
@@ -942,6 +1087,58 @@ impl Tasks {
     /// 按被中断算。
     pub fn recorded(meta: &Meta) -> Result<Vec<Finished>, DataError> {
         Ok(load(meta, false)?.1.into())
+    }
+
+    /// 暂停或继续一个进行中的任务。
+    pub fn pause(&self, id: u64, paused: bool) -> Result<(), NotRunning> {
+        let st = lock(&self.state);
+        let task = st.running.iter().find(|t| t.id == id).ok_or(NotRunning)?;
+        task.set_paused(paused);
+        Ok(())
+    }
+
+    /// 暂停或继续所有进行中的任务。
+    pub fn pause_all(&self, paused: bool) {
+        for t in &lock(&self.state).running {
+            t.set_paused(paused);
+        }
+    }
+
+    /// 设置一种任务的限速（记进文件系统的设置；没有元数据库时只在这次运行里有效），进行中的
+    /// 这种任务马上按它限速。
+    pub fn set_limit(&self, kind: Kind, limit: Option<u64>) -> Result<(), DataError> {
+        let store = lock(&self.state).store.clone();
+        match &store {
+            Some(meta) => set_limit(meta, kind, limit)?,
+            None if !kind.limitable() => {
+                return Err(DataError::Invalid(format!(
+                    "{}只删除东西，不读写数据，不能限速",
+                    kind.label(Origin::Manual)
+                )));
+            }
+            None => {}
+        }
+        let mut st = lock(&self.state);
+        let limit = limit.filter(|&l| l > 0);
+        match limit {
+            Some(l) => st.limits.insert(kind, l),
+            None => st.limits.remove(&kind),
+        };
+        for t in st.running.iter().filter(|t| t.kind == kind) {
+            t.set_limit(limit);
+        }
+        Ok(())
+    }
+
+    /// 每种任务现在的限速（每秒字节数），没有设的不在里面。
+    pub fn limits(&self) -> Vec<(Kind, u64)> {
+        let mut v: Vec<_> = lock(&self.state)
+            .limits
+            .iter()
+            .map(|(k, l)| (*k, *l))
+            .collect();
+        v.sort();
+        v
     }
 
     /// 进行中的任务，先开始的在前。
@@ -1472,5 +1669,72 @@ mod tests {
         assert_eq!(f.len(), KEEP);
         assert_eq!(f[0].id, 4);
         assert!(f.iter().all(|f| !f.ok && f.outcome() == "failed"));
+    }
+    #[test]
+    fn a_paused_task_waits_at_its_next_progress_until_resumed_or_cancelled() {
+        let tasks = Arc::new(Tasks::default());
+        let t = tasks.begin(Kind::Reconcile, Origin::Manual).unwrap();
+        let id = t.id;
+        tasks.pause(id, true).unwrap();
+        let passed = Arc::new(AtomicU64::new(0));
+        let p = passed.clone();
+        let h = std::thread::spawn(move || {
+            let go = t.progress(1, 10);
+            p.store(1, Ordering::SeqCst);
+            let again = t.progress(2, 10);
+            (t, go, again)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "暂停着，停在两份之间");
+        assert!(tasks.running()[0].paused());
+        tasks.pause(id, false).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(passed.load(Ordering::SeqCst), 1);
+        // 暂停之后取消：不再等，在这里停下。
+        let (t, go, again) = h.join().unwrap();
+        assert!(go && again);
+        tasks.pause_all(true);
+        tasks.cancel(id).unwrap();
+        let start = std::time::Instant::now();
+        assert!(!t.progress(3, 10));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(tasks.pause(id + 1, true), Err(NotRunning));
+    }
+
+    #[test]
+    fn a_rate_limit_slows_a_task_to_its_bytes_per_second() {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        let tasks = Tasks::open(meta.clone()).unwrap();
+        // 只删东西的任务不能限速。
+        assert!(tasks.set_limit(Kind::Reclaim, Some(1)).is_err());
+        tasks.set_limit(Kind::Check, Some(1_000_000)).unwrap();
+        assert_eq!(limits(&meta).unwrap(), [(Kind::Check, 1_000_000)]);
+        let t = tasks.begin(Kind::Check, Origin::Manual).unwrap();
+        assert_eq!(t.limit(), Some(1_000_000));
+        // 开始之前这个线程读写的不算。
+        crate::storage::meter::add(50_000_000);
+        assert!(t.progress(0, 4));
+        let start = std::time::Instant::now();
+        for i in 1..4 {
+            // 每份 500 KB：额度从零攒起，三份要大约 1.5 秒。
+            crate::storage::meter::add(500_000);
+            assert!(t.progress(i, 4));
+        }
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(1200) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        assert_eq!(t.moved(), 1_500_000);
+        // 改成不限速：进行中的马上不等了。
+        tasks.set_limit(Kind::Check, None).unwrap();
+        crate::storage::meter::add(50_000_000);
+        let start = std::time::Instant::now();
+        assert!(t.progress(4, 4));
+        assert!(start.elapsed() < Duration::from_millis(200));
+        t.end(&Ok(Report::Check(Default::default())));
+        // 记在文件系统的设置里：重新打开还在。
+        tasks.set_limit(Kind::Reconcile, Some(5)).unwrap();
+        assert_eq!(Tasks::open(meta).unwrap().limits(), [(Kind::Reconcile, 5)]);
     }
 }
