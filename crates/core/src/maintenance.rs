@@ -70,6 +70,8 @@ pub struct Maintainer {
 struct Wanted {
     stop: bool,
     reconcile: bool,
+    /// 有 blob 等着重新规划（文件标签改了）：只调和它们的 object。要全量调和时不用另做。
+    invalidated: bool,
     evict: bool,
     reclaim: bool,
     recheck: bool,
@@ -234,11 +236,13 @@ impl Maintainer {
                     if layer.has_suspects() {
                         due.push(Kind::Recheck);
                     }
-                    if !due.is_empty() {
+                    let invalidated = layer.has_invalidated();
+                    if !due.is_empty() || invalidated {
                         let mut st = shared.state.lock().unwrap();
                         for kind in due {
                             mark(&mut st, kind);
                         }
+                        st.invalidated |= invalidated;
                         shared.cv.notify_all();
                     }
                 }
@@ -263,27 +267,35 @@ impl Maintainer {
                             shared
                                 .cv
                                 .wait_while(guard, |s| {
-                                    !s.stop && !(s.reconcile || s.evict || s.reclaim || s.recheck)
+                                    !s.stop
+                                        && !(s.reconcile
+                                            || s.invalidated
+                                            || s.evict
+                                            || s.reclaim
+                                            || s.recheck)
                                 })
                                 .unwrap()
                         };
                         if guard.stop {
                             break;
                         }
+                        // 第三项：只调和等着重新规划的 blob。全量调和会把它们一起做掉。
                         let w = [
-                            (Kind::Reconcile, guard.reconcile),
-                            (Kind::Evict, guard.evict),
-                            (Kind::Reclaim, guard.reclaim),
-                            (Kind::Recheck, guard.recheck),
+                            (Kind::Reconcile, guard.reconcile, false),
+                            (Kind::Reconcile, guard.invalidated && !guard.reconcile, true),
+                            (Kind::Evict, guard.evict, false),
+                            (Kind::Reclaim, guard.reclaim, false),
+                            (Kind::Recheck, guard.recheck, false),
                         ];
                         guard.reconcile = false;
+                        guard.invalidated = false;
                         guard.evict = false;
                         guard.reclaim = false;
                         guard.recheck = false;
                         w
                     };
                     retry = false;
-                    for (kind, want) in wanted {
+                    for (kind, want, only_invalidated) in wanted {
                         if !want {
                             continue;
                         }
@@ -300,7 +312,11 @@ impl Maintainer {
                                 }
                                 Err(_) => {
                                     // 同种任务在跑（多半是手动开始的）：等它结束再做这一次。
-                                    mark(&mut st, kind);
+                                    if only_invalidated {
+                                        st.invalidated = true;
+                                    } else {
+                                        mark(&mut st, kind);
+                                    }
                                     retry = true;
                                     continue;
                                 }
@@ -309,9 +325,14 @@ impl Maintainer {
                         // 一个任务异常退出不连累这个线程：后面的定期任务照常做。登记处里它
                         // 记成失败（见 `Running` 被丢掉时）。
                         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            crate::tasks::execute(&layer, kind, &mut |done, total| {
-                                task.progress(done, total)
-                            })
+                            let mut progress = |done, total| task.progress(done, total);
+                            if only_invalidated {
+                                layer
+                                    .reconcile_invalidated_with(&mut progress)
+                                    .map(Report::Reconcile)
+                            } else {
+                                crate::tasks::execute(&layer, kind, &mut progress)
+                            }
                         }));
                         let result = match result {
                             Ok(result) => {
@@ -665,6 +686,48 @@ mod tests {
             controls[2].object_count() == controls[0].object_count()
                 && !layer.full_reconcile_requested()
         });
+        m.stop();
+    }
+
+    #[test]
+    fn an_invalidated_blob_is_replanned_soon_and_only_it() {
+        let (layer, managed, _controls, view, policy) = setup(3, 1);
+        let a = layer.create().unwrap();
+        layer.write_at(a, 0, b"0123456789").unwrap();
+        layer.flush(a).unwrap();
+        let b = needs_copies(&layer, &policy);
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+            },
+            |_| {},
+        );
+        layer.invalidate(&[b]);
+        wait_for("重新规划", || {
+            !layer.has_invalidated() && tasks.running().is_empty()
+        });
+        let count = |blob| {
+            layer
+                .tile_detail(blob, 0)
+                .unwrap()
+                .objects
+                .iter()
+                .map(|o| o.replicas.len())
+                .collect::<Vec<_>>()
+        };
+        assert!(count(b).iter().all(|n| *n == 3), "{:?}", count(b));
+        assert!(count(a).iter().all(|n| *n == 1), "别的 blob 等全量调和");
+        assert!(tasks.finished().iter().any(|f| f.kind == Kind::Reconcile));
         m.stop();
     }
 

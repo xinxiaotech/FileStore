@@ -106,6 +106,68 @@ impl DataLayer {
         self.reconcile_with(&mut |_, _| true)
     }
 
+    /// 这些 blob 的策略变了（例如文件标签改了），需要重新规划。只记下，由常驻进程的维护循环
+    /// 尽快调和它们的 object（[`DataLayer::reconcile_invalidated_with`]）。
+    pub fn invalidate(&self, blobs: &[BlobId]) {
+        self.invalidated.lock().unwrap().extend(blobs);
+    }
+
+    /// 有没有等着重新规划的 blob。
+    pub fn has_invalidated(&self) -> bool {
+        !self.invalidated.lock().unwrap().is_empty()
+    }
+
+    /// 进程要退出、没有维护循环来调和等着重新规划的 blob 时（命令行的一次性命令），把它们
+    /// 改记成全量调和的请求，下次有常驻进程时做。
+    pub fn persist_invalidated(&self) -> Result<(), DataError> {
+        if self.invalidated.lock().unwrap().is_empty() {
+            return Ok(());
+        }
+        self.meta.with(|c| request_full_reconcile(c))?;
+        self.invalidated.lock().unwrap().clear();
+        Ok(())
+    }
+
+    /// 调和等着重新规划的 blob 的 object。进度和取消同 [`DataLayer::reconcile_with`]；
+    /// 取消时没调和的 blob 放回去。
+    pub fn reconcile_invalidated_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<ReconcileReport, DataError> {
+        let blobs: Vec<BlobId> = std::mem::take(&mut *self.invalidated.lock().unwrap())
+            .into_iter()
+            .collect();
+        let mut objects: Vec<(BlobId, ObjectId)> = Vec::new();
+        let listed = self.meta.with(|c| {
+            let mut stmt = c.prepare("SELECT DISTINCT object_id FROM slice WHERE blob_id=?1")?;
+            for blob in &blobs {
+                let rows =
+                    stmt.query_map(params![blob.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+                for row in rows {
+                    objects.push((*blob, ObjectId(to16(row?)?)));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = listed {
+            self.invalidate(&blobs);
+            return Err(e);
+        }
+        let mut report = ReconcileReport::default();
+        let total = objects.len();
+        for (done, (_, id)) in objects.iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                let left: BTreeSet<BlobId> = objects[done..].iter().map(|(b, _)| *b).collect();
+                self.invalidate(&left.into_iter().collect::<Vec<_>>());
+                break;
+            }
+            report.checked += 1;
+            self.add_object_report(&mut report, *id);
+        }
+        Ok(report)
+    }
+
     fn add_object_report(&self, report: &mut ReconcileReport, id: ObjectId) {
         match self.reconcile_object(id) {
             Ok(r) => {
@@ -127,6 +189,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReconcileReport, DataError> {
         let requested = full_reconcile_requested(&self.meta)?;
+        let invalidated_before = self.invalidated.lock().unwrap().clone();
         let ids: Vec<ObjectId> = self.meta.with(|c| {
             let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
@@ -147,7 +210,8 @@ impl DataLayer {
             self.add_object_report(&mut report, id);
         }
         if !report.cancelled {
-            // 开始时记着的请求已经按开始之后读到的策略调和过；这期间新来的请求留着，下一次再做。
+            // 开始时记着的请求和等着重新规划的 blob 都已经按开始之后读到的策略调和过；
+            // 这期间新来的请求留着，下一次再做。
             self.meta.with(|c| {
                 if let Some(v) = &requested {
                     c.execute(
@@ -157,6 +221,10 @@ impl DataLayer {
                 }
                 Ok(())
             })?;
+            self.invalidated
+                .lock()
+                .unwrap()
+                .retain(|b| !invalidated_before.contains(b));
         }
         Ok(report)
     }

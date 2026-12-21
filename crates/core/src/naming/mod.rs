@@ -6,6 +6,7 @@
 mod error;
 mod ops;
 pub mod path;
+mod tags;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::clock::{Clock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer};
 use crate::meta::Meta;
+
+pub use tags::{Entry, FileTag, TagOrigin, TagSource};
 
 pub use error::FsError;
 
@@ -596,7 +599,7 @@ impl Fs {
         Ok(())
     }
 
-    /// 链接数为 0 且没有打开的句柄：删除 inode 记录和扩展属性，再删 blob。
+    /// 链接数为 0 且没有打开的句柄：删除 inode 记录、扩展属性和文件标签，再删 blob。
     pub(crate) fn maybe_purge(&self, ino: Ino) -> Result<(), FsError> {
         let open = self.open.lock().unwrap();
         if open.get(&ino).is_some_and(|s| s.count > 0) {
@@ -610,6 +613,7 @@ impl Fs {
                 return Ok(None);
             }
             tx.execute("DELETE FROM xattr WHERE ino=?1", params![ino as i64])?;
+            tx.execute("DELETE FROM file_tag WHERE ino=?1", params![ino as i64])?;
             tx.execute("DELETE FROM inode WHERE ino=?1", params![ino as i64])?;
             Ok(node.blob)
         })?;

@@ -70,6 +70,8 @@ struct Model {
     nodes: HashMap<Ino, MNode>,
     parent: HashMap<Ino, Ino>,
     open: HashMap<Ino, usize>,
+    /// 各 inode 的文件标签：键 → 值。
+    tags: HashMap<Ino, BTreeMap<String, String>>,
 }
 
 impl Model {
@@ -141,6 +143,7 @@ impl Model {
             for i in dead {
                 self.nodes.remove(&i);
                 self.parent.remove(&i);
+                self.tags.remove(&i);
             }
         }
     }
@@ -217,6 +220,12 @@ enum Op {
     Close {
         node: usize,
     },
+    /// 给任意一个 inode 打标签（`value` 为 `None` 时去掉这个键）。
+    Tag {
+        node: usize,
+        key: u8,
+        value: Option<u8>,
+    },
     Restart,
 }
 
@@ -238,6 +247,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => (0usize..12).prop_map(|node| Op::Flush { node }),
         2 => (0usize..12).prop_map(|node| Op::Open { node }),
         2 => (0usize..12).prop_map(|node| Op::Close { node }),
+        3 => (0usize..12, 0u8..3, prop::option::of(0u8..3)).prop_map(|(node, key, value)| Op::Tag { node, key, value }),
         1 => Just(Op::Restart),
     ]
 }
@@ -448,6 +458,33 @@ fn run(ops: &[Op]) -> Result<(), String> {
                 }
                 m.collect();
             }
+            Op::Tag { node, key, value } => {
+                let i = all[node % all.len()];
+                let key = ["类型", "重要度", "k"][*key as usize % 3].to_string();
+                let origin = crate::naming::TagOrigin::new(crate::naming::Entry::Cli);
+                let had = m.tags.get(&i).is_some_and(|t| t.contains_key(&key));
+                match value {
+                    Some(v) => {
+                        let v = ["", "高", "x"][*v as usize % 3].to_string();
+                        w.fs.set_tag(&root, i, &key, &v, crate::naming::XattrFlag::Any, &origin)
+                            .map_err(|e| format!("第 {step} 步 set_tag {e:?}"))?;
+                        m.tags.entry(i).or_default().insert(key, v);
+                    }
+                    None => {
+                        let r = w.fs.remove_tag(&root, i, &key);
+                        if r.is_ok() != had {
+                            return mismatch(
+                                "去掉标签",
+                                format!("{r:?}"),
+                                format!("有这个键 {had}"),
+                            );
+                        }
+                        if let Some(t) = m.tags.get_mut(&i) {
+                            t.remove(&key);
+                        }
+                    }
+                }
+            }
             Op::Restart => {
                 w.restart();
                 m.open.clear();
@@ -538,6 +575,19 @@ fn compare(w: &World, m: &Model) -> Result<(), String> {
         let attr =
             w.fs.getattr(*ino)
                 .map_err(|e| format!("getattr {ino} {e:?}"))?;
+        // 标签属于 inode：改名、移动、互换、硬链接都不改变它。
+        let got: BTreeMap<String, String> =
+            w.fs.tags(&root, *ino)
+                .map_err(|e| format!("tags {ino} {e:?}"))?
+                .into_iter()
+                .map(|t| (t.key, t.value))
+                .collect();
+        if got != m.tags.get(ino).cloned().unwrap_or_default() {
+            return Err(format!(
+                "inode {ino} 的标签 {got:?}，模型 {:?}",
+                m.tags.get(ino)
+            ));
+        }
         if attr.nlink != m.links(*ino) {
             return Err(format!(
                 "inode {ino} 链接数 {}，模型 {}",
@@ -598,6 +648,15 @@ fn compare(w: &World, m: &Model) -> Result<(), String> {
         .unwrap();
     if inodes as usize != m.nodes.len() {
         return Err(format!("inode 表有 {inodes} 行，模型 {}", m.nodes.len()));
+    }
+    // 标签随 inode 删除，不留下没有 inode 的标签。
+    let tags: i64 = w
+        .meta
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM file_tag", [], |r| r.get(0))?))
+        .unwrap();
+    let want: usize = m.tags.values().map(|t| t.len()).sum();
+    if tags as usize != want {
+        return Err(format!("标签表有 {tags} 行，模型 {want}"));
     }
     let blobs = w.fs.data.list().unwrap().len();
     let files = m
@@ -1042,4 +1101,118 @@ fn the_admin_context_follows_the_owner_of_the_root_directory() {
         crate::naming::root_owner(&w.meta).unwrap(),
         Some((1000, 100))
     );
+}
+
+#[test]
+fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
+    use crate::data::DataError;
+    use crate::naming::{Entry, TagOrigin};
+    let w = World::new();
+    let root = Ctx::root();
+    let f = w.fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;
+    let d = w.fs.mkdir(&root, ROOT, "d", 0o755, 0).unwrap().ino;
+    let web = TagOrigin {
+        entry: Entry::Web,
+        name: "整理脚本".into(),
+        note: "第一次".into(),
+    };
+    let cli = TagOrigin::new(Entry::Cli);
+    w.fs.set_tag(&root, f, "类型", "照片", XattrFlag::Create, &web)
+        .unwrap();
+    assert!(w.fs.data.has_invalidated(), "普通文件的标签变了要重新规划");
+    w.fs.data.persist_invalidated().unwrap();
+    let t = w.fs.tag(&root, f, "类型").unwrap();
+    assert_eq!((t.value.as_str(), t.source.entry), ("照片", Entry::Web));
+    assert_eq!(
+        (t.source.name.as_str(), t.source.note.as_str()),
+        ("整理脚本", "第一次")
+    );
+    assert_eq!(
+        w.fs.set_tag(&root, f, "类型", "x", XattrFlag::Create, &cli),
+        Err(FsError::Exists)
+    );
+    assert_eq!(
+        w.fs.set_tag(&root, f, "别的", "x", XattrFlag::Replace, &cli),
+        Err(FsError::NoAttr)
+    );
+    // 后写的生效，来源换成后写的一方。
+    w.clock.advance(std::time::Duration::from_secs(5));
+    w.fs.set_tag(&root, f, "类型", "封面", XattrFlag::Replace, &cli)
+        .unwrap();
+    let t = w.fs.tag(&root, f, "类型").unwrap();
+    assert_eq!((t.value.as_str(), t.source.entry), ("封面", Entry::Cli));
+    assert_eq!(t.source.at, crate::clock::Clock::now(&w.clock));
+    // 写法不对的键和值不收。
+    for (k, v) in [
+        ("", "x"),
+        ("a=b", "x"),
+        ("a", "x,y"),
+        (" a", "x"),
+        ("a", "x\n"),
+    ] {
+        assert!(matches!(
+            w.fs.set_tag(&root, f, k, v, XattrFlag::Any, &cli),
+            Err(FsError::Data(DataError::Invalid(_)))
+        ));
+    }
+    // 目录也能打标签，但不影响放置。
+    w.fs.data.persist_invalidated().unwrap();
+    w.fs.set_tag(&root, d, "类型", "封面", XattrFlag::Any, &cli)
+        .unwrap();
+    assert!(!w.fs.data.has_invalidated());
+    assert_eq!(w.fs.inodes_with_tag("类型", "封面").unwrap(), vec![f, d]);
+    // 整组替换：值没变的保持原来的来源，变了的和新的记这次的，没列出的去掉。
+    w.fs.set_tag(&root, f, "重要度", "高", XattrFlag::Any, &cli)
+        .unwrap();
+    let before = w.fs.tag(&root, f, "重要度").unwrap();
+    w.clock.advance(std::time::Duration::from_secs(5));
+    let set = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert!(
+        w.fs.replace_tags(&root, f, &set(&[("重要度", "高"), ("用途", "")]), &web)
+            .unwrap()
+    );
+    let tags = w.fs.tags(&root, f).unwrap();
+    assert_eq!(
+        tags.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+        ["用途", "重要度"]
+    );
+    assert_eq!(w.fs.tag(&root, f, "重要度").unwrap(), before);
+    assert_eq!(w.fs.tag(&root, f, "用途").unwrap().source.entry, Entry::Web);
+    w.fs.data.persist_invalidated().unwrap();
+    assert!(
+        !w.fs
+            .replace_tags(&root, f, &set(&[("重要度", "高"), ("用途", "")]), &cli)
+            .unwrap()
+    );
+    assert!(!w.fs.data.has_invalidated(), "什么都没变不用重新规划");
+    // 一个键写两次、有一条不对：什么都不改。
+    for bad in [
+        set(&[("a", "1"), ("a", "2")]),
+        set(&[("a", "1"), ("b", "x,y")]),
+    ] {
+        assert!(w.fs.replace_tags(&root, f, &bad, &cli).is_err());
+    }
+    assert_eq!(w.fs.tags(&root, f).unwrap(), tags);
+    // 权限和扩展属性一样：有写权限才能改，有读权限才能看。
+    let alice = Ctx::user(1000, 1000);
+    let bob = Ctx::user(1001, 1001);
+    let g =
+        w.fs.create(&Ctx::administrator(1000, 1000), ROOT, "g", 0o640, 0)
+            .unwrap()
+            .ino;
+    w.fs.set_tag(&alice, g, "k", "v", XattrFlag::Any, &cli)
+        .unwrap();
+    assert_eq!(
+        w.fs.set_tag(&bob, g, "k", "w", XattrFlag::Any, &cli),
+        Err(FsError::Access)
+    );
+    assert_eq!(w.fs.remove_tag(&bob, g, "k"), Err(FsError::Access));
+    assert_eq!(w.fs.tags(&bob, g).unwrap_err(), FsError::Access);
+    // 删掉文件，标签跟着没了。
+    w.fs.unlink(&root, ROOT, "f").unwrap();
+    assert!(w.fs.inodes_with_tag("重要度", "高").unwrap().is_empty());
 }
