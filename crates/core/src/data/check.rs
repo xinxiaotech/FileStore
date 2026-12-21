@@ -281,7 +281,7 @@ impl DataLayer {
     }
 
     /// `object` 除了 `bad` 上那份之外，现在核对通过的一份副本所在的存储位置，持久副本先试。
-    /// 没有持久副本的 object 不找：它上面的坏副本只报告，不隔离。
+    /// 缓存副本也算：没有持久副本的 object（写缓存还没转存）有一份缓存副本通过，也能隔离坏的那份。
     fn passing_replica(
         &self,
         object: ObjectId,
@@ -290,9 +290,6 @@ impl DataLayer {
         checksum: u32,
     ) -> Result<Option<LocationId>, DataError> {
         let mut replicas = self.meta.with(|c| replica_locations(c, object))?;
-        if replicas.iter().all(|r| r.cache) {
-            return Ok(None);
-        }
         replicas.retain(|r| r.loc != bad);
         replicas.sort_by_key(|r| r.cache);
         Ok(replicas

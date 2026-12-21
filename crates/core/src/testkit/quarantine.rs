@@ -622,7 +622,7 @@ fn nothing_is_quarantined_when_the_good_replica_cannot_be_read_at_repair_time() 
 }
 
 #[test]
-fn a_bad_replica_of_an_object_without_durable_replicas_is_only_reported() {
+fn a_bad_cache_replica_is_quarantined_when_another_cache_replica_passes() {
     let m = Multi::new(2, copies(2));
     let (id, object, locs) = one_object(&m);
     // 两份都是缓存副本（例如写缓存还没转存），其中一份坏了。
@@ -630,16 +630,40 @@ fn a_bad_replica_of_an_object_without_durable_replicas_is_only_reported() {
         .with(|c| {
             Ok(c.execute(
                 "UPDATE replica SET expire_at=?1",
-                rusqlite::params![(m.clock.now().0 + 1_000_000) as i64],
+                rusqlite::params![(m.clock.now().0 + 1_000) as i64],
             )?)
         })
         .unwrap();
     m.controls[Multi::index_of(locs[0])].overwrite_directly(object, b"garbage".to_vec());
     let r = m.layer.check(true).unwrap();
     assert_eq!(r.corrupt, vec![(object, locs[0])]);
+    assert_eq!(r.repaired, 1);
+    assert_eq!(
+        m.quarantined().into_keys().collect::<Vec<_>>(),
+        [(object, locs[0])]
+    );
+    // 留下的那份缓存副本是唯一算数的副本：读取用它，过了有效期也不淘汰。
+    assert_eq!(
+        m.replicas()[&object].iter().copied().collect::<Vec<_>>(),
+        [locs[1]]
+    );
+    m.clock.advance(Duration::from_secs(3600));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn the_last_counted_replica_is_never_quarantined() {
+    let m = Multi::new(2, copies(2));
+    let (_, object, locs) = one_object(&m);
+    // 两份都坏：没有一份当下通过，一份都不隔离，object 报告为丢失。
+    for loc in &locs {
+        m.controls[Multi::index_of(*loc)].overwrite_directly(object, b"garbage".to_vec());
+    }
+    let r = m.layer.check(true).unwrap();
+    assert_eq!(r.lost, vec![object]);
     assert_eq!(r.repaired, 0);
     assert!(m.quarantined().is_empty());
-    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
 #[test]

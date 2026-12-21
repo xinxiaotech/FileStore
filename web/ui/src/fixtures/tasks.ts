@@ -94,7 +94,7 @@ export const tasksReportOnly: TasksData = {
 
 /**
  * 现在的后端，上次检查要求了修复（命令行的 maintain check --repair）：3 份有问题的副本里 2 份被隔离，
- * 剩下 1 份所在的 object 只有缓存副本，只报告。被隔离的副本累积了 245 份，接口只给最晚隔离的一部分，合计是全部的。
+ * 剩下 1 份修复时找不到另一份当下核对通过的副本，只报告。被隔离的副本累积了 245 份，接口只给最晚隔离的一部分，合计是全部的。
  */
 export const tasksReportOnlyRepaired: TasksData = {
   ...tasksReportOnly,

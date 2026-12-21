@@ -139,7 +139,7 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
               )}
               {unhandled > 0 && (
                 <Note kind="warn">{c.quarantinedNow > 0
-                  ? `另有 ${unhandled.toLocaleString()} 份副本损坏或丢失，修复时没有隔离：所属的 object 找不到另一份当下核对通过的副本，或者只有缓存副本，只能报告。数据还读得出的，读取会用好的那份。`
+                  ? `另有 ${unhandled.toLocaleString()} 份副本损坏或丢失，修复时没有隔离：所属的 object 找不到另一份当下核对通过的副本，只能报告。数据还读得出的，读取会用好的那份。`
                   : `有 ${unhandled.toLocaleString()} 份副本损坏或丢失，没有动它们。object 另有好副本的，数据还读得出；命令行的 maintain check --repair 会隔离这类有问题的副本，之后由调和从好的副本补一份。`}</Note>
               )}
               {c.quarantinedNow > 0 && <Note kind="info">{`${c.autoRepair === false ? '上次检查要求了修复，修复了' : '已自动修复'} ${c.quarantinedNow.toLocaleString()} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
