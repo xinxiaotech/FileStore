@@ -382,7 +382,8 @@ impl DataLayer {
     fn has_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
         self.meta.with(|c| {
             let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM replica WHERE object_id=?1 AND location_id=?2",
+                "SELECT COUNT(*) FROM replica
+                 WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
                 params![object.0.as_slice(), loc.0.as_slice()],
                 |r| r.get(0),
             )?;

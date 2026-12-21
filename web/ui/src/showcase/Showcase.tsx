@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsMac, mountsNow, mountsP
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
-import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksReportOnly } from '../fixtures/tasks'
+import { tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksReportOnly, tasksReportOnlyRepaired } from '../fixtures/tasks'
 import { EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyNowStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
@@ -17,12 +17,13 @@ import { DeleteDialog, DownloadFailedDialog, MkdirDialog, RenameDialog, UploadCo
 import { NotImplementedHost, notImplemented } from '../components/notImplemented'
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { ServerDirDialog } from '../views/ServerDirDialog'
+import { summarize } from '../model/tasks'
 import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
 import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
-import { photoBlobs, videoBlobs, videoEntries } from '../fixtures/structure'
+import { photoBlobs, quarantinedBlob, videoBlobs, videoEntries } from '../fixtures/structure'
 import { verifyOf, type Scenario } from '../fixtures/verify'
 
 /**
@@ -93,6 +94,7 @@ const stories: Story[] = [
   { id: 'fd-small', group: '文件详情页', title: '小文件', desc: '左边基本信息，右边存储结构。1 个 tile；点格子看 slice，点 slice 看 object。', el: <FileDetailStory blob={photoBlobs['IMG_2044.CR3']} /> },
   { id: 'fd-pano', group: '文件详情页', title: '待整理，且一部分 object 在离线的盘上', desc: '第 2 个 tile 同时是“待整理”和“部分可读”：格子右上角橙色，填充一半蓝一半红；slice 里红色的条是副本都离线的。', el: <FileDetailStory blob={photoBlobs['全景.jpg']} firstTile={1} /> },
   { id: 'fd-video', group: '文件详情页', title: '大文件：640 个 tile 一格一个', desc: '预选的是第 480 格：待整理而且全部不可读。其余各段：96–110 待整理；300–329 不可读；560–579 部分可读；末尾没写过。', el: <FileDetailStory blob={videoBlobs['婚礼-4K.mov']} firstTile={480} /> },
+  { id: 'fd-quarantined', group: '文件详情页', title: '有被隔离的副本', desc: '选中的 object 在网盘上有一份被隔离的副本（检查时发现损坏）：列在算数的副本后面，标“已隔离”和原因、隔离了多久；它不算数，读取不用，在任务页确认后删除。', el: <FileDetailStory blob={quarantinedBlob} /> },
   { id: 'fd-vm', group: '文件详情页', title: '稀疏的大文件', desc: '虚拟机磁盘，大半没写过（虚线空框）。', el: <FileDetailStory blob={videoBlobs['win10.qcow2']} /> },
   { id: 'fd-huge', group: '文件详情页', title: '超大文件：1 TiB，16384 个 tile', desc: '超过一屏能铺开的上限，一格代表一组 tile；点一组再展开。', el: <FileDetailStory blob={videoBlobs['备份-2023.img']} /> },
   { id: 'fv-idle', group: '文件核对', title: '还没开始', desc: '先说明要读出多少份副本、多少字节（有副本在网络上的存储位置时还会提示产生流量，这个文件没有）。没有开始时不提供“核对状态”着色（这时没有“本次”的状态），格子按“能不能读”着色；核对开始后出现切换，并自动切到“核对状态”。', el: <FileVerifyStory blob={pano} v={vIdle} /> },
@@ -130,6 +132,7 @@ const stories: Story[] = [
   { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线，或启用一块新的机械硬盘后就能继续。" onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove', group: '存储位置 · 对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-remove-quarantined', group: '存储位置 · 对话框', title: '移除（还有被隔离的副本）', desc: '已经排空，这里还有检查时隔离的副本：它们不挡移除，对话框先说明有几份，移除时记录丢掉、文件留在存储位置里。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, quarantinedCount: 3 }} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force', group: '存储位置 · 对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有唯一副本）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
@@ -153,9 +156,10 @@ const stories: Story[] = [
   { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查；确认真的丢了再照常修复。多少算大量还没定。', el: <TasksStory data={tasksPaused} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
   { id: 'task-running-check', group: '任务与维护', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮在它结束前不能再点，别的操作照常能点。', el: <TasksStory data={tasksChecking} busy={['check']} /> },
-  { id: 'task-report-only', group: '任务与维护', title: '现在的后端：检查只报告', desc: '后端现在给得出的样子：只列手动开始的任务（重新规划不报进度，也不能取消），检查发现有问题的副本只报告、不自动修复，受影响的文件给不出；回收预览、被隔离的副本、加速模式、孤儿检查标“未实现”。', el: <TasksStory data={tasksReportOnly} busy={['replan']} /> },
+  { id: 'task-report-only', group: '任务与维护', title: '现在的后端：检查只报告', desc: '后端现在给得出的样子：只列手动开始的任务（重新规划不报进度，也不能取消），检查发现有问题的副本只报告、不自动修复，受影响的文件给不出；回收预览、加速模式、孤儿检查标“未实现”。没有被隔离的副本时不显示那一块。', el: <TasksStory data={tasksReportOnly} busy={['replan']} /> },
+  { id: 'task-report-only-repaired', group: '任务与维护', title: '现在的后端：命令行修复之后', desc: '上次检查要求了修复（maintain check --repair）：隔离了 2 份，剩下 1 份（修复时找不到另一份当下核对通过的副本）只报告。被隔离的副本有 245 份，接口只给最晚隔离的一部分，卡片的合计、“要删除后才能补”的份数和“还有几份没有列出”按全部算；“全部删除”删全部。有一份没有文件指向它。', el: <TasksStory data={tasksReportOnlyRepaired} /> },
   { id: 'task-never-checked', group: '任务与维护', title: '现在的后端：还没有检查过', desc: '没有做完过一次检查时不显示数字。', el: <TasksStory data={tasksNeverChecked} /> },
-  { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回也认不出；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog copies={tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2))} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-delete-quarantined', group: '任务与维护 · 对话框', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回不会自动认回；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog summary={summarize(tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2)))} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'mnt-normal', group: '挂载', title: '有三个挂载', desc: '其中一个被外部卸载。', el: <MountsStory data={mountsData} /> },
   { id: 'mnt-now', group: '挂载', title: '现在的后端：列表不存盘', desc: '后端现在给得出的样子：被外部卸载的挂载留在列表里，可以重新挂载或清除记录，但列表只在常驻进程运行期间有；把列表存进本机配置、开机自动挂载标“未实现”；df 扣掉保留空间、整个文件系统一种口径，已经决定，还没做。', el: <MountsStory data={mountsNow} /> },

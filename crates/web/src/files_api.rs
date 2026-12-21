@@ -371,6 +371,23 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
                 ("live_bytes", o.live_bytes.to_string()),
                 ("checksum_algo", json::string("CRC32")),
                 ("replicas", json::array(replicas)),
+                // 被隔离的副本另外列：它们不算副本，上面的各种状态都不看它们。
+                (
+                    "quarantined",
+                    json::array(
+                        o.quarantined
+                            .iter()
+                            .map(|q| {
+                                json::object(&[
+                                    ("location", json::string(&names.of(q.location))),
+                                    ("location_id", json::string(&q.location.to_string())),
+                                    ("reason", json::string(q.reason.name())),
+                                    ("at", q.at.to_string()),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ])
         })
         .collect();

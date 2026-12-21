@@ -177,7 +177,7 @@ interface ApiTile {
   offset: number
   length: number
   slices: { seq: number; start: number; length: number; objectId: string; objectOffset: number }[]
-  objects: { id: string; size: number; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[] }[]
+  objects: { id: string; size: number; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[]; quarantined: { location: string; reason: 'corrupt' | 'missing'; at: number }[] }[]
 }
 
 /** 一个 tile 的细节：slice 的叠层、它们指向的 object 和各份副本。 */
@@ -194,6 +194,7 @@ export async function getTile(path: string[], index: number): Promise<TileDetail
       checksumAlgo: o.checksumAlgo,
       liveBytes: o.liveBytes,
       replicas: o.replicas.map((x) => ({ location: x.location, status: x.available ? 'online' : 'offline', verifiedAt: x.verifiedAt, check: x.check ?? undefined })),
+      quarantined: o.quarantined.map((q) => ({ location: q.location, reason: q.reason, at: q.at })),
     })),
   }
 }

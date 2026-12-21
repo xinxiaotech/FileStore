@@ -23,7 +23,7 @@ const quarantinedLoss: QuarantinedCopy[] = [
 ]
 
 /** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
-type FullTasks = Required<Omit<TasksData, 'manualOnly'>>
+type FullTasks = Required<Omit<TasksData, 'manualOnly' | 'quarantineTotal'>>
 
 export const tasksBusy: FullTasks = {
   running: [
@@ -78,8 +78,8 @@ export const tasksChecking: FullTasks = {
 }
 
 /**
- * 现在的后端给得出的：只有手动开始的任务，检查只报告、不自动修复，也给不出受影响的文件；其余各块没有。
- * 上次检查发现 3 份副本有问题，其中一个 object 没有好副本。重新规划不报进度。
+ * 现在的后端给得出的：只有手动开始的任务，检查只报告、不自动修复，也给不出受影响的文件；回收预览、加速模式、孤儿检查没有。
+ * 上次检查发现 3 份副本有问题，其中一个 object 没有好副本；没有被隔离的副本。重新规划不报进度。
  */
 export const tasksReportOnly: TasksData = {
   running: [{ id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: null, state: '进行中，2026-03-14 09:26 开始', paused: false, cancellable: false }],
@@ -88,7 +88,33 @@ export const tasksReportOnly: TasksData = {
   idle: [],
   events: tasksBusy.events,
   check: { good: 534_818, corrupt: 2, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 0, unreachableLocations: [], autoRepair: false },
+  quarantined: [],
   repairPaused: [],
+}
+
+/**
+ * 现在的后端，上次检查要求了修复（命令行的 maintain check --repair）：3 份有问题的副本里 2 份被隔离，
+ * 剩下 1 份修复时找不到另一份当下核对通过的副本，只报告。被隔离的副本累积了 245 份，接口只给最晚隔离的一部分，合计是全部的。
+ */
+export const tasksReportOnlyRepaired: TasksData = {
+  ...tasksReportOnly,
+  running: [],
+  check: { ...tasksReportOnly.check!, lostObjects: 0, quarantinedNow: 2 },
+  quarantined: [
+    { id: 'q7', location: '外置盘 Seagate-4T', file: '/文档/合同/2025-购房合同.pdf', fileCount: 1, objectId: '8e5f02b4a6', reason: 'corrupt', bytes: 3.1 * MiB, at: NOW - 3600_000, refill: 'waiting' },
+    { id: 'q8', location: '网盘', file: null, fileCount: 0, objectId: '5a0e77c3d1', reason: 'missing', bytes: null, at: NOW - 3600_000, refill: 'waiting' },
+    ...quarantinedBusy,
+  ],
+  quarantineTotal: {
+    count: 245,
+    bytes: 1.7 * GiB,
+    missing: 31,
+    blocked: 1,
+    byLocation: [
+      { location: '外置盘 Seagate-4T', count: 212 },
+      { location: '网盘', count: 33 },
+    ],
+  },
 }
 
 /** 现在的后端、还没有做完过一次检查：没有任务在跑。 */

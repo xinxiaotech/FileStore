@@ -7,7 +7,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use crate::clock::{Clock, ManualClock, Timestamp};
-use crate::data::{BlobId, DataError, DataLayer, Options};
+use crate::data::{BlobId, DataError, DataLayer, Options, QuarantineReason};
 use crate::meta::Meta;
 use crate::placement::{
     CacheRequirement, Count, DesiredState, LocationInfo, Locations, MinCopies, ObservedState,
@@ -151,10 +151,13 @@ impl Multi {
         });
     }
 
+    /// 算数的副本（被隔离的不在其中）。
     pub fn replicas(&self) -> BTreeMap<ObjectId, BTreeSet<LocationId>> {
         self.meta
             .with(|c| {
-                let mut stmt = c.prepare("SELECT object_id, location_id FROM replica")?;
+                let mut stmt = c.prepare(
+                    "SELECT object_id, location_id FROM replica WHERE quarantined_at IS NULL",
+                )?;
                 let rows = stmt.query_map([], |r| {
                     Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
                 })?;
@@ -168,6 +171,62 @@ impl Multi {
                 Ok(m)
             })
             .unwrap()
+    }
+
+    /// 被隔离的副本和各自的原因。
+    pub fn quarantined(&self) -> BTreeMap<(ObjectId, LocationId), QuarantineReason> {
+        self.meta
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT object_id, location_id, quarantine_reason FROM replica
+                     WHERE quarantined_at IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut m = BTreeMap::new();
+                for row in rows {
+                    let (o, l, reason) = row?;
+                    m.insert(
+                        (
+                            ObjectId(o.try_into().unwrap()),
+                            LocationId(l.try_into().unwrap()),
+                        ),
+                        QuarantineReason::parse(&reason).unwrap(),
+                    );
+                }
+                Ok(m)
+            })
+            .unwrap()
+    }
+
+    /// 把一份副本的记录标成被隔离，时间是现在；不动存储位置里的文件。
+    pub fn quarantine(&self, object: ObjectId, loc: LocationId, reason: QuarantineReason) {
+        let n = self
+            .meta
+            .with(|c| {
+                Ok(c.execute(
+                    "UPDATE replica SET quarantined_at=?3, quarantine_reason=?4
+                     WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
+                    rusqlite::params![
+                        object.0.as_slice(),
+                        loc.0.as_slice(),
+                        self.clock.now().0 as i64,
+                        reason.name()
+                    ],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(n, 1, "没有这份副本的记录，或者它已经被隔离");
+    }
+
+    /// 存储位置 `loc` 是第几个。
+    pub fn index_of(loc: LocationId) -> usize {
+        loc.0[0] as usize - 1
     }
 
     /// 每份副本的最后核对时间（毫秒），没核对过的是 `None`。
@@ -204,14 +263,51 @@ impl Multi {
         self.layer.reclaim().unwrap();
     }
 
+    /// 像常驻进程的维护循环那样过 `total` 这么久：每个探测间隔走一圈，按默认的间隔调和、
+    /// 淘汰缓存和回收，一圈里的先后和维护循环一样。时钟一小步一小步走，不像
+    /// `reclaim_everything` 那样一跳一小时：靠“隔了很久”才成立的行为在这里会露出来。
+    pub fn run_like_the_daemon(&self, total: Duration) {
+        let every = crate::maintenance::MaintenanceOptions::default();
+        let (mut elapsed, mut reconciled, mut reclaimed) =
+            (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        while elapsed < total {
+            self.clock.advance(every.probe_every);
+            elapsed += every.probe_every;
+            reconciled += every.probe_every;
+            reclaimed += every.probe_every;
+            if reconciled >= every.reconcile_every {
+                reconciled = Duration::ZERO;
+                self.layer.reconcile().unwrap();
+            }
+            self.layer.run_cache_jobs(16);
+            self.layer.flush_touches();
+            self.layer.flush_verified();
+            if reclaimed >= every.reclaim_every {
+                reclaimed = Duration::ZERO;
+                self.layer.evict_expired().unwrap();
+                self.layer.reclaim().unwrap();
+            }
+        }
+    }
+
     /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
+    /// 被隔离的副本：因为损坏而隔离的，文件留着；因为丢失而隔离的，没有文件。
     pub fn check_consistent(&self) -> Result<(), String> {
         let recorded = self.replicas();
+        let quarantined = self.quarantined();
         for (i, control) in self.controls.iter().enumerate() {
             let want: HashSet<ObjectId> = recorded
                 .iter()
                 .filter(|(_, locs)| locs.contains(&lid(i)))
                 .map(|(o, _)| *o)
+                .chain(
+                    quarantined
+                        .iter()
+                        .filter(|((_, l), reason)| {
+                            *l == lid(i) && **reason == QuarantineReason::Corrupt
+                        })
+                        .map(|((o, _), _)| *o),
+                )
                 .collect();
             let have: HashSet<ObjectId> = control.object_ids().into_iter().collect();
             if want != have {
@@ -234,12 +330,12 @@ impl Multi {
 }
 
 /// 任意存储位置上 `n` 份；保底一份，写入时同时写全部。
-fn copies(n: usize) -> Policy {
+pub(super) fn copies(n: usize) -> Policy {
     Policy::new(vec![ReplicaRequirementClause::n_of(n, Selector::any())])
 }
 
 /// 任意存储位置上 `n` 份，保底 `min` 份（按存储位置计）。
-fn copies_min(n: usize, min: usize) -> Policy {
+pub(super) fn copies_min(n: usize, min: usize) -> Policy {
     let mut p = copies(n);
     p.min_copies = MinCopies::of(min);
     p
@@ -661,6 +757,34 @@ fn reclaim_spares_a_file_recorded_as_a_replica_after_it_listed_what_is_due() {
 }
 
 #[test]
+fn reclaim_leaves_a_file_alone_when_the_location_records_a_replica_of_the_object() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let (object, _) = m.replicas().into_iter().next().unwrap();
+    // 两条不该有的待删除记录：这两个存储位置上都记着这个 object 的副本。一条没被认领，
+    // 一条像是上次回收认领之后没做完。
+    m.meta
+        .with(|c| {
+            for (loc, claimed) in [(lid(0), 0), (lid(1), 1)] {
+                c.execute(
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, ?3)",
+                    rusqlite::params![object.0.as_slice(), loc.0.as_slice(), claimed],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // 回收复核副本表：文件有副本记录，不删，记录丢弃。
+    assert_eq!(m.layer.reclaim().unwrap(), 0);
+    assert!(m.controls[0].contains(object) && m.controls[1].contains(object));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
 fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing_for_reclaim() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
@@ -979,6 +1103,11 @@ enum Step {
     /// 过一段时间（缓存副本的有效期是 100 秒）之后淘汰过期的缓存副本。
     Evict(u64),
     CacheJobs,
+    /// 把第几个存储位置上的一份副本写坏，再做一次带修复的检查；没有被隔离就把内容放回去
+    /// （另一份读不到时不能修复，坏副本留着的话之后再坏一份就真丢了，那不是要测的）。
+    Damage(usize),
+    /// 确认删除全部被隔离的副本。
+    DeleteQuarantined,
 }
 
 /// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
@@ -1058,6 +1187,8 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::Compact),
         2 => (0u64..300).prop_map(Step::Evict),
         1 => Just(Step::CacheJobs),
+        1 => (0usize..4).prop_map(Step::Damage),
+        1 => Just(Step::DeleteQuarantined),
     ]
 }
 
@@ -1122,6 +1253,32 @@ fn run(steps: &[Step]) -> Result<(), String> {
             Step::CacheJobs => {
                 m.layer.run_cache_jobs(10);
             }
+            Step::Damage(i) => {
+                let target = m
+                    .replicas()
+                    .into_iter()
+                    .find(|(_, locs)| locs.contains(&lid(*i)))
+                    .map(|(o, _)| o);
+                if let Some(object) = target {
+                    let control = &m.controls[*i];
+                    let original = control.read_directly(object);
+                    control.overwrite_directly(object, b"garbage".to_vec());
+                    m.layer.check(true).map_err(|e| format!("{n} check {e}"))?;
+                    if !m.quarantined().contains_key(&(object, lid(*i)))
+                        && let Some(original) = original
+                    {
+                        control.overwrite_directly(object, original);
+                    }
+                }
+            }
+            Step::DeleteQuarantined => {
+                m.layer
+                    .delete_quarantined(&crate::data::QuarantineSelection::All {
+                        location: None,
+                        until: None,
+                    })
+                    .map_err(|e| format!("{n} delete quarantined {e}"))?;
+            }
         }
         // 等后台的写结束再往下走：每一步之后的状态只由步骤决定，失败的用例才能重现和缩小。
         m.layer.wait_background_writes();
@@ -1131,6 +1288,13 @@ fn run(steps: &[Step]) -> Result<(), String> {
         if let Some((o, _)) = after.iter().find(|(_, have)| **have == 0) {
             return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
         }
+        // 因为损坏而隔离的副本，文件一直留着，直到用户确认删除。
+        for ((o, l), reason) in m.quarantined() {
+            if reason == QuarantineReason::Corrupt && !m.controls[Multi::index_of(l)].contains(o) {
+                return Err(format!("{n} {step:?} 之后被隔离的 {o:?}@{l:?} 的文件没了"));
+            }
+        }
+        // 隔离会让算数的副本变少，那是检查的本意，不在这一条之内。
         if matches!(step, Step::Reconcile | Step::Evict(_) | Step::Reclaim) {
             let need = policy.min_copies.required();
             for (o, had) in &before {
@@ -1195,7 +1359,7 @@ proptest! {
 }
 
 #[test]
-fn check_finds_missing_and_corrupt_replicas_and_repair_plus_reconcile_restores_them() {
+fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reconcile_to_replace() {
     let m = Multi::new(3, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
@@ -1222,21 +1386,77 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_plus_reconcile_restores_t
     assert_eq!(found.corrupt, vec![(*o2, b)]);
     assert!(found.lost.is_empty());
     assert_eq!(found.repaired, 0);
+    assert!(m.quarantined().is_empty(), "不修复的检查不动记录");
     // 内容读取仍然正确（回退到好的副本）。
     assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
 
+    // 修复把两份都隔离：记录留着，损坏的那份文件也留着，不登记待删除。
     let fixed = m.layer.check(true).unwrap();
     assert_eq!(fixed.repaired, 2);
-    // 损坏的旧文件还留在原来的存储位置里时，调和器不会把它当成新副本；回收之后再补。
-    for _ in 0..3 {
-        m.layer.reconcile().unwrap();
-        m.reclaim_everything();
-    }
+    assert_eq!(
+        m.quarantined(),
+        BTreeMap::from([
+            ((*o1, a), QuarantineReason::Missing),
+            ((*o2, b), QuarantineReason::Corrupt)
+        ])
+    );
+    assert!(m.controls[b.0[0] as usize - 1].contains(*o2));
+    let pending: i64 = m
+        .meta
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(pending, 0);
+    // 调和在第三个存储位置上补一份，不碰被隔离的那份。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.failed, r.unsatisfied), (2, 0, 0));
     assert!(m.replicas().values().all(|l| l.len() == 2));
+    assert!(!m.replicas()[o1].contains(&a) && !m.replicas()[o2].contains(&b));
+    m.reclaim_everything();
+    assert!(m.controls[b.0[0] as usize - 1].contains(*o2));
     m.check_consistent().unwrap();
-    let again = m.layer.check(false).unwrap();
-    assert_eq!((again.missing.len(), again.corrupt.len()), (0, 0));
+    // 再检查：被隔离的不再核对，其余都好；修复是幂等的。
+    let again = m.layer.check(true).unwrap();
+    assert_eq!(
+        (again.missing.len(), again.corrupt.len(), again.repaired),
+        (0, 0, 0)
+    );
+    assert_eq!(m.quarantined().len(), 2);
     assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+}
+
+#[test]
+fn a_quarantined_file_in_the_way_stays_until_deleted_and_then_the_daemon_refills_in_place() {
+    // 两个存储位置、两份：坏掉的那份只能补回原来的存储位置。
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let (object, _) = m.replicas().into_iter().next().unwrap();
+    m.controls[0].overwrite_directly(object, b"garbage".to_vec());
+    // 修复把它隔离：不算数，文件留着。
+    assert_eq!(m.layer.check(true).unwrap().repaired, 1);
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([1])]);
+    // 按常驻进程的节奏过很久：调和不往那里放新副本，回收不删被隔离的文件。
+    m.run_like_the_daemon(Duration::from_secs(60 * 60));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([1])]);
+    assert!(m.controls[0].contains(object));
+    assert_eq!(m.quarantined().len(), 1);
+    // 用户确认删除之后：坏文件过了宽限期被回收，调和在原处补上一份。调和的间隔比租约短，
+    // 每次复制失败都不能把那条待删除记录的期限往后推，否则它永远到不了期。
+    let done = m
+        .layer
+        .delete_quarantined(&crate::data::QuarantineSelection::All {
+            location: None,
+            until: None,
+        })
+        .unwrap();
+    assert_eq!(done.count, 1);
+    m.run_like_the_daemon(Duration::from_secs(20 * 60));
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.check_consistent().unwrap();
+    // 补回来的是好的：另一份读不到时靠它读。
+    m.set_offline(1, true);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
 #[test]
@@ -1252,6 +1472,7 @@ fn check_reports_lost_objects_and_leaves_their_records_alone() {
     assert_eq!(r.lost, vec![o]);
     assert_eq!(r.repaired, 0);
     assert_eq!(m.replicas()[&o].len(), 1);
+    assert!(m.quarantined().is_empty());
     assert!(matches!(
         m.layer.read_at(id, 0, 6),
         Err(DataError::ObjectUnavailable(_))
@@ -1274,6 +1495,7 @@ fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
         "唯一核对过的是坏的，另一份读不到，不能动记录"
     );
     assert!(r.unreachable >= 1);
+    assert!(m.quarantined().is_empty());
 }
 
 /// 写、刷出、整理、调和、回收同时进行，策略在 1 份和 2 份之间来回切换：
@@ -1344,7 +1566,7 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
 
 /// 持久副本一份在 b 盘；读缓存、写缓存各一份在 a 盘，有效期 100 秒。
 /// 用写缓存时写入只写写缓存（同时写 0 份持久副本）。
-fn cached(read: bool, write: bool) -> Policy {
+pub(super) fn cached(read: bool, write: bool) -> Policy {
     let spec = CacheRequirement {
         clause: ReplicaRequirementClause::n_of(1, Selector::tag("disk", "a")),
         ttl: Duration::from_secs(100),
@@ -2286,6 +2508,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert!(r.lost.is_empty());
     assert_eq!(r.repaired, 0);
     assert_eq!(m.replicas(), before);
+    assert!(m.quarantined().is_empty());
     // 没做完的检查不算“上次检查”。
     assert_eq!(m.layer.last_check().unwrap(), None);
 
@@ -2295,6 +2518,11 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert_eq!((r.checked, r.good, r.corrupt.len()), (8, 5, 3));
     assert_eq!(r.lost, vec![a]);
     assert_eq!(r.repaired, 1);
+    // 丢失的那个 object 两份都不动；另一个的坏副本被隔离。
+    assert_eq!(
+        m.quarantined(),
+        BTreeMap::from([((b, lid(0)), QuarantineReason::Corrupt)])
+    );
     // 做完的检查记进元数据库。
     let last = m.layer.last_check().unwrap().unwrap();
     assert!(last.repair);

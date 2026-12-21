@@ -32,8 +32,11 @@ function verifiedAt(id: string, salt: number): number | null {
   return h % 10 === 0 ? null : NOW - (1 + (h >>> 4) % 40) * 24 * 3600_000
 }
 
-/** 一格的情形：没写过；被改得很碎（待整理）；有 object 的副本只在离线的盘上（全部或一部分）。 */
-interface Cond { sparse?: boolean; frag?: boolean; lost?: 'some' | 'all' }
+/**
+ * 一格的情形：没写过；被改得很碎（待整理）；有 object 的副本只在离线的盘上（全部或一部分）；
+ * 第一个 object 在网盘上有一份被隔离的副本（检查时发现损坏，已在别处补齐）。
+ */
+interface Cond { sparse?: boolean; frag?: boolean; lost?: 'some' | 'all'; quarantined?: boolean }
 interface Spec { id: string; size: number; cond: (index: number) => Cond }
 
 /** 一格的 slice 和 object：先是按 object 上限切开、互不重叠的一排，再叠上若干次小改动。 */
@@ -58,6 +61,7 @@ function buildTile(spec: Spec, index: number): TileDetail {
       replicas: down
         ? [{ location: WD, status: 'offline', verifiedAt: verifiedAt(id, 2) }]
         : [{ location: SEAGATE, status: 'online', verifiedAt: verifiedAt(id, 1) }, { location: WD, status: 'offline', verifiedAt: verifiedAt(id, 2) }],
+      ...(c.quarantined && n === 0 ? { quarantined: [{ location: '网盘', reason: 'corrupt' as const, at: NOW - 2 * 24 * 3600_000 }] } : {}),
     })
   }
   for (let p = 0; p < length; p += MAX_OBJECT) add(p, Math.min(MAX_OBJECT, length - p))
@@ -190,6 +194,9 @@ const huge = make('备份-2023.img', '/视频/备份-2023.img', 1024 * GiB, (i) 
     : i >= 8040 && i < 8048 ? { frag: true, lost: 'all' }
     : i >= 12000 && i < 12010 ? { lost: 'some' }
     : {})
+
+/** 7.6 MiB：一个 tile、一个 object，它在网盘上的那份两天前检查时被隔离（损坏）。 */
+export const quarantinedBlob = make('IMG_3310.CR3', '/照片/2024/IMG_3310.CR3', 7.6 * MiB, () => ({ quarantined: true }))
 
 export const photoBlobs: Record<string, BlobFixture> = { [small.detail.name]: small, [pano.detail.name]: pano }
 export const videoBlobs: Record<string, BlobFixture> = { [video.detail.name]: video, [vm.detail.name]: vm, [huge.detail.name]: huge }

@@ -42,6 +42,8 @@ export interface Status {
   canStop: boolean
   /** 上次做完的完整性检查的结果；没有做完过是 null。 */
   lastCheck: LastCheckInfo | null
+  /** 现在被隔离、还没删除的副本数。 */
+  quarantinedCount: number
 }
 
 export const getStatus = () => get<Status>('/api/status')
@@ -56,7 +58,8 @@ export function dbCheckText(check: Status['dbCheck'], now: number): string {
 export function lastCheckText(c: LastCheckInfo | null, now: number): string {
   if (!c) return '从未检查'
   const bad = c.corrupt + c.missing
-  const found = c.lostObjectCount > 0 ? `${c.lostObjectCount.toLocaleString()} 个 object 没有好副本` : bad > 0 ? `${bad.toLocaleString()} 份副本损坏或丢失` : '全部通过'
+  const isolated = c.repair && c.repaired > 0 ? `（已隔离 ${c.repaired.toLocaleString()} 份）` : ''
+  const found = c.lostObjectCount > 0 ? `${c.lostObjectCount.toLocaleString()} 个 object 没有好副本` : bad > 0 ? `${bad.toLocaleString()} 份副本损坏或丢失${isolated}` : '全部通过'
   return `${span(Math.max(0, now - c.at))}前 · ${found}${c.unreachable > 0 ? ` · ${c.unreachable.toLocaleString()} 份接入不上` : ''}`
 }
 

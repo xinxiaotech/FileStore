@@ -140,12 +140,17 @@ fn execute(
                 .map_err(e)?;
             (
                 format!(
-                    "{}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}",
+                    "{}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}{}",
                     if r.cancelled { "已取消，" } else { "" },
                     r.checked,
                     r.missing.len(),
                     r.corrupt.len(),
-                    r.unreachable
+                    r.unreachable,
+                    if kind == Kind::Repair {
+                        format!("，隔离 {}", r.repaired)
+                    } else {
+                        String::new()
+                    }
                 ),
                 Some(r),
             )

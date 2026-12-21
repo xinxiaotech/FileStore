@@ -52,8 +52,8 @@ export interface CheckResult {
 export interface QuarantinedCopy {
   id: string
   location: string
-  /** 所属 object 涉及的文件，取第一个；fileCount 是涉及的文件数。 */
-  file: string
+  /** 所属 object 涉及的文件，取第一个；fileCount 是涉及的文件数。没有文件指向它时（例如用 blob 命令直接建的数据）为 null。 */
+  file: string | null
   fileCount: number
   objectId: string
   reason: 'corrupt' | 'missing'
@@ -66,6 +66,35 @@ export interface QuarantinedCopy {
    * blocked 只有这个存储位置能放，要等删除被隔离的副本才能在这里补一份。
    */
   refill: 'done' | 'waiting' | 'blocked'
+}
+
+/**
+ * 被隔离的副本的合计。列表只给出一部分（最晚隔离的若干份）时，这里仍然是全部的；
+ * 删除对话框也用它说明要删的那一批。
+ */
+export interface QuarantineSummary {
+  count: number
+  /** 文件占的空间；丢失的副本没有文件，不算。 */
+  bytes: number
+  /** 其中丢失的副本（只有记录）的份数。 */
+  missing: number
+  /** 其中要删除后才能在原处补一份的份数。 */
+  blocked: number
+  /** 各存储位置上的份数。 */
+  byLocation: { location: string; count: number }[]
+}
+
+/** 按列出的副本算合计：全部都列出了时用。 */
+export function summarize(copies: QuarantinedCopy[]): QuarantineSummary {
+  const byLocation = new Map<string, number>()
+  for (const q of copies) byLocation.set(q.location, (byLocation.get(q.location) ?? 0) + 1)
+  return {
+    count: copies.length,
+    bytes: copies.reduce((n, q) => n + (q.bytes ?? 0), 0),
+    missing: copies.filter((q) => q.reason === 'missing').length,
+    blocked: copies.filter((q) => q.refill === 'blocked').length,
+    byLocation: [...byLocation].map(([location, count]) => ({ location, count })),
+  }
 }
 
 /** 一个存储位置一次出现大量丢失，自动修复暂停：多半是挂载或路径出了问题。 */
@@ -108,8 +137,10 @@ export interface TasksData {
   reclaim?: ReclaimPreview
   /** 上次完整性检查的结果；后端还没有时不给。 */
   check?: CheckResult
-  /** 现在被隔离、还没删除的副本（跨多次检查累积）；后端还没有时不给。 */
+  /** 现在被隔离、还没删除的副本（跨多次检查累积），晚隔离的在前；后端还没有时不给。可以只是其中一部分，这时要给 quarantineTotal。 */
   quarantined?: QuarantinedCopy[]
+  /** 全部被隔离的副本的合计；不给时按 quarantined 算（它就是全部）。 */
+  quarantineTotal?: QuarantineSummary
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPause[]
   /** 加速模式；后端还没有时不给。 */
