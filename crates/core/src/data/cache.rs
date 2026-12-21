@@ -28,7 +28,7 @@ pub(crate) struct Jobs {
 /// 把读缓存要求当作唯一的要求，用来规划缓存副本该在哪里。
 pub(crate) fn cache_only(policy: &Policy) -> Option<(Policy, std::time::Duration)> {
     let spec = policy.read_cache.as_ref()?;
-    Some((Policy::new(vec![spec.clause.clone()]), spec.ttl))
+    Some((Policy::new(spec.clauses.clone()), spec.ttl))
 }
 
 pub(crate) struct ObjectInfo {

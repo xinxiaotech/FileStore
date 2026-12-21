@@ -163,10 +163,10 @@ impl MinCopies {
     }
 }
 
-/// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期。
+/// 缓存要求：一个副本要求（一组条目，希望在哪些存储位置各留一份缓存副本），加上有效期。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheRequirement {
-    pub clause: ReplicaRequirementClause,
+    pub clauses: Vec<ReplicaRequirementClause>,
     pub ttl: std::time::Duration,
 }
 
@@ -798,7 +798,7 @@ fn pick_write_targets(
     let is_busy = |id: &LocationId| needed_only.is_some_and(|busy| busy.contains(id));
     let mut cache_targets = match &policy.write.cache {
         Some(spec) => {
-            let mut only = Policy::new(vec![spec.clause.clone()]);
+            let mut only = Policy::new(spec.clauses.clone());
             only.min_copies = min.clone();
             plan(&only, locations, &[]).add
         }
@@ -1232,7 +1232,10 @@ mod tests {
 
     fn ssd_cache() -> Option<CacheRequirement> {
         Some(CacheRequirement {
-            clause: ReplicaRequirementClause::n_of(1, Selector::tag("media", "ssd")),
+            clauses: vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::tag("media", "ssd"),
+            )],
             ttl: std::time::Duration::from_secs(60),
         })
     }
@@ -1395,7 +1398,10 @@ mod tests {
             Selector::tag("media", "hdd"),
         )]);
         p.write.cache = Some(CacheRequirement {
-            clause: ReplicaRequirementClause::n_of(2, Selector::tag("media", "ssd")),
+            clauses: vec![ReplicaRequirementClause::n_of(
+                2,
+                Selector::tag("media", "ssd"),
+            )],
             ttl: std::time::Duration::from_secs(60),
         });
         // 平时：写缓存两份加两份持久副本。

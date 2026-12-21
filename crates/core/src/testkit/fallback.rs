@@ -309,7 +309,7 @@ fn a_fallback_replica_that_min_copies_always_needs_stays_and_is_not_renewed_by_r
     // 预期位置一份、保底 2 份：备用副本一直要留着。备用存储位置同时也是读缓存的存储位置。
     let mut p = expected(1, 2);
     p.read_cache = Some(CacheRequirement {
-        clause: ReplicaRequirementClause::n_of(1, spare_selector()),
+        clauses: vec![ReplicaRequirementClause::n_of(1, spare_selector())],
         ttl: Duration::from_secs(100),
     });
     let m = setup(3, p, &[0, 1], &[2]);
@@ -325,7 +325,7 @@ fn a_fallback_replica_that_min_copies_always_needs_stays_and_is_not_renewed_by_r
     // 保底降到 1 份：不再需要它，下一次淘汰就去掉；之后的读取再按读缓存建一份。
     let mut p = expected(1, 1);
     p.read_cache = Some(CacheRequirement {
-        clause: ReplicaRequirementClause::n_of(1, spare_selector()),
+        clauses: vec![ReplicaRequirementClause::n_of(1, spare_selector())],
         ttl: Duration::from_secs(100),
     });
     m.set_policy(p);
@@ -536,7 +536,7 @@ fn an_unexpired_cache_replica_on_a_drained_location_does_not_make_the_fallback_c
     // 还没到期：它不等有效期就被淘汰，备用副本只复制一次，读取也不让它留下来。
     let mut p = expected(1, 1);
     let rc = CacheRequirement {
-        clause: ReplicaRequirementClause::n_of(1, Selector::tag("rc", "y")),
+        clauses: vec![ReplicaRequirementClause::n_of(1, Selector::tag("rc", "y"))],
         ttl: Duration::from_secs(7 * 24 * 3600),
     };
     p.read_cache = Some(rc.clone());

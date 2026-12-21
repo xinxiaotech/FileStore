@@ -1106,7 +1106,11 @@ impl DataLayer {
                 other += 1;
             }
         }
-        let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let cache: &[_] = policy
+            .write
+            .cache
+            .as_ref()
+            .map_or(&[], |spec| &spec.clauses);
         let fallback = self.fallback_selector();
         for l in &all {
             let wanted = policy
@@ -1168,7 +1172,11 @@ impl DataLayer {
         if reasons.is_empty() {
             reasons.push(format!(
                 "预期位置{}{}选得出的存储位置按计数键算只有这么多份",
-                if cache.is_some() { "和写缓存" } else { "" },
+                if policy.write.cache.is_some() {
+                    "和写缓存"
+                } else {
+                    ""
+                },
                 if fallback.is_some() {
                     "加上备用存储位置"
                 } else {

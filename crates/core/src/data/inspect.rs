@@ -698,7 +698,11 @@ impl DataLayer {
         if write_targets(policy, &by_configuration(all)).reachable < need {
             return FallbackReason::ByConfiguration;
         }
-        let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let cache: &[_] = policy
+            .write
+            .cache
+            .as_ref()
+            .map_or(&[], |spec| &spec.clauses);
         let blocked: Vec<LocationId> = all
             .iter()
             .filter(|l| {

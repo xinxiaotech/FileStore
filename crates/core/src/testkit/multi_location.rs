@@ -1766,7 +1766,10 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
 /// 用写缓存时写入只写写缓存（同时写 0 份持久副本）。
 pub(super) fn cached(read: bool, write: bool) -> Policy {
     let spec = CacheRequirement {
-        clause: ReplicaRequirementClause::n_of(1, Selector::tag("disk", "a")),
+        clauses: vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("disk", "a"),
+        )],
         ttl: Duration::from_secs(100),
     };
     Policy {
@@ -2009,8 +2012,10 @@ fn eviction_counts_copies_by_the_count_key() {
 fn of_several_expired_cache_replicas_only_as_many_go_as_min_copies_allows() {
     // 写缓存两份（a 盘两个存储位置），写入只写写缓存；存放持久副本的存储位置离线。
     let mut p = cached(false, true);
-    p.write.cache.as_mut().unwrap().clause =
-        ReplicaRequirementClause::n_of(2, Selector::tag("disk", "a"));
+    p.write.cache.as_mut().unwrap().clauses = vec![ReplicaRequirementClause::n_of(
+        2,
+        Selector::tag("disk", "a"),
+    )];
     let m = Multi::new(4, p);
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();

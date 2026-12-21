@@ -198,7 +198,7 @@ impl Settings {
         let cache = |v: &Option<String>| {
             let (k, v) = cache_tag(v.as_deref()?)?;
             Some(CacheRequirement {
-                clause: ReplicaRequirementClause::n_of(1, Selector::tag(k, v)),
+                clauses: vec![ReplicaRequirementClause::n_of(1, Selector::tag(k, v))],
                 ttl,
             })
         };
@@ -535,7 +535,7 @@ mod tests {
         let p = get(&meta).unwrap();
         assert_eq!(p.read_cache.unwrap().ttl.as_secs(), 60);
         assert_eq!(
-            p.write.cache.unwrap().clause.selector,
+            p.write.cache.unwrap().clauses[0].selector,
             Selector::tag("tier", "ssd")
         );
         update(
