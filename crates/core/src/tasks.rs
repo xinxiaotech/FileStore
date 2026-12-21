@@ -54,6 +54,19 @@ impl Kind {
         }
     }
 
+    /// 给人看的名字。常驻进程发起的调和叫“调和”，手动开始的叫“重新规划”。
+    pub fn label(self, origin: Origin) -> &'static str {
+        match (self, origin) {
+            (Kind::Reconcile, Origin::Manual) => "重新规划",
+            (Kind::Reconcile, Origin::Auto) => "调和",
+            (Kind::Reclaim, _) => "回收",
+            (Kind::Evict, _) => "淘汰缓存",
+            (Kind::Check, _) => "完整性检查",
+            (Kind::ResumeRepair, _) => "照常修复",
+            (Kind::Recheck, _) => "读到损坏之后的核对",
+        }
+    }
+
     /// 同一组的任务不同时跑：检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停的状态，
     /// 算一组。
     fn group(self) -> u8 {
@@ -148,9 +161,18 @@ pub struct Finished {
     pub message: String,
 }
 
-/// 同一组的任务已经在进行。
+/// 同一组的任务已经在进行：是哪一种、谁发起的。
 #[derive(Debug)]
-pub struct Busy;
+pub struct Busy {
+    pub kind: Kind,
+    pub origin: Origin,
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}正在进行，等它结束", self.kind.label(self.origin))
+    }
+}
 
 /// 没有这个进行中的任务（可能已经结束）。
 #[derive(Debug, PartialEq, Eq)]
@@ -397,8 +419,11 @@ impl Tasks {
     /// 登记一个开始的任务。同一组的任务已经在进行时拒绝。
     pub fn begin(&self, kind: Kind, origin: Origin) -> Result<Running, Busy> {
         let mut st = lock(&self.state);
-        if st.running.iter().any(|t| t.kind.group() == kind.group()) {
-            return Err(Busy);
+        if let Some(t) = st.running.iter().find(|t| t.kind.group() == kind.group()) {
+            return Err(Busy {
+                kind: t.kind,
+                origin: t.origin,
+            });
         }
         st.next_id += 1;
         let task = Arc::new(Task {
@@ -522,6 +547,12 @@ mod tests {
         let check = tasks.begin(Kind::Check, Origin::Manual).unwrap();
         // 手动开始的和常驻进程发起的一样算。
         assert!(tasks.begin(Kind::Check, Origin::Auto).is_err());
+        // 同组的另一种也拒绝，说的是正在进行的那一种。
+        let busy = tasks
+            .begin(Kind::ResumeRepair, Origin::Manual)
+            .err()
+            .unwrap();
+        assert_eq!(busy.to_string(), "完整性检查正在进行，等它结束");
         let reconcile = tasks.begin(Kind::Reconcile, Origin::Auto).unwrap();
         assert_ne!(check.id, reconcile.id);
         assert_eq!(tasks.running().len(), 2);

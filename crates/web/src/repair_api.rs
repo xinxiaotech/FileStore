@@ -39,7 +39,7 @@ pub(crate) fn paused_json(svc: &Services) -> Result<String, (u16, String)> {
 }
 
 /// 照常修复一个存储位置（`location` 是名字）：在后台按修复的规则处理它上面暂缓修复的副本，
-/// 立刻返回任务编号。它没有暂停时、检查或另一次照常修复在进行时拒绝。
+/// 立刻返回任务编号。它没有暂停时、检查、另一次照常修复或读到损坏之后的核对在进行时拒绝。
 /// 隔离了副本的，做完之后调和马上开始（由任务登记处发起）。
 pub(crate) fn resume(svc: &Services, req: &Request) -> R {
     need_post(req)?;
@@ -56,7 +56,7 @@ pub(crate) fn resume(svc: &Services, req: &Request) -> R {
     let task = svc
         .tasks
         .begin(Kind::ResumeRepair, Origin::Manual)
-        .map_err(|_| (409, "检查或照常修复正在进行，等它结束".to_string()))?;
+        .map_err(crate::tasks_api::busy)?;
     let (layer, events) = (svc.layer.clone(), svc.events.clone());
     let task_id = task.id;
     let name = name.to_string();

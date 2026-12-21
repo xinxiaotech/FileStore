@@ -19,10 +19,9 @@ pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     }
 }
 
-const BUSY: &str = "这个任务已经在进行，等它结束";
-
-fn busy(_: Busy) -> (u16, String) {
-    (409, BUSY.into())
+/// 同组的任务正在进行：说清是哪一个（检查、照常修复和读到损坏之后的核对算一组）。
+pub(crate) fn busy(b: Busy) -> (u16, String) {
+    (409, b.to_string())
 }
 
 /// 执行一个任务并等它做完（`/api/maintain`，给脚本用）。和在后台开始的一样登记，同一种任务

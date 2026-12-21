@@ -339,15 +339,7 @@ pub(crate) fn print_tasks(
         writeln!(out, "{line}").map_err(|e| e.to_string())
     };
     let now = SystemClock.now().0;
-    let name = |k: Kind, o: Origin| match (k, o) {
-        (Kind::Reconcile, Origin::Manual) => "重新规划",
-        (Kind::Reconcile, Origin::Auto) => "调和",
-        (Kind::Reclaim, _) => "回收",
-        (Kind::Evict, _) => "淘汰缓存",
-        (Kind::Check, _) => "完整性检查",
-        (Kind::ResumeRepair, _) => "照常修复",
-        (Kind::Recheck, _) => "读到损坏之后的核对",
-    };
+    let name = |k: Kind, o: Origin| k.label(o);
     let unit = |k: Kind| match k {
         Kind::Reconcile => "个 object",
         Kind::Reclaim => "项到期的待删除",
