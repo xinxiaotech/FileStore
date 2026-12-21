@@ -684,13 +684,16 @@ impl DataLayer {
 
     // ---- 回收 ----
 
-    /// 物理删除待删除表里已到期的 object，返回删除的个数。
+    /// 物理删除待删除表里已到期的 object，返回删除的个数，先到期的先删。
     /// 先认领再删除；删除失败则保留已认领的记录，下次继续。
+    ///
+    /// 认领时记录必须还在、还是到期的：列出到期记录之后，写入可能已经提交（登记被撤销，
+    /// 文件成了副本），复制可能沿用了这条登记并延长了期限。这时文件有主，不能删。
     pub fn reclaim(&self) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt =
-                c.prepare("SELECT object_id, location_id FROM gc_queue WHERE due_at <= ?1")?;
+                c.prepare("SELECT object_id, location_id FROM gc_queue WHERE due_at <= ?1 ORDER BY due_at, object_id, location_id")?;
             let rows = stmt.query_map(params![now], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
@@ -706,13 +709,16 @@ impl DataLayer {
             let Some(store) = self.store(loc) else {
                 continue;
             };
-            self.meta.with(|c| {
-                c.execute(
-                    "UPDATE gc_queue SET claimed=1 WHERE object_id=?1 AND location_id=?2",
-                    params![oid.0.as_slice(), loc.0.as_slice()],
-                )?;
-                Ok(())
+            let claimed = self.meta.with(|c| {
+                Ok(c.execute(
+                    "UPDATE gc_queue SET claimed=1
+                     WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
+                    params![oid.0.as_slice(), loc.0.as_slice(), now],
+                )?)
             })?;
+            if claimed == 0 {
+                continue;
+            }
             match store.delete(oid) {
                 Ok(()) | Err(StorageError::NotFound) => {}
                 Err(_) => continue,

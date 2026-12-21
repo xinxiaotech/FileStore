@@ -626,6 +626,41 @@ fn a_flush_waits_until_min_copies_is_reached_but_no_longer() {
 }
 
 #[test]
+fn reclaim_spares_a_file_recorded_as_a_replica_after_it_listed_what_is_due() {
+    let m = Multi::new(2, copies_min(2, 1));
+    // 一个已删除的 blob：它的 object 在两个存储位置上各有一条待删除记录，回收会先处理它们。
+    let gone = m.layer.create().unwrap();
+    m.layer.write_at(gone, 0, b"old data").unwrap();
+    m.layer.flush(gone).unwrap();
+    m.layer.delete(gone).unwrap();
+    m.clock.advance(Duration::from_secs(1));
+    // 第二份在后台写，很慢：比登记的租约还久。
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].hold(Op::Put);
+    m.layer.flush(id).unwrap();
+    m.controls[1].wait_held(1);
+    m.clock.advance(Duration::from_secs(3600));
+    // 回收列出到期的记录（含那份还在写的登记），在删第一个文件时停住。
+    m.controls[0].hold(Op::Delete);
+    std::thread::scope(|s| {
+        let reclaim = s.spawn(|| m.layer.reclaim());
+        m.controls[0].wait_held(1);
+        // 这时后台的写完成，撤销登记，把文件记成副本。
+        m.controls[1].release(Op::Put);
+        m.layer.wait_background_writes();
+        assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+        m.controls[0].release(Op::Delete);
+        reclaim.join().unwrap().unwrap();
+    });
+    // 回收轮到那条登记时它已经不在了：文件是副本，不能删。
+    assert_eq!(replica_sets(&m), vec![BTreeSet::from([0, 1])]);
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
 fn a_background_write_that_fails_is_cleaned_up_and_redone_by_the_reconciler() {
     let m = Multi::new(2, copies(2));
     let id = m.layer.create().unwrap();
