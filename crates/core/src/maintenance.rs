@@ -1,7 +1,7 @@
 //! 后台维护：探测存储位置状态、存储位置状态变化时立即调和、定期调和、淘汰缓存和回收。
 //!
 //! 分两个线程。巡视线程每隔一小段时间探测离线的存储位置、在后台重新查在线的存储位置的空间、
-//! 看存储位置状态变没变、处理读缓存
+//! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、处理读缓存
 //! 的排队、写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
 //! 耗时的事。到时候的任务交给执行线程，按调和、淘汰、回收的顺序一个一个做，每个都作为常驻
 //! 进程发起的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同种任务不会
@@ -168,6 +168,8 @@ impl Maintainer {
                 let mut last_reconcile = Instant::now();
                 let mut last_reclaim = Instant::now();
                 let mut last_evict = Instant::now();
+                // 上一次看到的触到保留空间的存储位置：新触到的马上淘汰缓存副本腾空间，不等定期的。
+                let mut last_hit: Vec<LocationId> = Vec::new();
                 loop {
                     {
                         let guard = shared.state.lock().unwrap();
@@ -204,7 +206,15 @@ impl Maintainer {
                     layer.run_cache_jobs(16);
                     layer.flush_touches();
                     layer.flush_verified();
-                    if last_evict.elapsed() >= opts.reclaim_every {
+                    let hit: Vec<LocationId> = view
+                        .locations()
+                        .into_iter()
+                        .filter(|l| l.reserve_hit())
+                        .map(|l| l.id)
+                        .collect();
+                    let newly_hit = hit.iter().any(|id| !last_hit.contains(id));
+                    last_hit = hit;
+                    if newly_hit || last_evict.elapsed() >= opts.reclaim_every {
                         last_evict = Instant::now();
                         schedule(&tasks, Kind::Evict, opts.reclaim_every);
                         due.push(Kind::Evict);

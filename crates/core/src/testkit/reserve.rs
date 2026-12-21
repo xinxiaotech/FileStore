@@ -172,3 +172,90 @@ fn compaction_may_use_a_quarter_of_the_reserve_but_writes_may_not() {
     );
     assert_eq!(m.layer.read_at(id, 0, 10).unwrap(), b"aabbcccccc");
 }
+
+/// 每个存储位置上的副本数（下标）。
+fn count_on(m: &Multi, i: usize) -> usize {
+    m.replicas()
+        .values()
+        .filter(|locs| locs.contains(&lid(i)))
+        .count()
+}
+
+#[test]
+fn hitting_the_reserve_evicts_cache_replicas_oldest_first_but_never_protected_ones() {
+    // 写缓存在 a 盘（loc0、loc1），持久副本在 b 盘；写入只写写缓存。loc1 设成只读，写缓存都在 loc0。
+    let m = Multi::new(4, super::multi_location::cached(false, true));
+    m.edit_location(1, |l| l.desired = crate::placement::DesiredState::ReadOnly);
+    // 按写入的先后记下 object：先写的缓存副本先到期。
+    let mut objects = Vec::new();
+    for data in [b"aaaaaa", b"bbbbbb", b"cccccc"] {
+        let before = m.replicas();
+        write(&m, data).1.unwrap();
+        objects.extend(m.replicas().into_keys().filter(|o| !before.contains_key(o)));
+        m.clock.advance(std::time::Duration::from_secs(1));
+    }
+    assert_eq!(objects.len(), 3);
+    // 调和补上持久副本：这三份缓存副本不再受保护。
+    m.layer.reconcile().unwrap();
+    assert!(
+        m.replicas()
+            .values()
+            .all(|locs| locs.contains(&lid(0)) && locs.len() == 2)
+    );
+    // 第四份还没有持久副本：它的缓存副本受保底份数保护。
+    write(&m, b"dddddd").1.unwrap();
+    assert_eq!(count_on(&m, 0), 4);
+
+    // 没触到保留空间时不淘汰。
+    m.edit_location(0, |l| {
+        l.free = Some(41);
+        l.reserve = 40;
+    });
+    assert_eq!(
+        m.layer
+            .evict_for_space_with(&mut |_, _| true)
+            .unwrap()
+            .evicted,
+        0
+    );
+    // 触到了：要腾出 10 字节（保留 40，余量 10），先淘汰到期早的两份（各 6 字节）。
+    m.edit_location(0, |l| l.free = Some(40));
+    let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.evicted, r.for_space), (2, 2));
+    assert!(
+        r.message().contains("腾出空间淘汰了 2 份"),
+        "{}",
+        r.message()
+    );
+    let left: Vec<_> = m
+        .replicas()
+        .into_iter()
+        .filter(|(_, locs)| locs.contains(&lid(0)))
+        .map(|(o, _)| o)
+        .collect();
+    // 留下的是最晚写的那份和受保护的那份。
+    assert_eq!(left.len(), 2);
+    assert!(!left.contains(&objects[0]) && !left.contains(&objects[1]));
+    assert!(left.contains(&objects[2]));
+    // 文件还没删，可用空间没有回升，loc0 照样不接收新数据。
+    m.edit_location(1, |l| l.desired = crate::placement::DesiredState::Enabled);
+    write(&m, b"eeeeee").1.unwrap();
+    let newest = m.replicas();
+    assert_eq!(count_on(&m, 0), 2, "新数据没有放到 loc0：{newest:?}");
+    // 已经等着回收的算在里面：不再多淘汰。
+    assert_eq!(m.layer.evict_with(&mut |_, _| true).unwrap().evicted, 0);
+    // 即使还差很多，受保护的那份也不淘汰（剩下的两份里一份受保护）。
+    m.edit_location(0, |l| l.reserve = 1 << 20);
+    m.layer.evict_with(&mut |_, _| true).unwrap();
+    assert_eq!(count_on(&m, 0), 1);
+    // 回收删掉文件、可用空间回到保留空间之上，又接收新数据。
+    m.reclaim_everything();
+    m.edit_location(0, |l| {
+        l.reserve = 40;
+        l.free = Some(1000);
+    });
+    m.edit_location(1, |l| l.desired = crate::placement::DesiredState::ReadOnly);
+    write(&m, b"ffffff").1.unwrap();
+    assert_eq!(count_on(&m, 0), 2);
+    m.check_consistent().unwrap();
+}

@@ -279,11 +279,9 @@ pub(crate) fn start_daemon(
                     r.removed,
                     cancelled(r.cancelled)
                 )),
-                Event::Evicted(r) if r.cancelled || r.evicted > 0 => Some(format!(
-                    "淘汰了 {} 份过期的缓存副本{}",
-                    r.evicted,
-                    cancelled(r.cancelled)
-                )),
+                Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
+                    Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
+                }
                 Event::Failed(m) => Some(format!("后台任务出错：{m}")),
                 _ => None,
             };
