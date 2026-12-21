@@ -88,7 +88,7 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
       out.push({
         level: 'warn',
         title: `${l.name} 触到保留空间`,
-        detail: `剩余 ${size(l.free)}，保留 ${size(l.reserve)}，暂时不再放入新数据；读和删除不受影响。这里可淘汰的缓存副本会被淘汰，文件过了宽限期删掉、空间回升之后自动恢复。`,
+        detail: `剩余 ${size(l.free)}，保留 ${size(l.reserve)}，暂时不再放入新数据；读和删除不受影响。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。`,
         action: { label: '调整', page: 'locations' },
       })
     }

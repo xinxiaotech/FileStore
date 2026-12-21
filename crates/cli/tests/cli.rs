@@ -1064,6 +1064,7 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
         "{status}"
     );
     assert!(status.contains("触到保留空间"), "{status}");
+    assert!(status.contains("--reserve 调低保留空间"), "{status}");
     let out = run(&db, &["file", "put", "/a.txt"], Some(b"hello"));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);

@@ -179,7 +179,7 @@ function writeBlockReason(l: LocationInfo): string | null {
     case 'degraded':
       break
   }
-  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里可淘汰的缓存副本会被淘汰，文件过了宽限期删掉、空间回升之后自动恢复。' : null
+  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。' : null
 }
 
 /** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */

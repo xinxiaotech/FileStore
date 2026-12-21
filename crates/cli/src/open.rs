@@ -174,7 +174,7 @@ pub(crate) fn print_locations(o: &Opened) {
                 String::new()
             },
             if l.reserve_hit() {
-                "，触到保留空间：暂不接收新数据"
+                "，触到保留空间：暂不接收新数据；有可淘汰的缓存副本时会淘汰它们，没有的话要腾出空间，或者用 location set 名字 --reserve 调低保留空间"
             } else {
                 ""
             }
