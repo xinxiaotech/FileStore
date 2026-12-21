@@ -24,6 +24,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Mount { .. }
             | Command::Umount { .. }
             | Command::Mounts { .. }
+            | Command::Maintain(MaintainCommand::Tasks)
     ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
@@ -291,8 +292,176 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
     Ok(())
 }
 
+/// 多久以前，给人看的说法。
+fn ago(now_ms: u64, at_ms: u64) -> String {
+    let s = now_ms.saturating_sub(at_ms) / 1000;
+    match s {
+        0..60 => format!("{s} 秒前"),
+        60..3600 => format!("{} 分钟前", s / 60),
+        3600..86400 => format!("{} 小时前", s / 3600),
+        _ => format!("{} 天前", s / 86400),
+    }
+}
+
+/// 一段时长，给人看的说法。
+fn length(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..60 => format!("{s} 秒"),
+        60..3600 => format!("{} 分钟", s / 60),
+        3600..86400 => format!("{} 小时", s / 3600),
+        _ => format!("{} 天", s / 86400),
+    }
+}
+
+/// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
+/// 并给出记在元数据库里的上次检查。
+pub(crate) fn print_tasks(
+    tasks: Option<&filestore_core::tasks::Tasks>,
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    use filestore_core::tasks::{Kind, Origin};
+    let w = |out: &mut dyn std::io::Write, line: String| {
+        writeln!(out, "{line}").map_err(|e| e.to_string())
+    };
+    let now = SystemClock.now().0;
+    let name = |k: Kind, o: Origin| match (k, o) {
+        (Kind::Reconcile, Origin::Manual) => "重新规划",
+        (Kind::Reconcile, Origin::Auto) => "调和",
+        (Kind::Reclaim, _) => "回收",
+        (Kind::Evict, _) => "淘汰缓存",
+        (Kind::Check, _) => "完整性检查",
+        (Kind::Repair, _) => "检查并修复",
+    };
+    let unit = |k: Kind| match k {
+        Kind::Reconcile => "个 object",
+        Kind::Reclaim => "项到期的待删除",
+        Kind::Evict => "份过期的缓存副本",
+        Kind::Check | Kind::Repair => "份副本",
+    };
+    let who = |o: Origin| match o {
+        Origin::Manual => "手动开始",
+        Origin::Auto => "常驻进程发起",
+    };
+    match tasks {
+        None => w(
+            out,
+            "没有运行中的 serve 或 mount：后台任务只在它们运行时进行，记录也只在它们的内存里。"
+                .into(),
+        )?,
+        Some(tasks) => {
+            let running = tasks.running();
+            if running.is_empty() {
+                w(out, "没有进行中的后台任务。".into())?;
+            } else {
+                w(out, "进行中：".into())?;
+                for t in &running {
+                    let progress = if t.total() > 0 {
+                        format!("已处理 {} / {} {}", t.done(), t.total(), unit(t.kind))
+                    } else {
+                        "刚开始".into()
+                    };
+                    w(
+                        out,
+                        format!(
+                            "  [{}] {}（{}，{}开始）：{progress}{}",
+                            t.id,
+                            name(t.kind, t.origin),
+                            who(t.origin),
+                            ago(now, t.started_at_ms),
+                            if t.cancelling() {
+                                "，正在取消"
+                            } else {
+                                ""
+                            }
+                        ),
+                    )?;
+                }
+            }
+            let scheduled = tasks.schedules();
+            if !scheduled.is_empty() {
+                w(out, "定期：".into())?;
+                for s in scheduled {
+                    let next = if running.iter().any(|t| t.kind == s.kind) {
+                        "正在做".to_string()
+                    } else if s.next_at_ms > now {
+                        format!("下次约 {}后", length(s.next_at_ms - now))
+                    } else {
+                        "等同种任务结束后就做".into()
+                    };
+                    w(
+                        out,
+                        format!(
+                            "  {}：每 {}一次，{next}",
+                            name(s.kind, Origin::Auto),
+                            length(s.every_ms)
+                        ),
+                    )?;
+                }
+            }
+            let finished = tasks.finished();
+            if !finished.is_empty() {
+                w(out, "最近结束的（新的在前）：".into())?;
+                for f in finished.iter().rev() {
+                    w(
+                        out,
+                        format!(
+                            "  [{}] {}（{}，{}结束）：{}{}",
+                            f.id,
+                            name(f.kind, f.origin),
+                            who(f.origin),
+                            ago(now, f.finished_at_ms),
+                            if f.ok { "" } else { "失败：" },
+                            f.message
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+    let names: std::collections::HashMap<_, _> = locations::list(meta)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.id, l.name))
+        .collect();
+    match layer.last_check().map_err(|e| e.to_string())? {
+        None => w(out, "上次检查：还没有做完过一次检查。".into())?,
+        Some(c) => {
+            let mut line = format!(
+                "上次检查（{}）：无误 {}，损坏 {}，丢失 {}，接入不上 {}（按副本计）；数据已丢失的 object {}",
+                ago(now, c.at_ms),
+                c.good,
+                c.corrupt,
+                c.missing,
+                c.unreachable,
+                c.lost
+            );
+            if c.repair {
+                line.push_str(&format!("；修复了 {} 份", c.repaired));
+            }
+            if !c.unreachable_at.is_empty() {
+                let at: Vec<&str> = c
+                    .unreachable_at
+                    .iter()
+                    .map(|l| names.get(l).map_or("已移除的存储位置", |n| n.as_str()))
+                    .collect();
+                line.push_str(&format!("；接入不上的存储位置：{}", at.join("、")));
+            }
+            w(out, line)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(), Failure> {
     match cmd {
+        MaintainCommand::Tasks => {
+            // 有常驻进程时已经转给它了，到这里说明没有。
+            let o = open_all(db, Need::Nothing)?;
+            print_tasks(None, &o.layer, &o.meta, &mut std::io::stdout().lock())?;
+        }
         MaintainCommand::Status => {
             let o = open_all(db, Need::Report)?;
             println!("存储位置：");

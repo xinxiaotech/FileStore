@@ -1060,6 +1060,27 @@ fn commands_coexist_with_a_running_serve() {
             text(&o)
         );
     }
+    // 查看后台任务：转给 serve 回答，列出网页上开始的任务和定期任务的安排。
+    let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
+    assert_eq!(c, 200);
+    let mut listed = String::new();
+    for _ in 0..200 {
+        let o = run(&["maintain", "tasks"]);
+        assert!(o.status.success(), "{}", text(&o));
+        listed = text(&o);
+        if listed.contains("最近结束的") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        listed.contains("完整性检查（手动开始，")
+            && listed.contains("结束）：核对 ")
+            && listed.contains("调和：每 5 分钟一次，下次约 ")
+            && listed.contains("回收：每 1 分钟一次，")
+            && listed.contains("上次检查（"),
+        "{listed}"
+    );
     // 查看状态：成功，并说明这个存储位置被占用。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
@@ -1080,6 +1101,14 @@ fn commands_coexist_with_a_running_serve() {
     );
     // serve 停掉之后一切恢复。
     drop(server);
+    // 没有常驻进程时查看后台任务：说明它们只在常驻进程里进行，给出记在元数据库里的上次检查。
+    let o = run(&["maintain", "tasks"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("没有运行中的 serve 或 mount") && text(&o).contains("上次检查（"),
+        "{}",
+        text(&o)
+    );
     assert!(run(&["file", "mkdir", "/after"]).status.success());
     assert!(
         run_in(&["file", "put", "/after/a.txt"], b"direct")

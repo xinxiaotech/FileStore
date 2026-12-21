@@ -229,6 +229,9 @@ pub enum BlobCommand {
 pub enum MaintainCommand {
     /// 概况：存储位置、策略、数据量，以及还有什么要处理
     Status,
+    /// 后台任务：进行中的（进度、由谁发起）、定期任务下次什么时候做、最近结束的，以及上次检查。
+    /// 后台任务只在 serve 或 mount 里进行，这条命令转给它来回答
+    Tasks,
     /// 物理删除已到期的待删除 object
     Reclaim,
     /// 让每个 object 的副本符合策略：补缺的，满足后清多余的

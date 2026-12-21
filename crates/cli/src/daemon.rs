@@ -9,6 +9,7 @@ use filestore_core::clock::SystemClock;
 
 use crate::blob::blob;
 use crate::cli::*;
+use crate::commands::print_tasks;
 use crate::open::*;
 use crate::{files, mounts, remote};
 
@@ -87,7 +88,7 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         ) => false,
         Command::Blob(_) => true,
         Command::Location(LocationCommand::Remove { .. }) => true,
-        Command::Maintain(MaintainCommand::Status) => false,
+        Command::Maintain(MaintainCommand::Status | MaintainCommand::Tasks) => false,
         Command::Maintain(_) => true,
         _ => false,
     }
@@ -133,10 +134,18 @@ pub(crate) fn start_daemon(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
     );
+    // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
+    let tasks = Arc::new(filestore_core::tasks::Tasks::default());
     // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
     let mounts = Arc::new(mounts::Mounts::new(fs.clone()));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts) = (fs.clone(), o.layer.clone(), mounts.clone());
+        let (fs, layer, mounts, tasks, meta) = (
+            fs.clone(),
+            o.layer.clone(),
+            mounts.clone(),
+            tasks.clone(),
+            o.meta.clone(),
+        );
         Arc::new(
             move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
                 let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
@@ -218,6 +227,9 @@ pub(crate) fn start_daemon(
                         files::outln!(io, "已清除 {} 的记录", mountpoint.display());
                         Ok(())
                     }
+                    Command::Maintain(MaintainCommand::Tasks) => {
+                        print_tasks(Some(&tasks), &layer, &meta, io.out)
+                    }
                     _ => Err("这条命令不能转给运行中的服务".into()),
                 }
             },
@@ -226,8 +238,6 @@ pub(crate) fn start_daemon(
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let events = Arc::new(filestore_web::Events::default());
-    // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
-    let tasks = Arc::new(filestore_core::tasks::Tasks::default());
     let log = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
