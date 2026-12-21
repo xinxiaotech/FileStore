@@ -1004,7 +1004,9 @@ fn locations_json(svc: &Services) -> String {
             .find(|(n, _)| *n == r.name)
             .map(|(_, p)| p.clone());
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
-        let (_, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
+        let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
+        // 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。
+        let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         // 和存储位置视图同一个判断：可用空间不高于保留空间。
         let reserve_hit = reserve > 0 && free.is_some_and(|f| f <= reserve);
         let last_error = health.as_ref().and_then(|h| h.last_error());
@@ -1067,6 +1069,7 @@ fn locations_json(svc: &Services) -> String {
                 r.reserve.map_or("null".into(), |x| reserve_json(&x)),
             ),
             ("reserve_hit", reserve_hit.to_string()),
+            ("reserve_share_unknown", share_unknown.to_string()),
             (
                 "error",
                 last_error

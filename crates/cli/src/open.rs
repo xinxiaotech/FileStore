@@ -150,12 +150,22 @@ pub(crate) fn print_locations(o: &Opened) {
             .find(|r| r.id == l.id)
             .and_then(|r| r.reserve);
         let (setting, layer) = resolve(own, global);
+        let h = o
+            .attached
+            .managed
+            .iter()
+            .find(|(id, _)| *id == l.id)
+            .map(|(_, m)| m.health());
+        let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
+        // 设置里有比例而总空间不知道：比例这部分暂按 0 算，要说出来，不能写成“不保留”。
+        let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && space.0.is_none();
         let reserve = format!(
             "  保留 {}（{}{}）{}",
-            if l.reserve == 0 {
-                "不保留".to_string()
-            } else {
-                size_text(l.reserve)
+            match (l.reserve, share_unknown) {
+                (0, true) => "总空间不知道，暂按 0 算".to_string(),
+                (0, false) => "不保留".to_string(),
+                (b, true) => format!("{}，总空间不知道，比例暂不算", size_text(b)),
+                (b, false) => size_text(b),
             },
             layer.label(),
             if setting.percent.is_some() {
@@ -169,13 +179,6 @@ pub(crate) fn print_locations(o: &Opened) {
                 ""
             }
         );
-        let h = o
-            .attached
-            .managed
-            .iter()
-            .find(|(id, _)| *id == l.id)
-            .map(|(_, m)| m.health());
-        let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
         println!(
             "{}  {}  {}  总 {}  可用 {}{reserve}{}",
             l.name,

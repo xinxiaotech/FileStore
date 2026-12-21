@@ -1757,6 +1757,22 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
             &format!("path={}", disk.display()),
         ],
     );
+    // d2 接入不了（目录没了）：总空间不知道。
+    let gone = dir.path().join("d2");
+    std::fs::create_dir(&gone).unwrap();
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d2",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", gone.display()),
+        ],
+    );
+    std::fs::remove_dir_all(&gone).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
@@ -1808,6 +1824,13 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     assert!(
         locs.contains("\"reserve_from\":\"global\"") && locs.contains("\"reserve_hit\":true"),
         "{locs}"
+    );
+    // 按比例保留：d1 知道总空间，d2 不知道，比例暂按 0 算并说明。
+    let (d1, d2) = locs.split_at(locs.find("\"name\":\"d2\"").unwrap());
+    assert!(d1.contains("\"reserve_share_unknown\":false"), "{d1}");
+    assert!(
+        d2.contains("\"reserve\":0,") && d2.contains("\"reserve_share_unknown\":true"),
+        "{d2}"
     );
     let (c, body) = http(&addr, "POST", "/api/upload?path=/a.bin", &[X], b"hello");
     let body = String::from_utf8(body).unwrap();

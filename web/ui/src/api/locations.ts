@@ -41,6 +41,8 @@ export interface ApiLocation {
   reserveSetting: ApiReserve | null
   /** 可用空间已经不高于保留空间，不接收新数据。 */
   reserveHit: boolean
+  /** 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。 */
+  reserveShareUnknown: boolean
   error: string | null
   /** 这个错误发生的时间（毫秒）；启动时没接入的原因没有时间，为 null。 */
   errorAt: number | null
@@ -102,6 +104,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     reserve: l.reserve > 0 ? l.reserve : null,
     reserveFrom: l.reserveFrom,
     reserveSetting: l.reserveSetting && toReserve(l.reserveSetting),
+    reserveShareUnknown: l.reserveShareUnknown,
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,

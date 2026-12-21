@@ -49,6 +49,8 @@ export interface LocationInfo {
   reserveFrom?: ReserveLayer
   /** 这个存储位置自己的设置；没有设置（沿用文件系统级设置）时为 null。 */
   reserveSetting: Reserve | null
+  /** 生效的设置里有比例，总空间却不知道（例如离线），比例这部分暂按 0 算；不给等于没有这种情况。 */
+  reserveShareUnknown?: boolean
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */

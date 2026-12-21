@@ -123,7 +123,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
             <dt>驱动</dt><dd>{l.driver}</dd>
             <dt>保留空间</dt>
             <dd className="row">
-              {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? '不保留' : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}{l.reserveFrom === 'location' && l.reserveSetting?.percent != null ? `：${reserveText(l.reserveSetting)}` : ''}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}
+              {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? (l.reserveShareUnknown ? '总空间不知道，暂按 0 算' : '不保留') : l.reserveShareUnknown ? `${size(l.reserve)}（总空间不知道，比例暂不算）` : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}{l.reserveFrom === 'location' && l.reserveSetting?.percent != null ? `：${reserveText(l.reserveSetting)}` : ''}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}
             </dd>
             <dt>匹配的副本要求</dt>
             <dd>
