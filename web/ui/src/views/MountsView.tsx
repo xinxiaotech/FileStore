@@ -105,9 +105,10 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                         <span className="stack" style={{ gap: 4 }}>
                           <span>{optionsText(m)}</span>
                           <label className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
-                            <input type="checkbox" checked={m.autoMount} disabled={!!d.configError && !m.autoMount} onChange={(e) => onAutoMount(m.mountpoint, e.target.checked)} />
+                            <input type="checkbox" checked={m.autoMount} disabled={m.thisRunOnly || (!!d.configError && !m.autoMount)} onChange={(e) => onAutoMount(m.mountpoint, e.target.checked)} />
                             <span>自动挂载</span>
                           </label>
+                          {m.thisRunOnly && <small className="muted">前台运行的 mount 在命令行上给的，只在这次运行里有效</small>}
                         </span>
                       </td>
                       <td>{statusCell(m)}</td>

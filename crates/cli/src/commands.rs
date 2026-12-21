@@ -99,7 +99,8 @@ fn recorded_mounts(db: &Option<PathBuf>) -> Result<(), Failure> {
                 &m.subtree,
                 m.read_only,
                 m.allow_other,
-                true
+                true,
+                false
             )
         );
     }

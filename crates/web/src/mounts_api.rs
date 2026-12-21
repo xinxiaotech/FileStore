@@ -41,6 +41,8 @@ pub struct MountInfo {
     pub allow_other: bool,
     /// 记在本机配置里，常驻进程启动时自动挂载。
     pub auto_mount: bool,
+    /// 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能自动挂载。
+    pub this_run_only: bool,
     pub status: MountStatus,
     /// 没有挂上的原因（状态是 `NotMounted` 时才有）。
     pub error: Option<String>,
@@ -141,6 +143,7 @@ fn mount_json(m: &MountInfo) -> String {
         ("read_only", m.read_only.to_string()),
         ("allow_other", m.allow_other.to_string()),
         ("auto_mount", m.auto_mount.to_string()),
+        ("this_run_only", m.this_run_only.to_string()),
         ("status", json::string(m.status.name())),
         ("error", json::opt_string(m.error.as_deref())),
     ])
@@ -327,12 +330,13 @@ mod tests {
             read_only: true,
             allow_other: true,
             auto_mount: true,
+            this_run_only: false,
             status: MountStatus::Mounted,
             error: None,
         };
         assert_eq!(
             mount_json(&m),
-            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"auto_mount":true,"status":"mounted","error":null}"#
+            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"auto_mount":true,"this_run_only":false,"status":"mounted","error":null}"#
         );
         m.status = MountStatus::UnmountedExternally;
         assert!(mount_json(&m).ends_with(r#","status":"unmounted-externally","error":null}"#));

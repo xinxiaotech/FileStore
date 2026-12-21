@@ -1253,3 +1253,146 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
     stop(serve);
     assert_eq!(std::fs::read(&file).unwrap(), b"garbage\n");
 }
+
+/// 前台运行的 mount 在命令行上给的挂载只在这次运行里有效：命令行和网页都不能给它勾自动挂载。
+#[test]
+fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpoint() {
+    use std::io::{BufRead, BufReader};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    cli(&db, &["file", "mkdir", "/a"]);
+    let (m1, m2) = (dir.path().join("m1"), dir.path().join("m2"));
+    for m in [&m1, &m2] {
+        std::fs::create_dir(m).unwrap();
+    }
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .env("FILESTORE_CONFIG_DIR", &conf)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let line = |m: &Path| {
+        let prefix = format!("{}  ", s(m));
+        run(&["mounts"])
+            .1
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let recorded = || {
+        std::fs::read_dir(conf.join("mounts"))
+            .map(|d| {
+                d.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+                    .collect::<String>()
+            })
+            .unwrap_or_default()
+    };
+    // 前台运行 mount，读它的输出直到挂上（“Ctrl-C 卸载”）。
+    let foreground = |args: &[&str]| {
+        let mut child = Stop(
+            Command::new(env!("CARGO_BIN_EXE_filestore"))
+                .arg("--db")
+                .arg(&db)
+                .arg("mount")
+                .args(args)
+                .env("FILESTORE_CONFIG_DIR", &conf)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = BufReader::new(child.0.stderr.take().unwrap());
+        let mut said = String::new();
+        loop {
+            let mut l = String::new();
+            assert!(
+                lines.read_line(&mut l).unwrap() > 0,
+                "mount 没有起来：{said}"
+            );
+            said.push_str(&l);
+            if l.contains("Ctrl-C") {
+                break;
+            }
+        }
+        std::thread::spawn(move || for _ in lines.lines() {});
+        (child, said)
+    };
+    let stop = |mut child: Stop| {
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(child.0.wait().unwrap().success());
+    };
+
+    // 命令行给的挂载：不能勾自动挂载，命令行和网页都拒绝；列表和网页接口里标着只在这次运行里有效。
+    let (fg, said) = foreground(&[&s(&m1), "--web", "127.0.0.1:0"]);
+    let web = said
+        .lines()
+        .find_map(|l| l.strip_prefix("网页界面：http://"))
+        .unwrap()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let (ok, text) = run(&["mounts", "auto", &s(&m1)]);
+    assert!(!ok && text.contains("只在这次运行里有效"), "{text}");
+    assert!(
+        line(&m1).contains("只在这次运行里有效") && !line(&m1).contains("自动挂载"),
+        "{}",
+        line(&m1)
+    );
+    let (code, body) = http(&web, "GET", "/api/mounts", "");
+    assert!(
+        code == 200 && body.contains(r#""this_run_only":true"#),
+        "{body}"
+    );
+    let (code, body) = http(
+        &web,
+        "POST",
+        &format!("/api/mounts/auto-mount?mountpoint={}&auto_mount=1", s(&m1)),
+        "",
+    );
+    assert_eq!(code, 409, "{body}");
+    assert!(recorded().is_empty());
+    // 向它再要的挂载可以自动挂载。
+    let (ok, text) = run(&["mount", &s(&m2), "--subtree", "/a", "--auto-mount"]);
+    assert!(ok, "{text}");
+    assert!(!line(&m2).contains("只在这次运行里有效"));
+    stop(fg);
+    assert!(recorded().contains(&s(&m2)) && !recorded().contains(&s(&m1)));
+}

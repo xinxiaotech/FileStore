@@ -28,6 +28,8 @@ pub struct Info {
     pub allow_other: bool,
     /// 记在本机配置里，常驻进程启动时自动挂载。
     pub auto_mount: bool,
+    /// 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能自动挂载。
+    pub this_run_only: bool,
     pub status: Status,
     /// 没有挂上的原因（状态是“没有挂上”时才有）。
     pub error: Option<String>,
@@ -42,6 +44,8 @@ struct Record {
     allow_other: bool,
     /// 记在本机配置里。
     auto: bool,
+    /// 前台运行的 mount 在命令行上给的：只在这次运行里有效，不能自动挂载。
+    this_run_only: bool,
 }
 
 impl Record {
@@ -95,6 +99,7 @@ pub fn line(
     read_only: bool,
     allow_other: bool,
     auto_mount: bool,
+    this_run_only: bool,
 ) -> String {
     let mut s = mountpoint.display().to_string();
     if let Some((status, _)) = status {
@@ -113,6 +118,9 @@ pub fn line(
     }
     if auto_mount {
         s.push_str("  自动挂载");
+    }
+    if this_run_only {
+        s.push_str("  只在这次运行里有效");
     }
     if let Some((_, Some(e))) = status {
         s.push_str(&format!("  原因：{e}"));
@@ -198,6 +206,7 @@ impl Mounts {
                 read_only: r.read_only,
                 allow_other: r.allow_other,
                 auto: true,
+                this_run_only: false,
             };
             let attached = if sys::SUPPORTED {
                 self.attach(&record)
@@ -293,16 +302,45 @@ impl Mounts {
         allow_other: bool,
         auto: bool,
     ) -> Result<(), String> {
-        if !sys::SUPPORTED {
-            return Err(sys::UNSUPPORTED.into());
-        }
-        let record = Record {
+        self.add(Record {
             mountpoint: sys::normalize(mountpoint)?,
             subtree: subtree.to_string(),
             read_only,
             allow_other: allow_other && sys::HAS_ALLOW_OTHER,
             auto,
-        };
+            this_run_only: false,
+        })
+    }
+
+    /// 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不记进本机配置，
+    /// 之后也不能勾选自动挂载。前台运行的 mount 用它，不带挂载的版本里没有。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "winfsp")
+    ))]
+    pub fn mount_this_run(
+        &self,
+        mountpoint: &Path,
+        subtree: &str,
+        read_only: bool,
+        allow_other: bool,
+    ) -> Result<(), String> {
+        self.add(Record {
+            mountpoint: sys::normalize(mountpoint)?,
+            subtree: subtree.to_string(),
+            read_only,
+            allow_other: allow_other && sys::HAS_ALLOW_OTHER,
+            auto: false,
+            this_run_only: true,
+        })
+    }
+
+    fn add(&self, record: Record) -> Result<(), String> {
+        if !sys::SUPPORTED {
+            return Err(sys::UNSUPPORTED.into());
+        }
+        let auto = record.auto;
         let shown = record.mountpoint.display().to_string();
         let mut list = self.list.lock().unwrap();
         Self::refresh(&mut list);
@@ -357,6 +395,13 @@ impl Mounts {
         };
         if e.record.auto == on {
             return Ok(());
+        }
+        if on && e.record.this_run_only {
+            return Err(format!(
+                "{0} 是前台运行的 mount 在命令行上给的挂载，只在这次运行里有效，不能自动挂载；\
+                 要自动挂载它，请停下这个 mount，用 serve 启动常驻进程，再用 mount {0} --auto-mount 请它挂载",
+                mountpoint.display()
+            ));
         }
         self.with_config(|c| {
             if on {
@@ -472,6 +517,7 @@ impl Mounts {
                 read_only: e.record.read_only,
                 allow_other: e.record.allow_other,
                 auto_mount: e.record.auto,
+                this_run_only: e.record.this_run_only,
                 status: e.status(),
                 error: e.failure.clone(),
             })
@@ -506,6 +552,7 @@ impl filestore_web::MountControl for Mounts {
                 read_only: m.read_only,
                 allow_other: m.allow_other,
                 auto_mount: m.auto_mount,
+                this_run_only: m.this_run_only,
                 status: m.status,
                 error: m.error,
             })

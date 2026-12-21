@@ -5,7 +5,7 @@ import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDi
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftFsNow, draftFsNowNotes, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, preview, previewConflict, previewNoSpace, replicaRequirements, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
-import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
+import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
@@ -172,6 +172,7 @@ const stories: Story[] = [
   { id: 'dlg-shorten-grace', group: '任务与维护 · 对话框', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
   { id: 'mnt-normal', group: '挂载', title: '有四个挂载', desc: '一个被外部卸载；一个要自动挂载、常驻进程启动时没挂上（挂载点不在了），写明原因。两种都可以重新挂载或清除记录。每一行都可以勾选或取消自动挂载。', el: <MountsStory data={mountsData} /> },
   { id: 'mnt-config-error', group: '挂载', title: '本机配置看不懂', desc: '记自动挂载的文件读不了或看不懂：常驻进程照常运行，启动时没有自动挂载；说明原因和怎么办，不能勾选自动挂载，那个文件不会被改写。', el: <MountsStory data={mountsConfigError} /> },
+  { id: 'mnt-foreground', group: '挂载', title: '前台运行的 mount', desc: '没有 serve，由前台运行的 mount 管理挂载：命令行上给的那个只在这次运行里有效，“自动挂载”不能勾选并说明原因；本机配置里记着的照常自动挂上。', el: <MountsStory data={mountsForeground} /> },
   { id: 'mnt-empty', group: '挂载', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
   { id: 'mnt-win', group: '挂载', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
   { id: 'mnt-mac', group: '挂载', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },

@@ -107,7 +107,7 @@ pub(crate) fn mount(
     } else {
         daemon
             .mounts
-            .mount(&mountpoint, &subtree, read_only, allow_other, false)
+            .mount_this_run(&mountpoint, &subtree, read_only, allow_other)
     };
     if let Err(e) = mounted {
         daemon.stop();

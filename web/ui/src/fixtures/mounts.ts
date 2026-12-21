@@ -4,10 +4,10 @@ export const mountsData: MountsData = {
   host: 'nas-home',
   platform: 'linux',
   mounts: [
-    { mountpoint: '/mnt/filestore', subtree: '/', readOnly: false, allowOther: true, autoMount: true, dfMinusReserve: true, status: 'mounted' },
-    { mountpoint: '/mnt/build', subtree: '/构建', readOnly: false, allowOther: false, autoMount: false, dfMinusReserve: true, status: 'mounted' },
-    { mountpoint: '/mnt/photos-ro', subtree: '/照片', readOnly: true, allowOther: false, autoMount: true, dfMinusReserve: false, status: 'unmounted-externally' },
-    { mountpoint: '/media/user/usb-backup', subtree: '/备份', readOnly: true, allowOther: false, autoMount: true, dfMinusReserve: true, status: 'not-mounted', error: '挂载点 /media/user/usb-backup：No such file or directory (os error 2)' },
+    { mountpoint: '/mnt/filestore', subtree: '/', readOnly: false, allowOther: true, autoMount: true, thisRunOnly: false, dfMinusReserve: true, status: 'mounted' },
+    { mountpoint: '/mnt/build', subtree: '/构建', readOnly: false, allowOther: false, autoMount: false, thisRunOnly: false, dfMinusReserve: true, status: 'mounted' },
+    { mountpoint: '/mnt/photos-ro', subtree: '/照片', readOnly: true, allowOther: false, autoMount: true, thisRunOnly: false, dfMinusReserve: false, status: 'unmounted-externally' },
+    { mountpoint: '/media/user/usb-backup', subtree: '/备份', readOnly: true, allowOther: false, autoMount: true, thisRunOnly: false, dfMinusReserve: true, status: 'not-mounted', error: '挂载点 /media/user/usb-backup：No such file or directory (os error 2)' },
   ],
   configFile: '/home/user/.config/filestore/mounts/fs-3f9a6c1e2b7d4a50.txt',
   form: { mountpoint: '/mnt/archive', subtree: '/档案', readOnly: false, allowOther: false, autoMount: true, dfMinusReserve: true },
@@ -32,6 +32,15 @@ export const mountsConfigError: MountsData = {
   form: { ...mountsData.form, autoMount: false },
 }
 
+/** 前台运行的 mount（没有 serve）：命令行上给的那个只在这次运行里有效，不能勾选自动挂载；本机配置里记着的照常自动挂上。 */
+export const mountsForeground: MountsData = {
+  ...mountsData,
+  mounts: [
+    { mountpoint: '/home/user/filestore', subtree: '/', readOnly: false, allowOther: false, autoMount: false, thisRunOnly: true, dfMinusReserve: true, status: 'mounted' },
+    { ...mountsData.mounts[0] },
+  ],
+}
+
 /** 还没有挂载：表单从空的子目录开始（挂整个文件系统），/mnt 下也没有被占用的目录。 */
 export const mountsEmpty: MountsData = {
   ...mountsData,
@@ -45,7 +54,7 @@ export const mountsWindows: MountsData = {
   ...mountsData,
   host: 'DESKTOP-7K2',
   platform: 'windows',
-  mounts: [{ mountpoint: 'Z:', subtree: '/', readOnly: false, allowOther: false, autoMount: true, dfMinusReserve: true, status: 'mounted' }],
+  mounts: [{ mountpoint: 'Z:', subtree: '/', readOnly: false, allowOther: false, autoMount: true, thisRunOnly: false, dfMinusReserve: true, status: 'mounted' }],
   configFile: 'C:\\Users\\user\\AppData\\Local\\FileStore\\mounts\\fs-0c51d2e8a4b79f36.txt',
   form: { ...mountsData.form, mountpoint: 'Y:', subtree: '' },
   picker: { path: '可用盘符', entries: [{ name: 'Y:', state: 'free' }, { name: 'X:', state: 'free' }, { name: 'W:', state: 'free' }], selected: 'Y:' },

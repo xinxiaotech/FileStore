@@ -2,7 +2,7 @@ import { get, post } from '../api'
 import type { MountRow } from '../model/mounts'
 
 /** 接口给出的一个挂载：`MountRow` 里后端现在有的那几项（没有 df 的口径）。 */
-type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'autoMount' | 'status' | 'error'>
+type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'autoMount' | 'thisRunOnly' | 'status' | 'error'>
 
 /** `/api/mounts`：这台机器能不能挂载、这个请求能不能管理挂载，以及挂载列表。 */
 export interface MountsInfo {

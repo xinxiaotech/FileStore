@@ -220,7 +220,8 @@ pub(crate) fn start_daemon(
                                     &m.subtree,
                                     m.read_only,
                                     m.allow_other,
-                                    m.auto_mount
+                                    m.auto_mount,
+                                    m.this_run_only
                                 )
                             );
                         }
