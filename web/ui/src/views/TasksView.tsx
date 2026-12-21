@@ -45,8 +45,8 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
-        <Pending state="待决定">是否能手动触发</Pending>
         {run('replan', '重新规划')}
+        <Pending state="未实现">手动整理</Pending>
         <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
       </PageHead>
       <div className="stack">
