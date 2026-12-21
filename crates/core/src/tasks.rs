@@ -168,6 +168,17 @@ impl Report {
         }
     }
 
+    /// 改动了什么：复制、移除、删除、淘汰了东西，或者调和时有 object 出错。检查总算改动了
+    /// （它记下了“上次检查”）。
+    pub fn changed_anything(&self) -> bool {
+        match self {
+            Report::Reconcile(r) => r.copied + r.removed + r.protected + r.failed > 0,
+            Report::Reclaim(r) => r.removed > 0,
+            Report::Evict(r) => r.evicted > 0,
+            Report::Check(_) => true,
+        }
+    }
+
     /// 给人看的一句话。
     pub fn message(&self) -> String {
         let cancelled = if self.cancelled() { "已取消，" } else { "" };
@@ -234,7 +245,8 @@ impl Tasks {
         Ok(task)
     }
 
-    /// 任务结束：从进行中移到结束的列表里。
+    /// 任务结束：从进行中移到结束的列表里。常驻进程发起、做完了却什么也没改的不留：它们每隔
+    /// 一两分钟就有一次，留着会把手动开始的任务的结果挤出列表。
     pub fn end(&self, task: &Task, result: &Result<Report, DataError>) {
         let (ok, cancelled, message) = match result {
             Ok(r) => (true, r.cancelled(), r.message()),
@@ -242,6 +254,11 @@ impl Tasks {
         };
         let mut st = self.state.lock().unwrap();
         st.running.retain(|t| t.id != task.id);
+        let idle_run = task.origin == Origin::Auto
+            && matches!(result, Ok(r) if !r.cancelled() && !r.changed_anything());
+        if idle_run {
+            return;
+        }
         st.finished.push_back(Finished {
             id: task.id,
             kind: task.kind,
@@ -377,5 +394,33 @@ mod tests {
         assert!(t.cancelling());
         assert!(!t.progress(2, 10));
         assert_eq!((t.done(), t.total()), (2, 10));
+    }
+
+    #[test]
+    fn automatic_runs_that_changed_nothing_are_not_kept() {
+        let tasks = Tasks::default();
+        let nothing = Ok(Report::Reclaim(ReclaimReport::default()));
+        let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
+        tasks.end(&t, &nothing);
+        assert!(tasks.finished().is_empty());
+        assert!(tasks.running().is_empty());
+        // 手动开始的照样留着；常驻进程发起、删了东西、被取消或者失败的也留着。
+        let t = tasks.begin(Kind::Reclaim, Origin::Manual).unwrap();
+        tasks.end(&t, &nothing);
+        let some = Ok(Report::Reclaim(ReclaimReport {
+            removed: 1,
+            cancelled: false,
+        }));
+        let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
+        tasks.end(&t, &some);
+        let cancelled = Ok(Report::Reclaim(ReclaimReport {
+            removed: 0,
+            cancelled: true,
+        }));
+        let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
+        tasks.end(&t, &cancelled);
+        let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
+        tasks.end(&t, &Err(DataError::NoLocation));
+        assert_eq!(tasks.finished().len(), 4);
     }
 }
