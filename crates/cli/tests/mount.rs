@@ -29,15 +29,18 @@ fn cli(db: &Path, args: &[&str]) {
     );
 }
 
-fn mount(db: &Path, mnt: &Path) -> Child {
-    let child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(db)
-        .arg("mount")
-        .arg(mnt)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+/// 前台运行一个 mount，等它挂上。
+fn mount(db: &Path, mnt: &Path) -> Stop {
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(db)
+            .arg("mount")
+            .arg(mnt)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let start = Instant::now();
     while !is_mounted(mnt) {
         assert!(start.elapsed() < Duration::from_secs(10), "挂载超时");
@@ -55,15 +58,53 @@ fn is_mounted(mnt: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn unmount(mnt: &Path, mut child: Child) {
+/// 像用户在终端里那样直接卸载，不经过常驻进程。
+fn unmount_from_outside(mnt: &Path) {
     let st = Command::new("fusermount3")
         .arg("-u")
         .arg(mnt)
         .status()
         .unwrap();
     assert!(st.success());
-    let status = child.wait().unwrap();
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(15), "等不到：{what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 前台的 mount：用户在外面把它卸载了，它自己退出。
+fn unmount(mnt: &Path, mut child: Stop) {
+    unmount_from_outside(mnt);
+    wait_until("挂载进程退出", || {
+        child.0.try_wait().unwrap().is_some()
+    });
+    let status = child.0.wait().unwrap();
     assert!(status.success(), "挂载进程应正常退出");
+}
+
+/// 测试中途失败时也要让常驻进程退出（它会先卸载），否则挂载会一直留着。
+struct Stop(Child);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        let _ = Command::new("kill")
+            .args(["-INT", &self.0.id().to_string()])
+            .status();
+        let start = Instant::now();
+        while self.0.try_wait().ok().flatten().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = self.0.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 #[test]
@@ -147,7 +188,8 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
 }
 
 /// 一个运行中的 serve 同时挂载多个目录：整个文件系统、两个不同的子目录（其中一个只读），
-/// 和网页并存；命令行向它发出挂载、卸载和列表请求，外部卸载后列表以实际状态为准。
+/// 和网页并存；命令行向它发出挂载、卸载和列表请求。被外部卸载的挂载留在列表里，
+/// 可以按原来的选项重新挂载，或清除记录。
 #[test]
 fn one_running_service_hosts_several_mounts_at_once() {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -188,23 +230,6 @@ fn one_running_service_hosts_several_mounts_at_once() {
         )
     };
 
-    // 测试中途失败时也要让 serve 退出（它会先卸载），否则挂载会一直留着。
-    struct Stop(Child);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            let _ = Command::new("kill")
-                .args(["-INT", &self.0.id().to_string()])
-                .status();
-            let start = Instant::now();
-            while self.0.try_wait().ok().flatten().is_none() {
-                if start.elapsed() > Duration::from_secs(10) {
-                    let _ = self.0.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
     let mut serve = Stop(
         Command::new(env!("CARGO_BIN_EXE_filestore"))
             .arg("--db")
@@ -317,25 +342,106 @@ fn one_running_service_hosts_several_mounts_at_once() {
     assert!(is_mounted(&m3));
     busy.kill().unwrap();
     busy.wait().unwrap();
-    // 用户在外面卸载：列表以实际状态为准。
+    // 用户在外面卸载：挂载留在列表里，标为“被外部卸载”，选项还记着；别的挂载不受影响。
+    let line = |m: &Path| {
+        let listed = out(&run(&["mounts"]));
+        let prefix = format!("{}  ", s(m));
+        let l = listed.lines().find(|l| l.starts_with(&prefix));
+        l.unwrap_or_default().to_string()
+    };
+    assert!(line(&m2).contains("已挂载"), "{}", line(&m2));
+    unmount_from_outside(&m2);
+    // 刚挂上的几秒内不判断挂载是否还在，所以要等一会儿。
+    wait_until("m2 标为被外部卸载", || {
+        line(&m2).contains("被外部卸载")
+    });
+    let l = line(&m2);
+    assert!(l.contains("/b") && l.contains("只读"), "{l}");
+    assert!(line(&m3).contains("已挂载"));
+    assert_eq!(out(&run(&["mounts"])).lines().count(), 2);
+    // 这样的挂载没有可卸载的，要么重新挂载，要么清除记录。
+    let o = run(&["umount", &s(&m2)]);
     assert!(
-        Command::new("fusermount3")
-            .arg("-u")
-            .arg(&m2)
-            .status()
-            .unwrap()
+        !o.status.success() && out(&o).contains("被外部卸载"),
+        "{}",
+        out(&o)
+    );
+    assert!(line(&m2).contains("被外部卸载"));
+    // 还挂着的不能重新挂载，也不能清除记录；不在列表里的两样都不行。
+    assert!(!run(&["mounts", "remount", &s(&m3)]).status.success());
+    let o = run(&["mounts", "forget", &s(&m3)]);
+    assert!(
+        !o.status.success() && out(&o).contains("还挂着"),
+        "{}",
+        out(&o)
+    );
+    assert!(is_mounted(&m3) && line(&m3).contains("已挂载"));
+    assert!(!run(&["mounts", "remount", &s(&m1)]).status.success());
+    assert!(!run(&["mounts", "forget", &s(&m1)]).status.success());
+
+    // 重新挂载没成功（挂载点里有了东西）：说明原因，记录不动。
+    std::fs::write(m2.join("stray"), b"x").unwrap();
+    let o = run(&["mounts", "remount", &s(&m2)]);
+    assert!(
+        !o.status.success() && out(&o).contains("不是空目录"),
+        "{}",
+        out(&o)
+    );
+    assert!(line(&m2).contains("被外部卸载"));
+    std::fs::remove_file(m2.join("stray")).unwrap();
+    // 重新挂载：还是原来的子目录，还是只读。
+    let o = run(&["mounts", "remount", &s(&m2)]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(is_mounted(&m2));
+    assert_eq!(std::fs::read(m2.join("z.txt")).unwrap(), b"in b");
+    assert!(std::fs::write(m2.join("new.txt"), b"x").is_err());
+    let l = line(&m2);
+    assert!(l.contains("已挂载") && l.contains("只读"), "{l}");
+
+    // 再被外部卸载一次，这回清除记录。挂载点写成相对路径也认得。
+    unmount_from_outside(&m2);
+    wait_until("m2 再次标为被外部卸载", || {
+        line(&m2).contains("被外部卸载")
+    });
+    let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["mounts", "forget", "m2"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", out(&o));
+    let listed = out(&run(&["mounts"]));
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+    assert!(!listed.contains(&s(&m2)), "{listed}");
+
+    // 在留着记录的挂载点上直接再挂载：挂上之后新的选项取代原来的记录，没挂上时记录不动。
+    let o = run(&["mount", &s(&m1), "--subtree", "/a", "--read-only"]);
+    assert!(o.status.success(), "{}", out(&o));
+    unmount_from_outside(&m1);
+    wait_until("m1 标为被外部卸载", || {
+        line(&m1).contains("被外部卸载")
+    });
+    assert!(
+        !run(&["mount", &s(&m1), "--subtree", "/nope"])
+            .status
             .success()
     );
-    // 刚挂上的几秒内不判断挂载是否还在，所以等一会儿再看。
-    let start = Instant::now();
-    loop {
-        let listed = out(&run(&["mounts"]));
-        if listed.lines().count() == 1 {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10), "{listed}");
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    let l = line(&m1);
+    assert!(
+        l.contains("被外部卸载") && l.contains("/a") && l.contains("只读"),
+        "{l}"
+    );
+    let o = run(&["mount", &s(&m1), "--subtree", "/b"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let l = line(&m1);
+    assert!(
+        l.contains("已挂载") && l.contains("/b") && !l.contains("只读"),
+        "{l}"
+    );
+    assert_eq!(out(&run(&["mounts"])).lines().count(), 2);
+    assert_eq!(std::fs::read(m1.join("z.txt")).unwrap(), b"in b");
+    std::fs::write(m1.join("w.txt"), b"written via m1 again").unwrap();
 
     // 正常退出时卸载剩下的，数据都在。
     assert!(
@@ -346,8 +452,96 @@ fn one_running_service_hosts_several_mounts_at_once() {
             .success()
     );
     assert!(serve.0.wait().unwrap().success());
-    assert!(!is_mounted(&m3));
+    assert!(!is_mounted(&m3) && !is_mounted(&m1));
     assert_eq!(run(&["file", "cat", "/a/y.txt"]).stdout, b"written via m1");
+    assert_eq!(
+        run(&["file", "cat", "/b/w.txt"]).stdout,
+        b"written via m1 again"
+    );
+}
+
+/// 前台运行的 mount：挂着的一个都不剩了才退出。被外部卸载的挂载留在列表里，可以重新挂上；
+/// 但只剩这样的记录时，进程不再留着。
+#[test]
+fn a_foreground_mount_exits_once_nothing_is_mounted_any_more() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let (m1, m2) = (dir.path().join("m1"), dir.path().join("m2"));
+    for m in [&m1, &m2] {
+        std::fs::create_dir(m).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let listed = |m: &Path, state: &str| {
+        let prefix = format!("{}  {state}  ", m.display());
+        run(&["mounts"]).1.lines().any(|l| l.starts_with(&prefix))
+    };
+
+    let mut fg = mount(&db, &m1);
+    // 向它再要一个挂载。
+    let (ok, text) = run(&["mount", m2.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    assert!(listed(&m1, "已挂载") && listed(&m2, "已挂载"));
+
+    // 命令行给的那个被外部卸载：还有一个挂着，进程留着，它留在列表里，可以重新挂上。
+    unmount_from_outside(&m1);
+    wait_until("m1 标为被外部卸载", || listed(&m1, "被外部卸载"));
+    assert!(listed(&m2, "已挂载"));
+    assert!(fg.0.try_wait().unwrap().is_none(), "还有挂着的，不该退出");
+    let (ok, text) = run(&["mounts", "remount", m1.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    assert!(is_mounted(&m1) && listed(&m1, "已挂载"));
+    std::fs::write(m1.join("f"), b"kept").unwrap();
+
+    // 两个都被外部卸载：列表里只剩记录，进程自己退出，数据已经落盘。
+    unmount_from_outside(&m2);
+    wait_until("m2 标为被外部卸载", || listed(&m2, "被外部卸载"));
+    assert!(fg.0.try_wait().unwrap().is_none(), "还有挂着的，不该退出");
+    unmount_from_outside(&m1);
+    wait_until("挂载进程退出", || fg.0.try_wait().unwrap().is_some());
+    assert!(fg.0.wait().unwrap().success(), "挂载进程应正常退出");
+    let (ok, text) = run(&["mounts"]);
+    assert!(!ok && text.contains("没有运行中的"), "{text}");
+    let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["file", "cat", "/f"])
+        .output()
+        .unwrap();
+    assert_eq!(o.stdout, b"kept");
 }
 
 fn http(addr: &str, method: &str, path: &str, extra: &str) -> (u16, String) {
@@ -365,7 +559,8 @@ fn http(addr: &str, method: &str, path: &str, extra: &str) -> (u16, String) {
     (code, body)
 }
 
-/// 网页接口：挂载、卸载、列表和服务器目录浏览；设置了登录后，没有认证的请求被拒绝。
+/// 网页接口：挂载、卸载、列表和服务器目录浏览；被外部卸载的挂载留在列表里，可以重新挂载
+/// 或清除记录；设置了登录后，没有认证的请求被拒绝。
 #[test]
 fn the_web_api_manages_mounts_and_browses_directories() {
     use std::io::{BufRead, BufReader};
@@ -408,22 +603,6 @@ fn the_web_api_manages_mounts_and_browses_directories() {
         }
     };
     std::thread::spawn(move || for _ in lines.lines() {});
-    struct Stop(Child);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            let _ = Command::new("kill")
-                .args(["-INT", &self.0.id().to_string()])
-                .status();
-            let start = Instant::now();
-            while self.0.try_wait().ok().flatten().is_none() {
-                if start.elapsed() > Duration::from_secs(10) {
-                    let _ = self.0.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
     let _stop = Stop(serve);
     let auth = "Authorization: Basic bWU6c2VjcmV0\r\n"; // me:secret
 
@@ -482,7 +661,10 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert!(is_mounted(&m1));
     let (_, body) = http(&addr, "GET", "/api/mounts", auth);
     assert!(
-        body.contains("/docs") && body.contains("\"read_only\":true"),
+        body.contains("/docs")
+            && body.contains("\"read_only\":true")
+            && body.contains("\"allow_other\":false")
+            && body.contains("\"status\":\"mounted\""),
         "{body}"
     );
     // 同一个目录不能挂两次；不存在的子树被拒绝；缺少认证头的变更请求被拒绝。
@@ -504,10 +686,242 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert_eq!(c, 409, "{body}");
     assert!(body.contains("不是空目录"), "{body}");
 
+    // 状态以系统里实际的为准：被外部卸载的留在列表里，选项还记着，但不再算作挂载。
     let u = format!("/api/mounts/umount?mountpoint={}", m1.display());
+    let remount = format!("/api/mounts/remount?mountpoint={}", m1.display());
+    let forget = format!("/api/mounts/forget?mountpoint={}", m1.display());
+    let listed = || http(&addr, "GET", "/api/mounts", auth).1;
+    let mount_count = |n: u32| {
+        let (_, st) = http(&addr, "GET", "/api/status", auth);
+        st.contains(&format!("\"mount_count\":{n},"))
+    };
+    assert!(mount_count(1));
+    // 还挂着的不能重新挂载，也不能清除记录。
+    assert_eq!(http(&addr, "POST", &remount, auth).0, 409);
+    let (c, body) = http(&addr, "POST", &forget, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("还挂着"), "{body}");
+    unmount_from_outside(&m1);
+    wait_until("m1 标为被外部卸载", || {
+        listed().contains("\"status\":\"unmounted-externally\"")
+    });
+    let body = listed();
+    assert!(
+        body.contains(m1.to_str().unwrap())
+            && body.contains("/docs")
+            && body.contains("\"read_only\":true"),
+        "{body}"
+    );
+    assert!(mount_count(0));
+    // 没有可卸载的：说明原因，记录不动。
+    let (c, body) = http(&addr, "POST", &u, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("被外部卸载"), "{body}");
+    // 重新挂载和清除记录同样要认证、要用 POST、要给挂载点。
+    for path in [&remount, &forget] {
+        assert_eq!(http(&addr, "POST", path, "").0, 401);
+        assert_eq!(http(&addr, "GET", path, auth).0, 405);
+    }
+    assert_eq!(http(&addr, "POST", "/api/mounts/remount", auth).0, 400);
+    assert_eq!(http(&addr, "POST", "/api/mounts/forget", auth).0, 400);
+    assert!(listed().contains("\"status\":\"unmounted-externally\""));
+    // 重新挂载：按原来的选项挂回去。
+    let (c, body) = http(&addr, "POST", &remount, auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(is_mounted(&m1));
+    let body = listed();
+    assert!(
+        body.contains("\"status\":\"mounted\"")
+            && body.contains("/docs")
+            && body.contains("\"read_only\":true"),
+        "{body}"
+    );
+    assert!(mount_count(1));
+    // 再被外部卸载，这次清除记录；清除之后它不在列表里，再清除、再重新挂载都被拒绝。
+    unmount_from_outside(&m1);
+    wait_until("m1 再次标为被外部卸载", || {
+        listed().contains("\"status\":\"unmounted-externally\"")
+    });
+    let (c, body) = http(&addr, "POST", &forget, auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(listed().contains("\"mounts\":[]"));
+    let (c, body) = http(&addr, "POST", &forget, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("不在挂载列表里"), "{body}");
+    assert_eq!(http(&addr, "POST", &remount, auth).0, 409);
+
+    // 挂回去，再经接口卸载：从列表里去掉。
+    assert_eq!(http(&addr, "POST", &q, auth).0, 200);
     assert_eq!(http(&addr, "POST", &u, auth).0, 200);
     assert!(!is_mounted(&m1));
     let (_, body) = http(&addr, "GET", "/api/mounts", auth);
     assert!(body.contains("\"mounts\":[]"), "{body}");
     assert_eq!(http(&addr, "POST", &u, auth).0, 409);
+}
+
+/// 一个什么都不做的 FUSE 文件系统，名字不是 filestore：在外面挂到同一个目录上的“别的东西”。
+struct Other;
+impl fuser::Filesystem for Other {}
+
+/// 被外部卸载的挂载，常驻进程发现它不在了之后放手，不再按路径卸载：那时挂在这个目录上的
+/// 可能已经是别的文件系统。懒卸载（`fusermount3 -uz`）且还有程序开着里面的东西时，内核
+/// 连接还在，按路径卸载就会卸掉别人的。
+#[test]
+fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now() {
+    use std::io::{BufRead, BufReader};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let mut serve = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(serve.0.stderr.take().unwrap());
+    loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "serve 没有起来");
+        if l.starts_with("网页界面：") {
+            break;
+        }
+    }
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+
+    let m = dir.path().join("m");
+    std::fs::create_dir(&m).unwrap();
+    let s = m.to_str().unwrap();
+    let (ok, text) = run(&["mount", s]);
+    assert!(ok, "{text}");
+    // 开着挂载的根目录，懒卸载之后内核连接还在。
+    let held = std::fs::File::open(&m).unwrap();
+    let st = Command::new("fusermount3")
+        .args(["-u", "-z"])
+        .arg(&m)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(!is_mounted(&m));
+    let mut cfg = fuser::Config::default();
+    cfg.mount_options = vec![fuser::MountOption::FSName("other".into())];
+    let other = fuser::spawn_mount(Other, &m, &cfg).unwrap();
+    let other_there = || {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .lines()
+            .any(|l| l.contains(&format!(" {s} ")) && l.contains(" other "))
+    };
+    assert!(other_there());
+
+    let prefix = format!("{s}  被外部卸载  ");
+    wait_until("标为被外部卸载", || {
+        run(&["mounts"]).1.lines().any(|l| l.starts_with(&prefix))
+    });
+    assert!(other_there(), "别的文件系统被卸掉了");
+
+    drop(held);
+    drop(other);
+    drop(serve);
+}
+
+/// 刚挂上的几秒内不判断挂载是否还在；这时它已经被外部卸载了，用户再卸载它，结果就是
+/// 它不在了，不该报“卸载失败”、让它留在列表里显示已挂载。
+#[test]
+fn unmounting_a_mount_that_was_just_unmounted_from_outside_succeeds() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let (m1, m2) = (dir.path().join("m1"), dir.path().join("m2"));
+    for m in [&m1, &m2] {
+        std::fs::create_dir(m).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let _fg = mount(&db, &m1);
+    let s = m2.to_str().unwrap();
+    let start = Instant::now();
+    let (ok, text) = run(&["mount", s]);
+    assert!(ok, "{text}");
+    unmount_from_outside(&m2);
+    let (ok, text) = run(&["umount", s]);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "太慢，没有落在刚挂上的那几秒里"
+    );
+    assert!(ok, "{text}");
+    let (_, listed) = run(&["mounts"]);
+    assert!(!listed.contains(s), "{listed}");
+    // 之后照常可以再挂上。
+    let (ok, text) = run(&["mount", s]);
+    assert!(ok, "{text}");
+    assert!(is_mounted(&m2));
 }

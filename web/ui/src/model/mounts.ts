@@ -5,8 +5,8 @@ export interface MountRow {
   /** 挂载的子目录；根目录表示整个文件系统。 */
   subtree: string
   readOnly: boolean
-  /** 是否允许其他用户访问；后端还没有时不给。 */
-  allowOthers?: boolean
+  /** 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。 */
+  allowOther: boolean
   /** 是否开机自动挂载；后端还没有时不给。 */
   autoMount?: boolean
   /** 报告剩余空间（df）时扣掉保留空间。界面上只在不扣时标出来。后端还没有时不给。 */
@@ -18,7 +18,7 @@ export interface MountForm {
   mountpoint: string
   subtree: string
   readOnly: boolean
-  allowOthers: boolean
+  allowOther: boolean
   /** 开机自动挂载；后端还没有时不给，这一项不能选。 */
   autoMount?: boolean
   /** 报告剩余空间时扣掉保留空间；后端还没有时不给，这一项不能选。 */
@@ -42,7 +42,7 @@ export interface MountsData {
   /** WebDAV 的地址，没开就是 null；不能挂载时提示可以改用它。 */
   webdav?: string | null
   mounts: MountRow[]
-  /** 挂载列表是否存在本机配置里（记得被外部卸载的挂载、用于开机自动挂载）；后端还没有时不给。 */
+  /** 挂载列表是否存在本机配置里（常驻进程重启后还在、用于开机自动挂载）；后端还没有时不给，这时列表只在常驻进程运行期间有。 */
   persisted?: boolean
   form: MountForm
   /** loading：正在读这个目录；error：读不了的原因（entries 仍是上一个读到的目录）。 */

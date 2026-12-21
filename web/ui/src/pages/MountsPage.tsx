@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { browse, getMounts, makeServerDir, mount, unmount, type ServerDir } from '../api/mounts'
+import { browse, forget, getMounts, makeServerDir, mount, remount, unmount, type ServerDir } from '../api/mounts'
 import { useApp } from '../app'
-import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
 import type { DirEntry, MountForm, MountsData } from '../model/mounts'
@@ -19,7 +18,7 @@ function failed(what: string, e: unknown): string {
 }
 
 /** 开机自动挂载和 df 的口径后端还没有，表单里不给这两项。 */
-const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOthers: false }
+const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false }
 
 type DialogState = { kind: 'unmount'; mountpoint: string; busy: boolean } | { kind: 'mkdir' }
 
@@ -39,6 +38,9 @@ export function MountsPage() {
   // 查过的目录空不空（完整路径 → 是否为空）。接口只说当前目录空不空，所以选中一项时再查它。
   const [emptiness, setEmptiness] = useState<Record<string, boolean>>({})
   const turn = useRef(0)
+  // 正在重新挂载或清除记录的挂载点：请求回来、重读的列表也到了之前，同一行再点不重复发。
+  // 只等请求回来不够：那时列表里它还是旧的状态，再点一次会发出注定失败的第二个请求。
+  const acting = useRef(new Set<string>())
 
   /** 读服务器上的一个目录（不给路径时从家目录开始），读到后选中 select。晚到的旧结果不要。 */
   const load = useCallback((path?: string, select: string | null = null) => {
@@ -82,14 +84,17 @@ export function MountsPage() {
     )
   }
 
+  /** 重读列表和其他数据；返回的 Promise 在挂载列表重读完之后完成。 */
   const refresh = () => {
-    info.reload()
+    const listed = info.reload()
     reloadApp()
     setEmptiness({})
     if (canBrowse) open(dir?.path, selected)
+    return listed
   }
 
-  const mounted = new Set(d.mounts.map((m) => m.mountpoint))
+  // 被外部卸载的挂载留在列表里，但它的目录现在没有被占用。
+  const mounted = new Set(d.mounts.filter((m) => m.status === 'mounted').map((m) => m.mountpoint))
   const entries: DirEntry[] = windows
     ? d.freeDrives.map((name) => ({ name, state: 'free' }))
     : (dir?.dirs ?? []).map((name) => {
@@ -128,7 +133,7 @@ export function MountsPage() {
     const sub = form.subtree.trim()
     const subtree = !sub ? '/' : sub.startsWith('/') ? sub : `/${sub}`
     setBusy(true)
-    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOthers: form.allowOthers && !windows })
+    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows })
       .then(
         () => {
           notify('ok', `已把${subtree === '/' ? '整个文件系统' : ` ${subtree} `}挂载到 ${data.host} 的 ${mountpoint}`)
@@ -167,7 +172,18 @@ export function MountsPage() {
     )
   }
 
-  const noRecords = () => notImplemented('记住被外部卸载的挂载', { reason: '常驻进程现在只记着挂着的挂载，被外部卸载的不留记录。', alternative: '在下面重新挂载一次。' })
+  /** 对一条被外部卸载的记录做一件事（重新挂载、清除记录）；不论成败都重读列表，它的状态可能已经变了。 */
+  const act = (mountpoint: string, what: string, call: (mountpoint: string) => Promise<unknown>, done: string) => {
+    if (acting.current.has(mountpoint)) return
+    acting.current.add(mountpoint)
+    call(mountpoint)
+      .then(
+        () => notify('ok', done),
+        (e: unknown) => notify('bad', failed(what, e)),
+      )
+      .finally(() => refresh())
+      .finally(() => acting.current.delete(mountpoint))
+  }
 
   return (
     <>
@@ -177,8 +193,8 @@ export function MountsPage() {
         onForm={setForm}
         onMount={doMount}
         onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, busy: false })}
-        onRemount={noRecords}
-        onForget={noRecords}
+        onRemount={(mountpoint) => act(mountpoint, '重新挂载', remount, `已重新挂载 ${mountpoint}`)}
+        onForget={(mountpoint) => act(mountpoint, '清除记录', forget, `已清除 ${mountpoint} 的记录`)}
         onRefresh={refresh}
         onPick={pick}
         onOpen={(name) => dir && open(join(dir.path, name))}

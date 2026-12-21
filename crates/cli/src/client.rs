@@ -60,7 +60,19 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             v
         }
         Command::Umount { mountpoint } => vec!["umount".to_string(), abs(mountpoint)?],
-        Command::Mounts => vec!["mounts".to_string()],
+        Command::Mounts { action } => {
+            let mut v = vec!["mounts".to_string()];
+            match action {
+                None => {}
+                Some(MountsCommand::Remount { mountpoint }) => {
+                    v.extend(["remount".to_string(), abs(mountpoint)?]);
+                }
+                Some(MountsCommand::Forget { mountpoint }) => {
+                    v.extend(["forget".to_string(), abs(mountpoint)?]);
+                }
+            }
+            v
+        }
         _ => std::env::args().skip(1).collect(),
     };
     let open = |p: &PathBuf| std::fs::File::open(p).map_err(|x| format!("{}：{x}", p.display()));

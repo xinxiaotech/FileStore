@@ -37,7 +37,7 @@ function entryChip(s: DirEntry['state']) {
 
 /** 一个挂载的选项，一句话。后端没给的选项不写，由调用处另标“未实现”。 */
 function optionsText(m: MountRow): string {
-  return [m.readOnly ? '只读' : '读写', m.allowOthers && '其他用户可访问', m.autoMount && '开机自动挂载'].filter(Boolean).join(' · ')
+  return [m.readOnly ? '只读' : '读写', m.allowOther && '其他用户可访问', m.autoMount && '开机自动挂载'].filter(Boolean).join(' · ')
 }
 
 export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemount, onForget, onRefresh, onPick, onOpen, onUp, onMkdir, onChoose }: MountsViewProps) {
@@ -90,7 +90,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                       <td>{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
                       <td>
                         {optionsText(m)}
-                        {(m.allowOthers == null || m.autoMount == null) && <> <Pending state="未实现">其余选项</Pending></>}
+                        {m.autoMount == null && <> <Pending state="未实现">开机自动挂载</Pending></>}
                       </td>
                       <td>{m.status === 'mounted' ? <Chip kind="ok">已挂载</Chip> : <Chip kind="warn">已被外部卸载</Chip>}</td>
                       <td>
@@ -111,7 +111,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
           )}
           {d.persisted == null ? (
             <p className="muted" style={{ margin: '12px 0 0' }}>
-              状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新。常驻进程退出时卸载全部挂载。 <Pending state="未实现">记住挂载列表：被外部卸载的留在列表里（重新挂载、清除记录），开机自动挂载</Pending>
+              状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。常驻进程退出时卸载全部挂载，列表也随之清空。 <Pending state="未实现">把挂载列表存进本机配置（常驻进程重启后还在），开机自动挂载</Pending>
             </p>
           ) : (
             <p className="muted" style={{ margin: '12px 0 0' }}>
@@ -131,7 +131,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
               />
               <Field label="只挂载子目录" value={f.subtree} onChange={(v) => set('subtree', v)} hint="这个目录在挂载点上就是根目录，.. 走不出去。留空挂载整个文件系统。" />
               <Check label="只读" checked={f.readOnly} onChange={(v) => set('readOnly', v)} />
-              {!win && <Check label="允许其他用户访问" hint="需要系统允许（Linux：user_allow_other）" checked={f.allowOthers} onChange={(v) => set('allowOthers', v)} />}
+              {!win && <Check label="允许其他用户访问" hint="需要系统允许（Linux：user_allow_other）" checked={f.allowOther} onChange={(v) => set('allowOther', v)} />}
               <Check label="开机时自动挂载" hint={f.autoMount == null ? <Pending state="未实现" /> : undefined} checked={f.autoMount ?? false} onChange={f.autoMount == null ? undefined : (v) => set('autoMount', v)} />
               <Check label="按“扣掉保留空间”报告剩余空间（df）" hint={<Pending state="待决定">是否扣掉保留空间（倾向扣掉），离线的存储位置是否计入</Pending>} checked={f.dfMinusReserve ?? false} onChange={f.dfMinusReserve == null ? undefined : (v) => set('dfMinusReserve', v)} />
               <div className="row"><button type="button" className="btn primary" disabled={busy || !f.mountpoint.trim()} onClick={onMount}>{busy ? '正在挂载…' : '挂载'}</button></div>
