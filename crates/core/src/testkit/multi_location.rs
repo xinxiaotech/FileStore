@@ -7,7 +7,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use crate::clock::{Clock, ManualClock, Timestamp};
-use crate::data::{BlobId, DataError, DataLayer, Options};
+use crate::data::{BlobId, DataError, DataLayer, Options, QuarantineReason};
 use crate::meta::Meta;
 use crate::placement::{
     CacheRequirement, Count, DesiredState, LocationInfo, Locations, MinCopies, ObservedState,
@@ -151,10 +151,13 @@ impl Multi {
         });
     }
 
+    /// 算数的副本（被隔离的不在其中）。
     pub fn replicas(&self) -> BTreeMap<ObjectId, BTreeSet<LocationId>> {
         self.meta
             .with(|c| {
-                let mut stmt = c.prepare("SELECT object_id, location_id FROM replica")?;
+                let mut stmt = c.prepare(
+                    "SELECT object_id, location_id FROM replica WHERE quarantined_at IS NULL",
+                )?;
                 let rows = stmt.query_map([], |r| {
                     Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
                 })?;
@@ -168,6 +171,62 @@ impl Multi {
                 Ok(m)
             })
             .unwrap()
+    }
+
+    /// 被隔离的副本和各自的原因。
+    pub fn quarantined(&self) -> BTreeMap<(ObjectId, LocationId), QuarantineReason> {
+        self.meta
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT object_id, location_id, quarantine_reason FROM replica
+                     WHERE quarantined_at IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut m = BTreeMap::new();
+                for row in rows {
+                    let (o, l, reason) = row?;
+                    m.insert(
+                        (
+                            ObjectId(o.try_into().unwrap()),
+                            LocationId(l.try_into().unwrap()),
+                        ),
+                        QuarantineReason::parse(&reason).unwrap(),
+                    );
+                }
+                Ok(m)
+            })
+            .unwrap()
+    }
+
+    /// 把一份副本的记录标成被隔离，时间是现在；不动存储位置里的文件。
+    pub fn quarantine(&self, object: ObjectId, loc: LocationId, reason: QuarantineReason) {
+        let n = self
+            .meta
+            .with(|c| {
+                Ok(c.execute(
+                    "UPDATE replica SET quarantined_at=?3, quarantine_reason=?4
+                     WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
+                    rusqlite::params![
+                        object.0.as_slice(),
+                        loc.0.as_slice(),
+                        self.clock.now().0 as i64,
+                        reason.name()
+                    ],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(n, 1, "没有这份副本的记录，或者它已经被隔离");
+    }
+
+    /// 存储位置 `loc` 是第几个。
+    pub fn index_of(loc: LocationId) -> usize {
+        loc.0[0] as usize - 1
     }
 
     /// 每份副本的最后核对时间（毫秒），没核对过的是 `None`。
@@ -232,13 +291,23 @@ impl Multi {
     }
 
     /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
+    /// 被隔离的副本：因为损坏而隔离的，文件留着；因为丢失而隔离的，没有文件。
     pub fn check_consistent(&self) -> Result<(), String> {
         let recorded = self.replicas();
+        let quarantined = self.quarantined();
         for (i, control) in self.controls.iter().enumerate() {
             let want: HashSet<ObjectId> = recorded
                 .iter()
                 .filter(|(_, locs)| locs.contains(&lid(i)))
                 .map(|(o, _)| *o)
+                .chain(
+                    quarantined
+                        .iter()
+                        .filter(|((_, l), reason)| {
+                            *l == lid(i) && **reason == QuarantineReason::Corrupt
+                        })
+                        .map(|((o, _), _)| *o),
+                )
                 .collect();
             let have: HashSet<ObjectId> = control.object_ids().into_iter().collect();
             if want != have {
@@ -261,12 +330,12 @@ impl Multi {
 }
 
 /// 任意存储位置上 `n` 份；保底一份，写入时同时写全部。
-fn copies(n: usize) -> Policy {
+pub(super) fn copies(n: usize) -> Policy {
     Policy::new(vec![ReplicaRequirementClause::n_of(n, Selector::any())])
 }
 
 /// 任意存储位置上 `n` 份，保底 `min` 份（按存储位置计）。
-fn copies_min(n: usize, min: usize) -> Policy {
+pub(super) fn copies_min(n: usize, min: usize) -> Policy {
     let mut p = copies(n);
     p.min_copies = MinCopies::of(min);
     p
@@ -1420,7 +1489,7 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
 
 /// 持久副本一份在 b 盘；读缓存、写缓存各一份在 a 盘，有效期 100 秒。
 /// 用写缓存时写入只写写缓存（同时写 0 份持久副本）。
-fn cached(read: bool, write: bool) -> Policy {
+pub(super) fn cached(read: bool, write: bool) -> Policy {
     let spec = CacheRequirement {
         clause: ReplicaRequirementClause::n_of(1, Selector::tag("disk", "a")),
         ttl: Duration::from_secs(100),

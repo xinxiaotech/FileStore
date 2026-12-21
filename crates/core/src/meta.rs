@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -55,8 +55,12 @@ CREATE TABLE IF NOT EXISTS replica(
     location_id BLOB NOT NULL,
     expire_at INTEGER,
     verified_at INTEGER,
+    quarantined_at INTEGER,
+    quarantine_reason TEXT,
     PRIMARY KEY(object_id, location_id)
 );
+CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
+    WHERE quarantined_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS location(
     location_id BLOB PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -170,6 +174,16 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         tx.execute_batch(
             "ALTER TABLE location RENAME COLUMN intent TO desired;
              UPDATE location SET desired='drained' WHERE desired='draining';",
+        )?;
+    }
+    // 版本 6：副本记录增加隔离的时间和原因；被隔离的副本另有索引，由建表建出。
+    if (1..6).contains(&from)
+        && has_table(&tx, "replica")?
+        && !has_column(&tx, "replica", "quarantined_at")?
+    {
+        tx.execute_batch(
+            "ALTER TABLE replica ADD COLUMN quarantined_at INTEGER;
+             ALTER TABLE replica ADD COLUMN quarantine_reason TEXT;",
         )?;
     }
     tx.commit()?;
@@ -487,7 +501,12 @@ mod version_tests {
         );
         assert_eq!(
             names("index"),
-            ["dentry_by_ino", "slice_by_object", "slice_by_tile"]
+            [
+                "dentry_by_ino",
+                "replica_quarantined",
+                "slice_by_object",
+                "slice_by_tile"
+            ]
         );
         let (v, replicas, dentries): (i64, i64, i64) = m
             .with(|c| {
@@ -532,6 +551,51 @@ mod version_tests {
         assert_eq!(
             (v, desired),
             (SCHEMA_VERSION, vec!["drained".into(), "read-only".into()])
+        );
+    }
+
+    #[test]
+    fn a_version_5_database_gets_the_quarantine_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 5 的 replica 表：没有隔离的时间和原因。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   expire_at INTEGER, verified_at INTEGER, PRIMARY KEY(object_id, location_id));
+                 INSERT INTO replica VALUES(x'01', x'02', NULL, 7);
+                 PRAGMA user_version=5;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        type Row = (i64, Option<i64>, Option<i64>, Option<String>, i64);
+        let (v, verified, at, reason, indexed): Row = m
+            .with(|c| {
+                let (verified, at, reason) = c.query_row(
+                    "SELECT verified_at, quarantined_at, quarantine_reason FROM replica",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    verified,
+                    at,
+                    reason,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='replica_quarantined'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        // 已有的副本照旧算数：隔离的时间为空。
+        assert_eq!(
+            (v, verified, at, reason, indexed),
+            (SCHEMA_VERSION, Some(7), None, None, 1)
         );
     }
 

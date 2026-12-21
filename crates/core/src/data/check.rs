@@ -166,6 +166,7 @@ impl DataLayer {
             let mut stmt = c.prepare(
                 "SELECT r.object_id, r.location_id, o.stored_size, o.checksum
                  FROM replica r JOIN object o ON o.object_id = r.object_id
+                 WHERE r.quarantined_at IS NULL
                  ORDER BY r.object_id, r.location_id",
             )?;
             let rows = stmt.query_map([], |r| {

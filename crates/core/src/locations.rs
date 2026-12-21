@@ -228,6 +228,8 @@ pub struct Overview {
     pub cache_only_count: u64,
     /// 等待物理删除的文件数。
     pub pending_delete_count: u64,
+    /// 被隔离的副本数。它们不算副本：上面几项都不把它们算进去。
+    pub quarantined_count: u64,
 }
 
 /// 数据概况；`copies` 是策略要求的副本数。
@@ -236,7 +238,7 @@ pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
         let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, crate::data::DataError> {
             Ok(c.query_row(sql, p, |r| r.get(0))?)
         };
-        let durable = "(SELECT COUNT(*) FROM replica r WHERE r.object_id = o.object_id AND r.expire_at IS NULL)";
+        let durable = "(SELECT COUNT(*) FROM replica r WHERE r.object_id = o.object_id AND r.expire_at IS NULL AND r.quarantined_at IS NULL)";
         Ok(Overview {
             object_count: one("SELECT COUNT(*) FROM object", &[])? as u64,
             object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM object", &[])? as u64,
@@ -245,10 +247,14 @@ pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
                 &[&(copies as i64)],
             )? as u64,
             cache_only_count: one(
-                &format!("SELECT COUNT(*) FROM object o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id)"),
+                &format!("SELECT COUNT(*) FROM object o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id AND r.quarantined_at IS NULL)"),
                 &[],
             )? as u64,
             pending_delete_count: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
+            quarantined_count: one(
+                "SELECT COUNT(*) FROM replica WHERE quarantined_at IS NOT NULL",
+                &[],
+            )? as u64,
         })
     })?)
 }
@@ -309,7 +315,7 @@ pub fn set_desired(meta: &Meta, name: &str, desired: DesiredState) -> Result<(),
 /// 一个存储位置上还有多少东西：排空的进度，也是移除前的预览。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Occupancy {
-    /// 这里登记的副本数。
+    /// 这里登记的副本数。被隔离的副本不算副本，另外计数。
     pub replica_count: usize,
     /// 这些副本占的字节数。
     pub replica_bytes: u64,
@@ -319,6 +325,10 @@ pub struct Occupancy {
     pub only_copy_bytes: u64,
     /// 这里等待物理删除的文件数（已经不被引用，但还没回收）。
     pub pending_delete_count: usize,
+    /// 这里被隔离的副本数：留到用户确认删除，排空不搬它们。
+    pub quarantined_count: usize,
+    /// 这些被隔离的副本所属 object 的字节数（文件丢失的也按 object 的大小算）。
+    pub quarantined_bytes: u64,
 }
 
 pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
@@ -328,15 +338,24 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
         let (replica_count, replica_bytes): (i64, i64) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
              JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1",
+             WHERE r.location_id=?1 AND r.quarantined_at IS NULL",
             params![loc],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let (only, bytes): (i64, i64) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
              JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1
-               AND NOT EXISTS (SELECT 1 FROM replica x WHERE x.object_id = r.object_id AND x.location_id <> ?1)",
+             WHERE r.location_id=?1 AND r.quarantined_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM replica x
+                               WHERE x.object_id = r.object_id AND x.location_id <> ?1
+                                 AND x.quarantined_at IS NULL)",
+            params![loc],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (quarantined, quarantined_bytes): (i64, i64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
+             JOIN object o ON o.object_id = r.object_id
+             WHERE r.location_id=?1 AND r.quarantined_at IS NOT NULL",
             params![loc],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -351,15 +370,17 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
             only_copy_count: only as usize,
             only_copy_bytes: bytes as u64,
             pending_delete_count: pending as usize,
+            quarantined_count: quarantined as usize,
+            quarantined_bytes: quarantined_bytes as u64,
         })
     })?)
 }
 
 /// 移除一个存储位置的记录（不动里面的文件）。
 ///
-/// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读
-/// （还可能有新的写入）时才允许。`force` 时丢掉这里的副本记录和待删除记录：
-/// 只在这里有副本的 object 从此读不到，返回丢失的 object 数。
+/// 默认只在它已经空了（没有副本、没有被隔离的副本、没有待删除的文件）、并且期望状态不是
+/// 启用或只读（还可能有新的写入）时才允许。`force` 时丢掉这里的副本记录（被隔离的也在内，
+/// 它们的文件留在原处）和待删除记录：只在这里有副本的 object 从此读不到，返回丢失的 object 数。
 pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlError> {
     let rec = list(meta)?
         .into_iter()
@@ -376,6 +397,12 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlErro
             return Err(ControlError(format!(
                 "这里还有 {} 份副本（其中 {} 个 object 只有这一份），先排空",
                 occ.replica_count, occ.only_copy_count
+            )));
+        }
+        if occ.quarantined_count > 0 {
+            return Err(ControlError(format!(
+                "这里还有 {} 份被隔离的副本，先确认删除它们；强制移除会丢掉它们的记录，文件留在原处",
+                occ.quarantined_count
             )));
         }
         if occ.pending_delete_count > 0 {
@@ -787,5 +814,88 @@ mod tests {
         assert!(attached.stores.is_empty());
         assert_eq!(attached.problems.len(), 2);
         std::fs::rename(&moved, b.path()).unwrap();
+    }
+
+    /// 记一个 4 字节的 object，以及它在各存储位置上的副本（`true` 表示被隔离）。
+    fn record_object(meta: &Meta, object: u8, replicas: &[(LocationId, bool)]) {
+        meta.with(|c| {
+            c.execute(
+                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes)
+                 VALUES(?1, 4, 4, 0, 'none', 4)",
+                params![[object; 16].as_slice()],
+            )?;
+            for (loc, quarantined) in replicas {
+                c.execute(
+                    "INSERT INTO replica(object_id, location_id, quarantined_at, quarantine_reason)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![
+                        [object; 16].as_slice(),
+                        loc.0.as_slice(),
+                        quarantined.then_some(9),
+                        quarantined.then_some("corrupt")
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn quarantined_replicas_are_counted_apart_and_hold_up_removal_unless_forced() {
+        let (meta, drivers, clock) = setup();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ra = add(
+            &meta,
+            &drivers,
+            &clock,
+            "a",
+            "local-dir",
+            dir_config(a.path()),
+        )
+        .unwrap();
+        let rb = add(
+            &meta,
+            &drivers,
+            &clock,
+            "b",
+            "local-dir",
+            dir_config(b.path()),
+        )
+        .unwrap();
+        // 1 号 object：a 上那份被隔离，b 上那份算数。2 号：两边都算数。
+        record_object(&meta, 1, &[(ra.id, true), (rb.id, false)]);
+        record_object(&meta, 2, &[(ra.id, false), (rb.id, false)]);
+
+        let oa = occupancy(&meta, "a").unwrap();
+        assert_eq!((oa.replica_count, oa.replica_bytes), (1, 4));
+        assert_eq!((oa.quarantined_count, oa.quarantined_bytes), (1, 4));
+        assert_eq!(oa.only_copy_count, 0);
+        // b 上 1 号的那份是唯一算数的副本：a 上被隔离的那份不算“别处还有”。
+        let ob = occupancy(&meta, "b").unwrap();
+        assert_eq!((ob.replica_count, ob.only_copy_count), (2, 1));
+        assert_eq!(ob.quarantined_count, 0);
+
+        // 概况：1 号只有一份持久副本；被隔离的另外计数。
+        let v = overview(&meta, 2).unwrap();
+        assert_eq!((v.object_count, v.under_replicated_count), (2, 1));
+        assert_eq!((v.cache_only_count, v.quarantined_count), (0, 1));
+
+        // 移除：副本搬空了，被隔离的那份还在时不让移除，除非强制。
+        set_desired(&meta, "a", DesiredState::Drained).unwrap();
+        meta.with(|c| {
+            Ok(c.execute(
+                "DELETE FROM replica WHERE location_id=?1 AND quarantined_at IS NULL",
+                params![ra.id.0.as_slice()],
+            )?)
+        })
+        .unwrap();
+        let refused = remove(&meta, "a", false).unwrap_err().0;
+        assert!(refused.contains("1 份被隔离的副本"), "{refused}");
+        assert_eq!(list(&meta).unwrap().len(), 2);
+        // 强制移除丢掉它的记录；没有因此读不到的 object。
+        assert_eq!(remove(&meta, "a", true).unwrap(), 0);
+        assert_eq!(list(&meta).unwrap().len(), 1);
+        assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
     }
 }

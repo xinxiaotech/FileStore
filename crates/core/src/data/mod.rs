@@ -10,6 +10,7 @@ mod compact;
 mod error;
 mod extents;
 mod inspect;
+mod quarantine;
 mod reconcile;
 mod resolve;
 mod verify;
@@ -37,9 +38,10 @@ pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
 pub use inspect::{
-    BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus, Readable,
-    ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
+    BlobStructure, ClauseStatus, MinCopiesStatus, ObjectDetail, PlacementStatus,
+    QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
+pub use quarantine::QuarantineReason;
 pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
 pub use verify::{
@@ -1072,10 +1074,11 @@ impl DataLayer {
                     checksum,
                     stored_size: stored as u64,
                     locations: Vec::new(),
+                    quarantined: BTreeSet::new(),
                 });
             }
             for row in &mut out {
-                row.locations = replica_locations(c, row.object_id)?;
+                row.set_replicas(replicas_of(c, row.object_id)?);
             }
             Ok(out)
         })
@@ -1242,10 +1245,18 @@ pub(crate) struct SliceRow {
     stored_size: u64,
     /// 取 slice 列表的同一时刻记下的副本所在的存储位置。读者之后用它读 object，不再查询副本表：
     /// object 被整理替换之后副本记录会立刻删除，但物理文件在宽限期内仍然在。
+    /// 被隔离的副本不在其中：读取不用它们。
     locations: Vec<Replica>,
+    /// 同一时刻有这个 object 被隔离的副本的存储位置：那里不能再放一份。
+    quarantined: BTreeSet<LocationId>,
 }
 
 impl SliceRow {
+    fn set_replicas(&mut self, r: ObjectReplicas) {
+        self.locations = r.counted;
+        self.quarantined = r.quarantined;
+    }
+
     fn span(&self) -> SliceSpan {
         SliceSpan {
             blob_offset: self.blob_offset,
@@ -1360,10 +1371,11 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             checksum,
             stored_size: stored as u64,
             locations: Vec::new(),
+            quarantined: BTreeSet::new(),
         });
     }
     for row in &mut out {
-        row.locations = replica_locations(c, row.object_id)?;
+        row.set_replicas(replicas_of(c, row.object_id)?);
     }
     Ok(out)
 }
@@ -1379,6 +1391,7 @@ impl DataLayer {
 
     /// 把记下的核对时间写进元数据库，只增不减。返回更新的行数。
     /// 没写进去的（副本已被移除等）直接丢弃：最坏只是之后多核对一次。
+    /// 记下之后被隔离的副本不写：它已经不是通过核对的副本。
     pub fn flush_verified(&self) -> usize {
         let pending: Vec<_> = std::mem::take(&mut *self.verified.lock().unwrap())
             .into_iter()
@@ -1393,7 +1406,7 @@ impl DataLayer {
                 {
                     let mut stmt = tx.prepare(
                         "UPDATE replica SET verified_at=?1
-                         WHERE object_id=?2 AND location_id=?3
+                         WHERE object_id=?2 AND location_id=?3 AND quarantined_at IS NULL
                            AND (verified_at IS NULL OR verified_at < ?1)",
                     )?;
                     for ((object, loc), at) in &pending {
@@ -1420,28 +1433,56 @@ pub(crate) struct Replica {
     pub cache: bool,
 }
 
+/// 一个 object 的副本记录，分成算数的和被隔离的。
+///
+/// 被隔离的副本不满足预期位置的条目、不算进保底份数、读取不用；但它的文件还占着那个存储
+/// 位置上这个 object 的名字，所以那里不能再放一份，直到用户删掉它。
+#[derive(Default)]
+pub(crate) struct ObjectReplicas {
+    /// 算数的副本（没有被隔离的）。
+    pub counted: Vec<Replica>,
+    /// 有这个 object 被隔离的副本的存储位置。
+    pub quarantined: BTreeSet<LocationId>,
+}
+
+fn replicas_of(c: &rusqlite::Connection, object: ObjectId) -> Result<ObjectReplicas, DataError> {
+    let mut stmt = c.prepare(
+        "SELECT location_id, expire_at, quarantined_at IS NOT NULL FROM replica WHERE object_id=?1",
+    )?;
+    let rows = stmt.query_map(params![object.0.as_slice()], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })?;
+    let mut out = ObjectReplicas::default();
+    for row in rows {
+        let (loc, exp, quarantined) = row?;
+        let loc = LocationId(to16(loc)?);
+        if quarantined {
+            out.quarantined.insert(loc);
+        } else {
+            out.counted.push(Replica {
+                loc,
+                cache: exp.is_some(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 一个 object 算数的副本（不含被隔离的）。
 fn replica_locations(
     c: &rusqlite::Connection,
     object: ObjectId,
 ) -> Result<Vec<Replica>, DataError> {
-    let mut stmt = c.prepare("SELECT location_id, expire_at FROM replica WHERE object_id=?1")?;
-    let rows = stmt.query_map(params![object.0.as_slice()], |r| {
-        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?))
-    })?;
-    let mut v = Vec::new();
-    for row in rows {
-        let (loc, exp) = row?;
-        v.push(Replica {
-            loc: LocationId(to16(loc)?),
-            cache: exp.is_some(),
-        });
-    }
-    Ok(v)
+    Ok(replicas_of(c, object)?.counted)
 }
 
 /// 去掉 `loc` 上那份之后，`object` 剩下的副本按计数键算还够不够保底份数（至少一份）。
 ///
-/// 持久副本和缓存副本都算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
+/// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。淘汰缓存副本、移除多余的副本
 /// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
 /// 计数键分组），不只是已接入的。
 fn min_copies_kept_without(
@@ -1469,6 +1510,7 @@ fn bump_tile(tx: &Transaction<'_>, id: BlobId, tile: u64, now: i64) -> Result<()
 }
 
 /// 对不再被任何 slice 引用的 object：把它的副本登记到待删除表，并删除 object 和副本记录。
+/// 被隔离的副本一样处理：object 没有了，它的文件也就不用再留着。
 fn release_unreferenced(
     tx: &Transaction<'_>,
     candidates: &[ObjectId],

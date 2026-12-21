@@ -26,7 +26,9 @@
 | 副本 | `Replica` | 某个 object 在某个存储位置上的一份拷贝 |
 | 核对 | verify，字段 `verified_at` | 把一份副本整份读出，核对大小和校验和；结果是无误、有问题，或接入不上 |
 | 完整性检查 | check | 逐个核对一批副本（一个文件或全部）的任务，发现可修复的副本时自动修复 |
-| 隔离 | 副本状态 `quarantined` | 修复时给损坏或丢失的副本的状态：不再算数、读取不用，记录和文件留着，用户确认后删除 |
+| 隔离 | 副本状态 `quarantined`，字段 `quarantined_at`、`quarantined_count` | 修复时给损坏或丢失的副本的状态：不再算数、读取不用，记录和文件留着，用户确认后删除 |
+| 隔离原因 | 字段 `quarantine_reason`、`reason`，取值 `corrupt`、`missing` | 副本为什么被隔离：文件在但内容对不上（损坏），或文件不在（丢失） |
+| 算数的副本 | counted replica，字段里写作 `counted` | 没有被隔离的副本：满足条目、算进保底份数、可以读的只有它们 |
 | 持久副本 | durable replica | 满足预期位置里某个条目的副本 |
 | 缓存副本 | cached replica | 不满足任何条目的副本，带有效期 |
 | 受保护的缓存副本 | protected cached replica，字段里写作 `protected`、`protected_cache` | 去掉它剩下的副本就少于保底份数（或一份都不剩）的缓存副本：过了有效期也不淘汰 |
