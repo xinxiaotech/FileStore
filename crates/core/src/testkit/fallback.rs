@@ -592,3 +592,46 @@ fn the_fallback_reason_names_only_locations_that_keep_this_object_short() {
     let s = m.layer.placement_status(id).unwrap();
     assert_eq!(s.fallback_reason, Some(FallbackReason::Settled));
 }
+
+#[test]
+fn a_failed_planned_copy_uses_a_fallback_location_only_when_min_copies_is_short() {
+    // 预期位置在 0、1、3 里挑两份，保底 2 份；备用存储位置是 2。
+    let m = setup(4, expected(2, 2), &[0, 1, 3], &[2]);
+    let (id, r) = write(&m, b"abcdef");
+    r.unwrap();
+    let object = only_object(&m);
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
+
+    // 1 上那份丢了、被隔离，规划改往 3 复制，这一轮失败：只剩一份，不等下一轮，往备用存储位置放。
+    m.controls[1].remove_directly(object);
+    m.quarantine(object, lid(1), QuarantineReason::Missing);
+    m.controls[3].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    // 有一份复制失败的 object 整个算失败，结果里不分开计数，所以直接看副本。
+    assert_eq!(m.layer.reconcile().unwrap().failed, 1);
+    assert_eq!(on_fallback(&m), vec![(object, 2)]);
+    // 下一轮复制到 3，备用副本随后淘汰。
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.failed), (1, 0, 0));
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    m.reclaim_everything();
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 3])]);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+
+    // 排空 0、规划往 1 的复制这一轮失败：0 上那份还算数，够保底份数，这一轮不往备用存储位置放，
+    // 也不移除它；下一轮复制成了再移除。
+    m.layer
+        .delete_quarantined(&QuarantineSelection::These(vec![(object, lid(1))]))
+        .unwrap();
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    assert_eq!(m.layer.reconcile().unwrap().failed, 1);
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([0, 3])]);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.fallback, r.removed, r.failed), (1, 0, 1, 0));
+    m.reclaim_everything();
+    assert!(on_fallback(&m).is_empty());
+    assert_eq!(placed(&m), vec![BTreeSet::from([1, 3])]);
+    m.check_consistent().unwrap();
+}
