@@ -117,6 +117,8 @@ interface ApiFile {
   /** 不是普通文件时是 null。 */
   placement: {
     objectCount: number
+    /** 保底份数：要求几份、按计数键算现在有几份（按最差的 object）、其中几份是缓存副本。 */
+    minCopies: { required: number; countBy: string | null; have: number; cache: number }
     clauses: ApiClause[]
     replicas: { location: string; locationId: string; cache: boolean; available: boolean; objectCount: number }[]
   } | null
@@ -158,6 +160,8 @@ export async function getFileDetail(path: string[]): Promise<FileDetail> {
       onlineNote: c.noMatch ? '没有符合条件的存储位置' : c.available < c.have ? '其余暂不可用' : undefined,
       missingKey: c.spreadKeyMissing && c.spreadBy ? `有符合条件的存储位置没有 ${c.spreadBy} 标签，各算一份` : undefined,
     })),
+    // 空文件没有 object，谈不上保底份数。
+    minCopies: p && p.objectCount > 0 ? { text: `${p.minCopies.required} 份${p.minCopies.countBy ? `，按 ${p.minCopies.countBy} 计` : ''}`, need: p.minCopies.required, have: p.minCopies.have, cached: p.minCopies.cache } : undefined,
     replicas: p?.replicas.map((x) => ({
       location: x.location,
       role: x.cache ? 'cache' : 'persistent',
