@@ -124,7 +124,8 @@ export function TasksPage() {
 
   const report = (t: FinishedTaskInfo) => {
     const name = taskName(t.task, t.origin, t.target)
-    if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
+    if (t.interrupted) app.notify('bad', `${name}：${t.message}`)
+    else if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
     else app.notify('ok', t.cancelled ? `${name}：${t.message}` : `${name}完成。${t.message}`)
   }
   const tasks = useTasks((list) => {

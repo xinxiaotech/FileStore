@@ -114,9 +114,13 @@ impl Daemon {
             w.stop();
         }
         // 网页停了，不会再有手动开始的任务。进行中的后台任务（包括手动开始的）都要求停下：
-        // 它们在下一个取消点停下，停下时没有做了一半的事。
+        // 它们在下一个取消点停下，停下时没有做了一半的事，记成被中断；排着的不再开始。
         self.tasks.cancel_all();
         self.maintainer.stop();
+        // 手动开始的任务在自己的线程里：等它们停下、记下结果。等不到的，下次启动时记成被中断。
+        if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
+            eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
+        }
     }
 }
 
@@ -142,7 +146,11 @@ pub(crate) fn start_daemon(
             .map_err(|e| e.to_string())?,
     );
     // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
-    let tasks = Arc::new(filestore_core::tasks::Tasks::default());
+    // 任务的记录和后台事件记在元数据库里，重启后还在；上次没来得及记下结果的任务记成被中断。
+    let tasks = Arc::new(
+        filestore_core::tasks::Tasks::open(o.meta.clone())
+            .map_err(|e| format!("读不出后台任务的记录：{e}"))?,
+    );
     // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
     let mounts = Arc::new(mounts::Mounts::new(
         fs.clone(),
@@ -275,7 +283,10 @@ pub(crate) fn start_daemon(
     };
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
-    let events = Arc::new(filestore_web::Events::default());
+    let events = Arc::new(
+        filestore_core::events::Events::open(o.meta.clone())
+            .map_err(|e| format!("读不出后台事件：{e}"))?,
+    );
     let log = events.clone();
     let notes = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(

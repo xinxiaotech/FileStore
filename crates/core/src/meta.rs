@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -116,6 +116,21 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     claimed INTEGER NOT NULL DEFAULT 0,
     lease INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(object_id, location_id)
+);
+CREATE TABLE IF NOT EXISTS task_record(
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    target TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    outcome TEXT,
+    message TEXT
+);
+CREATE TABLE IF NOT EXISTS event(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    text TEXT NOT NULL
 );
 ";
 
@@ -240,6 +255,8 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     {
         tx.execute_batch("ALTER TABLE location ADD COLUMN check_every TEXT")?;
     }
+    // 版本 13：后台任务的记录（`task_record`）和后台事件（`event`）记进元数据库。两张都是新表，
+    // 由建表补上，升级时没有要改的。
     tx.commit()?;
     Ok(())
 }
@@ -551,6 +568,7 @@ mod version_tests {
             [
                 "blob",
                 "dentry",
+                "event",
                 "gc_queue",
                 "inode",
                 "location",
@@ -559,6 +577,7 @@ mod version_tests {
                 "repair_held",
                 "replica",
                 "slice",
+                "task_record",
                 "tile_state",
                 "xattr"
             ]
@@ -857,6 +876,31 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, rows), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn a_version_12_database_gets_empty_task_records_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 PRAGMA user_version=12;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, tasks, events): (i64, i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM task_record", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, tasks, events), (SCHEMA_VERSION, 0, 0));
     }
 
     #[test]

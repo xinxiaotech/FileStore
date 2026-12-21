@@ -540,6 +540,9 @@ fn length(ms: u64) -> String {
 
 /// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
 /// 并给出记在元数据库里的上次检查。
+/// `maintain tasks` 列出几条最近结束的任务。
+const FINISHED_SHOWN: usize = 20;
+
 pub(crate) fn print_tasks(
     tasks: Option<&filestore_core::tasks::Tasks>,
     layer: &filestore_core::data::DataLayer,
@@ -551,7 +554,10 @@ pub(crate) fn print_tasks(
         writeln!(out, "{line}").map_err(|e| e.to_string())
     };
     let now = SystemClock.now().0;
-    let name = |k: Kind, o: Origin| k.label(o);
+    let name = |k: Kind, o: Origin, target: &Option<String>| match target {
+        Some(t) => format!("{} {t}", k.label(o)),
+        None => k.label(o).to_string(),
+    };
     let unit = |k: Kind| match k {
         Kind::Reconcile => "个 object",
         Kind::Reclaim => "项到期的待删除",
@@ -564,12 +570,53 @@ pub(crate) fn print_tasks(
         Origin::Manual => "手动开始",
         Origin::Auto => "常驻进程发起",
     };
+    // 最近结束的任务：只列最近的几条，全部的在网页的任务页里。
+    let print_finished = |out: &mut dyn std::io::Write,
+                          finished: &[filestore_core::tasks::Finished]|
+     -> Result<(), Failure> {
+        if finished.is_empty() {
+            return Ok(());
+        }
+        w(out, "最近结束的（新的在前）：".into())?;
+        for f in finished.iter().rev().take(FINISHED_SHOWN) {
+            w(
+                out,
+                format!(
+                    "  [{}] {}（{}，{}结束）：{}{}",
+                    f.id,
+                    name(f.kind, f.origin, &f.target),
+                    who(f.origin),
+                    ago(now, f.finished_at_ms),
+                    if f.ok || f.interrupted {
+                        ""
+                    } else {
+                        "失败："
+                    },
+                    f.message
+                ),
+            )?;
+        }
+        if finished.len() > FINISHED_SHOWN {
+            w(
+                out,
+                format!(
+                    "  更早的 {} 条没有列出（网页的任务页里有）。",
+                    finished.len() - FINISHED_SHOWN
+                ),
+            )?;
+        }
+        Ok(())
+    };
     match tasks {
-        None => w(
-            out,
-            "没有运行中的 serve 或 mount：后台任务只在它们运行时进行，记录也只在它们的内存里。"
-                .into(),
-        )?,
+        None => {
+            w(
+                out,
+                "没有运行中的 serve 或 mount：后台任务只在它们运行时进行。".into(),
+            )?;
+            let finished =
+                filestore_core::tasks::Tasks::recorded(meta).map_err(|e| e.to_string())?;
+            print_finished(out, &finished)?;
+        }
         Some(tasks) => {
             let running = tasks.running();
             if running.is_empty() {
@@ -587,7 +634,7 @@ pub(crate) fn print_tasks(
                         format!(
                             "  [{}] {}（{}，{}开始）：{progress}{}",
                             t.id,
-                            name(t.kind, t.origin),
+                            name(t.kind, t.origin, &t.target),
                             who(t.origin),
                             ago(now, t.started_at_ms),
                             if t.cancelling() {
@@ -595,6 +642,22 @@ pub(crate) fn print_tasks(
                             } else {
                                 ""
                             }
+                        ),
+                    )?;
+                }
+            }
+            let queued = tasks.queued();
+            if !queued.is_empty() {
+                w(out, "排着的（先交来的在前）：".into())?;
+                for q in &queued {
+                    w(
+                        out,
+                        format!(
+                            "  [{}] {}（{}，{}交来）：等同组的任务结束",
+                            q.id,
+                            name(q.kind, q.origin, &q.target),
+                            who(q.origin),
+                            ago(now, q.queued_at_ms)
                         ),
                     )?;
                 }
@@ -622,28 +685,11 @@ pub(crate) fn print_tasks(
                     };
                     w(
                         out,
-                        format!("  {}：{every}，{next}", name(s.kind, Origin::Auto)),
+                        format!("  {}：{every}，{next}", name(s.kind, Origin::Auto, &None)),
                     )?;
                 }
             }
-            let finished = tasks.finished();
-            if !finished.is_empty() {
-                w(out, "最近结束的（新的在前）：".into())?;
-                for f in finished.iter().rev() {
-                    w(
-                        out,
-                        format!(
-                            "  [{}] {}（{}，{}结束）：{}{}",
-                            f.id,
-                            name(f.kind, f.origin),
-                            who(f.origin),
-                            ago(now, f.finished_at_ms),
-                            if f.ok { "" } else { "失败：" },
-                            f.message
-                        ),
-                    )?;
-                }
-            }
+            print_finished(out, &tasks.finished())?;
         }
     }
     let names: std::collections::HashMap<_, _> = locations::list(meta)

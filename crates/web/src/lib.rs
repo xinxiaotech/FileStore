@@ -459,36 +459,17 @@ fn need_post(req: &Request) -> Result<(), (u16, String)> {
     }
 }
 
-/// 留多少条后台事件。
-const KEEP_EVENTS: usize = 200;
+pub use filestore_core::events::Events;
 
-/// 常驻进程最近记下的后台事件：一条一句话，带着记下的时间（毫秒）。只在内存里，旧的在前。
-#[derive(Default)]
-pub struct Events(Mutex<std::collections::VecDeque<(u64, String)>>);
-
-impl Events {
-    pub fn push(&self, text: String) {
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let mut events = self.0.lock().unwrap();
-        events.push_back((at, text));
-        while events.len() > KEEP_EVENTS {
-            events.pop_front();
-        }
-    }
-
-    fn json(&self) -> String {
-        let events = self.0.lock().unwrap();
-        json::array(
-            events
-                .iter()
-                .map(|(at, text)| {
-                    json::object(&[("at", at.to_string()), ("text", json::string(text))])
-                })
-                .collect(),
-        )
-    }
+/// 留着的后台事件（旧的在前）的 JSON。
+fn events_json(events: &Events) -> String {
+    json::array(
+        events
+            .list()
+            .iter()
+            .map(|e| json::object(&[("at", e.at_ms.to_string()), ("text", json::string(&e.text))]))
+            .collect(),
+    )
 }
 
 fn route(svc: &Services, req: &mut Request) -> R {
@@ -496,7 +477,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
     match req.path.as_str() {
         "/api/status" => Ok(status(svc)),
         "/api/locations" => Ok(Response::json(200, locations_json(svc))),
-        "/api/events" => Ok(Response::json(200, svc.events.json())),
+        "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
         "/api/location/desired" => {
             need_post(req)?;
             let desired = locations::parse_desired(param(req, "desired")?)

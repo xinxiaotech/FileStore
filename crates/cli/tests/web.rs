@@ -626,7 +626,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(
         done.contains(&format!(
             "\"id\":{check},\"task\":\"check\",\"origin\":\"manual\""
-        )) && done.contains("\"ok\":true,\"cancelled\":false,\"message\":\"核对 ")
+        )) && done.contains("\"ok\":true,\"cancelled\":false,\"interrupted\":false,\"message\":\"核对 ")
             && done
                 .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
         "{done}"
@@ -1261,11 +1261,15 @@ fn commands_coexist_with_a_running_serve() {
     );
     // serve 停掉之后一切恢复。
     drop(server);
-    // 没有常驻进程时查看后台任务：说明它们只在常驻进程里进行，给出记在元数据库里的上次检查。
+    // 没有常驻进程时查看后台任务：说明它们只在常驻进程里进行，列出记在元数据库里的任务记录
+    // （serve 被强行结束，记录还在）和上次检查。
     let o = run(&["maintain", "tasks"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(
-        text(&o).contains("没有运行中的 serve 或 mount") && text(&o).contains("上次检查（"),
+        text(&o).contains("没有运行中的 serve 或 mount")
+            && text(&o).contains("完整性检查（手动开始，")
+            && text(&o).contains("结束）：核对 ")
+            && text(&o).contains("上次检查（"),
         "{}",
         text(&o)
     );

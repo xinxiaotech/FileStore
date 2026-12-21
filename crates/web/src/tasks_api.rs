@@ -155,6 +155,7 @@ pub(crate) fn list(svc: &Services) -> R {
                 ("finished_at", t.finished_at_ms.to_string()),
                 ("ok", t.ok.to_string()),
                 ("cancelled", t.cancelled.to_string()),
+                ("interrupted", t.interrupted.to_string()),
                 ("message", json::string(&t.message)),
             ])
         })

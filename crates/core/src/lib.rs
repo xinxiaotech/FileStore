@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod data;
+pub mod events;
 pub mod locations;
 pub mod maintenance;
 pub mod meta;

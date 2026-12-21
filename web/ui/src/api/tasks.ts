@@ -42,6 +42,8 @@ export interface FinishedTaskInfo {
   finishedAt: number
   ok: boolean
   cancelled: boolean
+  /** 常驻进程停止或意外退出时被中断（进行中的停下，排着的没有开始），不自动重做。 */
+  interrupted: boolean
   /** 结果的一句话；失败时是原因。 */
   message: string
 }
@@ -81,7 +83,7 @@ export interface TaskList {
   running: RunningTaskInfo[]
   /** 排着的任务，先交来的在前。 */
   queued: QueuedTaskInfo[]
-  /** 常驻进程启动以来最近结束的任务，旧的在前。 */
+  /** 最近结束的任务（记在元数据库里，重启后还在，最多留五百条），旧的在前。 */
   finished: FinishedTaskInfo[]
   scheduled: ScheduledTaskInfo[]
   /** 待删除表里的记录数，到期和没到期的都算。 */
@@ -127,7 +129,7 @@ export const taskGroup = (task: MaintainTask) => (['check', 'resume-repair', 're
 /** 要求一个进行中的任务停下，或者取消一个排着的任务；各种任务都能取消，在两份之间停下。 */
 export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })
 
-/** 常驻进程最近记下的后台事件（启动以来，最多留两百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
+/** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')
 
 /** `/api/quarantine` 的原样：全部的合计，各存储位置的份数，最晚隔离的若干份。 */

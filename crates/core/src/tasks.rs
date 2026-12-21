@@ -5,19 +5,24 @@
 //! 那次合并，等前面的结束由登记处在新线程里开始。常驻进程的维护循环用 [`Tasks::begin`]，同组的
 //! 任务在跑（或者有手动开始的排着）时被拒绝，它自己过一会儿再试。网页、命令行和常驻进程的维护循环共用一个登记处；维护循环还在这里登记它定期做的
 //! 任务多久做一次、下次什么时候做。
-//! 记录只在内存里，常驻进程重启后没有了；上次检查的结果由数据层记在元数据库里。
+//! 用 [`Tasks::open`] 打开的登记处把任务记在元数据库里（开始时记下，结束时补上结果），只留最近
+//! 结束的 [`KEEP`] 条；常驻进程停止时被要求停下的、排着没开始的记成“被中断”，没来得及记下结果
+//! 就退出了的，下次打开时记成“被中断”。被中断的任务不自动重做。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use rusqlite::params;
+
 use crate::data::{
     CheckReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport, ResumeReport,
 };
+use crate::meta::Meta;
 
 /// 留多少条已经结束的任务。
-const KEEP_FINISHED: usize = 20;
+pub const KEEP: usize = 500;
 
 /// 任务的种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -167,8 +172,25 @@ pub struct Finished {
     pub finished_at_ms: u64,
     pub ok: bool,
     pub cancelled: bool,
+    /// 常驻进程停止（或者意外退出）时被中断：进行中的停在两份之间，排着的没有开始。不自动重做。
+    pub interrupted: bool,
     /// 结果的一句话；失败时是原因。
     pub message: String,
+}
+
+impl Finished {
+    /// 记进元数据库的结果：ok、failed、cancelled、interrupted。
+    fn outcome(&self) -> &'static str {
+        if self.interrupted {
+            "interrupted"
+        } else if !self.ok {
+            "failed"
+        } else if self.cancelled {
+            "cancelled"
+        } else {
+            "ok"
+        }
+    }
 }
 
 /// 手动开始的任务要做的事：在登记处给它开的线程里执行，拿着登记处里的任务（报进度、看取消）。
@@ -370,6 +392,10 @@ struct State {
     schedules: Vec<Schedule>,
     /// 维护循环在运行时，由它登记。
     requester: Option<Requester>,
+    /// 记任务的元数据库；没有时只在内存里。
+    store: Option<Arc<Meta>>,
+    /// 常驻进程在停止：这之后被取消的任务记成被中断。
+    stopping: bool,
 }
 
 #[derive(Default)]
@@ -460,34 +486,180 @@ fn finish(
 ) {
     let mut st = lock(shared);
     st.running.retain(|t| t.id != task.id);
-    if !drop_record {
-        record(
-            &mut st,
-            Finished {
-                id: task.id,
-                kind: task.kind,
-                origin: task.origin,
-                target: task.target.clone(),
-                started_at_ms: task.started_at_ms,
-                finished_at_ms: now_ms(),
-                ok,
-                cancelled,
-                message,
+    let done = (!drop_record).then(|| {
+        // 常驻进程停止时要求停下的：记成被中断。
+        let interrupted = st.stopping && cancelled;
+        let f = Finished {
+            id: task.id,
+            kind: task.kind,
+            origin: task.origin,
+            target: task.target.clone(),
+            started_at_ms: task.started_at_ms,
+            finished_at_ms: now_ms(),
+            ok,
+            cancelled,
+            interrupted,
+            message: if interrupted {
+                format!("常驻进程停止，被中断（{message}）")
+            } else {
+                message
             },
-        );
-    }
+        };
+        record(&mut st, f.clone());
+        f
+    });
     // 在同一把锁里开始排着的：维护循环不会在这中间抢先开始同组的任务。
     let next = start_queued(&mut st, shared);
+    let store = st.store.clone();
     drop(st);
+    if let Some(meta) = &store {
+        match &done {
+            Some(f) => save_end(meta, f),
+            None => save_drop(meta, task.id),
+        }
+        for (run, _) in &next {
+            save_start(meta, run);
+        }
+    }
     shared.ended.notify_all();
     for (run, job) in next {
         spawn(run, job);
     }
 }
 
+/// 记进元数据库时出错：任务照常进行，只在标准错误上说一句。
+fn report_save_error(r: Result<(), DataError>) {
+    if let Err(e) = r {
+        eprintln!("后台任务的记录没能写进元数据库：{e}");
+    }
+}
+
+/// 记下一个开始的任务，还没有结果：没来得及补上结果就退出的，下次打开时记成被中断。
+fn save_start(meta: &Meta, t: &Task) {
+    report_save_error(meta.with(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO task_record(id, kind, origin, target, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                t.id as i64,
+                t.kind.name(),
+                t.origin.name(),
+                t.target,
+                t.started_at_ms as i64
+            ],
+        )?;
+        Ok(())
+    }));
+}
+
+/// 记下一个结束的任务，只留最近结束的 [`KEEP`] 条。
+fn save_end(meta: &Meta, f: &Finished) {
+    report_save_error(meta.with(|c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO task_record(id, kind, origin, target, started_at, finished_at,
+                                                outcome, message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                f.id as i64,
+                f.kind.name(),
+                f.origin.name(),
+                f.target,
+                f.started_at_ms as i64,
+                f.finished_at_ms as i64,
+                f.outcome(),
+                f.message
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM task_record WHERE outcome IS NOT NULL AND id NOT IN
+               (SELECT id FROM task_record WHERE outcome IS NOT NULL
+                ORDER BY finished_at DESC, id DESC LIMIT ?1)",
+            params![KEEP as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }));
+}
+
+/// 去掉一个不留的任务（常驻进程发起、什么也没改的）。
+fn save_drop(meta: &Meta, id: u64) {
+    report_save_error(meta.with(|c| {
+        c.execute("DELETE FROM task_record WHERE id = ?1", params![id as i64])?;
+        Ok(())
+    }));
+}
+
+/// 从元数据库读出留着的结束的任务，旧的在前；之前没来得及记下结果的先记成被中断。
+fn load(meta: &Meta, mark: bool) -> Result<(u64, VecDeque<Finished>), DataError> {
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        if mark {
+            tx.execute(
+                "UPDATE task_record SET outcome = 'interrupted', finished_at = started_at,
+                        message = ?1
+                 WHERE outcome IS NULL",
+                params![INTERRUPTED_UNCLEAN],
+            )?;
+        }
+        let max: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM task_record", [], |r| {
+            r.get(0)
+        })?;
+        let mut list = VecDeque::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, kind, origin, target, started_at, COALESCE(finished_at, started_at),
+                        COALESCE(outcome, 'interrupted'), COALESCE(message, ?2)
+                 FROM task_record
+                 ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![KEEP as i64, INTERRUPTED_UNCLEAN], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, kind, origin, target, started, finished, outcome, message) = row?;
+                // 以后的版本才有的种类：跳过。
+                let Some(kind) = Kind::parse(&kind) else {
+                    continue;
+                };
+                list.push_front(Finished {
+                    id: id as u64,
+                    kind,
+                    origin: if origin == "auto" {
+                        Origin::Auto
+                    } else {
+                        Origin::Manual
+                    },
+                    target,
+                    started_at_ms: started as u64,
+                    finished_at_ms: finished as u64,
+                    ok: outcome == "ok" || outcome == "cancelled",
+                    cancelled: outcome == "cancelled",
+                    interrupted: outcome == "interrupted",
+                    message: message.unwrap_or_default(),
+                });
+            }
+        }
+        tx.commit()?;
+        Ok((max as u64, list))
+    })
+}
+
+/// 常驻进程上次没有正常停止、任务没来得及记下结果时的说法。
+pub const INTERRUPTED_UNCLEAN: &str = "常驻进程没有正常停止，被中断";
+
 fn record(st: &mut State, f: Finished) {
     st.finished.push_back(f);
-    while st.finished.len() > KEEP_FINISHED {
+    while st.finished.len() > KEEP {
         st.finished.pop_front();
     }
 }
@@ -556,13 +728,27 @@ fn request(state: &Shared, kind: Kind) -> bool {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Tasks {
+    /// 把任务记在元数据库里的登记处（常驻进程用）：读出留着的结束的任务，编号接着往下排；
+    /// 上次没来得及记下结果的记成被中断。
+    pub fn open(meta: Arc<Meta>) -> Result<Self, DataError> {
+        let (max, finished) = load(&meta, true)?;
+        let tasks = Self::default();
+        {
+            let mut st = lock(&tasks.state);
+            st.next_id = max;
+            st.finished = finished;
+            st.store = Some(meta);
+        }
+        Ok(tasks)
+    }
+
     /// 登记一个开始的任务。同一组的任务已经在进行时拒绝。
     /// 登记一个开始的任务（常驻进程的维护循环用）。同一组的任务在进行、或者有手动开始的排着
     /// 时拒绝。
@@ -584,7 +770,13 @@ impl Tasks {
         }
         st.next_id += 1;
         let id = st.next_id;
-        Ok(start_locked(&mut st, &self.state, id, kind, origin, None))
+        let run = start_locked(&mut st, &self.state, id, kind, origin, None);
+        let store = st.store.clone();
+        drop(st);
+        if let Some(meta) = &store {
+            save_start(meta, &run);
+        }
+        Ok(run)
     }
 
     /// 在当前线程里执行一个任务并登记，做完才返回。同一组的任务已经在进行时拒绝，不排队。
@@ -642,7 +834,11 @@ impl Tasks {
             };
         }
         let run = start_locked(&mut st, &self.state, id, kind, origin, target);
+        let store = st.store.clone();
         drop(st);
+        if let Some(meta) = &store {
+            save_start(meta, &run);
+        }
         spawn(run, job);
         Submitted {
             id,
@@ -665,10 +861,40 @@ impl Tasks {
             .position(|q| q.id == id)
             .ok_or(NotRunning)?;
         let q = st.queued.remove(i);
+        let f = Finished {
+            id: q.id,
+            kind: q.kind,
+            origin: q.origin,
+            target: q.target,
+            started_at_ms: q.queued_at_ms,
+            finished_at_ms: now_ms(),
+            ok: true,
+            cancelled: true,
+            interrupted: false,
+            message: "已取消，排着时就取消了，没有开始".into(),
+        };
+        record(&mut st, f.clone());
+        let store = st.store.clone();
+        drop(st);
+        if let Some(meta) = &store {
+            save_end(meta, &f);
+        }
+        self.state.ended.notify_all();
+        Ok(())
+    }
+
+    /// 常驻进程停止：要求所有进行中的任务停下，排着的不再开始，都记成被中断。之后同样被取消的
+    /// 也记成被中断。
+    pub fn cancel_all(&self) {
+        let mut st = lock(&self.state);
+        st.stopping = true;
+        for t in &st.running {
+            t.request_cancel();
+        }
         let now = now_ms();
-        record(
-            &mut st,
-            Finished {
+        let mut dropped = Vec::new();
+        for q in std::mem::take(&mut st.queued) {
+            let f = Finished {
                 id: q.id,
                 kind: q.kind,
                 origin: q.origin,
@@ -677,39 +903,45 @@ impl Tasks {
                 finished_at_ms: now,
                 ok: true,
                 cancelled: true,
-                message: "已取消，排着时就取消了，没有开始".into(),
-            },
-        );
+                interrupted: true,
+                message: "排着时常驻进程停止，被中断，没有开始".into(),
+            };
+            record(&mut st, f.clone());
+            dropped.push(f);
+        }
+        let store = st.store.clone();
         drop(st);
+        if let Some(meta) = &store {
+            for f in &dropped {
+                save_end(meta, f);
+            }
+        }
         self.state.ended.notify_all();
-        Ok(())
     }
 
-    /// 要求所有进行中的任务停下，排着的不再开始（常驻进程停止时）。
-    pub fn cancel_all(&self) {
+    /// 等进行中的任务都结束，最多等 `timeout`；返回是不是都结束了。
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
         let mut st = lock(&self.state);
-        for t in &st.running {
-            t.request_cancel();
+        while !st.running.is_empty() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            st = self
+                .state
+                .ended
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        let now = now_ms();
-        for q in std::mem::take(&mut st.queued) {
-            record(
-                &mut st,
-                Finished {
-                    id: q.id,
-                    kind: q.kind,
-                    origin: q.origin,
-                    target: q.target,
-                    started_at_ms: q.queued_at_ms,
-                    finished_at_ms: now,
-                    ok: true,
-                    cancelled: true,
-                    message: "已取消，排着时常驻进程停止，没有开始".into(),
-                },
-            );
-        }
-        drop(st);
-        self.state.ended.notify_all();
+        true
+    }
+
+    /// 没有常驻进程时，元数据库里记着的结束的任务，旧的在前（只读，不改记录）：没有记下结果的
+    /// 按被中断算。
+    pub fn recorded(meta: &Meta) -> Result<Vec<Finished>, DataError> {
+        Ok(load(meta, false)?.1.into())
     }
 
     /// 进行中的任务，先开始的在前。
@@ -903,15 +1135,15 @@ mod tests {
     #[test]
     fn the_finished_list_keeps_only_the_latest() {
         let tasks = Tasks::default();
-        for _ in 0..KEEP_FINISHED + 5 {
+        for _ in 0..KEEP + 5 {
             let t = tasks.begin(Kind::Reclaim, Origin::Manual).unwrap();
             t.end(&Err(DataError::NoLocation));
         }
         let f = tasks.finished();
-        assert_eq!(f.len(), KEEP_FINISHED);
+        assert_eq!(f.len(), KEEP);
         // 旧的在前，最早的几条已经去掉。
         assert_eq!(f[0].id, 6);
-        assert_eq!(f.last().unwrap().id, KEEP_FINISHED as u64 + 5);
+        assert_eq!(f.last().unwrap().id, KEEP as u64 + 5);
         assert!(f.iter().all(|t| !t.ok));
     }
 
@@ -1163,5 +1395,82 @@ mod tests {
             matches!(tasks.wait(a.id, Duration::from_secs(10)), Status::Finished(f) if !f.ok && f.message == ABORTED)
         );
         assert!(matches!(tasks.wait(b.id, Duration::from_secs(10)), Status::Finished(f) if f.ok));
+    }
+    fn rows(meta: &Meta) -> i64 {
+        meta.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM task_record", [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    #[test]
+    fn records_survive_reopening_and_unfinished_ones_become_interrupted() {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        let tasks = Tasks::open(meta.clone()).unwrap();
+        let ok = Ok(Report::Reclaim(ReclaimReport {
+            removed: 2,
+            cancelled: false,
+        }));
+        tasks.begin(Kind::Reclaim, Origin::Manual).unwrap().end(&ok);
+        // 常驻进程发起、什么也没改的不留，元数据库里也不留。
+        tasks
+            .begin(Kind::Reclaim, Origin::Auto)
+            .unwrap()
+            .end(&Ok(Report::Reclaim(ReclaimReport::default())));
+        assert_eq!(rows(&meta), 1);
+        // 进行中的任务没来得及记下结果（进程被强杀）。
+        let running = tasks.begin(Kind::Check, Origin::Manual).unwrap();
+        let lost = running.id;
+        std::mem::forget(running);
+        let again = Tasks::open(meta.clone()).unwrap();
+        let f = again.finished();
+        assert_eq!(f.len(), 2);
+        assert!(f[0].ok && f[0].message == "回收了 2 个 object" && !f[0].interrupted);
+        assert_eq!(f[1].id, lost);
+        assert!(f[1].interrupted && !f[1].ok && f[1].message == INTERRUPTED_UNCLEAN);
+        // 编号接着往下排，被中断的不重做（没有进行中的）。
+        assert!(again.running().is_empty());
+        let next = again.begin(Kind::Check, Origin::Manual).unwrap();
+        assert!(next.id > lost);
+        next.end(&Ok(Report::Check(Default::default())));
+        assert_eq!(Tasks::open(meta.clone()).unwrap().finished().len(), 3);
+    }
+
+    #[test]
+    fn stopping_records_running_and_queued_tasks_as_interrupted() {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        let tasks = Tasks::open(meta.clone()).unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let running = tasks.begin(Kind::Check, Origin::Auto).unwrap();
+        let queued = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 1));
+        tasks.cancel_all();
+        assert!(running.cancelling());
+        running.end(&Ok(Report::Check(CheckReport {
+            cancelled: true,
+            ..Default::default()
+        })));
+        assert!(tasks.wait_idle(Duration::from_secs(1)));
+        let f = Tasks::open(meta.clone()).unwrap().finished();
+        assert_eq!(f.len(), 2);
+        let q = f.iter().find(|f| f.id == queued.id).unwrap();
+        assert!(q.interrupted && q.message.contains("没有开始"));
+        let r = f.iter().find(|f| f.id != queued.id).unwrap();
+        assert!(r.interrupted && r.message.starts_with("常驻进程停止，被中断"));
+        assert!(ran.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_latest_records_are_kept_in_the_database() {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        let tasks = Tasks::open(meta.clone()).unwrap();
+        for _ in 0..KEEP + 3 {
+            tasks
+                .begin(Kind::Reclaim, Origin::Manual)
+                .unwrap()
+                .end(&Err(DataError::NoLocation));
+        }
+        assert_eq!(rows(&meta), KEEP as i64);
+        let f = Tasks::open(meta).unwrap().finished();
+        assert_eq!(f.len(), KEEP);
+        assert_eq!(f[0].id, 4);
+        assert!(f.iter().all(|f| !f.ok && f.outcome() == "failed"));
     }
 }
