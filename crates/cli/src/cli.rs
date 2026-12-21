@@ -290,15 +290,26 @@ pub enum MaintainCommand {
     /// 后台任务：进行中的（进度、由谁发起）、定期任务下次什么时候做、最近结束的，以及上次检查。
     /// 后台任务只在 serve 或 mount 里进行，这条命令转给它来回答
     Tasks,
-    /// 物理删除已到期的待删除 object
-    Reclaim,
-    /// 让每个 object 的副本符合策略：补缺的，满足后清多余的
-    Reconcile,
+    /// 物理删除已到期的待删除 object。serve 或 mount 在运行时交给它作为后台任务执行
+    Reclaim {
+        #[command(flatten)]
+        wait: NoWait,
+    },
+    /// 让每个 object 的副本符合策略：补缺的，满足后清多余的。serve 或 mount 在运行时交给它
+    /// 作为后台任务执行（任务页里叫“重新规划”）
+    Reconcile {
+        #[command(flatten)]
+        wait: NoWait,
+    },
     /// 逐个副本核对大小和校验和，找出丢失和损坏的副本，做完之后修复：隔离有问题的副本
     /// （这个 object 另有一份当下核对通过的副本时才隔离，缓存副本也算），恢复又通过核对的
     /// 被隔离的副本，然后调和。被隔离的副本不再算数，记录和文件留着，用 maintain quarantine
-    /// 查看和删除。一个存储位置一次丢失大量副本时暂停对它的修复
-    Check,
+    /// 查看和删除。一个存储位置一次丢失大量副本时暂停对它的修复。serve 或 mount 在运行时
+    /// 交给它作为后台任务执行
+    Check {
+        #[command(flatten)]
+        wait: NoWait,
+    },
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),
@@ -310,6 +321,15 @@ pub enum MaintainCommand {
         #[arg(value_name = "存储位置")]
         location: String,
     },
+}
+
+/// 交给常驻进程的维护任务要不要等它做完。
+#[derive(clap::Args, Clone, Copy)]
+pub struct NoWait {
+    /// 交给运行中的 serve 或 mount 之后立刻返回，不等它做完（进度和结果用 maintain tasks
+    /// 或网页的任务页查看）。没有 serve 或 mount 在运行时不能用
+    #[arg(long)]
+    pub no_wait: bool,
 }
 
 #[derive(Subcommand)]

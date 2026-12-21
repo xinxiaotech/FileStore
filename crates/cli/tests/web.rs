@@ -626,7 +626,8 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(
         done.contains(&format!(
             "\"id\":{check},\"task\":\"check\",\"origin\":\"manual\""
-        )) && done.contains("\"ok\":true,\"cancelled\":false,\"interrupted\":false,\"message\":\"核对 ")
+        )) && done
+            .contains("\"ok\":true,\"cancelled\":false,\"interrupted\":false,\"message\":\"核对 ")
             && done
                 .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
         "{done}"
@@ -1204,11 +1205,27 @@ fn commands_coexist_with_a_running_serve() {
     let mut reply = Vec::new();
     c.read_to_end(&mut reply).unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("令牌不对"));
+    // 检查、调和和回收交给 serve 作为后台任务：等它做完，写出结果；--no-wait 交出去就返回。
+    let o = run(&["maintain", "check"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("完整性检查（任务 ") && text(&o).contains("核对 "),
+        "{}",
+        text(&o)
+    );
+    let o = run(&["maintain", "reconcile"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("个 object：复制 "), "{}", text(&o));
+    let o = run(&["maintain", "reclaim", "--no-wait"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("回收已交给常驻进程（任务 "),
+        "{}",
+        text(&o)
+    );
     // 其他会改动数据的命令不能转发，说明原因。
     for args in [
         &["location", "remove", "disk1"][..],
-        &["maintain", "reconcile"],
-        &["maintain", "reclaim"],
         &["maintain", "quarantine", "list"],
         &["maintain", "quarantine", "delete", "--all", "--yes"],
     ] {
@@ -1270,6 +1287,13 @@ fn commands_coexist_with_a_running_serve() {
             && text(&o).contains("完整性检查（手动开始，")
             && text(&o).contains("结束）：核对 ")
             && text(&o).contains("上次检查（"),
+        "{}",
+        text(&o)
+    );
+    // 没有常驻进程时不能 --no-wait：直接执行的命令要等它做完。
+    let o = run(&["maintain", "check", "--no-wait"]);
+    assert!(
+        !o.status.success() && text(&o).contains("--no-wait 只在"),
         "{}",
         text(&o)
     );

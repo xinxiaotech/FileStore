@@ -151,18 +151,23 @@ pub(crate) fn start_daemon(
         filestore_core::tasks::Tasks::open(o.meta.clone())
             .map_err(|e| format!("读不出后台任务的记录：{e}"))?,
     );
+    let events = Arc::new(
+        filestore_core::events::Events::open(o.meta.clone())
+            .map_err(|e| format!("读不出后台事件：{e}"))?,
+    );
     // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
     let mounts = Arc::new(mounts::Mounts::new(
         fs.clone(),
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta) = (
+        let (fs, layer, mounts, tasks, meta, events) = (
             fs.clone(),
             o.layer.clone(),
             mounts.clone(),
             tasks.clone(),
             o.meta.clone(),
+            events.clone(),
         );
         Arc::new(
             move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
@@ -276,6 +281,27 @@ pub(crate) fn start_daemon(
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)
                     }
+                    Command::Maintain(
+                        c @ (MaintainCommand::Check { wait }
+                        | MaintainCommand::Reconcile { wait }
+                        | MaintainCommand::Reclaim { wait }),
+                    ) => {
+                        use filestore_core::tasks::Kind;
+                        let kind = match c {
+                            MaintainCommand::Check { .. } => Kind::Check,
+                            MaintainCommand::Reconcile { .. } => Kind::Reconcile,
+                            _ => Kind::Reclaim,
+                        };
+                        crate::commands::run_in_daemon(
+                            &tasks,
+                            &layer,
+                            &meta,
+                            &events,
+                            kind,
+                            wait.no_wait,
+                            io.out,
+                        )
+                    }
                     _ => Err("这条命令不能转给运行中的服务".into()),
                 }
             },
@@ -283,10 +309,6 @@ pub(crate) fn start_daemon(
     };
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
-    let events = Arc::new(
-        filestore_core::events::Events::open(o.meta.clone())
-            .map_err(|e| format!("读不出后台事件：{e}"))?,
-    );
     let log = events.clone();
     let notes = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
