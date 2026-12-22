@@ -180,7 +180,7 @@ pub struct DataLayer {
     background: Arc<Background>,
     /// 策略变了、要重新规划的 blob（[`DataLayer::invalidate`]），等常驻进程的维护循环调和。
     /// 只在内存里；进程退出前没调和的用 [`DataLayer::persist_invalidated`] 改记成全量调和的请求。
-    invalidated: Mutex<BTreeSet<BlobId>>,
+    invalidated: Mutex<reconcile::Invalidated>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,

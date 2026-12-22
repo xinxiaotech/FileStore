@@ -287,3 +287,34 @@ fn a_preview_tells_what_reconcile_then_does() {
         p.lines()
     );
 }
+
+#[test]
+fn a_blob_invalidated_again_during_a_full_reconcile_stays_waiting() {
+    let (_meta, fs) = world();
+    let blob = |data: &[u8]| {
+        let b = fs.data.create().unwrap();
+        fs.data.write_at(b, 0, data).unwrap();
+        fs.data.flush(b).unwrap();
+        b
+    };
+    let (a, b) = (blob(b"abc"), blob(b"xyz"));
+    fs.data.wait_background_writes();
+    fs.data.invalidate(&[a]);
+    // 调和到一半时 a 的标签又改了：它的新策略可能是在它被调和之后才有的。
+    let mut again = false;
+    fs.data
+        .reconcile_with(&mut |done, total| {
+            if done + 1 == total && !again {
+                fs.data.invalidate(&[a]);
+                again = true;
+            }
+            true
+        })
+        .unwrap();
+    assert!(again);
+    assert!(fs.data.has_invalidated(), "又请求了一次的要留着");
+    // 开始之前请求、这期间没再请求的去掉。
+    fs.data.invalidate(&[b]);
+    fs.data.reconcile().unwrap();
+    assert!(!fs.data.has_invalidated());
+}

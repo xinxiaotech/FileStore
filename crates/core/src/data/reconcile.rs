@@ -16,7 +16,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::writes::Written;
 use super::{
@@ -94,6 +94,23 @@ pub fn full_reconcile_requested(meta: &crate::meta::Meta) -> Result<Option<Strin
     })
 }
 
+/// 等着重新规划的 blob。每次请求给一个递增的序号：全量调和结束时只去掉它开始之前请求的，
+/// 调和期间又请求的（哪怕这个 blob 开始前就在等）留着，按新的策略再调和一次。
+#[derive(Default)]
+pub(crate) struct Invalidated {
+    last: u64,
+    blobs: BTreeMap<BlobId, u64>,
+}
+
+impl Invalidated {
+    fn add(&mut self, blobs: impl IntoIterator<Item = BlobId>) {
+        for b in blobs {
+            self.last += 1;
+            self.blobs.insert(b, self.last);
+        }
+    }
+}
+
 impl DataLayer {
     /// 有没有还没做的全量调和的请求（见 [`request_full_reconcile`]）。读不出来时按没有算，
     /// 定期的调和照样会做。
@@ -109,22 +126,22 @@ impl DataLayer {
     /// 这些 blob 的策略变了（例如文件标签改了），需要重新规划。只记下，由常驻进程的维护循环
     /// 尽快调和它们的 object（[`DataLayer::reconcile_invalidated_with`]）。
     pub fn invalidate(&self, blobs: &[BlobId]) {
-        self.invalidated.lock().unwrap().extend(blobs);
+        self.invalidated.lock().unwrap().add(blobs.iter().copied());
     }
 
     /// 有没有等着重新规划的 blob。
     pub fn has_invalidated(&self) -> bool {
-        !self.invalidated.lock().unwrap().is_empty()
+        !self.invalidated.lock().unwrap().blobs.is_empty()
     }
 
     /// 进程要退出、没有维护循环来调和等着重新规划的 blob 时（命令行的一次性命令），把它们
     /// 改记成全量调和的请求，下次有常驻进程时做。
     pub fn persist_invalidated(&self) -> Result<(), DataError> {
-        if self.invalidated.lock().unwrap().is_empty() {
+        if self.invalidated.lock().unwrap().blobs.is_empty() {
             return Ok(());
         }
         self.meta.with(|c| request_full_reconcile(c))?;
-        self.invalidated.lock().unwrap().clear();
+        self.invalidated.lock().unwrap().blobs.clear();
         Ok(())
     }
 
@@ -134,8 +151,8 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReconcileReport, DataError> {
-        let blobs: Vec<BlobId> = std::mem::take(&mut *self.invalidated.lock().unwrap())
-            .into_iter()
+        let blobs: Vec<BlobId> = std::mem::take(&mut self.invalidated.lock().unwrap().blobs)
+            .into_keys()
             .collect();
         let mut objects: Vec<(BlobId, ObjectId)> = Vec::new();
         let listed = self.meta.with(|c| {
@@ -189,7 +206,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReconcileReport, DataError> {
         let requested = full_reconcile_requested(&self.meta)?;
-        let invalidated_before = self.invalidated.lock().unwrap().clone();
+        let started_after = self.invalidated.lock().unwrap().last;
         let ids: Vec<ObjectId> = self.meta.with(|c| {
             let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
@@ -211,7 +228,7 @@ impl DataLayer {
         }
         if !report.cancelled {
             // 开始时记着的请求和等着重新规划的 blob 都已经按开始之后读到的策略调和过；
-            // 这期间新来的请求留着，下一次再做。
+            // 这期间新来的请求留着，下一次再做，包括开始前就在等、这期间又请求了一次的 blob。
             self.meta.with(|c| {
                 if let Some(v) = &requested {
                     c.execute(
@@ -224,7 +241,8 @@ impl DataLayer {
             self.invalidated
                 .lock()
                 .unwrap()
-                .retain(|b| !invalidated_before.contains(b));
+                .blobs
+                .retain(|_, seq| *seq > started_after);
         }
         Ok(report)
     }
