@@ -10,6 +10,7 @@ use super::multi_location::{Multi, copies, lid, preview_change_at};
 use crate::clock::{ManualClock, Timestamp};
 use crate::data::{DataLayer, Options};
 use crate::location_preview::{Amount, LocationChange, Obstacle, Policies, preview};
+use crate::locations::Losses;
 use crate::meta::Meta;
 use crate::naming::{Ctx, Entry, Fs, ROOT, TagOrigin, TagPolicy, XattrFlag};
 use crate::placement::{LocationInfo, Locations, ReplicaRequirementClause, Selector, Tags};
@@ -183,7 +184,14 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert_eq!((p.files_below_policy, p.lost.files), (1, 0));
     assert!(preview(&layer, "没有", &[DRAIN], &mut |_, _| true).is_err());
     // 确认的比现在会丢的少：拒绝。
-    let remove = |lost| crate::locations::remove_up_to(&meta, "c", true, Some(lost));
+    let view = layer.location_view();
+    let remove = |lost| {
+        let shown = Losses {
+            lost,
+            unreadable: 0,
+        };
+        crate::locations::remove_up_to(&meta, "c", true, &view, Some(shown))
+    };
     assert!(remove(0).unwrap_err().0.contains("重新预览"));
     // 预览的时候别的操作照常写元数据库；中途能停下。
     let mut calls = 0;

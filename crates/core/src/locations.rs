@@ -521,6 +521,8 @@ pub struct Removed {
     /// 别处没有好副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。检查发现有问题、
     /// 暂缓修复的不算好副本。
     pub lost: usize,
+    /// 别处的好副本都在读不到的存储位置上、因此等它们上线才读得到的 object 数。
+    pub unreadable: usize,
     /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
     pub quarantined: usize,
     /// 还点名它的设置（见 [`crate::policy_store::named_by`]；只有强制移除时可能有）：从此显示
@@ -531,22 +533,66 @@ pub struct Removed {
 /// 还有设置点名它、因此拒绝移除时，错误的开头。
 pub const STILL_NAMED: &str = "这个存储位置还被点名";
 
-/// 去掉这个存储位置上的副本之后，别处没有好副本的 object 有几个。没有被引用的是等着回收的垃圾，
-/// 不算；检查发现有问题、暂缓修复的副本多半是坏的，不算好副本。和预览说的丢失是同一回事。
-fn lost_without(c: &rusqlite::Connection, id: LocationId) -> Result<usize, DataError> {
-    let n: i64 = c.query_row(
-        "SELECT COUNT(*) FROM replica r
-         WHERE r.location_id=?1 AND r.quarantined_at IS NULL
-           AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id = r.object_id)
-           AND NOT EXISTS (
-             SELECT 1 FROM replica x
-             WHERE x.object_id = r.object_id AND x.location_id <> ?1 AND x.quarantined_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM repair_held h
-                               WHERE h.object_id = x.object_id AND h.location_id = x.location_id))",
-        params![id.0.as_slice()],
-        |r| r.get(0),
-    )?;
-    Ok(n as usize)
+/// 强制移除会让几个 object 读不到。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Losses {
+    /// 别处没有好副本的：丢失。
+    pub lost: usize,
+    /// 别处的好副本都在现在读不到的存储位置上的：它们上线之前读不到。
+    pub unreadable: usize,
+}
+
+impl Losses {
+    /// 比用户确认过的（`shown`）糟：丢失的多了，或者读不到的一共多了。原来说丢失的现在只是暂时读不到，
+    /// 不算糟。
+    fn worse_than(self, shown: Losses) -> bool {
+        self.lost > shown.lost || self.lost + self.unreadable > shown.lost + shown.unreadable
+    }
+}
+
+/// 去掉这个存储位置上的副本之后读不到的 object 有几个；`view` 是现在的存储位置视图，看别处读不读得到。
+/// 没有被引用的是等着回收的垃圾，不算；检查发现有问题、暂缓修复的副本多半是坏的，不算好副本。和预览
+/// 说的是同一回事。
+pub(crate) fn losses(
+    c: &rusqlite::Connection,
+    id: LocationId,
+    view: &[LocationInfo],
+) -> Result<Losses, DataError> {
+    // id 是固定长度的字节，直接写进语句。
+    let readable: Vec<String> = view
+        .iter()
+        .filter(|l| l.available())
+        .map(|l| format!("x'{}'", hex(&l.id.0)))
+        .collect();
+    // 有没有被引用只问别处读不到的：多数 object 别处还有，不用问。
+    let sql = format!(
+        "WITH here AS MATERIALIZED (
+           SELECT r.object_id AS object_id,
+                  (SELECT MAX(x.location_id IN ({})) FROM replica x
+                   WHERE x.object_id = r.object_id AND x.location_id <> ?1
+                     AND x.quarantined_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM repair_held h
+                                     WHERE h.object_id = x.object_id
+                                       AND h.location_id = x.location_id)) AS elsewhere
+           FROM replica r WHERE r.location_id=?1 AND r.quarantined_at IS NULL)
+         SELECT elsewhere, COUNT(*) FROM here
+         WHERE elsewhere IS NOT 1
+           AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id = here.object_id)
+         GROUP BY elsewhere",
+        readable.join(", ")
+    );
+    let mut out = Losses::default();
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params![id.0.as_slice()])?;
+    while let Some(r) = rows.next()? {
+        let count = r.get::<_, i64>(1)? as usize;
+        // 空的是没有好副本，0 是有、但都读不到。
+        match r.get::<_, Option<i64>>(0)? {
+            None => out.lost = count,
+            Some(_) => out.unreadable = count,
+        }
+    }
+    Ok(out)
 }
 
 /// 丢掉这个存储位置上的副本记录、待删除的记录和暂缓修复的记录。最后一种留着的话，那些 object
@@ -570,18 +616,23 @@ pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Resul
 /// 还有副本要求或备用存储位置点名它时也拒绝，说明是哪些：先改掉它们。`force` 时照样移除，它们
 /// 继续记着这个 id，从此不匹配任何存储位置；在别处的副本留着，并请求一次全量调和去补缺的。
 pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlError> {
-    remove_up_to(meta, name, force, None)
+    // 不看别处读不读得到：没有接入存储位置时不知道。
+    let view: Vec<LocationInfo> = list(meta)?
+        .iter()
+        .map(|r| LocationInfo::new(r.id, &r.name))
+        .collect();
+    remove_up_to(meta, name, force, &view, None)
 }
 
-/// 同 [`remove`]；`lost` 是用户确认过会丢失几个 object（预览说的），现在比它多就拒绝：预览之后又往
-/// 这里写了数据。
+/// 同 [`remove`]；`view` 是现在的存储位置视图，`confirmed` 是用户确认过会读不到的（预览说的），现在比它
+/// 多就拒绝：预览之后又往这里写了数据，或者别的存储位置离线了。
 pub fn remove_up_to(
     meta: &Meta,
     name: &str,
     force: bool,
-    lost: Option<usize>,
+    view: &[LocationInfo],
+    confirmed: Option<Losses>,
 ) -> Result<Removed, ControlError> {
-    let confirmed = lost;
     let id = find_by_name(meta, name)?;
     // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
     crate::recovery::refuse_while_held(meta)?;
@@ -611,11 +662,11 @@ pub fn remove_up_to(
                 return Ok(Err(ControlError(why)));
             }
         }
-        let lost = lost_without(&tx, id)?;
-        if confirmed.is_some_and(|n| lost > n) {
+        let now = losses(&tx, id, view)?;
+        if let Some(shown) = confirmed.filter(|shown| now.worse_than(*shown)) {
             return Ok(Err(ControlError(format!(
-                "移除会让 {lost} 个 object 读不到，比确认的多（{} 个）：预览之后这里又有了新的数据。重新预览再决定",
-                confirmed.unwrap_or(0)
+                "移除会让 {} 个 object 丢失、{} 个要等别的存储位置上线才读得到，比确认的多（{} 个、{} 个）：预览之后这里有了新的数据，或者别的存储位置离线了。重新预览再决定",
+                now.lost, now.unreadable, shown.lost, shown.unreadable
             ))));
         }
         let quarantined: i64 = tx.query_row(
@@ -630,7 +681,8 @@ pub fn remove_up_to(
         }
         tx.commit()?;
         Ok(Ok(Removed {
-            lost,
+            lost: now.lost,
+            unreadable: now.unreadable,
             quarantined: quarantined as usize,
             named_by: named,
         }))
@@ -1510,6 +1562,7 @@ mod tests {
             remove(&meta, "a", false).unwrap(),
             Removed {
                 lost: 0,
+                unreadable: 0,
                 quarantined: 1,
                 named_by: Vec::new(),
             }

@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use filestore_core::data::{DataLayer, DrainWaits};
-use filestore_core::locations::{self, LiveLocations};
+use filestore_core::locations::{self, LiveLocations, Losses};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
@@ -567,14 +567,27 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            // lost：用户确认过会丢失几个 object（预览说的），现在比它多就拒绝。
-            let lost = req
-                .query
-                .get("lost")
-                .map(|v| v.parse().map_err(|_| bad("lost 要是非负整数")))
-                .transpose()?;
-            let removed = locations::remove_up_to(&svc.meta, name, flag(req, "force")?, lost)
-                .map_err(|e| (409, e.to_string()))?;
+            // lost、unreadable：用户确认过会丢失几个 object、几个要等别的存储位置上线才读得到
+            // （预览说的），现在比它多就拒绝。给了 lost 没给 unreadable 时按确认的是 0 个算。
+            let count = |key: &str| {
+                let v = req.query.get(key);
+                v.map(|v| v.parse().map_err(|_| bad(format!("{key} 要是非负整数"))))
+                    .transpose()
+            };
+            let (lost, unreadable) = (count("lost")?, count("unreadable")?);
+            let confirmed = (lost.is_some() || unreadable.is_some()).then(|| Losses {
+                lost: lost.unwrap_or(0),
+                unreadable: unreadable.unwrap_or(0),
+            });
+            svc.live.invalidate();
+            let removed = locations::remove_up_to(
+                &svc.meta,
+                name,
+                flag(req, "force")?,
+                &svc.layer.location_view(),
+                confirmed,
+            )
+            .map_err(|e| (409, e.to_string()))?;
             if let Some(id) = id {
                 svc.live.detach(&svc.layer, id);
             }
@@ -582,6 +595,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 200,
                 json::object(&[
                     ("lost", removed.lost.to_string()),
+                    ("unreadable", removed.unreadable.to_string()),
                     ("quarantined", removed.quarantined.to_string()),
                     // 还点名它的设置（强制移除时可能有）：从此显示“已移除的存储位置”。
                     ("named_by", strings(&removed.named_by)),

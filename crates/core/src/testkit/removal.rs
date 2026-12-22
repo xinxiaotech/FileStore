@@ -5,6 +5,7 @@ use rusqlite::params;
 
 use super::multi_location::{Multi, copies, lid};
 use crate::data::{BlobId, DataError};
+use crate::locations::Losses;
 use crate::storage::memory::Op;
 
 /// 记录移除了，数据层和视图都还没有放开它。
@@ -202,4 +203,23 @@ fn a_replica_recorded_while_removing_is_never_dropped() {
             assert_eq!(r.lost, 0);
         }
     }
+}
+
+/// 别处的副本所在的存储位置离线了：那些 object 移除之后读不到，超过确认过的就不移除。
+#[test]
+fn a_removal_refuses_when_more_becomes_unreadable_than_was_confirmed() {
+    let m = Multi::new(2, copies(2));
+    let (_, r) = write(&m);
+    r.unwrap();
+    let remove = |lost, unreadable| {
+        let shown = Losses { lost, unreadable };
+        let view = m.layer.location_view();
+        crate::locations::remove_up_to(&m.meta, "loc0", true, &view, Some(shown))
+    };
+    m.set_offline(1, true);
+    let err = remove(0, 0).unwrap_err().0;
+    assert!(err.contains("1 个要等别的存储位置上线"), "{err}");
+    // 说过会丢失的，现在只是暂时读不到：比确认的好。
+    let done = remove(1, 0).unwrap();
+    assert_eq!((done.lost, done.unreadable), (0, 1));
 }

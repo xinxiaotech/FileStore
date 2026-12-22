@@ -2001,6 +2001,10 @@ fn check_location_preview(
         known.set(policies.ids[1], own.clone());
     }
     let p = preview_change_at(m, &known, &[], i, change);
+    let now = m.view.lock().unwrap().clone();
+    let removing = m.meta.with(|c| crate::locations::losses(c, lid(i), &now));
+    let removing = removing.map(|l| (l.lost as u64, l.unreadable as u64));
+    let removing = removing.map_err(|e| e.to_string())?;
     apply_change(m, i, change);
     let blobs = blob_of_objects(m);
     let sizes = object_sizes(m);
@@ -2029,9 +2033,10 @@ fn check_location_preview(
             }
         }
         let said = (p.lost.objects.count, p.unreadable.objects.count);
-        if said != (lost, unreadable) {
+        // 移除时自己数的，和预览说的、实际的都一样。
+        if said != (lost, unreadable) || removing != said {
             return Err(format!(
-                "预览说丢失、读不到 {said:?}，实际 {:?}",
+                "预览说丢失、读不到 {said:?}，移除时数的 {removing:?}，实际 {:?}",
                 (lost, unreadable)
             ));
         }
