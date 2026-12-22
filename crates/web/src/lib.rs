@@ -785,14 +785,6 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
     fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
 }
 
-/// 查看全局策略；POST 时先修改（只改给出的参数，整体核对，不合理时什么都不改）。
-///
-/// 参数：`copies`、`spread`（和 `copies` 一起给）、`min_copies`、`count_by`（空串表示按存储位置计）、
-/// `concurrent_copies`（非负整数或 `all`）、`read_cache`、`write_cache`（`标签=值`，空串表示不用）、
-/// `cache_ttl`（秒）、`fallback`（备用存储位置，`键=值[,键=值]`，空串表示不用；它不属于策略，
-/// 是文件系统级的设置，和这些一起保存）。回应里的 `warnings` 是按现有存储位置看得出的矛盾和
-/// 需要知道的后果；`fallback_matched` 是备用存储位置现在匹配到的存储位置的名字，
-/// `fallback_object_count`、`fallback_bytes` 是现在有副本放在备用存储位置上的 object 数和字节数。
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let cache_only = svc.layer.cache_only_objects().unwrap_or_default();

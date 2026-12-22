@@ -296,7 +296,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     // 改成两份分散在不同的盘，调和后每块盘上都有全部 object。
     ok(
         &db,
-        &["fs", "policy", "--copies", "2", "--spread", "disk"],
+        &["fs", "policy", "--copies", "2", "--spread-by", "disk"],
         None,
     );
     let out = ok(&db, &["maintain", "reconcile"], None);

@@ -190,7 +190,7 @@ export function PolicyPage() {
       : t.kind === 'new' ? { op: 'add_binding', condition: tagsText(draft.d.condition), parts }
       : { op: 'update_binding', id: t.id, condition: tagsText(draft.d.condition), parts }
   }
-  const clauses = req?.d.clauses.map((c) => ({ count: c.n, selector: c.selector.trim(), spread: c.spreadBy.trim() }))
+  const clauses = req?.d.clauses.map((c) => ({ count: c.n, selector: c.selector.trim(), spreadBy: c.spreadBy.trim() }))
   const reqChange: PolicyChange | string | undefined =
     req && clauses && (!req.d.name.trim() ? '副本要求要起一个名字。' : req.id === undefined ? { op: 'create_requirement', name: req.d.name.trim(), clauses } : { op: 'update_requirement', id: req.id, name: req.d.name.trim(), clauses })
   const draftPreview = usePreview(change, data?.version)

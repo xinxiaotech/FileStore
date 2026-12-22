@@ -469,8 +469,8 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     // 放置设置：先建副本要求，文件系统级设置引用它们。
     for body in [
-        "name=two&count=2&selector=&spread=",
-        "name=ssd&count=1&selector=tier%3Dssd&spread=",
+        "name=two&count=2&selector=&spread_by=",
+        "name=ssd&count=1&selector=tier%3Dssd&spread_by=",
     ] {
         let (c, out) = policy_change(&addr, "op=create_requirement&action=save", body);
         assert_eq!(c, 200, "{out}");
@@ -2001,7 +2001,7 @@ fn file_tags_and_bindings_through_the_web_api() {
     let (c, out) = policy_change(
         &addr,
         "op=create_requirement&action=save",
-        "name=ssd&count=1&selector=tier%3Dssd&spread=",
+        "name=ssd&count=1&selector=tier%3Dssd&spread_by=",
     );
     assert_eq!(c, 200, "{out}");
     let ssd = requirement_id(&out, "ssd");

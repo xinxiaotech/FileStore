@@ -282,12 +282,15 @@ impl Form {
         }
     }
 
-    /// 副本要求的条目：`count`、`selector`、`spread` 按顺序一一对应。
+    /// 副本要求的条目：`count`、`selector`、`spread_by` 按顺序一一对应。
     fn clauses(&self) -> Result<Vec<ReplicaRequirementClause>, (u16, String)> {
-        let (counts, selectors, spreads) =
-            (self.all("count"), self.all("selector"), self.all("spread"));
+        let (counts, selectors, spreads) = (
+            self.all("count"),
+            self.all("selector"),
+            self.all("spread_by"),
+        );
         if selectors.len() != counts.len() || spreads.len() != counts.len() {
-            return Err(bad("每个条目都要有 count、selector、spread 三项"));
+            return Err(bad("每个条目都要有 count、selector、spread_by 三项"));
         }
         counts
             .iter()
@@ -368,7 +371,7 @@ const BODY_FIELDS: &[&str] = &[
     "name",
     "count",
     "selector",
-    "spread",
+    "spread_by",
     "placement",
     "min_copies",
     "count_by",

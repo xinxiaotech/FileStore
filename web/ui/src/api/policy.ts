@@ -89,7 +89,7 @@ export type PolicyChange =
 export interface ApiClauseInput {
   count: number | 'all'
   selector: string
-  spread: string
+  spreadBy: string
 }
 
 function partsBody(b: URLSearchParams, p: ApiParts) {
@@ -122,7 +122,7 @@ function request(c: PolicyChange): { q: Record<string, string | number>; body: U
       for (const x of c.clauses) {
         body.append('count', String(x.count))
         body.append('selector', x.selector)
-        body.append('spread', x.spread)
+        body.append('spread_by', x.spreadBy)
       }
       break
     case 'set_fs_level':

@@ -29,7 +29,7 @@ pub struct PartArgs {
     pub copies: Option<usize>,
     /// 和 --copies 一起用：分散条件，标签取值相同的存储位置至多放一份，例如 disk
     #[arg(long, requires = "copies")]
-    pub spread: Option<String>,
+    pub spread_by: Option<String>,
     /// 保底份数：任何时候至少保有几份互相独立的副本（持久副本和缓存副本都算），
     /// 写入时达到才回报完成。正整数
     #[arg(long)]
@@ -206,7 +206,7 @@ fn edit_parts(
             return Err("份数必须大于零".to_string());
         }
         let mut clause = ReplicaRequirementClause::n_of(n, Selector::any());
-        clause.spread_by = a.spread.clone().filter(|s| !s.is_empty());
+        clause.spread_by = a.spread_by.clone().filter(|s| !s.is_empty());
         parts.expected_placement = Some(config.auto_requirement(&[clause]));
     }
     if a.min_copies.is_some() || a.count_by.is_some() {
