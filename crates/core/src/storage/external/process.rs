@@ -156,6 +156,9 @@ impl Process {
                 cmd.env_remove(k);
             }
         }
+        let mut secrets: Vec<String> = secrets.iter().flat_map(|s| spellings(s)).collect();
+        // 一个密钥是另一个的一部分时，先遮长的。
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let mut child =
             sys::spawn(&mut cmd).map_err(|e| format!("启动不了 {}：{e}", program.display()))?;
         let pipes = child.pipes();
@@ -306,8 +309,8 @@ impl Process {
 
     fn reply(&self, line: &[u8], r: &mut impl Read) -> Result<(), String> {
         let bad = |why: &str| {
-            let text = String::from_utf8_lossy(&line[..line.len().min(120)]);
-            format!("它的回答不合协议：{why}：{}", self.scrub(text.trim_end()))
+            let text = String::from_utf8_lossy(line);
+            format!("它的回答不合协议：{why}：{}", self.shown(&text, 120))
         };
         let Ok(Value::Object(mut m)) = serde_json::from_slice::<Value>(line) else {
             return Err(bad("不是一个 JSON 对象"));
@@ -354,8 +357,8 @@ impl Process {
             };
             let message = m.get("message").and_then(Value::as_str).unwrap_or("");
             Err(CallError::Refused {
-                class,
-                message: self.scrub(&one_line(message, 500)),
+                class: self.shown(&class, 40),
+                message: self.shown(message, 500),
             })
         };
         let mut s = self.state.lock().unwrap();
@@ -394,11 +397,19 @@ impl Process {
         let (mut since, mut lines, mut skipped) = (Instant::now(), 0, 0u64);
         loop {
             let mut line = Vec::new();
-            match r.by_ref().take(4096).read_until(b'\n', &mut line) {
+            match r.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let text = self.scrub(&one_line(&String::from_utf8_lossy(&line), 1000));
+            if line.len() as u64 == MAX_LINE && line.last() != Some(&b'\n') {
+                // 太长：后面的不要。结尾可能正好断在密钥中间，去掉这么长。
+                if r.skip_until(b'\n').is_err() {
+                    break;
+                }
+                let longest = self.secrets.iter().map(String::len).max().unwrap_or(0);
+                line.truncate(line.len().saturating_sub(longest));
+            }
+            let text = self.shown(&String::from_utf8_lossy(&line), 1000);
             if text.is_empty() {
                 continue;
             }
@@ -421,13 +432,14 @@ impl Process {
         }
     }
 
-    /// 遮住密钥的值。
-    pub fn scrub(&self, text: &str) -> String {
+    /// 驱动说的话，可以给人看的：遮住密钥的值，变成一行，太长的截断。先遮再截，不然截剩的半个密钥
+    /// 认不出来。
+    fn shown(&self, text: &str, max: usize) -> String {
         let mut out = text.to_string();
         for s in &self.secrets {
             out = out.replace(s.as_str(), "***");
         }
-        out
+        one_line(&out, max)
     }
 
     pub fn alive(&self) -> bool {
@@ -510,6 +522,26 @@ impl Process {
 
 fn thread(f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     std::thread::Builder::new().spawn(f).map(drop)
+}
+
+/// 一个密钥在驱动的话里可能的写法：原样，和写在 JSON 字符串里的（引号、反斜线转义，别的语言还会把
+/// 不是 ASCII 的写成 `\uXXXX`）。
+fn spellings(secret: &str) -> Vec<String> {
+    let quoted = Value::from(secret).to_string();
+    let json = quoted[1..quoted.len() - 1].to_string();
+    let mut ascii = String::new();
+    for c in json.chars() {
+        if c.is_ascii() {
+            ascii.push(c);
+        } else {
+            for u in c.encode_utf16(&mut [0; 2]) {
+                ascii.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    let mut out = vec![secret.to_string(), json, ascii];
+    out.dedup();
+    out
 }
 
 /// 变成一行，控制字符去掉，太长的截断。

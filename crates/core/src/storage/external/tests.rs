@@ -73,6 +73,15 @@ while line := sys.stdin.buffer.readline():
         if mode == "leaks":
             print("token is " + secret, file=sys.stderr, flush=True)
             say(id=i, error="needs-attention", message="refused " + secret); continue
+        if mode == "leaks-late":
+            # 密钥正好在各处截断的地方。
+            n = int(r["object"][:2], 16)
+            if n == 1: say(id=i, error="needs-attention", message="x" * 490 + secret)
+            if n == 2: out.write(b"y" * 110 + secret.encode() + b"\n"); out.flush()
+            if n >= 3:
+                at = {3: 4090, 4: 995, 5: 65530}[n]
+                print("z" * at + secret, file=sys.stderr, flush=True); time.sleep(0.2); os._exit(1)
+            continue
         open(path, "wb").write(body); say(id=i, ok=True)
     elif op == "get":
         if mode == "hold" and held is None: held = i; continue
@@ -419,9 +428,23 @@ fn secret_values_are_neither_shown_nor_repeated() {
         Err(StorageError::NeedsAttention(m)) => assert_eq!(m, "refused ***"),
         other => panic!("{other:?}"),
     }
+    // 正好在截断的地方，或者写在 JSON 里的，也遮得住：看得到开头也不行。
+    let secret = "秘hunter\"2-abcdefgh";
+    let config = r.config("leaks-late").with("token", secret);
+    let s = driver.open_store(&config).unwrap();
+    for n in 1..=5 {
+        let e = recovers("说出原因", || match s.put(oid(n), b"x") {
+            Err(StorageError::Transient(e)) if e.contains("没有在运行") => {
+                Err(StorageError::Transient(e))
+            }
+            Err(e) => Ok(e.to_string()),
+            Ok(()) => panic!("{n}"),
+        });
+        assert!(!e.contains("hunt") && !e.contains('秘'), "{n}：{e}");
+    }
     let shown = r.registry.shown_config("naughty", &config);
     assert!(shown.contains(&("token".into(), None)), "{shown:?}");
-    assert!(shown.contains(&("mode".into(), Some("leaks".into()))));
+    assert!(shown.contains(&("mode".into(), Some("leaks-late".into()))));
     // 说明文件不在了就分不清哪些是密钥：都不给。
     let unknown = r.registry.shown_config("gone", &config);
     assert!(unknown.iter().all(|(_, v)| v.is_none()));

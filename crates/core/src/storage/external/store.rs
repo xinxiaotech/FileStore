@@ -439,9 +439,9 @@ fn identity_of(
     let r = request_within(driver, p, "identity", Map::new(), (None, 0), limits)?;
     match r.fields.get("location") {
         Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => LocationId::parse(s)
-            .map(Some)
-            .ok_or_else(|| StorageError::Transient(format!("驱动读出的身份标记不对：{s:.40}"))),
+        Some(Value::String(s)) => LocationId::parse(s).map(Some).ok_or_else(|| {
+            StorageError::Transient("驱动读出的身份标记不对，不是 32 个十六进制字符".into())
+        }),
         _ => Err(StorageError::Transient(
             "驱动的回答里没有身份标记（location）".into(),
         )),
