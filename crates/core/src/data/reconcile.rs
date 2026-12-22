@@ -340,7 +340,7 @@ impl DataLayer {
                 }
             }
         }
-        report.unsatisfied = !p.satisfied();
+        report.unsatisfied = !p.full();
         if !all_added {
             return Err(DataError::ObjectUnavailable(object));
         }

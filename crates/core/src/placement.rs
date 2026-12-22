@@ -513,7 +513,8 @@ pub struct ClausePlan {
     pub waiting: usize,
     /// 没有任何存储位置符合选择器。
     pub no_match: bool,
-    /// 点名的存储位置里已经移除的个数。不是零时条目算未达成，要用户改掉副本要求。
+    /// 点名的存储位置里已经移除的个数。不是零时提示用户改掉副本要求；达没达成照样只看份数
+    /// （`all` 的把它们也算进要的份数，所以达不成）。
     pub removed: usize,
     /// 有符合条件的存储位置缺少分散用的标签键。
     pub spread_key_missing: bool,
@@ -531,16 +532,12 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 每条要求要的份数都分配满了。多余的副本、排空中的存储位置上的副本这时才能去掉。
+    /// 每条要求都达成了：要的份数都分配满了。多余的副本、排空中的存储位置上的副本这时才能去掉。
+    /// 点名了已经移除的存储位置的条目，剩下的凑得满就算达成，另外提示（见 [`ClausePlan::removed`]）。
     pub fn full(&self) -> bool {
         self.clauses
             .iter()
             .all(|r| r.assigned >= r.needed && !r.no_match)
-    }
-
-    /// 每条要求都达成了：份数分配满了，也没有点名已经移除的存储位置。
-    pub fn satisfied(&self) -> bool {
-        self.full() && self.clauses.iter().all(|r| r.removed == 0)
     }
 
     /// 已经分配的副本里，现在读不到的份数。
@@ -1200,7 +1197,7 @@ mod tests {
             &[],
         );
         assert_eq!(p.add, vec![lid(2), lid(3)]);
-        assert!(p.satisfied());
+        assert!(p.full());
     }
 
     #[test]
@@ -1233,7 +1230,7 @@ mod tests {
         );
         // 只有一个符合条件的存储位置：放一份，标为未达成。
         assert_eq!(p.add, vec![lid(1)]);
-        assert!(!p.satisfied());
+        assert!(!p.full());
         assert_eq!(p.clauses[0].needed, 2);
         assert_eq!(p.clauses[0].assigned, 1);
     }
@@ -1247,7 +1244,7 @@ mod tests {
             &[loc(1).tag("media", "ssd")],
             &[],
         );
-        assert!(!p.satisfied());
+        assert!(!p.full());
         assert!(p.clauses[0].no_match);
     }
 
@@ -1265,7 +1262,7 @@ mod tests {
             &locs,
             &[],
         );
-        assert!(p.satisfied());
+        assert!(p.full());
         let disks: BTreeSet<_> = p
             .add
             .iter()
@@ -1288,7 +1285,7 @@ mod tests {
             &locs,
             &[lid(2)],
         );
-        assert!(p.satisfied());
+        assert!(p.full());
         assert_eq!(p.clauses[0].needed, 2);
         // 已有的 2 号留着，另一块盘补一份。
         assert_eq!(p.add, vec![lid(3)]);
@@ -1305,7 +1302,7 @@ mod tests {
             &locs,
             &[],
         );
-        assert!(p.satisfied());
+        assert!(p.full());
         assert!(p.clauses[0].spread_key_missing);
     }
 
@@ -1349,7 +1346,7 @@ mod tests {
             &[a, b],
             &[lid(1)],
         );
-        assert!(p.satisfied());
+        assert!(p.full());
         assert!(p.add.is_empty(), "不会因为离线就往别处补副本");
         assert_eq!(p.unavailable(), 1);
     }
@@ -1394,7 +1391,7 @@ mod tests {
             &[],
         );
         assert_eq!(p.add, vec![lid(1)]);
-        assert!(!p.satisfied());
+        assert!(!p.full());
         assert_eq!(p.clauses[0].waiting, 1);
     }
 
@@ -1407,13 +1404,13 @@ mod tests {
         let two = policy(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
         let p = plan_avoiding(&two, &locs, &[lid(2)], &BTreeSet::from([lid(1)]));
         assert_eq!(p.add, vec![lid(3)]);
-        assert!(p.satisfied());
+        assert!(p.full());
         assert!(p.surplus.is_empty());
 
         // 没有别处可放时不满足，缺的那份算作暂时补不了的。
         let p = plan_avoiding(&two, &locs[..2], &[lid(2)], &BTreeSet::from([lid(1)]));
         assert!(p.add.is_empty());
-        assert!(!p.satisfied());
+        assert!(!p.full());
         assert_eq!(p.clauses[0].waiting, 1);
     }
 
@@ -1428,7 +1425,7 @@ mod tests {
         );
         assert!(p.add.is_empty());
         assert_eq!(p.clauses[0].needed, 2);
-        assert!(!p.satisfied());
+        assert!(!p.full());
         assert_eq!(p.clauses[0].waiting, 1);
     }
 
@@ -1443,7 +1440,7 @@ mod tests {
         let any = ReplicaRequirementClause::n_of(1, Selector::any());
         let p1 = plan(&policy(vec![any.clone(), ssd_only.clone()]), &locs, &[]);
         let p2 = plan(&policy(vec![ssd_only, any]), &locs, &[]);
-        assert!(p1.satisfied() && p2.satisfied());
+        assert!(p1.full() && p2.full());
     }
 
     // ---- 保底份数的计数、写入时同时写哪些副本 ----
@@ -1695,7 +1692,7 @@ mod tests {
         // 保底 2 份、按盘计：条目照样满足，但两份要在不同的盘上。
         p.min_copies = MinCopies::of(2).counted_by("disk");
         let planned = plan(&p, &locs, &[]);
-        assert!(planned.satisfied());
+        assert!(planned.full());
         assert_eq!(planned.add, vec![lid(1), lid(3)]);
         // 已有的两份都在 a 盘：保底优先于保留已有副本，挪一份到 b 盘，只挪必要的那一份。
         let moved = plan(&p, &locs, &[lid(1), lid(2)]);
@@ -1724,7 +1721,7 @@ mod tests {
         )]);
         p.min_copies = MinCopies::of(2).counted_by("disk");
         let planned = plan(&p, &locs, &[]);
-        assert!(planned.satisfied());
+        assert!(planned.full());
         assert_eq!(planned.add, vec![lid(1), lid(2)]);
         assert_eq!(p.min_copies.count(&locs, planned.add.iter().copied()), 1);
     }
@@ -1872,7 +1869,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clause_naming_a_removed_location_is_unmet_until_it_is_changed() {
+    fn a_clause_naming_a_removed_location_is_met_when_the_others_hold_the_copies_it_asks_for() {
         let locs = [loc(1), loc(2)];
         // 每个各一份：少了的那个也算要的份数，所以不会当成已经满了去删别处的副本。
         let all = policy(vec![ReplicaRequirementClause::all_of(Selector::named([
@@ -1882,15 +1879,17 @@ mod tests {
         let p = plan(&all, &locs, &[lid(1), lid(2)]);
         let c = &p.clauses[0];
         assert_eq!((c.needed, c.assigned, c.removed), (2, 1, 1));
-        assert!(!p.full() && !p.satisfied());
-        // 挑一份：剩下的那个上面有就够份数，多余的可以去掉；但条目仍算未达成。
-        let one = policy(vec![ReplicaRequirementClause::n_of(
-            1,
-            Selector::named([lid(1), lid(9)]),
-        )]);
-        let p = plan(&one, &locs, &[lid(1), lid(2)]);
-        assert!(p.full() && !p.satisfied());
-        assert_eq!(p.surplus, [lid(2)]);
+        assert!(!p.full());
+        // 挑一份：剩下的那个上面有就达成了，多余的可以去掉；移除了的另外记着，提示用户。
+        let n_of = |n| {
+            let named = Selector::named([lid(1), lid(9)]);
+            policy(vec![ReplicaRequirementClause::n_of(n, named)])
+        };
+        let p = plan(&n_of(1), &locs, &[lid(1), lid(2)]);
+        assert!(p.full());
+        assert_eq!((p.clauses[0].removed, &p.surplus[..]), (1, &[lid(2)][..]));
+        // 要两份的，剩下的凑不满：未达成。
+        assert!(!plan(&n_of(2), &locs, &[lid(1), lid(2)]).full());
     }
 
     #[test]
@@ -1906,17 +1905,17 @@ mod tests {
             edit(&mut locs[0]);
             // 有副本：算已满足，不往没点名的地方补。
             let p = plan(&named, &locs, &[lid(1), lid(2)]);
-            assert!(p.satisfied() && p.add.is_empty());
+            assert!(p.full() && p.add.is_empty());
             // 没有副本：等它能写，也不换别的存储位置。
             let p = plan(&named, &locs, &[lid(2)]);
-            assert!(!p.satisfied() && p.add.is_empty());
+            assert!(!p.full() && p.add.is_empty());
             assert_eq!((p.clauses[0].needed, p.clauses[0].waiting), (2, 1));
         }
         // 排空中的不再算在内，和按标签选到的一样。
         let mut locs = [loc(1), loc(2), loc(3)];
         locs[0].desired = DesiredState::Drained;
         let p = plan(&named, &locs, &[lid(1), lid(2)]);
-        assert!(p.satisfied());
+        assert!(p.full());
         assert_eq!(p.surplus, [lid(1)]);
         locs[1].desired = DesiredState::Drained;
         let p = plan(&named, &locs, &[lid(1), lid(2)]);
@@ -2229,7 +2228,7 @@ mod tests {
             let again =
                 evaluate(&reversed, &locs, &existing, &covered, &no_new, &assignment2).unwrap();
             prop_assert_eq!(again, planned);
-            prop_assert_eq!(p.satisfied(), q.satisfied());
+            prop_assert_eq!(p.full(), q.full());
 
             // 稳定：把规划出的副本都建好之后再规划（调和器不带 `covered`），一份也不动。
             // 写入时避开写缓存所在的组，不会让调和器之后搬动副本。

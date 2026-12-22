@@ -71,7 +71,8 @@ fn readable_name(r: Readable) -> &'static str {
 
 /// 一个文件的副本状况，按它最差的 object 算。状态从重到轻：
 /// `unreadable` 全都读不到；`partly-unreadable` 一部分读不到；`cache-only` 有数据还没有持久副本；
-/// `partial` 预期位置没有达成（持久副本不够，或者条目点名的存储位置已经移除）；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
+/// `partial` 预期位置没有达成（持久副本不够）；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
+/// `names_removed` 是有条目点名的存储位置已经移除，和达没达成分开说，要用户改掉。
 /// `min_copies` 是保底份数：要求几份、按计数键算现在有几份、其中几份是缓存副本。
 fn health_json(p: &PlacementStatus, names: &Names) -> String {
     let need: usize = p.clauses.iter().map(|c| c.needed).sum();
@@ -86,7 +87,6 @@ fn health_json(p: &PlacementStatus, names: &Names) -> String {
         Readable::Partial => "partly-unreadable",
         _ if p.cache_only_object_count > 0 => "cache-only",
         _ if have < need => "partial",
-        _ if p.object_count > 0 && p.clauses.iter().any(|c| c.removed > 0) => "partial",
         _ => "ok",
     };
     json::object(&[
@@ -94,6 +94,10 @@ fn health_json(p: &PlacementStatus, names: &Names) -> String {
         ("need", need.to_string()),
         ("have", have.to_string()),
         ("unavailable", unavailable.to_string()),
+        (
+            "names_removed",
+            (p.object_count > 0 && p.clauses.iter().any(|c| c.removed > 0)).to_string(),
+        ),
         (
             "unreadable_at",
             json::array(

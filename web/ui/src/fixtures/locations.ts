@@ -26,6 +26,7 @@ const base = {
   checkEvery: 30 * DAY,
   checkEveryFrom: 'global',
   checkEverySetting: null,
+  autoOnline: true,
   checkDue: { count: 1_240, bytes: 18 * GiB },
 } satisfies Partial<LocationInfo>
 
@@ -79,6 +80,7 @@ export const wd8t: LocationInfo = {
   desired: 'enabled',
   observed: 'offline',
   since: ago(3 * DAY),
+  autoBack: { waitMs: 10_000, inMs: null },
   total: 8 * TiB,
   free: null,
   reserve: 20 * GiB,

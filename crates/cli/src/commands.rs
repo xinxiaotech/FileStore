@@ -488,7 +488,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if !r.named_by.is_empty() {
                 let by_requirement = r.named_by.iter().any(|n| n != policy_store::FALLBACK_LABEL);
                 let effect = if by_requirement {
-                    "预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败"
+                    "预期位置里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败"
                 } else {
                     "没有点名别的存储位置时等于没有备用存储位置"
                 };
@@ -528,11 +528,19 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             check_every,
             inherit_check_every,
             dry_run,
+            auto_online,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
             let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
             let check_every = check_every
                 .map(|v| filestore_core::periodic::CheckEvery::parse(&v))
+                .transpose()?;
+            let auto_online = auto_online
+                .map(|v| match v.as_str() {
+                    "on" => Ok(true),
+                    "off" => Ok(false),
+                    _ => Err("--auto-online 只能是 on 或 off"),
+                })
                 .transpose()?;
             let desired = desired
                 .map(|i| locations::parse_settable_desired(&i).map_err(|e| e.to_string()))
@@ -556,6 +564,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     check_every: None,
                     inherit_check_every: false,
                     dry_run: true,
+                    auto_online: None,
                 };
                 preview_first(db, c, dry_run)?;
             }
@@ -602,6 +611,17 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if check_every.is_some() || inherit_check_every {
                 locations::set_check_every(&meta, &name, check_every).map_err(|e| e.to_string())?;
                 check_cost(&meta, Some(&name))?;
+            }
+            if let Some(on) = auto_online {
+                locations::set_auto_online(&meta, &name, on).map_err(|e| e.to_string())?;
+                println!(
+                    "{name}：意外离线后{}",
+                    if on {
+                        "自动恢复（又能访问、确认还是它自己，过一会儿就上线）"
+                    } else {
+                        "不自动恢复，等用户上线"
+                    }
+                );
             }
         }
     }
@@ -1585,7 +1605,7 @@ pub(crate) fn maintain_status(
         .map_err(|e| e.to_string())?
     {
         todo.push(format!(
-            "{text}：用 fs requirement set 或 fs policy 去掉或换掉"
+            "{text}：用 fs requirement set 或 fs policy 去掉或换掉。预期位置里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成"
         ));
     }
     for l in live.waiting() {

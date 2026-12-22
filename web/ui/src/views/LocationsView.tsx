@@ -9,6 +9,7 @@ import {
   drainUnplacedText,
   drainUnreachableText,
   RESERVE_LAYER_LABEL,
+  autoOnlineText,
   checkEveryText,
   reserveHit,
   spaceText,
@@ -137,6 +138,15 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
                 <>
                   <span className="row">{checkEveryText(l.checkEvery)}<span className="muted">{RESERVE_LAYER_LABEL[l.checkEveryFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-check-every', l)}>设置</button></span>
                   {l.checkEvery === 'off' && <span className="muted" style={{ display: 'block', marginTop: 4 }}>这里长期不读的数据坏了不会被发现，只有读到或手动检查时才发现。</span>}
+                </>
+              )}
+            </dd>
+            <dt>意外离线后自动恢复</dt>
+            <dd>
+              {l.autoOnline == null ? <Pending state="未实现" /> : (
+                <>
+                  <span className="row">{l.autoOnline ? '开' : '关'}<button type="button" className="btn small" aria-label={`${l.autoOnline ? '关掉' : '打开'}“${l.name}”的自动恢复`} onClick={() => onAction('toggle-auto-online', l)}>{l.autoOnline ? '关掉' : '打开'}</button></span>
+                  <span className="muted" style={{ display: 'block', marginTop: 4 }}>{autoOnlineText(l.autoOnline)}</span>
                 </>
               )}
             </dd>

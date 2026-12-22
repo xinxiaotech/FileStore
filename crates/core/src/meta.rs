@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS location(
     drain_fallback INTEGER,
     reserve TEXT,
     check_every TEXT,
-    resume_desired TEXT
+    resume_desired TEXT,
+    auto_online INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -357,6 +358,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     }
     // 版本 18：存储位置的期望状态多了“待启用”（`desired` 的新值 `pending`），新添加的才有。表不变，
     // 已有的存储位置照旧；加版本号是为了让不认识它的旧程序拒绝打开，而不是读到一半出错。
+    // 版本 19：存储位置记下意外离线后要不要自动恢复（`auto_online`），已有的都要。
+    if (1..19).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "auto_online")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1")?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1632,6 +1640,60 @@ mod version_tests {
         assert!(m.read(|_| Ok(())).is_err(), "关闭之后不再另开连接");
         let wal = path.with_file_name("m.db-wal");
         assert!(!wal.exists());
+    }
+
+    /// 版本 18 不改表，19 加一列：从 16、17、18 升上来的，和在没有“待启用”的程序上直接升到 19 的，
+    /// 都读得出已有的存储位置（自动恢复，期望状态照旧），也都能记下待启用的。
+    #[test]
+    fn databases_from_before_and_after_the_pending_state_open() {
+        use crate::placement::DesiredState::{Drained, Enabled, Pending};
+        for from in 16..=19 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m.db");
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(
+                    "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                       driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                       tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                       drain_fallback INTEGER, reserve TEXT, check_every TEXT);",
+                )
+                .unwrap();
+                if from >= 17 {
+                    c.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")
+                        .unwrap();
+                }
+                if from >= 19 {
+                    c.execute_batch(
+                        "ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1",
+                    )
+                    .unwrap();
+                }
+                c.execute_batch(&format!(
+                    "INSERT INTO location(location_id, name, driver, config, created_at, desired)
+                       VALUES(zeroblob(16), 'a', 'local-dir', '', 1, 'enabled'),
+                             (x'01010101010101010101010101010101', 'b', 'local-dir', '', 2, 'drained');
+                     PRAGMA user_version={from};"
+                ))
+                .unwrap();
+            }
+            for _ in 0..2 {
+                let m = Meta::open(&path).unwrap();
+                let version: i64 = m
+                    .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+                    .unwrap();
+                assert_eq!(version, SCHEMA_VERSION, "{from}");
+                let all = crate::locations::list(&m).unwrap();
+                assert!(all.iter().all(|r| r.auto_online), "{from}");
+                let desired: Vec<_> = all.iter().map(|r| r.desired).collect();
+                assert_eq!(desired, [Enabled, Drained], "{from}");
+                m.close().unwrap();
+            }
+            let m = Meta::open(&path).unwrap();
+            crate::locations::set_desired(&m, "a", Pending).unwrap();
+            assert_eq!(crate::locations::list(&m).unwrap()[0].desired, Pending);
+        }
     }
 
     #[test]

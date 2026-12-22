@@ -247,7 +247,7 @@ pub enum LocationCommand {
     /// 点名它；这里被隔离的副本不挡移除，它们的记录一并丢掉，文件留着（有几份先用 usage 查看）
     Remove {
         name: String,
-        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目算未达成
+        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目靠剩下的凑份数，凑不满就未达成
         #[arg(long)]
         force: bool,
         /// 只预览强制移除：哪些数据会读不到、要往别处补多少，不移除
@@ -259,11 +259,11 @@ pub enum LocationCommand {
     /// 取消排空：回到排空之前的期望状态（启用或只读）。已经搬走的数据不再搬回
     CancelDrain { name: String },
     /// 上线：重新接入并核对身份标记，一致才恢复使用。下线的回到下线之前的
-    /// 期望状态（启用或只读）；离线的（判定离线，
-    /// 或启动时没接入）即使又能访问了也要这样上线，系统不会自动恢复
+    /// 期望状态（启用或只读）；意外离线的（判定离线，或启动时没接入）又能访问之后
+    /// 过一会儿会自动恢复，不想等、或者用 set --auto-online off 关掉了自动恢复的，也这样上线
     Online { name: String },
-    /// 设置存储位置的标签（整体替换）、期望状态、保留空间或定期检查周期。改标签、启用、排空之前先
-    /// 给出预览：要复制多少、从哪里到哪里，哪些搬不走
+    /// 设置存储位置的标签（整体替换）、期望状态、保留空间、定期检查周期或意外离线后要不要自动恢复。
+    /// 改标签、启用、排空之前先给出预览：要复制多少、从哪里到哪里，哪些搬不走
     Set {
         name: String,
         /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
@@ -293,8 +293,12 @@ pub enum LocationCommand {
         #[arg(long)]
         inherit_check_every: bool,
         /// 只预览改标签、启用或排空，不改
-        #[arg(long, conflicts_with_all = ["reserve", "inherit_reserve", "check_every", "inherit_check_every"])]
+        #[arg(long, conflicts_with_all = ["reserve", "inherit_reserve", "check_every", "inherit_check_every", "auto_online"])]
         dry_run: bool,
+        /// 意外离线后自动恢复：on（默认）或 off。打开时，不是用户下线的存储位置离线之后，又能访问、
+        /// 确认还是它自己，过一会儿就自动上线；关掉时等用户上线。用户下线的总是等用户上线
+        #[arg(long, value_name = "on 或 off")]
+        auto_online: Option<String>,
     },
 }
 

@@ -963,7 +963,7 @@ impl Compare<'_> {
             min.count(view, f.after.counted.iter().map(|r| r.loc)) >= min.required()
         };
         // 缺的副本：做完之后规划里还有要加的，或者分配不满。
-        let met = |p: &crate::placement::Plan| p.satisfied() && p.add.is_empty();
+        let met = |p: &crate::placement::Plan| p.full() && p.add.is_empty();
         let (plan_before, plan_after) = (plan_of(&views[0], &old), plan_of(&views[1], &new));
         let below_policy = met(&plan_before) && !met(&plan_after);
         let below_min = enough(&views[0], &old) && !enough(&views[1], &new);
@@ -1058,10 +1058,6 @@ impl Compare<'_> {
             }
             if !unread.is_empty() {
                 return (Obstacle::Unreachable, unread.into_iter().collect());
-            }
-            // 移除之后还点名着它的条目，份数够也算未达成。
-            if !plan.satisfied() {
-                return (Obstacle::Named, Vec::new());
             }
             if self.input.draining() && replicas.any_held {
                 let held = replicas.counted.iter().filter(|r| r.held);

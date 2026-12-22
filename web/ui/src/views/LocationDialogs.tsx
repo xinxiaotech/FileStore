@@ -145,7 +145,7 @@ function refusedText(r: RefusedRemoval, now: PreviewState): string {
 function forcedNamingText(l: LocationInfo): string {
   const shown = '移除后它们显示“已移除的存储位置”，'
   if (!namedByRequirement(l)) return `${shown}这里不再接下副本；没有点名别的存储位置时等于没有备用存储位置。`
-  return `${shown}预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
+  return `${shown}预期位置里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
 }
 
 const btnCancel = (label: string, onClick: () => void) => (
@@ -433,6 +433,8 @@ export function OnlineRejectedDialog(p: {
   expected: { name: string; id: string }
   actual: { name?: string; id: string }
   dir?: string
+  /** 换回正确的盘之后会自动恢复（不是用户下线的，自动恢复开着）。 */
+  autoBack?: boolean
   onClose: () => void
   onRetry: () => void
 }) {
@@ -443,7 +445,7 @@ export function OnlineRejectedDialog(p: {
     >
       <Note kind="bad">{p.actual.name ? <>身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</> : <>身份标记不符：这块盘不是“{p.expected.name}”，也不是这个文件系统里别的存储位置。接错盘了吗？</>}</Note>
       <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ...(p.dir ? [['目录', <span className="mono" key="c">{p.dir}</span>] as [ReactNode, ReactNode]] : [])]} />
-      <span className="muted">“{p.expected.name}”保持离线，系统不会自动恢复；换回正确的盘后再点“上线”或“重试”。</span>
+      <span className="muted">“{p.expected.name}”保持离线；{p.autoBack ? '换回正确的盘后过一会儿会自动恢复，也可以点“上线”或“重试”。' : '系统不会自动恢复：换回正确的盘后再点“上线”或“重试”。'}</span>
     </Dialog>
   )
 }

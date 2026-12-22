@@ -708,6 +708,17 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/periodic-check" => periodic_api::periodic(svc, req),
         "/api/location/check-every" => periodic_api::location(svc, req),
+        // 意外离线后自动恢复：`state` 是 on 或 off，要明说。
+        "/api/location/auto-online" => {
+            need_post(req)?;
+            let on = match param(req, "state")? {
+                "on" => true,
+                "off" => false,
+                _ => return Err(bad("state 只能是 on 或 off")),
+            };
+            locations::set_auto_online(&svc.meta, param(req, "name")?, on).map_err(fs_err)?;
+            Ok(ok())
+        }
         "/api/location/rename" => {
             need_post(req)?;
             locations::rename(&svc.meta, param(req, "name")?, param(req, "new_name")?)
@@ -1021,8 +1032,11 @@ fn locations_json(svc: &Services) -> String {
     let policy = filestore_core::policy_store::config(&svc.meta)
         .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
     let names: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
+    let waiting = svc.live.waiting();
     let mut out = Vec::new();
     for r in records {
+        let waiting = waiting.iter().find(|w| w.id == r.id);
+        let auto = waiting.and_then(|w| w.auto.as_ref());
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
         // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、等
@@ -1161,11 +1175,28 @@ fn locations_json(svc: &Services) -> String {
                 health.as_ref().is_some_and(|h| h.online()).to_string(),
             ),
             ("attached", health.is_some().to_string()),
-            // 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。
+            // 判定离线、或者没有接入之后，又能访问了（读到了它自己的身份标记）。
             (
                 "reachable",
-                health.as_ref().is_some_and(|h| h.reachable()).to_string(),
+                waiting.is_some_and(|w| w.reachable).to_string(),
             ),
+            // 意外离线后自动恢复的开关；现在离线、会自动恢复的，还有又能访问之后要连着多久都能访问
+            // （毫秒），和又能访问了的大约还有多久恢复。不会自动恢复的是 null。
+            ("auto_online", r.auto_online.to_string()),
+            (
+                "auto_back_wait",
+                json::opt_u64(auto.map(|a| a.wait.as_millis() as u64)),
+            ),
+            (
+                "auto_back_in",
+                json::opt_u64(auto.and_then(|a| a.back_in).map(|d| d.as_millis() as u64)),
+            ),
+            // 这次离线之后试过、上一次没有成功的原因；和正在接入、过了好一会儿还没有回应。
+            (
+                "auto_back_failed",
+                json::opt_string(auto.and_then(|a| a.failed.as_deref())),
+            ),
+            ("auto_back_stuck", auto.is_some_and(|a| a.stuck).to_string()),
             // 接连访问不到，正在确认是不是离线了：几秒后回到在线，或者判定离线。
             (
                 "confirming",

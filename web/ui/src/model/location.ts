@@ -1,4 +1,4 @@
-import { size } from '../format'
+import { shortSpan, size } from '../format'
 import type { Clause } from './policy'
 import type { Reserve } from './units'
 
@@ -69,8 +69,16 @@ export interface LocationInfo {
   drainUnplaced?: { count: number; bytes: number; namedCount?: number; namedBy?: string[] }
   /** 排空中：别处的份数够了、但有的在读不到的存储位置（at，名字）上，因此先留在这里的副本，排空等它们上线。不在排空时不给。 */
   drainUnreachable?: { count: number; bytes: number; at: string[] }
-  /** 意外离线之后又能访问了（系统读到了它自己的身份标记），但不会自动恢复，等用户上线。不给等于不知道。 */
+  /** 意外离线（或者没有接入成功）之后又能访问了（系统读到了它自己的身份标记），等着自动恢复或者用户上线。不给等于不知道。 */
   reachable?: boolean
+  /** 意外离线后自动恢复的开关；后端还没有时不给。 */
+  autoOnline?: boolean
+  /**
+   * 现在离线、会自动恢复：又能访问之后要连着多久都能访问（毫秒），和又能访问了的大约还有多久恢复（还访问不到时为 null）。
+   * failed 是这次离线之后已经试过、上一次没有成功的原因；stuck 是正在自动上线、过了好一会儿还没有回应。
+   * 要用户上线的（自己下线的、没有试过接入的、关了自动恢复的）和在线的不给。
+   */
+  autoBack?: { waitMs: number; inMs: number | null; failed?: string; stuck?: boolean }
   /**
    * 离线、并且不是使用中丢失的，而是现在没有接入：failed 是启动时或上次上线时没有接入成功（原因在 lastError 里），
    * never-tried 是没有试过（例如下线之后只改了期望状态）。使用中意外离线的、在线的不给。
@@ -140,6 +148,8 @@ export type LocationAction =
   | 'edit-tags'
   | 'set-reserve'
   | 'set-check-every'
+  /** 打开或关掉意外离线后自动恢复（现在是开就关，是关就开）。 */
+  | 'toggle-auto-online'
 
 export const DESIRED_LABEL: Record<DesiredState, string> = {
   pending: '待启用',
@@ -173,7 +183,23 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'edit-tags': '编辑标签',
   'set-reserve': '设置保留空间',
   'set-check-every': '设置定期检查',
+  'toggle-auto-online': '打开或关掉自动恢复',
 }
+
+/** 意外离线后自动恢复：打开和关掉各是什么意思，设置的地方要说明。 */
+export const autoOnlineText = (on: boolean): string =>
+  on
+    ? '不是你下线的，离线之后又能访问、确认还是原来那块盘，过一会儿就自动恢复使用；时好时坏的会多等一会儿。你自己下线的总是等你上线。'
+    : '离线之后即使又能访问了，也等你点“上线”。'
+
+/** 又能访问了、会自动恢复时，大约还有多久：“约 8 秒后”“马上”；别的情况返回 null。 */
+export function autoBackSoon(l: LocationInfo): string | null {
+  const ms = l.autoBack?.inMs
+  return ms == null ? null : ms <= 0 ? '马上' : `约 ${shortSpan(ms)}后`
+}
+
+/** 自动上线卡住了时的说明。 */
+export const AUTO_BACK_STUCK_TEXT = '系统正在自动接入它，还没有回应：可能是盘或网络卡住了，检查一下它的连接。这次接入有结果之前不能上线。'
 
 /** 触到保留空间：可用空间已经不高于保留空间（和后端放数据时的判断一样）。 */
 export function reserveHit(l: LocationInfo): boolean {
@@ -239,8 +265,21 @@ function unreachableReason(l: LocationInfo): string | null {
     case 'confirming':
       return CONFIRMING_TEXT
     case 'offline':
-      if (l.reachable) return '意外离线过，现在又能访问了（读到了它自己的身份标记），但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。'
+      if (l.autoBack?.stuck) return AUTO_BACK_STUCK_TEXT
+      if (l.reachable) {
+        const back = `${l.notAttached ? '' : '意外离线过，'}现在又能访问了（读到了它自己的身份标记），`
+        const soon = autoBackSoon(l)
+        if (soon && l.autoBack?.failed) return `${back}但上次自动恢复没有成功：${l.autoBack.failed}。${soon}再试；修好之后不想等就点“上线”，${check}`
+        return soon ? `${back}${soon}自动恢复使用。不想等就点“上线”；${check}` : `${back}但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。`
+      }
       if (l.notAttached === 'never-tried') return `现在没有接入它，也没有出错：改期望状态不会接入它。点“上线”开始使用；${check}`
+      if (l.autoBack?.failed) {
+        return `${l.notAttached ? '没有接入' : '意外离线了'}，上次自动恢复没有成功：${l.autoBack.failed}。能访问之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就再试；修好之后不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
+      }
+      if (l.autoBack) {
+        const how = `接回原来那块盘之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动恢复使用；不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
+        return l.notAttached ? `没有接入成功（原因见“最近错误”）。${how}` : `意外离线了（例如被拔出、断电或网络断开）。${how}`
+      }
       if (l.notAttached === 'failed') return `没有接入成功（原因见“最近错误”），系统不会自动再试。接回或修好之后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
       return `意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
     case 'needs-action':
@@ -253,7 +292,8 @@ function unreachableReason(l: LocationInfo): string | null {
 /** 离线的存储位置排空做不完的说明：排空的对话框和进度里都要说；它不离线、或者排空完了时返回 null。 */
 export function drainOfflineText(l: LocationInfo): string | null {
   if (l.observed !== 'offline' || l.objectCount === 0) return null
-  return '它现在离线，只有这里有的数据读不出来，搬不走：要先点“上线”，排空才能完成。上线之后仍是排空，接着搬。'
+  const how = l.autoBack ? '要等它恢复使用（接回后会自动恢复，也可以点“上线”），排空才能完成。恢复之后' : '要先点“上线”，排空才能完成。上线之后'
+  return `它现在离线，只有这里有的数据读不出来，搬不走：${how}仍是排空，接着搬。`
 }
 
 /** namedBy 里备用存储位置的写法；别的都是副本要求。 */
@@ -309,7 +349,7 @@ export function actionsOf(l: LocationInfo): LocationAction[] {
   if (l.desired === 'pending') return ['enable', 'remove']
   if (drainDone(l)) return ['remove', 'cancel-drain']
   if (l.observed === 'needs-action') out.push('resolve')
-  // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都由用户上线。
+  // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都可以上线，会自动恢复的也不必等。
   if (l.desired === 'offline' || l.observed === 'offline') out.push('online')
   if (l.desired === 'enabled') out.push('read-only')
   if (l.desired === 'read-only') out.push('read-write')

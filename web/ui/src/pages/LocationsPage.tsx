@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ApiError, errorText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, getUsage, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
@@ -156,7 +156,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   }
 
   /** 改了一个离线的存储位置的期望状态：报告里接着说明它还是离线，不能让人以为已经能用了。 */
-  const stillOffline = (l: LocationInfo) => (l.observed === 'offline' ? '它现在离线，点“上线”之后才能使用。' : '')
+  const stillOffline = (l: LocationInfo) => (l.observed !== 'offline' ? '' : l.autoBack ? '它现在离线，恢复之后才能使用。' : '它现在离线，点“上线”之后才能使用。')
 
   /** 移除之后报告结果，并离开它的详情。 */
   const removed = (l: LocationInfo, r: Removed, at: string[] = []) => {
@@ -236,6 +236,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'online':
         // 下线的和意外离线的都一样：重新接入、核对身份标记。
         return void online(l)
+      case 'toggle-auto-online':
+        return void run(
+          `改“${l.name}”的自动恢复`,
+          () => setAutoOnline(l.name, !l.autoOnline),
+          l.autoOnline ? `“${l.name}”意外离线后不再自动恢复：又能访问之后等你点“上线”。` : `“${l.name}”意外离线后会自动恢复：又能访问、确认还是原来那块盘，过一会儿就恢复使用。`,
+        )
       case 'enable':
       case 'take-offline':
       case 'drain':
@@ -298,7 +304,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     const kind = o.kind
     if (kind === 'online-rejected') {
       const r = (o as { rejected: OnlineRejected }).rejected
-      return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} onClose={close} onRetry={() => void online(l)} />
+      return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} autoBack={l.autoBack != null} onClose={close} onRetry={() => void online(l)} />
     }
     if (kind === 'enable') return <EnableLocation name={l.name} onCancel={close} onEnabled={close} />
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />

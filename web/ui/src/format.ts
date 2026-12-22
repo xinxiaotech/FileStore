@@ -20,6 +20,12 @@ export function span(ms: number): string {
   return `${Math.floor(m / 60 / 24)} 天`
 }
 
+/** 毫秒数 → “10 秒”“3 分钟”这样的一小段时间，不满的进一。 */
+export function shortSpan(ms: number): string {
+  const s = Math.max(1, Math.ceil(ms / 1000))
+  return s < 60 ? `${s} 秒` : `${Math.ceil(s / 60)} 分钟`
+}
+
 const pad = (n: number) => String(n).padStart(2, '0')
 
 /** 毫秒时间戳 → 本地时区的“2026-10-02”。 */

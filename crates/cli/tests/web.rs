@@ -1572,7 +1572,7 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     );
     let (c, out) = post("/api/location/remove?name=archive");
     assert!(c == 409 && out.contains("副本要求 both"), "{out}");
-    // 强制移除：回答里说还有谁点名它，之后标成已移除，文件的条目算未达成。
+    // 强制移除：回答里说还有谁点名它，之后标成已移除，每个各一份的条目算未达成。
     let (c, out) = post("/api/location/remove?name=archive&force=1&lost=0&unreadable=0");
     assert!(
         c == 200 && out.contains("\"named_by\":[\"副本要求 both"),
@@ -1593,9 +1593,11 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let file = get("/api/file?path=/a.bin");
     assert!(
         file.contains("\"state\":\"partial\",\"need\":2,\"have\":1")
+            && file.contains("\"names_removed\":true")
             && file.contains("\"removed\":1,"),
         "{file}"
     );
+    assert!(pol.contains("剩下的凑不满它要的份数，算未达成"), "{pol}");
     // 改掉之前可以留着它，新的副本要求不能再点名它；去掉它就达成了。
     let update = |ids: &str| {
         policy_change(
@@ -1605,12 +1607,54 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
         )
     };
     assert_eq!(update(&format!("{d1},{d2}")).0, 200);
+    // 只要一份的：剩下的那个上有就是已达成，另外说还点名着已移除的。
+    let one = policy_change(
+        &addr,
+        &format!("op=update_requirement&action=save&id={both}"),
+        &format!("name=both&count=1&selector=&spread_by=&named={d1},{d2}"),
+    );
+    assert_eq!(one.0, 200, "{}", one.1);
+    let file = get("/api/file?path=/a.bin");
+    assert!(
+        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1")
+            && file.contains("\"names_removed\":true"),
+        "{file}"
+    );
+    let pol = get("/api/policy");
+    assert!(pol.contains("剩下的凑得满它要的份数，照常算达成"), "{pol}");
+    assert!(pol.contains("\"can_fill\":true"), "{pol}");
+    // 凑不凑得满由服务端按规划说：剩下的在排空，匹配得到也放不进去；要两份的预览也不够。
+    let desired = |d: &str| {
+        let target = format!("/api/location/desired?name=d1&desired={d}");
+        assert_eq!(http(&addr, "POST", &target, &[X], b"").0, 200);
+    };
+    desired("drained");
+    let pol = get("/api/policy");
+    assert!(pol.contains("剩下的凑不满它要的份数，算未达成"), "{pol}");
+    assert!(
+        pol.contains("\"matched\":[\"d1\"],\"can_fill\":false"),
+        "{pol}"
+    );
+    desired("enabled");
+    let (c, out) = policy_change(
+        &addr,
+        &format!("op=update_requirement&action=preview&id={both}"),
+        &format!(
+            "name=both&count=1&selector=&spread_by=&named={d1},{d2}&count=2&selector=&spread_by=&named={d1},{d2}"
+        ),
+    );
+    assert!(
+        c == 200 && out.contains("\"can_fill\":[true,false]"),
+        "{out}"
+    );
+    assert!(get("/api/status").contains(&d2[..8]));
     let (c, out) = create(&format!("name=y&count=1&selector=&spread_by=&named={d2}"));
     assert!(c == 400 && out.contains("已经不在了"), "{out}");
     assert_eq!(update(&d1).0, 200);
     let file = get("/api/file?path=/a.bin");
     assert!(
-        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1"),
+        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1")
+            && file.contains("\"names_removed\":false"),
         "{file}"
     );
 }
@@ -3145,7 +3189,7 @@ fn rule_and_tag_mistakes_are_400_with_the_bare_message_and_a_missing_rule_is_404
 }
 
 #[test]
-fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked() {
+fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, addr) = serve_two_copies(dir.path());
     let post = |target: &str| {
@@ -3177,6 +3221,14 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     } else {
         (d1.clone(), dir.path().join("d1.away"))
     };
+    // 先关掉自动恢复：等用户上线。
+    assert!(loc("d1").contains("\"auto_online\":true"), "{}", loc("d1"));
+    for bad in ["", "&state=1"] {
+        let (c, body) = post(&format!("/api/location/auto-online?name=d1{bad}"));
+        assert_eq!(c, 400, "{bad}: {body}");
+    }
+    assert_eq!(post("/api/location/auto-online?name=d1&state=off").0, 200);
+    assert!(loc("d1").contains("\"auto_online\":false"), "{}", loc("d1"));
     // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
     std::fs::rename(&pulled, &away).unwrap();
     wait("d1 判定离线", &|| {
@@ -3229,6 +3281,34 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
         (200, "{\"already\":true,\"desired\":null}".to_string())
     );
     says(&["maintain", "status"], "没有待处理的事");
+
+    // 打开自动恢复，再拔掉、接回来：又能访问一会儿之后自己回来，记下什么时候离线、什么时候恢复。
+    cli(&db, &["location", "set", "d1", "--auto-online", "on"]);
+    std::fs::rename(&pulled, &away).unwrap();
+    let lost = "都能访问就自动恢复使用；不想等就用 location online d1 上线";
+    wait("日志说 d1 离线了、会自动恢复", &|| event(lost));
+    assert!(
+        !loc("d1").contains("\"auto_back_wait\":null")
+            && loc("d1").contains("\"auto_back_in\":null"),
+        "{}",
+        loc("d1")
+    );
+    says(&["location", "status"], lost);
+    std::fs::rename(&away, &pulled).unwrap();
+    // 从又能访问的那一刻起就说得出还有多久，不会显示成要用户上线。
+    wait("d1 自己回来了", &|| {
+        let l = loc("d1");
+        assert!(
+            l.contains("\"reachable\":false") || !l.contains("\"auto_back_in\":null"),
+            "{l}"
+        );
+        l.contains("\"online\":true")
+    });
+    wait("日志说 d1 自动恢复了", &|| {
+        event("存储位置 d1 自动恢复了")
+    });
+    says(&["maintain", "status"], "没有待处理的事");
+    says(&["location", "status"], "意外离线后自动恢复 开");
 
     // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
     assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);

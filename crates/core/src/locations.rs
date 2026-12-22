@@ -2,7 +2,12 @@
 //!
 //! 记录里带标签和期望状态（待启用、启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
 //! 由接入结果和运行中的健康状况决定。接入总要核对身份标记：启动时各接入一次（下线的不接入），
-//! 之后只有用户上线才重新接入；判定离线的存储位置即使又能访问了，也等用户上线。
+//! 之后由用户上线；不是用户下线的，又能访问之后由常驻进程自动上线（见 [`auto_online`]，每个
+//! 存储位置有一个开关）。
+
+mod auto_online;
+
+pub use auto_online::{AutoBack, AutoEvent};
 
 use std::fmt;
 use std::sync::Arc;
@@ -55,6 +60,8 @@ pub struct LocationRecord {
     pub reserve: Option<Reserve>,
     /// 这个存储位置自己的定期检查周期；`None` 表示跟随文件系统级的设置。
     pub check_every: Option<crate::periodic::CheckEvery>,
+    /// 意外离线后自动恢复：不是用户下线的，又能访问、确认还是它自己之后自动上线。
+    pub auto_online: bool,
     /// 回到的期望状态：下线或排空之前的期望状态（启用或只读），上线和取消排空时回到它。
     /// 不在下线或排空时、或者不知道之前是什么时，是启用。
     pub resume_desired: DesiredState,
@@ -151,6 +158,7 @@ pub fn add(
             drain_fallback: true,
             reserve: None,
             check_every: None,
+            auto_online: true,
             resume_desired: DesiredState::Enabled,
         })
     })();
@@ -163,7 +171,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
             "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve,
-                    check_every, resume_desired
+                    check_every, resume_desired, auto_online
              FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -178,6 +186,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, bool>(10)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -199,6 +208,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 reserve,
                 check_every,
                 resume,
+                auto_online,
             )| {
                 let id: [u8; 16] = id
                     .try_into()
@@ -215,6 +225,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                     drain_fallback: drain_fallback.unwrap_or(true),
                     reserve: crate::reserve::decode(reserve),
                     check_every: crate::periodic::decode(check_every),
+                    auto_online,
                     // 只认启用和只读；读不懂的按启用算。
                     resume_desired: match resume.as_deref().and_then(parse_desired) {
                         Some(DesiredState::ReadOnly) => DesiredState::ReadOnly,
@@ -416,6 +427,19 @@ pub fn set_check_every(
     Ok(())
 }
 
+/// 打开或关掉意外离线后自动恢复。
+pub fn set_auto_online(meta: &Meta, name: &str, on: bool) -> Result<(), ControlError> {
+    let id = find_by_name(meta, name)?;
+    meta.with(|c| {
+        c.execute(
+            "UPDATE location SET auto_online=?1 WHERE location_id=?2",
+            params![on, id.0.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// 一个存储位置生效的保留空间：设置的值、来自哪一层、按总空间算出的字节数。
 pub fn effective_reserve(
     own: Option<Reserve>,
@@ -592,7 +616,7 @@ pub struct Removed {
     /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
     pub quarantined: usize,
     /// 还点名它的设置（见 [`crate::policy_store::named_by`]；只有强制移除时可能有）：从此显示
-    /// “已移除的存储位置”，条目算未达成。
+    /// “已移除的存储位置”，剩下的凑不满份数的条目未达成。
     pub named_by: Vec<String>,
 }
 
@@ -848,17 +872,21 @@ pub struct LiveLocations {
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
+    /// 意外离线后自动恢复用的状态。
+    auto: auto_online::AutoOnline,
 }
 
-/// 一个等着用户上线的存储位置。
+/// 一个等着上线的存储位置：由用户，或者又能访问之后自动上线（见 `auto`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub id: LocationId,
     pub name: String,
     /// 接入过、使用中丢失的；假是没有接入（启动时或上线时没接入成功，或者没有试过）。
     pub attached: bool,
-    /// 又能访问了，只等用户上线。
+    /// 又能访问了，只等上线。
     pub reachable: bool,
+    /// 会自动恢复；`None` 是要用户上线。
+    pub auto: Option<AutoBack>,
     /// 为什么离线、为什么没接入；没有出过错时是 `None`。
     pub reason: Option<String>,
 }
@@ -871,6 +899,57 @@ impl Waiting {
             .reason
             .as_ref()
             .map_or(String::new(), |r| format!("（{r}）"));
+        if let Some(auto) = &self.auto {
+            let now = format!("用 location online {name} 上线，或者在网页上点“上线”");
+            let wait = auto_online::duration_text(auto.wait);
+            if auto.stuck {
+                return format!(
+                    "存储位置 {name} 正在自动接入，还没有回应：可能是盘或网络卡住了，检查一下它的连接；这次接入有结果之前不能上线"
+                );
+            }
+            // 试过、没有成功的：说为什么、什么时候再试，不能说成等着就行。
+            if let Some(why) = &auto.failed {
+                let failed = format!("上次自动恢复没有成功（{why}）");
+                return match auto.back_in {
+                    Some(d) => format!(
+                        "存储位置 {name} 又能访问了，但{failed}：{}再试；修好之后不想等就{now}",
+                        if d.is_zero() {
+                            "马上".to_string()
+                        } else {
+                            format!("约 {}后", auto_online::duration_text(d))
+                        }
+                    ),
+                    None => format!(
+                        "存储位置 {name} {}{}，{failed}：能访问之后，连着约 {wait}都能访问就再试；修好之后不想等就{now}",
+                        if self.attached {
+                            "离线了"
+                        } else {
+                            "没有接入"
+                        },
+                        if self.reason.as_ref() == Some(why) {
+                            ""
+                        } else {
+                            &reason
+                        },
+                    ),
+                };
+            }
+            return match auto.back_in {
+                Some(d) if d.is_zero() => format!("存储位置 {name} 又能访问了，马上自动恢复使用"),
+                Some(d) => format!(
+                    "存储位置 {name} 又能访问了，约 {}后自动恢复使用；不想等就{now}",
+                    auto_online::duration_text(d)
+                ),
+                None => format!(
+                    "存储位置 {name} {}{reason}：接回原来的之后，连着约 {wait}都能访问就自动恢复使用；不想等就{now}",
+                    if self.attached {
+                        "离线了"
+                    } else {
+                        "没有接入"
+                    },
+                ),
+            };
+        }
         if self.reachable {
             format!(
                 "存储位置 {name} 又能访问了，但不会自动恢复：用 location online {name} 上线，或者在网页上点“上线”"
@@ -923,7 +1002,25 @@ impl LiveLocations {
             known: std::sync::Mutex::new(records.iter().map(|r| r.id).collect()),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
+            auto: Default::default(),
         }
+    }
+
+    fn store_of(&self, id: LocationId) -> Option<Arc<ManagedStore>> {
+        let managed = self.managed.read().unwrap();
+        managed
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, m)| m.clone())
+    }
+
+    /// 离线的（没有接入的也算）又能访问了：最近一次探测读到了它自己的身份标记。
+    pub fn reachable(&self, id: LocationId) -> bool {
+        self.auto.attempting(id)
+            || self
+                .health_of(id)
+                .or_else(|| self.auto.watched_health(id))
+                .is_some_and(|h| h.reachable())
     }
 
     /// 占住一个存储位置；正有人在接入、上线或放开它时返回 `None`，不等。
@@ -964,9 +1061,9 @@ impl LiveLocations {
     }
 
     /// 接入别的进程（命令行）刚添加的存储位置，各只试一次，返回接入了哪几个的名字；没接入上的和启动时
-    /// 没接入的一样记下原因，等用户上线。
+    /// 没接入的一样记下原因，之后由用户上线，或者自动恢复。
     ///
-    /// 只看这个进程没有见过的记录：启动时就有的、判定离线的、下线的，都要用户上线，这里不碰。刚添加的
+    /// 只看这个进程没有见过的记录：启动时就有的、判定离线的、下线的这里不碰。刚添加的
     /// 那个盘没有回应时在自己的线程里等，这里最多等几秒。
     pub fn attach_added(
         self: &Arc<Self>,
@@ -1021,9 +1118,9 @@ impl LiveLocations {
         }
         match result {
             Ok(store) => {
-                self.put_attached(layer, rec.id, store);
+                self.put_attached(layer, rec.id, store, false);
                 // 接入期间移除了或者改成了下线的，以用户的为准。
-                let wanted = self.still_wanted(rec.id).is_ok();
+                let wanted = self.still_wanted(rec.id, false).is_ok();
                 if !wanted {
                     self.close(layer, rec.id);
                 }
@@ -1057,19 +1154,20 @@ impl LiveLocations {
             return Ok(());
         }
         let store = attach_one(&rec, drivers).map_err(|e| e.to_string())?;
-        self.put_attached(layer, rec.id, store);
-        self.still_wanted(rec.id).map(drop).map_err(|e| {
+        self.put_attached(layer, rec.id, store, false);
+        self.still_wanted(rec.id, false).map(drop).map_err(|e| {
             self.close(layer, rec.id);
-            e.to_string()
+            OnlineError::from(e).to_string()
         })
     }
 
-    /// 接入成功的存储位置交给数据层和视图。
+    /// 接入成功的存储位置交给数据层和视图。`auto`：是自动恢复，不是用户要的。
     fn put_attached(
         &self,
         layer: &crate::data::DataLayer,
         id: LocationId,
         store: Arc<dyn ObjectStore>,
+        auto: bool,
     ) {
         let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
         // 先查一次空间：保留空间的判断从第一次写入起就要用。
@@ -1077,6 +1175,7 @@ impl LiveLocations {
         layer.attach(id, m.clone());
         self.managed.write().unwrap().push((id, m));
         self.problems.lock().unwrap().retain(|(i, _)| *i != id);
+        self.auto.attached(id, auto);
         self.invalidate();
     }
 
@@ -1102,7 +1201,7 @@ impl LiveLocations {
         let _ = std::thread::Builder::new().spawn(move || drop(gone));
     }
 
-    /// 等着用户上线的存储位置：期望状态不是下线，却不能用（判定离线的，或者没有接入的）。
+    /// 等着上线的存储位置：期望状态不是下线，却不能用（判定离线的，或者没有接入的）。
     /// 正在确认是不是离线了的不算。
     pub fn waiting(&self) -> Vec<Waiting> {
         list(&self.meta)
@@ -1117,15 +1216,19 @@ impl LiveLocations {
                 {
                     return None;
                 }
+                let reason = match &health {
+                    Some(h) => h.last_error().map(|e| e.message),
+                    None => self.problem_of(r.id),
+                };
+                let reachable = self.reachable(r.id);
+                let failed = health.is_some() || reason.is_some();
                 Some(Waiting {
                     id: r.id,
-                    name: r.name,
                     attached: health.is_some(),
-                    reachable: health.as_ref().is_some_and(|h| h.reachable()),
-                    reason: match &health {
-                        Some(h) => h.last_error().map(|e| e.message),
-                        None => self.problem_of(r.id),
-                    },
+                    reachable,
+                    auto: self.auto.plan(&r, failed, reachable),
+                    name: r.name,
+                    reason,
                 })
             })
             .collect()
@@ -1287,18 +1390,32 @@ impl LiveLocations {
         let _claim = self.claim(id).ok_or_else(|| {
             OnlineError::Failed("它正在接入、上线或放开，还没有结束，过一会儿再试".into())
         })?;
+        self.reattach(layer, drivers, id, false)
+    }
+
+    /// 占住之后的上线。`auto`：是自动恢复，不是用户要的：只接着做还要自动恢复的（见
+    /// [`Self::still_wanted`]），下线的不动。
+    fn reattach(
+        &self,
+        layer: &crate::data::DataLayer,
+        drivers: &[Arc<dyn Driver>],
+        id: LocationId,
+        auto: bool,
+    ) -> Result<BroughtOnline, OnlineError> {
+        if auto {
+            self.still_wanted(id, true)?;
+        }
         let records = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
         let rec = records
             .iter()
             .find(|r| r.id == id)
-            .ok_or_else(|| OnlineError::Failed(format!("没有名为 {name} 的存储位置")))?;
-        let current = self
-            .managed
-            .read()
-            .unwrap()
-            .iter()
-            .find(|(i, _)| *i == rec.id)
-            .map(|(_, m)| m.clone());
+            .ok_or_else(|| OnlineError::Failed("它已经被移除了".into()))?;
+        if auto && rec.desired == DesiredState::Offline {
+            return Err(OnlineError::Unwanted("它的期望状态改成了下线"));
+        }
+        let current = self.store_of(rec.id);
+        // 为什么不能用：不再用原来的实例之后靠它记着，没有重新接入成功也还算意外离线的。
+        let mut why = None;
         // 记着在线的也重新读一次标记：盘可能刚被换掉，还没有别的调用发现。
         if rec.desired != DesiredState::Offline
             && let Some(m) = &current
@@ -1311,8 +1428,15 @@ impl LiveLocations {
                         "没能核对它的身份标记（{e}），它的状态没有变，过一会儿再试"
                     )));
                 }
-                Err(_) => {}
+                Err(e) => {
+                    let known = m.health().last_error().filter(|_| !m.health().online());
+                    why = Some(known.map_or_else(|| e.to_string(), |e| e.message));
+                }
             }
+        }
+        // 先记下再关：文件系统没有回应时，关掉也可能卡很久，这期间已经没有实例可看了。
+        if let Some(why) = why {
+            self.set_problem(rec.id, why);
         }
         self.close(layer, rec.id);
         let store = match attach_one(rec, drivers) {
@@ -1331,6 +1455,9 @@ impl LiveLocations {
                     other => OnlineError::Failed(other.to_string()),
                 };
                 self.set_problem(rec.id, err.to_string());
+                if !auto && rec.desired != DesiredState::Offline {
+                    self.auto.asked_online(rec.id);
+                }
                 self.invalidate();
                 return Err(err);
             }
@@ -1343,29 +1470,59 @@ impl LiveLocations {
             let _ = store.close();
             return Err(OnlineError::Failed(e.to_string()));
         }
-        if let Err(e) = self.still_wanted(id) {
+        let loss = (self.problem_of(id), self.auto.lost_since(id));
+        if let Err(e) = self.still_wanted(id, auto) {
             let _ = store.close();
-            return Err(e);
+            self.keep_loss(id, loss, &e);
+            return Err(e.into());
         }
-        self.put_attached(layer, id, store);
-        match self.still_wanted(id) {
+        self.put_attached(layer, id, store, auto);
+        match self.still_wanted(id, auto) {
             Ok(desired) => Ok(BroughtOnline::Online(desired)),
             Err(e) => {
                 self.close(layer, id);
-                Err(e)
+                self.keep_loss(id, loss, &e);
+                Err(e.into())
             }
         }
     }
 
+    /// 原来的实例关掉了，却没有接入：还是意外离线的，记着原因和从什么时候起（`loss`），之后照样能
+    /// 自动恢复。用户下线了、移除了它的不算意外离线，不留。
+    fn keep_loss(
+        &self,
+        id: LocationId,
+        loss: (Option<String>, Option<auto_online::Lost>),
+        e: &Stop,
+    ) {
+        let (reason, since) = match e {
+            Stop::User(_) => (None, None),
+            Stop::Paused | Stop::Unknown(_) => loss,
+        };
+        match reason {
+            Some(reason) => self.set_problem(id, reason),
+            None => self.problems.lock().unwrap().retain(|(i, _)| *i != id),
+        }
+        self.auto.set_lost(id, since);
+    }
+
     /// 正在接入的存储位置现在的期望状态；接入期间它被移除了、或者被改成了下线，就不该再接入。
-    fn still_wanted(&self, id: LocationId) -> Result<DesiredState, OnlineError> {
-        let now = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
-        match now.iter().find(|r| r.id == id).map(|r| r.desired) {
-            Some(DesiredState::Offline) => Err(OnlineError::Failed(
-                "接入期间它的期望状态改成了下线，没有接入".into(),
-            )),
-            Some(desired) => Ok(desired),
-            None => Err(OnlineError::Failed("接入期间它被移除了".into())),
+    /// 自动恢复的（`auto`），用户关了这个设置、下线过它（又改了回来的也算）、或者常驻进程要停止了，
+    /// 也不再接入。
+    fn still_wanted(&self, id: LocationId, auto: bool) -> Result<DesiredState, Stop> {
+        let now = list(&self.meta).map_err(|e| Stop::Unknown(e.0))?;
+        match now.iter().find(|r| r.id == id) {
+            Some(r) if r.desired == DesiredState::Offline => {
+                Err(Stop::User("接入期间它的期望状态改成了下线，没有接入"))
+            }
+            Some(r) if auto && !(self.auto.running() && auto_online::may_return(r)) => {
+                Err(Stop::Paused)
+            }
+            Some(_) if auto && self.auto.user_offline(id) => {
+                Err(Stop::User("接入期间用户下线过它，没有接入"))
+            }
+            Some(r) => Ok(r.desired),
+            None => Err(Stop::User("接入期间它被移除了")),
         }
     }
 
@@ -1462,8 +1619,30 @@ pub enum OnlineError {
         /// 配置里的目录（驱动有这一项时）。
         path: Option<String>,
     },
+    /// 接入期间用户改了主意（下线、移除、关了自动恢复），或者在停止了：不是没有成功。
+    Unwanted(&'static str),
     /// 接入不上，或者别的原因。
     Failed(String),
+}
+
+/// 接到一半不再接入的原因。
+enum Stop {
+    /// 用户下线了它，或者移除了它。
+    User(&'static str),
+    /// 不再自动恢复：用户关了这个设置，或者常驻进程要停止了。它仍是意外离线的。
+    Paused,
+    /// 读不出还要不要它。
+    Unknown(String),
+}
+
+impl From<Stop> for OnlineError {
+    fn from(s: Stop) -> Self {
+        match s {
+            Stop::User(m) => Self::Unwanted(m),
+            Stop::Paused => Self::Unwanted("不再自动恢复它，没有接入"),
+            Stop::Unknown(m) => Self::Failed(m),
+        }
+    }
 }
 
 impl fmt::Display for OnlineError {
@@ -1481,6 +1660,7 @@ impl fmt::Display for OnlineError {
                     "身份标记不符：接上的不是这个存储位置（读到的标记是 {found}，这个文件系统里没有它）。接错盘了吗？"
                 ),
             },
+            Self::Unwanted(m) => write!(f, "{m}"),
             Self::Failed(m) => write!(f, "{m}"),
         }
     }
@@ -1514,7 +1694,8 @@ fn attach_one(
     let store = d
         .open(&rec.config)
         .map_err(|e| AttachError::Other(e.to_string()))?;
-    let r = match store.identity() {
+    // 从设备上读，不靠系统缓存里的：盘没了、它的文件系统还在时，缓存里的标记仍读得到。
+    let r = match store.identity_from_device() {
         // 身份对上了才独占、清理（接着别的盘时那里的东西一点不动）。
         Ok(Some(id)) if id == rec.id => match store.claim(rec.id) {
             Ok(()) => return Ok(Arc::from(store)),

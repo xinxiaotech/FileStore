@@ -29,7 +29,7 @@ export const overviewBusy: OverviewData = {
     {
       level: 'bad',
       title: '外置盘 WD-8T 离线 3 天',
-      detail: '不会自动恢复，接回后要上线。原因：读取超时：/mnt/wd8t：没有那个设备。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。',
+      detail: '接回来之后，连着约 10 秒都能访问就自动恢复使用。原因：读取超时：/mnt/wd8t：没有那个设备。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。',
       action: { label: '去上线', page: 'locations', locationId: wd8t.id },
     },
     { level: 'warn', title: '网盘登录已过期', detail: '需要重新授权后才能继续同步；已有副本记为暂不可用。', action: { label: '重新登录', page: 'locations' } },
@@ -40,7 +40,7 @@ export const overviewBusy: OverviewData = {
       action: { label: '调整', page: 'locations' },
     },
     { level: 'warn', title: 'Seagate 一次丢失了大量副本，已暂停对它的自动修复', detail: '它上面 1,204 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页照常修复。', action: { label: '查看', page: 'tasks' } },
-    { level: 'warn', title: '有设置点名了已经移除的存储位置', detail: '副本要求 归档（第 3 条 · 预期位置） 点名的已移除的存储位置 3d5a90c1：预期位置里点名它的条目一直算未达成，缓存和备用存储位置少了它。在放置策略页去掉或换掉它。', action: { label: '去修改', page: 'policy' } },
+    { level: 'warn', title: '有设置点名了已经移除的存储位置', detail: '副本要求 归档（第 3 条 · 预期位置） 点名的已移除的存储位置 3d5a90c1：预期位置里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。', action: { label: '去修改', page: 'policy' } },
     { level: 'warn', title: '完整性检查发现 3 份副本损坏，已自动隔离', detail: '它们的 object 另有好副本，调和器在补齐。其中 1 份要先删除被隔离的副本，才能在原来的存储位置补一份，在那之前这个文件副本不足。', action: { label: '去处理', page: 'tasks' } },
   ],
   locations: mixed.slice(0, 5),
@@ -54,15 +54,26 @@ export const overviewBusy: OverviewData = {
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },
 }
 
-/** 离线的盘接回来了，等用户上线。 */
+/** 离线的盘接回来了，过一会儿自动恢复。 */
 export const overviewReachable: OverviewData = {
   ...overviewBusy,
   attention: overviewBusy.attention.map((a) =>
     a.action.locationId === wd8t.id
-      ? { ...a, title: '外置盘 WD-8T 又能访问了，等你上线', detail: '又能访问了，点“上线”恢复使用。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
+      ? { ...a, title: '外置盘 WD-8T 又能访问了，约 8 秒后自动恢复', detail: '不用做什么；不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
       : a,
   ),
-  locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true } : l)),
+  locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, autoBack: { waitMs: 10_000, inMs: 8000 } } : l)),
+}
+
+/** 又能访问了，但自动恢复没有成功：说原因和什么时候再试。 */
+export const overviewBackFailed: OverviewData = {
+  ...overviewBusy,
+  attention: overviewBusy.attention.map((a) =>
+    a.action.locationId === wd8t.id
+      ? { ...a, title: '外置盘 WD-8T 又能访问了，但自动恢复没有成功', detail: '原因：存储位置是只读的。约 35 秒后再试；修好之后不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
+      : a,
+  ),
+  locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: 35_000, failed: '存储位置是只读的' }, lastError: '存储位置是只读的' } : l)),
 }
 
 /** 一切正常。 */
