@@ -10,6 +10,8 @@ export interface RunningTask {
   percent: number | null
   state: string
   paused: boolean
+  /** 要求了暂停，手上这一份还没做完、还没停住；后端还没有时不给（按已经停住说）。 */
+  pausing?: boolean
   /** 能中途取消：在两份之间停下，停下时没有做了一半的事。 */
   cancellable?: boolean
   /** 已经要求取消，等它停下。 */

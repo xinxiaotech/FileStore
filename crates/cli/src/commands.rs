@@ -688,6 +688,10 @@ pub(crate) fn print_tasks(
                             ago(now, t.started_at_ms),
                             if t.cancelling() {
                                 "，正在取消"
+                            } else if t.paused() && t.pause_reached() {
+                                "，已暂停（停在两份之间）"
+                            } else if t.paused() {
+                                "，正在暂停（手上这一份做完就停）"
                             } else {
                                 ""
                             }

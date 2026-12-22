@@ -108,13 +108,13 @@ export const tasksChecking: FullTasks = {
   running: [{ id: '7', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', percent: 41, state: '已核对 219,276 / 534,821 份副本', paused: false, cancellable: true }],
 }
 
-/** 调和暂停着，检查限速 20 MiB/s：都在两份之间等或放慢；回收只删东西，没有“限速”。 */
+/** 调和暂停着，检查限速 20 MiB/s：都在两份之间等或放慢；回收刚点了暂停，手上这一份还没做完；回收只删东西，没有“限速”。 */
 export const tasksPausedLimited: FullTasks = {
   ...tasksIdle,
   running: [
     { id: '21', name: '调和', desc: '常驻进程自己发起（存储位置状态有变化时，另外每 5 分钟一次）：补缺的副本，满足后清多余的', percent: 35, state: '已调和 14,810 / 42,316 个 object · 已读写 3.1 GiB', paused: true, cancellable: true, limitable: true },
     { id: '22', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', percent: 12, state: '已核对 64,180 / 534,821 份副本 · 已读写 9.6 GiB · 限速 20 MiB/s', paused: false, cancellable: true, limitable: true },
-    { id: '23', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true, limitable: false },
+    { id: '23', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: true, pausing: true, cancellable: true, limitable: false },
   ],
 }
 

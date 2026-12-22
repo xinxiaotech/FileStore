@@ -24,6 +24,8 @@ export interface RunningTaskInfo {
   cancelling: boolean
   /** 暂停着：在两份之间等着，继续之后接着做。 */
   paused: boolean
+  /** 暂停已经生效（停在了两份之间）；要求暂停之后、手上那一份做完之前是 false。 */
+  pauseReached: boolean
   /** 限速（每秒字节数），null 是不限。 */
   limit: number | null
   /** 已经读写的字节数。 */

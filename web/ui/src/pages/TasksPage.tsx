@@ -64,6 +64,7 @@ function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningT
       t.limit != null ? `限速 ${size(t.limit)}/s` : null,
     ].filter(Boolean).join(' · '),
     paused: t.paused,
+    pausing: t.paused && !t.pauseReached,
     cancellable: t.cancellable,
     cancelling: t.cancelling,
     limitable: limitable(t.task),

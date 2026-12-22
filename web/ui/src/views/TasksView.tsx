@@ -55,7 +55,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
-              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.paused ? `已暂停：停在两份之间，点“继续”接着做 · ${t.state}` : t.state}</div></div>
+              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.pausing ? `正在暂停：手上这一份做完就停 · ${t.state}` : t.paused ? `已暂停：停在两份之间，点“继续”接着做 · ${t.state}` : t.state}</div></div>
               <div className="row" style={{ gap: 6 }}>
                 {t.cancellable && <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'cancel')}>取消</button>}
                 <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>

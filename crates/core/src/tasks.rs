@@ -147,6 +147,8 @@ pub struct Task {
     cancel: AtomicBool,
     /// 暂停着：在下一个取消点等，直到继续或取消。
     paused: AtomicBool,
+    /// 暂停已经生效：停在了两份之间（要求暂停之后，手上那一份做完之前是假）。
+    pause_reached: AtomicBool,
     /// 限速：每秒最多读写多少字节，0 是不限。
     limit: AtomicU64,
     /// 已经读写的字节数（经存储管理器，在执行它的线程里）。
@@ -178,6 +180,11 @@ impl Task {
         self.paused.load(Ordering::Relaxed)
     }
 
+    /// 暂停已经生效：停在了两份之间。暂停之后、手上那一份做完之前是假。
+    pub fn pause_reached(&self) -> bool {
+        self.pause_reached.load(Ordering::Relaxed)
+    }
+
     /// 暂停或继续：暂停的任务在下一个取消点（两份之间）等着。
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
@@ -206,8 +213,10 @@ impl Task {
         let mut was_paused = false;
         while self.paused() && !self.cancelling() {
             was_paused = true;
+            self.pause_reached.store(true, Ordering::Relaxed);
             std::thread::sleep(PAUSE_POLL);
         }
+        self.pause_reached.store(false, Ordering::Relaxed);
         // 暂停期间不攒额度：继续之后不会一下子超出限速。
         if was_paused
             && let Some((_, at)) = &mut *self.bucket.lock().unwrap_or_else(|e| e.into_inner())
@@ -875,6 +884,7 @@ fn start_locked(
         total: AtomicU64::new(0),
         cancel: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        pause_reached: AtomicBool::new(false),
         limit: AtomicU64::new(st.limits.get(&kind).copied().unwrap_or(0)),
         moved: AtomicU64::new(0),
         bucket: Mutex::new(None),
@@ -1731,6 +1741,8 @@ mod tests {
         let t = tasks.begin(Kind::Reconcile, Origin::Manual).unwrap();
         let id = t.id;
         tasks.pause(id, true).unwrap();
+        // 要求了暂停，手上那一份还没做完：还没停住。
+        assert!(t.paused() && !t.pause_reached());
         let passed = Arc::new(AtomicU64::new(0));
         let p = passed.clone();
         let h = std::thread::spawn(move || {
@@ -1742,9 +1754,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(passed.load(Ordering::SeqCst), 0, "暂停着，停在两份之间");
         assert!(tasks.running()[0].paused());
+        assert!(tasks.running()[0].pause_reached(), "停住了");
         tasks.pause(id, false).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(passed.load(Ordering::SeqCst), 1);
+        assert!(!tasks.running()[0].pause_reached());
         // 暂停之后取消：不再等，在这里停下。
         let (t, go, again) = h.join().unwrap();
         assert!(go && again);

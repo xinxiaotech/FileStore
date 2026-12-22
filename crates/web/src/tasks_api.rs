@@ -175,6 +175,8 @@ pub(crate) fn list(svc: &Services) -> R {
                 ("cancellable", "true".into()),
                 ("cancelling", t.cancelling().to_string()),
                 ("paused", t.paused().to_string()),
+                // 暂停已经生效（停在了两份之间）；暂停之后、手上那一份做完之前是假。
+                ("pause_reached", t.pause_reached().to_string()),
                 ("limit", json::opt_u64(t.limit())),
                 ("moved", t.moved().to_string()),
             ])
