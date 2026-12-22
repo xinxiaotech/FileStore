@@ -161,3 +161,45 @@ fn a_file_found_on_a_removed_location_is_not_recorded() {
         assert_eq!(rows(&m, "replica", 0), 0);
     }
 }
+
+/// 不强制的移除：核对“这里空了”和删记录之间记下的副本也挡得住，不会不声不响地丢掉。
+#[test]
+fn a_replica_recorded_while_removing_is_never_dropped() {
+    // 每轮晚一点点开始，落在移除的各个步骤之间。
+    for round in 0..300u64 {
+        let m = Multi::new(1, copies(1));
+        crate::locations::drain(&m.meta, "loc0", true).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let removed = std::thread::scope(|s| {
+            // 先发起、后写完的一份：记下它的事务和真的一样先核对存储位置还在。
+            s.spawn(|| {
+                start.wait();
+                let at = std::time::Instant::now();
+                while at.elapsed() < std::time::Duration::from_micros(round * 3) {
+                    std::hint::spin_loop();
+                }
+                m.meta
+                    .with(|c| {
+                        let tx = c.transaction()?;
+                        if crate::data::takes_replicas(&tx, lid(0))? {
+                            tx.execute_batch(
+                                "INSERT INTO object VALUES(x'01', 1, 1, 0, 'none', NULL, 1);
+                                 INSERT INTO slice VALUES(x'02', 0, 0, 1, x'01', 0, 1);",
+                            )?;
+                            tx.execute(
+                                "INSERT INTO replica(object_id, location_id) VALUES(x'01', ?1)",
+                                params![lid(0).0.as_slice()],
+                            )?;
+                        }
+                        Ok(tx.commit()?)
+                    })
+                    .unwrap();
+            });
+            start.wait();
+            crate::locations::remove(&m.meta, "loc0", false)
+        });
+        if let Ok(r) = removed {
+            assert_eq!(r.lost, 0);
+        }
+    }
+}

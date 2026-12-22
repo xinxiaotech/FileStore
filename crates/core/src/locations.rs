@@ -6,7 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::clock::Clock;
 use crate::data::DataError;
@@ -582,77 +582,103 @@ pub fn remove_up_to(
     lost: Option<usize>,
 ) -> Result<Removed, ControlError> {
     let confirmed = lost;
-    let rec = list(meta)?
-        .into_iter()
-        .find(|r| r.name == name)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
+    let id = find_by_name(meta, name)?;
     // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
     crate::recovery::refuse_while_held(meta)?;
-    let occ = occupancy(meta, name)?;
     let still_named = |named: &[String]| {
         ControlError(format!(
             "{STILL_NAMED}：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
             named.join("、")
         ))
     };
-    if !force {
-        // 排空等不完：点名它的条目没有它可能凑不满。所以先说这个。
-        let named = meta.with(|c| crate::policy_store::named_by(c, rec.id))?;
-        if !named.is_empty() {
-            return Err(still_named(&named));
-        }
-        if matches!(rec.desired, DesiredState::Enabled | DesiredState::ReadOnly) {
-            return Err(ControlError(
-                "这个存储位置还在使用中：先设为排空（drained）或离线（offline）".into(),
-            ));
-        }
-        if occ.replica_count > 0 {
-            return Err(ControlError(format!(
-                "这里还有 {} 份副本（其中 {} 个 object 只有这一份），先排空",
-                occ.replica_count, occ.only_copy_count
-            )));
-        }
-        if occ.pending_delete_count > 0 {
-            return Err(ControlError(format!(
-                "这里还有 {} 个文件等待删除，等回收完成再移除",
-                occ.pending_delete_count
-            )));
-        }
-    }
-    let named = meta.with(|c| {
-        // 一开始就拿写锁：核对有没有被点名和删除记录之间，别的进程改不了设置。
+    // 核对和删除记录都在一个事务里，一开始就拿写锁：核对之后别处还能往这里记副本、改设置的话，
+    // 就会丢掉没有核对过的东西。
+    let in_transaction = |c: &mut rusqlite::Connection| {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let loc = rec.id.0.as_slice();
-        let named = match crate::policy_store::named_by(&tx, rec.id) {
+        let loc = id.0.as_slice();
+        let named = match crate::policy_store::named_by(&tx, id) {
             Ok(named) => named,
             // 设置读不懂时强制移除照样能做。
             Err(_) if force => Vec::new(),
             Err(e) => return Err(e),
         };
-        if !named.is_empty() && !force {
-            return Ok(Err(still_named(&named)));
+        if !force {
+            // 排空等不完：点名它的条目没有它可能凑不满。所以先说这个。
+            if !named.is_empty() {
+                return Ok(Err(still_named(&named)));
+            }
+            if let Some(why) = still_used(&tx, id)? {
+                return Ok(Err(ControlError(why)));
+            }
         }
-        let lost = lost_without(&tx, rec.id)?;
+        let lost = lost_without(&tx, id)?;
         if confirmed.is_some_and(|n| lost > n) {
             return Ok(Err(ControlError(format!(
                 "移除会让 {lost} 个 object 读不到，比确认的多（{} 个）：预览之后这里又有了新的数据。重新预览再决定",
                 confirmed.unwrap_or(0)
             ))));
         }
-        forget_replicas(&tx, rec.id)?;
+        let quarantined: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM replica WHERE location_id=?1 AND quarantined_at IS NOT NULL",
+            params![loc],
+            |r| r.get(0),
+        )?;
+        forget_replicas(&tx, id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
         if force {
             crate::data::request_full_reconcile(&tx)?;
         }
         tx.commit()?;
-        Ok(Ok((named, lost)))
-    })?;
-    let (named, lost) = named?;
-    Ok(Removed {
-        lost,
-        quarantined: occ.quarantined_count,
-        named_by: named,
-    })
+        Ok(Ok(Removed {
+            lost,
+            quarantined: quarantined as usize,
+            named_by: named,
+        }))
+    };
+    meta.with(|c| {
+        // 副本很多时要逐个去掉，默认的缓存装不下它们的索引，来回读写慢几倍。
+        let _ = c.execute_batch("PRAGMA cache_size=-65536");
+        let result = in_transaction(c);
+        let _ = c.execute_batch("PRAGMA cache_size=-2000");
+        result
+    })?
+}
+
+/// 还不能（不强制地）移除的原因：还在用，或者还有副本、等待删除的文件；没有是 `None`。
+fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>, DataError> {
+    let loc = id.0.as_slice();
+    let desired: Option<String> = c
+        .query_row(
+            "SELECT desired FROM location WHERE location_id=?1",
+            params![loc],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match desired.as_deref().map(parse_desired) {
+        None => return Ok(Some("它刚被移除了".into())),
+        Some(Some(DesiredState::Enabled | DesiredState::ReadOnly)) => {
+            return Ok(Some(
+                "这个存储位置还在使用中：先设为排空（drained）或离线（offline）".into(),
+            ));
+        }
+        Some(_) => {}
+    }
+    let count = |sql: &str| c.query_row(sql, params![loc], |r| r.get::<_, i64>(0));
+    let replicas =
+        count("SELECT COUNT(*) FROM replica WHERE location_id=?1 AND quarantined_at IS NULL")?;
+    if replicas > 0 {
+        let only = count(
+            "SELECT COUNT(*) FROM replica r WHERE r.location_id=?1 AND r.quarantined_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM replica x
+                               WHERE x.object_id = r.object_id AND x.location_id <> ?1
+                                 AND x.quarantined_at IS NULL)",
+        )?;
+        return Ok(Some(format!(
+            "这里还有 {replicas} 份副本（其中 {only} 个 object 只有这一份），先排空"
+        )));
+    }
+    let waiting = count("SELECT COUNT(*) FROM gc_queue WHERE location_id=?1")?;
+    Ok((waiting > 0).then(|| format!("这里还有 {waiting} 个文件等待删除，等回收完成再移除")))
 }
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。

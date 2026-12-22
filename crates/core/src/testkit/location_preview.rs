@@ -73,37 +73,36 @@ impl Locations for Fixed {
 
 /// 元数据库在文件里的文件系统，三个存储位置：a、b 是 `tier=hdd`，c 是 `tier=ssd`。
 fn world(dir: &std::path::Path, clock: &ManualClock) -> (Arc<Meta>, Arc<DataLayer>) {
+    let infos = [("a", "hdd"), ("b", "hdd"), ("c", "ssd")];
+    let infos = infos.iter().enumerate().map(|(i, (name, tier))| {
+        let mut info = LocationInfo::new(lid(i), name).tag("tier", tier);
+        info.free = Some(1 << 50);
+        info
+    });
+    layer_of(dir, clock, infos.collect())
+}
+
+/// 元数据库在 `dir` 里的文件系统，已经有时接着用；存储位置是 `infos`。
+fn layer_of(
+    dir: &std::path::Path,
+    clock: &ManualClock,
+    infos: Vec<LocationInfo>,
+) -> (Arc<Meta>, Arc<DataLayer>) {
     let path = dir.join("fs.db");
     let new = !path.exists();
     let meta = Arc::new(Meta::open(&path).unwrap());
     if new {
         meta.init_tile_size(1 << 20).unwrap();
         crate::naming::init_root(&meta, 0, 0, Timestamp(1)).unwrap();
-        meta.with(|c| {
-            for (i, name) in ["a", "b", "c"].iter().enumerate() {
-                c.execute(
-                    "INSERT INTO location(location_id, name, driver, config, created_at)
-                     VALUES(?1, ?2, 'memory', '', 0)",
-                    params![lid(i).0.as_slice(), name],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
+        super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
     }
-    let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
-    let mut infos = Vec::new();
-    for (i, tier) in ["hdd", "hdd", "ssd"].into_iter().enumerate() {
+    let stores = infos.iter().map(|l| {
         let (store, _) = MemoryStore::standalone(None);
-        stores.push((lid(i), Arc::new(store)));
-        let name = ["a", "b", "c"][i];
-        let mut info = LocationInfo::new(lid(i), name).tag("tier", tier);
-        info.free = Some(1 << 50);
-        infos.push(info);
-    }
+        (l.id, Arc::new(store) as Arc<dyn ObjectStore>)
+    });
     let layer = DataLayer::new(
         meta.clone(),
-        stores,
+        stores.collect(),
         Arc::new(clock.clone()),
         Options::default(),
     )
@@ -197,17 +196,43 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert_eq!(remove(1).unwrap().lost, 1);
 }
 
-/// 量一百万份副本时预览的开销：
+/// 量一百万份副本时预览和强制移除的开销：几个存储位置、可用空间差得很多或者几乎一样。
 /// `cargo test --release -p filestore-core a_million -- --ignored --nocapture`。
 #[test]
-#[ignore = "量耗时用，要一两分钟"]
+#[ignore = "量耗时用，要几分钟"]
 fn a_million_replicas_are_previewed_in_seconds() {
+    for (locations, equal) in [(3, false), (3, true), (8, true), (16, true)] {
+        measure(locations, equal);
+    }
+}
+
+/// 进程用过的内存最多到多少（只在 Linux 上有），并从现在的用量重新算起。
+fn peak_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    peak.map_or("不知道".into(), |v| v.trim().into())
+}
+
+/// `n` 个存储位置，每个 object 两份：最后一个存储位置上一份，另一份轮流放在别的上；一半文件按标签
+/// 只要最后一个上的一份。`equal`：各处的可用空间几乎一样，放下一个 object 先后就变。
+fn measure(n: usize, equal: bool) {
     const OBJECTS: u32 = 500_000;
     const FILES: u32 = 100_000;
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let clock = ManualClock::new(Timestamp(1_000_000));
-    let (meta, _) = world(dir.path(), &clock);
-    bind(&meta, "照片", lid(2));
+    let last = n - 1;
+    let infos: Vec<LocationInfo> = (0..n)
+        .map(|i| {
+            let tier = if i == last { "ssd" } else { "hdd" };
+            let mut info = LocationInfo::new(lid(i), &format!("l{i}")).tag("tier", tier);
+            let apart = if equal { 0 } else { (i as u64) << 45 };
+            info.free = Some((1 << 50) + apart);
+            info
+        })
+        .collect();
+    let (meta, _) = layer_of(dir.path(), &clock, infos.clone());
+    bind(&meta, "照片", lid(last));
     two_copies(&meta);
     let id = |kind: u8, n: u32| {
         // 打散：object id 是随机的。
@@ -243,20 +268,28 @@ fn a_million_replicas_are_previewed_in_seconds() {
             .execute(params![object, 1000 + o % 977])?;
             tx.prepare_cached("INSERT INTO slice VALUES(?1, 0, 0, 1000, ?2, 0, ?3)")?
                 .execute(params![blob, object, o])?;
-            for l in [o % 2, 2] {
+            for l in [o as usize % last, last] {
                 tx.prepare_cached("INSERT INTO replica(object_id, location_id) VALUES(?1, ?2)")?
-                    .execute(params![object, lid(l as usize).0.as_slice()])?;
+                    .execute(params![object, lid(l).0.as_slice()])?;
             }
         }
         Ok(tx.commit()?)
     })
     .unwrap();
     drop(meta);
-    let (meta, layer) = world(dir.path(), &clock);
+    let (meta, layer) = layer_of(dir.path(), &clock, infos);
+    println!(
+        "== {n} 个存储位置，可用空间{}",
+        if equal {
+            "几乎一样"
+        } else {
+            "差得很多"
+        }
+    );
     let slowest = Arc::new(std::sync::Mutex::new(Duration::ZERO));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = std::thread::spawn({
-        let (slowest, stop) = (slowest.clone(), stop.clone());
+        let (meta, slowest, stop) = (meta.clone(), slowest.clone(), stop.clone());
         move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let at = Instant::now();
@@ -268,26 +301,34 @@ fn a_million_replicas_are_previewed_in_seconds() {
             }
         }
     });
+    let slowest = || std::mem::take(&mut *slowest.lock().unwrap());
+    let name = format!("l{last}");
     let changes = [
         DRAIN,
         LocationChange::Remove,
         LocationChange::Enable,
         LocationChange::Tags(Tags::from([("tier".into(), "hdd".into())])),
     ];
+    peak_memory();
     for change in changes {
         let at = Instant::now();
-        let p = preview(&layer, "c", std::slice::from_ref(&change), &mut |_, _| true)
-            .unwrap()
-            .unwrap();
+        let p = preview(&layer, &name, std::slice::from_ref(&change), &mut |_, _| {
+            true
+        })
+        .unwrap()
+        .unwrap();
         println!(
-            "{change:?}：{:?}，复制 {:?}，留下 {:?}",
+            "{change:?}：{:?}，内存最多 {}，复制 {:?}，期间写元数据库最慢 {:?}",
             at.elapsed(),
+            peak_memory(),
             p.copy,
-            p.stuck.len()
+            slowest()
         );
         assert_eq!(p.checked, OBJECTS as usize);
     }
+    let at = Instant::now();
+    crate::locations::remove(&meta, &name, true).unwrap();
+    println!("强制移除：{:?}，期间元数据库一直占着", at.elapsed());
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
-    println!("期间写元数据库最慢的一次：{:?}", slowest.lock().unwrap());
 }
