@@ -2232,10 +2232,20 @@ fn forcing_out_a_named_location_drops_no_other_copy() {
     assert_eq!(at(&m), BTreeSet::from([lid(1), lid(2), lid(3)]));
     let c = m.layer.placement_status(id).unwrap().clauses.remove(0);
     assert_eq!((c.needed, c.have, c.removed), (2, 1, 1));
-    // 从条目里去掉它：达成，多余的才去掉。
-    m.set_policy(named(&[1]));
+    // 只要一份的：剩下的那个上有，就是达成了，多余的去掉；另外记着点名的里有移除了的。
+    m.set_policy(Policy::new(vec![ReplicaRequirementClause::n_of(
+        1,
+        Selector::named([lid(0), lid(1)]),
+    )]));
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.removed, r.unsatisfied), (2, 0));
+    let c = m.layer.placement_status(id).unwrap().clauses.remove(0);
+    assert_eq!((c.needed, c.have, c.removed), (1, 1, 1));
+    // 从条目里去掉它：照旧达成，没有要改的了。
+    m.set_policy(named(&[1]));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.removed, r.unsatisfied), (0, 0));
+    assert_eq!(m.layer.placement_status(id).unwrap().clauses[0].removed, 0);
     assert_eq!(at(&m), BTreeSet::from([lid(1)]));
 }
 

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS location(
     drain_fallback INTEGER,
     reserve TEXT,
     check_every TEXT,
-    resume_desired TEXT
+    resume_desired TEXT,
+    auto_online INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -354,6 +355,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         && !has_column(&tx, "location", "resume_desired")?
     {
         tx.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")?;
+    }
+    // 版本 19：存储位置记下意外离线后要不要自动恢复（`auto_online`），已有的都要。
+    if (1..19).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "auto_online")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1")?;
     }
     tx.commit()?;
     Ok(())
@@ -1449,6 +1457,37 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, row), (SCHEMA_VERSION, ("offline".to_string(), None)));
+    }
+
+    #[test]
+    fn storage_locations_from_an_older_database_come_back_by_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 没有 auto_online 这一列的 location 表。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                   drain_fallback INTEGER, reserve TEXT, check_every TEXT, resume_desired TEXT);
+                 INSERT INTO location(location_id, name, driver, config, created_at)
+                   VALUES(x'01', 'a', 'local', '', 1);
+                 PRAGMA user_version=17;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, auto): (i64, bool) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT auto_online FROM location", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, auto), (SCHEMA_VERSION, true));
     }
 
     #[test]

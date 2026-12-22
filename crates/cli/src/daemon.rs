@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::Parser;
 use filestore_core::clock::SystemClock;
 use filestore_core::data::DataLayer;
-use filestore_core::locations::{LiveLocations, Waiting};
+use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
 use filestore_core::storage::LocationId;
 
@@ -161,6 +161,7 @@ impl Daemon {
     fn begin_stop(&self) {
         self.tasks.cancel_all();
         self.maintainer.request_stop();
+        self.live.stop_auto_online();
         // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
         // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
         std::mem::forget((self.live.clone(), self.layer.clone()));
@@ -336,15 +337,17 @@ fn lost_text(files: &[String]) -> Option<String> {
     })
 }
 
-/// 新出现的等着用户上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
+/// 新出现的等着上线的存储位置各说一句，又能访问了时、自动接入很久没有回应时再说一句；没有变化的
+/// 不重复。
 /// `seen` 是上一次看到的。
 fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<String> {
+    let stuck = |w: &Waiting| w.auto.as_ref().is_some_and(|a| a.stuck);
     let lines = now
         .iter()
         .filter(|w| {
             !seen
                 .iter()
-                .any(|s| s.id == w.id && (s.reachable || !w.reachable))
+                .any(|s| s.id == w.id && (s.reachable || !w.reachable) && (stuck(s) || !stuck(w)))
         })
         .map(Waiting::describe)
         .collect();
@@ -589,6 +592,15 @@ pub(crate) fn start_daemon(
         o.layer.clone(),
         {
             let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
+            let drivers = o.drivers;
+            let recovered: Arc<dyn Fn(AutoEvent) + Send + Sync> = {
+                let log = events.clone();
+                Arc::new(move |e| {
+                    let line = e.describe();
+                    eprintln!("{line}");
+                    log.push(line);
+                })
+            };
             let seen = std::sync::Mutex::new(Vec::new());
             let note = move |live: &LiveLocations| {
                 for line in new_waiting(&mut seen.lock().unwrap(), live.waiting()) {
@@ -596,12 +608,15 @@ pub(crate) fn start_daemon(
                     log.push(line);
                 }
             };
+            live.start_auto_online();
             // 启动时没接入的，马上说明。
             note(&live);
             // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
             move || {
                 live.release_taken_offline(&layer);
                 live.check_released();
+                // 意外离线的又能访问够久了，自动恢复。
+                live.auto_online(&layer, &drivers, std::time::Instant::now(), &recovered);
                 note(&live);
                 live.managed()
             }
@@ -774,6 +789,7 @@ mod tests {
             name: "d1".into(),
             attached,
             reachable,
+            auto: None,
             reason: reason.map(Into::into),
         };
         let mut seen = Vec::new();
@@ -794,5 +810,19 @@ mod tests {
         assert!(log(vec![w(false, false, Some("没有挂载"))]).contains("没有接入（没有挂载）"));
         assert_eq!(log(vec![]), "");
         assert!(log(vec![w(false, false, None)]).contains("改期望状态不会接入它"));
+        // 自动接入很久没有回应：说一次。
+        assert_eq!(log(vec![]), "");
+        let coming = |stuck: bool| Waiting {
+            auto: Some(filestore_core::locations::AutoBack {
+                wait: std::time::Duration::from_secs(10),
+                back_in: Some(std::time::Duration::ZERO),
+                failed: None,
+                stuck,
+            }),
+            ..w(false, true, None)
+        };
+        assert!(log(vec![coming(false)]).contains("马上自动恢复使用"));
+        assert!(log(vec![coming(true)]).contains("还没有回应"));
+        assert_eq!(log(vec![coming(true)]), "");
     }
 }

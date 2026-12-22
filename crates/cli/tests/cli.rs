@@ -393,7 +393,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
             && refused.contains("fs requirement set（--clause 和 --at）改"),
         "{refused}"
     );
-    // 强制移除之后显示“已移除的存储位置”，条目算未达成，别处的副本都在。
+    // 强制移除之后显示“已移除的存储位置”，每个各一份的条目算未达成，别处的副本都在。
     let out = ok(&db, &["location", "remove", "d1", "--force"], None);
     assert!(out.contains("还点名它的设置："), "{out}");
     assert!(listed().contains("已移除的存储位置"));
@@ -1435,10 +1435,22 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
         &["fs", "check-every", "30 minutes"][..],
         &["fs", "check-every", "12h"],
         &["location", "set", "d1", "--check-every", "0"],
+        &["location", "set", "d1", "--auto-online", "yes"],
     ] {
         assert!(!run(&db, bad, None).status.success(), "{bad:?}");
     }
-    assert!(ok(&db, &["location", "status"], None).contains("定期检查 每 30 天（内置默认）"));
+    let status = ok(&db, &["location", "status"], None);
+    assert!(
+        status.contains("定期检查 每 30 天（内置默认）  意外离线后自动恢复 开"),
+        "{status}"
+    );
+    let off = ok(
+        &db,
+        &["location", "set", "d1", "--auto-online", "off"],
+        None,
+    );
+    assert!(off.contains("不自动恢复，等用户上线"), "{off}");
+    assert!(ok(&db, &["location", "status"], None).contains("意外离线后自动恢复 关"));
 }
 
 #[test]

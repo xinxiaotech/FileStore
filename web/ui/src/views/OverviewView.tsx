@@ -86,7 +86,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 </div>
                 <div className="stack" style={{ width: 130, gap: 4, alignItems: 'flex-end', textAlign: 'right' }}>
                   {l.desired !== 'enabled' && <DesiredChip l={l} />}
-                  <ObservedChips l={l} now={now} />
+                  <ObservedChips l={l} now={now} brief />
                 </div>
               </div>
             ))}

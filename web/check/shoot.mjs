@@ -26,7 +26,14 @@ page.on('console', (m) => m.type() === 'error' && !/Failed to load resource/.tes
 await page.setViewport({ width: 1280, height: 900 })
 await page.goto(url, { waitUntil: 'networkidle0' })
 const ids = await page.$$eval('section[id]', (els) => els.map((e) => e.id))
-for (const id of ids) await (await page.$('#' + id)).screenshot({ path: `${out}/${id}.png` })
+// 每截一张，浏览器都要把整页重新排版、绘制一遍：只留着要截的那个故事，不然一百多个故事的长页面每张要好几秒。
+await page.addStyleTag({ content: 'section[id]:not([data-shoot]) { display: none !important }' })
+for (const id of ids) {
+  await page.$eval('#' + id, (e) => e.setAttribute('data-shoot', ''))
+  await (await page.$('#' + id)).screenshot({ path: `${out}/${id}.png` })
+  await page.$eval('#' + id, (e) => e.removeAttribute('data-shoot'))
+}
+await page.evaluate(() => document.querySelectorAll('section[id]').forEach((e) => e.setAttribute('data-shoot', '')))
 
 await page.setViewport({ width: 480, height: 900 })
 await new Promise((r) => setTimeout(r, 300))

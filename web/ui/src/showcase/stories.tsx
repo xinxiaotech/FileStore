@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { NOW } from '../fixtures/locations'
-import { detailFallback, detailOk, offlineNotice, photos2024 } from '../fixtures/files'
+import { detailFallback, detailNamesRemoved, detailOk, offlineNotice, photos2024 } from '../fixtures/files'
 import { connectionLost, dirTree, notices } from '../fixtures/fileOps'
 import { mixed } from '../fixtures/locations'
 import type { UploadItem } from '../model/fileOps'
@@ -93,7 +93,7 @@ export function FilesStory({ entries, selected, offline = true, path, uploads, f
         entries={filterEntries(entries, filter)}
         placeholder={failed && <LoadFailed what={`目录 /${path.join('/')} `} error={failed} onRetry={() => setLast('重试')} />}
         selected={sel}
-        detail={[detailOk, detailFallback].find((d) => d.name === sel)}
+        detail={[detailOk, detailFallback, detailNamesRemoved].find((d) => d.name === sel)}
         offline={offline ? offlineNotice : undefined}
         onEnter={(n) => setLast(`进入目录：${n}`)}
         onOpenDir={(i) => setLast(`打开第 ${i} 层目录`)}

@@ -35,8 +35,18 @@ export interface ApiLocation {
   confirming: boolean
   /** 现在接入着没有（启动时或上线时接入成功，没有下线）；没有接入的当作离线，接不上的原因在 error 里。 */
   attached: boolean
-  /** 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。 */
+  /** 判定离线、或者没有接入之后，又能访问了（读到了它自己的身份标记）。 */
   reachable: boolean
+  /** 意外离线后自动恢复的开关。 */
+  autoOnline: boolean
+  /** 现在离线、会自动恢复：又能访问之后要连着多久都能访问（毫秒）；要用户上线的、在线的为 null。 */
+  autoBackWait: number | null
+  /** 会自动恢复、又能访问了：大约还有多久恢复（毫秒）；别的为 null。 */
+  autoBackIn: number | null
+  /** 会自动恢复、这次离线之后已经试过：上一次没有成功的原因；没有时为 null。 */
+  autoBackFailed: string | null
+  /** 正在自动上线，过了好一会儿还没有回应。 */
+  autoBackStuck: boolean
   replicaCount: number
   replicaBytes: number
   onlyCopyCount: number
@@ -124,6 +134,8 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     desired: l.desired,
     observed: l.confirming ? 'confirming' : l.attached && l.online ? 'online' : 'offline',
     reachable: l.reachable,
+    autoOnline: l.autoOnline,
+    autoBack: l.autoBackWait == null ? undefined : { waitMs: l.autoBackWait, inMs: l.autoBackIn, failed: l.autoBackFailed ?? undefined, stuck: l.autoBackStuck || undefined },
     notAttached: l.attached ? undefined : l.error ? 'failed' : 'never-tried',
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     resumeDesired: l.resumeDesired ?? undefined,
@@ -260,6 +272,9 @@ export const setFsReserve = (setting: Reserve | null) => post<FsReserve>('/api/f
 /** 设置一个存储位置自己的定期检查周期；null 是去掉它自己的设置，跟随文件系统级的。 */
 export const setLocationCheckEvery = (name: string, setting: CheckEvery | null) =>
   post('/api/location/check-every', setting == null ? { name, inherit: true } : { name, every: checkEveryQuery(setting) })
+
+/** 打开或关掉意外离线后自动恢复。 */
+export const setAutoOnline = (name: string, on: boolean) => post('/api/location/auto-online', { name, state: on ? 'on' : 'off' })
 
 /** 上线被拒绝：读到的身份标记不是这个存储位置的。 */
 export interface OnlineRejected {

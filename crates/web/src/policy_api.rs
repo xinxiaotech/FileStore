@@ -97,7 +97,8 @@ fn tags_json(tags: &[(String, String)]) -> String {
     )
 }
 
-fn preview_json(p: &Preview) -> String {
+/// `can_fill`：改的是副本要求时，改完的每个条目按配置凑不凑得满，按顺序；别的改动是 null。
+fn preview_json(p: &Preview, can_fill: Option<&[bool]>) -> String {
     json::object(&[
         ("file_count", p.files.to_string()),
         ("orphan_blob_count", p.orphan_blobs.to_string()),
@@ -171,6 +172,12 @@ fn preview_json(p: &Preview) -> String {
             "conflicts",
             json::array(p.conflicts.iter().map(|c| json::string(c)).collect()),
         ),
+        (
+            "can_fill",
+            can_fill.map_or("null".into(), |c| {
+                json::array(c.iter().map(bool::to_string).collect())
+            }),
+        ),
     ])
 }
 
@@ -223,6 +230,7 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
                                     ("named", named_json(&c.selector, &names)),
                                     ("spread_by", json::opt_string(c.spread_by.as_deref())),
                                     ("matched", matched(&c.selector, &locs)),
+                                    ("can_fill", policy_store::can_fill(c, &locs).to_string()),
                                 ])
                             })
                             .collect(),
@@ -583,11 +591,17 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     };
     let preview = policy_preview::preview(&svc.meta, &locs, selector.as_ref(), &before, &after)
         .map_err(err)?;
+    let can_fill: Option<Vec<bool>> = match &change {
+        ConfigChange::CreateRequirement { clauses, .. }
+        | ConfigChange::UpdateRequirement { clauses, .. } => {
+            let fills = clauses.iter().map(|c| policy_store::can_fill(c, &locs));
+            Some(fills.collect())
+        }
+        _ => None,
+    };
+    let preview = preview_json(&preview, can_fill.as_deref());
     if !save {
-        return Ok(Response::json(
-            200,
-            json::object(&[("preview", preview_json(&preview))]),
-        ));
+        return Ok(Response::json(200, json::object(&[("preview", preview)])));
     }
     let new_fallback = fallback.as_ref().map(Option::as_ref);
     let saved = policy_store::commit(&svc.meta, &version, &after, new_fallback).map_err(err)?;
@@ -600,7 +614,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     Ok(Response::json(
         200,
         json::object(&[
-            ("preview", preview_json(&preview)),
+            ("preview", preview),
             ("new_id", new_id.map_or("null".into(), |i| i.to_string())),
             ("policy", state(svc, &version, &config)?),
         ]),

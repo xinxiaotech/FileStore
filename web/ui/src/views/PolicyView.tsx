@@ -470,7 +470,7 @@ function Matched({ c }: { c: ReplicaRequirementClause }) {
   if (c.named) {
     const removed = c.named.length - c.matched.length
     if (!c.named.length) return <span className="muted">至少选一个存储位置</span>
-    return removed > 0 ? <div className="matched"><Chip kind="warn">{`点名的有 ${removed} 个已经移除，这个条目算未达成`}</Chip></div> : null
+    return removed > 0 ? <div className="matched"><Chip kind="warn">{`点名的有 ${removed} 个已经移除${c.canFill === false ? '，剩下的凑不满要的份数，这个条目算未达成' : '，去掉或换掉它'}`}</Chip></div> : null
   }
   if (!c.selector.trim()) return <span className="muted">没写条件：任意存储位置都符合</span>
   if (!c.matched.length) return <div className="matched"><Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip></div>

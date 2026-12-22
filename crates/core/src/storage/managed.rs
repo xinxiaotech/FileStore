@@ -10,8 +10,9 @@
 //! 那里的东西不能当成它的。
 //!
 //! 离线之后的调用都立刻失败，不再拖住调用者。
-//! 离线是这个实例的终点：它不会自己回到在线。后台的探测只核对身份标记，记下它又能访问了；
-//! 用户上线时由存储位置管理关掉这个实例，重新接入一个新的（见 `locations`）。
+//! 离线是这个实例的终点：它不会自己回到在线。后台的探测只核对身份标记，记下它又能访问了、
+//! 接连读到了几次；上线时（用户上线，或者意外离线后自动恢复）由存储位置管理关掉这个实例，
+//! 重新接入一个新的（见 `locations`）。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -49,8 +50,10 @@ struct HealthState {
     offline_since: Option<Instant>,
     /// 读不到身份标记，过一会儿再读一次来确认：这期间不放行调用。
     confirming: bool,
-    /// 离线之后，最近一次探测读到了这个存储位置自己的身份标记：它又能访问了，等用户上线。
+    /// 离线之后，最近一次探测读到了这个存储位置自己的身份标记：它又能访问了，等着上线。
     reachable: bool,
+    /// 离线之后，最近接连几次从设备上（不是系统的缓存里）读到了它自己的身份标记。
+    own_in_a_row: u32,
     last_error: Option<LastError>,
     total: Option<u64>,
     free: Option<u64>,
@@ -107,10 +110,16 @@ impl Health {
             .map(|t| t.elapsed())
     }
 
-    /// 离线之后又能访问了（最近一次探测读到了它自己的身份标记），等用户上线。在线时是假。
+    /// 离线之后又能访问了（最近一次探测读到了它自己的身份标记），等着上线。在线时是假。
     pub fn reachable(&self) -> bool {
         let s = self.state.lock().unwrap();
         s.offline_since.is_some() && s.reachable
+    }
+
+    /// 离线之后，最近接连几次从设备上读到了它自己的身份标记；中间有一次没读到、或者只是从系统的
+    /// 缓存里读到的，就从头数。自动恢复靠它判断。
+    pub fn own_in_a_row(&self) -> u32 {
+        self.state.lock().unwrap().own_in_a_row
     }
 
     pub fn last_error(&self) -> Option<LastError> {
@@ -200,9 +209,18 @@ struct Shared {
     confirming: AtomicBool,
     checking: AtomicBool,
     refreshing: AtomicBool,
+    /// 离线之后的探测都从设备上读（见 [`ManagedStore::probe_device`]）。
+    probe_device: AtomicBool,
 }
 
 impl ManagedStore {
+    /// 没有接入的存储位置：一开始就是离线的，只用来探测它是不是又能访问了，不放行任何读写。
+    pub fn unattached(id: LocationId, inner: Arc<dyn ObjectStore>, opts: ManagedOptions) -> Self {
+        let m = Self::new(id, inner, opts);
+        m.0.update(HealthState::go_offline);
+        m
+    }
+
     pub fn new(id: LocationId, inner: Arc<dyn ObjectStore>, opts: ManagedOptions) -> Self {
         Self(Arc::new(Shared {
             id,
@@ -218,7 +236,14 @@ impl ManagedStore {
             confirming: AtomicBool::new(false),
             checking: AtomicBool::new(false),
             refreshing: AtomicBool::new(false),
+            probe_device: AtomicBool::new(false),
         }))
+    }
+
+    /// 离线之后的探测是不是都从设备上读身份标记。要自动恢复的才这样做：不靠系统缓存里的下结论；
+    /// 等用户上线的不必，免得一直叫醒那块盘。
+    pub fn probe_device(&self, on: bool) {
+        self.0.probe_device.store(on, Ordering::Relaxed);
     }
 
     /// 同一个驱动实例上的新的管理句柄，状态从头开始：测试里代替“关掉再重新接入”。
@@ -315,7 +340,7 @@ fn in_background(s: &Arc<Shared>, busy: fn(&Shared) -> &AtomicBool, job: fn(&Arc
 impl Shared {
     fn check(self: &Arc<Self>, from_device: bool) {
         if self.health.offline() {
-            self.probe(from_device);
+            self.probe(from_device || self.probe_device.load(Ordering::Relaxed));
         } else {
             let _ = self.identity(from_device);
         }
@@ -355,7 +380,8 @@ impl Shared {
 
     /// 离线的存储位置：读到的是它自己的身份标记，就记下又能访问了。
     ///
-    /// 不因此回到在线，那要用户上线。以后要是改成自动上线，就从这里触发，只有这一处。
+    /// 不因此回到在线：那要重新接入，由用户上线，或者由存储位置管理看着这里记下的次数自动做
+    /// （见 `locations::auto_online`）。
     fn probe(self: &Arc<Self>, from_device: bool) {
         let since = self.succeeded.load(Ordering::Relaxed);
         let reachable = match self.read_marker(from_device, since) {
@@ -363,7 +389,14 @@ impl Shared {
             Marker::Foreign | Marker::Unreadable(_) => false,
             Marker::Unknown(_) => return,
         };
-        self.update(|h| h.reachable = reachable);
+        self.update(|h| {
+            h.reachable = reachable;
+            h.own_in_a_row = if reachable && from_device {
+                h.own_in_a_row.saturating_add(1)
+            } else {
+                0
+            };
+        });
     }
 
     fn go_offline(&self, e: &StorageError) {
@@ -577,6 +610,7 @@ impl HealthState {
         if self.offline_since.is_none() {
             self.offline_since = Some(Instant::now());
             self.reachable = false;
+            self.own_in_a_row = 0;
         }
     }
 }
@@ -1010,6 +1044,43 @@ mod tests {
         c.set_offline(true);
         m.check();
         assert!(!m.health().reachable());
+    }
+
+    #[test]
+    fn only_markers_read_from_the_device_in_a_row_are_counted() {
+        let (store, c) = MemoryStore::standalone(None);
+        store.init(ID).unwrap();
+        let m = ManagedStore::unattached(ID, Arc::new(store), ManagedOptions::default());
+        assert!(!m.health().online() && !m.health().reachable());
+        assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
+        // 平常的探测可能读的是缓存：记下又能访问了，但不计数。
+        m.check();
+        assert_eq!(
+            (m.health().reachable(), m.health().own_in_a_row()),
+            (true, 0)
+        );
+        m.probe_device(true);
+        m.check();
+        m.check();
+        assert_eq!(m.health().own_in_a_row(), 2);
+        // 盘没了，标记还在缓存里：从设备上读看得出来，从头数。
+        c.set_marker_cached(true);
+        c.set_offline(true);
+        m.check();
+        assert_eq!(
+            (m.health().reachable(), m.health().own_in_a_row()),
+            (false, 0)
+        );
+        c.set_offline(false);
+        m.check();
+        assert_eq!(m.health().own_in_a_row(), 1);
+        c.swap_identity(Some(LocationId([9; 16])));
+        m.check();
+        assert_eq!(
+            (m.health().reachable(), m.health().own_in_a_row()),
+            (false, 0)
+        );
+        assert!(!m.health().online());
     }
 
     #[test]

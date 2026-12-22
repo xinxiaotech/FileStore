@@ -415,6 +415,17 @@ impl ObjectStore for MemoryStore {
         Ok(id)
     }
 
+    /// 和目录一样要写得进去才独占得了，只是不真的挡住第二个实例。
+    fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+        if self.identity()? != Some(expected) {
+            return Err(StorageError::IdentityMismatch);
+        }
+        if self.disk.lock().read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        Ok(())
+    }
+
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
         let mut st = self.enter(Op::Init)?;
         if st.read_only {
