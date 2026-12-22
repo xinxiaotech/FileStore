@@ -1094,7 +1094,7 @@ pub(crate) fn run_in_daemon(
             format!("{label}失败：{}", finished.message)
         });
     }
-    // 并进了别人交的那一次时，拿不到详细的结果，只有一句话。
+    // 并进了别人交的那一次时，拿不到详细的结果，只有一句话；失败与否看那个任务的记录。
     let report = report.lock().unwrap_or_else(|e| e.into_inner()).take();
     match report {
         Some(Report::Check(r)) => {
@@ -1107,7 +1107,12 @@ pub(crate) fn run_in_daemon(
         Some(Report::Reclaim(r)) => {
             writeln!(out, "已回收 {} 个 object", r.removed).map_err(gone)?
         }
-        _ => writeln!(out, "{}", finished.message).map_err(gone)?,
+        _ => {
+            writeln!(out, "{}", finished.message).map_err(gone)?;
+            if finished.lost > 0 {
+                return Err(LOST.into());
+            }
+        }
     }
     Ok(())
 }

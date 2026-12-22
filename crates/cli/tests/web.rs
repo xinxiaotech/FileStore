@@ -2002,3 +2002,90 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     assert_eq!(c, 200, "{body}");
     assert!(body.starts_with("{\"setting\":null,"), "{body}");
 }
+
+/// 目录下的文件（递归）。
+fn files_under(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.insert(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_forwarded_check_merged_into_a_queued_one_fails_when_objects_are_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let put = |path: &str| {
+        let local = dir.path().join("local.bin");
+        std::fs::write(&local, vec![7u8; 4000]).unwrap();
+        let o = run(&["file", "put", path, "--file", local.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+    };
+    put("/keep.bin");
+    let disks = [dir.path().join("d1"), dir.path().join("d2")];
+    let before: Vec<_> = disks.iter().map(|d| files_under(d)).collect();
+    put("/lost.bin");
+    // 第二个文件的两份副本都删掉：它的数据丢了。
+    for (d, before) in disks.iter().zip(&before) {
+        let new: Vec<_> = files_under(d).difference(before).cloned().collect();
+        assert!(!new.is_empty());
+        for f in new {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    // 检查限速到每秒 1 字节：第一次检查读完第一份就停在那里等。
+    let post = |target: &str| {
+        let (c, body) = http(&addr, "POST", target, &[X], b"");
+        assert_eq!(c, 200, "{target}: {}", String::from_utf8_lossy(&body));
+    };
+    post("/api/tasks/limit?task=check&bytes=1");
+    let o = run(&["maintain", "check", "--no-wait"]);
+    assert!(text(&o).contains("已经开始"), "{}", text(&o));
+    let o = run(&["maintain", "check", "--no-wait"]);
+    assert!(text(&o).contains("等它结束后开始"), "{}", text(&o));
+    // 再交一次：并进排着的那一次，等它做完。
+    let mut merged = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["maintain", "check"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(merged.stdout.as_mut().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert!(first.contains("并进那一次"), "{first}");
+    // 去掉限速：前面的检查做完，排着的那一次接着做。
+    post("/api/tasks/limit?task=check&bytes=0");
+    let o = merged.wait_with_output().unwrap();
+    let all = format!("{first}{}", text(&o));
+    assert!(!o.status.success(), "并进的检查发现了丢失却算成功：{all}");
+    assert!(all.contains("个 object 没有好副本，数据已丢失"), "{all}");
+    assert!(all.contains("有 object 的所有副本都已丢失"), "{all}");
+}

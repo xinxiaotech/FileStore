@@ -325,6 +325,9 @@ pub struct Finished {
     pub interrupted: bool,
     /// 结果的一句话；失败时是原因。
     pub message: String,
+    /// 检查类的任务发现的没有好副本的 object 数。只在这次运行里记着：从元数据库读出来的记录
+    /// 是 0（结果的那句话里有）。并进这个任务的那一方靠它判断失败。
+    pub lost: usize,
 }
 
 impl Finished {
@@ -430,6 +433,14 @@ impl Report {
         }
     }
 
+    /// 检查类的任务发现的没有好副本的 object 数；别的任务是 0。
+    pub fn lost_objects(&self) -> usize {
+        match self {
+            Report::Check(r) | Report::Recheck(r) | Report::PeriodicCheck(r) => r.lost.len(),
+            _ => 0,
+        }
+    }
+
     /// 改动了什么：复制、移除、删除、淘汰了东西，或者调和时有 object 出错。检查总算改动了
     /// （它记下了“上次检查”）。读到损坏之后的核对只在隔离或恢复了副本、暂缓修复了副本或者
     /// 发现了丢失的 object 时算：只是核对了一遍、结论和原来一样的不算。
@@ -475,7 +486,7 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -486,15 +497,17 @@ impl Report {
                 } else {
                     String::new()
                 },
+                lost_note(r),
                 paused_note(r)
             ),
             Report::Recheck(r) => format!(
-                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}",
+                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
+                lost_note(r),
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
@@ -504,11 +517,7 @@ impl Report {
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
-                if r.lost.is_empty() {
-                    String::new()
-                } else {
-                    format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len())
-                },
+                lost_note(r),
                 paused_note(r)
             ),
             Report::Compact(r) => format!(
@@ -530,6 +539,15 @@ impl Report {
                 r.checked, r.repaired, r.fine, r.unrepairable, r.unreachable
             ),
         }
+    }
+}
+
+/// 检查发现有 object 没有好副本时补的一句。
+fn lost_note(r: &CheckReport) -> String {
+    if r.lost.is_empty() {
+        String::new()
+    } else {
+        format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len())
     }
 }
 
@@ -607,15 +625,21 @@ impl Running {
     /// 任务结束：从进行中移到结束的列表里。
     pub fn end(mut self, result: &Result<Report, DataError>) {
         self.ended = true;
-        let (ok, cancelled, message) = match result {
-            Ok(r) => (true, r.cancelled(), r.message()),
-            Err(e) => (false, false, e.to_string()),
+        let (ok, cancelled, lost, message) = match result {
+            Ok(r) => (true, r.cancelled(), r.lost_objects(), r.message()),
+            Err(e) => (false, false, 0, e.to_string()),
         };
         // 常驻进程发起、做完了却什么也没改的不留：它们每隔一两分钟就有一次，留着会把手动
         // 开始的任务的结果挤出列表。
         let idle_run = self.task.origin == Origin::Auto
             && matches!(result, Ok(r) if !r.cancelled() && !r.changed_anything());
-        finish(&self.state, &self.task, ok, cancelled, message, idle_run);
+        finish(
+            &self.state,
+            &self.task,
+            (ok, cancelled, lost),
+            message,
+            idle_run,
+        );
         // 修复改动了副本表：马上调和，不等下一轮。在登记处的锁外面请求，维护循环收到请求时
         // 要拿它自己的锁。
         if matches!(result, Ok(r) if r.wants_reconcile()) {
@@ -635,8 +659,7 @@ impl Drop for Running {
             finish(
                 &self.state,
                 &self.task,
-                false,
-                false,
+                (false, false, 0),
                 ABORTED.to_string(),
                 false,
             );
@@ -647,8 +670,7 @@ impl Drop for Running {
 fn finish(
     shared: &Arc<Shared>,
     task: &Task,
-    ok: bool,
-    cancelled: bool,
+    (ok, cancelled, lost): (bool, bool, usize),
     message: String,
     drop_record: bool,
 ) {
@@ -667,6 +689,7 @@ fn finish(
             ok,
             cancelled,
             interrupted,
+            lost,
             message: if interrupted {
                 format!("常驻进程停止，被中断（{message}）")
             } else {
@@ -814,6 +837,7 @@ fn load(meta: &Meta, mark: bool) -> Result<(u64, VecDeque<Finished>), DataError>
                     cancelled: outcome == "cancelled",
                     interrupted: outcome == "interrupted",
                     message: message.unwrap_or_default(),
+                    lost: 0,
                 });
             }
         }
@@ -1045,6 +1069,7 @@ impl Tasks {
             cancelled: true,
             interrupted: false,
             message: "已取消，排着时就取消了，没有开始".into(),
+            lost: 0,
         };
         record(&mut st, f.clone());
         let store = st.store.clone();
@@ -1078,6 +1103,7 @@ impl Tasks {
                 cancelled: true,
                 interrupted: true,
                 message: "排着时常驻进程停止，被中断，没有开始".into(),
+                lost: 0,
             };
             record(&mut st, f.clone());
             dropped.push(f);
