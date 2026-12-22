@@ -932,11 +932,13 @@ impl LiveLocations {
                     Some(h) => h.last_error().map(|e| e.message),
                     None => self.problem_of(r.id),
                 };
+                let reachable = self.reachable(r.id);
+                let failed = health.is_some() || reason.is_some();
                 Some(Waiting {
                     id: r.id,
                     attached: health.is_some(),
-                    reachable: self.reachable(r.id),
-                    auto: self.auto.plan(&r, health.is_some() || reason.is_some()),
+                    reachable,
+                    auto: self.auto.plan(&r, failed, reachable),
                     name: r.name,
                     reason,
                 })

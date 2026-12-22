@@ -45,7 +45,8 @@ fn wait_after(losses: u32) -> Duration {
 pub struct AutoBack {
     /// 又能访问之后，要连着多久都能访问。
     pub wait: Duration,
-    /// 又能访问了：大约还有多久恢复；还访问不到时是 `None`。
+    /// 又能访问了：大约还有多久恢复；还访问不到时是 `None`。刚又能访问、还没有开始数的，是
+    /// 要等的全部时间。
     pub back_in: Option<Duration>,
 }
 
@@ -194,8 +195,13 @@ impl AutoOnline {
     }
 
     /// 等着的存储位置会不会自动恢复、大约什么时候。`failed`：不是没有试过，而是使用中离线了，或者
-    /// 没有接入成功。
-    pub(super) fn plan(&self, r: &LocationRecord, failed: bool) -> Option<AutoBack> {
+    /// 没有接入成功。`reachable`：又能访问了。
+    pub(super) fn plan(
+        &self,
+        r: &LocationRecord,
+        failed: bool,
+        reachable: bool,
+    ) -> Option<AutoBack> {
         if !self.running() {
             return None;
         }
@@ -210,12 +216,15 @@ impl AutoOnline {
         if !failed || !may_return(r) || t.is_some_and(|t| t.user_offline) {
             return None;
         }
-        let wait = wait_after(t.map_or(1, |t| t.losses));
+        // 巡视还没有看到这次离线的，算上它。
+        let losses = t.map_or(1, |t| t.losses + u32::from(t.lost.is_none()));
+        let wait = wait_after(losses);
+        let waited = t
+            .and_then(|t| t.reachable)
+            .map_or(Duration::ZERO, |(since, _)| since.elapsed());
         Some(AutoBack {
             wait,
-            back_in: t
-                .and_then(|t| t.reachable)
-                .map(|(since, _)| wait.saturating_sub(since.elapsed())),
+            back_in: reachable.then(|| wait.saturating_sub(waited)),
         })
     }
 }
@@ -699,6 +708,43 @@ mod tests {
         r.layer.write_at(blob, 0, b"x").unwrap();
         r.layer.flush(blob).unwrap();
         assert_eq!(r.disk.object_count(), 1);
+    }
+
+    /// 又能访问了的总说得出大约还有多久，说不出就会显示成要用户上线：刚发现它又能访问、刚试过一次没
+    /// 成功，而巡视还没有开始数的时候也一样；又访问不到了的不说还有多久。
+    #[test]
+    fn a_reachable_location_always_says_when_it_comes_back() {
+        let mut r = rig(|_, _| {});
+        let says_when = |r: &Rig| {
+            for w in r.live.waiting() {
+                let auto = w.auto.unwrap();
+                assert_eq!(auto.back_in.is_some(), w.reachable, "{w:?}");
+                assert!(w.describe().contains("自动恢复使用"), "{}", w.describe());
+            }
+        };
+        r.lose();
+        says_when(&r);
+        r.disk.set_offline(false);
+        r.patrol();
+        assert_eq!(r.auto().unwrap().back_in, Some(STABLE), "从头等够");
+        says_when(&r);
+        r.patrol();
+        says_when(&r);
+        // 又断开：探测已经知道访问不到了，巡视还没有看到。
+        r.disk.set_offline(true);
+        r.patrol();
+        assert!(!r.live.waiting()[0].reachable);
+        says_when(&r);
+        // 接入不了，一次次再试。
+        r.disk.set_offline(false);
+        r.disk.set_read_only(true);
+        let mut failed = 0;
+        for _ in 0..60 {
+            r.patrol();
+            says_when(&r);
+            failed += r.events().len();
+        }
+        assert_eq!(failed, 1);
     }
 
     #[test]

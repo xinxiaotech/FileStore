@@ -3095,8 +3095,14 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
     );
     says(&["location", "status"], lost);
     std::fs::rename(&away, &pulled).unwrap();
+    // 从又能访问的那一刻起就说得出还有多久，不会显示成要用户上线。
     wait("d1 自己回来了", &|| {
-        loc("d1").contains("\"online\":true")
+        let l = loc("d1");
+        assert!(
+            l.contains("\"reachable\":false") || !l.contains("\"auto_back_in\":null"),
+            "{l}"
+        );
+        l.contains("\"online\":true")
     });
     wait("日志说 d1 自动恢复了", &|| {
         event("存储位置 d1 自动恢复了")
