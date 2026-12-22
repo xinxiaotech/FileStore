@@ -543,12 +543,10 @@ impl Meta {
         self.with(|c| copy_database(c, dest))
     }
 
-    /// 检查 `path` 是不是一个完整的元数据库：能打开、通过完整性检查、已经创建过文件系统。
+    /// 检查 `path` 是不是一个完整的元数据库：能打开、通过完整性检查、已经创建过文件系统。不改动它，
+    /// 也不在旁边留下 WAL 和共享内存。
     pub fn verify(path: &Path) -> Result<(), DataError> {
-        Self::check_connection(&Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?)
+        Self::check_connection(&crate::recovery::open_untouched(path)?)
     }
 
     /// 同 [`Meta::verify`]，用已经打开的连接。

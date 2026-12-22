@@ -117,10 +117,14 @@ impl Drop for TempFile {
 }
 
 /// 只读地打开用户给的一个数据库文件，不改动它，也不在它旁边留下文件。旁边没有 WAL 时说明没有别的
-/// 连接在用，当作不会变的文件打开（只读的盘上也行）；有 WAL 时照常只读打开，里面的改动也读得到。
+/// 连接在用，当作不会变的文件打开（只读的盘上也行）；有 WAL 时照常只读打开，里面的改动也读得到；
+/// 有回滚日志时也照常打开，由 SQLite 说它没有写完。
 pub(crate) fn open_untouched(path: &Path) -> rusqlite::Result<Connection> {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    if let (false, Some(p)) = (beside(path, "-wal").exists(), absolute.to_str()) {
+    let pending = ["-wal", "-journal"]
+        .iter()
+        .any(|s| beside(path, s).exists());
+    if let (false, Some(p)) = (pending, absolute.to_str()) {
         let p = p.replace('\\', "/");
         let mut uri = String::from(if p.starts_with('/') {
             "file://"
@@ -395,15 +399,15 @@ pub(crate) fn newer_schema(version: i64) -> String {
     )
 }
 
-/// 把核对过的 `tmp` 放到 `target`（不覆盖），再像平常使用时那样打开、核对一遍。没通过时只删掉这里
+/// 把核对过的 `tmp` 放到 `target`（不覆盖），再像平常使用时那样打开，用同一个连接核对一遍：最后关掉的
+/// 是可写的连接，SQLite 才会收掉 WAL 和共享内存，只留下一个文件。没通过时只删掉这里
 /// 刚建的 `target`（和这次打开它在旁边放的文件：建之前确认过旁边没有）。返回成功时 `target` 已经
 /// 能用了。
 pub(crate) fn install(tmp: &Path, target: &Path) -> Result<(), String> {
     refuse_leftovers(target)?;
     place_new(tmp, target, |a, b| std::fs::hard_link(a, b)).map_err(|e| at(target, e))?;
     let opened = Meta::open(target)
-        .map(drop)
-        .and_then(|()| Meta::verify(target))
+        .and_then(|m| m.with(|c| Meta::check_connection(c)))
         .map_err(|e| e.to_string())
         .and_then(|()| sync_parent(target).map_err(|e| e.to_string()));
     if let Err(e) = opened {

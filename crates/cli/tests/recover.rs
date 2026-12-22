@@ -628,3 +628,31 @@ fn files_the_user_named_are_never_cleaned_up() {
         assert_eq!(r.cat("/a.txt"), b"hello");
     }
 }
+
+/// 恢复和检查完整性都不在数据库旁边留下 WAL 和共享内存：之后只挪开 fs.db 再恢复，不会被它们挡住。
+#[test]
+fn a_restored_or_verified_database_is_a_single_file() {
+    let r = Rig::new(1);
+    put(&r.db, "/a.txt", b"hello");
+    ok(&r.db, &["metadata", "snapshot"]);
+    let bak = r.dir.path().join("fs.bak");
+    let bak = bak.to_str().unwrap();
+    ok(&r.db, &["metadata", "backup", bak]);
+    let alone = |what: &str| {
+        for db in [&r.db, &PathBuf::from(bak)] {
+            for f in ["-wal", "-shm", "-journal"] {
+                assert!(!beside(db, f).exists(), "{what} 留下了 {f}");
+            }
+        }
+    };
+    ok(&r.db, &["metadata", "verify"]);
+    ok(&r.db, &["metadata", "verify", bak]);
+    alone("metadata verify");
+    std::fs::remove_file(&r.db).unwrap();
+    ok(&r.db, &["metadata", "restore", bak]);
+    alone("metadata restore");
+    std::fs::rename(&r.db, r.dir.path().join("aside.db")).unwrap();
+    let o = r.recover(&[1], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    alone("metadata recover");
+}
