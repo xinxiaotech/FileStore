@@ -3,12 +3,13 @@ import { ApiError, errorText } from '../api'
 import { download, downloadProblem, du, getFileDetail, listDir, mkdir, pathOf, remove, rename, setFileTags, type DirEntry } from '../api/files'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
-import { notImplemented } from '../components/notImplemented'
+import { rulesOfDir } from '../api/rules'
 import type { DeleteTarget, DownloadProblem, MovePicker } from '../model/fileOps'
 import type { FileTag } from '../model/files'
 import { navigate } from '../route'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, MoveDialog, RenameDialog } from '../views/FileDialogs'
 import { EditFileTagsDialog } from '../views/FileTagDialogs'
+import { useRuleEditor } from './rulesOps'
 
 /** 对一个文件或目录能做的事，和视图的 onAction 一致（上传由文件页自己管）。 */
 export type FileAction = 'download' | 'rename' | 'move' | 'tags' | 'rules' | 'delete' | 'mkdir'
@@ -22,7 +23,7 @@ export type FileChange =
   | { kind: 'tags'; name: string }
 
 type Op =
-  | { kind: 'mkdir' }
+  | { kind: 'mkdir'; rulesFrom?: string }
   | { kind: 'rename'; entry: DirEntry }
   | { kind: 'move'; entry: DirEntry; picker: MovePicker; conflict: boolean }
   | { kind: 'delete'; entry: DirEntry; target: DeleteTarget }
@@ -42,6 +43,7 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
   const pickerTurn = useRef(0)
   const close = useCallback(() => setOp(undefined), [])
   const names = o.entries.map((e) => e.name)
+  const rules = useRuleEditor(() => {})
 
   /** 发一个写请求：成了就关对话框、报告、通知页面；不成就报告原因。onError 返回 true 表示它自己处理了。 */
   const submit = (request: Promise<unknown>, done: string, failed: string, change: FileChange, onError?: (e: unknown) => boolean) => {
@@ -78,11 +80,23 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
   }
 
   const act = (action: FileAction, name?: string) => {
-    if (action === 'mkdir') return setOp({ kind: 'mkdir' })
-    if (action === 'rules') return notImplemented('新文件规则', { reason: '按目录给新文件自动加标签的规则还没有实现。' })
+    if (action === 'mkdir') {
+      setOp({ kind: 'mkdir' })
+      // 这里（或上级）设了新文件规则时，在对话框里说明新目录里也按它打标签；读不到就不说。
+      const here = pathOf(o.dir)
+      rulesOfDir(here).then(
+        (r) => {
+          const rulesFrom = r.own ? here : r.inheritedFrom
+          setOp((cur) => (cur?.kind === 'mkdir' ? { ...cur, rulesFrom } : cur))
+        },
+        () => {},
+      )
+      return
+    }
     const entry = o.entries.find((e) => e.name === name)
     if (!entry) return
     const path = [...o.dir, entry.name]
+    if (action === 'rules') return rules.edit(pathOf(path))
     if (action === 'rename') return setOp({ kind: 'rename', entry })
     if (action === 'tags') {
       // 先读出现在的标签：编辑的是整组，保存时整组替换。
@@ -121,6 +135,7 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
       <MkdirDialog
         parent={pathOf(o.dir)}
         siblings={names}
+        rulesFrom={op.rulesFrom}
         onCancel={close}
         onCreate={(name) => submit(mkdir([...o.dir, name]), `已新建目录“${name}”。`, '新建目录失败', { kind: 'mkdir', name })}
       />
@@ -185,5 +200,13 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
     )
   }
 
-  return { act, dialogs: dialog && <Overlay onClose={close}>{dialog}</Overlay> }
+  return {
+    act,
+    dialogs: (
+      <>
+        {dialog && <Overlay onClose={close}>{dialog}</Overlay>}
+        {rules.dialogs}
+      </>
+    ),
+  }
 }

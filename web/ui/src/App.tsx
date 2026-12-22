@@ -11,6 +11,7 @@ import { FilesPage } from './pages/FilesPage'
 import { LocationsPage } from './pages/LocationsPage'
 import { MountsPage } from './pages/MountsPage'
 import { OverviewPage } from './pages/OverviewPage'
+import { ApplyRulesPage } from './pages/ApplyRulesPage'
 import { PolicyPage } from './pages/PolicyPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { SetupPage } from './pages/SetupPage'
@@ -99,7 +100,7 @@ function Main() {
         {route.page === 'overview' && <OverviewPage />}
         {route.page === 'files' && <FilesPage path={route.rest} detail={route.fileDetail} />}
         {route.page === 'locations' && <LocationsPage selectedId={route.rest[0]} />}
-        {route.page === 'policy' && <PolicyPage />}
+        {route.page === 'policy' && (route.rest[0] === 'apply' ? <ApplyRulesPage key={route.rest.join('/')} dir={'/' + route.rest.slice(1).join('/')} /> : <PolicyPage />)}
         {route.page === 'tasks' && <TasksPage />}
         {route.page === 'mounts' && <MountsPage />}
         {route.page === 'settings' && <SettingsPage />}

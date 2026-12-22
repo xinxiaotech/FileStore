@@ -130,7 +130,11 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         Kind::Evict => Some(&mut st.evict),
         Kind::Reclaim => Some(&mut st.reclaim),
         Kind::Recheck => Some(&mut st.recheck),
-        Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck | Kind::Compact => None,
+        Kind::Check
+        | Kind::ResumeRepair
+        | Kind::PeriodicCheck
+        | Kind::Compact
+        | Kind::ApplyRules => None,
     }
 }
 
@@ -443,7 +447,8 @@ fn auto_worker(
                 Report::Check(_)
                 | Report::ResumeRepair(_)
                 | Report::PeriodicCheck(_)
-                | Report::Compact(_),
+                | Report::Compact(_)
+                | Report::ApplyRules(_),
             ) => {
                 unreachable!("执行线程不做检查和整理")
             }

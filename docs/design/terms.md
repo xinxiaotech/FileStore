@@ -112,8 +112,13 @@
 | 绑定 | `Binding` | 文件标签条件，加上策略里的任意几部分 |
 | 文件系统级设置 | 放置策略的：`PolicyConfig.fs_level`（类型 `PolicyParts`），表 `fs_level_settings`，接口字段 `fs_level`，网页界面的 `FsLevelSettings`；保留空间的来源里写作 `global`（`reserve_from`），代码里是 `ReserveLayer::Global`、`reserve::global` | 没有绑定给出某一部分时用的值 |
 | 内置默认 | builtin | 文件系统级设置也没有给出时的固定值 |
-| 新文件规则 | `NewFileRule` | 设在目录上，新建的普通文件自动得到哪些文件标签 |
-| 失效的规则 | orphaned rule | 目录已删除的新文件规则 |
+| 新文件规则 | `NewFileRule`，表 `file_rule`；其中的一条是 `RuleLine`（表 `file_rule_line`） | 设在目录上，新建的普通文件自动得到哪些文件标签 |
+| 扩展名条件 | 字段 `extensions` | 新文件规则里一条规则的条件：文件名最后一个点之后的部分，不分大小写；空表示任何普通文件 |
+| 失效的规则 | orphaned rule，字段 `orphaned_at`、`last_path`；文件标签的 `rule_state` 值 `orphaned`（界面 `ruleOrphaned`） | 目录已删除的新文件规则 |
+| 类别 | 字段 `by_rule`（规则打的为真）、`rule_id`；代码里是 `TagSource.rule`（`RuleTag`） | 文件标签是新文件规则打的（规则），还是别的途径写的（非规则） |
+| 规则已删除 | `RuleTag::Deleted`，接口字段 `rule_state` 的值 `deleted`（界面 `ruleDeleted`） | 打这个标签的新文件规则已被用户删除；标签保留，仍算规则打的 |
+| 对已有文件应用 | apply rules，任务 `apply-rules`；列出的改动 `ApplyPlan` | 对一个目录下已有的普通文件按新文件规则算一遍，用户挑选列出的改动后作为后台任务执行 |
+| 改动的组 | `ApplyGroup`：补上 `add`、改写 `rewrite`、去掉 `remove`、覆盖非规则的标签 `overwrite`、硬链接的各条路径算出的不同 `links` | 对已有文件应用时列出的改动按组分开，可以按组、子目录、文件挑选 |
 | 来源 | `TagSource`；写入的一方声明的部分是 `TagOrigin` | 文件标签是谁、什么时候、从哪里打上的 |
 | 入口 | `Entry`，字段 `entry`，取值 `mount`（挂载）、`web`（网页）、`cli`（命令行）、`api`（接口） | 来源里标签是从哪里写入的 |
 | 来源的名字、说明、时间 | 字段 `source_name`（写标签的请求体里叫 `name`）、`note`、`at` | 写入的一方自报的名字和说明（都可以为空），打上或最后一次改动的时间 |

@@ -3,9 +3,9 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::rules::RuleId;
 use super::{Ctx, Fs, FsError, Ino, Kind, READ_MASK, WRITE_MASK, XattrFlag, allowed, require};
 use crate::clock::Timestamp;
-use crate::data::DataError;
 use crate::policy_store::{check_tag_key, check_tag_value};
 
 /// 标签是从哪里写入的。
@@ -67,14 +67,40 @@ impl TagOrigin {
     }
 }
 
-/// 一条标签的来源：谁、什么时候、从哪里打上的。现在只有“非规则”一类（新文件规则还没有）。
+/// 一条标签的来源：谁、什么时候、从哪里打上的。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagSource {
+    /// 写入的入口；规则打的标签不看它。
     pub entry: Entry,
+    /// 非规则的：写入的一方自报的名字。规则打的：规则设在的目录（失效的规则是目录最后的路径，
+    /// 已删除的规则是删除时的路径）。
     pub name: String,
     pub note: String,
     /// 打上或最后一次改动的时间。
     pub at: Timestamp,
+    /// 类别：规则打的有它，非规则的是 `None`。
+    pub rule: Option<RuleTag>,
+}
+
+/// 规则打的标签记着的那条规则现在怎样。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleTag {
+    /// 规则还设在目录上。
+    Live(RuleId),
+    /// 目录已删除，规则失效了，还没有被删除。
+    Orphaned(RuleId),
+    /// 规则已被用户删除：标签保留，仍算规则打的。
+    Deleted,
+}
+
+impl RuleTag {
+    /// 还在的规则（设在目录上的或失效的）的编号。
+    pub fn id(self) -> Option<RuleId> {
+        match self {
+            RuleTag::Live(id) | RuleTag::Orphaned(id) => Some(id),
+            RuleTag::Deleted => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +118,7 @@ pub const TAG_XATTR_PREFIX: &str = "user.filestore.tag.";
 const MAX_SOURCE_TEXT: usize = 1024;
 
 fn invalid(text: impl Into<String>) -> FsError {
-    FsError::Data(DataError::Invalid(text.into()))
+    FsError::Rejected(text.into())
 }
 
 fn check_origin(origin: &TagOrigin) -> Result<(), FsError> {
@@ -108,28 +134,53 @@ fn check_origin(origin: &TagOrigin) -> Result<(), FsError> {
 }
 
 fn check_tag(key: &str, value: &str) -> Result<(), FsError> {
-    check_tag_key(key)?;
-    check_tag_value(value)?;
+    check_tag_key(key).map_err(FsError::rejected)?;
+    check_tag_value(value).map_err(FsError::rejected)?;
     Ok(())
 }
 
 pub(crate) fn tags_of(c: &Connection, ino: Ino) -> Result<Vec<FileTag>, FsError> {
-    let mut st = c.prepare(
-        "SELECT key, value, entry, source_name, note, at FROM file_tag WHERE ino=?1 ORDER BY key",
+    let mut st = c.prepare_cached(
+        "SELECT t.key, t.value, t.entry, t.source_name, t.note, t.at, t.by_rule, t.rule_id,
+                r.dir_ino, r.last_path
+         FROM file_tag t LEFT JOIN file_rule r ON r.rule_id = t.rule_id
+         WHERE t.ino=?1 ORDER BY t.key",
     )?;
-    let rows = st.query_map(params![ino as i64], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-        ))
-    })?;
+    let rows = st
+        .query_map(params![ino as i64], |r| {
+            Ok((
+                (
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ),
+                (
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
-    for row in rows {
-        let (key, value, entry, name, note, at) = row?;
+    for ((key, value, entry, mut name, note, at), (by_rule, rule_id, dir, last_path)) in rows {
+        let rule = match (by_rule, rule_id, dir) {
+            (false, _, _) => None,
+            (true, Some(id), Some(dir)) => {
+                name = super::rules::dir_path(c, dir as Ino)?.unwrap_or_default();
+                Some(RuleTag::Live(id))
+            }
+            // 规则记录还在、目录没了：失效的规则。
+            (true, Some(id), None) if last_path.is_some() => {
+                name = last_path.unwrap_or_default();
+                Some(RuleTag::Orphaned(id))
+            }
+            (true, _, _) => Some(RuleTag::Deleted),
+        };
         out.push(FileTag {
             key,
             value,
@@ -139,6 +190,7 @@ pub(crate) fn tags_of(c: &Connection, ino: Ino) -> Result<Vec<FileTag>, FsError>
                 name,
                 note,
                 at: Timestamp(at as u64),
+                rule,
             },
         });
     }

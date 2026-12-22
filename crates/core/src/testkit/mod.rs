@@ -9,4 +9,5 @@ mod periodic;
 mod quarantine;
 mod repair_pause;
 mod reserve;
+mod rules;
 mod tag_policy;

@@ -318,3 +318,78 @@ fn a_blob_invalidated_again_during_a_full_reconcile_stays_waiting() {
     fs.data.reconcile().unwrap();
     assert!(!fs.data.has_invalidated());
 }
+
+#[test]
+fn applying_new_file_rules_replans_the_files_as_its_preview_said() {
+    use crate::naming::{RuleLine, Selection};
+    let (meta, fs, locations) = world_with_locations();
+    let root = Ctx::root();
+    let hdd = one_on(&meta, "机械盘一份", "hdd");
+    let ssd = one_on(&meta, "固态盘一份", "ssd");
+    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    policy_store::change(
+        &meta,
+        &ConfigChange::AddBinding {
+            condition: vec![("类型".into(), "热".into())],
+            parts: placement(ssd),
+        },
+    )
+    .unwrap();
+    let dir = fs.mkdir(&root, ROOT, "热", 0o755, 0).unwrap().ino;
+    let mut blobs = Vec::new();
+    for name in ["a", "b"] {
+        let ino = fs.create(&root, dir, name, 0o644, 0).unwrap().ino;
+        fs.write(&root, ino, 0, b"0123456789").unwrap();
+        fs.flush(ino).unwrap();
+        blobs.push(fs.blob_of(ino).unwrap().unwrap());
+    }
+    fs.data.wait_background_writes();
+    for b in &blobs {
+        assert_eq!(tiers(&meta, *b), set(&["hdd"]));
+    }
+    fs.set_new_file_rule(
+        dir,
+        &[RuleLine {
+            extensions: vec![],
+            tags: vec![("类型".into(), "热".into())],
+        }],
+    )
+    .unwrap();
+    let plan = fs.plan_apply_rules(dir).unwrap();
+    let sel = Selection::default();
+    let config = policy_store::config(&meta).unwrap();
+    let p = crate::policy_preview::preview_tag_changes(
+        &meta,
+        &locations,
+        None,
+        &config,
+        &plan.tag_changes(&sel),
+    )
+    .unwrap();
+    assert_eq!(p.files, 2);
+    assert!(p.copy_bytes > 0);
+    assert_eq!(p.copy_bytes, p.reclaim_bytes);
+    assert!(p.routes.iter().all(|r| r.to == "loc2"));
+    // 什么都不选：没有文件换策略。
+    let none = Selection {
+        groups: vec![(crate::naming::ApplyGroup::Add, false)],
+        ..Selection::default()
+    };
+    let p0 = crate::policy_preview::preview_tag_changes(
+        &meta,
+        &locations,
+        None,
+        &config,
+        &plan.tag_changes(&none),
+    )
+    .unwrap();
+    assert_eq!((p0.files, p0.copy_bytes), (0, 0));
+    let report = fs.apply_rules(&plan, &sel, &mut |_, _| true).unwrap();
+    assert_eq!(report.applied, 2);
+    // 标签变了的文件等着重新规划；调和先复制到新的地方，再移除原来的。
+    assert!(fs.data.has_invalidated());
+    replan(&fs);
+    for b in &blobs {
+        assert_eq!(tiers(&meta, *b), set(&["ssd"]));
+    }
+}

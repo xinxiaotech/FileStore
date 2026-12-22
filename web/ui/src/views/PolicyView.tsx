@@ -14,8 +14,8 @@ export interface PolicyViewProps {
   notes?: DraftNote[]
   /** 起了名字的副本要求；后端还没有时不给。 */
   replicaRequirements?: ReplicaRequirement[]
-  /** 新文件规则；后端还没有时不给。 */
-  newFileRules?: NewFileRules[]
+  /** 新文件规则：设在目录上的，和失效的（目录已删除）。 */
+  newFileRules: NewFileRules[]
   /** 正在编辑的绑定或文件系统级设置；没有就不显示编辑区。 */
   draft?: BindingDraft
   /** 编辑的是一条绑定，还是文件系统级设置。文件系统级设置没有文件标签条件，不设置的部分用内置默认。默认是绑定。 */
@@ -70,13 +70,13 @@ export interface PolicyViewProps {
   onCancelReplicaRequirement: () => void
   /** 删除正在编辑的副本要求；新建的不给。还被引用时按钮不可点。 */
   onDeleteReplicaRequirement?: () => void
-  onEditRules: (dir: string) => void
+  onEditRules: (rules: NewFileRules) => void
   /** 对这个目录下已有的文件按规则打一遍标签。 */
-  onApplyRules: (dir: string) => void
+  onApplyRules: (rules: NewFileRules) => void
   /** 删除一条失效的规则（目录已删除）。它打过的标签保留。 */
-  onDeleteRules: (dir: string) => void
+  onDeleteRules: (rules: NewFileRules) => void
   /** 把一条失效的规则重新设到另一个目录上。 */
-  onReattachRules: (dir: string) => void
+  onReattachRules: (rules: NewFileRules) => void
 }
 
 /** 编辑区里选副本要求的三处。 */
@@ -119,10 +119,10 @@ export function PolicyView(p: PolicyViewProps) {
   const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.fsLevel.builtin[k]}）。` : '不设置：由排在后面的绑定或文件系统级设置决定。')
   const options = [...requirements.map((x) => ({ value: x.name, label: x.name })), { value: NEW_REQUIREMENT, label: '新建副本要求…' }]
   const pick = (part: RequirementPart) => (v: string) => (v === NEW_REQUIREMENT ? p.onNewReplicaRequirementFor(part) : set(part, v))
-  const live = (p.newFileRules ?? []).filter((x) => x.orphanedAt === undefined)
-  const orphans = (p.newFileRules ?? []).filter((x) => x.orphanedAt !== undefined)
+  const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
+  const orphans = p.newFileRules.filter((x) => x.orphanedAt !== undefined)
   const rulesOf = (x: NewFileRules) => (
-    <div key={x.dir} style={{ borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
+    <div key={x.id} style={{ borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <div className="row">
           <span className="mono row-title">{x.dir}</span>
@@ -130,13 +130,13 @@ export function PolicyView(p: PolicyViewProps) {
         </div>
         {x.orphanedAt === undefined ? (
           <div className="row">
-            <button type="button" className="btn small" onClick={() => p.onEditRules(x.dir)}>编辑</button>
-            <button type="button" className="btn small" onClick={() => p.onApplyRules(x.dir)}>对已有文件应用…</button>
+            <button type="button" className="btn small" onClick={() => p.onEditRules(x)}>编辑</button>
+            <button type="button" className="btn small" onClick={() => p.onApplyRules(x)}>对已有文件应用…</button>
           </div>
         ) : (
           <div className="row">
-            <button type="button" className="btn small" onClick={() => p.onReattachRules(x.dir)}>重新设到别的目录</button>
-            <button type="button" className="btn small danger" onClick={() => p.onDeleteRules(x.dir)}>删除规则</button>
+            <button type="button" className="btn small" onClick={() => p.onReattachRules(x)}>重新设到别的目录</button>
+            <button type="button" className="btn small danger" onClick={() => p.onDeleteRules(x)}>删除规则</button>
           </div>
         )}
       </div>
@@ -335,15 +335,10 @@ export function PolicyView(p: PolicyViewProps) {
         </Card>
         )}
 
-        {!p.newFileRules && (
-          <Card title="新文件规则" right={todo}>
-            <span className="muted">设在目录上：在这个目录及其子目录里新建的普通文件自动带上哪些标签。</span>
-          </Card>
-        )}
-        {p.newFileRules && (
         <Card title="新文件规则" right={<span className="muted">设在目录上，在文件页里对目录设置</span>}>
           <div className="stack" style={{ gap: 12 }}>
             <Note kind="info">在这些目录及其子目录里新建的普通文件会自动带上标签。规则只在文件新建时打一次，之后改名、移动都不会再算；已有的文件和移进来的文件不受影响，要用“对已有文件应用”。不是规则打的标签（在网页、挂载、命令行或别的程序里打的）规则不会去改。目录被删除后规则不会跟着消失，而是列在这里等你处理；同名目录重建后不会自动接回。删除规则不会去掉它打过的标签。</Note>
+            {p.newFileRules.length === 0 && <span className="muted">还没有目录设新文件规则。在文件页选中一个目录，点“新文件规则…”。</span>}
             {live.map(rulesOf)}
             {orphans.length > 0 && orphans.length <= ORPHANS_SHOWN && orphans.map(rulesOf)}
             {orphans.length > ORPHANS_SHOWN && (
@@ -354,7 +349,6 @@ export function PolicyView(p: PolicyViewProps) {
             )}
           </div>
         </Card>
-        )}
       </div>
     </div>
   )

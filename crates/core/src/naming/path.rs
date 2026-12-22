@@ -114,7 +114,7 @@ pub fn files_of_blobs(
 }
 
 /// 目录 `parent` 里名为 `name` 的那一项的完整路径；往上走不到根目录时没有。
-fn path_to(c: &Connection, parent: Ino, name: &str) -> Result<Option<String>, FsError> {
+pub(crate) fn path_to(c: &Connection, parent: Ino, name: &str) -> Result<Option<String>, FsError> {
     let mut parts = vec![name.to_string()];
     let mut cur = parent;
     while cur != ROOT {

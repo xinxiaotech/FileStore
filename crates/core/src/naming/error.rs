@@ -18,6 +18,11 @@ pub enum FsError {
     NameTooLong,
     /// 扩展属性不存在。
     NoAttr,
+    /// 用户写的内容不合要求（例如新文件规则、标签的写法）。内容是给用户看的说明，显示时不加
+    /// 前缀。
+    Rejected(String),
+    /// 用编号等指名的东西不存在（例如没有这个编号的新文件规则）。内容是给用户看的说明。
+    NoSuch(String),
     Data(DataError),
     Meta(String),
 }
@@ -36,6 +41,8 @@ impl FsError {
             Self::Invalid => 22,
             Self::NameTooLong => 36,
             Self::NoAttr => 61,
+            Self::Rejected(_) => 22,
+            Self::NoSuch(_) => 2,
             // 未刷出的数据太多，暂时不接受写入：对应“空间不足”。
             Self::Data(DataError::BufferFull) => 28,
             // 凑不够保底份数，缺的只是空间。
@@ -58,6 +65,7 @@ impl fmt::Display for FsError {
             Self::Invalid => write!(f, "参数无效"),
             Self::NameTooLong => write!(f, "名字或目标过长"),
             Self::NoAttr => write!(f, "扩展属性不存在"),
+            Self::Rejected(m) | Self::NoSuch(m) => write!(f, "{m}"),
             Self::Data(e) => write!(f, "数据层错误：{e}"),
             Self::Meta(m) => write!(f, "元数据库错误：{m}"),
         }
@@ -65,6 +73,16 @@ impl fmt::Display for FsError {
 }
 
 impl std::error::Error for FsError {}
+
+impl FsError {
+    /// 核对用户写的内容时数据层给的“不合要求”算作 [`FsError::Rejected`]，别的照旧。
+    pub(crate) fn rejected(e: DataError) -> Self {
+        match e {
+            DataError::Invalid(m) => FsError::Rejected(m),
+            other => FsError::Data(other),
+        }
+    }
+}
 
 impl From<DataError> for FsError {
     fn from(e: DataError) -> Self {

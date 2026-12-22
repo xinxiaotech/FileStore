@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { MovePicker } from '../model/fileOps'
 import type { FileTag } from '../model/files'
 import type { NewFileRules } from '../model/policy'
 import type { Tag } from '../model/tag'
@@ -27,15 +28,8 @@ export function EditFileTagsDialog(p: { name: string; fileTags: FileTag[]; onCan
   )
 }
 
-/** 把第 i 项和它前面（by = -1）或后面（by = 1）的一项对调。 */
-function move<T>(xs: T[], i: number, by: -1 | 1): T[] {
-  const ys = [...xs]
-  ;[ys[i], ys[i + by]] = [ys[i + by], ys[i]]
-  return ys
-}
-
-/** 编辑一个目录的新文件规则。保存不改动已有的文件；thenApply：保存后进入“对已有文件应用”的确认页。 */
-export function NewFileRulesDialog(p: { rules: NewFileRules; taggedFiles: number; onCancel: () => void; onSave: (rules: { extensions: string; fileTags: Tag[] }[], thenApply: boolean) => void }) {
+/** 编辑一个目录的新文件规则。保存不改动已有的文件；thenApply：保存后进入“对已有文件应用”的确认页。error：上次保存没成的原因。 */
+export function NewFileRulesDialog(p: { rules: NewFileRules; taggedFiles: number; error?: string; onCancel: () => void; onSave: (rules: { extensions: string; fileTags: Tag[] }[], thenApply: boolean) => void }) {
   const [rows, setRows] = useState(p.rules.rules.map((r) => ({ extensions: r.extensions, fileTags: r.fileTags })))
   const edit = (i: number, patch: { extensions?: string; fileTags?: Tag[] }) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   return (
@@ -53,22 +47,61 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; taggedFiles: number
         <div className="stack rule-block" key={i} style={{ gap: 10 }}>
           <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
             <div style={{ flex: 1 }}><Field label={`第 ${i + 1} 条 · 扩展名`} mono value={r.extensions} onChange={(v) => edit(i, { extensions: v })} placeholder="留空：其他所有文件" /></div>
-            <button type="button" className="btn" aria-label={`第 ${i + 1} 条上移`} disabled={i === 0} onClick={() => setRows(move(rows, i, -1))}>↑</button>
-            <button type="button" className="btn" aria-label={`第 ${i + 1} 条下移`} disabled={i === rows.length - 1} onClick={() => setRows(move(rows, i, 1))}>↓</button>
             <button type="button" className="btn" aria-label={`删除第 ${i + 1} 条`} onClick={() => setRows(rows.filter((_, j) => j !== i))}>删除这条</button>
           </div>
           <TagsField label="自动加的标签" name={`第 ${i + 1} 条自动加的标签`} tags={r.fileTags} onChange={(v) => edit(i, { fileTags: v })} valueOptional />
         </div>
       ))}
       <div><button type="button" className="btn small" onClick={() => setRows([...rows, { extensions: '', fileTags: [] }])}>＋ 添加一条规则</button></div>
+      {p.error && <Note kind="bad">{p.error}</Note>}
       <Note kind="info">
         <ul className="note-list">
-          <li>在这个目录及其子目录里新建的普通文件，按第一条符合的规则加标签（↑↓ 调整先后）；带扩展名的总是先于“其他所有文件”。</li>
+          <li>在这个目录及其子目录里新建的普通文件，扩展名写在哪一条里就按哪一条加标签；哪条都没写到的，按扩展名留空的那条（“其他所有文件”，至多一条）。同一个扩展名只能写在一条里，所以各条的先后不影响结果。</li>
           <li>子目录另有规则时，同一个键以子目录的为准。</li>
           <li>规则只在文件新建时打一次标签，之后改名、移动都不会再算。例如先写成 <span className="mono">电影.mkv.part</span>、完成后才改名的下载，<span className="mono">.mkv</span> 的规则不会命中；从别的目录移进来的文件也不会得到这里的标签。</li>
-          <li>{`保存不改动已有的文件。其中 ${p.taggedFiles.toLocaleString()} 个带着这里的规则以前打的标签；要按新规则重算或补上，用“保存并对已有文件应用…”，在确认页里查看和挑选。`}</li>
+          <li>把各条都删掉再保存，就是去掉这个目录的规则；它打过的标签保留，来源显示为“规则已删除”。</li>
+          <li>{`保存不改动已有的文件。${p.taggedFiles > 0 ? `其中 ${p.taggedFiles.toLocaleString()} 个带着这里的规则以前打的标签；` : ''}要按新规则重算或补上，用“保存并对已有文件应用…”，在确认页里查看和挑选。`}</li>
         </ul>
       </Note>
+    </Dialog>
+  )
+}
+
+/**
+ * 把一条失效的规则（目录已删除）重新设到另一个目录上：在文件系统里选一个目录。
+ * taken：当前看的目录已经有自己的规则，不能再设。
+ */
+export function ReattachRulesDialog(p: { rules: NewFileRules; picker: MovePicker; taken?: boolean; error?: string; onOpen: (dir: string) => void; onUp: () => void; onCancel: () => void; onAttach: () => void }) {
+  const here = '/' + p.picker.path.join('/')
+  return (
+    <Dialog
+      title={`把“${p.rules.dir}”的规则重新设到别的目录`}
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn primary" disabled={p.taken} onClick={p.onAttach}>{`设到 ${here}`}</button>
+        </>
+      }
+    >
+      <span className="muted">{`原来的目录 ${p.rules.dir} 已删除。选一个目录：`}</span>
+      <div className="picker">
+        <div className="picker-head">
+          <span className="mono">{here}</span>
+          <button type="button" className="btn small" onClick={p.onUp} disabled={p.picker.path.length === 0}>上一级</button>
+        </div>
+        <ul aria-label={`${here} 里的目录`}>
+          {p.picker.dirs.length === 0 && <li className="muted">没有子目录</li>}
+          {p.picker.dirs.map((d) => (
+            <li key={d}>
+              <span className="mono">{d}</span>
+              <button type="button" className="btn small" aria-label={`打开 ${d}`} onClick={() => p.onOpen(d)}>打开</button>
+            </li>
+          ))}
+        </ul>
+      </div>
+      {p.taken && <span className="muted">{`${here} 已经有自己的新文件规则，换一个目录，或者先去改那里的规则。`}</span>}
+      {p.error && <Note kind="bad">{p.error}</Note>}
+      <span className="muted">设好后，在这个目录及其子目录里新建的文件按这些规则打标签。已有的文件不变，要按规则补上，用“对已有文件应用”。</span>
     </Dialog>
   )
 }

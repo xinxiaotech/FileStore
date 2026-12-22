@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { ApiError, errorText } from '../api'
 import { getPolicy, previewChange, saveChange, type ApiParts, type ApiPolicy, type ApiPreview, type PolicyChange } from '../api/policy'
 import { useApp } from '../app'
-import { notImplemented } from '../components/notImplemented'
+import { attachRules, deleteRules, listRules } from '../api/rules'
+import { listDir } from '../api/files'
+import { Overlay } from '../components/Overlay'
 import { size } from '../format'
 import { useLoad } from '../hooks'
 import type { LocationInfo } from '../model/location'
@@ -11,6 +13,10 @@ import { tagsText } from '../model/tag'
 import { durationText, type Duration } from '../model/units'
 import { LoadFailed, Loading } from '../views/parts'
 import { PolicyView, type RequirementPart } from '../views/PolicyView'
+import { ReattachRulesDialog } from '../views/FileTagDialogs'
+import type { NewFileRules } from '../model/policy'
+import type { MovePicker } from '../model/fileOps'
+import { openApply, useRuleEditor } from './rulesOps'
 
 const DAY = 24 * 3600
 
@@ -166,6 +172,10 @@ export function PolicyPage() {
   const [req, setReq] = useState<{ id?: number; d: ReplicaRequirement; fillsIn?: RequirementPart }>()
   const [pending, setPending] = useState<{ title: string; change: PolicyChange; version: string; preview?: PolicyPreview; error?: string }>()
   const [saving, setSaving] = useState(false)
+  const rules = useLoad(listRules, [], 10_000)
+  const ruleEditor = useRuleEditor(rules.reload)
+  // 正在重新设到别的目录的失效规则，和选目录的状态。
+  const [reattach, setReattach] = useState<{ rules: NewFileRules; picker: MovePicker; taken?: boolean; error?: string }>()
 
   const data = policy.data
   const name = (id: number) => data?.requirements.find((r) => r.id === id)?.name ?? `（不存在的副本要求 ${id}）`
@@ -198,6 +208,39 @@ export function PolicyPage() {
 
   if (!data) {
     return <div className="fs">{policy.error ? <LoadFailed what="放置策略" error={policy.error} onRetry={policy.reload} /> : <Loading what="放置策略" />}</div>
+  }
+  if (!rules.data) {
+    return <div className="fs">{rules.error ? <LoadFailed what="新文件规则" error={rules.error} onRetry={rules.reload} /> : <Loading what="新文件规则" />}</div>
+  }
+  const ruleList = rules.data
+
+  /** 选目录：列出 path 里的子目录，并看它是否已经有自己的规则。 */
+  const openPicker = (r: NewFileRules, path: string[]) => {
+    const at = '/' + path.join('/')
+    listDir(path).then(
+      (l) => {
+        const picker = { path, dirs: l.entries.filter((e) => e.kind === 'dir').map((e) => e.name) }
+        const taken = ruleList.some((x) => x.rules.orphanedAt === undefined && x.rules.dir === at)
+        setReattach((cur) => (cur?.rules.id === r.id ? { ...cur, picker, taken, error: undefined } : cur))
+      },
+      (e: unknown) => app.notify('bad', `读取 ${at} 失败：${errorText(e)}`),
+    )
+  }
+  const attach = () => {
+    if (!reattach || saving) return
+    const at = '/' + reattach.picker.path.join('/')
+    const r = reattach.rules
+    setSaving(true)
+    attachRules(r.id, at)
+      .then(
+        () => {
+          setReattach(undefined)
+          app.notify('ok', `已把原来 ${r.dir} 的新文件规则设到 ${at}。已有的文件不变，要按规则补上，用“对已有文件应用”。`)
+          rules.reload()
+        },
+        (e: unknown) => setReattach((cur) => cur && { ...cur, error: errorText(e) }),
+      )
+      .finally(() => setSaving(false))
   }
 
   const fsParts = summary(data.fsLevel, name)
@@ -272,9 +315,9 @@ export function PolicyPage() {
   const reqNotes: DraftNote[] | undefined = reqPreview?.error ? [{ kind: 'bad', text: reqPreview.error }] : undefined
   const editing = draft?.target
   const pendingView: PendingChange | undefined = pending && { title: pending.title, preview: pending.preview, error: pending.error }
-  const noRules = () => notImplemented('新文件规则', { reason: '属于第二阶段，后端还没有。', alternative: '在文件详情里给文件打标签，或经挂载以扩展属性 user.filestore.tag.<键> 打标签。' })
 
   return (
+    <>
     <PolicyView
       bindings={bindings}
       fsLevel={fsLevel}
@@ -346,10 +389,42 @@ export function PolicyPage() {
             }
           : undefined
       }
-      onEditRules={noRules}
-      onApplyRules={noRules}
-      onDeleteRules={noRules}
-      onReattachRules={noRules}
+      newFileRules={ruleList.map((r) => r.rules)}
+      onEditRules={(r) => ruleEditor.edit(r.dir, ruleList.find((x) => x.rules.id === r.id))}
+      onApplyRules={(r) => openApply(r.dir)}
+      onDeleteRules={(r) => {
+        if (saving) return
+        setSaving(true)
+        deleteRules(r.id)
+          .then(
+            (n) => {
+              app.notify('ok', `已删除原来 ${r.dir} 的新文件规则。` + (n > 0 ? `${n.toLocaleString()} 个文件带着它打的标签，标签保留，来源显示为“规则已删除”。` : ''))
+              rules.reload()
+            },
+            (e: unknown) => app.notify('bad', `删除规则失败：${errorText(e)}`),
+          )
+          .finally(() => setSaving(false))
+      }}
+      onReattachRules={(r) => {
+        setReattach({ rules: r, picker: { path: [], dirs: [] } })
+        openPicker(r, [])
+      }}
     />
+    {ruleEditor.dialogs}
+    {reattach && (
+      <Overlay onClose={() => setReattach(undefined)}>
+        <ReattachRulesDialog
+          rules={reattach.rules}
+          picker={reattach.picker}
+          taken={reattach.taken}
+          error={reattach.error}
+          onOpen={(d) => openPicker(reattach.rules, [...reattach.picker.path, d])}
+          onUp={() => openPicker(reattach.rules, reattach.picker.path.slice(0, -1))}
+          onCancel={() => setReattach(undefined)}
+          onAttach={attach}
+        />
+      </Overlay>
+    )}
+    </>
   )
 }

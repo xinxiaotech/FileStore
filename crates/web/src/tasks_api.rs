@@ -9,11 +9,15 @@ use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, json, need_post, ok, param};
 
 /// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
-/// 核对只由常驻进程发起。
+/// 核对只由常驻进程发起；对已有文件应用新文件规则要先列出改动、带着挑选开始，走
+/// `/api/rules/apply/plan` 和 `/api/rules/apply/start`。
 pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     match Kind::parse(param(req, "task")?) {
         Some(Kind::ResumeRepair) => Err(bad("照常修复要指定存储位置，用 /api/repair/resume")),
         Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由常驻进程自己发起")),
+        Some(Kind::ApplyRules) => Err(bad(
+            "对已有文件应用新文件规则要先列出改动再挑选开始，用 /api/rules/apply/plan 和 /api/rules/apply/start",
+        )),
         Some(k) => Ok(k),
         None => Err(bad("未知任务")),
     }

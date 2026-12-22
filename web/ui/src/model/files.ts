@@ -86,6 +86,8 @@ export interface FileTag {
   note: string
   /** 打这个标签的规则已被删除；标签保留，sourceName 仍是规则原来设在的目录。 */
   ruleDeleted?: boolean
+  /** 打这个标签的规则还在，但它设在的目录已被删除（规则已失效）；sourceName 是那个目录最后的路径。 */
+  ruleOrphaned?: boolean
 }
 
 /** 策略的一个部分现在用的值，以及它来自哪里。 */

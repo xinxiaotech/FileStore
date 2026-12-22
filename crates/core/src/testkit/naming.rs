@@ -557,6 +557,18 @@ fn model_rename(
             (true, true) if !m.children(d).is_empty() => return Err(FsError::NotEmpty),
             _ => {}
         }
+        // 普通文件改名覆盖普通文件：被覆盖的文件的标签留给改过来的文件，改过来的文件自己的
+        // （这里都是非规则的）标签同一个键以它为准。
+        let is_file = |i: Ino| matches!(m.nodes.get(&i), Some(MNode::File { .. }));
+        if is_file(src) && is_file(d) {
+            let mut merged = m.tags.get(&d).cloned().unwrap_or_default();
+            merged.extend(m.tags.get(&src).cloned().unwrap_or_default());
+            if merged.is_empty() {
+                m.tags.remove(&src);
+            } else {
+                m.tags.insert(src, merged);
+            }
+        }
         m.children_mut(dd).remove(dn);
     }
     m.children_mut(sd).remove(sn);
@@ -1187,7 +1199,6 @@ fn the_admin_context_follows_the_owner_of_the_root_directory() {
 
 #[test]
 fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
-    use crate::data::DataError;
     use crate::naming::{Entry, TagOrigin};
     let w = World::new();
     let root = Ctx::root();
@@ -1234,7 +1245,7 @@ fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
     ] {
         assert!(matches!(
             w.fs.set_tag(&root, f, k, v, XattrFlag::Any, &cli),
-            Err(FsError::Data(DataError::Invalid(_)))
+            Err(FsError::Rejected(_))
         ));
     }
     // 目录也能打标签，但不影响放置。

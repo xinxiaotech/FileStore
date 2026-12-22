@@ -9,7 +9,7 @@ use filestore_core::data::{
 };
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Ctx, Entry, Fs, Ino, Kind, RenameFlags, TagOrigin};
+use filestore_core::naming::{Attr, Ctx, Entry, Fs, Ino, Kind, RenameFlags, RuleTag, TagOrigin};
 use filestore_core::placement::Count;
 use filestore_core::storage::LocationId;
 
@@ -365,6 +365,15 @@ fn tags_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
                     ("source_name", json::string(&t.source.name)),
                     ("note", json::string(&t.source.note)),
                     ("at", t.source.at.0.to_string()),
+                    ("by_rule", t.source.rule.is_some().to_string()),
+                    (
+                        "rule_state",
+                        json::opt_string(t.source.rule.map(|r| match r {
+                            RuleTag::Live(_) => "live",
+                            RuleTag::Orphaned(_) => "orphaned",
+                            RuleTag::Deleted => "deleted",
+                        })),
+                    ),
                 ])
             })
             .collect(),
@@ -835,7 +844,10 @@ pub(crate) fn upload(svc: &Services, req: &mut Request) -> R {
         _ => {}
     }
     let tmp = format!(".upload-{:016x}", crate::dav::rand_u64());
-    let a = fs.create(&ctx, dir, &tmp, 0o644, 0o022).map_err(fs_err)?;
+    // 新文件规则按最终的名字算；覆盖时改名留下原文件的标签。
+    let a = fs
+        .create_as(&ctx, dir, &tmp, &name, 0o644, 0o022)
+        .map_err(fs_err)?;
     let written = fs
         .open(&ctx, a.ino, false, true)
         .map_err(|e| e.to_string())

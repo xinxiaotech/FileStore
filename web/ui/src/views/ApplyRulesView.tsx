@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { dateTime, size } from '../format'
-import { APPLY_GROUPS, changeText, type ApplyDir, type ApplyGroupId, type ApplyRulesData } from '../model/applyRules'
+import { APPLY_GROUPS, changeText, shownWhenEmpty, type ApplyDir, type ApplyGroupId, type ApplyRulesData } from '../model/applyRules'
 import { Card, Chip, Kv, Note, PageHead } from './parts'
 
 export interface ApplyRulesViewProps {
@@ -34,6 +34,7 @@ export function ApplyRulesView({ data: d, expanded, onGroup, onDir, onFile, onEx
   }
   const anyOn = APPLY_GROUPS.some((g) => count(g.id).on > 0)
   const nothing = APPLY_GROUPS.every((g) => count(g.id).of === 0)
+  const groups = APPLY_GROUPS.filter((g) => shownWhenEmpty(g.id) || count(g.id).of > 0)
   return (
     <div className="fs">
       <p style={{ margin: '0 0 8px' }}><a href="#back" onClick={(e) => { e.preventDefault(); onBack() }}>← 返回放置策略</a></p>
@@ -42,6 +43,11 @@ export function ApplyRulesView({ data: d, expanded, onGroup, onDir, onFile, onEx
         lead={`按 ${d.dir} 及上级目录的新文件规则，重算这里已有的 ${d.fileTotal.toLocaleString()} 个普通文件的标签。先看会改什么，取消不想要的，再开始。`}
       />
       <div className="stack">
+        {d.uploading.length > 0 && (
+          <Note kind="info">
+            {`另有 ${d.uploading.length.toLocaleString()} 个文件正在上传，没有算：${d.uploading.slice(0, 5).join('、')}${d.uploading.length > 5 ? ' 等' : ''}。它们建的时候已经按上传完的名字打了规则标签。`}
+          </Note>
+        )}
         {nothing ? (
           <Card>
             <p style={{ margin: 0 }}>没有要改的：这里的文件带着的标签和现在的规则给的一致。</p>
@@ -53,7 +59,7 @@ export function ApplyRulesView({ data: d, expanded, onGroup, onDir, onFile, onEx
                 <Kv
                   label={170}
                   rows={[
-                    ...APPLY_GROUPS.map((g): [string, string] => {
+                    ...groups.map((g): [string, string] => {
                       const c = count(g.id)
                       return [g.title, c.of === 0 ? '没有' : `${c.on.toLocaleString()} / ${c.of.toLocaleString()} 个文件`]
                     }),
@@ -69,12 +75,13 @@ export function ApplyRulesView({ data: d, expanded, onGroup, onDir, onFile, onEx
                     ],
                   ]}
                 />
+                {d.impact?.notes?.map((n) => <Note kind="warn" key={n}>{n}</Note>)}
                 <Note kind="info">
                   {`改动按 ${dateTime(d.computedAt)} 的规则和标签算出。开始后作为后台任务执行，会对选中的文件重新算一遍，结果和这里列出的不同的文件跳过，在结果里列出。取消的选择只对这一次有效。`}
                 </Note>
               </div>
             </Card>
-            {APPLY_GROUPS.map((g) => {
+            {groups.map((g) => {
               const group = d.groups.find((x) => x.id === g.id)
               const c = count(g.id)
               return (

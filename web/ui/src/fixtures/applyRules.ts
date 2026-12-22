@@ -16,7 +16,7 @@ function dir(path: string, fileCount: number, changes: FileTagChange[], on: bool
   return { path, fileCount, onCount: on ? fileCount : 0, changes, files: listed }
 }
 
-/** /录播 的规则改过（.ts、.flv 的“类型”从“录像”改成“原始录像”），又有一批从别处移进来的文件。 */
+/** /录播 的规则改过（.ts、.flv 的“类型”从“录像”改成“原始录像”），又有一批从别处移进来的文件，还有两个在 /精选 下另有硬链接的。 */
 const recordingGroups: ApplyGroup[] = [
   {
     id: 'add',
@@ -35,11 +35,14 @@ const recordingGroups: ApplyGroup[] = [
       dir('直播回放', 3, [{ key: '重要度', from: '低', to: '高' }], false),
     ],
   },
+  // 这两个文件另有硬链接在 /精选 下，那里的规则给的“类型”是“精选”。
+  { id: 'links', dirs: [dir('2024', 2, [{ key: '类型', from: '精选', to: '原始录像' }], false, files(2, '2024-05 直播', '.ts', [{ key: '类型', from: '精选', to: '原始录像' }], false))] },
 ]
 
 export const applyRecordings: ApplyRulesData = {
   dir: '/录播',
   fileTotal: 6872,
+  uploading: ['2024/2024-12 直播.ts'],
   computedAt: Date.UTC(2026, 11, 15, 9, 30),
   groups: recordingGroups,
   impact: impactOf(recordingGroups),
@@ -49,6 +52,7 @@ export const applyRecordings: ApplyRulesData = {
 export const applyNothing: ApplyRulesData = {
   dir: '/照片',
   fileTotal: 16192,
+  uploading: [],
   computedAt: Date.UTC(2026, 11, 15, 9, 30),
   groups: APPLY_GROUPS.map((g) => ({ id: g.id, dirs: [] })),
   impact: { files: 0, copyBytes: 0, moves: [] },

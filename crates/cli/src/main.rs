@@ -18,6 +18,7 @@ mod mounts;
 mod open;
 mod policy_cmd;
 mod remote;
+mod rules_cmd;
 mod serve;
 
 use clap::Parser;

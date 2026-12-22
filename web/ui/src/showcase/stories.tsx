@@ -244,7 +244,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         fsLevel={now ? fsLevelNow : fsLevel}
         replicaRequirements={reqs}
         focusRequirement={focus}
-        newFileRules={now ? undefined : rules ?? newFileRules}
+        newFileRules={rules ?? newFileRules}
         pending={pending?.change}
         onConfirmPending={() => { pending?.apply(); setPending(undefined); setLast(`确认：${pending?.change.title}`) }}
         onCancelPending={() => { setPending(undefined); setLast('取消') }}
@@ -279,10 +279,10 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         }}
         onCancelReplicaRequirement={() => { setEditing(undefined); setFillsIn(undefined); setLast('取消') }}
         onDeleteReplicaRequirement={editing && reqs.some((x) => x.name === editing.name) ? () => { setEditing(undefined); setLast(`删除副本要求 ${editing.name}`) } : undefined}
-        onEditRules={(dir) => setLast(`编辑 ${dir} 的新文件规则`)}
-        onApplyRules={(dir) => setLast(`对 ${dir} 里已有的文件应用`)}
-        onDeleteRules={(dir) => setLast(`删除失效的规则 ${dir}`)}
-        onReattachRules={(dir) => setLast(`把 ${dir} 的规则重新设到别的目录`)}
+        onEditRules={(r) => setLast(`编辑 ${r.dir} 的新文件规则`)}
+        onApplyRules={(r) => setLast(`对 ${r.dir} 里已有的文件应用`)}
+        onDeleteRules={(r) => setLast(`删除失效的规则 ${r.dir}`)}
+        onReattachRules={(r) => setLast(`把 ${r.dir} 的规则重新设到别的目录（先弹出选目录的对话框）`)}
       />
     </Framed>
   )

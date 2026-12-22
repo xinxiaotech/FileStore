@@ -230,7 +230,7 @@ export function FileTagsBlock({ d, sources }: { d: FileDetail; sources?: boolean
   const fileTags = [...(d.fileTags ?? [])].sort((a, b) => rank(a) - rank(b))
   const source = (l: FileTag) =>
     l.byRule
-      ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
+      ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : l.ruleOrphaned ? `规则 ${l.sourceName}（目录已删除，规则已失效）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
       : [l.entry, l.sourceName, date(l.time), l.note].filter(Boolean).join(' · ')
   return (
     <div>

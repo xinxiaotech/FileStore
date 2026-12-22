@@ -3,10 +3,12 @@
 //! 每个修改元数据的操作在一个元数据库事务里完成。加锁顺序：打开文件表的锁，然后元数据库；
 //! 不在持有元数据库连接时去取打开文件表的锁。
 
+mod apply;
 mod error;
 mod ops;
 pub mod path;
 mod policy;
+mod rules;
 mod tags;
 
 use std::collections::HashMap;
@@ -18,8 +20,15 @@ use crate::clock::{Clock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer};
 use crate::meta::Meta;
 
+pub use apply::{
+    ApplyGroup, ApplyItem, ApplyOutcome, ApplyPlan, ApplyReport, Selection, TagChange,
+};
 pub use policy::TagPolicy;
-pub use tags::{Entry, FileTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
+pub use rules::{
+    NewFileRule, RuleCounts, RuleId, RuleLine, check_lines, extension_of, extensions_text,
+    parse_extensions, parse_rule_tags,
+};
+pub use tags::{Entry, FileTag, RuleTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
 
 pub use error::FsError;
 
@@ -323,6 +332,10 @@ pub struct Fs {
     pub(crate) data: Arc<DataLayer>,
     pub(crate) clock: Arc<dyn Clock>,
     open: Mutex<HashMap<Ino, OpenState>>,
+    /// 正在上传的文件：网页上传、WebDAV 写入先写成临时名，写完再改名为最终的名字。记着临时
+    /// 文件的 inode → （所在目录，最终的名字），在建它的事务里记下，改名或删除它的事务里去掉。
+    /// 只在内存里：进程重启后，没写完的临时文件就只是普通文件。
+    pub(crate) uploads: Mutex<HashMap<Ino, (Ino, String)>>,
 }
 
 impl Fs {
@@ -338,6 +351,7 @@ impl Fs {
             data,
             clock,
             open: Mutex::default(),
+            uploads: Mutex::default(),
         };
         fs.purge_orphans()?;
         Ok(fs)

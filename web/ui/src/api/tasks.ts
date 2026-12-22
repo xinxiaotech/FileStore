@@ -4,8 +4,17 @@ import { checkEveryQuery, toCheckEvery } from './locations'
 import { span } from '../format'
 import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
-/** 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact'
+/**
+ * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
+ * apply-rules（对已有文件应用新文件规则）在它的确认页里开始。
+ */
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules'
+
+/**
+ * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，
+ * 这样切到别的页面再回来仍然会报告；别处（另一个网页、脚本）开始的任务只在列表和事件里看得到。
+ */
+export const startedHere = new Set<number>()
 
 /** 谁发起的：manual 手动开始（网页、接口），auto 常驻进程自己发起（定期，或存储位置状态变化时）。 */
 export type TaskOrigin = 'manual' | 'auto'
@@ -151,11 +160,11 @@ export const pauseTask = (id: number, paused: boolean) => post('/api/tasks/pause
 /** 暂停或继续所有进行中的任务。 */
 export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', paused ? { paused: 1 } : {})
 
-/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和淘汰缓存不能限速。 */
+/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收、淘汰缓存和对已有文件应用新文件规则不能限速。 */
 export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
 
-/** 能限速的任务：读写数据的。回收和淘汰缓存只删东西。 */
-export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'evict'
+/** 能限速的任务：读写数据的。回收和淘汰缓存只删东西，对已有文件应用新文件规则只改标签。 */
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'evict' && task !== 'apply-rules'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')
