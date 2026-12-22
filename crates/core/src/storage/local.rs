@@ -1090,7 +1090,6 @@ mod tests {
             incoming.join("filestore-snapshot.20261222"),
             incoming.join(format!("{}.20261222", "ab".repeat(16))),
             incoming.join(format!("filestore-backup.{}", "0a".repeat(16))),
-            incoming.join(format!("filestore-object.{}", "0A".repeat(16))),
         ];
         for p in ours.iter().chain(&theirs) {
             fs::write(p, b"half written").unwrap();
@@ -1102,6 +1101,11 @@ mod tests {
             assert!(p.exists(), "删掉了 {}", p.display());
         }
         assert!(ours.iter().all(|p| !p.exists()));
+        // 大写的也不认。只比名字：macOS 和 Windows 的文件名不分大小写，放不下只差大小写的两个文件。
+        assert!(!is_temp_name(&format!(
+            "filestore-object.{}",
+            "0A".repeat(16)
+        )));
     }
 
     /// 写入时用的名字就是清理认的名字：写到一半崩溃留下的才清得掉。
