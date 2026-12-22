@@ -273,22 +273,46 @@ impl RecoveryHold {
         (self.since_ms > 0).then_some(self.since_ms)
     }
 
-    /// 给人看的说明：为什么保护着，怎样结束。`name` 给出存储位置的名字。
-    pub fn describe(&self, name: impl Fn(LocationId) -> String) -> String {
+    /// 给人看的说明：为什么保护着，怎样结束。没查到的里面，还没有启用的另外说：接着也不在那里找。
+    pub fn describe(&self, records: &[crate::locations::LocationRecord]) -> String {
         let from = self.origin.label();
-        match &self.checked {
-            None => format!(
+        let Some(c) = &self.checked else {
+            return format!(
                 "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
-            ),
-            Some(c) => format!(
-                "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}（没有接入、离线，或者有副本读不出来）。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。把它们接上再启动 serve 或 mount，会自己再检查一次；确定不等它们了，运行 maintain lift-recovery-hold",
-                c.missing
-                    .iter()
-                    .map(|l| name(*l))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ),
+            );
+        };
+        let record = |id: &LocationId| records.iter().find(|r| r.id == *id);
+        let pending = |id: &&LocationId| {
+            record(id).is_some_and(|r| r.desired == crate::placement::DesiredState::Pending)
+        };
+        let names = |ids: &[&LocationId]| {
+            let names = ids
+                .iter()
+                .map(|id| record(id).map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone()));
+            names.collect::<Vec<String>>().join("、")
+        };
+        let (unused, absent): (Vec<_>, Vec<_>) = c.missing.iter().partition(pending);
+        let mut unchecked = Vec::new();
+        let mut then = Vec::new();
+        if !absent.is_empty() {
+            unchecked.push(format!(
+                "{}（没有接入、离线，或者有副本读不出来）",
+                names(&absent)
+            ));
+            then.push("把没有接入的接上再启动 serve 或 mount".to_string());
         }
+        if !unused.is_empty() {
+            unchecked.push(format!(
+                "{}（还没有启用，启用之前不在那里找）",
+                names(&unused)
+            ));
+            then.push("把还没有启用的启用（location set 名字 --desired enabled）".to_string());
+        }
+        format!(
+            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。{}，运行着的 serve 或 mount 会自己再检查一次；确定不等它们了，运行 maintain lift-recovery-hold",
+            unchecked.join("；"),
+            then.join("，")
+        )
     }
 }
 

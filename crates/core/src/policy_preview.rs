@@ -529,11 +529,13 @@ fn conflicts(
         let plan = crate::placement::plan(p, &ideal, &[]);
         for (clause, cp) in p.expected_placement.iter().zip(&plan.clauses) {
             if cp.no_match || cp.assigned < cp.needed {
+                let hint = policy_store::pending_hint([&clause.selector], locations);
                 let text = format!(
-                    "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份",
+                    "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份{}{hint}",
                     policy_store::clause_text(clause, &locations.into()),
                     cp.needed,
-                    if cp.no_match { 0 } else { cp.assigned }
+                    if cp.no_match { 0 } else { cp.assigned },
+                    if hint.is_empty() { "" } else { "。" }
                 );
                 if !out.conflicts.contains(&text) {
                     out.conflicts.push(text);

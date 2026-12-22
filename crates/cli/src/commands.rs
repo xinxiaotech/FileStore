@@ -1217,12 +1217,7 @@ pub(crate) fn hold_text(meta: &Meta) -> Result<Option<String>, Failure> {
         return Ok(None);
     };
     let records = locations::list(meta).map_err(|e| e.to_string())?;
-    Ok(Some(h.describe(|id| {
-        records
-            .iter()
-            .find(|r| r.id == id)
-            .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
-    })))
+    Ok(Some(h.describe(&records)))
 }
 
 /// 多久以前，给人看的说法。
@@ -1522,11 +1517,21 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             if v.under_replicated_count > 0 {
                 // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
                 let policy = policy_store::get(&o.meta).map_err(|e| e.to_string())?;
-                let ideal = by_configuration(&o.live.locations());
+                let locations = o.live.locations();
+                let ideal = by_configuration(&locations);
                 let how = if plan(&policy, &ideal, &[]).full() {
-                    "运行 maintain reconcile（存储位置都在线时才补得了）"
+                    "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
                 } else {
-                    "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                    let selectors = policy.expected_placement.iter().map(|c| &c.selector);
+                    let hint = policy_store::pending_hint(selectors, &locations);
+                    let how = if hint.is_empty() {
+                        "先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                    } else {
+                        &hint
+                    };
+                    format!(
+                        "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：{how}"
+                    )
                 };
                 todo.push(format!(
                     "{} 个 object 的副本不足：{how}",

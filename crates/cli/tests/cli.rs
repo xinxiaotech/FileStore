@@ -1241,6 +1241,28 @@ fn maintain_status_points_at_what_needs_doing() {
     add("d2");
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("副本不足：运行 maintain reconcile"), "{s}");
+    // 只差启用：说出是哪一个，不叫人再加一个。
+    let sql = |desired: &str| {
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        let sql = format!("UPDATE location SET desired='{desired}' WHERE name='d2'");
+        meta.with(|c| Ok(c.execute_batch(&sql)?)).unwrap();
+    };
+    sql("pending");
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(
+        s.contains("补不齐：符合条件的存储位置 d2 还没有启用") && !s.contains("添加符合条件"),
+        "{s}"
+    );
+    let s = ok(
+        &db,
+        &["fs", "policy", "--min-copies", "2", "--dry-run"],
+        None,
+    );
+    assert!(
+        s.contains("写入会失败。符合条件的存储位置 d2 还没有启用"),
+        "{s}"
+    );
+    sql("enabled");
     ok(&db, &["maintain", "reconcile"], None);
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("没有待处理的事"), "{s}");

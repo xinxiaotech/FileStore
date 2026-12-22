@@ -1724,6 +1724,26 @@ pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     Ok(s)
 }
 
+/// 符合 `selectors` 之一、只差启用的存储位置叫什么，和怎样启用；没有时是空的。凑不满多半是忘了启用。
+pub fn pending_hint<'a>(
+    selectors: impl IntoIterator<Item = &'a Selector>,
+    locations: &[LocationInfo],
+) -> String {
+    let selectors: Vec<&Selector> = selectors.into_iter().collect();
+    let names: Vec<&str> = locations
+        .iter()
+        .filter(|l| l.desired == DesiredState::Pending && selectors.iter().any(|s| s.matches(l)))
+        .map(|l| l.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "符合条件的存储位置 {} 还没有启用，不算在内：先启用（location set 名字 --desired enabled，或者在网页上点“启用”）。",
+        names.join("、")
+    )
+}
+
 /// 按现有的存储位置核对一个策略和备用存储位置，指出保存时就看得出的矛盾和需要知道的后果。
 ///
 /// 按配置算：存储位置都当作在线、可写、有空间，暂时的状态不算矛盾。
@@ -1786,7 +1806,8 @@ pub fn warnings(
             out.push(Warning {
                 code: "fallback_no_match",
                 text: format!(
-                    "备用存储位置 {text} 匹配到的存储位置都还没有启用：启用之前不往那里放，凑不够保底份数时写入仍会失败。"
+                    "备用存储位置 {text} 匹配到的存储位置都还没有启用：启用之前不往那里放，凑不够保底份数时写入仍会失败。{}",
+                    pending_hint([sel], locations)
                 ),
             });
         } else if removed > 0 {
@@ -1843,11 +1864,19 @@ pub fn warnings(
     } else {
         "预期位置"
     };
+    let used = policy.expected_placement.iter();
+    let used = used.chain(policy.write.cache.iter().flat_map(|c| &c.clauses));
+    let used = used.map(|c| &c.selector);
+    let hint = pending_hint(used.chain(fallback), locations);
+    let durable_hint = pending_hint(
+        policy.expected_placement.iter().map(|c| &c.selector),
+        locations,
+    );
     if with_fallback < need {
         out.push(Warning {
             code: "min_copies_unreachable",
             text: format!(
-                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}{}最多只凑得出 {with_fallback} 份：写入会失败。",
+                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}{}最多只凑得出 {with_fallback} 份：写入会失败。{hint}",
                 if fallback.is_some() {
                     "再加上备用存储位置"
                 } else {
@@ -1859,7 +1888,7 @@ pub fn warnings(
         out.push(Warning {
             code: "min_copies_needs_fallback",
             text: format!(
-                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}最多只凑得出 {} 份，缺的要靠备用存储位置补：这些副本会一直留在备用存储位置上。",
+                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}最多只凑得出 {} 份，缺的要靠备用存储位置补：这些副本会一直留在备用存储位置上。{durable_hint}",
                 targets.reachable
             ),
         });
@@ -1867,7 +1896,7 @@ pub fn warnings(
         out.push(Warning {
             code: "min_copies_needs_cache",
             text: format!(
-                "保底 {need} 份（{counted}），预期位置最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。"
+                "保底 {need} 份（{counted}），预期位置最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。{durable_hint}"
             ),
         });
     }
