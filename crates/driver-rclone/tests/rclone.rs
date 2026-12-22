@@ -130,18 +130,14 @@ fn the_rclone_driver_on_a_real_rclone() {
 
 fn keeps_the_contract(here: &Registry, path: &Path) {
     let driver = here.external("rclone").unwrap();
-    let last: Mutex<Option<Arc<ExternalStore>>> = Mutex::new(None);
-    let current = || last.lock().unwrap().clone().unwrap();
     let mut out = Vec::new();
     let good = contract::run(
-        &contract::Subject {
-            open: &|| {
-                let s = Arc::new(driver.open_store(&config(path))?);
-                *last.lock().unwrap() = Some(s.clone());
-                Ok(s)
-            },
-            crash: Some(&|| current().crash()),
-            uninit: Some(&|id| current().uninit(id)),
+        &contract::Subject::<ExternalStore> {
+            open: &|| driver.open_store(&config(path)).map(Arc::new),
+            crash: Some(ExternalStore::crash),
+            claim: Some(ExternalStore::claim_unchecked),
+            stopped: &|| false,
+            left: &Mutex::default(),
         },
         2_000_000,
         &mut |n, o| out.push((n.to_string(), o.clone())),

@@ -44,6 +44,10 @@ impl Refuse {
     pub fn mismatch() -> Self {
         Self::new("identity-mismatch", String::new())
     }
+    /// 这台机器上另一个进程在用。
+    pub fn busy() -> Self {
+        Self::new("busy", String::new())
+    }
     pub fn transient(message: String) -> Self {
         Self::new("transient", message)
     }

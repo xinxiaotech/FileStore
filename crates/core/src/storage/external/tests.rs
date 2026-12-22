@@ -214,15 +214,20 @@ fn transient(r: Result<Vec<u8>, StorageError>) -> String {
     }
 }
 
-/// 装好、启用了仓库里的例子。
-fn example(python: &str) -> Rig {
+/// 装好、启用了仓库里的例子，先按 `changes` 改掉几处。
+fn example(python: &str, changes: &[(&str, &str)]) -> Rig {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../drivers/example-dir");
     let read = |n: &str| std::fs::read_to_string(source.join(n)).unwrap();
     // 不同机器上 Python 的名字不同。
     let manifest = read("driver.json")
         .replace("[\"python3\"", &format!("[\"{python}\""))
         .replace("[\"python\"", &format!("[\"{python}\""));
-    let mut r = rig("example-dir", &manifest, &read("driver.py"));
+    let (mut manifest, mut program) = (manifest, read("driver.py"));
+    for (from, to) in changes {
+        assert!(manifest.contains(from) || program.contains(from), "{from}");
+        (manifest, program) = (manifest.replace(from, to), program.replace(from, to));
+    }
+    let mut r = rig("example-dir", &manifest, &program);
     r.registry.timing = Timing {
         pause: Duration::from_millis(50),
         ..Default::default()
@@ -237,32 +242,82 @@ fn open_example(r: &Rig, place: &Path) -> ExternalStore {
     driver.open_store(&config).unwrap()
 }
 
+type Outcomes = Vec<(String, contract::Outcome)>;
+
+/// 有一项不对就不再做后面的：说明问题就够了。
+fn tested(r: &Rig, place: &Path) -> (bool, Outcomes) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let failed = AtomicBool::new(false);
+    let driver = r.registry.external("example-dir").unwrap();
+    let config = Config::new().with("path", place.to_str().unwrap());
+    let mut out = Vec::new();
+    let good = contract::run(
+        &contract::Subject::<ExternalStore> {
+            open: &|| driver.open_store(&config).map(Arc::new),
+            crash: Some(ExternalStore::crash),
+            claim: Some(ExternalStore::claim_unchecked),
+            stopped: &|| failed.load(Ordering::SeqCst),
+            left: &Mutex::default(),
+        },
+        8 << 20,
+        &mut |n, o| {
+            failed.fetch_or(o.is_err(), Ordering::SeqCst);
+            out.push((n.to_string(), o.clone()));
+        },
+    );
+    (good, out)
+}
+
 #[test]
 fn the_example_driver_keeps_the_contract_even_when_it_is_killed_in_the_middle() {
     let Some(python) = python() else { return };
-    let r = example(python);
-    let driver = r.registry.external("example-dir").unwrap();
+    let r = example(python, &[]);
     let place = r.disk.join("sub");
-    let config = Config::new().with("path", place.to_str().unwrap());
-    let last: Mutex<Option<Arc<ExternalStore>>> = Mutex::new(None);
-    let current = || last.lock().unwrap().clone().unwrap();
-    let mut out = Vec::new();
-    let good = contract::run(
-        &contract::Subject {
-            open: &|| {
-                let s = Arc::new(driver.open_store(&config)?);
-                *last.lock().unwrap() = Some(s.clone());
-                Ok(s)
-            },
-            crash: Some(&|| current().crash()),
-            uninit: Some(&|id| current().uninit(id)),
-        },
-        2_000_000,
-        &mut |n, o| out.push((n.to_string(), o.clone())),
-    );
+    let (good, out) = tested(&r, &place);
     assert!(good, "{out:#?}");
-    assert_eq!(out.len(), 12, "{out:#?}");
+    assert_eq!(out.len(), 15, "{out:#?}");
     assert!(!place.exists(), "清理之后不留东西");
+}
+
+/// 例子里去掉一处要紧的，测试都要看得出来。
+#[test]
+fn the_contract_finds_out_a_driver_that_leaves_something_out() {
+    let Some(python) = python() else { return };
+    let direct = [(
+        "    create(object_path(request), lambda f: f.write(body))\n",
+        "    path = object_path(request)\n    make_dir(os.path.dirname(path), top=root)\n    \
+         if os.path.exists(path): raise Refuse(\"already-exists\")\n    \
+         with open(path, \"wb\") as f: f.write(body)\n",
+    )];
+    // 写得慢一点，像写到网络上的：本机的盘写这一下太短，不一定撞得上。
+    let slowly = (
+        "as f: f.write(body)",
+        "as f:\n        import time\n        for i in range(0, len(body), 1 << 19): \
+         f.write(body[i:i + (1 << 19)]); f.flush(); time.sleep(0.004)",
+    );
+    let one = ("\"concurrency\": 8", "\"concurrency\": 1");
+    let same_id = "if marker() != request[\"location\"]:\n        raise Refuse(\"identity-mismatch\")\n    lock()";
+    for (what, changes, found_by) in [
+        ("直接写在最终的名字上", &direct[..], "正在写的"),
+        // 一次只做一件事的，写的时候读不了：靠在不同的时刻结束它。
+        (
+            "同上，一次一件",
+            &[direct[0], slowly, one],
+            "在不同的时刻崩溃",
+        ),
+        ("不看是哪个 id", &[(same_id, "lock()")], "别的 id 接入不上"),
+        (
+            "不独占",
+            &[("            raise Refuse(\"busy\")", "            return")],
+            "另一个实例",
+        ),
+    ] {
+        let r = example(python, changes);
+        let (good, out) = tested(&r, &r.disk.join("sub"));
+        assert!(!good, "{what}");
+        let step = out.iter().find(|(n, _)| n.contains(found_by)).unwrap();
+        assert!(step.1.is_err(), "{what}：{out:#?}");
+    }
 }
 
 #[test]
@@ -487,7 +542,7 @@ fn an_object_is_only_missing_when_the_location_is_still_there() {
 #[test]
 fn the_example_driver_does_not_go_on_without_its_directory() {
     let Some(python) = python() else { return };
-    let r = example(python);
+    let r = example(python, &[]);
     let place = r.disk.join("sub");
     let s = open_example(&r, &place);
     s.init(ID).unwrap();

@@ -12,6 +12,11 @@ import sys
 import threading
 import uuid
 
+if os.name == "posix":
+    import fcntl
+else:
+    import msvcrt
+
 
 class Refuse(Exception):
     """回答一个错误：类别，和给用户看的原因。"""
@@ -92,6 +97,32 @@ def copy_from(path):
     return write
 
 
+held = None
+
+
+def lock():
+    """占住这个目录，不让这台机器上另一个进程同时用。进程没了系统会放开。"""
+    global held
+    if held is None:
+        f = open(os.path.join(root, ".lock"), "w")
+        try:
+            if os.name == "posix":
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            f.close()
+            raise Refuse("busy")
+        held = f
+
+
+def unlock():
+    global held
+    if held is not None:
+        held.close()
+        held = None
+
+
 # 每个操作一个函数：收到请求和内容，返回回答里的字段和内容（没有内容是 None）。
 
 
@@ -108,13 +139,14 @@ def op_identity(request, body):
 def op_init(request, body):
     make_dir(root)
     create(os.path.join(root, ".location"), lambda f: f.write(request["location"].encode()))
+    lock()
     return {}, None
 
 
 def op_claim(request, body):
-    # 真的驱动在这里还要独占：不让两个程序同时用同一个目录。这个例子没有做。
     if marker() != request["location"]:
         raise Refuse("identity-mismatch")
+    lock()  # 占住之后才能清理：别的进程可能正在用
     shutil.rmtree(os.path.join(root, "incoming"), ignore_errors=True)
     return {}, None
 
@@ -166,7 +198,10 @@ def op_snapshot_delete(request, body):
 def op_uninit(request, body):
     if marker() != request["location"]:
         raise Refuse("identity-mismatch")
-    os.unlink(os.path.join(root, ".location"))
+    unlock()
+    for name in (".location", ".lock"):
+        if os.path.exists(os.path.join(root, name)):
+            os.unlink(os.path.join(root, name))
     for path, _, _ in os.walk(root, topdown=False):
         try:
             os.rmdir(path)  # 只删得掉空的

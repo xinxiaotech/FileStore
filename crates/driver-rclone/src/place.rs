@@ -29,9 +29,6 @@ const LEASE_SECONDS: u64 = 600;
 /// 第一次写下租约之后隔多久读回来看还是不是自己的。
 const SETTLE: Duration = Duration::from_secs(2);
 
-/// 本机上已经有一个实例在用时的说法：FileStore 靠前半句认出这种情况。
-const BUSY: &str = "目录已被另一个实例占用：这台机器上另一个 FileStore 正在用这个存储位置";
-
 struct Claimed {
     location: String,
     /// 本机上这个存储位置的工作目录。
@@ -185,7 +182,7 @@ impl Place {
         let lock = std::fs::File::create(dir.join("lock")).map_err(local)?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(Refuse::attention(BUSY.into())),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Refuse::busy()),
             Err(std::fs::TryLockError::Error(e)) => return Err(local(e)),
         }
         let owner = owner(&dir)?;

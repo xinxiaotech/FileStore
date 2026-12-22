@@ -265,6 +265,11 @@ impl ExternalStore {
         }
     }
 
+    /// 让驱动接入 `id`，不先核对身份标记：看驱动自己核对了没有。测试命令用。
+    pub fn claim_unchecked(&self, id: LocationId) -> Result<(), StorageError> {
+        claim_on(&self.driver, &*self.process()?, id)
+    }
+
     /// 强行结束驱动进程，像它自己崩溃了一样。测试命令用。
     pub fn crash(&self) {
         let p = match &self.state.lock().unwrap().phase {
@@ -383,6 +388,8 @@ fn refused(op: &str, class: &str, message: String) -> StorageError {
         "transient" => StorageError::Transient(reason("驱动没有说原因")),
         "no-space" => StorageError::NoSpace,
         "read-only" => StorageError::ReadOnly,
+        "busy" if message.is_empty() => StorageError::NeedsAttention(crate::storage::BUSY.into()),
+        "busy" => StorageError::NeedsAttention(format!("{}：{message}", crate::storage::BUSY)),
         "needs-attention" => StorageError::NeedsAttention(reason("驱动没有说原因")),
         "identity-mismatch" => StorageError::IdentityMismatch,
         "unsupported" => StorageError::Unsupported,

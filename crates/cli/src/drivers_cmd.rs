@@ -12,7 +12,7 @@ use filestore_core::storage::contract;
 use filestore_core::storage::external::{
     DriverState, ExternalStore, Installed, Kind, Manifest, Registry,
 };
-use filestore_core::storage::{Config, ObjectStore, builtin_drivers};
+use filestore_core::storage::{Config, builtin_drivers};
 
 use crate::cli::Failure;
 
@@ -231,24 +231,13 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
         }
         None => println!("驱动没有说哪个配置项是目录（test_subdir），直接在给出的地方测试"),
     }
-    let last: Mutex<Option<Arc<ExternalStore>>> = Mutex::new(None);
-    let current = || last.lock().unwrap().clone();
     let good = contract::run(
-        &contract::Subject {
-            open: &|| {
-                let s = Arc::new(driver.open_store(&config)?);
-                *last.lock().unwrap() = Some(s.clone());
-                Ok(s as Arc<dyn ObjectStore>)
-            },
-            crash: Some(&|| {
-                if let Some(s) = current() {
-                    s.crash();
-                }
-            }),
-            uninit: Some(&|id| match current() {
-                Some(s) => s.uninit(id),
-                None => Ok(()),
-            }),
+        &contract::Subject::<ExternalStore> {
+            open: &|| driver.open_store(&config).map(Arc::new),
+            crash: Some(ExternalStore::crash),
+            claim: Some(ExternalStore::claim_unchecked),
+            stopped: &|| false,
+            left: &Mutex::default(),
         },
         big,
         &mut |name, r| match r {
@@ -257,7 +246,9 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
             Err(why) => println!("  不对  {name}：{why}"),
         },
     );
-    println!("  没有测  断网：没有通用的办法模拟；断电之后数据还在不在，也测不了");
+    println!(
+        "  没有测  断网：没有通用的办法模拟；断电之后数据还在不在；两台机器同时用同一个存储位置，拦不拦得住"
+    );
     if good {
         println!("全部通过");
         Ok(())
