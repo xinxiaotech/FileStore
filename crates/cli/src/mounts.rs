@@ -142,7 +142,8 @@ pub fn same_options(r: &AutoMount, subtree: &str, read_only: bool, allow_other: 
         && r.allow_other == (allow_other && sys::HAS_ALLOW_OTHER)
 }
 
-/// 常驻进程启动时、接入存储位置之前调用：准备好卸载要用的东西，之后有存储位置没有回应也卸载得了。
+/// 常驻进程一启动就调用，在起别的线程、接入存储位置之前：准备好卸载要用的东西，之后有存储位置
+/// 没有回应也卸载得了。
 pub fn prepare() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     filestore_fuse::prepare();

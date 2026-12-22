@@ -1007,9 +1007,25 @@ fn run_clean<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     rx.recv().expect("命令的线程没有正常结束")
 }
 
-/// 准备好运行卸载命令的线程（见 [`run_clean`]）。常驻进程在接入存储位置之前调用：之后再准备，
-/// 已经打开的文件要先从新的描述符表里关掉，照样会卡住。
+/// 告诉内核：别的程序写的数据要靠这个进程才能落盘，它要内存时不要让它反过来等那些数据写完。
+///
+/// 内核腾内存时会让要内存的进程等脏数据写出去。同一台机器上又挂着经 NFS 导出的这个文件系统时，
+/// 那些脏数据正等着本进程处理，就互相等住了。只对调用它的线程和它之后起的线程有效，所以要最先做。
+/// 需要 `CAP_SYS_RESOURCE`（root 有）；没有时做不成，照常运行，不提示：只有上面那种用法才需要它。
+#[cfg(target_os = "linux")]
+fn declare_io_flusher() {
+    // `linux/prctl.h` 里的 PR_SET_IO_FLUSHER，Linux 5.6 起有；更早的内核返回错误。
+    const PR_SET_IO_FLUSHER: libc::c_int = 57;
+    // SAFETY: 只改本线程的一个标志，没有指针参数。
+    unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) };
+}
+
+/// 常驻进程一启动就调用，在起别的线程、接入存储位置之前：声明自己替别人写数据（见
+/// [`declare_io_flusher`]），准备好运行卸载命令的线程（见 [`run_clean`]；接入存储位置之后再准备，
+/// 已经打开的文件要先从新的描述符表里关掉，照样会卡住）。
 pub fn prepare() {
+    #[cfg(target_os = "linux")]
+    declare_io_flusher();
     run_clean(|| ());
 }
 

@@ -2361,3 +2361,40 @@ fn a_dead_mount_left_by_a_killed_service_is_replaced_at_the_next_start() {
     assert_eq!(mounts_at(&m), 1);
     unmount(&m, child);
 }
+
+#[test]
+fn every_thread_of_the_service_is_marked_as_writing_out_data_when_allowed() {
+    const CAP_SYS_RESOURCE: u32 = 24;
+    // 内核 `linux/sched.h` 里的 PF_MEMALLOC_NOIO：要内存时不等别的数据写出去。
+    const NO_IO: u64 = 0x0008_0000;
+    if !has_capability(CAP_SYS_RESOURCE) {
+        eprintln!("要有 CAP_SYS_RESOURCE（以 root 运行），跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("常驻进程起来", || {
+        dir.path().join("fs.db.daemon.addr").exists()
+    });
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", child.0.id())).unwrap();
+    let flags: Vec<u64> = tasks
+        .map(|t| {
+            let stat = std::fs::read_to_string(t.unwrap().path().join("stat")).unwrap();
+            // 名字在括号里，可能有空格；括号后面第 7 项是标志。
+            let after = stat.rsplit_once(") ").unwrap().1;
+            after.split(' ').nth(6).unwrap().parse().unwrap()
+        })
+        .collect();
+    assert!(flags.len() > 1);
+    assert!(flags.iter().all(|f| f & NO_IO != 0), "{flags:x?}");
+}
