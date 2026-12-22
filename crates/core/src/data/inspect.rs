@@ -546,7 +546,7 @@ impl DataLayer {
             .collect();
         let nowhere = BTreeSet::new();
         let available = self.availability();
-        let policy = self.policy.policy_of(id);
+        let policy = self.policy.policy_of(id)?;
         let view = self.view();
 
         // 很多 object 的副本在同一组存储位置上，同样的一组只规划一次。
@@ -698,7 +698,11 @@ impl DataLayer {
         if write_targets(policy, &by_configuration(all)).reachable < need {
             return FallbackReason::ByConfiguration;
         }
-        let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let cache: &[_] = policy
+            .write
+            .cache
+            .as_ref()
+            .map_or(&[], |spec| &spec.clauses);
         let blocked: Vec<LocationId> = all
             .iter()
             .filter(|l| {

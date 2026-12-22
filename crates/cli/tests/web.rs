@@ -58,6 +58,33 @@ fn http(
 
 const X: (&str, &str) = ("X-Requested-With", "filestore");
 
+/// 改放置设置：`query` 是查询串（op、action、id），`body` 是表单编码的请求体。保存时先读出版本号。
+fn policy_change(addr: &str, query: &str, body: &str) -> (u16, String) {
+    let version = if query.contains("action=save") {
+        let (_, pol) = http(addr, "GET", "/api/policy", &[], b"");
+        let pol = String::from_utf8(pol).unwrap();
+        let at = pol.find("\"version\":\"").unwrap() + 11;
+        format!("&version={}", &pol[at..at + pol[at..].find('"').unwrap()])
+    } else {
+        String::new()
+    };
+    let (code, out) = http(
+        addr,
+        "POST",
+        &format!("/api/policy/change?{query}{version}"),
+        &[X, ("Content-Type", "application/x-www-form-urlencoded")],
+        body.as_bytes(),
+    );
+    (code, String::from_utf8(out).unwrap())
+}
+
+/// 回应里 `"name":"…"` 那个副本要求的编号。
+fn requirement_id(policy: &str, name: &str) -> String {
+    let at = policy.find(&format!("\"name\":\"{name}\"")).unwrap();
+    let start = policy[..at].rfind("\"id\":").unwrap() + 5;
+    policy[start..policy[start..].find(',').unwrap() + start].to_string()
+}
+
 /// 路径在 JSON 字符串里的写法：反斜杠要转义。
 fn in_json(path: &std::path::Path) -> String {
     path.display().to_string().replace('\\', "\\\\")
@@ -440,100 +467,85 @@ fn browse_upload_download_delete_and_guard_rails() {
         .0,
         400
     );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/policy?copies=2&write_cache=tier%3Dssd",
-            &[X],
-            b""
-        )
-        .0,
-        200
+    // 放置设置：先建副本要求，文件系统级设置引用它们。
+    for body in [
+        "name=two&count=2&selector=&spread_by=",
+        "name=ssd&count=1&selector=tier%3Dssd&spread_by=",
+    ] {
+        let (c, out) = policy_change(&addr, "op=create_requirement&action=save", body);
+        assert_eq!(c, 200, "{out}");
+    }
+    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
+    let pol = String::from_utf8(pol).unwrap();
+    let (two, ssd) = (requirement_id(&pol, "two"), requirement_id(&pol, "ssd"));
+    let (c, out) = policy_change(
+        &addr,
+        "op=set_fs_level&action=save",
+        &format!("placement={two}&write=1&write_cache={ssd}&write_ttl=60"),
     );
+    assert_eq!(c, 200, "{out}");
     let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
     let pol = String::from_utf8(pol).unwrap();
     assert!(
-        pol.contains("\"copies\":2") && pol.contains("\"write_cache\":\"tier=ssd\""),
-        "{pol}"
-    );
-    // 保底份数和写入时同时写几份持久副本：默认保底 1 份、按存储位置计、同时写全部；没有可提示的。
-    assert!(
-        pol.contains("\"min_copies\":1")
-            && pol.contains("\"count_by\":null")
-            && pol.contains("\"concurrent_copies\":\"all\"")
+        pol.contains(&format!(
+            "\"fs_level\":{{\"expected_placement\":{two},\"min_copies\":null,\"read\":null,\"write\":{{\"concurrent_copies\":\"all\",\"cache\":{ssd},\"ttl\":60}}}}"
+        )) && pol.contains("\"used_by\":[\"文件系统级设置 · 预期位置\"]")
             && pol.contains("\"warnings\":[]"),
         "{pol}"
     );
-    for (query, code) in [
-        ("min_copies=2&count_by=disk&concurrent_copies=2", 200),
-        ("min_copies=0", 400),
-        ("min_copies=some", 400),
-        ("concurrent_copies=some", 400),
-        // 去掉写缓存的同时把同时写的份数设成 0：写入时就什么都不写了，整体拒绝。
-        ("concurrent_copies=0&write_cache=&min_copies=9", 400),
+    let parts = format!("placement={two}&write=1&write_cache={ssd}&write_ttl=60");
+    for (extra, code) in [
+        ("&min_copies=2&count_by=disk", 200),
+        ("&min_copies=0", 400),
+        ("&min_copies=1&count_by=disk%3Da", 400),
+        ("&min_copies=x", 400),
+        ("&write_cache=&concurrent_copies=0", 400),
+        ("&write_cache=999", 400),
     ] {
-        let path = format!("/api/policy?{query}");
-        assert_eq!(http(&addr, "POST", &path, &[X], b"").0, code, "{query}");
+        let body = format!("{parts}{extra}");
+        let (c, out) = policy_change(&addr, "op=set_fs_level&action=save", &body);
+        assert_eq!(c, code, "{body}：{out}");
     }
     let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
     let pol = String::from_utf8(pol).unwrap();
     assert!(
-        pol.contains("\"min_copies\":2")
-            && pol.contains("\"count_by\":\"disk\"")
-            && pol.contains("\"concurrent_copies\":2")
-            && pol.contains("\"write_cache\":\"tier=ssd\""),
+        pol.contains("\"min_copies\":{\"copies\":2,\"count_by\":\"disk\"}"),
         "{pol}"
     );
-    // 只核对、不保存：回应是改完会是什么样和提示，再读还是原来的。
-    let (c, pol) = http(&addr, "POST", "/api/policy?check=1&min_copies=3", &[X], b"");
-    let pol = String::from_utf8(pol).unwrap();
-    assert_eq!(c, 200, "{pol}");
+    // 只预览、不保存：回应是预览和看得出的矛盾，再读还是原来的。
+    let (c, out) = policy_change(
+        &addr,
+        "op=set_fs_level&action=preview",
+        &format!("{parts}&min_copies=3"),
+    );
+    assert_eq!(c, 200, "{out}");
     assert!(
-        pol.contains("\"min_copies\":3") && pol.contains("\"code\":\"min_copies_unreachable\""),
-        "{pol}"
+        out.contains("\"preview\":{\"file_count\":1,") && out.contains("写入会失败"),
+        "{out}"
     );
     let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
-    assert!(String::from_utf8(pol).unwrap().contains("\"min_copies\":2"));
-    assert_eq!(
-        http(&addr, "POST", "/api/policy?check=1&copies=0", &[X], b"").0,
-        400
-    );
-    // 保存时指出看得出的矛盾：两个存储位置凑不出 3 份；保存仍然成功，回应里带着提示。
-    let (c, pol) = http(&addr, "POST", "/api/policy?min_copies=3", &[X], b"");
-    let pol = String::from_utf8(pol).unwrap();
-    assert_eq!(c, 200, "{pol}");
     assert!(
-        pol.contains("\"min_copies\":3")
-            && pol.contains("\"code\":\"min_copies_unreachable\"")
-            && pol.contains("写入会失败"),
-        "{pol}"
+        String::from_utf8(pol)
+            .unwrap()
+            .contains("\"copies\":2,\"count_by\":\"disk\"")
     );
-    // 配了写缓存时同时写的持久副本可以是 0 份。
-    let (c, pol) = http(
+    // 保存要带读出设置时的版本号：没带或过时的拒绝。
+    let (c, _) = http(
         &addr,
         "POST",
-        "/api/policy?min_copies=1&count_by=&concurrent_copies=0",
-        &[X],
-        b"",
+        "/api/policy/change?op=set_fs_level&action=save&version=0",
+        &[X, ("Content-Type", "application/x-www-form-urlencoded")],
+        b"min_copies=1",
     );
-    let pol = String::from_utf8(pol).unwrap();
-    assert_eq!(c, 200, "{pol}");
-    assert!(
-        pol.contains("\"concurrent_copies\":0") && pol.contains("\"count_by\":null"),
-        "{pol}"
+    assert_eq!(c, 409);
+    // 还在用的副本要求不能删。
+    let (c, out) = policy_change(
+        &addr,
+        &format!("op=delete_requirement&action=save&id={ssd}"),
+        "",
     );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/policy?concurrent_copies=all",
-            &[X],
-            b""
-        )
-        .0,
-        200
-    );
+    assert_eq!(c, 400, "{out}");
+    assert!(out.contains("还在用"), "{out}");
     // 空的、已排空的存储位置可以直接移除；使用中的需要 force。
     let (c, _) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
     assert_eq!(c, 409);
@@ -554,21 +566,9 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
-    assert_eq!(
-        http(&addr, "POST", "/api/policy?copies=0", &[X], b"").0,
-        400
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/policy?copies=1&write_cache=",
-            &[X],
-            b""
-        )
-        .0,
-        200
-    );
+    // 全部改回内置默认要明说。
+    let (c, out) = policy_change(&addr, "op=set_fs_level&action=save", "clear=1");
+    assert_eq!(c, 200, "{out}");
     assert_eq!(
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
         200
@@ -796,16 +796,9 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
         "{st}"
     );
     // 保底降到 1 份、按 tier 计：两份副本在不同的 tier 上，仍算两份，但不再靠缓存副本。
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/policy?min_copies=1&count_by=tier",
-            &[X],
-            b""
-        )
-        .0,
-        200
+    cli(
+        &db,
+        &["fs", "policy", "--min-copies", "1", "--count-by", "tier"],
     );
     let (_, detail) = http(&addr, "GET", "/api/file?path=/a.bin", &[], b"");
     let detail = String::from_utf8(detail).unwrap();
@@ -859,10 +852,6 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     };
     std::thread::spawn(move || for _ in lines.lines() {});
     let _server = Server(child);
-    let post = |target: &str| {
-        let (code, body) = http(&addr, "POST", target, &[X], b"");
-        (code, String::from_utf8(body).unwrap())
-    };
     let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
 
     // 默认不用。
@@ -873,22 +862,32 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
             && pol.contains("\"fallback_object_count\":0"),
         "{pol}"
     );
-    // 只核对：选择器写错了（没有匹配的存储位置），保底份数也凑不够；不保存。
-    let (c, pol) = post("/api/policy?check=1&min_copies=2&fallback=spare%3Dyes");
+    // 只预览：选择器写错了（没有匹配的存储位置），保底份数也凑不够；不保存。
+    let (c, pol) = policy_change(
+        &addr,
+        "op=set_fs_level&action=preview",
+        "min_copies=2&fallback=spare%3Dyes",
+    );
     assert_eq!(c, 200, "{pol}");
     assert!(
-        pol.contains("\"fallback\":\"spare=yes\"")
-            && pol.contains("\"fallback_matched\":[]")
-            && pol.contains("\"code\":\"fallback_no_match\"")
-            && pol.contains("\"code\":\"min_copies_unreachable\""),
+        pol.contains("没有匹配任何存储位置") && pol.contains("写入会失败"),
         "{pol}"
     );
     assert!(get("/api/policy").contains("\"fallback\":null"));
     // 写法不对：拒绝，什么都不改。
-    assert_eq!(post("/api/policy?min_copies=2&fallback=spare").0, 400);
-    assert!(get("/api/policy").contains("\"min_copies\":1"));
+    let (c, _) = policy_change(
+        &addr,
+        "op=set_fs_level&action=save",
+        "min_copies=2&fallback=spare",
+    );
+    assert_eq!(c, 400);
+    assert!(get("/api/policy").contains("\"min_copies\":null"));
     // 保存：一直要靠备用存储位置补的提示，现在匹配到的存储位置。
-    let (c, pol) = post("/api/policy?min_copies=2&fallback=spare%3Dy");
+    let (c, pol) = policy_change(
+        &addr,
+        "op=set_fs_level&action=save",
+        "min_copies=2&fallback=spare%3Dy",
+    );
     assert_eq!(c, 200, "{pol}");
     assert!(
         pol.contains("\"fallback\":\"spare=y\"")
@@ -933,8 +932,8 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
         pol.contains("\"fallback_object_count\":1") && pol.contains("\"fallback_bytes\":500"),
         "{pol}"
     );
-    // 空串表示不用。
-    let (c, pol) = post("/api/policy?min_copies=1&fallback=");
+    // 空串表示不用；别的部分也都不给，是全部改回内置默认，要明说。
+    let (c, pol) = policy_change(&addr, "op=set_fs_level&action=save", "fallback=&clear=1");
     assert_eq!(c, 200, "{pol}");
     assert!(pol.contains("\"fallback\":null"), "{pol}");
 }
@@ -2101,4 +2100,236 @@ fn a_forwarded_check_merged_into_a_queued_one_fails_when_objects_are_lost() {
     assert!(!o.status.success(), "并进的检查发现了丢失却算成功：{all}");
     assert!(all.contains("个 object 没有好副本，数据已丢失"), "{all}");
     assert!(all.contains("有 object 的所有副本都已丢失"), "{all}");
+}
+
+#[test]
+fn file_tags_and_bindings_through_the_web_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    for (name, tier) in [("d1", "hdd"), ("d2", "ssd")] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        cli(
+            &db,
+            &[
+                "location",
+                "add",
+                name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", disk.display()),
+            ],
+        );
+        cli(
+            &db,
+            &["location", "set", name, "--tag", &format!("tier={tier}")],
+        );
+    }
+    cli(
+        &db,
+        &["fs", "requirement", "add", "hdd", "--clause", "1:tier=hdd"],
+    );
+    cli(&db, &["fs", "policy", "--placement", "hdd"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let _server = Server(child);
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &[7u8; 500]).0,
+        200
+    );
+
+    // 等上传的数据刷出：预览只算已经存下的数据（还在内存里的，刷出时直接按新的设置放）。
+    let start = std::time::Instant::now();
+    while !get("/api/file?path=/a.bin").contains("\"object_count\":1") {
+        assert!(start.elapsed().as_secs() < 15, "上传的数据一直没有刷出");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // 网页界面写的标签记成“网页”，带自报的名字和说明。
+    let (c, out) = http(
+        &addr,
+        "POST",
+        "/api/file/tags?path=/a.bin&entry=web",
+        &[X, form],
+        "tag=%E7%B1%BB%E5%9E%8B%3D%E7%83%AD&name=me&note=first".as_bytes(),
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(c, 200, "{out}");
+    assert!(
+        out.contains("\"key\":\"类型\",\"value\":\"热\",\"entry\":\"web\",\"source_name\":\"me\",\"note\":\"first\""),
+        "{out}"
+    );
+    // 整组替换、没说入口：新加的记成“接口”，值没变的保持原来的来源。
+    let (c, out) = http(
+        &addr,
+        "POST",
+        "/api/file/tags?path=/a.bin",
+        &[X, form],
+        "tag=%E7%B1%BB%E5%9E%8B%3D%E7%83%AD&tag=k%3Dv".as_bytes(),
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(c, 200, "{out}");
+    assert!(
+        out.contains("\"value\":\"热\",\"entry\":\"web\"")
+            && out.contains("\"key\":\"k\",\"value\":\"v\",\"entry\":\"api\""),
+        "{out}"
+    );
+    for bad in ["tag=novalue", "tag=a%3Db&tag=a%3Dc", "tag=a%3Db%2Cc"] {
+        let (c, _) = http(
+            &addr,
+            "POST",
+            "/api/file/tags?path=/a.bin",
+            &[X, form],
+            bad.as_bytes(),
+        );
+        assert_eq!(c, 400, "{bad}");
+    }
+    let (c, _) = http(
+        &addr,
+        "POST",
+        "/api/file/tags?path=/a.bin&entry=mount",
+        &[X, form],
+        b"tag=a%3Db",
+    );
+    assert_eq!(c, 400);
+
+    // 绑定：预览说出受影响的文件和搬动的路线，保存后文件详情说出每部分来自哪里。
+    let (c, out) = policy_change(
+        &addr,
+        "op=create_requirement&action=save",
+        "name=ssd&count=1&selector=tier%3Dssd&spread_by=",
+    );
+    assert_eq!(c, 200, "{out}");
+    let ssd = requirement_id(&out, "ssd");
+    let binding = format!("condition=%E7%B1%BB%E5%9E%8B%3D%E7%83%AD&placement={ssd}");
+    let (c, out) = policy_change(&addr, "op=add_binding&action=preview", &binding);
+    assert_eq!(c, 200, "{out}");
+    assert!(
+        out.contains("\"file_count\":1")
+            && out.contains("\"routes\":[{\"from\":\"d1\",\"to\":\"d2\",\"bytes\":500}]"),
+        "{out}"
+    );
+    let (c, out) = policy_change(&addr, "op=add_binding&action=save", &binding);
+    assert_eq!(c, 200, "{out}");
+    assert!(out.contains("\"file_count\":1}],\"fs_level\""), "{out}");
+    let first = out[out.find("\"new_id\":").unwrap() + 9..]
+        .split(',')
+        .next()
+        .unwrap()
+        .to_string();
+    let detail = get("/api/file?path=/a.bin");
+    assert!(
+        detail.contains(
+            "{\"part\":\"expected_placement\",\"text\":\"ssd（1 份，放在 tier=ssd）\",\"from\":\"binding\",\"binding_number\":1,\"binding_condition\":\"类型=热\"}"
+        ) && detail.contains(
+            "{\"part\":\"min_copies\",\"text\":\"1 份，按存储位置计\",\"from\":\"builtin\""
+        ),
+        "{detail}"
+    );
+    // 第二条绑定；调整顺序和删除都先预览。
+    let (c, out) = policy_change(
+        &addr,
+        "op=add_binding&action=save",
+        &format!(
+            "condition=k%3Dv&placement={}",
+            requirement_id(&get("/api/policy"), "hdd")
+        ),
+    );
+    assert_eq!(c, 200, "{out}");
+    let second = out[out.find("\"new_id\":").unwrap() + 9..]
+        .split(',')
+        .next()
+        .unwrap()
+        .to_string();
+    let order = format!("order={second},{first}");
+    let (c, out) = policy_change(&addr, "op=reorder_bindings&action=preview", &order);
+    assert_eq!(c, 200, "{out}");
+    // 搬多少取决于常驻进程是不是已经按上一次改动调和过，这里只核对受影响的文件。
+    assert!(out.contains("\"file_count\":1"), "{out}");
+    let (c, out) = policy_change(
+        &addr,
+        &format!("op=delete_binding&action=preview&id={second}"),
+        "",
+    );
+    assert_eq!(c, 200, "{out}");
+    assert!(out.contains("\"file_count\":0"), "{out}");
+    let (c, out) = policy_change(
+        &addr,
+        "op=reorder_bindings&action=save",
+        &format!("order={first}"),
+    );
+    // 少列了一条：多半是别处刚加了绑定，和版本号对不上一样按冲突回答。
+    assert_eq!(c, 409, "{out}");
+    let (c, out) = policy_change(&addr, "op=reorder_bindings&action=save", &order);
+    assert_eq!(c, 200, "{out}");
+    assert!(get("/api/file?path=/a.bin").contains("\"binding_condition\":\"k=v\""));
+
+    // 整组替换的接口不把空的或别的格式的请求体当成“全部清掉”。
+    let post = |target: &str, headers: &[(&str, &str)], body: &str| {
+        let (c, out) = http(&addr, "POST", target, headers, body.as_bytes());
+        (c, String::from_utf8(out).unwrap())
+    };
+    let json = ("Content-Type", "application/json");
+    for (target, headers, body) in [
+        ("/api/file/tags?path=/a.bin", &[X, form][..], ""),
+        ("/api/file/tags?path=/a.bin", &[X][..], "tag=k%3Dv"),
+        (
+            "/api/file/tags?path=/a.bin",
+            &[X, json][..],
+            r#"{"tag":["k=v"]}"#,
+        ),
+        ("/api/file/tags?path=/a.bin&tag=k%3Dv", &[X, form][..], ""),
+        (
+            "/api/file/tags?path=/a.bin&clear=1",
+            &[X, form][..],
+            "tag=k%3Dv",
+        ),
+    ] {
+        let (c, out) = post(target, headers, body);
+        assert!(c == 400 || c == 415, "{target} {body}: {c} {out}");
+    }
+    assert!(
+        get("/api/file?path=/a.bin").contains("\"key\":\"k\""),
+        "标签没被清掉"
+    );
+    for (query, body) in [
+        ("op=set_fs_level&action=preview", ""),
+        ("op=set_fs_level&action=preview&min_copies=2", ""),
+        (
+            "op=add_binding&action=preview&condition=k%3Dv",
+            "placement=1",
+        ),
+    ] {
+        let (c, out) = policy_change(&addr, query, body);
+        assert_eq!(c, 400, "{query} {body}: {out}");
+    }
+    let (c, out) = post(
+        "/api/policy/change?op=set_fs_level&action=preview",
+        &[X, json],
+        "{}",
+    );
+    assert_eq!(c, 415, "{out}");
+    // 要清空就明说。
+    let (c, out) = policy_change(&addr, "op=set_fs_level&action=preview", "clear=1");
+    assert_eq!(c, 200, "{out}");
+    let (c, out) = post("/api/file/tags?path=/a.bin&clear=1", &[X, form], "");
+    assert_eq!(c, 200, "{out}");
+    assert!(out.contains("\"file_tags\":[]"), "{out}");
 }

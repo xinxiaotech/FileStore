@@ -83,6 +83,8 @@ pub struct Maintainer {
 struct Wanted {
     stop: bool,
     reconcile: bool,
+    /// 有 blob 等着重新规划（文件标签改了）：只调和它们的 object。要全量调和时不用另做。
+    invalidated: bool,
     evict: bool,
     reclaim: bool,
     recheck: bool,
@@ -130,6 +132,11 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         Kind::Recheck => Some(&mut st.recheck),
         Kind::Check | Kind::ResumeRepair | Kind::PeriodicCheck | Kind::Compact => None,
     }
+}
+
+/// 这种自动任务有没有要做的（调和还看有没有 blob 等着重新规划）。
+fn wanted(st: &mut Wanted, kind: Kind) -> bool {
+    (kind == Kind::Reconcile && st.invalidated) || flag(st, kind).is_some_and(|f| *f)
 }
 
 /// 记下这种任务要做。
@@ -216,7 +223,13 @@ impl Maintainer {
                         on_event(Event::ViewChanged);
                     }
                     let mut due = Vec::new();
-                    if changed || last_reconcile.elapsed() >= opts.reconcile_every {
+                    // 设置改了（可能是别的进程改的）要求尽快全量调和：和到时候的一样做，
+                    // 做完才清掉请求。已经有调和在做或排着时不再叫：它开始之后才来的请求
+                    // 留着，它做完之后这里再看到。
+                    let reconciling = shared.state.lock().unwrap().reconcile
+                        || tasks.running().iter().any(|t| t.kind == Kind::Reconcile);
+                    let requested = !reconciling && layer.full_reconcile_requested();
+                    if changed || last_reconcile.elapsed() >= opts.reconcile_every || requested {
                         last_reconcile = Instant::now();
                         schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
                         due.push(Kind::Reconcile);
@@ -247,11 +260,13 @@ impl Maintainer {
                     if layer.has_suspects() {
                         due.push(Kind::Recheck);
                     }
-                    if !due.is_empty() {
+                    let invalidated = layer.has_invalidated();
+                    if !due.is_empty() || invalidated {
                         let mut st = shared.state.lock().unwrap();
                         for kind in due {
                             mark(&mut st, kind);
                         }
+                        st.invalidated |= invalidated;
                         shared.cv.notify_all();
                     }
                 }
@@ -320,8 +335,10 @@ impl Maintainer {
             let _ = h.join();
         }
         if joined {
-            // 停止前把还没写回的核对时间写回。
+            // 停止前把还没写回的核对时间写回；还等着重新规划的 blob 记成全量调和的请求，
+            // 下次启动时做（记不下时等定期的全量调和）。
             self.layer.flush_verified();
+            let _ = self.layer.persist_invalidated();
         }
     }
 }
@@ -339,7 +356,7 @@ fn auto_worker(
     // 上一次因为同组的任务在跑而没做：过一会儿再试，不必等巡视线程再叫。
     let mut retry = false;
     loop {
-        let task = {
+        let (task, only_invalidated) = {
             let guard = shared.state.lock().unwrap();
             let mut guard = if retry {
                 // 留着没做的不算新的请求：等满这一段时间（或者要停止）再试。
@@ -351,7 +368,7 @@ fn auto_worker(
             } else {
                 shared
                     .cv
-                    .wait_while(guard, |s| !s.stop && !flag(s, kind).is_some_and(|f| *f))
+                    .wait_while(guard, |s| !s.stop && !wanted(s, kind))
                     .unwrap()
             };
             retry = false;
@@ -361,18 +378,29 @@ fn auto_worker(
             let Some(f) = flag(&mut guard, kind) else {
                 return;
             };
-            if !std::mem::take(f) {
+            let full = std::mem::take(f);
+            // 调和：没有要全量调和、只有 blob 等着重新规划时，只调和它们；全量调和会把它们
+            // 一起做掉。
+            let only_invalidated = kind == Kind::Reconcile && !full && guard.invalidated;
+            if kind == Kind::Reconcile {
+                guard.invalidated = false;
+            }
+            if !full && !only_invalidated {
                 continue;
             }
             // 登记和记下“正在做”在同一把锁里，停止时一定取消得到它。
             match tasks.begin(kind, Origin::Auto) {
                 Ok(t) => {
                     guard.current.push(t.task().clone());
-                    t
+                    (t, only_invalidated)
                 }
                 Err(_) => {
                     // 同组的任务在跑：等它结束再做这一次。
-                    mark(&mut guard, kind);
+                    if only_invalidated {
+                        guard.invalidated = true;
+                    } else {
+                        mark(&mut guard, kind);
+                    }
                     retry = true;
                     continue;
                 }
@@ -381,7 +409,14 @@ fn auto_worker(
         let id = task.id;
         // 一个任务异常退出不连累这个线程：之后照常做。登记处里它记成失败（见 `Running` 被丢掉时）。
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            crate::tasks::execute(layer, kind, &mut |done, total| task.progress(done, total))
+            let mut progress = |done, total| task.progress(done, total);
+            if only_invalidated {
+                layer
+                    .reconcile_invalidated_with(&mut progress)
+                    .map(Report::Reconcile)
+            } else {
+                crate::tasks::execute(layer, kind, &mut progress)
+            }
         }));
         let result = match result {
             Ok(result) => {
@@ -598,8 +633,8 @@ mod tests {
         ])));
         struct P(Arc<Mutex<Policy>>);
         impl crate::placement::PolicyProvider for P {
-            fn policy_of(&self, _: crate::data::BlobId) -> Policy {
-                self.0.lock().unwrap().clone()
+            fn policy_of(&self, _: crate::data::BlobId) -> Result<Policy, crate::data::DataError> {
+                Ok(self.0.lock().unwrap().clone())
             }
         }
         let layer = DataLayer::new(
@@ -839,6 +874,84 @@ mod tests {
         wait_for("调和做完", || {
             count(|e| matches!(e, Event::Reconciled(_))) > 0
         });
+        m.stop();
+    }
+
+    #[test]
+    fn a_requested_full_reconcile_runs_soon_and_clears_the_request() {
+        let (layer, managed, controls, view, policy) = setup(3, 1);
+        needs_copies(&layer, &policy);
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(controls[2].object_count(), 0, "没有请求时等定期的");
+        // 别的连接（例如命令行改了设置）记下的请求也看得到。
+        layer
+            .meta()
+            .with(|c| crate::data::request_full_reconcile(c))
+            .unwrap();
+        wait_for("调和做完", || {
+            controls[2].object_count() == controls[0].object_count()
+                && !layer.full_reconcile_requested()
+        });
+        m.stop();
+    }
+
+    #[test]
+    fn an_invalidated_blob_is_replanned_soon_and_only_it() {
+        let (layer, managed, _controls, view, policy) = setup(3, 1);
+        let a = layer.create().unwrap();
+        layer.write_at(a, 0, b"0123456789").unwrap();
+        layer.flush(a).unwrap();
+        let b = needs_copies(&layer, &policy);
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        layer.invalidate(&[b]);
+        wait_for("重新规划", || {
+            !layer.has_invalidated() && tasks.running().is_empty()
+        });
+        let count = |blob| {
+            layer
+                .tile_detail(blob, 0)
+                .unwrap()
+                .objects
+                .iter()
+                .map(|o| o.replicas.len())
+                .collect::<Vec<_>>()
+        };
+        assert!(count(b).iter().all(|n| *n == 3), "{:?}", count(b));
+        assert!(count(a).iter().all(|n| *n == 1), "别的 blob 等全量调和");
+        assert!(tasks.finished().iter().any(|f| f.kind == Kind::Reconcile));
         m.stop();
     }
 

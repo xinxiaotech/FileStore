@@ -6,7 +6,7 @@ import { mixed } from '../fixtures/locations'
 import type { UploadItem } from '../model/fileOps'
 import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { Loading, LoadFailed, PageHead } from '../views/parts'
-import { bindings, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, replicaRequirements } from '../fixtures/policy'
+import { bindings, bindingsNow, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, pendingDelete, pendingMove, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import { filterEntries, type FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -17,7 +17,7 @@ import { FileDetailView } from '../views/FileDetailView'
 import { ACTION_LABEL, type LocationInfo } from '../model/location'
 import type { MountsData } from '../model/mounts'
 import type { OverviewData } from '../model/overview'
-import type { BindingDraft, DraftNote, NewFileRules, ReplicaRequirement } from '../model/policy'
+import type { BindingDraft, DraftNote, NewFileRules, PendingChange, ReplicaRequirement } from '../model/policy'
 import type { SettingsData } from '../model/settings'
 import type { DaemonInfo, PageId } from '../model/shell'
 import type { MaintainAction, TasksData } from '../model/tasks'
@@ -213,30 +213,42 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, rules, focus }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; rules?: NewFileRules[]; focus?: string }) {
+export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, requirementPreview, rules, focus, pending: firstPending, now }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; requirementPreview?: PolicyPreview; rules?: NewFileRules[]; focus?: string; pending?: PendingChange; now?: boolean }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
   const [target, setTarget] = useState(firstTarget)
-  const [rows, setRows] = useState(bindings)
+  const [rows, setRows] = useState(now ? bindingsNow : bindings)
+  const [pending, setPending] = useState<{ change: PendingChange; apply: () => void } | undefined>(firstPending && { change: firstPending, apply: () => {} })
   const [editing, setEditing] = useState<ReplicaRequirement | undefined>(requirement)
   const [fillsIn, setFillsIn] = useState<RequirementPart | undefined>()
   const [reqs, setReqs] = useState(replicaRequirements)
   const [last, setLast] = useState('')
   const blank = (): ReplicaRequirement => ({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] })
+  // 调整顺序、删除先给出预览，确认后才做；预览用示意数据。
   const move = (id: string, by: -1 | 1) => {
     const i = rows.findIndex((r) => r.id === id)
-    const next = [...rows]
-    ;[next[i], next[i + by]] = [next[i + by], next[i]]
-    setRows(next)
-    setLast(`第 ${i + 1} 条${by < 0 ? '上移' : '下移'}`)
+    const title = `第 ${i + 1} 条${by < 0 ? '上移' : '下移'}`
+    setLast(`${title}：先预览`)
+    setPending({
+      change: { ...pendingMove, title },
+      apply: () => {
+        const next = [...rows]
+        ;[next[i], next[i + by]] = [next[i + by], next[i]]
+        setRows(next)
+      },
+    })
   }
   return (
     <Framed active="policy" last={last}>
       <PolicyView
         bindings={rows}
-        fsLevel={fsLevel}
+        fsLevel={now ? fsLevelNow : fsLevel}
         replicaRequirements={reqs}
         focusRequirement={focus}
-        newFileRules={rules ?? newFileRules}
+        newFileRules={now ? undefined : rules ?? newFileRules}
+        pending={pending?.change}
+        onConfirmPending={() => { pending?.apply(); setPending(undefined); setLast(`确认：${pending?.change.title}`) }}
+        onCancelPending={() => { setPending(undefined); setLast('取消') }}
+        replicaRequirementPreview={editing ? requirementPreview : undefined}
         draft={draft}
         draftTarget={target}
         draftLabel={draft ? label : undefined}
@@ -249,11 +261,12 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onMove={move}
         onSave={() => setLast('保存绑定')}
         onCancel={() => { setDraft(undefined); setLast('取消') }}
-        onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setLast('删除绑定') } : undefined}
+        onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setPending({ change: { ...pendingDelete, title: `删除${label}绑定` }, apply: () => {} }); setLast('删除绑定：先预览') } : undefined}
         onNewReplicaRequirement={() => { setEditing(blank()); setFillsIn(undefined); setLast('新建副本要求') }}
         onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
         replicaRequirementFor={editing ? fillsIn : undefined}
         fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
+        canNameLocations
         onEditReplicaRequirement={(name) => { setEditing(reqs.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
         onReplicaRequirementDraft={setEditing}
@@ -275,41 +288,6 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
   )
 }
 
-/** 现在的后端给得出的放置策略页：只有文件系统级设置，其余各块标“未实现”。 */
-export function PolicyNowStory({ draft: first, notes, saved }: { draft?: BindingDraft; notes?: DraftNote[]; saved?: DraftNote[] }) {
-  const [draft, setDraft] = useState<BindingDraft | undefined>(first)
-  const [last, setLast] = useState('')
-  const no = (what: string) => () => setLast(`${what}（没有实现，弹出说明）`)
-  return (
-    <Framed active="policy" last={last}>
-      <PolicyView
-        fsLevel={fsLevelNow}
-        notes={draft ? undefined : saved}
-        draft={draft}
-        draftTarget="fs"
-        draftId="fs"
-        draftNotes={draft ? notes : undefined}
-        fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
-        onDraft={setDraft}
-        onEdit={() => { setDraft(first); setLast('编辑文件系统级设置') }}
-        onSave={() => setLast('保存文件系统级设置')}
-        onCancel={() => { setDraft(undefined); setLast('取消') }}
-        onNewBinding={no('新建绑定')}
-        onMove={no('调整顺序')}
-        onNewReplicaRequirement={no('新建副本要求')}
-        onNewReplicaRequirementFor={no('新建副本要求')}
-        onEditReplicaRequirement={no('编辑副本要求')}
-        onReplicaRequirementDraft={no('编辑副本要求')}
-        onSaveReplicaRequirement={no('保存副本要求')}
-        onCancelReplicaRequirement={no('取消')}
-        onEditRules={no('编辑新文件规则')}
-        onApplyRules={no('对已有文件应用')}
-        onDeleteRules={no('删除规则')}
-        onReattachRules={no('重新设到别的目录')}
-      />
-    </Framed>
-  )
-}
 
 export function TasksStory({ data, busy, queuedActions }: { data: TasksData; busy?: MaintainAction[]; queuedActions?: MaintainAction[] }) {
   const [last, setLast] = useState('')

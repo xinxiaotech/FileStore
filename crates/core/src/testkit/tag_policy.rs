@@ -1,0 +1,320 @@
+//! 按文件标签求策略，从命名层一直到副本：打标签、改绑定和文件系统级设置之后，调和把副本挪到
+//! 该去的存储位置。
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rusqlite::params;
+
+use crate::clock::{ManualClock, Timestamp};
+use crate::data::{BlobId, DataLayer, Options};
+use crate::meta::Meta;
+use crate::naming::{Ctx, Entry, Fs, ROOT, TagOrigin, TagPolicy, XattrFlag};
+use crate::placement::{LocationInfo, Locations, ReplicaRequirementClause, Selector};
+use crate::policy_store::{self, ConfigChange, PolicyParts};
+use crate::storage::memory::MemoryStore;
+use crate::storage::{LocationId, ObjectStore};
+
+struct Fixed(Vec<LocationInfo>);
+
+impl Locations for Fixed {
+    fn locations(&self) -> Vec<LocationInfo> {
+        self.0.clone()
+    }
+}
+
+/// 两个 `tier=hdd`、一个 `tier=ssd` 的存储位置。
+fn world() -> (Arc<Meta>, Fs) {
+    let (meta, fs, _) = world_with_locations();
+    (meta, fs)
+}
+
+fn world_with_locations() -> (Arc<Meta>, Fs, Vec<LocationInfo>) {
+    let meta = Arc::new(Meta::open_memory().unwrap());
+    meta.init_tile_size(16).unwrap();
+    let clock = ManualClock::new(Timestamp(1_000_000));
+    let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
+    let mut infos = Vec::new();
+    for (i, tier) in ["hdd", "hdd", "ssd"].into_iter().enumerate() {
+        let id = LocationId([i as u8 + 1; 16]);
+        let (store, _) = MemoryStore::standalone(None);
+        stores.push((id, Arc::new(store)));
+        let mut info = LocationInfo::new(id, &format!("loc{i}")).tag("tier", tier);
+        info.free = Some(1 << 30);
+        infos.push(info);
+    }
+    let options = Options {
+        max_object_size: 6,
+        ..Options::default()
+    };
+    let data = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
+        .unwrap()
+        .with_policy(Arc::new(TagPolicy::new(meta.clone())))
+        .with_locations(Arc::new(Fixed(infos.clone())));
+    let fs = Fs::new(meta.clone(), Arc::new(data), Arc::new(clock)).unwrap();
+    (meta, fs, infos)
+}
+
+/// 一个 blob 的持久副本所在的层（`hdd`、`ssd`）。
+fn tiers(meta: &Meta, blob: BlobId) -> BTreeSet<String> {
+    meta.with(|c| {
+        let mut st = c.prepare(
+            "SELECT DISTINCT r.location_id FROM replica r JOIN slice s ON s.object_id=r.object_id
+             WHERE s.blob_id=?1 AND r.expire_at IS NULL AND r.quarantined_at IS NULL",
+        )?;
+        let rows = st.query_map(params![blob.0.to_vec()], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(if row?[0] == 3 { "ssd" } else { "hdd" }.to_string());
+        }
+        Ok(out)
+    })
+    .unwrap()
+}
+
+fn set(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn one_on(meta: &Meta, name: &str, tier: &str) -> i64 {
+    let (_, id) = policy_store::change(
+        meta,
+        &ConfigChange::CreateRequirement {
+            name: name.into(),
+            clauses: vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::tag("tier", tier),
+            )],
+        },
+    )
+    .unwrap();
+    id.unwrap()
+}
+
+fn placement(id: i64) -> PolicyParts {
+    PolicyParts {
+        expected_placement: Some(id),
+        ..PolicyParts::default()
+    }
+}
+
+/// 只重新规划请求了的 blob。
+fn replan(fs: &Fs) {
+    fs.data
+        .reconcile_invalidated_with(&mut |_, _| true)
+        .unwrap();
+}
+
+#[test]
+fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
+    let (meta, fs) = world();
+    let root = Ctx::root();
+    let hdd = one_on(&meta, "机械盘一份", "hdd");
+    let ssd = one_on(&meta, "固态盘一份", "ssd");
+    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    policy_store::change(
+        &meta,
+        &ConfigChange::AddBinding {
+            condition: vec![("类型".into(), "热".into())],
+            parts: placement(ssd),
+        },
+    )
+    .unwrap();
+    let file = |name: &str| {
+        let ino = fs.create(&root, ROOT, name, 0o644, 0).unwrap().ino;
+        fs.write(&root, ino, 0, b"0123456789abcdef").unwrap();
+        fs.flush(ino).unwrap();
+        fs.data.wait_background_writes();
+        (ino, fs.blob_of(ino).unwrap().unwrap())
+    };
+    let (_, plain) = file("plain");
+    let (hot, hot_blob) = file("hot");
+    // 硬链接是同一个 inode：从哪条路径打标签都一样。
+    fs.link(&root, hot, ROOT, "hot2").unwrap();
+    // 没有 inode 的 blob 用文件系统级设置。
+    let orphan = fs.data.create().unwrap();
+    fs.data.write_at(orphan, 0, b"xyz").unwrap();
+    fs.data.flush(orphan).unwrap();
+    fs.data.wait_background_writes();
+    for b in [plain, hot_blob, orphan] {
+        assert_eq!(tiers(&meta, b), set(&["hdd"]));
+    }
+
+    let cli = TagOrigin::new(Entry::Cli);
+    fs.set_tag(&root, hot, "类型", "热", XattrFlag::Any, &cli)
+        .unwrap();
+    replan(&fs);
+    assert_eq!(tiers(&meta, hot_blob), set(&["ssd"]));
+    assert_eq!(tiers(&meta, plain), set(&["hdd"]), "只动标签变了的文件");
+
+    // 条件不再符合：回到文件系统级设置。
+    fs.set_tag(&root, hot, "类型", "冷", XattrFlag::Any, &cli)
+        .unwrap();
+    replan(&fs);
+    assert_eq!(tiers(&meta, hot_blob), set(&["hdd"]));
+
+    // 设置改了（版本号变了，内存里的一套重读），全量调和让所有文件按新的设置放。
+    fs.data.persist_invalidated().unwrap();
+    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(ssd))).unwrap();
+    assert!(fs.data.full_reconcile_requested());
+    fs.data.reconcile().unwrap();
+    for b in [plain, hot_blob, orphan] {
+        assert_eq!(tiers(&meta, b), set(&["ssd"]));
+    }
+    assert!(!fs.data.full_reconcile_requested());
+
+    // 有标签、但没有命中任何绑定的文件和没有标签的一样。
+    let binding = policy_store::config(&meta).unwrap().bindings[0].id;
+    policy_store::change(
+        &meta,
+        &ConfigChange::UpdateBinding {
+            id: binding,
+            condition: vec![("类型".into(), "冷".into())],
+            parts: placement(hdd),
+        },
+    )
+    .unwrap();
+    fs.data.reconcile().unwrap();
+    assert_eq!(tiers(&meta, hot_blob), set(&["hdd"]));
+    assert_eq!(tiers(&meta, plain), set(&["ssd"]));
+    assert_eq!(tiers(&meta, orphan), set(&["ssd"]));
+}
+
+#[test]
+fn a_preview_tells_what_reconcile_then_does() {
+    use crate::policy_preview::preview_change;
+    let (meta, fs, locations) = world_with_locations();
+    let root = Ctx::root();
+    let hdd = one_on(&meta, "机械盘一份", "hdd");
+    let ssd = one_on(&meta, "固态盘一份", "ssd");
+    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    let cli = TagOrigin::new(Entry::Cli);
+    let mut blobs = Vec::new();
+    for (name, tag) in [("a", Some("热")), ("b", Some("热")), ("c", None)] {
+        let ino = fs.create(&root, ROOT, name, 0o644, 0).unwrap().ino;
+        fs.write(&root, ino, 0, b"0123456789").unwrap();
+        fs.flush(ino).unwrap();
+        if let Some(v) = tag {
+            fs.set_tag(&root, ino, "类型", v, XattrFlag::Any, &cli)
+                .unwrap();
+        }
+        blobs.push(fs.blob_of(ino).unwrap().unwrap());
+    }
+    // 没有数据的文件策略也会变，只是不用复制。
+    let empty = fs.create(&root, ROOT, "empty", 0o644, 0).unwrap().ino;
+    fs.set_tag(&root, empty, "类型", "热", XattrFlag::Any, &cli)
+        .unwrap();
+    fs.data.wait_background_writes();
+    replan(&fs);
+    let add = ConfigChange::AddBinding {
+        condition: vec![("类型".into(), "热".into())],
+        parts: placement(ssd),
+    };
+    let p = preview_change(&meta, &locations, None, &add).unwrap();
+    assert_eq!(p.files, 3);
+    assert!(p.copy_bytes > 0);
+    assert_eq!(p.copy_bytes, p.reclaim_bytes);
+    assert!(
+        p.routes
+            .iter()
+            .all(|r| r.to == "loc2" && r.from.as_deref() != Some("loc2"))
+    );
+    assert!(p.reclaim_from.iter().all(|(l, _)| l != "loc2"));
+    assert!(p.short.is_empty() && p.fewer.is_none() && p.conflicts.is_empty());
+    // 照着做：预览里要复制的数据正是调和之后多出来的。
+    let stored = |tier: &str| -> u64 {
+        meta.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(o.stored_size), 0) FROM replica r
+                 JOIN object o ON o.object_id=r.object_id
+                 WHERE r.location_id=?1 AND r.expire_at IS NULL",
+                params![vec![if tier == "ssd" { 3u8 } else { 1u8 }; 16]],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })
+        .unwrap()
+    };
+    assert_eq!(stored("ssd"), 0);
+    policy_store::change(&meta, &add).unwrap();
+    fs.data.reconcile().unwrap();
+    assert_eq!(stored("ssd"), p.copy_bytes);
+    assert_eq!(tiers(&meta, blobs[2]), set(&["hdd"]));
+
+    // 删掉这条绑定：同样的文件回到机械盘。
+    let id = policy_store::config(&meta).unwrap().bindings[0].id;
+    let p = preview_change(&meta, &locations, None, &ConfigChange::DeleteBinding(id)).unwrap();
+    assert_eq!((p.files, p.reclaim_bytes), (3, stored("ssd")));
+    // 被引用的副本要求不能删，预览和保存一样报错。
+    assert!(
+        preview_change(
+            &meta,
+            &locations,
+            None,
+            &ConfigChange::DeleteRequirement(ssd)
+        )
+        .is_err()
+    );
+    // 改名不改条目：没有文件的策略变。
+    let rename = ConfigChange::UpdateRequirement {
+        id: ssd,
+        name: "快".into(),
+        clauses: vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("tier", "ssd"),
+        )],
+    };
+    assert_eq!(
+        preview_change(&meta, &locations, None, &rename)
+            .unwrap()
+            .files,
+        0
+    );
+    // 两份都要放在固态盘上：凑不出来，列为矛盾；持久副本不会变少。
+    let two = ConfigChange::UpdateRequirement {
+        id: ssd,
+        name: "固态盘一份".into(),
+        clauses: vec![ReplicaRequirementClause::n_of(
+            2,
+            Selector::tag("tier", "ssd"),
+        )],
+    };
+    let p = preview_change(&meta, &locations, None, &two).unwrap();
+    assert_eq!((p.files, p.copy_bytes), (3, 0));
+    assert_eq!(
+        p.conflicts,
+        ["预期位置的条目“2 份，放在 tier=ssd”按现在的存储位置凑不满：要 2 份，只凑得出 1 份"],
+        "{:?}",
+        p.lines()
+    );
+}
+
+#[test]
+fn a_blob_invalidated_again_during_a_full_reconcile_stays_waiting() {
+    let (_meta, fs) = world();
+    let blob = |data: &[u8]| {
+        let b = fs.data.create().unwrap();
+        fs.data.write_at(b, 0, data).unwrap();
+        fs.data.flush(b).unwrap();
+        b
+    };
+    let (a, b) = (blob(b"abc"), blob(b"xyz"));
+    fs.data.wait_background_writes();
+    fs.data.invalidate(&[a]);
+    // 调和到一半时 a 的标签又改了：它的新策略可能是在它被调和之后才有的。
+    let mut again = false;
+    fs.data
+        .reconcile_with(&mut |done, total| {
+            if done + 1 == total && !again {
+                fs.data.invalidate(&[a]);
+                again = true;
+            }
+            true
+        })
+        .unwrap();
+    assert!(again);
+    assert!(fs.data.has_invalidated(), "又请求了一次的要留着");
+    // 开始之前请求、这期间没再请求的去掉。
+    fs.data.invalidate(&[b]);
+    fs.data.reconcile().unwrap();
+    assert!(!fs.data.has_invalidated());
+}

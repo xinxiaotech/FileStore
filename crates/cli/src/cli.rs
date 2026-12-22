@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use filestore_core::placement::Count;
 
 use crate::files;
 
@@ -140,41 +139,26 @@ pub enum FsCommand {
         #[arg(long)]
         builtin: bool,
     },
-    /// 查看或设置放置策略（不带任何选项时显示当前策略）
+    /// 查看或设置文件系统级设置（策略的几个部分，没有绑定给出时用）和备用存储位置
+    /// （不带任何选项时显示当前的）。改动先给出预览
     Policy {
-        /// 预期位置：任意存储位置上存几份持久副本
-        #[arg(long)]
-        copies: Option<usize>,
-        /// 读缓存放在哪些存储位置，写成 标签=值；空串表示不用读缓存
-        #[arg(long)]
-        read_cache: Option<String>,
-        /// 写缓存放在哪些存储位置，写成 标签=值；空串表示不用写缓存
-        #[arg(long)]
-        write_cache: Option<String>,
-        /// 缓存副本的有效期（秒，从最后一次读取起算）
-        #[arg(long)]
-        cache_ttl: Option<u64>,
-        /// 分散条件：标签取值相同的存储位置至多放一份，例如 disk；和 --copies 一起给
-        #[arg(long)]
-        spread: Option<String>,
-        /// 保底份数：任何时候至少保有几份互相独立的副本（持久副本和缓存副本都算），
-        /// 写入时达到才回报完成。正整数，默认 1
-        #[arg(long)]
-        min_copies: Option<usize>,
-        /// 保底份数的计数键：这个存储位置标签取值相同的存储位置只算一份，例如 disk；
-        /// 空串表示按存储位置计（默认）
-        #[arg(long)]
-        count_by: Option<String>,
-        /// 写入时同时写几份持久副本，其余由后台补齐：非负整数，或 all（全部，默认）。
-        /// 0 表示只写写缓存，要先配写缓存
-        #[arg(long, value_parser = parse_concurrent_copies)]
-        concurrent_copies: Option<Count>,
+        #[command(flatten)]
+        parts: crate::policy_cmd::PartArgs,
         /// 备用存储位置：预期位置和写缓存凑不够保底份数时（存储位置离线、写满，或按配置就不够）
         /// 临时放副本的存储位置，写成 标签=值，几个条件用逗号分隔、全部符合才算；
         /// 预期位置补上之后那里的副本会淘汰。空串表示不用（默认）：凑不够时写入失败
         #[arg(long)]
         fallback: Option<String>,
+        /// 只预览，不保存
+        #[arg(long)]
+        dry_run: bool,
     },
+    /// 起了名字的副本要求：被预期位置、读缓存、写缓存引用
+    #[command(subcommand)]
+    Requirement(crate::policy_cmd::RequirementCommand),
+    /// 绑定：带着某些文件标签的文件用哪些策略部分，按顺序各部分取第一条命中的
+    #[command(subcommand)]
+    Binding(crate::policy_cmd::BindingCommand),
 }
 
 /// 元数据库：记录文件名、目录结构和文件在哪些存储位置。只有它，没有文件内容。
@@ -366,11 +350,6 @@ pub enum QuarantineCommand {
 }
 
 pub type Failure = String;
-
-fn parse_concurrent_copies(s: &str) -> Result<Count, String> {
-    filestore_core::policy_store::parse_concurrent_copies(s)
-        .ok_or_else(|| "要写成非负整数或 all".to_string())
-}
 
 fn parse_owner(s: &str) -> Result<(u32, u32), String> {
     let num = |t: &str| t.parse::<u32>().map_err(|_| format!("“{t}”不是数字"));

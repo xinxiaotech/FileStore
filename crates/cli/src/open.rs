@@ -9,7 +9,8 @@ use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::{DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::policy_store::{StoredFallback, StoredPolicy};
+use filestore_core::naming::TagPolicy;
+use filestore_core::policy_store::StoredFallback;
 use filestore_core::storage::builtin_drivers;
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
@@ -121,7 +122,7 @@ pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failu
         Options::default(),
     )
     .map_err(|e| e.to_string())?
-    .with_policy(Arc::new(StoredPolicy(meta.clone())))
+    .with_policy(Arc::new(TagPolicy::new(meta.clone())))
     .with_fallback(Arc::new(StoredFallback(meta.clone())))
     .with_locations(live.clone());
     Ok(Opened {

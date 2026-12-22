@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { date, size } from '../format'
-import type { FileDetail, FileEntry, FileFilter, FileLabel, Health, OfflineNotice } from '../model/files'
+import type { FileDetail, FileEntry, FileFilter, FileTag, Health, OfflineNotice } from '../model/files'
 import { Card, Chip, Kv, Note, PageHead, Pending, TagChip, type Kind } from './parts'
 
 function health(h: Health): { kind: Kind; text: string } {
@@ -45,7 +45,7 @@ export interface FilesViewProps {
   /** 上传队列（UploadPanel），放在页头下面；没有上传时不给。 */
   uploads?: ReactNode
   /** rules：打开目录的新文件规则。 */
-  onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'rules' | 'delete' | 'mkdir' | 'upload', name?: string) => void
+  onAction: (action: 'download' | 'rename' | 'move' | 'tags' | 'rules' | 'delete' | 'mkdir' | 'upload', name?: string) => void
 }
 
 export function FilesView(p: FilesViewProps) {
@@ -157,7 +157,7 @@ export function FilesView(p: FilesViewProps) {
   )
 }
 
-type Action = (action: 'download' | 'rename' | 'move' | 'labels' | 'delete', name: string) => void
+type Action = (action: 'download' | 'rename' | 'move' | 'tags' | 'delete', name: string) => void
 const roleKind = { online: 'ok', offline: 'bad', 'needs-action': 'warn' } as const
 /** 缓存副本（包括备用副本）离线只是暂时用不上，不像持久副本离线那样标成问题；需要处理时照样提示。 */
 const cacheKind = { online: 'info', offline: 'mute', 'needs-action': 'warn' } as const
@@ -225,21 +225,21 @@ export function ReplicaBlock({ d }: { d: FileDetail }) {
  * 文件标签。顺序：非规则的、规则打的、打它的规则已删除的。
  * sources：逐个写出来源（完整详情页用）；不写时只给规则打的加一个小“规则”（边栏用）。
  */
-export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }) {
-  const rank = (l: FileLabel) => (!l.byRule ? 0 : l.ruleDeleted ? 2 : 1)
-  const labels = [...(d.labels ?? [])].sort((a, b) => rank(a) - rank(b))
-  const source = (l: FileLabel) =>
+export function FileTagsBlock({ d, sources }: { d: FileDetail; sources?: boolean }) {
+  const rank = (l: FileTag) => (!l.byRule ? 0 : l.ruleDeleted ? 2 : 1)
+  const fileTags = [...(d.fileTags ?? [])].sort((a, b) => rank(a) - rank(b))
+  const source = (l: FileTag) =>
     l.byRule
       ? `${l.ruleDeleted ? `规则已删除（原设在 ${l.sourceName}）` : `规则 ${l.sourceName}`} · ${date(l.time)}`
       : [l.entry, l.sourceName, date(l.time), l.note].filter(Boolean).join(' · ')
   return (
     <div>
       <div className="label">文件标签</div>
-      {!d.labels && <Pending state="未实现" />}
-      {d.labels && labels.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      {!d.fileTags && <Pending state="未实现" />}
+      {d.fileTags && fileTags.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
       {sources ? (
         <div className="stack" style={{ gap: 8 }}>
-          {labels.map((l) => (
+          {fileTags.map((l) => (
             <div className="row" key={l.key} style={{ gap: 8 }}>
               <TagChip k={l.key} v={l.value} />
               <span className="muted">{source(l)}</span>
@@ -248,7 +248,7 @@ export function LabelsBlock({ d, sources }: { d: FileDetail; sources?: boolean }
         </div>
       ) : (
         <div className="row" style={{ gap: 6 }}>
-          {labels.map((l) => <TagChip key={l.key} k={l.key} v={l.value} rule={l.byRule} />)}
+          {fileTags.map((l) => <TagChip key={l.key} k={l.key} v={l.value} rule={l.byRule} />)}
         </div>
       )}
     </div>
@@ -279,13 +279,13 @@ export function ActionBar({ d, onAction, stacked }: { d: FileDetail; onAction: A
       <button type="button" className="btn" onClick={() => onAction('move', d.name)}>移动</button>
     </>
   )
-  const labels = <button type="button" className="btn" onClick={() => onAction('labels', d.name)}>编辑标签</button>
+  const editTags = <button type="button" className="btn" onClick={() => onAction('tags', d.name)}>编辑标签</button>
   const del = <button type="button" className="btn danger" style={stacked ? { marginLeft: 'auto' } : undefined} onClick={() => onAction('delete', d.name)}>删除</button>
-  if (!stacked) return <div className="row">{main}{labels}{del}</div>
+  if (!stacked) return <div className="row">{main}{editTags}{del}</div>
   return (
     <div className="stack" style={{ gap: 8 }}>
       <div className="row">{main}</div>
-      <div className="row">{labels}{del}</div>
+      <div className="row">{editTags}{del}</div>
     </div>
   )
 }
@@ -294,7 +294,7 @@ function FileDetailPanel({ d, onAction, onOpenDetail }: { d: FileDetail; onActio
   return (
     <div className="stack" style={{ gap: 14 }}>
       <FileHeading d={d} />
-      <LabelsBlock d={d} />
+      <FileTagsBlock d={d} />
       <PolicyBlock d={d} />
       <PlacementBlock d={d} />
       <ReplicaBlock d={d} />

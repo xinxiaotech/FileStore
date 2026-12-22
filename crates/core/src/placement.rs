@@ -35,17 +35,62 @@ impl Selector {
     }
 }
 
-/// 写成 `键=值`，几个条件用逗号分隔。
+/// 写成 `键=值`，几个条件用逗号分隔；键和值里的逗号和反斜杠前面加一个反斜杠（`\,`、`\\`），
+/// 存储位置标签里可以有逗号。
 impl std::fmt::Display for Selector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (i, (k, v)) in self.0.iter().enumerate() {
             if i > 0 {
                 f.write_str(",")?;
             }
-            write!(f, "{k}={v}")?;
+            write!(f, "{}={}", escape(k), escape(v))?;
         }
         Ok(())
     }
+}
+
+fn escape(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\\', ',']) {
+        s.replace('\\', "\\\\").replace(',', "\\,").into()
+    } else {
+        s.into()
+    }
+}
+
+/// 按没有转义的逗号把选择器的写法分成一个个条件，各段原样（转义还在）。
+pub fn split_conditions(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut escaped) = (0, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            ',' => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// 去掉转义：`\,` 是逗号，`\\` 是反斜杠；反斜杠后面是别的字符（或者在末尾）时原样留着。
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next @ ('\\' | ',')) = chars.peek()
+        {
+            out.push(next);
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,10 +208,10 @@ impl MinCopies {
     }
 }
 
-/// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期。
+/// 缓存要求：一个副本要求（一组条目，希望在哪些存储位置各留一份缓存副本），加上有效期。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheRequirement {
-    pub clause: ReplicaRequirementClause,
+    pub clauses: Vec<ReplicaRequirementClause>,
     pub ttl: std::time::Duration,
 }
 
@@ -306,8 +351,11 @@ pub trait Locations: Send + Sync {
 }
 
 /// 提供策略。由使用数据层的一方实现，数据层不保存策略定义。
+///
+/// 读不出策略时返回错误，不退回某个默认值：按错的策略调和会把多出的副本当多余的去掉。
+/// 数据层遇到错误时，写入失败，调和、淘汰跳过这个 object，留到下一次。
 pub trait PolicyProvider: Send + Sync {
-    fn policy_of(&self, blob: crate::data::BlobId) -> Policy;
+    fn policy_of(&self, blob: crate::data::BlobId) -> Result<Policy, crate::data::DataError>;
 }
 
 /// 提供备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的存储位置。它是文件系统级的
@@ -329,8 +377,8 @@ impl FallbackProvider for FixedFallback {
 pub struct FixedPolicy(pub Policy);
 
 impl PolicyProvider for FixedPolicy {
-    fn policy_of(&self, _: crate::data::BlobId) -> Policy {
-        self.0.clone()
+    fn policy_of(&self, _: crate::data::BlobId) -> Result<Policy, crate::data::DataError> {
+        Ok(self.0.clone())
     }
 }
 
@@ -798,7 +846,7 @@ fn pick_write_targets(
     let is_busy = |id: &LocationId| needed_only.is_some_and(|busy| busy.contains(id));
     let mut cache_targets = match &policy.write.cache {
         Some(spec) => {
-            let mut only = Policy::new(vec![spec.clause.clone()]);
+            let mut only = Policy::new(spec.clauses.clone());
             only.min_copies = min.clone();
             plan(&only, locations, &[]).add
         }
@@ -1232,7 +1280,10 @@ mod tests {
 
     fn ssd_cache() -> Option<CacheRequirement> {
         Some(CacheRequirement {
-            clause: ReplicaRequirementClause::n_of(1, Selector::tag("media", "ssd")),
+            clauses: vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::tag("media", "ssd"),
+            )],
             ttl: std::time::Duration::from_secs(60),
         })
     }
@@ -1395,7 +1446,10 @@ mod tests {
             Selector::tag("media", "hdd"),
         )]);
         p.write.cache = Some(CacheRequirement {
-            clause: ReplicaRequirementClause::n_of(2, Selector::tag("media", "ssd")),
+            clauses: vec![ReplicaRequirementClause::n_of(
+                2,
+                Selector::tag("media", "ssd"),
+            )],
             ttl: std::time::Duration::from_secs(60),
         });
         // 平时：写缓存两份加两份持久副本。

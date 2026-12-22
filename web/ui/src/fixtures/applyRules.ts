@@ -1,4 +1,4 @@
-import type { ApplyDir, ApplyFile, ApplyGroup, ApplyImpact, ApplyRulesData, LabelChange } from '../model/applyRules'
+import type { ApplyDir, ApplyFile, ApplyGroup, ApplyImpact, ApplyRulesData, FileTagChange } from '../model/applyRules'
 import { APPLY_GROUPS } from '../model/applyRules'
 
 /** 绑定条件里用到的标签。 */
@@ -6,13 +6,13 @@ const BOUND: [string, string][] = [['类型', '封面'], ['重要度', '高'], [
 
 const GiB = 1024 ** 3
 
-const ts: LabelChange[] = [{ key: '类型', from: null, to: '原始录像' }, { key: '用途', from: null, to: '录制' }]
+const ts: FileTagChange[] = [{ key: '类型', from: null, to: '原始录像' }, { key: '用途', from: null, to: '录制' }]
 
-function files(n: number, prefix: string, ext: string, changes: LabelChange[], on: boolean): ApplyFile[] {
+function files(n: number, prefix: string, ext: string, changes: FileTagChange[], on: boolean): ApplyFile[] {
   return Array.from({ length: n }, (_, i) => ({ name: `${prefix}-${String(i + 1).padStart(2, '0')}${ext}`, changes, on }))
 }
 
-function dir(path: string, fileCount: number, changes: LabelChange[], on: boolean, listed?: ApplyFile[]): ApplyDir {
+function dir(path: string, fileCount: number, changes: FileTagChange[], on: boolean, listed?: ApplyFile[]): ApplyDir {
   return { path, fileCount, onCount: on ? fileCount : 0, changes, files: listed }
 }
 

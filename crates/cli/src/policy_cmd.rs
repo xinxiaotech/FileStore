@@ -1,0 +1,619 @@
+//! 放置设置的命令：文件系统级设置（`fs policy`）、起了名字的副本要求（`fs requirement`）、
+//! 绑定（`fs binding`）。改动先给出预览；带 `--dry-run` 时只预览。设置只改元数据库，常驻进程
+//! 在运行时照样可以改，它看到设置变了会尽快做一次全量调和。
+
+use std::sync::Arc;
+
+use clap::{Args, Subcommand};
+use filestore_core::locations;
+use filestore_core::meta::Meta;
+use filestore_core::placement::{
+    Count, LocationInfo, MinCopies, ReplicaRequirementClause, Selector, by_configuration,
+};
+use filestore_core::policy_preview;
+use filestore_core::policy_store::{
+    self, Binding, ConfigChange, DEFAULT_CACHE_TTL, Part, PolicyConfig, PolicyParts, ReadPart,
+    RequirementId, WritePart,
+};
+
+use crate::cli::Failure;
+
+/// 策略几个部分的修改：没给的不动。绑定和文件系统级设置共用。
+#[derive(Args, Default, Debug)]
+pub struct PartArgs {
+    /// 预期位置：引用哪个副本要求（写名字）
+    #[arg(long, value_name = "副本要求")]
+    pub placement: Option<String>,
+    /// 预期位置的简写：任意存储位置上存几份持久副本（引用自动生成的副本要求）
+    #[arg(long, conflicts_with = "placement")]
+    pub copies: Option<usize>,
+    /// 和 --copies 一起用：分散条件，标签取值相同的存储位置至多放一份，例如 disk
+    #[arg(long, requires = "copies")]
+    pub spread_by: Option<String>,
+    /// 保底份数：任何时候至少保有几份互相独立的副本（持久副本和缓存副本都算），
+    /// 写入时达到才回报完成。正整数
+    #[arg(long)]
+    pub min_copies: Option<usize>,
+    /// 保底份数的计数键：这个存储位置标签取值相同的存储位置只算一份，例如 disk；
+    /// 空串表示按存储位置计
+    #[arg(long)]
+    pub count_by: Option<String>,
+    /// 读缓存：副本要求的名字，或者 标签=值（引用自动生成的“1 份，放在 标签=值”）；
+    /// 空串表示不用读缓存
+    #[arg(long, value_name = "副本要求或标签=值")]
+    pub read_cache: Option<String>,
+    /// 读缓存的有效期（秒，从最后一次读取起算）
+    #[arg(long)]
+    pub read_ttl: Option<u64>,
+    /// 写入时同时写几份持久副本，其余由后台补齐：非负整数，或 all（全部）。
+    /// 0 表示只写写缓存，要先配写缓存
+    #[arg(long, value_parser = parse_concurrent_copies)]
+    pub concurrent_copies: Option<Count>,
+    /// 写缓存：副本要求的名字，或者 标签=值；空串表示不用写缓存
+    #[arg(long, value_name = "副本要求或标签=值")]
+    pub write_cache: Option<String>,
+    /// 写缓存的有效期（秒）
+    #[arg(long)]
+    pub write_ttl: Option<u64>,
+    /// 已经设置了的读缓存、写缓存的有效期一起改（秒）
+    #[arg(long)]
+    pub cache_ttl: Option<u64>,
+    /// 去掉这一部分，改由后面的绑定、文件系统级设置或内置默认给出：
+    /// expected_placement、min_copies、read 或 write，可重复
+    #[arg(long, value_name = "部分", value_parser = parse_part)]
+    pub unset: Vec<Part>,
+}
+
+impl PartArgs {
+    fn is_empty(&self) -> bool {
+        self.placement.is_none()
+            && self.copies.is_none()
+            && self.min_copies.is_none()
+            && self.count_by.is_none()
+            && self.read_cache.is_none()
+            && self.read_ttl.is_none()
+            && self.concurrent_copies.is_none()
+            && self.write_cache.is_none()
+            && self.write_ttl.is_none()
+            && self.cache_ttl.is_none()
+            && self.unset.is_empty()
+    }
+}
+
+fn parse_concurrent_copies(s: &str) -> Result<Count, String> {
+    policy_store::parse_concurrent_copies(s).ok_or_else(|| "要写成非负整数或 all".to_string())
+}
+
+fn parse_part(s: &str) -> Result<Part, String> {
+    Part::parse(s)
+        .or_else(|| Part::ALL.into_iter().find(|p| p.label() == s))
+        .ok_or_else(|| "部分要写成 expected_placement、min_copies、read 或 write".to_string())
+}
+
+#[derive(Subcommand)]
+pub enum RequirementCommand {
+    /// 列出副本要求，以及各自被哪里引用
+    List,
+    /// 新建副本要求
+    Add {
+        name: String,
+        /// 条目，可重复，按顺序：份数[:存储位置条件[:分散键]]。份数是正整数或 all；
+        /// 存储位置条件写成 键=值，几个用逗号连起来，全部符合才算，不写是任意存储位置；
+        /// 例如 2、1:tier=ssd、2::disk、all:site=home:disk。条件里不能有冒号
+        #[arg(long = "clause", value_name = "条目", required = true)]
+        clauses: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 修改副本要求：改名，或者整体替换条目
+    Set {
+        name: String,
+        #[arg(long, value_name = "新名字")]
+        rename: Option<String>,
+        /// 条目，写法同 add；给出任何一条时整体替换
+        #[arg(long = "clause", value_name = "条目")]
+        clauses: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 删除副本要求（还被引用时不能删）
+    Rm {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BindingCommand {
+    /// 按顺序列出绑定：条件、命中多少文件、给出的部分
+    List,
+    /// 加一条绑定，排在最后
+    Add {
+        /// 文件标签条件：键=值，几个用逗号连起来，文件的标签全部符合才命中
+        condition: String,
+        #[command(flatten)]
+        parts: PartArgs,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 修改第几条绑定（从 1 起，见 list）
+    Set {
+        number: usize,
+        /// 新的文件标签条件
+        #[arg(long)]
+        condition: Option<String>,
+        #[command(flatten)]
+        parts: PartArgs,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 把第几条绑定挪到第几位
+    Mv {
+        number: usize,
+        to: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 删除第几条绑定
+    Rm {
+        number: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn err(e: impl ToString) -> Failure {
+    e.to_string()
+}
+
+/// 引用一个副本要求：先按名字找；找不到又写成 `标签=值` 的，用自动生成的“1 份，放在 标签=值”。
+fn cache_requirement(config: &mut PolicyConfig, text: &str) -> Result<RequirementId, Failure> {
+    if let Some(r) = config.requirement_named(text) {
+        return Ok(r.id);
+    }
+    if text.contains('=') {
+        let sel = policy_store::parse_selector(text).map_err(err)?;
+        return Ok(config.auto_requirement(&[ReplicaRequirementClause::n_of(1, sel)]));
+    }
+    Err(format!(
+        "没有名为 {text} 的副本要求（缓存也可以写成 标签=值）"
+    ))
+}
+
+/// 把修改叠到 `parts` 上；用到的自动生成的副本要求加进 `config`。
+fn edit_parts(
+    config: &mut PolicyConfig,
+    parts: &mut PolicyParts,
+    a: &PartArgs,
+) -> Result<(), Failure> {
+    for p in &a.unset {
+        match p {
+            Part::ExpectedPlacement => parts.expected_placement = None,
+            Part::MinCopies => parts.min_copies = None,
+            Part::Read => parts.read = None,
+            Part::Write => parts.write = None,
+        }
+    }
+    if let Some(name) = &a.placement {
+        let r = config
+            .requirement_named(name)
+            .ok_or_else(|| format!("没有名为 {name} 的副本要求"))?;
+        parts.expected_placement = Some(r.id);
+    }
+    if let Some(n) = a.copies {
+        if n == 0 {
+            return Err("份数必须大于零".to_string());
+        }
+        let mut clause = ReplicaRequirementClause::n_of(n, Selector::any());
+        clause.spread_by = a.spread_by.clone().filter(|s| !s.is_empty());
+        parts.expected_placement = Some(config.auto_requirement(&[clause]));
+    }
+    if a.min_copies.is_some() || a.count_by.is_some() {
+        let m = parts.min_copies.get_or_insert(MinCopies::of(1));
+        if let Some(n) = a.min_copies {
+            m.copies = n;
+        }
+        if let Some(k) = &a.count_by {
+            m.count_by = Some(k.clone()).filter(|k| !k.is_empty());
+        }
+    }
+    if a.read_cache.is_some() || a.read_ttl.is_some() {
+        let mut r = parts.read.clone().unwrap_or(ReadPart {
+            cache: None,
+            ttl: DEFAULT_CACHE_TTL,
+        });
+        if let Some(text) = &a.read_cache {
+            r.cache = match text.as_str() {
+                "" => None,
+                t => Some(cache_requirement(config, t)?),
+            };
+        }
+        if let Some(t) = a.read_ttl {
+            r.ttl = t;
+        }
+        parts.read = Some(r);
+    }
+    if a.concurrent_copies.is_some() || a.write_cache.is_some() || a.write_ttl.is_some() {
+        let mut w = parts.write.clone().unwrap_or(WritePart {
+            concurrent_copies: Count::All,
+            cache: None,
+            ttl: DEFAULT_CACHE_TTL,
+        });
+        if let Some(c) = a.concurrent_copies {
+            w.concurrent_copies = c;
+        }
+        if let Some(text) = &a.write_cache {
+            w.cache = match text.as_str() {
+                "" => None,
+                t => Some(cache_requirement(config, t)?),
+            };
+        }
+        if let Some(t) = a.write_ttl {
+            w.ttl = t;
+        }
+        parts.write = Some(w);
+    }
+    if let Some(t) = a.cache_ttl {
+        if let Some(r) = &mut parts.read {
+            r.ttl = t;
+        }
+        if let Some(w) = &mut parts.write {
+            w.ttl = t;
+        }
+    }
+    Ok(())
+}
+
+/// 文件系统级设置，没设置的部分写出内置默认。
+fn print_fs_level(config: &PolicyConfig, fallback: Option<&str>) {
+    println!("文件系统级设置：");
+    for part in Part::ALL {
+        match policy_store::part_text(config, &config.fs_level, part) {
+            Some(t) => println!("  {}：{t}", part.label()),
+            None => println!(
+                "  {}：{}（内置默认）",
+                part.label(),
+                policy_store::builtin_part_text(part)
+            ),
+        }
+    }
+    println!("  备用存储位置：{}", fallback.unwrap_or("不用"));
+}
+
+fn print_binding(config: &PolicyConfig, i: usize, b: &Binding, hits: Option<usize>) {
+    let hits = hits.map_or(String::new(), |n| format!("，命中 {n} 个文件"));
+    println!(
+        "第 {} 条：{}{hits}",
+        i + 1,
+        policy_store::condition_text(&b.condition)
+    );
+    for part in Part::ALL {
+        if let Some(t) = policy_store::part_text(config, &b.parts, part) {
+            println!("  {}：{t}", part.label());
+        }
+    }
+}
+
+/// 只看配置的存储位置（命令行不接入存储位置）：按配置算，空间未知。
+fn configured_locations(meta: &Meta) -> Result<Vec<LocationInfo>, Failure> {
+    let nothing = locations::Attached {
+        stores: Vec::new(),
+        managed: Vec::new(),
+        problems: Vec::new(),
+    };
+    locations::view(meta, &nothing).map_err(err)
+}
+
+/// 预览从 `before` 改成 `after`，不合理时报错；`dry_run` 时到此为止，否则保存。
+fn preview_and_commit(
+    meta: &Meta,
+    version: &str,
+    before: &PolicyConfig,
+    after: &PolicyConfig,
+    dry_run: bool,
+) -> Result<Option<PolicyConfig>, Failure> {
+    preview_and_commit_with(meta, version, before, after, None, dry_run)
+}
+
+/// 同 [`preview_and_commit`]，`new_fallback` 给了就同时改备用存储位置（空串表示不用）：
+/// 预览里的提示按新的算，和设置一起保存。
+fn preview_and_commit_with(
+    meta: &Meta,
+    version: &str,
+    before: &PolicyConfig,
+    after: &PolicyConfig,
+    new_fallback: Option<&str>,
+    dry_run: bool,
+) -> Result<Option<PolicyConfig>, Failure> {
+    after.check().map_err(err)?;
+    let view = configured_locations(meta)?;
+    let fallback = match new_fallback {
+        Some(v) => Some(v.to_string()).filter(|v| !v.is_empty()),
+        None => policy_store::fallback(meta).map_err(err)?,
+    }
+    .and_then(|s| policy_store::parse_selector(&s).ok());
+    let p = policy_preview::preview(
+        meta,
+        &by_configuration(&view),
+        fallback.as_ref(),
+        before,
+        after,
+    )
+    .map_err(err)?;
+    let unknown = p.short.iter().any(|s| s.room.is_none());
+    let shown = policy_preview::Preview {
+        short: p.short.into_iter().filter(|s| s.room.is_some()).collect(),
+        ..p
+    };
+    println!(
+        "{}：",
+        if dry_run {
+            "预览（没有保存）"
+        } else {
+            "预览"
+        }
+    );
+    for line in shown.lines() {
+        println!("  {line}");
+    }
+    if unknown && shown.copy_bytes > 0 {
+        println!("  目标空间够不够：命令行不接入存储位置，看不出来（网页界面的预览会算）");
+    }
+    for c in &shown.conflicts {
+        println!("提示：{c}");
+    }
+    if dry_run {
+        return Ok(None);
+    }
+    let saved = policy_store::commit(meta, version, after, new_fallback).map_err(err)?;
+    println!("已保存；常驻进程在运行时会尽快按新的设置调和，没有时下次启动后调和。");
+    Ok(Some(saved))
+}
+
+pub(crate) fn policy(
+    meta: &Arc<Meta>,
+    parts: PartArgs,
+    fallback: Option<String>,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let (version, before) = policy_store::snapshot(meta).map_err(err)?;
+    if parts.is_empty() && fallback.is_none() {
+        print_fs_level(
+            &before,
+            policy_store::fallback(meta).map_err(err)?.as_deref(),
+        );
+        return Ok(());
+    }
+    let mut after = before.clone();
+    let mut fs_level = after.fs_level.clone();
+    edit_parts(&mut after, &mut fs_level, &parts)?;
+    after.fs_level = fs_level;
+    let fallback = fallback
+        .map(|v| {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                policy_store::parse_selector(&v).map_err(err)?;
+            }
+            Ok::<_, Failure>(v)
+        })
+        .transpose()?;
+    let current = policy_store::fallback(meta)
+        .map_err(err)?
+        .unwrap_or_default();
+    let fallback = fallback.filter(|v| {
+        policy_store::parse_selector(v).map_or(String::new(), |s| s.to_string()) != current
+    });
+    if after == before && fallback.is_none() {
+        println!("没有变化");
+    } else if preview_and_commit_with(
+        meta,
+        &version,
+        &before,
+        &after,
+        fallback.as_deref(),
+        dry_run,
+    )?
+    .is_none()
+    {
+        return Ok(());
+    }
+    let (_, now) = policy_store::snapshot(meta).map_err(err)?;
+    let fb = policy_store::fallback(meta).map_err(err)?;
+    print_fs_level(&now, fb.as_deref());
+    Ok(())
+}
+
+fn parse_clause(text: &str) -> Result<ReplicaRequirementClause, Failure> {
+    let mut it = text.splitn(3, ':');
+    let count = it.next().unwrap_or_default().trim();
+    let count = match count {
+        "all" => Count::All,
+        n => Count::N(
+            n.parse()
+                .map_err(|_| format!("条目的份数要是正整数或 all：{text}"))?,
+        ),
+    };
+    let selector =
+        policy_store::parse_clause_selector(it.next().unwrap_or_default().trim()).map_err(err)?;
+    let spread_by = it
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(ReplicaRequirementClause {
+        count,
+        selector,
+        spread_by,
+    })
+}
+
+fn requirement_id(config: &PolicyConfig, name: &str) -> Result<RequirementId, Failure> {
+    Ok(config
+        .requirement_named(name)
+        .ok_or_else(|| format!("没有名为 {name} 的副本要求"))?
+        .id)
+}
+
+pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(), Failure> {
+    let (version, before) = policy_store::snapshot(meta).map_err(err)?;
+    let (change, dry_run) = match cmd {
+        RequirementCommand::List => {
+            if before.requirements.is_empty() {
+                println!("还没有副本要求");
+            }
+            for r in &before.requirements {
+                println!("{}：{}", r.name, policy_store::clauses_text(&r.clauses));
+                let users = before.used_by(r.id);
+                if users.is_empty() {
+                    println!("  没有被引用");
+                } else {
+                    println!("  被引用：{}", users.join("、"));
+                }
+            }
+            return Ok(());
+        }
+        RequirementCommand::Add {
+            name,
+            clauses,
+            dry_run,
+        } => (
+            ConfigChange::CreateRequirement {
+                name,
+                clauses: clauses
+                    .iter()
+                    .map(|c| parse_clause(c))
+                    .collect::<Result<_, _>>()?,
+            },
+            dry_run,
+        ),
+        RequirementCommand::Set {
+            name,
+            rename,
+            clauses,
+            dry_run,
+        } => {
+            let id = requirement_id(&before, &name)?;
+            let old = before.requirement(id).expect("刚找到");
+            let clauses = if clauses.is_empty() {
+                old.clauses.clone()
+            } else {
+                clauses
+                    .iter()
+                    .map(|c| parse_clause(c))
+                    .collect::<Result<_, _>>()?
+            };
+            (
+                ConfigChange::UpdateRequirement {
+                    id,
+                    name: rename.unwrap_or(name),
+                    clauses,
+                },
+                dry_run,
+            )
+        }
+        RequirementCommand::Rm { name, dry_run } => (
+            ConfigChange::DeleteRequirement(requirement_id(&before, &name)?),
+            dry_run,
+        ),
+    };
+    let after = before.apply(&change).map_err(err)?;
+    preview_and_commit(meta, &version, &before, &after, dry_run)?;
+    Ok(())
+}
+
+fn binding_at(config: &PolicyConfig, number: usize) -> Result<&Binding, Failure> {
+    number
+        .checked_sub(1)
+        .and_then(|i| config.bindings.get(i))
+        .ok_or_else(|| {
+            format!(
+                "没有第 {number} 条绑定（现在有 {} 条）",
+                config.bindings.len()
+            )
+        })
+}
+
+pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failure> {
+    let (version, before) = policy_store::snapshot(meta).map_err(err)?;
+    let (after, dry_run) = match cmd {
+        BindingCommand::List => {
+            if before.bindings.is_empty() {
+                println!("还没有绑定：所有文件都用文件系统级设置");
+            }
+            let (hits, unmatched) = policy_preview::binding_hits(meta, &before).map_err(err)?;
+            for (i, b) in before.bindings.iter().enumerate() {
+                print_binding(&before, i, b, hits.get(i).copied());
+            }
+            println!("一条都没命中、全部用文件系统级设置的文件：{unmatched} 个");
+            return Ok(());
+        }
+        BindingCommand::Add {
+            condition,
+            parts,
+            dry_run,
+        } => {
+            let mut config = before.clone();
+            let mut p = PolicyParts::default();
+            edit_parts(&mut config, &mut p, &parts)?;
+            let condition = policy_store::parse_condition(&condition).map_err(err)?;
+            let after = config
+                .apply(&ConfigChange::AddBinding {
+                    condition,
+                    parts: p,
+                })
+                .map_err(err)?;
+            (after, dry_run)
+        }
+        BindingCommand::Set {
+            number,
+            condition,
+            parts,
+            dry_run,
+        } => {
+            let b = binding_at(&before, number)?.clone();
+            let mut config = before.clone();
+            let mut p = b.parts.clone();
+            edit_parts(&mut config, &mut p, &parts)?;
+            let condition = match condition {
+                Some(c) => policy_store::parse_condition(&c).map_err(err)?,
+                None => b.condition.clone(),
+            };
+            let after = config
+                .apply(&ConfigChange::UpdateBinding {
+                    id: b.id,
+                    condition,
+                    parts: p,
+                })
+                .map_err(err)?;
+            (after, dry_run)
+        }
+        BindingCommand::Mv {
+            number,
+            to,
+            dry_run,
+        } => {
+            let id = binding_at(&before, number)?.id;
+            binding_at(&before, to)?;
+            let mut order: Vec<_> = before.bindings.iter().map(|b| b.id).collect();
+            order.remove(number - 1);
+            order.insert(to - 1, id);
+            let after = before
+                .apply(&ConfigChange::ReorderBindings(order))
+                .map_err(err)?;
+            (after, dry_run)
+        }
+        BindingCommand::Rm { number, dry_run } => {
+            let id = binding_at(&before, number)?.id;
+            let after = before
+                .apply(&ConfigChange::DeleteBinding(id))
+                .map_err(err)?;
+            (after, dry_run)
+        }
+    };
+    if let Some(saved) = preview_and_commit(meta, &version, &before, &after, dry_run)? {
+        for (i, b) in saved.bindings.iter().enumerate() {
+            print_binding(&saved, i, b, None);
+        }
+    }
+    Ok(())
+}

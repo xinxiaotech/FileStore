@@ -14,7 +14,7 @@ export const APPLY_GROUPS: { id: ApplyGroupId; title: string; desc: string; defa
 ]
 
 /** 一个键的改动。from 为 null：原来没有；to 为 null：去掉。 */
-export interface LabelChange {
+export interface FileTagChange {
   key: string
   from: string | null
   to: string | null
@@ -22,7 +22,7 @@ export interface LabelChange {
 
 export interface ApplyFile {
   name: string
-  changes: LabelChange[]
+  changes: FileTagChange[]
   on: boolean
 }
 
@@ -33,7 +33,7 @@ export interface ApplyDir {
   /** 其中选中的文件数。 */
   onCount: number
   /** 这些文件的改动，多数文件相同；例如“类型：无 → 原始录像”。 */
-  changes: LabelChange[]
+  changes: FileTagChange[]
   /** 展开后才有；文件多时只给前面一部分。 */
   files?: ApplyFile[]
 }
@@ -63,7 +63,7 @@ export interface ApplyRulesData {
   impact: ApplyImpact | null
 }
 
-export function changeText(c: LabelChange): string {
+export function changeText(c: FileTagChange): string {
   if (c.to === null) return `${c.key}：${c.from || '（空）'} → 无`
   return `${c.key}：${c.from === null ? '无' : c.from || '（空）'} → ${c.to || '（空）'}`
 }

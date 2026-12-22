@@ -334,6 +334,7 @@ dependencies = [
  "filestore-winfsp",
  "fuser",
  "getrandom",
+ "libc",
  "tempfile",
 ]
 

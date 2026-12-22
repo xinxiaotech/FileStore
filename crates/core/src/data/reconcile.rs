@@ -16,7 +16,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::writes::Written;
 use super::{
@@ -67,10 +67,135 @@ impl ReconcileReport {
     }
 }
 
+/// `param` 里全量调和的请求：值是一个计数，每次请求加一。
+const REQUEST_KEY: &str = "reconcile_requested";
+
+/// 记下需要一次全量调和：绑定、副本要求、文件系统级设置改了时调用，和改动在同一个事务里。
+/// 记在元数据库里，别的进程（命令行改的设置）和重启之后也看得到；常驻进程的维护循环看到
+/// 就尽快调和一次，开始之后没有新的请求、调和又做完了才清掉。
+pub fn request_full_reconcile(c: &rusqlite::Connection) -> Result<(), DataError> {
+    c.execute(
+        "INSERT INTO param(key, value) VALUES(?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        params![REQUEST_KEY],
+    )?;
+    Ok(())
+}
+
+/// 有没有还没做的全量调和的请求；有时返回它的计数。
+pub fn full_reconcile_requested(meta: &crate::meta::Meta) -> Result<Option<String>, DataError> {
+    meta.with(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM param WHERE key=?1",
+            params![REQUEST_KEY],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+}
+
+/// 等着重新规划的 blob。每次请求给一个递增的序号：全量调和结束时只去掉它开始之前请求的，
+/// 调和期间又请求的（哪怕这个 blob 开始前就在等）留着，按新的策略再调和一次。
+#[derive(Default)]
+pub(crate) struct Invalidated {
+    last: u64,
+    blobs: BTreeMap<BlobId, u64>,
+}
+
+impl Invalidated {
+    fn add(&mut self, blobs: impl IntoIterator<Item = BlobId>) {
+        for b in blobs {
+            self.last += 1;
+            self.blobs.insert(b, self.last);
+        }
+    }
+}
+
 impl DataLayer {
+    /// 有没有还没做的全量调和的请求（见 [`request_full_reconcile`]）。读不出来时按没有算，
+    /// 定期的调和照样会做。
+    pub fn full_reconcile_requested(&self) -> bool {
+        full_reconcile_requested(&self.meta).is_ok_and(|v| v.is_some())
+    }
+
     /// 调和所有 object。
     pub fn reconcile(&self) -> Result<ReconcileReport, DataError> {
         self.reconcile_with(&mut |_, _| true)
+    }
+
+    /// 这些 blob 的策略变了（例如文件标签改了），需要重新规划。只记下，由常驻进程的维护循环
+    /// 尽快调和它们的 object（[`DataLayer::reconcile_invalidated_with`]）。
+    pub fn invalidate(&self, blobs: &[BlobId]) {
+        self.invalidated.lock().unwrap().add(blobs.iter().copied());
+    }
+
+    /// 有没有等着重新规划的 blob。
+    pub fn has_invalidated(&self) -> bool {
+        !self.invalidated.lock().unwrap().blobs.is_empty()
+    }
+
+    /// 进程要退出、没有维护循环来调和等着重新规划的 blob 时（命令行的一次性命令），把它们
+    /// 改记成全量调和的请求，下次有常驻进程时做。
+    pub fn persist_invalidated(&self) -> Result<(), DataError> {
+        if self.invalidated.lock().unwrap().blobs.is_empty() {
+            return Ok(());
+        }
+        self.meta.with(|c| request_full_reconcile(c))?;
+        self.invalidated.lock().unwrap().blobs.clear();
+        Ok(())
+    }
+
+    /// 调和等着重新规划的 blob 的 object。进度和取消同 [`DataLayer::reconcile_with`]；
+    /// 取消时没调和的 blob 放回去。
+    pub fn reconcile_invalidated_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<ReconcileReport, DataError> {
+        let blobs: Vec<BlobId> = std::mem::take(&mut self.invalidated.lock().unwrap().blobs)
+            .into_keys()
+            .collect();
+        let mut objects: Vec<(BlobId, ObjectId)> = Vec::new();
+        let listed = self.meta.with(|c| {
+            let mut stmt = c.prepare("SELECT DISTINCT object_id FROM slice WHERE blob_id=?1")?;
+            for blob in &blobs {
+                let rows =
+                    stmt.query_map(params![blob.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+                for row in rows {
+                    objects.push((*blob, ObjectId(to16(row?)?)));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = listed {
+            self.invalidate(&blobs);
+            return Err(e);
+        }
+        let mut report = ReconcileReport::default();
+        let total = objects.len();
+        for (done, (_, id)) in objects.iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                let left: BTreeSet<BlobId> = objects[done..].iter().map(|(b, _)| *b).collect();
+                self.invalidate(&left.into_iter().collect::<Vec<_>>());
+                break;
+            }
+            report.checked += 1;
+            self.add_object_report(&mut report, *id);
+        }
+        Ok(report)
+    }
+
+    fn add_object_report(&self, report: &mut ReconcileReport, id: ObjectId) {
+        match self.reconcile_object(id) {
+            Ok(r) => {
+                report.copied += r.copied;
+                report.fallback += r.fallback;
+                report.removed += r.removed;
+                report.protected += r.protected;
+                report.unsatisfied += usize::from(r.unsatisfied);
+            }
+            Err(_) => report.failed += 1,
+        }
     }
 
     /// 同 [`DataLayer::reconcile`]，每调和一个 object 之前调用 `progress(已调和的个数, 总数)`；
@@ -80,6 +205,8 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReconcileReport, DataError> {
+        let requested = full_reconcile_requested(&self.meta)?;
+        let started_after = self.invalidated.lock().unwrap().last;
         let ids: Vec<ObjectId> = self.meta.with(|c| {
             let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
@@ -97,16 +224,25 @@ impl DataLayer {
                 break;
             }
             report.checked += 1;
-            match self.reconcile_object(id) {
-                Ok(r) => {
-                    report.copied += r.copied;
-                    report.fallback += r.fallback;
-                    report.removed += r.removed;
-                    report.protected += r.protected;
-                    report.unsatisfied += usize::from(r.unsatisfied);
+            self.add_object_report(&mut report, id);
+        }
+        if !report.cancelled {
+            // 开始时记着的请求和等着重新规划的 blob 都已经按开始之后读到的策略调和过；
+            // 这期间新来的请求留着，下一次再做，包括开始前就在等、这期间又请求了一次的 blob。
+            self.meta.with(|c| {
+                if let Some(v) = &requested {
+                    c.execute(
+                        "DELETE FROM param WHERE key=?1 AND value=?2",
+                        params![REQUEST_KEY, v],
+                    )?;
                 }
-                Err(_) => report.failed += 1,
-            }
+                Ok(())
+            })?;
+            self.invalidated
+                .lock()
+                .unwrap()
+                .blobs
+                .retain(|_, seq| *seq > started_after);
         }
         Ok(report)
     }
@@ -139,7 +275,7 @@ impl DataLayer {
             .filter(|r| !r.cache)
             .map(|r| r.loc)
             .collect();
-        let policy = self.policy.policy_of(blob);
+        let policy = self.policy.policy_of(blob)?;
         // 放下这个 object 之后会低于保留空间的存储位置不放新副本。
         let size = stored_size as u64;
         let view = self.room_for(&self.view(), size, super::Purpose::Write);
@@ -521,16 +657,21 @@ impl DataLayer {
         let mut plans: HashMap<Key, bool> = HashMap::new();
         let (mut count, mut bytes) = (0, 0);
         for (object, size, blob) in candidates {
-            let k = *policy_of.entry(blob).or_insert_with(|| {
-                let p = self.policy.policy_of(blob);
-                match policies.iter().position(|q| *q == p) {
-                    Some(i) => i,
-                    None => {
-                        policies.push(p);
-                        policies.len() - 1
-                    }
+            let k = match policy_of.get(&blob) {
+                Some(k) => *k,
+                None => {
+                    let p = self.policy.policy_of(blob)?;
+                    let k = match policies.iter().position(|q| *q == p) {
+                        Some(i) => i,
+                        None => {
+                            policies.push(p);
+                            policies.len() - 1
+                        }
+                    };
+                    policy_of.insert(blob, k);
+                    k
                 }
-            });
+            };
             let super::ObjectReplicas {
                 counted,
                 quarantined,
