@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,64 @@ const LONG: Duration = Duration::from_secs(25 * 60);
 /// 启动最多等多久：机器很忙时要好些秒。比 FileStore 等驱动启动的时间短，好说出原因。
 const START: Duration = Duration::from_secs(50);
 
+/// 启动了的 rclone。只有一个，放在这里：不管从哪里退出都要结束它。
+enum Running {
+    No,
+    Yes(Child),
+    /// 正在退出：不再启动。
+    Never,
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running::No);
+
+/// 结束 rclone，从此不再启动。可以重复调用。
+pub fn kill() {
+    let mut r = RUNNING.lock().unwrap();
+    if let Running::Yes(c) = &mut *r {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    *r = Running::Never;
+}
+
+/// 启动它，记在 [`RUNNING`] 里；返回它的标准错误。
+fn spawn(cmd: &mut Command) -> std::io::Result<ChildStderr> {
+    let mut r = RUNNING.lock().unwrap();
+    if matches!(*r, Running::Never) {
+        return Err(std::io::Error::other("正在退出"));
+    }
+    die_with_us(cmd);
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take();
+    *r = Running::Yes(child);
+    stderr.ok_or_else(|| std::io::Error::other("没有拿到它的标准错误"))
+}
+
+/// 这个驱动被强行结束、来不及结束 rclone 时，由系统结束它。只有 Linux 能这样（而且要由活得和进程
+/// 一样久的线程启动它，这里是主线程）；别的系统上 FileStore 结束驱动时连同它的子进程一起结束。
+#[cfg(target_os = "linux")]
+fn die_with_us(cmd: &mut Command) {
+    use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
+    use std::os::unix::process::CommandExt;
+    let me = getpid();
+    // SAFETY: 分叉之后、换成新程序之前只做两个系统调用，不分配内存，不拿锁。
+    unsafe {
+        cmd.pre_exec(move || {
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            // 设好之前驱动就没了：不会再有信号来。
+            if getppid() == Some(me) {
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_us(_: &mut Command) {}
+
 pub struct Rclone {
-    child: Mutex<Child>,
     address: String,
     /// 请求头里的登录。
     login: String,
@@ -58,30 +114,30 @@ fn find() -> PathBuf {
 impl Rclone {
     pub fn start() -> Result<Self, Refuse> {
         let (user, pass) = (random_hex(), random_hex());
-        let mut child = Command::new(find())
-            .args([
-                "rcd",
-                "--rc-addr=127.0.0.1:0",
-                "--rc-serve",
-                "--ask-password=false",
-                "--contimeout=15s",
-                "--timeout=2m",
-                "--low-level-retries=5",
-                "--log-level=NOTICE",
-            ])
-            // 不放在参数里：别的用户看得到参数。
-            .env("RCLONE_RC_USER", &user)
-            .env("RCLONE_RC_PASS", &pass)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Refuse::attention(format!(
-                    "启动不了 rclone（{e}）：先装上它，让 FileStore 找得到，再用 rclone config 配好远端"
-                ))
-            })?;
-        let stderr = child.stderr.take().expect("刚要过");
+        let stderr = spawn(
+            Command::new(find())
+                .args([
+                    "rcd",
+                    "--rc-addr=127.0.0.1:0",
+                    "--rc-serve",
+                    "--ask-password=false",
+                    "--contimeout=15s",
+                    "--timeout=2m",
+                    "--low-level-retries=5",
+                    "--log-level=NOTICE",
+                ])
+                // 不放在参数里：别的用户看得到参数。
+                .env("RCLONE_RC_USER", &user)
+                .env("RCLONE_RC_PASS", &pass)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|e| {
+            Refuse::attention(format!(
+                "启动不了 rclone（{e}）：先装上它，让 FileStore 找得到，再用 rclone config 配好远端"
+            ))
+        })?;
         let (tx, rx) = mpsc::channel();
         let said = Arc::new(Mutex::new(String::new()));
         let last = said.clone();
@@ -110,31 +166,21 @@ impl Rclone {
                 }
             }
         });
-        let address = rx.recv_timeout(START).map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            match e {
-                // 它自己退出了：配置文件读不了、参数不认识（太旧）之类的。
-                mpsc::RecvTimeoutError::Disconnected => {
-                    Refuse::attention(format!("rclone 启动之后就退出了：{}", said.lock().unwrap()))
-                }
-                mpsc::RecvTimeoutError::Timeout => {
-                    Refuse::transient(format!("rclone 过了 {} 秒还没有启动好", START.as_secs()))
-                }
+        // 没有启动好的，驱动退出时结束它：打不开的驱动 FileStore 会停掉。
+        let address = rx.recv_timeout(START).map_err(|e| match e {
+            // 它自己退出了：配置文件读不了、参数不认识（太旧）之类的。
+            mpsc::RecvTimeoutError::Disconnected => {
+                Refuse::attention(format!("rclone 启动之后就退出了：{}", said.lock().unwrap()))
+            }
+            mpsc::RecvTimeoutError::Timeout => {
+                Refuse::transient(format!("rclone 过了 {} 秒还没有启动好", START.as_secs()))
             }
         })?;
         Ok(Self {
-            child: Mutex::new(child),
             address,
             login: base64(format!("{user}:{pass}").as_bytes()),
             no_space: AtomicBool::new(false),
         })
-    }
-
-    pub fn kill(&self) {
-        let mut c = self.child.lock().unwrap();
-        let _ = c.kill();
-        let _ = c.wait();
     }
 
     /// 发一个请求，返回状态码和内容。
@@ -144,11 +190,16 @@ impl Rclone {
             Ok(s) => s,
             // 它没了：驱动跟着退出，由 FileStore 过一会儿重新启动两个。
             Err(e) => {
-                if matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
+                let alive = match &mut *RUNNING.lock().unwrap() {
+                    Running::Yes(c) => matches!(c.try_wait(), Ok(None)),
+                    // 正在退出。
+                    _ => true,
+                };
+                if alive {
                     return Err(lost(e));
                 }
                 eprintln!("rclone 自己退出了");
-                std::process::exit(1);
+                crate::leave(1);
             }
         };
         s.set_read_timeout(Some(wait)).map_err(lost)?;

@@ -117,6 +117,8 @@ fn the_rclone_driver_on_a_real_rclone() {
     unsafe { std::env::set_var("RCLONE_BWLIMIT", "1M") };
     let interrupted = dir.path().join("interrupted");
     an_interrupted_upload_leaves_nothing_behind(&here, &interrupted);
+    #[cfg(target_os = "linux")]
+    rclone_never_outlives_the_driver(&dir.path().join("orphan"));
 
     unsafe {
         std::env::remove_var("RCLONE_BWLIMIT");
@@ -216,6 +218,67 @@ fn an_interrupted_upload_leaves_nothing_behind(here: &Registry, path: &Path) {
     s.put(oid(1), b"again").unwrap();
     assert_eq!(s.get(oid(1)).unwrap(), b"again");
     s.close().unwrap();
+}
+
+/// 直接按协议和驱动说话：FileStore 在它正上传时没了（管道两头都断）、它自己被强行结束，都不留下
+/// rclone。
+#[cfg(target_os = "linux")]
+fn rclone_never_outlives_the_driver(base: &Path) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let children = |pid: u32| -> Vec<String> {
+        let list = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        list.split_whitespace().map(str::to_string).collect()
+    };
+    // 僵尸进程的 cmdline 是空的。
+    let gone =
+        |pid: &str| std::fs::read(format!("/proc/{pid}/cmdline")).map_or(true, |b| b.is_empty());
+    for round in 0..6 {
+        let state = base.join(format!("state{round}"));
+        std::fs::create_dir_all(&state).unwrap();
+        let mut driver = Command::new(env!("CARGO_BIN_EXE_filestore-driver-rclone"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut to = driver.stdin.take().unwrap();
+        let mut from = BufReader::new(driver.stdout.take().unwrap());
+        let mut line = String::new();
+        let settings = config(&base.join(format!("place{round}")))
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone().into()))
+            .collect::<serde_json::Map<_, _>>();
+        let open = serde_json::json!({"id": 1, "op": "open", "protocol": 1, "settings": settings,
+            "state_dir": state.to_str().unwrap()});
+        writeln!(to, "{open}").unwrap();
+        from.read_line(&mut line).unwrap();
+        writeln!(to, r#"{{"id":2,"op":"init","location":"{ID}"}}"#).unwrap();
+        from.read_line(&mut line).unwrap();
+        assert_eq!(line.matches("\"ok\":true").count(), 2, "{line}");
+        let rclone = children(driver.id());
+        assert_eq!(rclone.len(), 1);
+        // 大小不一：有的正好在回答，有的还在传。
+        for n in 0..6u8 {
+            let body = vec![n; 20_000 << (n * 2).min(6)];
+            let (id, object, len) = (3 + u32::from(n), oid(n), body.len());
+            writeln!(
+                to,
+                r#"{{"id":{id},"op":"put","object":"{object}","body":{len}}}"#
+            )
+            .unwrap();
+            to.write_all(&body).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100 * round));
+        if round == 5 {
+            driver.kill().unwrap();
+        }
+        drop(from);
+        drop(to);
+        driver.wait().unwrap();
+        eventually("rclone 也结束", || gone(&rclone[0]).then_some(()));
+    }
 }
 
 fn a_lease_taken_over_stops_this_side(here: &Registry, path: &Path) {

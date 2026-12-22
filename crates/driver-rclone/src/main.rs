@@ -8,9 +8,10 @@
 mod place;
 mod rclone;
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,23 +60,61 @@ type Answer = Result<(Map<String, Value>, Option<Vec<u8>>), Refuse>;
 
 /// 标准输出，和还没有回答的请求。一把锁：回答之后就不会再对同一个请求说“还在做”。
 struct Output {
-    waiting: HashSet<u64>,
+    waiting: BTreeSet<u64>,
+    /// 写不进去了（FileStore 不在了）：不再回答。
+    broken: bool,
 }
 
 impl Output {
-    fn send(line: &Value, body: &[u8]) {
+    fn send(&mut self, line: &Value, body: &[u8]) {
+        if self.broken {
+            return;
+        }
         let mut out = std::io::stdout().lock();
         let sent = writeln!(out, "{line}")
             .and_then(|()| out.write_all(body))
             .and_then(|()| out.flush());
-        if sent.is_err() {
-            // FileStore 不在了。
-            std::process::exit(1);
-        }
+        self.broken = sent.is_err();
     }
 }
 
-fn answer(output: &Mutex<Output>, id: u64, answer: Answer) {
+static OUTPUT: Mutex<Output> = Mutex::new(Output {
+    waiting: BTreeSet::new(),
+    broken: false,
+});
+
+static PLACE: Mutex<Option<Arc<Place>>> = Mutex::new(None);
+
+/// 用标准输出做一件事；写不进去了就离开。
+fn output(f: impl FnOnce(&mut Output)) {
+    let broken = {
+        let mut o = OUTPUT.lock().unwrap();
+        f(&mut o);
+        o.broken
+    };
+    if broken {
+        leave(1);
+    }
+}
+
+/// 离开这个进程：放开存储位置（有时限），结束 rclone。所有的出口都走这里，不能留下 rclone。只做
+/// 一次，别的线程走到这里就等着进程结束。
+fn leave(code: i32) -> ! {
+    static LEAVING: AtomicBool = AtomicBool::new(false);
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    let place = PLACE.lock().unwrap().take();
+    if let Some(p) = place {
+        p.close();
+    }
+    rclone::kill();
+    std::process::exit(code)
+}
+
+fn answer(id: u64, answer: Answer) {
     let (mut line, body) = match answer {
         Ok((mut fields, body)) => {
             fields.insert("ok".into(), json!(true));
@@ -92,9 +131,10 @@ fn answer(output: &Mutex<Output>, id: u64, answer: Answer) {
         }
     };
     line.insert("id".into(), json!(id));
-    let mut o = output.lock().unwrap();
-    o.waiting.remove(&id);
-    Output::send(&Value::Object(line), body.as_deref().unwrap_or_default());
+    output(|o| {
+        o.waiting.remove(&id);
+        o.send(&Value::Object(line), body.as_deref().unwrap_or_default());
+    });
 }
 
 fn field<'a>(request: &'a Value, name: &str) -> Result<&'a str, Refuse> {
@@ -160,21 +200,27 @@ fn perform(place: &Arc<Place>, op: &str, request: &Value, body: Vec<u8>) -> Answ
     Ok((out, content))
 }
 
+/// 主线程出了错也不留下 rclone。
+struct Last;
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        rclone::kill();
+    }
+}
+
 fn main() {
-    let output = Arc::new(Mutex::new(Output {
-        waiting: HashSet::new(),
-    }));
-    let ticking = output.clone();
-    std::thread::spawn(move || {
+    let _last = Last;
+    std::thread::spawn(|| {
         loop {
             std::thread::sleep(TICK);
-            let o = ticking.lock().unwrap();
-            for id in &o.waiting {
-                Output::send(&json!({"id": id, "progress": true}), &[]);
-            }
+            output(|o| {
+                for id in o.waiting.clone() {
+                    o.send(&json!({"id": id, "progress": true}), &[]);
+                }
+            });
         }
     });
-    let mut place: Option<Arc<Place>> = None;
     let mut input = std::io::stdin().lock();
     loop {
         let mut line = Vec::new();
@@ -195,36 +241,35 @@ fn main() {
             eprintln!("请求里没有 id 或 op，退出");
             break;
         };
-        output.lock().unwrap().waiting.insert(id);
-        match (op, &place) {
+        output(|o| {
+            o.waiting.insert(id);
+        });
+        let place = PLACE.lock().unwrap().clone();
+        match (op, place) {
             ("open", None) => {
                 let r = open(&request).map(|p| {
-                    place = Some(Arc::new(p));
+                    *PLACE.lock().unwrap() = Some(Arc::new(p));
                     let mut m = Map::new();
                     m.insert("protocol".into(), json!(PROTOCOL));
                     m.insert("snapshots".into(), json!(true));
                     (m, None)
                 });
-                answer(&output, id, r);
+                answer(id, r);
             }
             ("close", _) => {
-                if let Some(p) = place.take() {
+                let place = PLACE.lock().unwrap().take();
+                if let Some(p) = place {
                     p.close();
                 }
-                answer(&output, id, Ok((Map::new(), None)));
-                return;
+                answer(id, Ok((Map::new(), None)));
+                leave(0);
             }
-            (_, None) => answer(&output, id, Err(Refuse::transient("还没有打开".into()))),
+            (_, None) => answer(id, Err(Refuse::transient("还没有打开".into()))),
             (_, Some(p)) => {
-                let (p, output, op) = (p.clone(), output.clone(), op.to_string());
-                std::thread::spawn(move || {
-                    let r = perform(&p, &op, &request, body);
-                    answer(&output, id, r);
-                });
+                let op = op.to_string();
+                std::thread::spawn(move || answer(id, perform(&p, &op, &request, body)));
             }
         }
     }
-    if let Some(p) = place {
-        p.close();
-    }
+    leave(0);
 }

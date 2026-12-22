@@ -499,7 +499,7 @@ impl Place {
         Ok(())
     }
 
-    /// 放开：租约还是自己的就删掉，停掉 rclone。有时限：FileStore 等不了太久。
+    /// 放开：租约还是自己的就删掉。有时限：FileStore 等不了太久，rclone 也要在那之前结束。
     pub fn close(self: Arc<Self>) {
         *self.closed.lock().unwrap() = true;
         self.closing.notify_all();
@@ -514,7 +514,6 @@ impl Place {
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(Duration::from_secs(4));
-        self.rclone.kill();
     }
 }
 
