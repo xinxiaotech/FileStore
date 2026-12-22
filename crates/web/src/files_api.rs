@@ -835,7 +835,10 @@ pub(crate) fn upload(svc: &Services, req: &mut Request) -> R {
         _ => {}
     }
     let tmp = format!(".upload-{:016x}", crate::dav::rand_u64());
-    let a = fs.create(&ctx, dir, &tmp, 0o644, 0o022).map_err(fs_err)?;
+    // 新文件规则按最终的名字算；覆盖时改名留下原文件的标签。
+    let a = fs
+        .create_as(&ctx, dir, &tmp, &name, 0o644, 0o022)
+        .map_err(fs_err)?;
     let written = fs
         .open(&ctx, a.ino, false, true)
         .map_err(|e| e.to_string())

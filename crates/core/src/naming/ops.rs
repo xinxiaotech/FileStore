@@ -72,6 +72,29 @@ fn is_empty_dir(c: &Connection, ino: Ino) -> Result<bool, FsError> {
     }
 }
 
+/// 改名覆盖一个普通文件：被覆盖的文件的标签（连同来源）留给改过来的文件；改过来的文件自己的
+/// 非规则标签同一个键以它为准，它的规则标签不留（多半是按临时名字算出的，例如编辑器先写
+/// 临时文件再改名覆盖原文件）。返回改过来的文件的 blob（标签变了，要重新规划）。
+fn carry_tags(
+    tx: &Connection,
+    src: &Inode,
+    dst: &Inode,
+) -> Result<Option<crate::data::BlobId>, FsError> {
+    let before = super::tags::tags_of(tx, src.ino)?;
+    tx.execute(
+        "DELETE FROM file_tag WHERE ino=?1 AND by_rule=1",
+        params![src.ino as i64],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO file_tag(ino, key, value, source_name, entry, note, at, by_rule, rule_id)
+         SELECT ?1, key, value, source_name, entry, note, at, by_rule, rule_id
+         FROM file_tag WHERE ino=?2",
+        params![src.ino as i64, dst.ino as i64],
+    )?;
+    let after = super::tags::tags_of(tx, src.ino)?;
+    Ok((before != after).then_some(src.blob).flatten())
+}
+
 impl Fs {
     pub fn lookup(&self, ctx: &Ctx, parent: Ino, name: &str) -> Result<Attr, FsError> {
         let node = self.read_conn(|c| {
@@ -105,6 +128,7 @@ impl Fs {
         umask: u16,
         target: Option<&str>,
         rdev: u32,
+        rules_name: Option<&str>,
     ) -> Result<Attr, FsError> {
         check_name(name)?;
         let now = self.now();
@@ -157,6 +181,10 @@ impl Fs {
             if kind == Kind::Dir {
                 add_nlink(tx, parent, 1)?;
             }
+            // 新建的普通文件按所在目录的新文件规则打标签，和文件在同一次提交里。
+            if let Some(rules_name) = rules_name {
+                super::rules::tag_new_file(tx, ino, parent, rules_name, now)?;
+            }
             touch_dir(tx, parent, now)?;
             require(tx, ino)
         });
@@ -190,7 +218,7 @@ impl Fs {
             Kind::CharDev | Kind::BlockDev => return Err(FsError::Perm),
             _ => return Err(FsError::Invalid),
         }
-        self.create_node(ctx, parent, name, kind, mode, umask, None, rdev)
+        self.create_node(ctx, parent, name, kind, mode, umask, None, rdev, None)
     }
 
     pub fn mkdir(
@@ -201,10 +229,10 @@ impl Fs {
         mode: u16,
         umask: u16,
     ) -> Result<Attr, FsError> {
-        self.create_node(ctx, parent, name, Kind::Dir, mode, umask, None, 0)
+        self.create_node(ctx, parent, name, Kind::Dir, mode, umask, None, 0, None)
     }
 
-    /// 创建普通文件。创建之后需要读写时再调用 `open`。
+    /// 创建普通文件，按所在目录的新文件规则打标签。创建之后需要读写时再调用 `open`。
     pub fn create(
         &self,
         ctx: &Ctx,
@@ -213,7 +241,43 @@ impl Fs {
         mode: u16,
         umask: u16,
     ) -> Result<Attr, FsError> {
-        self.create_node(ctx, parent, name, Kind::File, mode, umask, None, 0)
+        self.create_node(
+            ctx,
+            parent,
+            name,
+            Kind::File,
+            mode,
+            umask,
+            None,
+            0,
+            Some(name),
+        )
+    }
+
+    /// 创建一个之后要改名为 `final_name` 的临时文件（网页上传、WebDAV 写入先写临时名，写完
+    /// 再改名）：新文件规则按最终的名字算。改名时覆盖了原文件的，按改名覆盖的规则留下原文件
+    /// 的标签（见 [`Fs::rename`]）。
+    pub fn create_as(
+        &self,
+        ctx: &Ctx,
+        parent: Ino,
+        name: &str,
+        final_name: &str,
+        mode: u16,
+        umask: u16,
+    ) -> Result<Attr, FsError> {
+        check_name(final_name)?;
+        self.create_node(
+            ctx,
+            parent,
+            name,
+            Kind::File,
+            mode,
+            umask,
+            None,
+            0,
+            Some(final_name),
+        )
     }
 
     pub fn symlink(
@@ -229,7 +293,17 @@ impl Fs {
         if target.len() > MAX_SYMLINK {
             return Err(FsError::NameTooLong);
         }
-        self.create_node(ctx, parent, name, Kind::Symlink, 0o777, 0, Some(target), 0)
+        self.create_node(
+            ctx,
+            parent,
+            name,
+            Kind::Symlink,
+            0o777,
+            0,
+            Some(target),
+            0,
+            None,
+        )
     }
 
     pub fn readlink(&self, ino: Ino) -> Result<String, FsError> {
@@ -319,6 +393,8 @@ impl Fs {
             if !is_empty_dir(tx, ino)? {
                 return Err(FsError::NotEmpty);
             }
+            // 目录上的新文件规则不随目录删除，变成失效的规则。
+            super::rules::orphan(tx, ino, now)?;
             tx.execute(
                 "DELETE FROM dentry WHERE parent=?1 AND name=?2",
                 params![parent as i64, name],
@@ -364,7 +440,7 @@ impl Fs {
             }
         }
         let now = self.now();
-        let removed = self.txn(|tx| {
+        let (removed, carried) = self.txn(|tx| {
             let sp = require_dir(tx, src_parent)?;
             let dp = require_dir(tx, dst_parent)?;
             for d in [&sp, &dp] {
@@ -375,7 +451,7 @@ impl Fs {
             let src_ino = dentry(tx, src_parent, src_name)?.ok_or(FsError::NotFound)?;
             let src = require(tx, src_ino)?;
             if src_parent == dst_parent && src_name == dst_name {
-                return Ok(None);
+                return Ok((None, None));
             }
             if !sticky_ok(ctx, &sp, &src) {
                 return Err(FsError::Perm);
@@ -423,19 +499,20 @@ impl Fs {
                 touch_ctime(tx, dst.ino, now)?;
                 touch_dir(tx, src_parent, now)?;
                 touch_dir(tx, dst_parent, now)?;
-                return Ok(None);
+                return Ok((None, None));
             }
             if src.kind == Kind::Dir && within(tx, dst_parent, src.ino)? {
                 return Err(FsError::Invalid);
             }
             let mut removed = None;
+            let mut carried = None;
             if let Some(d) = dst {
                 if flags.no_replace {
                     return Err(FsError::Exists);
                 }
                 // 两个名字指向同一个 inode：什么都不做。
                 if d.ino == src.ino {
-                    return Ok(None);
+                    return Ok((None, None));
                 }
                 if !sticky_ok(ctx, &dp, &d) {
                     return Err(FsError::Perm);
@@ -445,6 +522,12 @@ impl Fs {
                     (false, true) => return Err(FsError::IsDir),
                     (true, true) if !is_empty_dir(tx, d.ino)? => return Err(FsError::NotEmpty),
                     _ => {}
+                }
+                if d.kind == Kind::Dir {
+                    super::rules::orphan(tx, d.ino, now)?;
+                }
+                if src.kind == Kind::File && d.kind == Kind::File {
+                    carried = carry_tags(tx, &src, &d)?;
                 }
                 tx.execute(
                     "DELETE FROM dentry WHERE parent=?1 AND name=?2",
@@ -477,8 +560,11 @@ impl Fs {
             touch_ctime(tx, src.ino, now)?;
             touch_dir(tx, src_parent, now)?;
             touch_dir(tx, dst_parent, now)?;
-            Ok(removed)
+            Ok((removed, carried))
         })?;
+        if let Some(blob) = carried {
+            self.data.invalidate(&[blob]);
+        }
         if let Some(ino) = removed {
             self.maybe_purge(ino)?;
         }

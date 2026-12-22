@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -120,9 +120,25 @@ CREATE TABLE IF NOT EXISTS file_tag(
     entry TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
     at INTEGER NOT NULL,
+    by_rule INTEGER NOT NULL DEFAULT 0,
+    rule_id INTEGER,
     PRIMARY KEY(ino, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS file_tag_by_value ON file_tag(key, value);
+CREATE INDEX IF NOT EXISTS file_tag_by_rule ON file_tag(rule_id) WHERE rule_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS file_rule(
+    rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dir_ino INTEGER UNIQUE,
+    last_path TEXT NOT NULL DEFAULT '',
+    orphaned_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS file_rule_line(
+    rule_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    extensions TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    PRIMARY KEY(rule_id, position)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS replica_requirement(
     requirement_id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE
@@ -319,6 +335,17 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     // 版本 14：后台任务的记录（`task_record`）和后台事件（`event`）记进元数据库。两张都是新表，
     // 由建表补上，升级时没有要改的。
     // 版本 15：算定期检查到期的副本用的索引（`replica_verified`），由建表建出。
+    // 版本 16：新文件规则（`file_rule`、`file_rule_line`，新表由建表建出）；文件标签记下类别
+    // （`by_rule`）和打它的规则（`rule_id`）。已有的标签都是非规则的。
+    if (1..16).contains(&from)
+        && has_table(&tx, "file_tag")?
+        && !has_column(&tx, "file_tag", "by_rule")?
+    {
+        tx.execute_batch(
+            "ALTER TABLE file_tag ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE file_tag ADD COLUMN rule_id INTEGER;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -632,6 +659,8 @@ mod version_tests {
                 "blob",
                 "dentry",
                 "event",
+                "file_rule",
+                "file_rule_line",
                 "file_tag",
                 "fs_level_settings",
                 "gc_queue",
@@ -653,6 +682,7 @@ mod version_tests {
             names("index"),
             [
                 "dentry_by_ino",
+                "file_tag_by_rule",
                 "file_tag_by_value",
                 "inode_by_blob",
                 "replica_quarantined",
@@ -1127,6 +1157,42 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
+    }
+
+    #[test]
+    fn a_version_15_database_gets_rules_and_its_tags_stay_non_rule_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE file_tag(ino INTEGER NOT NULL, key TEXT NOT NULL,
+                   value TEXT NOT NULL, source_name TEXT NOT NULL DEFAULT '',
+                   entry TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
+                   PRIMARY KEY(ino, key)) WITHOUT ROWID;
+                 CREATE INDEX file_tag_by_value ON file_tag(key, value);
+                 INSERT INTO file_tag(ino, key, value, entry, at) VALUES(5, '类型', '照片', 'web', 7);
+                 PRAGMA user_version=15;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, row, rules): (i64, (i64, Option<i64>, String), i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT by_rule, rule_id, value FROM file_tag", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?,
+                    c.query_row("SELECT COUNT(*) FROM file_rule", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            (v, row, rules),
+            (SCHEMA_VERSION, (0, None, "照片".to_string()), 0)
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod error;
 mod ops;
 pub mod path;
 mod policy;
+mod rules;
 mod tags;
 
 use std::collections::HashMap;
@@ -19,7 +20,11 @@ use crate::data::{BlobId, DataError, DataLayer};
 use crate::meta::Meta;
 
 pub use policy::TagPolicy;
-pub use tags::{Entry, FileTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
+pub use rules::{
+    NewFileRule, RuleCounts, RuleId, RuleLine, check_lines, extension_of, extensions_text,
+    parse_extensions, parse_rule_tags,
+};
+pub use tags::{Entry, FileTag, RuleTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
 
 pub use error::FsError;
 

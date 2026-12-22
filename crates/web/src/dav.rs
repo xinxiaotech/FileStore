@@ -372,7 +372,8 @@ fn put(fs: &Fs, ctx: &Ctx, req: &mut Request, path: &str) -> R {
     }
     // 先写成临时名再改名覆盖：写到一半断开不会留下半个文件，也不会毁掉原来的文件。
     let tmp = format!(".dav-upload-{:016x}", rand_u64());
-    let a = fs.create(ctx, dir, &tmp, 0o644, 0o022)?;
+    // 新文件规则按最终的名字算；覆盖时改名留下原文件的标签。
+    let a = fs.create_as(ctx, dir, &tmp, &name, 0o644, 0o022)?;
     fs.open(ctx, a.ino, false, true)?;
     // 读请求体出错是请求的问题（400）；写入和刷出出错按文件系统的错误回答：空间不足是 507，
     // 存储位置离线之类是 503。
@@ -494,8 +495,16 @@ fn move_copy(fs: &Fs, ctx: &Ctx, req: &Request, src: &str) -> R {
         if !overwrite {
             return Ok(status(412));
         }
-        // 目标已有：先删掉（目录连同内容），再放过来。
-        remove_any(fs, ctx, dd, &dn, da)?;
+        // 目标已有：先删掉（目录连同内容），再放过来。普通文件移过来覆盖普通文件时不先删，
+        // 直接改名覆盖：和改名覆盖一样，留下原文件的标签（编辑器常这样保存）。
+        // 两个名字是同一个文件（硬链接）时改名什么也不做，仍按先删再放。
+        let file_over_file = req.method == "MOVE"
+            && sa.kind != Kind::Dir
+            && da.kind != Kind::Dir
+            && da.ino != sa.ino;
+        if !file_over_file {
+            remove_any(fs, ctx, dd, &dn, da)?;
+        }
     }
     if req.method == "MOVE" {
         fs.rename(ctx, sd, &sn, dd, &dn, RenameFlags::default())?;

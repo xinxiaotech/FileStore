@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cd71962d7e1320beb03f6609687a815a37b15e6496b6e4714e0359e1f04f2824 # shrinks to ops = [Create { dir: 0, name: 2 }, Create { dir: 0, name: 0 }, Rename { sd: 0, sn: 0, dd: 0, dn: 1, no_replace: false, exchange: false }, Create { dir: 0, name: 0 }, Tag { node: 2, key: 0, value: Some(0) }, Rename { sd: 0, sn: 2, dd: 0, dn: 1, no_replace: false, exchange: false }]

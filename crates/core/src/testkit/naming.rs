@@ -557,6 +557,18 @@ fn model_rename(
             (true, true) if !m.children(d).is_empty() => return Err(FsError::NotEmpty),
             _ => {}
         }
+        // 普通文件改名覆盖普通文件：被覆盖的文件的标签留给改过来的文件，改过来的文件自己的
+        // （这里都是非规则的）标签同一个键以它为准。
+        let is_file = |i: Ino| matches!(m.nodes.get(&i), Some(MNode::File { .. }));
+        if is_file(src) && is_file(d) {
+            let mut merged = m.tags.get(&d).cloned().unwrap_or_default();
+            merged.extend(m.tags.get(&src).cloned().unwrap_or_default());
+            if merged.is_empty() {
+                m.tags.remove(&src);
+            } else {
+                m.tags.insert(src, merged);
+            }
+        }
         m.children_mut(dd).remove(dn);
     }
     m.children_mut(sd).remove(sn);
