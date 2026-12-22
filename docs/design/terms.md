@@ -78,6 +78,7 @@
 | 副本要求条目（简称条目） | `ReplicaRequirementClause` | `n of 选择器`，可带分散条件 |
 | 分散键 | `spread_by` | 条目的分散条件用的存储位置标签的键：取值相同的存储位置至多选一个 |
 | 副本要求 | `ReplicaRequirement` | 一组条目，可以起名字，被预期位置和缓存要求引用 |
+| 起了名字的副本要求 | `NamedRequirement`，表 `replica_requirement`（条目在 `replica_requirement_clause`） | 存下来、被绑定和文件系统级设置按编号引用的副本要求 |
 | 预期位置 | `expected_placement` | 策略里描述持久副本的那个副本要求 |
 | 保底份数 | `MinCopies`，字段 `min_copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | 保底份数按哪个存储位置标签的键去重计数 |
@@ -100,13 +101,13 @@
 | 中文 | 代码名 | 说明 |
 |---|---|---|
 | 绑定 | `Binding` | 文件标签条件，加上策略里的任意几部分 |
-| 文件系统级设置 | `FsLevelSettings`；保留空间的来源里写作 `global`（`reserve_from`），代码里是 `ReserveLayer::Global`、`reserve::global` | 没有绑定给出某一部分时用的值 |
+| 文件系统级设置 | 放置策略的：`PolicyConfig.fs_level`（类型 `PolicyParts`），表 `fs_level_settings`，接口字段 `fs_level`，网页界面的 `FsLevelSettings`；保留空间的来源里写作 `global`（`reserve_from`），代码里是 `ReserveLayer::Global`、`reserve::global` | 没有绑定给出某一部分时用的值 |
 | 内置默认 | builtin | 文件系统级设置也没有给出时的固定值 |
 | 新文件规则 | `NewFileRule` | 设在目录上，新建的普通文件自动得到哪些文件标签 |
 | 失效的规则 | orphaned rule | 目录已删除的新文件规则 |
 | 来源 | `TagSource`；写入的一方声明的部分是 `TagOrigin` | 文件标签是谁、什么时候、从哪里打上的 |
 | 入口 | `Entry`，字段 `entry`，取值 `mount`（挂载）、`web`（网页）、`cli`（命令行）、`api`（接口） | 来源里标签是从哪里写入的 |
-| 来源的名字、说明、时间 | 字段 `source_name`（接口里 `name`）、`note`、`at` | 写入的一方自报的名字和说明（都可以为空），打上或最后一次改动的时间 |
+| 来源的名字、说明、时间 | 字段 `source_name`（写标签的请求体里叫 `name`）、`note`、`at` | 写入的一方自报的名字和说明（都可以为空），打上或最后一次改动的时间 |
 
 ## 挂载
 
