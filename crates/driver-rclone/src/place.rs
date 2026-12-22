@@ -158,7 +158,12 @@ impl Place {
         let file = Temporary(dir.join("marker"));
         std::fs::write(&file.0, location).map_err(local)?;
         me.create(&file.0, MARKER)?;
-        me.claim(location)
+        // 没有接入成功就不算新建了：标记是刚写的，撤掉，不然再添加时会说已经被用了。
+        me.claim(location).inspect_err(|_| {
+            if matches!(me.identity(), Ok(Some(l)) if l == location) {
+                let _ = me.rclone.delete(&me.fs, MARKER);
+            }
+        })
     }
 
     /// 接入：核对身份标记，占住本机的锁和远端的租约，清掉上次没有传完的。

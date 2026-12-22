@@ -109,6 +109,7 @@ fn the_rclone_driver_on_a_real_rclone() {
     let there = machine(&dir.path().join("there"));
 
     keeps_the_contract(&here, &dir.path().join("contract"));
+    a_location_that_cannot_be_attached_is_not_created(&here, &dir.path().join("refused"));
     only_one_instance_at_a_time(&here, &there, &dir.path().join("shared"));
     a_remote_that_vanished_is_not_missing_objects(&here, &dir.path().join("vanishing"));
 
@@ -144,6 +145,19 @@ fn keeps_the_contract(here: &Registry, path: &Path) {
     );
     assert!(good, "{out:#?}");
     assert!(!path.exists(), "清理之后不留东西");
+}
+
+fn a_location_that_cannot_be_attached_is_not_created(here: &Registry, path: &Path) {
+    std::fs::create_dir(path).unwrap();
+    let lease = path.join(".lease");
+    std::fs::write(&lease, r#"{"owner":"someone else","until":99999999999}"#).unwrap();
+    let s = open(here, path);
+    assert!(attention(s.init(ID)).contains("另一台机器"));
+    assert!(!path.join(".location").exists());
+    // 占着的走了之后能重新添加。
+    std::fs::remove_file(&lease).unwrap();
+    s.init(ID).unwrap();
+    s.close().unwrap();
 }
 
 fn only_one_instance_at_a_time(here: &Registry, there: &Registry, path: &Path) {
