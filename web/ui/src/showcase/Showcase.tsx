@@ -70,7 +70,7 @@ const stories: Story[] = [
   { id: 'create-fixed-path', group: '首次使用', title: '不能改元数据库路径', desc: '服务没有监听在本机地址时，路径只显示、不能改，说明怎么换。', el: <CreateStory pathEditable={false} />, bare: true },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
-  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、一个存储位置暂停了自动修复、检查发现损坏（已自动隔离）。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 2 }} /> },
+  { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、一个存储位置暂停了自动修复、检查发现损坏（已自动隔离）、副本要求还点名着已经移除的存储位置。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, policy: 1, tasks: 2 }} /> },
   { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
   { id: 'files-fallback', group: '文件', title: '选中一个有备用副本的文件', desc: '设置了备用存储位置 media=ssd：外置盘 WD-8T 离线时写入，第二份临时放在内置 SSD 上。副本列表里标“备用”，保底份数下面说明为什么、什么时候淘汰。', el: <FilesStory entries={photos2024} selected="IMG_2045.CR3" path={['照片', '2024']} /> },

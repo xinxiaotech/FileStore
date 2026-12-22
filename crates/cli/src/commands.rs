@@ -8,7 +8,9 @@ use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::DrainWaits;
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::{DesiredState, LocationNames};
+use filestore_core::placement::{
+    DesiredState, LocationNames, Locations as _, by_configuration, plan,
+};
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
@@ -1308,8 +1310,16 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 ));
             }
             if v.under_replicated_count > 0 {
+                // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
+                let policy = policy_store::get(&o.meta).map_err(|e| e.to_string())?;
+                let ideal = by_configuration(&o.live.locations());
+                let how = if plan(&policy, &ideal, &[]).full() {
+                    "运行 maintain reconcile（存储位置都在线时才补得了）"
+                } else {
+                    "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                };
                 todo.push(format!(
-                    "{} 个 object 的副本不足：运行 maintain reconcile（存储位置都在线时才补得了）",
+                    "{} 个 object 的副本不足：{how}",
                     v.under_replicated_count
                 ));
             }

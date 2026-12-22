@@ -1026,8 +1026,15 @@ fn maintain_status_points_at_what_needs_doing() {
     // 策略要两份，但只有一个存储位置：副本不足。
     ok(&db, &["fs", "policy", "--copies", "2"], None);
     let s = ok(&db, &["maintain", "status"], None);
-    assert!(s.contains("1 个 object 的副本不足"), "{s}");
+    // 按现在的存储位置凑不满，调和补不齐，不叫人去跑它；加了第二个之后才是。
+    assert!(
+        s.contains("1 个 object 的副本不足：按现在的存储位置")
+            && !s.contains("副本不足：运行 maintain reconcile"),
+        "{s}"
+    );
     add("d2");
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(s.contains("副本不足：运行 maintain reconcile"), "{s}");
     ok(&db, &["maintain", "reconcile"], None);
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("没有待处理的事"), "{s}");

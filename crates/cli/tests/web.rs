@@ -1553,6 +1553,9 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
         "{out}"
     );
     let pol = get("/api/policy");
+    let status = get("/api/status");
+    let said = format!("备用存储位置 点名的已移除的存储位置 {}", &d2[..8]);
+    assert!(status.contains(&said), "{status}");
     let gone = format!("{{\"id\":\"{d2}\",\"name\":null,\"removed\":true}}");
     assert!(
         pol.contains(&gone)

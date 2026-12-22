@@ -890,6 +890,15 @@ fn status(svc: &Services) -> Response {
                 "repair_paused",
                 repair_api::paused_json(svc).unwrap_or_else(|_| "[]".into()),
             ),
+            // 点名了已经移除的存储位置的设置，每个这样的存储位置一句；读不出来时是空的。
+            (
+                "named_removed",
+                strings(
+                    &svc.meta
+                        .with(|c| filestore_core::policy_store::naming_removed(c))
+                        .unwrap_or_default(),
+                ),
+            ),
             // 元数据库恢复之后的恢复保护；没有是 null。
             (
                 "recovery_hold",
