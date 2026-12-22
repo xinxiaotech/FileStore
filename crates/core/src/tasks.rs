@@ -522,7 +522,7 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
+                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -533,26 +533,29 @@ impl Report {
                 } else {
                     String::new()
                 },
+                refound_note(r),
                 lost_note(r),
                 paused_note(r)
             ),
             Report::Recheck(r) => format!(
-                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
+                refound_note(r),
                 lost_note(r),
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
-                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
+                refound_note(r),
                 lost_note(r),
                 paused_note(r)
             ),
@@ -575,6 +578,18 @@ impl Report {
                 r.checked, r.repaired, r.fine, r.unrepairable, r.unreachable
             ),
         }
+    }
+}
+
+/// 检查在别的存储位置上找回了副本时补的一句。
+fn refound_note(r: &CheckReport) -> String {
+    if r.refound.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "，在别的存储位置上找回 {} 份没有记录的副本",
+            r.refound.len()
+        )
     }
 }
 

@@ -12,6 +12,7 @@ mod extents;
 mod inspect;
 mod quarantine;
 mod reconcile;
+mod refind;
 mod repair;
 mod resolve;
 mod verify;

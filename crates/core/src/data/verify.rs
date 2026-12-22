@@ -135,6 +135,8 @@ struct RunState {
     quarantined: BTreeSet<(ObjectId, LocationId)>,
     /// 所在的存储位置暂停了自动修复、没有隔离的有问题的副本。
     held: BTreeSet<(ObjectId, LocationId)>,
+    /// 核对完在别的存储位置上找回、记成副本的；它们的结论也在 `results` 里（无误）。
+    refound: BTreeSet<(ObjectId, LocationId)>,
 }
 
 /// 对一个 blob 的一次核对。
@@ -186,7 +188,7 @@ impl VerifyRun {
     /// 修复期间仍算在核对，不会被再次开始。
     fn settle(&self, layer: &DataLayer) {
         layer.flush_verified();
-        let found: Vec<Found> = {
+        let mut found: Vec<Found> = {
             let st = self.state.lock().unwrap();
             self.targets
                 .iter()
@@ -205,12 +207,22 @@ impl VerifyRun {
         };
         // 等别的修复做完的时候被取消，也不修复。
         let cancelled = || self.cancel.load(Ordering::Relaxed);
+        let refound = layer
+            .find_elsewhere(&mut found, &mut |_, _| !cancelled())
+            .unwrap_or_default();
         let settled = if cancelled() {
             None
         } else {
-            layer.settle(found, Scope::Part, &cancelled).ok().flatten()
+            layer
+                .settle(found, Scope::Part, &refound.objects(), &cancelled)
+                .ok()
+                .flatten()
         };
         let mut st = self.state.lock().unwrap();
+        for key in refound.copies {
+            st.results.insert(key, ReplicaCheck::Ok);
+            st.refound.insert(key);
+        }
         match settled {
             Some(s) => {
                 st.quarantined = s.repaired.into_iter().collect();
@@ -223,9 +235,10 @@ impl VerifyRun {
         }
     }
 
-    /// 核对完的修复隔离了副本：要调和补齐。
-    pub fn quarantined_any(&self) -> bool {
-        !self.state.lock().unwrap().quarantined.is_empty()
+    /// 核对完改动了副本表（隔离或找回了副本）：要调和补齐或移除多余的。
+    pub fn changed_replicas(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.quarantined.is_empty() || !st.refound.is_empty()
     }
 
     fn finished(&self) -> bool {
@@ -281,13 +294,14 @@ impl VerifyRuns {
                 results: HashMap::new(),
                 quarantined: BTreeSet::new(),
                 held: BTreeSet::new(),
+                refound: BTreeSet::new(),
             }),
         });
         runs.insert(blob, run.clone());
         Ok(Some(run))
     }
 
-    /// 开始核对，在后台线程里跑完。已经在核对的不重新开始。核对完的修复隔离了副本时调用
+    /// 开始核对，在后台线程里跑完。已经在核对的不重新开始。核对完隔离或找回了副本时调用
     /// `after_repair`（常驻进程用它马上开始调和）。
     pub fn start(
         &self,
@@ -299,7 +313,7 @@ impl VerifyRuns {
             let layer = layer.clone();
             std::thread::spawn(move || {
                 while run.step(&layer) {}
-                if run.quarantined_any() {
+                if run.changed_replicas() {
                     after_repair();
                 }
             });
@@ -362,7 +376,7 @@ impl VerifyRuns {
                 quarantined: 0,
             });
         };
-        let (phase, done, results, quarantined, held) = {
+        let (phase, done, results, quarantined, held, refound) = {
             let st = run.state.lock().unwrap();
             (
                 st.phase,
@@ -370,12 +384,17 @@ impl VerifyRuns {
                 st.results.clone(),
                 st.quarantined.clone(),
                 st.held.clone(),
+                st.refound.clone(),
             )
         };
         // 这次核对过的 object 只看核对过的副本：之后才有的（比如修复后补齐的）不算，免得
         // 显示成“没核对”。这次没有核对的 object（核对之后才写的）照常算“本次未核对”。
-        let targets: BTreeSet<(ObjectId, LocationId)> =
-            run.targets.iter().map(|t| (t.object, t.location)).collect();
+        let targets: BTreeSet<(ObjectId, LocationId)> = run
+            .targets
+            .iter()
+            .map(|t| (t.object, t.location))
+            .chain(refound)
+            .collect();
         let checked_objects: BTreeSet<ObjectId> = run.targets.iter().map(|t| t.object).collect();
         let checks = self.replica_checks(blob).unwrap_or_default();
         let state_of = |object: ObjectId, loc: LocationId| {

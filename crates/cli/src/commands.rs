@@ -1297,6 +1297,12 @@ fn write_check_report(
             r.restored
         ));
     }
+    if !r.refound.is_empty() {
+        lines.push(format!(
+            "在别的存储位置上找回了 {} 份没有记录的副本，核对通过，已记成副本",
+            r.refound.len()
+        ));
+    }
     for p in layer.repair_pauses().map_err(|e| e.to_string())? {
         let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
         lines.push(format!(

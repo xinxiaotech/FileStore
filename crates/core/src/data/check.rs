@@ -33,6 +33,8 @@ pub struct CheckReport {
     pub repaired: usize,
     /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
     pub restored: usize,
+    /// 在别的存储位置上找回、记成副本的（副本表里原来没有）：要判为丢失之前先找一遍。
+    pub refound: Vec<(ObjectId, LocationId)>,
     /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本数。
     pub held: usize,
     /// 这次检查之后暂停了自动修复的存储位置（一次出现大量丢失）。
@@ -44,9 +46,9 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
-    /// 修复改动了副本表（隔离或恢复了副本）：要调和补齐或移除多余的副本。
+    /// 检查改动了副本表（隔离、恢复或找回了副本）：要调和补齐或移除多余的副本。
     pub fn changed_replicas(&self) -> bool {
-        self.repaired + self.restored > 0
+        self.repaired + self.restored + self.refound.len() > 0
     }
 }
 
@@ -396,7 +398,7 @@ impl DataLayer {
         let mut found = Vec::with_capacity(rows.len());
         let total = rows.len();
         let cancelled = !self.read_rows(rows, &mut found, 0, total, progress);
-        self.conclude(found, scope, cancelled)
+        self.conclude(found, scope, cancelled, progress)
     }
 
     /// 同 [`DataLayer::check_rows`]（只看了一部分），读完之后再读一遍有丢失或损坏的副本的
@@ -409,7 +411,7 @@ impl DataLayer {
         let mut found = Vec::with_capacity(rows.len());
         let first = rows.len();
         if !self.read_rows(rows, &mut found, 0, first, progress) {
-            return self.conclude(found, Scope::Part, true);
+            return self.conclude(found, Scope::Part, true, progress);
         }
         let bad: BTreeSet<ObjectId> = found
             .iter()
@@ -426,10 +428,10 @@ impl DataLayer {
                 .collect();
             let total = first + more.len();
             if !self.read_rows(more, &mut found, first, total, progress) {
-                return self.conclude(found, Scope::Part, true);
+                return self.conclude(found, Scope::Part, true, progress);
             }
         }
-        self.conclude(found, Scope::Part, false)
+        self.conclude(found, Scope::Part, false, progress)
     }
 
     /// 读出这些副本，结论记进 `found`；每读一份之前调用 `progress(done + 已读, total)`。
@@ -463,17 +465,28 @@ impl DataLayer {
         true
     }
 
-    /// 核对完（或被取消）之后：没有被取消时按 `scope` 下结论并修复，给出报告。
+    /// 核对完（或被取消）之后：没有被取消时，要判为丢失的先在别的存储位置上找一遍（进度的总数
+    /// 跟着加上要找的个数，也能取消），再按 `scope` 下结论并修复，给出报告。
     fn conclude(
         &self,
-        found: Vec<Found>,
+        mut found: Vec<Found>,
         scope: Scope,
         cancelled: bool,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         let mut report = CheckReport {
             cancelled,
             ..Default::default()
         };
+        let mut moved = BTreeSet::new();
+        if !cancelled {
+            let read = found.len();
+            let refound =
+                self.find_elsewhere(&mut found, &mut |i, n| progress(read + i, read + n))?;
+            moved = refound.objects();
+            report.cancelled = refound.cancelled;
+            report.refound = refound.copies;
+        }
         self.flush_verified();
         if report.cancelled {
             count(&mut report, &found);
@@ -481,7 +494,7 @@ impl DataLayer {
         }
         // 检查期间被删掉的副本（文件被删除并回收、淘汰、排空、整理）不算：下结论的只是现在
         // 还记着的。
-        let Some(settled) = self.settle(found, scope, &|| false)? else {
+        let Some(settled) = self.settle(found, scope, &moved, &|| false)? else {
             unreachable!("没有取消的办法");
         };
         count(&mut report, &settled.found);
