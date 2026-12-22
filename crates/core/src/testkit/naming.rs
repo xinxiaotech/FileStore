@@ -1353,3 +1353,17 @@ fn an_inode_is_found_by_number_only_below_the_mounted_directory() {
     let again = w.fs.create(&root, sub.ino, "f", 0o600, 0).unwrap();
     assert!(again.ino > outside.ino);
 }
+
+#[test]
+fn inode_numbers_given_out_after_a_snapshot_are_not_given_out_again_when_it_is_restored() {
+    let w = World::new();
+    let make = |name| {
+        let a = w.fs.create(&Ctx::root(), ROOT, name, 0o644, 0);
+        a.unwrap().ino
+    };
+    let last_in_snapshot = make("a");
+    let origin = crate::recovery::Origin::Snapshot;
+    crate::recovery::begin(&w.fs.meta, origin, Some(1)).unwrap();
+    // 快照之后就算又新建过一百万个文件，它们的编号也不会再出现。
+    assert!(make("b") > last_in_snapshot + 1_000_000);
+}

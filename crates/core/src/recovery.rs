@@ -417,6 +417,10 @@ pub(crate) fn prepare(
     })
 }
 
+/// 恢复之后新的 inode 编号跳过多少个：比两次快照之间能新建的多得多，恢复几百次编号也还在 32 位以内
+/// （有的 32 位程序看不了更大的）。
+const INODE_GAP: i64 = 10_000_000;
+
 /// 清空待删除表（恢复出的待删除记录可能指着后来又成了最后一份好副本的文件；不删最多是漏掉些空间），
 /// 记下恢复保护。恢复之后的检查跳过保护开始之后核对通过的副本，所以恢复出的库里不能有比现在还晚的
 /// 核对时间（记下它时或者现在时钟不准）：清掉，当作没有核对过。
@@ -430,6 +434,12 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
     meta.with(|c| {
         let tx = c.transaction()?;
         tx.execute("DELETE FROM gc_queue", [])?;
+        // 快照之后分出去的 inode 编号，恢复出的库不知道。跳过它们：别的机器经 NFS 拿着的旧编号
+        // 会找不到，而不是指到恢复之后新建的另一个文件。
+        tx.execute(
+            "UPDATE sqlite_sequence SET seq = seq + ?1 WHERE name='inode'",
+            [INODE_GAP],
+        )?;
         tx.execute(
             "UPDATE replica SET verified_at=NULL WHERE verified_at >= ?1",
             [hold.since_ms as i64],
