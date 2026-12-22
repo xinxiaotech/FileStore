@@ -53,6 +53,13 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         if let Command::Mount { web: Some(_), .. } = &cli.command {
             return Err("服务已经在运行，网页界面请用它自己的地址".into());
         }
+        if let Command::Location(
+            c @ (LocationCommand::Set { dry_run: true, .. }
+            | LocationCommand::Remove { dry_run: true, .. }),
+        ) = &cli.command
+        {
+            previewed(c)?;
+        }
         return forward(&cli.command, &ep);
     }
     if let Command::Mounts { action: None } = &cli.command {
@@ -481,17 +488,12 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let desired = desired
                 .map(|i| locations::parse_settable_desired(&i).map_err(|e| e.to_string()))
                 .transpose()?;
-            if no_fallback && desired != Some(DesiredState::Drained) {
-                return Err("--no-fallback 只能和 --desired drained 一起用".into());
-            }
             let map = parse_tags(&tags)?;
-            let moves = clear_tags
-                || !tags.is_empty()
-                || matches!(desired, Some(DesiredState::Enabled | DesiredState::Drained));
-            if dry_run && !moves {
-                return Err("--dry-run 只预览改标签（--tag、--clear-tags）、启用（--desired enabled）和排空（--desired drained）；别的改动不会引起数据的复制".into());
+            let changes = set_changes(&tags, clear_tags, desired, no_fallback)?;
+            if dry_run && changes.is_empty() {
+                return Err(NOTHING_TO_PREVIEW.into());
             }
-            if moves {
+            if !changes.is_empty() {
                 let c = LocationCommand::Set {
                     name: name.clone(),
                     tags: tags.clone(),
@@ -548,6 +550,59 @@ fn parse_tags(tags: &[String]) -> Result<Tags, Failure> {
     Ok(map)
 }
 
+const NOTHING_TO_PREVIEW: &str = "--dry-run 只预览改标签（--tag、--clear-tags）、启用（--desired enabled）和排空（--desired drained）；别的改动不会引起数据的复制";
+
+/// `location set` 的参数里会引起复制和移除的改动；参数不合理时说明。
+fn set_changes(
+    tags: &[String],
+    clear_tags: bool,
+    desired: Option<DesiredState>,
+    no_fallback: bool,
+) -> Result<Vec<LocationChange>, Failure> {
+    if no_fallback && desired != Some(DesiredState::Drained) {
+        return Err("--no-fallback 只能和 --desired drained 一起用".into());
+    }
+    let mut changes = Vec::new();
+    if clear_tags || !tags.is_empty() {
+        changes.push(LocationChange::Tags(parse_tags(tags)?));
+    }
+    match desired {
+        Some(DesiredState::Enabled) => changes.push(LocationChange::Enable),
+        Some(DesiredState::Drained) => changes.push(LocationChange::Drain {
+            fallback: !no_fallback,
+        }),
+        _ => {}
+    }
+    Ok(changes)
+}
+
+/// 带着 `--dry-run` 的 `location set`、`location remove` 预览哪个存储位置的什么改动。参数不合理、
+/// 没有可以预览的改动时说明，转给常驻进程之前就要核对。
+fn previewed(c: &LocationCommand) -> Result<(&str, Vec<LocationChange>), Failure> {
+    match c {
+        LocationCommand::Remove { name, .. } => Ok((name, vec![LocationChange::Remove])),
+        LocationCommand::Set {
+            name,
+            tags,
+            clear_tags,
+            desired,
+            no_fallback,
+            ..
+        } => {
+            let desired = desired
+                .as_deref()
+                .map(|d| locations::parse_settable_desired(d).map_err(|e| e.to_string()))
+                .transpose()?;
+            let changes = set_changes(tags, *clear_tags, desired, *no_fallback)?;
+            if changes.is_empty() {
+                return Err(NOTHING_TO_PREVIEW.into());
+            }
+            Ok((name, changes))
+        }
+        _ => Err("这条命令没有预览".into()),
+    }
+}
+
 /// 改之前先给出预览。`c` 是带着 `--dry-run` 的命令：有常驻进程时转给它（存储位置被它占着，只有它看得
 /// 到空间和在不在线），没有时在这里接入存储位置来算。`only` 是用户只要预览：这时算不出来就报错，
 /// 否则说一声、照样改。
@@ -598,31 +653,7 @@ pub(crate) fn preview_location(
     out: &mut dyn std::io::Write,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<(), Failure> {
-    let (name, changes) = match c {
-        LocationCommand::Remove { name, .. } => (name, vec![LocationChange::Remove]),
-        LocationCommand::Set {
-            name,
-            tags,
-            clear_tags,
-            desired,
-            no_fallback,
-            ..
-        } => {
-            let mut changes = Vec::new();
-            if *clear_tags || !tags.is_empty() {
-                changes.push(LocationChange::Tags(parse_tags(tags)?));
-            }
-            match desired.as_deref() {
-                Some("enabled") => changes.push(LocationChange::Enable),
-                Some("drained") => changes.push(LocationChange::Drain {
-                    fallback: !no_fallback,
-                }),
-                _ => {}
-            }
-            (name, changes)
-        }
-        _ => return Err("这条命令没有预览".into()),
-    };
+    let (name, changes) = previewed(c)?;
     let p =
         location_preview::preview(layer, name, &changes, progress).map_err(|e| e.to_string())?;
     let p = p.ok_or("预览被取消了")?;

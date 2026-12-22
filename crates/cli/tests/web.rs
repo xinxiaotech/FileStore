@@ -1778,6 +1778,25 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
     );
     let p = run(&["location", "remove", "d1", "--dry-run"]);
     assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    // 参数和没有常驻进程时一样先核对：不对的、没有可预览的都报错，不说成“不会引起复制”。
+    for (args, why) in [
+        (&["--desired", "nope"][..], "期望状态只能是"),
+        (&["--desired", "pending"], "不能改回待启用"),
+        (&["--desired", "enabled", "--no-fallback"], "--no-fallback"),
+        (&["--desired", "offline"], "--dry-run 只预览"),
+        (&["--tag", "没有等号"], "键=值"),
+        (&[], "--dry-run 只预览"),
+    ] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.arg("--db").arg(&db);
+        c.args(["location", "set", "d1", "--dry-run"]).args(args);
+        let out = c.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(why),
+            "{args:?} {out:?}"
+        );
+    }
     // 网页接口给出同样的预览。
     let get = |query: &str| {
         let url = format!("/api/location/preview?name=d1&{query}");
