@@ -148,18 +148,31 @@ interface ApiFile {
 interface ApiFileTag {
   key: string
   value: string
-  entry: 'mount' | 'web' | 'cli' | 'api'
+  entry: 'mount' | 'web' | 'cli' | 'api' | 'rule'
   sourceName: string
   note: string
   at: number
+  byRule: boolean
+  /** 规则打的：规则还设在目录上、目录已删除（规则失效）、规则已删除。 */
+  ruleState: 'live' | 'orphaned' | 'deleted' | null
 }
 
-const ENTRY_LABEL: Record<ApiFileTag['entry'], FileTag['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口' }
+const ENTRY_LABEL: Record<ApiFileTag['entry'], FileTag['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口', rule: '' }
 const PART_LABEL = { expected_placement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
 
-/** 接口的文件标签 → 界面的形状。新文件规则还没有，标签都不是规则打的。 */
+/** 接口的文件标签 → 界面的形状。规则打的：sourceName 是规则设在的目录（目录已删除、规则已删除时是原来的路径）。 */
 const toFileTags = (tags: ApiFileTag[]): FileTag[] =>
-  tags.map((t) => ({ key: t.key, value: t.value, byRule: false, sourceName: t.sourceName, entry: ENTRY_LABEL[t.entry] ?? '接口', time: t.at, note: t.note }))
+  tags.map((t) => ({
+    key: t.key,
+    value: t.value,
+    byRule: t.byRule,
+    sourceName: t.sourceName,
+    entry: t.byRule ? '' : ENTRY_LABEL[t.entry] ?? '接口',
+    time: t.at,
+    note: t.note,
+    ruleDeleted: t.ruleState === 'deleted' || undefined,
+    ruleOrphaned: t.ruleState === 'orphaned' || undefined,
+  }))
 
 /** 保底份数下面的一句：有副本临时放在备用存储位置上时，为什么、什么时候淘汰。 */
 function fallbackNote(objects: number, count: number, reason: { kind: 'by_configuration' | 'unavailable' | 'settled'; locations: string[] } | null): string | undefined {

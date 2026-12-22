@@ -43,6 +43,7 @@ export const fsLevel: FsLevelSettings = {
 
 export const newFileRules: NewFileRules[] = [
   {
+    id: '1',
     dir: '/录播',
     rules: [
       { extensions: '.ts, .flv', fileTags: [{ key: '类型', value: '原始录像' }, { key: '用途', value: '录制' }], fileCount: 912 },
@@ -50,14 +51,15 @@ export const newFileRules: NewFileRules[] = [
       { extensions: '', fileTags: [{ key: '重要度', value: '高' }], fileCount: 3758 },
     ],
   },
-  { dir: '/照片', rules: [{ extensions: '', fileTags: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
-  { dir: '/下载/整理中', orphanedAt: Date.UTC(2026, 10, 20), rules: [{ extensions: '.iso, .img', fileTags: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
+  { id: '2', dir: '/照片', rules: [{ extensions: '', fileTags: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
+  { id: '3', dir: '/下载/整理中', orphanedAt: Date.UTC(2026, 10, 20), rules: [{ extensions: '.iso, .img', fileTags: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
 ]
 
 /** 失效的规则很多：界面把它们折叠起来。 */
 export const manyOrphans: NewFileRules[] = [
   ...newFileRules,
   ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
+    id: String(10 + i),
     dir,
     orphanedAt: Date.UTC(2026, 9, 3 + 7 * i),
     rules: [{ extensions: '', fileTags: [{ key: '用途', value: '临时' }], fileCount: 12 * (i + 1) }],

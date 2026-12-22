@@ -19,7 +19,7 @@ import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { ServerDirDialog } from '../views/ServerDirDialog'
 import { summarize } from '../model/tasks'
 import { DeleteQuarantinedDialog, PeriodicCheckDialog, ShortenGraceDialog, TaskLimitDialog } from '../views/TasksView'
-import { EditFileTagsDialog, NewFileRulesDialog } from '../views/FileTagDialogs'
+import { EditFileTagsDialog, NewFileRulesDialog, ReattachRulesDialog } from '../views/FileTagDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
@@ -86,6 +86,7 @@ const stories: Story[] = [
   { id: 'dlg-delete-file', group: '文件 · 对话框', title: '删除文件', desc: '没有回收站，说清楚找不回来。', bare: true, el: <DeleteDialog t={deleteFile} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-delete-dir', group: '文件 · 对话框', title: '删除非空目录', desc: '列出里面有多少；要输入目录名才能删。里面有数据在离线存储位置上的，说明数据等它上线后才清理。', bare: true, el: <DeleteDialog t={deleteDir} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-delete-empty', group: '文件 · 对话框', title: '删除空目录', desc: '空目录不用输入目录名。', bare: true, el: <DeleteDialog t={deleteEmptyDir} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-newfile-rules-new', group: '文件 · 对话框', title: '目录的新文件规则：还没有设，保存没成', desc: '目录还没有自己的规则时先给一条空的；把各条都删掉再保存就是去掉这个目录的规则。保存没成时在对话框里说明原因，改了再存。', bare: true, el: <NewFileRulesDialog rules={{ id: '', dir: '/下载', rules: [{ extensions: 'a.b', fileTags: [], fileCount: 0 }] }} taggedFiles={0} error="保存失败：扩展名里不能有点、斜杠、等号和控制字符：a.b（只比较文件名最后一个点之后的部分）" onCancel={noop} onSave={noop} /> },
   { id: 'dlg-mkdir', group: '文件 · 对话框', title: '新建目录', desc: '名字为空、含 /、和已有的重名时不能新建，提示原因。上级目录有新文件规则时说明新目录里也按它打标签。', bare: true, el: <MkdirDialog parent="/录播/2025" siblings={['2025-01 直播 01.flv']} rulesFrom="/录播" onCancel={noop} onCreate={noop} /> },
   { id: 'dlg-rename-file', group: '文件 · 对话框', title: '改名文件', desc: '没改、为空或和同目录里的重名时不能保存。说明改名不搬数据、不改标签。', bare: true, el: <RenameDialog name="IMG_2041.CR3" kind="file" siblings={photos2024.map((e) => e.name)} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-move', group: '文件 · 对话框', title: '移动', desc: '逐层选目标目录（可以点“打开”和“上一级”试试）。还在原来的目录时不能移；说明移动不搬数据、不改标签，目标目录的新文件规则不管移进来的。', bare: true, el: <MoveStory from="/照片/2024/IMG_2041.CR3" kind="file" start={['照片', '2024']} /> },
@@ -158,7 +159,7 @@ const stories: Story[] = [
   { id: 'pol-window', group: '放置策略', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；写好时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },
   { id: 'pol-zero', group: '放置策略', title: '编辑绑定：没有写缓存却同时写 0 份', desc: '什么都不会写，报错，不能保存。', el: <PolicyStory draft={draftZeroNoCache} label="第 4 条" notes={zeroNoCacheNotes} /> },
   { id: 'pol-fs', group: '放置策略', title: '编辑文件系统级设置', desc: '没有文件标签条件；关着的部分用内置默认。', el: <PolicyStory draft={draftFs} target="fs" /> },
-  { id: 'pol-now', group: '放置策略', title: '现在的后端', desc: '后端现在给得出的样子：绑定、副本要求、文件系统级设置和命中的文件数都有；绑定的“预期位置是否达成”、存储形态、新文件规则标“未实现”。备用存储位置和现在放在那里的副本写在表格下面。', el: <PolicyStory now /> },
+  { id: 'pol-now', group: '放置策略', title: '现在的后端', desc: '后端现在给得出的样子：绑定、副本要求、文件系统级设置和命中的文件数都有；绑定的“预期位置是否达成”、存储形态标“未实现”。备用存储位置和现在放在那里的副本写在表格下面。', el: <PolicyStory now /> },
   { id: 'pol-move', group: '放置策略', title: '调整顺序：先看预览', desc: '点 ↑↓ 不马上改，先在表格下面给出保存后会怎样，确认后才保存。这两条设置的部分不重叠，换顺序不影响任何文件。', el: <PolicyStory pending={pendingMove} /> },
   { id: 'pol-delete', group: '放置策略', title: '删除绑定：先看预览', desc: '删除也先给出预览：命中的文件改用排在后面的绑定或文件系统级设置，持久副本变少时单独提醒。', el: <PolicyStory pending={pendingDelete} /> },
   { id: 'pol-placement-preview', group: '放置策略', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和回收的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
@@ -166,8 +167,9 @@ const stories: Story[] = [
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'pol-focus', group: '放置策略', title: '从存储位置详情点了一个副本要求', desc: '存储位置详情里“匹配的副本要求”只写名字（悬停看完整定义），点了到这里，那个副本要求加底色；滚到它由切换页面的外层做。', el: <PolicyStory focus="异地" /> },
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
-  { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动分四组，按子目录汇总；“覆盖非规则的标签”默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
+  { id: 'apply-rules', group: '放置策略', title: '对已有文件应用：确认改动', desc: '改动按组、按子目录汇总；“覆盖非规则的标签”和“硬链接的各条路径算出的不同”（只在有这样的文件时列出）默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },
   { id: 'apply-nothing', group: '放置策略', title: '对已有文件应用：没有要改的', desc: '', el: <ApplyRulesStory data={applyNothing} /> },
+  { id: 'dlg-reattach-rules', group: '放置策略', title: '把失效的规则重新设到别的目录', desc: '在文件系统里选一个目录；已经有自己规则的目录不能选，说明原因。', bare: true, el: <ReattachRulesDialog rules={newFileRules[2]} picker={{ path: ['下载'], dirs: ['整理', '种子'] }} taken onOpen={noop} onUp={noop} onCancel={noop} onAttach={noop} /> },
   { id: 'task-busy', group: '任务与维护', title: '有任务在跑', desc: '调和、排空有进度；两天前的检查发现 3 份损坏，已自动修复（隔离），另有一批接入不上。被隔离的副本列在下面：一份已在别处补齐，一份等待补齐，一份要删除后才能在原处补（它只能放在那块盘上）。', el: <TasksStory data={tasksBusy} /> },
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份已自动修复（隔离）；另外 2 个 object 没有好副本，已丢失，记录不动。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },

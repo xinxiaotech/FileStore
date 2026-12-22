@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
@@ -29,6 +29,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   recheck: { name: '读到损坏之后的核对', desc: '读取时读到了损坏的副本：核对那些 object 的每份副本，按检查的规则修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   compact: { name: '整理', desc: '看遍所有 tile，碎片化、相互遮蔽的 slice 达到触发条件的合并成完整的 object（刷出之后也会顺带整理刚写的 tile）', action: 'compact', unit: (d, t) => `已看 ${d} / ${t} 个 tile` },
+  'apply-rules': { name: '对已有文件应用新文件规则', desc: '按新文件规则重算一个目录下已有的文件的标签，只改确认页里选中的；和列出时不同的文件跳过', unit: (d, t) => `已处理 ${d} / ${t} 个文件` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
@@ -44,11 +45,7 @@ const withRound = (p: PeriodicCheckInfo, round: RunningTaskInfo | undefined): Pe
 
 const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile', compact: 'compact' }
 
-/**
- * 这个网页开始的任务的编号：它们结束时在页面顶部报告结果。记在页面之外，
- * 这样切到别的页面再回来仍然会报告；别处（另一个网页、脚本）开始的任务只在列表和事件里看得到。
- */
-const mine = new Set<number>()
+const mine = startedHere
 
 function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningTask {
   const about = TASKS[t.task]
