@@ -19,6 +19,9 @@ const DAY_MS: u64 = 24 * 3600 * 1000;
 /// 内置默认：30 天（初值，推测，没有实测）。
 pub const BUILTIN: CheckEvery = CheckEvery::Every(30 * DAY_MS);
 
+/// 周期至少 1 天：两轮定期检查之间本来就至少隔一天，更短的周期不起作用。
+pub const MIN_MS: u64 = DAY_MS;
+
 /// 文件系统级的周期在 `param` 表里的键。
 const PARAM_KEY: &str = "check_every";
 
@@ -54,13 +57,13 @@ impl CheckEvery {
         }
     }
 
-    /// 解析 `30d`、`30`（天）、`12h`、`off` 这样的写法。周期至少 1 小时。
+    /// 解析 `30d`、`30`（天）、`36h`、`off` 这样的写法。周期至少 1 天（[`MIN_MS`]）。
     pub fn parse(s: &str) -> Result<CheckEvery, String> {
         let s = s.trim();
         if s.eq_ignore_ascii_case("off") {
             return Ok(CheckEvery::Off);
         }
-        let bad = || format!("看不懂的周期：{s}（例如 30d、12h，或者 off 表示不定期检查）");
+        let bad = || format!("看不懂的周期：{s}（例如 30d、36h，或者 off 表示不定期检查）");
         let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
         let (num, unit) = s.split_at(split);
         let n: u64 = num.parse().map_err(|_| bad())?;
@@ -70,8 +73,8 @@ impl CheckEvery {
             _ => return Err(bad()),
         };
         let ms = n.checked_mul(unit_ms).ok_or_else(bad)?;
-        if ms < 3600 * 1000 {
-            return Err("周期至少 1 小时".into());
+        if ms < MIN_MS {
+            return Err("周期至少 1 天（两轮定期检查之间本来就至少隔一天）".into());
         }
         Ok(CheckEvery::Every(ms))
     }
@@ -164,15 +167,17 @@ mod tests {
         assert_eq!(CheckEvery::parse("30d"), Ok(CheckEvery::Every(30 * DAY_MS)));
         assert_eq!(CheckEvery::parse(" 7 "), Ok(CheckEvery::Every(7 * DAY_MS)));
         assert_eq!(
-            CheckEvery::parse("12h"),
-            Ok(CheckEvery::Every(12 * 3600 * 1000))
+            CheckEvery::parse("36h"),
+            Ok(CheckEvery::Every(36 * 3600 * 1000))
         );
+        assert!(CheckEvery::parse("12h").unwrap_err().contains("至少 1 天"));
+        assert_eq!(CheckEvery::parse("24h"), Ok(CheckEvery::Every(DAY_MS)));
         assert_eq!(CheckEvery::parse("OFF"), Ok(CheckEvery::Off));
         assert!(CheckEvery::parse("0").is_err());
         assert!(CheckEvery::parse("3w").is_err());
         assert!(CheckEvery::parse("").is_err());
         assert_eq!(BUILTIN.describe(), "每 30 天");
-        assert_eq!(CheckEvery::Every(12 * 3600 * 1000).describe(), "每 12 小时");
+        assert_eq!(CheckEvery::Every(36 * 3600 * 1000).describe(), "每 36 小时");
         assert_eq!(CheckEvery::Off.describe(), "不定期检查");
         for c in [BUILTIN, CheckEvery::Off] {
             assert_eq!(decode(Some(c.to_string())), Some(c));

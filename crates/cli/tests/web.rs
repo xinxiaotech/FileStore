@@ -1997,6 +1997,8 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     // 写错了：拒绝，不改。
     for bad in [
         "/api/location/check-every?name=d1&every=60000",
+        "/api/location/check-every?name=d1&every=43200000",
+        "/api/periodic-check?every=43200000",
         "/api/location/check-every?name=d1&every=abc",
         "/api/location/check-every?name=d1",
         "/api/location/check-every?name=d1&inherit=yes",

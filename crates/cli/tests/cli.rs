@@ -1141,12 +1141,12 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
     ok(&db, &["fs", "check-every", "off"], None);
     ok(
         &db,
-        &["location", "set", "d1", "--check-every", "12h"],
+        &["location", "set", "d1", "--check-every", "36h"],
         None,
     );
     assert!(
         ok(&db, &["location", "status"], None)
-            .contains("定期检查 每 12 小时（这个存储位置自己的设置）")
+            .contains("定期检查 每 36 小时（这个存储位置自己的设置）")
     );
     ok(
         &db,
@@ -1160,6 +1160,7 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
     // 写错了的不改任何东西。
     for bad in [
         &["fs", "check-every", "30 minutes"][..],
+        &["fs", "check-every", "12h"],
         &["location", "set", "d1", "--check-every", "0"],
     ] {
         assert!(!run(&db, bad, None).status.success(), "{bad:?}");

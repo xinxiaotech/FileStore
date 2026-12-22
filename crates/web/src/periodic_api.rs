@@ -10,16 +10,13 @@ use filestore_core::tasks::Kind;
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, fs_err, json, need_post, param};
 
-/// 至少 1 小时，和命令行一样。
-const MIN_MS: u64 = 3600 * 1000;
-
 /// `every`（毫秒，0 是不定期检查）。
 fn every_param(req: &Request) -> Result<CheckEvery, (u16, String)> {
     let ms: u64 = param(req, "every")?
         .parse()
         .map_err(|_| bad("every 要是毫秒数（0 表示不定期检查）"))?;
-    if ms != 0 && ms < MIN_MS {
-        return Err(bad("周期至少 1 小时"));
+    if ms != 0 && ms < periodic::MIN_MS {
+        return Err(bad("周期至少 1 天（两轮定期检查之间本来就至少隔一天）"));
     }
     Ok(CheckEvery::from_api_ms(ms))
 }
