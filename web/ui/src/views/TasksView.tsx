@@ -239,8 +239,8 @@ function PeriodicCard({ p, now, onSet }: { p: PeriodicCheckInfo; now: number; on
           label={130}
           rows={[
             ['文件系统级周期', <span className="row" key="e">{checkEveryText(every)}<span className="muted">{p.setting == null ? '内置默认' : '文件系统级设置'}</span><button type="button" className="btn small" onClick={onSet}>设置</button></span>],
-            ['现在到期', p.dueCount > 0 ? `${p.dueCount.toLocaleString()} 份副本，${size(p.dueBytes)}：下一轮要读这么多` : '没有'],
-            ['下一轮', p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）' : `约 ${span(p.nextAt - now)}后（两轮之间至少隔 ${span(p.gap)}）`],
+            ['现在到期', p.running ? `一轮正在核对${p.running.total > 0 ? `（已核对 ${p.running.done.toLocaleString()} / ${p.running.total.toLocaleString()} 份副本）` : ''}，它读完之前到期的份数里有它正在读的` : p.dueCount > 0 ? `${p.dueCount.toLocaleString()} 份副本，${size(p.dueBytes)}：下一轮要读这么多` : '没有'],
+            ['下一轮', p.running ? `这一轮结束之后至少隔 ${span(p.gap)}，进度见上面的“后台任务”` : p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）' : `约 ${span(p.nextAt - now)}后（两轮之间至少隔 ${span(p.gap)}）`],
             ['上一轮', last == null ? '还没有做完过一轮' : `${span(Math.max(0, now - last.at))}前：无误 ${last.good.toLocaleString()}，损坏 ${last.corrupt.toLocaleString()}，丢失 ${last.missing.toLocaleString()}，接入不上 ${last.unreachable.toLocaleString()}（按副本计）${problems > 0 ? `；隔离了 ${last.quarantined.toLocaleString()} 份` : ''}`],
           ]}
         />

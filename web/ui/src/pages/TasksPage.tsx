@@ -7,7 +7,7 @@ import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
 import { useLoad } from '../hooks'
 import { checkEveryText, type CheckEvery } from '../model/location'
-import { summarize, type MaintainAction, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
+import { summarize, type MaintainAction, type PeriodicCheckInfo, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import { navigate } from '../route'
 import { DeleteQuarantinedDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
 
@@ -38,6 +38,9 @@ const taskName = (task: MaintainTask, origin: 'manual' | 'auto', target?: string
 
 /** 限速作用的那种任务的名字：限速按任务种类记，调和的限速对常驻进程发起的调和和手动开始的重新规划都起作用。 */
 const limitName = (task: MaintainTask) => (task === 'reconcile' ? '调和和重新规划' : TASKS[task].name)
+
+/** 定期检查的卡片上要说明正在进行的那一轮：到期的份数里就有它正在读的。 */
+const withRound = (p: PeriodicCheckInfo, round: RunningTaskInfo | undefined): PeriodicCheckInfo => (round ? { ...p, running: { done: round.done, total: round.total } } : p)
 
 const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile', compact: 'compact' }
 
@@ -169,7 +172,7 @@ export function TasksPage() {
     quarantined: quarantine.data?.copies ?? [],
     quarantineTotal: quarantine.data?.total,
     // 检查做完就修复；给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
-    periodic: periodic.data,
+    periodic: periodic.data && withRound(periodic.data, list?.running.find((t) => t.task === 'periodic-check')),
     check: list && {
       good: last?.good ?? 0,
       corrupt: last?.corrupt ?? 0,

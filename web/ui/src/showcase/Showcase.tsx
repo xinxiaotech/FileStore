@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsFore
 import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
-import { periodicOff, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
+import { periodicOff, periodicRunning, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
 import { CheckEveryDialog, EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
@@ -174,6 +174,7 @@ const stories: Story[] = [
   { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查、修好后重新检查；确认真的丢了再点“照常修复”。一次丢失至少 10 份、并且不少于这个存储位置这次核对的副本的 5% 算大量。', el: <TasksStory data={tasksPaused} /> },
   { id: 'task-paused-corrupt-only', group: '任务与维护', title: '自动修复暂停着，只剩损坏的副本', desc: '暂停时丢失的副本后来都没有记录了（比如文件被删除），暂停的存储位置上只剩暂缓修复的损坏副本：不再说“一次丢失了 0 份”，说明为什么还暂停着、怎样解除。', el: <TasksStory data={tasksPausedCorruptOnly} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
+  { id: 'task-periodic-running', group: '任务与维护', title: '一轮定期检查正在进行', desc: '定期检查的卡片说这一轮正在核对、下一轮在它结束之后，不说“已经到期”，也不把它正在读的当成下一轮要读的。', el: <TasksStory data={{ ...tasksBackend, running: [...(tasksBackend.running ?? []), { id: '12', name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', percent: 36, state: '已核对 840 / 2,310 份副本', paused: false, cancellable: true }], periodic: periodicRunning }} /> },
   { id: 'task-running-check', group: '任务与维护', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮照常能点，再点会排在它后面。', el: <TasksStory data={tasksChecking} /> },
   { id: 'task-paused-limited', group: '任务与维护', title: '暂停和限速', desc: '调和暂停着（停在两份之间，点“继续”接着做），检查限速 20 MiB/s；回收只删东西，没有“限速”。全部暂停时按钮变成“全部继续”。', el: <TasksStory data={tasksPausedLimited} /> },
   { id: 'task-queued', group: '任务与维护', title: '手动开始的任务在排队', desc: '检查在跑时又点了“检查”、又照常修复网盘：同组的任务同时只跑一个，它们排在后面，等它结束按先后开始，排着时可以取消；“检查”已经排着，按钮显示已排队（再点也只是并进那一次）。', el: <TasksStory data={tasksQueued} queuedActions={['check']} /> },

@@ -125,6 +125,8 @@ export interface PeriodicCheckInfo {
   nextAt: number | null
   /** 两轮之间至少隔多久（毫秒）。 */
   gap: number
+  /** 正在进行的一轮：已核对的份数和总数（总数还不知道时为 0）；没有在进行的一轮时不给。 */
+  running?: { done: number; total: number }
   /** 上一轮做完的结果（按副本计；lostObjects 按 object 计，quarantined 是隔离的份数）；没有做完过是 null。 */
   last: { at: number; good: number; corrupt: number; missing: number; unreachable: number; lostObjects: number; quarantined: number } | null
 }
