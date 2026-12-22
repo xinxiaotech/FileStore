@@ -60,6 +60,7 @@ while line := sys.stdin.buffer.readline():
     marker = os.path.join(root, ".location")
     path = os.path.join(root, r.get("object", ""))
     if op == "identity":
+        open("asked", "a").write("x")
         say(id=i, ok=True, location=open(marker).read() if os.path.exists(marker) else None)
     elif op == "init":
         open(marker, "w").write(r["location"]); say(id=i, ok=True)
@@ -94,6 +95,8 @@ while line := sys.stdin.buffer.readline():
         if mode == "long" and once(): out.write(b"x" * 200000); out.flush(); continue
         if mode == "half" and once(): out.write(b'{"id":%d,"ok":true,"body":10}\nabc' % i); out.flush(); os._exit(0)
         if mode == "empty-handed" and once(): say(id=i, ok=True); continue
+        # 不看是不是整个目录都不见了。
+        if not os.path.exists(path): say(id=i, error="not-found"); continue
         say(id=i, ok=True, content=open(path, "rb").read())
         if held: say(id=held, ok=True, content=b"held"); held = None
     else: say(id=i, error="unsupported")
@@ -208,9 +211,8 @@ fn transient(r: Result<Vec<u8>, StorageError>) -> String {
     }
 }
 
-#[test]
-fn the_example_driver_keeps_the_contract_even_when_it_is_killed_in_the_middle() {
-    let Some(python) = python() else { return };
+/// 装好、启用了仓库里的例子。
+fn example(python: &str) -> Rig {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../drivers/example-dir");
     let read = |n: &str| std::fs::read_to_string(source.join(n)).unwrap();
     // 不同机器上 Python 的名字不同。
@@ -223,6 +225,19 @@ fn the_example_driver_keeps_the_contract_even_when_it_is_killed_in_the_middle() 
         ..Default::default()
     };
     r.enable("example-dir");
+    r
+}
+
+fn open_example(r: &Rig, place: &Path) -> ExternalStore {
+    let config = Config::new().with("path", place.to_str().unwrap());
+    let driver = r.registry.external("example-dir").unwrap();
+    driver.open_store(&config).unwrap()
+}
+
+#[test]
+fn the_example_driver_keeps_the_contract_even_when_it_is_killed_in_the_middle() {
+    let Some(python) = python() else { return };
+    let r = example(python);
     let driver = r.registry.external("example-dir").unwrap();
     let place = r.disk.join("sub");
     let config = Config::new().with("path", place.to_str().unwrap());
@@ -437,6 +452,65 @@ fn a_location_swapped_while_the_driver_was_down_is_not_used() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(s.put(oid(1), b"x"), Err(StorageError::IdentityMismatch));
     assert!(!r.disk.join(oid(1).to_string()).exists());
+}
+
+#[test]
+fn an_object_is_only_missing_when_the_location_is_still_there() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let s = r.ready("ok");
+    let asked = r.registry.base.clone().unwrap();
+    let asked = || std::fs::read(asked.join("driver-state/naughty/asked")).map_or(0, |b| b.len());
+    let before = asked();
+    for n in 1..=5 {
+        assert_eq!(s.get(oid(n)), Err(StorageError::NotFound));
+    }
+    assert_eq!(asked(), before + 1, "不是每个 object 都去核对一次");
+    s.close().unwrap();
+
+    let s = r.open("ok").unwrap();
+    s.claim(ID).unwrap();
+    s.put(oid(1), b"x").unwrap();
+    let away = r.disk.with_extension("away");
+    std::fs::rename(&r.disk, &away).unwrap();
+    std::fs::create_dir(&r.disk).unwrap();
+    assert_eq!(s.get(oid(1)), Err(StorageError::IdentityMismatch));
+    std::fs::remove_dir(&r.disk).unwrap();
+    std::fs::rename(&away, &r.disk).unwrap();
+    assert_eq!(s.get(oid(1)).unwrap(), b"x");
+}
+
+/// 例子不能把“整个目录不见了”说成“没有这个 object”，也不能在那里重新建一个。
+#[test]
+fn the_example_driver_does_not_go_on_without_its_directory() {
+    let Some(python) = python() else { return };
+    let r = example(python);
+    let place = r.disk.join("sub");
+    let s = open_example(&r, &place);
+    s.init(ID).unwrap();
+    s.put(oid(1), b"x").unwrap();
+    let away = r.disk.join("away");
+    std::fs::rename(&place, &away).unwrap();
+    // 整个不见了，和只剩空的挂载点。
+    for empty in [false, true] {
+        if empty {
+            std::fs::create_dir(&place).unwrap();
+        }
+        let raw = |op, body| s.call(op, store::object(oid(1)), body, 100).err();
+        for r in [
+            raw("get", None),
+            raw("delete", None),
+            raw("put", Some(b"y".to_vec())),
+        ] {
+            let e = r.unwrap().to_string();
+            assert!(e.contains("身份标记"), "{e}");
+        }
+        assert_eq!(place.exists(), empty);
+        assert!(!place.join("object").exists());
+    }
+    std::fs::remove_dir(&place).unwrap();
+    std::fs::rename(&away, &place).unwrap();
+    assert_eq!(s.get(oid(1)).unwrap(), b"x");
 }
 
 #[test]

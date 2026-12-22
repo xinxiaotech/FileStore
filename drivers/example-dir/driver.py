@@ -29,19 +29,30 @@ def sync_dir(path):
             os.close(fd)
 
 
-def make_dir(path):
-    """建目录（含上级）；新建的目录名也要落盘，否则断电后里面的文件跟着不见。"""
-    if not os.path.isdir(path):
-        make_dir(os.path.dirname(path))
-        os.makedirs(path, exist_ok=True)
-        sync_dir(os.path.dirname(path))
+def present():
+    """身份标记还在，才能说“没有这个 object”，才能往里写：盘拔了、没有挂载时整个目录都不见了，或者
+    只剩一个空的挂载点。"""
+    if marker() is None:
+        raise Refuse("unavailable", "目录里没有身份标记，可能没有挂载")
+
+
+def make_dir(path, top=None):
+    """建目录和 top 以下的上级；新建的目录名也要落盘，否则断电后里面的文件跟着不见。"""
+    if path == top or os.path.isdir(path):
+        return
+    make_dir(os.path.dirname(path), top)
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        pass
+    sync_dir(os.path.dirname(path))
 
 
 def create(path, write):
-    """只创建、不覆盖，成功返回时已经落盘；别人看不到写了一半的。"""
-    make_dir(os.path.dirname(path))
+    """只创建、不覆盖，成功返回时已经落盘；别人看不到写了一半的。根目录不见了时不重新建一个。"""
     tmp = os.path.join(root, "incoming", uuid.uuid4().hex)
-    make_dir(os.path.dirname(tmp))
+    make_dir(os.path.dirname(path), top=root)
+    make_dir(os.path.dirname(tmp), top=root)
     try:
         with open(tmp, "xb") as f:
             write(f)
@@ -86,7 +97,7 @@ def copy_from(path):
 
 def op_open(request, body):
     global root
-    root = request["settings"]["path"]
+    root = os.path.abspath(request["settings"]["path"])
     return {"protocol": 1, "snapshots": True}, None
 
 
@@ -95,6 +106,7 @@ def op_identity(request, body):
 
 
 def op_init(request, body):
+    make_dir(root)
     create(os.path.join(root, ".location"), lambda f: f.write(request["location"].encode()))
     return {}, None
 
@@ -108,6 +120,7 @@ def op_claim(request, body):
 
 
 def op_put(request, body):
+    present()
     create(object_path(request), lambda f: f.write(body))
     return {}, None
 
@@ -128,6 +141,7 @@ def op_stat(request, body):
 
 
 def op_snapshot_put(request, body):
+    present()
     create(snapshot_path(request), copy_from(request["file"]))
     return {}, None
 
@@ -175,12 +189,14 @@ def answer(request, body):
         op = OPS.get(request["op"])
         if op is None:
             raise Refuse("unsupported")
-        fields, content = op(request, body)
+        try:
+            fields, content = op(request, body)
+        except FileNotFoundError:
+            present()
+            raise Refuse("not-found")
         reply = {"ok": True, **fields}
     except Refuse as e:
         reply = {"error": e.kind, "message": e.message}
-    except FileNotFoundError:
-        reply = {"error": "not-found"}
     except PermissionError as e:
         reply = {"error": "needs-attention", "message": str(e)}
     except OSError as e:

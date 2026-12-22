@@ -25,6 +25,9 @@ const HARD_MAX: u64 = 1024 * MIB;
 /// 在网络上的存储位置，空闲时的核对和查空间多久之内用上次的结果。
 const REUSE: Duration = Duration::from_secs(60);
 
+/// 驱动说没有某个 object 时，这么久之内核对过身份标记的就相信它。
+const BELIEVE: Duration = Duration::from_secs(5);
+
 /// 活过这么久的进程退出，算偶然：重新从最短的间隔算起。
 const LONG_ENOUGH: Duration = Duration::from_secs(60);
 
@@ -64,6 +67,8 @@ pub struct ExternalStore {
     state: Mutex<State>,
     changed: Condvar,
     recent: Mutex<Recent>,
+    /// 上一次为了“没有这个 object”核对身份标记、确认还是它，是什么时候。
+    in_place: Mutex<Option<Instant>>,
 }
 
 struct Opened {
@@ -87,6 +92,7 @@ impl ExternalStore {
             }),
             changed: Condvar::new(),
             recent: Mutex::default(),
+            in_place: Mutex::default(),
         })
     }
 
@@ -176,7 +182,7 @@ impl ExternalStore {
     }
 
     /// 发一个请求。`max_body` 是回答里的内容最多多少字节。
-    fn call(
+    pub(super) fn call(
         &self,
         op: &str,
         fields: Map<String, Value>,
@@ -193,6 +199,36 @@ impl ExternalStore {
             *self.recent.lock().unwrap() = Recent::default();
         }
         r
+    }
+
+    fn really(&self, e: StorageError) -> StorageError {
+        match e {
+            StorageError::NotFound => self.missing(),
+            e => e,
+        }
+    }
+
+    /// 驱动说没有这个 object：先确认存储位置还在那里。盘拔了、没有挂载、远端的目录整个不见了，写得
+    /// 不仔细的驱动也说“没有”，信了它就会把那里的副本都当成丢了。
+    fn missing(&self) -> StorageError {
+        let Some(own) = self.state.lock().unwrap().claimed else {
+            return StorageError::NotFound;
+        };
+        // 拿着它去读：同时有几个没有的，只核对一次。
+        let mut seen = self.in_place.lock().unwrap();
+        if seen.is_some_and(|t| t.elapsed() < BELIEVE) {
+            return StorageError::NotFound;
+        }
+        let now = Instant::now();
+        *seen = None;
+        match self.identity_from_device() {
+            Ok(Some(id)) if id == own => {
+                *seen = Some(now);
+                StorageError::NotFound
+            }
+            Ok(_) => StorageError::IdentityMismatch,
+            Err(e) => e,
+        }
     }
 
     fn running(&self) -> bool {
@@ -280,7 +316,7 @@ fn location(id: LocationId) -> Map<String, Value> {
     fields([("location", json!(id.to_string()))])
 }
 
-fn object(id: ObjectId) -> Map<String, Value> {
+pub(super) fn object(id: ObjectId) -> Map<String, Value> {
     fields([("object", json!(id.to_string()))])
 }
 
@@ -472,14 +508,18 @@ impl ObjectStore for ExternalStore {
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        let r = self.call("get", object(id), None, self.limits().max)?;
+        let r = self
+            .call("get", object(id), None, self.limits().max)
+            .map_err(|e| self.really(e))?;
         // 没有写 body 的“成功”不能当成一个空的 object。
         r.body
             .ok_or_else(|| StorageError::Transient("驱动说读到了，却没有给内容（body）".into()))
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.call("delete", object(id), None, 0).map(drop)
+        self.call("delete", object(id), None, 0)
+            .map(drop)
+            .map_err(|e| self.really(e))
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
