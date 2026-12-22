@@ -45,7 +45,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 改了界面不要只看构建通过，要在真实浏览器里点一遍（打开对话框、进入目录、提交表单）。本机没有浏览器时，可以在一个干净的 Linux 环境里克隆仓库、编译，用无头 Chromium 的调试接口（CDP）打开页面、点击并截图。各页面在各种状态下的样子集中在展示页（`/showcase.html`）。`sh web/check.sh [输出目录]` 在容器里起开发服务器，用无头 Chromium 给展示页的每个故事截图，并检查脚本错误和窄屏横向溢出；第一次会构建本地镜像 `filestore-ui-check`（`web/check/Dockerfile`），之后复用，整个检查约半分钟。它只检查展示页能渲染、没有报错，看版面要自己看截图，点击之类的交互要另外试。向这类环境上传大文件可能很慢，克隆仓库再只传补丁更快。
 
-网页接口的约定：写操作（非 GET）要带请求头 `X-Requested-With: filestore`；参数放在查询串里，不是 JSON 请求体，例外是整组一起保存的设置（副本要求的名字和全部条目、一条绑定的条件和各部分、文件系统级设置、一个文件的全部标签）：它们放在表单编码（`application/x-www-form-urlencoded`）的请求体里，同一个键可以出现几次，查询串里只放要做什么和编号；没有设置 `FILESTORE_AUTH` 时只接受本机的 `Host` 和 `Origin`。完整的接口见 `crates/web/src/lib.rs`、`mounts_api.rs`、`policy_api.rs` 等，没有单独的文档。
+网页接口的约定：写操作（非 GET）要带请求头 `X-Requested-With: filestore`；参数放在查询串里，不是 JSON 请求体。例外：整组一起保存的放置设置和一个文件的全部标签放在表单编码的请求体里（同一个键可以出现几次），其余参数仍在查询串里。没有设置 `FILESTORE_AUTH` 时只接受本机的 `Host` 和 `Origin`。完整的接口见 `crates/web/src/lib.rs`、`mounts_api.rs`、`policy_api.rs` 等，没有单独的文档。
 
 ## 进程与测试注意
 
