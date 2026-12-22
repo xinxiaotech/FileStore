@@ -463,7 +463,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
 }
 
 /// 多久以前，给人看的说法。
-fn ago(now_ms: u64, at_ms: u64) -> String {
+pub(crate) fn ago(now_ms: u64, at_ms: u64) -> String {
     let s = now_ms.saturating_sub(at_ms) / 1000;
     match s {
         0..60 => format!("{s} 秒前"),

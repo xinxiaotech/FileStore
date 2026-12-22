@@ -1192,7 +1192,7 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
     );
     let tags = ok(&db, &["file", "tag", "ls", "/hot"], None);
     assert!(
-        tags.starts_with("类型=热  （命令行，整理脚本，") && tags.contains("试一下"),
+        tags.starts_with("类型=热  （命令行，整理脚本，") && tags.contains("秒前，试一下"),
         "{tags}"
     );
     ok(

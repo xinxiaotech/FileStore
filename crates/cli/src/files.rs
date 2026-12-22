@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::naming::path::{parent_of, resolve};
 use filestore_core::naming::{
     Attr, Entry, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, TagOrigin, XattrFlag,
@@ -351,13 +352,14 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
         FileCommand::Tag(t) => match t {
             TagCommand::Ls { path } => {
                 let ino = resolve(fs, &ctx, &path)?;
+                let now = SystemClock.now().0;
                 for t in fs.tags(&ctx, ino).map_err(e)? {
                     let s = &t.source;
                     let mut from = vec![s.entry.label().to_string()];
                     if !s.name.is_empty() {
                         from.push(s.name.clone());
                     }
-                    from.push(format!("{} 毫秒", s.at.0));
+                    from.push(crate::commands::ago(now, s.at.0));
                     if !s.note.is_empty() {
                         from.push(s.note.clone());
                     }
