@@ -80,7 +80,10 @@ fn fs_of(remote: &str, path: &str) -> Result<String, Refuse> {
         )));
     }
     let path = path.trim().trim_end_matches('/');
-    if path.is_empty() || path.contains(['[', ']']) || path.chars().any(char::is_control) {
+    // “.”“./”“//”也是整个远端。
+    let mut parts = path.split(['/', '\\']);
+    let whole = parts.all(|p| matches!(p.trim(), "" | "."));
+    if whole || path.contains(['[', ']']) || path.chars().any(char::is_control) {
         return Err(Refuse::attention(
             "要写远端里的一个目录，不能是整个远端，也不能有方括号".into(),
         ));
@@ -546,7 +549,9 @@ mod tests {
         for bad in [":sftp,ssh=sh", "a,b=c", "", "-x", "a/b"] {
             assert!(fs_of(bad, "x").is_err(), "{bad}");
         }
-        for bad in ["", "/", "a/../b", "a]b"] {
+        for bad in [
+            "", "/", ".", "./", " ./. ", "//", "/.", ".\\", "a/../b", "a]b",
+        ] {
             assert!(fs_of("r", bad).is_err(), "{bad}");
         }
     }
