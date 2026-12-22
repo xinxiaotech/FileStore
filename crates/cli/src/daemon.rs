@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::Parser;
 use filestore_core::clock::SystemClock;
 use filestore_core::locations::{LiveLocations, Waiting};
+use filestore_core::meta::Meta;
 
 use crate::blob::blob;
 use crate::cli::*;
@@ -133,6 +134,7 @@ pub(crate) struct Daemon {
     pub(crate) web: Option<filestore_web::Server>,
     pub(crate) live: Arc<LiveLocations>,
     layer: Arc<filestore_core::data::DataLayer>,
+    meta: Arc<Meta>,
     /// 停止时：数据都写出去了，剩下的收尾都有时限。
     stopped: Arc<AtomicBool>,
 }
@@ -140,6 +142,11 @@ pub(crate) struct Daemon {
 /// 停止时隔多久看一次是不是只剩卡住的调用；连着这么多次都是、期间也没有任何进展，就不再等。
 const STUCK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const STUCK_TIMES: u32 = 3;
+
+/// 停止时关闭元数据库最多等多久（有别的操作在做时要等它做完）；不再等没有回应的存储位置、直接退出时
+/// 只等短的那个。
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const CLOSE_LIMIT_FORCED: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Daemon {
     /// 开始停止：后台任务（检查、调和、快照……）都要求停下，不再开始新的，然后看着是不是只剩卡住的
@@ -154,11 +161,12 @@ impl Daemon {
         // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
         // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
         std::mem::forget((self.live.clone(), self.layer.clone()));
-        let (live, mounts, fs, layer, stopped) = (
+        let (live, mounts, fs, layer, meta, stopped) = (
             self.live.clone(),
             self.mounts.clone(),
             self.fs.clone(),
             self.layer.clone(),
+            self.meta.clone(),
             self.stopped.clone(),
         );
         std::thread::spawn(move || {
@@ -195,6 +203,7 @@ impl Daemon {
                 for f in mounts.detach_all(STUCK_POLL) {
                     eprintln!("没能卸载 {f}");
                 }
+                close_meta(&meta, CLOSE_LIMIT_FORCED);
                 std::process::exit(1);
             }
         });
@@ -225,8 +234,27 @@ impl Daemon {
         if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
         }
-        lost_text(&self.fs.unsaved_files()).map_or(Ok(()), Err)
+        let lost = lost_text(&self.fs.unsaved_files());
+        // 还有别处拿着元数据库（上面不释放的、没停下的后台任务），所以明着关。
+        close_meta(&self.meta, CLOSE_LIMIT);
+        lost.map_or(Ok(()), Err)
     }
+}
+
+/// 关闭元数据库，让它是单独一个完整的文件（见 [`Meta::close`]）。最多等 `limit`：等不到、没关成的
+/// 说一声就算了，数据都已经提交在它和旁边的 WAL 里。
+fn close_meta(meta: &Arc<Meta>, limit: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let m = meta.clone();
+    std::thread::spawn(move || tx.send(m.close()));
+    let why = match rx.recv_timeout(limit) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("{} 秒内没有关上", limit.as_secs()),
+    };
+    eprintln!(
+        "元数据库没有收尾（{why}）：旁边如果留着 -wal 和 -shm 文件，里面有最近的改动，和它一起留着，下次启动时会接着用"
+    );
 }
 
 /// 把没写出的数据都写到存储位置上。有存储位置正在确认是不是离线了时，往它的写马上失败：等它
@@ -608,6 +636,7 @@ pub(crate) fn start_daemon(
         web,
         live: o.live,
         layer: o.layer,
+        meta: o.meta,
         stopped: Arc::default(),
     })
 }

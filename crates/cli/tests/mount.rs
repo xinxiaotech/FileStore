@@ -208,6 +208,10 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     }
     assert!(!mnt.join("a/b/big").exists());
     unmount(&mnt, child);
+    // 停止时元数据库收尾成单独一个文件。
+    for f in ["fs.db-wal", "fs.db-shm"] {
+        assert!(!dir.path().join(f).exists(), "留下了 {f}");
+    }
 
     // 重新挂载：内容还在；两块盘各有一份。
     let child = mount(&db, &mnt);

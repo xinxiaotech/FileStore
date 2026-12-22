@@ -380,7 +380,8 @@ pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError
 }
 
 pub struct Meta {
-    conn: Mutex<Connection>,
+    /// 关闭之后是 `None`（见 [`Meta::close`]）。
+    conn: Mutex<Option<Connection>>,
     /// 元数据库文件的路径；内存里的是 `None`。取快照时另开只读连接要用。
     path: Option<std::path::PathBuf>,
     /// 打开时路径上的文件是哪一个（见 [`file_id`]）。
@@ -427,7 +428,7 @@ impl Meta {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
             file: path.as_deref().and_then(file_id),
             path,
         })
@@ -584,8 +585,33 @@ impl Meta {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        let mut conn: MutexGuard<'_, Connection> = self.conn.lock().unwrap();
-        f(&mut conn)
+        let mut conn: MutexGuard<'_, Option<Connection>> = self.conn.lock().unwrap();
+        match conn.as_mut() {
+            Some(c) => f(c),
+            None => Err(DataError::Meta("已经关闭，服务正在停止".into())),
+        }
+    }
+
+    /// 关闭元数据库：WAL 里的改动都写回元数据库文件，旁边不再留 `-wal` 和 `-shm`。等进行中的操作做完
+    /// 才关，之后的操作都返回错误。常驻进程停止时用：那时还有别处拿着它，不能靠丢掉最后一个引用来关。
+    ///
+    /// 文件已经不在原处时不写回：旁边的 WAL 可能是用户仅剩的，不动它。
+    pub fn close(&self) -> Result<(), DataError> {
+        let detached = self.detached();
+        let Some(conn) = self.conn.lock().unwrap().take() else {
+            return Ok(());
+        };
+        // 还有别的连接（卡住的快照）时，关闭这个连接不会写回：先写回一次。
+        let written = if detached {
+            Ok(false)
+        } else {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        };
+        conn.close().map_err(|(_, e)| e)?;
+        match written? {
+            true => Err(DataError::Meta("别的连接还在读，没有全部写回".into())),
+            false => Ok(()),
+        }
     }
 
     /// 写入创建文件系统时定下、之后不可改的参数。已经写过则返回错误。
@@ -699,6 +725,56 @@ impl Meta {
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    /// 读 `path` 单独的一份拷贝里的文件系统名称：没有写回、只在 WAL 里的改动看不到。
+    fn name_in_file(path: &Path) -> Option<String> {
+        let copy = path.with_extension("copy");
+        std::fs::copy(path, &copy).unwrap();
+        let name = Meta::open(&copy).unwrap().fs_name().unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        name
+    }
+
+    #[test]
+    fn closing_leaves_one_complete_file_even_while_others_still_hold_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = std::sync::Arc::new(Meta::open(&path).unwrap());
+        let elsewhere = m.clone();
+        m.set_fs_name("a").unwrap();
+        assert_eq!(name_in_file(&path), None, "改动还只在 WAL 里");
+        m.close().unwrap();
+        assert_eq!(name_in_file(&path).as_deref(), Some("a"));
+        assert!(!dir.path().join("m.db-wal").exists() && !dir.path().join("m.db-shm").exists());
+        let e = elsewhere.set_fs_name("b").unwrap_err().to_string();
+        assert!(e.contains("已经关闭"), "{e}");
+        m.close().unwrap();
+
+        // 另一个连接（卡住的快照）还开着：旁边的文件要留给它，改动照样写回了。
+        let m = Meta::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let _: i64 = other
+            .query_row("SELECT COUNT(*) FROM param", [], |r| r.get(0))
+            .unwrap();
+        m.set_fs_name("c").unwrap();
+        m.close().unwrap();
+        assert_eq!(name_in_file(&path).as_deref(), Some("c"));
+    }
+
+    /// 文件被挪走了：旁边的 WAL 可能是用户仅剩的，关闭时不动它。
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_database_that_was_moved_away_leaves_its_wal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = Meta::open(&path).unwrap();
+        m.set_fs_name("a").unwrap();
+        let wal = dir.path().join("m.db-wal");
+        let kept = std::fs::read(&wal).unwrap();
+        std::fs::rename(&path, dir.path().join("moved.db")).unwrap();
+        m.close().unwrap();
+        assert!(!kept.is_empty() && std::fs::read(&wal).unwrap() == kept);
+    }
 
     #[test]
     fn a_version_1_database_is_upgraded_in_place() {

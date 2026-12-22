@@ -119,6 +119,14 @@ impl Serve {
     }
 }
 
+impl Serve {
+    /// 从网页接口停止，等它退出。
+    fn stop(mut self) {
+        assert_eq!(self.http("POST", "/api/stop").0, 200);
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
 impl Drop for Serve {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -246,6 +254,37 @@ fn a_leftover_wal_of_the_old_database_is_refused_and_kept() {
     ok(&other, &["metadata", "verify"]);
     assert_eq!(std::fs::read(&bak).unwrap(), before);
     assert!(!beside(&bak, "-wal").exists() && !beside(&bak, "-shm").exists());
+}
+
+/// 正常停止之后元数据库是单独一个完整的文件：旁边不留 WAL，只拷走它也有最后的改动，丢了它也能直接
+/// 恢复，不会被当成“还留着旧的 WAL”拒绝。
+#[test]
+fn a_clean_stop_leaves_the_database_complete_in_one_file() {
+    let r = Rig::new(1);
+    type StopBy = fn(Serve);
+    let stops: &[(&str, StopBy)] = &[
+        ("web", Serve::stop),
+        #[cfg(target_os = "linux")]
+        ("sigint", Serve::interrupt),
+    ];
+    for (name, stop) in stops {
+        let s = Serve::start(&r.db);
+        put(&r.db, &format!("/{name}"), b"hello");
+        ok(&r.db, &["metadata", "snapshot"]);
+        ok(&r.db, &["file", "mkdir", &format!("/{name}-last")]);
+        stop(s);
+        for f in ["-wal", "-shm", ".daemon.addr"] {
+            assert!(!r.beside(f).exists(), "{name}：留下了 {f}");
+        }
+        let copy = r.dir.path().join(format!("{name}.db"));
+        std::fs::copy(&r.db, &copy).unwrap();
+        let ls = ok(&copy, &["file", "ls", "/"]);
+        assert!(ls.contains(&format!("{name}-last")), "{ls}");
+    }
+    std::fs::remove_file(&r.db).unwrap();
+    let out = r.recover(&[1], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(r.cat("/web"), b"hello");
 }
 
 /// 目录里每个文件的路径和内容。
