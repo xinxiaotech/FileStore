@@ -105,9 +105,13 @@ export interface TaskList {
 
 export const getTasks = () => get<TaskList>('/api/tasks')
 
+/** 定期检查已经到期、还没开始时的说法。 */
+export const PERIODIC_DUE = '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）'
+
 /** 常驻进程定期做、现在没在做的任务：下次大约什么时候做。 */
 export function nextRun(s: ScheduledTaskInfo, now: number): string {
-  if (s.nextAt <= now) return '等同种任务结束后就做'
+  // 定期检查到期之后要等常驻进程下一次查看（每分钟一次），同组的检查类任务在进行时等它结束。
+  if (s.nextAt <= now) return s.task === 'periodic-check' ? PERIODIC_DUE : '等同种任务结束后就做'
   const left = span(s.nextAt - now)
   return left.startsWith('不到') ? `下次${left}后` : `下次约 ${left}后`
 }

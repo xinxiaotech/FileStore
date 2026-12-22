@@ -719,6 +719,10 @@ pub(crate) fn print_tasks(
                         "正在做".to_string()
                     } else if s.next_at_ms > now {
                         format!("下次约 {}后", length(s.next_at_ms - now))
+                    } else if s.kind == Kind::PeriodicCheck {
+                        // 到期之后要等常驻进程下一次查看，被同组的任务挡着，不只是同种。
+                        "已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）"
+                            .into()
                     } else {
                         "等同种任务结束后就做".into()
                     };
