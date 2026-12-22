@@ -90,6 +90,9 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
+  /** 改了一个离线的存储位置的期望状态：报告里接着说明它还是离线，不能让人以为已经能用了。 */
+  const stillOffline = (l: LocationInfo) => (l.observed === 'offline' ? '它现在离线，点“上线”之后才能使用。' : '')
+
   const remove = async (l: LocationInfo, force: boolean) => {
     try {
       const { lost, quarantined } = await removeLocation(l.name, force)
@@ -108,7 +111,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const cancel = async (l: LocationInfo) => {
     try {
       const { desired } = await cancelDrain(l.name)
-      notify('ok', `已取消排空“${l.name}”，它${desired === 'read-only' ? '回到排空之前的只读' : '恢复启用'}；已经搬走的数据不会搬回。`)
+      notify('ok', `已取消排空“${l.name}”，它${desired === 'read-only' ? '回到排空之前的只读' : '恢复启用'}；已经搬走的数据不会搬回。${stillOffline(l)}`)
     } catch (e) {
       notify('bad', `取消排空“${l.name}”没有成功：${errorText(e)}`)
     } finally {
@@ -157,9 +160,9 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const onAction = (a: LocationAction, l: LocationInfo) => {
     switch (a) {
       case 'read-only':
-        return void run(`把“${l.name}”设为只读`, () => setDesired(l.name, 'read-only'), `“${l.name}”已设为只读：不再放入新数据，已有数据照常可读。`)
+        return void run(`把“${l.name}”设为只读`, () => setDesired(l.name, 'read-only'), l.observed === 'offline' ? `“${l.name}”已设为只读。${stillOffline(l)}` : `“${l.name}”已设为只读：不再放入新数据，已有数据照常可读。`)
       case 'read-write':
-        return void run(`恢复“${l.name}”读写`, () => setDesired(l.name, 'enabled'), `“${l.name}”已恢复读写。`)
+        return void run(`恢复“${l.name}”读写`, () => setDesired(l.name, 'enabled'), l.observed === 'offline' ? `“${l.name}”的期望状态改回启用。${stillOffline(l)}` : `“${l.name}”已恢复读写。`)
       case 'cancel-drain':
         return void cancel(l)
       case 'online':

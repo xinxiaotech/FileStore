@@ -112,6 +112,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     desired: l.desired,
     observed: l.confirming ? 'confirming' : l.attached && l.online ? 'online' : 'offline',
     reachable: l.reachable,
+    notAttached: l.attached ? undefined : l.error ? 'failed' : 'never-tried',
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     resumeDesired: l.resumeDesired ?? undefined,
     drainFallback: l.drainFallback ?? undefined,
