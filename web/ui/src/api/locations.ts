@@ -252,6 +252,9 @@ export interface LocationUsage {
 
 export const getUsage = (name: string) => get<LocationUsage>('/api/location/usage', { name })
 
+/** 同上，但是等到现在才开始数的数完：做决定前用。副本很多时要等一会儿，不限时间，由 signal 中断。 */
+export const getFreshUsage = (name: string, signal: AbortSignal) => get<LocationUsage>('/api/location/usage', { name, fresh: true }, signal)
+
 /** 移除的结果：quarantined 是一并丢掉的被隔离的副本的记录份数，它们的文件留在原处。 */
 export interface Removed {
   /** 从此读不到的 object 数。 */

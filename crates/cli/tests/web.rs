@@ -1997,6 +1997,25 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
         get("/api/location/usage?name=d1")
             .contains("\"quarantined_count\":0,\"quarantined_bytes\":0")
     );
+    // 下线、移除之前要现数的。
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_millis() as u64
+    };
+    let asked = now();
+    let fresh = get("/api/location/usage?name=d1&fresh=1");
+    let counted_at = fresh.split("\"counted_at\":").nth(1).unwrap();
+    let counted_at: u64 = counted_at.split(',').next().unwrap().parse().unwrap();
+    assert!((asked..=now()).contains(&counted_at), "{fresh}");
+    assert!(fresh.contains("\"replica_count\":1"), "{fresh}");
+    let bad = http(
+        &addr,
+        "GET",
+        "/api/location/usage?name=d1&fresh=yes",
+        &[],
+        b"",
+    );
+    assert_eq!(bad.0, 400);
     // 文件详情里每个 object 另有一列被隔离的副本。
     assert!(get("/api/file/tile?path=/a.bin&index=0").contains("\"quarantined\":[]"));
 

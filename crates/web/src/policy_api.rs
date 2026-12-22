@@ -204,7 +204,7 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
     let counted = crate::counts::binding_hits(svc, version, config);
     let counted = counted.ok_or((500, "数不出绑定命中的文件".to_string()))?;
     let (hits, unmatched) = &counted.value;
-    let survey = crate::counts::survey(svc);
+    let survey = crate::counts::survey(svc, false);
     let (on_fallback, on_fallback_bytes) = survey.as_ref().map_or((0, 0), |s| s.value.fallback);
     let policy = config.fs_level_policy().map_err(err)?;
     let warnings = policy_store::warnings(&policy, fallback.as_ref(), &locs)
