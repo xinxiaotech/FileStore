@@ -112,10 +112,6 @@ fn state_text(d: &Installed) -> String {
     }
 }
 
-fn command_text(m: &Manifest) -> String {
-    m.command.as_deref().unwrap_or_default().join(" ")
-}
-
 fn print_settings(m: &Manifest) {
     for s in &m.settings {
         let mut notes = vec![if s.required { "必填" } else { "可选" }.to_string()];
@@ -188,7 +184,7 @@ fn enable(id: &str, yes: bool) -> Result<(), Failure> {
     }
     println!("驱动：{} {}（{id}）", m.name, m.version);
     println!("目录：{}", d.dir.display());
-    println!("将要运行：{}", command_text(m));
+    println!("将要运行：{}", m.shown_command(&d.dir).unwrap_or_default());
     println!("指纹：{print}");
     println!(
         "启用之后，这个程序会以你的权限在这台机器上运行：能读写你能读写的一切，并看得到交给它的全部数据\n\

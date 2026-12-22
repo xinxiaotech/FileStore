@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
+import { defaultConfig, type DriverInfo, type DriverSetting } from '../model/driver'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo, type Uncounted } from '../model/location'
 import { losesData, type LocationPreview, type PreviewState } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
@@ -254,46 +255,83 @@ function AddSteps({ current, firstData }: { current: number; firstData?: boolean
   )
 }
 
+/** 可以选的驱动，和它声明的配置项。 */
+export type DriverChoice = Pick<DriverInfo, 'name' | 'title' | 'description' | 'builtin' | 'settings' | 'network' | 'unknownSpace'>
+
+/** 驱动声明的一个配置项。路径可以让服务器列出目录来选。 */
+function SettingField({ s, value, onChange, onBrowse }: { s: DriverSetting; value: string; onChange: (v: string) => void; onBrowse: () => void }) {
+  const label = s.required ? s.label : `${s.label}（可以不填）`
+  if (s.kind === 'choice') {
+    const options = s.choices.map((c) => ({ value: c, label: c }))
+    return <Select label={label} value={value} options={s.required ? options : [{ value: '', label: '（不填）' }, ...options]} onChange={onChange} hint={s.help || undefined} />
+  }
+  if (s.kind !== 'path') return <Field label={label} value={value} secret={s.kind === 'secret'} onChange={onChange} hint={s.help || undefined} />
+  return (
+    <div>
+      <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
+        <div style={{ flex: 1 }}><Field label={label} mono value={value} onChange={onChange} /></div>
+        <button type="button" className="btn" onClick={onBrowse}>浏览…</button>
+      </div>
+      <small className="hint">{s.help && `${s.help.replace(/。$/, '')}。`}这是运行服务的那台机器上的路径；点“浏览”由服务器列出子目录。</small>
+    </div>
+  )
+}
+
 /**
- * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
- * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。
+ * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成；只列能用的驱动，notEnabled 是装着、还不能用的，说明到驱动页启用。
+ * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。只问本地目录。
  * firstData：文件系统里还没有数据，见 NameTagsDialog。busy：正在检查填的配置；error：这一步没通过的原因。
  */
 export function AddLocationDialog(p: {
-  drivers: { value: string; label: string }[]
+  drivers: DriverChoice[]
+  notEnabled?: string[]
   initialDriver?: string
-  initialDir?: string
+  initialConfig?: Record<string, string>
   systemDisk?: boolean
   firstData?: boolean
   busy?: boolean
   error?: string
   onDir?: (dir: string) => void
   onCancel: () => void
-  onNext: (v: { driver: string; dir: string }) => void
-  /** 打开由服务器列出目录的选择器；带上现在选的驱动和填的目录，选完回来时接着用。 */
-  onBrowse: (v: { driver: string; dir: string }) => void
+  onNext: (v: { driver: string; config: Record<string, string> }) => void
+  /** 给配置项 key 打开由服务器列出目录的选择器；带上现在选的驱动和填的配置，选完回来时接着用。 */
+  onBrowse: (v: { driver: string; config: Record<string, string>; key: string }) => void
+  onOpenDrivers?: () => void
 }) {
-  const [driver, setDriver] = useState(p.initialDriver ?? p.drivers[0]?.value ?? '')
-  const [dir, setDir] = useState(p.initialDir ?? '')
+  const [driver, setDriver] = useState(p.initialDriver ?? p.drivers[0]?.name ?? '')
+  const d = p.drivers.find((x) => x.name === driver)
+  // 每个驱动填过的各记各的：换过去再换回来还在。
+  const [filled, setFilled] = useState<Record<string, Record<string, string>>>(p.initialConfig ? { [driver]: p.initialConfig } : {})
+  const config = { ...defaultConfig(d?.settings ?? []), ...filled[driver] }
+  const set = (key: string, v: string) => {
+    setFilled({ ...filled, [driver]: { ...config, [key]: v } })
+    if (d?.builtin) p.onDir?.(v)
+  }
   return (
     <Dialog
       title="添加存储位置"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, config })}>下一步</button></>}
     >
       <AddSteps current={0} firstData={p.firstData} />
-      <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
-      <div>
-        <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
-          <div style={{ flex: 1 }}><Field label="目录" mono value={dir} onChange={(v) => { setDir(v); p.onDir?.(v) }} /></div>
-          <button type="button" className="btn" onClick={() => p.onBrowse({ driver, dir })}>浏览…</button>
-        </div>
-        <small className="hint">这是运行服务的那台机器上的路径；点“浏览”由服务器列出子目录。</small>
-      </div>
+      <Select label="驱动" value={driver} options={p.drivers.map((x) => ({ value: x.name, label: x.title }))} onChange={setDriver} hint={d?.description} />
+      {p.notEnabled && p.notEnabled.length > 0 && (
+        <span className="muted">
+          {`${p.notEnabled.join('、')} 装着，还没有启用。`}
+          {p.onOpenDrivers && <button type="button" className="btn small" style={{ marginLeft: 6 }} onClick={p.onOpenDrivers}>到驱动页</button>}
+        </span>
+      )}
+      {d?.settings.map((s) => <SettingField key={`${driver} ${s.key}`} s={s} value={config[s.key]} onChange={(v) => set(s.key, v)} onBrowse={() => p.onBrowse({ driver, config, key: s.key })} />)}
       <Failed error={p.error} />
-      {p.systemDisk == null && <div><Pending state="未实现">目录在系统盘上时，提醒设置保留空间</Pending></div>}
-      {p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
-      <DesignNote>配置表单由驱动自己声明的配置项生成。</DesignNote>
-      <Note kind="info">目录里会写入一个身份标记。若目录已有标记，说明它属于另一个文件系统，添加会被拒绝。</Note>
+      {d?.builtin && p.systemDisk == null && <div><Pending state="未实现">目录在系统盘上时，提醒设置保留空间</Pending></div>}
+      {d?.builtin && p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
+      {d && !d.builtin && (
+        <Note kind="warn">
+          这个驱动看得到放进去的全部数据：FileStore 现在不加密。
+          {d.network && '它的存储位置在网络上，读写都占流量，可能按次计费。'}
+          {d.unknownSpace && '它给不出剩余空间，保留空间对它不起作用。'}
+        </Note>
+      )}
+      <Note kind="info">{d && !d.builtin ? '那里' : '目录里'}会写入一个身份标记。已经有标记的，说明它属于另一个文件系统，添加会被拒绝。</Note>
     </Dialog>
   )
 }

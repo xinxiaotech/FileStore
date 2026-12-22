@@ -746,10 +746,15 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/location/add" => {
             need_post(req)?;
             let mut cfg = Config::new();
-            for line in param(req, "config")?
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-            {
+            // 里面可能有密钥，地址会被别的程序记下来：可以放在表单编码的请求体里。
+            let config = if req.body_len > 0 {
+                let form = http::read_form(req)?;
+                let config = form.into_iter().find(|(k, _)| k == "config");
+                config.ok_or_else(|| bad("请求体里缺少 config"))?.1
+            } else {
+                param(req, "config")?.to_string()
+            };
+            for line in config.lines().filter(|l| !l.trim().is_empty()) {
                 let (k, v) = line
                     .split_once('=')
                     .ok_or_else(|| bad("配置项要写成 键=值，一行一个"))?;
@@ -773,7 +778,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             // 添加成功后立即接入，不用重启：待启用的也要看得到空间。
             svc.live
                 .attach_new(&svc.layer, svc.drivers.as_ref(), name)
-                .map_err(|e| (500, e))?;
+                .map_err(|e| (500, format!("已经添加了“{name}”，但现在接入不上：{e}")))?;
             Ok(ok())
         }
         "/api/policy" => policy_api::get(svc),

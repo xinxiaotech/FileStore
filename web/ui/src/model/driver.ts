@@ -1,0 +1,82 @@
+/** 驱动页和添加存储位置的表单用的数据形状。 */
+
+/** text 文字；number 非负整数；choice 从 choices 里选；secret 密钥；path 运行服务的那台机器上的路径。 */
+export type SettingKind = 'text' | 'number' | 'choice' | 'secret' | 'path'
+
+/** 驱动声明的一个配置项。 */
+export interface DriverSetting {
+  key: string
+  label: string
+  kind: SettingKind
+  choices: string[]
+  required: boolean
+  default: string | null
+  help: string
+}
+
+/**
+ * enabled 可以用；disabled 没有启用过或者停用了；changed 启用之后程序变了，要重新启用；
+ * broken 装着但用不了；missing 有存储位置在用，这台机器上却没有装。
+ */
+export type DriverState = 'enabled' | 'disabled' | 'changed' | 'broken' | 'missing'
+
+export interface DriverInfo {
+  /** 驱动的 id，添加存储位置时用的名字。 */
+  name: string
+  builtin: boolean
+  title: string
+  version: string | null
+  description: string
+  state: DriverState
+  /** changed：变了哪些文件；broken：为什么用不了。 */
+  problem: string | null
+  /** 启用之后要运行的命令，和程序所在的目录。 */
+  command: string | null
+  dir: string | null
+  /** 驱动目录全部文件的指纹；启用时交回看过的那一份。 */
+  fingerprint: string | null
+  settings: DriverSetting[]
+  /** 存储位置在网络上：占流量，可能按次计费。 */
+  network: boolean
+  /** 给不出总空间和可用空间。 */
+  unknownSpace: boolean
+  /** 这次运行里最近一次出错。 */
+  lastError: { message: string; at: number } | null
+  /** 用它的存储位置的名字。 */
+  usedBy: string[]
+}
+
+export interface DriversData {
+  /** 运行服务的那台机器。 */
+  host: string
+  /** 放外部驱动的目录；找不到时是 null。 */
+  dir: string | null
+  /** 驱动目录读不了的原因。 */
+  problem: string | null
+  /** 已经看得出从这个浏览器不能启用驱动的原因；null 只是看不出，点了启用还可能被拒绝。 */
+  cannotEnable: string | null
+  drivers: DriverInfo[]
+}
+
+/** 装着的驱动能不能启用（重新启用）。 */
+export const canEnable = (d: DriverInfo) => !d.builtin && (d.state === 'disabled' || d.state === 'changed')
+
+/** 表单一开始填的：各配置项的默认值。 */
+export const defaultConfig = (settings: DriverSetting[]): Record<string, string> =>
+  Object.fromEntries(settings.map((s) => [s.key, s.default ?? (s.kind === 'choice' && s.required ? s.choices[0] : '')]))
+
+/** 填的配置哪里不对；都对时是 null。服务端还会再检查一次。错误里不带密钥的值。 */
+export function configProblem(settings: DriverSetting[], config: Record<string, string>): string | null {
+  for (const s of settings) {
+    const v = (config[s.key] ?? '').trim()
+    if (!v && s.required) return s.kind === 'path' ? `先填${s.label}，或者点“浏览…”选一个。` : `先填${s.label}。`
+    if (v && s.kind === 'number' && !/^\d+$/.test(v)) return `${s.label}要填非负整数。`
+  }
+  return null
+}
+
+/** 给新存储位置起名用的：配置里的路径，没有就用第一个必填的文字项。 */
+export function nameSource(settings: DriverSetting[], config: Record<string, string>): string {
+  const s = settings.find((x) => x.kind === 'path') ?? settings.find((x) => x.kind === 'text' && x.required)
+  return s ? (config[s.key] ?? '').trim() : ''
+}

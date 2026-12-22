@@ -55,7 +55,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 ## 把网盘或对象存储当作存储位置（rclone）
 
-存储位置除了本地目录，还可以由**外部驱动**提供：一个单独的程序加一份说明文件。仓库里带了一个 rclone 驱动，[rclone](https://rclone.org) 支持的网盘、对象存储、SFTP、WebDAV 都能用。现在是初版，添加存储位置只能用命令行。
+存储位置除了本地目录，还可以由**外部驱动**提供：一个单独的程序加一份说明文件。仓库里带了一个 rclone 驱动，[rclone](https://rclone.org) 支持的网盘、对象存储、SFTP、WebDAV 都能用。现在是初版。装好之后（下面第 1、2 步），启用、添加存储位置也可以在网页的“驱动”和“存储位置”页里做；启用只能在运行服务的那台机器的浏览器里做。
 
 1. 装 rclone（1.64 或更新），用 `rclone config` 配好一个远端。**FileStore 现在不加密，网盘服务商看得到文件内容和元数据库快照里的全部文件名**：建议再配一个 `crypt` 远端套在它外面，下面用那个 `crypt` 远端。
 2. 构建驱动，放进驱动目录（`filestore driver list` 最后一行写着它在哪里；Linux 上是 `~/.config/filestore/drivers`）：
@@ -87,7 +87,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 任何语言都行：从标准输入读请求，往标准输出写回答，每条消息是一行 JSON，后面跟着要传的字节。[drivers/example-dir](drivers/example-dir) 是一个完整的例子，用两百多行 Python 把数据存成目录里的文件；协议和各个操作的约定在[外部驱动设计](docs/design/external-drivers.md)。
 
-1. 在驱动目录里建一个子目录，名字就是驱动的 id，放进 `driver.json`（id、名称、版本、怎么启动、有哪些配置项）和程序。可以从例子改起。默认一次只收到一个请求，能同时做几件事的在 `driver.json` 里写 `concurrency`。
+1. 在驱动目录里建一个子目录，名字就是驱动的 id，放进 `driver.json`（id、名称、版本、怎么启动、有哪些配置项；网页上添加存储位置的表单按它生成）和程序。可以从例子改起。默认一次只收到一个请求，能同时做几件事的在 `driver.json` 里写 `concurrency`。
 2. `filestore driver enable <id> --yes`，每次改了文件都要重新启用；目录里多出一个文件也算改了，所以驱动不要往自己的目录里写东西。启动时的当前目录是系统给它的工作目录，不是驱动目录：`command` 里要用自己目录里的文件写成 `{dir}/driver.py`。
 3. `filestore driver test <id> -c 键=值`：逐项检查只创建不覆盖、并发、独占、关掉重开、写到一半被强行结束等，不对的写明哪里不对；按 Ctrl-C 会先删掉测试写下的东西再退出。写到标准错误的内容会带着驱动的名字显示出来。
 

@@ -3,7 +3,7 @@
 use filestore_core::locations;
 use filestore_core::placement::DesiredState;
 use filestore_core::storage::builtin_drivers;
-use filestore_core::storage::external::{DriverState, Installed, Manifest, Setting};
+use filestore_core::storage::external::{DriverState, Installed, Kind, Manifest, Setting};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, fs_err, json, need_post, ok, param};
@@ -53,6 +53,20 @@ fn setting_json(s: &Setting) -> String {
     ])
 }
 
+/// 内置的本地目录驱动要填的：没有说明文件，写在这里。
+fn directory() -> Setting {
+    Setting {
+        key: "path".into(),
+        label: "目录".into(),
+        kind: Kind::Path,
+        choices: Vec::new(),
+        required: true,
+        default: None,
+        help: String::new(),
+        test_subdir: false,
+    }
+}
+
 fn external_json(d: &Installed, used_by: String) -> String {
     let m = d.manifest.as_ref();
     let text = |f: fn(&Manifest) -> &str| m.map_or("null".into(), |m| json::string(f(m)));
@@ -74,8 +88,8 @@ fn external_json(d: &Installed, used_by: String) -> String {
         ("problem", problem),
         (
             "command",
-            m.and_then(|m| m.command.as_ref())
-                .map_or("null".into(), |c| json::string(&c.join(" "))),
+            m.and_then(|m| m.shown_command(&d.dir))
+                .map_or("null".into(), |c| json::string(&c)),
         ),
         ("dir", json::string(&d.dir.display().to_string())),
         (
@@ -120,8 +134,10 @@ pub(crate) fn list(svc: &Services) -> R {
             json::object(&[
                 ("name", json::string(&i.name)),
                 ("builtin", "true".into()),
+                ("title", json::string("本地目录")),
                 ("description", json::string(&i.description)),
                 ("state", json::string("enabled")),
+                ("settings", json::array(vec![setting_json(&directory())])),
                 ("used_by", used_by(&i.name)),
             ])
         })

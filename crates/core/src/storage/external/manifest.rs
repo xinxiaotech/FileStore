@@ -302,6 +302,12 @@ impl Manifest {
         Ok((PathBuf::from(program), args))
     }
 
+    /// 将要运行的命令，给用户看的：`{dir}` 已经换掉。
+    pub fn shown_command(&self, dir: &Path) -> Option<String> {
+        let c = self.command.as_deref()?;
+        Some(c.join(" ").replace("{dir}", &dir.to_string_lossy()))
+    }
+
     /// 补上用户没填的项的默认值，去掉空的。默认值在添加存储位置时就记下来：以后的版本改了默认值，
     /// 不能让已有的存储位置换到别的地方去。
     pub fn complete(&self, config: &Config) -> Config {

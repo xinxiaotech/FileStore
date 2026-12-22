@@ -81,11 +81,16 @@ impl Rig {
     }
 
     fn start(&mut self) -> String {
-        let mut child = self
-            .command(&["serve", "--listen", "127.0.0.1:0"])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        self.start_with_login("")
+    }
+
+    /// `login` 是 `用户名:密码`，空的是不设。
+    fn start_with_login(&mut self, login: &str) -> String {
+        let mut serve = self.command(&["serve", "--listen", "127.0.0.1:0"]);
+        if !login.is_empty() {
+            serve.env("FILESTORE_AUTH", login);
+        }
+        let mut child = serve.stderr(Stdio::piped()).spawn().unwrap();
         let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
         self.serve = Some(child);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -271,6 +276,35 @@ fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine(
     }
     r.write_file("/b", b"after the update");
     assert_eq!(r.ok(&["file", "cat", "/b"]), "after the update");
+}
+
+/// 设了登录的服务可以经代理从别处用，那里的网页登录了也不能启用驱动，告诉用户怎么办。
+#[test]
+fn having_logged_in_is_not_enough_to_enable_a_driver_from_elsewhere() {
+    let Some(python) = python() else { return };
+    let mut r = Rig::new(python);
+    let addr = r.start_with_login("u:p");
+    let login = ("Authorization", "Basic dTpw");
+    let (_, list) = http(&addr, "GET", "/api/drivers", &[login]);
+    let enable = format!(
+        "/api/drivers/enable?name=example-dir&fingerprint={}",
+        text_field(&list, "fingerprint")
+    );
+    let here = format!("http://{addr}");
+    for h in [
+        &[login, ("Origin", "https://nas.example.com")][..],
+        &[login],
+        &[login, ("Origin", &here), ("Host", "nas.example.com")],
+    ] {
+        let (code, body) = http(&addr, "POST", &enable, h);
+        assert_eq!(code, 403, "{h:?}");
+        assert!(
+            body.contains("filestore driver enable example-dir"),
+            "{body}"
+        );
+    }
+    let page = [login, ("Origin", here.as_str())];
+    assert_eq!(http(&addr, "POST", &enable, &page).0, 200);
 }
 
 /// 一个存储位置的驱动查空间、接入都没有回应：别的照样启动，启动中也停得下来。
