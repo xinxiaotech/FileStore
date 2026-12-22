@@ -8,6 +8,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::naming::{Ctx, Fs, ROOT};
+use filestore_core::placement::DesiredState;
 use filestore_core::storage::{Config, builtin_drivers};
 
 fn main() {
@@ -29,6 +30,7 @@ fn main() {
         Config::new().with("path", path.to_str().unwrap()),
     )
     .unwrap();
+    locations::set_desired(&meta, "d", DesiredState::Enabled).unwrap();
     let a = locations::attach_all(&meta, &builtin_drivers()).unwrap();
     let layer = Arc::new(
         DataLayer::new(

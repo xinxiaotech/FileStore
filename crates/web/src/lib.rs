@@ -493,8 +493,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
         "/api/location/desired" => {
             need_post(req)?;
-            let desired = locations::parse_desired(param(req, "desired")?)
-                .ok_or_else(|| bad("期望状态只能是 enabled、read-only、offline、drained"))?;
+            let desired = locations::parse_settable_desired(param(req, "desired")?).map_err(bad)?;
             let name = param(req, "name")?;
             // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
             let no_fallback = flag(req, "no_fallback")?;
@@ -653,6 +652,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 cfg = cfg.with(k.trim(), v.trim());
             }
             let name = param(req, "name")?;
+            // 添加之后是待启用；enable=1 马上启用。
+            let enable = flag(req, "enable")?;
             let drivers = builtin_drivers();
             locations::add(
                 &svc.meta,
@@ -663,7 +664,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 cfg,
             )
             .map_err(fs_err)?;
-            // 添加成功后立即接入，不用重启。
+            if enable {
+                locations::set_desired(&svc.meta, name, DesiredState::Enabled).map_err(fs_err)?;
+            }
+            // 添加成功后立即接入，不用重启：待启用的也要看得到空间。
             svc.live
                 .attach_new(&svc.layer, &drivers, name)
                 .map_err(|e| (500, e))?;

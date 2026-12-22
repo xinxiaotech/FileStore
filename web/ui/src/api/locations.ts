@@ -10,7 +10,7 @@ export interface ApiLocation {
   /** 点名它的设置，例如“副本要求 异地（第 2 条 · 预期位置）”“备用存储位置”；设置读不出来时为 null。 */
   namedBy: string[] | null
   driver: string
-  desired: Exclude<DesiredState, 'pending'>
+  desired: DesiredState
   /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
   drainFallback: boolean | null
   /** 排空中：这里受保护的缓存副本（保底份数还要它们）的份数和字节数，排空等着它们；不在排空时为 null。 */
@@ -165,18 +165,19 @@ export const getDrivers = () => get<ApiDriver[]>('/api/drivers')
 /** 配置里只有一个目录路径（配置项 path）的驱动。驱动还不能声明自己的配置项，界面只会填这一种。 */
 export const DIR_DRIVER = 'local-dir'
 
-/** 添加存储位置。config 是驱动的配置项；添加成功后立即接入并启用（后端还没有“待启用”）。 */
+/** 添加存储位置。config 是驱动的配置项；添加成功后立即接入并启用（界面还没有接上启用前的预览，所以不停在“待启用”）。 */
 export const addLocation = (name: string, driver: string, config: Record<string, string>) =>
   post('/api/location/add', {
     name,
     driver,
+    enable: true,
     config: Object.entries(config)
       .map(([k, v]) => `${k}=${v}`)
       .join('\n'),
   })
 
 /** 设置期望状态。接口按名称找存储位置。 */
-export const setDesired = (name: string, desired: ApiLocation['desired']) => post('/api/location/desired', { name, desired })
+export const setDesired = (name: string, desired: Exclude<DesiredState, 'pending'>) => post('/api/location/desired', { name, desired })
 
 /** 排空。allowFallback 为假时这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里，排空不会完成。 */
 export const drainLocation = (name: string, allowFallback: boolean) => post('/api/location/desired', { name, desired: 'drained', no_fallback: !allowFallback })

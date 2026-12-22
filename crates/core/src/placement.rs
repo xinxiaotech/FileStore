@@ -369,6 +369,8 @@ impl Policy {
 /// 用户设置的期望状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesiredState {
+    /// 待启用：添加了，还没有启用过。什么都不往这里放，条目和备用存储位置都不算它。
+    Pending,
     Enabled,
     ReadOnly,
     /// 下线：按离线处理，已有副本仍算已满足、暂不可用。
@@ -419,9 +421,9 @@ impl LocationInfo {
         self
     }
 
-    /// 条目匹配存储位置时算不算它：排空中的不算。
+    /// 条目匹配存储位置时算不算它：待启用的、排空中的不算。
     pub fn participates(&self) -> bool {
-        self.desired != DesiredState::Drained
+        !matches!(self.desired, DesiredState::Pending | DesiredState::Drained)
     }
 
     /// 能接受新写入：期望状态是启用、在线、可用空间高于保留空间（不知道可用空间时算有）。
@@ -887,7 +889,7 @@ pub fn needing_room(
         .collect()
 }
 
-/// 按配置算时用的存储位置视图：所有存储位置都当作在线、可写、有空间，排空中的照旧不算。
+/// 按配置算时用的存储位置视图：所有存储位置都当作在线、可写、有空间，待启用的、排空中的照旧不算。
 /// 用来判断一个策略按配置凑得出几份，不受存储位置暂时离线或写满的影响。
 pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
     locations
@@ -1778,6 +1780,8 @@ mod tests {
             prop::option::of(0u8..2),
             prop::option::of(0u8..2),
             prop::sample::select(vec![
+                DesiredState::Pending,
+                DesiredState::Enabled,
                 DesiredState::Enabled,
                 DesiredState::Enabled,
                 DesiredState::ReadOnly,
@@ -1935,7 +1939,7 @@ mod tests {
             let Some(ri) = a else { continue };
             let (l, r) = (&locs[li], &reqs[*ri]);
             let has = existing.contains(&l.id);
-            if l.desired == DesiredState::Drained
+            if matches!(l.desired, DesiredState::Drained | DesiredState::Pending)
                 || !r.selector.matches(l)
                 || (!has && (!l.writable() || no_new.contains(&l.id)))
             {
@@ -1955,7 +1959,8 @@ mod tests {
                         .iter()
                         .enumerate()
                         .filter(|(_, l)| {
-                            l.desired != DesiredState::Drained && r.selector.matches(l)
+                            !matches!(l.desired, DesiredState::Drained | DesiredState::Pending)
+                                && r.selector.matches(l)
                         })
                         .map(|(li, l)| match &r.spread_by {
                             Some(k) => l.tags.get(k).map_or(format!("u{li}"), |v| format!("v{v}")),

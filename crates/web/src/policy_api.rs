@@ -6,7 +6,8 @@
 //! 是读出设置时的版本号，设置在这期间被别处改过就拒绝（409），保存的总是预览过的那一份改动。
 
 use filestore_core::placement::{
-    Count, LocationInfo, LocationNames, Locations, MinCopies, ReplicaRequirementClause, Selector,
+    Count, DesiredState, LocationInfo, LocationNames, Locations, MinCopies,
+    ReplicaRequirementClause, Selector,
 };
 use filestore_core::policy_preview::{self, Preview};
 use filestore_core::policy_store::{
@@ -83,7 +84,8 @@ pub(crate) fn named_json(sel: &Selector, names: &LocationNames) -> String {
 fn matched(sel: &Selector, locs: &[LocationInfo]) -> String {
     json::array(
         locs.iter()
-            .filter(|l| sel.matches(l))
+            // 待启用的还不算。
+            .filter(|l| l.desired != DesiredState::Pending && sel.matches(l))
             .map(|l| json::string(&l.name))
             .collect(),
     )

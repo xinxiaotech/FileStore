@@ -17,9 +17,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, FallbackProvider, LocationInfo, LocationNames, MinCopies, Policy,
-    ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
-    split_conditions, unescape, write_targets,
+    CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, LocationNames,
+    MinCopies, Policy, ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration,
+    fallback_targets, split_conditions, unescape, write_targets,
 };
 use crate::storage::LocationId;
 
@@ -1777,6 +1777,16 @@ pub fn warnings(
                 code: "fallback_no_match",
                 text: format!(
                     "备用存储位置 {text} 没有匹配任何存储位置，多半是标签写错了：凑不够保底份数时写入仍会失败。"
+                ),
+            });
+        } else if !locations
+            .iter()
+            .any(|l| l.desired != DesiredState::Pending && sel.matches(l))
+        {
+            out.push(Warning {
+                code: "fallback_no_match",
+                text: format!(
+                    "备用存储位置 {text} 匹配到的存储位置都还没有启用：启用之前不往那里放，凑不够保底份数时写入仍会失败。"
                 ),
             });
         } else if removed > 0 {

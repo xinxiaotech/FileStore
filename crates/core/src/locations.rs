@@ -1,6 +1,6 @@
 //! 存储位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入。
 //!
-//! 记录里带标签和期望状态（启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
+//! 记录里带标签和期望状态（待启用、启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
 //! 由启动时的接入结果决定。
 
 use std::fmt;
@@ -80,7 +80,8 @@ fn find_driver<'a>(
         .ok_or_else(|| ControlError(format!("没有名为 {name} 的驱动")))
 }
 
-/// 添加存储位置：检查配置，接入，要求目录里还没有身份标记，写入标记，再记录。
+/// 添加存储位置：检查配置，接入，要求目录里还没有身份标记，写入标记，再记录。添加之后是待启用，
+/// 不接收任何数据，用 [`set_desired`] 启用。
 pub fn add(
     meta: &Meta,
     drivers: &[Arc<dyn Driver>],
@@ -131,8 +132,8 @@ pub fn add(
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
-                "INSERT INTO location(location_id, name, driver, config, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![id.0.as_slice(), name, driver, encode(&config), now],
+                "INSERT INTO location(location_id, name, driver, config, created_at, desired) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id.0.as_slice(), name, driver, encode(&config), now, desired_name(DesiredState::Pending)],
             )?;
             Ok(())
         })?;
@@ -142,7 +143,7 @@ pub fn add(
             driver: driver.into(),
             config,
             tags: Tags::new(),
-            desired: DesiredState::Enabled,
+            desired: DesiredState::Pending,
             drain_fallback: true,
             reserve: None,
             check_every: None,
@@ -217,6 +218,7 @@ fn decode_tags(s: &str) -> Tags {
 
 pub fn desired_name(i: DesiredState) -> &'static str {
     match i {
+        DesiredState::Pending => "pending",
         DesiredState::Enabled => "enabled",
         DesiredState::ReadOnly => "read-only",
         DesiredState::Offline => "offline",
@@ -226,12 +228,40 @@ pub fn desired_name(i: DesiredState) -> &'static str {
 
 pub fn parse_desired(s: &str) -> Option<DesiredState> {
     Some(match s {
+        "pending" => DesiredState::Pending,
         "enabled" => DesiredState::Enabled,
         "read-only" => DesiredState::ReadOnly,
         "offline" => DesiredState::Offline,
         "drained" => DesiredState::Drained,
         _ => return None,
     })
+}
+
+/// 用户能设成的期望状态：待启用不在里面，它只在添加之后、启用之前。
+pub fn parse_settable_desired(s: &str) -> Result<DesiredState, ControlError> {
+    match parse_desired(s) {
+        Some(DesiredState::Pending) => Err(ControlError(
+            "不能改回待启用：它只在添加之后、启用之前。不想再往这里放数据时设为只读（read-only）或排空（drained）".into(),
+        )),
+        Some(d) => Ok(d),
+        None => Err(ControlError(
+            "期望状态只能是 enabled、read-only、offline、drained".into(),
+        )),
+    }
+}
+
+/// 待启用的只能启用：别的期望状态都是对用着的存储位置说的，经过它们再回到启用就绕过了启用前的预览。
+pub(crate) fn check_leaves_pending(
+    name: &str,
+    from: DesiredState,
+    to: DesiredState,
+) -> Result<(), ControlError> {
+    if from == DesiredState::Pending && to != DesiredState::Enabled {
+        return Err(ControlError(format!(
+            "存储位置 {name} 还没有启用，里面没有数据：先启用它（enabled），不要了就直接移除"
+        )));
+    }
+    Ok(())
 }
 
 fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
@@ -394,6 +424,9 @@ fn write_desired(
     drain_fallback: bool,
 ) -> Result<(), ControlError> {
     let id = find_by_name(meta, name)?;
+    if let Some(r) = list(meta)?.iter().find(|r| r.id == id) {
+        check_leaves_pending(name, r.desired, desired)?;
+    }
     let drain_fallback = (desired == DesiredState::Drained).then_some(drain_fallback);
     meta.with(|c| {
         c.execute(
@@ -512,7 +545,7 @@ pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Resul
 /// 移除一个存储位置的记录（不动里面的文件）。
 ///
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
-/// 新的写入）时才允许。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
+/// 新的写入）时才允许；待启用的什么都没放过，直接就能移除。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
 /// 还丢掉这里的副本记录和待删除记录：只在这里有副本的 object 从此读不到。
 ///
 /// 还有副本要求或备用存储位置点名它时也拒绝，说明是哪些：先改掉它们。`force` 时照样移除，它们
@@ -817,6 +850,46 @@ mod tests {
             builtin_drivers(),
             ManualClock::new(Timestamp(5)),
         )
+    }
+
+    /// 添加并启用。
+    fn add(
+        meta: &Meta,
+        drivers: &[Arc<dyn Driver>],
+        clock: &dyn Clock,
+        name: &str,
+        driver: &str,
+        config: Config,
+    ) -> Result<LocationRecord, ControlError> {
+        let rec = super::add(meta, drivers, clock, name, driver, config)?;
+        set_desired(meta, name, DesiredState::Enabled)?;
+        Ok(rec)
+    }
+
+    #[test]
+    fn a_new_location_waits_to_be_enabled_and_can_only_be_enabled_or_removed() {
+        let (meta, drivers, clock) = setup();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (name, dir) in [("a", &a), ("b", &b)] {
+            let config = dir_config(dir.path());
+            let rec = super::add(&meta, &drivers, &clock, name, "local-dir", config).unwrap();
+            assert_eq!(rec.desired, DesiredState::Pending);
+        }
+        let desired = || list(&meta).unwrap()[0].desired;
+        // 标签、保留空间照常能设；别的期望状态不行，也不能设回待启用。
+        set_tags(&meta, "a", &Tags::from([("disk".into(), "x".into())])).unwrap();
+        for d in ["read-only", "offline", "drained"] {
+            let err = set_desired(&meta, "a", parse_settable_desired(d).unwrap()).unwrap_err();
+            assert!(err.0.contains("还没有启用"), "{err}");
+        }
+        assert_eq!(desired(), DesiredState::Pending);
+        assert!(parse_settable_desired("pending").is_err());
+        assert!(parse_settable_desired("nope").is_err());
+        set_desired(&meta, "a", DesiredState::Enabled).unwrap();
+        assert_eq!(desired(), DesiredState::Enabled);
+        // 没启用过的不用排空，直接移除。
+        assert!(remove(&meta, "a", false).is_err());
+        assert_eq!(remove(&meta, "b", false).unwrap().lost, 0);
     }
 
     fn dir_config(p: &std::path::Path) -> Config {

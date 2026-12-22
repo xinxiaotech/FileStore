@@ -158,6 +158,7 @@ impl Rig {
             &[
                 "location",
                 "add",
+                "--enable",
                 &name,
                 "--driver",
                 "local-dir",

@@ -182,7 +182,8 @@ impl RecoveryWatch {
         let online = view
             .locations()
             .into_iter()
-            .filter(|l| l.observed == ObservedState::Online)
+            // 待启用的不查，启用时算刚接上。
+            .filter(|l| l.observed == ObservedState::Online && l.desired != DesiredState::Pending)
             .map(|l| l.id)
             .collect();
         let before = std::mem::replace(&mut self.online, online);
@@ -323,9 +324,10 @@ impl Maintainer {
                     if layer.has_suspects() {
                         due.push(Kind::Recheck);
                     }
-                    // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有存储位置
-                    // 时不做。
-                    if opts.snapshots && snapshot_due(&layer, &tasks, !view.locations().is_empty())
+                    // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有启用
+                    // 过的存储位置时不做。
+                    if opts.snapshots
+                        && snapshot_due(&layer, &tasks, crate::snapshot::wanted(&*view))
                     {
                         due.push(Kind::Snapshot);
                     }

@@ -171,7 +171,16 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
         let path = format!("path={}", dir.path().join(d).display());
         cli(
             &db,
-            &["location", "add", d, "--driver", "local-dir", "-c", &path],
+            &[
+                "location",
+                "add",
+                "--enable",
+                d,
+                "--driver",
+                "local-dir",
+                "-c",
+                &path,
+            ],
         );
     }
     cli(&db, &["fs", "policy", "--copies", "2"]);
@@ -379,7 +388,16 @@ fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
         let path = format!("path={}", dir.path().join(d).display());
         cli(
             &db,
-            &["location", "add", d, "--driver", "local-dir", "-c", &path],
+            &[
+                "location",
+                "add",
+                "--enable",
+                d,
+                "--driver",
+                "local-dir",
+                "-c",
+                &path,
+            ],
         );
     }
     let child = mount(&db, &mnt);
@@ -421,6 +439,7 @@ fn one_running_service_hosts_several_mounts_at_once() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -692,6 +711,7 @@ fn a_foreground_mount_exits_once_nothing_is_mounted_any_more() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -793,6 +813,7 @@ fn the_web_api_manages_mounts_and_browses_directories() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1010,6 +1031,7 @@ fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now(
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1109,6 +1131,7 @@ fn unmounting_a_mount_that_was_just_unmounted_from_outside_succeeds() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1177,6 +1200,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1500,6 +1524,7 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1681,6 +1706,7 @@ fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",

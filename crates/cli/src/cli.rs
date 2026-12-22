@@ -224,9 +224,13 @@ pub enum MetadataCommand {
 
 #[derive(Subcommand)]
 pub enum LocationCommand {
-    /// 添加存储位置
+    /// 添加存储位置。添加之后是待启用：什么都不往那里放，可以先设标签，再用
+    /// location set <名称> --desired enabled 启用
     Add {
         name: String,
+        /// 添加完马上启用
+        #[arg(long)]
+        enable: bool,
         #[arg(long)]
         driver: String,
         /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1

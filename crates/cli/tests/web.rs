@@ -102,6 +102,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -416,6 +417,28 @@ fn browse_upload_download_delete_and_guard_rails() {
         loc.contains("\"name\":\"d2\"") && loc.contains("\"attached\":true"),
         "{loc}"
     );
+    // 添加之后是待启用，只能启用；添加时带 enable=1 的马上启用。
+    let desired = |name: &str| {
+        let (_, all) = http(&addr, "GET", "/api/locations", &[], b"");
+        let all = String::from_utf8(all).unwrap();
+        let (_, at) = all.split_once(&format!("\"name\":\"{name}\"")).unwrap();
+        let (_, d) = at.split_once("\"desired\":\"").unwrap();
+        d.split('"').next().unwrap().to_string()
+    };
+    assert_eq!(desired("d2"), "pending");
+    let set = |d: &str| {
+        let url = format!("/api/location/desired?name=d2&desired={d}");
+        http(&addr, "POST", &url, &[X], b"").0
+    };
+    assert_eq!((set("drained"), set("pending")), (400, 400));
+    assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
+    let disk3 = dir.path().join("disk3");
+    std::fs::create_dir(&disk3).unwrap();
+    let add = add.replace("d2", "d3").replace("disk2", "disk3") + "&enable=1";
+    assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
+    assert_eq!(desired("d3"), "enabled");
+    let remove = "/api/location/remove?name=d3&force=1";
+    assert_eq!(http(&addr, "POST", remove, &[X], b"").0, 200);
     // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
     assert_eq!(
         http(
@@ -720,6 +743,7 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -826,6 +850,7 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -1094,6 +1119,7 @@ fn commands_coexist_with_a_running_serve() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1701,6 +1727,7 @@ fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -1976,6 +2003,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1991,6 +2019,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         &[
             "location",
             "add",
+            "--enable",
             "d2",
             "--driver",
             "local-dir",
@@ -2275,6 +2304,7 @@ fn file_tags_and_bindings_through_the_web_api() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -2506,6 +2536,7 @@ fn new_file_rules_are_set_and_applied_through_the_web_api_and_follow_uploads_and
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",

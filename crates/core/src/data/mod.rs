@@ -1176,14 +1176,16 @@ impl DataLayer {
                 .chain(cache)
                 .any(|clause| clause.selector.matches(l))
                 || fallback.as_ref().is_some_and(|s| s.matches(l));
-            // 排空中的存储位置本来就不在规划里。
+            // 排空中的存储位置本来就不在规划里。待启用的也不在，但要说：多半是忘了启用。
             if !wanted
                 || l.desired == DesiredState::Drained
                 || failed.iter().any(|(id, _)| *id == l.id)
             {
                 continue;
             }
-            let state = if self.store(l.id).is_none() {
+            let state = if l.desired == DesiredState::Pending {
+                "还没有启用"
+            } else if self.store(l.id).is_none() {
                 "没有接入"
             } else if l.desired == DesiredState::Offline {
                 "已下线"

@@ -11,8 +11,8 @@ use super::quarantine::QuarantineReason;
 use super::resolve::resolve;
 use super::{BlobId, DataError, DataLayer, SliceRow, to16};
 use crate::placement::{
-    DesiredState, LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan,
-    plan_avoiding, write_targets,
+    LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan, plan_avoiding,
+    write_targets,
 };
 use crate::storage::{LocationId, ObjectId};
 
@@ -710,7 +710,7 @@ impl DataLayer {
         let blocked: Vec<LocationId> = all
             .iter()
             .filter(|l| {
-                l.desired != DesiredState::Drained
+                l.participates()
                     && policy
                         .expected_placement
                         .iter()

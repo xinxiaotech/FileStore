@@ -1252,6 +1252,8 @@ enum Step {
     /// 第几个存储位置写满，或者又有空间。
     Full(usize, bool),
     ReadOnly(usize),
+    /// 第几个存储位置（上面没有副本时）换成待启用的，像刚添加的那样；之后启用它要先预览。
+    Pending(usize),
     /// 恢复保护开始或结束。
     RecoveryHold(bool),
     /// 把第几个存储位置上的一份副本记成暂缓修复的，或者全部清掉。
@@ -1419,6 +1421,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
         1 => (0usize..4).prop_map(Step::DrainWithoutFallback),
+        1 => (0usize..4).prop_map(Step::Pending),
         3 => Just(Step::Reconcile),
         2 => Just(Step::Reclaim),
         1 => (0..FILES).prop_map(Step::Compact),
@@ -1458,6 +1461,7 @@ fn arb_setting_step() -> impl Strategy<Value = Step> {
         5 => arb_change().prop_map(|(i, c)| Step::PreviewedChange(i, c)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Full(i, b)),
         1 => (0usize..4).prop_map(Step::ReadOnly),
+        1 => (0usize..4).prop_map(Step::Pending),
         1 => any::<bool>().prop_map(Step::RecoveryHold),
         1 => prop::option::of(0usize..4).prop_map(Step::Held),
         4 => (0..POLICY_VARIANTS).prop_map(Step::PreviewedPolicy),
@@ -1538,6 +1542,13 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>) -> Result<(), String> 
             }
             Step::Full(i, b) => m.edit_location(*i, |l| l.free = b.then_some(0)),
             Step::ReadOnly(i) => m.edit_location(*i, |l| l.desired = DesiredState::ReadOnly),
+            Step::Pending(i) => {
+                let used = m.replicas().values().any(|l| l.contains(&lid(*i)))
+                    || m.quarantined().keys().any(|(_, l)| *l == lid(*i));
+                if !used {
+                    m.edit_location(*i, |l| l.desired = DesiredState::Pending);
+                }
+            }
             Step::RecoveryHold(b) => hold_recovery(&m, *b),
             Step::Held(None) => clear_held(&m),
             Step::Held(Some(i)) => {
@@ -1650,6 +1661,14 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>) -> Result<(), String> 
         let after = copy_counts(&m, &policies);
         if let Some((o, _)) = after.iter().find(|(_, (have, _))| *have == 0) {
             return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
+        }
+        // 启用之前什么都不往那里放。
+        let pending = |l: &LocationId| {
+            let view = m.view.lock().unwrap();
+            view[Multi::index_of(*l)].desired == DesiredState::Pending
+        };
+        if m.replicas().values().flatten().any(pending) {
+            return Err(format!("{n} {step:?} 之后待启用的存储位置上有副本"));
         }
         // 备用副本的标记只在缓存副本上。
         if durable_fallback_replicas(&m) > 0 {

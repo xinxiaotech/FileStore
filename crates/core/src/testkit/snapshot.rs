@@ -112,9 +112,10 @@ fn names_carry_the_file_system_the_time_the_size_and_the_checksum() {
 
 #[test]
 fn a_snapshot_goes_to_every_location_that_takes_new_data_and_reads_back_as_the_database() {
-    let r = rig(6);
+    let r = rig(7);
     {
         let mut v = r.view.0.lock().unwrap();
+        v[6].desired = DesiredState::Pending;
         v[1].desired = DesiredState::ReadOnly;
         v[2].desired = DesiredState::Drained;
         v[3].observed = ObservedState::Offline;
@@ -125,7 +126,7 @@ fn a_snapshot_goes_to_every_location_that_takes_new_data_and_reads_back_as_the_d
     let rep = take(&r).unwrap();
     assert_eq!(rep.written, vec!["l0".to_string(), "l5".to_string()]);
     let skipped: Vec<&str> = rep.skipped.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(skipped, ["l1", "l2", "l3", "l4"]);
+    assert_eq!(skipped, ["l1", "l2", "l3", "l4", "l6"]);
     assert!(rep.failed.is_empty());
     assert!(rep.skipped[3].1.contains("保留空间"), "{:?}", rep.skipped);
     for (i, c) in r.controls.iter().enumerate() {

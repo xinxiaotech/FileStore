@@ -362,7 +362,10 @@ pub fn preview(
                 Ok(())
             }
             LocationChange::Tags(tags) => crate::locations::check_tags(tags),
-            LocationChange::Drain { .. } | LocationChange::Enable => Ok(()),
+            LocationChange::Drain { .. } => {
+                crate::locations::check_leaves_pending(name, now.desired, DesiredState::Drained)
+            }
+            LocationChange::Enable => Ok(()),
         };
         refused.map_err(|e| DataError::Invalid(e.0))?;
     }
@@ -1033,6 +1036,7 @@ fn cannot_write(l: &LocationInfo) -> Option<&'static str> {
         Some("离线")
     } else {
         match l.desired {
+            DesiredState::Pending => Some("还没有启用"),
             DesiredState::Drained => Some("排空中"),
             DesiredState::ReadOnly => Some("只读"),
             _ if l.reserve_hit() => Some("触到保留空间"),

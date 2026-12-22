@@ -299,7 +299,12 @@ fn unwritable(ids: &BTreeSet<LocationId>, locations: &[LocationInfo]) -> Vec<Str
         .iter()
         .filter(|l| ids.contains(&l.id))
         .filter_map(|l| {
-            let state = if l.desired == DesiredState::Drained {
+            let state = if l.desired == DesiredState::Pending {
+                return Some(format!(
+                    "点名的存储位置 {} 还没有启用：不往那里放副本，条目里也不算它。",
+                    l.name
+                ));
+            } else if l.desired == DesiredState::Drained {
                 return Some(format!(
                     "点名的存储位置 {} 正在排空：不往那里放副本，条目里也不算它。",
                     l.name

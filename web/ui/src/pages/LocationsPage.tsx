@@ -163,7 +163,8 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'set-check-every':
         return show({ kind: a, id: l.id })
       case 'enable':
-        return notImplemented(`启用“${l.name}”`, { reason: '后端还没有“待启用”这个期望状态和启用前的预览；存储位置添加后就是启用的。' })
+        // 启用前的预览还没有接到界面上：直接启用。
+        return void run(`启用“${l.name}”`, () => setDesired(l.name, 'enabled'), `“${l.name}”已启用，开始接收新数据；有副本要求匹配到它时，也会向它复制已有的数据。`)
       case 'resolve':
         return notImplemented(`处理“${l.name}”`, { reason: '驱动还不能声明自己的处理办法（例如网盘重新登录），后端也还不会报告“需要处理”这个观察状态。' })
     }

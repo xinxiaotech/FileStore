@@ -670,9 +670,16 @@ pub fn take(
     }
 }
 
+/// 有没有地方可放快照：待启用的不算，只有它们时不到时候就去做（总会失败）。
+pub fn wanted(view: &dyn crate::placement::Locations) -> bool {
+    let locations = view.locations();
+    locations.iter().any(|l| l.desired != DesiredState::Pending)
+}
+
 /// 这个存储位置不能放 `size` 字节的快照的原因；能放是 `None`。
 fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String> {
     let why = match (l.desired, l.observed) {
+        (DesiredState::Pending, _) => "待启用",
         (DesiredState::ReadOnly, _) => "只读",
         (DesiredState::Offline, _) => "下线",
         (DesiredState::Drained, _) => "排空中",

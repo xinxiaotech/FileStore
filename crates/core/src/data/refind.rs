@@ -12,6 +12,7 @@ use rusqlite::{OptionalExtension, params};
 use super::repair::Found;
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, replicas_of};
+use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 
 /// 找了一遍的结果。
@@ -70,6 +71,9 @@ impl DataLayer {
     /// 为 `found` 里要判为丢失的 object 在没有它的副本记录的存储位置上找，找到的记成副本，并作为
     /// 核对通过的结论加进 `found`。每找一个 object 之前调用 `progress(已找的个数, 要找的个数)`，
     /// 它返回假就停下。
+    ///
+    /// 待启用的存储位置不找：启用之前什么都不用它。那里有没有不知道，按没找过算，恢复保护因此等到
+    /// 它启用（或用户解除）。
     pub(super) fn find_elsewhere(
         &self,
         found: &mut Vec<Found>,
@@ -78,6 +82,13 @@ impl DataLayer {
         let mut out = Refound::default();
         let wanted = wanted(found, self.recovery_hold()?.is_some());
         let total = wanted.len();
+        let pending: BTreeSet<LocationId> = self
+            .view
+            .locations()
+            .into_iter()
+            .filter(|l| l.desired == DesiredState::Pending)
+            .map(|l| l.id)
+            .collect();
         for (done, (object, size, checksum)) in wanted.into_iter().enumerate() {
             if !progress(done, total) {
                 out.cancelled = true;
@@ -96,6 +107,10 @@ impl DataLayer {
                 if recorded.quarantined.contains(&loc)
                     || recorded.counted.iter().any(|r| r.loc == loc)
                 {
+                    continue;
+                }
+                if pending.contains(&loc) {
+                    out.unsearched.insert(loc);
                     continue;
                 }
                 let intact = match self.store(loc).map(|s| s.get(object)) {

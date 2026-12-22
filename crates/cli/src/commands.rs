@@ -297,6 +297,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
     match cmd {
         LocationCommand::Add {
             name,
+            enable,
             driver,
             config,
         } => {
@@ -311,6 +312,14 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let rec = locations::add(&meta, &builtin_drivers(), &SystemClock, &name, &driver, cfg)
                 .map_err(|e| e.to_string())?;
             println!("{} {}", rec.id, rec.name);
+            if enable {
+                locations::set_desired(&meta, &name, DesiredState::Enabled)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                println!(
+                    "待启用：启用之前不往这里放任何数据。要设标签先设好（location set {name} --tag 键=值），再启用：location set {name} --desired enabled"
+                );
+            }
         }
         LocationCommand::List => {
             let meta = open_meta(db, true)?;
@@ -449,10 +458,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 .map(|v| filestore_core::periodic::CheckEvery::parse(&v))
                 .transpose()?;
             let desired = desired
-                .map(|i| {
-                    locations::parse_desired(&i)
-                        .ok_or("期望状态只能是 enabled、read-only、offline、drained")
-                })
+                .map(|i| locations::parse_settable_desired(&i).map_err(|e| e.to_string()))
                 .transpose()?;
             if no_fallback && desired != Some(DesiredState::Drained) {
                 return Err("--no-fallback 只能和 --desired drained 一起用".into());

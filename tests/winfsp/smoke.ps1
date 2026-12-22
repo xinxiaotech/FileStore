@@ -18,7 +18,7 @@ trap { Annotate ("失败：" + $_.Exception.Message + " @ 第 " + $_.InvocationI
 Fs fs create
 # 不保留空间：测试结果不取决于运行机器上还剩多少磁盘空间。
 Fs fs reserve 0
-Fs location add d1 --driver local-dir -c "path=$work\disk"
+Fs location add --enable d1 --driver local-dir -c "path=$work\disk"
 
 $log = "$work\mount.log"
 $p = Start-Process $Exe -ArgumentList @("--db", $db, "mount", "X:") -PassThru `

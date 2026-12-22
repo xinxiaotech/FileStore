@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -346,6 +346,9 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
              ALTER TABLE file_tag ADD COLUMN rule_id INTEGER;",
         )?;
     }
+    // 版本 18：存储位置的期望状态多了“待启用”（`desired` 的新值 `pending`），新添加的才有。表不变，
+    // 已有的存储位置照旧；加版本号是为了让不认识它的旧程序拒绝打开，而不是读到一半出错。
+    // （版本 17 是另一项改动。）
     tx.commit()?;
     Ok(())
 }
@@ -1320,6 +1323,41 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
+    }
+
+    #[test]
+    fn a_version_16_database_keeps_its_locations_enabled_and_turns_older_programs_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 16 的表和现在的一样，只是还没有待启用的存储位置。
+            let m = Meta::open(&path).unwrap();
+            m.with(|c| {
+                Ok(c.execute_batch(
+                    "INSERT INTO location(location_id, name, driver, config, created_at, desired)
+                     VALUES(x'01', 'a', 'local-dir', '', 1, 'enabled'),
+                           (x'02', 'b', 'local-dir', '', 2, 'read-only');
+                     PRAGMA user_version=16;",
+                )?)
+            })
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, desired): (i64, String) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT group_concat(desired) FROM (SELECT desired FROM location ORDER BY name)",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        // 版本 16 的程序看到更高的版本号就拒绝打开。
+        assert!(v == SCHEMA_VERSION && v >= 18);
+        assert_eq!(desired, "enabled,read-only");
     }
 
     #[test]
