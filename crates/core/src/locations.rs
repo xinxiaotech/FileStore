@@ -866,19 +866,20 @@ impl LiveLocations {
             return Ok(());
         }
         let store = attach_one(&rec, drivers).map_err(|e| e.to_string())?;
-        self.put_attached(layer, rec.id, store);
+        self.put_attached(layer, rec.id, store, false);
         self.still_wanted(rec.id, false).map(drop).map_err(|e| {
             self.close(layer, rec.id);
             OnlineError::from(e).to_string()
         })
     }
 
-    /// 接入成功的存储位置交给数据层和视图。
+    /// 接入成功的存储位置交给数据层和视图。`auto`：是自动恢复，不是用户要的。
     fn put_attached(
         &self,
         layer: &crate::data::DataLayer,
         id: LocationId,
         store: Arc<dyn ObjectStore>,
+        auto: bool,
     ) {
         let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
         // 先查一次空间：保留空间的判断从第一次写入起就要用。
@@ -886,7 +887,7 @@ impl LiveLocations {
         layer.attach(id, m.clone());
         self.managed.write().unwrap().push((id, m));
         self.problems.lock().unwrap().retain(|(i, _)| *i != id);
-        self.auto.attached(id);
+        self.auto.attached(id, auto);
         self.invalidate();
     }
 
@@ -1184,7 +1185,7 @@ impl LiveLocations {
             self.keep_loss(id, loss, &e);
             return Err(e.into());
         }
-        self.put_attached(layer, id, store);
+        self.put_attached(layer, id, store, auto);
         match self.still_wanted(id, auto) {
             Ok(desired) => Ok(BroughtOnline::Online(desired)),
             Err(e) => {
@@ -1215,7 +1216,8 @@ impl LiveLocations {
     }
 
     /// 正在接入的存储位置现在的期望状态；接入期间它被移除了、或者被改成了下线，就不该再接入。
-    /// 自动恢复的（`auto`），用户关了这个设置、或者常驻进程要停止了，也不再接入。
+    /// 自动恢复的（`auto`），用户关了这个设置、下线过它（又改了回来的也算）、或者常驻进程要停止了，
+    /// 也不再接入。
     fn still_wanted(&self, id: LocationId, auto: bool) -> Result<DesiredState, Stop> {
         let now = list(&self.meta).map_err(|e| Stop::Unknown(e.0))?;
         match now.iter().find(|r| r.id == id) {
@@ -1224,6 +1226,9 @@ impl LiveLocations {
             }
             Some(r) if auto && !(self.auto.running() && auto_online::may_return(r)) => {
                 Err(Stop::Paused)
+            }
+            Some(_) if auto && self.auto.user_offline(id) => {
+                Err(Stop::User("接入期间用户下线过它，没有接入"))
             }
             Some(r) => Ok(r.desired),
             None => Err(Stop::User("接入期间它被移除了")),

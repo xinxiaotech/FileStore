@@ -145,15 +145,22 @@ impl AutoOnline {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// 接入了：之前的都过去了，只留着离线过几次。
-    pub(super) fn attached(&self, id: LocationId) {
+    /// 接入了：之前的都过去了，只留着离线过几次。`auto`：不是用户要的，这期间用户下线过它的话还要
+    /// 看得出来。
+    pub(super) fn attached(&self, id: LocationId, auto: bool) {
         let mut tracks = self.tracks.lock().unwrap();
         let t = tracks.entry(id).or_default();
-        t.user_offline = false;
+        t.user_offline &= auto;
         t.online_since = None;
         t.lost = None;
         t.reachable = None;
         t.failure = None;
+    }
+
+    /// 用户让它下线过，那之后没有再接入。
+    pub(super) fn user_offline(&self, id: LocationId) -> bool {
+        let tracks = self.tracks.lock().unwrap();
+        tracks.get(&id).is_some_and(|t| t.user_offline)
     }
 
     /// 不能用了的，从什么时候起。
@@ -264,14 +271,15 @@ impl LiveLocations {
             });
             for r in &records {
                 let t = tracks.entry(r.id).or_default();
-                if t.attempting {
-                    continue;
-                }
+                // 正在自动上线的也要记下：用户可能在它做完之前又改了回来。
                 if r.desired == DesiredState::Offline {
                     t.user_offline = true;
                     t.online_since = None;
                     t.lost = None;
                     t.reachable = None;
+                    continue;
+                }
+                if t.attempting {
                     continue;
                 }
                 let attached = self.store_of(r.id);
@@ -937,6 +945,30 @@ mod tests {
                     "第 {n} 种 {at:?}"
                 );
             }
+        }
+    }
+
+    /// 自动上线卡着的时候用户下线了它、又改回启用：下线过的等用户上线，不因为改了回来就接着接入。
+    #[test]
+    fn taking_it_offline_and_undoing_that_while_it_is_coming_back_still_waits_for_the_user() {
+        for at in [Op::Identity, Op::Stat] {
+            let mut r = rig(|_, _| {});
+            let reported = change_while_coming_back(&mut r, at, |r| {
+                let log: Arc<dyn Fn(AutoEvent) + Send + Sync> = Arc::new(|_| {});
+                r.desire(DesiredState::Offline);
+                r.live.auto_online(&r.layer, &r.drivers, r.now, &log);
+                r.desire(DesiredState::Enabled);
+            });
+            assert_eq!(reported, None, "{at:?}");
+            assert!(!r.online(), "{at:?}");
+            r.patrol_for(120);
+            assert!(!r.online(), "{at:?}");
+            assert_eq!((r.auto(), r.events()), (None, vec![]), "{at:?}");
+            assert_eq!(r.live.waiting()[0].reason, None);
+            r.live.bring_online(&r.layer, &r.drivers, "a").unwrap();
+            r.lose();
+            r.disk.set_offline(false);
+            r.seconds_until_online();
         }
     }
 
