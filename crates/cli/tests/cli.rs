@@ -1435,10 +1435,22 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
         &["fs", "check-every", "30 minutes"][..],
         &["fs", "check-every", "12h"],
         &["location", "set", "d1", "--check-every", "0"],
+        &["location", "set", "d1", "--auto-online", "yes"],
     ] {
         assert!(!run(&db, bad, None).status.success(), "{bad:?}");
     }
-    assert!(ok(&db, &["location", "status"], None).contains("定期检查 每 30 天（内置默认）"));
+    let status = ok(&db, &["location", "status"], None);
+    assert!(
+        status.contains("定期检查 每 30 天（内置默认）  意外离线后自动恢复 开"),
+        "{status}"
+    );
+    let off = ok(
+        &db,
+        &["location", "set", "d1", "--auto-online", "off"],
+        None,
+    );
+    assert!(off.contains("不自动恢复，等用户上线"), "{off}");
+    assert!(ok(&db, &["location", "status"], None).contains("意外离线后自动恢复 关"));
 }
 
 #[test]

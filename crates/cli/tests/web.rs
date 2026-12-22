@@ -2970,7 +2970,7 @@ fn rule_and_tag_mistakes_are_400_with_the_bare_message_and_a_missing_rule_is_404
 }
 
 #[test]
-fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked() {
+fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, addr) = serve_two_copies(dir.path());
     let post = |target: &str| {
@@ -3002,6 +3002,14 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     } else {
         (d1.clone(), dir.path().join("d1.away"))
     };
+    // 先关掉自动恢复：等用户上线。
+    assert!(loc("d1").contains("\"auto_online\":true"), "{}", loc("d1"));
+    for bad in ["", "&state=1"] {
+        let (c, body) = post(&format!("/api/location/auto-online?name=d1{bad}"));
+        assert_eq!(c, 400, "{bad}: {body}");
+    }
+    assert_eq!(post("/api/location/auto-online?name=d1&state=off").0, 200);
+    assert!(loc("d1").contains("\"auto_online\":false"), "{}", loc("d1"));
     // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
     std::fs::rename(&pulled, &away).unwrap();
     wait("d1 判定离线", &|| {
@@ -3054,6 +3062,28 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
         (200, "{\"already\":true,\"desired\":null}".to_string())
     );
     says(&["maintain", "status"], "没有待处理的事");
+
+    // 打开自动恢复，再拔掉、接回来：又能访问一会儿之后自己回来，记下什么时候离线、什么时候恢复。
+    cli(&db, &["location", "set", "d1", "--auto-online", "on"]);
+    std::fs::rename(&pulled, &away).unwrap();
+    let lost = "都能访问就自动恢复使用；不想等就用 location online d1 上线";
+    wait("日志说 d1 离线了、会自动恢复", &|| event(lost));
+    assert!(
+        !loc("d1").contains("\"auto_back_wait\":null")
+            && loc("d1").contains("\"auto_back_in\":null"),
+        "{}",
+        loc("d1")
+    );
+    says(&["location", "status"], lost);
+    std::fs::rename(&away, &pulled).unwrap();
+    wait("d1 自己回来了", &|| {
+        loc("d1").contains("\"online\":true")
+    });
+    wait("日志说 d1 自动恢复了", &|| {
+        event("存储位置 d1 自动恢复了")
+    });
+    says(&["maintain", "status"], "没有待处理的事");
+    says(&["location", "status"], "意外离线后自动恢复 开");
 
     // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
     assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);

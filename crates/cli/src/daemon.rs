@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::Parser;
 use filestore_core::clock::SystemClock;
 use filestore_core::data::DataLayer;
-use filestore_core::locations::{LiveLocations, Waiting};
+use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
 use filestore_core::storage::LocationId;
 
@@ -161,6 +161,7 @@ impl Daemon {
     fn begin_stop(&self) {
         self.tasks.cancel_all();
         self.maintainer.request_stop();
+        self.live.stop_auto_online();
         // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
         // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
         std::mem::forget((self.live.clone(), self.layer.clone()));
@@ -336,7 +337,7 @@ fn lost_text(files: &[String]) -> Option<String> {
     })
 }
 
-/// 新出现的等着用户上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
+/// 新出现的等着上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
 /// `seen` 是上一次看到的。
 fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<String> {
     let lines = now
@@ -589,6 +590,15 @@ pub(crate) fn start_daemon(
         o.layer.clone(),
         {
             let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
+            let drivers = o.drivers;
+            let recovered: Arc<dyn Fn(AutoEvent) + Send + Sync> = {
+                let log = events.clone();
+                Arc::new(move |e| {
+                    let line = e.describe();
+                    eprintln!("{line}");
+                    log.push(line);
+                })
+            };
             let seen = std::sync::Mutex::new(Vec::new());
             let note = move |live: &LiveLocations| {
                 for line in new_waiting(&mut seen.lock().unwrap(), live.waiting()) {
@@ -596,12 +606,15 @@ pub(crate) fn start_daemon(
                     log.push(line);
                 }
             };
+            live.start_auto_online();
             // 启动时没接入的，马上说明。
             note(&live);
             // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
             move || {
                 live.release_taken_offline(&layer);
                 live.check_released();
+                // 意外离线的又能访问够久了，自动恢复。
+                live.auto_online(&layer, &drivers, std::time::Instant::now(), &recovered);
                 note(&live);
                 live.managed()
             }
@@ -774,6 +787,7 @@ mod tests {
             name: "d1".into(),
             attached,
             reachable,
+            auto: None,
             reason: reason.map(Into::into),
         };
         let mut seen = Vec::new();

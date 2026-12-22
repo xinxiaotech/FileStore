@@ -471,6 +471,8 @@ export function OnlineRejectedDialog(p: {
   expected: { name: string; id: string }
   actual: { name?: string; id: string }
   dir?: string
+  /** 换回正确的盘之后会自动恢复（不是用户下线的，自动恢复开着）。 */
+  autoBack?: boolean
   onClose: () => void
   onRetry: () => void
 }) {
@@ -481,7 +483,7 @@ export function OnlineRejectedDialog(p: {
     >
       <Note kind="bad">{p.actual.name ? <>身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</> : <>身份标记不符：这块盘不是“{p.expected.name}”，也不是这个文件系统里别的存储位置。接错盘了吗？</>}</Note>
       <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ...(p.dir ? [['目录', <span className="mono" key="c">{p.dir}</span>] as [ReactNode, ReactNode]] : [])]} />
-      <span className="muted">“{p.expected.name}”保持离线，系统不会自动恢复；换回正确的盘后再点“上线”或“重试”。</span>
+      <span className="muted">“{p.expected.name}”保持离线；{p.autoBack ? '换回正确的盘后过一会儿会自动恢复，也可以点“上线”或“重试”。' : '系统不会自动恢复：换回正确的盘后再点“上线”或“重试”。'}</span>
     </Dialog>
   )
 }

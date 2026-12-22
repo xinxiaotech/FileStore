@@ -73,6 +73,7 @@ pub(crate) struct Opened {
     pub(crate) meta: Arc<Meta>,
     pub(crate) layer: Arc<DataLayer>,
     pub(crate) live: Arc<locations::LiveLocations>,
+    pub(crate) drivers: Vec<Arc<dyn Driver>>,
 }
 
 /// 一个命令对存储位置的需求。存储位置同一时刻只能被一个实例（运行中的 serve 或 mount，
@@ -85,7 +86,7 @@ pub(crate) enum Need {
     Data,
     /// 只报告状态：被占用的存储位置如实显示，不算错误。
     Report,
-    /// 常驻进程：和 `Data` 一样，没接入的由它自己说明（那时要用户上线才恢复）。
+    /// 常驻进程：和 `Data` 一样，没接入的由它自己说明（那时要上线才恢复）。
     Daemon,
 }
 
@@ -148,6 +149,7 @@ pub(crate) fn open_with(
         meta,
         layer: Arc::new(layer),
         live,
+        drivers: drivers.to_vec(),
     })
 }
 
@@ -202,15 +204,15 @@ pub(crate) fn write_locations(
                 ""
             }
         );
-        let own_check = records
-            .iter()
-            .find(|r| r.id == l.id)
-            .and_then(|r| r.check_every);
+        let record = records.iter().find(|r| r.id == l.id);
+        let own_check = record.and_then(|r| r.check_every);
+        let auto_online = record.is_none_or(|r| r.auto_online);
         let (every, every_layer) = filestore_core::periodic::resolve(own_check, check_global);
         let reserve = format!(
-            "{reserve}  定期检查 {}（{}）",
+            "{reserve}  定期检查 {}（{}）  意外离线后自动恢复 {}",
             every.describe(),
-            every_layer.label()
+            every_layer.label(),
+            if auto_online { "开" } else { "关" }
         );
         let waiting = waiting.iter().find(|w| w.id == l.id);
         let state = if h.as_ref().is_some_and(|h| h.confirming()) {

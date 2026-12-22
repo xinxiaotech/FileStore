@@ -1,8 +1,8 @@
 import { createContext, useContext } from 'react'
 import type { Status } from './api/status'
-import { reserveHit, type LocationInfo } from './model/location'
+import { autoBackSoon, reserveHit, type LocationInfo } from './model/location'
 import type { AttentionItem } from './model/overview'
-import { size, span } from './format'
+import { shortSpan, size, span } from './format'
 
 /** 各页面共用的东西：整体状态、存储位置（外框每隔几秒重读）、当前时间、报告操作结果。 */
 export interface App {
@@ -92,15 +92,21 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
     if (l.observed === 'offline') {
       const since = l.since ? ` ${span(now - l.since)}` : ''
       const what = l.uniqueBytes > 0 ? `其上有 ${size(l.uniqueBytes)} 的数据没有别处的副本，相关的文件现在读不了，名字和属性仍可浏览。` : l.objectCount > 0 ? '它上面的数据别处都有副本，读取不受影响。' : ''
-      // 它不会自己回来：说清要用户做什么，按钮直接带到它的“上线”。
-      const how = l.reachable
+      // 说清会不会自己回来、要用户做什么，按钮直接带到它的“上线”。
+      const soon = l.reachable ? autoBackSoon(l) : null
+      const reason = l.lastError ? `原因：${l.lastError}。` : ''
+      const how = soon
+        ? '不用做什么；不想等就点“上线”。'
+        : l.reachable
         ? '又能访问了，点“上线”恢复使用。'
+        : l.autoBack
+        ? `接回来之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动恢复使用。${reason}`
         : l.notAttached === 'never-tried'
           ? '现在没有接入它，改期望状态不会接入它，要上线才能使用。'
-          : `不会自动恢复，接回后要上线。${l.lastError ? `原因：${l.lastError}。` : ''}`
+          : `不会自动恢复，接回后要上线。${reason}`
       out.push({
         level: l.uniqueBytes > 0 ? 'bad' : 'warn',
-        title: l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
+        title: soon ? `${l.name} 又能访问了，${soon}自动恢复` : l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
         detail: how + what,
         action: { label: '去上线', page: 'locations', locationId: l.id },
       })

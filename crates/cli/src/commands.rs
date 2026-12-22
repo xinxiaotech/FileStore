@@ -467,11 +467,19 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             inherit_reserve,
             check_every,
             inherit_check_every,
+            auto_online,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
             let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
             let check_every = check_every
                 .map(|v| filestore_core::periodic::CheckEvery::parse(&v))
+                .transpose()?;
+            let auto_online = auto_online
+                .map(|v| match v.as_str() {
+                    "on" => Ok(true),
+                    "off" => Ok(false),
+                    _ => Err("--auto-online 只能是 on 或 off"),
+                })
                 .transpose()?;
             let desired = desired
                 .map(|i| {
@@ -527,6 +535,17 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if check_every.is_some() || inherit_check_every {
                 locations::set_check_every(&meta, &name, check_every).map_err(|e| e.to_string())?;
                 check_cost(&meta, Some(&name))?;
+            }
+            if let Some(on) = auto_online {
+                locations::set_auto_online(&meta, &name, on).map_err(|e| e.to_string())?;
+                println!(
+                    "{name}：意外离线后{}",
+                    if on {
+                        "自动恢复（又能访问、确认还是它自己，过一会儿就上线）"
+                    } else {
+                        "不自动恢复，等用户上线"
+                    }
+                );
             }
         }
     }
