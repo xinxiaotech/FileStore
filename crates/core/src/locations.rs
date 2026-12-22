@@ -844,6 +844,19 @@ impl LiveLocations {
             .collect()
     }
 
+    /// 接入着的，和放开了还有调用没结束的实例。
+    fn instances(&self) -> Vec<(LocationId, ManagedStore)> {
+        let mut all: Vec<_> = {
+            let attached = self.managed.read().unwrap();
+            attached
+                .iter()
+                .map(|(id, m)| (*id, (**m).clone()))
+                .collect()
+        };
+        all.extend(self.released());
+        all
+    }
+
     /// 核对放开了、还有调用没结束的实例的身份标记，在后台做，不等：和接入着的一样，没有回应的
     /// 才会判定离线。由后台维护定期调用。
     pub fn check_released(&self) {
@@ -865,9 +878,7 @@ impl LiveLocations {
     /// 也一样看），是就返回它们的名字。别的存储位置上还有调用在做，或者什么调用都没有时是空的。
     pub fn stuck(&self) -> Vec<String> {
         let mut ids: Vec<LocationId> = Vec::new();
-        let attached = self.managed.read().unwrap();
-        let attached = attached.iter().map(|(id, m)| (*id, (**m).clone()));
-        for (id, m) in attached.chain(self.released()) {
+        for (id, m) in self.instances() {
             if m.stuck() {
                 ids.push(id);
             } else if m.in_use() {
@@ -1071,6 +1082,17 @@ impl LiveLocations {
 type Records = (Vec<LocationRecord>, Option<Reserve>);
 
 impl crate::placement::Locations for LiveLocations {
+    /// 有调用没结束的实例（包括放开了的）都已经判定离线。
+    fn lost(&self, id: LocationId) -> bool {
+        let busy: Vec<ManagedStore> = self
+            .instances()
+            .into_iter()
+            .filter(|(i, m)| *i == id && m.in_use())
+            .map(|(_, m)| m)
+            .collect();
+        !busy.is_empty() && busy.iter().all(|m| m.health().offline_for().is_some())
+    }
+
     fn locations(&self) -> Vec<LocationInfo> {
         let (records, global) = self.records();
         records
@@ -2068,6 +2090,63 @@ mod tests {
             settled("又读得到了", &[]);
             drop(held);
         });
+    }
+
+    #[test]
+    fn a_write_stuck_in_a_lost_location_goes_to_another_one() {
+        use crate::placement::{ReplicaRequirementClause, Selector};
+        use crate::storage::memory::Op;
+        for released in [false, true] {
+            let r = rig();
+            r.policy.0.lock().unwrap().expected_placement =
+                vec![ReplicaRequirementClause::n_of(1, Selector::any())];
+            let id = r.layer.create().unwrap();
+            r.layer.write_at(id, 0, b"0123456789").unwrap();
+            std::thread::scope(|s| {
+                let controls = ["a", "b"].map(|n| r.mem.control(n).unwrap());
+                let mut held = controls
+                    .each_ref()
+                    .map(|c| Some(c.hold_until_dropped(Op::Put)));
+                let flush = s.spawn(|| r.layer.flush(id));
+                // 看它写到了哪一个上，另一个放开。
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let stuck = loop {
+                    if let Some(i) = ["a", "b"].iter().position(|n| r.store(n).in_use()) {
+                        break i;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                };
+                held[1 - stuck] = None;
+                let (name, other) = (["a", "b"][stuck], ["b", "a"][stuck]);
+                let m = r.store(name);
+                let id_of = r.id(name);
+                if released {
+                    r.live.detach(&r.layer, id_of);
+                }
+                // 只是慢、还读得到标记：接着等它，不重复写。
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(r.objects_on(other), 0, "{released}");
+                // 判定离线：换一个写，这次刷出照样成功。
+                controls[stuck].swap_identity(None);
+                m.check();
+                while !flush.is_finished() {
+                    assert!(std::time::Instant::now() < deadline, "刷出没有换地方");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                flush.join().unwrap().unwrap();
+                assert_eq!(r.objects_on(other), 1);
+                assert_eq!(occupancy(&r.meta, other).unwrap().replica_count, 1);
+                // 卡住的那一份登记着，写成与否都有下落：没写成的由回收清理。
+                assert_eq!(occupancy(&r.meta, name).unwrap().pending_delete_count, 1);
+                // 它后来写成了：和别的后台写完的一样，补记成副本。
+                controls[stuck].swap_identity(Some(id_of));
+                held[stuck] = None;
+                r.layer.wait_background_writes();
+                let o = occupancy(&r.meta, name).unwrap();
+                assert_eq!((o.replica_count, o.pending_delete_count), (1, 0));
+            });
+            assert_eq!(r.layer.read_at(id, 0, 10).unwrap(), b"0123456789");
+        }
     }
 
     #[test]

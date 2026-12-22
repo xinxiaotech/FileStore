@@ -1100,7 +1100,9 @@ impl DataLayer {
                 reservation.take(),
             );
             let count = |done: &[Written]| min.count(&view, done.iter().map(|w| w.loc));
-            let progress = uploaded.writes.wait(|done| count(done) >= need);
+            let progress = uploaded
+                .writes
+                .wait(|done| count(done) >= need, |loc| self.view.lost(loc));
             let have = count(&progress.done);
             if have >= need {
                 return Ok(uploaded);

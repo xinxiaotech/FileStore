@@ -10,7 +10,8 @@
 //! - 失败或放弃了：什么都不记，待删除表里的登记到期后由回收删掉文件。
 //!
 //! 进程在后台的写结束之前退出，等同于最后一种：副本表里没有它，文件由登记兜底回收，
-//! 缺的副本由调和器补。所以副本表里的每一行都对应一份完整写下的文件。
+//! 缺的副本由调和器补。往一个已经离线的存储位置的写卡着不返回时，刷出也不等它，换别的存储位置写。
+//! 所以副本表里的每一行都对应一份完整写下的文件。
 //!
 //! 写得比登记的租约还久时，登记可能已经被回收用掉，而文件这时才写下。所以写成了却没有
 //! 记成副本的，都确认待删除表里有它的登记，没有就补一条，不留下没有记录的文件。
@@ -21,6 +22,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -75,12 +77,15 @@ enum Phase {
 
 pub(crate) struct WritesState {
     phase: Phase,
-    /// 已经发起、还没结束的写。
-    in_flight: usize,
+    /// 已经发起、还没结束的写各写往哪里。一个 object 往一个存储位置只写一次。
+    in_flight: Vec<LocationId>,
     /// 写成了、等提交时写进副本表的副本。
     done: Vec<Written>,
     failed: Vec<(LocationId, StorageError)>,
 }
+
+/// 等写入时隔多久看一次写往的存储位置是不是离线了。
+const LOST_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 
 /// 一个新 object 的各份写入的进展，刷出和写线程共用。
 pub(crate) struct ObjectWrites {
@@ -101,7 +106,7 @@ impl ObjectWrites {
             object,
             state: Mutex::new(WritesState {
                 phase: Phase::Open,
-                in_flight: 0,
+                in_flight: Vec::new(),
                 done: Vec::new(),
                 failed: Vec::new(),
             }),
@@ -113,7 +118,7 @@ impl ObjectWrites {
     fn finished(&self, meta: &Meta, w: Written, result: Result<(), StorageError>) {
         let late = {
             let mut st = self.state.lock().unwrap();
-            st.in_flight -= 1;
+            st.in_flight.retain(|l| *l != w.loc);
             match (st.phase, result) {
                 (Phase::Open, Ok(())) => {
                     st.done.push(w);
@@ -136,15 +141,36 @@ impl ObjectWrites {
         }
     }
 
-    /// 等到写成的副本让 `enough` 满意，或者发起的写都结束了。
-    pub(crate) fn wait(&self, enough: impl Fn(&[Written]) -> bool) -> Progress {
+    /// 等到写成的副本让 `enough` 满意，或者发起的写都结束了。`lost` 说一个存储位置是不是已经离线、
+    /// 往它的写不知道还会不会结束：剩下的都是这样的时，不再等，按写失败算。它们以后真的写完了，
+    /// 和别的在后台写完的一样处理。
+    pub(crate) fn wait(
+        &self,
+        enough: impl Fn(&[Written]) -> bool,
+        lost: impl Fn(LocationId) -> bool,
+    ) -> Progress {
         let mut st = self.state.lock().unwrap();
-        while st.in_flight > 0 && !enough(&st.done) {
-            st = self.changed.wait(st).unwrap();
-        }
-        Progress {
-            done: st.done.clone(),
-            failed: st.failed.clone(),
+        loop {
+            let mut failed = st.failed.clone();
+            if !st.in_flight.is_empty() && !enough(&st.done) {
+                // 问的时候不拿着锁：写完的要用它报告。
+                let left = st.in_flight.clone();
+                drop(st);
+                let all_lost = left.iter().all(|l| lost(*l));
+                st = self.state.lock().unwrap();
+                if st.in_flight != left {
+                    continue;
+                }
+                if !all_lost {
+                    st = self.changed.wait_timeout(st, LOST_POLL).unwrap().0;
+                    continue;
+                }
+                failed.extend(left.iter().map(|l| (*l, StorageError::Unavailable)));
+            }
+            return Progress {
+                done: st.done.clone(),
+                failed,
+            };
         }
     }
 
@@ -373,8 +399,8 @@ fn put(
 
 /// 发起一批写（调用方已经为每一份在待删除表里登记）。
 ///
-/// 只有一份时就在当前线程里写完再返回。多份时各自一个线程，立刻返回，之后用
-/// [`ObjectWrites::wait`] 等；数据拷贝一份由这些线程共用（`shared`，同一个 object 的几批写
+/// 各自一个线程（只有一份时也是：卡在没有回应的存储位置里时，刷出还能换一个写），立刻返回，之后
+/// 用 [`ObjectWrites::wait`] 等；数据拷贝一份由这些线程共用（`shared`，同一个 object 的几批写
 /// 用同一份），`reservation` 是为它占的额度。
 pub(crate) fn start(
     writes: &Arc<ObjectWrites>,
@@ -385,11 +411,15 @@ pub(crate) fn start(
     shared: &mut Option<Arc<Payload>>,
     reservation: Option<Reservation>,
 ) {
-    writes.state.lock().unwrap().in_flight += jobs.len();
-    if let [job] = jobs.as_slice() {
-        let result = put(&job.store, writes.object, data);
-        writes.finished(meta, job.replica, result);
-        return;
+    writes
+        .state
+        .lock()
+        .unwrap()
+        .in_flight
+        .extend(jobs.iter().map(|j| j.replica.loc));
+    // 按任务限速是数这个线程读写了多少：只写一份时算在它头上。
+    if jobs.len() == 1 {
+        crate::storage::meter::add(data.len() as u64);
     }
     let payload = shared
         .get_or_insert_with(|| {
@@ -466,10 +496,10 @@ mod tests {
             .unwrap()
     }
 
-    /// 发起了 `n` 份写、还一份都没结束的 object。
-    fn in_flight(object: ObjectId, n: usize) -> ObjectWrites {
+    /// 往存储位置 1 到 `n` 发起了写、还一份都没结束的 object。
+    fn in_flight(object: ObjectId, n: u8) -> ObjectWrites {
         let w = ObjectWrites::new(object);
-        w.state.lock().unwrap().in_flight = n;
+        w.state.lock().unwrap().in_flight = (1..=n).map(lid).collect();
         w
     }
 
@@ -485,7 +515,7 @@ mod tests {
         );
         // 它自己不动元数据库。
         assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
-        let p = w.wait(|_| false);
+        let p = w.wait(|_| false, |_| false);
         assert_eq!(p.done, vec![Written::durable(lid(1))]);
         assert_eq!(p.failed, vec![(lid(2), StorageError::NoSpace)]);
         let committing = Committing::begin([&w].into_iter());
