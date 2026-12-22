@@ -612,14 +612,17 @@ impl ObjectStore for LocalStore {
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
         self.guard_present()?;
-        {
+        let fresh = {
             let mut inner = self.inner.lock().unwrap();
             match inner.hold {
-                Hold::Unclaimed => self.take_lock(&mut inner)?,
+                Hold::Unclaimed => {
+                    self.take_lock(&mut inner)?;
+                    true
+                }
                 Hold::ReadOnly => return Err(StorageError::ReadOnly),
-                Hold::Locked(_) | Hold::Closed => {}
+                Hold::Locked(_) | Hold::Closed => false,
             }
-        }
+        };
         let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -627,10 +630,17 @@ impl ObjectStore for LocalStore {
             .open(self.marker())
         {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(StorageError::AlreadyExists);
+            Err(e) => {
+                // 没有新建成：不留着上面刚拿到的权利，放开锁。
+                if fresh {
+                    self.inner.lock().unwrap().hold = Hold::Unclaimed;
+                }
+                return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+                    StorageError::AlreadyExists
+                } else {
+                    classify(&e)
+                });
             }
-            Err(e) => return Err(classify(&e)),
         };
         f.write_all(hex(&id.0).as_bytes())
             .map_err(|e| classify(&e))?;
@@ -947,6 +957,22 @@ mod tests {
         assert_eq!(again.claim(lid(8)), Err(StorageError::IdentityMismatch));
         again.claim(lid(7)).unwrap();
         again.put(oid(1), b"x").unwrap();
+    }
+
+    /// 目录已经是别人的存储位置：新建不成之后，这个实例还是什么也不能动，也不占着锁。
+    #[test]
+    fn a_refused_init_leaves_the_instance_without_any_rights() {
+        let (dir, first) = fresh();
+        first.put(oid(1), b"theirs").unwrap();
+        first.close().unwrap();
+        let s = open(dir.path(), &[]).unwrap();
+        assert_eq!(s.init(lid(2)), Err(StorageError::AlreadyExists));
+        assert!(s.put(oid(2), b"x").is_err());
+        assert!(s.delete(oid(1)).is_err());
+        assert!(s.get(oid(1)).is_err());
+        let owner = open(dir.path(), &[]).unwrap();
+        owner.claim(lid(1)).unwrap();
+        assert_eq!(owner.get(oid(1)).unwrap(), b"theirs");
     }
 
     #[test]
