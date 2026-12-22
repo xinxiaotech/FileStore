@@ -1400,6 +1400,15 @@ mod tests {
         }
     }
 
+    /// 判定离线要在后台再读两次身份标记，等它做完。
+    fn wait_offline(m: &ManagedStore) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while m.health().offline_for().is_none() {
+            assert!(std::time::Instant::now() < deadline, "没有判定离线");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     fn rig() -> Rig {
         use crate::placement::{Policy, ReplicaRequirementClause, Selector};
         let mem = Arc::new(crate::storage::memory::MemoryDriver::new());
@@ -1494,10 +1503,11 @@ mod tests {
         for _ in 0..3 {
             let _ = m.get(crate::storage::ObjectId([1; 16]));
         }
+        wait_offline(&m);
         assert_eq!(r.observed("a"), ObservedState::Offline);
         // 又接回来了：探测读到它自己的身份标记，只记下能访问了，仍然离线、不放数据。
         a.set_offline(false);
-        m.probe();
+        m.check();
         assert!(m.health().reachable());
         assert_eq!(r.observed("a"), ObservedState::Offline);
         r.write_file();
@@ -1575,6 +1585,7 @@ mod tests {
         for _ in 0..3 {
             let _ = m.get(crate::storage::ObjectId([1; 16]));
         }
+        wait_offline(&m);
         // a 的位置上接的是 b 的盘：拒绝，并说出这像是哪个存储位置；a 保持离线。
         r.meta
             .with(|c| {

@@ -1053,6 +1053,11 @@ fn locations_json(svc: &Services) -> String {
                 "reachable",
                 health.as_ref().is_some_and(|h| h.reachable()).to_string(),
             ),
+            // 接连访问不到，正在确认是不是离线了：几秒后回到在线，或者判定离线。
+            (
+                "confirming",
+                health.as_ref().is_some_and(|h| h.confirming()).to_string(),
+            ),
             ("replica_count", occ.replica_count.to_string()),
             ("replica_bytes", occ.replica_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),

@@ -112,7 +112,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
         <div className="stack" style={{ gap: 16 }}>
           {why && (drainDone(l) ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
-              <b>{l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
+              <b>{l.observed === 'offline' || l.observed === 'confirming' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
               {why}
             </Note>)}
           <dl className="kv">

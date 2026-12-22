@@ -2835,7 +2835,7 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
         let start = std::time::Instant::now();
         while !f() {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(30),
+                start.elapsed() < std::time::Duration::from_secs(60),
                 "等待超时：{what}"
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2843,18 +2843,13 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     };
     let d1 = dir.path().join("d1");
     let away = dir.path().join("d1.away");
-    // 拔掉 d1：写入失败几次之后判定离线。
+    // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
     std::fs::rename(&d1, &away).unwrap();
     wait("d1 判定离线", &|| {
-        let _ = http(
-            &addr,
-            "POST",
-            "/api/upload?path=/x.bin&overwrite=1",
-            &[X],
-            &[1u8; 100],
-        );
-        loc("d1").contains("\"online\":false")
+        loc("d1").contains("\"online\":false") && loc("d1").contains("\"confirming\":false")
     });
+    let (c, body) = http(&addr, "POST", "/api/upload?path=/x.bin", &[X], &[1u8; 100]);
+    assert_ne!(c, 500, "{body:?}");
     // 接回来：探测发现又能访问了，但它保持离线，等用户上线。
     std::fs::rename(&away, &d1).unwrap();
     wait("探测发现 d1 又能访问了", &|| {

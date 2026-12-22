@@ -1,9 +1,14 @@
 //! 存储管理：包在驱动实例外面，加上并发限制、健康状态和快速失败。
 //!
-//! 驱动的调用是阻塞的、没法中途取消，所以不做抢占式超时：调用多久都等它返回，
-//! 但连续失败达到阈值后这个存储位置记为离线，之后的调用立刻失败，不再拖住调用者。
-//! 读到的身份标记不是这个存储位置的（盘被拔掉或换掉、目录还在）时不用等连续失败，马上离线：
+//! 驱动的调用是阻塞的、没法中途取消，所以不做抢占式超时：调用多久都等它返回。
+//!
+//! 单个调用失败说明不了整个存储位置离线了（可能只是一个 object 读不出来）。所以连续失败达到阈值
+//! 时，由后台线程读一次身份标记来确认（有时限，不挡着调用者）：读到它自己的就不算离线；读不到的，
+//! 过几秒再读一次，还读不到才判定离线，这几秒里状态是“正在确认”，调用立刻失败。后台另外每隔几秒
+//! 读一次身份标记、查一次空间，读不到的也算一次失败。读到的标记不是这个存储位置的（盘被拔掉或换掉、目录还在），马上离线，不用再确认：
 //! 那里的东西不能当成它的。
+//!
+//! 离线之后的调用都立刻失败，不再拖住调用者。
 //! 离线是这个实例的终点：它不会自己回到在线。后台的探测只核对身份标记，记下它又能访问了；
 //! 用户上线时由存储位置管理关掉这个实例，重新接入一个新的（见 `locations`）。
 
@@ -17,16 +22,22 @@ use super::{Capabilities, Limits, LocationId, ObjectId, ObjectStore, Stat, Stora
 pub struct ManagedOptions {
     /// 同时进行的调用数上限（每个存储位置各自一份）。
     pub max_concurrent: usize,
-    /// 连续失败多少次记为离线。
+    /// 连续失败多少次就读身份标记，确认是不是离线了。
     pub fail_threshold: u32,
+    /// 读身份标记最多等多久，等不到算读不到。
+    pub marker_timeout: Duration,
+    /// 第一次读不到身份标记之后，隔多久再读一次。
+    pub confirm_after: Duration,
 }
 
 impl Default for ManagedOptions {
     fn default() -> Self {
-        // 初值，未实测。
+        // 初值，未实测。单元测试里不用等那么久。
         Self {
             max_concurrent: 8,
             fail_threshold: 3,
+            marker_timeout: Duration::from_secs(if cfg!(test) { 1 } else { 10 }),
+            confirm_after: Duration::from_millis(if cfg!(test) { 20 } else { 3000 }),
         }
     }
 }
@@ -35,6 +46,8 @@ impl Default for ManagedOptions {
 struct HealthState {
     failure_count: u32,
     offline_since: Option<Instant>,
+    /// 读不到身份标记，过一会儿再读一次来确认：这期间不放行调用。
+    confirming: bool,
     /// 离线之后，最近一次探测读到了这个存储位置自己的身份标记：它又能访问了，等用户上线。
     reachable: bool,
     last_error: Option<LastError>,
@@ -66,11 +79,23 @@ pub struct Health {
 }
 
 impl Health {
+    /// 在线，可以使用。正在确认和离线时都是假。
     pub fn online(&self) -> bool {
-        self.state.lock().unwrap().offline_since.is_none()
+        let s = self.state.lock().unwrap();
+        s.offline_since.is_none() && !s.confirming
     }
 
-    /// 离线了多久；在线返回 `None`。
+    /// 刚读不到身份标记，正在确认是不是离线了：几秒后回到在线，或者判定离线。
+    pub fn confirming(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.offline_since.is_none() && s.confirming
+    }
+
+    fn offline(&self) -> bool {
+        self.state.lock().unwrap().offline_since.is_some()
+    }
+
+    /// 离线了多久；没有判定离线返回 `None`。
     pub fn offline_for(&self) -> Option<Duration> {
         self.state
             .lock()
@@ -96,66 +121,209 @@ impl Health {
     }
 }
 
-pub struct ManagedStore {
-    /// 记录里的存储位置 id：探测时和读到的身份标记核对。
+/// 读一次身份标记的结果。
+#[derive(Clone, Debug)]
+enum Marker {
+    /// 是这个存储位置自己的。
+    Own,
+    /// 是别的存储位置的，或者没有标记。
+    Foreign,
+    /// 读不到，或者等太久。
+    Unreadable(StorageError),
+    /// 因为本进程的问题没读成（例如打开的文件太多）：说明不了存储位置怎样。
+    Unknown(StorageError),
+}
+
+/// 读身份标记在单独的线程里进行，同一时刻至多一次：驱动卡住时也只占住这一个线程，
+/// 同时要读的人等的是同一次。
+#[derive(Default)]
+struct MarkerRead {
+    running: bool,
+    /// 读完了几次。
+    done: u64,
+    last: Option<Marker>,
+}
+
+pub struct ManagedStore(Arc<Shared>);
+
+/// 管理句柄和它的后台线程共用的部分。
+struct Shared {
+    /// 记录里的存储位置 id：和读到的身份标记核对。
     id: LocationId,
     inner: Arc<dyn ObjectStore>,
     health: Arc<Health>,
     opts: ManagedOptions,
     in_flight: Mutex<usize>,
     freed: Condvar,
-    /// 后台正在查空间（[`ManagedStore::refresh_space`]），不再另起一次。
+    marker: Mutex<MarkerRead>,
+    marker_read: Condvar,
+    /// 这几件事后台正在做，不再另起一次：确认是不是离线了，定期核对身份标记，查空间。
+    confirming: AtomicBool,
+    checking: AtomicBool,
     refreshing: AtomicBool,
 }
 
 impl ManagedStore {
     pub fn new(id: LocationId, inner: Arc<dyn ObjectStore>, opts: ManagedOptions) -> Self {
-        Self {
+        Self(Arc::new(Shared {
             id,
             inner,
             health: Arc::new(Health::default()),
             opts,
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
+            marker: Mutex::default(),
+            marker_read: Condvar::new(),
+            confirming: AtomicBool::new(false),
+            checking: AtomicBool::new(false),
             refreshing: AtomicBool::new(false),
-        }
+        }))
     }
 
     /// 同一个驱动实例上的新的管理句柄，状态从头开始：测试里代替“关掉再重新接入”。
     #[cfg(test)]
     pub(crate) fn reopened(&self) -> Self {
-        Self::new(self.id, self.inner.clone(), self.opts.clone())
+        Self::new(self.0.id, self.0.inner.clone(), self.0.opts.clone())
     }
 
     pub fn health(&self) -> Arc<Health> {
-        self.health.clone()
+        self.0.health.clone()
     }
 
-    /// 后台探测。在线时查一次空间（和别的调用一样计入健康状况）。离线时只读身份标记：
-    /// 读到的是这个存储位置自己的，就记下它又能访问了；不会因此回到在线，那要用户上线。
-    pub fn probe(&self) {
-        if self.health.online() {
-            let _ = self.stat();
-            return;
-        }
-        let ok = matches!(self.inner.identity(), Ok(Some(id)) if id == self.id);
-        let mut h = self.health.state.lock().unwrap();
-        if h.offline_since.is_some() {
-            h.reachable = ok;
+    /// 定期检查一次，由后台维护调用。都在后台线程里做，不等结果：驱动卡住时不拖住调用者，
+    /// 上一次还没做完的不再另做。在线的核对身份标记、查一次空间；离线的看是不是又能访问了。
+    pub fn check_in_background(&self) {
+        in_background(&self.0, |s| &s.checking, Shared::check);
+        if self.0.health.online() {
+            in_background(&self.0, |s| &s.refreshing, |s| drop(s.stat()));
         }
     }
 
-    /// 在后台重新查一次空间，不等它查完：驱动卡住时不拖住调用者。上一次还没查完就不再查。
-    /// 离线的存储位置这次调用会立刻失败（见 `call`），空间不变。
-    pub fn refresh_space(self: &Arc<Self>) {
-        if self.refreshing.swap(true, Ordering::SeqCst) {
-            return;
+    /// 核对一次身份标记，做完才返回（读有时限）。
+    pub fn check(&self) {
+        self.0.check();
+    }
+}
+
+/// 在后台线程里做 `job`；`busy` 标着上一次还没做完时不做。
+fn in_background(s: &Arc<Shared>, busy: fn(&Shared) -> &AtomicBool, job: fn(&Arc<Shared>)) {
+    if busy(s).swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let me = s.clone();
+    let started = std::thread::Builder::new().spawn(move || {
+        job(&me);
+        busy(&me).store(false, Ordering::SeqCst);
+    });
+    if started.is_err() {
+        busy(s).store(false, Ordering::SeqCst);
+    }
+}
+
+impl Shared {
+    fn check(self: &Arc<Self>) {
+        if self.health.offline() {
+            self.probe();
+        } else {
+            let _ = self.identity();
         }
-        let me = self.clone();
-        std::thread::spawn(move || {
-            let _ = me.stat();
-            me.refreshing.store(false, Ordering::SeqCst);
+    }
+
+    /// 靠身份标记确认这个存储位置还在不在（见模块说明）。
+    fn confirm(self: &Arc<Self>) {
+        match self.read_marker() {
+            Marker::Unreadable(e) => {
+                self.update(|h| {
+                    h.last_error = Some(failure(&e, false));
+                    h.confirming = true;
+                });
+                std::thread::sleep(self.opts.confirm_after);
+                match self.read_marker() {
+                    Marker::Unreadable(e) => self.go_offline(&e),
+                    m => self.settle(m),
+                }
+            }
+            m => self.settle(m),
+        }
+    }
+
+    /// 读到了（或者说明不了什么）：是自己的就照常使用，不是自己的马上离线。
+    fn settle(&self, m: Marker) {
+        match m {
+            Marker::Foreign => self.go_offline(&StorageError::IdentityMismatch),
+            Marker::Unreadable(e) => self.go_offline(&e),
+            Marker::Own | Marker::Unknown(_) => self.update(|h| {
+                h.confirming = false;
+                h.failure_count = 0;
+            }),
+        }
+    }
+
+    /// 离线的存储位置：读到的是它自己的身份标记，就记下又能访问了。
+    ///
+    /// 不因此回到在线，那要用户上线。以后要是改成自动上线，就从这里触发，只有这一处。
+    fn probe(self: &Arc<Self>) {
+        let reachable = match self.read_marker() {
+            Marker::Own => true,
+            Marker::Foreign | Marker::Unreadable(_) => false,
+            Marker::Unknown(_) => return,
+        };
+        self.update(|h| h.reachable = reachable);
+    }
+
+    fn go_offline(&self, e: &StorageError) {
+        self.update(|h| {
+            h.last_error = Some(failure(e, false));
+            h.go_offline();
         });
+    }
+
+    /// 改健康状况；因此不能再用的，叫醒排队等名额的调用，让它们马上失败。
+    fn update(&self, f: impl FnOnce(&mut HealthState)) {
+        let was_online = self.health.online();
+        f(&mut self.health.state.lock().unwrap());
+        if was_online && !self.health.online() {
+            // 等着的人在这把锁里看完健康状况才睡下：经过它再叫，不会漏掉谁。
+            drop(self.in_flight.lock().unwrap());
+            self.freed.notify_all();
+        }
+    }
+
+    /// 读一次身份标记，最多等 `marker_timeout`。已经有一次在读时等它的结果。
+    fn read_marker(self: &Arc<Self>) -> Marker {
+        let mut r = self.marker.lock().unwrap();
+        let want = r.done + 1;
+        if !r.running {
+            let me = self.clone();
+            let started = std::thread::Builder::new().spawn(move || {
+                let m = match me.inner.identity() {
+                    Ok(Some(id)) if id == me.id => Marker::Own,
+                    Ok(_) | Err(StorageError::IdentityMismatch) => Marker::Foreign,
+                    Err(e @ StorageError::ProcessLimit(_)) => Marker::Unknown(e),
+                    Err(e) => Marker::Unreadable(e),
+                };
+                let mut r = me.marker.lock().unwrap();
+                r.running = false;
+                r.done += 1;
+                r.last = Some(m);
+                me.marker_read.notify_all();
+            });
+            if let Err(e) = started {
+                return Marker::Unknown(StorageError::ProcessLimit(e.to_string()));
+            }
+            r.running = true;
+        }
+        let (r, _) = self
+            .marker_read
+            .wait_timeout_while(r, self.opts.marker_timeout, |r| r.done < want)
+            .unwrap();
+        match &r.last {
+            Some(m) if r.done >= want => m.clone(),
+            _ => Marker::Unreadable(StorageError::Transient(format!(
+                "读身份标记超过 {} 秒没有回应",
+                self.opts.marker_timeout.as_secs()
+            ))),
+        }
     }
 
     /// 开始写 `len` 字节之前，记下的可用空间先减掉它，不等下次查询：同时写的几个互相看得到，
@@ -177,14 +345,10 @@ impl ManagedStore {
         }
     }
 
-    fn written(&self) -> u64 {
-        self.health.state.lock().unwrap().written
-    }
-
-    /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。离线之后一律立刻失败，
-    /// 不进入驱动。
+    /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。离线或正在确认时一律立刻
+    /// 失败，不进入驱动。
     fn call<T>(
-        &self,
+        self: &Arc<Self>,
         write: bool,
         op: impl FnOnce(&dyn ObjectStore) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
@@ -209,6 +373,29 @@ impl ManagedStore {
         result
     }
 
+    /// 重新读身份标记并和记录的 id 核对：不是它自己的（包括没有标记）就马上离线，返回
+    /// “身份不符”；已经离线、正在确认的立刻失败。不占并发名额：别的调用占满时也要能核对。
+    /// 有时限，驱动卡住时算读不到。
+    fn identity(self: &Arc<Self>) -> Result<Option<LocationId>, StorageError> {
+        if !self.health.online() {
+            return Err(StorageError::Unavailable);
+        }
+        let r = match self.read_marker() {
+            Marker::Own => return Ok(Some(self.id)),
+            Marker::Foreign => Err(StorageError::IdentityMismatch),
+            Marker::Unreadable(e) | Marker::Unknown(e) => Err(e),
+        };
+        self.record(&r, false);
+        r
+    }
+
+    fn stat(self: &Arc<Self>) -> Result<Stat, StorageError> {
+        let since = self.health.state.lock().unwrap().written;
+        let r = self.call(false, |s| s.stat());
+        self.remember_space(&r, since);
+        r
+    }
+
     /// 记下查到的空间。`since` 是开始查时的 `written`：正在写的和查的期间写成的，查到的数里
     /// 可能还没有，照样扣掉（查的期间写成、其实已经算进去的会多扣一次，下次查询时更正）。
     fn remember_space(&self, r: &Result<Stat, StorageError>, since: u64) {
@@ -220,78 +407,78 @@ impl ManagedStore {
         }
     }
 
-    /// 按调用结果更新健康状况；因此离线的，叫醒排队等名额的调用，让它们马上失败。
-    fn record<T>(&self, result: &Result<T, StorageError>, write: bool) {
-        let was_online = self.health.online();
-        self.record_health(result, write);
-        if was_online && !self.health.online() {
-            // 等着的人在这把锁里看完健康状况才睡下：经过它再叫，不会漏掉谁。
-            drop(self.in_flight.lock().unwrap());
-            self.freed.notify_all();
-        }
-    }
-
-    fn record_health<T>(&self, result: &Result<T, StorageError>, write: bool) {
-        let mut h = self.health.state.lock().unwrap();
-        let failed = |e: &StorageError, write_only: bool| LastError {
-            message: e.to_string(),
-            at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64),
-            resolved: false,
-            write_only,
-        };
+    /// 按调用结果更新健康状况。连续失败达到阈值时在后台确认是不是离线了，不在这里等。
+    fn record<T>(self: &Arc<Self>, result: &Result<T, StorageError>, write: bool) {
         match result {
             // 离线之前已经进入驱动的调用成功了，也不让它回到在线。
-            Ok(_) => {
+            Ok(_) => self.update(|h| {
                 h.failure_count = 0;
                 if let Some(e) = &mut h.last_error
                     && (write || !e.write_only)
                 {
                     e.resolved = true;
                 }
-            }
+            }),
             // 访问不到或临时错误才算健康问题；找不到、已存在这类是正常的业务结果。
             Err(
                 e @ (StorageError::Unavailable
                 | StorageError::Transient(_)
                 | StorageError::NeedsAttention(_)),
             ) => {
-                h.failure_count += 1;
-                h.last_error = Some(failed(e, false));
-                if h.failure_count >= self.opts.fail_threshold && h.offline_since.is_none() {
-                    h.offline_since = Some(Instant::now());
-                    h.reachable = false;
+                let mut suspicious = false;
+                self.update(|h| {
+                    h.failure_count += 1;
+                    h.last_error = Some(failure(e, false));
+                    suspicious = h.failure_count >= self.opts.fail_threshold;
+                });
+                if suspicious && self.health.online() {
+                    in_background(self, |s| &s.confirming, Shared::confirm);
                 }
             }
             // 目录里现在是别的盘，或者没有挂载：一次就够判定，不是会过去的错误。
-            Err(e @ StorageError::IdentityMismatch) => {
-                h.last_error = Some(failed(e, false));
-                if h.offline_since.is_none() {
-                    h.offline_since = Some(Instant::now());
-                    h.reachable = false;
-                }
-            }
+            Err(e @ StorageError::IdentityMismatch) => self.go_offline(e),
             Err(e @ (StorageError::NoSpace | StorageError::ReadOnly)) => {
-                h.last_error = Some(failed(e, true));
+                self.update(|h| h.last_error = Some(failure(e, true)));
             }
+            // 本进程的问题（打开的文件太多）和这个存储位置无关，也不计。
             Err(_) => {}
         }
+    }
+}
+
+impl HealthState {
+    fn go_offline(&mut self) {
+        self.confirming = false;
+        if self.offline_since.is_none() {
+            self.offline_since = Some(Instant::now());
+            self.reachable = false;
+        }
+    }
+}
+
+fn failure(e: &StorageError, write_only: bool) -> LastError {
+    LastError {
+        message: e.to_string(),
+        at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        resolved: false,
+        write_only,
     }
 }
 
 impl ObjectStore for ManagedStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let len = data.len() as u64;
-        self.begin_put(len);
-        let r = self.call(true, |s| s.put(id, data));
-        self.end_put(len, &r);
+        self.0.begin_put(len);
+        let r = self.0.call(true, |s| s.put(id, data));
+        self.0.end_put(len, &r);
         super::meter::add(len);
         r
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        let r = self.call(false, |s| s.get(id));
+        let r = self.0.call(false, |s| s.get(id));
         if let Ok(d) = &r {
             super::meter::add(d.len() as u64);
         }
@@ -299,45 +486,31 @@ impl ObjectStore for ManagedStore {
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.call(false, |s| s.delete(id))
+        self.0.call(false, |s| s.delete(id))
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
-        let since = self.written();
-        let r = self.call(false, |s| s.stat());
-        self.remember_space(&r, since);
-        r
+        self.0.stat()
     }
 
     fn limits(&self) -> Limits {
-        self.inner.limits()
+        self.0.inner.limits()
     }
 
     fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+        self.0.inner.capabilities()
     }
 
-    /// 重新读身份标记并和记录的 id 核对：不是它自己的（包括没有标记）就马上离线，返回
-    /// “身份不符”；已经离线的立刻失败。不占并发名额：别的调用占满时也要能核对。
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        if !self.health.online() {
-            return Err(StorageError::Unavailable);
-        }
-        let r = match self.inner.identity() {
-            Ok(Some(id)) if id == self.id => Ok(Some(id)),
-            Ok(_) => Err(StorageError::IdentityMismatch),
-            Err(e) => Err(e),
-        };
-        self.record(&r, false);
-        r
+        self.0.identity()
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
-        self.inner.init(id)
+        self.0.inner.init(id)
     }
 
     fn close(&self) -> Result<(), StorageError> {
-        self.inner.close()
+        self.0.inner.close()
     }
 }
 
@@ -354,6 +527,19 @@ mod tests {
 
     const ID: LocationId = LocationId([7; 16]);
 
+    /// 判定离线要在后台再读两次身份标记，等它做完。
+    fn wait_offline(m: &ManagedStore) {
+        wait_until("判定离线", || m.health().offline());
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < deadline, "等待超时：{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn oid(n: u8) -> ObjectId {
         ObjectId([n; 16])
     }
@@ -366,7 +552,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
         }
-        assert!(!m.health().online());
+        wait_offline(&m);
         assert!(m.health().last_error().is_some());
         // 离线后即使底层很慢，调用也立刻失败。
         c.set_delay(Duration::from_millis(300));
@@ -383,6 +569,109 @@ mod tests {
     }
 
     #[test]
+    fn failures_of_one_object_do_not_take_the_location_out() {
+        let (m, c) = managed(ManagedOptions::default());
+        m.put(oid(1), b"x").unwrap();
+        // 一个 object 一直读不出来，读多少次都一样：身份标记读得到，它还在线，错误照样报给调用者。
+        c.fail_next(Op::Get, StorageError::Transient("坏扇区".into()), 20);
+        for _ in 0..20 {
+            assert!(matches!(m.get(oid(1)), Err(StorageError::Transient(_))));
+            assert!(m.health().online());
+        }
+        let e = m.health().last_error().unwrap();
+        assert!(e.message.contains("坏扇区") && !e.resolved, "{e:?}");
+        wait_until("确认完了", || {
+            !m.0.confirming.load(Ordering::SeqCst) && m.health().online()
+        });
+        assert_eq!(m.get(oid(1)).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_short_outage_only_fails_calls_until_it_is_confirmed_to_be_back() {
+        let (m, c) = managed(ManagedOptions {
+            confirm_after: Duration::from_millis(500),
+            ..Default::default()
+        });
+        c.set_offline(true);
+        for _ in 0..3 {
+            let _ = m.get(oid(1));
+        }
+        wait_until("正在确认", || m.health().confirming());
+        // 确认期间：不算在线，调用立刻失败，不进入驱动、不排队，也还没有判定离线。
+        c.set_offline(false);
+        c.set_delay(Duration::from_millis(100));
+        let t = Instant::now();
+        assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
+        assert!(t.elapsed() < Duration::from_millis(80));
+        assert!(!m.health().online() && !m.health().offline());
+        assert_eq!(m.health().offline_for(), None);
+        c.set_delay(Duration::ZERO);
+        // 过一会儿再读到了它自己的标记：接着用，不用谁来上线。
+        wait_until("回到在线", || m.health().online());
+        assert!(!m.health().confirming());
+        m.put(oid(1), b"x").unwrap();
+    }
+
+    #[test]
+    fn a_marker_that_does_not_answer_counts_as_unreadable_and_callers_do_not_wait() {
+        let (m, c) = managed(ManagedOptions {
+            marker_timeout: Duration::from_millis(50),
+            ..Default::default()
+        });
+        // 驱动卡住：读身份标记不返回。失败的调用马上返回自己的错误，后台等不到标记就判定离线。
+        c.hold(Op::Identity);
+        c.fail_next(Op::Get, StorageError::Transient("x".into()), 3);
+        for _ in 0..3 {
+            assert!(matches!(m.get(oid(1)), Err(StorageError::Transient(_))));
+        }
+        wait_offline(&m);
+        let e = m.health().last_error().unwrap();
+        assert!(e.message.contains("没有回应"), "{e:?}");
+        // 卡住的读只有一次，再检查也不另起。
+        m.check();
+        m.check();
+        assert!(!m.health().reachable());
+        c.wait_held(1);
+        c.release(Op::Identity);
+        wait_until("又能访问了", || {
+            m.check();
+            m.health().reachable()
+        });
+        assert!(!m.health().online());
+    }
+
+    #[test]
+    fn running_out_of_open_files_never_counts_against_the_location() {
+        let (m, c) = managed(ManagedOptions::default());
+        let e = StorageError::ProcessLimit("打开的文件太多".into());
+        c.fail_next(Op::Put, e.clone(), 10);
+        for _ in 0..10 {
+            assert_eq!(m.put(oid(1), b"x"), Err(e.clone()));
+        }
+        assert_eq!(m.health().last_error(), None);
+        // 核对身份标记时也遇到它：说明不了什么，照常使用。
+        c.fail_next(Op::Identity, e, 1);
+        c.fail_next(Op::Get, StorageError::Transient("x".into()), 3);
+        for _ in 0..3 {
+            let _ = m.get(oid(1));
+        }
+        wait_until("确认完了", || {
+            !m.0.confirming.load(Ordering::SeqCst) && m.health().online()
+        });
+        m.put(oid(1), b"x").unwrap();
+    }
+
+    #[test]
+    fn a_location_lost_while_nobody_uses_it_is_noticed_by_the_periodic_check() {
+        let (m, c) = managed(ManagedOptions::default());
+        c.set_offline(true);
+        wait_until("判定离线", || {
+            m.check_in_background();
+            m.health().offline()
+        });
+    }
+
+    #[test]
     fn a_foreign_identity_marker_marks_it_offline_at_once() {
         for found in [None, Some(LocationId([9; 16]))] {
             let (m, c) = managed(ManagedOptions::default());
@@ -395,7 +684,7 @@ mod tests {
             c.swap_identity(Some(ID));
             assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
             assert_eq!(c.object_count(), 0);
-            m.probe();
+            m.check();
             assert!(m.health().reachable());
         }
     }
@@ -442,24 +731,24 @@ mod tests {
     #[test]
     fn probing_reports_an_offline_location_reachable_but_leaves_it_offline() {
         let (m, c) = managed(ManagedOptions::default());
-        m.probe();
-        assert_eq!(m.health().space().0, Some(1000));
+        m.check();
+        assert!(m.health().online());
         assert!(!m.health().reachable(), "在线时不说又能访问了");
         c.set_offline(true);
         for _ in 0..3 {
             let _ = m.put(oid(1), b"x");
         }
-        assert!(!m.health().online());
-        m.probe();
+        wait_offline(&m);
+        m.check();
         assert!(!m.health().reachable());
         c.set_offline(false);
-        m.probe();
+        m.check();
         assert!(m.health().reachable());
         assert!(!m.health().online(), "探测成功也不回到在线");
         assert_eq!(m.get(oid(1)), Err(StorageError::Unavailable));
         // 又访问不到了：不再说能访问。
         c.set_offline(true);
-        m.probe();
+        m.check();
         assert!(!m.health().reachable());
     }
 
@@ -472,8 +761,9 @@ mod tests {
         for _ in 0..3 {
             let _ = m.get(oid(1));
         }
+        wait_offline(&m);
         c.set_offline(false);
-        m.probe();
+        m.check();
         assert!(!m.health().online());
         assert!(!m.health().reachable(), "身份标记不是它的");
     }
@@ -493,7 +783,7 @@ mod tests {
         // 下次查询按实际的数更新（删掉之后空间回来了）。
         m.delete(oid(1)).unwrap();
         let m = Arc::new(m);
-        m.refresh_space();
+        m.check_in_background();
         let deadline = Instant::now() + Duration::from_secs(5);
         while m.health().space().1 != Some(1000) {
             assert!(Instant::now() < deadline, "后台的查询没有更新空间");

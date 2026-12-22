@@ -1,6 +1,6 @@
 //! 后台维护：探测存储位置状态、存储位置状态变化时立即调和、定期调和、淘汰缓存和回收。
 //!
-//! 巡视线程每隔一小段时间探测离线的存储位置、在后台重新查在线的存储位置的空间、
+//! 巡视线程每隔一小段时间在后台核对各存储位置的身份标记、重新查在线的存储位置的空间、
 //! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、处理读缓存
 //! 的排队、写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
 //! 耗时的事。到时候的任务交给这种任务自己的执行线程（调和、淘汰缓存、回收、读到损坏之后的
@@ -211,14 +211,11 @@ impl Maintainer {
                             break;
                         }
                     }
-                    // 探测离线的存储位置；在线的存储位置靠正常调用发现问题，这里只在后台重新查
-                    // 一次空间（保留空间的判断要用），不等它查完。
-                    for s in &stores() {
-                        if s.health().online() {
-                            s.refresh_space();
-                        } else {
-                            s.probe();
-                        }
+                    // 在线的核对身份标记、重新查一次空间（保留空间的判断要用），离线的看是不是又
+                    // 能访问了。都在后台做，不等：一个存储位置卡住不耽误这里。用完一个放开一个
+                    // 句柄，不多占着正在下线的。
+                    for s in stores() {
+                        s.check_in_background();
                     }
                     let sig = signature(view.as_ref());
                     let changed = sig != last_sig;
@@ -676,7 +673,9 @@ mod tests {
         // 第三个存储位置先离线：一次失败的调用就把它标成离线。
         controls[2].set_offline(true);
         let _ = managed[2].put(crate::storage::ObjectId([0; 16]), b"x");
-        assert!(!managed[2].health().online());
+        wait_for("判定离线", || {
+            managed[2].health().offline_for().is_some()
+        });
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"0123456789").unwrap();
         layer.flush(id).unwrap();

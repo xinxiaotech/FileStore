@@ -70,6 +70,22 @@ mod sys {
         0
     }
 
+    /// 是不是本进程（或整个系统）打开的文件太多、内存不够：说明不了存储位置有问题。
+    pub fn process_limit(e: &io::Error) -> bool {
+        #[cfg(unix)]
+        let too_many = {
+            use rustix::io::Errno;
+            [Errno::MFILE.raw_os_error(), Errno::NFILE.raw_os_error()]
+        };
+        // ERROR_TOO_MANY_OPEN_FILES
+        #[cfg(windows)]
+        let too_many = [4];
+        #[cfg(not(any(unix, windows)))]
+        let too_many: [i32; 0] = [];
+        e.kind() == io::ErrorKind::OutOfMemory
+            || e.raw_os_error().is_some_and(|c| too_many.contains(&c))
+    }
+
     /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。
     #[cfg(unix)]
     pub fn sync_dir(path: &Path) -> io::Result<()> {
@@ -198,6 +214,9 @@ fn parse(config: &Config) -> Result<Parsed, String> {
 /// 把 I/O 错误归入存储层的错误分类。
 fn classify(e: &io::Error) -> StorageError {
     use io::ErrorKind::*;
+    if sys::process_limit(e) {
+        return StorageError::ProcessLimit(e.to_string());
+    }
     match e.kind() {
         NotFound => StorageError::Unavailable,
         StorageFull | QuotaExceeded => StorageError::NoSpace,
@@ -683,6 +702,22 @@ mod tests {
         assert_eq!(s.stat(), Err(StorageError::Unavailable));
         fs::rename(&moved, dir.path()).unwrap();
         assert_eq!(s.get(oid(1)).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_many_open_files_is_about_this_process_not_the_location() {
+        for code in [
+            rustix::io::Errno::MFILE.raw_os_error(),
+            rustix::io::Errno::NFILE.raw_os_error(),
+        ] {
+            let e = classify(&io::Error::from_raw_os_error(code));
+            assert!(matches!(e, StorageError::ProcessLimit(_)), "{e:?}");
+        }
+        let e = classify(&io::Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+        assert!(matches!(e, StorageError::Transient(_)), "{e:?}");
     }
 
     #[test]

@@ -45,7 +45,7 @@ export const CHECK_OFF_NOTE = '不定期检查：这里长期不读的数据坏�
 export type DesiredState = 'pending' | 'enabled' | 'read-only' | 'offline' | 'drained'
 
 /** 系统观察到的实际状态。 */
-export type ObservedState = 'online' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
+export type ObservedState = 'online' | 'confirming' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
 
 export interface LocationInfo {
   id: string
@@ -139,6 +139,7 @@ export const DESIRED_LABEL: Record<DesiredState, string> = {
 
 export const OBSERVED_LABEL: Record<ObservedState, string> = {
   online: '在线',
+  confirming: '正在确认',
   offline: '离线',
   'needs-action': '需要处理',
   'read-only': '设备只读',
@@ -189,6 +190,9 @@ export function writeBlock(l: LocationInfo): string | null {
   return `${why}它是${l.writeCacheOf.join('、')}的写缓存：这期间这些文件的写入不经过写缓存，直接写持久副本，会慢一些。`
 }
 
+/** 观察状态是“正在确认”时的说明。 */
+const CONFIRMING_TEXT = '刚才接连访问不到它，正在确认是不是离线了，要几秒钟：这期间先不读写它，能访问就接着用，还访问不到就算离线。'
+
 function writeBlockReason(l: LocationInfo): string | null {
   switch (l.desired) {
     case 'pending':
@@ -205,6 +209,8 @@ function writeBlockReason(l: LocationInfo): string | null {
       break
   }
   switch (l.observed) {
+    case 'confirming':
+      return CONFIRMING_TEXT
     case 'offline':
       return l.reachable
         ? '意外离线过，现在又能访问了（读到了它自己的身份标记），但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。'

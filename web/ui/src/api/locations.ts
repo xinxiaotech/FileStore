@@ -20,7 +20,10 @@ export interface ApiLocation {
   unplacedCount: number | null
   unplacedBytes: number | null
   tags: Record<string, string>
+  /** 在线，可以使用；正在确认时是假。 */
   online: boolean
+  /** 接连访问不到，正在确认是不是离线了（几秒钟）：这期间不使用它。 */
+  confirming: boolean
   /** 现在接入着没有（启动时或上线时接入成功，没有下线）；没有接入的当作离线，接不上的原因在 error 里。 */
   attached: boolean
   /** 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。 */
@@ -91,7 +94,7 @@ export function reserveQuery(r: Reserve): { bytes?: number; percent?: number } {
 
 /**
  * 接口的存储位置 → 界面的数据形状。后端还没有的（匹配的副本要求、状态历史、任务、唯一副本涉及的文件数）不给，
- * 视图在那里标“未实现”；观察状态现在只分得出在线和离线。
+ * 视图在那里标“未实现”；观察状态现在只分得出在线、正在确认和离线。
  */
 export function toLocationInfo(l: ApiLocation): LocationInfo {
   const draining = l.desired === 'drained' && l.replicaCount > 0
@@ -107,7 +110,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     driver: l.driver,
     tags: l.tags,
     desired: l.desired,
-    observed: l.attached && l.online ? 'online' : 'offline',
+    observed: l.confirming ? 'confirming' : l.attached && l.online ? 'online' : 'offline',
     reachable: l.reachable,
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     resumeDesired: l.resumeDesired ?? undefined,

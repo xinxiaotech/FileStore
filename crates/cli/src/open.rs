@@ -136,7 +136,7 @@ pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failu
 
 pub(crate) fn print_locations(o: &Opened) {
     for (_, m) in &o.attached.managed {
-        m.probe();
+        m.check();
     }
     use filestore_core::placement::Locations;
     use filestore_core::reserve::{resolve, size_text};
