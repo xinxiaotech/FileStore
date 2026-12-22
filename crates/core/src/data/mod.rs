@@ -853,6 +853,11 @@ impl DataLayer {
 
     // ---- 内部 ----
 
+    /// 一个已接入的存储位置的实例（元数据库快照要用）。
+    pub(crate) fn store_of(&self, loc: LocationId) -> Option<Arc<dyn ObjectStore>> {
+        self.store(loc)
+    }
+
     fn store(&self, loc: LocationId) -> Option<Arc<dyn ObjectStore>> {
         self.stores
             .read()

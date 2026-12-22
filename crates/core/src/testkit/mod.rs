@@ -10,4 +10,5 @@ mod quarantine;
 mod repair_pause;
 mod reserve;
 mod rules;
+mod snapshot;
 mod tag_policy;

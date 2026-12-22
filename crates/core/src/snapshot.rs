@@ -1,0 +1,847 @@
+//! 元数据库快照：把元数据库的一致拷贝放进存储位置的快照区，元数据库丢失时从那里恢复。
+//!
+//! - 取：[`take`] 在使用中取一份快照（见 [`Meta::snapshot_to`]），放到所有能接收新数据的存储位置，
+//!   读回核对，再清理这个存储位置上更早的快照（只留最新的 [`keep`] 份）。它是一种后台任务
+//!   （[`crate::tasks::Kind::Snapshot`]），常驻进程按 [`every`] 定期做，也可以手动做。
+//! - 名字：`fs-<文件系统 id>-<UTC 时间到毫秒>-<大小>-<CRC32>.db`（[`SnapshotName`]），不要元数据库
+//!   也能认出属于哪个文件系统、怎样核对。
+//! - 恢复：[`scan`] 和 [`recover`] 只用存储位置的实例，不需要元数据库。
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::data::{DataError, DataLayer};
+use crate::meta::Meta;
+use crate::placement::{DesiredState, ObservedState};
+use crate::storage::{ObjectStore, StorageError};
+
+const HOUR_MS: u64 = 3600 * 1000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// 内置默认的间隔：每 6 小时（初值，推测，没有实测）。
+pub const BUILTIN_EVERY: Every = Every::Every(6 * HOUR_MS);
+/// 间隔至少 1 小时。
+pub const MIN_EVERY_MS: u64 = HOUR_MS;
+/// 内置默认的保留份数：每个存储位置留最新的 8 份。
+pub const BUILTIN_KEEP: usize = 8;
+/// 保留份数的上限：防止写错时攒下太多。
+pub const MAX_KEEP: usize = 1000;
+/// 一份也没放成之后，最多过多久再试（间隔更短时按间隔）。
+pub const RETRY_MS: u64 = HOUR_MS;
+
+const EVERY_KEY: &str = "snapshot_every";
+const KEEP_KEY: &str = "snapshot_keep";
+const LAST_KEY: &str = "snapshot_last";
+const LAST_OK_KEY: &str = "snapshot_last_ok";
+
+/// 快照间隔：多久做一次，或者不定期做。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Every {
+    Off,
+    Every(u64),
+}
+
+impl Every {
+    pub fn ms(self) -> Option<u64> {
+        match self {
+            Every::Off => None,
+            Every::Every(ms) => Some(ms),
+        }
+    }
+
+    /// 接口里的写法：毫秒数，不定期做是 0。
+    pub fn api_ms(self) -> u64 {
+        self.ms().unwrap_or(0)
+    }
+
+    /// 接口里的写法读回来：0 是不定期做；不到 1 小时的拒绝。
+    pub fn from_api_ms(ms: u64) -> Result<Every, String> {
+        match ms {
+            0 => Ok(Every::Off),
+            ms if ms < MIN_EVERY_MS => Err("快照间隔至少 1 小时".into()),
+            ms => Ok(Every::Every(ms)),
+        }
+    }
+
+    /// 解析 `6h`、`1d`、`off` 这样的写法（只写数字按小时算）。间隔至少 1 小时。
+    pub fn parse(s: &str) -> Result<Every, String> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("off") {
+            return Ok(Every::Off);
+        }
+        let bad = || format!("看不懂的间隔：{s}（例如 6h、1d，或者 off 表示不定期做）");
+        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (num, unit) = s.split_at(split);
+        let n: u64 = num.parse().map_err(|_| bad())?;
+        let unit_ms = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "h" | "小时" => HOUR_MS,
+            "d" | "天" => DAY_MS,
+            _ => return Err(bad()),
+        };
+        let ms = n.checked_mul(unit_ms).ok_or_else(bad)?;
+        Every::from_api_ms(ms).and_then(|e| {
+            if e == Every::Off {
+                Err("间隔至少 1 小时；不定期做请写 off".into())
+            } else {
+                Ok(e)
+            }
+        })
+    }
+
+    /// 给人看的说法：“每 6 小时”“每 2 天”“不定期做”。
+    pub fn describe(self) -> String {
+        match self {
+            Every::Off => "不定期做".into(),
+            Every::Every(ms) if ms % DAY_MS == 0 => format!("每 {} 天", ms / DAY_MS),
+            Every::Every(ms) => format!("每 {} 小时", ms.div_ceil(HOUR_MS)),
+        }
+    }
+}
+
+/// 生效的快照间隔，以及是不是内置默认。读不懂的设置按没有设置算。
+pub fn every(meta: &Meta) -> Result<(Every, bool), DataError> {
+    let v = meta.get_param(EVERY_KEY)?;
+    let parsed = match v.as_deref() {
+        Some("off") => Some(Every::Off),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms >= MIN_EVERY_MS)
+            .map(Every::Every),
+        None => None,
+    };
+    Ok(match parsed {
+        Some(e) => (e, false),
+        None => (BUILTIN_EVERY, true),
+    })
+}
+
+/// 设置快照间隔；`None` 改回内置默认。
+pub fn set_every(meta: &Meta, value: Option<Every>) -> Result<(), DataError> {
+    let text = value.map(|e| match e {
+        Every::Off => "off".to_string(),
+        Every::Every(ms) => ms.to_string(),
+    });
+    meta.put_param(EVERY_KEY, text.as_deref())
+}
+
+/// 生效的保留份数，以及是不是内置默认。读不懂的设置按没有设置算。
+pub fn keep(meta: &Meta) -> Result<(usize, bool), DataError> {
+    Ok(
+        match meta
+            .get_param(KEEP_KEY)?
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=MAX_KEEP).contains(n))
+        {
+            Some(n) => (n, false),
+            None => (BUILTIN_KEEP, true),
+        },
+    )
+}
+
+/// 设置保留份数（1 到 [`MAX_KEEP`]）；`None` 改回内置默认。
+pub fn set_keep(meta: &Meta, value: Option<usize>) -> Result<(), DataError> {
+    if let Some(n) = value
+        && !(1..=MAX_KEEP).contains(&n)
+    {
+        return Err(DataError::Invalid(format!(
+            "保留份数要在 1 到 {MAX_KEEP} 之间"
+        )));
+    }
+    meta.put_param(KEEP_KEY, value.map(|n| n.to_string()).as_deref())
+}
+
+// ---- 名字 ----
+
+/// 快照的名字里写着的东西。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotName {
+    /// 文件系统 id，32 个小写十六进制字符。
+    pub fs_id: String,
+    /// 取快照的时间（毫秒，UTC）。
+    pub at_ms: u64,
+    pub size: u64,
+    pub crc: u32,
+}
+
+impl SnapshotName {
+    /// 写成名字：`fs-<id>-<20261222T101500123Z>-<大小>-<crc>.db`。
+    pub fn format(&self) -> String {
+        format!(
+            "fs-{}-{}-{}-{:08x}.db",
+            self.fs_id,
+            format_time(self.at_ms),
+            self.size,
+            self.crc
+        )
+    }
+
+    /// 从名字读回来；不是这个写法的返回 `None`。
+    pub fn parse(name: &str) -> Option<SnapshotName> {
+        let rest = name.strip_prefix("fs-")?.strip_suffix(".db")?;
+        let mut parts = rest.split('-');
+        let fs_id = parts.next()?;
+        let time = parts.next()?;
+        let size = parts.next()?;
+        let crc = parts.next()?;
+        if parts.next().is_some()
+            || crate::util::parse_hex16(fs_id).is_none()
+            || fs_id.bytes().any(|b| b.is_ascii_uppercase())
+            || crc.len() != 8
+            || size.is_empty()
+            || !size.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(SnapshotName {
+            fs_id: fs_id.to_string(),
+            at_ms: parse_time(time)?,
+            size: size.parse().ok()?,
+            crc: u32::from_str_radix(crc, 16).ok()?,
+        })
+    }
+}
+
+/// 自 1970-01-01 起的天数 → (年, 月, 日)。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// (年, 月, 日) → 自 1970-01-01 起的天数。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 毫秒 → `20261222T101500123Z`（UTC）。
+pub fn format_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (y, mo, d) = civil_from_days((secs / 86400) as i64);
+    let s = secs % 86400;
+    format!(
+        "{y:04}{mo:02}{d:02}T{:02}{:02}{:02}{:03}Z",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        ms % 1000
+    )
+}
+
+fn parse_time(t: &str) -> Option<u64> {
+    let b = t.as_bytes();
+    if b.len() != 19 || b[8] != b'T' || b[18] != b'Z' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<u64> {
+        let s = &t[r];
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    };
+    let (y, mo, d) = (digits(0..4)?, digits(4..6)?, digits(6..8)?);
+    let (h, mi, s, ms) = (
+        digits(9..11)?,
+        digits(11..13)?,
+        digits(13..15)?,
+        digits(15..18)?,
+    );
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let days = days_from_civil(y as i64, mo as u32, d as u32);
+    if days < 0 {
+        return None;
+    }
+    Some(((days as u64 * 86400 + h * 3600 + mi * 60 + s) * 1000) + ms)
+}
+
+// ---- 核对 ----
+
+/// 一边写一边算 CRC32 和字节数的输出。
+struct Summer {
+    hasher: crc32fast::Hasher,
+    len: u64,
+}
+
+impl Write for Summer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.len += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 文件的（大小，CRC32）。
+fn sum_file(path: &Path) -> std::io::Result<(u64, u32)> {
+    let mut f = std::fs::File::open(path)?;
+    let mut s = Summer {
+        hasher: crc32fast::Hasher::new(),
+        len: 0,
+    };
+    std::io::copy(&mut f, &mut s)?;
+    Ok((s.len, s.hasher.finalize()))
+}
+
+// ---- 取快照 ----
+
+/// 一次快照的结果。
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotReport {
+    /// 取快照的时间（毫秒）。
+    pub at_ms: u64,
+    /// 快照的名字；没取成时为空。
+    pub name: String,
+    pub size: u64,
+    /// 放成了的存储位置（名字）。
+    pub written: Vec<String>,
+    /// 按规则跳过的存储位置和原因（只读、排空中、下线、离线、放不下、驱动没有快照区）。
+    pub skipped: Vec<(String, String)>,
+    /// 试了没放成的存储位置和原因。
+    pub failed: Vec<(String, String)>,
+    /// 清理掉的更早的快照份数（各存储位置合计）。
+    pub pruned: usize,
+    /// 中途被取消：之后的存储位置没有放。
+    pub cancelled: bool,
+    /// 快照本身没取成的原因（这时一份也没放）。
+    pub error: Option<String>,
+}
+
+impl SnapshotReport {
+    /// 放成了至少一份。
+    pub fn ok(&self) -> bool {
+        !self.written.is_empty()
+    }
+
+    /// 给人看的一句话。
+    pub fn message(&self) -> String {
+        let cancelled = if self.cancelled { "已取消，" } else { "" };
+        if let Some(e) = &self.error {
+            return format!("{cancelled}元数据库快照没有取成：{e}");
+        }
+        let list = |v: &[(String, String)]| {
+            v.iter()
+                .map(|(n, r)| format!("{n}（{r}）"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let mut s = if self.written.is_empty() {
+            format!("{cancelled}元数据库快照一份也没有放成")
+        } else {
+            format!(
+                "{cancelled}元数据库快照（{} 字节）放到了 {} 个存储位置：{}",
+                self.size,
+                self.written.len(),
+                self.written.join("、")
+            )
+        };
+        if !self.failed.is_empty() {
+            s += &format!("；没放成：{}", list(&self.failed));
+        }
+        if !self.skipped.is_empty() {
+            s += &format!("；跳过：{}", list(&self.skipped));
+        }
+        if self.pruned > 0 {
+            s += &format!("；清理了 {} 份更早的快照", self.pruned);
+        }
+        s
+    }
+
+    /// 记进元数据库的写法：第一行是时间、名字、大小、清理份数、是否取消，之后每行一个存储位置
+    /// （`ok`、`skip`、`fail`）或者没取成的原因（`error`），字段用制表符分开。
+    fn encode(&self) -> String {
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let mut out = format!(
+            "{}\t{}\t{}\t{}\t{}",
+            self.at_ms,
+            clean(&self.name),
+            self.size,
+            self.pruned,
+            u8::from(self.cancelled)
+        );
+        for n in &self.written {
+            out += &format!("\nok\t{}", clean(n));
+        }
+        for (n, r) in &self.skipped {
+            out += &format!("\nskip\t{}\t{}", clean(n), clean(r));
+        }
+        for (n, r) in &self.failed {
+            out += &format!("\nfail\t{}\t{}", clean(n), clean(r));
+        }
+        if let Some(e) = &self.error {
+            out += &format!("\nerror\t{}", clean(e));
+        }
+        out
+    }
+
+    fn decode(s: &str) -> Option<SnapshotReport> {
+        let mut lines = s.lines();
+        let mut head = lines.next()?.split('\t');
+        let mut r = SnapshotReport {
+            at_ms: head.next()?.parse().ok()?,
+            name: head.next()?.to_string(),
+            size: head.next()?.parse().ok()?,
+            pruned: head.next()?.parse().ok()?,
+            cancelled: head.next()? == "1",
+            ..Default::default()
+        };
+        for line in lines {
+            let mut f = line.splitn(3, '\t');
+            match (f.next(), f.next(), f.next()) {
+                (Some("ok"), Some(n), None) => r.written.push(n.into()),
+                (Some("skip"), Some(n), Some(why)) => r.skipped.push((n.into(), why.into())),
+                (Some("fail"), Some(n), Some(why)) => r.failed.push((n.into(), why.into())),
+                (Some("error"), Some(e), None) => r.error = Some(e.into()),
+                _ => return None,
+            }
+        }
+        Some(r)
+    }
+}
+
+/// 最近一次快照的结果（没做过时 `None`）和最近一次成功的时间。
+pub fn last(meta: &Meta) -> Result<(Option<SnapshotReport>, Option<u64>), DataError> {
+    let last = meta
+        .get_param(LAST_KEY)?
+        .and_then(|s| SnapshotReport::decode(&s));
+    let ok = meta.get_param(LAST_OK_KEY)?.and_then(|v| v.parse().ok());
+    Ok((last, ok))
+}
+
+fn record(meta: &Meta, r: &SnapshotReport) {
+    // 记不下只影响显示和排程，不让快照本身失败。
+    let _ = meta.put_param(LAST_KEY, Some(&r.encode()));
+    if r.ok() {
+        let _ = meta.put_param(LAST_OK_KEY, Some(&r.at_ms.to_string()));
+    }
+}
+
+/// 下一次定期快照的时间（毫秒）：从最近一次成功的算起过了间隔；最近一次一份也没放成时，过
+/// [`RETRY_MS`]（间隔更短时按间隔）再试。不定期做时 `None`；从来没做过时是 0（马上做）。
+pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
+    let (every, _) = every(meta)?;
+    let Some(every) = every.ms() else {
+        return Ok(None);
+    };
+    let (last, last_ok) = last(meta)?;
+    let mut next = last_ok.map_or(0, |t| t.saturating_add(every));
+    if let Some(l) = last
+        && !l.ok()
+    {
+        next = next.max(l.at_ms.saturating_add(every.min(RETRY_MS)));
+    }
+    Ok(Some(next))
+}
+
+/// 临时文件：放在元数据库旁边（同一个盘，取快照不跨盘）；内存里的元数据库放在系统的临时目录。
+fn temp_path(meta: &Meta, what: &str) -> PathBuf {
+    let tag = &crate::util::hex(&crate::util::random16())[..12];
+    match meta.path() {
+        Some(p) => {
+            let mut name = p.as_os_str().to_owned();
+            name.push(format!(".{what}-{tag}"));
+            PathBuf::from(name)
+        }
+        None => std::env::temp_dir().join(format!("filestore-{what}-{tag}")),
+    }
+}
+
+/// 删掉临时文件。
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 取一份快照，放到所有能接收新数据的存储位置，读回核对，再清理各存储位置上更早的快照。
+/// 每处理一个存储位置之前调用 `progress(已处理的个数, 总数)`，返回假时停下（已经放好的留着）。
+/// 结果记进元数据库。一份也没放成时返回错误（结果照样记下）。
+pub fn take(
+    layer: &DataLayer,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<SnapshotReport, DataError> {
+    let meta = layer.meta();
+    let mut report = SnapshotReport {
+        at_ms: crate::tasks::now_ms(),
+        ..Default::default()
+    };
+    let fail = |mut report: SnapshotReport, e: String| {
+        report.error = Some(e.clone());
+        record(meta, &report);
+        Err(DataError::Invalid(format!("元数据库快照没有取成：{e}")))
+    };
+    let mut locations = layer.location_view();
+    if locations.is_empty() {
+        return fail(report, "还没有存储位置".into());
+    }
+    locations.sort_by(|a, b| a.name.cmp(&b.name));
+    let fs_id = match meta.fs_id() {
+        Ok(id) => id,
+        Err(e) => return fail(report, e.to_string()),
+    };
+    let (keep, _) = keep(meta)?;
+    let tmp = TempFile(temp_path(meta, "snapshot"));
+    if let Err(e) = meta.snapshot_to(&tmp.0) {
+        return fail(report, e.to_string());
+    }
+    let (size, crc) = match sum_file(&tmp.0) {
+        Ok(v) => v,
+        Err(e) => return fail(report, format!("读不出取好的快照：{e}")),
+    };
+    let name = SnapshotName {
+        fs_id: fs_id.clone(),
+        at_ms: report.at_ms,
+        size,
+        crc,
+    };
+    report.name = name.format();
+    report.size = size;
+    let total = locations.len();
+    for (i, l) in locations.iter().enumerate() {
+        if !progress(i, total) {
+            report.cancelled = true;
+            break;
+        }
+        let skip = match (l.desired, l.observed) {
+            (DesiredState::ReadOnly, _) => Some("只读".to_string()),
+            (DesiredState::Offline, _) => Some("下线".to_string()),
+            (DesiredState::Drained, _) => Some("排空中".to_string()),
+            (DesiredState::Enabled, ObservedState::Online) => match l.free {
+                Some(free) if free <= l.reserve.saturating_add(size) => Some(if l.reserve > 0 {
+                    "放下快照之后可用空间会不高于保留空间".to_string()
+                } else {
+                    "空间不够".to_string()
+                }),
+                _ => None,
+            },
+            (DesiredState::Enabled, _) => Some("离线".to_string()),
+        };
+        if let Some(why) = skip {
+            report.skipped.push((l.name.clone(), why));
+            continue;
+        }
+        let Some(store) = layer.store_of(l.id) else {
+            report.skipped.push((l.name.clone(), "没有接入".into()));
+            continue;
+        };
+        match place(store.as_ref(), &tmp.0, &report.name, size, crc) {
+            Ok(()) => {
+                report.written.push(l.name.clone());
+                report.pruned += prune(store.as_ref(), &fs_id, &report.name, keep);
+            }
+            Err(StorageError::Unsupported) => {
+                report
+                    .skipped
+                    .push((l.name.clone(), "驱动没有快照区".into()));
+            }
+            Err(e) => report.failed.push((l.name.clone(), e.to_string())),
+        }
+    }
+    if !report.cancelled {
+        progress(total, total);
+    }
+    record(meta, &report);
+    if report.ok() || report.cancelled {
+        Ok(report)
+    } else {
+        Err(DataError::Invalid(report.message()))
+    }
+}
+
+/// 把快照放进一个存储位置的快照区并读回核对；核对不对就删掉它。
+fn place(
+    store: &dyn ObjectStore,
+    file: &Path,
+    name: &str,
+    size: u64,
+    crc: u32,
+) -> Result<(), StorageError> {
+    let mut f = std::fs::File::open(file).map_err(|e| StorageError::Transient(e.to_string()))?;
+    store.put_snapshot(name, &mut f, size)?;
+    let mut s = Summer {
+        hasher: crc32fast::Hasher::new(),
+        len: 0,
+    };
+    let read = store.get_snapshot(name, &mut s);
+    let good = read.is_ok() && s.len == size && s.hasher.finalize() == crc;
+    if !good {
+        let _ = store.delete_snapshot(name);
+        return Err(match read {
+            Err(e) => StorageError::Transient(format!("读回核对时出错：{e}")),
+            Ok(_) => StorageError::Transient("读回核对，大小或校验和不对".into()),
+        });
+    }
+    Ok(())
+}
+
+/// 清理一个存储位置上这个文件系统更早的快照：连刚放好的 `just` 在内留最新的 `keep` 份，
+/// `just` 本身不删。别的文件系统的、名字读不懂的文件不动。返回删掉的份数。
+fn prune(store: &dyn ObjectStore, fs_id: &str, just: &str, keep: usize) -> usize {
+    let Ok(names) = store.list_snapshots() else {
+        return 0;
+    };
+    let mut others: Vec<(u64, String)> = names
+        .into_iter()
+        .filter(|n| n != just)
+        .filter_map(|n| {
+            SnapshotName::parse(&n)
+                .filter(|s| s.fs_id == fs_id)
+                .map(|s| (s.at_ms, n))
+        })
+        .collect();
+    // 新的在前；同一时刻的按名字，结果是确定的。
+    others.sort_by(|a, b| b.cmp(a));
+    let mut removed = 0;
+    for (_, n) in others.into_iter().skip(keep.saturating_sub(1)) {
+        if store.delete_snapshot(&n).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 一个存储位置上这个文件系统的快照。
+#[derive(Clone, Debug)]
+pub struct LocationSnapshots {
+    pub location: String,
+    /// 新的在前；读不出时是原因。
+    pub snapshots: Result<Vec<SnapshotName>, String>,
+}
+
+/// 列出各个已接入的存储位置上这个文件系统的快照。
+pub fn list(layer: &DataLayer) -> Result<Vec<LocationSnapshots>, DataError> {
+    let fs_id = layer.meta().fs_id()?;
+    let mut locations = layer.location_view();
+    locations.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(locations
+        .into_iter()
+        .map(|l| LocationSnapshots {
+            snapshots: match layer.store_of(l.id) {
+                None => Err("没有接入".into()),
+                Some(s) => match s.list_snapshots() {
+                    Ok(names) => {
+                        let mut v: Vec<SnapshotName> = names
+                            .iter()
+                            .filter_map(|n| SnapshotName::parse(n))
+                            .filter(|s| s.fs_id == fs_id)
+                            .collect();
+                        v.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+                        Ok(v)
+                    }
+                    Err(StorageError::Unsupported) => Err("驱动没有快照区".into()),
+                    Err(e) => Err(e.to_string()),
+                },
+            },
+            location: l.name,
+        })
+        .collect())
+}
+
+// ---- 恢复：不需要元数据库 ----
+
+/// 用户给出的一个存储位置：给人看的说法（本地目录就是路径）和打开的实例。
+pub struct Source {
+    pub label: String,
+    pub store: Arc<dyn ObjectStore>,
+}
+
+/// 在给出的存储位置里找到的快照。
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub name: SnapshotName,
+    /// 在哪些存储位置上（[`Source::label`]）。
+    pub sources: Vec<String>,
+}
+
+/// 扫一遍给出的存储位置的快照区：按文件系统分组，各组新的在前。读不出的存储位置和原因另外列出。
+#[allow(clippy::type_complexity)]
+pub fn scan(
+    sources: &[Source],
+) -> (
+    std::collections::BTreeMap<String, Vec<Found>>,
+    Vec<(String, String)>,
+) {
+    let mut by_fs: std::collections::BTreeMap<String, Vec<Found>> = Default::default();
+    let mut problems = Vec::new();
+    for s in sources {
+        let names = match s.store.list_snapshots() {
+            Ok(n) => n,
+            Err(StorageError::Unsupported) => {
+                problems.push((s.label.clone(), "驱动没有快照区".into()));
+                continue;
+            }
+            Err(e) => {
+                problems.push((s.label.clone(), e.to_string()));
+                continue;
+            }
+        };
+        for n in names {
+            let Some(parsed) = SnapshotName::parse(&n) else {
+                continue;
+            };
+            let group = by_fs.entry(parsed.fs_id.clone()).or_default();
+            match group.iter_mut().find(|f| f.name == parsed) {
+                Some(f) => f.sources.push(s.label.clone()),
+                None => group.push(Found {
+                    name: parsed,
+                    sources: vec![s.label.clone()],
+                }),
+            }
+        }
+    }
+    for group in by_fs.values_mut() {
+        group.sort_by_key(|a| std::cmp::Reverse(a.name.at_ms));
+    }
+    (by_fs, problems)
+}
+
+/// 恢复的结果。
+#[derive(Clone, Debug)]
+pub struct Recovered {
+    pub name: SnapshotName,
+    /// 从哪个存储位置取回的。
+    pub source: String,
+    /// 更新的、没通过核对而跳过的：（名字，存储位置，原因）。
+    pub skipped: Vec<(String, String, String)>,
+}
+
+/// 从给出的存储位置里找这个文件系统（`fs_id`；不给时要求只有一个文件系统）最新的好快照，
+/// 写成 `target`（不能已存在）。从新到旧逐份试：取回到 `target` 旁边的临时文件，核对大小、
+/// 校验和、完整性和库里记的文件系统 id；同一份在几个存储位置上时一个不行试另一个。
+pub fn recover(
+    sources: &[Source],
+    fs_id: Option<&str>,
+    target: &Path,
+) -> Result<Recovered, String> {
+    if target.exists() {
+        return Err(format!("{} 已存在，不覆盖", target.display()));
+    }
+    let (by_fs, problems) = scan(sources);
+    let found = match fs_id {
+        Some(id) => by_fs
+            .get(&id.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("给出的存储位置里没有文件系统 {id} 的快照"))?,
+        None => match by_fs.len() {
+            0 => {
+                let why = if problems.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "（{}）",
+                        problems
+                            .iter()
+                            .map(|(l, r)| format!("{l}：{r}"))
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    )
+                };
+                return Err(format!("给出的存储位置里没有找到元数据库快照{why}"));
+            }
+            1 => by_fs.values().next().expect("刚看过有一个"),
+            _ => {
+                return Err(format!(
+                    "给出的存储位置里有 {} 个文件系统的快照：{}。请用 --fs 指定一个",
+                    by_fs.len(),
+                    by_fs
+                        .iter()
+                        .map(|(id, v)| format!(
+                            "{id}（最新的取于 {}）",
+                            format_time(v[0].name.at_ms)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ));
+            }
+        },
+    };
+    let mut skipped = Vec::new();
+    for f in found {
+        let name = f.name.format();
+        for label in &f.sources {
+            let Some(src) = sources.iter().find(|s| &s.label == label) else {
+                continue;
+            };
+            match fetch(src.store.as_ref(), &f.name, target) {
+                Ok(()) => {
+                    return Ok(Recovered {
+                        name: f.name.clone(),
+                        source: label.clone(),
+                        skipped,
+                    });
+                }
+                Err(why) => skipped.push((name.clone(), label.clone(), why)),
+            }
+        }
+    }
+    Err(format!(
+        "没有一份快照通过核对：{}",
+        skipped
+            .iter()
+            .map(|(n, l, r)| format!("{l} 上的 {n}：{r}"))
+            .collect::<Vec<_>>()
+            .join("；")
+    ))
+}
+
+/// 取回一份快照，核对之后放到 `target`（不覆盖）。
+fn fetch(store: &dyn ObjectStore, name: &SnapshotName, target: &Path) -> Result<(), String> {
+    let mut tmp_name = target.as_os_str().to_owned();
+    tmp_name.push(format!(
+        ".recover-{}",
+        &crate::util::hex(&crate::util::random16())[..12]
+    ));
+    let tmp = TempFile(PathBuf::from(tmp_name));
+    {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp.0)
+            .map_err(|e| format!("{}：{e}", tmp.0.display()))?;
+        store
+            .get_snapshot(&name.format(), &mut out)
+            .map_err(|e| format!("取不回来：{e}"))?;
+        out.sync_all().map_err(|e| e.to_string())?;
+    }
+    let (size, crc) = sum_file(&tmp.0).map_err(|e| e.to_string())?;
+    if size != name.size || crc != name.crc {
+        return Err("大小或校验和和名字里写的不一样".into());
+    }
+    Meta::verify(&tmp.0).map_err(|e| e.to_string())?;
+    let inside = {
+        let c = rusqlite::Connection::open_with_flags(
+            &tmp.0,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| e.to_string())?;
+        c.query_row("SELECT value FROM param WHERE key='fs_id'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| format!("库里没有文件系统 id：{e}"))?
+    };
+    if inside != name.fs_id {
+        return Err(format!("库里记的文件系统 id 是 {inside}，和名字里的不一样"));
+    }
+    // 硬链接：目标已存在时失败，不覆盖。
+    std::fs::hard_link(&tmp.0, target).map_err(|e| format!("{}：{e}", target.display()))?;
+    Ok(())
+}

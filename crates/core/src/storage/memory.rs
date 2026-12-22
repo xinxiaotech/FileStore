@@ -22,6 +22,11 @@ pub enum Op {
     Stat,
     Identity,
     Init,
+    /// 快照区的写入、读出、列出、删除。
+    PutSnapshot,
+    GetSnapshot,
+    ListSnapshots,
+    DeleteSnapshot,
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -37,6 +42,8 @@ fn default_limits() -> Limits {
 #[derive(Default)]
 struct State {
     objects: HashMap<ObjectId, Vec<u8>>,
+    /// 快照区。
+    snapshots: std::collections::BTreeMap<String, Vec<u8>>,
     used: u64,
     capacity: Option<u64>,
     identity: Option<LocationId>,
@@ -145,6 +152,21 @@ impl Control {
         let old = st
             .objects
             .insert(id, data.clone())
+            .map_or(0, |o| o.len() as u64);
+        st.used = st.used - old + data.len() as u64;
+    }
+
+    /// 快照区里的文件名。
+    pub fn snapshot_names(&self) -> Vec<String> {
+        self.disk.lock().snapshots.keys().cloned().collect()
+    }
+
+    /// 直接改写快照区里的一个文件（没有时放进去），用来模拟快照损坏或别处放进来的文件。
+    pub fn overwrite_snapshot(&self, name: &str, data: Vec<u8>) {
+        let mut st = self.disk.lock();
+        let old = st
+            .snapshots
+            .insert(name.to_string(), data.clone())
             .map_or(0, |o| o.len() as u64);
         st.used = st.used - old + data.len() as u64;
     }
@@ -349,6 +371,67 @@ impl ObjectStore for MemoryStore {
     fn close(&self) -> Result<(), StorageError> {
         self.closed.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn put_snapshot(
+        &self,
+        name: &str,
+        src: &mut dyn std::io::Read,
+        _len: u64,
+    ) -> Result<(), StorageError> {
+        let mut data = Vec::new();
+        src.read_to_end(&mut data)
+            .map_err(|e| StorageError::Transient(e.to_string()))?;
+        let mut st = self.enter(Op::PutSnapshot)?;
+        if st.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        if st.snapshots.contains_key(name) {
+            return Err(StorageError::AlreadyExists);
+        }
+        let len = data.len() as u64;
+        if st.capacity.is_some_and(|cap| st.used + len > cap) {
+            return Err(StorageError::NoSpace);
+        }
+        st.snapshots.insert(name.to_string(), data);
+        st.used += len;
+        Ok(())
+    }
+
+    fn get_snapshot(&self, name: &str, dst: &mut dyn std::io::Write) -> Result<u64, StorageError> {
+        let data = {
+            let st = self.enter(Op::GetSnapshot)?;
+            st.snapshots
+                .get(name)
+                .cloned()
+                .ok_or(StorageError::NotFound)?
+        };
+        dst.write_all(&data)
+            .map_err(|e| StorageError::Transient(e.to_string()))?;
+        Ok(data.len() as u64)
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<String>, StorageError> {
+        Ok(self
+            .enter(Op::ListSnapshots)?
+            .snapshots
+            .keys()
+            .cloned()
+            .collect())
+    }
+
+    fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
+        let mut st = self.enter(Op::DeleteSnapshot)?;
+        if st.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        match st.snapshots.remove(name) {
+            Some(data) => {
+                st.used -= data.len() as u64;
+                Ok(())
+            }
+            None => Err(StorageError::NotFound),
+        }
     }
 }
 

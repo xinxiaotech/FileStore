@@ -43,6 +43,8 @@ pub enum Kind {
     /// 对已有文件应用新文件规则：按用户确认过的改动给一个目录下的文件改标签。只由用户开始，
     /// 不经 [`execute`] 执行。
     ApplyRules,
+    /// 元数据库快照：取一份快照放到各存储位置（见 [`crate::snapshot`]）。
+    Snapshot,
 }
 
 impl Kind {
@@ -57,6 +59,7 @@ impl Kind {
             "periodic-check" => Kind::PeriodicCheck,
             "compact" => Kind::Compact,
             "apply-rules" => Kind::ApplyRules,
+            "snapshot" => Kind::Snapshot,
             _ => return None,
         })
     }
@@ -72,6 +75,7 @@ impl Kind {
             Kind::PeriodicCheck => "periodic-check",
             Kind::Compact => "compact",
             Kind::ApplyRules => "apply-rules",
+            Kind::Snapshot => "snapshot",
         }
     }
 
@@ -88,6 +92,7 @@ impl Kind {
             (Kind::PeriodicCheck, _) => "定期检查",
             (Kind::Compact, _) => "整理",
             (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
+            (Kind::Snapshot, _) => "元数据库快照",
         }
     }
 
@@ -112,6 +117,7 @@ impl Kind {
             Kind::Check | Kind::ResumeRepair | Kind::Recheck | Kind::PeriodicCheck => 3,
             Kind::Compact => 4,
             Kind::ApplyRules => 5,
+            Kind::Snapshot => 6,
         }
     }
 }
@@ -440,6 +446,7 @@ pub enum Report {
     PeriodicCheck(CheckReport),
     Compact(CompactReport),
     ApplyRules(crate::naming::ApplyReport),
+    Snapshot(crate::snapshot::SnapshotReport),
 }
 
 impl Report {
@@ -453,6 +460,7 @@ impl Report {
             Report::ResumeRepair(r) => r.cancelled,
             Report::Compact(r) => r.cancelled,
             Report::ApplyRules(r) => r.cancelled,
+            Report::Snapshot(r) => r.cancelled,
         }
     }
 
@@ -479,6 +487,8 @@ impl Report {
             Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
             Report::Compact(r) => r.compacted + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
+            // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
+            Report::Snapshot(_) => true,
         }
     }
 
@@ -499,6 +509,7 @@ impl Report {
         let cancelled = if self.cancelled() { "已取消，" } else { "" };
         match self {
             Report::ApplyRules(r) => r.message(),
+            Report::Snapshot(r) => r.message(),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
                 r.checked,
@@ -1341,6 +1352,7 @@ pub fn execute(
         Kind::Recheck => Report::Recheck(layer.recheck_suspects_with(&mut track)?),
         Kind::PeriodicCheck => Report::PeriodicCheck(layer.periodic_check_with(&mut track)?),
         Kind::Compact => Report::Compact(layer.compact_all_with(&mut track)?),
+        Kind::Snapshot => Report::Snapshot(crate::snapshot::take(layer, &mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }

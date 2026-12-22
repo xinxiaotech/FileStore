@@ -79,4 +79,49 @@ pub trait ObjectStore: Send + Sync {
 
     /// 释放所有资源，用于下线。
     fn close(&self) -> Result<(), StorageError>;
+
+    // ---- 快照区：和 object 分开、按名字存取整个文件，只放元数据库快照 ----
+    // 没有快照区的驱动用默认实现，返回“不支持”。名字由调用方保证合法（见 [`snapshot_name_ok`]）。
+
+    /// 把 `src` 读到底，写成快照区里名叫 `name` 的文件。只创建，不覆盖：已存在返回
+    /// [`StorageError::AlreadyExists`]。成功返回时文件完整、持久、可见；失败不留下残缺的文件。
+    /// `len` 是预计的字节数，只用来预先扣掉可用空间。
+    fn put_snapshot(
+        &self,
+        _name: &str,
+        _src: &mut dyn std::io::Read,
+        _len: u64,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported)
+    }
+
+    /// 把快照区里名叫 `name` 的文件整个写进 `dst`；不存在返回 [`StorageError::NotFound`]。
+    /// 返回写出的字节数。
+    fn get_snapshot(
+        &self,
+        _name: &str,
+        _dst: &mut dyn std::io::Write,
+    ) -> Result<u64, StorageError> {
+        Err(StorageError::Unsupported)
+    }
+
+    /// 快照区里所有文件的名字。
+    fn list_snapshots(&self) -> Result<Vec<String>, StorageError> {
+        Err(StorageError::Unsupported)
+    }
+
+    /// 删除快照区里名叫 `name` 的文件；不存在返回 [`StorageError::NotFound`]。
+    fn delete_snapshot(&self, _name: &str) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported)
+    }
+}
+
+/// 快照区里的名字是否合法：非空、不太长，只用字母、数字、`-`、`.`、`_`，不以 `.` 开头。
+pub fn snapshot_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }

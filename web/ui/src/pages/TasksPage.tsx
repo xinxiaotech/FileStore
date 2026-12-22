@@ -30,6 +30,12 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   compact: { name: '整理', desc: '看遍所有 tile，碎片化、相互遮蔽的 slice 达到触发条件的合并成完整的 object（刷出之后也会顺带整理刚写的 tile）', action: 'compact', unit: (d, t) => `已看 ${d} / ${t} 个 tile` },
   'apply-rules': { name: '对已有文件应用新文件规则', desc: '按新文件规则重算一个目录下已有的文件的标签，只改确认页里选中的；和列出时不同的文件跳过', unit: (d, t) => `已处理 ${d} / ${t} 个文件` },
+  snapshot: {
+    name: '元数据库快照',
+    desc: '取一份元数据库的一致快照，放到每个能接收新数据的存储位置，读回核对，再清理更早的快照',
+    unit: (d, t) => `已处理 ${d} / ${t} 个存储位置`,
+    auto: { name: '元数据库快照', desc: (every) => `常驻进程每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置` },
+  },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 

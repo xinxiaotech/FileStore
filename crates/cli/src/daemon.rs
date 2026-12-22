@@ -356,6 +356,7 @@ pub(crate) fn start_daemon(
                 Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
                     Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
                 }
+                Event::Snapshot(r) => Some(r.message()),
                 Event::Failed(m) => Some(format!("后台任务出错：{m}")),
                 _ => None,
             };

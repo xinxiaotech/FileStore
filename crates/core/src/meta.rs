@@ -352,18 +352,20 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
 
 pub struct Meta {
     conn: Mutex<Connection>,
+    /// 元数据库文件的路径；内存里的是 `None`。取快照时另开只读连接要用。
+    path: Option<std::path::PathBuf>,
 }
 
 impl Meta {
     pub fn open_memory() -> Result<Self, DataError> {
-        Self::setup(Connection::open_in_memory()?)
+        Self::setup(Connection::open_in_memory()?, None)
     }
 
     pub fn open(path: &Path) -> Result<Self, DataError> {
-        Self::setup(Connection::open(path)?)
+        Self::setup(Connection::open(path)?, Some(path.to_path_buf()))
     }
 
-    fn setup(mut conn: Connection) -> Result<Self, DataError> {
+    fn setup(mut conn: Connection, path: Option<std::path::PathBuf>) -> Result<Self, DataError> {
         // 内存数据库不支持 WAL，这条对它是空操作。
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
@@ -381,7 +383,95 @@ impl Meta {
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path,
         })
+    }
+
+    /// 把元数据库的一致快照写到 `dest`（不能已存在），并做完整性检查。文件里的元数据库另开一个
+    /// 只读连接，在一个读事务里整个写出去（`VACUUM INTO`），读写照常进行、不用等它；内存里的
+    /// 只能在写连接上做，期间别的操作等着。失败时删掉写了一半的 `dest`。
+    pub fn snapshot_to(&self, dest: &Path) -> Result<(), DataError> {
+        if dest.exists() {
+            return Err(DataError::Meta(format!(
+                "{} 已存在，不覆盖",
+                dest.display()
+            )));
+        }
+        let result = (|| {
+            let target = dest
+                .to_str()
+                .ok_or_else(|| DataError::Meta(format!("路径不是 UTF-8：{}", dest.display())))?;
+            match &self.path {
+                Some(path) => {
+                    let c = Connection::open_with_flags(
+                        path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )?;
+                    c.busy_timeout(std::time::Duration::from_secs(30))?;
+                    c.execute("VACUUM INTO ?1", [target])?;
+                }
+                None => {
+                    self.with(|c| Ok(c.execute("VACUUM INTO ?1", [target])?))?;
+                }
+            }
+            let out =
+                Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let check: String = out.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if check != "ok" {
+                return Err(DataError::Meta(format!("快照没有通过完整性检查：{check}")));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        result
+    }
+
+    /// 元数据库文件的路径；内存里的是 `None`。
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 文件系统 id：创建文件系统时生成的 128 位随机数，写成 32 个十六进制字符。快照的名字带着它。
+    /// 较早创建、还没有它的元数据库在这里补上。
+    pub fn fs_id(&self) -> Result<String, DataError> {
+        if let Some(id) = self
+            .param("fs_id")?
+            .filter(|v| crate::util::parse_hex16(v).is_some())
+        {
+            return Ok(id);
+        }
+        let id = crate::util::hex(&crate::util::random16());
+        self.with(|c| {
+            // 只在还没有（或者读不懂）时写，两个调用同时补时以先写下的为准。
+            c.execute(
+                "INSERT INTO param(key, value) VALUES('fs_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                 WHERE length(param.value) != 32",
+                params![id],
+            )?;
+            Ok(())
+        })?;
+        self.param("fs_id")?
+            .ok_or_else(|| DataError::Meta("记不下文件系统 id".into()))
+    }
+
+    /// 读一个文件系统设置（`param` 表）。同一个库里别的模块（快照的设置）用。
+    pub(crate) fn get_param(&self, key: &str) -> Result<Option<String>, DataError> {
+        self.param(key)
+    }
+
+    /// 写一个文件系统设置；`None` 删掉它。
+    pub(crate) fn put_param(&self, key: &str, value: Option<&str>) -> Result<(), DataError> {
+        match value {
+            Some(v) => self.set_param(key, v),
+            None => self.with(|c| {
+                c.execute("DELETE FROM param WHERE key=?1", [key])?;
+                Ok(())
+            }),
+        }
     }
 
     /// 把元数据库的一致快照写到 `dest`（不能已存在）。可以在使用中进行：
@@ -453,7 +543,9 @@ impl Meta {
                 return Err(DataError::Meta("参数已经初始化".into()));
             }
             Ok(())
-        })
+        })?;
+        // 文件系统 id 也在创建时定下。
+        self.fs_id().map(|_| ())
     }
 
     fn param(&self, key: &str) -> Result<Option<String>, DataError> {

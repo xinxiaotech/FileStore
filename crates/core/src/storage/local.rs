@@ -7,6 +7,7 @@
 //!   .lock                      独占锁文件
 //!   incoming/                  写入中、尚未放到最终位置的文件
 //!   object/ab/<object_id>      object 文件
+//!   metadata/<名字>            快照区：元数据库快照
 //! ```
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -537,9 +538,126 @@ impl ObjectStore for LocalStore {
         }
         Ok(())
     }
+
+    fn put_snapshot(&self, name: &str, src: &mut dyn Read, _len: u64) -> Result<(), StorageError> {
+        self.guard()?;
+        let target = self.snapshot_path(name)?;
+        let incoming = self.root.join("incoming");
+        make_dir(&incoming).map_err(|e| classify(&e))?;
+        let tmp = incoming.join(format!("snapshot.{}", &hex(&random16())[..8]));
+        let written = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .private()
+                .open(&tmp)?;
+            io::copy(src, &mut f)?;
+            f.sync_all()
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(classify(&e));
+        }
+        let parent = target.parent().expect("快照路径总有父目录");
+        if let Err(e) = make_dir(parent) {
+            let _ = fs::remove_file(&tmp);
+            return Err(classify(&e));
+        }
+        let placed = self.place_new(&tmp, &target);
+        match placed {
+            Ok(()) => sync_dir(parent).map_err(|e| classify(&e)),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    Err(StorageError::AlreadyExists)
+                } else {
+                    Err(classify(&e))
+                }
+            }
+        }
+    }
+
+    fn get_snapshot(&self, name: &str, dst: &mut dyn Write) -> Result<u64, StorageError> {
+        self.guard()?;
+        let mut f = match File::open(self.snapshot_path(name)?) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.guard_root_present()?;
+                return Err(StorageError::NotFound);
+            }
+            Err(e) => return Err(classify(&e)),
+        };
+        // 读出的错误按存储位置的问题分类；写不进 `dst` 是调用方那一侧的问题，也只能这样报。
+        io::copy(&mut f, dst).map_err(|e| classify(&e))
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<String>, StorageError> {
+        self.guard()?;
+        let entries = match fs::read_dir(self.root.join("metadata")) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.guard_root_present()?;
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(classify(&e)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| classify(&e))?;
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && let Some(n) = entry.file_name().to_str()
+                && super::snapshot_name_ok(n)
+            {
+                names.push(n.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
+        self.guard()?;
+        match fs::remove_file(self.snapshot_path(name)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.guard_root_present()?;
+                Err(StorageError::NotFound)
+            }
+            Err(e) => Err(classify(&e)),
+        }
+    }
 }
 
 impl LocalStore {
+    /// 快照区里名叫 `name` 的文件的路径；名字不合法时拒绝，免得写到快照区外面。
+    fn snapshot_path(&self, name: &str) -> Result<PathBuf, StorageError> {
+        if !super::snapshot_name_ok(name) {
+            return Err(StorageError::NeedsAttention(format!(
+                "快照的名字不合法：{name}"
+            )));
+        }
+        Ok(self.root.join("metadata").join(name))
+    }
+
+    /// 把写好的临时文件放到 `target`，目标已存在则失败（错误种类是已存在），不覆盖。
+    fn place_new(&self, tmp: &Path, target: &Path) -> io::Result<()> {
+        match self.link {
+            LinkMode::HardLink => {
+                fs::hard_link(tmp, target)?;
+                let _ = fs::remove_file(tmp);
+                Ok(())
+            }
+            LinkMode::Rename => {
+                let _serial = self.place.lock().unwrap();
+                if target.exists() {
+                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                } else {
+                    fs::rename(tmp, target)
+                }
+            }
+        }
+    }
+
     fn guard_root_present(&self) -> Result<(), StorageError> {
         if self.root.is_dir() {
             Ok(())
@@ -575,6 +693,52 @@ mod tests {
         let store = open(dir.path(), &[]).unwrap();
         store.init(lid(1)).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn the_snapshot_area_is_separate_from_objects_and_never_overwrites() {
+        for link in ["hardlink", "rename"] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = open(dir.path(), &[("link", link)]).unwrap();
+            s.init(lid(1)).unwrap();
+            assert!(s.list_snapshots().unwrap().is_empty());
+            let big = vec![7u8; 3 * 1024 * 1024 + 5];
+            s.put_snapshot("fs-a.db", &mut &big[..], big.len() as u64)
+                .unwrap();
+            assert_eq!(
+                s.put_snapshot("fs-a.db", &mut &b"other"[..], 5),
+                Err(StorageError::AlreadyExists)
+            );
+            let mut back = Vec::new();
+            assert_eq!(
+                s.get_snapshot("fs-a.db", &mut back).unwrap(),
+                big.len() as u64
+            );
+            assert_eq!(back, big);
+            assert!(dir.path().join("metadata").join("fs-a.db").is_file());
+            // 不留临时文件，object 目录里没有它。
+            assert_eq!(
+                fs::read_dir(dir.path().join("incoming")).unwrap().count(),
+                0
+            );
+            assert!(!dir.path().join("object").join("fs-a.db").exists());
+            // 快照区里别的东西：目录和读不懂的名字不列出。
+            fs::create_dir(dir.path().join("metadata").join("sub")).unwrap();
+            fs::write(dir.path().join("metadata").join(".hidden"), b"x").unwrap();
+            assert_eq!(s.list_snapshots().unwrap(), ["fs-a.db"]);
+            // 不合法的名字不能逃出快照区。
+            assert!(matches!(
+                s.put_snapshot("../escape", &mut &b"x"[..], 1),
+                Err(StorageError::NeedsAttention(_))
+            ));
+            assert!(!dir.path().join("escape").exists());
+            s.delete_snapshot("fs-a.db").unwrap();
+            assert_eq!(s.delete_snapshot("fs-a.db"), Err(StorageError::NotFound));
+            assert_eq!(
+                s.get_snapshot("fs-a.db", &mut Vec::new()),
+                Err(StorageError::NotFound)
+            );
+        }
     }
 
     #[test]

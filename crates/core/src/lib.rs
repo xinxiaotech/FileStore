@@ -12,6 +12,7 @@ pub mod placement;
 pub mod policy_preview;
 pub mod policy_store;
 pub mod reserve;
+pub mod snapshot;
 pub mod storage;
 pub mod tasks;
 mod util;
