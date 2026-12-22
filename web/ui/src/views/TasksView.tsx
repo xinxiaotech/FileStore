@@ -1,7 +1,7 @@
-import { useId, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { dateTime, size, span } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery } from '../model/location'
-import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type TasksData } from '../model/tasks'
+import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type RecoveryHold, type TasksData } from '../model/tasks'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 
 export interface TasksViewProps {
@@ -20,6 +20,8 @@ export interface TasksViewProps {
   onDeleteQuarantined: (which: string[] | 'all') => void
   /** 自动修复因大量丢失暂停后，用户确认照常修复这个存储位置。 */
   onResumeRepair: (location: string) => void
+  /** 不等没查全的存储位置，解除恢复保护（确认对话框由调用方弹出）。 */
+  onLiftHold: () => void
   onBoost: (level: BoostLevel) => void
   /** 打开一个文件的详情（受影响的文件）。 */
   onOpenFile: (path: string) => void
@@ -34,7 +36,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 ]
 
 
-export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onLiftHold, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
@@ -51,6 +53,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
         {run('compact', '整理')}
       </PageHead>
       <div className="stack">
+        {d.recoveryHold && <RecoveryHoldCard hold={d.recoveryHold} now={now} checking={d.checking} onCheck={run('check', '现在检查')} onLift={onLiftHold} />}
         <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>{running.length > 0 && running.every((t) => t.paused) ? '全部继续' : '全部暂停'}</button>}>
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
@@ -421,6 +424,49 @@ export function ShortenGraceDialog(p: { graceMinutes: number; onCancel: () => vo
       </div>
       <Note kind="bad">宽限期内的旧数据可能还有读者在读。提前删掉，正在读这些数据的程序会读失败；重新打开文件后可以再读，不会丢数据。</Note>
       <Check label="我知道正在读的文件可能会读失败" checked={ok} onChange={setOk} />
+    </Dialog>
+  )
+}
+
+/** 恢复保护的卡片：为什么保护着、检查到哪一步了、还在等哪些存储位置、怎样结束。 */
+function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: RecoveryHold; now: number; checking?: boolean; onCheck: ReactNode; onLift: () => void }) {
+  const from = h.origin === 'snapshot' ? '快照' : '备份'
+  return (
+    <Card title="恢复保护" right={<Chip kind="warn">不删除文件、不移除副本</Chip>}>
+      <div className="stack" style={{ gap: 10 }}>
+        <span>{`元数据库在 ${dateTime(h.since)}（${span(Math.max(0, now - h.since))}前）从${from}恢复${h.dataAt != null ? `，快照取于 ${dateTime(h.dataAt)}` : ''}。那之后副本可能搬过家，它记着的不一定对：完整性检查查过全部存储位置之前，不回收、不淘汰缓存、不移除多余的副本、不删除被隔离的副本；读写和复制照常。`}</span>
+        {h.checkedAt == null ? (
+          <Note kind="info">{checking ? '正在检查，进度在下面的“后台任务”里。查过全部存储位置就自动解除。' : '恢复之后的检查还没有做完过。常驻进程会自己开始；取消了的话过一小时再试，也可以现在检查。请先把所有的存储位置都接上。'}</Note>
+        ) : (
+          <Note kind="warn">
+            <b>{`这些存储位置没有查全：${h.missing.join('、')}。`}</b>
+            {`上次检查（${span(Math.max(0, now - h.checkedAt))}前）时它们没有接入、离线，或者有副本读不出来。${checking ? '现在正在再检查一次。' : '接上之后会自己再检查一次（启动时没接上的，要重新启动常驻进程）。'}确定不等它们了，可以解除恢复保护。`}
+          </Note>
+        )}
+        <div className="row">
+          {!checking && onCheck}
+          {h.checkedAt != null && <button type="button" className="btn" onClick={onLift}>不等它们，解除保护</button>}
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+/** 确认解除恢复保护：说明之后会照常删除，没查全的存储位置上的东西元数据库不知道。 */
+export function LiftRecoveryHoldDialog(p: { missing: string[]; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
+  return (
+    <Dialog
+      title="解除恢复保护"
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn danger-fill" disabled={p.busy} onClick={p.onConfirm}>{p.busy ? '正在解除…' : '解除'}</button>
+        </>
+      }
+    >
+      <span>{`不再等 ${p.missing.join('、')}，照常回收、淘汰缓存、移除多余的副本。`}</span>
+      <Note kind="warn">如果有数据只在这些存储位置上（快照或备份之后搬过去的），元数据库不知道它在那里，相关的文件会读不出来；别处记着的旧副本也可能被当成多余的移除。能接上的话，先接上再检查一次。</Note>
+      {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
   )
 }

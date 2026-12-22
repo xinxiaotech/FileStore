@@ -9,7 +9,7 @@ import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsFore
 import { settingsData, settingsRemote, settingsUnnamed, snapshotInfo } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog, SnapshotSettingsDialog } from '../views/SettingsView'
-import { periodicOff, periodicRunning, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
+import { periodicOff, periodicRunning, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksRecovered, tasksRecoveredWaiting, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
 import { CheckEveryDialog, EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
 import { deleteDir, deleteEmptyDir, deleteFile, downloadOffline, uploadConflicts, uploadsBusy, uploadsDone } from '../fixtures/fileOps'
@@ -18,7 +18,7 @@ import { NotImplementedHost, notImplemented } from '../components/notImplemented
 import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { ServerDirDialog } from '../views/ServerDirDialog'
 import { summarize } from '../model/tasks'
-import { DeleteQuarantinedDialog, PeriodicCheckDialog, ShortenGraceDialog, TaskLimitDialog } from '../views/TasksView'
+import { DeleteQuarantinedDialog, LiftRecoveryHoldDialog, PeriodicCheckDialog, ShortenGraceDialog, TaskLimitDialog } from '../views/TasksView'
 import { EditFileTagsDialog, NewFileRulesDialog, ReattachRulesDialog } from '../views/FileTagDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
@@ -174,6 +174,9 @@ const stories: Story[] = [
   { id: 'task-idle', group: '任务与维护', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
   { id: 'task-loss', group: '任务与维护', title: '检查发现丢失', desc: '5 份副本有问题：3 份已自动修复（隔离）；另外 2 个 object 没有好副本，已丢失，记录不动。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
   { id: 'task-paused', group: '任务与维护', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查、修好后重新检查；确认真的丢了再点“照常修复”。一次丢失至少 10 份、并且不少于这个存储位置这次核对的副本的 5% 算大量。', el: <TasksStory data={tasksPaused} /> },
+  { id: 'task-recovered', group: '任务与维护', title: '元数据库刚恢复，检查还没做完', desc: '恢复保护：做完之前不删除任何文件、不移除任何副本；检查正在进行时不显示“现在检查”。', el: <TasksStory data={{ ...tasksRecovered, checking: true, running: tasksChecking.running }} /> },
+  { id: 'task-recovered-waiting', group: '任务与维护', title: '恢复之后有存储位置没查全', desc: '保护还在，写出在等哪些存储位置；可以再检查，或者确认之后解除。', el: <TasksStory data={tasksRecoveredWaiting} /> },
+  { id: 'dlg-lift-hold', group: '任务与维护', title: '确认解除恢复保护', desc: '说明解除之后的后果。', bare: true, el: <LiftRecoveryHoldDialog missing={['usb-a', 'archive']} onCancel={noop} onConfirm={noop} /> },
   { id: 'task-paused-corrupt-only', group: '任务与维护', title: '自动修复暂停着，只剩损坏的副本', desc: '暂停时丢失的副本后来都没有记录了（比如文件被删除），暂停的存储位置上只剩暂缓修复的损坏副本：不再说“一次丢失了 0 份”，说明为什么还暂停着、怎样解除。', el: <TasksStory data={tasksPausedCorruptOnly} /> },
   { id: 'task-boost', group: '任务与维护', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
   { id: 'task-periodic-running', group: '任务与维护', title: '一轮定期检查正在进行', desc: '定期检查的卡片说这一轮正在核对、下一轮在它结束之后，不说“已经到期”，也不把它正在读的当成下一轮要读的。', el: <TasksStory data={{ ...tasksBackend, running: [...(tasksBackend.running ?? []), { id: '12', name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', percent: 36, state: '已核对 840 / 2,310 份副本', paused: false, cancellable: true }], periodic: periodicRunning }} /> },

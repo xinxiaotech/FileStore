@@ -695,6 +695,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/quarantine" => quarantine_api::list(svc),
         "/api/quarantine/delete" => quarantine_api::delete(svc, req),
         "/api/repair/resume" => repair_api::resume(svc, req),
+        "/api/recovery-hold/lift" => repair_api::lift_hold(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tags" => files_api::set_tags(svc, req),
@@ -885,6 +886,11 @@ fn status(svc: &Services) -> Response {
             (
                 "repair_paused",
                 repair_api::paused_json(svc).unwrap_or_else(|_| "[]".into()),
+            ),
+            // 元数据库恢复之后的恢复保护；没有是 null。
+            (
+                "recovery_hold",
+                repair_api::hold_json(svc).unwrap_or_else(|_| "null".into()),
             ),
         ]),
     )

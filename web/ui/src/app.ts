@@ -51,6 +51,15 @@ export function checkAttention(status: Status): AttentionItem[] {
   if (c && c.lostObjectCount > 0) {
     out.push({ level: 'bad', title: `上次检查发现 ${c.lostObjectCount.toLocaleString()} 个 object 没有好副本`, detail: '它们的副本都损坏或丢失，这部分数据读不出来，要从备份找回。', action })
   }
+  const h = status.recoveryHold
+  if (h) {
+    const from = h.origin === 'snapshot' ? '快照' : '备份'
+    out.push(
+      h.checkedAt == null
+        ? { level: 'warn', title: `元数据库是从${from}恢复的，恢复之后的检查还没有做完`, detail: '做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。常驻进程会自己做这次检查，把所有的存储位置都接上。', action }
+        : { level: 'warn', title: `恢复保护还在：${h.missing.join('、')} 没有查全`, detail: `元数据库是从${from}恢复的，那之后可能有副本搬到了没查全的存储位置上，所以仍然不删除任何 object 文件、不移除任何副本。接上它们会再检查一次；确定不等它们了，在任务页解除。`, action },
+    )
+  }
   for (const p of status.repairPaused) {
     out.push({ level: 'warn', title: `${p.location} 一次丢失了大量副本，已暂停对它的自动修复`, detail: `它上面 ${(p.missing + p.corrupt).toLocaleString()} 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页照常修复。`, action })
   }

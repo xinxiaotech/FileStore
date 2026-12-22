@@ -239,3 +239,6 @@ export const getPeriodic = async () => toPeriodic(await get<ApiPeriodic>('/api/p
 /** 设置文件系统级的定期检查周期；null 是去掉设置，用内置默认。 */
 export const setPeriodic = async (setting: CheckEvery | null) =>
   toPeriodic(await post<ApiPeriodic>('/api/periodic-check', setting == null ? { builtin: true } : { every: checkEveryQuery(setting) }))
+
+/** 解除恢复保护，不等没查全的存储位置。恢复之后还没有做完过检查时服务端拒绝。 */
+export const liftRecoveryHold = () => post('/api/recovery-hold/lift')

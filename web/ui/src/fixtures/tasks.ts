@@ -53,7 +53,7 @@ export const periodicOff: PeriodicCheckInfo = {
 export const periodicRunning: PeriodicCheckInfo = { ...periodicNormal, nextAt: NOW - 3600_000, running: { done: 840, total: 2_310 } }
 
 /** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
-type FullTasks = Required<Omit<TasksData, 'quarantineTotal'>>
+type FullTasks = Required<Omit<TasksData, 'quarantineTotal' | 'recoveryHold' | 'checking'>> & Pick<TasksData, 'recoveryHold' | 'checking'>
 
 export const tasksBusy: FullTasks = {
   running: [
@@ -189,6 +189,18 @@ export const tasksPaused: FullTasks = {
   ...tasksIdle,
   check: { ...tasksIdle.check, good: 522_341, missing: 12_480, at: NOW - 3600_000 },
   repairPaused: [{ location: '网盘', missing: 12_480, corrupt: 0 }],
+}
+
+/** 元数据库刚从快照恢复，自己开始的检查还没做完。 */
+export const tasksRecovered: FullTasks = {
+  ...tasksIdle,
+  recoveryHold: { since: NOW - 4 * 60_000, origin: 'snapshot', dataAt: NOW - 5 * 3600_000, checkedAt: null, missing: [] },
+}
+
+/** 恢复之后的检查做完了，但有一块盘没接上。 */
+export const tasksRecoveredWaiting: FullTasks = {
+  ...tasksIdle,
+  recoveryHold: { since: NOW - 26 * 3600_000, origin: 'backup', dataAt: null, checkedAt: NOW - 20 * 3600_000, missing: ['usb-a', 'archive'] },
 }
 
 /** 网盘暂停时丢失的副本都已经没有记录了（文件被删除），只剩 3 份暂缓修复的损坏副本。 */

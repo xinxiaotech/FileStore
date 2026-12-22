@@ -1,5 +1,6 @@
 import { get } from '../api'
 import { span } from '../format'
+import type { RecoveryHold } from '../model/tasks'
 import type { LastCheckInfo, RepairPauseInfo } from './tasks'
 
 /** 常驻进程和文件系统的整体状态（`/api/status`）。 */
@@ -46,6 +47,8 @@ export interface Status {
   quarantinedCount: number
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPauseInfo[]
+  /** 恢复保护；没有是 null。 */
+  recoveryHold: RecoveryHold | null
 }
 
 export const getStatus = () => get<Status>('/api/status')
