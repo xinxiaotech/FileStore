@@ -48,7 +48,7 @@ export const ssd: LocationInfo = {
   // 写缓存里还没有持久副本的 1.8 GiB（受保护的缓存副本，算唯一副本）。
   uniqueBytes: 1.8 * GiB,
   uniqueFileCount: 4,
-  matched: matchedRequirements({ media: 'ssd', disk: 'nvme0' }),
+  matched: matchedRequirements('a1d0…53be', { media: 'ssd', disk: 'nvme0' }),
 }
 
 export const seagate: LocationInfo = {
@@ -67,7 +67,7 @@ export const seagate: LocationInfo = {
   // WD-8T 离线这 3 天里写入的：另一块可用的机械硬盘只有它（旧盘在排空），第二份要等。
   uniqueBytes: 6.4 * GiB,
   uniqueFileCount: 1_204,
-  matched: matchedRequirements({ media: 'hdd', disk: 'usb1' }),
+  matched: matchedRequirements('21b7…0d44', { media: 'hdd', disk: 'usb1' }),
 }
 
 export const wd8t: LocationInfo = {
@@ -87,7 +87,7 @@ export const wd8t: LocationInfo = {
   // 4 天前导入的原片：第二份还没复制完，它就离线了。
   uniqueBytes: 4.2 * GiB,
   uniqueFileCount: 612,
-  matched: matchedRequirements({ media: 'hdd', disk: 'usb2' }),
+  matched: matchedRequirements('8f3c…a91e', { media: 'hdd', disk: 'usb2' }),
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
     { at: ago(6 * DAY), text: '离线 → 在线（用户上线）' },
@@ -119,7 +119,7 @@ export const cloud: LocationInfo = {
   checkDue: { count: 310, bytes: 6 * GiB },
   objectCount: 32_183,
   bytes: 220 * GiB,
-  matched: matchedRequirements({ media: 'cloud' }),
+  matched: matchedRequirements('c04e…77f2', { media: 'cloud' }),
   lastError: '登录已过期',
   history: [{ at: ago(2 * HOUR), text: '在线 → 需要处理（登录已过期）' }],
 }
@@ -136,6 +136,7 @@ export const oldDisk: LocationInfo = {
   drainFallback: true,
   drainProtected: { count: 0, bytes: 0 },
   drainUnplaced: { count: 0, bytes: 0 },
+  drainUnreachable: { count: 0, bytes: 0, at: [] },
   // 搬不了的 15 GiB 另一份在 Seagate 上，新的一份要放到别的盘，只剩离线的 WD-8T。
   tasks: ['排空：40 MiB/s，能搬的还剩 18 GiB，约 8 分', '另有 15 GiB 搬不了：要放到 Seagate 以外的机械硬盘，现在只有离线的外置盘 WD-8T。让它上线，或启用新的机械硬盘。'],
   total: 500 * GiB,
@@ -143,7 +144,7 @@ export const oldDisk: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 12_580,
   bytes: 86 * GiB,
-  matched: matchedRequirements({ media: 'hdd', disk: 'sdb' }),
+  matched: matchedRequirements('5be9…1c30', { media: 'hdd', disk: 'sdb' }),
 }
 
 /** 排空时没有允许用备用存储位置的旧盘：别的都搬走了，保底份数需要、别处放不下的那些留着，排空停在这里。 */
@@ -169,6 +170,24 @@ export const oldDiskUnplaced: LocationInfo = {
   free: 465 * GiB,
 }
 
+/** 被点名的旧盘：预期位置只点名了它，没有别的存储位置可选，不改设置就搬不走。 */
+export const oldDiskNamed: LocationInfo = {
+  ...oldDiskUnplaced,
+  drainUnplaced: { count: 1_870, bytes: 15 * GiB, namedCount: 1_870, namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] },
+  namedBy: ['副本要求 归档（第 3 条 · 预期位置）', '备用存储位置'],
+}
+
+/** 等别的存储位置上线的旧盘：别处的份数够了，但其中一份在离线的 WD-8T 上，它上线之前这里的先留着。 */
+export const oldDiskWaiting: LocationInfo = {
+  ...oldDisk,
+  progress: { label: '还有 1,870 份副本没搬走（其中 1,870 份等 外置盘 WD-8T 上线）', percent: 85 },
+  drainUnreachable: { count: 1_870, bytes: 15 * GiB, at: ['外置盘 WD-8T'] },
+  tasks: [],
+  objectCount: 1_870,
+  bytes: 15 * GiB,
+  free: 465 * GiB,
+}
+
 /** 排空完成的旧盘：没有副本了，可以移除。 */
 export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, uniqueBytes: 0, uniqueFileCount: 0, free: 480 * GiB }
 
@@ -185,7 +204,7 @@ export const fresh: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 0,
   bytes: 0,
-  matched: matchedRequirements({ media: 'hdd', disk: 'usb3' }),
+  matched: matchedRequirements('f7a2…09d1', { media: 'hdd', disk: 'usb3' }),
 }
 
 /** 几块盘都正常，也没有触到保留空间。 */

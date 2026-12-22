@@ -7,6 +7,8 @@ import type { Reserve, SizeUnit } from '../model/units'
 export interface ApiLocation {
   id: string
   name: string
+  /** 点名它的设置，例如“副本要求 异地（第 2 条 · 预期位置）”“备用存储位置”；设置读不出来时为 null。 */
+  namedBy: string[] | null
   driver: string
   desired: Exclude<DesiredState, 'pending'>
   /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
@@ -17,6 +19,13 @@ export interface ApiLocation {
   /** 排空中：这里预期位置放不下的副本的份数和字节数，排空等着它们；不在排空时为 null。 */
   unplacedCount: number | null
   unplacedBytes: number | null
+  /** 其中因为设置点名了它、又没有别的存储位置可选才放不下的份数，和是哪些设置；不在排空时为 null。 */
+  unplacedNamedCount: number | null
+  unplacedNamedBy: string[] | null
+  /** 排空中：别处的份数够了、但有的在读不到的存储位置上，因此先留着的副本的份数和字节数，和等哪些存储位置上线；不在排空时为 null。 */
+  unreachableCount: number | null
+  unreachableBytes: number | null
+  unreachableAt: string[] | null
   tags: Record<string, string>
   online: boolean
   /** 启动时接入成功了没有；没有接入的当作离线，原因在 error 里。 */
@@ -93,13 +102,16 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
   const draining = l.desired === 'drained' && l.replicaCount > 0
   const protectedCount = l.protectedCount ?? 0
   const unplacedCount = l.unplacedCount ?? 0
+  const unreachableCount = l.unreachableCount ?? 0
   const waiting = [
     unplacedCount > 0 ? `${unplacedCount.toLocaleString()} 份预期位置放不下` : '',
+    unreachableCount > 0 ? `${unreachableCount.toLocaleString()} 份等 ${l.unreachableAt?.join('、')} 上线` : '',
     protectedCount > 0 ? `${protectedCount.toLocaleString()} 份为保底份数留着` : '',
   ].filter(Boolean).join('，')
   return {
     id: l.id,
     name: l.name,
+    namedBy: l.namedBy ?? undefined,
     driver: l.driver,
     tags: l.tags,
     desired: l.desired,
@@ -107,7 +119,8 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     drainFallback: l.drainFallback ?? undefined,
     drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
-    drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0 },
+    drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0, namedCount: l.unplacedNamedCount ?? 0, namedBy: l.unplacedNamedBy ?? [] },
+    drainUnreachable: l.unreachableCount == null ? undefined : { count: l.unreachableCount, bytes: l.unreachableBytes ?? 0, at: l.unreachableAt ?? [] },
     total: l.total,
     free: l.free,
     reserve: l.reserve > 0 ? l.reserve : null,
@@ -214,9 +227,10 @@ export const getUsage = (name: string) => get<LocationUsage>('/api/location/usag
 
 /**
  * 移除存储位置的记录（不动里面的文件）。这里被隔离的副本不挡移除，记录一并丢掉、文件留在原处（quarantined 是份数）；
- * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数。
+ * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数；namedBy 是还点名它的设置，从此显示“已移除的存储位置”。
+ * 不是 force 时，还有设置点名它就拒绝。
  */
-export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number }>('/api/location/remove', { name, force })
+export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number; namedBy: string[] }>('/api/location/remove', { name, force })
 
 /** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
 export const setLocationReserve = (name: string, setting: Reserve | null) =>

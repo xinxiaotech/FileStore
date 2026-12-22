@@ -1,17 +1,18 @@
 import { useEffect, useState } from 'react'
 import { ApiError, errorText } from '../api'
-import { getPolicy, previewChange, saveChange, type ApiParts, type ApiPolicy, type ApiPreview, type PolicyChange } from '../api/policy'
+import { getPolicy, previewChange, saveChange, type ApiNamed, type ApiParts, type ApiPolicy, type ApiPreview, type PolicyChange } from '../api/policy'
 import { useApp } from '../app'
 import { attachRules, deleteRules, listRules } from '../api/rules'
 import { listDir } from '../api/files'
 import { Overlay } from '../components/Overlay'
 import { size } from '../format'
 import { useLoad } from '../hooks'
-import type { LocationInfo } from '../model/location'
-import type { BindingDraft, BindingRow, DraftNote, FsLevelParts, FsLevelSettings, PendingChange, PolicyParts, PolicyPreview, ReplicaRequirement } from '../model/policy'
+import { DESIRED_LABEL, OBSERVED_LABEL, type LocationInfo } from '../model/location'
+import { laterText, type BindingDraft, type BindingRow, type DraftNote, type FsLevelParts, type FsLevelSettings, type NamedLocation, type PendingChange, type PolicyParts, type PolicyPreview, type ReplicaRequirement } from '../model/policy'
 import { tagsText } from '../model/tag'
 import { durationText, type Duration } from '../model/units'
 import { LoadFailed, Loading } from '../views/parts'
+import type { PickableLocation } from '../views/LocationSelector'
 import { PolicyView, type RequirementPart } from '../views/PolicyView'
 import { ReattachRulesDialog } from '../views/FileTagDialogs'
 import type { NewFileRules } from '../model/policy'
@@ -74,8 +75,20 @@ function matching(selector: string, locations: LocationInfo[]): string[] {
   return locations.filter((l) => conditions.every((c) => l.tags[c![0]] === c![1])).map((l) => l.name)
 }
 
+/** 接口里点名的存储位置 → 界面的形状；按标签时不给。 */
+const toNamed = (named: ApiNamed[] | null): NamedLocation[] | undefined => named?.map((x) => ({ id: x.id, name: x.name }))
+
+/** 点名时可以勾选的存储位置，不是正常使用着的注明状态。 */
+const pickable = (l: LocationInfo): PickableLocation => {
+  const note = [l.desired !== 'enabled' && DESIRED_LABEL[l.desired], l.observed !== 'online' && l.desired !== 'offline' && OBSERVED_LABEL[l.observed]].filter(Boolean).join('，')
+  return { id: l.id, name: l.name, note: note || undefined }
+}
+
+/** 点名的里面还在的存储位置的名字。 */
+const present = (named: NamedLocation[], locations: LocationInfo[]) => locations.filter((l) => named.some((x) => x.id === l.id)).map((l) => l.name)
+
 /** 编辑区的初值：没有给出的部分开关关着。 */
-function toDraft(p: ApiParts, condition: BindingDraft['condition'], fallback: string, name: (id: number) => string): BindingDraft {
+function toDraft(p: ApiParts, condition: BindingDraft['condition'], fallback: { selector: string; named?: NamedLocation[] }, name: (id: number) => string): BindingDraft {
   return {
     condition,
     setPlacement: p.expectedPlacement != null,
@@ -94,9 +107,12 @@ function toDraft(p: ApiParts, condition: BindingDraft['condition'], fallback: st
     objectMax: { value: null, unit: 'MiB' },
     compress: false,
     encrypt: false,
-    fallback,
+    fallback: fallback.selector,
+    fallbackNamed: fallback.named,
   }
 }
+
+const NO_FALLBACK = { selector: '' }
 
 /** 编辑区填的内容对应的几个部分；填得不完整时给出原因。 */
 function fromDraft(d: BindingDraft, id: (name: string) => number | undefined): ApiParts | string {
@@ -123,7 +139,8 @@ function toPreview(v: ApiPreview): PolicyPreview {
     moves: v.routes.map((r) => `${r.from ?? '现在读不到的副本'} → ${r.to}（${size(r.bytes)}）`),
     reclaimBytes: v.reclaimBytes,
     reclaimFrom: v.reclaimFrom.map((r) => r.location),
-    fewerCopies: v.fewer ? `这 ${v.fewer.files.toLocaleString()} 个文件的持久副本会从 ${v.fewer.from} 份减到 ${v.fewer.to} 份，多出的会被回收。` : undefined,
+    fewerCopies: v.fewer ? `这 ${v.fewer.files.toLocaleString()} 个文件的持久副本会从 ${v.fewer.from} 份减到 ${v.fewer.to} 份${v.reclaimBytes > 0 ? '，多出的会被回收' : ''}。` : undefined,
+    later: v.later ? laterText(v.later) : undefined,
     space: short.length ? { ok: false, text: `不足 · ${short.join('；')}` } : v.copyBytes ? { ok: true, text: '够' } : null,
     conflict: notes.length ? notes.join(' ') : undefined,
   }
@@ -196,13 +213,14 @@ export function PolicyPage() {
     change =
       typeof parts === 'string' ? parts
       : bindingProblem ? bindingProblem
-      : t.kind === 'fs' ? { op: 'set_fs_level', parts, fallback: draft.d.fallback.trim() }
+      : t.kind === 'fs' && draft.d.fallbackNamed?.length === 0 ? '备用存储位置点名时至少选一个；不用备用存储位置就换成按标签、留空。'
+      : t.kind === 'fs' ? { op: 'set_fs_level', parts, fallback: draft.d.fallbackNamed ? '' : draft.d.fallback.trim(), fallbackNamed: draft.d.fallbackNamed?.map((x) => x.id) ?? [] }
       : t.kind === 'new' ? { op: 'add_binding', condition: tagsText(draft.d.condition), parts }
       : { op: 'update_binding', id: t.id, condition: tagsText(draft.d.condition), parts }
   }
-  const clauses = req?.d.clauses.map((c) => ({ count: c.n, selector: c.selector.trim(), spreadBy: c.spreadBy.trim() }))
+  const clauses = req?.d.clauses.map((c) => ({ count: c.n, selector: c.named ? '' : c.selector.trim(), named: c.named?.map((x) => x.id) ?? [], spreadBy: c.spreadBy.trim() }))
   const reqChange: PolicyChange | string | undefined =
-    req && clauses && (!req.d.name.trim() ? '副本要求要起一个名字。' : req.id === undefined ? { op: 'create_requirement', name: req.d.name.trim(), clauses } : { op: 'update_requirement', id: req.id, name: req.d.name.trim(), clauses })
+    req && clauses && (!req.d.name.trim() ? '副本要求要起一个名字。' : req.d.clauses.some((c) => c.named?.length === 0) ? '点名存储位置的条目至少要选一个存储位置。' : req.id === undefined ? { op: 'create_requirement', name: req.d.name.trim(), clauses } : { op: 'update_requirement', id: req.id, name: req.d.name.trim(), clauses })
   const draftPreview = usePreview(change, data?.version)
   const reqPreview = usePreview(reqChange, data?.version)
 
@@ -249,14 +267,14 @@ export function PolicyPage() {
     fromBuiltin: (['placement', 'minCopies', 'read', 'write'] as const).filter((k) => fsParts[k] === undefined),
     builtin: BUILTIN,
     fileCount: data.fsLevelFileCount,
-    fallback: { selector: data.fallback ?? '', matched: data.fallbackMatched },
+    fallback: { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed), matched: data.fallbackMatched },
     onFallback: data.fallbackObjectCount > 0 ? { objectCount: data.fallbackObjectCount, bytes: data.fallbackBytes } : null,
   }
   const bindings: BindingRow[] = data.bindings.map((b) => ({ id: String(b.id), condition: b.condition, parts: summary(b.parts, name), fileCount: b.fileCount }))
   const requirements: ReplicaRequirement[] = data.requirements.map((r) => ({
     name: r.name,
     usedBy: r.usedBy,
-    clauses: r.clauses.map((c) => ({ n: c.count, selector: c.selector, spreadBy: c.spreadBy ?? '', matched: c.matched })),
+    clauses: r.clauses.map((c) => ({ n: c.count, selector: c.selector ?? '', named: toNamed(c.named), spreadBy: c.spreadBy ?? '', matched: c.matched })),
   }))
 
   /** 保存一次改动；version 是预览时的版本号。成功后重新读出设置。 */
@@ -310,7 +328,7 @@ export function PolicyPage() {
   }
 
   const blankRequirement = (): ReplicaRequirement => ({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: [] }], usedBy: [] })
-  const shownReq = req && { ...req.d, clauses: req.d.clauses.map((c) => ({ ...c, matched: matching(c.selector, app.locations) })) }
+  const shownReq = req && { ...req.d, clauses: req.d.clauses.map((c) => ({ ...c, matched: c.named ? present(c.named, app.locations) : matching(c.selector, app.locations) })) }
   const draftNotes: DraftNote[] | undefined = draftPreview?.error ? [{ kind: 'bad', text: draftPreview.error }] : draft ? [] : undefined
   const reqNotes: DraftNote[] | undefined = reqPreview?.error ? [{ kind: 'bad', text: reqPreview.error }] : undefined
   const editing = draft?.target
@@ -330,6 +348,7 @@ export function PolicyPage() {
       draftNotes={draftNotes}
       preview={draftPreview?.preview}
       previewLoading={!!draft && !draftPreview?.error && !draftReady}
+      locations={app.locations.map(pickable)}
       fallbackMatched={draft ? (draft.d.fallback.trim() ? matching(draft.d.fallback, app.locations) : []) : undefined}
       pending={pendingView}
       onConfirmPending={() => pending && commit(pending.change, pending.version, `${pending.title}：已保存`, () => setPending(undefined))}
@@ -337,14 +356,14 @@ export function PolicyPage() {
       onDraft={(d) => draft && setDraft({ ...draft, d })}
       onNewBinding={() => {
         setPending(undefined)
-        setDraft({ target: { kind: 'new' }, d: toDraft({ expectedPlacement: null, minCopies: null, read: null, write: null }, [], '', name) })
+        setDraft({ target: { kind: 'new' }, d: toDraft({ expectedPlacement: null, minCopies: null, read: null, write: null }, [], NO_FALLBACK, name) })
       }}
       onEdit={(id) => {
         setPending(undefined)
-        if (id === 'fs') return setDraft({ target: { kind: 'fs' }, d: toDraft(data.fsLevel, [], data.fallback ?? '', name) })
+        if (id === 'fs') return setDraft({ target: { kind: 'fs' }, d: toDraft(data.fsLevel, [], { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed) }, name) })
         const i = data.bindings.findIndex((b) => String(b.id) === id)
         const b = data.bindings[i]
-        if (b) setDraft({ target: { kind: 'binding', id: b.id, number: i + 1 }, d: toDraft(b.parts, b.condition, '', name) })
+        if (b) setDraft({ target: { kind: 'binding', id: b.id, number: i + 1 }, d: toDraft(b.parts, b.condition, NO_FALLBACK, name) })
       }}
       onMove={(id, by) => {
         const order = data.bindings.map((b) => b.id)

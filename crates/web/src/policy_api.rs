@@ -6,12 +6,13 @@
 //! 是读出设置时的版本号，设置在这期间被别处改过就拒绝（409），保存的总是预览过的那一份改动。
 
 use filestore_core::placement::{
-    Count, LocationInfo, Locations, MinCopies, ReplicaRequirementClause, Selector,
+    Count, LocationInfo, LocationNames, Locations, MinCopies, ReplicaRequirementClause, Selector,
 };
 use filestore_core::policy_preview::{self, Preview};
 use filestore_core::policy_store::{
     self, ConfigChange, PolicyConfig, PolicyParts, ReadPart, RequirementId, WritePart,
 };
+use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response, read_form};
 use crate::{R, Services, bad, json, need_post};
@@ -59,10 +60,30 @@ pub(crate) fn parts_json(p: &PolicyParts) -> String {
     ])
 }
 
+/// 点名的存储位置：id、现在的名字，已经移除的没有名字、`removed` 为真。按标签的选择器是 null，
+/// 这时看 `selector`。
+pub(crate) fn named_json(sel: &Selector, names: &LocationNames) -> String {
+    match sel {
+        Selector::Tags(_) => "null".into(),
+        Selector::Named(ids) => json::array(
+            ids.iter()
+                .map(|id| {
+                    let name = names.get(*id);
+                    json::object(&[
+                        ("id", json::string(&id.to_string())),
+                        ("name", json::opt_string(name)),
+                        ("removed", name.is_none().to_string()),
+                    ])
+                })
+                .collect(),
+        ),
+    }
+}
+
 fn matched(sel: &Selector, locs: &[LocationInfo]) -> String {
     json::array(
         locs.iter()
-            .filter(|l| sel.matches(&l.tags))
+            .filter(|l| sel.matches(l))
             .map(|l| json::string(&l.name))
             .collect(),
     )
@@ -119,6 +140,19 @@ fn preview_json(p: &Preview) -> String {
             }),
         ),
         (
+            "later",
+            p.later.as_ref().map_or("null".into(), |l| {
+                json::object(&[
+                    ("bytes", l.bytes.to_string()),
+                    (
+                        "waiting",
+                        json::array(l.waiting.iter().map(|n| json::string(n)).collect()),
+                    ),
+                    ("on_hold", l.on_hold.to_string()),
+                ])
+            }),
+        ),
+        (
             "short",
             json::array(
                 p.short
@@ -153,13 +187,11 @@ fn err(e: impl ToString) -> (u16, String) {
 fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String, (u16, String)> {
     let locs = svc.live.locations();
     let fallback = policy_store::fallback(&svc.meta).map_err(err)?;
-    let selector = fallback
-        .as_deref()
-        .and_then(|s| policy_store::parse_selector(s).ok());
+    let names = LocationNames::from(locs.as_slice());
     let (hits, unmatched) = policy_preview::binding_hits(&svc.meta, config).map_err(err)?;
     let (on_fallback, on_fallback_bytes) = svc.layer.fallback_objects().unwrap_or_default();
     let policy = config.fs_level_policy().map_err(err)?;
-    let warnings = policy_store::warnings(&policy, selector.as_ref(), &locs)
+    let warnings = policy_store::warnings(&policy, fallback.as_ref(), &locs)
         .iter()
         .map(|w| {
             json::object(&[
@@ -183,7 +215,12 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
                             .map(|c| {
                                 json::object(&[
                                     ("count", count_json(c.count)),
-                                    ("selector", json::string(&c.selector.to_string())),
+                                    // 点名的没有条件，是 null：空串是任意存储位置。
+                                    (
+                                        "selector",
+                                        json::opt_string(c.selector.conditions_text().as_deref()),
+                                    ),
+                                    ("named", named_json(&c.selector, &names)),
                                     ("spread_by", json::opt_string(c.spread_by.as_deref())),
                                     ("matched", matched(&c.selector, &locs)),
                                 ])
@@ -223,10 +260,25 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
         ("bindings", json::array(bindings)),
         ("fs_level", parts_json(&config.fs_level)),
         ("fs_level_file_count", unmatched.to_string()),
-        ("fallback", json::opt_string(fallback.as_deref())),
+        // 按标签的写在 `fallback`，点名的在 `fallback_named`；两个都是 null 就是不用。
+        (
+            "fallback",
+            json::opt_string(
+                fallback
+                    .as_ref()
+                    .and_then(Selector::conditions_text)
+                    .as_deref(),
+            ),
+        ),
+        (
+            "fallback_named",
+            fallback
+                .as_ref()
+                .map_or("null".into(), |s| named_json(s, &names)),
+        ),
         (
             "fallback_matched",
-            selector
+            fallback
                 .as_ref()
                 .map_or("[]".into(), |sel| matched(sel, &locs)),
         ),
@@ -282,7 +334,19 @@ impl Form {
         }
     }
 
-    /// 副本要求的条目：`count`、`selector`、`spread_by` 按顺序一一对应。
+    /// 点名的存储位置：逗号分隔的 id。是不是还在由保存和预览核对。
+    fn named(ids: &str) -> Result<Selector, (u16, String)> {
+        ids.split(',')
+            .map(|s| {
+                LocationId::parse(s.trim())
+                    .ok_or_else(|| bad(format!("点名存储位置要写它们的 id，用逗号分隔：{ids}")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Selector::named)
+    }
+
+    /// 副本要求的条目：`count`、`selector`、`spread_by`、`named` 按顺序一一对应。`named` 是点名的
+    /// 存储位置的 id，不是空的时候 `selector` 要空着；都按标签时可以整个不给。
     fn clauses(&self) -> Result<Vec<ReplicaRequirementClause>, (u16, String)> {
         let (counts, selectors, spreads) = (
             self.all("count"),
@@ -292,11 +356,18 @@ impl Form {
         if selectors.len() != counts.len() || spreads.len() != counts.len() {
             return Err(bad("每个条目都要有 count、selector、spread_by 三项"));
         }
+        let mut named = self.all("named");
+        if named.is_empty() {
+            named = vec![""; counts.len()];
+        } else if named.len() != counts.len() {
+            return Err(bad("给了 named 时每个条目都要有一项，按标签的留空"));
+        }
         counts
             .iter()
             .zip(&selectors)
             .zip(&spreads)
-            .map(|((n, sel), spread)| {
+            .zip(&named)
+            .map(|(((n, sel), spread), named)| {
                 let count = match n.trim() {
                     "all" => Count::All,
                     n => Count::N(
@@ -304,9 +375,14 @@ impl Form {
                             .map_err(|_| bad(format!("条目的份数要是正整数或 all：{n}")))?,
                     ),
                 };
+                let selector = match (sel.trim(), named.trim()) {
+                    (sel, "") => policy_store::parse_clause_selector(sel).map_err(err)?,
+                    ("", ids) => Self::named(ids)?,
+                    _ => return Err(bad("一个条目不能既写存储位置条件又点名存储位置")),
+                };
                 Ok(ReplicaRequirementClause {
                     count,
-                    selector: policy_store::parse_clause_selector(sel.trim()).map_err(err)?,
+                    selector,
                     spread_by: Some(spread.trim().to_string()).filter(|s| !s.is_empty()),
                 })
             })
@@ -371,6 +447,7 @@ const BODY_FIELDS: &[&str] = &[
     "name",
     "count",
     "selector",
+    "named",
     "spread_by",
     "placement",
     "min_copies",
@@ -383,6 +460,7 @@ const BODY_FIELDS: &[&str] = &[
     "write_cache",
     "write_ttl",
     "fallback",
+    "fallback_named",
     "condition",
     "order",
     "clear",
@@ -409,17 +487,31 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         return Err((409, "放置设置在这期间被别处改过，请重新查看后再改".into()));
     }
     // 备用存储位置不属于策略，和文件系统级设置一起改。
-    let mut fallback: Option<String> = None;
+    let mut fallback: Option<Option<Selector>> = None;
     let change = match op.as_str() {
         "create_requirement" => ConfigChange::CreateRequirement {
             name: form.one("name").unwrap_or_default().to_string(),
             clauses: form.clauses()?,
         },
-        "update_requirement" => ConfigChange::UpdateRequirement {
-            id: id(req)?,
-            name: form.one("name").unwrap_or_default().to_string(),
-            clauses: form.clauses()?,
-        },
+        "update_requirement" => {
+            let id = id(req)?;
+            let named = |r: &policy_store::NamedRequirement| {
+                r.clauses
+                    .iter()
+                    .any(|c| c.selector.named_ids().next().is_some())
+            };
+            // 不知道有 `named` 的客户端把读到的条目原样写回来，点名的会变成任意存储位置。
+            if form.all("named").is_empty() && before.requirement(id).is_some_and(named) {
+                return Err(bad(
+                    "这个副本要求里有点名存储位置的条目：每个条目都要给 named（点名的 id，按标签的留空），不给会把点名改成任意存储位置",
+                ));
+            }
+            ConfigChange::UpdateRequirement {
+                id,
+                name: form.one("name").unwrap_or_default().to_string(),
+                clauses: form.clauses()?,
+            }
+        }
         "delete_requirement" => ConfigChange::DeleteRequirement(id(req)?),
         "set_fs_level" => {
             // 一个部分都不给、也不改备用存储位置，就是把文件系统级设置全部改回内置默认：
@@ -427,18 +519,35 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             let given = ["placement", "min_copies", "read", "write"]
                 .iter()
                 .any(|k| form.one(k).is_some())
-                || form.one("fallback").is_some_and(|v| !v.trim().is_empty());
+                || ["fallback", "fallback_named"]
+                    .iter()
+                    .any(|k| form.one(k).is_some_and(|v| !v.trim().is_empty()));
             if !given && form.one("clear") != Some("1") {
                 return Err(bad(
                     "没有给出任何部分：要把文件系统级设置全部改回内置默认，另给 clear=1",
                 ));
             }
-            if let Some(v) = form.one("fallback") {
-                let v = v.trim();
-                if !v.is_empty() {
-                    policy_store::parse_selector(v).map_err(err)?;
-                }
-                fallback = Some(v.to_string());
+            // 标签条件写在 `fallback`，点名的 id 写在 `fallback_named`；给了而两个都空就是不用。
+            let (by_tag, named) = (form.one("fallback"), form.one("fallback_named"));
+            let now = policy_store::fallback(&svc.meta).map_err(err)?;
+            if named.is_none()
+                && by_tag.is_some()
+                && now.is_some_and(|s| s.named_ids().next().is_some())
+            {
+                return Err(bad(
+                    "备用存储位置现在是点名的：改它要同时给 fallback_named（改成按标签或不用时留空）",
+                ));
+            }
+            if by_tag.is_some() || named.is_some() {
+                let text = |v: Option<&str>| v.unwrap_or_default().trim().to_string();
+                fallback = Some(match (text(by_tag).as_str(), text(named).as_str()) {
+                    ("", "") => None,
+                    (v, "") => Some(policy_store::parse_selector(v).map_err(err)?),
+                    ("", ids) => Some(Form::named(ids)?),
+                    _ => {
+                        return Err(bad("备用存储位置不能既写存储位置条件又点名存储位置"));
+                    }
+                });
             }
             ConfigChange::SetFsLevel(form.parts()?)
         }
@@ -469,10 +578,8 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     let after = before.apply(&change).map_err(err)?;
     let locs = svc.live.locations();
     let selector = match &fallback {
-        Some(v) => policy_store::parse_selector(v).ok(),
-        None => policy_store::fallback(&svc.meta)
-            .map_err(err)?
-            .and_then(|s| policy_store::parse_selector(&s).ok()),
+        Some(v) => v.clone(),
+        None => policy_store::fallback(&svc.meta).map_err(err)?,
     };
     let preview = policy_preview::preview(&svc.meta, &locs, selector.as_ref(), &before, &after)
         .map_err(err)?;
@@ -482,8 +589,8 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             json::object(&[("preview", preview_json(&preview))]),
         ));
     }
-    let saved =
-        policy_store::commit(&svc.meta, &version, &after, fallback.as_deref()).map_err(err)?;
+    let new_fallback = fallback.as_ref().map(Option::as_ref);
+    let saved = policy_store::commit(&svc.meta, &version, &after, new_fallback).map_err(err)?;
     let new_id = match &change {
         ConfigChange::CreateRequirement { name, .. } => saved.requirement_named(name).map(|r| r.id),
         ConfigChange::AddBinding { .. } => saved.bindings.last().map(|b| b.id),

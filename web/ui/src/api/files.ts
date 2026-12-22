@@ -1,4 +1,5 @@
 import { ApiError, get, post, query, reportConnection } from '../api'
+import type { ApiNamed } from './policy'
 import type { DownloadProblem } from '../model/fileOps'
 import type { FileDetail, FileEntry, FileTag, Health } from '../model/files'
 import type { Tag } from '../model/tag'
@@ -55,7 +56,7 @@ export const pathOf = (segments: string[]) => '/' + segments.join('/')
 /** 接口没有“正在补齐”这个信息（要等任务进度），份数不够时只报份数。 */
 function toHealth(h: ApiHealth): Health {
   if (h.state === 'ok') return { state: 'ok', have: h.have, need: h.need, unavailable: h.unavailable || undefined }
-  if (h.state === 'partial') return { state: 'partial', have: h.have, need: h.need, repairing: false }
+  if (h.state === 'partial') return { state: 'partial', have: h.have, need: h.need, repairing: false, namesRemoved: h.have >= h.need || undefined }
   return { state: h.state }
 }
 
@@ -102,14 +103,17 @@ export function toFileDetail(dir: string[], e: DirEntry): FileDetail {
 
 interface ApiClause {
   count: number | 'all'
-  /** “键=值,键=值”，空串是任意存储位置。 */
-  selector: string
+  /** “键=值,键=值”，空串是任意存储位置；点名时是 null，看 named。 */
+  selector: string | null
+  named: ApiNamed[] | null
   spreadBy: string | null
   needed: number
   have: number
   available: number
   /** 没有符合选择器的存储位置。 */
   noMatch: boolean
+  /** 点名的存储位置里已经移除的个数。 */
+  removed: number
   /** 有符合条件的存储位置缺少分散用的标签键。 */
   spreadKeyMissing: boolean
 }
@@ -207,10 +211,11 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
   return {
     ...base,
     placement: p?.clauses.map((c) => ({
-      requirement: clauseText({ n: c.count, selector: c.selector, spreadBy: c.spreadBy ?? '' }),
+      requirement: clauseText({ n: c.count, selector: c.selector ?? '', named: c.named ?? undefined, spreadBy: c.spreadBy ?? '' }),
       need: c.needed,
       have: c.have,
       online: c.available,
+      removed: c.removed || undefined,
       onlineNote: c.noMatch ? '没有符合条件的存储位置' : c.available < c.have ? '其余暂不可用' : undefined,
       missingKey: c.spreadKeyMissing && c.spreadBy ? `有符合条件的存储位置没有 ${c.spreadBy} 标签，各算一份` : undefined,
     })),

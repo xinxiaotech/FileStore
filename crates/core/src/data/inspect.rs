@@ -132,6 +132,8 @@ pub struct ClauseStatus {
     pub available: usize,
     /// 没有任何存储位置符合选择器。
     pub no_match: bool,
+    /// 点名的存储位置里已经移除的个数：不是零时条目算未达成。
+    pub removed: usize,
     /// 有符合条件的存储位置缺少分散用的标签键。
     pub spread_key_missing: bool,
 }
@@ -563,6 +565,7 @@ impl DataLayer {
                         have: c.have,
                         available: have_available,
                         no_match: c.no_match,
+                        removed: c.removed,
                         spread_key_missing: c.spread_key_missing,
                     });
                 } else {
@@ -571,6 +574,7 @@ impl DataLayer {
                     s.have = s.have.min(c.have);
                     s.available = s.available.min(have_available);
                     s.no_match |= c.no_match;
+                    s.removed = s.removed.max(c.removed);
                     s.spread_key_missing |= c.spread_key_missing;
                 }
             }
@@ -711,7 +715,7 @@ impl DataLayer {
                         .expected_placement
                         .iter()
                         .chain(cache)
-                        .any(|c| c.selector.matches(&l.tags))
+                        .any(|c| c.selector.matches(l))
                     && short.iter().any(|(holding, avoid)| {
                         avoid.contains(&l.id)
                             || (!holding.contains(&l.id)

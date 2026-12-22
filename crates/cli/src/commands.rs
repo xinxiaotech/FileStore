@@ -5,9 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use filestore_core::clock::{Clock, SystemClock};
+use filestore_core::data::DrainWaits;
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::DesiredState;
+use filestore_core::placement::{
+    DesiredState, LocationNames, Locations as _, by_configuration, plan,
+};
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
@@ -226,13 +229,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             println!("存储位置：{} 个", locs.len());
 
             let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
-            for r in &p.expected_placement {
-                println!(
-                    "策略：{:?} 份，分散于 {}",
-                    r.count,
-                    r.spread_by.as_deref().unwrap_or("（不限）")
-                );
-            }
+            let names = locs.iter().map(|l| (l.id, l.name.clone())).collect();
+            println!(
+                "预期位置：{}",
+                policy_store::clauses_text(&p.expected_placement, &names)
+            );
         }
         FsCommand::Reserve { value, builtin } => {
             let meta = open_meta(db, true)?;
@@ -274,10 +275,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
         FsCommand::Policy {
             parts,
             fallback,
+            fallback_at,
             dry_run,
         } => {
             let meta = open_meta(db, true)?;
-            crate::policy_cmd::policy(&meta, parts, fallback, dry_run)?;
+            crate::policy_cmd::policy(&meta, *parts, fallback, fallback_at, dry_run)?;
         }
         FsCommand::Requirement(cmd) => {
             let meta = open_meta(db, true)?;
@@ -359,21 +361,43 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 .into_iter()
                 .find(|r| r.name == name)
                 .ok_or(format!("没有名为 {name} 的存储位置"))?;
+            let named = opened
+                .meta
+                .with(|c| policy_store::named_by(c, rec.id))
+                .map_err(|e| e.to_string())?;
+            if !named.is_empty() {
+                println!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
+            }
             if rec.desired == DesiredState::Drained {
                 let protected = opened
                     .layer
                     .protected_on(rec.id)
                     .map_err(|e| e.to_string())?;
-                let unplaced = opened
+                let waits = opened
                     .layer
-                    .unplaced_on(rec.id)
+                    .drain_waits(rec.id)
                     .map_err(|e| e.to_string())?;
-                println!("{}", drain_note(rec.drain_fallback, protected, unplaced));
+                let names = locations::names(&opened.meta).map_err(|e| e.to_string())?;
+                let config = policy_store::config(&opened.meta).map_err(|e| e.to_string())?;
+                let named_by = policy_store::placements_text(&config, &waits.named_placements);
+                println!(
+                    "{}",
+                    drain_note(rec.drain_fallback, protected, &waits, &named_by, &names)
+                );
             }
         }
         LocationCommand::Remove { name, force } => {
             let meta = open_meta(db, true)?;
-            let r = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
+            let r = locations::remove(&meta, &name, force).map_err(|e| {
+                let e = e.to_string();
+                if e.starts_with(locations::STILL_NAMED) {
+                    format!(
+                        "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
+                    )
+                } else {
+                    e
+                }
+            })?;
             println!("已移除 {name}");
             println!(
                 "它里面的文件都没有删：如果有元数据库快照（metadata/ 目录，没有加密，含全部文件名和目录），也留在那里。盘要给别人用时，先删掉它们"
@@ -388,6 +412,18 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 println!(
                     "这里的 {} 份被隔离的副本的记录一并丢掉了，它们的文件留在存储位置里",
                     r.quarantined
+                );
+            }
+            if !r.named_by.is_empty() {
+                let by_requirement = r.named_by.iter().any(|n| n != policy_store::FALLBACK_LABEL);
+                let effect = if by_requirement {
+                    "预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败"
+                } else {
+                    "没有点名别的存储位置时等于没有备用存储位置"
+                };
+                println!(
+                    "还点名它的设置：{}。它们从此显示“已移除的存储位置”，{effect}。请改掉它们（fs requirement set、fs policy）",
+                    r.named_by.join("、")
                 );
             }
         }
@@ -433,6 +469,9 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             match desired {
                 Some(DesiredState::Drained) => {
                     locations::drain(&meta, &name, !no_fallback).map_err(|e| e.to_string())?;
+                    if let Some(note) = named_while_draining(&meta, &name)? {
+                        println!("{note}");
+                    }
                 }
                 Some(i) => {
                     locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
@@ -501,10 +540,37 @@ fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
     Ok(())
 }
 
+/// 开始排空的存储位置还被点名时要说的话：哪些设置、怎样会让排空完不成。没有被点名时没有。
+fn named_while_draining(meta: &Meta, name: &str) -> Result<Option<String>, Failure> {
+    let list = locations::list(meta).map_err(|e| e.to_string())?;
+    let Some(rec) = list.into_iter().find(|r| r.name == name) else {
+        return Ok(None);
+    };
+    let named = meta
+        .with(|c| policy_store::named_by(c, rec.id))
+        .map_err(|e| e.to_string())?;
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let mut out = format!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
+    if named.iter().any(|n| n != policy_store::FALLBACK_LABEL) {
+        out += "。用作预期位置的副本要求里没有别的存储位置可选时，这里的副本搬不走，排空不会完成：用 fs requirement set 换成或加上别的存储位置；搬不走的有多少看 location usage";
+    }
+    Ok(Some(out))
+}
+
 /// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，挡着排空
-/// 完成的副本：预期位置放不下的副本，和受保护的缓存副本（保底份数还要它们、别处放不下）。
-/// 两个都是（份数, 字节数）。
-fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -> String {
+/// 完成的副本：预期位置放不下的、等别的存储位置上线的副本，和受保护的缓存副本（保底份数还要
+/// 它们、别处放不下）。`protected` 是（份数, 字节数），`named_by` 是因为点名了它、让 `waits.named`
+/// 放不下的设置。
+fn drain_note(
+    fallback: bool,
+    protected: (usize, u64),
+    waits: &DrainWaits,
+    named_by: &[String],
+    names: &LocationNames,
+) -> String {
+    let unplaced = waits.unplaced;
     let mut out = if fallback {
         "排空：可以用备用存储位置".to_string()
     } else {
@@ -512,13 +578,43 @@ fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -
     };
     if unplaced.0 > 0 {
         let why = if fallback {
-            "备用存储位置只接下保底份数需要的副本，它们保底份数不缺，或者备用存储位置也放不下"
+            "备用存储位置只接下保底份数需要的副本，它们保底份数不缺，或者没有能放的备用存储位置"
         } else {
             "这次排空不放到备用存储位置；其中保底份数需要的，重新排空并允许用备用存储位置后会放到那里"
         };
+        let naming = format!(
+            "点名它的设置（{}）没有别的存储位置可选，用 fs requirement set 换成或加上别的存储位置，排空才能完成",
+            named_by.join("、")
+        );
         out += &format!(
-            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间），{why}。它们留在这里，能放下之前排空不会完成",
+            "；预期位置放不下的副本 {}（{} 字节）：",
             unplaced.0, unplaced.1
+        );
+        if waits.named.0 == unplaced.0 {
+            out += &format!("{naming}。{why}");
+        } else {
+            out += &format!(
+                "按策略别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），{why}。它们留在这里，能放下之前排空不会完成"
+            );
+            if waits.named.0 > 0 {
+                out += &format!(
+                    "。其中 {} 份（{} 字节）是因为{naming}",
+                    waits.named.0, waits.named.1
+                );
+            }
+        }
+    }
+    if waits.unreachable.0 > 0 {
+        let at: Vec<String> = waits
+            .unreachable_at
+            .iter()
+            .map(|l| names.show(*l))
+            .collect();
+        out += &format!(
+            "；等存储位置 {} 上线的副本 {}（{} 字节）：策略要的副本里有的在那里，现在读不到；读得到之前这里的先留着，上线之后排空接着进行",
+            at.join("、"),
+            waits.unreachable.0,
+            waits.unreachable.1
         );
     }
     if protected.0 > 0 {
@@ -1185,7 +1281,11 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let (total, free) = o.layer.capacity();
             println!(
                 "\n策略：{}",
-                policy_store::describe(&o.meta).map_err(|e| e.to_string())?
+                policy_store::describe(
+                    &o.meta,
+                    &locations::names(&o.meta).map_err(|e| e.to_string())?
+                )
+                .map_err(|e| e.to_string())?
             );
             println!(
                 "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节（只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
@@ -1200,9 +1300,26 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
             let mut todo = Vec::new();
             todo.extend(hold_text(&o.meta)?);
-            if v.under_replicated_count > 0 {
+            for text in o
+                .meta
+                .with(|c| policy_store::naming_removed(c))
+                .map_err(|e| e.to_string())?
+            {
                 todo.push(format!(
-                    "{} 个 object 的副本不足：运行 maintain reconcile（存储位置都在线时才补得了）",
+                    "{text}：用 fs requirement set 或 fs policy 去掉或换掉"
+                ));
+            }
+            if v.under_replicated_count > 0 {
+                // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
+                let policy = policy_store::get(&o.meta).map_err(|e| e.to_string())?;
+                let ideal = by_configuration(&o.live.locations());
+                let how = if plan(&policy, &ideal, &[]).full() {
+                    "运行 maintain reconcile（存储位置都在线时才补得了）"
+                } else {
+                    "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                };
+                todo.push(format!(
+                    "{} 个 object 的副本不足：{how}",
                     v.under_replicated_count
                 ));
             }
@@ -1725,6 +1842,12 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
             | files::FileCommand::Truncate { .. }
     ) {
         Need::Data
+    } else if matches!(
+        cmd,
+        files::FileCommand::Rule(crate::rules_cmd::RuleCommand::Apply { .. })
+    ) {
+        // 要按存储位置现在的状态估算对放置的影响；不接入就都成了离线。
+        Need::Report
     } else {
         Need::Nothing
     };

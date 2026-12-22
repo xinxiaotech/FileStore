@@ -1115,7 +1115,10 @@ mod version_tests {
             .unwrap();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(
-            policy_store::fallback(&m).unwrap().as_deref(),
+            policy_store::fallback(&m)
+                .unwrap()
+                .and_then(|s| s.conditions_text())
+                .as_deref(),
             Some("spare=y")
         );
 
@@ -1166,10 +1169,7 @@ mod version_tests {
         );
         // 备用存储位置原来就按逗号分成几个条件，意思不变。
         let fallback = policy_store::fallback(&m).unwrap().unwrap();
-        assert_eq!(
-            policy_store::parse_selector(&fallback).unwrap(),
-            Selector::tag("disk", r"a\").and("b", "c")
-        );
+        assert_eq!(fallback, Selector::tag("disk", r"a\").and("b", "c"));
     }
 
     #[test]

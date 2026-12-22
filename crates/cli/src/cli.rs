@@ -143,12 +143,15 @@ pub enum FsCommand {
     /// （不带任何选项时显示当前的）。改动先给出预览
     Policy {
         #[command(flatten)]
-        parts: crate::policy_cmd::PartArgs,
+        parts: Box<crate::policy_cmd::PartArgs>,
         /// 备用存储位置：预期位置和写缓存凑不够保底份数时（存储位置离线、写满，或按配置就不够）
         /// 临时放副本的存储位置，写成 标签=值，几个条件用逗号分隔、全部符合才算；
         /// 预期位置补上之后那里的副本会淘汰。空串表示不用（默认）：凑不够时写入失败
         #[arg(long)]
         fallback: Option<String>,
+        /// 备用存储位置直接点名：写名字，可重复。记的是存储位置本身，之后改名不受影响
+        #[arg(long, value_name = "存储位置", conflicts_with = "fallback")]
+        fallback_at: Vec<String>,
         /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
@@ -236,11 +239,11 @@ pub enum LocationCommand {
     Status,
     /// 这个存储位置上还有多少副本、其中多少只有这一份（排空的进度，也是移除前的预览）
     Usage { name: String },
-    /// 移除存储位置的记录（不动里面的文件）。默认要求已经排空；这里被隔离的副本不挡移除，
-    /// 它们的记录一并丢掉，文件留着（有几份先用 usage 查看）
+    /// 移除存储位置的记录（不动里面的文件）。默认要求已经排空，并且没有副本要求或备用存储位置
+    /// 点名它；这里被隔离的副本不挡移除，它们的记录一并丢掉，文件留着（有几份先用 usage 查看）
     Remove {
         name: String,
-        /// 即使这里还有副本也移除：只在这里有副本的数据从此读不到
+        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目算未达成
         #[arg(long)]
         force: bool,
     },

@@ -11,6 +11,7 @@ use crate::data::{BlobId, DataLayer, Options};
 use crate::meta::Meta;
 use crate::naming::{Ctx, Entry, Fs, ROOT, TagOrigin, TagPolicy, XattrFlag};
 use crate::placement::{LocationInfo, Locations, ReplicaRequirementClause, Selector};
+use crate::policy_preview::preview_change;
 use crate::policy_store::{self, ConfigChange, PolicyParts};
 use crate::storage::memory::MemoryStore;
 use crate::storage::{LocationId, ObjectStore};
@@ -182,7 +183,6 @@ fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
 
 #[test]
 fn a_preview_tells_what_reconcile_then_does() {
-    use crate::policy_preview::preview_change;
     let (meta, fs, locations) = world_with_locations();
     let root = Ctx::root();
     let hdd = one_on(&meta, "机械盘一份", "hdd");
@@ -286,6 +286,88 @@ fn a_preview_tells_what_reconcile_then_does() {
         "{:?}",
         p.lines()
     );
+}
+
+#[test]
+fn a_preview_of_named_locations_tells_what_reconcile_then_does() {
+    let (meta, fs, locations) = world_with_locations();
+    let root = Ctx::root();
+    for l in &locations {
+        meta.with(|c| {
+            Ok(c.execute(
+                "INSERT INTO location(location_id, name, driver, config, created_at)
+                 VALUES(?1, ?2, 'memory', '', 0)",
+                params![l.id.0.as_slice(), l.name],
+            )?)
+        })
+        .unwrap();
+    }
+    let hdd = one_on(&meta, "一份", "hdd");
+    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    let ino = fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;
+    fs.write(&root, ino, 0, b"0123456789").unwrap();
+    fs.flush(ino).unwrap();
+    fs.data.wait_background_writes();
+    let blob = fs.blob_of(ino).unwrap().unwrap();
+    assert_eq!(tiers(&meta, blob), set(&["hdd"]));
+    let to_ssd = ConfigChange::UpdateRequirement {
+        id: hdd,
+        name: "一份".into(),
+        clauses: vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::named([locations[2].id]),
+        )],
+    };
+    // 点名的离线：现在不会往那里复制，说清楚；不是配置的矛盾。
+    let mut down = locations.clone();
+    down[2].observed = crate::placement::ObservedState::Offline;
+    let p = preview_change(&meta, &down, None, &to_ssd).unwrap();
+    assert_eq!((p.files, p.copy_bytes, p.reclaim_bytes), (1, 0, 0));
+    assert_eq!(p.conflicts.len(), 1, "{:?}", p.conflicts);
+    assert!(p.conflicts[0].contains("点名的存储位置 loc2 现在离线"));
+    // 在线：预览说复制到 loc2，调和照做。
+    let p = preview_change(&meta, &locations, None, &to_ssd).unwrap();
+    assert_eq!((p.copy_bytes, p.reclaim_bytes), (10, 10));
+    assert!(p.routes.iter().all(|r| r.to == "loc2") && p.conflicts.is_empty());
+    policy_store::change(&meta, &to_ssd).unwrap();
+    fs.data.reconcile().unwrap();
+    assert_eq!(tiers(&meta, blob), set(&["ssd"]));
+
+    // 改标签让文件用上点名的副本要求：同样要说点名的现在不能写。
+    let named = |name: &str, id| {
+        let clause = ReplicaRequirementClause::n_of(1, Selector::named([id]));
+        let create = ConfigChange::CreateRequirement {
+            name: name.into(),
+            clauses: vec![clause],
+        };
+        policy_store::change(&meta, &create).unwrap().1.unwrap()
+    };
+    let (cold, unused) = (
+        named("冷", locations[0].id),
+        named("没用到", locations[1].id),
+    );
+    let bind = ConfigChange::AddBinding {
+        condition: vec![("类型".into(), "冷".into())],
+        parts: placement(cold),
+    };
+    policy_store::change(&meta, &bind).unwrap();
+    assert!(unused > 0);
+    let mut down = locations.clone();
+    for l in &mut down[..2] {
+        l.desired = crate::placement::DesiredState::ReadOnly;
+    }
+    let tags = |v: &str| std::iter::once(("类型".to_string(), v.to_string())).collect();
+    let p = crate::policy_preview::preview_tag_changes(
+        &meta,
+        &down,
+        None,
+        &policy_store::config(&meta).unwrap(),
+        &[(Some(blob), tags("热"), tags("冷"))],
+    )
+    .unwrap();
+    assert_eq!((p.files, p.copy_bytes), (1, 0));
+    assert_eq!(p.conflicts.len(), 1, "{:?}", p.conflicts);
+    assert!(p.conflicts[0].contains("点名的存储位置 loc0 现在只读"));
 }
 
 #[test]

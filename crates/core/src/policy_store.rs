@@ -9,7 +9,7 @@
 //! 任何改动都在同一个事务里把 `param` 里的 `policy_version` 加一（内存里的一套据此重读），并
 //! 记下需要一次全量调和（[`crate::data::request_full_reconcile`]）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -17,10 +17,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy,
+    CacheRequirement, Count, FallbackProvider, LocationInfo, LocationNames, MinCopies, Policy,
     ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
     split_conditions, unescape, write_targets,
 };
+use crate::storage::LocationId;
 
 /// 存在元数据库里的备用存储位置设置。
 pub struct StoredFallback(pub Arc<Meta>);
@@ -282,7 +283,8 @@ pub fn condition_text(condition: &[(String, String)]) -> String {
 
 /// 备用存储位置的写法：`键=值`，几个条件用逗号分隔，全部符合才算；至少一个条件。
 /// 条件前后的空白去掉；键不能为空。键和值里的逗号和反斜杠写成 `\,`、`\\`（存储位置标签里
-/// 可以有逗号），和 [`Selector`] 写出来的一样。
+/// 可以有逗号），和 [`Selector::conditions_text`] 写出来的一样。点名存储位置不写在这里：用户从列表里
+/// 选，或者用单独的参数。
 pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
     let mut out = Vec::new();
     for part in split_conditions(s) {
@@ -298,7 +300,36 @@ pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
         }
         out.push((unescape(k), unescape(v)));
     }
-    Ok(Selector(out))
+    Ok(Selector::Tags(out))
+}
+
+/// 读回存下的选择器（[`Selector::to_stored`] 写出来的）。
+fn stored_selector(s: &str) -> Result<Selector, DataError> {
+    match Selector::parse_named(s) {
+        Some(named) => named.ok_or_else(|| invalid("点名的存储位置写法不对")),
+        None => parse_clause_selector(s),
+    }
+}
+
+/// 选择器能不能存：条件的键不能为空，点名至少要有一个存储位置。`what` 是它用在哪里。
+fn check_selector(selector: &Selector, what: &str) -> Result<(), DataError> {
+    match selector {
+        Selector::Tags(c) if c.iter().any(|(k, _)| k.is_empty()) => Err(invalid(format!(
+            "{what}的存储位置条件里，等号前的键不能为空"
+        ))),
+        Selector::Named(ids) if ids.is_empty() => {
+            Err(invalid(format!("{what}点名存储位置时至少要选一个")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 备用存储位置的设置能不能存：没有“所有存储位置”的写法。
+fn check_fallback(selector: &Selector) -> Result<(), DataError> {
+    if selector.is_any() {
+        return Err(invalid("备用存储位置至少要有一个条件，或者点名存储位置"));
+    }
+    check_selector(selector, "备用存储位置")
 }
 
 /// 条目的选择器的写法：和备用存储位置一样，但可以为空，表示任意存储位置。
@@ -330,15 +361,20 @@ pub fn show_concurrent_copies(c: Count) -> String {
 }
 
 /// 一个条目写成一句话：“2 份，放在任意存储位置，disk 相同的至多一份”。和界面的写法一致。
-pub fn clause_text(c: &ReplicaRequirementClause) -> String {
+/// 点名的写存储位置现在的名字。
+pub fn clause_text(c: &ReplicaRequirementClause, names: &LocationNames) -> String {
+    clause_text_at(c, &c.selector.text(names))
+}
+
+fn clause_text_at(c: &ReplicaRequirementClause, place: &str) -> String {
     let count = match c.count {
         Count::All => "每个各一份".to_string(),
         Count::N(n) => format!("{n} 份"),
     };
-    let place = if c.selector.0.is_empty() {
+    let place = if c.selector.is_any() {
         "放在任意存储位置".to_string()
     } else {
-        format!("放在 {}", c.selector)
+        format!("放在 {place}")
     };
     match &c.spread_by {
         Some(k) => format!("{count}，{place}，{k} 相同的至多一份"),
@@ -347,10 +383,23 @@ pub fn clause_text(c: &ReplicaRequirementClause) -> String {
 }
 
 /// 几个条目写在一起，用分号隔开。
-pub fn clauses_text(clauses: &[ReplicaRequirementClause]) -> String {
+pub fn clauses_text(clauses: &[ReplicaRequirementClause], names: &LocationNames) -> String {
     clauses
         .iter()
-        .map(clause_text)
+        .map(|c| clause_text(c, names))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 自动生成的副本要求的名字：条目写成的一句话。点名的只说几个，不写存储位置的名字：名字存下来
+/// 之后不会变，而存储位置可以改名，写进去的旧名字会指错存储位置。
+fn auto_name(clauses: &[ReplicaRequirementClause]) -> String {
+    clauses
+        .iter()
+        .map(|c| match &c.selector {
+            Selector::Tags(_) => clause_text(c, &LocationNames::default()),
+            Selector::Named(ids) => clause_text_at(c, &format!("点名的 {} 个存储位置", ids.len())),
+        })
         .collect::<Vec<_>>()
         .join("；")
 }
@@ -365,11 +414,30 @@ pub fn builtin_part_text(part: Part) -> &'static str {
     }
 }
 
-/// 策略的一个部分写成一句话（没有给出时 `None`）：引用的副本要求写名字和条目。
-pub fn part_text(config: &PolicyConfig, parts: &PolicyParts, part: Part) -> Option<String> {
+/// 名字是照条目自动生成的，或者只是另加了重名时的序号。
+fn is_auto_name(r: &NamedRequirement) -> bool {
+    r.name
+        .strip_prefix(&auto_name(&r.clauses))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('（')
+                    .and_then(|n| n.strip_suffix('）'))
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+}
+
+/// 策略的一个部分写成一句话（没有给出时 `None`）：引用的副本要求写名字和条目，名字是照条目
+/// 自动生成的只写条目。
+pub fn part_text(
+    config: &PolicyConfig,
+    parts: &PolicyParts,
+    part: Part,
+    names: &LocationNames,
+) -> Option<String> {
     let req = |id: RequirementId| match config.requirement(id) {
-        Some(r) if r.name == clauses_text(&r.clauses) => r.name.clone(),
-        Some(r) => format!("{}（{}）", r.name, clauses_text(&r.clauses)),
+        Some(r) if is_auto_name(r) => clauses_text(&r.clauses, names),
+        Some(r) => format!("{}（{}）", r.name, clauses_text(&r.clauses, names)),
         None => format!("（不存在的副本要求 {id}）"),
     };
     let cache = |id: Option<RequirementId>, ttl: u64| match id {
@@ -422,9 +490,7 @@ fn check_requirement(
         if c.count == Count::N(0) {
             return Err(invalid("条目的份数至少 1 份，或者写 all"));
         }
-        if c.selector.0.iter().any(|(k, _)| k.is_empty()) {
-            return Err(invalid("条目的存储位置条件里，等号前的键不能为空"));
-        }
+        check_selector(&c.selector, "条目")?;
         if let Some(k) = &c.spread_by
             && (k.is_empty() || k.contains(['=', ',']))
         {
@@ -593,7 +659,7 @@ impl PolicyConfig {
         if let Some(r) = self.requirements.iter().find(|r| r.clauses == clauses) {
             return r.id;
         }
-        let base = clauses_text(clauses);
+        let base = auto_name(clauses);
         let mut name = base.clone();
         let mut n = 2;
         while self.requirement_named(&name).is_some() {
@@ -820,7 +886,7 @@ pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
                 .or_default()
                 .push(ReplicaRequirementClause {
                     count: count.map_or(Count::All, |n| Count::N(n as usize)),
-                    selector: parse_clause_selector(&selector).map_err(|_| {
+                    selector: stored_selector(&selector).map_err(|_| {
                         DataError::Meta(format!("副本要求的条目写法不对：{selector}"))
                     })?,
                     spread_by: spread_by.filter(|k| !k.is_empty()),
@@ -890,8 +956,10 @@ pub fn version(c: &Connection) -> Result<String, DataError> {
 }
 
 /// 把整套设置写下，替换原来的；新建的（编号不是正数）在这里得到编号，引用它们的地方跟着
-/// 换。返回写下之后的设置。同时让版本号加一，并记下需要一次全量调和。
+/// 换。返回写下之后的设置。同时让版本号加一，并记下需要一次全量调和。新点名的存储位置要还在
+/// （见 [`check_named_exist`]）。
 fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError> {
+    check_named_exist(c, &load_config(c)?, config)?;
     let mut out = config.clone();
     c.execute_batch(
         "DELETE FROM replica_requirement_clause; DELETE FROM replica_requirement;
@@ -920,7 +988,7 @@ fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError
                         Count::All => None,
                         Count::N(n) => Some(n as i64),
                     },
-                    clause.selector.to_string(),
+                    clause.selector.to_stored(),
                     clause.spread_by
                 ],
             )?;
@@ -999,36 +1067,26 @@ pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
 
 /// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
 /// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
-/// `fallback` 给了就同时改备用存储位置（空串表示不用），和设置在同一个事务里、同样让版本号
-/// 加一。返回写下之后的设置（新建的有了正式编号）。
+/// `fallback` 给了就同时改备用存储位置（`Some(None)` 表示不用），和设置在同一个事务里、同样让
+/// 版本号加一。返回写下之后的设置（新建的有了正式编号）。
 pub fn commit(
     meta: &Meta,
     base: &str,
     config: &PolicyConfig,
-    fallback: Option<&str>,
+    fallback: Option<Option<&Selector>>,
 ) -> Result<PolicyConfig, DataError> {
     config.check()?;
-    let fallback = fallback
-        .map(|v| -> Result<String, DataError> {
-            let v = v.trim();
-            Ok(if v.is_empty() {
-                String::new()
-            } else {
-                parse_selector(v)?.to_string()
-            })
-        })
-        .transpose()?;
+    if let Some(Some(sel)) = fallback {
+        check_fallback(sel)?;
+    }
     meta.with(|c| {
         let tx = c.transaction()?;
         if version(&tx)? != base {
             return Err(invalid("放置设置在这期间被别处改过，请重新查看后再改"));
         }
         let out = save(&tx, config)?;
-        if let Some(v) = &fallback {
-            tx.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![FALLBACK_KEY, v],
-            )?;
+        if let Some(v) = fallback {
+            write_fallback(&tx, v)?;
         }
         tx.commit()?;
         Ok(out)
@@ -1179,24 +1237,167 @@ pub(crate) fn migrate_params(c: &Connection) -> Result<(), DataError> {
         if let Some(conditions) = conditions {
             c.execute(
                 "UPDATE param SET value=?2 WHERE key=?1",
-                params![FALLBACK_KEY, Selector(conditions).to_string()],
+                params![FALLBACK_KEY, Selector::Tags(conditions).to_stored()],
             )?;
         }
     }
     Ok(())
 }
 
-/// 备用存储位置的设置，统一写法；没有设置时 `None`。
-pub fn fallback(meta: &Meta) -> Result<Option<String>, DataError> {
-    meta.with(|c| {
-        Ok(c.query_row(
-            "SELECT value FROM param WHERE key=?1",
-            params![FALLBACK_KEY],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .filter(|s| !s.is_empty() && parse_selector(s).is_ok()))
-    })
+/// 备用存储位置的设置；没有设置（或者读不懂）时 `None`。
+pub fn fallback(meta: &Meta) -> Result<Option<Selector>, DataError> {
+    meta.with(|c| load_fallback(c))
+}
+
+fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
+    Ok(c.query_row(
+        "SELECT value FROM param WHERE key=?1",
+        params![FALLBACK_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .and_then(|s| stored_selector(&s).ok())
+    .filter(|s| !s.is_any()))
+}
+
+/// 写下备用存储位置的设置，`None` 是不用。新点名的存储位置要还在。
+fn write_fallback(c: &Connection, selector: Option<&Selector>) -> Result<(), DataError> {
+    if let Some(sel) = selector {
+        check_fallback_exists(c, sel)?;
+    }
+    c.execute(
+        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+        params![
+            FALLBACK_KEY,
+            selector.map(Selector::to_stored).unwrap_or_default()
+        ],
+    )?;
+    Ok(())
+}
+
+// ---- 点名的存储位置 ----
+
+/// `new` 里有、`old` 里没有的点名的存储位置都要还在。原来就点名了、后来被强制移除的可以留着：
+/// 改别的地方时不必先去掉它。
+fn check_new_names(
+    c: &Connection,
+    old: &[&Selector],
+    new: &Selector,
+    what: &str,
+) -> Result<(), DataError> {
+    let mut st = c.prepare("SELECT 1 FROM location WHERE location_id=?1")?;
+    for id in new.named_ids() {
+        if !st.exists(params![id.0.as_slice()])?
+            && !old.iter().any(|s| s.named_ids().any(|x| x == id))
+        {
+            return Err(invalid(format!(
+                "{what}点名的存储位置里有一个已经不在了（{id}），可能刚被移除：重新选择后再保存"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 从 `before` 改成 `after` 时新点名的存储位置都要还在：保存和它之前的预览用同一个核对。
+pub fn check_named_exist(
+    c: &Connection,
+    before: &PolicyConfig,
+    after: &PolicyConfig,
+) -> Result<(), DataError> {
+    for r in &after.requirements {
+        let old: Vec<&Selector> = before
+            .requirement(r.id)
+            .into_iter()
+            .flat_map(|r| r.clauses.iter().map(|c| &c.selector))
+            .collect();
+        for clause in &r.clauses {
+            check_new_names(c, &old, &clause.selector, &format!("副本要求 {} ", r.name))?;
+        }
+    }
+    Ok(())
+}
+
+/// 同 [`check_named_exist`]，核对备用存储位置：和存着的比。
+pub fn check_fallback_exists(c: &Connection, new: &Selector) -> Result<(), DataError> {
+    let old = load_fallback(c)?;
+    check_new_names(c, &old.iter().collect::<Vec<_>>(), new, "备用存储位置")
+}
+
+/// 点名了已经移除的存储位置的设置，各写成一句，提醒用户改掉。
+pub fn naming_removed(c: &Connection) -> Result<Vec<String>, DataError> {
+    let config = load_config(c)?;
+    let fallback = load_fallback(c)?;
+    let mut st = c.prepare("SELECT 1 FROM location WHERE location_id=?1")?;
+    let named: BTreeSet<LocationId> = config
+        .requirements
+        .iter()
+        .flat_map(|r| r.clauses.iter().flat_map(|c| c.selector.named_ids()))
+        .chain(fallback.iter().flat_map(|s| s.named_ids()))
+        .collect();
+    let mut out = Vec::new();
+    for id in named {
+        if !st.exists(params![id.0.as_slice()])? {
+            out.push(format!(
+                "{} 点名的{}",
+                naming(&config, fallback.as_ref(), id).join("、"),
+                LocationNames::default().show(id)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// 哪些设置点名了这个存储位置，各写成一句：`副本要求 异地（第 2 条 · 预期位置）`、`备用存储位置`。
+/// 没有被引用的副本要求也算。普通移除之前这些都要先改掉。
+pub fn named_by(c: &Connection, id: LocationId) -> Result<Vec<String>, DataError> {
+    Ok(naming(&load_config(c)?, load_fallback(c)?.as_ref(), id))
+}
+
+/// 同 [`named_by`]，设置已经读出来了。
+pub fn naming(config: &PolicyConfig, fallback: Option<&Selector>, id: LocationId) -> Vec<String> {
+    let names = |s: &Selector| s.named_ids().any(|x| x == id);
+    let mut out: Vec<String> = config
+        .requirements
+        .iter()
+        .filter(|r| r.clauses.iter().any(|c| names(&c.selector)))
+        .map(|r| requirement_and_users(config, r))
+        .collect();
+    if fallback.is_some_and(names) {
+        out.push(FALLBACK_LABEL.into());
+    }
+    out
+}
+
+/// [`naming`] 里备用存储位置的写法；别的都是副本要求。
+pub const FALLBACK_LABEL: &str = "备用存储位置";
+
+fn requirement_and_users(config: &PolicyConfig, r: &NamedRequirement) -> String {
+    let users = config.used_by(r.id);
+    let users = if users.is_empty() {
+        "没有被引用".to_string()
+    } else {
+        users.join("、")
+    };
+    format!("副本要求 {}（{users}）", r.name)
+}
+
+/// 条目是 `placements` 里某一组、用作预期位置的副本要求，写法同 [`naming`]。用来说出排空因为
+/// 哪些设置点名了它而完不成（[`crate::data::DrainWaits::named_placements`]）。
+pub fn placements_text(
+    config: &PolicyConfig,
+    placements: &[Vec<ReplicaRequirementClause>],
+) -> Vec<String> {
+    let parts = config.bindings.iter().map(|b| &b.parts);
+    let used: Vec<RequirementId> = parts
+        .chain([&config.fs_level])
+        .filter_map(|p| p.expected_placement)
+        .collect();
+    config
+        .requirements
+        .iter()
+        .filter(|r| used.contains(&r.id) && placements.contains(&r.clauses))
+        .map(|r| requirement_and_users(config, r))
+        .collect()
 }
 
 /// 没有命名层时的策略：文件系统级设置。
@@ -1216,8 +1417,8 @@ pub struct Warning {
 // ---- 简单写法 ----
 //
 // 文件系统级设置的一种简写：预期位置是“任意存储位置上存几份”，缓存是一个 `标签=值`，两个
-// 缓存共用一个有效期。保存时换成引用自动生成的副本要求。`maintain status` 的一行说明、性能
-// 测试的程序和测试用它；命令行和网页接口改用副本要求和策略的各部分。
+// 缓存共用一个有效期。保存时换成引用自动生成的副本要求。性能测试的程序和测试用它；命令行
+// 和网页接口改用副本要求和策略的各部分。
 
 /// 文件系统级设置的简单写法。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1238,7 +1439,7 @@ pub struct Settings {
     pub write_cache: Option<String>,
     /// 缓存副本的有效期（秒），读缓存和写缓存共用。
     pub cache_ttl: u64,
-    /// 备用存储位置，写成 `键=值[,键=值]`；`None` 表示不用。不属于策略。
+    /// 备用存储位置，存下的写法（`键=值[,键=值]`，或者点名的写法）；`None` 表示不用。不属于策略。
     pub fallback: Option<String>,
 }
 
@@ -1294,9 +1495,13 @@ fn cache_tag(s: &str) -> Option<(&str, &str)> {
 /// 只有一个条目、写成 `1 of 标签=值` 的副本要求写成 `标签=值`；别的写不成。
 fn as_cache_tag(clauses: &[ReplicaRequirementClause]) -> Option<String> {
     match clauses {
-        [c] if c.count == Count::N(1) && c.selector.0.len() == 1 && c.spread_by.is_none() => {
-            Some(c.selector.to_string())
-        }
+        [
+            ReplicaRequirementClause {
+                count: Count::N(1),
+                selector: selector @ Selector::Tags(conditions),
+                spread_by: None,
+            },
+        ] if conditions.len() == 1 => selector.conditions_text(),
         _ => None,
     }
 }
@@ -1364,13 +1569,13 @@ impl Settings {
             // 写法不对的原样留着，由 `validate` 报错；写对了的统一成同一种写法。
             let v = v.trim();
             self.fallback = (!v.is_empty())
-                .then(|| parse_selector(v).map_or_else(|_| v.to_string(), |sel| sel.to_string()));
+                .then(|| parse_selector(v).map_or_else(|_| v.to_string(), |sel| sel.to_stored()));
         }
     }
 
     /// 备用存储位置的选择器；没有设置时 `None`。
     pub fn fallback_selector(&self) -> Option<Selector> {
-        parse_selector(self.fallback.as_deref()?).ok()
+        stored_selector(self.fallback.as_deref()?).ok()
     }
 
     /// 这样的设置能不能保存。
@@ -1392,7 +1597,9 @@ impl Settings {
         if (self.read_cache.is_some() || self.write_cache.is_some()) && self.cache_ttl == 0 {
             return Err(invalid("缓存有效期要大于零"));
         }
-        if let Some(v) = &self.fallback {
+        if let Some(v) = &self.fallback
+            && Selector::parse_named(v).flatten().is_none()
+        {
             parse_selector(v)?;
         }
         if self.concurrent_copies == Count::N(0) && self.write_cache.is_none() {
@@ -1436,36 +1643,33 @@ impl Settings {
             },
         }
     }
-
-    /// 一行说明，给命令行显示。
-    pub fn describe(&self) -> String {
-        let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "无".into());
-        format!(
-            "副本 {}；分散 {}；保底 {} 份，{}；同时写持久副本 {}；读缓存 {}；写缓存 {}；缓存有效期 {} 秒；备用存储位置 {}",
-            self.copies,
-            or_none(&self.spread_by),
-            self.min_copies,
-            match &self.count_by {
-                Some(key) => format!("按 {key} 计"),
-                None => "按存储位置计".into(),
-            },
-            show_concurrent_copies(self.concurrent_copies),
-            or_none(&self.read_cache),
-            or_none(&self.write_cache),
-            self.cache_ttl,
-            self.fallback.as_deref().unwrap_or("不用"),
-        )
-    }
 }
 
 /// 读取文件系统级设置的简单写法。
 pub fn load(meta: &Meta) -> Result<Settings, DataError> {
-    Ok(Settings::of(&config(meta)?, fallback(meta)?))
+    let fallback = fallback(meta)?.map(|s| s.to_stored());
+    Ok(Settings::of(&config(meta)?, fallback))
 }
 
-/// 文件系统级设置的一行说明，给命令行显示。
-pub fn describe(meta: &Meta) -> Result<String, DataError> {
-    Ok(load(meta)?.describe())
+/// 文件系统级设置和备用存储位置的一行说明，给命令行显示。
+pub fn describe(meta: &Meta, names: &LocationNames) -> Result<String, DataError> {
+    let config = config(meta)?;
+    let mut out: Vec<String> = Part::ALL
+        .into_iter()
+        .map(|p| {
+            let text = part_text(&config, &config.fs_level, p, names)
+                .unwrap_or_else(|| builtin_part_text(p).into());
+            match p {
+                Part::ExpectedPlacement | Part::MinCopies => format!("{} {text}", p.label()),
+                Part::Read | Part::Write => text,
+            }
+        })
+        .collect();
+    out.push(format!(
+        "备用存储位置 {}",
+        fallback(meta)?.map_or("不用".into(), |s| s.text(names))
+    ));
+    Ok(out.join("；"))
 }
 
 /// 试着修改：把 `change` 叠到当前设置上，核对整体是否合理，返回改完会是什么样，不写下。
@@ -1513,10 +1717,7 @@ pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
         }
         let config = load_config(&tx)?;
         save(&tx, &config.apply(&ConfigChange::SetFsLevel(parts))?)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-            params![FALLBACK_KEY, s.fallback.clone().unwrap_or_default()],
-        )?;
+        write_fallback(&tx, s.fallback_selector().as_ref())?;
         tx.commit()?;
         Ok(())
     })?;
@@ -1536,15 +1737,56 @@ pub fn warnings(
     if locations.is_empty() {
         return out;
     }
-    if let Some(sel) = fallback
-        && !locations.iter().any(|l| sel.matches(&l.tags))
-    {
-        out.push(Warning {
-            code: "fallback_no_match",
-            text: format!(
-                "备用存储位置 {sel} 没有匹配任何存储位置，多半是标签写错了：凑不够保底份数时写入仍会失败。"
-            ),
-        });
+    let clauses = |c: &Option<CacheRequirement>| c.iter().flat_map(|c| c.clauses.clone()).collect();
+    for (what, clauses) in [
+        ("预期位置", policy.expected_placement.clone()),
+        ("读缓存", clauses(&policy.read_cache)),
+        ("写缓存", clauses(&policy.write.cache)),
+    ] {
+        for clause in &clauses {
+            let removed = clause.selector.removed(locations);
+            if removed > 0 {
+                out.push(Warning {
+                    code: "named_location_removed",
+                    text: format!(
+                        "{what}的条目“{}”点名的存储位置里有 {removed} 个已经移除{}：编辑它所在的副本要求，去掉或换掉它们。",
+                        clause_text(clause, &locations.into()),
+                        if what == "预期位置" {
+                            "，条目算未达成"
+                        } else {
+                            ""
+                        }
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(sel) = fallback {
+        let text = sel.text(&locations.into());
+        let (matched, removed) = (
+            locations.iter().any(|l| sel.matches(l)),
+            sel.removed(locations),
+        );
+        if !matched && removed > 0 {
+            out.push(Warning {
+                code: "fallback_no_match",
+                text: "备用存储位置点名的都已经移除：凑不够保底份数时写入仍会失败。".into(),
+            });
+        } else if !matched {
+            out.push(Warning {
+                code: "fallback_no_match",
+                text: format!(
+                    "备用存储位置 {text} 没有匹配任何存储位置，多半是标签写错了：凑不够保底份数时写入仍会失败。"
+                ),
+            });
+        } else if removed > 0 {
+            out.push(Warning {
+                code: "named_location_removed",
+                text: format!(
+                    "备用存储位置（{text}）点名的里面有 {removed} 个已经移除：在文件系统级设置里去掉或换掉它们。"
+                ),
+            });
+        }
     }
     let ideal = by_configuration(locations);
     let need = policy.min_copies.required();
@@ -1653,14 +1895,13 @@ pub fn warnings(
 impl FallbackProvider for StoredFallback {
     fn fallback_locations(&self) -> Option<Selector> {
         // 读不出来时按没有设置算：数据不去用户没说的地方。
-        parse_selector(&fallback(&self.0).ok()??).ok()
+        fallback(&self.0).ok()?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::LocationId;
 
     fn change(f: impl FnOnce(&mut Change)) -> Change {
         let mut c = Change::default();
@@ -2102,9 +2343,9 @@ mod tests {
         )
         .unwrap();
 
-        let text = describe(&meta).unwrap();
+        let text = describe(&meta, &LocationNames::default()).unwrap();
         assert!(
-            text.contains("保底 2 份，按存储位置计；同时写持久副本 全部"),
+            text.contains("保底份数 2 份，按存储位置计；读缓存 不用；同时写持久副本 全部"),
             "{text}"
         );
         assert_eq!(parse_concurrent_copies("all"), Some(Count::All));
@@ -2182,7 +2423,8 @@ mod tests {
             load(&meta).unwrap().fallback_selector(),
             Some(Selector::tag("media", "hdd").and("place", "home"))
         );
-        assert!(s.describe().ends_with("备用存储位置 media=hdd,place=home"));
+        let said = || describe(&meta, &LocationNames::default()).unwrap();
+        assert!(said().ends_with("备用存储位置 media=hdd,place=home"));
         // 它不属于策略。
         assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
         // 写法不对：什么都不改。
@@ -2209,12 +2451,7 @@ mod tests {
         assert!(load(&meta).unwrap().fallback.is_some());
         update(&meta, &change(|c| c.fallback = Some(String::new()))).unwrap();
         assert_eq!(load(&meta).unwrap().fallback, None);
-        assert!(
-            load(&meta)
-                .unwrap()
-                .describe()
-                .ends_with("备用存储位置 不用")
-        );
+        assert!(said().ends_with("备用存储位置 不用"));
     }
 
     #[test]
@@ -2224,12 +2461,12 @@ mod tests {
             Selector::tag("a,b", r"c\").and("d", r"\,e"),
             Selector::tag("path", r"C:\x"),
         ] {
-            let text = sel.to_string();
+            let text = sel.to_stored();
             assert_eq!(parse_selector(&text).unwrap(), sel, "{text}");
             assert_eq!(parse_clause_selector(&text).unwrap(), sel, "{text}");
         }
         assert_eq!(
-            Selector::tag("tier", "ssd,fast").to_string(),
+            Selector::tag("tier", "ssd,fast").to_stored(),
             r"tier=ssd\,fast"
         );
         // 反斜杠后面不是逗号或反斜杠时原样留着。
@@ -2239,26 +2476,180 @@ mod tests {
         );
     }
 
+    /// 加一条存储位置的记录，返回它的 id。
+    fn add_location(meta: &Meta, n: u8, name: &str) -> LocationId {
+        let id = LocationId([n; 16]);
+        meta.with(|c| {
+            Ok(c.execute(
+                "INSERT INTO location(location_id, name, driver, config, created_at)
+                 VALUES(?1, ?2, 'local-dir', '', 0)",
+                params![id.0.as_slice(), name],
+            )?)
+        })
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn a_named_selector_is_stored_by_id_and_never_read_from_what_a_user_types() {
+        let sel = Selector::named([LocationId([1; 16]), LocationId([0xab; 16])]);
+        let text = sel.to_stored();
+        assert_eq!(
+            text,
+            format!("location:{},{}", "01".repeat(16), "ab".repeat(16))
+        );
+        assert_eq!(stored_selector(&text).unwrap(), sel);
+        assert!(parse_clause_selector(&text).is_err() && parse_selector(&text).is_err());
+        // 看着像的标签仍是标签；写坏了的报错，不当成“任意”。
+        for tag in [
+            Selector::tag("location:a", "b"),
+            Selector::tag("location:", "").and("x", "y"),
+        ] {
+            assert_eq!(stored_selector(&tag.to_stored()).unwrap(), tag);
+        }
+        for bad in ["location:", "location:01", "location:zz,"] {
+            assert!(stored_selector(bad).is_err(), "{bad}");
+        }
+        assert!(stored_selector("").unwrap().is_any());
+    }
+
+    #[test]
+    fn naming_a_location_needs_it_to_exist_unless_it_was_named_before() {
+        let meta = Meta::open_memory().unwrap();
+        let (a, b) = (add_location(&meta, 1, "a"), add_location(&meta, 2, "b"));
+        let on = |ids: &[LocationId]| {
+            vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::named(ids.iter().copied()),
+            )]
+        };
+        let create = |name: &str, clauses| ConfigChange::CreateRequirement {
+            name: name.into(),
+            clauses,
+        };
+        assert!(super::change(&meta, &create("空", on(&[]))).is_err());
+        let (config, id) = super::change(&meta, &create("两块", on(&[a, b]))).unwrap();
+        let id = id.unwrap();
+        assert_eq!(config, super::config(&meta).unwrap(), "读回来一样");
+        assert_eq!(named_by_text(&meta, a), ["副本要求 两块（没有被引用）"]);
+        let (version, before) = snapshot(&meta).unwrap();
+        commit(&meta, &version, &before, Some(Some(&Selector::named([a])))).unwrap();
+        assert_eq!(named_by_text(&meta, a).last().unwrap(), "备用存储位置");
+        // 拿着旧的列表：选好之后 a 被移除了，版本号没有变，保存和预览都拒绝。
+        let (version, before) = snapshot(&meta).unwrap();
+        meta.with(|c| Ok(c.execute("DELETE FROM location WHERE name='a'", [])?))
+            .unwrap();
+        let after = before.apply(&create("新的", on(&[a]))).unwrap();
+        assert!(commit(&meta, &version, &after, None).is_err());
+        assert!(crate::policy_preview::preview(&meta, &[], None, &before, &after).is_err());
+        assert_eq!(super::config(&meta).unwrap(), before);
+        // 原来就点名它的副本要求照样能改名、能留着它，备用存储位置也是。
+        let keep = ConfigChange::UpdateRequirement {
+            id,
+            name: "改了名".into(),
+            clauses: on(&[a, b]),
+        };
+        let after = before.apply(&keep).unwrap();
+        let fallback = Selector::named([a, b]);
+        commit(&meta, &version, &after, Some(Some(&fallback))).unwrap();
+        assert_eq!(super::fallback(&meta).unwrap(), Some(fallback));
+        // 显示现在的名字，移除了的说明。
+        let names = crate::locations::names(&meta).unwrap();
+        assert_eq!(
+            clauses_text(&on(&[a, b]), &names),
+            "1 份，放在 已移除的存储位置 01010101、b"
+        );
+    }
+
+    fn named_by_text(meta: &Meta, id: LocationId) -> Vec<String> {
+        meta.with(|c| named_by(c, id)).unwrap()
+    }
+
+    #[test]
+    fn an_automatic_requirement_does_not_put_location_names_into_its_own_name() {
+        let meta = Meta::open_memory().unwrap();
+        let (a, b) = (add_location(&meta, 1, "a"), add_location(&meta, 2, "b"));
+        let one = |id| [ReplicaRequirementClause::n_of(1, Selector::named([id]))];
+        let mut config = PolicyConfig::default();
+        let first = config.auto_requirement(&one(a));
+        assert_eq!(config.auto_requirement(&one(a)), first);
+        let second = config.auto_requirement(&one(b));
+        assert_ne!(second, first);
+        assert!(is_auto_name(config.requirement(second).unwrap()));
+        let name = &config.requirement(first).unwrap().name;
+        assert_eq!(name, "1 份，放在 点名的 1 个存储位置");
+        let parts = PolicyParts {
+            expected_placement: Some(first),
+            ..PolicyParts::default()
+        };
+        let text = |names: &LocationNames| {
+            part_text(&config, &parts, Part::ExpectedPlacement, names).unwrap()
+        };
+        assert_eq!(
+            text(&[(a, "旧".to_string())].into_iter().collect()),
+            "1 份，放在 旧"
+        );
+        assert_eq!(
+            text(&[(a, "新".to_string())].into_iter().collect()),
+            "1 份，放在 新"
+        );
+    }
+
+    #[test]
+    fn saving_points_out_named_locations_that_are_gone() {
+        let gone = LocationId([9; 16]);
+        let locs = [loc(1), loc(2)];
+        let clause = |s| vec![ReplicaRequirementClause::n_of(1, s)];
+        let codes = |p: &Policy, f: Option<&Selector>| -> Vec<&'static str> {
+            warnings(p, f, &locs).into_iter().map(|w| w.code).collect()
+        };
+        let mut p = Policy::new(clause(Selector::named([locs[0].id, gone])));
+        assert_eq!(codes(&p, None), ["named_location_removed"]);
+        // 都移除了：写入会失败，也说出来。
+        p.expected_placement = clause(Selector::named([gone]));
+        assert_eq!(
+            codes(&p, None),
+            ["named_location_removed", "min_copies_unreachable"]
+        );
+        p.expected_placement = clause(Selector::any());
+        p.read_cache = Some(CacheRequirement {
+            clauses: clause(Selector::named([gone])),
+            ttl: std::time::Duration::from_secs(1),
+        });
+        assert_eq!(codes(&p, None), ["named_location_removed"]);
+        p.read_cache = None;
+        let partly = Selector::named([locs[1].id, gone]);
+        assert_eq!(codes(&p, Some(&partly)), ["named_location_removed"]);
+        let all_gone = Selector::named([gone]);
+        assert_eq!(codes(&p, Some(&all_gone)), ["fallback_no_match"]);
+        assert!(
+            !warnings(&p, Some(&all_gone), &locs)[0]
+                .text
+                .contains("标签")
+        );
+    }
+
     #[test]
     fn the_fallback_is_saved_with_the_settings_and_their_version() {
         let meta = Meta::open_memory().unwrap();
         let (base, config) = snapshot(&meta).unwrap();
-        commit(&meta, &base, &config, Some(" spare = y ")).unwrap();
-        assert_eq!(fallback(&meta).unwrap().as_deref(), Some("spare=y"));
+        let spare = Selector::tag("spare", "y");
+        commit(&meta, &base, &config, Some(Some(&spare))).unwrap();
+        assert_eq!(fallback(&meta).unwrap(), Some(spare.clone()));
         assert!(
             crate::data::full_reconcile_requested(&meta)
                 .unwrap()
                 .is_some()
         );
         // 只改了备用存储位置也算改动：拿着之前的版本号再保存被拒绝。
-        assert!(commit(&meta, &base, &config, Some("")).is_err());
-        assert_eq!(fallback(&meta).unwrap().as_deref(), Some("spare=y"));
+        assert!(commit(&meta, &base, &config, Some(None)).is_err());
+        assert_eq!(fallback(&meta).unwrap(), Some(spare));
         let (now, _) = snapshot(&meta).unwrap();
         assert!(
-            commit(&meta, &now, &config, Some("spare")).is_err(),
-            "写法不对"
+            commit(&meta, &now, &config, Some(Some(&Selector::any()))).is_err(),
+            "没有“所有存储位置”的写法"
         );
-        commit(&meta, &now, &config, Some("")).unwrap();
+        commit(&meta, &now, &config, Some(None)).unwrap();
         assert_eq!(fallback(&meta).unwrap(), None);
     }
 

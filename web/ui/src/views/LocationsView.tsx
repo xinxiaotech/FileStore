@@ -4,7 +4,9 @@ import {
   actionsOf,
   drainDone,
   drainProtectedText,
+  drainStuckByNaming,
   drainUnplacedText,
+  drainUnreachableText,
   RESERVE_LAYER_LABEL,
   checkEveryText,
   reserveHit,
@@ -41,6 +43,8 @@ export interface LocationsViewProps {
   onAdd: () => void
   /** 点详情里匹配的副本要求：到放置策略页，选中这个副本要求。 */
   onOpenRequirement: (name: string) => void
+  /** 到放置策略页，改掉点名它的设置。 */
+  onOpenPolicy: () => void
 }
 
 export function LocationsView(p: LocationsViewProps) {
@@ -97,22 +101,22 @@ export function LocationsView(p: LocationsViewProps) {
               </table>
             </div>
           </Card>
-          {selected ? <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
+          {selected ? <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationInfo; now: number; onAction: LocationsViewProps['onAction']; onOpenRequirement: (name: string) => void }) {
+function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: { l: LocationInfo; now: number } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy'>) {
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
   return (
     <div className="cols">
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
         <div className="stack" style={{ gap: 16 }}>
-          {why && (drainDone(l) ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
-              <b>{l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
+          {why && (drainDone(l) && !l.namedBy?.length ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
+              <b>{drainDone(l) ? '还不能移除：' : l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
               {why}
             </Note>)}
           <dl className="kv">
@@ -164,7 +168,13 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
               <div className="label">进度</div>
               {l.progress.percent != null && <Bar percent={l.progress.percent} label="已完成" />}
               <div className="muted" style={{ marginTop: 6 }}>{l.progress.label}</div>
-              {drainUnplacedText(l) && <Note kind="warn">{drainUnplacedText(l)}</Note>}
+              {drainUnplacedText(l) && (
+                <Note kind="warn">
+                  {drainUnplacedText(l)}
+                  {drainStuckByNaming(l) && <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={onOpenPolicy}>到放置策略页</button></div>}
+                </Note>
+              )}
+              {drainUnreachableText(l) && <Note kind="warn">{drainUnreachableText(l)}</Note>}
               {drainProtectedText(l) && <Note kind="warn">{drainProtectedText(l)}</Note>}
             </div>
           )}
@@ -173,7 +183,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
               <button
                 key={a}
                 type="button"
-                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l)) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
+                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l) && !l.namedBy?.length) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
                 onClick={() => onAction(a, l)}
               >
                 {ACTION_LABEL[a]}
