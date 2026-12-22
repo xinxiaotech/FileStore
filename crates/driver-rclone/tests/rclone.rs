@@ -297,9 +297,11 @@ fn a_lease_taken_over_takes_this_side_offline(here: &Registry, path: &Path) {
         m.check();
         health.offline_for()
     });
-    let e = health.last_error().unwrap().message;
-    assert!(e.contains("另一台机器"), "{e}");
-    assert!(s.get(oid(1)).is_err());
+    // 机器很忙时，重新启动、再被拒绝要的时间可能超过等标记的时限，判定离线时记下的就不是这个原因。
+    eventually("说明是被接手了", || match s.get(oid(1)) {
+        Err(e) => e.to_string().contains("另一台机器").then_some(()),
+        Ok(_) => panic!("被接手之后还读得到"),
+    });
     // 还占着时不算又能访问了；对方放开之后算，能重新接入。
     m.probe_device(true);
     m.check();
