@@ -1396,8 +1396,9 @@ fn write_check_report(
         .map(|l| (l.id, l.name))
         .collect();
     let mut lines = vec![format!(
-        "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
+        "核对 {} 份副本{}：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
         r.checked,
+        r.earlier_note(),
         r.missing.len(),
         r.corrupt.len(),
         r.unreachable,

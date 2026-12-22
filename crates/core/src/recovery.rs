@@ -268,12 +268,17 @@ impl RecoveryHold {
         }
     }
 
+    /// 保护开始的时间（毫秒）；记录读不懂、不知道时是 `None`，这时不能凭核对时间跳过任何副本。
+    pub(crate) fn started(&self) -> Option<u64> {
+        (self.since_ms > 0).then_some(self.since_ms)
+    }
+
     /// 给人看的说明：为什么保护着，怎样结束。`name` 给出存储位置的名字。
     pub fn describe(&self, name: impl Fn(LocationId) -> String) -> String {
         let from = self.origin.label();
         match &self.checked {
             None => format!(
-                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check"
+                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
             ),
             Some(c) => format!(
                 "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}（没有接入、离线，或者有副本读不出来）。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。把它们接上再启动 serve 或 mount，会自己再检查一次；确定不等它们了，运行 maintain lift-recovery-hold",
@@ -369,7 +374,8 @@ pub(crate) fn prepare(
 }
 
 /// 清空待删除表（恢复出的待删除记录可能指着后来又成了最后一份好副本的文件；不删最多是漏掉些空间），
-/// 记下恢复保护。
+/// 记下恢复保护。恢复之后的检查跳过保护开始之后核对通过的副本，所以恢复出的库里不能有比现在还晚的
+/// 核对时间（记下它时或者现在时钟不准）：清掉，当作没有核对过。
 pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
     let hold = RecoveryHold {
         since_ms: crate::tasks::now_ms(),
@@ -380,6 +386,10 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
     meta.with(|c| {
         let tx = c.transaction()?;
         tx.execute("DELETE FROM gc_queue", [])?;
+        tx.execute(
+            "UPDATE replica SET verified_at=NULL WHERE verified_at >= ?1",
+            [hold.since_ms as i64],
+        )?;
         tx.execute(
             "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
             rusqlite::params![HOLD_KEY, hold.encode()],

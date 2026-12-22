@@ -523,8 +523,9 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}{}",
+                "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}{}",
                 r.checked,
+                r.earlier_note(),
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,

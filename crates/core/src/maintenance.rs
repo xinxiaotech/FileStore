@@ -516,6 +516,11 @@ fn auto_worker(
                 layer
                     .reconcile_invalidated_with(&mut progress)
                     .map(Report::Reconcile)
+            } else if kind == Kind::Check {
+                // 自己发起的整体检查只有恢复之后的那一种。
+                layer
+                    .check_after_recovery_with(&mut progress)
+                    .map(Report::Check)
             } else {
                 crate::tasks::execute(layer, kind, &mut progress)
             }
@@ -1430,6 +1435,109 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(checks(), 2);
         m.stop();
+    }
+
+    /// 有核对时间的副本。
+    fn verified(layer: &DataLayer) -> Vec<crate::storage::ObjectId> {
+        layer
+            .meta()
+            .with(|c| {
+                let mut s =
+                    c.prepare("SELECT object_id FROM replica WHERE verified_at NOT NULL")?;
+                let rows = s.query_map([], |r| r.get(0))?;
+                Ok(rows.map(|r| crate::storage::ObjectId(r.unwrap())).collect())
+            })
+            .unwrap()
+    }
+
+    /// 恢复之后的检查被打断：已经核对过的记着，重新启动之后只读剩下的，读完就解除保护。
+    #[test]
+    fn an_interrupted_check_after_recovery_goes_on_where_it_stopped() {
+        let (layer, managed, controls, view, _policy) = setup(1, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, &[7; 160]).unwrap();
+        layer.flush(id).unwrap();
+        let total = controls[0].object_count();
+        assert!(total > 24, "{total}");
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Snapshot, None).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        // 读到一半：进程这时没了，也只丢掉最近的几份。
+        let mut kept = 0;
+        let r = layer
+            .check_with(&mut |n, _| {
+                if n == 20 {
+                    kept = verified(&layer).len();
+                }
+                n < 21
+            })
+            .unwrap();
+        assert!(r.cancelled);
+        assert!((16..=20).contains(&kept), "{kept}");
+        let done = verified(&layer);
+        assert_eq!(done.len(), 21, "取消时都写回");
+        assert!(layer.recovery_hold().unwrap().is_some());
+        // 查过的后来坏了：再读到它们就会报告出来，用来看出读了没有。
+        for o in &done {
+            controls[0].overwrite_directly(*o, b"broken".to_vec());
+        }
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view.clone(),
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                ..quiet()
+            },
+            |_| {},
+        );
+        wait_for("保护解除", || layer.recovery_hold().unwrap().is_none());
+        m.stop();
+        let last = layer.last_check().unwrap().unwrap();
+        assert_eq!((last.good, last.corrupt, last.lost), (total, 0, 0));
+        let f = tasks.finished();
+        let check = f.iter().find(|f| f.kind == Kind::Check).unwrap();
+        assert!(check.message.contains("21 份"), "{}", check.message);
+        // 用户自己要求的检查全部重读。
+        assert_eq!(layer.check().unwrap().corrupt.len(), done.len());
+    }
+
+    /// 能跳过的只有恢复之后确实核对通过的：恢复出的库里记着的核对时间哪怕比恢复还晚（时钟不准）也不
+    /// 算；之后又查出有问题、暂缓修复的要重新读。
+    #[test]
+    fn only_copies_that_passed_after_the_recovery_are_skipped() {
+        let (layer, _managed, controls, _view, _policy) = setup(1, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdefghijkl").unwrap();
+        layer.flush(id).unwrap();
+        let objects = controls[0].object_ids();
+        assert_eq!(objects.len(), 2);
+        let sql = |s: &str, o: crate::storage::ObjectId| {
+            let run = |c: &mut rusqlite::Connection| Ok(c.execute(s, [o.0.as_slice()])?);
+            assert_eq!(layer.meta().with(run).unwrap(), 1);
+        };
+        let later = "UPDATE replica SET verified_at=4000000000000 WHERE object_id=?1";
+        for o in &objects {
+            sql(later, *o);
+            controls[0].remove_directly(*o);
+        }
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
+        let r = layer.check_after_recovery_with(&mut |_, _| true).unwrap();
+        assert_eq!(r.missing.len(), 2);
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
+        objects.iter().for_each(|o| sql(later, *o));
+        sql(
+            "INSERT INTO repair_held(object_id, location_id, reason, found_at)
+             SELECT object_id, location_id, 'missing', 1 FROM replica WHERE object_id=?1",
+            objects[0],
+        );
+        let r = layer.check_after_recovery_with(&mut |_, _| true).unwrap();
+        assert_eq!(r.missing, [(objects[0], LocationId([1; 16]))]);
     }
 
     /// 给 `setup` 的存储位置补上记录：定期检查按记录里的周期选副本。

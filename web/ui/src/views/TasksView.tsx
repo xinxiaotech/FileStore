@@ -436,7 +436,7 @@ function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: R
       <div className="stack" style={{ gap: 10 }}>
         <span>{`元数据库在 ${dateTime(h.since)}（${span(Math.max(0, now - h.since))}前）从${from}恢复${h.dataAt != null ? `，快照取于 ${dateTime(h.dataAt)}` : ''}。那之后副本可能搬过家，它记着的不一定对：完整性检查查过全部存储位置之前，不回收、不淘汰缓存、不移除多余的副本、不删除被隔离的副本；读写和复制照常。`}</span>
         {h.checkedAt == null ? (
-          <Note kind="info">{checking ? '正在检查，进度在下面的“后台任务”里。查过全部存储位置就自动解除。' : '恢复之后的检查还没有做完过。常驻进程会自己开始；取消了的话过一小时再试，也可以现在检查。请先把所有的存储位置都接上。'}</Note>
+          <Note kind="info">{checking ? '正在检查，进度在下面的“后台任务”里。查过全部存储位置就自动解除。' : '恢复之后的检查还没有做完过。常驻进程会自己开始，被打断了会接着查，已经核对过的不重读；取消了的话过一小时再试，也可以现在检查。请先把所有的存储位置都接上。'}</Note>
         ) : (
           <Note kind="warn">
             <b>{`这些存储位置没有查全：${h.missing.join('、')}。`}</b>
