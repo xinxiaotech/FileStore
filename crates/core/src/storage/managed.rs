@@ -303,6 +303,25 @@ impl ManagedStore {
         }
     }
 
+    /// 接入之后查第一次空间：保留空间的判断从第一次写入起就要用。最多等 `limit`，等不到的在后台接着
+    /// 查，这期间不知道空间有多少：查空间很慢的存储位置不能拖住启动。
+    pub fn first_stat(&self, limit: Duration) {
+        let s = self.0.clone();
+        if s.refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().spawn(move || {
+            let _ = s.stat();
+            s.refreshing.store(false, Ordering::SeqCst);
+            let _ = done.send(());
+        });
+        match started {
+            Ok(_) => drop(wait.recv_timeout(limit)),
+            Err(_) => self.0.refreshing.store(false, Ordering::SeqCst),
+        }
+    }
+
     /// 同 [`Self::check_in_background`]，只核对身份标记，不查空间。
     ///
     /// 平时可以用系统缓存里的，免得盘一直睡不着；有调用在驱动里时盘本来就醒着，从设备上读，

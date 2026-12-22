@@ -272,3 +272,61 @@ fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine(
     r.write_file("/b", b"after the update");
     assert_eq!(r.ok(&["file", "cat", "/b"]), "after the update");
 }
+
+/// 一个存储位置的驱动查空间、接入都没有回应：别的照样启动，启动中也停得下来。
+#[cfg(unix)]
+#[test]
+fn a_driver_that_does_not_answer_holds_up_neither_the_start_nor_ctrl_c() {
+    let Some(python) = python() else { return };
+    let mut r = Rig::new(python);
+    let path = format!("path={}", r.dir.path().join("place").display());
+    r.ok(&["driver", "enable", "example-dir", "--yes"]);
+    r.ok(&[
+        "location",
+        "add",
+        "ext",
+        "--driver",
+        "example-dir",
+        "-c",
+        &path,
+    ]);
+    let program = r.config().join("drivers/example-dir/driver.py");
+    let original = std::fs::read_to_string(&program).unwrap();
+    let hang_in = |op: &str| {
+        let hangs = format!("def {op}(request, body):\n    import time; time.sleep(1000)\n");
+        let text = original.replace(&format!("def {op}(request, body):\n"), &hangs);
+        assert_ne!(text, original);
+        std::fs::write(&program, text).unwrap();
+        r.ok(&["driver", "enable", "example-dir", "--yes"]);
+    };
+    let interrupt = |c: &mut Child| {
+        let sent = Command::new("kill")
+            .args(["-INT", &c.id().to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+        let begun = Instant::now();
+        assert!(c.wait().unwrap().success());
+        begun.elapsed()
+    };
+
+    hang_in("op_claim");
+    let mut child = r
+        .command(&["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // 接入最多要等两分钟：这时还没有接入完。
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none());
+    let took = interrupt(&mut child);
+    assert!(took < Duration::from_secs(20), "{took:?}");
+
+    hang_in("op_stat");
+    let begun = Instant::now();
+    r.start();
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}");
+    assert!(r.ok(&["location", "status"]).contains("ext  在线"));
+    let took = interrupt(r.serve.as_mut().unwrap());
+    assert!(took < Duration::from_secs(40), "{took:?}");
+}

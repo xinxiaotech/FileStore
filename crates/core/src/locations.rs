@@ -1140,9 +1140,7 @@ impl LiveLocations {
         store: Arc<dyn ObjectStore>,
         auto: bool,
     ) {
-        let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
-        // 先查一次空间：保留空间的判断从第一次写入起就要用。
-        let _ = m.stat();
+        let m = managed(id, store);
         layer.attach(id, m.clone());
         self.managed.write().unwrap().push((id, m));
         self.problems.lock().unwrap().retain(|(i, _)| *i != id);
@@ -1680,6 +1678,17 @@ fn attach_one(
     Err(r)
 }
 
+/// 接入之后查第一次空间最多等多久。
+const FIRST_STAT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+
+/// 接入了的实例包上管理句柄，先查一次空间：一次性的命令没有后台的查询。
+fn managed(id: LocationId, store: Arc<dyn ObjectStore>) -> Arc<ManagedStore> {
+    let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
+    m.first_stat(FIRST_STAT);
+    m
+}
+
 /// 对每个记录的存储位置尝试接入一次，并核对身份标记。期望状态是下线的不接入：它们等用户上线。
 pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, ControlError> {
     let mut out = Attached {
@@ -1695,7 +1704,9 @@ pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, C
     let results: Vec<_> = std::thread::scope(|s| {
         let running: Vec<_> = records
             .iter()
-            .map(|rec| s.spawn(move || attach_one(rec, drivers)))
+            .map(|rec| {
+                s.spawn(move || attach_one(rec, drivers).map(|store| managed(rec.id, store)))
+            })
             .collect();
         running
             .into_iter()
@@ -1707,10 +1718,7 @@ pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, C
     });
     for (rec, result) in records.into_iter().zip(results) {
         match result {
-            Ok(store) => {
-                let m = Arc::new(ManagedStore::new(rec.id, store, ManagedOptions::default()));
-                // 先查一次空间：保留空间的判断从第一次写入起就要用，一次性的命令没有后台的查询。
-                let _ = m.stat();
+            Ok(m) => {
                 out.stores.push((rec.id, m.clone()));
                 out.managed.push((rec.id, m));
             }
@@ -2497,6 +2505,34 @@ mod tests {
         add("f").unwrap();
         r.live.attach_new(&layer, &r.drivers, "f").unwrap();
         assert!(attach().is_empty());
+    }
+
+    /// 查空间很慢的不拖住启动，也不拖住别的：空间先不知道，查到了再补上。
+    #[test]
+    fn a_location_that_is_slow_to_tell_its_space_does_not_hold_up_the_start() {
+        let r = rig();
+        let a = r.mem.control("a").unwrap();
+        a.set_capacity(Some(1000));
+        for m in r.live.managed() {
+            m.close().unwrap();
+        }
+        let held = a.hold_until_dropped(crate::storage::memory::Op::Stat);
+        let begun = std::time::Instant::now();
+        let attached = attach_all(&r.meta, &r.drivers).unwrap();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5));
+        assert!(attached.problems.is_empty());
+        let of_a = attached.managed[0].1.health();
+        assert_eq!(of_a.space().0, None);
+        assert!(
+            attached.managed[1..]
+                .iter()
+                .all(|(_, m)| m.health().online())
+        );
+        drop(held);
+        while of_a.space().0 != Some(1000) {
+            assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// 待启用的丢失过、又上线了也还是待启用：只有启用（先有预览）才往那里放数据。

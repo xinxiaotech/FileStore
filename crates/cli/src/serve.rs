@@ -13,6 +13,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
     enum Msg {
         Stop,
         Created,
+        Opened(Box<Result<Opened, Failure>>),
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = tx.clone();
@@ -64,9 +65,22 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         }
         db = Some(chosen.lock().unwrap().clone());
     }
+    // 接入存储位置可能要等很久（网络上的、驱动没有回应的）：在单独的线程里做，这期间也能停止。
+    let opened = tx.clone();
+    std::thread::spawn(move || opened.send(Msg::Opened(Box::new(open_all(&db, Need::Daemon)))));
+    let opened = loop {
+        match rx.recv() {
+            Ok(Msg::Opened(o)) => break (*o)?,
+            Ok(Msg::Created) => {}
+            _ => {
+                eprintln!("还在接入存储位置，不等了，停止");
+                return Ok(());
+            }
+        }
+    };
     let stop = tx.clone();
     let daemon = start_daemon(
-        open_all(&db, Need::Daemon)?,
+        opened,
         Some(&listen),
         webdav,
         Arc::new(move || {
