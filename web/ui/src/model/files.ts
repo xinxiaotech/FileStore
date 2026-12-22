@@ -71,7 +71,7 @@ export interface ReplicaRow {
 }
 
 /** 一条文件标签和它的来源。 */
-export interface FileLabel {
+export interface FileTag {
   key: string
   /** 可以为空：只做标记。 */
   value: string
@@ -107,7 +107,7 @@ export interface FileDetail {
   /** 副本所在的存储位置；后端还没有时不给。 */
   replicas?: ReplicaRow[]
   /** 文件标签；后端还没有时不给。 */
-  labels?: FileLabel[]
+  fileTags?: FileTag[]
   /** 策略五部分各自的生效值和来源；后端还没有时不给。 */
   policy?: PolicySource[]
   /** 所有者的名字；后端还没有时不给。 */

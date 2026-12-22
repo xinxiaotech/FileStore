@@ -34,3 +34,5 @@ tempfile = "3"
 # 挂载测试里要在同一个目录上挂一个别的 FUSE 文件系统。
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 fuser = { version = "*", default-features = false }
+# 经挂载读写扩展属性（文件标签）。
+libc = "0.2"

@@ -220,49 +220,20 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             }
         }
         FsCommand::Policy {
-            copies,
-            read_cache,
-            write_cache,
-            cache_ttl,
-            spread,
-            min_copies,
-            count_by,
-            concurrent_copies,
+            parts,
             fallback,
+            dry_run,
         } => {
             let meta = open_meta(db, true)?;
-            let change = policy_store::Change {
-                copies,
-                spread_by: spread,
-                min_copies,
-                count_by,
-                concurrent_copies,
-                read_cache,
-                write_cache,
-                cache_ttl,
-                fallback,
-            };
-            if change.is_empty() {
-                println!(
-                    "{}",
-                    policy_store::describe(&meta).map_err(|e| e.to_string())?
-                );
-                return Ok(());
-            }
-            // 整体核对，不合理时什么都不改。
-            let saved = policy_store::update(&meta, &change).map_err(|e| e.to_string())?;
-            println!("{}", saved.describe());
-            // 按现有的存储位置指出看得出的矛盾；只看配置，不用接入存储位置。
-            let nothing_attached = locations::Attached {
-                stores: Vec::new(),
-                managed: Vec::new(),
-                problems: Vec::new(),
-            };
-            let view = locations::view(&meta, &nothing_attached).map_err(|e| e.to_string())?;
-            let fallback = saved.fallback_selector();
-            for w in policy_store::warnings(&saved.policy(), fallback.as_ref(), &view) {
-                println!("提示：{}", w.text);
-            }
+            crate::policy_cmd::policy(&meta, parts, fallback, dry_run)?;
+        }
+        FsCommand::Requirement(cmd) => {
+            let meta = open_meta(db, true)?;
+            crate::policy_cmd::requirement(&meta, cmd)?;
+        }
+        FsCommand::Binding(cmd) => {
+            let meta = open_meta(db, true)?;
+            crate::policy_cmd::binding(&meta, cmd)?;
         }
     }
     Ok(())
@@ -492,7 +463,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
 }
 
 /// 多久以前，给人看的说法。
-fn ago(now_ms: u64, at_ms: u64) -> String {
+pub(crate) fn ago(now_ms: u64, at_ms: u64) -> String {
     let s = now_ms.saturating_sub(at_ms) / 1000;
     match s {
         0..60 => format!("{s} 秒前"),
@@ -1047,16 +1018,20 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
         Need::Nothing
     };
     let o = open_all(db, need)?;
+    let layer = o.layer.clone();
     let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
         .map_err(|e| e.to_string())?;
-    files::run(
+    let result = files::run(
         &fs,
         cmd,
         &mut files::Io {
             stdin: &mut std::io::stdin(),
             out: &mut std::io::stdout().lock(),
         },
-    )?;
+    );
+    // 改了标签的文件要重新规划：没有常驻进程接着做，记成全量调和的请求留给下一个。
+    layer.persist_invalidated().map_err(|e| e.to_string())?;
+    result?;
     Ok(())
 }
 

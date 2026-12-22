@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use filestore_core::clock::Timestamp;
 use filestore_core::naming::{
-    Attr, Ctx, DirEntry, Fs, FsError, Kind, RenameFlags as NameRenameFlags, SetAttr, XattrFlag,
+    Attr, Ctx, DirEntry, Entry, Fs, FsError, Kind, RenameFlags as NameRenameFlags, SetAttr,
+    XattrFlag,
 };
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo,
@@ -700,7 +701,10 @@ impl fuser::Filesystem for FuseFs {
         } else {
             XattrFlag::Any
         };
-        match self.fs.set_xattr(&ctx(req), self.i(ino), n, value, flag) {
+        match self
+            .fs
+            .set_xattr(&ctx(req), self.i(ino), n, value, flag, Entry::Mount)
+        {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
         }

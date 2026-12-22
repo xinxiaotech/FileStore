@@ -62,9 +62,9 @@ export interface BindingRow {
   fileCount: number
   /**
    * 预期位置是否达成；这条绑定没有设置预期位置时为 null。
-   * 副本在离线或需要处理的存储位置上仍算达成，但单独标为“部分暂不可用”。
+   * 副本在离线或需要处理的存储位置上仍算达成，但单独标为“部分暂不可用”。后端还没有时不给。
    */
-  placement: null | { state: 'met' } | { state: 'met-unavailable'; files: number } | { state: 'unmet'; files: number }
+  placement?: null | { state: 'met' } | { state: 'met-unavailable'; files: number } | { state: 'unmet'; files: number }
 }
 
 /** 文件系统级设置的五部分：都有值，只有存储形态在后端还没有时不给。 */
@@ -93,27 +93,10 @@ export interface NewFileRules {
   rules: {
     /** 扩展名条件，多个用逗号隔开，例如“.ts, .flv”；空表示任何普通文件。 */
     extensions: string
-    labels: Tag[]
+    fileTags: Tag[]
     /** 带着这条规则打的标签的文件数。 */
     fileCount: number
   }[]
-}
-
-/**
- * 副本要求还不能起名字时（后端还没有），预期位置、读缓存、写缓存直接填在这里，
- * 编辑区不用 placement、readCache、writeCache 三个名字，两个缓存的有效期共用 readTtl。后端补上后去掉。
- */
-export interface InlineRequirements {
-  /** 预期位置：在任意存储位置上存几份持久副本。 */
-  copies: number
-  /** 预期位置的分散键：这个标签相同的存储位置至多放一份；空表示不限。 */
-  spreadBy: string
-  /** 读缓存、写缓存放在哪些存储位置，写成一个 键=值；空表示不用。 */
-  readCache: string
-  writeCache: string
-  /** 上面两个条件现在匹配到的存储位置的名字。 */
-  readCacheMatched: string[]
-  writeCacheMatched: string[]
 }
 
 /** 正在编辑的绑定。五个部分各有一个开关：关着表示这条绑定不管这一部分。 */
@@ -145,8 +128,6 @@ export interface BindingDraft {
   encrypt: boolean
   /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空表示不用。 */
   fallback: string
-  /** 副本要求还不能起名字时，预期位置和缓存直接填在这里；见 InlineRequirements。 */
-  inline?: InlineRequirements
 }
 
 /** 按当前存储位置对正在编辑的绑定算出的提示。bad 的不能保存。 */
@@ -170,4 +151,16 @@ export interface PolicyPreview {
   space: { ok: boolean; text: string } | null
   /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */
   conflict?: string
+}
+
+/**
+ * 不经编辑区、点了就要做的改动（调整绑定的顺序、删除绑定）：先给出预览，确认后才保存。删除副本要求不经过这里，
+ * 直接删（只能删没被引用的，不影响任何文件）。
+ * preview 还在算时不给；算不出时 error 是原因，不能确认。
+ */
+export interface PendingChange {
+  /** 要做什么，例如“第 3 条上移”“删除第 2 条绑定”。 */
+  title: string
+  preview?: PolicyPreview
+  error?: string
 }

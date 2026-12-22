@@ -1,27 +1,1225 @@
-//! 没有命名层时的策略：存在元数据库里的一个全局策略——预期位置（几份、可选的分散键）、
-//! 保底份数（可选的计数键）、写入时同时写几份持久副本、读写缓存；以及文件系统级的备用存储位置
-//! （不属于策略，和它们一起设置）。
+//! 放置策略的设置，存在元数据库里，属于文件系统自己：起了名字的副本要求、绑定（文件标签条件
+//! 加上策略的几个部分）、文件系统级设置（没有绑定给出某一部分时用的值），以及文件系统级的
+//! 备用存储位置（不属于策略，和它们一起设置）。
+//!
+//! 求一个文件的策略时整套设置放在内存里（[`PolicyConfig`]），五部分各自按顺序取第一条命中并
+//! 给出了这一部分的绑定，没有就用文件系统级设置，再没有用内置默认。存储形态还没有实现，
+//! 绑定和文件系统级设置只有其余四部分。
+//!
+//! 任何改动都在同一个事务里把 `param` 里的 `policy_version` 加一（内存里的一套据此重读），并
+//! 记下需要一次全量调和（[`crate::data::request_full_reconcile`]）。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::data::{BlobId, DataError};
+use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy, PolicyProvider,
-    ReplicaRequirementClause, Selector, WritePolicy, by_configuration, fallback_targets,
-    write_targets,
+    CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy,
+    ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
+    split_conditions, unescape, write_targets,
 };
-
-pub struct StoredPolicy(pub Arc<Meta>);
 
 /// 存在元数据库里的备用存储位置设置。
 pub struct StoredFallback(pub Arc<Meta>);
 
-const DEFAULT_CACHE_TTL: u64 = 7 * 24 * 3600;
+/// 缓存有效期的内置默认（秒）：选了缓存而没有给有效期时用它。
+pub const DEFAULT_CACHE_TTL: u64 = 7 * 24 * 3600;
 
-/// 全局策略的各项设置，和元数据库里存的一一对应。
+/// `param` 里设置的版本号：任何改动都加一。
+const VERSION_KEY: &str = "policy_version";
+/// `param` 里备用存储位置的键。
+const FALLBACK_KEY: &str = "fallback_locations";
+
+pub type RequirementId = i64;
+pub type BindingId = i64;
+
+/// 起了名字的副本要求：一组条目，被预期位置、读缓存、写缓存引用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedRequirement {
+    pub id: RequirementId,
+    pub name: String,
+    pub clauses: Vec<ReplicaRequirementClause>,
+}
+
+/// 读策略这一部分：读缓存引用的副本要求（`None` 是不建缓存）和它的有效期（秒）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadPart {
+    pub cache: Option<RequirementId>,
+    pub ttl: u64,
+}
+
+/// 写策略这一部分：同时写几份持久副本，写缓存引用的副本要求（`None` 是不用）和它的有效期。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritePart {
+    pub concurrent_copies: Count,
+    pub cache: Option<RequirementId>,
+    pub ttl: u64,
+}
+
+/// 策略的几个部分；`None` 表示没有给出，由后面的绑定、文件系统级设置或内置默认决定。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyParts {
+    pub expected_placement: Option<RequirementId>,
+    pub min_copies: Option<MinCopies>,
+    pub read: Option<ReadPart>,
+    pub write: Option<WritePart>,
+}
+
+/// 策略的一个部分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    ExpectedPlacement,
+    MinCopies,
+    Read,
+    Write,
+}
+
+impl Part {
+    pub const ALL: [Part; 4] = [
+        Part::ExpectedPlacement,
+        Part::MinCopies,
+        Part::Read,
+        Part::Write,
+    ];
+
+    /// 界面和命令行上的叫法。
+    pub fn label(self) -> &'static str {
+        match self {
+            Part::ExpectedPlacement => "预期位置",
+            Part::MinCopies => "保底份数",
+            Part::Read => "读策略",
+            Part::Write => "写策略",
+        }
+    }
+
+    /// 接口和命令行里的代码名。
+    pub fn code(self) -> &'static str {
+        match self {
+            Part::ExpectedPlacement => "expected_placement",
+            Part::MinCopies => "min_copies",
+            Part::Read => "read",
+            Part::Write => "write",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Part> {
+        Part::ALL.into_iter().find(|p| p.code() == s)
+    }
+}
+
+impl PolicyParts {
+    pub fn has(&self, part: Part) -> bool {
+        match part {
+            Part::ExpectedPlacement => self.expected_placement.is_some(),
+            Part::MinCopies => self.min_copies.is_some(),
+            Part::Read => self.read.is_some(),
+            Part::Write => self.write.is_some(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        Part::ALL.iter().all(|p| !self.has(*p))
+    }
+
+    /// 引用的副本要求，按部分。
+    fn references(&self) -> impl Iterator<Item = (Part, RequirementId)> + '_ {
+        let read = self.read.as_ref().and_then(|r| r.cache);
+        let write = self.write.as_ref().and_then(|w| w.cache);
+        [
+            (Part::ExpectedPlacement, self.expected_placement),
+            (Part::Read, read),
+            (Part::Write, write),
+        ]
+        .into_iter()
+        .filter_map(|(p, id)| id.map(|id| (p, id)))
+    }
+}
+
+/// 绑定：文件标签条件（一个或多个 `键=值`，文件的标签全部符合才命中），加上策略的几个部分。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    /// 新建、还没有保存的绑定是 0。
+    pub id: BindingId,
+    pub condition: Vec<(String, String)>,
+    pub parts: PolicyParts,
+}
+
+impl Binding {
+    pub fn matches(&self, tags: &Tags) -> bool {
+        self.condition.iter().all(|(k, v)| tags.get(k) == Some(v))
+    }
+}
+
+/// 一个部分的值来自哪里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartOrigin {
+    /// 按顺序的第几条绑定（从 0 起）和它的 id。
+    Binding(usize, BindingId),
+    FsLevel,
+    Builtin,
+}
+
+/// 整套设置。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyConfig {
+    pub requirements: Vec<NamedRequirement>,
+    /// 按先后顺序。
+    pub bindings: Vec<Binding>,
+    pub fs_level: PolicyParts,
+}
+
+/// 求出的策略，和每部分来自哪里（按 [`Part::ALL`] 的顺序）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub policy: Policy,
+    pub origins: [PartOrigin; 4],
+}
+
+/// 对设置的一次改动。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigChange {
+    CreateRequirement {
+        name: String,
+        clauses: Vec<ReplicaRequirementClause>,
+    },
+    UpdateRequirement {
+        id: RequirementId,
+        name: String,
+        clauses: Vec<ReplicaRequirementClause>,
+    },
+    /// 还被引用时拒绝。
+    DeleteRequirement(RequirementId),
+    SetFsLevel(PolicyParts),
+    /// 加在最后。
+    AddBinding {
+        condition: Vec<(String, String)>,
+        parts: PolicyParts,
+    },
+    UpdateBinding {
+        id: BindingId,
+        condition: Vec<(String, String)>,
+        parts: PolicyParts,
+    },
+    DeleteBinding(BindingId),
+    /// 新的先后顺序：现有全部绑定的 id 排一遍。
+    ReorderBindings(Vec<BindingId>),
+}
+
+fn invalid(text: impl Into<String>) -> DataError {
+    DataError::Invalid(text.into())
+}
+
+/// 标签的键：不能为空，不含等号、逗号和控制字符，首尾没有空白，至多 200 字节。
+pub fn check_tag_key(key: &str) -> Result<(), DataError> {
+    if key.is_empty() {
+        return Err(invalid("标签的键不能为空"));
+    }
+    if key.len() > MAX_TAG_KEY {
+        return Err(invalid(format!("标签的键至多 {MAX_TAG_KEY} 字节")));
+    }
+    check_tag_text(key, "键")
+}
+
+/// 标签的值：可以为空，不含等号、逗号和控制字符，首尾没有空白，至多 1024 字节。
+pub fn check_tag_value(value: &str) -> Result<(), DataError> {
+    if value.len() > MAX_TAG_VALUE {
+        return Err(invalid(format!("标签的值至多 {MAX_TAG_VALUE} 字节")));
+    }
+    check_tag_text(value, "值")
+}
+
+/// 标签的键最长多少字节：经挂载用扩展属性读写时，名字要加上前缀，Linux 上属性名至多 255 字节。
+pub const MAX_TAG_KEY: usize = 200;
+/// 标签的值最长多少字节。
+pub const MAX_TAG_VALUE: usize = 1024;
+
+fn check_tag_text(s: &str, what: &str) -> Result<(), DataError> {
+    if s.contains(['=', ',']) {
+        return Err(invalid(format!("标签的{what}里不能有等号和逗号：{s}")));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(invalid(format!("标签的{what}里不能有换行等控制字符")));
+    }
+    if s.trim() != s {
+        return Err(invalid(format!("标签的{what}首尾不能有空白：“{s}”")));
+    }
+    Ok(())
+}
+
+/// 文件标签条件的写法：`键=值`，几个用逗号分隔，全部符合才算；至少一个，同一个键只能写一次。
+/// 条件前后的空白去掉。
+pub fn parse_condition(s: &str) -> Result<Vec<(String, String)>, DataError> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(invalid(
+                "文件标签条件要写成 键=值，几个条件用逗号分隔，例如 类型=照片,重要度=高",
+            ));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        check_tag_key(k)?;
+        check_tag_value(v)?;
+        if out.iter().any(|(x, _)| x == k) {
+            return Err(invalid(format!("文件标签条件里键 {k} 写了两次")));
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+/// 条件写成 `键=值,键=值`。
+pub fn condition_text(condition: &[(String, String)]) -> String {
+    condition
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 备用存储位置的写法：`键=值`，几个条件用逗号分隔，全部符合才算；至少一个条件。
+/// 条件前后的空白去掉；键不能为空。键和值里的逗号和反斜杠写成 `\,`、`\\`（存储位置标签里
+/// 可以有逗号），和 [`Selector`] 写出来的一样。
+pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
+    let mut out = Vec::new();
+    for part in split_conditions(s) {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(invalid(
+                "备用存储位置要写成 键=值，几个条件用逗号分隔，例如 media=hdd,place=home",
+            ));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty() {
+            return Err(invalid("备用存储位置的条件里，等号前的键不能为空"));
+        }
+        out.push((unescape(k), unescape(v)));
+    }
+    Ok(Selector(out))
+}
+
+/// 条目的选择器的写法：和备用存储位置一样，但可以为空，表示任意存储位置。
+pub fn parse_clause_selector(s: &str) -> Result<Selector, DataError> {
+    if s.trim().is_empty() {
+        return Ok(Selector::any());
+    }
+    parse_selector(s).map_err(|_| {
+        invalid(format!(
+            "条目的存储位置条件要写成 键=值，几个条件用逗号分隔；留空表示任意存储位置：{s}"
+        ))
+    })
+}
+
+/// 同时写几份持久副本的写法：非负整数，或 `all`（预期位置规划出的全部）。
+pub fn parse_concurrent_copies(s: &str) -> Option<Count> {
+    match s {
+        "all" => Some(Count::All),
+        _ => s.parse().ok().map(Count::N),
+    }
+}
+
+/// 给人看的份数：“2 份”，或“全部”。
+pub fn show_concurrent_copies(c: Count) -> String {
+    match c {
+        Count::All => "全部".into(),
+        Count::N(n) => format!("{n} 份"),
+    }
+}
+
+/// 一个条目写成一句话：“2 份，放在任意存储位置，disk 相同的至多一份”。和界面的写法一致。
+pub fn clause_text(c: &ReplicaRequirementClause) -> String {
+    let count = match c.count {
+        Count::All => "每个各一份".to_string(),
+        Count::N(n) => format!("{n} 份"),
+    };
+    let place = if c.selector.0.is_empty() {
+        "放在任意存储位置".to_string()
+    } else {
+        format!("放在 {}", c.selector)
+    };
+    match &c.spread_by {
+        Some(k) => format!("{count}，{place}，{k} 相同的至多一份"),
+        None => format!("{count}，{place}"),
+    }
+}
+
+/// 几个条目写在一起，用分号隔开。
+pub fn clauses_text(clauses: &[ReplicaRequirementClause]) -> String {
+    clauses
+        .iter()
+        .map(clause_text)
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 内置默认的各部分写成一句话，写法同 [`part_text`]。
+pub fn builtin_part_text(part: Part) -> &'static str {
+    match part {
+        Part::ExpectedPlacement => "1 份，放在任意存储位置",
+        Part::MinCopies => "1 份，按存储位置计",
+        Part::Read => "读缓存 不用",
+        Part::Write => "同时写持久副本 全部；写缓存 不用",
+    }
+}
+
+/// 策略的一个部分写成一句话（没有给出时 `None`）：引用的副本要求写名字和条目。
+pub fn part_text(config: &PolicyConfig, parts: &PolicyParts, part: Part) -> Option<String> {
+    let req = |id: RequirementId| match config.requirement(id) {
+        Some(r) if r.name == clauses_text(&r.clauses) => r.name.clone(),
+        Some(r) => format!("{}（{}）", r.name, clauses_text(&r.clauses)),
+        None => format!("（不存在的副本要求 {id}）"),
+    };
+    let cache = |id: Option<RequirementId>, ttl: u64| match id {
+        Some(id) => format!("{}，有效期 {ttl} 秒", req(id)),
+        None => "不用".into(),
+    };
+    match part {
+        Part::ExpectedPlacement => parts.expected_placement.map(req),
+        Part::MinCopies => parts.min_copies.as_ref().map(min_copies_text),
+        Part::Read => parts
+            .read
+            .as_ref()
+            .map(|r| format!("读缓存 {}", cache(r.cache, r.ttl))),
+        Part::Write => parts.write.as_ref().map(|w| {
+            format!(
+                "同时写持久副本 {}；写缓存 {}",
+                show_concurrent_copies(w.concurrent_copies),
+                cache(w.cache, w.ttl)
+            )
+        }),
+    }
+}
+
+/// 保底份数写成一句话。
+pub fn min_copies_text(m: &MinCopies) -> String {
+    match &m.count_by {
+        Some(k) => format!("{} 份，按 {k} 计", m.copies),
+        None => format!("{} 份，按存储位置计", m.copies),
+    }
+}
+
+fn check_requirement(
+    name: &str,
+    clauses: &[ReplicaRequirementClause],
+    others: &[NamedRequirement],
+) -> Result<(), DataError> {
+    let name_ok = !name.trim().is_empty() && name.trim() == name;
+    if !name_ok || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "副本要求的名字不能为空，首尾不能有空白，不能有换行等控制字符",
+        ));
+    }
+    if others.iter().any(|r| r.name == name) {
+        return Err(invalid(format!("已经有名为 {name} 的副本要求")));
+    }
+    if clauses.is_empty() {
+        return Err(invalid("副本要求至少要有一个条目"));
+    }
+    for c in clauses {
+        if c.count == Count::N(0) {
+            return Err(invalid("条目的份数至少 1 份，或者写 all"));
+        }
+        if c.selector.0.iter().any(|(k, _)| k.is_empty()) {
+            return Err(invalid("条目的存储位置条件里，等号前的键不能为空"));
+        }
+        if let Some(k) = &c.spread_by
+            && (k.is_empty() || k.contains(['=', ',']))
+        {
+            return Err(invalid("分散键是存储位置标签的键，不带等号和取值"));
+        }
+    }
+    Ok(())
+}
+
+impl PolicyConfig {
+    pub fn requirement(&self, id: RequirementId) -> Option<&NamedRequirement> {
+        self.requirements.iter().find(|r| r.id == id)
+    }
+
+    pub fn requirement_named(&self, name: &str) -> Option<&NamedRequirement> {
+        self.requirements.iter().find(|r| r.name == name)
+    }
+
+    fn clauses_of(&self, id: RequirementId) -> Result<&[ReplicaRequirementClause], DataError> {
+        self.requirement(id)
+            .map(|r| r.clauses.as_slice())
+            .ok_or_else(|| DataError::Meta(format!("引用了不存在的副本要求 {id}")))
+    }
+
+    /// 带着这些文件标签的文件的策略。没有标签的文件（和没有文件的 blob）五部分都来自文件系统级
+    /// 设置或内置默认。
+    pub fn resolve(&self, tags: &Tags) -> Result<Resolved, DataError> {
+        let hits: Vec<(usize, &Binding)> = if tags.is_empty() {
+            Vec::new()
+        } else {
+            self.bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.matches(tags))
+                .collect()
+        };
+        let pick = |part: Part| -> (PartOrigin, &PolicyParts) {
+            for (i, b) in &hits {
+                if b.parts.has(part) {
+                    return (PartOrigin::Binding(*i, b.id), &b.parts);
+                }
+            }
+            if self.fs_level.has(part) {
+                (PartOrigin::FsLevel, &self.fs_level)
+            } else {
+                (PartOrigin::Builtin, &self.fs_level)
+            }
+        };
+        let mut policy = Policy::single_copy_anywhere();
+        let mut origins = [PartOrigin::Builtin; 4];
+        for (i, part) in Part::ALL.into_iter().enumerate() {
+            let (origin, parts) = pick(part);
+            origins[i] = origin;
+            if origin == PartOrigin::Builtin {
+                continue;
+            }
+            match part {
+                Part::ExpectedPlacement => {
+                    let id = parts.expected_placement.expect("有这一部分");
+                    policy.expected_placement = self.clauses_of(id)?.to_vec();
+                }
+                Part::MinCopies => {
+                    policy.min_copies = parts.min_copies.clone().expect("有这一部分");
+                }
+                Part::Read => {
+                    let r = parts.read.as_ref().expect("有这一部分");
+                    policy.read_cache = match r.cache {
+                        Some(id) => Some(CacheRequirement {
+                            clauses: self.clauses_of(id)?.to_vec(),
+                            ttl: std::time::Duration::from_secs(r.ttl),
+                        }),
+                        None => None,
+                    };
+                }
+                Part::Write => {
+                    let w = parts.write.as_ref().expect("有这一部分");
+                    policy.write = WritePolicy {
+                        concurrent_copies: w.concurrent_copies,
+                        cache: match w.cache {
+                            Some(id) => Some(CacheRequirement {
+                                clauses: self.clauses_of(id)?.to_vec(),
+                                ttl: std::time::Duration::from_secs(w.ttl),
+                            }),
+                            None => None,
+                        },
+                    };
+                }
+            }
+        }
+        Ok(Resolved { policy, origins })
+    }
+
+    /// 文件系统级设置（加内置默认）给出的策略：没有标签的文件用它。
+    pub fn fs_level_policy(&self) -> Result<Policy, DataError> {
+        Ok(self.resolve(&Tags::new())?.policy)
+    }
+
+    /// 引用了这个副本要求的地方，写成“第 2 条 · 预期位置”“文件系统级设置 · 读缓存”。
+    pub fn used_by(&self, id: RequirementId) -> Vec<String> {
+        let mut out = Vec::new();
+        let label = |p: Part| match p {
+            Part::Read => "读缓存",
+            Part::Write => "写缓存",
+            p => p.label(),
+        };
+        for (i, b) in self.bindings.iter().enumerate() {
+            for (p, r) in b.parts.references() {
+                if r == id {
+                    out.push(format!("第 {} 条 · {}", i + 1, label(p)));
+                }
+            }
+        }
+        for (p, r) in self.fs_level.references() {
+            if r == id {
+                out.push(format!("文件系统级设置 · {}", label(p)));
+            }
+        }
+        out
+    }
+
+    fn check_parts(&self, parts: &PolicyParts) -> Result<(), DataError> {
+        for (_, id) in parts.references() {
+            if self.requirement(id).is_none() {
+                return Err(invalid(format!("没有编号为 {id} 的副本要求")));
+            }
+        }
+        if let Some(m) = &parts.min_copies {
+            if m.copies == 0 {
+                return Err(invalid("保底份数必须是正整数"));
+            }
+            if m.count_by
+                .as_ref()
+                .is_some_and(|k| k.is_empty() || k.contains(['=', ',']))
+            {
+                return Err(invalid("计数键是存储位置标签的键，不带等号和取值"));
+            }
+        }
+        if let Some(r) = &parts.read
+            && r.cache.is_some()
+            && r.ttl == 0
+        {
+            return Err(invalid("读缓存的有效期要大于零"));
+        }
+        if let Some(w) = &parts.write {
+            if w.cache.is_some() && w.ttl == 0 {
+                return Err(invalid("写缓存的有效期要大于零"));
+            }
+            if w.concurrent_copies == Count::N(0) && w.cache.is_none() {
+                return Err(invalid(
+                    "没有写缓存时，同时写的持久副本不能是 0 份：那样写入时什么都没有写下。先设置写缓存，或把份数改成正整数或 all",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 还没保存的副本要求或绑定用的临时编号（负数），保存时换成正式的。
+    fn temp_id(ids: impl Iterator<Item = i64>) -> i64 {
+        ids.min().unwrap_or(0).min(0) - 1
+    }
+
+    /// 用这些条目的副本要求：有一模一样的就用它，没有就加一个，名字由条目写成（重名时加
+    /// 序号），编号是临时的，保存时才有正式的。命令行的简写（`--copies`、`--read-cache 标签=值`）
+    /// 用它。
+    pub fn auto_requirement(&mut self, clauses: &[ReplicaRequirementClause]) -> RequirementId {
+        if let Some(r) = self.requirements.iter().find(|r| r.clauses == clauses) {
+            return r.id;
+        }
+        let base = clauses_text(clauses);
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.requirement_named(&name).is_some() {
+            name = format!("{base}（{n}）");
+            n += 1;
+        }
+        let id = Self::temp_id(self.requirements.iter().map(|r| r.id));
+        self.requirements.push(NamedRequirement {
+            id,
+            name,
+            clauses: clauses.to_vec(),
+        });
+        id
+    }
+
+    /// 整套设置是否合理：保存一套整体编辑过的设置之前核对。
+    pub fn check(&self) -> Result<(), DataError> {
+        for (i, r) in self.requirements.iter().enumerate() {
+            check_requirement(&r.name, &r.clauses, &self.requirements[..i])?;
+        }
+        for b in &self.bindings {
+            check_binding(&b.condition, &b.parts)?;
+            self.check_parts(&b.parts)?;
+        }
+        self.check_parts(&self.fs_level)
+    }
+
+    /// 改动之后的设置；改动不合理时返回错误，什么都不改。新建的副本要求和绑定的编号是临时的
+    /// （负数），保存时才有正式的。
+    pub fn apply(&self, change: &ConfigChange) -> Result<PolicyConfig, DataError> {
+        let mut out = self.clone();
+        match change {
+            ConfigChange::CreateRequirement { name, clauses } => {
+                check_requirement(name, clauses, &self.requirements)?;
+                out.requirements.push(NamedRequirement {
+                    id: Self::temp_id(self.requirements.iter().map(|r| r.id)),
+                    name: name.clone(),
+                    clauses: clauses.clone(),
+                });
+            }
+            ConfigChange::UpdateRequirement { id, name, clauses } => {
+                let others: Vec<_> = self
+                    .requirements
+                    .iter()
+                    .filter(|r| r.id != *id)
+                    .cloned()
+                    .collect();
+                check_requirement(name, clauses, &others)?;
+                let r = out
+                    .requirements
+                    .iter_mut()
+                    .find(|r| r.id == *id)
+                    .ok_or_else(|| invalid("没有这个副本要求"))?;
+                r.name = name.clone();
+                r.clauses = clauses.clone();
+            }
+            ConfigChange::DeleteRequirement(id) => {
+                let r = self
+                    .requirement(*id)
+                    .ok_or_else(|| invalid("没有这个副本要求"))?;
+                let users = self.used_by(*id);
+                if !users.is_empty() {
+                    return Err(invalid(format!(
+                        "副本要求 {} 还在用：{}。改掉这些引用后才能删除",
+                        r.name,
+                        users.join("、")
+                    )));
+                }
+                out.requirements.retain(|r| r.id != *id);
+            }
+            ConfigChange::SetFsLevel(parts) => {
+                self.check_parts(parts)?;
+                out.fs_level = parts.clone();
+            }
+            ConfigChange::AddBinding { condition, parts } => {
+                check_binding(condition, parts)?;
+                self.check_parts(parts)?;
+                out.bindings.push(Binding {
+                    id: Self::temp_id(self.bindings.iter().map(|b| b.id)),
+                    condition: condition.clone(),
+                    parts: parts.clone(),
+                });
+            }
+            ConfigChange::UpdateBinding {
+                id,
+                condition,
+                parts,
+            } => {
+                check_binding(condition, parts)?;
+                self.check_parts(parts)?;
+                let b = out
+                    .bindings
+                    .iter_mut()
+                    .find(|b| b.id == *id)
+                    .ok_or_else(|| invalid("没有这条绑定"))?;
+                b.condition = condition.clone();
+                b.parts = parts.clone();
+            }
+            ConfigChange::DeleteBinding(id) => {
+                if !self.bindings.iter().any(|b| b.id == *id) {
+                    return Err(invalid("没有这条绑定"));
+                }
+                out.bindings.retain(|b| b.id != *id);
+            }
+            ConfigChange::ReorderBindings(ids) => {
+                let mut have: Vec<_> = self.bindings.iter().map(|b| b.id).collect();
+                let mut want = ids.clone();
+                have.sort_unstable();
+                want.sort_unstable();
+                if have != want {
+                    return Err(invalid(
+                        "新的顺序要把现有的每条绑定各列一次（绑定可能刚被别处改过，刷新后再试）",
+                    ));
+                }
+                out.bindings = ids
+                    .iter()
+                    .map(|id| self.bindings.iter().find(|b| b.id == *id).unwrap().clone())
+                    .collect();
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn check_binding(condition: &[(String, String)], parts: &PolicyParts) -> Result<(), DataError> {
+    if condition.is_empty() {
+        return Err(invalid("绑定至少要有一个文件标签条件"));
+    }
+    for (i, (k, v)) in condition.iter().enumerate() {
+        check_tag_key(k)?;
+        check_tag_value(v)?;
+        if condition[..i].iter().any(|(x, _)| x == k) {
+            return Err(invalid(format!("文件标签条件里键 {k} 写了两次")));
+        }
+    }
+    if parts.is_empty() {
+        return Err(invalid("绑定至少要给出策略的一个部分"));
+    }
+    Ok(())
+}
+
+// ---- 读写元数据库 ----
+
+/// 策略五部分在表里的列（绑定和文件系统级设置相同）。
+const PART_COLUMNS: &str = "expected_placement, min_copies, count_by, read_set, read_cache, \
+     read_ttl, write_set, concurrent_copies, write_cache, write_ttl";
+
+fn parts_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<PolicyParts> {
+    let min: Option<i64> = r.get(at + 1)?;
+    let count_by: Option<String> = r.get(at + 2)?;
+    let read_set: bool = r.get(at + 3)?;
+    let write_set: bool = r.get(at + 6)?;
+    let concurrent: Option<String> = r.get(at + 7)?;
+    Ok(PolicyParts {
+        expected_placement: r.get(at)?,
+        min_copies: min.map(|n| MinCopies {
+            copies: n as usize,
+            count_by: count_by.filter(|k| !k.is_empty()),
+        }),
+        read: read_set
+            .then(|| -> rusqlite::Result<ReadPart> {
+                Ok(ReadPart {
+                    cache: r.get(at + 4)?,
+                    ttl: r.get::<_, Option<i64>>(at + 5)?.unwrap_or(0) as u64,
+                })
+            })
+            .transpose()?,
+        write: write_set
+            .then(|| -> rusqlite::Result<WritePart> {
+                Ok(WritePart {
+                    concurrent_copies: concurrent
+                        .as_deref()
+                        .and_then(parse_concurrent_copies)
+                        .unwrap_or(Count::All),
+                    cache: r.get(at + 8)?,
+                    ttl: r.get::<_, Option<i64>>(at + 9)?.unwrap_or(0) as u64,
+                })
+            })
+            .transpose()?,
+    })
+}
+
+fn part_values(p: &PolicyParts) -> [rusqlite::types::Value; 10] {
+    use rusqlite::types::Value;
+    let int = |v: Option<i64>| v.map_or(Value::Null, Value::Integer);
+    let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+    [
+        int(p.expected_placement),
+        int(p.min_copies.as_ref().map(|m| m.copies as i64)),
+        text(p.min_copies.as_ref().and_then(|m| m.count_by.clone())),
+        Value::Integer(p.read.is_some() as i64),
+        int(p.read.as_ref().and_then(|r| r.cache)),
+        int(p.read.as_ref().map(|r| r.ttl as i64)),
+        Value::Integer(p.write.is_some() as i64),
+        text(p.write.as_ref().map(|w| match w.concurrent_copies {
+            Count::All => "all".to_string(),
+            Count::N(n) => n.to_string(),
+        })),
+        int(p.write.as_ref().and_then(|w| w.cache)),
+        int(p.write.as_ref().map(|w| w.ttl as i64)),
+    ]
+}
+
+/// 读出整套设置。
+pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
+    let mut clauses: BTreeMap<RequirementId, Vec<ReplicaRequirementClause>> = BTreeMap::new();
+    {
+        let mut st = c.prepare(
+            "SELECT requirement_id, count, selector, spread_by FROM replica_requirement_clause
+             ORDER BY requirement_id, position",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, count, selector, spread_by) = row?;
+            clauses
+                .entry(id)
+                .or_default()
+                .push(ReplicaRequirementClause {
+                    count: count.map_or(Count::All, |n| Count::N(n as usize)),
+                    selector: parse_clause_selector(&selector).map_err(|_| {
+                        DataError::Meta(format!("副本要求的条目写法不对：{selector}"))
+                    })?,
+                    spread_by: spread_by.filter(|k| !k.is_empty()),
+                });
+        }
+    }
+    let mut requirements = Vec::new();
+    {
+        let mut st =
+            c.prepare("SELECT requirement_id, name FROM replica_requirement ORDER BY name")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, name) = row?;
+            requirements.push(NamedRequirement {
+                id,
+                name,
+                clauses: clauses.remove(&id).unwrap_or_default(),
+            });
+        }
+    }
+    let mut bindings = Vec::new();
+    {
+        let mut st = c.prepare(&format!(
+            "SELECT binding_id, condition, {PART_COLUMNS} FROM binding ORDER BY position, binding_id"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                parts_from_row(r, 2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, condition, parts) = row?;
+            bindings.push(Binding {
+                id,
+                condition: parse_condition(&condition)
+                    .map_err(|_| DataError::Meta(format!("绑定的条件写法不对：{condition}")))?,
+                parts,
+            });
+        }
+    }
+    let fs_level = c
+        .query_row(
+            &format!("SELECT {PART_COLUMNS} FROM fs_level_settings WHERE id=1"),
+            [],
+            |r| parts_from_row(r, 0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    Ok(PolicyConfig {
+        requirements,
+        bindings,
+        fs_level,
+    })
+}
+
+/// 设置的版本号：任何改动都会让它变。
+pub fn version(c: &Connection) -> Result<String, DataError> {
+    Ok(c.query_row(
+        "SELECT value FROM param WHERE key=?1",
+        params![VERSION_KEY],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or_default())
+}
+
+/// 把整套设置写下，替换原来的；新建的（编号不是正数）在这里得到编号，引用它们的地方跟着
+/// 换。返回写下之后的设置。同时让版本号加一，并记下需要一次全量调和。
+fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError> {
+    let mut out = config.clone();
+    c.execute_batch(
+        "DELETE FROM replica_requirement_clause; DELETE FROM replica_requirement;
+         DELETE FROM binding;",
+    )?;
+    let mut renumbered: BTreeMap<RequirementId, RequirementId> = BTreeMap::new();
+    for r in &mut out.requirements {
+        let id = (r.id > 0).then_some(r.id);
+        c.execute(
+            "INSERT INTO replica_requirement(requirement_id, name) VALUES(?1, ?2)",
+            params![id, r.name],
+        )?;
+        let new_id = c.last_insert_rowid();
+        if new_id != r.id {
+            renumbered.insert(r.id, new_id);
+        }
+        r.id = new_id;
+        for (i, clause) in r.clauses.iter().enumerate() {
+            c.execute(
+                "INSERT INTO replica_requirement_clause(requirement_id, position, count, selector,
+                   spread_by) VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    r.id,
+                    i as i64,
+                    match clause.count {
+                        Count::All => None,
+                        Count::N(n) => Some(n as i64),
+                    },
+                    clause.selector.to_string(),
+                    clause.spread_by
+                ],
+            )?;
+        }
+    }
+    let renumber = |parts: &mut PolicyParts| {
+        let fix = |id: &mut Option<RequirementId>| {
+            if let Some(new) = id.and_then(|i| renumbered.get(&i)) {
+                *id = Some(*new);
+            }
+        };
+        fix(&mut parts.expected_placement);
+        if let Some(r) = &mut parts.read {
+            fix(&mut r.cache);
+        }
+        if let Some(w) = &mut parts.write {
+            fix(&mut w.cache);
+        }
+    };
+    renumber(&mut out.fs_level);
+    for (i, b) in out.bindings.iter_mut().enumerate() {
+        renumber(&mut b.parts);
+        let id = (b.id > 0).then_some(b.id);
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            id.map_or(
+                rusqlite::types::Value::Null,
+                rusqlite::types::Value::Integer,
+            ),
+            rusqlite::types::Value::Integer(i as i64),
+            rusqlite::types::Value::Text(condition_text(&b.condition)),
+        ];
+        values.extend(part_values(&b.parts));
+        c.execute(
+            &format!(
+                "INSERT INTO binding(binding_id, position, condition, {PART_COLUMNS})
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            ),
+            rusqlite::params_from_iter(values),
+        )?;
+        b.id = c.last_insert_rowid();
+    }
+    let mut values: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(1)];
+    values.extend(part_values(&out.fs_level));
+    c.execute(
+        &format!(
+            "INSERT OR REPLACE INTO fs_level_settings(id, {PART_COLUMNS})
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        ),
+        rusqlite::params_from_iter(values),
+    )?;
+    bump(c)?;
+    // 和读出来时一样按名字排。
+    out.requirements.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// 版本号加一，并记下需要一次全量调和。
+fn bump(c: &Connection) -> Result<(), DataError> {
+    c.execute(
+        "INSERT INTO param(key, value) VALUES(?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        params![VERSION_KEY],
+    )?;
+    crate::data::request_full_reconcile(c)
+}
+
+/// 读出整套设置。
+pub fn config(meta: &Meta) -> Result<PolicyConfig, DataError> {
+    meta.with(|c| load_config(c))
+}
+
+/// 现在的设置和它的版本号：整体编辑之后用 [`commit`] 保存。
+pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
+    meta.with(|c| Ok((version(c)?, load_config(c)?)))
+}
+
+/// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
+/// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
+/// `fallback` 给了就同时改备用存储位置（空串表示不用），和设置在同一个事务里、同样让版本号
+/// 加一。返回写下之后的设置（新建的有了正式编号）。
+pub fn commit(
+    meta: &Meta,
+    base: &str,
+    config: &PolicyConfig,
+    fallback: Option<&str>,
+) -> Result<PolicyConfig, DataError> {
+    config.check()?;
+    let fallback = fallback
+        .map(|v| -> Result<String, DataError> {
+            let v = v.trim();
+            Ok(if v.is_empty() {
+                String::new()
+            } else {
+                parse_selector(v)?.to_string()
+            })
+        })
+        .transpose()?;
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        if version(&tx)? != base {
+            return Err(invalid("放置设置在这期间被别处改过，请重新查看后再改"));
+        }
+        let out = save(&tx, config)?;
+        if let Some(v) = &fallback {
+            tx.execute(
+                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+                params![FALLBACK_KEY, v],
+            )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    })
+}
+
+/// 改动设置：在一个事务里读出、改、核对、写下。改动不合理时什么都不改。返回改完的设置，
+/// 以及新建的副本要求或绑定的编号（别的改动是 `None`）。
+pub fn change(
+    meta: &Meta,
+    change: &ConfigChange,
+) -> Result<(PolicyConfig, Option<i64>), DataError> {
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        let before = load_config(&tx)?;
+        let after = save(&tx, &before.apply(change)?)?;
+        tx.commit()?;
+        let new_id = match change {
+            ConfigChange::CreateRequirement { name, .. } => {
+                after.requirement_named(name).map(|r| r.id)
+            }
+            ConfigChange::AddBinding { .. } => after.bindings.last().map(|b| b.id),
+            _ => None,
+        };
+        Ok((after, new_id))
+    })
+}
+
+/// 有和 `clauses` 一模一样的副本要求就用它，没有就新建一个，名字由条目写成（重名时加序号）。
+/// 命令行的简写（`--copies`、`--read-cache 标签=值`）用它。返回副本要求的编号；新建的要写下
+/// 才有编号，所以这里直接写进元数据库。
+pub fn ensure_requirement(
+    meta: &Meta,
+    clauses: &[ReplicaRequirementClause],
+) -> Result<RequirementId, DataError> {
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        let id = ensure_requirement_in(&tx, clauses)?;
+        tx.commit()?;
+        Ok(id)
+    })
+}
+
+fn ensure_requirement_in(
+    c: &Connection,
+    clauses: &[ReplicaRequirementClause],
+) -> Result<RequirementId, DataError> {
+    let mut config = load_config(c)?;
+    let id = config.auto_requirement(clauses);
+    if id > 0 {
+        return Ok(id);
+    }
+    let name = config.requirement(id).expect("刚加的").name.clone();
+    let after = save(c, &config)?;
+    Ok(after.requirement_named(&name).expect("刚建的").id)
+}
+
+/// 升级元数据库（版本 12）时把原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、
+/// 读缓存、写缓存引用自动生成的副本要求；没有存过的部分不设置（用内置默认，和原来没存过时
+/// 的默认值一样）。原来的 `policy.*` 删掉；备用存储位置不变。
+pub(crate) fn migrate_params(c: &Connection) -> Result<(), DataError> {
+    let get = |key: &str| -> Result<Option<String>, DataError> {
+        Ok(
+            c.query_row("SELECT value FROM param WHERE key=?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?,
+        )
+    };
+    let copies = get("policy.copies")?.and_then(|s| s.parse::<usize>().ok());
+    let spread = get("policy.spread")?.filter(|s| !s.is_empty());
+    let min = get("policy.min_copies")?.and_then(|s| s.parse::<usize>().ok());
+    let count_by = get("policy.count_by")?.filter(|s| !s.is_empty());
+    let concurrent = get("policy.concurrent_copies")?.and_then(|s| parse_concurrent_copies(&s));
+    let cache_tag = |v: Option<String>| -> Option<Selector> {
+        let v = v?;
+        // 和解析选择器时一样去掉首尾的空白，免得存下读不回来的写法。
+        let (k, v) = v.split_once('=').filter(|(k, _)| !k.trim().is_empty())?;
+        Some(Selector::tag(k.trim(), v.trim()))
+    };
+    let read_cache = cache_tag(get("policy.read_cache")?);
+    let write_cache = cache_tag(get("policy.write_cache")?);
+    let ttl = get("policy.cache_ttl")?
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|t| *t > 0)
+        .unwrap_or(DEFAULT_CACHE_TTL);
+    let mut parts = PolicyParts::default();
+    if copies.is_some() || spread.is_some() {
+        let mut clause =
+            ReplicaRequirementClause::n_of(copies.unwrap_or(1).max(1), Selector::any());
+        clause.spread_by = spread;
+        parts.expected_placement = Some(ensure_requirement_in(c, &[clause])?);
+    }
+    if min.is_some() || count_by.is_some() {
+        parts.min_copies = Some(MinCopies {
+            copies: min.unwrap_or(1).max(1),
+            count_by,
+        });
+    }
+    if let Some(sel) = read_cache {
+        parts.read = Some(ReadPart {
+            cache: Some(ensure_requirement_in(
+                c,
+                &[ReplicaRequirementClause::n_of(1, sel)],
+            )?),
+            ttl,
+        });
+    }
+    if concurrent.is_some() || write_cache.is_some() {
+        let cache = match write_cache {
+            Some(sel) => Some(ensure_requirement_in(
+                c,
+                &[ReplicaRequirementClause::n_of(1, sel)],
+            )?),
+            None => None,
+        };
+        let concurrent = match concurrent.unwrap_or(Count::All) {
+            // 原来没有写缓存时存不下 0 份，以防万一。
+            Count::N(0) if cache.is_none() => Count::All,
+            c => c,
+        };
+        parts.write = Some(WritePart {
+            concurrent_copies: concurrent,
+            cache,
+            ttl,
+        });
+    }
+    let config = load_config(c)?;
+    save(
+        c,
+        &PolicyConfig {
+            fs_level: parts,
+            ..config
+        },
+    )?;
+    c.execute("DELETE FROM param WHERE key LIKE 'policy.%'", [])?;
+    // 原来的备用存储位置按逗号分条件，没有转义：换成现在的写法，意思不变（反斜杠后面跟着
+    // 逗号的不再被当成转义）。
+    if let Some(old) = get(FALLBACK_KEY)?.filter(|s| !s.is_empty()) {
+        let conditions: Option<Vec<(String, String)>> = old
+            .split(',')
+            .map(|p| {
+                let (k, v) = p.trim().split_once('=')?;
+                let (k, v) = (k.trim(), v.trim());
+                (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
+            })
+            .collect();
+        if let Some(conditions) = conditions {
+            c.execute(
+                "UPDATE param SET value=?2 WHERE key=?1",
+                params![FALLBACK_KEY, Selector(conditions).to_string()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 备用存储位置的设置，统一写法；没有设置时 `None`。
+pub fn fallback(meta: &Meta) -> Result<Option<String>, DataError> {
+    meta.with(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM param WHERE key=?1",
+            params![FALLBACK_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|s| !s.is_empty() && parse_selector(s).is_ok()))
+    })
+}
+
+/// 没有命名层时的策略：文件系统级设置。
+pub fn get(meta: &Meta) -> Result<Policy, DataError> {
+    config(meta)?.fs_level_policy()
+}
+
+/// 保存策略时指出的问题：不妨碍保存，但用户多半不是这个意思，或者需要知道后果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+    /// 固定的代号，给界面区分用。
+    pub code: &'static str,
+    /// 给用户看的说明。
+    pub text: String,
+}
+
+// ---- 简单写法 ----
+//
+// 文件系统级设置的一种简写：预期位置是“任意存储位置上存几份”，缓存是一个 `标签=值`，两个
+// 缓存共用一个有效期。保存时换成引用自动生成的副本要求。`maintain status` 的一行说明、性能
+// 测试的程序和测试用它；命令行和网页接口改用副本要求和策略的各部分。
+
+/// 文件系统级设置的简单写法。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// 预期位置：任意存储位置上存几份。
@@ -85,19 +1283,6 @@ impl Change {
     }
 }
 
-/// 保存策略时指出的问题：不妨碍保存，但用户多半不是这个意思，或者需要知道后果。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Warning {
-    /// 固定的代号，给界面区分用。
-    pub code: &'static str,
-    /// 给用户看的说明。
-    pub text: String,
-}
-
-fn invalid(text: &str) -> DataError {
-    DataError::Invalid(text.into())
-}
-
 fn non_empty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }
@@ -106,27 +1291,52 @@ fn cache_tag(s: &str) -> Option<(&str, &str)> {
     s.split_once('=').filter(|(k, _)| !k.is_empty())
 }
 
-/// 备用存储位置的写法：`键=值`，几个条件用逗号分隔，全部符合才算；至少一个条件。
-/// 条件前后的空白去掉；键不能为空。
-pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
-    let mut out = Vec::new();
-    for part in s.split(',') {
-        let part = part.trim();
-        let Some((k, v)) = part.split_once('=') else {
-            return Err(invalid(
-                "备用存储位置要写成 键=值，几个条件用逗号分隔，例如 media=hdd,place=home",
-            ));
-        };
-        let (k, v) = (k.trim(), v.trim());
-        if k.is_empty() {
-            return Err(invalid("备用存储位置的条件里，等号前的键不能为空"));
+/// 只有一个条目、写成 `1 of 标签=值` 的副本要求写成 `标签=值`；别的写不成。
+fn as_cache_tag(clauses: &[ReplicaRequirementClause]) -> Option<String> {
+    match clauses {
+        [c] if c.count == Count::N(1) && c.selector.0.len() == 1 && c.spread_by.is_none() => {
+            Some(c.selector.to_string())
         }
-        out.push((k.to_string(), v.to_string()));
+        _ => None,
     }
-    Ok(Selector(out))
 }
 
 impl Settings {
+    /// 文件系统级设置的简单写法；写不成简单写法的部分（例如预期位置引用了几个条目的副本
+    /// 要求）按它第一个条目的份数和分散键说。
+    pub fn of(config: &PolicyConfig, fallback: Option<String>) -> Settings {
+        let d = Settings::default();
+        let fs = &config.fs_level;
+        let placement = fs
+            .expected_placement
+            .and_then(|id| config.requirement(id))
+            .and_then(|r| r.clauses.first());
+        let read = fs.read.as_ref();
+        let write = fs.write.as_ref();
+        let tag_of = |id: Option<RequirementId>| {
+            id.and_then(|id| config.requirement(id))
+                .and_then(|r| as_cache_tag(&r.clauses))
+        };
+        Settings {
+            copies: placement.map_or(d.copies, |c| match c.count {
+                Count::N(n) => n,
+                Count::All => 1,
+            }),
+            spread_by: placement.and_then(|c| c.spread_by.clone()),
+            min_copies: fs.min_copies.as_ref().map_or(d.min_copies, |m| m.copies),
+            count_by: fs.min_copies.as_ref().and_then(|m| m.count_by.clone()),
+            concurrent_copies: write.map_or(d.concurrent_copies, |w| w.concurrent_copies),
+            read_cache: tag_of(read.and_then(|r| r.cache)),
+            write_cache: tag_of(write.and_then(|w| w.cache)),
+            cache_ttl: read
+                .filter(|r| r.cache.is_some())
+                .map(|r| r.ttl)
+                .or(write.filter(|w| w.cache.is_some()).map(|w| w.ttl))
+                .unwrap_or(d.cache_ttl),
+            fallback,
+        }
+    }
+
     fn apply(&mut self, change: &Change) {
         if let Some(copies) = change.copies {
             self.copies = copies;
@@ -179,6 +1389,9 @@ impl Settings {
                 return Err(invalid("读缓存、写缓存要写成 标签=值"));
             }
         }
+        if (self.read_cache.is_some() || self.write_cache.is_some()) && self.cache_ttl == 0 {
+            return Err(invalid("缓存有效期要大于零"));
+        }
         if let Some(v) = &self.fallback {
             parse_selector(v)?;
         }
@@ -190,20 +1403,28 @@ impl Settings {
         Ok(())
     }
 
-    /// 这些设置对应的策略。
-    pub fn policy(&self) -> Policy {
+    fn placement_clause(&self) -> ReplicaRequirementClause {
         let mut clause = ReplicaRequirementClause::n_of(self.copies, Selector::any());
         clause.spread_by = self.spread_by.clone();
+        clause
+    }
+
+    fn cache_clause(v: &Option<String>) -> Option<ReplicaRequirementClause> {
+        let (k, v) = cache_tag(v.as_deref()?)?;
+        Some(ReplicaRequirementClause::n_of(1, Selector::tag(k, v)))
+    }
+
+    /// 这些设置对应的策略。
+    pub fn policy(&self) -> Policy {
         let ttl = std::time::Duration::from_secs(self.cache_ttl);
         let cache = |v: &Option<String>| {
-            let (k, v) = cache_tag(v.as_deref()?)?;
             Some(CacheRequirement {
-                clause: ReplicaRequirementClause::n_of(1, Selector::tag(k, v)),
+                clauses: vec![Self::cache_clause(v)?],
                 ttl,
             })
         };
         Policy {
-            expected_placement: vec![clause],
+            expected_placement: vec![self.placement_clause()],
             min_copies: MinCopies {
                 copies: self.min_copies,
                 count_by: self.count_by.clone(),
@@ -237,73 +1458,12 @@ impl Settings {
     }
 }
 
-/// 同时写几份持久副本的写法：非负整数，或 `all`（预期位置规划出的全部）。
-pub fn parse_concurrent_copies(s: &str) -> Option<Count> {
-    match s {
-        "all" => Some(Count::All),
-        _ => s.parse().ok().map(Count::N),
-    }
-}
-
-/// 给人看的份数：“2 份”，或“全部”。
-pub fn show_concurrent_copies(c: Count) -> String {
-    match c {
-        Count::All => "全部".into(),
-        Count::N(n) => format!("{n} 份"),
-    }
-}
-
-/// 各项设置在 `param` 表里的键。备用存储位置不属于策略，不在 `policy.` 下面。
-const KEYS: [&str; 9] = [
-    "policy.copies",
-    "policy.spread",
-    "policy.min_copies",
-    "policy.count_by",
-    "policy.concurrent_copies",
-    "policy.read_cache",
-    "policy.write_cache",
-    "policy.cache_ttl",
-    "fallback_locations",
-];
-
-/// 读取当前的设置；没有设置过的项取默认值。
+/// 读取文件系统级设置的简单写法。
 pub fn load(meta: &Meta) -> Result<Settings, DataError> {
-    let mut stored = Vec::new();
-    meta.with(|c| {
-        for key in KEYS {
-            let v: Option<String> = c
-                .query_row("SELECT value FROM param WHERE key=?1", params![key], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            stored.push(v);
-        }
-        Ok(())
-    })?;
-    let mut it = stored.into_iter();
-    let mut next = || it.next().flatten();
-    let d = Settings::default();
-    Ok(Settings {
-        copies: next().and_then(|s| s.parse().ok()).unwrap_or(d.copies),
-        spread_by: non_empty(next()),
-        min_copies: next().and_then(|s| s.parse().ok()).unwrap_or(d.min_copies),
-        count_by: non_empty(next()),
-        concurrent_copies: next()
-            .and_then(|s| parse_concurrent_copies(&s))
-            .unwrap_or(d.concurrent_copies),
-        read_cache: non_empty(next()).filter(|s| cache_tag(s).is_some()),
-        write_cache: non_empty(next()).filter(|s| cache_tag(s).is_some()),
-        cache_ttl: next().and_then(|s| s.parse().ok()).unwrap_or(d.cache_ttl),
-        fallback: non_empty(next()).filter(|s| parse_selector(s).is_ok()),
-    })
+    Ok(Settings::of(&config(meta)?, fallback(meta)?))
 }
 
-/// 读取当前策略；没有设置过时是一份、任意存储位置、保底一份、同时写全部。
-pub fn get(meta: &Meta) -> Result<Policy, DataError> {
-    Ok(load(meta)?.policy())
-}
-
-/// 当前策略的一行说明，给命令行显示。
+/// 文件系统级设置的一行说明，给命令行显示。
 pub fn describe(meta: &Meta) -> Result<String, DataError> {
     Ok(load(meta)?.describe())
 }
@@ -317,33 +1477,46 @@ pub fn preview(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     Ok(s)
 }
 
-/// 修改策略：把 `change` 叠到当前设置上，核对整体是否合理，合理才在一个事务里写下。
-/// 不合理时什么都不改。返回改完的设置。
+/// 用简单写法修改文件系统级设置：把 `change` 叠到当前设置上，核对整体是否合理，合理才写下；
+/// 不合理时什么都不改。和内置默认相同的部分记成不设置。返回改完的设置。
 pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     let s = preview(meta, change)?;
-    let text = |v: &Option<String>| v.clone().unwrap_or_default();
-    let values = [
-        s.copies.to_string(),
-        text(&s.spread_by),
-        s.min_copies.to_string(),
-        text(&s.count_by),
-        match s.concurrent_copies {
-            Count::All => "all".into(),
-            Count::N(n) => n.to_string(),
-        },
-        text(&s.read_cache),
-        text(&s.write_cache),
-        s.cache_ttl.to_string(),
-        text(&s.fallback),
-    ];
+    let d = Settings::default();
     meta.with(|c| {
         let tx = c.transaction()?;
-        for (key, value) in KEYS.iter().zip(&values) {
-            tx.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![key, value],
-            )?;
+        let mut parts = PolicyParts::default();
+        if (s.copies, &s.spread_by) != (d.copies, &d.spread_by) {
+            parts.expected_placement = Some(ensure_requirement_in(&tx, &[s.placement_clause()])?);
         }
+        if (s.min_copies, &s.count_by) != (d.min_copies, &d.count_by) {
+            parts.min_copies = Some(MinCopies {
+                copies: s.min_copies,
+                count_by: s.count_by.clone(),
+            });
+        }
+        if let Some(clause) = Settings::cache_clause(&s.read_cache) {
+            parts.read = Some(ReadPart {
+                cache: Some(ensure_requirement_in(&tx, &[clause])?),
+                ttl: s.cache_ttl,
+            });
+        }
+        let write_cache = match Settings::cache_clause(&s.write_cache) {
+            Some(clause) => Some(ensure_requirement_in(&tx, &[clause])?),
+            None => None,
+        };
+        if s.concurrent_copies != d.concurrent_copies || write_cache.is_some() {
+            parts.write = Some(WritePart {
+                concurrent_copies: s.concurrent_copies,
+                cache: write_cache,
+                ttl: s.cache_ttl,
+            });
+        }
+        let config = load_config(&tx)?;
+        save(&tx, &config.apply(&ConfigChange::SetFsLevel(parts))?)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+            params![FALLBACK_KEY, s.fallback.clone().unwrap_or_default()],
+        )?;
         tx.commit()?;
         Ok(())
     })?;
@@ -477,17 +1650,10 @@ pub fn warnings(
     out
 }
 
-impl PolicyProvider for StoredPolicy {
-    fn policy_of(&self, _: BlobId) -> Policy {
-        // 读不出来时退回最保守的一份，不让读写路径因此失败。
-        get(&self.0).unwrap_or_else(|_| Policy::single_copy_anywhere())
-    }
-}
-
 impl FallbackProvider for StoredFallback {
     fn fallback_locations(&self) -> Option<Selector> {
         // 读不出来时按没有设置算：数据不去用户没说的地方。
-        load(&self.0).ok()?.fallback_selector()
+        parse_selector(&fallback(&self.0).ok()??).ok()
     }
 }
 
@@ -500,6 +1666,54 @@ mod tests {
         let mut c = Change::default();
         f(&mut c);
         c
+    }
+
+    #[test]
+    fn new_requirements_get_their_numbers_on_commit_and_a_stale_edit_is_refused() {
+        let meta = Meta::open_memory().unwrap();
+        let (version, mut config) = snapshot(&meta).unwrap();
+        let two = config.auto_requirement(&[ReplicaRequirementClause::n_of(2, Selector::any())]);
+        let ssd = config.auto_requirement(&[ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("tier", "ssd"),
+        )]);
+        assert!(two < 0 && ssd < 0 && two != ssd);
+        assert_eq!(
+            config.auto_requirement(&[ReplicaRequirementClause::n_of(2, Selector::any())]),
+            two,
+            "一样的条目用同一个"
+        );
+        config.fs_level.expected_placement = Some(two);
+        let config = config
+            .apply(&ConfigChange::AddBinding {
+                condition: vec![("类型".into(), "热".into())],
+                parts: PolicyParts {
+                    expected_placement: Some(ssd),
+                    ..PolicyParts::default()
+                },
+            })
+            .unwrap();
+        let saved = commit(&meta, &version, &config, None).unwrap();
+        assert_eq!(saved, policy_store_config(&meta));
+        let name = |id: Option<i64>| saved.requirement(id.unwrap()).unwrap().name.clone();
+        assert_eq!(
+            name(saved.fs_level.expected_placement),
+            "2 份，放在任意存储位置"
+        );
+        assert_eq!(
+            name(saved.bindings[0].parts.expected_placement),
+            "1 份，放在 tier=ssd"
+        );
+        assert!(saved.bindings[0].id > 0);
+        // 拿着旧版本号再保存：设置已经变了，拒绝。
+        assert!(matches!(
+            commit(&meta, &version, &config, None),
+            Err(DataError::Invalid(_))
+        ));
+    }
+
+    fn policy_store_config(meta: &Meta) -> PolicyConfig {
+        config(meta).unwrap()
     }
 
     #[test]
@@ -535,7 +1749,7 @@ mod tests {
         let p = get(&meta).unwrap();
         assert_eq!(p.read_cache.unwrap().ttl.as_secs(), 60);
         assert_eq!(
-            p.write.cache.unwrap().clause.selector,
+            p.write.cache.unwrap().clauses[0].selector,
             Selector::tag("tier", "ssd")
         );
         update(
@@ -549,6 +1763,284 @@ mod tests {
         let p = get(&meta).unwrap();
         assert!(p.read_cache.is_none() && p.write.cache.is_none());
         assert!(update(&meta, &change(|c| c.read_cache = Some("bad".into()))).is_err());
+    }
+
+    fn tags(list: &[(&str, &str)]) -> Tags {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn cond(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn requirement(meta: &Meta, name: &str, clauses: Vec<ReplicaRequirementClause>) -> i64 {
+        super::change(
+            meta,
+            &ConfigChange::CreateRequirement {
+                name: name.into(),
+                clauses,
+            },
+        )
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
+    /// 设计里的例子：类型=封面、重要度=高、用途=录制三条绑定，加文件系统级设置。
+    #[test]
+    fn each_part_comes_from_the_first_matching_binding_that_gives_it() {
+        let meta = Meta::open_memory().unwrap();
+        let online = requirement(
+            &meta,
+            "常在线",
+            vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::tag("media", "ssd"),
+            )],
+        );
+        let keep = requirement(
+            &meta,
+            "保留",
+            vec![
+                ReplicaRequirementClause::n_of(2, Selector::tag("media", "hdd"))
+                    .spread_over("disk"),
+            ],
+        );
+        let one = requirement(
+            &meta,
+            "一份",
+            vec![ReplicaRequirementClause::n_of(1, Selector::any())],
+        );
+        let ssd = requirement(
+            &meta,
+            "SSD 一份",
+            vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::tag("media", "ssd"),
+            )],
+        );
+        let add = |condition: &[(&str, &str)], parts: PolicyParts| {
+            super::change(
+                &meta,
+                &ConfigChange::AddBinding {
+                    condition: cond(condition),
+                    parts,
+                },
+            )
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let cover = add(
+            &[("类型", "封面")],
+            PolicyParts {
+                expected_placement: Some(online),
+                read: Some(ReadPart {
+                    cache: None,
+                    ttl: 0,
+                }),
+                ..Default::default()
+            },
+        );
+        let important = add(
+            &[("重要度", "高")],
+            PolicyParts {
+                expected_placement: Some(keep),
+                ..Default::default()
+            },
+        );
+        let recording = add(
+            &[("用途", "录制")],
+            PolicyParts {
+                write: Some(WritePart {
+                    concurrent_copies: Count::All,
+                    cache: Some(ssd),
+                    ttl: 3600,
+                }),
+                ..Default::default()
+            },
+        );
+        let fs_parts = PolicyParts {
+            expected_placement: Some(one),
+            min_copies: Some(MinCopies::of(2)),
+            read: Some(ReadPart {
+                cache: Some(ssd),
+                ttl: 60,
+            }),
+            write: Some(WritePart {
+                concurrent_copies: Count::N(1),
+                cache: None,
+                ttl: 0,
+            }),
+        };
+        let (config, _) = super::change(&meta, &ConfigChange::SetFsLevel(fs_parts)).unwrap();
+        let req = |id| config.requirement(id).unwrap().clauses.clone();
+
+        let r = config
+            .resolve(&tags(&[("重要度", "高"), ("用途", "录制"), ("别的", "x")]))
+            .unwrap();
+        assert_eq!(r.policy.expected_placement, req(keep));
+        assert_eq!(r.policy.write.cache.as_ref().unwrap().clauses, req(ssd));
+        assert_eq!(r.policy.write.concurrent_copies, Count::All);
+        assert_eq!(r.policy.min_copies, MinCopies::of(2));
+        assert_eq!(r.policy.read_cache.as_ref().unwrap().ttl.as_secs(), 60);
+        assert_eq!(
+            r.origins,
+            [
+                PartOrigin::Binding(1, important),
+                PartOrigin::FsLevel,
+                PartOrigin::FsLevel,
+                PartOrigin::Binding(2, recording),
+            ]
+        );
+        // 排在前面的先用；“不建缓存”也是给出了读策略。
+        let r = config
+            .resolve(&tags(&[("重要度", "高"), ("类型", "封面")]))
+            .unwrap();
+        assert_eq!(r.policy.expected_placement, req(online));
+        assert_eq!(r.policy.read_cache, None);
+        assert_eq!(r.origins[0], PartOrigin::Binding(0, cover));
+        // 没有标签、标签都不符合、值不同：全部来自文件系统级设置。
+        for t in [
+            tags(&[]),
+            tags(&[("类型", "照片")]),
+            tags(&[("重要度", "低")]),
+        ] {
+            let r = config.resolve(&t).unwrap();
+            assert_eq!(r.origins, [PartOrigin::FsLevel; 4]);
+            assert_eq!(r.policy, config.fs_level_policy().unwrap());
+        }
+        // 文件系统级设置也没有的部分用内置默认。
+        let (config, _) = super::change(
+            &meta,
+            &ConfigChange::SetFsLevel(PolicyParts {
+                min_copies: Some(MinCopies::of(2)),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let r = config.resolve(&tags(&[])).unwrap();
+        assert_eq!(
+            r.origins,
+            [
+                PartOrigin::Builtin,
+                PartOrigin::FsLevel,
+                PartOrigin::Builtin,
+                PartOrigin::Builtin
+            ]
+        );
+        assert_eq!(
+            r.policy.expected_placement,
+            Policy::single_copy_anywhere().expected_placement
+        );
+        // 调换顺序之后，封面和重要度=高一起时预期位置来自重要度=高。
+        let (config, _) = super::change(
+            &meta,
+            &ConfigChange::ReorderBindings(vec![important, cover, recording]),
+        )
+        .unwrap();
+        let r = config
+            .resolve(&tags(&[("重要度", "高"), ("类型", "封面")]))
+            .unwrap();
+        assert_eq!(r.policy.expected_placement, req(keep));
+        assert_eq!(r.origins[0], PartOrigin::Binding(0, important));
+        assert_eq!(r.origins[2], PartOrigin::Binding(1, cover));
+    }
+
+    #[test]
+    fn changes_are_checked_as_a_whole_and_request_a_full_reconcile() {
+        let meta = Meta::open_memory().unwrap();
+        let version = || meta.with(|c| version(c)).unwrap();
+        let requested = || crate::data::full_reconcile_requested(&meta).unwrap();
+        assert_eq!((version(), requested()), (String::new(), None));
+        let a = requirement(
+            &meta,
+            "a",
+            vec![ReplicaRequirementClause::n_of(1, Selector::any())],
+        );
+        assert_eq!((version(), requested()), ("1".into(), Some("1".into())));
+        let parts = PolicyParts {
+            expected_placement: Some(a),
+            ..Default::default()
+        };
+        let (_, b) = super::change(
+            &meta,
+            &ConfigChange::AddBinding {
+                condition: cond(&[("k", "v")]),
+                parts: parts.clone(),
+            },
+        )
+        .unwrap();
+        let b = b.unwrap();
+        // 还被引用的副本要求不能删，说出被谁用着。
+        let err = super::change(&meta, &ConfigChange::DeleteRequirement(a)).unwrap_err();
+        assert!(err.to_string().contains("第 1 条 · 预期位置"), "{err}");
+        // 不合理的改动什么都不改，版本号也不变。
+        let before = (config(&meta).unwrap(), version());
+        let bad = [
+            ConfigChange::AddBinding {
+                condition: vec![],
+                parts: parts.clone(),
+            },
+            ConfigChange::AddBinding {
+                condition: cond(&[("k", "v")]),
+                parts: PolicyParts::default(),
+            },
+            ConfigChange::AddBinding {
+                condition: cond(&[("k", "a,b")]),
+                parts: parts.clone(),
+            },
+            ConfigChange::AddBinding {
+                condition: cond(&[("k", "v"), ("k", "w")]),
+                parts: parts.clone(),
+            },
+            ConfigChange::AddBinding {
+                condition: cond(&[("k", "v")]),
+                parts: PolicyParts {
+                    expected_placement: Some(999),
+                    ..Default::default()
+                },
+            },
+            ConfigChange::SetFsLevel(PolicyParts {
+                write: Some(WritePart {
+                    concurrent_copies: Count::N(0),
+                    cache: None,
+                    ttl: 0,
+                }),
+                ..Default::default()
+            }),
+            ConfigChange::CreateRequirement {
+                name: "a".into(),
+                clauses: vec![ReplicaRequirementClause::n_of(1, Selector::any())],
+            },
+            ConfigChange::CreateRequirement {
+                name: "空".into(),
+                clauses: vec![],
+            },
+            ConfigChange::ReorderBindings(vec![]),
+            ConfigChange::ReorderBindings(vec![b, b]),
+            ConfigChange::DeleteBinding(999),
+        ];
+        for c in bad {
+            assert!(super::change(&meta, &c).is_err(), "{c:?}");
+        }
+        assert_eq!((config(&meta).unwrap(), version()), before);
+        // 删掉绑定之后就能删副本要求。
+        super::change(&meta, &ConfigChange::DeleteBinding(b)).unwrap();
+        let (config, _) = super::change(&meta, &ConfigChange::DeleteRequirement(a)).unwrap();
+        assert_eq!(config, PolicyConfig::default());
+        // 简写用的自动生成的副本要求：条目一样就用同一个。
+        let two = vec![ReplicaRequirementClause::n_of(2, Selector::any())];
+        let x = ensure_requirement(&meta, &two).unwrap();
+        assert_eq!(ensure_requirement(&meta, &two).unwrap(), x);
+        assert_eq!(
+            super::config(&meta).unwrap().requirement(x).unwrap().name,
+            "2 份，放在任意存储位置"
+        );
     }
 
     #[test]
@@ -723,6 +2215,51 @@ mod tests {
                 .describe()
                 .ends_with("备用存储位置 不用")
         );
+    }
+
+    #[test]
+    fn a_selector_with_commas_in_its_values_reads_back_as_written() {
+        for sel in [
+            Selector::tag("tier", "ssd,fast"),
+            Selector::tag("a,b", r"c\").and("d", r"\,e"),
+            Selector::tag("path", r"C:\x"),
+        ] {
+            let text = sel.to_string();
+            assert_eq!(parse_selector(&text).unwrap(), sel, "{text}");
+            assert_eq!(parse_clause_selector(&text).unwrap(), sel, "{text}");
+        }
+        assert_eq!(
+            Selector::tag("tier", "ssd,fast").to_string(),
+            r"tier=ssd\,fast"
+        );
+        // 反斜杠后面不是逗号或反斜杠时原样留着。
+        assert_eq!(
+            parse_selector(r"path=C:\x, media = hdd").unwrap(),
+            Selector::tag("path", r"C:\x").and("media", "hdd")
+        );
+    }
+
+    #[test]
+    fn the_fallback_is_saved_with_the_settings_and_their_version() {
+        let meta = Meta::open_memory().unwrap();
+        let (base, config) = snapshot(&meta).unwrap();
+        commit(&meta, &base, &config, Some(" spare = y ")).unwrap();
+        assert_eq!(fallback(&meta).unwrap().as_deref(), Some("spare=y"));
+        assert!(
+            crate::data::full_reconcile_requested(&meta)
+                .unwrap()
+                .is_some()
+        );
+        // 只改了备用存储位置也算改动：拿着之前的版本号再保存被拒绝。
+        assert!(commit(&meta, &base, &config, Some("")).is_err());
+        assert_eq!(fallback(&meta).unwrap().as_deref(), Some("spare=y"));
+        let (now, _) = snapshot(&meta).unwrap();
+        assert!(
+            commit(&meta, &now, &config, Some("spare")).is_err(),
+            "写法不对"
+        );
+        commit(&meta, &now, &config, Some("")).unwrap();
+        assert_eq!(fallback(&meta).unwrap(), None);
     }
 
     #[test]

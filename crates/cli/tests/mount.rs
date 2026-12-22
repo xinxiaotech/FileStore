@@ -194,6 +194,120 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     assert!(count("d1") >= 1);
 }
 
+fn cstr(s: &str) -> std::ffi::CString {
+    std::ffi::CString::new(s).unwrap()
+}
+
+/// 读扩展属性：`size` 是给的缓冲区大小（0 是只问长度）。返回读到的内容或 errno。
+fn getxattr(path: &Path, name: &str, size: usize) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; size];
+    let p = cstr(path.to_str().unwrap());
+    let n = unsafe {
+        libc::getxattr(
+            p.as_ptr(),
+            cstr(name).as_ptr(),
+            buf.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap());
+    }
+    buf.truncate(if size == 0 { 0 } else { n as usize });
+    if size == 0 {
+        return Ok(vec![0; n as usize]);
+    }
+    Ok(buf)
+}
+
+fn setxattr(path: &Path, name: &str, value: &[u8], flags: i32) -> Result<(), i32> {
+    let p = cstr(path.to_str().unwrap());
+    let r = unsafe {
+        libc::setxattr(
+            p.as_ptr(),
+            cstr(name).as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            flags,
+        )
+    };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap());
+    }
+    Ok(())
+}
+
+fn listxattr(path: &Path) -> Vec<String> {
+    let p = cstr(path.to_str().unwrap());
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::listxattr(p.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert!(n >= 0);
+    buf.truncate(n as usize);
+    buf.split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8(s.to_vec()).unwrap())
+        .collect()
+}
+
+#[test]
+fn file_tags_are_read_and_written_as_extended_attributes_on_a_mount() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    create_fs(&db, &[]);
+    let child = mount(&db, &mnt);
+    let f = mnt.join("f");
+    std::fs::write(&f, b"hello").unwrap();
+    let tag = "user.filestore.tag.类型";
+    setxattr(&f, tag, "照片".as_bytes(), libc::XATTR_CREATE).unwrap();
+    assert_eq!(
+        setxattr(&f, tag, b"x", libc::XATTR_CREATE),
+        Err(libc::EEXIST)
+    );
+    assert_eq!(
+        setxattr(&f, "user.filestore.tag.别的", b"x", libc::XATTR_REPLACE),
+        Err(libc::ENODATA)
+    );
+    // 写法不对的值和键不收。
+    assert_eq!(setxattr(&f, tag, b"a,b", 0), Err(libc::EINVAL));
+    assert_eq!(setxattr(&f, tag, b"\xff", 0), Err(libc::EINVAL));
+    assert_eq!(
+        setxattr(&f, "user.filestore.tag.a=b", b"x", 0),
+        Err(libc::EINVAL)
+    );
+    setxattr(&f, "user.other", b"1", 0).unwrap();
+    assert_eq!(getxattr(&f, tag, 64).unwrap(), "照片".as_bytes());
+    assert_eq!(getxattr(&f, tag, 0).unwrap().len(), "照片".len());
+    assert_eq!(getxattr(&f, tag, 2), Err(libc::ERANGE));
+    assert_eq!(
+        getxattr(&f, "user.filestore.tag.没有", 64),
+        Err(libc::ENODATA)
+    );
+    assert_eq!(listxattr(&f), [tag, "user.other"]);
+    // 硬链接看到同一组标签。
+    std::fs::hard_link(&f, mnt.join("g")).unwrap();
+    assert_eq!(
+        getxattr(&mnt.join("g"), tag, 64).unwrap(),
+        "照片".as_bytes()
+    );
+    unmount(&mnt, child);
+    let out = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["file", "xattr", "list", "/g"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{tag}\nuser.other\n")
+    );
+}
+
 /// `stat -f`：（块大小，总块数，普通用户可用的块数）。
 fn statfs(path: &Path) -> (u64, u64, u64) {
     let out = Command::new("stat")

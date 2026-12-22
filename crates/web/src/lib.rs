@@ -11,6 +11,7 @@ mod files_api;
 mod http;
 mod json;
 mod mounts_api;
+mod policy_api;
 mod quarantine_api;
 mod repair_api;
 mod tasks_api;
@@ -30,7 +31,6 @@ use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
-use filestore_core::policy_store;
 use filestore_core::reserve::Reserve;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -670,7 +670,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .map_err(|e| (500, e))?;
             Ok(ok())
         }
-        "/api/policy" => policy(svc, req),
+        "/api/policy" => policy_api::get(svc),
+        "/api/policy/change" => policy_api::change(svc, req),
         "/api/maintain" => {
             need_post(req)?;
             let kind = tasks_api::parse_kind(req)?;
@@ -688,6 +689,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/repair/resume" => repair_api::resume(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
+        "/api/file/tags" => files_api::set_tags(svc, req),
         "/api/file/tile" => files_api::tile(svc, req),
         "/api/file/verify" => files_api::verify(svc, req),
         "/api/file/verify/start" => files_api::verify_control(svc, req, "start"),
@@ -781,106 +783,6 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
         }
     }
     fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
-}
-
-/// 查看全局策略；POST 时先修改（只改给出的参数，整体核对，不合理时什么都不改）。
-///
-/// 参数：`copies`、`spread`（和 `copies` 一起给）、`min_copies`、`count_by`（空串表示按存储位置计）、
-/// `concurrent_copies`（非负整数或 `all`）、`read_cache`、`write_cache`（`标签=值`，空串表示不用）、
-/// `cache_ttl`（秒）、`fallback`（备用存储位置，`键=值[,键=值]`，空串表示不用；它不属于策略，
-/// 是文件系统级的设置，和这些一起保存）。回应里的 `warnings` 是按现有存储位置看得出的矛盾和
-/// 需要知道的后果；`fallback_matched` 是备用存储位置现在匹配到的存储位置的名字，
-/// `fallback_object_count`、`fallback_bytes` 是现在有副本放在备用存储位置上的 object 数和字节数。
-fn policy(svc: &Services, req: &Request) -> R {
-    // 带 `check=1`：只核对、算出提示，不保存。
-    let mut previewed = None;
-    if req.method == "POST" {
-        let text = |key: &str| req.query.get(key).cloned();
-        let number = |key: &str, what: &str| -> Result<Option<usize>, (u16, String)> {
-            req.query
-                .get(key)
-                .map(|v| v.parse().map_err(|_| bad(what)))
-                .transpose()
-        };
-        let change = policy_store::Change {
-            copies: number("copies", "份数要是正整数")?,
-            spread_by: text("spread"),
-            min_copies: number("min_copies", "保底份数要是正整数")?,
-            count_by: text("count_by"),
-            concurrent_copies: req
-                .query
-                .get("concurrent_copies")
-                .map(|v| {
-                    policy_store::parse_concurrent_copies(v)
-                        .ok_or_else(|| bad("同时写几份持久副本要是非负整数或 all"))
-                })
-                .transpose()?,
-            read_cache: text("read_cache"),
-            write_cache: text("write_cache"),
-            cache_ttl: req
-                .query
-                .get("cache_ttl")
-                .map(|v| v.parse().map_err(|_| bad("缓存有效期要是秒数")))
-                .transpose()?,
-            fallback: text("fallback"),
-        };
-        if req.query.get("check").is_some_and(|v| v == "1") {
-            previewed = Some(policy_store::preview(&svc.meta, &change).map_err(fs_err)?);
-        } else {
-            policy_store::update(&svc.meta, &change).map_err(fs_err)?;
-        }
-    }
-    let s = match previewed {
-        Some(s) => s,
-        None => policy_store::load(&svc.meta).map_err(fs_err)?,
-    };
-    let opt = |v: &Option<String>| v.as_deref().map_or("null".into(), json::string);
-    let fallback = s.fallback_selector();
-    let locs = svc.live.locations();
-    let matched: Vec<String> = fallback
-        .as_ref()
-        .map(|sel| {
-            locs.iter()
-                .filter(|l| sel.matches(&l.tags))
-                .map(|l| json::string(&l.name))
-                .collect()
-        })
-        .unwrap_or_default();
-    let (on_fallback, on_fallback_bytes) = svc.layer.fallback_objects().unwrap_or_default();
-    let warnings = policy_store::warnings(&s.policy(), fallback.as_ref(), &locs)
-        .iter()
-        .map(|w| {
-            json::object(&[
-                ("code", json::string(w.code)),
-                ("text", json::string(&w.text)),
-            ])
-        })
-        .collect();
-    Ok(Response::json(
-        200,
-        json::object(&[
-            ("copies", s.copies.to_string()),
-            ("spread", opt(&s.spread_by)),
-            ("min_copies", s.min_copies.to_string()),
-            ("count_by", opt(&s.count_by)),
-            // 数字，或 "all"。
-            (
-                "concurrent_copies",
-                match s.concurrent_copies {
-                    filestore_core::placement::Count::N(n) => n.to_string(),
-                    filestore_core::placement::Count::All => json::string("all"),
-                },
-            ),
-            ("read_cache", opt(&s.read_cache)),
-            ("write_cache", opt(&s.write_cache)),
-            ("cache_ttl", s.cache_ttl.to_string()),
-            ("fallback", opt(&s.fallback)),
-            ("fallback_matched", json::array(matched)),
-            ("fallback_object_count", on_fallback.to_string()),
-            ("fallback_bytes", on_fallback_bytes.to_string()),
-            ("warnings", json::array(warnings)),
-        ]),
-    ))
 }
 
 fn status(svc: &Services) -> Response {

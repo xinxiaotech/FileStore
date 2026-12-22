@@ -6,8 +6,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, XattrFlag};
+use filestore_core::naming::{
+    Attr, Entry, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, TagOrigin, XattrFlag,
+};
 
 #[derive(Subcommand)]
 pub enum FileCommand {
@@ -62,6 +65,40 @@ pub enum FileCommand {
     /// 扩展属性
     #[command(subcommand)]
     Xattr(XattrCommand),
+    /// 文件标签：决定普通文件按哪条绑定放置
+    #[command(subcommand)]
+    Tag(TagCommand),
+}
+
+#[derive(Subcommand)]
+pub enum TagCommand {
+    /// 列出标签和各自的来源
+    Ls { path: String },
+    /// 打标签：同一个键后写的生效，来源记成这次
+    Set {
+        path: String,
+        /// 键=值，可以给几个
+        #[arg(value_name = "键=值", required = true)]
+        tags: Vec<String>,
+        /// 键必须是新的
+        #[arg(long, conflicts_with = "replace")]
+        create: bool,
+        /// 键必须已有
+        #[arg(long)]
+        replace: bool,
+        /// 来源里自报的名字（例如脚本的名字）
+        #[arg(long, default_value = "")]
+        name: String,
+        /// 来源里的一句说明
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// 去掉标签
+    Rm {
+        path: String,
+        #[arg(value_name = "键", required = true)]
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,6 +349,60 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
             )
             .map_err(e)?;
         }
+        FileCommand::Tag(t) => match t {
+            TagCommand::Ls { path } => {
+                let ino = resolve(fs, &ctx, &path)?;
+                let now = SystemClock.now().0;
+                for t in fs.tags(&ctx, ino).map_err(e)? {
+                    let s = &t.source;
+                    let mut from = vec![s.entry.label().to_string()];
+                    if !s.name.is_empty() {
+                        from.push(s.name.clone());
+                    }
+                    from.push(crate::commands::ago(now, s.at.0));
+                    if !s.note.is_empty() {
+                        from.push(s.note.clone());
+                    }
+                    outln!(io, "{}={}  （{}）", t.key, t.value, from.join("，"));
+                }
+            }
+            TagCommand::Set {
+                path,
+                tags,
+                create,
+                replace,
+                name,
+                note,
+            } => {
+                let ino = resolve(fs, &ctx, &path)?;
+                let flag = if create {
+                    XattrFlag::Create
+                } else if replace {
+                    XattrFlag::Replace
+                } else {
+                    XattrFlag::Any
+                };
+                let origin = TagOrigin {
+                    entry: Entry::Cli,
+                    name,
+                    note,
+                };
+                for t in &tags {
+                    let (k, v) = t
+                        .split_once('=')
+                        .ok_or_else(|| format!("标签要写成 键=值：{t}"))?;
+                    fs.set_tag(&ctx, ino, k, v, flag, &origin)
+                        .map_err(|x| format!("{t}：{x}"))?;
+                }
+            }
+            TagCommand::Rm { path, keys } => {
+                let ino = resolve(fs, &ctx, &path)?;
+                for k in &keys {
+                    fs.remove_tag(&ctx, ino, k)
+                        .map_err(|x| format!("{k}：{x}"))?;
+                }
+            }
+        },
         FileCommand::Xattr(x) => match x {
             XattrCommand::Get { path, name } => {
                 let ino = resolve(fs, &ctx, &path)?;
@@ -321,8 +412,15 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
             }
             XattrCommand::Set { path, name, value } => {
                 let ino = resolve(fs, &ctx, &path)?;
-                fs.set_xattr(&ctx, ino, &name, value.as_bytes(), XattrFlag::Any)
-                    .map_err(e)?;
+                fs.set_xattr(
+                    &ctx,
+                    ino,
+                    &name,
+                    value.as_bytes(),
+                    XattrFlag::Any,
+                    Entry::Cli,
+                )
+                .map_err(e)?;
             }
             XattrCommand::List { path } => {
                 let ino = resolve(fs, &ctx, &path)?;

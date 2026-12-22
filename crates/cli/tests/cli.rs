@@ -181,7 +181,7 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
     // 预期位置一份、保底两份：没有备用存储位置时写入失败，错误里说没有设置。
     let out = ok(&db, &["fs", "policy", "--min-copies", "2"], None);
     assert!(
-        out.contains("备用存储位置 不用") && out.contains("写入会失败"),
+        out.contains("备用存储位置：不用") && out.contains("写入会失败"),
         "{out}"
     );
     let id = ok(&db, &["blob", "create"], None).trim().to_string();
@@ -193,7 +193,7 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
     // 设了备用存储位置：保存时说明副本会一直留在那里；写入成功，两块盘上各一份。
     let out = ok(&db, &["fs", "policy", "--fallback", "spare=y"], None);
     assert!(
-        out.contains("备用存储位置 spare=y") && out.contains("一直留在备用存储位置上"),
+        out.contains("备用存储位置：spare=y") && out.contains("一直留在备用存储位置上"),
         "{out}"
     );
     ok(&db, &["blob", "write", &id], Some(b"hello"));
@@ -216,9 +216,31 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
             .status
             .success()
     );
-    assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置 spare=y"));
+    assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置：spare=y"));
     let out = ok(&db, &["fs", "policy", "--fallback", ""], None);
-    assert!(out.contains("备用存储位置 不用"), "{out}");
+    assert!(out.contains("备用存储位置：不用"), "{out}");
+    // 只改备用存储位置也先预览；--dry-run 不保存。
+    let out = ok(
+        &db,
+        &["fs", "policy", "--fallback", "spare=y", "--dry-run"],
+        None,
+    );
+    assert!(
+        out.contains("预览（没有保存）") && !out.contains("没有变化"),
+        "{out}"
+    );
+    assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置：不用"));
+    // 和别的部分一起改时，提示按新的备用存储位置算。
+    let out = ok(
+        &db,
+        &["fs", "policy", "--copies", "2", "--fallback", "spare=typo"],
+        None,
+    );
+    assert!(
+        out.contains("备用存储位置 spare=typo 没有匹配任何存储位置"),
+        "{out}"
+    );
+    assert!(out.contains("备用存储位置：spare=typo"), "{out}");
 }
 
 #[test]
@@ -274,7 +296,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     // 改成两份分散在不同的盘，调和后每块盘上都有全部 object。
     ok(
         &db,
-        &["fs", "policy", "--copies", "2", "--spread", "disk"],
+        &["fs", "policy", "--copies", "2", "--spread-by", "disk"],
         None,
     );
     let out = ok(&db, &["maintain", "reconcile"], None);
@@ -285,7 +307,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     // 保底份数和写入时同时写几份持久副本：默认保底 1 份、按存储位置计、同时写全部。
     let out = ok(&db, &["fs", "policy"], None);
     assert!(
-        out.contains("保底 1 份，按存储位置计；同时写持久副本 全部"),
+        out.contains("保底份数：1 份，按存储位置计（内置默认）\n  读策略：读缓存 不用（内置默认）\n  写策略：同时写持久副本 全部"),
         "{out}"
     );
     for bad in [
@@ -300,7 +322,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
         assert!(!out.status.success(), "{bad:?}");
     }
     assert!(
-        ok(&db, &["fs", "policy"], None).contains("保底 1 份，按存储位置计；同时写持久副本 全部"),
+        ok(&db, &["fs", "policy"], None).contains("保底份数：1 份，按存储位置计（内置默认）\n  读策略：读缓存 不用（内置默认）\n  写策略：同时写持久副本 全部"),
         "出错的修改什么都不改"
     );
     // 保底 2 份、按盘计，同时只写 1 份：可以保存，并指出写入时要多写 1 份。
@@ -319,7 +341,8 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
         None,
     );
     assert!(
-        out.contains("保底 2 份，按 disk 计；同时写持久副本 1 份"),
+        out.contains("保底份数：2 份，按 disk 计")
+            && out.contains("写策略：同时写持久副本 1 份；写缓存 不用"),
         "{out}"
     );
     assert!(
@@ -727,9 +750,9 @@ fn policy_is_shown_and_locations_can_be_renamed() {
             None,
         );
     }
-    assert!(ok(&db, &["fs", "policy"], None).contains("副本 1"));
+    assert!(ok(&db, &["fs", "policy"], None).contains("预期位置：1 份，放在任意存储位置"));
     ok(&db, &["fs", "policy", "--copies", "2"], None);
-    assert!(ok(&db, &["fs", "policy"], None).contains("副本 2"));
+    assert!(ok(&db, &["fs", "policy"], None).contains("预期位置：2 份，放在任意存储位置"));
 
     ok(&db, &["location", "rename", "d1", "ssd"], None);
     let list = ok(&db, &["location", "list"], None);
@@ -1100,4 +1123,143 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
         assert!(!out.status.success(), "{bad:?}");
     }
     assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
+}
+
+#[test]
+fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disks: Vec<_> = ["hdd", "ssd"]
+        .iter()
+        .map(|tier| {
+            let d = dir.path().join(tier);
+            std::fs::create_dir(&d).unwrap();
+            let path = format!("path={}", d.display());
+            ok(
+                &db,
+                &[
+                    "location",
+                    "add",
+                    tier,
+                    "--driver",
+                    "local-dir",
+                    "-c",
+                    &path,
+                ],
+                None,
+            );
+            ok(
+                &db,
+                &["location", "set", tier, "--tag", &format!("tier={tier}")],
+                None,
+            );
+            d
+        })
+        .collect();
+    ok(
+        &db,
+        &[
+            "fs",
+            "requirement",
+            "add",
+            "机械盘",
+            "--clause",
+            "1:tier=hdd",
+        ],
+        None,
+    );
+    ok(&db, &["fs", "policy", "--placement", "机械盘"], None);
+    ok(&db, &["file", "put", "/hot"], Some(&[7u8; 3000]));
+    ok(&db, &["file", "put", "/cold"], Some(&[9u8; 3000]));
+    let hot_objects = count_objects(&disks[0]) / 2;
+    assert!(hot_objects >= 1 && count_objects(&disks[1]) == 0);
+
+    ok(
+        &db,
+        &[
+            "file",
+            "tag",
+            "set",
+            "/hot",
+            "类型=热",
+            "--name",
+            "整理脚本",
+            "--note",
+            "试一下",
+        ],
+        None,
+    );
+    let tags = ok(&db, &["file", "tag", "ls", "/hot"], None);
+    assert!(
+        tags.starts_with("类型=热  （命令行，整理脚本，") && tags.contains("秒前，试一下"),
+        "{tags}"
+    );
+    ok(
+        &db,
+        &[
+            "fs",
+            "requirement",
+            "add",
+            "固态盘",
+            "--clause",
+            "1:tier=ssd",
+        ],
+        None,
+    );
+    // 预览：只有带标签的文件换策略，从机械盘复制到固态盘，多出来的回收。
+    let out = ok(
+        &db,
+        &[
+            "fs",
+            "binding",
+            "add",
+            "类型=热",
+            "--placement",
+            "固态盘",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert!(
+        out.contains("预览（没有保存）")
+            && out.contains("1 个文件的策略会变")
+            && out.contains("hdd → ssd")
+            && out.contains("预计回收"),
+        "{out}"
+    );
+    assert!(ok(&db, &["fs", "binding", "list"], None).contains("还没有绑定"));
+    ok(
+        &db,
+        &["fs", "binding", "add", "类型=热", "--placement", "固态盘"],
+        None,
+    );
+    let out = ok(&db, &["fs", "binding", "list"], None);
+    assert!(
+        out.contains("第 1 条：类型=热，命中 1 个文件") && out.contains("预期位置：固态盘"),
+        "{out}"
+    );
+    ok(&db, &["maintain", "reconcile"], None);
+    assert_eq!(count_objects(&disks[1]), hot_objects);
+    // 还在用的副本要求不能删。
+    let refused = run(&db, &["fs", "requirement", "rm", "固态盘"], None);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("第 1 条 · 预期位置"));
+    let out = ok(&db, &["fs", "requirement", "list"], None);
+    assert!(
+        out.contains("固态盘：1 份，放在 tier=ssd\n  被引用：第 1 条 · 预期位置"),
+        "{out}"
+    );
+    // 去掉标签：回到文件系统级设置。
+    ok(&db, &["file", "tag", "rm", "/hot", "类型"], None);
+    assert_eq!(ok(&db, &["file", "tag", "ls", "/hot"], None), "");
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(
+        out.contains(&format!("复制 {hot_objects}，移除多余 {hot_objects}")),
+        "{out}"
+    );
+    assert!(
+        ok(&db, &["fs", "binding", "list"], None).contains("命中 0 个文件"),
+        "{out}"
+    );
 }

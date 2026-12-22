@@ -70,7 +70,7 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
 /** 读接口。 */
 export const get = <T = unknown>(path: string, q?: Query) => request<T>(path + query(q), {})
 
-/** 写接口：参数放在查询串里，body 只用来传文件内容。 */
+/** 写接口：参数放在查询串里；body 传文件内容，或者整组一起保存的设置（表单编码，URLSearchParams）。 */
 export const post = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body })
 
 /** 错误 → 给用户看的一句话。 */

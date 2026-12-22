@@ -9,9 +9,9 @@ use filestore_core::clock::SystemClock;
 use filestore_core::data::{DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
+use filestore_core::naming::TagPolicy;
 use filestore_core::naming::{Ctx, Fs, ROOT};
 use filestore_core::placement::Policy;
-use filestore_core::policy_store::StoredPolicy;
 use filestore_core::storage::{Config, builtin_drivers};
 
 fn setup(
@@ -45,7 +45,7 @@ fn setup(
     let attached = locations::attach_all(&meta, &builtin_drivers()).unwrap();
     let layer = DataLayer::new(meta.clone(), attached.stores, Arc::new(SystemClock), opts)
         .unwrap()
-        .with_policy(Arc::new(StoredPolicy(meta.clone())));
+        .with_policy(Arc::new(TagPolicy::new(meta.clone())));
     let _ = Policy::single_copy_anywhere();
     (meta, Arc::new(layer))
 }

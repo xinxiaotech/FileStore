@@ -247,15 +247,24 @@ impl DataLayer {
             let Some((existing, no_new)) = sets.get(&object) else {
                 return Refill::Waiting;
             };
-            let slot = *policies.entry(blob).or_insert_with(|| {
-                let policy = self.policy.policy_of(blob);
-                memo.iter()
-                    .position(|(p, _)| *p == policy)
-                    .unwrap_or_else(|| {
-                        memo.push((policy, HashMap::new()));
-                        memo.len() - 1
-                    })
-            });
+            let slot = match policies.get(&blob) {
+                Some(slot) => *slot,
+                None => {
+                    // 读不出策略时不知道补齐了没有，按等待补齐说。
+                    let Ok(policy) = self.policy.policy_of(blob) else {
+                        return Refill::Waiting;
+                    };
+                    let slot = memo
+                        .iter()
+                        .position(|(p, _)| *p == policy)
+                        .unwrap_or_else(|| {
+                            memo.push((policy, HashMap::new()));
+                            memo.len() - 1
+                        });
+                    policies.insert(blob, slot);
+                    slot
+                }
+            };
             let (policy, known) = &mut memo[slot];
             *known
                 .entry((existing.clone(), no_new.clone(), loc))

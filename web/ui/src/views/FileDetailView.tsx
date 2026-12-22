@@ -4,7 +4,7 @@ import type { TileDetail } from '../model/structure'
 import type { VerifyRun } from '../model/verify'
 import { BlobStructurePanel, type ColorBy } from './BlobStructure'
 import { VerifyPanel, type VerifyAction } from './VerifyPanel'
-import { ActionBar, LabelsBlock, MetaBlock, PlacementBlock, PolicyBlock, ReplicaBlock } from './FilesView'
+import { ActionBar, FileTagsBlock, MetaBlock, PlacementBlock, PolicyBlock, ReplicaBlock } from './FilesView'
 import { Card, PageHead, Pending } from './parts'
 
 export interface FileDetailViewProps {
@@ -20,7 +20,7 @@ export interface FileDetailViewProps {
   onVerify?: (a: VerifyAction) => void
   /** 回到文件列表（所在目录）。 */
   onBack: () => void
-  onAction: (action: 'download' | 'rename' | 'move' | 'labels' | 'delete', name: string) => void
+  onAction: (action: 'download' | 'rename' | 'move' | 'tags' | 'delete', name: string) => void
 }
 
 /** 单独的文件详情页：左边是放置、副本等基本信息，右边是只读的存储结构。 */
@@ -36,7 +36,7 @@ export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, col
         <div className="stack">
           <Card title="基本信息">
             <div className="stack" style={{ gap: 14 }}>
-              <LabelsBlock d={d} sources />
+              <FileTagsBlock d={d} sources />
               <PolicyBlock d={d} />
               <PlacementBlock d={d} />
               <ReplicaBlock d={d} />

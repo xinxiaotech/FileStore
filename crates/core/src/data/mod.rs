@@ -49,6 +49,7 @@ pub use quarantine::{
     QuarantinedAt, QuarantinedCopy, Refill,
 };
 pub use reconcile::ReconcileReport;
+pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};
 pub use verify::{
@@ -177,6 +178,9 @@ pub struct DataLayer {
     repair_lock: Mutex<()>,
     /// 写入回报之后还在后台写的副本。
     background: Arc<Background>,
+    /// 策略变了、要重新规划的 blob（[`DataLayer::invalidate`]），等常驻进程的维护循环调和。
+    /// 只在内存里；进程退出前没调和的用 [`DataLayer::persist_invalidated`] 改记成全量调和的请求。
+    invalidated: Mutex<reconcile::Invalidated>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
@@ -222,6 +226,7 @@ impl DataLayer {
             suspects: Mutex::default(),
             repair_lock: Mutex::default(),
             background: Arc::default(),
+            invalidated: Mutex::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
         })
@@ -254,6 +259,11 @@ impl DataLayer {
 
     pub fn tile_size(&self) -> u64 {
         self.tile_size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meta(&self) -> &Arc<Meta> {
+        &self.meta
     }
 
     // ---- blob 的生命周期 ----
@@ -942,7 +952,7 @@ impl DataLayer {
         data: &[u8],
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
-        let policy = self.policy.policy_of(blob);
+        let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
         if view.is_empty() {
@@ -1106,7 +1116,11 @@ impl DataLayer {
                 other += 1;
             }
         }
-        let cache = policy.write.cache.as_ref().map(|spec| &spec.clause);
+        let cache: &[_] = policy
+            .write
+            .cache
+            .as_ref()
+            .map_or(&[], |spec| &spec.clauses);
         let fallback = self.fallback_selector();
         for l in &all {
             let wanted = policy
@@ -1168,7 +1182,11 @@ impl DataLayer {
         if reasons.is_empty() {
             reasons.push(format!(
                 "预期位置{}{}选得出的存储位置按计数键算只有这么多份",
-                if cache.is_some() { "和写缓存" } else { "" },
+                if policy.write.cache.is_some() {
+                    "和写缓存"
+                } else {
+                    ""
+                },
                 if fallback.is_some() {
                     "加上备用存储位置"
                 } else {

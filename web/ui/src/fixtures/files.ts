@@ -2,7 +2,7 @@ import type { FileDetail, FileEntry, Health, OfflineNotice } from '../model/file
 
 /** 示意数据里各部分都有；真实界面里后端还没有的部分会缺（那里标“未实现”）。 */
 export type FullEntry = FileEntry & { health: Health }
-export type FullDetail = FileDetail & Required<Pick<FileDetail, 'placement' | 'replicas' | 'labels' | 'policy' | 'owner'>>
+export type FullDetail = FileDetail & Required<Pick<FileDetail, 'placement' | 'replicas' | 'fileTags' | 'policy' | 'owner'>>
 
 const MiB = 1024 ** 2
 const t = Date.UTC(2024, 9, 3)
@@ -41,7 +41,7 @@ export const detailOk: FullDetail = {
     { location: '网盘', role: 'persistent', status: 'needs-action', note: '持久 · 网盘需要处理 2 小时，暂时读不到' },
     { location: '内置 SSD', role: 'cache', status: 'online', note: '读缓存 · 5 天后到期' },
   ],
-  labels: [
+  fileTags: [
     { key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2026, 9, 5), note: '' },
     { key: '相册', value: '2024 旅行', byRule: false, sourceName: '', entry: '网页', time: Date.UTC(2026, 9, 12), note: '' },
     { key: '已备份到光盘', value: '', byRule: false, sourceName: '刻录脚本', entry: '挂载', time: Date.UTC(2026, 10, 2), note: '第 14 张盘' },
@@ -80,7 +80,7 @@ export const detailFallback: FullDetail = {
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
     { location: '内置 SSD', role: 'fallback', status: 'online', note: '备用 · 放了 3 天' },
   ],
-  labels: [{ key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2026, 11, 12), note: '' }],
+  fileTags: [{ key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2026, 11, 12), note: '' }],
   policy: [
     { part: '预期位置', value: '保留', from: '文件系统级设置' },
     { part: '保底份数', value: '2 份，按 disk 计', from: '绑定 2：重要度=高' },

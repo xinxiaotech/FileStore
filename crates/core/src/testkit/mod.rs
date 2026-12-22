@@ -8,3 +8,4 @@ pub mod object_store;
 mod quarantine;
 mod repair_pause;
 mod reserve;
+mod tag_policy;
