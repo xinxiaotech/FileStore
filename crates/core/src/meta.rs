@@ -3,7 +3,7 @@
 //! 单进程写入：所有语句通过同一个连接串行执行。
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -388,6 +388,31 @@ pub struct Meta {
     path: Option<std::path::PathBuf>,
     /// 打开时路径上的文件是哪一个（见 [`file_id`]）。
     file: Option<(u64, u64)>,
+    readers: Readers,
+}
+
+/// 正在 [`Meta::read`] 里读的只读连接：停止时打断它们，不然元数据库收不了尾。
+#[derive(Default)]
+struct Readers {
+    state: Mutex<ReadersState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ReadersState {
+    stopping: bool,
+    next: u64,
+    open: Vec<(u64, rusqlite::InterruptHandle)>,
+}
+
+/// 登记着的一个只读连接；丢弃时去掉。
+struct Reading<'a>(&'a Readers, u64);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().open.retain(|r| r.0 != self.1);
+        self.0.changed.notify_all();
+    }
 }
 
 /// 给正在使用的元数据库另开一个只读连接。
@@ -443,6 +468,7 @@ impl Meta {
             conn: Mutex::new(Some(conn)),
             file: path.as_deref().and_then(file_id),
             path,
+            readers: Readers::default(),
         })
     }
 
@@ -599,11 +625,39 @@ impl Meta {
         }
     }
 
+    /// 正在停止：打断 [`Meta::read`] 里长时间的读，之后的也都返回错误。
+    pub fn stop_reading(&self) {
+        let mut readers = self.readers.state.lock().unwrap();
+        readers.stopping = true;
+        for (_, r) in &readers.open {
+            r.interrupt();
+        }
+    }
+
+    fn start_reading(&self, c: &Connection) -> Result<Reading<'_>, DataError> {
+        let mut readers = self.readers.state.lock().unwrap();
+        if readers.stopping {
+            return Err(DataError::Meta("服务正在停止".into()));
+        }
+        let id = readers.next;
+        readers.next += 1;
+        readers.open.push((id, c.get_interrupt_handle()));
+        Ok(Reading(&self.readers, id))
+    }
+
     /// 关闭元数据库：WAL 里的改动都写回元数据库文件，旁边不再留 `-wal` 和 `-shm`。等进行中的操作做完
     /// 才关，之后的操作都返回错误。常驻进程停止时用：那时还有别处拿着它，不能靠丢掉最后一个引用来关。
     ///
     /// 文件已经不在原处时不写回：旁边的 WAL 可能是用户仅剩的，不动它。
     pub fn close(&self) -> Result<(), DataError> {
+        self.stop_reading();
+        {
+            // 被打断的马上就停；等它们放开连接，才写得回去。
+            let open = self.readers.state.lock().unwrap();
+            let limit = std::time::Duration::from_secs(5);
+            let left = |s: &mut ReadersState| !s.open.is_empty();
+            drop(self.readers.changed.wait_timeout_while(open, limit, left));
+        }
         let detached = self.detached();
         let Some(conn) = self.conn.lock().unwrap().take() else {
             return Ok(());
@@ -630,11 +684,25 @@ impl Meta {
     ) -> Result<T, DataError> {
         match &self.path {
             Some(path) if !self.detached() => {
-                let mut c = open_read_only(path)?;
+                // 停止之后连打开都不行：打开就会在旁边留下 WAL。
+                let mut c = {
+                    let readers = self.readers.state.lock().unwrap();
+                    if readers.stopping {
+                        return Err(DataError::Meta("服务正在停止".into()));
+                    }
+                    open_read_only(path)?
+                };
                 // 排序和来回查索引用，比默认的 2 MiB 多一些；再多也快不了多少，只是多占内存。
                 c.execute_batch("PRAGMA cache_size=-16384")?;
-                let tx = c.transaction()?;
-                f(&tx)
+                let reading = self.start_reading(&c)?;
+                let result = c
+                    .transaction()
+                    .map_err(DataError::from)
+                    .and_then(|tx| f(&tx));
+                // 先关掉连接再说读完了：元数据库等的就是没有别的连接。
+                drop(c);
+                drop(reading);
+                result
             }
             _ => self.with(|c| f(c)),
         }
@@ -1526,6 +1594,34 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, row), (SCHEMA_VERSION, ("offline".to_string(), None)));
+    }
+
+    /// 停止时打断长时间的读：不等它读完，元数据库照样收得了尾，旁边不留 WAL。
+    #[test]
+    fn closing_interrupts_a_long_read_and_leaves_no_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = Meta::open(&path).unwrap();
+        m.set_fs_name("x").unwrap();
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let read = s.spawn(|| {
+                m.read(|c| {
+                    started.send(()).unwrap();
+                    // 永远数不完。
+                    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+                               SELECT COUNT(*) FROM n";
+                    Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+                })
+            });
+            wait.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            m.close().unwrap();
+            assert!(read.join().unwrap().is_err());
+        });
+        assert!(m.read(|_| Ok(())).is_err(), "关闭之后不再另开连接");
+        let wal = path.with_file_name("m.db-wal");
+        assert!(!wal.exists());
     }
 
     #[test]

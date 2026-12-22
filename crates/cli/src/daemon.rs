@@ -161,6 +161,8 @@ impl Daemon {
     fn begin_stop(&self) {
         self.tasks.cancel_all();
         self.maintainer.request_stop();
+        // 迁移预览可能还在读，读完要好几秒，读着时元数据库关不上。
+        self.meta.stop_reading();
         // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
         // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
         std::mem::forget((self.live.clone(), self.layer.clone()));
