@@ -31,8 +31,10 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Mount { .. }
             | Command::Umount { .. }
             | Command::Mounts { .. }
+            | Command::Location(LocationCommand::Online { .. } | LocationCommand::Status)
             | Command::Maintain(
-                MaintainCommand::Tasks
+                MaintainCommand::Status
+                    | MaintainCommand::Tasks
                     | MaintainCommand::Check { .. }
                     | MaintainCommand::Reconcile { .. }
                     | MaintainCommand::Reclaim { .. }
@@ -337,8 +339,17 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let meta = open_meta(db, true)?;
             for r in locations::list(&meta).map_err(|e| e.to_string())? {
                 let tags: Vec<String> = r.tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                // 下线或排空之前是只读的：说出上线、取消排空之后回到只读。
+                let resume = match r.desired {
+                    DesiredState::Offline | DesiredState::Drained
+                        if r.resume_desired == DesiredState::ReadOnly =>
+                    {
+                        "（之后回到 read-only）"
+                    }
+                    _ => "",
+                };
                 println!(
-                    "{}  {}  {}  {}  [{}]",
+                    "{}  {}  {}  {}{resume}  [{}]",
                     r.id,
                     r.name,
                     r.driver,
@@ -349,7 +360,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         }
         LocationCommand::Status => {
             let o = open_all(db, Need::Report)?;
-            print_locations(&o);
+            write_locations(&mut std::io::stdout().lock(), &o.meta, &o.live, false)?;
         }
         LocationCommand::Usage { name } => {
             // 排空中的要按规划算预期位置放不下的副本，规划要看存储位置现在的状态：接入它们，
@@ -479,6 +490,20 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
         }
+        LocationCommand::CancelDrain { name } => {
+            let meta = open_meta(db, true)?;
+            let back = locations::cancel_drain(&meta, &name).map_err(|e| e.to_string())?;
+            println!(
+                "已取消排空 {name}，回到 {}；已经搬走的数据不再搬回",
+                locations::desired_name(back)
+            );
+        }
+        LocationCommand::Online { name } => {
+            // 没有常驻进程：这次接入核对身份标记；下线的回到下线之前的期望状态
+            // （启用或只读），之后的命令启动时照常接入它。
+            let o = open_all(db, Need::Report)?;
+            println!("{}", bring_online(&o.live, &o.layer, &name)?);
+        }
         LocationCommand::Rename { name, new_name } => {
             let meta = open_meta(db, true)?;
             locations::rename(&meta, &name, &new_name).map_err(|e| e.to_string())?;
@@ -530,6 +555,10 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 return Ok(());
             }
             let meta = open_meta(db, true)?;
+            let was_offline = locations::list(&meta)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|r| r.name == name && r.desired == DesiredState::Offline);
             if clear_tags || !tags.is_empty() {
                 locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
             }
@@ -544,6 +573,20 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
                 }
                 None => {}
+            }
+            if let Some(d) = desired
+                && was_offline
+                && d != DesiredState::Offline
+            {
+                println!(
+                    "{name} 是下线的，只改期望状态不会接入它：serve 或 mount 在运行时，用 location online {name} 上线；\
+                     没有在运行的，下次启动时会接入它{}",
+                    if d == DesiredState::Drained {
+                        "。上线之前，只有这里有的数据搬不走，排空不会完成"
+                    } else {
+                        ""
+                    }
+                );
             }
             if reserve.is_some() || inherit_reserve {
                 locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;
@@ -649,8 +692,9 @@ fn preview_here(
     name: &str,
     changes: &[LocationChange],
 ) -> Result<LocationPreview, Failure> {
-    for (name, why) in &o.attached.problems {
-        println!("注意：存储位置 {name} 没有接入（{why}），预览按它离线估算");
+    for l in o.live.waiting() {
+        let why = l.reason.map_or(String::new(), |r| format!("（{r}）"));
+        println!("注意：存储位置 {} 没有接入{why}，预览按它离线估算", l.name);
     }
     let mut told = told_now_and_then(|text| eprintln!("{text}"));
     print_preview(&o.layer, name, changes, &mut std::io::stdout(), &mut |at| {
@@ -698,6 +742,25 @@ fn print_preview(
     }
     out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(p)
+}
+
+/// 上线一个存储位置，返回报告的一句话。
+pub(crate) fn bring_online(
+    live: &locations::LiveLocations,
+    layer: &filestore_core::data::DataLayer,
+    name: &str,
+) -> Result<String, Failure> {
+    match live.bring_online(layer, &builtin_drivers(), name) {
+        Ok(locations::BroughtOnline::Already) => Ok(format!("{name} 已经在线")),
+        Ok(locations::BroughtOnline::Online(DesiredState::Pending)) => Ok(format!(
+            "{name} 已上线：身份标记核对一致。它还没有启用，启用之前不往那里放任何数据：location set {name} --desired enabled"
+        )),
+        Ok(locations::BroughtOnline::Online(d)) => Ok(format!(
+            "{name} 已上线：身份标记核对一致，恢复使用。现在的期望状态是 {}；要停用它，用 location set {name} --desired offline",
+            locations::desired_name(d)
+        )),
+        Err(e) => Err(format!("{name} 没有上线：{e}")),
+    }
 }
 
 /// 设置定期检查周期之后的说明：各存储位置（`only` 给了时只说这一个）现在生效的周期和按它
@@ -1464,6 +1527,144 @@ pub(crate) fn print_tasks(
     Ok(())
 }
 
+/// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
+pub(crate) fn maintain_status(
+    out: &mut dyn std::io::Write,
+    meta: &Meta,
+    layer: &filestore_core::data::DataLayer,
+    live: &locations::LiveLocations,
+    daemon: bool,
+) -> Result<(), Failure> {
+    writeln!(out, "存储位置：").map_err(|e| e.to_string())?;
+    write_locations(out, meta, live, daemon)?;
+    let copies = policy_store::get(meta)
+        .ok()
+        .and_then(|p| p.expected_placement.first().map(|r| r.count))
+        .map_or(1, |c| match c {
+            filestore_core::placement::Count::N(n) => n,
+            _ => 1,
+        });
+    let v = locations::overview(meta, copies).map_err(|e| e.to_string())?;
+    let (total, free) = layer.capacity();
+    writeln!(
+        out,
+        "\n策略：{}",
+        policy_store::describe(meta, &locations::names(meta).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节\
+         （只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
+        v.object_count, v.object_bytes
+    )
+    .map_err(|e| e.to_string())?;
+    // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
+    let (fallback, fallback_bytes) = layer.fallback_objects().unwrap_or_default();
+    if fallback > 0 {
+        writeln!(
+            out,
+            "{fallback} 个 object（{fallback_bytes} 字节）有副本临时放在备用存储位置上：\
+             预期位置补上之后淘汰"
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let mut todo: Vec<String> = Vec::new();
+    todo.extend(hold_text(meta)?);
+    for text in meta
+        .with(|c| policy_store::naming_removed(c))
+        .map_err(|e| e.to_string())?
+    {
+        todo.push(format!(
+            "{text}：用 fs requirement set 或 fs policy 去掉或换掉"
+        ));
+    }
+    for l in live.waiting() {
+        todo.push(match (daemon, &l.reason) {
+            (true, _) => l.describe(),
+            // 一次性的命令每次启动都各接入一次，不用上线。
+            (false, Some(r)) => format!(
+                "存储位置 {} 没有接入（{r}）：接回或修好之后，下一条命令或 serve 启动时会再接入",
+                l.name
+            ),
+            (false, None) => format!("存储位置 {} 没有接入", l.name),
+        });
+    }
+    if v.under_replicated_count > 0 {
+        // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
+        let policy = policy_store::get(meta).map_err(|e| e.to_string())?;
+        let locations = live.locations();
+        let ideal = by_configuration(&locations);
+        let how = if plan(&policy, &ideal, &[]).full() {
+            "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
+        } else {
+            let selectors = policy.expected_placement.iter().map(|c| &c.selector);
+            let hint = policy_store::pending_hint(selectors, &locations);
+            let how = if hint.is_empty() {
+                "先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+            } else {
+                &hint
+            };
+            format!(
+                "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：{how}"
+            )
+        };
+        todo.push(format!(
+            "{} 个 object 的副本不足：{how}",
+            v.under_replicated_count
+        ));
+    }
+    if v.cache_only_count > 0 {
+        todo.push(format!(
+            "{} 个 object 只有缓存副本，还没有持久副本：运行 maintain reconcile",
+            v.cache_only_count
+        ));
+    }
+    let protected = layer.protected_cache_objects().map_or(0, |v| v.len());
+    if protected > 0 {
+        todo.push(format!(
+                    "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"
+                ));
+    }
+    if v.pending_delete_count > 0 {
+        todo.push(format!(
+            "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",
+            v.pending_delete_count
+        ));
+    }
+    if v.quarantined_count > 0 {
+        todo.push(format!(
+                    "{} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除",
+                    v.quarantined_count
+                ));
+    }
+    let pauses = layer.repair_pauses().map_err(|e| e.to_string())?;
+    if !pauses.is_empty() {
+        let names: std::collections::HashMap<_, _> = locations::list(meta)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|l| (l.id, l.name))
+            .collect();
+        for p in pauses {
+            let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
+            todo.push(format!(
+                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
+                        p.missing, p.corrupt
+                    ));
+        }
+    }
+    if todo.is_empty() {
+        writeln!(out, "没有待处理的事。").map_err(|e| e.to_string())?;
+    } else {
+        writeln!(out, "待处理：").map_err(|e| e.to_string())?;
+        for t in todo {
+            writeln!(out, "  - {t}").map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(), Failure> {
     match cmd {
         MaintainCommand::Tasks => {
@@ -1473,118 +1674,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
         MaintainCommand::Status => {
             let o = open_all(db, Need::Report)?;
-            println!("存储位置：");
-            print_locations(&o);
-            let copies = policy_store::get(&o.meta)
-                .ok()
-                .and_then(|p| p.expected_placement.first().map(|r| r.count))
-                .map_or(1, |c| match c {
-                    filestore_core::placement::Count::N(n) => n,
-                    _ => 1,
-                });
-            let v = locations::overview(&o.meta, copies).map_err(|e| e.to_string())?;
-            let (total, free) = o.layer.capacity();
-            println!(
-                "\n策略：{}",
-                policy_store::describe(
-                    &o.meta,
-                    &locations::names(&o.meta).map_err(|e| e.to_string())?
-                )
-                .map_err(|e| e.to_string())?
-            );
-            println!(
-                "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节（只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
-                v.object_count, v.object_bytes
-            );
-            // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
-            let (fallback, fallback_bytes) = o.layer.fallback_objects().unwrap_or_default();
-            if fallback > 0 {
-                println!(
-                    "{fallback} 个 object（{fallback_bytes} 字节）有副本临时放在备用存储位置上：预期位置补上之后淘汰"
-                );
-            }
-            let mut todo = Vec::new();
-            todo.extend(hold_text(&o.meta)?);
-            for text in o
-                .meta
-                .with(|c| policy_store::naming_removed(c))
-                .map_err(|e| e.to_string())?
-            {
-                todo.push(format!(
-                    "{text}：用 fs requirement set 或 fs policy 去掉或换掉"
-                ));
-            }
-            if v.under_replicated_count > 0 {
-                // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
-                let policy = policy_store::get(&o.meta).map_err(|e| e.to_string())?;
-                let locations = o.live.locations();
-                let ideal = by_configuration(&locations);
-                let how = if plan(&policy, &ideal, &[]).full() {
-                    "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
-                } else {
-                    let selectors = policy.expected_placement.iter().map(|c| &c.selector);
-                    let hint = policy_store::pending_hint(selectors, &locations);
-                    let how = if hint.is_empty() {
-                        "先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
-                    } else {
-                        &hint
-                    };
-                    format!(
-                        "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：{how}"
-                    )
-                };
-                todo.push(format!(
-                    "{} 个 object 的副本不足：{how}",
-                    v.under_replicated_count
-                ));
-            }
-            if v.cache_only_count > 0 {
-                todo.push(format!(
-                    "{} 个 object 只有缓存副本，还没有持久副本：运行 maintain reconcile",
-                    v.cache_only_count
-                ));
-            }
-            let protected = o.layer.protected_cache_objects().map_or(0, |v| v.len());
-            if protected > 0 {
-                todo.push(format!(
-                    "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"
-                ));
-            }
-            if v.pending_delete_count > 0 {
-                todo.push(format!(
-                    "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",
-                    v.pending_delete_count
-                ));
-            }
-            if v.quarantined_count > 0 {
-                todo.push(format!(
-                    "{} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除",
-                    v.quarantined_count
-                ));
-            }
-            let pauses = o.layer.repair_pauses().map_err(|e| e.to_string())?;
-            if !pauses.is_empty() {
-                let names: std::collections::HashMap<_, _> = locations::list(&o.meta)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|l| (l.id, l.name))
-                    .collect();
-                for p in pauses {
-                    let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
-                    todo.push(format!(
-                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
-                        p.missing, p.corrupt
-                    ));
-                }
-            }
-            if todo.is_empty() {
-                println!("没有待处理的事。");
-            } else {
-                println!("待处理：");
-                for t in todo {
-                    println!("  - {t}");
-                }
-            }
+            maintain_status(
+                &mut std::io::stdout().lock(),
+                &o.meta,
+                &o.layer,
+                &o.live,
+                false,
+            )?;
         }
         MaintainCommand::Reclaim { .. } => {
             let layer = open_layer(db, Need::Data)?;

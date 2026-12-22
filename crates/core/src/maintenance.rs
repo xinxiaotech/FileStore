@@ -1,8 +1,8 @@
 //! 后台维护：探测存储位置状态、存储位置状态变化时立即调和、定期调和、淘汰缓存和回收。
 //!
-//! 巡视线程每隔一小段时间探测离线的存储位置、在后台重新查在线的存储位置的空间、
-//! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、处理读缓存
-//! 的排队、写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
+//! 巡视线程每隔一小段时间在后台核对各存储位置的身份标记、重新查在线的存储位置的空间、
+//! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、
+//! 写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
 //! 耗时的事。到时候的任务交给这种任务自己的执行线程（调和、淘汰缓存、回收、读到损坏之后的
 //! 核对各一个），所以一种任务暂停着、限速或者卡住时，别的种类照常做。每个都作为常驻进程发起
 //! 的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同组任务不会同时跑。
@@ -12,9 +12,11 @@
 //! 让执行线程核对那些 object、按检查的规则修复（读到损坏之后的核对）。
 //! 定期检查由第三个线程做：它每隔一会儿看有没有到期的副本（见 [`crate::periodic`]），有就做一轮，
 //! 两轮之间至少隔 [`MaintenanceOptions::periodic_gap`]；一轮可能很久，不耽误调和、淘汰和回收。
-//! 元数据库是恢复出来的时候，它自己做一次整体检查（见 [`crate::recovery`]）。
-//! 停止时取消正在做的任务，它在下一个取消点停下。
+//! 建读缓存排队的副本由第四个线程做。元数据库是恢复出来的时候，它自己做一次整体检查
+//! （见 [`crate::recovery`]）。停止时取消正在做的任务，它在下一个取消点停下；
+//! 卡在没有回应的存储位置里的线程等一会儿就不再等。
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -22,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::data::DataLayer;
 use crate::placement::{DesiredState, Locations, ObservedState};
+use crate::recovery::HoldCheck;
 use crate::storage::LocationId;
 use crate::storage::managed::ManagedStore;
 use crate::tasks::{Kind, Origin, Report, Schedule, Task, Tasks};
@@ -38,6 +41,8 @@ pub struct MaintenanceOptions {
     pub periodic_poll: Duration,
     /// 两轮定期检查之间至少隔多久（从上一轮结束或被取消算起）。
     pub periodic_gap: Duration,
+    /// 停止时最多等各线程多久。
+    pub stop_timeout: Duration,
     /// 按设置的间隔做元数据库快照。
     pub snapshots: bool,
 }
@@ -51,6 +56,7 @@ impl Default for MaintenanceOptions {
             reclaim_every: Duration::from_secs(60),
             periodic_poll: Duration::from_secs(60),
             periodic_gap: Duration::from_secs(24 * 3600),
+            stop_timeout: Duration::from_secs(10),
             snapshots: true,
         }
     }
@@ -84,6 +90,9 @@ pub struct Maintainer {
     /// 每种自动任务（调和、淘汰缓存、回收、读到损坏之后的核对）一个执行线程。
     workers: Vec<JoinHandle<()>>,
     checker: Option<JoinHandle<()>>,
+    /// 建读缓存副本的线程。
+    cacher: Option<JoinHandle<()>>,
+    stop_timeout: Duration,
 }
 
 /// 各线程共享的状态：要不要停，哪些任务到时候了还没做，执行线程正在做哪些。
@@ -102,6 +111,8 @@ struct Wanted {
     check: bool,
     /// 什么时候（毫秒）要求的：这之后已经做完过一次（手动的）就不用再做。
     check_asked_ms: u64,
+    /// 在线的存储位置各是什么时候上线的（见 [`RecoveryWatch`]）。
+    online_since: BTreeMap<LocationId, u64>,
     /// 各执行线程正在做的任务。
     current: Vec<Arc<Task>>,
     /// 定期检查的线程正在做的那一轮。
@@ -165,45 +176,58 @@ fn mark(st: &mut Wanted, kind: Kind) {
 /// 恢复之后的检查被取消或者没做成，过多久自己再试。
 const RECOVERY_CHECK_RETRY: Duration = Duration::from_secs(3600);
 
-/// 元数据库恢复之后，什么时候要自己做整体检查（见 [`crate::recovery`]）。
+/// 恢复保护（见 [`crate::recovery`]）期间，看着什么时候该再做一次整体检查。
 #[derive(Default)]
 struct RecoveryWatch {
-    /// 上一次看时在线的存储位置。
-    online: std::collections::BTreeSet<LocationId>,
-    /// 这次运行里上一次要求检查的时间。
-    tried: Option<Instant>,
+    /// 现在在线的存储位置，和看到它上线的时间（毫秒；启动时已经接上的，是启动后第一次看的时间）。
+    online: BTreeMap<LocationId, u64>,
+    /// 这次运行里上一次要求检查的时间（毫秒）。
+    tried: Option<u64>,
+}
+
+/// 上一次检查 `c` 没查全的存储位置里，在它开始之后才上线的（那次可能没有查到它）中最晚的一个是
+/// 什么时候上线的；没有是 `None`。
+fn came_online_since(c: &HoldCheck, online: &BTreeMap<LocationId, u64>) -> Option<u64> {
+    c.missing
+        .iter()
+        .filter_map(|l| online.get(l).copied())
+        .filter(|at| *at >= c.started_ms)
+        .max()
 }
 
 impl RecoveryWatch {
     /// 现在该不该做：恢复之后还没有做完过检查的（被取消、没做成的过一会儿再试）；做完过、但有没查全
-    /// 的存储位置的，其中有一个刚上线（或者这次启动时已经接上）就再做一次。一直在线、只是有副本读不
-    /// 出来的，隔 `gap` 才再做一次：整体检查要读出全部副本。
+    /// 的存储位置的，其中有一个在那次检查开始之后上线（或者这次启动时已经接上）就再做一次。一直
+    /// 在线、只是有副本读不出来的，隔 `gap` 才再做一次：整体检查要读出全部副本。
     fn due(&mut self, layer: &DataLayer, view: &dyn Locations, gap: Duration) -> bool {
-        let online = view
+        let now = now_ms();
+        self.online = view
             .locations()
             .into_iter()
-            // 待启用的不查，启用时算刚接上。
+            // 待启用的不查，启用时算刚上线。
             .filter(|l| l.observed == ObservedState::Online && l.desired != DesiredState::Pending)
-            .map(|l| l.id)
+            .map(|l| (l.id, self.online.get(&l.id).copied().unwrap_or(now)))
             .collect();
-        let before = std::mem::replace(&mut self.online, online);
         let Ok(Some(hold)) = layer.recovery_hold() else {
             self.tried = None;
             return false;
         };
-        let waited = |d: Duration| self.tried.is_none_or(|t| t.elapsed() >= d);
+        let waited = |d: Duration| {
+            self.tried
+                .is_none_or(|t| now.saturating_sub(t) >= d.as_millis() as u64)
+        };
         let due = match &hold.checked {
             None => waited(RECOVERY_CHECK_RETRY),
             Some(c) => {
-                let back = |l: &&LocationId| self.online.contains(l);
-                c.missing.iter().filter(back).any(|l| !before.contains(l))
-                    || (c.missing.iter().any(|l| self.online.contains(l))
-                        && now_ms().saturating_sub(c.at_ms) >= gap.as_millis() as u64
+                came_online_since(c, &self.online)
+                    .is_some_and(|at| self.tried < Some(at) || waited(RECOVERY_CHECK_RETRY))
+                    || (c.missing.iter().any(|l| self.online.contains_key(l))
+                        && now.saturating_sub(c.at_ms) >= gap.as_millis() as u64
                         && waited(gap))
             }
         };
         if due {
-            self.tried = Some(Instant::now());
+            self.tried = Some(now);
         }
         due
     }
@@ -271,14 +295,11 @@ impl Maintainer {
                             break;
                         }
                     }
-                    // 探测离线的存储位置；在线的存储位置靠正常调用发现问题，这里只在后台重新查
-                    // 一次空间（保留空间的判断要用），不等它查完。
-                    for s in &stores() {
-                        if s.health().online() {
-                            s.refresh_space();
-                        } else {
-                            s.probe();
-                        }
+                    // 在线的核对身份标记、重新查一次空间（保留空间的判断要用），离线的看是不是又
+                    // 能访问了。都在后台做，不等：一个存储位置卡住不耽误这里。用完一个放开一个
+                    // 句柄，不多占着正在下线的。
+                    for s in stores() {
+                        s.check_in_background();
                     }
                     let sig = signature(view.as_ref());
                     let changed = sig != last_sig;
@@ -298,8 +319,7 @@ impl Maintainer {
                         schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
                         due.push(Kind::Reconcile);
                     }
-                    // 读缓存：建排队的缓存副本、给读过的缓存副本续期；写回核对时间。
-                    layer.run_cache_jobs(16);
+                    // 给读过的缓存副本续期；写回核对时间。
                     layer.flush_touches();
                     layer.flush_verified();
                     let hit: Vec<LocationId> = view
@@ -341,12 +361,32 @@ impl Maintainer {
                         if due.contains(&Kind::Check) && !st.check {
                             st.check_asked_ms = now_ms();
                         }
+                        st.online_since.clone_from(&recovery.online);
                         for kind in due {
                             mark(&mut st, kind);
                         }
                         st.invalidated |= invalidated;
                         shared.cv.notify_all();
                     }
+                }
+            })
+        };
+        // 建排队的读缓存副本要读写存储位置：在自己的线程里做，卡住时不耽误巡视线程。
+        let cacher = {
+            let (shared, layer) = (shared.clone(), layer.clone());
+            let every = opts.probe_every;
+            std::thread::spawn(move || {
+                loop {
+                    let guard = shared.state.lock().unwrap();
+                    let (guard, _) = shared
+                        .cv
+                        .wait_timeout_while(guard, every, |s| !s.stop)
+                        .unwrap();
+                    if guard.stop {
+                        break;
+                    }
+                    drop(guard);
+                    layer.run_cache_jobs(16);
                 }
             })
         };
@@ -393,38 +433,49 @@ impl Maintainer {
             ticker: Some(ticker),
             workers,
             checker: Some(checker),
+            cacher: Some(cacher),
+            stop_timeout: opts.stop_timeout,
         }
     }
 
-    /// 停止：取消正在做的任务，等各线程结束。
-    pub fn stop(mut self) {
-        self.shutdown();
+    /// 不再开始新的任务，进行中的要求停下；不等。之后还要用 [`stop`](Self::stop)。存储位置的定期
+    /// 核对也随之停了，要接着核对的自己做。
+    pub fn request_stop(&self) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.stop = true;
+        for t in st.current.iter().chain(st.checking.iter()) {
+            t.request_cancel();
+        }
+        self.shared.cv.notify_all();
     }
 
-    fn shutdown(&mut self) {
+    /// 停止：取消正在做的任务，等各线程结束。有线程一直不结束（卡在没有回应的存储位置里）时
+    /// 等满 [`MaintenanceOptions::stop_timeout`] 就不再等，返回假；没做完的下次启动后照常再做。
+    pub fn stop(mut self) -> bool {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> bool {
         self.tasks.set_requester(None);
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.stop = true;
-            for t in st.current.iter().chain(st.checking.iter()) {
-                t.request_cancel();
-            }
-            self.shared.cv.notify_all();
-        }
+        self.request_stop();
         let joined = self.ticker.is_some();
-        for h in [self.ticker.take(), self.checker.take()]
+        let mut left: Vec<_> = [self.ticker.take(), self.checker.take(), self.cacher.take()]
             .into_iter()
             .flatten()
             .chain(std::mem::take(&mut self.workers))
-        {
-            let _ = h.join();
+            .collect();
+        let deadline = Instant::now() + self.stop_timeout;
+        loop {
+            left.retain(|h| !h.is_finished());
+            if left.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         if joined {
-            // 停止前把还没写回的核对时间写回；还等着重新规划的 blob 记成全量调和的请求，
-            // 下次启动时做（记不下时等定期的全量调和）。
-            self.layer.flush_verified();
-            let _ = self.layer.persist_invalidated();
+            self.layer.persist_notes();
         }
+        left.is_empty()
     }
 }
 
@@ -482,13 +533,15 @@ fn auto_worker(
             {
                 continue;
             }
-            // 恢复之后的检查：等着的时候用户手动做完了一次，就不用再做。
+            // 恢复之后的检查：等着的时候已经做完了一次（比如用户手动的），就不用再做；做着的时候
+            // 又有没查全的存储位置上线的除外。
             if kind == Kind::Check
-                && layer
-                    .recovery_hold()
-                    .ok()
-                    .flatten()
-                    .is_none_or(|h| h.checked.is_some_and(|c| c.at_ms >= guard.check_asked_ms))
+                && layer.recovery_hold().ok().flatten().is_none_or(|h| {
+                    h.checked.is_some_and(|c| {
+                        c.at_ms >= guard.check_asked_ms
+                            && came_online_since(&c, &guard.online_since).is_none()
+                    })
+                })
             {
                 continue;
             }
@@ -711,11 +764,13 @@ mod tests {
     use crate::storage::managed::{Health, ManagedOptions};
     use crate::storage::memory::{Control, MemoryStore, Op};
 
-    struct HealthView(Vec<(LocationId, Arc<Health>)>);
+    struct HealthView(Mutex<Vec<(LocationId, Arc<Health>)>>);
 
     impl Locations for HealthView {
         fn locations(&self) -> Vec<LocationInfo> {
             self.0
+                .lock()
+                .unwrap()
                 .iter()
                 .map(|(id, h)| {
                     let mut l = LocationInfo::new(*id, "x");
@@ -743,7 +798,6 @@ mod tests {
         meta.init_tile_size(16).unwrap();
         let opts = ManagedOptions {
             fail_threshold: 1,
-            retry_after: Duration::from_secs(3600),
             ..Default::default()
         };
         let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
@@ -752,15 +806,16 @@ mod tests {
         let mut health = Vec::new();
         for i in 0..n {
             let (s, c) = MemoryStore::standalone(None);
-            let m = Arc::new(ManagedStore::new(Arc::new(s), opts.clone()));
             let id = LocationId([i as u8 + 1; 16]);
+            s.init(id).unwrap();
+            let m = Arc::new(ManagedStore::new(id, Arc::new(s), opts.clone()));
             health.push((id, m.health()));
             crate::testkit::record_locations(&meta, [(id, format!("l{i}").as_str())]);
             stores.push((id, m.clone()));
             managed.push(m);
             controls.push(c);
         }
-        let view = Arc::new(HealthView(health));
+        let view = Arc::new(HealthView(Mutex::new(health)));
         let policy = Arc::new(Mutex::new(Policy::new(vec![
             ReplicaRequirementClause::n_of(copies, Selector::any()),
         ])));
@@ -797,12 +852,14 @@ mod tests {
     }
 
     #[test]
-    fn a_location_coming_back_triggers_reconcile_without_anyone_asking() {
+    fn a_location_brought_back_online_triggers_reconcile_without_anyone_asking() {
         let (layer, managed, controls, view, policy) = setup(3, 2);
         // 第三个存储位置先离线：一次失败的调用就把它标成离线。
         controls[2].set_offline(true);
         let _ = managed[2].put(crate::storage::ObjectId([0; 16]), b"x");
-        assert!(!managed[2].health().online());
+        wait_for("判定离线", || {
+            managed[2].health().offline_for().is_some()
+        });
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"0123456789").unwrap();
         layer.flush(id).unwrap();
@@ -812,13 +869,14 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
+        let stores = Arc::new(Mutex::new(managed.clone()));
         let m = Maintainer::start(
             layer.clone(),
             {
-                let m = managed.clone();
-                move || m.clone()
+                let s = stores.clone();
+                move || s.lock().unwrap().clone()
             },
-            view,
+            view.clone(),
             Arc::new(Tasks::default()),
             MaintenanceOptions {
                 probe_every: Duration::from_millis(20),
@@ -828,9 +886,20 @@ mod tests {
             },
             move |e| log.lock().unwrap().push(e),
         );
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(controls[2].object_count(), 0);
+        // 又能访问了：探测发现了，但它保持离线，不往里放数据。
         controls[2].set_offline(false);
+        wait_for("探测发现它又能访问了", || {
+            managed[2].health().reachable()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!managed[2].health().online());
+        assert_eq!(controls[2].object_count(), 0);
+        // 用户上线：换上重新接入的实例。视图变了，不用谁去叫，调和就补上第三份。
+        let fresh = Arc::new(managed[2].reopened());
+        layer.detach(LocationId([3; 16]));
+        layer.attach(LocationId([3; 16]), fresh.clone());
+        view.0.lock().unwrap()[2].1 = fresh.health();
+        stores.lock().unwrap()[2] = fresh;
         wait_for("第三份副本出现", || controls[2].object_count() > 0);
         m.stop();
         assert!(
@@ -841,6 +910,66 @@ mod tests {
                 .any(|e| matches!(e, Event::ViewChanged))
         );
         assert_eq!(layer.read_at(id, 0, 10).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn a_hung_location_holds_up_neither_the_loop_nor_stopping() {
+        let (layer, managed, controls, view, _policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        layer.wait_background_writes();
+        // 第一个存储位置卡住：什么调用都不返回。
+        for op in [Op::Put, Op::Get, Op::Delete, Op::Stat, Op::Identity] {
+            controls[0].hold(op);
+        }
+        // 删掉文件：回收要在它上面删，会卡住。
+        layer.delete(id).unwrap();
+        layer
+            .meta()
+            .with(|c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
+                     VALUES(x'00112233445566778899aabbccddeeff', ?1, 0, 0)",
+                    rusqlite::params![[1u8; 16].as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let m = Maintainer::start(
+            layer,
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            Arc::new(Tasks::default()),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_millis(20),
+                stop_timeout: Duration::from_millis(300),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        // 巡视照常：另一个存储位置丢了、又接回来，都看得到。
+        // 第一个卡着三个调用：读身份标记、查空间、回收的删除。
+        controls[0].wait_held(3);
+        controls[1].set_offline(true);
+        wait_for("第二个判定离线", || {
+            managed[1].health().offline_for().is_some()
+        });
+        controls[1].set_offline(false);
+        wait_for("第二个又能访问了", || {
+            managed[1].health().reachable()
+        });
+        let started = Instant::now();
+        assert!(!m.stop(), "回收的线程还卡着");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        for op in [Op::Put, Op::Get, Op::Delete, Op::Stat, Op::Identity] {
+            controls[0].release(op);
+        }
     }
 
     #[test]
@@ -1398,25 +1527,11 @@ mod tests {
         layer.flush(id).unwrap();
         controls[1].set_offline(true);
         let _ = managed[1].put(crate::storage::ObjectId([0; 16]), b"x");
+        wait_for("判定离线", || {
+            managed[1].health().offline_for().is_some()
+        });
         crate::recovery::begin(layer.meta(), crate::recovery::Origin::Snapshot, None).unwrap();
         let tasks = Arc::new(Tasks::default());
-        let start = || {
-            Maintainer::start(
-                layer.clone(),
-                {
-                    let m = managed.clone();
-                    move || m.clone()
-                },
-                view.clone(),
-                tasks.clone(),
-                MaintenanceOptions {
-                    probe_every: Duration::from_millis(10),
-                    reconcile_every: Duration::from_secs(3600),
-                    ..quiet()
-                },
-                |_| {},
-            )
-        };
         let checks = || {
             tasks
                 .finished()
@@ -1424,19 +1539,91 @@ mod tests {
                 .filter(|f| f.kind == Kind::Check && f.origin == Origin::Auto && f.ok)
                 .count()
         };
-        let m = start();
+        let stores = Arc::new(Mutex::new(managed.clone()));
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let s = stores.clone();
+                move || s.lock().unwrap().clone()
+            },
+            view.clone(),
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                ..quiet()
+            },
+            |_| {},
+        );
         wait_for("自己做一次检查", || checks() == 1);
         // 有一个没接上：保护还在，也不会一遍遍重查。
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(checks(), 1);
         let h = layer.recovery_hold().unwrap().unwrap();
         assert_eq!(h.checked.unwrap().missing, vec![LocationId([2; 16])]);
-        // 它回来了：再查一次，保护解除，之后不再查。
+        // 用户把它上线了：再查一次，保护解除，之后不再查。
         controls[1].set_offline(false);
+        let id = LocationId([2; 16]);
+        let fresh = Arc::new(managed[1].reopened());
+        layer.detach(id);
+        layer.attach(id, fresh.clone());
+        view.0.lock().unwrap()[1].1 = fresh.health();
+        stores.lock().unwrap()[1] = fresh;
         wait_for("保护解除", || layer.recovery_hold().unwrap().is_none());
         wait_for("第二次检查记下", || checks() == 2);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(checks(), 2);
+        m.stop();
+    }
+
+    /// 检查做到一半时上线、那次没查全的存储位置：做完之后马上再查一次，不等一天。
+    #[test]
+    fn a_location_brought_online_during_the_check_after_a_recovery_is_checked_again() {
+        let (layer, managed, controls, view, _policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        // 恢复出的副本表是旧的：唯一的副本其实已经从第一个搬到了第二个，第二个没有接入。
+        let object = controls[0].object_ids()[0];
+        let data = controls[0].read_directly(object).unwrap();
+        controls[0].remove_directly(object);
+        controls[1].overwrite_directly(object, data);
+        let second = LocationId([2; 16]);
+        controls[1].set_offline(true);
+        let _ = managed[1].get(object);
+        wait_for("判定离线", || {
+            managed[1].health().offline_for().is_some()
+        });
+        layer.detach(second);
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Snapshot, None).unwrap();
+        controls[0].hold(Op::Get);
+        let m = Maintainer::start(
+            layer.clone(),
+            Vec::new,
+            view.clone(),
+            Arc::new(Tasks::default()),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                ..quiet()
+            },
+            |_| {},
+        );
+        // 检查停在读第一个上，这时用户把第二个上线了；接着在它上面找的那一次没读出来。
+        controls[0].wait_held(1);
+        controls[1].set_offline(false);
+        controls[1].fail_next(
+            Op::Get,
+            crate::storage::StorageError::Transient("x".into()),
+            1,
+        );
+        let fresh = Arc::new(managed[1].reopened());
+        layer.attach(second, fresh.clone());
+        view.0.lock().unwrap()[1].1 = fresh.health();
+        std::thread::sleep(Duration::from_millis(100));
+        controls[0].release(Op::Get);
+        wait_for("保护解除", || layer.recovery_hold().unwrap().is_none());
+        assert_eq!(layer.read_at(id, 0, 6).unwrap(), b"abcdef");
         m.stop();
     }
 
@@ -1594,6 +1781,7 @@ mod tests {
                 periodic_poll: Duration::from_millis(10),
                 periodic_gap: Duration::from_secs(3600),
                 snapshots: false,
+                ..Default::default()
             },
             |_| {},
         );

@@ -1,6 +1,6 @@
 import type { OverviewData } from '../model/overview'
 import type { LocationInfo } from '../model/location'
-import { NOW, fresh, healthy, mixed } from './locations'
+import { NOW, fresh, healthy, mixed, wd8t } from './locations'
 
 const GiB = 1024 ** 3
 
@@ -29,8 +29,8 @@ export const overviewBusy: OverviewData = {
     {
       level: 'bad',
       title: '外置盘 WD-8T 离线 3 天',
-      detail: '其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。接回后点“上线”。',
-      action: { label: '查看', page: 'locations' },
+      detail: '不会自动恢复，接回后要上线。原因：读取超时：/mnt/wd8t：没有那个设备。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。',
+      action: { label: '去上线', page: 'locations', locationId: wd8t.id },
     },
     { level: 'warn', title: '网盘登录已过期', detail: '需要重新授权后才能继续同步；已有副本记为暂不可用。', action: { label: '重新登录', page: 'locations' } },
     {
@@ -52,6 +52,17 @@ export const overviewBusy: OverviewData = {
   ],
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 24 * 3600_000 }, integrity: '通过' },
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },
+}
+
+/** 离线的盘接回来了，等用户上线。 */
+export const overviewReachable: OverviewData = {
+  ...overviewBusy,
+  attention: overviewBusy.attention.map((a) =>
+    a.action.locationId === wd8t.id
+      ? { ...a, title: '外置盘 WD-8T 又能访问了，等你上线', detail: '又能访问了，点“上线”恢复使用。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
+      : a,
+  ),
+  locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true } : l)),
 }
 
 /** 一切正常。 */

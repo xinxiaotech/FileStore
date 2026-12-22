@@ -1,4 +1,4 @@
-import { get, post } from '../api'
+import { ApiError, get, post } from '../api'
 import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
 import type { Tag } from '../model/tag'
 import type { Reserve, SizeUnit } from '../model/units'
@@ -11,6 +11,8 @@ export interface ApiLocation {
   namedBy: string[] | null
   driver: string
   desired: DesiredState
+  /** 下线或排空中：上线、取消排空之后回到的期望状态；不在下线或排空时为 null。 */
+  resumeDesired: 'enabled' | 'read-only' | null
   /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
   drainFallback: boolean | null
   /** 排空中：这里受保护的缓存副本（保底份数还要它们）的份数和字节数，排空等着它们；不在排空时为 null。 */
@@ -27,9 +29,14 @@ export interface ApiLocation {
   unreachableBytes: number | null
   unreachableAt: string[] | null
   tags: Record<string, string>
+  /** 在线，可以使用；正在确认时是假。 */
   online: boolean
-  /** 启动时接入成功了没有；没有接入的当作离线，原因在 error 里。 */
+  /** 接连访问不到，正在确认是不是离线了（几秒钟）：这期间不使用它。 */
+  confirming: boolean
+  /** 现在接入着没有（启动时或上线时接入成功，没有下线）；没有接入的当作离线，接不上的原因在 error 里。 */
   attached: boolean
+  /** 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。 */
+  reachable: boolean
   replicaCount: number
   replicaBytes: number
   onlyCopyCount: number
@@ -96,7 +103,7 @@ export function reserveQuery(r: Reserve): { bytes?: number; percent?: number } {
 
 /**
  * 接口的存储位置 → 界面的数据形状。后端还没有的（匹配的副本要求、状态历史、任务、唯一副本涉及的文件数）不给，
- * 视图在那里标“未实现”；观察状态现在只分得出在线和离线。
+ * 视图在那里标“未实现”；观察状态现在只分得出在线、正在确认和离线。
  */
 export function toLocationInfo(l: ApiLocation): LocationInfo {
   const draining = l.desired === 'drained' && l.replicaCount > 0
@@ -115,8 +122,11 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     driver: l.driver,
     tags: l.tags,
     desired: l.desired,
-    observed: l.attached && l.online ? 'online' : 'offline',
+    observed: l.confirming ? 'confirming' : l.attached && l.online ? 'online' : 'offline',
+    reachable: l.reachable,
+    notAttached: l.attached ? undefined : l.error ? 'failed' : 'never-tried',
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
+    resumeDesired: l.resumeDesired ?? undefined,
     drainFallback: l.drainFallback ?? undefined,
     drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
     drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0, namedCount: l.unplacedNamedCount ?? 0, namedBy: l.unplacedNamedBy ?? [] },
@@ -251,3 +261,29 @@ export const setFsReserve = (setting: Reserve | null) => post<FsReserve>('/api/f
 /** 设置一个存储位置自己的定期检查周期；null 是去掉它自己的设置，跟随文件系统级的。 */
 export const setLocationCheckEvery = (name: string, setting: CheckEvery | null) =>
   post('/api/location/check-every', setting == null ? { name, inherit: true } : { name, every: checkEveryQuery(setting) })
+
+/** 上线被拒绝：读到的身份标记不是这个存储位置的。 */
+export interface OnlineRejected {
+  expectedId: string
+  foundId: string
+  /** 读到的标记属于这个文件系统里的哪个存储位置；不认识时为 null。 */
+  foundName: string | null
+  /** 配置里的目录；驱动没有这一项时为 null。 */
+  path: string | null
+}
+
+/**
+ * 上线：后端重新接入并核对身份标记，一致才恢复使用；下线的回到下线之前的期望状态（启用或只读）。
+ * already 为真表示本来就在线，这时 desired 为 null；否则 desired 是上线之后的期望状态。
+ * 身份标记不符时抛出的 ApiError 的 detail 是 OnlineRejected。
+ */
+export const bringOnline = (name: string) => post<{ already: boolean; desired: Exclude<DesiredState, 'pending'> | null }>('/api/location/online', { name })
+
+/** 从上线失败的错误里取出身份标记不符的细节；别的错误返回 null。 */
+export function onlineRejected(e: unknown): OnlineRejected | null {
+  const d = e instanceof ApiError ? (e.detail as Partial<OnlineRejected> | null) : null
+  return d?.foundId && d.expectedId ? { expectedId: d.expectedId, foundId: d.foundId, foundName: d.foundName ?? null, path: d.path ?? null } : null
+}
+
+/** 取消排空：回到排空之前的期望状态（启用或只读），返回它。已经搬走的数据不再搬回。 */
+export const cancelDrain = (name: string) => post<{ desired: 'enabled' | 'read-only' }>('/api/location/cancel-drain', { name })

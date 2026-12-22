@@ -3,9 +3,14 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 use filestore_core::clock::SystemClock;
+use filestore_core::data::DataLayer;
+use filestore_core::locations::{LiveLocations, Waiting};
+use filestore_core::meta::Meta;
+use filestore_core::storage::LocationId;
 
 use crate::blob::blob;
 use crate::cli::*;
@@ -129,26 +134,222 @@ pub(crate) struct Daemon {
     pub(crate) maintainer: filestore_core::maintenance::Maintainer,
     pub(crate) tasks: Arc<filestore_core::tasks::Tasks>,
     pub(crate) web: Option<filestore_web::Server>,
+    pub(crate) live: Arc<LiveLocations>,
+    layer: Arc<DataLayer>,
+    meta: Arc<Meta>,
+    db_path: PathBuf,
+    /// 停止时：数据都写出去了，剩下的收尾都有时限。
+    stopped: Arc<AtomicBool>,
 }
 
+/// 停止时隔多久看一次是不是只剩卡住的调用；连着这么多次都是、期间也没有任何进展，就不再等。
+const STUCK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+const STUCK_TIMES: u32 = 3;
+
+/// 停止时关闭元数据库最多等多久（有别的操作在做时要等它做完）；不再等没有回应的存储位置、直接退出时
+/// 只等短的那个。
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const CLOSE_LIMIT_FORCED: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Daemon {
-    pub(crate) fn stop(self) {
+    /// 开始停止：后台任务（检查、调和、快照……）都要求停下，不再开始新的，然后看着是不是只剩卡住的
+    /// 调用。
+    ///
+    /// 写出没写完的数据、卸载、等后台的写入都没有时限（盘慢的时候要等它写完），但卡在没有回应的
+    /// 存储位置里的调用可能永远不返回：剩下的都是这样的调用时，说明原因和丢了哪些文件的数据，
+    /// 然后退出。
+    fn begin_stop(&self) {
+        self.tasks.cancel_all();
+        self.maintainer.request_stop();
+        // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
+        // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
+        std::mem::forget((self.live.clone(), self.layer.clone()));
+        let db_path = self.db_path.clone();
+        let (live, mounts, fs, layer, meta, stopped) = (
+            self.live.clone(),
+            self.mounts.clone(),
+            self.fs.clone(),
+            self.layer.clone(),
+            self.meta.clone(),
+            self.stopped.clone(),
+        );
+        std::thread::spawn(move || {
+            let progress = || (live.calls_done(), layer.flush_progress());
+            let (mut times, mut done) = (0, progress());
+            loop {
+                std::thread::sleep(STUCK_POLL);
+                // 后台维护停了：在这里接着核对，没有回应的才会判定离线。
+                for m in live.managed() {
+                    m.check_in_background();
+                }
+                live.check_released();
+                let stuck = live.stuck();
+                let progressed = std::mem::replace(&mut done, progress()) != done;
+                times = if stuck.is_empty() || progressed {
+                    0
+                } else {
+                    times + 1
+                };
+                if times < STUCK_TIMES {
+                    continue;
+                }
+                // 数据都写出去了、只剩有时限的收尾：不用抢着退出。
+                if stopped.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let lost = lost_text(&fs.unsaved_files());
+                eprintln!(
+                    "错误：存储位置 {} 一直没有回应，不再等它，直接退出。{}",
+                    stuck.join("、"),
+                    lost.as_deref().unwrap_or("没有数据因此丢失")
+                );
+                // 还挂着的都撤掉：进程没了它们就成了断开的挂载点。
+                for f in mounts.detach_all(STUCK_POLL) {
+                    eprintln!("没能卸载 {f}");
+                }
+                close_down(&db_path, &meta, &layer, CLOSE_LIMIT_FORCED);
+                let _ = std::fs::remove_file(remote::endpoint_path(&db_path));
+                std::process::exit(1);
+            }
+        });
+    }
+
+    /// 停止。有文件的数据没能写到存储位置上时返回错误，说明是哪些。
+    pub(crate) fn stop(mut self) -> Result<(), Failure> {
+        self.begin_stop();
+        save_all(&self.fs, &self.live);
         self.listener.stop();
         for f in self.mounts.unmount_all() {
             eprintln!("没能卸载 {f}");
         }
-        if let Some(w) = self.web {
+        if let Some(w) = self.web.take() {
             w.stop();
         }
-        // 网页停了，不会再有手动开始的任务。进行中的后台任务（包括手动开始的）都要求停下：
-        // 它们在下一个取消点停下，停下时没有做了一半的事，记成被中断；排着的不再开始。
+        // 上面的停下之前可能又写进了数据。
+        save_all(&self.fs, &self.live);
+        // 回报之后还在写的副本也等它们写完：盘慢没有时限，只剩离线的存储位置里的才不等。
+        self.layer.wait_background_writes_or_lost();
+        self.stopped.store(true, Ordering::SeqCst);
+        // 停止期间从网页手动开始的任务也要求停下。
         self.tasks.cancel_all();
-        self.maintainer.stop();
+        if !self.maintainer.stop() {
+            eprintln!(
+                "后台维护 10 秒内没有停下（多半是有存储位置没有回应），不再等它；没做完的下次启动后再做"
+            );
+        }
         // 手动开始的任务在自己的线程里：等它们停下、记下结果。等不到的，下次启动时记成被中断。
         if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
         }
+        // 停下的任务（整理）可能也留下了还在写的副本。
+        let left = self.layer.wait_background_writes_or_lost();
+        let lost = lost_text(&self.fs.unsaved_files());
+        if !left.is_empty() {
+            eprintln!("{}", unfinished_text(&self.meta, &left, lost.is_none()));
+        }
+        // 数据层和元数据库都还有别处拿着（上面不释放的、没停下的后台任务），不会因为丢掉引用而收尾：
+        // 该做的都在这里明着做。
+        close_down(&self.db_path, &self.meta, &self.layer, CLOSE_LIMIT);
+        let live = self.live.clone();
+        within(CLOSE_LIMIT_FORCED, move || live.close_idle());
+        lost.map_or(Ok(()), Err)
     }
+}
+
+/// 停止时还没写完、不再等的副本：`left` 是它们各写往的存储位置。`saved`：没有丢失的数据，这些都只是
+/// 多出的几份；有丢失的（由 [`lost_text`] 说）时分不清，不说会补上。
+fn unfinished_text(meta: &Meta, left: &[LocationId], saved: bool) -> String {
+    let names: std::collections::BTreeSet<String> = {
+        let records = filestore_core::locations::list(meta).unwrap_or_default();
+        left.iter()
+            .map(|id| {
+                records
+                    .iter()
+                    .find(|r| r.id == *id)
+                    .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
+            })
+            .collect()
+    };
+    format!(
+        "存储位置 {} 离线了，不再等往那里写的 {} 份副本{}",
+        names.into_iter().collect::<Vec<_>>().join("、"),
+        left.len(),
+        if saved {
+            "；还缺的副本以后由调和补上"
+        } else {
+            ""
+        }
+    )
+}
+
+/// 在另一个线程里做 `f`，最多等 `limit`；等不到时返回 `None`，它自己接着做。
+fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(limit).ok()
+}
+
+/// 停止的最后一步：把只记在内存里的写进元数据库，清掉取快照的临时文件（取快照的任务可能卡着没停下），
+/// 关闭元数据库，让它是单独一个完整的文件（见 [`Meta::close`]）。最多等 `limit`：等不到、没关成的说
+/// 一声就算了，改动都已经提交在它旁边的 WAL 里。
+fn close_down(
+    db: &std::path::Path,
+    meta: &Arc<Meta>,
+    layer: &Arc<DataLayer>,
+    limit: std::time::Duration,
+) {
+    let (path, m, layer) = (db.to_path_buf(), meta.clone(), layer.clone());
+    let closed = within(limit, move || {
+        layer.persist_notes();
+        filestore_core::recovery::clean_leftovers(&path, None);
+        m.close()
+    });
+    let why = match closed {
+        Some(Ok(())) => return,
+        Some(Err(e)) => e.to_string(),
+        None => format!("{} 秒内没有关上", limit.as_secs()),
+    };
+    eprintln!(
+        "元数据库没有收尾（{why}）：旁边如果留着 -wal 和 -shm 文件，里面有最近的改动，和它一起留着，下次启动时会接着用"
+    );
+}
+
+/// 把没写出的数据都写到存储位置上。有存储位置正在确认是不是离线了时，往它的写马上失败：等它
+/// 确认完（几秒到二十几秒），回到在线的再写一次，离线的换别处写。
+fn save_all(fs: &filestore_core::naming::Fs, live: &LiveLocations) {
+    while fs.flush_all() > 0 && live.confirming() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// 停止时有数据没写到存储位置上的文件；没有时是 `None`。
+fn lost_text(files: &[String]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        format!(
+            "{} 个文件有数据没能写到存储位置上，这些数据已经丢失：\n  {}",
+            files.len(),
+            files.join("\n  ")
+        )
+    })
+}
+
+/// 新出现的等着用户上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
+/// `seen` 是上一次看到的。
+fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<String> {
+    let lines = now
+        .iter()
+        .filter(|w| {
+            !seen
+                .iter()
+                .any(|s| s.id == w.id && (s.reachable || !w.reachable))
+        })
+        .map(Waiting::describe)
+        .collect();
+    *seen = now;
+    lines
 }
 
 /// 启动后台维护，可选地启动网页界面。
@@ -340,6 +541,17 @@ pub(crate) fn start_daemon(
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)
                     }
+                    Command::Location(LocationCommand::Status) => {
+                        write_locations(io.out, &meta, &live, true)
+                    }
+                    Command::Maintain(MaintainCommand::Status) => {
+                        crate::commands::maintain_status(io.out, &meta, &layer, &live, true)
+                    }
+                    Command::Location(LocationCommand::Online { name }) => {
+                        let line = crate::commands::bring_online(&live, &layer, &name)?;
+                        files::outln!(io, "{line}");
+                        Ok(())
+                    }
                     Command::Maintain(
                         c @ (MaintainCommand::Check { wait }
                         | MaintainCommand::Reconcile { wait }
@@ -393,8 +605,23 @@ pub(crate) fn start_daemon(
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
         {
-            let live = o.live.clone();
-            move || live.managed()
+            let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
+            let seen = std::sync::Mutex::new(Vec::new());
+            let note = move |live: &LiveLocations| {
+                for line in new_waiting(&mut seen.lock().unwrap(), live.waiting()) {
+                    eprintln!("{line}");
+                    log.push(line);
+                }
+            };
+            // 启动时没接入的，马上说明。
+            note(&live);
+            // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
+            move || {
+                live.release_taken_offline(&layer);
+                live.check_released();
+                note(&live);
+                live.managed()
+            }
         },
         o.live.clone(),
         tasks.clone(),
@@ -451,7 +678,6 @@ pub(crate) fn start_daemon(
                 meta: o.meta.clone(),
                 layer: o.layer.clone(),
                 live: o.live.clone(),
-                problems: o.attached.problems.clone(),
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
@@ -486,5 +712,107 @@ pub(crate) fn start_daemon(
         maintainer,
         tasks,
         web,
+        live: o.live,
+        layer: o.layer,
+        meta: o.meta,
+        db_path: o.db_path,
+        stopped: Arc::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filestore_core::storage::memory::{MemoryDriver, Op};
+    use filestore_core::storage::{Config, Driver};
+
+    /// 有两个内存里的存储位置 a、b，要两份副本（保底一份）的常驻进程。
+    fn daemon(dir: &std::path::Path) -> (Daemon, Arc<MemoryDriver>) {
+        let db = dir.join("fs.db");
+        create_fs(&db, 4096, None, None).unwrap();
+        let cli = Cli::try_parse_from(["filestore", "fs", "policy", "--copies", "2"]).unwrap();
+        let Command::Fs(policy) = cli.command else {
+            unreachable!()
+        };
+        crate::commands::fs(&Some(db.clone()), policy).unwrap();
+        let mem = Arc::new(MemoryDriver::new());
+        let drivers: Vec<Arc<dyn Driver>> = vec![mem.clone()];
+        let meta = Meta::open(&db).unwrap();
+        for name in ["a", "b"] {
+            let config = Config::new().with("name", name);
+            filestore_core::locations::add(&meta, &drivers, &SystemClock, name, "memory", config)
+                .unwrap();
+            let enabled = filestore_core::placement::DesiredState::Enabled;
+            filestore_core::locations::set_desired(&meta, name, enabled).unwrap();
+        }
+        drop(meta);
+        let o = open_with(&Some(db), Need::Daemon, &drivers).unwrap();
+        (start_daemon(o, None, false, Arc::new(|| {})).unwrap(), mem)
+    }
+
+    fn count(db: &std::path::Path, table: &str) -> i64 {
+        Meta::open(db)
+            .unwrap()
+            .with(|c| Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    /// 回报之后还在往慢的存储位置写的副本：正常停止时等它写完、记成副本，再关闭元数据库。
+    #[test]
+    fn a_clean_stop_waits_for_copies_still_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, mem) = daemon(dir.path());
+        let slow = mem.control("b").unwrap();
+        let held = slow.hold_until_dropped(Op::Put);
+        let id = d.layer.create().unwrap();
+        d.layer.write_at(id, 0, b"hello").unwrap();
+        d.layer.flush(id).unwrap();
+        slow.wait_held(1);
+        // 读过一次：通过了核对，时间还只记在内存里。取快照的任务卡住时留下的临时文件。
+        assert_eq!(d.layer.read_at(id, 0, 5).unwrap(), b"hello");
+        let temp = format!("fs.db.filestore-tmp-snapshot-{}", "0a".repeat(16));
+        let temp = dir.path().join(temp);
+        std::fs::write(&temp, b"x").unwrap();
+        std::thread::scope(|s| {
+            let stop = s.spawn(|| d.stop());
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(!stop.is_finished(), "没有等还在写的副本");
+            drop(held);
+            assert_eq!(stop.join().unwrap(), Ok(()));
+        });
+        assert_eq!(slow.object_count(), 1);
+        let db = dir.path().join("fs.db");
+        assert_eq!((count(&db, "replica"), count(&db, "gc_queue")), (2, 0));
+        assert_eq!(count(&db, "replica WHERE verified_at NOT NULL"), 1);
+        assert!(!temp.exists() && !remote::endpoint_path(&db).exists());
+    }
+
+    #[test]
+    fn a_location_waiting_for_the_user_is_logged_when_that_is_news() {
+        let w = |attached: bool, reachable: bool, reason: Option<&str>| Waiting {
+            id: filestore_core::storage::LocationId([1; 16]),
+            name: "d1".into(),
+            attached,
+            reachable,
+            reason: reason.map(Into::into),
+        };
+        let mut seen = Vec::new();
+        let mut log = |now: Vec<Waiting>| new_waiting(&mut seen, now).join("|");
+        assert_eq!(log(vec![]), "");
+        let lost = log(vec![w(true, false, Some("拔掉了"))]);
+        assert!(
+            lost.contains("d1 离线了（拔掉了）") && lost.contains("location online d1"),
+            "{lost}"
+        );
+        // 没有变化的不重复；又能访问了再说一句，只说一次。
+        assert_eq!(log(vec![w(true, false, Some("拔掉了"))]), "");
+        assert!(log(vec![w(true, true, None)]).contains("又能访问了"));
+        assert_eq!(log(vec![w(true, true, None)]), "");
+        assert_eq!(log(vec![w(true, false, None)]), "");
+        // 上线之后又丢了：重新说。没有接入的说法不同。
+        assert_eq!(log(vec![]), "");
+        assert!(log(vec![w(false, false, Some("没有挂载"))]).contains("没有接入（没有挂载）"));
+        assert_eq!(log(vec![]), "");
+        assert!(log(vec![w(false, false, None)]).contains("改期望状态不会接入它"));
+    }
 }

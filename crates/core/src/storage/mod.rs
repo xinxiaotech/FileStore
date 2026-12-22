@@ -68,12 +68,23 @@ pub trait ObjectStore: Send + Sync {
     /// 总空间和可用空间，按需查询。
     fn stat(&self) -> Result<Stat, StorageError>;
 
+    /// 最近一次查到的空间，不访问存储位置；不记着的驱动现查。没有查到过时是空的。
+    fn recorded_stat(&self) -> Stat {
+        self.stat().unwrap_or_default()
+    }
+
     fn limits(&self) -> Limits;
 
     fn capabilities(&self) -> Capabilities;
 
     /// 读出身份标记；没有标记返回 `None`。
     fn identity(&self) -> Result<Option<LocationId>, StorageError>;
+
+    /// 同 [`identity`](Self::identity)，但真的从存储设备上读，不用系统的缓存：盘坏了、拔了，它的
+    /// 文件系统还在时，读过的东西仍读得到。会把休眠的盘叫醒，所以只在要拿它下结论时用。
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
+        self.identity()
+    }
 
     /// 接入记录里 id 是 `expected` 的存储位置：身份标记正是它时才独占根目录、清理上次留下的临时
     /// 文件，之后才能存取。不是它（接着别的盘）返回 [`StorageError::IdentityMismatch`]，没有标记

@@ -3,7 +3,7 @@ import { DESIRED_LABEL, OBSERVED_LABEL, drainDone, reserveHit, type DesiredState
 import { Chip, type Kind } from './parts'
 
 const DESIRED_KIND: Record<DesiredState, Kind> = { pending: 'mute', enabled: 'ok', 'read-only': 'info', offline: 'mute', drained: 'info' }
-const OBSERVED_KIND: Record<ObservedState, Kind> = { online: 'ok', offline: 'bad', 'needs-action': 'warn', 'read-only': 'info', degraded: 'warn' }
+const OBSERVED_KIND: Record<ObservedState, Kind> = { online: 'ok', confirming: 'warn', offline: 'bad', 'needs-action': 'warn', 'read-only': 'info', degraded: 'warn' }
 
 /** 存储位置的期望状态：用户想要它怎样。 */
 export function DesiredChip({ l }: { l: LocationInfo }) {
@@ -18,6 +18,7 @@ export function ObservedChips({ l, now }: { l: LocationInfo; now: number }) {
   return (
     <span className="row" style={{ gap: 6 }}>
       <Chip kind={OBSERVED_KIND[l.observed]}>{OBSERVED_LABEL[l.observed] + since}</Chip>
+      {l.observed === 'offline' && l.reachable && <Chip kind="info">又能访问了，等你上线</Chip>}
       {reserveHit(l) && <Chip kind="warn">触到保留空间</Chip>}
     </span>
   )

@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS location(
     desired TEXT NOT NULL DEFAULT 'enabled',
     drain_fallback INTEGER,
     reserve TEXT,
-    check_every TEXT
+    check_every TEXT,
+    resume_desired TEXT
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -346,9 +347,16 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
              ALTER TABLE file_tag ADD COLUMN rule_id INTEGER;",
         )?;
     }
+    // 版本 17：存储位置记下下线或排空之前的期望状态（`resume_desired`，启用或只读），上线和
+    // 取消排空时回到它。已经下线或排空的不知道之前是什么，按启用算（和以前一样）。
+    if (1..17).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "resume_desired")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")?;
+    }
     // 版本 18：存储位置的期望状态多了“待启用”（`desired` 的新值 `pending`），新添加的才有。表不变，
     // 已有的存储位置照旧；加版本号是为了让不认识它的旧程序拒绝打开，而不是读到一半出错。
-    // （版本 17 是另一项改动。）
     tx.commit()?;
     Ok(())
 }
@@ -374,7 +382,8 @@ pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError
 }
 
 pub struct Meta {
-    conn: Mutex<Connection>,
+    /// 关闭之后是 `None`（见 [`Meta::close`]）。
+    conn: Mutex<Option<Connection>>,
     /// 元数据库文件的路径；内存里的是 `None`。取快照时另开只读连接要用。
     path: Option<std::path::PathBuf>,
     /// 打开时路径上的文件是哪一个（见 [`file_id`]）。
@@ -431,7 +440,7 @@ impl Meta {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
             file: path.as_deref().and_then(file_id),
             path,
         })
@@ -583,8 +592,33 @@ impl Meta {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        let mut conn: MutexGuard<'_, Connection> = self.conn.lock().unwrap();
-        f(&mut conn)
+        let mut conn: MutexGuard<'_, Option<Connection>> = self.conn.lock().unwrap();
+        match conn.as_mut() {
+            Some(c) => f(c),
+            None => Err(DataError::Meta("已经关闭，服务正在停止".into())),
+        }
+    }
+
+    /// 关闭元数据库：WAL 里的改动都写回元数据库文件，旁边不再留 `-wal` 和 `-shm`。等进行中的操作做完
+    /// 才关，之后的操作都返回错误。常驻进程停止时用：那时还有别处拿着它，不能靠丢掉最后一个引用来关。
+    ///
+    /// 文件已经不在原处时不写回：旁边的 WAL 可能是用户仅剩的，不动它。
+    pub fn close(&self) -> Result<(), DataError> {
+        let detached = self.detached();
+        let Some(conn) = self.conn.lock().unwrap().take() else {
+            return Ok(());
+        };
+        // 还有别的连接（卡住的快照）时，关闭这个连接不会写回：先写回一次。
+        let written = if detached {
+            Ok(false)
+        } else {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        };
+        conn.close().map_err(|(_, e)| e)?;
+        match written? {
+            true => Err(DataError::Meta("别的连接还在读，没有全部写回".into())),
+            false => Ok(()),
+        }
     }
 
     /// 在一个读事务里做一段可能要花些时间的只读的事：从头到尾看到的是同一个时刻的内容。文件里的
@@ -717,6 +751,56 @@ impl Meta {
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    /// 读 `path` 单独的一份拷贝里的文件系统名称：没有写回、只在 WAL 里的改动看不到。
+    fn name_in_file(path: &Path) -> Option<String> {
+        let copy = path.with_extension("copy");
+        std::fs::copy(path, &copy).unwrap();
+        let name = Meta::open(&copy).unwrap().fs_name().unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        name
+    }
+
+    #[test]
+    fn closing_leaves_one_complete_file_even_while_others_still_hold_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = std::sync::Arc::new(Meta::open(&path).unwrap());
+        let elsewhere = m.clone();
+        m.set_fs_name("a").unwrap();
+        assert_eq!(name_in_file(&path), None, "改动还只在 WAL 里");
+        m.close().unwrap();
+        assert_eq!(name_in_file(&path).as_deref(), Some("a"));
+        assert!(!dir.path().join("m.db-wal").exists() && !dir.path().join("m.db-shm").exists());
+        let e = elsewhere.set_fs_name("b").unwrap_err().to_string();
+        assert!(e.contains("已经关闭"), "{e}");
+        m.close().unwrap();
+
+        // 另一个连接（卡住的快照）还开着：旁边的文件要留给它，改动照样写回了。
+        let m = Meta::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let _: i64 = other
+            .query_row("SELECT COUNT(*) FROM param", [], |r| r.get(0))
+            .unwrap();
+        m.set_fs_name("c").unwrap();
+        m.close().unwrap();
+        assert_eq!(name_in_file(&path).as_deref(), Some("c"));
+    }
+
+    /// 文件被挪走了：旁边的 WAL 可能是用户仅剩的，关闭时不动它。
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_database_that_was_moved_away_leaves_its_wal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = Meta::open(&path).unwrap();
+        m.set_fs_name("a").unwrap();
+        let wal = dir.path().join("m.db-wal");
+        let kept = std::fs::read(&wal).unwrap();
+        std::fs::rename(&path, dir.path().join("moved.db")).unwrap();
+        m.close().unwrap();
+        assert!(!kept.is_empty() && std::fs::read(&wal).unwrap() == kept);
+    }
 
     #[test]
     fn a_version_1_database_is_upgraded_in_place() {
@@ -1325,39 +1409,55 @@ mod version_tests {
         assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
     }
 
+    /// 从版本 16 一次升到现在：17 加的列在，18 只改版本号。升上来的存储位置照旧，排空、取消排空、
+    /// 待启用都能用。
     #[test]
-    fn a_version_16_database_keeps_its_locations_enabled_and_turns_older_programs_away() {
+    fn a_version_16_database_is_upgraded_past_both_later_steps() {
+        use crate::locations;
+        use crate::placement::DesiredState::{Drained, Enabled, Pending, ReadOnly};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db");
         {
-            // 版本 16 的表和现在的一样，只是还没有待启用的存储位置。
             let m = Meta::open(&path).unwrap();
             m.with(|c| {
                 Ok(c.execute_batch(
                     "INSERT INTO location(location_id, name, driver, config, created_at, desired)
-                     VALUES(x'01', 'a', 'local-dir', '', 1, 'enabled'),
-                           (x'02', 'b', 'local-dir', '', 2, 'read-only');
+                     VALUES(x'01010101010101010101010101010101', 'a', 'memory', '', 1, 'enabled'),
+                           (x'02020202020202020202020202020202', 'b', 'memory', '', 2, 'read-only'),
+                           (x'03030303030303030303030303030303', 'c', 'memory', '', 3, 'drained');
+                     ALTER TABLE location DROP COLUMN resume_desired;
                      PRAGMA user_version=16;",
                 )?)
             })
             .unwrap();
         }
         let m = Meta::open(&path).unwrap();
-        let (v, desired): (i64, String) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row(
-                        "SELECT group_concat(desired) FROM (SELECT desired FROM location ORDER BY name)",
-                        [],
-                        |r| r.get(0),
-                    )?,
-                ))
-            })
+        let v: i64 = m
+            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
             .unwrap();
-        // 版本 16 的程序看到更高的版本号就拒绝打开。
+        // 版本 16、17 的程序看到更高的版本号就拒绝打开。
         assert!(v == SCHEMA_VERSION && v >= 18);
-        assert_eq!(desired, "enabled,read-only");
+        let desired = || -> Vec<_> {
+            let list = locations::list(&m).unwrap();
+            list.iter().map(|l| (l.desired, l.resume_desired)).collect()
+        };
+        assert_eq!(
+            desired(),
+            [(Enabled, Enabled), (ReadOnly, Enabled), (Drained, Enabled)]
+        );
+        // 记得住排空之前的；升级之前就在排空的不知道，回到启用。
+        locations::drain(&m, "b", true).unwrap();
+        assert_eq!(desired()[1], (Drained, ReadOnly));
+        assert_eq!(locations::cancel_drain(&m, "b").unwrap(), ReadOnly);
+        assert_eq!(locations::cancel_drain(&m, "c").unwrap(), Enabled);
+        let drivers: Vec<std::sync::Arc<dyn crate::storage::Driver>> = vec![std::sync::Arc::new(
+            crate::storage::memory::MemoryDriver::new(),
+        )];
+        let config = crate::storage::Config::new().with("name", "d");
+        let clock = crate::clock::SystemClock;
+        locations::add(&m, &drivers, &clock, "d", "memory", config).unwrap();
+        assert_eq!(desired()[3], (Pending, Enabled));
+        assert!(locations::cancel_drain(&m, "d").is_err());
     }
 
     #[test]
@@ -1394,6 +1494,38 @@ mod version_tests {
             (v, row, rules),
             (SCHEMA_VERSION, (0, None, "照片".to_string()), 0)
         );
+    }
+
+    #[test]
+    fn a_version_16_database_remembers_no_state_to_go_back_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 16 的 location 表：没有记下回到的期望状态的列。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                   drain_fallback INTEGER, reserve TEXT, check_every TEXT);
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'offline', NULL, NULL, NULL);
+                 PRAGMA user_version=16;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, row): (i64, (String, Option<String>)) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT desired, resume_desired FROM location", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, row), (SCHEMA_VERSION, ("offline".to_string(), None)));
     }
 
     #[test]

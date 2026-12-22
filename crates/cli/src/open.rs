@@ -11,7 +11,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::policy_store::StoredFallback;
-use filestore_core::storage::builtin_drivers;
+use filestore_core::storage::{Driver, builtin_drivers};
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
 /// `name` 是文件系统名称，只用来显示，可以不起。
@@ -72,7 +72,6 @@ pub(crate) struct Opened {
     pub(crate) db_path: PathBuf,
     pub(crate) meta: Arc<Meta>,
     pub(crate) layer: Arc<DataLayer>,
-    pub(crate) attached: locations::Attached,
     pub(crate) live: Arc<locations::LiveLocations>,
 }
 
@@ -86,6 +85,8 @@ pub(crate) enum Need {
     Data,
     /// 只报告状态：被占用的存储位置如实显示，不算错误。
     Report,
+    /// 常驻进程：和 `Data` 一样，没接入的由它自己说明（那时要用户上线才恢复）。
+    Daemon,
 }
 
 pub(crate) fn open_layer(db: &Option<PathBuf>, need: Need) -> Result<DataLayer, Failure> {
@@ -95,6 +96,15 @@ pub(crate) fn open_layer(db: &Option<PathBuf>, need: Need) -> Result<DataLayer, 
 }
 
 pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failure> {
+    open_with(db, need, &builtin_drivers())
+}
+
+/// 同 [`open_all`]，用给出的驱动（测试用内存里的存储位置）。
+pub(crate) fn open_with(
+    db: &Option<PathBuf>,
+    need: Need,
+    drivers: &[Arc<dyn Driver>],
+) -> Result<Opened, Failure> {
     let meta = open_meta(db, true)?;
     let mut attached = if need == Need::Nothing {
         locations::Attached {
@@ -103,9 +113,9 @@ pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failu
             problems: Vec::new(),
         }
     } else {
-        locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?
+        locations::attach_all(&meta, drivers).map_err(|e| e.to_string())?
     };
-    if need == Need::Data {
+    if matches!(need, Need::Data | Need::Daemon) {
         if let Some((name, _)) = attached
             .problems
             .iter()
@@ -116,12 +126,12 @@ pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failu
                  请通过它的网页界面或 WebDAV 操作，或先停止它；只查看目录和属性的命令不受影响。"
             ));
         }
-        for (name, reason) in &attached.problems {
+        for (name, reason) in attached.problems.iter().filter(|_| need == Need::Data) {
             eprintln!("警告：存储位置 {name} 没有接入：{reason}");
         }
     }
     let live = Arc::new(locations::LiveLocations::new(meta.clone(), &attached));
-    // 数据层要拿走存储位置，管理句柄留在 `attached` 里供后台探测用。
+    // 数据层拿走存储位置，管理句柄在 `live` 里供状态和后台探测用。
     let stores = std::mem::take(&mut attached.stores);
     let layer = DataLayer::new(
         meta.clone(),
@@ -137,35 +147,38 @@ pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failu
         db_path: db.clone().unwrap_or_default(),
         meta,
         layer: Arc::new(layer),
-        attached,
         live,
     })
 }
 
-pub(crate) fn print_locations(o: &Opened) {
-    for (_, m) in &o.attached.managed {
-        m.probe();
-    }
-    use filestore_core::placement::Locations;
+/// 各存储位置现在的状态，一个一行。`daemon`：在常驻进程里回答（离线的要上线才恢复）；
+/// 假是一次性的命令（每条命令启动时各接入一次，接不上的说明原因）。
+pub(crate) fn write_locations(
+    out: &mut dyn std::io::Write,
+    meta: &Meta,
+    live: &locations::LiveLocations,
+    daemon: bool,
+) -> Result<(), Failure> {
+    use filestore_core::placement::{Locations, ObservedState};
     use filestore_core::reserve::{resolve, size_text};
-    let records = locations::list(&o.meta).unwrap_or_default();
-    let global = filestore_core::reserve::global(&o.meta).ok().flatten();
-    let check_global = filestore_core::periodic::global(&o.meta).ok().flatten();
-    for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
-        println!("注意：{w}");
+    use filestore_core::storage::BUSY;
+    let w = |out: &mut dyn std::io::Write, line: String| {
+        writeln!(out, "{line}").map_err(|e| e.to_string())
+    };
+    let waiting = live.waiting();
+    let records = locations::list(meta).unwrap_or_default();
+    let global = filestore_core::reserve::global(meta).ok().flatten();
+    let check_global = filestore_core::periodic::global(meta).ok().flatten();
+    for note in filestore_core::reserve::unreadable(meta).unwrap_or_default() {
+        w(out, format!("注意：{note}"))?;
     }
-    for l in o.live.locations() {
+    for l in live.locations() {
         let own = records
             .iter()
             .find(|r| r.id == l.id)
             .and_then(|r| r.reserve);
         let (setting, layer) = resolve(own, global);
-        let h = o
-            .attached
-            .managed
-            .iter()
-            .find(|(id, _)| *id == l.id)
-            .map(|(_, m)| m.health());
+        let h = live.health_of(l.id);
         let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
         // 设置里有比例而总空间不知道：比例这部分暂按 0 算，要说出来，不能写成“不保留”。
         let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && space.0.is_none();
@@ -199,29 +212,39 @@ pub(crate) fn print_locations(o: &Opened) {
             every.describe(),
             every_layer.label()
         );
-        println!(
-            "{}  {}  {}  总 {}  可用 {}{reserve}{}",
-            l.name,
-            if l.observed == filestore_core::placement::ObservedState::Online {
-                "在线"
-            } else {
-                "离线"
-            },
-            locations::desired_name(l.desired),
-            space.0.map_or("未知".into(), |v| v.to_string()),
-            space.1.map_or("未知".into(), |v| v.to_string()),
-            h.and_then(|h| h.last_error())
-                .map(|e| format!("  最近错误：{}", e.message))
-                .unwrap_or_default()
-        );
-    }
-    for (name, reason) in &o.attached.problems {
-        if reason.contains(filestore_core::storage::BUSY) {
-            println!("{name}  正被另一个实例使用（serve 或 mount 正在运行？），这里看不到它的状态");
+        let waiting = waiting.iter().find(|w| w.id == l.id);
+        let state = if h.as_ref().is_some_and(|h| h.confirming()) {
+            "正在确认是不是离线了"
+        } else if l.observed == ObservedState::Online {
+            "在线"
+        } else if !daemon && live.problem_of(l.id).is_some_and(|p| p.contains(BUSY)) {
+            "正被另一个实例使用，这里看不到它的状态"
+        } else if waiting.is_some_and(|w| !w.attached) {
+            "离线（没有接入）"
         } else {
-            println!("{name}  没有接入：{reason}");
+            "离线"
+        };
+        let error = h
+            .and_then(|h| h.last_error())
+            .map(|e| e.message)
+            .or_else(|| live.problem_of(l.id))
+            .map(|e| format!("  最近错误：{e}"))
+            .unwrap_or_default();
+        w(
+            out,
+            format!(
+                "{}  {state}  {}  总 {}  可用 {}{reserve}{error}",
+                l.name,
+                locations::desired_name(l.desired),
+                space.0.map_or("未知".into(), |v| v.to_string()),
+                space.1.map_or("未知".into(), |v| v.to_string()),
+            ),
+        )?;
+        if let Some(d) = waiting.filter(|_| daemon) {
+            w(out, format!("  {}", d.describe()))?;
         }
     }
+    Ok(())
 }
 
 /// 没有用 `--db` 或环境变量指定时的元数据库位置：各平台放应用数据的目录。

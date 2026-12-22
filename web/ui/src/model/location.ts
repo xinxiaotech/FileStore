@@ -45,7 +45,7 @@ export const CHECK_OFF_NOTE = '不定期检查：这里长期不读的数据坏�
 export type DesiredState = 'pending' | 'enabled' | 'read-only' | 'offline' | 'drained'
 
 /** 系统观察到的实际状态。 */
-export type ObservedState = 'online' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
+export type ObservedState = 'online' | 'confirming' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
 
 export interface LocationInfo {
   id: string
@@ -56,6 +56,8 @@ export interface LocationInfo {
   observed: ObservedState
   /** 排空、下线这类需要时间的期望状态的进度；percent 为 null 表示不知道总量。 */
   progress?: { label: string; percent: number | null }
+  /** 下线或排空中：上线、取消排空之后回到的期望状态（下线或排空之前的启用或只读）。不在下线或排空时不给。 */
+  resumeDesired?: 'enabled' | 'read-only'
   /** 排空中：这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置。不在排空时不给。 */
   drainFallback?: boolean
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
@@ -67,6 +69,13 @@ export interface LocationInfo {
   drainUnplaced?: { count: number; bytes: number; namedCount?: number; namedBy?: string[] }
   /** 排空中：别处的份数够了、但有的在读不到的存储位置（at，名字）上，因此先留在这里的副本，排空等它们上线。不在排空时不给。 */
   drainUnreachable?: { count: number; bytes: number; at: string[] }
+  /** 意外离线之后又能访问了（系统读到了它自己的身份标记），但不会自动恢复，等用户上线。不给等于不知道。 */
+  reachable?: boolean
+  /**
+   * 离线、并且不是使用中丢失的，而是现在没有接入：failed 是启动时或上次上线时没有接入成功（原因在 lastError 里），
+   * never-tried 是没有试过（例如下线之后只改了期望状态）。使用中意外离线的、在线的不给。
+   */
+  notAttached?: 'failed' | 'never-tried'
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
   total: number | null
@@ -142,6 +151,7 @@ export const DESIRED_LABEL: Record<DesiredState, string> = {
 
 export const OBSERVED_LABEL: Record<ObservedState, string> = {
   online: '在线',
+  confirming: '正在确认',
   offline: '离线',
   'needs-action': '需要处理',
   'read-only': '设备只读',
@@ -192,35 +202,58 @@ export function writeBlock(l: LocationInfo): string | null {
   return `${why}它是${l.writeCacheOf.join('、')}的写缓存：这期间这些文件的写入不经过写缓存，直接写持久副本，会慢一些。`
 }
 
+/** 观察状态是“正在确认”时的说明。 */
+const CONFIRMING_TEXT = '刚才接连访问不到它，正在确认是不是离线了，要几秒钟：这期间先不读写它，能访问就接着用，还访问不到就算离线。'
+
 function writeBlockReason(l: LocationInfo): string | null {
+  // 用户自己让它停用的，先说这个；排空完成的已经没有数据，在不在线都一样。
   switch (l.desired) {
     case 'pending':
       return '还没有启用，不接收数据。'
-    case 'read-only':
-      return '已设为只读，不再放入新数据；已有数据照常可读。'
-    case 'drained':
-      return drainDone(l)
-        ? l.namedBy?.length
+    case 'offline':
+      return `已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘${l.resumeDesired === 'read-only' ? '，之后回到下线之前的只读' : ''}。`
+    default:
+      if (drainDone(l)) {
+        return l.namedBy?.length
           ? `已经排空，这里没有副本了。还有设置点名它（${l.namedBy.join('、')}），到放置策略页改掉它们之后可以移除。`
           : '已经排空，这里没有副本了，可以移除。'
-        : '正在排空，不再放入新数据。'
-    case 'offline':
-      return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'
-    case 'enabled':
-      break
+      }
   }
+  // 现在访问不到的，读和写都不行：先说为什么、怎样恢复，再说恢复之后仍然是只读或排空。
+  const unreachable = unreachableReason(l)
+  if (unreachable != null) {
+    // 排空为什么停着在进度那里说（drainOfflineText），不重复。
+    const drainNote = `它在排空${l.resumeDesired === 'read-only' ? '；取消排空后回到排空之前的只读' : ''}。`
+    return unreachable + (l.desired === 'read-only' ? '它设为了只读：恢复之后仍然不放入新数据。' : l.desired === 'drained' ? drainNote : '')
+  }
+  if (l.desired === 'read-only') return '已设为只读，不再放入新数据；已有数据照常可读。'
+  if (l.desired === 'drained') return `正在排空，不再放入新数据${l.resumeDesired === 'read-only' ? '；取消排空后回到排空之前的只读' : ''}。`
+  if (l.observed === 'read-only') return '设备本身是只读的。'
+  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。' : null
+}
+
+/** 现在访问不到（正在确认、离线、需要处理）时，说明为什么、怎样恢复；访问得到时返回 null。 */
+function unreachableReason(l: LocationInfo): string | null {
+  const check = '上线时会确认接上的是原来那块盘。'
   switch (l.observed) {
+    case 'confirming':
+      return CONFIRMING_TEXT
     case 'offline':
-      return '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。盘坏了、接不回来时，用“强制移除…”。'
+      if (l.reachable) return '意外离线过，现在又能访问了（读到了它自己的身份标记），但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。'
+      if (l.notAttached === 'never-tried') return `现在没有接入它，也没有出错：改期望状态不会接入它。点“上线”开始使用；${check}`
+      if (l.notAttached === 'failed') return `没有接入成功（原因见“最近错误”），系统不会自动再试。接回或修好之后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
+      return `意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
     case 'needs-action':
       return `${l.lastError ?? '需要你处理'}，处理后才能访问。`
-    case 'read-only':
-      return '设备本身是只读的。'
-    case 'online':
-    case 'degraded':
-      break
+    default:
+      return null
   }
-  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。' : null
+}
+
+/** 离线的存储位置排空做不完的说明：排空的对话框和进度里都要说；它不离线、或者排空完了时返回 null。 */
+export function drainOfflineText(l: LocationInfo): string | null {
+  if (l.observed !== 'offline' || l.objectCount === 0) return null
+  return '它现在离线，只有这里有的数据读不出来，搬不走：要先点“上线”，排空才能完成。上线之后仍是排空，接着搬。'
 }
 
 /** namedBy 里备用存储位置的写法；别的都是副本要求。 */

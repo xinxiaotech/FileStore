@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use super::{
@@ -48,6 +48,8 @@ struct State {
     capacity: Option<u64>,
     identity: Option<LocationId>,
     offline: bool,
+    /// 盘没了，身份标记还能从缓存里读到（见 [`Control::set_marker_cached`]）。
+    marker_cached: bool,
     read_only: bool,
     delay: Duration,
     failures: HashMap<Op, VecDeque<StorageError>>,
@@ -82,9 +84,26 @@ impl Control {
         self.disk.lock().offline = offline;
     }
 
+    /// 身份标记在系统的缓存里：盘离线、卡住时平常的读照样读得到它，
+    /// [`ObjectStore::identity_from_device`] 才看得出来。
+    pub fn set_marker_cached(&self, cached: bool) {
+        self.disk.lock().marker_cached = cached;
+    }
+
     /// 让整块盘变成只读：写入类调用返回“只读”。
     pub fn set_read_only(&self, read_only: bool) {
         self.disk.lock().read_only = read_only;
+    }
+
+    /// 改容量：`None` 是未知、不限制。
+    pub fn set_capacity(&self, capacity: Option<u64>) {
+        self.disk.lock().capacity = capacity;
+    }
+
+    /// 换掉目录里的盘：身份标记变成 `id`（`None` 是没有标记的空目录），已经接入的实例之后的
+    /// 调用返回“身份不符”，和本地目录驱动发现设备变了一样。换回原来的标记就又能用了。
+    pub fn swap_identity(&self, id: Option<LocationId>) {
+        self.disk.lock().identity = id;
     }
 
     /// 给每次调用增加固定延迟。
@@ -112,6 +131,17 @@ impl Control {
     pub fn release(&self, op: Op) {
         self.disk.lock().held.remove(&op);
         self.disk.released.notify_all();
+    }
+
+    /// 停住对 `op` 的调用，返回的东西丢掉时放行：测试中途失败也不会留下永远等着的线程。
+    pub fn hold_until_dropped(&self, op: Op) -> Held {
+        self.hold(op);
+        Held(self.clone(), op)
+    }
+
+    /// 停在 [`hold`](Self::hold) 上的调用数。
+    pub fn held(&self) -> usize {
+        self.disk.lock().waiting
     }
 
     /// 等到有 `n` 个调用停在 [`hold`](Self::hold) 上。
@@ -184,6 +214,15 @@ impl Control {
     }
 }
 
+/// 见 [`Control::hold_until_dropped`]。
+pub struct Held(Control, Op);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
+
 /// 内存驱动。配置项：
 /// - `name`（必填）：盘的名字，同名的实例打开的是同一块盘；
 /// - `capacity`（可选）：容量字节数，不填则容量未知、不限制。
@@ -253,6 +292,8 @@ impl Driver for MemoryDriver {
 pub struct MemoryStore {
     disk: Arc<Disk>,
     closed: AtomicBool,
+    /// 第一次读到（或写下）的身份标记，之后的调用都和它核对。
+    expected: OnceLock<LocationId>,
 }
 
 impl MemoryStore {
@@ -267,6 +308,7 @@ impl MemoryStore {
         Self {
             disk,
             closed: AtomicBool::new(false),
+            expected: OnceLock::new(),
         }
     }
 
@@ -287,6 +329,9 @@ impl MemoryStore {
         }
         if st.offline {
             return Err(StorageError::Unavailable);
+        }
+        if self.expected.get().is_some_and(|e| st.identity != Some(*e)) {
+            return Err(StorageError::IdentityMismatch);
         }
         if let Some(err) = st.failures.get_mut(&op).and_then(VecDeque::pop_front) {
             return Err(err);
@@ -353,7 +398,21 @@ impl ObjectStore for MemoryStore {
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        Ok(self.enter(Op::Identity)?.identity)
+        {
+            let st = self.disk.lock();
+            if st.marker_cached {
+                return Ok(st.identity);
+            }
+        }
+        self.identity_from_device()
+    }
+
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
+        let id = self.enter(Op::Identity)?.identity;
+        if let Some(id) = id {
+            let _ = self.expected.set(id);
+        }
+        Ok(id)
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
@@ -365,6 +424,7 @@ impl ObjectStore for MemoryStore {
             return Err(StorageError::AlreadyExists);
         }
         st.identity = Some(id);
+        let _ = self.expected.set(id);
         Ok(())
     }
 

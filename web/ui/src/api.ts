@@ -6,9 +6,12 @@
 /** 接口返回了错误（服务端有回应）。status 是 HTTP 状态码。 */
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  /** 接口在错误里另外给的字段（已转成小驼峰），例如上线被拒绝时读到的身份标记。 */
+  detail: unknown
+  constructor(status: number, message: string, detail?: unknown) {
     super(message)
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -63,7 +66,7 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
   reportConnection(true)
   const isJson = (r.headers.get('content-type') ?? '').includes('json')
   const body = isJson ? await r.json() : null
-  if (!r.ok) throw new ApiError(r.status, body?.error ?? r.statusText)
+  if (!r.ok) throw new ApiError(r.status, body?.error ?? r.statusText, camel(body))
   return camel(body) as T
 }
 

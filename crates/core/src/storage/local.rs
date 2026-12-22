@@ -71,6 +71,33 @@ mod sys {
         0
     }
 
+    /// 是不是本进程（或整个系统）打开的文件太多、内存不够：说明不了存储位置有问题。
+    pub fn process_limit(e: &io::Error) -> bool {
+        #[cfg(unix)]
+        let too_many = {
+            use rustix::io::Errno;
+            [Errno::MFILE.raw_os_error(), Errno::NFILE.raw_os_error()]
+        };
+        // ERROR_TOO_MANY_OPEN_FILES
+        #[cfg(windows)]
+        let too_many = [4];
+        #[cfg(not(any(unix, windows)))]
+        let too_many: [i32; 0] = [];
+        e.kind() == io::ErrorKind::OutOfMemory
+            || e.raw_os_error().is_some_and(|c| too_many.contains(&c))
+    }
+
+    /// 之后从 `f` 读到的来自设备，不是系统缓存里以前读过的。Linux 上丢掉这个文件干净的缓存页；
+    /// macOS 上让这个句柄的读写不经过缓存；别的系统没有做。是提示，做不成也照常读。
+    pub fn skip_cache(f: &std::fs::File) {
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fadvise(f, 0, None, rustix::fs::Advice::DontNeed);
+        #[cfg(target_os = "macos")]
+        let _ = rustix::fs::fcntl_nocache(f, true);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = f;
+    }
+
     /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。
     #[cfg(unix)]
     pub fn sync_dir(path: &Path) -> io::Result<()> {
@@ -228,6 +255,9 @@ fn parse(config: &Config) -> Result<Parsed, String> {
 /// 把 I/O 错误归入存储层的错误分类。
 fn classify(e: &io::Error) -> StorageError {
     use io::ErrorKind::*;
+    if sys::process_limit(e) {
+        return StorageError::ProcessLimit(e.to_string());
+    }
     match e.kind() {
         NotFound => StorageError::Unavailable,
         StorageFull | QuotaExceeded => StorageError::NoSpace,
@@ -446,8 +476,15 @@ impl LocalStore {
         self.root.join(".location")
     }
 
-    fn read_identity(&self) -> Result<Option<LocationId>, StorageError> {
-        match fs::read_to_string(self.marker()) {
+    fn read_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
+        let read = || {
+            let mut f = File::open(self.marker())?;
+            if from_device {
+                sys::skip_cache(&f);
+            }
+            io::read_to_string(&mut f)
+        };
+        match read() {
             Ok(s) => parse_hex16(&s)
                 .map(|b| Some(LocationId(b)))
                 .ok_or_else(|| StorageError::NeedsAttention("身份标记内容无法识别".into())),
@@ -479,17 +516,29 @@ impl LocalStore {
         self.guard()
     }
 
+    fn check_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
+        self.guard_present()?;
+        let id = self.read_identity(from_device)?;
+        self.inner.lock().unwrap().expected = id;
+        Ok(id)
+    }
+
     /// 没有关闭，目录还在，所在设备没有变（盘没被换掉或没挂载）。
+    ///
+    /// 访问目录时不拿着 `inner` 的锁：目录所在的文件系统卡住时，`close` 还能马上放开独占锁。
     fn guard_present(&self) -> Result<(), StorageError> {
-        let inner = self.inner.lock().unwrap();
-        if matches!(inner.hold, Hold::Closed) {
-            return Err(StorageError::Unavailable);
-        }
+        let expected = {
+            let inner = self.inner.lock().unwrap();
+            if matches!(inner.hold, Hold::Closed) {
+                return Err(StorageError::Unavailable);
+            }
+            inner.expected
+        };
         let meta = fs::metadata(&self.root).map_err(|e| classify(&e))?;
         if device_of(&meta) != self.device {
             // 设备变了：重新核对标记，和接入时一致才继续。
-            let now = self.read_identity()?;
-            if inner.expected.is_none() || now != inner.expected {
+            let now = self.read_identity(false)?;
+            if expected.is_none() || now != expected {
                 return Err(StorageError::IdentityMismatch);
             }
         }
@@ -604,10 +653,11 @@ impl ObjectStore for LocalStore {
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        self.guard_present()?;
-        let id = self.read_identity()?;
-        self.inner.lock().unwrap().expected = id;
-        Ok(id)
+        self.check_identity(false)
+    }
+
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
+        self.check_identity(true)
     }
 
     fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
@@ -1114,6 +1164,22 @@ mod tests {
         assert_eq!(s.stat(), Err(StorageError::Unavailable));
         fs::rename(&moved, dir.path()).unwrap();
         assert_eq!(s.get(oid(1)).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_many_open_files_is_about_this_process_not_the_location() {
+        for code in [
+            rustix::io::Errno::MFILE.raw_os_error(),
+            rustix::io::Errno::NFILE.raw_os_error(),
+        ] {
+            let e = classify(&io::Error::from_raw_os_error(code));
+            assert!(matches!(e, StorageError::ProcessLimit(_)), "{e:?}");
+        }
+        let e = classify(&io::Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+        assert!(matches!(e, StorageError::Transient(_)), "{e:?}");
     }
 
     #[test]

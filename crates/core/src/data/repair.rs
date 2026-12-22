@@ -44,7 +44,10 @@ pub fn mass_loss(missing: usize, checked: usize) -> bool {
 /// 核对几个 object 只看了一小部分，只会让存储位置暂停，不解除。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
-    All,
+    /// 整体检查，和它开始的时间（毫秒）。
+    All {
+        started_ms: u64,
+    },
     Part,
 }
 
@@ -171,7 +174,7 @@ impl DataLayer {
         let now = ts(self.clock.now());
         self.meta.with(|c| {
             let tx = c.transaction()?;
-            if scope == Scope::All {
+            if matches!(scope, Scope::All { .. }) {
                 for l in per_loc.keys().filter(|l| decided(l)) {
                     tx.execute(
                         "DELETE FROM repair_held WHERE location_id=?1 AND reason <> ?2",

@@ -48,8 +48,6 @@ pub struct Services {
     pub meta: Arc<Meta>,
     pub layer: Arc<DataLayer>,
     pub live: Arc<LiveLocations>,
-    /// 启动时没接入的存储位置：（名字，原因）。
-    pub problems: Vec<(String, String)>,
     /// 界面里最近的后台事件（新的在后）。
     pub events: Arc<Events>,
     /// 元数据库文件的路径，界面里提醒用户备份。
@@ -519,8 +517,69 @@ fn route(svc: &Services, req: &mut Request) -> R {
             } else {
                 locations::set_desired(&svc.meta, name, desired).map_err(fs_err)?;
             }
+            // 下线的不再接入：放开它，进行中的调用结束后目录上的锁随之放开。
+            svc.live.release_taken_offline(&svc.layer);
             svc.live.invalidate();
             Ok(ok())
+        }
+        "/api/location/cancel-drain" => {
+            need_post(req)?;
+            let back = locations::cancel_drain(&svc.meta, param(req, "name")?)
+                .map_err(|e| (409, e.to_string()))?;
+            svc.live.invalidate();
+            Ok(Response::json(
+                200,
+                json::object(&[("desired", json::string(locations::desired_name(back)))]),
+            ))
+        }
+        "/api/location/online" => {
+            need_post(req)?;
+            match svc
+                .live
+                .bring_online(&svc.layer, &builtin_drivers(), param(req, "name")?)
+            {
+                Ok(r) => Ok(Response::json(
+                    200,
+                    json::object(&[
+                        (
+                            "already",
+                            (r == locations::BroughtOnline::Already).to_string(),
+                        ),
+                        // 上线之后的期望状态：下线的回到下线之前的（启用或只读）。
+                        (
+                            "desired",
+                            match r {
+                                locations::BroughtOnline::Online(d) => {
+                                    json::string(locations::desired_name(d))
+                                }
+                                locations::BroughtOnline::Already => "null".into(),
+                            },
+                        ),
+                    ]),
+                )),
+                // 身份标记不符：界面要说明读到的像是哪个存储位置。
+                Err(
+                    ref e @ locations::OnlineError::Mismatch {
+                        expected,
+                        found,
+                        ref found_name,
+                        ref path,
+                    },
+                ) => Ok(Response::json(
+                    409,
+                    json::object(&[
+                        ("error", json::string(&e.to_string())),
+                        ("expected_id", json::string(&expected.to_string())),
+                        ("found_id", json::string(&found.to_string())),
+                        (
+                            "found_name",
+                            found_name.as_deref().map_or("null".into(), json::string),
+                        ),
+                        ("path", path.as_deref().map_or("null".into(), json::string)),
+                    ]),
+                )),
+                Err(e) => Err((409, e.to_string())),
+            }
         }
         "/api/setup" => Ok(Response::json(
             200,
@@ -971,11 +1030,7 @@ fn locations_json(svc: &Services) -> String {
                 svc.layer.drain_waits(r.id).ok(),
             ),
         };
-        let problem = svc
-            .problems
-            .iter()
-            .find(|(n, _)| *n == r.name)
-            .map(|(_, p)| p.clone());
+        let problem = svc.live.problem_of(r.id);
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
         let (check_every, check_from) =
@@ -1072,6 +1127,15 @@ fn locations_json(svc: &Services) -> String {
                 }),
             ),
             ("tags", format!("{{{}}}", tags.join(","))),
+            // 下线或排空中：上线、取消排空之后回到的期望状态（启用或只读）。
+            (
+                "resume_desired",
+                if matches!(r.desired, DesiredState::Offline | DesiredState::Drained) {
+                    json::string(locations::desired_name(r.resume_desired))
+                } else {
+                    "null".into()
+                },
+            ),
             // 定期检查：生效的周期（毫秒，0 是不定期检查）、来自哪一层、存储位置自己的设置
             // （没有是 null，跟随文件系统级的）。
             ("check_every", check_every.api_ms().to_string()),
@@ -1090,6 +1154,16 @@ fn locations_json(svc: &Services) -> String {
                 health.as_ref().is_some_and(|h| h.online()).to_string(),
             ),
             ("attached", health.is_some().to_string()),
+            // 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。
+            (
+                "reachable",
+                health.as_ref().is_some_and(|h| h.reachable()).to_string(),
+            ),
+            // 接连访问不到，正在确认是不是离线了：几秒后回到在线，或者判定离线。
+            (
+                "confirming",
+                health.as_ref().is_some_and(|h| h.confirming()).to_string(),
+            ),
             ("replica_count", occ.replica_count.to_string()),
             ("replica_bytes", occ.replica_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),

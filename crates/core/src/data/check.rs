@@ -246,6 +246,7 @@ impl DataLayer {
         since: Option<u64>,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
+        let started_ms = self.clock.now().0;
         // 被隔离的副本也读：文件被放回、网盘恢复一致之后，它可能又通过核对。
         let rows = self.replica_rows(None)?;
         let total = rows.len();
@@ -273,7 +274,7 @@ impl DataLayer {
             .collect();
         // 进度从已经核对过的份数往下数。
         let cancelled = !self.read_rows(rows, &mut found, earlier, total, progress);
-        let mut report = self.conclude(found, Scope::All, cancelled, progress)?;
+        let mut report = self.conclude(found, Scope::All { started_ms }, cancelled, progress)?;
         report.earlier = earlier;
         Ok(report)
     }
@@ -622,15 +623,19 @@ impl DataLayer {
             if !missing.is_empty() {
                 report.unsure = std::mem::take(&mut report.lost);
             }
-            if scope == Scope::All {
-                report.hold = Some(self.end_hold(missing)?);
+            if let Scope::All { started_ms } = scope {
+                report.hold = Some(self.end_hold(started_ms, missing)?);
             }
         }
         Ok(report)
     }
 
-    /// 恢复之后的整体检查做完了，`missing` 是没查全的存储位置。
-    fn end_hold(&self, missing: BTreeSet<LocationId>) -> Result<HoldOutcome, DataError> {
+    /// 恢复之后的整体检查（`started_ms` 开始的）做完了，`missing` 是没查全的存储位置。
+    fn end_hold(
+        &self,
+        started_ms: u64,
+        missing: BTreeSet<LocationId>,
+    ) -> Result<HoldOutcome, DataError> {
         let names: Vec<String> = self
             .view
             .locations()
@@ -641,6 +646,7 @@ impl DataLayer {
         let done = missing.is_empty();
         crate::recovery::note_checked(
             &self.meta,
+            started_ms,
             self.clock.now().0,
             missing.into_iter().collect(),
         )?;

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { errorText } from '../api'
-import { drainLocation, getApiLocations, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, toReserve, type ApiLocation } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, toReserve, onlineRejected, type OnlineRejected } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
@@ -8,11 +8,11 @@ import { AddLocationFlow } from '../components/AddLocationFlow'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
-import { checkEveryText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
+import { checkEveryText, drainOfflineText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { navigate } from '../route'
-import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, OnlineRejectedDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { namedText } from '../views/clause'
 import { LocationsView } from '../views/LocationsView'
 
@@ -21,7 +21,7 @@ type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
 type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
-type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
+type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
 /** 排空前的确认：设置了备用存储位置时，对话框问这次排空可不可以用它，所以先读放置策略。 */
 function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
@@ -65,6 +65,14 @@ function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l:
   }
 }
 
+/** 上线成功之后说明它现在的期望状态：上线要花时间，这期间用户再点的“下线”可能不算数，看得到结果才好再点一次。 */
+const BACK = {
+  enabled: '现在是启用，系统会读写它。',
+  'read-only': '现在是只读，系统只读它、不写新数据。',
+  drained: '现在是排空，系统会把上面的数据搬走。',
+  offline: '现在是下线，系统不再读写它。',
+} as const
+
 /** 存储位置页：列表和选中那个的详情，各个操作接到接口上；后端还没有的操作弹“未实现”的说明。 */
 export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const { locations, now, notify, reload } = useApp()
@@ -91,6 +99,9 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
+  /** 改了一个离线的存储位置的期望状态：报告里接着说明它还是离线，不能让人以为已经能用了。 */
+  const stillOffline = (l: LocationInfo) => (l.observed === 'offline' ? '它现在离线，点“上线”之后才能使用。' : '')
+
   const remove = async (l: LocationInfo, force: boolean) => {
     try {
       const { lost, quarantined, namedBy } = await removeLocation(l.name, force)
@@ -106,20 +117,34 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
-  /** 意外离线的存储位置：后端没有“上线”，按它现在实际会怎样恢复来说明。 */
-  const explainOnline = async (l: LocationInfo) => {
-    const raw: ApiLocation | undefined = await getApiLocations().then((ls) => ls.find((x) => x.id === l.id), () => undefined)
-    const feature = `让意外离线的“${l.name}”上线`
-    if (raw && !raw.attached) {
-      notImplemented(feature, {
-        reason: '后端还没有“上线”这个操作。常驻进程启动时没能接入它（原因在详情的“最近错误”里），运行中不会再尝试接入。',
-        alternative: '把盘接回并挂载好，然后重启常驻进程；启动时会重新接入并核对身份标记。',
-      })
-    } else {
-      notImplemented(feature, {
-        reason: '后端还没有“上线”这个操作。现在的做法和页面上说的不一样：常驻进程每隔几秒探测一次，访问得到了就自己恢复在线，不用点“上线”。',
-        alternative: '把盘接回并挂载好，等几秒钟。',
-      })
+  /** 取消排空：回到排空之前的期望状态（启用或只读）。 */
+  const cancel = async (l: LocationInfo) => {
+    try {
+      const { desired } = await cancelDrain(l.name)
+      notify('ok', `已取消排空“${l.name}”，它${desired === 'read-only' ? '回到排空之前的只读' : '恢复启用'}；已经搬走的数据不会搬回。${stillOffline(l)}`)
+    } catch (e) {
+      notify('bad', `取消排空“${l.name}”没有成功：${errorText(e)}`)
+    } finally {
+      reload()
+    }
+  }
+
+  /** 上线：后端重新接入并核对身份标记。身份标记不符时打开说明的对话框，别的原因在页面顶部报告。 */
+  const online = async (l: LocationInfo) => {
+    try {
+      const { already, desired } = await bringOnline(l.name)
+      if (already) notify('ok', `“${l.name}”本来就在线。`)
+      else notify('ok', `“${l.name}”已上线：身份标记核对一致，${BACK[desired ?? 'enabled']}要停用它，请点“下线”。`)
+      show(null)
+    } catch (e) {
+      const rejected = onlineRejected(e)
+      if (rejected) show({ kind: 'online-rejected', id: l.id, rejected })
+      else {
+        show(null)
+        notify('bad', `上线“${l.name}”没有成功：${errorText(e)}`)
+      }
+    } finally {
+      reload()
     }
   }
 
@@ -127,12 +152,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     show(null)
     switch (kind) {
       case 'take-offline':
-        return void run(`下线“${l.name}”`, () => setDesired(l.name, 'offline'), `“${l.name}”已下线：系统不再读写它，记录和数据都保留，随时可以上线。常驻进程还开着它目录里的锁文件（下线后释放它还没有实现），要在操作系统里卸载这块盘，得先停止常驻进程。`)
+        return void run(`下线“${l.name}”`, () => setDesired(l.name, 'offline'), `“${l.name}”已下线：系统不再读写它，进行中的读写结束后放开它（包括它目录里的锁文件）。记录和数据都保留，随时可以上线。拔出前请先在操作系统中卸载。`)
       case 'drain':
         return void run(
           `排空“${l.name}”`,
           () => drainLocation(l.name, allowFallback),
-          `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
+          `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${drainOfflineText(l) ?? ''}${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
         )
       case 'remove':
         return void remove(l, false)
@@ -144,15 +169,14 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const onAction = (a: LocationAction, l: LocationInfo) => {
     switch (a) {
       case 'read-only':
-        return void run(`把“${l.name}”设为只读`, () => setDesired(l.name, 'read-only'), `“${l.name}”已设为只读：不再放入新数据，已有数据照常可读。`)
+        return void run(`把“${l.name}”设为只读`, () => setDesired(l.name, 'read-only'), l.observed === 'offline' ? `“${l.name}”已设为只读。${stillOffline(l)}` : `“${l.name}”已设为只读：不再放入新数据，已有数据照常可读。`)
       case 'read-write':
-        return void run(`恢复“${l.name}”读写`, () => setDesired(l.name, 'enabled'), `“${l.name}”已恢复读写。`)
+        return void run(`恢复“${l.name}”读写`, () => setDesired(l.name, 'enabled'), l.observed === 'offline' ? `“${l.name}”的期望状态改回启用。${stillOffline(l)}` : `“${l.name}”已恢复读写。`)
       case 'cancel-drain':
-        return void run(`取消排空“${l.name}”`, () => setDesired(l.name, 'enabled'), `已取消排空“${l.name}”，它恢复启用；已经搬走的数据不会搬回。`)
+        return void cancel(l)
       case 'online':
-        // 用户自己下线的：把期望状态改回启用。意外离线的：后端没有对应的操作。
-        if (l.desired === 'offline') return void run(`上线“${l.name}”`, () => setDesired(l.name, 'enabled'), `“${l.name}”已上线，恢复启用。`)
-        return void explainOnline(l)
+        // 下线的和意外离线的都一样：重新接入、核对身份标记。
+        return void online(l)
       case 'take-offline':
       case 'drain':
       case 'remove':
@@ -213,7 +237,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   // 对话框开着的时候，它说的那个存储位置被移除了（例如在别的窗口里）：对话框跟着消失。
   const target = open && open.kind !== 'add' ? locations.find((l) => l.id === open.id) : undefined
 
-  const dialogFor = (kind: ConfirmKind | EditKind, l: LocationInfo) => {
+  const dialogFor = (o: Exclude<Open, { kind: 'add' }>, l: LocationInfo) => {
+    const kind = o.kind
+    if (kind === 'online-rejected') {
+      const r = (o as { rejected: OnlineRejected }).rejected
+      return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} onClose={close} onRetry={() => void online(l)} />
+    }
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
     if (kind === 'edit-tags') return <EditLocationTagsDialog l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
     if (kind === 'set-check-every') return <CheckEveryEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveCheckEvery(l, setting)} />
@@ -234,7 +263,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         onOpenPolicy={() => navigate('policy')}
       />
       {open?.kind === 'add' && <AddLocationFlow onAdded={(id) => id && navigate('locations', [id])} onClose={close} />}
-      {open && open.kind !== 'add' && target && <Overlay onClose={close}>{dialogFor(open.kind, target)}</Overlay>}
+      {open && open.kind !== 'add' && target && <Overlay onClose={close}>{dialogFor(open, target)}</Overlay>}
     </>
   )
 }
