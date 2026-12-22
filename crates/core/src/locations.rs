@@ -1222,6 +1222,11 @@ impl LiveLocations {
                     Some(h) => h.last_error().map(|e| e.message),
                     None => self.problem_of(r.id),
                 };
+                // 刚添加、正在接入的：还没有结果，不用等用户做什么。
+                if health.is_none() && reason.is_none() && self.busy.lock().unwrap().contains(&r.id)
+                {
+                    return None;
+                }
                 let reachable = self.reachable(r.id);
                 let failed = health.is_some() || reason.is_some();
                 Some(Waiting {
@@ -2538,6 +2543,27 @@ mod tests {
         add("f").unwrap();
         r.live.attach_new(&layer, &r.drivers, "f").unwrap();
         assert!(attach().is_empty());
+    }
+
+    /// 接入要好一会儿的（网络上的），接入着的时候不说它没有接入、要用户上线。
+    #[test]
+    fn a_new_location_is_not_waiting_for_the_user_while_it_is_being_attached() {
+        let r = rig();
+        let clock = ManualClock::new(Timestamp(5));
+        let config = Config::new().with("name", "c");
+        super::add(&r.meta, &r.drivers, &clock, "c", "memory", config).unwrap();
+        let waits = || r.live.waiting().iter().any(|w| w.name == "c");
+        assert!(waits());
+        let c = r.mem.control("c").unwrap();
+        std::thread::scope(|s| {
+            let held = c.hold_until_dropped(crate::storage::memory::Op::Identity);
+            s.spawn(|| r.live.attach_new(&r.layer, &r.drivers, "c").unwrap());
+            c.wait_held(1);
+            let seen = waits();
+            drop(held);
+            assert!(!seen);
+        });
+        assert!(!waits());
     }
 
     /// 查空间很慢的不拖住启动，也不拖住别的：空间先不知道，查到了再补上。
