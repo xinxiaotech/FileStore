@@ -5,6 +5,7 @@ import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
+import { EnableLocation } from '../components/EnableLocation'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { useLocationPreview } from '../components/useLocationPreview'
@@ -22,7 +23,7 @@ type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
 type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
-type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
+type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind | 'enable'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
 /** 排空前的确认：先预览。设置了备用存储位置时，对话框问这次排空可不可以用它，所以还要读放置策略。 */
 function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
@@ -209,6 +210,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'online':
         // 下线的和意外离线的都一样：重新接入、核对身份标记。
         return void online(l)
+      case 'enable':
       case 'take-offline':
       case 'drain':
       case 'remove':
@@ -218,9 +220,6 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'set-reserve':
       case 'set-check-every':
         return show({ kind: a, id: l.id })
-      case 'enable':
-        // 启用前的预览还没有接到界面上：直接启用。
-        return void run(`启用“${l.name}”`, () => setDesired(l.name, 'enabled'), `“${l.name}”已启用，开始接收新数据；有副本要求匹配到它时，也会向它复制已有的数据。`)
       case 'resolve':
         return notImplemented(`处理“${l.name}”`, { reason: '驱动还不能声明自己的处理办法（例如网盘重新登录），后端也还不会报告“需要处理”这个观察状态。' })
     }
@@ -275,6 +274,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       const r = (o as { rejected: OnlineRejected }).rejected
       return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} onClose={close} onRetry={() => void online(l)} />
     }
+    if (kind === 'enable') return <EnableLocation name={l.name} onCancel={close} onEnabled={close} />
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
     if (kind === 'edit-tags') return <TagsEdit l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
     if (kind === 'set-check-every') return <CheckEveryEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveCheckEvery(l, setting)} />

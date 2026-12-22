@@ -2,10 +2,8 @@ import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
 import type { PreviewState } from '../model/locationPreview'
-import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
-import { clauseRefText } from './clause'
 import { PreviewPanel } from './PreviewPanel'
 import { TagsField } from './TagsField'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, NumberBox, Pending, ReserveField, Select } from './parts'
@@ -206,29 +204,22 @@ export function EditLocationTagsDialog(p: Omit<PreviewProps, 'preview'> & {
   )
 }
 
-/**
- * 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。
- * enablesNow：没有最后一步（见 AddLocationDialog），那一步的地方标“未实现”。
- */
-function AddSteps({ current, enablesNow }: { current: number; enablesNow?: boolean }) {
+/** 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。 */
+function AddSteps({ current }: { current: number }) {
   return (
     <ol className="row steps" style={{ gap: 6 }}>
       {['选驱动', '配置', '名称与标签', '启用'].map((s, i) => (
         <li key={s} aria-current={i === current ? 'step' : undefined}>
-          {enablesNow && i === 3 ? <Pending state="未实现">④ 启用前预览</Pending> : <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>}
+          <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>
         </li>
       ))}
     </ol>
   )
 }
 
-/** 添加存储位置对话框右上角的标记：添加后处于什么期望状态。 */
-const addTag = (enablesNow?: boolean) => (enablesNow ? <Chip kind="info">添加后立即启用</Chip> : <Chip kind="mute">待启用</Chip>)
-
 /**
  * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
  * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。
- * enablesNow：后端还没有“待启用”和启用前预览时为真，添加完立即启用；对话框里照实说，最后一步标“未实现”。
  * busy：正在检查填的配置；error：这一步没通过的原因。
  */
 export function AddLocationDialog(p: {
@@ -236,7 +227,6 @@ export function AddLocationDialog(p: {
   initialDriver?: string
   initialDir?: string
   systemDisk?: boolean
-  enablesNow?: boolean
   busy?: boolean
   error?: string
   onDir?: (dir: string) => void
@@ -250,10 +240,9 @@ export function AddLocationDialog(p: {
   return (
     <Dialog
       title="添加存储位置"
-      tag={addTag(p.enablesNow)}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
-      <AddSteps current={0} enablesNow={p.enablesNow} />
+      <AddSteps current={0} />
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <div>
         <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
@@ -273,13 +262,13 @@ export function AddLocationDialog(p: {
 
 /**
  * 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。
- * enablesNow：没有后面的启用前预览（见 AddLocationDialog），这一步就是最后一步，按钮写“添加并启用”。
+ * 添加之后是待启用，下一步预览启用会复制什么；firstData：文件系统里还没有数据，没有什么可预览的，这一步就是最后一步，按钮写“添加并启用”。
  * busy：正在添加；error：没添加成的原因。回上一步时带上已经填的，回来接着填。
  */
 export function NameTagsDialog(p: {
   suggestedName: string
   suggestedTags: Tag[]
-  enablesNow?: boolean
+  firstData?: boolean
   busy?: boolean
   error?: string
   onCancel: () => void
@@ -291,44 +280,14 @@ export function NameTagsDialog(p: {
   return (
     <Dialog
       title="添加存储位置"
-      tag={addTag(p.enablesNow)}
-      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.enablesNow ? (p.busy ? '正在添加…' : '添加并启用') : '下一步'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.busy ? '正在添加…' : p.firstData ? '添加并启用' : '添加'}</button></>}
     >
-      <AddSteps current={2} enablesNow={p.enablesNow} />
+      <AddSteps current={2} />
       <Field label="名称" value={name} onChange={setName} />
       <TagsField label="存储位置标签" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Failed error={p.error} />
-      {p.enablesNow && <Note kind="warn">添加后这个存储位置<b>立即启用</b>，开始接收新数据；有副本要求匹配到它时，也会马上开始向它复制已有的数据。先添加为“待启用”、启用前预览要复制多少数据，还没有实现。</Note>}
+      {!p.firstData && <span className="muted">添加之后先不使用它：看过启用会复制多少数据，再启用。</span>}
       <LocationTagTips />
-    </Dialog>
-  )
-}
-
-/** 启用前预览：会向它复制多少数据，用户确认后才生效。 */
-export function EnablePreviewDialog(p: {
-  l: LocationInfo
-  rows: { ref: ClauseRef; objectCount: number; bytes: number }[]
-  sources: string
-  estimate: string
-  onCancel: () => void
-  /** limit：复制时限速，不占满带宽。 */
-  onConfirm: (v: { limit: boolean }) => void
-}) {
-  const [limit, setLimit] = useState(true)
-  const objects = p.rows.reduce((a, r) => a + r.objectCount, 0)
-  const bytes = p.rows.reduce((a, r) => a + r.bytes, 0)
-  return (
-    <Dialog
-      title="启用前预览"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onConfirm({ limit })}>确认并启用</button></>}
-    >
-      <span className="muted">启用“{p.l.name}”后，这些副本要求会向它复制数据：</span>
-      <table style={{ minWidth: 0 }}>
-        <thead><tr><th>副本要求</th><th>object</th><th>数据量</th></tr></thead>
-        <tbody>{p.rows.map((r) => <tr key={clauseRefText(r.ref)}><td>{clauseRefText(r.ref)}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
-      </table>
-      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}</span>]]} />
-      <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} hint={<Pending state="待设计">后台任务的限速</Pending>} />
     </Dialog>
   )
 }
@@ -338,6 +297,26 @@ export interface PreviewProps {
   preview: PreviewState
   onAgain: () => void
   onStop: () => void
+}
+
+/**
+ * 启用前预览：会向它复制多少数据，确认后才启用。
+ * adding：添加存储位置的最后一步，这时它已经添加好了，不启用就留在待启用。
+ * warning：前面的步骤里没有做成的事（例如标签没有设上）。busy：正在启用；error：没启用成的原因。
+ */
+export function EnablePreviewDialog(p: PreviewProps & { name: string; adding?: boolean; warning?: string; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
+  return (
+    <Dialog
+      title={p.adding ? '添加存储位置' : `启用“${p.name}”`}
+      foot={<>{btnCancel(p.adding ? '以后再启用' : '取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy || p.preview.at === 'computing'} onClick={p.onConfirm}>启用</button></>}
+    >
+      {p.adding && <AddSteps current={3} />}
+      {p.adding && <span>“{p.name}”已经添加。启用之前，系统不往那里放任何数据。</span>}
+      {p.warning && <Note kind="warn">{p.warning}</Note>}
+      <PreviewPanel state={p.preview} kind="enable" onAgain={p.onAgain} onStop={p.onStop} />
+      <Failed error={p.error} />
+    </Dialog>
+  )
 }
 
 /**
