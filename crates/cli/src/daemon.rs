@@ -337,15 +337,17 @@ fn lost_text(files: &[String]) -> Option<String> {
     })
 }
 
-/// 新出现的等着上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
+/// 新出现的等着上线的存储位置各说一句，又能访问了时、自动接入很久没有回应时再说一句；没有变化的
+/// 不重复。
 /// `seen` 是上一次看到的。
 fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<String> {
+    let stuck = |w: &Waiting| w.auto.as_ref().is_some_and(|a| a.stuck);
     let lines = now
         .iter()
         .filter(|w| {
             !seen
                 .iter()
-                .any(|s| s.id == w.id && (s.reachable || !w.reachable))
+                .any(|s| s.id == w.id && (s.reachable || !w.reachable) && (stuck(s) || !stuck(w)))
         })
         .map(Waiting::describe)
         .collect();
@@ -808,5 +810,19 @@ mod tests {
         assert!(log(vec![w(false, false, Some("没有挂载"))]).contains("没有接入（没有挂载）"));
         assert_eq!(log(vec![]), "");
         assert!(log(vec![w(false, false, None)]).contains("改期望状态不会接入它"));
+        // 自动接入很久没有回应：说一次。
+        assert_eq!(log(vec![]), "");
+        let coming = |stuck: bool| Waiting {
+            auto: Some(filestore_core::locations::AutoBack {
+                wait: std::time::Duration::from_secs(10),
+                back_in: Some(std::time::Duration::ZERO),
+                failed: None,
+                stuck,
+            }),
+            ..w(false, true, None)
+        };
+        assert!(log(vec![coming(false)]).contains("马上自动恢复使用"));
+        assert!(log(vec![coming(true)]).contains("还没有回应"));
+        assert_eq!(log(vec![coming(true)]), "");
     }
 }

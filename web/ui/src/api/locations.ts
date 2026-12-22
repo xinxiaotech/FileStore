@@ -43,6 +43,10 @@ export interface ApiLocation {
   autoBackWait: number | null
   /** 会自动恢复、又能访问了：大约还有多久恢复（毫秒）；别的为 null。 */
   autoBackIn: number | null
+  /** 会自动恢复、这次离线之后已经试过：上一次没有成功的原因；没有时为 null。 */
+  autoBackFailed: string | null
+  /** 正在自动上线，过了好一会儿还没有回应。 */
+  autoBackStuck: boolean
   replicaCount: number
   replicaBytes: number
   onlyCopyCount: number
@@ -131,7 +135,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     observed: l.confirming ? 'confirming' : l.attached && l.online ? 'online' : 'offline',
     reachable: l.reachable,
     autoOnline: l.autoOnline,
-    autoBack: l.autoBackWait == null ? undefined : { waitMs: l.autoBackWait, inMs: l.autoBackIn },
+    autoBack: l.autoBackWait == null ? undefined : { waitMs: l.autoBackWait, inMs: l.autoBackIn, failed: l.autoBackFailed ?? undefined, stuck: l.autoBackStuck || undefined },
     notAttached: l.attached ? undefined : l.error ? 'failed' : 'never-tried',
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     resumeDesired: l.resumeDesired ?? undefined,

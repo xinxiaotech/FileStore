@@ -732,6 +732,39 @@ impl Waiting {
             .map_or(String::new(), |r| format!("（{r}）"));
         if let Some(auto) = &self.auto {
             let now = format!("用 location online {name} 上线，或者在网页上点“上线”");
+            let wait = auto_online::duration_text(auto.wait);
+            if auto.stuck {
+                return format!(
+                    "存储位置 {name} 正在自动接入，还没有回应：可能是盘或网络卡住了，检查一下它的连接；这次接入有结果之前不能上线"
+                );
+            }
+            // 试过、没有成功的：说为什么、什么时候再试，不能说成等着就行。
+            if let Some(why) = &auto.failed {
+                let failed = format!("上次自动恢复没有成功（{why}）");
+                return match auto.back_in {
+                    Some(d) => format!(
+                        "存储位置 {name} 又能访问了，但{failed}：{}再试；修好之后不想等就{now}",
+                        if d.is_zero() {
+                            "马上".to_string()
+                        } else {
+                            format!("约 {}后", auto_online::duration_text(d))
+                        }
+                    ),
+                    None => format!(
+                        "存储位置 {name} {}{}，{failed}：能访问之后，连着约 {wait}都能访问就再试；修好之后不想等就{now}",
+                        if self.attached {
+                            "离线了"
+                        } else {
+                            "没有接入"
+                        },
+                        if self.reason.as_ref() == Some(why) {
+                            ""
+                        } else {
+                            &reason
+                        },
+                    ),
+                };
+            }
             return match auto.back_in {
                 Some(d) if d.is_zero() => format!("存储位置 {name} 又能访问了，马上自动恢复使用"),
                 Some(d) => format!(
@@ -739,13 +772,12 @@ impl Waiting {
                     auto_online::duration_text(d)
                 ),
                 None => format!(
-                    "存储位置 {name} {}{reason}：接回原来的之后，连着约 {}都能访问就自动恢复使用；不想等就{now}",
+                    "存储位置 {name} {}{reason}：接回原来的之后，连着约 {wait}都能访问就自动恢复使用；不想等就{now}",
                     if self.attached {
                         "离线了"
                     } else {
                         "没有接入"
                     },
-                    auto_online::duration_text(auto.wait)
                 ),
             };
         }

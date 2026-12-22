@@ -75,9 +75,10 @@ export interface LocationInfo {
   autoOnline?: boolean
   /**
    * 现在离线、会自动恢复：又能访问之后要连着多久都能访问（毫秒），和又能访问了的大约还有多久恢复（还访问不到时为 null）。
+   * failed 是这次离线之后已经试过、上一次没有成功的原因；stuck 是正在自动上线、过了好一会儿还没有回应。
    * 要用户上线的（自己下线的、没有试过接入的、关了自动恢复的）和在线的不给。
    */
-  autoBack?: { waitMs: number; inMs: number | null }
+  autoBack?: { waitMs: number; inMs: number | null; failed?: string; stuck?: boolean }
   /**
    * 离线、并且不是使用中丢失的，而是现在没有接入：failed 是启动时或上次上线时没有接入成功（原因在 lastError 里），
    * never-tried 是没有试过（例如下线之后只改了期望状态）。使用中意外离线的、在线的不给。
@@ -197,6 +198,9 @@ export function autoBackSoon(l: LocationInfo): string | null {
   return ms == null ? null : ms <= 0 ? '马上' : `约 ${shortSpan(ms)}后`
 }
 
+/** 自动上线卡住了时的说明。 */
+export const AUTO_BACK_STUCK_TEXT = '系统正在自动接入它，还没有回应：可能是盘或网络卡住了，检查一下它的连接。这次接入有结果之前不能上线。'
+
 /** 触到保留空间：可用空间已经不高于保留空间（和后端放数据时的判断一样）。 */
 export function reserveHit(l: LocationInfo): boolean {
   return l.reserve != null && l.free != null && l.free <= l.reserve
@@ -261,12 +265,17 @@ function unreachableReason(l: LocationInfo): string | null {
     case 'confirming':
       return CONFIRMING_TEXT
     case 'offline':
+      if (l.autoBack?.stuck) return AUTO_BACK_STUCK_TEXT
       if (l.reachable) {
         const back = `${l.notAttached ? '' : '意外离线过，'}现在又能访问了（读到了它自己的身份标记），`
         const soon = autoBackSoon(l)
+        if (soon && l.autoBack?.failed) return `${back}但上次自动恢复没有成功：${l.autoBack.failed}。${soon}再试；修好之后不想等就点“上线”，${check}`
         return soon ? `${back}${soon}自动恢复使用。不想等就点“上线”；${check}` : `${back}但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。`
       }
       if (l.notAttached === 'never-tried') return `现在没有接入它，也没有出错：改期望状态不会接入它。点“上线”开始使用；${check}`
+      if (l.autoBack?.failed) {
+        return `${l.notAttached ? '没有接入' : '意外离线了'}，上次自动恢复没有成功：${l.autoBack.failed}。能访问之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就再试；修好之后不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
+      }
       if (l.autoBack) {
         const how = `接回原来那块盘之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动恢复使用；不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
         return l.notAttached ? `没有接入成功（原因见“最近错误”）。${how}` : `意外离线了（例如被拔出、断电或网络断开）。${how}`

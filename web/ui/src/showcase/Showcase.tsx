@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
-import { overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
+import { overviewBackFailed, overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftFsNamed, requirementNamesRemoved, requirementNamesRemovedMet, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
@@ -70,6 +70,7 @@ const stories: Story[] = [
   { id: 'create-fixed-path', group: '首次使用', title: '不能改元数据库路径', desc: '服务没有监听在本机地址时，路径只显示、不能改，说明怎么换。', el: <CreateStory pathEditable={false} />, bare: true },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
   { id: 'ov-reachable', group: '概览', title: '离线的盘接回来了', desc: '又能访问了，过一会儿自动恢复：说约多久，不用做什么；按钮直接到这个存储位置，不想等可以上线。', el: <OverviewStory data={overviewReachable} /> },
+  { id: 'ov-back-failed', group: '概览', title: '接回来了，自动恢复没有成功', desc: '又能访问了，但接入不了（例如接回来的盘成了只读）：说原因和约多久后再试，不说“不用做什么”。', el: <OverviewStory data={overviewBackFailed} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、一个存储位置暂停了自动修复、检查发现损坏（已自动隔离）、副本要求还点名着已经移除的存储位置。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, policy: 1, tasks: 2 }} /> },
   { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },
@@ -110,6 +111,9 @@ const stories: Story[] = [
   { id: 'fv-problems-paused', group: '文件核对', title: '核对完成，有存储位置暂停了自动修复', desc: '和上一个是同样的问题，但丢失的副本所在的存储位置一次丢失了大量副本，暂停了自动修复：丢失的那份不隔离，格子保持红色，标“暂停了自动修复，没有隔离”，并说明到任务页处理；损坏的照常隔离。两份都有问题的 object 里丢失的那份不下结论，算“暂时无法修复”，不报告丢失。', el: <FileVerifyStory blob={pano} v={vProblemsPaused} /> },
   { id: 'loc-mixed', group: '存储位置', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
   { id: 'loc-offline-reachable', group: '存储位置', title: '意外离线后又能访问了', desc: '系统探测时读到了它自己的身份标记：观察状态仍是离线，旁边写着约多久后自动恢复，详情里说明不想等就点“上线”。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, autoBack: { waitMs: 10_000, inMs: 8000 } } : l))} first={wd8t.id} /> },
+  { id: 'loc-back-failed', group: '存储位置', title: '自动恢复没有成功', desc: '又能访问了，但接入不了：旁边和详情里说明上次为什么没有成功、约多久后再试。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: 35_000, failed: '存储位置是只读的' }, since: undefined, lastError: '存储位置是只读的', lastErrorAt: undefined } : l))} first={wd8t.id} /> },
+  { id: 'loc-back-failed-gone', group: '存储位置', title: '自动恢复没有成功，又访问不到了', desc: '仍然说上次为什么没有成功，和能访问之后多久再试。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: null, failed: '存储位置是只读的' }, since: undefined, lastError: '存储位置是只读的', lastErrorAt: undefined } : l))} first={wd8t.id} /> },
+  { id: 'loc-back-stuck', group: '存储位置', title: '自动接入一直没有回应', desc: '接入卡在没有回应的盘或网络里：说还没有回应、检查连接，不一直说马上恢复。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, notAttached: 'failed', autoBack: { waitMs: 10_000, inMs: 0, stuck: true }, since: undefined, lastErrorAt: undefined } : l))} first={wd8t.id} /> },
   { id: 'loc-offline-flapping', group: '存储位置', title: '接连离线了几次，要多等一会儿', desc: '刚恢复不久又离线的（接触不良、网络抖动），要能访问得更久才自动恢复：说明这回要多久。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, autoBack: { waitMs: 160_000, inMs: null } } : l))} first={wd8t.id} /> },
   { id: 'loc-offline-manual', group: '存储位置', title: '关了自动恢复，又能访问了', desc: '关掉了意外离线后自动恢复：旁边写着等你上线，详情里说明点“上线”恢复使用；设置那里写明是关。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, autoOnline: false, autoBack: undefined } : l))} first={wd8t.id} /> },
   { id: 'loc-confirming', group: '存储位置', title: '正在确认是不是离线了', desc: '接连访问不到，正在读身份标记确认，要几秒钟：这期间不读写它，不说离线，也不用上线。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, observed: 'confirming', since: undefined } : l))} first={wd8t.id} /> },

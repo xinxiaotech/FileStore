@@ -65,6 +65,17 @@ export const overviewReachable: OverviewData = {
   locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, autoBack: { waitMs: 10_000, inMs: 8000 } } : l)),
 }
 
+/** 又能访问了，但自动恢复没有成功：说原因和什么时候再试。 */
+export const overviewBackFailed: OverviewData = {
+  ...overviewBusy,
+  attention: overviewBusy.attention.map((a) =>
+    a.action.locationId === wd8t.id
+      ? { ...a, title: '外置盘 WD-8T 又能访问了，但自动恢复没有成功', detail: '原因：存储位置是只读的。约 35 秒后再试；修好之后不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
+      : a,
+  ),
+  locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: 35_000, failed: '存储位置是只读的' }, lastError: '存储位置是只读的' } : l)),
+}
+
 /** 一切正常。 */
 export const overviewCalm: OverviewData = {
   ...overviewBusy,

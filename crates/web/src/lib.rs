@@ -993,7 +993,7 @@ fn locations_json(svc: &Services) -> String {
     let mut out = Vec::new();
     for r in records {
         let waiting = waiting.iter().find(|w| w.id == r.id);
-        let auto = waiting.and_then(|w| w.auto);
+        let auto = waiting.and_then(|w| w.auto.as_ref());
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
         // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、等
@@ -1148,6 +1148,12 @@ fn locations_json(svc: &Services) -> String {
                 "auto_back_in",
                 json::opt_u64(auto.and_then(|a| a.back_in).map(|d| d.as_millis() as u64)),
             ),
+            // 这次离线之后试过、上一次没有成功的原因；和正在接入、过了好一会儿还没有回应。
+            (
+                "auto_back_failed",
+                json::opt_string(auto.and_then(|a| a.failed.as_deref())),
+            ),
+            ("auto_back_stuck", auto.is_some_and(|a| a.stuck).to_string()),
             // 接连访问不到，正在确认是不是离线了：几秒后回到在线，或者判定离线。
             (
                 "confirming",

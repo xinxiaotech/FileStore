@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { Status } from './api/status'
-import { autoBackSoon, reserveHit, type LocationInfo } from './model/location'
+import { AUTO_BACK_STUCK_TEXT, autoBackSoon, reserveHit, type LocationInfo } from './model/location'
 import type { AttentionItem } from './model/overview'
 import { shortSpan, size, span } from './format'
 
@@ -95,7 +95,14 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
       // 说清会不会自己回来、要用户做什么，按钮直接带到它的“上线”。
       const soon = l.reachable ? autoBackSoon(l) : null
       const reason = l.lastError ? `原因：${l.lastError}。` : ''
-      const how = soon
+      const { failed, stuck } = l.autoBack ?? {}
+      const how = stuck
+        ? AUTO_BACK_STUCK_TEXT
+        : failed && soon
+        ? `原因：${failed}。${soon}再试；修好之后不想等就点“上线”。`
+        : failed
+        ? `上次自动恢复没有成功：${failed}。能访问之后，连着约 ${shortSpan(l.autoBack!.waitMs)}都能访问就再试。`
+        : soon
         ? '不用做什么；不想等就点“上线”。'
         : l.reachable
         ? '又能访问了，点“上线”恢复使用。'
@@ -106,9 +113,9 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
           : `不会自动恢复，接回后要上线。${reason}`
       out.push({
         level: l.uniqueBytes > 0 ? 'bad' : 'warn',
-        title: soon ? `${l.name} 又能访问了，${soon}自动恢复` : l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
+        title: stuck ? `${l.name} 正在接入，还没有回应` : failed && soon ? `${l.name} 又能访问了，但自动恢复没有成功` : soon ? `${l.name} 又能访问了，${soon}自动恢复` : l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
         detail: how + what,
-        action: { label: '去上线', page: 'locations', locationId: l.id },
+        action: { label: stuck ? '去查看' : '去上线', page: 'locations', locationId: l.id },
       })
     } else if (l.lastError && !l.lastErrorResolved) {
       out.push({ level: 'warn', title: `${l.name} 最近出过错`, detail: l.lastError, action: { label: '查看', page: 'locations', locationId: l.id } })

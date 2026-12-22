@@ -33,6 +33,8 @@ const STABLE_MAX: Duration = Duration::from_secs(600);
 const CALM: Duration = Duration::from_secs(1800);
 /// 至少接连几次从设备上读到它自己的身份标记。
 const PROBES: u32 = 3;
+/// 一次自动上线过了这么久还没有做完，就告诉用户没有回应。
+const STUCK: Duration = Duration::from_secs(10);
 
 /// 第 `losses` 次离线之后，要连着能访问多久才自动恢复。
 fn wait_after(losses: u32) -> Duration {
@@ -41,13 +43,17 @@ fn wait_after(losses: u32) -> Duration {
 }
 
 /// 一个等着的存储位置会自动恢复。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoBack {
     /// 又能访问之后，要连着多久都能访问。
     pub wait: Duration,
     /// 又能访问了：大约还有多久恢复；还访问不到时是 `None`。刚又能访问、还没有开始数的，是
     /// 要等的全部时间。
     pub back_in: Option<Duration>,
+    /// 这次离线之后已经试过，上一次没有成功的原因。
+    pub failed: Option<String>,
+    /// 正在自动上线，过了好一会儿还没有回应。
+    pub stuck: bool,
 }
 
 /// 自动恢复做了什么，交给调用方记录。
@@ -124,8 +130,8 @@ struct Track {
     losses: u32,
     /// 又能访问了：从什么时候起一直能访问，和那时起看到的探测次数。
     reachable: Option<(Instant, u32)>,
-    /// 正在上线。
-    attempting: bool,
+    /// 正在上线：从什么时候开始的。
+    attempting: Option<Instant>,
     /// 上一次没有成功的原因。
     failure: Option<String>,
 }
@@ -191,7 +197,7 @@ impl AutoOnline {
     /// 正在自动上线。
     pub(super) fn attempting(&self, id: LocationId) -> bool {
         let tracks = self.tracks.lock().unwrap();
-        tracks.get(&id).is_some_and(|t| t.attempting)
+        tracks.get(&id).is_some_and(|t| t.attempting.is_some())
     }
 
     /// 等着的存储位置会不会自动恢复、大约什么时候。`failed`：不是没有试过，而是使用中离线了，或者
@@ -207,10 +213,13 @@ impl AutoOnline {
         }
         let tracks = self.tracks.lock().unwrap();
         let t = tracks.get(&r.id);
-        if t.is_some_and(|t| t.attempting) {
+        let failure = t.and_then(|t| t.failure.clone());
+        if let Some(began) = t.and_then(|t| t.attempting) {
             return Some(AutoBack {
                 wait: STABLE,
                 back_in: Some(Duration::ZERO),
+                failed: failure,
+                stuck: began.elapsed() >= STUCK,
             });
         }
         if !failed || !may_return(r) || t.is_some_and(|t| t.user_offline) {
@@ -225,6 +234,8 @@ impl AutoOnline {
         Some(AutoBack {
             wait,
             back_in: reachable.then(|| wait.saturating_sub(waited)),
+            failed: failure,
+            stuck: false,
         })
     }
 }
@@ -268,7 +279,7 @@ impl LiveLocations {
             let Ok(records) = list(&self.meta) else {
                 return;
             };
-            tracks.retain(|id, t| t.attempting || records.iter().any(|r| r.id == *id));
+            tracks.retain(|id, t| t.attempting.is_some() || records.iter().any(|r| r.id == *id));
             let mut watched = self.auto.watched.lock().unwrap();
             watched.retain(|(id, opened, _)| {
                 records.iter().any(|r| {
@@ -286,9 +297,10 @@ impl LiveLocations {
                     t.online_since = None;
                     t.lost = None;
                     t.reachable = None;
+                    t.failure = None;
                     continue;
                 }
-                if t.attempting {
+                if t.attempting.is_some() {
                     continue;
                 }
                 let attached = self.store_of(r.id);
@@ -340,7 +352,7 @@ impl LiveLocations {
                     continue;
                 };
                 if count >= PROBES && now.saturating_duration_since(since) >= wait_after(t.losses) {
-                    t.attempting = true;
+                    t.attempting = Some(Instant::now());
                     due.push(r.id);
                 }
             }
@@ -365,7 +377,7 @@ impl LiveLocations {
                     .unwrap()
                     .entry(id)
                     .or_default()
-                    .attempting = false;
+                    .attempting = None;
             }
         }
     }
@@ -389,7 +401,7 @@ impl LiveLocations {
         let wanted = self.auto.running() && record.as_ref().is_some_and(may_return);
         let mut tracks = self.auto.tracks.lock().unwrap();
         let t = tracks.entry(id).or_default();
-        t.attempting = false;
+        t.attempting = None;
         t.reachable = None;
         let name = record?.name;
         match result? {
@@ -586,7 +598,7 @@ mod tests {
         }
 
         fn auto(&self) -> Option<AutoBack> {
-            self.live.waiting().first().and_then(|w| w.auto)
+            self.live.waiting().first().and_then(|w| w.auto.clone())
         }
 
         /// 过 5 秒，巡视一次：和常驻进程一样，先放开下线的，再看有没有要自动恢复的，再探测。
@@ -672,7 +684,9 @@ mod tests {
             w.auto,
             Some(AutoBack {
                 wait: STABLE,
-                back_in: None
+                back_in: None,
+                failed: None,
+                stuck: false,
             })
         );
         assert!(w.describe().contains("就自动恢复使用"), "{}", w.describe());
@@ -682,7 +696,7 @@ mod tests {
         r.patrol();
         assert!(!r.online());
         let w = &r.live.waiting()[0];
-        assert!(w.reachable && w.auto.unwrap().back_in.is_some(), "{w:?}");
+        assert!(w.reachable && r.auto().unwrap().back_in.is_some(), "{w:?}");
         assert!(w.describe().contains("后自动恢复使用"), "{}", w.describe());
         assert_eq!(r.events(), []);
         let took = r.seconds_until_online();
@@ -717,9 +731,10 @@ mod tests {
         let mut r = rig(|_, _| {});
         let says_when = |r: &Rig| {
             for w in r.live.waiting() {
-                let auto = w.auto.unwrap();
+                let auto = w.auto.as_ref().unwrap();
                 assert_eq!(auto.back_in.is_some(), w.reachable, "{w:?}");
-                assert!(w.describe().contains("自动恢复使用"), "{}", w.describe());
+                let text = w.describe();
+                assert!(!text.contains("不会自动恢复"), "{text}");
             }
         };
         r.lose();
@@ -745,6 +760,55 @@ mod tests {
             failed += r.events().len();
         }
         assert_eq!(failed, 1);
+    }
+
+    /// 又能访问却一直接入不了：说上次为什么没有成功、什么时候再试，不说成等着就行；恢复之后不再提。
+    #[test]
+    fn a_failed_attempt_is_named_until_it_is_back() {
+        let mut r = rig(|_, _| {});
+        r.lose();
+        r.disk.set_offline(false);
+        r.disk.set_read_only(true);
+        let says = |r: &Rig| r.live.waiting()[0].describe();
+        r.patrol();
+        assert!(says(&r).contains("后自动恢复使用"), "{}", says(&r));
+        while r.events().is_empty() {
+            r.patrol();
+        }
+        let why = StorageError::ReadOnly.to_string();
+        let failed = format!("上次自动恢复没有成功（{why}）");
+        for _ in 0..30 {
+            assert!(says(&r).contains(&failed), "{}", says(&r));
+            assert!(says(&r).contains("再试"), "{}", says(&r));
+            r.patrol();
+        }
+        // 又拔掉了：原因和上次一样的只说一次。
+        r.disk.set_offline(true);
+        r.patrol();
+        assert_eq!(says(&r).matches(&why).count(), 1, "{}", says(&r));
+        assert!(says(&r).contains("能访问之后"), "{}", says(&r));
+        r.disk.set_offline(false);
+        r.disk.set_read_only(false);
+        r.seconds_until_online();
+        r.lose();
+        assert!(!says(&r).contains("没有成功"), "{}", says(&r));
+    }
+
+    /// 自动上线卡在接入里很久：说还没有回应，不一直说马上恢复。
+    #[test]
+    fn an_attempt_that_hangs_says_that_there_is_no_answer() {
+        let mut r = rig(|_, _| {});
+        change_while_coming_back(&mut r, Op::Identity, |r| {
+            let says = || r.live.waiting()[0].describe();
+            assert!(says().contains("马上自动恢复使用"), "{}", says());
+            {
+                let mut tracks = r.live.auto.tracks.lock().unwrap();
+                let t = tracks.get_mut(&r.id).unwrap();
+                t.attempting = t.attempting.unwrap().checked_sub(STUCK);
+            }
+            assert!(says().contains("正在自动接入，还没有回应"), "{}", says());
+        });
+        assert!(r.online());
     }
 
     #[test]
@@ -923,7 +987,7 @@ mod tests {
         let held = r.disk.hold_until_dropped(at);
         {
             let mut tracks = r.live.auto.tracks.lock().unwrap();
-            tracks.get_mut(&r.id).unwrap().attempting = true;
+            tracks.get_mut(&r.id).unwrap().attempting = Some(Instant::now());
         }
         let (live, layer, drivers, id) = (r.live.clone(), r.layer.clone(), r.drivers.clone(), r.id);
         let coming = std::thread::spawn(move || live.come_back(&layer, &drivers, id));
