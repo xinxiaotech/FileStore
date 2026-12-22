@@ -124,6 +124,17 @@ impl Health {
     }
 }
 
+/// 一次调用是做什么的：成功了能说明什么。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// 往里写数据：写得进去。
+    Write,
+    /// 别的读写删：访问得到。
+    Read,
+    /// 查空间：有的系统不访问设备也能回答，说明不了访问得到，不打断连续失败。
+    Space,
+}
+
 /// 读一次身份标记的结果。
 #[derive(Clone, Debug)]
 enum Marker {
@@ -232,7 +243,7 @@ impl ManagedStore {
         write: bool,
         op: impl FnOnce(&dyn ObjectStore) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let r = self.0.call(write, op);
+        let r = self.0.call(if write { Use::Write } else { Use::Read }, op);
         self.0.calls_done.fetch_add(1, Ordering::Relaxed);
         if r.is_ok() {
             self.0.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -454,11 +465,10 @@ impl Shared {
         }
     }
 
-    /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。离线或正在确认时一律立刻
-    /// 失败，不进入驱动。
+    /// 离线或正在确认时一律立刻失败，不进入驱动。
     fn call<T>(
         self: &Arc<Self>,
-        write: bool,
+        what: Use,
         op: impl FnOnce(&dyn ObjectStore) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         if !self.health.online() {
@@ -478,7 +488,7 @@ impl Shared {
         let result = op(self.inner.as_ref());
         *self.in_flight.lock().unwrap() -= 1;
         self.freed.notify_one();
-        self.record(&result, write);
+        self.record(&result, what);
         result
     }
 
@@ -491,19 +501,19 @@ impl Shared {
         }
         let since = self.succeeded.load(Ordering::Relaxed);
         let r = match self.read_marker(from_device, since) {
-            Marker::Own => return Ok(Some(self.id)),
+            Marker::Own => Ok(Some(self.id)),
             Marker::Foreign => Err(StorageError::IdentityMismatch),
             Marker::Unreadable(e) => Err(e),
             // 没读到照实说，但不算它的错。
             Marker::Unknown(e) => return Err(e),
         };
-        self.record(&r, false);
+        self.record(&r, Use::Read);
         r
     }
 
     fn stat(self: &Arc<Self>) -> Result<Stat, StorageError> {
         let since = self.health.state.lock().unwrap().written;
-        let r = self.call(false, |s| s.stat());
+        let r = self.call(Use::Space, |s| s.stat());
         self.remember_space(&r, since);
         r
     }
@@ -521,13 +531,15 @@ impl Shared {
     }
 
     /// 按调用结果更新健康状况。连续失败达到阈值时在后台确认是不是离线了，不在这里等。
-    fn record<T>(self: &Arc<Self>, result: &Result<T, StorageError>, write: bool) {
+    fn record<T>(self: &Arc<Self>, result: &Result<T, StorageError>, what: Use) {
         match result {
             // 离线之前已经进入驱动的调用成功了，也不让它回到在线。
             Ok(_) => self.update(|h| {
-                h.failure_count = 0;
+                if what != Use::Space {
+                    h.failure_count = 0;
+                }
                 if let Some(e) = &mut h.last_error
-                    && (write || !e.write_only)
+                    && (what == Use::Write || !e.write_only)
                 {
                     e.resolved = true;
                 }
@@ -832,6 +844,22 @@ mod tests {
             assert!(m.stuck());
             drop(held);
         });
+    }
+
+    /// 盘卡住了，查空间不访问设备、照样成功：定期核对一次次读不到标记，还是看得出来。
+    #[test]
+    fn answering_free_space_queries_does_not_hide_a_marker_that_cannot_be_read() {
+        let (m, c) = managed(ManagedOptions {
+            marker_timeout: Duration::from_millis(20),
+            ..Default::default()
+        });
+        let held = c.hold_until_dropped(Op::Identity);
+        for _ in 0..3 {
+            m.stat().unwrap();
+            m.check();
+        }
+        wait_offline(&m);
+        drop(held);
     }
 
     /// 盘健康、只是忙不过来：读身份标记一直超时，别的读写照样成功。
