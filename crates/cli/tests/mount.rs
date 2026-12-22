@@ -66,13 +66,13 @@ fn is_mounted(mnt: &Path) -> bool {
 }
 
 /// 像用户在终端里那样直接卸载，不经过常驻进程。
+/// 同一个进程里并行的测试刚启动、还没运行起来的子进程，会短暂拿着这里刚关掉的文件，挂载点就显得正被
+/// 使用：过一会儿再试。
 fn unmount_from_outside(mnt: &Path) {
-    let st = Command::new("fusermount3")
-        .arg("-u")
-        .arg(mnt)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    wait_until("从外面卸载", || {
+        let st = Command::new("fusermount3").arg("-u").arg(mnt).status();
+        st.unwrap().success()
+    });
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
