@@ -5,7 +5,8 @@
 //! 单个调用失败说明不了整个存储位置离线了（可能只是一个 object 读不出来）。所以连续失败达到阈值
 //! 时，由后台线程读一次身份标记来确认（有时限，不挡着调用者）：读到它自己的就不算离线；读不到的，
 //! 过几秒再读一次，还读不到才判定离线，这几秒里状态是“正在确认”，调用立刻失败。后台另外每隔几秒
-//! 读一次身份标记、查一次空间，读不到的也算一次失败。读到的标记不是这个存储位置的（盘被拔掉或换掉、目录还在），马上离线，不用再确认：
+//! 读一次身份标记、查一次空间，读不到的也算一次失败。读标记超时、但别的读写这期间照样成功的，
+//! 盘只是忙不过来，不算读不到。读到的标记不是这个存储位置的（盘被拔掉或换掉、目录还在），马上离线，不用再确认：
 //! 那里的东西不能当成它的。
 //!
 //! 离线之后的调用都立刻失败，不再拖住调用者。
@@ -132,7 +133,8 @@ enum Marker {
     Foreign,
     /// 读不到，或者等太久。
     Unreadable(StorageError),
-    /// 因为本进程的问题没读成（例如打开的文件太多）：说明不了存储位置怎样。
+    /// 说明不了存储位置怎样：因为本进程的问题没读成（例如打开的文件太多），或者等太久、但别的读写
+    /// 这期间照样成功（盘只是忙不过来）。
     Unknown(StorageError),
 }
 
@@ -179,6 +181,8 @@ struct Shared {
     freed: Condvar,
     /// 做完了多少次读写删；实例释放之后还看得到（见 [`WeakManaged`]）。
     calls_done: Arc<AtomicU64>,
+    /// 其中驱动做成了的次数：读身份标记超时的时候靠它分清是忙还是没有回应。
+    succeeded: AtomicU64,
     marker: Mutex<MarkerRead>,
     marker_read: Condvar,
     /// 这几件事后台正在做，不再另起一次：确认是不是离线了，定期核对身份标记，查空间。
@@ -197,6 +201,7 @@ impl ManagedStore {
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
             calls_done: Arc::default(),
+            succeeded: AtomicU64::new(0),
             marker: Mutex::default(),
             marker_read: Condvar::new(),
             confirming: AtomicBool::new(false),
@@ -229,6 +234,9 @@ impl ManagedStore {
     ) -> Result<T, StorageError> {
         let r = self.0.call(write, op);
         self.0.calls_done.fetch_add(1, Ordering::Relaxed);
+        if r.is_ok() {
+            self.0.succeeded.fetch_add(1, Ordering::Relaxed);
+        }
         r
     }
 
@@ -304,14 +312,16 @@ impl Shared {
 
     /// 靠身份标记确认这个存储位置还在不在（见模块说明）。
     fn confirm(self: &Arc<Self>) {
-        match self.read_marker(true) {
+        let since = self.succeeded.load(Ordering::Relaxed);
+        match self.read_marker(true, since) {
             Marker::Unreadable(e) => {
                 self.update(|h| {
                     h.last_error = Some(failure(&e, false));
                     h.confirming = true;
                 });
                 std::thread::sleep(self.opts.confirm_after);
-                match self.read_marker(true) {
+                // 从开始确认算起有别的调用做成了的，也不算没有回应。
+                match self.read_marker(true, since) {
                     Marker::Unreadable(e) => self.go_offline(&e),
                     m => self.settle(m),
                 }
@@ -336,7 +346,8 @@ impl Shared {
     ///
     /// 不因此回到在线，那要用户上线。以后要是改成自动上线，就从这里触发，只有这一处。
     fn probe(self: &Arc<Self>, from_device: bool) {
-        let reachable = match self.read_marker(from_device) {
+        let since = self.succeeded.load(Ordering::Relaxed);
+        let reachable = match self.read_marker(from_device, since) {
             Marker::Own => true,
             Marker::Foreign | Marker::Unreadable(_) => false,
             Marker::Unknown(_) => return,
@@ -365,7 +376,10 @@ impl Shared {
     /// 读一次身份标记，最多等 `marker_timeout`。已经有一次在读时等它的结果。`from_device`：从设备
     /// 上读，不用系统的缓存（见 [`ObjectStore::identity_from_device`]）；正在读的那一次可能来自缓存
     /// 时，等它读完再另读一次。
-    fn read_marker(self: &Arc<Self>, from_device: bool) -> Marker {
+    ///
+    /// 等不到时，别的读写删从 `since`（那时的 `succeeded`）之后又做成过的，盘只是忙不过来，不算读不到；
+    /// 查空间不算，它不访问设备也能成功。
+    fn read_marker(self: &Arc<Self>, from_device: bool, since: u64) -> Marker {
         let deadline = Instant::now() + self.opts.marker_timeout;
         let left = || deadline.saturating_duration_since(Instant::now());
         let (mut r, _) = self
@@ -407,10 +421,17 @@ impl Shared {
             .unwrap();
         match &r.last {
             Some(m) if r.done >= want => m.clone(),
-            _ => Marker::Unreadable(StorageError::Transient(format!(
-                "读身份标记超过 {} 秒没有回应",
-                self.opts.marker_timeout.as_secs()
-            ))),
+            _ => {
+                let late = StorageError::Transient(format!(
+                    "读身份标记超过 {} 秒没有回应",
+                    self.opts.marker_timeout.as_secs()
+                ));
+                if self.succeeded.load(Ordering::Relaxed) == since {
+                    Marker::Unreadable(late)
+                } else {
+                    Marker::Unknown(late)
+                }
+            }
         }
     }
 
@@ -468,10 +489,13 @@ impl Shared {
         if !self.health.online() {
             return Err(StorageError::Unavailable);
         }
-        let r = match self.read_marker(from_device) {
+        let since = self.succeeded.load(Ordering::Relaxed);
+        let r = match self.read_marker(from_device, since) {
             Marker::Own => return Ok(Some(self.id)),
             Marker::Foreign => Err(StorageError::IdentityMismatch),
-            Marker::Unreadable(e) | Marker::Unknown(e) => Err(e),
+            Marker::Unreadable(e) => Err(e),
+            // 没读到照实说，但不算它的错。
+            Marker::Unknown(e) => return Err(e),
         };
         self.record(&r, false);
         r
@@ -806,6 +830,44 @@ mod tests {
                 m.health().offline()
             });
             assert!(m.stuck());
+            drop(held);
+        });
+    }
+
+    /// 盘健康、只是忙不过来：读身份标记一直超时，别的读写照样成功。
+    #[test]
+    fn a_busy_location_with_a_slow_marker_stays_online_while_other_calls_succeed() {
+        let (m, c) = managed(ManagedOptions {
+            marker_timeout: Duration::from_millis(300),
+            ..Default::default()
+        });
+        m.put(oid(1), b"x").unwrap();
+        let held = c.hold_until_dropped(Op::Identity);
+        let busy = Mutex::new(());
+        std::thread::scope(|s| {
+            // 拿着它的时候一直有别的读写；测试中途失败也会放开。
+            let working = busy.lock().unwrap();
+            s.spawn(|| {
+                while matches!(busy.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                    let _ = m.get(oid(1));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            // 定期核对一次次超时，又有几次读出错、要确认是不是离线了：都不判定离线。
+            for _ in 0..5 {
+                m.check();
+                c.fail_next(Op::Get, StorageError::Transient("x".into()), 3);
+            }
+            wait_until("确认完了", || !m.0.confirming.load(Ordering::SeqCst));
+            assert!(!m.health().offline());
+            assert!(m.identity().is_err(), "没有读到标记，照实说");
+            assert!(m.health().online());
+            // 别的调用也不再成功：照常判定离线。
+            drop(working);
+            wait_until("判定离线", || {
+                m.check();
+                m.health().offline()
+            });
             drop(held);
         });
     }
