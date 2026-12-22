@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::data::{DataError, DataLayer};
 use crate::meta::Meta;
-use crate::placement::{DesiredState, ObservedState};
+use crate::placement::{DesiredState, LocationInfo, ObservedState};
 use crate::recovery::{self, TempFile};
 use crate::storage::{ObjectStore, StorageError};
 
@@ -526,7 +526,10 @@ fn temp_file(meta: &Meta) -> TempFile {
 
 /// 取一份快照，放到所有能接收新数据的存储位置，读回核对，再清理各存储位置上更早的快照。
 /// 每处理一个存储位置之前调用 `progress(已处理的个数, 总数)`，返回假时停下（已经放好的留着）。
-/// 结果记进元数据库。一份也没放成时返回错误（结果照样记下）。
+/// 结果记进元数据库。一份也没放成时返回错误（结果照样记下；还没有存储位置时不记：不是做了没成，
+/// 记下会推迟添加之后的第一次）。
+///
+/// 先看有没有存储位置能放、元数据库所在的盘放不放得下临时文件，再取：没有地方放时不白取一份。
 pub fn take(
     layer: &DataLayer,
     progress: &mut dyn FnMut(usize, usize) -> bool,
@@ -543,7 +546,9 @@ pub fn take(
     };
     let mut locations = layer.location_view();
     if locations.is_empty() {
-        return fail(report, "还没有存储位置".into());
+        return Err(DataError::Invalid(
+            "还没有存储位置，元数据库快照没有地方放：先添加存储位置".into(),
+        ));
     }
     locations.sort_by(|a, b| a.name.cmp(&b.name));
     let fs_id = match meta.fs_id() {
@@ -551,6 +556,25 @@ pub fn take(
         Err(e) => return fail(report, e.to_string()),
     };
     let (keep, _) = keep(meta)?;
+    let total = locations.len();
+    let refused: Vec<Option<String>> = locations.iter().map(|l| cannot_take(layer, l, 0)).collect();
+    if refused.iter().all(Option::is_some) {
+        for (l, why) in locations.iter().zip(refused) {
+            report
+                .skipped
+                .push((l.name.clone(), why.unwrap_or_default()));
+        }
+        record(meta, &report);
+        return Err(DataError::Invalid(report.message()));
+    }
+    if !progress(0, total) {
+        report.cancelled = true;
+        record(meta, &report);
+        return Ok(report);
+    }
+    if let Err(e) = room_for_copy(layer, &locations) {
+        return fail(report, e);
+    }
     // 先记下序号再取：快照里的序号就是它自己的，从它恢复之后接着往下排。
     let seq = match next_seq(meta) {
         Ok(n) => n,
@@ -573,26 +597,12 @@ pub fn take(
     };
     report.name = name.format();
     report.size = size;
-    let total = locations.len();
     for (i, l) in locations.iter().enumerate() {
         if !progress(i, total) {
             report.cancelled = true;
             break;
         }
-        let skip = match (l.desired, l.observed) {
-            (DesiredState::ReadOnly, _) => Some("只读".to_string()),
-            (DesiredState::Offline, _) => Some("下线".to_string()),
-            (DesiredState::Drained, _) => Some("排空中".to_string()),
-            (DesiredState::Enabled, ObservedState::Online) => match l.free {
-                Some(free) if free <= l.reserve.saturating_add(size) => Some(if l.reserve > 0 {
-                    "放下快照之后可用空间会不高于保留空间".to_string()
-                } else {
-                    "空间不够".to_string()
-                }),
-                _ => None,
-            },
-            (DesiredState::Enabled, _) => Some("离线".to_string()),
-        };
+        let skip = cannot_take(layer, l, size);
         if let Some(why) = skip {
             report.skipped.push((l.name.clone(), why));
             continue;
@@ -627,6 +637,70 @@ pub fn take(
     } else {
         Err(DataError::Invalid(report.message()))
     }
+}
+
+/// 这个存储位置不能放 `size` 字节的快照的原因；能放是 `None`。
+fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String> {
+    let why = match (l.desired, l.observed) {
+        (DesiredState::ReadOnly, _) => "只读",
+        (DesiredState::Offline, _) => "下线",
+        (DesiredState::Drained, _) => "排空中",
+        (DesiredState::Enabled, ObservedState::Online) if layer.store_of(l.id).is_none() => {
+            "没有接入"
+        }
+        (DesiredState::Enabled, ObservedState::Online) => match l.free {
+            Some(free) if free <= l.reserve.saturating_add(size) => {
+                if l.reserve > 0 {
+                    "放下快照之后可用空间会不高于保留空间"
+                } else {
+                    "空间不够"
+                }
+            }
+            _ => return None,
+        },
+        (DesiredState::Enabled, _) => "离线",
+    };
+    Some(why.into())
+}
+
+/// 元数据库所在的盘放不放得下取快照的临时文件。这个盘上也有存储位置时，不占它的保留空间（有几个时
+/// 按最小的，和报告可用空间时一样）。查不出来时当作放得下。
+fn room_for_copy(layer: &DataLayer, locations: &[LocationInfo]) -> Result<(), String> {
+    let meta = layer.meta();
+    let dir = match meta.path() {
+        Some(p) => p.parent().filter(|d| !d.as_os_str().is_empty()),
+        None => return Ok(()),
+    };
+    let disk = crate::storage::local::disk_of(dir.unwrap_or(Path::new(".")));
+    let (Ok((filesystem, free)), Ok(size)) = (disk, meta.size()) else {
+        return Ok(());
+    };
+    let reserve = locations
+        .iter()
+        .filter(|_| filesystem.is_some())
+        .filter(|l| {
+            layer
+                .store_of(l.id)
+                .and_then(|s| s.stat().ok())
+                .is_some_and(|st| st.filesystem == filesystem)
+        })
+        .map(|l| l.reserve)
+        .min()
+        .unwrap_or(0);
+    if free > reserve.saturating_add(size) {
+        return Ok(());
+    }
+    let text = crate::reserve::size_text;
+    Err(format!(
+        "元数据库所在的盘空间不够：取快照要先在它旁边放一份临时的拷贝（约 {}），现在可用 {}{}",
+        text(size),
+        text(free),
+        if reserve > 0 {
+            format!("，其中 {} 是保留空间", text(reserve))
+        } else {
+            String::new()
+        }
+    ))
 }
 
 /// 把快照放进一个存储位置的快照区并读回核对；核对不对就删掉它。

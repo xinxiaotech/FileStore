@@ -141,6 +141,7 @@ pub(crate) fn start_daemon(
 ) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
     let lock = DaemonLock::acquire(&o.db_path)?;
+    filestore_core::recovery::clean_leftovers(&o.db_path);
     eprintln!(
         "元数据库：{}（记录文件名、目录和文件在哪些存储位置；会定期把快照放到各存储位置，见 filestore metadata snapshots，另外也可以备份到别处：filestore metadata backup）",
         o.db_path.display()

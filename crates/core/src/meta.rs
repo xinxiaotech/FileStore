@@ -435,8 +435,12 @@ impl Meta {
                     self.with(|c| Ok(c.execute("VACUUM INTO ?1", [target])?))?;
                 }
             }
-            let out =
-                Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let out = Connection::open(dest)?;
+            // 取快照的这个任务自己还在进行：不留在快照里，否则恢复出来总说它“被中断”。
+            out.execute(
+                "DELETE FROM task_record WHERE outcome IS NULL AND kind = 'snapshot'",
+                [],
+            )?;
             let check: String = out.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             if check != "ok" {
                 return Err(DataError::Meta(format!("快照没有通过完整性检查：{check}")));
@@ -447,6 +451,15 @@ impl Meta {
             let _ = std::fs::remove_file(dest);
         }
         result
+    }
+
+    /// 元数据库现在有多大（页数乘页大小）：取快照的临时文件最多这么大。
+    pub(crate) fn size(&self) -> Result<u64, DataError> {
+        self.with(|c| {
+            let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let page: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            Ok((pages * page) as u64)
+        })
     }
 
     /// 元数据库文件的路径；内存里的是 `None`。

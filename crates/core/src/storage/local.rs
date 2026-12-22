@@ -143,6 +143,11 @@ mod sys {
 pub(crate) use sys::sync_dir;
 use sys::{Private, device_of};
 
+/// `path` 所在的文件系统的标识（同 [`Stat::filesystem`]）和可用空间。
+pub(crate) fn disk_of(path: &Path) -> io::Result<(Option<u64>, u64)> {
+    Ok((sys::filesystem_of(path), sys::space(path)?.1))
+}
+
 fn default_limits() -> Limits {
     Limits {
         min: 0,

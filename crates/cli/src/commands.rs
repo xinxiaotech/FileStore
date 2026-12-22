@@ -79,6 +79,13 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             要自动挂载，请先启动 serve（或另一个 mount），再用 mount --auto-mount 请它挂载"
             .into());
     }
+    // 上次取快照中途退出留下的临时文件：独占得了锁才清，说明没有别的进程在用。
+    if let (Command::Metadata(MetadataCommand::Snapshot { .. }), Some(db)) = (&cli.command, &cli.db)
+        && db.exists()
+        && let Ok(_lock) = DaemonLock::acquire(db)
+    {
+        filestore_core::recovery::clean_leftovers(db);
+    }
     let _guard = match &cli.db {
         Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
         _ => None,
@@ -723,7 +730,9 @@ fn lock_for_recovery(target: &std::path::Path) -> Result<DaemonLock, Failure> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
     }
-    DaemonLock::acquire(target)
+    let lock = DaemonLock::acquire(target)?;
+    filestore_core::recovery::clean_leftovers(target);
+    Ok(lock)
 }
 
 /// `metadata recover`：元数据库丢失时，从存储位置目录里的快照恢复成 `--db` 指定的新元数据库。

@@ -59,6 +59,42 @@ impl TempFile {
     }
 }
 
+/// 清掉崩溃时留在元数据库 `db` 旁边的、取快照和恢复用的临时文件（和 SQLite 在它们旁边放的），返回
+/// 清掉的个数。只认自己起的名字。只能在独占着常驻进程的锁时调用：没有别的进程正在用它们。
+pub fn clean_leftovers(db: &Path) -> usize {
+    let dir = db.parent().filter(|p| !p.as_os_str().is_empty());
+    let (Some(name), Ok(entries)) = (
+        db.file_name().and_then(|n| n.to_str()),
+        std::fs::read_dir(dir.unwrap_or(Path::new("."))),
+    ) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| is_leftover(name, n))
+                && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
+
+fn is_leftover(db: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(db).and_then(|r| r.strip_prefix('.')) else {
+        return false;
+    };
+    let Some(tag) = ["snapshot-", "recover-"]
+        .iter()
+        .find_map(|p| rest.strip_prefix(p))
+    else {
+        return false;
+    };
+    let tag = SIDECARS
+        .iter()
+        .find_map(|s| tag.strip_suffix(s))
+        .unwrap_or(tag);
+    tag.len() == 12 && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -423,6 +459,32 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
         }
+    }
+
+    #[test]
+    fn only_our_own_leftovers_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = [
+            "fs.db.snapshot-0123456789ab",
+            "fs.db.snapshot-0123456789ab-journal",
+            "fs.db.recover-ba9876543210",
+            "fs.db.recover-ba9876543210-wal",
+        ];
+        let theirs = [
+            "fs.db",
+            "fs.db-wal",
+            "fs.db.daemon",
+            "fs.db.snapshot-mine",
+            "fs.db.snapshot-0123456789ab.bak",
+            "fs.db.snapshot-0123456789AB",
+            "other.db.snapshot-0123456789ab",
+        ];
+        for n in ours.iter().chain(&theirs) {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        assert_eq!(clean_leftovers(&dir.path().join("fs.db")), ours.len());
+        assert!(ours.iter().all(|n| !dir.path().join(n).exists()));
+        assert!(theirs.iter().all(|n| dir.path().join(n).exists()));
     }
 
     #[test]

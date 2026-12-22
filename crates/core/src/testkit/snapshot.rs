@@ -575,3 +575,52 @@ fn target_errors_and_newer_versions_stop_the_recovery() {
     snapshot::recover(&from, None, Some(&old.name), &target).unwrap();
     Meta::open(&target).unwrap();
 }
+
+/// 没有存储位置能放时不取临时的拷贝，原因照样记下；还没有存储位置时连记录也没有，不推迟第一次。
+#[test]
+fn nothing_is_copied_when_no_location_can_take_it() {
+    let r = rig(1);
+    r.view.0.lock().unwrap()[0].desired = DesiredState::ReadOnly;
+    let e = take(&r).unwrap_err().to_string();
+    assert!(e.contains("l0（只读）"), "{e}");
+    let (last, _) = snapshot::last(&r.meta).unwrap();
+    assert!(last.unwrap().name.is_empty());
+    assert!(
+        r.meta.get_param("snapshot_seq").unwrap().is_none(),
+        "没有取"
+    );
+
+    let r = rig(0);
+    let e = take(&r).unwrap_err().to_string();
+    assert!(e.contains("还没有存储位置"), "{e}");
+    assert!(snapshot::last(&r.meta).unwrap().0.is_none());
+    assert_eq!(snapshot::next_at(&r.meta).unwrap(), Some(0));
+}
+
+/// 快照是在“元数据库快照”这个任务里取的，里面不带着它自己没做完的记录。
+#[test]
+fn the_snapshot_does_not_contain_its_own_unfinished_task() {
+    let r = rig(1);
+    let tasks = crate::tasks::Tasks::open(r.meta.clone()).unwrap();
+    tasks
+        .run(
+            &r.layer,
+            crate::tasks::Kind::Snapshot,
+            crate::tasks::Origin::Manual,
+        )
+        .unwrap()
+        .unwrap();
+    let target = r.db.with_file_name("back.db");
+    let from = [Source {
+        label: "l0".into(),
+        store: r.stores[0].clone(),
+    }];
+    snapshot::recover(&from, None, None, &target).unwrap();
+    let back = Arc::new(Meta::open(&target).unwrap());
+    assert!(
+        crate::tasks::Tasks::open(back)
+            .unwrap()
+            .finished()
+            .is_empty()
+    );
+}
