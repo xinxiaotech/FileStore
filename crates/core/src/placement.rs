@@ -419,6 +419,11 @@ impl LocationInfo {
         self
     }
 
+    /// 条目匹配存储位置时算不算它：排空中的不算。
+    pub fn participates(&self) -> bool {
+        self.desired != DesiredState::Drained
+    }
+
     /// 能接受新写入：期望状态是启用、在线、可用空间高于保留空间（不知道可用空间时算有）。
     pub fn writable(&self) -> bool {
         self.desired == DesiredState::Enabled
@@ -704,7 +709,7 @@ fn plan_with(
     for (ri, req) in policy.expected_placement.iter().enumerate() {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (li, loc) in locations.iter().enumerate() {
-            if loc.desired == DesiredState::Drained || !req.selector.matches(loc) {
+            if !loc.participates() || !req.selector.matches(loc) {
                 continue;
             }
             let key = match &req.spread_by {
@@ -889,7 +894,7 @@ pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
         .iter()
         .cloned()
         .map(|mut l| {
-            if l.desired != DesiredState::Drained {
+            if l.participates() {
                 l.desired = DesiredState::Enabled;
             }
             l.observed = ObservedState::Online;

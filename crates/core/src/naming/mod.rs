@@ -9,6 +9,7 @@ mod ops;
 pub mod path;
 mod policy;
 mod rules;
+pub(crate) use rules::dir_path;
 mod tags;
 
 use std::collections::HashMap;

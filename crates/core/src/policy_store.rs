@@ -1249,7 +1249,7 @@ pub fn fallback(meta: &Meta) -> Result<Option<Selector>, DataError> {
     meta.with(|c| load_fallback(c))
 }
 
-fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
+pub(crate) fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
     Ok(c.query_row(
         "SELECT value FROM param WHERE key=?1",
         params![FALLBACK_KEY],

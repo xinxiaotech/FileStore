@@ -319,7 +319,7 @@ fn unwritable(ids: &BTreeSet<LocationId>, locations: &[LocationInfo]) -> Vec<Str
 }
 
 /// 同样的存储位置，离线、下线的都读得到之后的视图。下线的当作只读：读得到，但不往那里放。
-fn reachable(locations: &[LocationInfo]) -> Vec<LocationInfo> {
+pub(crate) fn reachable(locations: &[LocationInfo]) -> Vec<LocationInfo> {
     locations
         .iter()
         .cloned()

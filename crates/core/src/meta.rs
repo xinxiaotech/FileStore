@@ -378,6 +378,16 @@ pub struct Meta {
     file: Option<(u64, u64)>,
 }
 
+/// 给正在使用的元数据库另开一个只读连接。
+fn open_read_only(path: &Path) -> Result<Connection, DataError> {
+    let c = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.busy_timeout(std::time::Duration::from_secs(30))?;
+    Ok(c)
+}
+
 /// 路径上的文件是哪一个：设备号和 inode 号。Windows 上拿不到，也删不掉正开着的文件。
 fn file_id(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -447,12 +457,7 @@ impl Meta {
                 .ok_or_else(|| DataError::Meta(format!("路径不是 UTF-8：{}", dest.display())))?;
             match &self.path {
                 Some(path) if !self.detached() => {
-                    let c = Connection::open_with_flags(
-                        path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                    )?;
-                    c.busy_timeout(std::time::Duration::from_secs(30))?;
+                    let c = open_read_only(path)?;
                     c.execute("VACUUM INTO ?1", [target])?;
                 }
                 _ => {
@@ -577,6 +582,25 @@ impl Meta {
     ) -> Result<T, DataError> {
         let mut conn: MutexGuard<'_, Connection> = self.conn.lock().unwrap();
         f(&mut conn)
+    }
+
+    /// 在一个读事务里做一段可能要花些时间的只读的事：从头到尾看到的是同一个时刻的内容。文件里的
+    /// 元数据库另开一个只读连接，期间别的操作照常；内存里的和文件已经不在原处的只能在写连接上做，
+    /// 期间别的操作等着。
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        match &self.path {
+            Some(path) if !self.detached() => {
+                let mut c = open_read_only(path)?;
+                // 从头读到尾要在表和索引之间来回跳，默认的 2 MiB 缓存装不下。
+                c.execute_batch("PRAGMA cache_size=-131072")?;
+                let tx = c.transaction()?;
+                f(&tx)
+            }
+            _ => self.with(|c| f(c)),
+        }
     }
 
     /// 写入创建文件系统时定下、之后不可改的参数。已经写过则返回错误。

@@ -284,8 +284,8 @@ pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
     })?)
 }
 
-/// 整体替换一个存储位置的标签。
-pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
+/// 存储位置标签写得对不对：预览和保存用同一套核对。
+pub(crate) fn check_tags(tags: &Tags) -> Result<(), ControlError> {
     if tags
         .iter()
         .any(|(k, v)| k.is_empty() || k.contains(['=', '\n']) || v.contains('\n'))
@@ -294,6 +294,12 @@ pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError
             "标签的键不能为空，不能含 = 或换行，值不能含换行".into(),
         ));
     }
+    Ok(())
+}
+
+/// 整体替换一个存储位置的标签。
+pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
+    check_tags(tags)?;
     let id = find_by_name(meta, name)?;
     let text: String = tags.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     meta.with(|c| {

@@ -2,6 +2,7 @@
 
 pub mod data_layer;
 mod fallback;
+mod location_preview;
 pub mod multi_location;
 pub mod naming;
 pub mod object_store;

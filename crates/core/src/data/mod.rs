@@ -873,6 +873,15 @@ impl DataLayer {
             .collect()
     }
 
+    /// 已接入的存储位置各在哪个底层文件系统上：同一个上的几个共用可用空间。驱动给不出的不在里面。
+    pub(crate) fn filesystems(&self) -> Vec<(LocationId, u64)> {
+        let stores = self.stores.read().unwrap().clone();
+        stores
+            .iter()
+            .filter_map(|(id, s)| Some((*id, s.stat().ok()?.filesystem?)))
+            .collect()
+    }
+
     // ---- 内部 ----
 
     /// 一个已接入的存储位置的实例（元数据库快照要用）。
@@ -951,7 +960,7 @@ impl DataLayer {
 
     /// 当前存储位置视图；没有接入（没有 store）的算离线：那里的副本仍算数、只是暂时读不到，
     /// 也不往那里放新副本。
-    fn view(&self) -> Vec<LocationInfo> {
+    pub(crate) fn view(&self) -> Vec<LocationInfo> {
         self.view
             .locations()
             .into_iter()
@@ -1711,7 +1720,7 @@ pub struct ReclaimReport {
 }
 
 /// 一份副本：所在存储位置，以及它现在是不是带有效期的缓存副本。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Replica {
     pub loc: LocationId,
     pub cache: bool,
@@ -1726,7 +1735,7 @@ pub(crate) struct Replica {
 ///
 /// 被隔离的副本不满足预期位置的条目、不算进保底份数、读取不用；但它的文件还占着那个存储
 /// 位置上这个 object 的名字，所以那里不能再放一份，直到用户删掉它。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct ObjectReplicas {
     /// 算数的副本（没有被隔离的）。
     pub counted: Vec<Replica>,
