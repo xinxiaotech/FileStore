@@ -862,6 +862,12 @@ impl DataLayer {
             .map(|(_, s)| s.clone())
     }
 
+    /// 这个存储位置现在交给数据层使用了没有。
+    #[cfg(test)]
+    pub(crate) fn has_store(&self, id: LocationId) -> bool {
+        self.store(id).is_some()
+    }
+
     /// 不再使用一个存储位置。进行中的读写已经拿到的句柄不受影响。
     pub fn detach(&self, id: LocationId) {
         self.stores.write().unwrap().retain(|(i, _)| *i != id);

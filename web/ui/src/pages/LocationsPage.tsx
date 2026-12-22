@@ -121,7 +121,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     try {
       const { already, desired } = await bringOnline(l.name)
       if (already) notify('ok', `“${l.name}”本来就在线。`)
-      else if (l.desired === 'offline') notify('ok', `“${l.name}”已上线：身份标记核对一致，${desired === 'read-only' ? '回到下线之前的只读' : '恢复启用'}。`)
+      else if (l.desired === 'offline') notify('ok', `“${l.name}”已上线：身份标记核对一致，${desired === 'read-only' ? '回到下线之前的只读' : desired === 'drained' ? '这期间它改成了排空，开始排空' : '恢复启用'}。`)
       else notify('ok', `“${l.name}”已上线：身份标记核对一致，恢复使用。`)
       show(null)
     } catch (e) {

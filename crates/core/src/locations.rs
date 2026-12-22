@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::clock::Clock;
 use crate::data::DataError;
@@ -400,18 +400,38 @@ pub fn drain(meta: &Meta, name: &str, fallback: bool) -> Result<(), ControlError
 /// 取消排空：回到排空之前的期望状态（启用或只读），返回它。已经搬走的数据不再搬回。
 /// 不在排空的存储位置报错。
 pub fn cancel_drain(meta: &Meta, name: &str) -> Result<DesiredState, ControlError> {
+    let id = find_by_name(meta, name)?;
+    if let Some(back) = resume(meta, id, DesiredState::Drained)? {
+        return Ok(back);
+    }
     let rec = list(meta)?
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
-    if rec.desired != DesiredState::Drained {
-        return Err(ControlError(format!(
-            "{name} 没有在排空（期望状态是 {}）",
-            desired_name(rec.desired)
-        )));
-    }
-    set_desired(meta, name, rec.resume_desired)?;
-    Ok(rec.resume_desired)
+    Err(ControlError(format!(
+        "{name} 没有在排空（期望状态是 {}）",
+        desired_name(rec.desired)
+    )))
+}
+
+/// 期望状态现在还是 `from`（下线或排空）时，改回到它之前的（启用或只读），返回改成了哪个；
+/// 已经不是 `from` 时不动，返回 `None`。看和改是同一条语句，不会盖掉这之间用户改的。
+fn resume(
+    meta: &Meta,
+    id: LocationId,
+    from: DesiredState,
+) -> Result<Option<DesiredState>, ControlError> {
+    let back: Option<String> = meta.with(|c| {
+        Ok(c.query_row(
+            "UPDATE location SET drain_fallback=NULL, resume_desired=NULL,
+               desired = CASE resume_desired WHEN 'read-only' THEN 'read-only' ELSE 'enabled' END
+             WHERE location_id=?1 AND desired=?2 RETURNING desired",
+            params![id.0.as_slice(), desired_name(from)],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })?;
+    Ok(back.as_deref().and_then(parse_desired))
 }
 
 /// 期望状态和排空时用不用备用存储位置一起写：后者只在排空时记下，改成别的期望状态就清掉。
@@ -699,7 +719,10 @@ impl LiveLocations {
         }
         let store = attach_one(&rec, drivers).map_err(|e| e.to_string())?;
         self.put_attached(layer, rec.id, store);
-        Ok(())
+        self.still_wanted(rec.id).map(drop).map_err(|e| {
+            self.close(layer, rec.id);
+            e.to_string()
+        })
     }
 
     /// 接入成功的存储位置交给数据层和视图。
@@ -804,7 +827,7 @@ impl LiveLocations {
     ///
     /// 已经接入、在线（重新读一次身份标记确认）、期望状态不是下线的，什么也不做。离线的（判定离线，或者启动时、上次上线
     /// 时没接入）先关掉原来的实例再重新接入；期望状态是下线的，接入成功后回到下线之前的期望状态
-    /// （启用或只读）。接入失败时
+    /// （启用或只读）。接入期间用户改了期望状态或移除了它的，以用户的为准。接入失败时
     /// 它保持离线（没有接入），原因留给视图。
     pub fn bring_online(
         &self,
@@ -855,19 +878,38 @@ impl LiveLocations {
                 return Err(err);
             }
         };
-        let desired = if rec.desired == DesiredState::Offline {
-            rec.resume_desired
-        } else {
-            rec.desired
-        };
+        // 接入要花时间，这期间用户可能改了期望状态、或者移除了它：以用户新做的为准。
+        // 交给数据层之前看一次，之后再看一次（这两步之间也可能改）。
         if rec.desired == DesiredState::Offline
-            && let Err(e) = set_desired(&self.meta, name, desired)
+            && let Err(e) = resume(&self.meta, id, DesiredState::Offline)
         {
             let _ = store.close();
-            return Err(OnlineError::Failed(e.0));
+            return Err(OnlineError::Failed(e.to_string()));
         }
-        self.put_attached(layer, rec.id, store);
-        Ok(BroughtOnline::Online(desired))
+        if let Err(e) = self.still_wanted(id) {
+            let _ = store.close();
+            return Err(e);
+        }
+        self.put_attached(layer, id, store);
+        match self.still_wanted(id) {
+            Ok(desired) => Ok(BroughtOnline::Online(desired)),
+            Err(e) => {
+                self.close(layer, id);
+                Err(e)
+            }
+        }
+    }
+
+    /// 正在接入的存储位置现在的期望状态；接入期间它被移除了、或者被改成了下线，就不该再接入。
+    fn still_wanted(&self, id: LocationId) -> Result<DesiredState, OnlineError> {
+        let now = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
+        match now.iter().find(|r| r.id == id).map(|r| r.desired) {
+            Some(DesiredState::Offline) => Err(OnlineError::Failed(
+                "接入期间它的期望状态改成了下线，没有接入".into(),
+            )),
+            Some(desired) => Ok(desired),
+            None => Err(OnlineError::Failed("接入期间它被移除了".into())),
+        }
     }
 
     pub fn invalidate(&self) {
@@ -1688,6 +1730,55 @@ mod tests {
             Err(crate::storage::StorageError::Unavailable)
         );
         live.managed()[0].put(id, b"x").unwrap();
+    }
+
+    /// 上线 a，趁它在读身份标记时做 `meanwhile`，返回上线的结果。
+    fn online_while(r: &Rig, meanwhile: impl FnOnce()) -> Result<BroughtOnline, OnlineError> {
+        use crate::storage::memory::Op;
+        let a = r.mem.control("a").unwrap();
+        a.hold(Op::Identity);
+        std::thread::scope(|s| {
+            let online = s.spawn(|| r.live.bring_online(&r.layer, &r.drivers, "a"));
+            a.wait_held(1);
+            meanwhile();
+            a.release(Op::Identity);
+            online.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_choice_made_while_bringing_online_is_kept() {
+        let r = rig();
+        let ida = r.id("a");
+        let attached = || r.live.health_of(ida).is_some() || r.layer.has_store(ida);
+        let desired = || list(&r.meta).unwrap()[0].desired;
+        // 下线的，上线期间用户改成了排空：接入它，期望状态仍是排空。
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        r.live.release_taken_offline(&r.layer);
+        assert_eq!(
+            online_while(&r, || drain(&r.meta, "a", false).unwrap()),
+            Ok(BroughtOnline::Online(DesiredState::Drained))
+        );
+        assert_eq!(desired(), DesiredState::Drained);
+        assert!(!list(&r.meta).unwrap()[0].drain_fallback);
+        assert!(attached());
+        // 离线的，上线期间用户把它下线了：不接入。
+        r.live.close(&r.layer, ida);
+        let err = online_while(&r, || {
+            set_desired(&r.meta, "a", DesiredState::Offline).unwrap()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("下线"), "{err}");
+        assert_eq!(desired(), DesiredState::Offline);
+        assert!(!attached());
+        // 上线期间它被移除了：不留下接入着的实例。
+        let err = online_while(&r, || {
+            remove(&r.meta, "a", true).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("移除"), "{err}");
+        assert!(!attached());
+        assert_eq!(list(&r.meta).unwrap().len(), 1);
     }
 
     #[test]
