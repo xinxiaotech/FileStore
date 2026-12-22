@@ -330,3 +330,59 @@ fn a_driver_that_does_not_answer_holds_up_neither_the_start_nor_ctrl_c() {
     let took = interrupt(r.serve.as_mut().unwrap());
     assert!(took < Duration::from_secs(40), "{took:?}");
 }
+
+/// 测试中途按 Ctrl-C：写下的都删掉；连按两次说清楚留下了什么。
+#[cfg(unix)]
+#[test]
+fn interrupting_a_test_cleans_up_or_says_what_is_left() {
+    let Some(python) = python() else { return };
+    let r = Rig::new(python);
+    let place = r.dir.path().join("place");
+    // 写得很慢，好在写到一半时打断；读标记也慢，清理要花一会儿。
+    let program = r.config().join("drivers/example-dir/driver.py");
+    let text = std::fs::read_to_string(&program).unwrap();
+    let slow = text.replace(
+        "def op_put(request, body):\n",
+        "def op_put(request, body):\n    import time; time.sleep(5)\n",
+    );
+    assert_ne!(text, slow);
+    std::fs::write(&program, slow).unwrap();
+    r.ok(&["driver", "enable", "example-dir", "--yes"]);
+    let path = format!("path={}", place.display());
+    let run = |times: u32| {
+        let child = r
+            .command(&["driver", "test", "example-dir", "-c", &path])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        let marked = || {
+            let dirs = std::fs::read_dir(&place).into_iter().flatten().flatten();
+            dirs.into_iter()
+                .any(|d| d.path().join(".location").exists())
+        };
+        while !marked() {
+            assert!(begun.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..times {
+            let sent = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+            assert!(sent.unwrap().success());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let said = run(1);
+    assert!(said.contains("写下的都删掉了"), "{said}");
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+
+    let said = run(2);
+    let left = std::fs::read_dir(&place).unwrap().next().unwrap().unwrap();
+    assert!(said.contains(left.path().to_str().unwrap()), "{said}");
+}

@@ -2,7 +2,8 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use clap::Subcommand;
 use filestore_core::locations;
@@ -231,13 +232,27 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
         }
         None => println!("驱动没有说哪个配置项是目录（test_subdir），直接在给出的地方测试"),
     }
+    let place = m.settings.iter().find(|s| s.test_subdir);
+    let place = place.and_then(|s| config.get(&s.key)).map(str::to_string);
+    let running = Arc::new(Running {
+        stopped: AtomicBool::new(false),
+        last: Mutex::new(Weak::new()),
+        left: Mutex::default(),
+        place,
+    });
+    let r = running.clone();
+    ctrlc::set_handler(move || r.interrupted()).map_err(|e| e.to_string())?;
     let good = contract::run(
         &contract::Subject::<ExternalStore> {
-            open: &|| driver.open_store(&config).map(Arc::new),
+            open: &|| {
+                let s = Arc::new(driver.open_store(&config)?);
+                *running.last.lock().unwrap() = Arc::downgrade(&s);
+                Ok(s)
+            },
             crash: Some(ExternalStore::crash),
             claim: Some(ExternalStore::claim_unchecked),
-            stopped: &|| false,
-            left: &Mutex::default(),
+            stopped: &|| running.stopped.load(Ordering::SeqCst),
+            left: &running.left,
         },
         big,
         &mut |name, r| match r {
@@ -246,13 +261,70 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
             Err(why) => println!("  不对  {name}：{why}"),
         },
     );
+    let left = running.left_text();
+    if running.stopped.load(Ordering::SeqCst) {
+        return Err(match left {
+            Some(l) => format!("测试没有做完就停下了。{l}"),
+            None => "测试没有做完就停下了；写下的都删掉了".into(),
+        });
+    }
     println!(
         "  没有测  断网：没有通用的办法模拟；断电之后数据还在不在；两台机器同时用同一个存储位置，拦不拦得住"
     );
+    if let Some(l) = left {
+        println!("{l}");
+    }
     if good {
         println!("全部通过");
         Ok(())
     } else {
         Err(format!("驱动 {id} 有不合约定的地方，见上面"))
+    }
+}
+
+/// 正在做的测试，和 Ctrl-C 打断它时要用的。
+struct Running {
+    stopped: AtomicBool,
+    /// 最近打开的实例：打断时结束它的进程，正等着它的调用马上失败。
+    last: Mutex<Weak<ExternalStore>>,
+    left: Mutex<contract::Left>,
+    /// 测试另起的子目录。
+    place: Option<String>,
+}
+
+impl Running {
+    fn interrupted(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            // 第二次：不等清理了。
+            let left = self.left_text();
+            eprintln!("马上退出。{}", left.unwrap_or("什么都没有留下".into()));
+            filestore_core::storage::external::kill_all();
+            std::process::exit(130);
+        }
+        eprintln!("停下，正在删掉测试写下的东西；再按一次 Ctrl-C 马上退出");
+        let last = self.last.lock().unwrap().upgrade();
+        if let Some(s) = last {
+            s.crash();
+        }
+    }
+
+    /// 还留着什么、怎么删；什么都没有留下是 `None`。
+    fn left_text(&self) -> Option<String> {
+        let left = self.left.lock().unwrap();
+        let marker = left.marker?;
+        if let Some(p) = &self.place {
+            return Some(format!(
+                "留下了 {p}，里面全是测试写的，可以整个删掉（内容多半是身份标记和 {} 个 object）",
+                left.objects.len()
+            ));
+        }
+        let mut text = format!(
+            "给出的地方留下了测试写的身份标记（一般是根目录里的 .location，内容是 {marker}），\
+             可能还有下面这些 object，要自己删："
+        );
+        for id in &left.objects {
+            text.push_str(&format!("\n  {id}"));
+        }
+        Some(text)
     }
 }
