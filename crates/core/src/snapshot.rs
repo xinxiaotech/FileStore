@@ -589,7 +589,7 @@ pub fn take(
         record(meta, &report);
         return Ok(report);
     }
-    if let Err(e) = room_for_copy(layer, &locations) {
+    if let Err(e) = room_for_copy(meta) {
         return fail(report, e);
     }
     // 先记下序号再取：快照里的序号就是它自己的，从它恢复之后接着往下排。
@@ -680,42 +680,35 @@ fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String>
     Some(why.into())
 }
 
-/// 元数据库所在的盘放不放得下取快照的临时文件。这个盘上也有存储位置时，不占它的保留空间（有几个时
-/// 按最小的，和报告可用空间时一样）。查不出来时当作放得下。
-fn room_for_copy(layer: &DataLayer, locations: &[LocationInfo]) -> Result<(), String> {
-    let meta = layer.meta();
+/// 取快照的临时拷贝之外至少再留出的空间：拷贝大小的百分之几，和这么多字节，取大的。初值，是推测。
+const MARGIN_PERCENT: u64 = 5;
+const MARGIN_MIN: u64 = 64 * 1024 * 1024;
+
+/// 放一份 `size` 字节的临时拷贝，盘上至少要有多少可用空间。
+fn needed_for_copy(size: u64) -> u64 {
+    size.saturating_add((size / 100 * MARGIN_PERCENT).max(MARGIN_MIN))
+}
+
+/// 元数据库所在的盘放不放得下取快照的临时文件。只看实际的可用空间：这份拷贝很快就删，可以用这个盘上
+/// 存储位置的保留空间，否则盘满到保留空间之后哪里都得不到新的快照。查不出来时当作放得下。
+fn room_for_copy(meta: &Meta) -> Result<(), String> {
     let Some(path) = meta.path() else {
         return Ok(());
     };
-    let disk = crate::storage::local::disk_of(dir_of(path));
-    let (Ok((filesystem, free)), Ok(size)) = (disk, meta.size()) else {
+    let disk = crate::storage::local::disk_free(dir_of(path));
+    let (Ok(free), Ok(size)) = (disk, meta.size()) else {
         return Ok(());
     };
-    let reserve = locations
-        .iter()
-        .filter(|_| filesystem.is_some())
-        .filter(|l| {
-            layer
-                .store_of(l.id)
-                .and_then(|s| s.stat().ok())
-                .is_some_and(|st| st.filesystem == filesystem)
-        })
-        .map(|l| l.reserve)
-        .min()
-        .unwrap_or(0);
-    if free > reserve.saturating_add(size) {
+    let needed = needed_for_copy(size);
+    if free >= needed {
         return Ok(());
     }
     let text = crate::reserve::size_text;
     Err(format!(
-        "元数据库所在的盘空间不够：取快照要先在它旁边放一份临时的拷贝（约 {}），现在可用 {}{}",
+        "元数据库所在的盘空间不够：取快照要先在它旁边放一份临时的拷贝（约 {}），加上余量要有 {} 可用，现在只有 {}",
         text(size),
+        text(needed),
         text(free),
-        if reserve > 0 {
-            format!("，其中 {} 是保留空间", text(reserve))
-        } else {
-            String::new()
-        }
     ))
 }
 
@@ -1083,4 +1076,18 @@ fn fetch(
     )
     .map_err(|e| Target(format!("{}：{e}", tmp.0.display())))?;
     recovery::install(&tmp.0, target).map_err(Target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_temporary_copy_needs_its_size_and_a_small_margin() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(needed_for_copy(0), 64 * MIB);
+        assert_eq!(needed_for_copy(100 * MIB), 164 * MIB);
+        assert_eq!(needed_for_copy(100 * 1024 * MIB), 105 * 1024 * MIB);
+        assert_eq!(needed_for_copy(u64::MAX), u64::MAX);
+    }
 }

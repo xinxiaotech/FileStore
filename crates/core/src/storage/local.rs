@@ -166,9 +166,9 @@ mod sys {
 use sys::{Private, device_of};
 pub(crate) use sys::{rename_new, sync_dir};
 
-/// `path` 所在的文件系统的标识（同 [`Stat::filesystem`]）和可用空间。
-pub(crate) fn disk_of(path: &Path) -> io::Result<(Option<u64>, u64)> {
-    Ok((sys::filesystem_of(path), sys::space(path)?.1))
+/// `path` 所在的盘的可用空间。
+pub(crate) fn disk_free(path: &Path) -> io::Result<u64> {
+    Ok(sys::space(path)?.1)
 }
 
 fn default_limits() -> Limits {

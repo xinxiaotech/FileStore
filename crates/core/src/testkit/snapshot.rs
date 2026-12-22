@@ -589,6 +589,29 @@ fn target_errors_and_newer_versions_stop_the_recovery() {
     Meta::open(&target).unwrap();
 }
 
+/// 元数据库所在的盘触到了保留空间：临时的拷贝可以用保留空间，别的存储位置照样得到快照；这个盘上的
+/// 存储位置自己仍然不放。
+#[test]
+fn the_temporary_copy_may_use_the_reserve_of_the_disk_of_the_database() {
+    let r = rig(1);
+    let full = lid(7);
+    let root = r.db.with_file_name("here");
+    std::fs::create_dir(&root).unwrap();
+    let config = crate::storage::Config::new().with("path", root.to_str().unwrap());
+    let store = crate::storage::Driver::open(&crate::storage::local::LocalDirDriver, &config);
+    let store = store.unwrap();
+    store.init(full).unwrap();
+    let mut info = LocationInfo::new(full, "here");
+    info.free = store.stat().unwrap().free;
+    info.reserve = u64::MAX / 2;
+    assert!(r.layer.attach(full, Arc::from(store)));
+    r.view.0.lock().unwrap().push(info);
+    let rep = take(&r).unwrap();
+    assert_eq!(rep.written, ["l0"]);
+    assert_eq!(rep.skipped.len(), 1);
+    assert!(rep.skipped[0].1.contains("保留空间"), "{:?}", rep.skipped);
+}
+
 /// 没有存储位置能放时不取临时的拷贝，原因照样记下；还没有存储位置时连记录也没有，不推迟第一次。
 #[test]
 fn nothing_is_copied_when_no_location_can_take_it() {
