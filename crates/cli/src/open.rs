@@ -11,7 +11,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::policy_store::StoredFallback;
-use filestore_core::storage::builtin_drivers;
+use filestore_core::storage::{Driver, builtin_drivers};
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
 /// `name` 是文件系统名称，只用来显示，可以不起。
@@ -96,6 +96,15 @@ pub(crate) fn open_layer(db: &Option<PathBuf>, need: Need) -> Result<DataLayer, 
 }
 
 pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failure> {
+    open_with(db, need, &builtin_drivers())
+}
+
+/// 同 [`open_all`]，用给出的驱动（测试用内存里的存储位置）。
+pub(crate) fn open_with(
+    db: &Option<PathBuf>,
+    need: Need,
+    drivers: &[Arc<dyn Driver>],
+) -> Result<Opened, Failure> {
     let meta = open_meta(db, true)?;
     let mut attached = if need == Need::Nothing {
         locations::Attached {
@@ -104,7 +113,7 @@ pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failu
             problems: Vec::new(),
         }
     } else {
-        locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?
+        locations::attach_all(&meta, drivers).map_err(|e| e.to_string())?
     };
     if matches!(need, Need::Data | Need::Daemon) {
         if let Some((name, _)) = attached

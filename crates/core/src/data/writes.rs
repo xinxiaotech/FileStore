@@ -335,6 +335,25 @@ impl Background {
             st = self.idle.wait(st).unwrap();
         }
     }
+
+    /// 同 [`Self::wait_idle`]，但剩下的都在写往 `lost` 的存储位置（离线了，不知道还会不会结束）时
+    /// 不再等，返回它们各写往哪里，一份一个。
+    pub(crate) fn wait_idle_or_lost(&self, lost: impl Fn(LocationId) -> bool) -> Vec<LocationId> {
+        loop {
+            // 问的时候不拿着锁：写完的要用它报告。
+            let left: Vec<LocationId> = {
+                let st = self.state.lock().unwrap();
+                st.writing.iter().map(|(loc, _)| *loc).collect()
+            };
+            if left.iter().all(|l| lost(*l)) {
+                return left;
+            }
+            let st = self.state.lock().unwrap();
+            if !st.writing.is_empty() {
+                drop(self.idle.wait_timeout(st, LOST_POLL).unwrap());
+            }
+        }
+    }
 }
 
 /// 占着的额度，丢弃时归还。和数据放在一起，数据释放时额度一起还。

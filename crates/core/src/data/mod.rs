@@ -1345,6 +1345,12 @@ impl DataLayer {
         self.background.wait_idle();
     }
 
+    /// 同 [`Self::wait_background_writes`]，但剩下的都写往已经离线的存储位置时不再等，返回它们各写往
+    /// 哪里，一份一个。常驻进程停止时用；离线要靠定期的核对看出来，等的时候那些核对要照常做。
+    pub fn wait_background_writes_or_lost(&self) -> Vec<LocationId> {
+        self.background.wait_idle_or_lost(|loc| self.view.lost(loc))
+    }
+
     /// 为回报之后还在写的副本留在内存里的数据的字节数。
     pub fn background_write_bytes(&self) -> u64 {
         self.background.bytes()

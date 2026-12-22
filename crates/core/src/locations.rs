@@ -2155,6 +2155,34 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_background_writes_ends_once_the_rest_is_in_lost_locations() {
+        use crate::storage::memory::Op;
+        let r = rig();
+        let (a, b) = (r.mem.control("a").unwrap(), r.mem.control("b").unwrap());
+        std::thread::scope(|s| {
+            let held = b.hold_until_dropped(Op::Put);
+            for _ in 0..2 {
+                let id = r.layer.create().unwrap();
+                r.layer.write_at(id, 0, b"01234").unwrap();
+                r.layer.flush(id).unwrap();
+            }
+            b.wait_held(2);
+            assert_eq!(a.object_count(), 2);
+            let wait = s.spawn(|| r.layer.wait_background_writes_or_lost());
+            // 只是慢：接着等。
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!wait.is_finished());
+            // 判定离线：不再等，说出是哪里的几份。
+            b.swap_identity(None);
+            r.store("b").check();
+            assert_eq!(wait.join().unwrap(), vec![r.id("b"); 2]);
+            drop(held);
+        });
+        r.layer.wait_background_writes();
+        assert!(r.layer.wait_background_writes_or_lost().is_empty());
+    }
+
+    #[test]
     fn draining_a_location_taken_offline_waits_for_it_to_be_brought_online() {
         use crate::placement::{ReplicaRequirementClause, Selector};
         let r = rig();
