@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::{Condvar, Mutex};
 
 use rusqlite::{Connection, params};
 
@@ -342,34 +343,82 @@ impl LocationPreview {
     }
 }
 
-/// 预览对存储位置 `name` 的改动（几项一起改，比如改标签同时启用）。`progress(看过几个 object, 总数)`
-/// 返回假就停下，这时返回 `None`。读元数据库另用一个只读连接，不挡着别的操作。改动不合理时返回和
-/// 真的做时一样的错误。
+/// 预览进行到哪里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// 排队：别的预览还没有算完。
+    Queued,
+    /// 看过几个 object，一共几个；刚开始还没有数时都是 0。
+    Looked { done: usize, total: usize },
+}
+
+impl std::fmt::Display for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Queued => write!(f, "正在排队：另一次预览还没有算完"),
+            Self::Looked { total: 0, .. } => write!(f, "正在估算"),
+            Self::Looked { done, total } => write!(f, "正在估算：{done} / {total} 个 object"),
+        }
+    }
+}
+
+/// 有没有预览正在算。每一次都要读一遍副本表、占几十 MiB 内存，所以一个进程里一次只算一个。
+static BUSY: Mutex<bool> = Mutex::new(false);
+static FREED: Condvar = Condvar::new();
+
+/// 轮到自己算；丢弃时轮到下一个。
+struct Turn;
+
+impl Turn {
+    /// 等到轮到自己。等的时候隔一会儿问一次 `progress`，不等了是 `None`。
+    fn wait(progress: &mut dyn FnMut(Progress) -> bool) -> Option<Turn> {
+        loop {
+            let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+            if *busy {
+                let wait = std::time::Duration::from_millis(200);
+                busy = FREED
+                    .wait_timeout(busy, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if !*busy {
+                *busy = true;
+                return Some(Turn);
+            }
+            drop(busy);
+            if !progress(Progress::Queued) {
+                return None;
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *BUSY.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        FREED.notify_one();
+    }
+}
+
+/// 预览对存储位置 `name` 的改动（几项一起改，比如改标签同时启用）。一个进程里一次只算一个，后来的
+/// 排队。`progress` 返回假就停下（排队时也一样），这时返回 `None`。读元数据库另用一个只读连接，不挡着
+/// 别的操作。改动不合理时返回和真的做时一样的错误。
 pub fn preview(
     layer: &DataLayer,
     name: &str,
     changes: &[LocationChange],
-    progress: &mut dyn FnMut(usize, usize) -> bool,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Option<LocationPreview>, DataError> {
-    let before = layer.view();
-    let Some(now) = before.iter().find(|l| l.name == name) else {
-        return Err(DataError::Invalid(format!("没有名为 {name} 的存储位置")));
+    // 不合理的马上说，不用排队。排到之后重新看现在的存储位置。
+    checked_view(layer, name, changes)?;
+    let Some(_turn) = Turn::wait(progress) else {
+        return Ok(None);
     };
-    for change in changes {
-        let refused = match change {
-            LocationChange::Remove => {
-                crate::recovery::refuse_while_held(layer.meta())?;
-                Ok(())
-            }
-            LocationChange::Tags(tags) => crate::locations::check_tags(tags),
-            LocationChange::Drain { .. } => {
-                crate::locations::check_leaves_pending(name, now.desired, DesiredState::Drained)
-            }
-            LocationChange::Enable => Ok(()),
-        };
-        refused.map_err(|e| DataError::Invalid(e.0))?;
+    let (before, loc) = checked_view(layer, name, changes)?;
+    let progress = &mut |done, total| progress(Progress::Looked { done, total });
+    if !progress(0, 0) {
+        return Ok(None);
     }
-    let loc = now.id;
     let shared = layer.filesystems();
     layer.meta().read(|c| {
         let config = policy_store::load_config(c)?;
@@ -394,6 +443,34 @@ pub fn preview(
         }
         Ok(Some(out))
     })
+}
+
+/// 现在的存储位置视图，和名为 `name` 的那个的 id；没有它、或者改动不合理时是真的做时一样的错误。
+fn checked_view(
+    layer: &DataLayer,
+    name: &str,
+    changes: &[LocationChange],
+) -> Result<(Vec<LocationInfo>, LocationId), DataError> {
+    let before = layer.view();
+    let Some(now) = before.iter().find(|l| l.name == name) else {
+        return Err(DataError::Invalid(format!("没有名为 {name} 的存储位置")));
+    };
+    for change in changes {
+        let refused = match change {
+            LocationChange::Remove => {
+                crate::recovery::refuse_while_held(layer.meta())?;
+                Ok(())
+            }
+            LocationChange::Tags(tags) => crate::locations::check_tags(tags),
+            LocationChange::Drain { .. } => {
+                crate::locations::check_leaves_pending(name, now.desired, DesiredState::Drained)
+            }
+            LocationChange::Enable => Ok(()),
+        };
+        refused.map_err(|e| DataError::Invalid(e.0))?;
+    }
+    let loc = now.id;
+    Ok((before, loc))
 }
 
 /// 每个 blob 用哪个策略。相同的策略只留一份。
@@ -1051,12 +1128,13 @@ pub(crate) fn estimate_remembering(
          FROM object o ORDER BY +o.object_id",
     )?;
     let mut objects = objects.query([])?;
-    let mut replicas = ReplicaStream::open(c)?;
-    let mut replicas = replicas.start()?;
     let mut done = 0;
     if !progress(0, total) {
         return Ok(None);
     }
+    // 排序，副本很多时要几秒，期间停不下来。
+    let mut replicas = ReplicaStream::open(c)?;
+    let mut replicas = replicas.start()?;
     while let Some(row) = objects.next()? {
         done += 1;
         if done % 1024 == 0 && !progress(done, total.max(done)) {

@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use filestore_core::location_preview::{Amount, LocationChange, LocationPreview, Loss, preview};
+use filestore_core::location_preview::{
+    Amount, LocationChange, LocationPreview, Loss, Progress, preview,
+};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, fs_err, json, need_post, param, strings, tags_param};
@@ -14,6 +16,8 @@ use crate::{R, Services, bad, flag, fs_err, json, need_post, param, strings, tag
 /// 正在算的一次预览。
 #[derive(Default)]
 struct Running {
+    /// 开始算了；之前在排队。
+    started: AtomicBool,
     done: AtomicUsize,
     total: AtomicUsize,
     cancelled: AtomicBool,
@@ -73,27 +77,27 @@ pub(crate) fn get(svc: &Services, req: &Request) -> R {
     // 命令行可能刚改过记录。
     svc.live.invalidate();
     let changes = [change];
-    let p = preview(
-        &svc.layer,
-        param(req, "name")?,
-        &changes,
-        &mut |done, total| {
+    let p = preview(&svc.layer, param(req, "name")?, &changes, &mut |at| {
+        if let Progress::Looked { done, total } = at {
             running.done.store(done, Ordering::Relaxed);
             running.total.store(total, Ordering::Relaxed);
-            !running.cancelled.load(Ordering::Relaxed)
-        },
-    )
+            running.started.store(true, Ordering::Relaxed);
+        }
+        // 页面关掉了：没有人等结果，不接着算。
+        !running.cancelled.load(Ordering::Relaxed) && !req.abandoned()
+    })
     .map_err(fs_err)?
     .ok_or((409, "预览被取消了".to_string()))?;
     Ok(Response::json(200, preview_json(&p)))
 }
 
-/// `GET /api/location/preview/progress?id=…`：看过几个 object、一共几个。不在算（还没开始、已经算完）
-/// 时是 null。
+/// `GET /api/location/preview/progress?id=…`：是不是还在排队（一次只算一个预览），看过几个 object、
+/// 一共几个。没有这个预览（还没收到、已经算完）时是 null。
 pub(crate) fn progress(svc: &Services, req: &Request) -> R {
     let running = svc.location_previews.list().get(param(req, "id")?).cloned();
     let body = running.map_or("null".into(), |r| {
         json::object(&[
+            ("queued", (!r.started.load(Ordering::Relaxed)).to_string()),
             ("done", r.done.load(Ordering::Relaxed).to_string()),
             ("total", r.total.load(Ordering::Relaxed).to_string()),
         ])

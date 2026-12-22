@@ -8,7 +8,7 @@
 mod admin_api;
 mod dav;
 mod files_api;
-mod http;
+pub mod http;
 mod json;
 mod location_api;
 mod mounts_api;

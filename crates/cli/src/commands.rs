@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::{DataLayer, DrainWaits};
-use filestore_core::location_preview::{self, LocationChange};
+use filestore_core::location_preview::{self, LocationChange, Progress};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::{
@@ -563,14 +563,9 @@ fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result
         for (name, why) in &o.attached.problems {
             println!("注意：存储位置 {name} 没有接入（{why}），预览按它离线估算");
         }
-        let started = std::time::Instant::now();
-        let mut told = 0;
-        preview_location(&o.layer, &c, &mut std::io::stdout(), &mut |done, total| {
-            let secs = started.elapsed().as_secs() / 2;
-            if secs > told {
-                told = secs;
-                eprintln!("正在估算：{done} / {total} 个 object");
-            }
+        let mut told = told_now_and_then(|text| eprintln!("{text}"));
+        preview_location(&o.layer, &c, &mut std::io::stdout(), &mut |at| {
+            told(at);
             true
         })
     })();
@@ -583,12 +578,25 @@ fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result
     }
 }
 
+/// 预览的进度隔两秒说一次；两秒内做完的不说。
+pub(crate) fn told_now_and_then(tell: impl Fn(String)) -> impl FnMut(Progress) {
+    let started = std::time::Instant::now();
+    let mut told = 0;
+    move |at| {
+        let turn = started.elapsed().as_secs() / 2;
+        if turn > told {
+            told = turn;
+            tell(at.to_string());
+        }
+    }
+}
+
 /// 执行带着 `--dry-run` 的 `location set`、`location remove`：打印预览，什么也不改。
 pub(crate) fn preview_location(
     layer: &DataLayer,
     c: &LocationCommand,
     out: &mut dyn std::io::Write,
-    progress: &mut dyn FnMut(usize, usize) -> bool,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<(), Failure> {
     let (name, changes) = match c {
         LocationCommand::Remove { name, .. } => (name, vec![LocationChange::Remove]),

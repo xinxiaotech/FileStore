@@ -212,7 +212,10 @@ pub(crate) fn start_daemon(
             o.live.clone(),
         );
         Arc::new(
-            move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
+            move |args: Vec<String>,
+                  stdin: &mut dyn Read,
+                  out: &mut dyn Write,
+                  client: &remote::Client<'_>| {
                 let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
                     .map_err(|e| e.to_string())?;
                 let mut io = files::Io { stdin, out };
@@ -326,7 +329,13 @@ pub(crate) fn start_daemon(
                         | LocationCommand::Remove { dry_run: true, .. }),
                     ) => {
                         live.invalidate();
-                        crate::commands::preview_location(&layer, &c, io.out, &mut |_, _| true)
+                        // 读完（空的）标准输入，之后才看得出命令行还在不在。
+                        let _ = std::io::copy(io.stdin, &mut std::io::sink());
+                        let mut told = crate::commands::told_now_and_then(|t| client.note(&t));
+                        crate::commands::preview_location(&layer, &c, io.out, &mut |at| {
+                            told(at);
+                            !client.gone()
+                        })
                     }
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)

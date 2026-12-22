@@ -10,7 +10,7 @@ use super::multi_location::{Multi, copies, lid, preview_change_at};
 use crate::clock::{ManualClock, Timestamp};
 use crate::data::{DataLayer, Options};
 use crate::location_preview::{
-    Amount, Input, LocationChange, Obstacle, Policies, estimate_remembering, preview,
+    Amount, Input, LocationChange, Obstacle, Policies, Progress, estimate_remembering, preview,
 };
 use crate::locations::Losses;
 use crate::meta::Meta;
@@ -171,7 +171,7 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
         fs.data.wait_background_writes();
     }
     let run = |change: &LocationChange| {
-        preview(&layer, "c", std::slice::from_ref(change), &mut |_, _| true)
+        preview(&layer, "c", std::slice::from_ref(change), &mut |_| true)
             .unwrap()
             .unwrap()
     };
@@ -187,7 +187,7 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     );
     assert!(p.stuck[0].named_by[0].contains("照片"), "{:?}", p.stuck);
     assert_eq!((p.files_below_policy, p.lost.files), (1, 0));
-    assert!(preview(&layer, "没有", &[DRAIN], &mut |_, _| true).is_err());
+    assert!(preview(&layer, "没有", &[DRAIN], &mut |_| true).is_err());
     // 确认的比现在会丢的少：拒绝。
     let view = layer.location_view();
     let remove = |lost| {
@@ -200,13 +200,48 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert!(remove(0).unwrap_err().0.contains("重新预览"));
     // 预览的时候别的操作照常写元数据库；中途能停下。
     let mut calls = 0;
-    let stopped = preview(&layer, "c", &[DRAIN], &mut |_, _| {
+    let stopped = preview(&layer, "c", &[DRAIN], &mut |at| {
+        if at == Progress::Queued {
+            return true;
+        }
         meta.set_fs_name(&format!("第 {calls} 次")).unwrap();
         calls += 1;
         false
     });
     assert_eq!((stopped.unwrap(), calls), (None, 1));
     assert_eq!(remove(1).unwrap().lost, 1);
+}
+
+/// 一次只算一个：后来的排队，排队时也能取消；前一个停下之后接着轮到。
+#[test]
+fn previews_take_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(Timestamp(1_000_000));
+    let (_, layer) = world(dir.path(), &clock);
+    let run = |progress: &mut dyn FnMut(Progress) -> bool| {
+        preview(&layer, "c", &[DRAIN], progress).unwrap()
+    };
+    let mut queued = 0;
+    let first = run(&mut |at| {
+        // 第一个还没有算完。别的测试也可能在排队，所以只看它自己算着的时候。
+        if at != Progress::Queued {
+            let mut turn = Vec::new();
+            let second = std::thread::scope(|s| {
+                let second = s.spawn(|| {
+                    run(&mut |at| {
+                        turn.push(at);
+                        turn.len() < 2
+                    })
+                });
+                second.join().unwrap()
+            });
+            assert_eq!((second, turn), (None, vec![Progress::Queued; 2]));
+            queued += 1;
+        }
+        queued == 0
+    });
+    assert_eq!((first, queued), (None, 1));
+    assert!(run(&mut |_| true).is_some());
 }
 
 /// 存储位置（`disk` 的取值、可用空间、状态、保留不保留空间）、两个策略、各 object（大小、用不用第二个
@@ -515,11 +550,9 @@ fn measure(n: usize, equal: bool) {
     peak_memory();
     for change in changes {
         let at = Instant::now();
-        let p = preview(&layer, &name, std::slice::from_ref(&change), &mut |_, _| {
-            true
-        })
-        .unwrap()
-        .unwrap();
+        let p = preview(&layer, &name, std::slice::from_ref(&change), &mut |_| true)
+            .unwrap()
+            .unwrap();
         println!(
             "{change:?}：{:?}，内存最多 {}，复制 {:?}，期间写元数据库最慢 {:?}",
             at.elapsed(),
