@@ -1522,6 +1522,18 @@ fn bringing_a_location_online_checks_its_identity_marker() {
         list.contains("d1  local-dir  offline（之后回到 read-only）"),
         "{list}"
     );
+    // 只改期望状态：提示它不会因此接入。
+    let hint = ok(
+        &db,
+        &["location", "set", "d1", "--desired", "read-only"],
+        None,
+    );
+    assert!(hint.contains("location online d1"), "{hint}");
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "offline"],
+        None,
+    );
     assert!(ok(&db, &["location", "online", "d1"], None).contains("期望状态 read-only"));
     assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
     // 只读时排空，再取消排空：回到只读。

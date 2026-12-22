@@ -394,7 +394,8 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             );
         }
         LocationCommand::Online { name } => {
-            // 没有常驻进程：这次接入核对身份标记；下线的改回启用，之后的命令启动时照常接入它。
+            // 没有常驻进程：这次接入核对身份标记；下线的回到下线之前的期望状态
+            // （启用或只读），之后的命令启动时照常接入它。
             let o = open_all(db, Need::Report)?;
             println!("{}", bring_online(&o.live, &o.layer, &name)?);
         }
@@ -434,6 +435,10 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 map.insert(k.to_string(), v.to_string());
             }
             let meta = open_meta(db, true)?;
+            let was_offline = locations::list(&meta)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|r| r.name == name && r.desired == DesiredState::Offline);
             if clear_tags || !tags.is_empty() {
                 locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
             }
@@ -445,6 +450,20 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
                 }
                 None => {}
+            }
+            if let Some(d) = desired
+                && was_offline
+                && d != DesiredState::Offline
+            {
+                println!(
+                    "{name} 是下线的，只改期望状态不会接入它：serve 或 mount 在运行时，用 location online {name} 上线；\
+                     没有在运行的，下次启动时会接入它{}",
+                    if d == DesiredState::Drained {
+                        "。上线之前，只有这里有的数据搬不走，排空不会完成"
+                    } else {
+                        ""
+                    }
+                );
             }
             if reserve.is_some() || inherit_reserve {
                 locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;

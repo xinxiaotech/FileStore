@@ -379,7 +379,7 @@ export function DrainDialog(p: {
         <>
           <div>
             {p.l.objectCount > 0
-              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置；搬完之前照常可读。</>
+              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置{p.l.observed === 'offline' ? '' : '；搬完之前照常可读'}。</>
               : '这里现在没有副本，不用搬数据。排空后不再往这里放新数据，可以移除。'}
           </div>
           {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null && !unknown ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
