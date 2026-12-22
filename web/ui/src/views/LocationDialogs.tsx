@@ -495,6 +495,16 @@ export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; glob
   )
 }
 
+/** 这个存储位置现在到期多少副本（按现在生效的周期）：设置周期时要知道一轮大约读多少。 */
+function dueLine(l: LocationInfo) {
+  if (l.checkDue === undefined) return <span className="row"><span className="muted">这里现在到期的副本</span><Pending state="未实现" /></span>
+  if (l.checkEvery == null || l.checkEvery === 'off') return null
+  if (l.checkDue === null) return <span className="muted">这里现在到期多少副本没能读出来。</span>
+  const now = `按现在生效的周期（${checkEveryText(l.checkEvery)}），这里现在到期 ${l.checkDue.count.toLocaleString()} 份副本、共 ${size(l.checkDue.bytes)}`
+  const offline = l.observed === 'offline' ? '（它现在离线，上线之后再查）' : ''
+  return <span>{l.checkDue.count > 0 ? `${now}：下一轮要读这么多${offline}。改了周期，到期的份数跟着变。` : `${now}。改了周期，到期的份数跟着变。`}</span>
+}
+
 /**
  * 设置这个存储位置自己的定期检查周期，或跟随文件系统级设置。onSave 的 null 表示跟随。
  * global：文件系统级设置，null 表示它也没设置、用内置默认；builtin：内置默认，不知道时不给。
@@ -525,6 +535,7 @@ export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null
           <label className="radio"><input type="radio" name={name} checked={off} onChange={() => setOff(true)} /><span>不定期检查</span></label>
         </div>
       )}
+      {dueLine(p.l)}
       <Note kind="info">{CHECK_COST_NOTE}</Note>
       {!inherit && off && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
       <Failed error={p.error} />

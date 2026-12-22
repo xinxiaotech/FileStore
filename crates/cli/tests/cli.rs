@@ -1147,15 +1147,29 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
     );
     assert!(ok(&db, &["fs", "check-every"], None).contains("没有设置，用内置默认（每 30 天）"));
     assert!(ok(&db, &["location", "status"], None).contains("定期检查 每 30 天（内置默认）"));
-    assert!(ok(&db, &["fs", "check-every", "7d"], None).contains("每 7 天"));
+    let out = ok(&db, &["fs", "check-every", "7d"], None);
+    // 设置的地方说明开销和现在到期多少；不定期检查的说明后果。
+    assert!(
+        out.contains("每 7 天")
+            && out.contains("d1：每 7 天（文件系统级的设置），现在到期 ")
+            && out.contains("一轮读的数据量等于到期副本的总大小")
+            && !out.contains("坏了不会被发现"),
+        "{out}"
+    );
     assert!(
         ok(&db, &["location", "status"], None).contains("定期检查 每 7 天（文件系统级的设置）")
     );
     // 存储位置自己的整体替换文件系统级的。
-    ok(
+    let out = ok(
         &db,
         &["location", "set", "d1", "--check-every", "off"],
         None,
+    );
+    assert!(
+        out.contains("d1：不定期检查（这个存储位置自己的设置）")
+            && out.contains("坏了不会被发现")
+            && !out.contains("一轮读的数据量"),
+        "{out}"
     );
     assert!(
         ok(&db, &["location", "status"], None)

@@ -49,6 +49,9 @@ export interface ApiLocation {
   checkEveryFrom: ReserveLayer
   /** 这个存储位置自己的周期（毫秒，0 是不定期检查）；跟随文件系统级的设置时为 null。 */
   checkEverySetting: number | null
+  /** 按生效的周期现在到期的副本份数和大小；不定期检查的、读不出来的为 null。 */
+  checkDueCount: number | null
+  checkDueBytes: number | null
   error: string | null
   /** 这个错误发生的时间（毫秒）；启动时没接入的原因没有时间，为 null。 */
   errorAt: number | null
@@ -114,6 +117,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     checkEvery: toCheckEvery(l.checkEvery),
     checkEveryFrom: l.checkEveryFrom,
     checkEverySetting: l.checkEverySetting == null ? null : toCheckEvery(l.checkEverySetting),
+    checkDue: l.checkDueCount == null || l.checkDueBytes == null ? null : { count: l.checkDueCount, bytes: l.checkDueBytes },
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,

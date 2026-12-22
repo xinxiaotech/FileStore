@@ -148,6 +148,44 @@ pub fn set_global(meta: &Meta, value: Option<CheckEvery>) -> Result<(), DataErro
     })
 }
 
+/// 一个存储位置（`?1`）上到期的算数的副本（最后核对时间不晚于 `?2`，或者从来没核对过）：
+/// object 和最后核对时间。拆成两段是为了都能走 `replica_verified` 索引。
+pub(crate) const DUE: &str = "SELECT object_id, verified_at FROM replica
+                   WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at IS NULL
+                   UNION ALL
+                   SELECT object_id, verified_at FROM replica
+                   WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at <= ?2";
+
+/// 一个存储位置上按周期 `every_ms` 在 `now_ms` 时到期的算数的副本：份数、总大小，以及没到期的
+/// 副本里最早的最后核对时间（没有是 `None`）。不管存储位置在不在线。
+pub fn due_at(
+    meta: &Meta,
+    loc: LocationId,
+    now_ms: u64,
+    every_ms: u64,
+) -> Result<(usize, u64, Option<u64>), DataError> {
+    let cutoff = now_ms as i64 - every_ms as i64;
+    // 只看到期的那些和最早到期的一份，走 `replica_verified` 索引：不必扫一遍存储位置上的
+    // 全部副本（常驻进程每分钟算一次，期间元数据库的锁一直拿着）。
+    meta.with(|c| {
+        let (due, bytes): (i64, i64) = c.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)
+                 FROM ({DUE}) r JOIN object o ON o.object_id = r.object_id"
+            ),
+            params![loc.0.as_slice(), cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let oldest: Option<i64> = c.query_row(
+            "SELECT MIN(verified_at) FROM replica
+             WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at > ?2",
+            params![loc.0.as_slice(), cutoff],
+            |r| r.get(0),
+        )?;
+        Ok((due as usize, bytes as u64, oldest.map(|v| v as u64)))
+    })
+}
+
 /// 每个存储位置生效的周期。
 pub fn effective(meta: &Meta) -> Result<Vec<(LocationId, CheckEvery)>, DataError> {
     let global = global(meta)?;

@@ -26,6 +26,7 @@ const base = {
   checkEvery: 30 * DAY,
   checkEveryFrom: 'global',
   checkEverySetting: null,
+  checkDue: { count: 1_240, bytes: 18 * GiB },
 } satisfies Partial<LocationInfo>
 
 export const ssd: LocationInfo = {
@@ -115,6 +116,7 @@ export const cloud: LocationInfo = {
   checkEvery: 90 * DAY,
   checkEveryFrom: 'location',
   checkEverySetting: 90 * DAY,
+  checkDue: { count: 310, bytes: 6 * GiB },
   objectCount: 32_183,
   bytes: 220 * GiB,
   matched: matchedRequirements({ media: 'cloud' }),

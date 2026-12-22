@@ -1983,12 +1983,13 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     let locs = get("/api/locations");
     let (d1, d2) = locs.split_at(locs.find("\"name\":\"d2\"").unwrap());
     assert!(
-        d1.contains("\"check_every\":86400000,\"check_every_from\":\"location\",\"check_every_setting\":86400000"),
+        d1.contains("\"check_every\":86400000,\"check_every_from\":\"location\",\"check_every_setting\":86400000,\"check_due_count\":1,\"check_due_bytes\":5"),
         "{d1}"
     );
+    // 不定期检查的没有到期的说法。
     assert!(
         d2.contains(
-            "\"check_every\":0,\"check_every_from\":\"global\",\"check_every_setting\":null"
+            "\"check_every\":0,\"check_every_from\":\"global\",\"check_every_setting\":null,\"check_due_count\":null,\"check_due_bytes\":null"
         ),
         "{d2}"
     );

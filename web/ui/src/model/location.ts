@@ -79,6 +79,8 @@ export interface LocationInfo {
   checkEveryFrom?: ReserveLayer
   /** 这个存储位置自己的定期检查周期；没有设置（跟随文件系统级设置）时为 null。 */
   checkEverySetting?: CheckEvery | null
+  /** 按生效的周期现在到期的副本：份数和大小（下一轮要读这么多，离线时等它上线）。不定期检查的、读不出来的为 null；后端还没有时不给。 */
+  checkDue?: { count: number; bytes: number } | null
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */

@@ -255,6 +255,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                     periodic::BUILTIN.describe()
                 ),
             }
+            check_cost(&meta, None)?;
         }
         FsCommand::Policy {
             parts,
@@ -426,8 +427,59 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             }
             if check_every.is_some() || inherit_check_every {
                 locations::set_check_every(&meta, &name, check_every).map_err(|e| e.to_string())?;
+                check_cost(&meta, Some(&name))?;
             }
         }
+    }
+    Ok(())
+}
+
+/// 设置定期检查周期之后的说明：各存储位置（`only` 给了时只说这一个）现在生效的周期和按它
+/// 现在到期的副本份数、大小（下一轮要读这么多），定期检查的开销；不定期检查的说明后果。
+fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
+    use filestore_core::periodic::{self, CheckEvery};
+    let global = periodic::global(meta).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut periodic_any = false;
+    let mut off_any = false;
+    for r in locations::list(meta).map_err(|e| e.to_string())? {
+        if only.is_some_and(|n| n != r.name) {
+            continue;
+        }
+        let (every, layer) = periodic::resolve(r.check_every, global);
+        match every {
+            CheckEvery::Off => {
+                off_any = true;
+                println!("  {}：不定期检查（{}）", r.name, layer.label());
+            }
+            CheckEvery::Every(ms) => {
+                periodic_any = true;
+                let (count, bytes, _) =
+                    periodic::due_at(meta, r.id, now, ms).map_err(|e| e.to_string())?;
+                println!(
+                    "  {}：{}（{}），现在到期 {count} 份副本，共 {}",
+                    r.name,
+                    every.describe(),
+                    layer.label(),
+                    filestore_core::reserve::size_text(bytes)
+                );
+            }
+        }
+    }
+    if periodic_any {
+        println!(
+            "定期检查把到期的副本整份读出来核对（校验和是对整份数据算的）：一轮读的数据量等于到期副本的\
+             总大小，在网盘上是流量和时间；离线的存储位置上的等它上线之后再查。新写下、还没核对过的副本\
+             也算到期，大约一天内会被读回核对一次。"
+        );
+    }
+    if off_any {
+        println!(
+            "不定期检查：那里长期不读的数据坏了不会被发现，只有读到它、或者手动检查时才发现；那时如果\
+             别处的副本也坏了，就来不及修复了。"
+        );
     }
     Ok(())
 }

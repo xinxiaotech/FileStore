@@ -898,6 +898,20 @@ fn locations_json(svc: &Services) -> String {
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
         let (check_every, check_from) =
             filestore_core::periodic::resolve(r.check_every, check_global);
+        // 按生效的周期现在到期的副本：份数和大小（不定期检查的、读不出来的是 null）。设置周期的
+        // 对话框要说明。
+        let check_due = match check_every.ms() {
+            Some(ms) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                // 读不出来时不给，界面上照实说不知道。
+                filestore_core::periodic::due_at(&svc.meta, r.id, now, ms)
+                    .ok()
+                    .map(|(n, b, _)| (n, b))
+            }
+            None => None,
+        };
         // 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。
         let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         // 和存储位置视图同一个判断：可用空间不高于保留空间。
@@ -940,6 +954,11 @@ fn locations_json(svc: &Services) -> String {
                 "check_every_setting",
                 json::opt_u64(r.check_every.map(|c| c.api_ms())),
             ),
+            (
+                "check_due_count",
+                json::opt_u64(check_due.map(|d| d.0 as u64)),
+            ),
+            ("check_due_bytes", json::opt_u64(check_due.map(|d| d.1))),
             (
                 "online",
                 health.as_ref().is_some_and(|h| h.online()).to_string(),

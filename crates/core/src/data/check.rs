@@ -12,14 +12,6 @@ use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 use rusqlite::params;
 
-/// 一个存储位置（`?1`）上到期的算数的副本（最后核对时间不晚于 `?2`，或者从来没核对过）：
-/// object 和最后核对时间。拆成两段是为了都能走 `replica_verified` 索引。
-const DUE: &str = "SELECT object_id, verified_at FROM replica
-                   WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at IS NULL
-                   UNION ALL
-                   SELECT object_id, verified_at FROM replica
-                   WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at <= ?2";
-
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
 type Row = (ObjectId, LocationId, u64, u32, bool);
 
@@ -224,7 +216,8 @@ impl DataLayer {
             self.meta.with(|c| {
                 let mut stmt = c.prepare(&format!(
                     "SELECT r.object_id, o.stored_size, o.checksum, r.verified_at
-                     FROM ({DUE}) r JOIN object o ON o.object_id = r.object_id"
+                     FROM ({}) r JOIN object o ON o.object_id = r.object_id",
+                    crate::periodic::DUE
                 ))?;
                 let found = stmt.query_map(params![loc.0.as_slice(), cutoff], |r| {
                     Ok((
@@ -279,36 +272,17 @@ impl DataLayer {
         let now = self.clock.now().0;
         let mut out = PeriodicDue::default();
         for (loc, every, online) in self.periodic_plan()? {
-            let cutoff = now as i64 - every as i64;
-            // 只看到期的那些和最早到期的一份，走 `replica_verified` 索引：不必扫一遍
-            // 存储位置上的全部副本（这件事每分钟做一次，期间元数据库的锁一直拿着）。
-            let (due, bytes, oldest): (i64, i64, Option<i64>) = self.meta.with(|c| {
-                let (due, bytes) = c.query_row(
-                    &format!(
-                        "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)
-                         FROM ({DUE}) r JOIN object o ON o.object_id = r.object_id"
-                    ),
-                    params![loc.0.as_slice(), cutoff],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                let oldest = c.query_row(
-                    "SELECT MIN(verified_at) FROM replica
-                     WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at > ?2",
-                    params![loc.0.as_slice(), cutoff],
-                    |r| r.get(0),
-                )?;
-                Ok((due, bytes, oldest))
-            })?;
+            let (due, bytes, oldest) = crate::periodic::due_at(&self.meta, loc, now, every)?;
             if !online {
-                out.offline_count += due as usize;
+                out.offline_count += due;
                 continue;
             }
-            out.count += due as usize;
-            out.bytes += bytes as u64;
+            out.count += due;
+            out.bytes += bytes;
             let next = if due > 0 {
                 Some(now)
             } else {
-                oldest.map(|at| (at as u64).saturating_add(every))
+                oldest.map(|at| at.saturating_add(every))
             };
             out.next_at = match (out.next_at, next) {
                 (Some(a), Some(b)) => Some(a.min(b)),
