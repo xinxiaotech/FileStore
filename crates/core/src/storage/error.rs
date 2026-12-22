@@ -19,6 +19,8 @@ pub enum StorageError {
     NeedsAttention(String),
     /// 身份标记与存储位置记录不一致。
     IdentityMismatch,
+    /// 本进程自己的问题，和存储位置无关，例如打开的文件太多。
+    ProcessLimit(String),
     /// 调用了驱动没有声明的能力。
     Unsupported,
 }
@@ -33,7 +35,11 @@ impl fmt::Display for StorageError {
             Self::NoSpace => write!(f, "空间不足"),
             Self::ReadOnly => write!(f, "只读"),
             Self::NeedsAttention(m) => write!(f, "需要处理：{m}"),
-            Self::IdentityMismatch => write!(f, "身份不符"),
+            Self::IdentityMismatch => write!(
+                f,
+                "身份标记不符：目录里现在不是这个存储位置（盘被拔掉、换掉，或者没有挂载）"
+            ),
+            Self::ProcessLimit(m) => write!(f, "本进程的资源不够：{m}"),
             Self::Unsupported => write!(f, "不支持"),
         }
     }

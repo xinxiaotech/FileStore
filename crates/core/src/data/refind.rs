@@ -19,7 +19,8 @@ use crate::storage::{LocationId, ObjectId, StorageError};
 pub(super) struct Refound {
     /// 找到、核对通过、记成了副本的。
     pub copies: Vec<(ObjectId, LocationId)>,
-    /// 找的时候读它出了“不存在”以外的错误的存储位置：那里有没有不知道。
+    /// 没有接入、靠不住（见 [`DataLayer::can_rely_on`]），或者读它出了“不存在”以外的错误的存储
+    /// 位置：哪怕只有一个 object 没在那里找过，那里有没有也不知道。
     pub unsearched: BTreeSet<LocationId>,
     /// 中途被取消。已经记下的留着。
     pub cancelled: bool,
@@ -78,26 +79,28 @@ impl DataLayer {
         let mut out = Refound::default();
         let wanted = wanted(found, self.recovery_hold()?.is_some());
         let total = wanted.len();
+        let mut relied: BTreeSet<LocationId> = BTreeSet::new();
         for (done, (object, size, checksum)) in wanted.into_iter().enumerate() {
             if !progress(done, total) {
                 out.cancelled = true;
                 break;
             }
             let recorded = self.meta.with(|c| replicas_of(c, object))?;
-            let attached: Vec<LocationId> = self
-                .stores
-                .read()
-                .unwrap()
-                .iter()
-                .map(|(l, _)| *l)
-                .collect();
-            for loc in attached {
+            // 每次都重新看：找的期间它可能离线、下线，也可能刚被上线。
+            for l in self.view.locations() {
+                let loc = l.id;
                 // 有记录的不用找；有被隔离的副本的也不算：它要核对通过、由恢复的规则处理。
                 if recorded.quarantined.contains(&loc)
                     || recorded.counted.iter().any(|r| r.loc == loc)
                 {
                     continue;
                 }
+                if !(l.available() && (relied.contains(&loc) || self.can_rely_on(&l))) {
+                    out.unsearched.insert(loc);
+                    continue;
+                }
+                // 身份标记每次只核对一遍：之后不对了，读的时候也会失败。
+                relied.insert(loc);
                 let intact = match self.store(loc).map(|s| s.get(object)) {
                     Some(Ok(d)) => is_intact(&d, size, checksum),
                     Some(Err(StorageError::NotFound)) => false,

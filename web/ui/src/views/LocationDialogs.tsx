@@ -1,6 +1,6 @@
-import { useId, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
-import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
@@ -394,13 +394,14 @@ export function DrainDialog(p: {
         <>
           <div>
             {p.l.objectCount > 0
-              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置；搬完之前照常可读。</>
+              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置{p.l.observed === 'offline' ? '' : '；搬完之前照常可读'}。</>
               : `这里现在没有副本，不用搬数据。排空后不再往这里放新数据${p.l.namedBy?.length ? '' : '，可以移除'}。`}
           </div>
           {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null && !unknown ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}
+      {drainOfflineText(p.l) && <Note kind="warn">{drainOfflineText(p.l)}</Note>}
       {(p.l.namedBy?.length ?? 0) > 0 && (
         <Note kind="warn">
           <b>点名它的设置：</b>{p.l.namedBy!.join('、')}。{hasReplicas && namedByRequirement(p.l) ? '其中用作预期位置的副本要求，没有别的存储位置可选时，这里的副本搬不走：到放置策略页换成或加上别的存储位置，排空才能完成。移除之前也要先改掉它们。' : '移除之前要先到放置策略页改掉它们。'}
@@ -465,11 +466,11 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
   )
 }
 
-/** 上线被拒绝：身份标记不符，多半是接错了盘。 */
+/** 上线被拒绝：身份标记不符，多半是接错了盘。actual.name 是读到的标记属于的存储位置，不认识时不给；dir 是配置里的目录，驱动没有时不给。 */
 export function OnlineRejectedDialog(p: {
   expected: { name: string; id: string }
-  actual: { name: string; id: string }
-  dir: string
+  actual: { name?: string; id: string }
+  dir?: string
   onClose: () => void
   onRetry: () => void
 }) {
@@ -478,9 +479,9 @@ export function OnlineRejectedDialog(p: {
       title="上线被拒绝"
       foot={<>{btnCancel('关闭', p.onClose)}<button type="button" className="btn primary" onClick={p.onRetry}>重试</button></>}
     >
-      <Note kind="bad">身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</Note>
-      <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ['目录', <span className="mono" key="c">{p.dir}</span>]]} />
-      <span className="muted">不会自动恢复；换回正确的盘后再点“上线”。</span>
+      <Note kind="bad">{p.actual.name ? <>身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</> : <>身份标记不符：这块盘不是“{p.expected.name}”，也不是这个文件系统里别的存储位置。接错盘了吗？</>}</Note>
+      <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ...(p.dir ? [['目录', <span className="mono" key="c">{p.dir}</span>] as [ReactNode, ReactNode]] : [])]} />
+      <span className="muted">“{p.expected.name}”保持离线，系统不会自动恢复；换回正确的盘后再点“上线”或“重试”。</span>
     </Dialog>
   )
 }

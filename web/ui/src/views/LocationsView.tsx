@@ -3,6 +3,7 @@ import {
   ACTION_LABEL,
   actionsOf,
   drainDone,
+  drainOfflineText,
   drainProtectedText,
   drainStuckByNaming,
   drainUnplacedText,
@@ -116,7 +117,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
         <div className="stack" style={{ gap: 16 }}>
           {why && (drainDone(l) && !l.namedBy?.length ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
-              <b>{drainDone(l) ? '还不能移除：' : l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
+              <b>{drainDone(l) ? '还不能移除：' : l.observed === 'offline' || l.observed === 'confirming' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
               {why}
             </Note>)}
           <dl className="kv">
@@ -168,6 +169,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
               <div className="label">进度</div>
               {l.progress.percent != null && <Bar percent={l.progress.percent} label="已完成" />}
               <div className="muted" style={{ marginTop: 6 }}>{l.progress.label}</div>
+              {l.desired === 'drained' && drainOfflineText(l) && <Note kind="warn">{drainOfflineText(l)}</Note>}
               {drainUnplacedText(l) && (
                 <Note kind="warn">
                   {drainUnplacedText(l)}

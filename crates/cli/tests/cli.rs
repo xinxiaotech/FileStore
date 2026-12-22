@@ -1722,6 +1722,106 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     assert!(tags.contains("规则已删除（原设在 /录播）"), "{tags}");
 }
 
+#[test]
+fn bringing_a_location_online_checks_its_identity_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    for name in ["d1", "d2"] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        ok(
+            &db,
+            &[
+                "location",
+                "add",
+                name,
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", disk.display()),
+            ],
+            None,
+        );
+    }
+    let line = |name: &str| {
+        ok(&db, &["location", "status"], None)
+            .lines()
+            .find(|l| l.starts_with(&format!("{name}  ")))
+            .unwrap()
+            .to_string()
+    };
+    assert!(ok(&db, &["location", "online", "d1"], None).contains("d1 已经在线"));
+    // 下线的不接入；目录里换成了 d2 的标记：上线被拒绝，说明像是 d2，期望状态不变。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "offline"],
+        None,
+    );
+    assert!(line("d1").contains("离线  offline"), "{}", line("d1"));
+    let marker = dir.path().join("d1/.location");
+    let own = std::fs::read(&marker).unwrap();
+    std::fs::copy(dir.path().join("d2/.location"), &marker).unwrap();
+    let out = run(&db, &["location", "online", "d1"], None);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("身份标记不符：接上的像是存储位置 d2"), "{err}");
+    assert!(line("d1").contains("offline"), "{}", line("d1"));
+    // 换回原来的标记：上线，恢复启用。
+    std::fs::write(&marker, own).unwrap();
+    let said = ok(&db, &["location", "online", "d1"], None);
+    assert!(
+        said.contains("d1 已上线") && said.contains("现在的期望状态是 enabled"),
+        "{said}"
+    );
+    assert!(said.contains("location set d1 --desired offline"), "{said}");
+    assert!(line("d1").contains("在线  enabled"), "{}", line("d1"));
+    // 只读时下线：列表里说上线后回到只读，上线后果然是只读。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "read-only"],
+        None,
+    );
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "offline"],
+        None,
+    );
+    let list = ok(&db, &["location", "list"], None);
+    assert!(
+        list.contains("d1  local-dir  offline（之后回到 read-only）"),
+        "{list}"
+    );
+    // 只改期望状态：提示它不会因此接入。
+    let hint = ok(
+        &db,
+        &["location", "set", "d1", "--desired", "read-only"],
+        None,
+    );
+    assert!(hint.contains("location online d1"), "{hint}");
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "offline"],
+        None,
+    );
+    assert!(ok(&db, &["location", "online", "d1"], None).contains("期望状态是 read-only"));
+    assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
+    // 只读时排空，再取消排空：回到只读。
+    let out = run(&db, &["location", "cancel-drain", "d1"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("没有在排空"));
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "drained"],
+        None,
+    );
+    assert!(
+        ok(&db, &["location", "cancel-drain", "d1"], None)
+            .contains("已取消排空 d1，回到 read-only")
+    );
+    assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
+}
+
 /// 元数据库丢了：从存储位置里的快照恢复，文件读得回来；快照之后的改动不在。
 #[test]
 fn a_lost_metadata_database_is_recovered_from_snapshots_on_storage_locations() {

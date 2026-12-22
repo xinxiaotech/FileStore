@@ -123,3 +123,77 @@ fn a_surplus_copy_waiting_for_reclaim_is_taken_back_when_it_is_the_last_one() {
     m.layer.reclaim().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
+
+/// 只在“可以靠它移除别处副本”的存储位置上找：在线、没有下线、现在读得到自己的身份标记。别的算没
+/// 找过，恢复保护不解除。
+#[test]
+fn a_location_that_cannot_be_relied_on_is_not_searched() {
+    use crate::placement::{DesiredState, ObservedState};
+    use crate::storage::StorageError;
+    use crate::storage::memory::Op;
+    type Break = fn(&Multi);
+    let cases: [(&str, Break); 3] = [
+        ("下线、还没放开", |m| {
+            m.edit_location(1, |l| l.desired = DesiredState::Offline)
+        }),
+        ("正在确认或离线", |m| {
+            m.edit_location(1, |l| l.observed = ObservedState::Offline)
+        }),
+        ("读不到身份标记", |m| {
+            m.controls[1].fail_next(Op::Identity, StorageError::Unavailable, 100)
+        }),
+    ];
+    for (what, broken) in cases {
+        let m = Multi::new(2, copies(1));
+        // 写在第一个上的一份，搬到第二个。
+        let (object, _) = loop {
+            let (_, o, l) = one(&m);
+            if l == lid(0) {
+                break (o, l);
+            }
+        };
+        move_file(&m, object, lid(0), lid(1));
+        crate::recovery::begin(&m.meta, crate::recovery::Origin::Snapshot, None).unwrap();
+        broken(&m);
+        let r = m.layer.check().unwrap();
+        assert!(r.refound.is_empty(), "{what}");
+        assert!(!m.replicas()[&object].contains(&lid(1)), "{what}");
+        let h = crate::recovery::hold(&m.meta).unwrap().expect(what);
+        assert!(h.checked.unwrap().missing.contains(&lid(1)), "{what}");
+    }
+}
+
+/// 找到一半才上线的存储位置，前面的 object 没有在它上面找过：不判为丢失，恢复保护不解除。
+#[test]
+fn a_location_brought_online_halfway_through_the_check_still_counts_as_not_searched() {
+    let m = Multi::new(2, copies(1));
+    let mut moved = Vec::new();
+    while moved.len() < 2 {
+        let (_, o, l) = one(&m);
+        if l == lid(0) {
+            move_file(&m, o, lid(0), lid(1));
+            moved.push(o);
+        }
+    }
+    crate::recovery::begin(&m.meta, crate::recovery::Origin::Snapshot, None).unwrap();
+    let store = m.layer.store_of(lid(1)).unwrap();
+    m.layer.detach(lid(1));
+    // 读完有记录的之后，总数加上要找的两个：找第二个之前接上。
+    let recorded: usize = m.replicas().values().map(|l| l.len()).sum();
+    let r = m
+        .layer
+        .check_with(&mut |done, total| {
+            if total == recorded + 2 && done == recorded + 1 {
+                m.layer.attach(lid(1), store.clone());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(r.refound.len(), 1, "{r:?}");
+    assert!(r.lost.is_empty(), "{r:?}");
+    let h = crate::recovery::hold(&m.meta).unwrap().expect("保护还在");
+    assert_eq!(h.checked.unwrap().missing, vec![lid(1)]);
+    // 再查一次就找全了。
+    assert_eq!(m.layer.check().unwrap().refound.len(), 1);
+    assert!(crate::recovery::hold(&m.meta).unwrap().is_none());
+}

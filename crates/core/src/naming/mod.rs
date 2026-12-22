@@ -441,6 +441,33 @@ impl Fs {
         self.data.flush_all()
     }
 
+    /// 还有数据没写到存储位置上的文件（路径，有几个名字的写第一个）；不是文件内容的 blob 写成
+    /// `blob <id>`。已经删除、只是还开着的文件不算。停止时用它说明丢了什么。
+    pub fn unsaved_files(&self) -> Vec<String> {
+        let blobs: Vec<BlobId> = self.data.unsaved().into_iter().map(|(b, _)| b).collect();
+        let files = path::files_of_blobs(&self.meta, &blobs).unwrap_or_default();
+        let deleted = |b: &BlobId| {
+            self.read_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM inode WHERE blob_id=?1)",
+                    params![b.0.as_slice()],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap_or(false)
+        };
+        let mut out: Vec<String> = blobs
+            .iter()
+            .filter_map(|b| match files.get(b) {
+                Some(f) => Some(f.path.clone()),
+                None if deleted(b) => None,
+                None => Some(format!("blob {b}")),
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// 管理类入口（网页、WebDAV、命令行、Windows 挂载）用的身份：有超级用户的权限，
     /// 新建的文件和目录归根目录的属主（也就是文件系统的所有者）。
     pub fn admin_ctx(&self) -> Ctx {

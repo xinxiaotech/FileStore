@@ -3419,3 +3419,94 @@ fn a_cancelled_eviction_leaves_the_other_expired_cache_replicas_for_next_time() 
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
 }
+
+/// 停止时刷出全部：卡住的几个 blob 占不满同时刷出的名额，别的照样写出去。
+#[test]
+fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
+    let m = Multi::new(4, copies(1));
+    let on = |disk: &str| {
+        Policy::new(vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::tag("disk", disk),
+        )])
+    };
+    let dirty = |disk: &str| -> Vec<BlobId> {
+        (0..12)
+            .map(|_| {
+                let id = m.layer.create().unwrap();
+                m.set_blob_policy(id, Some(on(disk)));
+                m.layer.write_at(id, 0, b"abcdef").unwrap();
+                id
+            })
+            .collect()
+    };
+    let (stuck, fine) = (dirty("a"), dirty("b"));
+    assert_eq!(m.layer.unsaved().len(), 24);
+    std::thread::scope(|s| {
+        let held = [0, 1].map(|i| m.controls[i].hold_until_dropped(Op::Put));
+        let all = s.spawn(|| m.layer.flush_all());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let left = || -> BTreeSet<BlobId> { m.layer.unsaved().iter().map(|(b, _)| *b).collect() };
+        while fine.iter().any(|b| left().contains(b)) {
+            assert!(std::time::Instant::now() < deadline, "{}", left().len());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(left(), stuck.iter().copied().collect());
+        // 每个都有人在写之后，不再有进展：停止时靠它看出剩下的都卡住了。
+        while m.controls[0].held() + m.controls[1].held() < stuck.len() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = m.layer.flush_progress();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(m.layer.flush_progress(), before);
+        assert!(!all.is_finished());
+        drop(held);
+        assert_eq!(all.join().unwrap(), 0);
+    });
+    assert!(m.layer.unsaved().is_empty());
+}
+
+/// 停止时刷出全部，盘只是慢：一直有写完的 object 就是有进展，不加线程。
+#[test]
+fn flushing_large_files_to_a_slow_disk_does_not_start_more_threads() {
+    let m = Multi::new(1, copies(1));
+    let step = m.layer.tile_size();
+    for _ in 0..8 {
+        let id = m.layer.create().unwrap();
+        for n in 0..16 {
+            m.layer.write_at(id, n * step, b"x").unwrap();
+        }
+    }
+    m.controls[0].set_delay(Duration::from_millis(50));
+    std::thread::scope(|s| {
+        let all = s.spawn(|| m.layer.flush_all());
+        let mut most = 0;
+        while !all.is_finished() {
+            most = most.max(m.layer.flushing());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(all.join().unwrap(), 0);
+        assert_eq!(most, 4);
+    });
+}
+
+/// 没写出去的照实报告：是哪些 blob、各有多少字节。
+#[test]
+fn what_could_not_be_flushed_is_reported() {
+    let m = Multi::new(1, copies(1));
+    let ids: Vec<_> = (0..3)
+        .map(|_| {
+            let id = m.layer.create().unwrap();
+            m.layer.write_at(id, 0, b"abcdef").unwrap();
+            id
+        })
+        .collect();
+    m.layer.delete(ids[2]).unwrap();
+    m.controls[0].fail_next(Op::Put, StorageError::NoSpace, 1);
+    assert_eq!(m.layer.flush_all(), 1);
+    let left = m.layer.unsaved();
+    assert_eq!(left.len(), 1);
+    assert!(ids[..2].contains(&left[0].0) && left[0].1 == 6, "{left:?}");
+    assert_eq!(m.layer.flush_all(), 0);
+}

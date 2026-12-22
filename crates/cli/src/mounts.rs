@@ -89,6 +89,8 @@ pub struct Mounts {
     /// 这个文件系统在本机配置里的自动挂载记录；用不了时是原因（找不到配置目录，
     /// 或者启动时读不了、看不懂那个文件）。用不了时不能勾选自动挂载，那个文件也不会被改写。
     config: Mutex<Result<AutoMounts, String>>,
+    /// 直接退出时撤掉挂载点用的，每个挂载点一个（见 [`Mounts::detach_all`]）。锁只拿一瞬间。
+    detachers: Mutex<Vec<(PathBuf, sys::Detacher)>>,
 }
 
 /// `mounts` 命令里的一行：挂载点、状态（没有运行中的常驻进程时不写）、子目录和选项。
@@ -140,6 +142,12 @@ pub fn same_options(r: &AutoMount, subtree: &str, read_only: bool, allow_other: 
         && r.allow_other == (allow_other && sys::HAS_ALLOW_OTHER)
 }
 
+/// 常驻进程启动时、接入存储位置之前调用：准备好卸载要用的东西，之后有存储位置没有回应也卸载得了。
+pub fn prepare() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    filestore_fuse::prepare();
+}
+
 /// 挂载点的规范写法：Linux 和 macOS 是绝对路径，Windows 的盘符写成 `Z:`。
 /// 命令行和常驻进程的当前目录不同，所以发请求之前要先规范化。
 pub fn normalize(p: &Path) -> Result<PathBuf, String> {
@@ -153,6 +161,7 @@ impl Mounts {
             fs,
             list: Mutex::new(Vec::new()),
             config: Mutex::new(config),
+            detachers: Mutex::default(),
         }
     }
 
@@ -303,7 +312,12 @@ impl Mounts {
         if self.fs.getattr(ino).map_err(|e| e.to_string())?.kind != Kind::Dir {
             return Err(format!("{} 不是目录", r.subtree));
         }
-        sys::mount(&self.fs, &r.mountpoint, ino, r.read_only, r.allow_other)
+        let h = sys::mount(&self.fs, &r.mountpoint, ino, r.read_only, r.allow_other)?;
+        let mut all = self.detachers.lock().unwrap();
+        // 同一个挂载点上一次的已经不在了，否则挂不上。
+        all.retain(|(p, _)| *p != r.mountpoint);
+        all.push((r.mountpoint.clone(), sys::detacher(&h)));
+        Ok(h)
     }
 
     /// 挂载。`auto`：记进本机配置，常驻进程启动时自动挂载。这个挂载点上要是留着一条
@@ -544,6 +558,33 @@ impl Mounts {
             .collect()
     }
 
+    /// 不再等没有回应的存储位置、马上要直接退出时：只请系统撤掉还是自己的每个挂载点，免得进程
+    /// 没了留下断开的挂载点。不拿列表的锁（可能正有人拿着它卡在写数据里），不等会话结束，不写出
+    /// 数据；各在各的线程里做，一共最多等 `limit`。返回没撤掉的说明。
+    pub fn detach_all(&self, limit: Duration) -> Vec<String> {
+        let all = self.detachers.lock().unwrap().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut left: Vec<PathBuf> = Vec::new();
+        for (path, d) in all {
+            left.push(path.clone());
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send((path, d.detach(limit))));
+        }
+        let deadline = Instant::now() + limit + Duration::from_secs(1);
+        let mut failed = Vec::new();
+        while !left.is_empty()
+            && let Ok((path, r)) =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            left.retain(|p| *p != path);
+            if let Err(e) = r {
+                failed.push(format!("{}：{e}", path.display()));
+            }
+        }
+        failed.extend(left.iter().map(|p| format!("{}：没有回应", p.display())));
+        failed
+    }
+
     /// 退出前卸载全部；忙的卸不掉，返回它们的说明。本机配置里的记录不动，下次启动时照样自动挂载。
     pub fn unmount_all(&self) -> Vec<String> {
         let mut list = self.list.lock().unwrap();
@@ -551,7 +592,17 @@ impl Mounts {
         let mut failed = Vec::new();
         for mut e in list.drain(..) {
             if let Err(err) = Self::take_down(&e.record.mountpoint, &mut e.handle) {
-                failed.push(format!("{}：{err}", e.record.mountpoint.display()));
+                // 正被使用：先让它从目录树上消失，免得进程没了留下断开的挂载点。
+                let gone = e.handle.take().is_some_and(|h| sys::let_go(h).is_ok());
+                failed.push(format!(
+                    "{}：{err}{}",
+                    e.record.mountpoint.display(),
+                    if gone {
+                        "（已经从目录上撤下，还开着里面文件的程序之后读写会失败）"
+                    } else {
+                        ""
+                    }
+                ));
             }
         }
         failed
@@ -627,6 +678,23 @@ mod sys {
     pub const UNSUPPORTED: &str = "";
     pub const HAS_ALLOW_OTHER: bool = true;
     pub type Handle = filestore_fuse::Mounted;
+    #[derive(Clone)]
+    pub struct Detacher(filestore_fuse::Detacher);
+
+    impl Detacher {
+        pub fn detach(&self, limit: Duration) -> Result<(), String> {
+            self.0.detach(limit).map_err(|e| e.to_string())
+        }
+
+        #[cfg(all(test, target_os = "linux"))]
+        pub fn ended(&self) -> bool {
+            self.0.ended()
+        }
+    }
+
+    pub fn detacher(h: &Handle) -> Detacher {
+        Detacher(h.detacher())
+    }
 
     pub fn normalize(p: &Path) -> Result<PathBuf, String> {
         std::path::absolute(p).map_err(|e| e.to_string())
@@ -679,6 +747,13 @@ mod sys {
         h.unmount().map_err(|e| e.to_string())
     }
 
+    /// 卸载不掉（正被使用）、又马上要退出：从目录树上撤下就放手，不等会话结束。
+    pub fn let_go(h: Handle) -> Result<(), String> {
+        let r = detacher(&h).detach(Duration::from_secs(5));
+        h.abandon();
+        r
+    }
+
     /// 已经不在的挂载：放手，不按路径卸载。
     pub fn discard(h: Handle) {
         h.abandon();
@@ -693,7 +768,27 @@ mod sys {
     pub const UNSUPPORTED: &str = "";
     /// WinFsp 的挂载对所有人开放，没有“允许其他用户访问”这个选项。
     pub const HAS_ALLOW_OTHER: bool = false;
-    pub struct Handle(Option<filestore_winfsp::Mounted>);
+    /// 和 [`Detacher`] 共用：谁先取走谁停掉它。
+    pub struct Handle(Arc<Mutex<Option<filestore_winfsp::Mounted>>>);
+
+    #[derive(Clone)]
+    pub struct Detacher(Arc<Mutex<Option<filestore_winfsp::Mounted>>>);
+
+    pub fn detacher(h: &Handle) -> Detacher {
+        Detacher(h.0.clone())
+    }
+
+    impl Detacher {
+        /// WinFsp 的绑定没有只撤挂载点的操作，只能停掉整个挂载：要等进行中的操作结束，等不等由
+        /// 调用方决定。正被别人停着的不管。
+        pub fn detach(&self, _limit: Duration) -> Result<(), String> {
+            let taken = self.0.lock().unwrap().take();
+            if let Some(m) = taken {
+                m.stop();
+            }
+            Ok(())
+        }
+    }
 
     fn drive(p: &Path) -> Option<String> {
         let s = p.to_str()?.trim_end_matches(['\\', '/']);
@@ -746,15 +841,23 @@ mod sys {
         INIT.get_or_init(|| filestore_winfsp::init().map_err(|e| format!("{e}；请先安装 WinFsp")))
             .clone()?;
         let opts = filestore_winfsp::MountOptions { root, read_only };
-        filestore_winfsp::mount(fs.clone(), p.to_str(), &opts).map(|m| Handle(Some(m)))
+        filestore_winfsp::mount(fs.clone(), p.to_str(), &opts)
+            .map(|m| Handle(Arc::new(Mutex::new(Some(m)))))
     }
 
     pub fn unmount(h: &mut Handle) -> Result<(), String> {
-        if let Some(m) = h.0.take() {
+        let taken = h.0.lock().unwrap().take();
+        if let Some(m) = taken {
             m.stop();
         }
         Ok(())
     }
+    /// 停掉不会因为正被使用而失败，不会走到这里。
+    pub fn let_go(h: Handle) -> Result<(), String> {
+        discard(h);
+        Ok(())
+    }
+
     /// 看起来已经不在的挂载：停掉它。WinFsp 的挂载丢掉句柄不会撤掉，而“盘符或目录不存在”
     /// 也可能只是一次读根目录出错，这时直接丢掉会留下一个还挂着、却不在列表里的盘符。
     /// 停掉时撤的是这个挂载自己的挂载点，不是按路径找，不会碰到别的东西。
@@ -775,6 +878,18 @@ mod sys {
     pub const UNSUPPORTED: &str = "这个版本不带挂载；请用 WebDAV（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本";
     pub const HAS_ALLOW_OTHER: bool = false;
     pub struct Handle;
+    #[derive(Clone)]
+    pub struct Detacher;
+
+    pub fn detacher(_: &Handle) -> Detacher {
+        Detacher
+    }
+
+    impl Detacher {
+        pub fn detach(&self, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
 
     pub fn normalize(p: &Path) -> Result<PathBuf, String> {
         Ok(p.to_path_buf())
@@ -792,6 +907,9 @@ mod sys {
         Ok(())
     }
     pub fn discard(_: Handle) {}
+    pub fn let_go(_: Handle) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -860,6 +978,64 @@ mod tests {
         assert_eq!(left[0].mountpoint, b);
         assert!(!left[0].read_only);
         assert!(mounts.unmount_all().is_empty());
+    }
+
+    /// 不再等没有回应的存储位置、直接退出之前：不管有没有人拿着列表的锁，每个自己的挂载点都撤掉，
+    /// 正被使用的也一样；同一个目录上后来挂的别的文件系统不动。
+    #[test]
+    fn leaving_in_a_hurry_takes_down_our_mountpoints_and_nothing_else() {
+        if !fuse_available() {
+            eprintln!("没有 FUSE，跳过");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mounts_of = |name: &str| {
+            let db = d.path().join(name);
+            create_fs(&db, 4096, None, None).unwrap();
+            let o = open_all(&Some(db.clone()), Need::Nothing).unwrap();
+            let fs = Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock)).unwrap();
+            Mounts::new(
+                Arc::new(fs),
+                AutoMounts::in_dir(&d.path().join("conf"), &db),
+            )
+        };
+        let (ours, other) = (mounts_of("fs.db"), mounts_of("other.db"));
+        let points = ["idle", "busy", "taken"].map(|n| d.path().join(n));
+        for p in &points {
+            std::fs::create_dir(p).unwrap();
+            ours.mount(p, "/", false, false, false).unwrap();
+        }
+        let [idle, busy, taken] = &points;
+        // 用户在外面卸载了一个，另一个文件系统挂在了同一个目录上，这里还没有发现。
+        let st = std::process::Command::new("fusermount3")
+            .arg("-u")
+            .arg(taken)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        // 会话随之结束，要一小会儿；结束之前设备号可能已经给了新的挂载，分不清是谁的。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ours
+            .detachers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, d)| p == taken && d.ended())
+        {
+            assert!(Instant::now() < deadline, "会话没有结束");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        other.mount(taken, "/", false, false, false).unwrap();
+        let _open = std::fs::File::open(busy).unwrap();
+        {
+            let _held = ours.list.lock().unwrap();
+            let failed = ours.detach_all(Duration::from_secs(10));
+            assert!(failed.is_empty(), "{failed:?}");
+        }
+        assert!(!sys::alive(idle) && !sys::alive(busy));
+        assert!(sys::alive(taken), "别人的不能动");
+        std::fs::write(idle.join("x"), b"").unwrap();
+        assert!(other.unmount_all().is_empty());
     }
 
     /// 启动时没挂上的自动挂载取消勾选后，既没有挂着，也没有记录，从列表里去掉；

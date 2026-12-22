@@ -1290,12 +1290,12 @@ fn commands_coexist_with_a_running_serve() {
             && listed.contains("上次检查（"),
         "{listed}"
     );
-    // 查看状态：成功，并说明这个存储位置被占用。
+    // 查看状态：转给 serve 回答，看得到存储位置真实的状态。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
         assert!(o.status.success(), "{args:?}: {}", text(&o));
         assert!(
-            text(&o).contains("正被另一个实例使用"),
+            text(&o).contains("  在线  enabled  总 ") && !text(&o).contains("另一个实例"),
             "{args:?}: {}",
             text(&o)
         );
@@ -1676,12 +1676,27 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
         "{}",
         loc("d1")
     );
-    // 取消排空就清掉。
-    assert_eq!(post("/api/location/desired?name=d1&desired=enabled").0, 200);
+    // 取消排空就清掉，回到排空之前的期望状态。
+    assert_eq!(
+        post("/api/location/cancel-drain?name=d1"),
+        (200, "{\"desired\":\"enabled\"}".to_string())
+    );
     assert!(
-        loc("d1").contains("\"drain_fallback\":null"),
+        loc("d1").contains("\"desired\":\"enabled\",\"drain_fallback\":null"),
         "{}",
         loc("d1")
+    );
+    // 不在排空的取消不了。
+    assert_eq!(post("/api/location/cancel-drain?name=d1").0, 409);
+    // 只读时排空：取消后回到只读。
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=read-only").0,
+        200
+    );
+    assert_eq!(post("/api/location/desired?name=d1&desired=drained").0, 200);
+    assert_eq!(
+        post("/api/location/cancel-drain?name=d1"),
+        (200, "{\"desired\":\"read-only\"}".to_string())
     );
 }
 
@@ -2952,6 +2967,148 @@ fn rule_and_tag_mistakes_are_400_with_the_bare_message_and_a_missing_rule_is_404
     assert!(out.contains("没有编号为 999 的新文件规则"), "{out}");
     let (code, out) = post("/api/rules/attach?id=999&path=/r", "");
     assert_eq!(code, 404, "{out}");
+}
+
+#[test]
+fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let loc = |name: &str| {
+        let all = String::from_utf8(http(&addr, "GET", "/api/locations", &[], b"").1).unwrap();
+        let at = all
+            .find(&format!("\"name\":\"{name}\""))
+            .unwrap_or_else(|| panic!("{all}"));
+        let end = all[at..].find("\"error_resolved\"").unwrap() + at;
+        all[at..end].to_string()
+    };
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "等待超时：{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let d1 = dir.path().join("d1");
+    // Windows 不允许改名正被占用的目录：那里只挪走身份标记，和换成了没有标记的目录一样。
+    let (pulled, away) = if cfg!(windows) {
+        (d1.join(".location"), d1.join(".location.away"))
+    } else {
+        (d1.clone(), dir.path().join("d1.away"))
+    };
+    // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
+    std::fs::rename(&pulled, &away).unwrap();
+    wait("d1 判定离线", &|| {
+        loc("d1").contains("\"online\":false") && loc("d1").contains("\"confirming\":false")
+    });
+    // 命令行的状态和概况都说它离线了、要用户做什么；日志里也有。
+    let db = dir.path().join("fs.db");
+    let says = |args: &[&str], what: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains(what), "{args:?}: {out}");
+        out
+    };
+    let lost = "，不会自动恢复：接回后用 location online d1 上线";
+    says(&["location", "status"], lost);
+    let s = says(&["maintain", "status"], lost);
+    assert!(!s.contains("没有待处理的事"), "{s}");
+    let event = |what: &str| {
+        let all = http(&addr, "GET", "/api/events", &[], b"").1;
+        String::from_utf8(all).unwrap().contains(what)
+    };
+    wait("日志说 d1 离线了", &|| event(lost));
+    // 接回来：探测发现又能访问了，但它保持离线，等用户上线。
+    std::fs::rename(&away, &pulled).unwrap();
+    wait("探测发现 d1 又能访问了", &|| {
+        loc("d1").contains("\"reachable\":true")
+    });
+    assert!(loc("d1").contains("\"online\":false"), "{}", loc("d1"));
+    let back = "存储位置 d1 又能访问了，但不会自动恢复：用 location online d1 上线";
+    says(&["location", "status"], back);
+    says(&["maintain", "status"], back);
+    wait("日志说 d1 又能访问了", &|| event(back));
+    let (c, body) = post("/api/location/online?name=d1");
+    assert_eq!(
+        (c, body.as_str()),
+        (200, "{\"already\":false,\"desired\":\"enabled\"}")
+    );
+    assert!(
+        loc("d1").contains("\"online\":true,\"attached\":true,\"reachable\":false"),
+        "{}",
+        loc("d1")
+    );
+    assert_eq!(
+        post("/api/location/online?name=d1"),
+        (200, "{\"already\":true,\"desired\":null}".to_string())
+    );
+    says(&["maintain", "status"], "没有待处理的事");
+
+    // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
+    assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    assert!(
+        loc("d1").contains("\"online\":false,\"attached\":false"),
+        "{}",
+        loc("d1")
+    );
+    let marker = d1.join(".location");
+    let own = std::fs::read(&marker).unwrap();
+    std::fs::copy(dir.path().join("d2/.location"), &marker).unwrap();
+    let (c, body) = post("/api/location/online?name=d1");
+    assert_eq!(c, 409, "{body}");
+    assert!(
+        body.contains("\"found_name\":\"d2\"") && body.contains("身份标记不符"),
+        "{body}"
+    );
+    assert!(
+        loc("d1").contains("\"desired\":\"offline\""),
+        "{}",
+        loc("d1")
+    );
+    assert!(loc("d1").contains("身份标记不符"), "{}", loc("d1"));
+    // 换回原来的标记：上线成功，恢复启用，原因清掉。
+    std::fs::write(&marker, own).unwrap();
+    assert_eq!(post("/api/location/online?name=d1").0, 200);
+    let l = loc("d1");
+    assert!(
+        l.contains("\"desired\":\"enabled\"") && l.contains("\"online\":true"),
+        "{l}"
+    );
+    assert!(!l.contains("身份标记不符"), "{l}");
+    assert_eq!(post("/api/location/online?name=nope").0, 409);
+    // 只读时下线：记着只读。命令行的上线转给运行中的服务，上线后回到只读。
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=read-only").0,
+        200
+    );
+    assert!(
+        loc("d1").contains("\"resume_desired\":null"),
+        "{}",
+        loc("d1")
+    );
+    assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    assert!(
+        loc("d1").contains("\"resume_desired\":\"read-only\""),
+        "{}",
+        loc("d1")
+    );
+    cli(&dir.path().join("fs.db"), &["location", "online", "d1"]);
+    let l = loc("d1");
+    assert!(
+        l.contains("\"desired\":\"read-only\"") && l.contains("\"online\":true"),
+        "{l}"
+    );
 }
 
 /// 有常驻进程时，`metadata snapshot` 和 `metadata snapshots` 转给它：快照作为手动开始的后台任务做。

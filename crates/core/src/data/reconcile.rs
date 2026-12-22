@@ -327,6 +327,12 @@ impl DataLayer {
                 .meta
                 .with(|c| Ok(replicas_of(c, object)?.removals(&p, &policy.min_copies, &view)))?;
             for (loc, _) in removals {
+                // 靠别处的副本才移除这一份：先确认它们所在的存储位置现在真的还是那些存储位置。
+                // 视图里的在线可能是旧的，盘刚被换掉、还没有别的调用发现时，那里其实没有副本。
+                if !self.others_confirmed(object, loc, &view)? {
+                    report.unsatisfied = true;
+                    return Ok(report);
+                }
                 match self.drop_replica(object, loc, &p, &policy.min_copies, &view)? {
                     Fate::Remove => report.removed += 1,
                     Fate::Protect => report.protected += 1,
@@ -339,6 +345,23 @@ impl DataLayer {
             return Err(DataError::ObjectUnavailable(object));
         }
         Ok(report)
+    }
+
+    /// `loc` 之外有这个 object 的副本、规划用的视图（`planned`）里在线的存储位置，现在是不是都
+    /// 读得到自己的身份标记。有一个不是就返回假（盘被换掉的随之离线），这一轮不移除副本，
+    /// 视图变了之后再调和。
+    fn others_confirmed(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        planned: &[LocationInfo],
+    ) -> Result<bool, DataError> {
+        let replicas = self.meta.with(|c| super::replicas_of(c, object))?.counted;
+        Ok(replicas
+            .iter()
+            .filter(|r| r.loc != loc)
+            .filter_map(|r| planned.iter().find(|l| l.id == r.loc && l.available()))
+            .all(|l| self.can_rely_on(l)))
     }
 
     /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份（见

@@ -8,6 +8,7 @@ use std::collections::hash_map::Entry;
 
 use rusqlite::{OptionalExtension, params};
 
+use super::extents::Bytes;
 use super::resolve::{Segment, resolve};
 use super::writes::Committing;
 use super::{
@@ -170,7 +171,7 @@ impl DataLayer {
 
         // 3. 读出可见数据，写成新 object。
         let mut fetched: HashMap<ObjectId, Vec<u8>> = HashMap::new();
-        let mut new_data: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut new_data: Vec<(u64, Bytes)> = Vec::new();
         for (run_start, run_len) in &runs {
             let mut buf = vec![0u8; *run_len as usize];
             for seg in segments
@@ -187,12 +188,12 @@ impl DataLayer {
                 buf[dst..dst + seg.len as usize]
                     .copy_from_slice(&data[from..from + seg.len as usize]);
             }
-            new_data.push((*run_start, buf));
+            new_data.push((*run_start, buf.into()));
         }
         let mut uploaded = Vec::new();
         for (run_start, buf) in &new_data {
             for (chunk_start, chunk) in self.split(*run_start, buf) {
-                uploaded.push(self.upload(id, chunk_start, chunk, Purpose::Compact)?);
+                uploaded.push(self.upload(id, chunk_start, &chunk, Purpose::Compact)?);
             }
         }
 

@@ -450,6 +450,12 @@ impl LocationInfo {
 /// 提供存储位置视图。由存储位置管理实现，数据层只读取。
 pub trait Locations: Send + Sync {
     fn locations(&self) -> Vec<LocationInfo>;
+
+    /// 往这个存储位置的调用不用再等了：它已经判定离线（正在确认的、只是慢的不算），调用不知道
+    /// 还会不会返回。
+    fn lost(&self, _: LocationId) -> bool {
+        false
+    }
 }
 
 /// 提供策略。由使用数据层的一方实现，数据层不保存策略定义。

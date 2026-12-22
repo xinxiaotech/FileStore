@@ -17,13 +17,15 @@ mod refind;
 mod repair;
 mod resolve;
 mod verify;
+mod writers;
 mod writes;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -41,7 +43,7 @@ pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
 pub use compact::{CompactOutcome, CompactReport};
 pub use error::DataError;
-use extents::Extents;
+use extents::{Bytes, Extents};
 pub use inspect::{
     BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
@@ -124,6 +126,12 @@ impl Default for Options {
     }
 }
 
+/// 刷出全部时一开始同时刷出几个 blob，最多加到几个，多久没有进展就加一个。初值，未实测。一个没有
+/// 回应的存储位置里至多卡住它的并发上限那么多，再往后的排着队，判定离线之后马上失败、换地方写。
+const FLUSH_THREADS: usize = 4;
+const FLUSH_THREADS_MAX: usize = 64;
+const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+
 /// 测试挂钩的类型。
 #[cfg(test)]
 pub(crate) type TestHook = Box<dyn Fn(&DataLayer) + Send>;
@@ -163,6 +171,8 @@ pub struct DataLayer {
     tile_size: u64,
     options: Options,
     blobs: Mutex<HashMap<BlobId, Arc<Blob>>>,
+    /// 见 [`DataLayer::flush_progress`]。
+    flush_progress: AtomicU64,
     /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
     dirty_total: Mutex<u64>,
     dirty_drained: std::sync::Condvar,
@@ -220,6 +230,7 @@ impl DataLayer {
             tile_size,
             options,
             blobs: Mutex::default(),
+            flush_progress: AtomicU64::new(0),
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
@@ -309,7 +320,8 @@ impl DataLayer {
     /// 报告给使用方（挂载的 `df`、状态页）的总空间和可用空间，整个文件系统一种口径：
     ///
     /// - 只算现在能接收新数据的存储位置：启用、在线、已接入。只读、下线、排空中、离线的总空间
-    ///   和可用空间都不算；查询失败、给不出数值的也不算。
+    ///   和可用空间都不算；还没有查到过、给不出数值的也不算。
+    /// - 用最近一次查到的空间，不现查：一个存储位置没有回应时，看空间的人不跟着卡住。
     /// - 可用空间扣掉保留空间，不低于 0；触到保留空间的存储位置的总空间照算，可用空间是 0。
     /// - 不按份数折算：写一份要占几份的空间，由使用方自己理解。
     /// - 同一个底层文件系统上的几个存储位置（驱动给出相同的标识）只算一次：总空间和可用空间
@@ -324,12 +336,14 @@ impl DataLayer {
             let Some(store) = self.store(l.id) else {
                 continue;
             };
-            let Ok(st) = store.stat() else { continue };
+            let st = store.recorded_stat();
             let (Some(total), Some(free)) = (st.total, st.free) else {
                 continue;
             };
             let key = st.filesystem.ok_or(l.id);
             let e = seen.entry(key).or_insert((total, free, l.reserve));
+            // 各自记着的数不是同一时刻查的，取较小的。
+            e.1 = e.1.min(free);
             e.2 = e.2.min(l.reserve);
         }
         seen.values()
@@ -342,11 +356,80 @@ impl DataLayer {
     }
 
     /// 刷出所有有未提交数据的 blob，返回失败的个数。卸载或退出之前调用。
+    ///
+    /// 几个 blob 同时刷出。有的卡在没有回应的存储位置里时不耽误别的：一会儿没有任何进展（没有
+    /// 一份副本写完），就再加一个线程去刷还没轮到的，最多加到 [`FLUSH_THREADS_MAX`] 个。多出的线程不多占
+    /// 内存：要写的数据和文件的缓冲共用，回报之后还要留着的那些有总的上限。
     pub fn flush_all(&self) -> usize {
-        let ids: Vec<BlobId> = self.blobs.lock().unwrap().keys().copied().collect();
-        ids.into_iter()
-            .filter(|id| !matches!(self.flush(*id), Ok(()) | Err(DataError::BlobNotFound)))
-            .count()
+        let queue = Mutex::new(self.unsaved().into_iter().map(|(id, _)| id));
+        let failed = AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let Some(id) = queue.lock().unwrap().next() else {
+                    return;
+                };
+                self.flush_progress.fetch_add(1, Ordering::Relaxed);
+                if !matches!(self.flush(id), Ok(()) | Err(DataError::BlobNotFound)) {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+                self.flush_progress.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let waiting = || queue.lock().unwrap().len();
+        std::thread::scope(|s| {
+            let start = || std::thread::Builder::new().spawn_scoped(s, work);
+            let mut threads: Vec<_> = (0..waiting().min(FLUSH_THREADS))
+                .map_while(|_| start().ok())
+                .collect();
+            if threads.is_empty() {
+                // 一个线程也起不来：就在这里做。
+                return work();
+            }
+            let mut seen = (self.flush_progress(), Instant::now());
+            while !threads.iter().all(|t| t.is_finished()) {
+                std::thread::sleep(Duration::from_millis(2));
+                let now = self.flush_progress();
+                if now != seen.0 {
+                    seen = (now, Instant::now());
+                } else if seen.1.elapsed() >= FLUSH_STALL
+                    && waiting() > 0
+                    && threads.len() < FLUSH_THREADS_MAX
+                {
+                    threads.extend(start());
+                    seen.1 = Instant::now();
+                }
+            }
+        });
+        failed.into_inner()
+    }
+
+    /// 刷出全部的进展：[`flush_all`](Self::flush_all) 开始刷出和刷完了多少次，加上写完了多少份副本
+    /// （大文件要写很多份才刷完一次）。在变就是还有进展，停止时靠它看出剩下的是不是都卡住了。
+    pub fn flush_progress(&self) -> u64 {
+        self.flush_progress.load(Ordering::Relaxed) + self.background.finished()
+    }
+
+    /// 正在刷出的 blob 有几个。
+    #[cfg(test)]
+    pub(crate) fn flushing(&self) -> usize {
+        let blobs = self.blobs.lock().unwrap();
+        let busy = |b: &&Arc<Blob>| b.state.lock().unwrap().flushing.is_some();
+        blobs.values().filter(busy).count()
+    }
+
+    /// 还没写到存储位置上的 blob，和各自没写的字节数，按 id 排。
+    pub fn unsaved(&self) -> Vec<(BlobId, u64)> {
+        let all: Vec<(BlobId, Arc<Blob>)> = {
+            let blobs = self.blobs.lock().unwrap();
+            blobs.iter().map(|(id, b)| (*id, b.clone())).collect()
+        };
+        let mut left: Vec<(BlobId, u64)> = all
+            .into_iter()
+            .map(|(id, b)| (id, b.state.lock().unwrap().accounted))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        left.sort();
+        left
     }
 
     /// 删除 blob。之后对它的所有调用返回“不存在”；重复删除返回“不存在”。
@@ -698,9 +781,9 @@ impl DataLayer {
         extra: Option<&CommitHook>,
     ) -> Result<BTreeSet<u64>, DataError> {
         let mut uploaded = Vec::new();
-        for (start, data) in taken.iter() {
-            for (chunk_start, chunk) in self.split(start, data) {
-                uploaded.push(self.upload(id, chunk_start, chunk, Purpose::Write)?);
+        for (start, data) in taken.iter_shared() {
+            for (chunk_start, chunk) in self.split(start, &data) {
+                uploaded.push(self.upload(id, chunk_start, &chunk, Purpose::Write)?);
             }
         }
         let now = self.clock.now();
@@ -868,9 +951,20 @@ impl DataLayer {
         self.view
             .locations()
             .into_iter()
-            .filter(|l| l.observed == ObservedState::Offline || self.store(l.id).is_none())
+            .filter(|l| !l.available() || self.store(l.id).is_none())
             .map(|l| l.id)
             .collect()
+    }
+
+    /// 现在能不能靠这个存储位置上的文件：视图里可用、已经接入，并且读得到自己的身份标记。
+    /// 视图里的在线可能是旧的，盘刚坏了、被换掉、还没有别的调用发现时，那里其实没有副本；所以标记
+    /// 从设备上读，不用系统的缓存。移除别处的副本
+    /// 之前、把找回的文件记成副本之前都按它判断。
+    pub(crate) fn can_rely_on(&self, l: &LocationInfo) -> bool {
+        l.available()
+            && self
+                .store(l.id)
+                .is_some_and(|s| s.identity_from_device().is_ok())
     }
 
     // ---- 内部 ----
@@ -887,6 +981,12 @@ impl DataLayer {
             .iter()
             .find(|(id, _)| *id == loc)
             .map(|(_, s)| s.clone())
+    }
+
+    /// 这个存储位置现在交给数据层使用了没有。
+    #[cfg(test)]
+    pub(crate) fn has_store(&self, id: LocationId) -> bool {
+        self.store(id).is_some()
     }
 
     /// 不再使用一个存储位置。进行中的读写已经拿到的句柄不受影响。
@@ -934,7 +1034,7 @@ impl DataLayer {
     }
 
     /// 按 tile 边界和 `max_object_size` 切分一段连续的写入。
-    fn split<'a>(&self, start: u64, data: &'a [u8]) -> Vec<(u64, &'a [u8])> {
+    fn split(&self, start: u64, data: &Bytes) -> Vec<(u64, Bytes)> {
         let mut out = Vec::new();
         let mut pos = 0usize;
         while pos < data.len() {
@@ -943,7 +1043,7 @@ impl DataLayer {
             let n = to_tile_end
                 .min(self.options.max_object_size)
                 .min((data.len() - pos) as u64);
-            out.push((abs, &data[pos..pos + n as usize]));
+            out.push((abs, data.slice(pos..pos + n as usize)));
             pos += n as usize;
         }
         out
@@ -987,17 +1087,18 @@ impl DataLayer {
         &self,
         blob: BlobId,
         blob_offset: u64,
-        data: &[u8],
+        data: &Bytes,
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
-        if view.iter().all(|l| self.store(l.id).is_none()) {
-            return Err(DataError::NoLocation);
-        }
         let min = &policy.min_copies;
         let need = min.required();
+        if view.is_empty() {
+            // 有存储位置、只是都没有接入（下线、启动时没接入）的不在这里：下面说明缺在哪里。
+            return Err(DataError::NoLocation);
+        }
         let now = ts(self.clock.now());
         let mut targets = write_targets(&policy, &view);
         // 回报之后还在写的副本要把数据留在内存里。同时写的比达到保底必须的多时，先为这份数据
@@ -1081,7 +1182,9 @@ impl DataLayer {
                 reservation.take(),
             );
             let count = |done: &[Written]| min.count(&view, done.iter().map(|w| w.loc));
-            let progress = uploaded.writes.wait(|done| count(done) >= need);
+            let progress = uploaded
+                .writes
+                .wait(|done| count(done) >= need, |loc| self.view.lost(loc));
             let have = count(&progress.done);
             if have >= need {
                 return Ok(uploaded);
@@ -1174,10 +1277,10 @@ impl DataLayer {
             {
                 continue;
             }
-            let state = if self.store(l.id).is_none() {
-                "没有接入"
-            } else if l.desired == DesiredState::Offline {
+            let state = if l.desired == DesiredState::Offline {
                 "已下线"
+            } else if self.store(l.id).is_none() {
+                "没有接入"
             } else if l.observed == ObservedState::Offline {
                 "离线"
             } else if l.desired == DesiredState::ReadOnly {
@@ -1253,6 +1356,20 @@ impl DataLayer {
     /// 平时不需要调用：没写完的由调和器补齐。一次性的命令在退出之前、测试在核对副本之前用它。
     pub fn wait_background_writes(&self) {
         self.background.wait_idle();
+    }
+
+    /// 同 [`Self::wait_background_writes`]，但剩下的都写往已经离线的存储位置时不再等，返回它们各写往
+    /// 哪里，一份一个。常驻进程停止时用；离线要靠定期的核对看出来，等的时候那些核对要照常做。
+    pub fn wait_background_writes_or_lost(&self) -> Vec<LocationId> {
+        self.background.wait_idle_or_lost(|loc| self.view.lost(loc))
+    }
+
+    /// 只记在内存里、本来由后台维护写进元数据库的都写进去：核对时间、缓存副本的读取时间、等着重新
+    /// 规划的 blob（记成全量调和的请求）。退出之前调用；写不进去的丢掉也不要紧，之后会多做一次。
+    pub fn persist_notes(&self) {
+        self.flush_verified();
+        self.flush_touches();
+        let _ = self.persist_invalidated();
     }
 
     /// 为回报之后还在写的副本留在内存里的数据的字节数。

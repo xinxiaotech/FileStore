@@ -1,10 +1,53 @@
 //! 内存里的脏缓冲：一组互不重叠、互不相邻的区间，后写的覆盖先写的。
 
 use std::collections::BTreeMap;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
+
+/// 一段共用的数据：克隆和截取都不拷贝。写线程拿着它，刷出不用等卡住的线程还回来。
+#[derive(Clone, Debug)]
+pub(crate) struct Bytes {
+    buf: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Bytes {
+    /// 其中的一段（相对这一段的起点）。
+    pub(crate) fn slice(&self, range: Range<usize>) -> Self {
+        assert!(range.start <= range.end && range.end <= self.len());
+        Self {
+            buf: self.buf.clone(),
+            range: self.range.start + range.start..self.range.start + range.end,
+        }
+    }
+
+    /// 只有这一段的一份拷贝：不再占着整个缓冲。
+    pub(crate) fn detached(&self) -> Self {
+        self.to_vec().into()
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Self {
+        let range = 0..v.len();
+        Self {
+            buf: Arc::new(v),
+            range,
+        }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.range.clone()]
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Extents {
-    map: BTreeMap<u64, Vec<u8>>,
+    /// 写线程可能还拿着其中的（见 [`Bytes`]）：要改这样的一段时先拷贝一份。
+    map: BTreeMap<u64, Arc<Vec<u8>>>,
     /// 所有区间的字节数之和，随修改维护，用来按内存占用限制缓冲。
     bytes: u64,
 }
@@ -44,7 +87,7 @@ impl Extents {
             // 区间互不相邻，延长后若够到下一个区间就要合并，走通用路径。
             let blocked = grows && self.map.range(v_end + 1..=end).next().is_some();
             if !blocked {
-                let v = self.map.get_mut(&start).unwrap();
+                let v = Arc::make_mut(self.map.get_mut(&start).unwrap());
                 if grows {
                     self.bytes += end - v_end;
                     v.resize((end - start) as usize, 0);
@@ -77,7 +120,7 @@ impl Extents {
         let at = (offset - new_start) as usize;
         merged[at..at + data.len()].copy_from_slice(data);
         self.bytes += merged.len() as u64;
-        self.map.insert(new_start, merged);
+        self.map.insert(new_start, Arc::new(merged));
     }
 
     /// 丢弃 `len` 之后的数据。
@@ -92,7 +135,7 @@ impl Extents {
             let keep = len.saturating_sub(start) as usize;
             if keep < v.len() {
                 self.bytes -= (v.len() - keep) as u64;
-                v.truncate(keep);
+                Arc::make_mut(v).truncate(keep);
             }
         }
     }
@@ -122,14 +165,24 @@ impl Extents {
             }
             let from = (*s).max(start);
             let to = v_end.min(end);
-            out.map
-                .insert(from, v[(from - s) as usize..(to - s) as usize].to_vec());
+            out.map.insert(
+                from,
+                Arc::new(v[(from - s) as usize..(to - s) as usize].to_vec()),
+            );
         }
         out
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.map.iter().map(|(s, v)| (*s, v.as_slice()))
+    }
+
+    /// 同 [`Self::iter`]，给出的数据和缓冲共用，不拷贝。
+    pub(crate) fn iter_shared(&self) -> impl Iterator<Item = (u64, Bytes)> {
+        self.map.iter().map(|(s, v)| {
+            let (buf, range) = (v.clone(), 0..v.len());
+            (*s, Bytes { buf, range })
+        })
     }
 }
 
@@ -154,6 +207,24 @@ mod tests {
         e.write(10, b"x");
         e.write(0, b"y");
         assert_eq!(e.iter().count(), 2);
+    }
+
+    #[test]
+    fn shared_pieces_keep_their_bytes_when_the_buffer_changes() {
+        let mut e = Extents::default();
+        e.write(0, b"abcdef");
+        let (_, all) = e.iter_shared().next().unwrap();
+        let piece = all.slice(1..5).slice(1..3);
+        assert_eq!(
+            all.as_ptr(),
+            e.iter().next().unwrap().1.as_ptr(),
+            "没有拷贝"
+        );
+        e.write(2, b"XY");
+        e.truncate(3);
+        assert_eq!((&*all, &*piece), (&b"abcdef"[..], &b"cd"[..]));
+        assert_eq!(&*piece.detached(), b"cd");
+        assert_eq!(e.iter().next().unwrap().1, b"abX");
     }
 
     #[test]
