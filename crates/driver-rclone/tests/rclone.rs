@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use filestore_core::storage::contract;
 use filestore_core::storage::external::{ExternalStore, Registry};
+use filestore_core::storage::managed::ManagedStore;
 use filestore_core::storage::{Config, LocationId, ObjectId, ObjectStore, StorageError};
 
 /// 1.64 起才会先传成 `.partial` 再改名。
@@ -124,7 +125,7 @@ fn the_rclone_driver_on_a_real_rclone() {
         std::env::remove_var("RCLONE_BWLIMIT");
         std::env::set_var("DRIVER_RCLONE_LEASE_SECONDS", "2");
     }
-    a_lease_taken_over_stops_this_side(&here, &dir.path().join("taken"));
+    a_lease_taken_over_takes_this_side_offline(&here, &dir.path().join("taken"));
 }
 
 fn keeps_the_contract(here: &Registry, path: &Path) {
@@ -281,8 +282,8 @@ fn rclone_never_outlives_the_driver(base: &Path) {
     }
 }
 
-fn a_lease_taken_over_stops_this_side(here: &Registry, path: &Path) {
-    let s = open(here, path);
+fn a_lease_taken_over_takes_this_side_offline(here: &Registry, path: &Path) {
+    let s = Arc::new(open(here, path));
     s.init(ID).unwrap();
     s.put(oid(1), b"x").unwrap();
     let far = 1u64 << 40;
@@ -291,18 +292,31 @@ fn a_lease_taken_over_stops_this_side(here: &Registry, path: &Path) {
         format!("{{\"owner\":\"someone else\",\"until\":{far}}}"),
     )
     .unwrap();
-    let e = eventually("发现租约被拿走", || match s.put(oid(2), b"y") {
-        Err(StorageError::NeedsAttention(m)) => Some(m),
-        Ok(()) => {
-            // 这时可能正好被拿走。
-            let _ = s.delete(oid(2));
-            None
-        }
-        Err(_) => None,
+    // 进行中的说明原因；之后驱动退出、再启动时接入不上，存储位置就判定离线了。
+    let m = ManagedStore::new(ID, s.clone(), Default::default());
+    let health = m.health();
+    eventually("判定离线", || {
+        let _ = m.put(oid(2), b"y");
+        let _ = m.delete(oid(2));
+        m.check();
+        health.offline_for()
     });
-    assert!(e.contains("接手"), "{e}");
+    let e = health.last_error().unwrap().message;
+    assert!(e.contains("另一台机器"), "{e}");
     assert!(s.get(oid(1)).is_err());
+    // 还占着时不算又能访问了；对方放开之后算，能重新接入。
+    m.probe_device(true);
+    m.check();
+    assert!(!health.reachable());
+    assert!(path.join(".lease").exists(), "别人的租约不能删");
+    std::fs::remove_file(path.join(".lease")).unwrap();
+    eventually("又能访问了", || {
+        m.check();
+        (health.own_in_a_row() >= 3).then_some(())
+    });
     s.close().unwrap();
-    // 别人的租约不能删。
-    assert!(path.join(".lease").exists());
+    let again = open(here, path);
+    again.claim(ID).unwrap();
+    assert_eq!(again.get(oid(1)).unwrap(), b"x");
+    again.close().unwrap();
 }

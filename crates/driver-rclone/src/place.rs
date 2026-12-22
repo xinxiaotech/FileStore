@@ -41,8 +41,6 @@ struct Claimed {
     owner: String,
     /// 租约到什么时候，自 UNIX 纪元起的秒数。
     until: u64,
-    /// 别人拿走了租约：从此不再存取。
-    lost: bool,
 }
 
 pub struct Place {
@@ -53,6 +51,7 @@ pub struct Place {
     state_dir: PathBuf,
     lease_seconds: u64,
     claimed: Mutex<Option<Claimed>>,
+    renewing: Mutex<()>,
     /// 正在写的名字：同一个名字一个一个来。
     writing: Mutex<HashSet<String>>,
     written: Condvar,
@@ -135,6 +134,7 @@ impl Place {
             state_dir,
             lease_seconds,
             claimed: Mutex::default(),
+            renewing: Mutex::default(),
             writing: Mutex::default(),
             written: Condvar::new(),
             closed: Mutex::new(false),
@@ -173,7 +173,7 @@ impl Place {
         }
         if let Some(c) = &*self.claimed.lock().unwrap() {
             return if c.location == location {
-                self.usable(c)
+                Ok(())
             } else {
                 Err(Refuse::mismatch())
             };
@@ -193,7 +193,6 @@ impl Place {
             _lock: lock,
             owner,
             until,
-            lost: false,
         });
         self.clean(&dir)?;
         let me = self.clone();
@@ -278,17 +277,29 @@ impl Place {
         Ok(until)
     }
 
-    /// 续租：先看还是不是自己的。
-    fn renew(&self, c: &mut Claimed) -> Result<(), Refuse> {
-        match self.read_lease()? {
-            Some((o, until)) if o != c.owner && until > now() => {
-                eprintln!("租约被另一台机器拿走了，不再存取这个存储位置");
-                c.lost = true;
-                return self.usable(c);
-            }
-            _ => {}
+    /// 续租一次。发现已经被别人拿走时不再返回：这个进程不能再存取，说明原因、退出。
+    fn renew(&self) -> Result<(), Refuse> {
+        // 一次只有一个在续；关的时候也要拿着它，免得删掉之后又写上。
+        let turn = self.renewing.lock().unwrap();
+        let Some((dir, owner)) = self.claim_info() else {
+            return Ok(());
+        };
+        if *self.closed.lock().unwrap() {
+            return Ok(());
         }
-        c.until = self.write_lease(&c.dir, &c.owner)?;
+        if let Some((o, until)) = self.read_lease()?
+            && o != owner
+            && until > now()
+        {
+            drop(turn);
+            crate::abandon(&Refuse::attention(
+                "另一台机器上的 FileStore 接手了这个存储位置，这里不再存取；停掉其中一边".into(),
+            ));
+        }
+        let until = self.write_lease(&dir, &owner)?;
+        if let Some(c) = &mut *self.claimed.lock().unwrap() {
+            c.until = until;
+        }
         Ok(())
     }
 
@@ -304,25 +315,8 @@ impl Place {
                 return;
             }
             drop(closed);
-            // 续租要访问网络：做的时候不挡着存取，只在记下结果时拿锁。
-            let Some((dir, owner)) = self.claim_info() else {
-                return;
-            };
-            let r = match self.read_lease() {
-                Ok(Some((o, until))) if o != owner && until > now() => Ok(None),
-                Ok(_) => self.write_lease(&dir, &owner).map(Some),
-                Err(e) => Err(e),
-            };
-            let mut g = self.claimed.lock().unwrap();
-            let Some(c) = &mut *g else { return };
-            match r {
-                Ok(Some(until)) => c.until = until,
-                Ok(None) => {
-                    eprintln!("租约被另一台机器拿走了，不再存取这个存储位置");
-                    c.lost = true;
-                    return;
-                }
-                Err(e) => eprintln!("续租没有成功，过一会儿再试：{}", e.message),
+            if let Err(e) = self.renew() {
+                eprintln!("续租没有成功，过一会儿再试：{}", e.message);
             }
         }
     }
@@ -332,34 +326,21 @@ impl Place {
         g.as_ref().map(|c| (c.dir.clone(), c.owner.clone()))
     }
 
-    fn usable(&self, c: &Claimed) -> Result<(), Refuse> {
-        if c.lost {
-            return Err(Refuse::attention(
-                "另一台机器上的 FileStore 接手了这个存储位置，这里不再存取；停掉其中一边，再重新上线"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// 可以读：接入了，没有被别人拿走。返回存储位置的 id 和本机的工作目录。
+    /// 可以读：接入了。返回存储位置的 id 和本机的工作目录。
     fn readable(&self) -> Result<(String, PathBuf), Refuse> {
         let g = self.claimed.lock().unwrap();
         let c = g
             .as_ref()
             .ok_or_else(|| Refuse::transient("还没有接入".into()))?;
-        self.usable(c)?;
         Ok((c.location.clone(), c.dir.clone()))
     }
 
     /// 可以写：租约也没有到期。到期了的（断过网、机器睡眠过）当场续一次。
     fn writable(&self) -> Result<PathBuf, Refuse> {
         let (_, dir) = self.readable()?;
-        let mut g = self.claimed.lock().unwrap();
-        if let Some(c) = &mut *g
-            && c.until <= now()
-        {
-            self.renew(c)
+        let expired = || (self.claimed.lock().unwrap().as_ref()).is_some_and(|c| c.until <= now());
+        if expired() {
+            self.renew()
                 .map_err(|e| Refuse::unavailable(format!("租约到期了，续不上：{}", e.message)))?;
         }
         Ok(dir)
@@ -506,6 +487,7 @@ impl Place {
         let (tx, rx) = std::sync::mpsc::channel();
         let me = self.clone();
         std::thread::spawn(move || {
+            let _turn = me.renewing.lock().unwrap();
             if let Some((_, owner)) = me.claim_info()
                 && matches!(me.read_lease(), Ok(Some((o, _))) if o == owner)
             {

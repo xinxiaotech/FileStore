@@ -61,7 +61,7 @@ type Answer = Result<(Map<String, Value>, Option<Vec<u8>>), Refuse>;
 /// 标准输出，和还没有回答的请求。一把锁：回答之后就不会再对同一个请求说“还在做”。
 struct Output {
     waiting: BTreeSet<u64>,
-    /// 写不进去了（FileStore 不在了）：不再回答。
+    /// 不再回答：写不进去了（FileStore 不在了），或者正在离开。
     broken: bool,
 }
 
@@ -112,6 +112,22 @@ fn leave(code: i32) -> ! {
     }
     rclone::kill();
     std::process::exit(code)
+}
+
+/// 不能再存取这个存储位置了（租约被别人拿走）：进行中的请求都回答原因，再离开。FileStore 会重新启动
+/// 驱动，那时接入不上，存储位置就离线了；对方放开之后又接入得上。
+fn abandon(why: &Refuse) -> ! {
+    eprintln!("{}", why.message);
+    {
+        let mut o = OUTPUT.lock().unwrap();
+        for id in std::mem::take(&mut o.waiting) {
+            let line = json!({"id": id, "error": why.class, "message": why.message});
+            o.send(&line, &[]);
+        }
+        // 这之后做完的不再回答：不能算数。
+        o.broken = true;
+    }
+    leave(1)
 }
 
 fn answer(id: u64, answer: Answer) {
