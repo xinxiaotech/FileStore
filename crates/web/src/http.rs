@@ -98,7 +98,23 @@ const MAX_FORM: u64 = 1 << 20;
 
 /// 读出表单编码的请求体：按出现的顺序，同一个键可以出现几次。整组一起保存的设置放在请求体里
 /// （见 `AGENTS.md` 的网页接口约定）。
+/// 别的格式（没有说明格式、JSON 等）的请求体拒绝，不当成空的表单：整组替换时空的表单意味着
+/// 全部清掉。
 pub fn read_form(req: &mut Request) -> Result<Vec<(String, String)>, (u16, String)> {
+    let form = req
+        .headers
+        .get("content-type")
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            v.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !form {
+        return Err((
+            415,
+            "请求体要是表单编码的（Content-Type: application/x-www-form-urlencoded）".into(),
+        ));
+    }
     if req.body_len > MAX_FORM {
         return Err((413, "请求体太大".into()));
     }
@@ -116,6 +132,14 @@ pub fn read_form(req: &mut Request) -> Result<Vec<(String, String)>, (u16, Strin
             (percent_decode(k), percent_decode(v))
         })
         .collect())
+}
+
+/// 只该放在请求体里的字段出现在查询串里时拒绝，免得它被当成没给。
+pub fn refuse_in_query(req: &Request, keys: &[&str]) -> Result<(), (u16, String)> {
+    match keys.iter().find(|k| req.query.contains_key(**k)) {
+        Some(k) => Err((400, format!("{k} 要放在表单编码的请求体里，不是查询串里"))),
+        None => Ok(()),
+    }
 }
 
 /// 读一个请求；格式不对返回 `Err(要回的状态码)`。
@@ -192,6 +216,7 @@ pub fn write_response(mut stream: &TcpStream, resp: Response) {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         411 => "Length Required",
         _ => "Error",
     };

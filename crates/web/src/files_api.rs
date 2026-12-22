@@ -420,8 +420,10 @@ fn policy_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
 
 /// 整组替换一个文件的标签：`POST /api/file/tags?path=…&entry=web|api`，请求体（表单编码）里
 /// 每个 `tag` 是一条 `键=值`，另有来源的 `name`、`note`。没给 `entry` 按别的程序调用接口算。
+/// 一个 `tag` 也没有时要另给 `clear=1`（请求体或查询串里）才清空，免得空的请求体清掉全部标签。
 pub(crate) fn set_tags(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
+    crate::http::refuse_in_query(req, &["tag", "name", "note"])?;
     let (_, attr) = file_at(svc, req)?;
     let entry = match req.query.get("entry").map(String::as_str) {
         None | Some("api") => Entry::Api,
@@ -443,6 +445,16 @@ pub(crate) fn set_tags(svc: &Services, req: &mut Request) -> R {
             .split_once('=')
             .ok_or_else(|| bad(format!("标签要写成 键=值：{v}")))?;
         tags.push((key.to_string(), value.to_string()));
+    }
+    let clear = req.query.get("clear").map(String::as_str) == Some("1") || get("clear") == "1";
+    match (tags.is_empty(), clear) {
+        (true, false) => {
+            return Err(bad(
+                "请求体里没有标签：要清空一个文件的全部标签，另给 clear=1",
+            ));
+        }
+        (false, true) => return Err(bad("给了标签又要求清空（clear=1），不知道要哪个")),
+        _ => {}
     }
     let origin = TagOrigin {
         entry,

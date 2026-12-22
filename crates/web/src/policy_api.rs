@@ -363,6 +363,28 @@ fn id(req: &Request) -> Result<i64, (u16, String)> {
     v.parse().map_err(|_| bad(format!("id 要是编号：{v}")))
 }
 
+/// 放在请求体里的字段。
+const BODY_FIELDS: &[&str] = &[
+    "name",
+    "count",
+    "selector",
+    "spread",
+    "placement",
+    "min_copies",
+    "count_by",
+    "read",
+    "read_cache",
+    "read_ttl",
+    "write",
+    "concurrent_copies",
+    "write_cache",
+    "write_ttl",
+    "fallback",
+    "condition",
+    "order",
+    "clear",
+];
+
 /// `POST /api/policy/change`：预览或保存一次改动。
 pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
@@ -372,7 +394,13 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         Some("preview") | None => false,
         Some(v) => return Err(bad(format!("action 只能是 preview 或 save：{v}"))),
     };
-    let form = Form(read_form(req)?);
+    // 删除只看查询串里的编号，不读请求体。
+    let form = if matches!(op.as_str(), "delete_requirement" | "delete_binding") {
+        Form(Vec::new())
+    } else {
+        crate::http::refuse_in_query(req, BODY_FIELDS)?;
+        Form(read_form(req)?)
+    };
     let (version, before) = policy_store::snapshot(&svc.meta).map_err(err)?;
     if save && req.query.get("version") != Some(&version) {
         return Err((409, "放置设置在这期间被别处改过，请重新查看后再改".into()));
@@ -391,6 +419,17 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         },
         "delete_requirement" => ConfigChange::DeleteRequirement(id(req)?),
         "set_fs_level" => {
+            // 一个部分都不给、也不改备用存储位置，就是把文件系统级设置全部改回内置默认：
+            // 要明说，免得空的请求体做成这件事。
+            let given = ["placement", "min_copies", "read", "write"]
+                .iter()
+                .any(|k| form.one(k).is_some())
+                || form.one("fallback").is_some_and(|v| !v.trim().is_empty());
+            if !given && form.one("clear") != Some("1") {
+                return Err(bad(
+                    "没有给出任何部分：要把文件系统级设置全部改回内置默认，另给 clear=1",
+                ));
+            }
             if let Some(v) = form.one("fallback") {
                 let v = v.trim();
                 if !v.is_empty() {

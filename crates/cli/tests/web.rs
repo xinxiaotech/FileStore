@@ -534,7 +534,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         &addr,
         "POST",
         "/api/policy/change?op=set_fs_level&action=save&version=0",
-        &[X],
+        &[X, ("Content-Type", "application/x-www-form-urlencoded")],
         b"min_copies=1",
     );
     assert_eq!(c, 409);
@@ -566,7 +566,8 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
-    let (c, out) = policy_change(&addr, "op=set_fs_level&action=save", "");
+    // 全部改回内置默认要明说。
+    let (c, out) = policy_change(&addr, "op=set_fs_level&action=save", "clear=1");
     assert_eq!(c, 200, "{out}");
     assert_eq!(
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
@@ -904,8 +905,8 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
         pol.contains("\"fallback_object_count\":1") && pol.contains("\"fallback_bytes\":500"),
         "{pol}"
     );
-    // 空串表示不用。
-    let (c, pol) = policy_change(&addr, "op=set_fs_level&action=save", "fallback=");
+    // 空串表示不用；别的部分也都不给，是全部改回内置默认，要明说。
+    let (c, pol) = policy_change(&addr, "op=set_fs_level&action=save", "fallback=&clear=1");
     assert_eq!(c, 200, "{pol}");
     assert!(pol.contains("\"fallback\":null"), "{pol}");
 }
@@ -2066,4 +2067,56 @@ fn file_tags_and_bindings_through_the_web_api() {
     let (c, out) = policy_change(&addr, "op=reorder_bindings&action=save", &order);
     assert_eq!(c, 200, "{out}");
     assert!(get("/api/file?path=/a.bin").contains("\"binding_condition\":\"k=v\""));
+
+    // 整组替换的接口不把空的或别的格式的请求体当成“全部清掉”。
+    let post = |target: &str, headers: &[(&str, &str)], body: &str| {
+        let (c, out) = http(&addr, "POST", target, headers, body.as_bytes());
+        (c, String::from_utf8(out).unwrap())
+    };
+    let json = ("Content-Type", "application/json");
+    for (target, headers, body) in [
+        ("/api/file/tags?path=/a.bin", &[X, form][..], ""),
+        ("/api/file/tags?path=/a.bin", &[X][..], "tag=k%3Dv"),
+        (
+            "/api/file/tags?path=/a.bin",
+            &[X, json][..],
+            r#"{"tag":["k=v"]}"#,
+        ),
+        ("/api/file/tags?path=/a.bin&tag=k%3Dv", &[X, form][..], ""),
+        (
+            "/api/file/tags?path=/a.bin&clear=1",
+            &[X, form][..],
+            "tag=k%3Dv",
+        ),
+    ] {
+        let (c, out) = post(target, headers, body);
+        assert!(c == 400 || c == 415, "{target} {body}: {c} {out}");
+    }
+    assert!(
+        get("/api/file?path=/a.bin").contains("\"key\":\"k\""),
+        "标签没被清掉"
+    );
+    for (query, body) in [
+        ("op=set_fs_level&action=preview", ""),
+        ("op=set_fs_level&action=preview&min_copies=2", ""),
+        (
+            "op=add_binding&action=preview&condition=k%3Dv",
+            "placement=1",
+        ),
+    ] {
+        let (c, out) = policy_change(&addr, query, body);
+        assert_eq!(c, 400, "{query} {body}: {out}");
+    }
+    let (c, out) = post(
+        "/api/policy/change?op=set_fs_level&action=preview",
+        &[X, json],
+        "{}",
+    );
+    assert_eq!(c, 415, "{out}");
+    // 要清空就明说。
+    let (c, out) = policy_change(&addr, "op=set_fs_level&action=preview", "clear=1");
+    assert_eq!(c, 200, "{out}");
+    let (c, out) = post("/api/file/tags?path=/a.bin&clear=1", &[X, form], "");
+    assert_eq!(c, 200, "{out}");
+    assert!(out.contains("\"file_tags\":[]"), "{out}");
 }

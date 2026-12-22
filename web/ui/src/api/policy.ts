@@ -128,6 +128,8 @@ function request(c: PolicyChange): { q: Record<string, string | number>; body: U
     case 'set_fs_level':
       partsBody(body, c.parts)
       body.append('fallback', c.fallback)
+      // 全部改回内置默认要明说，空的请求体不当成清空。
+      if (!body.has('placement') && !body.has('min_copies') && !body.has('read') && !body.has('write') && !c.fallback.trim()) body.append('clear', '1')
       break
     case 'add_binding':
     case 'update_binding':

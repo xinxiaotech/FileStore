@@ -223,6 +223,8 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
 export async function setFileTags(path: string[], fileTags: Tag[], note: string): Promise<FileTag[]> {
   const body = new URLSearchParams()
   for (const t of fileTags) body.append('tag', `${t.key}=${t.value}`)
+  // 一个标签也不留要明说，空的请求体不当成清空。
+  if (fileTags.length === 0) body.append('clear', '1')
   body.append('note', note)
   const r = await post<{ changed: boolean; fileTags: ApiFileTag[] }>('/api/file/tags', { path: pathOf(path), entry: 'web' }, body)
   return toFileTags(r.fileTags)
