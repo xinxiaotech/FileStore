@@ -2565,3 +2565,69 @@ fn cli_free_mkdir(addr: &str) {
     let (code, _) = http(addr, "POST", "/api/mkdir?path=/plain", &[X], b"");
     assert_eq!(code, 200);
 }
+
+/// 列出一份 /r 的改动（/r 下有一个还没有规则标签的文件），返回它的编号。
+fn plan_one_change(addr: &str) -> String {
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    assert_eq!(http(addr, "POST", "/api/mkdir?path=/r", &[X], b"").0, 200);
+    assert_eq!(
+        http(addr, "POST", "/api/upload?path=/r/a.ts", &[X], b"data").0,
+        200
+    );
+    let (code, out) = http(
+        addr,
+        "POST",
+        "/api/rules/set?path=/r",
+        &[X, form],
+        b"extensions=&tags=k%3Dv",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&out));
+    let (code, plan) = http(addr, "POST", "/api/rules/apply/plan?path=/r", &[X], b"");
+    let plan = String::from_utf8(plan).unwrap();
+    assert_eq!(code, 200, "{plan}");
+    let at = plan.find("\"plan\":").unwrap() + 7;
+    plan[at..at + plan[at..].find(',').unwrap()].to_string()
+}
+
+#[test]
+fn an_apply_plan_starts_only_once_even_when_two_starts_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let id = plan_one_change(&addr);
+    // 两个开始的请求先都送出请求头，过一会儿再送请求体：读挑选的时候两个都已经在处理中。
+    let body = b"group=add%3A1";
+    let mut conns: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            let head = format!(
+                "POST /api/rules/apply/start?plan={id} HTTP/1.1\r\nHost: {addr}\r\n\
+                 Content-Length: {}\r\nX-Requested-With: filestore\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut codes: Vec<String> = conns
+        .iter_mut()
+        .map(|s| {
+            s.write_all(body).unwrap();
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).unwrap();
+            raw.split_whitespace().nth(1).unwrap().to_string()
+        })
+        .collect();
+    codes.sort();
+    assert_eq!(codes, ["200", "409"]);
+    let mut tasks = String::new();
+    for _ in 0..100 {
+        tasks = String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
+        if tasks.contains("改了 1 个文件的标签") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(tasks.matches("对 /r 应用新文件规则").count(), 1, "{tasks}");
+}

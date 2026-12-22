@@ -343,30 +343,24 @@ pub(crate) fn plan(svc: &Services, req: &Request) -> R {
     ))
 }
 
-/// 查询串里的 `plan` 指的那份列出的改动，和请求体里的挑选。
-fn plan_and_selection(
-    svc: &Services,
-    req: &mut Request,
-) -> Result<(u64, Arc<ApplyPlan>, Selection), (u16, String)> {
-    refuse_in_query(req, &["group", "dir", "file"])?;
-    let id: u64 = param(req, "plan")?
+/// 查询串里的 `plan` 编号。
+fn plan_id(req: &Request) -> Result<u64, (u16, String)> {
+    param(req, "plan")?
         .parse()
-        .map_err(|_| bad("plan 要是编号"))?;
-    let plan = svc
-        .apply_plans
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .list
-        .iter()
-        .find(|(i, _)| *i == id)
-        .map(|(_, p)| p.clone())
-        .ok_or_else(|| {
-            (
-                409,
-                "列出的改动已经不在了（常驻进程重启过，或者又列出了好几次），请重新列出"
-                    .to_string(),
-            )
-        })?;
+        .map_err(|_| bad("plan 要是编号"))
+}
+
+fn plan_gone() -> (u16, String) {
+    (
+        409,
+        "列出的改动已经不在了（常驻进程重启过，或者又列出了好几次，或者已经开始执行），请重新列出"
+            .to_string(),
+    )
+}
+
+/// 请求体里的挑选。
+fn selection(req: &mut Request) -> Result<Selection, (u16, String)> {
+    refuse_in_query(req, &["group", "dir", "file"])?;
     let mut sel = Selection::default();
     for (k, v) in read_form(req)? {
         let mut parts = v.splitn(3, ':');
@@ -395,29 +389,45 @@ fn plan_and_selection(
             other => return Err(bad(format!("不认识的字段：{other}"))),
         }
     }
-    Ok((id, plan, sel))
+    Ok(sel)
 }
 
 /// `POST /api/rules/apply/view?plan=…`：按挑选给出各组的改动和对放置的影响。
 pub(crate) fn view(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
-    let (id, plan, sel) = plan_and_selection(svc, req)?;
+    let id = plan_id(req)?;
+    let sel = selection(req)?;
+    let plan = svc
+        .apply_plans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, p)| p.clone())
+        .ok_or_else(plan_gone)?;
     Ok(Response::json(200, view_json(svc, id, &plan, &sel)?))
 }
 
 /// `POST /api/rules/apply/start?plan=…`：按挑选作为后台任务执行，立刻返回任务的编号。一份
-/// 列出的改动只能执行一次。
+/// 列出的改动只能执行一次：先读完挑选，再在同一次加锁里找到并取走它，同时来的两个开始
+/// 只有一个拿得到。
 pub(crate) fn start(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
-    let (id, plan, sel) = plan_and_selection(svc, req)?;
-    if !plan.items.iter().any(|i| sel.selects(i)) {
-        return Err(bad("没有选中任何改动"));
-    }
-    svc.apply_plans
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .list
-        .retain(|(i, _)| *i != id);
+    let id = plan_id(req)?;
+    let sel = selection(req)?;
+    let plan = {
+        let mut plans = svc.apply_plans.lock().unwrap_or_else(|e| e.into_inner());
+        let at = plans
+            .list
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(plan_gone)?;
+        if !plans.list[at].1.items.iter().any(|i| sel.selects(i)) {
+            return Err(bad("没有选中任何改动"));
+        }
+        plans.list.remove(at).1
+    };
     let (fs, events) = (svc.fs.clone(), svc.events.clone());
     let submitted = svc.tasks.submit(
         filestore_core::tasks::Kind::ApplyRules,
