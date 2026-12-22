@@ -844,18 +844,30 @@ fn recover(
         };
         println!("  {}：{note}", r.name);
     }
+    let absent: Vec<&str> = records
+        .iter()
+        .filter(|r| {
+            !sources
+                .iter()
+                .any(|s| s.store.identity().ok().flatten() == Some(r.id))
+        })
+        .map(|r| r.name.as_str())
+        .collect();
+    if !absent.is_empty() {
+        println!(
+            "注意：没有给出 {}，那里可能有更新的快照，这一份不一定是最新的。能接上的话，先挪开刚恢复出的 {}，把它们也用 --from 给出，重新恢复",
+            absent.join("、"),
+            target.display()
+        );
+    }
     for s in &sources {
-        let known = s
-            .store
-            .identity()
-            .ok()
-            .flatten()
-            .is_some_and(|id| records.iter().any(|r| r.id == id));
-        if !known {
-            println!(
-                "注意：{} 不是恢复出的元数据库里的存储位置（可能已经被移除，或属于别的文件系统）",
+        match s.store.identity().ok().flatten() {
+            Some(id) if records.iter().any(|r| r.id == id) => {}
+            Some(_) => println!(
+                "注意：{} 不在恢复出的元数据库里：可能是快照之后才添加的，可能已经被移除，也可能属于别的文件系统。如果是快照之后才添加的，请留着它、不要清空：现在还不能把它认回来（重新添加会因为它的身份标记被拒绝），之后放到那里的数据读不出来",
                 s.label
-            );
+            ),
+            None => println!("注意：{} 没有身份标记，不是存储位置", s.label),
         }
     }
     println!(

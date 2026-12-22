@@ -541,3 +541,37 @@ fn a_location_whose_driver_has_no_snapshot_area_is_skipped() {
     let err = snapshot::take(&layer, &mut |_, _| true).unwrap_err();
     assert!(err.to_string().contains("驱动没有快照区"), "{err}");
 }
+
+/// 目标写不进去是目标的问题，只说一次，不说成“没有一份快照通过核对”；最新的一份是更新的版本的程序
+/// 取的时，不悄悄退回更早的，也不留下打不开的文件，用户指定更早的才用。
+#[test]
+fn target_errors_and_newer_versions_stop_the_recovery() {
+    let r = rig(1);
+    let old = take(&r).unwrap();
+    r.meta
+        .with(|c| {
+            c.execute_batch(&format!(
+                "PRAGMA user_version={}",
+                crate::meta::SCHEMA_VERSION + 1
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    let new = take(&r).unwrap();
+    let from = [Source {
+        label: "l0".into(),
+        store: r.stores[0].clone(),
+    }];
+    let nowhere = r.db.with_file_name("no-such-dir").join("fs.db");
+    let e = snapshot::recover(&from, None, None, &nowhere).unwrap_err();
+    assert!(!e.contains("没有一份快照"), "{e}");
+    assert_eq!(e.matches("no-such-dir").count(), 1, "{e}");
+    let target = r.db.with_file_name("back.db");
+    let e = snapshot::recover(&from, None, None, &target).unwrap_err();
+    assert!(e.contains("请升级程序") && e.contains(&old.name), "{e}");
+    let e = snapshot::recover(&from, None, Some(&new.name), &target).unwrap_err();
+    assert!(e.contains("请升级程序"), "{e}");
+    assert!(!target.exists());
+    snapshot::recover(&from, None, Some(&old.name), &target).unwrap();
+    Meta::open(&target).unwrap();
+}

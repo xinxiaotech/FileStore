@@ -871,7 +871,22 @@ pub fn recover(
                         later: later_than(found, &f.name),
                     });
                 }
-                Err(why) => skipped.push((name.clone(), label.clone(), why)),
+                // 换一份快照也一样：只说一次，不当成快照不好。
+                Err(Refused::Target(why)) => return Err(why),
+                Err(Refused::Newer(why)) => {
+                    let older = found.iter().find(|o| o.name.order() < f.name.order());
+                    return Err(format!(
+                        "{label} 上的 {name}：{why}{}",
+                        match older {
+                            Some(o) if picked.is_none() => format!(
+                                "。更早的快照不自动用，免得悄悄丢掉这之间的改动；确定要用更早的，用 --snapshot 指定，例如 --snapshot {}",
+                                o.name.format()
+                            ),
+                            _ => String::new(),
+                        }
+                    ));
+                }
+                Err(Refused::Bad(why)) => skipped.push((name.clone(), label.clone(), why)),
             }
         }
     }
@@ -883,6 +898,34 @@ pub fn recover(
             .collect::<Vec<_>>()
             .join("；")
     ))
+}
+
+/// 一份快照没有恢复成的原因。
+enum Refused {
+    /// 这份快照取不回来或者没通过核对：换一份再试。
+    Bad(String),
+    /// 更新的版本的程序取的，这个程序打不开。
+    Newer(String),
+    /// 目标那一侧做不成（写不进去、盘满了等）。
+    Target(String),
+}
+
+/// 写到目标那一侧的输出：记下写的时候出的错，和读快照出的错分开。
+struct Output {
+    file: std::fs::File,
+    error: Option<String>,
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file
+            .write(buf)
+            .inspect_err(|e| self.error = Some(e.to_string()))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 fn later_than(found: &[Found], chosen: &SnapshotName) -> Vec<SnapshotName> {
@@ -901,37 +944,46 @@ fn fetch(
     name: &SnapshotName,
     highest: u64,
     target: &Path,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
+    use Refused::{Bad, Newer, Target};
     let tmp = TempFile::beside(target, "recover");
+    let at = |e: std::io::Error| Target(format!("{}：{e}", tmp.0.display()));
     {
-        let mut out = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp.0)
-            .map_err(|e| format!("{}：{e}", tmp.0.display()))?;
-        store
-            .get_snapshot(&name.format(), &mut out)
-            .map_err(|e| format!("取不回来：{e}"))?;
-        out.sync_all().map_err(|e| e.to_string())?;
+            .map_err(at)?;
+        let mut out = Output { file, error: None };
+        let got = store.get_snapshot(&name.format(), &mut out);
+        if let Some(e) = out.error {
+            return Err(Target(format!("{}：{e}", tmp.0.display())));
+        }
+        got.map_err(|e| Bad(format!("取不回来：{e}")))?;
+        out.file.sync_all().map_err(at)?;
     }
-    let (size, crc) = sum_file(&tmp.0).map_err(|e| e.to_string())?;
+    let (size, crc) = sum_file(&tmp.0).map_err(at)?;
     if size != name.size || crc != name.crc {
-        return Err("大小或校验和和名字里写的不一样".into());
+        return Err(Bad("大小或校验和和名字里写的不一样".into()));
     }
-    Meta::verify(&tmp.0).map_err(|e| e.to_string())?;
-    let inside = {
-        let c = rusqlite::Connection::open_with_flags(
-            &tmp.0,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| e.to_string())?;
-        c.query_row("SELECT value FROM param WHERE key='fs_id'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .map_err(|e| format!("库里没有文件系统 id：{e}"))?
-    };
-    if inside != name.fs_id {
-        return Err(format!("库里记的文件系统 id 是 {inside}，和名字里的不一样"));
+    {
+        let bad = |e: rusqlite::Error| Bad(e.to_string());
+        let c = recovery::open_untouched(&tmp.0).map_err(bad)?;
+        let version = recovery::version_of(&c).map_err(bad)?;
+        if version > crate::meta::SCHEMA_VERSION {
+            return Err(Newer(recovery::newer_schema(version)));
+        }
+        Meta::check_connection(&c).map_err(|e| Bad(e.to_string()))?;
+        let inside: String = c
+            .query_row("SELECT value FROM param WHERE key='fs_id'", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| Bad(format!("库里没有文件系统 id：{e}")))?;
+        if inside != name.fs_id {
+            return Err(Bad(format!(
+                "库里记的文件系统 id 是 {inside}，和名字里的不一样"
+            )));
+        }
     }
     recovery::prepare(
         &tmp.0,
@@ -939,6 +991,6 @@ fn fetch(
         Some(name.at_ms),
         highest,
     )
-    .map_err(|e| e.to_string())?;
-    recovery::install(&tmp.0, target)
+    .map_err(|e| Target(format!("{}：{e}", tmp.0.display())))?;
+    recovery::install(&tmp.0, target).map_err(Target)
 }

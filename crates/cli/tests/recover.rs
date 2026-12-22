@@ -332,3 +332,24 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
         assert!(!ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
     }
 }
+
+/// 恢复时说清楚：哪些存储位置没有给出（可能有更新的快照），给出的哪些不在恢复出的元数据库里。
+#[test]
+fn recovery_names_what_was_not_given_and_what_it_does_not_know() {
+    let r = Rig::new(2);
+    put(&r.db, "/a.txt", b"hello");
+    ok(&r.db, &["metadata", "snapshot"]);
+    std::fs::create_dir(r.disk(3)).unwrap();
+    r.add(3);
+    std::fs::create_dir(r.disk(4)).unwrap();
+    std::fs::rename(&r.db, r.dir.path().join("old.db")).unwrap();
+    let o = r.recover(&[1, 3, 4], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("没有给出 d2，那里可能有更新的快照"), "{out}");
+    assert!(
+        out.contains("d3 不在恢复出的元数据库里：可能是快照之后才添加的"),
+        "{out}"
+    );
+    assert!(out.contains("d4 没有身份标记"), "{out}");
+}
