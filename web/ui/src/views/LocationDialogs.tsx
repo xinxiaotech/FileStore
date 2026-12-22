@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
-import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo, type Uncounted } from '../model/location'
 import { losesData, type LocationPreview, type PreviewState } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
@@ -20,28 +20,46 @@ function Failed({ error }: { error?: string }) {
  * 下线前的检查：列出唯一副本在这里的数据，由用户确认。
  * affected：这些数据按目录或文件列出；后端还没有时不给，这时只按 l.uniqueBytes 说有多少，列表处标“未实现”。
  */
+/** 现数的还没有：正在统计，或者没有数出来（可以重新数）。what 是在数什么。 */
+function UncountedNote({ u, what, onRecount }: { u: Uncounted; what: string; onRecount?: () => void }) {
+  if (u.at === 'counting') return <div role="status"><Note kind="info">{`正在统计${what}…副本很多时要几秒到十几秒。`}</Note></div>
+  return (
+    <Note kind="bad">
+      {`没有数出来：${u.error}`}
+      {onRecount && <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={onRecount}>重新统计</button></div>}
+    </Note>
+  )
+}
+
 export function TakeOfflineDialog(p: {
   l: LocationInfo
   affected?: AffectedData
   /** 这些数是多久以前数的，例如“3 分钟前”；现数的不给。 */
   countedAgo?: string | null
+  /** 还没有数完、或者没有数出来：l 里的数是旧的，不显示。下线随时可以撤回，所以可以不等。 */
+  uncounted?: Uncounted
+  onRecount?: () => void
   onCancel: () => void
   onConfirm: () => void
 }) {
-  const [ok, setOk] = useState(false)
-  const risky = p.affected ? p.affected.length > 0 : p.l.uniqueBytes > 0
+  // 勾的是哪一种：说不等统计的，数完之后不算看过了数字。
+  const [ok, setOk] = useState<'blind' | 'seen' | null>(null)
+  const ask = p.uncounted ? 'blind' : 'seen'
+  const risky = p.uncounted ? true : p.affected ? p.affected.length > 0 : p.l.uniqueBytes > 0
   return (
     <Dialog
       title={`下线“${p.l.name}”前的检查`}
-      tag={risky ? <Chip kind="bad">可能不可读</Chip> : <Chip kind="ok">可以放心下线</Chip>}
+      tag={p.uncounted ? (p.uncounted.at === 'counting' ? <Chip kind="info">正在统计</Chip> : <Chip kind="warn">没有数出来</Chip>) : risky ? <Chip kind="bad">可能不可读</Chip> : <Chip kind="ok">可以放心下线</Chip>}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className={risky ? 'btn danger-fill' : 'btn primary'} disabled={risky && !ok} onClick={p.onConfirm}>下线</button>
+          <button type="button" className={risky ? 'btn danger-fill' : 'btn primary'} disabled={risky && ok !== ask} onClick={p.onConfirm}>下线</button>
         </>
       }
     >
-      {risky ? (
+      {p.uncounted ? (
+        <UncountedNote u={p.uncounted} what="这里有多少数据没有别处的副本" onRecount={p.onRecount} />
+      ) : risky ? (
         <>
           {p.affected ? (
             <>
@@ -65,12 +83,17 @@ export function TakeOfflineDialog(p: {
       ) : (
         <Note kind="info">所有数据在别处都有副本，下线不会让任何文件读不到。</Note>
       )}
-      {p.countedAgo && <Note kind="warn">{`副本很多，这是 ${p.countedAgo}数的：那之后写入的数据不在里面。`}</Note>}
+      {!p.uncounted && p.countedAgo && (
+        <Note kind="warn">
+          {`副本很多，这是 ${p.countedAgo}数的：那之后写入的数据不在里面。`}
+          {p.onRecount && <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onRecount}>重新统计</button></div>}
+        </Note>
+      )}
       <span className="muted">系统会停止读写它，先等进行中的操作结束；等太久会提示你，不会强行中断。</span>
       {risky && (
         <label className="check">
-          <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
-          <span>我知道这些数据在上线前不可读</span>
+          <input type="checkbox" checked={ok === ask} onChange={(e) => setOk(e.target.checked ? ask : null)} />
+          <span>{p.uncounted ? '不等统计，直接下线：我知道可能有数据在上线前不可读' : '我知道这些数据在上线前不可读'}</span>
         </label>
       )}
     </Dialog>
@@ -406,17 +429,22 @@ const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录，没有�
  * 还有副本要求或备用存储位置点名它（l.namedBy）时也不能移除，列出是哪些。
  * 这里还有被隔离的副本（l.quarantinedCount）时照样能移除，先说明有几份：它们的记录随之丢掉，文件留在存储位置里。
  */
-export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; onCancel: () => void; onConfirm: () => void }) {
+/** 移除：移除时被隔离的副本的记录会丢掉，所以没有数完（uncounted）时不能移除，也不显示旧的数。 */
+export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; uncounted?: Uncounted; onRecount?: () => void; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
-  const quarantined = p.l.quarantinedCount ?? 0
+  const quarantined = p.uncounted ? 0 : (p.l.quarantinedCount ?? 0)
+  // 打开之前看到的是没有副本，现数的却有：例如排空取消了，又写了数据。
+  const left = p.uncounted ? 0 : p.l.objectCount
   const waiting = (p.pendingDeleteCount ?? 0) > 0
   const named = p.l.namedBy ?? []
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || p.uncounted != null || left > 0 || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
     >
-      <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
+      <span className="muted">{`${p.uncounted || left > 0 ? '' : `“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。`}移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
+      {p.uncounted && <UncountedNote u={p.uncounted} what="这里还有没有副本、等着回收的文件和被隔离的副本" onRecount={p.onRecount} />}
+      {left > 0 && <Note kind="warn"><b>现在还不能移除：</b>{`这里还有 ${left.toLocaleString()} 份副本。先排空，搬完再来移除。`}</Note>}
       {named.length > 0 && (
         <Note kind="warn">
           <b>现在还不能移除：</b>还有设置点名它：{named.join('、')}。先到放置策略页，在这些设置里去掉或换掉它（没有被引用的副本要求可以删掉），再来移除。

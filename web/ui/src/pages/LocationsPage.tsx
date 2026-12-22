@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ApiError, errorText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, getUsage, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
 import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
@@ -9,6 +9,7 @@ import { AddLocationFlow } from '../components/AddLocationFlow'
 import { EnableLocation } from '../components/EnableLocation'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
+import { useFreshUsage } from '../components/useFreshUsage'
 import { useLocationPreview } from '../components/useLocationPreview'
 import { useLoad } from '../hooks'
 import { checkEveryText, drainOfflineText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
@@ -19,7 +20,7 @@ import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialo
 import { namedText } from '../views/clause'
 import { LocationsView } from '../views/LocationsView'
 
-/** 要先确认的操作：对话框开着的时候每隔两秒重读这个存储位置上还有多少东西。 */
+/** 要先确认的操作。 */
 type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
 type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
@@ -103,23 +104,26 @@ function ForceRemoveConfirm({ l, onCancel, onRemoved }: { l: LocationInfo; onCan
   return <ForceRemoveDialog l={l} preview={state} onAgain={again} onStop={stop} refused={refused} busy={busy} onCancel={onCancel} onConfirm={() => void remove()} />
 }
 
-/**
- * 下线、排空、移除、强制移除前的确认：副本数、唯一副本的字节数、等待回收的文件数用刚读到的。
- * 下线时后端给不出涉及哪些文件，对话框在那里标“未实现”。排空时 onConfirm 收到这次排空可不可以用备用存储位置。
- */
+/** 下线、移除前的确认：用现数的份数和大小，没有数完时对话框里说明。下线时后端给不出涉及哪些文件，对话框在那里标“未实现”。 */
+function CountedConfirm({ kind, l, onCancel, onConfirm }: { kind: 'take-offline' | 'remove'; l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
+  const { now } = useApp()
+  const { usage, uncounted, again } = useFreshUsage(l.name)
+  if (!usage && !uncounted) return null
+  const counted: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
+  const common = { l: counted, uncounted, onRecount: again, onCancel, onConfirm }
+  return kind === 'take-offline' ? <TakeOfflineDialog {...common} countedAgo={countedAgo(usage?.countedAt, now)} /> : <RemoveDialog {...common} pendingDeleteCount={usage?.pendingDeleteCount} />
+}
+
+/** 下线、排空、移除、强制移除前的确认。排空和强制移除先预览（预览自己数）。排空时 onConfirm 收到这次排空可不可以用备用存储位置。 */
 function ConfirmDialog({ kind, l, onCancel, onConfirm, onRemoved }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void; onRemoved: (r: Removed, at: string[]) => void }) {
-  const { now: time } = useApp()
-  const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data
-  const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
   switch (kind) {
     case 'take-offline':
-      return <TakeOfflineDialog l={now} countedAgo={countedAgo(usage?.countedAt ?? l.countedAt, time)} onCancel={onCancel} onConfirm={() => onConfirm()} />
-    case 'drain':
-      return <DrainConfirm l={now} onCancel={onCancel} onConfirm={onConfirm} />
     case 'remove':
-      return <RemoveDialog l={now} pendingDeleteCount={usage?.pendingDeleteCount} onCancel={onCancel} onConfirm={() => onConfirm()} />
+      return <CountedConfirm kind={kind} l={l} onCancel={onCancel} onConfirm={() => onConfirm()} />
+    case 'drain':
+      return <DrainConfirm l={l} onCancel={onCancel} onConfirm={onConfirm} />
     case 'force-remove':
-      return <ForceRemoveConfirm l={now} onCancel={onCancel} onRemoved={onRemoved} />
+      return <ForceRemoveConfirm l={l} onCancel={onCancel} onRemoved={onRemoved} />
   }
 }
 

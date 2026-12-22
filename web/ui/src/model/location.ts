@@ -362,3 +362,6 @@ export function actionsOf(l: LocationInfo): LocationAction[] {
   else out.push('force-remove')
   return out
 }
+
+/** 下线、移除前要现数的份数和大小，现在还没有：正在统计，或者没有数出来。 */
+export type Uncounted = { at: 'counting' } | { at: 'failed'; error: string }
