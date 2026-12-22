@@ -93,6 +93,45 @@ fn unmount(mnt: &Path, mut child: Stop) {
     assert!(status.success(), "挂载进程应正常退出");
 }
 
+/// 常驻进程写到标准错误的内容，收着；测试失败时打印出来（见 [`ShowOnPanic`]），好看出常驻进程
+/// 那一侧出了什么事：转发的命令失败时，命令行那一侧只看得到它转回来的那句话。
+#[derive(Clone, Default)]
+struct ServeLog(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl ServeLog {
+    fn push(&self, line: &str) {
+        let mut s = self.0.lock().unwrap();
+        s.push_str(line);
+        if !line.ends_with('\n') {
+            s.push('\n');
+        }
+    }
+
+    /// 在别的线程里把剩下的读完，都收着。
+    fn drain(&self, lines: impl std::io::BufRead + Send + 'static) {
+        let log = self.clone();
+        std::thread::spawn(move || {
+            for l in lines.lines() {
+                match l {
+                    Ok(l) => log.push(&l),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+}
+
+/// 测试失败（线程在异常退出）时打印收着的常驻进程的输出。要在常驻进程的 [`Stop`] 之前声明：
+/// 后声明的先丢掉，常驻进程先退出，输出就是完整的。
+struct ShowOnPanic(ServeLog);
+impl Drop for ShowOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("常驻进程的输出：\n{}", self.0.0.lock().unwrap());
+        }
+    }
+}
+
 /// 测试中途失败时也要让常驻进程退出（它会先卸载），否则挂载会一直留着。
 struct Stop(Child);
 impl Drop for Stop {
@@ -864,6 +903,8 @@ fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now(
             &format!("path={}", disk.display()),
         ],
     );
+    let log = ServeLog::default();
+    let _show = ShowOnPanic(log.clone());
     let mut serve = Stop(
         Command::new(env!("CARGO_BIN_EXE_filestore"))
             .arg("--db")
@@ -877,11 +918,12 @@ fn letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now(
     loop {
         let mut l = String::new();
         assert!(lines.read_line(&mut l).unwrap() > 0, "serve 没有起来");
+        log.push(&l);
         if l.starts_with("网页界面：") {
             break;
         }
     }
-    std::thread::spawn(move || for _ in lines.lines() {});
+    log.drain(lines);
     let run = |args: &[&str]| {
         let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
             .arg("--db")
@@ -1065,7 +1107,13 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
             .unwrap_or_default()
             .to_string()
     };
+    let log = ServeLog::default();
+    let _show = ShowOnPanic(log.clone());
     let start = |conf_dir: &Path| {
+        log.push(&format!(
+            "--- 启动 serve（本机配置在 {}）",
+            conf_dir.display()
+        ));
         let mut child = Stop(
             Command::new(env!("CARGO_BIN_EXE_filestore"))
                 .arg("--db")
@@ -1085,11 +1133,12 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
                 "serve 没有起来：{said}"
             );
             said.push_str(&l);
+            log.push(&l);
             if let Some(rest) = l.strip_prefix("网页界面：http://") {
                 break rest.trim().trim_end_matches('/').to_string();
             }
         };
-        std::thread::spawn(move || for _ in lines.lines() {});
+        log.drain(lines);
         (child, web)
     };
     let stop = |mut child: Stop| {
