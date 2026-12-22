@@ -145,7 +145,7 @@ function Moves({ p, kind, noFallback }: { p: LocationPreview; kind: PreviewKind;
       {(belowMin > 0 || belowPolicy > 0 || fewer) && (
         <Note kind="warn">
           {fewer && <div>{`${n(fewer.files)} 个文件的持久副本会从 ${fewer.from} 份减到 ${fewer.to} 份。`}</div>}
-          {belowPolicy > 0 && <div>{`${n(belowPolicy)} 个文件的副本会少于策略要求的。`}</div>}
+          {belowPolicy > 0 && <div>{kind === 'drain' ? `${n(belowPolicy)} 个文件会算作未达成：排空中的存储位置上的副本不算满足要求。` : `${n(belowPolicy)} 个文件的副本会少于策略要求的。`}</div>}
           {belowMin > 0 && <div>{`${n(belowMin)} 个文件的副本会少于保底份数。`}</div>}
         </Note>
       )}

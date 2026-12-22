@@ -1026,7 +1026,8 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
         p.contains("搬不走、留在这里 1 份副本") && p.contains("符合条件的存储位置不够"),
         "{p}"
     );
-    assert!(p.contains("1 个文件的副本会少于策略要求的"), "{p}");
+    assert!(p.contains("1 个文件会算作未达成"), "{p}");
+    assert!(!p.contains("副本会少于"), "一份也没有少：{p}");
     // 强制移除：别处有好的副本时不丢；只剩这里的一份时列出文件。
     let remove = ["location", "remove", "a", "--force", "--dry-run"];
     let p = ok(&db, &remove, None);

@@ -331,10 +331,13 @@ impl LocationPreview {
             });
         }
         if self.files_below_policy > 0 {
-            out.push(format!(
-                "{} 个文件的副本会少于策略要求的",
-                self.files_below_policy
-            ));
+            let n = self.files_below_policy;
+            out.push(if draining {
+                // 搬不走的还在这里，份数没有少，只是不再算数。
+                format!("{n} 个文件会算作未达成：排空中的存储位置上的副本不算满足要求")
+            } else {
+                format!("{n} 个文件的副本会少于策略要求的")
+            });
         }
         if self.files_below_min > 0 {
             out.push(format!(
