@@ -351,7 +351,7 @@ fn preview_and_commit(
     if dry_run {
         return Ok(None);
     }
-    let saved = policy_store::commit(meta, version, after).map_err(err)?;
+    let saved = policy_store::commit(meta, version, after, None).map_err(err)?;
     println!("已保存；常驻进程在运行时会尽快按新的设置调和，没有时下次启动后调和。");
     Ok(Some(saved))
 }
@@ -394,7 +394,8 @@ pub(crate) fn policy(
     }
     if let Some(v) = &fallback {
         // 备用存储位置不属于策略，单独保存；改了它也要尽快全量调和。
-        policy_store::set_fallback(meta, v).map_err(err)?;
+        let (version, now) = policy_store::snapshot(meta).map_err(err)?;
+        policy_store::commit(meta, &version, &now, Some(v)).map_err(err)?;
     }
     let (_, now) = policy_store::snapshot(meta).map_err(err)?;
     let fb = policy_store::fallback(meta).map_err(err)?;

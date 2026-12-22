@@ -999,15 +999,37 @@ pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
 
 /// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
 /// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
-/// 返回写下之后的设置（新建的有了正式编号）。
-pub fn commit(meta: &Meta, base: &str, config: &PolicyConfig) -> Result<PolicyConfig, DataError> {
+/// `fallback` 给了就同时改备用存储位置（空串表示不用），和设置在同一个事务里、同样让版本号
+/// 加一。返回写下之后的设置（新建的有了正式编号）。
+pub fn commit(
+    meta: &Meta,
+    base: &str,
+    config: &PolicyConfig,
+    fallback: Option<&str>,
+) -> Result<PolicyConfig, DataError> {
     config.check()?;
+    let fallback = fallback
+        .map(|v| -> Result<String, DataError> {
+            let v = v.trim();
+            Ok(if v.is_empty() {
+                String::new()
+            } else {
+                parse_selector(v)?.to_string()
+            })
+        })
+        .transpose()?;
     meta.with(|c| {
         let tx = c.transaction()?;
         if version(&tx)? != base {
             return Err(invalid("放置设置在这期间被别处改过，请重新查看后再改"));
         }
         let out = save(&tx, config)?;
+        if let Some(v) = &fallback {
+            tx.execute(
+                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+                params![FALLBACK_KEY, v],
+            )?;
+        }
         tx.commit()?;
         Ok(out)
     })
@@ -1175,25 +1197,6 @@ pub fn fallback(meta: &Meta) -> Result<Option<String>, DataError> {
         .optional()?
         .filter(|s| !s.is_empty() && parse_selector(s).is_ok()))
     })
-}
-
-/// 设置备用存储位置；空串表示不用。写法不对时什么都不改。返回统一了写法的设置。
-pub fn set_fallback(meta: &Meta, value: &str) -> Result<Option<String>, DataError> {
-    let v = value.trim();
-    let v = if v.is_empty() {
-        None
-    } else {
-        Some(parse_selector(v)?.to_string())
-    };
-    meta.with(|c| {
-        c.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-            params![FALLBACK_KEY, v.clone().unwrap_or_default()],
-        )?;
-        // 和策略的其他设置一样，改了尽快全量调和。
-        crate::data::request_full_reconcile(c)
-    })?;
-    Ok(v)
 }
 
 /// 没有命名层时的策略：文件系统级设置。
@@ -1690,7 +1693,7 @@ mod tests {
                 },
             })
             .unwrap();
-        let saved = commit(&meta, &version, &config).unwrap();
+        let saved = commit(&meta, &version, &config, None).unwrap();
         assert_eq!(saved, policy_store_config(&meta));
         let name = |id: Option<i64>| saved.requirement(id.unwrap()).unwrap().name.clone();
         assert_eq!(
@@ -1704,7 +1707,7 @@ mod tests {
         assert!(saved.bindings[0].id > 0);
         // 拿着旧版本号再保存：设置已经变了，拒绝。
         assert!(matches!(
-            commit(&meta, &version, &config),
+            commit(&meta, &version, &config, None),
             Err(DataError::Invalid(_))
         ));
     }
@@ -2234,6 +2237,29 @@ mod tests {
             parse_selector(r"path=C:\x, media = hdd").unwrap(),
             Selector::tag("path", r"C:\x").and("media", "hdd")
         );
+    }
+
+    #[test]
+    fn the_fallback_is_saved_with_the_settings_and_their_version() {
+        let meta = Meta::open_memory().unwrap();
+        let (base, config) = snapshot(&meta).unwrap();
+        commit(&meta, &base, &config, Some(" spare = y ")).unwrap();
+        assert_eq!(fallback(&meta).unwrap().as_deref(), Some("spare=y"));
+        assert!(
+            crate::data::full_reconcile_requested(&meta)
+                .unwrap()
+                .is_some()
+        );
+        // 只改了备用存储位置也算改动：拿着之前的版本号再保存被拒绝。
+        assert!(commit(&meta, &base, &config, Some("")).is_err());
+        assert_eq!(fallback(&meta).unwrap().as_deref(), Some("spare=y"));
+        let (now, _) = snapshot(&meta).unwrap();
+        assert!(
+            commit(&meta, &now, &config, Some("spare")).is_err(),
+            "写法不对"
+        );
+        commit(&meta, &now, &config, Some("")).unwrap();
+        assert_eq!(fallback(&meta).unwrap(), None);
     }
 
     #[test]

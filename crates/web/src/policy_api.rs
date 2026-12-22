@@ -479,10 +479,8 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             json::object(&[("preview", preview_json(&preview))]),
         ));
     }
-    let saved = policy_store::commit(&svc.meta, &version, &after).map_err(err)?;
-    if let Some(v) = &fallback {
-        policy_store::set_fallback(&svc.meta, v).map_err(err)?;
-    }
+    let saved =
+        policy_store::commit(&svc.meta, &version, &after, fallback.as_deref()).map_err(err)?;
     let new_id = match &change {
         ConfigChange::CreateRequirement { name, .. } => saved.requirement_named(name).map(|r| r.id),
         ConfigChange::AddBinding { .. } => saved.bindings.last().map(|b| b.id),
