@@ -1290,12 +1290,12 @@ fn commands_coexist_with_a_running_serve() {
             && listed.contains("上次检查（"),
         "{listed}"
     );
-    // 查看状态：成功，并说明这个存储位置被占用。
+    // 查看状态：转给 serve 回答，看得到存储位置真实的状态。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
         assert!(o.status.success(), "{args:?}: {}", text(&o));
         assert!(
-            text(&o).contains("正被另一个实例使用"),
+            text(&o).contains("  在线  enabled  总 ") && !text(&o).contains("另一个实例"),
             "{args:?}: {}",
             text(&o)
         );
@@ -2848,14 +2848,38 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     wait("d1 判定离线", &|| {
         loc("d1").contains("\"online\":false") && loc("d1").contains("\"confirming\":false")
     });
-    let (c, body) = http(&addr, "POST", "/api/upload?path=/x.bin", &[X], &[1u8; 100]);
-    assert_ne!(c, 500, "{body:?}");
+    // 命令行的状态和概况都说它离线了、要用户做什么；日志里也有。
+    let db = dir.path().join("fs.db");
+    let says = |args: &[&str], what: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains(what), "{args:?}: {out}");
+        out
+    };
+    let lost = "，不会自动恢复：接回后用 location online d1 上线";
+    says(&["location", "status"], lost);
+    let s = says(&["maintain", "status"], lost);
+    assert!(!s.contains("没有待处理的事"), "{s}");
+    let event = |what: &str| {
+        let all = http(&addr, "GET", "/api/events", &[], b"").1;
+        String::from_utf8(all).unwrap().contains(what)
+    };
+    wait("日志说 d1 离线了", &|| event(lost));
     // 接回来：探测发现又能访问了，但它保持离线，等用户上线。
     std::fs::rename(&away, &d1).unwrap();
     wait("探测发现 d1 又能访问了", &|| {
         loc("d1").contains("\"reachable\":true")
     });
     assert!(loc("d1").contains("\"online\":false"), "{}", loc("d1"));
+    let back = "存储位置 d1 又能访问了，但不会自动恢复：用 location online d1 上线";
+    says(&["location", "status"], back);
+    says(&["maintain", "status"], back);
+    wait("日志说 d1 又能访问了", &|| event(back));
     let (c, body) = post("/api/location/online?name=d1");
     assert_eq!(
         (c, body.as_str()),
@@ -2870,6 +2894,7 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
         post("/api/location/online?name=d1"),
         (200, "{\"already\":true,\"desired\":null}".to_string())
     );
+    says(&["maintain", "status"], "没有待处理的事");
 
     // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
     assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);

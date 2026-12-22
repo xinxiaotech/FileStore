@@ -60,7 +60,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
     }
     let stop = tx.clone();
     let daemon = start_daemon(
-        open_all(&db, Need::Data)?,
+        open_all(&db, Need::Daemon)?,
         Some(&listen),
         webdav,
         Arc::new(move || {
@@ -88,7 +88,7 @@ pub(crate) fn mount(
     subtree: String,
     read_only: bool,
 ) -> Result<(), Failure> {
-    let opened = open_all(db, Need::Data)?;
+    let opened = open_all(db, Need::Daemon)?;
     // 命令行给的这个挂载只在这次运行里有效，不记进本机配置。它的挂载点上已经有一条自动挂载的
     // 记录时：选项相同，就是那个自动挂载，启动时按记录挂上；不同的，什么也不挂就退出，
     // 免得悄悄换掉那条记录。本机配置读不了时这里不管，启动时会报告。

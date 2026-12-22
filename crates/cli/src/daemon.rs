@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use filestore_core::clock::SystemClock;
+use filestore_core::locations::{LiveLocations, Waiting};
 
 use crate::blob::blob;
 use crate::cli::*;
@@ -102,7 +103,7 @@ pub(crate) struct Daemon {
     pub(crate) maintainer: filestore_core::maintenance::Maintainer,
     pub(crate) tasks: Arc<filestore_core::tasks::Tasks>,
     pub(crate) web: Option<filestore_web::Server>,
-    pub(crate) live: Arc<filestore_core::locations::LiveLocations>,
+    pub(crate) live: Arc<LiveLocations>,
 }
 
 /// 停止时隔多久看一次是不是只剩卡住的调用；连着这么多次都是、期间也没有别的读写做完，就不再等。
@@ -166,6 +167,22 @@ impl Daemon {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
         }
     }
+}
+
+/// 新出现的等着用户上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
+/// `seen` 是上一次看到的。
+fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<String> {
+    let lines = now
+        .iter()
+        .filter(|w| {
+            !seen
+                .iter()
+                .any(|s| s.id == w.id && (s.reachable || !w.reachable))
+        })
+        .map(Waiting::describe)
+        .collect();
+    *seen = now;
+    lines
 }
 
 /// 启动后台维护，可选地启动网页界面。
@@ -326,6 +343,12 @@ pub(crate) fn start_daemon(
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)
                     }
+                    Command::Location(LocationCommand::Status) => {
+                        write_locations(io.out, &meta, &live, true)
+                    }
+                    Command::Maintain(MaintainCommand::Status) => {
+                        crate::commands::maintain_status(io.out, &meta, &layer, &live, true)
+                    }
                     Command::Location(LocationCommand::Online { name }) => {
                         let line = crate::commands::bring_online(&live, &layer, &name)?;
                         files::outln!(io, "{line}");
@@ -366,10 +389,20 @@ pub(crate) fn start_daemon(
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
         {
-            let (live, layer) = (o.live.clone(), o.layer.clone());
+            let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
+            let seen = std::sync::Mutex::new(Vec::new());
+            let note = move |live: &LiveLocations| {
+                for line in new_waiting(&mut seen.lock().unwrap(), live.waiting()) {
+                    eprintln!("{line}");
+                    log.push(line);
+                }
+            };
+            // 启动时没接入的，马上说明。
+            note(&live);
             // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
             move || {
                 live.release_taken_offline(&layer);
+                note(&live);
                 live.managed()
             }
         },
@@ -461,4 +494,38 @@ pub(crate) fn start_daemon(
         web,
         live: o.live,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_location_waiting_for_the_user_is_logged_when_that_is_news() {
+        let w = |attached: bool, reachable: bool, reason: Option<&str>| Waiting {
+            id: filestore_core::storage::LocationId([1; 16]),
+            name: "d1".into(),
+            attached,
+            reachable,
+            reason: reason.map(Into::into),
+        };
+        let mut seen = Vec::new();
+        let mut log = |now: Vec<Waiting>| new_waiting(&mut seen, now).join("|");
+        assert_eq!(log(vec![]), "");
+        let lost = log(vec![w(true, false, Some("拔掉了"))]);
+        assert!(
+            lost.contains("d1 离线了（拔掉了）") && lost.contains("location online d1"),
+            "{lost}"
+        );
+        // 没有变化的不重复；又能访问了再说一句，只说一次。
+        assert_eq!(log(vec![w(true, false, Some("拔掉了"))]), "");
+        assert!(log(vec![w(true, true, None)]).contains("又能访问了"));
+        assert_eq!(log(vec![w(true, true, None)]), "");
+        assert_eq!(log(vec![w(true, false, None)]), "");
+        // 上线之后又丢了：重新说。没有接入的说法不同。
+        assert_eq!(log(vec![]), "");
+        assert!(log(vec![w(false, false, Some("没有挂载"))]).contains("没有接入（没有挂载）"));
+        assert_eq!(log(vec![]), "");
+        assert!(log(vec![w(false, false, None)]).contains("改期望状态不会接入它"));
+    }
 }

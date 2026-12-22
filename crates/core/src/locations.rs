@@ -639,6 +639,47 @@ pub struct LiveLocations {
     ttl: std::time::Duration,
 }
 
+/// 一个等着用户上线的存储位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub id: LocationId,
+    pub name: String,
+    /// 接入过、使用中丢失的；假是没有接入（启动时或上线时没接入成功，或者没有试过）。
+    pub attached: bool,
+    /// 又能访问了，只等用户上线。
+    pub reachable: bool,
+    /// 为什么离线、为什么没接入；没有出过错时是 `None`。
+    pub reason: Option<String>,
+}
+
+impl Waiting {
+    /// 命令行和日志里的说明：现在怎样，要用户做什么。
+    pub fn describe(&self) -> String {
+        let name = &self.name;
+        let reason = self
+            .reason
+            .as_ref()
+            .map_or(String::new(), |r| format!("（{r}）"));
+        if self.reachable {
+            format!(
+                "存储位置 {name} 又能访问了，但不会自动恢复：用 location online {name} 上线，或者在网页上点“上线”"
+            )
+        } else if self.attached {
+            format!(
+                "存储位置 {name} 离线了{reason}，不会自动恢复：接回后用 location online {name} 上线，或者在网页上点“上线”"
+            )
+        } else if self.reason.is_some() {
+            format!(
+                "存储位置 {name} 没有接入{reason}，不会自动再试：接回或修好之后用 location online {name} 上线，或者在网页上点“上线”"
+            )
+        } else {
+            format!(
+                "存储位置 {name} 还没有接入，改期望状态不会接入它：用 location online {name} 上线，或者在网页上点“上线”"
+            )
+        }
+    }
+}
+
 /// 占着一个存储位置：放开之前别人不能接入、上线或放开它。
 struct Claim<'a> {
     live: &'a LiveLocations,
@@ -761,6 +802,35 @@ impl LiveLocations {
         }
         // 最后一个句柄放开时驱动会关掉锁文件，卡住的文件系统上这一步也可能不返回：不在这里等。
         let _ = std::thread::Builder::new().spawn(move || drop(gone));
+    }
+
+    /// 等着用户上线的存储位置：期望状态不是下线，却不能用（判定离线的，或者没有接入的）。
+    /// 正在确认是不是离线了的不算。
+    pub fn waiting(&self) -> Vec<Waiting> {
+        list(&self.meta)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.desired != DesiredState::Offline)
+            .filter_map(|r| {
+                let health = self.health_of(r.id);
+                if health
+                    .as_ref()
+                    .is_some_and(|h| h.online() || h.confirming())
+                {
+                    return None;
+                }
+                Some(Waiting {
+                    id: r.id,
+                    name: r.name,
+                    attached: health.is_some(),
+                    reachable: health.as_ref().is_some_and(|h| h.reachable()),
+                    reason: match &health {
+                        Some(h) => h.last_error().map(|e| e.message),
+                        None => self.problem_of(r.id),
+                    },
+                })
+            })
+            .collect()
     }
 
     /// 接入着的存储位置一共做完了多少次读写删。
