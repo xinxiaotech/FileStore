@@ -68,6 +68,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         }),
     )?;
     let _ = rx.recv();
+    daemon.exit_if_stuck();
     daemon.fs.flush_all();
     daemon.stop();
     Ok(())
@@ -163,6 +164,7 @@ pub(crate) fn mount(
             _ => break,
         }
     }
+    daemon.exit_if_stuck();
     daemon.stop();
     Ok(())
 }

@@ -102,9 +102,49 @@ pub(crate) struct Daemon {
     pub(crate) maintainer: filestore_core::maintenance::Maintainer,
     pub(crate) tasks: Arc<filestore_core::tasks::Tasks>,
     pub(crate) web: Option<filestore_web::Server>,
+    pub(crate) live: Arc<filestore_core::locations::LiveLocations>,
 }
 
+/// 停止时隔多久看一次是不是只剩卡住的调用；连着这么多次都是、期间也没有别的读写做完，就不再等。
+const STUCK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+const STUCK_TIMES: u32 = 3;
+
 impl Daemon {
+    /// 开始停止之前调用。写出没写完的数据、卸载、等后台的写入都没有时限（盘慢的时候要等它写完），
+    /// 但卡在没有回应的存储位置里的调用可能永远不返回：剩下的都是这样的调用时，说明原因然后退出。
+    pub(crate) fn exit_if_stuck(&self) {
+        let (live, mounts) = (self.live.clone(), self.mounts.clone());
+        std::thread::spawn(move || {
+            let (mut times, mut done) = (0, live.calls_done());
+            loop {
+                std::thread::sleep(STUCK_POLL);
+                // 后台维护可能已经停了：在这里接着核对，没有回应的才会判定离线。
+                for m in live.managed() {
+                    m.check_in_background();
+                }
+                let stuck = live.stuck();
+                let progressed = std::mem::replace(&mut done, live.calls_done()) != done;
+                times = if stuck.is_empty() || progressed {
+                    0
+                } else {
+                    times + 1
+                };
+                if times < STUCK_TIMES {
+                    continue;
+                }
+                eprintln!(
+                    "存储位置 {} 一直没有回应，不再等它，直接退出。还没写到存储位置上的数据会丢失",
+                    stuck.join("、")
+                );
+                // 还挂着的尽量卸载：进程没了它们就成了断开的挂载点。同样不一直等。
+                let (unmounted, wait) = std::sync::mpsc::channel();
+                std::thread::spawn(move || unmounted.send(mounts.unmount_all()));
+                let _ = wait.recv_timeout(STUCK_POLL);
+                std::process::exit(1);
+            }
+        });
+    }
+
     pub(crate) fn stop(self) {
         self.listener.stop();
         for f in self.mounts.unmount_all() {
@@ -419,5 +459,6 @@ pub(crate) fn start_daemon(
         maintainer,
         tasks,
         web,
+        live: o.live,
     })
 }

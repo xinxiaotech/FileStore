@@ -763,6 +763,44 @@ impl LiveLocations {
         let _ = std::thread::Builder::new().spawn(move || drop(gone));
     }
 
+    /// 接入着的存储位置一共做完了多少次读写删。
+    pub fn calls_done(&self) -> u64 {
+        self.managed().iter().map(|m| m.calls_done()).sum()
+    }
+
+    /// 停止时用：剩下的调用是不是都卡在已经不再使用的存储位置（判定离线的、放开了的）里，是就
+    /// 返回它们的名字。在线的存储位置上还有调用在做，或者什么调用都没有时是空的。
+    pub fn stuck(&self) -> Vec<String> {
+        let mut ids: Vec<LocationId> = Vec::new();
+        for (id, m) in self.managed.read().unwrap().iter() {
+            match (m.in_use(), m.health().offline_for().is_some()) {
+                (true, true) => ids.push(*id),
+                (true, false) => return Vec::new(),
+                (false, _) => {}
+            }
+        }
+        let released = self.released.lock().unwrap();
+        ids.extend(
+            released
+                .iter()
+                .filter(|(_, s)| s.strong_count() > 0)
+                .map(|(id, _)| *id),
+        );
+        let records = list(&self.meta).unwrap_or_default();
+        let mut names: Vec<String> = ids
+            .into_iter()
+            .map(|id| {
+                records
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// 不再使用一个存储位置，并且马上关掉它的驱动实例（包括之前放开、还有调用没结束的），这样
     /// 才能重新打开它（目录里的独占锁）。还没结束的调用随之失败，它们没写完的临时文件由重新
     /// 打开时清掉。
@@ -1730,6 +1768,43 @@ mod tests {
             Err(crate::storage::StorageError::Unavailable)
         );
         live.managed()[0].put(id, b"x").unwrap();
+    }
+
+    #[test]
+    fn calls_stuck_in_a_location_that_does_not_answer_are_told_apart_from_work_in_progress() {
+        use crate::storage::ObjectId;
+        use crate::storage::memory::Op;
+        let r = rig();
+        let (a, b) = (r.mem.control("a").unwrap(), r.mem.control("b").unwrap());
+        assert!(r.live.stuck().is_empty());
+        let (ma, mb) = (r.store("a"), r.store("b"));
+        std::thread::scope(|s| {
+            a.hold(Op::Put);
+            b.hold(Op::Put);
+            s.spawn(|| ma.put(ObjectId([1; 16]), b"x"));
+            s.spawn(|| mb.put(ObjectId([1; 16]), b"x"));
+            a.wait_held(1);
+            b.wait_held(1);
+            // a 判定离线了，但 b 上还有没做完的：不算卡住。
+            a.swap_identity(None);
+            ma.check();
+            assert!(r.live.stuck().is_empty());
+            // b 做完了：只剩卡在 a 里的。放开 a 之后也还是它。
+            b.release(Op::Put);
+            while mb.in_use() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(r.live.stuck(), ["a"]);
+            r.live.detach(&r.layer, r.id("a"));
+            assert_eq!(r.live.stuck(), ["a"]);
+            a.release(Op::Put);
+        });
+        drop(ma);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !r.live.stuck().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// 上线 a，趁它在读身份标记时做 `meanwhile`，返回上线的结果。

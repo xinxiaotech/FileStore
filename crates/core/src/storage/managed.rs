@@ -12,7 +12,7 @@
 //! 离线是这个实例的终点：它不会自己回到在线。后台的探测只核对身份标记，记下它又能访问了；
 //! 用户上线时由存储位置管理关掉这个实例，重新接入一个新的（见 `locations`）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -155,6 +155,7 @@ struct Shared {
     opts: ManagedOptions,
     in_flight: Mutex<usize>,
     freed: Condvar,
+    calls_done: AtomicU64,
     marker: Mutex<MarkerRead>,
     marker_read: Condvar,
     /// 这几件事后台正在做，不再另起一次：确认是不是离线了，定期核对身份标记，查空间。
@@ -172,6 +173,7 @@ impl ManagedStore {
             opts,
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
+            calls_done: AtomicU64::new(0),
             marker: Mutex::default(),
             marker_read: Condvar::new(),
             confirming: AtomicBool::new(false),
@@ -184,6 +186,16 @@ impl ManagedStore {
     #[cfg(test)]
     pub(crate) fn reopened(&self) -> Self {
         Self::new(self.0.id, self.0.inner.clone(), self.0.opts.clone())
+    }
+
+    /// 有没有正在驱动里的调用。
+    pub fn in_use(&self) -> bool {
+        *self.0.in_flight.lock().unwrap() > 0
+    }
+
+    /// 做完了多少次读写删（查空间这类不算）：在变就是还有进展。
+    pub fn calls_done(&self) -> u64 {
+        self.0.calls_done.load(Ordering::Relaxed)
     }
 
     /// 驱动实例的弱引用：句柄都放开之后，进行中的调用（和后台线程）结束之前它还在。
@@ -478,12 +490,14 @@ impl ObjectStore for ManagedStore {
         self.0.begin_put(len);
         let r = self.0.call(true, |s| s.put(id, data));
         self.0.end_put(len, &r);
+        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
         super::meter::add(len);
         r
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
         let r = self.0.call(false, |s| s.get(id));
+        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
         if let Ok(d) = &r {
             super::meter::add(d.len() as u64);
         }
@@ -491,7 +505,9 @@ impl ObjectStore for ManagedStore {
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.0.call(false, |s| s.delete(id))
+        let r = self.0.call(false, |s| s.delete(id));
+        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
+        r
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
