@@ -30,6 +30,9 @@ impl Drop for Server {
     }
 }
 
+/// 没有什么会读不到时，强制移除的预览给的 `confirm`。
+const NO_LOSS: &str = "00000000000000000000000000000000";
+
 fn http(
     addr: &str,
     method: &str,
@@ -437,8 +440,8 @@ fn browse_upload_download_delete_and_guard_rails() {
     let add = add.replace("d2", "d3").replace("disk2", "disk3") + "&enable=1";
     assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
     assert_eq!(desired("d3"), "enabled");
-    let remove = "/api/location/remove?name=d3&force=1&lost=0&unreadable=0";
-    assert_eq!(http(&addr, "POST", remove, &[X], b"").0, 200);
+    let remove = format!("/api/location/remove?name=d3&force=1&confirm={NO_LOSS}");
+    assert_eq!(http(&addr, "POST", &remove, &[X], b"").0, 200);
     // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
     assert_eq!(
         http(
@@ -1573,7 +1576,9 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let (c, out) = post("/api/location/remove?name=archive");
     assert!(c == 409 && out.contains("副本要求 both"), "{out}");
     // 强制移除：回答里说还有谁点名它，之后标成已移除，每个各一份的条目算未达成。
-    let (c, out) = post("/api/location/remove?name=archive&force=1&lost=0&unreadable=0");
+    let (c, out) = post(&format!(
+        "/api/location/remove?name=archive&force=1&confirm={NO_LOSS}"
+    ));
     assert!(
         c == 200 && out.contains("\"named_by\":[\"副本要求 both"),
         "{out}"
@@ -1936,25 +1941,27 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
         "enabled",
     ]);
     assert!(p.contains("不会引起数据的复制和移除"), "{p}");
-    // 强制移除 d2 之后 d1 是唯一的副本：确认的丢失数比现在的少就拒绝。
+    // 强制移除 d2 之后 d1 是唯一的副本：确认的不是现在会丢失的这些就拒绝。
     let remove = |q: &str| {
         let url = format!("/api/location/remove?force=1&{q}");
         http(&addr, "POST", &url, &[X], b"").0
     };
-    // 没说清确认过多少（两个数都要）、或者写得不对，什么也不移除。
-    for q in ["", "&lost=0", "&unreadable=0", "&lost=0&unreadable=x"] {
+    // 没说看过的是哪次预览、或者写得不对，什么也不移除。
+    for q in ["", "&confirm=", "&confirm=0", "&lost=0&unreadable=0"] {
         assert_eq!(remove(&format!("name=d2{q}")), 400, "{q}");
     }
-    assert_eq!(remove("name=d2&lost=0&unreadable=0"), 200);
+    assert_eq!(remove(&format!("name=d2&confirm={NO_LOSS}")), 200);
     let (_, p) = get("change=remove");
     assert!(
         p.contains("\"file_count\":1,") && p.contains("\"paths\":[\"/x\"]"),
         "{p}"
     );
+    let (_, confirm) = p.split_once("\"confirm\":\"").unwrap();
+    let confirm = confirm.split('"').next().unwrap();
     assert_eq!(
         (
-            remove("name=d1&lost=0&unreadable=0"),
-            remove("name=d1&lost=1&unreadable=0")
+            remove(&format!("name=d1&confirm={NO_LOSS}")),
+            remove(&format!("name=d1&confirm={confirm}"))
         ),
         (409, 200)
     );

@@ -80,7 +80,7 @@ function CheckEveryEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo;
   return <CheckEveryDialog l={l} global={fs.data?.setting ?? null} globalError={fs.error} builtin={fs.data?.builtin} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
-/** 强制移除：带着看过的两个数去移除；被拒绝时留在对话框里，重新算。onRemoved 的 at 是还有好副本、但现在读不到的存储位置。 */
+/** 强制移除：说明看过的是哪次预览去移除；被拒绝时留在对话框里，重新算。onRemoved 的 at 是还有好副本、但现在读不到的存储位置。 */
 function ForceRemoveConfirm({ l, onCancel, onRemoved }: { l: LocationInfo; onCancel: () => void; onRemoved: (r: Removed, at: string[]) => void }) {
   const { state, again, stop } = useLocationPreview({ name: l.name, change: 'remove' })
   const [busy, setBusy] = useState(false)
@@ -88,14 +88,14 @@ function ForceRemoveConfirm({ l, onCancel, onRemoved }: { l: LocationInfo; onCan
   if (state == null) return null
   const remove = async () => {
     if (state.at !== 'ready') return
-    const { lost, unreadable } = state.preview
+    const { lost, unreadable, quarantinedOnly, confirm } = state.preview
     setBusy(true)
     setRefused(undefined)
     try {
-      onRemoved(await forceRemoveLocation(l.name, lost.count, unreadable.count), unreadable.at)
+      onRemoved(await forceRemoveLocation(l.name, confirm), unreadable.at)
     } catch (e) {
       setBusy(false)
-      setRefused({ error: errorText(e), lost: lost.count, unreadable: unreadable.count })
+      setRefused({ error: errorText(e), lost: lost.count, unreadable: unreadable.count, quarantinedOnly: quarantinedOnly.count })
       if (e instanceof ApiError && e.status === 409) again()
     }
   }

@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use filestore_core::data::{DataLayer, DrainWaits};
-use filestore_core::locations::{self, LiveLocations, Losses};
+use filestore_core::locations::{self, LiveLocations, LossDigest};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
@@ -626,27 +626,19 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            // 强制移除必须带上 lost、unreadable：用户看过预览、确认过会丢失几个 object，几个要等别的
-            // 存储位置上线才读得到。现在比它多就拒绝；不说就不移除，不能让人没看过就丢数据。
+            // 强制移除必须带上 confirm，照抄用户看过的那次预览给的：会读不到的数据和那时不一样就拒绝。
+            // 不带就不移除，不能让人没看过就丢数据。
             let force = flag(req, "force")?;
-            let count = |key: &str| {
-                param(req, key)
-                    .map_err(|_| {
-                        bad("强制移除要带上确认过的 lost 和 unreadable（见 /api/location/preview?change=remove）")
-                    })?
-                    .parse()
-                    .map_err(|_| bad(format!("{key} 要是非负整数")))
-            };
             let confirmed = if force {
-                Some(Losses {
-                    lost: count("lost")?,
-                    unreadable: count("unreadable")?,
-                })
+                let shown = req.query.get("confirm").and_then(|v| LossDigest::parse(v));
+                Some(shown.ok_or_else(|| {
+                    bad("强制移除要带上预览给的 confirm（见 /api/location/preview?change=remove）")
+                })?)
             } else {
                 None
             };
             svc.live.invalidate();
-            let removed = locations::remove_up_to(
+            let removed = locations::remove_confirmed(
                 &svc.meta,
                 name,
                 force,

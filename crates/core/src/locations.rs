@@ -20,7 +20,7 @@ use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore, WeakManaged};
-use crate::storage::{Config, Driver, LocationId, ObjectStore, StorageError};
+use crate::storage::{Config, Driver, LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -623,24 +623,72 @@ pub struct Removed {
 /// 还有设置点名它、因此拒绝移除时，错误的开头。
 pub const STILL_NAMED: &str = "这个存储位置还被点名";
 
-/// 强制移除会让几个 object 读不到。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Losses {
-    /// 别处没有好副本的：丢失。
-    pub lost: usize,
-    /// 别处的好副本都在现在读不到的存储位置上的：它们上线之前读不到。
-    pub unreadable: usize,
+/// 强制移除之后一个 object 怎么了。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LossKind {
+    /// 别处没有好副本：丢失。
+    Lost,
+    /// 别处的好副本都在现在读不到的存储位置上：它们上线之前读不到。
+    Unreadable,
+    /// 本来就没有好副本，移除之后也不能再从这里被隔离的副本恢复。
+    QuarantinedOnly,
 }
 
-impl Losses {
-    /// 比用户确认过的（`shown`）糟：丢失的多了，或者读不到的一共多了。原来说丢失的现在只是暂时读不到，
-    /// 不算糟。
-    fn worse_than(self, shown: Losses) -> bool {
-        self.lost > shown.lost || self.lost + self.unreadable > shown.lost + shown.unreadable
+/// 强制移除的影响里是哪些 object、各怎么了的摘要，和先后无关。预览时给出，确认移除时带回来：不一样
+/// 就是有用户没有看过的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossDigest(u128);
+
+impl LossDigest {
+    pub(crate) fn add(&mut self, kind: LossKind, object: ObjectId) {
+        // object id 是随机的，打散之后相加：两组不同的 object 碰巧相同的可能可以不计。
+        const ODD: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+        let mut v = u128::from_le_bytes(object.0) ^ (kind as u128 + 1);
+        for _ in 0..2 {
+            v = v.wrapping_mul(ODD);
+            v ^= v >> 67;
+        }
+        self.0 = self.0.wrapping_add(v);
+    }
+
+    /// [`fmt::Display`] 写出来的样子。
+    pub fn parse(s: &str) -> Option<Self> {
+        let hex = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then(|| u128::from_str_radix(s, 16).ok().map(Self))?
     }
 }
 
-/// 去掉这个存储位置上的副本之后读不到的 object 有几个；`view` 是现在的存储位置视图，看别处读不读得到。
+impl fmt::Display for LossDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// 强制移除会让几个 object 读不到，和它们的摘要。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Losses {
+    pub lost: usize,
+    pub unreadable: usize,
+    pub quarantined_only: usize,
+    pub digest: LossDigest,
+}
+
+impl Losses {
+    fn add(&mut self, kind: LossKind, object: ObjectId) {
+        *match kind {
+            LossKind::Lost => &mut self.lost,
+            LossKind::Unreadable => &mut self.unreadable,
+            LossKind::QuarantinedOnly => &mut self.quarantined_only,
+        } += 1;
+        self.digest.add(kind, object);
+    }
+
+    fn is_none(&self) -> bool {
+        self.lost + self.unreadable + self.quarantined_only == 0
+    }
+}
+
+/// 去掉这个存储位置上的副本之后读不到的 object；`view` 是现在的存储位置视图，看别处读不读得到。
 /// 没有被引用的是等着回收的垃圾，不算；检查发现有问题、暂缓修复的副本多半是坏的，不算好副本。和预览
 /// 说的是同一回事。
 pub(crate) fn losses(
@@ -657,30 +705,30 @@ pub(crate) fn losses(
     // 有没有被引用只问别处读不到的：多数 object 别处还有，不用问。
     let sql = format!(
         "WITH here AS MATERIALIZED (
-           SELECT r.object_id AS object_id,
+           SELECT r.object_id AS object_id, r.quarantined_at IS NOT NULL AS quarantined,
                   (SELECT MAX(x.location_id IN ({})) FROM replica x
                    WHERE x.object_id = r.object_id AND x.location_id <> ?1
                      AND x.quarantined_at IS NULL
                      AND NOT EXISTS (SELECT 1 FROM repair_held h
                                      WHERE h.object_id = x.object_id
                                        AND h.location_id = x.location_id)) AS elsewhere
-           FROM replica r WHERE r.location_id=?1 AND r.quarantined_at IS NULL)
-         SELECT elsewhere, COUNT(*) FROM here
-         WHERE elsewhere IS NOT 1
-           AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id = here.object_id)
-         GROUP BY elsewhere",
+           FROM replica r WHERE r.location_id=?1)
+         SELECT object_id, quarantined, elsewhere FROM here
+         WHERE (CASE WHEN quarantined THEN elsewhere IS NULL ELSE elsewhere IS NOT 1 END)
+           AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id = here.object_id)",
         readable.join(", ")
     );
     let mut out = Losses::default();
     let mut st = c.prepare(&sql)?;
     let mut rows = st.query(params![id.0.as_slice()])?;
     while let Some(r) = rows.next()? {
-        let count = r.get::<_, i64>(1)? as usize;
-        // 空的是没有好副本，0 是有、但都读不到。
-        match r.get::<_, Option<i64>>(0)? {
-            None => out.lost = count,
-            Some(_) => out.unreadable = count,
-        }
+        // `elsewhere` 空的是没有好副本，0 是有、但都读不到。
+        let kind = match (r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?) {
+            (true, _) => LossKind::QuarantinedOnly,
+            (false, None) => LossKind::Lost,
+            (false, Some(_)) => LossKind::Unreadable,
+        };
+        out.add(kind, ObjectId(r.get(0)?));
     }
     Ok(out)
 }
@@ -711,17 +759,18 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
         .iter()
         .map(|r| LocationInfo::new(r.id, &r.name))
         .collect();
-    remove_up_to(meta, name, force, &view, None)
+    remove_confirmed(meta, name, force, &view, None)
 }
 
-/// 同 [`remove`]；`view` 是现在的存储位置视图，`confirmed` 是用户确认过会读不到的（预览说的），现在比它
-/// 多就拒绝：预览之后又往这里写了数据，或者别的存储位置离线了。
-pub fn remove_up_to(
+/// 同 [`remove`]；`view` 是现在的存储位置视图，`confirmed` 是用户看过的预览里会读不到的那些数据的摘要。
+/// 现在会读不到的不是它们就拒绝（预览之后又往这里写了数据，或者别的存储位置离线了）；现在没有会读不到
+/// 的了，不用再问。
+pub fn remove_confirmed(
     meta: &Meta,
     name: &str,
     force: bool,
     view: &[LocationInfo],
-    confirmed: Option<Losses>,
+    confirmed: Option<LossDigest>,
 ) -> Result<Removed, ControlError> {
     let id = find_by_name(meta, name)?;
     // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
@@ -753,10 +802,10 @@ pub fn remove_up_to(
             }
         }
         let now = losses(&tx, id, view)?;
-        if let Some(shown) = confirmed.filter(|shown| now.worse_than(*shown)) {
+        if confirmed.is_some_and(|shown| shown != now.digest) && !now.is_none() {
             return Ok(Err(ControlError(format!(
-                "移除会让 {} 个 object 丢失、{} 个要等别的存储位置上线才读得到，比确认的多（{} 个、{} 个）：预览之后这里有了新的数据，或者别的存储位置离线了。重新预览再决定",
-                now.lost, now.unreadable, shown.lost, shown.unreadable
+                "预览之后情况变了（例如这里有了新的数据，或者别的存储位置离线了），会读不到的和确认过的不是同一些：现在是 {} 个 object 丢失、{} 个要等别的存储位置上线才读得到、{} 个不能再从这里被隔离的副本恢复。重新预览再决定",
+                now.lost, now.unreadable, now.quarantined_only
             ))));
         }
         let quarantined: i64 = tx.query_row(

@@ -74,17 +74,18 @@ export function TakeOfflineDialog(p: {
   )
 }
 
-/** 上一次强制移除被拒绝：服务端给的原因，和那次确认的两个数。 */
+/** 上一次强制移除被拒绝：服务端给的原因，和那次确认的几个数。 */
 export interface RefusedRemoval {
   error: string
   lost: number
   unreadable: number
+  quarantinedOnly: number
 }
 
 /**
  * 强制移除：没有排空就移除。先看过会读不到哪些数据，输入名称；有数据会读不到时再确认一次。
  * 没有算出来、或者算好之后情况变了，都不能移除：说不出会丢失什么时不让人确认。
- * refused：确认之后被拒绝（多半是预览之后丢失的变多了），这时重新算，看过新的数字再确认。
+ * refused：确认之后被拒绝（多半是预览之后会读不到的数据变了），这时重新算，看过新的再确认。
  */
 export function ForceRemoveDialog(p: PreviewProps & { l: LocationInfo; refused?: RefusedRemoval; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
@@ -133,9 +134,9 @@ export function ForceRemoveDialog(p: PreviewProps & { l: LocationInfo; refused?:
 function refusedText(r: RefusedRemoval, now: PreviewState): string {
   if (now.at === 'computing') return '正在重新算会读不到哪些数据。'
   if (now.at === 'ready') {
-    const { lost, unreadable } = now.preview
+    const { lost, unreadable, quarantinedOnly } = now.preview
     const grew = (what: string, from: number, to: number) => (to > from ? `${what}的从 ${from.toLocaleString()} 个 object 变成了 ${to.toLocaleString()} 个` : '')
-    const more = [grew('永久读不到', r.lost, lost.count), grew('暂时读不到', r.unreadable, unreadable.count)].filter(Boolean)
+    const more = [grew('永久读不到', r.lost, lost.count), grew('暂时读不到', r.unreadable, unreadable.count), grew('不能再从这里恢复', r.quarantinedOnly, quarantinedOnly.count)].filter(Boolean)
     if (more.length > 0) return `你确认之后情况变了，${more.join('，')}。看过下面的数字，再决定要不要移除。`
   }
   return r.error

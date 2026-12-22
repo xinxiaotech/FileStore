@@ -261,8 +261,8 @@ export interface Removed {
 /** 移除一个空的存储位置的记录（不动里面的文件）。还有副本、等待回收的文件，或者还有设置点名它时拒绝。 */
 export const removeLocation = (name: string) => post<Removed>('/api/location/remove', { name })
 
-/** 强制移除：连同这里的副本记录。lost、unreadable 是用户确认过的、预览说的 object 数，现在比它们多就拒绝（409）。 */
-export const forceRemoveLocation = (name: string, lost: number, unreadable: number) => post<Removed>('/api/location/remove', { name, force: true, lost, unreadable })
+/** 强制移除：连同这里的副本记录。confirm 是用户看过的预览给的，会读不到的数据和那时不一样就拒绝（409）。 */
+export const forceRemoveLocation = (name: string, confirm: string) => post<Removed>('/api/location/remove', { name, force: true, confirm })
 
 /** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
 export const setLocationReserve = (name: string, setting: Reserve | null) =>

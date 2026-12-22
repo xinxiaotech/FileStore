@@ -187,6 +187,8 @@ fn preview_json(p: &LocationPreview) -> String {
         ("unreadable", loss_json(&p.unreadable)),
         // 现在就没有好的副本、这里有被隔离的副本的：移除之后这里的也不再记着。
         ("quarantined_only", loss_json(&p.quarantined)),
+        // 强制移除时确认看过上面三种，原样带回去。
+        ("confirm", json::string(&p.loss_digest.to_string())),
         ("named_by", strings(&p.named_by)),
         // 启用、改标签之后它现在还是放不了新副本的原因；放得了是 null。
         ("cannot_write", json::opt_string(p.cannot_write)),

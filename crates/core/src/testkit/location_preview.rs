@@ -12,7 +12,7 @@ use crate::data::{DataLayer, Options};
 use crate::location_preview::{
     Amount, Input, LocationChange, Obstacle, Policies, Progress, estimate_remembering, preview,
 };
-use crate::locations::Losses;
+use crate::locations::LossDigest;
 use crate::meta::Meta;
 use crate::naming::{Ctx, Entry, Fs, ROOT, TagOrigin, TagPolicy, XattrFlag};
 use crate::placement::{
@@ -206,16 +206,17 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert!(p.stuck[0].named_by[0].contains("照片"), "{:?}", p.stuck);
     assert_eq!((p.files_below_policy, p.lost.files), (1, 0));
     assert!(preview(&layer, "没有", &[DRAIN], &mut |_| true).is_err());
-    // 确认的比现在会丢的少：拒绝。
+    // 确认的不是现在会丢的这些：拒绝。
     let view = layer.location_view();
-    let remove = |lost| {
-        let shown = Losses {
-            lost,
-            unreadable: 0,
-        };
-        crate::locations::remove_up_to(&meta, "c", true, &view, Some(shown))
+    let remove = |shown| {
+        crate::locations::remove_confirmed(&meta, "c", true, &view, Some(shown)).map_err(|e| e.0)
     };
-    assert!(remove(0).unwrap_err().0.contains("重新预览"));
+    assert!(
+        remove(LossDigest::default())
+            .unwrap_err()
+            .contains("重新预览")
+    );
+    let shown = run(&LocationChange::Remove).loss_digest;
     // 预览的时候别的操作照常写元数据库；中途能停下。
     let mut calls = 0;
     let stopped = preview(&layer, "c", &[DRAIN], &mut |at| {
@@ -227,7 +228,7 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
         false
     });
     assert_eq!((stopped.unwrap(), calls), (None, 1));
-    assert_eq!(remove(1).unwrap().lost, 1);
+    assert_eq!(remove(shown).unwrap().lost, 1);
 }
 
 /// 一次只算一个：后来的排队，排队时也能取消；前一个停下之后接着轮到。

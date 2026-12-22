@@ -54,6 +54,8 @@ export interface LocationPreview {
   unreadable: Loss
   /** 强制移除：现在就没有好的副本、但这里有被隔离的副本的。 */
   quarantinedOnly: Loss
+  /** 强制移除：确认看过上面三种时原样带回去，会读不到的数据和那时不一样服务端就拒绝。 */
+  confirm: string
   /** 启用、改标签之后它现在还是放不了新副本的原因；放得了为 null。 */
   cannotWrite: string | null
   /** 强制移除、放置设置读不懂时的原因：这时只有上面三种读不到的是算出来的。 */

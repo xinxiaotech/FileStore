@@ -23,6 +23,7 @@ export const previewNothing: LocationPreview = {
   lost: noLoss,
   unreadable: noLoss,
   quarantinedOnly: noLoss,
+  confirm: '0',
   cannotWrite: null,
   settingsUnreadable: null,
 }
@@ -127,6 +128,12 @@ export const removeLosing: LocationPreview = {
 export const removeWorse: LocationPreview = {
   ...removeLosing,
   lost: { ...removeLosing.lost, count: 1_310, bytes: 4.9 * GiB, fileCount: 655 },
+}
+
+/** 确认之后换了一些数据：个数一样，不是同一些。 */
+export const removeOthers: LocationPreview = {
+  ...removeLosing,
+  lost: { ...removeLosing.lost, paths: lostPaths.map((p) => p.replace('2024', '2025')) },
 }
 
 /** 强制移除 Seagate-4T：没有丢失的，但有的只剩离线的 WD-8T 上有，还有的只剩被隔离的副本。 */

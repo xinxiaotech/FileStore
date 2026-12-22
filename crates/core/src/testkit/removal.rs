@@ -5,7 +5,9 @@ use rusqlite::params;
 
 use super::multi_location::{Multi, copies, lid};
 use crate::data::{BlobId, DataError};
-use crate::locations::Losses;
+use crate::location_preview::{LocationChange, LocationPreview};
+use crate::locations::Removed;
+use crate::storage::ObjectId;
 use crate::storage::memory::Op;
 
 /// 记录移除了，数据层和视图都还没有放开它。
@@ -205,21 +207,134 @@ fn a_replica_recorded_while_removing_is_never_dropped() {
     }
 }
 
-/// 别处的副本所在的存储位置离线了：那些 object 移除之后读不到，超过确认过的就不移除。
+/// 看过预览之后强制移除 loc0：`between` 是确认之前又发生的事。
+fn remove_after(m: &Multi, between: impl FnOnce()) -> Result<Removed, String> {
+    let shown = preview(m);
+    between();
+    remove_confirmed(m, &shown)
+}
+
+fn preview(m: &Multi) -> LocationPreview {
+    crate::location_preview::preview(&m.layer, "loc0", &[LocationChange::Remove], &mut |_| true)
+        .unwrap()
+        .unwrap()
+}
+
+fn remove_confirmed(m: &Multi, shown: &LocationPreview) -> Result<Removed, String> {
+    let view = m.layer.location_view();
+    let shown = Some(shown.loss_digest);
+    crate::locations::remove_confirmed(&m.meta, "loc0", true, &view, shown).map_err(|e| e.0)
+}
+
+/// 写一个 object，返回它的 id。
+fn write_object(m: &Multi) -> ObjectId {
+    let had = object_ids(m);
+    write(m).1.unwrap();
+    m.layer.wait_background_writes();
+    let mut new = object_ids(m);
+    new.retain(|o| !had.contains(o));
+    assert_eq!(new.len(), 1);
+    new[0]
+}
+
+fn object_ids(m: &Multi) -> Vec<ObjectId> {
+    m.meta
+        .with(|c| {
+            let mut st = c.prepare("SELECT object_id FROM object")?;
+            let rows = st.query_map([], |r| Ok(ObjectId(r.get(0)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+/// 改这个 object 在第 `i` 个存储位置上的副本记录。
+fn edit_replica(m: &Multi, o: ObjectId, i: usize, sql: &str) {
+    let changed = m
+        .meta
+        .with(|c| Ok(c.execute(sql, params![o.0.as_slice(), lid(i).0.as_slice()])?))
+        .unwrap();
+    assert_eq!(changed, 1, "{sql}");
+}
+
+const DROP: &str = "DELETE FROM replica WHERE object_id=?1 AND location_id=?2";
+const QUARANTINE: &str =
+    "UPDATE replica SET quarantined_at=1 WHERE object_id=?1 AND location_id=?2";
+
+/// 别处的副本所在的存储位置离线了：那些 object 移除之后读不到，没有看过的就不移除。
 #[test]
-fn a_removal_refuses_when_more_becomes_unreadable_than_was_confirmed() {
+fn a_removal_refuses_when_more_becomes_unreadable_than_was_shown() {
     let m = Multi::new(2, copies(2));
-    let (_, r) = write(&m);
-    r.unwrap();
-    let remove = |lost, unreadable| {
-        let shown = Losses { lost, unreadable };
-        let view = m.layer.location_view();
-        crate::locations::remove_up_to(&m.meta, "loc0", true, &view, Some(shown))
-    };
-    m.set_offline(1, true);
-    let err = remove(0, 0).unwrap_err().0;
+    write_object(&m);
+    let err = remove_after(&m, || m.set_offline(1, true)).unwrap_err();
     assert!(err.contains("1 个要等别的存储位置上线"), "{err}");
-    // 说过会丢失的，现在只是暂时读不到：比确认的好。
-    let done = remove(1, 0).unwrap();
+    let done = remove_after(&m, || {}).unwrap();
     assert_eq!((done.lost, done.unreadable), (0, 1));
+}
+
+/// 会丢失的个数没有变，却换了一个 object：用户看过的不是它，不移除。
+#[test]
+fn a_removal_refuses_when_other_objects_are_lost_than_were_shown() {
+    let m = Multi::new(2, copies(2));
+    let (a, b) = (write_object(&m), write_object(&m));
+    edit_replica(&m, a, 1, DROP);
+    let shown = preview(&m);
+    assert_eq!(shown.lost.objects.count, 1);
+    // a 又有了别处的副本，b 的没有了。
+    m.layer.reconcile().unwrap();
+    edit_replica(&m, b, 1, DROP);
+    assert_eq!(preview(&m).lost.objects.count, 1);
+    assert!(remove_confirmed(&m, &shown).is_err());
+    assert_eq!(remove_after(&m, || {}).unwrap().lost, 1);
+}
+
+/// 只剩这里被隔离的副本的，移除之后也不能再从这里恢复：预览之后才变成这样的，同样要先说。
+#[test]
+fn a_removal_refuses_when_more_is_left_only_in_quarantine_than_was_shown() {
+    let m = Multi::new(2, copies(2));
+    let a = write_object(&m);
+    edit_replica(&m, a, 0, QUARANTINE);
+    assert!(preview(&m).quarantined.is_none());
+    let bad = remove_after(&m, || edit_replica(&m, a, 1, QUARANTINE));
+    assert!(bad.is_err());
+    assert_eq!(remove_after(&m, || {}).unwrap().quarantined, 1);
+}
+
+/// 预览之后没有什么要丢失的了（都搬到了别处）：不用再问一遍。
+#[test]
+fn a_removal_that_loses_nothing_any_more_goes_ahead() {
+    let m = Multi::new(2, copies(2));
+    let a = write_object(&m);
+    edit_replica(&m, a, 1, DROP);
+    let done = remove_after(&m, || {
+        m.layer.reconcile().unwrap();
+    });
+    assert_eq!(done.unwrap().lost, 0);
+}
+
+/// 摘要只看是哪些 object、各怎么了，和先后无关；写出来能读回。
+#[test]
+fn the_digest_of_a_loss_depends_on_the_objects_and_what_happens_to_them() {
+    use crate::locations::{LossDigest, LossKind::*};
+    let digest = |of: &[(crate::locations::LossKind, u8)]| {
+        let mut d = LossDigest::default();
+        for (kind, n) in of {
+            d.add(*kind, ObjectId([*n; 16]));
+        }
+        d
+    };
+    let ab = digest(&[(Lost, 1), (Unreadable, 2)]);
+    assert_eq!(ab, digest(&[(Unreadable, 2), (Lost, 1)]));
+    for other in [
+        digest(&[(Lost, 1), (Unreadable, 3)]),
+        digest(&[(Lost, 2), (Unreadable, 1)]),
+        digest(&[(Lost, 1), (QuarantinedOnly, 2)]),
+        digest(&[(Lost, 1)]),
+        LossDigest::default(),
+    ] {
+        assert_ne!(ab, other);
+    }
+    assert_eq!(LossDigest::parse(&ab.to_string()), Some(ab));
+    for bad in ["", "0", "+0000000000000000000000000000000", "zz"] {
+        assert_eq!(LossDigest::parse(bad), None, "{bad}");
+    }
 }

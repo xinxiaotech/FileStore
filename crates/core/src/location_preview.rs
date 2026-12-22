@@ -17,6 +17,7 @@ use rusqlite::{Connection, params};
 
 use crate::data::forecast::{Forecast, forecast};
 use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica, to16};
+use crate::locations::{LossDigest, LossKind};
 use crate::placement::{
     DesiredState, LocationInfo, ObservedState, Policy, ReplicaRequirementClause, Selector, Tags,
     by_configuration, drain_stuck_by_naming, needing_room, plan_avoiding,
@@ -177,6 +178,8 @@ pub struct LocationPreview {
     pub unreadable: Loss,
     /// 强制移除：现在就没有好的副本、但这里有它们被隔离的副本的数据：移除之后这里的也不再记着。
     pub quarantined: Loss,
+    /// 上面三种是哪些 object 的摘要，确认移除时带回去（见 [`crate::locations::remove_confirmed`]）。
+    pub loss_digest: LossDigest,
     /// 点名它的设置（排空和强制移除时）。
     pub named_by: Vec<String>,
     /// 启用、改标签之后这个存储位置现在还是放不了新副本的原因：预览按现在的状态估算，不含
@@ -471,6 +474,7 @@ pub fn preview(
                 lost: out.lost,
                 unreadable: out.unreadable,
                 quarantined: out.quarantined,
+                loss_digest: out.loss_digest,
                 settings_unreadable: unreadable,
                 ..LocationPreview::default()
             }));
@@ -1252,13 +1256,16 @@ pub(crate) fn estimate_remembering(
         if let Some(at) = &delta.loss {
             if at.is_empty() {
                 out.lost.objects.add(size);
+                out.loss_digest.add(LossKind::Lost, object);
             } else {
                 out.unreadable.objects.add(size);
+                out.loss_digest.add(LossKind::Unreadable, object);
                 lost_at.extend(at.iter().copied());
             }
         }
         if delta.last_quarantined {
             out.quarantined.objects.add(size);
+            out.loss_digest.add(LossKind::QuarantinedOnly, object);
         }
         let (a, b) = delta.remain;
         let gone = delta.loss.is_some() || delta.last_quarantined;

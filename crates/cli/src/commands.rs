@@ -444,12 +444,8 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 let o = open_all(db, Need::Report)?;
                 let shown = preview_here(&o, &name, &[LocationChange::Remove])
                     .map_err(|e| format!("没有移除 {name}：算不出会读不到多少数据（{e}）"))?;
-                let confirmed = locations::Losses {
-                    lost: shown.lost.objects.count as usize,
-                    unreadable: shown.unreadable.objects.count as usize,
-                };
                 let view = o.layer.location_view();
-                locations::remove_up_to(&o.meta, &name, true, &view, Some(confirmed))
+                locations::remove_confirmed(&o.meta, &name, true, &view, Some(shown.loss_digest))
             } else {
                 locations::remove(&*open_meta(db, true)?, &name, false)
             };
