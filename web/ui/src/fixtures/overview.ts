@@ -107,7 +107,7 @@ export const overviewFresh: OverviewData = {
     {
       text: '每个文件存两份',
       done: false,
-      detail: '再加一块盘，然后在“放置策略 → 文件系统级设置”里把预期位置改成 2 份：两块盘各存一份，坏一块不丢数据。',
+      detail: '再加一块盘，然后在“放置策略 → 文件系统级设置”里设置预期位置，给它新建一个要 2 份的副本要求：两块盘各存一份，坏一块不丢数据。',
       actions: [{ label: '添加存储位置', page: 'locations' }, { label: '去放置策略', page: 'policy' }],
     },
   ],

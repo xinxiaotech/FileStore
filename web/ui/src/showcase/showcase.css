@@ -1,0 +1,48 @@
+/* 展示页自己的外框：目录和故事的排版。各视图的样式在 ui.css。
+   故事就摆在里面：选择器只能指到外框自己的部分（类名、直接的下一层），不能写 `.sc h2` 这样会改到视图的。 */
+body { margin: 0; }
+.sc { font: 14px/1.55 'Noto Sans SC', Inter, system-ui, sans-serif; color: var(--fg); display: grid; grid-template-columns: 272px minmax(0, 1232px); gap: 24px; justify-content: center; padding: 0 16px; }
+.sc-side, .sc-side * { box-sizing: border-box; }
+.sc-side a { color: var(--accent); }
+.sc-muted { color: var(--muted); font-size: 12px; }
+
+.sc-side { position: sticky; top: 0; align-self: start; height: 100vh; display: flex; flex-direction: column; padding-top: 24px; }
+.sc-side h1 { margin: 0 0 12px; font-size: 20px; }
+.sc-tools { display: flex; gap: 8px; margin-bottom: 12px; }
+.sc-tools input { flex: 1; min-width: 0; min-height: 40px; padding: 0 12px; font: inherit; border: 1px solid #bdbeb6; border-radius: 8px; }
+.sc-tools button { display: none; min-height: 40px; padding: 0 14px; font: inherit; border: 1px solid #c9cac3; border-radius: 8px; background: #fff; }
+.sc-side nav { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 24px; }
+.sc-side ul { list-style: none; margin: 0; padding: 0; }
+.sc-side a { display: block; padding: 5px 10px; border-radius: 6px; text-decoration: none; }
+.sc-side a:hover, .sc-side a[aria-current] { background: var(--accent-soft); }
+.sc-side .sc-group { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; color: var(--fg); }
+.sc-side ul ul { margin: 0 0 8px 10px; border-left: 1px solid var(--line); padding-left: 6px; font-size: 13px; }
+
+.sc > main { min-width: 0; padding: 24px 0 60vh; } /* 底部留空，最后一个故事也能滚到顶上 */
+.sc > main > h2 { margin: 0 0 6px; font-size: 22px; }
+.sc-lead { margin: 0 0 24px; color: var(--muted); }
+.sc-story { margin-bottom: 40px; scroll-margin-top: 16px; }
+.sc-story > h3 { margin: 0 0 4px; font-size: 16px; }
+.sc-story > h3 a { color: inherit; text-decoration: none; }
+.sc-story > h3 a:hover { text-decoration: underline; }
+.sc-story.on > h3 { color: var(--accent); }
+.sc-story > p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+.sc-frame { box-sizing: border-box; background: #fff; border: 1px dashed #c9cac3; border-radius: 12px; overflow: hidden; }
+.sc-frame.bare { background: var(--bg); padding: 24px; }
+
+@media (max-width: 1199px) {
+  .sc { display: block; }
+  .sc-side { position: sticky; z-index: 50; height: auto; max-height: 100vh; margin: 0 -16px; padding: 12px 16px 0; background: #fff; border-bottom: 1px solid var(--line); }
+  .sc-side h1 { display: none; }
+  .sc-tools button { display: block; }
+  .sc-side nav { display: none; }
+  .sc-side.open nav { display: block; }
+  .sc-story { scroll-margin-top: 80px; }
+}
+/* 故事占满屏幕的宽度，和真实界面在这个宽度下一样。 */
+@media (max-width: 760px) {
+  .sc-story { margin-left: -16px; margin-right: -16px; }
+  .sc-story > h3, .sc-story > p { padding: 0 16px; }
+  .sc-frame { border-width: 1px 0; border-radius: 0; }
+  .sc-frame.bare { padding: 16px; }
+}

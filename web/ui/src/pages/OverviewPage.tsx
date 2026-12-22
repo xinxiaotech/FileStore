@@ -1,4 +1,4 @@
-import { get } from '../api'
+import { fileTotal, fsLevelCopies, getPolicy } from '../api/policy'
 import { dbCheckText, lastCheckText } from '../api/status'
 import { getTasks, taskStateText } from '../api/tasks'
 import { checkAttention, locationAttention, policyAttention, setIntent, useApp } from '../app'
@@ -8,13 +8,10 @@ import type { AttentionItem, OverviewData } from '../model/overview'
 import { navigate } from '../route'
 import { OverviewView } from '../views/OverviewView'
 
-/** 快速开始要另外读的两件事：根目录里有没有东西、每个 object 存几份。读不到就当还没做。 */
+/** 快速开始要另外读的两件事：有没有文件、文件要存几份。读到之前不显示清单。 */
 async function loadProgress(): Promise<{ hasFiles: boolean; copies: number }> {
-  const [ls, policy] = await Promise.all([
-    get<{ entries: unknown[] }>('/api/ls', { path: '/' }),
-    get<{ copies: number }>('/api/policy'),
-  ])
-  return { hasFiles: ls.entries.length > 0, copies: Number(policy.copies) }
+  const policy = await getPolicy()
+  return { hasFiles: fileTotal(policy) > 0, copies: fsLevelCopies(policy) }
 }
 
 export function OverviewPage() {
@@ -32,17 +29,18 @@ export function OverviewPage() {
   if (locations.length === 0) {
     attention.push({ level: 'info', title: '还没有存储位置', detail: '添加一块盘或一个目录后，文件才有地方存放。', action: { label: '添加', page: 'locations' } })
   } else if (locations.length === 1) {
-    attention.push({ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本，这块盘坏了数据就没了。再添加一块盘，并把每个 object 存的份数设成两份，文件才会有两份副本。', action: { label: '添加', page: 'locations' } })
+    attention.push({ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本，这块盘坏了数据就没了。再添加一块盘，并在放置策略里把预期位置设成两份，文件才会有两份副本。', action: { label: '添加', page: 'locations' } })
   }
 
   const steps: NonNullable<OverviewData['quickStart']> = [
     { text: '创建文件系统', done: true },
-    { text: '添加存储位置', done: locations.length > 0, detail: '一块盘、一个分区或一个目录；文件内容存在那里。', actions: [{ label: '添加存储位置', page: 'locations' }] },
+    // 待启用的还不能存东西，不算做完。
+    { text: '添加存储位置', done: locations.some((l) => l.desired !== 'pending'), detail: locations.length > 0 ? '已经添加，还没有启用：到存储位置页启用它，文件才能存进去。' : '一块盘、一个分区或一个目录；文件内容存在那里。', actions: [{ label: locations.length > 0 ? '去启用' : '添加存储位置', page: 'locations' }] },
     { text: '上传第一个文件', done: progress?.hasFiles ?? false, detail: '用右上角的“上传文件”，或者挂载之后直接往里拷。', actions: [{ label: '挂载', page: 'mounts' }] },
     {
       text: '每个文件存两份',
       done: locations.length >= 2 && (progress?.copies ?? 1) >= 2,
-      detail: '再加一块盘，然后在放置策略页把文件系统级设置里的持久副本改成 2 份：两块盘各存一份，坏一块不丢数据。',
+      detail: '再加一块盘，然后在“放置策略 → 文件系统级设置”里设置预期位置，给它新建一个要 2 份的副本要求：两块盘各存一份，坏一块不丢数据。',
       actions: [{ label: '添加存储位置', page: 'locations' }, { label: '去放置策略', page: 'policy' }],
     },
   ]

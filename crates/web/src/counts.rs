@@ -37,11 +37,11 @@ impl<T> Counted<T> {
         self.key == key
     }
 
-    /// 从 `asked` 开始等的请求，要 `key` 这种情形的数，现在能不能用它。
-    fn usable(&self, key: &str, asked: Instant) -> bool {
+    /// 从 `asked` 开始等的请求，要 `key` 这种情形的数，现在能不能用它。`fresh`：只要那之后开始数的。
+    fn usable(&self, key: &str, asked: Instant, fresh: bool) -> bool {
         let took = self.ended - self.began;
-        self.is_of(key)
-            && (self.began >= asked || took >= QUICK && self.ended.elapsed() < took * REUSE)
+        let reusable = !fresh && took >= QUICK && self.ended.elapsed() < took * REUSE;
+        self.is_of(key) && (self.began >= asked || reusable)
     }
 }
 
@@ -77,16 +77,35 @@ impl<T: Send + Sync + 'static> Counts<T> {
         patience: Option<Duration>,
         count: impl Fn() -> Option<T> + Clone + Send + 'static,
     ) -> Option<Arc<Counted<T>>> {
+        self.wait(key, patience, false, count)
+    }
+
+    /// 做决定用的：一定等到数完一次从现在才开始数的，不拿上一次的充数。数不出来时是 `None`。
+    pub fn fresh(
+        &self,
+        key: &str,
+        count: impl Fn() -> Option<T> + Clone + Send + 'static,
+    ) -> Option<Arc<Counted<T>>> {
+        self.wait(key, None, true, count)
+    }
+
+    fn wait(
+        &self,
+        key: &str,
+        patience: Option<Duration>,
+        fresh: bool,
+        count: impl Fn() -> Option<T> + Clone + Send + 'static,
+    ) -> Option<Arc<Counted<T>>> {
         let (state, changed) = &*self.0;
         let asked = Instant::now();
         let mut st = lock(state);
         let failed = st.failed;
         loop {
-            if let Some(last) = st.last.as_ref().filter(|l| l.usable(key, asked)) {
+            if let Some(last) = st.last.as_ref().filter(|l| l.usable(key, asked, fresh)) {
                 return Some(last.clone());
             }
             if st.failed != failed {
-                return st.last.clone();
+                return st.last.clone().filter(|_| !fresh);
             }
             if !st.running {
                 st.running = true;
@@ -160,8 +179,8 @@ pub struct PageCounts {
 }
 
 /// 各存储位置和整个文件系统的份数和大小。存储位置的设置和状态、放置设置变了马上重新数（可能是命令行
-/// 改的）；可用空间一直在变，不看。数不出来时是 `None`。
-pub(crate) fn survey(svc: &Services) -> Option<Arc<Counted<Survey>>> {
+/// 改的）；可用空间一直在变，不看。`fresh`：等到数完一次现在才开始数的。数不出来时是 `None`。
+pub(crate) fn survey(svc: &Services, fresh: bool) -> Option<Arc<Counted<Survey>>> {
     let mut key = svc.meta.with(|c| policy_store::version(c)).ok()?;
     key += &format!("{:?}", filestore_core::periodic::global(&svc.meta).ok()?);
     for r in locations::list(&svc.meta).ok()? {
@@ -176,6 +195,9 @@ pub(crate) fn survey(svc: &Services) -> Option<Arc<Counted<Survey>>> {
     }
     let layer = svc.layer.clone();
     let count = move || layer.survey().ok();
+    if fresh {
+        return svc.counts.survey.fresh(&key, count);
+    }
     svc.counts.survey.get(&key, Some(PATIENCE), count)
 }
 
@@ -224,6 +246,15 @@ mod tests {
                 gate.lock().unwrap().recv().unwrap().then_some(n)
             };
             self.counts.get(key, patience, count).map(|c| c.value)
+        }
+
+        fn fresh(&self, key: &str) -> Option<usize> {
+            let (calls, gate) = (self.calls.clone(), self.gate.clone());
+            let count = move || {
+                let n = calls.fetch_add(1, SeqCst) + 1;
+                gate.lock().unwrap().recv().unwrap().then_some(n)
+            };
+            self.counts.fresh(key, count).map(|c| c.value)
         }
 
         /// 把上一次改成数了 `took`、`ago` 之前数完的。
@@ -275,6 +306,28 @@ mod tests {
         s.open.send(true).unwrap();
         s.open.send(true).unwrap();
         assert_eq!(s.get("a", None), Some(3));
+    }
+
+    #[test]
+    fn a_fresh_count_never_settles_for_an_earlier_one() {
+        let s = Slow::new();
+        s.open.send(true).unwrap();
+        assert_eq!(s.get("a", None), Some(1));
+        // 别的请求还会接着用上一次的，要现数的不用。
+        s.pretend(SECOND, SECOND);
+        assert_eq!(s.get("a", None), Some(1));
+        s.open.send(true).unwrap();
+        assert_eq!(s.fresh("a"), Some(2));
+        // 来之前就开始数的也不算：等它数完，再数一次。
+        assert_eq!(s.get("b", Some(Duration::from_millis(20))), Some(2));
+        s.open.send(true).unwrap();
+        s.open.send(true).unwrap();
+        assert_eq!(s.fresh("b"), Some(4));
+        // 数不出来就说数不出来，不给上一次的。
+        s.open.send(false).unwrap();
+        assert_eq!(s.fresh("b"), None);
+        assert_eq!(s.get("b", Some(Duration::ZERO)), Some(4));
+        s.open.send(true).unwrap();
     }
 
     #[test]

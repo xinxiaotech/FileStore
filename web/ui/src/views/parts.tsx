@@ -74,6 +74,31 @@ export function Pending({ state, children }: { state: PendingState; children?: R
   return <span className="chip pending">{state}{children ? <>：{children}</> : null}</span>
 }
 
+/** 说明框显示后量一下（窗口变宽变窄时重新量）：伸出窗口左右边缘时，往回挪到窗口里，窄屏上不能撑出横向滚动。 */
+function useInsideWindow(on: boolean) {
+  const [shift, setShift] = useState(0)
+  const box = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    if (!on) return
+    const place = () => {
+      const el = box.current
+      if (!el?.offsetParent) return
+      // 按没有挪动时的位置算。
+      const left = el.offsetParent.getBoundingClientRect().left + el.offsetLeft - (parseFloat(el.style.marginLeft) || 0)
+      const over = left + el.offsetWidth - (document.documentElement.clientWidth - 8)
+      setShift(over > 0 ? Math.max(8 - left, -over) : Math.max(8 - left, 0))
+    }
+    place()
+    window.addEventListener('resize', place)
+    return () => {
+      window.removeEventListener('resize', place)
+      setShift(0)
+    }
+  }, [on])
+  // 用外边距挪，靠左、靠右对齐的都要能动，所以两边都写；用 transform 挪的话，Chromium 仍按原来的位置算横向溢出。
+  return [box, shift ? { marginLeft: shift, marginRight: -shift } : undefined] as const
+}
+
 /**
  * 悬停说明：鼠标移到里面的元素上或键盘聚焦到它时立即显示一个深色说明框，和文件格子上的一样；
  * 不用浏览器自带的悬停提示（有延迟，键盘聚焦时不显示）。触屏没有悬停，里面的元素应当点了能看到同样的内容。
@@ -81,17 +106,9 @@ export function Pending({ state, children }: { state: PendingState; children?: R
  */
 export function HoverTip({ tip, children }: { tip: ReactNode; children: (describedBy: string) => ReactNode }) {
   const [on, setOn] = useState(false)
-  // 显示后量一下：伸出窗口左右边缘时，往回挪到窗口里（窄屏上不能撑出横向滚动）。
-  const [shift, setShift] = useState(0)
-  const box = useRef<HTMLSpanElement>(null)
+  const [box, style] = useInsideWindow(on)
   const id = useId()
-  useLayoutEffect(() => {
-    if (!on || !box.current) return
-    const r = box.current.getBoundingClientRect()
-    const room = window.innerWidth - 8
-    setShift(r.right > room ? Math.max(8 - r.left, room - r.right) : r.left < 8 ? 8 - r.left : 0)
-  }, [on])
-  const hide = () => { setOn(false); setShift(0) }
+  const hide = () => setOn(false)
   return (
     <span
       className="hovertip-wrap"
@@ -101,7 +118,7 @@ export function HoverTip({ tip, children }: { tip: ReactNode; children: (describ
       onBlur={hide}
     >
       {children(id)}
-      <span id={id} ref={box} role="tooltip" className="hovertip" hidden={!on} style={shift ? { transform: `translateX(${shift}px)` } : undefined}>{tip}</span>
+      <span id={id} ref={box} role="tooltip" className="hovertip" hidden={!on} style={style}>{tip}</span>
     </span>
   )
 }
@@ -367,7 +384,7 @@ export function Dialog({ title, tag, foot, children }: { title: string; tag?: Re
 /**
  * 词旁边的小“i”：点一下（键盘聚焦后按回车、触屏点按）展开一段说明，再点一下、按 Esc、点别处或焦点移走就收起；
  * 鼠标移上去也会展开。用来解释界面里的状态词，不要只靠浏览器自带的悬停提示（触屏和键盘看不到）。
- * align：说明框靠左对齐还是靠右对齐，按这个小“i”在页面里的位置选，免得伸出屏幕。
+ * align：说明框靠左对齐还是靠右对齐，按这个小“i”在页面里的位置选；还是伸出屏幕时往回挪。
  */
 export function InfoTip({ label, align = 'left', defaultOpen = false, children }: { label: string; align?: 'left' | 'right'; defaultOpen?: boolean; children: ReactNode }) {
   const [pinned, setPinned] = useState(defaultOpen)
@@ -381,6 +398,7 @@ export function InfoTip({ label, align = 'left', defaultOpen = false, children }
     return () => document.removeEventListener('pointerdown', away)
   }, [pinned])
   const open = pinned || hover
+  const [tip, style] = useInsideWindow(open)
   return (
     <span
       className="infotip"
@@ -391,7 +409,7 @@ export function InfoTip({ label, align = 'left', defaultOpen = false, children }
       onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPinned(false) }}
     >
       <button type="button" aria-label={`说明：${label}`} aria-expanded={open} aria-controls={id} onClick={() => setPinned((p) => !p)}>i</button>
-      {open && <span id={id} role="note" className={`tippop ${align}`}>{children}</span>}
+      {open && <span id={id} ref={tip} style={style} role="note" className={`tippop ${align}`}>{children}</span>}
     </span>
   )
 }

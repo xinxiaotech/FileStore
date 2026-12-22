@@ -601,7 +601,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let records = locations::list(&svc.meta).map_err(fs_err)?;
             let id = records.into_iter().find(|r| r.name == name).map(|r| r.id);
             let id = id.ok_or_else(|| bad(format!("没有名为 {name} 的存储位置")))?;
-            let survey = counts::survey(svc).ok_or_else(uncounted)?;
+            // 下线、移除之前要现数的，宁可等：`fresh=1`。
+            let survey = counts::survey(svc, flag(req, "fresh")?).ok_or_else(uncounted)?;
             let o = survey.value.locations.get(&id).cloned().unwrap_or_default();
             Ok(Response::json(
                 200,
@@ -914,7 +915,7 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
 
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
-    let survey = counts::survey(svc);
+    let survey = counts::survey(svc, false);
     let (cache_only, protected) = survey.as_ref().map_or(((0, 0), (0, 0)), |s| {
         (s.value.cache_only, s.value.protected_cache)
     });
@@ -1036,7 +1037,7 @@ fn uncounted() -> (u16, String) {
 }
 
 fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
-    let survey = counts::survey(svc).ok_or_else(uncounted)?;
+    let survey = counts::survey(svc, false).ok_or_else(uncounted)?;
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
