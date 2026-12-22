@@ -285,6 +285,8 @@ fn record_late_write(
 struct BackgroundState {
     /// 在自己的线程里、还没结束的写。
     writing: BTreeSet<(LocationId, ObjectId)>,
+    /// 结束了多少份写，成败都算：在变就是还有进展。
+    finished: u64,
     /// 为回报之后可能还在写的副本留在内存里的数据的字节数。
     bytes: u64,
 }
@@ -311,6 +313,11 @@ impl Background {
     /// 这个 object 往这个存储位置的写是不是还没结束。
     pub(crate) fn is_writing(&self, object: ObjectId, loc: LocationId) -> bool {
         self.state.lock().unwrap().writing.contains(&(loc, object))
+    }
+
+    /// 到现在为止结束了多少份写，成败都算。
+    pub(crate) fn finished(&self) -> u64 {
+        self.state.lock().unwrap().finished
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -402,6 +409,7 @@ impl Drop for Finish {
         self.writes.finished(&self.meta, self.replica, result);
         let mut st = self.background.state.lock().unwrap();
         st.writing.remove(&(self.replica.loc, self.writes.object));
+        st.finished += 1;
         drop(st);
         self.background.idle.notify_all();
     }

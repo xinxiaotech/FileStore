@@ -130,7 +130,7 @@ impl Default for Options {
 /// 回应的存储位置里至多卡住它的并发上限那么多，再往后的排着队，判定离线之后马上失败、换地方写。
 const FLUSH_THREADS: usize = 4;
 const FLUSH_THREADS_MAX: usize = 64;
-const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
+const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
 
 /// 测试挂钩的类型。
 #[cfg(test)]
@@ -357,8 +357,9 @@ impl DataLayer {
 
     /// 刷出所有有未提交数据的 blob，返回失败的个数。卸载或退出之前调用。
     ///
-    /// 几个 blob 同时刷出。有的卡在没有回应的存储位置里时不耽误别的：一会儿没有任何进展，就再加一个
-    /// 线程去刷还没轮到的，最多加到 [`FLUSH_THREADS_MAX`] 个。
+    /// 几个 blob 同时刷出。有的卡在没有回应的存储位置里时不耽误别的：一会儿没有任何进展（没有
+    /// 一份副本写完），就再加一个线程去刷还没轮到的，最多加到 [`FLUSH_THREADS_MAX`] 个。多出的线程不多占
+    /// 内存：要写的数据和文件的缓冲共用，回报之后还要留着的那些有总的上限。
     pub fn flush_all(&self) -> usize {
         let queue = Mutex::new(self.unsaved().into_iter().map(|(id, _)| id));
         let failed = AtomicUsize::new(0);
@@ -402,10 +403,18 @@ impl DataLayer {
         failed.into_inner()
     }
 
-    /// [`flush_all`](Self::flush_all) 开始刷出和刷完了多少次：在变就是还有进展，停止时靠它看出剩下的
-    /// 是不是都卡住了。
+    /// 刷出全部的进展：[`flush_all`](Self::flush_all) 开始刷出和刷完了多少次，加上写完了多少份副本
+    /// （大文件要写很多份才刷完一次）。在变就是还有进展，停止时靠它看出剩下的是不是都卡住了。
     pub fn flush_progress(&self) -> u64 {
-        self.flush_progress.load(Ordering::Relaxed)
+        self.flush_progress.load(Ordering::Relaxed) + self.background.finished()
+    }
+
+    /// 正在刷出的 blob 有几个。
+    #[cfg(test)]
+    pub(crate) fn flushing(&self) -> usize {
+        let blobs = self.blobs.lock().unwrap();
+        let busy = |b: &&Arc<Blob>| b.state.lock().unwrap().flushing.is_some();
+        blobs.values().filter(busy).count()
     }
 
     /// 还没写到存储位置上的 blob，和各自没写的字节数，按 id 排。

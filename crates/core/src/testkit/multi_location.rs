@@ -3467,6 +3467,30 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
     assert!(m.layer.unsaved().is_empty());
 }
 
+/// 停止时刷出全部，盘只是慢：一直有写完的 object 就是有进展，不加线程。
+#[test]
+fn flushing_large_files_to_a_slow_disk_does_not_start_more_threads() {
+    let m = Multi::new(1, copies(1));
+    let step = m.layer.tile_size();
+    for _ in 0..8 {
+        let id = m.layer.create().unwrap();
+        for n in 0..16 {
+            m.layer.write_at(id, n * step, b"x").unwrap();
+        }
+    }
+    m.controls[0].set_delay(Duration::from_millis(50));
+    std::thread::scope(|s| {
+        let all = s.spawn(|| m.layer.flush_all());
+        let mut most = 0;
+        while !all.is_finished() {
+            most = most.max(m.layer.flushing());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(all.join().unwrap(), 0);
+        assert_eq!(most, 4);
+    });
+}
+
 /// 没写出去的照实报告：是哪些 blob、各有多少字节。
 #[test]
 fn what_could_not_be_flushed_is_reported() {
