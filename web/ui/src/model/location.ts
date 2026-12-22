@@ -238,6 +238,12 @@ function unreachableReason(l: LocationInfo): string | null {
   }
 }
 
+/** 离线的存储位置排空做不完的说明：排空的对话框和进度里都要说；它不离线、或者排空完了时返回 null。 */
+export function drainOfflineText(l: LocationInfo): string | null {
+  if (l.observed !== 'offline' || l.objectCount === 0) return null
+  return '它现在离线，只有这里有的数据读不出来，搬不走：要先点“上线”，排空才能完成。上线之后仍是排空，接着搬。'
+}
+
 /** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
 export function drainUnplacedText(l: LocationInfo): string | null {
   if (l.desired !== 'drained' || !l.drainUnplaced?.count) return null

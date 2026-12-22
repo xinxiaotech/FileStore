@@ -8,7 +8,7 @@ import { AddLocationFlow } from '../components/AddLocationFlow'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
-import { checkEveryText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
+import { checkEveryText, drainOfflineText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { navigate } from '../route'
@@ -148,7 +148,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         return void run(
           `排空“${l.name}”`,
           () => drainLocation(l.name, allowFallback),
-          `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
+          `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${drainOfflineText(l) ?? ''}${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
         )
       case 'remove':
         return void remove(l, false)

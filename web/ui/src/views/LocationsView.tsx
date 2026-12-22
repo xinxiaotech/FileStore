@@ -3,6 +3,7 @@ import {
   ACTION_LABEL,
   actionsOf,
   drainDone,
+  drainOfflineText,
   drainProtectedText,
   drainUnplacedText,
   RESERVE_LAYER_LABEL,
@@ -164,6 +165,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
               <div className="label">进度</div>
               {l.progress.percent != null && <Bar percent={l.progress.percent} label="已完成" />}
               <div className="muted" style={{ marginTop: 6 }}>{l.progress.label}</div>
+              {l.desired === 'drained' && drainOfflineText(l) && <Note kind="warn">{drainOfflineText(l)}</Note>}
               {drainUnplacedText(l) && <Note kind="warn">{drainUnplacedText(l)}</Note>}
               {drainProtectedText(l) && <Note kind="warn">{drainProtectedText(l)}</Note>}
             </div>

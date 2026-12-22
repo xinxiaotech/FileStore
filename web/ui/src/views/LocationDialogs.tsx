@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
-import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery, type LocationInfo } from '../model/location'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, type CheckEvery, type LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
@@ -386,6 +386,7 @@ export function DrainDialog(p: {
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}
+      {drainOfflineText(p.l) && <Note kind="warn">{drainOfflineText(p.l)}</Note>}
       {ask && unknown && <Note kind="warn">读不到放置策略，不知道有没有设置备用存储位置：{p.policyError}。下面这一项照样记下，设置了备用存储位置时按它做。</Note>}
       {ask && (
         <Check

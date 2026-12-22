@@ -1807,6 +1807,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn draining_a_location_taken_offline_waits_for_it_to_be_brought_online() {
+        use crate::placement::{ReplicaRequirementClause, Selector};
+        let r = rig();
+        r.policy.0.lock().unwrap().expected_placement =
+            vec![ReplicaRequirementClause::n_of(1, Selector::any())];
+        // 一份只写在 a 上。
+        set_desired(&r.meta, "b", DesiredState::ReadOnly).unwrap();
+        r.live.invalidate();
+        r.write_file();
+        assert_eq!((r.objects_on("a"), r.objects_on("b")), (1, 0));
+        set_desired(&r.meta, "b", DesiredState::Enabled).unwrap();
+        // 下线之后再排空：放开了它，只有它有的数据读不出来，搬不走。
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        r.live.release_taken_offline(&r.layer);
+        set_desired(&r.meta, "a", DesiredState::Drained).unwrap();
+        r.live.invalidate();
+        let _ = r.layer.reconcile();
+        assert_eq!(occupancy(&r.meta, "a").unwrap().replica_count, 1);
+        // 上线之后仍是排空，接着搬。
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online(DesiredState::Drained))
+        );
+        r.layer.reconcile().unwrap();
+        assert_eq!(occupancy(&r.meta, "a").unwrap().replica_count, 0);
+        assert_eq!(r.objects_on("b"), 1);
+    }
+
     /// 上线 a，趁它在读身份标记时做 `meanwhile`，返回上线的结果。
     fn online_while(r: &Rig, meanwhile: impl FnOnce()) -> Result<BroughtOnline, OnlineError> {
         use crate::storage::memory::Op;
