@@ -137,6 +137,7 @@ pub(crate) struct Daemon {
     pub(crate) live: Arc<LiveLocations>,
     layer: Arc<DataLayer>,
     meta: Arc<Meta>,
+    db_path: PathBuf,
     /// 停止时：数据都写出去了，剩下的收尾都有时限。
     stopped: Arc<AtomicBool>,
 }
@@ -163,6 +164,7 @@ impl Daemon {
         // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
         // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
         std::mem::forget((self.live.clone(), self.layer.clone()));
+        let db_path = self.db_path.clone();
         let (live, mounts, fs, layer, meta, stopped) = (
             self.live.clone(),
             self.mounts.clone(),
@@ -205,7 +207,8 @@ impl Daemon {
                 for f in mounts.detach_all(STUCK_POLL) {
                     eprintln!("没能卸载 {f}");
                 }
-                close_down(&meta, CLOSE_LIMIT_FORCED);
+                close_down(&db_path, &meta, &layer, CLOSE_LIMIT_FORCED);
+                let _ = std::fs::remove_file(remote::endpoint_path(&db_path));
                 std::process::exit(1);
             }
         });
@@ -246,7 +249,9 @@ impl Daemon {
         let lost = lost_text(&self.fs.unsaved_files());
         // 数据层和元数据库都还有别处拿着（上面不释放的、没停下的后台任务），不会因为丢掉引用而收尾：
         // 该做的都在这里明着做。
-        close_down(&self.meta, CLOSE_LIMIT);
+        close_down(&self.db_path, &self.meta, &self.layer, CLOSE_LIMIT);
+        let live = self.live.clone();
+        within(CLOSE_LIMIT_FORCED, move || live.close_idle());
         lost.map_or(Ok(()), Err)
     }
 }
@@ -281,11 +286,21 @@ fn within<T: Send + 'static>(
     rx.recv_timeout(limit).ok()
 }
 
-/// 停止的最后一步：关闭元数据库，让它是单独一个完整的文件（见 [`Meta::close`]）。最多等 `limit`：等不到、没关成的说
+/// 停止的最后一步：把只记在内存里的写进元数据库，清掉取快照的临时文件（取快照的任务可能卡着没停下），
+/// 关闭元数据库，让它是单独一个完整的文件（见 [`Meta::close`]）。最多等 `limit`：等不到、没关成的说
 /// 一声就算了，改动都已经提交在它旁边的 WAL 里。
-fn close_down(meta: &Arc<Meta>, limit: std::time::Duration) {
-    let m = meta.clone();
-    let closed = within(limit, move || m.close());
+fn close_down(
+    db: &std::path::Path,
+    meta: &Arc<Meta>,
+    layer: &Arc<DataLayer>,
+    limit: std::time::Duration,
+) {
+    let (path, m, layer) = (db.to_path_buf(), meta.clone(), layer.clone());
+    let closed = within(limit, move || {
+        layer.persist_notes();
+        filestore_core::recovery::clean_leftovers(&path, None);
+        m.close()
+    });
     let why = match closed {
         Some(Ok(())) => return,
         Some(Err(e)) => e.to_string(),
@@ -676,6 +691,7 @@ pub(crate) fn start_daemon(
         live: o.live,
         layer: o.layer,
         meta: o.meta,
+        db_path: o.db_path,
         stopped: Arc::default(),
     })
 }
@@ -726,6 +742,11 @@ mod tests {
         d.layer.write_at(id, 0, b"hello").unwrap();
         d.layer.flush(id).unwrap();
         slow.wait_held(1);
+        // 读过一次：通过了核对，时间还只记在内存里。取快照的任务卡住时留下的临时文件。
+        assert_eq!(d.layer.read_at(id, 0, 5).unwrap(), b"hello");
+        let temp = format!("fs.db.filestore-tmp-snapshot-{}", "0a".repeat(16));
+        let temp = dir.path().join(temp);
+        std::fs::write(&temp, b"x").unwrap();
         std::thread::scope(|s| {
             let stop = s.spawn(|| d.stop());
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -736,6 +757,8 @@ mod tests {
         assert_eq!(slow.object_count(), 1);
         let db = dir.path().join("fs.db");
         assert_eq!((count(&db, "replica"), count(&db, "gc_queue")), (2, 0));
+        assert_eq!(count(&db, "replica WHERE verified_at NOT NULL"), 1);
+        assert!(!temp.exists() && !remote::endpoint_path(&db).exists());
     }
 
     #[test]

@@ -1351,6 +1351,14 @@ impl DataLayer {
         self.background.wait_idle_or_lost(|loc| self.view.lost(loc))
     }
 
+    /// 只记在内存里、本来由后台维护写进元数据库的都写进去：核对时间、缓存副本的读取时间、等着重新
+    /// 规划的 blob（记成全量调和的请求）。退出之前调用；写不进去的丢掉也不要紧，之后会多做一次。
+    pub fn persist_notes(&self) {
+        self.flush_verified();
+        self.flush_touches();
+        let _ = self.persist_invalidated();
+    }
+
     /// 为回报之后还在写的副本留在内存里的数据的字节数。
     pub fn background_write_bytes(&self) -> u64 {
         self.background.bytes()

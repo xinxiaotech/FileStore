@@ -874,6 +874,16 @@ impl LiveLocations {
         attached + released.iter().map(|(_, m)| m.calls_done()).sum::<u64>()
     }
 
+    /// 关掉在线、没有调用在进行的实例，放开它们目录里的锁。停止时最后做：不靠系统在进程退出之后
+    /// 才放开（有的系统会晚一会儿，马上再启动就接入不上）。没有回应的不动，关它会卡住。
+    pub fn close_idle(&self) {
+        for m in self.managed() {
+            if m.health().online() && !m.in_use() {
+                let _ = m.close();
+            }
+        }
+    }
+
     /// 有没有接入着的存储位置正在确认是不是离线了：几秒后回到在线，或者判定离线。
     pub fn confirming(&self) -> bool {
         self.managed().iter().any(|m| m.health().confirming())
