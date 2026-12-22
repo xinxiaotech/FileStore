@@ -511,8 +511,8 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// 租约里代表这台机器上这个存储位置的 id：第一次时随机生成，记在本机。带上机器名的散列：本机配置
-/// 整个复制到另一台机器时，两边也不一样。
+/// 租约里代表这台机器上这个存储位置的 id：第一次时随机生成，记在本机。带上机器自己的标识的散列：本机
+/// 配置整个复制到另一台机器时，随机的那部分两边一样，靠它分开。
 fn owner(dir: &Path) -> Result<String, Refuse> {
     let path = dir.join("owner");
     let id = match std::fs::read_to_string(&path) {
@@ -525,16 +525,38 @@ fn owner(dir: &Path) -> Result<String, Refuse> {
             s
         }
     };
-    let host = std::env::var("COMPUTERNAME")
+    // FNV-1a。
+    let hash = machine()
+        .trim()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    Ok(format!("{id}-{hash:016x}"))
+}
+
+/// 这台机器自己的标识；找不到时是空的。macOS 的机器名会随所在的网络变，用硬件的 UUID。
+#[cfg(target_os = "macos")]
+fn machine() -> String {
+    let mut id = [0u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: 指针指向够大的缓冲区和一个有效的时间。
+    match unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) } {
+        0 => id.iter().map(|b| format!("{b:02x}")).collect(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn machine() -> String {
+    std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .unwrap_or_default();
-    // FNV-1a。
-    let hash = host.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    Ok(format!("{id}-{hash:016x}"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
