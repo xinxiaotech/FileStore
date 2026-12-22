@@ -217,39 +217,43 @@ impl Task {
         !self.cancelling()
     }
 
-    /// 按限速等：额度按每秒 `limit` 字节补，最多攒一秒的；读写超出额度就等到补回来。
+    /// 按限速等：额度按每秒 `limit` 字节补，最多攒一秒的；读写超出额度就等到补回来。等的时候
+    /// 每隔一会儿重新看一次限速：限速去掉了马上不等，改了按新的限速补额度。
     fn throttle(&self) {
         let bytes = crate::storage::meter::take();
-        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((credit, at)) = &mut *bucket else {
-            // 第一次：之前这个线程读写的不算这个任务的。
-            *bucket = Some((0.0, std::time::Instant::now()));
-            return;
-        };
-        self.moved.fetch_add(bytes, Ordering::Relaxed);
-        let now = std::time::Instant::now();
-        let Some(limit) = self.limit() else {
-            *credit = 0.0;
-            *at = now;
-            return;
-        };
-        let limit = limit as f64;
-        *credit = (*credit + now.duration_since(*at).as_secs_f64() * limit)
-            .min(limit * BURST.as_secs_f64())
-            - bytes as f64;
-        *at = now;
-        if *credit >= 0.0 {
-            return;
-        }
-        let wait = Duration::from_secs_f64(-*credit / limit);
-        drop(bucket);
-        let until = now + wait;
-        while !self.cancelling() {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
+        let mut owed = bytes as f64;
+        {
+            let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+            if bucket.is_none() {
+                // 第一次：之前这个线程读写的不算这个任务的。
+                *bucket = Some((0.0, std::time::Instant::now()));
+                return;
             }
-            std::thread::sleep(left.min(PAUSE_POLL));
+        }
+        self.moved.fetch_add(bytes, Ordering::Relaxed);
+        while !self.cancelling() {
+            let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((credit, at)) = &mut *bucket else {
+                return;
+            };
+            let now = std::time::Instant::now();
+            let Some(limit) = self.limit() else {
+                *credit = 0.0;
+                *at = now;
+                return;
+            };
+            let limit = limit as f64;
+            *credit = (*credit + now.duration_since(*at).as_secs_f64() * limit)
+                .min(limit * BURST.as_secs_f64())
+                - owed;
+            owed = 0.0;
+            *at = now;
+            if *credit >= 0.0 {
+                return;
+            }
+            let wait = Duration::from_secs_f64(-*credit / limit);
+            drop(bucket);
+            std::thread::sleep(wait.min(PAUSE_POLL));
         }
     }
 }
@@ -1761,5 +1765,47 @@ mod tests {
         // 记在文件系统的设置里：重新打开还在。
         tasks.set_limit(Kind::Reconcile, Some(5)).unwrap();
         assert_eq!(Tasks::open(meta).unwrap().limits(), [(Kind::Reconcile, 5)]);
+    }
+
+    #[test]
+    fn lifting_a_limit_releases_a_task_waiting_for_it() {
+        let tasks = Arc::new(Tasks::default());
+        tasks.set_limit(Kind::Check, Some(1_000)).unwrap();
+        let t = tasks.begin(Kind::Check, Origin::Manual).unwrap();
+        assert!(t.progress(0, 2));
+        let h = std::thread::spawn(move || {
+            // 4 MB 按 1 KB/s 要等一个多小时。
+            crate::storage::meter::add(4_000_000);
+            let start = std::time::Instant::now();
+            assert!(t.progress(1, 2));
+            (t, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // 去掉限速：等着的马上不等了。
+        tasks.set_limit(Kind::Check, None).unwrap();
+        let start = std::time::Instant::now();
+        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(h.is_finished(), "去掉限速之后还在等");
+        let (t, took) = h.join().unwrap();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        t.end(&Ok(Report::Check(Default::default())));
+
+        // 调高限速：按新的限速算还要等多久。
+        tasks.set_limit(Kind::Check, Some(1_000)).unwrap();
+        let t = tasks.begin(Kind::Check, Origin::Manual).unwrap();
+        assert!(t.progress(0, 2));
+        let h = std::thread::spawn(move || {
+            crate::storage::meter::add(4_000_000);
+            let start = std::time::Instant::now();
+            assert!(t.progress(1, 2));
+            (t, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        tasks.set_limit(Kind::Check, Some(100_000_000)).unwrap();
+        let (t, took) = h.join().unwrap();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        t.end(&Ok(Report::Check(Default::default())));
     }
 }
