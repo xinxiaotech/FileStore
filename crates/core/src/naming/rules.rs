@@ -70,7 +70,7 @@ pub fn parse_extensions(s: &str) -> Result<Vec<String>, FsError> {
         }
         if ext.contains(['.', '/', '=', ':']) || ext.chars().any(char::is_control) {
             return Err(invalid(format!(
-                "扩展名里不能有点、斜杠、等号和控制字符：{part}（只比较文件名最后一个点之后的部分）"
+                "扩展名里不能有点、斜杠、等号、冒号和控制字符：{part}（只比较文件名最后一个点之后的部分）"
             )));
         }
         if ext.len() > MAX_EXTENSION {
