@@ -523,7 +523,6 @@ mod tests {
             format!("fs.db.snapshot-{hex}"),
             format!("fs.db.filestore-tmp-backup-{hex}"),
             format!("fs.db.filestore-tmp-snapshot-{hex}.bak"),
-            format!("fs.db.filestore-tmp-snapshot-{}", hex.to_uppercase()),
             format!("other.db.filestore-tmp-snapshot-{hex}"),
         ];
         for n in ours.iter().chain(&theirs) {
@@ -536,6 +535,9 @@ mod tests {
         assert_eq!(clean_leftovers(&db, None), 3);
         assert!(ours.iter().all(|n| !dir.path().join(n).exists()));
         assert!(theirs.iter().all(|n| dir.path().join(n).exists()));
+        // 大写的也不认。只比名字：macOS 和 Windows 的文件名不分大小写，放不下只差大小写的两个文件。
+        let upper = format!("fs.db.filestore-tmp-snapshot-{}", hex.to_uppercase());
+        assert_eq!(leftover("fs.db", &upper), None);
     }
 
     #[test]
@@ -553,7 +555,13 @@ mod tests {
     #[test]
     fn an_odd_path_is_opened_without_leaving_files_beside_it() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("备份 50%?#.db");
+        // Windows 的文件名里不能有问号。
+        let odd = if cfg!(windows) {
+            "备份 50%#.db"
+        } else {
+            "备份 50%?#.db"
+        };
+        let db = dir.path().join(odd);
         {
             let m = Meta::open(&db).unwrap();
             m.init_tile_size(16).unwrap();
