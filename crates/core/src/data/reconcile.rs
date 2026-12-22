@@ -396,8 +396,9 @@ impl DataLayer {
         let replicas = self.meta.with(|c| super::replicas_of(c, object))?.counted;
         Ok(replicas
             .iter()
-            .filter(|r| r.loc != loc && planned.iter().any(|l| l.id == r.loc && l.available()))
-            .all(|r| self.store(r.loc).is_some_and(|s| s.identity().is_ok())))
+            .filter(|r| r.loc != loc)
+            .filter_map(|r| planned.iter().find(|l| l.id == r.loc && l.available()))
+            .all(|l| self.can_rely_on(l)))
     }
 
     /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份。
