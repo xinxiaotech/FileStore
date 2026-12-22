@@ -40,10 +40,17 @@ pub enum RuleCommand {
         /// 只列出改动，不执行
         #[arg(long)]
         dry_run: bool,
-        /// 执行哪几组，逗号分隔：add（补上）、rewrite（改写）、remove（去掉）、
-        /// overwrite（覆盖非规则的标签）、links（硬链接的各条路径算出的不同）。
-        /// 默认前三组
-        #[arg(long, value_delimiter = ',', value_parser = parse_group)]
+        // 说明写成一个字符串：文档注释折行处会多出空格。
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_parser = parse_group,
+            help = concat!(
+                "执行哪几组，逗号分隔：add（补上）、rewrite（改写）、remove（去掉）、",
+                "overwrite（覆盖非规则的标签）、links（硬链接的各条路径算出的不同）。",
+                "默认前三组"
+            )
+        )]
         groups: Vec<ApplyGroup>,
     },
 }
@@ -78,13 +85,20 @@ fn show_rule(fs: &Fs, r: &NewFileRule, io: &mut Io) -> Result<(), String> {
     let counts = fs.new_file_rule_counts(r).map_err(|e| e.to_string())?;
     match r.orphaned_at {
         None => outln!(io, "{}  （编号 {}）", r.path, r.id),
-        Some(at) => outln!(
-            io,
-            "{}  （编号 {}，失效的规则：目录已于 {} 删除）",
-            r.path,
-            r.id,
-            crate::commands::ago(SystemClock.now().0, at.0)
-        ),
+        Some(at) => {
+            let now = SystemClock.now().0;
+            outln!(
+                io,
+                "{}  （编号 {}，失效的规则：目录{}删除）",
+                r.path,
+                r.id,
+                if now.saturating_sub(at.0) < 1000 {
+                    "刚刚".to_string()
+                } else {
+                    format!(" {}", crate::commands::ago(now, at.0))
+                }
+            )
+        }
     }
     for (l, n) in r.lines.iter().zip(&counts.lines) {
         outln!(io, "  {}  （{n} 个文件带着）", line_text(l));

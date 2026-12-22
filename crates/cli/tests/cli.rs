@@ -1431,7 +1431,19 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     );
     ok(&db, &["file", "rmdir", "/临时"], None);
     let ls = ok(&db, &["file", "rule", "ls"], None);
-    assert!(ls.contains("/临时  （编号 2，失效的规则：目录已于"), "{ls}");
+    assert!(ls.contains("/临时  （编号 2，失效的规则：目录"), "{ls}");
+    let when = &ls[ls.find("失效的规则：目录").unwrap()..];
+    let when = &when[..when.find('）').unwrap()];
+    assert!(
+        when == "失效的规则：目录刚刚删除"
+            || (when.ends_with("秒前删除") && when.contains("目录 ")),
+        "{ls}"
+    );
+    let help = ok(&db, &["file", "rule", "apply", "--help"], None);
+    assert!(
+        help.contains("remove（去掉）、overwrite") && help.contains("。默认前三组"),
+        "{help}"
+    );
     ok(&db, &["file", "mkdir", "/临时"], None);
     ok(&db, &["file", "put", "/临时/x"], Some(b"x"));
     assert!(ok(&db, &["file", "tag", "ls", "/临时/x"], None).is_empty());
