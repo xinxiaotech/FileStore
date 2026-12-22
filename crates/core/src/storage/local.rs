@@ -297,9 +297,9 @@ fn probe_writable(root: &Path) -> io::Result<()> {
 
 /// 实例拿着根目录的哪种权利。
 enum Hold {
-    /// 目录里还没有身份标记，不知道是不是存储位置：什么也不建、不删，只能查看，和用
-    /// [`ObjectStore::init`] 把它变成存储位置。
-    Unmarked,
+    /// 刚打开，还没有确认这里就是要用的那个存储位置：什么也不建、不删，只能查看。用
+    /// [`ObjectStore::claim`] 接入，或者用 [`ObjectStore::init`] 新建之后才能存取。
+    Unclaimed,
     /// 持有独占锁。
     Locked(File),
     /// 只读地看一眼（[`LocalStore::read_only`]）：不上锁，什么也不写。
@@ -335,16 +335,6 @@ pub struct LocalStore {
 
 impl LocalStore {
     fn open(p: Parsed) -> Result<Self, StorageError> {
-        let store = Self::unmarked(p)?;
-        // 有身份标记才是存储位置：这时才上锁、清理。没有的可能是没挂载的挂载点，或者用户
-        // 自己的目录，里面碰巧也有叫 incoming 的目录。
-        if store.marker().exists() {
-            store.take_lock(&mut store.inner.lock().unwrap())?;
-        }
-        Ok(store)
-    }
-
-    fn unmarked(p: Parsed) -> Result<Self, StorageError> {
         let meta = fs::metadata(&p.path).map_err(|e| classify(&e))?;
         if !meta.is_dir() {
             return Err(StorageError::NeedsAttention(format!(
@@ -358,7 +348,7 @@ impl LocalStore {
             link: p.link,
             device: device_of(&meta),
             inner: Mutex::new(Inner {
-                hold: Hold::Unmarked,
+                hold: Hold::Unclaimed,
                 expected: None,
             }),
             place: Mutex::new(()),
@@ -368,7 +358,7 @@ impl LocalStore {
     /// 只读地打开一个目录，恢复元数据库时读里面的身份标记和快照用：什么也不建、不删，不要求目录
     /// 可写，也不要求它是存储位置。正被另一个实例使用时照样能读（见 [`LocalStore::in_use`]）。
     pub fn read_only(path: &Path) -> Result<Self, StorageError> {
-        let store = Self::unmarked(Parsed {
+        let store = Self::open(Parsed {
             path: path.to_path_buf(),
             limits: default_limits(),
             link: LinkMode::HardLink,
@@ -383,7 +373,7 @@ impl LocalStore {
             .is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 
-    /// 上独占锁，然后清掉崩溃时留在 incoming/ 里的临时文件。
+    /// 上独占锁。
     fn take_lock(&self, inner: &mut Inner) -> Result<(), StorageError> {
         let lock = OpenOptions::new()
             .write(true)
@@ -400,8 +390,12 @@ impl LocalStore {
             Err(fs::TryLockError::Error(e)) => return Err(classify(&e)),
         }
         inner.hold = Hold::Locked(lock);
-        // 持有独占锁，所以遗留的临时文件必是崩溃留下的。只删驱动自己起的名字：目录成为存储位置
-        // 之前里面就可能有别人的文件。
+        Ok(())
+    }
+
+    /// 清掉崩溃时留在 incoming/ 里的临时文件。只在持有独占锁、确认是自己的存储位置之后调用，这时
+    /// 遗留的必是崩溃留下的。只删驱动自己起的名字：目录成为存储位置之前里面就可能有别人的文件。
+    fn clean_incoming(&self) {
         if let Ok(entries) = fs::read_dir(self.root.join("incoming")) {
             for entry in entries.flatten() {
                 if entry.file_name().to_str().is_some_and(is_temp_name) {
@@ -409,7 +403,6 @@ impl LocalStore {
                 }
             }
         }
-        Ok(())
     }
 
     fn marker(&self) -> PathBuf {
@@ -433,10 +426,10 @@ impl LocalStore {
         }
     }
 
-    /// 存取数据之前的检查：是存储位置、持有锁，加上 [`LocalStore::guard_present`]。
+    /// 存取数据之前的检查：已经接入或新建，加上 [`LocalStore::guard_present`]。
     fn guard(&self) -> Result<(), StorageError> {
-        if matches!(self.inner.lock().unwrap().hold, Hold::Unmarked) {
-            return Err(StorageError::NeedsAttention("没有身份标记".into()));
+        if matches!(self.inner.lock().unwrap().hold, Hold::Unclaimed) {
+            return Err(StorageError::NeedsAttention("还没有核对身份标记".into()));
         }
         self.guard_present()
     }
@@ -576,13 +569,31 @@ impl ObjectStore for LocalStore {
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
         self.guard_present()?;
         let id = self.read_identity()?;
-        let mut inner = self.inner.lock().unwrap();
-        // 打开之后才有了标记（别的进程刚把它变成存储位置）：这时补上锁。
-        if id.is_some() && matches!(inner.hold, Hold::Unmarked) {
-            self.take_lock(&mut inner)?;
-        }
-        inner.expected = id;
+        self.inner.lock().unwrap().expected = id;
         Ok(id)
+    }
+
+    fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+        let matches = || Ok::<_, StorageError>(self.identity()? == Some(expected));
+        if !matches()? {
+            return Err(StorageError::IdentityMismatch);
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.hold {
+                Hold::Unclaimed => self.take_lock(&mut inner)?,
+                Hold::Locked(_) => return Ok(()),
+                Hold::ReadOnly => return Err(StorageError::ReadOnly),
+                Hold::Closed => return Err(StorageError::Unavailable),
+            }
+        }
+        // 上锁期间盘可能刚被换掉：再核对一次，才动里面的文件。
+        if !matches()? {
+            self.close()?;
+            return Err(StorageError::IdentityMismatch);
+        }
+        self.clean_incoming();
+        Ok(())
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
@@ -590,7 +601,7 @@ impl ObjectStore for LocalStore {
         {
             let mut inner = self.inner.lock().unwrap();
             match inner.hold {
-                Hold::Unmarked => self.take_lock(&mut inner)?,
+                Hold::Unclaimed => self.take_lock(&mut inner)?,
                 Hold::ReadOnly => return Err(StorageError::ReadOnly),
                 Hold::Locked(_) | Hold::Closed => {}
             }
@@ -917,6 +928,11 @@ mod tests {
         // 重新接入读到同一个标记。
         let again = open(dir.path(), &[]).unwrap();
         assert_eq!(again.identity().unwrap(), Some(lid(7)));
+        // 核对过才能存取：不是记录里的那个时拒绝。
+        assert!(again.put(oid(1), b"x").is_err());
+        assert_eq!(again.claim(lid(8)), Err(StorageError::IdentityMismatch));
+        again.claim(lid(7)).unwrap();
+        again.put(oid(1), b"x").unwrap();
     }
 
     #[test]
@@ -924,10 +940,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = open(dir.path(), &[]).unwrap();
         first.init(lid(1)).unwrap();
-        let second = open(dir.path(), &[]);
-        assert!(matches!(second, Err(StorageError::NeedsAttention(_))));
+        let second = open(dir.path(), &[]).unwrap();
+        assert!(matches!(
+            second.claim(lid(1)),
+            Err(StorageError::NeedsAttention(_))
+        ));
         first.close().unwrap();
-        assert!(open(dir.path(), &[]).is_ok());
+        second.claim(lid(1)).unwrap();
     }
 
     #[test]
@@ -958,7 +977,9 @@ mod tests {
         for p in ours.iter().chain(&theirs) {
             fs::write(p, b"half written").unwrap();
         }
-        let _s = open(dir.path(), &[]).unwrap();
+        let s = open(dir.path(), &[]).unwrap();
+        assert!(ours.iter().all(|p| p.exists()), "核对之前不清理");
+        s.claim(lid(1)).unwrap();
         assert!(ours.iter().all(|p| !p.exists()));
         assert!(theirs.iter().all(|p| p.exists()));
     }
@@ -978,13 +999,10 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         // 明确添加之后才锁住、写标记；用户原来的文件还在，之后再打开也不删。
         s.init(lid(1)).unwrap();
-        assert!(matches!(
-            open(dir.path(), &[]),
-            Err(StorageError::NeedsAttention(_))
-        ));
         s.put(oid(1), b"x").unwrap();
         s.close().unwrap();
         let s = open(dir.path(), &[]).unwrap();
+        s.claim(lid(1)).unwrap();
         assert_eq!(s.get(oid(1)).unwrap(), b"x");
         assert_eq!(fs::read(&photo).unwrap(), b"mine");
     }

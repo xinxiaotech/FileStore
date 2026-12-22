@@ -283,6 +283,10 @@ impl ObjectStore for ManagedStore {
         self.inner.identity()
     }
 
+    fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+        self.inner.claim(expected)
+    }
+
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
         self.inner.init(id)
     }

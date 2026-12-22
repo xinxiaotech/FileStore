@@ -45,8 +45,9 @@ pub trait Driver: Send + Sync {
     /// 检查一份配置是否有效，失败时返回可展示给用户的原因。
     fn check(&self, config: &Config) -> Result<(), String>;
 
-    /// 用配置创建实例。只拿到句柄，不核对身份，身份由调用方通过
-    /// [`ObjectStore::identity`] 核对。
+    /// 用配置创建实例。只拿到句柄，不核对身份，也不改动那里的任何东西：由调用方看过
+    /// [`ObjectStore::identity`] 之后用 [`ObjectStore::claim`] 接入，或者用
+    /// [`ObjectStore::init`] 新建。
     fn open(&self, config: &Config) -> Result<Box<dyn ObjectStore>, StorageError>;
 }
 
@@ -74,7 +75,18 @@ pub trait ObjectStore: Send + Sync {
     /// 读出身份标记；没有标记返回 `None`。
     fn identity(&self) -> Result<Option<LocationId>, StorageError>;
 
-    /// 新建存储位置时写入身份标记。
+    /// 接入记录里 id 是 `expected` 的存储位置：身份标记正是它时才独占根目录、清理上次留下的临时
+    /// 文件，之后才能存取。不是它（接着别的盘）返回 [`StorageError::IdentityMismatch`]，没有标记
+    /// 也算；这时什么都没有改动。
+    fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+        if self.identity()? == Some(expected) {
+            Ok(())
+        } else {
+            Err(StorageError::IdentityMismatch)
+        }
+    }
+
+    /// 新建存储位置时写入身份标记，之后就能存取。原来就在里面的文件不动。
     fn init(&self, id: LocationId) -> Result<(), StorageError>;
 
     /// 释放所有资源，用于下线。
