@@ -332,6 +332,10 @@ pub struct Fs {
     pub(crate) data: Arc<DataLayer>,
     pub(crate) clock: Arc<dyn Clock>,
     open: Mutex<HashMap<Ino, OpenState>>,
+    /// 正在上传的文件：网页上传、WebDAV 写入先写成临时名，写完再改名为最终的名字。记着临时
+    /// 文件的 inode → （所在目录，最终的名字），在建它的事务里记下，改名或删除它的事务里去掉。
+    /// 只在内存里：进程重启后，没写完的临时文件就只是普通文件。
+    pub(crate) uploads: Mutex<HashMap<Ino, (Ino, String)>>,
 }
 
 impl Fs {
@@ -347,6 +351,7 @@ impl Fs {
             data,
             clock,
             open: Mutex::default(),
+            uploads: Mutex::default(),
         };
         fs.purge_orphans()?;
         Ok(fs)

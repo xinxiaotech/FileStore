@@ -119,10 +119,13 @@ pub struct ApplyPlan {
     /// 应用的目录的路径（算的时候）。
     pub dir_path: String,
     pub computed_at: Timestamp,
-    /// 这个目录下的普通文件数（有几个名字的算一个）。
+    /// 这个目录下的普通文件数（有几个名字的算一个；正在上传的不算）。
     pub file_total: usize,
     /// 按组、路径排序。
     pub items: Vec<ApplyItem>,
+    /// 正在上传、没有算的文件（相对于应用的目录的路径，用上传完的名字），按路径排序。上传在
+    /// 建临时文件时已经按上传完的名字打了规则标签；按临时名字算会把它们当成规则不再给出的去掉。
+    pub uploading: Vec<String>,
     /// 有改动的文件算的时候的标签和 blob：估算放置的影响用。
     pub(crate) before: HashMap<Ino, (Option<BlobId>, Tags)>,
 }
@@ -460,6 +463,8 @@ impl Fs {
             let mut items = Vec::new();
             let mut before = HashMap::new();
             let mut file_total = 0usize;
+            let mut uploading = Vec::new();
+            let uploads = self.uploads.lock().unwrap().clone();
             let mut stack = vec![dir];
             while let Some(d) = stack.pop() {
                 let children: Vec<(i64, i64)> = c
@@ -476,6 +481,16 @@ impl Fs {
                         continue;
                     }
                     if Kind::from_code(kind)? != Kind::File || !seen.insert(ino) {
+                        continue;
+                    }
+                    if let Some((parent, name)) = uploads.get(&ino) {
+                        if let Some(rel) = walk.rel(c, *parent)? {
+                            uploading.push(if rel.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{rel}/{name}")
+                            });
+                        }
                         continue;
                     }
                     file_total += 1;
@@ -497,12 +512,14 @@ impl Fs {
                 }
             }
             items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.path.cmp(&b.path)));
+            uploading.sort();
             Ok(ApplyPlan {
                 dir,
                 dir_path,
                 computed_at: now,
                 file_total,
                 items,
+                uploading,
                 before,
             })
         })

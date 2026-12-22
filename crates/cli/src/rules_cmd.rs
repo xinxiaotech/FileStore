@@ -193,6 +193,14 @@ pub(crate) fn run(fs: &Fs, cmd: RuleCommand, io: &mut Io) -> Result<(), String> 
                 plan.dir_path,
                 plan.file_total
             );
+            if !plan.uploading.is_empty() {
+                outln!(
+                    io,
+                    "另有 {} 个文件正在上传，没有算（建的时候已经按上传完的名字打了规则标签）：{}",
+                    plan.uploading.len(),
+                    plan.uploading.join("、")
+                );
+            }
             if plan.items.is_empty() {
                 outln!(io, "没有要改的：文件带着的标签和现在的规则给的一致。");
                 return Ok(());

@@ -132,6 +132,7 @@ impl Fs {
     ) -> Result<Attr, FsError> {
         check_name(name)?;
         let now = self.now();
+        let mut registered = None;
         let result = self.txn(|tx| {
             let dir = require_dir(tx, parent)?;
             if !allowed(ctx, &dir, WRITE_MASK | EXEC_MASK) {
@@ -186,8 +187,20 @@ impl Fs {
                 super::rules::tag_new_file(tx, ino, parent, rules_name, now)?;
             }
             touch_dir(tx, parent, now)?;
-            require(tx, ino)
+            let node = require(tx, ino)?;
+            // 按别的名字算规则的是正在上传的临时文件：记下最终的名字。
+            if let Some(final_name) = rules_name.filter(|r| *r != name) {
+                self.uploads
+                    .lock()
+                    .unwrap()
+                    .insert(ino, (parent, final_name.to_string()));
+                registered = Some(ino);
+            }
+            Ok(node)
         });
+        if let (Err(_), Some(ino)) = (&result, registered) {
+            self.uploads.lock().unwrap().remove(&ino);
+        }
         self.attr_of(&result?)
     }
 
@@ -369,6 +382,7 @@ impl Fs {
             add_nlink(tx, ino, -1)?;
             touch_ctime(tx, ino, now)?;
             touch_dir(tx, parent, now)?;
+            self.uploads.lock().unwrap().remove(&ino);
             Ok(ino)
         })?;
         self.maybe_purge(ino)
@@ -499,6 +513,9 @@ impl Fs {
                 touch_ctime(tx, dst.ino, now)?;
                 touch_dir(tx, src_parent, now)?;
                 touch_dir(tx, dst_parent, now)?;
+                let mut uploads = self.uploads.lock().unwrap();
+                uploads.remove(&src.ino);
+                uploads.remove(&dst.ino);
                 return Ok((None, None));
             }
             if src.kind == Kind::Dir && within(tx, dst_parent, src.ino)? {
@@ -560,6 +577,8 @@ impl Fs {
             touch_ctime(tx, src.ino, now)?;
             touch_dir(tx, src_parent, now)?;
             touch_dir(tx, dst_parent, now)?;
+            // 改了名的临时文件不再算正在上传。
+            self.uploads.lock().unwrap().remove(&src.ino);
             Ok((removed, carried))
         })?;
         if let Some(blob) = carried {

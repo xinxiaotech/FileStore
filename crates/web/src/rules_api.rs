@@ -9,6 +9,7 @@
 //! `POST /api/rules/apply/view?plan=…` 按请求体里的挑选给出各组的改动和对放置的影响；
 //! `POST /api/rules/apply/start?plan=…` 按请求体里的挑选作为后台任务执行。挑选写成
 //! `group=组:0|1`、`dir=组:0|1:子目录`、`file=组:0|1:inode 编号`，后者优先，没提到的按组的默认。
+//! 正在上传的文件不算，列在 `uploading` 里（用上传完的名字）。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -316,6 +317,10 @@ fn view_json(
         ("plan", id.to_string()),
         ("dir", json::string(&plan.dir_path)),
         ("file_total", plan.file_total.to_string()),
+        (
+            "uploading",
+            json::array(plan.uploading.iter().map(|p| json::string(p)).collect()),
+        ),
         ("computed_at", plan.computed_at.0.to_string()),
         ("groups", json::array(groups)),
         ("impact", preview_json(&impact)),

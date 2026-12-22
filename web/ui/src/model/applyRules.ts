@@ -61,8 +61,13 @@ export interface ApplyImpact {
 
 export interface ApplyRulesData {
   dir: string
-  /** 这个目录下的普通文件总数。 */
+  /** 这个目录下的普通文件总数（正在上传的不算）。 */
   fileTotal: number
+  /**
+   * 正在上传（网页上传、WebDAV 写入还没写完）、没有算的文件：相对于这个目录的路径，用上传完的名字。
+   * 它们建的时候已经按上传完的名字打了规则标签。
+   */
+  uploading: string[]
   /** 列出的改动是什么时刻算的。 */
   computedAt: number
   groups: ApplyGroup[]

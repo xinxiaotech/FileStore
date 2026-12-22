@@ -2649,3 +2649,55 @@ fn applying_rules_cannot_be_started_as_a_generic_task() {
     let tasks = String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
     assert!(!tasks.contains("apply-rules"), "{tasks}");
 }
+
+#[test]
+fn a_file_being_uploaded_is_left_out_of_applying_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    assert_eq!(http(&addr, "POST", "/api/mkdir?path=/r", &[X], b"").0, 200);
+    let (code, _) = http(
+        &addr,
+        "POST",
+        "/api/rules/set?path=/r",
+        &[X, form],
+        b"extensions=.ts&tags=k%3Dv",
+    );
+    assert_eq!(code, 200);
+    // 上传写到一半：临时文件已经按最终的名字打了规则标签，列出改动时不算它。
+    let mut up = TcpStream::connect(&addr).unwrap();
+    up.write_all(
+        format!(
+            "POST /api/upload?path=/r/big.ts HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 8\r\n\
+             X-Requested-With: filestore\r\n\r\nhalf"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut plan = String::new();
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        plan = String::from_utf8(http(&addr, "POST", "/api/rules/apply/plan?path=/r", &[X], b"").1)
+            .unwrap();
+        if plan.contains("\"uploading\":[\"big.ts\"]") {
+            break;
+        }
+    }
+    assert!(
+        plan.contains("\"file_total\":0,\"uploading\":[\"big.ts\"]") && !plan.contains("upload-"),
+        "{plan}"
+    );
+    up.write_all(b"done").unwrap();
+    let mut raw = String::new();
+    up.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    let plan = String::from_utf8(http(&addr, "POST", "/api/rules/apply/plan?path=/r", &[X], b"").1)
+        .unwrap();
+    assert!(
+        plan.contains("\"file_total\":1,\"uploading\":[]") && !plan.contains("\"changes\":[{"),
+        "{plan}"
+    );
+    let file =
+        String::from_utf8(http(&addr, "GET", "/api/file?path=/r/big.ts", &[], b"").1).unwrap();
+    assert!(file.contains("\"key\":\"k\",\"value\":\"v\""), "{file}");
+}

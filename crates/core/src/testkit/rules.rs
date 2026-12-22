@@ -582,4 +582,46 @@ mod apply {
         assert_eq!(report.applied, 0);
         assert!(tags(&fs, e).is_empty());
     }
+
+    #[test]
+    fn files_being_uploaded_are_left_out_and_keep_the_tags_of_their_final_name() {
+        let (_, fs, _) = world();
+        let root = Ctx::root();
+        let dir = mkdir(&fs, ROOT, "下载");
+        let sub = mkdir(&fs, dir, "电影");
+        fs.set_new_file_rule(dir, &[line(&["mkv"], &[("类型", "视频")])])
+            .unwrap();
+        // 网页上传、WebDAV 写入先写临时名，规则按最终的名字算。
+        let up = fs
+            .create_as(&root, sub, ".upload-1", "电影.mkv", 0o644, 0)
+            .unwrap()
+            .ino;
+        assert_eq!(tags(&fs, up), ["类型=视频@/下载"]);
+        let plan = fs.plan_apply_rules(dir).unwrap();
+        assert_eq!(listed(&plan), Vec::<String>::new());
+        assert_eq!(plan.uploading, ["电影/电影.mkv"]);
+        assert_eq!(plan.file_total, 0);
+        let report = fs
+            .apply_rules(&plan, &Selection::default(), &mut |_, _| true)
+            .unwrap();
+        assert_eq!(report.applied, 0);
+        fs.rename(
+            &root,
+            sub,
+            ".upload-1",
+            sub,
+            "电影.mkv",
+            RenameFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(tags(&fs, up), ["类型=视频@/下载"]);
+        // 改了名就不再算正在上传；没写完就删掉的也一样。
+        let plan = fs.plan_apply_rules(dir).unwrap();
+        assert!(plan.uploading.is_empty());
+        assert_eq!(plan.file_total, 1);
+        fs.create_as(&root, sub, ".upload-2", "b.mkv", 0o644, 0)
+            .unwrap();
+        fs.unlink(&root, sub, ".upload-2").unwrap();
+        assert!(fs.plan_apply_rules(dir).unwrap().uploading.is_empty());
+    }
 }

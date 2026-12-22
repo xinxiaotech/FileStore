@@ -85,6 +85,7 @@ interface ApiView {
   plan: number
   dir: string
   fileTotal: number
+  uploading: string[]
   computedAt: number
   groups: {
     id: ApplyGroupId
@@ -130,7 +131,7 @@ function toView(v: ApiView): ApplyPlanView {
       }),
     })),
   }))
-  return { plan: v.plan, inodes, data: { dir: v.dir, fileTotal: v.fileTotal, computedAt: v.computedAt, groups, impact: toImpact(v.impact) } }
+  return { plan: v.plan, inodes, data: { dir: v.dir, fileTotal: v.fileTotal, uploading: v.uploading, computedAt: v.computedAt, groups, impact: toImpact(v.impact) } }
 }
 
 /** 挑选：按组、按子目录（组:子目录）、按文件（组:inode 编号），后者优先，没提到的按组的默认。 */

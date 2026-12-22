@@ -43,6 +43,11 @@ export function ApplyRulesView({ data: d, expanded, onGroup, onDir, onFile, onEx
         lead={`按 ${d.dir} 及上级目录的新文件规则，重算这里已有的 ${d.fileTotal.toLocaleString()} 个普通文件的标签。先看会改什么，取消不想要的，再开始。`}
       />
       <div className="stack">
+        {d.uploading.length > 0 && (
+          <Note kind="info">
+            {`另有 ${d.uploading.length.toLocaleString()} 个文件正在上传，没有算：${d.uploading.slice(0, 5).join('、')}${d.uploading.length > 5 ? ' 等' : ''}。它们建的时候已经按上传完的名字打了规则标签。`}
+          </Note>
+        )}
         {nothing ? (
           <Card>
             <p style={{ margin: 0 }}>没有要改的：这里的文件带着的标签和现在的规则给的一致。</p>
