@@ -136,13 +136,23 @@ fn a_flush_goes_on_without_the_copy_on_a_removed_location_when_the_rest_is_enoug
     // 要三份，移除之后只剩两处：达不到，失败。
     assert!(flush_and(&m, id, || remove_record(&m, 0)).is_err());
 
-    // 同时写三份、保底两份：三份都写完了才移除，提交时少一份也够。
-    let m = Multi::new(3, copies(3));
+    // 同时写三份、保底两份：移除时别处的两份都写完了，提交时少一份也够，不重写。先凑够保底的
+    // 两份里有被移除的那份、第三份还没写完时，不够保底，重写是对的；哪种情况由线程的先后决定，
+    // 所以多试几次，只要求出现过不重写的。每次的数据和副本都要对。
     policy.min_copies = MinCopies::of(2);
-    m.set_policy(policy);
+    let kept = (0..50).any(|_| {
+        let m = Multi::new(3, copies(3));
+        m.set_policy(policy.clone());
+        flush_with_loc0_removed(&m) == (2, 2)
+    });
+    assert!(kept, "够保底份数时也重写了");
+}
+
+/// 刷出两个 object，写的期间移除 loc0，核对数据和副本。返回 loc1、loc2 上写过几个 object。
+fn flush_with_loc0_removed(m: &Multi) -> (usize, usize) {
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdefghijkl").unwrap();
-    // 第一个 object 的三份都写完；第二个卡在 loc1、loc2，凑不够保底，刷出还等着。
+    // 第一个 object 在 loc1、loc2 上停住，凑不够保底，刷出还等着。
     let writes = |i: usize| m.controls[i].object_count();
     std::thread::scope(|s| {
         for i in [1, 2] {
@@ -155,7 +165,7 @@ fn a_flush_goes_on_without_the_copy_on_a_removed_location_when_the_rest_is_enoug
         while writes(0) < 1 {
             std::thread::yield_now();
         }
-        remove_record(&m, 0);
+        remove_record(m, 0);
         for i in [1, 2] {
             m.controls[i].release(Op::Put);
         }
@@ -164,9 +174,9 @@ fn a_flush_goes_on_without_the_copy_on_a_removed_location_when_the_rest_is_enoug
     m.layer.wait_background_writes();
     m.layer.detach(lid(0));
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
-    let copies = [0, 1, 2].map(|i| rows(&m, "replica", i));
+    let copies = [0, 1, 2].map(|i| rows(m, "replica", i));
     assert_eq!(copies, [0, 2, 2]);
-    assert_eq!((writes(1), writes(2)), (2, 2), "没有重写");
+    (writes(1), writes(2))
 }
 
 /// 回报之后才写完的那一份：不记成副本，也不留登记。
