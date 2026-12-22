@@ -2039,3 +2039,140 @@ fn a_file_deleted_elsewhere_is_reported_as_missing() {
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     unmount(&mnt, child);
 }
+
+/// 直接改元数据库里的属主、属组和权限位：普通用户自己做不到，命令行也没有这个操作。
+/// 只在没有常驻进程时用。
+fn set_owner(db: &Path, name: &str, uid: u32, gid: u32, mode: u32) {
+    let sql = format!(
+        "UPDATE inode SET uid={uid}, gid={gid}, mode={mode}
+         WHERE ino=(SELECT ino FROM dentry WHERE parent=1 AND name='{name}')"
+    );
+    let meta = filestore_core::meta::Meta::open(db).unwrap();
+    assert_eq!(meta.with(|c| Ok(c.execute(&sql, [])?)).unwrap(), 1);
+}
+
+#[test]
+fn supplementary_groups_count_on_a_mount() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    // SAFETY: 第一次只问个数，第二次缓冲区就是那么大；另外两个调用没有参数。
+    let (uid, gid, groups) = unsafe {
+        let n = libc::getgroups(0, std::ptr::null_mut());
+        let mut v = vec![0; n as usize];
+        libc::getgroups(n, v.as_mut_ptr());
+        (libc::geteuid(), libc::getegid(), v)
+    };
+    let Some(&mine) = groups.iter().find(|g| **g != gid) else {
+        eprintln!("运行测试的用户没有附加组，跳过");
+        return;
+    };
+    if uid == 0 {
+        eprintln!("超级用户不受权限位限制，跳过");
+        return;
+    }
+    // 不属于的组，和别的用户。
+    let other = (50_000..)
+        .find(|g| !groups.contains(g) && *g != gid)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (mnt, disk) = (dir.path().join("mnt"), dir.path().join("disk"));
+    std::fs::create_dir(&mnt).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    for d in ["/shared", "/closed", "/sticky"] {
+        cli(&db, &["file", "mkdir", d]);
+    }
+    let child = mount(&db, &mnt);
+    for f in ["shared-file", "closed-file"] {
+        std::fs::write(mnt.join(f), b"before").unwrap();
+    }
+    std::fs::write(mnt.join("sticky/theirs"), b"x").unwrap();
+    unmount(&mnt, child);
+    set_owner(&db, "shared", 60_000, mine, 0o2770);
+    set_owner(&db, "closed", 60_000, other, 0o2770);
+    set_owner(&db, "sticky", 60_000, mine, 0o1770);
+    set_owner(&db, "shared-file", 60_000, mine, 0o660);
+    set_owner(&db, "closed-file", 60_000, other, 0o660);
+    {
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        let sql =
+            "UPDATE inode SET uid=60000 WHERE ino=(SELECT ino FROM dentry WHERE name='theirs')";
+        meta.with(|c| Ok(c.execute(sql, [])?)).unwrap();
+    }
+
+    let child = mount(&db, &mnt);
+    let denied = |r: std::io::Result<()>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+    };
+    let not_permitted = |r: std::io::Result<()>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}");
+    };
+    // 靠附加组读、写、新建、改名、删除；新建的归目录的组。
+    let s = mnt.join("shared");
+    std::fs::write(s.join("a"), b"x").unwrap();
+    assert_eq!(std::fs::metadata(s.join("a")).unwrap().gid(), mine);
+    std::fs::rename(s.join("a"), s.join("b")).unwrap();
+    std::fs::create_dir(s.join("sub")).unwrap();
+    assert_eq!(
+        std::fs::metadata(s.join("sub")).unwrap().mode() & 0o7000,
+        0o2000
+    );
+    std::fs::remove_file(s.join("b")).unwrap();
+    assert_eq!(std::fs::read(mnt.join("shared-file")).unwrap(), b"before");
+    std::fs::write(mnt.join("shared-file"), b"after").unwrap();
+    setxattr(&mnt.join("shared-file"), "user.k", b"v", 0).unwrap();
+    assert_eq!(
+        getxattr(&mnt.join("shared-file"), "user.k", 10).unwrap(),
+        b"v"
+    );
+    // 不属于的组照样拦住。
+    let c = mnt.join("closed");
+    denied(std::fs::write(c.join("a"), b"x"));
+    denied(std::fs::read_dir(&c).map(|_| ()));
+    denied(std::fs::read(mnt.join("closed-file")).map(|_| ()));
+    denied(std::fs::write(mnt.join("closed-file"), b"x"));
+    assert_eq!(
+        setxattr(&mnt.join("closed-file"), "user.k", b"v", 0),
+        Err(libc::EACCES)
+    );
+    // 组里的人不是属主：不能改权限位和时间；粘滞位的目录里不能删别人的。
+    let perm = |m| std::fs::Permissions::from_mode(m);
+    not_permitted(std::fs::set_permissions(
+        mnt.join("shared-file"),
+        perm(0o666),
+    ));
+    not_permitted(std::fs::remove_file(mnt.join("sticky/theirs")));
+    // 自己的文件可以改给附加组，不能改给不属于的组，也不能改属主。
+    let f = mnt.join("mine");
+    std::fs::write(&f, b"x").unwrap();
+    chown(&f, None, Some(mine)).unwrap();
+    assert_eq!(std::fs::metadata(&f).unwrap().gid(), mine);
+    std::fs::set_permissions(&f, perm(0o2770)).unwrap();
+    assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o7777, 0o2770);
+    not_permitted(chown(&f, None, Some(other)));
+    not_permitted(chown(&f, Some(60_000), None));
+    // 改属组清掉 setgid。
+    chown(&f, None, Some(gid)).unwrap();
+    assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o7777, 0o770);
+    unmount(&mnt, child);
+}

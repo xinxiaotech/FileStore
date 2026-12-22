@@ -1367,3 +1367,29 @@ fn inode_numbers_given_out_after_a_snapshot_are_not_given_out_again_when_it_is_r
     // 快照之后就算又新建过一百万个文件，它们的编号也不会再出现。
     assert!(make("b") > last_in_snapshot + 1_000_000);
 }
+
+#[test]
+fn access_checked_by_the_caller_is_not_checked_again_but_identity_still_counts() {
+    let w = World::new();
+    let root = Ctx::root();
+    let d = w.fs.mkdir(&root, ROOT, "d", 0o1700, 0).unwrap();
+    let f = w.fs.create(&root, d.ino, "f", 0o6700, 0).unwrap();
+    let bob = bob();
+    assert_eq!(
+        w.fs.create(&bob, d.ino, "g", 0o644, 0),
+        Err(FsError::Access)
+    );
+    let trusted = Ctx {
+        access_checked: true,
+        ..bob
+    };
+    let g = w.fs.create(&trusted, d.ino, "g", 0o644, 0).unwrap();
+    assert_eq!((g.uid, g.gid), (1001, 1001));
+    let set = SetAttr {
+        gid: Some(7),
+        ..Default::default()
+    };
+    let a = w.fs.setattr(&trusted, f.ino, &set).unwrap();
+    assert_eq!((a.gid, a.mode), (7, 0o700));
+    w.fs.unlink(&trusted, d.ino, "f").unwrap();
+}

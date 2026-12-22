@@ -102,45 +102,34 @@ impl FuseFs {
     }
 }
 
+/// 内核在把请求发过来之前已经查过权限，这里不再查。
+///
+/// 请求里只有 uid 和 gid，没有附加组，也没有调用者的内核权限；内核手里才是完整的身份（挂载时总是带
+/// `default_permissions`，见 [`config`]），再按不完整的查一遍只会错拒靠附加组才有权限的人。附加组也不能
+/// 从 `/proc/<pid>/status` 补：调用者在别的 PID 命名空间里时编号对不上，是内核里的 NFS 服务时那里写的
+/// 是服务线程自己的，不是客户端的。
+///
+/// 代价：内核按它缓存的属性判断，在别的入口（网页、命令行）改的权限最多过 [`TTL`] 才在挂载点上生效。
+///
+/// 只在 Linux 上这样做；macFUSE 是不是查得同样全没有核对过，那里仍然再查一遍，附加组当作没有。
+const CHECKED_BY_KERNEL: bool = cfg!(target_os = "linux");
+
 fn ctx(req: &Request) -> Ctx {
     Ctx {
         uid: req.uid().unwrap_or(0),
         gid: req.gid().unwrap_or(0),
         groups: vec![],
         owner: None,
+        access_checked: CHECKED_BY_KERNEL,
     }
 }
 
-/// 带附加组的调用者身份：请求里只有 uid 和 gid，附加组要从进程信息里读。
-/// 只在需要按组判断的操作（改属主属组）里用。读不到时退回没有附加组。
-fn ctx_with_groups(req: &Request) -> Ctx {
+/// 读写扩展属性用的身份：内核只对这几类名字查权限，别的（`system.`）留给文件系统查。
+fn ctx_xattr(req: &Request, name: &str) -> Ctx {
+    let by_kernel = ["user.", "trusted.", "security."];
     let mut c = ctx(req);
-    c.groups = supplementary_groups(req.pid());
+    c.access_checked &= by_kernel.iter().any(|p| name.starts_with(p));
     c
-}
-
-/// Linux 从 `/proc` 读。其他系统没有这个办法，退回没有附加组：
-/// 非属主的用户按附加组改组归属会被拒绝，其余不受影响。
-#[cfg(target_os = "linux")]
-fn supplementary_groups(pid: u32) -> Vec<u32> {
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return vec![];
-    };
-    status
-        .lines()
-        .find(|l| l.starts_with("Groups:"))
-        .map(|line| {
-            line.trim_start_matches("Groups:")
-                .split_whitespace()
-                .filter_map(|g| g.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn supplementary_groups(_pid: u32) -> Vec<u32> {
-    vec![]
 }
 
 // macOS 上同样的两个意思叫 RENAME_EXCL 和 RENAME_SWAP。
@@ -303,8 +292,6 @@ impl fuser::Filesystem for FuseFs {
             });
         let c = if only_mode && (kill_suid_gid || only_clears_priv_bits) {
             Ctx::root()
-        } else if set.uid.is_some() || set.gid.is_some() {
-            ctx_with_groups(req)
         } else {
             ctx(req)
         };
@@ -747,10 +734,14 @@ impl fuser::Filesystem for FuseFs {
         } else {
             XattrFlag::Any
         };
-        match self
-            .fs
-            .set_xattr(&ctx(req), self.i(ino), n, value, flag, Entry::Mount)
-        {
+        match self.fs.set_xattr(
+            &ctx_xattr(req, n),
+            self.i(ino),
+            n,
+            value,
+            flag,
+            Entry::Mount,
+        ) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(gone(&e)),
         }
@@ -761,7 +752,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.get_xattr(&ctx(req), self.i(ino), n) {
+        match self.fs.get_xattr(&ctx_xattr(req, n), self.i(ino), n) {
             Ok(v) if size == 0 => reply.size(v.len() as u32),
             Ok(v) if v.len() <= size as usize => reply.data(&v),
             Ok(_) => reply.error(Errno::ERANGE),
@@ -794,7 +785,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.remove_xattr(&ctx(req), self.i(ino), n) {
+        match self.fs.remove_xattr(&ctx_xattr(req, n), self.i(ino), n) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(gone(&e)),
         }
@@ -835,6 +826,7 @@ fn config(o: &MountOptions) -> Config {
     cfg.mount_options = vec![
         MountOption::FSName("filestore".into()),
         MountOption::Subtype("filestore".into()),
+        // 权限由内核查，不能去掉：见 [`CHECKED_BY_KERNEL`]。
         MountOption::DefaultPermissions,
     ];
     if o.read_only {

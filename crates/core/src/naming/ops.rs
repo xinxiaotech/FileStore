@@ -35,7 +35,11 @@ fn add_nlink(tx: &Connection, ino: Ino, delta: i64) -> Result<(), FsError> {
 
 /// 删除 `victim` 时，带粘滞位的目录只允许目录属主、文件属主和超级用户。
 fn sticky_ok(ctx: &Ctx, dir: &Inode, victim: &Inode) -> bool {
-    dir.mode & 0o1000 == 0 || ctx.uid == 0 || ctx.uid == dir.uid || ctx.uid == victim.uid
+    ctx.access_checked
+        || dir.mode & 0o1000 == 0
+        || ctx.uid == 0
+        || ctx.uid == dir.uid
+        || ctx.uid == victim.uid
 }
 
 fn require_dir(c: &Connection, ino: Ino) -> Result<Inode, FsError> {
@@ -281,7 +285,7 @@ impl Fs {
     ) -> Result<Attr, FsError> {
         match kind {
             Kind::Fifo | Kind::Socket => {}
-            Kind::CharDev | Kind::BlockDev if ctx.uid == 0 => {}
+            Kind::CharDev | Kind::BlockDev if ctx.uid == 0 || ctx.access_checked => {}
             Kind::CharDev | Kind::BlockDev => return Err(FsError::Perm),
             _ => return Err(FsError::Invalid),
         }
@@ -690,7 +694,9 @@ impl Fs {
         let now = self.now();
         let (node, truncate) = self.txn(|tx| {
             let node = require(tx, ino)?;
-            let owner = ctx.uid == 0 || ctx.uid == node.uid;
+            // 超级用户，或者调用方已经查过这次改动合不合规矩。
+            let privileged = ctx.uid == 0 || ctx.access_checked;
+            let owner = privileged || ctx.uid == node.uid;
             if let Some(mode) = set.mode {
                 if !owner {
                     return Err(FsError::Perm);
@@ -700,12 +706,12 @@ impl Fs {
                     params![(mode & 0o7777) as i64, ino as i64],
                 )?;
             }
-            if set.uid.is_some_and(|u| u != node.uid) && ctx.uid != 0 {
+            if set.uid.is_some_and(|u| u != node.uid) && !privileged {
                 return Err(FsError::Perm);
             }
             if let Some(g) = set.gid
                 && g != node.gid
-                && ctx.uid != 0
+                && !privileged
                 && !(owner && ctx.in_group(g))
             {
                 return Err(FsError::Perm);

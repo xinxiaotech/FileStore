@@ -87,6 +87,9 @@ pub struct Ctx {
     /// 用来把“检查权限用的身份”和“新建项归谁”分开：管理类入口以超级用户身份操作，
     /// 但新建的文件和目录归文件系统的所有者。
     pub owner: Option<(u32, u32)>,
+    /// 调用方已经按完整的身份（附加组、内核权限）查过这次访问，这里不再查；身份只用来决定
+    /// 新建项归谁、要不要清除 setuid 和 setgid 位。
+    pub access_checked: bool,
 }
 
 impl Ctx {
@@ -96,6 +99,7 @@ impl Ctx {
             gid: 0,
             groups: vec![],
             owner: None,
+            access_checked: false,
         }
     }
 
@@ -113,6 +117,7 @@ impl Ctx {
             gid,
             groups: vec![],
             owner: None,
+            access_checked: false,
         }
     }
 
@@ -269,6 +274,9 @@ pub(crate) const EXEC_MASK: u8 = 1;
 
 /// 按权限位检查。`mask` 是要求的 读(4)/写(2)/执行(1) 的组合。
 pub(crate) fn allowed(ctx: &Ctx, node: &Inode, mask: u8) -> bool {
+    if ctx.access_checked {
+        return true;
+    }
     if ctx.uid == 0 {
         // 超级用户不受读写限制；执行要求至少有一个执行位（目录除外）。
         return mask & EXEC_MASK == 0 || node.kind == Kind::Dir || node.mode & 0o111 != 0;
