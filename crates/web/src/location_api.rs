@@ -16,8 +16,8 @@ use crate::{R, Services, bad, flag, fs_err, json, need_post, param, strings, tag
 /// 正在算的一次预览。
 #[derive(Default)]
 struct Running {
-    /// 开始算了；之前在排队。
-    started: AtomicBool,
+    /// 在排队：别的预览还没有算完。
+    queued: AtomicBool,
     done: AtomicUsize,
     total: AtomicUsize,
     cancelled: AtomicBool,
@@ -83,8 +83,10 @@ pub(crate) fn get(svc: &Services, req: &Request) -> R {
         if let Progress::Looked { done, total } = at {
             running.done.store(done, Ordering::Relaxed);
             running.total.store(total, Ordering::Relaxed);
-            running.started.store(true, Ordering::Relaxed);
         }
+        running
+            .queued
+            .store(at == Progress::Queued, Ordering::Relaxed);
         // 页面关掉了：没有人等结果，不接着算。
         !running.cancelled.load(Ordering::Relaxed) && !req.abandoned()
     })
@@ -99,7 +101,7 @@ pub(crate) fn progress(svc: &Services, req: &Request) -> R {
     let running = svc.location_previews.list().get(param(req, "id")?).cloned();
     let body = running.map_or("null".into(), |r| {
         json::object(&[
-            ("queued", (!r.started.load(Ordering::Relaxed)).to_string()),
+            ("queued", r.queued.load(Ordering::Relaxed).to_string()),
             ("done", r.done.load(Ordering::Relaxed).to_string()),
             ("total", r.total.load(Ordering::Relaxed).to_string()),
         ])
