@@ -582,6 +582,55 @@ fn a_file_check_cancelled_while_waiting_for_a_resume_repairs_nothing() {
 }
 
 #[test]
+fn a_file_check_waiting_behind_a_stalled_resume_stops_when_cancelled() {
+    use std::sync::mpsc;
+    let m = Multi::new(2, copies(2));
+    let (_, objs) = blobs(&m, 12);
+    let a = lid(0);
+    remove_files(&m, a, &objs);
+    assert_eq!(m.layer.check().unwrap().paused, vec![a]);
+    let (ids, _) = blobs(&m, 1);
+    let runs = crate::data::VerifyRuns::default();
+    let run = runs.begin(&m.layer, ids[0]).unwrap().unwrap();
+    assert!(run.step(&m.layer));
+    assert!(run.step(&m.layer));
+    let (reached, wait_reached) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel::<()>();
+    let layer = &m.layer;
+    std::thread::scope(|s| {
+        // 照常修复停在两份之间（暂停着或者等限速），不知道要停多久。
+        let resume = s.spawn(move || {
+            layer
+                .resume_repair_with(a, &mut |done, _| {
+                    if done == 1 {
+                        reached.send(()).unwrap();
+                        wait_release.recv().unwrap();
+                    }
+                    true
+                })
+                .unwrap()
+        });
+        wait_reached.recv().unwrap();
+        let settle = s.spawn(|| while run.step(layer) {});
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!settle.is_finished(), "等照常修复做完再修复");
+        // 取消之后不再等：照常修复还停着，它也停下。
+        runs.cancel(ids[0]);
+        let start = std::time::Instant::now();
+        while !settle.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped = settle.is_finished();
+        release.send(()).unwrap();
+        resume.join().unwrap();
+        settle.join().unwrap();
+        assert!(stopped, "取消之后还在等照常修复");
+    });
+    let r = runs.report(&m.layer, ids[0]).unwrap();
+    assert_eq!(r.phase, crate::data::VerifyPhase::Cancelled);
+}
+
+#[test]
 fn a_held_or_unrepairable_corrupt_replica_is_not_noted_again_when_read() {
     let m = Multi::new(2, copies(2));
     let (ids, objs) = blobs(&m, 13);
