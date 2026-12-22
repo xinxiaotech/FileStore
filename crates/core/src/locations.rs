@@ -15,7 +15,7 @@ use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore};
-use crate::storage::{Config, Driver, LocationId, ObjectStore};
+use crate::storage::{Config, Driver, LocationId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -961,9 +961,18 @@ impl LiveLocations {
             .map(|(_, m)| m.clone());
         // 记着在线的也重新读一次标记：盘可能刚被换掉，还没有别的调用发现。
         if rec.desired != DesiredState::Offline
-            && current.as_ref().is_some_and(|m| m.identity().is_ok())
+            && let Some(m) = &current
         {
-            return Ok(BroughtOnline::Already);
+            match m.identity() {
+                Ok(_) => return Ok(BroughtOnline::Already),
+                // 是本进程的问题，说明不了它怎样：现在的实例照常用，不能关掉。
+                Err(StorageError::ProcessLimit(e)) => {
+                    return Err(OnlineError::Failed(format!(
+                        "没能核对它的身份标记（{e}），它的状态没有变，过一会儿再试"
+                    )));
+                }
+                Err(_) => {}
+            }
         }
         self.close(layer, rec.id);
         let store = match attach_one(rec, drivers) {
@@ -2018,6 +2027,29 @@ mod tests {
         let err = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
         assert!(matches!(err, OnlineError::Mismatch { .. }), "{err}");
         assert_eq!(r.observed("a"), ObservedState::Offline);
+    }
+
+    #[test]
+    fn bringing_online_keeps_the_working_instance_when_this_process_cannot_read_the_marker() {
+        use crate::storage::memory::Op;
+        let r = rig();
+        let before = r.store("a");
+        let a = r.mem.control("a").unwrap();
+        a.fail_next(
+            Op::Identity,
+            StorageError::ProcessLimit("打开的文件太多".into()),
+            1,
+        );
+        let err = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
+        assert!(err.to_string().contains("打开的文件太多"), "{err}");
+        // 它本来好好的：照常使用，还是原来的实例。
+        assert_eq!(r.observed("a"), ObservedState::Online);
+        assert!(Arc::ptr_eq(&before, &r.store("a")));
+        assert_eq!(r.live.problem_of(r.id("a")), None);
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Already)
+        );
     }
 
     #[test]
