@@ -31,7 +31,7 @@ use filestore_core::data::DataLayer;
 use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
-use filestore_core::naming::{Ctx, Fs, Ino, Kind, ROOT};
+use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
 use filestore_core::storage::{Config, builtin_drivers};
@@ -384,8 +384,17 @@ fn bad(msg: impl ToString) -> (u16, String) {
     (400, msg.to_string())
 }
 
-fn fs_err(e: impl ToString) -> (u16, String) {
+fn fs_err<E: ToString + 'static>(e: E) -> (u16, String) {
     let m = e.to_string();
+    // 命名层的错误按种类回答；别的错误只有说明，按说明里的字眼猜。
+    if let Some(fe) = (&e as &dyn std::any::Any).downcast_ref::<FsError>() {
+        match fe {
+            FsError::Rejected(_) | FsError::Invalid | FsError::NameTooLong => return (400, m),
+            FsError::NotFound => return (404, m),
+            FsError::Exists | FsError::NotEmpty => return (409, m),
+            _ => {}
+        }
+    }
     let code = if m.contains("不存在") {
         404
     } else if m.contains("已存在") || m.contains("非空") {

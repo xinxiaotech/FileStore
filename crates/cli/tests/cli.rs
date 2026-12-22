@@ -1388,6 +1388,16 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
         None,
     );
     assert!(!bad.status.success());
+    // 写错了只说哪里错，不带“数据层错误”之类的前缀。
+    let why = String::from_utf8_lossy(&bad.stderr);
+    assert!(why.starts_with("错误：扩展名里不能有点"), "{why}");
+    let bad = run(
+        &db,
+        &["file", "tag", "set", "/录播", "a=1", "--note", "两\n行"],
+        None,
+    );
+    let why = String::from_utf8_lossy(&bad.stderr);
+    assert!(why.starts_with("错误：a=1：来源的说明里不能有"), "{why}");
     ok(&db, &["file", "put", "/录播/2024/新.ts"], Some(b"new"));
     let tags = ok(&db, &["file", "tag", "ls", "/录播/2024/新.ts"], None);
     assert!(

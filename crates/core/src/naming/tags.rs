@@ -6,7 +6,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::rules::RuleId;
 use super::{Ctx, Fs, FsError, Ino, Kind, READ_MASK, WRITE_MASK, XattrFlag, allowed, require};
 use crate::clock::Timestamp;
-use crate::data::DataError;
 use crate::policy_store::{check_tag_key, check_tag_value};
 
 /// 标签是从哪里写入的。
@@ -119,7 +118,7 @@ pub const TAG_XATTR_PREFIX: &str = "user.filestore.tag.";
 const MAX_SOURCE_TEXT: usize = 1024;
 
 fn invalid(text: impl Into<String>) -> FsError {
-    FsError::Data(DataError::Invalid(text.into()))
+    FsError::Rejected(text.into())
 }
 
 fn check_origin(origin: &TagOrigin) -> Result<(), FsError> {
@@ -135,8 +134,8 @@ fn check_origin(origin: &TagOrigin) -> Result<(), FsError> {
 }
 
 fn check_tag(key: &str, value: &str) -> Result<(), FsError> {
-    check_tag_key(key)?;
-    check_tag_value(value)?;
+    check_tag_key(key).map_err(FsError::rejected)?;
+    check_tag_value(value).map_err(FsError::rejected)?;
     Ok(())
 }
 

@@ -8,7 +8,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Fs, FsError, Ino, Kind, ROOT, require};
 use crate::clock::Timestamp;
-use crate::data::DataError;
 use crate::policy_store::{check_tag_key, check_tag_value};
 
 pub type RuleId = i64;
@@ -37,7 +36,7 @@ pub struct NewFileRule {
 pub(crate) type RuleResult = BTreeMap<String, (String, RuleId)>;
 
 fn invalid(text: impl Into<String>) -> FsError {
-    FsError::Data(DataError::Invalid(text.into()))
+    FsError::Rejected(text.into())
 }
 
 /// 一个目录上最多几条规则、一条规则最多几个扩展名：防止误操作写出巨大的规则。
@@ -107,8 +106,8 @@ pub fn parse_rule_tags(s: &str) -> Result<Vec<(String, String)>, FsError> {
             .split_once('=')
             .ok_or_else(|| invalid(format!("规则的标签要写成 键=值：{part}")))?;
         let (k, v) = (k.trim(), v.trim());
-        check_tag_key(k)?;
-        check_tag_value(v)?;
+        check_tag_key(k).map_err(FsError::rejected)?;
+        check_tag_value(v).map_err(FsError::rejected)?;
         if out.iter().any(|(x, _)| x == k) {
             return Err(invalid(format!("一条规则里键 {k} 写了两次")));
         }
@@ -143,8 +142,8 @@ pub fn check_lines(lines: &[RuleLine]) -> Result<(), FsError> {
             return Err(invalid("每条规则至少要打一个标签"));
         }
         for (i, (k, v)) in l.tags.iter().enumerate() {
-            check_tag_key(k)?;
-            check_tag_value(v)?;
+            check_tag_key(k).map_err(FsError::rejected)?;
+            check_tag_value(v).map_err(FsError::rejected)?;
             if l.tags[..i].iter().any(|(x, _)| x == k) {
                 return Err(invalid(format!("一条规则里键 {k} 写了两次")));
             }
@@ -496,7 +495,9 @@ impl Fs {
                 )
                 .optional()?;
             match row {
-                None => return Err(invalid(format!("没有编号为 {id} 的新文件规则"))),
+                None => {
+                    return Err(invalid(format!("没有编号为 {id} 的新文件规则")));
+                }
                 Some(Some(_)) => {
                     return Err(invalid("这条规则的目录还在，不是失效的规则"));
                 }

@@ -444,6 +444,7 @@ pub(crate) fn start(svc: &Services, req: &mut Request) -> R {
                 .map(Report::ApplyRules)
                 .map_err(|e| match e {
                     FsError::Data(d) => d,
+                    FsError::Rejected(m) => filestore_core::data::DataError::Invalid(m),
                     other => filestore_core::data::DataError::Meta(other.to_string()),
                 });
             events.push(match &result {

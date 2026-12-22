@@ -1199,7 +1199,6 @@ fn the_admin_context_follows_the_owner_of_the_root_directory() {
 
 #[test]
 fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
-    use crate::data::DataError;
     use crate::naming::{Entry, TagOrigin};
     let w = World::new();
     let root = Ctx::root();
@@ -1246,7 +1245,7 @@ fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
     ] {
         assert!(matches!(
             w.fs.set_tag(&root, f, k, v, XattrFlag::Any, &cli),
-            Err(FsError::Data(DataError::Invalid(_)))
+            Err(FsError::Rejected(_))
         ));
     }
     // 目录也能打标签，但不影响放置。

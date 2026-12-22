@@ -2768,3 +2768,29 @@ fn uploading_or_putting_over_a_file_keeps_its_tags_and_adds_the_missing_rule_tag
         );
     }
 }
+
+#[test]
+fn rule_and_tag_mistakes_are_400_with_the_bare_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    let post = |target: &str, body: &str| {
+        let (code, out) = http(&addr, "POST", target, &[X, form], body.as_bytes());
+        (code, String::from_utf8(out).unwrap())
+    };
+    assert_eq!(post("/api/mkdir?path=/r", "").0, 200);
+    assert_eq!(
+        http(&addr, "POST", "/api/upload?path=/r/a.ts", &[X], b"1").0,
+        200
+    );
+    // 说明里碰巧有“不存在”“已存在”也还是 400。
+    for (target, body) in [
+        ("/api/rules/set?path=/r", "extensions=.不存在.x&tags=k%3Dv"),
+        ("/api/rules/set?path=/r", "extensions=&tags=已存在%2C%3Dv"),
+        ("/api/file/tags?path=/r/a.ts", "tag=不存在%3D%0A"),
+    ] {
+        let (code, out) = post(target, body);
+        assert_eq!(code, 400, "{target} {body}: {out}");
+        assert!(!out.contains("数据层错误"), "{out}");
+    }
+}
