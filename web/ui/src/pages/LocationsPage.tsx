@@ -30,8 +30,8 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
   const policy = useLoad(getPolicy, [])
   const [allowFallback, setAllowFallback] = useState(true)
   const { state, again, stop } = useLocationPreview({ name: l.name, change: 'drain', noFallback: !allowFallback })
+  if (state == null) return null
   // 读不到放置策略时照样问，对话框里说明读不到。
-  if (state == null || (policy.data == null && policy.error == null)) return null
   return (
     <DrainDialog
       l={l}
@@ -40,6 +40,7 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
       onStop={stop}
       fallback={policy.data ? (policy.data.fallbackNamed ? namedText(policy.data.fallbackNamed) : policy.data.fallback) : null}
       fallbackMatched={policy.data?.fallbackMatched}
+      policyLoading={policy.data == null && policy.error == null}
       policyError={policy.error ?? null}
       allowFallback={allowFallback}
       onFallback={setAllowFallback}

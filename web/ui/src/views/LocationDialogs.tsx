@@ -330,7 +330,7 @@ export function EnablePreviewDialog(p: PreviewProps & { name: string; adding?: b
  * 排空：开始之前先说清搬到哪里、什么搬不走。有搬不走的仍然可以开始：能搬的先搬，排空保持未完成。
  * fallback：文件系统设置的备用存储位置（选择器的写法，或者点名的存储位置的名字）；设置了、这里又有副本时问这次排空可不可以用它，默认可以；没有设置或没有副本时不问。
  * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
- * policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
+ * policyLoading：还在读放置策略，不知道要不要问，这时还不能开始。policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
  * allowFallback、onFallback：这次排空可不可以用备用存储位置；改了要重新预览，所以由调用方拿着。
  * 还有设置点名它（l.namedBy）时先说明：用作预期位置的副本要求没有别的存储位置可选时排空完不成；onOpenPolicy 到放置策略页。
  */
@@ -338,6 +338,7 @@ export function DrainDialog(p: PreviewProps & {
   l: LocationInfo
   fallback: string | null
   fallbackMatched?: string[]
+  policyLoading?: boolean
   policyError?: string | null
   allowFallback: boolean
   onFallback: (allow: boolean) => void
@@ -354,7 +355,7 @@ export function DrainDialog(p: PreviewProps & {
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.preview.at === 'computing'} onClick={p.onConfirm}>{partly ? '先搬能搬的' : '开始排空'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.preview.at === 'computing' || p.policyLoading} onClick={p.onConfirm}>{partly ? '先搬能搬的' : '开始排空'}</button></>}
     >
       <span>
         {hasReplicas
@@ -363,6 +364,7 @@ export function DrainDialog(p: PreviewProps & {
       </span>
       {drainOfflineText(p.l) && <Note kind="warn">{drainOfflineText(p.l)}</Note>}
       <PreviewPanel state={p.preview} kind="drain" noFallback={ask && !p.allowFallback} onAgain={p.onAgain} onStop={p.onStop} />
+      {p.policyLoading && hasReplicas && <span className="muted" role="status">正在看有没有设置备用存储位置…</span>}
       {ask && unknown && <Note kind="warn">读不到放置策略，不知道有没有设置备用存储位置：{p.policyError}。下面这一项照样记下，设置了备用存储位置时按它做。</Note>}
       {ask && (
         <Check
