@@ -24,6 +24,8 @@ pub(crate) fn create_fs(
     if db.exists() {
         return Err(format!("{} 已经存在", db.display()));
     }
+    // 旁边留着 WAL：这里原来有一个元数据库，新建的会把它冲掉。
+    filestore_core::recovery::refuse_leftovers(db)?;
     if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
     }

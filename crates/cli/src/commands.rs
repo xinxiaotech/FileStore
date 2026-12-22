@@ -549,12 +549,8 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
         }
         MetadataCommand::Restore { source } => {
             let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
-            if target.exists() {
-                return Err(format!("{} 已存在，不覆盖", target.display()));
-            }
-            Meta::verify(&source).map_err(|e| format!("{}：{e}", source.display()))?;
-            let src = Meta::open(&source).map_err(|e| e.to_string())?;
-            src.backup_to(target).map_err(|e| e.to_string())?;
+            let _lock = lock_for_recovery(target)?;
+            filestore_core::recovery::restore(&source, target)?;
             println!("已从 {} 恢复到 {}", source.display(), target.display());
         }
         MetadataCommand::Snapshot { .. } => {
@@ -707,6 +703,19 @@ pub(crate) fn print_snapshots(
     Ok(())
 }
 
+/// 恢复成 `target` 期间持有常驻进程的锁：没有别的进程在用这个路径（文件被删掉了、常驻进程还
+/// 开着它的也算），恢复期间也起不来。什么也还没写时先确认这里能新建。
+fn lock_for_recovery(target: &std::path::Path) -> Result<DaemonLock, Failure> {
+    if target.exists() {
+        return Err(format!("{} 已存在，不覆盖", target.display()));
+    }
+    filestore_core::recovery::refuse_leftovers(target)?;
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
+    }
+    DaemonLock::acquire(target)
+}
+
 /// `metadata recover`：元数据库丢失时，从存储位置目录里的快照恢复成 `--db` 指定的新元数据库。
 fn recover(
     db: &Option<PathBuf>,
@@ -762,9 +771,7 @@ fn recover(
             target.display()
         ));
     }
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
-    }
+    let _lock = lock_for_recovery(target)?;
     let got = snapshot::recover(&sources, fs, target)?;
     for (name, label, why) in &got.skipped {
         println!("跳过 {label} 上的 {name}：{why}");

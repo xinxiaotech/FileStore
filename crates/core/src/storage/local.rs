@@ -140,7 +140,8 @@ mod sys {
         Ok((total, avail))
     }
 }
-use sys::{Private, device_of, sync_dir};
+pub(crate) use sys::sync_dir;
+use sys::{Private, device_of};
 
 fn default_limits() -> Limits {
     Limits {

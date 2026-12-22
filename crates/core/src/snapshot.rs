@@ -8,12 +8,13 @@
 //! - 恢复：[`scan`] 和 [`recover`] 只用存储位置的实例，不需要元数据库。
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::data::{DataError, DataLayer};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, ObservedState};
+use crate::recovery::{self, TempFile};
 use crate::storage::{ObjectStore, StorageError};
 
 const HOUR_MS: u64 = 3600 * 1000;
@@ -451,25 +452,12 @@ pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     Ok(Some(next))
 }
 
-/// 临时文件：放在元数据库旁边（同一个盘，取快照不跨盘）；内存里的元数据库放在系统的临时目录。
-fn temp_path(meta: &Meta, what: &str) -> PathBuf {
-    let tag = &crate::util::hex(&crate::util::random16())[..12];
+/// 取快照的临时文件：放在元数据库旁边（同一个盘，取快照不跨盘）；内存里的元数据库放在系统的
+/// 临时目录。
+fn temp_file(meta: &Meta) -> TempFile {
     match meta.path() {
-        Some(p) => {
-            let mut name = p.as_os_str().to_owned();
-            name.push(format!(".{what}-{tag}"));
-            PathBuf::from(name)
-        }
-        None => std::env::temp_dir().join(format!("filestore-{what}-{tag}")),
-    }
-}
-
-/// 删掉临时文件。
-struct TempFile(PathBuf);
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        Some(p) => TempFile::beside(p, "snapshot"),
+        None => TempFile::beside(&std::env::temp_dir().join("filestore"), "snapshot"),
     }
 }
 
@@ -500,7 +488,7 @@ pub fn take(
         Err(e) => return fail(report, e.to_string()),
     };
     let (keep, _) = keep(meta)?;
-    let tmp = TempFile(temp_path(meta, "snapshot"));
+    let tmp = temp_file(meta);
     if let Err(e) = meta.snapshot_to(&tmp.0) {
         return fail(report, e.to_string());
     }
@@ -736,6 +724,7 @@ pub fn recover(
     if target.exists() {
         return Err(format!("{} 已存在，不覆盖", target.display()));
     }
+    recovery::refuse_leftovers(target)?;
     let (by_fs, problems) = scan(sources);
     let found = match fs_id {
         Some(id) => by_fs
@@ -805,12 +794,7 @@ pub fn recover(
 
 /// 取回一份快照，核对之后放到 `target`（不覆盖）。
 fn fetch(store: &dyn ObjectStore, name: &SnapshotName, target: &Path) -> Result<(), String> {
-    let mut tmp_name = target.as_os_str().to_owned();
-    tmp_name.push(format!(
-        ".recover-{}",
-        &crate::util::hex(&crate::util::random16())[..12]
-    ));
-    let tmp = TempFile(PathBuf::from(tmp_name));
+    let tmp = TempFile::beside(target, "recover");
     {
         let mut out = std::fs::OpenOptions::new()
             .write(true)
@@ -841,7 +825,5 @@ fn fetch(store: &dyn ObjectStore, name: &SnapshotName, target: &Path) -> Result<
     if inside != name.fs_id {
         return Err(format!("库里记的文件系统 id 是 {inside}，和名字里的不一样"));
     }
-    // 硬链接：目标已存在时失败，不覆盖。
-    std::fs::hard_link(&tmp.0, target).map_err(|e| format!("{}：{e}", target.display()))?;
-    Ok(())
+    recovery::install(&tmp.0, target)
 }

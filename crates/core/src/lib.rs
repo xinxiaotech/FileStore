@@ -11,6 +11,7 @@ pub mod periodic;
 pub mod placement;
 pub mod policy_preview;
 pub mod policy_store;
+pub mod recovery;
 pub mod reserve;
 pub mod snapshot;
 pub mod storage;

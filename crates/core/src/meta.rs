@@ -350,6 +350,26 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     Ok(())
 }
 
+/// 把 `c` 的整个数据库拷成 `dest`（不能已存在）并做完整性检查；失败时删掉写了一半的。
+pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError> {
+    let result = (|| {
+        let mut out = Connection::open(dest)?;
+        {
+            let b = rusqlite::backup::Backup::new(c, &mut out)?;
+            b.run_to_completion(256, std::time::Duration::from_millis(0), None)?;
+        }
+        let check: String = out.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(DataError::Meta(format!("备份没有通过完整性检查：{check}")));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
+}
+
 pub struct Meta {
     conn: Mutex<Connection>,
     /// 元数据库文件的路径；内存里的是 `None`。取快照时另开只读连接要用。
@@ -483,27 +503,19 @@ impl Meta {
                 dest.display()
             )));
         }
-        let result = self.with(|c| {
-            let mut out = Connection::open(dest)?;
-            {
-                let b = rusqlite::backup::Backup::new(c, &mut out)?;
-                b.run_to_completion(256, std::time::Duration::from_millis(0), None)?;
-            }
-            let check: String = out.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-            if check != "ok" {
-                return Err(DataError::Meta(format!("备份没有通过完整性检查：{check}")));
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            let _ = std::fs::remove_file(dest);
-        }
-        result
+        self.with(|c| copy_database(c, dest))
     }
 
     /// 检查 `path` 是不是一个完整的元数据库：能打开、通过完整性检查、已经创建过文件系统。
     pub fn verify(path: &Path) -> Result<(), DataError> {
-        let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::check_connection(&Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    }
+
+    /// 同 [`Meta::verify`]，用已经打开的连接。
+    pub(crate) fn check_connection(c: &Connection) -> Result<(), DataError> {
         let check: String = c
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(|e| DataError::Meta(format!("不是有效的元数据库：{e}")))?;
