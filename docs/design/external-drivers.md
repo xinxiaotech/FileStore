@@ -102,7 +102,7 @@
 - `put` 只创建、不覆盖：id 已存在回答 `already-exists`；成功表示内容已经完整、持久、可见。没有把握就不能回答成功。失败时不留下读得到的残缺 object。同一个 id 的并发 `put` 至多一个成功。
 - `get`、`delete` 遇到没有的 id 回答 `not-found`。只有确实没有才能这样回答，访问不到不是没有：回答之前先看身份标记还在不在，不在的是整个存储位置不见了，回答 `unavailable`。
 - 只有 `init` 可以建根目录。`put` 发现根目录或者身份标记不在了就回答 `unavailable`，不能重新建一个空的：原来的目录回来时就放不回去了。
-- `uninit` 可选，只有测试命令用：标记正是 `location` 时删掉它和驱动建的空目录。
+- `uninit` 可选：标记正是 `location` 时删掉它和驱动建的空目录。测试命令清理时用；添加存储位置做到一半没有成功、标记却写下了的（例如写完没来得及回答就退出了），也用它撤掉，没有它的只能告诉用户要删什么。
 - 不认识的 `op` 回答 `unsupported`。
 
 错误类别：`not-found`、`already-exists`、`unavailable`（访问不到）、`transient`（重试可能成功，驱动自己先重试过）、`no-space`、`read-only`、`needs-attention`（要用户处理，例如登录过期）、`identity-mismatch`、`unsupported`。

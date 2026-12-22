@@ -63,7 +63,10 @@ while line := sys.stdin.buffer.readline():
         open("asked", "a").write("x")
         say(id=i, ok=True, location=open(marker).read() if os.path.exists(marker) else None)
     elif op == "init":
-        open(marker, "w").write(r["location"]); say(id=i, ok=True)
+        open(marker, "w").write(r["location"])
+        if mode.startswith("lost") and once(): os._exit(1)
+        say(id=i, ok=True)
+    elif op == "uninit" and mode != "lost-for-good": os.remove(marker); say(id=i, ok=True)
     elif op == "claim": say(id=i, ok=True)
     elif op == "put":
         if mode == "hang" and once(): time.sleep(1000)
@@ -511,6 +514,30 @@ fn the_example_driver_does_not_go_on_without_its_directory() {
     std::fs::remove_dir(&place).unwrap();
     std::fs::rename(&away, &place).unwrap();
     assert_eq!(s.get(oid(1)).unwrap(), b"x");
+}
+
+/// 写下了身份标记、没来得及回答就退出了：不能让再添加时说“已被某个文件系统使用”，又不说怎么办。
+#[test]
+fn a_marker_left_by_an_answer_that_was_lost_is_taken_back() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let meta = crate::meta::Meta::open_memory().unwrap();
+    let add = |mode: &str| {
+        let clock = crate::clock::SystemClock;
+        crate::locations::add(&meta, &r.registry, &clock, "x", "naughty", r.config(mode))
+    };
+    let marker = r.disk.join(".location");
+    let e = add("lost").unwrap_err().to_string();
+    assert!(e.contains("已经撤掉") && !marker.exists(), "{e}");
+    // 驱动撤不掉的：说清楚删什么。
+    std::fs::remove_file(r.disk.join("done")).unwrap();
+    let e = add("lost-for-good").unwrap_err().to_string();
+    let left = std::fs::read_to_string(&marker).unwrap();
+    assert!(e.contains(".location") && e.contains(&left), "{e}");
+    let e = add("lost").unwrap_err().to_string();
+    assert!(e.contains(&left), "{e}");
+    std::fs::remove_file(&marker).unwrap();
+    add("lost").unwrap();
 }
 
 #[test]

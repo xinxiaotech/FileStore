@@ -120,17 +120,17 @@ pub fn add(
     let result = (|| {
         match store.identity() {
             Ok(None) => {}
-            Ok(Some(_)) => {
-                return Err(ControlError(
-                    "这个存储位置已有身份标记，已被某个文件系统使用，拒绝添加".into(),
-                ));
+            Ok(Some(found)) => {
+                return Err(ControlError(format!(
+                    "这个存储位置已有身份标记（{found}），已被某个文件系统使用，拒绝添加"
+                )));
             }
             Err(e) => return Err(ControlError(format!("无法读取身份标记：{e}"))),
         }
         let id = LocationId(random16());
         store
             .init(id)
-            .map_err(|e| ControlError(format!("无法写入身份标记：{e}")))?;
+            .map_err(|e| take_back(store.as_ref(), id, format!("无法写入身份标记：{e}")))?;
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
@@ -138,7 +138,8 @@ pub fn add(
                 params![id.0.as_slice(), name, driver, encode(&config), now, desired_name(DesiredState::Pending)],
             )?;
             Ok(())
-        })?;
+        })
+        .map_err(|e| take_back(store.as_ref(), id, format!("没能记下这个存储位置：{e}")))?;
         Ok(LocationRecord {
             id,
             name: name.into(),
@@ -156,6 +157,38 @@ pub fn add(
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
     let _ = store.close();
     result
+}
+
+/// 添加没有成功（`why`）时标记可能已经写下了，例如驱动写完、没来得及回答就退出了。留着它，再添加时会
+/// 说已被别的文件系统使用：是刚生成的 `id` 就撤掉，撤不掉的说清楚要删什么。
+fn take_back(store: &dyn ObjectStore, id: LocationId, why: String) -> ControlError {
+    // 退出了的驱动隔一会儿才重新启动，等它。
+    let begun = std::time::Instant::now();
+    let found = loop {
+        match store.identity_from_device() {
+            Err(_) if begun.elapsed() < std::time::Duration::from_secs(10) => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            r => break r,
+        }
+    };
+    let undone = match found {
+        Ok(Some(found)) if found == id => store.claim(id).and_then(|()| store.uninit(id)),
+        Ok(_) => return ControlError(why),
+        Err(e) => {
+            return ControlError(format!(
+                "{why}。之后读不到那里（{e}），不知道标记写下了没有：再添加时如果说已有身份标记（{id}），\
+                 就是这次留下的，删掉它（一般是根目录里的 .location 文件）就能重新添加"
+            ));
+        }
+    };
+    ControlError(match undone {
+        Ok(()) => format!("{why}。写下了的身份标记已经撤掉，可以重新添加"),
+        Err(_) => format!(
+            "{why}。身份标记其实写下了，没能撤掉：再添加之前先删掉它，一般是根目录里的 .location 文件，\
+             内容是 {id}"
+        ),
+    })
 }
 
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {

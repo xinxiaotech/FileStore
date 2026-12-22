@@ -273,11 +273,6 @@ impl ExternalStore {
         };
         p.fail("测试里强行结束了它".into());
     }
-
-    /// 撤销 [`ObjectStore::init`]：只有测试命令用。
-    pub fn uninit(&self, id: LocationId) -> Result<(), StorageError> {
-        self.call("uninit", location(id), None, 0).map(drop)
-    }
 }
 
 /// 本机上交接文件出错：和存储位置无关。
@@ -602,6 +597,12 @@ impl ObjectStore for ExternalStore {
                 "驱动说写好了身份标记，读回来却不是".into(),
             )),
         }
+    }
+
+    fn uninit(&self, id: LocationId) -> Result<(), StorageError> {
+        self.call("uninit", location(id), None, 0)?;
+        self.state.lock().unwrap().claimed = None;
+        Ok(())
     }
 
     fn close(&self) -> Result<(), StorageError> {
