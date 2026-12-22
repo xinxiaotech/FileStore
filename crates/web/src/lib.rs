@@ -16,6 +16,7 @@ mod policy_api;
 mod quarantine_api;
 mod repair_api;
 pub mod rules_api;
+mod snapshot_api;
 mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo, MountStatus};
@@ -753,6 +754,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/quarantine" => quarantine_api::list(svc),
         "/api/quarantine/delete" => quarantine_api::delete(svc, req),
         "/api/repair/resume" => repair_api::resume(svc, req),
+        "/api/recovery-hold/lift" => repair_api::lift_hold(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tags" => files_api::set_tags(svc, req),
@@ -813,6 +815,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/metadata/verify" => admin_api::metadata_verify(svc, req),
         "/api/metadata/backup" => admin_api::metadata_backup(svc, req),
+        "/api/metadata/snapshots" => snapshot_api::snapshots(svc, req),
+        "/api/metadata/snapshot/settings" => snapshot_api::settings(svc, req),
         "/api/fs/name" => admin_api::fs_name(svc, req),
         "/api/stop" => admin_api::stop(svc, req),
         _ => Err((404, "not found".into())),
@@ -926,6 +930,7 @@ fn status(svc: &Services) -> Response {
                 filestore_core::meta::SCHEMA_VERSION.to_string(),
             ),
             ("backup", admin_api::backup_json(svc)),
+            ("snapshot", snapshot_api::brief_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
             ("can_stop", svc.stop.is_some().to_string()),
             // 现在被隔离、还没删除的副本数。
@@ -941,6 +946,11 @@ fn status(svc: &Services) -> Response {
             (
                 "repair_paused",
                 repair_api::paused_json(svc).unwrap_or_else(|_| "[]".into()),
+            ),
+            // 元数据库恢复之后的恢复保护；没有是 null。
+            (
+                "recovery_hold",
+                repair_api::hold_json(svc).unwrap_or_else(|_| "null".into()),
             ),
         ]),
     )

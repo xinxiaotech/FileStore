@@ -70,6 +70,7 @@ export function OverviewPage() {
       path: status.dbPath,
       size: status.dbBytes,
       backup: { last: status.backup.last },
+      snapshot: status.snapshot ? { every: status.snapshot.every || null, lastOk: status.snapshot.lastOk } : undefined,
       integrity: dbCheckText(status.dbCheck, now),
     },
     access: {

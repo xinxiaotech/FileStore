@@ -33,7 +33,7 @@ export function CreateView({ form, onForm, onCreate, pathEditable = true, busy, 
           FileStore 把几块盘、分区或网盘合成一个目录树。目录结构和文件属性保存在<b>元数据库</b>里，数据保存在你之后添加的存储位置里。
         </p>
         <div className="stack">
-          <Note kind="warn"><b>元数据库很重要。</b>没有它，存储位置里的数据无法还原成文件。它不在存储位置里，创建后请定期备份并放到别处。</Note>
+          <Note kind="warn"><b>元数据库很重要。</b>没有它，存储位置里的数据无法还原成文件。它不在存储位置里；添加存储位置之后，常驻进程会定期把它的快照放进去，丢了可以从那里恢复。如果这里原来有文件系统、是元数据库丢了，不要创建，用命令行 <span className="mono">metadata recover</span> 恢复。</Note>
           <Card>
             <div className="stack" style={{ gap: 16 }}>
               <Field label="文件系统名称" value={form.name} onChange={set?.('name')} hint="只用来显示，让你分清不同的文件系统；不影响数据。可以不填，以后再起。" />

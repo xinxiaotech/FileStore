@@ -183,8 +183,25 @@ export interface TasksData {
   quarantineTotal?: QuarantineSummary
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPause[]
+  /** 恢复保护：元数据库恢复之后还没有查完全部存储位置；没有时不给。 */
+  recoveryHold?: RecoveryHold
+  /** 整体检查正在进行或排着。 */
+  checking?: boolean
   /** 加速模式；后端还没有时不给。 */
   boost?: BoostState
   /** 孤儿与一致性检查的各类结果；后端还没有时不给。 */
   orphans?: OrphanRow[]
+}
+
+/** 恢复保护：元数据库从快照或备份恢复之后，整体检查查过全部存储位置之前，不删除任何 object 文件、不移除任何副本。 */
+export interface RecoveryHold {
+  /** 恢复的时间（毫秒）。 */
+  since: number
+  origin: 'snapshot' | 'backup'
+  /** 快照取于什么时候（毫秒）；从备份恢复的不知道，是 null。 */
+  dataAt: number | null
+  /** 恢复之后做完过的整体检查的时间；还没有做完过是 null。 */
+  checkedAt: number | null
+  /** 那次检查没查全的存储位置（没有接入、离线，或者有副本读不出来）。 */
+  missing: string[]
 }

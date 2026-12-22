@@ -928,6 +928,8 @@ mod tests {
             let store = LocalDirDriver.open(&config).unwrap();
             if first {
                 store.init(LocationId([1; 16])).unwrap();
+            } else {
+                store.claim(LocationId([1; 16])).unwrap();
             }
             let clock = ManualClock::new(Timestamp(1_000_000));
             let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =

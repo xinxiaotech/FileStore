@@ -45,6 +45,8 @@ pub struct ReconcileReport {
     pub unsatisfied: usize,
     /// 复制或检查时出错、留待下次重试的 object 数。
     pub failed: usize,
+    /// 恢复保护期间（见 [`crate::recovery`]）没有移除的多余副本数。
+    pub held: usize,
     /// 中途被取消：只调和了前 `checked` 个 object，其余的留给下一次。
     pub cancelled: bool,
 }
@@ -62,6 +64,9 @@ impl ReconcileReport {
                 "；{} 份多余的副本为保底份数留下，转成了缓存副本",
                 self.protected
             );
+        }
+        if self.held > 0 {
+            out += &format!("；{} 份多余的副本没有移除：恢复保护期间不移除", self.held);
         }
         out
     }
@@ -192,6 +197,7 @@ impl DataLayer {
                 report.fallback += r.fallback;
                 report.removed += r.removed;
                 report.protected += r.protected;
+                report.held += r.held;
                 report.unsatisfied += usize::from(r.unsatisfied);
             }
             Err(_) => report.failed += 1,
@@ -344,7 +350,10 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        if settled && all_added && !held {
+        // 恢复保护：副本表是旧的，它说多余的那份可能已经是最后一份好的。只补，不移除。
+        if !p.surplus.is_empty() && self.recovery_hold()?.is_some() {
+            report.held = p.surplus.len();
+        } else if settled && all_added && !held {
             for loc in &p.surplus {
                 // 靠别处的副本才移除这一份：先确认它们所在的存储位置现在真的还是那些存储位置。
                 // 视图里的在线可能是旧的，盘刚被换掉、还没有别的调用发现时，那里其实没有副本。
@@ -765,5 +774,6 @@ pub(crate) struct ObjectReport {
     pub fallback: usize,
     pub removed: usize,
     pub protected: usize,
+    pub held: usize,
     pub unsatisfied: bool,
 }

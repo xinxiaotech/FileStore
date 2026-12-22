@@ -8,7 +8,7 @@ import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../m
  * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
  * apply-rules（对已有文件应用新文件规则）在它的确认页里开始。
  */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot'
 
 /**
  * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，
@@ -239,3 +239,6 @@ export const getPeriodic = async () => toPeriodic(await get<ApiPeriodic>('/api/p
 /** 设置文件系统级的定期检查周期；null 是去掉设置，用内置默认。 */
 export const setPeriodic = async (setting: CheckEvery | null) =>
   toPeriodic(await post<ApiPeriodic>('/api/periodic-check', setting == null ? { builtin: true } : { every: checkEveryQuery(setting) }))
+
+/** 解除恢复保护，不等没查全的存储位置。恢复之后还没有做完过检查时服务端拒绝。 */
+export const liftRecoveryHold = () => post('/api/recovery-hold/lift')

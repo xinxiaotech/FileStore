@@ -114,6 +114,7 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
       )}
       {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐。`}</span>}
       {(p.l.quarantinedCount ?? 0) > 0 && <span className="muted">{`这里还有 ${p.l.quarantinedCount!.toLocaleString()} 份被隔离的副本：它们的记录一并丢掉，文件留在存储位置里。`}</span>}
+      <span className="muted">{SNAPSHOTS_STAY}</span>
       <label className="field">
         <span>输入名称确认</span>
         <input type="text" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={p.l.name} />
@@ -405,6 +406,9 @@ export function DrainDialog(p: {
   )
 }
 
+/** 移除之后元数据库快照也留在存储位置里：它们没有加密。 */
+const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录，没有加密，含全部文件名和目录）也留着：盘要给别人用时，先删掉它们。'
+
 /**
  * 移除（已排空，或者已下线并且这里没有副本）：输入名称确认。
  * pendingDeleteCount：这里还等着回收的文件数（已经搬走或删掉、过了宽限期才真正删除的旧文件）；还有的时候不能移除，说明原因。
@@ -419,7 +423,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       title={`移除“${p.l.name}”`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting} onClick={p.onConfirm}>移除</button></>}
     >
-      <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}</span>
+      <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
       {quarantined > 0 && (
         <Note kind="warn">
           这里还有 <b>{quarantined.toLocaleString()} 份被隔离的副本</b>（检查时发现损坏或丢失的，已经不算副本）。移除时它们的记录随之丢掉，文件留在存储位置里，之后不会再被 FileStore 列出或删除。

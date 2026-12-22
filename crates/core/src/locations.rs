@@ -556,6 +556,8 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
+    // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
+    crate::recovery::refuse_while_held(meta)?;
     let occ = occupancy(meta, name)?;
     if !force {
         if matches!(rec.desired, DesiredState::Enabled | DesiredState::ReadOnly) {
@@ -1164,7 +1166,11 @@ fn attach_one(
         .open(&rec.config)
         .map_err(|e| AttachError::Other(e.to_string()))?;
     let r = match store.identity() {
-        Ok(Some(id)) if id == rec.id => return Ok(Arc::from(store)),
+        // 身份对上了才独占、清理（接着别的盘时那里的东西一点不动）。
+        Ok(Some(id)) if id == rec.id => match store.claim(rec.id) {
+            Ok(()) => return Ok(Arc::from(store)),
+            Err(e) => AttachError::Other(e.to_string()),
+        },
         Ok(Some(other)) => AttachError::Mismatch(other),
         Ok(None) => AttachError::Other("没有身份标记，可能没有挂载".into()),
         Err(e) => AttachError::Other(e.to_string()),
@@ -1249,6 +1255,89 @@ mod tests {
         let attached = attach_all(&meta, &drivers).unwrap();
         assert_eq!(attached.stores.len(), 2);
         assert!(attached.problems.is_empty());
+    }
+
+    /// 目录里的全部东西（相对路径），用来核对什么都没多、没少。
+    fn listing(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                out.push(p.strip_prefix(dir).unwrap().display().to_string());
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// 接入时路径上是别的盘：另一个存储位置（它的 incoming/ 里可能有正在进行的写入），或者用户自己的
+    /// 目录。什么也不删、不留锁文件。
+    #[test]
+    fn attaching_with_the_wrong_disk_connected_changes_nothing_on_it() {
+        let (meta, drivers, clock) = setup();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("disk");
+        std::fs::create_dir(&path).unwrap();
+        add(&meta, &drivers, &clock, "a", "local-dir", dir_config(&path)).unwrap();
+        std::fs::rename(&path, root.path().join("mine")).unwrap();
+        for marker in [Some("ff".repeat(16)), None] {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(path.join("incoming")).unwrap();
+            if let Some(m) = &marker {
+                std::fs::write(path.join(".location"), m).unwrap();
+            }
+            std::fs::write(path.join("incoming/photo.jpg"), b"mine").unwrap();
+            let writing = format!("incoming/filestore-object.{}", "0a".repeat(16));
+            std::fs::write(path.join(writing), b"half").unwrap();
+            let before = listing(&path);
+            let attached = attach_all(&meta, &drivers).unwrap();
+            assert!(attached.stores.is_empty());
+            assert_eq!(attached.problems.len(), 1);
+            assert_eq!(listing(&path), before, "{marker:?}");
+        }
+        // 接回自己的盘：照常接入，崩溃留下的临时文件清掉。
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::rename(root.path().join("mine"), &path).unwrap();
+        let left = path.join(format!("incoming/filestore-object.{}", "0a".repeat(16)));
+        std::fs::write(&left, b"half").unwrap();
+        assert_eq!(attach_all(&meta, &drivers).unwrap().stores.len(), 1);
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn adding_a_directory_removes_nothing_from_its_incoming() {
+        let (meta, drivers, clock) = setup();
+        let writing = format!("incoming/filestore-object.{}", "0a".repeat(16));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("incoming")).unwrap();
+        std::fs::write(dir.path().join("incoming/photo.jpg"), b"mine").unwrap();
+        std::fs::write(dir.path().join(&writing), b"half").unwrap();
+        // 已经属于别的文件系统：拒绝，一点不动。
+        std::fs::write(dir.path().join(".location"), "ff".repeat(16)).unwrap();
+        let before = listing(dir.path());
+        let add_it = |name: &str| {
+            add(
+                &meta,
+                &drivers,
+                &clock,
+                name,
+                "local-dir",
+                dir_config(dir.path()),
+            )
+        };
+        assert!(add_it("a").unwrap_err().0.contains("已有身份标记"));
+        assert_eq!(listing(dir.path()), before);
+        // 用户自己的目录：能添加，原来的文件都在。
+        std::fs::remove_file(dir.path().join(".location")).unwrap();
+        add_it("a").unwrap();
+        assert!(dir.path().join("incoming/photo.jpg").exists());
+        assert!(dir.path().join(&writing).exists());
+        assert_eq!(attach_all(&meta, &drivers).unwrap().stores.len(), 1);
+        assert!(dir.path().join("incoming/photo.jpg").exists());
     }
 
     #[test]

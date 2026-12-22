@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
-import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, liftRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
@@ -9,7 +9,7 @@ import { useLoad } from '../hooks'
 import { checkEveryText, type CheckEvery } from '../model/location'
 import { summarize, type MaintainAction, type PeriodicCheckInfo, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import { navigate } from '../route'
-import { DeleteQuarantinedDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
+import { DeleteQuarantinedDialog, LiftRecoveryHoldDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
 
 /**
  * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
@@ -30,6 +30,12 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   compact: { name: '整理', desc: '看遍所有 tile，碎片化、相互遮蔽的 slice 达到触发条件的合并成完整的 object（刷出之后也会顺带整理刚写的 tile）', action: 'compact', unit: (d, t) => `已看 ${d} / ${t} 个 tile` },
   'apply-rules': { name: '对已有文件应用新文件规则', desc: '按新文件规则重算一个目录下已有的文件的标签，只改确认页里选中的；和列出时不同的文件跳过', unit: (d, t) => `已处理 ${d} / ${t} 个文件` },
+  snapshot: {
+    name: '元数据库快照',
+    desc: '取一份元数据库的一致快照，放到每个能接收新数据的存储位置，读回核对，再清理更早的快照',
+    unit: (d, t) => `已处理 ${d} / ${t} 个存储位置`,
+    auto: { name: '元数据库快照', desc: (every) => `常驻进程每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置` },
+  },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
@@ -131,6 +137,20 @@ export function TasksPage() {
   const [periodicEdit, setPeriodicEdit] = useState<{ busy?: boolean; error?: string } | null>(null)
   // 正在确认删除的被隔离的副本：选中的几份，或者全部。
   const [deleting, setDeleting] = useState<{ which: string[] | 'all'; busy?: boolean; error?: string } | null>(null)
+  // 确认解除恢复保护的对话框：开着时是它的状态。
+  const [lifting, setLifting] = useState<{ busy?: boolean; error?: string } | null>(null)
+  const confirmLift = () => {
+    setLifting({ busy: true })
+    liftRecoveryHold().then(
+      () => {
+        setLifting(null)
+        app.notify('ok', '恢复保护已解除：照常回收和移除多余的副本。')
+        app.reload()
+        events.reload()
+      },
+      (e: unknown) => setLifting({ error: `没能解除：${errorText(e)}` }),
+    )
+  }
   // 开始任务的请求发出去、还没出现在列表里的那一小会儿，按钮也不能再点。
   const [starting, setStarting] = useState<MaintainAction[]>([])
 
@@ -138,7 +158,12 @@ export function TasksPage() {
     const name = taskName(t.task, t.origin, t.target)
     if (t.interrupted) app.notify('bad', `${name}：${t.message}`)
     else if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
-    else app.notify('ok', t.cancelled ? `${name}：${t.message}` : `${name}完成。${t.message}`)
+    else if (t.task === 'snapshot' || t.task === 'apply-rules') app.notify('ok', t.message)
+    else {
+      // 有的结果自己就以任务的名字开头：前面已经写了名字，不重复。
+      const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复)：/, '$1')
+      app.notify('ok', t.cancelled ? `${name}：${result}` : `${name}完成。${result}`)
+    }
   }
   const tasks = useTasks((list) => {
     const done = list.finished.filter((t) => mine.has(t.id))
@@ -165,6 +190,8 @@ export function TasksPage() {
     // 常驻进程定期做、现在没在做的任务，各一句下次什么时候做。
     idle: (list?.scheduled ?? []).filter((s) => !list?.running.some((t) => t.task === s.task)).map((s) => `${taskName(s.task, 'auto')}：${nextRun(s, app.now)}`),
     repairPaused: (list?.repairPaused ?? []).map((p) => ({ location: p.location, missing: p.missing, corrupt: p.corrupt })),
+    recoveryHold: app.status.recoveryHold ?? undefined,
+    checking: !!list && (list.running.some((t) => t.task === 'check') || list.queued.some((t) => t.task === 'check')),
     events: events.data,
     // 读到之前（或读不到时）当作没有，不显示这一块。
     quarantined: quarantine.data?.copies ?? [],
@@ -307,6 +334,7 @@ export function TasksPage() {
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}
       onResumeRepair={onResumeRepair}
+      onLiftHold={() => setLifting({})}
       // 下面这些操作对应的区块现在都标着“未实现”或“待决定”，按钮出不来；留着是为了后端有了之后只改这里。
       onPauseAll={onPauseAll}
       onBoost={() => notImplemented('加速模式')}
@@ -321,6 +349,11 @@ export function TasksPage() {
     {periodicEdit && periodic.data && (
       <Overlay onClose={() => setPeriodicEdit(null)}>
         <PeriodicCheckDialog setting={periodic.data.setting} builtin={periodic.data.builtin} busy={periodicEdit.busy} error={periodicEdit.error} onCancel={() => setPeriodicEdit(null)} onSave={savePeriodic} />
+      </Overlay>
+    )}
+    {lifting && app.status.recoveryHold && (
+      <Overlay onClose={() => setLifting(null)}>
+        <LiftRecoveryHoldDialog missing={app.status.recoveryHold.missing} busy={lifting.busy} error={lifting.error} onCancel={() => setLifting(null)} onConfirm={confirmLift} />
       </Overlay>
     )}
     {deleting && deletingSummary && (

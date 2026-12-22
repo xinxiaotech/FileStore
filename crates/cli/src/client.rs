@@ -4,24 +4,14 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::cli::*;
-use crate::daemon::daemon_lock_path;
+use crate::daemon::held;
 use crate::{files, mounts, remote};
 
-/// 常驻进程在运行时，返回它的连接信息。靠 `.daemon` 锁判断有没有，连接信息只是线索。
+/// 常驻进程在运行时，返回它的连接信息。靠 `.daemon` 锁判断有没有，连接信息只是线索。元数据库的文件
+/// 被删掉了、常驻进程还开着它的也算。
 pub(crate) fn running_daemon(db: &std::path::Path) -> Result<Option<remote::Endpoint>, Failure> {
-    if !db.exists() {
+    if !held(db) {
         return Ok(None);
-    }
-    let Ok(f) = std::fs::File::open(daemon_lock_path(db)) else {
-        return Ok(None);
-    };
-    match f.try_lock_shared() {
-        Ok(()) => {
-            let _ = f.unlock();
-            return Ok(None);
-        }
-        Err(std::fs::TryLockError::WouldBlock) => {}
-        Err(std::fs::TryLockError::Error(_)) => return Ok(None),
     }
     // 常驻进程刚启动时连接信息可能还没写好，等一会儿。
     for _ in 0..30 {
@@ -87,6 +77,25 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
                 v.push("--no-wait".into());
             }
             v
+        }
+        Command::Metadata(MetadataCommand::Snapshot { wait }) => {
+            let mut v = vec!["metadata".to_string(), "snapshot".into()];
+            if wait.no_wait {
+                v.push("--no-wait".into());
+            }
+            v
+        }
+        Command::Metadata(MetadataCommand::Backup { dest }) => {
+            let dest = std::path::absolute(dest).map_err(|e| format!("{}：{e}", dest.display()))?;
+            vec![
+                "metadata".into(),
+                "backup".into(),
+                "--".into(),
+                dest.display().to_string(),
+            ]
+        }
+        Command::Metadata(MetadataCommand::Snapshots) => {
+            vec!["metadata".into(), "snapshots".into()]
         }
         Command::Mounts { action } => {
             let mut v = vec!["mounts".to_string()];

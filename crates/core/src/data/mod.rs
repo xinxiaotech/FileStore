@@ -12,6 +12,7 @@ mod extents;
 mod inspect;
 mod quarantine;
 mod reconcile;
+mod refind;
 mod repair;
 mod resolve;
 mod verify;
@@ -36,7 +37,7 @@ use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
 
 pub use cache::EvictReport;
-pub use check::{CheckReport, LastCheck, PeriodicDue};
+pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
 pub use compact::{CompactOutcome, CompactReport};
 pub use error::DataError;
 use extents::Extents;
@@ -784,6 +785,13 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReclaimReport, DataError> {
+        // 恢复保护期间一个文件也不删：记录留着，解除之后照常回收。
+        if self.recovery_hold()?.is_some() {
+            return Ok(ReclaimReport {
+                held: true,
+                ..Default::default()
+            });
+        }
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
             let mut stmt =
@@ -854,7 +862,27 @@ impl DataLayer {
         Ok(report)
     }
 
+    /// 元数据库是恢复出来的、恢复之后还没有查完全部存储位置时的恢复保护（见 [`crate::recovery`]）。
+    pub fn recovery_hold(&self) -> Result<Option<crate::recovery::RecoveryHold>, DataError> {
+        crate::recovery::hold(&self.meta)
+    }
+
+    /// 现在没有接入或者离线的存储位置：那里有什么不知道。
+    pub(crate) fn absent_locations(&self) -> BTreeSet<LocationId> {
+        self.view
+            .locations()
+            .into_iter()
+            .filter(|l| l.observed == ObservedState::Offline || self.store(l.id).is_none())
+            .map(|l| l.id)
+            .collect()
+    }
+
     // ---- 内部 ----
+
+    /// 一个已接入的存储位置的实例（元数据库快照要用）。
+    pub(crate) fn store_of(&self, loc: LocationId) -> Option<Arc<dyn ObjectStore>> {
+        self.store(loc)
+    }
 
     fn store(&self, loc: LocationId) -> Option<Arc<dyn ObjectStore>> {
         self.stores
@@ -1685,6 +1713,8 @@ pub struct ReclaimReport {
     pub removed: usize,
     /// 中途被取消：没处理的到期记录留在待删除表里。
     pub cancelled: bool,
+    /// 恢复保护期间（见 [`crate::recovery`]），一个也没删。
+    pub held: bool,
 }
 
 /// 一份副本：所在存储位置，以及它现在是不是带有效期的缓存副本。

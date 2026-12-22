@@ -1,4 +1,5 @@
 import type { LocationInfo } from './location'
+import type { SnapshotBrief } from './settings'
 import type { PageId } from './shell'
 
 export interface AttentionItem {
@@ -33,8 +34,8 @@ export interface OverviewData {
   locations: LocationInfo[]
   /** 各后台任务一句话的状态；后端还没有时不给。其中某一项的状态还没有时，那一项不给 value。 */
   tasks?: { label: string; value?: string }[]
-  /** size：元数据库文件的大小，取不到时为 null。lastBackup：上次备份的时间，null 是从未备份；backup 整个不给表示后端还没有记录备份时间。integrity：数据库自检的结果，后端还没有时不给。 */
-  metadata: { path: string; size: number | null; backup?: { last: number | null }; integrity?: string }
+  /** size：元数据库文件的大小，取不到时为 null。lastBackup：上次备份的时间，null 是从未备份；backup 整个不给表示后端还没有记录备份时间。snapshot：放到存储位置里的元数据库快照，读不到时不给。integrity：数据库自检的结果，后端还没有时不给。 */
+  metadata: { path: string; size: number | null; backup?: { last: number | null }; snapshot?: SnapshotBrief; integrity?: string }
   /** boost：加速模式是否开启；后端还没有时不给。 */
   access: { web: string; webdav: string | null; mountCount: number; mountHost: string; boost?: boolean }
 }

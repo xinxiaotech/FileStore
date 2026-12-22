@@ -200,6 +200,17 @@ impl ManagedStore {
         self.0.calls_done.load(Ordering::Relaxed)
     }
 
+    /// 一次读写删，做完了计进 [`Self::calls_done`]。
+    fn count<T>(
+        &self,
+        write: bool,
+        op: impl FnOnce(&dyn ObjectStore) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let r = self.0.call(write, op);
+        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
+        r
+    }
+
     /// 驱动实例的弱引用：句柄都放开之后，进行中的调用（和后台线程）结束之前它还在。
     pub fn instance(&self) -> Weak<dyn ObjectStore> {
         Arc::downgrade(&self.0.inner)
@@ -491,16 +502,14 @@ impl ObjectStore for ManagedStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let len = data.len() as u64;
         self.0.begin_put(len);
-        let r = self.0.call(true, |s| s.put(id, data));
+        let r = self.count(true, |s| s.put(id, data));
         self.0.end_put(len, &r);
-        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
         super::meter::add(len);
         r
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        let r = self.0.call(false, |s| s.get(id));
-        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
+        let r = self.count(false, |s| s.get(id));
         if let Ok(d) = &r {
             super::meter::add(d.len() as u64);
         }
@@ -508,9 +517,7 @@ impl ObjectStore for ManagedStore {
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        let r = self.0.call(false, |s| s.delete(id));
-        self.0.calls_done.fetch_add(1, Ordering::Relaxed);
-        r
+        self.count(false, |s| s.delete(id))
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
@@ -538,12 +545,45 @@ impl ObjectStore for ManagedStore {
         self.0.identity()
     }
 
+    fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+        self.0.inner.claim(expected)
+    }
+
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
         self.0.inner.init(id)
     }
 
     fn close(&self) -> Result<(), StorageError> {
         self.0.inner.close()
+    }
+
+    fn put_snapshot(
+        &self,
+        name: &str,
+        src: &mut dyn std::io::Read,
+        len: u64,
+    ) -> Result<(), StorageError> {
+        self.0.begin_put(len);
+        let r = self.count(true, |s| s.put_snapshot(name, src, len));
+        self.0.end_put(len, &r);
+        super::meter::add(len);
+        r
+    }
+
+    fn get_snapshot(&self, name: &str, dst: &mut dyn std::io::Write) -> Result<u64, StorageError> {
+        let r = self.count(false, |s| s.get_snapshot(name, dst));
+        if let Ok(n) = &r {
+            super::meter::add(*n);
+        }
+        r
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<String>, StorageError> {
+        self.count(false, |s| s.list_snapshots())
+    }
+
+    fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
+        self.count(false, |s| s.delete_snapshot(name))
     }
 }
 
