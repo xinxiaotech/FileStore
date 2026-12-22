@@ -161,7 +161,7 @@ impl ExternalStore {
     fn restart(&self, claimed: Option<LocationId>) -> Result<Opened, StorageError> {
         let o = start(&self.driver, &self.config)?;
         if let Some(id) = claimed {
-            let again = identity_of(&self.driver, &o.process).and_then(|found| {
+            let again = identity_of(&self.driver, &o.process, true).and_then(|found| {
                 if found != Some(id) {
                     return Err(StorageError::IdentityMismatch);
                 }
@@ -297,8 +297,24 @@ fn request(
     max_body: u64,
 ) -> Result<Reply, StorageError> {
     let t = &driver.timing;
-    let limit = if op == "open" { t.open } else { t.silent };
-    p.call(op, fields, body, max_body, limit, t.total)
+    let limits = match op {
+        "open" => (t.open, t.open),
+        "claim" => (t.silent, t.claim),
+        _ => (t.silent, t.total),
+    };
+    request_within(driver, p, op, fields, (body, max_body), limits)
+}
+
+/// 同 [`request`]，时限由调用者给：（多久没有消息，总共多久）。
+fn request_within(
+    driver: &ExternalDriver,
+    p: &Process,
+    op: &str,
+    fields: Map<String, Value>,
+    (body, max_body): (Option<Vec<u8>>, u64),
+    (silent, total): (Duration, Duration),
+) -> Result<Reply, StorageError> {
+    p.call(op, fields, body, max_body, silent, total)
         .map_err(|e| match e {
             CallError::Refused { class, message } => refused(op, &class, message),
             CallError::Gone(why) => {
@@ -411,8 +427,16 @@ fn start(driver: &Arc<ExternalDriver>, config: &Config) -> Result<Opened, Storag
     opened
 }
 
-fn identity_of(driver: &ExternalDriver, p: &Process) -> Result<Option<LocationId>, StorageError> {
-    let r = request(driver, p, "identity", Map::new(), None, 0)?;
+/// 读身份标记。`probing`：还没有接入，等得短一些。
+fn identity_of(
+    driver: &ExternalDriver,
+    p: &Process,
+    probing: bool,
+) -> Result<Option<LocationId>, StorageError> {
+    let t = &driver.timing;
+    let total = if probing { t.probe } else { t.total };
+    let limits = (t.silent.min(total), total);
+    let r = request_within(driver, p, "identity", Map::new(), (None, 0), limits)?;
     match r.fields.get("location") {
         Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => LocationId::parse(s)
@@ -495,7 +519,10 @@ impl ObjectStore for ExternalStore {
     }
 
     fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
-        let r = self.process().and_then(|p| identity_of(&self.driver, &p));
+        let probing = self.state.lock().unwrap().claimed.is_none();
+        let r = self
+            .process()
+            .and_then(|p| identity_of(&self.driver, &p, probing));
         let mut recent = self.recent.lock().unwrap();
         match &r {
             Ok(Some(id)) => recent.identity = Some((Instant::now(), *id)),

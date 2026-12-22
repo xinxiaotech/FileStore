@@ -68,7 +68,7 @@ while line := sys.stdin.buffer.readline():
         if mode == "forever" and once():
             while True: say(id=i, progress=True); time.sleep(0.02)
         if mode == "late":
-            for _ in range(15): say(id=i, progress=True); time.sleep(0.1)
+            for _ in range(35): say(id=i, progress=True); time.sleep(0.1)
         if mode == "nonsense": say(id=i, error="not-found"); continue
         if mode == "leaks":
             print("token is " + secret, file=sys.stderr, flush=True)
@@ -95,9 +95,11 @@ struct Rig {
 
 fn timing() -> Timing {
     Timing {
-        open: Duration::from_secs(5),
-        silent: Duration::from_millis(700),
-        total: Duration::from_secs(3),
+        open: Duration::from_secs(20),
+        silent: Duration::from_millis(2500),
+        total: Duration::from_secs(6),
+        probe: Duration::from_secs(10),
+        claim: Duration::from_secs(10),
         stop: Duration::from_secs(1),
         pause: Duration::from_millis(50),
         pause_max: Duration::from_millis(400),
@@ -287,7 +289,7 @@ fn a_driver_that_hangs_dies_or_talks_nonsense_fails_the_call_and_is_started_agai
         let s = r.ready(mode);
         let begun = Instant::now();
         transient(s.put(oid(1), b"x").map(|()| Vec::new()));
-        assert!(begun.elapsed() < Duration::from_secs(5), "{mode}");
+        assert!(begun.elapsed() < Duration::from_secs(12), "{mode}");
         recovers(mode, || s.put(oid(2), b"y"));
         assert_eq!(s.get(oid(2)).unwrap(), b"y", "{mode}");
         assert_eq!(r.started(), 2, "{mode}");
@@ -312,18 +314,20 @@ fn a_driver_that_hangs_dies_or_talks_nonsense_fails_the_call_and_is_started_agai
 #[test]
 fn a_driver_that_does_not_open_properly_is_refused_with_the_reason() {
     let Some(python) = python() else { return };
-    let mut r = naughty(python);
-    r.registry.timing.open = Duration::from_millis(800);
     for (mode, why) in [
         ("no-open", "没有回应"),
         ("version", "协议版本是 2"),
         ("small", "太小"),
         ("dies", "cannot find the cloud"),
     ] {
+        let mut r = naughty(python);
+        if mode == "no-open" {
+            r.registry.timing.open = Duration::from_millis(800);
+        }
         let begun = Instant::now();
         let e = r.open(mode).err().unwrap().to_string();
         assert!(e.contains(why), "{mode}：{e}");
-        assert!(begun.elapsed() < Duration::from_secs(8), "{mode}");
+        assert!(begun.elapsed() < Duration::from_secs(25), "{mode}");
         let noted = r.registry.get("naughty").unwrap().last_error.unwrap();
         assert!(noted.0.contains(why), "{mode}：{}", noted.0);
     }
@@ -341,7 +345,7 @@ fn an_error_that_makes_no_sense_is_only_a_temporary_failure() {
 fn a_call_that_reports_progress_is_waited_for_and_a_slow_one_does_not_hold_up_others() {
     let Some(python) = python() else { return };
     let r = naughty(python);
-    // 一共 1.5 秒，超过“没有回应”的 0.7 秒。
+    // 一共 3.5 秒，超过“没有回应”的 2.5 秒。
     r.ready("late").put(oid(1), b"x").unwrap();
 
     let mut r = naughty(python);

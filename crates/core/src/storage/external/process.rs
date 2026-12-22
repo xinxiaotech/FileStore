@@ -24,6 +24,10 @@ pub struct Timing {
     pub silent: Duration,
     /// 一个请求总共最多多久。
     pub total: Duration,
+    /// 接入之前读身份标记最多多久：启动时大家都在等它。这时没有别的调用，结束它不耽误什么。
+    pub probe: Duration,
+    /// 接入最多多久。
+    pub claim: Duration,
     /// 停止时等它自己退出多久。
     pub stop: Duration,
     /// 意外退出之后，第一次隔多久再启动，每次加倍，最多到 `pause_max`。
@@ -34,9 +38,11 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            open: Duration::from_secs(30),
+            open: Duration::from_secs(60),
             silent: Duration::from_secs(60),
             total: Duration::from_secs(30 * 60),
+            probe: Duration::from_secs(30),
+            claim: Duration::from_secs(2 * 60),
             stop: Duration::from_secs(8),
             pause: Duration::from_secs(1),
             pause_max: Duration::from_secs(60),
@@ -260,12 +266,14 @@ impl Process {
             let now = Instant::now();
             let deadline = (slot.heard + limit).min(begun + total);
             if now >= deadline {
+                let heard = slot.heard > begun;
                 s.slots.remove(&id);
                 drop(s);
-                let why = if now >= begun + total {
-                    format!("{op} 用了 {} 秒还没有做完", total.as_secs())
+                let after = now.duration_since(begun).as_secs_f32().ceil();
+                let why = if heard && now >= begun + total {
+                    format!("{op} 用了 {after} 秒还没有做完")
                 } else {
-                    format!("{op} 过了 {} 秒没有回应", limit.as_secs_f32().round())
+                    format!("{op} 过了 {after} 秒没有回应")
                 };
                 self.fail(why.clone());
                 return Err(CallError::Gone(why));
@@ -431,11 +439,11 @@ impl Process {
         self.state.lock().unwrap().died_at
     }
 
-    /// 为什么没了。标准错误里最后说的话多半是真正的原因。
+    /// 为什么没了。自己退出的，标准错误里最后说的话多半是真正的原因。
     pub fn why(&self) -> Option<String> {
         let why = self.state.lock().unwrap().dead.clone()?;
         let said = self.last_stderr.lock().unwrap().clone();
-        Some(if said.is_empty() {
+        Some(if said.is_empty() || !why.starts_with("它退出了") {
             why
         } else {
             format!("{why}（它最后说：{said}）")
