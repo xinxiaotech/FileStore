@@ -47,7 +47,7 @@ fn put(db: &Path, path: &str, data: &[u8]) {
 }
 
 /// 测试自己起的常驻进程。丢掉时强杀，当作断电。
-struct Serve(Child);
+struct Serve(Child, String);
 
 impl Serve {
     fn start(db: &Path) -> Serve {
@@ -59,7 +59,7 @@ impl Serve {
             .unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let mut seen = String::new();
-        loop {
+        let addr = loop {
             let Some(Ok(l)) = lines.next() else {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -67,12 +67,45 @@ impl Serve {
             };
             seen += &l;
             seen.push('\n');
-            if l.contains("网页界面：http://") {
-                break;
+            if let Some(a) = l.split("网页界面：http://").nth(1) {
+                break a.trim_end_matches('/').to_string();
             }
-        }
+        };
         std::thread::spawn(move || lines.for_each(drop));
-        Serve(child)
+        Serve(child, addr)
+    }
+}
+
+impl Serve {
+    /// 请求网页接口，返回状态码和正文。
+    fn http(&self, method: &str, target: &str) -> (u16, String) {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(&self.1).unwrap();
+        write!(
+            s,
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nX-Requested-With: filestore\r\nContent-Length: 0\r\n\r\n",
+            self.1
+        )
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let code = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = raw.split_once("\r\n\r\n").unwrap().1.to_string();
+        (code, body)
+    }
+
+    /// 等到整体状态里的恢复保护让 `done` 满意，返回它（JSON 原文）。
+    fn wait_hold(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
+        let start = std::time::Instant::now();
+        loop {
+            let (_, body) = self.http("GET", "/api/status");
+            let hold = body.split("\"recovery_hold\":").nth(1).unwrap().to_string();
+            if done(&hold) {
+                return hold;
+            }
+            assert!(start.elapsed().as_secs() < 60, "等待超时：{what}：{hold}");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
 }
 
@@ -407,4 +440,139 @@ fn a_database_deleted_under_a_running_serve_is_saved_through_it() {
     ok(&r.db, &["metadata", "restore", bak.to_str().unwrap()]);
     assert_eq!(r.cat("/b.txt"), b"later");
     ok(&r.db, &["maintain", "check"]);
+}
+
+/// 从最难的情形恢复，一步步照 README 做：旧的 WAL 还在、副本在快照之后搬过家、快照里记着的待删除
+/// 指着后来成了唯一一份的文件、有一个存储位置一开始没接上。
+#[cfg(target_os = "linux")]
+#[test]
+fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
+    let r = Rig::new(4);
+    let set = |i: usize, desired: &str| {
+        ok(
+            &r.db,
+            &["location", "set", &format!("d{i}"), "--desired", desired],
+        );
+    };
+    // 只让第 i 个接收新数据；`from` 给了时先排空它、搬过去。
+    let only =
+        |i: usize| (1..=4).for_each(|n| set(n, if n == i { "enabled" } else { "read-only" }));
+    let object_in = |i: usize, data: &[u8]| {
+        contents(&r.disk(i).join("object"))
+            .into_iter()
+            .find(|(p, c)| p.is_file() && c == data)
+            .map(|(p, _)| p)
+    };
+    let move_to = |from: usize, to: usize| {
+        only(to);
+        set(from, "drained");
+        ok(&r.db, &["maintain", "reconcile"]);
+        set(from, "read-only");
+    };
+    // back.txt 先在 d1，搬到 d2：d1 上那份等着删除。
+    only(1);
+    put(&r.db, "/back.txt", b"back");
+    move_to(1, 2);
+    only(4);
+    put(&r.db, "/moved.txt", b"moved");
+    only(1);
+    put(&r.db, "/stay.txt", b"stay");
+    ok(&r.db, &["metadata", "snapshot"]);
+    // 快照之后：back.txt 搬回 d1，moved.txt 搬到 d3，原来的文件都回收了；又写了一个新文件。
+    move_to(2, 1);
+    std::fs::remove_file(object_in(2, b"back").unwrap()).unwrap();
+    move_to(4, 3);
+    std::fs::remove_file(object_in(4, b"moved").unwrap()).unwrap();
+    only(1);
+    put(&r.db, "/after.txt", b"after");
+    // 常驻进程被强杀，元数据库丢了，WAL 还在；d3 的盘没接上。
+    let s = Serve::start(&r.db);
+    ok(&r.db, &["file", "mkdir", "/later"]);
+    drop(s);
+    std::fs::remove_file(&r.db).unwrap();
+    let away = r.dir.path().join("d3-away");
+    std::fs::rename(r.disk(3), &away).unwrap();
+    let objects = |disks: &[&Path]| -> Vec<PathBuf> {
+        disks
+            .iter()
+            .flat_map(|d| contents(&d.join("object")).into_keys())
+            .filter(|p| p.is_file())
+            .collect()
+    };
+    let (d1, d2, d4) = (r.disk(1), r.disk(2), r.disk(4));
+    let here = [d1.as_path(), &d2, &d4];
+    let before = objects(&here);
+
+    // 第 0 步没做：拒绝；做了之后恢复成。
+    let o = r.recover(&[1, 2, 4], &[]);
+    assert!(
+        !o.status.success() && text(&o).contains("fs.db-wal"),
+        "{}",
+        text(&o)
+    );
+    assert!(!r.db.exists());
+    for f in ["-wal", "-shm"] {
+        std::fs::rename(r.beside(f), r.dir.path().join(format!("old.db{f}"))).unwrap();
+    }
+    let o = r.recover(&[1, 2, 4], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("没有给出 d3"), "{}", text(&o));
+
+    // 启动之后自己检查：找回 d1 上的 back.txt；d3 没接上，保护还在，moved.txt 不说丢失。
+    let s = Serve::start(&r.db);
+    let hold = s.wait_hold("第一次检查做完", |h| {
+        h.contains("\"missing\":[\"d3\"]")
+    });
+    assert!(hold.contains("\"origin\":\"snapshot\""), "{hold}");
+    assert_eq!(r.cat("/stay.txt"), b"stay");
+    assert_eq!(r.cat("/back.txt"), b"back");
+    fails(&r.db, &["file", "cat", "/moved.txt"]);
+    fails(&r.db, &["file", "cat", "/after.txt"]);
+    let tasks = ok(&r.db, &["maintain", "tasks"]);
+    assert!(tasks.contains("可能在没查到的存储位置上"), "{tasks}");
+    assert!(
+        !tasks.contains("没有好副本，数据已丢失") && tasks.contains("恢复保护："),
+        "{tasks}"
+    );
+    assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
+    let now = objects(&here);
+    assert!(before.iter().all(|p| now.contains(p)), "一个文件也没有删");
+    s.interrupt();
+
+    // 接上 d3，重新启动：再检查一次，全部认回，保护解除。
+    std::fs::rename(&away, r.disk(3)).unwrap();
+    let s = Serve::start(&r.db);
+    s.wait_hold("保护解除", |h| h.starts_with("null"));
+    assert_eq!(r.cat("/moved.txt"), b"moved");
+    assert_eq!(r.cat("/back.txt"), b"back");
+    assert_eq!(r.cat("/stay.txt"), b"stay");
+    let out = ok(&r.db, &["maintain", "check"]);
+    assert!(out.contains("数据已丢失的 object 0"), "{out}");
+    s.interrupt();
+}
+
+/// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复保护。
+#[test]
+fn the_hold_is_lifted_from_the_web_only_after_a_check() {
+    let r = Rig::new(2);
+    put(&r.db, "/a.txt", b"hello");
+    ok(&r.db, &["metadata", "snapshot"]);
+    std::fs::rename(&r.db, r.dir.path().join("old.db")).unwrap();
+    std::fs::rename(r.disk(2), r.dir.path().join("dead")).unwrap();
+    assert!(r.recover(&[1], &[]).status.success());
+    let s = Serve::start(&r.db);
+    // 刚启动，检查还没做完：不能解除。
+    let (code, body) = s.http("POST", "/api/recovery-hold/lift");
+    assert_eq!(code, 409, "{body}");
+    s.wait_hold("检查做完", |h| h.contains("\"missing\":[\"d2\"]"));
+    assert_eq!(s.http("GET", "/api/recovery-hold/lift").0, 405);
+    assert!(fails(&r.db, &["maintain", "lift-recovery-hold"]).contains("--yes"));
+    let (code, body) = s.http("POST", "/api/recovery-hold/lift");
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        s.http("GET", "/api/status")
+            .1
+            .contains("\"recovery_hold\":null")
+    );
+    assert_eq!(s.http("POST", "/api/recovery-hold/lift").0, 409);
 }
