@@ -2631,3 +2631,21 @@ fn an_apply_plan_starts_only_once_even_when_two_starts_overlap() {
     }
     assert_eq!(tasks.matches("对 /r 应用新文件规则").count(), 1, "{tasks}");
 }
+
+#[test]
+fn applying_rules_cannot_be_started_as_a_generic_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    for target in [
+        "/api/tasks/start?task=apply-rules",
+        "/api/maintain?task=apply-rules",
+    ] {
+        let (code, out) = http(&addr, "POST", target, &[X], b"");
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(code, 400, "{target}: {out}");
+        assert!(out.contains("/api/rules/apply/plan"), "{out}");
+    }
+    // 拒绝的请求不留失败的任务记录。
+    let tasks = String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
+    assert!(!tasks.contains("apply-rules"), "{tasks}");
+}
