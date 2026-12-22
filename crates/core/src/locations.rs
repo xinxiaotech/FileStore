@@ -733,7 +733,7 @@ impl LiveLocations {
 
     /// 上线：重新接入这个存储位置并核对身份标记，一致才交给数据层使用。
     ///
-    /// 已经接入、在线、期望状态不是下线的，什么也不做。离线的（判定离线，或者启动时、上次上线
+    /// 已经接入、在线（重新读一次身份标记确认）、期望状态不是下线的，什么也不做。离线的（判定离线，或者启动时、上次上线
     /// 时没接入）先关掉原来的实例再重新接入；期望状态是下线的，接入成功后回到下线之前的期望状态
     /// （启用或只读）。接入失败时
     /// 它保持离线（没有接入），原因留给视图。
@@ -756,8 +756,9 @@ impl LiveLocations {
             .iter()
             .find(|(i, _)| *i == rec.id)
             .map(|(_, m)| m.clone());
+        // 记着在线的也重新读一次标记：盘可能刚被换掉，还没有别的调用发现。
         if rec.desired != DesiredState::Offline
-            && current.as_ref().is_some_and(|m| m.health().online())
+            && current.as_ref().is_some_and(|m| m.identity().is_ok())
         {
             return Ok(BroughtOnline::Already);
         }
@@ -920,7 +921,7 @@ enum AttachError {
 impl fmt::Display for AttachError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Mismatch(other) => write!(f, "身份不符：标记是 {}", hex(&other.0)),
+            Self::Mismatch(other) => write!(f, "身份标记不符：标记是 {}", hex(&other.0)),
             Self::Other(m) => write!(f, "{m}"),
         }
     }
@@ -1384,10 +1385,23 @@ mod tests {
         drivers: Vec<Arc<dyn Driver>>,
         live: Arc<LiveLocations>,
         layer: crate::data::DataLayer,
+        policy: Arc<SharedPolicy>,
+    }
+
+    /// 测试中途可以改的策略。
+    struct SharedPolicy(std::sync::Mutex<crate::placement::Policy>);
+
+    impl crate::placement::PolicyProvider for SharedPolicy {
+        fn policy_of(
+            &self,
+            _: crate::data::BlobId,
+        ) -> Result<crate::placement::Policy, crate::data::DataError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
     }
 
     fn rig() -> Rig {
-        use crate::placement::{FixedPolicy, Policy, ReplicaRequirementClause, Selector};
+        use crate::placement::{Policy, ReplicaRequirementClause, Selector};
         let mem = Arc::new(crate::storage::memory::MemoryDriver::new());
         let drivers: Vec<Arc<dyn Driver>> = vec![mem.clone()];
         let meta = Arc::new(Meta::open_memory().unwrap());
@@ -1406,6 +1420,9 @@ mod tests {
         }
         let mut attached = attach_all(&meta, &drivers).unwrap();
         let live = Arc::new(LiveLocations::new(meta.clone(), &attached));
+        let policy = Arc::new(SharedPolicy(std::sync::Mutex::new(Policy::new(vec![
+            ReplicaRequirementClause::n_of(2, Selector::any()),
+        ]))));
         let layer = crate::data::DataLayer::new(
             meta.clone(),
             std::mem::take(&mut attached.stores),
@@ -1413,9 +1430,7 @@ mod tests {
             crate::data::Options::default(),
         )
         .unwrap()
-        .with_policy(Arc::new(FixedPolicy(Policy::new(vec![
-            ReplicaRequirementClause::n_of(2, Selector::any()),
-        ]))))
+        .with_policy(policy.clone())
         .with_locations(live.clone());
         Rig {
             meta,
@@ -1423,6 +1438,7 @@ mod tests {
             drivers,
             live,
             layer,
+            policy,
         }
     }
 
@@ -1501,6 +1517,53 @@ mod tests {
             r.live.bring_online(&r.layer, &r.drivers, "a"),
             Ok(BroughtOnline::Already)
         );
+    }
+
+    #[test]
+    fn a_disk_swapped_under_its_directory_is_offline_at_once_and_does_not_count_as_a_copy() {
+        use crate::placement::{ReplicaRequirementClause, Selector};
+        let r = rig();
+        r.write_file();
+        assert_eq!((r.objects_on("a"), r.objects_on("b")), (1, 1));
+        let (ida, idb) = (r.id("a"), r.id("b"));
+        // a 的盘被换掉，目录还在；此后还没有人访问过它。要求降到一份，a、b 里有一份多余。
+        r.mem.control("a").unwrap().swap_identity(None);
+        r.policy.0.lock().unwrap().expected_placement =
+            vec![ReplicaRequirementClause::n_of(1, Selector::any())];
+        let _ = r.layer.reconcile();
+        let left: i64 = r
+            .meta
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM replica WHERE location_id=?1",
+                    params![idb.0.as_slice()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(left, 1, "b 上的是唯一读得到的一份，不能当多余的移除");
+        // 一次调用就看出来了：马上离线，说明原因，不等连续失败。
+        assert_eq!(r.observed("a"), ObservedState::Offline);
+        let error = r.store("a").health().last_error().unwrap();
+        assert!(error.message.contains("身份标记不符"), "{error:?}");
+        // 换回原来的盘也不自己回来，要上线。
+        r.mem.control("a").unwrap().swap_identity(Some(ida));
+        assert!(r.store("a").stat().is_err());
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online(DesiredState::Enabled))
+        );
+    }
+
+    #[test]
+    fn bringing_online_a_location_whose_disk_was_just_swapped_does_not_say_it_is_online() {
+        let r = rig();
+        // 没有任何调用发现它被换掉了，记着的还是在线。
+        r.mem.control("a").unwrap().swap_identity(Some(r.id("b")));
+        assert_eq!(r.observed("a"), ObservedState::Online);
+        let err = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
+        assert!(matches!(err, OnlineError::Mismatch { .. }), "{err}");
+        assert_eq!(r.observed("a"), ObservedState::Offline);
     }
 
     #[test]

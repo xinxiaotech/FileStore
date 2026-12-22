@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use super::{
@@ -78,6 +78,12 @@ impl Control {
     /// 让整块盘变成只读：写入类调用返回“只读”。
     pub fn set_read_only(&self, read_only: bool) {
         self.disk.lock().read_only = read_only;
+    }
+
+    /// 换掉目录里的盘：身份标记变成 `id`（`None` 是没有标记的空目录），已经接入的实例之后的
+    /// 调用返回“身份不符”，和本地目录驱动发现设备变了一样。换回原来的标记就又能用了。
+    pub fn swap_identity(&self, id: Option<LocationId>) {
+        self.disk.lock().identity = id;
     }
 
     /// 给每次调用增加固定延迟。
@@ -231,6 +237,8 @@ impl Driver for MemoryDriver {
 pub struct MemoryStore {
     disk: Arc<Disk>,
     closed: AtomicBool,
+    /// 第一次读到（或写下）的身份标记，之后的调用都和它核对。
+    expected: OnceLock<LocationId>,
 }
 
 impl MemoryStore {
@@ -245,6 +253,7 @@ impl MemoryStore {
         Self {
             disk,
             closed: AtomicBool::new(false),
+            expected: OnceLock::new(),
         }
     }
 
@@ -265,6 +274,9 @@ impl MemoryStore {
         }
         if st.offline {
             return Err(StorageError::Unavailable);
+        }
+        if self.expected.get().is_some_and(|e| st.identity != Some(*e)) {
+            return Err(StorageError::IdentityMismatch);
         }
         if let Some(err) = st.failures.get_mut(&op).and_then(VecDeque::pop_front) {
             return Err(err);
@@ -331,7 +343,11 @@ impl ObjectStore for MemoryStore {
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        Ok(self.enter(Op::Identity)?.identity)
+        let id = self.enter(Op::Identity)?.identity;
+        if let Some(id) = id {
+            let _ = self.expected.set(id);
+        }
+        Ok(id)
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
@@ -343,6 +359,7 @@ impl ObjectStore for MemoryStore {
             return Err(StorageError::AlreadyExists);
         }
         st.identity = Some(id);
+        let _ = self.expected.set(id);
         Ok(())
     }
 

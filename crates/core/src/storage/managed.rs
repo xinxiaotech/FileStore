@@ -2,6 +2,8 @@
 //!
 //! 驱动的调用是阻塞的、没法中途取消，所以不做抢占式超时：调用多久都等它返回，
 //! 但连续失败达到阈值后这个存储位置记为离线，之后的调用立刻失败，不再拖住调用者。
+//! 读到的身份标记不是这个存储位置的（盘被拔掉或换掉、目录还在）时不用等连续失败，马上离线：
+//! 那里的东西不能当成它的。
 //! 离线是这个实例的终点：它不会自己回到在线。后台的探测只核对身份标记，记下它又能访问了；
 //! 用户上线时由存储位置管理关掉这个实例，重新接入一个新的（见 `locations`）。
 
@@ -247,6 +249,14 @@ impl ManagedStore {
                     h.reachable = false;
                 }
             }
+            // 目录里现在是别的盘，或者没有挂载：一次就够判定，不是会过去的错误。
+            Err(e @ StorageError::IdentityMismatch) => {
+                h.last_error = Some(failed(e, false));
+                if h.offline_since.is_none() {
+                    h.offline_since = Some(Instant::now());
+                    h.reachable = false;
+                }
+            }
             Err(e @ (StorageError::NoSpace | StorageError::ReadOnly)) => {
                 h.last_error = Some(failed(e, true));
             }
@@ -292,8 +302,13 @@ impl ObjectStore for ManagedStore {
         self.inner.capabilities()
     }
 
+    /// 重新读身份标记并和记录的 id 核对：不是它自己的（包括没有标记）就马上离线，返回
+    /// “身份不符”；已经离线的立刻失败。
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        self.inner.identity()
+        self.call(false, |s| match s.identity()? {
+            Some(id) if id == self.id => Ok(Some(id)),
+            _ => Err(StorageError::IdentityMismatch),
+        })
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
@@ -344,6 +359,24 @@ mod tests {
         assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
         assert_eq!(c.object_count(), 0);
         assert!(!m.health().online());
+    }
+
+    #[test]
+    fn a_foreign_identity_marker_marks_it_offline_at_once() {
+        for found in [None, Some(LocationId([9; 16]))] {
+            let (m, c) = managed(ManagedOptions::default());
+            assert_eq!(m.identity(), Ok(Some(ID)));
+            c.swap_identity(found);
+            assert_eq!(m.put(oid(1), b"x"), Err(StorageError::IdentityMismatch));
+            assert!(!m.health().online());
+            assert!(!m.health().last_error().unwrap().resolved);
+            // 换回来了：不再放行，只记下又能访问了。
+            c.swap_identity(Some(ID));
+            assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
+            assert_eq!(c.object_count(), 0);
+            m.probe();
+            assert!(m.health().reachable());
+        }
     }
 
     #[test]

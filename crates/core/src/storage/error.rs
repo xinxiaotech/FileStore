@@ -33,7 +33,10 @@ impl fmt::Display for StorageError {
             Self::NoSpace => write!(f, "空间不足"),
             Self::ReadOnly => write!(f, "只读"),
             Self::NeedsAttention(m) => write!(f, "需要处理：{m}"),
-            Self::IdentityMismatch => write!(f, "身份不符"),
+            Self::IdentityMismatch => write!(
+                f,
+                "身份标记不符：目录里现在不是这个存储位置（盘被拔掉、换掉，或者没有挂载）"
+            ),
             Self::Unsupported => write!(f, "不支持"),
         }
     }
