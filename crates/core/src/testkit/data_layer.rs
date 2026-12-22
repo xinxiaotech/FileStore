@@ -799,22 +799,21 @@ mod tests {
         let env = Env::with_compact_threshold(usize::MAX);
         let id = env.layer.create().unwrap();
         env.layer.write_at(id, 0, &[5; 60]).unwrap();
-        env.control().set_delay(Duration::from_millis(40));
+        // 刷出的写停在存储位置上，直到删除返回之后才放行：删除要是等刷出，就永远等不到。
+        // 用一个很宽的上限只是为了不让失败的测试挂住，不是判断快慢。
+        env.control().hold(Op::Put);
         let layer = &env.layer;
         std::thread::scope(|s| {
             let flush = s.spawn(|| layer.flush(id));
-            std::thread::sleep(Duration::from_millis(80));
-            let start = std::time::Instant::now();
-            layer.delete(id).unwrap();
-            assert!(
-                start.elapsed() < Duration::from_millis(200),
-                "delete 等了 {:?}",
-                start.elapsed()
-            );
+            env.control().wait_held(1);
+            let (done, deleted) = std::sync::mpsc::channel();
+            s.spawn(move || done.send(layer.delete(id)).unwrap());
+            let result = deleted.recv_timeout(Duration::from_secs(60));
+            env.control().release(Op::Put);
+            assert_eq!(result.expect("刷出的写停住时，删除没有返回"), Ok(()));
             // 进行中的刷出提交时发现 blob 已经不存在，放弃。
             assert_eq!(flush.join().unwrap(), Err(DataError::BlobNotFound));
         });
-        env.control().set_delay(Duration::ZERO);
         assert_eq!(env.layer.length(id), Err(DataError::BlobNotFound));
         env.reclaim_everything();
         env.check_no_leaks().unwrap();
