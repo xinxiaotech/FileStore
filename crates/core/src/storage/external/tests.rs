@@ -26,6 +26,8 @@ fn python() -> Option<&'static str> {
 /// 捣乱的驱动：身份标记和 object 放在目录里，按配置项 `mode` 在某一步出错。
 const NAUGHTY: &str = r#"
 import json, os, subprocess, sys, time
+import helper
+open("cwd", "w").close()
 out = sys.stdout.buffer
 mode = root = secret = None
 held = None
@@ -122,6 +124,7 @@ fn rig(id: &str, manifest: &str, program: &str) -> Rig {
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("driver.json"), manifest).unwrap();
     std::fs::write(own.join("driver.py"), program).unwrap();
+    std::fs::write(own.join("helper.py"), "").unwrap();
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
     let mut registry = Registry::new(Ok(dir.path().join("config")));
@@ -135,7 +138,7 @@ fn rig(id: &str, manifest: &str, program: &str) -> Rig {
 
 fn naughty(python: &str) -> Rig {
     let manifest = format!(
-        r#"{{"id":"naughty","name":"捣乱的","version":"1","protocol":1,"command":["{python}","driver.py"],
+        r#"{{"id":"naughty","name":"捣乱的","version":"1","protocol":1,"command":["{python}","{{dir}}/driver.py"],
         "settings":[{{"key":"path","kind":"path","required":true}},{{"key":"mode","kind":"text"}},
         {{"key":"token","kind":"secret"}}]}}"#
     );
@@ -251,19 +254,28 @@ fn nothing_runs_before_it_was_enabled_or_after_it_changed() {
     r.enable("naughty");
     let s = r.ready("ok");
     assert_eq!(r.started(), 1);
+    // 用了自己目录里的模块、往当前目录写了东西，都不算程序变了。
+    assert_eq!(
+        r.registry.get("naughty").unwrap().state,
+        DriverState::Enabled
+    );
+    let base = r.registry.base.clone().unwrap();
+    assert!(base.join("driver-state/naughty/cwd").exists());
     // 程序变了：列表里看得出来，正在运行的照常，重新启动时拒绝。
     let program = r.registry.dir().unwrap().join("naughty/driver.py");
     let old = std::fs::read(&program).unwrap();
     let seen = r.registry.get("naughty").unwrap().fingerprint.unwrap();
     std::fs::write(&program, [&old[..], b"# new\n"].concat()).unwrap();
+    std::fs::write(program.with_file_name("extra"), "").unwrap();
     let state = r.registry.get("naughty").unwrap().state;
-    assert_eq!(state, DriverState::Changed);
-    assert!(why(&r).contains("重新启用"));
+    let what = "（改了 driver.py，多了 extra）";
+    assert_eq!(state, DriverState::Changed(what.into()));
+    assert!(why(&r).contains("重新启用") && why(&r).contains(what));
     assert_eq!(s.identity(), Ok(Some(ID)));
     s.crash();
     std::thread::sleep(Duration::from_millis(100));
     match s.identity() {
-        Err(StorageError::NeedsAttention(e)) => assert!(e.contains("重新启用"), "{e}"),
+        Err(StorageError::NeedsAttention(e)) => assert!(e.contains(what), "{e}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(r.started(), 1);

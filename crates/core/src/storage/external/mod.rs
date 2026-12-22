@@ -23,6 +23,8 @@ use super::{
 
 const ENABLED_FILE: &str = "enabled-drivers.txt";
 const HEADER: &str = "filestore-drivers 1";
+/// 启用时每个文件的指纹，一个驱动一个文件；只用来说明后来变的是哪个。
+const FILES_DIR: &str = "enabled-driver-files";
 
 /// 驱动最近一次出错：说明和时间（自 UNIX 纪元起的毫秒数）。按驱动目录记在内存里。
 static LAST_ERROR: Mutex<BTreeMap<PathBuf, (String, u64)>> = Mutex::new(BTreeMap::new());
@@ -45,13 +47,14 @@ impl ExternalDriver {
         if enabled(&self.base)?.get(id) != Some(&self.fingerprint) {
             return Err(not_enabled(id));
         }
-        if fingerprint::of(&self.dir)? != self.fingerprint {
-            return Err(changed(id));
+        let now = fingerprint::of(&self.dir)?;
+        if now.hash != self.fingerprint {
+            return Err(changed(id, &what_changed(&self.base, id, &now)));
         }
         Ok(())
     }
 
-    /// 给驱动放临时文件和小的状态的目录。
+    /// 给驱动放临时文件和小的状态的目录，也是它的当前目录。
     fn state_dir(&self) -> Result<PathBuf, String> {
         let dir = self.base.join("driver-state").join(&self.manifest.id);
         let mut b = std::fs::DirBuilder::new();
@@ -86,10 +89,27 @@ fn not_enabled(id: &str) -> String {
     )
 }
 
-fn changed(id: &str) -> String {
+fn changed(id: &str, what: &str) -> String {
     format!(
-        "驱动 {id} 的程序和启用时不一样了，没有运行它；是你更新的就用 filestore driver enable {id} 重新启用"
+        "驱动 {id} 的程序和启用时不一样了{what}，没有运行它；是你更新的就用 filestore driver enable {id} 重新启用"
     )
+}
+
+/// 启用之后变了什么，写在括号里；启用时没有记下的说不出来，是空的。
+fn what_changed(base: &Path, id: &str, now: &fingerprint::Print) -> String {
+    let text = std::fs::read_to_string(base.join(FILES_DIR).join(id)).unwrap_or_default();
+    let then: BTreeMap<String, String> = text
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(print, path)| (path.to_string(), print.to_string()))
+        .collect();
+    if then.is_empty() {
+        return String::new();
+    }
+    match fingerprint::difference(&then, &now.files) {
+        d if d.is_empty() => d,
+        d => format!("（{d}）"),
+    }
 }
 
 impl Driver for ExternalDriver {
@@ -130,8 +150,8 @@ pub enum DriverState {
     Enabled,
     /// 没有启用过，或者停用了。
     Disabled,
-    /// 启用之后程序变了，要重新启用。
-    Changed,
+    /// 启用之后程序变了，要重新启用；带着变的是哪些文件，说不出来时是空的。
+    Changed(String),
     /// 用不了：说明文件不对、不支持这个平台、目录里有不能有的东西。
     Broken(String),
 }
@@ -141,7 +161,7 @@ impl DriverState {
         match self {
             Self::Enabled => "enabled",
             Self::Disabled => "disabled",
-            Self::Changed => "changed",
+            Self::Changed(_) => "changed",
             Self::Broken(_) => "broken",
         }
     }
@@ -161,7 +181,7 @@ pub struct Installed {
     pub last_error: Option<(String, u64)>,
 }
 
-type Scanned = (Vec<fingerprint::Entry>, String);
+type Scanned = (Vec<fingerprint::Entry>, fingerprint::Print);
 
 /// 驱动管理：内置的和这台机器上装着的驱动。
 pub struct Registry {
@@ -231,8 +251,11 @@ impl Registry {
             (Ok(m), Ok(now)) => match m.program(&dir) {
                 Err(e) => DriverState::Broken(e),
                 Ok(_) => match enabled.get(&id) {
-                    Some(then) if then == now => DriverState::Enabled,
-                    Some(_) => DriverState::Changed,
+                    Some(then) if *then == now.hash => DriverState::Enabled,
+                    Some(_) => {
+                        let base = self.base.as_deref().unwrap_or(Path::new(""));
+                        DriverState::Changed(what_changed(base, &id, now))
+                    }
                     None => DriverState::Disabled,
                 },
             },
@@ -240,14 +263,14 @@ impl Registry {
         Installed {
             last_error: LAST_ERROR.lock().unwrap().get(&dir).cloned(),
             manifest: manifest.ok(),
-            fingerprint: print.ok(),
+            fingerprint: print.ok().map(|p| p.hash),
             state,
             id,
             dir,
         }
     }
 
-    fn fingerprint(&self, dir: &Path, id: &str) -> Result<String, String> {
+    fn fingerprint(&self, dir: &Path, id: &str) -> Result<fingerprint::Print, String> {
         let now = fingerprint::scan(dir)?;
         if let Some((then, print)) = self.known.lock().unwrap().get(id)
             && *then == now
@@ -269,9 +292,15 @@ impl Registry {
             return Err(format!("驱动 {id} 用不了：{why}"));
         }
         // 重新读一遍内容，不用记着的。
-        if fingerprint::of(&d.dir)? != seen {
+        let now = fingerprint::of(&d.dir)?;
+        if now.hash != seen {
             return Err(format!("驱动 {id} 的程序刚刚又变了，没有启用；请重新查看"));
         }
+        // 只用来以后说明变了什么：写不下来不妨碍启用。
+        let list = self.base.as_deref().map_err(Clone::clone)?.join(FILES_DIR);
+        let lines = (now.files.iter()).map(|(path, print)| format!("{print} {path}\n"));
+        let _ = std::fs::create_dir_all(&list)
+            .and_then(|()| std::fs::write(list.join(id), lines.collect::<String>()));
         self.update(|e| {
             e.insert(id.to_string(), seen.to_string());
         })
@@ -332,7 +361,7 @@ impl Registry {
         match d.state {
             DriverState::Enabled => {}
             DriverState::Disabled => return Err(not_enabled(id)),
-            DriverState::Changed => return Err(changed(id)),
+            DriverState::Changed(what) => return Err(changed(id, &what)),
             DriverState::Broken(why) => return Err(format!("驱动 {id} 用不了：{why}")),
         }
         let mut given = self.given.lock().unwrap();

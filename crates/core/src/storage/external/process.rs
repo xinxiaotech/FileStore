@@ -148,6 +148,8 @@ impl Process {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(dir)
+            // Python 会把编译好的模块写在程序旁边，也就是驱动目录里：下次启动就算程序变了。
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

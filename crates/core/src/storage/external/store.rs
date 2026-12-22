@@ -370,8 +370,8 @@ fn start(driver: &Arc<ExternalDriver>, config: &Config) -> Result<Opened, Storag
     let process = Process::spawn(
         &driver.manifest.id,
         &program,
-        args,
-        &driver.dir,
+        &args,
+        &state_dir,
         driver.manifest.secrets(config),
     )
     .map_err(StorageError::NeedsAttention)?;

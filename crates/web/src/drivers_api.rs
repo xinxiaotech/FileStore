@@ -58,6 +58,7 @@ fn external_json(d: &Installed, used_by: String) -> String {
     let text = |f: fn(&Manifest) -> &str| m.map_or("null".into(), |m| json::string(f(m)));
     let problem = match &d.state {
         DriverState::Broken(why) => json::string(why),
+        DriverState::Changed(what) => json::string(&format!("程序和启用时不一样了{what}")),
         _ => "null".into(),
     };
     json::object(&[

@@ -264,13 +264,22 @@ impl Manifest {
         })
     }
 
-    /// 要运行的程序：驱动目录里有这个文件就用它，否则到系统的程序搜索路径里找。
-    pub fn program(&self, dir: &Path) -> Result<(PathBuf, &[String]), String> {
+    /// 要运行的程序：驱动目录里有这个文件就用它，否则到系统的程序搜索路径里找。参数里的 `{dir}`
+    /// 换成驱动目录：驱动不在自己的目录里运行，免得往里写了东西、下次就算程序变了。
+    pub fn program(&self, dir: &Path) -> Result<(PathBuf, Vec<String>), String> {
         let c = self
             .command
             .as_deref()
             .ok_or_else(|| format!("这个驱动不支持这个平台（{}）", std::env::consts::OS))?;
         let (program, args) = c.split_first().ok_or("command 是空的")?;
+        let lost = args.iter().find(|a| !a.is_empty() && dir.join(a).is_file());
+        if let Some(a) = lost.filter(|a| !Path::new(a).is_absolute()) {
+            return Err(format!(
+                "command 的参数 {a} 是驱动目录里的文件，要写成 {{dir}}/{a}：驱动不在自己的目录里运行"
+            ));
+        }
+        let shown = dir.to_str().ok_or("驱动目录的路径不是有效的 UTF-8")?;
+        let args = args.iter().map(|a| a.replace("{dir}", shown)).collect();
         let own = dir.join(program);
         if own.is_file() {
             return Ok((own, args));

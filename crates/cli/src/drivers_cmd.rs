@@ -106,7 +106,7 @@ fn state_text(d: &Installed) -> String {
     match &d.state {
         DriverState::Enabled => "已启用".into(),
         DriverState::Disabled => "没有启用".into(),
-        DriverState::Changed => "程序和启用时不一样了，要重新启用".into(),
+        DriverState::Changed(what) => format!("程序和启用时不一样了{what}，要重新启用"),
         DriverState::Broken(why) => format!("用不了：{why}"),
     }
 }
@@ -182,7 +182,7 @@ fn enable(id: &str, yes: bool) -> Result<(), Failure> {
             return Ok(());
         }
         DriverState::Broken(_) => return Err(format!("驱动 {id} {}", state_text(&d))),
-        DriverState::Changed => println!("驱动 {id} 的程序和上次启用时不一样了。"),
+        DriverState::Changed(what) => println!("驱动 {id} 的程序和上次启用时不一样了{what}。"),
         DriverState::Disabled => {}
     }
     println!("驱动：{} {}（{id}）", m.name, m.version);

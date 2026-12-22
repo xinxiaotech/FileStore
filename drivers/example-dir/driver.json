@@ -5,9 +5,9 @@
   "protocol": 1,
   "description": "给写驱动的人看的例子：用 Python 把 object 存成一个目录里的文件。存数据请用内置的 local-dir",
   "command": {
-    "linux": ["python3", "driver.py"],
-    "macos": ["python3", "driver.py"],
-    "windows": ["python", "driver.py"]
+    "linux": ["python3", "{dir}/driver.py"],
+    "macos": ["python3", "{dir}/driver.py"],
+    "windows": ["python", "{dir}/driver.py"]
   },
   "settings": [
     {
