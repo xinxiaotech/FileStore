@@ -229,12 +229,17 @@ impl Mounts {
                 auto: true,
                 this_run_only: false,
             };
+            let shown = record.mountpoint.display().to_string();
+            if sys::clear_dead(&record.mountpoint) {
+                said.push(format!(
+                    "上次没有正常退出，{shown} 上留着断开的旧挂载，已经撤掉"
+                ));
+            }
             let attached = if sys::SUPPORTED {
                 self.attach(&record)
             } else {
                 Err(sys::UNSUPPORTED.to_string())
             };
-            let shown = record.mountpoint.display().to_string();
             let (handle, failure) = match attached {
                 Ok(h) => {
                     said.push(format!("已自动挂载 {shown}"));
@@ -307,6 +312,7 @@ impl Mounts {
 
     /// 照记录挂上：挂载点要可用，子目录要还在。
     fn attach(&self, r: &Record) -> Result<sys::Handle, String> {
+        sys::clear_dead(&r.mountpoint);
         sys::check_mountpoint(&r.mountpoint)?;
         let ino = resolve(&self.fs, &Ctx::root(), &r.subtree)?;
         if self.fs.getattr(ino).map_err(|e| e.to_string())?.kind != Kind::Dir {
@@ -700,6 +706,12 @@ mod sys {
         std::path::absolute(p).map_err(|e| e.to_string())
     }
 
+    /// 撤掉这里留着的、本程序的断开的旧挂载（上次被强杀时留下的），返回撤掉了没有。撤不掉时不报错，
+    /// 接下来的检查会说明挂载点用不了。
+    pub fn clear_dead(p: &Path) -> bool {
+        filestore_fuse::detach_dead(p).unwrap_or(false)
+    }
+
     pub fn check_mountpoint(p: &Path) -> Result<(), String> {
         match std::fs::metadata(p) {
             Ok(m) if m.is_dir() => {}
@@ -811,6 +823,11 @@ mod sys {
         }
     }
 
+    /// 进程没了，WinFsp 的驱动会自己撤掉挂载，没有断开的留下。
+    pub fn clear_dead(_: &Path) -> bool {
+        false
+    }
+
     /// WinFsp 的挂载点是一个还不存在的盘符或目录。
     pub fn check_mountpoint(p: &Path) -> Result<(), String> {
         if root_of(p).exists() {
@@ -893,6 +910,9 @@ mod sys {
 
     pub fn normalize(p: &Path) -> Result<PathBuf, String> {
         Ok(p.to_path_buf())
+    }
+    pub fn clear_dead(_: &Path) -> bool {
+        false
     }
     pub fn check_mountpoint(_: &Path) -> Result<(), String> {
         Ok(())

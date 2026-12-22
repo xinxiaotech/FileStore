@@ -57,11 +57,13 @@ fn mount(db: &Path, mnt: &Path) -> Stop {
 }
 
 fn is_mounted(mnt: &Path) -> bool {
+    // 路径里的空格在挂载表里写成 `\040`。
+    let mnt = mnt.to_str().unwrap().replace(' ', "\\040");
     std::fs::read_to_string("/proc/self/mountinfo")
         .map(|s| {
             // 有权限直接挂载时（以 root 运行）类型只写 `fuse`。
             s.lines().any(|l| {
-                l.contains(mnt.to_str().unwrap())
+                l.contains(&mnt)
                     && (l.contains("fuse.filestore") || l.contains(" - fuse filestore "))
             })
         })
@@ -2258,4 +2260,104 @@ fn deleting_and_creating_while_listing_skips_nothing() {
     }
     std::fs::remove_dir_all(&d).unwrap();
     unmount(&mnt, child);
+}
+
+#[test]
+fn a_dead_mount_left_by_a_killed_service_is_replaced_at_the_next_start() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    let (m, n) = (dir.path().join("a b"), dir.path().join("n"));
+    let (db, other) = (dir.path().join("fs.db"), dir.path().join("other.db"));
+    for d in [&m, &n] {
+        std::fs::create_dir(d).unwrap();
+    }
+    for d in [&db, &other] {
+        create_fs(d, &[]);
+        cli(d, &["file", "mkdir", "/inside"]);
+    }
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .env("FILESTORE_CONFIG_DIR", &conf)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let serve = || {
+        let child = Stop(
+            Command::new(env!("CARGO_BIN_EXE_filestore"))
+                .arg("--db")
+                .arg(&db)
+                .args(["serve", "--listen", "127.0.0.1:0"])
+                .env("FILESTORE_CONFIG_DIR", &conf)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_until("常驻进程起来", || {
+            dir.path().join("fs.db.daemon.addr").exists()
+        });
+        child
+    };
+    // 被强杀的进程来不及卸载：挂载点还在，访问它报“没有连接”。
+    let kill = |mut child: Stop| {
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        std::fs::remove_file(dir.path().join("fs.db.daemon.addr")).unwrap();
+        let e = std::fs::read_dir(&m).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTCONN), "{e}");
+    };
+    let paths = [&m, &n].map(|p| p.to_str().unwrap());
+    let child = serve();
+    for p in paths {
+        run(&["mount", p, "--auto-mount"]);
+    }
+    assert!(m.join("inside").exists());
+    kill(child);
+
+    // 其中一个断开之后被撤掉，换上了别的文件系统：不是断开的，不能动它。
+    let st = Command::new("fusermount3")
+        .args(["-u", "-z"])
+        .arg(&n)
+        .status();
+    assert!(st.unwrap().success());
+    let foreign = mount(&other, &n);
+
+    let child = serve();
+    wait_until("重新挂上", || m.join("inside").exists());
+    let listed = run(&["mounts"]);
+    let line = |p: &str| {
+        listed
+            .lines()
+            .find(|l| l.starts_with(p))
+            .unwrap()
+            .to_string()
+    };
+    assert!(line(paths[0]).contains("  已挂载"), "{listed}");
+    assert!(line(paths[1]).contains("  没有挂上"), "{listed}");
+    let mounts_at = |p: &Path| {
+        // 路径里的空格在挂载表里写成 `\040`。
+        let p = p.to_str().unwrap().replace(' ', "\\040");
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        table
+            .lines()
+            .filter(|l| l.split(' ').nth(4) == Some(&p))
+            .count()
+    };
+    assert_eq!((mounts_at(&m), mounts_at(&n)), (1, 1));
+    unmount(&n, foreign);
+
+    // 断开的挂载点上，用户自己再挂载也一样。
+    kill(child);
+    let child = mount(&db, &m);
+    wait_until("换掉断开的", || m.join("inside").exists());
+    assert_eq!(mounts_at(&m), 1);
+    unmount(&m, child);
 }

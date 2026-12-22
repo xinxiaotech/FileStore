@@ -1121,6 +1121,50 @@ pub fn is_mounted(mountpoint: &Path) -> bool {
     }
 }
 
+/// 挂载它的进程已经没了（被强杀、断电之外的崩溃），挂载点还留着、访问它只会报“没有连接”的，撤掉它，
+/// 返回撤掉了没有。只撤本程序的：系统的挂载表里这个路径最上面的是本程序的挂载，**并且**已经断开；
+/// 别的程序的、还有进程在服务的，都不动。
+pub fn detach_dead(mountpoint: &Path) -> std::io::Result<bool> {
+    // 断开的挂载点自己可能解析不了，上一级可以。
+    let path = std::fs::canonicalize(mountpoint).or_else(|e| {
+        match (mountpoint.parent(), mountpoint.file_name()) {
+            (Some(dir), Some(name)) => Ok(std::fs::canonicalize(dir)?.join(name)),
+            _ => Err(e),
+        }
+    })?;
+    #[cfg(target_os = "linux")]
+    let (dead, lazily) = ([libc::ENOTCONN].as_slice(), ["-u", "-z"].as_slice());
+    #[cfg(target_os = "macos")]
+    let (dead, lazily) = ([libc::ENOTCONN, libc::ENXIO].as_slice(), ["-f"].as_slice());
+    let is_dead = || {
+        std::fs::read_dir(&path)
+            .err()
+            .and_then(|e| e.raw_os_error())
+            .is_some_and(|n| dead.contains(&n))
+    };
+    // 上几次都没有正常退出时可能叠着几层。
+    let mut done = false;
+    for _ in 0..16 {
+        if !(is_dead() && is_ours(&path)) {
+            break;
+        }
+        umount_command(&path, lazily, Duration::from_secs(5))?;
+        done = true;
+    }
+    Ok(done)
+}
+
+/// 这个路径上最上面的是不是本程序的挂载。不访问这个路径本身。
+fn is_ours(path: &Path) -> bool {
+    let id = mount_id(path);
+    // macOS 上的标识就是挂载的来源，任何 FUSE 文件系统都有。
+    if cfg!(target_os = "macos") {
+        id.as_deref() == Some("filestore")
+    } else {
+        id.is_some()
+    }
+}
+
 /// 这个路径上现在最上面的挂载的标识；不是本程序的挂载时是 `None`。不访问这个路径本身。
 #[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Option<String> {
