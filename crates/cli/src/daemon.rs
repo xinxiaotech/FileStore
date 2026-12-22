@@ -161,7 +161,7 @@ pub(crate) fn start_daemon(
 ) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
     let lock = DaemonLock::acquire(&o.db_path)?;
-    filestore_core::recovery::clean_leftovers(&o.db_path);
+    filestore_core::recovery::clean_leftovers(&o.db_path, None);
     let snapshots = match filestore_core::snapshot::every(&o.meta) {
         Ok((filestore_core::snapshot::Every::Off, _)) => {
             "快照设成了不定期做，只在手动时做：filestore metadata snapshot".to_string()

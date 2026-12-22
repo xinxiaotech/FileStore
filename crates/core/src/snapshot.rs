@@ -536,8 +536,8 @@ fn dir_of(path: &Path) -> &Path {
 /// 临时目录。
 fn temp_file(meta: &Meta) -> TempFile {
     match meta.path() {
-        Some(p) if dir_of(p).is_dir() => TempFile::beside(p, "snapshot"),
-        _ => TempFile::beside(&std::env::temp_dir().join("filestore"), "snapshot"),
+        Some(p) if dir_of(p).is_dir() => TempFile::beside(p, recovery::SNAPSHOT),
+        _ => TempFile::beside(&std::env::temp_dir().join("filestore"), recovery::SNAPSHOT),
     }
 }
 
@@ -1036,7 +1036,7 @@ fn fetch(
     target: &Path,
 ) -> Result<(), Refused> {
     use Refused::{Bad, Newer, Target};
-    let tmp = TempFile::beside(target, "recover");
+    let tmp = TempFile::beside(target, recovery::RECOVER);
     let at = |e: std::io::Error| Target(format!("{}：{e}", tmp.0.display()));
     {
         let file = std::fs::OpenOptions::new()

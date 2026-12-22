@@ -48,20 +48,28 @@ pub fn refuse_leftovers(target: &Path) -> Result<(), String> {
     ))
 }
 
-/// 恢复用的临时文件：放在目标旁边（同一个盘），丢掉时连同 SQLite 在它旁边放的文件一起删。
+/// 取快照和恢复用的临时文件的名字里，元数据库的名字后面的一段。之后是用途和 32 个十六进制字符：
+/// 用户给自己的备份起名（日期最常见）不会碰巧是这个样子，清理时才认得准。
+const TEMP: &str = ".filestore-tmp-";
+/// 临时文件的用途：取快照的拷贝、恢复到一半的元数据库。
+pub(crate) const SNAPSHOT: &str = "snapshot";
+pub(crate) const RECOVER: &str = "recover";
+
+/// 取快照和恢复用的临时文件：放在元数据库旁边（同一个盘），丢掉时连同 SQLite 在它旁边放的文件一起删。
 pub(crate) struct TempFile(pub PathBuf);
 
 impl TempFile {
-    /// `<beside>.<what>-<随机数>`。
+    /// `<beside>.filestore-tmp-<what>-<32 个十六进制字符>`；`what` 是 [`SNAPSHOT`] 或 [`RECOVER`]。
     pub(crate) fn beside(path: &Path, what: &str) -> TempFile {
-        let tag = &crate::util::hex(&crate::util::random16())[..12];
-        TempFile(beside(path, &format!(".{what}-{tag}")))
+        let tag = crate::util::hex(&crate::util::random16());
+        TempFile(beside(path, &format!("{TEMP}{what}-{tag}")))
     }
 }
 
 /// 清掉崩溃时留在元数据库 `db` 旁边的、取快照和恢复用的临时文件（和 SQLite 在它们旁边放的），返回
-/// 清掉的个数。只认自己起的名字。只能在独占着常驻进程的锁时调用：没有别的进程正在用它们。
-pub fn clean_leftovers(db: &Path) -> usize {
+/// 清掉的个数。只认自己起的名字；`source` 是用户给出的、接下来要从它恢复的文件，再像也不清。只能在
+/// 独占着常驻进程的锁时调用：没有别的进程正在用它们。
+pub fn clean_leftovers(db: &Path, source: Option<&Path>) -> usize {
     let dir = db.parent().filter(|p| !p.as_os_str().is_empty());
     let (Some(name), Ok(entries)) = (
         db.file_name().and_then(|n| n.to_str()),
@@ -69,30 +77,34 @@ pub fn clean_leftovers(db: &Path) -> usize {
     ) else {
         return 0;
     };
+    let source = source.and_then(|s| std::fs::canonicalize(s).ok());
     entries
         .flatten()
         .filter(|e| {
-            e.file_name().to_str().is_some_and(|n| is_leftover(name, n))
-                && std::fs::remove_file(e.path()).is_ok()
+            let n = e.file_name();
+            let Some(base) = n.to_str().and_then(|n| leftover(name, n)) else {
+                return false;
+            };
+            // 来源旁边 SQLite 的文件（WAL 里可能有数据）和它自己一样留着。
+            let is_source = source.is_some()
+                && std::fs::canonicalize(e.path().with_file_name(base)).ok() == source;
+            !is_source && std::fs::remove_file(e.path()).is_ok()
         })
         .count()
 }
 
-fn is_leftover(db: &str, name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(db).and_then(|r| r.strip_prefix('.')) else {
-        return false;
-    };
-    let Some(tag) = ["snapshot-", "recover-"]
+/// `name` 是不是元数据库 `db` 的临时文件，或者 SQLite 在临时文件旁边放的；是的话返回那个临时文件的
+/// 名字。
+fn leftover<'a>(db: &str, name: &'a str) -> Option<&'a str> {
+    let base = SIDECARS
         .iter()
-        .find_map(|p| rest.strip_prefix(p))
-    else {
-        return false;
-    };
-    let tag = SIDECARS
-        .iter()
-        .find_map(|s| tag.strip_suffix(s))
-        .unwrap_or(tag);
-    tag.len() == 12 && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        .find_map(|s| name.strip_suffix(s))
+        .unwrap_or(name);
+    let (what, tag) = base.strip_prefix(db)?.strip_prefix(TEMP)?.split_once('-')?;
+    let ours = matches!(what, SNAPSHOT | RECOVER)
+        && tag.len() == 32
+        && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    ours.then_some(base)
 }
 
 impl Drop for TempFile {
@@ -152,7 +164,7 @@ pub fn restore(source: &Path, target: &Path) -> Result<(), String> {
     if version > SCHEMA_VERSION {
         return Err(at(source, newer_schema(version)));
     }
-    let tmp = TempFile::beside(target, "recover");
+    let tmp = TempFile::beside(target, RECOVER);
     crate::meta::copy_database(&c, &tmp.0).map_err(|e| at(&tmp.0, e))?;
     drop(c);
     prepare(&tmp.0, Origin::Backup, None, 0).map_err(|e| at(source, e))?;
@@ -464,25 +476,37 @@ mod tests {
     #[test]
     fn only_our_own_leftovers_are_cleaned() {
         let dir = tempfile::tempdir().unwrap();
+        let hex = "0123456789abcdef".repeat(2);
         let ours = [
-            "fs.db.snapshot-0123456789ab",
-            "fs.db.snapshot-0123456789ab-journal",
-            "fs.db.recover-ba9876543210",
-            "fs.db.recover-ba9876543210-wal",
+            format!("fs.db.filestore-tmp-snapshot-{hex}"),
+            format!("fs.db.filestore-tmp-snapshot-{hex}-journal"),
+            format!("fs.db.filestore-tmp-recover-{hex}"),
+            format!("fs.db.filestore-tmp-recover-{hex}-wal"),
+            format!("fs.db.filestore-tmp-recover-{hex}-shm"),
         ];
         let theirs = [
-            "fs.db",
-            "fs.db-wal",
-            "fs.db.daemon",
-            "fs.db.snapshot-mine",
-            "fs.db.snapshot-0123456789ab.bak",
-            "fs.db.snapshot-0123456789AB",
-            "other.db.snapshot-0123456789ab",
+            "fs.db".to_string(),
+            "fs.db-wal".into(),
+            "fs.db.daemon".into(),
+            // 日期起的名字。
+            "fs.db.snapshot-202612220614".into(),
+            "fs.db.recover-202612220614".into(),
+            "fs.db.snapshot-20261222".into(),
+            "fs.db.filestore-tmp-snapshot-202612220614".into(),
+            format!("fs.db.snapshot-{hex}"),
+            format!("fs.db.filestore-tmp-backup-{hex}"),
+            format!("fs.db.filestore-tmp-snapshot-{hex}.bak"),
+            format!("fs.db.filestore-tmp-snapshot-{}", hex.to_uppercase()),
+            format!("other.db.filestore-tmp-snapshot-{hex}"),
         ];
         for n in ours.iter().chain(&theirs) {
             std::fs::write(dir.path().join(n), b"x").unwrap();
         }
-        assert_eq!(clean_leftovers(&dir.path().join("fs.db")), ours.len());
+        // 正要从它恢复的那一份和它的 WAL 不清。
+        let (db, source) = (dir.path().join("fs.db"), dir.path().join(&ours[2]));
+        assert_eq!(clean_leftovers(&db, Some(&source)), 2);
+        assert!(ours[2..].iter().all(|n| dir.path().join(n).exists()));
+        assert_eq!(clean_leftovers(&db, None), 3);
         assert!(ours.iter().all(|n| !dir.path().join(n).exists()));
         assert!(theirs.iter().all(|n| dir.path().join(n).exists()));
     }

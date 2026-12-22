@@ -88,7 +88,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         && db.exists()
         && let Ok(_lock) = DaemonLock::acquire(db)
     {
-        filestore_core::recovery::clean_leftovers(db);
+        filestore_core::recovery::clean_leftovers(db, None);
     }
     let _guard = match &cli.db {
         Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
@@ -556,7 +556,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
         }
         MetadataCommand::Restore { source } => {
             let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
-            let _lock = lock_for_recovery(target)?;
+            let _lock = lock_for_recovery(target, Some(&source))?;
             filestore_core::recovery::restore(&source, target)?;
             println!("已从 {} 恢复到 {}", source.display(), target.display());
             println!("{}", next_steps(target));
@@ -740,7 +740,11 @@ pub(crate) fn backup(
 
 /// 恢复成 `target` 期间持有常驻进程的锁：没有别的进程在用这个路径（文件被删掉了、常驻进程还
 /// 开着它的也算），恢复期间也起不来。什么也还没写时先确认这里能新建。
-fn lock_for_recovery(target: &std::path::Path) -> Result<DaemonLock, Failure> {
+/// `source` 是要从它恢复的备份：清理以前留下的临时文件时不动它。
+fn lock_for_recovery(
+    target: &std::path::Path,
+    source: Option<&std::path::Path>,
+) -> Result<DaemonLock, Failure> {
     if target.exists() {
         return Err(format!("{} 已存在，不覆盖", target.display()));
     }
@@ -753,7 +757,7 @@ fn lock_for_recovery(target: &std::path::Path) -> Result<DaemonLock, Failure> {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
     }
     let lock = DaemonLock::acquire(target)?;
-    filestore_core::recovery::clean_leftovers(target);
+    filestore_core::recovery::clean_leftovers(target, source);
     Ok(lock)
 }
 
@@ -820,7 +824,7 @@ fn recover(
             target.display()
         ));
     }
-    let _lock = lock_for_recovery(target)?;
+    let _lock = lock_for_recovery(target, None)?;
     let got = snapshot::recover(&sources, fs, pick, target)?;
     for (name, label, why) in &got.skipped {
         println!("跳过 {label} 上的 {name}：{why}");

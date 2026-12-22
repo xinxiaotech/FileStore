@@ -576,3 +576,54 @@ fn the_hold_is_lifted_from_the_web_only_after_a_check() {
     );
     assert_eq!(s.http("POST", "/api/recovery-hold/lift").0, 409);
 }
+
+/// 用户自己起的名字（日期最常见）和程序的临时文件再像也不删：取快照、启动、从快照恢复、从备份恢复
+/// 都不动它们；从程序自己留下的临时文件恢复时，也不先把它清掉。
+#[test]
+fn files_the_user_named_are_never_cleaned_up() {
+    let r = Rig::new(1);
+    put(&r.db, "/a.txt", b"hello");
+    let mine = [".snapshot-202612220614", ".recover-202612220614"].map(|s| r.beside(s));
+    for m in &mine {
+        ok(&r.db, &["metadata", "backup", m.to_str().unwrap()]);
+    }
+    let kept = |what: &str| {
+        for m in &mine {
+            assert!(m.exists(), "{what} 删掉了 {}", m.display());
+        }
+    };
+    let left = |kind: &str| r.beside(&format!(".filestore-tmp-{kind}-{}", "0a".repeat(16)));
+    std::fs::write(left("snapshot"), b"half").unwrap();
+    ok(&r.db, &["metadata", "snapshot"]);
+    kept("metadata snapshot");
+    assert!(!left("snapshot").exists(), "自己留下的要清掉");
+    drop(Serve::start(&r.db));
+    kept("serve");
+    ok(&r.db, &["maintain", "status"]);
+    let away = |n: usize| {
+        for f in ["", "-wal", "-shm"] {
+            let _ = std::fs::rename(r.beside(f), r.dir.path().join(format!("old{n}.db{f}")));
+        }
+    };
+    away(0);
+    let o = r.recover(&[1], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    kept("metadata recover");
+    for (n, source) in [&mine[0], &mine[1], &left("recover")]
+        .into_iter()
+        .enumerate()
+    {
+        away(n + 1);
+        // 程序自己留下的一份临时文件其实是好的，用户拿它当来源。
+        if n == 2 {
+            std::fs::copy(&mine[0], source).unwrap();
+        }
+        // 换个写法给出来源，也认得出是同一个文件。
+        let name = source.file_name().unwrap();
+        let odd = r.disk(1).join("..").join(name);
+        ok(&r.db, &["metadata", "restore", odd.to_str().unwrap()]);
+        kept("metadata restore");
+        assert!(source.exists(), "来源被删掉了");
+        assert_eq!(r.cat("/a.txt"), b"hello");
+    }
+}
