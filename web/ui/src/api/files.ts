@@ -103,8 +103,8 @@ export function toFileDetail(dir: string[], e: DirEntry): FileDetail {
 
 interface ApiClause {
   count: number | 'all'
-  /** “键=值,键=值”，空串是任意存储位置；点名时也是空的，看 named。 */
-  selector: string
+  /** “键=值,键=值”，空串是任意存储位置；点名时是 null，看 named。 */
+  selector: string | null
   named: ApiNamed[] | null
   spreadBy: string | null
   needed: number
@@ -211,7 +211,7 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
   return {
     ...base,
     placement: p?.clauses.map((c) => ({
-      requirement: clauseText({ n: c.count, selector: c.selector, named: c.named ?? undefined, spreadBy: c.spreadBy ?? '' }),
+      requirement: clauseText({ n: c.count, selector: c.selector ?? '', named: c.named ?? undefined, spreadBy: c.spreadBy ?? '' }),
       need: c.needed,
       have: c.have,
       online: c.available,

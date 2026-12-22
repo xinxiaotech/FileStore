@@ -245,7 +245,7 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
                     ("count", count_json(c.clause.count)),
                     (
                         "selector",
-                        json::string(&selector.conditions_text().unwrap_or_default()),
+                        json::opt_string(selector.conditions_text().as_deref()),
                     ),
                     ("named", crate::policy_api::named_json(selector, &names.0)),
                     (

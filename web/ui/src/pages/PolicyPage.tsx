@@ -274,7 +274,7 @@ export function PolicyPage() {
   const requirements: ReplicaRequirement[] = data.requirements.map((r) => ({
     name: r.name,
     usedBy: r.usedBy,
-    clauses: r.clauses.map((c) => ({ n: c.count, selector: c.selector, named: toNamed(c.named), spreadBy: c.spreadBy ?? '', matched: c.matched })),
+    clauses: r.clauses.map((c) => ({ n: c.count, selector: c.selector ?? '', named: toNamed(c.named), spreadBy: c.spreadBy ?? '', matched: c.matched })),
   }))
 
   /** 保存一次改动；version 是预览时的版本号。成功后重新读出设置。 */

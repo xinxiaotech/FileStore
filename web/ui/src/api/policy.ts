@@ -15,8 +15,8 @@ export interface ApiNamed {
 export interface ApiClause {
   /** 份数，或 all（符合条件的每个存储位置各一份）。 */
   count: number | 'all'
-  /** 存储位置条件，写成 键=值,键=值；空表示任意存储位置。点名时是空的，看 named。 */
-  selector: string
+  /** 存储位置条件，写成 键=值,键=值；空表示任意存储位置。点名时是 null，看 named。 */
+  selector: string | null
   /** 点名的存储位置；按标签时为 null。 */
   named: ApiNamed[] | null
   spreadBy: string | null

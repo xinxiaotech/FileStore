@@ -1474,7 +1474,7 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let pol = get("/api/policy");
     assert!(
         pol.contains(&entry(&d1, "d1"))
-            && pol.contains("\"selector\":\"\",\"named\":[")
+            && pol.contains("\"selector\":null,\"named\":[")
             && pol.contains("\"selector\":\"a=b\",\"named\":null"),
         "{pol}"
     );
@@ -1485,6 +1485,16 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
         &format!("name=both&count=all&selector=&spread_by=&named={d1},{d2}"),
     );
     assert_eq!(c, 200, "{out}");
+    // 不给 named 的写回（不认得它的客户端）会把点名改成任意存储位置：预览和保存都拒绝，什么都没变。
+    for action in ["preview", "save"] {
+        let (c, out) = policy_change(
+            &addr,
+            &format!("op=update_requirement&action={action}&id={both}"),
+            "name=both&count=all&selector=&spread_by=",
+        );
+        assert!(c == 400 && out.contains("named"), "{action}: {out}");
+    }
+    assert!(get("/api/policy").contains("\"selector\":null,\"named\":["));
     let fs_level = format!("placement={both}");
     let set = |extra: &str| {
         policy_change(
@@ -1504,8 +1514,10 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
         )),
         "{pol}"
     );
-    // 不给就不改。
+    // 不给就不改；只给按标签的那一项（不认得点名的客户端）拒绝。
     assert_eq!(set("").0, 200);
+    assert_eq!(set("&fallback=").0, 400);
+    assert_eq!(set("&fallback=a%3Db").0, 400);
     assert!(get("/api/policy").contains("\"fallback_named\":[{"));
     let up = http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &[5u8; 300]);
     assert_eq!(up.0, 200);

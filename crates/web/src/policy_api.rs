@@ -215,11 +215,10 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
                             .map(|c| {
                                 json::object(&[
                                     ("count", count_json(c.count)),
+                                    // 点名的没有条件，是 null：空串是任意存储位置。
                                     (
                                         "selector",
-                                        json::string(
-                                            &c.selector.conditions_text().unwrap_or_default(),
-                                        ),
+                                        json::opt_string(c.selector.conditions_text().as_deref()),
                                     ),
                                     ("named", named_json(&c.selector, &names)),
                                     ("spread_by", json::opt_string(c.spread_by.as_deref())),
@@ -494,11 +493,25 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             name: form.one("name").unwrap_or_default().to_string(),
             clauses: form.clauses()?,
         },
-        "update_requirement" => ConfigChange::UpdateRequirement {
-            id: id(req)?,
-            name: form.one("name").unwrap_or_default().to_string(),
-            clauses: form.clauses()?,
-        },
+        "update_requirement" => {
+            let id = id(req)?;
+            let named = |r: &policy_store::NamedRequirement| {
+                r.clauses
+                    .iter()
+                    .any(|c| c.selector.named_ids().next().is_some())
+            };
+            // 不知道有 `named` 的客户端把读到的条目原样写回来，点名的会变成任意存储位置。
+            if form.all("named").is_empty() && before.requirement(id).is_some_and(named) {
+                return Err(bad(
+                    "这个副本要求里有点名存储位置的条目：每个条目都要给 named（点名的 id，按标签的留空），不给会把点名改成任意存储位置",
+                ));
+            }
+            ConfigChange::UpdateRequirement {
+                id,
+                name: form.one("name").unwrap_or_default().to_string(),
+                clauses: form.clauses()?,
+            }
+        }
         "delete_requirement" => ConfigChange::DeleteRequirement(id(req)?),
         "set_fs_level" => {
             // 一个部分都不给、也不改备用存储位置，就是把文件系统级设置全部改回内置默认：
@@ -516,6 +529,15 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             }
             // 标签条件写在 `fallback`，点名的 id 写在 `fallback_named`；给了而两个都空就是不用。
             let (by_tag, named) = (form.one("fallback"), form.one("fallback_named"));
+            let now = policy_store::fallback(&svc.meta).map_err(err)?;
+            if named.is_none()
+                && by_tag.is_some()
+                && now.is_some_and(|s| s.named_ids().next().is_some())
+            {
+                return Err(bad(
+                    "备用存储位置现在是点名的：改它要同时给 fallback_named（改成按标签或不用时留空）",
+                ));
+            }
             if by_tag.is_some() || named.is_some() {
                 let text = |v: Option<&str>| v.unwrap_or_default().trim().to_string();
                 fallback = Some(match (text(by_tag).as_str(), text(named).as_str()) {
