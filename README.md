@@ -12,7 +12,7 @@
 - 访问方式：命令行、网页界面、WebDAV（需要时开启），以及挂载成普通目录（Linux、macOS 用 FUSE，Windows 用 WinFsp）。
 - 一个常驻进程可以同时提供网页界面和多个挂载（不同子树挂到不同目录）。
 
-还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如放置规则引擎、网盘驱动、压缩和加密。
+还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如压缩和加密。
 
 ## 构建
 
@@ -52,6 +52,44 @@ filestore fs policy --copies 2       # 每个 object 存两份
 ```
 
 元数据库的位置可以用 `--db` 或环境变量 `FILESTORE_DB` 指定。`file` 子命令还有 `ls`、`cat`、`mkdir`、`rm`、`mv` 等。
+
+## 把网盘或对象存储当作存储位置（rclone）
+
+存储位置除了本地目录，还可以由**外部驱动**提供：一个单独的程序加一份说明文件。仓库里带了一个 rclone 驱动，[rclone](https://rclone.org) 支持的网盘、对象存储、SFTP、WebDAV 都能用。现在是初版，添加存储位置只能用命令行。
+
+1. 装 rclone（1.64 或更新），用 `rclone config` 配好一个远端。**FileStore 现在不加密，网盘服务商看得到文件内容和元数据库快照里的全部文件名**：建议再配一个 `crypt` 远端套在它外面，下面用那个 `crypt` 远端。
+2. 构建驱动，放进驱动目录（`filestore driver list` 最后一行写着它在哪里；Linux 上是 `~/.config/filestore/drivers`）：
+
+   ```sh
+   cargo build --release -p filestore-driver-rclone
+   mkdir -p ~/.config/filestore/drivers/rclone
+   cp target/release/filestore-driver-rclone crates/driver-rclone/driver.json ~/.config/filestore/drivers/rclone/
+   ```
+
+3. 启用。没有启用的驱动一次也不会运行；启用之后它以你的权限运行，看得到交给它的全部数据，所以只启用信得过的。更新了驱动的文件之后要重新启用。
+
+   ```sh
+   filestore driver enable rclone
+   ```
+
+4. 先试一下通不通（在那个目录下另起一个子目录，做完删掉），再添加存储位置：
+
+   ```sh
+   filestore driver test rclone -c remote=我的远端 -c path=filestore
+   filestore location add cloud --driver rclone -c remote=我的远端 -c path=filestore
+   ```
+
+   对象存储的 `path` 要带上桶名，例如 `我的桶/filestore`。
+
+要知道的：同一个目录同时只能有一个 FileStore 在用，靠远端目录里的租约文件 `.lease` 看着，不是真的锁，不要在两台机器上故意同时用。上一次没有正常退出的机器不再用了、要换一台机器接手时，要等最多 10 分钟租约到期。很多网盘给不出剩余空间，这时保留空间对它不起作用。元数据库丢了要从网盘上的快照恢复时，先用 rclone 把那个目录里的 `.location` 和 `metadata/` 复制到本机的一个目录，再把这个目录给 `metadata recover --from`。
+
+### 自己写一个驱动
+
+任何语言都行：从标准输入读请求，往标准输出写回答，每条消息是一行 JSON，后面跟着要传的字节。[drivers/example-dir](drivers/example-dir) 是一个完整的例子，用两百行 Python 把数据存成目录里的文件；协议和各个操作的约定在[外部驱动设计](docs/design/external-drivers.md)。
+
+1. 在驱动目录里建一个子目录，名字就是驱动的 id，放进 `driver.json`（id、名称、版本、怎么启动、有哪些配置项）和程序。可以从例子改起。
+2. `filestore driver enable <id> --yes`，每次改了文件都要重新启用。
+3. `filestore driver test <id> -c 键=值`：逐项检查只创建不覆盖、并发、关掉重开、写到一半被强行结束等，不对的写明哪里不对。写到标准错误的内容会带着驱动的名字显示出来。
 
 ## 自动挂载与随系统启动
 

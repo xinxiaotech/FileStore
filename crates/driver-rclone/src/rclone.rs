@@ -1,0 +1,420 @@
+//! 一个常驻的 rclone（`rclone rcd`），和经它的 HTTP 接口做的几件事。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::Refuse;
+
+/// 查、删、读小东西最多等多久。rclone 自己有时限和重试，这里只防它卡住。
+const SHORT: Duration = Duration::from_secs(3 * 60);
+/// 传一个文件最多等多久。
+const LONG: Duration = Duration::from_secs(25 * 60);
+/// 启动最多等多久：机器很忙时要好些秒。比 FileStore 等驱动启动的时间短，好说出原因。
+const START: Duration = Duration::from_secs(50);
+
+pub struct Rclone {
+    child: Mutex<Child>,
+    address: String,
+    /// 请求头里的登录。
+    login: String,
+    /// 问过了，这种远端给不出空间：不再问。
+    no_space: AtomicBool,
+}
+
+fn random_hex() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("系统随机数不可用");
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 找 rclone：驱动自己的目录里有就用那个，再到程序搜索路径和几个常见的地方找（从桌面、随登录启动的
+/// 程序，搜索路径里常常没有后面这些）。
+fn find() -> PathBuf {
+    let name = format!("rclone{}", std::env::consts::EXE_SUFFIX);
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join(&name)));
+    let on_path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    own.into_iter()
+        .chain(std::env::split_paths(&on_path).map(|d| d.join(&name)))
+        .chain(["/usr/local/bin", "/opt/homebrew/bin"].map(|d| Path::new(d).join(&name)))
+        .chain(
+            home.iter()
+                .flat_map(|h| [".local/bin", "bin"].map(|d| h.join(d).join(&name))),
+        )
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+impl Rclone {
+    pub fn start() -> Result<Self, Refuse> {
+        let (user, pass) = (random_hex(), random_hex());
+        let mut child = Command::new(find())
+            .args([
+                "rcd",
+                "--rc-addr=127.0.0.1:0",
+                "--rc-serve",
+                "--ask-password=false",
+                "--contimeout=15s",
+                "--timeout=2m",
+                "--low-level-retries=5",
+                "--log-level=NOTICE",
+            ])
+            // 不放在参数里：别的用户看得到参数。
+            .env("RCLONE_RC_USER", &user)
+            .env("RCLONE_RC_PASS", &pass)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Refuse::attention(format!(
+                    "启动不了 rclone（{e}）：先装上它，让 FileStore 找得到，再用 rclone config 配好远端"
+                ))
+            })?;
+        let stderr = child.stderr.take().expect("刚要过");
+        let (tx, rx) = mpsc::channel();
+        let said = Arc::new(Mutex::new(String::new()));
+        let last = said.clone();
+        std::thread::spawn(move || {
+            let mut tx = Some(tx);
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let found = line
+                    .split("http://")
+                    .nth(1)
+                    .filter(|_| line.contains("remote control"))
+                    .map(|a| a.trim_end().trim_end_matches('/').to_string());
+                match (found, &tx) {
+                    (Some(a), Some(t)) => {
+                        let _ = t.send(a);
+                        tx = None;
+                    }
+                    // “没有这个文件”“给不出空间”是平常的回答，不是出错。
+                    _ if ["object not found", "directory not found", "support about"]
+                        .iter()
+                        .any(|w| line.contains(w)) => {}
+                    // 别的都转进 FileStore 的日志。
+                    _ => {
+                        eprintln!("rclone: {line}");
+                        *last.lock().unwrap() = line;
+                    }
+                }
+            }
+        });
+        let address = rx.recv_timeout(START).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            match e {
+                // 它自己退出了：配置文件读不了、参数不认识（太旧）之类的。
+                mpsc::RecvTimeoutError::Disconnected => {
+                    Refuse::attention(format!("rclone 启动之后就退出了：{}", said.lock().unwrap()))
+                }
+                mpsc::RecvTimeoutError::Timeout => {
+                    Refuse::transient(format!("rclone 过了 {} 秒还没有启动好", START.as_secs()))
+                }
+            }
+        })?;
+        Ok(Self {
+            child: Mutex::new(child),
+            address,
+            login: base64(format!("{user}:{pass}").as_bytes()),
+            no_space: AtomicBool::new(false),
+        })
+    }
+
+    pub fn kill(&self) {
+        let mut c = self.child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    /// 发一个请求，返回状态码和内容。
+    fn http(&self, head: &str, body: &[u8], wait: Duration) -> Result<(u16, Vec<u8>), Refuse> {
+        let lost = |e: std::io::Error| Refuse::transient(format!("和 rclone 的连接断了：{e}"));
+        let mut s = match TcpStream::connect(&self.address) {
+            Ok(s) => s,
+            // 它没了：驱动跟着退出，由 FileStore 过一会儿重新启动两个。
+            Err(e) => {
+                if matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
+                    return Err(lost(e));
+                }
+                eprintln!("rclone 自己退出了");
+                std::process::exit(1);
+            }
+        };
+        s.set_read_timeout(Some(wait)).map_err(lost)?;
+        s.set_write_timeout(Some(SHORT)).map_err(lost)?;
+        // HTTP/1.0：回答不分块，读到连接关掉为止。
+        let head = format!(
+            "{head} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Basic {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.login,
+            body.len()
+        );
+        s.write_all(head.as_bytes())
+            .and_then(|()| s.write_all(body))
+            .map_err(lost)?;
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(lost)?;
+        let status = line
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| Refuse::transient("看不懂 rclone 的回答".into()))?;
+        let mut length = None;
+        loop {
+            line.clear();
+            if r.read_line(&mut line).map_err(lost)? == 0 || line.trim_end().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                length = v.trim().parse::<u64>().ok();
+            }
+        }
+        // 没有长度就分不清是读完了还是断在半路。
+        let length = length.ok_or_else(|| Refuse::transient("rclone 的回答没有写长度".into()))?;
+        let mut out = Vec::new();
+        r.take(length).read_to_end(&mut out).map_err(lost)?;
+        if out.len() as u64 != length {
+            return Err(Refuse::transient("rclone 的回答断在了半路".into()));
+        }
+        Ok((status, out))
+    }
+
+    /// 调用一个接口。`Ok(None)` 是没有这个文件或目录。
+    fn rc(&self, command: &str, input: &Value, wait: Duration) -> Result<Option<Value>, Refuse> {
+        let (status, body) = self.http(
+            &format!("POST /{command}"),
+            input.to_string().as_bytes(),
+            wait,
+        )?;
+        if status == 200 {
+            return serde_json::from_slice(&body)
+                .map(Some)
+                .map_err(|e| Refuse::transient(format!("看不懂 rclone 的回答：{e}")));
+        }
+        missing_or_error(status, &body)
+    }
+
+    /// 文件的大小；没有这个文件是 `None`。
+    pub fn size(&self, fs: &str, remote: &str) -> Result<Option<i64>, Refuse> {
+        let input = json!({"fs": fs, "remote": remote,
+            "opt": {"filesOnly": true, "noModTime": true, "noMimeType": true}});
+        let Some(v) = self.rc("operations/stat", &input, SHORT)? else {
+            return Ok(None);
+        };
+        match &v["item"] {
+            Value::Null => Ok(None),
+            item => Ok(Some(item["Size"].as_i64().unwrap_or(-1))),
+        }
+    }
+
+    /// 读出整个文件；没有是 `None`。
+    pub fn read(&self, fs: &str, remote: &str) -> Result<Option<Vec<u8>>, Refuse> {
+        let path = escape(&format!("[{fs}]/{remote}"));
+        let (status, body) = self.http(&format!("GET /{path}"), &[], SHORT)?;
+        if status == 200 {
+            return Ok(Some(body));
+        }
+        missing_or_error(status, &body)
+    }
+
+    /// 复制一个文件，两边都可以在本机。`replace`：目标已有时换掉；假时目标已有、内容不同就失败。
+    pub fn copy(&self, from: (&str, &str), to: (&str, &str), replace: bool) -> Result<(), Refuse> {
+        let config = if replace {
+            json!({"IgnoreTimes": true})
+        } else {
+            json!({"Immutable": true})
+        };
+        let input = json!({"srcFs": from.0, "srcRemote": from.1,
+            "dstFs": to.0, "dstRemote": to.1, "_config": config});
+        match self.rc("operations/copyfile", &input, LONG)? {
+            Some(_) => Ok(()),
+            None => Err(Refuse::not_found()),
+        }
+    }
+
+    /// 删掉一个文件；本来就没有时返回假。
+    pub fn delete(&self, fs: &str, remote: &str) -> Result<bool, Refuse> {
+        let input = json!({"fs": fs, "remote": remote});
+        Ok(self.rc("operations/deletefile", &input, SHORT)?.is_some())
+    }
+
+    /// 一个目录里的文件名；没有这个目录时是空的。
+    pub fn list(&self, fs: &str, remote: &str) -> Result<Vec<String>, Refuse> {
+        let input = json!({"fs": fs, "remote": remote,
+            "opt": {"filesOnly": true, "noModTime": true, "noMimeType": true}});
+        let v = self
+            .rc("operations/list", &input, SHORT)?
+            .unwrap_or(Value::Null);
+        let list = v["list"].as_array().cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|i| i["Name"].as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// 总空间和可用空间；这种远端给不出时都是空的。
+    pub fn space(&self, fs: &str) -> Result<(Option<u64>, Option<u64>), Refuse> {
+        if self.no_space.load(Ordering::Relaxed) {
+            return Ok((None, None));
+        }
+        match self.rc("operations/about", &json!({"fs": fs}), SHORT) {
+            Ok(v) => {
+                let v = v.unwrap_or(Value::Null);
+                Ok((v["total"].as_u64(), v["free"].as_u64()))
+            }
+            Err(e) if e.message.contains("about") && e.message.contains("support") => {
+                self.no_space.store(true, Ordering::Relaxed);
+                Ok((None, None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 删掉里面的空目录；`root`：连它自己。
+    pub fn remove_empty_dirs(&self, fs: &str, root: bool) -> Result<(), Refuse> {
+        let input = json!({"fs": fs, "remote": "", "leaveRoot": !root});
+        self.rc("operations/rmdirs", &input, SHORT).map(drop)
+    }
+}
+
+fn missing_or_error<T>(status: u16, body: &[u8]) -> Result<Option<T>, Refuse> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let text = v["error"].as_str().unwrap_or("没有说明原因");
+    // 状态是 404 的还有“没有这个接口”，说法不一样。
+    if status == 404 && (text.contains("object not found") || text.contains("directory not found"))
+    {
+        return Ok(None);
+    }
+    Err(classify(text))
+}
+
+/// rclone 只给出文字：按里面的字眼归类。认不出的当作临时错误。
+fn classify(text: &str) -> Refuse {
+    let t = text.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    let class = if has(&[
+        "no space left",
+        "not enough space",
+        "insufficient storage",
+        "quota exceeded",
+        "quotaexceeded",
+        "storagequota",
+        "disk full",
+    ]) {
+        "no-space"
+    } else if has(&["read-only file system"]) {
+        "read-only"
+    } else if has(&[
+        "didn't find section in config",
+        "couldn't decrypt configuration",
+        "unauthorized",
+        "invalid_grant",
+        "couldn't fetch token",
+        "access denied",
+        "accessdenied",
+        "permission denied",
+        "invalidaccesskeyid",
+        "signaturedoesnotmatch",
+        "unable to authenticate",
+        "status code: 401",
+        "status code: 403",
+        "statuscode: 401",
+        "statuscode: 403",
+        "forbidden",
+    ]) {
+        "needs-attention"
+    } else if has(&[
+        "connection refused",
+        "connection reset",
+        "no such host",
+        "network is unreachable",
+        "no route to host",
+        "i/o timeout",
+        "dial tcp",
+        "context deadline exceeded",
+    ]) {
+        "unavailable"
+    } else {
+        "transient"
+    };
+    Refuse {
+        class,
+        message: text.to_string(),
+    }
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = u32::from(c[0]) << 16
+            | u32::from(*c.get(1).unwrap_or(&0)) << 8
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(char::from(SET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_encodings() {
+        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(escape("[r:a b]/é"), "%5Br%3Aa%20b%5D/%C3%A9");
+    }
+
+    #[test]
+    fn errors_are_told_apart_by_what_rclone_says() {
+        let class = |t: &str| classify(t).class;
+        assert_eq!(
+            class("dial tcp 10.0.0.1:22: connect: connection refused"),
+            "unavailable"
+        );
+        assert_eq!(
+            class("didn't find section in config file (\"x\")"),
+            "needs-attention"
+        );
+        assert_eq!(class("write: no space left on device"), "no-space");
+        assert_eq!(class("something else"), "transient");
+        let none = br#"{"error":"object not found"}"#;
+        assert!(missing_or_error::<()>(404, none).unwrap().is_none());
+        // 远端没有配好不能说成“没有这个文件”。
+        let e = br#"{"error":"didn't find section in config file (\"x\")"}"#;
+        assert!(missing_or_error::<()>(404, e).is_err());
+    }
+}

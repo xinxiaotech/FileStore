@@ -389,6 +389,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filestore-driver-rclone"
+version = "0.0.0"
+dependencies = [
+ "filestore-core",
+ "getrandom",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "filestore-fuse"
 version = "0.0.0"
 dependencies = [

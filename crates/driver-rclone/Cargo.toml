@@ -1,0 +1,16 @@
+[package]
+name = "filestore-driver-rclone"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# 外部驱动是单独的程序，只靠协议和 FileStore 通信：不依赖别的 crate 里的代码。
+[dependencies]
+getrandom = "0.4.4"
+serde_json = "1"
+
+[dev-dependencies]
+# 测试经 FileStore 真的启动驱动，跑同一套存储约定。
+filestore-core = { path = "../core" }
+tempfile = "3"

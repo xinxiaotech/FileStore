@@ -1,0 +1,231 @@
+//! 用真的 rclone 和一个本机目录当远端，走一遍存储约定、租约、传到一半崩溃。没有装 rclone（或者太旧）
+//! 时跳过，并说明。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use filestore_core::storage::contract;
+use filestore_core::storage::external::{ExternalStore, Registry};
+use filestore_core::storage::{Config, LocationId, ObjectId, ObjectStore, StorageError};
+
+/// 1.64 起才会先传成 `.partial` 再改名。
+fn rclone_is_usable() -> bool {
+    let out = std::process::Command::new("rclone").arg("version").output();
+    let version = out.ok().and_then(|o| {
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        let v = text.lines().next()?.split_once(" v1.")?.1.to_string();
+        v.split('.').next()?.parse::<u32>().ok()
+    });
+    match version {
+        Some(v) if v >= 64 => true,
+        Some(v) => {
+            eprintln!("跳过：rclone 1.{v} 太旧，要 1.64 或更新的");
+            false
+        }
+        None => {
+            eprintln!("跳过：这台机器上没有 rclone");
+            false
+        }
+    }
+}
+
+/// 一台“机器”：它自己的本机配置目录，装好、启用了驱动。
+fn machine(base: &Path) -> Registry {
+    let own = base.join("drivers/rclone");
+    std::fs::create_dir_all(&own).unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_filestore-driver-rclone"));
+    std::fs::copy(exe, own.join(exe.file_name().unwrap())).unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("driver.json");
+    std::fs::copy(manifest, own.join("driver.json")).unwrap();
+    let r = Registry::new(Ok(base.to_path_buf()));
+    let seen = r.get("rclone").unwrap().fingerprint.unwrap();
+    r.enable("rclone", &seen).unwrap();
+    r
+}
+
+const ID: LocationId = LocationId([9; 16]);
+
+fn oid(n: u8) -> ObjectId {
+    ObjectId([n; 16])
+}
+
+fn config(path: &Path) -> Config {
+    Config::new()
+        .with("remote", "disk")
+        .with("path", path.to_str().unwrap())
+}
+
+fn open(machine: &Registry, path: &Path) -> ExternalStore {
+    let driver = machine.external("rclone").unwrap();
+    driver.open_store(&config(path)).unwrap()
+}
+
+fn attention(r: Result<(), StorageError>) -> String {
+    match r {
+        Err(StorageError::NeedsAttention(m)) => m,
+        other => panic!("应当是需要处理：{other:?}"),
+    }
+}
+
+fn eventually<T>(what: &str, f: impl Fn() -> Option<T>) -> T {
+    let begun = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(60), "等不到：{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn partials(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(partials(&e.path()));
+        } else if e.file_name().to_string_lossy().ends_with(".partial") {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// 一个测试从头走到尾：驱动从环境变量里得到 rclone 的设置，几个测试同时改环境变量会互相影响。
+#[test]
+fn the_rclone_driver_on_a_real_rclone() {
+    if !rclone_is_usable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("rclone.conf");
+    std::fs::write(&empty, "").unwrap();
+    // SAFETY: 这个文件里只有这一个测试，这时还没有别的线程在读环境变量。
+    unsafe {
+        std::env::set_var("RCLONE_CONFIG", &empty);
+        std::env::set_var("RCLONE_CONFIG_DISK_TYPE", "local");
+    }
+    let here = machine(&dir.path().join("here"));
+    let there = machine(&dir.path().join("there"));
+
+    keeps_the_contract(&here, &dir.path().join("contract"));
+    only_one_instance_at_a_time(&here, &there, &dir.path().join("shared"));
+    a_remote_that_vanished_is_not_missing_objects(&here, &dir.path().join("vanishing"));
+
+    // SAFETY: 上面的都做完了，它们的线程已经结束。
+    unsafe { std::env::set_var("RCLONE_BWLIMIT", "1M") };
+    let interrupted = dir.path().join("interrupted");
+    an_interrupted_upload_leaves_nothing_behind(&here, &interrupted);
+
+    unsafe {
+        std::env::remove_var("RCLONE_BWLIMIT");
+        std::env::set_var("DRIVER_RCLONE_LEASE_SECONDS", "2");
+    }
+    a_lease_taken_over_stops_this_side(&here, &dir.path().join("taken"));
+}
+
+fn keeps_the_contract(here: &Registry, path: &Path) {
+    let driver = here.external("rclone").unwrap();
+    let last: Mutex<Option<Arc<ExternalStore>>> = Mutex::new(None);
+    let current = || last.lock().unwrap().clone().unwrap();
+    let mut out = Vec::new();
+    let good = contract::run(
+        &contract::Subject {
+            open: &|| {
+                let s = Arc::new(driver.open_store(&config(path))?);
+                *last.lock().unwrap() = Some(s.clone());
+                Ok(s)
+            },
+            crash: Some(&|| current().crash()),
+            uninit: Some(&|id| current().uninit(id)),
+        },
+        2_000_000,
+        &mut |n, o| out.push((n.to_string(), o.clone())),
+    );
+    assert!(good, "{out:#?}");
+    assert!(!path.exists(), "清理之后不留东西");
+}
+
+fn only_one_instance_at_a_time(here: &Registry, there: &Registry, path: &Path) {
+    let first = open(here, path);
+    first.init(ID).unwrap();
+    first.put(oid(1), b"mine").unwrap();
+    // 同一台机器上的另一个实例，和另一台机器。
+    let same = open(here, path);
+    let e = attention(same.claim(ID));
+    assert!(e.contains(filestore_core::storage::BUSY), "{e}");
+    let other = open(there, path);
+    let e = attention(other.claim(ID));
+    assert!(e.contains("另一台机器"), "{e}");
+    // 崩溃之后自己马上能接着用，不用等租约到期。
+    first.crash();
+    eventually("崩溃之后又能用", || first.get(oid(1)).ok());
+    assert!(other.claim(ID).is_err());
+    // 正常放开之后，别的机器马上能接手。
+    first.close().unwrap();
+    assert!(!path.join(".lease").exists());
+    other.claim(ID).unwrap();
+    assert_eq!(other.get(oid(1)).unwrap(), b"mine");
+    other.close().unwrap();
+}
+
+fn a_remote_that_vanished_is_not_missing_objects(here: &Registry, path: &Path) {
+    let s = open(here, path);
+    s.init(ID).unwrap();
+    s.put(oid(1), b"x").unwrap();
+    let away = path.with_extension("away");
+    std::fs::rename(path, &away).unwrap();
+    assert_eq!(s.get(oid(1)), Err(StorageError::IdentityMismatch));
+    assert_eq!(s.identity_from_device(), Ok(None));
+    std::fs::rename(&away, path).unwrap();
+    assert_eq!(s.get(oid(1)).unwrap(), b"x");
+    s.close().unwrap();
+}
+
+fn an_interrupted_upload_leaves_nothing_behind(here: &Registry, path: &Path) {
+    let s = open(here, path);
+    s.init(ID).unwrap();
+    let data = vec![7u8; 8 << 20];
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| s.put(oid(1), &data));
+        eventually("上传了一部分", || {
+            (!partials(path).is_empty()).then_some(())
+        });
+        s.crash();
+        assert!(writing.join().unwrap().is_err());
+    });
+    assert!(!partials(path).is_empty(), "这时应当留着半个文件");
+    // 再接入时清掉；没有写完的读不到，可以重新写。
+    eventually("崩溃之后又能用", || s.identity_from_device().ok());
+    assert_eq!(partials(path), Vec::<PathBuf>::new());
+    assert_eq!(s.get(oid(1)), Err(StorageError::NotFound));
+    s.put(oid(1), b"again").unwrap();
+    assert_eq!(s.get(oid(1)).unwrap(), b"again");
+    s.close().unwrap();
+}
+
+fn a_lease_taken_over_stops_this_side(here: &Registry, path: &Path) {
+    let s = open(here, path);
+    s.init(ID).unwrap();
+    s.put(oid(1), b"x").unwrap();
+    let far = 1u64 << 40;
+    std::fs::write(
+        path.join(".lease"),
+        format!("{{\"owner\":\"someone else\",\"until\":{far}}}"),
+    )
+    .unwrap();
+    let e = eventually("发现租约被拿走", || match s.put(oid(2), b"y") {
+        Err(StorageError::NeedsAttention(m)) => Some(m),
+        Ok(()) => {
+            // 这时可能正好被拿走。
+            let _ = s.delete(oid(2));
+            None
+        }
+        Err(_) => None,
+    });
+    assert!(e.contains("接手"), "{e}");
+    assert!(s.get(oid(1)).is_err());
+    s.close().unwrap();
+    // 别人的租约不能删。
+    assert!(path.join(".lease").exists());
+}

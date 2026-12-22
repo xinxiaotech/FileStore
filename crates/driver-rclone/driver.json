@@ -1,0 +1,30 @@
+{
+  "id": "rclone",
+  "name": "rclone（网盘和对象存储）",
+  "version": "0.1.0",
+  "protocol": 1,
+  "description": "经 rclone 把数据存到网盘、对象存储、SFTP、WebDAV 等。需要这台机器上装有 rclone，并先用 rclone config 配好一个远端",
+  "command": {
+    "linux": ["filestore-driver-rclone"],
+    "macos": ["filestore-driver-rclone"],
+    "windows": ["filestore-driver-rclone.exe"]
+  },
+  "settings": [
+    {
+      "key": "remote",
+      "label": "远端名称",
+      "kind": "text",
+      "required": true,
+      "help": "用 rclone config 配好的远端的名字，rclone listremotes 能列出来。FileStore 现在不加密，网盘服务商看得到内容：建议先在 rclone 里建一个 crypt 远端套在外面，这里填那个 crypt 远端"
+    },
+    {
+      "key": "path",
+      "label": "远端里的目录",
+      "kind": "text",
+      "required": true,
+      "test_subdir": true,
+      "help": "专门给 FileStore 用的一个目录，没有时会建；对象存储要带上桶名，例如 我的桶/filestore"
+    }
+  ],
+  "network": true
+}
