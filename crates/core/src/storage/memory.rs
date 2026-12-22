@@ -125,6 +125,12 @@ impl Control {
         self.disk.released.notify_all();
     }
 
+    /// 停住对 `op` 的调用，返回的东西丢掉时放行：测试中途失败也不会留下永远等着的线程。
+    pub fn hold_until_dropped(&self, op: Op) -> Held {
+        self.hold(op);
+        Held(self.clone(), op)
+    }
+
     /// 等到有 `n` 个调用停在 [`hold`](Self::hold) 上。
     pub fn wait_held(&self, n: usize) {
         while self.disk.lock().waiting < n {
@@ -192,6 +198,15 @@ impl Control {
             }
             None => false,
         }
+    }
+}
+
+/// 见 [`Control::hold_until_dropped`]。
+pub struct Held(Control, Op);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.release(self.1);
     }
 }
 

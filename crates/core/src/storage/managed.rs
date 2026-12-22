@@ -146,7 +146,25 @@ struct MarkerRead {
     last: Option<Marker>,
 }
 
+#[derive(Clone)]
 pub struct ManagedStore(Arc<Shared>);
+
+/// 见 [`ManagedStore::downgrade`]。
+pub struct WeakManaged {
+    shared: Weak<Shared>,
+    calls_done: Arc<AtomicU64>,
+}
+
+impl WeakManaged {
+    /// 见 [`ManagedStore::calls_done`]；实例已经释放的是最后的数。
+    pub fn calls_done(&self) -> u64 {
+        self.calls_done.load(Ordering::Relaxed)
+    }
+
+    pub fn upgrade(&self) -> Option<ManagedStore> {
+        self.shared.upgrade().map(ManagedStore)
+    }
+}
 
 /// 管理句柄和它的后台线程共用的部分。
 struct Shared {
@@ -157,7 +175,8 @@ struct Shared {
     opts: ManagedOptions,
     in_flight: Mutex<usize>,
     freed: Condvar,
-    calls_done: AtomicU64,
+    /// 做完了多少次读写删；实例释放之后还看得到（见 [`WeakManaged`]）。
+    calls_done: Arc<AtomicU64>,
     marker: Mutex<MarkerRead>,
     marker_read: Condvar,
     /// 这几件事后台正在做，不再另起一次：确认是不是离线了，定期核对身份标记，查空间。
@@ -175,7 +194,7 @@ impl ManagedStore {
             opts,
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
-            calls_done: AtomicU64::new(0),
+            calls_done: Arc::default(),
             marker: Mutex::default(),
             marker_read: Condvar::new(),
             confirming: AtomicBool::new(false),
@@ -211,9 +230,18 @@ impl ManagedStore {
         r
     }
 
-    /// 驱动实例的弱引用：句柄都放开之后，进行中的调用（和后台线程）结束之前它还在。
-    pub fn instance(&self) -> Weak<dyn ObjectStore> {
-        Arc::downgrade(&self.0.inner)
+    /// 弱引用：句柄都放开之后，进行中的调用（和后台线程）结束之前还能从它取回句柄。
+    pub fn downgrade(&self) -> WeakManaged {
+        WeakManaged {
+            shared: Arc::downgrade(&self.0),
+            calls_done: self.0.calls_done.clone(),
+        }
+    }
+
+    /// 剩下的调用是不是卡住了：还有调用在驱动里，而它已经判定离线，最近一次探测也读不到它自己的
+    /// 身份标记。读得到的可能只是慢。
+    pub fn stuck(&self) -> bool {
+        self.in_use() && self.0.health.offline() && !self.0.health.reachable()
     }
 
     pub fn health(&self) -> Arc<Health> {
@@ -223,10 +251,15 @@ impl ManagedStore {
     /// 定期检查一次，由后台维护调用。都在后台线程里做，不等结果：驱动卡住时不拖住调用者，
     /// 上一次还没做完的不再另做。在线的核对身份标记、查一次空间；离线的看是不是又能访问了。
     pub fn check_in_background(&self) {
-        in_background(&self.0, |s| &s.checking, Shared::check);
+        self.check_marker_in_background();
         if self.0.health.online() {
             in_background(&self.0, |s| &s.refreshing, |s| drop(s.stat()));
         }
+    }
+
+    /// 同 [`Self::check_in_background`]，只核对身份标记，不查空间。
+    pub fn check_marker_in_background(&self) {
+        in_background(&self.0, |s| &s.checking, Shared::check);
     }
 
     /// 核对一次身份标记，做完才返回（读有时限）。

@@ -150,6 +150,7 @@ impl Daemon {
                 for m in live.managed() {
                     m.check_in_background();
                 }
+                live.check_released();
                 let stuck = live.stuck();
                 let progressed = std::mem::replace(&mut done, live.calls_done()) != done;
                 times = if stuck.is_empty() || progressed {
@@ -461,6 +462,7 @@ pub(crate) fn start_daemon(
             // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
             move || {
                 live.release_taken_offline(&layer);
+                live.check_released();
                 note(&live);
                 live.managed()
             }

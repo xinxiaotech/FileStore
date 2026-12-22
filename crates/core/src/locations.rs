@@ -5,7 +5,7 @@
 //! 之后只有用户上线才重新接入；判定离线的存储位置即使又能访问了，也等用户上线。
 
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -14,7 +14,7 @@ use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
-use crate::storage::managed::{Health, ManagedOptions, ManagedStore};
+use crate::storage::managed::{Health, ManagedOptions, ManagedStore, WeakManaged};
 use crate::storage::{Config, Driver, LocationId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
@@ -634,8 +634,8 @@ pub struct LiveLocations {
     /// 放开。各记各的，接入时访问驱动不拿着任何锁：一个卡住了不耽误别的。
     busy: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
     /// 不再使用、但还有进行中的调用没结束的驱动实例：它们还拿着目录里的独占锁，重新接入之前
-    /// 要先关掉。
-    released: std::sync::Mutex<Vec<(LocationId, Weak<dyn ObjectStore>)>>,
+    /// 要先关掉。调用结束之前照样看着它们：盘可能只是慢，也可能没有回应。
+    released: std::sync::Mutex<Vec<(LocationId, WeakManaged)>>,
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
@@ -799,8 +799,8 @@ impl LiveLocations {
         self.invalidate();
         {
             let mut released = self.released.lock().unwrap();
-            released.retain(|(_, s)| s.strong_count() > 0);
-            released.extend(gone.iter().map(|m| (id, m.instance())));
+            released.retain(|(_, s)| s.upgrade().is_some());
+            released.extend(gone.iter().map(|m| (id, m.downgrade())));
         }
         // 最后一个句柄放开时驱动会关掉锁文件，卡住的文件系统上这一步也可能不返回：不在这里等。
         let _ = std::thread::Builder::new().spawn(move || drop(gone));
@@ -835,29 +835,45 @@ impl LiveLocations {
             .collect()
     }
 
-    /// 接入着的存储位置一共做完了多少次读写删。
-    pub fn calls_done(&self) -> u64 {
-        self.managed().iter().map(|m| m.calls_done()).sum()
+    /// 还有调用没结束的、放开了的实例。
+    fn released(&self) -> Vec<(LocationId, ManagedStore)> {
+        let released = self.released.lock().unwrap();
+        released
+            .iter()
+            .filter_map(|(id, s)| Some((*id, s.upgrade()?)))
+            .collect()
     }
 
-    /// 停止时用：剩下的调用是不是都卡在已经不再使用的存储位置（判定离线的、放开了的）里，是就
-    /// 返回它们的名字。在线的存储位置上还有调用在做，或者什么调用都没有时是空的。
-    pub fn stuck(&self) -> Vec<String> {
-        let mut ids: Vec<LocationId> = Vec::new();
-        for (id, m) in self.managed.read().unwrap().iter() {
-            match (m.in_use(), m.health().offline_for().is_some()) {
-                (true, true) => ids.push(*id),
-                (true, false) => return Vec::new(),
-                (false, _) => {}
+    /// 核对放开了、还有调用没结束的实例的身份标记，在后台做，不等：和接入着的一样，没有回应的
+    /// 才会判定离线。由后台维护定期调用。
+    pub fn check_released(&self) {
+        for (_, m) in self.released() {
+            if m.in_use() {
+                m.check_marker_in_background();
             }
         }
+    }
+
+    /// 接入着的、和放开了的存储位置，一共做完了多少次读写删。在变就是还有进展。
+    pub fn calls_done(&self) -> u64 {
+        let attached: u64 = self.managed().iter().map(|m| m.calls_done()).sum();
         let released = self.released.lock().unwrap();
-        ids.extend(
-            released
-                .iter()
-                .filter(|(_, s)| s.strong_count() > 0)
-                .map(|(id, _)| *id),
-        );
+        attached + released.iter().map(|(_, m)| m.calls_done()).sum::<u64>()
+    }
+
+    /// 停止时用：剩下的调用是不是都卡在没有回应的存储位置里（见 [`ManagedStore::stuck`]，放开了的
+    /// 也一样看），是就返回它们的名字。别的存储位置上还有调用在做，或者什么调用都没有时是空的。
+    pub fn stuck(&self) -> Vec<String> {
+        let mut ids: Vec<LocationId> = Vec::new();
+        let attached = self.managed.read().unwrap();
+        let attached = attached.iter().map(|(id, m)| (*id, (**m).clone()));
+        for (id, m) in attached.chain(self.released()) {
+            if m.stuck() {
+                ids.push(id);
+            } else if m.in_use() {
+                return Vec::new();
+            }
+        }
         let records = list(&self.meta).unwrap_or_default();
         let mut names: Vec<String> = ids
             .into_iter()
@@ -1991,6 +2007,67 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_slow_location_let_go_of_is_not_stuck_while_its_marker_can_be_read() {
+        use crate::storage::ObjectId;
+        use crate::storage::memory::Op;
+        let r = rig();
+        let a = r.mem.control("a").unwrap();
+        let ma = r.store("a");
+        std::thread::scope(|s| {
+            let held = a.hold_until_dropped(Op::Put);
+            // 调用自己拿着句柄，和数据层里的写一样；放开之后只剩它拿着。
+            let slow = s.spawn(move || ma.put(ObjectId([1; 16]), b"x"));
+            a.wait_held(1);
+            // 写得慢、但盘好好的时候下线：放开了，还在写。
+            set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+            r.live.release_taken_offline(&r.layer);
+            for _ in 0..5 {
+                r.live.check_released();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(r.live.stuck().is_empty(), "还在写，不是卡住");
+            // 写完的算进展。
+            let before = r.live.calls_done();
+            drop(held);
+            slow.join().unwrap().unwrap();
+            assert_ne!(r.live.calls_done(), before);
+            assert!(r.live.stuck().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_location_let_go_of_whose_marker_cannot_be_read_is_stuck() {
+        use crate::storage::ObjectId;
+        use crate::storage::memory::Op;
+        let r = rig();
+        let ida = r.id("a");
+        let a = r.mem.control("a").unwrap();
+        let ma = r.store("a");
+        std::thread::scope(|s| {
+            let held = a.hold_until_dropped(Op::Put);
+            s.spawn(move || ma.put(ObjectId([1; 16]), b"x"));
+            a.wait_held(1);
+            r.live.detach(&r.layer, ida);
+            assert!(r.live.stuck().is_empty());
+            // 放开之后才卡住的，照样看得出来。
+            a.swap_identity(None);
+            let settled = |what: &str, stuck: &[&str]| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while r.live.stuck() != stuck {
+                    assert!(std::time::Instant::now() < deadline, "{what}");
+                    r.live.check_released();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            settled("读不到自己的身份标记：卡住了", &["a"]);
+            // 又读得到了：可能只是慢，接着等。
+            a.swap_identity(Some(ida));
+            settled("又读得到了", &[]);
+            drop(held);
+        });
     }
 
     #[test]
