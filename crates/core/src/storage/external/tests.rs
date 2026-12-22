@@ -642,7 +642,12 @@ fn processes_the_driver_started_end_with_it() {
     let gone =
         |pid: &str| std::fs::read(format!("/proc/{pid}/cmdline")).map_or(true, |b| b.is_empty());
     let own = s.current().unwrap().pid().unwrap().to_string();
-    assert!(!gone(&child) && !gone(&own));
+    let begun = Instant::now();
+    // 刚换成新程序的一瞬间 cmdline 也是空的。
+    while gone(&child) || gone(&own) {
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
     s.crash();
     let begun = Instant::now();
     while !gone(&child) || !gone(&own) {

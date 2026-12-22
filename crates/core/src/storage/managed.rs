@@ -252,6 +252,15 @@ impl ManagedStore {
         Self::new(self.0.id, self.0.inner.clone(), self.0.opts.clone())
     }
 
+    /// 后台没有正在做的检查：测试里等它们做完，不和下一步抢。
+    #[cfg(test)]
+    pub(crate) fn settled(&self) -> bool {
+        let s = &self.0;
+        [&s.confirming, &s.checking, &s.refreshing]
+            .iter()
+            .all(|b| !b.load(Ordering::SeqCst))
+    }
+
     /// 有没有正在驱动里的调用。
     pub fn in_use(&self) -> bool {
         *self.0.in_flight.lock().unwrap() > 0

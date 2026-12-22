@@ -639,15 +639,18 @@ mod tests {
                 assert!(Instant::now() < deadline, "自动上线没有做完");
                 std::thread::sleep(Duration::from_millis(1));
             }
-            for m in self.live.managed() {
-                m.check();
-            }
-            let watched: Vec<_> = {
+            let mut all = self.live.managed();
+            {
                 let w = self.live.auto.watched.lock().unwrap();
-                w.iter().map(|(_, _, m)| m.clone()).collect()
-            };
-            for m in watched {
+                all.extend(w.iter().map(|(_, _, m)| m.clone()));
+            }
+            for m in all {
                 m.check();
+                // 巡视自己开始的那次探测也做完：真的常驻进程隔 5 秒才有下一次。
+                while !m.settled() {
+                    assert!(Instant::now() < deadline, "探测没有做完");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
 
