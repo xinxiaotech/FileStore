@@ -1562,6 +1562,35 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     let shown = ok(&db, &["file", "rule", "show", "/录播/2024"], None);
     assert!(shown.contains("上级目录 /录播 设了规则"), "{shown}");
 
+    // 对放置的影响按存储位置真正的状态算：新标签命中的绑定点名了另一块盘。
+    let second = dir.path().join("disk2");
+    std::fs::create_dir(&second).unwrap();
+    let config = format!("path={}", second.display());
+    let add = [
+        "location",
+        "add",
+        "d2",
+        "--driver",
+        "local-dir",
+        "-c",
+        &config,
+    ];
+    ok(&db, &add, None);
+    let req = ["fs", "requirement", "add", "录制盘", "--clause", "1"];
+    ok(&db, &[&req[..], &["--at", "1=d2"]].concat(), None);
+    let bind = ["fs", "binding", "add", "用途=录制", "--placement", "录制盘"];
+    ok(&db, &bind, None);
+    let dry_run = || ok(&db, &["file", "rule", "apply", "/录播", "--dry-run"], None);
+    let out = dry_run();
+    assert!(
+        out.contains("预计复制 3 字节：d1 → d2 3 字节") && !out.contains("离线"),
+        "{out}"
+    );
+    let desired = |d| ok(&db, &["location", "set", "d2", "--desired", d], None);
+    desired("read-only");
+    assert!(dry_run().contains("点名的存储位置 d2 现在只读"));
+    desired("enabled");
+
     // 对已有文件应用：先只列出，再执行。
     let dry = ok(&db, &["file", "rule", "apply", "/录播", "--dry-run"], None);
     assert!(

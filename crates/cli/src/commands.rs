@@ -1750,6 +1750,12 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
             | files::FileCommand::Truncate { .. }
     ) {
         Need::Data
+    } else if matches!(
+        cmd,
+        files::FileCommand::Rule(crate::rules_cmd::RuleCommand::Apply { .. })
+    ) {
+        // 要按存储位置现在的状态估算对放置的影响；不接入就都成了离线。
+        Need::Report
     } else {
         Need::Nothing
     };

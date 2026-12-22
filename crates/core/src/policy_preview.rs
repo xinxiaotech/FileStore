@@ -282,9 +282,12 @@ pub fn unwritable_named(
             .is_some_and(|old| old.clauses == r.clauses && before.used_by(r.id) == users);
         !users.is_empty() && !same
     });
-    let ids: BTreeSet<LocationId> = touched
-        .flat_map(|r| r.clauses.iter().flat_map(|c| c.selector.named_ids()))
-        .collect();
+    let ids = touched.flat_map(|r| r.clauses.iter().flat_map(|c| c.selector.named_ids()));
+    unwritable(&ids.collect(), locations)
+}
+
+/// `ids` 里现在放不了新副本的存储位置，各一句话。
+fn unwritable(ids: &BTreeSet<LocationId>, locations: &[LocationInfo]) -> Vec<String> {
     locations
         .iter()
         .filter(|l| ids.contains(&l.id))
@@ -308,7 +311,7 @@ pub fn unwritable_named(
                 return None;
             };
             Some(format!(
-                "点名的存储位置 {} 现在{state}：能写之前不会往那里放副本，上面估算的复制不含它。",
+                "点名的存储位置 {} 现在{state}：能写之前不会往那里放副本，估算的复制不含它。",
                 l.name
             ))
         })
@@ -553,12 +556,19 @@ pub fn preview_tag_changes(
     };
     let mut changed = Vec::new();
     let mut count = 0;
+    // 新的策略点名的存储位置：预期位置和两种缓存。
+    let mut named: BTreeSet<LocationId> = BTreeSet::new();
     for (blob, before, after) in files {
         let (old, new) = (policy(before)?, policy(after)?);
         if old == new {
             continue;
         }
         count += 1;
+        let caches = [&new.read_cache, &new.write.cache].into_iter().flatten();
+        let clauses = caches.flat_map(|c| &c.clauses);
+        for clause in new.expected_placement.iter().chain(clauses) {
+            named.extend(clause.selector.named_ids());
+        }
         if let Some(b) = blob {
             changed.push((*b, true, old, new));
         }
@@ -572,6 +582,7 @@ pub fn preview_tag_changes(
         let (mut out, policies) = estimate(c, &now, &now, &changed)?;
         out.files = count;
         conflicts(&mut out, &policies, locations, fallback);
+        out.conflicts.extend(unwritable(&named, locations));
         Ok(out)
     })
 }

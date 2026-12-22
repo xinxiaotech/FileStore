@@ -332,6 +332,42 @@ fn a_preview_of_named_locations_tells_what_reconcile_then_does() {
     policy_store::change(&meta, &to_ssd).unwrap();
     fs.data.reconcile().unwrap();
     assert_eq!(tiers(&meta, blob), set(&["ssd"]));
+
+    // 改标签让文件用上点名的副本要求：同样要说点名的现在不能写。
+    let named = |name: &str, id| {
+        let clause = ReplicaRequirementClause::n_of(1, Selector::named([id]));
+        let create = ConfigChange::CreateRequirement {
+            name: name.into(),
+            clauses: vec![clause],
+        };
+        policy_store::change(&meta, &create).unwrap().1.unwrap()
+    };
+    let (cold, unused) = (
+        named("冷", locations[0].id),
+        named("没用到", locations[1].id),
+    );
+    let bind = ConfigChange::AddBinding {
+        condition: vec![("类型".into(), "冷".into())],
+        parts: placement(cold),
+    };
+    policy_store::change(&meta, &bind).unwrap();
+    assert!(unused > 0);
+    let mut down = locations.clone();
+    for l in &mut down[..2] {
+        l.desired = crate::placement::DesiredState::ReadOnly;
+    }
+    let tags = |v: &str| std::iter::once(("类型".to_string(), v.to_string())).collect();
+    let p = crate::policy_preview::preview_tag_changes(
+        &meta,
+        &down,
+        None,
+        &policy_store::config(&meta).unwrap(),
+        &[(Some(blob), tags("热"), tags("冷"))],
+    )
+    .unwrap();
+    assert_eq!((p.files, p.copy_bytes), (1, 0));
+    assert_eq!(p.conflicts.len(), 1, "{:?}", p.conflicts);
+    assert!(p.conflicts[0].contains("点名的存储位置 loc0 现在只读"));
 }
 
 #[test]
