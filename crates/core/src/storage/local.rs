@@ -268,34 +268,23 @@ fn classify(e: &io::Error) -> StorageError {
     }
 }
 
-/// 创建目录（含上级）。新建出来的每一级都要把它的名字写进上一级并落盘，
-/// 否则崩溃后新目录里已经落盘的 object 会因为目录项丢失而找不到。
-fn make_dir(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
+/// 在 `root` 里创建目录 `sub`（可以有几级）。`root` 自己不在时失败，绝不把它建出来：存储位置的目录被
+/// 移走（盘被拔掉、改了名）时，建出来的空目录会占着原来的路径。新建出来的每一级都要把它的名字写进
+/// 上一级并落盘，否则崩溃后新目录里已经落盘的 object 会因为目录项丢失而找不到。
+fn make_dir(root: &Path, sub: &Path) -> io::Result<()> {
+    if root.join(sub).is_dir() {
         return Ok(());
     }
-    let mut missing = Vec::new();
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if p.as_os_str().is_empty() || p.is_dir() {
-            break;
-        }
-        missing.push(p);
-        cur = p.parent();
-    }
-    for p in missing.iter().rev() {
-        match DirBuilder::new().private().create(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+    let mut parent = root.to_path_buf();
+    for level in sub.components() {
+        let dir = parent.join(level);
+        // 只建这一级：上一级（包括 `root`）不在时系统报“不存在”，不看一眼再建，免得中间被移走。
+        match DirBuilder::new().private().create(&dir) {
+            Ok(()) => sync_dir(&parent)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        if let Some(parent) = p.parent() {
-            sync_dir(if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            })?;
-        }
+        parent = dir;
     }
     Ok(())
 }
@@ -333,8 +322,9 @@ impl Driver for LocalDirDriver {
 
 /// 在目录里实测创建、`fsync`、硬链接、改名和删除，完成后清理。
 fn probe_writable(root: &Path) -> io::Result<()> {
-    let dir = root.join(format!(".probe-{}", hex(&random16())));
-    make_dir(&dir)?;
+    let name = format!(".probe-{}", hex(&random16()));
+    make_dir(root, Path::new(&name))?;
+    let dir = root.join(name);
     let result = (|| {
         let a = dir.join("a");
         let mut f = OpenOptions::new()
@@ -545,6 +535,12 @@ impl LocalStore {
         Ok(())
     }
 
+    /// 建好根目录里面的目录 `dir`；根目录不在时失败（见 [`make_dir`]）。
+    fn make_parent(&self, dir: &Path) -> io::Result<()> {
+        let sub = dir.strip_prefix(&self.root).expect("在根目录里面");
+        make_dir(&self.root, sub)
+    }
+
     fn object_path(&self, id: ObjectId) -> PathBuf {
         let h = hex(&id.0);
         self.root.join("object").join(&h[0..2]).join(&h)
@@ -556,7 +552,7 @@ impl ObjectStore for LocalStore {
         self.guard_write()?;
         let target = self.object_path(id);
         let incoming = self.root.join("incoming");
-        make_dir(&incoming).map_err(|e| classify(&e))?;
+        make_dir(&self.root, Path::new("incoming")).map_err(|e| classify(&e))?;
         let tmp = incoming.join(temp_name(OBJECT));
         let written = (|| {
             let mut f = OpenOptions::new()
@@ -572,7 +568,7 @@ impl ObjectStore for LocalStore {
             return Err(classify(&e));
         }
         let parent = target.parent().expect("object 路径总有父目录");
-        if let Err(e) = make_dir(parent) {
+        if let Err(e) = self.make_parent(parent) {
             let _ = fs::remove_file(&tmp);
             return Err(classify(&e));
         }
@@ -718,8 +714,8 @@ impl ObjectStore for LocalStore {
         f.write_all(hex(&id.0).as_bytes())
             .map_err(|e| classify(&e))?;
         f.sync_all().map_err(|e| classify(&e))?;
-        make_dir(&self.root.join("incoming")).map_err(|e| classify(&e))?;
-        make_dir(&self.root.join("object")).map_err(|e| classify(&e))?;
+        make_dir(&self.root, Path::new("incoming")).map_err(|e| classify(&e))?;
+        make_dir(&self.root, Path::new("object")).map_err(|e| classify(&e))?;
         sync_dir(&self.root).map_err(|e| classify(&e))?;
         self.inner.lock().unwrap().expected = Some(id);
         Ok(())
@@ -737,7 +733,7 @@ impl ObjectStore for LocalStore {
         self.guard_write()?;
         let target = self.snapshot_path(name)?;
         let incoming = self.root.join("incoming");
-        make_dir(&incoming).map_err(|e| classify(&e))?;
+        make_dir(&self.root, Path::new("incoming")).map_err(|e| classify(&e))?;
         let tmp = incoming.join(temp_name(SNAPSHOT));
         let written = (|| {
             let mut f = OpenOptions::new()
@@ -753,7 +749,7 @@ impl ObjectStore for LocalStore {
             return Err(classify(&e));
         }
         let parent = target.parent().expect("快照路径总有父目录");
-        if let Err(e) = make_dir(parent) {
+        if let Err(e) = self.make_parent(parent) {
             let _ = fs::remove_file(&tmp);
             return Err(classify(&e));
         }
@@ -1164,6 +1160,55 @@ mod tests {
         assert_eq!(s.stat(), Err(StorageError::Unavailable));
         fs::rename(&moved, dir.path()).unwrap();
         assert_eq!(s.get(oid(1)).unwrap(), b"x");
+    }
+
+    /// 写到一半目录被移走：写入失败，原来的路径上不留下空架子，目录挪得回来、照样能用。
+    #[cfg(unix)]
+    #[test]
+    fn a_write_never_recreates_a_directory_that_was_moved_away() {
+        /// 读第一次时把存储位置的目录移走。
+        struct MoveAway(PathBuf, PathBuf);
+        impl Read for MoveAway {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.0.exists() {
+                    fs::rename(&self.0, &self.1)?;
+                }
+                Ok(0)
+            }
+        }
+        for link in ["hardlink", "rename"] {
+            let outer = tempfile::tempdir().unwrap();
+            let (root, moved) = (outer.path().join("disk"), outer.path().join("moved"));
+            fs::create_dir(&root).unwrap();
+            let s = open(&root, &[("link", link)]).unwrap();
+            s.init(lid(1)).unwrap();
+            // 快照第一次写时要建 `metadata/`：正好在移走之后。
+            let mut src = MoveAway(root.clone(), moved.clone());
+            assert_eq!(
+                s.put_snapshot("fs-a.db", &mut src, 0),
+                Err(StorageError::Unavailable)
+            );
+            assert!(!root.exists(), "{link}：把移走的目录又建了出来");
+            assert_eq!(s.put(oid(1), b"x"), Err(StorageError::Unavailable));
+            assert!(!root.exists(), "{link}");
+            fs::rename(&moved, &root).unwrap();
+            s.put(oid(1), b"x").unwrap();
+            s.put_snapshot("fs-a.db", &mut &b"y"[..], 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn directories_are_made_level_by_level_but_never_the_root_itself() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("disk");
+        let sub = Path::new("object").join("ab");
+        let e = make_dir(&root, &sub).unwrap_err();
+        assert_eq!(classify(&e), StorageError::Unavailable);
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        make_dir(&root, &sub).unwrap();
+        make_dir(&root, &sub).unwrap();
+        assert!(root.join(&sub).is_dir());
     }
 
     #[cfg(unix)]
