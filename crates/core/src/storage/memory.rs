@@ -80,6 +80,11 @@ impl Control {
         self.disk.lock().read_only = read_only;
     }
 
+    /// 改容量：`None` 是未知、不限制。
+    pub fn set_capacity(&self, capacity: Option<u64>) {
+        self.disk.lock().capacity = capacity;
+    }
+
     /// 换掉目录里的盘：身份标记变成 `id`（`None` 是没有标记的空目录），已经接入的实例之后的
     /// 调用返回“身份不符”，和本地目录驱动发现设备变了一样。换回原来的标记就又能用了。
     pub fn swap_identity(&self, id: Option<LocationId>) {

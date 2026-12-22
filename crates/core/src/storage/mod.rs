@@ -67,6 +67,11 @@ pub trait ObjectStore: Send + Sync {
     /// 总空间和可用空间，按需查询。
     fn stat(&self) -> Result<Stat, StorageError>;
 
+    /// 最近一次查到的空间，不访问存储位置；不记着的驱动现查。没有查到过时是空的。
+    fn recorded_stat(&self) -> Stat {
+        self.stat().unwrap_or_default()
+    }
+
     fn limits(&self) -> Limits;
 
     fn capabilities(&self) -> Capabilities;

@@ -53,6 +53,8 @@ struct HealthState {
     last_error: Option<LastError>,
     total: Option<u64>,
     free: Option<u64>,
+    /// 所在文件系统的标识（驱动给出的）。
+    filesystem: Option<u64>,
     /// 正在写的字节数：开始写时已经从 `free` 里扣掉，写完之前查到的空间里可能还没有它们。
     writing: u64,
     /// 写成了的字节数的累计（回绕）。查空间期间写成的，查到的数里可能没有，也要扣掉。
@@ -420,6 +422,7 @@ impl Shared {
             let mut h = self.health.state.lock().unwrap();
             let pending = h.writing.saturating_add(h.written.wrapping_sub(since));
             h.total = st.total;
+            h.filesystem = st.filesystem;
             h.free = st.free.map(|f| f.saturating_sub(pending));
         }
     }
@@ -512,6 +515,15 @@ impl ObjectStore for ManagedStore {
 
     fn stat(&self) -> Result<Stat, StorageError> {
         self.0.stat()
+    }
+
+    fn recorded_stat(&self) -> Stat {
+        let h = self.0.health.state.lock().unwrap();
+        Stat {
+            total: h.total,
+            free: h.free,
+            filesystem: h.filesystem,
+        }
     }
 
     fn limits(&self) -> Limits {

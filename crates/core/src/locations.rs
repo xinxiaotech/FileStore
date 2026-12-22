@@ -1800,6 +1800,24 @@ mod tests {
     }
 
     #[test]
+    fn the_space_reported_comes_from_the_record_and_does_not_touch_the_locations() {
+        use crate::storage::memory::Op;
+        let r = rig();
+        for n in ["a", "b"] {
+            r.mem.control(n).unwrap().set_capacity(Some(1000));
+            r.store(n).stat().unwrap();
+        }
+        r.live.invalidate();
+        let (_, before) = r.layer.capacity();
+        // a 卡住：报告空间不等它，也不多占一个名额。
+        let a = r.mem.control("a").unwrap();
+        a.hold(Op::Stat);
+        assert_eq!(finishes("报告空间", || r.layer.capacity()), (2000, before));
+        assert!(!r.store("a").in_use());
+        a.release(Op::Stat);
+    }
+
+    #[test]
     fn bringing_online_right_after_taking_offline_does_not_wait_for_calls_in_flight() {
         let (meta, drivers, clock) = setup();
         let a = tempfile::tempdir().unwrap();

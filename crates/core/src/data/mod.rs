@@ -309,7 +309,8 @@ impl DataLayer {
     /// 报告给使用方（挂载的 `df`、状态页）的总空间和可用空间，整个文件系统一种口径：
     ///
     /// - 只算现在能接收新数据的存储位置：启用、在线、已接入。只读、下线、排空中、离线的总空间
-    ///   和可用空间都不算；查询失败、给不出数值的也不算。
+    ///   和可用空间都不算；还没有查到过、给不出数值的也不算。
+    /// - 用最近一次查到的空间，不现查：一个存储位置没有回应时，看空间的人不跟着卡住。
     /// - 可用空间扣掉保留空间，不低于 0；触到保留空间的存储位置的总空间照算，可用空间是 0。
     /// - 不按份数折算：写一份要占几份的空间，由使用方自己理解。
     /// - 同一个底层文件系统上的几个存储位置（驱动给出相同的标识）只算一次：总空间和可用空间
@@ -324,12 +325,14 @@ impl DataLayer {
             let Some(store) = self.store(l.id) else {
                 continue;
             };
-            let Ok(st) = store.stat() else { continue };
+            let st = store.recorded_stat();
             let (Some(total), Some(free)) = (st.total, st.free) else {
                 continue;
             };
             let key = st.filesystem.ok_or(l.id);
             let e = seen.entry(key).or_insert((total, free, l.reserve));
+            // 各自记着的数不是同一时刻查的，取较小的。
+            e.1 = e.1.min(free);
             e.2 = e.2.min(l.reserve);
         }
         seen.values()
