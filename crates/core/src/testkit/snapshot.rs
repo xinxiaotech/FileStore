@@ -502,6 +502,8 @@ fn snapshots_taken_during_writes_are_consistent() {
             .unwrap();
         assert_eq!(a, b, "快照 {} 是半个事务", rep.name);
         seen.push(a);
+        // Windows 上删不掉还开着的文件。
+        drop(c);
         std::fs::remove_file(&target).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
