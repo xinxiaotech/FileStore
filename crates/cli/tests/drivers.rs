@@ -234,25 +234,33 @@ fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine(
     assert!(r.ok(&["location", "status"]).contains("重新启用"));
 
     let (_, info) = http(&addr, "GET", "/api/drivers/info", &[]);
-    assert!(info.contains("\"can_enable\":true"), "{info}");
+    assert!(info.contains("\"cannot_enable\":null"), "{info}");
+    let proxied = [("X-Real-IP", "192.0.2.1")];
+    let (_, info) = http(&addr, "GET", "/api/drivers/info", &proxied);
+    assert!(info.contains("不是在这台机器上"), "{info}");
     let enable = format!(
         "/api/drivers/enable?name=example-dir&fingerprint={}",
         text_field(&list, "fingerprint")
     );
-    // 经过代理来的、别的网页发的、看过的不是现在这份的，都不行。
+    // 经过代理来的、别的网页发的、没说是哪个网页发的（代理不一定留下痕迹）、看过的不是现在这份的，
+    // 都不行。
+    let here = format!("http://{addr}");
+    let page = [("Origin", here.as_str())];
     for h in [
-        ("X-Forwarded-For", "192.0.2.1"),
-        ("Origin", "http://example.com"),
+        &[page[0], ("X-Forwarded-For", "192.0.2.1")][..],
+        &[("Origin", "https://nas.example.com")],
+        &[("Origin", "null")],
+        &[],
     ] {
-        assert_eq!(http(&addr, "POST", &enable, &[h]).0, 403, "{h:?}");
+        assert_eq!(http(&addr, "POST", &enable, h).0, 403, "{h:?}");
     }
     let stale = format!(
         "/api/drivers/enable?name=example-dir&fingerprint={}",
         "0".repeat(64)
     );
-    assert_eq!(http(&addr, "POST", &stale, &[]).0, 409);
-    assert_eq!(http(&addr, "GET", &enable, &[]).0, 405);
-    assert_eq!(http(&addr, "POST", &enable, &[]).0, 200);
+    assert_eq!(http(&addr, "POST", &stale, &page).0, 409);
+    assert_eq!(http(&addr, "GET", &enable, &page).0, 405);
+    assert_eq!(http(&addr, "POST", &enable, &page).0, 200);
     // 在用着：不能停用。存储位置自己恢复。
     let disable = "/api/drivers/disable?name=example-dir";
     assert_eq!(http(&addr, "POST", disable, &[]).0, 409);

@@ -8,20 +8,33 @@ use filestore_core::storage::external::{DriverState, Installed, Manifest, Settin
 use crate::http::{Request, Response};
 use crate::{R, Services, fs_err, json, need_post, ok, param};
 
-/// 能不能从这个请求启用驱动，也就是让这台机器运行一个程序。比别的写操作严：只监听本机，而且请求
-/// 来自这台机器上的浏览器、没有经过代理；有登录的也一样。
-fn may_enable(svc: &Services, req: &Request) -> bool {
+/// 从这个请求不能启用驱动（也就是让这台机器运行一个程序）的原因；看不出不能的是 `None`。比别的写
+/// 操作严：只监听本机，而且请求来自这台机器上的浏览器、没有经过代理；有登录的也一样。
+///
+/// 普通的反向代理不一定留下痕迹，要靠浏览器在写操作里带的 `Origin` 才看得出来，所以启用时还要用
+/// [`from_local_page`]；读操作里浏览器不带它，这里说“看不出”不等于能启用。
+fn cannot_enable(svc: &Services, req: &Request) -> Option<&'static str> {
     let header = |k: &str| req.headers.get(k).map(String::as_str);
-    let local_origin = |o: &str| crate::is_local_host(o.split("://").nth(1).unwrap_or(""));
-    svc.listen
-        .get()
-        .is_some_and(|l| crate::listen_is_loopback(l))
-        && req.peer_loopback
+    let listen = svc.listen.get();
+    if !listen.is_some_and(|l| crate::listen_is_loopback(l)) {
+        return Some("服务监听的不是本机地址，别的机器也能访问");
+    }
+    let direct = req.peer_loopback
         && header("host").is_some_and(crate::is_local_host)
-        && header("origin").is_none_or(local_origin)
         && ["forwarded", "x-forwarded-for", "x-real-ip", "via"]
             .iter()
-            .all(|h| header(h).is_none())
+            .all(|h| header(h).is_none());
+    if !direct || (header("origin").is_some() && !from_local_page(req)) {
+        return Some("这个网页不是在这台机器上直接打开的");
+    }
+    None
+}
+
+/// 浏览器说这个请求是本机地址上的网页发的。没有说的不算：别处的浏览器经过代理来、代理去掉了它，或者
+/// 根本不是浏览器。
+fn from_local_page(req: &Request) -> bool {
+    let origin = req.headers.get("origin").and_then(|o| o.split_once("://"));
+    origin.is_some_and(|(_, host)| crate::is_local_host(host))
 }
 
 fn setting_json(s: &Setting) -> String {
@@ -133,7 +146,8 @@ pub(crate) fn list(svc: &Services) -> R {
     Ok(Response::json(200, json::array(out)))
 }
 
-/// 驱动目录在哪里、读不了的原因，和从这个浏览器能不能启用驱动。
+/// 驱动目录在哪里、读不了的原因。`cannot_enable`：已经看得出从这个浏览器不能启用驱动的原因；空的只是
+/// 看不出，启用时可能还会拒绝。
 pub(crate) fn info(svc: &Services, req: &Request) -> R {
     let dir = svc.drivers.dir();
     Ok(Response::json(
@@ -150,7 +164,10 @@ pub(crate) fn info(svc: &Services, req: &Request) -> R {
                     .err()
                     .map_or("null".into(), |e| json::string(&e)),
             ),
-            ("can_enable", may_enable(svc, req).to_string()),
+            (
+                "cannot_enable",
+                cannot_enable(svc, req).map_or("null".into(), json::string),
+            ),
         ]),
     ))
 }
@@ -159,11 +176,14 @@ pub(crate) fn info(svc: &Services, req: &Request) -> R {
 pub(crate) fn enable(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let id = param(req, "name")?;
-    if !may_enable(svc, req) {
+    let no = cannot_enable(svc, req).or_else(|| {
+        (!from_local_page(req)).then_some("看不出这个网页是在这台机器上打开的（请求里没有 Origin）")
+    });
+    if let Some(why) = no {
         return Err((
             403,
             format!(
-                "启用驱动就是让运行服务的这台机器运行一个程序，只能在这台机器上做：在它的终端里运行 filestore driver enable {id}"
+                "{why}。启用驱动就是让运行服务的这台机器运行一个程序，只能在这台机器上做：在它的终端里运行 filestore driver enable {id}"
             ),
         ));
     }
