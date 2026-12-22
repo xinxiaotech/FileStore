@@ -204,3 +204,73 @@ fn a_leftover_wal_of_the_old_database_is_refused_and_kept() {
     assert_eq!(std::fs::read(&bak).unwrap(), before);
     assert!(!beside(&bak, "-wal").exists() && !beside(&bak, "-shm").exists());
 }
+
+/// 目录里每个文件的路径和内容。
+fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.insert(p.clone(), Vec::new());
+                dirs.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// 恢复只读给出的目录：普通目录里的文件（哪怕在叫 incoming 的目录里）、存储位置里的都不动，
+/// 也不留下锁文件；正被常驻进程使用的、写不进去的目录也读得出来；同一个目录给几次只算一次。
+#[test]
+fn recovery_only_reads_the_directories_it_is_given() {
+    let r = Rig::new(1);
+    put(&r.db, "/a.txt", b"hello");
+    ok(&r.db, &["metadata", "snapshot"]);
+    let plain = r.disk(9);
+    std::fs::create_dir_all(plain.join("incoming")).unwrap();
+    std::fs::write(plain.join("incoming").join("photo.jpg"), b"mine").unwrap();
+    std::fs::remove_file(r.disk(1).join(".lock")).unwrap();
+    std::fs::write(r.disk(1).join("incoming").join("snapshot.0123abcd"), b"x").unwrap();
+    let before = (contents(&plain), contents(&r.disk(1)));
+    let same = |what: &str| {
+        assert!(contents(&plain) == before.0, "{what}");
+        assert!(contents(&r.disk(1)) == before.1, "{what}");
+    };
+    let out = text(&r.recover(&[9, 1], &["--list"]));
+    assert!(out.contains("1 份快照"), "{out}");
+    same("只列出");
+    let out = text(&r.recover(&[9], &["--list"]));
+    assert!(out.contains("没有找到"), "{out}");
+    // 把盘变成只读的样子；同一个目录换个写法再给一次。
+    #[cfg(unix)]
+    let ro = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(r.disk(1), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(not(unix))]
+    let ro = |_: u32| {};
+    ro(0o555);
+    let again = r.dir.path().join("d9").join("..").join("d1");
+    let aside = r.dir.path().join("old.db");
+    std::fs::rename(&r.db, &aside).unwrap();
+    let out = r.recover(&[1, 1, 9], &["--from", again.to_str().unwrap()]);
+    ro(0o755);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        text(&out).matches("就是给出的").count(),
+        1,
+        "{}",
+        text(&out)
+    );
+    same("恢复");
+    assert_eq!(r.cat("/a.txt"), b"hello");
+    // 正被另一个常驻进程使用：照样读得出来。
+    let _s = Serve::start(&r.db);
+    let out = text(&r.recover(&[1], &["--list"]));
+    assert!(out.contains("份快照"), "{out}");
+    assert!(out.contains("正被运行中的 filestore 使用"), "{out}");
+}

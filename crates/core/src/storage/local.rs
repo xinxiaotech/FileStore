@@ -302,6 +302,8 @@ enum Hold {
     Unmarked,
     /// 持有独占锁。
     Locked(File),
+    /// 只读地看一眼（[`LocalStore::read_only`]）：不上锁，什么也不写。
+    ReadOnly,
     Closed,
 }
 
@@ -333,6 +335,16 @@ pub struct LocalStore {
 
 impl LocalStore {
     fn open(p: Parsed) -> Result<Self, StorageError> {
+        let store = Self::unmarked(p)?;
+        // 有身份标记才是存储位置：这时才上锁、清理。没有的可能是没挂载的挂载点，或者用户
+        // 自己的目录，里面碰巧也有叫 incoming 的目录。
+        if store.marker().exists() {
+            store.take_lock(&mut store.inner.lock().unwrap())?;
+        }
+        Ok(store)
+    }
+
+    fn unmarked(p: Parsed) -> Result<Self, StorageError> {
         let meta = fs::metadata(&p.path).map_err(|e| classify(&e))?;
         if !meta.is_dir() {
             return Err(StorageError::NeedsAttention(format!(
@@ -340,7 +352,7 @@ impl LocalStore {
                 p.path.display()
             )));
         }
-        let store = Self {
+        Ok(Self {
             root: p.path,
             limits: p.limits,
             link: p.link,
@@ -350,13 +362,25 @@ impl LocalStore {
                 expected: None,
             }),
             place: Mutex::new(()),
-        };
-        // 有身份标记才是存储位置：这时才上锁、清理。没有的可能是没挂载的挂载点，或者用户
-        // 自己的目录，里面碰巧也有叫 incoming 的目录。
-        if store.marker().exists() {
-            store.take_lock(&mut store.inner.lock().unwrap())?;
-        }
+        })
+    }
+
+    /// 只读地打开一个目录，恢复元数据库时读里面的身份标记和快照用：什么也不建、不删，不要求目录
+    /// 可写，也不要求它是存储位置。正被另一个实例使用时照样能读（见 [`LocalStore::in_use`]）。
+    pub fn read_only(path: &Path) -> Result<Self, StorageError> {
+        let store = Self::unmarked(Parsed {
+            path: path.to_path_buf(),
+            limits: default_limits(),
+            link: LinkMode::HardLink,
+        })?;
+        store.inner.lock().unwrap().hold = Hold::ReadOnly;
         Ok(store)
+    }
+
+    /// 目录是不是正被另一个实例独占着。只看已有的锁文件，没有就不建。
+    pub fn in_use(&self) -> bool {
+        File::open(self.root.join(".lock"))
+            .is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 
     /// 上独占锁，然后清掉崩溃时留在 incoming/ 里的临时文件。
@@ -417,6 +441,14 @@ impl LocalStore {
         self.guard_present()
     }
 
+    /// 写入和删除之前的检查：不是只读打开的，加上 [`LocalStore::guard`]。
+    fn guard_write(&self) -> Result<(), StorageError> {
+        if matches!(self.inner.lock().unwrap().hold, Hold::ReadOnly) {
+            return Err(StorageError::ReadOnly);
+        }
+        self.guard()
+    }
+
     /// 没有关闭，目录还在，所在设备没有变（盘没被换掉或没挂载）。
     fn guard_present(&self) -> Result<(), StorageError> {
         let inner = self.inner.lock().unwrap();
@@ -442,7 +474,7 @@ impl LocalStore {
 
 impl ObjectStore for LocalStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
-        self.guard()?;
+        self.guard_write()?;
         let target = self.object_path(id);
         let incoming = self.root.join("incoming");
         make_dir(&incoming).map_err(|e| classify(&e))?;
@@ -512,7 +544,7 @@ impl ObjectStore for LocalStore {
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.guard()?;
+        self.guard_write()?;
         match fs::remove_file(self.object_path(id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -557,8 +589,10 @@ impl ObjectStore for LocalStore {
         self.guard_present()?;
         {
             let mut inner = self.inner.lock().unwrap();
-            if matches!(inner.hold, Hold::Unmarked) {
-                self.take_lock(&mut inner)?;
+            match inner.hold {
+                Hold::Unmarked => self.take_lock(&mut inner)?,
+                Hold::ReadOnly => return Err(StorageError::ReadOnly),
+                Hold::Locked(_) | Hold::Closed => {}
             }
         }
         let mut f = match OpenOptions::new()
@@ -592,7 +626,7 @@ impl ObjectStore for LocalStore {
     }
 
     fn put_snapshot(&self, name: &str, src: &mut dyn Read, _len: u64) -> Result<(), StorageError> {
-        self.guard()?;
+        self.guard_write()?;
         let target = self.snapshot_path(name)?;
         let incoming = self.root.join("incoming");
         make_dir(&incoming).map_err(|e| classify(&e))?;
@@ -668,7 +702,7 @@ impl ObjectStore for LocalStore {
     }
 
     fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
-        self.guard()?;
+        self.guard_write()?;
         match fs::remove_file(self.snapshot_path(name)?) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -840,6 +874,35 @@ mod tests {
             fs::read_dir(dir.path().join("incoming")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn a_read_only_instance_reads_and_never_writes() {
+        let (dir, s) = fresh();
+        s.put(oid(1), b"x").unwrap();
+        s.put_snapshot("fs-a.db", &mut &b"snap"[..], 4).unwrap();
+        // 另一个实例正拿着锁也读得到。
+        let ro = LocalStore::read_only(dir.path()).unwrap();
+        assert!(ro.in_use());
+        assert_eq!(ro.identity().unwrap(), Some(lid(1)));
+        assert_eq!(ro.get(oid(1)).unwrap(), b"x");
+        assert_eq!(ro.list_snapshots().unwrap(), ["fs-a.db"]);
+        assert_eq!(ro.put(oid(2), b"y"), Err(StorageError::ReadOnly));
+        assert_eq!(ro.delete(oid(1)), Err(StorageError::ReadOnly));
+        assert_eq!(ro.delete_snapshot("fs-a.db"), Err(StorageError::ReadOnly));
+        assert_eq!(
+            ro.put_snapshot("fs-b.db", &mut &b"y"[..], 1),
+            Err(StorageError::ReadOnly)
+        );
+        assert_eq!(ro.init(lid(2)), Err(StorageError::ReadOnly));
+        s.close().unwrap();
+        assert!(!ro.in_use());
+        let plain = tempfile::tempdir().unwrap();
+        let ro = LocalStore::read_only(plain.path()).unwrap();
+        assert!(!ro.in_use());
+        assert_eq!(ro.identity().unwrap(), None);
+        assert!(ro.list_snapshots().unwrap().is_empty());
+        assert_eq!(fs::read_dir(plain.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -724,21 +724,26 @@ fn recover(
     list: bool,
 ) -> Result<(), Failure> {
     use filestore_core::snapshot::{self, Source};
-    use filestore_core::storage::{Driver, local::LocalDirDriver};
+    use filestore_core::storage::local::LocalStore;
     let mut sources = Vec::new();
+    let mut given = std::collections::BTreeSet::new();
     for dir in from {
-        let path = dir
-            .to_str()
-            .ok_or(format!("路径不是 UTF-8：{}", dir.display()))?;
-        if !dir.is_dir() {
-            return Err(format!("{} 不是目录", dir.display()));
+        // 同一个目录给了几次（或者换了写法）只算一次。
+        let real = std::fs::canonicalize(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+        if !given.insert(real) {
+            continue;
         }
-        let store = LocalDirDriver
-            .open(&Config::new().with("path", path))
-            .map_err(|e| format!("{}：{e}", dir.display()))?;
+        // 只读地打开：恢复不能改动里面的任何东西，只读挂载的盘也要能读。
+        let store = LocalStore::read_only(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+        if store.in_use() {
+            println!(
+                "注意：{} 正被运行中的 filestore 使用。如果就是这个文件系统的 serve 或 mount，它可能还拿着完整的元数据库",
+                dir.display()
+            );
+        }
         sources.push(Source {
             label: dir.display().to_string(),
-            store: Arc::from(store),
+            store: Arc::new(store),
         });
     }
     let now = SystemClock.now().0;
@@ -825,9 +830,6 @@ fn recover(
                 s.label
             );
         }
-    }
-    for s in &sources {
-        let _ = s.store.close();
     }
     println!(
         "快照之后的改动已经丢失：之后写入的数据在存储位置上没有记录，之后删除的数据可能已经被回收、读不出来。建议接着运行 filestore --db {} maintain check，找出读不出来的数据",
