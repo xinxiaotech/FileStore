@@ -405,6 +405,11 @@ struct ReadersState {
     open: Vec<(u64, rusqlite::InterruptHandle)>,
 }
 
+/// 停止之后再用元数据库的错误。
+fn stopped() -> DataError {
+    DataError::Meta("已经关闭，服务正在停止".into())
+}
+
 /// 登记着的一个只读连接；丢弃时去掉。
 struct Reading<'a>(&'a Readers, u64);
 
@@ -621,7 +626,7 @@ impl Meta {
         let mut conn: MutexGuard<'_, Option<Connection>> = self.conn.lock().unwrap();
         match conn.as_mut() {
             Some(c) => f(c),
-            None => Err(DataError::Meta("已经关闭，服务正在停止".into())),
+            None => Err(stopped()),
         }
     }
 
@@ -634,10 +639,14 @@ impl Meta {
         }
     }
 
+    fn stopping(&self) -> bool {
+        self.readers.state.lock().unwrap().stopping
+    }
+
     fn start_reading(&self, c: &Connection) -> Result<Reading<'_>, DataError> {
         let mut readers = self.readers.state.lock().unwrap();
         if readers.stopping {
-            return Err(DataError::Meta("服务正在停止".into()));
+            return Err(stopped());
         }
         let id = readers.next;
         readers.next += 1;
@@ -685,13 +694,10 @@ impl Meta {
         match &self.path {
             Some(path) if !self.detached() => {
                 // 停止之后连打开都不行：打开就会在旁边留下 WAL。
-                let mut c = {
-                    let readers = self.readers.state.lock().unwrap();
-                    if readers.stopping {
-                        return Err(DataError::Meta("服务正在停止".into()));
-                    }
-                    open_read_only(path)?
-                };
+                if self.stopping() {
+                    return Err(stopped());
+                }
+                let mut c = open_read_only(path)?;
                 // 排序和来回查索引用，比默认的 2 MiB 多一些；再多也快不了多少，只是多占内存。
                 c.execute_batch("PRAGMA cache_size=-16384")?;
                 let reading = self.start_reading(&c)?;
@@ -702,7 +708,11 @@ impl Meta {
                 // 先关掉连接再说读完了：元数据库等的就是没有别的连接。
                 drop(c);
                 drop(reading);
-                result
+                // 被打断的说清为什么，不说成元数据库出错。
+                match result {
+                    Err(_) if self.stopping() => Err(stopped()),
+                    r => r,
+                }
             }
             _ => self.with(|c| f(c)),
         }
@@ -1617,7 +1627,7 @@ mod version_tests {
             wait.recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(50));
             m.close().unwrap();
-            assert!(read.join().unwrap().is_err());
+            assert_eq!(read.join().unwrap(), Err(stopped()));
         });
         assert!(m.read(|_| Ok(())).is_err(), "关闭之后不再另开连接");
         let wal = path.with_file_name("m.db-wal");
