@@ -597,8 +597,8 @@ impl Meta {
         match &self.path {
             Some(path) if !self.detached() => {
                 let mut c = open_read_only(path)?;
-                // 从头读到尾要在表和索引之间来回跳，默认的 2 MiB 缓存装不下。
-                c.execute_batch("PRAGMA cache_size=-131072")?;
+                // 排序和来回查索引用，比默认的 2 MiB 多一些；再多也快不了多少，只是多占内存。
+                c.execute_batch("PRAGMA cache_size=-16384")?;
                 let tx = c.transaction()?;
                 f(&tx)
             }

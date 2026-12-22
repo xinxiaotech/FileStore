@@ -9,11 +9,16 @@ use rusqlite::params;
 use super::multi_location::{Multi, copies, lid, preview_change_at};
 use crate::clock::{ManualClock, Timestamp};
 use crate::data::{DataLayer, Options};
-use crate::location_preview::{Amount, LocationChange, Obstacle, Policies, preview};
+use crate::location_preview::{
+    Amount, Input, LocationChange, Obstacle, Policies, estimate_remembering, preview,
+};
 use crate::locations::Losses;
 use crate::meta::Meta;
 use crate::naming::{Ctx, Entry, Fs, ROOT, TagOrigin, TagPolicy, XattrFlag};
-use crate::placement::{LocationInfo, Locations, ReplicaRequirementClause, Selector, Tags};
+use crate::placement::{
+    DesiredState, LocationInfo, Locations, ObservedState, Policy, ReplicaRequirementClause,
+    Selector, Tags,
+};
 use crate::policy_store::{self, ConfigChange, PolicyParts};
 use crate::storage::memory::MemoryStore;
 use crate::storage::{LocationId, ObjectStore};
@@ -202,6 +207,196 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     });
     assert_eq!((stopped.unwrap(), calls), (None, 1));
     assert_eq!(remove(1).unwrap().lost, 1);
+}
+
+/// 存储位置（`disk` 的取值、可用空间、状态、保留不保留空间）、两个策略、各 object（大小、用不用第二个
+/// 策略、各处的副本是哪一种）、改动、用不用备用存储位置。
+type Case = (
+    Vec<(u8, u64, u8, bool)>,
+    [Policy; 2],
+    Vec<(u64, bool, Vec<u8>)>,
+    LocationChange,
+    bool,
+);
+
+/// 记住相同的 object 的预测（只看它放得了的存储位置）和每个都重新预测，结果一样：可用空间差不多、
+/// 放着放着先后就变、有的会放满，有的离线、只读、排空中，条目有分散条件，保底份数按标签数。
+#[test]
+fn remembering_equal_objects_changes_nothing() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    let clause = |count: u8, disk: u8, spread: bool| {
+        let selector = match disk {
+            0 | 1 => Selector::any(),
+            2 => Selector::tag("disk", "a"),
+            _ => Selector::named([lid(0), lid(3)]),
+        };
+        let c = match count {
+            0 => ReplicaRequirementClause::all_of(selector),
+            n => ReplicaRequirementClause::n_of(n as usize, selector),
+        };
+        if spread { c.spread_over("disk") } else { c }
+    };
+    let clause = (0u8..3, 0u8..4, any::<bool>()).prop_map(move |(n, d, s)| clause(n, d, s));
+    let policy = (
+        prop::collection::vec(clause, 1..3),
+        1usize..3,
+        any::<bool>(),
+    )
+        .prop_map(|(clauses, least, by_disk)| {
+            let mut p = Policy::new(clauses);
+            p.min_copies.copies = least;
+            p.min_copies.count_by = by_disk.then(|| "disk".into());
+            p
+        });
+    let location = (0u8..4, 40u64..120, 0u8..12, any::<bool>());
+    // 每个 object：大小、哪个策略、各存储位置上有没有副本（和是哪一种）。
+    let object = (1u64..9, any::<bool>(), prop::collection::vec(0u8..12, 7));
+    let change = prop_oneof![
+        Just(LocationChange::Drain { fallback: true }),
+        Just(LocationChange::Drain { fallback: false }),
+        Just(LocationChange::Enable),
+        Just(LocationChange::Remove),
+        Just(LocationChange::Tags(Tags::from([(
+            "disk".into(),
+            "a".into()
+        )]))),
+    ];
+    let case = (
+        prop::collection::vec(location, 2..8),
+        [policy.clone(), policy],
+        prop::collection::vec(object, 1..60),
+        change,
+        any::<bool>(),
+    );
+    let run = |(locations, policies, objects, change, spare): Case| {
+        let view: Vec<LocationInfo> = locations
+            .iter()
+            .enumerate()
+            .map(|(i, (disk, free, state, reserve))| {
+                let mut l = LocationInfo::new(lid(i), &format!("l{i}"));
+                if *disk < 3 {
+                    l = l.tag("disk", ["a", "b", "c"][*disk as usize]);
+                }
+                l.free = Some(*free);
+                l.reserve = if *reserve { 20 } else { 0 };
+                match state {
+                    0 => l.observed = ObservedState::Offline,
+                    1 => l.desired = DesiredState::ReadOnly,
+                    2 => l.desired = DesiredState::Drained,
+                    3 => l.desired = DesiredState::Pending,
+                    _ => {}
+                }
+                l
+            })
+            .collect();
+        let meta = Meta::open_memory().unwrap();
+        let mut of = Policies::new(policies[0].clone());
+        meta.with(|c| {
+            for (n, (size, second, copies)) in objects.iter().enumerate() {
+                let (object, blob) = ([n as u8 + 1; 16], [n as u8 + 1; 16]);
+                if *second {
+                    of.set(crate::data::BlobId(blob), policies[1].clone());
+                }
+                c.execute(
+                    "INSERT INTO object VALUES(?1, ?2, ?2, 0, 'none', NULL, ?2)",
+                    params![object, *size as i64],
+                )?;
+                c.execute(
+                    "INSERT INTO slice VALUES(?1, 0, 0, 1, ?2, 0, 1)",
+                    params![blob, object],
+                )?;
+                for (i, kind) in copies.iter().enumerate().take(view.len()) {
+                    // 持久、缓存、备用、被隔离、暂缓修复；别的没有副本。
+                    let (expire, fallback, quarantined) = match kind {
+                        0..=2 | 6 => (None, false, None),
+                        3 => (Some(1), false, None),
+                        4 => (Some(1), true, None),
+                        5 => (None, false, Some(1)),
+                        _ => continue,
+                    };
+                    c.execute(
+                        "INSERT INTO replica(object_id, location_id, expire_at, fallback,
+                                             quarantined_at)
+                         VALUES(?1, ?2, ?3, ?4, ?5)",
+                        params![object, lid(i).0, expire, fallback, quarantined],
+                    )?;
+                    if *kind == 6 {
+                        c.execute(
+                            "INSERT INTO repair_held VALUES(?1, ?2, 'corrupt', 0)",
+                            params![object, lid(i).0],
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let selector = Selector::tag("disk", "b");
+        let input = Input {
+            before: &view,
+            shared: &[(lid(0), 7), (lid(1), 7)],
+            fallback: spare.then_some(&selector),
+            policies: &of,
+            loc: lid(1),
+            changes: std::slice::from_ref(&change),
+        };
+        let [all, some, none] = [usize::MAX, 3, 0].map(|remember| {
+            meta.with(|c| estimate_remembering(c, &input, remember, &mut |_, _| true))
+                .unwrap()
+        });
+        prop_assert_eq!(&all, &none);
+        prop_assert_eq!(&some, &none);
+        Ok(())
+    };
+    // 随机试出来过的两种：能放的不止一个、但因为别处只读只放得了一份；以后才移除的副本要看离线的
+    // 存储位置放不放得下。
+    let two = Policy::new(vec![
+        ReplicaRequirementClause::n_of(1, Selector::any()),
+        ReplicaRequirementClause::all_of(Selector::named([lid(0), lid(3)])),
+    ]);
+    let all = Policy::new(vec![ReplicaRequirementClause::all_of(Selector::any())]);
+    let one = |at: [u8; 3]| [&at[..], &[7; 4][..]].concat();
+    let objects = [
+        (1, [0, 0, 0]),
+        (5, [7, 7, 3]),
+        (8, [0, 7, 3]),
+        (7, [7, 7, 3]),
+        (1, [0, 3, 7]),
+        (1, [0, 7, 7]),
+    ];
+    run((
+        vec![(0, 40, 1, false), (0, 105, 4, false), (2, 96, 4, false)],
+        [two.clone(), two],
+        objects.map(|(size, at)| (size, false, one(at))).to_vec(),
+        LocationChange::Drain { fallback: true },
+        false,
+    ))
+    .unwrap();
+    let objects = [
+        (2, [0, 7, 0]),
+        (7, [7, 7, 0]),
+        (5, [0, 7, 0]),
+        (7, [7, 7, 0]),
+    ];
+    run((
+        vec![(0, 40, 0, true), (0, 40, 4, false), (0, 40, 2, false)],
+        [all.clone(), all],
+        objects.map(|(size, at)| (size, false, one(at))).to_vec(),
+        LocationChange::Remove,
+        false,
+    ))
+    .unwrap();
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256),
+        ..Config::default()
+    });
+    runner.run(&case, run).unwrap();
 }
 
 /// 量一百万份副本时预览和强制移除的开销：几个存储位置、可用空间差得很多或者几乎一样。

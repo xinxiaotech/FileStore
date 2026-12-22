@@ -1964,12 +1964,16 @@ pub(super) fn preview_change_at(
             .unwrap()
     };
     let was = tables();
-    let out = m
-        .meta
-        .with(|c| crate::location_preview::estimate(c, &input, &mut |_, _| true))
-        .unwrap()
-        .unwrap()
-        .0;
+    let [out, one_by_one] = [usize::MAX, 0].map(|remember| {
+        m.meta
+            .with(|c| {
+                crate::location_preview::estimate_remembering(c, &input, remember, &mut |_, _| true)
+            })
+            .unwrap()
+            .unwrap()
+            .0
+    });
+    assert_eq!(out, one_by_one, "相同的 object 只算一次，结果不一样");
     assert_eq!(tables(), was, "预览改了元数据库");
     out
 }

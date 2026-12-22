@@ -529,6 +529,10 @@ pub(crate) fn changed_view(
 /// 一种假定的情形（改动前或改动后）：存储位置视图，和按已经预测的复制扣过的可用空间。
 struct World<'a> {
     view: Vec<LocationInfo>,
+    /// 都在线、可写、有空间时的样子：看一个 object 有没有要放的，不看空间。
+    ideal: Vec<LocationInfo>,
+    /// 状态照旧、都有空间时的样子。
+    roomy: Vec<LocationInfo>,
     shared: &'a [(LocationId, u64)],
     /// 可用空间从多到少的先后：规划只看先后，和放不放得下。
     rank: Vec<u16>,
@@ -536,7 +540,13 @@ struct World<'a> {
 
 impl<'a> World<'a> {
     fn new(view: Vec<LocationInfo>, shared: &'a [(LocationId, u64)]) -> Self {
+        let mut roomy = view.clone();
+        for l in &mut roomy {
+            (l.free, l.reserve) = (None, 0);
+        }
         let mut w = Self {
+            ideal: by_configuration(&view),
+            roomy,
             view,
             shared,
             rank: Vec::new(),
@@ -570,18 +580,62 @@ impl<'a> World<'a> {
         }
     }
 
-    /// 放 `size` 字节时，规划的结果由它决定：各存储位置放不放得下，和可用空间的先后。
-    fn key(&self, size: u64) -> (Vec<bool>, Vec<u16>) {
-        let least = |l: &LocationInfo| l.reserve.saturating_add(size.saturating_sub(1));
-        let fits = self
-            .view
-            .iter()
-            .map(|l| l.free.is_none_or(|f| f > least(l)));
-        (fits.collect(), self.rank.clone())
+    /// 放 `size` 字节、可以放到 `into` 里的几个时，规划的结果由它决定：哪几个放不下，放得下的里面
+    /// 哪几个会被先看到。
+    fn key(&self, into: &Candidates, size: u64) -> Vec<u16> {
+        let fits = |i: usize| {
+            let l = &self.view[i];
+            let least = l.reserve.saturating_add(size.saturating_sub(1));
+            l.free.is_none_or(|f| f > least)
+        };
+        let mut out: Vec<u16> = Vec::new();
+        let listed = into.class_of.iter().enumerate();
+        out.extend(
+            listed
+                .filter(|(i, class)| class.is_some() && !fits(*i))
+                .map(|(i, _)| i as u16),
+        );
+        if into.class_of.is_empty() {
+            return out;
+        }
+        // 都要放、也都放得下时不看先后。
+        if !(into.all && out.is_empty()) {
+            out.push(u16::MAX);
+            let mut seen = vec![0; into.classes];
+            for &i in &self.rank {
+                let Some(class) = into.class_of[i as usize] else {
+                    continue;
+                };
+                if seen[class] < into.depth && fits(i as usize) {
+                    seen[class] += 1;
+                    out.push(i);
+                }
+            }
+        }
+        out
     }
 }
 
-type RoomKey = (Vec<bool>, Vec<u16>);
+/// 一个 object 缺的副本可以放到哪些存储位置，只看设置和它现在的副本，不看空间。
+#[derive(Default)]
+struct Candidates {
+    /// 视图里的每个存储位置：不能放是空的；能放的分类，同一类的（满足同样的条目，分散和计数的取值也
+    /// 相同）换着用结果只差是哪一个。
+    class_of: Vec<Option<usize>>,
+    classes: usize,
+    /// 每一类里最多看可用空间最多的几个：要放的份数有限，再往后的轮不到。
+    depth: usize,
+    /// 都放得下时每一个都会放。
+    all: bool,
+}
+
+/// 策略和副本分布相同的 object 共同的：要不要预测，看哪些存储位置的空间。
+struct Shape {
+    /// 这次改动碰不到它，它也没有要放的副本。
+    skip: bool,
+    /// 改动前后各自可以放到哪里；没有要放的是空的。
+    into: [Candidates; 2],
+}
 
 /// 一个 object 改动前后的差别。
 struct Delta {
@@ -622,6 +676,107 @@ struct Compare<'a> {
 }
 
 impl Compare<'_> {
+    /// 备用存储位置里有没有 `l`；没有条件的选择器按没有设置算。
+    fn spare(&self, l: &LocationInfo) -> bool {
+        let fallback = self.input.fallback.filter(|s| !s.is_any());
+        fallback.is_some_and(|s| s.matches(l))
+    }
+
+    /// 这次改动的存储位置，改动前后有没有能让策略用到它的。
+    fn wanted(&self, policy: &Policy) -> bool {
+        let views = [self.input.before, &self.after_view];
+        let here = views.iter().flat_map(|v| v.iter());
+        here.filter(|l| l.id == self.input.loc).any(|l| {
+            let clauses = &policy.expected_placement;
+            clauses.iter().any(|c| c.selector.matches(l)) || self.spare(l)
+        })
+    }
+
+    fn shape(&self, policy: &Policy, replicas: &ObjectReplicas, worlds: &[World<'_>; 2]) -> Shape {
+        let loc = self.input.loc;
+        let into = [
+            self.candidates(policy, replicas, &worlds[0]),
+            self.candidates(policy, &self.replicas_after(replicas), &worlds[1]),
+        ];
+        let here = replicas.any_held
+            || replicas.quarantined.contains(&loc)
+            || replicas.counted.iter().any(|r| r.loc == loc);
+        Shape {
+            skip: !here && !self.wanted(policy) && into.iter().all(|c| c.class_of.is_empty()),
+            into,
+        }
+    }
+
+    /// 按配置（都在线、可写、有空间）也没有要放的，就不会往任何地方放，和空间无关。
+    fn candidates(
+        &self,
+        policy: &Policy,
+        replicas: &ObjectReplicas,
+        world: &World<'_>,
+    ) -> Candidates {
+        let durable = replicas.durable();
+        let plan = plan_avoiding(policy, &world.ideal, &durable, &replicas.quarantined);
+        let ideal = forecast(policy, self.input.fallback, &world.ideal, replicas, false);
+        if plan.add.is_empty() && ideal.copy.is_empty() {
+            return Candidates::default();
+        }
+        let roomy = plan_avoiding(policy, &world.roomy, &durable, &replicas.quarantined);
+        let clauses = &policy.expected_placement;
+        let min = &policy.min_copies;
+        let takes = |l: &LocationInfo| {
+            l.desired == DesiredState::Enabled && l.observed == ObservedState::Online
+        };
+        // 现在读不到、上线之后放得了的，以后才移除的副本（`later`）要看。
+        let later = reachable(&world.view);
+        let mut classes = Vec::new();
+        let class_of: Vec<Option<usize>> = world
+            .view
+            .iter()
+            .zip(&later)
+            .map(|(l, later)| {
+                let open = takes(l);
+                let matched: Vec<bool> = clauses.iter().map(|c| c.selector.matches(l)).collect();
+                let spare = self.spare(l);
+                if !(open || self.may_wait && takes(later))
+                    || durable.contains(&l.id)
+                    || replicas.quarantined.contains(&l.id)
+                    || !(spare || matched.contains(&true))
+                {
+                    return None;
+                }
+                let keys = clauses.iter().map(|c| c.spread_by.as_ref());
+                let values = keys
+                    .chain([min.count_by.as_ref()])
+                    .map(|k| k.and_then(|k| l.tags.get(k)).cloned());
+                let cached = replicas.counted.iter().any(|r| r.loc == l.id);
+                let class = (open, matched, spare, values.collect::<Vec<_>>(), cached);
+                Some(classes.iter().position(|c| *c == class).unwrap_or_else(|| {
+                    classes.push(class);
+                    classes.len() - 1
+                }))
+            })
+            .collect();
+        let count = |only_open: bool| {
+            let known = class_of.iter().zip(&world.view);
+            known
+                .filter(|(c, l)| c.is_some() && (!only_open || takes(l)))
+                .count()
+        };
+        let most = [plan.add.len(), ideal.copy.len(), roomy.add.len()];
+        let all_later = || {
+            let roomy = reachable(&world.roomy);
+            let plan = plan_avoiding(policy, &roomy, &durable, &replicas.quarantined);
+            plan.add.len() == count(false)
+        };
+        Candidates {
+            classes: classes.len(),
+            // 有的放不下时可能换着多放几份才凑得够，多看保底份数那么几个。
+            depth: most.into_iter().max().unwrap_or(0) + min.required(),
+            all: roomy.add.len() == count(true) && (!self.may_wait || all_later()),
+            class_of,
+        }
+    }
+
     /// 改动之后的副本记录：强制移除时去掉这里的。
     fn replicas_after(&self, replicas: &ObjectReplicas) -> ObjectReplicas {
         let mut out = replicas.clone();
@@ -842,10 +997,23 @@ impl Compare<'_> {
 /// 预计的结果，加上 [`Obstacle::Named`] 涉及的预期位置的条目（去重）。
 type Estimated = (LocationPreview, Vec<Vec<ReplicaRequirementClause>>);
 
+/// 最多记住几种 object 的预测：再多也只占几十 MiB。
+const REMEMBERED: usize = 1 << 15;
+
 /// 按 object id 的先后（和调和一样）逐个比较改动前后，累加起来。
 pub(crate) fn estimate(
     c: &Connection,
     input: &Input<'_>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Option<Estimated>, DataError> {
+    estimate_remembering(c, input, REMEMBERED, progress)
+}
+
+/// 同 [`estimate`]，最多记住 `remember` 种；0 是每个 object 都重新预测，结果应当一样。
+pub(crate) fn estimate_remembering(
+    c: &Connection,
+    input: &Input<'_>,
+    remember: usize,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Option<Estimated>, DataError> {
     let after_view = changed_view(input.before, input.loc, input.changes);
@@ -865,8 +1033,9 @@ pub(crate) fn estimate(
     let total: i64 = c.query_row("SELECT COUNT(*) FROM object", [], |r| r.get(0))?;
     let total = total.max(0) as usize;
 
-    type Key = (usize, ObjectReplicas, RoomKey, RoomKey);
-    let mut memo: HashMap<Key, Rc<Delta>> = HashMap::new();
+    // 按策略和副本分布；再按各自的编号和空间。
+    let mut shapes: HashMap<(usize, ObjectReplicas), (usize, Rc<Shape>)> = HashMap::new();
+    let mut memo: HashMap<(usize, [Vec<u16>; 2]), Rc<Delta>> = HashMap::new();
     let mut out = LocationPreview::default();
     let mut routes: BTreeMap<(LocationId, LocationId), Amount> = BTreeMap::new();
     let mut reclaim: BTreeMap<LocationId, Amount> = BTreeMap::new();
@@ -875,10 +1044,11 @@ pub(crate) fn estimate(
     let (mut later, mut waiting) = (0, BTreeSet::new());
     let (mut lost_at, mut notes) = (BTreeSet::new(), HashMap::<BlobId, BlobNote>::new());
 
+    // 加号让 SQLite 顺着表读、自己排序：按主键的索引走要在表里来回跳，缓存小时慢一倍。
     let mut objects = c.prepare(
         "SELECT o.object_id, o.stored_size,
                 (SELECT s.blob_id FROM slice s WHERE s.object_id=o.object_id LIMIT 1)
-         FROM object o ORDER BY o.object_id",
+         FROM object o ORDER BY +o.object_id",
     )?;
     let mut objects = objects.query([])?;
     let mut replicas = ReplicaStream::open(c)?;
@@ -901,18 +1071,36 @@ pub(crate) fn estimate(
         }
         let blob = BlobId(id_at(row, 2)?);
         let policy = input.policies.of_blob.get(&blob).copied().unwrap_or(0);
-        let key = (policy, of_object, worlds[0].key(size), worlds[1].key(size));
-        let delta = match memo.get(&key) {
+        // 种类多到记不下时从头记：只是多算几次，不多占内存。
+        if shapes.len() >= remember || memo.len() >= remember {
+            shapes.clear();
+            memo.clear();
+        }
+        let key = (policy, of_object);
+        let policy = &input.policies.list[policy];
+        let (number, shape) = match shapes.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let shape = Rc::new(compare.shape(policy, &key.1, &worlds));
+                let new = (shapes.len(), shape);
+                shapes.insert(key.clone(), new.clone());
+                new
+            }
+        };
+        if shape.skip && remember > 0 {
+            continue;
+        }
+        let room = [0, 1].map(|i| worlds[i].key(&shape.into[i], size));
+        let delta = match memo.get(&(number, room.clone())) {
             Some(d) => d.clone(),
             None => {
-                let policy = &input.policies.list[policy];
                 let d = Rc::new(compare.delta(policy, &key.1, &worlds, size));
                 if d.stuck.as_ref().is_some_and(|s| s.0 == Obstacle::Named)
                     && !named.contains(&policy.expected_placement)
                 {
                     named.push(policy.expected_placement.clone());
                 }
-                memo.insert(key, d.clone());
+                memo.insert((number, room), d.clone());
                 d
             }
         };
@@ -1138,7 +1326,7 @@ impl<'c> ReplicaStream<'c> {
             replicas: c.prepare(
                 "SELECT object_id, location_id, expire_at IS NOT NULL, fallback,
                         quarantined_at IS NOT NULL
-                 FROM replica ORDER BY object_id, location_id",
+                 FROM replica ORDER BY +object_id, +location_id",
             )?,
             held,
         })
