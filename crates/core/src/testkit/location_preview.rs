@@ -174,6 +174,7 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert_eq!((p.lost.objects, p.lost.files), (amount(1, 5), 1));
     assert_eq!(p.lost.paths, ["/相册/只在c.jpg"]);
     assert_eq!(p.named_by.len(), 1);
+    assert!(p.stuck.is_empty(), "丢失的不再说成补不上：{:?}", p.stuck);
     let p = run(&DRAIN);
     assert_eq!(
         (p.stuck[0].why, p.stuck[0].amount),

@@ -694,6 +694,8 @@ impl Compare<'_> {
         let below_min = enough(&views[0], &old) && !enough(&views[1], &new);
         let stays = here.filter(|_| !removed.contains(&loc));
         let stuck = match (self.input.draining(), stays) {
+            // 一份副本也不剩：不是补不上，是丢失了（见 `loss`）。
+            _ if after_replicas.counted.is_empty() => None,
             (true, None) => None,
             (true, Some(r)) if spare(r) => Some((Obstacle::RecoveryHold, Vec::new())),
             (true, Some(r)) if r.cache => Some((Obstacle::MinCopies, Vec::new())),
