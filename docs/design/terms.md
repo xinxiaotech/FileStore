@@ -57,6 +57,9 @@
 | 身份标记 | `identity` | 写在存储位置里的存储位置 ID，接入和上线时核对，防止接错 |
 | 期望状态 | `DesiredState`，字段 `desired` | 用户想让存储位置处于什么状态：待启用、启用、只读、下线、排空。名字描述目标，不描述是否已经完成 |
 | 观察状态 | `ObservedState`，字段 `observed` | 系统看到存储位置实际怎样：在线、正在确认、离线、需要处理、降级、设备只读 |
+| 待启用 | 期望状态的值 `Pending`（`pending`） | 存储位置添加之后、启用之前：什么都不用它，条目匹配时不算它；只能启用或移除 |
+| 迁移预览 | location preview，模块 `location_preview`，`LocationPreview`、`LocationChange` | 启用、改标签、排空、强制移除一个存储位置之前，说出会引起的复制和移除、搬不走的和原因、会丢失的数据；不改变任何东西 |
+| 会读不到的数据的摘要 | `LossDigest`，接口 `confirm` | 强制移除的预览给出、确认移除时带回的一个值，认得出会读不到的是哪些 object、各怎么了 |
 | 上线 | online | 把离线或下线的存储位置重新接入，核对身份标记：由用户触发，或者意外离线后自动恢复 |
 | 回到的期望状态 | 列 `resume_desired`，界面 `resumeDesired` | 下线或排空之前的期望状态（启用或只读）：上线、取消排空时回到它 |
 | 正在确认 | `confirming` | 接连访问不到之后，读身份标记确认存储位置是不是离线了的那几秒：不读写它，之后回到在线或者判定离线 |
@@ -65,6 +68,7 @@
 | 排空 | 期望状态的值 `Drained`（`drained`） | 目标是存储位置上不再有副本：把副本放到别处，完成后才能移除 |
 | 取消排空 | `cancel_drain`，命令 `location cancel-drain` | 排空中的存储位置回到排空之前的期望状态（启用或只读）；已经搬走的数据不再搬回 |
 | 唯一副本 | only copy，字段 `only_copy_bytes` | 某个 object 只在这一个存储位置上有的副本 |
+| 清点 | `Survey`，`DataLayer::survey` | 看一遍全部副本，数出各存储位置和整个文件系统的份数、大小；`counted_at` 是从什么时候开始数的 |
 | 调和 | reconcile | 后台按策略补缺的副本、删多余的副本 |
 | 全量调和的请求 | `param` 里的键 `reconcile_requested`，`request_full_reconcile` | 绑定、副本要求、文件系统级设置改了之后记下的“尽快对所有 object 调和一次”，做完才清掉 |
 | 整理 | compact | 把 tile 里零碎、被遮住的 slice 重写成新 object |

@@ -1,0 +1,349 @@
+//! 看一遍全部副本数出来的数：各存储位置上有多少、挡着排空的有多少，整个文件系统里还差多少。
+//!
+//! 界面每隔几秒就要这些数，副本很多时逐个存储位置、逐项去数太慢。这里在一个只读的连接上把 object 和
+//! 副本各按 id 排好、并着走一遍，一次全数出来，期间不占着元数据库的锁，占的内存也和副本多少无关
+//! （挡着排空的、靠缓存副本的要记下来再问策略）。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::forecast::RoomViews;
+use super::replica_stream::{ReplicaStream, id_at};
+use super::{BlobId, DataError, DataLayer, MinCopiesStatus, ObjectReplicas};
+use crate::locations::{Occupancy, Overview};
+use crate::meta::Meta;
+use crate::placement::{
+    DesiredState, LocationInfo, MinCopies, Policy, ReplicaRequirementClause, drain_stuck_by_naming,
+    plan_avoiding,
+};
+use crate::storage::{LocationId, ObjectId};
+
+/// 份数（或 object 数）和字节数。
+pub type Amount = (usize, u64);
+
+fn add(a: &mut Amount, bytes: u64) {
+    a.0 += 1;
+    a.1 += bytes;
+}
+
+/// 挡着一个存储位置排空完成的副本。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrainBlockers {
+    /// 受保护的缓存副本：去掉它剩下的副本就少于保底份数，淘汰不会去掉它。和淘汰用同一个判断，所以
+    /// 在不用备用存储位置的排空中的存储位置上，备用副本不算进剩下的。
+    pub protected: Amount,
+    /// 持久副本，按原因分开。
+    pub waits: DrainWaits,
+}
+
+/// 排空中的存储位置上挡着排空完成的持久副本：份数和字节数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrainWaits {
+    /// 预期位置放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
+    /// 它们。
+    pub unplaced: (usize, u64),
+    /// `unplaced` 里因为条目点名了这个存储位置、点名的里面又没有别的可选才放不下的（见
+    /// [`drain_stuck_by_naming`]）：不改设置就搬不走。
+    pub named: (usize, u64),
+    /// `named` 涉及的预期位置的条目，去重。
+    pub named_placements: Vec<Vec<ReplicaRequirementClause>>,
+    /// 条目凑得满，但分到的副本里有的在读不到的存储位置上：每份都读得到之前调和不移除多余的。
+    pub unreachable: (usize, u64),
+    /// `unreachable` 在等的存储位置。
+    pub unreachable_at: BTreeSet<LocationId>,
+}
+
+/// 一份副本为什么还留在排空中的存储位置上。`Unreachable` 里是空的时没有挡着，下次调和就移除。
+enum Wait {
+    Unplaced,
+    Unreachable(Vec<LocationId>),
+}
+
+/// 一次数出来的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Survey {
+    /// 每个存储位置上有多少。什么都没有的不在里面。
+    pub locations: BTreeMap<LocationId, Occupancy>,
+    /// 排空中的存储位置各被什么挡着。
+    pub drains: BTreeMap<LocationId, DrainBlockers>,
+    /// 按生效的周期现在到期、要核对的副本；不定期检查的不在里面。
+    pub due: BTreeMap<LocationId, Amount>,
+    /// 只有缓存副本（没有任何持久副本）的 object。
+    pub cache_only: Amount,
+    /// 靠缓存副本才达到保底份数的 object：持久副本按计数键算不够保底份数，有缓存副本补着（补上之后
+    /// 够不够都算）。这些缓存副本受保护，过了有效期也不淘汰。只有缓存副本的 object 也在其中。
+    pub protected_cache: Amount,
+    /// 有备用副本的 object。
+    pub fallback: Amount,
+    /// 有这么多份持久副本的 object 有几个。
+    durable: BTreeMap<usize, usize>,
+}
+
+impl Survey {
+    /// 持久副本少于 `copies` 份的 object 有几个。
+    pub fn short_of(&self, copies: usize) -> usize {
+        self.durable.range(..copies).map(|(_, n)| n).sum()
+    }
+}
+
+/// 只看元数据库就数得出来的。被隔离的副本不算副本，另外计数。
+#[derive(Default)]
+struct Tally {
+    objects: Amount,
+    /// 有这么多份持久副本的 object 有几个。
+    durable: BTreeMap<usize, usize>,
+    locations: BTreeMap<LocationId, Occupancy>,
+    due: BTreeMap<LocationId, Amount>,
+    cache_only: Amount,
+    fallback: Amount,
+    pending_delete: usize,
+    /// 要问策略才知道的：有缓存副本的、在排空中的存储位置上有副本的 object。副本分布是 `shapes`
+    /// 里的第几种，大小，所属的 blob。没有被引用的等着被回收，不在里面。
+    candidates: Vec<(u32, u64, BlobId)>,
+    shapes: Vec<ObjectReplicas>,
+}
+
+/// `due_before`：各存储位置上最后核对时间不晚于它的算到期；`draining`：要看是什么挡着排空的。
+/// `ask`：要不要记下 [`Tally::candidates`]。
+fn tally(
+    meta: &Meta,
+    due_before: &BTreeMap<LocationId, i64>,
+    draining: &[LocationId],
+    ask: bool,
+) -> Result<Tally, DataError> {
+    meta.read(|c| {
+        let mut out = Tally::default();
+        let mut numbers: HashMap<ObjectReplicas, u32> = HashMap::new();
+        let mut pending = c.prepare("SELECT location_id, COUNT(*) FROM gc_queue GROUP BY 1")?;
+        let mut rows = pending.query([])?;
+        while let Some(r) = rows.next()? {
+            let n = r.get::<_, i64>(1)? as usize;
+            out.pending_delete += n;
+            let l = out.locations.entry(LocationId(id_at(r, 0)?)).or_default();
+            l.pending_delete_count = n;
+        }
+        let mut owner = c.prepare("SELECT blob_id FROM slice WHERE object_id=?1 LIMIT 1")?;
+        // 加号让 SQLite 顺着表读、自己排序：按主键的索引走要在表里来回跳。
+        let mut objects =
+            c.prepare("SELECT object_id, stored_size, size FROM object ORDER BY +object_id")?;
+        let mut objects = objects.query([])?;
+        let mut replicas = ReplicaStream::open(c)?;
+        let mut replicas = replicas.start()?;
+        while let Some(row) = objects.next()? {
+            let object = ObjectId(id_at(row, 0)?);
+            let size = row.get::<_, i64>(1)?.max(0) as u64;
+            out.objects.0 += 1;
+            out.objects.1 += row.get::<_, i64>(2)?.max(0) as u64;
+            let of = replicas.of(object)?;
+            for l in &of.quarantined {
+                let o = out.locations.entry(*l).or_default();
+                o.quarantined_count += 1;
+                o.quarantined_bytes += size;
+            }
+            for (r, verified) in of.counted.iter().zip(replicas.verified()) {
+                let o = out.locations.entry(r.loc).or_default();
+                o.replica_count += 1;
+                o.replica_bytes += size;
+                if of.counted.len() == 1 {
+                    o.only_copy_count += 1;
+                    o.only_copy_bytes += size;
+                }
+                if r.fallback {
+                    o.fallback_replica_count += 1;
+                    o.fallback_replica_bytes += size;
+                }
+                if let Some(before) = due_before.get(&r.loc)
+                    && verified.is_none_or(|at| at <= *before)
+                {
+                    add(out.due.entry(r.loc).or_default(), size);
+                }
+            }
+            let durable = of.counted.iter().filter(|r| !r.cache).count();
+            *out.durable.entry(durable).or_default() += 1;
+            if durable == 0 && !of.counted.is_empty() {
+                add(&mut out.cache_only, size);
+            }
+            if of.counted.iter().any(|r| r.fallback) {
+                add(&mut out.fallback, size);
+            }
+            if ask
+                && of
+                    .counted
+                    .iter()
+                    .any(|r| r.cache || draining.contains(&r.loc))
+            {
+                let blob = owner
+                    .query([object.0.as_slice()])?
+                    .next()?
+                    .map(|r| id_at(r, 0))
+                    .transpose()?;
+                if let Some(blob) = blob {
+                    let shape = *numbers.entry(of).or_insert_with_key(|of| {
+                        out.shapes.push(of.clone());
+                        out.shapes.len() as u32 - 1
+                    });
+                    out.candidates.push((shape, size, BlobId(blob)));
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// 每个存储位置上有多少；什么都没有的不在里面。
+pub(crate) fn occupancies(meta: &Meta) -> Result<BTreeMap<LocationId, Occupancy>, DataError> {
+    Ok(tally(meta, &BTreeMap::new(), &[], false)?.locations)
+}
+
+/// 整个文件系统里数据的概况；`copies` 是策略要求的副本数。
+pub(crate) fn overview(meta: &Meta, copies: usize) -> Result<Overview, DataError> {
+    let t = tally(meta, &BTreeMap::new(), &[], false)?;
+    Ok(Overview {
+        object_count: t.objects.0 as u64,
+        object_bytes: t.objects.1,
+        under_replicated_count: t.durable.range(..copies).map(|(_, n)| *n as u64).sum(),
+        cache_only_count: t.cache_only.0 as u64,
+        pending_delete_count: t.pending_delete as u64,
+        quarantined_count: t
+            .locations
+            .values()
+            .map(|o| o.quarantined_count as u64)
+            .sum(),
+    })
+}
+
+impl DataLayer {
+    /// 看一遍全部副本，数出各存储位置和整个文件系统的数。副本很多时要几秒，期间别的操作照常。
+    pub fn survey(&self) -> Result<Survey, DataError> {
+        let draining: Vec<LocationId> = self
+            .view()
+            .iter()
+            .filter(|l| l.desired == DesiredState::Drained)
+            .map(|l| l.id)
+            .collect();
+        self.survey_draining(&draining)
+    }
+
+    /// 是什么挡着 `loc` 排空完成（它现在没有在排空也按在排空看）。
+    pub fn drain_blockers(&self, loc: LocationId) -> Result<DrainBlockers, DataError> {
+        let mut s = self.survey_draining(&[loc])?;
+        Ok(s.drains.remove(&loc).unwrap_or_default())
+    }
+
+    fn survey_draining(&self, draining: &[LocationId]) -> Result<Survey, DataError> {
+        let now = self.clock.now().0 as i64;
+        let due_before = crate::periodic::effective(&self.meta)?
+            .into_iter()
+            .filter_map(|(l, every)| Some((l, now - every.ms()? as i64)))
+            .collect();
+        let t = tally(&self.meta, &due_before, draining, true)?;
+        let view = self.view();
+        let mut drains: BTreeMap<LocationId, DrainBlockers> = draining
+            .iter()
+            .map(|l| (*l, DrainBlockers::default()))
+            .collect();
+        let mut protected_cache = (0, 0);
+        // 很多 object 的策略和副本分布相同：同样的只算一次。
+        let mut policies: Vec<Policy> = Vec::new();
+        let mut policy_of: HashMap<BlobId, usize> = HashMap::new();
+        let mut leans: HashMap<(usize, u32), bool> = HashMap::new();
+        let mut protects: HashMap<(usize, u32, LocationId), bool> = HashMap::new();
+        let mut rooms = RoomViews::new(&view);
+        let mut waits: HashMap<(usize, u32, Vec<bool>), Wait> = HashMap::new();
+        // 各个策略是不是因为点名了排空的存储位置才凑不满。
+        let mut named: HashMap<(usize, LocationId), bool> = HashMap::new();
+        for (shape, size, blob) in t.candidates {
+            let k = match policy_of.get(&blob) {
+                Some(k) => *k,
+                None => {
+                    let p = self.policy.policy_of(blob)?;
+                    let k = policies.iter().position(|q| *q == p).unwrap_or_else(|| {
+                        policies.push(p);
+                        policies.len() - 1
+                    });
+                    policy_of.insert(blob, k);
+                    k
+                }
+            };
+            let (policy, replicas) = (&policies[k], &t.shapes[shape as usize]);
+            let min = &policy.min_copies;
+            if *leans
+                .entry((k, shape))
+                .or_insert_with(|| leans_on_cache(min, &view, replicas))
+            {
+                add(&mut protected_cache, size);
+            }
+            for r in &replicas.counted {
+                let Some(d) = drains.get_mut(&r.loc) else {
+                    continue;
+                };
+                if !r.cache {
+                    // 和调和用同一个规划、同一个视图。
+                    let wait = waits
+                        .entry((k, shape, rooms.fits(size)))
+                        .or_insert_with(|| wait_of(policy, rooms.get(size), replicas));
+                    let by_name = || {
+                        let of = named.entry((k, r.loc));
+                        *of.or_insert_with(|| drain_stuck_by_naming(policy, &view, r.loc))
+                    };
+                    d.waits.count(wait, size, policy, by_name);
+                } else if *protects
+                    .entry((k, shape, r.loc))
+                    .or_insert_with(|| !replicas.min_copies_kept_without(min, &view, r.loc))
+                {
+                    add(&mut d.protected, size);
+                }
+            }
+        }
+        Ok(Survey {
+            locations: t.locations,
+            drains,
+            due: t.due,
+            cache_only: t.cache_only,
+            protected_cache,
+            fallback: t.fallback,
+            durable: t.durable,
+        })
+    }
+}
+
+/// 有没有缓存副本补着保底份数。
+fn leans_on_cache(min: &MinCopies, view: &[LocationInfo], replicas: &ObjectReplicas) -> bool {
+    let at = replicas.counted.iter().map(|r| (r.loc, r.cache));
+    let (have, cache) = MinCopiesStatus::count(min, view, at);
+    cache > 0 && have - cache < min.required()
+}
+
+/// 这个 object 在排空中的存储位置上的持久副本为什么还留着。
+fn wait_of(policy: &Policy, view: &[LocationInfo], replicas: &ObjectReplicas) -> Wait {
+    let existing = replicas.durable();
+    let plan = plan_avoiding(policy, view, &existing, &replicas.quarantined);
+    if !plan.full() {
+        return Wait::Unplaced;
+    }
+    let read = |id: &LocationId| view.iter().any(|l| l.id == *id && l.available());
+    let assigned = plan.assigned.iter().flatten();
+    let unread = assigned.filter(|id| existing.contains(id) && !read(id));
+    Wait::Unreachable(unread.copied().collect())
+}
+
+impl DrainWaits {
+    fn count(&mut self, wait: &Wait, size: u64, policy: &Policy, by_name: impl FnOnce() -> bool) {
+        match wait {
+            Wait::Unplaced => {
+                add(&mut self.unplaced, size);
+                if by_name() {
+                    add(&mut self.named, size);
+                    let placement = &policy.expected_placement;
+                    if !self.named_placements.contains(placement) {
+                        self.named_placements.push(placement.clone());
+                    }
+                }
+            }
+            Wait::Unreachable(at) if !at.is_empty() => {
+                add(&mut self.unreachable, size);
+                self.unreachable_at.extend(at.iter().copied());
+            }
+            Wait::Unreachable(_) => {}
+        }
+    }
+}

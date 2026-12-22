@@ -5,7 +5,7 @@ import { useApp } from '../app'
 import { attachRules, deleteRules, listRules } from '../api/rules'
 import { listDir } from '../api/files'
 import { Overlay } from '../components/Overlay'
-import { size } from '../format'
+import { countedAgo, size } from '../format'
 import { useLoad } from '../hooks'
 import { DESIRED_LABEL, OBSERVED_LABEL, type LocationInfo } from '../model/location'
 import { laterText, type BindingDraft, type BindingRow, type DraftNote, type FsLevelParts, type FsLevelSettings, type NamedLocation, type PendingChange, type PolicyParts, type PolicyPreview, type ReplicaRequirement } from '../model/policy'
@@ -269,8 +269,9 @@ export function PolicyPage() {
     fromBuiltin: (['placement', 'minCopies', 'read', 'write'] as const).filter((k) => fsParts[k] === undefined),
     builtin: BUILTIN,
     fileCount: data.fsLevelFileCount,
+    filesAgo: countedAgo(data.filesCountedAt, app.now),
     fallback: { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed), matched: data.fallbackMatched },
-    onFallback: data.fallbackObjectCount > 0 ? { objectCount: data.fallbackObjectCount, bytes: data.fallbackBytes } : null,
+    onFallback: data.fallbackObjectCount > 0 ? { objectCount: data.fallbackObjectCount, bytes: data.fallbackBytes, ago: countedAgo(data.fallbackCountedAt, app.now) } : null,
   }
   const bindings: BindingRow[] = data.bindings.map((b) => ({ id: String(b.id), condition: b.condition, parts: summary(b.parts, name), fileCount: b.fileCount }))
   const requirements: ReplicaRequirement[] = data.requirements.map((r) => ({

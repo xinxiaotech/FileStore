@@ -11,6 +11,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::naming::{Ctx, Fs, ROOT};
+use filestore_core::placement::DesiredState;
 use filestore_core::placement::Policy;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -34,6 +35,7 @@ fn setup(
             Config::new().with("path", dir.to_str().unwrap()),
         )
         .unwrap();
+        locations::set_desired(&meta, &format!("d{i}"), DesiredState::Enabled).unwrap();
     }
     // 保底份数和份数一样：刷出要等每一份都写成，测到的是写满这几份的速度。
     let change = filestore_core::policy_store::Change {

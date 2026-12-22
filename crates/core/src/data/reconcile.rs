@@ -16,15 +16,12 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::forecast::{Fate, RoomViews};
+use super::forecast::Fate;
 use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, is_intact, replicas_of, to16, ts};
-use crate::placement::{
-    LocationInfo, MinCopies, Plan, Policy, ReplicaRequirementClause, drain_stuck_by_naming,
-    plan_avoiding,
-};
+use crate::placement::{LocationInfo, MinCopies, Plan, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一次调和的统计。
@@ -439,8 +436,13 @@ impl DataLayer {
         //
         // 记着的是被隔离的副本时同样不登记（登记到期会删掉要留给用户确认的文件），但也不能
         // 当成已经有了：这次复制放弃。调用方看副本表之后，检查可能刚把它隔离。
+        //
+        // 规划之后刚移除的存储位置不登记、不写（见 [`super::takes_replicas`]）。
         let registered = self.meta.with(|c| {
             let tx = c.transaction()?;
+            if !super::takes_replicas(&tx, target)? {
+                return Err(DataError::RegistrationLost);
+            }
             let recorded: Option<bool> = tx
                 .query_row(
                     "SELECT quarantined_at IS NOT NULL FROM replica
@@ -523,7 +525,7 @@ impl DataLayer {
                 "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
                 params![object.0.as_slice(), target.0.as_slice()],
             )?;
-            if n == 0 {
+            if n == 0 || !super::takes_replicas(&tx, target)? {
                 return Err(DataError::RegistrationLost);
             }
             tx.execute(
@@ -588,136 +590,6 @@ impl DataLayer {
             Ok(fate)
         })
     }
-}
-
-impl DataLayer {
-    /// 排空中的存储位置 `loc` 上挡着排空完成的持久副本，按原因分开（见 [`DrainWaits`]）。
-    /// 受保护的缓存副本另算（[`DataLayer::protected_on`]）。
-    ///
-    /// 和调和用同一个规划、同一个视图，按显示时算，不记下来。备用副本接下了的已经不在了；
-    /// 被隔离的副本、没有被引用的 object 不算。
-    pub fn drain_waits(&self, loc: LocationId) -> Result<DrainWaits, DataError> {
-        let candidates: Vec<(ObjectId, u64, BlobId)> = self.meta.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT r.object_id, o.stored_size,
-                        (SELECT s.blob_id FROM slice s WHERE s.object_id = r.object_id LIMIT 1)
-                 FROM replica r JOIN object o ON o.object_id = r.object_id
-                 WHERE r.location_id=?1 AND r.expire_at IS NULL AND r.quarantined_at IS NULL",
-            )?;
-            let rows = stmt.query_map(params![loc.0.as_slice()], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<Vec<u8>>>(2)?,
-                ))
-            })?;
-            let mut v = Vec::new();
-            for row in rows {
-                let (object, size, blob) = row?;
-                if let Some(blob) = blob {
-                    v.push((ObjectId(to16(object)?), size as u64, BlobId(to16(blob)?)));
-                }
-            }
-            Ok(v)
-        })?;
-        let view = self.view();
-        let mut rooms = RoomViews::new(&view);
-        // 很多 object 的策略和副本分布相同：同样的规划只算一次。
-        let mut policies: Vec<Policy> = Vec::new();
-        let mut policy_of: HashMap<BlobId, usize> = HashMap::new();
-        type Key = (usize, Vec<LocationId>, Vec<LocationId>, Vec<bool>);
-        let mut plans: HashMap<Key, Wait> = HashMap::new();
-        let mut out = DrainWaits::default();
-        // 各个策略是不是因为点名了这里才凑不满。
-        let mut stuck: HashMap<usize, bool> = HashMap::new();
-        for (object, size, blob) in candidates {
-            let k = match policy_of.get(&blob) {
-                Some(k) => *k,
-                None => {
-                    let p = self.policy.policy_of(blob)?;
-                    let k = match policies.iter().position(|q| *q == p) {
-                        Some(i) => i,
-                        None => {
-                            policies.push(p);
-                            policies.len() - 1
-                        }
-                    };
-                    policy_of.insert(blob, k);
-                    k
-                }
-            };
-            let replicas = self.meta.with(|c| replicas_of(c, object))?;
-            let quarantined = &replicas.quarantined;
-            let key = (
-                k,
-                replicas.durable(),
-                quarantined.iter().copied().collect(),
-                rooms.fits(size),
-            );
-            let wait = plans.entry(key).or_insert_with_key(|(_, existing, ..)| {
-                let view = rooms.get(size);
-                let plan = plan_avoiding(&policies[k], view, existing, quarantined);
-                if !plan.full() {
-                    return Wait::Unplaced;
-                }
-                let read = |id: &LocationId| view.iter().any(|l| l.id == *id && l.available());
-                let assigned = plan.assigned.iter().flatten();
-                Wait::Unreachable(
-                    assigned
-                        .filter(|id| existing.contains(id) && !read(id))
-                        .copied()
-                        .collect(),
-                )
-            });
-            match wait {
-                Wait::Unplaced => {
-                    out.unplaced.0 += 1;
-                    out.unplaced.1 += size;
-                    let by_name = *stuck
-                        .entry(k)
-                        .or_insert_with(|| drain_stuck_by_naming(&policies[k], &view, loc));
-                    if by_name {
-                        out.named.0 += 1;
-                        out.named.1 += size;
-                        let placement = &policies[k].expected_placement;
-                        if !out.named_placements.contains(placement) {
-                            out.named_placements.push(placement.clone());
-                        }
-                    }
-                }
-                Wait::Unreachable(at) if !at.is_empty() => {
-                    out.unreachable.0 += 1;
-                    out.unreachable.1 += size;
-                    out.unreachable_at.extend(at.iter().copied());
-                }
-                Wait::Unreachable(_) => {}
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// 排空中的存储位置上挡着排空完成的持久副本：份数和字节数。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DrainWaits {
-    /// 预期位置放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
-    /// 它们。
-    pub unplaced: (usize, u64),
-    /// `unplaced` 里因为条目点名了这个存储位置、点名的里面又没有别的可选才放不下的（见
-    /// [`drain_stuck_by_naming`]）：不改设置就搬不走。
-    pub named: (usize, u64),
-    /// `named` 涉及的预期位置的条目，去重。
-    pub named_placements: Vec<Vec<ReplicaRequirementClause>>,
-    /// 条目凑得满，但分到的副本里有的在读不到的存储位置上：每份都读得到之前调和不移除多余的。
-    pub unreachable: (usize, u64),
-    /// `unreachable` 在等的存储位置。
-    pub unreachable_at: BTreeSet<LocationId>,
-}
-
-/// 一份副本为什么还留在排空中的存储位置上。`Unreachable` 里是空的时没有挡着，下次调和就移除。
-enum Wait {
-    Unplaced,
-    Unreachable(Vec<LocationId>),
 }
 
 #[derive(Default)]

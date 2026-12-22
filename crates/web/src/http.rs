@@ -16,6 +16,31 @@ pub struct Request {
     pub body_len: u64,
     /// 连接是不是来自本机。
     pub peer_loopback: bool,
+    /// 同一个连接，用来看对方还在不在。
+    peer: Option<TcpStream>,
+}
+
+impl Request {
+    /// 对方已经断开，没有人等着这次的结果了。请求体要已经读完。
+    pub fn abandoned(&self) -> bool {
+        self.peer.as_ref().is_some_and(peer_gone)
+    }
+}
+
+/// 连接的另一头是不是已经关掉了。不等，也不取走收到的内容；还有没读的内容时看不出来，按还在算。
+pub fn peer_gone(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let seen = stream.peek(&mut [0; 1]);
+    let _ = stream.set_nonblocking(false);
+    match seen {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+    }
 }
 
 /// 大响应体边读边写：长度，和把内容写到连接里的函数。
@@ -194,6 +219,7 @@ pub fn read_request(stream: &TcpStream) -> Result<Request, u16> {
         body: Box::new(r.take(body_len)),
         body_len,
         peer_loopback: stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()),
+        peer: stream.try_clone().ok(),
     })
 }
 
@@ -244,6 +270,24 @@ pub fn write_response(mut stream: &TcpStream, resp: Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_connection_is_noticed_without_reading_from_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        assert!(!peer_gone(&server));
+        client.write_all(b"x").unwrap();
+        let mut b = [0; 1];
+        server.read_exact(&mut b).unwrap();
+        assert_eq!((b, peer_gone(&server)), (*b"x", false));
+        drop(client);
+        let start = std::time::Instant::now();
+        while !peer_gone(&server) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn decodes_percent_escapes_and_queries() {

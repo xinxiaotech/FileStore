@@ -54,6 +54,30 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             v
         }
         Command::Umount { mountpoint } => vec!["umount".to_string(), abs(mountpoint)?],
+        Command::Location(LocationCommand::Remove { name, .. }) => {
+            let v = ["location", "remove", "--dry-run", "--", name];
+            v.map(String::from).to_vec()
+        }
+        Command::Location(LocationCommand::Set {
+            name,
+            tags,
+            clear_tags,
+            desired,
+            no_fallback,
+            ..
+        }) => {
+            let mut v: Vec<String> = ["location", "set", "--dry-run"].map(String::from).to_vec();
+            v.extend(tags.iter().map(|t| format!("--tag={t}")));
+            if *clear_tags {
+                v.push("--clear-tags".into());
+            }
+            v.extend(desired.iter().map(|d| format!("--desired={d}")));
+            if *no_fallback {
+                v.push("--no-fallback".into());
+            }
+            v.extend(["--".into(), name.clone()]);
+            v
+        }
         Command::Location(LocationCommand::Online { name }) => {
             vec!["location".into(), "online".into(), name.clone()]
         }

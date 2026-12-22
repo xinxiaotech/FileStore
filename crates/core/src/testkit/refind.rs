@@ -2,6 +2,7 @@
 
 use super::multi_location::{Multi, copies, lid};
 use crate::data::{BlobId, VerifyRuns};
+use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId};
 
 /// 写一个只有一个 object 的 blob。
@@ -45,6 +46,40 @@ fn a_moved_object_is_found_and_recorded_before_it_is_called_lost() {
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     // 再检查一遍：没有要找的了。
     assert!(m.layer.check().unwrap().refound.is_empty());
+}
+
+/// 待启用的存储位置上的文件不收：启用之前什么都不用它。启用之后再检查才找到。
+#[test]
+fn a_file_on_a_location_not_yet_enabled_is_not_taken() {
+    let m = Multi::new(2, copies(1));
+    let (id, object, from) = one(&m);
+    let to = other(&m, from);
+    let desired = |d| m.edit_location(Multi::index_of(to), |l| l.desired = d);
+    desired(DesiredState::Pending);
+    move_file(&m, object, from, to);
+    let r = m.layer.check().unwrap();
+    assert!(r.refound.is_empty());
+    assert_eq!(r.lost, vec![object]);
+    // 恢复保护期间不说丢失，也不结束保护：那里没有找过。
+    m.meta
+        .put_param("recovery_hold", Some("1 snapshot -"))
+        .unwrap();
+    let r = m.layer.check().unwrap();
+    assert!(r.lost.is_empty() && r.unsure == vec![object], "{r:?}");
+    assert_eq!(
+        m.layer
+            .recovery_hold()
+            .unwrap()
+            .unwrap()
+            .checked
+            .unwrap()
+            .missing,
+        [to]
+    );
+    desired(DesiredState::Enabled);
+    assert_eq!(m.layer.check().unwrap().refound, vec![(object, to)]);
+    assert_eq!(m.layer.recovery_hold().unwrap(), None);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
 #[test]

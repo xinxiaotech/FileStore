@@ -188,8 +188,8 @@ fn removing_surplus_and_evicting_leave_a_quarantined_replica_alone_and_do_not_co
     );
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     // 它算“只有缓存副本的 object”，受保护。
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
-    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
+    assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
 }
 
 #[test]

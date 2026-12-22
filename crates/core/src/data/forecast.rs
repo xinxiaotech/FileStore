@@ -180,6 +180,8 @@ pub(crate) struct Forecast {
     /// 做完之后留下的副本在哪里：持久副本、备用副本，和这次为保底份数转成缓存副本留下的。
     /// 别的缓存副本会过期，不算。
     pub remain: BTreeSet<LocationId>,
+    /// 做完之后的副本记录：复制成的加上了，移除的去掉了，为保底份数转成缓存副本的转了。
+    pub after: ObjectReplicas,
 }
 
 /// 预测现在调和这个 object 会做什么，不改变任何状态。
@@ -226,20 +228,26 @@ pub(crate) fn forecast(
         }
     }
     let all_copied = out.copy.iter().all(|l| after.has(*l));
+    let mut protected = BTreeSet::new();
     if all_copied && !on_hold {
-        out.remove = after
-            .removals(&plan, min, view)
-            .into_iter()
-            .filter(|(_, fate)| *fate == Fate::Remove)
-            .map(|(loc, _)| loc)
-            .collect();
+        for (loc, fate) in after.removals(&plan, min, view) {
+            match fate {
+                Fate::Remove => out.remove.push(loc),
+                _ => _ = protected.insert(loc),
+            }
+        }
     }
+    after.counted.retain(|r| !out.remove.contains(&r.loc));
     out.remain = after
         .counted
         .iter()
-        .filter(|r| (!r.cache || r.fallback) && !out.remove.contains(&r.loc))
+        .filter(|r| !r.cache || r.fallback)
         .map(|r| r.loc)
         .collect();
+    for r in &mut after.counted {
+        r.cache |= protected.contains(&r.loc);
+    }
+    out.after = after;
     out
 }
 

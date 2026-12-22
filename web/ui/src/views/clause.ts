@@ -1,4 +1,4 @@
-import type { Clause, ClauseRef, NamedLocation } from '../model/policy'
+import type { Clause, NamedLocation } from '../model/policy'
 
 /** 点名之后被移除的存储位置：没有名字了，带上 id 的开头，几个移除了的分得开。和后端的写法一致。 */
 export const removedText = (id: string) => `已移除的存储位置 ${id.slice(0, 8)}`
@@ -12,9 +12,4 @@ export function clauseText(r: Clause): string {
   const place = r.named ? namedText(r.named) || '（还没有选存储位置）' : r.selector
   const where = place ? `放在 ${place}` : '放在任意存储位置'
   return `${count}，${where}${r.spreadBy ? `，${r.spreadBy} 相同的至多一份` : ''}`
-}
-
-/** “副本要求名：条目”。 */
-export function clauseRefText(x: ClauseRef): string {
-  return `${x.requirement}：${clauseText(x.clause)}`
 }

@@ -51,6 +51,24 @@ pub struct Later {
     pub on_hold: bool,
 }
 
+impl Later {
+    /// 给人看的一句话。
+    pub fn text(&self) -> String {
+        let mut until = Vec::new();
+        if !self.waiting.is_empty() {
+            until.push(format!("{} 上线", self.waiting.join("、")));
+        }
+        if self.on_hold {
+            until.push("恢复保护结束".into());
+        }
+        format!(
+            "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
+            self.bytes,
+            until.join("、")
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preview {
     /// 策略会变的文件数（有 inode 的普通文件）。
@@ -124,18 +142,7 @@ impl Preview {
             ));
         }
         if let Some(l) = &self.later {
-            let mut until = Vec::new();
-            if !l.waiting.is_empty() {
-                until.push(format!("{} 上线", l.waiting.join("、")));
-            }
-            if l.on_hold {
-                until.push("恢复保护结束".into());
-            }
-            out.push(format!(
-                "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
-                l.bytes,
-                until.join("、")
-            ));
+            out.push(l.text());
         }
         for s in &self.short {
             out.push(match s.room {
@@ -292,7 +299,12 @@ fn unwritable(ids: &BTreeSet<LocationId>, locations: &[LocationInfo]) -> Vec<Str
         .iter()
         .filter(|l| ids.contains(&l.id))
         .filter_map(|l| {
-            let state = if l.desired == DesiredState::Drained {
+            let state = if l.desired == DesiredState::Pending {
+                return Some(format!(
+                    "点名的存储位置 {} 还没有启用：不往那里放副本，条目里也不算它。",
+                    l.name
+                ));
+            } else if l.desired == DesiredState::Drained {
                 return Some(format!(
                     "点名的存储位置 {} 正在排空：不往那里放副本，条目里也不算它。",
                     l.name
@@ -319,7 +331,7 @@ fn unwritable(ids: &BTreeSet<LocationId>, locations: &[LocationInfo]) -> Vec<Str
 }
 
 /// 同样的存储位置，离线、下线的都读得到之后的视图。下线的当作只读：读得到，但不往那里放。
-fn reachable(locations: &[LocationInfo]) -> Vec<LocationInfo> {
+pub(crate) fn reachable(locations: &[LocationInfo]) -> Vec<LocationInfo> {
     locations
         .iter()
         .cloned()
@@ -517,11 +529,13 @@ fn conflicts(
         let plan = crate::placement::plan(p, &ideal, &[]);
         for (clause, cp) in p.expected_placement.iter().zip(&plan.clauses) {
             if cp.no_match || cp.assigned < cp.needed {
+                let hint = policy_store::pending_hint([&clause.selector], locations);
                 let text = format!(
-                    "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份",
+                    "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份{}{hint}",
                     policy_store::clause_text(clause, &locations.into()),
                     cp.needed,
-                    if cp.no_match { 0 } else { cp.assigned }
+                    if cp.no_match { 0 } else { cp.assigned },
+                    if hint.is_empty() { "" } else { "。" }
                 );
                 if !out.conflicts.contains(&text) {
                     out.conflicts.push(text);
@@ -605,7 +619,7 @@ fn changes(
 /// 每条绑定的条件命中多少个普通文件（不论前面的绑定是否已经给出了各部分），按绑定的顺序；
 /// 以及一条绑定都没命中、全部用文件系统级设置的普通文件数。
 pub fn binding_hits(meta: &Meta, config: &PolicyConfig) -> Result<(Vec<usize>, usize), DataError> {
-    meta.with(|c| {
+    meta.read(|c| {
         let mut tags: HashMap<i64, Tags> = HashMap::new();
         let mut st = c.prepare("SELECT ino FROM inode WHERE blob_id IS NOT NULL")?;
         for row in st.query_map([], |r| r.get::<_, i64>(0))? {

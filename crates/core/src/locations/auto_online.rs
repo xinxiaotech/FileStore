@@ -240,11 +240,11 @@ impl AutoOnline {
     }
 }
 
-/// 设置上允许自动恢复：打开了，并且期望状态是要用它的。
+/// 设置上允许自动恢复：打开了，并且期望状态是要用它的。待启用的什么都不用它，等用户。
 pub(super) fn may_return(r: &LocationRecord) -> bool {
     let wanted = match r.desired {
         DesiredState::Enabled | DesiredState::ReadOnly | DesiredState::Drained => true,
-        DesiredState::Offline => false,
+        DesiredState::Pending | DesiredState::Offline => false,
     };
     wanted && r.auto_online
 }
@@ -559,6 +559,7 @@ mod tests {
         let id = add(&meta, &drivers, &clock, "a", "memory", config)
             .unwrap()
             .id;
+        desire(&meta, "a", DesiredState::Enabled).unwrap();
         let disk = mem.control("a").unwrap();
         before(&meta, &disk);
         let mut attached: Attached = attach_all(&meta, &drivers).unwrap();
@@ -873,6 +874,77 @@ mod tests {
         r.disk.set_offline(false);
         r.seconds_until_online();
         assert_eq!(list(&r.meta).unwrap()[0].desired, DesiredState::ReadOnly);
+    }
+
+    /// 待启用的没有人在用：离线了、没接入上，又能访问也只是说一声，等用户上线；启用之后和别的一样。
+    #[test]
+    fn a_location_that_is_not_enabled_yet_waits_for_the_user() {
+        for attached in [true, false] {
+            let mut r = rig(|m, disk| {
+                desire(m, "a", DesiredState::Pending).unwrap();
+                disk.set_offline(!attached);
+            });
+            if attached {
+                r.lose();
+            }
+            r.patrol_for(60);
+            r.disk.set_offline(false);
+            r.patrol_for(1800);
+            assert!(!r.online() && r.live.reachable(r.id));
+            let w = r.live.waiting()[0].clone();
+            assert!(w.describe().contains("不会自动恢复"), "{}", w.describe());
+            assert_eq!((w.auto, r.events()), (None, vec![]));
+            // 启用了，但还没有接入：它不是用户下线的，自己回来。
+            r.desire(DesiredState::Enabled);
+            let took = r.seconds_until_online();
+            assert!((10..=20).contains(&took), "{took}");
+        }
+    }
+
+    /// 命令行刚添加的，和意外离线的，由常驻进程的两处接入：同一个存储位置只接入一次。
+    #[test]
+    fn a_location_added_elsewhere_is_attached_once_and_then_looked_after() {
+        let mut r = rig(|_, _| {});
+        let config = Config::new().with("name", "b");
+        let clock = crate::clock::SystemClock;
+        let b = add(&r.meta, &r.drivers, &clock, "b", "memory", config)
+            .unwrap()
+            .id;
+        desire(&r.meta, "b", DesiredState::Enabled).unwrap();
+        // 还没轮到接入它：不算意外离线，不抢着接入。
+        r.patrol_for(60);
+        assert!(r.live.health_of(b).is_none() && r.events().is_empty());
+        assert_eq!(r.live.attach_added(&r.layer, &r.drivers), ["b"]);
+        let store = r.live.store_of(b).unwrap();
+        r.patrol_for(60);
+        assert_eq!(r.live.attach_added(&r.layer, &r.drivers), [""; 0]);
+        assert!(Arc::ptr_eq(&store, &r.live.store_of(b).unwrap()));
+        assert_eq!(r.live.managed().len(), 2);
+        assert_eq!(r.events(), []);
+    }
+
+    /// 刚添加的那次没有接入上：之后和启动时没接入上的一样自动恢复，不再当作新添加的。
+    #[test]
+    fn a_location_added_elsewhere_that_could_not_be_attached_comes_back() {
+        let mut r = rig(|_, _| {});
+        let mem = r.drivers[0].clone();
+        let config = Config::new().with("name", "b");
+        let clock = crate::clock::SystemClock;
+        let b = add(&r.meta, &r.drivers, &clock, "b", "memory", config)
+            .unwrap()
+            .id;
+        desire(&r.meta, "b", DesiredState::Enabled).unwrap();
+        // 那时还没有这种驱动可用。
+        assert!(r.live.attach_added(&r.layer, &[]).is_empty());
+        assert!(r.live.problem_of(b).is_some());
+        assert!(r.live.attach_added(&r.layer, &[mem]).is_empty());
+        r.id = b;
+        r.seconds_until_online();
+        assert!(matches!(
+            &r.events()[..],
+            [AutoEvent::Back { name, was_attached: false, .. }] if name == "b"
+        ));
+        assert_eq!(r.live.managed().len(), 2);
     }
 
     #[test]

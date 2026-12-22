@@ -208,7 +208,7 @@ export function PolicyView(p: PolicyViewProps) {
                         {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
                       </td>
                     ))}
-                    <td style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中</div></> : todo}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.fsLevel.filesAgo && <><br />{`文件数是 ${p.fsLevel.filesAgo}数的`}</>}</div></> : todo}</td>
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
@@ -222,7 +222,7 @@ export function PolicyView(p: PolicyViewProps) {
                   : p.fsLevel.fallback.selector
                   ? `备用存储位置：${p.fsLevel.fallback.selector}（现在匹配：${p.fsLevel.fallback.matched.join('、') || '没有'}）。`
                   : '备用存储位置：不用。预期位置和写缓存凑不够保底份数时，写入会失败。'}
-                {p.fsLevel.onFallback && `现在有 ${p.fsLevel.onFallback.objectCount.toLocaleString()} 个 object（${size(p.fsLevel.onFallback.bytes)}）临时放在那里。`}
+                {p.fsLevel.onFallback && `现在有 ${p.fsLevel.onFallback.objectCount.toLocaleString()} 个 object（${size(p.fsLevel.onFallback.bytes)}）临时放在那里${p.fsLevel.onFallback.ago ? `（${p.fsLevel.onFallback.ago}数的）` : ''}。`}
                 {' 在文件系统级设置里修改。'}
               </div>
             ) : (

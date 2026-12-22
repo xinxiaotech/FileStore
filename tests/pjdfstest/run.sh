@@ -13,7 +13,7 @@ F=/filestore
 $F --db /data/fs.db fs create >/dev/null
 # 不保留空间：测试结果不取决于容器里还剩多少磁盘空间。
 $F --db /data/fs.db fs reserve 0 >/dev/null
-$F --db /data/fs.db location add d1 --driver local-dir -c path=/data/disk1 >/dev/null
+$F --db /data/fs.db location add --enable d1 --driver local-dir -c path=/data/disk1 >/dev/null
 $F --db /data/fs.db mount /mnt/fs --allow-other >/out/mount.log 2>&1 &
 sleep 2
 cd /mnt/fs

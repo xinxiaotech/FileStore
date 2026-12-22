@@ -12,6 +12,7 @@ use rusqlite::{OptionalExtension, params};
 use super::repair::Found;
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, replicas_of};
+use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 
 /// 找了一遍的结果。
@@ -71,6 +72,9 @@ impl DataLayer {
     /// 为 `found` 里要判为丢失的 object 在没有它的副本记录的存储位置上找，找到的记成副本，并作为
     /// 核对通过的结论加进 `found`。每找一个 object 之前调用 `progress(已找的个数, 要找的个数)`，
     /// 它返回假就停下。
+    ///
+    /// 待启用的存储位置不找：启用之前什么都不用它。那里有没有不知道，按没找过算，恢复保护因此等到
+    /// 它启用（或用户解除）。
     pub(super) fn find_elsewhere(
         &self,
         found: &mut Vec<Found>,
@@ -93,6 +97,10 @@ impl DataLayer {
                 if recorded.quarantined.contains(&loc)
                     || recorded.counted.iter().any(|r| r.loc == loc)
                 {
+                    continue;
+                }
+                if l.desired == DesiredState::Pending {
+                    out.unsearched.insert(loc);
                     continue;
                 }
                 if !(l.available() && (relied.contains(&loc) || self.can_rely_on(&l))) {
@@ -126,7 +134,7 @@ impl DataLayer {
     }
 
     /// 把 `loc` 上刚核对通过的文件记成 `object` 的副本，返回记下了没有。object 已经不在、这里已经有
-    /// 记录、回收正在删它时不记。这个文件原来登记着待删除的，撤销登记：没有别的好副本，它不多余。
+    /// 记录、回收正在删它、存储位置刚移除时不记。这个文件原来登记着待删除的，撤销登记：没有别的好副本，它不多余。
     fn record_refound(
         &self,
         object: ObjectId,
@@ -150,7 +158,7 @@ impl DataLayer {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if !usable || claimed == Some(true) {
+            if !usable || claimed == Some(true) || !super::takes_replicas(&tx, loc)? {
                 return Ok(false);
             }
             tx.execute(

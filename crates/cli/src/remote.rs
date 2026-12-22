@@ -8,7 +8,7 @@
 //! - 请求：一行 `FILESTORE-CLI 1 <令牌>`，参数个数（u32），每个参数（u32 长度加内容），
 //!   随后是标准输入的若干块（u32 长度加内容），长度 0 表示结束。
 //! - 回应：若干帧（1 字节类型、u32 长度、内容）：1 标准输出，2 标准错误，3 结束（内容 1 字节，
-//!   0 成功、1 失败）。
+//!   0 成功、1 失败），4 进度（马上显示在标准错误上）。
 
 use std::io::{self, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -21,6 +21,7 @@ const MAGIC: &str = "FILESTORE-CLI 1";
 const OUT: u8 = 1;
 const ERR: u8 = 2;
 const DONE: u8 = 3;
+const NOTE: u8 = 4;
 const MAX_ARGS: u32 = 1000;
 const MAX_ARG_LEN: u32 = 1 << 20;
 const CHUNK: usize = 1 << 20;
@@ -65,9 +66,25 @@ fn publish(db: &Path, ep: &Endpoint) -> io::Result<()> {
     write!(f, "{} {}", ep.addr, ep.token)
 }
 
-/// 常驻进程这一侧：收到命令后执行。参数是命令行参数（不含程序名），后两个是标准输入和输出。
-pub type Handler =
-    dyn Fn(Vec<String>, &mut dyn Read, &mut dyn Write) -> Result<(), String> + Send + Sync;
+/// 常驻进程这一侧：收到命令后执行。参数是命令行参数（不含程序名）、标准输入和输出、发来命令的那一头。
+pub type Handler = dyn Fn(Vec<String>, &mut dyn Read, &mut dyn Write, &Client<'_>) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// 发来命令、等着结果的命令行。
+pub struct Client<'a>(&'a TcpStream);
+
+impl Client<'_> {
+    /// 命令行已经退出（比如按了 Ctrl-C）。标准输入读完之后才看得出来。
+    pub fn gone(&self) -> bool {
+        filestore_web::http::peer_gone(self.0)
+    }
+
+    /// 告诉它进行到哪里了。
+    pub fn note(&self, text: &str) {
+        let _ = write_frame(&mut &*self.0, NOTE, text.as_bytes());
+    }
+}
 
 pub struct Listener {
     db: PathBuf,
@@ -227,7 +244,7 @@ fn serve_one(stream: TcpStream, token: &str, handler: &Handler) -> io::Result<()
         stream: &stream,
         tag: OUT,
     });
-    let result = handler(args, &mut stdin, &mut out);
+    let result = handler(args, &mut stdin, &mut out, &Client(&stream));
     out.flush()?;
     drop(out);
     // 命令没读完的输入要读掉：带着没读的数据关闭连接会让对方收到“连接被重置”，丢掉已发出的输出。
@@ -292,6 +309,7 @@ pub fn call(
         r.read_exact(&mut data).map_err(io_err)?;
         match tag[0] {
             OUT => stdout.write_all(&data).map_err(|e| e.to_string())?,
+            NOTE => eprintln!("{}", String::from_utf8_lossy(&data)),
             ERR => message.push_str(&String::from_utf8_lossy(&data)),
             DONE => {
                 return if data.first() == Some(&0) {
