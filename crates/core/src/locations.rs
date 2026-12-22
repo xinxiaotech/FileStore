@@ -842,6 +842,9 @@ pub struct LiveLocations {
     /// 不再使用、但还有进行中的调用没结束的驱动实例：它们还拿着目录里的独占锁，重新接入之前
     /// 要先关掉。调用结束之前照样看着它们：盘可能只是慢，也可能没有回应。
     released: std::sync::Mutex<Vec<(LocationId, WeakManaged)>>,
+    /// 见过的存储位置的记录：启动时就有的，和之后添加、已经试过接入一次的（见
+    /// [`LiveLocations::attach_added`]）。
+    known: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
@@ -917,6 +920,7 @@ impl LiveLocations {
             problems: std::sync::Mutex::new(problems),
             busy: std::sync::Mutex::default(),
             released: std::sync::Mutex::default(),
+            known: std::sync::Mutex::new(records.iter().map(|r| r.id).collect()),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
         }
@@ -948,6 +952,91 @@ impl LiveLocations {
             .collect()
     }
 
+    /// 占住一个存储位置，正有人占着时等一会儿：只用在刚添加的，别处最多正好也在接入它。
+    fn claim_soon(&self, id: LocationId) -> Option<Claim<'_>> {
+        for _ in 0..100 {
+            if let Some(c) = self.claim(id) {
+                return Some(c);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    }
+
+    /// 接入别的进程（命令行）刚添加的存储位置，各只试一次，返回接入了哪几个的名字；没接入上的和启动时
+    /// 没接入的一样记下原因，等用户上线。
+    ///
+    /// 只看这个进程没有见过的记录：启动时就有的、判定离线的、下线的，都要用户上线，这里不碰。刚添加的
+    /// 那个盘没有回应时在自己的线程里等，这里最多等几秒。
+    pub fn attach_added(
+        self: &Arc<Self>,
+        layer: &Arc<crate::data::DataLayer>,
+        drivers: &[Arc<dyn Driver>],
+    ) -> Vec<String> {
+        let added: Vec<LocationRecord> = {
+            let records = list(&self.meta).unwrap_or_default();
+            let mut known = self.known.lock().unwrap();
+            let new = records.into_iter().filter(|r| known.insert(r.id));
+            new.filter(|r| r.desired != DesiredState::Offline).collect()
+        };
+        let mut attached = Vec::new();
+        for rec in added {
+            let (live, layer, drivers) = (self.clone(), layer.clone(), drivers.to_vec());
+            let (done, wait) = std::sync::mpsc::channel();
+            let name = rec.name.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = done.send(live.attach_once(&layer, &drivers, &rec));
+            });
+            if wait.recv_timeout(std::time::Duration::from_secs(5)) == Ok(true) {
+                attached.push(name);
+            }
+        }
+        attached
+    }
+
+    /// 接入一个刚添加的存储位置，返回是不是在这里接入的。
+    fn attach_once(
+        &self,
+        layer: &crate::data::DataLayer,
+        drivers: &[Arc<dyn Driver>],
+        rec: &LocationRecord,
+    ) -> bool {
+        // 占不到：正由添加它的网页请求接入。
+        let Some(_claim) = self.claim(rec.id) else {
+            return false;
+        };
+        if self.health_of(rec.id).is_some() {
+            return false;
+        }
+        let mut result = attach_one(rec, drivers);
+        // 添加它的命令记下它之后才放开目录里的锁：等它一下。
+        for _ in 0..20 {
+            match &result {
+                Err(e) if e.to_string().contains(crate::storage::BUSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    result = attach_one(rec, drivers);
+                }
+                _ => break,
+            }
+        }
+        match result {
+            Ok(store) => {
+                self.put_attached(layer, rec.id, store);
+                // 接入期间移除了或者改成了下线的，以用户的为准。
+                let wanted = self.still_wanted(rec.id).is_ok();
+                if !wanted {
+                    self.close(layer, rec.id);
+                }
+                wanted
+            }
+            Err(e) => {
+                self.set_problem(rec.id, e.to_string());
+                self.invalidate();
+                false
+            }
+        }
+    }
+
     /// 运行中接入一个已经添加（有记录）但还没接入的存储位置。
     pub fn attach_new(
         &self,
@@ -960,8 +1049,9 @@ impl LiveLocations {
             .into_iter()
             .find(|r| r.name == name)
             .ok_or_else(|| format!("没有叫 {name} 的存储位置"))?;
+        self.known.lock().unwrap().insert(rec.id);
         let _claim = self
-            .claim(rec.id)
+            .claim_soon(rec.id)
             .ok_or_else(|| format!("存储位置 {name} 正在接入，还没有结束"))?;
         if self.health_of(rec.id).is_some() {
             return Ok(());
@@ -2195,6 +2285,50 @@ mod tests {
             self.layer.flush(id).unwrap();
             self.layer.wait_background_writes();
         }
+    }
+
+    /// 别的进程刚添加的接入一次；启动时就有的、判定离线的、下线的、没接入上的都等用户上线。
+    #[test]
+    fn locations_added_by_another_process_are_attached_once() {
+        let r = rig();
+        let layer = Arc::new(r.layer);
+        let config = |n: &str| Config::new().with("name", n);
+        let clock = ManualClock::new(Timestamp(5));
+        let add = |n: &str| super::add(&r.meta, &r.drivers, &clock, n, "memory", config(n));
+        let attach = || r.live.attach_added(&layer, &r.drivers);
+        let id = |n: &str| find_by_name(&r.meta, n).unwrap();
+        // 启动时就有的 a 判定离线，又能访问了：不碰。
+        r.mem.control("a").unwrap().set_offline(true);
+        let a = r.live.managed()[0].clone();
+        for _ in 0..3 {
+            let _ = a.get(crate::storage::ObjectId([1; 16]));
+        }
+        wait_offline(&a);
+        r.mem.control("a").unwrap().set_offline(false);
+        assert!(attach().is_empty());
+        assert!(a.health().offline_for().is_some());
+
+        for n in ["c", "d", "e"] {
+            add(n).unwrap();
+        }
+        // d 已经不能访问；e 添加之后马上启用又下线了。
+        r.mem.control("d").unwrap().set_offline(true);
+        set_desired(&r.meta, "e", DesiredState::Enabled).unwrap();
+        set_desired(&r.meta, "e", DesiredState::Offline).unwrap();
+        assert_eq!(attach(), ["c"]);
+        assert!(r.live.health_of(id("c")).is_some_and(|h| h.online()));
+        assert!(r.live.problem_of(id("d")).is_some());
+        // 只试一次。
+        r.mem.control("d").unwrap().set_offline(false);
+        set_desired(&r.meta, "e", DesiredState::Enabled).unwrap();
+        assert!(attach().is_empty());
+        for n in ["d", "e"] {
+            assert!(r.live.health_of(id(n)).is_none(), "{n}");
+        }
+        // 正在被别处接入的等它，不重复接入。
+        add("f").unwrap();
+        r.live.attach_new(&layer, &r.drivers, "f").unwrap();
+        assert!(attach().is_empty());
     }
 
     /// 待启用的丢失过、又上线了也还是待启用：只有启用（先有预览）才往那里放数据。

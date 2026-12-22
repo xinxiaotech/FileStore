@@ -321,7 +321,15 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 let (k, v) = item
                     .split_once('=')
                     .ok_or(format!("配置项要写成 键=值：{item}"))?;
-                cfg = cfg.with(k, v);
+                // 路径换成绝对的：之后接入它的常驻进程，当前目录和这里不一样。
+                let v = match k {
+                    "path" => std::path::absolute(v)
+                        .map_err(|e| format!("{v}：{e}"))?
+                        .display()
+                        .to_string(),
+                    _ => v.to_string(),
+                };
+                cfg = cfg.with(k, &v);
             }
             let rec = locations::add(&meta, &builtin_drivers(), &SystemClock, &name, &driver, cfg)
                 .map_err(|e| e.to_string())?;

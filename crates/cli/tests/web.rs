@@ -1772,6 +1772,47 @@ fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
     (Server(child), addr)
 }
 
+/// 服务运行时从命令行添加、启用存储位置：不用重新启动，也不用上线，它自己接入，照要求复制过去。
+#[test]
+fn a_location_added_from_the_command_line_is_used_by_a_running_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let up = http(&addr, "POST", "/api/upload?path=/x", &[X], b"hello");
+    assert_eq!(up.0, 200);
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("新盘");
+    std::fs::create_dir(&disk).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        // 相对路径按命令行的当前目录算，不按服务的。
+        c.current_dir(dir.path()).arg("--db").arg(&db).args(args);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["fs", "policy", "--copies", "3"]);
+    let path = "path=新盘";
+    run(&["location", "add", "d3", "--driver", "local-dir", "-c", path]);
+    // 马上启用：预览已经看得到它在线。
+    let p = run(&["location", "set", "d3", "--desired", "enabled"]);
+    assert!(
+        p.contains("→ d3 1 份副本（5 B）") && !p.contains("放不了新副本"),
+        "{p}"
+    );
+    let start = std::time::Instant::now();
+    loop {
+        let (_, body) = http(&addr, "GET", "/api/location/usage?name=d3", &[], b"");
+        if String::from_utf8_lossy(&body).contains("\"replica_count\":1") {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "没有复制到新添加的存储位置"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 /// 服务运行时存储位置被它占着：命令行改存储位置之前的预览由它算，看得到在线和空间。
 #[test]
 fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {

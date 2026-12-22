@@ -10,7 +10,7 @@ use filestore_core::clock::SystemClock;
 use filestore_core::data::DataLayer;
 use filestore_core::locations::{LiveLocations, Waiting};
 use filestore_core::meta::Meta;
-use filestore_core::storage::LocationId;
+use filestore_core::storage::{LocationId, builtin_drivers};
 
 use crate::blob::blob;
 use crate::cli::*;
@@ -531,6 +531,8 @@ pub(crate) fn start_daemon(
                         c @ (LocationCommand::Set { dry_run: true, .. }
                         | LocationCommand::Remove { dry_run: true, .. }),
                     ) => {
+                        // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
+                        live.attach_added(&layer, &builtin_drivers());
                         live.invalidate();
                         // 读完（空的）标准输入，之后才看得出命令行还在不在。
                         let _ = std::io::copy(io.stdin, &mut std::io::sink());
@@ -608,6 +610,7 @@ pub(crate) fn start_daemon(
         o.layer.clone(),
         {
             let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
+            let (drivers, added) = (builtin_drivers(), events.clone());
             let seen = std::sync::Mutex::new(Vec::new());
             let note = move |live: &LiveLocations| {
                 for line in new_waiting(&mut seen.lock().unwrap(), live.waiting()) {
@@ -621,6 +624,12 @@ pub(crate) fn start_daemon(
             move || {
                 live.release_taken_offline(&layer);
                 live.check_released();
+                // 命令行在别的进程里添加的：接入它们，不用重新启动。
+                for name in live.attach_added(&layer, &drivers) {
+                    let line = format!("接入了新添加的存储位置 {name}");
+                    eprintln!("{line}");
+                    added.push(line);
+                }
                 note(&live);
                 live.managed()
             }
