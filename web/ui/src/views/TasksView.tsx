@@ -247,7 +247,7 @@ function PeriodicCard({ p, now, onSet }: { p: PeriodicCheckInfo; now: number; on
         {p.offlineDueCount > 0 && <span className="muted">{`离线的存储位置上另有 ${p.offlineDueCount.toLocaleString()} 份到期的副本，这一轮跳过，上线之后再查。`}</span>}
         {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
         {last && problems > last.quarantined && <span className="muted">{`上一轮发现的有问题的副本里，${(problems - last.quarantined).toLocaleString()} 份没有隔离（没有另一份好副本，或者所在的存储位置暂停了自动修复）。`}</span>}
-        <Note kind="info">{CHECK_COST_NOTE}</Note>
+        {(every !== 'off' || p.nextAt != null) && <Note kind="info">{CHECK_COST_NOTE}</Note>}
         {every === 'off' && <Note kind="warn">{`文件系统级设成了不定期检查：没有另设周期的存储位置都不定期检查。${CHECK_OFF_NOTE}`}</Note>}
         <span className="muted">一轮定期检查只看到期的副本，不算“上次检查”；它发现大量丢失时同样暂停对那个存储位置的自动修复，但不解除暂停（解除要整体检查或照常修复）。</span>
       </div>
@@ -281,7 +281,7 @@ export function PeriodicCheckDialog(p: { setting: CheckEvery | null; builtin: Ch
         )}
         <label className="radio"><input type="radio" name={name} checked={mode === 'off'} onChange={() => setMode('off')} /><span>不定期检查</span></label>
       </div>
-      <Note kind="info">{CHECK_COST_NOTE}</Note>
+      {mode !== 'off' && <Note kind="info">{CHECK_COST_NOTE}</Note>}
       {mode === 'off' && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>

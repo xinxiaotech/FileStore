@@ -518,6 +518,8 @@ export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null
   const name = useId()
   const valid = inherit || off || (days != null && Number.isInteger(days) && days >= 1)
   const builtin = p.builtin ? `用内置默认 ${checkEveryText(p.builtin)}` : '用内置默认'
+  // 跟随文件系统级设置、而它是不定期检查：开销的说明不适用，说明后果。读不到它时不知道，照常说明开销。
+  const followsOff = inherit && !p.globalError && p.global === 'off'
   const followed = p.globalError ? `跟随文件系统级设置（读不到它现在的值：${p.globalError}）` : p.global ? `跟随文件系统级设置（${checkEveryText(p.global)}）` : `跟随文件系统级设置（它没有设置，${builtin}）`
   return (
     <Dialog
@@ -536,8 +538,9 @@ export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null
         </div>
       )}
       {dueLine(p.l)}
-      <Note kind="info">{CHECK_COST_NOTE}</Note>
+      {!followsOff && !(!inherit && off) && <Note kind="info">{CHECK_COST_NOTE}</Note>}
       {!inherit && off && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
+      {followsOff && <Note kind="warn">{`跟随的文件系统级设置是不定期检查。${CHECK_OFF_NOTE}`}</Note>}
       <Failed error={p.error} />
     </Dialog>
   )
