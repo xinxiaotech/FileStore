@@ -10,6 +10,7 @@ mod dav;
 mod files_api;
 mod http;
 mod json;
+mod location_api;
 mod mounts_api;
 mod periodic_api;
 mod policy_api;
@@ -69,6 +70,8 @@ pub struct Services {
     pub tasks: Arc<filestore_core::tasks::Tasks>,
     /// “对已有文件应用”列出的改动：等用户挑选、开始。
     pub apply_plans: Mutex<rules_api::Plans>,
+    /// 正在算的存储位置改动的预览，用来问进度和取消。
+    pub location_previews: location_api::Previews,
 }
 
 pub struct Server {
@@ -424,6 +427,18 @@ pub(crate) fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
     }
 }
 
+/// 参数 `tags`：存储位置标签，写成 `键=值`，用逗号分隔。
+fn tags_param(req: &Request) -> Result<Tags, (u16, String)> {
+    let mut tags = Tags::new();
+    for kv in param(req, "tags")?.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| bad("标签写成 键=值，用逗号分隔"))?;
+        tags.insert(k.to_string(), v.to_string());
+    }
+    Ok(tags)
+}
+
 /// 保留空间的一层设置：`bytes`（字节数）和 `percent`（占总空间的百分比）至少给一个，
 /// 都给时取较大者；不保留要明说（`bytes=0`）。两个都不给的拒绝：漏了参数不能当成不保留。
 fn reserve_param(req: &Request) -> Result<Reserve, (u16, String)> {
@@ -541,6 +556,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        "/api/location/preview" => location_api::get(svc, req),
+        "/api/location/preview/progress" => location_api::progress(svc, req),
+        "/api/location/preview/cancel" => location_api::cancel(svc, req),
         "/api/location/remove" => {
             need_post(req)?;
             let name = param(req, "name")?;
@@ -549,7 +567,13 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            let removed = locations::remove(&svc.meta, name, flag(req, "force")?)
+            // lost：用户确认过会丢失几个 object（预览说的），现在比它多就拒绝。
+            let lost = req
+                .query
+                .get("lost")
+                .map(|v| v.parse().map_err(|_| bad("lost 要是非负整数")))
+                .transpose()?;
+            let removed = locations::remove_up_to(&svc.meta, name, flag(req, "force")?, lost)
                 .map_err(|e| (409, e.to_string()))?;
             if let Some(id) = id {
                 svc.live.detach(&svc.layer, id);
@@ -613,13 +637,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/location/tags" => {
             need_post(req)?;
-            let mut tags = Tags::new();
-            for kv in param(req, "tags")?.split(',').filter(|s| !s.is_empty()) {
-                let (k, v) = kv
-                    .split_once('=')
-                    .ok_or_else(|| bad("标签写成 键=值，用逗号分隔"))?;
-                tags.insert(k.to_string(), v.to_string());
-            }
+            let tags = tags_param(req)?;
             locations::set_tags(&svc.meta, param(req, "name")?, &tags).map_err(fs_err)?;
             svc.live.invalidate();
             Ok(ok())

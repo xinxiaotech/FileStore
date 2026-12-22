@@ -9,7 +9,7 @@ use filestore_core::placement::{
     Count, DesiredState, LocationInfo, LocationNames, Locations, MinCopies,
     ReplicaRequirementClause, Selector,
 };
-use filestore_core::policy_preview::{self, Preview};
+use filestore_core::policy_preview::{self, Fewer, Later, Preview};
 use filestore_core::policy_store::{
     self, ConfigChange, PolicyConfig, PolicyParts, ReadPart, RequirementId, WritePart,
 };
@@ -99,6 +99,31 @@ fn tags_json(tags: &[(String, String)]) -> String {
     )
 }
 
+/// 持久副本会变少的文件；没有是 null。
+pub(crate) fn fewer_json(f: Option<&Fewer>) -> String {
+    f.map_or("null".into(), |f| {
+        json::object(&[
+            ("files", f.files.to_string()),
+            ("from", f.from.to_string()),
+            ("to", f.to.to_string()),
+        ])
+    })
+}
+
+/// 现在留着、以后才移除的多余副本；没有是 null。
+pub(crate) fn later_json(l: Option<&Later>) -> String {
+    l.map_or("null".into(), |l| {
+        json::object(&[
+            ("bytes", l.bytes.to_string()),
+            (
+                "waiting",
+                json::array(l.waiting.iter().map(|n| json::string(n)).collect()),
+            ),
+            ("on_hold", l.on_hold.to_string()),
+        ])
+    })
+}
+
 fn preview_json(p: &Preview) -> String {
     json::object(&[
         ("file_count", p.files.to_string()),
@@ -131,29 +156,8 @@ fn preview_json(p: &Preview) -> String {
                     .collect(),
             ),
         ),
-        (
-            "fewer",
-            p.fewer.as_ref().map_or("null".into(), |f| {
-                json::object(&[
-                    ("files", f.files.to_string()),
-                    ("from", f.from.to_string()),
-                    ("to", f.to.to_string()),
-                ])
-            }),
-        ),
-        (
-            "later",
-            p.later.as_ref().map_or("null".into(), |l| {
-                json::object(&[
-                    ("bytes", l.bytes.to_string()),
-                    (
-                        "waiting",
-                        json::array(l.waiting.iter().map(|n| json::string(n)).collect()),
-                    ),
-                    ("on_hold", l.on_hold.to_string()),
-                ])
-            }),
-        ),
+        ("fewer", fewer_json(p.fewer.as_ref())),
+        ("later", later_json(p.later.as_ref())),
         (
             "short",
             json::array(

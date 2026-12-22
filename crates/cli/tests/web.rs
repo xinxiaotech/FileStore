@@ -1778,6 +1778,35 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
     );
     let p = run(&["location", "remove", "d1", "--dry-run"]);
     assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    // 网页接口给出同样的预览。
+    let get = |query: &str| {
+        let url = format!("/api/location/preview?name=d1&{query}");
+        let (code, body) = http(&addr, "GET", &url, &[], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let (code, p) = get("change=drain&no_fallback=1&id=t1");
+    assert_eq!(code, 200, "{p}");
+    assert!(p.contains("\"stuck\":[{\"why\":\"no_match\","), "{p}");
+    assert!(p.contains("\"below_policy_file_count\":1,"), "{p}");
+    assert!(p.contains("\"copy\":{\"count\":0,\"bytes\":0}"), "{p}");
+    let (_, p) = get("change=remove");
+    assert!(p.contains("\"lost\":{\"file_count\":0,"), "{p}");
+    assert_eq!(get("change=tags&tags=disk%3Da").0, 200);
+    for refused in ["change=x", "change=tags", "change=enable&no_fallback=1"] {
+        assert_eq!(get(refused).0, 400, "{refused}");
+    }
+    // 算完了就不再有进度，取消什么也不做。
+    let (code, body) = http(
+        &addr,
+        "GET",
+        "/api/location/preview/progress?id=t1",
+        &[],
+        b"",
+    );
+    assert_eq!((code, &body[..]), (200, &b"null"[..]));
+    let cancel = "/api/location/preview/cancel?id=t1";
+    assert_eq!(http(&addr, "GET", cancel, &[], b"").0, 405);
+    assert_eq!(http(&addr, "POST", cancel, &[X], b"").0, 200);
     // 真改：先是同样的预览，记录由命令行自己改，运行中的服务会读到。
     let p = run(&[
         "location",
@@ -1788,6 +1817,21 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
         "enabled",
     ]);
     assert!(p.contains("不会引起数据的复制和移除"), "{p}");
+    // 强制移除 d2 之后 d1 是唯一的副本：确认的丢失数比现在的少就拒绝。
+    let remove = |q: &str| {
+        let url = format!("/api/location/remove?force=1&{q}");
+        http(&addr, "POST", &url, &[X], b"").0
+    };
+    assert_eq!(remove("name=d2&lost=0"), 200);
+    let (_, p) = get("change=remove");
+    assert!(
+        p.contains("\"file_count\":1,") && p.contains("\"paths\":[\"/x\"]"),
+        "{p}"
+    );
+    assert_eq!(
+        (remove("name=d1&lost=0"), remove("name=d1&lost=1")),
+        (409, 200)
+    );
 }
 
 #[test]
