@@ -825,5 +825,7 @@ fn fetch(store: &dyn ObjectStore, name: &SnapshotName, target: &Path) -> Result<
     if inside != name.fs_id {
         return Err(format!("库里记的文件系统 id 是 {inside}，和名字里的不一样"));
     }
+    recovery::prepare(&tmp.0, recovery::Origin::Snapshot, Some(name.at_ms))
+        .map_err(|e| e.to_string())?;
     recovery::install(&tmp.0, target)
 }

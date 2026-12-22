@@ -80,6 +80,7 @@
 | 快照间隔 | `snapshot_every`（`param` 表的键；元数据库里是毫秒数或 `off`，接口里是毫秒数，0 是不定期做） | 常驻进程多久做一次元数据库快照 |
 | 快照保留份数 | `snapshot_keep`（`param` 表的键） | 每个存储位置上同一个文件系统的快照留最新的几份 |
 | 找回（副本） | refound，`CheckReport::refound`，模块 `data/refind` | 副本表说在的地方没有好副本时，在别的存储位置上按 id 找到、核对通过、记成副本 |
+| 恢复保护 | recovery hold，`RecoveryHold`，`recovery_hold`（`param` 表的键），命令 `maintain lift-recovery-hold` | 元数据库从快照或备份恢复之后，整体检查查过全部存储位置之前，不删除任何 object 文件、不移除任何副本 |
 | 从快照恢复 | recover，命令 `metadata recover` | 元数据库丢失时，从用户指出的存储位置里找到这个文件系统最新的好快照，写成新的元数据库 |
 | 宽限期 | `gc_grace` | 撤销的数据在物理删除前多留的时间，保护还在读它的读者 |
 | 租约 | `lease` | 进行中的写入和复制登记的保护时长，由操作自己续期 |

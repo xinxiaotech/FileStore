@@ -4,6 +4,10 @@
 //! 拒绝，见 [`refuse_leftovers`]），不覆盖已有的文件，打开并核对通过之后才算成功，没通过就只
 //! 删掉自己刚建的（见 [`install`]）。调用方在整个过程里持有常驻进程的锁，期间没有别的进程用这个
 //! 路径。
+//!
+//! 恢复出的元数据库是旧的，它说的不一定对：副本后来搬过家，它说多余、待删除的那份可能已经是最后
+//! 一份好的。所以恢复时清空待删除表，并记下**恢复保护**（[`RecoveryHold`]）：整体检查查过全部存储
+//! 位置之前，不删任何 object 文件、不移除任何副本，只允许复制。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,6 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::data::DataError;
 use crate::meta::{Meta, SCHEMA_VERSION};
+use crate::storage::LocationId;
 
 /// 路径后面加上 `suffix`。
 pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -114,7 +119,219 @@ pub fn restore(source: &Path, target: &Path) -> Result<(), String> {
     let tmp = TempFile::beside(target, "recover");
     crate::meta::copy_database(&c, &tmp.0).map_err(|e| at(&tmp.0, e))?;
     drop(c);
+    prepare(&tmp.0, Origin::Backup, None).map_err(|e| at(source, e))?;
     install(&tmp.0, target)
+}
+
+/// 元数据库是从哪里恢复的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Snapshot,
+    Backup,
+}
+
+impl Origin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Snapshot => "snapshot",
+            Origin::Backup => "backup",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Snapshot => "快照",
+            Origin::Backup => "备份",
+        }
+    }
+}
+
+/// 恢复之后做完的一次整体检查，但有存储位置没查到。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldCheck {
+    pub at_ms: u64,
+    /// 没有接入、离线，或者有副本读不出来的存储位置。
+    pub missing: Vec<LocationId>,
+}
+
+/// 恢复保护：元数据库恢复之后，整体检查还没有查到全部存储位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryHold {
+    /// 恢复的时间（毫秒）。
+    pub since_ms: u64,
+    pub origin: Origin,
+    /// 快照取于什么时候（毫秒）；从备份恢复的不知道。
+    pub data_at_ms: Option<u64>,
+    /// 做完过检查、但有存储位置没查到；还没有做完过时没有。
+    pub checked: Option<HoldCheck>,
+}
+
+const HOLD_KEY: &str = "recovery_hold";
+
+/// 恢复保护期间，会删文件或移除副本的操作不做时的说法。
+pub const HELD: &str = "元数据库是恢复出来的，恢复之后还没有查完全部存储位置，查完之前不删除任何 object 文件、不移除任何副本（恢复保护）";
+
+impl RecoveryHold {
+    /// 第一行：恢复的时间、来源、快照的时间（没有写 `-`）；做完过检查时第二行：检查的时间和没查到的
+    /// 存储位置（逗号分隔）。
+    fn encode(&self) -> String {
+        let mut out = format!(
+            "{} {} {}",
+            self.since_ms,
+            self.origin.name(),
+            self.data_at_ms.map_or("-".to_string(), |t| t.to_string())
+        );
+        if let Some(c) = &self.checked {
+            let ids: Vec<String> = c.missing.iter().map(|l| l.to_string()).collect();
+            out += &format!("\n{} {}", c.at_ms, ids.join(","));
+        }
+        out
+    }
+
+    /// 读不懂的写法按“刚恢复、还没检查”算：宁可多查一次，不能当成没有保护。
+    fn decode(s: &str) -> RecoveryHold {
+        let mut lines = s.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split(' ').collect();
+        let number = |i: usize| head.get(i).and_then(|v| v.parse::<u64>().ok());
+        let checked = lines.next().and_then(|l| {
+            let (at, ids) = l.split_once(' ')?;
+            Some(HoldCheck {
+                at_ms: at.parse().ok()?,
+                missing: ids
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(LocationId::parse)
+                    .collect::<Option<_>>()?,
+            })
+        });
+        RecoveryHold {
+            since_ms: number(0).unwrap_or(0),
+            origin: if head.get(1) == Some(&"backup") {
+                Origin::Backup
+            } else {
+                Origin::Snapshot
+            },
+            data_at_ms: number(2),
+            checked,
+        }
+    }
+
+    /// 给人看的说明：为什么保护着，怎样结束。`name` 给出存储位置的名字。
+    pub fn describe(&self, name: impl Fn(LocationId) -> String) -> String {
+        let from = self.origin.label();
+        match &self.checked {
+            None => format!(
+                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check"
+            ),
+            Some(c) => format!(
+                "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}（没有接入、离线，或者有副本读不出来）。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。把它们接上再启动 serve 或 mount，会自己再检查一次；确定不等它们了，运行 maintain lift-recovery-hold",
+                c.missing
+                    .iter()
+                    .map(|l| name(*l))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+        }
+    }
+}
+
+/// 现在的恢复保护；没有是 `None`。
+pub fn hold(meta: &Meta) -> Result<Option<RecoveryHold>, DataError> {
+    Ok(meta
+        .get_param(HOLD_KEY)?
+        .as_deref()
+        .map(RecoveryHold::decode))
+}
+
+/// 恢复保护期间返回错误，说明为什么不能做。
+pub(crate) fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
+    match hold(meta)? {
+        Some(_) => Err(DataError::Invalid(HELD.into())),
+        None => Ok(()),
+    }
+}
+
+/// 恢复之后的一次整体检查做完了：全部存储位置都查到了就解除保护，否则记下没查到的。没有保护时
+/// 什么也不做。
+pub(crate) fn note_checked(
+    meta: &Meta,
+    at_ms: u64,
+    missing: Vec<LocationId>,
+) -> Result<(), DataError> {
+    let Some(mut h) = hold(meta)? else {
+        return Ok(());
+    };
+    if missing.is_empty() {
+        return clear(meta);
+    }
+    h.checked = Some(HoldCheck { at_ms, missing });
+    // 只改还在的：检查期间被用户解除了的，不再放回去。
+    meta.with(|c| {
+        c.execute(
+            "UPDATE param SET value=?2 WHERE key=?1",
+            rusqlite::params![HOLD_KEY, h.encode()],
+        )?;
+        Ok(())
+    })
+}
+
+/// 解除保护，同时请求一次全量调和：保护期间该移除的多余副本没有移除。
+fn clear(meta: &Meta) -> Result<(), DataError> {
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM param WHERE key=?1", [HOLD_KEY])?;
+        crate::data::request_full_reconcile(&tx)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// 用户决定不等没查到的存储位置：解除保护。恢复之后还没有做完过检查时拒绝。返回解除前的保护。
+pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
+    let h = hold(meta)?.ok_or_else(|| DataError::Invalid("现在没有恢复保护，不用解除".into()))?;
+    if h.checked.is_none() {
+        return Err(DataError::Invalid(
+            "恢复之后还没有做完过一次完整性检查，不能解除恢复保护：先检查（maintain check，或等 serve 做完）".into(),
+        ));
+    }
+    clear(meta)?;
+    Ok(h)
+}
+
+/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：升级到现在的结构，开始恢复保护。
+pub(crate) fn prepare(
+    tmp: &Path,
+    origin: Origin,
+    data_at_ms: Option<u64>,
+) -> Result<(), DataError> {
+    let meta = Meta::open(tmp)?;
+    begin(&meta, origin, data_at_ms)?;
+    // 收成一个文件：接下来只搬这一个文件。
+    meta.with(|c| {
+        let _: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        Ok(())
+    })
+}
+
+/// 清空待删除表（恢复出的待删除记录可能指着后来又成了最后一份好副本的文件；不删最多是漏掉些空间），
+/// 记下恢复保护。
+pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
+    let hold = RecoveryHold {
+        since_ms: crate::tasks::now_ms(),
+        origin,
+        data_at_ms,
+        checked: None,
+    };
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM gc_queue", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+            rusqlite::params![HOLD_KEY, hold.encode()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 pub(crate) fn version_of(c: &Connection) -> rusqlite::Result<i64> {

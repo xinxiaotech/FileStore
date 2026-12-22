@@ -7,6 +7,7 @@ pub mod naming;
 pub mod object_store;
 mod periodic;
 mod quarantine;
+mod recovery;
 mod refind;
 mod repair_pause;
 mod reserve;

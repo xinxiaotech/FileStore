@@ -87,7 +87,8 @@ pub struct VerifyProblem {
     pub state: ReplicaCheck,
     /// 这个 object 另有一份这次核对通过的副本：数据还在，可以修复。
     pub has_good: bool,
-    /// 没有通过的副本，但还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本：
+    /// 没有通过的副本，但还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本，或者
+    /// 元数据库恢复之后还有存储位置没查到（副本可能搬到了那里）：
     /// 可能还在，恢复之后再核对。两者都不是、并且核对已经完成时，这个 object 已经丢失。
     pub waiting: bool,
     /// 核对完已经隔离（修复了）。
@@ -397,6 +398,8 @@ impl VerifyRuns {
             .collect();
         let checked_objects: BTreeSet<ObjectId> = run.targets.iter().map(|t| t.object).collect();
         let checks = self.replica_checks(blob).unwrap_or_default();
+        let somewhere_unseen =
+            layer.recovery_hold()?.is_some() && !layer.absent_locations().is_empty();
         let state_of = |object: ObjectId, loc: LocationId| {
             checks
                 .get(&(object, loc))
@@ -456,10 +459,11 @@ impl VerifyRuns {
                     .collect();
                 let has_good = verdicts.contains(&ReplicaCheck::Ok);
                 let waiting = !has_good
-                    && list.iter().zip(&verdicts).any(|(l, v)| {
-                        *v == ReplicaCheck::Unreachable
-                            || (*v == ReplicaCheck::Missing && held.contains(&(o.id, *l)))
-                    });
+                    && (somewhere_unseen
+                        || list.iter().zip(&verdicts).any(|(l, v)| {
+                            *v == ReplicaCheck::Unreachable
+                                || (*v == ReplicaCheck::Missing && held.contains(&(o.id, *l)))
+                        }));
                 for (loc, state) in list.iter().zip(&verdicts) {
                     match state {
                         ReplicaCheck::Ok => report.ok += 1,

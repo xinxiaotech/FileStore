@@ -88,7 +88,12 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         ) => false,
         Command::Blob(_) => true,
         Command::Location(LocationCommand::Remove { .. }) => true,
-        Command::Maintain(MaintainCommand::Status | MaintainCommand::Tasks) => false,
+        // 解除恢复保护只改一个设置，运行中的常驻进程每次都重新读它。
+        Command::Maintain(
+            MaintainCommand::Status
+            | MaintainCommand::Tasks
+            | MaintainCommand::LiftRecoveryHold { .. },
+        ) => false,
         Command::Maintain(_) => true,
         // 往存储位置里放快照、清理更早的：和改动数据的命令一样，不和常驻进程同时做。
         Command::Metadata(MetadataCommand::Snapshot { .. }) => true,
@@ -142,6 +147,9 @@ pub(crate) fn start_daemon(
     );
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
         eprintln!("注意：{w}");
+    }
+    if let Some(h) = crate::commands::hold_text(&o.meta)? {
+        eprintln!("注意：{h}");
     }
     let fs = Arc::new(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
@@ -364,6 +372,7 @@ pub(crate) fn start_daemon(
                     let report = filestore_core::tasks::Report::PeriodicCheck(r);
                     (report.cancelled() || report.changed_anything()).then(|| report.message())
                 }
+                Event::Checked(r) => Some(filestore_core::tasks::Report::Check(r).message()),
                 Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
                     "回收了 {} 个 object{}",
                     r.removed,

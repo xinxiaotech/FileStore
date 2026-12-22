@@ -552,6 +552,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             let _lock = lock_for_recovery(target)?;
             filestore_core::recovery::restore(&source, target)?;
             println!("已从 {} 恢复到 {}", source.display(), target.display());
+            println!("{}", next_steps(target));
         }
         MetadataCommand::Snapshot { .. } => {
             // 有常驻进程时已经转给它了，到这里说明没有：在这个进程里直接做。
@@ -832,10 +833,32 @@ fn recover(
         }
     }
     println!(
-        "快照之后的改动已经丢失：之后写入的数据在存储位置上没有记录，之后删除的数据可能已经被回收、读不出来。建议接着运行 filestore --db {} maintain check，找出读不出来的数据",
-        target.display()
+        "快照之后的改动已经丢失：之后写入的数据在存储位置上没有记录，之后删除的数据可能已经被回收、读不出来。"
     );
+    println!("{}", next_steps(target));
     Ok(())
+}
+
+/// 恢复成功之后接着做什么。
+fn next_steps(target: &std::path::Path) -> String {
+    format!(
+        "接下来：接上所有的存储位置，启动 serve 或 mount，它会自己做一次完整性检查（也可以运行 filestore --db {} maintain check），认回后来搬过家的副本，找出读不出来的数据。检查查过全部存储位置之前不删除任何 object 文件、不移除任何副本（恢复保护）",
+        target.display()
+    )
+}
+
+/// 恢复保护的说明；没有保护时是 `None`。
+pub(crate) fn hold_text(meta: &Meta) -> Result<Option<String>, Failure> {
+    let Some(h) = filestore_core::recovery::hold(meta).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let records = locations::list(meta).map_err(|e| e.to_string())?;
+    Ok(Some(h.describe(|id| {
+        records
+            .iter()
+            .find(|r| r.id == id)
+            .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
+    })))
 }
 
 /// 多久以前，给人看的说法。
@@ -1035,6 +1058,9 @@ pub(crate) fn print_tasks(
         .into_iter()
         .map(|l| (l.id, l.name))
         .collect();
+    if let Some(h) = hold_text(meta)? {
+        w(out, format!("恢复保护：{h}"))?;
+    }
     match layer.last_check().map_err(|e| e.to_string())? {
         None => w(out, "上次检查：还没有做完过一次检查。".into())?,
         Some(c) => {
@@ -1115,6 +1141,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 );
             }
             let mut todo = Vec::new();
+            todo.extend(hold_text(&o.meta)?);
             if v.under_replicated_count > 0 {
                 todo.push(format!(
                     "{} 个 object 的副本不足：运行 maintain reconcile（存储位置都在线时才补得了）",
@@ -1171,8 +1198,10 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
         MaintainCommand::Reclaim { .. } => {
             let layer = open_layer(db, Need::Data)?;
-            let n = layer.reclaim().map_err(|e| e.to_string())?;
-            println!("已回收 {n} 个 object");
+            let r = layer
+                .reclaim_with(&mut |_, _| true)
+                .map_err(|e| e.to_string())?;
+            println!("{}", reclaim_line(r));
         }
         MaintainCommand::Check { .. } => {
             let o = open_all(db, Need::Data)?;
@@ -1189,6 +1218,20 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
         }
         MaintainCommand::Quarantine(c) => quarantine(db, c)?,
+        MaintainCommand::LiftRecoveryHold { yes } => {
+            let meta = open_meta(db, true)?;
+            let h = filestore_core::recovery::hold(&meta).map_err(|e| e.to_string())?;
+            if let (Some(h), false) = (&h, yes)
+                && h.checked.is_some()
+            {
+                return Err(format!(
+                    "{}。解除之后照常回收和移除多余的副本：如果有数据只在没查全的存储位置上（快照或备份之后搬过去的），元数据库不知道它在那里，别处记着的旧副本可能被当成多余的移除。确认要解除就加上 --yes",
+                    hold_text(&meta)?.unwrap_or_default()
+                ));
+            }
+            filestore_core::recovery::lift(&meta).map_err(|e| e.to_string())?;
+            println!("恢复保护已解除：照常回收和移除多余的副本");
+        }
         MaintainCommand::ResumeRepair { location } => {
             let o = open_all(db, Need::Data)?;
             let id = locations::list(&o.meta)
@@ -1245,6 +1288,14 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
 /// 检查发现有 object 没有好副本时命令的失败说明。
 const LOST: &str = "有 object 的所有副本都已丢失";
 
+fn reclaim_line(r: filestore_core::data::ReclaimReport) -> String {
+    if r.held {
+        filestore_core::tasks::Report::Reclaim(r).message()
+    } else {
+        format!("已回收 {} 个 object", r.removed)
+    }
+}
+
 /// 一次调和的结果的一句话。
 fn reconcile_line(r: &filestore_core::data::ReconcileReport) -> String {
     format!(
@@ -1285,6 +1336,19 @@ fn write_check_report(
     }
     for o in &r.lost {
         lines.push(format!("  已丢失：object {o}"));
+    }
+    if !r.unsure.is_empty() {
+        lines.push(format!(
+            "{} 个 object 现在没有找到好副本，可能在没查到的存储位置上，不判为丢失",
+            r.unsure.len()
+        ));
+    }
+    match &r.hold {
+        Some(filestore_core::data::HoldOutcome::Lifted) => {
+            lines.push("恢复之后的检查查过了全部存储位置：恢复保护解除".into());
+        }
+        Some(filestore_core::data::HoldOutcome::Waiting(_)) => lines.extend(hold_text(meta)?),
+        None => {}
     }
     if r.repaired > 0 {
         lines.push(
@@ -1422,9 +1486,7 @@ pub(crate) fn run_in_daemon(
             }
         }
         Some(Report::Reconcile(r)) => writeln!(out, "{}", reconcile_line(&r)).map_err(gone)?,
-        Some(Report::Reclaim(r)) => {
-            writeln!(out, "已回收 {} 个 object", r.removed).map_err(gone)?
-        }
+        Some(Report::Reclaim(r)) => writeln!(out, "{}", reclaim_line(r)).map_err(gone)?,
         _ => {
             writeln!(out, "{}", finished.message).map_err(gone)?;
             if finished.lost > 0 {

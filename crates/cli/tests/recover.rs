@@ -274,3 +274,61 @@ fn recovery_only_reads_the_directories_it_is_given() {
     assert!(out.contains("份快照"), "{out}");
     assert!(out.contains("正被运行中的 filestore 使用"), "{out}");
 }
+
+/// 目录里有没有 object 文件。
+fn object_count(disk: &Path) -> usize {
+    contents(&disk.join("object"))
+        .keys()
+        .filter(|p| p.is_file())
+        .count()
+}
+
+/// 快照和备份里都记着“d1 上那份待删除”，而后来那份成了唯一的一份：恢复之后不能被回收删掉。
+#[test]
+fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
+    let r = Rig::new(2);
+    ok(&r.db, &["fs", "policy", "--copies", "1"]);
+    ok(&r.db, &["location", "set", "d2", "--desired", "read-only"]);
+    put(&r.db, "/a.txt", b"hello");
+    assert_eq!(object_count(&r.disk(1)), 1);
+    let drain = |from: &str, to: &str| {
+        ok(&r.db, &["location", "set", to, "--desired", "enabled"]);
+        ok(&r.db, &["location", "set", from, "--desired", "drained"]);
+        ok(&r.db, &["maintain", "reconcile"]);
+    };
+    // 搬到 d2，d1 上的文件待删除；这时取快照和备份。
+    drain("d1", "d2");
+    let bak = r.dir.path().join("fs.bak");
+    ok(&r.db, &["metadata", "backup", bak.to_str().unwrap()]);
+    ok(&r.db, &["metadata", "snapshot"]);
+    // 后来又搬回 d1，d2 上的删掉了。
+    let file = |i: usize| {
+        contents(&r.disk(i).join("object"))
+            .into_keys()
+            .find(|p| p.is_file())
+    };
+    drain("d2", "d1");
+    std::fs::remove_file(file(2).unwrap()).unwrap();
+    let old = r.dir.path().join("old.db");
+    std::fs::rename(&r.db, &old).unwrap();
+    for restore in [false, true] {
+        let _ = std::fs::remove_file(&r.db);
+        if restore {
+            ok(&r.db, &["metadata", "restore", bak.to_str().unwrap()]);
+        } else {
+            let o = r.recover(&[1, 2], &[]);
+            assert!(o.status.success(), "{}", text(&o));
+            assert!(text(&o).contains("恢复保护"), "{}", text(&o));
+        }
+        assert!(ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+        assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
+        fails(&r.db, &["location", "remove", "d1", "--force"]);
+        fails(&r.db, &["maintain", "lift-recovery-hold", "--yes"]);
+        assert!(file(1).is_some());
+        let out = ok(&r.db, &["maintain", "check"]);
+        assert!(out.contains("找回了 1 份"), "{out}");
+        assert!(out.contains("恢复保护解除"), "{out}");
+        assert_eq!(r.cat("/a.txt"), b"hello");
+        assert!(!ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+    }
+}

@@ -118,7 +118,9 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 2. 先列出找到的快照：`filestore metadata recover --from /mnt/disk1 --from /mnt/disk2 --list`。目录里有几个文件系统的快照时，记下要恢复的那个文件系统 id。
 3. 恢复成一个新的元数据库（这个路径不能已有文件）：`filestore --db ~/.local/share/filestore/fs.db metadata recover --from /mnt/disk1 --from /mnt/disk2`，有几个文件系统时加 `--fs <id>`。它从新到旧逐份核对（大小、校验和、完整性、文件系统 id），用第一份通过的。看到“已从……恢复到……”才算恢复成了：这时新的元数据库已经打开、核对过；没成时不会留下写了一半的文件。
 4. 看输出：恢复出的元数据库里记着哪些存储位置、给出的目录各是哪一个。记录里的路径和现在的不一样时，把盘挂到记录里的路径上（或建一个链接）。
-5. 启动 `filestore serve`，再运行 `filestore maintain check`（或在网页的任务页开始检查）：快照之后的改动已经丢失，检查会找出读不出来的数据。
+5. 接上**所有**的存储位置，启动 `filestore serve`。它会自己做一次完整性检查（没有常驻进程时运行 `filestore maintain check`）：认回快照之后搬过家的副本，找出读不出来的数据。检查查过全部存储位置之前是**恢复保护**：不删除任何 object 文件、不移除任何副本。`filestore maintain status` 显示它还在等哪些存储位置：接上它们再重新启动 `serve`，会自己再检查一次；确定有的再也接不上了，用 `filestore maintain lift-recovery-hold` 解除。
+
+`metadata restore` 从备份恢复之后同样有恢复保护，步骤 0 和 5 一样要做。
 
 ## 安全
 

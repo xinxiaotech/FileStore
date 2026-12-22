@@ -325,6 +325,7 @@ impl DataLayer {
         &self,
         which: &QuarantineSelection,
     ) -> Result<QuarantineDeleted, DataError> {
+        crate::recovery::refuse_while_held(&self.meta)?;
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;

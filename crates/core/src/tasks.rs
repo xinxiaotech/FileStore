@@ -17,8 +17,8 @@ use std::time::Duration;
 use rusqlite::params;
 
 use crate::data::{
-    CheckReport, CompactReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport,
-    ResumeReport,
+    CheckReport, CompactReport, DataError, DataLayer, EvictReport, HoldOutcome, ReclaimReport,
+    ReconcileReport, ResumeReport,
 };
 use crate::meta::Meta;
 
@@ -519,6 +519,7 @@ impl Report {
                 r.failed,
                 r.protected_note()
             ),
+            Report::Reclaim(r) if r.held => format!("没有回收：{}", crate::recovery::HELD),
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
@@ -595,11 +596,24 @@ fn refound_note(r: &CheckReport) -> String {
 
 /// 检查发现有 object 没有好副本时补的一句。
 fn lost_note(r: &CheckReport) -> String {
-    if r.lost.is_empty() {
-        String::new()
-    } else {
-        format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len())
+    let mut out = String::new();
+    if !r.lost.is_empty() {
+        out += &format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len());
     }
+    if !r.unsure.is_empty() {
+        out += &format!(
+            "；{} 个 object 现在没有找到好副本，可能在没查到的存储位置上",
+            r.unsure.len()
+        );
+    }
+    match &r.hold {
+        Some(HoldOutcome::Lifted) => out += "；恢复之后的检查查过了全部存储位置，恢复保护解除",
+        Some(HoldOutcome::Waiting(names)) => {
+            out += &format!("；这些存储位置没有查全：{}，恢复保护还在", names.join("、"));
+        }
+        None => {}
+    }
+    out
 }
 
 /// 检查之后有存储位置暂停了自动修复时补的一句。
@@ -1406,6 +1420,7 @@ mod tests {
         check.end(&Ok(Report::Reclaim(ReclaimReport {
             removed: 2,
             cancelled: false,
+            held: false,
         })));
         assert_eq!(tasks.running().len(), 1);
         let _again = tasks.begin(Kind::Check, Origin::Auto).unwrap();
@@ -1484,12 +1499,14 @@ mod tests {
         let some = Ok(Report::Reclaim(ReclaimReport {
             removed: 1,
             cancelled: false,
+            held: false,
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&some);
         let cancelled = Ok(Report::Reclaim(ReclaimReport {
             removed: 0,
             cancelled: true,
+            held: false,
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&cancelled);
@@ -1580,6 +1597,7 @@ mod tests {
             Ok(Report::Reclaim(ReclaimReport {
                 removed: n,
                 cancelled: false,
+                held: false,
             }))
         })
     }
@@ -1740,6 +1758,7 @@ mod tests {
         let ok = Ok(Report::Reclaim(ReclaimReport {
             removed: 2,
             cancelled: false,
+            held: false,
         }));
         tasks.begin(Kind::Reclaim, Origin::Manual).unwrap().end(&ok);
         // 常驻进程发起、什么也没改的不留，元数据库里也不留。

@@ -490,6 +490,8 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
+    // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
+    crate::recovery::refuse_while_held(meta)?;
     let occ = occupancy(meta, name)?;
     if !force {
         if matches!(rec.desired, DesiredState::Enabled | DesiredState::ReadOnly) {

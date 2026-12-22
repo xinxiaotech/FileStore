@@ -12,13 +12,15 @@ use rusqlite::{OptionalExtension, params};
 use super::repair::Found;
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, replicas_of};
-use crate::storage::{LocationId, ObjectId};
+use crate::storage::{LocationId, ObjectId, StorageError};
 
 /// 找了一遍的结果。
 #[derive(Debug, Default)]
 pub(super) struct Refound {
     /// 找到、核对通过、记成了副本的。
     pub copies: Vec<(ObjectId, LocationId)>,
+    /// 找的时候读它出了“不存在”以外的错误的存储位置：那里有没有不知道。
+    pub unsearched: BTreeSet<LocationId>,
     /// 中途被取消。已经记下的留着。
     pub cancelled: bool,
 }
@@ -31,17 +33,35 @@ impl Refound {
 }
 
 /// 这些结论里没有好副本、也没有接入不上的副本的 object：再找不到就要判为丢失的。
-fn without_a_good_copy(found: &[Found]) -> Vec<(ObjectId, u64, u32)> {
-    let mut hopeful: BTreeSet<ObjectId> = BTreeSet::new();
+///
+/// 恢复保护期间（`stale`）副本表是旧的，找得更宽：有一份副本丢失的（多半是搬走了），和没有一份当下
+/// 通过的（哪怕有接入不上的）都找。
+fn wanted(found: &[Found], stale: bool) -> Vec<(ObjectId, u64, u32)> {
+    let mut settled: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut missing: BTreeSet<ObjectId> = BTreeSet::new();
     for f in found {
-        if !matches!(f.result, ReplicaCheck::Missing | ReplicaCheck::Corrupt) {
-            hopeful.insert(f.object);
+        match f.result {
+            ReplicaCheck::Ok => {
+                settled.insert(f.object);
+            }
+            ReplicaCheck::Missing => {
+                missing.insert(f.object);
+            }
+            ReplicaCheck::Corrupt => {}
+            // 接入不上：平常不下结论，也就不用找。
+            _ if !stale => {
+                settled.insert(f.object);
+            }
+            _ => {}
         }
     }
     let mut seen = BTreeSet::new();
     found
         .iter()
-        .filter(|f| !hopeful.contains(&f.object) && seen.insert(f.object))
+        .filter(|f| {
+            (!settled.contains(&f.object) || (stale && missing.contains(&f.object)))
+                && seen.insert(f.object)
+        })
         .map(|f| (f.object, f.size, f.checksum))
         .collect()
 }
@@ -56,7 +76,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<Refound, DataError> {
         let mut out = Refound::default();
-        let wanted = without_a_good_copy(found);
+        let wanted = wanted(found, self.recovery_hold()?.is_some());
         let total = wanted.len();
         for (done, (object, size, checksum)) in wanted.into_iter().enumerate() {
             if !progress(done, total) {
@@ -78,10 +98,14 @@ impl DataLayer {
                 {
                     continue;
                 }
-                let intact = self
-                    .store(loc)
-                    .and_then(|s| s.get(object).ok())
-                    .is_some_and(|d| is_intact(&d, size, checksum));
+                let intact = match self.store(loc).map(|s| s.get(object)) {
+                    Some(Ok(d)) => is_intact(&d, size, checksum),
+                    Some(Err(StorageError::NotFound)) => false,
+                    Some(Err(_)) | None => {
+                        out.unsearched.insert(loc);
+                        false
+                    }
+                };
                 if intact && self.record_refound(object, loc, size, checksum)? {
                     out.copies.push((object, loc));
                     found.push(Found {

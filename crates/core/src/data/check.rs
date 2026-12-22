@@ -41,8 +41,21 @@ pub struct CheckReport {
     pub paused: Vec<LocationId>,
     /// 没能核对的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
+    /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
+    pub unsure: Vec<ObjectId>,
+    /// 恢复保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
+    pub hold: Option<HoldOutcome>,
     /// 中途被取消：只核对了一部分，不下“丢失”的结论，也不修复，不改变暂停。
     pub cancelled: bool,
+}
+
+/// 恢复之后的整体检查做完时，恢复保护（见 [`crate::recovery`]）的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldOutcome {
+    /// 全部存储位置都查到了，保护解除。
+    Lifted,
+    /// 这些存储位置（名字）没查全，保护还在。
+    Waiting(Vec<String>),
 }
 
 impl CheckReport {
@@ -479,12 +492,14 @@ impl DataLayer {
             ..Default::default()
         };
         let mut moved = BTreeSet::new();
+        let mut unsearched = BTreeSet::new();
         if !cancelled {
             let read = found.len();
             let refound =
                 self.find_elsewhere(&mut found, &mut |i, n| progress(read + i, read + n))?;
             moved = refound.objects();
             report.cancelled = refound.cancelled;
+            unsearched = refound.unsearched;
             report.refound = refound.copies;
         }
         self.flush_verified();
@@ -503,7 +518,41 @@ impl DataLayer {
         report.restored = settled.restored;
         report.held = settled.held.len();
         report.paused = settled.paused;
+        if self.recovery_hold()?.is_some() {
+            // 副本表是旧的：没接入的、读不出来的存储位置上有什么不知道。
+            let mut missing = self.absent_locations();
+            missing.extend(unsearched);
+            missing.extend(&report.unreachable_at);
+            if !missing.is_empty() {
+                report.unsure = std::mem::take(&mut report.lost);
+            }
+            if scope == Scope::All {
+                report.hold = Some(self.end_hold(missing)?);
+            }
+        }
         Ok(report)
+    }
+
+    /// 恢复之后的整体检查做完了，`missing` 是没查全的存储位置。
+    fn end_hold(&self, missing: BTreeSet<LocationId>) -> Result<HoldOutcome, DataError> {
+        let names: Vec<String> = self
+            .view
+            .locations()
+            .into_iter()
+            .filter(|l| missing.contains(&l.id))
+            .map(|l| l.name)
+            .collect();
+        let done = missing.is_empty();
+        crate::recovery::note_checked(
+            &self.meta,
+            self.clock.now().0,
+            missing.into_iter().collect(),
+        )?;
+        Ok(if done {
+            HoldOutcome::Lifted
+        } else {
+            HoldOutcome::Waiting(names)
+        })
     }
 }
 
