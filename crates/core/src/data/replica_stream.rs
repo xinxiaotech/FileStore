@@ -22,16 +22,17 @@ pub(crate) struct ReplicaStream<'c> {
     recent: Option<(Recent, BTreeSet<LocationId>)>,
 }
 
-/// 一行：object、副本、是不是被隔离的、最后核对时间。
-type Row = (ObjectId, Replica, bool, Option<i64>);
+/// 一行：object、副本、是不是被隔离的、最后核对时间、到期时间。
+type Row = (ObjectId, Replica, bool, Option<i64>, Option<i64>);
 
 pub(crate) struct ReplicaRows<'s> {
     rows: rusqlite::Rows<'s>,
     held: &'s BTreeMap<ObjectId, BTreeSet<LocationId>>,
     /// 已经读出、还没轮到的一行。
     next: Option<Row>,
-    /// 最近一次 [`Self::of`] 给出的各份算数的副本的最后核对时间，先后一样。
+    /// 最近一次 [`Self::of`] 给出的各份算数的副本的最后核对时间、到期时间，先后一样。
     verified: Vec<Option<i64>>,
+    expires: Vec<Option<i64>>,
     recent: &'s Option<(Recent, BTreeSet<LocationId>)>,
 }
 
@@ -69,6 +70,7 @@ impl<'c> ReplicaStream<'c> {
             held: &self.held,
             next: None,
             verified: Vec::new(),
+            expires: Vec::new(),
             recent: &self.recent,
         };
         out.advance()?;
@@ -90,7 +92,7 @@ impl ReplicaRows<'_> {
                     held: false,
                     recent: judged.is_some_and(|(recent, _)| recent.holds(verified)),
                 };
-                Some((ObjectId(id_at(r, 0)?), replica, r.get(4)?, verified))
+                Some((ObjectId(id_at(r, 0)?), replica, r.get(4)?, verified, expire))
             }
             None => None,
         };
@@ -100,12 +102,13 @@ impl ReplicaRows<'_> {
     /// `object` 的副本，写法和 [`crate::data::replicas_of`] 一样。要按 id 从小到大问。
     pub(crate) fn of(&mut self, object: ObjectId) -> Result<ObjectReplicas, DataError> {
         self.verified.clear();
+        self.expires.clear();
         let held = self.held.get(&object);
         let mut out = ObjectReplicas {
             any_held: held.is_some(),
             ..Default::default()
         };
-        while let Some((id, mut replica, quarantined, verified)) = self.next {
+        while let Some((id, mut replica, quarantined, verified, expire)) = self.next {
             if id > object {
                 break;
             }
@@ -116,6 +119,7 @@ impl ReplicaRows<'_> {
                     replica.held = held.is_some_and(|h| h.contains(&replica.loc));
                     out.counted.push(replica);
                     self.verified.push(verified);
+                    self.expires.push(expire);
                 }
             }
             self.advance()?;
@@ -126,5 +130,10 @@ impl ReplicaRows<'_> {
     /// 最近一次 [`Self::of`] 给出的各份算数的副本（`counted`，先后一样）的最后核对时间。
     pub(crate) fn verified(&self) -> &[Option<i64>] {
         &self.verified
+    }
+
+    /// 同 [`Self::verified`]，到期时间；持久副本是 `None`。
+    pub(crate) fn expires(&self) -> &[Option<i64>] {
+        &self.expires
     }
 }

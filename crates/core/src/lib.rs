@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod confirm_window;
 pub mod data;
+pub mod digest;
 pub mod events;
 pub mod location_preview;
 pub mod locations;

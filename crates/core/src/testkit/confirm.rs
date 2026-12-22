@@ -471,6 +471,206 @@ fn a_quarantined_copy_that_is_the_last_hope_is_not_deleted() {
     assert_eq!(m.quarantined().len(), 1);
 }
 
+// ---- 等待确认的副本：汇总，不等了直接删 ----
+
+use crate::data::{DropWaiting, Waits};
+
+fn drop_waiting(w: &Waits, at: usize, cache: bool, surplus: bool) -> DropWaiting {
+    DropWaiting {
+        location: lid(at),
+        cache,
+        surplus,
+        confirm: w.at[&lid(at)].batch.digest,
+    }
+}
+
+#[test]
+fn nothing_waits_while_every_location_is_online() {
+    let (m, _, _) = expired_cache();
+    assert_eq!(m.layer.waits().unwrap(), Waits::default());
+}
+
+#[test]
+fn waiting_cache_copies_are_listed_under_the_location_they_wait_for() {
+    let (m, id, o) = expired_cache();
+    let (durable, cache) = (durable_at(&m, o), *at(&m, o).iter().next().unwrap());
+    m.set_offline(durable, true);
+    let before = gets(&m);
+    let w = m.layer.waits().unwrap();
+    assert_eq!(gets(&m), before, "列出来不读副本");
+    assert_eq!(w.at.keys().copied().collect::<Vec<_>>(), [lid(durable)]);
+    let at = &w.at[&lid(durable)];
+    assert_eq!((at.cache, at.surplus), ((1, 6), (0, 0)));
+    assert_eq!(at.on, BTreeMap::from([(lid(cache), (1, 6))]));
+    assert_eq!((at.files, &at.listed), (1, &vec![id]));
+    assert_eq!((at.batch.cache, at.batch.only_there), ((1, 6), [1, 0, 1]));
+    assert!(w.short.is_empty());
+    // 正好和淘汰说的一样。
+    assert_eq!(m.layer.evict_with(&mut |_, _| true).unwrap().waiting, 1);
+    // 最近核对过就不用等。
+    m.set_offline(durable, false);
+    m.layer.check().unwrap();
+    m.set_offline(durable, true);
+    assert_eq!(m.layer.waits().unwrap(), Waits::default());
+    // 那里触到保留空间：概览要说。
+    m.clock.advance(DAY * 2);
+    m.edit_location(cache, |l| (l.free, l.reserve) = (Some(1), 40));
+    let w = m.layer.waits().unwrap();
+    assert_eq!(
+        w.short,
+        BTreeMap::from([(lid(cache), ((1, 6), BTreeSet::from([lid(durable)])))])
+    );
+}
+
+/// 没到期的缓存副本只在所在的存储位置触到保留空间时算，而且只算到腾够为止，到期早的先。
+#[test]
+fn only_as_many_unexpired_cache_copies_wait_as_the_space_needs() {
+    let m = Multi::new(4, cached(false, true));
+    let mut objects = Vec::new();
+    for _ in 0..4 {
+        objects.push(one_object(&m).1);
+        m.clock.advance(Duration::from_secs(1));
+    }
+    m.layer.reconcile().unwrap();
+    for i in 2..4 {
+        m.set_offline(i, true);
+    }
+    assert_eq!(m.layer.waits().unwrap(), Waits::default());
+    // 每份 6 字节，还差 10 字节：两份。
+    let cache = *at(&m, objects[0]).iter().next().unwrap();
+    m.edit_location(cache, |l| (l.free, l.reserve) = (Some(40), 40));
+    let w = m.layer.waits().unwrap();
+    let on_cache = objects.iter().filter(|o| at(&m, **o).contains(&cache));
+    let want = on_cache.count().min(2);
+    assert_eq!(w.short[&lid(cache)].0, (want, want as u64 * 6));
+}
+
+/// 要留着的那份读不到：多余的副本等它；要两个一起上线才够的，两边都列，不在“不等了”的那一批里。
+#[test]
+fn surplus_copies_wait_for_one_location_or_for_several_together() {
+    let m = Multi::new(3, named(&[0, 1, 2]));
+    one_object(&m);
+    m.set_policy(named(&[0, 1]));
+    m.set_offline(0, true);
+    let w = m.layer.waits().unwrap();
+    assert_eq!(w.at.len(), 1);
+    let at0 = &w.at[&lid(0)];
+    assert_eq!(
+        (at0.surplus, at0.cache, at0.with_others),
+        ((1, 6), (0, 0), (0, 0))
+    );
+    assert_eq!(at0.batch.only_there, [0, 0, 0], "1 上还有一份");
+    m.set_offline(1, true);
+    let w = m.layer.waits().unwrap();
+    assert_eq!(w.at.len(), 2);
+    for (here, other) in [(0, 1), (1, 0)] {
+        let a = &w.at[&lid(here)];
+        assert_eq!((a.surplus, a.with_others), ((1, 6), (1, 6)));
+        assert_eq!(a.others, BTreeSet::from([lid(other)]));
+        assert_eq!(a.batch, Default::default());
+    }
+    // 都上线之后调和自己删掉。
+    m.set_offline(0, false);
+    m.set_offline(1, false);
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+}
+
+#[test]
+fn not_waiting_deletes_just_the_batch_that_was_shown() {
+    let (m, id, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    let cache = *at(&m, o).iter().next().unwrap();
+    m.set_offline(durable, true);
+    let shown = m.layer.waits().unwrap();
+    // 只勾多余的副本：没有这一类，什么都不删。
+    let r = m
+        .layer
+        .drop_waiting_with(&drop_waiting(&shown, durable, false, true), &mut |_, _| {
+            true
+        })
+        .unwrap();
+    assert_eq!((r.cache.0, r.surplus.0, r.kept), (0, 0, 0));
+    assert_eq!(at(&m, o).len(), 2);
+    // 看过之后又多了一份在等的：不删，请用户重新看。
+    m.set_offline(durable, false);
+    let (_, o2) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    m.clock.advance(Duration::from_secs(1000));
+    for i in 2..4 {
+        m.set_offline(i, true);
+    }
+    let what = drop_waiting(&shown, durable, true, false);
+    if durable_at(&m, o2) == durable {
+        let e = m
+            .layer
+            .drop_waiting_with(&what, &mut |_, _| true)
+            .unwrap_err();
+        assert!(e.to_string().contains("重新看过"), "{e}");
+        assert_eq!(at(&m, o).len(), 2);
+    }
+    let shown = m.layer.waits().unwrap();
+    let what = drop_waiting(&shown, durable, true, false);
+    let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    assert!(r.cache.0 >= 1 && r.kept == 0, "{r:?}");
+    assert_eq!(at(&m, o), BTreeSet::from([durable]));
+    assert!(m.controls[cache].contains(o), "文件过了宽限期才删");
+    m.set_offline(durable, false);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+/// 不等了也照样先读在线的：读出有问题的不删。
+#[test]
+fn not_waiting_still_reads_what_is_online() {
+    // 保底 2 份：去掉 2 上多余的，靠 1（在线）和 0（离线，用户说不等）。
+    let with_min = |ids: &[usize]| {
+        let mut p = named(ids);
+        p.min_copies = MinCopies::of(2);
+        p
+    };
+    for spoiled in [false, true] {
+        let m = Multi::new(3, with_min(&[0, 1, 2]));
+        let (_, o) = one_object(&m);
+        m.set_policy(with_min(&[0, 1]));
+        m.set_offline(0, true);
+        if spoiled {
+            m.controls[1].overwrite_directly(o, b"garbage".to_vec());
+        }
+        let shown = m.layer.waits().unwrap();
+        assert_eq!(shown.at[&lid(0)].batch.surplus, (1, 6));
+        let what = drop_waiting(&shown, 0, false, true);
+        let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+        assert_eq!(m.controls[1].gets(), 1);
+        if spoiled {
+            assert_eq!((r.surplus.0, r.kept), (0, 1));
+            assert_eq!(at(&m, o), BTreeSet::from([0, 1, 2]));
+        } else {
+            assert_eq!((r.surplus.0, r.kept), (1, 0));
+            assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+        }
+    }
+}
+
+#[test]
+fn not_waiting_can_be_cancelled_and_is_refused_after_a_recovery() {
+    let m = Multi::new(2, named(&[0, 1]));
+    for _ in 0..3 {
+        one_object(&m);
+    }
+    m.set_policy(named(&[0]));
+    m.set_offline(0, true);
+    let shown = m.layer.waits().unwrap();
+    let what = drop_waiting(&shown, 0, true, true);
+    let r = m
+        .layer
+        .drop_waiting_with(&what, &mut |done, _| done < 1)
+        .unwrap();
+    assert!(r.cancelled);
+    assert_eq!(r.surplus.0, 1);
+    super::multi_location::hold_recovery(&m, true);
+    assert_eq!(m.layer.waits().unwrap(), Waits::default());
+    assert!(m.layer.drop_waiting_with(&what, &mut |_, _| true).is_err());
+}
+
 // ---- 随机：文件随机消失、损坏，我们的删除从不拿走最后一份好的 ----
 
 #[derive(Clone, Debug)]
@@ -497,6 +697,8 @@ enum Step {
     Read(usize),
     CacheJobs,
     Reclaim,
+    /// 不等第几个存储位置了，直接删。
+    DropWaiting(usize),
 }
 
 fn arb_step() -> impl Strategy<Value = Step> {
@@ -519,6 +721,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => (0usize..2).prop_map(Step::Read),
         1 => Just(Step::CacheJobs),
         2 => Just(Step::Reclaim),
+        1 => (0usize..4).prop_map(Step::DropWaiting),
     ]
 }
 
@@ -553,6 +756,7 @@ fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
         m.clock.advance(Duration::from_millis(1));
         let before = good(&m, &contents, false);
         let held = held(&m);
+        let mut trusted = None;
         match step {
             Step::Write(file) => {
                 let _ = m.layer.write_at(ids[*file], 0, &[n as u8; 10]);
@@ -617,6 +821,22 @@ fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
                 m.clock.advance(Duration::from_secs(3600));
                 m.layer.reclaim().map_err(|e| format!("{n} {e}"))?;
             }
+            Step::DropWaiting(i) => {
+                let shown = m.layer.waits().map_err(|e| format!("{n} {e}"))?;
+                if shown.at.contains_key(&lid(*i)) {
+                    let what = drop_waiting(&shown, *i, true, true);
+                    let done = m
+                        .layer
+                        .drop_waiting_with(&what, &mut |_, _| true)
+                        .map_err(|e| format!("{n} {e}"))?;
+                    let batch = &shown.at[&lid(*i)].batch;
+                    let all = done.cache.0 + done.surplus.0 + done.kept;
+                    if all != batch.cache.0 + batch.surplus.0 {
+                        return Err(format!("{n} 说有 {batch:?}，做了 {done:?}"));
+                    }
+                    trusted = Some(lid(*i));
+                }
+            }
         }
         m.layer.wait_background_writes();
         for (o, at) in m.replicas() {
@@ -639,7 +859,11 @@ fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
                 continue;
             }
             let min = &policies[usize::from(*blob == ids[1])].min_copies;
-            let sure = have.iter().filter(|l| !held.contains(&(*o, **l)));
+            // 用户说了不等的那个存储位置上的，记着就算数。
+            let recorded = m.replicas().remove(o).unwrap_or_default();
+            let trusted = trusted.filter(|l| recorded.contains(l));
+            let sure = have.iter().chain(&trusted);
+            let sure = sure.filter(|l| !held.contains(&(*o, **l)));
             if min.count(&view, sure.copied()) < min.required() {
                 return Err(format!(
                     "{n} {step:?}：{o:?} 好的副本从 {had:?} 变成 {have:?}，保底 {}",

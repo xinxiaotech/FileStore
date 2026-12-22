@@ -3521,3 +3521,155 @@ fn snapshots_are_shown_set_and_taken_through_the_web_api() {
     assert_eq!(code, 200);
     assert!(get().contains("\"every_builtin\":true"));
 }
+
+/// 离线的存储位置上的副本确认不了：多余的副本先不删，列在它名下；用户可以不等，只删看过的那一批；
+/// 它上线之后也会自己接着删。
+#[test]
+fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let db = dir.path().join("fs.db");
+    let get = |target: &str| {
+        let (code, body) = http(&addr, "GET", target, &[], b"");
+        assert_eq!(code, 200, "{target}");
+        String::from_utf8(body).unwrap()
+    };
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let cli = |_: &Path, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        let out = c.arg("--db").arg(&db).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let objects = |name: &str| {
+        let mut n = 0;
+        for sub in std::fs::read_dir(dir.path().join(name).join("object")).unwrap() {
+            n += std::fs::read_dir(sub.unwrap().path()).unwrap().count();
+        }
+        n
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("没有等到：{what}");
+    };
+
+    // 确认有效期：默认 1 天，改成 0。
+    let window = get("/api/fs/confirm-window");
+    assert!(window.contains("\"ms\":86400000,\"set\":false"), "{window}");
+    assert_eq!(post("/api/fs/confirm-window?ms=99999999999").0, 400);
+    assert_eq!(post("/api/fs/confirm-window?ms=0").0, 200);
+
+    let none = get("/api/waiting");
+    assert!(none.contains("\"locations\":[],\"short\":[]"), "{none}");
+    for name in ["a.bin", "b.bin"] {
+        let up = format!("/api/upload?path=/{name}");
+        assert_eq!(http(&addr, "POST", &up, &[X], &[7u8; 500]).0, 200);
+    }
+    until("两份都写完", &|| {
+        (objects("d1"), objects("d2")) == (2, 2)
+    });
+
+    // d1 下线之后只要 d1 上的：d2 上的多余，但确认不了 d1 上的还在。
+    assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    cli(&db, &["location", "set", "d2", "--tag", "media=b"]);
+    let add = ["fs", "requirement", "add", "只要一", "--clause", "1"];
+    cli(&db, &[&add[..], &["--at", "1=d1"]].concat());
+    cli(&db, &["fs", "policy", "--placement", "只要一"]);
+    let shown = get("/api/waiting?fresh=1");
+    assert!(
+        shown.contains("\"location\":\"d1\",\"location_id\"")
+            && shown.contains(
+                "\"cache\":{\"count\":0,\"bytes\":0},\"surplus\":{\"count\":2,\"bytes\":1000},\
+             \"with_others\":{\"count\":0,\"bytes\":0},\"others\":[],\
+             \"on\":[{\"location\":\"d2\",\"count\":2,\"bytes\":1000}],\
+             \"file_count\":2,\"files\":[\"/a.bin\",\"/b.bin\"]"
+            )
+            && shown.contains("\"only_there_surplus\":2"),
+        "{shown}"
+    );
+    let done = cli(&db, &["maintain", "reconcile"]);
+    assert!(done.contains("2 份多余的副本先不移除"), "{done}");
+    assert_eq!(objects("d2"), 2);
+    let listed = cli(&db, &["maintain", "waiting"]);
+    assert!(listed.contains("等 d1 上线"), "{listed}");
+    assert!(listed.contains("/a.bin"), "{listed}");
+
+    // 命令行先说明，给确认码；默认不删多余的副本。
+    let said = cli(&db, &["maintain", "drop-waiting", "d1"]);
+    assert!(
+        said.contains("没有只等 d1 上线、可以这样删的副本"),
+        "{said}"
+    );
+    let said = cli(&db, &["maintain", "drop-waiting", "d1", "--surplus"]);
+    assert!(said.contains("2 个文件只剩 d1 上的副本"), "{said}");
+    let code = said.rsplit("--confirm ").next().unwrap().trim().to_string();
+    assert!(shown.contains(&code), "{shown}");
+
+    // 看过之后又多了一个文件：确认码对不上，什么都不删。
+    let c = http(&addr, "POST", "/api/upload?path=/c.bin", &[X], &[8u8; 10]);
+    assert_ne!(c.0, 200, "只能放在 d1 上，d1 下线着写不了");
+    let before = format!(
+        "/api/waiting/drop?location=d1&surplus=1&confirm={}",
+        "0".repeat(32)
+    );
+    let (status, why) = post(&before);
+    assert_eq!(status, 409);
+    assert!(why.contains("重新看过"), "{why}");
+    assert_eq!(
+        post("/api/waiting/drop?location=d1&confirm=x&cache=1").0,
+        400
+    );
+    assert_eq!(
+        post(&format!("/api/waiting/drop?location=d1&confirm={code}")).0,
+        400
+    );
+    assert_eq!(
+        post(&format!(
+            "/api/waiting/drop?location=no&surplus=1&confirm={code}"
+        ))
+        .0,
+        404
+    );
+    assert_eq!(post("/api/tasks/start?task=drop-waiting").0, 400);
+
+    // 不等了：记录去掉，任务里有结果；d1 上线之后还读得到。
+    let (status, _) = post(&format!(
+        "/api/waiting/drop?location=d1&surplus=1&confirm={code}"
+    ));
+    assert_eq!(status, 200);
+    until("删完", &|| {
+        get("/api/tasks").contains("2 份多余的副本（共 1000 B）")
+    });
+    assert!(get("/api/tasks").contains("\"task\":\"drop-waiting\""));
+    assert!(get("/api/waiting?fresh=1").contains("\"locations\":[]"));
+    assert_eq!(post("/api/location/online?name=d1").0, 200);
+    assert_eq!(
+        http(&addr, "GET", "/api/download?path=/a.bin", &[], b"").1,
+        [7u8; 500]
+    );
+
+    // 上线之后自己接着删：再来一次，这次等。
+    cli(&db, &["fs", "policy", "--copies", "2"]);
+    until("又有两份", &|| {
+        get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":2")
+    });
+    assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    cli(&db, &["fs", "policy", "--placement", "只要一"]);
+    let status = cli(&db, &["maintain", "status"]);
+    assert!(
+        status.contains("2 份副本") && status.contains("等 d1 上线"),
+        "{status}"
+    );
+    assert_eq!(post("/api/location/online?name=d1").0, 200);
+    until("自动删掉", &|| {
+        get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":0")
+    });
+}

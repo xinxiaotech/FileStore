@@ -117,6 +117,8 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         Command::Maintain(
             MaintainCommand::Status
             | MaintainCommand::Tasks
+            | MaintainCommand::Waiting
+            | MaintainCommand::DropWaiting { confirm: None, .. }
             | MaintainCommand::LiftRecoveryHold { .. },
         ) => false,
         Command::Maintain(_) => true,
@@ -580,6 +582,34 @@ pub(crate) fn start_daemon(
                             kind,
                             wait.no_wait,
                             io.out,
+                        )
+                    }
+                    Command::Maintain(MaintainCommand::Waiting) => {
+                        crate::commands::print_waiting(&layer, &meta, io.out)
+                    }
+                    Command::Maintain(MaintainCommand::DropWaiting {
+                        location,
+                        surplus,
+                        no_cache,
+                        confirm,
+                    }) => {
+                        let what = crate::commands::drop_waiting_of(
+                            &layer, &meta, &location, !no_cache, surplus, confirm, io.out,
+                        )?;
+                        let Some(what) = what else { return Ok(()) };
+                        crate::commands::submit_and_wait(
+                            &tasks,
+                            &layer,
+                            &meta,
+                            &events,
+                            filestore_core::tasks::Kind::DropWaiting,
+                            Some(location),
+                            false,
+                            io.out,
+                            move |layer, progress| {
+                                let r = layer.drop_waiting_with(&what, progress)?;
+                                Ok(filestore_core::tasks::Report::DropWaiting(r))
+                            },
                         )
                     }
                     Command::Metadata(MetadataCommand::Snapshot { wait }) => {

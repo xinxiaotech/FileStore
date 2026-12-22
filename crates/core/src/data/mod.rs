@@ -20,6 +20,7 @@ pub(crate) mod replica_stream;
 mod resolve;
 mod survey;
 mod verify;
+mod waits;
 mod writers;
 mod writes;
 
@@ -65,6 +66,7 @@ pub(crate) use survey::{occupancies, overview};
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
+pub use waits::{Batch, CHANGED, DropWaiting, DroppedReport, WaitKind, WaitingAt, Waits};
 pub(crate) use writes::Written;
 use writes::{Background, Committing, ObjectWrites, WriteJob};
 

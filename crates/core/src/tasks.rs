@@ -17,8 +17,8 @@ use std::time::Duration;
 use rusqlite::params;
 
 use crate::data::{
-    CheckReport, CompactReport, DataError, DataLayer, EvictReport, HoldOutcome, ReclaimReport,
-    ReconcileReport, ResumeReport,
+    CheckReport, CompactReport, DataError, DataLayer, DroppedReport, EvictReport, HoldOutcome,
+    ReclaimReport, ReconcileReport, ResumeReport,
 };
 use crate::meta::Meta;
 
@@ -45,6 +45,9 @@ pub enum Kind {
     ApplyRules,
     /// 元数据库快照：取一份快照放到各存储位置（见 [`crate::snapshot`]）。
     Snapshot,
+    /// 不等了，直接删：把等一个存储位置上线、好确认完好的副本不等就删。只由用户开始，要带上看过的是
+    /// 哪一批，不经 [`execute`] 执行。
+    DropWaiting,
 }
 
 impl Kind {
@@ -60,6 +63,7 @@ impl Kind {
             "compact" => Kind::Compact,
             "apply-rules" => Kind::ApplyRules,
             "snapshot" => Kind::Snapshot,
+            "drop-waiting" => Kind::DropWaiting,
             _ => return None,
         })
     }
@@ -76,6 +80,7 @@ impl Kind {
             Kind::Compact => "compact",
             Kind::ApplyRules => "apply-rules",
             Kind::Snapshot => "snapshot",
+            Kind::DropWaiting => "drop-waiting",
         }
     }
 
@@ -93,6 +98,7 @@ impl Kind {
             (Kind::Compact, _) => "整理",
             (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
             (Kind::Snapshot, _) => "元数据库快照",
+            (Kind::DropWaiting, _) => "不等了，直接删",
         }
     }
 
@@ -102,9 +108,10 @@ impl Kind {
         !matches!(self, Kind::Reclaim | Kind::ApplyRules)
     }
 
-    /// 排着的同一种任务能不能并成一次：对已有文件应用新文件规则每次带着用户挑选的改动，不能并。
+    /// 排着的同一种任务能不能并成一次：对已有文件应用新文件规则每次带着用户挑选的改动，不等了直接删
+    /// 带着看过的那一批，不能并。
     fn mergeable(self) -> bool {
-        self != Kind::ApplyRules
+        !matches!(self, Kind::ApplyRules | Kind::DropWaiting)
     }
 
     /// 同一组的任务不同时跑：检查、定期检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停
@@ -118,6 +125,7 @@ impl Kind {
             Kind::Compact => 4,
             Kind::ApplyRules => 5,
             Kind::Snapshot => 6,
+            Kind::DropWaiting => 7,
         }
     }
 }
@@ -155,7 +163,7 @@ pub struct Task {
     pub id: u64,
     pub kind: Kind,
     pub origin: Origin,
-    /// 同种任务里它针对什么（照常修复的存储位置名）；没有是 `None`。
+    /// 同种任务里它针对什么（照常修复、不等了直接删的存储位置名）；没有是 `None`。
     pub target: Option<String>,
     /// 开始的时间（毫秒）。
     pub started_at_ms: u64,
@@ -447,6 +455,7 @@ pub enum Report {
     Compact(CompactReport),
     ApplyRules(crate::naming::ApplyReport),
     Snapshot(crate::snapshot::SnapshotReport),
+    DropWaiting(DroppedReport),
 }
 
 impl Report {
@@ -461,6 +470,7 @@ impl Report {
             Report::Compact(r) => r.cancelled,
             Report::ApplyRules(r) => r.cancelled,
             Report::Snapshot(r) => r.cancelled,
+            Report::DropWaiting(r) => r.cancelled,
         }
     }
 
@@ -488,7 +498,7 @@ impl Report {
             Report::Compact(r) => r.compacted + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
-            Report::Snapshot(_) => true,
+            Report::Snapshot(_) | Report::DropWaiting(_) => true,
         }
     }
 
@@ -510,6 +520,7 @@ impl Report {
         match self {
             Report::ApplyRules(r) => r.message(),
             Report::Snapshot(r) => r.message(),
+            Report::DropWaiting(r) => format!("{cancelled}{}", r.message()),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
                 r.checked,
@@ -1385,6 +1396,11 @@ pub fn execute(
         Kind::Snapshot => Report::Snapshot(crate::snapshot::take(layer, &mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
+        }
+        Kind::DropWaiting => {
+            return Err(DataError::Invalid(
+                "不等了直接删要先给用户看过是哪一批".into(),
+            ));
         }
         Kind::ApplyRules => {
             return Err(DataError::Invalid(

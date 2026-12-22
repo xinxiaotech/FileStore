@@ -157,7 +157,11 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         Kind::Recheck => Some(&mut st.recheck),
         Kind::Snapshot => Some(&mut st.snapshot),
         Kind::Check => Some(&mut st.check),
-        Kind::ResumeRepair | Kind::PeriodicCheck | Kind::Compact | Kind::ApplyRules => None,
+        Kind::ResumeRepair
+        | Kind::PeriodicCheck
+        | Kind::Compact
+        | Kind::ApplyRules
+        | Kind::DropWaiting => None,
     }
 }
 
@@ -607,7 +611,8 @@ fn auto_worker(
                 Report::ResumeRepair(_)
                 | Report::PeriodicCheck(_)
                 | Report::Compact(_)
-                | Report::ApplyRules(_),
+                | Report::ApplyRules(_)
+                | Report::DropWaiting(_),
             ) => {
                 unreachable!("执行线程不做这些")
             }

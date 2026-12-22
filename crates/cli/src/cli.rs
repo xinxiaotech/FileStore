@@ -378,6 +378,27 @@ pub enum MaintainCommand {
         #[command(flatten)]
         wait: NoWait,
     },
+    /// 等待确认的副本：该移除、该淘汰，但别的副本所在的存储位置离线，确认不了那里的副本完好，要等它
+    /// 上线的。按在等哪个存储位置列出份数、大小和涉及的文件；上线之后会自动确认并删除
+    Waiting,
+    /// 不等一个离线的存储位置上线，把等它的副本直接删掉：它上面的副本不经核对就算数，在线的副本照样
+    /// 先读出来核对。默认只删到期的缓存副本。不带 --confirm 时只说明会删掉什么、删完之后多少文件只剩
+    /// 那个存储位置上的副本，并给出确认码。那个存储位置已经坏了的，不要用它，应当强制移除
+    /// （location remove --force）。serve 或 mount 在运行时交给它作为后台任务执行
+    DropWaiting {
+        /// 不等哪个存储位置
+        #[arg(value_name = "存储位置")]
+        location: String,
+        /// 也删多余的副本
+        #[arg(long)]
+        surplus: bool,
+        /// 不删到期的缓存副本
+        #[arg(long, requires = "surplus")]
+        no_cache: bool,
+        /// 确认删除：照抄说明里给的确认码。那之后等待确认的副本变了就不删，要重新看
+        #[arg(long, value_name = "确认码")]
+        confirm: Option<String>,
+    },
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),

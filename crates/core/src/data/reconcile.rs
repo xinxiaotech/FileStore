@@ -341,7 +341,7 @@ impl DataLayer {
                     report.waiting += 1;
                     continue;
                 }
-                match self.remove_surplus(&mut of, loc, &p, min, &view)? {
+                match self.remove_surplus(&mut of, loc, &p, min, &view, &view)? {
                     Removal::Done(Fate::Remove) => report.removed += 1,
                     Removal::Done(Fate::Protect) => report.protected += 1,
                     Removal::Done(Fate::Keep) => {}
@@ -361,13 +361,15 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// 移除（或者为保底份数留下）`loc` 上多余的那份：先确认剩下的副本完好，再删记录。
+    /// 移除（或者为保底份数留下）`loc` 上多余的那份：先确认剩下的副本完好，再删记录。`planned` 是
+    /// 规划用的视图；`view` 是现在的，读副本看它。两者只在不等某个存储位置上线就删时不同。
     pub(super) fn remove_surplus(
         &self,
         of: &mut Confirming,
         loc: LocationId,
         plan: &Plan,
         min: &MinCopies,
+        planned: &[LocationInfo],
         view: &[LocationInfo],
     ) -> Result<Removal, DataError> {
         // 靠别处的副本才移除这一份：先确认它们所在的存储位置现在真的还是那些存储位置。
@@ -391,7 +393,7 @@ impl DataLayer {
         if !self.still_online(&sure) {
             return Ok(Removal::Stop);
         }
-        let fate = self.drop_replica(of.object, loc, plan, min, view, &sure)?;
+        let fate = self.drop_replica(of.object, loc, plan, min, planned, &sure)?;
         Ok(Removal::Done(fate))
     }
 

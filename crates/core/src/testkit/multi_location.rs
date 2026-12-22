@@ -1860,7 +1860,7 @@ fn add_inode(m: &Multi, blob: BlobId) {
         .unwrap();
 }
 
-fn hold_recovery(m: &Multi, on: bool) {
+pub(super) fn hold_recovery(m: &Multi, on: bool) {
     m.meta
         .put_param("recovery_hold", on.then_some("1 snapshot -"))
         .unwrap();
