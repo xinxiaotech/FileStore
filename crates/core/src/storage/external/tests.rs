@@ -190,6 +190,12 @@ impl Rig {
         s
     }
 
+    /// 读过几次身份标记。
+    fn asked(&self) -> usize {
+        let base = self.registry.base.as_ref().unwrap();
+        std::fs::read(base.join("driver-state/naughty/asked")).map_or(0, |b| b.len())
+    }
+
     fn started(&self) -> usize {
         std::fs::read(self.disk.join("started")).map_or(0, |b| b.len())
     }
@@ -289,21 +295,22 @@ fn the_contract_finds_out_a_driver_that_leaves_something_out() {
          if os.path.exists(path): raise Refuse(\"already-exists\")\n    \
          with open(path, \"wb\") as f: f.write(body)\n",
     )];
-    // 写得慢一点，像写到网络上的：本机的盘写这一下太短，不一定撞得上。
+    // 写得慢，像写到网络上的，写一个要半秒：本机的盘写这一下太短，不一定撞得上。
     let slowly = (
         "as f: f.write(body)",
         "as f:\n        import time\n        for i in range(0, len(body), 1 << 19): \
-         f.write(body[i:i + (1 << 19)]); f.flush(); time.sleep(0.004)",
+         f.write(body[i:i + (1 << 19)]); f.flush(); time.sleep(0.03)",
     );
     let one = ("\"concurrency\": 8", "\"concurrency\": 1");
     let same_id = "if marker() != request[\"location\"]:\n        raise Refuse(\"identity-mismatch\")\n    lock()";
     for (what, changes, found_by) in [
-        ("直接写在最终的名字上", &direct[..], "正在写的"),
+        ("直接写在最终的名字上", &[direct[0], slowly][..], "正在写的"),
         // 一次只做一件事的，写的时候读不了：靠在不同的时刻结束它。
         (
             "同上，一次一件",
             &[direct[0], slowly, one],
-            "在不同的时刻崩溃",
+            // 小的正好在打开文件之后被结束时，前一项就看出来了。
+            "崩溃",
         ),
         ("不看是哪个 id", &[(same_id, "lock()")], "别的 id 接入不上"),
         (
@@ -315,8 +322,8 @@ fn the_contract_finds_out_a_driver_that_leaves_something_out() {
         let r = example(python, changes);
         let (good, out) = tested(&r, &r.disk.join("sub"));
         assert!(!good, "{what}");
-        let step = out.iter().find(|(n, _)| n.contains(found_by)).unwrap();
-        assert!(step.1.is_err(), "{what}：{out:#?}");
+        let step = out.iter().find(|(_, o)| o.is_err()).unwrap();
+        assert!(step.0.contains(found_by), "{what}：{out:#?}");
     }
 }
 
@@ -482,6 +489,7 @@ fn a_driver_that_does_one_thing_at_a_time_is_neither_killed_nor_taken_for_lost()
     let r = naughty_doing(python, 1);
     let s = Arc::new(r.ready("late"));
     let m = ManagedStore::new(ID, s.clone(), Default::default());
+    let before = r.asked();
     std::thread::scope(|scope| {
         let first = scope.spawn(|| m.put(oid(1), b"x"));
         while !s.current().unwrap().waiting() {
@@ -492,9 +500,12 @@ fn a_driver_that_does_one_thing_at_a_time_is_neither_killed_nor_taken_for_lost()
             m.check();
             assert_eq!(m.health().last_error(), None);
         }
+        // 第一个做完之后先读标记，再做第二个：第二个还要 3.5 秒。
         first.join().unwrap().unwrap();
-        assert_eq!(m.identity(), Ok(Some(ID)));
-        assert!(!second.is_finished());
+        while r.asked() == before {
+            assert!(!second.is_finished());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         second.join().unwrap().unwrap();
     });
     assert_eq!(r.started(), 1);
@@ -517,13 +528,11 @@ fn an_object_is_only_missing_when_the_location_is_still_there() {
     let Some(python) = python() else { return };
     let r = naughty(python);
     let s = r.ready("ok");
-    let asked = r.registry.base.clone().unwrap();
-    let asked = || std::fs::read(asked.join("driver-state/naughty/asked")).map_or(0, |b| b.len());
-    let before = asked();
+    let before = r.asked();
     for n in 1..=5 {
         assert_eq!(s.get(oid(n)), Err(StorageError::NotFound));
     }
-    assert_eq!(asked(), before + 1, "不是每个 object 都去核对一次");
+    assert_eq!(r.asked(), before + 1, "不是每个 object 都去核对一次");
     s.close().unwrap();
 
     let s = r.open("ok").unwrap();
