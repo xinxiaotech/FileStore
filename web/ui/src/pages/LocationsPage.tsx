@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { errorText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, toReserve, onlineRejected, type OnlineRejected } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
@@ -47,6 +47,20 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
       onConfirm={() => onConfirm(allowFallback)}
     />
   )
+}
+
+/** 一组标签，和填的先后无关。 */
+const sortedTags = (tags: Tag[]) => tagsQuery(tags).split(',').sort().join(',')
+
+/** 编辑标签：停下打字之后，按现在填的标签预览。 */
+function TagsEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (tags: Tag[]) => void }) {
+  // 打开时的标签：对话框开着时别处改了也不动正在填的。
+  const [before] = useState(() => sortedTags(Object.entries(l.tags).map(([key, value]) => ({ key, value }))))
+  const [tags, setTags] = useState<Tag[]>()
+  const problem = tags && tagsProblem(tags)
+  const unchanged = !problem && (tags == null || sortedTags(tags) === before)
+  const { state, again, stop } = useLocationPreview(tags == null || unchanged || problem ? null : { name: l.name, change: 'tags', tags: sortedTags(tags) }, 600)
+  return <EditLocationTagsDialog l={l} preview={state} unchanged={unchanged} busy={busy} error={error} onTags={setTags} onAgain={again} onStop={stop} onCancel={onCancel} onSave={onSave} />
 }
 
 /** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
@@ -262,7 +276,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} onClose={close} onRetry={() => void online(l)} />
     }
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
-    if (kind === 'edit-tags') return <EditLocationTagsDialog l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
+    if (kind === 'edit-tags') return <TagsEdit l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
     if (kind === 'set-check-every') return <CheckEveryEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveCheckEvery(l, setting)} />
     if (kind === 'set-reserve') return <ReserveEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveReserve(l, setting)} />
     return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={(allowFallback) => confirmed(kind, l, allowFallback)} />

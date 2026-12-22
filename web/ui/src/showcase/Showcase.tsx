@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
-import { computing, drainNamed, drainNoFallback, drainOffline, drainPartly, drainWithFallback, failed, previewNothing, queued, ready, stopped } from '../fixtures/locationPreview'
+import { computing, drainNamed, drainNoFallback, drainOffline, drainPartly, drainWithFallback, failed, previewNothing, queued, ready, stopped, tagsMove, tagsShort } from '../fixtures/locationPreview'
 import { overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftFsNamed, requirementNamesRemoved, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
@@ -144,7 +144,12 @@ const stories: Story[] = [
   },
   { id: 'dlg-rename', group: '存储位置 · 对话框', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-rename-failed', group: '存储位置 · 对话框', title: '存储位置改名：没有成功', desc: '保存失败时对话框不关，原因写在里面，填的东西还在；添加存储位置和编辑标签也一样。', bare: true, el: <RenameLocationDialog l={wd8t} error={`已有名为“${seagate.name}”的存储位置，换一个名字。`} onCancel={noop} onSave={noop} /> },
-  { id: 'dlg-edit-tags', group: '存储位置 · 对话框', title: '编辑存储位置标签', desc: '逐行写键和值。改动会让匹配变化时，列出变化的条目和要搬的数据，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} affected={['保留：2 份，放在 media=hdd，disk 相同的至多一份']} plan={{ objectCount: 3102, bytes: 94 * GiB, moves: ['外置盘 WD-8T → 外置盘 Seagate-4T'] }} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags', group: '存储位置 · 对话框', title: '编辑存储位置标签', desc: '逐行写键和值。停下打字后预览，会搬数据时先说清楚，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={ready(tagsMove)} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags-unchanged', group: '存储位置 · 对话框', title: '编辑存储位置标签：还没有改', desc: '没有可保存的。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={null} unchanged onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags-nothing', group: '存储位置 · 对话框', title: '编辑存储位置标签：不用搬数据', desc: '一句话说完。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={ready(previewNothing)} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags-short', group: '存储位置 · 对话框', title: '编辑存储位置标签：改后副本不够', desc: '没有要复制的，但有的文件副本会变少、补不上。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={ready(tagsShort)} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags-computing', group: '存储位置 · 对话框', title: '编辑存储位置标签：正在算', desc: '算出来或者不等了之后才能保存。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={computing} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-edit-tags-failed', group: '存储位置 · 对话框', title: '编辑存储位置标签：没算出来', desc: '说明原因，可以重新算，也可以直接保存。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={failed} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-check-every', group: '存储位置 · 对话框', title: '设置定期检查', desc: '网盘自己设了每 90 天：说明一轮读多少、网盘上是流量和时间。', bare: true, el: <CheckEveryDialog l={cloud} global={null} builtin={30 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-check-every-off', group: '存储位置 · 对话框', title: '设置定期检查：不定期检查', desc: '选了不定期检查：说明冷数据坏了不会被发现。', bare: true, el: <CheckEveryDialog l={{ ...ssd, checkEvery: 'off', checkEveryFrom: 'location', checkEverySetting: 'off' }} global={7 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-check-every-follow-off', group: '存储位置 · 对话框', title: '设置定期检查：跟随的文件系统级是不定期检查', desc: '跟随的那一层不定期检查：不说开销，说明后果。', bare: true, el: <CheckEveryDialog l={{ ...ssd, checkEvery: 'off', checkEveryFrom: 'global', checkEverySetting: null, checkDue: null }} global="off" builtin={30 * 24 * 3600_000} onCancel={noop} onSave={noop} /> },

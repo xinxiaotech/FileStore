@@ -176,15 +176,14 @@ export function RenameLocationDialog(p: { l: LocationInfo; busy?: boolean; error
 }
 
 /**
- * 编辑存储位置标签。affected：按改后的标签，匹配会变的条目，由调用方按当前输入算出，没有变化就是空；
- * 后端还没有这个预览时不给，这时在那里标“未实现”。plan：由此要搬的数据，
- * 'computing' 表示还在算，null 表示匹配变了但不用搬数据。会引起迁移的改动先给出计划再保存。
- * busy：正在保存；error：上一次保存没成功的原因。
+ * 编辑存储位置标签。按改后的标签挑存储位置，已有的数据可能要搬，所以先预览再保存。
+ * preview：按现在填的标签算的预览；没有改、或者填的还写不进去时为 null。
+ * unchanged：和原来一样，没有可保存的。busy：正在保存；error：上一次保存没成功的原因。
  */
-export function EditLocationTagsDialog(p: {
+export function EditLocationTagsDialog(p: Omit<PreviewProps, 'preview'> & {
   l: LocationInfo
-  affected?: string[]
-  plan?: { objectCount: number; bytes: number; moves: string[] } | null | 'computing'
+  preview: PreviewState | null
+  unchanged?: boolean
   busy?: boolean
   error?: string
   onTags?: (tags: Tag[]) => void
@@ -192,34 +191,16 @@ export function EditLocationTagsDialog(p: {
   onSave: (tags: Tag[]) => void
 }) {
   const [tags, setTags] = useState(tagRows(p.l.tags))
-  const changed = (p.affected?.length ?? 0) > 0
-  const moving = changed && p.plan != null && p.plan !== 'computing'
+  const plan = p.preview?.at === 'ready' ? p.preview.preview : null
+  const moving = plan != null && plan.copy.count + plan.reclaim.count > 0
   return (
     <Dialog
       title={`编辑“${p.l.name}”的标签`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={(changed && p.plan === 'computing') || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.unchanged || p.preview?.at === 'computing' || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
     >
       <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
       <Failed error={p.error} />
-      {p.affected == null && (
-        <div className="muted">
-          保存后立即生效。放置策略按标签挑存储位置：匹配变了的话，已有的数据会按新的匹配搬动。{' '}
-          <Pending state="未实现">保存前预览哪些条目的匹配会变、要搬多少数据</Pending>
-        </div>
-      )}
-      {changed && (
-        <Note kind="warn">
-          <b>这些条目匹配到的存储位置会变：</b>
-          <br />
-          {p.affected!.join('；')}
-          <br />
-          {p.plan === 'computing'
-            ? '正在算要搬的数据…'
-            : p.plan == null
-              ? '不用搬数据。'
-              : `已有的数据会按新的匹配搬动：${p.plan.objectCount.toLocaleString()} 个 object，${size(p.plan.bytes)}，${p.plan.moves.join('；')}。`}
-        </Note>
-      )}
+      {p.preview ? <PreviewPanel state={p.preview} kind="tags" onAgain={p.onAgain} onStop={p.onStop} /> : <span className="muted">放置策略按标签挑存储位置：改了标签，已有的数据可能要搬，保存之前会先说明。</span>}
       <LocationTagTips />
     </Dialog>
   )
