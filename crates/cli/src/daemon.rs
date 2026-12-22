@@ -151,6 +151,9 @@ impl Daemon {
     fn begin_stop(&self) {
         self.tasks.cancel_all();
         self.maintainer.request_stop();
+        // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
+        // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
+        std::mem::forget((self.live.clone(), self.layer.clone()));
         let (live, mounts, fs, layer, stopped) = (
             self.live.clone(),
             self.mounts.clone(),
@@ -188,10 +191,10 @@ impl Daemon {
                     stuck.join("、"),
                     lost.as_deref().unwrap_or("没有数据因此丢失")
                 );
-                // 还挂着的尽量卸载：进程没了它们就成了断开的挂载点。同样不一直等。
-                let (unmounted, wait) = std::sync::mpsc::channel();
-                std::thread::spawn(move || unmounted.send(mounts.unmount_all()));
-                let _ = wait.recv_timeout(STUCK_POLL);
+                // 还挂着的都撤掉：进程没了它们就成了断开的挂载点。
+                for f in mounts.detach_all(STUCK_POLL) {
+                    eprintln!("没能卸载 {f}");
+                }
                 std::process::exit(1);
             }
         });

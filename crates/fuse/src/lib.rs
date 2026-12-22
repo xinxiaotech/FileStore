@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +42,8 @@ pub struct FuseFs {
     next_fh: AtomicU64,
     files: Mutex<HashMap<u64, FileHandleState>>,
     dirs: Mutex<HashMap<u64, DirHandle>>,
+    /// 会话结束了：挂载已经不在（见 [`Detach::gone`]）。
+    gone: Arc<AtomicBool>,
 }
 
 impl FuseFs {
@@ -57,6 +59,7 @@ impl FuseFs {
             next_fh: AtomicU64::new(1),
             files: Mutex::default(),
             dirs: Mutex::default(),
+            gone: Arc::default(),
         }
     }
 
@@ -768,6 +771,7 @@ impl fuser::Filesystem for FuseFs {
     }
 
     fn destroy(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
         // 卸载时把还没刷出的数据写出去。
         self.fs.flush_all();
     }
@@ -816,29 +820,73 @@ pub struct Mounted {
     session: Option<fuser::BackgroundSession>,
     fs: Arc<Fs>,
     mountpoint: std::path::PathBuf,
+    detacher: Detacher,
+}
+
+/// 只撤挂载点、别的什么也不管的句柄：进程马上要直接退出时用。见 [`Detacher::detach`]。
+#[derive(Clone)]
+pub struct Detacher(Arc<Detach>);
+
+struct Detach {
+    /// 挂载之前就解析好的挂载点：之后不用再去访问它，它的会话可能已经没有线程能回答了。
+    path: std::path::PathBuf,
+    /// 系统给这个挂载的标识，认出同一个目录上现在的是不是它；看不到时是 `None`。
+    id: Option<String>,
+    /// 已经卸载、放手，或者会话已经结束（在外面被卸载了）。标识会马上被系统给下一个挂载用，所以光看
+    /// 标识不够。
+    gone: Arc<AtomicBool>,
+}
+
+impl Detacher {
+    /// 请系统撤掉挂载点，不等会话结束，不写出数据；正被使用的，让它先从目录树上消失（macOS 上
+    /// 强制卸载）。挂载点上现在的不是这个挂载时什么也不做。最多等 `limit`。
+    pub fn detach(&self, limit: Duration) -> std::io::Result<()> {
+        let d = &*self.0;
+        let ours = || !d.gone.load(Ordering::SeqCst) && mount_id(&d.path) == d.id && d.id.is_some();
+        if !ours() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        let busy = ["-u", "-z"].as_slice();
+        #[cfg(target_os = "macos")]
+        let busy = ["-f"].as_slice();
+        if umount_command(&d.path, UNMOUNT, limit / 2).is_ok() || !ours() {
+            return Ok(());
+        }
+        umount_command(&d.path, busy, limit / 2)
+    }
 }
 
 /// 挂载并立即返回；同一个进程里可以同时有多个挂载，共用同一个文件系统。
 pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Result<Mounted> {
     let root = if opts.root == 0 { 1 } else { opts.root };
-    let session = fuser::spawn_mount(
-        FuseFs::with_root(fs.clone(), root),
-        mountpoint,
-        &config(opts),
-    )?;
+    let path = std::fs::canonicalize(mountpoint)?;
+    let front = FuseFs::with_root(fs.clone(), root);
+    let gone = front.gone.clone();
+    let session = fuser::spawn_mount(front, mountpoint, &config(opts))?;
     Ok(Mounted {
         session: Some(session),
         fs,
         mountpoint: mountpoint.to_path_buf(),
+        detacher: Detacher(Arc::new(Detach {
+            id: mount_id(&path),
+            path,
+            gone,
+        })),
     })
 }
 
 impl Mounted {
+    pub fn detacher(&self) -> Detacher {
+        self.detacher.clone()
+    }
+
     /// 卸载，并把没刷出的数据写出去。挂载点正忙（有程序在里面）时返回错误，挂载保持原样，
     /// 之后可以再试。
     pub fn unmount(&mut self) -> std::io::Result<()> {
         // 先让系统卸载：失败时挂载和这个句柄都还在，不会丢掉对它的控制。
         system_unmount(&self.mountpoint)?;
+        self.detacher.0.gone.store(true, Ordering::SeqCst);
         // 内核那边已经断开，会话线程随之结束；丢掉句柄时它会再试一次卸载，那次会失败，无妨。
         self.session.take();
         self.fs.flush_all();
@@ -850,20 +898,109 @@ impl Mounted {
     /// 东西时也会卸）。所以这里不让它运行收尾：会话线程等内核连接断开后自己结束，结束时把
     /// 没刷出的数据写出去；留下的只有一个设备句柄和一点内存，到进程退出为止。
     pub fn abandon(mut self) {
+        self.detacher.0.gone.store(true, Ordering::SeqCst);
         std::mem::forget(self.session.take());
     }
 }
 
-fn system_unmount(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    let (prog, args) = ("fusermount3", ["-u"]);
-    #[cfg(target_os = "macos")]
-    let (prog, args) = ("umount", [] as [&str; 0]);
-    let out = std::process::Command::new(prog)
+/// 系统的卸载命令，和平常卸载时的参数。
+#[cfg(target_os = "linux")]
+const PROG: &str = "fusermount3";
+#[cfg(target_os = "linux")]
+const UNMOUNT: &[&str] = &["-u"];
+#[cfg(target_os = "macos")]
+const PROG: &str = "umount";
+#[cfg(target_os = "macos")]
+const UNMOUNT: &[&str] = &[];
+
+/// 在专门的线程里运行外部命令，等它做完，返回它的结果。
+///
+/// 存储位置里打开着的文件（例如锁文件）会跟着文件描述符表复制给子进程，子进程开始运行程序之前要把
+/// 它们关掉；所在的用户态文件系统或网络文件系统没有回应时，这一步就卡住，卸载命令根本没有运行。
+/// 所以运行命令的线程用自己的描述符表，里面只有标准输入输出。
+fn run_clean<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job: Job = Box::new(move || {
+        let _ = tx.send(f());
+    });
+    clean_threads()
+        .lock()
+        .unwrap()
+        .send(job)
+        .expect("专门的线程不会退出");
+    rx.recv().expect("命令的线程没有正常结束")
+}
+
+/// 准备好运行卸载命令的线程（见 [`run_clean`]）。常驻进程在接入存储位置之前调用：之后再准备，
+/// 已经打开的文件要先从新的描述符表里关掉，照样会卡住。
+pub fn prepare() {
+    run_clean(|| ());
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn clean_threads() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+    static THREADS: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> =
+        std::sync::OnceLock::new();
+    THREADS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            // SAFETY: 只让这个线程换用一张自己的描述符表，关掉新表里 3 以上的；它和它起的线程不用
+            // 别处打开的描述符。做不成（旧内核）时照旧共用。
+            unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    libc::CLOSE_RANGE_UNSHARE,
+                );
+            }
+            // 每件事一个线程，用的是和这里同一张表。
+            for job in rx {
+                std::thread::spawn(job);
+            }
+        });
+        Mutex::new(tx)
+    })
+}
+
+/// 运行卸载命令，最多等 `limit`；等不到就结束它，算失败。
+fn umount_command(path: &Path, args: &[&str], limit: Duration) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    run_clean(move || run_umount(&path, &args, limit))
+}
+
+fn run_umount(path: &Path, args: &[String], limit: Duration) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(PROG)
         .args(args)
         .arg(path)
-        .output()
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{prog}：{e}")))?;
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return if st.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!("{PROG} 没有成功：{st}")))
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            return Err(std::io::Error::other(format!("{PROG} 没有回应")));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn system_unmount(path: &Path) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(PROG);
+    command.args(UNMOUNT).arg(path);
+    let out = run_clean(move || command.output())
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{PROG}：{e}")))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -906,6 +1043,50 @@ pub fn is_mounted(mountpoint: &Path) -> bool {
         let on = CStr::from_ptr(st.f_mntonname.as_ptr()).to_string_lossy();
         ty.contains("fuse") && std::path::Path::new(&*on) == want
     }
+}
+
+/// 这个路径上现在最上面的挂载的标识；不是本程序的挂载时是 `None`。不访问这个路径本身。
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Option<String> {
+    top_mount(&std::fs::read_to_string("/proc/self/mountinfo").ok()?, path)
+}
+
+/// macOS：问系统记着的挂载列表，不去访问它们。
+#[cfg(target_os = "macos")]
+fn mount_id(path: &Path) -> Option<String> {
+    use std::ffi::CStr;
+    // SAFETY: 第一次只问个数；第二次如实传入缓冲区的大小，系统只往里写，返回写了几项。
+    unsafe {
+        let n = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
+        let mut all: Vec<libc::statfs> = vec![std::mem::zeroed(); usize::try_from(n).ok()? + 8];
+        let size = (all.len() * size_of::<libc::statfs>()) as libc::c_int;
+        let n = libc::getfsstat(all.as_mut_ptr(), size, libc::MNT_NOWAIT);
+        all.truncate(usize::try_from(n).ok()?);
+        let text = |s: *const libc::c_char| CStr::from_ptr(s).to_string_lossy().into_owned();
+        // 列表按挂载的先后排：最后一个是最上面的。
+        let top = all
+            .iter()
+            .rfind(|m| Path::new(&text(m.f_mntonname.as_ptr())) == path)?;
+        let from = text(top.f_mntfromname.as_ptr());
+        text(top.f_fstypename.as_ptr())
+            .contains("fuse")
+            .then_some(from)
+    }
+}
+
+/// mountinfo 里 `path` 上最后一个（最上面的）挂载的设备号；它不是本程序的挂载时是 `None`。
+#[cfg(target_os = "linux")]
+fn top_mount(mountinfo: &str, path: &Path) -> Option<String> {
+    let at = |l: &&str| {
+        l.split(' ')
+            .nth(4)
+            .is_some_and(|p| Path::new(&unescape(p)) == path)
+    };
+    let top = mountinfo.lines().rfind(at)?;
+    if filestore_mounts(top).is_empty() {
+        return None;
+    }
+    top.split(' ').nth(2).map(str::to_string)
 }
 
 #[cfg(target_os = "linux")]
@@ -959,8 +1140,22 @@ fn unescape(s: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::filestore_mounts;
-    use std::path::PathBuf;
+    use super::{filestore_mounts, top_mount};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_the_topmost_mount_on_a_path_counts_as_ours() {
+        let ours = "87 29 0:45 / /mnt/a\\040b rw - fuse.filestore filestore rw\n";
+        let other = "88 87 0:46 / /mnt/a\\040b rw - fuse.sshfs host: rw\n";
+        let path = Path::new("/mnt/a b");
+        assert_eq!(top_mount(ours, path).as_deref(), Some("0:45"));
+        assert_eq!(top_mount(&format!("{ours}{other}"), path), None);
+        assert_eq!(
+            top_mount(&format!("{other}{ours}"), path).as_deref(),
+            Some("0:45")
+        );
+        assert_eq!(top_mount(ours, Path::new("/mnt/a")), None);
+    }
 
     #[test]
     fn finds_our_mounts_however_they_were_mounted() {

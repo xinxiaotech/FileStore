@@ -8,6 +8,7 @@ use crate::daemon::start_daemon;
 use crate::open::*;
 
 pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Result<(), Failure> {
+    crate::mounts::prepare();
     // 退出信号和“文件系统已创建”走同一个通道。
     enum Msg {
         Stop,
@@ -90,6 +91,7 @@ pub(crate) fn mount(
     subtree: String,
     read_only: bool,
 ) -> Result<(), Failure> {
+    crate::mounts::prepare();
     let opened = open_all(db, Need::Daemon)?;
     // 命令行给的这个挂载只在这次运行里有效，不记进本机配置。它的挂载点上已经有一条自动挂载的
     // 记录时：选项相同，就是那个自动挂载，启动时按记录挂上；不同的，什么也不挂就退出，
