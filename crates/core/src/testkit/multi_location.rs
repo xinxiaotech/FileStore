@@ -117,6 +117,7 @@ impl Multi {
                     .tag("disk", if i / 2 == 0 { "a" } else { "b" }),
             );
         }
+        super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
         let view = Arc::new(Mutex::new(infos));
         let policy = Arc::new(Mutex::new(Policies {
             default: policy,
@@ -2598,15 +2599,6 @@ fn forcing_out_a_named_location_drops_no_other_copy() {
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
-    m.meta
-        .with(|c| {
-            Ok(c.execute(
-                "INSERT INTO location(location_id, name, driver, config, created_at)
-                 VALUES(?1, 'loc0', 'memory', '', 0)",
-                rusqlite::params![lid(0).0.as_slice()],
-            )?)
-        })
-        .unwrap();
     m.set_policy(named(&[0, 1]));
     assert!(
         crate::data::full_reconcile_requested(&m.meta)

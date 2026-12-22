@@ -755,6 +755,7 @@ mod tests {
             let m = Arc::new(ManagedStore::new(Arc::new(s), opts.clone()));
             let id = LocationId([i as u8 + 1; 16]);
             health.push((id, m.health()));
+            crate::testkit::record_locations(&meta, [(id, format!("l{i}").as_str())]);
             stores.push((id, m.clone()));
             managed.push(m);
             controls.push(c);
@@ -1542,14 +1543,14 @@ mod tests {
         assert_eq!(r.missing, [(objects[0], LocationId([1; 16]))]);
     }
 
-    /// 给 `setup` 的存储位置补上记录：定期检查按记录里的周期选副本。
+    /// `setup` 的存储位置的记录按添加的先后列出：定期检查按记录里的周期选副本。
     fn records(layer: &DataLayer, n: usize) {
         layer
             .meta()
             .with(|c| {
                 for i in 0..n {
                     c.execute(
-                        "INSERT INTO location(location_id, name, driver, config, created_at)
+                        "INSERT OR REPLACE INTO location(location_id, name, driver, config, created_at)
                          VALUES(?1, ?2, 'memory', '', ?3)",
                         rusqlite::params![[i as u8 + 1; 16].as_slice(), format!("l{i}"), i as i64],
                     )?;

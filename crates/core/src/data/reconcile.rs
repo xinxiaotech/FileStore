@@ -416,8 +416,13 @@ impl DataLayer {
         //
         // 记着的是被隔离的副本时同样不登记（登记到期会删掉要留给用户确认的文件），但也不能
         // 当成已经有了：这次复制放弃。调用方看副本表之后，检查可能刚把它隔离。
+        //
+        // 规划之后刚移除的存储位置不登记、不写（见 [`super::takes_replicas`]）。
         let registered = self.meta.with(|c| {
             let tx = c.transaction()?;
+            if !super::takes_replicas(&tx, target)? {
+                return Err(DataError::RegistrationLost);
+            }
             let recorded: Option<bool> = tx
                 .query_row(
                     "SELECT quarantined_at IS NOT NULL FROM replica
@@ -500,7 +505,7 @@ impl DataLayer {
                 "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
                 params![object.0.as_slice(), target.0.as_slice()],
             )?;
-            if n == 0 {
+            if n == 0 || !super::takes_replicas(&tx, target)? {
                 return Err(DataError::RegistrationLost);
             }
             tx.execute(

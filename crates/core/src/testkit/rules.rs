@@ -16,6 +16,7 @@ use crate::storage::{LocationId, ObjectStore};
 pub(crate) fn world() -> (Arc<Meta>, Fs, ManualClock) {
     let meta = Arc::new(Meta::open_memory().unwrap());
     meta.init_tile_size(16).unwrap();
+    super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
     let clock = ManualClock::new(Timestamp(1_000_000));
     let (store, _) = MemoryStore::standalone(None);
     let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =

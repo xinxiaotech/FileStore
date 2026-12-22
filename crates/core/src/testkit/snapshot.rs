@@ -47,6 +47,7 @@ fn rig(n: usize) -> Rig {
         controls.push(c);
         infos.push(LocationInfo::new(lid(i), &format!("l{i}")));
     }
+    super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
     let view = Arc::new(View(Mutex::new(infos)));
     let layer = DataLayer::new(
         meta.clone(),

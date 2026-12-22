@@ -200,7 +200,8 @@ impl Drop for Committing<'_> {
 ///
 /// 所属的刷出提交了（`committed`）、object 还在、它的登记还在并且没有被回收认领时，撤销登记、
 /// 写进副本表。否则不记成副本（刷出放弃了，object 已被整理或删除，登记被回收认领或者过了
-/// 租约已经被回收用掉）；这时副本表里没有它的话，确认待删除表里有它的登记，让回收删掉文件。
+/// 租约已经被回收用掉，存储位置移除了）；这时副本表里没有它的话，确认待删除表里有它的登记，让回收
+/// 删掉文件。
 fn record_late_write(
     meta: &Meta,
     object: ObjectId,
@@ -218,7 +219,9 @@ fn record_late_write(
                 |r| r.get(0),
             )
             .optional()?;
+        let known = super::takes_replicas(&tx, loc)?;
         let recorded = committed
+            && known
             && alive.is_some()
             && tx.execute(
                 "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
@@ -239,7 +242,13 @@ fn record_late_write(
                     |r| r.get(0),
                 )
                 .optional()?;
-            if is_replica.is_none() {
+            // 存储位置已经移除的不补登记：那里的文件不归这个文件系统管了。
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM location WHERE location_id=?1)",
+                params![loc.0.as_slice()],
+                |r| r.get(0),
+            )?;
+            if is_replica.is_none() && exists {
                 // 写已经结束，登记不再是进行中的写入：成了要删的文件。
                 tx.execute(
                     "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 0)
@@ -449,6 +458,13 @@ mod tests {
                  VALUES(?1, 3, 3, 0, 'none', NULL, 3)",
                 params![object.0.as_slice()],
             )?;
+            for n in 1..=5 {
+                c.execute(
+                    "INSERT INTO location(location_id, name, driver, config, created_at)
+                     VALUES(?1, ?2, 'memory', '', 0)",
+                    params![lid(n).0.as_slice(), n],
+                )?;
+            }
             for loc in registered_at {
                 c.execute(
                     "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 99, 0)",

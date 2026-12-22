@@ -1072,12 +1072,14 @@ impl DataLayer {
         let mut shared = None;
         loop {
             tried.extend(batch.iter().map(|w| w.loc));
-            self.register_writes(object_id, &batch)?;
+            let refused = self.register_writes(object_id, &batch)?;
             let jobs = batch
                 .iter()
                 .map(|&replica| WriteJob {
                     replica,
-                    store: self.store(replica.loc),
+                    store: (!refused.contains(&replica.loc))
+                        .then(|| self.store(replica.loc))
+                        .flatten(),
                 })
                 .collect();
             writes::start(
@@ -1112,18 +1114,29 @@ impl DataLayer {
 
     /// 写入之前在待删除表里登记：写到一半崩溃、或者这次刷出没能提交时，文件由回收删掉。
     /// 登记标为进行中的写入（`lease`）：写成之后它是副本，不会腾出空间。
-    fn register_writes(&self, object_id: ObjectId, targets: &[Written]) -> Result<(), DataError> {
+    ///
+    /// 返回不能登记的：规划之后刚移除的存储位置（见 [`takes_replicas`]），那里不写，按写失败算。
+    fn register_writes(
+        &self,
+        object_id: ObjectId,
+        targets: &[Written],
+    ) -> Result<Vec<LocationId>, DataError> {
         let due = ts(self.clock.now().plus(self.options.lease));
         self.meta.with(|c| {
             let tx = c.transaction()?;
+            let mut refused = Vec::new();
             for w in targets {
+                if !takes_replicas(&tx, w.loc)? {
+                    refused.push(w.loc);
+                    continue;
+                }
                 tx.execute(
                     "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)",
                     params![object_id.0.as_slice(), w.loc.0.as_slice(), due],
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(refused)
         })
     }
 
@@ -1529,6 +1542,18 @@ impl SliceRow {
     }
 }
 
+/// `loc` 上能不能记新的副本：它的记录还在，并且启用过。
+///
+/// 移除一个存储位置先删掉记录，数据层之后才放开它，视图又缓存着旧的记录：这期间照旧的规划可能还往
+/// 那里写。所以登记写入、记下副本的事务里都要再问一次，不行的按登记失效处理。移除在自己的事务里
+/// 连待删除记录一起删，之后又不再登记，那里就不会留下没有人处理的登记。
+pub(crate) fn takes_replicas(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM location WHERE location_id=?1 AND desired <> 'pending')",
+    )?;
+    Ok(stmt.query_row(params![loc.0.as_slice()], |r| r.get(0))?)
+}
+
 /// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
 /// `written` 是到提交时为止写成的副本。
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
@@ -1537,7 +1562,7 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
             "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
             params![u.object_id.0.as_slice(), w.loc.0.as_slice()],
         )?;
-        if n == 0 {
+        if n == 0 || !takes_replicas(tx, w.loc)? {
             return Err(DataError::RegistrationLost);
         }
     }

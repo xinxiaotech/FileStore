@@ -15,13 +15,13 @@ use crate::storage::{LocationId, ObjectId};
 
 const DAY: u64 = 24 * 3600 * 1000;
 
-/// 存储位置记录（周期按名字设）：`Multi` 只有视图，没有记录。
+/// 存储位置记录按添加的先后列出：`Multi` 记下的时间都一样。
 fn records(m: &Multi, n: usize) {
     m.meta
         .with(|c| {
             for i in 0..n {
                 c.execute(
-                    "INSERT INTO location(location_id, name, driver, config, created_at)
+                    "INSERT OR REPLACE INTO location(location_id, name, driver, config, created_at)
                      VALUES(?1, ?2, 'memory', '', ?3)",
                     params![lid(i).0.as_slice(), format!("loc{i}"), i as i64],
                 )?;
