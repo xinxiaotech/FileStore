@@ -25,6 +25,8 @@ export interface SnapshotResult {
   failed: { location: string; reason: string }[]
   /** 清理掉的更早的快照份数。 */
   pruned: number
+  /** 有序号更大的快照（取自恢复元数据库之前，或者另一份拷贝）的存储位置和份数：不清理。 */
+  newer: { location: string; count: number }[]
   cancelled: boolean
   /** 快照本身没取成的原因。 */
   error: string | null

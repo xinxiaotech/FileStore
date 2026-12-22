@@ -209,6 +209,9 @@ pub enum MetadataCommand {
         /// 目录里有几个文件系统的快照时，指定用哪一个（文件系统 id）
         #[arg(long = "fs", value_name = "文件系统 id")]
         fs: Option<String>,
+        /// 不用最新的，用名字是它的那一份（名字见 --list）
+        #[arg(long, value_name = "快照名字", conflicts_with = "list")]
+        snapshot: Option<String>,
         /// 只列出找到的快照，不恢复
         #[arg(long)]
         list: bool,

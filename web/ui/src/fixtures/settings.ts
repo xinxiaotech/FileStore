@@ -3,7 +3,7 @@ import { NOW } from './locations'
 
 const H = 3600_000
 const FS_ID = '3f9c2a1b7d4e5f60718293a4b5c6d7e8'
-const snapName = (at: number) => `fs-${FS_ID}-${new Date(at).toISOString().replace(/[-:.]/g, '')}-39845888-1a2b3c4d.db`
+const snapName = (at: number) => `fs-${FS_ID}-00000212-${new Date(at).toISOString().replace(/[-:.]/g, '')}-39845888-1a2b3c4d.db`
 
 /** 元数据库快照：每 6 小时，三个存储位置里一个只读、一个放成了、一个这次写不进去。 */
 export const snapshotInfo: SnapshotInfo = {
@@ -20,6 +20,7 @@ export const snapshotInfo: SnapshotInfo = {
     skipped: [{ location: 'archive', reason: '只读' }],
     failed: [{ location: 'usb-a', reason: '空间不足' }],
     pruned: 2,
+    newer: [],
     cancelled: false,
     error: null,
   },

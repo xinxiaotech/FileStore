@@ -86,6 +86,7 @@ fn ours(c: &Control) -> Vec<SnapshotName> {
 fn names_carry_the_file_system_the_time_the_size_and_the_checksum() {
     let n = SnapshotName {
         fs_id: "0123456789abcdef0123456789abcdef".into(),
+        seq: 42,
         at_ms: 1_797_934_500_123,
         size: 4096,
         crc: 0xdead_beef,
@@ -93,14 +94,15 @@ fn names_carry_the_file_system_the_time_the_size_and_the_checksum() {
     let s = n.format();
     assert_eq!(
         s,
-        "fs-0123456789abcdef0123456789abcdef-20261222T101500123Z-4096-deadbeef.db"
+        "fs-0123456789abcdef0123456789abcdef-00000042-20261222T101500123Z-4096-deadbeef.db"
     );
     assert_eq!(SnapshotName::parse(&s), Some(n));
     for bad in [
-        "fs-0123-20261222T101500123Z-4096-deadbeef.db",
-        "fs-0123456789abcdef0123456789abcdef-20261322T101500123Z-4096-deadbeef.db",
-        "fs-0123456789abcdef0123456789abcdef-20261222T101500123Z--deadbeef.db",
-        "fs-0123456789abcdef0123456789abcdef-20261222T101500123Z-4096-deadbeef.db.part",
+        "fs-0123-1-20261222T101500123Z-4096-deadbeef.db",
+        "fs-0123456789abcdef0123456789abcdef-1-20261322T101500123Z-4096-deadbeef.db",
+        "fs-0123456789abcdef0123456789abcdef-1-20261222T101500123Z--deadbeef.db",
+        "fs-0123456789abcdef0123456789abcdef-1-20261222T101500123Z-4096-deadbeef.db.part",
+        "fs-0123456789abcdef0123456789abcdef-x1-20261222T101500123Z-4096-deadbeef.db",
         "notes.txt",
     ] {
         assert_eq!(SnapshotName::parse(bad), None, "{bad}");
@@ -141,6 +143,7 @@ fn a_snapshot_goes_to_every_location_that_takes_new_data_and_reads_back_as_the_d
             store: r.stores[0].clone(),
         }],
         None,
+        None,
         &target,
     )
     .unwrap();
@@ -161,27 +164,37 @@ fn a_snapshot_goes_to_every_location_that_takes_new_data_and_reads_back_as_the_d
 }
 
 #[test]
-fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_the_new_one() {
+fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
     let r = rig(2);
     snapshot::set_keep(&r.meta, Some(3)).unwrap();
+    crate::snapshot::raise_seq(&r.meta, 10).unwrap();
     let fs_id = r.meta.fs_id().unwrap();
-    let stamp = |at_ms: u64| {
+    let stamp = |seq: u64, at_ms: u64| {
         SnapshotName {
             fs_id: fs_id.clone(),
+            seq,
             at_ms,
             size: 1,
             crc: 0,
         }
         .format()
     };
-    // l0 上已有 4 份更早的（其中一份时间比现在还晚：时钟曾经拨快过），一份别的文件系统的，
-    // 和一个读不懂名字的文件。
-    let future = snapshot::SnapshotReport::default().at_ms + 4_000_000_000_000;
-    for at in [1_000, 2_000, 3_000, future] {
-        r.controls[0].overwrite_snapshot(&stamp(at), vec![0]);
+    // l0 上已有 4 份更早的（其中一份时间比现在还晚：时钟曾经拨快过，照序号它是最旧的），两份序号
+    // 更大的（取自恢复之前），一份别的文件系统的，和一个读不懂名字的文件。
+    let future = 4_000_000_000_000;
+    for (seq, at) in [
+        (1, future),
+        (2, 1_000),
+        (3, 2_000),
+        (4, 3_000),
+        (90, 5_000),
+        (91, 1),
+    ] {
+        r.controls[0].overwrite_snapshot(&stamp(seq, at), vec![0]);
     }
     let other = SnapshotName {
         fs_id: "ffffffffffffffffffffffffffffffff".into(),
+        seq: 1,
         at_ms: 1,
         size: 1,
         crc: 0,
@@ -190,38 +203,93 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_the_new_one() {
     r.controls[0].overwrite_snapshot(&other, vec![0]);
     r.controls[0].overwrite_snapshot("keep-me.txt", vec![0]);
     // l1 写不进去：它上面的旧快照不动。
-    for at in [1_000, 2_000, 3_000, 4_000] {
-        r.controls[1].overwrite_snapshot(&stamp(at), vec![0]);
+    for seq in [1, 2, 3, 4] {
+        r.controls[1].overwrite_snapshot(&stamp(seq, 1_000), vec![0]);
     }
     r.controls[1].fail_next(Op::PutSnapshot, StorageError::NoSpace, 1);
     let rep = take(&r).unwrap();
+    assert_eq!(SnapshotName::parse(&rep.name).unwrap().seq, 11);
     assert_eq!(rep.written, ["l0"]);
     assert_eq!(rep.failed.len(), 1);
     assert_eq!(rep.pruned, 2);
+    assert_eq!(rep.newer, [("l0".to_string(), 2)]);
+    assert!(rep.message().contains("序号更大"), "{}", rep.message());
     let mut left = r.controls[0].snapshot_names();
     left.sort();
     let mut want = vec![
         rep.name.clone(),
-        stamp(future),
-        stamp(3_000),
+        stamp(3, 2_000),
+        stamp(4, 3_000),
+        stamp(90, 5_000),
+        stamp(91, 1),
         other,
         "keep-me.txt".to_string(),
     ];
     want.sort();
     assert_eq!(left, want);
     assert_eq!(r.controls[1].snapshot_names().len(), 4);
-    // 只留 1 份：只剩刚放的这一份（它比“将来”的那份旧，照样留着）。
+    // 只留 1 份：只剩刚放的这一份，和序号更大的。
     snapshot::set_keep(&r.meta, Some(1)).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(2));
     let rep = take(&r).unwrap();
-    let ours: Vec<String> = ours(&r.controls[0])
+    let mut seqs: Vec<u64> = ours(&r.controls[0])
         .into_iter()
         .filter(|n| n.fs_id == fs_id)
-        .map(|n| n.format())
+        .map(|n| n.seq)
         .collect();
-    assert_eq!(ours, std::slice::from_ref(&rep.name));
+    seqs.sort();
+    assert_eq!(seqs, [12, 90, 91]);
     // 这一次 l1 写成了，它上面也只剩新的一份。
-    assert_eq!(r.controls[1].snapshot_names(), [rep.name]);
+    assert_eq!(
+        r.controls[1].snapshot_names(),
+        std::slice::from_ref(&rep.name)
+    );
+    let (last, _) = snapshot::last(&r.meta).unwrap();
+    assert_eq!(last.unwrap().newer, rep.newer);
+}
+
+/// 时钟曾经拨快过：记下的“最近一次成功”在将来，也不挡住之后的快照；恢复按序号选，不选将来的那份；
+/// 恢复出的元数据库接着找到的最大序号往下排。
+#[test]
+fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
+    let r = rig(1);
+    let rep = take(&r).unwrap();
+    let mut early = SnapshotName::parse(&rep.name).unwrap();
+    let bytes = {
+        let mut v = Vec::new();
+        r.stores[0].get_snapshot(&rep.name, &mut v).unwrap();
+        v
+    };
+    r.stores[0].delete_snapshot(&rep.name).unwrap();
+    early.at_ms += 400 * 24 * 3600 * 1000;
+    r.controls[0].overwrite_snapshot(&early.format(), bytes);
+    r.meta
+        .put_param("snapshot_last_ok", Some(&early.at_ms.to_string()))
+        .unwrap();
+    assert_eq!(snapshot::next_at(&r.meta).unwrap(), Some(0));
+    let newest = take(&r).unwrap();
+    assert!(snapshot::next_at(&r.meta).unwrap().unwrap() < early.at_ms);
+    // 序号更大的一份坏了：跳过它，但之后的序号仍然比它大。
+    let mut broken = SnapshotName::parse(&newest.name).unwrap();
+    broken.seq = 70;
+    r.controls[0].overwrite_snapshot(&broken.format(), vec![1]);
+    let from = || {
+        [Source {
+            label: "l0".into(),
+            store: r.stores[0].clone(),
+        }]
+    };
+    let target = r.db.with_file_name("back.db");
+    let got = snapshot::recover(&from(), None, None, &target).unwrap();
+    assert_eq!(got.name.format(), newest.name);
+    assert!(got.later.is_empty(), "将来的时间不算更晚");
+    let back = Meta::open(&target).unwrap();
+    assert_eq!(back.get_param("snapshot_seq").unwrap().unwrap(), "70");
+    // 指定一份：就用它。
+    let target = r.db.with_file_name("picked.db");
+    let got = snapshot::recover(&from(), None, Some(&early.format()), &target).unwrap();
+    assert_eq!(got.name, early);
+    let e = snapshot::recover(&from(), None, Some("nope"), &r.db.with_file_name("x.db"));
+    assert!(e.unwrap_err().contains("--list"));
 }
 
 #[test]
@@ -320,6 +388,7 @@ fn snapshots_taken_during_writes_are_consistent() {
                 store: r.stores[0].clone(),
             }],
             None,
+            None,
             &target,
         )
         .unwrap();
@@ -364,18 +433,18 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
             .collect()
     };
     let target = r.db.with_file_name("r1.db");
-    let got = snapshot::recover(&sources(&[0]), None, &target).unwrap();
+    let got = snapshot::recover(&sources(&[0]), None, None, &target).unwrap();
     assert_eq!(got.name.format(), first.name);
     assert_eq!(got.skipped.len(), 1);
     assert!(got.skipped[0].2.contains("校验和"), "{:?}", got.skipped);
     // 同一份在另一个存储位置上是好的：用那一份。
     let target2 = r.db.with_file_name("r2.db");
-    let got = snapshot::recover(&sources(&[0, 1]), None, &target2).unwrap();
+    let got = snapshot::recover(&sources(&[0, 1]), None, None, &target2).unwrap();
     assert_eq!(got.name.format(), second.name);
     assert_eq!(got.source, "l1");
     // 已经存在的不覆盖。
     assert!(
-        snapshot::recover(&sources(&[1]), None, &target2)
+        snapshot::recover(&sources(&[1]), None, None, &target2)
             .unwrap_err()
             .contains("已存在")
     );
@@ -390,9 +459,10 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
     let mut forged = SnapshotName::parse(&theirs.name).unwrap();
     forged.fs_id = r.meta.fs_id().unwrap();
     forged.at_ms += 10_000_000;
+    forged.seq += 1000;
     r.controls[1].overwrite_snapshot(&forged.format(), bytes);
     let target3 = r.db.with_file_name("r3.db");
-    let got = snapshot::recover(&sources(&[1]), None, &target3).unwrap();
+    let got = snapshot::recover(&sources(&[1]), None, None, &target3).unwrap();
     assert_eq!(got.name.format(), second.name);
     assert!(
         got.skipped[0].2.contains("文件系统 id"),
@@ -412,13 +482,14 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
         },
     ];
     let target4 = r.db.with_file_name("r4.db");
-    let err = snapshot::recover(&mixed, None, &target4).unwrap_err();
+    let err = snapshot::recover(&mixed, None, None, &target4).unwrap_err();
     assert!(err.contains("--fs"), "{err}");
-    let got = snapshot::recover(&mixed, Some(&other.meta.fs_id().unwrap()), &target4).unwrap();
+    let got =
+        snapshot::recover(&mixed, Some(&other.meta.fs_id().unwrap()), None, &target4).unwrap();
     assert_eq!(got.name.format(), theirs.name);
     // 什么也没有。
     let empty = rig(1);
-    let err = snapshot::recover(&sources(&[]), None, &empty.db.with_file_name("x.db"));
+    let err = snapshot::recover(&sources(&[]), None, None, &empty.db.with_file_name("x.db"));
     assert!(err.unwrap_err().contains("没有找到"));
     let _ = empty;
 }

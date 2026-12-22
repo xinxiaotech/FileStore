@@ -35,6 +35,17 @@ fn report_json(r: &SnapshotReport) -> String {
         ("skipped", reasons(&r.skipped)),
         ("failed", reasons(&r.failed)),
         ("pruned", r.pruned.to_string()),
+        (
+            "newer",
+            json::array(
+                r.newer
+                    .iter()
+                    .map(|(l, n)| {
+                        json::object(&[("location", json::string(l)), ("count", n.to_string())])
+                    })
+                    .collect(),
+            ),
+        ),
         ("cancelled", r.cancelled.to_string()),
         ("error", json::opt_string(r.error.as_deref())),
     ])

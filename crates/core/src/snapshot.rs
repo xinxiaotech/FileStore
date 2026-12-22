@@ -3,8 +3,9 @@
 //! - 取：[`take`] 在使用中取一份快照（见 [`Meta::snapshot_to`]），放到所有能接收新数据的存储位置，
 //!   读回核对，再清理这个存储位置上更早的快照（只留最新的 [`keep`] 份）。它是一种后台任务
 //!   （[`crate::tasks::Kind::Snapshot`]），常驻进程按 [`every`] 定期做，也可以手动做。
-//! - 名字：`fs-<文件系统 id>-<UTC 时间到毫秒>-<大小>-<CRC32>.db`（[`SnapshotName`]），不要元数据库
-//!   也能认出属于哪个文件系统、怎样核对。
+//! - 名字：`fs-<文件系统 id>-<序号>-<UTC 时间到毫秒>-<大小>-<CRC32>.db`（[`SnapshotName`]），不要
+//!   元数据库也能认出属于哪个文件系统、怎样核对。新旧按序号比（每取一份加一，记在元数据库里），
+//!   不按时间：时钟可能不准。
 //! - 恢复：[`scan`] 和 [`recover`] 只用存储位置的实例，不需要元数据库。
 
 use std::io::Write;
@@ -35,6 +36,7 @@ const EVERY_KEY: &str = "snapshot_every";
 const KEEP_KEY: &str = "snapshot_keep";
 const LAST_KEY: &str = "snapshot_last";
 const LAST_OK_KEY: &str = "snapshot_last_ok";
+const SEQ_KEY: &str = "snapshot_seq";
 
 /// 快照间隔：多久做一次，或者不定期做。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +162,8 @@ pub fn set_keep(meta: &Meta, value: Option<usize>) -> Result<(), DataError> {
 pub struct SnapshotName {
     /// 文件系统 id，32 个小写十六进制字符。
     pub fs_id: String,
+    /// 序号：这个文件系统的第几份快照，越大越新。
+    pub seq: u64,
     /// 取快照的时间（毫秒，UTC）。
     pub at_ms: u64,
     pub size: u64,
@@ -167,11 +171,17 @@ pub struct SnapshotName {
 }
 
 impl SnapshotName {
-    /// 写成名字：`fs-<id>-<20261222T101500123Z>-<大小>-<crc>.db`。
+    /// 比新旧用的：先比序号，序号相同（同一个文件系统的两份拷贝各自取的）再比时间。
+    pub fn order(&self) -> (u64, u64) {
+        (self.seq, self.at_ms)
+    }
+
+    /// 写成名字：`fs-<id>-<00000042>-<20261222T101500123Z>-<大小>-<crc>.db`。
     pub fn format(&self) -> String {
         format!(
-            "fs-{}-{}-{}-{:08x}.db",
+            "fs-{}-{:08}-{}-{}-{:08x}.db",
             self.fs_id,
+            self.seq,
             format_time(self.at_ms),
             self.size,
             self.crc
@@ -183,6 +193,7 @@ impl SnapshotName {
         let rest = name.strip_prefix("fs-")?.strip_suffix(".db")?;
         let mut parts = rest.split('-');
         let fs_id = parts.next()?;
+        let seq = parts.next()?;
         let time = parts.next()?;
         let size = parts.next()?;
         let crc = parts.next()?;
@@ -190,13 +201,15 @@ impl SnapshotName {
             || crate::util::parse_hex16(fs_id).is_none()
             || fs_id.bytes().any(|b| b.is_ascii_uppercase())
             || crc.len() != 8
-            || size.is_empty()
-            || !size.bytes().all(|b| b.is_ascii_digit())
+            || [seq, size]
+                .iter()
+                .any(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()))
         {
             return None;
         }
         Some(SnapshotName {
             fs_id: fs_id.to_string(),
+            seq: seq.parse().ok()?,
             at_ms: parse_time(time)?,
             size: size.parse().ok()?,
             crc: u32::from_str_radix(crc, 16).ok()?,
@@ -320,6 +333,9 @@ pub struct SnapshotReport {
     pub failed: Vec<(String, String)>,
     /// 清理掉的更早的快照份数（各存储位置合计）。
     pub pruned: usize,
+    /// 有这个文件系统序号更大的快照的存储位置（名字）和份数：这个元数据库是从更早的快照或备份
+    /// 恢复的，它们取自恢复之前（或者另一份拷贝）。不清理，留给用户。
+    pub newer: Vec<(String, usize)>,
     /// 中途被取消：之后的存储位置没有放。
     pub cancelled: bool,
     /// 快照本身没取成的原因（这时一份也没放）。
@@ -363,6 +379,17 @@ impl SnapshotReport {
         if self.pruned > 0 {
             s += &format!("；清理了 {} 份更早的快照", self.pruned);
         }
+        if !self.newer.is_empty() {
+            let at: Vec<String> = self
+                .newer
+                .iter()
+                .map(|(n, c)| format!("{n} 上 {c} 份"))
+                .collect();
+            s += &format!(
+                "；另有序号更大的快照没有清理：{}（可能取自恢复元数据库之前，里面有现在没有的改动；确认不要了请自己删）",
+                at.join("、")
+            );
+        }
         s
     }
 
@@ -387,6 +414,9 @@ impl SnapshotReport {
         for (n, r) in &self.failed {
             out += &format!("\nfail\t{}\t{}", clean(n), clean(r));
         }
+        for (n, c) in &self.newer {
+            out += &format!("\nnewer\t{}\t{c}", clean(n));
+        }
         if let Some(e) = &self.error {
             out += &format!("\nerror\t{}", clean(e));
         }
@@ -410,6 +440,7 @@ impl SnapshotReport {
                 (Some("ok"), Some(n), None) => r.written.push(n.into()),
                 (Some("skip"), Some(n), Some(why)) => r.skipped.push((n.into(), why.into())),
                 (Some("fail"), Some(n), Some(why)) => r.failed.push((n.into(), why.into())),
+                (Some("newer"), Some(n), Some(c)) => r.newer.push((n.into(), c.parse().ok()?)),
                 (Some("error"), Some(e), None) => r.error = Some(e.into()),
                 _ => return None,
             }
@@ -435,17 +466,49 @@ fn record(meta: &Meta, r: &SnapshotReport) {
     }
 }
 
+/// 拿下一个序号，记进元数据库。
+fn next_seq(meta: &Meta) -> Result<u64, DataError> {
+    meta.with(|c| {
+        let n: i64 = c.query_row(
+            "INSERT INTO param(key, value) VALUES(?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+             RETURNING CAST(value AS INTEGER)",
+            [SEQ_KEY],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    })
+}
+
+/// 让序号至少是 `seq`：恢复之后取的快照要比找到的都新。
+pub(crate) fn raise_seq(meta: &Meta, seq: u64) -> Result<(), DataError> {
+    meta.with(|c| {
+        c.execute(
+            "INSERT INTO param(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+            [SEQ_KEY, &seq.to_string()],
+        )?;
+        Ok(())
+    })
+}
+
 /// 下一次定期快照的时间（毫秒）：从最近一次成功的算起过了间隔；最近一次一份也没放成时，过
-/// [`RETRY_MS`]（间隔更短时按间隔）再试。不定期做时 `None`；从来没做过时是 0（马上做）。
+/// [`RETRY_MS`]（间隔更短时按间隔）再试。不定期做时 `None`；从来没做过时是 0（马上做）。记下的
+/// 时间比现在晚（取的时候时钟拨快过）时不能照它等，当作没有。
 pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     let (every, _) = every(meta)?;
     let Some(every) = every.ms() else {
         return Ok(None);
     };
     let (last, last_ok) = last(meta)?;
-    let mut next = last_ok.map_or(0, |t| t.saturating_add(every));
+    let now = crate::tasks::now_ms();
+    let mut next = last_ok
+        .filter(|t| *t <= now)
+        .map_or(0, |t| t.saturating_add(every));
     if let Some(l) = last
         && !l.ok()
+        && l.at_ms <= now
     {
         next = next.max(l.at_ms.saturating_add(every.min(RETRY_MS)));
     }
@@ -488,6 +551,11 @@ pub fn take(
         Err(e) => return fail(report, e.to_string()),
     };
     let (keep, _) = keep(meta)?;
+    // 先记下序号再取：快照里的序号就是它自己的，从它恢复之后接着往下排。
+    let seq = match next_seq(meta) {
+        Ok(n) => n,
+        Err(e) => return fail(report, e.to_string()),
+    };
     let tmp = temp_file(meta);
     if let Err(e) = meta.snapshot_to(&tmp.0) {
         return fail(report, e.to_string());
@@ -498,6 +566,7 @@ pub fn take(
     };
     let name = SnapshotName {
         fs_id: fs_id.clone(),
+        seq,
         at_ms: report.at_ms,
         size,
         crc,
@@ -535,7 +604,11 @@ pub fn take(
         match place(store.as_ref(), &tmp.0, &report.name, size, crc) {
             Ok(()) => {
                 report.written.push(l.name.clone());
-                report.pruned += prune(store.as_ref(), &fs_id, &report.name, keep);
+                let (pruned, newer) = prune(store.as_ref(), &name, keep);
+                report.pruned += pruned;
+                if newer > 0 {
+                    report.newer.push((l.name.clone(), newer));
+                }
             }
             Err(StorageError::Unsupported) => {
                 report
@@ -583,29 +656,26 @@ fn place(
 }
 
 /// 清理一个存储位置上这个文件系统更早的快照：连刚放好的 `just` 在内留最新的 `keep` 份，
-/// `just` 本身不删。别的文件系统的、名字读不懂的文件不动。返回删掉的份数。
-fn prune(store: &dyn ObjectStore, fs_id: &str, just: &str, keep: usize) -> usize {
+/// `just` 本身不删。序号比它大的不删、也不占份数：它们取自恢复之前，里面可能有现在没有的改动。
+/// 别的文件系统的、名字读不懂的文件不动。返回删掉的份数和序号更大的份数。
+fn prune(store: &dyn ObjectStore, just: &SnapshotName, keep: usize) -> (usize, usize) {
     let Ok(names) = store.list_snapshots() else {
-        return 0;
+        return (0, 0);
     };
-    let mut others: Vec<(u64, String)> = names
+    let ours = names
         .into_iter()
-        .filter(|n| n != just)
-        .filter_map(|n| {
-            SnapshotName::parse(&n)
-                .filter(|s| s.fs_id == fs_id)
-                .map(|s| (s.at_ms, n))
-        })
-        .collect();
-    // 新的在前；同一时刻的按名字，结果是确定的。
-    others.sort_by(|a, b| b.cmp(a));
+        .filter_map(|n| SnapshotName::parse(&n).map(|s| (s.order(), n, s)))
+        .filter(|(_, _, s)| s.fs_id == just.fs_id && s != just);
+    let (newer, mut others): (Vec<_>, Vec<_>) = ours.partition(|(_, _, s)| s.seq > just.seq);
+    // 新的在前；一样新的按名字，结果是确定的。
+    others.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
     let mut removed = 0;
-    for (_, n) in others.into_iter().skip(keep.saturating_sub(1)) {
+    for (_, n, _) in others.into_iter().skip(keep.saturating_sub(1)) {
         if store.delete_snapshot(&n).is_ok() {
             removed += 1;
         }
     }
-    removed
+    (removed, newer.len())
 }
 
 /// 一个存储位置上这个文件系统的快照。
@@ -633,7 +703,7 @@ pub fn list(layer: &DataLayer) -> Result<Vec<LocationSnapshots>, DataError> {
                             .filter_map(|n| SnapshotName::parse(n))
                             .filter(|s| s.fs_id == fs_id)
                             .collect();
-                        v.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+                        v.sort_by_key(|a| std::cmp::Reverse(a.order()));
                         Ok(v)
                     }
                     Err(StorageError::Unsupported) => Err("驱动没有快照区".into()),
@@ -698,7 +768,7 @@ pub fn scan(
         }
     }
     for group in by_fs.values_mut() {
-        group.sort_by_key(|a| std::cmp::Reverse(a.name.at_ms));
+        group.sort_by_key(|a| std::cmp::Reverse(a.name.order()));
     }
     (by_fs, problems)
 }
@@ -711,14 +781,19 @@ pub struct Recovered {
     pub source: String,
     /// 更新的、没通过核对而跳过的：（名字，存储位置，原因）。
     pub skipped: Vec<(String, String, String)>,
+    /// 序号没有它大、时间却比它晚（又不晚于现在）的快照：可能是从更早的快照或备份恢复之后取的，
+    /// 用户要的也许是它们。
+    pub later: Vec<SnapshotName>,
 }
 
 /// 从给出的存储位置里找这个文件系统（`fs_id`；不给时要求只有一个文件系统）最新的好快照，
 /// 写成 `target`（不能已存在）。从新到旧逐份试：取回到 `target` 旁边的临时文件，核对大小、
 /// 校验和、完整性和库里记的文件系统 id；同一份在几个存储位置上时一个不行试另一个。
+/// `pick` 给了时只用这个名字的那一份。
 pub fn recover(
     sources: &[Source],
     fs_id: Option<&str>,
+    pick: Option<&str>,
     target: &Path,
 ) -> Result<Recovered, String> {
     if target.exists() {
@@ -726,6 +801,19 @@ pub fn recover(
     }
     recovery::refuse_leftovers(target)?;
     let (by_fs, problems) = scan(sources);
+    let picked = match pick.map(str::trim) {
+        Some(p) => Some(
+            by_fs
+                .values()
+                .flatten()
+                .find(|f| f.name.format() == p)
+                .ok_or_else(|| {
+                    format!("给出的存储位置里没有名叫 {p} 的快照，用 --list 看有哪些")
+                })?,
+        ),
+        None => None,
+    };
+    let fs_id = fs_id.or(picked.map(|f| f.name.fs_id.as_str()));
     let found = match fs_id {
         Some(id) => by_fs
             .get(&id.trim().to_ascii_lowercase())
@@ -763,19 +851,24 @@ pub fn recover(
             }
         },
     };
+    let highest = found.iter().map(|f| f.name.seq).max().unwrap_or(0);
     let mut skipped = Vec::new();
     for f in found {
+        if picked.is_some_and(|p| p.name != f.name) {
+            continue;
+        }
         let name = f.name.format();
         for label in &f.sources {
             let Some(src) = sources.iter().find(|s| &s.label == label) else {
                 continue;
             };
-            match fetch(src.store.as_ref(), &f.name, target) {
+            match fetch(src.store.as_ref(), &f.name, highest, target) {
                 Ok(()) => {
                     return Ok(Recovered {
                         name: f.name.clone(),
                         source: label.clone(),
                         skipped,
+                        later: later_than(found, &f.name),
                     });
                 }
                 Err(why) => skipped.push((name.clone(), label.clone(), why)),
@@ -792,8 +885,23 @@ pub fn recover(
     ))
 }
 
-/// 取回一份快照，核对之后放到 `target`（不覆盖）。
-fn fetch(store: &dyn ObjectStore, name: &SnapshotName, target: &Path) -> Result<(), String> {
+fn later_than(found: &[Found], chosen: &SnapshotName) -> Vec<SnapshotName> {
+    let now = crate::tasks::now_ms();
+    found
+        .iter()
+        .map(|f| &f.name)
+        .filter(|n| n.order() < chosen.order() && n.at_ms > chosen.at_ms && n.at_ms <= now)
+        .cloned()
+        .collect()
+}
+
+/// 取回一份快照，核对之后放到 `target`（不覆盖），序号从 `highest`（找到的里最大的）往下排。
+fn fetch(
+    store: &dyn ObjectStore,
+    name: &SnapshotName,
+    highest: u64,
+    target: &Path,
+) -> Result<(), String> {
     let tmp = TempFile::beside(target, "recover");
     {
         let mut out = std::fs::OpenOptions::new()
@@ -825,7 +933,12 @@ fn fetch(store: &dyn ObjectStore, name: &SnapshotName, target: &Path) -> Result<
     if inside != name.fs_id {
         return Err(format!("库里记的文件系统 id 是 {inside}，和名字里的不一样"));
     }
-    recovery::prepare(&tmp.0, recovery::Origin::Snapshot, Some(name.at_ms))
-        .map_err(|e| e.to_string())?;
+    recovery::prepare(
+        &tmp.0,
+        recovery::Origin::Snapshot,
+        Some(name.at_ms),
+        highest,
+    )
+    .map_err(|e| e.to_string())?;
     recovery::install(&tmp.0, target)
 }

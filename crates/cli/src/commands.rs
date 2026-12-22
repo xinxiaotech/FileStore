@@ -594,7 +594,12 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
                 if b { "（内置默认）" } else { "" }
             );
         }
-        MetadataCommand::Recover { from, fs, list } => recover(db, &from, fs.as_deref(), list)?,
+        MetadataCommand::Recover {
+            from,
+            fs,
+            snapshot,
+            list,
+        } => recover(db, &from, fs.as_deref(), snapshot.as_deref(), list)?,
     }
     Ok(())
 }
@@ -611,6 +616,15 @@ fn utc(ms: u64) -> String {
         &t[11..13],
         &t[13..15]
     )
+}
+
+/// 快照取于什么时候，给人看；比现在晚的说明取它时时钟不准。
+fn taken(now: u64, at: u64) -> String {
+    if at > now {
+        format!("{}（比现在晚：取它时时钟不准）", utc(at))
+    } else {
+        format!("{}（{}）", utc(at), ago(now, at))
+    }
 }
 
 /// `metadata snapshots` 的输出：设置、最近一次、下一次、各存储位置上的快照。`tasks` 是常驻进程
@@ -645,16 +659,11 @@ pub(crate) fn print_snapshots(
         None => w(out, "最近一次：还没有做过".into())?,
         Some(r) => w(
             out,
-            format!(
-                "最近一次：{}（{}）：{}",
-                utc(r.at_ms),
-                ago(now, r.at_ms),
-                r.message()
-            ),
+            format!("最近一次：{}：{}", taken(now, r.at_ms), r.message()),
         )?,
     }
     match last_ok {
-        Some(t) => w(out, format!("最近一次成功：{}（{}）", utc(t), ago(now, t)))?,
+        Some(t) => w(out, format!("最近一次成功：{}", taken(now, t)))?,
         None => w(out, "最近一次成功：没有".into())?,
     }
     let running = tasks.is_some_and(|t| {
@@ -691,11 +700,11 @@ pub(crate) fn print_snapshots(
             Ok(v) => w(
                 out,
                 format!(
-                    "  {}：{} 份，最新的取于 {}（{}，{} 字节）",
+                    "  {}：{} 份，最新的是第 {} 份，取于 {}，{} 字节",
                     l.location,
                     v.len(),
-                    utc(v[0].at_ms),
-                    ago(now, v[0].at_ms),
+                    v[0].seq,
+                    taken(now, v[0].at_ms),
                     v[0].size
                 ),
             )?,
@@ -722,6 +731,7 @@ fn recover(
     db: &Option<PathBuf>,
     from: &[PathBuf],
     fs: Option<&str>,
+    pick: Option<&str>,
     list: bool,
 ) -> Result<(), Failure> {
     use filestore_core::snapshot::{self, Source};
@@ -760,14 +770,16 @@ fn recover(
             println!("文件系统 {id}：{} 份快照（新的在前）", found.len());
             for f in found {
                 println!(
-                    "  {}（{}，{} 字节）  在 {}",
-                    utc(f.name.at_ms),
-                    ago(now, f.name.at_ms),
+                    "  第 {} 份，取于 {}，{} 字节，在 {}\n    {}",
+                    f.name.seq,
+                    taken(now, f.name.at_ms),
                     f.name.size,
-                    f.sources.join("、")
+                    f.sources.join("、"),
+                    f.name.format()
                 );
             }
         }
+        println!("恢复时用最新的（序号最大的）、核对通过的一份；要用别的，加 --snapshot 名字");
         return Ok(());
     }
     let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
@@ -778,17 +790,31 @@ fn recover(
         ));
     }
     let _lock = lock_for_recovery(target)?;
-    let got = snapshot::recover(&sources, fs, target)?;
+    let got = snapshot::recover(&sources, fs, pick, target)?;
     for (name, label, why) in &got.skipped {
         println!("跳过 {label} 上的 {name}：{why}");
     }
     println!(
-        "已从 {} 上取于 {}（{}）的快照恢复到 {}",
+        "已从 {} 上的第 {} 份快照（取于 {}）恢复到 {}",
         got.source,
-        utc(got.name.at_ms),
-        ago(now, got.name.at_ms),
+        got.name.seq,
+        taken(now, got.name.at_ms),
         target.display()
     );
+    if !got.later.is_empty() {
+        println!(
+            "注意：有的快照序号更小、时间却更晚，可能是之前从旧的快照或备份恢复过、那之后取的。如果要的是它们，挪开 {} 再用 --snapshot 指定：",
+            target.display()
+        );
+        for n in &got.later {
+            println!(
+                "  第 {} 份，取于 {}：{}",
+                n.seq,
+                taken(now, n.at_ms),
+                n.format()
+            );
+        }
+    }
     // 说明恢复出的元数据库里记着哪些存储位置，给出的目录各是其中的哪一个。
     let meta = Meta::open(target).map_err(|e| e.to_string())?;
     let records = locations::list(&meta).map_err(|e| e.to_string())?;

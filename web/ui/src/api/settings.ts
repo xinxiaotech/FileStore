@@ -31,6 +31,7 @@ interface SnapshotsReply {
     skipped: { location: string; reason: string }[]
     failed: { location: string; reason: string }[]
     pruned: number
+    newer: { location: string; count: number }[]
     cancelled: boolean
     error: string | null
   } | null

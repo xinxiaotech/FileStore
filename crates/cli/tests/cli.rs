@@ -1508,7 +1508,7 @@ fn a_lost_metadata_database_is_recovered_from_snapshots_on_storage_locations() {
     assert!(!disks[2].join("metadata").exists());
     let listing = ok(&db, &["metadata", "snapshots"], None);
     assert!(listing.contains("每 6 小时（内置默认）"), "{listing}");
-    assert!(listing.contains("d1：1 份"), "{listing}");
+    assert!(listing.contains("d1：1 份，最新的是第 1 份"), "{listing}");
     assert!(listing.contains("d3：没有"), "{listing}");
     // 只能是 --no-wait 交给常驻进程时才行。
     assert!(

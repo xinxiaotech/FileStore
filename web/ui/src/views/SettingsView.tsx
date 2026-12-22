@@ -235,7 +235,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
     )
   }
   const last = p.last
-  const ago = (t: number) => `${span(Math.max(0, now - t))}前`
+  const ago = (t: number) => (t > now + 60_000 ? '比现在晚，取它时时钟不准' : `${span(Math.max(0, now - t))}前`)
   const builtin = (b: boolean) => (b ? <span className="muted">（内置默认）</span> : null)
   const lastText = !last ? (
     <Chip kind="bad">还没有做过</Chip>
@@ -270,6 +270,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
           </Note>
         )}
         {last && last.skipped.length > 0 && <span className="muted">这次跳过：{last.skipped.map((f) => `${f.location}（${f.reason}）`).join('；')}</span>}
+        {last && last.newer.length > 0 && <Note kind="warn">{last.newer.map((n) => `${n.location} 上有 ${n.count} 份`).join('、')}序号更大的快照，没有清理：它们可能取自恢复元数据库之前，里面有现在没有的改动。确认不要了，请自己从存储位置的 metadata/ 里删。</Note>}
         {p.locations.length > 0 && (
           <table style={{ minWidth: 0 }}>
             <thead><tr><th>存储位置</th><th>快照</th><th>最新的一份</th></tr></thead>

@@ -119,7 +119,7 @@ pub fn restore(source: &Path, target: &Path) -> Result<(), String> {
     let tmp = TempFile::beside(target, "recover");
     crate::meta::copy_database(&c, &tmp.0).map_err(|e| at(&tmp.0, e))?;
     drop(c);
-    prepare(&tmp.0, Origin::Backup, None).map_err(|e| at(source, e))?;
+    prepare(&tmp.0, Origin::Backup, None, 0).map_err(|e| at(source, e))?;
     install(&tmp.0, target)
 }
 
@@ -298,14 +298,17 @@ pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
     Ok(h)
 }
 
-/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：升级到现在的结构，开始恢复保护。
+/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：升级到现在的结构，开始恢复保护，快照的
+/// 序号至少从 `seq` 往下排。
 pub(crate) fn prepare(
     tmp: &Path,
     origin: Origin,
     data_at_ms: Option<u64>,
+    seq: u64,
 ) -> Result<(), DataError> {
     let meta = Meta::open(tmp)?;
     begin(&meta, origin, data_at_ms)?;
+    crate::snapshot::raise_seq(&meta, seq)?;
     // 收成一个文件：接下来只搬这一个文件。
     meta.with(|c| {
         let _: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
