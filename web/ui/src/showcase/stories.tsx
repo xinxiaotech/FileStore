@@ -214,14 +214,14 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, requirementPreview, rules, focus, pending: firstPending, now }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; requirementPreview?: PolicyPreview; rules?: NewFileRules[]; focus?: string; pending?: PendingChange; now?: boolean }) {
+export function PolicyStory({ requirements = replicaRequirements, draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, requirementPreview, rules, focus, pending: firstPending, now }: { requirements?: ReplicaRequirement[]; draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; requirementPreview?: PolicyPreview; rules?: NewFileRules[]; focus?: string; pending?: PendingChange; now?: boolean }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
   const [target, setTarget] = useState(firstTarget)
   const [rows, setRows] = useState(now ? bindingsNow : bindings)
   const [pending, setPending] = useState<{ change: PendingChange; apply: () => void } | undefined>(firstPending && { change: firstPending, apply: () => {} })
   const [editing, setEditing] = useState<ReplicaRequirement | undefined>(requirement)
   const [fillsIn, setFillsIn] = useState<RequirementPart | undefined>()
-  const [reqs, setReqs] = useState(replicaRequirements)
+  const [reqs, setReqs] = useState(requirements)
   const [last, setLast] = useState('')
   const blank = (): ReplicaRequirement => ({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] })
   // 调整顺序、删除先给出预览，确认后才做；预览用示意数据。
