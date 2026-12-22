@@ -335,3 +335,251 @@ fn deleting_or_editing_a_rule_keeps_the_tags_and_writing_a_tag_makes_it_a_non_ru
         Err(FsError::NotDir)
     ));
 }
+
+mod apply {
+    use super::*;
+    use crate::naming::{ApplyGroup, ApplyOutcome, ApplyPlan, Selection, TagChange};
+
+    fn change(key: &str, from: Option<&str>, to: Option<&str>) -> TagChange {
+        TagChange {
+            key: key.into(),
+            from: from.map(str::to_string),
+            to: to.map(str::to_string),
+        }
+    }
+
+    /// 每组列出的文件和改动：`组 路径 键：从 → 到；…`。
+    fn listed(plan: &ApplyPlan) -> Vec<String> {
+        plan.items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    i.group.code(),
+                    i.path,
+                    i.changes
+                        .iter()
+                        .map(TagChange::text)
+                        .collect::<Vec<_>>()
+                        .join("；")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn existing_files_are_sorted_into_the_four_groups_and_hard_links_that_disagree_apart() {
+        let (_, fs, _) = world();
+        let root = Ctx::root();
+        let web = TagOrigin::new(Entry::Web);
+        let rec = mkdir(&fs, ROOT, "录播");
+        let sub = mkdir(&fs, rec, "2024");
+        let other = mkdir(&fs, ROOT, "别处");
+        // 设规则之前就有的文件：补上。
+        let old = touch(&fs, sub, "旧.ts");
+        let id = fs
+            .set_new_file_rule(
+                rec,
+                &[
+                    line(&["ts"], &[("类型", "录像"), ("用途", "直播")]),
+                    line(&[], &[("重要度", "高")]),
+                ],
+            )
+            .unwrap();
+        // 规则打的、之后规则改了：改写“类型”，去掉不再给出的“用途”。
+        let a = touch(&fs, rec, "a.ts");
+        // 用户改过值的（非规则）：覆盖；用户删掉的规则标签：补上。
+        let b = touch(&fs, rec, "b.ts");
+        fs.set_tag(&root, b, "类型", "精选", XattrFlag::Any, &web)
+            .unwrap();
+        fs.remove_tag(&root, b, "用途").unwrap();
+        // 已删除的规则打的标签：不去掉。
+        let gone_dir = mkdir(&fs, rec, "临时");
+        let gone_id = fs
+            .set_new_file_rule(gone_dir, &[line(&[], &[("临时", "是")])])
+            .unwrap();
+        let c = touch(&fs, gone_dir, "c.txt");
+        fs.rename(
+            &root,
+            gone_dir,
+            "c.txt",
+            rec,
+            "c.txt",
+            RenameFlags::default(),
+        )
+        .unwrap();
+        fs.delete_new_file_rule(gone_id).unwrap();
+        // 失效的规则打的标签：按字面去掉。
+        let orphan_dir = mkdir(&fs, rec, "整理中");
+        fs.set_new_file_rule(orphan_dir, &[line(&[], &[("整理", "中")])])
+            .unwrap();
+        let d = touch(&fs, orphan_dir, "d.txt");
+        fs.rename(
+            &root,
+            orphan_dir,
+            "d.txt",
+            rec,
+            "d.txt",
+            RenameFlags::default(),
+        )
+        .unwrap();
+        fs.rmdir(&root, rec, "整理中").unwrap();
+        // 硬链接：另一个名字在没有规则的目录里，算出的不同；两个名字都在下面的照常。
+        let e = touch(&fs, other, "e.ts");
+        fs.link(&root, e, sub, "e.ts").unwrap();
+        let f = touch(&fs, rec, "f.ts");
+        fs.link(&root, f, sub, "f.ts").unwrap();
+        fs.set_new_file_rule(
+            rec,
+            &[
+                line(&["ts"], &[("类型", "原始录像")]),
+                line(&[], &[("重要度", "高")]),
+            ],
+        )
+        .unwrap();
+        // 和规则一致的文件：没有改动。每个目录只取第一条符合的。
+        let ok = touch(&fs, rec, "ok.ts");
+        assert_eq!(tags(&fs, ok), ["类型=原始录像@/录播"]);
+        // 用户删掉的规则标签：补上。
+        let g = touch(&fs, rec, "g.txt");
+        fs.remove_tag(&root, g, "重要度").unwrap();
+
+        let plan = fs.plan_apply_rules(rec).unwrap();
+        assert_eq!(plan.dir_path, "/录播");
+        assert_eq!(plan.file_total, 9);
+        assert_eq!(
+            listed(&plan),
+            [
+                "add 2024/旧.ts 类型：无 → 原始录像",
+                "add g.txt 重要度：无 → 高",
+                "rewrite 2024/f.ts 类型：录像 → 原始录像",
+                "rewrite a.ts 类型：录像 → 原始录像",
+                "remove 2024/f.ts 用途：直播 → 无",
+                "remove a.ts 用途：直播 → 无",
+                "remove d.txt 整理：中 → 无",
+                "overwrite b.ts 类型：精选 → 原始录像",
+                "links 2024/e.ts 类型：无 → 原始录像",
+            ]
+        );
+        // 已删除的规则打的标签留着，不在“去掉”里。
+        assert_eq!(
+            tags(&fs, c),
+            ["临时=是@已删除:/录播/临时", "重要度=高@/录播"]
+        );
+        let _ = (old, a, d, id);
+        let item = &plan.items[0];
+        assert_eq!((item.dir(), item.name()), ("2024", "旧.ts"));
+
+        // 默认选中前三组；按组、子目录、文件取消，后者优先。
+        let all = Selection::default();
+        let on: Vec<bool> = plan.items.iter().map(|i| all.selects(i)).collect();
+        assert_eq!(on, [true, true, true, true, true, true, true, false, false]);
+        let sel = Selection {
+            groups: vec![(ApplyGroup::Overwrite, true), (ApplyGroup::Remove, false)],
+            dirs: vec![(ApplyGroup::Add, "2024".into(), false)],
+            files: vec![(ApplyGroup::Remove, f, true)],
+        };
+        let on: Vec<bool> = plan.items.iter().map(|i| sel.selects(i)).collect();
+        assert_eq!(
+            on,
+            [false, true, true, true, true, false, false, true, false]
+        );
+        // 估算用的标签：之前的、按选中的改动改过之后的。
+        let changes = plan.tag_changes(&sel);
+        let (_, before, after) = changes
+            .iter()
+            .find(|(blob, _, _)| *blob == fs.blob_of(b).unwrap())
+            .unwrap();
+        assert_eq!(before.get("类型").map(String::as_str), Some("精选"));
+        assert_eq!(after.get("类型").map(String::as_str), Some("原始录像"));
+        assert_eq!(changes.len(), 4);
+    }
+
+    #[test]
+    fn applying_redoes_each_file_and_skips_the_ones_that_changed_since_the_list() {
+        let (_, fs, _) = world();
+        let root = Ctx::root();
+        let dir = mkdir(&fs, ROOT, "照片");
+        let a = touch(&fs, dir, "a.jpg");
+        let b = touch(&fs, dir, "b.jpg");
+        touch(&fs, dir, "c.jpg");
+        let d = touch(&fs, dir, "d.jpg");
+        fs.set_tag(
+            &root,
+            d,
+            "类型",
+            "我的",
+            XattrFlag::Any,
+            &TagOrigin::new(Entry::Cli),
+        )
+        .unwrap();
+        let id = fs
+            .set_new_file_rule(dir, &[line(&["jpg"], &[("类型", "照片")])])
+            .unwrap();
+        let plan = fs.plan_apply_rules(dir).unwrap();
+        assert_eq!(plan.items.len(), 4);
+        // 列出之后：b 被别人打了标签，c 被删了。
+        fs.set_tag(
+            &root,
+            b,
+            "类型",
+            "别的",
+            XattrFlag::Any,
+            &TagOrigin::new(Entry::Cli),
+        )
+        .unwrap();
+        fs.unlink(&root, dir, "c.jpg").unwrap();
+        let sel = Selection {
+            groups: vec![(ApplyGroup::Overwrite, true)],
+            ..Selection::default()
+        };
+        let mut seen = Vec::new();
+        let report = fs
+            .apply_rules(&plan, &sel, &mut |done, total| {
+                seen.push((done, total));
+                true
+            })
+            .unwrap();
+        assert_eq!(report.applied, 2);
+        assert_eq!(report.changed, ["b.jpg"]);
+        assert_eq!(report.gone, ["c.jpg"]);
+        assert_eq!(seen.last(), Some(&(4, 4)));
+        assert!(
+            report.message().contains("跳过 1 个"),
+            "{}",
+            report.message()
+        );
+        assert_eq!(tags(&fs, a), ["类型=照片@/照片"]);
+        assert_eq!(tags(&fs, b), ["类型=别的"]);
+        assert_eq!(tags(&fs, d), ["类型=照片@/照片"]);
+        let rule = fs.new_file_rule(id).unwrap();
+        assert_eq!(fs.new_file_rule_counts(&rule).unwrap().files, 2);
+        // 应用过了，再算一遍只剩 b。
+        let again = fs.plan_apply_rules(dir).unwrap();
+        assert_eq!(listed(&again), ["overwrite b.jpg 类型：别的 → 照片"]);
+        // 只核对选中的那一组：b 的覆盖改动没变就照做。
+        assert_eq!(
+            fs.apply_rules_to_file(
+                dir,
+                b,
+                &[(
+                    ApplyGroup::Overwrite,
+                    vec![change("类型", Some("别的"), Some("照片"))]
+                )]
+            )
+            .unwrap(),
+            ApplyOutcome::Applied
+        );
+        // 取消：在两个文件之间停下。
+        let e = touch(&fs, ROOT, "e.jpg");
+        fs.rename(&root, ROOT, "e.jpg", dir, "e.jpg", RenameFlags::default())
+            .unwrap();
+        let plan = fs.plan_apply_rules(dir).unwrap();
+        let report = fs
+            .apply_rules(&plan, &Selection::default(), &mut |_, _| false)
+            .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.applied, 0);
+        assert!(tags(&fs, e).is_empty());
+    }
+}

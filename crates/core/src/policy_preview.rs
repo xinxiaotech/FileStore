@@ -145,14 +145,6 @@ pub fn preview(
     before: &PolicyConfig,
     after: &PolicyConfig,
 ) -> Result<Preview, DataError> {
-    let names: HashMap<LocationId, &str> =
-        locations.iter().map(|l| (l.id, l.name.as_str())).collect();
-    let name = |id: &LocationId| {
-        names
-            .get(id)
-            .map_or("（未知的存储位置）", |n| n)
-            .to_string()
-    };
     meta.with(|c| {
         let mut tags: HashMap<i64, Tags> = HashMap::new();
         {
@@ -203,26 +195,9 @@ pub fn preview(
             }
         }
 
-        let mut out = Preview {
-            files,
-            ..Preview::default()
-        };
         let mut cache: HashMap<Tags, (Policy, Policy)> = HashMap::new();
-        let mut routes: BTreeMap<(Option<LocationId>, LocationId), u64> = BTreeMap::new();
-        let mut reclaim: BTreeMap<LocationId, u64> = BTreeMap::new();
-        let mut need: BTreeMap<LocationId, u64> = BTreeMap::new();
-        // (从几份, 到几份) → 文件数。
-        let mut fewer: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut new_policies: Vec<Policy> = Vec::new();
         let empty = Tags::new();
-        let mut objects = c.prepare(
-            "SELECT DISTINCT s.object_id, o.stored_size FROM slice s
-             JOIN object o ON o.object_id=s.object_id WHERE s.blob_id=?1",
-        )?;
-        let mut replicas = c.prepare(
-            "SELECT location_id, expire_at IS NULL, quarantined_at IS NOT NULL FROM replica
-             WHERE object_id=?1",
-        )?;
+        let mut changed = Vec::new();
         for (blob, ino) in blobs {
             let t = ino.and_then(|i| tags.get(&i)).unwrap_or(&empty);
             let (old, new) = match cache.get(t) {
@@ -233,126 +208,212 @@ pub fn preview(
                     p
                 }
             };
-            if old == new {
-                continue;
-            }
-            if ino.is_none() {
-                out.orphan_blobs += 1;
-            }
-            if !new_policies.contains(&new) {
-                new_policies.push(new.clone());
-            }
-            let list: Vec<(Vec<u8>, i64)> = objects
-                .query_map(params![blob.0.to_vec()], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            let mut worst: Option<(usize, usize)> = None;
-            for (object, size) in list {
-                let size = size.max(0) as u64;
-                let mut durable = Vec::new();
-                let mut avoid = BTreeSet::new();
-                let rows = replicas.query_map(params![object], |r| {
-                    Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, bool>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (loc, is_durable, quarantined) = row?;
-                    let loc = LocationId(
-                        loc.try_into()
-                            .map_err(|_| DataError::Meta("存储位置 id 长度不对".into()))?,
-                    );
-                    if quarantined {
-                        avoid.insert(loc);
-                    } else if is_durable {
-                        durable.push(loc);
-                    }
-                }
-                durable.sort();
-                let p_old = plan_avoiding(&old, locations, &durable, &avoid);
-                let p_new = plan_avoiding(&new, locations, &durable, &avoid);
-                let from = durable
-                    .iter()
-                    .find(|l| locations.iter().any(|x| x.id == **l && x.available()))
-                    .copied();
-                for to in p_new.add.iter().filter(|l| !p_old.add.contains(l)) {
-                    *routes.entry((from, *to)).or_default() += size;
-                    *need.entry(*to).or_default() += size;
-                    out.copy_bytes += size;
-                }
-                for l in p_new.surplus.iter().filter(|l| !p_old.surplus.contains(l)) {
-                    *reclaim.entry(*l).or_default() += size;
-                    out.reclaim_bytes += size;
-                }
-                let count = |p: &crate::placement::Plan| p.assigned.iter().map(Vec::len).sum();
-                let (a, b): (usize, usize) = (count(&p_old), count(&p_new));
-                if b < a && worst.is_none_or(|(x, y)| x - y < a - b) {
-                    worst = Some((a, b));
-                }
-            }
-            if let Some(pair) = worst
-                && ino.is_some()
-            {
-                *fewer.entry(pair).or_default() += 1;
+            if old != new {
+                changed.push((blob, ino.is_some(), old, new));
             }
         }
-        out.routes = routes
-            .into_iter()
-            .map(|((from, to), bytes)| Route {
-                from: from.map(|f| name(&f)),
-                to: name(&to),
-                bytes,
-            })
-            .collect();
-        out.reclaim_from = reclaim.into_iter().map(|(l, b)| (name(&l), b)).collect();
-        let total: usize = fewer.values().sum();
-        if let Some(((from, to), _)) = fewer.iter().max_by_key(|(_, n)| **n) {
-            out.fewer = Some(Fewer {
-                files: total,
-                from: *from,
-                to: *to,
-            });
-        }
-        for (loc, bytes) in need {
-            let info = locations.iter().find(|l| l.id == loc);
-            let room = info.and_then(|l| l.free.map(|f| f.saturating_sub(l.reserve)));
-            if room.is_none_or(|r| r < bytes) {
-                out.short.push(Short {
-                    location: name(&loc),
-                    need: bytes,
-                    room,
-                });
-            }
-        }
+        let (mut out, mut new_policies) = estimate(c, locations, &changed)?;
+        out.files = files;
         // 文件系统级设置总在用（没有标签的文件、没有文件的 blob），它的矛盾也列出。
         let fs_level = after.fs_level_policy()?;
         if !new_policies.contains(&fs_level) {
             new_policies.push(fs_level);
         }
-        let ideal = crate::placement::by_configuration(locations);
-        for p in &new_policies {
-            // 按配置（存储位置都在线、可写）也凑不满的预期位置。
-            let plan = crate::placement::plan(p, &ideal, &[]);
-            for (clause, cp) in p.expected_placement.iter().zip(&plan.clauses) {
-                if cp.no_match || cp.assigned < cp.needed {
-                    let text = format!(
-                        "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份",
-                        policy_store::clause_text(clause),
-                        cp.needed,
-                        if cp.no_match { 0 } else { cp.assigned }
-                    );
-                    if !out.conflicts.contains(&text) {
-                        out.conflicts.push(text);
-                    }
+        conflicts(&mut out, &new_policies, locations, fallback);
+        Ok(out)
+    })
+}
+
+/// 一批策略变了的 blob（blob，有没有文件，之前的策略，之后的策略）调和之后预计的复制、回收、
+/// 去向、空间和持久副本的变化；还返回出现过的新策略（去重），给 [`conflicts`] 用。
+fn estimate(
+    c: &rusqlite::Connection,
+    locations: &[LocationInfo],
+    changed: &[(BlobId, bool, Policy, Policy)],
+) -> Result<(Preview, Vec<Policy>), DataError> {
+    let names: HashMap<LocationId, &str> =
+        locations.iter().map(|l| (l.id, l.name.as_str())).collect();
+    let name = |id: &LocationId| {
+        names
+            .get(id)
+            .map_or("（未知的存储位置）", |n| n)
+            .to_string()
+    };
+    let mut out = Preview::default();
+    let mut routes: BTreeMap<(Option<LocationId>, LocationId), u64> = BTreeMap::new();
+    let mut reclaim: BTreeMap<LocationId, u64> = BTreeMap::new();
+    let mut need: BTreeMap<LocationId, u64> = BTreeMap::new();
+    // (从几份, 到几份) → 文件数。
+    let mut fewer: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut new_policies: Vec<Policy> = Vec::new();
+    let mut objects = c.prepare(
+        "SELECT DISTINCT s.object_id, o.stored_size FROM slice s
+         JOIN object o ON o.object_id=s.object_id WHERE s.blob_id=?1",
+    )?;
+    let mut replicas = c.prepare(
+        "SELECT location_id, expire_at IS NULL, quarantined_at IS NOT NULL FROM replica
+         WHERE object_id=?1",
+    )?;
+    for (blob, has_file, old, new) in changed {
+        let (blob, old, new) = (*blob, old.clone(), new.clone());
+        if !has_file {
+            out.orphan_blobs += 1;
+        }
+        if !new_policies.contains(&new) {
+            new_policies.push(new.clone());
+        }
+        let list: Vec<(Vec<u8>, i64)> = objects
+            .query_map(params![blob.0.to_vec()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut worst: Option<(usize, usize)> = None;
+        for (object, size) in list {
+            let size = size.max(0) as u64;
+            let mut durable = Vec::new();
+            let mut avoid = BTreeSet::new();
+            let rows = replicas.query_map(params![object], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (loc, is_durable, quarantined) = row?;
+                let loc = LocationId(
+                    loc.try_into()
+                        .map_err(|_| DataError::Meta("存储位置 id 长度不对".into()))?,
+                );
+                if quarantined {
+                    avoid.insert(loc);
+                } else if is_durable {
+                    durable.push(loc);
                 }
             }
-            for w in policy_store::warnings(p, fallback, locations) {
-                if !out.conflicts.contains(&w.text) {
-                    out.conflicts.push(w.text);
+            durable.sort();
+            let p_old = plan_avoiding(&old, locations, &durable, &avoid);
+            let p_new = plan_avoiding(&new, locations, &durable, &avoid);
+            let from = durable
+                .iter()
+                .find(|l| locations.iter().any(|x| x.id == **l && x.available()))
+                .copied();
+            for to in p_new.add.iter().filter(|l| !p_old.add.contains(l)) {
+                *routes.entry((from, *to)).or_default() += size;
+                *need.entry(*to).or_default() += size;
+                out.copy_bytes += size;
+            }
+            for l in p_new.surplus.iter().filter(|l| !p_old.surplus.contains(l)) {
+                *reclaim.entry(*l).or_default() += size;
+                out.reclaim_bytes += size;
+            }
+            let count = |p: &crate::placement::Plan| p.assigned.iter().map(Vec::len).sum();
+            let (a, b): (usize, usize) = (count(&p_old), count(&p_new));
+            if b < a && worst.is_none_or(|(x, y)| x - y < a - b) {
+                worst = Some((a, b));
+            }
+        }
+        if let Some(pair) = worst
+            && *has_file
+        {
+            *fewer.entry(pair).or_default() += 1;
+        }
+    }
+    out.routes = routes
+        .into_iter()
+        .map(|((from, to), bytes)| Route {
+            from: from.map(|f| name(&f)),
+            to: name(&to),
+            bytes,
+        })
+        .collect();
+    out.reclaim_from = reclaim.into_iter().map(|(l, b)| (name(&l), b)).collect();
+    let total: usize = fewer.values().sum();
+    if let Some(((from, to), _)) = fewer.iter().max_by_key(|(_, n)| **n) {
+        out.fewer = Some(Fewer {
+            files: total,
+            from: *from,
+            to: *to,
+        });
+    }
+    for (loc, bytes) in need {
+        let info = locations.iter().find(|l| l.id == loc);
+        let room = info.and_then(|l| l.free.map(|f| f.saturating_sub(l.reserve)));
+        if room.is_none_or(|r| r < bytes) {
+            out.short.push(Short {
+                location: name(&loc),
+                need: bytes,
+                room,
+            });
+        }
+    }
+    Ok((out, new_policies))
+}
+
+/// 新的策略下能看出的矛盾：按配置（存储位置都在线、可写）也凑不满的预期位置，以及策略自己的
+/// 警告。去重后加进 `out.conflicts`。
+fn conflicts(
+    out: &mut Preview,
+    policies: &[Policy],
+    locations: &[LocationInfo],
+    fallback: Option<&Selector>,
+) {
+    let ideal = crate::placement::by_configuration(locations);
+    for p in policies {
+        let plan = crate::placement::plan(p, &ideal, &[]);
+        for (clause, cp) in p.expected_placement.iter().zip(&plan.clauses) {
+            if cp.no_match || cp.assigned < cp.needed {
+                let text = format!(
+                    "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份",
+                    policy_store::clause_text(clause),
+                    cp.needed,
+                    if cp.no_match { 0 } else { cp.assigned }
+                );
+                if !out.conflicts.contains(&text) {
+                    out.conflicts.push(text);
                 }
             }
         }
+        for w in policy_store::warnings(p, fallback, locations) {
+            if !out.conflicts.contains(&w.text) {
+                out.conflicts.push(w.text);
+            }
+        }
+    }
+}
+
+/// 改动一批文件的标签（设置不变）的预览：`files` 是（blob，之前的标签，之后的标签）。
+/// 只算策略变了的文件；矛盾只列这些文件的新策略的。
+pub fn preview_tag_changes(
+    meta: &Meta,
+    locations: &[LocationInfo],
+    fallback: Option<&Selector>,
+    config: &PolicyConfig,
+    files: &[(Option<BlobId>, Tags, Tags)],
+) -> Result<Preview, DataError> {
+    let mut memo: HashMap<Tags, Policy> = HashMap::new();
+    let mut policy = |t: &Tags| -> Result<Policy, DataError> {
+        if let Some(p) = memo.get(t) {
+            return Ok(p.clone());
+        }
+        let p = config.resolve(t)?.policy;
+        memo.insert(t.clone(), p.clone());
+        Ok(p)
+    };
+    let mut changed = Vec::new();
+    let mut count = 0;
+    for (blob, before, after) in files {
+        let (old, new) = (policy(before)?, policy(after)?);
+        if old == new {
+            continue;
+        }
+        count += 1;
+        if let Some(b) = blob {
+            changed.push((*b, true, old, new));
+        }
+    }
+    meta.with(|c| {
+        let (mut out, policies) = estimate(c, locations, &changed)?;
+        out.files = count;
+        conflicts(&mut out, &policies, locations, fallback);
         Ok(out)
     })
 }

@@ -117,6 +117,8 @@
 | 失效的规则 | orphaned rule，字段 `orphaned_at`、`last_path` | 目录已删除的新文件规则 |
 | 类别 | 字段 `by_rule`（规则打的为真）、`rule_id`；代码里是 `TagSource.rule`（`RuleTag`） | 文件标签是新文件规则打的（规则），还是别的途径写的（非规则） |
 | 规则已删除 | `RuleTag::Deleted`，接口字段 `rule_state` 的值 `deleted` | 打这个标签的新文件规则已被用户删除；标签保留，仍算规则打的 |
+| 对已有文件应用 | apply rules，任务 `apply-rules`；列出的改动 `ApplyPlan` | 对一个目录下已有的普通文件按新文件规则算一遍，用户挑选列出的改动后作为后台任务执行 |
+| 改动的组 | `ApplyGroup`：补上 `add`、改写 `rewrite`、去掉 `remove`、覆盖非规则的标签 `overwrite`、硬链接的各条路径算出的不同 `links` | 对已有文件应用时列出的改动按组分开，可以按组、子目录、文件挑选 |
 | 来源 | `TagSource`；写入的一方声明的部分是 `TagOrigin` | 文件标签是谁、什么时候、从哪里打上的 |
 | 入口 | `Entry`，字段 `entry`，取值 `mount`（挂载）、`web`（网页）、`cli`（命令行）、`api`（接口） | 来源里标签是从哪里写入的 |
 | 来源的名字、说明、时间 | 字段 `source_name`（写标签的请求体里叫 `name`）、`note`、`at` | 写入的一方自报的名字和说明（都可以为空），打上或最后一次改动的时间 |

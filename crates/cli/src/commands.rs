@@ -594,6 +594,7 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
         Kind::ResumeRepair => "份暂缓修复的副本",
         Kind::Recheck | Kind::PeriodicCheck => "份副本",
         Kind::Compact => "个 tile",
+        Kind::ApplyRules => "个文件",
     }
 }
 

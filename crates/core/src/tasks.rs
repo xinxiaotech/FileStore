@@ -40,6 +40,9 @@ pub enum Kind {
     PeriodicCheck,
     /// 手动整理：整理整个文件系统里达到触发条件的 tile。
     Compact,
+    /// 对已有文件应用新文件规则：按用户确认过的改动给一个目录下的文件改标签。只由用户开始，
+    /// 不经 [`execute`] 执行。
+    ApplyRules,
 }
 
 impl Kind {
@@ -53,6 +56,7 @@ impl Kind {
             "recheck" => Kind::Recheck,
             "periodic-check" => Kind::PeriodicCheck,
             "compact" => Kind::Compact,
+            "apply-rules" => Kind::ApplyRules,
             _ => return None,
         })
     }
@@ -67,6 +71,7 @@ impl Kind {
             Kind::Recheck => "recheck",
             Kind::PeriodicCheck => "periodic-check",
             Kind::Compact => "compact",
+            Kind::ApplyRules => "apply-rules",
         }
     }
 
@@ -82,13 +87,19 @@ impl Kind {
             (Kind::Recheck, _) => "读到损坏之后的核对",
             (Kind::PeriodicCheck, _) => "定期检查",
             (Kind::Compact, _) => "整理",
+            (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
         }
     }
 
     /// 能限速的任务：读写数据的（调和复制副本，检查类的读出副本）。回收和淘汰缓存只删东西，
     /// 不限速。
     pub fn limitable(self) -> bool {
-        !matches!(self, Kind::Reclaim | Kind::Evict)
+        !matches!(self, Kind::Reclaim | Kind::Evict | Kind::ApplyRules)
+    }
+
+    /// 排着的同一种任务能不能并成一次：对已有文件应用新文件规则每次带着用户挑选的改动，不能并。
+    fn mergeable(self) -> bool {
+        self != Kind::ApplyRules
     }
 
     /// 同一组的任务不同时跑：检查、定期检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停
@@ -100,6 +111,7 @@ impl Kind {
             Kind::Evict => 2,
             Kind::Check | Kind::ResumeRepair | Kind::Recheck | Kind::PeriodicCheck => 3,
             Kind::Compact => 4,
+            Kind::ApplyRules => 5,
         }
     }
 }
@@ -427,6 +439,7 @@ pub enum Report {
     /// 一轮定期检查，做完时已经修复。
     PeriodicCheck(CheckReport),
     Compact(CompactReport),
+    ApplyRules(crate::naming::ApplyReport),
 }
 
 impl Report {
@@ -439,6 +452,7 @@ impl Report {
             Report::Check(r) | Report::Recheck(r) | Report::PeriodicCheck(r) => r.cancelled,
             Report::ResumeRepair(r) => r.cancelled,
             Report::Compact(r) => r.cancelled,
+            Report::ApplyRules(r) => r.cancelled,
         }
     }
 
@@ -464,6 +478,7 @@ impl Report {
             Report::ResumeRepair(r) => r.checked > 0,
             Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
             Report::Compact(r) => r.compacted + r.failed > 0,
+            Report::ApplyRules(r) => r.applied > 0,
         }
     }
 
@@ -483,6 +498,7 @@ impl Report {
     pub fn message(&self) -> String {
         let cancelled = if self.cancelled() { "已取消，" } else { "" };
         match self {
+            Report::ApplyRules(r) => r.message(),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
                 r.checked,
@@ -1013,6 +1029,7 @@ impl Tasks {
             .queued
             .iter()
             .find(|q| q.kind == kind && q.origin == origin && q.target == target)
+            .filter(|_| kind.mergeable())
         {
             return Submitted {
                 id: q.id,
@@ -1327,6 +1344,11 @@ pub fn execute(
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }
+        Kind::ApplyRules => {
+            return Err(DataError::Invalid(
+                "对已有文件应用新文件规则要先列出改动、由用户挑选".into(),
+            ));
+        }
     };
     if let (Some(n), false) = (total, report.cancelled()) {
         // 做完了，这时要求取消已经不起作用。
@@ -1587,6 +1609,27 @@ mod tests {
             Some("disk-a")
         );
         assert!(tasks.queued().is_empty() && tasks.running().is_empty());
+    }
+
+    #[test]
+    fn rule_applications_for_the_same_directory_queue_one_by_one_and_are_never_merged() {
+        let tasks = Tasks::default();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let first = tasks.begin(Kind::ApplyRules, Origin::Manual).unwrap();
+        let target = || Some("/录播".to_string());
+        let a = tasks.submit(Kind::ApplyRules, Origin::Manual, target(), job(&ran, 1));
+        let b = tasks.submit(Kind::ApplyRules, Origin::Manual, target(), job(&ran, 2));
+        assert!(a.queued && b.queued && !b.merged && a.id != b.id);
+        // 自成一组：调和照样马上开始。
+        let r = tasks.submit(Kind::Reconcile, Origin::Manual, None, job(&ran, 3));
+        assert!(!r.queued);
+        first.end(&Ok(Report::ApplyRules(Default::default())));
+        for id in [a.id, b.id] {
+            assert!(matches!(tasks.wait(id, Duration::from_secs(10)), Status::Finished(f) if f.ok));
+        }
+        assert!(!Kind::ApplyRules.limitable());
+        assert!(tasks.set_limit(Kind::ApplyRules, Some(1)).is_err());
+        assert_eq!(Kind::parse("apply-rules"), Some(Kind::ApplyRules));
     }
 
     #[test]

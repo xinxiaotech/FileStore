@@ -3,6 +3,7 @@
 //! 每个修改元数据的操作在一个元数据库事务里完成。加锁顺序：打开文件表的锁，然后元数据库；
 //! 不在持有元数据库连接时去取打开文件表的锁。
 
+mod apply;
 mod error;
 mod ops;
 pub mod path;
@@ -19,6 +20,9 @@ use crate::clock::{Clock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer};
 use crate::meta::Meta;
 
+pub use apply::{
+    ApplyGroup, ApplyItem, ApplyOutcome, ApplyPlan, ApplyReport, Selection, TagChange,
+};
 pub use policy::TagPolicy;
 pub use rules::{
     NewFileRule, RuleCounts, RuleId, RuleLine, check_lines, extension_of, extensions_text,
