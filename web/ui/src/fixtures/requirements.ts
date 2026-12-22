@@ -13,6 +13,8 @@ export const REQUIREMENT_DEFS: { name: string; clauses: Clause[]; usedBy: string
   { name: '只存一份', clauses: [{ n: 1, selector: 'media=hdd', spreadBy: '' }], usedBy: [] },
   // 两块机械硬盘再加网盘一份。
   { name: '异地', clauses: [{ n: 2, selector: 'media=hdd', spreadBy: 'disk' }, { n: 1, selector: 'media=cloud', spreadBy: '' }], usedBy: ['第 2 条 · 预期位置'] },
+  // 点名两个存储位置：不论它们的标签怎样改，都是这两个。
+  { name: '随身和网盘', clauses: [{ n: 'all', selector: '', named: [{ id: 'a1d0…53be', name: '内置 SSD' }, { id: 'c04e…77f2', name: '网盘' }], spreadBy: '' }], usedBy: [] },
   // 没人用，选择器也匹配不到任何存储位置：编辑副本要求时的示例。
   { name: '磁带归档', clauses: [{ n: 1, selector: 'media=tape', spreadBy: '' }], usedBy: [] },
 ]
@@ -26,7 +28,11 @@ export function selectorMatches(selector: string, tags: Record<string, string>):
   })
 }
 
-/** 带这些标签的存储位置匹配到的副本要求。 */
-export function matchedRequirements(tags: Record<string, string>): MatchedRequirement[] {
-  return REQUIREMENT_DEFS.map((r) => ({ name: r.name, clauses: r.clauses, hit: r.clauses.flatMap((c, i) => (selectorMatches(c.selector, tags) ? [i] : [])) })).filter((m) => m.hit.length > 0)
+/** 条目的选择器是否匹配这个存储位置：点名的看 id，按标签的看标签。 */
+export const clauseMatches = (c: Pick<Clause, 'selector' | 'named'>, l: { id: string; tags: Record<string, string> }) =>
+  c.named ? c.named.some((x) => x.id === l.id) : selectorMatches(c.selector, l.tags)
+
+/** 这个存储位置匹配到的副本要求。 */
+export function matchedRequirements(id: string, tags: Record<string, string>): MatchedRequirement[] {
+  return REQUIREMENT_DEFS.map((r) => ({ name: r.name, clauses: r.clauses, hit: r.clauses.flatMap((c, i) => (clauseMatches(c, { id, tags }) ? [i] : [])) })).filter((m) => m.hit.length > 0)
 }

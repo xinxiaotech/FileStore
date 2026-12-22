@@ -5,7 +5,8 @@ import type { BlobStructure } from './structure'
 export type Health =
   /** 已达成。unavailable：其中有几份在离线或需要处理的存储位置上，暂时读不到（已达成但部分暂不可用）。 */
   | { state: 'ok'; have: number; need: number; unavailable?: number }
-  | { state: 'partial'; have: number; need: number; repairing: boolean }
+  /** 未达成。namesRemoved：份数够了，但有条目点名的存储位置已经移除。 */
+  | { state: 'partial'; have: number; need: number; repairing: boolean; namesRemoved?: boolean }
   | { state: 'unreadable' }
   /** 一部分 object 的副本都在离线或需要处理的存储位置上：文件的状态按最差的 object 算。 */
   | { state: 'partly-unreadable' }
@@ -44,6 +45,8 @@ export interface PlacementRow {
   online: number
   /** 在线数不足的原因，例如“暂不可用”。 */
   onlineNote?: string
+  /** 条目点名的存储位置里有几个已经移除：条目算未达成，要改掉副本要求。没有时不给。 */
+  removed?: number
   /** 有符合条件的存储位置缺少分散用的标签键时的提示，例如“网盘 没有 disk 标签，各算一份”。 */
   missingKey?: string
 }

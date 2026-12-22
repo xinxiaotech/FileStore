@@ -4,7 +4,7 @@ import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskUnplaced, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
-import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
+import { draftFsNamed, requirementNamesRemoved, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed, snapshotCancelled, snapshotInfo, snapshotNewerThere, snapshotNoLocation, snapshotOffFailed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
@@ -166,6 +166,9 @@ const stories: Story[] = [
   { id: 'pol-delete', group: '放置策略', title: '删除绑定：先看预览', desc: '删除也先给出预览：命中的文件改用排在后面的绑定或文件系统级设置，持久副本变少时单独提醒。', el: <PolicyStory pending={pendingDelete} /> },
   { id: 'pol-placement-preview', group: '放置策略', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和回收的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
+  { id: 'pol-placement-named', group: '放置策略', title: '编辑副本要求：点名存储位置', desc: '不写标签条件，从列表里勾选：记的是存储位置本身，之后改名不受影响。现在不能写的注明状态。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '随身和网盘')!} /> },
+  { id: 'pol-placement-named-removed', group: '放置策略', title: '编辑副本要求：点名的已经移除', desc: '点名的存储位置里有一个被强制移除了：显示“已移除的存储位置”，只能去掉；条目算未达成。', el: <PolicyStory requirement={requirementNamesRemoved} /> },
+  { id: 'pol-fs-named', group: '放置策略', title: '编辑文件系统级设置：备用存储位置点名', desc: '备用存储位置也可以从列表里勾选。', el: <PolicyStory draft={draftFsNamed} target="fs" /> },
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'pol-focus', group: '放置策略', title: '从存储位置详情点了一个副本要求', desc: '存储位置详情里“匹配的副本要求”只写名字（悬停看完整定义），点了到这里，那个副本要求加底色；滚到它由切换页面的外层做。', el: <PolicyStory focus="异地" /> },
   { id: 'pol-orphans', group: '放置策略', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },

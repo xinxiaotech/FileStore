@@ -1436,6 +1436,145 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
 }
 
 #[test]
+fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let id = |name: &str| {
+        let all = get("/api/locations");
+        let at = all.find(&format!("\",\"name\":\"{name}\"")).unwrap();
+        all[at - 32..at].to_string()
+    };
+    let (d1, d2) = (id("d1"), id("d2"));
+    let create = |body: &str| policy_change(&addr, "op=create_requirement&action=save", body);
+    // 名字、写错的 id、不存在的 id、既有条件又点名、少一项：都拒绝。
+    for bad in [
+        "named=d1&selector=".to_string(),
+        format!("named={d1},&selector="),
+        format!("named={}&selector=", "0".repeat(32)),
+        format!("named={d1}&selector=a%3Db"),
+        format!("named={d1}&named=&selector="),
+        // 存下来的写法不能当条件写进来。
+        format!("selector=location%3A{d1}"),
+    ] {
+        let (c, out) = create(&format!("name=x&count=1&spread_by=&{bad}"));
+        assert_eq!(c, 400, "{bad} {out}");
+    }
+    let body = format!(
+        "name=both&count=all&selector=&spread_by=&named={d1},{d2}&count=1&selector=a%3Db&spread_by=&named="
+    );
+    let (c, out) = create(&body);
+    assert_eq!(c, 200, "{out}");
+    let entry =
+        |id: &str, name: &str| format!("{{\"id\":\"{id}\",\"name\":\"{name}\",\"removed\":false}}");
+    let pol = get("/api/policy");
+    assert!(
+        pol.contains(&entry(&d1, "d1"))
+            && pol.contains("\"selector\":\"\",\"named\":[")
+            && pol.contains("\"selector\":\"a=b\",\"named\":null"),
+        "{pol}"
+    );
+    let both = requirement_id(&pol, "both");
+    let (c, out) = policy_change(
+        &addr,
+        &format!("op=update_requirement&action=save&id={both}"),
+        &format!("name=both&count=all&selector=&spread_by=&named={d1},{d2}"),
+    );
+    assert_eq!(c, 200, "{out}");
+    let fs_level = format!("placement={both}");
+    let set = |extra: &str| {
+        policy_change(
+            &addr,
+            "op=set_fs_level&action=save",
+            &format!("{fs_level}{extra}"),
+        )
+    };
+    assert_eq!(set(&format!("&fallback=a%3Db&fallback_named={d2}")).0, 400);
+    let (c, out) = set(&format!("&fallback=&fallback_named={d2}"));
+    assert_eq!(c, 200, "{out}");
+    let pol = get("/api/policy");
+    assert!(
+        pol.contains(&format!(
+            "\"fallback\":null,\"fallback_named\":[{}],\"fallback_matched\":[\"d2\"]",
+            entry(&d2, "d2")
+        )),
+        "{pol}"
+    );
+    // 不给就不改。
+    assert_eq!(set("").0, 200);
+    assert!(get("/api/policy").contains("\"fallback_named\":[{"));
+    let up = http(&addr, "POST", "/api/upload?path=/a.bin", &[X], &[5u8; 300]);
+    assert_eq!(up.0, 200);
+
+    // 改名之后是同一个，显示现在的名字。
+    assert_eq!(post("/api/location/rename?name=d2&new_name=archive").0, 200);
+    assert!(get("/api/policy").contains(&entry(&d2, "archive")));
+    let file = get("/api/file?path=/a.bin");
+    assert!(
+        file.contains(&entry(&d2, "archive"))
+            && file.contains("放在 ")
+            && file.contains("\"removed\":0,"),
+        "{file}"
+    );
+    // 列出点名它的设置，普通移除被拒绝并说出是哪些。
+    let all = get("/api/locations");
+    assert!(
+        all.contains(
+            "\"named_by\":[\"副本要求 both（文件系统级设置 · 预期位置）\",\"备用存储位置\"]"
+        ),
+        "{all}"
+    );
+    assert_eq!(
+        post("/api/location/desired?name=archive&desired=offline").0,
+        200
+    );
+    let (c, out) = post("/api/location/remove?name=archive");
+    assert!(c == 409 && out.contains("副本要求 both"), "{out}");
+    // 强制移除：回答里说还有谁点名它，之后标成已移除，文件的条目算未达成。
+    let (c, out) = post("/api/location/remove?name=archive&force=1");
+    assert!(
+        c == 200 && out.contains("\"named_by\":[\"副本要求 both"),
+        "{out}"
+    );
+    let pol = get("/api/policy");
+    let gone = format!("{{\"id\":\"{d2}\",\"name\":null,\"removed\":true}}");
+    assert!(
+        pol.contains(&gone)
+            && pol.contains("\"fallback_matched\":[]")
+            && pol.contains("\"code\":\"named_location_removed\"")
+            && pol.contains("\"code\":\"fallback_no_match\""),
+        "{pol}"
+    );
+    let file = get("/api/file?path=/a.bin");
+    assert!(
+        file.contains("\"state\":\"partial\",\"need\":2,\"have\":1")
+            && file.contains("\"removed\":1,"),
+        "{file}"
+    );
+    // 改掉之前可以留着它，新的副本要求不能再点名它；去掉它就达成了。
+    let update = |ids: &str| {
+        policy_change(
+            &addr,
+            &format!("op=update_requirement&action=save&id={both}"),
+            &format!("name=both&count=all&selector=&spread_by=&named={ids}"),
+        )
+    };
+    assert_eq!(update(&format!("{d1},{d2}")).0, 200);
+    let (c, out) = create(&format!("name=y&count=1&selector=&spread_by=&named={d2}"));
+    assert!(c == 400 && out.contains("已经不在了"), "{out}");
+    assert_eq!(update(&d1).0, 200);
+    let file = get("/api/file?path=/a.bin");
+    assert!(
+        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1"),
+        "{file}"
+    );
+}
+
+#[test]
 fn draining_through_the_web_api_can_leave_out_fallback_locations() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, addr) = serve_two_copies(dir.path());

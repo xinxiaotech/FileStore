@@ -6,7 +6,7 @@ import { mixed } from '../fixtures/locations'
 import type { UploadItem } from '../model/fileOps'
 import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { Loading, LoadFailed, PageHead } from '../views/parts'
-import { bindings, bindingsNow, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, pendingDelete, pendingMove, replicaRequirements } from '../fixtures/policy'
+import { bindings, bindingsNow, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, pendingDelete, pendingMove, pickable, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import { filterEntries, type FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -266,10 +266,10 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
         replicaRequirementFor={editing ? fillsIn : undefined}
         fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
-        canNameLocations
+        locations={pickable}
         onEditReplicaRequirement={(name) => { setEditing(reqs.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
-        onReplicaRequirementDraft={setEditing}
+        onReplicaRequirementDraft={(d) => setEditing({ ...d, clauses: d.clauses.map((c) => ({ ...c, matched: matchingLocations(c.selector, c.named) })) })}
         onSaveReplicaRequirement={() => {
           if (editing && editing.name && !reqs.some((x) => x.name === editing.name)) setReqs([...reqs, editing])
           if (fillsIn && draft && editing) setDraft({ ...draft, [fillsIn]: editing.name })

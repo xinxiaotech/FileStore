@@ -5,11 +5,20 @@ import { get, post } from '../api'
  * 副本要求和绑定用编号互相引用；改动经 `/api/policy/change` 先预览、再保存，保存时带上读出时的版本号。
  */
 
+/** 点名的一个存储位置；已经移除的没有名字。 */
+export interface ApiNamed {
+  id: string
+  name: string | null
+  removed: boolean
+}
+
 export interface ApiClause {
   /** 份数，或 all（符合条件的每个存储位置各一份）。 */
   count: number | 'all'
-  /** 存储位置条件，写成 键=值,键=值；空表示任意存储位置。 */
+  /** 存储位置条件，写成 键=值,键=值；空表示任意存储位置。点名时是空的，看 named。 */
   selector: string
+  /** 点名的存储位置；按标签时为 null。 */
+  named: ApiNamed[] | null
   spreadBy: string | null
   /** 条件现在匹配到的存储位置的名字。 */
   matched: string[]
@@ -47,8 +56,9 @@ export interface ApiPolicy {
   fsLevel: ApiParts
   /** 一条绑定都没命中的普通文件数。 */
   fsLevelFileCount: number
-  /** 备用存储位置，写成 键=值,键=值；不用就是 null。它是文件系统级的设置，不属于策略。 */
+  /** 备用存储位置，写成 键=值,键=值，点名的在 fallbackNamed；两个都是 null 就是不用。它是文件系统级的设置，不属于策略。 */
   fallback: string | null
+  fallbackNamed: ApiNamed[] | null
   fallbackMatched: string[]
   /** 现在有副本放在备用存储位置上的 object 数和字节数。 */
   fallbackObjectCount: number
@@ -80,7 +90,7 @@ export type PolicyChange =
   | { op: 'create_requirement'; name: string; clauses: ApiClauseInput[] }
   | { op: 'update_requirement'; id: number; name: string; clauses: ApiClauseInput[] }
   | { op: 'delete_requirement'; id: number }
-  | { op: 'set_fs_level'; parts: ApiParts; fallback: string }
+  | { op: 'set_fs_level'; parts: ApiParts; fallback: string; fallbackNamed: string[] }
   | { op: 'add_binding'; condition: string; parts: ApiParts }
   | { op: 'update_binding'; id: number; condition: string; parts: ApiParts }
   | { op: 'delete_binding'; id: number }
@@ -88,7 +98,10 @@ export type PolicyChange =
 
 export interface ApiClauseInput {
   count: number | 'all'
+  /** 按标签的条件；点名时留空。 */
   selector: string
+  /** 点名的存储位置的 id；按标签时是空的。 */
+  named: string[]
   spreadBy: string
 }
 
@@ -122,14 +135,16 @@ function request(c: PolicyChange): { q: Record<string, string | number>; body: U
       for (const x of c.clauses) {
         body.append('count', String(x.count))
         body.append('selector', x.selector)
+        body.append('named', x.named.join(','))
         body.append('spread_by', x.spreadBy)
       }
       break
     case 'set_fs_level':
       partsBody(body, c.parts)
       body.append('fallback', c.fallback)
+      body.append('fallback_named', c.fallbackNamed.join(','))
       // 全部改回内置默认要明说，空的请求体不当成清空。
-      if (!body.has('placement') && !body.has('min_copies') && !body.has('read') && !body.has('write') && !c.fallback.trim()) body.append('clear', '1')
+      if (!body.has('placement') && !body.has('min_copies') && !body.has('read') && !body.has('write') && !c.fallback.trim() && c.fallbackNamed.length === 0) body.append('clear', '1')
       break
     case 'add_binding':
     case 'update_binding':

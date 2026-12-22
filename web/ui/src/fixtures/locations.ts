@@ -48,7 +48,7 @@ export const ssd: LocationInfo = {
   // 写缓存里还没有持久副本的 1.8 GiB（受保护的缓存副本，算唯一副本）。
   uniqueBytes: 1.8 * GiB,
   uniqueFileCount: 4,
-  matched: matchedRequirements({ media: 'ssd', disk: 'nvme0' }),
+  matched: matchedRequirements('a1d0…53be', { media: 'ssd', disk: 'nvme0' }),
 }
 
 export const seagate: LocationInfo = {
@@ -67,7 +67,7 @@ export const seagate: LocationInfo = {
   // WD-8T 离线这 3 天里写入的：另一块可用的机械硬盘只有它（旧盘在排空），第二份要等。
   uniqueBytes: 6.4 * GiB,
   uniqueFileCount: 1_204,
-  matched: matchedRequirements({ media: 'hdd', disk: 'usb1' }),
+  matched: matchedRequirements('21b7…0d44', { media: 'hdd', disk: 'usb1' }),
 }
 
 export const wd8t: LocationInfo = {
@@ -87,7 +87,7 @@ export const wd8t: LocationInfo = {
   // 4 天前导入的原片：第二份还没复制完，它就离线了。
   uniqueBytes: 4.2 * GiB,
   uniqueFileCount: 612,
-  matched: matchedRequirements({ media: 'hdd', disk: 'usb2' }),
+  matched: matchedRequirements('8f3c…a91e', { media: 'hdd', disk: 'usb2' }),
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
     { at: ago(6 * DAY), text: '离线 → 在线（用户上线）' },
@@ -119,7 +119,7 @@ export const cloud: LocationInfo = {
   checkDue: { count: 310, bytes: 6 * GiB },
   objectCount: 32_183,
   bytes: 220 * GiB,
-  matched: matchedRequirements({ media: 'cloud' }),
+  matched: matchedRequirements('c04e…77f2', { media: 'cloud' }),
   lastError: '登录已过期',
   history: [{ at: ago(2 * HOUR), text: '在线 → 需要处理（登录已过期）' }],
 }
@@ -143,7 +143,7 @@ export const oldDisk: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 12_580,
   bytes: 86 * GiB,
-  matched: matchedRequirements({ media: 'hdd', disk: 'sdb' }),
+  matched: matchedRequirements('5be9…1c30', { media: 'hdd', disk: 'sdb' }),
 }
 
 /** 排空时没有允许用备用存储位置的旧盘：别的都搬走了，保底份数需要、别处放不下的那些留着，排空停在这里。 */
@@ -185,7 +185,7 @@ export const fresh: LocationInfo = {
   reserve: 20 * GiB,
   objectCount: 0,
   bytes: 0,
-  matched: matchedRequirements({ media: 'hdd', disk: 'usb3' }),
+  matched: matchedRequirements('f7a2…09d1', { media: 'hdd', disk: 'usb3' }),
 }
 
 /** 几块盘都正常，也没有触到保留空间。 */

@@ -1,20 +1,28 @@
 import { cloud, oldDisk, seagate, ssd, wd8t } from './locations'
-import { REQUIREMENT_DEFS, selectorMatches } from './requirements'
-import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../model/policy'
+import { REQUIREMENT_DEFS, clauseMatches } from './requirements'
+import type { PickableLocation } from '../views/LocationSelector'
+import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NamedLocation, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../model/policy'
 
 const GiB = 1024 ** 3
 
 /** 由 requirements.ts 的定义和示意的存储位置算出“匹配到谁”；待启用的存储位置不算。 */
 const inUse = [ssd, seagate, wd8t, cloud, oldDisk]
 /** 选择器现在匹配到的存储位置；排空中的列出来但注明不算。 */
-export function matchingLocations(selector: string): string[] {
-  return inUse.filter((l) => selectorMatches(selector, l.tags)).map((l) => (l.desired === 'drained' ? `${l.name}（排空中，不算）` : l.name))
+export function matchingLocations(selector: string, named?: NamedLocation[]): string[] {
+  return inUse.filter((l) => clauseMatches({ selector, named }, l)).map((l) => (l.desired === 'drained' ? `${l.name}（排空中，不算）` : l.name))
 }
+
+/** 点名时可以勾选的存储位置，不是正常使用着的注明状态。 */
+export const pickable: PickableLocation[] = inUse.map((l) => ({
+  id: l.id,
+  name: l.name,
+  note: l.desired === 'drained' ? '排空' : l.observed === 'offline' ? '离线' : undefined,
+}))
 
 export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r) => ({
   name: r.name,
   usedBy: r.usedBy,
-  clauses: r.clauses.map((c) => ({ ...c, matched: matchingLocations(c.selector) })),
+  clauses: r.clauses.map((c) => ({ ...c, matched: matchingLocations(c.selector, c.named) })),
 }))
 
 export const bindings: BindingRow[] = [
@@ -88,6 +96,13 @@ export const draftRecording: BindingDraft = {
   encrypt: false,
 }
 
+/** 点名的两个存储位置里有一个已经强制移除：条目算未达成，去掉它或换成别的。 */
+export const requirementNamesRemoved: ReplicaRequirement = {
+  name: '归档',
+  usedBy: ['第 3 条 · 预期位置'],
+  clauses: [{ n: 'all', selector: '', named: [{ id: cloud.id, name: cloud.name }, { id: '3d5a90c17be24f68a0c1d2e3f4051627', name: null }], spreadBy: '', matched: [cloud.name] }],
+}
+
 /** 编辑文件系统级设置：预期位置和读策略设置过，其余三部分用内置默认。没有文件标签条件。 */
 export const draftFs: BindingDraft = {
   ...draftRecording,
@@ -99,6 +114,9 @@ export const draftFs: BindingDraft = {
   readTtl: { value: 7, unit: 'day' },
   fallback: 'media=ssd',
 }
+
+/** 备用存储位置点名：选了网盘。 */
+export const draftFsNamed: BindingDraft = { ...draftFs, fallback: '', fallbackNamed: [{ id: cloud.id, name: cloud.name }] }
 
 /**
  * 现在的后端给得出的：绑定、副本要求、文件系统级设置都有，但没有存储形态、绑定的“预期位置是否达成”和新文件规则。

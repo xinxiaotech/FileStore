@@ -12,6 +12,7 @@ use filestore_core::policy_preview::{self, Preview};
 use filestore_core::policy_store::{
     self, ConfigChange, PolicyConfig, PolicyParts, ReadPart, RequirementId, WritePart,
 };
+use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response, read_form};
 use crate::{R, Services, bad, json, need_post};
@@ -321,7 +322,19 @@ impl Form {
         }
     }
 
-    /// 副本要求的条目：`count`、`selector`、`spread_by` 按顺序一一对应。
+    /// 点名的存储位置：逗号分隔的 id。是不是还在由保存和预览核对。
+    fn named(ids: &str) -> Result<Selector, (u16, String)> {
+        ids.split(',')
+            .map(|s| {
+                LocationId::parse(s.trim())
+                    .ok_or_else(|| bad(format!("点名存储位置要写它们的 id，用逗号分隔：{ids}")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Selector::named)
+    }
+
+    /// 副本要求的条目：`count`、`selector`、`spread_by`、`named` 按顺序一一对应。`named` 是点名的
+    /// 存储位置的 id，不是空的时候 `selector` 要空着；都按标签时可以整个不给。
     fn clauses(&self) -> Result<Vec<ReplicaRequirementClause>, (u16, String)> {
         let (counts, selectors, spreads) = (
             self.all("count"),
@@ -331,11 +344,18 @@ impl Form {
         if selectors.len() != counts.len() || spreads.len() != counts.len() {
             return Err(bad("每个条目都要有 count、selector、spread_by 三项"));
         }
+        let mut named = self.all("named");
+        if named.is_empty() {
+            named = vec![""; counts.len()];
+        } else if named.len() != counts.len() {
+            return Err(bad("给了 named 时每个条目都要有一项，按标签的留空"));
+        }
         counts
             .iter()
             .zip(&selectors)
             .zip(&spreads)
-            .map(|((n, sel), spread)| {
+            .zip(&named)
+            .map(|(((n, sel), spread), named)| {
                 let count = match n.trim() {
                     "all" => Count::All,
                     n => Count::N(
@@ -343,9 +363,14 @@ impl Form {
                             .map_err(|_| bad(format!("条目的份数要是正整数或 all：{n}")))?,
                     ),
                 };
+                let selector = match (sel.trim(), named.trim()) {
+                    (sel, "") => policy_store::parse_clause_selector(sel).map_err(err)?,
+                    ("", ids) => Self::named(ids)?,
+                    _ => return Err(bad("一个条目不能既写存储位置条件又点名存储位置")),
+                };
                 Ok(ReplicaRequirementClause {
                     count,
-                    selector: policy_store::parse_clause_selector(sel.trim()).map_err(err)?,
+                    selector,
                     spread_by: Some(spread.trim().to_string()).filter(|s| !s.is_empty()),
                 })
             })
@@ -410,6 +435,7 @@ const BODY_FIELDS: &[&str] = &[
     "name",
     "count",
     "selector",
+    "named",
     "spread_by",
     "placement",
     "min_copies",
@@ -422,6 +448,7 @@ const BODY_FIELDS: &[&str] = &[
     "write_cache",
     "write_ttl",
     "fallback",
+    "fallback_named",
     "condition",
     "order",
     "clear",
@@ -466,18 +493,25 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             let given = ["placement", "min_copies", "read", "write"]
                 .iter()
                 .any(|k| form.one(k).is_some())
-                || form.one("fallback").is_some_and(|v| !v.trim().is_empty());
+                || ["fallback", "fallback_named"]
+                    .iter()
+                    .any(|k| form.one(k).is_some_and(|v| !v.trim().is_empty()));
             if !given && form.one("clear") != Some("1") {
                 return Err(bad(
                     "没有给出任何部分：要把文件系统级设置全部改回内置默认，另给 clear=1",
                 ));
             }
-            if let Some(v) = form.one("fallback") {
-                let v = v.trim();
-                fallback = Some(if v.is_empty() {
-                    None
-                } else {
-                    Some(policy_store::parse_selector(v).map_err(err)?)
+            // 标签条件写在 `fallback`，点名的 id 写在 `fallback_named`；给了而两个都空就是不用。
+            let (by_tag, named) = (form.one("fallback"), form.one("fallback_named"));
+            if by_tag.is_some() || named.is_some() {
+                let text = |v: Option<&str>| v.unwrap_or_default().trim().to_string();
+                fallback = Some(match (text(by_tag).as_str(), text(named).as_str()) {
+                    ("", "") => None,
+                    (v, "") => Some(policy_store::parse_selector(v).map_err(err)?),
+                    ("", ids) => Some(Form::named(ids)?),
+                    _ => {
+                        return Err(bad("备用存储位置不能既写存储位置条件又点名存储位置"));
+                    }
                 });
             }
             ConfigChange::SetFsLevel(form.parts()?)

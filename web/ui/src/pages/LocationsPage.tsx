@@ -13,6 +13,7 @@ import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { navigate } from '../route'
 import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { namedText } from '../views/clause'
 import { LocationsView } from '../views/LocationsView'
 
 /** 要先确认的操作：对话框开着的时候每隔两秒重读这个存储位置上还有多少东西。 */
@@ -27,7 +28,7 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
   const policy = useLoad(getPolicy, [])
   // 读不到放置策略时照样问，对话框里说明读不到。
   if (policy.data == null && policy.error == null) return null
-  return <DrainDialog l={l} problem={null} fallback={policy.data?.fallback ?? null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onCancel={onCancel} onConfirm={onConfirm} />
+  return <DrainDialog l={l} problem={null} fallback={policy.data ? (policy.data.fallbackNamed ? namedText(policy.data.fallbackNamed) : policy.data.fallback) : null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onCancel={onCancel} onConfirm={onConfirm} />
 }
 
 /** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
