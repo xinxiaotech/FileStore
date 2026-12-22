@@ -626,23 +626,30 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            // lost、unreadable：用户确认过会丢失几个 object、几个要等别的存储位置上线才读得到
-            // （预览说的），现在比它多就拒绝。给了 lost 没给 unreadable 时按确认的是 0 个算。
+            // 强制移除必须带上 lost、unreadable：用户看过预览、确认过会丢失几个 object，几个要等别的
+            // 存储位置上线才读得到。现在比它多就拒绝；不说就不移除，不能让人没看过就丢数据。
+            let force = flag(req, "force")?;
             let count = |key: &str| {
-                let v = req.query.get(key);
-                v.map(|v| v.parse().map_err(|_| bad(format!("{key} 要是非负整数"))))
-                    .transpose()
+                param(req, key)
+                    .map_err(|_| {
+                        bad("强制移除要带上确认过的 lost 和 unreadable（见 /api/location/preview?change=remove）")
+                    })?
+                    .parse()
+                    .map_err(|_| bad(format!("{key} 要是非负整数")))
             };
-            let (lost, unreadable) = (count("lost")?, count("unreadable")?);
-            let confirmed = (lost.is_some() || unreadable.is_some()).then(|| Losses {
-                lost: lost.unwrap_or(0),
-                unreadable: unreadable.unwrap_or(0),
-            });
+            let confirmed = if force {
+                Some(Losses {
+                    lost: count("lost")?,
+                    unreadable: count("unreadable")?,
+                })
+            } else {
+                None
+            };
             svc.live.invalidate();
             let removed = locations::remove_up_to(
                 &svc.meta,
                 name,
-                flag(req, "force")?,
+                force,
                 &svc.layer.location_view(),
                 confirmed,
             )

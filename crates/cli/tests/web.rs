@@ -437,7 +437,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let add = add.replace("d2", "d3").replace("disk2", "disk3") + "&enable=1";
     assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
     assert_eq!(desired("d3"), "enabled");
-    let remove = "/api/location/remove?name=d3&force=1";
+    let remove = "/api/location/remove?name=d3&force=1&lost=0&unreadable=0";
     assert_eq!(http(&addr, "POST", remove, &[X], b"").0, 200);
     // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
     assert_eq!(
@@ -1573,7 +1573,7 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let (c, out) = post("/api/location/remove?name=archive");
     assert!(c == 409 && out.contains("副本要求 both"), "{out}");
     // 强制移除：回答里说还有谁点名它，之后标成已移除，文件的条目算未达成。
-    let (c, out) = post("/api/location/remove?name=archive&force=1");
+    let (c, out) = post("/api/location/remove?name=archive&force=1&lost=0&unreadable=0");
     assert!(
         c == 200 && out.contains("\"named_by\":[\"副本要求 both"),
         "{out}"
@@ -1897,14 +1897,21 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
         let url = format!("/api/location/remove?force=1&{q}");
         http(&addr, "POST", &url, &[X], b"").0
     };
-    assert_eq!(remove("name=d2&lost=0"), 200);
+    // 没说清确认过多少（两个数都要）、或者写得不对，什么也不移除。
+    for q in ["", "&lost=0", "&unreadable=0", "&lost=0&unreadable=x"] {
+        assert_eq!(remove(&format!("name=d2{q}")), 400, "{q}");
+    }
+    assert_eq!(remove("name=d2&lost=0&unreadable=0"), 200);
     let (_, p) = get("change=remove");
     assert!(
         p.contains("\"file_count\":1,") && p.contains("\"paths\":[\"/x\"]"),
         "{p}"
     );
     assert_eq!(
-        (remove("name=d1&lost=0"), remove("name=d1&lost=1")),
+        (
+            remove("name=d1&lost=0&unreadable=0"),
+            remove("name=d1&lost=1&unreadable=0")
+        ),
         (409, 200)
     );
 }
