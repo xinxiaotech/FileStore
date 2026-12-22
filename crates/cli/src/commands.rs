@@ -33,6 +33,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                     | MaintainCommand::Reclaim { .. }
                     | MaintainCommand::Compact { .. }
             )
+            | Command::Metadata(MetadataCommand::Snapshot { .. } | MetadataCommand::Snapshots)
     ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
@@ -61,7 +62,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         | MaintainCommand::Reconcile { wait }
         | MaintainCommand::Reclaim { wait }
         | MaintainCommand::Compact { wait },
-    ) = &cli.command
+    )
+    | Command::Metadata(MetadataCommand::Snapshot { wait }) = &cli.command
         && wait.no_wait
     {
         return Err(
@@ -555,7 +557,275 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             src.backup_to(target).map_err(|e| e.to_string())?;
             println!("已从 {} 恢复到 {}", source.display(), target.display());
         }
+        MetadataCommand::Snapshot { .. } => {
+            // 有常驻进程时已经转给它了，到这里说明没有：在这个进程里直接做。
+            let o = open_all(db, Need::Data)?;
+            let r = filestore_core::snapshot::take(&o.layer, &mut |_, _| true)
+                .map_err(|e| e.to_string())?;
+            println!("{}", r.message());
+        }
+        MetadataCommand::Snapshots => {
+            let o = open_all(db, Need::Report)?;
+            print_snapshots(None, &o.layer, &o.meta, &mut std::io::stdout().lock())?;
+        }
+        MetadataCommand::SnapshotEvery { value, builtin } => {
+            use filestore_core::snapshot::{Every, every, set_every};
+            let meta = open_meta(db, true)?;
+            if builtin {
+                set_every(&meta, None).map_err(|e| e.to_string())?;
+            } else if let Some(v) = value {
+                set_every(&meta, Some(Every::parse(&v)?)).map_err(|e| e.to_string())?;
+            }
+            let (e, b) = every(&meta).map_err(|e| e.to_string())?;
+            println!(
+                "元数据库快照：{}{}（serve 或 mount 运行时按它做）",
+                e.describe(),
+                if b { "（内置默认）" } else { "" }
+            );
+        }
+        MetadataCommand::SnapshotKeep { value, builtin } => {
+            use filestore_core::snapshot::{keep, set_keep};
+            let meta = open_meta(db, true)?;
+            if builtin {
+                set_keep(&meta, None).map_err(|e| e.to_string())?;
+            } else if let Some(v) = value {
+                set_keep(&meta, Some(v)).map_err(|e| e.to_string())?;
+            }
+            let (n, b) = keep(&meta).map_err(|e| e.to_string())?;
+            println!(
+                "每个存储位置留最新的 {n} 份元数据库快照{}（下一次放好快照之后清理）",
+                if b { "（内置默认）" } else { "" }
+            );
+        }
+        MetadataCommand::Recover { from, fs, list } => recover(db, &from, fs.as_deref(), list)?,
     }
+    Ok(())
+}
+
+/// UTC 时间，给人看：“2026-12-22 10:15:00 UTC”。
+fn utc(ms: u64) -> String {
+    let t = filestore_core::snapshot::format_time(ms);
+    format!(
+        "{}-{}-{} {}:{}:{} UTC",
+        &t[0..4],
+        &t[4..6],
+        &t[6..8],
+        &t[9..11],
+        &t[11..13],
+        &t[13..15]
+    )
+}
+
+/// `metadata snapshots` 的输出：设置、最近一次、下一次、各存储位置上的快照。`tasks` 是常驻进程
+/// 里的登记处；没有常驻进程时是 `None`，下一次的时间只是“它运行时”的。
+pub(crate) fn print_snapshots(
+    tasks: Option<&filestore_core::tasks::Tasks>,
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    use filestore_core::snapshot;
+    let w = |out: &mut dyn std::io::Write, line: String| {
+        writeln!(out, "{line}").map_err(|e| e.to_string())
+    };
+    let err = |e: filestore_core::data::DataError| e.to_string();
+    let now = SystemClock.now().0;
+    let (every, every_builtin) = snapshot::every(meta).map_err(err)?;
+    let (keep, keep_builtin) = snapshot::keep(meta).map_err(err)?;
+    let mark = |b: bool| if b { "（内置默认）" } else { "" };
+    w(
+        out,
+        format!(
+            "元数据库快照：{}{}，每个存储位置留最新的 {keep} 份{}",
+            every.describe(),
+            mark(every_builtin),
+            mark(keep_builtin)
+        ),
+    )?;
+    w(out, format!("文件系统 id：{}", meta.fs_id().map_err(err)?))?;
+    let (last, last_ok) = snapshot::last(meta).map_err(err)?;
+    match &last {
+        None => w(out, "最近一次：还没有做过".into())?,
+        Some(r) => w(
+            out,
+            format!(
+                "最近一次：{}（{}）：{}",
+                utc(r.at_ms),
+                ago(now, r.at_ms),
+                r.message()
+            ),
+        )?,
+    }
+    match last_ok {
+        Some(t) => w(out, format!("最近一次成功：{}（{}）", utc(t), ago(now, t)))?,
+        None => w(out, "最近一次成功：没有".into())?,
+    }
+    let running = tasks.is_some_and(|t| {
+        t.running()
+            .iter()
+            .any(|t| t.kind == filestore_core::tasks::Kind::Snapshot)
+    });
+    let next = match (snapshot::next_at(meta).map_err(err)?, running) {
+        (_, true) => "正在做".to_string(),
+        (None, _) => "不定期做，只在手动时做（metadata snapshot）".to_string(),
+        (Some(t), _) if t <= now => "已经到期".to_string(),
+        (Some(t), _) => format!("{}（{}后）", utc(t), length(t - now)),
+    };
+    w(
+        out,
+        format!(
+            "下一次：{next}{}",
+            if tasks.is_none() {
+                "。定期快照只在 serve 或 mount 运行时做"
+            } else {
+                ""
+            }
+        ),
+    )?;
+    w(out, "各存储位置上的快照：".into())?;
+    let all = snapshot::list(layer).map_err(err)?;
+    if all.is_empty() {
+        w(out, "  （还没有存储位置）".into())?;
+    }
+    for l in all {
+        match l.snapshots {
+            Err(e) => w(out, format!("  {}：读不出：{e}", l.location))?,
+            Ok(v) if v.is_empty() => w(out, format!("  {}：没有", l.location))?,
+            Ok(v) => w(
+                out,
+                format!(
+                    "  {}：{} 份，最新的取于 {}（{}，{} 字节）",
+                    l.location,
+                    v.len(),
+                    utc(v[0].at_ms),
+                    ago(now, v[0].at_ms),
+                    v[0].size
+                ),
+            )?,
+        }
+    }
+    Ok(())
+}
+
+/// `metadata recover`：元数据库丢失时，从存储位置目录里的快照恢复成 `--db` 指定的新元数据库。
+fn recover(
+    db: &Option<PathBuf>,
+    from: &[PathBuf],
+    fs: Option<&str>,
+    list: bool,
+) -> Result<(), Failure> {
+    use filestore_core::snapshot::{self, Source};
+    use filestore_core::storage::{Driver, local::LocalDirDriver};
+    let mut sources = Vec::new();
+    for dir in from {
+        let path = dir
+            .to_str()
+            .ok_or(format!("路径不是 UTF-8：{}", dir.display()))?;
+        if !dir.is_dir() {
+            return Err(format!("{} 不是目录", dir.display()));
+        }
+        let store = LocalDirDriver
+            .open(&Config::new().with("path", path))
+            .map_err(|e| format!("{}：{e}", dir.display()))?;
+        sources.push(Source {
+            label: dir.display().to_string(),
+            store: Arc::from(store),
+        });
+    }
+    let now = SystemClock.now().0;
+    if list {
+        let (by_fs, problems) = snapshot::scan(&sources);
+        for (label, why) in &problems {
+            println!("{label}：读不出：{why}");
+        }
+        if by_fs.is_empty() {
+            println!("没有找到元数据库快照");
+        }
+        for (id, found) in by_fs {
+            println!("文件系统 {id}：{} 份快照（新的在前）", found.len());
+            for f in found {
+                println!(
+                    "  {}（{}，{} 字节）  在 {}",
+                    utc(f.name.at_ms),
+                    ago(now, f.name.at_ms),
+                    f.name.size,
+                    f.sources.join("、")
+                );
+            }
+        }
+        return Ok(());
+    }
+    let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
+    if target.exists() {
+        return Err(format!(
+            "{} 已存在，不覆盖：恢复只写成一个新的元数据库，请用 --db 给一个还不存在的路径",
+            target.display()
+        ));
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
+    }
+    let got = snapshot::recover(&sources, fs, target)?;
+    for (name, label, why) in &got.skipped {
+        println!("跳过 {label} 上的 {name}：{why}");
+    }
+    println!(
+        "已从 {} 上取于 {}（{}）的快照恢复到 {}",
+        got.source,
+        utc(got.name.at_ms),
+        ago(now, got.name.at_ms),
+        target.display()
+    );
+    // 说明恢复出的元数据库里记着哪些存储位置，给出的目录各是其中的哪一个。
+    let meta = Meta::open(target).map_err(|e| e.to_string())?;
+    let records = locations::list(&meta).map_err(|e| e.to_string())?;
+    println!("恢复出的元数据库里记着 {} 个存储位置：", records.len());
+    for r in &records {
+        let given = sources.iter().find(|s| {
+            s.store
+                .identity()
+                .ok()
+                .flatten()
+                .is_some_and(|id| id == r.id)
+        });
+        let path = r.config.get("path").unwrap_or("");
+        let same = |given: &str| {
+            let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            canon(path) == canon(given)
+        };
+        let note = match given {
+            Some(s) if same(&s.label) => {
+                format!("就是给出的 {}", s.label)
+            }
+            Some(s) => format!(
+                "就是给出的 {}，但记录里的路径是 {path}：要按记录里的路径接入（挂载到那里或建一个链接）",
+                s.label
+            ),
+            None => format!("没有给出，记录里的路径是 {path}"),
+        };
+        println!("  {}：{note}", r.name);
+    }
+    for s in &sources {
+        let known = s
+            .store
+            .identity()
+            .ok()
+            .flatten()
+            .is_some_and(|id| records.iter().any(|r| r.id == id));
+        if !known {
+            println!(
+                "注意：{} 不是恢复出的元数据库里的存储位置（可能已经被移除，或属于别的文件系统）",
+                s.label
+            );
+        }
+    }
+    for s in &sources {
+        let _ = s.store.close();
+    }
+    println!(
+        "快照之后的改动已经丢失：之后写入的数据在存储位置上没有记录，之后删除的数据可能已经被回收、读不出来。建议接着运行 filestore --db {} maintain check，找出读不出来的数据",
+        target.display()
+    );
     Ok(())
 }
 

@@ -2799,3 +2799,44 @@ fn rule_and_tag_mistakes_are_400_with_the_bare_message_and_a_missing_rule_is_404
     let (code, out) = post("/api/rules/attach?id=999&path=/r", "");
     assert_eq!(code, 404, "{out}");
 }
+
+/// 有常驻进程时，`metadata snapshot` 和 `metadata snapshots` 转给它：快照作为手动开始的后台任务做。
+#[test]
+fn snapshot_commands_are_forwarded_to_a_running_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let (ok, out) = run(&["metadata", "snapshot"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("元数据库快照（任务"), "{out}");
+    assert!(out.contains("放到了 2 个存储位置"), "{out}");
+    let (ok, out) = run(&["metadata", "snapshots"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("最近一次成功"), "{out}");
+    assert!(!out.contains("只在 serve 或 mount 运行时做"), "{out}");
+    let count = |d: &str| {
+        std::fs::read_dir(dir.path().join(d).join("metadata"))
+            .unwrap()
+            .count()
+    };
+    assert!(count("d1") >= 1 && count("d2") >= 1);
+    let (ok, out) = run(&["metadata", "snapshot", "--no-wait"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("已交给常驻进程"), "{out}");
+    // 任务列表里看得到。
+    let (code, body) = http(&addr, "GET", "/api/tasks", &[], b"");
+    assert_eq!(code, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"snapshot\""));
+}

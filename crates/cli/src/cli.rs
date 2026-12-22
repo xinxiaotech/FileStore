@@ -173,6 +173,45 @@ pub enum MetadataCommand {
     Restore { source: PathBuf },
     /// 检查一个元数据库文件是否完整（默认检查当前的）
     Verify { file: Option<PathBuf> },
+    /// 现在取一份元数据库快照，放到每个能接收新数据的存储位置（读回核对，再清理更早的）。
+    /// serve 或 mount 在运行时交给它作为后台任务执行；它们也会按 snapshot-every 的间隔自己做
+    Snapshot {
+        #[command(flatten)]
+        wait: NoWait,
+    },
+    /// 元数据库快照：设置、最近一次的结果、下一次的时间，以及各存储位置上的快照。
+    /// serve 或 mount 在运行时转给它回答
+    Snapshots,
+    /// 查看或设置元数据库快照的间隔（不带参数时显示当前的）：小时数（6h 或 6）、天数（1d），
+    /// 或 off（不定期做，只在手动时做）。至少 1 小时
+    SnapshotEvery {
+        #[arg(value_name = "间隔", conflicts_with = "builtin")]
+        value: Option<String>,
+        /// 去掉设置，用内置默认（每 6 小时）
+        #[arg(long)]
+        builtin: bool,
+    },
+    /// 查看或设置每个存储位置上留几份元数据库快照（不带参数时显示当前的），1 到 1000
+    SnapshotKeep {
+        #[arg(value_name = "份数", conflicts_with = "builtin")]
+        value: Option<usize>,
+        /// 去掉设置，用内置默认（8 份）
+        #[arg(long)]
+        builtin: bool,
+    },
+    /// 元数据库丢失时，从存储位置里的快照恢复：在给出的存储位置目录里找这个文件系统最新的、
+    /// 核对通过的快照，写成 --db 指定的新元数据库（该路径不能已存在）。快照之后的改动会丢失
+    Recover {
+        /// 存储位置的目录（本地目录驱动的根目录，里面有 metadata/），可以给几个
+        #[arg(long = "from", value_name = "目录", required = true)]
+        from: Vec<PathBuf>,
+        /// 目录里有几个文件系统的快照时，指定用哪一个（文件系统 id）
+        #[arg(long = "fs", value_name = "文件系统 id")]
+        fs: Option<String>,
+        /// 只列出找到的快照，不恢复
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 #[derive(Subcommand)]

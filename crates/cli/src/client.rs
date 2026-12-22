@@ -83,6 +83,16 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             }
             v
         }
+        Command::Metadata(MetadataCommand::Snapshot { wait }) => {
+            let mut v = vec!["metadata".to_string(), "snapshot".into()];
+            if wait.no_wait {
+                v.push("--no-wait".into());
+            }
+            v
+        }
+        Command::Metadata(MetadataCommand::Snapshots) => {
+            vec!["metadata".into(), "snapshots".into()]
+        }
         Command::Mounts { action } => {
             let mut v = vec!["mounts".to_string()];
             match action {

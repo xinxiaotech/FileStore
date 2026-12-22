@@ -101,7 +101,23 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 这几个例子没有在真机上逐一试过；Windows 上这样启动的进程在注销、关机时能不能把没落盘的数据写完，也还没有核对过，停止之前可以先在网页的设置页里停止常驻进程。
 
-**请定期备份元数据库**：没有它就还原不出目录结构和文件名。用 `filestore metadata backup <文件>`。
+## 元数据库的快照与恢复
+
+元数据库记着目录结构、文件名和文件在哪些存储位置，没有它就还原不出文件。`serve` 或 `mount` 运行时每 6 小时取一份元数据库快照，放到每个能接收新数据的存储位置里（本地目录的 `metadata/` 下），读回核对，每个存储位置留最新的 8 份：
+
+- 查看：`filestore metadata snapshots`（设置、最近一次的结果、下一次的时间、各存储位置上有几份），网页的设置页也有。
+- 现在做一份：`filestore metadata snapshot`。
+- 改间隔和份数：`filestore metadata snapshot-every 12h`（`off` 是只在手动时做）、`filestore metadata snapshot-keep 20`。
+
+另外也可以把元数据库备份到别处：`filestore metadata backup <文件>`，用 `filestore --db <新路径> metadata restore <文件>` 恢复。
+
+元数据库丢了（盘坏了、误删了）时，从存储位置里的快照恢复：
+
+1. 接上存储位置的盘，找到它们的目录（目录里有 `.location` 和 `metadata/`）。不用全部接上，有一个放着快照的就行。
+2. 先列出找到的快照：`filestore metadata recover --from /mnt/disk1 --from /mnt/disk2 --list`。目录里有几个文件系统的快照时，记下要恢复的那个文件系统 id。
+3. 恢复成一个新的元数据库（这个路径不能已有文件）：`filestore --db ~/.local/share/filestore/fs.db metadata recover --from /mnt/disk1 --from /mnt/disk2`，有几个文件系统时加 `--fs <id>`。它从新到旧逐份核对（大小、校验和、完整性、文件系统 id），用第一份通过的。
+4. 看输出：恢复出的元数据库里记着哪些存储位置、给出的目录各是哪一个。记录里的路径和现在的不一样时，把盘挂到记录里的路径上（或建一个链接）。
+5. 启动 `filestore serve`，再运行 `filestore maintain check`（或在网页的任务页开始检查）：快照之后的改动已经丢失，检查会找出读不出来的数据。
 
 ## 安全
 

@@ -90,6 +90,8 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         Command::Location(LocationCommand::Remove { .. }) => true,
         Command::Maintain(MaintainCommand::Status | MaintainCommand::Tasks) => false,
         Command::Maintain(_) => true,
+        // 往存储位置里放快照、清理更早的：和改动数据的命令一样，不和常驻进程同时做。
+        Command::Metadata(MetadataCommand::Snapshot { .. }) => true,
         _ => false,
     }
 }
@@ -135,7 +137,7 @@ pub(crate) fn start_daemon(
     use filestore_core::maintenance::Event;
     let lock = DaemonLock::acquire(&o.db_path)?;
     eprintln!(
-        "元数据库：{}（记录文件名、目录和文件在哪些存储位置，请定期备份：filestore metadata backup）",
+        "元数据库：{}（记录文件名、目录和文件在哪些存储位置；会定期把快照放到各存储位置，见 filestore metadata snapshots，另外也可以备份到别处：filestore metadata backup）",
         o.db_path.display()
     );
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
@@ -303,6 +305,20 @@ pub(crate) fn start_daemon(
                             wait.no_wait,
                             io.out,
                         )
+                    }
+                    Command::Metadata(MetadataCommand::Snapshot { wait }) => {
+                        crate::commands::run_in_daemon(
+                            &tasks,
+                            &layer,
+                            &meta,
+                            &events,
+                            filestore_core::tasks::Kind::Snapshot,
+                            wait.no_wait,
+                            io.out,
+                        )
+                    }
+                    Command::Metadata(MetadataCommand::Snapshots) => {
+                        crate::commands::print_snapshots(Some(&tasks), &layer, &meta, io.out)
                     }
                     _ => Err("这条命令不能转给运行中的服务".into()),
                 }
