@@ -81,6 +81,29 @@ mod sys {
         Ok(())
     }
 
+    /// 改名，目标已存在时失败、不覆盖。系统或者文件系统没有这样的操作时返回别的错误。
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    }
+    #[cfg(windows)]
+    pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: 两个路径都以 0 结尾。没有给“替换已有的”，目标存在时失败。
+        match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    pub fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// 目录所在的文件系统的标识：Unix 上是设备号，Windows 上是卷的序列号。
     #[cfg(unix)]
     pub fn filesystem_of(path: &Path) -> Option<u64> {
@@ -140,8 +163,8 @@ mod sys {
         Ok((total, avail))
     }
 }
-pub(crate) use sys::sync_dir;
 use sys::{Private, device_of};
+pub(crate) use sys::{rename_new, sync_dir};
 
 /// `path` 所在的文件系统的标识（同 [`Stat::filesystem`]）和可用空间。
 pub(crate) fn disk_of(path: &Path) -> io::Result<(Option<u64>, u64)> {

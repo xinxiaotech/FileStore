@@ -405,7 +405,7 @@ pub(crate) fn newer_schema(version: i64) -> String {
 /// 能用了。
 pub(crate) fn install(tmp: &Path, target: &Path) -> Result<(), String> {
     refuse_leftovers(target)?;
-    place_new(tmp, target, |a, b| std::fs::hard_link(a, b)).map_err(|e| at(target, e))?;
+    place_new(tmp, target, crate::storage::local::rename_new).map_err(|e| at(target, e))?;
     let opened = Meta::open(target)
         .and_then(|m| m.with(|c| Meta::check_connection(c)))
         .map_err(|e| e.to_string())
@@ -422,30 +422,29 @@ pub(crate) fn install(tmp: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 把写好的 `tmp` 放成 `target`，目标已存在时失败，不覆盖。用硬链接；文件系统不支持硬链接（例如
-/// exFAT）时，以“目标存在则失败”的方式新建、拷贝、落盘，中途失败删掉拷了一半的。
+/// 把写好的 `tmp` 改名成 `target`，目标已存在时失败，不覆盖。内容先落盘再改名，所以断电之后 `target`
+/// 要么没有，要么是完整的，不会是写了一半的。用平台的“目标存在则失败”的改名（`rename`）；系统或者
+/// 文件系统没有时先确认目标不在再改名：这期间拿着常驻进程的锁，没有别的 filestore 进程会建它。
 fn place_new(
     tmp: &Path,
     target: &Path,
-    link: impl Fn(&Path, &Path) -> io::Result<()>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    match link(tmp, target) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp)?
+        .sync_all()?;
+    match rename(tmp, target) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-        // 各平台说“不支持”的错误号不一样：别的错误都用拷贝再试，真有问题拷贝也会报出来。
+        // 各平台说“不支持”的错误号不一样：别的错误都再试一次平常的改名，真有问题它也会报出来。
         Err(_) => {}
     }
-    let mut src = std::fs::File::open(tmp)?;
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)?;
-    let copied = io::copy(&mut src, &mut out).and_then(|_| out.sync_all());
-    if copied.is_err() {
-        drop(out);
-        let _ = std::fs::remove_file(target);
+    match target.symlink_metadata() {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(tmp, target),
+        Err(e) => Err(e),
     }
-    copied
 }
 
 /// 把 `path` 的目录项落盘。
@@ -462,18 +461,32 @@ mod tests {
         Err(io::ErrorKind::PermissionDenied.into())
     }
 
+    /// 正式的名字下从不出现没写完的文件：放过去的就是写完、落盘了的那个临时文件本身，不是拷贝。
     #[test]
-    fn placing_without_hard_links_copies_and_never_overwrites() {
+    fn placing_moves_the_finished_file_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let (tmp, target) = (dir.path().join("tmp"), dir.path().join("fs.db"));
-        std::fs::write(&tmp, b"new").unwrap();
-        place_new(&tmp, &target, unsupported).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        std::fs::write(&tmp, b"newer").unwrap();
-        for link in [unsupported, |a: &Path, b: &Path| std::fs::hard_link(a, b)] {
-            let e = place_new(&tmp, &target, link).unwrap_err();
+        for rename in [unsupported, crate::storage::local::rename_new] {
+            let _ = std::fs::remove_file(&target);
+            std::fs::write(&tmp, b"new").unwrap();
+            let same_file = std::fs::File::open(&tmp).unwrap();
+            place_new(&tmp, &target, rename).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert!(!tmp.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    std::fs::metadata(&target).unwrap().ino(),
+                    same_file.metadata().unwrap().ino()
+                );
+            }
+            drop(same_file);
+            std::fs::write(&tmp, b"newer").unwrap();
+            let e = place_new(&tmp, &target, rename).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert_eq!(std::fs::read(&tmp).unwrap(), b"newer");
         }
     }
 
@@ -524,7 +537,7 @@ mod tests {
         let e = install(&tmp, &target).unwrap_err();
         assert!(e.contains("没有恢复成"), "{e}");
         assert!(!target.exists() && !beside(&target, "-wal").exists());
-        assert!(tmp.exists() && dir.path().join("fs.db.daemon").exists());
+        assert!(dir.path().join("fs.db.daemon").exists());
     }
 
     #[test]
