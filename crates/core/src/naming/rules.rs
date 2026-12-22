@@ -262,7 +262,7 @@ pub(crate) fn chain(c: &Connection, dir: Ino) -> Result<Vec<(RuleId, Vec<RuleLin
     Ok(out)
 }
 
-/// 按规则给名为 `name` 的普通文件算标签：每个设有规则的目录（近的在前）取第一条符合的
+/// 按规则给名为 `name` 的普通文件算标签：每个设有规则的目录（近的在前）取符合的那条
 /// （带扩展名条件的先于不带条件的），某个键在更近的目录已经有了值，更远的不再改它。
 pub(crate) fn evaluate(chain: &[(RuleId, Vec<RuleLine>)], name: &str) -> RuleResult {
     let ext = extension_of(name);
