@@ -227,9 +227,13 @@ pub enum MetadataCommand {
 
 #[derive(Subcommand)]
 pub enum LocationCommand {
-    /// 添加存储位置
+    /// 添加存储位置。添加之后是待启用：什么都不往那里放，可以先设标签，再用
+    /// location set <名称> --desired enabled 启用
     Add {
         name: String,
+        /// 添加完马上启用
+        #[arg(long)]
+        enable: bool,
         #[arg(long)]
         driver: String,
         /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1；有哪些见 driver list
@@ -249,6 +253,9 @@ pub enum LocationCommand {
         /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目靠剩下的凑份数，凑不满就未达成
         #[arg(long)]
         force: bool,
+        /// 只预览强制移除：哪些数据会读不到、要往别处补多少，不移除
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 改名
     Rename { name: String, new_name: String },
@@ -258,7 +265,8 @@ pub enum LocationCommand {
     /// 期望状态（启用或只读）；意外离线的（判定离线，或启动时没接入）又能访问之后
     /// 过一会儿会自动恢复，不想等、或者用 set --auto-online off 关掉了自动恢复的，也这样上线
     Online { name: String },
-    /// 设置存储位置的标签（整体替换）、期望状态、保留空间、定期检查周期或意外离线后要不要自动恢复
+    /// 设置存储位置的标签（整体替换）、期望状态、保留空间、定期检查周期或意外离线后要不要自动恢复。
+    /// 改标签、启用、排空之前先给出预览：要复制多少、从哪里到哪里，哪些搬不走
     Set {
         name: String,
         /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
@@ -287,6 +295,9 @@ pub enum LocationCommand {
         /// 去掉这个存储位置自己的定期检查周期，跟随文件系统级的设置
         #[arg(long)]
         inherit_check_every: bool,
+        /// 只预览改标签、启用或排空，不改
+        #[arg(long, conflicts_with_all = ["reserve", "inherit_reserve", "check_every", "inherit_check_every", "auto_online"])]
+        dry_run: bool,
         /// 意外离线后自动恢复：on（默认）或 off。打开时，不是用户下线的存储位置离线之后，又能访问、
         /// 确认还是它自己，过一会儿就自动上线；关掉时等用户上线。用户下线的总是等用户上线
         #[arg(long, value_name = "on 或 off")]

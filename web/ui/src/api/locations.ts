@@ -10,7 +10,7 @@ export interface ApiLocation {
   /** 点名它的设置，例如“副本要求 异地（第 2 条 · 预期位置）”“备用存储位置”；设置读不出来时为 null。 */
   namedBy: string[] | null
   driver: string
-  desired: Exclude<DesiredState, 'pending'>
+  desired: DesiredState
   /** 下线或排空中：上线、取消排空之后回到的期望状态；不在下线或排空时为 null。 */
   resumeDesired: 'enabled' | 'read-only' | null
   /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
@@ -47,6 +47,8 @@ export interface ApiLocation {
   autoBackFailed: string | null
   /** 正在自动上线，过了好一会儿还没有回应。 */
   autoBackStuck: boolean
+  /** 下面这些份数和大小是什么时候数的（毫秒）：副本很多时不是每次都现数。 */
+  countedAt: number
   replicaCount: number
   replicaBytes: number
   onlyCopyCount: number
@@ -153,6 +155,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     checkEveryFrom: l.checkEveryFrom,
     checkEverySetting: l.checkEverySetting == null ? null : toCheckEvery(l.checkEverySetting),
     checkDue: l.checkDueCount == null || l.checkDueBytes == null ? null : { count: l.checkDueCount, bytes: l.checkDueBytes },
+    countedAt: l.countedAt,
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
@@ -187,7 +190,7 @@ export const getDrivers = () => get<ApiDriver[]>('/api/drivers')
 /** 配置里只有一个目录路径（配置项 path）的驱动。驱动还不能声明自己的配置项，界面只会填这一种。 */
 export const DIR_DRIVER = 'local-dir'
 
-/** 添加存储位置。config 是驱动的配置项；添加成功后立即接入并启用（后端还没有“待启用”）。 */
+/** 添加存储位置。config 是驱动的配置项。添加之后立即接入，但是待启用：用 setDesired 启用之后才往那里放数据。 */
 export const addLocation = (name: string, driver: string, config: Record<string, string>) =>
   post('/api/location/add', {
     name,
@@ -198,7 +201,7 @@ export const addLocation = (name: string, driver: string, config: Record<string,
   })
 
 /** 设置期望状态。接口按名称找存储位置。 */
-export const setDesired = (name: string, desired: ApiLocation['desired']) => post('/api/location/desired', { name, desired })
+export const setDesired = (name: string, desired: Exclude<DesiredState, 'pending'>) => post('/api/location/desired', { name, desired })
 
 /** 排空。allowFallback 为假时这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里，排空不会完成。 */
 export const drainLocation = (name: string, allowFallback: boolean) => post('/api/location/desired', { name, desired: 'drained', no_fallback: !allowFallback })
@@ -219,20 +222,22 @@ export function tagsProblem(tags: Tag[]): string | null {
   return null
 }
 
+/** 接口里一组标签的写法。先用 tagsProblem 检查过。 */
+export const tagsQuery = (tags: Tag[]) =>
+  tags
+    .filter((t) => t.key.trim())
+    .map((t) => `${t.key.trim()}=${t.value.trim()}`)
+    .join(',')
+
 /** 整体替换一个存储位置的标签。先用 tagsProblem 检查过再调。 */
-export const setLocationTags = (name: string, tags: Tag[]) =>
-  post('/api/location/tags', {
-    name,
-    tags: tags
-      .filter((t) => t.key.trim())
-      .map((t) => `${t.key.trim()}=${t.value.trim()}`)
-      .join(','),
-  })
+export const setLocationTags = (name: string, tags: Tag[]) => post('/api/location/tags', { name, tags: tagsQuery(tags) })
 
 export const renameLocation = (name: string, newName: string) => post('/api/location/rename', { name, new_name: newName })
 
 /** 一个存储位置上还有多少东西（`/api/location/usage`）：排空的进度，也是下线和移除前要看的。 */
 export interface LocationUsage {
+  /** 这些数是什么时候数的（毫秒）。 */
+  countedAt: number
   /** 这里的副本数。 */
   replicaCount: number
   /** 其中 object 在别处没有副本的数目和字节数。 */
@@ -247,12 +252,22 @@ export interface LocationUsage {
 
 export const getUsage = (name: string) => get<LocationUsage>('/api/location/usage', { name })
 
-/**
- * 移除存储位置的记录（不动里面的文件）。这里被隔离的副本不挡移除，记录一并丢掉、文件留在原处（quarantined 是份数）；
- * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数；namedBy 是还点名它的设置，从此显示“已移除的存储位置”。
- * 不是 force 时，还有设置点名它就拒绝。
- */
-export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number; namedBy: string[] }>('/api/location/remove', { name, force })
+/** 移除的结果：quarantined 是一并丢掉的被隔离的副本的记录份数，它们的文件留在原处。 */
+export interface Removed {
+  /** 从此读不到的 object 数。 */
+  lost: number
+  /** 要等别的存储位置上线才读得到的 object 数。 */
+  unreadable: number
+  quarantined: number
+  /** 还点名它的设置（强制移除时可能有），从此显示“已移除的存储位置”。 */
+  namedBy: string[]
+}
+
+/** 移除一个空的存储位置的记录（不动里面的文件）。还有副本、等待回收的文件，或者还有设置点名它时拒绝。 */
+export const removeLocation = (name: string) => post<Removed>('/api/location/remove', { name })
+
+/** 强制移除：连同这里的副本记录。confirm 是用户看过的预览给的，会读不到的数据和那时不一样就拒绝（409）。 */
+export const forceRemoveLocation = (name: string, confirm: string) => post<Removed>('/api/location/remove', { name, force: true, confirm })
 
 /** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
 export const setLocationReserve = (name: string, setting: Reserve | null) =>

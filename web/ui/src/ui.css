@@ -270,3 +270,13 @@
 .fs .compound-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fs .num-box, .fs .compound-row select { width: auto; min-height: 44px; padding: 0 10px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }
 .fs .card.loading { padding: 40px 20px; text-align: center; }
+
+/* 改动存储位置之前的预览 */
+.fs .preview { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+.fs .preview-lines { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.fs .preview-lines li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
+.fs .preview-lines li > span { min-width: 0; overflow-wrap: anywhere; }
+.fs .preview-lines li > span:last-child { margin-left: auto; white-space: nowrap; }
+.fs .preview-one { overflow-wrap: anywhere; }
+.fs .preview-why { margin: 4px 0 0; padding-left: 18px; }
+.fs .preview-paths { margin: 8px 0 0; padding: 8px 10px; list-style: none; max-height: 160px; overflow: auto; border-radius: 6px; background: rgba(255, 255, 255, .6); overflow-wrap: anywhere; }

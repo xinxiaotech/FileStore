@@ -2,6 +2,7 @@ import { get } from '../api'
 import { dbCheckText, lastCheckText } from '../api/status'
 import { getTasks, taskStateText } from '../api/tasks'
 import { checkAttention, locationAttention, policyAttention, setIntent, useApp } from '../app'
+import { countedAgo } from '../format'
 import { useLoad } from '../hooks'
 import type { AttentionItem, OverviewData } from '../model/overview'
 import { navigate } from '../route'
@@ -57,6 +58,7 @@ export function OverviewPage() {
     // 后端报告的可用空间只算能接收新数据的存储位置，已经扣掉保留空间。
     freeMinusReserve: true,
     cacheOnlyBytes: status.cacheOnlyBytes,
+    cacheOnlyAgo: countedAgo(status.countedAt, now),
     attention,
     locations,
     // 整理在刷出之后顺带做，另外可以在任务页手动整理（后台任务）。各项的状态读到之前先空着。

@@ -3,7 +3,7 @@
 //! 单进程写入：所有语句通过同一个连接串行执行。
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -356,6 +356,8 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     {
         tx.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")?;
     }
+    // 版本 18：存储位置的期望状态多了“待启用”（`desired` 的新值 `pending`），新添加的才有。表不变，
+    // 已有的存储位置照旧；加版本号是为了让不认识它的旧程序拒绝打开，而不是读到一半出错。
     // 版本 19：存储位置记下意外离线后要不要自动恢复（`auto_online`），已有的都要。
     if (1..19).contains(&from)
         && has_table(&tx, "location")?
@@ -394,6 +396,46 @@ pub struct Meta {
     path: Option<std::path::PathBuf>,
     /// 打开时路径上的文件是哪一个（见 [`file_id`]）。
     file: Option<(u64, u64)>,
+    readers: Readers,
+}
+
+/// 正在 [`Meta::read`] 里读的只读连接：停止时打断它们，不然元数据库收不了尾。
+#[derive(Default)]
+struct Readers {
+    state: Mutex<ReadersState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ReadersState {
+    stopping: bool,
+    next: u64,
+    open: Vec<(u64, rusqlite::InterruptHandle)>,
+}
+
+/// 停止之后再用元数据库的错误。
+fn stopped() -> DataError {
+    DataError::Meta("已经关闭，服务正在停止".into())
+}
+
+/// 登记着的一个只读连接；丢弃时去掉。
+struct Reading<'a>(&'a Readers, u64);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().open.retain(|r| r.0 != self.1);
+        self.0.changed.notify_all();
+    }
+}
+
+/// 给正在使用的元数据库另开一个只读连接。
+fn open_read_only(path: &Path) -> Result<Connection, DataError> {
+    let c = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.busy_timeout(std::time::Duration::from_secs(30))?;
+    Ok(c)
 }
 
 /// 路径上的文件是哪一个：设备号和 inode 号。Windows 上拿不到，也删不掉正开着的文件。
@@ -439,6 +481,7 @@ impl Meta {
             conn: Mutex::new(Some(conn)),
             file: path.as_deref().and_then(file_id),
             path,
+            readers: Readers::default(),
         })
     }
 
@@ -465,12 +508,7 @@ impl Meta {
                 .ok_or_else(|| DataError::Meta(format!("路径不是 UTF-8：{}", dest.display())))?;
             match &self.path {
                 Some(path) if !self.detached() => {
-                    let c = Connection::open_with_flags(
-                        path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                    )?;
-                    c.busy_timeout(std::time::Duration::from_secs(30))?;
+                    let c = open_read_only(path)?;
                     c.execute("VACUUM INTO ?1", [target])?;
                 }
                 _ => {
@@ -596,8 +634,32 @@ impl Meta {
         let mut conn: MutexGuard<'_, Option<Connection>> = self.conn.lock().unwrap();
         match conn.as_mut() {
             Some(c) => f(c),
-            None => Err(DataError::Meta("已经关闭，服务正在停止".into())),
+            None => Err(stopped()),
         }
+    }
+
+    /// 正在停止：打断 [`Meta::read`] 里长时间的读，之后的也都返回错误。
+    pub fn stop_reading(&self) {
+        let mut readers = self.readers.state.lock().unwrap();
+        readers.stopping = true;
+        for (_, r) in &readers.open {
+            r.interrupt();
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.readers.state.lock().unwrap().stopping
+    }
+
+    fn start_reading(&self, c: &Connection) -> Result<Reading<'_>, DataError> {
+        let mut readers = self.readers.state.lock().unwrap();
+        if readers.stopping {
+            return Err(stopped());
+        }
+        let id = readers.next;
+        readers.next += 1;
+        readers.open.push((id, c.get_interrupt_handle()));
+        Ok(Reading(&self.readers, id))
     }
 
     /// 关闭元数据库：WAL 里的改动都写回元数据库文件，旁边不再留 `-wal` 和 `-shm`。等进行中的操作做完
@@ -605,6 +667,14 @@ impl Meta {
     ///
     /// 文件已经不在原处时不写回：旁边的 WAL 可能是用户仅剩的，不动它。
     pub fn close(&self) -> Result<(), DataError> {
+        self.stop_reading();
+        {
+            // 被打断的马上就停；等它们放开连接，才写得回去。
+            let open = self.readers.state.lock().unwrap();
+            let limit = std::time::Duration::from_secs(5);
+            let left = |s: &mut ReadersState| !s.open.is_empty();
+            drop(self.readers.changed.wait_timeout_while(open, limit, left));
+        }
         let detached = self.detached();
         let Some(conn) = self.conn.lock().unwrap().take() else {
             return Ok(());
@@ -619,6 +689,40 @@ impl Meta {
         match written? {
             true => Err(DataError::Meta("别的连接还在读，没有全部写回".into())),
             false => Ok(()),
+        }
+    }
+
+    /// 在一个读事务里做一段可能要花些时间的只读的事：从头到尾看到的是同一个时刻的内容。文件里的
+    /// 元数据库另开一个只读连接，期间别的操作照常；内存里的和文件已经不在原处的只能在写连接上做，
+    /// 期间别的操作等着。
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        match &self.path {
+            Some(path) if !self.detached() => {
+                // 停止之后连打开都不行：打开就会在旁边留下 WAL。
+                if self.stopping() {
+                    return Err(stopped());
+                }
+                let mut c = open_read_only(path)?;
+                // 排序和来回查索引用，比默认的 2 MiB 多一些；再多也快不了多少，只是多占内存。
+                c.execute_batch("PRAGMA cache_size=-16384")?;
+                let reading = self.start_reading(&c)?;
+                let result = c
+                    .transaction()
+                    .map_err(DataError::from)
+                    .and_then(|tx| f(&tx));
+                // 先关掉连接再说读完了：元数据库等的就是没有别的连接。
+                drop(c);
+                drop(reading);
+                // 被打断的说清为什么，不说成元数据库出错。
+                match result {
+                    Err(_) if self.stopping() => Err(stopped()),
+                    r => r,
+                }
+            }
+            _ => self.with(|c| f(c)),
         }
     }
 
@@ -1391,6 +1495,57 @@ mod version_tests {
         assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
     }
 
+    /// 从版本 16 一次升到现在：17 加的列在，18 只改版本号。升上来的存储位置照旧，排空、取消排空、
+    /// 待启用都能用。
+    #[test]
+    fn a_version_16_database_is_upgraded_past_both_later_steps() {
+        use crate::locations;
+        use crate::placement::DesiredState::{Drained, Enabled, Pending, ReadOnly};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let m = Meta::open(&path).unwrap();
+            m.with(|c| {
+                Ok(c.execute_batch(
+                    "INSERT INTO location(location_id, name, driver, config, created_at, desired)
+                     VALUES(x'01010101010101010101010101010101', 'a', 'memory', '', 1, 'enabled'),
+                           (x'02020202020202020202020202020202', 'b', 'memory', '', 2, 'read-only'),
+                           (x'03030303030303030303030303030303', 'c', 'memory', '', 3, 'drained');
+                     ALTER TABLE location DROP COLUMN resume_desired;
+                     PRAGMA user_version=16;",
+                )?)
+            })
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let v: i64 = m
+            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        // 版本 16、17 的程序看到更高的版本号就拒绝打开。
+        assert!(v == SCHEMA_VERSION && v >= 18);
+        let desired = || -> Vec<_> {
+            let list = locations::list(&m).unwrap();
+            list.iter().map(|l| (l.desired, l.resume_desired)).collect()
+        };
+        assert_eq!(
+            desired(),
+            [(Enabled, Enabled), (ReadOnly, Enabled), (Drained, Enabled)]
+        );
+        // 记得住排空之前的；升级之前就在排空的不知道，回到启用。
+        locations::drain(&m, "b", true).unwrap();
+        assert_eq!(desired()[1], (Drained, ReadOnly));
+        assert_eq!(locations::cancel_drain(&m, "b").unwrap(), ReadOnly);
+        assert_eq!(locations::cancel_drain(&m, "c").unwrap(), Enabled);
+        let drivers: Vec<std::sync::Arc<dyn crate::storage::Driver>> = vec![std::sync::Arc::new(
+            crate::storage::memory::MemoryDriver::new(),
+        )];
+        let config = crate::storage::Config::new().with("name", "d");
+        let clock = crate::clock::SystemClock;
+        locations::add(&m, &drivers, &clock, "d", "memory", config).unwrap();
+        assert_eq!(desired()[3], (Pending, Enabled));
+        assert!(locations::cancel_drain(&m, "d").is_err());
+    }
+
     #[test]
     fn a_version_15_database_gets_rules_and_its_tags_stay_non_rule_tags() {
         let dir = tempfile::tempdir().unwrap();
@@ -1459,35 +1614,86 @@ mod version_tests {
         assert_eq!((v, row), (SCHEMA_VERSION, ("offline".to_string(), None)));
     }
 
+    /// 停止时打断长时间的读：不等它读完，元数据库照样收得了尾，旁边不留 WAL。
     #[test]
-    fn storage_locations_from_an_older_database_come_back_by_themselves() {
+    fn closing_interrupts_a_long_read_and_leaves_no_wal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db");
-        {
-            // 没有 auto_online 这一列的 location 表。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
-                   drain_fallback INTEGER, reserve TEXT, check_every TEXT, resume_desired TEXT);
-                 INSERT INTO location(location_id, name, driver, config, created_at)
-                   VALUES(x'01', 'a', 'local', '', 1);
-                 PRAGMA user_version=17;",
-            )
-            .unwrap();
-        }
         let m = Meta::open(&path).unwrap();
-        let (v, auto): (i64, bool) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT auto_online FROM location", [], |r| r.get(0))?,
+        m.set_fs_name("x").unwrap();
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let read = s.spawn(|| {
+                m.read(|c| {
+                    started.send(()).unwrap();
+                    // 永远数不完。
+                    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+                               SELECT COUNT(*) FROM n";
+                    Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+                })
+            });
+            wait.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            m.close().unwrap();
+            assert_eq!(read.join().unwrap(), Err(stopped()));
+        });
+        assert!(m.read(|_| Ok(())).is_err(), "关闭之后不再另开连接");
+        let wal = path.with_file_name("m.db-wal");
+        assert!(!wal.exists());
+    }
+
+    /// 版本 18 不改表，19 加一列：从 16、17、18 升上来的，和在没有“待启用”的程序上直接升到 19 的，
+    /// 都读得出已有的存储位置（自动恢复，期望状态照旧），也都能记下待启用的。
+    #[test]
+    fn databases_from_before_and_after_the_pending_state_open() {
+        use crate::placement::DesiredState::{Drained, Enabled, Pending};
+        for from in 16..=19 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m.db");
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(
+                    "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                       driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                       tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                       drain_fallback INTEGER, reserve TEXT, check_every TEXT);",
+                )
+                .unwrap();
+                if from >= 17 {
+                    c.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")
+                        .unwrap();
+                }
+                if from >= 19 {
+                    c.execute_batch(
+                        "ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1",
+                    )
+                    .unwrap();
+                }
+                c.execute_batch(&format!(
+                    "INSERT INTO location(location_id, name, driver, config, created_at, desired)
+                       VALUES(zeroblob(16), 'a', 'local-dir', '', 1, 'enabled'),
+                             (x'01010101010101010101010101010101', 'b', 'local-dir', '', 2, 'drained');
+                     PRAGMA user_version={from};"
                 ))
-            })
-            .unwrap();
-        assert_eq!((v, auto), (SCHEMA_VERSION, true));
+                .unwrap();
+            }
+            for _ in 0..2 {
+                let m = Meta::open(&path).unwrap();
+                let version: i64 = m
+                    .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+                    .unwrap();
+                assert_eq!(version, SCHEMA_VERSION, "{from}");
+                let all = crate::locations::list(&m).unwrap();
+                assert!(all.iter().all(|r| r.auto_online), "{from}");
+                let desired: Vec<_> = all.iter().map(|r| r.desired).collect();
+                assert_eq!(desired, [Enabled, Drained], "{from}");
+                m.close().unwrap();
+            }
+            let m = Meta::open(&path).unwrap();
+            crate::locations::set_desired(&m, "a", Pending).unwrap();
+            assert_eq!(crate::locations::list(&m).unwrap()[0].desired, Pending);
+        }
     }
 
     #[test]

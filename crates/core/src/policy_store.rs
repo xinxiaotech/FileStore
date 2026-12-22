@@ -17,9 +17,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{
-    CacheRequirement, Count, FallbackProvider, LocationInfo, LocationNames, MinCopies, Policy,
-    ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
-    plan, split_conditions, unescape, write_targets,
+    CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, LocationNames,
+    MinCopies, Policy, ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration,
+    fallback_targets, plan, split_conditions, unescape, write_targets,
 };
 use crate::storage::LocationId;
 
@@ -1249,7 +1249,7 @@ pub fn fallback(meta: &Meta) -> Result<Option<Selector>, DataError> {
     meta.with(|c| load_fallback(c))
 }
 
-fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
+pub(crate) fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
     Ok(c.query_row(
         "SELECT value FROM param WHERE key=?1",
         params![FALLBACK_KEY],
@@ -1724,6 +1724,26 @@ pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     Ok(s)
 }
 
+/// 符合 `selectors` 之一、只差启用的存储位置叫什么，和怎样启用；没有时是空的。凑不满多半是忘了启用。
+pub fn pending_hint<'a>(
+    selectors: impl IntoIterator<Item = &'a Selector>,
+    locations: &[LocationInfo],
+) -> String {
+    let selectors: Vec<&Selector> = selectors.into_iter().collect();
+    let names: Vec<&str> = locations
+        .iter()
+        .filter(|l| l.desired == DesiredState::Pending && selectors.iter().any(|s| s.matches(l)))
+        .map(|l| l.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "符合条件的存储位置 {} 还没有启用，不算在内：先启用（location set 名字 --desired enabled，或者在网页上点“启用”）。",
+        names.join("、")
+    )
+}
+
 /// 按配置（存储位置都在线、可写、有空间，排空中的不算），一个条目凑不凑得满它要的份数。
 pub fn can_fill(clause: &ReplicaRequirementClause, locations: &[LocationInfo]) -> bool {
     let one = Policy::new(vec![clause.clone()]);
@@ -1787,6 +1807,17 @@ pub fn warnings(
                     "备用存储位置 {text} 没有匹配任何存储位置，多半是标签写错了：凑不够保底份数时写入仍会失败。"
                 ),
             });
+        } else if !locations
+            .iter()
+            .any(|l| l.desired != DesiredState::Pending && sel.matches(l))
+        {
+            out.push(Warning {
+                code: "fallback_no_match",
+                text: format!(
+                    "备用存储位置 {text} 匹配到的存储位置都还没有启用：启用之前不往那里放，凑不够保底份数时写入仍会失败。{}",
+                    pending_hint([sel], locations)
+                ),
+            });
         } else if removed > 0 {
             out.push(Warning {
                 code: "named_location_removed",
@@ -1841,11 +1872,19 @@ pub fn warnings(
     } else {
         "预期位置"
     };
+    let used = policy.expected_placement.iter();
+    let used = used.chain(policy.write.cache.iter().flat_map(|c| &c.clauses));
+    let used = used.map(|c| &c.selector);
+    let hint = pending_hint(used.chain(fallback), locations);
+    let durable_hint = pending_hint(
+        policy.expected_placement.iter().map(|c| &c.selector),
+        locations,
+    );
     if with_fallback < need {
         out.push(Warning {
             code: "min_copies_unreachable",
             text: format!(
-                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}{}最多只凑得出 {with_fallback} 份：写入会失败。",
+                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}{}最多只凑得出 {with_fallback} 份：写入会失败。{hint}",
                 if fallback.is_some() {
                     "再加上备用存储位置"
                 } else {
@@ -1857,7 +1896,7 @@ pub fn warnings(
         out.push(Warning {
             code: "min_copies_needs_fallback",
             text: format!(
-                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}最多只凑得出 {} 份，缺的要靠备用存储位置补：这些副本会一直留在备用存储位置上。",
+                "保底 {need} 份（{counted}），而按现在的存储位置，{planned_by}最多只凑得出 {} 份，缺的要靠备用存储位置补：这些副本会一直留在备用存储位置上。{durable_hint}",
                 targets.reachable
             ),
         });
@@ -1865,7 +1904,7 @@ pub fn warnings(
         out.push(Warning {
             code: "min_copies_needs_cache",
             text: format!(
-                "保底 {need} 份（{counted}），预期位置最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。"
+                "保底 {need} 份（{counted}），预期位置最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。{durable_hint}"
             ),
         });
     }

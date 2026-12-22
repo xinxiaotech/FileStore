@@ -351,6 +351,26 @@ impl Registry {
         Ok(new)
     }
 
+    /// 把配置里这台机器上的路径换成绝对的：之后接入它的常驻进程，当前目录和写下它的地方不一样。
+    /// 网盘里的目录之类的不动。
+    pub fn absolute(&self, driver: &str, config: Config) -> Result<Config, String> {
+        let manifest = self.get(driver).ok().and_then(|d| d.manifest);
+        let is_path = |k: &str| match &manifest {
+            Some(m) => (m.settings.iter()).any(|s| s.key == k && s.kind == Kind::Path),
+            None => k == "path",
+        };
+        let mut out = Config::new();
+        for (k, v) in &config.0 {
+            if is_path(k) && !v.is_empty() {
+                let full = std::path::absolute(v).map_err(|e| format!("{v}：{e}"))?;
+                out = out.with(k, &full.display().to_string());
+            } else {
+                out = out.with(k, v);
+            }
+        }
+        Ok(out)
+    }
+
     /// 一个存储位置的配置，给人看的：密钥的值不给出；不认识的驱动，说不准哪些是密钥，都不给出。
     pub fn shown_config(&self, driver: &str, config: &Config) -> Vec<(String, Option<String>)> {
         let builtin = builtin_drivers().iter().any(|d| d.info().name == driver);

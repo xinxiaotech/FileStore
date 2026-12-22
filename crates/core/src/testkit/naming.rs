@@ -24,6 +24,7 @@ impl World {
     fn new() -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.init_tile_size(16).unwrap();
+        super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
         let (store, _control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
         let clock = ManualClock::new(Timestamp(1_000_000));

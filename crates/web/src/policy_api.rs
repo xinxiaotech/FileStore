@@ -6,9 +6,10 @@
 //! 是读出设置时的版本号，设置在这期间被别处改过就拒绝（409），保存的总是预览过的那一份改动。
 
 use filestore_core::placement::{
-    Count, LocationInfo, LocationNames, Locations, MinCopies, ReplicaRequirementClause, Selector,
+    Count, DesiredState, LocationInfo, LocationNames, Locations, MinCopies,
+    ReplicaRequirementClause, Selector,
 };
-use filestore_core::policy_preview::{self, Preview};
+use filestore_core::policy_preview::{self, Fewer, Later, Preview};
 use filestore_core::policy_store::{
     self, ConfigChange, PolicyConfig, PolicyParts, ReadPart, RequirementId, WritePart,
 };
@@ -83,7 +84,8 @@ pub(crate) fn named_json(sel: &Selector, names: &LocationNames) -> String {
 fn matched(sel: &Selector, locs: &[LocationInfo]) -> String {
     json::array(
         locs.iter()
-            .filter(|l| sel.matches(l))
+            // 待启用的还不算。
+            .filter(|l| l.desired != DesiredState::Pending && sel.matches(l))
             .map(|l| json::string(&l.name))
             .collect(),
     )
@@ -95,6 +97,31 @@ fn tags_json(tags: &[(String, String)]) -> String {
             .map(|(k, v)| json::object(&[("key", json::string(k)), ("value", json::string(v))]))
             .collect(),
     )
+}
+
+/// 持久副本会变少的文件；没有是 null。
+pub(crate) fn fewer_json(f: Option<&Fewer>) -> String {
+    f.map_or("null".into(), |f| {
+        json::object(&[
+            ("files", f.files.to_string()),
+            ("from", f.from.to_string()),
+            ("to", f.to.to_string()),
+        ])
+    })
+}
+
+/// 现在留着、以后才移除的多余副本；没有是 null。
+pub(crate) fn later_json(l: Option<&Later>) -> String {
+    l.map_or("null".into(), |l| {
+        json::object(&[
+            ("bytes", l.bytes.to_string()),
+            (
+                "waiting",
+                json::array(l.waiting.iter().map(|n| json::string(n)).collect()),
+            ),
+            ("on_hold", l.on_hold.to_string()),
+        ])
+    })
 }
 
 /// `can_fill`：改的是副本要求时，改完的每个条目按配置凑不凑得满，按顺序；别的改动是 null。
@@ -130,29 +157,8 @@ fn preview_json(p: &Preview, can_fill: Option<&[bool]>) -> String {
                     .collect(),
             ),
         ),
-        (
-            "fewer",
-            p.fewer.as_ref().map_or("null".into(), |f| {
-                json::object(&[
-                    ("files", f.files.to_string()),
-                    ("from", f.from.to_string()),
-                    ("to", f.to.to_string()),
-                ])
-            }),
-        ),
-        (
-            "later",
-            p.later.as_ref().map_or("null".into(), |l| {
-                json::object(&[
-                    ("bytes", l.bytes.to_string()),
-                    (
-                        "waiting",
-                        json::array(l.waiting.iter().map(|n| json::string(n)).collect()),
-                    ),
-                    ("on_hold", l.on_hold.to_string()),
-                ])
-            }),
-        ),
+        ("fewer", fewer_json(p.fewer.as_ref())),
+        ("later", later_json(p.later.as_ref())),
         (
             "short",
             json::array(
@@ -195,8 +201,11 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
     let locs = svc.live.locations();
     let fallback = policy_store::fallback(&svc.meta).map_err(err)?;
     let names = LocationNames::from(locs.as_slice());
-    let (hits, unmatched) = policy_preview::binding_hits(&svc.meta, config).map_err(err)?;
-    let (on_fallback, on_fallback_bytes) = svc.layer.fallback_objects().unwrap_or_default();
+    let counted = crate::counts::binding_hits(svc, version, config);
+    let counted = counted.ok_or((500, "数不出绑定命中的文件".to_string()))?;
+    let (hits, unmatched) = &counted.value;
+    let survey = crate::counts::survey(svc);
+    let (on_fallback, on_fallback_bytes) = survey.as_ref().map_or((0, 0), |s| s.value.fallback);
     let policy = config.fs_level_policy().map_err(err)?;
     let warnings = policy_store::warnings(&policy, fallback.as_ref(), &locs)
         .iter()
@@ -267,6 +276,8 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
         ("requirements", json::array(requirements)),
         ("bindings", json::array(bindings)),
         ("fs_level", parts_json(&config.fs_level)),
+        // 各条绑定和文件系统级设置的文件数是什么时候的（毫秒）：文件很多时不是每次都现数。
+        ("files_counted_at", counted.at_ms.to_string()),
         ("fs_level_file_count", unmatched.to_string()),
         // 按标签的写在 `fallback`，点名的在 `fallback_named`；两个都是 null 就是不用。
         (
@@ -289,6 +300,11 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
             fallback
                 .as_ref()
                 .map_or("[]".into(), |sel| matched(sel, &locs)),
+        ),
+        // 下面两个数是什么时候的（毫秒）。
+        (
+            "fallback_counted_at",
+            json::opt_u64(survey.as_ref().map(|s| s.at_ms)),
         ),
         ("fallback_object_count", on_fallback.to_string()),
         ("fallback_bytes", on_fallback_bytes.to_string()),

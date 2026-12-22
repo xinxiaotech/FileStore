@@ -157,6 +157,7 @@ fn a_driver_is_enabled_tested_used_and_disabled_from_the_command_line() {
         "example-dir",
         "-c",
         &path,
+        "--enable",
     ];
     assert!(r.ok(&["driver", "list"]).contains("没有启用"));
     assert!(
@@ -217,6 +218,7 @@ fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine(
         "example-dir",
         "-c",
         &path,
+        "--enable",
     ]);
     // 程序更新了：启动时不运行它，存储位置离线，说明原因。
     let program = r.config().join("drivers/example-dir/driver.py");

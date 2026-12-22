@@ -1,10 +1,10 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
-import type { ClauseRef } from '../model/policy'
+import { losesData, type LocationPreview, type PreviewState } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
-import { clauseRefText } from './clause'
+import { PreviewPanel } from './PreviewPanel'
 import { TagsField } from './TagsField'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, NumberBox, Pending, ReserveField, Select } from './parts'
 
@@ -23,6 +23,8 @@ function Failed({ error }: { error?: string }) {
 export function TakeOfflineDialog(p: {
   l: LocationInfo
   affected?: AffectedData
+  /** 这些数是多久以前数的，例如“3 分钟前”；现数的不给。 */
+  countedAgo?: string | null
   onCancel: () => void
   onConfirm: () => void
 }) {
@@ -63,6 +65,7 @@ export function TakeOfflineDialog(p: {
       ) : (
         <Note kind="info">所有数据在别处都有副本，下线不会让任何文件读不到。</Note>
       )}
+      {p.countedAgo && <Note kind="warn">{`副本很多，这是 ${p.countedAgo}数的：那之后写入的数据不在里面。`}</Note>}
       <span className="muted">系统会停止读写它，先等进行中的操作结束；等太久会提示你，不会强行中断。</span>
       {risky && (
         <label className="check">
@@ -74,14 +77,25 @@ export function TakeOfflineDialog(p: {
   )
 }
 
+/** 上一次强制移除被拒绝：服务端给的原因，和那次确认的几个数。 */
+export interface RefusedRemoval {
+  error: string
+  lost: number
+  unreadable: number
+  quarantinedOnly: number
+}
+
 /**
- * 强制移除：没有排空就移除。要输入名称；它还有唯一副本时再确认一次。
- * affected 是唯一副本在这里的数据（和下线前的检查一样按目录或文件列出），移除后读不到；后端还没有时不给，列表处标“未实现”。
+ * 强制移除：没有排空就移除。先看过会读不到哪些数据，输入名称；有数据会读不到时再确认一次。
+ * 没有算出来、或者算好之后情况变了，都不能移除：说不出会丢失什么时不让人确认。
+ * refused：确认之后被拒绝（多半是预览之后会读不到的数据变了），这时重新算，看过新的再确认。
  */
-export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData; onCancel: () => void; onConfirm: () => void }) {
+export function ForceRemoveDialog(p: PreviewProps & { l: LocationInfo; refused?: RefusedRemoval; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
-  const [ok, setOk] = useState(false)
-  const unique = p.l.uniqueBytes > 0
+  // 勾的是哪一次的数字：重新算出来的要重新勾。
+  const [okFor, setOkFor] = useState<LocationPreview | null>(null)
+  const plan = p.preview.at === 'ready' && !p.preview.stale ? p.preview.preview : null
+  const loses = plan != null && losesData(plan)
   return (
     <Dialog
       title={`强制移除“${p.l.name}”`}
@@ -89,30 +103,15 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn danger-fill" disabled={typed !== p.l.name || (unique && !ok)} onClick={p.onConfirm}>
+          <button type="button" className="btn danger-fill" disabled={plan == null || typed !== p.l.name || (loses && okFor !== plan) || p.busy} onClick={p.onConfirm}>
             强制移除
           </button>
         </>
       }
     >
-      {unique ? (
-        <Note kind="bad">
-          它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
-          <b>{p.l.uniqueFileCount == null ? '这些数据涉及的文件' : `${p.l.uniqueFileCount.toLocaleString()} 个文件`}</b>在 FileStore 里将永久读不到。
-        </Note>
-      ) : (
-        <Note kind="warn">
-          它没有排空。这里没有唯一副本，强制移除不会让文件读不到；系统不再管理它，存储位置里的文件不会被删除。
-        </Note>
-      )}
-      {unique && p.affected == null && <div><Pending state="未实现">按目录或文件列出读不到的数据</Pending></div>}
-      {p.affected != null && p.affected.length > 0 && (
-        <table style={{ minWidth: 0 }}>
-          <thead><tr><th>读不到的数据</th><th>文件</th><th>字节</th></tr></thead>
-          <tbody>{p.affected.map((a) => <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>)}</tbody>
-        </table>
-      )}
-      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐${namedByRequirement(p.l) ? '；点名它的条目只在它点名的别的存储位置里补' : ''}。`}</span>}
+      <span>系统不再管理它，里面的文件不会被删除。</span>
+      {p.refused && <Note kind="bad"><b>刚才没有移除：</b>{refusedText(p.refused, p.preview)}</Note>}
+      <PreviewPanel state={p.preview} kind="remove" onAgain={p.onAgain} onStop={p.onStop} />
       {(p.l.quarantinedCount ?? 0) > 0 && <span className="muted">{`这里还有 ${p.l.quarantinedCount!.toLocaleString()} 份被隔离的副本：它们的记录一并丢掉，文件留在存储位置里。`}</span>}
       {(p.l.namedBy?.length ?? 0) > 0 && (
         <Note kind="warn">
@@ -124,14 +123,26 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
         <span>输入名称确认</span>
         <input type="text" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={p.l.name} />
       </label>
-      {unique && (
+      {loses && (
         <label className="check">
-          <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
-          <span>我明白这些数据将无法从 FileStore 找回</span>
+          <input type="checkbox" checked={okFor === plan} onChange={(e) => setOkFor(e.target.checked ? plan : null)} />
+          <span>我看过了，知道这些数据会读不到</span>
         </label>
       )}
     </Dialog>
   )
+}
+
+/** 被拒绝的原因：重新算出来真的变多了就直接说从多少变成多少，别的原因照服务端说的。 */
+function refusedText(r: RefusedRemoval, now: PreviewState): string {
+  if (now.at === 'computing') return '正在重新算会读不到哪些数据。'
+  if (now.at === 'ready') {
+    const { lost, unreadable, quarantinedOnly } = now.preview
+    const grew = (what: string, from: number, to: number) => (to > from ? `${what}的从 ${from.toLocaleString()} 个 object 变成了 ${to.toLocaleString()} 个` : '')
+    const more = [grew('永久读不到', r.lost, lost.count), grew('暂时读不到', r.unreadable, unreadable.count), grew('不能再从这里恢复', r.quarantinedOnly, quarantinedOnly.count)].filter(Boolean)
+    if (more.length > 0) return `你确认之后情况变了，${more.join('，')}。看过下面的数字，再决定要不要移除。`
+  }
+  return r.error
 }
 
 /** 强制移除之后，点名它的设置会怎样：副本要求的条目和备用存储位置不一样。 */
@@ -174,15 +185,14 @@ export function RenameLocationDialog(p: { l: LocationInfo; busy?: boolean; error
 }
 
 /**
- * 编辑存储位置标签。affected：按改后的标签，匹配会变的条目，由调用方按当前输入算出，没有变化就是空；
- * 后端还没有这个预览时不给，这时在那里标“未实现”。plan：由此要搬的数据，
- * 'computing' 表示还在算，null 表示匹配变了但不用搬数据。会引起迁移的改动先给出计划再保存。
- * busy：正在保存；error：上一次保存没成功的原因。
+ * 编辑存储位置标签。按改后的标签挑存储位置，已有的数据可能要搬，所以先预览再保存。
+ * preview：按现在填的标签算的预览；没有改、或者填的还写不进去时为 null。
+ * unchanged：和原来一样，没有可保存的。busy：正在保存；error：上一次保存没成功的原因。
  */
-export function EditLocationTagsDialog(p: {
+export function EditLocationTagsDialog(p: Omit<PreviewProps, 'preview'> & {
   l: LocationInfo
-  affected?: string[]
-  plan?: { objectCount: number; bytes: number; moves: string[] } | null | 'computing'
+  preview: PreviewState | null
+  unchanged?: boolean
   busy?: boolean
   error?: string
   onTags?: (tags: Tag[]) => void
@@ -190,34 +200,16 @@ export function EditLocationTagsDialog(p: {
   onSave: (tags: Tag[]) => void
 }) {
   const [tags, setTags] = useState(tagRows(p.l.tags))
-  const changed = (p.affected?.length ?? 0) > 0
-  const moving = changed && p.plan != null && p.plan !== 'computing'
+  const plan = p.preview?.at === 'ready' ? p.preview.preview : null
+  const moving = plan != null && plan.copy.count + plan.reclaim.count > 0
   return (
     <Dialog
       title={`编辑“${p.l.name}”的标签`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={(changed && p.plan === 'computing') || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.unchanged || p.preview?.at === 'computing' || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
     >
       <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
       <Failed error={p.error} />
-      {p.affected == null && (
-        <div className="muted">
-          保存后立即生效。放置策略按标签挑存储位置：匹配变了的话，已有的数据会按新的匹配搬动。{' '}
-          <Pending state="未实现">保存前预览哪些条目的匹配会变、要搬多少数据</Pending>
-        </div>
-      )}
-      {changed && (
-        <Note kind="warn">
-          <b>这些条目匹配到的存储位置会变：</b>
-          <br />
-          {p.affected!.join('；')}
-          <br />
-          {p.plan === 'computing'
-            ? '正在算要搬的数据…'
-            : p.plan == null
-              ? '不用搬数据。'
-              : `已有的数据会按新的匹配搬动：${p.plan.objectCount.toLocaleString()} 个 object，${size(p.plan.bytes)}，${p.plan.moves.join('；')}。`}
-        </Note>
-      )}
+      {p.preview ? <PreviewPanel state={p.preview} kind="tags" onAgain={p.onAgain} onStop={p.onStop} /> : <span className="muted">放置策略按标签挑存储位置：改了标签，已有的数据可能要搬，保存之前会先说明。</span>}
       <LocationTagTips />
     </Dialog>
   )
@@ -225,35 +217,31 @@ export function EditLocationTagsDialog(p: {
 
 /**
  * 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。
- * enablesNow：没有最后一步（见 AddLocationDialog），那一步的地方标“未实现”。
+ * firstData：文件系统里还没有数据，添加完就启用，没有第四步。
  */
-function AddSteps({ current, enablesNow }: { current: number; enablesNow?: boolean }) {
+function AddSteps({ current, firstData }: { current: number; firstData?: boolean }) {
   return (
     <ol className="row steps" style={{ gap: 6 }}>
-      {['选驱动', '配置', '名称与标签', '启用'].map((s, i) => (
+      {['选驱动', '配置', '名称与标签', ...(firstData ? [] : ['启用'])].map((s, i) => (
         <li key={s} aria-current={i === current ? 'step' : undefined}>
-          {enablesNow && i === 3 ? <Pending state="未实现">④ 启用前预览</Pending> : <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>}
+          <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>
         </li>
       ))}
     </ol>
   )
 }
 
-/** 添加存储位置对话框右上角的标记：添加后处于什么期望状态。 */
-const addTag = (enablesNow?: boolean) => (enablesNow ? <Chip kind="info">添加后立即启用</Chip> : <Chip kind="mute">待启用</Chip>)
-
 /**
  * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
  * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。
- * enablesNow：后端还没有“待启用”和启用前预览时为真，添加完立即启用；对话框里照实说，最后一步标“未实现”。
- * busy：正在检查填的配置；error：这一步没通过的原因。
+ * firstData：文件系统里还没有数据，见 NameTagsDialog。busy：正在检查填的配置；error：这一步没通过的原因。
  */
 export function AddLocationDialog(p: {
   drivers: { value: string; label: string }[]
   initialDriver?: string
   initialDir?: string
   systemDisk?: boolean
-  enablesNow?: boolean
+  firstData?: boolean
   busy?: boolean
   error?: string
   onDir?: (dir: string) => void
@@ -267,10 +255,9 @@ export function AddLocationDialog(p: {
   return (
     <Dialog
       title="添加存储位置"
-      tag={addTag(p.enablesNow)}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
-      <AddSteps current={0} enablesNow={p.enablesNow} />
+      <AddSteps current={0} firstData={p.firstData} />
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <div>
         <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
@@ -290,13 +277,13 @@ export function AddLocationDialog(p: {
 
 /**
  * 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。
- * enablesNow：没有后面的启用前预览（见 AddLocationDialog），这一步就是最后一步，按钮写“添加并启用”。
+ * 添加之后是待启用，接着预览启用会复制什么：没有要复制的就直接启用，有的下一步再问；firstData：文件系统里还没有数据，没有什么可预览的，这一步就是最后一步，按钮写“添加并启用”。
  * busy：正在添加；error：没添加成的原因。回上一步时带上已经填的，回来接着填。
  */
 export function NameTagsDialog(p: {
   suggestedName: string
   suggestedTags: Tag[]
-  enablesNow?: boolean
+  firstData?: boolean
   busy?: boolean
   error?: string
   onCancel: () => void
@@ -308,120 +295,104 @@ export function NameTagsDialog(p: {
   return (
     <Dialog
       title="添加存储位置"
-      tag={addTag(p.enablesNow)}
-      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.enablesNow ? (p.busy ? '正在添加…' : '添加并启用') : '下一步'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.busy ? '正在添加…' : p.firstData ? '添加并启用' : '添加'}</button></>}
     >
-      <AddSteps current={2} enablesNow={p.enablesNow} />
+      <AddSteps current={2} firstData={p.firstData} />
       <Field label="名称" value={name} onChange={setName} />
       <TagsField label="存储位置标签" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Failed error={p.error} />
-      {p.enablesNow && <Note kind="warn">添加后这个存储位置<b>立即启用</b>，开始接收新数据；有副本要求匹配到它时，也会马上开始向它复制已有的数据。先添加为“待启用”、启用前预览要复制多少数据，还没有实现。</Note>}
+      {!p.firstData && <span className="muted">添加之后先看启用会不会往这里复制已有的数据：没有要复制的就直接启用，有的话先告诉你要复制多少，由你决定。</span>}
       <LocationTagTips />
     </Dialog>
   )
 }
 
-/** 启用前预览：会向它复制多少数据，用户确认后才生效。 */
-export function EnablePreviewDialog(p: {
-  l: LocationInfo
-  rows: { ref: ClauseRef; objectCount: number; bytes: number }[]
-  sources: string
-  estimate: string
-  onCancel: () => void
-  /** limit：复制时限速，不占满带宽。 */
-  onConfirm: (v: { limit: boolean }) => void
-}) {
-  const [limit, setLimit] = useState(true)
-  const objects = p.rows.reduce((a, r) => a + r.objectCount, 0)
-  const bytes = p.rows.reduce((a, r) => a + r.bytes, 0)
+/** 对话框里的预览：算到哪里了，重新算，不等了。 */
+export interface PreviewProps {
+  preview: PreviewState
+  onAgain: () => void
+  onStop: () => void
+}
+
+/**
+ * 启用前预览：会向它复制多少数据，确认后才启用。
+ * adding：添加存储位置的最后一步，这时它已经添加好了，不启用就留在待启用。
+ * auto：算出来没有要复制的、也没有要提醒的时，调用方直接启用，算的时候先说明。
+ * warning：前面的步骤里没有做成的事（例如标签没有设上）。busy：正在启用；error：没启用成的原因。
+ */
+export function EnablePreviewDialog(p: PreviewProps & { name: string; adding?: boolean; auto?: boolean; warning?: string; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
-      title="启用前预览"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onConfirm({ limit })}>确认并启用</button></>}
+      title={p.adding ? '添加存储位置' : `启用“${p.name}”`}
+      foot={<>{btnCancel(p.adding ? '以后再启用' : '取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy || p.preview.at === 'computing'} onClick={p.onConfirm}>启用</button></>}
     >
-      <span className="muted">启用“{p.l.name}”后，这些副本要求会向它复制数据：</span>
-      <table style={{ minWidth: 0 }}>
-        <thead><tr><th>副本要求</th><th>object</th><th>数据量</th></tr></thead>
-        <tbody>{p.rows.map((r) => <tr key={clauseRefText(r.ref)}><td>{clauseRefText(r.ref)}</td><td>{r.objectCount.toLocaleString()}</td><td>{size(r.bytes)}</td></tr>)}</tbody>
-      </table>
-      <Kv label={70} rows={[['合计', <b key="t">{objects.toLocaleString()} 个 object · {size(bytes)}</b>], ['来源', p.sources], ['预计耗时', <span className="muted" key="e">{p.estimate}</span>]]} />
-      <Check label="复制期间限速到 80 MiB/s" checked={limit} onChange={setLimit} hint={<Pending state="待设计">后台任务的限速</Pending>} />
+      {p.adding && <AddSteps current={3} />}
+      {p.adding && <span>“{p.name}”已经添加。启用之前，系统不往那里放任何数据。{p.auto && p.preview.at === 'computing' && '没有要复制的数据的话，算完就直接启用。'}</span>}
+      {p.warning && <Note kind="warn">{p.warning}</Note>}
+      <PreviewPanel state={p.preview} kind="enable" onAgain={p.onAgain} onStop={p.onStop} />
+      <Failed error={p.error} />
     </Dialog>
   )
 }
 
 /**
- * 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。
- * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
- * fallback：文件系统设置的备用存储位置（选择器的写法，或者点名的存储位置的名字）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
+ * 排空：开始之前先说清搬到哪里、什么搬不走。有搬不走的仍然可以开始：能搬的先搬，排空保持未完成。
+ * fallback：文件系统设置的备用存储位置（选择器的写法，或者点名的存储位置的名字）；设置了、这里又有副本时问这次排空可不可以用它，默认可以；没有设置或没有副本时不问。
  * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
- * policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
+ * policyLoading：还在读放置策略，不知道要不要问，这时还不能开始。policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
+ * allowFallback、onFallback：这次排空可不可以用备用存储位置；改了要重新预览，所以由调用方拿着。
  * 还有设置点名它（l.namedBy）时先说明：用作预期位置的副本要求没有别的存储位置可选时排空完不成；onOpenPolicy 到放置策略页。
- * onConfirm 收到的是这次排空可不可以用备用存储位置（不问时是 true）。
  */
-export function DrainDialog(p: {
+export function DrainDialog(p: PreviewProps & {
   l: LocationInfo
-  targets?: { name: string; objectCount: number | null; text: string }[]
-  problem: string | null
   fallback: string | null
   fallbackMatched?: string[]
+  policyLoading?: boolean
   policyError?: string | null
+  allowFallback: boolean
+  onFallback: (allow: boolean) => void
   onOpenPolicy: () => void
   onCancel: () => void
-  onConfirm: (allowFallback: boolean) => void
+  onConfirm: () => void
 }) {
-  const [allowFallback, setAllowFallback] = useState(true)
   const hasReplicas = p.l.objectCount > 0
   const unknown = p.policyError != null
   const ask = hasReplicas && (p.fallback != null || unknown)
-  const useFallback = !ask || allowFallback
   const matched = p.fallbackMatched?.filter((n) => n !== p.l.name)
-  const where = p.fallback == null
-    ? '设置了备用存储位置时，保底份数需要、别处放不下的副本放到那里'
-    : `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。保底份数需要、别处放不下的副本放到那里`
+  const plan = p.preview.at === 'ready' ? p.preview.preview : null
+  const partly = plan != null && plan.stuck.length > 0 && plan.copy.count + plan.reclaim.count > 0
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
-      tag={p.targets ? <Chip kind="info">预览</Chip> : undefined}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onConfirm(useFallback)}>{p.problem ? '先搬能搬的' : '开始排空'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.preview.at === 'computing' || p.policyLoading} onClick={p.onConfirm}>{partly ? '先搬能搬的' : '开始排空'}</button></>}
     >
-      {p.targets ? (
-        <table style={{ minWidth: 0 }}>
-          <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
-          <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
-        </table>
-      ) : (
-        <>
-          <div>
-            {p.l.objectCount > 0
-              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置{p.l.observed === 'offline' ? '' : '；搬完之前照常可读'}。</>
-              : `这里现在没有副本，不用搬数据。排空后不再往这里放新数据${p.l.namedBy?.length ? '' : '，可以移除'}。`}
-          </div>
-          {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null && !unknown ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
-          {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
-        </>
-      )}
+      <span>
+        {hasReplicas
+          ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 份副本</b>按放置策略搬到别处。</>
+          : `排空后不再往这里放新数据${p.l.namedBy?.length ? '' : '，可以移除'}。`}
+      </span>
       {drainOfflineText(p.l) && <Note kind="warn">{drainOfflineText(p.l)}</Note>}
-      {(p.l.namedBy?.length ?? 0) > 0 && (
-        <Note kind="warn">
-          <b>点名它的设置：</b>{p.l.namedBy!.join('、')}。{hasReplicas && namedByRequirement(p.l) ? '其中用作预期位置的副本要求，没有别的存储位置可选时，这里的副本搬不走：到放置策略页换成或加上别的存储位置，排空才能完成。移除之前也要先改掉它们。' : '移除之前要先到放置策略页改掉它们。'}
-          <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onOpenPolicy}>到放置策略页</button></div>
-        </Note>
-      )}
+      <PreviewPanel state={p.preview} kind="drain" noFallback={ask && !p.allowFallback} onAgain={p.onAgain} onStop={p.onStop} />
+      {p.policyLoading && hasReplicas && <span className="muted" role="status">正在看有没有设置备用存储位置…</span>}
       {ask && unknown && <Note kind="warn">读不到放置策略，不知道有没有设置备用存储位置：{p.policyError}。下面这一项照样记下，设置了备用存储位置时按它做。</Note>}
       {ask && (
         <Check
           label="保底份数需要、别处放不下的副本放到备用存储位置"
-          checked={allowFallback}
-          onChange={setAllowFallback}
-          hint={allowFallback
-            ? `${where}，那里放得下（在线、有空间）时，这部分不挡着排空完成；预期位置之后能放下时，它们从备用存储位置上淘汰。保底份数不缺的副本不放过去。`
-            : `这样的副本留在“${p.l.name}”上，排空不会完成，它一直停在排空中，也不能移除。`}
+          checked={p.allowFallback}
+          onChange={p.onFallback}
+          hint={!p.allowFallback
+            ? '不勾：这样的副本留在这里，排空不会完成，也不能移除它。'
+            : p.fallback != null && `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。`}
         />
       )}
-      {ask && allowFallback && matched?.length === 0 && <Note kind="warn">现在没有别的存储位置符合 {p.fallback}，这样的副本放不下，会留在“{p.l.name}”上，排空不会完成。</Note>}
-      {p.problem && <Note kind="warn"><b>有一部分现在搬不了：</b>{p.problem}<br />可以先开始，能搬的先搬。这部分搬走之前排空不会完成，“{p.l.name}”会一直停在排空中，也不能移除。</Note>}
-      <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
+      {ask && p.allowFallback && matched?.length === 0 && <Note kind="warn">现在没有别的存储位置符合 {p.fallback}，这样的副本会留在这里，排空不会完成。</Note>}
+      {(p.l.namedBy?.length ?? 0) > 0 && (
+        <Note kind="warn">
+          <b>点名它的设置：</b>{p.l.namedBy!.join('、')}。{hasReplicas && namedByRequirement(p.l) ? '到放置策略页换成或加上别的存储位置，不然只能放在这里的搬不走；移除之前也要先改掉它们。' : '移除之前要先到放置策略页改掉它们。'}
+          <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onOpenPolicy}>到放置策略页</button></div>
+        </Note>
+      )}
+      {hasReplicas && <span className="muted">{p.l.observed === 'offline' ? '' : '搬完之前照常可读。'}可以随时取消排空，已经搬走的不会搬回。</span>}
     </Dialog>
   )
 }

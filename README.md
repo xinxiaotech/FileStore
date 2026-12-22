@@ -45,7 +45,7 @@ WebDAV 默认不开。需要时用 `filestore serve --webdav` 启动，它就在
 
 ```sh
 filestore fs create
-filestore location add disk1 --driver local-dir -c path=/mnt/disk1
+filestore location add disk1 --driver local-dir -c path=/mnt/disk1 --enable   # 不带 --enable 时先停在“待启用”
 filestore file put /a.txt            # 从标准输入写入，或用 --file 指定本地文件
 filestore mount /mnt/filestore       # 挂载成普通目录（挂载点是一个空目录）
 filestore fs policy --copies 2       # 每个 object 存两份
@@ -76,7 +76,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
    ```sh
    filestore driver test rclone -c remote=我的远端 -c path=filestore
-   filestore location add cloud --driver rclone -c remote=我的远端 -c path=filestore
+   filestore location add cloud --driver rclone -c remote=我的远端 -c path=filestore --enable
    ```
 
    对象存储的 `path` 要带上桶名，例如 `我的桶/filestore`。

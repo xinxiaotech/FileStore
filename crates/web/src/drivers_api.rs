@@ -188,7 +188,7 @@ pub(crate) fn disable(svc: &Services, req: &Request) -> R {
         return Err((
             409,
             format!(
-                "存储位置 {} 在用驱动 {id}，没有停用；先把它们下线",
+                "存储位置 {} 在用驱动 {id}，没有停用；先把它们下线，还没有启用的移除",
                 users.join("、")
             ),
         ));

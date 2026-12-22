@@ -247,8 +247,8 @@ pub(crate) fn list(svc: &Services) -> R {
                 filestore_core::placement::Count::N(n) => n,
                 _ => 1,
             });
-        let v = locations::overview(&svc.meta, copies).map_err(|e| (500, e.to_string()))?;
-        v.under_replicated_count.to_string()
+        let survey = crate::counts::survey(svc).ok_or_else(crate::uncounted)?;
+        survey.value.short_of(copies).to_string()
     } else {
         "null".into()
     };

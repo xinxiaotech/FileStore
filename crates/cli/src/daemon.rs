@@ -112,7 +112,7 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
             BlobCommand::List | BlobCommand::Length { .. } | BlobCommand::Read { .. },
         ) => false,
         Command::Blob(_) => true,
-        Command::Location(LocationCommand::Remove { .. }) => true,
+        Command::Location(LocationCommand::Remove { dry_run, .. }) => !dry_run,
         // 解除恢复保护只改一个设置，运行中的常驻进程每次都重新读它。
         Command::Maintain(
             MaintainCommand::Status
@@ -161,6 +161,8 @@ impl Daemon {
     fn begin_stop(&self) {
         self.tasks.cancel_all();
         self.maintainer.request_stop();
+        // 迁移预览可能还在读，读完要好几秒，读着时元数据库关不上。
+        self.meta.stop_reading();
         self.live.stop_auto_online();
         // 从这里起不再释放存储位置的实例：关掉没有回应的存储位置里的文件（锁文件）也会卡住，
         // 停到一半、最后的话还没说就动不了了。留给系统在进程退出时关。
@@ -407,7 +409,7 @@ pub(crate) fn start_daemon(
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta, events, live) = (
+        let (fs, layer, mounts, tasks, meta, events, live, drivers) = (
             fs.clone(),
             o.layer.clone(),
             mounts.clone(),
@@ -415,9 +417,13 @@ pub(crate) fn start_daemon(
             o.meta.clone(),
             events.clone(),
             o.live.clone(),
+            o.drivers.clone(),
         );
         Arc::new(
-            move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
+            move |args: Vec<String>,
+                  stdin: &mut dyn Read,
+                  out: &mut dyn Write,
+                  client: &remote::Client<'_>| {
                 let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
                     .map_err(|e| e.to_string())?;
                 let mut io = files::Io { stdin, out };
@@ -525,6 +531,22 @@ pub(crate) fn start_daemon(
                         );
                         Ok(())
                     }
+                    // 命令行那一侧只转来预览，改是它自己改元数据库里的记录。
+                    Command::Location(
+                        c @ (LocationCommand::Set { dry_run: true, .. }
+                        | LocationCommand::Remove { dry_run: true, .. }),
+                    ) => {
+                        // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
+                        live.attach_added(&layer, &drivers);
+                        live.invalidate();
+                        // 读完（空的）标准输入，之后才看得出命令行还在不在。
+                        let _ = std::io::copy(io.stdin, &mut std::io::sink());
+                        let mut told = crate::commands::told_now_and_then(|t| client.note(&t));
+                        crate::commands::preview_location(&layer, &c, io.out, &mut |at| {
+                            told(at);
+                            !client.gone()
+                        })
+                    }
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)
                     }
@@ -593,6 +615,7 @@ pub(crate) fn start_daemon(
         o.layer.clone(),
         {
             let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
+            let added = events.clone();
             let drivers = o.drivers;
             let recovered: Arc<dyn Fn(AutoEvent) + Send + Sync> = {
                 let log = events.clone();
@@ -616,6 +639,12 @@ pub(crate) fn start_daemon(
             move || {
                 live.release_taken_offline(&layer);
                 live.check_released();
+                // 命令行在别的进程里添加的：接入它们，不用重新启动。
+                for name in live.attach_added(&layer, &drivers) {
+                    let line = format!("接入了新添加的存储位置 {name}");
+                    eprintln!("{line}");
+                    added.push(line);
+                }
                 // 意外离线的又能访问够久了，自动恢复。
                 live.auto_online(&layer, &drivers, std::time::Instant::now(), &recovered);
                 note(&live);
@@ -688,6 +717,8 @@ pub(crate) fn start_daemon(
                 db_check: Default::default(),
                 tasks: tasks.clone(),
                 apply_plans: Default::default(),
+                location_previews: Default::default(),
+                counts: Default::default(),
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
@@ -741,6 +772,8 @@ mod tests {
             let config = Config::new().with("name", name);
             filestore_core::locations::add(&meta, &drivers, &SystemClock, name, "memory", config)
                 .unwrap();
+            let enabled = filestore_core::placement::DesiredState::Enabled;
+            filestore_core::locations::set_desired(&meta, name, enabled).unwrap();
         }
         drop(meta);
         let o = open_with(&Some(db), Need::Daemon, Arc::new(drivers)).unwrap();

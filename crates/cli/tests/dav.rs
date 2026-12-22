@@ -100,6 +100,7 @@ fn setup() -> (tempfile::TempDir, std::path::PathBuf) {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",

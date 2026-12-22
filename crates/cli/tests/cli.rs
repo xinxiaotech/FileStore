@@ -54,6 +54,7 @@ fn create_add_location_write_read_across_processes() {
         &[
             "location",
             "add",
+            "--enable",
             "disk1",
             "--driver",
             "local-dir",
@@ -117,14 +118,32 @@ fn clear_errors_for_common_mistakes() {
     let cfg = format!("path={}", disk.display());
     ok(
         &db,
-        &["location", "add", "a", "--driver", "local-dir", "-c", &cfg],
+        &[
+            "location",
+            "add",
+            "--enable",
+            "a",
+            "--driver",
+            "local-dir",
+            "-c",
+            &cfg,
+        ],
         None,
     );
     let other = dir.path().join("other.db");
     create_fs(&other, &[]);
     let out = run(
         &other,
-        &["location", "add", "b", "--driver", "local-dir", "-c", &cfg],
+        &[
+            "location",
+            "add",
+            "--enable",
+            "b",
+            "--driver",
+            "local-dir",
+            "-c",
+            &cfg,
+        ],
         None,
     );
     assert!(!out.status.success());
@@ -168,6 +187,7 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
             &[
                 "location",
                 "add",
+                "--enable",
                 &name,
                 "--driver",
                 "local-dir",
@@ -257,6 +277,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
         let add = [
             "location",
             "add",
+            "--enable",
             &name,
             "--driver",
             "local-dir",
@@ -451,6 +472,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
             &[
                 "location",
                 "add",
+                "--enable",
                 &format!("d{i}"),
                 "--driver",
                 "local-dir",
@@ -613,6 +635,7 @@ fn files_and_directories_by_path() {
         &[
             "location",
             "add",
+            "--enable",
             "d",
             "--driver",
             "local-dir",
@@ -705,6 +728,7 @@ fn backup_and_restore_round_trip() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -782,7 +806,16 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
         let p = format!("path={}", dir.path().join(n).display());
         ok(
             &db,
-            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            &[
+                "location",
+                "add",
+                "--enable",
+                n,
+                "--driver",
+                "local-dir",
+                "-c",
+                &p,
+            ],
             None,
         );
     }
@@ -873,7 +906,14 @@ fn a_drain_names_the_storage_location_it_waits_for() {
     for i in 0..3 {
         std::fs::create_dir(disk(i)).unwrap();
         let (name, path) = (format!("d{i}"), format!("path={}", disk(i).display()));
-        let add = ["location", "add", &name, "--driver", "local-dir"];
+        let add = [
+            "location",
+            "add",
+            "--enable",
+            &name,
+            "--driver",
+            "local-dir",
+        ];
         ok(&db, &[&add[..], &["-c", &path]].concat(), None);
     }
     ok(&db, &["fs", "policy", "--copies", "2"], None);
@@ -900,6 +940,146 @@ fn a_drain_names_the_storage_location_it_waits_for() {
 }
 
 #[test]
+fn an_added_location_takes_nothing_until_it_is_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let add = |name: &str, flags: &[&str]| {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        let cfg = format!("path={}", disk.display());
+        let mut args = vec!["location", "add", name, "--driver", "local-dir", "-c", &cfg];
+        args.extend(flags);
+        ok(&db, &args, None)
+    };
+    let said = add("a", &[]);
+    assert!(said.contains("待启用") && said.contains("location set a --desired enabled"));
+    assert!(ok(&db, &["location", "list"], None).contains("pending"));
+    // 只有待启用的存储位置：写不进去，说出为什么。
+    let out = run(&db, &["file", "put", "/x"], Some(b"hello"));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("a 还没有启用"), "{err}");
+    let desired = |name: &str, d: &str| run(&db, &["location", "set", name, "--desired", d], None);
+    assert!(!desired("a", "drained").status.success());
+    assert!(desired("a", "enabled").status.success());
+    assert!(!desired("a", "pending").status.success());
+    ok(&db, &["file", "put", "/x"], Some(b"hello"));
+    assert!(!add("b", &["--enable"]).contains("待启用"));
+    // 要三份、只启用了两个：待启用的不接收，启用之后调和才往那里补。
+    add("c", &[]);
+    ok(&db, &["fs", "policy", "--copies", "3"], None);
+    ok(&db, &["maintain", "reconcile"], None);
+    let count = |name: &str| count_objects(&dir.path().join(name));
+    assert_eq!((count("a"), count("b"), count("c")), (1, 1, 0));
+    assert!(desired("c", "enabled").status.success());
+    ok(&db, &["maintain", "reconcile"], None);
+    assert_eq!(count("c"), 1);
+    // 没启用过的直接就能移除。
+    add("d", &[]);
+    ok(&db, &["location", "remove", "d"], None);
+}
+
+#[test]
+fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    // 盘很小也能跑：不保留空间。
+    ok(&db, &["fs", "reserve", "0"], None);
+    for n in ["a", "b"] {
+        let disk = dir.path().join(n);
+        std::fs::create_dir(&disk).unwrap();
+        let p = format!("path={}", disk.display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    let set = |args: &[&str]| ok(&db, &[&["location", "set"], args].concat(), None);
+    set(&["a", "--desired", "enabled"]);
+    ok(&db, &["file", "mkdir", "/相册"], None);
+    ok(&db, &["file", "put", "/相册/一.jpg"], Some(b"hello"));
+
+    // 要两份：启用 b 会从 a 复制一份过去。
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    let state = || ok(&db, &["location", "list"], None);
+    let was = state();
+    let p = set(&["b", "--tag", "disk=b", "--desired", "enabled", "--dry-run"]);
+    assert!(
+        p.contains("预计复制 1 份副本（5 B）：a → b 1 份副本（5 B）"),
+        "{p}"
+    );
+    assert_eq!(state(), was, "--dry-run 什么都不改");
+    assert_eq!(
+        set(&["b", "--tag", "disk=b", "--desired", "enabled"]),
+        p,
+        "真改之前说的一样"
+    );
+    assert_ne!(state(), was);
+    ok(&db, &["maintain", "reconcile"], None);
+
+    // 排空：别处凑不满两份，搬不走，说出原因。
+    let p = set(&["a", "--desired", "drained", "--dry-run"]);
+    assert!(
+        p.contains("搬不走、留在这里 1 份副本") && p.contains("符合条件的存储位置不够"),
+        "{p}"
+    );
+    assert!(p.contains("1 个文件会算作未达成"), "{p}");
+    assert!(!p.contains("副本会少于"), "一份也没有少：{p}");
+    // 强制移除：别处有好的副本时不丢；只剩这里的一份时列出文件。
+    let remove = ["location", "remove", "a", "--force", "--dry-run"];
+    let p = ok(&db, &remove, None);
+    assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    ok(&db, &["location", "remove", "b", "--force"], None);
+    let p = ok(&db, &remove, None);
+    assert!(
+        p.contains("移除后读不到") && p.contains("/相册/一.jpg"),
+        "{p}"
+    );
+    assert!(state().contains("  a  "), "--dry-run 没有移除");
+    // 不引起复制的改动没有预览；待启用之外的核对和真改时一样。
+    let out = run(
+        &db,
+        &["location", "set", "a", "--desired", "offline", "--dry-run"],
+        None,
+    );
+    assert!(!out.status.success());
+    let out = run(
+        &db,
+        &["location", "set", "没有", "--clear-tags", "--dry-run"],
+        None,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("没有名为"));
+    // 算不出会读不到多少时不移除。
+    let sql = |sql: &str| {
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    };
+    sql("INSERT INTO object VALUES(x'01', 1, 1, 0, 'none', NULL, 1)");
+    let out = run(&db, &["location", "remove", "a", "--force"], None);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("没有移除 a：算不出"),
+        "{out:?}"
+    );
+    assert!(state().contains("  a  "));
+    sql("DELETE FROM object WHERE object_id=x'01'");
+    // 放置设置读不懂也照样说清丢失什么，再移除。
+    sql("UPDATE replica_requirement_clause SET selector='='");
+    let p = ok(&db, &["location", "remove", "a", "--force"], None);
+    assert!(
+        p.contains("移除后读不到")
+            && p.contains("/相册/一.jpg")
+            && p.contains("放置设置读不懂")
+            && p.contains("有 1 个 object 在别处没有好的副本"),
+        "{p}"
+    );
+    assert!(!state().contains("  a  "));
+}
+
+#[test]
 fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
@@ -910,7 +1090,16 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
         let p = format!("path={}", dir.path().join(n).display());
         ok(
             &db,
-            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            &[
+                "location",
+                "add",
+                "--enable",
+                n,
+                "--driver",
+                "local-dir",
+                "-c",
+                &p,
+            ],
             None,
         );
     };
@@ -975,7 +1164,16 @@ fn policy_is_shown_and_locations_can_be_renamed() {
         }
         ok(
             &db,
-            &["location", "add", d, "--driver", "local-dir", "-c", &p],
+            &[
+                "location",
+                "add",
+                "--enable",
+                d,
+                "--driver",
+                "local-dir",
+                "-c",
+                &p,
+            ],
             None,
         );
     }
@@ -1011,7 +1209,16 @@ fn maintain_status_points_at_what_needs_doing() {
         let p = format!("path={}", dir.path().join(n).display());
         ok(
             &db,
-            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            &[
+                "location",
+                "add",
+                "--enable",
+                n,
+                "--driver",
+                "local-dir",
+                "-c",
+                &p,
+            ],
             None,
         );
     };
@@ -1035,6 +1242,28 @@ fn maintain_status_points_at_what_needs_doing() {
     add("d2");
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("副本不足：运行 maintain reconcile"), "{s}");
+    // 只差启用：说出是哪一个，不叫人再加一个。
+    let sql = |desired: &str| {
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        let sql = format!("UPDATE location SET desired='{desired}' WHERE name='d2'");
+        meta.with(|c| Ok(c.execute_batch(&sql)?)).unwrap();
+    };
+    sql("pending");
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(
+        s.contains("补不齐：符合条件的存储位置 d2 还没有启用") && !s.contains("添加符合条件"),
+        "{s}"
+    );
+    let s = ok(
+        &db,
+        &["fs", "policy", "--min-copies", "2", "--dry-run"],
+        None,
+    );
+    assert!(
+        s.contains("写入会失败。符合条件的存储位置 d2 还没有启用"),
+        "{s}"
+    );
+    sql("enabled");
     ok(&db, &["maintain", "reconcile"], None);
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("没有待处理的事"), "{s}");
@@ -1049,7 +1278,16 @@ fn two_copies(dir: &Path) -> std::path::PathBuf {
         let p = format!("path={}", dir.join(n).display());
         ok(
             &db,
-            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            &[
+                "location",
+                "add",
+                "--enable",
+                n,
+                "--driver",
+                "local-dir",
+                "-c",
+                &p,
+            ],
             None,
         );
     }
@@ -1212,7 +1450,16 @@ fn new_entries_belong_to_the_file_system_owner() {
     let cfg = format!("path={}", disk.display());
     ok(
         &db,
-        &["location", "add", "d1", "--driver", "local-dir", "-c", &cfg],
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &cfg,
+        ],
         None,
     );
     ok(&db, &["file", "mkdir", "/d"], None);
@@ -1303,6 +1550,7 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1373,6 +1621,7 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1469,6 +1718,7 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
                 &[
                     "location",
                     "add",
+                    "--enable",
                     tier,
                     "--driver",
                     "local-dir",
@@ -1604,6 +1854,7 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1663,6 +1914,7 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     let add = [
         "location",
         "add",
+        "--enable",
         "d2",
         "--driver",
         "local-dir",
@@ -1747,6 +1999,7 @@ fn bringing_a_location_online_checks_its_identity_marker() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -1854,6 +2107,7 @@ fn a_lost_metadata_database_is_recovered_from_snapshots_on_storage_locations() {
             &[
                 "location",
                 "add",
+                "--enable",
                 &format!("d{}", i + 1),
                 "--driver",
                 "local-dir",

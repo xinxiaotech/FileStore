@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::multi_location::{Multi, copies, lid};
 use crate::data::{HoldOutcome, QuarantineReason, QuarantineSelection};
+use crate::placement::DesiredState;
 use crate::recovery::{self, Origin};
 use crate::storage::ObjectId;
 
@@ -93,7 +94,17 @@ fn a_location_that_was_not_seen_keeps_the_hold_and_its_objects_are_not_called_lo
     let h = m.layer.recovery_hold().unwrap().unwrap();
     assert_eq!(h.origin, Origin::Backup);
     assert_eq!(h.checked.as_ref().unwrap().missing, vec![lid(t)]);
-    assert!(h.describe(|_| "disk".into()).contains("disk"));
+    // 说明里叫得出名字；还没有启用的说要启用，不说接上。
+    let mut records = crate::locations::list(&m.meta).unwrap();
+    let name = format!("loc{t}（");
+    let said = h.describe(&records);
+    assert!(said.contains(&name) && said.contains("接上"), "{said}");
+    records[t].desired = DesiredState::Pending;
+    let said = h.describe(&records);
+    assert!(
+        said.contains(&format!("{name}还没有启用")) && !said.contains("接上"),
+        "{said}"
+    );
     // 接上之后再查：找回，解除。
     m.set_offline(t, false);
     let r = m.layer.check().unwrap();

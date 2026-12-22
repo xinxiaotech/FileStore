@@ -103,6 +103,8 @@ export interface LocationInfo {
   checkEverySetting?: CheckEvery | null
   /** 按生效的周期现在到期的副本：份数和大小（下一轮要读这么多，离线时等它上线）。不定期检查的、读不出来的为 null；后端还没有时不给。 */
   checkDue?: { count: number; bytes: number } | null
+  /** 份数和大小（到期的、挡着排空的也一样）是什么时候数的（毫秒）：副本很多时不是每次都现数。现数的可以不给。 */
+  countedAt?: number
   objectCount: number
   bytes: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */

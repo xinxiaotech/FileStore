@@ -456,7 +456,7 @@ fn a_draining_replica_is_not_dropped_below_min_copies_when_no_fallback_location_
     assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
-    assert_eq!(m.layer.drain_waits(lid(0)).unwrap().unplaced.0, 1);
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced.0, 1);
     m.check_consistent().unwrap();
 }
 
@@ -502,7 +502,7 @@ fn the_placement_status_lists_fallback_replicas_and_says_why() {
     );
     // 备用副本也算进保底份数，算作缓存副本补上的那一份。
     assert_eq!((s.min_copies.have, s.min_copies.cache), (2, 1));
-    assert_eq!(m.layer.fallback_objects().unwrap(), (1, 6));
+    assert_eq!(m.layer.survey().unwrap().fallback, (1, 6));
     // 存储结构里每份副本也标出来。
     let tile = m.layer.tile_detail(id, 0).unwrap();
     assert!(
@@ -520,7 +520,7 @@ fn the_placement_status_lists_fallback_replicas_and_says_why() {
     m.layer.evict_expired().unwrap();
     let s = m.layer.placement_status(id).unwrap();
     assert_eq!((s.fallback_object_count, s.fallback_reason), (0, None));
-    assert_eq!(m.layer.fallback_objects().unwrap(), (0, 0));
+    assert_eq!(m.layer.survey().unwrap().fallback, (0, 0));
 
     // 按配置就凑不够。
     m.set_policy(expected(1, 2));
@@ -661,10 +661,10 @@ fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallb
     assert_eq!(m.controls[2].object_count(), 0);
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
     assert_eq!(
-        m.layer.drain_waits(lid(0)).unwrap().unplaced,
+        m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced,
         (1, stored_size(&m))
     );
-    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().protected, (0, 0));
     m.check_consistent().unwrap();
 
     // 重新排空、这次可以用备用存储位置：复制到 2，同一轮移除 0 上那份，排空完成。
@@ -674,8 +674,11 @@ fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallb
     m.reclaim_everything();
     assert_eq!(m.controls[0].object_count(), 0);
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
-    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
-    assert_eq!(m.layer.drain_waits(lid(0)).unwrap().unplaced, (0, 0));
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().protected, (0, 0));
+    assert_eq!(
+        m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced,
+        (0, 0)
+    );
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
     m.check_consistent().unwrap();
@@ -717,7 +720,7 @@ fn a_drain_without_fallback_does_not_lean_on_a_fallback_replica_that_is_already_
     m.reclaim_everything();
     assert!(on_fallback(&m).is_empty());
     assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);
-    assert_eq!(m.layer.protected_on(lid(from)).unwrap().0, 1);
+    assert_eq!(m.layer.drain_blockers(lid(from)).unwrap().protected.0, 1);
     m.check_consistent().unwrap();
 
     // 改成可以用：放回备用存储位置，排空中的那份淘汰。
@@ -750,10 +753,10 @@ fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_when_no_fallback_i
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
     // 排空等着的就是它：预期位置放不下，不是受保护的缓存副本。
     assert_eq!(
-        m.layer.drain_waits(lid(0)).unwrap().unplaced,
+        m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced,
         (1, stored_size(&m))
     );
-    assert_eq!(m.layer.protected_on(lid(0)).unwrap(), (0, 0));
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().protected, (0, 0));
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
@@ -785,7 +788,7 @@ fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_and_min_copies_doe
             "fallback={fallback}"
         );
         assert!(on_fallback(&m).is_empty());
-        assert_eq!(m.layer.drain_waits(lid(0)).unwrap().unplaced.0, 1);
+        assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced.0, 1);
         m.check_consistent().unwrap();
     }
 }
@@ -804,13 +807,16 @@ fn a_drain_waits_for_an_unreachable_copy_elsewhere_and_says_which() {
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed), (1, 0));
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1, 2])]);
-    let waits = m.layer.drain_waits(lid(0)).unwrap();
+    let waits = m.layer.drain_blockers(lid(0)).unwrap().waits;
     assert_eq!(waits.unplaced, (0, 0));
     assert_eq!(waits.unreachable, (1, stored_size(&m)));
     assert_eq!(waits.unreachable_at, BTreeSet::from([lid(1)]));
     // 1 回来：没有挡着的了，移除，排空完成。
     m.set_offline(1, false);
-    assert_eq!(m.layer.drain_waits(lid(0)).unwrap(), Default::default());
+    assert_eq!(
+        m.layer.drain_blockers(lid(0)).unwrap().waits,
+        Default::default()
+    );
     assert_eq!(m.layer.reconcile().unwrap().removed, 1);
     m.reclaim_everything();
     assert_eq!(placed(&m), vec![BTreeSet::from([1, 2])]);
@@ -829,13 +835,13 @@ fn a_drain_tells_apart_what_is_stuck_because_it_was_named() {
     r.unwrap();
     drain(&m, 0, true);
     m.layer.reconcile().unwrap();
-    let waits = m.layer.drain_waits(lid(0)).unwrap();
+    let waits = m.layer.drain_blockers(lid(0)).unwrap().waits;
     assert_eq!((waits.unplaced.0, waits.named), (1, waits.unplaced));
     assert_eq!(waits.named_placements, [named(&[0])]);
     // 点名的里面还有别的、只是离线：是离线挡着，不说是点名的缘故。
     m.set_policy(Policy::new(named(&[0, 1])));
     m.set_offline(1, true);
-    let waits = m.layer.drain_waits(lid(0)).unwrap();
+    let waits = m.layer.drain_blockers(lid(0)).unwrap().waits;
     assert_eq!((waits.unplaced.0, waits.named), (1, (0, 0)));
     assert!(waits.named_placements.is_empty());
     m.set_offline(1, false);
@@ -853,7 +859,7 @@ fn a_drain_keeps_a_replica_that_fits_nowhere_because_of_its_size() {
     m.edit_location(2, |l| l.free = Some(stored_size(&m) - 1));
     drain(&m, 0, true);
     assert_eq!(m.layer.reconcile().unwrap().removed, 0);
-    assert_eq!(m.layer.drain_waits(lid(0)).unwrap().unplaced.0, 1);
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced.0, 1);
 }
 
 #[test]
@@ -872,10 +878,10 @@ fn a_drain_keeps_a_replica_whose_only_target_is_full() {
     m.layer.reconcile().unwrap();
     m.reclaim_everything();
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
-    assert_eq!(m.layer.drain_waits(lid(0)).unwrap().unplaced.0, 1);
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced.0, 1);
     // 2 腾出空间：不再算放不下，搬过去，排空完成。
     m.edit_location(2, |l| l.free = None);
-    assert_eq!(m.layer.drain_waits(lid(0)).unwrap().unplaced.0, 0);
+    assert_eq!(m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced.0, 0);
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed), (1, 1));
     m.reclaim_everything();
@@ -913,7 +919,7 @@ fn cancelling_a_drain_and_draining_again_with_fallback_moves_nothing_twice() {
     // 持久副本搬到另一个预期位置，排空中的那份转成受保护的缓存副本，多余的备用副本淘汰。
     assert_eq!(settle(&m, 12), (1, 1));
     assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);
-    assert_eq!(m.layer.protected_on(lid(from)).unwrap().0, 1);
+    assert_eq!(m.layer.drain_blockers(lid(from)).unwrap().protected.0, 1);
     m.edit_location(from, |l| l.desired = DesiredState::Enabled);
     assert_eq!(settle(&m, 12), (0, 0), "取消排空之后什么都不该动");
     assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);

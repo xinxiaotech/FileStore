@@ -30,6 +30,9 @@ impl Drop for Server {
     }
 }
 
+/// 没有什么会读不到时，强制移除的预览给的 `confirm`。
+const NO_LOSS: &str = "00000000000000000000000000000000";
+
 fn http(
     addr: &str,
     method: &str,
@@ -102,6 +105,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -416,6 +420,28 @@ fn browse_upload_download_delete_and_guard_rails() {
         loc.contains("\"name\":\"d2\"") && loc.contains("\"attached\":true"),
         "{loc}"
     );
+    // 添加之后是待启用，只能启用；添加时带 enable=1 的马上启用。
+    let desired = |name: &str| {
+        let (_, all) = http(&addr, "GET", "/api/locations", &[], b"");
+        let all = String::from_utf8(all).unwrap();
+        let (_, at) = all.split_once(&format!("\"name\":\"{name}\"")).unwrap();
+        let (_, d) = at.split_once("\"desired\":\"").unwrap();
+        d.split('"').next().unwrap().to_string()
+    };
+    assert_eq!(desired("d2"), "pending");
+    let set = |d: &str| {
+        let url = format!("/api/location/desired?name=d2&desired={d}");
+        http(&addr, "POST", &url, &[X], b"").0
+    };
+    assert_eq!((set("drained"), set("pending")), (400, 400));
+    assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
+    let disk3 = dir.path().join("disk3");
+    std::fs::create_dir(&disk3).unwrap();
+    let add = add.replace("d2", "d3").replace("disk2", "disk3") + "&enable=1";
+    assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
+    assert_eq!(desired("d3"), "enabled");
+    let remove = format!("/api/location/remove?name=d3&force=1&confirm={NO_LOSS}");
+    assert_eq!(http(&addr, "POST", &remove, &[X], b"").0, 200);
     // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
     assert_eq!(
         http(
@@ -720,6 +746,7 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -826,6 +853,7 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -1094,6 +1122,7 @@ fn commands_coexist_with_a_running_serve() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -1547,7 +1576,9 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let (c, out) = post("/api/location/remove?name=archive");
     assert!(c == 409 && out.contains("副本要求 both"), "{out}");
     // 强制移除：回答里说还有谁点名它，之后标成已移除，每个各一份的条目算未达成。
-    let (c, out) = post("/api/location/remove?name=archive&force=1");
+    let (c, out) = post(&format!(
+        "/api/location/remove?name=archive&force=1&confirm={NO_LOSS}"
+    ));
     assert!(
         c == 200 && out.contains("\"named_by\":[\"副本要求 both"),
         "{out}"
@@ -1760,6 +1791,7 @@ fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -1787,6 +1819,152 @@ fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
     };
     std::thread::spawn(move || for _ in lines.lines() {});
     (Server(child), addr)
+}
+
+/// 服务运行时从命令行添加、启用存储位置：不用重新启动，也不用上线，它自己接入，照要求复制过去。
+#[test]
+fn a_location_added_from_the_command_line_is_used_by_a_running_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let up = http(&addr, "POST", "/api/upload?path=/x", &[X], b"hello");
+    assert_eq!(up.0, 200);
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("新盘");
+    std::fs::create_dir(&disk).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        // 相对路径按命令行的当前目录算，不按服务的。
+        c.current_dir(dir.path()).arg("--db").arg(&db).args(args);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["fs", "policy", "--copies", "3"]);
+    let path = "path=新盘";
+    run(&["location", "add", "d3", "--driver", "local-dir", "-c", path]);
+    // 马上启用：预览已经看得到它在线。
+    let p = run(&["location", "set", "d3", "--desired", "enabled"]);
+    assert!(
+        p.contains("→ d3 1 份副本（5 B）") && !p.contains("放不了新副本"),
+        "{p}"
+    );
+    let start = std::time::Instant::now();
+    loop {
+        let (_, body) = http(&addr, "GET", "/api/location/usage?name=d3", &[], b"");
+        if String::from_utf8_lossy(&body).contains("\"replica_count\":1") {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "没有复制到新添加的存储位置"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// 服务运行时存储位置被它占着：命令行改存储位置之前的预览由它算，看得到在线和空间。
+#[test]
+fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let up = http(&addr, "POST", "/api/upload?path=/x", &[X], b"hello");
+    assert_eq!(up.0, 200);
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        let out = c.arg("--db").arg(&db).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let p = run(&["location", "set", "d1", "--desired", "drained", "--dry-run"]);
+    assert!(
+        p.contains("符合条件的存储位置不够") && !p.contains("没有接入"),
+        "{p}"
+    );
+    let p = run(&["location", "remove", "d1", "--dry-run"]);
+    assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    // 参数和没有常驻进程时一样先核对：不对的、没有可预览的都报错，不说成“不会引起复制”。
+    for (args, why) in [
+        (&["--desired", "nope"][..], "期望状态只能是"),
+        (&["--desired", "pending"], "不能改回待启用"),
+        (&["--desired", "enabled", "--no-fallback"], "--no-fallback"),
+        (&["--desired", "offline"], "--dry-run 只预览"),
+        (&["--tag", "没有等号"], "键=值"),
+        (&[], "--dry-run 只预览"),
+    ] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.arg("--db").arg(&db);
+        c.args(["location", "set", "d1", "--dry-run"]).args(args);
+        let out = c.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(why),
+            "{args:?} {out:?}"
+        );
+    }
+    // 网页接口给出同样的预览。
+    let get = |query: &str| {
+        let url = format!("/api/location/preview?name=d1&{query}");
+        let (code, body) = http(&addr, "GET", &url, &[], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let (code, p) = get("change=drain&no_fallback=1&id=t1");
+    assert_eq!(code, 200, "{p}");
+    assert!(p.contains("\"stuck\":[{\"why\":\"no_match\","), "{p}");
+    assert!(p.contains("\"below_policy_file_count\":1,"), "{p}");
+    assert!(p.contains("\"copy\":{\"count\":0,\"bytes\":0}"), "{p}");
+    let (_, p) = get("change=remove");
+    assert!(p.contains("\"lost\":{\"file_count\":0,"), "{p}");
+    assert_eq!(get("change=tags&tags=disk%3Da").0, 200);
+    for refused in ["change=x", "change=tags", "change=enable&no_fallback=1"] {
+        assert_eq!(get(refused).0, 400, "{refused}");
+    }
+    // 算完了就不再有进度，取消什么也不做。
+    let (code, body) = http(
+        &addr,
+        "GET",
+        "/api/location/preview/progress?id=t1",
+        &[],
+        b"",
+    );
+    assert_eq!((code, &body[..]), (200, &b"null"[..]));
+    let cancel = "/api/location/preview/cancel?id=t1";
+    assert_eq!(http(&addr, "GET", cancel, &[], b"").0, 405);
+    assert_eq!(http(&addr, "POST", cancel, &[X], b"").0, 200);
+    // 真改：先是同样的预览，记录由命令行自己改，运行中的服务会读到。
+    let p = run(&[
+        "location",
+        "set",
+        "d1",
+        "--clear-tags",
+        "--desired",
+        "enabled",
+    ]);
+    assert!(p.contains("不会引起数据的复制和移除"), "{p}");
+    // 强制移除 d2 之后 d1 是唯一的副本：确认的不是现在会丢失的这些就拒绝。
+    let remove = |q: &str| {
+        let url = format!("/api/location/remove?force=1&{q}");
+        http(&addr, "POST", &url, &[X], b"").0
+    };
+    // 没说看过的是哪次预览、或者写得不对，什么也不移除。
+    for q in ["", "&confirm=", "&confirm=0", "&lost=0&unreadable=0"] {
+        assert_eq!(remove(&format!("name=d2{q}")), 400, "{q}");
+    }
+    assert_eq!(remove(&format!("name=d2&confirm={NO_LOSS}")), 200);
+    let (_, p) = get("change=remove");
+    assert!(
+        p.contains("\"file_count\":1,") && p.contains("\"paths\":[\"/x\"]"),
+        "{p}"
+    );
+    let (_, confirm) = p.split_once("\"confirm\":\"").unwrap();
+    let confirm = confirm.split('"').next().unwrap();
+    assert_eq!(
+        (
+            remove(&format!("name=d1&confirm={NO_LOSS}")),
+            remove(&format!("name=d1&confirm={confirm}"))
+        ),
+        (409, 200)
+    );
 }
 
 #[test]
@@ -2035,6 +2213,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",
@@ -2050,6 +2229,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         &[
             "location",
             "add",
+            "--enable",
             "d2",
             "--driver",
             "local-dir",
@@ -2334,6 +2514,7 @@ fn file_tags_and_bindings_through_the_web_api() {
             &[
                 "location",
                 "add",
+                "--enable",
                 name,
                 "--driver",
                 "local-dir",
@@ -2565,6 +2746,7 @@ fn new_file_rules_are_set_and_applied_through_the_web_api_and_follow_uploads_and
         &[
             "location",
             "add",
+            "--enable",
             "d1",
             "--driver",
             "local-dir",

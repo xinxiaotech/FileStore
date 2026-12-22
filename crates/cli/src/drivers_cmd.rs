@@ -74,7 +74,7 @@ pub(crate) fn driver(db: &Option<PathBuf>, cmd: DriverCommand) -> Result<(), Fai
                 .collect();
             if !users.is_empty() {
                 return Err(format!(
-                    "存储位置 {} 在用驱动 {id}，没有停用。先把它们下线（filestore location set 名字 --desired offline）再停用",
+                    "存储位置 {} 在用驱动 {id}，没有停用。先把它们下线（filestore location set 名字 --desired offline；还没有启用的移除）再停用",
                     users.join("、")
                 ));
             }
@@ -82,7 +82,9 @@ pub(crate) fn driver(db: &Option<PathBuf>, cmd: DriverCommand) -> Result<(), Fai
             println!("已停用驱动 {id}，不再运行它；它的文件没有动");
             Ok(())
         }
-        DriverCommand::Test { id, config, big } => test(&id, &parse_config(&config)?, big),
+        DriverCommand::Test { id, config, big } => {
+            test(&id, &drivers().absolute(&id, parse_config(&config)?)?, big)
+        }
     }
 }
 

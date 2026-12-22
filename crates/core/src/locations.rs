@@ -1,6 +1,6 @@
 //! 存储位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入，上线和下线。
 //!
-//! 记录里带标签和期望状态（启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
+//! 记录里带标签和期望状态（待启用、启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
 //! 由接入结果和运行中的健康状况决定。接入总要核对身份标记：启动时各接入一次（下线的不接入），
 //! 之后由用户上线；不是用户下线的，又能访问之后由常驻进程自动上线（见 [`auto_online`]，每个
 //! 存储位置有一个开关）。
@@ -20,7 +20,7 @@ use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore, WeakManaged};
-use crate::storage::{Config, DriverSource, LocationId, ObjectStore, StorageError};
+use crate::storage::{Config, DriverSource, LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,7 +81,8 @@ fn decode(s: &str) -> Config {
     c
 }
 
-/// 添加存储位置：检查配置，接入，要求目录里还没有身份标记，写入标记，再记录。
+/// 添加存储位置：检查配置，接入，要求目录里还没有身份标记，写入标记，再记录。添加之后是待启用，
+/// 不接收任何数据，用 [`set_desired`] 启用。
 pub fn add(
     meta: &Meta,
     drivers: &dyn DriverSource,
@@ -133,8 +134,8 @@ pub fn add(
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
-                "INSERT INTO location(location_id, name, driver, config, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![id.0.as_slice(), name, driver, encode(&config), now],
+                "INSERT INTO location(location_id, name, driver, config, created_at, desired) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id.0.as_slice(), name, driver, encode(&config), now, desired_name(DesiredState::Pending)],
             )?;
             Ok(())
         })?;
@@ -144,7 +145,7 @@ pub fn add(
             driver: driver.into(),
             config,
             tags: Tags::new(),
-            desired: DesiredState::Enabled,
+            desired: DesiredState::Pending,
             drain_fallback: true,
             reserve: None,
             check_every: None,
@@ -241,6 +242,7 @@ fn decode_tags(s: &str) -> Tags {
 
 pub fn desired_name(i: DesiredState) -> &'static str {
     match i {
+        DesiredState::Pending => "pending",
         DesiredState::Enabled => "enabled",
         DesiredState::ReadOnly => "read-only",
         DesiredState::Offline => "offline",
@@ -250,12 +252,40 @@ pub fn desired_name(i: DesiredState) -> &'static str {
 
 pub fn parse_desired(s: &str) -> Option<DesiredState> {
     Some(match s {
+        "pending" => DesiredState::Pending,
         "enabled" => DesiredState::Enabled,
         "read-only" => DesiredState::ReadOnly,
         "offline" => DesiredState::Offline,
         "drained" => DesiredState::Drained,
         _ => return None,
     })
+}
+
+/// 用户能设成的期望状态：待启用不在里面，它只在添加之后、启用之前。
+pub fn parse_settable_desired(s: &str) -> Result<DesiredState, ControlError> {
+    match parse_desired(s) {
+        Some(DesiredState::Pending) => Err(ControlError(
+            "不能改回待启用：它只在添加之后、启用之前。不想再往这里放数据时设为只读（read-only）或排空（drained）".into(),
+        )),
+        Some(d) => Ok(d),
+        None => Err(ControlError(
+            "期望状态只能是 enabled、read-only、offline、drained".into(),
+        )),
+    }
+}
+
+/// 待启用的只能启用：别的期望状态都是对用着的存储位置说的，经过它们再回到启用就绕过了启用前的预览。
+pub(crate) fn check_leaves_pending(
+    name: &str,
+    from: DesiredState,
+    to: DesiredState,
+) -> Result<(), ControlError> {
+    if from == DesiredState::Pending && to != DesiredState::Enabled {
+        return Err(ControlError(format!(
+            "存储位置 {name} 还没有启用，里面没有数据：先启用它（enabled），不要了就直接移除"
+        )));
+    }
+    Ok(())
 }
 
 fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
@@ -283,33 +313,11 @@ pub struct Overview {
 
 /// 数据概况；`copies` 是策略要求的副本数。
 pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
-    Ok(meta.with(|c| {
-        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, crate::data::DataError> {
-            Ok(c.query_row(sql, p, |r| r.get(0))?)
-        };
-        let durable = "(SELECT COUNT(*) FROM replica r WHERE r.object_id = o.object_id AND r.expire_at IS NULL AND r.quarantined_at IS NULL)";
-        Ok(Overview {
-            object_count: one("SELECT COUNT(*) FROM object", &[])? as u64,
-            object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM object", &[])? as u64,
-            under_replicated_count: one(
-                &format!("SELECT COUNT(*) FROM object o WHERE {durable} < ?1"),
-                &[&(copies as i64)],
-            )? as u64,
-            cache_only_count: one(
-                &format!("SELECT COUNT(*) FROM object o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id AND r.quarantined_at IS NULL)"),
-                &[],
-            )? as u64,
-            pending_delete_count: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
-            quarantined_count: one(
-                "SELECT COUNT(*) FROM replica WHERE quarantined_at IS NOT NULL",
-                &[],
-            )? as u64,
-        })
-    })?)
+    Ok(crate::data::overview(meta, copies)?)
 }
 
-/// 整体替换一个存储位置的标签。
-pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
+/// 存储位置标签写得对不对：预览和保存用同一套核对。
+pub(crate) fn check_tags(tags: &Tags) -> Result<(), ControlError> {
     if tags
         .iter()
         .any(|(k, v)| k.is_empty() || k.contains(['=', '\n']) || v.contains('\n'))
@@ -318,6 +326,12 @@ pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError
             "标签的键不能为空，不能含 = 或换行，值不能含换行".into(),
         ));
     }
+    Ok(())
+}
+
+/// 整体替换一个存储位置的标签。
+pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
+    check_tags(tags)?;
     let id = find_by_name(meta, name)?;
     let text: String = tags.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     meta.with(|c| {
@@ -464,6 +478,9 @@ fn write_desired(
     drain_fallback: bool,
 ) -> Result<(), ControlError> {
     let id = find_by_name(meta, name)?;
+    if let Some(r) = list(meta)?.iter().find(|r| r.id == id) {
+        check_leaves_pending(name, r.desired, desired)?;
+    }
     let drain_fallback = (desired == DesiredState::Drained).then_some(drain_fallback);
     meta.with(|c| {
         c.execute(
@@ -505,63 +522,19 @@ pub struct Occupancy {
 
 pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
     let id = find_by_name(meta, name)?;
-    Ok(meta.with(|c| {
-        let loc = id.0.as_slice();
-        let (replica_count, replica_bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NULL",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (only, bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM replica x
-                               WHERE x.object_id = r.object_id AND x.location_id <> ?1
-                                 AND x.quarantined_at IS NULL)",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (quarantined, quarantined_bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NOT NULL",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (fallback, fallback_bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NULL AND r.fallback=1",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let pending: i64 = c.query_row(
-            "SELECT COUNT(*) FROM gc_queue WHERE location_id=?1",
-            params![loc],
-            |r| r.get(0),
-        )?;
-        Ok(Occupancy {
-            replica_count: replica_count as usize,
-            replica_bytes: replica_bytes as u64,
-            only_copy_count: only as usize,
-            only_copy_bytes: bytes as u64,
-            pending_delete_count: pending as usize,
-            quarantined_count: quarantined as usize,
-            quarantined_bytes: quarantined_bytes as u64,
-            fallback_replica_count: fallback as usize,
-            fallback_replica_bytes: fallback_bytes as u64,
-        })
-    })?)
+    Ok(crate::data::occupancies(meta)?
+        .remove(&id)
+        .unwrap_or_default())
 }
 
 /// 移除存储位置的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removed {
-    /// 只在这里有副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。
+    /// 别处没有好副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。检查发现有问题、
+    /// 暂缓修复的不算好副本。
     pub lost: usize,
+    /// 别处的好副本都在读不到的存储位置上、因此等它们上线才读得到的 object 数。
+    pub unreadable: usize,
     /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
     pub quarantined: usize,
     /// 还点名它的设置（见 [`crate::policy_store::named_by`]；只有强制移除时可能有）：从此显示
@@ -572,80 +545,253 @@ pub struct Removed {
 /// 还有设置点名它、因此拒绝移除时，错误的开头。
 pub const STILL_NAMED: &str = "这个存储位置还被点名";
 
+/// 强制移除之后一个 object 怎么了。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LossKind {
+    /// 别处没有好副本：丢失。
+    Lost,
+    /// 别处的好副本都在现在读不到的存储位置上：它们上线之前读不到。
+    Unreadable,
+    /// 本来就没有好副本，移除之后也不能再从这里被隔离的副本恢复。
+    QuarantinedOnly,
+}
+
+/// 强制移除的影响里是哪些 object、各怎么了的摘要，和先后无关。预览时给出，确认移除时带回来：不一样
+/// 就是有用户没有看过的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossDigest(u128);
+
+impl LossDigest {
+    pub(crate) fn add(&mut self, kind: LossKind, object: ObjectId) {
+        // object id 是随机的，打散之后相加：两组不同的 object 碰巧相同的可能可以不计。
+        const ODD: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+        let mut v = u128::from_le_bytes(object.0) ^ (kind as u128 + 1);
+        for _ in 0..2 {
+            v = v.wrapping_mul(ODD);
+            v ^= v >> 67;
+        }
+        self.0 = self.0.wrapping_add(v);
+    }
+
+    /// [`fmt::Display`] 写出来的样子。
+    pub fn parse(s: &str) -> Option<Self> {
+        let hex = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then(|| u128::from_str_radix(s, 16).ok().map(Self))?
+    }
+}
+
+impl fmt::Display for LossDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// 强制移除会让几个 object 读不到，和它们的摘要。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Losses {
+    pub lost: usize,
+    pub unreadable: usize,
+    pub quarantined_only: usize,
+    pub digest: LossDigest,
+}
+
+impl Losses {
+    fn add(&mut self, kind: LossKind, object: ObjectId) {
+        *match kind {
+            LossKind::Lost => &mut self.lost,
+            LossKind::Unreadable => &mut self.unreadable,
+            LossKind::QuarantinedOnly => &mut self.quarantined_only,
+        } += 1;
+        self.digest.add(kind, object);
+    }
+
+    fn is_none(&self) -> bool {
+        self.lost + self.unreadable + self.quarantined_only == 0
+    }
+}
+
+/// 去掉这个存储位置上的副本之后读不到的 object；`view` 是现在的存储位置视图，看别处读不读得到。
+/// 没有被引用的是等着回收的垃圾，不算；检查发现有问题、暂缓修复的副本多半是坏的，不算好副本。和预览
+/// 说的是同一回事。
+pub(crate) fn losses(
+    c: &rusqlite::Connection,
+    id: LocationId,
+    view: &[LocationInfo],
+) -> Result<Losses, DataError> {
+    // id 是固定长度的字节，直接写进语句。
+    let readable: Vec<String> = view
+        .iter()
+        .filter(|l| l.available())
+        .map(|l| format!("x'{}'", hex(&l.id.0)))
+        .collect();
+    // 有没有被引用只问别处读不到的：多数 object 别处还有，不用问。
+    let sql = format!(
+        "WITH here AS MATERIALIZED (
+           SELECT r.object_id AS object_id, r.quarantined_at IS NOT NULL AS quarantined,
+                  (SELECT MAX(x.location_id IN ({})) FROM replica x
+                   WHERE x.object_id = r.object_id AND x.location_id <> ?1
+                     AND x.quarantined_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM repair_held h
+                                     WHERE h.object_id = x.object_id
+                                       AND h.location_id = x.location_id)) AS elsewhere
+           FROM replica r WHERE r.location_id=?1)
+         SELECT object_id, quarantined, elsewhere FROM here
+         WHERE (CASE WHEN quarantined THEN elsewhere IS NULL ELSE elsewhere IS NOT 1 END)
+           AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id = here.object_id)",
+        readable.join(", ")
+    );
+    let mut out = Losses::default();
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params![id.0.as_slice()])?;
+    while let Some(r) = rows.next()? {
+        // `elsewhere` 空的是没有好副本，0 是有、但都读不到。
+        let kind = match (r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?) {
+            (true, _) => LossKind::QuarantinedOnly,
+            (false, None) => LossKind::Lost,
+            (false, Some(_)) => LossKind::Unreadable,
+        };
+        out.add(kind, ObjectId(r.get(0)?));
+    }
+    Ok(out)
+}
+
+/// 丢掉这个存储位置上的副本记录、待删除的记录和暂缓修复的记录。最后一种留着的话，那些 object
+/// 总像有一份有问题的副本，多余的副本再也不会移除。
+pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Result<(), DataError> {
+    for table in ["replica", "gc_queue", "repair_held"] {
+        c.execute(
+            &format!("DELETE FROM {table} WHERE location_id=?1"),
+            params![id.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
 /// 移除一个存储位置的记录（不动里面的文件）。
 ///
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
-/// 新的写入）时才允许。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
+/// 新的写入）时才允许；待启用的什么都没放过，直接就能移除。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
 /// 还丢掉这里的副本记录和待删除记录：只在这里有副本的 object 从此读不到。
 ///
 /// 还有副本要求或备用存储位置点名它时也拒绝，说明是哪些：先改掉它们。`force` 时照样移除，它们
 /// 继续记着这个 id，从此不匹配任何存储位置；在别处的副本留着，并请求一次全量调和去补缺的。
 pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlError> {
-    let rec = list(meta)?
-        .into_iter()
-        .find(|r| r.name == name)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
+    // 不看别处读不读得到：没有接入存储位置时不知道。
+    let view: Vec<LocationInfo> = list(meta)?
+        .iter()
+        .map(|r| LocationInfo::new(r.id, &r.name))
+        .collect();
+    remove_confirmed(meta, name, force, &view, None)
+}
+
+/// 同 [`remove`]；`view` 是现在的存储位置视图，`confirmed` 是用户看过的预览里会读不到的那些数据的摘要。
+/// 现在会读不到的不是它们就拒绝（预览之后又往这里写了数据，或者别的存储位置离线了）；现在没有会读不到
+/// 的了，不用再问。
+pub fn remove_confirmed(
+    meta: &Meta,
+    name: &str,
+    force: bool,
+    view: &[LocationInfo],
+    confirmed: Option<LossDigest>,
+) -> Result<Removed, ControlError> {
+    let id = find_by_name(meta, name)?;
     // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
     crate::recovery::refuse_while_held(meta)?;
-    let occ = occupancy(meta, name)?;
     let still_named = |named: &[String]| {
         ControlError(format!(
             "{STILL_NAMED}：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
             named.join("、")
         ))
     };
-    if !force {
-        // 排空等不完：点名它的条目没有它可能凑不满。所以先说这个。
-        let named = meta.with(|c| crate::policy_store::named_by(c, rec.id))?;
-        if !named.is_empty() {
-            return Err(still_named(&named));
-        }
-        if matches!(rec.desired, DesiredState::Enabled | DesiredState::ReadOnly) {
-            return Err(ControlError(
-                "这个存储位置还在使用中：先设为排空（drained）或离线（offline）".into(),
-            ));
-        }
-        if occ.replica_count > 0 {
-            return Err(ControlError(format!(
-                "这里还有 {} 份副本（其中 {} 个 object 只有这一份），先排空",
-                occ.replica_count, occ.only_copy_count
-            )));
-        }
-        if occ.pending_delete_count > 0 {
-            return Err(ControlError(format!(
-                "这里还有 {} 个文件等待删除，等回收完成再移除",
-                occ.pending_delete_count
-            )));
-        }
-    }
-    let named = meta.with(|c| {
-        // 一开始就拿写锁：核对有没有被点名和删除记录之间，别的进程改不了设置。
+    // 核对和删除记录都在一个事务里，一开始就拿写锁：核对之后别处还能往这里记副本、改设置的话，
+    // 就会丢掉没有核对过的东西。
+    let in_transaction = |c: &mut rusqlite::Connection| {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let loc = rec.id.0.as_slice();
-        let named = match crate::policy_store::named_by(&tx, rec.id) {
+        let loc = id.0.as_slice();
+        let named = match crate::policy_store::named_by(&tx, id) {
             Ok(named) => named,
             // 设置读不懂时强制移除照样能做。
             Err(_) if force => Vec::new(),
             Err(e) => return Err(e),
         };
-        if !named.is_empty() && !force {
-            return Ok(Err(named));
+        if !force {
+            // 排空等不完：点名它的条目没有它可能凑不满。所以先说这个。
+            if !named.is_empty() {
+                return Ok(Err(still_named(&named)));
+            }
+            if let Some(why) = still_used(&tx, id)? {
+                return Ok(Err(ControlError(why)));
+            }
         }
-        tx.execute("DELETE FROM replica WHERE location_id=?1", params![loc])?;
-        tx.execute("DELETE FROM gc_queue WHERE location_id=?1", params![loc])?;
+        let now = losses(&tx, id, view)?;
+        if confirmed.is_some_and(|shown| shown != now.digest) && !now.is_none() {
+            return Ok(Err(ControlError(format!(
+                "预览之后情况变了（例如这里有了新的数据，或者别的存储位置离线了），会读不到的和确认过的不是同一些：现在是 {} 个 object 丢失、{} 个要等别的存储位置上线才读得到、{} 个不能再从这里被隔离的副本恢复。重新预览再决定",
+                now.lost, now.unreadable, now.quarantined_only
+            ))));
+        }
+        let quarantined: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM replica WHERE location_id=?1 AND quarantined_at IS NOT NULL",
+            params![loc],
+            |r| r.get(0),
+        )?;
+        forget_replicas(&tx, id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
         if force {
             crate::data::request_full_reconcile(&tx)?;
         }
         tx.commit()?;
-        Ok(Ok(named))
-    })?;
-    let named = named.map_err(|n| still_named(&n))?;
-    Ok(Removed {
-        lost: occ.only_copy_count,
-        quarantined: occ.quarantined_count,
-        named_by: named,
-    })
+        Ok(Ok(Removed {
+            lost: now.lost,
+            unreadable: now.unreadable,
+            quarantined: quarantined as usize,
+            named_by: named,
+        }))
+    };
+    meta.with(|c| {
+        // 副本很多时要逐个去掉，默认的缓存装不下它们的索引，来回读写慢几倍。
+        let _ = c.execute_batch("PRAGMA cache_size=-65536");
+        let result = in_transaction(c);
+        let _ = c.execute_batch("PRAGMA cache_size=-2000");
+        result
+    })?
+}
+
+/// 还不能（不强制地）移除的原因：还在用，或者还有副本、等待删除的文件；没有是 `None`。
+fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>, DataError> {
+    let loc = id.0.as_slice();
+    let desired: Option<String> = c
+        .query_row(
+            "SELECT desired FROM location WHERE location_id=?1",
+            params![loc],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match desired.as_deref().map(parse_desired) {
+        None => return Ok(Some("它刚被移除了".into())),
+        Some(Some(DesiredState::Enabled | DesiredState::ReadOnly)) => {
+            return Ok(Some(
+                "这个存储位置还在使用中：先设为排空（drained）或离线（offline）".into(),
+            ));
+        }
+        Some(_) => {}
+    }
+    let count = |sql: &str| c.query_row(sql, params![loc], |r| r.get::<_, i64>(0));
+    let replicas =
+        count("SELECT COUNT(*) FROM replica WHERE location_id=?1 AND quarantined_at IS NULL")?;
+    if replicas > 0 {
+        let only = count(
+            "SELECT COUNT(*) FROM replica r WHERE r.location_id=?1 AND r.quarantined_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM replica x
+                               WHERE x.object_id = r.object_id AND x.location_id <> ?1
+                                 AND x.quarantined_at IS NULL)",
+        )?;
+        return Ok(Some(format!(
+            "这里还有 {replicas} 份副本（其中 {only} 个 object 只有这一份），先排空"
+        )));
+    }
+    let waiting = count("SELECT COUNT(*) FROM gc_queue WHERE location_id=?1")?;
+    Ok((waiting > 0).then(|| format!("这里还有 {waiting} 个文件等待删除，等回收完成再移除")))
 }
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。
@@ -691,6 +837,9 @@ pub struct LiveLocations {
     /// 不再使用、但还有进行中的调用没结束的驱动实例：它们还拿着目录里的独占锁，重新接入之前
     /// 要先关掉。调用结束之前照样看着它们：盘可能只是慢，也可能没有回应。
     released: std::sync::Mutex<Vec<(LocationId, WeakManaged)>>,
+    /// 见过的存储位置的记录：启动时就有的，和之后添加、已经试过接入一次的（见
+    /// [`LiveLocations::attach_added`]）。
+    known: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
@@ -821,6 +970,7 @@ impl LiveLocations {
             problems: std::sync::Mutex::new(problems),
             busy: std::sync::Mutex::default(),
             released: std::sync::Mutex::default(),
+            known: std::sync::Mutex::new(records.iter().map(|r| r.id).collect()),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
             auto: Default::default(),
@@ -870,6 +1020,91 @@ impl LiveLocations {
             .collect()
     }
 
+    /// 占住一个存储位置，正有人占着时等一会儿：只用在刚添加的，别处最多正好也在接入它。
+    fn claim_soon(&self, id: LocationId) -> Option<Claim<'_>> {
+        for _ in 0..100 {
+            if let Some(c) = self.claim(id) {
+                return Some(c);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    }
+
+    /// 接入别的进程（命令行）刚添加的存储位置，各只试一次，返回接入了哪几个的名字；没接入上的和启动时
+    /// 没接入的一样记下原因，之后由用户上线，或者自动恢复。
+    ///
+    /// 只看这个进程没有见过的记录：启动时就有的、判定离线的、下线的这里不碰。刚添加的
+    /// 那个盘没有回应时在自己的线程里等，这里最多等几秒。
+    pub fn attach_added(
+        self: &Arc<Self>,
+        layer: &Arc<crate::data::DataLayer>,
+        drivers: &Arc<dyn DriverSource>,
+    ) -> Vec<String> {
+        let added: Vec<LocationRecord> = {
+            let records = list(&self.meta).unwrap_or_default();
+            let mut known = self.known.lock().unwrap();
+            let new = records.into_iter().filter(|r| known.insert(r.id));
+            new.filter(|r| r.desired != DesiredState::Offline).collect()
+        };
+        let mut attached = Vec::new();
+        for rec in added {
+            let (live, layer, drivers) = (self.clone(), layer.clone(), drivers.clone());
+            let (done, wait) = std::sync::mpsc::channel();
+            let name = rec.name.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = done.send(live.attach_once(&layer, drivers.as_ref(), &rec));
+            });
+            if wait.recv_timeout(std::time::Duration::from_secs(5)) == Ok(true) {
+                attached.push(name);
+            }
+        }
+        attached
+    }
+
+    /// 接入一个刚添加的存储位置，返回是不是在这里接入的。
+    fn attach_once(
+        &self,
+        layer: &crate::data::DataLayer,
+        drivers: &dyn DriverSource,
+        rec: &LocationRecord,
+    ) -> bool {
+        // 占不到：正由添加它的网页请求接入。
+        let Some(_claim) = self.claim(rec.id) else {
+            return false;
+        };
+        if self.health_of(rec.id).is_some() {
+            return false;
+        }
+        let mut result = attach_one(rec, drivers);
+        // 添加它的命令记下它之后才放开目录里的锁：等它一下。
+        for _ in 0..20 {
+            match &result {
+                Err(e) if e.to_string().contains(crate::storage::BUSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    result = attach_one(rec, drivers);
+                }
+                _ => break,
+            }
+        }
+        match result {
+            Ok(store) => {
+                self.put_attached(layer, rec.id, store, false);
+                // 接入期间移除了或者改成了下线的，以用户的为准。
+                let wanted = self.still_wanted(rec.id, false).is_ok();
+                if !wanted {
+                    self.close(layer, rec.id);
+                }
+                wanted
+            }
+            Err(e) => {
+                self.set_problem(rec.id, e.to_string());
+                self.invalidate();
+                false
+            }
+        }
+    }
+
     /// 运行中接入一个已经添加（有记录）但还没接入的存储位置。
     pub fn attach_new(
         &self,
@@ -882,8 +1117,9 @@ impl LiveLocations {
             .into_iter()
             .find(|r| r.name == name)
             .ok_or_else(|| format!("没有叫 {name} 的存储位置"))?;
+        self.known.lock().unwrap().insert(rec.id);
         let _claim = self
-            .claim(rec.id)
+            .claim_soon(rec.id)
             .ok_or_else(|| format!("存储位置 {name} 正在接入，还没有结束"))?;
         if self.health_of(rec.id).is_some() {
             return Ok(());
@@ -1498,6 +1734,46 @@ mod tests {
         )
     }
 
+    /// 添加并启用。
+    fn add(
+        meta: &Meta,
+        drivers: &dyn DriverSource,
+        clock: &dyn Clock,
+        name: &str,
+        driver: &str,
+        config: Config,
+    ) -> Result<LocationRecord, ControlError> {
+        let rec = super::add(meta, drivers, clock, name, driver, config)?;
+        set_desired(meta, name, DesiredState::Enabled)?;
+        Ok(rec)
+    }
+
+    #[test]
+    fn a_new_location_waits_to_be_enabled_and_can_only_be_enabled_or_removed() {
+        let (meta, drivers, clock) = setup();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (name, dir) in [("a", &a), ("b", &b)] {
+            let config = dir_config(dir.path());
+            let rec = super::add(&meta, &drivers, &clock, name, "local-dir", config).unwrap();
+            assert_eq!(rec.desired, DesiredState::Pending);
+        }
+        let desired = || list(&meta).unwrap()[0].desired;
+        // 标签、保留空间照常能设；别的期望状态不行，也不能设回待启用。
+        set_tags(&meta, "a", &Tags::from([("disk".into(), "x".into())])).unwrap();
+        for d in ["read-only", "offline", "drained"] {
+            let err = set_desired(&meta, "a", parse_settable_desired(d).unwrap()).unwrap_err();
+            assert!(err.0.contains("还没有启用"), "{err}");
+        }
+        assert_eq!(desired(), DesiredState::Pending);
+        assert!(parse_settable_desired("pending").is_err());
+        assert!(parse_settable_desired("nope").is_err());
+        set_desired(&meta, "a", DesiredState::Enabled).unwrap();
+        assert_eq!(desired(), DesiredState::Enabled);
+        // 没启用过的不用排空，直接移除。
+        assert!(remove(&meta, "a", false).is_err());
+        assert_eq!(remove(&meta, "b", false).unwrap().lost, 0);
+    }
+
     fn dir_config(p: &std::path::Path) -> Config {
         Config::new().with("path", p.to_str().unwrap())
     }
@@ -2034,8 +2310,13 @@ mod tests {
         assert_eq!((v.object_count, v.under_replicated_count), (2, 1));
         assert_eq!((v.cache_only_count, v.quarantined_count), (0, 1));
 
-        // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉。
+        // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉；暂缓修复的记录也不留。
         set_desired(&meta, "a", DesiredState::Drained).unwrap();
+        let held = |sql: &str| {
+            let p = params![[2u8; 16].as_slice(), ra.id.0.as_slice()];
+            meta.with(|c| Ok(c.query_row(sql, p, |r| r.get::<_, i64>(0))?))
+        };
+        held("INSERT INTO repair_held VALUES(?1, ?2, 'corrupt', 0) RETURNING 1").unwrap();
         meta.with(|c| {
             Ok(c.execute(
                 "DELETE FROM replica WHERE location_id=?1 AND quarantined_at IS NULL",
@@ -2047,12 +2328,15 @@ mod tests {
             remove(&meta, "a", false).unwrap(),
             Removed {
                 lost: 0,
+                unreadable: 0,
                 quarantined: 1,
                 named_by: Vec::new(),
             }
         );
         assert_eq!(list(&meta).unwrap().len(), 1);
         assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
+        let left = "SELECT COUNT(*) FROM repair_held WHERE object_id=?1 AND location_id=?2";
+        assert_eq!(held(left).unwrap(), 0);
     }
 
     /// 两块内存盘 a、b 上的文件系统，要求两份副本；数据层用运行时的存储位置视图。
@@ -2168,6 +2452,87 @@ mod tests {
             self.layer.flush(id).unwrap();
             self.layer.wait_background_writes();
         }
+    }
+
+    /// 别的进程刚添加的接入一次；启动时就有的、判定离线的、下线的、没接入上的都等用户上线。
+    #[test]
+    fn locations_added_by_another_process_are_attached_once() {
+        let r = rig();
+        let layer = Arc::new(r.layer);
+        let config = |n: &str| Config::new().with("name", n);
+        let clock = ManualClock::new(Timestamp(5));
+        let add = |n: &str| super::add(&r.meta, &r.drivers, &clock, n, "memory", config(n));
+        let drivers: Arc<dyn DriverSource> = Arc::new(r.drivers.clone());
+        let attach = || r.live.attach_added(&layer, &drivers);
+        let id = |n: &str| find_by_name(&r.meta, n).unwrap();
+        // 启动时就有的 a 判定离线，又能访问了：不碰。
+        r.mem.control("a").unwrap().set_offline(true);
+        let a = r.live.managed()[0].clone();
+        for _ in 0..3 {
+            let _ = a.get(crate::storage::ObjectId([1; 16]));
+        }
+        wait_offline(&a);
+        r.mem.control("a").unwrap().set_offline(false);
+        assert!(attach().is_empty());
+        assert!(a.health().offline_for().is_some());
+
+        for n in ["c", "d", "e"] {
+            add(n).unwrap();
+        }
+        // d 已经不能访问；e 添加之后马上启用又下线了。
+        r.mem.control("d").unwrap().set_offline(true);
+        set_desired(&r.meta, "e", DesiredState::Enabled).unwrap();
+        set_desired(&r.meta, "e", DesiredState::Offline).unwrap();
+        assert_eq!(attach(), ["c"]);
+        assert!(r.live.health_of(id("c")).is_some_and(|h| h.online()));
+        assert!(r.live.problem_of(id("d")).is_some());
+        // 只试一次。
+        r.mem.control("d").unwrap().set_offline(false);
+        set_desired(&r.meta, "e", DesiredState::Enabled).unwrap();
+        assert!(attach().is_empty());
+        for n in ["d", "e"] {
+            assert!(r.live.health_of(id(n)).is_none(), "{n}");
+        }
+        // 正在被别处接入的等它，不重复接入。
+        add("f").unwrap();
+        r.live.attach_new(&layer, &r.drivers, "f").unwrap();
+        assert!(attach().is_empty());
+    }
+
+    /// 待启用的丢失过、又上线了也还是待启用：只有启用（先有预览）才往那里放数据。
+    #[test]
+    fn a_location_never_enabled_stays_pending_when_it_is_lost_and_brought_online() {
+        let r = rig();
+        let config = Config::new().with("name", "c");
+        let clock = ManualClock::new(Timestamp(5));
+        super::add(&r.meta, &r.drivers, &clock, "c", "memory", config).unwrap();
+        r.live.attach_new(&r.layer, &r.drivers, "c").unwrap();
+        let c = r.mem.control("c").unwrap();
+        c.set_offline(true);
+        let m = r.store("c");
+        for _ in 0..3 {
+            let _ = m.get(crate::storage::ObjectId([1; 16]));
+        }
+        wait_offline(&m);
+        c.set_offline(false);
+        let desired = || {
+            let list = list(&r.meta).unwrap();
+            list.iter().find(|l| l.name == "c").unwrap().desired
+        };
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "c"),
+            Ok(BroughtOnline::Online(DesiredState::Pending))
+        );
+        assert_eq!(r.observed("c"), ObservedState::Online);
+        assert!(cancel_drain(&r.meta, "c").is_err());
+        assert_eq!(desired(), DesiredState::Pending);
+        *r.policy.0.lock().unwrap() = crate::placement::Policy::new(vec![
+            crate::placement::ReplicaRequirementClause::all_of(crate::placement::Selector::any()),
+        ]);
+        r.write_file();
+        r.layer.reconcile().unwrap();
+        let held = (r.objects_on("a"), r.objects_on("b"), r.objects_on("c"));
+        assert_eq!(held, (1, 1, 0));
     }
 
     #[test]

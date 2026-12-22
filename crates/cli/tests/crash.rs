@@ -86,7 +86,16 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
         assert!(
             cli(
                 &db,
-                &["location", "add", d, "--driver", "local-dir", "-c", &p]
+                &[
+                    "location",
+                    "add",
+                    "--enable",
+                    d,
+                    "--driver",
+                    "local-dir",
+                    "-c",
+                    &p
+                ]
             )
             .status
             .success()

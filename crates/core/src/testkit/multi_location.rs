@@ -8,6 +8,7 @@ use proptest::prelude::*;
 
 use crate::clock::{Clock, ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options, QuarantineReason};
+use crate::location_preview::{LocationChange, LocationPreview, Obstacle};
 use crate::meta::Meta;
 use crate::placement::{
     CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, Locations, MinCopies,
@@ -116,6 +117,7 @@ impl Multi {
                     .tag("disk", if i / 2 == 0 { "a" } else { "b" }),
             );
         }
+        super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
         let view = Arc::new(Mutex::new(infos));
         let policy = Arc::new(Mutex::new(Policies {
             default: policy,
@@ -1245,6 +1247,18 @@ enum Step {
     /// 按现在的设置调和到不再变化，预览默认的策略换成第几种，再照着换、调和一次：做的事和预览
     /// 说的一样。
     PreviewedPolicy(usize),
+    /// 按现在的设置调和到不再变化，预览对第几个存储位置的改动，再照着改、调和一次：做的事和预览
+    /// 说的一样。
+    PreviewedChange(usize, LocationChange),
+    /// 第几个存储位置写满，或者又有空间。
+    Full(usize, bool),
+    ReadOnly(usize),
+    /// 第几个存储位置（上面没有副本时）换成待启用的，像刚添加的那样；之后启用它要先预览。
+    Pending(usize),
+    /// 恢复保护开始或结束。
+    RecoveryHold(bool),
+    /// 把第几个存储位置上的一份副本记成暂缓修复的，或者全部清掉。
+    Held(Option<usize>),
     /// 第 1 个文件的策略换成第几种，或者回到默认的（像改了它的标签或绑定）；随后像命名层那样
     /// 请数据层重新规划它。
     FilePolicy(Option<usize>),
@@ -1408,6 +1422,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
         2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
         1 => (0usize..4).prop_map(Step::DrainWithoutFallback),
+        1 => (0usize..4).prop_map(Step::Pending),
         3 => Just(Step::Reconcile),
         2 => Just(Step::Reclaim),
         1 => (0..FILES).prop_map(Step::Compact),
@@ -1421,9 +1436,35 @@ fn arb_step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// 对第 `i` 个存储位置的改动，强制移除另外测。
+fn arb_change() -> impl Strategy<Value = (usize, LocationChange)> {
+    let tags = |i: usize, disk: &str, spare: bool| {
+        let mut t = crate::placement::Tags::from([("disk".into(), format!("{disk}{}", i / 4))]);
+        if spare {
+            t.insert("spare".into(), "y".into());
+        }
+        LocationChange::Tags(t)
+    };
+    (0usize..4).prop_flat_map(move |i| {
+        prop_oneof![
+            3 => any::<bool>().prop_map(|fallback| LocationChange::Drain { fallback }),
+            2 => Just(LocationChange::Enable),
+            2 => (any::<bool>(), any::<bool>())
+                .prop_map(move |(b, spare)| tags(i, if b { "a" } else { "b" }, spare)),
+        ]
+        .prop_map(move |c| (i, c))
+    })
+}
+
 /// 只改设置和存储位置的状态的步骤，预览要对得上的那些。
 fn arb_setting_step() -> impl Strategy<Value = Step> {
     prop_oneof![
+        5 => arb_change().prop_map(|(i, c)| Step::PreviewedChange(i, c)),
+        2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Full(i, b)),
+        1 => (0usize..4).prop_map(Step::ReadOnly),
+        1 => (0usize..4).prop_map(Step::Pending),
+        1 => any::<bool>().prop_map(Step::RecoveryHold),
+        1 => prop::option::of(0usize..4).prop_map(Step::Held),
         4 => (0..POLICY_VARIANTS).prop_map(Step::PreviewedPolicy),
         1 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
         1 => prop::option::of(0..POLICY_VARIANTS).prop_map(Step::FilePolicy),
@@ -1441,8 +1482,17 @@ fn arb_setting_step() -> impl Strategy<Value = Step> {
 }
 
 fn run(steps: &[Step]) -> Result<(), String> {
+    run_then_remove(steps, None)
+}
+
+/// 做完这些步骤之后，给了 `remove` 时预览并强制移除这个存储位置，核对之后就结束。
+fn run_then_remove(steps: &[Step], remove: Option<usize>) -> Result<(), String> {
     let m = Multi::new(4, copies(1));
     let ids = [m.layer.create().unwrap(), m.layer.create().unwrap()];
+    // 预览按文件计数，文件是有 inode 的 blob。
+    for id in ids {
+        add_inode(&m, id);
+    }
     let mut models: [Vec<u8>; FILES] = Default::default();
     let mut policies = FilePolicies {
         ids,
@@ -1486,6 +1536,35 @@ fn run(steps: &[Step]) -> Result<(), String> {
             Step::PreviewedPolicy(k) => {
                 policies.default = policy_variant(*k);
                 check_preview(&m, &ids, &policies).map_err(|e| format!("{n} {e}"))?;
+            }
+            Step::PreviewedChange(i, change) => {
+                check_location_preview(&m, &policies, *i, change)
+                    .map_err(|e| format!("{n} {change:?} {e}"))?;
+            }
+            Step::Full(i, b) => m.edit_location(*i, |l| l.free = b.then_some(0)),
+            Step::ReadOnly(i) => m.edit_location(*i, |l| l.desired = DesiredState::ReadOnly),
+            Step::Pending(i) => {
+                let used = m.replicas().values().any(|l| l.contains(&lid(*i)))
+                    || m.quarantined().keys().any(|(_, l)| *l == lid(*i));
+                if !used {
+                    m.edit_location(*i, |l| l.desired = DesiredState::Pending);
+                }
+            }
+            Step::RecoveryHold(b) => hold_recovery(&m, *b),
+            Step::Held(None) => clear_held(&m),
+            Step::Held(Some(i)) => {
+                let on = m.replicas();
+                if let Some((o, _)) = on.iter().find(|(_, locs)| locs.contains(&lid(*i))) {
+                    m.meta
+                        .with(|c| {
+                            c.execute(
+                                "INSERT OR REPLACE INTO repair_held VALUES(?1, ?2, 'corrupt', 0)",
+                                rusqlite::params![o.0.as_slice(), lid(*i).0.as_slice()],
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
             }
             Step::FilePolicy(k) => {
                 policies.own = k.map(policy_variant);
@@ -1556,6 +1635,8 @@ fn run(steps: &[Step]) -> Result<(), String> {
                     }
                 }
             }
+            // 恢复保护期间拒绝删除。
+            Step::DeleteQuarantined if m.layer.recovery_hold().unwrap().is_some() => {}
             Step::DeleteQuarantined => {
                 m.layer
                     .delete_quarantined(&crate::data::QuarantineSelection::All {
@@ -1581,6 +1662,14 @@ fn run(steps: &[Step]) -> Result<(), String> {
         let after = copy_counts(&m, &policies);
         if let Some((o, _)) = after.iter().find(|(_, (have, _))| *have == 0) {
             return Err(format!("{n} {step:?} 之后 object {o:?} 一份副本都没有"));
+        }
+        // 启用之前什么都不往那里放。
+        let pending = |l: &LocationId| {
+            let view = m.view.lock().unwrap();
+            view[Multi::index_of(*l)].desired == DesiredState::Pending
+        };
+        if m.replicas().values().flatten().any(pending) {
+            return Err(format!("{n} {step:?} 之后待启用的存储位置上有副本"));
         }
         // 备用副本的标记只在缓存副本上。
         if durable_fallback_replicas(&m) > 0 {
@@ -1619,8 +1708,14 @@ fn run(steps: &[Step]) -> Result<(), String> {
             }
         }
     }
+    if let Some(i) = remove {
+        return check_location_preview(&m, &policies, i, &LocationChange::Remove);
+    }
     // 收尾：全部恢复、写出、调和到稳定，内容和副本分布都必须正确。
+    hold_recovery(&m, false);
+    clear_held(&m);
     for i in 0..4 {
+        m.edit_location(i, |l| l.free = None);
         m.set_offline(i, false);
         m.edit_location(i, |l| l.desired = DesiredState::Enabled);
     }
@@ -1752,24 +1847,341 @@ fn check_drain_removals(
     Ok(())
 }
 
+fn add_inode(m: &Multi, blob: BlobId) {
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "INSERT INTO inode(kind, mode, uid, gid, atime, mtime, ctime, nlink, blob_id)
+                 VALUES(0, 0, 0, 0, 0, 0, 0, 1, ?1)",
+                rusqlite::params![blob.0.as_slice()],
+            )?)
+        })
+        .unwrap();
+}
+
+fn hold_recovery(m: &Multi, on: bool) {
+    m.meta
+        .put_param("recovery_hold", on.then_some("1 snapshot -"))
+        .unwrap();
+}
+
+fn clear_held(m: &Multi) {
+    m.meta
+        .with(|c| Ok(c.execute("DELETE FROM repair_held", [])?))
+        .unwrap();
+}
+
+/// 按现在的设置调和到不再变化：返回这时的副本，和最后一次出错的 object 数。
+fn settle(m: &Multi) -> Result<(ReplicaRows, usize), String> {
+    let mut before = replica_rows(m);
+    for _ in 0..6 {
+        let r = m.layer.reconcile().map_err(|e| format!("reconcile {e}"))?;
+        let now = replica_rows(m);
+        if now == before {
+            return Ok((before, r.failed));
+        }
+        before = now;
+    }
+    Err("按原来的设置调和了几次还在变".into())
+}
+
+fn object_sizes(m: &Multi) -> BTreeMap<ObjectId, u64> {
+    m.meta
+        .with(|c| {
+            let mut stmt = c.prepare("SELECT object_id, stored_size FROM object")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (o, size) = row?;
+                out.insert(ObjectId(o.try_into().unwrap()), size as u64);
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// 副本少于策略要求的，和少于保底份数的 object，各带所属的文件。
+fn files_short(m: &Multi, policies: &FilePolicies) -> [BTreeSet<(ObjectId, BlobId)>; 2] {
+    let view = m.view.lock().unwrap().clone();
+    let sizes = object_sizes(m);
+    let mut out = [BTreeSet::new(), BTreeSet::new()];
+    for (o, blob) in blob_of_objects(m) {
+        let policy = policies.of_blob(blob);
+        let replicas = m.meta.with(|c| crate::data::replicas_of(c, o)).unwrap();
+        let view = crate::placement::needing_room(&view, sizes[&o], |_| 0);
+        let plan = crate::placement::plan_avoiding(
+            policy,
+            &view,
+            &replicas.durable(),
+            &replicas.quarantined,
+        );
+        if !plan.full() || !plan.add.is_empty() {
+            out[0].insert((o, blob));
+        }
+        let min = &policy.min_copies;
+        if min.count(&view, replicas.counted.iter().map(|r| r.loc)) < min.required() {
+            out[1].insert((o, blob));
+        }
+    }
+    out
+}
+
+/// 预览对第 `i` 个存储位置的改动，不改变任何东西。`shared` 是哪些存储位置共用可用空间。
+pub(super) fn preview_change_at(
+    m: &Multi,
+    policies: &crate::location_preview::Policies,
+    shared: &[(LocationId, u64)],
+    i: usize,
+    change: &LocationChange,
+) -> LocationPreview {
+    let view = m.view.lock().unwrap().clone();
+    let fallback = m.fallback.lock().unwrap().clone();
+    let input = crate::location_preview::Input {
+        before: &view,
+        shared,
+        fallback: fallback.as_ref(),
+        policies,
+        loc: lid(i),
+        changes: std::slice::from_ref(change),
+    };
+    let tables = || {
+        m.meta
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM replica), (SELECT COUNT(*) FROM gc_queue),
+                            total_changes()",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let was = tables();
+    let [out, one_by_one] = [usize::MAX, 0].map(|remember| {
+        m.meta
+            .with(|c| {
+                crate::location_preview::estimate_remembering(c, &input, remember, &mut |_, _| true)
+            })
+            .unwrap()
+            .unwrap()
+            .0
+    });
+    assert_eq!(out, one_by_one, "相同的 object 只算一次，结果不一样");
+    assert_eq!(tables(), was, "预览改了元数据库");
+    out
+}
+
+/// 照着 `change` 改第 `i` 个存储位置。强制移除：副本、待删除和暂缓修复的记录、视图里的它都去掉。
+fn apply_change(m: &Multi, i: usize, change: &LocationChange) {
+    let mut view = m.view.lock().unwrap();
+    *view = crate::location_preview::changed_view(&view, lid(i), std::slice::from_ref(change));
+    if *change != LocationChange::Remove {
+        return;
+    }
+    m.layer.detach(lid(i));
+    m.meta
+        .with(|c| crate::locations::forget_replicas(c, lid(i)))
+        .unwrap();
+}
+
+/// 改之前的预览，和照着改了之后调和（排空还有淘汰）真正做的一样。
+fn check_location_preview(
+    m: &Multi,
+    policies: &FilePolicies,
+    i: usize,
+    change: &LocationChange,
+) -> Result<(), String> {
+    let (before, mut failed) = settle(m)?;
+    let short_before = files_short(m, policies);
+    let mut known = crate::location_preview::Policies::new(policies.default.clone());
+    if let Some(own) = &policies.own {
+        known.set(policies.ids[1], own.clone());
+    }
+    let p = preview_change_at(m, &known, &[], i, change);
+    let now = m.view.lock().unwrap().clone();
+    let removing = m.meta.with(|c| crate::locations::losses(c, lid(i), &now));
+    let removing = removing.map_err(|e| e.to_string())?;
+    apply_change(m, i, change);
+    let blobs = blob_of_objects(m);
+    let sizes = object_sizes(m);
+    if *change == LocationChange::Remove {
+        // 移除之后、调和之前：别处没有好副本的、好副本都读不到的。
+        let view = m.view.lock().unwrap().clone();
+        let (mut lost, mut unreadable) = (0, 0);
+        for o in blobs.keys() {
+            let had = before
+                .get(o)
+                .is_some_and(|r| r.iter().any(|r| r.0 == lid(i)));
+            let left = m
+                .meta
+                .with(|c| crate::data::replicas_of(c, *o))
+                .unwrap()
+                .counted;
+            let good: Vec<_> = left.iter().filter(|r| !r.held).collect();
+            if had && good.is_empty() {
+                lost += 1;
+            } else if had
+                && !good
+                    .iter()
+                    .any(|r| view.iter().any(|l| l.id == r.loc && l.available()))
+            {
+                unreadable += 1;
+            }
+        }
+        let said = [&p.lost, &p.unreadable, &p.quarantined].map(|l| l.objects.count as usize);
+        let counted = [
+            removing.lost,
+            removing.unreadable,
+            removing.quarantined_only,
+        ];
+        // 移除时自己数的，和预览说的、实际的都一样，也是同一些 object。
+        if said[..2] != [lost, unreadable] || counted != said || removing.digest != p.loss_digest {
+            return Err(format!(
+                "预览说丢失、读不到、只剩隔离的 {said:?}，移除时数的 {removing:?}，实际 {:?}",
+                (lost, unreadable)
+            ));
+        }
+    }
+    failed += m
+        .layer
+        .reconcile()
+        .map_err(|e| format!("reconcile {e}"))?
+        .failed;
+    if failed > 0 {
+        return Ok(());
+    }
+    // 改动之前不少、之后少于策略要求的，和少于保底份数的。
+    let short: Vec<usize> = files_short(m, policies)
+        .iter()
+        .zip(&short_before)
+        .map(|(now, was)| {
+            now.difference(was)
+                .map(|(_, b)| *b)
+                .collect::<BTreeSet<_>>()
+        })
+        .map(|blobs| blobs.len())
+        .collect();
+    if [p.files_below_policy, p.files_below_min] != short[..] {
+        return Err(format!(
+            "预览说 {} 个文件少于策略、{} 个少于保底，实际 {short:?}",
+            p.files_below_policy, p.files_below_min
+        ));
+    }
+    type Moved = BTreeMap<String, (u64, u64)>;
+    let gone = |after: &ReplicaRows, keep: &dyn Fn(LocationId) -> bool| -> Moved {
+        let mut out = Moved::new();
+        for (o, was) in before.iter().filter(|(o, _)| blobs.contains_key(o)) {
+            let now = after.get(o);
+            for r in was.iter().filter(|r| keep(r.0)) {
+                if !now.is_some_and(|n| n.iter().any(|x| x.0 == r.0)) {
+                    let e = out
+                        .entry(format!("loc{}", Multi::index_of(r.0)))
+                        .or_default();
+                    *e = (e.0 + 1, e.1 + sizes[o]);
+                }
+            }
+        }
+        out
+    };
+    let after = replica_rows(m);
+    let mut copied = Moved::new();
+    for (o, now) in after.iter().filter(|(o, _)| blobs.contains_key(o)) {
+        let was = before.get(o);
+        for r in now {
+            if !was.is_some_and(|w| w.iter().any(|x| x.0 == r.0)) {
+                let e = copied
+                    .entry(format!("loc{}", Multi::index_of(r.0)))
+                    .or_default();
+                *e = (e.0 + 1, e.1 + sizes[o]);
+            }
+        }
+    }
+    let said: Moved = p
+        .targets
+        .iter()
+        .filter(|t| !t.placed.is_zero())
+        .map(|t| (t.location.clone(), (t.placed.count, t.placed.bytes)))
+        .collect();
+    if said != copied {
+        return Err(format!("预览说复制 {said:?}，调和实际 {copied:?}"));
+    }
+    let here = format!("loc{i}");
+    let mut said_removed: Moved = p
+        .reclaim_from
+        .iter()
+        .map(|(l, a)| (l.clone(), (a.count, a.bytes)))
+        .collect();
+    let said_here = said_removed.remove(&here);
+    let removed = gone(&after, &|l| l != lid(i));
+    if said_removed != removed {
+        return Err(format!("预览说移除 {said_removed:?}，调和实际 {removed:?}"));
+    }
+    let LocationChange::Drain { .. } = change else {
+        if *change != LocationChange::Remove && said_here != gone(&after, &|_| true).remove(&here) {
+            return Err(format!("预览说从 {here} 移除 {said_here:?}，和实际不同"));
+        }
+        return Ok(());
+    };
+    // 缓存副本由淘汰去掉。几个都在排空时先淘汰哪个看到期时间，预览不管。
+    let drained = |l: &&LocationInfo| l.desired == DesiredState::Drained;
+    if m.view.lock().unwrap().iter().filter(drained).count() > 1 {
+        return Ok(());
+    }
+    let waits = m
+        .layer
+        .drain_blockers(lid(i))
+        .map_err(|e| e.to_string())?
+        .waits;
+    m.layer.evict_expired().map_err(|e| e.to_string())?;
+    let left = replica_rows(m);
+    let removed_here = gone(&left, &|l| l == lid(i)).remove(&here);
+    if said_here != removed_here {
+        return Err(format!("预览说搬空 {said_here:?}，实际 {removed_here:?}"));
+    }
+    let of = |kinds: &[Obstacle]| {
+        let list = p.stuck.iter().filter(|s| kinds.contains(&s.why));
+        list.fold((0, 0), |a, s| {
+            (a.0 + s.amount.count as usize, a.1 + s.amount.bytes)
+        })
+    };
+    let unplaced = of(&[
+        Obstacle::Named,
+        Obstacle::NoMatch,
+        Obstacle::Quarantined,
+        Obstacle::NoRoom,
+        Obstacle::Unwritable,
+    ]);
+    let protected = m.layer.drain_blockers(lid(i)).map_err(|e| e.to_string())?;
+    let protected = protected.protected;
+    let said = (
+        unplaced,
+        of(&[Obstacle::Named]),
+        of(&[Obstacle::Unreachable]),
+        of(&[Obstacle::MinCopies]),
+    );
+    let real = (waits.unplaced, waits.named, waits.unreachable, protected);
+    if said != real {
+        return Err(format!(
+            "预览说留下 {said:?}（放不下、点名、等上线、保底），实际 {real:?}：{:?}",
+            p.stuck
+        ));
+    }
+    Ok(())
+}
+
 /// 默认的策略换成 `policies.default`：换之前的预览和换了之后调和真正做的一样。先按原来的设置
 /// 调和到不再变化，免得把那时就该做的事算进来。
 fn check_preview(m: &Multi, ids: &[BlobId; FILES], policies: &FilePolicies) -> Result<(), String> {
     let old = m.policy.lock().unwrap().default.clone();
     let reconcile = || m.layer.reconcile().map_err(|e| format!("reconcile {e}"));
-    let mut before = replica_rows(m);
-    let mut failed = 0;
-    for round in 0.. {
-        failed = reconcile()?.failed;
-        let now = replica_rows(m);
-        if now == before {
-            break;
-        }
-        if round == 5 {
-            return Err("按原来的设置调和了几次还在变".into());
-        }
-        before = now;
-    }
+    let (before, mut failed) = settle(m)?;
     let follow: Vec<BlobId> = match policies.own {
         Some(_) => vec![ids[0]],
         None => ids.to_vec(),
@@ -1782,20 +2194,7 @@ fn check_preview(m: &Multi, ids: &[BlobId; FILES], policies: &FilePolicies) -> R
         return Ok(());
     }
     let after = replica_rows(m);
-    let sizes: BTreeMap<ObjectId, u64> = m
-        .meta
-        .with(|c| {
-            let mut stmt = c.prepare("SELECT object_id, stored_size FROM object")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
-            let mut out = BTreeMap::new();
-            for row in rows {
-                let (o, size) = row?;
-                out.insert(ObjectId(o.try_into().unwrap()), size as u64);
-            }
-            Ok(out)
-        })
-        .unwrap();
+    let sizes = object_sizes(m);
     let name = |l: LocationId| format!("loc{}", Multi::index_of(l));
     let blobs = blob_of_objects(m);
     let mut copied: BTreeMap<String, u64> = BTreeMap::new();
@@ -1870,6 +2269,21 @@ proptest! {
             .collect();
         all.extend(steps);
         run(&all).map_err(TestCaseError::fail)?;
+    }
+
+    /// 随便改设置和存储位置的状态之后强制移除一个：预览说的丢失、补齐和移除与实际一样。
+    #[test]
+    fn a_preview_of_a_forced_removal_says_what_then_happens(
+        steps in prop::collection::vec(arb_setting_step(), 0..10), i in 0usize..4
+    ) {
+        let mut all: Vec<Step> = (0..FILES)
+            .flat_map(|file| [
+                Step::Write { file, off: 0, data: vec![file as u8 + 1; 10] },
+                Step::Flush(file),
+            ])
+            .collect();
+        all.extend(steps);
+        run_then_remove(&all, Some(i)).map_err(TestCaseError::fail)?;
     }
 
     #[test]
@@ -2169,7 +2583,7 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     m.set_offline(3, true);
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (2, 0));
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 2);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 2);
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
     // 过期了也不能淘汰：这是数据的唯一副本。
     m.clock.advance(Duration::from_secs(1000));
@@ -2181,7 +2595,7 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     m.set_offline(3, false);
     m.layer.reconcile().unwrap();
     assert_eq!(on_disk(&m, "b"), 2);
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     assert_eq!(m.layer.evict_expired().unwrap(), 2);
     m.clock.advance(Duration::from_secs(600));
     m.layer.reclaim().unwrap();
@@ -2203,15 +2617,6 @@ fn forcing_out_a_named_location_drops_no_other_copy() {
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
-    m.meta
-        .with(|c| {
-            Ok(c.execute(
-                "INSERT INTO location(location_id, name, driver, config, created_at)
-                 VALUES(?1, 'loc0', 'memory', '', 0)",
-                rusqlite::params![lid(0).0.as_slice()],
-            )?)
-        })
-        .unwrap();
     m.set_policy(named(&[0, 1]));
     assert!(
         crate::data::full_reconcile_requested(&m.meta)
@@ -2402,7 +2807,7 @@ fn the_write_cache_and_the_durable_copies_are_written_together() {
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     let status = m.layer.placement_status(id).unwrap();
     assert_eq!(status.clauses[0].have, 1);
     assert!(status.replicas.iter().any(|r| r.cache) && status.replicas.iter().any(|r| !r.cache));
@@ -2423,12 +2828,12 @@ fn a_flush_reports_on_the_write_cache_alone_while_durable_copies_are_still_being
     m.controls[3].hold(Op::Put);
     m.layer.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 0));
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
     m.controls[2].release(Op::Put);
     m.controls[3].release(Op::Put);
     m.layer.wait_background_writes();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
 
     // 反过来写缓存慢：持久副本写成就回报，晚写完的那份仍然记成带有效期的缓存副本。
     let m = Multi::new(4, p);
@@ -2654,13 +3059,13 @@ fn an_unusable_write_cache_makes_the_write_go_straight_to_durable_copies() {
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 1));
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     // 写缓存恢复之后照常只写写缓存。
     m.set_offline(0, false);
     m.layer.write_at(id, 6, b"ghijkl").unwrap();
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
 }
 
 #[test]
@@ -2892,10 +3297,8 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     m.flush(id).unwrap();
     // 两份，其中一份是缓存副本；这个 object 靠它才达到保底。
     assert_eq!(floor(&m, id), (2, 2, 1, 1));
-    let listed = m.layer.protected_cache_objects().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].1, 6);
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().protected_cache, (1, 6));
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     assert_eq!(
         m.layer.placement_status(id).unwrap().min_copies.count_by,
         None
@@ -2905,13 +3308,13 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     p.min_copies = MinCopies::of(1);
     m.set_policy(p.clone());
     assert_eq!(floor(&m, id), (1, 2, 1, 0));
-    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().protected_cache, (0, 0));
 
     // 保底 3 份：加上缓存副本也不够，缓存副本照样受保护。
     p.min_copies = MinCopies::of(3);
     m.set_policy(p.clone());
     assert_eq!(floor(&m, id), (3, 2, 1, 1));
-    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
 
     // 按盘计、预期位置两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
     p.expected_placement = vec![ReplicaRequirementClause::n_of(
@@ -2949,11 +3352,11 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     m.flush(id).unwrap();
     // 第一个 object 有持久副本了，第二个还只有写缓存那份。
     assert_eq!(floor(&m, id), (1, 1, 1, 1));
-    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
     m.layer.reconcile().unwrap();
     assert_eq!(floor(&m, id), (1, 2, 1, 0));
-    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().protected_cache, (0, 0));
 }
 
 #[test]

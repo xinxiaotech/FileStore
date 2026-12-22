@@ -1,7 +1,6 @@
 //! 元数据库快照的接口（设置页）：设置、最近一次的结果、下一次的时间、各存储位置上的快照。
 //! 现在做一份走任务接口（`/api/tasks/start?task=snapshot`）。
 
-use filestore_core::placement::Locations;
 use filestore_core::snapshot::{self, Every, SnapshotReport};
 use filestore_core::tasks::Kind;
 
@@ -76,7 +75,7 @@ pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     let now = now_ms();
     let next = snapshot::next_at(meta)
         .map_err(fs_err)?
-        .filter(|_| !svc.live.locations().is_empty())
+        .filter(|_| filestore_core::snapshot::wanted(&*svc.live))
         .map(|t| t.max(now));
     let running = svc.tasks.running().iter().any(|t| t.kind == Kind::Snapshot)
         || svc.tasks.queued().iter().any(|q| q.kind == Kind::Snapshot);

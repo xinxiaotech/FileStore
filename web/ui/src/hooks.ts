@@ -13,6 +13,7 @@ export interface Loaded<T> {
 /**
  * 读数据：挂载时读一次，deps 变了重读，给了 every 就每隔这么多毫秒重读。
  * deps 变了之后，读到新数据之前 data 是 undefined（不拿上一个目录的内容充数）；
+ * 上一次还没读完就跳过这一次：读得比间隔慢时（副本很多），不越积越多；一直没有回应的，过了时限算失败（见 api.ts 的 get），接着读。
  * 同一个 deps 下重读失败时 data 保留上一次的，error 给出原因。
  */
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = [], every?: number): Loaded<T> {
@@ -40,9 +41,18 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = [], every?:
   useEffect(() => {
     turn.current++
     keyRef.current = key
-    void reload()
+    let reading = false
+    const read = () => {
+      reading = true
+      void reload().then(() => {
+        reading = false
+      })
+    }
+    read()
     if (!every) return
-    const t = setInterval(() => void reload(), every)
+    const t = setInterval(() => {
+      if (!reading) read()
+    }, every)
     return () => clearInterval(t)
   }, [reload, every, key])
   const fresh = state.key === key

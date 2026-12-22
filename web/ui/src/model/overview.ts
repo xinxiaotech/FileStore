@@ -26,6 +26,8 @@ export interface OverviewData {
   freeMinusReserve: boolean
   /** 只有缓存副本、还没有持久副本的数据。 */
   cacheOnlyBytes: number
+  /** 上面这个数是多久以前数的，例如“3 分钟前”；现数的不给。 */
+  cacheOnlyAgo?: string | null
   /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）；后端还没有时不给。 */
   cacheOnlyAt?: string[]
   /** 预期位置没有达成的 object 数和一句说明；后端还没有时不给。 */

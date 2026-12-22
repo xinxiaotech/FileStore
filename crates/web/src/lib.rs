@@ -6,11 +6,13 @@
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod admin_api;
+mod counts;
 mod dav;
 mod drivers_api;
 mod files_api;
-mod http;
+pub mod http;
 mod json;
+mod location_api;
 mod mounts_api;
 mod periodic_api;
 mod policy_api;
@@ -29,8 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use filestore_core::data::{DataLayer, DrainWaits};
-use filestore_core::locations::{self, LiveLocations};
+use filestore_core::data::DataLayer;
+use filestore_core::locations::{self, LiveLocations, LossDigest};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
@@ -71,6 +73,10 @@ pub struct Services {
     pub tasks: Arc<filestore_core::tasks::Tasks>,
     /// “对已有文件应用”列出的改动：等用户挑选、开始。
     pub apply_plans: Mutex<rules_api::Plans>,
+    /// 正在算的存储位置改动的预览，用来问进度和取消。
+    pub location_previews: location_api::Previews,
+    /// 数好的份数、大小，留着再用一会儿。
+    pub counts: counts::PageCounts,
 }
 
 pub struct Server {
@@ -426,6 +432,18 @@ pub(crate) fn flag(req: &Request, name: &str) -> Result<bool, (u16, String)> {
     }
 }
 
+/// 参数 `tags`：存储位置标签，写成 `键=值`，用逗号分隔。
+fn tags_param(req: &Request) -> Result<Tags, (u16, String)> {
+    let mut tags = Tags::new();
+    for kv in param(req, "tags")?.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| bad("标签写成 键=值，用逗号分隔"))?;
+        tags.insert(k.to_string(), v.to_string());
+    }
+    Ok(tags)
+}
+
 /// 保留空间的一层设置：`bytes`（字节数）和 `percent`（占总空间的百分比）至少给一个，
 /// 都给时取较大者；不保留要明说（`bytes=0`）。两个都不给的拒绝：漏了参数不能当成不保留。
 fn reserve_param(req: &Request) -> Result<Reserve, (u16, String)> {
@@ -491,12 +509,11 @@ fn route(svc: &Services, req: &mut Request) -> R {
     let ctx = svc.fs.admin_ctx();
     match req.path.as_str() {
         "/api/status" => Ok(status(svc)),
-        "/api/locations" => Ok(Response::json(200, locations_json(svc))),
+        "/api/locations" => Ok(Response::json(200, locations_json(svc)?)),
         "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
         "/api/location/desired" => {
             need_post(req)?;
-            let desired = locations::parse_desired(param(req, "desired")?)
-                .ok_or_else(|| bad("期望状态只能是 enabled、read-only、offline、drained"))?;
+            let desired = locations::parse_settable_desired(param(req, "desired")?).map_err(bad)?;
             let name = param(req, "name")?;
             // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
             let no_fallback = flag(req, "no_fallback")?;
@@ -584,10 +601,16 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/browse" => mounts_api::browse(req),
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
-            let o = locations::occupancy(&svc.meta, param(req, "name")?).map_err(fs_err)?;
+            let name = param(req, "name")?;
+            let records = locations::list(&svc.meta).map_err(fs_err)?;
+            let id = records.into_iter().find(|r| r.name == name).map(|r| r.id);
+            let id = id.ok_or_else(|| bad(format!("没有名为 {name} 的存储位置")))?;
+            let survey = counts::survey(svc).ok_or_else(uncounted)?;
+            let o = survey.value.locations.get(&id).cloned().unwrap_or_default();
             Ok(Response::json(
                 200,
                 json::object(&[
+                    ("counted_at", survey.at_ms.to_string()),
                     ("replica_count", o.replica_count.to_string()),
                     ("only_copy_count", o.only_copy_count.to_string()),
                     ("only_copy_bytes", o.only_copy_bytes.to_string()),
@@ -605,6 +628,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        "/api/location/preview" => location_api::get(svc, req),
+        "/api/location/preview/progress" => location_api::progress(svc, req),
+        "/api/location/preview/cancel" => location_api::cancel(svc, req),
         "/api/location/remove" => {
             need_post(req)?;
             let name = param(req, "name")?;
@@ -613,8 +639,26 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .into_iter()
                 .find(|r| r.name == name)
                 .map(|r| r.id);
-            let removed = locations::remove(&svc.meta, name, flag(req, "force")?)
-                .map_err(|e| (409, e.to_string()))?;
+            // 强制移除必须带上 confirm，照抄用户看过的那次预览给的：会读不到的数据和那时不一样就拒绝。
+            // 不带就不移除，不能让人没看过就丢数据。
+            let force = flag(req, "force")?;
+            let confirmed = if force {
+                let shown = req.query.get("confirm").and_then(|v| LossDigest::parse(v));
+                Some(shown.ok_or_else(|| {
+                    bad("强制移除要带上预览给的 confirm（见 /api/location/preview?change=remove）")
+                })?)
+            } else {
+                None
+            };
+            svc.live.invalidate();
+            let removed = locations::remove_confirmed(
+                &svc.meta,
+                name,
+                force,
+                &svc.layer.location_view(),
+                confirmed,
+            )
+            .map_err(|e| (409, e.to_string()))?;
             if let Some(id) = id {
                 svc.live.detach(&svc.layer, id);
             }
@@ -622,6 +666,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 200,
                 json::object(&[
                     ("lost", removed.lost.to_string()),
+                    ("unreadable", removed.unreadable.to_string()),
                     ("quarantined", removed.quarantined.to_string()),
                     // 还点名它的设置（强制移除时可能有）：从此显示“已移除的存储位置”。
                     ("named_by", strings(&removed.named_by)),
@@ -688,13 +733,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/location/tags" => {
             need_post(req)?;
-            let mut tags = Tags::new();
-            for kv in param(req, "tags")?.split(',').filter(|s| !s.is_empty()) {
-                let (k, v) = kv
-                    .split_once('=')
-                    .ok_or_else(|| bad("标签写成 键=值，用逗号分隔"))?;
-                tags.insert(k.to_string(), v.to_string());
-            }
+            let tags = tags_param(req)?;
             locations::set_tags(&svc.meta, param(req, "name")?, &tags).map_err(fs_err)?;
             svc.live.invalidate();
             Ok(ok())
@@ -716,6 +755,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 cfg = cfg.with(k.trim(), v.trim());
             }
             let name = param(req, "name")?;
+            // 添加之后是待启用；enable=1 马上启用。
+            let enable = flag(req, "enable")?;
             locations::add(
                 &svc.meta,
                 svc.drivers.as_ref(),
@@ -725,7 +766,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 cfg,
             )
             .map_err(fs_err)?;
-            // 添加成功后立即接入，不用重启。
+            if enable {
+                locations::set_desired(&svc.meta, name, DesiredState::Enabled).map_err(fs_err)?;
+            }
+            // 添加成功后立即接入，不用重启：待启用的也要看得到空间。
             svc.live
                 .attach_new(&svc.layer, svc.drivers.as_ref(), name)
                 .map_err(|e| (500, e))?;
@@ -862,8 +906,10 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
 
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
-    let cache_only = svc.layer.cache_only_objects().unwrap_or_default();
-    let protected = svc.layer.protected_cache_objects().unwrap_or_default();
+    let survey = counts::survey(svc);
+    let (cache_only, protected) = survey.as_ref().map_or(((0, 0), (0, 0)), |s| {
+        (s.value.cache_only, s.value.protected_cache)
+    });
     let (total, free) = svc.layer.capacity();
     let locs = svc.live.locations();
     let online = locs
@@ -874,17 +920,16 @@ fn status(svc: &Services) -> Response {
         200,
         json::object(&[
             ("dirty_bytes", svc.layer.dirty_bytes().to_string()),
-            ("cache_only_object_count", cache_only.len().to_string()),
+            // 下面四个数是什么时候的（毫秒）：副本很多时不是每次都现数。
             (
-                "cache_only_bytes",
-                cache_only.iter().map(|(_, s)| *s).sum::<u64>().to_string(),
+                "counted_at",
+                json::opt_u64(survey.as_ref().map(|s| s.at_ms)),
             ),
+            ("cache_only_object_count", cache_only.0.to_string()),
+            ("cache_only_bytes", cache_only.1.to_string()),
             // 靠缓存副本才达到保底份数的 object（只有缓存副本的也在其中）。
-            ("protected_cache_object_count", protected.len().to_string()),
-            (
-                "protected_cache_bytes",
-                protected.iter().map(|(_, s)| *s).sum::<u64>().to_string(),
-            ),
+            ("protected_cache_object_count", protected.0.to_string()),
+            ("protected_cache_bytes", protected.1.to_string()),
             ("location_count", locs.len().to_string()),
             ("online_location_count", online.to_string()),
             ("capacity_total", total.to_string()),
@@ -974,7 +1019,16 @@ fn strings(list: &[String]) -> String {
     json::array(list.iter().map(|s| json::string(s)).collect())
 }
 
-fn locations_json(svc: &Services) -> String {
+/// 数不出来时的错误。
+fn uncounted() -> (u16, String) {
+    (
+        500,
+        "数不出存储位置上有多少副本：元数据库读不出来，或者服务正在停止".into(),
+    )
+}
+
+fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
+    let survey = counts::survey(svc).ok_or_else(uncounted)?;
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
@@ -987,19 +1041,21 @@ fn locations_json(svc: &Services) -> String {
         let waiting = waiting.iter().find(|w| w.id == r.id);
         let auto = waiting.and_then(|w| w.auto.as_ref());
         let health = svc.live.health_of(r.id);
-        let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
+        let occ = survey
+            .value
+            .locations
+            .get(&r.id)
+            .cloned()
+            .unwrap_or_default();
         // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、等
         // 别的存储位置上线的、受保护的缓存副本）。
         let draining = r.desired == DesiredState::Drained;
-        let empty = occ.replica_count == 0;
-        let (protected, waits) = match (draining, empty) {
-            (false, _) => (None, None),
-            (true, true) => (Some((0, 0)), Some(DrainWaits::default())),
-            (true, false) => (
-                svc.layer.protected_on(r.id).ok(),
-                svc.layer.drain_waits(r.id).ok(),
-            ),
-        };
+        // 刚开始排空、还没有重新数完的是 null。
+        let blockers = survey.value.drains.get(&r.id).filter(|_| draining);
+        let (protected, waits) = (
+            blockers.map(|b| b.protected),
+            blockers.map(|b| b.waits.clone()),
+        );
         let problem = svc.live.problem_of(r.id);
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
@@ -1007,18 +1063,9 @@ fn locations_json(svc: &Services) -> String {
             filestore_core::periodic::resolve(r.check_every, check_global);
         // 按生效的周期现在到期的副本：份数和大小（不定期检查的、读不出来的是 null）。设置周期的
         // 对话框要说明。
-        let check_due = match check_every.ms() {
-            Some(ms) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                // 读不出来时不给，界面上照实说不知道。
-                filestore_core::periodic::due_at(&svc.meta, r.id, now, ms)
-                    .ok()
-                    .map(|(n, b, _)| (n, b))
-            }
-            None => None,
-        };
+        let check_due = check_every
+            .ms()
+            .map(|_| survey.value.due.get(&r.id).copied().unwrap_or_default());
         // 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。
         let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         // 和存储位置视图同一个判断：可用空间不高于保留空间。
@@ -1151,6 +1198,8 @@ fn locations_json(svc: &Services) -> String {
                 "confirming",
                 health.as_ref().is_some_and(|h| h.confirming()).to_string(),
             ),
+            // 份数和大小是什么时候的（毫秒）：副本很多时不是每次都现数。
+            ("counted_at", survey.at_ms.to_string()),
             ("replica_count", occ.replica_count.to_string()),
             ("replica_bytes", occ.replica_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),
@@ -1195,5 +1244,5 @@ fn locations_json(svc: &Services) -> String {
             ),
         ]));
     }
-    json::array(out)
+    Ok(json::array(out))
 }

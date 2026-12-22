@@ -204,7 +204,8 @@ impl RecoveryWatch {
         self.online = view
             .locations()
             .into_iter()
-            .filter(|l| l.observed == ObservedState::Online)
+            // 待启用的不查，启用时算刚上线。
+            .filter(|l| l.observed == ObservedState::Online && l.desired != DesiredState::Pending)
             .map(|l| (l.id, self.online.get(&l.id).copied().unwrap_or(now)))
             .collect();
         let Ok(Some(hold)) = layer.recovery_hold() else {
@@ -343,9 +344,10 @@ impl Maintainer {
                     if layer.has_suspects() {
                         due.push(Kind::Recheck);
                     }
-                    // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有存储位置
-                    // 时不做。
-                    if opts.snapshots && snapshot_due(&layer, &tasks, !view.locations().is_empty())
+                    // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有启用
+                    // 过的存储位置时不做。
+                    if opts.snapshots
+                        && snapshot_due(&layer, &tasks, crate::snapshot::wanted(&*view))
                     {
                         due.push(Kind::Snapshot);
                     }
@@ -808,6 +810,7 @@ mod tests {
             s.init(id).unwrap();
             let m = Arc::new(ManagedStore::new(id, Arc::new(s), opts.clone()));
             health.push((id, m.health()));
+            crate::testkit::record_locations(&meta, [(id, format!("l{i}").as_str())]);
             stores.push((id, m.clone()));
             managed.push(m);
             controls.push(c);
@@ -1727,14 +1730,14 @@ mod tests {
         assert_eq!(r.missing, [(objects[0], LocationId([1; 16]))]);
     }
 
-    /// 给 `setup` 的存储位置补上记录：定期检查按记录里的周期选副本。
+    /// `setup` 的存储位置的记录按添加的先后列出：定期检查按记录里的周期选副本。
     fn records(layer: &DataLayer, n: usize) {
         layer
             .meta()
             .with(|c| {
                 for i in 0..n {
                     c.execute(
-                        "INSERT INTO location(location_id, name, driver, config, created_at)
+                        "INSERT OR REPLACE INTO location(location_id, name, driver, config, created_at)
                          VALUES(?1, ?2, 'memory', '', ?3)",
                         rusqlite::params![[i as u8 + 1; 16].as_slice(), format!("l{i}"), i as i64],
                     )?;

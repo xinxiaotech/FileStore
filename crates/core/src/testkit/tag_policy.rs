@@ -44,6 +44,7 @@ fn world_with_locations() -> (Arc<Meta>, Fs, Vec<LocationInfo>) {
         info.free = Some(1 << 30);
         infos.push(info);
     }
+    super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
     let options = Options {
         max_object_size: 6,
         ..Options::default()
@@ -292,16 +293,6 @@ fn a_preview_tells_what_reconcile_then_does() {
 fn a_preview_of_named_locations_tells_what_reconcile_then_does() {
     let (meta, fs, locations) = world_with_locations();
     let root = Ctx::root();
-    for l in &locations {
-        meta.with(|c| {
-            Ok(c.execute(
-                "INSERT INTO location(location_id, name, driver, config, created_at)
-                 VALUES(?1, ?2, 'memory', '', 0)",
-                params![l.id.0.as_slice(), l.name],
-            )?)
-        })
-        .unwrap();
-    }
     let hdd = one_on(&meta, "一份", "hdd");
     policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
     let ino = fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;

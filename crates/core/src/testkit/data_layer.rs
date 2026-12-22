@@ -108,6 +108,7 @@ impl Env {
     pub fn with_compact_threshold(threshold: usize) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.init_tile_size(TILE_SIZE).unwrap();
+        super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
         let (store, control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
         let clock = ManualClock::new(Timestamp(1_000_000));
@@ -924,6 +925,7 @@ mod tests {
             let meta = Arc::new(Meta::open(&db).unwrap());
             if first {
                 meta.init_tile_size(TILE_SIZE).unwrap();
+                crate::testkit::record_locations(&meta, [(LocationId([1; 16]), "l")]);
             }
             let store = LocalDirDriver.open(&config).unwrap();
             if first {
