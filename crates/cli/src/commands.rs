@@ -409,14 +409,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 println!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
             }
             if rec.desired == DesiredState::Drained {
-                let protected = opened
+                let blockers = opened
                     .layer
-                    .protected_on(rec.id)
+                    .drain_blockers(rec.id)
                     .map_err(|e| e.to_string())?;
-                let waits = opened
-                    .layer
-                    .drain_waits(rec.id)
-                    .map_err(|e| e.to_string())?;
+                let (protected, waits) = (blockers.protected, blockers.waits);
                 let names = locations::names(&opened.meta).map_err(|e| e.to_string())?;
                 let config = policy_store::config(&opened.meta).map_err(|e| e.to_string())?;
                 let named_by = policy_store::placements_text(&config, &waits.named_placements);
@@ -1585,7 +1582,8 @@ pub(crate) fn maintain_status(
     )
     .map_err(|e| e.to_string())?;
     // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
-    let (fallback, fallback_bytes) = layer.fallback_objects().unwrap_or_default();
+    let survey = layer.survey().unwrap_or_default();
+    let (fallback, fallback_bytes) = survey.fallback;
     if fallback > 0 {
         writeln!(
             out,
@@ -1645,7 +1643,7 @@ pub(crate) fn maintain_status(
             v.cache_only_count
         ));
     }
-    let protected = layer.protected_cache_objects().map_or(0, |v| v.len());
+    let protected = survey.protected_cache.0;
     if protected > 0 {
         todo.push(format!(
                     "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"

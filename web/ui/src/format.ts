@@ -20,6 +20,14 @@ export function span(ms: number): string {
   return `${Math.floor(m / 60 / 24)} 天`
 }
 
+/**
+ * 副本很多时，后端不是每次都现数份数和大小，会说明是什么时候数的。旧得要说出来时（超过 1 分钟）给出“3 分钟前”，
+ * 不用说或者不知道时是 null。
+ */
+export function countedAgo(at: number | null | undefined, now: number): string | null {
+  return at != null && now - at > 60_000 ? `${span(now - at)}前` : null
+}
+
 /** 毫秒数 → “10 秒”“3 分钟”这样的一小段时间，不满的进一。 */
 export function shortSpan(ms: number): string {
   const s = Math.max(1, Math.ceil(ms / 1000))

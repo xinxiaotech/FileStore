@@ -201,8 +201,11 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
     let locs = svc.live.locations();
     let fallback = policy_store::fallback(&svc.meta).map_err(err)?;
     let names = LocationNames::from(locs.as_slice());
-    let (hits, unmatched) = policy_preview::binding_hits(&svc.meta, config).map_err(err)?;
-    let (on_fallback, on_fallback_bytes) = svc.layer.fallback_objects().unwrap_or_default();
+    let counted = crate::counts::binding_hits(svc, version, config);
+    let counted = counted.ok_or((500, "数不出绑定命中的文件".to_string()))?;
+    let (hits, unmatched) = &counted.value;
+    let survey = crate::counts::survey(svc);
+    let (on_fallback, on_fallback_bytes) = survey.as_ref().map_or((0, 0), |s| s.value.fallback);
     let policy = config.fs_level_policy().map_err(err)?;
     let warnings = policy_store::warnings(&policy, fallback.as_ref(), &locs)
         .iter()
@@ -273,6 +276,8 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
         ("requirements", json::array(requirements)),
         ("bindings", json::array(bindings)),
         ("fs_level", parts_json(&config.fs_level)),
+        // 各条绑定和文件系统级设置的文件数是什么时候的（毫秒）：文件很多时不是每次都现数。
+        ("files_counted_at", counted.at_ms.to_string()),
         ("fs_level_file_count", unmatched.to_string()),
         // 按标签的写在 `fallback`，点名的在 `fallback_named`；两个都是 null 就是不用。
         (
@@ -295,6 +300,11 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
             fallback
                 .as_ref()
                 .map_or("[]".into(), |sel| matched(sel, &locs)),
+        ),
+        // 下面两个数是什么时候的（毫秒）。
+        (
+            "fallback_counted_at",
+            json::opt_u64(survey.as_ref().map(|s| s.at_ms)),
         ),
         ("fallback_object_count", on_fallback.to_string()),
         ("fallback_bytes", on_fallback_bytes.to_string()),

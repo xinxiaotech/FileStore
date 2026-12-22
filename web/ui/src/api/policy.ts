@@ -57,12 +57,16 @@ export interface ApiPolicy {
   bindings: ApiBinding[]
   fsLevel: ApiParts
   /** 一条绑定都没命中的普通文件数。 */
+  /** 文件数是什么时候数的（毫秒）。 */
+  filesCountedAt: number
   fsLevelFileCount: number
   /** 备用存储位置，写成 键=值,键=值，点名的在 fallbackNamed；两个都是 null 就是不用。它是文件系统级的设置，不属于策略。 */
   fallback: string | null
   fallbackNamed: ApiNamed[] | null
   fallbackMatched: string[]
   /** 现在有副本放在备用存储位置上的 object 数和字节数。 */
+  /** 下面两个数是什么时候数的（毫秒）；没数出来时为 null。 */
+  fallbackCountedAt: number | null
   fallbackObjectCount: number
   fallbackBytes: number
   /** 按现在的存储位置，文件系统级设置看得出的矛盾和需要知道的后果。 */

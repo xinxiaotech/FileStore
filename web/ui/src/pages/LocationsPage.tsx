@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ApiError, errorText } from '../api'
 import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, getUsage, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
+import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
@@ -107,11 +108,12 @@ function ForceRemoveConfirm({ l, onCancel, onRemoved }: { l: LocationInfo; onCan
  * 下线时后端给不出涉及哪些文件，对话框在那里标“未实现”。排空时 onConfirm 收到这次排空可不可以用备用存储位置。
  */
 function ConfirmDialog({ kind, l, onCancel, onConfirm, onRemoved }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void; onRemoved: (r: Removed, at: string[]) => void }) {
+  const { now: time } = useApp()
   const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data
   const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
   switch (kind) {
     case 'take-offline':
-      return <TakeOfflineDialog l={now} onCancel={onCancel} onConfirm={() => onConfirm()} />
+      return <TakeOfflineDialog l={now} countedAgo={countedAgo(usage?.countedAt ?? l.countedAt, time)} onCancel={onCancel} onConfirm={() => onConfirm()} />
     case 'drain':
       return <DrainConfirm l={now} onCancel={onCancel} onConfirm={onConfirm} />
     case 'remove':

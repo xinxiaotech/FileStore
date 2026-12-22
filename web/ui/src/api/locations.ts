@@ -47,6 +47,8 @@ export interface ApiLocation {
   autoBackFailed: string | null
   /** 正在自动上线，过了好一会儿还没有回应。 */
   autoBackStuck: boolean
+  /** 下面这些份数和大小是什么时候数的（毫秒）：副本很多时不是每次都现数。 */
+  countedAt: number
   replicaCount: number
   replicaBytes: number
   onlyCopyCount: number
@@ -153,6 +155,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     checkEveryFrom: l.checkEveryFrom,
     checkEverySetting: l.checkEverySetting == null ? null : toCheckEvery(l.checkEverySetting),
     checkDue: l.checkDueCount == null || l.checkDueBytes == null ? null : { count: l.checkDueCount, bytes: l.checkDueBytes },
+    countedAt: l.countedAt,
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
@@ -233,6 +236,8 @@ export const renameLocation = (name: string, newName: string) => post('/api/loca
 
 /** 一个存储位置上还有多少东西（`/api/location/usage`）：排空的进度，也是下线和移除前要看的。 */
 export interface LocationUsage {
+  /** 这些数是什么时候数的（毫秒）。 */
+  countedAt: number
   /** 这里的副本数。 */
   replicaCount: number
   /** 其中 object 在别处没有副本的数目和字节数。 */

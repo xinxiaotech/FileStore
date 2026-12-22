@@ -619,7 +619,7 @@ fn changes(
 /// 每条绑定的条件命中多少个普通文件（不论前面的绑定是否已经给出了各部分），按绑定的顺序；
 /// 以及一条绑定都没命中、全部用文件系统级设置的普通文件数。
 pub fn binding_hits(meta: &Meta, config: &PolicyConfig) -> Result<(Vec<usize>, usize), DataError> {
-    meta.with(|c| {
+    meta.read(|c| {
         let mut tags: HashMap<i64, Tags> = HashMap::new();
         let mut st = c.prepare("SELECT ino FROM inode WHERE blob_id IS NOT NULL")?;
         for row in st.query_map([], |r| r.get::<_, i64>(0))? {

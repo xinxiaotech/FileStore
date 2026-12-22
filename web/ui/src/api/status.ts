@@ -14,6 +14,8 @@ export interface Status {
   createdAt: number | null
   /** 还在内存里、没有存到盘上的字节数。 */
   dirtyBytes: number
+  /** 下面两个数是什么时候数的（毫秒）；没数出来时为 null。 */
+  countedAt: number | null
   cacheOnlyObjectCount: number
   cacheOnlyBytes: number
   locationCount: number

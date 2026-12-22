@@ -68,6 +68,7 @@
 | 排空 | 期望状态的值 `Drained`（`drained`） | 目标是存储位置上不再有副本：把副本放到别处，完成后才能移除 |
 | 取消排空 | `cancel_drain`，命令 `location cancel-drain` | 排空中的存储位置回到排空之前的期望状态（启用或只读）；已经搬走的数据不再搬回 |
 | 唯一副本 | only copy，字段 `only_copy_bytes` | 某个 object 只在这一个存储位置上有的副本 |
+| 清点 | `Survey`，`DataLayer::survey` | 看一遍全部副本，数出各存储位置和整个文件系统的份数、大小；`counted_at` 是从什么时候开始数的 |
 | 调和 | reconcile | 后台按策略补缺的副本、删多余的副本 |
 | 全量调和的请求 | `param` 里的键 `reconcile_requested`，`request_full_reconcile` | 绑定、副本要求、文件系统级设置改了之后记下的“尽快对所有 object 调和一次”，做完才清掉 |
 | 整理 | compact | 把 tile 里零碎、被遮住的 slice 重写成新 object |

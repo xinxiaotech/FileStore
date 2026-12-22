@@ -85,10 +85,12 @@ export interface FsLevelSettings {
   builtin: FsLevelParts
   /** 五部分都来自这里的文件数（没有任何绑定命中）；后端还没有时不给。 */
   fileCount?: number
+  /** 这个和各条绑定的文件数是多久以前数的，例如“3 分钟前”；现数的不给。 */
+  filesAgo?: string | null
   /** 备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。selector 空、也没有 named 表示不用；named 是点名的；matched 是它现在匹配到的存储位置。后端还没有时不给。 */
   fallback?: { selector: string; named?: NamedLocation[]; matched: string[] }
   /** 现在放在备用存储位置上的副本：object 数和字节数；没有时为 null。 */
-  onFallback: { objectCount: number; bytes: number } | null
+  onFallback: { objectCount: number; bytes: number; ago?: string | null } | null
 }
 
 /** 目录上的新文件规则：在这个目录及子目录里新建的普通文件自动得到哪些标签。 */

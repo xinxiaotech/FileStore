@@ -23,6 +23,8 @@ function Failed({ error }: { error?: string }) {
 export function TakeOfflineDialog(p: {
   l: LocationInfo
   affected?: AffectedData
+  /** 这些数是多久以前数的，例如“3 分钟前”；现数的不给。 */
+  countedAgo?: string | null
   onCancel: () => void
   onConfirm: () => void
 }) {
@@ -63,6 +65,7 @@ export function TakeOfflineDialog(p: {
       ) : (
         <Note kind="info">所有数据在别处都有副本，下线不会让任何文件读不到。</Note>
       )}
+      {p.countedAgo && <Note kind="warn">{`副本很多，这是 ${p.countedAgo}数的：那之后写入的数据不在里面。`}</Note>}
       <span className="muted">系统会停止读写它，先等进行中的操作结束；等太久会提示你，不会强行中断。</span>
       {risky && (
         <label className="check">

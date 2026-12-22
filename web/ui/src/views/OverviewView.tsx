@@ -53,7 +53,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
           <Stat
             label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
             value={size(d.cacheOnlyBytes)}
-            chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}</Chip>}
+            chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
           <Stat label="放置未达成的 object" value={d.unmet ? d.unmet.objectCount.toLocaleString() : '—'} chip={d.unmet ? <Chip kind={d.unmet.objectCount ? 'warn' : 'ok'}>{d.unmet.note}</Chip> : todo} />
         </div>

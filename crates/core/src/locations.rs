@@ -322,29 +322,7 @@ pub struct Overview {
 
 /// 数据概况；`copies` 是策略要求的副本数。
 pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
-    Ok(meta.with(|c| {
-        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, crate::data::DataError> {
-            Ok(c.query_row(sql, p, |r| r.get(0))?)
-        };
-        let durable = "(SELECT COUNT(*) FROM replica r WHERE r.object_id = o.object_id AND r.expire_at IS NULL AND r.quarantined_at IS NULL)";
-        Ok(Overview {
-            object_count: one("SELECT COUNT(*) FROM object", &[])? as u64,
-            object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM object", &[])? as u64,
-            under_replicated_count: one(
-                &format!("SELECT COUNT(*) FROM object o WHERE {durable} < ?1"),
-                &[&(copies as i64)],
-            )? as u64,
-            cache_only_count: one(
-                &format!("SELECT COUNT(*) FROM object o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replica r WHERE r.object_id = o.object_id AND r.quarantined_at IS NULL)"),
-                &[],
-            )? as u64,
-            pending_delete_count: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
-            quarantined_count: one(
-                "SELECT COUNT(*) FROM replica WHERE quarantined_at IS NOT NULL",
-                &[],
-            )? as u64,
-        })
-    })?)
+    Ok(crate::data::overview(meta, copies)?)
 }
 
 /// 存储位置标签写得对不对：预览和保存用同一套核对。
@@ -553,56 +531,9 @@ pub struct Occupancy {
 
 pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
     let id = find_by_name(meta, name)?;
-    Ok(meta.with(|c| {
-        let loc = id.0.as_slice();
-        let (replica_count, replica_bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NULL",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (only, bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM replica x
-                               WHERE x.object_id = r.object_id AND x.location_id <> ?1
-                                 AND x.quarantined_at IS NULL)",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (quarantined, quarantined_bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NOT NULL",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (fallback, fallback_bytes): (i64, i64) = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replica r
-             JOIN object o ON o.object_id = r.object_id
-             WHERE r.location_id=?1 AND r.quarantined_at IS NULL AND r.fallback=1",
-            params![loc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let pending: i64 = c.query_row(
-            "SELECT COUNT(*) FROM gc_queue WHERE location_id=?1",
-            params![loc],
-            |r| r.get(0),
-        )?;
-        Ok(Occupancy {
-            replica_count: replica_count as usize,
-            replica_bytes: replica_bytes as u64,
-            only_copy_count: only as usize,
-            only_copy_bytes: bytes as u64,
-            pending_delete_count: pending as usize,
-            quarantined_count: quarantined as usize,
-            quarantined_bytes: quarantined_bytes as u64,
-            fallback_replica_count: fallback as usize,
-            fallback_replica_bytes: fallback_bytes as u64,
-        })
-    })?)
+    Ok(crate::data::occupancies(meta)?
+        .remove(&id)
+        .unwrap_or_default())
 }
 
 /// 移除存储位置的结果。

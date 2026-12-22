@@ -166,8 +166,8 @@ pub fn due_at(
 ) -> Result<(usize, u64, Option<u64>), DataError> {
     let cutoff = now_ms as i64 - every_ms as i64;
     // 只看到期的那些和最早到期的一份，走 `replica_verified` 索引：不必扫一遍存储位置上的
-    // 全部副本（常驻进程每分钟算一次，期间元数据库的锁一直拿着）。
-    meta.with(|c| {
+    // 全部副本（常驻进程每分钟算一次）。
+    meta.read(|c| {
         let (due, bytes): (i64, i64) = c.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)

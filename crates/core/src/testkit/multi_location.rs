@@ -2134,7 +2134,11 @@ fn check_location_preview(
     if m.view.lock().unwrap().iter().filter(drained).count() > 1 {
         return Ok(());
     }
-    let waits = m.layer.drain_waits(lid(i)).map_err(|e| e.to_string())?;
+    let waits = m
+        .layer
+        .drain_blockers(lid(i))
+        .map_err(|e| e.to_string())?
+        .waits;
     m.layer.evict_expired().map_err(|e| e.to_string())?;
     let left = replica_rows(m);
     let removed_here = gone(&left, &|l| l == lid(i)).remove(&here);
@@ -2154,7 +2158,8 @@ fn check_location_preview(
         Obstacle::NoRoom,
         Obstacle::Unwritable,
     ]);
-    let protected = m.layer.protected_on(lid(i)).map_err(|e| e.to_string())?;
+    let protected = m.layer.drain_blockers(lid(i)).map_err(|e| e.to_string())?;
+    let protected = protected.protected;
     let said = (
         unplaced,
         of(&[Obstacle::Named]),
@@ -2578,7 +2583,7 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     m.set_offline(3, true);
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (2, 0));
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 2);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 2);
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
     // 过期了也不能淘汰：这是数据的唯一副本。
     m.clock.advance(Duration::from_secs(1000));
@@ -2590,7 +2595,7 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     m.set_offline(3, false);
     m.layer.reconcile().unwrap();
     assert_eq!(on_disk(&m, "b"), 2);
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     assert_eq!(m.layer.evict_expired().unwrap(), 2);
     m.clock.advance(Duration::from_secs(600));
     m.layer.reclaim().unwrap();
@@ -2802,7 +2807,7 @@ fn the_write_cache_and_the_durable_copies_are_written_together() {
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     let status = m.layer.placement_status(id).unwrap();
     assert_eq!(status.clauses[0].have, 1);
     assert!(status.replicas.iter().any(|r| r.cache) && status.replicas.iter().any(|r| !r.cache));
@@ -2823,12 +2828,12 @@ fn a_flush_reports_on_the_write_cache_alone_while_durable_copies_are_still_being
     m.controls[3].hold(Op::Put);
     m.layer.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 0));
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
     m.controls[2].release(Op::Put);
     m.controls[3].release(Op::Put);
     m.layer.wait_background_writes();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
 
     // 反过来写缓存慢：持久副本写成就回报，晚写完的那份仍然记成带有效期的缓存副本。
     let m = Multi::new(4, p);
@@ -3054,13 +3059,13 @@ fn an_unusable_write_cache_makes_the_write_go_straight_to_durable_copies() {
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 1));
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     // 写缓存恢复之后照常只写写缓存。
     m.set_offline(0, false);
     m.layer.write_at(id, 6, b"ghijkl").unwrap();
     m.flush(id).unwrap();
     assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (1, 1));
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
 }
 
 #[test]
@@ -3292,10 +3297,8 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     m.flush(id).unwrap();
     // 两份，其中一份是缓存副本；这个 object 靠它才达到保底。
     assert_eq!(floor(&m, id), (2, 2, 1, 1));
-    let listed = m.layer.protected_cache_objects().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].1, 6);
-    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().protected_cache, (1, 6));
+    assert_eq!(m.layer.survey().unwrap().cache_only, (0, 0));
     assert_eq!(
         m.layer.placement_status(id).unwrap().min_copies.count_by,
         None
@@ -3305,13 +3308,13 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     p.min_copies = MinCopies::of(1);
     m.set_policy(p.clone());
     assert_eq!(floor(&m, id), (1, 2, 1, 0));
-    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().protected_cache, (0, 0));
 
     // 保底 3 份：加上缓存副本也不够，缓存副本照样受保护。
     p.min_copies = MinCopies::of(3);
     m.set_policy(p.clone());
     assert_eq!(floor(&m, id), (3, 2, 1, 1));
-    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
 
     // 按盘计、预期位置两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
     p.expected_placement = vec![ReplicaRequirementClause::n_of(
@@ -3349,11 +3352,11 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     m.flush(id).unwrap();
     // 第一个 object 有持久副本了，第二个还只有写缓存那份。
     assert_eq!(floor(&m, id), (1, 1, 1, 1));
-    assert_eq!(m.layer.protected_cache_objects().unwrap().len(), 1);
-    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 1);
+    assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
+    assert_eq!(m.layer.survey().unwrap().cache_only.0, 1);
     m.layer.reconcile().unwrap();
     assert_eq!(floor(&m, id), (1, 2, 1, 0));
-    assert!(m.layer.protected_cache_objects().unwrap().is_empty());
+    assert_eq!(m.layer.survey().unwrap().protected_cache, (0, 0));
 }
 
 #[test]

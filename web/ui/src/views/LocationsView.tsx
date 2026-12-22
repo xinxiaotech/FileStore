@@ -1,4 +1,4 @@
-import { dateTime, size, span } from '../format'
+import { countedAgo, dateTime, size, span } from '../format'
 import {
   ACTION_LABEL,
   actionsOf,
@@ -51,6 +51,7 @@ export interface LocationsViewProps {
 
 export function LocationsView(p: LocationsViewProps) {
   const selected = p.locations.find((l) => l.id === p.selectedId)
+  const ago = countedAgo(p.locations[0]?.countedAt, p.now)
   return (
     <div className="fs">
       <header className="page-head">
@@ -102,6 +103,7 @@ export function LocationsView(p: LocationsViewProps) {
                 </tbody>
               </table>
             </div>
+            {ago && <p className="muted" style={{ margin: '10px 0 0' }}>{`副本很多，份数和大小隔一会儿才重新数一次：现在显示的是 ${ago}的。`}</p>}
           </Card>
           {selected ? <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
@@ -113,6 +115,7 @@ export function LocationsView(p: LocationsViewProps) {
 function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: { l: LocationInfo; now: number } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy'>) {
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
+  const ago = countedAgo(l.countedAt, now)
   return (
     <div className="cols">
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
@@ -171,7 +174,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
             <div className="label">容量</div>
             <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)} · {l.objectCount.toLocaleString()} 个 object
+              {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)} · {l.objectCount.toLocaleString()} 个 object{ago && `（${ago}数的）`}
             </div>
           </div>
           {l.progress && (
@@ -207,7 +210,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
       <Card>
         <div className="stack" style={{ gap: 16 }}>
           <div>
-            <div className="label">唯一副本（这里不可用时读不到）</div>
+            <div className="label">唯一副本（这里不可用时读不到{ago && `；${ago}数的`}）</div>
             {unique ? (
               <Chip kind="bad">{size(l.uniqueBytes) + (l.uniqueFileCount == null ? '' : ` · ${l.uniqueFileCount.toLocaleString()} 个文件`)}</Chip>
             ) : (

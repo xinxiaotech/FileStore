@@ -249,3 +249,32 @@ fn a_bad_due_replica_is_judged_on_all_replicas_of_its_object() {
     let (r, _) = round(&m);
     assert_eq!((r.checked, r.corrupt.len()), (0, 0));
 }
+
+/// 界面上各存储位置到期的份数，和定期检查自己算的一样；不定期检查的没有。持久副本不够的另外数。
+#[test]
+fn the_survey_counts_what_is_due_like_the_periodic_check() {
+    let m = Multi::new(3, copies(3));
+    records(&m, 3);
+    let (_, objs) = objects(&m, 3);
+    m.clock.advance(Duration::from_millis(40 * DAY));
+    let now = m.clock.now().0;
+    // loc0：没核对过的、正好到期的、还差一毫秒的；loc1 上有一份被隔离，不算；loc2 不定期检查。
+    set_verified(&m, objs[0], lid(0), None);
+    set_verified(&m, objs[1], lid(0), Some(now - 30 * DAY));
+    set_verified(&m, objs[2], lid(0), Some(now - 30 * DAY + 1));
+    for o in &objs {
+        set_verified(&m, *o, lid(1), None);
+    }
+    m.quarantine(objs[0], lid(1), QuarantineReason::Corrupt);
+    let off = |name| crate::locations::set_check_every(&m.meta, name, Some(CheckEvery::Off));
+    off("loc2").unwrap();
+    let s = m.layer.survey().unwrap();
+    let due = |i| {
+        let (n, bytes, _) = periodic::due_at(&m.meta, lid(i), now, 30 * DAY).unwrap();
+        (n, bytes)
+    };
+    assert_eq!((due(0), due(1)), ((2, 12), (2, 12)));
+    let want = [(lid(0), due(0)), (lid(1), due(1))];
+    assert_eq!(s.due, want.into_iter().collect());
+    assert_eq!((s.short_of(4), s.short_of(3), s.short_of(2)), (3, 1, 0));
+}
