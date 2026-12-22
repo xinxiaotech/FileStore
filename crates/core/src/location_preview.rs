@@ -22,6 +22,7 @@ use crate::placement::{
 };
 use crate::policy_preview::{Fewer, Later, reachable};
 use crate::policy_store;
+use crate::reserve::size_text;
 use crate::storage::{LocationId, ObjectId};
 
 /// 对一个存储位置的改动。
@@ -180,25 +181,192 @@ pub struct LocationPreview {
     pub cannot_write: Option<&'static str>,
 }
 
-/// 预览对存储位置 `name` 的改动。`progress(看过几个 object, 总数)` 返回假就停下，这时返回
-/// `None`。读元数据库另用一个只读连接，不挡着别的操作。改动不合理时返回和真的做时一样的错误。
+impl Stuck {
+    /// 给人看的原因。`targets` 里有放不下的存储位置还能放多少。
+    pub fn reason(&self, targets: &[Target]) -> String {
+        let at = self.at.join("、");
+        match self.why {
+            Obstacle::Named => format!(
+                "点名它的设置（{}）没有别的存储位置可选，换成或加上别的存储位置之后才放得到别处",
+                self.named_by.join("、")
+            ),
+            Obstacle::NoMatch => "按策略，符合条件的存储位置不够（或者分散不开）".into(),
+            Obstacle::Quarantined => {
+                format!("能放的存储位置 {at} 上有它们被隔离的副本，删掉那些副本之前不放新的")
+            }
+            Obstacle::NoRoom => {
+                let room = targets.iter().filter(|t| self.at.contains(&t.location));
+                let room: Vec<String> = room
+                    .map(|t| match t.room {
+                        Some(r) => {
+                            format!("{} 扣掉保留空间现在还能放 {}", t.location, size_text(r))
+                        }
+                        None => t.location.clone(),
+                    })
+                    .collect();
+                format!("能放的存储位置放不下：{}", room.join("，"))
+            }
+            Obstacle::Unwritable => {
+                format!("能放的存储位置 {at} 现在不能写（离线、下线或者只读）")
+            }
+            Obstacle::Unreadable => format!("副本都在现在读不到的存储位置上（{at}），复制不了"),
+            Obstacle::Unreachable => {
+                format!("别处要留的副本里有的在 {at} 上，现在读不到：读得到之前先留着")
+            }
+            Obstacle::Held => {
+                format!("它们在 {at} 上有检查发现有问题、暂缓修复的副本：处理完之前不移除别的副本")
+            }
+            Obstacle::RecoveryHold => "恢复保护期间不移除副本，结束之后接着搬".into(),
+            Obstacle::MinCopies => "保底份数还要它们，别处放不下，也没有能放的备用存储位置".into(),
+        }
+    }
+}
+
+impl Loss {
+    pub fn is_none(&self) -> bool {
+        self.objects.is_zero()
+    }
+
+    fn text(&self) -> String {
+        let mut out = format!(
+            "{} 个 object（{}），涉及 {} 个文件",
+            self.objects.count,
+            size_text(self.objects.bytes),
+            self.files
+        );
+        if self.orphan_blobs > 0 {
+            out += &format!("和 {} 个不属于任何文件的 blob", self.orphan_blobs);
+        }
+        for p in &self.paths {
+            out += &format!("\n    {p}");
+        }
+        if self.files > self.paths.len() && !self.paths.is_empty() {
+            out += &format!("\n    ……还有 {} 个", self.files - self.paths.len());
+        }
+        out
+    }
+}
+
+impl LocationPreview {
+    /// 给人看的几句话，丢失数据的在最前面。
+    pub fn lines(&self, changes: &[LocationChange]) -> Vec<String> {
+        let removing = changes.contains(&LocationChange::Remove);
+        let draining = changes
+            .iter()
+            .any(|c| matches!(c, LocationChange::Drain { .. }));
+        let copies = |a: &Amount| format!("{} 份副本（{}）", a.count, size_text(a.bytes));
+        let mut out = Vec::new();
+        if removing {
+            out.push(if self.lost.is_none() {
+                "没有数据只靠这里的副本".into()
+            } else {
+                format!("移除后读不到（别处没有好的副本）：{}", self.lost.text())
+            });
+            if !self.unreadable.is_none() {
+                out.push(format!(
+                    "别处的好副本都在现在读不到的存储位置上（{}），它们上线之前读不到：{}",
+                    self.unreadable.at.join("、"),
+                    self.unreadable.text()
+                ));
+            }
+        }
+        if !self.copy.is_zero() {
+            let routes: Vec<String> = self
+                .routes
+                .iter()
+                .map(|r| format!("{} → {} {}", r.from, r.to, copies(&r.amount)))
+                .collect();
+            out.push(format!(
+                "预计复制 {}：{}",
+                copies(&self.copy),
+                routes.join("；")
+            ));
+        }
+        if !self.to_fallback.is_zero() {
+            out.push(format!(
+                "其中 {}放到备用存储位置",
+                copies(&self.to_fallback)
+            ));
+        }
+        if !self.reclaim.is_zero() {
+            let from: Vec<String> = self
+                .reclaim_from
+                .iter()
+                .map(|(l, a)| format!("{l} {}", copies(a)))
+                .collect();
+            out.push(format!(
+                "预计移除 {}：{}",
+                copies(&self.reclaim),
+                from.join("；")
+            ));
+        }
+        for s in &self.stuck {
+            let reason = s.reason(&self.targets);
+            out.push(if draining {
+                format!("搬不走、留在这里 {}：{reason}", copies(&s.amount))
+            } else {
+                format!(
+                    "{} 个 object（{}）会缺副本，现在补不上：{reason}",
+                    s.amount.count,
+                    size_text(s.amount.bytes)
+                )
+            });
+        }
+        if self.files_below_policy > 0 {
+            out.push(format!(
+                "{} 个文件的副本会少于策略要求的",
+                self.files_below_policy
+            ));
+        }
+        if self.files_below_min > 0 {
+            out.push(format!(
+                "{} 个文件的副本会少于保底份数",
+                self.files_below_min
+            ));
+        }
+        if let Some(l) = &self.later {
+            out.push(l.text());
+        }
+        if !self.named_by.is_empty() {
+            out.push(format!("点名它的设置：{}", self.named_by.join("、")));
+        }
+        if let Some(why) = self.cannot_write {
+            out.push(format!(
+                "它现在放不了新副本（{why}），能放之前不会往这里复制，估算不含这部分"
+            ));
+        }
+        if out.is_empty() {
+            out.push("不会引起数据的复制和移除".into());
+        }
+        out
+    }
+}
+
+/// 预览对存储位置 `name` 的改动（几项一起改，比如改标签同时启用）。`progress(看过几个 object, 总数)`
+/// 返回假就停下，这时返回 `None`。读元数据库另用一个只读连接，不挡着别的操作。改动不合理时返回和
+/// 真的做时一样的错误。
 pub fn preview(
     layer: &DataLayer,
     name: &str,
-    change: &LocationChange,
+    changes: &[LocationChange],
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Option<LocationPreview>, DataError> {
     let before = layer.view();
-    let Some(loc) = before.iter().find(|l| l.name == name).map(|l| l.id) else {
+    let Some(now) = before.iter().find(|l| l.name == name) else {
         return Err(DataError::Invalid(format!("没有名为 {name} 的存储位置")));
     };
-    match change {
-        LocationChange::Remove => crate::recovery::refuse_while_held(layer.meta())?,
-        LocationChange::Tags(tags) => {
-            crate::locations::check_tags(tags).map_err(|e| DataError::Invalid(e.0))?;
-        }
-        _ => {}
+    for change in changes {
+        let refused = match change {
+            LocationChange::Remove => {
+                crate::recovery::refuse_while_held(layer.meta())?;
+                Ok(())
+            }
+            LocationChange::Tags(tags) => crate::locations::check_tags(tags),
+            LocationChange::Drain { .. } | LocationChange::Enable => Ok(()),
+        };
+        refused.map_err(|e| DataError::Invalid(e.0))?;
     }
+    let loc = now.id;
     let shared = layer.filesystems();
     layer.meta().read(|c| {
         let config = policy_store::load_config(c)?;
@@ -210,7 +378,7 @@ pub fn preview(
             fallback: fallback.as_ref(),
             policies: &policies,
             loc,
-            change,
+            changes,
         };
         let Some((mut out, named)) = estimate(c, &input, progress)? else {
             return Ok(None);
@@ -218,10 +386,7 @@ pub fn preview(
         if let Some(s) = out.stuck.iter_mut().find(|s| s.why == Obstacle::Named) {
             s.named_by = policy_store::placements_text(&config, &named);
         }
-        if matches!(
-            change,
-            LocationChange::Drain { .. } | LocationChange::Remove
-        ) {
+        if input.draining() || input.removing() {
             out.named_by = policy_store::naming(&config, fallback.as_ref(), loc);
         }
         Ok(Some(out))
@@ -317,20 +482,34 @@ pub(crate) struct Input<'a> {
     pub fallback: Option<&'a Selector>,
     pub policies: &'a Policies,
     pub loc: LocationId,
-    pub change: &'a LocationChange,
+    pub changes: &'a [LocationChange],
+}
+
+impl Input<'_> {
+    fn draining(&self) -> bool {
+        let drain = |c: &LocationChange| matches!(c, LocationChange::Drain { .. });
+        self.changes.iter().any(drain)
+    }
+
+    fn removing(&self) -> bool {
+        self.changes.contains(&LocationChange::Remove)
+    }
 }
 
 /// 改动之后的存储位置视图。
 pub(crate) fn changed_view(
     before: &[LocationInfo],
     loc: LocationId,
-    change: &LocationChange,
+    changes: &[LocationChange],
 ) -> Vec<LocationInfo> {
     let mut after = before.to_vec();
-    if *change == LocationChange::Remove {
+    if changes.contains(&LocationChange::Remove) {
         after.retain(|l| l.id != loc);
     }
-    for l in after.iter_mut().filter(|l| l.id == loc) {
+    let Some(l) = after.iter_mut().find(|l| l.id == loc) else {
+        return after;
+    };
+    for change in changes {
         match change {
             LocationChange::Drain { fallback } => {
                 l.desired = DesiredState::Drained;
@@ -440,14 +619,10 @@ struct Compare<'a> {
 }
 
 impl Compare<'_> {
-    fn draining(&self) -> bool {
-        matches!(self.input.change, LocationChange::Drain { .. })
-    }
-
     /// 改动之后的副本记录：强制移除时去掉这里的。
     fn replicas_after(&self, replicas: &ObjectReplicas) -> ObjectReplicas {
         let mut out = replicas.clone();
-        if *self.input.change == LocationChange::Remove {
+        if self.input.removing() {
             out.counted.retain(|r| r.loc != self.input.loc);
             out.quarantined.remove(&self.input.loc);
             // 记着的不在算数的副本里时，是别的存储位置留下的，照旧算。
@@ -500,7 +675,7 @@ impl Compare<'_> {
         let spare =
             |r: &Replica| r.cache && new.after.min_copies_kept_without(min, &views[1], r.loc);
         let here = new.after.counted.iter().find(|r| r.loc == loc);
-        if self.draining() && !self.on_hold && here.is_some_and(spare) {
+        if self.input.draining() && !self.on_hold && here.is_some_and(spare) {
             removed.push(loc);
         }
         let plan_of = |view: &[LocationInfo], f: &Forecast| {
@@ -515,7 +690,7 @@ impl Compare<'_> {
         let below_policy = met(&plan_before) && !met(&plan_after);
         let below_min = enough(&views[0], &old) && !enough(&views[1], &new);
         let stays = here.filter(|_| !removed.contains(&loc));
-        let stuck = match (self.draining(), stays) {
+        let stuck = match (self.input.draining(), stays) {
             (true, None) => None,
             (true, Some(r)) if spare(r) => Some((Obstacle::RecoveryHold, Vec::new())),
             (true, Some(r)) if r.cache => Some((Obstacle::MinCopies, Vec::new())),
@@ -530,7 +705,7 @@ impl Compare<'_> {
             let kept = later.remove.iter().filter(|l| {
                 !old.remove.contains(l)
                     && !new.remove.contains(l)
-                    && !(self.draining() && **l == loc)
+                    && !(self.input.draining() && **l == loc)
             });
             let involved = |id: &LocationId| {
                 after_replicas.counted.iter().any(|r| r.loc == *id) || later.copy.contains(id)
@@ -560,7 +735,7 @@ impl Compare<'_> {
     /// 强制移除之后别处还有没有好的、读得到的副本。暂缓修复的、确认丢失的多半是坏的，不算好的。
     fn loss(&self, before: &ObjectReplicas, after: &ObjectReplicas) -> Option<Vec<LocationId>> {
         let here = |r: &Replica| r.loc == self.input.loc;
-        if *self.input.change != LocationChange::Remove || !before.counted.iter().any(here) {
+        if !self.input.removing() || !before.counted.iter().any(here) {
             return None;
         }
         let good: Vec<LocationId> = after
@@ -605,23 +780,19 @@ impl Compare<'_> {
             if !plan.satisfied() {
                 return (Obstacle::Named, Vec::new());
             }
-            if self.draining() && replicas.any_held {
+            if self.input.draining() && replicas.any_held {
                 let held = replicas.counted.iter().filter(|r| r.held);
                 return (Obstacle::Held, held.map(|r| r.loc).collect());
             }
-            if self.draining() && self.on_hold {
+            if self.input.draining() && self.on_hold {
                 return (Obstacle::RecoveryHold, Vec::new());
             }
             return (Obstacle::MinCopies, Vec::new());
         }
         let loc = self.input.loc;
-        let named = match self.input.change {
-            LocationChange::Remove | LocationChange::Drain { .. } => {
-                drain_stuck_by_naming(policy, self.input.before, loc)
-            }
-            _ => false,
-        };
-        if named {
+        if (self.input.removing() || self.input.draining())
+            && drain_stuck_by_naming(policy, self.input.before, loc)
+        {
             return (Obstacle::Named, Vec::new());
         }
         // 还没有副本、可以满足没凑满的条目的存储位置里，因为 `why` 放不了的。
@@ -672,7 +843,7 @@ pub(crate) fn estimate(
     input: &Input<'_>,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Option<Estimated>, DataError> {
-    let after_view = changed_view(input.before, input.loc, input.change);
+    let after_view = changed_view(input.before, input.loc, input.changes);
     let on_hold = crate::recovery::on_hold(c)?;
     let compare = Compare {
         may_wait: on_hold
@@ -843,10 +1014,7 @@ pub(crate) fn estimate(
         on_hold,
     });
     out.unreadable.at = lost_at.iter().map(&name).collect();
-    if matches!(
-        input.change,
-        LocationChange::Enable | LocationChange::Tags(_)
-    ) {
+    if !input.draining() && !input.removing() {
         out.cannot_write = compare
             .after_view
             .iter()

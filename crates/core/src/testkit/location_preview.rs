@@ -166,7 +166,7 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
         fs.data.wait_background_writes();
     }
     let run = |change: &LocationChange| {
-        preview(&layer, "c", change, &mut |_, _| true)
+        preview(&layer, "c", std::slice::from_ref(change), &mut |_, _| true)
             .unwrap()
             .unwrap()
     };
@@ -181,10 +181,10 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     );
     assert!(p.stuck[0].named_by[0].contains("照片"), "{:?}", p.stuck);
     assert_eq!((p.files_below_policy, p.lost.files), (1, 0));
-    assert!(preview(&layer, "没有", &DRAIN, &mut |_, _| true).is_err());
+    assert!(preview(&layer, "没有", &[DRAIN], &mut |_, _| true).is_err());
     // 预览的时候别的操作照常写元数据库；中途能停下。
     let mut calls = 0;
-    let stopped = preview(&layer, "c", &DRAIN, &mut |_, _| {
+    let stopped = preview(&layer, "c", &[DRAIN], &mut |_, _| {
         meta.set_fs_name(&format!("第 {calls} 次")).unwrap();
         calls += 1;
         false
@@ -271,7 +271,7 @@ fn a_million_replicas_are_previewed_in_seconds() {
     ];
     for change in changes {
         let at = Instant::now();
-        let p = preview(&layer, "c", &change, &mut |_, _| true)
+        let p = preview(&layer, "c", std::slice::from_ref(&change), &mut |_, _| true)
             .unwrap()
             .unwrap();
         println!(

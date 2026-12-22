@@ -51,6 +51,24 @@ pub struct Later {
     pub on_hold: bool,
 }
 
+impl Later {
+    /// 给人看的一句话。
+    pub fn text(&self) -> String {
+        let mut until = Vec::new();
+        if !self.waiting.is_empty() {
+            until.push(format!("{} 上线", self.waiting.join("、")));
+        }
+        if self.on_hold {
+            until.push("恢复保护结束".into());
+        }
+        format!(
+            "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
+            self.bytes,
+            until.join("、")
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preview {
     /// 策略会变的文件数（有 inode 的普通文件）。
@@ -124,18 +142,7 @@ impl Preview {
             ));
         }
         if let Some(l) = &self.later {
-            let mut until = Vec::new();
-            if !l.waiting.is_empty() {
-                until.push(format!("{} 上线", l.waiting.join("、")));
-            }
-            if l.on_hold {
-                until.push("恢复保护结束".into());
-            }
-            out.push(format!(
-                "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
-                l.bytes,
-                until.join("、")
-            ));
+            out.push(l.text());
         }
         for s in &self.short {
             out.push(match s.room {

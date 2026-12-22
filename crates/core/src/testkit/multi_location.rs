@@ -1923,7 +1923,7 @@ pub(super) fn preview_change_at(
         fallback: fallback.as_ref(),
         policies,
         loc: lid(i),
-        change,
+        changes: std::slice::from_ref(change),
     };
     let tables = || {
         m.meta
@@ -1957,7 +1957,7 @@ pub(super) fn preview_change_at(
 /// 照着 `change` 改第 `i` 个存储位置。强制移除：副本、待删除和暂缓修复的记录、视图里的它都去掉。
 fn apply_change(m: &Multi, i: usize, change: &LocationChange) {
     let mut view = m.view.lock().unwrap();
-    *view = crate::location_preview::changed_view(&view, lid(i), change);
+    *view = crate::location_preview::changed_view(&view, lid(i), std::slice::from_ref(change));
     if *change != LocationChange::Remove {
         return;
     }
