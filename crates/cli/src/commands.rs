@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::{DataLayer, DrainWaits};
-use filestore_core::location_preview::{self, LocationChange, Progress};
+use filestore_core::location_preview::{self, LocationChange, LocationPreview, Progress};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::{
@@ -412,19 +412,29 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             force,
             dry_run,
         } => {
-            if force || dry_run {
-                let c = LocationCommand::Remove {
-                    name: name.clone(),
-                    force,
-                    dry_run: true,
-                };
-                preview_first(db, c, dry_run)?;
-            }
             if dry_run {
-                return Ok(());
+                let c = LocationCommand::Remove {
+                    name,
+                    force,
+                    dry_run,
+                };
+                return preview_first(db, c, true);
             }
-            let meta = open_meta(db, true)?;
-            let r = locations::remove(&meta, &name, force).map_err(|e| {
+            let removed = if force {
+                // 会读不到多少总要先说出来，算不出来就不移除。能走到这里说明没有常驻进程。
+                let o = open_all(db, Need::Report)?;
+                let shown = preview_here(&o, &name, &[LocationChange::Remove])
+                    .map_err(|e| format!("没有移除 {name}：算不出会读不到多少数据（{e}）"))?;
+                let confirmed = locations::Losses {
+                    lost: shown.lost.objects.count as usize,
+                    unreadable: shown.unreadable.objects.count as usize,
+                };
+                let view = o.layer.location_view();
+                locations::remove_up_to(&o.meta, &name, true, &view, Some(confirmed))
+            } else {
+                locations::remove(&*open_meta(db, true)?, &name, false)
+            };
+            let r = removed.map_err(|e| {
                 let e = e.to_string();
                 if e.starts_with(locations::STILL_NAMED) {
                     format!(
@@ -442,6 +452,12 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 println!(
                     "有 {} 个 object 在别处没有好的副本，它们的数据现在读不到",
                     r.lost
+                );
+            }
+            if r.unreadable > 0 {
+                println!(
+                    "另有 {} 个 object 别处的好副本都在现在读不到的存储位置上，它们上线之前读不到",
+                    r.unreadable
                 );
             }
             if r.quarantined > 0 {
@@ -615,14 +631,8 @@ fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result
             return forward(&Command::Location(c), &ep);
         }
         let o = open_all(db, Need::Report)?;
-        for (name, why) in &o.attached.problems {
-            println!("注意：存储位置 {name} 没有接入（{why}），预览按它离线估算");
-        }
-        let mut told = told_now_and_then(|text| eprintln!("{text}"));
-        preview_location(&o.layer, &c, &mut std::io::stdout(), &mut |at| {
-            told(at);
-            true
-        })
+        let (name, changes) = previewed(&c)?;
+        preview_here(&o, name, &changes).map(drop)
     })();
     match result {
         Err(e) if !only => {
@@ -631,6 +641,22 @@ fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result
         }
         r => r,
     }
+}
+
+/// 在这个进程里预览并打印，说明哪些存储位置没有接入。
+fn preview_here(
+    o: &Opened,
+    name: &str,
+    changes: &[LocationChange],
+) -> Result<LocationPreview, Failure> {
+    for (name, why) in &o.attached.problems {
+        println!("注意：存储位置 {name} 没有接入（{why}），预览按它离线估算");
+    }
+    let mut told = told_now_and_then(|text| eprintln!("{text}"));
+    print_preview(&o.layer, name, changes, &mut std::io::stdout(), &mut |at| {
+        told(at);
+        true
+    })
 }
 
 /// 预览的进度隔两秒说一次；两秒内做完的不说。
@@ -654,14 +680,24 @@ pub(crate) fn preview_location(
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<(), Failure> {
     let (name, changes) = previewed(c)?;
-    let p =
-        location_preview::preview(layer, name, &changes, progress).map_err(|e| e.to_string())?;
+    print_preview(layer, name, &changes, out, progress).map(drop)
+}
+
+fn print_preview(
+    layer: &DataLayer,
+    name: &str,
+    changes: &[LocationChange],
+    out: &mut dyn std::io::Write,
+    progress: &mut dyn FnMut(Progress) -> bool,
+) -> Result<LocationPreview, Failure> {
+    let p = location_preview::preview(layer, name, changes, progress).map_err(|e| e.to_string())?;
     let p = p.ok_or("预览被取消了")?;
     let mut text = String::from("预览（估算，按现在的副本和存储位置的状态）：\n");
-    for line in p.lines(&changes) {
+    for line in p.lines(changes) {
         text += &format!("  {line}\n");
     }
-    out.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(p)
 }
 
 /// 设置定期检查周期之后的说明：各存储位置（`only` 给了时只说这一个）现在生效的周期和按它

@@ -186,5 +186,10 @@ fn preview_json(p: &LocationPreview) -> String {
         ("named_by", strings(&p.named_by)),
         // 启用、改标签之后它现在还是放不了新副本的原因；放得了是 null。
         ("cannot_write", json::opt_string(p.cannot_write)),
+        // 强制移除、放置设置读不懂时是原因：这时只有上面三种读不到的是算出来的；别的时候是 null。
+        (
+            "settings_unreadable",
+            json::opt_string(p.settings_unreadable.as_deref()),
+        ),
     ])
 }

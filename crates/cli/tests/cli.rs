@@ -1051,11 +1051,31 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
         None,
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("没有名为"));
+    // 算不出会读不到多少时不移除。
+    let sql = |sql: &str| {
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    };
+    sql("INSERT INTO object VALUES(x'01', 1, 1, 0, 'none', NULL, 1)");
+    let out = run(&db, &["location", "remove", "a", "--force"], None);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("没有移除 a：算不出"),
+        "{out:?}"
+    );
+    assert!(state().contains("  a  "));
+    sql("DELETE FROM object WHERE object_id=x'01'");
+    // 放置设置读不懂也照样说清丢失什么，再移除。
+    sql("UPDATE replica_requirement_clause SET selector='='");
     let p = ok(&db, &["location", "remove", "a", "--force"], None);
     assert!(
-        p.contains("/相册/一.jpg") && p.contains("有 1 个 object 在别处没有好的副本"),
+        p.contains("移除后读不到")
+            && p.contains("/相册/一.jpg")
+            && p.contains("放置设置读不懂")
+            && p.contains("有 1 个 object 在别处没有好的副本"),
         "{p}"
     );
+    assert!(!state().contains("  a  "));
 }
 
 #[test]

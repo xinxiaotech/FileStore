@@ -182,6 +182,8 @@ pub struct LocationPreview {
     /// 启用、改标签之后这个存储位置现在还是放不了新副本的原因：预览按现在的状态估算，不含
     /// 以后能放时往这里的复制。
     pub cannot_write: Option<&'static str>,
+    /// 强制移除、而放置设置读不懂时是原因：只有 `lost`、`unreadable`、`quarantined` 是算出来的。
+    pub settings_unreadable: Option<String>,
 }
 
 impl Stuck {
@@ -347,6 +349,11 @@ impl LocationPreview {
                 "它现在放不了新副本（{why}），能放之前不会往这里复制，估算不含这部分"
             ));
         }
+        if let Some(why) = &self.settings_unreadable {
+            out.push(format!(
+                "放置设置读不懂（{why}），算不出会引起什么复制和移除"
+            ));
+        }
         if out.is_empty() {
             out.push("不会引起数据的复制和移除".into());
         }
@@ -432,9 +439,21 @@ pub fn preview(
     }
     let shared = layer.filesystems();
     layer.meta().read(|c| {
-        let config = policy_store::load_config(c)?;
-        let fallback = policy_store::load_fallback(c)?;
-        let policies = Policies::load(c, &config)?;
+        let settings = (|| {
+            let config = policy_store::load_config(c)?;
+            let policies = Policies::load(c, &config)?;
+            Ok::<_, DataError>((policy_store::load_fallback(c)?, policies, Some(config)))
+        })();
+        let removing = changes.contains(&LocationChange::Remove);
+        // 会丢失什么不看设置：读不懂设置时照样要说，强制移除不能因此不说就做。
+        let ((fallback, policies, config), unreadable) = match settings {
+            Ok(s) => (s, None),
+            Err(e) if removing => {
+                let any = Policies::new(Policy::new(Vec::new()));
+                ((None, any, None), Some(e.to_string()))
+            }
+            Err(e) => return Err(e),
+        };
         let input = Input {
             before: &before,
             shared: &shared,
@@ -445,6 +464,16 @@ pub fn preview(
         };
         let Some((mut out, named)) = estimate(c, &input, progress)? else {
             return Ok(None);
+        };
+        let Some(config) = config else {
+            return Ok(Some(LocationPreview {
+                checked: out.checked,
+                lost: out.lost,
+                unreadable: out.unreadable,
+                quarantined: out.quarantined,
+                settings_unreadable: unreadable,
+                ..LocationPreview::default()
+            }));
         };
         if let Some(s) = out.stuck.iter_mut().find(|s| s.why == Obstacle::Named) {
             s.named_by = policy_store::placements_text(&config, &named);
