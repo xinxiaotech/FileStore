@@ -266,6 +266,7 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
         replicaRequirementFor={editing ? fillsIn : undefined}
         fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
+        canNameLocations
         onEditReplicaRequirement={(name) => { setEditing(reqs.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
         onReplicaRequirementDraft={setEditing}
