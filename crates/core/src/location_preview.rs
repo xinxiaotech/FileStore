@@ -175,6 +175,8 @@ pub struct LocationPreview {
     pub lost: Loss,
     /// 强制移除：别处的好副本都在现在读不到的存储位置上的数据。
     pub unreadable: Loss,
+    /// 强制移除：现在就没有好的副本、但这里有它们被隔离的副本的数据：移除之后这里的也不再记着。
+    pub quarantined: Loss,
     /// 点名它的设置（排空和强制移除时）。
     pub named_by: Vec<String>,
     /// 启用、改标签之后这个存储位置现在还是放不了新副本的原因：预览按现在的状态估算，不含
@@ -258,11 +260,20 @@ impl LocationPreview {
         let copies = |a: &Amount| format!("{} 份副本（{}）", a.count, size_text(a.bytes));
         let mut out = Vec::new();
         if removing {
-            out.push(if self.lost.is_none() {
-                "没有数据只靠这里的副本".into()
-            } else {
-                format!("移除后读不到（别处没有好的副本）：{}", self.lost.text())
-            });
+            if !self.lost.is_none() {
+                out.push(format!(
+                    "移除后读不到（别处没有好的副本）：{}",
+                    self.lost.text()
+                ));
+            } else if self.quarantined.is_none() {
+                out.push("没有数据只靠这里的副本".into());
+            }
+            if !self.quarantined.is_none() {
+                out.push(format!(
+                    "现在就没有好的副本、但这里有被隔离的副本，移除之后不再记着，不能再从这里恢复（还在的文件留在存储位置里）：{}",
+                    self.quarantined.text()
+                ));
+            }
             if !self.unreadable.is_none() {
                 out.push(format!(
                     "别处的好副本都在现在读不到的存储位置上（{}），它们上线之前读不到：{}",
@@ -732,6 +743,8 @@ struct Delta {
     below_min: bool,
     /// 强制移除之后读不到：真的丢掉（空的），或者剩下的副本都在这些读不到的存储位置上。
     loss: Option<Vec<LocationId>>,
+    /// 强制移除之后不再记着的被隔离的副本，是它剩下的唯一指望。
+    last_quarantined: bool,
 }
 
 /// 一个 blob 里最差的 object。
@@ -742,6 +755,7 @@ struct BlobNote {
     below_min: bool,
     lost: bool,
     unreadable: bool,
+    quarantined: bool,
 }
 
 /// 一次预览里不变的东西。
@@ -966,6 +980,9 @@ impl Compare<'_> {
             below_policy,
             below_min,
             loss: self.loss(replicas, &after_replicas),
+            last_quarantined: self.input.removing()
+                && replicas.quarantined.contains(&loc)
+                && after_replicas.counted.iter().all(|r| r.held),
         }
     }
 
@@ -1215,14 +1232,19 @@ pub(crate) fn estimate_remembering(
                 lost_at.extend(at.iter().copied());
             }
         }
+        if delta.last_quarantined {
+            out.quarantined.objects.add(size);
+        }
         let (a, b) = delta.remain;
-        if b < a || delta.below_policy || delta.below_min || delta.loss.is_some() {
+        let gone = delta.loss.is_some() || delta.last_quarantined;
+        if b < a || delta.below_policy || delta.below_min || gone {
             let n = notes.entry(blob).or_default();
             if b < a && n.fewer.is_none_or(|(x, y)| x - y < a - b) {
                 n.fewer = Some((a, b));
             }
             n.below_policy |= delta.below_policy;
             n.below_min |= delta.below_min;
+            n.quarantined |= delta.last_quarantined;
             if let Some(at) = &delta.loss {
                 n.lost |= at.is_empty();
                 n.unreadable |= !at.is_empty();
@@ -1325,7 +1347,7 @@ fn count_files(
     }
     // (从几份, 到几份) → 文件数。
     let mut fewer: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut listed = [Vec::new(), Vec::new()];
+    let mut listed = [Vec::new(), Vec::new(), Vec::new()];
     let mut st = c.prepare("SELECT blob_id, ino FROM inode WHERE blob_id IS NOT NULL")?;
     let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
@@ -1337,7 +1359,11 @@ fn count_files(
         }
         out.files_below_policy += usize::from(n.below_policy);
         out.files_below_min += usize::from(n.below_min);
-        let losses = [(n.lost, &mut out.lost), (n.unreadable, &mut out.unreadable)];
+        let losses = [
+            (n.lost, &mut out.lost),
+            (n.unreadable, &mut out.unreadable),
+            (n.quarantined, &mut out.quarantined),
+        ];
         for ((yes, loss), list) in losses.into_iter().zip(&mut listed) {
             if yes {
                 loss.files += 1;
@@ -1351,8 +1377,10 @@ fn count_files(
     for n in notes.values() {
         out.lost.orphan_blobs += usize::from(n.lost);
         out.unreadable.orphan_blobs += usize::from(n.unreadable);
+        out.quarantined.orphan_blobs += usize::from(n.quarantined);
     }
-    for (loss, list) in [&mut out.lost, &mut out.unreadable].into_iter().zip(listed) {
+    let losses = [&mut out.lost, &mut out.unreadable, &mut out.quarantined];
+    for (loss, list) in losses.into_iter().zip(listed) {
         for ino in list {
             // 打开着就删掉了的文件没有名字，不列。
             let path = crate::naming::dir_path(c, ino as u64)

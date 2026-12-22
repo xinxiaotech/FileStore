@@ -180,6 +180,24 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert_eq!(p.lost.paths, ["/相册/只在c.jpg"]);
     assert_eq!(p.named_by.len(), 1);
     assert!(p.stuck.is_empty(), "丢失的不再说成补不上：{:?}", p.stuck);
+    // 这一份被隔离之后：没有好的副本可丢了，但它是剩下的唯一一份，照样说出来。
+    let isolate = |at: Option<i64>| {
+        let sql = "UPDATE replica SET quarantined_at=?1, quarantine_reason='corrupt'
+                   WHERE location_id=?2";
+        meta.with(|c| Ok(c.execute(sql, params![at, lid(2).0])?))
+            .unwrap();
+    };
+    isolate(Some(1));
+    let p = run(&LocationChange::Remove);
+    assert!(p.lost.is_none());
+    assert_eq!(
+        (p.quarantined.objects, p.quarantined.files),
+        (amount(1, 5), 1)
+    );
+    assert_eq!(p.quarantined.paths, ["/相册/只在c.jpg"]);
+    let lines = p.lines(&[LocationChange::Remove]);
+    assert!(lines[0].contains("不能再从这里恢复"), "{lines:?}");
+    isolate(None);
     let p = run(&DRAIN);
     assert_eq!(
         (p.stuck[0].why, p.stuck[0].amount),
