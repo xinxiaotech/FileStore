@@ -656,3 +656,45 @@ fn a_restored_or_verified_database_is_a_single_file() {
     assert!(o.status.success(), "{}", text(&o));
     alone("metadata recover");
 }
+
+/// 从旧的备份恢复过之后元数据库又丢了：恢复之前那一段的快照序号更大，不能悄悄用它，请用户指定。
+#[test]
+fn after_an_older_backup_was_restored_the_user_says_which_history_to_use() {
+    let r = Rig::new(1);
+    put(&r.db, "/a.txt", b"hello");
+    let bak = r.dir.path().join("fs.bak");
+    ok(&r.db, &["metadata", "backup", bak.to_str().unwrap()]);
+    for _ in 0..3 {
+        ok(&r.db, &["metadata", "snapshot"]);
+    }
+    std::fs::remove_file(&r.db).unwrap();
+    ok(&r.db, &["metadata", "restore", bak.to_str().unwrap()]);
+    put(&r.db, "/b.txt", b"later");
+    let out = ok(&r.db, &["metadata", "snapshot"]);
+    assert!(out.contains("序号更大的快照没有清理"), "{out}");
+    let names = || -> Vec<String> {
+        let dir = std::fs::read_dir(r.disk(1).join("metadata")).unwrap();
+        dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let names = names();
+    assert_eq!(names.len(), 4);
+    // 恢复之后的那一份：时间最晚的。
+    let newest = names
+        .iter()
+        .max_by_key(|n| n.split('-').nth(3).unwrap().to_string())
+        .unwrap();
+    std::fs::remove_file(&r.db).unwrap();
+    let out = text(&r.recover(&[1], &["--list"]));
+    assert!(
+        out.contains("两段历史") && out.matches(newest.as_str()).count() == 2,
+        "{out}"
+    );
+    let o = r.recover(&[1], &[]);
+    let out = text(&o);
+    assert!(!o.status.success() && !r.db.exists(), "{out}");
+    assert!(names.iter().all(|n| out.contains(n.as_str())), "{out}");
+    let o = r.recover(&[1], &["--snapshot", newest]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(r.cat("/b.txt"), b"later");
+}

@@ -285,7 +285,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
           </Note>
         )}
         {last && last.skipped.length > 0 && <span className="muted">这次跳过：{last.skipped.map((f) => `${f.location}（${f.reason}）`).join('；')}</span>}
-        {last && last.newer.length > 0 && <Note kind="warn">{last.newer.map((n) => `${n.location} 上有 ${n.count} 份`).join('、')}序号更大的快照，没有清理：它们可能取自恢复元数据库之前，里面有现在没有的改动。确认不要了，请自己从存储位置的 metadata/ 里删。</Note>}
+        {last && last.newer.length > 0 && <Note kind="warn">{last.newer.map((n) => `${n.location} 上有 ${n.count} 份`).join('、')}序号更大的快照，没有清理：它们可能取自恢复元数据库之前，里面有现在没有的改动。确认不要了，请自己从存储位置的 metadata/ 里删；留着的话，以后从快照恢复时可能要用 --snapshot 指定用哪一份。</Note>}
         {p.locations.length > 0 && (
           <table style={{ minWidth: 0 }}>
             <thead><tr><th>存储位置</th><th>快照</th><th>最新的一份</th></tr></thead>

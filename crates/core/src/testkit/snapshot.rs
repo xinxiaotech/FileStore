@@ -247,8 +247,8 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
     assert_eq!(last.unwrap().newer, rep.newer);
 }
 
-/// 时钟曾经拨快过：记下的“最近一次成功”在将来，也不挡住之后的快照；恢复按序号选，不选将来的那份；
-/// 恢复出的元数据库接着找到的最大序号往下排。
+/// 时钟曾经拨快过：记下的“最近一次成功”在将来，也不挡住之后的快照；恢复时不悄悄选将来的那份，请用户
+/// 指定；恢复出的元数据库接着找到的最大序号往下排。
 #[test]
 fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
     let r = rig(1);
@@ -279,9 +279,10 @@ fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
         }]
     };
     let target = r.db.with_file_name("back.db");
-    let got = snapshot::recover(&from(), None, None, &target).unwrap();
+    let e = snapshot::recover(&from(), None, None, &target).unwrap_err();
+    assert!(e.contains(&early.format()) && e.contains("比现在晚"), "{e}");
+    let got = snapshot::recover(&from(), None, Some(&newest.name), &target).unwrap();
     assert_eq!(got.name.format(), newest.name);
-    assert!(got.later.is_empty(), "将来的时间不算更晚");
     let back = Meta::open(&target).unwrap();
     assert_eq!(back.get_param("snapshot_seq").unwrap().unwrap(), "70");
     // 指定一份：就用它。
@@ -290,6 +291,93 @@ fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
     assert_eq!(got.name, early);
     let e = snapshot::recover(&from(), None, Some("nope"), &r.db.with_file_name("x.db"));
     assert!(e.unwrap_err().contains("--list"));
+}
+
+/// 从旧的快照恢复过，之前的快照序号更大、之后取的时间更晚：两段历史分不出要哪一段，什么也没写就停下，
+/// 列出两边的，让用户指定。时间看着在将来也一样：可能是这台机器的时钟慢了。
+#[test]
+fn two_histories_are_not_chosen_between_without_the_user() {
+    let r = rig(2);
+    let first = take(&r).unwrap();
+    let bytes = |name: &str| {
+        let mut v = Vec::new();
+        r.stores[0].get_snapshot(name, &mut v).unwrap();
+        v
+    };
+    let good = bytes(&first.name);
+    let now = first.at_ms;
+    for c in &r.controls {
+        for n in c.snapshot_names() {
+            r.stores[0].delete_snapshot(&n).ok();
+            r.stores[1].delete_snapshot(&n).ok();
+        }
+    }
+    let name = |seq: u64, at_ms: u64| {
+        let mut n = SnapshotName::parse(&first.name).unwrap();
+        (n.seq, n.at_ms) = (seq, at_ms);
+        n.format()
+    };
+    let sources = || -> Vec<Source> {
+        (0..2)
+            .map(|i| Source {
+                label: format!("disk{i}"),
+                store: r.stores[i].clone(),
+            })
+            .collect()
+    };
+    for ahead in [0, 5 * 3600 * 1000] {
+        // 共同的一份 3；丢掉的那一段 4、9；恢复之后取的 4、5。
+        let at = |back: u64| now + ahead - back * 60_000;
+        let (common, lost, now_used) = (
+            name(3, at(100)),
+            [name(4, at(90)), name(9, at(50))],
+            [name(4, at(20)), name(5, at(10))],
+        );
+        r.controls[0].overwrite_snapshot(&common, good.clone());
+        for n in &lost {
+            r.controls[0].overwrite_snapshot(n, good.clone());
+        }
+        for n in &now_used {
+            r.controls[1].overwrite_snapshot(n, good.clone());
+        }
+        let target = r.db.with_file_name(format!("back{ahead}.db"));
+        let before = std::fs::read_dir(target.parent().unwrap()).unwrap().count();
+        let e = snapshot::recover(&sources(), None, None, &target).unwrap_err();
+        for n in lost.iter().chain(&now_used).chain([&common]) {
+            assert!(e.contains(n.as_str()), "{n} 没有列出：{e}");
+        }
+        assert!(e.contains("--snapshot") && e.contains("第 9 份"), "{e}");
+        assert!(e.contains("disk0") && e.contains("disk1"), "{e}");
+        let after = std::fs::read_dir(target.parent().unwrap()).unwrap().count();
+        assert_eq!(after, before, "什么也不该写");
+        // 最新的一份坏了，跳过它之后是两段：照样停下，说明坏了的是哪一份。
+        let broken = name(10, at(5));
+        r.controls[0].overwrite_snapshot(&broken, vec![1]);
+        let e = snapshot::recover(&sources(), None, None, &target).unwrap_err();
+        assert!(e.contains("不能用的") && e.contains("校验和"), "{e}");
+        let after = std::fs::read_dir(target.parent().unwrap()).unwrap().count();
+        assert_eq!(after, before, "临时文件也收掉");
+        r.stores[0].delete_snapshot(&broken).unwrap();
+        // 只给出一段历史所在的，或者指定了一份：照办。
+        for (n, from) in [(&now_used[1], 1..2), (&lost[1], 0..1)] {
+            let one: Vec<Source> = sources().drain(from).collect();
+            let target = r.db.with_file_name(format!("one-{n}"));
+            assert_eq!(
+                snapshot::recover(&one, None, None, &target)
+                    .unwrap()
+                    .name
+                    .format(),
+                **n
+            );
+        }
+        let got = snapshot::recover(&sources(), None, Some(&now_used[1]), &target).unwrap();
+        assert_eq!(got.name.format(), now_used[1]);
+        for i in 0..2 {
+            for n in r.controls[i].snapshot_names() {
+                r.stores[i].delete_snapshot(&n).unwrap();
+            }
+        }
+    }
 }
 
 #[test]

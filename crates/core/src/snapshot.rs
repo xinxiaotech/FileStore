@@ -257,6 +257,20 @@ pub fn format_time(ms: u64) -> String {
     )
 }
 
+/// 毫秒 → `2026-12-22 10:15:00 UTC`，给人看。
+pub fn readable_time(ms: u64) -> String {
+    let t = format_time(ms);
+    format!(
+        "{}-{}-{} {}:{}:{} UTC",
+        &t[0..4],
+        &t[4..6],
+        &t[6..8],
+        &t[9..11],
+        &t[11..13],
+        &t[13..15]
+    )
+}
+
 fn parse_time(t: &str) -> Option<u64> {
     let b = t.as_bytes();
     if b.len() != 19 || b[8] != b'T' || b[18] != b'Z' {
@@ -395,7 +409,7 @@ impl SnapshotReport {
                 .map(|(n, c)| format!("{n} 上 {c} 份"))
                 .collect();
             s += &format!(
-                "；另有序号更大的快照没有清理：{}（可能取自恢复元数据库之前，里面有现在没有的改动；确认不要了请自己删）",
+                "；另有序号更大的快照没有清理：{}（可能取自恢复元数据库之前，里面有现在没有的改动；确认不要了请自己删，留着的话以后从快照恢复时可能要用 --snapshot 指定用哪一份）",
                 at.join("、")
             );
         }
@@ -864,15 +878,61 @@ pub struct Recovered {
     pub source: String,
     /// 更新的、没通过核对而跳过的：（名字，存储位置，原因）。
     pub skipped: Vec<(String, String, String)>,
-    /// 序号没有它大、时间却比它晚（又不晚于现在）的快照：可能是从更早的快照或备份恢复之后取的，
-    /// 用户要的也许是它们。
-    pub later: Vec<SnapshotName>,
+}
+
+/// `found`（一个文件系统的，新的在前）里序号没有 `chosen` 大、时间却比它晚的快照。有的话，这些快照不是
+/// 前后一致的一段：多半是从更早的快照或备份恢复过，`chosen` 取自恢复之前，它们取自恢复之后，用户要的
+/// 多半是它们；也可能是时钟走错过。不看现在几点：恢复用的这台机器的时钟也可能不准。
+pub fn later_than<'a>(found: &'a [Found], chosen: &SnapshotName) -> Vec<&'a Found> {
+    found
+        .iter()
+        .filter(|f| f.name.order() < chosen.order() && f.name.at_ms > chosen.at_ms)
+        .collect()
+}
+
+/// 每段历史最多列出几份。
+const LISTED: usize = 8;
+
+/// 有两段历史、要用户指定用哪一份时的说法：两段各有哪些快照。
+fn two_histories(found: &[Found], later: &[&Found]) -> String {
+    let list = |v: Vec<&Found>| {
+        let now = crate::tasks::now_ms();
+        let mut out = String::new();
+        for f in v.iter().take(LISTED) {
+            out += &format!(
+                "\n  第 {} 份，取于 {}{}，在 {}\n    {}",
+                f.name.seq,
+                readable_time(f.name.at_ms),
+                if f.name.at_ms > now {
+                    "（比现在晚：取它时或者现在的时钟不准）"
+                } else {
+                    ""
+                },
+                f.sources.join("、"),
+                f.name.format()
+            );
+        }
+        if v.len() > LISTED {
+            out += &format!("\n  还有 {} 份，用 --list 看", v.len() - LISTED);
+        }
+        out
+    };
+    let is_later = |f: &&Found| later.iter().any(|l| l.name == f.name);
+    format!(
+        "找到的快照里，有的序号更小、时间却更晚，像是两段历史：以前从旧的快照或备份恢复过，之后又取了新的快照（也可能只是时钟走错过）。\
+         分不出要用哪一段，所以什么也没有写。请用 --snapshot 名字 指定一份；如果确实恢复过、时钟也没有错，要的多半是时间更晚的那一段里最新的一份。\n\
+         序号更大的（恢复之前取的，或者两段共有的）：{}\n\
+         时间更晚的（恢复之后取的）：{}",
+        list(found.iter().filter(|f| !is_later(f)).collect()),
+        list(later.to_vec())
+    )
 }
 
 /// 从给出的存储位置里找这个文件系统（`fs_id`；不给时要求只有一个文件系统）最新的好快照，
 /// 写成 `target`（不能已存在）。从新到旧逐份试：取回到 `target` 旁边的临时文件，核对大小、
 /// 校验和、完整性和库里记的文件系统 id；同一份在几个存储位置上时一个不行试另一个。
-/// `pick` 给了时只用这个名字的那一份。
+/// `pick` 给了时只用这个名字的那一份；没有给、又有序号更小时间却更晚的（见 [`later_than`]）时，
+/// 不替用户选，什么也不写。
 pub fn recover(
     sources: &[Source],
     fs_id: Option<&str>,
@@ -940,6 +1000,16 @@ pub fn recover(
         if picked.is_some_and(|p| p.name != f.name) {
             continue;
         }
+        if picked.is_none() {
+            let later = later_than(found, &f.name);
+            if !later.is_empty() {
+                let mut why = two_histories(found, &later);
+                if !skipped.is_empty() {
+                    why += &format!("\n没有通过核对、不能用的：{}", bad_ones(&skipped));
+                }
+                return Err(why);
+            }
+        }
         let name = f.name.format();
         for label in &f.sources {
             let Some(src) = sources.iter().find(|s| &s.label == label) else {
@@ -951,7 +1021,6 @@ pub fn recover(
                         name: f.name.clone(),
                         source: label.clone(),
                         skipped,
-                        later: later_than(found, &f.name),
                     });
                 }
                 // 换一份快照也一样：只说一次，不当成快照不好。
@@ -973,14 +1042,16 @@ pub fn recover(
             }
         }
     }
-    Err(format!(
-        "没有一份快照通过核对：{}",
-        skipped
-            .iter()
-            .map(|(n, l, r)| format!("{l} 上的 {n}：{r}"))
-            .collect::<Vec<_>>()
-            .join("；")
-    ))
+    Err(format!("没有一份快照通过核对：{}", bad_ones(&skipped)))
+}
+
+/// 没通过核对的快照和原因。
+fn bad_ones(skipped: &[(String, String, String)]) -> String {
+    skipped
+        .iter()
+        .map(|(n, l, r)| format!("{l} 上的 {n}：{r}"))
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 /// 一份快照没有恢复成的原因。
@@ -1009,16 +1080,6 @@ impl Write for Output {
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
     }
-}
-
-fn later_than(found: &[Found], chosen: &SnapshotName) -> Vec<SnapshotName> {
-    let now = crate::tasks::now_ms();
-    found
-        .iter()
-        .map(|f| &f.name)
-        .filter(|n| n.order() < chosen.order() && n.at_ms > chosen.at_ms && n.at_ms <= now)
-        .cloned()
-        .collect()
 }
 
 /// 取回一份快照，核对之后放到 `target`（不覆盖），序号从 `highest`（找到的里最大的）往下排。

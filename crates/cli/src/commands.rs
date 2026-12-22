@@ -10,6 +10,7 @@ use filestore_core::meta::Meta;
 use filestore_core::placement::DesiredState;
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
+use filestore_core::snapshot::readable_time;
 use filestore_core::storage::{Config, builtin_drivers};
 
 use crate::cli::*;
@@ -611,26 +612,12 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
     Ok(())
 }
 
-/// UTC 时间，给人看：“2026-12-22 10:15:00 UTC”。
-fn utc(ms: u64) -> String {
-    let t = filestore_core::snapshot::format_time(ms);
-    format!(
-        "{}-{}-{} {}:{}:{} UTC",
-        &t[0..4],
-        &t[4..6],
-        &t[6..8],
-        &t[9..11],
-        &t[11..13],
-        &t[13..15]
-    )
-}
-
 /// 快照取于什么时候，给人看；比现在晚的说明取它时时钟不准。
 fn taken(now: u64, at: u64) -> String {
     if at > now {
-        format!("{}（比现在晚：取它时时钟不准）", utc(at))
+        format!("{}（比现在晚：取它时时钟不准）", readable_time(at))
     } else {
-        format!("{}（{}）", utc(at), ago(now, at))
+        format!("{}（{}）", readable_time(at), ago(now, at))
     }
 }
 
@@ -684,7 +671,7 @@ pub(crate) fn print_snapshots(
         (None, _) => "不定期做，只在手动时做（metadata snapshot）".to_string(),
         (Some(_), _) if all.is_empty() => "还没有存储位置，添加之后才做".to_string(),
         (Some(t), _) if t <= now => "已经到期".to_string(),
-        (Some(t), _) => format!("{}（{}后）", utc(t), length(t - now)),
+        (Some(t), _) => format!("{}（{}后）", readable_time(t), length(t - now)),
     };
     w(
         out,
@@ -803,7 +790,7 @@ fn recover(
         }
         for (id, found) in by_fs {
             println!("文件系统 {id}：{} 份快照（新的在前）", found.len());
-            for f in found {
+            for f in &found {
                 println!(
                     "  第 {} 份，取于 {}，{} 字节，在 {}\n    {}",
                     f.name.seq,
@@ -813,8 +800,20 @@ fn recover(
                     f.name.format()
                 );
             }
+            let later = snapshot::later_than(&found, &found[0].name);
+            if let Some(newest) = later.first() {
+                println!(
+                    "  注意：有 {} 份序号没有第 {} 份大、时间却比它晚（其中最新的是第 {} 份，{}），像是两段历史：以前从旧的快照或备份恢复过，之后又取了新的（也可能只是时钟走错过）。恢复时要用 --snapshot 指定用哪一份",
+                    later.len(),
+                    found[0].name.seq,
+                    newest.name.seq,
+                    newest.name.format()
+                );
+            }
         }
-        println!("恢复时用最新的（序号最大的）、核对通过的一份；要用别的，加 --snapshot 名字");
+        println!(
+            "恢复时用最新的（序号最大的）、核对通过的一份；要用别的，或者像是有两段历史时，加 --snapshot 名字"
+        );
         return Ok(());
     }
     let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
@@ -836,20 +835,6 @@ fn recover(
         taken(now, got.name.at_ms),
         target.display()
     );
-    if !got.later.is_empty() {
-        println!(
-            "注意：有的快照序号更小、时间却更晚，可能是之前从旧的快照或备份恢复过、那之后取的。如果要的是它们，挪开 {} 再用 --snapshot 指定：",
-            target.display()
-        );
-        for n in &got.later {
-            println!(
-                "  第 {} 份，取于 {}：{}",
-                n.seq,
-                taken(now, n.at_ms),
-                n.format()
-            );
-        }
-    }
     // 说明恢复出的元数据库里记着哪些存储位置，给出的目录各是其中的哪一个。
     let meta = Meta::open(target).map_err(|e| e.to_string())?;
     let records = locations::list(&meta).map_err(|e| e.to_string())?;
