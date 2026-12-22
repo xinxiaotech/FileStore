@@ -390,7 +390,7 @@ fn fs_err<E: ToString + 'static>(e: E) -> (u16, String) {
     if let Some(fe) = (&e as &dyn std::any::Any).downcast_ref::<FsError>() {
         match fe {
             FsError::Rejected(_) | FsError::Invalid | FsError::NameTooLong => return (400, m),
-            FsError::NotFound => return (404, m),
+            FsError::NoSuch(_) | FsError::NotFound => return (404, m),
             FsError::Exists | FsError::NotEmpty => return (409, m),
             _ => {}
         }

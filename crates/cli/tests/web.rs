@@ -2770,7 +2770,7 @@ fn uploading_or_putting_over_a_file_keeps_its_tags_and_adds_the_missing_rule_tag
 }
 
 #[test]
-fn rule_and_tag_mistakes_are_400_with_the_bare_message() {
+fn rule_and_tag_mistakes_are_400_with_the_bare_message_and_a_missing_rule_is_404() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, addr) = serve_two_copies(dir.path());
     let form = ("Content-Type", "application/x-www-form-urlencoded");
@@ -2793,4 +2793,9 @@ fn rule_and_tag_mistakes_are_400_with_the_bare_message() {
         assert_eq!(code, 400, "{target} {body}: {out}");
         assert!(!out.contains("数据层错误"), "{out}");
     }
+    let (code, out) = post("/api/rules/delete?id=999", "");
+    assert_eq!(code, 404, "{out}");
+    assert!(out.contains("没有编号为 999 的新文件规则"), "{out}");
+    let (code, out) = post("/api/rules/attach?id=999&path=/r", "");
+    assert_eq!(code, 404, "{out}");
 }

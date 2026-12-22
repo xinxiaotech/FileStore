@@ -406,7 +406,7 @@ impl Fs {
                     },
                 )
                 .optional()?
-                .ok_or_else(|| invalid(format!("没有编号为 {id} 的新文件规则")))?;
+                .ok_or_else(|| FsError::NoSuch(format!("没有编号为 {id} 的新文件规则")))?;
             load_rule(c, id, row.0, row.1, row.2)
         })
     }
@@ -496,7 +496,7 @@ impl Fs {
                 .optional()?;
             match row {
                 None => {
-                    return Err(invalid(format!("没有编号为 {id} 的新文件规则")));
+                    return Err(FsError::NoSuch(format!("没有编号为 {id} 的新文件规则")));
                 }
                 Some(Some(_)) => {
                     return Err(invalid("这条规则的目录还在，不是失效的规则"));

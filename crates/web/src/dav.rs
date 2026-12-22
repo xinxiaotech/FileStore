@@ -39,6 +39,7 @@ fn code_of(e: &FsError) -> u16 {
         FsError::NotEmpty => 409,
         FsError::Access | FsError::Perm => 403,
         FsError::Invalid | FsError::Rejected(_) => 400,
+        FsError::NoSuch(_) => 404,
         FsError::NameTooLong => 414,
         // 空间不足（包括缺的只是空间、凑不够保底份数）才是 507；别的数据层错误多半是存储位置
         // 离线、下线或读不到，是暂时的，回答 503。
