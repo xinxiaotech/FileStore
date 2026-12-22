@@ -115,7 +115,7 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 先看 `serve` 或 `mount` 是不是还在运行：如果是在它运行时误删了 `fs.db`，它还拿着完整的元数据库，**先不要停止它**，用 `filestore metadata backup <别处的新文件>` 经它保存一份（网页的设置页也行），这样什么都不丢；保存好再停止它，按第 0 步挪开旁边留下的文件，用 `filestore metadata restore <那个文件>` 恢复，接着做第 5 步。否则：
 
-0. 停掉 `serve` 和 `mount`。原来的元数据库不要删，连同它旁边的文件一起挪到别的目录里留着：`fs.db`（如果还在）、`fs.db-wal`、`fs.db-shm`、`fs.db-journal`（有哪个挪哪个，名字不要改）。WAL 里可能有快照还没有的最新改动；它们留在原处时恢复会拒绝，因为它们会弄坏新的元数据库。`filestore metadata path` 显示元数据库的路径。
+0. 停掉 `serve` 和 `mount`，先不要对损坏的元数据库运行别的 `filestore` 命令（打开它就可能用掉旁边的 WAL）。原来的元数据库不要删，连同它旁边的文件一起挪到别的目录里留着：`fs.db`（如果还在）、`fs.db-wal`、`fs.db-shm`、`fs.db-journal`（有哪个挪哪个，名字不要改）。WAL 里可能有快照还没有的最新改动；它们留在原处时恢复会拒绝，因为它们会弄坏新的元数据库。`filestore metadata path` 显示元数据库的路径。
 1. 接上存储位置的盘，找到它们的目录（目录里有 `.location` 和 `metadata/`）。把能接上的都接上、都用 `--from` 给出：有一个放着快照的就能恢复，但很久没接的盘上只有旧的快照，用它恢复会丢掉更多。
 2. 先列出找到的快照：`filestore metadata recover --from /mnt/disk1 --from /mnt/disk2 --list`。目录里有几个文件系统的快照时，记下要恢复的那个文件系统 id。
 3. 恢复成一个新的元数据库（这个路径不能已有文件）：`filestore --db ~/.local/share/filestore/fs.db metadata recover --from /mnt/disk1 --from /mnt/disk2`，有几个文件系统时加 `--fs <id>`。它从新到旧逐份核对（大小、校验和、完整性、文件系统 id），用第一份通过的（最新的一份是更新的版本的程序取的时会停下，请升级程序，或者用 `--snapshot` 指定更早的）；要用别的一份，加 `--snapshot <名字>`（名字在列表里）。新旧看序号，不看时间：时钟可能不准。看到“已从……恢复到……”才算恢复成了：这时新的元数据库已经打开、核对过；没成时不会留下写了一半的文件。
