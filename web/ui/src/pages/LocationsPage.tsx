@@ -64,6 +64,14 @@ function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l:
   }
 }
 
+/** 上线成功之后说明它现在的期望状态：上线要花时间，这期间用户再点的“下线”可能不算数，看得到结果才好再点一次。 */
+const BACK = {
+  enabled: '现在是启用，系统会读写它。',
+  'read-only': '现在是只读，系统只读它、不写新数据。',
+  drained: '现在是排空，系统会把上面的数据搬走。',
+  offline: '现在是下线，系统不再读写它。',
+} as const
+
 /** 存储位置页：列表和选中那个的详情，各个操作接到接口上；后端还没有的操作弹“未实现”的说明。 */
 export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const { locations, now, notify, reload } = useApp()
@@ -124,8 +132,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     try {
       const { already, desired } = await bringOnline(l.name)
       if (already) notify('ok', `“${l.name}”本来就在线。`)
-      else if (l.desired === 'offline') notify('ok', `“${l.name}”已上线：身份标记核对一致，${desired === 'read-only' ? '回到下线之前的只读' : desired === 'drained' ? '这期间它改成了排空，开始排空' : '恢复启用'}。`)
-      else notify('ok', `“${l.name}”已上线：身份标记核对一致，恢复使用。`)
+      else notify('ok', `“${l.name}”已上线：身份标记核对一致，${BACK[desired ?? 'enabled']}要停用它，请点“下线”。`)
       show(null)
     } catch (e) {
       const rejected = onlineRejected(e)

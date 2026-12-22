@@ -503,7 +503,7 @@ pub(crate) fn bring_online(
     match live.bring_online(layer, &builtin_drivers(), name) {
         Ok(locations::BroughtOnline::Already) => Ok(format!("{name} 已经在线")),
         Ok(locations::BroughtOnline::Online(d)) => Ok(format!(
-            "{name} 已上线：身份标记核对一致，恢复使用（期望状态 {}）",
+            "{name} 已上线：身份标记核对一致，恢复使用。现在的期望状态是 {}；要停用它，用 location set {name} --desired offline",
             locations::desired_name(d)
         )),
         Err(e) => Err(format!("{name} 没有上线：{e}")),

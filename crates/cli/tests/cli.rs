@@ -1504,7 +1504,12 @@ fn bringing_a_location_online_checks_its_identity_marker() {
     assert!(line("d1").contains("offline"), "{}", line("d1"));
     // 换回原来的标记：上线，恢复启用。
     std::fs::write(&marker, own).unwrap();
-    assert!(ok(&db, &["location", "online", "d1"], None).contains("d1 已上线"));
+    let said = ok(&db, &["location", "online", "d1"], None);
+    assert!(
+        said.contains("d1 已上线") && said.contains("现在的期望状态是 enabled"),
+        "{said}"
+    );
+    assert!(said.contains("location set d1 --desired offline"), "{said}");
     assert!(line("d1").contains("在线  enabled"), "{}", line("d1"));
     // 只读时下线：列表里说上线后回到只读，上线后果然是只读。
     ok(
@@ -1534,7 +1539,7 @@ fn bringing_a_location_online_checks_its_identity_marker() {
         &["location", "set", "d1", "--desired", "offline"],
         None,
     );
-    assert!(ok(&db, &["location", "online", "d1"], None).contains("期望状态 read-only"));
+    assert!(ok(&db, &["location", "online", "d1"], None).contains("期望状态是 read-only"));
     assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
     // 只读时排空，再取消排空：回到只读。
     let out = run(&db, &["location", "cancel-drain", "d1"], None);
