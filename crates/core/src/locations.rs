@@ -5,7 +5,7 @@
 //! 之后只有用户上线才重新接入；判定离线的存储位置即使又能访问了，也等用户上线。
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rusqlite::params;
 
@@ -611,6 +611,9 @@ pub struct LiveLocations {
     /// 正在接入、上线或放开的存储位置：同一个存储位置不会同时被接入两次，刚上线的也不会被
     /// 放开。各记各的，接入时访问驱动不拿着任何锁：一个卡住了不耽误别的。
     busy: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
+    /// 不再使用、但还有进行中的调用没结束的驱动实例：它们还拿着目录里的独占锁，重新接入之前
+    /// 要先关掉。
+    released: std::sync::Mutex<Vec<(LocationId, Weak<dyn ObjectStore>)>>,
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
@@ -644,6 +647,7 @@ impl LiveLocations {
             managed: std::sync::RwLock::new(attached.managed.clone()),
             problems: std::sync::Mutex::new(problems),
             busy: std::sync::Mutex::default(),
+            released: std::sync::Mutex::default(),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
         }
@@ -727,8 +731,31 @@ impl LiveLocations {
             keep
         });
         self.invalidate();
+        {
+            let mut released = self.released.lock().unwrap();
+            released.retain(|(_, s)| s.strong_count() > 0);
+            released.extend(gone.iter().map(|m| (id, m.instance())));
+        }
         // 最后一个句柄放开时驱动会关掉锁文件，卡住的文件系统上这一步也可能不返回：不在这里等。
         let _ = std::thread::Builder::new().spawn(move || drop(gone));
+    }
+
+    /// 不再使用一个存储位置，并且马上关掉它的驱动实例（包括之前放开、还有调用没结束的），这样
+    /// 才能重新打开它（目录里的独占锁）。还没结束的调用随之失败，它们没写完的临时文件由重新
+    /// 打开时清掉。
+    fn close(&self, layer: &crate::data::DataLayer, id: LocationId) {
+        self.detach(layer, id);
+        let open: Vec<_> = self
+            .released
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(i, _)| *i == id)
+            .filter_map(|(_, s)| s.upgrade())
+            .collect();
+        for s in open {
+            let _ = s.close();
+        }
     }
 
     /// 没能接入的原因（启动时或上线时），之后接入成功就清掉。
@@ -807,11 +834,7 @@ impl LiveLocations {
         {
             return Ok(BroughtOnline::Already);
         }
-        if let Some(old) = current {
-            // 关掉原来的实例：它判定离线之后不再进入驱动，关掉它才能重新打开（目录上的锁）。
-            self.detach(layer, rec.id);
-            let _ = old.close();
-        }
+        self.close(layer, rec.id);
         let store = match attach_one(rec, drivers) {
             Ok(s) => s,
             Err(e) => {
@@ -1624,6 +1647,47 @@ mod tests {
                 Ok(BroughtOnline::Online(DesiredState::Enabled))
             );
         });
+    }
+
+    #[test]
+    fn bringing_online_right_after_taking_offline_does_not_wait_for_calls_in_flight() {
+        let (meta, drivers, clock) = setup();
+        let a = tempfile::tempdir().unwrap();
+        add(
+            &meta,
+            &drivers,
+            &clock,
+            "a",
+            "local-dir",
+            dir_config(a.path()),
+        )
+        .unwrap();
+        let meta = Arc::new(meta);
+        meta.init_tile_size(16).unwrap();
+        let mut attached = attach_all(&meta, &drivers).unwrap();
+        let live = LiveLocations::new(meta.clone(), &attached);
+        let layer = crate::data::DataLayer::new(
+            meta.clone(),
+            std::mem::take(&mut attached.stores),
+            Arc::new(crate::clock::SystemClock),
+            crate::data::Options::default(),
+        )
+        .unwrap();
+        // 一个还没结束的调用拿着旧的句柄：目录里的独占锁还在它手里。
+        let in_flight = attached.managed.pop().unwrap().1;
+        set_desired(&meta, "a", DesiredState::Offline).unwrap();
+        live.release_taken_offline(&layer);
+        assert_eq!(
+            live.bring_online(&layer, &drivers, "a"),
+            Ok(BroughtOnline::Online(DesiredState::Enabled))
+        );
+        // 旧的句柄关掉了，那个调用接下来的访问失败，不会和新的实例一起写。
+        let id = crate::storage::ObjectId([1; 16]);
+        assert_eq!(
+            in_flight.put(id, b"x"),
+            Err(crate::storage::StorageError::Unavailable)
+        );
+        live.managed()[0].put(id, b"x").unwrap();
     }
 
     #[test]

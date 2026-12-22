@@ -13,7 +13,7 @@
 //! 用户上线时由存储位置管理关掉这个实例，重新接入一个新的（见 `locations`）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::{Capabilities, Limits, LocationId, ObjectId, ObjectStore, Stat, StorageError};
@@ -184,6 +184,11 @@ impl ManagedStore {
     #[cfg(test)]
     pub(crate) fn reopened(&self) -> Self {
         Self::new(self.0.id, self.0.inner.clone(), self.0.opts.clone())
+    }
+
+    /// 驱动实例的弱引用：句柄都放开之后，进行中的调用（和后台线程）结束之前它还在。
+    pub fn instance(&self) -> Weak<dyn ObjectStore> {
+        Arc::downgrade(&self.0.inner)
     }
 
     pub fn health(&self) -> Arc<Health> {
