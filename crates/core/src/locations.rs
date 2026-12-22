@@ -1158,7 +1158,7 @@ impl LiveLocations {
             return Err(OnlineError::Unwanted("它的期望状态改成了下线"));
         }
         let current = self.store_of(rec.id);
-        // 为什么不能用：关掉原来的实例之后靠它记着，没有重新接入成功也还算意外离线的。
+        // 为什么不能用：不再用原来的实例之后靠它记着，没有重新接入成功也还算意外离线的。
         let mut why = None;
         // 记着在线的也重新读一次标记：盘可能刚被换掉，还没有别的调用发现。
         if rec.desired != DesiredState::Offline
@@ -1178,10 +1178,11 @@ impl LiveLocations {
                 }
             }
         }
-        self.close(layer, rec.id);
+        // 先记下再关：文件系统没有回应时，关掉也可能卡很久，这期间已经没有实例可看了。
         if let Some(why) = why {
             self.set_problem(rec.id, why);
         }
+        self.close(layer, rec.id);
         let store = match attach_one(rec, drivers) {
             Ok(s) => s,
             Err(e) => {
