@@ -2334,3 +2334,234 @@ fn file_tags_and_bindings_through_the_web_api() {
     assert_eq!(c, 200, "{out}");
     assert!(out.contains("\"file_tags\":[]"), "{out}");
 }
+
+#[test]
+fn new_file_rules_are_set_and_applied_through_the_web_api_and_follow_uploads_and_webdav() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disk = dir.path().join("d1");
+    std::fs::create_dir(&disk).unwrap();
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    cli(&db, &["file", "mkdir", "-p", "/rec/sub"]);
+    cli(
+        &db,
+        &[
+            "file",
+            "put",
+            "/rec/sub/old.ts",
+            "--file",
+            db.to_str().unwrap(),
+        ],
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0", "--webdav"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    let _server = Server(child);
+    let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    let post = |target: &str, body: &str| {
+        let (code, out) = http(&addr, "POST", target, &[X, form], body.as_bytes());
+        (code, String::from_utf8(out).unwrap())
+    };
+
+    // 规则整组放在请求体里；写在查询串里、不是表单编码、空的请求体都拒绝。
+    let body = "extensions=.ts%2C+.flv&tags=kind%3Dvideo%2Cuse%3Drec&extensions=&tags=level%3Dhigh";
+    assert_eq!(post("/api/rules/set?path=/rec&tags=a%3Db", body).0, 400);
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/rules/set?path=/rec",
+            &[X],
+            body.as_bytes()
+        )
+        .0,
+        415
+    );
+    assert_eq!(post("/api/rules/set?path=/rec", "").0, 400);
+    assert_eq!(post("/api/rules/set?path=/rec", "extensions=.ts").0, 400);
+    let (code, out) = post("/api/rules/set?path=/rec", body);
+    assert_eq!(code, 200, "{out}");
+    assert!(out.contains("\"extensions\":\".ts, .flv\""), "{out}");
+    let rules = get("/api/rules");
+    assert!(
+        rules.contains("\"dir\":\"/rec\",\"orphaned_at\":null"),
+        "{rules}"
+    );
+    let of_sub = get("/api/rules/dir?path=/rec/sub");
+    assert!(
+        of_sub.contains("\"rule\":null") && of_sub.contains("\"inherited_from\":\"/rec\""),
+        "{of_sub}"
+    );
+
+    // 网页上传先写临时名：规则按最终的名字算；覆盖时留下原文件的标签。
+    let upload = |path: &str, overwrite: bool| {
+        http(
+            &addr,
+            "POST",
+            &format!(
+                "/api/upload?path={path}{}",
+                if overwrite { "&overwrite=1" } else { "" }
+            ),
+            &[X],
+            b"data",
+        )
+        .0
+    };
+    assert_eq!(upload("/rec/a.ts", false), 200);
+    let file = get("/api/file?path=/rec/a.ts");
+    assert!(
+        file.contains(
+            "\"key\":\"kind\",\"value\":\"video\",\"entry\":\"api\",\"source_name\":\"/rec\""
+        ) && file.contains("\"by_rule\":true,\"rule_state\":\"live\""),
+        "{file}"
+    );
+    let (code, _) = post(
+        "/api/file/tags?path=/rec/a.ts&entry=web",
+        "tag=kind%3Dmine&tag=use%3Drec",
+    );
+    assert_eq!(code, 200);
+    assert_eq!(upload("/rec/a.ts", true), 200);
+    let file = get("/api/file?path=/rec/a.ts");
+    assert!(
+        file.contains("\"value\":\"mine\",\"entry\":\"web\"") && !file.contains("level"),
+        "{file}"
+    );
+
+    // WebDAV：写入按最终的名字算；MOVE 覆盖留下原文件的标签；COPY 按目标目录的规则新打。
+    let dav = |method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]| {
+        http(&addr, method, target, headers, body).0
+    };
+    assert_eq!(dav("PUT", "/dav/rec/b.flv", &[], b"b"), 201);
+    assert!(get("/api/file?path=/rec/b.flv").contains("\"value\":\"video\""));
+    assert_eq!(dav("PUT", "/dav/rec/b.flv.tmp", &[], b"b2"), 201);
+    let dest = format!("http://{addr}/dav/rec/b.flv");
+    assert_eq!(
+        dav("MOVE", "/dav/rec/b.flv.tmp", &[("Destination", &dest)], b""),
+        204
+    );
+    let b = get("/api/file?path=/rec/b.flv");
+    assert!(
+        b.contains("\"key\":\"kind\",\"value\":\"video\"") && !b.contains("\"key\":\"level\""),
+        "{b}"
+    );
+    cli_free_mkdir(&addr);
+    let dest = format!("http://{addr}/dav/plain/c.flv");
+    assert_eq!(
+        dav("COPY", "/dav/rec/b.flv", &[("Destination", &dest)], b""),
+        201
+    );
+    assert!(!get("/api/file?path=/plain/c.flv").contains("\"by_rule\":true"));
+
+    // 对已有文件应用：列出、改挑选、开始，作为后台任务执行。
+    let (code, plan) = post("/api/rules/apply/plan?path=/rec", "");
+    assert_eq!(code, 200, "{plan}");
+    assert!(
+        plan.contains("\"id\":\"add\",\"default_on\":true,\"dirs\":[{\"path\":\"sub\",\"file_count\":1,\"on_count\":1")
+            && plan.contains("\"name\":\"old.ts\""),
+        "{plan}"
+    );
+    let at = plan.find("\"plan\":").unwrap() + 7;
+    let id = &plan[at..at + plan[at..].find(',').unwrap()];
+    let (_, view) = post(&format!("/api/rules/apply/view?plan={id}"), "group=add%3A0");
+    assert!(view.contains("\"on_count\":0"), "{view}");
+    assert_eq!(
+        post(
+            &format!("/api/rules/apply/view?plan={id}&group=add%3A0"),
+            ""
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        post(
+            &format!("/api/rules/apply/start?plan={id}"),
+            "group=add%3A0&group=overwrite%3A0"
+        )
+        .0,
+        400
+    );
+    let (code, started) = post(
+        &format!("/api/rules/apply/start?plan={id}"),
+        "dir=add%3A1%3Asub",
+    );
+    assert_eq!(code, 200, "{started}");
+    // 一份列出的改动只能执行一次。
+    assert_eq!(
+        post(&format!("/api/rules/apply/start?plan={id}"), "").0,
+        409
+    );
+    let mut done = false;
+    for _ in 0..100 {
+        let tasks = get("/api/tasks");
+        if tasks.contains("对 /rec 应用新文件规则：改了 1 个文件的标签") {
+            assert!(tasks.contains("\"task\":\"apply-rules\""), "{tasks}");
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(done, "{}", get("/api/tasks"));
+    assert!(get("/api/file?path=/rec/sub/old.ts").contains("\"value\":\"video\""));
+
+    // 删除目录：规则失效，可以重新设到别的目录上；删除规则后标签显示规则已删除。
+    let (code, _) = post("/api/mkdir?path=/tmpdir", "");
+    assert_eq!(code, 200);
+    post("/api/rules/set?path=/tmpdir", "extensions=&tags=t%3D1");
+    assert_eq!(post("/api/delete?path=/tmpdir", "").0, 200);
+    let rules = get("/api/rules");
+    assert!(
+        rules.contains("\"dir\":\"/tmpdir\",\"orphaned_at\":1"),
+        "{rules}"
+    );
+    let at = rules.find("\"dir\":\"/tmpdir\"").unwrap();
+    let start = rules[..at].rfind("\"id\":").unwrap() + 5;
+    let orphan = &rules[start..start + rules[start..].find(',').unwrap()];
+    let (code, out) = post(&format!("/api/rules/attach?id={orphan}&path=/plain"), "");
+    assert_eq!(code, 200, "{out}");
+    assert!(
+        out.contains("\"dir\":\"/plain\",\"orphaned_at\":null"),
+        "{out}"
+    );
+    let rec_id = {
+        let at = rules.find("\"dir\":\"/rec\"").unwrap();
+        let start = rules[..at].rfind("\"id\":").unwrap() + 5;
+        rules[start..start + rules[start..].find(',').unwrap()].to_string()
+    };
+    assert_eq!(post(&format!("/api/rules/delete?id={rec_id}"), "").0, 200);
+    assert!(
+        get("/api/file?path=/rec/sub/old.ts").contains("\"rule_state\":\"deleted\""),
+        "规则删除后标签仍算规则打的"
+    );
+}
+
+/// 不带规则的目录 /plain。
+fn cli_free_mkdir(addr: &str) {
+    let (code, _) = http(addr, "POST", "/api/mkdir?path=/plain", &[X], b"");
+    assert_eq!(code, 200);
+}

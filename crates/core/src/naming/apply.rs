@@ -584,6 +584,25 @@ impl Fs {
         Ok(outcome)
     }
 
+    /// 按挑选执行之后对放置的影响：和改动设置前的预览用同一套估算，按数据层现在看到的
+    /// 存储位置和现在的设置算。
+    pub fn preview_apply(
+        &self,
+        plan: &ApplyPlan,
+        sel: &Selection,
+    ) -> Result<crate::policy_preview::Preview, FsError> {
+        let config = crate::policy_store::config(&self.meta)?;
+        let fallback = crate::policy_store::fallback(&self.meta)?
+            .and_then(|s| crate::policy_store::parse_selector(&s).ok());
+        Ok(crate::policy_preview::preview_tag_changes(
+            &self.meta,
+            &self.data.location_view(),
+            fallback.as_ref(),
+            &config,
+            &plan.tag_changes(sel),
+        )?)
+    }
+
     /// 按挑选执行一份列出的改动。`progress(已处理, 总数)` 返回假时在两个文件之间停下。
     /// 改了标签的文件交给数据层重新规划。
     pub fn apply_rules(

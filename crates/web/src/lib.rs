@@ -15,6 +15,7 @@ mod periodic_api;
 mod policy_api;
 mod quarantine_api;
 mod repair_api;
+pub mod rules_api;
 mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo, MountStatus};
@@ -65,6 +66,8 @@ pub struct Services {
     pub db_check: Mutex<Option<admin_api::DbCheck>>,
     /// 后台任务的登记处：进行中的、最近结束的。常驻进程创建，和命令行接口共用。
     pub tasks: Arc<filestore_core::tasks::Tasks>,
+    /// “对已有文件应用”列出的改动：等用户挑选、开始。
+    pub apply_plans: Mutex<rules_api::Plans>,
 }
 
 pub struct Server {
@@ -656,6 +659,14 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/policy" => policy_api::get(svc),
         "/api/policy/change" => policy_api::change(svc, req),
+        "/api/rules" => rules_api::list(svc),
+        "/api/rules/dir" => rules_api::of_dir(svc, req),
+        "/api/rules/set" => rules_api::set(svc, req),
+        "/api/rules/delete" => rules_api::delete(svc, req),
+        "/api/rules/attach" => rules_api::attach(svc, req),
+        "/api/rules/apply/plan" => rules_api::plan(svc, req),
+        "/api/rules/apply/view" => rules_api::view(svc, req),
+        "/api/rules/apply/start" => rules_api::start(svc, req),
         "/api/maintain" => {
             need_post(req)?;
             let kind = tasks_api::parse_kind(req)?;

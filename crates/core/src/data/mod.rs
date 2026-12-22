@@ -252,6 +252,11 @@ impl DataLayer {
     }
 
     /// 换掉存储位置视图（默认是所有已接入的存储位置，全部启用、在线、没有标签）。
+    /// 数据层现在看到的各存储位置（名称、标签、状态、空间）。
+    pub fn location_view(&self) -> Vec<LocationInfo> {
+        self.view.locations()
+    }
+
     pub fn with_locations(mut self, view: Arc<dyn Locations>) -> Self {
         self.view = view;
         self

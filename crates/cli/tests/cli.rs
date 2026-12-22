@@ -1343,3 +1343,94 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
         "{out}"
     );
 }
+
+#[test]
+fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &["--tile-size", "1024"]);
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+        None,
+    );
+    ok(&db, &["file", "mkdir", "-p", "/录播/2024"], None);
+    ok(&db, &["file", "put", "/录播/2024/旧.ts"], Some(b"old"));
+    let out = ok(
+        &db,
+        &[
+            "file",
+            "rule",
+            "set",
+            "/录播",
+            "--line",
+            ".ts, .FLV:类型=录像,用途=录制",
+            "--line",
+            ":重要度=高",
+        ],
+        None,
+    );
+    assert!(out.contains(".ts, .flv → 类型=录像, 用途=录制"), "{out}");
+    // 写法不对的拒绝。
+    let bad = run(
+        &db,
+        &["file", "rule", "set", "/录播", "--line", "tar.gz:a=b"],
+        None,
+    );
+    assert!(!bad.status.success());
+    ok(&db, &["file", "put", "/录播/2024/新.ts"], Some(b"new"));
+    let tags = ok(&db, &["file", "tag", "ls", "/录播/2024/新.ts"], None);
+    assert!(
+        tags.contains("类型=录像  （规则 /录播，") && tags.contains("用途=录制"),
+        "{tags}"
+    );
+    assert!(ok(&db, &["file", "tag", "ls", "/录播/2024/旧.ts"], None).is_empty());
+    let shown = ok(&db, &["file", "rule", "show", "/录播/2024"], None);
+    assert!(shown.contains("上级目录 /录播 设了规则"), "{shown}");
+
+    // 对已有文件应用：先只列出，再执行。
+    let dry = ok(&db, &["file", "rule", "apply", "/录播", "--dry-run"], None);
+    assert!(
+        dry.contains("补上没有的标签（add）：1 个文件，执行")
+            && dry.contains("2024/旧.ts  用途：无 → 录制；类型：无 → 录像")
+            && dry.contains("对放置的影响"),
+        "{dry}"
+    );
+    assert!(ok(&db, &["file", "tag", "ls", "/录播/2024/旧.ts"], None).is_empty());
+    let done = ok(&db, &["file", "rule", "apply", "/录播"], None);
+    assert!(done.contains("改了 1 个文件的标签"), "{done}");
+    assert!(ok(&db, &["file", "tag", "ls", "/录播/2024/旧.ts"], None).contains("类型=录像"));
+    assert!(ok(&db, &["file", "rule", "apply", "/录播"], None).contains("没有要改的"));
+
+    // 目录删除：规则失效，列出来，可以重新设到别的目录上；标签留着。
+    ok(&db, &["file", "mkdir", "/临时"], None);
+    ok(
+        &db,
+        &["file", "rule", "set", "/临时", "--line", ":用途=临时"],
+        None,
+    );
+    ok(&db, &["file", "rmdir", "/临时"], None);
+    let ls = ok(&db, &["file", "rule", "ls"], None);
+    assert!(ls.contains("/临时  （编号 2，失效的规则：目录已于"), "{ls}");
+    ok(&db, &["file", "mkdir", "/临时"], None);
+    ok(&db, &["file", "put", "/临时/x"], Some(b"x"));
+    assert!(ok(&db, &["file", "tag", "ls", "/临时/x"], None).is_empty());
+    ok(&db, &["file", "rule", "attach", "2", "/临时"], None);
+    ok(&db, &["file", "put", "/临时/y"], Some(b"y"));
+    assert!(ok(&db, &["file", "tag", "ls", "/临时/y"], None).contains("用途=临时"));
+    // 删除规则：标签保留，来源显示规则已删除。
+    let rm = ok(&db, &["file", "rule", "rm", "/录播"], None);
+    assert!(rm.contains("2 个文件"), "{rm}");
+    let tags = ok(&db, &["file", "tag", "ls", "/录播/2024/新.ts"], None);
+    assert!(tags.contains("规则已删除（原设在 /录播）"), "{tags}");
+}

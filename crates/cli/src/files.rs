@@ -9,7 +9,7 @@ use clap::Subcommand;
 use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::naming::path::{parent_of, resolve};
 use filestore_core::naming::{
-    Attr, Entry, Fs, FsError, Kind, ROOT, RenameFlags, SetAttr, TagOrigin, XattrFlag,
+    Attr, Entry, Fs, FsError, Kind, ROOT, RenameFlags, RuleTag, SetAttr, TagOrigin, XattrFlag,
 };
 
 #[derive(Subcommand)]
@@ -68,6 +68,9 @@ pub enum FileCommand {
     /// 文件标签：决定普通文件按哪条绑定放置
     #[command(subcommand)]
     Tag(TagCommand),
+    /// 新文件规则：设在目录上，新建的普通文件自动打哪些标签；以及对已有文件应用
+    #[command(subcommand)]
+    Rule(crate::rules_cmd::RuleCommand),
 }
 
 #[derive(Subcommand)]
@@ -355,8 +358,15 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                 let now = SystemClock.now().0;
                 for t in fs.tags(&ctx, ino).map_err(e)? {
                     let s = &t.source;
-                    let mut from = vec![s.entry.label().to_string()];
-                    if !s.name.is_empty() {
+                    let mut from = vec![match s.rule {
+                        None => s.entry.label().to_string(),
+                        Some(RuleTag::Live(_)) => format!("规则 {}", s.name),
+                        Some(RuleTag::Orphaned(_)) => {
+                            format!("失效的规则（目录已删除）{}", s.name)
+                        }
+                        Some(RuleTag::Deleted) => format!("规则已删除（原设在 {}）", s.name),
+                    }];
+                    if s.rule.is_none() && !s.name.is_empty() {
                         from.push(s.name.clone());
                     }
                     from.push(crate::commands::ago(now, s.at.0));
@@ -403,6 +413,7 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                 }
             }
         },
+        FileCommand::Rule(r) => crate::rules_cmd::run(fs, r, io)?,
         FileCommand::Xattr(x) => match x {
             XattrCommand::Get { path, name } => {
                 let ino = resolve(fs, &ctx, &path)?;
