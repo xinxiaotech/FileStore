@@ -9,6 +9,8 @@ export interface ApiLocation {
   name: string
   driver: string
   desired: Exclude<DesiredState, 'pending'>
+  /** 下线或排空中：上线、取消排空之后回到的期望状态；不在下线或排空时为 null。 */
+  resumeDesired: 'enabled' | 'read-only' | null
   /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
   drainFallback: boolean | null
   /** 排空中：这里受保护的缓存副本（保底份数还要它们）的份数和字节数，排空等着它们；不在排空时为 null。 */
@@ -108,6 +110,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     observed: l.attached && l.online ? 'online' : 'offline',
     reachable: l.reachable,
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
+    resumeDesired: l.resumeDesired ?? undefined,
     drainFallback: l.drainFallback ?? undefined,
     drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
     drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0 },
@@ -251,10 +254,11 @@ export interface OnlineRejected {
 }
 
 /**
- * 上线：后端重新接入并核对身份标记，一致才恢复使用；下线的恢复启用。already 为真表示本来就在线。
+ * 上线：后端重新接入并核对身份标记，一致才恢复使用；下线的回到下线之前的期望状态（启用或只读）。
+ * already 为真表示本来就在线，这时 desired 为 null；否则 desired 是上线之后的期望状态。
  * 身份标记不符时抛出的 ApiError 的 detail 是 OnlineRejected。
  */
-export const bringOnline = (name: string) => post<{ already: boolean }>('/api/location/online', { name })
+export const bringOnline = (name: string) => post<{ already: boolean; desired: Exclude<DesiredState, 'pending'> | null }>('/api/location/online', { name })
 
 /** 从上线失败的错误里取出身份标记不符的细节；别的错误返回 null。 */
 export function onlineRejected(e: unknown): OnlineRejected | null {

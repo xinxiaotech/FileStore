@@ -515,10 +515,22 @@ fn route(svc: &Services, req: &mut Request) -> R {
             {
                 Ok(r) => Ok(Response::json(
                     200,
-                    json::object(&[(
-                        "already",
-                        (r == locations::BroughtOnline::Already).to_string(),
-                    )]),
+                    json::object(&[
+                        (
+                            "already",
+                            (r == locations::BroughtOnline::Already).to_string(),
+                        ),
+                        // 上线之后的期望状态：下线的回到下线之前的（启用或只读）。
+                        (
+                            "desired",
+                            match r {
+                                locations::BroughtOnline::Online(d) => {
+                                    json::string(locations::desired_name(d))
+                                }
+                                locations::BroughtOnline::Already => "null".into(),
+                            },
+                        ),
+                    ]),
                 )),
                 // 身份标记不符：界面要说明读到的像是哪个存储位置。
                 Err(
@@ -999,6 +1011,15 @@ fn locations_json(svc: &Services) -> String {
             ),
             ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
             ("tags", format!("{{{}}}", tags.join(","))),
+            // 下线或排空中：上线、取消排空之后回到的期望状态（启用或只读）。
+            (
+                "resume_desired",
+                if matches!(r.desired, DesiredState::Offline | DesiredState::Drained) {
+                    json::string(locations::desired_name(r.resume_desired))
+                } else {
+                    "null".into()
+                },
+            ),
             // 定期检查：生效的周期（毫秒，0 是不定期检查）、来自哪一层、存储位置自己的设置
             // （没有是 null，跟随文件系统级的）。
             ("check_every", check_every.api_ms().to_string()),

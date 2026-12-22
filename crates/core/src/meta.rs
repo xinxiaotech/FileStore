@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS location(
     desired TEXT NOT NULL DEFAULT 'enabled',
     drain_fallback INTEGER,
     reserve TEXT,
-    check_every TEXT
+    check_every TEXT,
+    resume_desired TEXT
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -345,6 +346,14 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
             "ALTER TABLE file_tag ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE file_tag ADD COLUMN rule_id INTEGER;",
         )?;
+    }
+    // 版本 17：存储位置记下下线或排空之前的期望状态（`resume_desired`，启用或只读），上线和
+    // 取消排空时回到它。已经下线或排空的不知道之前是什么，按启用算（和以前一样）。
+    if (1..17).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "resume_desired")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")?;
     }
     tx.commit()?;
     Ok(())
@@ -1193,6 +1202,38 @@ mod version_tests {
             (v, row, rules),
             (SCHEMA_VERSION, (0, None, "照片".to_string()), 0)
         );
+    }
+
+    #[test]
+    fn a_version_16_database_remembers_no_state_to_go_back_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 16 的 location 表：没有记下回到的期望状态的列。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                   drain_fallback INTEGER, reserve TEXT, check_every TEXT);
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'offline', NULL, NULL, NULL);
+                 PRAGMA user_version=16;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, row): (i64, (String, Option<String>)) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT desired, resume_desired FROM location", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, row), (SCHEMA_VERSION, ("offline".to_string(), None)));
     }
 
     #[test]

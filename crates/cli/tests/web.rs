@@ -2847,7 +2847,10 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     });
     assert!(loc("d1").contains("\"online\":false"), "{}", loc("d1"));
     let (c, body) = post("/api/location/online?name=d1");
-    assert_eq!((c, body.as_str()), (200, "{\"already\":false}"));
+    assert_eq!(
+        (c, body.as_str()),
+        (200, "{\"already\":false,\"desired\":\"enabled\"}")
+    );
     assert!(
         loc("d1").contains("\"online\":true,\"attached\":true,\"reachable\":false"),
         "{}",
@@ -2855,7 +2858,7 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     );
     assert_eq!(
         post("/api/location/online?name=d1"),
-        (200, "{\"already\":true}".to_string())
+        (200, "{\"already\":true,\"desired\":null}".to_string())
     );
 
     // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
@@ -2890,12 +2893,26 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     );
     assert!(!l.contains("身份标记不符"), "{l}");
     assert_eq!(post("/api/location/online?name=nope").0, 409);
-    // 命令行的上线转给运行中的服务。
+    // 只读时下线：记着只读。命令行的上线转给运行中的服务，上线后回到只读。
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=read-only").0,
+        200
+    );
+    assert!(
+        loc("d1").contains("\"resume_desired\":null"),
+        "{}",
+        loc("d1")
+    );
     assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    assert!(
+        loc("d1").contains("\"resume_desired\":\"read-only\""),
+        "{}",
+        loc("d1")
+    );
     cli(&dir.path().join("fs.db"), &["location", "online", "d1"]);
     let l = loc("d1");
     assert!(
-        l.contains("\"desired\":\"enabled\"") && l.contains("\"online\":true"),
+        l.contains("\"desired\":\"read-only\"") && l.contains("\"online\":true"),
         "{l}"
     );
 }

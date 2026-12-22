@@ -56,6 +56,8 @@ export interface LocationInfo {
   observed: ObservedState
   /** 排空、下线这类需要时间的期望状态的进度；percent 为 null 表示不知道总量。 */
   progress?: { label: string; percent: number | null }
+  /** 下线或排空中：上线、取消排空之后回到的期望状态（下线或排空之前的启用或只读）。不在下线或排空时不给。 */
+  resumeDesired?: 'enabled' | 'read-only'
   /** 排空中：这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置。不在排空时不给。 */
   drainFallback?: boolean
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
@@ -198,7 +200,7 @@ function writeBlockReason(l: LocationInfo): string | null {
         ? '已经排空，这里没有副本了，可以移除。'
         : '正在排空，不再放入新数据。'
     case 'offline':
-      return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'
+      return `已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘${l.resumeDesired === 'read-only' ? '，之后回到下线之前的只读' : ''}。`
     case 'enabled':
       break
   }

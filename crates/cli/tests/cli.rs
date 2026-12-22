@@ -1506,4 +1506,22 @@ fn bringing_a_location_online_checks_its_identity_marker() {
     std::fs::write(&marker, own).unwrap();
     assert!(ok(&db, &["location", "online", "d1"], None).contains("d1 已上线"));
     assert!(line("d1").contains("在线  enabled"), "{}", line("d1"));
+    // 只读时下线：列表里说上线后回到只读，上线后果然是只读。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "read-only"],
+        None,
+    );
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "offline"],
+        None,
+    );
+    let list = ok(&db, &["location", "list"], None);
+    assert!(
+        list.contains("d1  local-dir  offline（之后回到 read-only）"),
+        "{list}"
+    );
+    assert!(ok(&db, &["location", "online", "d1"], None).contains("期望状态 read-only"));
+    assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
 }

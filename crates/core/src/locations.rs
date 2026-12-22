@@ -55,6 +55,9 @@ pub struct LocationRecord {
     pub reserve: Option<Reserve>,
     /// 这个存储位置自己的定期检查周期；`None` 表示跟随文件系统级的设置。
     pub check_every: Option<crate::periodic::CheckEvery>,
+    /// 回到的期望状态：下线或排空之前的期望状态（启用或只读），上线和取消排空时回到它。
+    /// 不在下线或排空时、或者不知道之前是什么时，是启用。
+    pub resume_desired: DesiredState,
 }
 
 fn encode(config: &Config) -> String {
@@ -147,6 +150,7 @@ pub fn add(
             drain_fallback: true,
             reserve: None,
             check_every: None,
+            resume_desired: DesiredState::Enabled,
         })
     })();
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
@@ -158,7 +162,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
             "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve,
-                    check_every
+                    check_every, resume_desired
              FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -172,6 +176,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, Option<bool>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -182,7 +187,18 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     })?;
     rows.into_iter()
         .map(
-            |(id, name, driver, config, tags, desired, drain_fallback, reserve, check_every)| {
+            |(
+                id,
+                name,
+                driver,
+                config,
+                tags,
+                desired,
+                drain_fallback,
+                reserve,
+                check_every,
+                resume,
+            )| {
                 let id: [u8; 16] = id
                     .try_into()
                     .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
@@ -198,6 +214,11 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                     drain_fallback: drain_fallback.unwrap_or(true),
                     reserve: crate::reserve::decode(reserve),
                     check_every: crate::periodic::decode(check_every),
+                    // 只认启用和只读；读不懂的按启用算。
+                    resume_desired: match resume.as_deref().and_then(parse_desired) {
+                        Some(DesiredState::ReadOnly) => DesiredState::ReadOnly,
+                        _ => DesiredState::Enabled,
+                    },
                 })
             },
         )
@@ -377,6 +398,8 @@ pub fn drain(meta: &Meta, name: &str, fallback: bool) -> Result<(), ControlError
 }
 
 /// 期望状态和排空时用不用备用存储位置一起写：后者只在排空时记下，改成别的期望状态就清掉。
+/// 从启用或只读改成下线或排空时记下原来的那个，上线和取消排空时回到它；改回启用或只读时清掉，
+/// 下线和排空之间互相改时留着。
 fn write_desired(
     meta: &Meta,
     name: &str,
@@ -387,7 +410,12 @@ fn write_desired(
     let drain_fallback = (desired == DesiredState::Drained).then_some(drain_fallback);
     meta.with(|c| {
         c.execute(
-            "UPDATE location SET desired=?1, drain_fallback=?2 WHERE location_id=?3",
+            "UPDATE location SET desired=?1, drain_fallback=?2,
+               resume_desired = CASE
+                 WHEN ?1 IN ('enabled', 'read-only') THEN NULL
+                 WHEN desired IN ('enabled', 'read-only') THEN desired
+                 ELSE resume_desired END
+             WHERE location_id=?3",
             params![desired_name(desired), drain_fallback, id.0.as_slice()],
         )?;
         Ok(())
@@ -689,7 +717,8 @@ impl LiveLocations {
     /// 上线：重新接入这个存储位置并核对身份标记，一致才交给数据层使用。
     ///
     /// 已经接入、在线、期望状态不是下线的，什么也不做。离线的（判定离线，或者启动时、上次上线
-    /// 时没接入）先关掉原来的实例再重新接入；期望状态是下线的，接入成功后改回启用。接入失败时
+    /// 时没接入）先关掉原来的实例再重新接入；期望状态是下线的，接入成功后回到下线之前的期望状态
+    /// （启用或只读）。接入失败时
     /// 它保持离线（没有接入），原因留给视图。
     pub fn bring_online(
         &self,
@@ -740,14 +769,19 @@ impl LiveLocations {
                 return Err(err);
             }
         };
+        let desired = if rec.desired == DesiredState::Offline {
+            rec.resume_desired
+        } else {
+            rec.desired
+        };
         if rec.desired == DesiredState::Offline
-            && let Err(e) = set_desired(&self.meta, name, DesiredState::Enabled)
+            && let Err(e) = set_desired(&self.meta, name, desired)
         {
             let _ = store.close();
             return Err(OnlineError::Failed(e.0));
         }
         self.put_attached(layer, rec.id, store);
-        Ok(BroughtOnline::Online)
+        Ok(BroughtOnline::Online(desired))
     }
 
     pub fn invalidate(&self) {
@@ -816,8 +850,8 @@ pub struct Attached {
 pub enum BroughtOnline {
     /// 已经在线，什么也没做。
     Already,
-    /// 重新接入了，身份标记核对过。
-    Online,
+    /// 重新接入了，身份标记核对过；带着现在的期望状态（下线的回到了下线之前的期望状态）。
+    Online(DesiredState),
 }
 
 /// 上线没有成功。
@@ -1439,7 +1473,7 @@ mod tests {
         // 用户上线：重新接入、核对身份标记，回到使用中，调和补上这里的一份。
         assert_eq!(
             r.live.bring_online(&r.layer, &r.drivers, "a"),
-            Ok(BroughtOnline::Online)
+            Ok(BroughtOnline::Online(DesiredState::Enabled))
         );
         assert_eq!(r.observed("a"), ObservedState::Online);
         assert!(!Arc::ptr_eq(&m, &r.store("a")), "换了新的实例");
@@ -1510,7 +1544,7 @@ mod tests {
         r.mem.control("a").unwrap().set_offline(false);
         assert_eq!(
             r.live.bring_online(&r.layer, &r.drivers, "a"),
-            Ok(BroughtOnline::Online)
+            Ok(BroughtOnline::Online(DesiredState::Enabled))
         );
         assert_eq!(r.observed("a"), ObservedState::Online);
         assert_eq!(r.live.problem_of(ida), None);
@@ -1535,7 +1569,7 @@ mod tests {
         // 上线：接入、核对，期望状态改回启用。
         assert_eq!(
             r.live.bring_online(&r.layer, &r.drivers, "a"),
-            Ok(BroughtOnline::Online)
+            Ok(BroughtOnline::Online(DesiredState::Enabled))
         );
         assert_eq!(list(&r.meta).unwrap()[0].desired, DesiredState::Enabled);
         assert_eq!(r.observed("a"), ObservedState::Online);
@@ -1543,5 +1577,43 @@ mod tests {
         assert!(r.live.health_of(ida).is_some());
         r.write_file();
         assert_eq!((r.objects_on("a"), r.objects_on("b")), (1, 1));
+    }
+
+    #[test]
+    fn bringing_online_goes_back_to_read_only_if_it_was_read_only_before() {
+        let r = rig();
+        let desired = || list(&r.meta).unwrap()[0].clone();
+        set_desired(&r.meta, "a", DesiredState::ReadOnly).unwrap();
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        assert_eq!(desired().resume_desired, DesiredState::ReadOnly);
+        r.live.release_taken_offline(&r.layer);
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online(DesiredState::ReadOnly))
+        );
+        assert_eq!(desired().desired, DesiredState::ReadOnly);
+        assert_eq!(
+            desired().resume_desired,
+            DesiredState::Enabled,
+            "回到使用中就清掉"
+        );
+        // 只读的排空、排空中又下线：记着的仍是只读，上线回到只读（排空随之取消）。
+        set_desired(&r.meta, "a", DesiredState::Drained).unwrap();
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        assert_eq!(desired().resume_desired, DesiredState::ReadOnly);
+        r.live.release_taken_offline(&r.layer);
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online(DesiredState::ReadOnly))
+        );
+        // 启用时下线：上线回到启用。
+        set_desired(&r.meta, "a", DesiredState::Enabled).unwrap();
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        r.live.release_taken_offline(&r.layer);
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online(DesiredState::Enabled))
+        );
+        assert_eq!(desired().desired, DesiredState::Enabled);
     }
 }

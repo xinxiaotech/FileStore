@@ -301,8 +301,17 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let meta = open_meta(db, true)?;
             for r in locations::list(&meta).map_err(|e| e.to_string())? {
                 let tags: Vec<String> = r.tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                // 下线或排空之前是只读的：说出上线、取消排空之后回到只读。
+                let resume = match r.desired {
+                    DesiredState::Offline | DesiredState::Drained
+                        if r.resume_desired == DesiredState::ReadOnly =>
+                    {
+                        "（之后回到 read-only）"
+                    }
+                    _ => "",
+                };
                 println!(
-                    "{}  {}  {}  {}  [{}]",
+                    "{}  {}  {}  {}{resume}  [{}]",
                     r.id,
                     r.name,
                     r.driver,
@@ -448,9 +457,10 @@ pub(crate) fn bring_online(
 ) -> Result<String, Failure> {
     match live.bring_online(layer, &builtin_drivers(), name) {
         Ok(locations::BroughtOnline::Already) => Ok(format!("{name} 已经在线")),
-        Ok(locations::BroughtOnline::Online) => {
-            Ok(format!("{name} 已上线：身份标记核对一致，恢复使用"))
-        }
+        Ok(locations::BroughtOnline::Online(d)) => Ok(format!(
+            "{name} 已上线：身份标记核对一致，恢复使用（期望状态 {}）",
+            locations::desired_name(d)
+        )),
         Err(e) => Err(format!("{name} 没有上线：{e}")),
     }
 }

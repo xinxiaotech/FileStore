@@ -107,9 +107,10 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   /** 上线：后端重新接入并核对身份标记。身份标记不符时打开说明的对话框，别的原因在页面顶部报告。 */
   const online = async (l: LocationInfo) => {
     try {
-      const { already } = await bringOnline(l.name)
+      const { already, desired } = await bringOnline(l.name)
       if (already) notify('ok', `“${l.name}”本来就在线。`)
-      else notify('ok', l.desired === 'offline' ? `“${l.name}”已上线：身份标记核对一致，恢复启用。` : `“${l.name}”已上线：身份标记核对一致，恢复使用。`)
+      else if (l.desired === 'offline') notify('ok', `“${l.name}”已上线：身份标记核对一致，${desired === 'read-only' ? '回到下线之前的只读' : '恢复启用'}。`)
+      else notify('ok', `“${l.name}”已上线：身份标记核对一致，恢复使用。`)
       show(null)
     } catch (e) {
       const rejected = onlineRejected(e)
