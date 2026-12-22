@@ -19,7 +19,7 @@ use crate::meta::Meta;
 use crate::placement::{
     CacheRequirement, Count, FallbackProvider, LocationInfo, LocationNames, MinCopies, Policy,
     ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
-    split_conditions, unescape, write_targets,
+    plan, split_conditions, unescape, write_targets,
 };
 use crate::storage::LocationId;
 
@@ -1737,6 +1737,7 @@ pub fn warnings(
     if locations.is_empty() {
         return out;
     }
+    let ideal = by_configuration(locations);
     let clauses = |c: &Option<CacheRequirement>| c.iter().flat_map(|c| c.clauses.clone()).collect();
     for (what, clauses) in [
         ("预期位置", policy.expected_placement.clone()),
@@ -1751,10 +1752,12 @@ pub fn warnings(
                     text: format!(
                         "{what}的条目“{}”点名的存储位置里有 {removed} 个已经移除{}：编辑它所在的副本要求，去掉或换掉它们。",
                         clause_text(clause, &locations.into()),
-                        if what == "预期位置" {
-                            "，条目算未达成"
-                        } else {
+                        if what != "预期位置" {
                             ""
+                        } else if plan(&Policy::new(vec![clause.clone()]), &ideal, &[]).full() {
+                            "，剩下的凑得满它要的份数，照常算达成"
+                        } else {
+                            "，剩下的凑不满它要的份数，算未达成"
                         }
                     ),
                 });
@@ -1788,7 +1791,6 @@ pub fn warnings(
             });
         }
     }
-    let ideal = by_configuration(locations);
     let need = policy.min_copies.required();
     let min = &policy.min_copies;
     let counted = match &min.count_by {

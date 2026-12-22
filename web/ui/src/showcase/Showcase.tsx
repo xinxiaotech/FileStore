@@ -4,7 +4,7 @@ import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
-import { draftFsNamed, requirementNamesRemoved, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
+import { draftFsNamed, requirementNamesRemoved, requirementNamesRemovedMet, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
 import { settingsData, settingsRemote, settingsUnnamed, snapshotCancelled, snapshotInfo, snapshotNewerThere, snapshotNoLocation, snapshotOffFailed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
@@ -20,7 +20,7 @@ import { ServerDirDialog } from '../views/ServerDirDialog'
 import { summarize } from '../model/tasks'
 import { DeleteQuarantinedDialog, LiftRecoveryHoldDialog, PeriodicCheckDialog, ShortenGraceDialog, TaskLimitDialog } from '../views/TasksView'
 import { EditFileTagsDialog, NewFileRulesDialog, ReattachRulesDialog } from '../views/FileTagDialogs'
-import { detailOk } from '../fixtures/files'
+import { detailOk, namesRemovedEntries } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
 import { photoBlobs, quarantinedBlob, videoBlobs, videoEntries } from '../fixtures/structure'
@@ -75,6 +75,7 @@ const stories: Story[] = [
   { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },
   { id: 'files-detail', group: '文件', title: '选中一个文件', desc: '放置状态、副本所在的存储位置、策略来源；目录里有离线数据时顶部有提示。', el: <FilesStory entries={photos2024} selected="IMG_2041.CR3" path={['照片', '2024']} /> },
   { id: 'files-fallback', group: '文件', title: '选中一个有备用副本的文件', desc: '设置了备用存储位置 media=ssd：外置盘 WD-8T 离线时写入，第二份临时放在内置 SSD 上。副本列表里标“备用”，保底份数下面说明为什么、什么时候淘汰。', el: <FilesStory entries={photos2024} selected="IMG_2045.CR3" path={['照片', '2024']} /> },
+  { id: 'files-names-removed', group: '文件', title: '已达成，但还点名着已移除的存储位置', desc: '条目只要一份、点名的两个里有一个被强制移除了：剩下的那个上有，份数够就是已达成；另外提示到放置策略页去掉或换掉它。', el: <FilesStory entries={namesRemovedEntries} selected="扫描件.pdf" offline={false} path={['照片', '2024']} /> },
   { id: 'files-dir', group: '文件', title: '选中一个目录', desc: '目录可以打开、改名、移动、删除，也从这里进入它的新文件规则。', el: <FilesStory entries={photos2024} selected="春节" offline={false} path={['照片', '2024']} /> },
   { id: 'files-summary', group: '文件', title: '边栏摘要和“查看完整详情”入口', desc: '存储结构不放在边栏里，边栏只留摘要和一个进入完整详情页的链接。', el: <FilesSummaryStory entries={videoEntries} blob={videoBlobs['婚礼-4K.mov']} /> },
   { id: 'files-empty', group: '文件', title: '空目录', desc: '', el: <FilesStory entries={[]} offline={false} path={['照片', '2025']} /> },
@@ -184,8 +185,8 @@ const stories: Story[] = [
   { id: 'pol-placement-preview', group: '放置策略', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和回收的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
   { id: 'pol-placement', group: '放置策略', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
   { id: 'pol-placement-named', group: '放置策略', title: '编辑副本要求：点名存储位置', desc: '不写标签条件，从列表里勾选：记的是存储位置本身，之后改名不受影响。现在不能写的注明状态。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '随身和网盘')!} /> },
-  { id: 'pol-placement-named-removed', group: '放置策略', title: '编辑副本要求：点名的已经移除', desc: '点名的存储位置里有一个被强制移除了：显示“已移除的存储位置”，只能去掉；条目算未达成。', el: <PolicyStory requirement={requirementNamesRemoved} /> },
-  { id: 'pol-list-named-removed', group: '放置策略', title: '副本要求点名的已经移除（列表）', desc: '强制移除之后，列表里照样看得出哪个副本要求还点名它、条目算未达成；窄屏上这句说明折行，不撑宽页面。', el: <PolicyStory requirements={[requirementNamesRemoved, ...replicaRequirements]} /> },
+  { id: 'pol-placement-named-removed', group: '放置策略', title: '编辑副本要求：点名的已经移除', desc: '点名的存储位置里有一个被强制移除了：显示“已移除的存储位置”，只能去掉；每个各一份的条目算未达成。', el: <PolicyStory requirement={requirementNamesRemoved} /> },
+  { id: 'pol-list-named-removed', group: '放置策略', title: '副本要求点名的已经移除（列表）', desc: '强制移除之后，列表里照样看得出哪个副本要求还点名它：每个各一份的算未达成；挑一份的剩下的够，只提示去掉或换掉；窄屏上这句说明折行，不撑宽页面。', el: <PolicyStory requirements={[requirementNamesRemoved, requirementNamesRemovedMet, ...replicaRequirements]} /> },
   { id: 'pol-fs-named', group: '放置策略', title: '编辑文件系统级设置：备用存储位置点名', desc: '备用存储位置也可以从列表里勾选。', el: <PolicyStory draft={draftFsNamed} target="fs" /> },
   { id: 'pol-placement-used', group: '放置策略', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
   { id: 'pol-focus', group: '放置策略', title: '从存储位置详情点了一个副本要求', desc: '存储位置详情里“匹配的副本要求”只写名字（悬停看完整定义），点了到这里，那个副本要求加底色；滚到它由切换页面的外层做。', el: <PolicyStory focus="异地" /> },

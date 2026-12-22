@@ -30,6 +30,8 @@ interface ApiHealth {
   need: number
   have: number
   unavailable: number
+  /** 有条目点名的存储位置已经移除：和 state 分开说。 */
+  namesRemoved: boolean
   /** 读不到的部分在哪些存储位置上。 */
   unreadableAt: string[]
 }
@@ -55,8 +57,8 @@ export const pathOf = (segments: string[]) => '/' + segments.join('/')
 
 /** 接口没有“正在补齐”这个信息（要等任务进度），份数不够时只报份数。 */
 function toHealth(h: ApiHealth): Health {
-  if (h.state === 'ok') return { state: 'ok', have: h.have, need: h.need, unavailable: h.unavailable || undefined }
-  if (h.state === 'partial') return { state: 'partial', have: h.have, need: h.need, repairing: false, namesRemoved: h.have >= h.need || undefined }
+  if (h.state === 'ok') return { state: 'ok', have: h.have, need: h.need, unavailable: h.unavailable || undefined, namesRemoved: h.namesRemoved || undefined }
+  if (h.state === 'partial') return { state: 'partial', have: h.have, need: h.need, repairing: false, namesRemoved: h.namesRemoved || undefined }
   return { state: h.state }
 }
 

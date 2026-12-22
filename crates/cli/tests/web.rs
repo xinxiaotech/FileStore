@@ -1546,7 +1546,7 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     );
     let (c, out) = post("/api/location/remove?name=archive");
     assert!(c == 409 && out.contains("副本要求 both"), "{out}");
-    // 强制移除：回答里说还有谁点名它，之后标成已移除，文件的条目算未达成。
+    // 强制移除：回答里说还有谁点名它，之后标成已移除，每个各一份的条目算未达成。
     let (c, out) = post("/api/location/remove?name=archive&force=1");
     assert!(
         c == 200 && out.contains("\"named_by\":[\"副本要求 both"),
@@ -1567,9 +1567,11 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let file = get("/api/file?path=/a.bin");
     assert!(
         file.contains("\"state\":\"partial\",\"need\":2,\"have\":1")
+            && file.contains("\"names_removed\":true")
             && file.contains("\"removed\":1,"),
         "{file}"
     );
+    assert!(pol.contains("剩下的凑不满它要的份数，算未达成"), "{pol}");
     // 改掉之前可以留着它，新的副本要求不能再点名它；去掉它就达成了。
     let update = |ids: &str| {
         policy_change(
@@ -1579,12 +1581,29 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
         )
     };
     assert_eq!(update(&format!("{d1},{d2}")).0, 200);
+    // 只要一份的：剩下的那个上有就是已达成，另外说还点名着已移除的。
+    let one = policy_change(
+        &addr,
+        &format!("op=update_requirement&action=save&id={both}"),
+        &format!("name=both&count=1&selector=&spread_by=&named={d1},{d2}"),
+    );
+    assert_eq!(one.0, 200, "{}", one.1);
+    let file = get("/api/file?path=/a.bin");
+    assert!(
+        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1")
+            && file.contains("\"names_removed\":true"),
+        "{file}"
+    );
+    let pol = get("/api/policy");
+    assert!(pol.contains("剩下的凑得满它要的份数，照常算达成"), "{pol}");
+    assert!(get("/api/status").contains(&d2[..8]));
     let (c, out) = create(&format!("name=y&count=1&selector=&spread_by=&named={d2}"));
     assert!(c == 400 && out.contains("已经不在了"), "{out}");
     assert_eq!(update(&d1).0, 200);
     let file = get("/api/file?path=/a.bin");
     assert!(
-        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1"),
+        file.contains("\"state\":\"ok\",\"need\":1,\"have\":1")
+            && file.contains("\"names_removed\":false"),
         "{file}"
     );
 }

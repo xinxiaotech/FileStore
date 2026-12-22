@@ -138,7 +138,7 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
 function forcedNamingText(l: LocationInfo): string {
   const shown = '移除后它们显示“已移除的存储位置”，'
   if (!namedByRequirement(l)) return `${shown}这里不再接下副本；没有点名别的存储位置时等于没有备用存储位置。`
-  return `${shown}预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
+  return `${shown}预期位置里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
 }
 
 const btnCancel = (label: string, onClick: () => void) => (

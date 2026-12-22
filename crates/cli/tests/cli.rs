@@ -393,7 +393,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
             && refused.contains("fs requirement set（--clause 和 --at）改"),
         "{refused}"
     );
-    // 强制移除之后显示“已移除的存储位置”，条目算未达成，别处的副本都在。
+    // 强制移除之后显示“已移除的存储位置”，每个各一份的条目算未达成，别处的副本都在。
     let out = ok(&db, &["location", "remove", "d1", "--force"], None);
     assert!(out.contains("还点名它的设置："), "{out}");
     assert!(listed().contains("已移除的存储位置"));

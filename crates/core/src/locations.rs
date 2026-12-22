@@ -574,7 +574,7 @@ pub struct Removed {
     /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
     pub quarantined: usize,
     /// 还点名它的设置（见 [`crate::policy_store::named_by`]；只有强制移除时可能有）：从此显示
-    /// “已移除的存储位置”，条目算未达成。
+    /// “已移除的存储位置”，剩下的凑不满份数的条目未达成。
     pub named_by: Vec<String>,
 }
 

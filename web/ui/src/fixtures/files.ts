@@ -91,3 +91,19 @@ export const detailFallback: FullDetail = {
   owner: 'user',
   mode: '0644',
 }
+
+/** 预期位置点名了两个存储位置、只要一份，其中一个后来被强制移除：剩下的那个上有，已达成，另外提示去掉或换掉它。 */
+export const detailNamesRemoved: FullDetail = {
+  ...detailFallback,
+  name: '扫描件.pdf',
+  path: '/照片/2024/扫描件.pdf',
+  size: 6.2 * MiB,
+  placement: [{ requirement: '1 份，放在 外置盘 Seagate-4T、已移除的存储位置 3d5a90c1', need: 1, have: 1, online: 1, removed: 1 }],
+  minCopies: { text: '1 份', need: 1, have: 1, cached: 0 },
+  replicas: [{ location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' }],
+  fileTags: [],
+  policy: detailFallback.policy?.map((r) => (r.part === '预期位置' ? { ...r, value: '归档一份' } : r)),
+}
+
+/** 只有上面那个文件的列表。 */
+export const namesRemovedEntries: FullEntry[] = [file('扫描件.pdf', 6.2 * MiB, { state: 'ok', have: 1, need: 1, namesRemoved: true })]

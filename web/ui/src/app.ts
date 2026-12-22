@@ -43,7 +43,7 @@ export function takeIntent(i: Intent): boolean {
 export function policyAttention(status: Status): AttentionItem[] {
   const out: AttentionItem[] = []
   if (status.namedRemoved.length > 0) {
-    out.push({ level: 'warn', title: '有设置点名了已经移除的存储位置', detail: `${status.namedRemoved.join('；')}：预期位置里点名它的条目一直算未达成，缓存和备用存储位置少了它。在放置策略页去掉或换掉它。`, action: { label: '去修改', page: 'policy' } })
+    out.push({ level: 'warn', title: '有设置点名了已经移除的存储位置', detail: `${status.namedRemoved.join('；')}：预期位置里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。`, action: { label: '去修改', page: 'policy' } })
   }
   return out
 }
