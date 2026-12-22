@@ -200,7 +200,9 @@ function writeBlockReason(l: LocationInfo): string | null {
       return '已设为只读，不再放入新数据；已有数据照常可读。'
     case 'drained':
       return drainDone(l)
-        ? '已经排空，这里没有副本了，可以移除。'
+        ? l.namedBy?.length
+          ? `已经排空，这里没有副本了。还有设置点名它（${l.namedBy.join('、')}），到放置策略页改掉它们之后可以移除。`
+          : '已经排空，这里没有副本了，可以移除。'
         : '正在排空，不再放入新数据。'
     case 'offline':
       return '已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘。'

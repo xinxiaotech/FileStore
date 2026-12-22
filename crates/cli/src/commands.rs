@@ -404,8 +404,14 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
             if !r.named_by.is_empty() {
+                let by_requirement = r.named_by.iter().any(|n| n != policy_store::FALLBACK_LABEL);
+                let effect = if by_requirement {
+                    "预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败"
+                } else {
+                    "没有点名别的存储位置时等于没有备用存储位置"
+                };
                 println!(
-                    "还点名它的设置：{}。它们从此显示“已移除的存储位置”，用到它的条目算未达成；没有别的存储位置可放时，新的写入会失败。请改掉它们（fs requirement set、fs policy）",
+                    "还点名它的设置：{}。它们从此显示“已移除的存储位置”，{effect}。请改掉它们（fs requirement set、fs policy）",
                     r.named_by.join("、")
                 );
             }

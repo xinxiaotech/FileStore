@@ -112,11 +112,11 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
           <tbody>{p.affected.map((a) => <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>)}</tbody>
         </table>
       )}
-      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐${p.l.namedBy?.length ? '（点名它的条目除外）' : ''}。`}</span>}
+      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐${namedByRequirement(p.l) ? '；点名它的条目只在它点名的别的存储位置里补' : ''}。`}</span>}
       {(p.l.quarantinedCount ?? 0) > 0 && <span className="muted">{`这里还有 ${p.l.quarantinedCount!.toLocaleString()} 份被隔离的副本：它们的记录一并丢掉，文件留在存储位置里。`}</span>}
       {(p.l.namedBy?.length ?? 0) > 0 && (
         <Note kind="warn">
-          <b>还有设置点名它：</b>{p.l.namedBy!.join('、')}。移除后它们显示“已移除的存储位置”，用到它的条目算未达成，也不会换到别的存储位置；没有别的存储位置可放时，新的写入会失败。最好先到放置策略页改掉它们。
+          <b>还有设置点名它：</b>{p.l.namedBy!.join('、')}。{forcedNamingText(p.l)}最好先到放置策略页改掉它们。
         </Note>
       )}
       <span className="muted">{SNAPSHOTS_STAY}</span>
@@ -132,6 +132,13 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
       )}
     </Dialog>
   )
+}
+
+/** 强制移除之后，点名它的设置会怎样：副本要求的条目和备用存储位置不一样。 */
+function forcedNamingText(l: LocationInfo): string {
+  const shown = '移除后它们显示“已移除的存储位置”，'
+  if (!namedByRequirement(l)) return `${shown}这里不再接下副本；没有点名别的存储位置时等于没有备用存储位置。`
+  return `${shown}预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
 }
 
 const btnCancel = (label: string, onClick: () => void) => (

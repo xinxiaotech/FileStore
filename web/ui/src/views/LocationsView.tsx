@@ -115,8 +115,8 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
     <div className="cols">
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
         <div className="stack" style={{ gap: 16 }}>
-          {why && (drainDone(l) ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
-              <b>{l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
+          {why && (drainDone(l) && !l.namedBy?.length ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
+              <b>{drainDone(l) ? '还不能移除：' : l.observed === 'offline' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
               {why}
             </Note>)}
           <dl className="kv">
@@ -183,7 +183,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
               <button
                 key={a}
                 type="button"
-                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l)) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
+                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l) && !l.namedBy?.length) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
                 onClick={() => onAction(a, l)}
               >
                 {ACTION_LABEL[a]}
