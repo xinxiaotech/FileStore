@@ -2996,9 +2996,14 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
         }
     };
     let d1 = dir.path().join("d1");
-    let away = dir.path().join("d1.away");
+    // Windows 不允许改名正被占用的目录：那里只挪走身份标记，和换成了没有标记的目录一样。
+    let (pulled, away) = if cfg!(windows) {
+        (d1.join(".location"), d1.join(".location.away"))
+    } else {
+        (d1.clone(), dir.path().join("d1.away"))
+    };
     // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
-    std::fs::rename(&d1, &away).unwrap();
+    std::fs::rename(&pulled, &away).unwrap();
     wait("d1 判定离线", &|| {
         loc("d1").contains("\"online\":false") && loc("d1").contains("\"confirming\":false")
     });
@@ -3025,7 +3030,7 @@ fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked
     };
     wait("日志说 d1 离线了", &|| event(lost));
     // 接回来：探测发现又能访问了，但它保持离线，等用户上线。
-    std::fs::rename(&away, &d1).unwrap();
+    std::fs::rename(&away, &pulled).unwrap();
     wait("探测发现 d1 又能访问了", &|| {
         loc("d1").contains("\"reachable\":true")
     });

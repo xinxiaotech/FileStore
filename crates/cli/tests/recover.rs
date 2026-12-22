@@ -613,7 +613,7 @@ fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
     std::fs::rename(&away, r.disk(2)).unwrap();
     ok(&r.db, &["location", "online", "d2"]);
     s.wait_hold("保护解除", |h| h.starts_with("null"));
-    s.interrupt();
+    s.stop();
 }
 
 /// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复保护。
