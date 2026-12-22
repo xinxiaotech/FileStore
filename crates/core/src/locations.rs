@@ -11,7 +11,7 @@ use rusqlite::params;
 use crate::clock::Clock;
 use crate::data::DataError;
 use crate::meta::Meta;
-use crate::placement::{DesiredState, LocationInfo, ObservedState, Tags};
+use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore};
 use crate::storage::{Config, Driver, LocationId, ObjectStore};
@@ -201,6 +201,11 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
             },
         )
         .collect()
+}
+
+/// 各存储位置现在的名字。
+pub fn names(meta: &Meta) -> Result<LocationNames, ControlError> {
+    Ok(list(meta)?.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
 fn decode_tags(s: &str) -> Tags {

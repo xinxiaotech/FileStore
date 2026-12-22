@@ -247,9 +247,7 @@ impl DataLayer {
 
     /// 现在设置的备用存储位置；没有设置时 `None`。没有条件的选择器按没有设置算。
     pub(crate) fn fallback_selector(&self) -> Option<Selector> {
-        self.fallback
-            .fallback_locations()
-            .filter(|s| !s.0.is_empty())
+        self.fallback.fallback_locations().filter(|s| !s.is_any())
     }
 
     /// 换掉存储位置视图（默认是所有已接入的存储位置，全部启用、在线、没有标签）。
@@ -1166,8 +1164,8 @@ impl DataLayer {
                 .expected_placement
                 .iter()
                 .chain(cache)
-                .any(|clause| clause.selector.matches(&l.tags))
-                || fallback.as_ref().is_some_and(|s| s.matches(&l.tags));
+                .any(|clause| clause.selector.matches(l))
+                || fallback.as_ref().is_some_and(|s| s.matches(l));
             // 排空中的存储位置本来就不在规划里。
             if !wanted
                 || l.desired == DesiredState::Drained
@@ -1235,9 +1233,10 @@ impl DataLayer {
         }
         match &fallback {
             None => reasons.push("没有设置备用存储位置".into()),
-            Some(s) if !all.iter().any(|l| s.matches(&l.tags)) => {
-                reasons.push(format!("没有存储位置符合备用存储位置 {s}"))
-            }
+            Some(s) if !all.iter().any(|l| s.matches(l)) => reasons.push(format!(
+                "没有存储位置符合备用存储位置 {}",
+                s.text(&all.as_slice().into())
+            )),
             Some(_) => {}
         }
         DataError::MinCopiesNotMet {

@@ -322,8 +322,8 @@ impl DataLayer {
             .is_empty();
         // 规划里的复制都做成了、没有后台还在写的、没有哪份暂时读不到：这一轮能移除副本。
         let settled = all_added && !pending && p.unavailable() == 0;
-        // 多余的副本只在要求都已满足时才移除，移除前受保底份数保护。
-        let removing = settled && p.satisfied();
+        // 多余的副本只在要求的份数都已分配满时才移除，移除前受保底份数保护。
+        let removing = settled && p.full();
         let all = self.room_for(&self.view.locations(), size, super::Purpose::Write);
         // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
         // 不用备用存储位置的排空：那里的副本照旧算，不为搬走它们往备用存储位置复制。
@@ -688,10 +688,10 @@ impl DataLayer {
             let existing: Vec<LocationId> =
                 counted.iter().filter(|r| !r.cache).map(|r| r.loc).collect();
             let key = (k, existing, quarantined.iter().copied().collect());
-            let satisfied = *plans.entry(key).or_insert_with_key(|(_, existing, _)| {
-                plan_avoiding(&policies[k], &view, existing, &quarantined).satisfied()
+            let full = *plans.entry(key).or_insert_with_key(|(_, existing, _)| {
+                plan_avoiding(&policies[k], &view, existing, &quarantined).full()
             });
-            if !satisfied {
+            if !full {
                 count += 1;
                 bytes += size;
             }

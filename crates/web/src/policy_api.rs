@@ -6,7 +6,7 @@
 //! 是读出设置时的版本号，设置在这期间被别处改过就拒绝（409），保存的总是预览过的那一份改动。
 
 use filestore_core::placement::{
-    Count, LocationInfo, Locations, MinCopies, ReplicaRequirementClause, Selector,
+    Count, LocationInfo, LocationNames, Locations, MinCopies, ReplicaRequirementClause, Selector,
 };
 use filestore_core::policy_preview::{self, Preview};
 use filestore_core::policy_store::{
@@ -59,10 +59,30 @@ pub(crate) fn parts_json(p: &PolicyParts) -> String {
     ])
 }
 
+/// 点名的存储位置：id、现在的名字，已经移除的没有名字、`removed` 为真。按标签的选择器是 null，
+/// 这时看 `selector`。
+pub(crate) fn named_json(sel: &Selector, names: &LocationNames) -> String {
+    match sel {
+        Selector::Tags(_) => "null".into(),
+        Selector::Named(ids) => json::array(
+            ids.iter()
+                .map(|id| {
+                    let name = names.get(*id);
+                    json::object(&[
+                        ("id", json::string(&id.to_string())),
+                        ("name", json::opt_string(name)),
+                        ("removed", name.is_none().to_string()),
+                    ])
+                })
+                .collect(),
+        ),
+    }
+}
+
 fn matched(sel: &Selector, locs: &[LocationInfo]) -> String {
     json::array(
         locs.iter()
-            .filter(|l| sel.matches(&l.tags))
+            .filter(|l| sel.matches(l))
             .map(|l| json::string(&l.name))
             .collect(),
     )
@@ -153,13 +173,11 @@ fn err(e: impl ToString) -> (u16, String) {
 fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String, (u16, String)> {
     let locs = svc.live.locations();
     let fallback = policy_store::fallback(&svc.meta).map_err(err)?;
-    let selector = fallback
-        .as_deref()
-        .and_then(|s| policy_store::parse_selector(s).ok());
+    let names = LocationNames::from(locs.as_slice());
     let (hits, unmatched) = policy_preview::binding_hits(&svc.meta, config).map_err(err)?;
     let (on_fallback, on_fallback_bytes) = svc.layer.fallback_objects().unwrap_or_default();
     let policy = config.fs_level_policy().map_err(err)?;
-    let warnings = policy_store::warnings(&policy, selector.as_ref(), &locs)
+    let warnings = policy_store::warnings(&policy, fallback.as_ref(), &locs)
         .iter()
         .map(|w| {
             json::object(&[
@@ -183,7 +201,13 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
                             .map(|c| {
                                 json::object(&[
                                     ("count", count_json(c.count)),
-                                    ("selector", json::string(&c.selector.to_string())),
+                                    (
+                                        "selector",
+                                        json::string(
+                                            &c.selector.conditions_text().unwrap_or_default(),
+                                        ),
+                                    ),
+                                    ("named", named_json(&c.selector, &names)),
                                     ("spread_by", json::opt_string(c.spread_by.as_deref())),
                                     ("matched", matched(&c.selector, &locs)),
                                 ])
@@ -223,10 +247,25 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
         ("bindings", json::array(bindings)),
         ("fs_level", parts_json(&config.fs_level)),
         ("fs_level_file_count", unmatched.to_string()),
-        ("fallback", json::opt_string(fallback.as_deref())),
+        // 按标签的写在 `fallback`，点名的在 `fallback_named`；两个都是 null 就是不用。
+        (
+            "fallback",
+            json::opt_string(
+                fallback
+                    .as_ref()
+                    .and_then(Selector::conditions_text)
+                    .as_deref(),
+            ),
+        ),
+        (
+            "fallback_named",
+            fallback
+                .as_ref()
+                .map_or("null".into(), |s| named_json(s, &names)),
+        ),
         (
             "fallback_matched",
-            selector
+            fallback
                 .as_ref()
                 .map_or("[]".into(), |sel| matched(sel, &locs)),
         ),
@@ -409,7 +448,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         return Err((409, "放置设置在这期间被别处改过，请重新查看后再改".into()));
     }
     // 备用存储位置不属于策略，和文件系统级设置一起改。
-    let mut fallback: Option<String> = None;
+    let mut fallback: Option<Option<Selector>> = None;
     let change = match op.as_str() {
         "create_requirement" => ConfigChange::CreateRequirement {
             name: form.one("name").unwrap_or_default().to_string(),
@@ -435,10 +474,11 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             }
             if let Some(v) = form.one("fallback") {
                 let v = v.trim();
-                if !v.is_empty() {
-                    policy_store::parse_selector(v).map_err(err)?;
-                }
-                fallback = Some(v.to_string());
+                fallback = Some(if v.is_empty() {
+                    None
+                } else {
+                    Some(policy_store::parse_selector(v).map_err(err)?)
+                });
             }
             ConfigChange::SetFsLevel(form.parts()?)
         }
@@ -469,10 +509,8 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     let after = before.apply(&change).map_err(err)?;
     let locs = svc.live.locations();
     let selector = match &fallback {
-        Some(v) => policy_store::parse_selector(v).ok(),
-        None => policy_store::fallback(&svc.meta)
-            .map_err(err)?
-            .and_then(|s| policy_store::parse_selector(&s).ok()),
+        Some(v) => v.clone(),
+        None => policy_store::fallback(&svc.meta).map_err(err)?,
     };
     let preview = policy_preview::preview(&svc.meta, &locs, selector.as_ref(), &before, &after)
         .map_err(err)?;
@@ -482,8 +520,8 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             json::object(&[("preview", preview_json(&preview))]),
         ));
     }
-    let saved =
-        policy_store::commit(&svc.meta, &version, &after, fallback.as_deref()).map_err(err)?;
+    let new_fallback = fallback.as_ref().map(Option::as_ref);
+    let saved = policy_store::commit(&svc.meta, &version, &after, new_fallback).map_err(err)?;
     let new_id = match &change {
         ConfigChange::CreateRequirement { name, .. } => saved.requirement_named(name).map(|r| r.id),
         ConfigChange::AddBinding { .. } => saved.bindings.last().map(|b| b.id),

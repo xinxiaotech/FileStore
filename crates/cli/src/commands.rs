@@ -226,13 +226,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             println!("存储位置：{} 个", locs.len());
 
             let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
-            for r in &p.expected_placement {
-                println!(
-                    "策略：{:?} 份，分散于 {}",
-                    r.count,
-                    r.spread_by.as_deref().unwrap_or("（不限）")
-                );
-            }
+            let names = locs.iter().map(|l| (l.id, l.name.clone())).collect();
+            println!(
+                "预期位置：{}",
+                policy_store::clauses_text(&p.expected_placement, &names)
+            );
         }
         FsCommand::Reserve { value, builtin } => {
             let meta = open_meta(db, true)?;
@@ -1185,7 +1183,11 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let (total, free) = o.layer.capacity();
             println!(
                 "\n策略：{}",
-                policy_store::describe(&o.meta).map_err(|e| e.to_string())?
+                policy_store::describe(
+                    &o.meta,
+                    &locations::names(&o.meta).map_err(|e| e.to_string())?
+                )
+                .map_err(|e| e.to_string())?
             );
             println!(
                 "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节（只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",

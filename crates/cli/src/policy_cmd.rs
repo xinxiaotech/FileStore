@@ -8,7 +8,8 @@ use clap::{Args, Subcommand};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::{
-    Count, LocationInfo, MinCopies, ReplicaRequirementClause, Selector, by_configuration,
+    Count, LocationInfo, LocationNames, MinCopies, ObservedState, ReplicaRequirementClause,
+    Selector, by_configuration,
 };
 use filestore_core::policy_preview;
 use filestore_core::policy_store::{
@@ -266,10 +267,10 @@ fn edit_parts(
 }
 
 /// 文件系统级设置，没设置的部分写出内置默认。
-fn print_fs_level(config: &PolicyConfig, fallback: Option<&str>) {
+fn print_fs_level(config: &PolicyConfig, fallback: Option<&Selector>, names: &LocationNames) {
     println!("文件系统级设置：");
     for part in Part::ALL {
-        match policy_store::part_text(config, &config.fs_level, part) {
+        match policy_store::part_text(config, &config.fs_level, part, names) {
             Some(t) => println!("  {}：{t}", part.label()),
             None => println!(
                 "  {}：{}（内置默认）",
@@ -278,10 +279,19 @@ fn print_fs_level(config: &PolicyConfig, fallback: Option<&str>) {
             ),
         }
     }
-    println!("  备用存储位置：{}", fallback.unwrap_or("不用"));
+    println!(
+        "  备用存储位置：{}",
+        fallback.map_or("不用".into(), |s| s.text(names))
+    );
 }
 
-fn print_binding(config: &PolicyConfig, i: usize, b: &Binding, hits: Option<usize>) {
+fn print_binding(
+    config: &PolicyConfig,
+    i: usize,
+    b: &Binding,
+    hits: Option<usize>,
+    names: &LocationNames,
+) {
     let hits = hits.map_or(String::new(), |n| format!("，命中 {n} 个文件"));
     println!(
         "第 {} 条：{}{hits}",
@@ -289,7 +299,7 @@ fn print_binding(config: &PolicyConfig, i: usize, b: &Binding, hits: Option<usiz
         policy_store::condition_text(&b.condition)
     );
     for part in Part::ALL {
-        if let Some(t) = policy_store::part_text(config, &b.parts, part) {
+        if let Some(t) = policy_store::part_text(config, &b.parts, part, names) {
             println!("  {}：{t}", part.label());
         }
     }
@@ -316,23 +326,22 @@ fn preview_and_commit(
     preview_and_commit_with(meta, version, before, after, None, dry_run)
 }
 
-/// 同 [`preview_and_commit`]，`new_fallback` 给了就同时改备用存储位置（空串表示不用）：
+/// 同 [`preview_and_commit`]，`new_fallback` 给了就同时改备用存储位置（`Some(None)` 表示不用）：
 /// 预览里的提示按新的算，和设置一起保存。
 fn preview_and_commit_with(
     meta: &Meta,
     version: &str,
     before: &PolicyConfig,
     after: &PolicyConfig,
-    new_fallback: Option<&str>,
+    new_fallback: Option<Option<&Selector>>,
     dry_run: bool,
 ) -> Result<Option<PolicyConfig>, Failure> {
     after.check().map_err(err)?;
     let view = configured_locations(meta)?;
     let fallback = match new_fallback {
-        Some(v) => Some(v.to_string()).filter(|v| !v.is_empty()),
+        Some(v) => v.cloned(),
         None => policy_store::fallback(meta).map_err(err)?,
-    }
-    .and_then(|s| policy_store::parse_selector(&s).ok());
+    };
     let p = policy_preview::preview(
         meta,
         &by_configuration(&view),
@@ -360,7 +369,21 @@ fn preview_and_commit_with(
     if unknown && shown.copy_bytes > 0 {
         println!("  目标空间够不够：命令行不接入存储位置，看不出来（网页界面的预览会算）");
     }
-    for c in &shown.conflicts {
+    // 预览把存储位置都当作能写；用户设成只读、下线的看得出来，点名了要说。在不在线看不出来。
+    let known: Vec<LocationInfo> = view
+        .into_iter()
+        .map(|mut l| {
+            l.observed = ObservedState::Online;
+            l
+        })
+        .collect();
+    let mut notes = shown.conflicts.clone();
+    for n in policy_preview::unwritable_named(before, after, &known) {
+        if !notes.contains(&n) {
+            notes.push(n);
+        }
+    }
+    for c in &notes {
         println!("提示：{c}");
     }
     if dry_run {
@@ -378,11 +401,10 @@ pub(crate) fn policy(
     dry_run: bool,
 ) -> Result<(), Failure> {
     let (version, before) = policy_store::snapshot(meta).map_err(err)?;
+    let names = locations::names(meta).map_err(err)?;
+    let current = policy_store::fallback(meta).map_err(err)?;
     if parts.is_empty() && fallback.is_none() {
-        print_fs_level(
-            &before,
-            policy_store::fallback(meta).map_err(err)?.as_deref(),
-        );
+        print_fs_level(&before, current.as_ref(), &names);
         return Ok(());
     }
     let mut after = before.clone();
@@ -390,20 +412,12 @@ pub(crate) fn policy(
     edit_parts(&mut after, &mut fs_level, &parts)?;
     after.fs_level = fs_level;
     let fallback = fallback
-        .map(|v| {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                policy_store::parse_selector(&v).map_err(err)?;
-            }
-            Ok::<_, Failure>(v)
+        .map(|v| match v.trim() {
+            "" => Ok(None),
+            v => policy_store::parse_selector(v).map(Some).map_err(err),
         })
-        .transpose()?;
-    let current = policy_store::fallback(meta)
-        .map_err(err)?
-        .unwrap_or_default();
-    let fallback = fallback.filter(|v| {
-        policy_store::parse_selector(v).map_or(String::new(), |s| s.to_string()) != current
-    });
+        .transpose()?
+        .filter(|v| *v != current);
     if after == before && fallback.is_none() {
         println!("没有变化");
     } else if preview_and_commit_with(
@@ -411,7 +425,7 @@ pub(crate) fn policy(
         &version,
         &before,
         &after,
-        fallback.as_deref(),
+        fallback.as_ref().map(Option::as_ref),
         dry_run,
     )?
     .is_none()
@@ -420,7 +434,7 @@ pub(crate) fn policy(
     }
     let (_, now) = policy_store::snapshot(meta).map_err(err)?;
     let fb = policy_store::fallback(meta).map_err(err)?;
-    print_fs_level(&now, fb.as_deref());
+    print_fs_level(&now, fb.as_ref(), &names);
     Ok(())
 }
 
@@ -455,6 +469,7 @@ fn requirement_id(config: &PolicyConfig, name: &str) -> Result<RequirementId, Fa
 }
 
 pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(), Failure> {
+    let names = locations::names(meta).map_err(err)?;
     let (version, before) = policy_store::snapshot(meta).map_err(err)?;
     let (change, dry_run) = match cmd {
         RequirementCommand::List => {
@@ -462,7 +477,11 @@ pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(
                 println!("还没有副本要求");
             }
             for r in &before.requirements {
-                println!("{}：{}", r.name, policy_store::clauses_text(&r.clauses));
+                println!(
+                    "{}：{}",
+                    r.name,
+                    policy_store::clauses_text(&r.clauses, &names)
+                );
                 let users = before.used_by(r.id);
                 if users.is_empty() {
                     println!("  没有被引用");
@@ -534,6 +553,7 @@ fn binding_at(config: &PolicyConfig, number: usize) -> Result<&Binding, Failure>
 }
 
 pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failure> {
+    let names = locations::names(meta).map_err(err)?;
     let (version, before) = policy_store::snapshot(meta).map_err(err)?;
     let (after, dry_run) = match cmd {
         BindingCommand::List => {
@@ -542,7 +562,7 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
             }
             let (hits, unmatched) = policy_preview::binding_hits(meta, &before).map_err(err)?;
             for (i, b) in before.bindings.iter().enumerate() {
-                print_binding(&before, i, b, hits.get(i).copied());
+                print_binding(&before, i, b, hits.get(i).copied(), &names);
             }
             println!("一条都没命中、全部用文件系统级设置的文件：{unmatched} 个");
             return Ok(());
@@ -612,7 +632,7 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
     };
     if let Some(saved) = preview_and_commit(meta, &version, &before, &after, dry_run)? {
         for (i, b) in saved.bindings.iter().enumerate() {
-            print_binding(&saved, i, b, None);
+            print_binding(&saved, i, b, None, &names);
         }
     }
     Ok(())

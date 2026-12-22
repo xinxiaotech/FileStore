@@ -1264,6 +1264,8 @@ enum Step {
     Spare(usize, bool),
     /// 备用存储位置设为 `spare=y`，或者不用。
     Fallback(bool),
+    /// 备用存储位置点名第几个，和一个已经移除的。
+    FallbackNamed(usize),
 }
 
 /// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
@@ -1294,6 +1296,29 @@ fn policy_variant(k: usize) -> Policy {
         }
         // 预期位置两份，保底三份：只有备用存储位置能补上第三份。
         10 => copies_min(2, 3),
+        // 点名：两份、三个里挑；每个各一份、其中一个已经移除；读缓存和写缓存点名。
+        12 => Policy::new(vec![ReplicaRequirementClause::n_of(
+            2,
+            Selector::named([lid(0), lid(1), lid(3)]),
+        )]),
+        13 => Policy::new(vec![ReplicaRequirementClause::all_of(Selector::named([
+            lid(2),
+            lid(3),
+            lid(GONE),
+        ]))]),
+        14 => {
+            let mut p = cached(true, true);
+            let named = |i| vec![ReplicaRequirementClause::n_of(1, Selector::named([lid(i)]))];
+            p.expected_placement = named(2);
+            p.read_cache.as_mut().unwrap().clauses = named(3);
+            p.write.cache.as_mut().unwrap().clauses = named(0);
+            p
+        }
+        // 点名的都移除了：只有备用存储位置能放。
+        15 => Policy::new(vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::named([lid(GONE)]),
+        )]),
         _ => {
             let mut p = cached(true, false);
             p.min_copies = MinCopies::of(2).counted_by("disk");
@@ -1302,7 +1327,10 @@ fn policy_variant(k: usize) -> Policy {
     }
 }
 
-const POLICY_VARIANTS: usize = 12;
+const POLICY_VARIANTS: usize = 16;
+
+/// 点名了、但不在视图里的存储位置。
+const GONE: usize = 9;
 
 /// 两个文件各自当前的策略。
 struct FilePolicies {
@@ -1383,6 +1411,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::DeleteQuarantined),
         1 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Spare(i, b)),
         1 => any::<bool>().prop_map(Step::Fallback),
+        1 => (0usize..4).prop_map(Step::FallbackNamed),
     ]
 }
 
@@ -1514,6 +1543,7 @@ fn run(steps: &[Step]) -> Result<(), String> {
                 }
             }),
             Step::Fallback(b) => m.set_fallback(b.then(spare_selector)),
+            Step::FallbackNamed(i) => m.set_fallback(Some(Selector::named([lid(*i), lid(GONE)]))),
         }
         // 等后台的写结束再往下走：每一步之后的状态只由步骤决定，失败的用例才能重现和缩小。
         m.layer.wait_background_writes();
@@ -1675,7 +1705,7 @@ fn check_drain_removals(
                 .map(|(_, l)| *l)
                 .collect();
             let plan = crate::placement::plan_avoiding(policy, &view, &durable, &blocked);
-            if plan.satisfied() {
+            if plan.full() {
                 continue;
             }
             let with = now.iter().map(|r| r.0);

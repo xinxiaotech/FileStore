@@ -11,7 +11,9 @@ use rusqlite::params;
 
 use crate::data::{BlobId, DataError};
 use crate::meta::Meta;
-use crate::placement::{LocationInfo, Policy, Selector, Tags, plan_avoiding};
+use crate::placement::{
+    DesiredState, LocationInfo, ObservedState, Policy, Selector, Tags, plan_avoiding,
+};
 use crate::policy_store::{self, ConfigChange, PolicyConfig};
 use crate::storage::LocationId;
 
@@ -137,7 +139,8 @@ pub fn preview_change(
     preview(meta, locations, fallback, &before, &after)
 }
 
-/// 从 `before` 改成 `after` 的预览。
+/// 从 `before` 改成 `after` 的预览。`fallback` 是改完之后的备用存储位置。新点名的存储位置已经
+/// 不在了时返回和保存时一样的错误。
 pub fn preview(
     meta: &Meta,
     locations: &[LocationInfo],
@@ -146,6 +149,10 @@ pub fn preview(
     after: &PolicyConfig,
 ) -> Result<Preview, DataError> {
     meta.with(|c| {
+        policy_store::check_named_exist(c, before, after)?;
+        if let Some(sel) = fallback {
+            policy_store::check_fallback_exists(c, sel)?;
+        }
         let mut tags: HashMap<i64, Tags> = HashMap::new();
         {
             let mut st = c.prepare("SELECT ino, key, value FROM file_tag")?;
@@ -220,8 +227,57 @@ pub fn preview(
             new_policies.push(fs_level);
         }
         conflicts(&mut out, &new_policies, locations, fallback);
+        out.conflicts
+            .extend(unwritable_named(before, after, locations));
         Ok(out)
     })
+}
+
+/// 这次改动点名、现在放不了新副本的存储位置，各一句话：预览按现在的状态估算，不会算上往那里
+/// 复制的数据，要说清楚。只看改了条目、或者引用变了的副本要求。
+pub fn unwritable_named(
+    before: &PolicyConfig,
+    after: &PolicyConfig,
+    locations: &[LocationInfo],
+) -> Vec<String> {
+    let touched = after.requirements.iter().filter(|r| {
+        let users = after.used_by(r.id);
+        let same = before
+            .requirement(r.id)
+            .is_some_and(|old| old.clauses == r.clauses && before.used_by(r.id) == users);
+        !users.is_empty() && !same
+    });
+    let ids: BTreeSet<LocationId> = touched
+        .flat_map(|r| r.clauses.iter().flat_map(|c| c.selector.named_ids()))
+        .collect();
+    locations
+        .iter()
+        .filter(|l| ids.contains(&l.id))
+        .filter_map(|l| {
+            let state = if l.desired == DesiredState::Drained {
+                return Some(format!(
+                    "点名的存储位置 {} 正在排空：不往那里放副本，条目里也不算它。",
+                    l.name
+                ));
+            } else if l.desired == DesiredState::Offline {
+                "已下线"
+            } else if l.observed == ObservedState::Offline {
+                "离线"
+            } else if l.desired == DesiredState::ReadOnly {
+                "只读"
+            } else if l.reserve_hit() {
+                "触到保留空间"
+            } else if !l.has_room() {
+                "没有空间"
+            } else {
+                return None;
+            };
+            Some(format!(
+                "点名的存储位置 {} 现在{state}：能写之前不会往那里放副本，上面估算的复制不含它。",
+                l.name
+            ))
+        })
+        .collect()
 }
 
 /// 一批策略变了的 blob（blob，有没有文件，之前的策略，之后的策略）调和之后预计的复制、回收、
@@ -301,7 +357,9 @@ fn estimate(
                 *need.entry(*to).or_default() += size;
                 out.copy_bytes += size;
             }
-            for l in p_new.surplus.iter().filter(|l| !p_old.surplus.contains(l)) {
+            // 要的份数现在就能分配满才移除多余的副本（和调和一样）：目标还不能写时先留着。
+            let removable = p_new.surplus.iter().filter(|_| p_new.full());
+            for l in removable.filter(|l| !p_old.surplus.contains(l)) {
                 *reclaim.entry(*l).or_default() += size;
                 out.reclaim_bytes += size;
             }
@@ -363,7 +421,7 @@ fn conflicts(
             if cp.no_match || cp.assigned < cp.needed {
                 let text = format!(
                     "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份",
-                    policy_store::clause_text(clause),
+                    policy_store::clause_text(clause, &locations.into()),
                     cp.needed,
                     if cp.no_match { 0 } else { cp.assigned }
                 );
