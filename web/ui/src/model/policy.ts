@@ -93,7 +93,7 @@ export interface NewFileRules {
   rules: {
     /** 扩展名条件，多个用逗号隔开，例如“.ts, .flv”；空表示任何普通文件。 */
     extensions: string
-    labels: Tag[]
+    fileTags: Tag[]
     /** 带着这条规则打的标签的文件数。 */
     fileCount: number
   }[]

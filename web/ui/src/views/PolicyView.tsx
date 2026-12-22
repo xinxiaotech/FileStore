@@ -146,7 +146,7 @@ export function PolicyView(p: PolicyViewProps) {
             {x.rules.map((r) => (
               <tr key={r.extensions}>
                 <td>{r.extensions ? <span className="mono">{r.extensions}</span> : '其他所有文件'}</td>
-                <td><div className="row" style={{ gap: 6 }}>{r.labels.map((l) => <TagChip key={l.key} k={l.key} v={l.value} />)}</div></td>
+                <td><div className="row" style={{ gap: 6 }}>{r.fileTags.map((l) => <TagChip key={l.key} k={l.key} v={l.value} />)}</div></td>
                 <td>{r.fileCount.toLocaleString()}</td>
               </tr>
             ))}

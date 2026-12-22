@@ -1,17 +1,17 @@
 import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { ApiError, errorText } from '../api'
-import { download, downloadProblem, du, getFileDetail, listDir, mkdir, pathOf, remove, rename, setLabels, type DirEntry } from '../api/files'
+import { download, downloadProblem, du, getFileDetail, listDir, mkdir, pathOf, remove, rename, setFileTags, type DirEntry } from '../api/files'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
 import { notImplemented } from '../components/notImplemented'
 import type { DeleteTarget, DownloadProblem, MovePicker } from '../model/fileOps'
-import type { FileLabel } from '../model/files'
+import type { FileTag } from '../model/files'
 import { navigate } from '../route'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, MoveDialog, RenameDialog } from '../views/FileDialogs'
-import { EditLabelsDialog } from '../views/LabelDialogs'
+import { EditFileTagsDialog } from '../views/FileTagDialogs'
 
 /** 对一个文件或目录能做的事，和视图的 onAction 一致（上传由文件页自己管）。 */
-export type FileAction = 'download' | 'rename' | 'move' | 'labels' | 'rules' | 'delete' | 'mkdir'
+export type FileAction = 'download' | 'rename' | 'move' | 'tags' | 'rules' | 'delete' | 'mkdir'
 
 /** 做成了的改动，交给页面：列表页重读并调整选中，详情页换到新的地址。 */
 export type FileChange =
@@ -19,7 +19,7 @@ export type FileChange =
   | { kind: 'rename'; name: string; to: string }
   | { kind: 'move'; name: string; to: string[] }
   | { kind: 'delete'; name: string }
-  | { kind: 'labels'; name: string }
+  | { kind: 'tags'; name: string }
 
 type Op =
   | { kind: 'mkdir' }
@@ -27,7 +27,7 @@ type Op =
   | { kind: 'move'; entry: DirEntry; picker: MovePicker; conflict: boolean }
   | { kind: 'delete'; entry: DirEntry; target: DeleteTarget }
   | { kind: 'download-failed'; problem: DownloadProblem }
-  | { kind: 'labels'; entry: DirEntry; labels: FileLabel[] }
+  | { kind: 'tags'; entry: DirEntry; fileTags: FileTag[] }
 
 /**
  * 文件页和文件详情页共用的操作：新建目录、改名、移动、删除、下载，以及它们的对话框。
@@ -84,10 +84,10 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
     if (!entry) return
     const path = [...o.dir, entry.name]
     if (action === 'rename') return setOp({ kind: 'rename', entry })
-    if (action === 'labels') {
+    if (action === 'tags') {
       // 先读出现在的标签：编辑的是整组，保存时整组替换。
       getFileDetail(path, Date.now()).then(
-        (d) => setOp({ kind: 'labels', entry, labels: d.labels ?? [] }),
+        (d) => setOp({ kind: 'tags', entry, fileTags: d.fileTags ?? [] }),
         (e: unknown) => notify('bad', `读取 ${pathOf(path)} 的标签失败：${errorText(e)}`),
       )
       return
@@ -162,14 +162,14 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
     const name = op.entry.name
     const recursive = op.target.kind === 'dir' && !op.target.empty
     dialog = <DeleteDialog t={op.target} onCancel={close} onConfirm={() => submit(remove([...o.dir, name], recursive), `已删除“${name}”。`, '删除失败', { kind: 'delete', name })} />
-  } else if (op?.kind === 'labels') {
+  } else if (op?.kind === 'tags') {
     const name = op.entry.name
     dialog = (
-      <EditLabelsDialog
+      <EditFileTagsDialog
         name={name}
-        labels={op.labels}
+        fileTags={op.fileTags}
         onCancel={close}
-        onSave={(labels, note) => submit(setLabels([...o.dir, name], labels, note), `已保存“${name}”的标签。`, '保存标签失败', { kind: 'labels', name })}
+        onSave={(fileTags, note) => submit(setFileTags([...o.dir, name], fileTags, note), `已保存“${name}”的标签。`, '保存标签失败', { kind: 'tags', name })}
       />
     )
   } else if (op?.kind === 'download-failed') {

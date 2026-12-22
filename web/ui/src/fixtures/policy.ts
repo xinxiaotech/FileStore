@@ -45,13 +45,13 @@ export const newFileRules: NewFileRules[] = [
   {
     dir: '/录播',
     rules: [
-      { extensions: '.ts, .flv', labels: [{ key: '类型', value: '原始录像' }, { key: '用途', value: '录制' }], fileCount: 912 },
-      { extensions: '.jpg, .png', labels: [{ key: '类型', value: '封面' }], fileCount: 1840 },
-      { extensions: '', labels: [{ key: '重要度', value: '高' }], fileCount: 3758 },
+      { extensions: '.ts, .flv', fileTags: [{ key: '类型', value: '原始录像' }, { key: '用途', value: '录制' }], fileCount: 912 },
+      { extensions: '.jpg, .png', fileTags: [{ key: '类型', value: '封面' }], fileCount: 1840 },
+      { extensions: '', fileTags: [{ key: '重要度', value: '高' }], fileCount: 3758 },
     ],
   },
-  { dir: '/照片', rules: [{ extensions: '', labels: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
-  { dir: '/下载/整理中', orphanedAt: Date.UTC(2026, 10, 20), rules: [{ extensions: '.iso, .img', labels: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
+  { dir: '/照片', rules: [{ extensions: '', fileTags: [{ key: '重要度', value: '高' }], fileCount: 16192 }] },
+  { dir: '/下载/整理中', orphanedAt: Date.UTC(2026, 10, 20), rules: [{ extensions: '.iso, .img', fileTags: [{ key: '类型', value: '镜像' }], fileCount: 37 }] },
 ]
 
 /** 失效的规则很多：界面把它们折叠起来。 */
@@ -60,7 +60,7 @@ export const manyOrphans: NewFileRules[] = [
   ...['/下载/2023', '/下载/2022', '/临时/转码', '/临时/解压', '/旧相册'].map((dir, i) => ({
     dir,
     orphanedAt: Date.UTC(2026, 9, 3 + 7 * i),
-    rules: [{ extensions: '', labels: [{ key: '用途', value: '临时' }], fileCount: 12 * (i + 1) }],
+    rules: [{ extensions: '', fileTags: [{ key: '用途', value: '临时' }], fileCount: 12 * (i + 1) }],
   })),
 ]
 

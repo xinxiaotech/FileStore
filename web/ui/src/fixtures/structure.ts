@@ -139,7 +139,7 @@ function make(name: string, path: string, size: number, cond: Spec['cond']): Blo
     path,
     size,
     structure: b.structure,
-    labels: [],
+    fileTags: [],
     policy: [
       { part: '预期位置', value: '保留', from: '文件系统级设置' },
       { part: '保底份数', value: '1 份', from: '内置默认' },

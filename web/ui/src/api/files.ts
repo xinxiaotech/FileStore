@@ -1,6 +1,6 @@
 import { ApiError, get, post, query, reportConnection } from '../api'
 import type { DownloadProblem } from '../model/fileOps'
-import type { FileDetail, FileEntry, FileLabel, Health } from '../model/files'
+import type { FileDetail, FileEntry, FileTag, Health } from '../model/files'
 import type { Tag } from '../model/tag'
 import type { BlobStructure, Readable, TileDetail, TileInfo } from '../model/structure'
 import type { ReplicaCheck } from '../model/verify'
@@ -154,11 +154,11 @@ interface ApiFileTag {
   at: number
 }
 
-const ENTRY_LABEL: Record<ApiFileTag['entry'], FileLabel['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口' }
+const ENTRY_LABEL: Record<ApiFileTag['entry'], FileTag['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口' }
 const PART_LABEL = { expected_placement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
 
 /** 接口的文件标签 → 界面的形状。新文件规则还没有，标签都不是规则打的。 */
-const toLabels = (tags: ApiFileTag[]): FileLabel[] =>
+const toFileTags = (tags: ApiFileTag[]): FileTag[] =>
   tags.map((t) => ({ key: t.key, value: t.value, byRule: false, sourceName: t.sourceName, entry: ENTRY_LABEL[t.entry] ?? '接口', time: t.at, note: t.note }))
 
 /** 保底份数下面的一句：有副本临时放在备用存储位置上时，为什么、什么时候淘汰。 */
@@ -209,7 +209,7 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
       status: x.available ? 'online' : 'offline',
       note: [x.fallback ? '备用' : x.cache ? '缓存' : '持久', x.placedAt != null ? `放了 ${span(Math.max(0, now - x.placedAt))}` : null, x.available ? null : '暂时读不到', x.objectCount < p.objectCount ? `只有 ${x.objectCount} / ${p.objectCount} 个 object` : null].filter(Boolean).join(' · '),
     })),
-    labels: toLabels(r.fileTags),
+    fileTags: toFileTags(r.fileTags),
     policy: r.policy?.map((x) => ({
       part: PART_LABEL[x.part],
       value: x.text,
@@ -220,12 +220,12 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
 }
 
 /** 整组替换一个文件的标签，来源记成网页；note 是这次改动的说明。返回改完的标签。 */
-export async function setLabels(path: string[], labels: Tag[], note: string): Promise<FileLabel[]> {
+export async function setFileTags(path: string[], fileTags: Tag[], note: string): Promise<FileTag[]> {
   const body = new URLSearchParams()
-  for (const t of labels) body.append('tag', `${t.key}=${t.value}`)
+  for (const t of fileTags) body.append('tag', `${t.key}=${t.value}`)
   body.append('note', note)
   const r = await post<{ changed: boolean; fileTags: ApiFileTag[] }>('/api/file/tags', { path: pathOf(path), entry: 'web' }, body)
-  return toLabels(r.fileTags)
+  return toFileTags(r.fileTags)
 }
 
 interface ApiTile {

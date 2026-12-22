@@ -19,7 +19,7 @@ import { NotImplementedDialog } from '../views/NotImplementedDialog'
 import { ServerDirDialog } from '../views/ServerDirDialog'
 import { summarize } from '../model/tasks'
 import { DeleteQuarantinedDialog, ShortenGraceDialog } from '../views/TasksView'
-import { EditLabelsDialog, NewFileRulesDialog } from '../views/LabelDialogs'
+import { EditFileTagsDialog, NewFileRulesDialog } from '../views/FileTagDialogs'
 import { detailOk } from '../fixtures/files'
 import { InfoTip } from '../views/parts'
 import { photos2024 } from '../fixtures/files'
@@ -80,8 +80,8 @@ const stories: Story[] = [
   { id: 'files-load-failed', group: '文件', title: '读取目录失败', desc: '例如刷新时这个目录已经被删掉。路径和页头照常显示，可以从路径走到上级目录；读取中也是在同一个地方显示。', el: <FilesStory entries={[]} offline={false} path={['照片', '2022']} failed="/照片/2022：不存在" /> },
   { id: 'files-uploading', group: '文件', title: '上传中', desc: '上传队列在页头下面：每个文件的进度；同名的先停下，等用户选覆盖还是跳过；失败的写明原因（这里是凑不够保底份数），可以重试。切到别的页面照常上传，关掉网页会中断。', el: <FilesStory entries={photos2024} path={['照片', '2024']} uploads={uploadsBusy} /> },
   { id: 'files-upload-done', group: '文件', title: '上传结束，有一个失败', desc: '全部结束后可以清除列表；失败的说明没有改动任何文件。', el: <FilesStory entries={photos2024} offline={false} path={['照片', '2024']} uploads={uploadsDone} /> },
-  { id: 'dlg-labels', group: '文件 · 对话框', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditLabelsDialog name={detailOk.name} labels={detailOk.labels} onCancel={noop} onSave={noop} /> },
-  { id: 'dlg-newfile-rules', group: '文件 · 对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} labelledFiles={6510} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-file-tags', group: '文件 · 对话框', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditFileTagsDialog name={detailOk.name} fileTags={detailOk.fileTags} onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-newfile-rules', group: '文件 · 对话框', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} taggedFiles={6510} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-upload-conflict', group: '文件 · 对话框', title: '上传时同名文件已存在', desc: '逐个勾选要覆盖的，其余跳过；默认一个都不勾。覆盖找不回原来的内容。', bare: true, el: <UploadConflictDialog dir="/照片/2024" conflicts={uploadConflicts} onSkipAll={noop} onOverwrite={noop} /> },
   { id: 'dlg-delete-file', group: '文件 · 对话框', title: '删除文件', desc: '没有回收站，说清楚找不回来。', bare: true, el: <DeleteDialog t={deleteFile} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-delete-dir', group: '文件 · 对话框', title: '删除非空目录', desc: '列出里面有多少；要输入目录名才能删。里面有数据在离线存储位置上的，说明数据等它上线后才清理。', bare: true, el: <DeleteDialog t={deleteDir} onCancel={noop} onConfirm={noop} /> },

@@ -89,7 +89,7 @@ function DirPage({ path }: { path: string[] }) {
     entries: all,
     onChanged: (c: FileChange) => {
       reload()
-      if (c.kind === 'labels') full.reload()
+      if (c.kind === 'tags') full.reload()
       else if (c.name === selected) setSelected(c.kind === 'rename' ? c.to : undefined)
     },
   })
@@ -259,7 +259,7 @@ function FileDetailPage({ path }: { path: string[] }) {
       if (c.kind === 'rename') replaceRoute('file', [...dir, c.to])
       else if (c.kind === 'move') replaceRoute('file', [...c.to, c.name])
       else if (c.kind === 'delete') replaceRoute('files', dir)
-      else if (c.kind === 'labels') full.reload()
+      else if (c.kind === 'tags') full.reload()
     },
   })
 
