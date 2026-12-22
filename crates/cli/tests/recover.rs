@@ -277,7 +277,8 @@ fn recovery_only_reads_the_directories_it_is_given() {
     std::fs::create_dir_all(plain.join("incoming")).unwrap();
     std::fs::write(plain.join("incoming").join("photo.jpg"), b"mine").unwrap();
     std::fs::remove_file(r.disk(1).join(".lock")).unwrap();
-    std::fs::write(r.disk(1).join("incoming").join("snapshot.0123abcd"), b"x").unwrap();
+    let half = format!("filestore-snapshot.{}", "0a".repeat(16));
+    std::fs::write(r.disk(1).join("incoming").join(half), b"x").unwrap();
     let before = (contents(&plain), contents(&r.disk(1)));
     let same = |what: &str| {
         assert!(contents(&plain) == before.0, "{what}");

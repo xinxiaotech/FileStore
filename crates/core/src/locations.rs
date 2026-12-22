@@ -835,7 +835,7 @@ mod tests {
                 std::fs::write(path.join(".location"), m).unwrap();
             }
             std::fs::write(path.join("incoming/photo.jpg"), b"mine").unwrap();
-            let writing = format!("incoming/{}.0123abcd", "ab".repeat(16));
+            let writing = format!("incoming/filestore-object.{}", "0a".repeat(16));
             std::fs::write(path.join(writing), b"half").unwrap();
             let before = listing(&path);
             let attached = attach_all(&meta, &drivers).unwrap();
@@ -846,7 +846,7 @@ mod tests {
         // 接回自己的盘：照常接入，崩溃留下的临时文件清掉。
         std::fs::remove_dir_all(&path).unwrap();
         std::fs::rename(root.path().join("mine"), &path).unwrap();
-        let left = path.join(format!("incoming/{}.0123abcd", "ab".repeat(16)));
+        let left = path.join(format!("incoming/filestore-object.{}", "0a".repeat(16)));
         std::fs::write(&left, b"half").unwrap();
         assert_eq!(attach_all(&meta, &drivers).unwrap().stores.len(), 1);
         assert!(!left.exists());
@@ -855,7 +855,7 @@ mod tests {
     #[test]
     fn adding_a_directory_removes_nothing_from_its_incoming() {
         let (meta, drivers, clock) = setup();
-        let writing = format!("incoming/{}.0123abcd", "ab".repeat(16));
+        let writing = format!("incoming/filestore-object.{}", "0a".repeat(16));
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("incoming")).unwrap();
         std::fs::write(dir.path().join("incoming/photo.jpg"), b"mine").unwrap();

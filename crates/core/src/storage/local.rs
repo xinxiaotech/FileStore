@@ -312,14 +312,23 @@ enum Hold {
     Closed,
 }
 
-/// 是不是驱动写入时在 incoming/ 里起的临时文件名：`<object id>.<8 位十六进制>` 或
-/// `snapshot.<8 位十六进制>`。
+/// 写入时在 incoming/ 里起的临时文件名的开头：object 的和快照的。之后是 `.` 和 32 个十六进制字符。
+/// 目录成为存储位置之前里面就可能有别人的文件，用日期、校验和起的名字不能和它一样。
+const OBJECT: &str = "filestore-object";
+const SNAPSHOT: &str = "filestore-snapshot";
+
+/// 一个新的临时文件名：每次写入各用各的，互不冲突。
+fn temp_name(what: &str) -> String {
+    format!("{what}.{}", hex(&random16()))
+}
+
+/// 是不是 [`temp_name`] 起的名字。
 fn is_temp_name(name: &str) -> bool {
-    let hex = |s: &str, len: usize| {
-        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    name.split_once('.')
-        .is_some_and(|(stem, tag)| hex(tag, 8) && (stem == "snapshot" || hex(stem, 32)))
+    name.split_once('.').is_some_and(|(what, tag)| {
+        matches!(what, OBJECT | SNAPSHOT)
+            && tag.len() == 32
+            && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 struct Inner {
@@ -476,7 +485,7 @@ impl ObjectStore for LocalStore {
         let target = self.object_path(id);
         let incoming = self.root.join("incoming");
         make_dir(&incoming).map_err(|e| classify(&e))?;
-        let tmp = incoming.join(format!("{}.{}", hex(&id.0), &hex(&random16())[..8]));
+        let tmp = incoming.join(temp_name(OBJECT));
         let written = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -646,7 +655,7 @@ impl ObjectStore for LocalStore {
         let target = self.snapshot_path(name)?;
         let incoming = self.root.join("incoming");
         make_dir(&incoming).map_err(|e| classify(&e))?;
-        let tmp = incoming.join(format!("snapshot.{}", &hex(&random16())[..8]));
+        let tmp = incoming.join(temp_name(SNAPSHOT));
         let written = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -970,14 +979,19 @@ mod tests {
         s.close().unwrap();
         let incoming = dir.path().join("incoming");
         let ours = [
-            incoming.join(format!("{}.deadbeef", "ab".repeat(16))),
-            incoming.join("snapshot.0123abcd"),
+            incoming.join(format!("filestore-object.{}", "0a".repeat(16))),
+            incoming.join(format!("filestore-snapshot.{}", "0a".repeat(16))),
         ];
         // 不是驱动自己起的名字：别人放进来的，不动。
         let theirs = [
             incoming.join("photo.jpg"),
             incoming.join("snapshot.zip"),
-            incoming.join(format!("{}.DEADBEEF", "ab".repeat(16))),
+            // 日期、校验和起的名字。
+            incoming.join("snapshot.20261222"),
+            incoming.join("filestore-snapshot.20261222"),
+            incoming.join(format!("{}.20261222", "ab".repeat(16))),
+            incoming.join(format!("filestore-backup.{}", "0a".repeat(16))),
+            incoming.join(format!("filestore-object.{}", "0A".repeat(16))),
         ];
         for p in ours.iter().chain(&theirs) {
             fs::write(p, b"half written").unwrap();
@@ -985,8 +999,30 @@ mod tests {
         let s = open(dir.path(), &[]).unwrap();
         assert!(ours.iter().all(|p| p.exists()), "核对之前不清理");
         s.claim(lid(1)).unwrap();
+        for p in &theirs {
+            assert!(p.exists(), "删掉了 {}", p.display());
+        }
         assert!(ours.iter().all(|p| !p.exists()));
-        assert!(theirs.iter().all(|p| p.exists()));
+    }
+
+    /// 写入时用的名字就是清理认的名字：写到一半崩溃留下的才清得掉。
+    #[test]
+    fn what_a_write_leaves_in_incoming_has_a_name_that_is_cleaned() {
+        struct Look(PathBuf, Vec<String>);
+        impl Read for Look {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let names = fs::read_dir(&self.0)?.flatten();
+                self.1
+                    .extend(names.map(|e| e.file_name().to_str().unwrap().to_string()));
+                Ok(0)
+            }
+        }
+        let (dir, s) = fresh();
+        let mut look = Look(dir.path().join("incoming"), Vec::new());
+        s.put_snapshot("fs-a.db", &mut look, 0).unwrap();
+        assert_eq!(look.1.len(), 1);
+        assert!(is_temp_name(&look.1[0]), "{}", look.1[0]);
+        assert!(is_temp_name(&temp_name(OBJECT)));
     }
 
     #[test]
