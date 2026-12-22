@@ -22,6 +22,7 @@ export function OverviewPage() {
   const tasks = useLoad(getTasks, [], 5000).data
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
+  const confirming = locations.filter((l) => l.observed === 'confirming').length
   const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now)]
   // 调和被暂停，又有副本不足的数据：它们要等调和继续才补。
   if (tasks?.reconcilePausedShort) {
@@ -50,7 +51,7 @@ export function OverviewPage() {
     quickStart: progress && steps.some((s) => !s.done) ? steps : null,
     onlineLocationCount: status.onlineLocationCount,
     locationCount: status.locationCount,
-    locationsNote: status.locationCount === 0 ? '还没有' : offline ? `${offline} 离线` : '全部在线',
+    locationsNote: status.locationCount === 0 ? '还没有' : offline ? `${offline} 离线` : confirming ? `${confirming} 正在确认` : '全部在线',
     freeBytes: status.capacityFree,
     totalBytes: status.capacityTotal,
     // 后端报告的可用空间只算能接收新数据的存储位置，已经扣掉保留空间。
@@ -83,7 +84,7 @@ export function OverviewPage() {
     <OverviewView
       data={data}
       now={now}
-      onGo={(page) => navigate(page)}
+      onGo={(page, locationId) => navigate(page, locationId ? [locationId] : [])}
       onUpload={() => {
         setIntent('upload')
         navigate('files')

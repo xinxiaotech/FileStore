@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskUnplaced, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
-import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
+import { overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
@@ -69,6 +69,7 @@ const stories: Story[] = [
   { id: 'create-busy', group: '首次使用', title: '创建好了，等服务换成正常的界面', desc: '创建和等待期间表单不能改，按钮不能再点；服务换好后页面自己刷新。', el: <CreateStory owner="1000:1000" busy="starting" />, bare: true },
   { id: 'create-fixed-path', group: '首次使用', title: '不能改元数据库路径', desc: '服务没有监听在本机地址时，路径只显示、不能改，说明怎么换。', el: <CreateStory pathEditable={false} />, bare: true },
   { id: 'ov-fresh', group: '概览', title: '刚创建', desc: '只有一个存储位置，提示文件只有一份副本。', el: <OverviewStory data={overviewFresh} daemon={daemonNoWebdav} /> },
+  { id: 'ov-reachable', group: '概览', title: '离线的盘接回来了', desc: '又能访问了但不自动恢复：列为需要处理的事，按钮直接到这个存储位置去上线。', el: <OverviewStory data={overviewReachable} /> },
   { id: 'ov-calm', group: '概览', title: '一切正常', desc: '快速开始已收起，没有待处理的事。', el: <OverviewStory data={overviewCalm} /> },
   { id: 'ov-busy', group: '概览', title: '有需要处理的事', desc: '离线、登录过期、触到保留空间、一个存储位置暂停了自动修复、检查发现损坏（已自动隔离）。快速开始的几步都做完了，已收起。', el: <OverviewStory data={overviewBusy} badges={{ locations: 3, tasks: 2 }} /> },
   { id: 'files-plain', group: '文件', title: '没有选中、没有离线数据', desc: '只看列表。', el: <FilesStory entries={photos2024.filter((e) => e.health.state === 'ok')} offline={false} path={['照片', '2024']} /> },

@@ -8,7 +8,8 @@ import { Bar, Card, Chip, InfoTip, Kv, PageHead, Pending, Stat } from './parts'
 export interface OverviewViewProps {
   data: OverviewData
   now: number
-  onGo: (page: PageId) => void
+  /** 去一个页面；locationId 是到存储位置页时要选中的那个。 */
+  onGo: (page: PageId, locationId?: string) => void
   onUpload: () => void
   onAddLocation: () => void
   onBackup: () => void
@@ -62,7 +63,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                   <div className="title">{a.title}</div>
                   <div className="desc">{a.detail}</div>
                 </div>
-                <button type="button" className="btn small" onClick={() => onGo(a.action.page)}>{a.action.label}</button>
+                <button type="button" className="btn small" onClick={() => onGo(a.action.page, a.action.locationId)}>{a.action.label}</button>
               </div>
             ))}
           </Card>

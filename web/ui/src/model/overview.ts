@@ -6,7 +6,8 @@ export interface AttentionItem {
   level: 'bad' | 'warn' | 'info'
   title: string
   detail: string
-  action: { label: string; page: PageId }
+  /** 去哪个页面处理；说的是某个存储位置时带上它的 ID，到了直接选中它。 */
+  action: { label: string; page: PageId; locationId?: string }
 }
 
 /** 写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
