@@ -2207,6 +2207,54 @@ mod tests {
     }
 
     #[test]
+    fn bringing_online_a_foreign_directory_is_refused_and_leaves_it_untouched() {
+        let (meta, drivers, clock) = setup();
+        let a = tempfile::tempdir().unwrap();
+        let dir = a.path().join("disk");
+        std::fs::create_dir(&dir).unwrap();
+        add(&meta, &drivers, &clock, "a", "local-dir", dir_config(&dir)).unwrap();
+        let meta = Arc::new(meta);
+        meta.init_tile_size(16).unwrap();
+        set_desired(&meta, "a", DesiredState::Offline).unwrap();
+        let live = LiveLocations::new(meta.clone(), &attach_all(&meta, &drivers).unwrap());
+        let layer = crate::data::DataLayer::new(
+            meta.clone(),
+            Vec::new(),
+            Arc::new(crate::clock::SystemClock),
+            crate::data::Options::default(),
+        )
+        .unwrap();
+        // 原来的盘拔走了，同一个路径上接着别的盘：另一个文件系统的，或者不是存储位置的目录。里面的
+        // incoming/ 有用户的照片，和名字像临时文件的。
+        std::fs::rename(&dir, a.path().join("away")).unwrap();
+        let files = [
+            dir.join("incoming/photo.jpg"),
+            dir.join(format!("incoming/filestore-object.{}", "0a".repeat(16))),
+        ];
+        std::fs::create_dir_all(dir.join("incoming")).unwrap();
+        for f in &files {
+            std::fs::write(f, b"mine").unwrap();
+        }
+        for marker in [None, Some("0b".repeat(16))] {
+            if let Some(m) = &marker {
+                std::fs::write(dir.join(".location"), m).unwrap();
+            }
+            let err = live.bring_online(&layer, &drivers, "a").unwrap_err();
+            assert_eq!(
+                matches!(err, OnlineError::Mismatch { .. }),
+                marker.is_some(),
+                "{err}"
+            );
+            assert!(files.iter().all(|f| f.exists()), "{marker:?}");
+            assert!(!dir.join(".lock").exists(), "{marker:?}");
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                1 + usize::from(marker.is_some())
+            );
+        }
+    }
+
+    #[test]
     fn a_location_taken_offline_is_let_go_and_only_comes_back_through_bringing_online() {
         let r = rig();
         let ida = r.id("a");
