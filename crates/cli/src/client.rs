@@ -65,6 +65,24 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
         }
         Command::Umount { mountpoint } => vec!["umount".to_string(), abs(mountpoint)?],
         Command::Maintain(MaintainCommand::Tasks) => vec!["maintain".into(), "tasks".into()],
+        Command::Maintain(
+            c @ (MaintainCommand::Check { wait }
+            | MaintainCommand::Reconcile { wait }
+            | MaintainCommand::Reclaim { wait }
+            | MaintainCommand::Compact { wait }),
+        ) => {
+            let name = match c {
+                MaintainCommand::Check { .. } => "check",
+                MaintainCommand::Reconcile { .. } => "reconcile",
+                MaintainCommand::Compact { .. } => "compact",
+                _ => "reclaim",
+            };
+            let mut v = vec!["maintain".to_string(), name.into()];
+            if wait.no_wait {
+                v.push("--no-wait".into());
+            }
+            v
+        }
         Command::Mounts { action } => {
             let mut v = vec!["mounts".to_string()];
             match action {

@@ -23,6 +23,10 @@ export function OverviewPage() {
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now)]
+  // 调和被暂停，又有副本不足的数据：它们要等调和继续才补。
+  if (tasks?.reconcilePausedShort) {
+    attention.push({ level: 'warn', title: '调和已暂停', detail: `${tasks.reconcilePausedShort.toLocaleString()} 个 object 的副本不足，要等调和继续才会补齐。`, action: { label: '去继续', page: 'tasks' } })
+  }
   if (locations.length === 0) {
     attention.push({ level: 'info', title: '还没有存储位置', detail: '添加一块盘或一个目录后，文件才有地方存放。', action: { label: '添加', page: 'locations' } })
   } else if (locations.length === 1) {
@@ -54,10 +58,10 @@ export function OverviewPage() {
     cacheOnlyBytes: status.cacheOnlyBytes,
     attention,
     locations,
-    // 整理不是后台任务（只在刷出之后顺带做），没有状态可给，视图标“未实现”。调和和回收的状态读到之前先空着。
+    // 整理在刷出之后顺带做，另外可以在任务页手动整理（后台任务）。各项的状态读到之前先空着。
     tasks: [
       { label: '调和', value: tasks ? taskStateText(tasks, 'reconcile', now) : '' },
-      { label: '整理' },
+      { label: '整理', value: tasks ? (tasks.running.some((t) => t.task === 'compact') ? taskStateText(tasks, 'compact', now) : '刷出之后顺带做') : '' },
       { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (tasks.pendingDeleteCount > 0 ? `，待删 ${tasks.pendingDeleteCount.toLocaleString()} 项` : '') : '' },
       { label: '上次检查', value: lastCheckText(status.lastCheck, now) },
     ],

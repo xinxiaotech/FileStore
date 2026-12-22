@@ -6,6 +6,7 @@ import {
   drainProtectedText,
   drainUnplacedText,
   RESERVE_LAYER_LABEL,
+  checkEveryText,
   reserveHit,
   spaceText,
   usedPercent,
@@ -124,6 +125,15 @@ function LocationDetail({ l, now, onAction, onOpenRequirement }: { l: LocationIn
             <dt>保留空间</dt>
             <dd className="row">
               {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? (l.reserveShareUnknown ? '总空间不知道，暂按 0 算' : '不保留') : l.reserveShareUnknown ? `${size(l.reserve)}（总空间不知道，比例暂不算）` : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}{l.reserveFrom === 'location' && l.reserveSetting?.percent != null ? `：${reserveText(l.reserveSetting)}` : ''}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}
+            </dd>
+            <dt>定期检查</dt>
+            <dd>
+              {l.checkEvery == null || l.checkEveryFrom == null ? <Pending state="未实现" /> : (
+                <>
+                  <span className="row">{checkEveryText(l.checkEvery)}<span className="muted">{RESERVE_LAYER_LABEL[l.checkEveryFrom]}</span><button type="button" className="btn small" onClick={() => onAction('set-check-every', l)}>设置</button></span>
+                  {l.checkEvery === 'off' && <span className="muted" style={{ display: 'block', marginTop: 4 }}>这里长期不读的数据坏了不会被发现，只有读到或手动检查时才发现。</span>}
+                </>
+              )}
             </dd>
             <dt>匹配的副本要求</dt>
             <dd>

@@ -623,6 +623,55 @@ mod tests {
     }
 
     #[test]
+    fn manual_compaction_looks_at_every_tile_and_compacts_the_triggered_ones() {
+        // 写的时候关着自动整理，tile 0 堆了 6 个相互遮蔽的 slice。
+        let mut env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        for i in 0..6u8 {
+            env.layer.write_at(id, 0, &[i; 4]).unwrap();
+            env.layer.flush(id).unwrap();
+        }
+        let other = env.layer.create().unwrap();
+        env.layer.write_at(other, 0, &[7; 4]).unwrap();
+        env.layer.flush(other).unwrap();
+        let slices = |env: &Env| -> i64 {
+            env.meta
+                .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM slice", [], |r| r.get(0))?))
+                .unwrap()
+        };
+        assert_eq!(slices(&env), 7);
+        env.compact_threshold = 3;
+        env.restart();
+        // 一开始就取消：一个也不看。
+        let r = env.layer.compact_all_with(&mut |_, _| false).unwrap();
+        assert!(r.cancelled && r.checked == 0);
+        let mut seen = Vec::new();
+        let r = env
+            .layer
+            .compact_all_with(&mut |done, total| {
+                seen.push((done, total));
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            (r.checked, r.compacted, r.failed, r.cancelled),
+            (2, 1, 0, false)
+        );
+        assert_eq!(seen, [(0, 2), (1, 2)]);
+        assert_eq!(slices(&env), 2);
+        assert_eq!(env.layer.read_at(id, 0, 4).unwrap(), vec![5; 4]);
+        assert_eq!(env.layer.read_at(other, 0, 4).unwrap(), vec![7; 4]);
+        // 再整理一遍：没有要整理的了。
+        assert_eq!(
+            env.layer
+                .compact_all_with(&mut |_, _| true)
+                .unwrap()
+                .compacted,
+            0
+        );
+    }
+
+    #[test]
     fn compaction_leaves_large_clean_slices_alone() {
         let env = Env::with_compact_threshold(usize::MAX);
         let id = env.layer.create().unwrap();

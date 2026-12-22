@@ -45,7 +45,7 @@ export const overviewBusy: OverviewData = {
   locations: mixed.slice(0, 5),
   tasks: [
     { label: '调和', value: '复制中 · 剩 263 个 object 1.8 GiB' },
-    { label: '整理', value: '空闲' },
+    { label: '整理', value: '刷出之后顺带做' },
     { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
     { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份接入不上' },
   ],
@@ -67,7 +67,7 @@ export const overviewCalm: OverviewData = {
   ...space(healthy),
   tasks: [
     { label: '调和', value: '空闲 · 下次约 4 分钟后' },
-    { label: '整理', value: '空闲' },
+    { label: '整理', value: '刷出之后顺带做' },
     { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
     { label: '上次检查', value: '2 天前 · 全部通过' },
   ],

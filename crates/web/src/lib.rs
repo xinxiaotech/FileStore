@@ -11,6 +11,7 @@ mod files_api;
 mod http;
 mod json;
 mod mounts_api;
+mod periodic_api;
 mod policy_api;
 mod quarantine_api;
 mod repair_api;
@@ -458,36 +459,17 @@ fn need_post(req: &Request) -> Result<(), (u16, String)> {
     }
 }
 
-/// 留多少条后台事件。
-const KEEP_EVENTS: usize = 200;
+pub use filestore_core::events::Events;
 
-/// 常驻进程最近记下的后台事件：一条一句话，带着记下的时间（毫秒）。只在内存里，旧的在前。
-#[derive(Default)]
-pub struct Events(Mutex<std::collections::VecDeque<(u64, String)>>);
-
-impl Events {
-    pub fn push(&self, text: String) {
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let mut events = self.0.lock().unwrap();
-        events.push_back((at, text));
-        while events.len() > KEEP_EVENTS {
-            events.pop_front();
-        }
-    }
-
-    fn json(&self) -> String {
-        let events = self.0.lock().unwrap();
-        json::array(
-            events
-                .iter()
-                .map(|(at, text)| {
-                    json::object(&[("at", at.to_string()), ("text", json::string(text))])
-                })
-                .collect(),
-        )
-    }
+/// 留着的后台事件（旧的在前）的 JSON。
+fn events_json(events: &Events) -> String {
+    json::array(
+        events
+            .list()
+            .iter()
+            .map(|e| json::object(&[("at", e.at_ms.to_string()), ("text", json::string(&e.text))]))
+            .collect(),
+    )
 }
 
 fn route(svc: &Services, req: &mut Request) -> R {
@@ -495,7 +477,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
     match req.path.as_str() {
         "/api/status" => Ok(status(svc)),
         "/api/locations" => Ok(Response::json(200, locations_json(svc))),
-        "/api/events" => Ok(Response::json(200, svc.events.json())),
+        "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
         "/api/location/desired" => {
             need_post(req)?;
             let desired = locations::parse_desired(param(req, "desired")?)
@@ -606,6 +588,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        "/api/periodic-check" => periodic_api::periodic(svc, req),
+        "/api/location/check-every" => periodic_api::location(svc, req),
         "/api/location/rename" => {
             need_post(req)?;
             locations::rename(&svc.meta, param(req, "name")?, param(req, "new_name")?)
@@ -684,6 +668,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/tasks" => tasks_api::list(svc),
         "/api/tasks/start" => tasks_api::start(svc, req),
         "/api/tasks/cancel" => tasks_api::cancel(svc, req),
+        "/api/tasks/pause" => tasks_api::pause(svc, req),
+        "/api/tasks/pause-all" => tasks_api::pause_all(svc, req),
+        "/api/tasks/limit" => tasks_api::limit(svc, req),
         "/api/quarantine" => quarantine_api::list(svc),
         "/api/quarantine/delete" => quarantine_api::delete(svc, req),
         "/api/repair/resume" => repair_api::resume(svc, req),
@@ -883,6 +870,7 @@ fn status(svc: &Services) -> Response {
 fn locations_json(svc: &Services) -> String {
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
+    let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
@@ -908,6 +896,22 @@ fn locations_json(svc: &Services) -> String {
             .map(|(_, p)| p.clone());
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
+        let (check_every, check_from) =
+            filestore_core::periodic::resolve(r.check_every, check_global);
+        // 按生效的周期现在到期的副本：份数和大小（不定期检查的、读不出来的是 null）。设置周期的
+        // 对话框要说明。
+        let check_due = match check_every.ms() {
+            Some(ms) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                // 读不出来时不给，界面上照实说不知道。
+                filestore_core::periodic::due_at(&svc.meta, r.id, now, ms)
+                    .ok()
+                    .map(|(n, b, _)| (n, b))
+            }
+            None => None,
+        };
         // 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。
         let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         // 和存储位置视图同一个判断：可用空间不高于保留空间。
@@ -942,6 +946,19 @@ fn locations_json(svc: &Services) -> String {
             ),
             ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
             ("tags", format!("{{{}}}", tags.join(","))),
+            // 定期检查：生效的周期（毫秒，0 是不定期检查）、来自哪一层、存储位置自己的设置
+            // （没有是 null，跟随文件系统级的）。
+            ("check_every", check_every.api_ms().to_string()),
+            ("check_every_from", json::string(check_from.name())),
+            (
+                "check_every_setting",
+                json::opt_u64(r.check_every.map(|c| c.api_ms())),
+            ),
+            (
+                "check_due_count",
+                json::opt_u64(check_due.map(|d| d.0 as u64)),
+            ),
+            ("check_due_bytes", json::opt_u64(check_due.map(|d| d.1))),
             (
                 "online",
                 health.as_ref().is_some_and(|h| h.online()).to_string(),

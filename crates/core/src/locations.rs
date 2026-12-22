@@ -52,6 +52,8 @@ pub struct LocationRecord {
     pub drain_fallback: bool,
     /// 这个存储位置自己的保留空间；`None` 表示沿用文件系统级的设置。
     pub reserve: Option<Reserve>,
+    /// 这个存储位置自己的定期检查周期；`None` 表示跟随文件系统级的设置。
+    pub check_every: Option<crate::periodic::CheckEvery>,
 }
 
 fn encode(config: &Config) -> String {
@@ -143,6 +145,7 @@ pub fn add(
             desired: DesiredState::Enabled,
             drain_fallback: true,
             reserve: None,
+            check_every: None,
         })
     })();
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
@@ -153,7 +156,8 @@ pub fn add(
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve
+            "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve,
+                    check_every
              FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -166,6 +170,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<bool>>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -176,7 +181,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     })?;
     rows.into_iter()
         .map(
-            |(id, name, driver, config, tags, desired, drain_fallback, reserve)| {
+            |(id, name, driver, config, tags, desired, drain_fallback, reserve, check_every)| {
                 let id: [u8; 16] = id
                     .try_into()
                     .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
@@ -191,6 +196,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                     })?,
                     drain_fallback: drain_fallback.unwrap_or(true),
                     reserve: crate::reserve::decode(reserve),
+                    check_every: crate::periodic::decode(check_every),
                 })
             },
         )
@@ -324,6 +330,23 @@ pub fn set_reserve(meta: &Meta, name: &str, reserve: Option<Reserve>) -> Result<
         c.execute(
             "UPDATE location SET reserve=?1 WHERE location_id=?2",
             params![reserve.map(|r| r.to_string()), id.0.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 设置存储位置自己的定期检查周期；`None` 表示跟随文件系统级的设置。
+pub fn set_check_every(
+    meta: &Meta,
+    name: &str,
+    every: Option<crate::periodic::CheckEvery>,
+) -> Result<(), ControlError> {
+    let id = find_by_name(meta, name)?;
+    meta.with(|c| {
+        c.execute(
+            "UPDATE location SET check_every=?1 WHERE location_id=?2",
+            params![every.map(|e| e.to_string()), id.0.as_slice()],
         )?;
         Ok(())
     })?;

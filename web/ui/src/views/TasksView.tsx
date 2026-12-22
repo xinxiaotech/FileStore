@@ -1,14 +1,19 @@
 import { useId, useState } from 'react'
 import { dateTime, size, span } from '../format'
-import { summarize, type BoostLevel, type MaintainAction, type QuarantinedCopy, type QuarantineSummary, type TasksData } from '../model/tasks'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery } from '../model/location'
+import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type TasksData } from '../model/tasks'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 
 export interface TasksViewProps {
   data: TasksData
   now: number
-  /** 正在执行的操作（手动开始的，或常驻进程自己发起的同种任务）：它们的按钮不能再点，免得重复提交或撞上；进度看“后台任务”。 */
+  /** 请求已经发出、还没有回音的操作：按钮暂时不能再点，免得重复提交。同组的任务在进行时照常能点，点了排在它后面；进度看“后台任务”。 */
   busy?: MaintainAction[]
+  /** 手动开始、排在同组的任务后面的操作：按钮不能再点，显示“已排队”（再点也只是并进排着的那一次）。 */
+  queuedActions?: MaintainAction[]
+  /** 对一个任务：暂停或继续（按它现在暂停着没有）、限速（弹出对话框由调用方做）、取消。 */
   onTask: (id: string, action: 'pause' | 'limit' | 'cancel') => void
+  /** 全部暂停；都暂停着时是全部继续。 */
   onPauseAll: () => void
   onMaintain: (what: MaintainAction) => void
   /** 删除被隔离的副本：选中的几份，或者 all（全部，包括没有列出的）。要先确认，确认对话框由调用方弹出。 */
@@ -18,6 +23,8 @@ export interface TasksViewProps {
   onBoost: (level: BoostLevel) => void
   /** 打开一个文件的详情（受影响的文件）。 */
   onOpenFile: (path: string) => void
+  /** 打开设置文件系统级定期检查周期的对话框（对话框由调用方弹出）。 */
+  onSetPeriodic: () => void
 }
 
 const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
@@ -26,10 +33,8 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
   { id: 'memory', name: '纯内存', desc: '不落盘，进程退出即丢；只适合可重新生成的数据' },
 ]
 
-/** 手动操作执行中，按钮上的说法；没列出的操作是立即返回的，不会停在“执行中”。 */
-const BUSY_LABEL: Partial<Record<MaintainAction, string>> = { replan: '正在调和…', reclaim: '正在回收…', check: '正在检查…' }
 
-export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
@@ -37,25 +42,33 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
   const running = d.running ?? []
   /** 一个执行按钮：这个操作正在执行时不能点，换成“正在…”。 */
   const run = (what: MaintainAction, label: string, cls = 'btn') => (
-    <button type="button" className={cls} disabled={busy.includes(what)} onClick={() => onMaintain(what)}>{busy.includes(what) ? (BUSY_LABEL[what] ?? label) : label}</button>
+    <button type="button" className={cls} disabled={busy.includes(what) || queuedActions.includes(what)} onClick={() => onMaintain(what)}>{queuedActions.includes(what) ? `${label}（已排队）` : label}</button>
   )
   return (
     <div className="fs">
       <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
         {run('replan', '重新规划')}
-        <Pending state="未实现">手动整理</Pending>
-        <button type="button" className="btn" onClick={() => onMaintain('compact')}>整理</button>
+        {run('compact', '整理')}
       </PageHead>
       <div className="stack">
-        <Card title="后台任务" right={<span className="row" style={{ gap: 8 }}><Pending state="未实现">队列、暂停、限速</Pending><button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>全部暂停</button></span>}>
+        <Card title="后台任务" right={<button type="button" className="btn small" onClick={onPauseAll} disabled={!running.length}>{running.length > 0 && running.every((t) => t.paused) ? '全部继续' : '全部暂停'}</button>}>
           {running.map((t) => (
             <div className="progress-row" key={t.id}>
               <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
-              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.paused ? '已暂停' : t.state}</div></div>
+              <div>{t.percent != null && <Bar percent={t.percent} label="已完成" />}<div className="muted" style={{ marginTop: t.percent != null ? 6 : 0 }}>{t.cancelling ? '正在取消…' : t.pausing ? `正在暂停：手上这一份做完就停 · ${t.state}` : t.paused ? `已暂停：停在两份之间，点“继续”接着做 · ${t.state}` : t.state}</div></div>
               <div className="row" style={{ gap: 6 }}>
                 {t.cancellable && <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'cancel')}>取消</button>}
-                <button type="button" className="btn small" onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>
-                <button type="button" className="btn small" onClick={() => onTask(t.id, 'limit')}>限速</button>
+                <button type="button" className="btn small" disabled={t.cancelling} onClick={() => onTask(t.id, 'pause')}>{t.paused ? '继续' : '暂停'}</button>
+                {t.limitable !== false && <button type="button" className="btn small" onClick={() => onTask(t.id, 'limit')}>限速</button>}
+              </div>
+            </div>
+          ))}
+          {d.queued.map((t) => (
+            <div className="progress-row" key={t.id}>
+              <div><div style={{ fontWeight: 600 }}>{t.name}</div><span className="muted">{t.desc}</span></div>
+              <div className="muted">{t.state}</div>
+              <div className="row" style={{ gap: 6 }}>
+                <button type="button" className="btn small" onClick={() => onTask(t.id, 'cancel')}>取消</button>
               </div>
             </div>
           ))}
@@ -64,13 +77,12 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
           ) : (
             <div className="row" style={{ paddingTop: 12 }}>
               {d.idle.map((i) => <Chip key={i} kind="mute">{i}</Chip>)}
-              {d.queued > 0 && <span className="muted">队列还有 {d.queued} 项排队</span>}
-              {running.length === 0 && d.queued === 0 && <span className="muted">现在没有进行中的任务。</span>}
+              {running.length === 0 && d.queued.length === 0 && <span className="muted">现在没有进行中的任务。</span>}
             </div>
           )}
           {d.events && (
             <div className="sep stack" style={{ gap: 6, marginTop: 12 }}>
-              <span className="muted">最近的后台事件（常驻进程启动以来，新的在前）</span>
+              <span className="muted">最近的后台事件（新的在前）</span>
               {d.events.length === 0 ? <span>还没有。</span> : (
                 <ul className="note-list">{d.events.slice(-EVENTS_SHOWN).reverse().map((e, i) => <li key={d.events!.length - i}><span className="muted" title={dateTime(e.at)}>{`${span(Math.max(0, now - e.at))}前`}</span> {e.text}</li>)}</ul>
               )}
@@ -159,6 +171,11 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
           </Card>
           )}
         </div>
+        {d.periodic ? <PeriodicCard p={d.periodic} now={now} onSet={onSetPeriodic} /> : (
+          <Card title="定期检查" right={todo}>
+            <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对，做完自动修复。</span>
+          </Card>
+        )}
         {d.quarantined == null ? (
           <Card title="被隔离的副本" right={todo}>
             <span className="muted">修复时被隔离的损坏或丢失的副本列在这里，确认没用了再删除。</span>
@@ -208,6 +225,103 @@ export function TasksView({ data: d, now, busy = [], onTask, onPauseAll, onMaint
     </div>
   )
 }
+
+/** 定期检查：文件系统级的周期、现在到期多少、下一轮和上一轮。 */
+function PeriodicCard({ p, now, onSet }: { p: PeriodicCheckInfo; now: number; onSet: () => void }) {
+  const every = p.setting ?? p.builtin
+  const last = p.last
+  const problems = last ? last.corrupt + last.missing : 0
+  return (
+    <Card title="定期检查" right={<Chip kind={every === 'off' ? 'warn' : 'mute'}>{`文件系统级：${checkEveryText(every)}`}</Chip>}>
+      <div className="stack" style={{ gap: 12 }}>
+        <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对（从来没核对过的也算，最久没核对的先查），做完自动修复，规则和检查一样。各存储位置可以在详情里另设周期或不定期检查，没设的用这里的。离线的存储位置这一轮跳过，上线之后再查。</span>
+        <Kv
+          label={130}
+          rows={[
+            ['文件系统级周期', <span className="row" key="e">{checkEveryText(every)}<span className="muted">{p.setting == null ? '内置默认' : '文件系统级设置'}</span><button type="button" className="btn small" onClick={onSet}>设置</button></span>],
+            ['现在到期', p.running ? `一轮正在核对${p.running.total > 0 ? `（已核对 ${p.running.done.toLocaleString()} / ${p.running.total.toLocaleString()} 份副本）` : ''}，它读完之前到期的份数里有它正在读的` : p.dueCount > 0 ? `${p.dueCount.toLocaleString()} 份副本，${size(p.dueBytes)}：下一轮要读这么多` : '没有'],
+            ['下一轮', p.running ? `这一轮结束之后至少隔 ${span(p.gap)}，进度见上面的“后台任务”` : p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）' : `约 ${span(p.nextAt - now)}后（两轮之间至少隔 ${span(p.gap)}）`],
+            ['上一轮', last == null ? '还没有做完过一轮' : `${span(Math.max(0, now - last.at))}前：无误 ${last.good.toLocaleString()}，损坏 ${last.corrupt.toLocaleString()}，丢失 ${last.missing.toLocaleString()}，接入不上 ${last.unreachable.toLocaleString()}（按副本计）${problems > 0 ? `；隔离了 ${last.quarantined.toLocaleString()} 份` : ''}`],
+          ]}
+        />
+        {p.offlineDueCount > 0 && <span className="muted">{`离线的存储位置上另有 ${p.offlineDueCount.toLocaleString()} 份到期的副本，这一轮跳过，上线之后再查。`}</span>}
+        {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
+        {last && problems > last.quarantined && <span className="muted">{`上一轮发现的有问题的副本里，${(problems - last.quarantined).toLocaleString()} 份没有隔离（没有另一份好副本，或者所在的存储位置暂停了自动修复）。`}</span>}
+        {(every !== 'off' || p.nextAt != null) && <Note kind="info">{CHECK_COST_NOTE}</Note>}
+        {every === 'off' && <Note kind="warn">{`文件系统级设成了不定期检查：没有另设周期的存储位置都不定期检查。${CHECK_OFF_NOTE}`}</Note>}
+        <span className="muted">一轮定期检查只看到期的副本，不算“上次检查”；它发现大量丢失时同样暂停对那个存储位置的自动修复，但不解除暂停（解除要整体检查或照常修复）。</span>
+      </div>
+    </Card>
+  )
+}
+
+/** 设置文件系统级的定期检查周期：用内置默认、每几天、不定期检查。onSave 的 null 表示用内置默认。 */
+export function PeriodicCheckDialog(p: { setting: CheckEvery | null; builtin: CheckEvery; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
+  const [mode, setMode] = useState<'builtin' | 'every' | 'off'>(p.setting == null ? 'builtin' : p.setting === 'off' ? 'off' : 'every')
+  const [days, setDays] = useState<number | null>(checkEveryDays(p.setting ?? p.builtin))
+  const name = useId()
+  const valid = mode !== 'every' || (days != null && Number.isInteger(days) && days >= 1)
+  const save = () => p.onSave(mode === 'builtin' ? null : mode === 'off' ? 'off' : daysToCheckEvery(days ?? 1))
+  return (
+    <Dialog
+      title="设置定期检查"
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn primary" disabled={!valid || p.busy} onClick={save}>{p.busy ? '正在保存…' : '保存'}</button>
+        </>
+      }
+    >
+      <span className="muted">文件系统级的周期：副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。存储位置自己设了周期或不定期检查的，不受这里影响。</span>
+      <div role="radiogroup" aria-label="文件系统级的定期检查周期">
+        <label className="radio"><input type="radio" name={name} checked={mode === 'builtin'} onChange={() => setMode('builtin')} /><span>{`用内置默认（${checkEveryText(p.builtin)}）`}</span></label>
+        <label className="radio"><input type="radio" name={name} checked={mode === 'every'} onChange={() => setMode('every')} /><span>按周期检查</span></label>
+        {mode === 'every' && (
+          <div className="row" style={{ alignItems: 'center', gap: 8, margin: '4px 0 8px 28px' }}>每<NumberBox label="周期（天）" width={72} min={1} value={days} onChange={setDays} />天</div>
+        )}
+        <label className="radio"><input type="radio" name={name} checked={mode === 'off'} onChange={() => setMode('off')} /><span>不定期检查</span></label>
+      </div>
+      {mode !== 'off' && <Note kind="info">{CHECK_COST_NOTE}</Note>}
+      {mode === 'off' && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
+  )
+}
+
+/**
+ * 设置一种任务的限速：每秒最多读写多少 MiB，或者不限。限速按任务种类记在文件系统的设置里，
+ * 以后的同种任务也按它；前台的读写不受限。onSave 的 null 是不限。
+ */
+export function TaskLimitDialog(p: { kindName: string; limit: number | null; busy?: boolean; error?: string; onCancel: () => void; onSave: (bytesPerSec: number | null) => void }) {
+  const [limited, setLimited] = useState(p.limit != null)
+  const [mib, setMib] = useState<number | null>(p.limit != null ? Math.max(1, Math.round(p.limit / MiB)) : 20)
+  const name = useId()
+  const valid = !limited || (mib != null && Number.isInteger(mib) && mib >= 1)
+  return (
+    <Dialog
+      title={`${p.kindName}的限速`}
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button type="button" className="btn primary" disabled={!valid || p.busy} onClick={() => p.onSave(limited ? (mib ?? 1) * MiB : null)}>{p.busy ? '正在保存…' : '保存'}</button>
+        </>
+      }
+    >
+      <span className="muted">{`限速按任务种类记在文件系统的设置里：进行中的${p.kindName}马上按它读写，以后的${p.kindName}也一样，常驻进程重启后仍然有效。前台的读写（打开文件、上传、挂载）不受限。`}</span>
+      <div role="radiogroup" aria-label={`${p.kindName}的限速`}>
+        <label className="radio"><input type="radio" name={name} checked={!limited} onChange={() => setLimited(false)} /><span>不限速</span></label>
+        <label className="radio"><input type="radio" name={name} checked={limited} onChange={() => setLimited(true)} /><span>限速</span></label>
+        {limited && (
+          <div className="row" style={{ alignItems: 'center', gap: 8, margin: '4px 0 8px 28px' }}>每秒最多<NumberBox label="每秒最多读写（MiB）" width={72} min={1} value={mib} onChange={setMib} />MiB</div>
+        )}
+      </div>
+      <span className="muted">算的是这个任务从存储位置读出和写入的数据量（复制一份要先读后写，算两次）；按份停顿，一份很大时会先超出、再多停一会儿。</span>
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
+  )
+}
+
+const MiB = 1024 * 1024
 
 /** 后台事件最多列出这么多条。 */
 const EVENTS_SHOWN = 12

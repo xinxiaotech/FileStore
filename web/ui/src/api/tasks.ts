@@ -1,9 +1,11 @@
 import { get, post } from '../api'
+import type { CheckEvery } from '../model/location'
+import { checkEveryQuery, toCheckEvery } from './locations'
 import { span } from '../format'
-import type { QuarantinedCopy, QuarantineSummary } from '../model/tasks'
+import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
-/** 后台任务的种类。recheck（读到损坏之后的核对）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck'
+/** 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始。 */
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact'
 
 /** 谁发起的：manual 手动开始（网页、接口），auto 常驻进程自己发起（定期，或存储位置状态变化时）。 */
 export type TaskOrigin = 'manual' | 'auto'
@@ -12,22 +14,44 @@ export interface RunningTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
+  /** 同种任务里它针对什么（照常修复的存储位置名）；没有是 null。 */
+  target: string | null
   startedAt: number
   /** 进度：已经处理的份数和总数（检查按副本、调和按 object、回收按待删除记录、淘汰按缓存副本）；total 为 0 表示还没有算出总数。 */
   done: number
   total: number
   cancellable: boolean
   cancelling: boolean
+  /** 暂停着：在两份之间等着，继续之后接着做。 */
+  paused: boolean
+  /** 暂停已经生效（停在了两份之间）；要求暂停之后、手上那一份做完之前是 false。 */
+  pauseReached: boolean
+  /** 限速（每秒字节数），null 是不限。 */
+  limit: number | null
+  /** 已经读写的字节数。 */
+  moved: number
+}
+
+/** 手动开始、排在同组的任务后面的任务。 */
+export interface QueuedTaskInfo {
+  id: number
+  task: MaintainTask
+  origin: TaskOrigin
+  target: string | null
+  queuedAt: number
 }
 
 export interface FinishedTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
+  target: string | null
   startedAt: number
   finishedAt: number
   ok: boolean
   cancelled: boolean
+  /** 常驻进程停止或意外退出时被中断（进行中的停下，排着的没有开始），不自动重做。 */
+  interrupted: boolean
   /** 结果的一句话；失败时是原因。 */
   message: string
 }
@@ -65,7 +89,9 @@ export interface ScheduledTaskInfo {
 export interface TaskList {
   /** 进行中的任务，包括常驻进程自己发起的。 */
   running: RunningTaskInfo[]
-  /** 常驻进程启动以来最近结束的任务，旧的在前。 */
+  /** 排着的任务，先交来的在前。 */
+  queued: QueuedTaskInfo[]
+  /** 最近结束的任务（记在元数据库里，重启后还在，最多留五百条），旧的在前。 */
   finished: FinishedTaskInfo[]
   scheduled: ScheduledTaskInfo[]
   /** 待删除表里的记录数，到期和没到期的都算。 */
@@ -73,13 +99,21 @@ export interface TaskList {
   lastCheck: LastCheckInfo | null
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPauseInfo[]
+  /** 设了限速的任务种类：每秒最多读写的字节数。 */
+  limits: { task: MaintainTask; bytesPerSec: number }[]
+  /** 调和被暂停时副本不足的 object 数；没有暂停的调和时是 null。 */
+  reconcilePausedShort: number | null
 }
 
 export const getTasks = () => get<TaskList>('/api/tasks')
 
+/** 定期检查已经到期、还没开始时的说法。 */
+export const PERIODIC_DUE = '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）'
+
 /** 常驻进程定期做、现在没在做的任务：下次大约什么时候做。 */
 export function nextRun(s: ScheduledTaskInfo, now: number): string {
-  if (s.nextAt <= now) return '等同种任务结束后就做'
+  // 定期检查到期之后要等常驻进程下一次查看（每分钟一次），同组的检查类任务在进行时等它结束。
+  if (s.nextAt <= now) return s.task === 'periodic-check' ? PERIODIC_DUE : '等同种任务结束后就做'
   const left = span(s.nextAt - now)
   return left.startsWith('不到') ? `下次${left}后` : `下次约 ${left}后`
 }
@@ -92,16 +126,38 @@ export function taskStateText(list: TaskList, task: MaintainTask, now: number): 
   return s ? `空闲 · ${nextRun(s, now)}` : '空闲'
 }
 
-/** 在后台开始一个任务，立刻返回它的编号；同一种任务已经在跑时失败。 */
-export const startTask = async (task: MaintainTask) => (await post<{ id: number }>('/api/tasks/start', { task })).id
+/** 交来的任务：编号，是不是排在同组的任务后面，是不是并进了原来排着的那一次（这时编号是那一次的）。 */
+export interface Submitted {
+  id: number
+  queued: boolean
+  merged: boolean
+}
 
-/** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回任务编号；它没有暂停、或者检查正在进行时失败。 */
-export const resumeRepair = async (location: string) => (await post<{ id: number }>('/api/repair/resume', { location })).id
+/** 在后台开始一个任务，立刻返回；同组的任务在进行时排在它后面。 */
+export const startTask = (task: MaintainTask) => post<Submitted>('/api/tasks/start', { task })
 
-/** 要求一个进行中的任务停下；各种任务都能取消，在两份之间停下。 */
+/** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回；它没有暂停时失败，检查之类同组的任务在进行时排在后面。 */
+export const resumeRepair = (location: string) => post<Submitted>('/api/repair/resume', { location })
+
+/** 同组：检查、定期检查、照常修复和读到损坏之后的核对同时只跑一个；别的每种自成一组。 */
+export const taskGroup = (task: MaintainTask) => (['check', 'resume-repair', 'recheck', 'periodic-check'].includes(task) ? 'check' : task)
+
+/** 要求一个进行中的任务停下，或者取消一个排着的任务；各种任务都能取消，在两份之间停下。 */
 export const cancelTask = (id: number) => post('/api/tasks/cancel', { id })
 
-/** 常驻进程最近记下的后台事件（启动以来，最多留两百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
+/** 暂停或继续一个进行中的任务。 */
+export const pauseTask = (id: number, paused: boolean) => post('/api/tasks/pause', paused ? { id, paused: 1 } : { id })
+
+/** 暂停或继续所有进行中的任务。 */
+export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', paused ? { paused: 1 } : {})
+
+/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和淘汰缓存不能限速。 */
+export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
+
+/** 能限速的任务：读写数据的。回收和淘汰缓存只删东西。 */
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'evict'
+
+/** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')
 
 /** `/api/quarantine` 的原样：全部的合计，各存储位置的份数，最晚隔离的若干份。 */
@@ -141,3 +197,36 @@ export function deleteQuarantined(which: { ids: string[] } | { until: number }) 
   const q = 'ids' in which ? { ids: which.ids.join(',') } : { all: true, until: which.until }
   return post<{ deleted: number; files: number; bytes: number }>('/api/quarantine/delete', q)
 }
+
+/** `/api/periodic-check` 的原样。周期都是毫秒，0 是不定期检查。 */
+interface ApiPeriodic {
+  setting: number | null
+  builtin: number
+  dueCount: number
+  dueBytes: number
+  offlineDueCount: number
+  nextAt: number | null
+  gap: number
+  last: LastCheckInfo | null
+}
+
+function toPeriodic(p: ApiPeriodic): PeriodicCheckInfo {
+  const l = p.last
+  return {
+    setting: p.setting == null ? null : toCheckEvery(p.setting),
+    builtin: toCheckEvery(p.builtin),
+    dueCount: p.dueCount,
+    dueBytes: p.dueBytes,
+    offlineDueCount: p.offlineDueCount,
+    nextAt: p.nextAt,
+    gap: p.gap,
+    last: l && { at: l.at, good: l.good, corrupt: l.corrupt, missing: l.missing, unreachable: l.unreachable, lostObjects: l.lostObjectCount, quarantined: l.repaired },
+  }
+}
+
+/** 定期检查：文件系统级的周期、现在到期的副本、下一轮、上一轮的结果。 */
+export const getPeriodic = async () => toPeriodic(await get<ApiPeriodic>('/api/periodic-check'))
+
+/** 设置文件系统级的定期检查周期；null 是去掉设置，用内置默认。 */
+export const setPeriodic = async (setting: CheckEvery | null) =>
+  toPeriodic(await post<ApiPeriodic>('/api/periodic-check', setting == null ? { builtin: true } : { every: checkEveryQuery(setting) }))

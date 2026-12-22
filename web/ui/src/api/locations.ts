@@ -1,5 +1,5 @@
 import { get, post } from '../api'
-import type { DesiredState, LocationInfo, ReserveLayer } from '../model/location'
+import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
 import type { Tag } from '../model/tag'
 import type { Reserve, SizeUnit } from '../model/units'
 
@@ -43,6 +43,15 @@ export interface ApiLocation {
   reserveHit: boolean
   /** 生效的设置里有比例，总空间却不知道：比例这部分暂按 0 算。 */
   reserveShareUnknown: boolean
+  /** 定期检查生效的周期（毫秒），0 是不定期检查。 */
+  checkEvery: number
+  /** 生效的周期来自哪一层。 */
+  checkEveryFrom: ReserveLayer
+  /** 这个存储位置自己的周期（毫秒，0 是不定期检查）；跟随文件系统级的设置时为 null。 */
+  checkEverySetting: number | null
+  /** 按生效的周期现在到期的副本份数和大小；不定期检查的、读不出来的为 null。 */
+  checkDueCount: number | null
+  checkDueBytes: number | null
   error: string | null
   /** 这个错误发生的时间（毫秒）；启动时没接入的原因没有时间，为 null。 */
   errorAt: number | null
@@ -105,6 +114,10 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     reserveFrom: l.reserveFrom,
     reserveSetting: l.reserveSetting && toReserve(l.reserveSetting),
     reserveShareUnknown: l.reserveShareUnknown,
+    checkEvery: toCheckEvery(l.checkEvery),
+    checkEveryFrom: l.checkEveryFrom,
+    checkEverySetting: l.checkEverySetting == null ? null : toCheckEvery(l.checkEverySetting),
+    checkDue: l.checkDueCount == null || l.checkDueBytes == null ? null : { count: l.checkDueCount, bytes: l.checkDueBytes },
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
     uniqueBytes: l.onlyCopyBytes,
@@ -116,6 +129,12 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     lastErrorResolved: l.errorResolved,
   }
 }
+
+/** 接口里的周期（毫秒，0 是不定期检查）→ 界面的写法。 */
+export const toCheckEvery = (ms: number): CheckEvery => (ms === 0 ? 'off' : ms)
+
+/** 界面的周期 → 接口的参数 every（毫秒，0 是不定期检查）。 */
+export const checkEveryQuery = (c: CheckEvery) => (c === 'off' ? 0 : c)
 
 /** 接口原样的存储位置列表：要看界面的数据形状里没有的字段（例如启动时接入了没有）时用。 */
 export const getApiLocations = () => get<ApiLocation[]>('/api/locations')
@@ -213,3 +232,7 @@ export const getFsReserve = () => get<FsReserve>('/api/fs/reserve')
 
 /** 设置文件系统级的保留空间；null 是去掉设置，用内置默认。 */
 export const setFsReserve = (setting: Reserve | null) => post<FsReserve>('/api/fs/reserve', setting == null ? { builtin: true } : reserveQuery(setting))
+
+/** 设置一个存储位置自己的定期检查周期；null 是去掉它自己的设置，跟随文件系统级的。 */
+export const setLocationCheckEvery = (name: string, setting: CheckEvery | null) =>
+  post('/api/location/check-every', setting == null ? { name, inherit: true } : { name, every: checkEveryQuery(setting) })

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS replica(
 );
 CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
     WHERE quarantined_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS replica_verified ON replica(location_id, verified_at)
+    WHERE quarantined_at IS NULL;
 CREATE TABLE IF NOT EXISTS location(
     location_id BLOB PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -71,7 +73,8 @@ CREATE TABLE IF NOT EXISTS location(
     tags TEXT NOT NULL DEFAULT '',
     desired TEXT NOT NULL DEFAULT 'enabled',
     drain_fallback INTEGER,
-    reserve TEXT
+    reserve TEXT,
+    check_every TEXT
 );
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -167,6 +170,21 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     claimed INTEGER NOT NULL DEFAULT 0,
     lease INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(object_id, location_id)
+);
+CREATE TABLE IF NOT EXISTS task_record(
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    target TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    outcome TEXT,
+    message TEXT
+);
+CREATE TABLE IF NOT EXISTS event(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    text TEXT NOT NULL
 );
 ";
 
@@ -290,6 +308,17 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         tx.execute_batch(SCHEMA)?;
         crate::policy_store::migrate_params(&tx)?;
     }
+    // 版本 13：存储位置自己的定期检查周期（`check_every`），空表示跟随文件系统级的设置；
+    // 已有的都跟随。
+    if (1..13).contains(&from)
+        && has_table(&tx, "location")?
+        && !has_column(&tx, "location", "check_every")?
+    {
+        tx.execute_batch("ALTER TABLE location ADD COLUMN check_every TEXT")?;
+    }
+    // 版本 14：后台任务的记录（`task_record`）和后台事件（`event`）记进元数据库。两张都是新表，
+    // 由建表补上，升级时没有要改的。
+    // 版本 15：算定期检查到期的副本用的索引（`replica_verified`），由建表建出。
     tx.commit()?;
     Ok(())
 }
@@ -465,6 +494,15 @@ impl Meta {
         self.param("last_check")
     }
 
+    /// 记下一轮做完的定期检查的结果（写法和整体检查的一样）。
+    pub(crate) fn record_periodic_check(&self, line: &str) -> Result<(), DataError> {
+        self.set_param("last_periodic_check", line)
+    }
+
+    pub(crate) fn last_periodic_check(&self) -> Result<Option<String>, DataError> {
+        self.param("last_periodic_check")
+    }
+
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
         self.with(|c| {
             let v: Option<String> = c
@@ -593,6 +631,7 @@ mod version_tests {
                 "binding",
                 "blob",
                 "dentry",
+                "event",
                 "file_tag",
                 "fs_level_settings",
                 "gc_queue",
@@ -605,6 +644,7 @@ mod version_tests {
                 "replica_requirement",
                 "replica_requirement_clause",
                 "slice",
+                "task_record",
                 "tile_state",
                 "xattr"
             ]
@@ -616,6 +656,7 @@ mod version_tests {
                 "file_tag_by_value",
                 "inode_by_blob",
                 "replica_quarantined",
+                "replica_verified",
                 "slice_by_object",
                 "slice_by_tile"
             ]
@@ -775,6 +816,39 @@ mod version_tests {
             .unwrap();
         // 已有的存储位置没有自己的设置，沿用文件系统级的。
         assert_eq!((v, reserve), (SCHEMA_VERSION, None));
+    }
+
+    #[test]
+    fn a_version_12_database_leaves_every_storage_location_on_the_shared_check_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 12 的 location 表：没有定期检查周期的列。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
+                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
+                   drain_fallback INTEGER, reserve TEXT);
+                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'enabled', NULL, '0');
+                 PRAGMA user_version=12;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, row): (i64, (Option<String>, Option<String>)) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT reserve, check_every FROM location", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                ))
+            })
+            .unwrap();
+        // 已有的存储位置没有自己的周期，跟随文件系统级的；别的列不动。
+        assert_eq!((v, row), (SCHEMA_VERSION, (Some("0".into()), None)));
     }
 
     #[test]
@@ -993,6 +1067,66 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, rows), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn a_version_13_database_gets_empty_task_records_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 PRAGMA user_version=13;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, tasks, events): (i64, i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM task_record", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, tasks, events), (SCHEMA_VERSION, 0, 0));
+    }
+
+    #[test]
+    fn a_version_14_database_gets_the_index_for_due_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   expire_at INTEGER, verified_at INTEGER, quarantined_at INTEGER,
+                   quarantine_reason TEXT, fallback INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY(object_id, location_id));
+                 INSERT INTO replica(object_id, location_id, verified_at) VALUES(x'01', x'02', 7);
+                 PRAGMA user_version=14;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, index, rows): (i64, i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'index' AND name = 'replica_verified'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row("SELECT COUNT(*) FROM replica", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
     }
 
     #[test]

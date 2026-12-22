@@ -22,6 +22,11 @@ const base = {
   uniqueFileCount: 0,
   reserveFrom: 'global',
   reserveSetting: null,
+  // 定期检查跟随文件系统级设置（每 30 天）。
+  checkEvery: 30 * DAY,
+  checkEveryFrom: 'global',
+  checkEverySetting: null,
+  checkDue: { count: 1_240, bytes: 18 * GiB },
 } satisfies Partial<LocationInfo>
 
 export const ssd: LocationInfo = {
@@ -107,6 +112,11 @@ export const cloud: LocationInfo = {
   reserve: null,
   reserveFrom: 'location',
   reserveSetting: { size: { value: null, unit: 'GiB' }, percent: null },
+  // 网盘上读要花流量：自己设成 90 天一次。
+  checkEvery: 90 * DAY,
+  checkEveryFrom: 'location',
+  checkEverySetting: 90 * DAY,
+  checkDue: { count: 310, bytes: 6 * GiB },
   objectCount: 32_183,
   bytes: 220 * GiB,
   matched: matchedRequirements({ media: 'cloud' }),

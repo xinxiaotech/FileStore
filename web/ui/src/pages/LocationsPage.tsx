@@ -1,23 +1,24 @@
 import { useState } from 'react'
 import { errorText } from '../api'
-import { drainLocation, getApiLocations, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationReserve, setLocationTags, tagsProblem, toReserve, type ApiLocation } from '../api/locations'
+import { drainLocation, getApiLocations, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, toReserve, type ApiLocation } from '../api/locations'
+import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
-import type { LocationAction, LocationInfo } from '../model/location'
+import { checkEveryText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { navigate } from '../route'
-import { DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { LocationsView } from '../views/LocationsView'
 
 /** 要先确认的操作：对话框开着的时候每隔两秒重读这个存储位置上还有多少东西。 */
 type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
-type EditKind = 'rename' | 'edit-tags' | 'set-reserve'
+type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
 type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string }
 
@@ -35,6 +36,13 @@ function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; bu
   if (fs.data == null && fs.error == null) return null
   const global = fs.data?.setting ? toReserve(fs.data.setting) : null
   return <ReserveDialog l={l} global={global} globalError={fs.error} builtin={fs.data && toReserve(fs.data.builtin)} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
+}
+
+/** 设置定期检查：对话框里要说明跟随时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
+function CheckEveryEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
+  const fs = useLoad(getPeriodic, [])
+  if (fs.data == null && fs.error == null) return null
+  return <CheckEveryDialog l={l} global={fs.data?.setting ?? null} globalError={fs.error} builtin={fs.data?.builtin} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
 /**
@@ -150,6 +158,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'rename':
       case 'edit-tags':
       case 'set-reserve':
+      case 'set-check-every':
         return show({ kind: a, id: l.id })
       case 'enable':
         return notImplemented(`启用“${l.name}”`, { reason: '后端还没有“待启用”这个期望状态和启用前的预览；存储位置添加后就是启用的。' })
@@ -191,6 +200,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       setting == null ? `“${l.name}”的保留空间改为沿用文件系统级设置。` : reserveText(setting) === '不保留' ? `“${l.name}”不再保留空间。` : `“${l.name}”的保留空间设为 ${reserveText(setting)}。`,
     )
 
+  const saveCheckEvery = (l: LocationInfo, setting: CheckEvery | null) =>
+    void save(
+      () => setLocationCheckEvery(l.name, setting),
+      setting == null ? `“${l.name}”的定期检查改为跟随文件系统级设置。` : setting === 'off' ? `“${l.name}”改为不定期检查。` : `“${l.name}”的定期检查改为${checkEveryText(setting)}。`,
+    )
+
   const close = () => show(null)
   // 对话框开着的时候，它说的那个存储位置被移除了（例如在别的窗口里）：对话框跟着消失。
   const target = open && open.kind !== 'add' ? locations.find((l) => l.id === open.id) : undefined
@@ -198,6 +213,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const dialogFor = (kind: ConfirmKind | EditKind, l: LocationInfo) => {
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
     if (kind === 'edit-tags') return <EditLocationTagsDialog l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
+    if (kind === 'set-check-every') return <CheckEveryEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveCheckEvery(l, setting)} />
     if (kind === 'set-reserve') return <ReserveEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveReserve(l, setting)} />
     return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={(allowFallback) => confirmed(kind, l, allowFallback)} />
   }

@@ -1,3 +1,5 @@
+import type { CheckEvery } from './location'
+
 /** 任务与维护页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 
 export interface RunningTask {
@@ -8,10 +10,23 @@ export interface RunningTask {
   percent: number | null
   state: string
   paused: boolean
+  /** 要求了暂停，手上这一份还没做完、还没停住；后端还没有时不给（按已经停住说）。 */
+  pausing?: boolean
   /** 能中途取消：在两份之间停下，停下时没有做了一半的事。 */
   cancellable?: boolean
   /** 已经要求取消，等它停下。 */
   cancelling?: boolean
+  /** 能限速（读写数据的任务；回收和淘汰缓存只删东西）；不给时不显示“限速”。 */
+  limitable?: boolean
+}
+
+/** 手动开始、排在同组的任务后面的任务：等它结束再开始，可以取消。 */
+export interface QueuedTask {
+  id: string
+  name: string
+  desc: string
+  /** 等谁、什么时候交来的。 */
+  state: string
 }
 
 export interface ReclaimPreview {
@@ -95,6 +110,29 @@ export function summarize(copies: QuarantinedCopy[]): QuarantineSummary {
   }
 }
 
+/**
+ * 定期检查：常驻进程按轮核对最后核对时间早于周期的副本（从来没核对过的也算），做完自动修复。
+ * 周期按存储位置自己的设置、文件系统级设置、内置默认逐层取；这里是文件系统级的。
+ */
+export interface PeriodicCheckInfo {
+  /** 文件系统级设置；没有设置（用内置默认）时为 null。 */
+  setting: CheckEvery | null
+  builtin: CheckEvery
+  /** 在线的存储位置上已经到期的副本：份数和大小，下一轮要读这么多。 */
+  dueCount: number
+  dueBytes: number
+  /** 离线的存储位置上到期的份数：这一轮跳过，上线之后再查。 */
+  offlineDueCount: number
+  /** 下一轮大约什么时候（毫秒时间戳；已经过了表示到期了，等同组的任务结束或常驻进程下一次看）；没有要定期检查的副本时为 null。 */
+  nextAt: number | null
+  /** 两轮之间至少隔多久（毫秒）。 */
+  gap: number
+  /** 正在进行的一轮：已核对的份数和总数（总数还不知道时为 0）；没有在进行的一轮时不给。 */
+  running?: { done: number; total: number }
+  /** 上一轮做完的结果（按副本计；lostObjects 按 object 计，quarantined 是隔离的份数）；没有做完过是 null。 */
+  last: { at: number; good: number; corrupt: number; missing: number; unreachable: number; lostObjects: number; quarantined: number } | null
+}
+
 /** 一个存储位置一次出现大量丢失，自动修复暂停：多半是挂载或路径出了问题。 */
 export interface RepairPause {
   location: string
@@ -127,7 +165,8 @@ export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'shorten-grace' 
 export interface TasksData {
   /** 进行中的后台任务，包括常驻进程自己发起的；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
   running?: RunningTask[]
-  queued: number
+  /** 排着的任务，先交来的在前。 */
+  queued: QueuedTask[]
   /** 现在没在做的后台任务，各一句话（例如下次什么时候做）。 */
   idle: string[]
   /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */
@@ -136,6 +175,8 @@ export interface TasksData {
   reclaim?: ReclaimPreview
   /** 上次完整性检查的结果；后端还没有时不给。 */
   check?: CheckResult
+  /** 定期检查；后端还没有时不给。 */
+  periodic?: PeriodicCheckInfo
   /** 现在被隔离、还没删除的副本（跨多次检查累积），晚隔离的在前；后端还没有时不给。可以只是其中一部分，这时要给 quarantineTotal。 */
   quarantined?: QuarantinedCopy[]
   /** 全部被隔离的副本的合计；不给时按 quarantined 算（它就是全部）。 */

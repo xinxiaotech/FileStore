@@ -2,10 +2,12 @@
 
 pub mod clock;
 pub mod data;
+pub mod events;
 pub mod locations;
 pub mod maintenance;
 pub mod meta;
 pub mod naming;
+pub mod periodic;
 pub mod placement;
 pub mod policy_preview;
 pub mod policy_store;

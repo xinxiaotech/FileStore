@@ -248,11 +248,16 @@ impl ObjectStore for ManagedStore {
         self.begin_put(len);
         let r = self.call(false, true, |s| s.put(id, data));
         self.end_put(len, &r);
+        super::meter::add(len);
         r
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        self.call(false, false, |s| s.get(id))
+        let r = self.call(false, false, |s| s.get(id));
+        if let Ok(d) = &r {
+            super::meter::add(d.len() as u64);
+        }
+        r
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {

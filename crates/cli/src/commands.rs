@@ -1,5 +1,6 @@
 //! 各条命令的执行：打开需要的部分，调用核心库，打印结果。
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,7 +26,13 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Mount { .. }
             | Command::Umount { .. }
             | Command::Mounts { .. }
-            | Command::Maintain(MaintainCommand::Tasks)
+            | Command::Maintain(
+                MaintainCommand::Tasks
+                    | MaintainCommand::Check { .. }
+                    | MaintainCommand::Reconcile { .. }
+                    | MaintainCommand::Reclaim { .. }
+                    | MaintainCommand::Compact { .. }
+            )
     ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
@@ -48,6 +55,19 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     }
     if matches!(cli.command, Command::Umount { .. } | Command::Mounts { .. }) {
         return Err("没有运行中的 serve 或 mount".into());
+    }
+    if let Command::Maintain(
+        MaintainCommand::Check { wait }
+        | MaintainCommand::Reconcile { wait }
+        | MaintainCommand::Reclaim { wait }
+        | MaintainCommand::Compact { wait },
+    ) = &cli.command
+        && wait.no_wait
+    {
+        return Err(
+            "没有运行中的 serve 或 mount：--no-wait 只在把任务交给它们时可用，这里会直接执行并等它做完"
+                .into(),
+        );
     }
     if let Command::Mount {
         auto_mount: true, ..
@@ -219,6 +239,24 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 ),
             }
         }
+        FsCommand::CheckEvery { value, builtin } => {
+            use filestore_core::periodic::{self, CheckEvery};
+            let meta = open_meta(db, true)?;
+            if let Some(v) = value {
+                periodic::set_global(&meta, Some(CheckEvery::parse(&v)?))
+                    .map_err(|e| e.to_string())?;
+            } else if builtin {
+                periodic::set_global(&meta, None).map_err(|e| e.to_string())?;
+            }
+            match periodic::global(&meta).map_err(|e| e.to_string())? {
+                Some(c) => println!("文件系统级的定期检查：{}", c.describe()),
+                None => println!(
+                    "文件系统级的定期检查：没有设置，用内置默认（{}）",
+                    periodic::BUILTIN.describe()
+                ),
+            }
+            check_cost(&meta, None)?;
+        }
         FsCommand::Policy {
             parts,
             fallback,
@@ -349,9 +387,14 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             no_fallback,
             reserve,
             inherit_reserve,
+            check_every,
+            inherit_check_every,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
             let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
+            let check_every = check_every
+                .map(|v| filestore_core::periodic::CheckEvery::parse(&v))
+                .transpose()?;
             let desired = desired
                 .map(|i| {
                     locations::parse_desired(&i)
@@ -382,7 +425,61 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if reserve.is_some() || inherit_reserve {
                 locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;
             }
+            if check_every.is_some() || inherit_check_every {
+                locations::set_check_every(&meta, &name, check_every).map_err(|e| e.to_string())?;
+                check_cost(&meta, Some(&name))?;
+            }
         }
+    }
+    Ok(())
+}
+
+/// 设置定期检查周期之后的说明：各存储位置（`only` 给了时只说这一个）现在生效的周期和按它
+/// 现在到期的副本份数、大小（下一轮要读这么多），定期检查的开销；不定期检查的说明后果。
+fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
+    use filestore_core::periodic::{self, CheckEvery};
+    let global = periodic::global(meta).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut periodic_any = false;
+    let mut off_any = false;
+    for r in locations::list(meta).map_err(|e| e.to_string())? {
+        if only.is_some_and(|n| n != r.name) {
+            continue;
+        }
+        let (every, layer) = periodic::resolve(r.check_every, global);
+        match every {
+            CheckEvery::Off => {
+                off_any = true;
+                println!("  {}：不定期检查（{}）", r.name, layer.label());
+            }
+            CheckEvery::Every(ms) => {
+                periodic_any = true;
+                let (count, bytes, _) =
+                    periodic::due_at(meta, r.id, now, ms).map_err(|e| e.to_string())?;
+                println!(
+                    "  {}：{}（{}），现在到期 {count} 份副本，共 {}",
+                    r.name,
+                    every.describe(),
+                    layer.label(),
+                    filestore_core::reserve::size_text(bytes)
+                );
+            }
+        }
+    }
+    if periodic_any {
+        println!(
+            "定期检查把到期的副本整份读出来核对（校验和是对整份数据算的）：一轮读的数据量等于到期副本的\
+             总大小，在网盘上是流量和时间；离线的存储位置上的等它上线之后再查。新写下、还没核对过的副本\
+             也算到期，大约一天内会被读回核对一次。"
+        );
+    }
+    if off_any {
+        println!(
+            "不定期检查：那里长期不读的数据坏了不会被发现，只有读到它、或者手动检查时才发现；那时如果\
+             别处的副本也坏了，就来不及修复了。"
+        );
     }
     Ok(())
 }
@@ -486,6 +583,23 @@ fn length(ms: u64) -> String {
 
 /// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
 /// 并给出记在元数据库里的上次检查。
+/// 任务的进度按什么计。
+fn unit(k: filestore_core::tasks::Kind) -> &'static str {
+    use filestore_core::tasks::Kind;
+    match k {
+        Kind::Reconcile => "个 object",
+        Kind::Reclaim => "项到期的待删除",
+        Kind::Evict => "份过期的缓存副本",
+        Kind::Check => "份副本",
+        Kind::ResumeRepair => "份暂缓修复的副本",
+        Kind::Recheck | Kind::PeriodicCheck => "份副本",
+        Kind::Compact => "个 tile",
+    }
+}
+
+/// `maintain tasks` 列出几条最近结束的任务。
+const FINISHED_SHOWN: usize = 20;
+
 pub(crate) fn print_tasks(
     tasks: Option<&filestore_core::tasks::Tasks>,
     layer: &filestore_core::data::DataLayer,
@@ -497,25 +611,61 @@ pub(crate) fn print_tasks(
         writeln!(out, "{line}").map_err(|e| e.to_string())
     };
     let now = SystemClock.now().0;
-    let name = |k: Kind, o: Origin| k.label(o);
-    let unit = |k: Kind| match k {
-        Kind::Reconcile => "个 object",
-        Kind::Reclaim => "项到期的待删除",
-        Kind::Evict => "份过期的缓存副本",
-        Kind::Check => "份副本",
-        Kind::ResumeRepair => "份暂缓修复的副本",
-        Kind::Recheck => "份副本",
+    let name = |k: Kind, o: Origin, target: &Option<String>| match target {
+        Some(t) => format!("{} {t}", k.label(o)),
+        None => k.label(o).to_string(),
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",
         Origin::Auto => "常驻进程发起",
     };
+    // 最近结束的任务：只列最近的几条，全部的在网页的任务页里。
+    let print_finished = |out: &mut dyn std::io::Write,
+                          finished: &[filestore_core::tasks::Finished]|
+     -> Result<(), Failure> {
+        if finished.is_empty() {
+            return Ok(());
+        }
+        w(out, "最近结束的（新的在前）：".into())?;
+        for f in finished.iter().rev().take(FINISHED_SHOWN) {
+            w(
+                out,
+                format!(
+                    "  [{}] {}（{}，{}结束）：{}{}",
+                    f.id,
+                    name(f.kind, f.origin, &f.target),
+                    who(f.origin),
+                    ago(now, f.finished_at_ms),
+                    if f.ok || f.interrupted {
+                        ""
+                    } else {
+                        "失败："
+                    },
+                    f.message
+                ),
+            )?;
+        }
+        if finished.len() > FINISHED_SHOWN {
+            w(
+                out,
+                format!(
+                    "  更早的 {} 条没有列出（网页的任务页里有）。",
+                    finished.len() - FINISHED_SHOWN
+                ),
+            )?;
+        }
+        Ok(())
+    };
     match tasks {
-        None => w(
-            out,
-            "没有运行中的 serve 或 mount：后台任务只在它们运行时进行，记录也只在它们的内存里。"
-                .into(),
-        )?,
+        None => {
+            w(
+                out,
+                "没有运行中的 serve 或 mount：后台任务只在它们运行时进行。".into(),
+            )?;
+            let finished =
+                filestore_core::tasks::Tasks::recorded(meta).map_err(|e| e.to_string())?;
+            print_finished(out, &finished)?;
+        }
         Some(tasks) => {
             let running = tasks.running();
             if running.is_empty() {
@@ -533,14 +683,34 @@ pub(crate) fn print_tasks(
                         format!(
                             "  [{}] {}（{}，{}开始）：{progress}{}",
                             t.id,
-                            name(t.kind, t.origin),
+                            name(t.kind, t.origin, &t.target),
                             who(t.origin),
                             ago(now, t.started_at_ms),
                             if t.cancelling() {
                                 "，正在取消"
+                            } else if t.paused() && t.pause_reached() {
+                                "，已暂停（停在两份之间）"
+                            } else if t.paused() {
+                                "，正在暂停（手上这一份做完就停）"
                             } else {
                                 ""
                             }
+                        ),
+                    )?;
+                }
+            }
+            let queued = tasks.queued();
+            if !queued.is_empty() {
+                w(out, "排着的（先交来的在前）：".into())?;
+                for q in &queued {
+                    w(
+                        out,
+                        format!(
+                            "  [{}] {}（{}，{}交来）：等同组的任务结束",
+                            q.id,
+                            name(q.kind, q.origin, &q.target),
+                            who(q.origin),
+                            ago(now, q.queued_at_ms)
                         ),
                     )?;
                 }
@@ -553,37 +723,30 @@ pub(crate) fn print_tasks(
                         "正在做".to_string()
                     } else if s.next_at_ms > now {
                         format!("下次约 {}后", length(s.next_at_ms - now))
+                    } else if s.kind == Kind::PeriodicCheck {
+                        // 到期之后要等常驻进程下一次查看，被同组的任务挡着，不只是同种。
+                        "已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）"
+                            .into()
                     } else {
                         "等同种任务结束后就做".into()
                     };
+                    let every = if s.kind == Kind::PeriodicCheck {
+                        // 各存储位置可以另设周期；两轮之间至少隔一天。
+                        format!(
+                            "按各存储位置的周期（文件系统级的是{}），到期的副本一轮查完",
+                            filestore_core::periodic::CheckEvery::from_api_ms(s.every_ms)
+                                .describe()
+                        )
+                    } else {
+                        format!("每 {}一次", length(s.every_ms))
+                    };
                     w(
                         out,
-                        format!(
-                            "  {}：每 {}一次，{next}",
-                            name(s.kind, Origin::Auto),
-                            length(s.every_ms)
-                        ),
+                        format!("  {}：{every}，{next}", name(s.kind, Origin::Auto, &None)),
                     )?;
                 }
             }
-            let finished = tasks.finished();
-            if !finished.is_empty() {
-                w(out, "最近结束的（新的在前）：".into())?;
-                for f in finished.iter().rev() {
-                    w(
-                        out,
-                        format!(
-                            "  [{}] {}（{}，{}结束）：{}{}",
-                            f.id,
-                            name(f.kind, f.origin),
-                            who(f.origin),
-                            ago(now, f.finished_at_ms),
-                            if f.ok { "" } else { "失败：" },
-                            f.message
-                        ),
-                    )?;
-                }
-            }
+            print_finished(out, &tasks.finished())?;
         }
     }
     let names: std::collections::HashMap<_, _> = locations::list(meta)
@@ -725,69 +888,23 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 }
             }
         }
-        MaintainCommand::Reclaim => {
+        MaintainCommand::Reclaim { .. } => {
             let layer = open_layer(db, Need::Data)?;
             let n = layer.reclaim().map_err(|e| e.to_string())?;
             println!("已回收 {n} 个 object");
         }
-        MaintainCommand::Check => {
+        MaintainCommand::Check { .. } => {
             let o = open_all(db, Need::Data)?;
-            let names: std::collections::HashMap<_, _> = locations::list(&o.meta)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|l| (l.id, l.name))
-                .collect();
             let r = o.layer.check().map_err(|e| e.to_string())?;
-            println!(
-                "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
-                r.checked,
-                r.missing.len(),
-                r.corrupt.len(),
-                r.unreachable,
-                r.lost.len(),
-                r.repaired
-            );
-            for (o, l) in r.missing.iter().chain(r.corrupt.iter()) {
-                println!("  有问题的副本：object {o} 存储位置 {l}");
-            }
-            for o in &r.lost {
-                println!("  已丢失：object {o}");
-            }
-            if r.repaired > 0 {
-                println!(
-                    "已隔离的副本不再算数，接着调和从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除"
-                );
-            }
-            if r.restored > 0 {
-                println!(
-                    "{} 份被隔离的副本又通过了核对，已恢复成算数的副本；多出来的副本由调和移除",
-                    r.restored
-                );
-            }
-            for p in o.layer.repair_pauses().map_err(|e| e.to_string())? {
-                let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
-                println!(
-                    "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
-                     这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查；\
-                     确认真的丢了，用 maintain resume-repair {name} 照常修复",
-                    p.missing, p.corrupt
-                );
-            }
+            let mut out = std::io::stdout().lock();
+            write_check_report(&mut out, &o.layer, &o.meta, &r)?;
             // 修复改动了副本表：马上调和，补齐被隔离的、移除恢复之后多出来的。
             if r.changed_replicas() {
                 let c = o.layer.reconcile().map_err(|e| e.to_string())?;
-                println!(
-                    "调和：检查 {} 个 object，复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
-                    c.checked,
-                    c.copied,
-                    c.removed,
-                    c.unsatisfied,
-                    c.failed,
-                    c.protected_note()
-                );
+                writeln!(out, "调和：{}", reconcile_line(&c)).map_err(|e| e.to_string())?;
             }
             if !r.lost.is_empty() {
-                return Err("有 object 的所有副本都已丢失".into());
+                return Err(LOST.into());
             }
         }
         MaintainCommand::Quarantine(c) => quarantine(db, c)?,
@@ -828,18 +945,204 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 );
             }
         }
-        MaintainCommand::Reconcile => {
+        MaintainCommand::Compact { .. } => {
+            let layer = open_layer(db, Need::Data)?;
+            let r = layer
+                .compact_all_with(&mut |_, _| true)
+                .map_err(|e| e.to_string())?;
+            println!("{}", filestore_core::tasks::Report::Compact(r).message());
+        }
+        MaintainCommand::Reconcile { .. } => {
             let layer = open_layer(db, Need::Data)?;
             let r = layer.reconcile().map_err(|e| e.to_string())?;
-            println!(
-                "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
-                r.checked,
-                r.copied,
-                r.removed,
-                r.unsatisfied,
-                r.failed,
-                r.protected_note()
-            );
+            println!("{}", reconcile_line(&r));
+        }
+    }
+    Ok(())
+}
+
+/// 检查发现有 object 没有好副本时命令的失败说明。
+const LOST: &str = "有 object 的所有副本都已丢失";
+
+/// 一次调和的结果的一句话。
+fn reconcile_line(r: &filestore_core::data::ReconcileReport) -> String {
+    format!(
+        "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
+        r.checked,
+        r.copied,
+        r.removed,
+        r.unsatisfied,
+        r.failed,
+        r.protected_note()
+    )
+}
+
+/// 一次检查的结果：数量、有问题的副本和丢失的 object、隔离和恢复了什么，以及暂停了自动修复的
+/// 存储位置。直接执行和交给常驻进程执行的都这样写。
+fn write_check_report(
+    out: &mut dyn std::io::Write,
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    r: &filestore_core::data::CheckReport,
+) -> Result<(), Failure> {
+    let names: std::collections::HashMap<_, _> = locations::list(meta)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|l| (l.id, l.name))
+        .collect();
+    let mut lines = vec![format!(
+        "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
+        r.checked,
+        r.missing.len(),
+        r.corrupt.len(),
+        r.unreachable,
+        r.lost.len(),
+        r.repaired
+    )];
+    for (o, l) in r.missing.iter().chain(r.corrupt.iter()) {
+        lines.push(format!("  有问题的副本：object {o} 存储位置 {l}"));
+    }
+    for o in &r.lost {
+        lines.push(format!("  已丢失：object {o}"));
+    }
+    if r.repaired > 0 {
+        lines.push(
+            "已隔离的副本不再算数，接着调和从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除".into(),
+        );
+    }
+    if r.restored > 0 {
+        lines.push(format!(
+            "{} 份被隔离的副本又通过了核对，已恢复成算数的副本；多出来的副本由调和移除",
+            r.restored
+        ));
+    }
+    for p in layer.repair_pauses().map_err(|e| e.to_string())? {
+        let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
+        lines.push(format!(
+            "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
+             这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查；\
+             确认真的丢了，用 maintain resume-repair {name} 照常修复",
+            p.missing, p.corrupt
+        ));
+    }
+    for l in lines {
+        writeln!(out, "{l}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 常驻进程收到转来的 `maintain check|reconcile|reclaim`：作为手动开始的后台任务交给登记处
+/// （同组的任务在进行时排在后面），结果同样记进后台事件。`no_wait` 时说明交出去了就返回；
+/// 否则等它做完，最多每两秒写一行进度，做完写出结果。命令行那一侧不再等（连接断了）时这边
+/// 也不再等，任务照常做完。任务失败、被取消或被中断，或者检查发现有 object 没有好副本时，
+/// 命令失败。
+pub(crate) fn run_in_daemon(
+    tasks: &filestore_core::tasks::Tasks,
+    layer: &Arc<filestore_core::data::DataLayer>,
+    meta: &Meta,
+    events: &Arc<filestore_core::events::Events>,
+    kind: filestore_core::tasks::Kind,
+    no_wait: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    use filestore_core::tasks::{Origin, Report, Status, execute};
+    let label = kind.label(Origin::Manual);
+    let report: Arc<std::sync::Mutex<Option<Report>>> = Default::default();
+    let s = {
+        let (layer, events, report) = (layer.clone(), events.clone(), report.clone());
+        tasks.submit(
+            kind,
+            Origin::Manual,
+            None,
+            Box::new(move |task| {
+                let result = execute(&layer, kind, &mut |done, total| task.progress(done, total));
+                events.push(match &result {
+                    Ok(r) => r.message(),
+                    Err(e) => format!("{label}失败：{e}"),
+                });
+                if let Ok(r) = &result {
+                    *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+                }
+                result
+            }),
+        )
+    };
+    let state = if s.merged {
+        "已经有一次一样的排着，并进那一次"
+    } else if s.queued {
+        "排在同组的任务后面，等它结束后开始"
+    } else {
+        "已经开始"
+    };
+    // 写不出去：命令行那一侧不等了（比如按了 Ctrl-C）。任务照常做完。
+    let gone = |e: std::io::Error| e.to_string();
+    if no_wait {
+        writeln!(
+            out,
+            "{label}已交给常驻进程（任务 {}），{state}。进度和结果用 maintain tasks 或网页的任务页查看",
+            s.id
+        )
+        .map_err(gone)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{label}（任务 {}）{state}。按 Ctrl-C 只是不再等，任务在常驻进程里照常做完",
+        s.id
+    )
+    .map_err(gone)?;
+    out.flush().map_err(gone)?;
+    let mut last = String::new();
+    let mut queued_said = s.queued;
+    let finished = loop {
+        let line = match tasks.wait(s.id, std::time::Duration::from_secs(2)) {
+            Status::Finished(f) => break f,
+            Status::Unknown => return Err("任务的记录已经不在了".into()),
+            Status::Queued(_) if queued_said => continue,
+            Status::Queued(_) => {
+                queued_said = true;
+                "排队：等同组的任务结束".to_string()
+            }
+            Status::Running(t) if t.total() > 0 => format!(
+                "已处理 {} / {} {}（{}%）",
+                t.done(),
+                t.total(),
+                unit(kind),
+                t.done() * 100 / t.total()
+            ),
+            Status::Running(_) => "进行中".to_string(),
+        };
+        if line != last {
+            writeln!(out, "  {line}").map_err(gone)?;
+            out.flush().map_err(gone)?;
+            last = line;
+        }
+    };
+    if finished.interrupted || !finished.ok || finished.cancelled {
+        return Err(if finished.ok {
+            format!("{label}：{}", finished.message)
+        } else {
+            format!("{label}失败：{}", finished.message)
+        });
+    }
+    // 并进了别人交的那一次时，拿不到详细的结果，只有一句话；失败与否看那个任务的记录。
+    let report = report.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match report {
+        Some(Report::Check(r)) => {
+            write_check_report(out, layer, meta, &r)?;
+            if !r.lost.is_empty() {
+                return Err(LOST.into());
+            }
+        }
+        Some(Report::Reconcile(r)) => writeln!(out, "{}", reconcile_line(&r)).map_err(gone)?,
+        Some(Report::Reclaim(r)) => {
+            writeln!(out, "已回收 {} 个 object", r.removed).map_err(gone)?
+        }
+        _ => {
+            writeln!(out, "{}", finished.message).map_err(gone)?;
+            if finished.lost > 0 {
+                return Err(LOST.into());
+            }
         }
     }
     Ok(())

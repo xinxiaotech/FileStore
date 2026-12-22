@@ -98,15 +98,28 @@ impl DataLayer {
     /// 缓存副本被淘汰、副本被排空或整理换掉的，读的时候已经没有文件，不能算丢失，否则会
     /// 让存储位置误判为大量丢失，object 误判为丢失。
     ///
-    /// 和别的修复错开：等它们做完才开始。等完之后 `cancelled` 返回真（等的时候被取消了）时
-    /// 不修复，返回 `None`。
+    /// 和别的修复错开：等它们做完才开始。等的时候和等完之后 `cancelled` 返回真（被取消了）时
+    /// 不再等、不修复，返回 `None`。
     pub(super) fn settle(
         &self,
         found: Vec<Found>,
         scope: Scope,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Settled>, DataError> {
-        let _one_at_a_time = self.repair_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // 别的修复（照常修复可能暂停着、等着限速）不知道要多久：等的时候每隔一会儿看一次
+        // 有没有被取消，被取消就不等了。
+        let _one_at_a_time = loop {
+            match self.repair_lock.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        };
         if cancelled() {
             return Ok(None);
         }
