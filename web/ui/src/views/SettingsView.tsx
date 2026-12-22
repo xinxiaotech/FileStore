@@ -295,7 +295,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
           <button type="button" className="btn" onClick={onSettings}>修改间隔和保留份数</button>
         </div>
         <Note kind="info">
-          元数据库丢失时，在任一台机器上用命令行从存储位置的目录恢复：<span className="mono">filestore --db 新的元数据库路径 metadata recover --from 存储位置的目录</span>（可以给几个 --from）。它找出这个文件系统最新的、核对通过的快照写成新的元数据库；快照之后的改动会丢失。文件系统 id：<span className="mono">{p.fsId}</span>
+          元数据库丢失时，在任一台机器上用命令行从存储位置的目录恢复：<span className="mono">filestore --db 新的元数据库路径 metadata recover --from 存储位置的目录</span>（可以给几个 --from）。它找出这个文件系统最新的、核对通过的快照写成新的元数据库。会丢失的：快照之后写入的数据、之后删除的文件的内容，以及之后被整理过的部分（反复小块改写的文件，内容没变也算）。文件系统 id：<span className="mono">{p.fsId}</span>
         </Note>
       </div>
     </Card>
@@ -343,7 +343,7 @@ export function SnapshotSettingsDialog(p: {
       {!everyBuiltin && (
         <>
           <Check label="不定期做（只在手动时做）" hint="元数据库丢失时只能恢复到最近一次手动做的快照。" checked={off} onChange={setOff} />
-          {!off && <Field label="每隔几小时做一次" value={hours} onChange={setHours} hint="至少 1 小时。从上一份成功的快照算起；快照之后的改动在恢复时会丢失。" />}
+          {!off && <Field label="每隔几小时做一次" value={hours} onChange={setHours} hint="至少 1 小时。从上一份成功的快照算起。隔得越久，恢复时丢失得越多：快照之后写入的、删除的、被整理过的数据都读不出来。" />}
           {hoursBad && <Note kind="bad">间隔要写成至少 1 的整数（小时）。</Note>}
         </>
       )}
