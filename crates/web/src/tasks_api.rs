@@ -98,17 +98,15 @@ pub(crate) fn pause_all(svc: &Services, req: &Request) -> R {
     Ok(ok())
 }
 
-/// 设置一种任务的限速：`bytes` 是每秒最多读写的字节数，0 或不给是不限。记在文件系统的设置里，
-/// 进行中的这种任务马上按它限速。回收和淘汰缓存只删东西，不能限速。
+/// 设置一种任务的限速：`bytes` 是每秒最多读写的字节数，0 是不限；不给 `bytes` 的请求拒绝
+/// （和保留空间的接口一样，免得漏了参数被当成不限）。记在文件系统的设置里，进行中的这种任务
+/// 马上按它限速。回收和淘汰缓存只删东西，不能限速。
 pub(crate) fn limit(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let kind = Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))?;
-    let bytes = match req.query.get("bytes").filter(|v| !v.is_empty()) {
-        Some(v) => v
-            .parse::<u64>()
-            .map_err(|_| bad("bytes 要是非负整数（每秒字节数）"))?,
-        None => 0,
-    };
+    let bytes = param(req, "bytes")?
+        .parse::<u64>()
+        .map_err(|_| bad("bytes 要是非负整数（每秒字节数，0 是不限）"))?;
     svc.tasks
         .set_limit(kind, Some(bytes).filter(|&b| b > 0))
         .map_err(|e| match e {

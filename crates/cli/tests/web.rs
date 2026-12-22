@@ -658,6 +658,17 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     assert_eq!(post("/api/tasks/limit?task=reclaim&bytes=1000"), 400);
     assert_eq!(post("/api/tasks/limit?task=check&bytes=x"), 400);
+    assert_eq!(
+        post("/api/tasks/limit?task=check"),
+        400,
+        "不给 bytes 的拒绝"
+    );
+    assert_eq!(post("/api/tasks/limit?task=check&bytes="), 400);
+    assert!(
+        tasks().contains("\"limits\":[{\"task\":\"check\",\"bytes_per_sec\":1000}]"),
+        "拒绝的请求不改限速：{}",
+        tasks()
+    );
     assert_eq!(post("/api/tasks/limit?task=check&bytes=0"), 200);
     assert!(tasks().contains("\"limits\":[]"), "{}", tasks());
     assert_eq!(post(&format!("/api/tasks/pause?id={check}&paused=1")), 404);
