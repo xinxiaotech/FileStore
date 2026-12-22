@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { errorText } from '../api'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
-import { backupMetadata, setFsName, stopDaemon, verifyMetadata } from '../api/settings'
+import { backupMetadata, getSnapshots, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
+import { startTask, startedHere } from '../api/tasks'
 import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
@@ -10,7 +11,7 @@ import { size } from '../format'
 import { useLoad } from '../hooks'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
 import { reserveText } from '../model/units'
-import { BackupDialog, FsNameDialog, SettingsView, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
+import { BackupDialog, FsNameDialog, SettingsView, SnapshotSettingsDialog, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
 
 /** 路径所在的目录（带结尾的分隔符）和文件名；Windows 的反斜杠也认。 */
 function splitPath(path: string): [string, string] {
@@ -25,7 +26,7 @@ function stamp(ms: number): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
-type Open = 'webdav' | 'name' | 'backup' | 'stop'
+type Open = 'webdav' | 'name' | 'backup' | 'stop' | 'snapshot'
 
 export function SettingsPage() {
   const { status: s, now, notify, reload } = useApp()
@@ -76,6 +77,22 @@ export function SettingsPage() {
       )
       .finally(() => setBusy(false))
   }
+  // 元数据库快照：在这一页时隔几秒刷新一次，看得到正在做和做完的结果。
+  const snapshots = useLoad(getSnapshots, [], 5000)
+  const snapshotNow = () => {
+    if (busy) return
+    setBusy(true)
+    startTask('snapshot')
+      .then(
+        (r) => {
+          startedHere.add(r.id)
+          notify('ok', r.queued ? '元数据库快照排在正在做的那一次后面。' : '开始做元数据库快照，结果在这里和任务页查看。')
+          void snapshots.reload()
+        },
+        (e: unknown) => notify('bad', `没能开始元数据库快照：${errorText(e)}`),
+      )
+      .finally(() => setBusy(false))
+  }
   const data: SettingsData = {
     fs: {
       name: s.name,
@@ -91,6 +108,7 @@ export function SettingsPage() {
       integrity: dbCheckText(s.dbCheck, now),
       backup: s.backup,
     },
+    snapshot: snapshots.data ? snapshots.data.info : snapshots.error ? { error: snapshots.error } : undefined,
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
     defaults: saved,
     defaultsError: fsReserve.error,
@@ -129,6 +147,8 @@ export function SettingsPage() {
         onSetAuth={() => notImplemented(s.auth ? '在网页上修改登录' : '在网页上设置登录', { reason: '登录由启动服务时的环境变量决定，不保存在元数据库里。', alternative: '设置环境变量 FILESTORE_AUTH=用户名:密码 后重新启动服务。' })}
         onStop={() => (s.canStop ? show('stop') : notImplemented('在网页上停止这个进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' }))}
         onWebdavHelp={() => show('webdav')}
+        onSnapshotNow={snapshotNow}
+        onSnapshotSettings={() => show('snapshot')}
         defaults={defaults}
         onDefaults={setEditing}
         onSave={saveDefaults}
@@ -141,6 +161,16 @@ export function SettingsPage() {
           )}
           {open === 'backup' && (
             <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={busy} error={error} onCancel={() => show(undefined)} onBackup={(path) => run(backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
+          )}
+          {open === 'snapshot' && snapshots.data && (
+            <SnapshotSettingsDialog
+              snapshot={snapshots.data.info}
+              builtin={snapshots.data.builtin}
+              busy={busy}
+              error={error}
+              onCancel={() => show(undefined)}
+              onSave={(v) => run(setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存没有成功')}
+            />
           )}
           {open === 'stop' && (
             <StopDialog host={s.host} mountCount={s.mountCount} busy={busy} onCancel={() => show(undefined)} onStop={() => run(stopDaemon(), '常驻进程正在停止。', '停止失败')} />

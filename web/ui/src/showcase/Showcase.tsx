@@ -6,9 +6,9 @@ import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
-import { settingsData, settingsRemote, settingsUnnamed } from '../fixtures/settings'
+import { settingsData, settingsRemote, settingsUnnamed, snapshotInfo } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
-import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog } from '../views/SettingsView'
+import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog, SnapshotSettingsDialog } from '../views/SettingsView'
 import { periodicOff, periodicRunning, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
 import { CheckEveryDialog, EditLocationTagsDialog, RenameLocationDialog, ForceRemoveDialog, AddLocationDialog, NameTagsDialog, DrainDialog, EnablePreviewDialog, NeedsActionDialog, OnlineRejectedDialog, RemoveDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
 import { ApplyRulesStory, CreateStory, FileDetailStory, FileVerifyStory, FilesStory, FilesSummaryStory, LocationsStory, MountsStory, MoveStory, OverviewStory, PolicyStory, SettingsStory, ShellStory, TasksStory } from './stories'
@@ -205,12 +205,15 @@ const stories: Story[] = [
   { id: 'dlg-unmount-auto', group: '挂载 · 对话框', title: '卸载一个自动挂载的挂载', desc: '卸载之后它的自动挂载记录一起去掉，常驻进程下次启动时不再挂它。', bare: true, el: <UnmountDialog mountpoint="/mnt/filestore" host="nas-home" autoMount onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-mount-mkdir', group: '挂载 · 对话框', title: '选挂载点时新建目录', desc: '建在服务器上正在浏览的目录里；名字为空、含分隔符、和已有的重名时不能新建。', bare: true, el: <NewMountDirDialog host="nas-home" parent="/mnt" siblings={['filestore', 'build', 'archive', 'backup-old']} onCancel={noop} onCreate={noop} /> },
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
-  { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址', desc: '', el: <SettingsStory data={settingsRemote} /> },
+  { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址；上一次快照没放成', desc: '元数据库快照一份也没放成时标红并写出各存储位置的原因，最近一次成功的时间照写。', el: <SettingsStory data={settingsRemote} /> },
+  { id: 'set-snapshot-running', group: '设置', title: '元数据库快照正在做', desc: '按钮不能再点。', el: <SettingsStory data={{ ...settingsData, snapshot: { ...snapshotInfo, running: true } }} /> },
+  { id: 'set-snapshot-unread', group: '设置', title: '读不到元数据库快照的情况', desc: '', el: <SettingsStory data={{ ...settingsData, snapshot: { error: '连不上常驻进程' } }} /> },
   { id: 'set-defaults-unread', group: '设置', title: '读不到文件系统级设置', desc: '卡片上说明读不到和原因，不标“未实现”。', el: <SettingsStory data={{ ...settingsData, defaults: undefined, defaultsError: '连不上常驻进程' }} /> },
-  { id: 'set-unnamed', group: '设置', title: '没有起名字、从未备份', desc: '名称处写“（没有起名字）”；所有者写成 UID:GID。', el: <SettingsStory data={settingsUnnamed} /> },
+  { id: 'set-unnamed', group: '设置', title: '没有起名字、从未备份、没做过快照', desc: '名称处写“（没有起名字）”；所有者写成 UID:GID。快照设成了不定期做。', el: <SettingsStory data={settingsUnnamed} /> },
   { id: 'dlg-webdav', group: '设置 · 对话框', title: 'WebDAV 使用说明', desc: '地址、登录用哪一组、由启动参数决定。', bare: true, el: <WebdavHelpDialog address="http://127.0.0.1:8080/dav/" enabled auth={false} onClose={noop} /> },
   { id: 'dlg-webdav-off', group: '设置 · 对话框', title: 'WebDAV 使用说明（没有开启）', desc: '说明怎么开启。', bare: true, el: <WebdavHelpDialog address="https://nas.example/dav/" enabled={false} auth onClose={noop} /> },
   { id: 'dlg-fs-name', group: '设置 · 对话框', title: '给文件系统改名', desc: '名称只用来显示；没改动时不能保存，留空是去掉名字。', bare: true, el: <FsNameDialog name="家里的文件" onCancel={noop} onSave={noop} /> },
+  { id: 'dlg-snapshot-settings', group: '设置 · 对话框', title: '元数据库快照的设置', desc: '间隔按小时填，可以不定期做；保留份数 1 到 1000；都可以改回内置默认。', bare: true, el: <SnapshotSettingsDialog snapshot={{ ...snapshotInfo, everyBuiltin: false, every: 12 * 3600_000 }} builtin={{ every: 6 * 3600_000, keep: 8 }} onCancel={noop} onSave={noop} /> },
   { id: 'dlg-backup', group: '设置 · 对话框', title: '备份元数据库', desc: '先填好上次备份所在的目录和一个带时间的文件名。', bare: true, el: <BackupDialog host="nas" suggested="/mnt/backup/fs.db.backup-20261005-093000" onCancel={noop} onBackup={noop} /> },
   { id: 'dlg-backup-first', group: '设置 · 对话框', title: '备份元数据库（第一次，目标已存在）', desc: '没有备份过时先填元数据库旁边，并提醒换到别的盘；目标文件已经存在时不覆盖，原因留在对话框里。', bare: true, el: <BackupDialog host="nas" suggested="/home/user/.local/share/filestore/fs.db.backup-20261005-093000" besideDb error="备份失败：/home/user/.local/share/filestore/fs.db.backup-20261005-093000 已存在，不覆盖；换一个文件名" onCancel={noop} onBackup={noop} /> },
   { id: 'dlg-stop', group: '设置 · 对话框', title: '停止常驻进程', desc: '说明停止之后什么不能用、要到哪台机器上重新启动。', bare: true, el: <StopDialog host="nas" mountCount={2} onCancel={noop} onStop={noop} /> },

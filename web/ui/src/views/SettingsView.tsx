@@ -1,5 +1,5 @@
-import { date, size, span } from '../format'
-import type { SettingsData, SettingsDefaults } from '../model/settings'
+import { date, dateTime, size, span } from '../format'
+import type { SettingsData, SettingsDefaults, SnapshotInfo } from '../model/settings'
 import { reserveText } from '../model/units'
 import { useState } from 'react'
 import { Card, Check, Chip, Dialog, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
@@ -15,6 +15,10 @@ export interface SettingsViewProps {
   onSetAuth: () => void
   onStop: () => void
   onWebdavHelp: () => void
+  /** 现在做一份元数据库快照。 */
+  onSnapshotNow: () => void
+  /** 改快照的间隔和保留份数。 */
+  onSnapshotSettings: () => void
   /** 正在编辑的文件系统级设置，开始时等于 data.defaults；data.defaults 没有时不用给。 */
   defaults?: SettingsDefaults
   onDefaults: (d: SettingsDefaults) => void
@@ -22,7 +26,7 @@ export interface SettingsViewProps {
   onSave: () => void
 }
 
-export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const m = d.metadata
   const todo = <Pending state="未实现" />
@@ -54,18 +58,15 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                   ['上次备份', !m.backup ? todo : m.backup.last == null ? <Chip kind="bad" key="b">从未备份</Chip> : <span key="b"><Chip kind={now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
                 ]}
               />
-              <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里，请定期备份，并把备份放到别处。</Note>
+              <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里：常驻进程会定期把快照放到各存储位置（见下面的“元数据库快照”），另外也可以备份到别处。</Note>
               <div className="row">
                 <button type="button" className="btn primary" onClick={onBackup}>立即备份</button>
                 <button type="button" className="btn" onClick={onVerify}>检查元数据库</button>
                 <button type="button" className="btn" onClick={onRestore}>从备份恢复</button>
               </div>
-              <div className="sep stack" style={{ gap: 8 }}>
-                <div className="row" style={{ justifyContent: 'space-between' }}><span>定期备份（每天）</span><Pending state="待设计" /></div>
-                <div className="row" style={{ justifyContent: 'space-between' }}><span>备份到存储位置，并能在元数据库丢失后找到</span><Pending state="待设计" /></div>
-              </div>
             </div>
           </Card>
+          <SnapshotCard snapshot={d.snapshot} now={now} onNow={onSnapshotNow} onSettings={onSnapshotSettings} />
           <Card title="多机访问" right={<Pending state="待决定">是否做</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">让别的机器上的程序（如容器平台的节点）通过薄客户端使用同一个文件系统。存储位置仍只被这台机器接入。</span>
@@ -213,6 +214,143 @@ export function StopDialog(p: { host: string; mountCount: number; busy?: boolean
     >
       <div>它会先把还没写完的数据写完{p.mountCount > 0 ? `、卸载 ${p.mountCount} 个挂载` : ''}，再退出。文件和存储位置里的数据不受影响。</div>
       <Note kind="warn">停止之后这个网页、WebDAV 和挂载都不能用了，后台的补齐和回收也停下。要再用，得到 <b>{p.host}</b> 上重新启动服务（<span className="mono">filestore serve</span> 或 <span className="mono">filestore mount</span>）；网页上没法启动它。</Note>
+    </Dialog>
+  )
+}
+
+/** 元数据库快照的卡片：设置、最近一次的结果、各存储位置上的快照、怎样恢复。 */
+function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: SettingsData['snapshot']; now: number; onNow: () => void; onSettings: () => void }) {
+  if (!p) {
+    return (
+      <Card title="元数据库快照" right={<Pending state="未实现" />}>
+        <span className="muted">定期把元数据库的快照放到各存储位置，元数据库丢失后从那里恢复。</span>
+      </Card>
+    )
+  }
+  if ('error' in p) {
+    return (
+      <Card title="元数据库快照">
+        <Note kind="bad">读不到元数据库快照的情况：{p.error}。刷新页面再试。</Note>
+      </Card>
+    )
+  }
+  const last = p.last
+  const ago = (t: number) => `${span(Math.max(0, now - t))}前`
+  const builtin = (b: boolean) => (b ? <span className="muted">（内置默认）</span> : null)
+  const lastText = !last ? (
+    <Chip kind="bad">还没有做过</Chip>
+  ) : last.written.length > 0 ? (
+    <span>
+      <Chip kind={last.failed.length > 0 || last.cancelled ? 'warn' : 'ok'}>{ago(last.at)}</Chip> {last.cancelled ? '已取消，' : ''}放到了 {last.written.join('、')}（{size(last.size)}）
+    </span>
+  ) : (
+    <span>
+      <Chip kind="bad">{ago(last.at)}，没有放成</Chip>
+    </span>
+  )
+  return (
+    <Card title="元数据库快照" right={p.running ? <Chip kind="info">正在做</Chip> : null}>
+      <div className="stack" style={{ gap: 12 }}>
+        <span className="muted">常驻进程定期取一份元数据库的一致快照，放到每个能接收新数据的存储位置（只读、排空中、离线、触到保留空间的不放），读回核对，每个存储位置留最新的几份。</span>
+        <Kv
+          label={110}
+          rows={[
+            ['间隔', <span key="e">{p.every == null ? '不定期做（只在手动时做）' : `每 ${span(p.every)}`}{builtin(p.everyBuiltin)}</span>],
+            ['保留', <span key="k">每个存储位置留最新的 {p.keep} 份{builtin(p.keepBuiltin)}</span>],
+            ['最近一次', lastText],
+            ['最近一次成功', p.lastOk == null ? <Chip kind="bad" key="o">没有</Chip> : `${dateTime(p.lastOk)}（${ago(p.lastOk)}）`],
+            ['下一次', p.running ? '正在做' : p.next == null ? '不定期做' : p.next <= now ? '已经到期，等常驻进程开始' : `${dateTime(p.next)}（${span(p.next - now)}后）`],
+          ]}
+        />
+        {last && last.error && <Note kind="bad">上一次快照没有取成：{last.error}</Note>}
+        {last && !last.error && last.written.length === 0 && !last.cancelled && <Note kind="bad">上一次快照一份也没有放成，过一会儿会再试。请看下面的原因：要有至少一个启用、在线、空间够的存储位置。</Note>}
+        {last && last.failed.length > 0 && (
+          <Note kind={last.written.length > 0 ? 'warn' : 'bad'}>
+            没放成：{last.failed.map((f) => `${f.location}（${f.reason}）`).join('；')}
+          </Note>
+        )}
+        {last && last.skipped.length > 0 && <span className="muted">这次跳过：{last.skipped.map((f) => `${f.location}（${f.reason}）`).join('；')}</span>}
+        {p.locations.length > 0 && (
+          <table style={{ minWidth: 0 }}>
+            <thead><tr><th>存储位置</th><th>快照</th><th>最新的一份</th></tr></thead>
+            <tbody>
+              {p.locations.map((l) => (
+                <tr key={l.location}>
+                  <td>{l.location}</td>
+                  {l.error != null ? (
+                    <td colSpan={2} className="muted">读不出：{l.error}</td>
+                  ) : (
+                    <>
+                      <td>{l.count > 0 ? `${l.count} 份` : <span className="muted">没有</span>}</td>
+                      <td>{l.newest == null ? '—' : `${dateTime(l.newest)}（${ago(l.newest)}）`}</td>
+                    </>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        <div className="row">
+          <button type="button" className="btn primary" disabled={p.running} onClick={onNow}>{p.running ? '正在做快照…' : '现在做一份快照'}</button>
+          <button type="button" className="btn" onClick={onSettings}>修改间隔和保留份数</button>
+        </div>
+        <Note kind="info">
+          元数据库丢失时，在任一台机器上用命令行从存储位置的目录恢复：<span className="mono">filestore --db 新的元数据库路径 metadata recover --from 存储位置的目录</span>（可以给几个 --from）。它找出这个文件系统最新的、核对通过的快照写成新的元数据库；快照之后的改动会丢失。文件系统 id：<span className="mono">{p.fsId}</span>
+        </Note>
+      </div>
+    </Card>
+  )
+}
+
+/** 改快照的间隔（按小时填，或不定期做）和每个存储位置留几份；“用内置默认”去掉文件系统级的设置。 */
+export function SnapshotSettingsDialog(p: {
+  snapshot: SnapshotInfo
+  /** 内置默认的间隔（毫秒）和份数，说明里用。 */
+  builtin: { every: number; keep: number }
+  busy?: boolean
+  error?: string
+  onCancel: () => void
+  onSave: (v: { every: number | null | 'builtin'; keep: number | 'builtin' }) => void
+}) {
+  const s = p.snapshot
+  const [everyBuiltin, setEveryBuiltin] = useState(s.everyBuiltin)
+  const [off, setOff] = useState(s.every == null)
+  const [hours, setHours] = useState(String(s.every == null ? 6 : Math.round(s.every / 3600_000)))
+  const [keepBuiltin, setKeepBuiltin] = useState(s.keepBuiltin)
+  const [keep, setKeep] = useState(String(s.keep))
+  const h = Number(hours)
+  const k = Number(keep)
+  const hoursBad = !everyBuiltin && !off && !(Number.isInteger(h) && h >= 1)
+  const keepBad = !keepBuiltin && !(Number.isInteger(k) && k >= 1 && k <= 1000)
+  return (
+    <Dialog
+      title="元数据库快照的设置"
+      foot={
+        <>
+          <button type="button" className="btn" onClick={p.onCancel}>取消</button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={p.busy || hoursBad || keepBad}
+            onClick={() => p.onSave({ every: everyBuiltin ? 'builtin' : off ? null : h * 3600_000, keep: keepBuiltin ? 'builtin' : k })}
+          >
+            {p.busy ? '正在保存…' : '保存'}
+          </button>
+        </>
+      }
+    >
+      <Check label={`间隔用内置默认（每 ${span(p.builtin.every)}）`} checked={everyBuiltin} onChange={setEveryBuiltin} />
+      {!everyBuiltin && (
+        <>
+          <Check label="不定期做（只在手动时做）" hint="元数据库丢失时只能恢复到最近一次手动做的快照。" checked={off} onChange={setOff} />
+          {!off && <Field label="每隔几小时做一次" value={hours} onChange={setHours} hint="至少 1 小时。从上一份成功的快照算起；快照之后的改动在恢复时会丢失。" />}
+          {hoursBad && <Note kind="bad">间隔要写成至少 1 的整数（小时）。</Note>}
+        </>
+      )}
+      <Check label={`保留份数用内置默认（${p.builtin.keep} 份）`} checked={keepBuiltin} onChange={setKeepBuiltin} />
+      {!keepBuiltin && <Field label="每个存储位置留几份" value={keep} onChange={setKeep} hint="1 到 1000。只在新的一份放好、核对通过之后才清理更早的，最后一份好的不会被删掉。" />}
+      {keepBad && <Note kind="bad">保留份数要写成 1 到 1000 的整数。</Note>}
+      {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
   )
 }

@@ -314,7 +314,7 @@ export function SettingsStory({ data }: { data: SettingsData }) {
   const l = (s: string) => () => setLast(s)
   return (
     <Framed active="settings" daemon={{ ...daemon, web: data.access.listen }} last={last}>
-      <SettingsView data={data} now={NOW} onRename={l('改名')} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onWebdavHelp={l('WebDAV 使用说明')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
+      <SettingsView data={data} now={NOW} onRename={l('改名')} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onWebdavHelp={l('WebDAV 使用说明')} onSnapshotNow={l('现在做一份快照')} onSnapshotSettings={l('修改快照的设置')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
     </Framed>
   )
 }

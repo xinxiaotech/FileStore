@@ -16,6 +16,7 @@ mod policy_api;
 mod quarantine_api;
 mod repair_api;
 pub mod rules_api;
+mod snapshot_api;
 mod tasks_api;
 
 pub use mounts_api::{MountControl, MountInfo, MountStatus};
@@ -754,6 +755,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/metadata/verify" => admin_api::metadata_verify(svc, req),
         "/api/metadata/backup" => admin_api::metadata_backup(svc, req),
+        "/api/metadata/snapshots" => snapshot_api::snapshots(svc, req),
+        "/api/metadata/snapshot/settings" => snapshot_api::settings(svc, req),
         "/api/fs/name" => admin_api::fs_name(svc, req),
         "/api/stop" => admin_api::stop(svc, req),
         _ => Err((404, "not found".into())),

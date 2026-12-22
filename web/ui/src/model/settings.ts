@@ -10,6 +10,47 @@ export interface SettingsDefaults {
   notifyOffline?: boolean
 }
 
+/** 一次元数据库快照的结果。 */
+export interface SnapshotResult {
+  /** 取快照的时间（毫秒）。 */
+  at: number
+  /** 快照的名字（存储位置的快照区里的文件名）；没取成时是空串。 */
+  name: string
+  size: number
+  /** 放成了的存储位置。 */
+  written: string[]
+  /** 按规则跳过的存储位置和原因（只读、排空中、下线、离线、放不下、驱动没有快照区）。 */
+  skipped: { location: string; reason: string }[]
+  /** 试了没放成的存储位置和原因。 */
+  failed: { location: string; reason: string }[]
+  /** 清理掉的更早的快照份数。 */
+  pruned: number
+  cancelled: boolean
+  /** 快照本身没取成的原因。 */
+  error: string | null
+}
+
+/** 元数据库快照：设置、最近的结果、各存储位置上有几份。 */
+export interface SnapshotInfo {
+  /** 间隔（毫秒）；null 是不定期做。 */
+  every: number | null
+  everyBuiltin: boolean
+  /** 每个存储位置留几份。 */
+  keep: number
+  keepBuiltin: boolean
+  fsId: string
+  /** 最近一次（可能没成）；从来没做过是 null。 */
+  last: SnapshotResult | null
+  /** 最近一次成功（至少放成一份）的时间；没有是 null。 */
+  lastOk: number | null
+  /** 下一次定期做的时间；不定期做时是 null，已经到期时不晚于现在。 */
+  next: number | null
+  /** 正在做（或者排着）。 */
+  running: boolean
+  /** 各存储位置上这个文件系统的快照：份数和最新一份的时间；读不出时 error 是原因。 */
+  locations: { location: string; count: number; newest: number | null; error: string | null }[]
+}
+
 /** 设置页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 export interface SettingsData {
   fs: {
@@ -29,6 +70,8 @@ export interface SettingsData {
    * backup：上次备份的时间（null 是从未备份）和备份到哪里；后端还没有记录备份时整个不给。
    */
   metadata: { path: string; size: number | null; integrity?: string; backup?: { last: number | null; target: string | null } }
+  /** 元数据库快照；后端还没有时不给。读的时候出错时是 { error }。 */
+  snapshot?: SnapshotInfo | { error: string }
   access: { listen: string; auth: boolean; webdav: string | null }
   /** 文件系统级设置现在保存着的值；页面上正在改的在 SettingsDefaults 表单里。后端还没有时不给。 */
   defaults?: SettingsDefaults

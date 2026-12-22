@@ -2840,3 +2840,82 @@ fn snapshot_commands_are_forwarded_to_a_running_serve() {
     assert_eq!(code, 200);
     assert!(String::from_utf8_lossy(&body).contains("\"snapshot\""));
 }
+
+/// 设置页的元数据库快照：查看、改设置（参数不对的拒绝、不改一半）、经任务接口现在做一份。
+#[test]
+fn snapshots_are_shown_set_and_taken_through_the_web_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let get = || {
+        let (code, body) = http(&addr, "GET", "/api/metadata/snapshots", &[], b"");
+        assert_eq!(code, 200);
+        String::from_utf8(body).unwrap()
+    };
+    let post = |q: &str| {
+        let (code, body) = http(&addr, "POST", q, &[X], b"");
+        (code, String::from_utf8_lossy(&body).to_string())
+    };
+    let s = get();
+    assert!(
+        s.contains("\"every\":21600000,\"every_builtin\":true"),
+        "{s}"
+    );
+    assert!(s.contains("\"keep\":8,\"keep_builtin\":true"), "{s}");
+    assert!(s.contains("\"location\":\"d1\""), "{s}");
+    // 参数不对：不改。
+    for bad in [
+        "/api/metadata/snapshot/settings",
+        "/api/metadata/snapshot/settings?every=60000&keep=3",
+        "/api/metadata/snapshot/settings?every=7200000&keep=0",
+        "/api/metadata/snapshot/settings?keep=3&keep_builtin=1",
+    ] {
+        assert_eq!(post(bad).0, 400, "{bad}");
+    }
+    assert!(get().contains("\"keep\":8,\"keep_builtin\":true"));
+    // 没带防跨站请求头的写操作拒绝。
+    let (code, _) = http(
+        &addr,
+        "POST",
+        "/api/metadata/snapshot/settings?keep=3",
+        &[],
+        b"",
+    );
+    assert_eq!(code, 403);
+    let (code, s) = post("/api/metadata/snapshot/settings?every=7200000&keep=3");
+    assert_eq!(code, 200, "{s}");
+    assert!(
+        s.contains("\"every\":7200000,\"every_builtin\":false"),
+        "{s}"
+    );
+    assert!(s.contains("\"keep\":3,\"keep_builtin\":false"), "{s}");
+    let (code, s) = post("/api/metadata/snapshot/settings?every=0");
+    assert_eq!(code, 200);
+    assert!(
+        s.contains("\"every\":0") && s.contains("\"next\":null"),
+        "{s}"
+    );
+    // 现在做一份。
+    let (code, s) = post("/api/tasks/start?task=snapshot");
+    assert_eq!(code, 200, "{s}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let done = loop {
+        let s = get();
+        if s.contains("\"written\":[\"d1\",\"d2\"]") && s.contains("\"running\":false") {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "{s}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(done.contains("\"failed\":[]"), "{done}");
+    // 常驻进程启动之后自己也可能已经做过一次（从来没做过的马上做）。
+    assert!(!done.contains("\"count\":0"), "{done}");
+    assert!(
+        std::fs::read_dir(dir.path().join("d2").join("metadata"))
+            .unwrap()
+            .count()
+            >= 1
+    );
+    let (code, _) = post("/api/metadata/snapshot/settings?every_builtin=1&keep_builtin=1");
+    assert_eq!(code, 200);
+    assert!(get().contains("\"every_builtin\":true"));
+}
