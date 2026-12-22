@@ -76,5 +76,8 @@ export type PreviewState =
 export const nothingMoves = (p: LocationPreview): boolean =>
   p.copy.count === 0 && p.reclaim.count === 0 && p.stuck.length === 0 && p.later == null && p.fewer == null && p.belowPolicyFileCount === 0 && p.belowMinFileCount === 0
 
+/** 启用它没有要复制的、也没有要提醒的：添加之后不用再问，直接启用。 */
+export const enableWithoutAsking = (p: LocationPreview): boolean => nothingMoves(p) && p.cannotWrite == null
+
 /** 强制移除会让一些数据读不到（丢失、要等别的存储位置上线，或者不能再从被隔离的副本恢复）。 */
 export const losesData = (p: LocationPreview): boolean => p.lost.count + p.unreadable.count + p.quarantinedOnly.count > 0

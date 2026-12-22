@@ -215,11 +215,14 @@ export function EditLocationTagsDialog(p: Omit<PreviewProps, 'preview'> & {
   )
 }
 
-/** 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。 */
-function AddSteps({ current }: { current: number }) {
+/**
+ * 添加存储位置的四步：做完的和快速开始一样用“完成”的样子，当前一步高亮，没到的灰。
+ * firstData：文件系统里还没有数据，添加完就启用，没有第四步。
+ */
+function AddSteps({ current, firstData }: { current: number; firstData?: boolean }) {
   return (
     <ol className="row steps" style={{ gap: 6 }}>
-      {['选驱动', '配置', '名称与标签', '启用'].map((s, i) => (
+      {['选驱动', '配置', '名称与标签', ...(firstData ? [] : ['启用'])].map((s, i) => (
         <li key={s} aria-current={i === current ? 'step' : undefined}>
           <Chip kind={i < current ? 'ok' : i === current ? 'info' : 'mute'}>{`${'①②③④'[i]} ${s}`}</Chip>
         </li>
@@ -231,13 +234,14 @@ function AddSteps({ current }: { current: number }) {
 /**
  * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成。
  * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。
- * busy：正在检查填的配置；error：这一步没通过的原因。
+ * firstData：文件系统里还没有数据，见 NameTagsDialog。busy：正在检查填的配置；error：这一步没通过的原因。
  */
 export function AddLocationDialog(p: {
   drivers: { value: string; label: string }[]
   initialDriver?: string
   initialDir?: string
   systemDisk?: boolean
+  firstData?: boolean
   busy?: boolean
   error?: string
   onDir?: (dir: string) => void
@@ -253,7 +257,7 @@ export function AddLocationDialog(p: {
       title="添加存储位置"
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, dir })}>下一步</button></>}
     >
-      <AddSteps current={0} />
+      <AddSteps current={0} firstData={p.firstData} />
       <Select label="驱动" value={driver} options={p.drivers} onChange={setDriver} />
       <div>
         <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
@@ -273,7 +277,7 @@ export function AddLocationDialog(p: {
 
 /**
  * 添加存储位置的第三步：名称和标签。标签全由用户填，这里用例子说明两个最常用的键。
- * 添加之后是待启用，下一步预览启用会复制什么；firstData：文件系统里还没有数据，没有什么可预览的，这一步就是最后一步，按钮写“添加并启用”。
+ * 添加之后是待启用，接着预览启用会复制什么：没有要复制的就直接启用，有的下一步再问；firstData：文件系统里还没有数据，没有什么可预览的，这一步就是最后一步，按钮写“添加并启用”。
  * busy：正在添加；error：没添加成的原因。回上一步时带上已经填的，回来接着填。
  */
 export function NameTagsDialog(p: {
@@ -293,11 +297,11 @@ export function NameTagsDialog(p: {
       title="添加存储位置"
       foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.busy ? '正在添加…' : p.firstData ? '添加并启用' : '添加'}</button></>}
     >
-      <AddSteps current={2} />
+      <AddSteps current={2} firstData={p.firstData} />
       <Field label="名称" value={name} onChange={setName} />
       <TagsField label="存储位置标签" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Failed error={p.error} />
-      {!p.firstData && <span className="muted">添加之后先不使用它：看过启用会复制多少数据，再启用。</span>}
+      {!p.firstData && <span className="muted">添加之后先看启用会不会往这里复制已有的数据：没有要复制的就直接启用，有的话先告诉你要复制多少，由你决定。</span>}
       <LocationTagTips />
     </Dialog>
   )
@@ -313,16 +317,17 @@ export interface PreviewProps {
 /**
  * 启用前预览：会向它复制多少数据，确认后才启用。
  * adding：添加存储位置的最后一步，这时它已经添加好了，不启用就留在待启用。
+ * auto：算出来没有要复制的、也没有要提醒的时，调用方直接启用，算的时候先说明。
  * warning：前面的步骤里没有做成的事（例如标签没有设上）。busy：正在启用；error：没启用成的原因。
  */
-export function EnablePreviewDialog(p: PreviewProps & { name: string; adding?: boolean; warning?: string; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
+export function EnablePreviewDialog(p: PreviewProps & { name: string; adding?: boolean; auto?: boolean; warning?: string; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
       title={p.adding ? '添加存储位置' : `启用“${p.name}”`}
       foot={<>{btnCancel(p.adding ? '以后再启用' : '取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy || p.preview.at === 'computing'} onClick={p.onConfirm}>启用</button></>}
     >
       {p.adding && <AddSteps current={3} />}
-      {p.adding && <span>“{p.name}”已经添加。启用之前，系统不往那里放任何数据。</span>}
+      {p.adding && <span>“{p.name}”已经添加。启用之前，系统不往那里放任何数据。{p.auto && p.preview.at === 'computing' && '没有要复制的数据的话，算完就直接启用。'}</span>}
       {p.warning && <Note kind="warn">{p.warning}</Note>}
       <PreviewPanel state={p.preview} kind="enable" onAgain={p.onAgain} onStop={p.onStop} />
       <Failed error={p.error} />

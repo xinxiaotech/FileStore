@@ -5,7 +5,7 @@ import { previewLocation } from '../api/locationPreview'
 import { browseDir, lastSegment } from '../api/serverDirs'
 import { useApp } from '../app'
 import { useLoad } from '../hooks'
-import { nothingMoves } from '../model/locationPreview'
+import { enableWithoutAsking } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
 import { AddLocationDialog, NameTagsDialog } from '../views/LocationDialogs'
 import { Dialog, Note } from '../views/parts'
@@ -30,7 +30,7 @@ type Step =
 
 /**
  * 添加存储位置：选驱动和目录（可以让服务端列目录来选）→ 名称与标签 → 添加（这时是待启用）→ 预览启用会复制什么 → 启用。
- * 文件系统里还没有数据时没有什么可预览的：“添加并启用”一步做完。
+ * 没有要复制的数据、也没有要提醒的时不再问，直接启用并说明；文件系统里还没有数据时多半是这样，按钮写“添加并启用”。
  * 添加之后关掉对话框时回调 onAdded（带新存储位置的 ID，取不到时不带），再回调 onClose。
  */
 export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) => void; onClose: () => void }) {
@@ -114,12 +114,12 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
         warning = `标签没有设上：${errorText(e)}。最好先不启用，在它的详情里重新编辑标签。`
       }
     }
-    // 没有数据要搬时直接启用；和想的不一样（刚有了数据、它现在写不了、没算出来）就到下一步说明。
-    if (firstData && !warning) {
+    // 没有数据要搬时直接启用；有要搬的、要提醒的、没算出来或者一会儿算不完，就到下一步说明。
+    if (!warning) {
       const enabled = await enableIfNothingMoves(name).catch(() => false)
       if (enabled) {
         reload()
-        notify('ok', `已添加并启用“${name}”。`)
+        notify('ok', firstData ? `已添加并启用“${name}”。` : `已添加“${name}”。没有要复制的数据，已启用。`)
         if (open.current) void finish(name)
         return
       }
@@ -145,7 +145,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     }
     return (
       <Overlay key="enable" onClose={later}>
-        <EnableLocation name={step.name} adding warning={step.warning} onCancel={later} onEnabled={() => void finish(step.name)} />
+        <EnableLocation name={step.name} adding auto={!step.warning} warning={step.warning} onCancel={later} onEnabled={() => void finish(step.name)} />
       </Overlay>
     )
   }
@@ -171,6 +171,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
           drivers={drivers.data.map((d) => ({ value: d.name, label: `${d.name}（${d.description}）` }))}
           initialDriver={step.driver}
           initialDir={step.dir}
+          firstData={firstData}
           busy={busy}
           error={error}
           onCancel={onClose}
@@ -193,10 +194,12 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
   )
 }
 
-/** 预览启用，没有数据要搬、现在也写得了就启用；返回启用了没有。 */
+/** 预览启用，没有数据要搬、现在也写得了就启用；返回启用了没有。副本很多、一会儿算不完时不等：下一步显示进度。 */
 async function enableIfNothingMoves(name: string): Promise<boolean> {
-  const p = await previewLocation({ name, change: 'enable' })
-  if (!nothingMoves(p) || p.cannotWrite) return false
+  const abort = new AbortController()
+  const timer = setTimeout(() => abort.abort(), 1500)
+  const p = await previewLocation({ name, change: 'enable' }, undefined, abort.signal).finally(() => clearTimeout(timer))
+  if (!enableWithoutAsking(p)) return false
   await setDesired(name, 'enabled')
   return true
 }
