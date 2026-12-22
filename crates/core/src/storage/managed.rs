@@ -192,9 +192,13 @@ impl ManagedStore {
             return Err(StorageError::Unavailable);
         }
         {
+            // 排队时它可能离线了：拿到名额之后、和每次被叫醒时都再看一次。
             let mut n = self.in_flight.lock().unwrap();
-            while *n >= self.opts.max_concurrent.max(1) {
+            while self.health.online() && *n >= self.opts.max_concurrent.max(1) {
                 n = self.freed.wait(n).unwrap();
+            }
+            if !self.health.online() {
+                return Err(StorageError::Unavailable);
             }
             *n += 1;
         }
@@ -216,7 +220,18 @@ impl ManagedStore {
         }
     }
 
+    /// 按调用结果更新健康状况；因此离线的，叫醒排队等名额的调用，让它们马上失败。
     fn record<T>(&self, result: &Result<T, StorageError>, write: bool) {
+        let was_online = self.health.online();
+        self.record_health(result, write);
+        if was_online && !self.health.online() {
+            // 等着的人在这把锁里看完健康状况才睡下：经过它再叫，不会漏掉谁。
+            drop(self.in_flight.lock().unwrap());
+            self.freed.notify_all();
+        }
+    }
+
+    fn record_health<T>(&self, result: &Result<T, StorageError>, write: bool) {
         let mut h = self.health.state.lock().unwrap();
         let failed = |e: &StorageError, write_only: bool| LastError {
             message: e.to_string(),
@@ -303,12 +318,18 @@ impl ObjectStore for ManagedStore {
     }
 
     /// 重新读身份标记并和记录的 id 核对：不是它自己的（包括没有标记）就马上离线，返回
-    /// “身份不符”；已经离线的立刻失败。
+    /// “身份不符”；已经离线的立刻失败。不占并发名额：别的调用占满时也要能核对。
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        self.call(false, |s| match s.identity()? {
-            Some(id) if id == self.id => Ok(Some(id)),
-            _ => Err(StorageError::IdentityMismatch),
-        })
+        if !self.health.online() {
+            return Err(StorageError::Unavailable);
+        }
+        let r = match self.inner.identity() {
+            Ok(Some(id)) if id == self.id => Ok(Some(id)),
+            Ok(_) => Err(StorageError::IdentityMismatch),
+            Err(e) => Err(e),
+        };
+        self.record(&r, false);
+        r
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
@@ -510,6 +531,39 @@ mod tests {
         assert_eq!(m.health().space().1, Some(800));
         m.stat().unwrap();
         assert_eq!(m.health().space().1, Some(800));
+    }
+
+    #[test]
+    fn calls_queued_for_a_slot_do_not_enter_the_driver_after_it_went_offline() {
+        let (m, c) = managed(ManagedOptions {
+            max_concurrent: 2,
+            ..Default::default()
+        });
+        let m = Arc::new(m);
+        c.hold(Op::Put);
+        let handles: Vec<_> = (0..6u8)
+            .map(|i| {
+                let m = m.clone();
+                std::thread::spawn(move || m.put(oid(i + 1), b"x"))
+            })
+            .collect();
+        c.wait_held(2);
+        // 两个在驱动里，其余排着队，这时它离线了：排队的马上失败，不等驱动里的返回。
+        c.swap_identity(None);
+        assert_eq!(m.identity(), Err(StorageError::IdentityMismatch));
+        c.swap_identity(Some(ID));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handles.iter().filter(|h| h.is_finished()).count() < 4 {
+            assert!(Instant::now() < deadline, "排队的调用没有马上失败");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.release(Op::Put);
+        let ok = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!((ok, c.object_count()), (2, 2), "只有已经进入驱动的写成了");
     }
 
     #[test]
