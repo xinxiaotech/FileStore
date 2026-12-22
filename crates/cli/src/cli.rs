@@ -26,6 +26,9 @@ pub enum Command {
     /// 存储位置
     #[command(subcommand)]
     Location(LocationCommand),
+    /// 外部驱动：列出、启用、停用、测试
+    #[command(subcommand)]
+    Driver(crate::drivers_cmd::DriverCommand),
     /// 元数据库：路径、备份、恢复、检查
     #[command(subcommand)]
     Metadata(MetadataCommand),
@@ -229,7 +232,7 @@ pub enum LocationCommand {
         name: String,
         #[arg(long)]
         driver: String,
-        /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1
+        /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1；有哪些见 driver list
         #[arg(short, long = "config", value_name = "键=值")]
         config: Vec<String>,
     },

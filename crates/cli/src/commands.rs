@@ -14,11 +14,11 @@ use filestore_core::placement::{
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
-use filestore_core::storage::{Config, builtin_drivers};
 
 use crate::cli::*;
 use crate::client::{forward, running_daemon};
 use crate::daemon::{DaemonLock, modifies_files};
+use crate::drivers_cmd::{drivers, parse_config};
 use crate::open::*;
 use crate::{blob, files, serve};
 
@@ -104,6 +104,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     match cli.command {
         Command::Fs(c) => fs(db, c),
         Command::Location(c) => location(db, c),
+        Command::Driver(c) => crate::drivers_cmd::driver(db, c),
         Command::Metadata(c) => metadata(db, c),
         Command::Maintain(c) => maintain(db, c),
         Command::File(c) => file(db, c),
@@ -303,14 +304,8 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             config,
         } => {
             let meta = open_meta(db, true)?;
-            let mut cfg = Config::new();
-            for item in config {
-                let (k, v) = item
-                    .split_once('=')
-                    .ok_or(format!("配置项要写成 键=值：{item}"))?;
-                cfg = cfg.with(k, v);
-            }
-            let rec = locations::add(&meta, &builtin_drivers(), &SystemClock, &name, &driver, cfg)
+            let cfg = parse_config(&config)?;
+            let rec = locations::add(&meta, drivers().as_ref(), &SystemClock, &name, &driver, cfg)
                 .map_err(|e| e.to_string())?;
             println!("{} {}", rec.id, rec.name);
         }
@@ -558,7 +553,7 @@ pub(crate) fn bring_online(
     layer: &filestore_core::data::DataLayer,
     name: &str,
 ) -> Result<String, Failure> {
-    match live.bring_online(layer, &builtin_drivers(), name) {
+    match live.bring_online(layer, drivers().as_ref(), name) {
         Ok(locations::BroughtOnline::Already) => Ok(format!("{name} 已经在线")),
         Ok(locations::BroughtOnline::Online(d)) => Ok(format!(
             "{name} 已上线：身份标记核对一致，恢复使用。现在的期望状态是 {}；要停用它，用 location set {name} --desired offline",
@@ -1026,7 +1021,17 @@ fn recover(
             let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             canon(path) == canon(given)
         };
+        // 别的驱动的配置不是本机的路径，也不用挂载到哪里。
+        let local = r.driver == "local-dir";
         let note = match given {
+            _ if !local => format!(
+                "{}用驱动 {}，这台机器上要装着、启用了它才能接入",
+                given.map_or("没有给出，".to_string(), |s| format!(
+                    "给出的 {} 是从它里面复制出来的，",
+                    s.label
+                )),
+                r.driver
+            ),
             Some(s) if same(&s.label) => {
                 format!("就是给出的 {}", s.label)
             }

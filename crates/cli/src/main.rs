@@ -3,7 +3,7 @@
 //! - `cli`：命令的定义。`commands`：各条命令的执行。`open`：按需要打开元数据库和存储位置。
 //! - `daemon`、`serve`：常驻进程（serve、mount）；`client`：发现常驻进程时把命令转给它；
 //!   `remote`：两者之间的本地协议；`mounts`：挂载管理；`local_config`：本机配置（要自动挂载的挂载）。
-//! - `files`、`blob`：文件和 blob 命令。
+//! - `files`、`blob`：文件和 blob 命令。`drivers_cmd`：外部驱动的命令，和这个进程用的驱动。
 
 use std::process::ExitCode;
 
@@ -12,6 +12,7 @@ mod cli;
 mod client;
 mod commands;
 mod daemon;
+mod drivers_cmd;
 mod files;
 mod local_config;
 mod mounts;
@@ -32,7 +33,10 @@ fn main() -> ExitCode {
     if cli.db.is_none() {
         cli.db = default_db_path();
     }
-    match run(cli) {
+    let result = run(cli);
+    // 外部驱动的进程：请它们放开资源、退出，不留下。
+    filestore_core::storage::external::stop_all();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("错误：{msg}");

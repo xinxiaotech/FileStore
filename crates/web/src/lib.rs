@@ -7,6 +7,7 @@
 
 mod admin_api;
 mod dav;
+mod drivers_api;
 mod files_api;
 mod http;
 mod json;
@@ -35,7 +36,8 @@ use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
-use filestore_core::storage::{Config, builtin_drivers};
+use filestore_core::storage::Config;
+use filestore_core::storage::external::Registry;
 
 use http::{Request, Response};
 
@@ -47,6 +49,8 @@ pub struct Services {
     pub meta: Arc<Meta>,
     pub layer: Arc<DataLayer>,
     pub live: Arc<LiveLocations>,
+    /// 内置的和这台机器上装着的驱动。
+    pub drivers: Arc<Registry>,
     /// 界面里最近的后台事件（新的在后）。
     pub events: Arc<Events>,
     /// 元数据库文件的路径，界面里提醒用户备份。
@@ -522,7 +526,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             need_post(req)?;
             match svc
                 .live
-                .bring_online(&svc.layer, &builtin_drivers(), param(req, "name")?)
+                .bring_online(&svc.layer, svc.drivers.as_ref(), param(req, "name")?)
             {
                 Ok(r) => Ok(Response::json(
                     200,
@@ -695,21 +699,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
             svc.live.invalidate();
             Ok(ok())
         }
-        "/api/drivers" => Ok(Response::json(
-            200,
-            json::array(
-                builtin_drivers()
-                    .iter()
-                    .map(|d| {
-                        let i = d.info();
-                        json::object(&[
-                            ("name", json::string(&i.name)),
-                            ("description", json::string(&i.description)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        )),
+        "/api/drivers" => drivers_api::list(svc),
+        "/api/drivers/info" => drivers_api::info(svc, req),
+        "/api/drivers/enable" => drivers_api::enable(svc, req),
+        "/api/drivers/disable" => drivers_api::disable(svc, req),
         "/api/location/add" => {
             need_post(req)?;
             let mut cfg = Config::new();
@@ -723,10 +716,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 cfg = cfg.with(k.trim(), v.trim());
             }
             let name = param(req, "name")?;
-            let drivers = builtin_drivers();
             locations::add(
                 &svc.meta,
-                &drivers,
+                svc.drivers.as_ref(),
                 &filestore_core::clock::SystemClock,
                 name,
                 param(req, "driver")?,
@@ -735,7 +727,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             .map_err(fs_err)?;
             // 添加成功后立即接入，不用重启。
             svc.live
-                .attach_new(&svc.layer, &drivers, name)
+                .attach_new(&svc.layer, svc.drivers.as_ref(), name)
                 .map_err(|e| (500, e))?;
             Ok(ok())
         }

@@ -11,7 +11,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::policy_store::StoredFallback;
-use filestore_core::storage::{DriverSource, builtin_drivers};
+use filestore_core::storage::DriverSource;
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
 /// `name` 是文件系统名称，只用来显示，可以不起。
@@ -97,7 +97,7 @@ pub(crate) fn open_layer(db: &Option<PathBuf>, need: Need) -> Result<DataLayer, 
 }
 
 pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failure> {
-    open_with(db, need, Arc::new(builtin_drivers()))
+    open_with(db, need, crate::drivers_cmd::drivers())
 }
 
 /// 同 [`open_all`]，用给出的驱动（测试用内存里的存储位置）。

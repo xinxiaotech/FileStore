@@ -1,0 +1,264 @@
+//! 端到端：装上、启用一个外部驱动，经命令行和运行中的 `serve` 用它。用仓库里的 Python 例子，没有装
+//! Python 时跳过。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn python() -> Option<&'static str> {
+    let found = ["python3", "python"].into_iter().find(|p| {
+        Command::new(p)
+            .args(["-c", "import sys; sys.exit(sys.version_info < (3, 8))"])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if found.is_none() {
+        eprintln!("跳过：这台机器上没有 Python 3.8 或更新的");
+    }
+    found
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    serve: Option<Child>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.serve.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Rig {
+    /// 装上例子，还没有启用。
+    fn new(python: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../drivers/example-dir");
+        let own = dir.path().join("config/drivers/example-dir");
+        std::fs::create_dir_all(&own).unwrap();
+        let manifest = std::fs::read_to_string(source.join("driver.json"))
+            .unwrap()
+            .replace("[\"python3\"", &format!("[\"{python}\""))
+            .replace("[\"python\"", &format!("[\"{python}\""));
+        std::fs::write(own.join("driver.json"), manifest).unwrap();
+        std::fs::copy(source.join("driver.py"), own.join("driver.py")).unwrap();
+        let r = Self { dir, serve: None };
+        r.ok(&["fs", "create"]);
+        r.ok(&["fs", "reserve", "0"]);
+        r
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.env("FILESTORE_CONFIG_DIR", self.dir.path().join("config"))
+            .arg("--db")
+            .arg(self.dir.path().join("fs.db"))
+            .args(args)
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        let e = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{args:?}：{e}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(!out.status.success(), "{args:?} 应当失败");
+        String::from_utf8_lossy(&out.stderr).to_string()
+    }
+
+    fn start(&mut self) -> String {
+        let mut child = self
+            .command(&["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+        self.serve = Some(child);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut line = String::new();
+            while err.read_line(&mut line).is_ok_and(|n| n > 0) {
+                if let Some(a) = line.trim().strip_prefix("网页界面：http://") {
+                    let _ = tx.send(a.trim_end_matches('/').to_string());
+                }
+                line.clear();
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(60)).unwrap()
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("config")
+    }
+
+    fn write_file(&self, name: &str, data: &[u8]) {
+        let from = self.dir.path().join("in");
+        std::fs::write(&from, data).unwrap();
+        self.ok(&["file", "put", name, "--file", from.to_str().unwrap()]);
+    }
+}
+
+fn http(addr: &str, method: &str, target: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let host = if headers.iter().any(|(k, _)| *k == "Host") {
+        String::new()
+    } else {
+        format!("Host: {addr}\r\n")
+    };
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    s.write_all(
+        format!(
+            "{method} {target} HTTP/1.1\r\n{host}X-Requested-With: filestore\r\nContent-Length: 0\r\n{extra}\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let code = raw.split(' ').nth(1).unwrap().parse().unwrap();
+    (code, raw.split_once("\r\n\r\n").unwrap().1.to_string())
+}
+
+fn text_field(json: &str, name: &str) -> String {
+    let key = format!("\"{name}\":\"");
+    let at = json.find(&key).unwrap_or_else(|| panic!("{name}：{json}")) + key.len();
+    json[at..at + json[at..].find('"').unwrap()].to_string()
+}
+
+#[test]
+fn a_driver_is_enabled_tested_used_and_disabled_from_the_command_line() {
+    let Some(python) = python() else { return };
+    let r = Rig::new(python);
+    let place = r.dir.path().join("place");
+    let path = format!("path={}", place.display());
+    let add = [
+        "location",
+        "add",
+        "ext",
+        "--driver",
+        "example-dir",
+        "-c",
+        &path,
+    ];
+    assert!(r.ok(&["driver", "list"]).contains("没有启用"));
+    assert!(
+        r.fails(&add)
+            .contains("filestore driver enable example-dir")
+    );
+    assert!(
+        r.fails(&["driver", "enable", "example-dir"])
+            .contains("--yes")
+    );
+    let said = r.ok(&["driver", "enable", "example-dir", "--yes"]);
+    assert!(
+        said.contains("以你的权限") && said.contains("driver.py"),
+        "{said}"
+    );
+
+    let tested = r.ok(&[
+        "driver",
+        "test",
+        "example-dir",
+        "-c",
+        &path,
+        "--big",
+        "300000",
+    ]);
+    assert!(tested.contains("全部通过"), "{tested}");
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+
+    assert!(
+        r.fails(&[&add[..5], &["-c", "way=x"]].concat())
+            .contains("way")
+    );
+    r.ok(&add);
+    r.write_file("/a", b"through a program");
+    assert_eq!(r.ok(&["file", "cat", "/a"]), "through a program");
+    assert!(place.join("object").exists());
+
+    let e = r.fails(&["driver", "disable", "example-dir"]);
+    assert!(e.contains("ext"), "{e}");
+    r.ok(&["location", "set", "ext", "--desired", "offline"]);
+    r.ok(&["driver", "disable", "example-dir"]);
+    let e = r.fails(&["location", "online", "ext"]);
+    assert!(e.contains("没有启用"), "{e}");
+}
+
+#[test]
+fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine() {
+    let Some(python) = python() else { return };
+    let mut r = Rig::new(python);
+    let place = r.dir.path().join("place");
+    r.ok(&["driver", "enable", "example-dir", "--yes"]);
+    let path = format!("path={}", place.display());
+    r.ok(&[
+        "location",
+        "add",
+        "ext",
+        "--driver",
+        "example-dir",
+        "-c",
+        &path,
+    ]);
+    // 程序更新了：启动时不运行它，存储位置离线，说明原因。
+    let program = r.config().join("drivers/example-dir/driver.py");
+    let mut text = std::fs::read(&program).unwrap();
+    text.extend_from_slice(b"\n# new version\n");
+    std::fs::write(&program, text).unwrap();
+    let addr = r.start();
+    let (_, list) = http(&addr, "GET", "/api/drivers", &[]);
+    assert!(
+        list.contains("\"state\":\"changed\"") && list.contains("\"used_by\":[\"ext\"]"),
+        "{list}"
+    );
+    assert!(r.ok(&["location", "status"]).contains("重新启用"));
+
+    let (_, info) = http(&addr, "GET", "/api/drivers/info", &[]);
+    assert!(info.contains("\"can_enable\":true"), "{info}");
+    let enable = format!(
+        "/api/drivers/enable?name=example-dir&fingerprint={}",
+        text_field(&list, "fingerprint")
+    );
+    // 经过代理来的、别的网页发的、看过的不是现在这份的，都不行。
+    for h in [
+        ("X-Forwarded-For", "192.0.2.1"),
+        ("Origin", "http://example.com"),
+    ] {
+        assert_eq!(http(&addr, "POST", &enable, &[h]).0, 403, "{h:?}");
+    }
+    let stale = format!(
+        "/api/drivers/enable?name=example-dir&fingerprint={}",
+        "0".repeat(64)
+    );
+    assert_eq!(http(&addr, "POST", &stale, &[]).0, 409);
+    assert_eq!(http(&addr, "GET", &enable, &[]).0, 405);
+    assert_eq!(http(&addr, "POST", &enable, &[]).0, 200);
+    // 在用着：不能停用。存储位置自己恢复。
+    let disable = "/api/drivers/disable?name=example-dir";
+    assert_eq!(http(&addr, "POST", disable, &[]).0, 409);
+    let begun = Instant::now();
+    while !r.ok(&["location", "status"]).contains("ext  在线") {
+        assert!(begun.elapsed() < Duration::from_secs(90), "没有自动恢复");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    r.write_file("/b", b"after the update");
+    assert_eq!(r.ok(&["file", "cat", "/b"]), "after the update");
+}

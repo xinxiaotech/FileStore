@@ -210,6 +210,7 @@ impl Daemon {
                 }
                 close_down(&db_path, &meta, &layer, CLOSE_LIMIT_FORCED);
                 let _ = std::fs::remove_file(remote::endpoint_path(&db_path));
+                filestore_core::storage::external::kill_all();
                 std::process::exit(1);
             }
         });
@@ -676,6 +677,7 @@ pub(crate) fn start_daemon(
                 meta: o.meta.clone(),
                 layer: o.layer.clone(),
                 live: o.live.clone(),
+                drivers: crate::drivers_cmd::drivers(),
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
