@@ -16,6 +16,7 @@
 //! （见 [`crate::recovery`]）。停止时取消正在做的任务，它在下一个取消点停下；
 //! 卡在没有回应的存储位置里的线程等一会儿就不再等。
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::data::DataLayer;
 use crate::placement::{DesiredState, Locations, ObservedState};
+use crate::recovery::HoldCheck;
 use crate::storage::LocationId;
 use crate::storage::managed::ManagedStore;
 use crate::tasks::{Kind, Origin, Report, Schedule, Task, Tasks};
@@ -109,6 +111,8 @@ struct Wanted {
     check: bool,
     /// 什么时候（毫秒）要求的：这之后已经做完过一次（手动的）就不用再做。
     check_asked_ms: u64,
+    /// 在线的存储位置各是什么时候上线的（见 [`RecoveryWatch`]）。
+    online_since: BTreeMap<LocationId, u64>,
     /// 各执行线程正在做的任务。
     current: Vec<Arc<Task>>,
     /// 定期检查的线程正在做的那一轮。
@@ -172,44 +176,57 @@ fn mark(st: &mut Wanted, kind: Kind) {
 /// 恢复之后的检查被取消或者没做成，过多久自己再试。
 const RECOVERY_CHECK_RETRY: Duration = Duration::from_secs(3600);
 
-/// 元数据库恢复之后，什么时候要自己做整体检查（见 [`crate::recovery`]）。
+/// 恢复保护（见 [`crate::recovery`]）期间，看着什么时候该再做一次整体检查。
 #[derive(Default)]
 struct RecoveryWatch {
-    /// 上一次看时在线的存储位置。
-    online: std::collections::BTreeSet<LocationId>,
-    /// 这次运行里上一次要求检查的时间。
-    tried: Option<Instant>,
+    /// 现在在线的存储位置，和看到它上线的时间（毫秒；启动时已经接上的，是启动后第一次看的时间）。
+    online: BTreeMap<LocationId, u64>,
+    /// 这次运行里上一次要求检查的时间（毫秒）。
+    tried: Option<u64>,
+}
+
+/// 上一次检查 `c` 没查全的存储位置里，在它开始之后才上线的（那次可能没有查到它）中最晚的一个是
+/// 什么时候上线的；没有是 `None`。
+fn came_online_since(c: &HoldCheck, online: &BTreeMap<LocationId, u64>) -> Option<u64> {
+    c.missing
+        .iter()
+        .filter_map(|l| online.get(l).copied())
+        .filter(|at| *at >= c.started_ms)
+        .max()
 }
 
 impl RecoveryWatch {
     /// 现在该不该做：恢复之后还没有做完过检查的（被取消、没做成的过一会儿再试）；做完过、但有没查全
-    /// 的存储位置的，其中有一个刚上线（或者这次启动时已经接上）就再做一次。一直在线、只是有副本读不
-    /// 出来的，隔 `gap` 才再做一次：整体检查要读出全部副本。
+    /// 的存储位置的，其中有一个在那次检查开始之后上线（或者这次启动时已经接上）就再做一次。一直
+    /// 在线、只是有副本读不出来的，隔 `gap` 才再做一次：整体检查要读出全部副本。
     fn due(&mut self, layer: &DataLayer, view: &dyn Locations, gap: Duration) -> bool {
-        let online = view
+        let now = now_ms();
+        self.online = view
             .locations()
             .into_iter()
             .filter(|l| l.observed == ObservedState::Online)
-            .map(|l| l.id)
+            .map(|l| (l.id, self.online.get(&l.id).copied().unwrap_or(now)))
             .collect();
-        let before = std::mem::replace(&mut self.online, online);
         let Ok(Some(hold)) = layer.recovery_hold() else {
             self.tried = None;
             return false;
         };
-        let waited = |d: Duration| self.tried.is_none_or(|t| t.elapsed() >= d);
+        let waited = |d: Duration| {
+            self.tried
+                .is_none_or(|t| now.saturating_sub(t) >= d.as_millis() as u64)
+        };
         let due = match &hold.checked {
             None => waited(RECOVERY_CHECK_RETRY),
             Some(c) => {
-                let back = |l: &&LocationId| self.online.contains(l);
-                c.missing.iter().filter(back).any(|l| !before.contains(l))
-                    || (c.missing.iter().any(|l| self.online.contains(l))
-                        && now_ms().saturating_sub(c.at_ms) >= gap.as_millis() as u64
+                came_online_since(c, &self.online)
+                    .is_some_and(|at| self.tried < Some(at) || waited(RECOVERY_CHECK_RETRY))
+                    || (c.missing.iter().any(|l| self.online.contains_key(l))
+                        && now.saturating_sub(c.at_ms) >= gap.as_millis() as u64
                         && waited(gap))
             }
         };
         if due {
-            self.tried = Some(Instant::now());
+            self.tried = Some(now);
         }
         due
     }
@@ -342,6 +359,7 @@ impl Maintainer {
                         if due.contains(&Kind::Check) && !st.check {
                             st.check_asked_ms = now_ms();
                         }
+                        st.online_since.clone_from(&recovery.online);
                         for kind in due {
                             mark(&mut st, kind);
                         }
@@ -512,13 +530,15 @@ fn auto_worker(
             {
                 continue;
             }
-            // 恢复之后的检查：等着的时候用户手动做完了一次，就不用再做。
+            // 恢复之后的检查：等着的时候已经做完了一次（比如用户手动的），就不用再做；做着的时候
+            // 又有没查全的存储位置上线的除外。
             if kind == Kind::Check
-                && layer
-                    .recovery_hold()
-                    .ok()
-                    .flatten()
-                    .is_none_or(|h| h.checked.is_some_and(|c| c.at_ms >= guard.check_asked_ms))
+                && layer.recovery_hold().ok().flatten().is_none_or(|h| {
+                    h.checked.is_some_and(|c| {
+                        c.at_ms >= guard.check_asked_ms
+                            && came_online_since(&c, &guard.online_since).is_none()
+                    })
+                })
             {
                 continue;
             }
@@ -1549,6 +1569,57 @@ mod tests {
         wait_for("第二次检查记下", || checks() == 2);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(checks(), 2);
+        m.stop();
+    }
+
+    /// 检查做到一半时上线、那次没查全的存储位置：做完之后马上再查一次，不等一天。
+    #[test]
+    fn a_location_brought_online_during_the_check_after_a_recovery_is_checked_again() {
+        let (layer, managed, controls, view, _policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        // 恢复出的副本表是旧的：唯一的副本其实已经从第一个搬到了第二个，第二个没有接入。
+        let object = controls[0].object_ids()[0];
+        let data = controls[0].read_directly(object).unwrap();
+        controls[0].remove_directly(object);
+        controls[1].overwrite_directly(object, data);
+        let second = LocationId([2; 16]);
+        controls[1].set_offline(true);
+        let _ = managed[1].get(object);
+        wait_for("判定离线", || {
+            managed[1].health().offline_for().is_some()
+        });
+        layer.detach(second);
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Snapshot, None).unwrap();
+        controls[0].hold(Op::Get);
+        let m = Maintainer::start(
+            layer.clone(),
+            Vec::new,
+            view.clone(),
+            Arc::new(Tasks::default()),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                ..quiet()
+            },
+            |_| {},
+        );
+        // 检查停在读第一个上，这时用户把第二个上线了；接着在它上面找的那一次没读出来。
+        controls[0].wait_held(1);
+        controls[1].set_offline(false);
+        controls[1].fail_next(
+            Op::Get,
+            crate::storage::StorageError::Transient("x".into()),
+            1,
+        );
+        let fresh = Arc::new(managed[1].reopened());
+        layer.attach(second, fresh.clone());
+        view.0.lock().unwrap()[1].1 = fresh.health();
+        std::thread::sleep(Duration::from_millis(100));
+        controls[0].release(Op::Get);
+        wait_for("保护解除", || layer.recovery_hold().unwrap().is_none());
+        assert_eq!(layer.read_at(id, 0, 6).unwrap(), b"abcdef");
         m.stop();
     }
 

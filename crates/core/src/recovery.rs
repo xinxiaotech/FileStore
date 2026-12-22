@@ -202,6 +202,8 @@ impl Origin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldCheck {
     pub at_ms: u64,
+    /// 这次检查开始的时间：在这之后才上线的存储位置，这次可能没有查到。
+    pub started_ms: u64,
     /// 没有接入、离线，或者有副本读不出来的存储位置。
     pub missing: Vec<LocationId>,
 }
@@ -224,8 +226,8 @@ const HOLD_KEY: &str = "recovery_hold";
 pub const HELD: &str = "元数据库是恢复出来的，恢复之后还没有查完全部存储位置，查完之前不删除任何 object 文件、不移除任何副本（恢复保护）";
 
 impl RecoveryHold {
-    /// 第一行：恢复的时间、来源、快照的时间（没有写 `-`）；做完过检查时第二行：检查的时间和没查到的
-    /// 存储位置（逗号分隔）。
+    /// 第一行：恢复的时间、来源、快照的时间（没有写 `-`）；做完过检查时第二行：检查做完的时间、没查到
+    /// 的存储位置（逗号分隔）、开始的时间。
     fn encode(&self) -> String {
         let mut out = format!(
             "{} {} {}",
@@ -235,7 +237,7 @@ impl RecoveryHold {
         );
         if let Some(c) = &self.checked {
             let ids: Vec<String> = c.missing.iter().map(|l| l.to_string()).collect();
-            out += &format!("\n{} {}", c.at_ms, ids.join(","));
+            out += &format!("\n{} {} {}", c.at_ms, ids.join(","), c.started_ms);
         }
         out
     }
@@ -246,9 +248,11 @@ impl RecoveryHold {
         let head: Vec<&str> = lines.next().unwrap_or("").split(' ').collect();
         let number = |i: usize| head.get(i).and_then(|v| v.parse::<u64>().ok());
         let checked = lines.next().and_then(|l| {
-            let (at, ids) = l.split_once(' ')?;
+            let mut f = l.split(' ');
+            let (at, ids) = (f.next()?.parse().ok()?, f.next()?);
             Some(HoldCheck {
-                at_ms: at.parse().ok()?,
+                at_ms: at,
+                started_ms: f.next().map_or(Some(at), |s| s.parse().ok())?,
                 missing: ids
                     .split(',')
                     .filter(|s| !s.is_empty())
@@ -281,7 +285,7 @@ impl RecoveryHold {
                 "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
             ),
             Some(c) => format!(
-                "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}（没有接入、离线，或者有副本读不出来）。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。把它们接上再启动 serve 或 mount，会自己再检查一次；确定不等它们了，运行 maintain lift-recovery-hold",
+                "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}（没有接入、离线，或者有副本读不出来）。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时接上它们、上线之后会自己再检查一次（没有运行时，接上再启动它也一样）；确定不等它们了，运行 maintain lift-recovery-hold",
                 c.missing
                     .iter()
                     .map(|l| name(*l))
@@ -312,6 +316,7 @@ pub(crate) fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
 /// 什么也不做。
 pub(crate) fn note_checked(
     meta: &Meta,
+    started_ms: u64,
     at_ms: u64,
     missing: Vec<LocationId>,
 ) -> Result<(), DataError> {
@@ -321,7 +326,11 @@ pub(crate) fn note_checked(
     if missing.is_empty() {
         return clear(meta);
     }
-    h.checked = Some(HoldCheck { at_ms, missing });
+    h.checked = Some(HoldCheck {
+        at_ms,
+        started_ms,
+        missing,
+    });
     // 只改还在的：检查期间被用户解除了的，不再放回去。
     meta.with(|c| {
         c.execute(

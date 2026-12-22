@@ -689,7 +689,7 @@ fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String>
             }
             _ => return None,
         },
-        (DesiredState::Enabled, _) => "离线",
+        (DesiredState::Enabled, _) => "离线，或正在确认是不是离线",
     };
     Some(why.into())
 }

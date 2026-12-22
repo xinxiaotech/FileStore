@@ -440,7 +440,7 @@ function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: R
         ) : (
           <Note kind="warn">
             <b>{`这些存储位置没有查全：${h.missing.join('、')}。`}</b>
-            {`上次检查（${span(Math.max(0, now - h.checkedAt))}前）时它们没有接入、离线，或者有副本读不出来。${checking ? '现在正在再检查一次。' : '接上之后会自己再检查一次（启动时没接上的，要重新启动常驻进程）。'}确定不等它们了，可以解除恢复保护。`}
+            {`上次检查（${span(Math.max(0, now - h.checkedAt))}前）时它们没有接入、离线，或者有副本读不出来。${checking ? '现在正在再检查一次。' : '接上并上线之后会自己再检查一次。'}确定不等它们了，可以解除恢复保护。`}
           </Note>
         )}
         <div className="row">

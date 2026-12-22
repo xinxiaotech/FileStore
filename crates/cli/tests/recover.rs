@@ -552,6 +552,31 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     s.interrupt();
 }
 
+/// 恢复之后没查到的存储位置，在常驻进程运行时接上、上线：不用重新启动，自己再检查一次，保护解除。
+#[test]
+fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
+    let r = Rig::new(2);
+    put(&r.db, "/a.txt", b"hello");
+    ok(&r.db, &["metadata", "snapshot"]);
+    std::fs::rename(&r.db, r.dir.path().join("old.db")).unwrap();
+    let away = r.dir.path().join("d2-away");
+    std::fs::rename(r.disk(2), &away).unwrap();
+    assert!(r.recover(&[1], &[]).status.success());
+    let s = Serve::start(&r.db);
+    s.wait_hold("第一次检查做完", |h| {
+        h.contains("\"missing\":[\"d2\"]")
+    });
+    let status = ok(&r.db, &["maintain", "status"]);
+    assert!(
+        status.contains("恢复保护") && status.contains("上线之后会自己再检查一次"),
+        "{status}"
+    );
+    std::fs::rename(&away, r.disk(2)).unwrap();
+    ok(&r.db, &["location", "online", "d2"]);
+    s.wait_hold("保护解除", |h| h.starts_with("null"));
+    s.interrupt();
+}
+
 /// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复保护。
 #[test]
 fn the_hold_is_lifted_from_the_web_only_after_a_check() {
