@@ -62,8 +62,13 @@ export interface LocationInfo {
   drainFallback?: boolean
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
   drainProtected?: { count: number; bytes: number }
-  /** 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。 */
-  drainUnplaced?: { count: number; bytes: number }
+  /**
+   * 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。
+   * namedCount 是其中因为设置点名了这里、又没有别的存储位置可选才放不下的份数，namedBy 是那些设置：不改它们就搬不走。
+   */
+  drainUnplaced?: { count: number; bytes: number; namedCount?: number; namedBy?: string[] }
+  /** 排空中：别处的份数够了、但有的在读不到的存储位置（at，名字）上，因此先留在这里的副本，排空等它们上线。不在排空时不给。 */
+  drainUnreachable?: { count: number; bytes: number; at: string[] }
   /** 意外离线之后又能访问了（系统读到了它自己的身份标记），但不会自动恢复，等用户上线。不给等于不知道。 */
   reachable?: boolean
   /**
@@ -101,6 +106,8 @@ export interface LocationInfo {
   /** 这里的备用副本（凑不够保底份数时临时放在这里的副本）的份数和字节数；它们也算在 objectCount 和 bytes 里。没有时可以不给。 */
   fallbackReplicaCount?: number
   fallbackReplicaBytes?: number
+  /** 点名它的设置（副本要求和被哪里引用、备用存储位置），移除之前要先改掉；没有就是空，后端读不出设置时不给。 */
+  namedBy?: string[]
   /** 有条目匹配到这个存储位置的副本要求；后端还没有时不给。 */
   matched?: MatchedRequirement[]
   /** 状态历史；后端还没有时不给。 */
@@ -206,12 +213,17 @@ function writeBlockReason(l: LocationInfo): string | null {
     case 'offline':
       return `已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘${l.resumeDesired === 'read-only' ? '，之后回到下线之前的只读' : ''}。`
     default:
-      if (drainDone(l)) return '已经排空，这里没有副本了，可以移除。'
+      if (drainDone(l)) {
+        return l.namedBy?.length
+          ? `已经排空，这里没有副本了。还有设置点名它（${l.namedBy.join('、')}），到放置策略页改掉它们之后可以移除。`
+          : '已经排空，这里没有副本了，可以移除。'
+      }
   }
   // 现在访问不到的，读和写都不行：先说为什么、怎样恢复，再说恢复之后仍然是只读或排空。
   const unreachable = unreachableReason(l)
   if (unreachable != null) {
-    const drainNote = `它在排空：只有这里有的数据，要等它上线之后才搬得走${l.resumeDesired === 'read-only' ? '；取消排空后回到排空之前的只读' : ''}。`
+    // 排空为什么停着在进度那里说（drainOfflineText），不重复。
+    const drainNote = `它在排空${l.resumeDesired === 'read-only' ? '；取消排空后回到排空之前的只读' : ''}。`
     return unreachable + (l.desired === 'read-only' ? '它设为了只读：恢复之后仍然不放入新数据。' : l.desired === 'drained' ? drainNote : '')
   }
   if (l.desired === 'read-only') return '已设为只读，不再放入新数据；已有数据照常可读。'
@@ -244,14 +256,34 @@ export function drainOfflineText(l: LocationInfo): string | null {
   return '它现在离线，只有这里有的数据读不出来，搬不走：要先点“上线”，排空才能完成。上线之后仍是排空，接着搬。'
 }
 
+/** namedBy 里备用存储位置的写法；别的都是副本要求。 */
+const FALLBACK_SETTING = '备用存储位置'
+
+/** 有没有副本要求点名它（只有备用存储位置点名它的不算）。 */
+export const namedByRequirement = (l: LocationInfo): boolean => l.namedBy?.some((n) => n !== FALLBACK_SETTING) ?? false
+
+/** 这里的副本搬不走、是因为设置点名了它。 */
+export const drainStuckByNaming = (l: LocationInfo): boolean => l.desired === 'drained' && (l.drainUnplaced?.namedCount ?? 0) > 0
+
 /** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
 export function drainUnplacedText(l: LocationInfo): string | null {
   if (l.desired !== 'drained' || !l.drainUnplaced?.count) return null
   const n = `${l.drainUnplaced.count.toLocaleString()} 份副本（${size(l.drainUnplaced.bytes)}）`
   const fallback = l.drainFallback === false
     ? '这次排空没有允许放到备用存储位置；其中保底份数需要的，取消排空后再排空一次并勾上“保底份数需要、别处放不下的副本放到备用存储位置”，会放到那里。'
-    : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者备用存储位置也放不下。'
-  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
+    : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者没有能放的备用存储位置。'
+  const { namedCount = 0, namedBy = [] } = l.drainUnplaced
+  const naming = `点名它的设置（${namedBy.join('、')}）没有别的存储位置可选。到放置策略页换成或加上别的存储位置，排空才能完成。`
+  if (namedCount === l.drainUnplaced.count) return `${n}搬不走：${naming}${fallback}`
+  const some = namedCount > 0 ? `其中 ${namedCount.toLocaleString()} 份是因为${naming}` : ''
+  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${some}${fallback}`
+}
+
+/** 排空中有副本在等别的存储位置上线时，说明等哪些、为什么；没有时返回 null。 */
+export function drainUnreachableText(l: LocationInfo): string | null {
+  if (l.desired !== 'drained' || !l.drainUnreachable?.count) return null
+  const { count, bytes, at } = l.drainUnreachable
+  return `${count.toLocaleString()} 份副本（${size(bytes)}）等存储位置 ${at.join('、')} 上线：策略要的副本里有的在那里，现在读不到。读得到之前这里的先留着，上线之后排空接着进行。`
 }
 
 /** 排空中有副本因为保底份数留在这里时，说明为什么、怎样让排空完成；没有时返回 null。 */

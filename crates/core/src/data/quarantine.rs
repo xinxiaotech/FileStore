@@ -270,7 +270,7 @@ impl DataLayer {
                 .entry((existing.clone(), no_new.clone(), loc))
                 .or_insert_with(|| {
                     let p = plan_avoiding(policy, &view, existing, no_new);
-                    if p.satisfied() {
+                    if p.full() {
                         return if p.add.is_empty() {
                             Refill::Done
                         } else {

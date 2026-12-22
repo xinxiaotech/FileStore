@@ -6,7 +6,7 @@ import { mixed } from '../fixtures/locations'
 import type { UploadItem } from '../model/fileOps'
 import { MoveDialog, UploadPanel } from '../views/FileDialogs'
 import { Loading, LoadFailed, PageHead } from '../views/parts'
-import { bindings, bindingsNow, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, pendingDelete, pendingMove, replicaRequirements } from '../fixtures/policy'
+import { bindings, bindingsNow, draftFs, draftRecording, fsLevel, fsLevelNow, matchingLocations, newFileRules, pendingDelete, pendingMove, pickable, replicaRequirements } from '../fixtures/policy'
 import { daemon, filesystem, nav } from '../fixtures/shell'
 import { filterEntries, type FileEntry } from '../model/files'
 import type { BlobFixture } from '../fixtures/structure'
@@ -74,6 +74,7 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
         onAction={(a, l) => setLast(`${ACTION_LABEL[a]}：${l.name}`)}
         onAdd={() => setLast('添加存储位置')}
         onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
+        onOpenPolicy={() => setLast('到放置策略页')}
       />
     </Framed>
   )
@@ -143,7 +144,7 @@ export function ShellStory({ state }: { state: 'lost' | 'notices' | 'loading' | 
       : {}
   return (
     <Framed active={state === 'notices' ? 'files' : 'locations'} last={last} shell={shell}>
-      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} />}
+      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} onOpenPolicy={() => {}} />}
       {state === 'notices' && <FilesView path={['照片', '2024']} filter={{ query: '', problemsOnly: false }} onFilter={() => {}} entries={photos2024} offline={offlineNotice} onOpenDir={() => {}} onSelect={() => {}} onAction={(a) => setLast(a)} />}
       {state === 'loading' && <div className="fs"><PageHead title="存储位置" lead="" /><Loading what="存储位置列表" /></div>}
       {state === 'failed' && <div className="fs"><PageHead title="存储位置" lead="" /><LoadFailed what="存储位置列表" error="常驻进程返回 500：元数据库被另一个进程锁着（database is locked）。" onRetry={() => setLast('重试')} /></div>}
@@ -213,14 +214,14 @@ export function FilesSummaryStory({ entries, blob }: { entries: FileEntry[]; blo
   )
 }
 
-export function PolicyStory({ draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, requirementPreview, rules, focus, pending: firstPending, now }: { draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; requirementPreview?: PolicyPreview; rules?: NewFileRules[]; focus?: string; pending?: PendingChange; now?: boolean }) {
+export function PolicyStory({ requirements = replicaRequirements, draft: first, target: firstTarget = 'binding', label, notes, preview: pv, requirement, requirementPreview, rules, focus, pending: firstPending, now }: { requirements?: ReplicaRequirement[]; draft?: BindingDraft; target?: 'binding' | 'fs'; label?: string; notes?: DraftNote[]; preview?: PolicyPreview; requirement?: ReplicaRequirement; requirementPreview?: PolicyPreview; rules?: NewFileRules[]; focus?: string; pending?: PendingChange; now?: boolean }) {
   const [draft, setDraft] = useState<BindingDraft | undefined>(first)
   const [target, setTarget] = useState(firstTarget)
   const [rows, setRows] = useState(now ? bindingsNow : bindings)
   const [pending, setPending] = useState<{ change: PendingChange; apply: () => void } | undefined>(firstPending && { change: firstPending, apply: () => {} })
   const [editing, setEditing] = useState<ReplicaRequirement | undefined>(requirement)
   const [fillsIn, setFillsIn] = useState<RequirementPart | undefined>()
-  const [reqs, setReqs] = useState(replicaRequirements)
+  const [reqs, setReqs] = useState(requirements)
   const [last, setLast] = useState('')
   const blank = (): ReplicaRequirement => ({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: matchingLocations('') }], usedBy: [] })
   // 调整顺序、删除先给出预览，确认后才做；预览用示意数据。
@@ -266,10 +267,10 @@ export function PolicyStory({ draft: first, target: firstTarget = 'binding', lab
         onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
         replicaRequirementFor={editing ? fillsIn : undefined}
         fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
-        canNameLocations
+        locations={pickable}
         onEditReplicaRequirement={(name) => { setEditing(reqs.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}
         replicaRequirementDraft={editing}
-        onReplicaRequirementDraft={setEditing}
+        onReplicaRequirementDraft={(d) => setEditing({ ...d, clauses: d.clauses.map((c) => ({ ...c, matched: matchingLocations(c.selector, c.named) })) })}
         onSaveReplicaRequirement={() => {
           if (editing && editing.name && !reqs.some((x) => x.name === editing.name)) setReqs([...reqs, editing])
           if (fillsIn && draft && editing) setDraft({ ...draft, [fillsIn]: editing.name })

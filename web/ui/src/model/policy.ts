@@ -1,3 +1,4 @@
+import { size } from '../format'
 import type { Tag } from './tag'
 import type { Duration, SizeValue } from './units'
 
@@ -6,12 +7,20 @@ import type { Duration, SizeValue } from './units'
 /** 份数：一个数字，或“全部”（all）。“全部”在副本要求条目里是符合条件的每个存储位置各一份，在保底份数、同时写几份持久副本里是能达到的上限。 */
 export type Count = number | 'all'
 
+/** 选择器点名的一个存储位置。记的是 id，改名后仍然指向它；已经移除的没有名字。 */
+export interface NamedLocation {
+  id: string
+  name: string | null
+}
+
 /** 副本要求条目：n of 选择器，可带分散条件。 */
 export interface ReplicaRequirementClause {
   /** 份数，至少 1。 */
   n: Count
-  /** 选择器：键=值（多个用逗号隔开），或点名的存储位置。 */
+  /** 按标签的选择器：键=值，多个用逗号隔开；空表示任意存储位置。点名时不看它。 */
   selector: string
+  /** 点名的存储位置；不给就是按标签。空的是还没有选，不能保存。 */
+  named?: NamedLocation[]
   /** 分散键：存储位置标签的键，取值相同的存储位置至多选一个；没有就是空。 */
   spreadBy: string
   /** 选择器现在匹配到的存储位置的名字，给用户核对；一个都没有时为空。 */
@@ -19,7 +28,7 @@ export interface ReplicaRequirementClause {
 }
 
 /** 条目本身：份数、选择器、分散键，不带“现在匹配到谁”。 */
-export type Clause = Pick<ReplicaRequirementClause, 'n' | 'selector' | 'spreadBy'>
+export type Clause = Pick<ReplicaRequirementClause, 'n' | 'selector' | 'named' | 'spreadBy'>
 
 /** 某个副本要求里的一个条目，用在别的页面提到它时（例如存储位置匹配到的条目）。 */
 export interface ClauseRef {
@@ -78,8 +87,8 @@ export interface FsLevelSettings {
   builtin: FsLevelParts
   /** 五部分都来自这里的文件数（没有任何绑定命中）；后端还没有时不给。 */
   fileCount?: number
-  /** 备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。selector 空表示不用；matched 是它现在匹配到的存储位置。后端还没有时不给。 */
-  fallback?: { selector: string; matched: string[] }
+  /** 备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。selector 空、也没有 named 表示不用；named 是点名的；matched 是它现在匹配到的存储位置。后端还没有时不给。 */
+  fallback?: { selector: string; named?: NamedLocation[]; matched: string[] }
   /** 现在放在备用存储位置上的副本：object 数和字节数；没有时为 null。 */
   onFallback: { objectCount: number; bytes: number } | null
 }
@@ -128,8 +137,10 @@ export interface BindingDraft {
   objectMax: SizeValue
   compress: boolean
   encrypt: boolean
-  /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空表示不用。 */
+  /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空、也没有点名表示不用。 */
   fallback: string
+  /** 备用存储位置点名的存储位置；不给就是按标签。空的是还没有选，不能保存。 */
+  fallbackNamed?: NamedLocation[]
 }
 
 /** 按当前存储位置对正在编辑的绑定算出的提示。bad 的不能保存。 */
@@ -149,6 +160,8 @@ export interface PolicyPreview {
   reclaimFrom: string[]
   /** 持久副本会变少时的提醒，例如“这 912 个文件的持久副本会从 2 份减到 1 份”；不会变少时没有。 */
   fewerCopies?: string
+  /** 现在先留着、以后才会回收的多余副本（见 laterText），不算在 reclaimBytes 和 fewerCopies 里；没有就不给。 */
+  later?: string
   /** 复制的目标空间够不够；不用复制时为 null。 */
   space: { ok: boolean; text: string } | null
   /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */
@@ -165,4 +178,10 @@ export interface PendingChange {
   title: string
   preview?: PolicyPreview
   error?: string
+}
+
+/** 现在先留着、以后才会回收的多余副本：在等哪些存储位置上线，是不是在等恢复保护结束。 */
+export function laterText(l: { bytes: number; waiting: string[]; onHold: boolean }): string {
+  const until = [...(l.waiting.length > 0 ? [`${l.waiting.join('、')} 上线、每份副本都读得到`] : []), ...(l.onHold ? ['恢复保护结束'] : [])]
+  return `多余的副本里有 ${size(l.bytes)} 现在先留着，等${until.join('、')}之后才会回收。`
 }

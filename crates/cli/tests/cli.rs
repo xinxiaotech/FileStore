@@ -244,6 +244,199 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
 }
 
 #[test]
+fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disks: Vec<_> = (0..3)
+        .map(|i| dir.path().join(format!("disk{i}")))
+        .collect();
+    for (i, d) in disks.iter().enumerate() {
+        std::fs::create_dir(d).unwrap();
+        let (name, path) = (format!("d{i}"), format!("path={}", d.display()));
+        let add = [
+            "location",
+            "add",
+            &name,
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ];
+        ok(&db, &add, None);
+    }
+    let fail = |args: &[&str]| -> String {
+        let out = run(&db, args, None);
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let add = ["fs", "requirement", "add", "两块", "--clause"];
+    let with = |rest: &[&'static str]| [&add[..], rest].concat();
+    // 不认识的名字、没有的条目、和条件混用、当成条件写：都拒绝，什么都不存。
+    assert!(
+        fail(&with(&["1", "--at", "1=dx"])).contains("没有名为 dx 的存储位置（现有：d0、d1、d2）")
+    );
+    assert!(fail(&with(&["1", "--at", "2=d0"])).contains("第 2 个条目不存在"));
+    assert!(fail(&with(&["1", "--at", "d0"])).contains("条目的序号"));
+    assert!(fail(&with(&["1:a=b", "--at", "1=d0"])).contains("只能用一种"));
+    // 名字写在了要条件的地方：说该用哪个参数；不是名字的照原来的说。
+    let why = fail(&with(&["1", "--clause", "all:d0"]));
+    assert!(why.contains("点名存储位置用 --at 2=d0"), "{why}");
+    let why = fail(&with(&["1:dx"]));
+    assert!(
+        why.contains("要写成 键=值") && !why.contains("--at"),
+        "{why}"
+    );
+    for (arg, at) in [
+        ("--fallback", "--fallback-at d1"),
+        ("--read-cache", "--read-cache-at d1"),
+        ("--write-cache", "--write-cache-at d1"),
+    ] {
+        let why = fail(&["fs", "policy", arg, "d1"]);
+        assert!(why.contains(at), "{arg}: {why}");
+        assert!(!fail(&["fs", "policy", arg, "dx"]).contains("-at"));
+    }
+    assert!(ok(&db, &["fs", "requirement", "list"], None).contains("还没有副本要求"));
+    // 第 1 个条目点名两块，第 2 个照旧。
+    let named = with(&["all", "--clause", "1:a=b", "--at", "1=d0", "--at", "1=d1"]);
+    ok(&db, &named, None);
+    let listed = || ok(&db, &["fs", "requirement", "list"], None);
+    let first = listed();
+    assert!(
+        first.contains("d0") && first.contains("d1") && first.contains("；1 份，放在 a=b"),
+        "{first}"
+    );
+    let set = ["fs", "requirement", "set", "两块"];
+    fail(&[&set[..], &["--at", "1=d0"]].concat());
+    ok(
+        &db,
+        &[
+            &set[..],
+            &["--clause", "all", "--at", "1=d0", "--at", "1=d1"],
+        ]
+        .concat(),
+        None,
+    );
+    ok(&db, &["fs", "policy", "--placement", "两块"], None);
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"hello"));
+    let counts = || -> Vec<usize> { disks.iter().map(|d| count_objects(d)).collect() };
+    assert_eq!(counts(), [1, 1, 0]);
+    // 改名之后还是那一个：列出现在的名字，放的地方不变；原来的名字给了别的存储位置也一样。
+    ok(&db, &["location", "rename", "d0", "新盘"], None);
+    ok(&db, &["location", "rename", "d2", "d0"], None);
+    let out = listed();
+    assert!(out.contains("新盘") && !out.contains("d0"), "{out}");
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"again"));
+    assert_eq!(counts(), [2, 2, 0]);
+    // 点名了只读的：预览里说现在不会往那里放。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "read-only"],
+        None,
+    );
+    let policy = ["fs", "policy"];
+    let out = ok(
+        &db,
+        &[&policy[..], &["--read-cache-at", "d1", "--dry-run"]].concat(),
+        None,
+    );
+    assert!(out.contains("点名的存储位置 d1 现在只读"), "{out}");
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "enabled"],
+        None,
+    );
+    // 缓存和备用存储位置各有自己的参数。
+    fail(&[&policy[..], &["--fallback-at", "d0", "--fallback", "a=b"]].concat());
+    fail(&[&policy[..], &["--fallback-at", "没有"]].concat());
+    let caches = [
+        "--write-cache-at",
+        "d1",
+        "--read-cache-at",
+        "d0",
+        "--fallback-at",
+        "d0",
+        "--fallback-at",
+        "d1",
+    ];
+    let out = ok(&db, &[&policy[..], &caches].concat(), None);
+    assert!(
+        out.contains("读缓存 1 份，放在 d0，有效期")
+            && out.contains("写缓存 1 份，放在 d1，有效期")
+            && (out.contains("备用存储位置：d0、d1") || out.contains("备用存储位置：d1、d0")),
+        "{out}"
+    );
+    let status = ok(&db, &["maintain", "status"], None);
+    assert!(status.contains("写缓存 1 份，放在 d1"), "{status}");
+
+    // 被点名的不能普通移除，说出是哪些；usage 里也看得到。
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(usage.contains("点名它的设置：副本要求 "), "{usage}");
+    let drain = |name| {
+        let args = ["location", "set", name, "--desired", "drained"];
+        ok(&db, &args, None)
+    };
+    let out = drain("d1");
+    assert!(
+        out.contains("点名它的设置：")
+            && out.contains("副本要求 两块（文件系统级设置 · 预期位置）")
+            && out.contains("排空不会完成：用 fs requirement set"),
+        "{out}"
+    );
+    let refused = fail(&["location", "remove", "d1"]);
+    assert!(
+        refused.contains("副本要求 两块（文件系统级设置 · 预期位置）")
+            && refused.contains("文件系统级设置 · 写缓存")
+            && refused.contains("备用存储位置")
+            && refused.contains("fs requirement set（--clause 和 --at）改"),
+        "{refused}"
+    );
+    // 强制移除之后显示“已移除的存储位置”，条目算未达成，别处的副本都在。
+    let out = ok(&db, &["location", "remove", "d1", "--force"], None);
+    assert!(out.contains("还点名它的设置："), "{out}");
+    assert!(listed().contains("已移除的存储位置"));
+    let status = ok(&db, &["maintain", "status"], None);
+    assert!(
+        status.contains("副本要求 两块（文件系统级设置 · 预期位置）、")
+            && status.contains("去掉或换掉"),
+        "{status}"
+    );
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("未满足 2"), "{out}");
+    assert_eq!(count_objects(&disks[0]), 2);
+    // 只改名字时可以先留着它；重新给条目时去掉。
+    ok(&db, &[&set[..], &["--rename", "一块"]].concat(), None);
+    assert!(listed().contains("已移除的存储位置"));
+    let set = ["fs", "requirement", "set", "一块"];
+    ok(
+        &db,
+        &[&set[..], &["--clause", "all", "--at", "1=新盘"]].concat(),
+        None,
+    );
+    assert!(!listed().contains("一块：每个各一份，放在 已移除"));
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("未满足 0"), "{out}");
+    // 只点名了这一个，排空它：副本搬不走，说出是哪个设置、怎样改。改了就搬走。
+    // 这次排空不用备用存储位置，不然副本先放到那里。
+    let no_fallback = ["location", "set", "新盘", "--desired", "drained"];
+    ok(&db, &[&no_fallback[..], &["--no-fallback"]].concat(), None);
+    ok(&db, &["maintain", "reconcile"], None);
+    let usage = || ok(&db, &["location", "usage", "新盘"], None);
+    let out = usage();
+    assert!(
+        out.contains("预期位置放不下的副本 2（10 字节）：点名它的设置（副本要求 一块（")
+            && !out.contains("符合条件的存储位置不够"),
+        "{out}"
+    );
+    let here = ["--at", "1=新盘", "--at", "1=d0"];
+    ok(&db, &[&set[..], &["--clause", "1"], &here].concat(), None);
+    ok(&db, &["maintain", "reconcile"], None);
+    assert!(usage().contains("副本 0，"));
+}
+
+#[test]
 fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
@@ -670,6 +863,42 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "keep me");
 }
 
+/// 策略要的副本里有一份在没接上的盘上：排空等它，`location usage` 说等哪个存储位置。
+#[test]
+fn a_drain_names_the_storage_location_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disk = |i: usize| dir.path().join(format!("disk{i}"));
+    for i in 0..3 {
+        std::fs::create_dir(disk(i)).unwrap();
+        let (name, path) = (format!("d{i}"), format!("path={}", disk(i).display()));
+        let add = ["location", "add", &name, "--driver", "local-dir"];
+        ok(&db, &[&add[..], &["-c", &path]].concat(), None);
+    }
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"hello"));
+    let on: Vec<usize> = (0..3).filter(|i| count_objects(&disk(*i)) > 0).collect();
+    let (from, away) = (format!("d{}", on[0]), format!("d{}", on[1]));
+    let elsewhere = dir.path().join("away");
+    std::fs::rename(disk(on[1]), &elsewhere).unwrap();
+    let drain = ["location", "set", &from, "--desired", "drained"];
+    ok(&db, &drain, None);
+    ok(&db, &["maintain", "reconcile"], None);
+    let usage = || ok(&db, &["location", "usage", &from], None);
+    let out = usage();
+    assert!(
+        out.contains(&format!("等存储位置 {away} 上线的副本 1（5 字节）"))
+            && !out.contains("预期位置放不下的副本"),
+        "{out}"
+    );
+    std::fs::rename(&elsewhere, disk(on[1])).unwrap();
+    assert!(!usage().contains("上线的副本"));
+    ok(&db, &["maintain", "reconcile"], None);
+    assert!(usage().contains("副本 0，"));
+}
+
 #[test]
 fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     let dir = tempfile::tempdir().unwrap();
@@ -797,8 +1026,15 @@ fn maintain_status_points_at_what_needs_doing() {
     // 策略要两份，但只有一个存储位置：副本不足。
     ok(&db, &["fs", "policy", "--copies", "2"], None);
     let s = ok(&db, &["maintain", "status"], None);
-    assert!(s.contains("1 个 object 的副本不足"), "{s}");
+    // 按现在的存储位置凑不满，调和补不齐，不叫人去跑它；加了第二个之后才是。
+    assert!(
+        s.contains("1 个 object 的副本不足：按现在的存储位置")
+            && !s.contains("副本不足：运行 maintain reconcile"),
+        "{s}"
+    );
     add("d2");
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(s.contains("副本不足：运行 maintain reconcile"), "{s}");
     ok(&db, &["maintain", "reconcile"], None);
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("没有待处理的事"), "{s}");
@@ -1407,6 +1643,35 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     assert!(ok(&db, &["file", "tag", "ls", "/录播/2024/旧.ts"], None).is_empty());
     let shown = ok(&db, &["file", "rule", "show", "/录播/2024"], None);
     assert!(shown.contains("上级目录 /录播 设了规则"), "{shown}");
+
+    // 对放置的影响按存储位置真正的状态算：新标签命中的绑定点名了另一块盘。
+    let second = dir.path().join("disk2");
+    std::fs::create_dir(&second).unwrap();
+    let config = format!("path={}", second.display());
+    let add = [
+        "location",
+        "add",
+        "d2",
+        "--driver",
+        "local-dir",
+        "-c",
+        &config,
+    ];
+    ok(&db, &add, None);
+    let req = ["fs", "requirement", "add", "录制盘", "--clause", "1"];
+    ok(&db, &[&req[..], &["--at", "1=d2"]].concat(), None);
+    let bind = ["fs", "binding", "add", "用途=录制", "--placement", "录制盘"];
+    ok(&db, &bind, None);
+    let dry_run = || ok(&db, &["file", "rule", "apply", "/录播", "--dry-run"], None);
+    let out = dry_run();
+    assert!(
+        out.contains("预计复制 3 字节：d1 → d2 3 字节") && !out.contains("离线"),
+        "{out}"
+    );
+    let desired = |d| ok(&db, &["location", "set", "d2", "--desired", d], None);
+    desired("read-only");
+    assert!(dry_run().contains("点名的存储位置 d2 现在只读"));
+    desired("enabled");
 
     // 对已有文件应用：先只列出，再执行。
     let dry = ok(&db, &["file", "rule", "apply", "/录播", "--dry-run"], None);

@@ -6,7 +6,7 @@ import { Card, Chip, Kv, Note, PageHead, Pending, TagChip, type Kind } from './p
 function health(h: Health): { kind: Kind; text: string } {
   switch (h.state) {
     case 'ok': return h.unavailable ? { kind: 'warn', text: `${h.have} / ${h.need} 份 · ${h.unavailable} 份暂不可用` } : { kind: 'ok', text: `${h.have} / ${h.need} 份` }
-    case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}` }
+    case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}${h.namesRemoved ? ' · 点名的存储位置已移除' : ''}` }
     case 'unreadable': return { kind: 'bad', text: '暂不可读 · 存储位置离线' }
     case 'partly-unreadable': return { kind: 'bad', text: '部分暂不可读' }
     case 'cache-only': return { kind: 'warn', text: '还没有持久副本' }
@@ -183,8 +183,9 @@ export function PlacementBlock({ d }: { d: FileDetail }) {
             <div>{r.requirement}</div>
             <div className="row" style={{ marginTop: 6, gap: 6 }}>
               <span className="muted">需要 {r.need} 份 · 已有 {r.have} 份</span>
-              <Chip kind={r.online >= r.need ? 'ok' : 'warn'}>{`在线 ${r.online} 份${r.onlineNote ? ` · ${r.onlineNote}` : ''}`}</Chip>
+              <Chip kind={r.online >= r.need && !r.removed ? 'ok' : 'warn'}>{`在线 ${r.online} 份${r.onlineNote ? ` · ${r.onlineNote}` : ''}`}</Chip>
             </div>
+            {r.removed && <div className="muted" style={{ marginTop: 4 }}>{`点名的存储位置里有 ${r.removed} 个已经移除，这个条目算未达成；到放置策略页去掉或换掉它。`}</div>}
             {r.missingKey && <div className="muted" style={{ marginTop: 4 }}>{r.missingKey}</div>}
           </div>
         ))}

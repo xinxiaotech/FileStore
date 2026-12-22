@@ -28,12 +28,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use filestore_core::data::DataLayer;
+use filestore_core::data::{DataLayer, DrainWaits};
 use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
-use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
+use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -619,6 +619,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 json::object(&[
                     ("lost", removed.lost.to_string()),
                     ("quarantined", removed.quarantined.to_string()),
+                    // 还点名它的设置（强制移除时可能有）：从此显示“已移除的存储位置”。
+                    ("named_by", strings(&removed.named_by)),
                 ]),
             ))
         }
@@ -947,6 +949,15 @@ fn status(svc: &Services) -> Response {
                 "repair_paused",
                 repair_api::paused_json(svc).unwrap_or_else(|_| "[]".into()),
             ),
+            // 点名了已经移除的存储位置的设置，每个这样的存储位置一句；读不出来时是空的。
+            (
+                "named_removed",
+                strings(
+                    &svc.meta
+                        .with(|c| filestore_core::policy_store::naming_removed(c))
+                        .unwrap_or_default(),
+                ),
+            ),
             // 元数据库恢复之后的恢复保护；没有是 null。
             (
                 "recovery_hold",
@@ -956,28 +967,33 @@ fn status(svc: &Services) -> Response {
     )
 }
 
+fn strings(list: &[String]) -> String {
+    json::array(list.iter().map(|s| json::string(s)).collect())
+}
+
 fn locations_json(svc: &Services) -> String {
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
+    let policy = filestore_core::policy_store::config(&svc.meta)
+        .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
+    let names: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
-        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、
-        // 受保护的缓存副本）。
+        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、等
+        // 别的存储位置上线的、受保护的缓存副本）。
         let draining = r.desired == DesiredState::Drained;
-        let waiting = |f: &dyn Fn() -> Result<(usize, u64), _>| {
-            if draining && occ.replica_count > 0 {
-                f().ok()
-            } else if draining {
-                Some((0, 0))
-            } else {
-                None
-            }
+        let empty = occ.replica_count == 0;
+        let (protected, waits) = match (draining, empty) {
+            (false, _) => (None, None),
+            (true, true) => (Some((0, 0)), Some(DrainWaits::default())),
+            (true, false) => (
+                svc.layer.protected_on(r.id).ok(),
+                svc.layer.drain_waits(r.id).ok(),
+            ),
         };
-        let protected = waiting(&|| svc.layer.protected_on(r.id));
-        let unplaced = waiting(&|| svc.layer.unplaced_on(r.id));
         let problem = svc.live.problem_of(r.id);
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
@@ -1010,6 +1026,13 @@ fn locations_json(svc: &Services) -> String {
         out.push(json::object(&[
             ("id", json::string(&r.id.to_string())),
             ("name", json::string(&r.name)),
+            // 点名它的设置，移除之前要先改掉；设置读不出来时是 null。
+            (
+                "named_by",
+                policy.as_ref().map_or("null".into(), |(c, f)| {
+                    strings(&filestore_core::policy_store::naming(c, f.as_ref(), r.id))
+                }),
+            ),
             ("driver", json::string(&r.driver)),
             ("desired", json::string(locations::desired_name(r.desired))),
             (
@@ -1027,9 +1050,46 @@ fn locations_json(svc: &Services) -> String {
             ("protected_bytes", json::opt_u64(protected.map(|p| p.1))),
             (
                 "unplaced_count",
-                json::opt_u64(unplaced.map(|p| p.0 as u64)),
+                json::opt_u64(waits.as_ref().map(|w| w.unplaced.0 as u64)),
             ),
-            ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
+            (
+                "unplaced_bytes",
+                json::opt_u64(waits.as_ref().map(|w| w.unplaced.1)),
+            ),
+            // 其中因为设置点名了它、又没有别的存储位置可选才放不下的，和是哪些设置。
+            (
+                "unplaced_named_count",
+                json::opt_u64(waits.as_ref().map(|w| w.named.0 as u64)),
+            ),
+            (
+                "unplaced_named_by",
+                match (&waits, &policy) {
+                    (Some(w), Ok((c, _))) => strings(
+                        &filestore_core::policy_store::placements_text(c, &w.named_placements),
+                    ),
+                    _ => "null".into(),
+                },
+            ),
+            // 别处的份数够了，但有的在这几个读不到的存储位置上。
+            (
+                "unreachable_count",
+                json::opt_u64(waits.as_ref().map(|w| w.unreachable.0 as u64)),
+            ),
+            (
+                "unreachable_bytes",
+                json::opt_u64(waits.as_ref().map(|w| w.unreachable.1)),
+            ),
+            (
+                "unreachable_at",
+                waits.as_ref().map_or("null".into(), |w| {
+                    strings(
+                        &w.unreachable_at
+                            .iter()
+                            .map(|l| names.show(*l))
+                            .collect::<Vec<_>>(),
+                    )
+                }),
+            ),
             ("tags", format!("{{{}}}", tags.join(","))),
             // 下线或排空中：上线、取消排空之后回到的期望状态（启用或只读）。
             (

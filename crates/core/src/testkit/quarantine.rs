@@ -134,6 +134,8 @@ fn a_copy_refuses_a_location_whose_replica_was_just_quarantined() {
     let sources = [crate::data::Replica {
         loc: good,
         cache: false,
+        fallback: false,
+        held: false,
     }];
     damage_and_quarantine(&m, object, bad);
     assert_eq!(

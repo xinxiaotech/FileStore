@@ -1,6 +1,5 @@
 //! 文件的接口：列目录、上传、下载，查看一个文件的副本状态、放置状态和存储结构，以及核对单个文件。
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use filestore_core::data::{
@@ -10,28 +9,24 @@ use filestore_core::data::{
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
 use filestore_core::naming::{Attr, Ctx, Entry, Fs, Ino, Kind, RenameFlags, RuleTag, TagOrigin};
-use filestore_core::placement::Count;
+use filestore_core::placement::{Count, LocationNames};
 use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
 
 /// 存储位置 id 对应的名字；已经移除的存储位置没有名字，用 id 代替。
-struct Names(HashMap<LocationId, String>);
+struct Names(LocationNames);
 
 impl Names {
     fn load(svc: &Services) -> Self {
-        Names(
-            locations::list(&svc.meta)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| (r.id, r.name))
-                .collect(),
-        )
+        Names(locations::names(&svc.meta).unwrap_or_default())
     }
 
     fn of(&self, id: LocationId) -> String {
-        self.0.get(&id).cloned().unwrap_or_else(|| id.to_string())
+        self.0
+            .get(id)
+            .map_or_else(|| id.to_string(), str::to_string)
     }
 }
 
@@ -76,7 +71,7 @@ fn readable_name(r: Readable) -> &'static str {
 
 /// 一个文件的副本状况，按它最差的 object 算。状态从重到轻：
 /// `unreadable` 全都读不到；`partly-unreadable` 一部分读不到；`cache-only` 有数据还没有持久副本；
-/// `partial` 持久副本不够；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
+/// `partial` 预期位置没有达成（持久副本不够，或者条目点名的存储位置已经移除）；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
 /// `min_copies` 是保底份数：要求几份、按计数键算现在有几份、其中几份是缓存副本。
 fn health_json(p: &PlacementStatus, names: &Names) -> String {
     let need: usize = p.clauses.iter().map(|c| c.needed).sum();
@@ -91,6 +86,7 @@ fn health_json(p: &PlacementStatus, names: &Names) -> String {
         Readable::Partial => "partly-unreadable",
         _ if p.cache_only_object_count > 0 => "cache-only",
         _ if have < need => "partial",
+        _ if p.object_count > 0 && p.clauses.iter().any(|c| c.removed > 0) => "partial",
         _ => "ok",
     };
     json::object(&[
@@ -244,16 +240,14 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
             .clauses
             .iter()
             .map(|c| {
-                let selector: Vec<String> = c
-                    .clause
-                    .selector
-                    .0
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect();
+                let selector = &c.clause.selector;
                 json::object(&[
                     ("count", count_json(c.clause.count)),
-                    ("selector", json::string(&selector.join(","))),
+                    (
+                        "selector",
+                        json::opt_string(selector.conditions_text().as_deref()),
+                    ),
+                    ("named", crate::policy_api::named_json(selector, &names.0)),
                     (
                         "spread_by",
                         c.clause
@@ -265,6 +259,7 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
                     ("have", c.have.to_string()),
                     ("available", c.available.to_string()),
                     ("no_match", c.no_match.to_string()),
+                    ("removed", c.removed.to_string()),
                     ("spread_key_missing", c.spread_key_missing.to_string()),
                 ])
             })
@@ -344,7 +339,7 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
     fields.push((
         "policy",
         if attr.kind == Kind::File {
-            policy_json(svc, attr.ino)?
+            policy_json(svc, &names, attr.ino)?
         } else {
             "null".into()
         },
@@ -381,7 +376,7 @@ fn tags_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
 }
 
 /// 这个文件的策略：各部分的值写成一句话，以及来自哪里（第几条绑定、文件系统级设置、内置默认）。
-fn policy_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
+fn policy_json(svc: &Services, names: &Names, ino: Ino) -> Result<String, (u16, String)> {
     use filestore_core::policy_store::{self, Part, PartOrigin};
     let tags: filestore_core::placement::Tags = svc
         .fs
@@ -403,14 +398,14 @@ fn policy_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
                         "binding",
                         (i + 1).to_string(),
                         json::string(&policy_store::condition_text(&b.condition)),
-                        policy_store::part_text(&config, &b.parts, *part),
+                        policy_store::part_text(&config, &b.parts, *part, &names.0),
                     )
                 }
                 PartOrigin::FsLevel => (
                     "fs_level",
                     "null".into(),
                     "null".into(),
-                    policy_store::part_text(&config, &config.fs_level, *part),
+                    policy_store::part_text(&config, &config.fs_level, *part, &names.0),
                 ),
                 PartOrigin::Builtin => ("builtin", "null".into(), "null".into(), None),
             };

@@ -609,8 +609,7 @@ impl Fs {
         sel: &Selection,
     ) -> Result<crate::policy_preview::Preview, FsError> {
         let config = crate::policy_store::config(&self.meta)?;
-        let fallback = crate::policy_store::fallback(&self.meta)?
-            .and_then(|s| crate::policy_store::parse_selector(&s).ok());
+        let fallback = crate::policy_store::fallback(&self.meta)?;
         Ok(crate::policy_preview::preview_tag_changes(
             &self.meta,
             &self.data.location_view(),

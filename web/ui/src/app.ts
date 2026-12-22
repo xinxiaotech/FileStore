@@ -39,6 +39,15 @@ export function takeIntent(i: Intent): boolean {
   return true
 }
 
+/** 放置设置里需要用户改的：还点名着已经移除的存储位置。概览页列出，导航上计在放置策略页。 */
+export function policyAttention(status: Status): AttentionItem[] {
+  const out: AttentionItem[] = []
+  if (status.namedRemoved.length > 0) {
+    out.push({ level: 'warn', title: '有设置点名了已经移除的存储位置', detail: `${status.namedRemoved.join('；')}：预期位置里点名它的条目一直算未达成，缓存和备用存储位置少了它。在放置策略页去掉或换掉它。`, action: { label: '去修改', page: 'policy' } })
+  }
+  return out
+}
+
 /**
  * 完整性方面需要用户处理的事，概览页列出，导航上计数：上次检查发现没有好副本的 object，
  * 暂停了自动修复的存储位置（照常修复或者重新检查之后消失），上次检查发现、但没有隔离的其他有问题的副本

@@ -2,7 +2,8 @@ import { useEffect, useRef, type ReactNode } from 'react'
 import { date, size } from '../format'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PendingChange, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
 import { tagsText } from '../model/tag'
-import { clauseText } from './clause'
+import { clauseText, namedText } from './clause'
+import { LocationSelector, type PickableLocation } from './LocationSelector'
 import { TagsField } from './TagsField'
 import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pending, Select, SizeField, TagChip } from './parts'
 
@@ -50,8 +51,8 @@ export interface PolicyViewProps {
   replicaRequirementFor?: RequirementPart
   /** 编辑文件系统级设置时，备用存储位置的选择器现在匹配到的存储位置。 */
   fallbackMatched?: string[]
-  /** 能不能直接点名存储位置（从列表里选）；后端还没有时不给，说明里把它标成未实现。 */
-  canNameLocations?: boolean
+  /** 现有的存储位置，点名时从里面勾选。 */
+  locations: PickableLocation[]
   onEditReplicaRequirement: (name: string) => void
   /**
    * 从别的页面点了某个副本要求过来（例如存储位置详情）：这一行加底色。
@@ -216,7 +217,9 @@ export function PolicyView(p: PolicyViewProps) {
             {p.notes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
             {p.fsLevel.fallback ? (
               <div className="muted">
-                {p.fsLevel.fallback.selector
+                {p.fsLevel.fallback.named
+                  ? `备用存储位置：${namedText(p.fsLevel.fallback.named)}。`
+                  : p.fsLevel.fallback.selector
                   ? `备用存储位置：${p.fsLevel.fallback.selector}（现在匹配：${p.fsLevel.fallback.matched.join('、') || '没有'}）。`
                   : '备用存储位置：不用。预期位置和写缓存凑不够保底份数时，写入会失败。'}
                 {p.fsLevel.onFallback && `现在有 ${p.fsLevel.onFallback.objectCount.toLocaleString()} 个 object（${size(p.fsLevel.onFallback.bytes)}）临时放在那里。`}
@@ -292,10 +295,9 @@ export function PolicyView(p: PolicyViewProps) {
               {fs && !p.fsLevel.fallback && <div className="row"><span className="muted">备用存储位置</span>{todo}</div>}
               {fs && p.fsLevel.fallback && (
                 <div className="stack" style={{ gap: 6 }}>
-                  <Field label="备用存储位置" mono value={d.fallback} onChange={(v) => set('fallback', v)} placeholder="留空表示不用" hint={p.canNameLocations
-                    ? '预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后淘汰。留空时凑不够就写入失败。填存储位置标签（键=值），或直接点名存储位置；不会自动包括以后新加的存储位置，除非标签正好符合。'
-                    : <>预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后淘汰。留空时凑不够就写入失败。填存储位置标签（键=值），几个用逗号分隔、全部符合才算；不会自动包括以后新加的存储位置，除非标签正好符合。 <Pending state="未实现">直接点名存储位置</Pending></>} />
-                  {d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
+                  <LocationSelector label="备用存储位置" selector={d.fallback} named={d.fallbackNamed} locations={p.locations} placeholder="键=值，几个用逗号分隔；留空表示不用" onChange={(v) => p.onDraft({ ...d, fallback: v.selector, fallbackNamed: v.named })} />
+                  <small className="hint">预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后淘汰。不用时凑不够就写入失败。不会自动包括以后新加的存储位置，除非按标签写而标签正好符合。</small>
+                  {!d.fallbackNamed && d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
                 </div>
               )}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
@@ -330,7 +332,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} canNameLocations={p.canNameLocations} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
           </div>
         </Card>
         )}
@@ -370,6 +372,7 @@ function PreviewBlock({ preview: v }: { preview?: PolicyPreview }) {
       {v.conflict && <Note kind="warn">{v.conflict}</Note>}
       {v.space && !v.space.ok && <Note kind="bad">{v.space.text}</Note>}
       {v.fewerCopies && <Note kind="warn">{v.fewerCopies}</Note>}
+      {v.later && <Note kind="warn">{v.later}</Note>}
       <div className="grid4">
         <div><div className="muted">受影响的文件</div><div className="big">{v.fileCount.toLocaleString()}</div></div>
         <div>
@@ -408,7 +411,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, canNameLocations }: { d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; canNameLocations?: boolean }) {
+function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
   const box = useRef<HTMLDivElement>(null)
   // 从上面的下拉框跳过来的：滚到编辑器这里。
@@ -421,16 +424,14 @@ function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, 
         <div key={i} className="stack" style={{ gap: 6 }}>
           <div className="row" style={{ alignItems: 'flex-end' }}>
             <div style={{ flex: '0 0 auto' }}><CountField label="存几份" min={1} value={r.n} onChange={(v) => edit(i, { n: v })} /></div>
-            <div style={{ flex: '1 1 200px' }}><Field label="放在哪些存储位置" mono value={r.selector} onChange={(v) => edit(i, { selector: v })} placeholder="留空表示任意存储位置" /></div>
             <div style={{ flex: '1 1 160px' }}><Field label="这个标签相同的至多一份" mono value={r.spreadBy} onChange={(v) => edit(i, { spreadBy: v })} placeholder="例如 disk；留空不限" /></div>
             <button type="button" className="btn" disabled={d.clauses.length === 1} title={d.clauses.length === 1 ? '至少要有一个条目' : undefined} onClick={() => onChange({ ...d, clauses: d.clauses.filter((_, j) => j !== i) })}>删除</button>
           </div>
+          <LocationSelector label="放在哪些存储位置" selector={r.selector} named={r.named} locations={locations} placeholder="键=值，几个用逗号分隔；留空表示任意存储位置" onChange={(v) => edit(i, { selector: v.selector, named: v.named })} />
           <Matched c={r} />
         </div>
       ))}
-      {canNameLocations
-        ? <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），或直接点名存储位置。只按标签和名字挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。</Note>
-        : <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”填存储位置标签（键=值），几个用逗号分隔、全部符合才算。只按标签挑，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。 <Pending state="未实现">直接点名存储位置</Pending></Note>}
+      <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”按标签时填存储位置标签（键=值），几个用逗号分隔、全部符合才算；点名时从列表里勾选，之后改名不受影响。只看标签和点名，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。</Note>
       {notes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
       {(preview || previewLoading) && <PreviewBlock preview={preview} />}
       <div className="row">
@@ -461,9 +462,17 @@ function PlacementState({ s, files }: { s: NonNullable<BindingRow['placement']> 
   return <Chip kind="warn">{`${s.files.toLocaleString()} 个文件未达成`}</Chip>
 }
 
-/** 条目现在匹配到的存储位置。选择器留空时匹配任意存储位置，新加的条目在算出匹配之前也这样说。 */
+/**
+ * 条目现在匹配到的存储位置。选择器留空时匹配任意存储位置，新加的条目在算出匹配之前也这样说。
+ * 点名的已经写在条目里，只说有几个已经移除。
+ */
 function Matched({ c }: { c: ReplicaRequirementClause }) {
+  if (c.named) {
+    const removed = c.named.length - c.matched.length
+    if (!c.named.length) return <span className="muted">至少选一个存储位置</span>
+    return removed > 0 ? <div className="matched"><Chip kind="warn">{`点名的有 ${removed} 个已经移除，这个条目算未达成`}</Chip></div> : null
+  }
   if (!c.selector.trim()) return <span className="muted">没写条件：任意存储位置都符合</span>
-  if (!c.matched.length) return <Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip>
+  if (!c.matched.length) return <div className="matched"><Chip kind="warn">现在没有存储位置符合，这个条目达不成</Chip></div>
   return <span className="muted">现在匹配：{c.matched.join('、')}</span>
 }

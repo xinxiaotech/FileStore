@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
-import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, type CheckEvery, type LocationInfo } from '../model/location'
+import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
@@ -112,8 +112,13 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
           <tbody>{p.affected.map((a) => <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>)}</tbody>
         </table>
       )}
-      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐。`}</span>}
+      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐${namedByRequirement(p.l) ? '；点名它的条目只在它点名的别的存储位置里补' : ''}。`}</span>}
       {(p.l.quarantinedCount ?? 0) > 0 && <span className="muted">{`这里还有 ${p.l.quarantinedCount!.toLocaleString()} 份被隔离的副本：它们的记录一并丢掉，文件留在存储位置里。`}</span>}
+      {(p.l.namedBy?.length ?? 0) > 0 && (
+        <Note kind="warn">
+          <b>还有设置点名它：</b>{p.l.namedBy!.join('、')}。{forcedNamingText(p.l)}最好先到放置策略页改掉它们。
+        </Note>
+      )}
       <span className="muted">{SNAPSHOTS_STAY}</span>
       <label className="field">
         <span>输入名称确认</span>
@@ -127,6 +132,13 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
       )}
     </Dialog>
   )
+}
+
+/** 强制移除之后，点名它的设置会怎样：副本要求的条目和备用存储位置不一样。 */
+function forcedNamingText(l: LocationInfo): string {
+  const shown = '移除后它们显示“已移除的存储位置”，'
+  if (!namedByRequirement(l)) return `${shown}这里不再接下副本；没有点名别的存储位置时等于没有备用存储位置。`
+  return `${shown}预期位置里点名它的条目算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
 }
 
 const btnCancel = (label: string, onClick: () => void) => (
@@ -341,9 +353,10 @@ export function EnablePreviewDialog(p: {
 /**
  * 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。
  * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
- * fallback：文件系统设置的备用存储位置（选择器的写法）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
+ * fallback：文件系统设置的备用存储位置（选择器的写法，或者点名的存储位置的名字）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
  * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
  * policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
+ * 还有设置点名它（l.namedBy）时先说明：用作预期位置的副本要求没有别的存储位置可选时排空完不成；onOpenPolicy 到放置策略页。
  * onConfirm 收到的是这次排空可不可以用备用存储位置（不问时是 true）。
  */
 export function DrainDialog(p: {
@@ -353,6 +366,7 @@ export function DrainDialog(p: {
   fallback: string | null
   fallbackMatched?: string[]
   policyError?: string | null
+  onOpenPolicy: () => void
   onCancel: () => void
   onConfirm: (allowFallback: boolean) => void
 }) {
@@ -381,13 +395,19 @@ export function DrainDialog(p: {
           <div>
             {p.l.objectCount > 0
               ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置{p.l.observed === 'offline' ? '' : '；搬完之前照常可读'}。</>
-              : '这里现在没有副本，不用搬数据。排空后不再往这里放新数据，可以移除。'}
+              : `这里现在没有副本，不用搬数据。排空后不再往这里放新数据${p.l.namedBy?.length ? '' : '，可以移除'}。`}
           </div>
           {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null && !unknown ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
           {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
         </>
       )}
       {drainOfflineText(p.l) && <Note kind="warn">{drainOfflineText(p.l)}</Note>}
+      {(p.l.namedBy?.length ?? 0) > 0 && (
+        <Note kind="warn">
+          <b>点名它的设置：</b>{p.l.namedBy!.join('、')}。{hasReplicas && namedByRequirement(p.l) ? '其中用作预期位置的副本要求，没有别的存储位置可选时，这里的副本搬不走：到放置策略页换成或加上别的存储位置，排空才能完成。移除之前也要先改掉它们。' : '移除之前要先到放置策略页改掉它们。'}
+          <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onOpenPolicy}>到放置策略页</button></div>
+        </Note>
+      )}
       {ask && unknown && <Note kind="warn">读不到放置策略，不知道有没有设置备用存储位置：{p.policyError}。下面这一项照样记下，设置了备用存储位置时按它做。</Note>}
       {ask && (
         <Check
@@ -412,18 +432,25 @@ const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录，没有�
 /**
  * 移除（已排空，或者已下线并且这里没有副本）：输入名称确认。
  * pendingDeleteCount：这里还等着回收的文件数（已经搬走或删掉、过了宽限期才真正删除的旧文件）；还有的时候不能移除，说明原因。
+ * 还有副本要求或备用存储位置点名它（l.namedBy）时也不能移除，列出是哪些。
  * 这里还有被隔离的副本（l.quarantinedCount）时照样能移除，先说明有几份：它们的记录随之丢掉，文件留在存储位置里。
  */
 export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
   const quarantined = p.l.quarantinedCount ?? 0
   const waiting = (p.pendingDeleteCount ?? 0) > 0
+  const named = p.l.namedBy ?? []
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting} onClick={p.onConfirm}>移除</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
     >
       <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
+      {named.length > 0 && (
+        <Note kind="warn">
+          <b>现在还不能移除：</b>还有设置点名它：{named.join('、')}。先到放置策略页，在这些设置里去掉或换掉它（没有被引用的副本要求可以删掉），再来移除。
+        </Note>
+      )}
       {quarantined > 0 && (
         <Note kind="warn">
           这里还有 <b>{quarantined.toLocaleString()} 份被隔离的副本</b>（检查时发现损坏或丢失的，已经不算副本）。移除时它们的记录随之丢掉，文件留在存储位置里，之后不会再被 FileStore 列出或删除。

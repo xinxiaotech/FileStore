@@ -47,6 +47,7 @@
 .fs .btn.small { min-height: 32px; padding: 0 10px; font-size: 12px; }
 
 .fs .chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; line-height: 20px; font-weight: 500; white-space: nowrap; }
+.fs .matched .chip { white-space: normal; } /* 整句的说明：窄屏上折行，不撑宽页面 */
 .fs .chip i { flex: none; display: block; background: currentColor; }
 .fs .chip.ok { color: var(--ok); background: var(--ok-bg); } .fs .chip.ok i { width: 8px; height: 8px; border-radius: 50%; }
 .fs .chip.warn { color: var(--warn); background: var(--warn-bg); } .fs .chip.warn i { width: 9px; height: 8px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }

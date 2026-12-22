@@ -12,40 +12,142 @@ use crate::storage::LocationId;
 /// 存储位置的标签：键值对，全部由用户设置。
 pub type Tags = BTreeMap<String, String>;
 
-/// 按标签筛选存储位置：所有条件都满足才匹配；没有条件时匹配所有存储位置。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Selector(pub Vec<(String, String)>);
+/// 筛选存储位置：按标签，或者点名若干个存储位置，两种写法二选一。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selector {
+    /// 所有条件都满足才匹配；没有条件时匹配所有存储位置。
+    Tags(Vec<(String, String)>),
+    /// 点名的存储位置，记的是存储位置的 id，改名后仍然指向它。已经移除的留在集合里，不匹配
+    /// 任何存储位置；集合空着（存不下）也什么都不匹配。
+    Named(BTreeSet<LocationId>),
+}
+
+/// 点名的选择器存下来的写法的开头。标签条件每一段都有等号，这种写法里没有，两者不会混淆。
+const NAMED: &str = "location:";
 
 impl Selector {
     pub fn any() -> Self {
-        Selector(Vec::new())
+        Selector::Tags(Vec::new())
     }
 
     pub fn tag(key: &str, value: &str) -> Self {
-        Selector(vec![(key.to_string(), value.to_string())])
+        Selector::Tags(vec![(key.to_string(), value.to_string())])
     }
 
-    pub fn and(mut self, key: &str, value: &str) -> Self {
-        self.0.push((key.to_string(), value.to_string()));
-        self
+    pub fn named(ids: impl IntoIterator<Item = LocationId>) -> Self {
+        Selector::Named(ids.into_iter().collect())
     }
 
-    pub fn matches(&self, tags: &Tags) -> bool {
-        self.0.iter().all(|(k, v)| tags.get(k) == Some(v))
+    /// 再加一个标签条件。只用在按标签的选择器上。
+    pub fn and(self, key: &str, value: &str) -> Self {
+        let Selector::Tags(mut conditions) = self else {
+            panic!("点名的选择器不带标签条件");
+        };
+        conditions.push((key.to_string(), value.to_string()));
+        Selector::Tags(conditions)
+    }
+
+    /// 没有条件：匹配所有存储位置。
+    pub fn is_any(&self) -> bool {
+        matches!(self, Selector::Tags(c) if c.is_empty())
+    }
+
+    pub fn matches(&self, location: &LocationInfo) -> bool {
+        match self {
+            Selector::Tags(c) => c.iter().all(|(k, v)| location.tags.get(k) == Some(v)),
+            Selector::Named(ids) => ids.contains(&location.id),
+        }
+    }
+
+    /// 点名的存储位置；按标签的没有。
+    pub fn named_ids(&self) -> impl Iterator<Item = LocationId> + '_ {
+        match self {
+            Selector::Tags(_) => None,
+            Selector::Named(ids) => Some(ids.iter().copied()),
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    /// 点名的存储位置里有几个不在 `locations` 里：已经移除了。
+    pub fn removed(&self, locations: &[LocationInfo]) -> usize {
+        self.named_ids()
+            .filter(|id| !locations.iter().any(|l| l.id == *id))
+            .count()
+    }
+
+    /// 标签条件的写法：`键=值`，几个条件用逗号分隔；键和值里的逗号和反斜杠前面加一个反斜杠
+    /// （`\,`、`\\`），存储位置标签里可以有逗号。点名的没有这种写法，是 `None`。
+    pub fn conditions_text(&self) -> Option<String> {
+        match self {
+            Selector::Tags(c) => Some(
+                c.iter()
+                    .map(|(k, v)| format!("{}={}", escape(k), escape(v)))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            Selector::Named(_) => None,
+        }
+    }
+
+    /// 存进元数据库的写法：标签条件照 [`Selector::conditions_text`]，点名的写成
+    /// `location:id,id`。只给存和读用，用户不写它。
+    pub fn to_stored(&self) -> String {
+        self.conditions_text().unwrap_or_else(|| {
+            let ids: Vec<String> = self.named_ids().map(|id| id.to_string()).collect();
+            format!("{NAMED}{}", ids.join(","))
+        })
+    }
+
+    /// 存下来的点名的写法；不是这种写法时 `None`，写法不对时 `Some(None)`。
+    pub(crate) fn parse_named(s: &str) -> Option<Option<Self>> {
+        let ids = s.strip_prefix(NAMED).filter(|r| !r.contains('='))?;
+        Some(
+            ids.split(',')
+                .map(LocationId::parse)
+                .collect::<Option<BTreeSet<_>>>()
+                .map(Selector::Named),
+        )
+    }
+
+    /// 给人看的写法：标签条件原样，点名的写存储位置现在的名字。
+    pub fn text(&self, names: &LocationNames) -> String {
+        self.conditions_text().unwrap_or_else(|| {
+            self.named_ids()
+                .map(|id| names.show(id))
+                .collect::<Vec<_>>()
+                .join("、")
+        })
     }
 }
 
-/// 写成 `键=值`，几个条件用逗号分隔；键和值里的逗号和反斜杠前面加一个反斜杠（`\,`、`\\`），
-/// 存储位置标签里可以有逗号。
-impl std::fmt::Display for Selector {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, (k, v)) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(",")?;
-            }
-            write!(f, "{}={}", escape(k), escape(v))?;
-        }
-        Ok(())
+/// 各存储位置现在的名字，显示点名的选择器用。
+#[derive(Clone, Debug, Default)]
+pub struct LocationNames(BTreeMap<LocationId, String>);
+
+impl LocationNames {
+    pub fn get(&self, id: LocationId) -> Option<&str> {
+        self.0.get(&id).map(String::as_str)
+    }
+
+    /// 名字；已经移除的写成“已移除的存储位置”加 id 的开头，几个移除了的分得开。
+    pub fn show(&self, id: LocationId) -> String {
+        self.get(id).map_or_else(
+            || format!("已移除的存储位置 {}", &id.to_string()[..8]),
+            str::to_string,
+        )
+    }
+}
+
+impl FromIterator<(LocationId, String)> for LocationNames {
+    fn from_iter<T: IntoIterator<Item = (LocationId, String)>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl From<&[LocationInfo]> for LocationNames {
+    fn from(locations: &[LocationInfo]) -> Self {
+        locations.iter().map(|l| (l.id, l.name.clone())).collect()
     }
 }
 
@@ -391,7 +493,7 @@ impl PolicyProvider for FixedPolicy {
 /// 每条要求的规划结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClausePlan {
-    /// 需要几份（`all` 为符合条件的存储位置数或取值数）。
+    /// 需要几份（`all` 为符合条件的存储位置数或取值数，点名的里面已经移除的也各算一份）。
     pub needed: usize,
     /// 已经分配到的存储位置数（已有副本加要新增的）。
     pub assigned: usize,
@@ -404,6 +506,8 @@ pub struct ClausePlan {
     pub waiting: usize,
     /// 没有任何存储位置符合选择器。
     pub no_match: bool,
+    /// 点名的存储位置里已经移除的个数。不是零时条目算未达成，要用户改掉副本要求。
+    pub removed: usize,
     /// 有符合条件的存储位置缺少分散用的标签键。
     pub spread_key_missing: bool,
 }
@@ -420,11 +524,16 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 每条要求都分配满了。
-    pub fn satisfied(&self) -> bool {
+    /// 每条要求要的份数都分配满了。多余的副本、排空中的存储位置上的副本这时才能去掉。
+    pub fn full(&self) -> bool {
         self.clauses
             .iter()
             .all(|r| r.assigned >= r.needed && !r.no_match)
+    }
+
+    /// 每条要求都达成了：份数分配满了，也没有点名已经移除的存储位置。
+    pub fn satisfied(&self) -> bool {
+        self.full() && self.clauses.iter().all(|r| r.removed == 0)
     }
 
     /// 已经分配的副本里，现在读不到的份数。
@@ -601,7 +710,7 @@ fn plan_with(
     for (ri, req) in policy.expected_placement.iter().enumerate() {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (li, loc) in locations.iter().enumerate() {
-            if loc.desired == DesiredState::Drained || !req.selector.matches(&loc.tags) {
+            if loc.desired == DesiredState::Drained || !req.selector.matches(loc) {
                 continue;
             }
             let key = match &req.spread_by {
@@ -665,11 +774,13 @@ fn plan_with(
     for (ri, req) in policy.expected_placement.iter().enumerate() {
         let groups = &group_defs[ri];
         let matching: usize = groups.iter().map(Vec::len).sum();
+        let removed = req.selector.removed(locations);
         let needed = match req.count {
             Count::N(n) => n,
-            Count::All => groups.len().max(1),
+            Count::All => (groups.len() + removed).max(1),
         };
         result.clauses[ri].needed = needed;
+        result.clauses[ri].removed = removed;
         result.clauses[ri].no_match = matching == 0;
         flow.add(source, req_node[ri], needed as i64, 0);
         for (gi, members) in groups.iter().enumerate() {
@@ -792,6 +903,45 @@ pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
             l
         })
         .collect()
+}
+
+/// 排空 `loc` 时，预期位置是不是因为有条目点名了它才凑不满：按配置（都在线、可写、有空间）算，
+/// 点名它的条目少了它就缺份数。点名的里面还有别的能放、只是现在离线或写满的不算；缺份数只是
+/// 因为按标签的条目匹配到它的也不算。
+pub fn drain_stuck_by_naming(policy: &Policy, locations: &[LocationInfo], loc: LocationId) -> bool {
+    let clauses = &policy.expected_placement;
+    if !clauses
+        .iter()
+        .any(|c| c.selector.named_ids().any(|id| id == loc))
+    {
+        return false;
+    }
+    let mut view = by_configuration(locations);
+    // 按标签的条目照排空时的样子固定下来：不管 `loc` 排不排空都不选它，剩下的差别都来自点名。
+    let fixed = clauses.iter().cloned().map(|mut c| {
+        if matches!(c.selector, Selector::Tags(_)) {
+            let others = view
+                .iter()
+                .filter(|l| l.id != loc && c.selector.matches(l))
+                .map(|l| l.id);
+            c.selector = Selector::named(others);
+        }
+        c
+    });
+    let mut fixed_policy = policy.clone();
+    fixed_policy.expected_placement = fixed.collect();
+    let mut missing = |desired| -> usize {
+        for l in view.iter_mut().filter(|l| l.id == loc) {
+            l.desired = desired;
+        }
+        let plan = plan(&fixed_policy, &view, &[]);
+        let short = plan
+            .clauses
+            .iter()
+            .map(|c| c.needed.saturating_sub(c.assigned));
+        short.sum()
+    };
+    missing(DesiredState::Drained) > missing(DesiredState::Enabled)
 }
 
 /// 写入时要写的一份副本。
@@ -953,7 +1103,7 @@ pub fn fallback_targets(
     exclude: &BTreeSet<LocationId>,
     need: usize,
 ) -> Vec<LocationId> {
-    if selector.0.is_empty() {
+    if selector.is_any() {
         return Vec::new();
     }
     let mut groups: BTreeSet<CopyGroup> =
@@ -961,7 +1111,7 @@ pub fn fallback_targets(
     let mut candidates: Vec<&LocationInfo> = locations
         .iter()
         .filter(|l| {
-            selector.matches(&l.tags)
+            selector.matches(l)
                 && l.writable()
                 && !holding.contains(&l.id)
                 && !exclude.contains(&l.id)
@@ -1150,6 +1300,36 @@ mod tests {
         );
         assert!(p.satisfied());
         assert!(p.clauses[0].spread_key_missing);
+    }
+
+    #[test]
+    fn a_drain_is_stuck_by_naming_only_when_the_named_clause_has_nowhere_else() {
+        let named = |ids: &[u8]| Selector::named(ids.iter().map(|n| lid(*n)));
+        let of = ReplicaRequirementClause::n_of;
+        let all = ReplicaRequirementClause::all_of;
+        let mut locs = vec![loc(1).tag("t", "a"), loc(2).tag("t", "a"), loc(3)];
+        locs[0].desired = DesiredState::Drained;
+        // 点名的里面另一个离线：缺份数是因为它离线，不是因为点名。
+        locs[1].observed = ObservedState::Offline;
+        let stuck = |clauses: Vec<ReplicaRequirementClause>| {
+            drain_stuck_by_naming(&policy(clauses), &locs, lid(1))
+        };
+        assert!(stuck(vec![of(1, named(&[1]))]));
+        assert!(stuck(vec![all(named(&[1]))]));
+        assert!(stuck(vec![of(2, named(&[1, 2]))]));
+        assert!(!stuck(vec![of(1, named(&[1, 2]))]));
+        // 排空中的不算在“每个各一份”里，剩下的凑得满。
+        assert!(!stuck(vec![all(named(&[1, 2]))]));
+        // 没有点名它；或者点名它的凑得满，凑不满的是按标签的。
+        assert!(!stuck(vec![of(3, Selector::any())]));
+        assert!(!stuck(vec![
+            of(2, Selector::tag("t", "a")),
+            of(1, named(&[1, 3]))
+        ]));
+        // 两个条目抢同一个别的存储位置：少了它就缺一份。
+        assert!(stuck(vec![of(1, named(&[1, 3])), of(1, named(&[3]))]));
+        // 点名的已经移除、本来就缺的，不算在排空的账上。
+        assert!(!stuck(vec![all(named(&[2, 9])), of(1, named(&[1, 3]))]));
     }
 
     #[test]
@@ -1627,17 +1807,111 @@ mod tests {
             })
     }
 
+    /// 任意、按标签，或者点名几个存储位置：点名的里面有些不在视图里（已经移除）。
+    fn arb_selector() -> impl Strategy<Value = Selector> {
+        prop_oneof![
+            Just(Selector::any()),
+            prop::sample::select(vec!["ssd", "hdd"]).prop_map(|m| Selector::tag("media", m)),
+            prop::collection::btree_set(1u8..9, 1..4)
+                .prop_map(|ids| Selector::named(ids.into_iter().map(lid))),
+        ]
+    }
+
     fn arb_requirement() -> impl Strategy<Value = ReplicaRequirementClause> {
         (
             prop_oneof![(1usize..4).prop_map(Count::N), Just(Count::All)],
-            prop::option::of(prop::sample::select(vec!["ssd", "hdd"])),
+            arb_selector(),
             any::<bool>(),
         )
-            .prop_map(|(count, media, spread)| ReplicaRequirementClause {
+            .prop_map(|(count, selector, spread)| ReplicaRequirementClause {
                 count,
-                selector: media.map_or(Selector::any(), |m| Selector::tag("media", m)),
+                selector,
                 spread_by: spread.then(|| "disk".to_string()),
             })
+    }
+
+    #[test]
+    fn a_named_selector_matches_only_the_named_locations_and_nothing_once_they_are_gone() {
+        let locs = [loc(1).tag("media", "ssd"), loc(2), loc(3)];
+        let named = Selector::named([lid(1), lid(2)]);
+        let matched = |s: &Selector, locs: &[LocationInfo]| -> Vec<LocationId> {
+            locs.iter().filter(|l| s.matches(l)).map(|l| l.id).collect()
+        };
+        assert_eq!(matched(&named, &locs), [lid(1), lid(2)]);
+        assert_eq!(named.removed(&locs), 0);
+        // 改名、改标签、名字给了别的存储位置：都不影响。
+        let mut renamed = locs.clone();
+        renamed[0].name = "l3".into();
+        renamed[0].tags.clear();
+        renamed[2].name = "l1".into();
+        assert_eq!(matched(&named, &renamed), [lid(1), lid(2)]);
+        // 都移除了：什么都不匹配，绝不是全部。空的集合也一样。
+        assert!(matched(&named, &locs[2..]).is_empty());
+        assert_eq!(named.removed(&locs[2..]), 2);
+        let empty = Selector::named([]);
+        assert!(matched(&empty, &locs).is_empty() && !empty.is_any());
+        let min = MinCopies::of(1);
+        for s in [&named, &empty] {
+            assert!(fallback_targets(s, &min, &locs[2..], &[], &BTreeSet::new(), 1).is_empty());
+            let p = plan(
+                &policy(vec![ReplicaRequirementClause::n_of(1, s.clone())]),
+                &locs[2..],
+                &[lid(3)],
+            );
+            assert!(p.add.is_empty() && p.clauses[0].no_match && !p.full());
+        }
+    }
+
+    #[test]
+    fn a_clause_naming_a_removed_location_is_unmet_until_it_is_changed() {
+        let locs = [loc(1), loc(2)];
+        // 每个各一份：少了的那个也算要的份数，所以不会当成已经满了去删别处的副本。
+        let all = policy(vec![ReplicaRequirementClause::all_of(Selector::named([
+            lid(1),
+            lid(9),
+        ]))]);
+        let p = plan(&all, &locs, &[lid(1), lid(2)]);
+        let c = &p.clauses[0];
+        assert_eq!((c.needed, c.assigned, c.removed), (2, 1, 1));
+        assert!(!p.full() && !p.satisfied());
+        // 挑一份：剩下的那个上面有就够份数，多余的可以去掉；但条目仍算未达成。
+        let one = policy(vec![ReplicaRequirementClause::n_of(
+            1,
+            Selector::named([lid(1), lid(9)]),
+        )]);
+        let p = plan(&one, &locs, &[lid(1), lid(2)]);
+        assert!(p.full() && !p.satisfied());
+        assert_eq!(p.surplus, [lid(2)]);
+    }
+
+    #[test]
+    fn a_named_location_keeps_its_copy_while_it_cannot_take_new_ones() {
+        let clause = ReplicaRequirementClause::all_of(Selector::named([lid(1), lid(2)]));
+        let named = policy(vec![clause]);
+        for edit in [
+            (|l: &mut LocationInfo| l.desired = DesiredState::ReadOnly) as fn(&mut LocationInfo),
+            |l| l.desired = DesiredState::Offline,
+            |l| l.observed = ObservedState::Offline,
+        ] {
+            let mut locs = [loc(1), loc(2), loc(3)];
+            edit(&mut locs[0]);
+            // 有副本：算已满足，不往没点名的地方补。
+            let p = plan(&named, &locs, &[lid(1), lid(2)]);
+            assert!(p.satisfied() && p.add.is_empty());
+            // 没有副本：等它能写，也不换别的存储位置。
+            let p = plan(&named, &locs, &[lid(2)]);
+            assert!(!p.satisfied() && p.add.is_empty());
+            assert_eq!((p.clauses[0].needed, p.clauses[0].waiting), (2, 1));
+        }
+        // 排空中的不再算在内，和按标签选到的一样。
+        let mut locs = [loc(1), loc(2), loc(3)];
+        locs[0].desired = DesiredState::Drained;
+        let p = plan(&named, &locs, &[lid(1), lid(2)]);
+        assert!(p.satisfied());
+        assert_eq!(p.surplus, [lid(1)]);
+        locs[1].desired = DesiredState::Drained;
+        let p = plan(&named, &locs, &[lid(1), lid(2)]);
+        assert!(p.clauses[0].no_match && p.add.is_empty() && !p.full());
     }
 
     /// 一个分配方案的各项指标，按规划目标的先后排，越大越好：已分配的份数；按计数键算的份数
@@ -1663,7 +1937,7 @@ mod tests {
             let (l, r) = (&locs[li], &reqs[*ri]);
             let has = existing.contains(&l.id);
             if l.desired == DesiredState::Drained
-                || !r.selector.matches(&l.tags)
+                || !r.selector.matches(l)
                 || (!has && (!l.writable() || no_new.contains(&l.id)))
             {
                 return None;
@@ -1682,14 +1956,14 @@ mod tests {
                         .iter()
                         .enumerate()
                         .filter(|(_, l)| {
-                            l.desired != DesiredState::Drained && r.selector.matches(&l.tags)
+                            l.desired != DesiredState::Drained && r.selector.matches(l)
                         })
                         .map(|(li, l)| match &r.spread_by {
                             Some(k) => l.tags.get(k).map_or(format!("u{li}"), |v| format!("v{v}")),
                             None => format!("u{li}"),
                         })
                         .collect();
-                    groups.len().max(1)
+                    (groups.len() + r.selector.removed(locs)).max(1)
                 }
             };
             if members.len() > need {
@@ -1824,9 +2098,8 @@ mod tests {
             min in arb_min_copies(),
             holding_mask in 0u32..128,
             exclude_mask in 0u32..128,
-            ssd_only in any::<bool>(),
+            selector in arb_selector().prop_filter("备用存储位置没有“任意”", |s| !s.is_any()),
         ) {
-            let selector = if ssd_only { Selector::tag("media", "ssd") } else { Selector::tag("media", "hdd") };
             let pick = |mask: u32| -> Vec<LocationId> {
                 locs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l.id).collect()
             };
@@ -1838,14 +2111,14 @@ mod tests {
             let start = groups.len();
             for id in &picked {
                 let l = locs.iter().find(|l| l.id == *id).unwrap();
-                prop_assert!(selector.matches(&l.tags) && l.writable());
+                prop_assert!(selector.matches(l) && l.writable());
                 prop_assert!(!holding.contains(id) && !exclude.contains(id));
                 prop_assert!(groups.insert(min.group_of(l)), "{:?} 没有多出一份", id);
             }
             // 穷举候选的所有子集：能达到的最多份数。
             let usable: Vec<&LocationInfo> = locs
                 .iter()
-                .filter(|l| selector.matches(&l.tags) && l.writable() && !holding.contains(&l.id) && !exclude.contains(&l.id))
+                .filter(|l| selector.matches(l) && l.writable() && !holding.contains(&l.id) && !exclude.contains(&l.id))
                 .collect();
             let mut best = start;
             for mask in 0u32..(1 << usable.len()) {

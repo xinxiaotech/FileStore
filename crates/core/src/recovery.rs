@@ -304,6 +304,15 @@ pub fn hold(meta: &Meta) -> Result<Option<RecoveryHold>, DataError> {
         .map(RecoveryHold::decode))
 }
 
+/// 同 [`hold`]，已经在一次元数据库访问里，只问有没有。
+pub(crate) fn on_hold(c: &rusqlite::Connection) -> Result<bool, DataError> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM param WHERE key=?1)",
+        [HOLD_KEY],
+        |r| r.get(0),
+    )?)
+}
+
 /// 恢复保护期间返回错误，说明为什么不能做。
 pub(crate) fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
     match hold(meta)? {
