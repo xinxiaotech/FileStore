@@ -1596,6 +1596,31 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     );
     let pol = get("/api/policy");
     assert!(pol.contains("剩下的凑得满它要的份数，照常算达成"), "{pol}");
+    assert!(pol.contains("\"can_fill\":true"), "{pol}");
+    // 凑不凑得满由服务端按规划说：剩下的在排空，匹配得到也放不进去；要两份的预览也不够。
+    let desired = |d: &str| {
+        let target = format!("/api/location/desired?name=d1&desired={d}");
+        assert_eq!(http(&addr, "POST", &target, &[X], b"").0, 200);
+    };
+    desired("drained");
+    let pol = get("/api/policy");
+    assert!(pol.contains("剩下的凑不满它要的份数，算未达成"), "{pol}");
+    assert!(
+        pol.contains("\"matched\":[\"d1\"],\"can_fill\":false"),
+        "{pol}"
+    );
+    desired("enabled");
+    let (c, out) = policy_change(
+        &addr,
+        &format!("op=update_requirement&action=preview&id={both}"),
+        &format!(
+            "name=both&count=1&selector=&spread_by=&named={d1},{d2}&count=2&selector=&spread_by=&named={d1},{d2}"
+        ),
+    );
+    assert!(
+        c == 200 && out.contains("\"can_fill\":[true,false]"),
+        "{out}"
+    );
     assert!(get("/api/status").contains(&d2[..8]));
     let (c, out) = create(&format!("name=y&count=1&selector=&spread_by=&named={d2}"));
     assert!(c == 400 && out.contains("已经不在了"), "{out}");

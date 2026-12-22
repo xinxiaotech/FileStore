@@ -151,6 +151,8 @@ interface Previewed {
   key: string
   version: string
   preview?: PolicyPreview
+  /** 改的是副本要求时，每个条目凑不凑得满。 */
+  canFill?: boolean[]
   error?: string
 }
 
@@ -164,7 +166,7 @@ function usePreview(change: PolicyChange | string | undefined, version: string |
     let stale = false
     const timer = setTimeout(() => {
       previewChange(c).then(
-        (p) => !stale && setState({ key, version: v, preview: toPreview(p) }),
+        (p) => !stale && setState({ key, version: v, preview: toPreview(p), canFill: p.canFill ?? undefined }),
         (e: unknown) => !stale && setState({ key, version: v, error: errorText(e) }),
       )
     }, 300)
@@ -274,7 +276,7 @@ export function PolicyPage() {
   const requirements: ReplicaRequirement[] = data.requirements.map((r) => ({
     name: r.name,
     usedBy: r.usedBy,
-    clauses: r.clauses.map((c) => ({ n: c.count, selector: c.selector ?? '', named: toNamed(c.named), spreadBy: c.spreadBy ?? '', matched: c.matched })),
+    clauses: r.clauses.map((c) => ({ n: c.count, selector: c.selector ?? '', named: toNamed(c.named), spreadBy: c.spreadBy ?? '', matched: c.matched, canFill: c.canFill })),
   }))
 
   /** 保存一次改动；version 是预览时的版本号。成功后重新读出设置。 */
@@ -328,7 +330,9 @@ export function PolicyPage() {
   }
 
   const blankRequirement = (): ReplicaRequirement => ({ name: '', clauses: [{ n: 1, selector: '', spreadBy: '', matched: [] }], usedBy: [] })
-  const shownReq = req && { ...req.d, clauses: req.d.clauses.map((c) => ({ ...c, matched: c.named ? present(c.named, app.locations) : matching(c.selector, app.locations) })) }
+  // 凑不凑得满等后端按改成的样子算完再说；这之前是上一份的，不能用。
+  const canFill = reqPreview?.key ? reqPreview.canFill : undefined
+  const shownReq = req && { ...req.d, clauses: req.d.clauses.map((c, i) => ({ ...c, canFill: canFill?.[i], matched: c.named ? present(c.named, app.locations) : matching(c.selector, app.locations) })) }
   const draftNotes: DraftNote[] | undefined = draftPreview?.error ? [{ kind: 'bad', text: draftPreview.error }] : draft ? [] : undefined
   const reqNotes: DraftNote[] | undefined = reqPreview?.error ? [{ kind: 'bad', text: reqPreview.error }] : undefined
   const editing = draft?.target

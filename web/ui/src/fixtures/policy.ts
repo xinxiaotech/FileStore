@@ -101,11 +101,18 @@ export const draftRecording: BindingDraft = {
 export const requirementNamesRemoved: ReplicaRequirement = {
   name: '归档',
   usedBy: ['第 3 条 · 预期位置'],
-  clauses: [{ n: 'all', selector: '', named: [{ id: cloud.id, name: cloud.name }, { id: '3d5a90c17be24f68a0c1d2e3f4051627', name: null }], spreadBy: '', matched: [cloud.name] }],
+  clauses: [{ n: 'all', selector: '', named: [{ id: cloud.id, name: cloud.name }, { id: '3d5a90c17be24f68a0c1d2e3f4051627', name: null }], spreadBy: '', matched: [cloud.name], canFill: false }],
 }
 
 /** 挑一份、点名的两个里有一个已经强制移除：剩下的够一份，照常达成，只提示去掉或换掉它。 */
-export const requirementNamesRemovedMet: ReplicaRequirement = { ...requirementNamesRemoved, name: '归档一份', clauses: [{ ...requirementNamesRemoved.clauses[0], n: 1 }] }
+export const requirementNamesRemovedMet: ReplicaRequirement = { ...requirementNamesRemoved, name: '归档一份', clauses: [{ ...requirementNamesRemoved.clauses[0], n: 1, canFill: true }] }
+
+/** 也是挑一份，但剩下的那个正在排空：匹配得到，却放不进去，凑不满。 */
+export const requirementNamesRemovedDraining: ReplicaRequirement = {
+  ...requirementNamesRemoved,
+  name: '旧盘一份',
+  clauses: [{ ...requirementNamesRemoved.clauses[0], n: 1, named: [{ id: oldDisk.id, name: oldDisk.name }, requirementNamesRemoved.clauses[0].named![1]], matched: [oldDisk.name] }],
+}
 
 /** 编辑文件系统级设置：预期位置和读策略设置过，其余三部分用内置默认。没有文件标签条件。 */
 export const draftFs: BindingDraft = {

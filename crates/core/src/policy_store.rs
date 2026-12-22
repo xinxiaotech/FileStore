@@ -1724,6 +1724,12 @@ pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
     Ok(s)
 }
 
+/// 按配置（存储位置都在线、可写、有空间，排空中的不算），一个条目凑不凑得满它要的份数。
+pub fn can_fill(clause: &ReplicaRequirementClause, locations: &[LocationInfo]) -> bool {
+    let one = Policy::new(vec![clause.clone()]);
+    plan(&one, &by_configuration(locations), &[]).full()
+}
+
 /// 按现有的存储位置核对一个策略和备用存储位置，指出保存时就看得出的矛盾和需要知道的后果。
 ///
 /// 按配置算：存储位置都当作在线、可写、有空间，暂时的状态不算矛盾。
@@ -1737,7 +1743,6 @@ pub fn warnings(
     if locations.is_empty() {
         return out;
     }
-    let ideal = by_configuration(locations);
     let clauses = |c: &Option<CacheRequirement>| c.iter().flat_map(|c| c.clauses.clone()).collect();
     for (what, clauses) in [
         ("预期位置", policy.expected_placement.clone()),
@@ -1754,7 +1759,7 @@ pub fn warnings(
                         clause_text(clause, &locations.into()),
                         if what != "预期位置" {
                             ""
-                        } else if plan(&Policy::new(vec![clause.clone()]), &ideal, &[]).full() {
+                        } else if can_fill(clause, locations) {
                             "，剩下的凑得满它要的份数，照常算达成"
                         } else {
                             "，剩下的凑不满它要的份数，算未达成"
@@ -1791,6 +1796,7 @@ pub fn warnings(
             });
         }
     }
+    let ideal = by_configuration(locations);
     let need = policy.min_copies.required();
     let min = &policy.min_copies;
     let counted = match &min.count_by {
@@ -2595,6 +2601,30 @@ mod tests {
             text(&[(a, "新".to_string())].into_iter().collect()),
             "1 份，放在 新"
         );
+    }
+
+    #[test]
+    fn whether_a_clause_can_be_filled_follows_the_plan_not_the_number_of_matches() {
+        let gone = LocationId([9; 16]);
+        let mut locs = [loc(1), loc(2)];
+        let named = Selector::named([locs[0].id, locs[1].id, gone]);
+        let n_of = |n| ReplicaRequirementClause::n_of(n, named.clone());
+        assert!(can_fill(&n_of(2), &locs) && !can_fill(&n_of(3), &locs));
+        assert!(!can_fill(
+            &ReplicaRequirementClause::all_of(named.clone()),
+            &locs
+        ));
+        // 分散键取值相同的只算一个。
+        for l in &mut locs {
+            l.tags.insert("disk".into(), "same".into());
+        }
+        assert!(!can_fill(&n_of(2).spread_over("disk"), &locs));
+        assert!(can_fill(&n_of(1).spread_over("disk"), &locs));
+        // 离线只是暂时的；排空中的放不进去。
+        locs[0].observed = crate::placement::ObservedState::Offline;
+        assert!(can_fill(&n_of(2), &locs));
+        locs[0].desired = crate::placement::DesiredState::Drained;
+        assert!(!can_fill(&n_of(2), &locs) && can_fill(&n_of(1), &locs));
     }
 
     #[test]

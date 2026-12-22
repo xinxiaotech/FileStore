@@ -22,6 +22,8 @@ export interface ApiClause {
   spreadBy: string | null
   /** 条件现在匹配到的存储位置的名字。 */
   matched: string[]
+  /** 按现在的配置（存储位置都在线、有空间，排空中的不算）凑不凑得满要的份数。 */
+  canFill: boolean
 }
 
 export interface ApiRequirement {
@@ -85,6 +87,8 @@ export interface ApiPreview {
   short: { location: string; need: number; room: number | null }[]
   /** 保存后看得出的矛盾，例如保底份数多于预期位置能凑出的。 */
   conflicts: string[]
+  /** 改的是副本要求时，改完的每个条目凑不凑得满（见 ApiClause.canFill），按顺序；别的改动为 null。 */
+  canFill: boolean[] | null
 }
 
 /** 一次改动。副本要求和绑定的内容整组放在请求体里。 */
