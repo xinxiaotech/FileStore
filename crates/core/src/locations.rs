@@ -1,7 +1,8 @@
-//! 存储位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入。
+//! 存储位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入，上线和下线。
 //!
 //! 记录里带标签和期望状态（启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
-//! 由启动时的接入结果决定。
+//! 由接入结果和运行中的健康状况决定。接入总要核对身份标记：启动时各接入一次（下线的不接入），
+//! 之后只有用户上线才重新接入；判定离线的存储位置即使又能访问了，也等用户上线。
 
 use std::fmt;
 use std::sync::Arc;
@@ -560,6 +561,11 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
 pub struct LiveLocations {
     meta: Arc<Meta>,
     managed: std::sync::RwLock<Vec<(LocationId, Arc<ManagedStore>)>>,
+    /// 没能接入的存储位置和原因。
+    problems: std::sync::Mutex<Vec<(LocationId, String)>>,
+    /// 接入、上线和放开下线的存储位置一个一个来：同一个存储位置不会同时被接入两次，
+    /// 刚上线的也不会被放开。
+    attaching: std::sync::Mutex<()>,
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
@@ -567,9 +573,20 @@ pub struct LiveLocations {
 
 impl LiveLocations {
     pub fn new(meta: Arc<Meta>, attached: &Attached) -> Self {
+        let records = list(&meta).unwrap_or_default();
+        let problems = attached
+            .problems
+            .iter()
+            .filter_map(|(name, p)| {
+                let r = records.iter().find(|r| &r.name == name)?;
+                Some((r.id, p.clone()))
+            })
+            .collect();
         Self {
             meta,
             managed: std::sync::RwLock::new(attached.managed.clone()),
+            problems: std::sync::Mutex::new(problems),
+            attaching: std::sync::Mutex::new(()),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
         }
@@ -606,25 +623,131 @@ impl LiveLocations {
             .into_iter()
             .find(|r| r.name == name)
             .ok_or_else(|| format!("没有叫 {name} 的存储位置"))?;
+        let _guard = self.attaching.lock().unwrap();
         if self.health_of(rec.id).is_some() {
             return Ok(());
         }
-        let store = attach_one(&rec, drivers)?;
-        let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
-        // 先查一次空间：保留空间的判断从第一次写入起就要用。
-        let _ = m.stat();
-        layer.attach(rec.id, m.clone());
-        self.managed.write().unwrap().push((rec.id, m));
-        self.invalidate();
+        let store = attach_one(&rec, drivers).map_err(|e| e.to_string())?;
+        self.put_attached(layer, rec.id, store);
         Ok(())
     }
 
-    /// 让下次取视图时重新读记录（改了标签或期望状态之后）。
-    /// 不再使用一个存储位置（它的记录已经移除）。
+    /// 接入成功的存储位置交给数据层和视图。
+    fn put_attached(
+        &self,
+        layer: &crate::data::DataLayer,
+        id: LocationId,
+        store: Arc<dyn ObjectStore>,
+    ) {
+        let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
+        // 先查一次空间：保留空间的判断从第一次写入起就要用。
+        let _ = m.stat();
+        layer.attach(id, m.clone());
+        self.managed.write().unwrap().push((id, m));
+        self.problems.lock().unwrap().retain(|(i, _)| *i != id);
+        self.invalidate();
+    }
+
+    /// 不再使用一个存储位置（它的记录已经移除，或者它下线了）。进行中的调用已经拿到的句柄
+    /// 不受影响，它们结束后驱动实例随之释放。
     pub fn detach(&self, layer: &crate::data::DataLayer, id: LocationId) {
         layer.detach(id);
         self.managed.write().unwrap().retain(|(i, _)| *i != id);
         self.invalidate();
+    }
+
+    /// 没能接入的原因（启动时或上线时），之后接入成功就清掉。
+    pub fn problem_of(&self, id: LocationId) -> Option<String> {
+        self.problems
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, p)| p.clone())
+    }
+
+    fn set_problem(&self, id: LocationId, problem: String) {
+        let mut p = self.problems.lock().unwrap();
+        p.retain(|(i, _)| *i != id);
+        p.push((id, problem));
+    }
+
+    /// 放开期望状态是下线、却还接入着的存储位置：不再经数据层访问它，进行中的调用结束后
+    /// 驱动实例释放（目录上的锁随之放开）。期望状态可能是别的进程改的，所以直接读记录，不用缓存。
+    pub fn release_taken_offline(&self, layer: &crate::data::DataLayer) {
+        let _guard = self.attaching.lock().unwrap();
+        let Ok(records) = list(&self.meta) else {
+            return;
+        };
+        for r in records {
+            if r.desired == DesiredState::Offline && self.health_of(r.id).is_some() {
+                self.detach(layer, r.id);
+            }
+        }
+    }
+
+    /// 上线：重新接入这个存储位置并核对身份标记，一致才交给数据层使用。
+    ///
+    /// 已经接入、在线、期望状态不是下线的，什么也不做。离线的（判定离线，或者启动时、上次上线
+    /// 时没接入）先关掉原来的实例再重新接入；期望状态是下线的，接入成功后改回启用。接入失败时
+    /// 它保持离线（没有接入），原因留给视图。
+    pub fn bring_online(
+        &self,
+        layer: &crate::data::DataLayer,
+        drivers: &[Arc<dyn Driver>],
+        name: &str,
+    ) -> Result<BroughtOnline, OnlineError> {
+        let _guard = self.attaching.lock().unwrap();
+        let records = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
+        let rec = records
+            .iter()
+            .find(|r| r.name == name)
+            .ok_or_else(|| OnlineError::Failed(format!("没有名为 {name} 的存储位置")))?;
+        let current = self
+            .managed
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(i, _)| *i == rec.id)
+            .map(|(_, m)| m.clone());
+        if rec.desired != DesiredState::Offline
+            && current.as_ref().is_some_and(|m| m.health().online())
+        {
+            return Ok(BroughtOnline::Already);
+        }
+        if let Some(old) = current {
+            // 关掉原来的实例：它判定离线之后不再进入驱动，关掉它才能重新打开（目录上的锁）。
+            self.detach(layer, rec.id);
+            let _ = old.close();
+        }
+        let store = match attach_one(rec, drivers) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = match e {
+                    AttachError::Mismatch(found) => OnlineError::Mismatch {
+                        found,
+                        found_name: records
+                            .iter()
+                            .find(|r| r.id == found)
+                            .map(|r| r.name.clone()),
+                        expected: rec.id,
+                        path: rec.config.get("path").map(str::to_string),
+                    },
+                    other => OnlineError::Failed(other.to_string()),
+                };
+                self.set_problem(rec.id, err.to_string());
+                self.invalidate();
+                return Err(err);
+            }
+        };
+        if rec.desired == DesiredState::Offline
+            && let Err(e) = set_desired(&self.meta, name, DesiredState::Enabled)
+        {
+            let _ = store.close();
+            return Err(OnlineError::Failed(e.0));
+        }
+        self.put_attached(layer, rec.id, store);
+        Ok(BroughtOnline::Online)
     }
 
     pub fn invalidate(&self) {
@@ -688,35 +811,90 @@ pub struct Attached {
     pub problems: Vec<(String, String)>,
 }
 
-/// 对每个记录的存储位置尝试接入一次，并核对身份标记。
-/// 接入一个存储位置：打开实例并核对身份标记。
-fn attach_one(
-    rec: &LocationRecord,
-    drivers: &[Arc<dyn Driver>],
-) -> Result<Arc<dyn ObjectStore>, String> {
-    let d = find_driver(drivers, &rec.driver).map_err(|e| e.0)?;
-    let store = d.open(&rec.config).map_err(|e| e.to_string())?;
-    match store.identity() {
-        Ok(Some(id)) if id == rec.id => Ok(Arc::from(store)),
-        Ok(Some(other)) => {
-            let _ = store.close();
-            Err(format!(
-                "身份不符：标记是 {}，记录是 {}",
-                hex(&other.0),
-                hex(&rec.id.0)
-            ))
-        }
-        Ok(None) => {
-            let _ = store.close();
-            Err("没有身份标记，可能没有挂载".into())
-        }
-        Err(e) => {
-            let _ = store.close();
-            Err(e.to_string())
+/// 上线的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroughtOnline {
+    /// 已经在线，什么也没做。
+    Already,
+    /// 重新接入了，身份标记核对过。
+    Online,
+}
+
+/// 上线没有成功。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnlineError {
+    /// 读到的身份标记不是这个存储位置的：接错了盘，或者是别的文件系统的存储位置。
+    Mismatch {
+        expected: LocationId,
+        found: LocationId,
+        /// 读到的标记属于这个文件系统里的哪个存储位置；不认识时没有。
+        found_name: Option<String>,
+        /// 配置里的目录（驱动有这一项时）。
+        path: Option<String>,
+    },
+    /// 接入不上，或者别的原因。
+    Failed(String),
+}
+
+impl fmt::Display for OnlineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mismatch {
+                found, found_name, ..
+            } => match found_name {
+                Some(n) => write!(
+                    f,
+                    "身份标记不符：接上的像是存储位置 {n}（{found}），不是这一个。接错盘了吗？"
+                ),
+                None => write!(
+                    f,
+                    "身份标记不符：接上的不是这个存储位置（读到的标记是 {found}，这个文件系统里没有它）。接错盘了吗？"
+                ),
+            },
+            Self::Failed(m) => write!(f, "{m}"),
         }
     }
 }
 
+impl std::error::Error for OnlineError {}
+
+/// 接入一个存储位置没有成功的原因。
+#[derive(Debug)]
+enum AttachError {
+    /// 身份标记是另一个存储位置的。
+    Mismatch(LocationId),
+    Other(String),
+}
+
+impl fmt::Display for AttachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mismatch(other) => write!(f, "身份不符：标记是 {}", hex(&other.0)),
+            Self::Other(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+/// 接入一个存储位置：打开实例并核对身份标记。
+fn attach_one(
+    rec: &LocationRecord,
+    drivers: &[Arc<dyn Driver>],
+) -> Result<Arc<dyn ObjectStore>, AttachError> {
+    let d = find_driver(drivers, &rec.driver).map_err(|e| AttachError::Other(e.0))?;
+    let store = d
+        .open(&rec.config)
+        .map_err(|e| AttachError::Other(e.to_string()))?;
+    let r = match store.identity() {
+        Ok(Some(id)) if id == rec.id => return Ok(Arc::from(store)),
+        Ok(Some(other)) => AttachError::Mismatch(other),
+        Ok(None) => AttachError::Other("没有身份标记，可能没有挂载".into()),
+        Err(e) => AttachError::Other(e.to_string()),
+    };
+    let _ = store.close();
+    Err(r)
+}
+
+/// 对每个记录的存储位置尝试接入一次，并核对身份标记。期望状态是下线的不接入：它们等用户上线。
 pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, ControlError> {
     let mut out = Attached {
         stores: Vec::new(),
@@ -724,16 +902,18 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
         problems: Vec::new(),
     };
     for rec in list(meta)? {
-        let attempt = attach_one(&rec, drivers);
-        match attempt {
+        if rec.desired == DesiredState::Offline {
+            continue;
+        }
+        match attach_one(&rec, drivers) {
             Ok(store) => {
-                let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+                let m = Arc::new(ManagedStore::new(rec.id, store, ManagedOptions::default()));
                 // 先查一次空间：保留空间的判断从第一次写入起就要用，一次性的命令没有后台的查询。
                 let _ = m.stat();
                 out.stores.push((rec.id, m.clone()));
                 out.managed.push((rec.id, m));
             }
-            Err(reason) => out.problems.push((rec.name, reason)),
+            Err(reason) => out.problems.push((rec.name, reason.to_string())),
         }
     }
     Ok(out)
@@ -1144,5 +1324,224 @@ mod tests {
         );
         assert_eq!(list(&meta).unwrap().len(), 1);
         assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
+    }
+
+    /// 两块内存盘 a、b 上的文件系统，要求两份副本；数据层用运行时的存储位置视图。
+    struct Rig {
+        meta: Arc<Meta>,
+        mem: Arc<crate::storage::memory::MemoryDriver>,
+        drivers: Vec<Arc<dyn Driver>>,
+        live: Arc<LiveLocations>,
+        layer: crate::data::DataLayer,
+    }
+
+    fn rig() -> Rig {
+        use crate::placement::{FixedPolicy, Policy, ReplicaRequirementClause, Selector};
+        let mem = Arc::new(crate::storage::memory::MemoryDriver::new());
+        let drivers: Vec<Arc<dyn Driver>> = vec![mem.clone()];
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        meta.init_tile_size(16).unwrap();
+        let clock = ManualClock::new(Timestamp(5));
+        for n in ["a", "b"] {
+            add(
+                &meta,
+                &drivers,
+                &clock,
+                n,
+                "memory",
+                Config::new().with("name", n),
+            )
+            .unwrap();
+        }
+        let mut attached = attach_all(&meta, &drivers).unwrap();
+        let live = Arc::new(LiveLocations::new(meta.clone(), &attached));
+        let layer = crate::data::DataLayer::new(
+            meta.clone(),
+            std::mem::take(&mut attached.stores),
+            Arc::new(crate::clock::SystemClock),
+            crate::data::Options::default(),
+        )
+        .unwrap()
+        .with_policy(Arc::new(FixedPolicy(Policy::new(vec![
+            ReplicaRequirementClause::n_of(2, Selector::any()),
+        ]))))
+        .with_locations(live.clone());
+        Rig {
+            meta,
+            mem,
+            drivers,
+            live,
+            layer,
+        }
+    }
+
+    impl Rig {
+        fn id(&self, name: &str) -> LocationId {
+            find_by_name(&self.meta, name).unwrap()
+        }
+
+        fn observed(&self, name: &str) -> ObservedState {
+            use crate::placement::Locations;
+            self.live.invalidate();
+            let id = self.id(name);
+            self.live
+                .locations()
+                .into_iter()
+                .find(|l| l.id == id)
+                .unwrap()
+                .observed
+        }
+
+        fn store(&self, name: &str) -> Arc<ManagedStore> {
+            let id = self.id(name);
+            self.live
+                .managed
+                .read()
+                .unwrap()
+                .iter()
+                .find(|(i, _)| *i == id)
+                .unwrap()
+                .1
+                .clone()
+        }
+
+        fn objects_on(&self, name: &str) -> usize {
+            self.mem.control(name).unwrap().object_count()
+        }
+
+        fn write_file(&self) {
+            let id = self.layer.create().unwrap();
+            self.layer.write_at(id, 0, b"0123456789").unwrap();
+            self.layer.flush(id).unwrap();
+            self.layer.wait_background_writes();
+        }
+    }
+
+    #[test]
+    fn a_location_judged_offline_stays_out_of_use_until_brought_online() {
+        let r = rig();
+        let a = r.mem.control("a").unwrap();
+        // 拔掉 a：连续失败，判定离线。
+        a.set_offline(true);
+        let m = r.store("a");
+        for _ in 0..3 {
+            let _ = m.get(crate::storage::ObjectId([1; 16]));
+        }
+        assert_eq!(r.observed("a"), ObservedState::Offline);
+        // 又接回来了：探测读到它自己的身份标记，只记下能访问了，仍然离线、不放数据。
+        a.set_offline(false);
+        m.probe();
+        assert!(m.health().reachable());
+        assert_eq!(r.observed("a"), ObservedState::Offline);
+        r.write_file();
+        r.layer.reconcile().unwrap();
+        assert_eq!((r.objects_on("a"), r.objects_on("b")), (0, 1));
+        // 用户上线：重新接入、核对身份标记，回到使用中，调和补上这里的一份。
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online)
+        );
+        assert_eq!(r.observed("a"), ObservedState::Online);
+        assert!(!Arc::ptr_eq(&m, &r.store("a")), "换了新的实例");
+        r.layer.reconcile().unwrap();
+        assert_eq!((r.objects_on("a"), r.objects_on("b")), (1, 1));
+        // 已经在线的再上线一次：什么也不做。
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Already)
+        );
+    }
+
+    #[test]
+    fn bringing_online_checks_the_identity_marker_and_says_whose_disk_it_is() {
+        let r = rig();
+        let (ida, idb) = (r.id("a"), r.id("b"));
+        r.mem.control("a").unwrap().set_offline(true);
+        let m = r.store("a");
+        for _ in 0..3 {
+            let _ = m.get(crate::storage::ObjectId([1; 16]));
+        }
+        // a 的位置上接的是 b 的盘：拒绝，并说出这像是哪个存储位置；a 保持离线。
+        r.meta
+            .with(|c| {
+                c.execute("UPDATE location SET config='name=b\n' WHERE name='a'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let err = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
+        assert_eq!(
+            err,
+            OnlineError::Mismatch {
+                expected: ida,
+                found: idb,
+                found_name: Some("b".into()),
+                path: None,
+            }
+        );
+        assert!(err.to_string().contains("存储位置 b"), "{err}");
+        assert_eq!(r.observed("a"), ObservedState::Offline);
+        assert!(
+            r.live
+                .problem_of(ida)
+                .is_some_and(|p| p.contains("身份标记不符"))
+        );
+        // 一块没有标记的新盘：也拒绝。
+        r.meta
+            .with(|c| {
+                c.execute(
+                    "UPDATE location SET config='name=blank\n' WHERE name='a'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
+        assert!(
+            matches!(err, OnlineError::Failed(ref m) if m.contains("没有身份标记")),
+            "{err}"
+        );
+        // 换回原来的盘：上线成功，原因清掉。
+        r.meta
+            .with(|c| {
+                c.execute("UPDATE location SET config='name=a\n' WHERE name='a'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        r.mem.control("a").unwrap().set_offline(false);
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online)
+        );
+        assert_eq!(r.observed("a"), ObservedState::Online);
+        assert_eq!(r.live.problem_of(ida), None);
+    }
+
+    #[test]
+    fn a_location_taken_offline_is_let_go_and_only_comes_back_through_bringing_online() {
+        let r = rig();
+        let ida = r.id("a");
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        r.live.release_taken_offline(&r.layer);
+        assert!(r.live.health_of(ida).is_none(), "下线之后放开了它");
+        // 启动时也不接入下线的存储位置，也不当作没接入的问题。
+        let attached = attach_all(&r.meta, &r.drivers).unwrap();
+        assert_eq!(attached.managed.len(), 1);
+        assert!(attached.problems.is_empty());
+        // 只改期望状态不会接入它：它离线，等用户上线。
+        set_desired(&r.meta, "a", DesiredState::Enabled).unwrap();
+        r.live.release_taken_offline(&r.layer);
+        assert_eq!(r.observed("a"), ObservedState::Offline);
+        set_desired(&r.meta, "a", DesiredState::Offline).unwrap();
+        // 上线：接入、核对，期望状态改回启用。
+        assert_eq!(
+            r.live.bring_online(&r.layer, &r.drivers, "a"),
+            Ok(BroughtOnline::Online)
+        );
+        assert_eq!(list(&r.meta).unwrap()[0].desired, DesiredState::Enabled);
+        assert_eq!(r.observed("a"), ObservedState::Online);
+        r.live.release_taken_offline(&r.layer);
+        assert!(r.live.health_of(ida).is_some());
+        r.write_file();
+        assert_eq!((r.objects_on("a"), r.objects_on("b")), (1, 1));
     }
 }

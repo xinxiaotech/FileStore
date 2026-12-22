@@ -1,8 +1,9 @@
 //! 存储管理：包在驱动实例外面，加上并发限制、健康状态和快速失败。
 //!
 //! 驱动的调用是阻塞的、没法中途取消，所以不做抢占式超时：调用多久都等它返回，
-//! 但连续失败达到阈值后这个存储位置记为离线，之后的调用立刻失败，不再拖住调用者；
-//! 离线期间每隔一段时间放行一次试探，成功就恢复在线。后台的探测也走同一个入口。
+//! 但连续失败达到阈值后这个存储位置记为离线，之后的调用立刻失败，不再拖住调用者。
+//! 离线是这个实例的终点：它不会自己回到在线。后台的探测只核对身份标记，记下它又能访问了；
+//! 用户上线时由存储位置管理关掉这个实例，重新接入一个新的（见 `locations`）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,8 +17,6 @@ pub struct ManagedOptions {
     pub max_concurrent: usize,
     /// 连续失败多少次记为离线。
     pub fail_threshold: u32,
-    /// 离线之后，多久放行一次试探。
-    pub retry_after: Duration,
 }
 
 impl Default for ManagedOptions {
@@ -26,7 +25,6 @@ impl Default for ManagedOptions {
         Self {
             max_concurrent: 8,
             fail_threshold: 3,
-            retry_after: Duration::from_secs(5),
         }
     }
 }
@@ -35,7 +33,8 @@ impl Default for ManagedOptions {
 struct HealthState {
     failure_count: u32,
     offline_since: Option<Instant>,
-    last_attempt: Option<Instant>,
+    /// 离线之后，最近一次探测读到了这个存储位置自己的身份标记：它又能访问了，等用户上线。
+    reachable: bool,
     last_error: Option<LastError>,
     total: Option<u64>,
     free: Option<u64>,
@@ -78,6 +77,12 @@ impl Health {
             .map(|t| t.elapsed())
     }
 
+    /// 离线之后又能访问了（最近一次探测读到了它自己的身份标记），等用户上线。在线时是假。
+    pub fn reachable(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.offline_since.is_some() && s.reachable
+    }
+
     pub fn last_error(&self) -> Option<LastError> {
         self.state.lock().unwrap().last_error.clone()
     }
@@ -90,6 +95,8 @@ impl Health {
 }
 
 pub struct ManagedStore {
+    /// 记录里的存储位置 id：探测时和读到的身份标记核对。
+    id: LocationId,
     inner: Arc<dyn ObjectStore>,
     health: Arc<Health>,
     opts: ManagedOptions,
@@ -100,8 +107,9 @@ pub struct ManagedStore {
 }
 
 impl ManagedStore {
-    pub fn new(inner: Arc<dyn ObjectStore>, opts: ManagedOptions) -> Self {
+    pub fn new(id: LocationId, inner: Arc<dyn ObjectStore>, opts: ManagedOptions) -> Self {
         Self {
+            id,
             inner,
             health: Arc::new(Health::default()),
             opts,
@@ -111,15 +119,28 @@ impl ManagedStore {
         }
     }
 
+    /// 同一个驱动实例上的新的管理句柄，状态从头开始：测试里代替“关掉再重新接入”。
+    #[cfg(test)]
+    pub(crate) fn reopened(&self) -> Self {
+        Self::new(self.id, self.inner.clone(), self.opts.clone())
+    }
+
     pub fn health(&self) -> Arc<Health> {
         self.health.clone()
     }
 
-    /// 后台探测：离线与否都真的调用一次 `stat`，更新状态和空间。
+    /// 后台探测。在线时查一次空间（和别的调用一样计入健康状况）。离线时只读身份标记：
+    /// 读到的是这个存储位置自己的，就记下它又能访问了；不会因此回到在线，那要用户上线。
     pub fn probe(&self) {
-        let since = self.written();
-        let r = self.call(true, false, |s| s.stat());
-        self.remember_space(&r, since);
+        if self.health.online() {
+            let _ = self.stat();
+            return;
+        }
+        let ok = matches!(self.inner.identity(), Ok(Some(id)) if id == self.id);
+        let mut h = self.health.state.lock().unwrap();
+        if h.offline_since.is_some() {
+            h.reachable = ok;
+        }
     }
 
     /// 在后台重新查一次空间，不等它查完：驱动卡住时不拖住调用者。上一次还没查完就不再查。
@@ -158,24 +179,15 @@ impl ManagedStore {
         self.health.state.lock().unwrap().written
     }
 
-    /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。
+    /// `write`：这次操作是不是往里写数据（成功了能说明“写得进去”）。离线之后一律立刻失败，
+    /// 不进入驱动。
     fn call<T>(
         &self,
-        force: bool,
         write: bool,
         op: impl FnOnce(&dyn ObjectStore) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        {
-            let mut h = self.health.state.lock().unwrap();
-            if h.offline_since.is_some() && !force {
-                // 离线：只放行间隔够久的试探，其余立刻失败。
-                if h.last_attempt
-                    .is_some_and(|t| t.elapsed() < self.opts.retry_after)
-                {
-                    return Err(StorageError::Unavailable);
-                }
-            }
-            h.last_attempt = Some(Instant::now());
+        if !self.health.online() {
+            return Err(StorageError::Unavailable);
         }
         {
             let mut n = self.in_flight.lock().unwrap();
@@ -213,9 +225,9 @@ impl ManagedStore {
             write_only,
         };
         match result {
+            // 离线之前已经进入驱动的调用成功了，也不让它回到在线。
             Ok(_) => {
                 h.failure_count = 0;
-                h.offline_since = None;
                 if let Some(e) = &mut h.last_error
                     && (write || !e.write_only)
                 {
@@ -232,6 +244,7 @@ impl ManagedStore {
                 h.last_error = Some(failed(e, false));
                 if h.failure_count >= self.opts.fail_threshold && h.offline_since.is_none() {
                     h.offline_since = Some(Instant::now());
+                    h.reachable = false;
                 }
             }
             Err(e @ (StorageError::NoSpace | StorageError::ReadOnly)) => {
@@ -246,14 +259,14 @@ impl ObjectStore for ManagedStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let len = data.len() as u64;
         self.begin_put(len);
-        let r = self.call(false, true, |s| s.put(id, data));
+        let r = self.call(true, |s| s.put(id, data));
         self.end_put(len, &r);
         super::meter::add(len);
         r
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        let r = self.call(false, false, |s| s.get(id));
+        let r = self.call(false, |s| s.get(id));
         if let Ok(d) = &r {
             super::meter::add(d.len() as u64);
         }
@@ -261,12 +274,12 @@ impl ObjectStore for ManagedStore {
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.call(false, false, |s| s.delete(id))
+        self.call(false, |s| s.delete(id))
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
         let since = self.written();
-        let r = self.call(false, false, |s| s.stat());
+        let r = self.call(false, |s| s.stat());
         self.remember_space(&r, since);
         r
     }
@@ -299,8 +312,11 @@ mod tests {
 
     fn managed(opts: ManagedOptions) -> (ManagedStore, crate::storage::memory::Control) {
         let (store, control) = MemoryStore::standalone(Some(1000));
-        (ManagedStore::new(Arc::new(store), opts), control)
+        store.init(ID).unwrap();
+        (ManagedStore::new(ID, Arc::new(store), opts), control)
     }
+
+    const ID: LocationId = LocationId([7; 16]);
 
     fn oid(n: u8) -> ObjectId {
         ObjectId([n; 16])
@@ -308,10 +324,7 @@ mod tests {
 
     #[test]
     fn repeated_failures_mark_it_offline_and_calls_then_fail_fast() {
-        let (m, c) = managed(ManagedOptions {
-            retry_after: Duration::from_millis(100),
-            ..Default::default()
-        });
+        let (m, c) = managed(ManagedOptions::default());
         assert!(m.health().online());
         c.set_offline(true);
         for _ in 0..3 {
@@ -324,16 +337,13 @@ mod tests {
         let t = Instant::now();
         assert_eq!(m.get(oid(1)), Err(StorageError::Unavailable));
         assert!(t.elapsed() < Duration::from_millis(100));
-        // 间隔过后放行一次试探；底层恢复则回到在线。
+        // 底层恢复了也不放行：离线之后不再进入驱动，要用户上线（换一个新的实例）。
         c.set_delay(Duration::ZERO);
         c.set_offline(false);
-        std::thread::sleep(Duration::from_millis(120));
-        m.put(oid(1), b"x").unwrap();
-        assert!(m.health().online());
-        assert_eq!(m.get(oid(1)).unwrap(), b"x");
-        // 错误还留着给人看，但标明之后已经成功了。
-        let e = m.health().last_error().unwrap();
-        assert!(e.resolved && e.at_ms > 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(m.put(oid(1), b"x"), Err(StorageError::Unavailable));
+        assert_eq!(c.object_count(), 0);
+        assert!(!m.health().online());
     }
 
     #[test]
@@ -376,20 +386,42 @@ mod tests {
     }
 
     #[test]
-    fn probing_recovers_an_offline_location_and_reports_space() {
-        let (m, c) = managed(ManagedOptions {
-            retry_after: Duration::from_secs(3600),
-            ..Default::default()
-        });
+    fn probing_reports_an_offline_location_reachable_but_leaves_it_offline() {
+        let (m, c) = managed(ManagedOptions::default());
+        m.probe();
+        assert_eq!(m.health().space().0, Some(1000));
+        assert!(!m.health().reachable(), "在线时不说又能访问了");
         c.set_offline(true);
         for _ in 0..3 {
             let _ = m.put(oid(1), b"x");
         }
         assert!(!m.health().online());
+        m.probe();
+        assert!(!m.health().reachable());
         c.set_offline(false);
         m.probe();
-        assert!(m.health().online());
-        assert_eq!(m.health().space().0, Some(1000));
+        assert!(m.health().reachable());
+        assert!(!m.health().online(), "探测成功也不回到在线");
+        assert_eq!(m.get(oid(1)), Err(StorageError::Unavailable));
+        // 又访问不到了：不再说能访问。
+        c.set_offline(true);
+        m.probe();
+        assert!(!m.health().reachable());
+    }
+
+    #[test]
+    fn probing_does_not_call_another_location_reachable() {
+        let (store, c) = MemoryStore::standalone(None);
+        store.init(LocationId([9; 16])).unwrap();
+        let m = ManagedStore::new(ID, Arc::new(store), ManagedOptions::default());
+        c.set_offline(true);
+        for _ in 0..3 {
+            let _ = m.get(oid(1));
+        }
+        c.set_offline(false);
+        m.probe();
+        assert!(!m.health().online());
+        assert!(!m.health().reachable(), "身份标记不是它的");
     }
 
     #[test]

@@ -960,11 +960,15 @@ impl DataLayer {
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
-        if view.is_empty() {
-            return Err(DataError::NoLocation);
-        }
         let min = &policy.min_copies;
         let need = min.required();
+        if view.is_empty() {
+            // 有存储位置、只是都没有接入（下线、启动时没接入）：说明缺在哪里。
+            if self.view.locations().is_empty() {
+                return Err(DataError::NoLocation);
+            }
+            return Err(self.min_copies_not_met(&policy, &view, need, 0, &[]));
+        }
         let now = ts(self.clock.now());
         let mut targets = write_targets(&policy, &view);
         // 回报之后还在写的副本要把数据留在内存里。同时写的比达到保底必须的多时，先为这份数据
@@ -1141,10 +1145,10 @@ impl DataLayer {
             {
                 continue;
             }
-            let state = if self.store(l.id).is_none() {
-                "没有接入"
-            } else if l.desired == DesiredState::Offline {
+            let state = if l.desired == DesiredState::Offline {
                 "已下线"
+            } else if self.store(l.id).is_none() {
+                "没有接入"
             } else if l.observed == ObservedState::Offline {
                 "离线"
             } else if l.desired == DesiredState::ReadOnly {

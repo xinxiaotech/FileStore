@@ -584,11 +584,13 @@ mod tests {
     use crate::storage::managed::{Health, ManagedOptions};
     use crate::storage::memory::{Control, MemoryStore, Op};
 
-    struct HealthView(Vec<(LocationId, Arc<Health>)>);
+    struct HealthView(Mutex<Vec<(LocationId, Arc<Health>)>>);
 
     impl Locations for HealthView {
         fn locations(&self) -> Vec<LocationInfo> {
             self.0
+                .lock()
+                .unwrap()
                 .iter()
                 .map(|(id, h)| {
                     let mut l = LocationInfo::new(*id, "x");
@@ -616,7 +618,6 @@ mod tests {
         meta.init_tile_size(16).unwrap();
         let opts = ManagedOptions {
             fail_threshold: 1,
-            retry_after: Duration::from_secs(3600),
             ..Default::default()
         };
         let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
@@ -625,14 +626,15 @@ mod tests {
         let mut health = Vec::new();
         for i in 0..n {
             let (s, c) = MemoryStore::standalone(None);
-            let m = Arc::new(ManagedStore::new(Arc::new(s), opts.clone()));
             let id = LocationId([i as u8 + 1; 16]);
+            s.init(id).unwrap();
+            let m = Arc::new(ManagedStore::new(id, Arc::new(s), opts.clone()));
             health.push((id, m.health()));
             stores.push((id, m.clone()));
             managed.push(m);
             controls.push(c);
         }
-        let view = Arc::new(HealthView(health));
+        let view = Arc::new(HealthView(Mutex::new(health)));
         let policy = Arc::new(Mutex::new(Policy::new(vec![
             ReplicaRequirementClause::n_of(copies, Selector::any()),
         ])));
@@ -669,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn a_location_coming_back_triggers_reconcile_without_anyone_asking() {
+    fn a_location_brought_back_online_triggers_reconcile_without_anyone_asking() {
         let (layer, managed, controls, view, policy) = setup(3, 2);
         // 第三个存储位置先离线：一次失败的调用就把它标成离线。
         controls[2].set_offline(true);
@@ -684,13 +686,14 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
+        let stores = Arc::new(Mutex::new(managed.clone()));
         let m = Maintainer::start(
             layer.clone(),
             {
-                let m = managed.clone();
-                move || m.clone()
+                let s = stores.clone();
+                move || s.lock().unwrap().clone()
             },
-            view,
+            view.clone(),
             Arc::new(Tasks::default()),
             MaintenanceOptions {
                 probe_every: Duration::from_millis(20),
@@ -700,9 +703,20 @@ mod tests {
             },
             move |e| log.lock().unwrap().push(e),
         );
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(controls[2].object_count(), 0);
+        // 又能访问了：探测发现了，但它保持离线，不往里放数据。
         controls[2].set_offline(false);
+        wait_for("探测发现它又能访问了", || {
+            managed[2].health().reachable()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!managed[2].health().online());
+        assert_eq!(controls[2].object_count(), 0);
+        // 用户上线：换上重新接入的实例。视图变了，不用谁去叫，调和就补上第三份。
+        let fresh = Arc::new(managed[2].reopened());
+        layer.detach(LocationId([3; 16]));
+        layer.attach(LocationId([3; 16]), fresh.clone());
+        view.0.lock().unwrap()[2].1 = fresh.health();
+        stores.lock().unwrap()[2] = fresh;
         wait_for("第三份副本出现", || controls[2].object_count() > 0);
         m.stop();
         assert!(

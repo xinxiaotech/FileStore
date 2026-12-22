@@ -62,6 +62,8 @@ export interface LocationInfo {
   drainProtected?: { count: number; bytes: number }
   /** 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。 */
   drainUnplaced?: { count: number; bytes: number }
+  /** 意外离线之后又能访问了（系统读到了它自己的身份标记），但不会自动恢复，等用户上线。不给等于不知道。 */
+  reachable?: boolean
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
   total: number | null
@@ -202,7 +204,9 @@ function writeBlockReason(l: LocationInfo): string | null {
   }
   switch (l.observed) {
     case 'offline':
-      return '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。盘坏了、接不回来时，用“强制移除…”。'
+      return l.reachable
+        ? '意外离线过，现在又能访问了（读到了它自己的身份标记），但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。'
+        : '意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；上线时会确认接上的是原来那块盘。盘坏了、接不回来时，用“强制移除…”。'
     case 'needs-action':
       return `${l.lastError ?? '需要你处理'}，处理后才能访问。`
     case 'read-only':

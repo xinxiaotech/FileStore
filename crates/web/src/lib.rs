@@ -46,8 +46,6 @@ pub struct Services {
     pub meta: Arc<Meta>,
     pub layer: Arc<DataLayer>,
     pub live: Arc<LiveLocations>,
-    /// 启动时没接入的存储位置：（名字，原因）。
-    pub problems: Vec<(String, String)>,
     /// 界面里最近的后台事件（新的在后）。
     pub events: Arc<Events>,
     /// 元数据库文件的路径，界面里提醒用户备份。
@@ -504,8 +502,47 @@ fn route(svc: &Services, req: &mut Request) -> R {
             } else {
                 locations::set_desired(&svc.meta, name, desired).map_err(fs_err)?;
             }
+            // 下线的不再接入：放开它，进行中的调用结束后目录上的锁随之放开。
+            svc.live.release_taken_offline(&svc.layer);
             svc.live.invalidate();
             Ok(ok())
+        }
+        "/api/location/online" => {
+            need_post(req)?;
+            match svc
+                .live
+                .bring_online(&svc.layer, &builtin_drivers(), param(req, "name")?)
+            {
+                Ok(r) => Ok(Response::json(
+                    200,
+                    json::object(&[(
+                        "already",
+                        (r == locations::BroughtOnline::Already).to_string(),
+                    )]),
+                )),
+                // 身份标记不符：界面要说明读到的像是哪个存储位置。
+                Err(
+                    ref e @ locations::OnlineError::Mismatch {
+                        expected,
+                        found,
+                        ref found_name,
+                        ref path,
+                    },
+                ) => Ok(Response::json(
+                    409,
+                    json::object(&[
+                        ("error", json::string(&e.to_string())),
+                        ("expected_id", json::string(&expected.to_string())),
+                        ("found_id", json::string(&found.to_string())),
+                        (
+                            "found_name",
+                            found_name.as_deref().map_or("null".into(), json::string),
+                        ),
+                        ("path", path.as_deref().map_or("null".into(), json::string)),
+                    ]),
+                )),
+                Err(e) => Err((409, e.to_string())),
+            }
         }
         "/api/setup" => Ok(Response::json(
             200,
@@ -909,11 +946,7 @@ fn locations_json(svc: &Services) -> String {
         };
         let protected = waiting(&|| svc.layer.protected_on(r.id));
         let unplaced = waiting(&|| svc.layer.unplaced_on(r.id));
-        let problem = svc
-            .problems
-            .iter()
-            .find(|(n, _)| *n == r.name)
-            .map(|(_, p)| p.clone());
+        let problem = svc.live.problem_of(r.id);
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
         let (check_every, check_from) =
@@ -984,6 +1017,11 @@ fn locations_json(svc: &Services) -> String {
                 health.as_ref().is_some_and(|h| h.online()).to_string(),
             ),
             ("attached", health.is_some().to_string()),
+            // 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。
+            (
+                "reachable",
+                health.as_ref().is_some_and(|h| h.reachable()).to_string(),
+            ),
             ("replica_count", occ.replica_count.to_string()),
             ("replica_bytes", occ.replica_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),

@@ -1,4 +1,4 @@
-import { get, post } from '../api'
+import { ApiError, get, post } from '../api'
 import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
 import type { Tag } from '../model/tag'
 import type { Reserve, SizeUnit } from '../model/units'
@@ -19,8 +19,10 @@ export interface ApiLocation {
   unplacedBytes: number | null
   tags: Record<string, string>
   online: boolean
-  /** 启动时接入成功了没有；没有接入的当作离线，原因在 error 里。 */
+  /** 现在接入着没有（启动时或上线时接入成功，没有下线）；没有接入的当作离线，接不上的原因在 error 里。 */
   attached: boolean
+  /** 判定离线之后又能访问了（读到了它自己的身份标记），等用户上线。 */
+  reachable: boolean
   replicaCount: number
   replicaBytes: number
   onlyCopyCount: number
@@ -104,6 +106,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     tags: l.tags,
     desired: l.desired,
     observed: l.attached && l.online ? 'online' : 'offline',
+    reachable: l.reachable,
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     drainFallback: l.drainFallback ?? undefined,
     drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
@@ -236,3 +239,25 @@ export const setFsReserve = (setting: Reserve | null) => post<FsReserve>('/api/f
 /** 设置一个存储位置自己的定期检查周期；null 是去掉它自己的设置，跟随文件系统级的。 */
 export const setLocationCheckEvery = (name: string, setting: CheckEvery | null) =>
   post('/api/location/check-every', setting == null ? { name, inherit: true } : { name, every: checkEveryQuery(setting) })
+
+/** 上线被拒绝：读到的身份标记不是这个存储位置的。 */
+export interface OnlineRejected {
+  expectedId: string
+  foundId: string
+  /** 读到的标记属于这个文件系统里的哪个存储位置；不认识时为 null。 */
+  foundName: string | null
+  /** 配置里的目录；驱动没有这一项时为 null。 */
+  path: string | null
+}
+
+/**
+ * 上线：后端重新接入并核对身份标记，一致才恢复使用；下线的恢复启用。already 为真表示本来就在线。
+ * 身份标记不符时抛出的 ApiError 的 detail 是 OnlineRejected。
+ */
+export const bringOnline = (name: string) => post<{ already: boolean }>('/api/location/online', { name })
+
+/** 从上线失败的错误里取出身份标记不符的细节；别的错误返回 null。 */
+export function onlineRejected(e: unknown): OnlineRejected | null {
+  const d = e instanceof ApiError ? (e.detail as Partial<OnlineRejected> | null) : null
+  return d?.foundId && d.expectedId ? { expectedId: d.expectedId, foundId: d.foundId, foundName: d.foundName ?? null, path: d.path ?? null } : null
+}

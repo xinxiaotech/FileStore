@@ -18,6 +18,7 @@ export function ObservedChips({ l, now }: { l: LocationInfo; now: number }) {
   return (
     <span className="row" style={{ gap: 6 }}>
       <Chip kind={OBSERVED_KIND[l.observed]}>{OBSERVED_LABEL[l.observed] + since}</Chip>
+      {l.observed === 'offline' && l.reachable && <Chip kind="info">又能访问了，等你上线</Chip>}
       {reserveHit(l) && <Chip kind="warn">触到保留空间</Chip>}
     </span>
   )

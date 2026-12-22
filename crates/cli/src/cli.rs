@@ -202,6 +202,9 @@ pub enum LocationCommand {
     },
     /// 改名
     Rename { name: String, new_name: String },
+    /// 上线：重新接入并核对身份标记，一致才恢复使用。下线的上线后恢复启用；离线的（判定离线，
+    /// 或启动时没接入）即使又能访问了也要这样上线，系统不会自动恢复
+    Online { name: String },
     /// 设置存储位置的标签（整体替换）、期望状态、保留空间或定期检查周期
     Set {
         name: String,

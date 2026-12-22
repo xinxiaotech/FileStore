@@ -2799,3 +2799,103 @@ fn rule_and_tag_mistakes_are_400_with_the_bare_message_and_a_missing_rule_is_404
     let (code, out) = post("/api/rules/attach?id=999&path=/r", "");
     assert_eq!(code, 404, "{out}");
 }
+
+#[test]
+fn a_lost_location_comes_back_only_when_brought_online_and_its_marker_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let post = |target: &str| {
+        let (code, body) = http(&addr, "POST", target, &[X], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let loc = |name: &str| {
+        let all = String::from_utf8(http(&addr, "GET", "/api/locations", &[], b"").1).unwrap();
+        let at = all
+            .find(&format!("\"name\":\"{name}\""))
+            .unwrap_or_else(|| panic!("{all}"));
+        let end = all[at..].find("\"error_resolved\"").unwrap() + at;
+        all[at..end].to_string()
+    };
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(30),
+                "等待超时：{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let d1 = dir.path().join("d1");
+    let away = dir.path().join("d1.away");
+    // 拔掉 d1：写入失败几次之后判定离线。
+    std::fs::rename(&d1, &away).unwrap();
+    wait("d1 判定离线", &|| {
+        let _ = http(
+            &addr,
+            "POST",
+            "/api/upload?path=/x.bin&overwrite=1",
+            &[X],
+            &[1u8; 100],
+        );
+        loc("d1").contains("\"online\":false")
+    });
+    // 接回来：探测发现又能访问了，但它保持离线，等用户上线。
+    std::fs::rename(&away, &d1).unwrap();
+    wait("探测发现 d1 又能访问了", &|| {
+        loc("d1").contains("\"reachable\":true")
+    });
+    assert!(loc("d1").contains("\"online\":false"), "{}", loc("d1"));
+    let (c, body) = post("/api/location/online?name=d1");
+    assert_eq!((c, body.as_str()), (200, "{\"already\":false}"));
+    assert!(
+        loc("d1").contains("\"online\":true,\"attached\":true,\"reachable\":false"),
+        "{}",
+        loc("d1")
+    );
+    assert_eq!(
+        post("/api/location/online?name=d1"),
+        (200, "{\"already\":true}".to_string())
+    );
+
+    // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
+    assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    assert!(
+        loc("d1").contains("\"online\":false,\"attached\":false"),
+        "{}",
+        loc("d1")
+    );
+    let marker = d1.join(".location");
+    let own = std::fs::read(&marker).unwrap();
+    std::fs::copy(dir.path().join("d2/.location"), &marker).unwrap();
+    let (c, body) = post("/api/location/online?name=d1");
+    assert_eq!(c, 409, "{body}");
+    assert!(
+        body.contains("\"found_name\":\"d2\"") && body.contains("身份标记不符"),
+        "{body}"
+    );
+    assert!(
+        loc("d1").contains("\"desired\":\"offline\""),
+        "{}",
+        loc("d1")
+    );
+    assert!(loc("d1").contains("身份标记不符"), "{}", loc("d1"));
+    // 换回原来的标记：上线成功，恢复启用，原因清掉。
+    std::fs::write(&marker, own).unwrap();
+    assert_eq!(post("/api/location/online?name=d1").0, 200);
+    let l = loc("d1");
+    assert!(
+        l.contains("\"desired\":\"enabled\"") && l.contains("\"online\":true"),
+        "{l}"
+    );
+    assert!(!l.contains("身份标记不符"), "{l}");
+    assert_eq!(post("/api/location/online?name=nope").0, 409);
+    // 命令行的上线转给运行中的服务。
+    assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
+    cli(&dir.path().join("fs.db"), &["location", "online", "d1"]);
+    let l = loc("d1");
+    assert!(
+        l.contains("\"desired\":\"enabled\"") && l.contains("\"online\":true"),
+        "{l}"
+    );
+}

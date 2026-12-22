@@ -64,6 +64,9 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             v
         }
         Command::Umount { mountpoint } => vec!["umount".to_string(), abs(mountpoint)?],
+        Command::Location(LocationCommand::Online { name }) => {
+            vec!["location".into(), "online".into(), name.clone()]
+        }
         Command::Maintain(MaintainCommand::Tasks) => vec!["maintain".into(), "tasks".into()],
         Command::Maintain(
             c @ (MaintainCommand::Check { wait }

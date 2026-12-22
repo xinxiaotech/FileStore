@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery, type LocationInfo } from '../model/location'
 import type { ClauseRef } from '../model/policy'
@@ -434,11 +434,11 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
   )
 }
 
-/** 上线被拒绝：身份标记不符，多半是接错了盘。 */
+/** 上线被拒绝：身份标记不符，多半是接错了盘。actual.name 是读到的标记属于的存储位置，不认识时不给；dir 是配置里的目录，驱动没有时不给。 */
 export function OnlineRejectedDialog(p: {
   expected: { name: string; id: string }
-  actual: { name: string; id: string }
-  dir: string
+  actual: { name?: string; id: string }
+  dir?: string
   onClose: () => void
   onRetry: () => void
 }) {
@@ -447,9 +447,9 @@ export function OnlineRejectedDialog(p: {
       title="上线被拒绝"
       foot={<>{btnCancel('关闭', p.onClose)}<button type="button" className="btn primary" onClick={p.onRetry}>重试</button></>}
     >
-      <Note kind="bad">身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</Note>
-      <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ['目录', <span className="mono" key="c">{p.dir}</span>]]} />
-      <span className="muted">不会自动恢复；换回正确的盘后再点“上线”。</span>
+      <Note kind="bad">{p.actual.name ? <>身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</> : <>身份标记不符：这块盘不是“{p.expected.name}”，也不是这个文件系统里别的存储位置。接错盘了吗？</>}</Note>
+      <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ...(p.dir ? [['目录', <span className="mono" key="c">{p.dir}</span>] as [ReactNode, ReactNode]] : [])]} />
+      <span className="muted">“{p.expected.name}”保持离线，系统不会自动恢复；换回正确的盘后再点“上线”或“重试”。</span>
     </Dialog>
   )
 }

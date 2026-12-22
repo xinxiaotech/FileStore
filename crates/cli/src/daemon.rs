@@ -161,13 +161,14 @@ pub(crate) fn start_daemon(
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta, events) = (
+        let (fs, layer, mounts, tasks, meta, events, live) = (
             fs.clone(),
             o.layer.clone(),
             mounts.clone(),
             tasks.clone(),
             o.meta.clone(),
             events.clone(),
+            o.live.clone(),
         );
         Arc::new(
             move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
@@ -281,6 +282,11 @@ pub(crate) fn start_daemon(
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)
                     }
+                    Command::Location(LocationCommand::Online { name }) => {
+                        let line = crate::commands::bring_online(&live, &layer, &name)?;
+                        files::outln!(io, "{line}");
+                        Ok(())
+                    }
                     Command::Maintain(
                         c @ (MaintainCommand::Check { wait }
                         | MaintainCommand::Reconcile { wait }
@@ -316,8 +322,12 @@ pub(crate) fn start_daemon(
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
         {
-            let live = o.live.clone();
-            move || live.managed()
+            let (live, layer) = (o.live.clone(), o.layer.clone());
+            // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
+            move || {
+                live.release_taken_offline(&layer);
+                live.managed()
+            }
         },
         o.live.clone(),
         tasks.clone(),
@@ -372,7 +382,6 @@ pub(crate) fn start_daemon(
                 meta: o.meta.clone(),
                 layer: o.layer.clone(),
                 live: o.live.clone(),
-                problems: o.attached.problems.clone(),
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),

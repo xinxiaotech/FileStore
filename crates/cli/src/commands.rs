@@ -26,6 +26,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Mount { .. }
             | Command::Umount { .. }
             | Command::Mounts { .. }
+            | Command::Location(LocationCommand::Online { .. })
             | Command::Maintain(
                 MaintainCommand::Tasks
                     | MaintainCommand::Check { .. }
@@ -374,6 +375,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
         }
+        LocationCommand::Online { name } => {
+            // 没有常驻进程：这次接入核对身份标记；下线的改回启用，之后的命令启动时照常接入它。
+            let o = open_all(db, Need::Report)?;
+            println!("{}", bring_online(&o.live, &o.layer, &name)?);
+        }
         LocationCommand::Rename { name, new_name } => {
             let meta = open_meta(db, true)?;
             locations::rename(&meta, &name, &new_name).map_err(|e| e.to_string())?;
@@ -432,6 +438,21 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// 上线一个存储位置，返回报告的一句话。
+pub(crate) fn bring_online(
+    live: &locations::LiveLocations,
+    layer: &filestore_core::data::DataLayer,
+    name: &str,
+) -> Result<String, Failure> {
+    match live.bring_online(layer, &builtin_drivers(), name) {
+        Ok(locations::BroughtOnline::Already) => Ok(format!("{name} 已经在线")),
+        Ok(locations::BroughtOnline::Online) => {
+            Ok(format!("{name} 已上线：身份标记核对一致，恢复使用"))
+        }
+        Err(e) => Err(format!("{name} 没有上线：{e}")),
+    }
 }
 
 /// 设置定期检查周期之后的说明：各存储位置（`only` 给了时只说这一个）现在生效的周期和按它
