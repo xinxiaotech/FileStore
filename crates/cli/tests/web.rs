@@ -1533,6 +1533,10 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
 
 /// 起一个两个存储位置、要两份的文件系统的 `serve`，返回它和网页地址。
 fn serve_two_copies(dir: &Path) -> (Server, String) {
+    serve_two_copies_with(dir, &[])
+}
+
+fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
     let db = dir.join("fs.db");
     create_fs(&db, &["--tile-size", "1024"]);
     for name in ["d1", "d2"] {
@@ -1556,6 +1560,7 @@ fn serve_two_copies(dir: &Path) -> (Server, String) {
         .arg("--db")
         .arg(&db)
         .args(["serve", "--listen", "127.0.0.1:0"])
+        .args(extra)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2700,4 +2705,66 @@ fn a_file_being_uploaded_is_left_out_of_applying_rules() {
     let file =
         String::from_utf8(http(&addr, "GET", "/api/file?path=/r/big.ts", &[], b"").1).unwrap();
     assert!(file.contains("\"key\":\"k\",\"value\":\"v\""), "{file}");
+}
+
+#[test]
+fn uploading_or_putting_over_a_file_keeps_its_tags_and_adds_the_missing_rule_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies_with(dir.path(), &["--webdav"]);
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    let get = |t: &str| String::from_utf8(http(&addr, "GET", t, &[], b"").1).unwrap();
+    assert_eq!(http(&addr, "POST", "/api/mkdir?path=/r", &[X], b"").0, 200);
+    // 设规则之前就有的两个文件，用户各打了一个标签。
+    for name in ["a.ts", "b.ts"] {
+        let path = format!("/r/{name}");
+        assert_eq!(
+            http(
+                &addr,
+                "POST",
+                &format!("/api/upload?path={path}"),
+                &[X],
+                b"1"
+            )
+            .0,
+            200
+        );
+        let (code, _) = http(
+            &addr,
+            "POST",
+            &format!("/api/file/tags?path={path}&entry=web"),
+            &[X, form],
+            b"tag=level%3Dhigh",
+        );
+        assert_eq!(code, 200);
+    }
+    let (code, _) = http(
+        &addr,
+        "POST",
+        "/api/rules/set?path=/r",
+        &[X, form],
+        b"extensions=.ts&tags=kind%3Dvideo%2Clevel%3Dlow",
+    );
+    assert_eq!(code, 200);
+    // 网页上传覆盖、WebDAV 写入覆盖：原文件的标签留下，原文件没有的键补上规则标签。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/upload?path=/r/a.ts&overwrite=1",
+            &[X],
+            b"2"
+        )
+        .0,
+        200
+    );
+    assert_eq!(http(&addr, "PUT", "/dav/r/b.ts", &[], b"2").0, 204);
+    for name in ["a.ts", "b.ts"] {
+        let file = get(&format!("/api/file?path=/r/{name}"));
+        assert!(
+            file.contains("\"key\":\"kind\",\"value\":\"video\"")
+                && file.contains("\"key\":\"level\",\"value\":\"high\"")
+                && !file.contains("\"value\":\"low\""),
+            "{name}: {file}"
+        );
+    }
 }

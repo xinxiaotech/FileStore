@@ -73,18 +73,28 @@ fn is_empty_dir(c: &Connection, ino: Ino) -> Result<bool, FsError> {
 }
 
 /// 改名覆盖一个普通文件：被覆盖的文件的标签（连同来源）留给改过来的文件；改过来的文件自己的
-/// 非规则标签同一个键以它为准，它的规则标签不留（多半是按临时名字算出的，例如编辑器先写
-/// 临时文件再改名覆盖原文件）。返回改过来的文件的 blob（标签变了，要重新规划）。
+/// 非规则标签同一个键以它为准。它的规则标签一般不留（多半是按临时名字算出的，例如编辑器先写
+/// 临时文件再改名覆盖原文件）；`upload` 为真时（正在上传的临时文件改名为上传完的名字，规则标签
+/// 是按这个名字算的）留下被覆盖的文件没有的键。返回改过来的文件的 blob（标签变了，要重新规划）。
 fn carry_tags(
     tx: &Connection,
     src: &Inode,
     dst: &Inode,
+    upload: bool,
 ) -> Result<Option<crate::data::BlobId>, FsError> {
     let before = super::tags::tags_of(tx, src.ino)?;
-    tx.execute(
-        "DELETE FROM file_tag WHERE ino=?1 AND by_rule=1",
-        params![src.ino as i64],
-    )?;
+    if upload {
+        tx.execute(
+            "DELETE FROM file_tag WHERE ino=?1 AND by_rule=1
+             AND key IN (SELECT key FROM file_tag WHERE ino=?2)",
+            params![src.ino as i64, dst.ino as i64],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM file_tag WHERE ino=?1 AND by_rule=1",
+            params![src.ino as i64],
+        )?;
+    }
     tx.execute(
         "INSERT OR IGNORE INTO file_tag(ino, key, value, source_name, entry, note, at, by_rule, rule_id)
          SELECT ?1, key, value, source_name, entry, note, at, by_rule, rule_id
@@ -544,7 +554,9 @@ impl Fs {
                     super::rules::orphan(tx, d.ino, now)?;
                 }
                 if src.kind == Kind::File && d.kind == Kind::File {
-                    carried = carry_tags(tx, &src, &d)?;
+                    let upload = self.uploads.lock().unwrap().get(&src.ino)
+                        == Some(&(dst_parent, dst_name.to_string()));
+                    carried = carry_tags(tx, &src, &d, upload)?;
                 }
                 tx.execute(
                     "DELETE FROM dentry WHERE parent=?1 AND name=?2",

@@ -232,6 +232,60 @@ fn a_temporary_upload_is_tagged_by_its_final_name_and_an_overwrite_keeps_the_old
 }
 
 #[test]
+fn an_upload_over_a_file_adds_the_rule_tags_the_old_file_lacks() {
+    let (_, fs, _) = world();
+    let root = Ctx::root();
+    let dir = mkdir(&fs, ROOT, "下载");
+    // 设规则之前就有的文件，用户打了一个标签。
+    let old = touch(&fs, dir, "电影.mkv");
+    fs.set_tag(
+        &root,
+        old,
+        "重要度",
+        "高",
+        XattrFlag::Any,
+        &TagOrigin::new(Entry::Web),
+    )
+    .unwrap();
+    fs.set_new_file_rule(
+        dir,
+        &[line(&["mkv"], &[("类型", "视频"), ("重要度", "低")])],
+    )
+    .unwrap();
+    // 上传覆盖它：原文件的标签留下，原文件没有的键按最终的名字补上规则标签。
+    let up = fs
+        .create_as(&root, dir, ".upload-1", "电影.mkv", 0o644, 0)
+        .unwrap()
+        .ino;
+    fs.rename(
+        &root,
+        dir,
+        ".upload-1",
+        dir,
+        "电影.mkv",
+        RenameFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(tags(&fs, up), ["类型=视频@/下载", "重要度=高"]);
+    // 上传的临时文件改名到别的名字上时，按临时文件处理的只有它上传完的名字。
+    touch(&fs, dir, "别的.mkv");
+    let other = fs
+        .create_as(&root, dir, ".upload-2", "第三.mkv", 0o644, 0)
+        .unwrap()
+        .ino;
+    fs.rename(
+        &root,
+        dir,
+        ".upload-2",
+        dir,
+        "别的.mkv",
+        RenameFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(tags(&fs, other), ["类型=视频@/下载", "重要度=低@/下载"]);
+}
+
+#[test]
 fn a_deleted_directory_leaves_an_orphaned_rule_that_can_be_moved_or_deleted() {
     let (_, fs, clock) = world();
     let a = mkdir(&fs, ROOT, "a");
