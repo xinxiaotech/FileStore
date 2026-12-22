@@ -69,7 +69,8 @@ pub enum CallError {
 /// 一个请求各处最多等多久。
 #[derive(Clone, Copy, Debug)]
 pub struct Wait {
-    /// 排队等前面的请求做完：不算没有回应。`None` 是不限，前面的各自有时限，总会轮到。
+    /// 排队等前面的请求做完：不算没有回应。`None` 是不限，前面的各自有时限，总会轮到；有时限时下面
+    /// 两个也从开始排队算起。
     pub turn: Option<Duration>,
     /// 发出之后多久没有消息就算没有回应。
     pub silent: Duration,
@@ -296,8 +297,10 @@ impl Process {
             total,
         }: Wait,
     ) -> Result<Reply, CallError> {
+        let asked = Instant::now();
         let mut s = self.turn(op, turn)?;
-        let begun = Instant::now();
+        // 排队有时限的，几个时限都从开始排队算起。
+        let begun = turn.map_or_else(Instant::now, |_| asked);
         s.next += 1;
         let id = s.next;
         s.slots.insert(

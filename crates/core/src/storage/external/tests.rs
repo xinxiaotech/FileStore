@@ -605,6 +605,21 @@ fn stopping_does_not_wait_for_a_driver_that_will_not_leave() {
     assert!(begun.elapsed() < Duration::from_secs(4));
     assert_eq!(s.get(oid(1)), Err(StorageError::Unavailable));
     assert_eq!(r.started(), 1);
+
+    // 一次只做一件事、正忙着的：轮不到它放开，也只等这么久。
+    let mut r = naughty_doing(python, 1);
+    r.registry.timing.silent = Duration::from_secs(30);
+    let s = r.ready("hang");
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| s.put(oid(1), b"x"));
+        while !s.current().unwrap().waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let begun = Instant::now();
+        s.close().unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(4));
+        assert!(writing.join().unwrap().is_err());
+    });
 }
 
 #[cfg(target_os = "linux")]
