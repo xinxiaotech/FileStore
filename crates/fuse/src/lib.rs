@@ -838,6 +838,11 @@ struct Detach {
 }
 
 impl Detacher {
+    /// 会话结束了：挂载已经不在，这个目录上再有什么都不是它。
+    pub fn ended(&self) -> bool {
+        self.0.gone.load(Ordering::SeqCst)
+    }
+
     /// 请系统撤掉挂载点，不等会话结束，不写出数据；正被使用的，让它先从目录树上消失（macOS 上
     /// 强制卸载）。挂载点上现在的不是这个挂载时什么也不做。最多等 `limit`。
     pub fn detach(&self, limit: Duration) -> std::io::Result<()> {

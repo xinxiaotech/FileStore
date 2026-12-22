@@ -685,6 +685,11 @@ mod sys {
         pub fn detach(&self, limit: Duration) -> Result<(), String> {
             self.0.detach(limit).map_err(|e| e.to_string())
         }
+
+        #[cfg(all(test, target_os = "linux"))]
+        pub fn ended(&self) -> bool {
+            self.0.ended()
+        }
     }
 
     pub fn detacher(h: &Handle) -> Detacher {
@@ -1008,8 +1013,18 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success());
-        // 会话随之结束，要一小会儿。
-        std::thread::sleep(Duration::from_millis(300));
+        // 会话随之结束，要一小会儿；结束之前设备号可能已经给了新的挂载，分不清是谁的。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ours
+            .detachers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, d)| p == taken && d.ended())
+        {
+            assert!(Instant::now() < deadline, "会话没有结束");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         other.mount(taken, "/", false, false, false).unwrap();
         let _open = std::fs::File::open(busy).unwrap();
         {
