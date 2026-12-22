@@ -44,6 +44,23 @@ export const snapshotFailed: SnapshotInfo = {
   locations: snapshotInfo.locations.map((l) => (l.location === 'archive' ? l : { ...l, count: 0, newest: null, error: '存储位置不可用' })),
 }
 
+/** 关掉了定期做，上一次手动做的又没放成：不会自己再试。 */
+export const snapshotOffFailed: SnapshotInfo = { ...snapshotFailed, every: null, everyBuiltin: false, next: null }
+
+/** 放到第一个存储位置之前就取消了。 */
+export const snapshotCancelled: SnapshotInfo = {
+  ...snapshotInfo,
+  last: { ...snapshotInfo.last!, at: NOW - 5 * 60_000, name: '', written: [], skipped: [], failed: [], pruned: 0, cancelled: true },
+  lastOk: NOW - 8 * H,
+  next: NOW + 55 * 60_000,
+}
+
+/** 间隔是默认的，但还没有存储位置：没有地方放。 */
+export const snapshotNoLocation: SnapshotInfo = { ...snapshotInfo, last: null, lastOk: null, next: null, locations: [] }
+
+/** 从快照恢复之后：存储位置上还有恢复之前取的、序号更大的快照。 */
+export const snapshotNewerThere: SnapshotInfo = { ...snapshotInfo, last: { ...snapshotInfo.last!, newer: [{ location: 'archive', count: 3 }] } }
+
 /** 刚创建，还没做过快照；间隔改成了不定期做、保留 3 份。 */
 export const snapshotNever: SnapshotInfo = { ...snapshotInfo, every: null, everyBuiltin: false, keep: 3, keepBuiltin: false, last: null, lastOk: null, next: null, locations: [] }
 

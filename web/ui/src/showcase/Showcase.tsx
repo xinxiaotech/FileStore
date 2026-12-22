@@ -6,7 +6,7 @@ import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
 import { mountsData, mountsEmpty, mountsForbidden, mountsConfigError, mountsForeground, mountsMac, mountsPickerError, mountsPickerNotEmpty, mountsUnsupported, mountsWindows } from '../fixtures/mounts'
-import { settingsData, settingsRemote, settingsUnnamed, snapshotInfo } from '../fixtures/settings'
+import { settingsData, settingsRemote, settingsUnnamed, snapshotCancelled, snapshotInfo, snapshotNewerThere, snapshotNoLocation, snapshotOffFailed } from '../fixtures/settings'
 import { NewMountDirDialog, UnmountDialog } from '../views/MountsView'
 import { WebdavHelpDialog, FsNameDialog, BackupDialog, StopDialog, SnapshotSettingsDialog } from '../views/SettingsView'
 import { periodicOff, periodicRunning, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksPausedLimited, tasksQueued, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksRecovered, tasksRecoveredWaiting, tasksBackend, tasksBackendQuarantined } from '../fixtures/tasks'
@@ -210,6 +210,10 @@ const stories: Story[] = [
   { id: 'set-normal', group: '设置', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
   { id: 'set-remote', group: '设置', title: '已设置登录、监听在其他地址；上一次快照没放成', desc: '元数据库快照一份也没放成时标红并写出各存储位置的原因，最近一次成功的时间照写。', el: <SettingsStory data={settingsRemote} /> },
   { id: 'set-snapshot-running', group: '设置', title: '元数据库快照正在做', desc: '按钮不能再点。', el: <SettingsStory data={{ ...settingsData, snapshot: { ...snapshotInfo, running: true } }} /> },
+  { id: 'set-snapshot-off-failed', group: '设置', title: '不定期做快照，上一次手动做的没放成', desc: '各处都不说“定期”“过一会儿会再试”。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotOffFailed }} /> },
+  { id: 'set-snapshot-cancelled', group: '设置', title: '元数据库快照放下第一份之前取消了', desc: '说已取消，不说没有放成。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotCancelled }} /> },
+  { id: 'set-snapshot-no-location', group: '设置', title: '元数据库快照：还没有存储位置', desc: '下一次写“添加之后才做”，按钮不能点，不标红。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotNoLocation }} /> },
+  { id: 'set-snapshot-newer', group: '设置', title: '存储位置上有恢复之前取的快照', desc: '序号比刚放的大，不清理，提醒用户自己处理。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotNewerThere }} /> },
   { id: 'set-snapshot-unread', group: '设置', title: '读不到元数据库快照的情况', desc: '', el: <SettingsStory data={{ ...settingsData, snapshot: { error: '连不上常驻进程' } }} /> },
   { id: 'set-defaults-unread', group: '设置', title: '读不到文件系统级设置', desc: '卡片上说明读不到和原因，不标“未实现”。', el: <SettingsStory data={{ ...settingsData, defaults: undefined, defaultsError: '连不上常驻进程' }} /> },
   { id: 'set-unnamed', group: '设置', title: '没有起名字、从未备份、没做过快照', desc: '名称处写“（没有起名字）”；所有者写成 UID:GID。快照设成了不定期做。', el: <SettingsStory data={settingsUnnamed} /> },

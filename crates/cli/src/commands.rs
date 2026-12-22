@@ -562,7 +562,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             // 有常驻进程时已经转给它了，到这里说明没有：在这个进程里直接做。
             let o = open_all(db, Need::Data)?;
             let r = filestore_core::snapshot::take(&o.layer, &mut |_, _| true)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("元数据库快照失败：{e}"))?;
             println!("{}", r.message());
         }
         MetadataCommand::Snapshots => {
@@ -675,9 +675,11 @@ pub(crate) fn print_snapshots(
             .iter()
             .any(|t| t.kind == filestore_core::tasks::Kind::Snapshot)
     });
+    let all = snapshot::list(layer).map_err(err)?;
     let next = match (snapshot::next_at(meta).map_err(err)?, running) {
         (_, true) => "正在做".to_string(),
         (None, _) => "不定期做，只在手动时做（metadata snapshot）".to_string(),
+        (Some(_), _) if all.is_empty() => "还没有存储位置，添加之后才做".to_string(),
         (Some(t), _) if t <= now => "已经到期".to_string(),
         (Some(t), _) => format!("{}（{}后）", utc(t), length(t - now)),
     };
@@ -693,7 +695,6 @@ pub(crate) fn print_snapshots(
         ),
     )?;
     w(out, "各存储位置上的快照：".into())?;
-    let all = snapshot::list(layer).map_err(err)?;
     if all.is_empty() {
         w(out, "  （还没有存储位置）".into())?;
     }

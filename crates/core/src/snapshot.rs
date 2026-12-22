@@ -58,11 +58,12 @@ impl Every {
         self.ms().unwrap_or(0)
     }
 
-    /// 接口里的写法读回来：0 是不定期做；不到 1 小时的拒绝。
+    /// 接口里的写法读回来：0 是不定期做；不到 1 小时的、不是整小时的拒绝（各处都按小时显示）。
     pub fn from_api_ms(ms: u64) -> Result<Every, String> {
         match ms {
             0 => Ok(Every::Off),
             ms if ms < MIN_EVERY_MS => Err("快照间隔至少 1 小时".into()),
+            ms if ms % HOUR_MS != 0 => Err("快照间隔要是整小时".into()),
             ms => Ok(Every::Every(ms)),
         }
     }
@@ -97,7 +98,7 @@ impl Every {
         match self {
             Every::Off => "不定期做".into(),
             Every::Every(ms) if ms % DAY_MS == 0 => format!("每 {} 天", ms / DAY_MS),
-            Every::Every(ms) => format!("每 {} 小时", ms.div_ceil(HOUR_MS)),
+            Every::Every(ms) => format!("每 {} 小时", ms / HOUR_MS),
         }
     }
 }
@@ -110,8 +111,8 @@ pub fn every(meta: &Meta) -> Result<(Every, bool), DataError> {
         Some(v) => v
             .parse::<u64>()
             .ok()
-            .filter(|ms| *ms >= MIN_EVERY_MS)
-            .map(Every::Every),
+            .and_then(|ms| Every::from_api_ms(ms).ok())
+            .filter(|e| *e != Every::Off),
         None => None,
     };
     Ok(match parsed {
@@ -348,6 +349,12 @@ impl SnapshotReport {
         !self.written.is_empty()
     }
 
+    /// 失败时的原因：前面已经说了是元数据库快照。
+    fn failure(&self) -> String {
+        let m = self.message();
+        m.strip_prefix("元数据库快照").unwrap_or(&m).to_string()
+    }
+
     /// 给人看的一句话。
     pub fn message(&self) -> String {
         let cancelled = if self.cancelled { "已取消，" } else { "" };
@@ -360,7 +367,9 @@ impl SnapshotReport {
                 .collect::<Vec<_>>()
                 .join("、")
         };
-        let mut s = if self.written.is_empty() {
+        let mut s = if self.cancelled && self.written.is_empty() {
+            "元数据库快照已取消，还没有放到任何存储位置".into()
+        } else if self.written.is_empty() {
             format!("{cancelled}元数据库快照一份也没有放成")
         } else {
             format!(
@@ -550,12 +559,12 @@ pub fn take(
     let fail = |mut report: SnapshotReport, e: String| {
         report.error = Some(e.clone());
         record(meta, &report);
-        Err(DataError::Invalid(format!("元数据库快照没有取成：{e}")))
+        Err(DataError::Invalid(format!("没有取成：{e}")))
     };
     let mut locations = layer.location_view();
     if locations.is_empty() {
         return Err(DataError::Invalid(
-            "还没有存储位置，元数据库快照没有地方放：先添加存储位置".into(),
+            "还没有存储位置，没有地方放：先添加存储位置".into(),
         ));
     }
     locations.sort_by(|a, b| a.name.cmp(&b.name));
@@ -573,7 +582,7 @@ pub fn take(
                 .push((l.name.clone(), why.unwrap_or_default()));
         }
         record(meta, &report);
-        return Err(DataError::Invalid(report.message()));
+        return Err(DataError::Invalid(report.failure()));
     }
     if !progress(0, total) {
         report.cancelled = true;
@@ -643,7 +652,7 @@ pub fn take(
     if report.ok() || report.cancelled {
         Ok(report)
     } else {
-        Err(DataError::Invalid(report.message()))
+        Err(DataError::Invalid(report.failure()))
     }
 }
 

@@ -324,7 +324,7 @@ impl Maintainer {
                         due.push(Kind::Recheck);
                     }
                     // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有存储位置
-                    // 时不做，免得每小时记一次失败。
+                    // 时不做。
                     if opts.snapshots && snapshot_due(&layer, &tasks, !view.locations().is_empty())
                     {
                         due.push(Kind::Snapshot);
@@ -556,12 +556,14 @@ fn auto_worker(
     }
 }
 
-/// 更新元数据库快照的排程，返回现在是不是该做了。不定期做时去掉排程。`any` 是有没有存储位置。
+/// 更新元数据库快照的排程，返回现在是不是该做了。不定期做时、还没有存储位置（`any` 是假）时去掉排程。
 fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let meta = layer.meta();
-    let (Ok(Some(next)), Ok((every, _))) =
-        (crate::snapshot::next_at(meta), crate::snapshot::every(meta))
-    else {
+    let (true, Ok(Some(next)), Ok((every, _))) = (
+        any,
+        crate::snapshot::next_at(meta),
+        crate::snapshot::every(meta),
+    ) else {
         tasks.remove_schedule(Kind::Snapshot);
         return false;
     };
@@ -572,7 +574,7 @@ fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
         // 从来没做过（0）的写成现在：已经到期。
         next_at_ms: if next == 0 { now } else { next },
     });
-    any && next <= now && !tasks.running().iter().any(|t| t.kind == Kind::Snapshot)
+    next <= now && !tasks.running().iter().any(|t| t.kind == Kind::Snapshot)
 }
 
 /// 定期检查的线程：每隔 `periodic_poll` 看一次在线的存储位置上有没有到期的副本，有、并且离

@@ -1,6 +1,7 @@
 //! 元数据库快照的接口（设置页）：设置、最近一次的结果、下一次的时间、各存储位置上的快照。
 //! 现在做一份走任务接口（`/api/tasks/start?task=snapshot`）。
 
+use filestore_core::placement::Locations;
 use filestore_core::snapshot::{self, Every, SnapshotReport};
 use filestore_core::tasks::Kind;
 
@@ -52,8 +53,8 @@ fn report_json(r: &SnapshotReport) -> String {
 }
 
 /// `/api/metadata/snapshots`（GET）：间隔（毫秒，0 是不定期做）和保留份数、是不是内置默认、
-/// 内置默认的值、文件系统 id、最近一次的结果和最近一次成功的时间、下一次的时间（不定期做时
-/// 是 null，已经到期的写成现在）、是不是正在做或排着，以及各存储位置上这个文件系统的快照
+/// 内置默认的值、文件系统 id、最近一次的结果和最近一次成功的时间、下一次的时间（不定期做、
+/// 还没有存储位置时是 null，已经到期的写成现在）、是不是正在做或排着，以及各存储位置上这个文件系统的快照
 /// （份数、最新一份的时间；读不出时是原因）。
 pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     let meta = &svc.meta;
@@ -61,7 +62,10 @@ pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     let (keep, keep_builtin) = snapshot::keep(meta).map_err(fs_err)?;
     let (last, last_ok) = snapshot::last(meta).map_err(fs_err)?;
     let now = now_ms();
-    let next = snapshot::next_at(meta).map_err(fs_err)?.map(|t| t.max(now));
+    let next = snapshot::next_at(meta)
+        .map_err(fs_err)?
+        .filter(|_| !svc.live.locations().is_empty())
+        .map(|t| t.max(now));
     let running = svc.tasks.running().iter().any(|t| t.kind == Kind::Snapshot)
         || svc.tasks.queued().iter().any(|q| q.kind == Kind::Snapshot);
     let locations = snapshot::list(&svc.layer)
@@ -102,7 +106,7 @@ pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     ))
 }
 
-/// `/api/metadata/snapshot/settings`（POST）：`every`（毫秒，0 是不定期做，至少 1 小时）或
+/// `/api/metadata/snapshot/settings`（POST）：`every`（毫秒，0 是不定期做，至少 1 小时、整小时）或
 /// `every_builtin=1`；`keep`（1 到 1000）或 `keep_builtin=1`。至少给一项，两项各自可以不给
 /// （不给的不改）；同一项两种写法都给的拒绝。先检查完再保存，不会只改了一半。
 pub(crate) fn settings(svc: &Services, req: &Request) -> R {

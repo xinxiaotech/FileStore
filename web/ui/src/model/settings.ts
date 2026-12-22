@@ -45,7 +45,7 @@ export interface SnapshotInfo {
   last: SnapshotResult | null
   /** 最近一次成功（至少放成一份）的时间；没有是 null。 */
   lastOk: number | null
-  /** 下一次定期做的时间；不定期做时是 null，已经到期时不晚于现在。 */
+  /** 下一次定期做的时间；不定期做时、还没有存储位置时是 null，已经到期时不晚于现在。 */
   next: number | null
   /** 正在做（或者排着）。 */
   running: boolean

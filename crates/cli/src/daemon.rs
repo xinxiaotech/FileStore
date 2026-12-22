@@ -162,8 +162,18 @@ pub(crate) fn start_daemon(
     use filestore_core::maintenance::Event;
     let lock = DaemonLock::acquire(&o.db_path)?;
     filestore_core::recovery::clean_leftovers(&o.db_path);
+    let snapshots = match filestore_core::snapshot::every(&o.meta) {
+        Ok((filestore_core::snapshot::Every::Off, _)) => {
+            "快照设成了不定期做，只在手动时做：filestore metadata snapshot".to_string()
+        }
+        Ok((every, _)) => format!(
+            "{}把快照放到各存储位置一次，见 filestore metadata snapshots",
+            every.describe()
+        ),
+        Err(e) => format!("读不出快照的设置：{e}"),
+    };
     eprintln!(
-        "元数据库：{}（记录文件名、目录和文件在哪些存储位置；会定期把快照放到各存储位置，见 filestore metadata snapshots，另外也可以备份到别处：filestore metadata backup）",
+        "元数据库：{}（记录文件名、目录和文件在哪些存储位置；{snapshots}；另外也可以备份到别处：filestore metadata backup）",
         o.db_path.display()
     );
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {

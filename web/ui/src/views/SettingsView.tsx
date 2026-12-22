@@ -58,7 +58,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                   ['上次备份', !m.backup ? todo : m.backup.last == null ? <Chip kind="bad" key="b">从未备份</Chip> : <span key="b"><Chip kind={now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
                 ]}
               />
-              <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里：常驻进程会定期把快照放到各存储位置（见下面的“元数据库快照”），另外也可以备份到别处。</Note>
+              <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里。{snapshotNote(d.snapshot)}</Note>
               <div className="row">
                 <button type="button" className="btn primary" onClick={onBackup}>立即备份</button>
                 <button type="button" className="btn" onClick={onVerify}>检查元数据库</button>
@@ -218,6 +218,13 @@ export function StopDialog(p: { host: string; mountCount: number; busy?: boolean
   )
 }
 
+/** 元数据库的卡片里提快照的一句：按现在的设置说。 */
+function snapshotNote(s: SettingsData['snapshot']): string {
+  if (!s || 'error' in s) return '请定期备份，并把备份放到别处。'
+  if (s.every == null) return '快照设成了不定期做，只在手动时放到各存储位置（见下面的“元数据库快照”）；请记得做，或者备份到别处。'
+  return `常驻进程每 ${span(s.every)}把快照放到各存储位置（见下面的“元数据库快照”），另外也可以备份到别处。`
+}
+
 /** 元数据库快照的卡片：设置、最近一次的结果、各存储位置上的快照、怎样恢复。 */
 function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: SettingsData['snapshot']; now: number; onNow: () => void; onSettings: () => void }) {
   if (!p) {
@@ -236,12 +243,18 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
   }
   const last = p.last
   const ago = (t: number) => (t > now + 60_000 ? '比现在晚，取它时时钟不准' : `${span(Math.max(0, now - t))}前`)
+  const retry = p.every == null ? '现在是不定期做，不会自己再试：处理好之后再做一份。' : '过一会儿会再试。'
   const builtin = (b: boolean) => (b ? <span className="muted">（内置默认）</span> : null)
+  const none = p.locations.length === 0
   const lastText = !last ? (
-    <Chip kind="bad">还没有做过</Chip>
+    <Chip kind={none ? 'mute' : 'bad'}>还没有做过</Chip>
   ) : last.written.length > 0 ? (
     <span>
       <Chip kind={last.failed.length > 0 || last.cancelled ? 'warn' : 'ok'}>{ago(last.at)}</Chip> {last.cancelled ? '已取消，' : ''}放到了 {last.written.join('、')}（{size(last.size)}）
+    </span>
+  ) : last.cancelled && last.failed.length === 0 ? (
+    <span>
+      <Chip kind="warn">{ago(last.at)}，已取消</Chip> 还没有放到任何存储位置
     </span>
   ) : (
     <span>
@@ -251,19 +264,19 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
   return (
     <Card title="元数据库快照" right={p.running ? <Chip kind="info">正在做</Chip> : null}>
       <div className="stack" style={{ gap: 12 }}>
-        <span className="muted">常驻进程定期取一份元数据库的一致快照，放到每个能接收新数据的存储位置（只读、排空中、离线、触到保留空间的不放），读回核对，每个存储位置留最新的几份。</span>
+        <span className="muted">{p.every == null ? '不定期做：点“现在做一份快照”或用命令行时，' : `常驻进程每 ${span(p.every)}`}取一份元数据库的一致快照，放到每个能接收新数据的存储位置（只读、排空中、离线、触到保留空间的不放），读回核对，每个存储位置留最新的几份。</span>
         <Kv
           label={110}
           rows={[
             ['间隔', <span key="e">{p.every == null ? '不定期做（只在手动时做）' : `每 ${span(p.every)}`}{builtin(p.everyBuiltin)}</span>],
             ['保留', <span key="k">每个存储位置留最新的 {p.keep} 份{builtin(p.keepBuiltin)}</span>],
             ['最近一次', lastText],
-            ['最近一次成功', p.lastOk == null ? <Chip kind="bad" key="o">没有</Chip> : `${dateTime(p.lastOk)}（${ago(p.lastOk)}）`],
-            ['下一次', p.running ? '正在做' : p.next == null ? '不定期做' : p.next <= now ? '已经到期，等常驻进程开始' : `${dateTime(p.next)}（${span(p.next - now)}后）`],
+            ['最近一次成功', p.lastOk == null ? <Chip kind={none ? 'mute' : 'bad'} key="o">没有</Chip> : `${dateTime(p.lastOk)}（${ago(p.lastOk)}）`],
+            ['下一次', p.running ? '正在做' : p.every == null ? '不定期做' : none || p.next == null ? '还没有存储位置，添加之后才做' : p.next <= now ? '已经到期，等常驻进程开始' : `${dateTime(p.next)}（${span(p.next - now)}后）`],
           ]}
         />
-        {last && last.error && <Note kind="bad">上一次快照没有取成：{last.error}</Note>}
-        {last && !last.error && last.written.length === 0 && !last.cancelled && <Note kind="bad">上一次快照一份也没有放成，过一会儿会再试。请看下面的原因：要有至少一个启用、在线、空间够的存储位置。</Note>}
+        {last && last.error && <Note kind="bad">上一次快照没有取成：{last.error}。{retry}</Note>}
+        {last && !last.error && last.written.length === 0 && !last.cancelled && <Note kind="bad">上一次快照一份也没有放成。请看下面的原因：要有至少一个启用、在线、空间够的存储位置。{retry}</Note>}
         {last && last.failed.length > 0 && (
           <Note kind={last.written.length > 0 ? 'warn' : 'bad'}>
             没放成：{last.failed.map((f) => `${f.location}（${f.reason}）`).join('；')}
@@ -292,7 +305,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
           </table>
         )}
         <div className="row">
-          <button type="button" className="btn primary" disabled={p.running} onClick={onNow}>{p.running ? '正在做快照…' : '现在做一份快照'}</button>
+          <button type="button" className="btn primary" disabled={p.running || none} onClick={onNow}>{p.running ? '正在做快照…' : '现在做一份快照'}</button>
           <button type="button" className="btn" onClick={onSettings}>修改间隔和保留份数</button>
         </div>
         <Note kind="info">
@@ -316,7 +329,7 @@ export function SnapshotSettingsDialog(p: {
   const s = p.snapshot
   const [everyBuiltin, setEveryBuiltin] = useState(s.everyBuiltin)
   const [off, setOff] = useState(s.every == null)
-  const [hours, setHours] = useState(String(s.every == null ? 6 : Math.round(s.every / 3600_000)))
+  const [hours, setHours] = useState(String(s.every == null ? 6 : s.every / 3600_000))
   const [keepBuiltin, setKeepBuiltin] = useState(s.keepBuiltin)
   const [keep, setKeep] = useState(String(s.keep))
   const h = Number(hours)

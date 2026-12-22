@@ -1599,6 +1599,8 @@ fn snapshot_settings_are_shown_and_changed_from_the_command_line() {
     let none = run(&db, &["metadata", "snapshot"], None);
     assert!(!none.status.success());
     assert!(String::from_utf8_lossy(&none.stderr).contains("还没有存储位置"));
-    // 不算做过一次。
-    assert!(ok(&db, &["metadata", "snapshots"], None).contains("还没有做过"));
+    // 不算做过一次；也不说“已经到期”，添加存储位置之前不会做。
+    let shown = ok(&db, &["metadata", "snapshots"], None);
+    assert!(shown.contains("还没有做过"), "{shown}");
+    assert!(shown.contains("还没有存储位置，添加之后才做"), "{shown}");
 }

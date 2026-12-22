@@ -2866,6 +2866,7 @@ fn snapshots_are_shown_set_and_taken_through_the_web_api() {
     for bad in [
         "/api/metadata/snapshot/settings",
         "/api/metadata/snapshot/settings?every=60000&keep=3",
+        "/api/metadata/snapshot/settings?every=5400000",
         "/api/metadata/snapshot/settings?every=7200000&keep=0",
         "/api/metadata/snapshot/settings?keep=3&keep_builtin=1",
     ] {

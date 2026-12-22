@@ -329,6 +329,10 @@ fn the_schedule_follows_the_setting_and_off_turns_it_off() {
     snapshot::set_every(&r.meta, Some(snapshot::Every::Off)).unwrap();
     assert_eq!(snapshot::next_at(&r.meta).unwrap(), None);
     assert!(snapshot::Every::parse("30m").is_err());
+    assert!(
+        snapshot::Every::from_api_ms(5_400_000).is_err(),
+        "一个半小时"
+    );
     assert!(snapshot::Every::parse("0").is_err());
     assert_eq!(
         snapshot::Every::parse("12").unwrap(),
@@ -344,6 +348,13 @@ fn a_cancelled_snapshot_keeps_what_it_placed() {
     assert!(rep.cancelled);
     assert_eq!(rep.written, ["l0"]);
     assert_eq!(r.controls[1].snapshot_names().len(), 0);
+    // 一份也没放之前就取消了：说已取消，不说没放成。
+    let rep = snapshot::take(&r.layer, &mut |_, _| false).unwrap();
+    assert!(
+        rep.message().starts_with("元数据库快照已取消"),
+        "{}",
+        rep.message()
+    );
 }
 
 /// 取快照的同时有写入：每一份都是某个时刻的完整状态（同一个事务里写的两张表行数相同），
