@@ -182,6 +182,9 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     assert!(p.stuck[0].named_by[0].contains("照片"), "{:?}", p.stuck);
     assert_eq!((p.files_below_policy, p.lost.files), (1, 0));
     assert!(preview(&layer, "没有", &[DRAIN], &mut |_, _| true).is_err());
+    // 确认的比现在会丢的少：拒绝。
+    let remove = |lost| crate::locations::remove_up_to(&meta, "c", true, Some(lost));
+    assert!(remove(0).unwrap_err().0.contains("重新预览"));
     // 预览的时候别的操作照常写元数据库；中途能停下。
     let mut calls = 0;
     let stopped = preview(&layer, "c", &[DRAIN], &mut |_, _| {
@@ -190,6 +193,7 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
         false
     });
     assert_eq!((stopped.unwrap(), calls), (None, 1));
+    assert_eq!(remove(1).unwrap().lost, 1);
 }
 
 /// 量一百万份副本时预览的开销：

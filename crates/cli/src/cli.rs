@@ -250,10 +250,14 @@ pub enum LocationCommand {
         /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目算未达成
         #[arg(long)]
         force: bool,
+        /// 只预览强制移除：哪些数据会读不到、要往别处补多少，不移除
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 改名
     Rename { name: String, new_name: String },
-    /// 设置存储位置的标签（整体替换）、期望状态、保留空间或定期检查周期
+    /// 设置存储位置的标签（整体替换）、期望状态、保留空间或定期检查周期。改标签、启用、排空之前先
+    /// 给出预览：要复制多少、从哪里到哪里，哪些搬不走
     Set {
         name: String,
         /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
@@ -282,6 +286,9 @@ pub enum LocationCommand {
         /// 去掉这个存储位置自己的定期检查周期，跟随文件系统级的设置
         #[arg(long)]
         inherit_check_every: bool,
+        /// 只预览改标签、启用或排空，不改
+        #[arg(long, conflicts_with_all = ["reserve", "inherit_reserve", "check_every", "inherit_check_every"])]
+        dry_run: bool,
     },
 }
 

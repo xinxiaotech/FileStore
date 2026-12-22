@@ -1757,6 +1757,39 @@ fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
     (Server(child), addr)
 }
 
+/// 服务运行时存储位置被它占着：命令行改存储位置之前的预览由它算，看得到在线和空间。
+#[test]
+fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let up = http(&addr, "POST", "/api/upload?path=/x", &[X], b"hello");
+    assert_eq!(up.0, 200);
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        let out = c.arg("--db").arg(&db).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let p = run(&["location", "set", "d1", "--desired", "drained", "--dry-run"]);
+    assert!(
+        p.contains("符合条件的存储位置不够") && !p.contains("没有接入"),
+        "{p}"
+    );
+    let p = run(&["location", "remove", "d1", "--dry-run"]);
+    assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    // 真改：先是同样的预览，记录由命令行自己改，运行中的服务会读到。
+    let p = run(&[
+        "location",
+        "set",
+        "d1",
+        "--clear-tags",
+        "--desired",
+        "enabled",
+    ]);
+    assert!(p.contains("不会引起数据的复制和移除"), "{p}");
+}
+
 #[test]
 fn quarantined_replicas_are_listed_and_deleted_on_request() {
     let dir = tempfile::tempdir().unwrap();

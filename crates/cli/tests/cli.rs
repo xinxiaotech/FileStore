@@ -981,6 +981,84 @@ fn an_added_location_takes_nothing_until_it_is_enabled() {
 }
 
 #[test]
+fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    // 盘很小也能跑：不保留空间。
+    ok(&db, &["fs", "reserve", "0"], None);
+    for n in ["a", "b"] {
+        let disk = dir.path().join(n);
+        std::fs::create_dir(&disk).unwrap();
+        let p = format!("path={}", disk.display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    let set = |args: &[&str]| ok(&db, &[&["location", "set"], args].concat(), None);
+    set(&["a", "--desired", "enabled"]);
+    ok(&db, &["file", "mkdir", "/相册"], None);
+    ok(&db, &["file", "put", "/相册/一.jpg"], Some(b"hello"));
+
+    // 要两份：启用 b 会从 a 复制一份过去。
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    let state = || ok(&db, &["location", "list"], None);
+    let was = state();
+    let p = set(&["b", "--tag", "disk=b", "--desired", "enabled", "--dry-run"]);
+    assert!(
+        p.contains("预计复制 1 份副本（5 B）：a → b 1 份副本（5 B）"),
+        "{p}"
+    );
+    assert_eq!(state(), was, "--dry-run 什么都不改");
+    assert_eq!(
+        set(&["b", "--tag", "disk=b", "--desired", "enabled"]),
+        p,
+        "真改之前说的一样"
+    );
+    assert_ne!(state(), was);
+    ok(&db, &["maintain", "reconcile"], None);
+
+    // 排空：别处凑不满两份，搬不走，说出原因。
+    let p = set(&["a", "--desired", "drained", "--dry-run"]);
+    assert!(
+        p.contains("搬不走、留在这里 1 份副本") && p.contains("符合条件的存储位置不够"),
+        "{p}"
+    );
+    assert!(p.contains("1 个文件的副本会少于策略要求的"), "{p}");
+    // 强制移除：别处有好的副本时不丢；只剩这里的一份时列出文件。
+    let remove = ["location", "remove", "a", "--force", "--dry-run"];
+    let p = ok(&db, &remove, None);
+    assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    ok(&db, &["location", "remove", "b", "--force"], None);
+    let p = ok(&db, &remove, None);
+    assert!(
+        p.contains("移除后读不到") && p.contains("/相册/一.jpg"),
+        "{p}"
+    );
+    assert!(state().contains("  a  "), "--dry-run 没有移除");
+    // 不引起复制的改动没有预览；待启用之外的核对和真改时一样。
+    let out = run(
+        &db,
+        &["location", "set", "a", "--desired", "offline", "--dry-run"],
+        None,
+    );
+    assert!(!out.status.success());
+    let out = run(
+        &db,
+        &["location", "set", "没有", "--clear-tags", "--dry-run"],
+        None,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("没有名为"));
+    let p = ok(&db, &["location", "remove", "a", "--force"], None);
+    assert!(
+        p.contains("/相册/一.jpg") && p.contains("有 1 个 object 在别处没有好的副本"),
+        "{p}"
+    );
+}
+
+#[test]
 fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");

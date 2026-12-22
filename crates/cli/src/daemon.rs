@@ -107,7 +107,7 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
             BlobCommand::List | BlobCommand::Length { .. } | BlobCommand::Read { .. },
         ) => false,
         Command::Blob(_) => true,
-        Command::Location(LocationCommand::Remove { .. }) => true,
+        Command::Location(LocationCommand::Remove { dry_run, .. }) => !dry_run,
         // 解除恢复保护只改一个设置，运行中的常驻进程每次都重新读它。
         Command::Maintain(
             MaintainCommand::Status
@@ -202,13 +202,14 @@ pub(crate) fn start_daemon(
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta, events) = (
+        let (fs, layer, mounts, tasks, meta, events, live) = (
             fs.clone(),
             o.layer.clone(),
             mounts.clone(),
             tasks.clone(),
             o.meta.clone(),
             events.clone(),
+            o.live.clone(),
         );
         Arc::new(
             move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
@@ -318,6 +319,14 @@ pub(crate) fn start_daemon(
                             }
                         );
                         Ok(())
+                    }
+                    // 命令行那一侧只转来预览，改是它自己改元数据库里的记录。
+                    Command::Location(
+                        c @ (LocationCommand::Set { dry_run: true, .. }
+                        | LocationCommand::Remove { dry_run: true, .. }),
+                    ) => {
+                        live.invalidate();
+                        crate::commands::preview_location(&layer, &c, io.out, &mut |_, _| true)
                     }
                     Command::Maintain(MaintainCommand::Tasks) => {
                         print_tasks(Some(&tasks), &layer, &meta, io.out)

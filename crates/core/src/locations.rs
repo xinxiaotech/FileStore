@@ -518,7 +518,8 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
 /// 移除存储位置的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removed {
-    /// 只在这里有副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。
+    /// 别处没有好副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。检查发现有问题、
+    /// 暂缓修复的不算好副本。
     pub lost: usize,
     /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
     pub quarantined: usize,
@@ -529,6 +530,24 @@ pub struct Removed {
 
 /// 还有设置点名它、因此拒绝移除时，错误的开头。
 pub const STILL_NAMED: &str = "这个存储位置还被点名";
+
+/// 去掉这个存储位置上的副本之后，别处没有好副本的 object 有几个。没有被引用的是等着回收的垃圾，
+/// 不算；检查发现有问题、暂缓修复的副本多半是坏的，不算好副本。和预览说的丢失是同一回事。
+fn lost_without(c: &rusqlite::Connection, id: LocationId) -> Result<usize, DataError> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM replica r
+         WHERE r.location_id=?1 AND r.quarantined_at IS NULL
+           AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id = r.object_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM replica x
+             WHERE x.object_id = r.object_id AND x.location_id <> ?1 AND x.quarantined_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM repair_held h
+                               WHERE h.object_id = x.object_id AND h.location_id = x.location_id))",
+        params![id.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
 
 /// 丢掉这个存储位置上的副本记录、待删除的记录和暂缓修复的记录。最后一种留着的话，那些 object
 /// 总像有一份有问题的副本，多余的副本再也不会移除。
@@ -551,6 +570,18 @@ pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Resul
 /// 还有副本要求或备用存储位置点名它时也拒绝，说明是哪些：先改掉它们。`force` 时照样移除，它们
 /// 继续记着这个 id，从此不匹配任何存储位置；在别处的副本留着，并请求一次全量调和去补缺的。
 pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlError> {
+    remove_up_to(meta, name, force, None)
+}
+
+/// 同 [`remove`]；`lost` 是用户确认过会丢失几个 object（预览说的），现在比它多就拒绝：预览之后又往
+/// 这里写了数据。
+pub fn remove_up_to(
+    meta: &Meta,
+    name: &str,
+    force: bool,
+    lost: Option<usize>,
+) -> Result<Removed, ControlError> {
+    let confirmed = lost;
     let rec = list(meta)?
         .into_iter()
         .find(|r| r.name == name)
@@ -599,7 +630,14 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
             Err(e) => return Err(e),
         };
         if !named.is_empty() && !force {
-            return Ok(Err(named));
+            return Ok(Err(still_named(&named)));
+        }
+        let lost = lost_without(&tx, rec.id)?;
+        if confirmed.is_some_and(|n| lost > n) {
+            return Ok(Err(ControlError(format!(
+                "移除会让 {lost} 个 object 读不到，比确认的多（{} 个）：预览之后这里又有了新的数据。重新预览再决定",
+                confirmed.unwrap_or(0)
+            ))));
         }
         forget_replicas(&tx, rec.id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
@@ -607,11 +645,11 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
             crate::data::request_full_reconcile(&tx)?;
         }
         tx.commit()?;
-        Ok(Ok(named))
+        Ok(Ok((named, lost)))
     })?;
-    let named = named.map_err(|n| still_named(&n))?;
+    let (named, lost) = named?;
     Ok(Removed {
-        lost: occ.only_copy_count,
+        lost,
         quarantined: occ.quarantined_count,
         named_by: named,
     })

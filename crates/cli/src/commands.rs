@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use filestore_core::clock::{Clock, SystemClock};
-use filestore_core::data::DrainWaits;
+use filestore_core::data::{DataLayer, DrainWaits};
+use filestore_core::location_preview::{self, LocationChange};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::{
-    DesiredState, LocationNames, Locations as _, by_configuration, plan,
+    DesiredState, LocationNames, Locations as _, Tags, by_configuration, plan,
 };
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
@@ -36,6 +37,10 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                     | MaintainCommand::Reconcile { .. }
                     | MaintainCommand::Reclaim { .. }
                     | MaintainCommand::Compact { .. }
+            )
+            | Command::Location(
+                LocationCommand::Set { dry_run: true, .. }
+                    | LocationCommand::Remove { dry_run: true, .. }
             )
             | Command::Metadata(
                 MetadataCommand::Backup { .. }
@@ -395,7 +400,22 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
         }
-        LocationCommand::Remove { name, force } => {
+        LocationCommand::Remove {
+            name,
+            force,
+            dry_run,
+        } => {
+            if force || dry_run {
+                let c = LocationCommand::Remove {
+                    name: name.clone(),
+                    force,
+                    dry_run: true,
+                };
+                preview_first(db, c, dry_run)?;
+            }
+            if dry_run {
+                return Ok(());
+            }
             let meta = open_meta(db, true)?;
             let r = locations::remove(&meta, &name, force).map_err(|e| {
                 let e = e.to_string();
@@ -413,7 +433,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             );
             if r.lost > 0 {
                 println!(
-                    "有 {} 个 object 只在这里有副本，它们的数据现在读不到",
+                    "有 {} 个 object 在别处没有好的副本，它们的数据现在读不到",
                     r.lost
                 );
             }
@@ -451,6 +471,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             inherit_reserve,
             check_every,
             inherit_check_every,
+            dry_run,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
             let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
@@ -463,10 +484,32 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if no_fallback && desired != Some(DesiredState::Drained) {
                 return Err("--no-fallback 只能和 --desired drained 一起用".into());
             }
-            let mut map = filestore_core::placement::Tags::new();
-            for t in &tags {
-                let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
-                map.insert(k.to_string(), v.to_string());
+            let map = parse_tags(&tags)?;
+            let moves = clear_tags
+                || !tags.is_empty()
+                || matches!(desired, Some(DesiredState::Enabled | DesiredState::Drained));
+            if dry_run && !moves {
+                return Err("--dry-run 只预览改标签（--tag、--clear-tags）、启用（--desired enabled）和排空（--desired drained）；别的改动不会引起数据的复制".into());
+            }
+            if moves {
+                let c = LocationCommand::Set {
+                    name: name.clone(),
+                    tags: tags.clone(),
+                    clear_tags,
+                    desired: desired
+                        .filter(|d| matches!(d, DesiredState::Enabled | DesiredState::Drained))
+                        .map(|d| locations::desired_name(d).to_string()),
+                    no_fallback,
+                    reserve: None,
+                    inherit_reserve: false,
+                    check_every: None,
+                    inherit_check_every: false,
+                    dry_run: true,
+                };
+                preview_first(db, c, dry_run)?;
+            }
+            if dry_run {
+                return Ok(());
             }
             let meta = open_meta(db, true)?;
             if clear_tags || !tags.is_empty() {
@@ -494,6 +537,92 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn parse_tags(tags: &[String]) -> Result<Tags, Failure> {
+    let mut map = Tags::new();
+    for t in tags {
+        let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
+        map.insert(k.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+/// 改之前先给出预览。`c` 是带着 `--dry-run` 的命令：有常驻进程时转给它（存储位置被它占着，只有它看得
+/// 到空间和在不在线），没有时在这里接入存储位置来算。`only` 是用户只要预览：这时算不出来就报错，
+/// 否则说一声、照样改。
+fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result<(), Failure> {
+    let result = (|| {
+        // 只要预览时能走到这里，说明没有常驻进程：有的话整条命令已经转给它了。
+        if let Some(path) = db
+            && let Some(ep) = running_daemon(path)?
+        {
+            return forward(&Command::Location(c), &ep);
+        }
+        let o = open_all(db, Need::Report)?;
+        for (name, why) in &o.attached.problems {
+            println!("注意：存储位置 {name} 没有接入（{why}），预览按它离线估算");
+        }
+        let started = std::time::Instant::now();
+        let mut told = 0;
+        preview_location(&o.layer, &c, &mut std::io::stdout(), &mut |done, total| {
+            let secs = started.elapsed().as_secs() / 2;
+            if secs > told {
+                told = secs;
+                eprintln!("正在估算：{done} / {total} 个 object");
+            }
+            true
+        })
+    })();
+    match result {
+        Err(e) if !only => {
+            println!("注意：没能预览：{e}");
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// 执行带着 `--dry-run` 的 `location set`、`location remove`：打印预览，什么也不改。
+pub(crate) fn preview_location(
+    layer: &DataLayer,
+    c: &LocationCommand,
+    out: &mut dyn std::io::Write,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<(), Failure> {
+    let (name, changes) = match c {
+        LocationCommand::Remove { name, .. } => (name, vec![LocationChange::Remove]),
+        LocationCommand::Set {
+            name,
+            tags,
+            clear_tags,
+            desired,
+            no_fallback,
+            ..
+        } => {
+            let mut changes = Vec::new();
+            if *clear_tags || !tags.is_empty() {
+                changes.push(LocationChange::Tags(parse_tags(tags)?));
+            }
+            match desired.as_deref() {
+                Some("enabled") => changes.push(LocationChange::Enable),
+                Some("drained") => changes.push(LocationChange::Drain {
+                    fallback: !no_fallback,
+                }),
+                _ => {}
+            }
+            (name, changes)
+        }
+        _ => return Err("这条命令没有预览".into()),
+    };
+    let p =
+        location_preview::preview(layer, name, &changes, progress).map_err(|e| e.to_string())?;
+    let p = p.ok_or("预览被取消了")?;
+    let mut text = String::from("预览（估算，按现在的副本和存储位置的状态）：\n");
+    for line in p.lines(&changes) {
+        text += &format!("  {line}\n");
+    }
+    out.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// 设置定期检查周期之后的说明：各存储位置（`only` 给了时只说这一个）现在生效的周期和按它
