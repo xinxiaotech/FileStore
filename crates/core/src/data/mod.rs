@@ -950,12 +950,18 @@ impl DataLayer {
         out
     }
 
-    /// 当前存储位置视图里已接入（有 store）的存储位置。
+    /// 当前存储位置视图；没有接入（没有 store）的算离线：那里的副本仍算数、只是暂时读不到，
+    /// 也不往那里放新副本。
     fn view(&self) -> Vec<LocationInfo> {
         self.view
             .locations()
             .into_iter()
-            .filter(|l| self.store(l.id).is_some())
+            .map(|mut l| {
+                if self.store(l.id).is_none() {
+                    l.observed = ObservedState::Offline;
+                }
+                l
+            })
             .collect()
     }
 
@@ -988,7 +994,7 @@ impl DataLayer {
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
-        if view.is_empty() {
+        if view.iter().all(|l| self.store(l.id).is_none()) {
             return Err(DataError::NoLocation);
         }
         let min = &policy.min_copies;

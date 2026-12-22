@@ -2025,6 +2025,25 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
 }
 
+/// 启动时没有接入的存储位置（盘没插上）和离线的一样：那里的副本仍算数，调和不会因此往别处补，
+/// 也不会把它当成多余的去掉。
+#[test]
+fn a_location_that_was_not_attached_keeps_its_replicas_counted() {
+    let m = Multi::new(3, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let before = m.replicas();
+    let at = *before.values().next().unwrap().first().unwrap();
+    m.layer.detach(at);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.unsatisfied), (0, 0, 0));
+    assert_eq!(m.replicas(), before);
+    let s = m.layer.placement_status(id).unwrap();
+    let c = &s.clauses[0];
+    assert_eq!((c.needed, c.have, c.available), (2, 2, 1));
+}
+
 #[test]
 fn the_write_cache_and_the_durable_copies_are_written_together() {
     // 同时写全部：写缓存一份（a 盘，带有效期）加一份持久副本（b 盘）。
