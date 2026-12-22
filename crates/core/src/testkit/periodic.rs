@@ -239,7 +239,9 @@ fn a_bad_due_replica_is_judged_on_all_replicas_of_its_object() {
     // B 也读了：object 没有丢失，A 被隔离。
     assert!(r.lost.is_empty(), "{r:?}");
     assert_eq!((r.corrupt.len(), r.repaired, r.good), (1, 1, 1));
-    assert_eq!(read, BTreeSet::from([(o, b)]));
+    // A 的核对时间也变了：清空了。
+    assert_eq!(read, BTreeSet::from([(o, a), (o, b)]));
+    assert_eq!(m.verified_times()[&(o, a)], None);
     assert_eq!(
         m.quarantined().into_iter().collect::<Vec<_>>(),
         [((o, a), QuarantineReason::Corrupt)]

@@ -243,7 +243,7 @@ export function TasksPage() {
       .then(
         (r) => {
           setDeleting(null)
-          app.notify('ok', `已删除 ${r.deleted.toLocaleString()} 份被隔离的副本${r.files > 0 ? `：${r.files.toLocaleString()} 个文件（${size(r.bytes)}）交给待删除，过了宽限期删掉` : ''}${r.deleted > r.files ? `${r.files > 0 ? '；' : '：'}${(r.deleted - r.files).toLocaleString()} 份丢失的副本只删了记录` : ''}。`)
+          app.notify('ok', `已删除 ${r.deleted.toLocaleString()} 份被隔离的副本${r.files > 0 ? `：${r.files.toLocaleString()} 个文件（${size(r.bytes)}）交给待删除，过了宽限期删掉` : ''}${r.deleted > r.files ? `${r.files > 0 ? '；' : '：'}${(r.deleted - r.files).toLocaleString()} 份丢失的副本只删了记录` : ''}。${r.kept > 0 ? `${r.kept.toLocaleString()} 份没有删：它们的 object 已经没有别的好副本，这一份是最后的指望。` : ''}`)
         },
         (e: unknown) => setDeleting({ which, error: `删除失败：${errorText(e)}` }),
       )

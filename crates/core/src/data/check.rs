@@ -154,7 +154,8 @@ impl LastCheck {
 }
 
 impl DataLayer {
-    /// 读出一份副本，核对大小和校验和；通过时记下最后核对时间。整体检查和核对单个 blob 共用。
+    /// 从存储设备上读出一份副本，核对大小和校验和；通过时记下最后核对时间，丢失或损坏时清空它。各种
+    /// 检查和删副本前的核对共用。
     /// 结果只会是无误、丢失、损坏、接入不上之一。
     pub(super) fn check_replica(
         &self,
@@ -166,15 +167,18 @@ impl DataLayer {
         let Some(store) = self.store(loc) else {
             return ReplicaCheck::Unreachable;
         };
-        match store.get(object) {
-            Ok(data) if is_intact(&data, size, checksum) => {
-                self.note_verified(object, loc);
-                ReplicaCheck::Ok
-            }
+        let result = match store.get_from_device(object) {
+            Ok(data) if is_intact(&data, size, checksum) => ReplicaCheck::Ok,
             Ok(_) => ReplicaCheck::Corrupt,
             Err(StorageError::NotFound) => ReplicaCheck::Missing,
             Err(_) => ReplicaCheck::Unreachable,
+        };
+        match result {
+            ReplicaCheck::Ok => self.note_verified(object, loc),
+            ReplicaCheck::Corrupt | ReplicaCheck::Missing => self.note_failed(object, loc),
+            _ => {}
         }
+        result
     }
 
     /// 核对所有副本；做完（没有被取消）时修复，并把结果记成“上次检查”。元数据库恢复之后还没有做完过

@@ -96,10 +96,10 @@ impl Kind {
         }
     }
 
-    /// 能限速的任务：读写数据的（调和复制副本，检查类的读出副本）。回收和淘汰缓存只删东西，
-    /// 不限速。
+    /// 能限速的任务：读写数据的（调和复制副本，检查类的读出副本，调和和淘汰缓存在删之前读出剩下的
+    /// 副本核对）。回收只删东西，不限速。
     pub fn limitable(self) -> bool {
-        !matches!(self, Kind::Reclaim | Kind::Evict | Kind::ApplyRules)
+        !matches!(self, Kind::Reclaim | Kind::ApplyRules)
     }
 
     /// 排着的同一种任务能不能并成一次：对已有文件应用新文件规则每次带着用户挑选的改动，不能并。

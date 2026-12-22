@@ -62,6 +62,17 @@ pub trait ObjectStore: Send + Sync {
     /// 读取整个 object；不存在返回 [`StorageError::NotFound`]。
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError>;
 
+    /// 同 [`get`](Self::get)，但真的从存储设备上读，不用系统的缓存：要拿读到的内容断定那里的文件
+    /// 完好时用。做不到的系统上和 `get` 一样。
+    fn get_from_device(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        self.get(id)
+    }
+
+    /// 读写要经过网络（流量、时间都贵）。几份副本读哪份都行时先读不经过网络的。
+    fn over_network(&self) -> bool {
+        false
+    }
+
     /// 删除；不存在返回 [`StorageError::NotFound`]。不要求立即释放空间。
     fn delete(&self, id: ObjectId) -> Result<(), StorageError>;
 

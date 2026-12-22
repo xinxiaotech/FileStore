@@ -18,6 +18,7 @@ use rusqlite::{OptionalExtension, params};
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::confirm::{Confirmed, Confirming, Sure, still_sure};
 use super::forecast::Fate;
 use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, is_intact, replicas_of, to16, ts};
@@ -43,6 +44,8 @@ pub struct ReconcileReport {
     pub failed: usize,
     /// 恢复保护期间（见 [`crate::recovery`]）没有移除的多余副本数。
     pub held: usize,
+    /// 多余、但剩下的副本现在确认不了完好，要等存储位置上线的副本数。
+    pub waiting: usize,
     /// 中途被取消：只调和了前 `checked` 个 object，其余的留给下一次。
     pub cancelled: bool,
 }
@@ -59,6 +62,12 @@ impl ReconcileReport {
             out += &format!(
                 "；{} 份多余的副本为保底份数留下，转成了缓存副本",
                 self.protected
+            );
+        }
+        if self.waiting > 0 {
+            out += &format!(
+                "；{} 份多余的副本先不移除，等能确认别的副本完好",
+                self.waiting
             );
         }
         if self.held > 0 {
@@ -194,6 +203,7 @@ impl DataLayer {
                 report.removed += r.removed;
                 report.protected += r.protected;
                 report.held += r.held;
+                report.waiting += r.waiting;
                 report.unsatisfied += usize::from(r.unsatisfied);
             }
             Err(_) => report.failed += 1,
@@ -251,6 +261,7 @@ impl DataLayer {
 
     pub(crate) fn reconcile_object(&self, object: ObjectId) -> Result<ObjectReport, DataError> {
         let mut report = ObjectReport::default();
+        let began = self.clock.now();
         let info: Option<(Vec<u8>, i64, i64)> = self.meta.with(|c| {
             Ok(c.query_row(
                 "SELECT s.blob_id, o.stored_size, o.checksum FROM object o
@@ -320,20 +331,26 @@ impl DataLayer {
             report.held = p.surplus.len();
         } else if all_added && !pending {
             // 移除哪些由和预览共用的判断决定；要读存储位置才知道的条件在它之后核对。
+            let min = &policy.min_copies;
             let removals = self
-                .meta
-                .with(|c| Ok(replicas_of(c, object)?.removals(&p, &policy.min_copies, &view)))?;
-            for (loc, _) in removals {
-                // 靠别处的副本才移除这一份：先确认它们所在的存储位置现在真的还是那些存储位置。
-                // 视图里的在线可能是旧的，盘刚被换掉、还没有别的调用发现时，那里其实没有副本。
-                if !self.others_confirmed(object, loc, &view)? {
-                    report.unsatisfied = true;
-                    return Ok(report);
+                .replicas_with_recent(object, began)?
+                .removals(&p, min, &view);
+            let mut of = Confirming::new(object, size, checksum, began);
+            for (loc, fate) in removals {
+                if fate == Fate::Wait {
+                    report.waiting += 1;
+                    continue;
                 }
-                match self.drop_replica(object, loc, &p, &policy.min_copies, &view)? {
-                    Fate::Remove => report.removed += 1,
-                    Fate::Protect => report.protected += 1,
-                    Fate::Keep => {}
+                match self.remove_surplus(&mut of, loc, &p, min, &view)? {
+                    Removal::Done(Fate::Remove) => report.removed += 1,
+                    Removal::Done(Fate::Protect) => report.protected += 1,
+                    Removal::Done(Fate::Keep) => {}
+                    Removal::Done(Fate::Wait) => report.waiting += 1,
+                    // 别处的盘被换掉了、副本有问题：视图变了、修复之后再说。
+                    Removal::Stop => {
+                        report.unsatisfied = true;
+                        return Ok(report);
+                    }
                 }
             }
         }
@@ -344,21 +361,55 @@ impl DataLayer {
         Ok(report)
     }
 
+    /// 移除（或者为保底份数留下）`loc` 上多余的那份：先确认剩下的副本完好，再删记录。
+    pub(super) fn remove_surplus(
+        &self,
+        of: &mut Confirming,
+        loc: LocationId,
+        plan: &Plan,
+        min: &MinCopies,
+        view: &[LocationInfo],
+    ) -> Result<Removal, DataError> {
+        // 靠别处的副本才移除这一份：先确认它们所在的存储位置现在真的还是那些存储位置。
+        // 视图里的在线可能是旧的，盘刚被换掉、还没有别的调用发现时，那里其实没有副本。
+        if !self.others_present(of, loc, view)? {
+            return Ok(Removal::Stop);
+        }
+        let kept = self
+            .meta
+            .with(|c| Ok(replicas_of(c, of.object)?.min_copies_kept_without(min, view, loc)))?;
+        // 不够保底份数的转成缓存副本留下，不是删，不用核对。
+        let sure = if !kept {
+            Vec::new()
+        } else {
+            match self.confirm_without(of, min, view, loc)? {
+                Confirmed::Yes(sure) => sure,
+                Confirmed::Wait => return Ok(Removal::Done(Fate::Wait)),
+                Confirmed::Problem => return Ok(Removal::Stop),
+            }
+        };
+        if !self.still_online(&sure) {
+            return Ok(Removal::Stop);
+        }
+        let fate = self.drop_replica(of.object, loc, plan, min, view, &sure)?;
+        Ok(Removal::Done(fate))
+    }
+
     /// `loc` 之外有这个 object 的副本、规划用的视图（`planned`）里在线的存储位置，现在是不是都
     /// 读得到自己的身份标记。有一个不是就返回假（盘被换掉的随之离线），这一轮不移除副本，
     /// 视图变了之后再调和。
-    fn others_confirmed(
+    fn others_present(
         &self,
-        object: ObjectId,
+        of: &mut Confirming,
         loc: LocationId,
         planned: &[LocationInfo],
     ) -> Result<bool, DataError> {
-        let replicas = self.meta.with(|c| super::replicas_of(c, object))?.counted;
+        let replicas = self.meta.with(|c| replicas_of(c, of.object))?.counted;
         Ok(replicas
             .iter()
             .filter(|r| r.loc != loc)
-            .filter_map(|r| planned.iter().find(|l| l.id == r.loc && l.available()))
-            .all(|l| self.can_rely_on(l)))
+            .filter(|r| planned.iter().any(|l| l.id == r.loc && l.available()))
+            .all(|r| self.relies_on(of, planned, r.loc)))
     }
 
     /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份（见
@@ -508,6 +559,7 @@ impl DataLayer {
             }
             Err(e) => return Err(give_up(DataError::Storage(e))),
         }
+        self.forget_verified(object, target);
         self.meta.with(|c| {
             let tx = c.transaction()?;
             let alive: Option<i64> = tx
@@ -549,6 +601,8 @@ impl DataLayer {
     /// 移除：去掉记录，物理文件在宽限期后由回收删除（读者可能还在用）。去掉之后剩下的副本会少于
     /// 保底份数（或者一份都不剩）时，把它转成已到期的缓存副本：之后归淘汰管，受保底份数保护，
     /// 别处的副本补够了才淘汰。这份已经不在了、已经不是持久副本时什么也不做。
+    ///
+    /// `sure` 是刚才确认完好的几份：在事务里再看它们还算不算数、够不够，不够就先不移除。
     fn drop_replica(
         &self,
         object: ObjectId,
@@ -556,18 +610,22 @@ impl DataLayer {
         plan: &Plan,
         min: &MinCopies,
         view: &[LocationInfo],
+        sure: &[Sure],
     ) -> Result<Fate, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
-            let replicas = replicas_of(&tx, object)?;
+            let replicas = replicas_of(&tx, object)?.with_sure(sure);
             if !replicas.durable().contains(&loc) {
                 return Ok(Fate::Keep);
             }
             let fate = replicas.fate(plan, min, view, loc);
             let key = params![object.0.as_slice(), loc.0.as_slice()];
             match fate {
+                Fate::Remove if !still_sure(&tx, &replicas, min, view, loc, sure)? => {
+                    return Ok(Fate::Wait);
+                }
                 Fate::Remove => {
                     tx.execute(
                         "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
@@ -584,12 +642,20 @@ impl DataLayer {
                         params![object.0.as_slice(), loc.0.as_slice(), now],
                     )?;
                 }
-                Fate::Keep => {}
+                Fate::Wait | Fate::Keep => {}
             }
             tx.commit()?;
             Ok(fate)
         })
     }
+}
+
+/// 处理一份多余的副本的结果。
+pub(super) enum Removal {
+    /// 做了什么，或者先不移除。
+    Done(Fate),
+    /// 别处的盘被换掉了，或者读出了有问题的副本：这个 object 这一轮不再动。
+    Stop,
 }
 
 #[derive(Default)]
@@ -599,5 +665,6 @@ pub(crate) struct ObjectReport {
     pub removed: usize,
     pub protected: usize,
     pub held: usize,
+    pub waiting: usize,
     pub unsatisfied: bool,
 }

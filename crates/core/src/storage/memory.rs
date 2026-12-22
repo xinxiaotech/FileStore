@@ -52,6 +52,9 @@ struct State {
     marker_cached: bool,
     read_only: bool,
     delay: Duration,
+    /// 被要求读过几次 object（读不到的也算）。
+    gets: usize,
+    over_network: bool,
     failures: HashMap<Op, VecDeque<StorageError>>,
     /// 被停住的调用：进来之后等到放行才继续。
     held: HashSet<Op>,
@@ -149,6 +152,16 @@ impl Control {
         while self.disk.lock().waiting < n {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// 到现在为止被要求读过几次 object，读不到的也算。
+    pub fn gets(&self) -> usize {
+        self.disk.lock().gets
+    }
+
+    /// 当作要经过网络的存储位置。
+    pub fn set_over_network(&self, over_network: bool) {
+        self.disk.lock().over_network = over_network;
     }
 
     /// 取消所有尚未用掉的注入故障。
@@ -359,8 +372,13 @@ impl ObjectStore for MemoryStore {
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        self.disk.lock().gets += 1;
         let st = self.enter(Op::Get)?;
         st.objects.get(&id).cloned().ok_or(StorageError::NotFound)
+    }
+
+    fn over_network(&self) -> bool {
+        self.disk.lock().over_network
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {

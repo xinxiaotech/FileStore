@@ -139,6 +139,16 @@ pub enum FsCommand {
         #[arg(long)]
         builtin: bool,
     },
+    /// 查看或设置确认有效期：删一份副本之前要确认别的副本完好，最近这么久之内核对过的不再重读
+    /// （不带参数时显示当前的）。写成天数（1d 或 1）、小时数（12h），0 表示每次都重读，最长 30 天。
+    /// 重读要把整份数据读出来：网盘上是流量和时间
+    ConfirmWindow {
+        #[arg(value_name = "时长", conflicts_with = "builtin")]
+        value: Option<String>,
+        /// 改回内置默认（1 天）
+        #[arg(long)]
+        builtin: bool,
+    },
     /// 查看或设置文件系统级设置（策略的几个部分，没有绑定给出时用）和备用存储位置
     /// （不带任何选项时显示当前的）。改动先给出预览
     Policy {

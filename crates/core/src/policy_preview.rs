@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::params;
 
+use crate::confirm_window::Recent;
 use crate::data::forecast::{Forecast, RoomViews, forecast};
-use crate::data::{BlobId, DataError, replicas_of};
+use crate::data::{BlobId, DataError, replicas_judged};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState, Policy, Selector, Tags};
 use crate::policy_store::{self, ConfigChange, PolicyConfig};
@@ -261,7 +262,7 @@ pub fn preview(
             locations,
             fallback,
         };
-        let (mut out, mut new_policies) = estimate(c, &old, &new, &changed)?;
+        let (mut out, mut new_policies) = estimate(c, &old, &new, &changed, crate::util::now_ms())?;
         out.files = files;
         // 文件系统级设置总在用（没有标签的文件、没有文件的 blob），它的矛盾也列出。
         let fs_level = after.fs_level_policy()?;
@@ -354,13 +355,15 @@ pub(crate) struct Situation<'a> {
 
 /// 一批 blob（blob，有没有文件，之前的策略，之后的策略）从情形 `before` 变成 `after`，调和之后
 /// 预计的复制、回收、去向、空间和持久副本的变化；还返回出现过的新策略（去重），给
-/// [`conflicts`] 用。
+/// [`conflicts`] 用。`now` 是现在的时间（毫秒），看哪些副本最近核对过。
 pub(crate) fn estimate(
     c: &rusqlite::Connection,
     before: &Situation<'_>,
     after: &Situation<'_>,
     changed: &[(BlobId, bool, Policy, Policy)],
+    now: u64,
 ) -> Result<(Preview, Vec<Policy>), DataError> {
+    let recent = Recent::at(c, now)?;
     let on_hold = crate::recovery::on_hold(c)?;
     let locations = after.locations;
     let mut now = (
@@ -408,7 +411,7 @@ pub(crate) fn estimate(
         for (object, size) in list {
             let size = size.max(0) as u64;
             let object = ObjectId(crate::data::to16(object)?);
-            let replicas = replicas_of(c, object)?;
+            let replicas = replicas_judged(c, object, Some(&recent))?;
             let predict = |views: &mut (RoomViews<'_>, RoomViews<'_>), size, on_hold| {
                 (
                     forecast(&old, before.fallback, views.0.get(size), &replicas, on_hold),
@@ -593,7 +596,7 @@ pub fn preview_tag_changes(
             locations,
             fallback,
         };
-        let (mut out, policies) = estimate(c, &now, &now, &changed)?;
+        let (mut out, policies) = estimate(c, &now, &now, &changed, crate::util::now_ms())?;
         out.files = count;
         conflicts(&mut out, &policies, locations, fallback);
         out.conflicts.extend(unwritable(&named, locations));

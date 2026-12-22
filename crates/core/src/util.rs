@@ -22,3 +22,10 @@ pub(crate) fn parse_hex16(s: &str) -> Option<[u8; 16]> {
     }
     Some(out)
 }
+
+/// 系统时钟现在的时间（毫秒）。
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}

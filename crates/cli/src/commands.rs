@@ -1,6 +1,5 @@
 //! 各条命令的执行：打开需要的部分，调用核心库，打印结果。
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -285,6 +284,22 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 ),
             }
             check_cost(&meta, None)?;
+        }
+        FsCommand::ConfirmWindow { value, builtin } => {
+            use filestore_core::confirm_window;
+            let meta = open_meta(db, true)?;
+            if let Some(v) = value {
+                let ms = confirm_window::parse(&v)?;
+                confirm_window::set(&meta, Some(ms)).map_err(|e| e.to_string())?;
+            } else if builtin {
+                confirm_window::set(&meta, None).map_err(|e| e.to_string())?;
+            }
+            let (ms, own) = confirm_window::get(&meta).map_err(|e| e.to_string())?;
+            println!(
+                "删副本前，最近多久内核对过的不再重读：{}{}",
+                confirm_window::describe(ms),
+                if own { "" } else { "（内置默认）" }
+            );
         }
         FsCommand::Policy {
             parts,
@@ -1718,8 +1733,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             write_check_report(&mut out, &o.layer, &o.meta, &r)?;
             // 修复改动了副本表：马上调和，补齐被隔离的、移除恢复之后多出来的。
             if r.changed_replicas() {
-                let c = o.layer.reconcile().map_err(|e| e.to_string())?;
-                writeln!(out, "调和：{}", reconcile_line(&c)).map_err(|e| e.to_string())?;
+                reconcile_and_repair(&o.layer, &o.meta, "调和：", &mut out)?;
             }
             if !r.lost.is_empty() {
                 return Err(LOST.into());
@@ -1765,16 +1779,8 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 );
             }
             if r.changed_replicas() {
-                let c = o.layer.reconcile().map_err(|e| e.to_string())?;
-                println!(
-                    "调和：检查 {} 个 object，复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
-                    c.checked,
-                    c.copied,
-                    c.removed,
-                    c.unsatisfied,
-                    c.failed,
-                    c.protected_note()
-                );
+                let mut out = std::io::stdout().lock();
+                reconcile_and_repair(&o.layer, &o.meta, "调和：", &mut out)?;
             }
         }
         MaintainCommand::Compact { .. } => {
@@ -1785,9 +1791,9 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             println!("{}", filestore_core::tasks::Report::Compact(r).message());
         }
         MaintainCommand::Reconcile { .. } => {
-            let layer = open_layer(db, Need::Data)?;
-            let r = layer.reconcile().map_err(|e| e.to_string())?;
-            println!("{}", reconcile_line(&r));
+            let o = open_all(db, Need::Data)?;
+            let mut out = std::io::stdout().lock();
+            reconcile_and_repair(&o.layer, &o.meta, "", &mut out)?;
         }
     }
     Ok(())
@@ -1802,6 +1808,31 @@ fn reclaim_line(r: filestore_core::data::ReclaimReport) -> String {
     } else {
         format!("已回收 {} 个 object", r.removed)
     }
+}
+
+/// 没有常驻进程时调和一次。删副本前的核对读出了有问题的副本时，接着核对那些 object、隔离有问题的
+/// 副本，再调和补齐：有常驻进程时这些由它的维护循环做。
+fn reconcile_and_repair(
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    prefix: &str,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    let r = layer.reconcile().map_err(|e| e.to_string())?;
+    writeln!(out, "{prefix}{}", reconcile_line(&r)).map_err(|e| e.to_string())?;
+    if !layer.has_suspects() {
+        return Ok(());
+    }
+    writeln!(out, "删副本前核对时读到了有问题的副本，核对并修复：").map_err(|e| e.to_string())?;
+    let r = layer
+        .recheck_suspects_with(&mut |_, _| true)
+        .map_err(|e| e.to_string())?;
+    write_check_report(out, layer, meta, &r)?;
+    if r.changed_replicas() {
+        let r = layer.reconcile().map_err(|e| e.to_string())?;
+        writeln!(out, "调和：{}", reconcile_line(&r)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// 一次调和的结果的一句话。
@@ -2161,6 +2192,12 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                 done.bytes,
                 done.count - done.files
             );
+            if done.kept > 0 {
+                println!(
+                    "{} 份没有删：它们的 object 已经没有别的好副本，这一份是最后的指望",
+                    done.kept
+                );
+            }
         }
     }
     Ok(())

@@ -2047,11 +2047,17 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
     let id = format!("{}:{}", "0".repeat(32), "1".repeat(32));
     assert_eq!(
         post(&format!("/api/quarantine/delete?ids={id}")),
-        (200, "{\"deleted\":0,\"files\":0,\"bytes\":0}".to_string())
+        (
+            200,
+            "{\"deleted\":0,\"files\":0,\"bytes\":0,\"kept\":0}".to_string()
+        )
     );
     assert_eq!(
         post("/api/quarantine/delete?all=1&until=99999999999999&location=d1"),
-        (200, "{\"deleted\":0,\"files\":0,\"bytes\":0}".to_string())
+        (
+            200,
+            "{\"deleted\":0,\"files\":0,\"bytes\":0,\"kept\":0}".to_string()
+        )
     );
 
     // 把 d1 里的 object 文件改坏，做一次检查：做完就修复，它被隔离。
@@ -2116,7 +2122,10 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
         .to_string();
     assert_eq!(
         post(&format!("/api/quarantine/delete?ids={id}")),
-        (200, "{\"deleted\":1,\"files\":1,\"bytes\":500}".to_string())
+        (
+            200,
+            "{\"deleted\":1,\"files\":1,\"bytes\":500,\"kept\":0}".to_string()
+        )
     );
     let events = get("/api/events");
     assert!(

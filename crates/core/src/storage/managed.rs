@@ -644,6 +644,18 @@ impl ObjectStore for ManagedStore {
         r
     }
 
+    fn get_from_device(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        let r = self.count(false, |s| s.get_from_device(id));
+        if let Ok(d) = &r {
+            super::meter::add(d.len() as u64);
+        }
+        r
+    }
+
+    fn over_network(&self) -> bool {
+        self.0.inner.over_network()
+    }
+
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
         self.count(false, |s| s.delete(id))
     }

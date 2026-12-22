@@ -132,6 +132,7 @@ pub(crate) fn delete(svc: &Services, req: &Request) -> R {
             ("deleted", done.count.to_string()),
             ("files", done.files.to_string()),
             ("bytes", done.bytes.to_string()),
+            ("kept", done.kept.to_string()),
         ]),
     ))
 }

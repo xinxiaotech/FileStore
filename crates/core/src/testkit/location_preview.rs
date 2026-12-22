@@ -409,6 +409,7 @@ fn remembering_equal_objects_changes_nothing() {
             policies: &of,
             loc: lid(1),
             changes: std::slice::from_ref(&change),
+            now: 0,
         };
         let [all, some, none] = [usize::MAX, 3, 0].map(|remember| {
             meta.with(|c| estimate_remembering(c, &input, remember, &mut |_, _| true))

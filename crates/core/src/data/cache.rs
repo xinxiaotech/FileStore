@@ -4,16 +4,16 @@
 //! 由后台线程取走执行，不阻塞读；从缓存副本读取会记下时间，批量续期。
 //! 过期的缓存副本被淘汰，**唯一的例外**：去掉它之后剩下的副本会少于保底份数（或者一份
 //! 都不剩）时不淘汰，它是保底的一部分，叫受保护的缓存副本。别处的副本补够之后照常淘汰。
+//! 不受保护的，删之前还要确认剩下的副本完好（见 `confirm` 模块），确认不了的先留着。
 
 use std::collections::{HashSet, VecDeque};
 
 use rusqlite::{OptionalExtension, params};
 
+use super::confirm::{Confirmed, Confirming, still_sure};
 use super::writes::Written;
-use super::{
-    BlobId, DataError, DataLayer, SliceRow, min_copies_kept_without, replicas_of, to16, ts,
-};
-use crate::placement::{DesiredState, MinCopies, Policy, plan_avoiding};
+use super::{BlobId, DataError, DataLayer, SliceRow, replicas_of, to16, ts};
+use crate::placement::{DesiredState, LocationInfo, MinCopies, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -43,6 +43,8 @@ pub struct EvictReport {
     pub evicted: usize,
     /// 其中为触到保留空间的存储位置腾出空间而淘汰的（没到期也淘汰）。
     pub for_space: usize,
+    /// 该淘汰、但剩下的副本现在确认不了完好，先留着的份数。
+    pub waiting: usize,
     /// 中途被取消：没处理的过期缓存副本留给下一次。
     pub cancelled: bool,
     /// 恢复保护期间（见 [`crate::recovery`]），一份也没淘汰。
@@ -56,15 +58,28 @@ impl EvictReport {
             return format!("没有淘汰缓存副本：{}", crate::recovery::HELD);
         }
         let expired = self.evicted - self.for_space;
-        if self.for_space == 0 {
-            format!("淘汰了 {expired} 份过期的缓存副本")
-        } else {
-            format!(
-                "淘汰了 {expired} 份过期的缓存副本，另为触到保留空间的存储位置腾出空间淘汰了 {} 份",
+        let mut out = format!("淘汰了 {expired} 份过期的缓存副本");
+        if self.for_space > 0 {
+            out += &format!(
+                "，另为触到保留空间的存储位置腾出空间淘汰了 {} 份",
                 self.for_space
-            )
+            );
         }
+        if self.waiting > 0 {
+            out += &format!("；{} 份先不淘汰，等能确认别的副本完好", self.waiting);
+        }
+        out
     }
+}
+
+/// 淘汰一份缓存副本的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Evicted {
+    Yes,
+    /// 受保底份数保护，或者已经不是能淘汰的了。
+    No,
+    /// 剩下的副本现在确认不了完好：等存储位置上线，或者等修复。
+    Wait,
 }
 
 /// 为触到保留空间的存储位置腾空间时，淘汰到预计的可用空间比保留空间多出这么多：保留值的
@@ -227,6 +242,8 @@ impl DataLayer {
     /// 其次是备用副本（备用存储位置只是临时放），其次过期早的。
     /// 物理文件经宽限期后由回收删除。返回淘汰的个数。
     ///
+    /// 不受保护的，还要先确认剩下的副本完好才淘汰，确认不了的留着（[`EvictReport::waiting`]）。
+    ///
     /// 被隔离的副本不淘汰（它留到用户确认删除），也不算进剩下的副本。
     pub fn evict_expired(&self) -> Result<usize, DataError> {
         Ok(self.evict_expired_with(&mut |_, _| true)?.evicted)
@@ -246,8 +263,7 @@ impl DataLayer {
             });
         }
         let now = ts(self.clock.now());
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
-        let locations = self.view.locations();
+        let locations = self.view();
         let drained: Vec<LocationId> = locations
             .iter()
             .filter(|l| l.desired == DesiredState::Drained)
@@ -299,7 +315,7 @@ impl DataLayer {
         victims.sort_by_key(|(object, loc, fallback, expire_at)| {
             (*object, !is_drained(loc), !*fallback, *expire_at, *loc)
         });
-        let mut current: Option<(ObjectId, MinCopies)> = None;
+        let mut current: Option<(Confirming, MinCopies)> = None;
         let total = victims.len();
         for (done, (object, loc, _, _)) in victims.into_iter().enumerate() {
             if !progress(done, total) {
@@ -308,39 +324,84 @@ impl DataLayer {
             }
             // 排空中的存储位置上的缓存副本过没过期都能去掉。
             let until = if is_drained(&loc) { i64::MAX } else { now };
-            if current.as_ref().is_none_or(|(o, _)| *o != object) {
-                // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
-                let min = self
-                    .object_info(object)?
-                    .map(|info| self.policy.policy_of(info.blob).map(|p| p.min_copies))
-                    .transpose()?
-                    .unwrap_or_default();
-                current = Some((object, min));
+            if current.as_ref().is_none_or(|(c, _)| c.object != object) {
+                current = self.confirming(object)?;
             }
-            let min = &current.as_ref().unwrap().1;
-            // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数。
-            let n = self.meta.with(|c| {
-                let tx = c.transaction()?;
-                if !min_copies_kept_without(&tx, min, &locations, object, loc)? {
-                    return Ok(0);
-                }
-                let n = tx.execute(
-                    "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                       AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL",
-                    params![object.0.as_slice(), loc.0.as_slice(), until],
-                )?;
-                if n > 0 {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                        params![object.0.as_slice(), loc.0.as_slice(), due],
-                    )?;
-                }
-                tx.commit()?;
-                Ok(n)
-            })?;
-            report.evicted += n;
+            // 没有被引用的 object 等着被回收，不管它。
+            let Some((of, min)) = current.as_mut() else {
+                continue;
+            };
+            match self.evict_one(of, loc, min, &locations, until)? {
+                Evicted::Yes => report.evicted += 1,
+                Evicted::Wait => report.waiting += 1,
+                Evicted::No => {}
+            }
         }
         Ok(report)
+    }
+
+    /// 开始处理一个 object 要用的：校验信息和保底份数。没有被引用的是 `None`。
+    pub(super) fn confirming(
+        &self,
+        object: ObjectId,
+    ) -> Result<Option<(Confirming, MinCopies)>, DataError> {
+        let began = self.clock.now();
+        let Some(info) = self.object_info(object)? else {
+            return Ok(None);
+        };
+        let min = self.policy.policy_of(info.blob)?.min_copies;
+        let of = Confirming::new(object, info.stored_size, info.checksum, began);
+        Ok(Some((of, min)))
+    }
+
+    /// 淘汰 `loc` 上到期时间不晚于 `until` 的缓存副本：受保底份数保护的不动，剩下的副本先确认完好。
+    pub(super) fn evict_one(
+        &self,
+        of: &mut Confirming,
+        loc: LocationId,
+        min: &MinCopies,
+        view: &[LocationInfo],
+        until: i64,
+    ) -> Result<Evicted, DataError> {
+        let kept = self
+            .meta
+            .with(|c| Ok(replicas_of(c, of.object)?.min_copies_kept_without(min, view, loc)))?;
+        if !kept {
+            return Ok(Evicted::No);
+        }
+        let sure = match self.confirm_without(of, min, view, loc)? {
+            Confirmed::Yes(sure) => sure,
+            Confirmed::Wait | Confirmed::Problem => return Ok(Evicted::Wait),
+        };
+        if !self.still_online(&sure) {
+            return Ok(Evicted::Wait);
+        }
+        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数，确认过的都还算数。
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            let replicas = replicas_of(&tx, of.object)?;
+            if !replicas.min_copies_kept_without(min, view, loc) {
+                return Ok(Evicted::No);
+            }
+            if !still_sure(&tx, &replicas, min, view, loc, &sure)? {
+                return Ok(Evicted::Wait);
+            }
+            let n = tx.execute(
+                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
+                   AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL",
+                params![of.object.0.as_slice(), loc.0.as_slice(), until],
+            )?;
+            if n == 0 {
+                return Ok(Evicted::No);
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                params![of.object.0.as_slice(), loc.0.as_slice(), due],
+            )?;
+            tx.commit()?;
+            Ok(Evicted::Yes)
+        })
     }
 
     /// 淘汰缓存副本：先淘汰过期的（见 [`DataLayer::evict_expired_with`]），再为触到保留空间的
@@ -356,6 +417,7 @@ impl DataLayer {
         let more = self.evict_for_space_with(progress)?;
         report.evicted += more.evicted;
         report.for_space += more.for_space;
+        report.waiting += more.waiting;
         report.cancelled = more.cancelled;
         Ok(report)
     }
@@ -363,8 +425,8 @@ impl DataLayer {
     /// 为触到保留空间的存储位置腾空间：淘汰那里的缓存副本，没到期的也淘汰，直到预计的可用空间
     /// （现在的可用空间，加上那里已经等着回收的文件，加上这次淘汰的）比保留空间多出一段余量
     /// （[`eviction_margin`]）。先淘汰到期早的。受保底份数保护的不淘汰，规则和过期淘汰一样
-    /// （排空不用备用存储位置时，备用副本不算进剩下的；暂缓修复的副本不算）。被隔离的副本
-    /// 不淘汰。
+    /// （排空不用备用存储位置时，备用副本不算进剩下的；暂缓修复的副本不算），也要先确认剩下的副本
+    /// 完好：宁可这里一直没有空间，也不拿最后一份好的去换。被隔离的副本不淘汰。
     ///
     /// 淘汰只是去掉记录，文件经宽限期才由回收删掉，这段时间可用空间不会回升，这个存储位置
     /// 照样不接收新数据。可用空间不知道的存储位置不处理。每处理一份之前调用 `progress`，
@@ -380,29 +442,18 @@ impl DataLayer {
         if report.held {
             return Ok(report);
         }
-        let locations = self.view.locations();
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let locations = self.view();
         // (存储位置, 还要腾出的字节数, 那里的缓存副本：object、大小)
         type Work = (LocationId, u64, Vec<(ObjectId, u64)>);
         let mut work: Vec<Work> = Vec::new();
         for l in &locations {
-            let Some(free) = l.free else { continue };
-            if !l.reserve_hit() || self.store(l.id).is_none() {
+            if self.store(l.id).is_none() {
                 continue;
             }
-            let (pending, candidates) = self.meta.with(|c| {
-                // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。进行中的写入和
-                // 复制的登记不算：写成之后是副本，不会腾出空间。
-                let pending: i64 = c.query_row(
-                    "SELECT COALESCE(SUM(o.stored_size), 0) FROM gc_queue g
-                     JOIN object o ON o.object_id = g.object_id
-                     WHERE g.location_id=?1 AND g.lease=0
-                       AND NOT EXISTS (SELECT 1 FROM replica r
-                                       WHERE r.object_id = g.object_id
-                                         AND r.location_id = g.location_id)",
-                    params![l.id.0.as_slice()],
-                    |r| r.get(0),
-                )?;
+            let Some(short) = self.meta.with(|c| short_of_space(c, l))? else {
+                continue;
+            };
+            let candidates = self.meta.with(|c| {
                 let mut stmt = c.prepare(
                     "SELECT r.object_id, o.stored_size FROM replica r
                      JOIN object o ON o.object_id = r.object_id
@@ -418,12 +469,10 @@ impl DataLayer {
                     let (o, size) = row?;
                     v.push((ObjectId(to16(o)?), size as u64));
                 }
-                Ok((pending as u64, v))
+                Ok(v)
             })?;
-            let target = l.reserve.saturating_add(eviction_margin(l.reserve));
-            let expected = free.saturating_add(pending);
-            if expected < target && !candidates.is_empty() {
-                work.push((l.id, target - expected, candidates));
+            if !candidates.is_empty() {
+                work.push((l.id, short, candidates));
             }
         }
         let total: usize = work.iter().map(|(_, _, v)| v.len()).sum();
@@ -438,38 +487,46 @@ impl DataLayer {
                     return Ok(report);
                 }
                 done += 1;
-                // 没有被引用的 object 等着被回收，没有策略可问：至少留一份。
-                let min = self
-                    .object_info(object)?
-                    .map(|info| self.policy.policy_of(info.blob).map(|p| p.min_copies))
-                    .transpose()?
-                    .unwrap_or_default();
-                let n = self.meta.with(|c| {
-                    let tx = c.transaction()?;
-                    if !min_copies_kept_without(&tx, &min, &locations, object, loc)? {
-                        return Ok(0);
+                let Some((mut of, min)) = self.confirming(object)? else {
+                    continue;
+                };
+                match self.evict_one(&mut of, loc, &min, &locations, i64::MAX)? {
+                    Evicted::Yes => {
+                        report.evicted += 1;
+                        report.for_space += 1;
+                        short = short.saturating_sub(size);
                     }
-                    let n = tx.execute(
-                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                           AND expire_at IS NOT NULL AND quarantined_at IS NULL",
-                        params![object.0.as_slice(), loc.0.as_slice()],
-                    )?;
-                    if n > 0 {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                            params![object.0.as_slice(), loc.0.as_slice(), due],
-                        )?;
-                    }
-                    tx.commit()?;
-                    Ok(n)
-                })?;
-                if n > 0 {
-                    report.evicted += n;
-                    report.for_space += n;
-                    short = short.saturating_sub(size);
+                    Evicted::Wait => report.waiting += 1,
+                    Evicted::No => {}
                 }
             }
         }
         Ok(report)
     }
+}
+
+/// 触到保留空间的存储位置还要淘汰多少字节的缓存副本；没有触到、或者等着回收的文件删掉之后就够了的
+/// 是 `None`。
+pub(super) fn short_of_space(
+    c: &rusqlite::Connection,
+    l: &LocationInfo,
+) -> Result<Option<u64>, DataError> {
+    let Some(free) = l.free.filter(|_| l.reserve_hit()) else {
+        return Ok(None);
+    };
+    // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。进行中的写入和
+    // 复制的登记不算：写成之后是副本，不会腾出空间。
+    let pending: i64 = c.query_row(
+        "SELECT COALESCE(SUM(o.stored_size), 0) FROM gc_queue g
+         JOIN object o ON o.object_id = g.object_id
+         WHERE g.location_id=?1 AND g.lease=0
+           AND NOT EXISTS (SELECT 1 FROM replica r
+                           WHERE r.object_id = g.object_id
+                             AND r.location_id = g.location_id)",
+        params![l.id.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    let target = l.reserve.saturating_add(eviction_margin(l.reserve));
+    let expected = free.saturating_add(pending.max(0) as u64);
+    Ok((expected < target).then(|| target - expected))
 }

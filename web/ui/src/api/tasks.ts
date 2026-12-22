@@ -160,11 +160,11 @@ export const pauseTask = (id: number, paused: boolean) => post('/api/tasks/pause
 /** 暂停或继续所有进行中的任务。 */
 export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', paused ? { paused: 1 } : {})
 
-/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收、淘汰缓存和对已有文件应用新文件规则不能限速。 */
+/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和对已有文件应用新文件规则不能限速。 */
 export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
 
 /** 能限速的任务：读写数据的。回收和淘汰缓存只删东西，对已有文件应用新文件规则只改标签。 */
-export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'evict' && task !== 'apply-rules'
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')
@@ -204,7 +204,7 @@ export async function getQuarantine(): Promise<QuarantineList> {
  */
 export function deleteQuarantined(which: { ids: string[] } | { until: number }) {
   const q = 'ids' in which ? { ids: which.ids.join(',') } : { all: true, until: which.until }
-  return post<{ deleted: number; files: number; bytes: number }>('/api/quarantine/delete', q)
+  return post<{ deleted: number; files: number; bytes: number; kept: number }>('/api/quarantine/delete', q)
 }
 
 /** `/api/periodic-check` 的原样。周期都是毫秒，0 是不定期检查。 */

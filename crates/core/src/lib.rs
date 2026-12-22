@@ -1,6 +1,7 @@
 //! FileStore 核心库。
 
 pub mod clock;
+pub mod confirm_window;
 pub mod data;
 pub mod events;
 pub mod location_preview;

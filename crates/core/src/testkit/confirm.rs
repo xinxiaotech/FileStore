@@ -1,0 +1,680 @@
+//! 删副本前的核对：剩下的副本确认完好、够保底份数，才移除多余的副本、淘汰缓存副本。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use proptest::prelude::*;
+
+use super::multi_location::{
+    Multi, POLICY_VARIANTS, blob_of_objects, cached, copies, lid, policy_variant, spare_selector,
+};
+use crate::confirm_window;
+use crate::data::{BlobId, QuarantineReason, QuarantineSelection};
+use crate::meta::Meta;
+use crate::placement::{DesiredState, MinCopies, Policy, ReplicaRequirementClause, Selector};
+use crate::storage::memory::Op;
+use crate::storage::{LocationId, ObjectId, StorageError};
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+/// 写一个只有一个 object 的 blob。
+fn one_object(m: &Multi) -> (BlobId, ObjectId) {
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let blobs = blob_of_objects(m);
+    let of = blobs.iter().find(|(_, b)| **b == id).unwrap();
+    (id, *of.0)
+}
+
+fn at(m: &Multi, object: ObjectId) -> BTreeSet<usize> {
+    let on = m.replicas().remove(&object).unwrap_or_default();
+    on.into_iter().map(Multi::index_of).collect()
+}
+
+fn gets(m: &Multi) -> usize {
+    m.controls.iter().map(|c| c.gets()).sum()
+}
+
+/// 点名几个存储位置，每个一份。
+fn named(ids: &[usize]) -> Policy {
+    Policy::new(vec![ReplicaRequirementClause::all_of(Selector::named(
+        ids.iter().map(|i| lid(*i)),
+    ))])
+}
+
+/// 要删 1 上那份（策略只要 0 上的）、0 上的那份有问题时的样子。
+fn lowered(spoil: impl Fn(&Multi, ObjectId)) -> (Multi, BlobId, ObjectId) {
+    let m = Multi::new(2, named(&[0, 1]));
+    let (id, o) = one_object(&m);
+    m.set_policy(named(&[0]));
+    spoil(&m, o);
+    (m, id, o)
+}
+
+#[test]
+fn a_surplus_copy_stays_when_the_one_to_keep_is_missing_or_corrupt() {
+    let spoils: [fn(&Multi, ObjectId); 2] = [
+        |m, o| assert!(m.controls[0].remove_directly(o)),
+        |m, o| m.controls[0].overwrite_directly(o, b"garbage".to_vec()),
+    ];
+    for (spoil, reason) in spoils
+        .into_iter()
+        .zip([QuarantineReason::Missing, QuarantineReason::Corrupt])
+    {
+        let (m, id, o) = lowered(spoil);
+        let r = m.layer.reconcile().unwrap();
+        assert_eq!((r.removed, r.unsatisfied, r.failed), (0, 1, 0), "{r:?}");
+        assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+        // 记下来交给读到损坏之后的核对：隔离有问题的那份，好的留着，数据一直读得到。
+        assert!(m.layer.has_suspects());
+        m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+        assert_eq!(m.quarantined(), BTreeMap::from([((o, lid(0)), reason)]));
+        for _ in 0..3 {
+            m.layer.reconcile().unwrap();
+            m.reclaim_everything();
+        }
+        assert_eq!(at(&m, o), BTreeSet::from([1]));
+        assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    }
+}
+
+#[test]
+fn a_good_copy_is_read_once_and_then_the_surplus_one_goes() {
+    let (m, _, o) = lowered(|_, _| {});
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.removed, r.waiting), (1, 0));
+    assert_eq!(at(&m, o), BTreeSet::from([0]));
+    assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (1, 0));
+    // 确认的那一次也是最后核对时间。
+    m.layer.flush_verified();
+    assert!(m.verified_times()[&(o, lid(0))].is_some());
+}
+
+#[test]
+fn a_copy_confirmed_within_the_window_is_not_read_again() {
+    for (window, wait, reads) in [
+        (None, DAY, 0),
+        (None, DAY + Duration::from_millis(1), 1),
+        (Some(3600 * 1000), Duration::from_secs(3601), 1),
+        (Some(0), Duration::from_millis(1), 1),
+    ] {
+        let (m, _, o) = lowered(|_, _| {});
+        confirm_window::set(&m.meta, window).unwrap();
+        m.layer.check().unwrap();
+        let before = gets(&m);
+        m.clock.advance(wait);
+        assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+        assert_eq!(gets(&m) - before, reads, "{window:?} {wait:?}");
+        assert_eq!(at(&m, o), BTreeSet::from([0]));
+    }
+}
+
+/// 核对通过之后又发现坏了：之前的核对时间不算数，不能凭它删掉好的那份。
+#[test]
+fn a_later_failure_cancels_an_earlier_confirmation() {
+    let m = Multi::new(2, named(&[0, 1]));
+    let (id, o) = one_object(&m);
+    m.layer.check().unwrap();
+    m.clock.advance(Duration::from_secs(60));
+    // 好的那份正好离线，这次检查修复不了坏的那份。
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    m.set_offline(1, true);
+    m.layer.check().unwrap();
+    assert!(m.quarantined().is_empty());
+    assert_eq!(m.verified_times()[&(o, lid(0))], None);
+    m.set_offline(1, false);
+    m.controls[0].fail_next(Op::Get, StorageError::Transient("x".into()), 1);
+    m.set_policy(named(&[0]));
+    for _ in 0..2 {
+        assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    }
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+/// 以前在这里的那份核对过，删掉之后又复制回来的是另一份，没有核对过。
+#[test]
+fn a_new_copy_does_not_inherit_what_was_noted_about_the_old_one() {
+    let (m, _, o) = lowered(|_, _| {});
+    m.layer.note_verified(o, lid(1));
+    m.layer.reconcile().unwrap();
+    m.reclaim_everything();
+    m.layer.note_verified(o, lid(1));
+    m.set_policy(named(&[0, 1]));
+    assert_eq!(m.layer.reconcile().unwrap().copied, 1);
+    m.layer.flush_verified();
+    assert_eq!(m.verified_times()[&(o, lid(1))], None);
+}
+
+/// 缓存副本在 0，持久副本在 2（写回缓存），缓存副本已经过期。
+fn expired_cache() -> (Multi, BlobId, ObjectId) {
+    let m = Multi::new(4, cached(false, true));
+    let (id, o) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    m.layer.flush_verified();
+    assert_eq!(at(&m, o).len(), 2);
+    m.clock.advance(Duration::from_secs(1000));
+    (m, id, o)
+}
+
+/// `o` 的持久副本在哪里（disk=b 的 2 或 3）。
+fn durable_at(m: &Multi, o: ObjectId) -> usize {
+    at(m, o).into_iter().find(|i| *i >= 2).unwrap()
+}
+
+#[test]
+fn an_expired_cache_copy_stays_when_the_durable_one_is_gone() {
+    let (m, id, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    assert!(m.controls[durable].remove_directly(o));
+    let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.evicted, r.waiting), (0, 1));
+    m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+    assert_eq!(m.quarantined().len(), 1);
+    // 隔离之后它受保护；调和在另一个存储位置补上之后才淘汰。
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    assert_eq!(m.layer.reconcile().unwrap().copied, 1);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn an_offline_copy_counts_only_when_confirmed_within_the_window() {
+    // 从来没有核对过：等它上线，期间一份也不读。
+    let (m, _, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    m.set_offline(durable, true);
+    let before = gets(&m);
+    for _ in 0..5 {
+        let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+        assert_eq!((r.evicted, r.waiting), (0, 1));
+        assert!(r.message().contains("1 份先不淘汰"), "{}", r.message());
+        assert!(!r.message().contains("腾出空间"));
+    }
+    assert_eq!(gets(&m), before);
+    // 上线之后自己接着做。
+    m.set_offline(durable, false);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+
+    // 一小时前核对过，之后离线：算。
+    let (m, _, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    m.layer.check().unwrap();
+    m.clock.advance(Duration::from_secs(3600));
+    m.set_offline(durable, true);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+
+    // 确认有效期是 0：读不到的不算。
+    let (m, _, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    confirm_window::set(&m.meta, Some(0)).unwrap();
+    m.layer.check().unwrap();
+    m.clock.advance(Duration::from_secs(1));
+    m.set_offline(durable, true);
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+}
+
+#[test]
+fn a_surplus_copy_waits_for_the_offline_ones_it_depends_on_without_reading() {
+    // 0 要留着，但保底两份：1 上的多余的那份去掉之后要靠 0 和离线的 2。
+    let mut p = named(&[0]);
+    p.min_copies = MinCopies::of(2);
+    let m = Multi::new(3, named(&[0, 1, 2]));
+    let (_, o) = one_object(&m);
+    m.set_policy(p);
+    m.set_offline(2, true);
+    let before = gets(&m);
+    for _ in 0..3 {
+        let r = m.layer.reconcile().unwrap();
+        // 2 上的那份多余，去掉它只要确认在线的两份。
+        assert!(r.removed <= 1);
+    }
+    let after_first = at(&m, o);
+    assert!(after_first.contains(&0) && after_first.contains(&1));
+    assert!(gets(&m) - before <= 2);
+}
+
+#[test]
+fn min_copies_of_two_reads_two_and_gives_up_when_one_is_bad() {
+    let min2 = |ids: &[usize]| {
+        let mut p = named(ids);
+        p.min_copies = MinCopies::of(2);
+        p
+    };
+    let m = Multi::new(3, min2(&[0, 1, 2]));
+    let (_, o) = one_object(&m);
+    m.set_policy(min2(&[0, 1]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+    assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+    assert_eq!(gets(&m), 2);
+
+    let m = Multi::new(3, min2(&[0, 1, 2]));
+    let (_, o) = one_object(&m);
+    m.set_policy(min2(&[0, 1]));
+    m.controls[1].remove_directly(o);
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    assert_eq!(at(&m, o), BTreeSet::from([0, 1, 2]));
+}
+
+/// 同一个计数组里的读一份就够：再读也不多算一份。
+#[test]
+fn only_copies_that_add_to_the_count_are_read() {
+    let mut p = copies(4);
+    p.min_copies = MinCopies::of(2).counted_by("disk");
+    let m = Multi::new(4, p);
+    let (_, o) = one_object(&m);
+    let mut p = named(&[1, 2, 3]);
+    p.min_copies = MinCopies::of(2).counted_by("disk");
+    m.set_policy(p);
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+    assert_eq!(at(&m, o), BTreeSet::from([1, 2, 3]));
+    assert_eq!(gets(&m), 2);
+}
+
+#[test]
+fn local_copies_are_read_before_those_over_the_network() {
+    let m = Multi::new(3, named(&[0, 1, 2]));
+    one_object(&m);
+    m.controls[0].set_over_network(true);
+    m.set_policy(named(&[0, 1]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+    assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (0, 1));
+}
+
+/// 搬走一份：来源为复制读一次，写下的那份读回来确认一次；确认有效期是 0 也不多读。
+#[test]
+fn moving_a_copy_reads_the_source_and_the_new_copy_once_each() {
+    let m = Multi::new(2, named(&[0]));
+    let (_, o) = one_object(&m);
+    confirm_window::set(&m.meta, Some(0)).unwrap();
+    m.set_policy(named(&[1]));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed), (1, 1));
+    assert_eq!(at(&m, o), BTreeSet::from([1]));
+    assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (1, 1));
+}
+
+/// 一次要删几份：先读过的后面接着用。
+#[test]
+fn what_was_read_for_one_removal_serves_the_next() {
+    let m = Multi::new(4, copies(4));
+    let (_, o) = one_object(&m);
+    confirm_window::set(&m.meta, Some(0)).unwrap();
+    m.set_policy(named(&[3]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 3);
+    assert_eq!(at(&m, o), BTreeSet::from([3]));
+    // 先读过的那几份后来也被删了，所以可能读不止一份，但每份最多一次。
+    assert!(m.controls.iter().all(|c| c.gets() <= 1));
+}
+
+/// 确认之后、删之前变了：确认过的那份被隔离、被别处删掉、所在的存储位置离线或下线，都不删。
+#[test]
+fn a_change_between_confirming_and_deleting_stops_the_deletion() {
+    let changes: [fn(&Multi, ObjectId); 5] = [
+        |m, o| m.quarantine(o, lid(0), QuarantineReason::Corrupt),
+        |m, o| {
+            exec(
+                &m.meta,
+                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
+                o,
+            )
+        },
+        |m, o| {
+            exec(
+                &m.meta,
+                "INSERT INTO repair_held VALUES(?1, ?2, 'corrupt', 0)",
+                o,
+            )
+        },
+        |m, _| m.set_offline(0, true),
+        |m, o| {
+            exec(
+                &m.meta,
+                "UPDATE location SET desired='offline' WHERE location_id=?2 AND ?1 NOT NULL",
+                o,
+            )
+        },
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let (m, _, o) = lowered(|_, _| {});
+        let m = std::sync::Arc::new(m);
+        let weak = std::sync::Arc::downgrade(&m);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        *m.layer.after_confirm.lock().unwrap() = Some(Box::new(move |_| {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                change(&weak.upgrade().unwrap(), o);
+            }
+        }));
+        let r = m.layer.reconcile().unwrap();
+        assert_eq!(r.removed, 0, "第 {n} 种");
+        assert!(at(&m, o).contains(&1), "第 {n} 种");
+        *m.layer.after_confirm.lock().unwrap() = None;
+    }
+}
+
+fn exec(meta: &Meta, sql: &str, o: ObjectId) {
+    meta.with(|c| {
+        c.execute(sql, rusqlite::params![o.0.as_slice(), lid(0).0.as_slice()])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// 盘被换掉了、还没有发现：最近核对过的也不算。
+#[test]
+fn a_recent_confirmation_does_not_vouch_for_a_swapped_disk() {
+    let (m, _, o) = lowered(|_, _| {});
+    m.controls[0].swap_identity(Some(lid(0)));
+    m.layer.store_of(lid(0)).unwrap().identity().unwrap();
+    m.layer.check().unwrap();
+    m.controls[0].swap_identity(Some(lid(7)));
+    m.layer.reconcile().unwrap();
+    assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+    m.controls[0].swap_identity(Some(lid(0)));
+}
+
+#[test]
+fn eviction_for_space_obeys_the_same_rule() {
+    let hit = |m: &Multi| {
+        m.edit_location(0, |l| (l.free, l.reserve) = (Some(1), 40));
+        m.edit_location(1, |l| (l.free, l.reserve) = (Some(1), 40));
+    };
+    // 没过期，持久副本好好的：腾得出来。
+    let m = Multi::new(4, cached(false, true));
+    let (_, o) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    hit(&m);
+    let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.evicted, r.for_space, r.waiting), (1, 1, 0));
+    assert_eq!(at(&m, o), BTreeSet::from([durable_at(&m, o)]));
+
+    // 持久副本离线：不腾，也不读。
+    let m = Multi::new(4, cached(false, true));
+    let (id, o) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    hit(&m);
+    let durable = durable_at(&m, o);
+    m.set_offline(durable, true);
+    let before = gets(&m);
+    let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.evicted, r.waiting), (0, 1));
+    assert_eq!(gets(&m), before);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+
+    // 持久副本没了：不腾。
+    let m = Multi::new(4, cached(false, true));
+    let (_, o) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    hit(&m);
+    m.controls[durable_at(&m, o)].remove_directly(o);
+    let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.evicted, r.waiting), (0, 1));
+}
+
+#[test]
+fn draining_confirms_what_it_leaves_behind() {
+    let m = Multi::new(2, copies(1));
+    m.edit_location(1, |l| l.desired = DesiredState::ReadOnly);
+    let (id, o) = one_object(&m);
+    assert_eq!(at(&m, o), BTreeSet::from([0]));
+    m.edit_location(1, |l| l.desired = DesiredState::Enabled);
+    m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    // 复制过去的那份读不回来：不删原来的。
+    m.controls[1].fail_next(Op::Get, StorageError::Transient("x".into()), 1);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.waiting), (1, 0, 1));
+    assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+    assert_eq!(at(&m, o), BTreeSet::from([1]));
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn cancelling_stops_between_objects_and_the_rest_is_done_next_time() {
+    let m = Multi::new(2, named(&[0, 1]));
+    for _ in 0..4 {
+        one_object(&m);
+    }
+    m.set_policy(named(&[0]));
+    let r = m.layer.reconcile_with(&mut |done, _| done < 2).unwrap();
+    assert!(r.cancelled);
+    assert_eq!((r.removed, gets(&m)), (2, 2));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 2);
+    assert_eq!(gets(&m), 4);
+}
+
+/// 用户删除被隔离的副本：另外一份好的记录都没有时，那份是最后的指望，不删。
+#[test]
+fn a_quarantined_copy_that_is_the_last_hope_is_not_deleted() {
+    let m = Multi::new(2, copies(2));
+    let (_, o) = one_object(&m);
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    m.layer.check().unwrap();
+    assert_eq!(m.quarantined().len(), 1);
+    // 好的那份之后也被确认丢失。
+    m.controls[1].remove_directly(o);
+    m.meta
+        .with(|c| {
+            c.execute(
+                "INSERT INTO repair_held VALUES(?1, ?2, 'confirmed', 0)",
+                rusqlite::params![o.0.as_slice(), lid(1).0.as_slice()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let all = QuarantineSelection::All {
+        location: None,
+        until: None,
+    };
+    let done = m.layer.delete_quarantined(&all).unwrap();
+    assert_eq!((done.count, done.kept), (0, 1));
+    assert_eq!(m.quarantined().len(), 1);
+}
+
+// ---- 随机：文件随机消失、损坏，我们的删除从不拿走最后一份好的 ----
+
+#[derive(Clone, Debug)]
+enum Step {
+    Write(usize),
+    Policy(usize),
+    FilePolicy(usize),
+    Offline(usize, bool),
+    /// 期望状态：启用、只读、排空（可以、不可以用备用存储位置）、下线。
+    Desired(usize, usize),
+    Full(usize, bool),
+    Fallback(bool),
+    /// 第几个存储位置上第几个 object 的文件没了。
+    Vanish(usize, usize),
+    /// 同上，内容坏了。
+    Spoil(usize, usize),
+    /// 之后几次读这个存储位置出错。
+    Flaky(usize),
+    Reconcile,
+    Evict(u64),
+    ForSpace,
+    Recheck,
+    Check,
+    Read(usize),
+    CacheJobs,
+    Reclaim,
+}
+
+fn arb_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        3 => (0usize..2).prop_map(Step::Write),
+        3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
+        1 => (0..POLICY_VARIANTS).prop_map(Step::FilePolicy),
+        3 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
+        3 => (0usize..4, 0usize..5).prop_map(|(i, d)| Step::Desired(i, d)),
+        1 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Full(i, b)),
+        1 => any::<bool>().prop_map(Step::Fallback),
+        4 => (0usize..4, 0usize..8).prop_map(|(i, n)| Step::Vanish(i, n)),
+        2 => (0usize..4, 0usize..8).prop_map(|(i, n)| Step::Spoil(i, n)),
+        1 => (0usize..4).prop_map(Step::Flaky),
+        6 => Just(Step::Reconcile),
+        4 => (0u64..300).prop_map(Step::Evict),
+        2 => Just(Step::ForSpace),
+        2 => Just(Step::Recheck),
+        1 => Just(Step::Check),
+        1 => (0usize..2).prop_map(Step::Read),
+        1 => Just(Step::CacheJobs),
+        2 => Just(Step::Reclaim),
+    ]
+}
+
+/// 每个 object：记着、算数、文件真的完好的副本在哪里；`online` 时只看读得到的。
+fn good(
+    m: &Multi,
+    contents: &BTreeMap<ObjectId, Vec<u8>>,
+    online: bool,
+) -> BTreeMap<ObjectId, BTreeSet<LocationId>> {
+    let view = m.layer.location_view();
+    let mut out = m.replicas();
+    for (o, at) in &mut out {
+        at.retain(|l| {
+            let i = Multi::index_of(*l);
+            (!online || view[i].available())
+                && m.controls[i].read_directly(*o).as_ref() == contents.get(o)
+        });
+    }
+    out
+}
+
+fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
+    let m = Multi::new(4, copies(2));
+    confirm_window::set(&m.meta, window).unwrap();
+    m.mark_spare(3);
+    let ids = [m.layer.create().unwrap(), m.layer.create().unwrap()];
+    let mut policies = [copies(2), copies(2)];
+    // 写下时的内容：之后文件随便坏，都和它比。
+    let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    for (n, step) in steps.iter().enumerate() {
+        // 每步之间过一会儿：同一毫秒里核对过的也算刚才核对过。
+        m.clock.advance(Duration::from_millis(1));
+        let before = good(&m, &contents, false);
+        let held = held(&m);
+        match step {
+            Step::Write(file) => {
+                let _ = m.layer.write_at(ids[*file], 0, &[n as u8; 10]);
+                let _ = m.flush(ids[*file]);
+            }
+            Step::Policy(k) => {
+                policies[0] = policy_variant(*k);
+                m.set_policy(policies[0].clone());
+            }
+            Step::FilePolicy(k) => {
+                policies[1] = policy_variant(*k);
+                m.set_blob_policy(ids[1], Some(policies[1].clone()));
+            }
+            Step::Offline(i, b) => m.set_offline(*i, *b),
+            Step::Desired(i, d) => m.edit_location(*i, |l| {
+                l.desired = [
+                    DesiredState::Enabled,
+                    DesiredState::ReadOnly,
+                    DesiredState::Drained,
+                    DesiredState::Drained,
+                    DesiredState::Offline,
+                ][*d];
+                l.drain_fallback = *d == 2;
+            }),
+            Step::Full(i, b) => m.edit_location(*i, |l| {
+                (l.free, l.reserve) = if *b { (Some(1), 40) } else { (None, 0) }
+            }),
+            Step::Fallback(b) => m.set_fallback(b.then(spare_selector)),
+            Step::Vanish(i, k) | Step::Spoil(i, k) => {
+                let ids = m.controls[*i].object_ids();
+                if !ids.is_empty() {
+                    let o = ids[k % ids.len()];
+                    if matches!(step, Step::Vanish(..)) {
+                        m.controls[*i].remove_directly(o);
+                    } else {
+                        m.controls[*i].overwrite_directly(o, b"garbage".to_vec());
+                    }
+                }
+            }
+            Step::Flaky(i) => {
+                m.controls[*i].fail_next(Op::Get, StorageError::Transient("x".into()), 2)
+            }
+            Step::Reconcile => _ = m.layer.reconcile().map_err(|e| format!("{n} {e}"))?,
+            Step::Evict(secs) => {
+                m.clock.advance(Duration::from_secs(*secs));
+                m.layer.evict_expired().map_err(|e| format!("{n} {e}"))?;
+            }
+            Step::ForSpace => {
+                m.layer
+                    .evict_for_space_with(&mut |_, _| true)
+                    .map_err(|e| format!("{n} {e}"))?;
+            }
+            Step::Recheck => {
+                m.layer
+                    .recheck_suspects_with(&mut |_, _| true)
+                    .map_err(|e| format!("{n} {e}"))?;
+            }
+            Step::Check => _ = m.layer.check().map_err(|e| format!("{n} {e}"))?,
+            Step::Read(file) => _ = m.layer.read_at(ids[*file], 0, 10),
+            Step::CacheJobs => _ = m.layer.run_cache_jobs(10),
+            Step::Reclaim => {
+                m.clock.advance(Duration::from_secs(3600));
+                m.layer.reclaim().map_err(|e| format!("{n} {e}"))?;
+            }
+        }
+        m.layer.wait_background_writes();
+        for (o, at) in m.replicas() {
+            // 新写的 object：它写下时的内容。
+            contents.entry(o).or_insert_with(|| {
+                let mut all = at
+                    .iter()
+                    .map(|l| m.controls[Multi::index_of(*l)].read_directly(o));
+                all.next().flatten().unwrap_or_default()
+            });
+        }
+        // 我们删掉了一份好的，剩下的好的就一定够保底份数：不够时一份好的也不能少。
+        let blobs = blob_of_objects(&m);
+        let after = good(&m, &contents, false);
+        let view = m.layer.location_view();
+        for (o, had) in &before {
+            let Some(blob) = blobs.get(o) else { continue };
+            let have = after.get(o).cloned().unwrap_or_default();
+            if had.is_subset(&have) || matches!(step, Step::Vanish(..) | Step::Spoil(..)) {
+                continue;
+            }
+            let min = &policies[usize::from(*blob == ids[1])].min_copies;
+            let sure = have.iter().filter(|l| !held.contains(&(*o, **l)));
+            if min.count(&view, sure.copied()) < min.required() {
+                return Err(format!(
+                    "{n} {step:?}：{o:?} 好的副本从 {had:?} 变成 {have:?}，保底 {}",
+                    min.required()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn held(m: &Multi) -> BTreeSet<(ObjectId, LocationId)> {
+    m.meta
+        .with(|c| {
+            let mut st = c.prepare("SELECT object_id, location_id FROM repair_held")?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    ObjectId(r.get::<_, [u8; 16]>(0)?),
+                    LocationId(r.get::<_, [u8; 16]>(1)?),
+                ))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    /// 文件在各存储位置上随机消失、损坏，读时好时坏，策略、排空、上下线随便变：调和、淘汰、腾空间、
+    /// 修复都不会让好的副本少于保底份数，本来就不够的一份好的都不删。
+    #[test]
+    fn no_deletion_of_ours_takes_a_good_copy_that_is_still_needed(
+        steps in prop::collection::vec(arb_step(), 1..50)
+    ) {
+        run(&steps, Some(0)).map_err(TestCaseError::fail)?;
+    }
+}

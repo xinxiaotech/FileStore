@@ -603,19 +603,11 @@ impl ObjectStore for LocalStore {
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
-        self.guard()?;
-        let mut f = match File::open(self.object_path(id)) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // 目录整个不见了是不可用，只是这个 object 不在才是不存在。
-                self.guard_root_present()?;
-                return Err(StorageError::NotFound);
-            }
-            Err(e) => return Err(classify(&e)),
-        };
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| classify(&e))?;
-        Ok(buf)
+        self.read_object(id, false)
+    }
+
+    fn get_from_device(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        self.read_object(id, true)
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
@@ -819,6 +811,25 @@ impl ObjectStore for LocalStore {
 }
 
 impl LocalStore {
+    fn read_object(&self, id: ObjectId, from_device: bool) -> Result<Vec<u8>, StorageError> {
+        self.guard()?;
+        let mut f = match File::open(self.object_path(id)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // 目录整个不见了是不可用，只是这个 object 不在才是不存在。
+                self.guard_root_present()?;
+                return Err(StorageError::NotFound);
+            }
+            Err(e) => return Err(classify(&e)),
+        };
+        if from_device {
+            sys::skip_cache(&f);
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| classify(&e))?;
+        Ok(buf)
+    }
+
     /// 快照区里名叫 `name` 的文件的路径；名字不合法时拒绝，免得写到快照区外面。
     fn snapshot_path(&self, name: &str) -> Result<PathBuf, StorageError> {
         if !super::snapshot_name_ok(name) {

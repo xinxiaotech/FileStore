@@ -2235,3 +2235,61 @@ fn snapshot_settings_are_shown_and_changed_from_the_command_line() {
     assert!(shown.contains("还没有做过"), "{shown}");
     assert!(shown.contains("还没有存储位置，添加之后才做"), "{shown}");
 }
+
+/// 新建两个存储位置 `d0`、`d1`（标签 disk=0、disk=1），返回各自的目录。
+fn two_disks(db: &Path) -> Vec<std::path::PathBuf> {
+    let root = db.parent().unwrap();
+    (0..2)
+        .map(|i| {
+            let dir = root.join(format!("disk{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            let (name, tag) = (format!("d{i}"), format!("disk={i}"));
+            let path = format!("path={}", dir.display());
+            let add = [
+                "location",
+                "add",
+                "--enable",
+                &name,
+                "--driver",
+                "local-dir",
+            ];
+            ok(db, &[&add[..], &["-c", &path]].concat(), None);
+            ok(db, &["location", "set", &name, "--tag", &tag], None);
+            dir
+        })
+        .collect()
+}
+
+/// 要留着的那份其实已经没了时，调低份数不删另一份；接着修复，之后还读得到。
+#[test]
+fn lowering_copies_reads_the_one_to_keep_before_removing_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disks = two_disks(&db);
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"only this"));
+    assert_eq!([0, 1].map(|i| count_objects(&disks[i])), [1, 1]);
+
+    // 只要 d0 上的；d0 上的文件被误删了。
+    std::fs::remove_dir_all(disks[0].join("object")).unwrap();
+    let add = ["fs", "requirement", "add", "留下", "--clause", "1:disk=0"];
+    ok(&db, &add, None);
+    ok(&db, &["fs", "policy", "--placement", "留下"], None);
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("移除多余 0"), "{out}");
+    assert!(out.contains("删副本前核对时读到了有问题的副本"), "{out}");
+    assert!(out.contains("已隔离 1"), "{out}");
+    assert_eq!(ok(&db, &["blob", "read", &id], None), "only this");
+    assert_eq!(count_objects(&disks[1]), 1);
+
+    // 确认有效期：默认、改、改不了、改回去。
+    let show = |args: &[&str]| ok(&db, &[&["fs", "confirm-window"], args].concat(), None);
+    assert!(show(&[]).contains("1 天（内置默认）"), "{}", show(&[]));
+    assert!(show(&["12h"]).contains("12 小时\n"));
+    assert!(show(&["0"]).contains("每次都重读\n"));
+    let out = run(&db, &["fs", "confirm-window", "31d"], None);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("最长 30 天"));
+    assert!(show(&["--builtin"]).contains("内置默认"));
+}
