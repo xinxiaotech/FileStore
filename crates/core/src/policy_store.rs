@@ -1360,20 +1360,44 @@ pub fn naming(config: &PolicyConfig, fallback: Option<&Selector>, id: LocationId
         .requirements
         .iter()
         .filter(|r| r.clauses.iter().any(|c| names(&c.selector)))
-        .map(|r| {
-            let users = config.used_by(r.id);
-            let users = if users.is_empty() {
-                "没有被引用".to_string()
-            } else {
-                users.join("、")
-            };
-            format!("副本要求 {}（{users}）", r.name)
-        })
+        .map(|r| requirement_and_users(config, r))
         .collect();
     if fallback.is_some_and(names) {
-        out.push("备用存储位置".into());
+        out.push(FALLBACK_LABEL.into());
     }
     out
+}
+
+/// [`naming`] 里备用存储位置的写法；别的都是副本要求。
+pub const FALLBACK_LABEL: &str = "备用存储位置";
+
+fn requirement_and_users(config: &PolicyConfig, r: &NamedRequirement) -> String {
+    let users = config.used_by(r.id);
+    let users = if users.is_empty() {
+        "没有被引用".to_string()
+    } else {
+        users.join("、")
+    };
+    format!("副本要求 {}（{users}）", r.name)
+}
+
+/// 条目是 `placements` 里某一组、用作预期位置的副本要求，写法同 [`naming`]。用来说出排空因为
+/// 哪些设置点名了它而完不成（[`crate::data::DrainWaits::named_placements`]）。
+pub fn placements_text(
+    config: &PolicyConfig,
+    placements: &[Vec<ReplicaRequirementClause>],
+) -> Vec<String> {
+    let parts = config.bindings.iter().map(|b| &b.parts);
+    let used: Vec<RequirementId> = parts
+        .chain([&config.fs_level])
+        .filter_map(|p| p.expected_placement)
+        .collect();
+    config
+        .requirements
+        .iter()
+        .filter(|r| used.contains(&r.id) && placements.contains(&r.clauses))
+        .map(|r| requirement_and_users(config, r))
+        .collect()
 }
 
 /// 没有命名层时的策略：文件系统级设置。

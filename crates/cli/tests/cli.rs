@@ -358,10 +358,16 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     // 被点名的不能普通移除，说出是哪些；usage 里也看得到。
     let usage = ok(&db, &["location", "usage", "d1"], None);
     assert!(usage.contains("点名它的设置：副本要求 "), "{usage}");
-    ok(
-        &db,
-        &["location", "set", "d1", "--desired", "drained"],
-        None,
+    let drain = |name| {
+        let args = ["location", "set", name, "--desired", "drained"];
+        ok(&db, &args, None)
+    };
+    let out = drain("d1");
+    assert!(
+        out.contains("点名它的设置：")
+            && out.contains("副本要求 两块（文件系统级设置 · 预期位置）")
+            && out.contains("排空不会完成：用 fs requirement set"),
+        "{out}"
     );
     let refused = fail(&["location", "remove", "d1"]);
     assert!(
@@ -395,6 +401,22 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     assert!(!listed().contains("一块：每个各一份，放在 已移除"));
     let out = ok(&db, &["maintain", "reconcile"], None);
     assert!(out.contains("未满足 0"), "{out}");
+    // 只点名了这一个，排空它：副本搬不走，说出是哪个设置、怎样改。改了就搬走。
+    // 这次排空不用备用存储位置，不然副本先放到那里。
+    let no_fallback = ["location", "set", "新盘", "--desired", "drained"];
+    ok(&db, &[&no_fallback[..], &["--no-fallback"]].concat(), None);
+    ok(&db, &["maintain", "reconcile"], None);
+    let usage = || ok(&db, &["location", "usage", "新盘"], None);
+    let out = usage();
+    assert!(
+        out.contains("预期位置放不下的副本 2（10 字节）：点名它的设置（副本要求 一块（")
+            && !out.contains("符合条件的存储位置不够"),
+        "{out}"
+    );
+    let here = ["--at", "1=新盘", "--at", "1=d0"];
+    ok(&db, &[&set[..], &["--clause", "1"], &here].concat(), None);
+    ok(&db, &["maintain", "reconcile"], None);
+    assert!(usage().contains("副本 0，"));
 }
 
 #[test]

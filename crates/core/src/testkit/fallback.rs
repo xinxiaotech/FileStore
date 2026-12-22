@@ -817,6 +817,32 @@ fn a_drain_waits_for_an_unreachable_copy_elsewhere_and_says_which() {
 }
 
 #[test]
+fn a_drain_tells_apart_what_is_stuck_because_it_was_named() {
+    let named = |ids: &[usize]| {
+        let selector = Selector::named(ids.iter().map(|i| lid(*i)));
+        vec![crate::placement::ReplicaRequirementClause::n_of(
+            1, selector,
+        )]
+    };
+    let m = setup(3, Policy::new(named(&[0])), &[], &[]);
+    let (_, r) = write(&m, b"abcdef");
+    r.unwrap();
+    drain(&m, 0, true);
+    m.layer.reconcile().unwrap();
+    let waits = m.layer.drain_waits(lid(0)).unwrap();
+    assert_eq!((waits.unplaced.0, waits.named), (1, waits.unplaced));
+    assert_eq!(waits.named_placements, [named(&[0])]);
+    // 点名的里面还有别的、只是离线：是离线挡着，不说是点名的缘故。
+    m.set_policy(Policy::new(named(&[0, 1])));
+    m.set_offline(1, true);
+    let waits = m.layer.drain_waits(lid(0)).unwrap();
+    assert_eq!((waits.unplaced.0, waits.named), (1, (0, 0)));
+    assert!(waits.named_placements.is_empty());
+    m.set_offline(1, false);
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+}
+
+#[test]
 fn a_drain_keeps_a_replica_that_fits_nowhere_because_of_its_size() {
     // 2 还有空间，但放不下这么大的 object：调和不往那里放，也算放不下。
     let m = setup(3, expected(2, 1), &[0, 1, 2], &[]);

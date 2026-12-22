@@ -899,6 +899,45 @@ pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
         .collect()
 }
 
+/// 排空 `loc` 时，预期位置是不是因为有条目点名了它才凑不满：按配置（都在线、可写、有空间）算，
+/// 点名它的条目少了它就缺份数。点名的里面还有别的能放、只是现在离线或写满的不算；缺份数只是
+/// 因为按标签的条目匹配到它的也不算。
+pub fn drain_stuck_by_naming(policy: &Policy, locations: &[LocationInfo], loc: LocationId) -> bool {
+    let clauses = &policy.expected_placement;
+    if !clauses
+        .iter()
+        .any(|c| c.selector.named_ids().any(|id| id == loc))
+    {
+        return false;
+    }
+    let mut view = by_configuration(locations);
+    // 按标签的条目照排空时的样子固定下来：不管 `loc` 排不排空都不选它，剩下的差别都来自点名。
+    let fixed = clauses.iter().cloned().map(|mut c| {
+        if matches!(c.selector, Selector::Tags(_)) {
+            let others = view
+                .iter()
+                .filter(|l| l.id != loc && c.selector.matches(l))
+                .map(|l| l.id);
+            c.selector = Selector::named(others);
+        }
+        c
+    });
+    let mut fixed_policy = policy.clone();
+    fixed_policy.expected_placement = fixed.collect();
+    let mut missing = |desired| -> usize {
+        for l in view.iter_mut().filter(|l| l.id == loc) {
+            l.desired = desired;
+        }
+        let plan = plan(&fixed_policy, &view, &[]);
+        let short = plan
+            .clauses
+            .iter()
+            .map(|c| c.needed.saturating_sub(c.assigned));
+        short.sum()
+    };
+    missing(DesiredState::Drained) > missing(DesiredState::Enabled)
+}
+
 /// 写入时要写的一份副本。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteTarget {
@@ -1255,6 +1294,36 @@ mod tests {
         );
         assert!(p.satisfied());
         assert!(p.clauses[0].spread_key_missing);
+    }
+
+    #[test]
+    fn a_drain_is_stuck_by_naming_only_when_the_named_clause_has_nowhere_else() {
+        let named = |ids: &[u8]| Selector::named(ids.iter().map(|n| lid(*n)));
+        let of = ReplicaRequirementClause::n_of;
+        let all = ReplicaRequirementClause::all_of;
+        let mut locs = vec![loc(1).tag("t", "a"), loc(2).tag("t", "a"), loc(3)];
+        locs[0].desired = DesiredState::Drained;
+        // 点名的里面另一个离线：缺份数是因为它离线，不是因为点名。
+        locs[1].observed = ObservedState::Offline;
+        let stuck = |clauses: Vec<ReplicaRequirementClause>| {
+            drain_stuck_by_naming(&policy(clauses), &locs, lid(1))
+        };
+        assert!(stuck(vec![of(1, named(&[1]))]));
+        assert!(stuck(vec![all(named(&[1]))]));
+        assert!(stuck(vec![of(2, named(&[1, 2]))]));
+        assert!(!stuck(vec![of(1, named(&[1, 2]))]));
+        // 排空中的不算在“每个各一份”里，剩下的凑得满。
+        assert!(!stuck(vec![all(named(&[1, 2]))]));
+        // 没有点名它；或者点名它的凑得满，凑不满的是按标签的。
+        assert!(!stuck(vec![of(3, Selector::any())]));
+        assert!(!stuck(vec![
+            of(2, Selector::tag("t", "a")),
+            of(1, named(&[1, 3]))
+        ]));
+        // 两个条目抢同一个别的存储位置：少了它就缺一份。
+        assert!(stuck(vec![of(1, named(&[1, 3])), of(1, named(&[3]))]));
+        // 点名的已经移除、本来就缺的，不算在排空的账上。
+        assert!(!stuck(vec![all(named(&[2, 9])), of(1, named(&[1, 3]))]));
     }
 
     #[test]

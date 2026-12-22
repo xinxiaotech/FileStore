@@ -19,6 +19,9 @@ export interface ApiLocation {
   /** 排空中：这里预期位置放不下的副本的份数和字节数，排空等着它们；不在排空时为 null。 */
   unplacedCount: number | null
   unplacedBytes: number | null
+  /** 其中因为设置点名了它、又没有别的存储位置可选才放不下的份数，和是哪些设置；不在排空时为 null。 */
+  unplacedNamedCount: number | null
+  unplacedNamedBy: string[] | null
   /** 排空中：别处的份数够了、但有的在读不到的存储位置上，因此先留着的副本的份数和字节数，和等哪些存储位置上线；不在排空时为 null。 */
   unreachableCount: number | null
   unreachableBytes: number | null
@@ -116,7 +119,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     progress: draining ? { label: `还有 ${l.replicaCount.toLocaleString()} 份副本没搬走${waiting ? `（其中 ${waiting}）` : ''}`, percent: null } : undefined,
     drainFallback: l.drainFallback ?? undefined,
     drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
-    drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0 },
+    drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0, namedCount: l.unplacedNamedCount ?? 0, namedBy: l.unplacedNamedBy ?? [] },
     drainUnreachable: l.unreachableCount == null ? undefined : { count: l.unreachableCount, bytes: l.unreachableBytes ?? 0, at: l.unreachableAt ?? [] },
     total: l.total,
     free: l.free,

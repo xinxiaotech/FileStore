@@ -21,7 +21,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::forecast::{Fate, RoomViews};
 use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, is_intact, replicas_of, to16, ts};
-use crate::placement::{LocationInfo, MinCopies, Plan, Policy, plan_avoiding};
+use crate::placement::{
+    LocationInfo, MinCopies, Plan, Policy, ReplicaRequirementClause, drain_stuck_by_naming,
+    plan_avoiding,
+};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一次调和的统计。
@@ -602,6 +605,8 @@ impl DataLayer {
         type Key = (usize, Vec<LocationId>, Vec<LocationId>, Vec<bool>);
         let mut plans: HashMap<Key, Wait> = HashMap::new();
         let mut out = DrainWaits::default();
+        // 各个策略是不是因为点名了这里才凑不满。
+        let mut stuck: HashMap<usize, bool> = HashMap::new();
         for (object, size, blob) in candidates {
             let k = match policy_of.get(&blob) {
                 Some(k) => *k,
@@ -645,6 +650,17 @@ impl DataLayer {
                 Wait::Unplaced => {
                     out.unplaced.0 += 1;
                     out.unplaced.1 += size;
+                    let by_name = *stuck
+                        .entry(k)
+                        .or_insert_with(|| drain_stuck_by_naming(&policies[k], &view, loc));
+                    if by_name {
+                        out.named.0 += 1;
+                        out.named.1 += size;
+                        let placement = &policies[k].expected_placement;
+                        if !out.named_placements.contains(placement) {
+                            out.named_placements.push(placement.clone());
+                        }
+                    }
                 }
                 Wait::Unreachable(at) if !at.is_empty() => {
                     out.unreachable.0 += 1;
@@ -664,6 +680,11 @@ pub struct DrainWaits {
     /// 预期位置放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
     /// 它们。
     pub unplaced: (usize, u64),
+    /// `unplaced` 里因为条目点名了这个存储位置、点名的里面又没有别的可选才放不下的（见
+    /// [`drain_stuck_by_naming`]）：不改设置就搬不走。
+    pub named: (usize, u64),
+    /// `named` 涉及的预期位置的条目，去重。
+    pub named_placements: Vec<Vec<ReplicaRequirementClause>>,
     /// 条目凑得满，但分到的副本里有的在读不到的存储位置上：每份都读得到之前调和不移除多余的。
     pub unreachable: (usize, u64),
     /// `unreachable` 在等的存储位置。

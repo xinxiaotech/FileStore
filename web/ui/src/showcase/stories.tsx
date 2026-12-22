@@ -74,6 +74,7 @@ export function LocationsStory({ locations, first, badges = { locations: 3, task
         onAction={(a, l) => setLast(`${ACTION_LABEL[a]}：${l.name}`)}
         onAdd={() => setLast('添加存储位置')}
         onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
+        onOpenPolicy={() => setLast('到放置策略页')}
       />
     </Framed>
   )
@@ -143,7 +144,7 @@ export function ShellStory({ state }: { state: 'lost' | 'notices' | 'loading' | 
       : {}
   return (
     <Framed active={state === 'notices' ? 'files' : 'locations'} last={last} shell={shell}>
-      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} />}
+      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} onOpenPolicy={() => {}} />}
       {state === 'notices' && <FilesView path={['照片', '2024']} filter={{ query: '', problemsOnly: false }} onFilter={() => {}} entries={photos2024} offline={offlineNotice} onOpenDir={() => {}} onSelect={() => {}} onAction={(a) => setLast(a)} />}
       {state === 'loading' && <div className="fs"><PageHead title="存储位置" lead="" /><Loading what="存储位置列表" /></div>}
       {state === 'failed' && <div className="fs"><PageHead title="存储位置" lead="" /><LoadFailed what="存储位置列表" error="常驻进程返回 500：元数据库被另一个进程锁着（database is locked）。" onRetry={() => setLast('重试')} /></div>}

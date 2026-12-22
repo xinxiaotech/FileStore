@@ -992,6 +992,20 @@ fn locations_json(svc: &Services) -> String {
                 "unplaced_bytes",
                 json::opt_u64(waits.as_ref().map(|w| w.unplaced.1)),
             ),
+            // 其中因为设置点名了它、又没有别的存储位置可选才放不下的，和是哪些设置。
+            (
+                "unplaced_named_count",
+                json::opt_u64(waits.as_ref().map(|w| w.named.0 as u64)),
+            ),
+            (
+                "unplaced_named_by",
+                match (&waits, &policy) {
+                    (Some(w), Ok((c, _))) => strings(
+                        &filestore_core::policy_store::placements_text(c, &w.named_placements),
+                    ),
+                    _ => "null".into(),
+                },
+            ),
             // 别处的份数够了，但有的在这几个读不到的存储位置上。
             (
                 "unreachable_count",

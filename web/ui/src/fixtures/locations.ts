@@ -170,6 +170,13 @@ export const oldDiskUnplaced: LocationInfo = {
   free: 465 * GiB,
 }
 
+/** 被点名的旧盘：预期位置只点名了它，没有别的存储位置可选，不改设置就搬不走。 */
+export const oldDiskNamed: LocationInfo = {
+  ...oldDiskUnplaced,
+  drainUnplaced: { count: 1_870, bytes: 15 * GiB, namedCount: 1_870, namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] },
+  namedBy: ['副本要求 归档（第 3 条 · 预期位置）', '备用存储位置'],
+}
+
 /** 等别的存储位置上线的旧盘：别处的份数够了，但其中一份在离线的 WD-8T 上，它上线之前这里的先留着。 */
 export const oldDiskWaiting: LocationInfo = {
   ...oldDisk,

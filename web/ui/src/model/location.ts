@@ -60,8 +60,11 @@ export interface LocationInfo {
   drainFallback?: boolean
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
   drainProtected?: { count: number; bytes: number }
-  /** 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。 */
-  drainUnplaced?: { count: number; bytes: number }
+  /**
+   * 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。
+   * namedCount 是其中因为设置点名了这里、又没有别的存储位置可选才放不下的份数，namedBy 是那些设置：不改它们就搬不走。
+   */
+  drainUnplaced?: { count: number; bytes: number; namedCount?: number; namedBy?: string[] }
   /** 排空中：别处的份数够了、但有的在读不到的存储位置（at，名字）上，因此先留在这里的副本，排空等它们上线。不在排空时不给。 */
   drainUnreachable?: { count: number; bytes: number; at: string[] }
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
@@ -218,14 +221,27 @@ function writeBlockReason(l: LocationInfo): string | null {
   return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。' : null
 }
 
+/** namedBy 里备用存储位置的写法；别的都是副本要求。 */
+const FALLBACK_SETTING = '备用存储位置'
+
+/** 有没有副本要求点名它（只有备用存储位置点名它的不算）。 */
+export const namedByRequirement = (l: LocationInfo): boolean => l.namedBy?.some((n) => n !== FALLBACK_SETTING) ?? false
+
+/** 这里的副本搬不走、是因为设置点名了它。 */
+export const drainStuckByNaming = (l: LocationInfo): boolean => l.desired === 'drained' && (l.drainUnplaced?.namedCount ?? 0) > 0
+
 /** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
 export function drainUnplacedText(l: LocationInfo): string | null {
   if (l.desired !== 'drained' || !l.drainUnplaced?.count) return null
   const n = `${l.drainUnplaced.count.toLocaleString()} 份副本（${size(l.drainUnplaced.bytes)}）`
   const fallback = l.drainFallback === false
     ? '这次排空没有允许放到备用存储位置；其中保底份数需要的，取消排空后再排空一次并勾上“保底份数需要、别处放不下的副本放到备用存储位置”，会放到那里。'
-    : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者备用存储位置也放不下。'
-  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
+    : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者没有能放的备用存储位置。'
+  const { namedCount = 0, namedBy = [] } = l.drainUnplaced
+  const naming = `点名它的设置（${namedBy.join('、')}）没有别的存储位置可选。到放置策略页换成或加上别的存储位置，排空才能完成。`
+  if (namedCount === l.drainUnplaced.count) return `${n}搬不走：${naming}${fallback}`
+  const some = namedCount > 0 ? `其中 ${namedCount.toLocaleString()} 份是因为${naming}` : ''
+  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${some}${fallback}`
 }
 
 /** 排空中有副本在等别的存储位置上线时，说明等哪些、为什么；没有时返回 null。 */

@@ -28,7 +28,7 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
   const policy = useLoad(getPolicy, [])
   // 读不到放置策略时照样问，对话框里说明读不到。
   if (policy.data == null && policy.error == null) return null
-  return <DrainDialog l={l} problem={null} fallback={policy.data ? (policy.data.fallbackNamed ? namedText(policy.data.fallbackNamed) : policy.data.fallback) : null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onCancel={onCancel} onConfirm={onConfirm} />
+  return <DrainDialog l={l} problem={null} fallback={policy.data ? (policy.data.fallbackNamed ? namedText(policy.data.fallbackNamed) : policy.data.fallback) : null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onOpenPolicy={() => navigate('policy')} onCancel={onCancel} onConfirm={onConfirm} />
 }
 
 /** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
@@ -230,6 +230,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         onAction={onAction}
         onAdd={() => show({ kind: 'add' })}
         onOpenRequirement={() => navigate('policy')}
+        onOpenPolicy={() => navigate('policy')}
       />
       {open?.kind === 'add' && <AddLocationFlow onAdded={(id) => id && navigate('locations', [id])} onClose={close} />}
       {open && open.kind !== 'add' && target && <Overlay onClose={close}>{dialogFor(open.kind, target)}</Overlay>}
