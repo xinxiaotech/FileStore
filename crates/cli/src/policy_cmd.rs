@@ -2,6 +2,7 @@
 //! 绑定（`fs binding`）。改动先给出预览；带 `--dry-run` 时只预览。设置只改元数据库，常驻进程
 //! 在运行时照样可以改，它看到设置变了会尽快做一次全量调和。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
@@ -43,6 +44,10 @@ pub struct PartArgs {
     /// 空串表示不用读缓存
     #[arg(long, value_name = "副本要求或标签=值")]
     pub read_cache: Option<String>,
+    /// 读缓存放在点名的存储位置上：写名字，可重复，几个里挑一个放一份
+    /// （引用自动生成的副本要求）
+    #[arg(long, value_name = "存储位置", conflicts_with = "read_cache")]
+    pub read_cache_at: Vec<String>,
     /// 读缓存的有效期（秒，从最后一次读取起算）
     #[arg(long)]
     pub read_ttl: Option<u64>,
@@ -53,6 +58,10 @@ pub struct PartArgs {
     /// 写缓存：副本要求的名字，或者 标签=值；空串表示不用写缓存
     #[arg(long, value_name = "副本要求或标签=值")]
     pub write_cache: Option<String>,
+    /// 写缓存放在点名的存储位置上：写名字，可重复，几个里挑一个放一份
+    /// （引用自动生成的副本要求）
+    #[arg(long, value_name = "存储位置", conflicts_with = "write_cache")]
+    pub write_cache_at: Vec<String>,
     /// 写缓存的有效期（秒）
     #[arg(long)]
     pub write_ttl: Option<u64>,
@@ -72,9 +81,11 @@ impl PartArgs {
             && self.min_copies.is_none()
             && self.count_by.is_none()
             && self.read_cache.is_none()
+            && self.read_cache_at.is_empty()
             && self.read_ttl.is_none()
             && self.concurrent_copies.is_none()
             && self.write_cache.is_none()
+            && self.write_cache_at.is_empty()
             && self.write_ttl.is_none()
             && self.cache_ttl.is_none()
             && self.unset.is_empty()
@@ -103,6 +114,11 @@ pub enum RequirementCommand {
         /// 例如 2、1:tier=ssd、2::disk、all:site=home:disk。条件里不能有冒号
         #[arg(long = "clause", value_name = "条目", required = true)]
         clauses: Vec<String>,
+        /// 让第几个条目只放在点名的存储位置上：条目的序号（从 1 起）=存储位置的名字，可重复；
+        /// 这个条目就不写存储位置条件。例如 --clause 2 --at 1=盘甲 --at 1=盘乙 --at 1=盘丙：
+        /// 三个里挑两个各放一份。记的是存储位置本身，之后改名不受影响
+        #[arg(long, value_name = "序号=存储位置")]
+        at: Vec<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -114,6 +130,9 @@ pub enum RequirementCommand {
         /// 条目，写法同 add；给出任何一条时整体替换
         #[arg(long = "clause", value_name = "条目")]
         clauses: Vec<String>,
+        /// 让第几个 --clause 只放在点名的存储位置上，写法同 add
+        #[arg(long, value_name = "序号=存储位置", requires = "clauses")]
+        at: Vec<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -134,7 +153,7 @@ pub enum BindingCommand {
         /// 文件标签条件：键=值，几个用逗号连起来，文件的标签全部符合才命中
         condition: String,
         #[command(flatten)]
-        parts: PartArgs,
+        parts: Box<PartArgs>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -145,7 +164,7 @@ pub enum BindingCommand {
         #[arg(long)]
         condition: Option<String>,
         #[command(flatten)]
-        parts: PartArgs,
+        parts: Box<PartArgs>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -182,8 +201,31 @@ fn cache_requirement(config: &mut PolicyConfig, text: &str) -> Result<Requiremen
     ))
 }
 
+/// 点名的存储位置：执行命令这时的名字换成 id，没有这个名字就拒绝。
+pub(crate) fn named_selector(
+    meta: &Meta,
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<Selector, Failure> {
+    let list = locations::list(meta).map_err(err)?;
+    let ids = names
+        .into_iter()
+        .map(|n| {
+            let n = n.as_ref();
+            list.iter()
+                .find(|r| r.name == n)
+                .map(|r| r.id)
+                .ok_or_else(|| {
+                    let have: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+                    format!("没有名为 {n} 的存储位置（现有：{}）", have.join("、"))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Selector::named(ids))
+}
+
 /// 把修改叠到 `parts` 上；用到的自动生成的副本要求加进 `config`。
 fn edit_parts(
+    meta: &Meta,
     config: &mut PolicyConfig,
     parts: &mut PolicyParts,
     a: &PartArgs,
@@ -219,7 +261,17 @@ fn edit_parts(
             m.count_by = Some(k.clone()).filter(|k| !k.is_empty());
         }
     }
-    if a.read_cache.is_some() || a.read_ttl.is_some() {
+    let mut cache_at = |names: &[String]| -> Result<RequirementId, Failure> {
+        let sel = named_selector(meta, names)?;
+        Ok(config.auto_requirement(&[ReplicaRequirementClause::n_of(1, sel)]))
+    };
+    let read_at = (!a.read_cache_at.is_empty())
+        .then(|| cache_at(&a.read_cache_at))
+        .transpose()?;
+    let write_at = (!a.write_cache_at.is_empty())
+        .then(|| cache_at(&a.write_cache_at))
+        .transpose()?;
+    if a.read_cache.is_some() || read_at.is_some() || a.read_ttl.is_some() {
         let mut r = parts.read.clone().unwrap_or(ReadPart {
             cache: None,
             ttl: DEFAULT_CACHE_TTL,
@@ -230,12 +282,19 @@ fn edit_parts(
                 t => Some(cache_requirement(config, t)?),
             };
         }
+        if read_at.is_some() {
+            r.cache = read_at;
+        }
         if let Some(t) = a.read_ttl {
             r.ttl = t;
         }
         parts.read = Some(r);
     }
-    if a.concurrent_copies.is_some() || a.write_cache.is_some() || a.write_ttl.is_some() {
+    if a.concurrent_copies.is_some()
+        || a.write_cache.is_some()
+        || write_at.is_some()
+        || a.write_ttl.is_some()
+    {
         let mut w = parts.write.clone().unwrap_or(WritePart {
             concurrent_copies: Count::All,
             cache: None,
@@ -249,6 +308,9 @@ fn edit_parts(
                 "" => None,
                 t => Some(cache_requirement(config, t)?),
             };
+        }
+        if write_at.is_some() {
+            w.cache = write_at;
         }
         if let Some(t) = a.write_ttl {
             w.ttl = t;
@@ -398,26 +460,31 @@ pub(crate) fn policy(
     meta: &Arc<Meta>,
     parts: PartArgs,
     fallback: Option<String>,
+    fallback_at: Vec<String>,
     dry_run: bool,
 ) -> Result<(), Failure> {
     let (version, before) = policy_store::snapshot(meta).map_err(err)?;
     let names = locations::names(meta).map_err(err)?;
     let current = policy_store::fallback(meta).map_err(err)?;
-    if parts.is_empty() && fallback.is_none() {
+    if parts.is_empty() && fallback.is_none() && fallback_at.is_empty() {
         print_fs_level(&before, current.as_ref(), &names);
         return Ok(());
     }
     let mut after = before.clone();
     let mut fs_level = after.fs_level.clone();
-    edit_parts(&mut after, &mut fs_level, &parts)?;
+    edit_parts(meta, &mut after, &mut fs_level, &parts)?;
     after.fs_level = fs_level;
-    let fallback = fallback
-        .map(|v| match v.trim() {
-            "" => Ok(None),
-            v => policy_store::parse_selector(v).map(Some).map_err(err),
-        })
-        .transpose()?
-        .filter(|v| *v != current);
+    let fallback = if fallback_at.is_empty() {
+        fallback
+            .map(|v| match v.trim() {
+                "" => Ok(None),
+                v => policy_store::parse_selector(v).map(Some).map_err(err),
+            })
+            .transpose()?
+    } else {
+        Some(Some(named_selector(meta, &fallback_at)?))
+    }
+    .filter(|v| *v != current);
     if after == before && fallback.is_none() {
         println!("没有变化");
     } else if preview_and_commit_with(
@@ -461,6 +528,42 @@ fn parse_clause(text: &str) -> Result<ReplicaRequirementClause, Failure> {
     })
 }
 
+/// 一组条目：`--clause` 的写法，加上 `--at 序号=存储位置` 点名的。
+fn parse_clauses(
+    meta: &Meta,
+    clauses: &[String],
+    at: &[String],
+) -> Result<Vec<ReplicaRequirementClause>, Failure> {
+    let mut out = clauses
+        .iter()
+        .map(|c| parse_clause(c))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut named: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for a in at {
+        let (number, name) = a
+            .split_once('=')
+            .and_then(|(n, name)| Some((n.trim().parse::<usize>().ok()?, name)))
+            .ok_or_else(|| format!("--at 要写成 条目的序号=存储位置的名字：{a}"))?;
+        if number == 0 || number > out.len() {
+            return Err(format!(
+                "--at 说的第 {number} 个条目不存在：一共给了 {} 个 --clause",
+                out.len()
+            ));
+        }
+        named.entry(number).or_default().push(name);
+    }
+    for (number, names) in named {
+        let clause = &mut out[number - 1];
+        if !clause.selector.is_any() {
+            return Err(format!(
+                "第 {number} 个条目既写了存储位置条件又点了名，只能用一种"
+            ));
+        }
+        clause.selector = named_selector(meta, names)?;
+    }
+    Ok(out)
+}
+
 fn requirement_id(config: &PolicyConfig, name: &str) -> Result<RequirementId, Failure> {
     Ok(config
         .requirement_named(name)
@@ -494,14 +597,12 @@ pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(
         RequirementCommand::Add {
             name,
             clauses,
+            at,
             dry_run,
         } => (
             ConfigChange::CreateRequirement {
                 name,
-                clauses: clauses
-                    .iter()
-                    .map(|c| parse_clause(c))
-                    .collect::<Result<_, _>>()?,
+                clauses: parse_clauses(meta, &clauses, &at)?,
             },
             dry_run,
         ),
@@ -509,6 +610,7 @@ pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(
             name,
             rename,
             clauses,
+            at,
             dry_run,
         } => {
             let id = requirement_id(&before, &name)?;
@@ -516,10 +618,7 @@ pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(
             let clauses = if clauses.is_empty() {
                 old.clauses.clone()
             } else {
-                clauses
-                    .iter()
-                    .map(|c| parse_clause(c))
-                    .collect::<Result<_, _>>()?
+                parse_clauses(meta, &clauses, &at)?
             };
             (
                 ConfigChange::UpdateRequirement {
@@ -574,7 +673,7 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
         } => {
             let mut config = before.clone();
             let mut p = PolicyParts::default();
-            edit_parts(&mut config, &mut p, &parts)?;
+            edit_parts(meta, &mut config, &mut p, &parts)?;
             let condition = policy_store::parse_condition(&condition).map_err(err)?;
             let after = config
                 .apply(&ConfigChange::AddBinding {
@@ -593,7 +692,7 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
             let b = binding_at(&before, number)?.clone();
             let mut config = before.clone();
             let mut p = b.parts.clone();
-            edit_parts(&mut config, &mut p, &parts)?;
+            edit_parts(meta, &mut config, &mut p, &parts)?;
             let condition = match condition {
                 Some(c) => policy_store::parse_condition(&c).map_err(err)?,
                 None => b.condition.clone(),

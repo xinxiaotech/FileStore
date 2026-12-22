@@ -143,12 +143,15 @@ pub enum FsCommand {
     /// （不带任何选项时显示当前的）。改动先给出预览
     Policy {
         #[command(flatten)]
-        parts: crate::policy_cmd::PartArgs,
+        parts: Box<crate::policy_cmd::PartArgs>,
         /// 备用存储位置：预期位置和写缓存凑不够保底份数时（存储位置离线、写满，或按配置就不够）
         /// 临时放副本的存储位置，写成 标签=值，几个条件用逗号分隔、全部符合才算；
         /// 预期位置补上之后那里的副本会淘汰。空串表示不用（默认）：凑不够时写入失败
         #[arg(long)]
         fallback: Option<String>,
+        /// 备用存储位置直接点名：写名字，可重复。记的是存储位置本身，之后改名不受影响
+        #[arg(long, value_name = "存储位置", conflicts_with = "fallback")]
+        fallback_at: Vec<String>,
         /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,

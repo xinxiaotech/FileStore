@@ -244,6 +244,160 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
 }
 
 #[test]
+fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disks: Vec<_> = (0..3)
+        .map(|i| dir.path().join(format!("disk{i}")))
+        .collect();
+    for (i, d) in disks.iter().enumerate() {
+        std::fs::create_dir(d).unwrap();
+        let (name, path) = (format!("d{i}"), format!("path={}", d.display()));
+        let add = [
+            "location",
+            "add",
+            &name,
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ];
+        ok(&db, &add, None);
+    }
+    let fail = |args: &[&str]| -> String {
+        let out = run(&db, args, None);
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let add = ["fs", "requirement", "add", "两块", "--clause"];
+    let with = |rest: &[&'static str]| [&add[..], rest].concat();
+    // 不认识的名字、没有的条目、和条件混用、当成条件写：都拒绝，什么都不存。
+    assert!(
+        fail(&with(&["1", "--at", "1=dx"])).contains("没有名为 dx 的存储位置（现有：d0、d1、d2）")
+    );
+    assert!(fail(&with(&["1", "--at", "2=d0"])).contains("第 2 个条目不存在"));
+    assert!(fail(&with(&["1", "--at", "d0"])).contains("条目的序号"));
+    assert!(fail(&with(&["1:a=b", "--at", "1=d0"])).contains("只能用一种"));
+    fail(&with(&["1:d0"]));
+    assert!(ok(&db, &["fs", "requirement", "list"], None).contains("还没有副本要求"));
+    // 第 1 个条目点名两块，第 2 个照旧。
+    let named = with(&["all", "--clause", "1:a=b", "--at", "1=d0", "--at", "1=d1"]);
+    ok(&db, &named, None);
+    let listed = || ok(&db, &["fs", "requirement", "list"], None);
+    let first = listed();
+    assert!(
+        first.contains("d0") && first.contains("d1") && first.contains("；1 份，放在 a=b"),
+        "{first}"
+    );
+    let set = ["fs", "requirement", "set", "两块"];
+    fail(&[&set[..], &["--at", "1=d0"]].concat());
+    ok(
+        &db,
+        &[
+            &set[..],
+            &["--clause", "all", "--at", "1=d0", "--at", "1=d1"],
+        ]
+        .concat(),
+        None,
+    );
+    ok(&db, &["fs", "policy", "--placement", "两块"], None);
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"hello"));
+    let counts = || -> Vec<usize> { disks.iter().map(|d| count_objects(d)).collect() };
+    assert_eq!(counts(), [1, 1, 0]);
+    // 改名之后还是那一个：列出现在的名字，放的地方不变；原来的名字给了别的存储位置也一样。
+    ok(&db, &["location", "rename", "d0", "新盘"], None);
+    ok(&db, &["location", "rename", "d2", "d0"], None);
+    let out = listed();
+    assert!(out.contains("新盘") && !out.contains("d0"), "{out}");
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"again"));
+    assert_eq!(counts(), [2, 2, 0]);
+    // 点名了只读的：预览里说现在不会往那里放。
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "read-only"],
+        None,
+    );
+    let policy = ["fs", "policy"];
+    let out = ok(
+        &db,
+        &[&policy[..], &["--read-cache-at", "d1", "--dry-run"]].concat(),
+        None,
+    );
+    assert!(out.contains("点名的存储位置 d1 现在只读"), "{out}");
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "enabled"],
+        None,
+    );
+    // 缓存和备用存储位置各有自己的参数。
+    fail(&[&policy[..], &["--fallback-at", "d0", "--fallback", "a=b"]].concat());
+    fail(&[&policy[..], &["--fallback-at", "没有"]].concat());
+    let caches = [
+        "--write-cache-at",
+        "d1",
+        "--read-cache-at",
+        "d0",
+        "--fallback-at",
+        "d0",
+        "--fallback-at",
+        "d1",
+    ];
+    let out = ok(&db, &[&policy[..], &caches].concat(), None);
+    assert!(
+        out.contains("读缓存 1 份，放在 d0，有效期")
+            && out.contains("写缓存 1 份，放在 d1，有效期")
+            && (out.contains("备用存储位置：d0、d1") || out.contains("备用存储位置：d1、d0")),
+        "{out}"
+    );
+    let status = ok(&db, &["maintain", "status"], None);
+    assert!(status.contains("写缓存 1 份，放在 d1"), "{status}");
+
+    // 被点名的不能普通移除，说出是哪些；usage 里也看得到。
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(usage.contains("点名它的设置：副本要求 "), "{usage}");
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "drained"],
+        None,
+    );
+    let refused = fail(&["location", "remove", "d1"]);
+    assert!(
+        refused.contains("副本要求 两块（文件系统级设置 · 预期位置）")
+            && refused.contains("文件系统级设置 · 写缓存")
+            && refused.contains("备用存储位置"),
+        "{refused}"
+    );
+    // 强制移除之后显示“已移除的存储位置”，条目算未达成，别处的副本都在。
+    let out = ok(&db, &["location", "remove", "d1", "--force"], None);
+    assert!(out.contains("还点名它的设置："), "{out}");
+    assert!(listed().contains("已移除的存储位置"));
+    let status = ok(&db, &["maintain", "status"], None);
+    assert!(
+        status.contains("副本要求 两块（文件系统级设置 · 预期位置）、")
+            && status.contains("去掉或换掉"),
+        "{status}"
+    );
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("未满足 2"), "{out}");
+    assert_eq!(count_objects(&disks[0]), 2);
+    // 只改名字时可以先留着它；重新给条目时去掉。
+    ok(&db, &[&set[..], &["--rename", "一块"]].concat(), None);
+    assert!(listed().contains("已移除的存储位置"));
+    let set = ["fs", "requirement", "set", "一块"];
+    ok(
+        &db,
+        &[&set[..], &["--clause", "all", "--at", "1=新盘"]].concat(),
+        None,
+    );
+    assert!(!listed().contains("一块：每个各一份，放在 已移除"));
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("未满足 0"), "{out}");
+}
+
+#[test]
 fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");

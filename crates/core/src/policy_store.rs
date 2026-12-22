@@ -414,6 +414,19 @@ pub fn builtin_part_text(part: Part) -> &'static str {
     }
 }
 
+/// 名字是照条目自动生成的，或者只是另加了重名时的序号。
+fn is_auto_name(r: &NamedRequirement) -> bool {
+    r.name
+        .strip_prefix(&auto_name(&r.clauses))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('（')
+                    .and_then(|n| n.strip_suffix('）'))
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+}
+
 /// 策略的一个部分写成一句话（没有给出时 `None`）：引用的副本要求写名字和条目，名字是照条目
 /// 自动生成的只写条目。
 pub fn part_text(
@@ -423,7 +436,7 @@ pub fn part_text(
     names: &LocationNames,
 ) -> Option<String> {
     let req = |id: RequirementId| match config.requirement(id) {
-        Some(r) if r.name == auto_name(&r.clauses) => clauses_text(&r.clauses, names),
+        Some(r) if is_auto_name(r) => clauses_text(&r.clauses, names),
         Some(r) => format!("{}（{}）", r.name, clauses_text(&r.clauses, names)),
         None => format!("（不存在的副本要求 {id}）"),
     };
@@ -2536,7 +2549,9 @@ mod tests {
         let mut config = PolicyConfig::default();
         let first = config.auto_requirement(&one(a));
         assert_eq!(config.auto_requirement(&one(a)), first);
-        assert_ne!(config.auto_requirement(&one(b)), first);
+        let second = config.auto_requirement(&one(b));
+        assert_ne!(second, first);
+        assert!(is_auto_name(config.requirement(second).unwrap()));
         let name = &config.requirement(first).unwrap().name;
         assert_eq!(name, "1 份，放在 点名的 1 个存储位置");
         let parts = PolicyParts {

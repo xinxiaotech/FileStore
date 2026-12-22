@@ -272,10 +272,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
         FsCommand::Policy {
             parts,
             fallback,
+            fallback_at,
             dry_run,
         } => {
             let meta = open_meta(db, true)?;
-            crate::policy_cmd::policy(&meta, parts, fallback, dry_run)?;
+            crate::policy_cmd::policy(&meta, *parts, fallback, fallback_at, dry_run)?;
         }
         FsCommand::Requirement(cmd) => {
             let meta = open_meta(db, true)?;

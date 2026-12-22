@@ -506,7 +506,7 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
     let occ = occupancy(meta, name)?;
     let still_named = |named: &[String]| {
         ControlError(format!(
-            "这个存储位置还被点名：{}。先改掉这些设置，再移除",
+            "这个存储位置还被点名：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
             named.join("、")
         ))
     };

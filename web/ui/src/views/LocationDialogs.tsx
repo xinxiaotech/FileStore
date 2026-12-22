@@ -432,7 +432,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
       {named.length > 0 && (
         <Note kind="warn">
-          <b>现在还不能移除：</b>还有设置点名它：{named.join('、')}。先到放置策略页，在这些设置里去掉或换掉它，再来移除。
+          <b>现在还不能移除：</b>还有设置点名它：{named.join('、')}。先到放置策略页，在这些设置里去掉或换掉它（没有被引用的副本要求可以删掉），再来移除。
         </Note>
       )}
       {quarantined > 0 && (
