@@ -1310,3 +1310,46 @@ fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
     w.fs.unlink(&root, ROOT, "f").unwrap();
     assert!(w.fs.inodes_with_tag("重要度", "高").unwrap().is_empty());
 }
+
+#[test]
+fn an_inode_is_found_by_number_only_below_the_mounted_directory() {
+    let w = World::new();
+    let root = Ctx::root();
+    let a = w.fs.mkdir(&root, ROOT, "a", 0o700, 0).unwrap();
+    let sub = w.fs.mkdir(&root, a.ino, "sub", 0o700, 0).unwrap();
+    let inside = w.fs.create(&root, sub.ino, "f", 0o600, 0).unwrap();
+    let outside = w.fs.create(&root, ROOT, "g", 0o600, 0).unwrap();
+    let find = |top, ino| w.fs.by_number(top, ino).map(|x| x.ino);
+    let up = |top, ino| w.fs.parent_by_number(top, ino).map(|x| x.ino);
+
+    for ino in [ROOT, a.ino, sub.ino, inside.ino, outside.ino] {
+        assert_eq!(find(ROOT, ino), Ok(ino));
+    }
+    for ino in [a.ino, sub.ino, inside.ino] {
+        assert_eq!(find(a.ino, ino), Ok(ino));
+    }
+    // 只挂载了 a 时，猜编号找不到外面的，也不能从它往上走。
+    for ino in [ROOT, outside.ino, 9999] {
+        assert_eq!(find(a.ino, ino), Err(FsError::NotFound));
+    }
+    assert_eq!(up(a.ino, sub.ino), Ok(a.ino));
+    assert_eq!(up(a.ino, a.ino), Ok(a.ino));
+    assert_eq!(up(ROOT, a.ino), Ok(ROOT));
+    assert_eq!(up(ROOT, ROOT), Ok(ROOT));
+    assert_eq!(up(ROOT, inside.ino), Err(FsError::NotDir));
+
+    // 外面的文件在里面也有一个名字时，找得到；去掉那个名字就找不到了。
+    w.fs.link(&root, outside.ino, sub.ino, "h").unwrap();
+    assert_eq!(find(a.ino, outside.ino), Ok(outside.ino));
+    w.fs.unlink(&root, sub.ino, "h").unwrap();
+    assert_eq!(find(a.ino, outside.ino), Err(FsError::NotFound));
+
+    // 删掉的找不到，还有程序开着的也一样；它的编号不会再给别的文件。
+    w.fs.open(&root, inside.ino, true, false).unwrap();
+    w.fs.unlink(&root, sub.ino, "f").unwrap();
+    assert_eq!(find(ROOT, inside.ino), Err(FsError::NotFound));
+    w.fs.close(inside.ino).unwrap();
+    assert_eq!(find(ROOT, inside.ino), Err(FsError::NotFound));
+    let again = w.fs.create(&root, sub.ino, "f", 0o600, 0).unwrap();
+    assert!(again.ino > outside.ino);
+}

@@ -59,6 +59,24 @@ fn within(c: &Connection, mut node: Ino, ancestor: Ino) -> Result<bool, FsError>
     }
 }
 
+/// 从 `root` 往下能不能走到 `node`：普通文件只要有一个名字在 `root` 下面就算。
+fn reachable(c: &Connection, node: &Inode, root: Ino) -> Result<bool, FsError> {
+    if root == ROOT {
+        return Ok(true);
+    }
+    if node.kind == Kind::Dir {
+        return within(c, node.ino, root);
+    }
+    let mut stmt = c.prepare("SELECT parent FROM dentry WHERE ino=?1")?;
+    let mut rows = stmt.query(params![node.ino as i64])?;
+    while let Some(r) = rows.next()? {
+        if within(c, r.get::<_, i64>(0)? as u64, root)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_empty_dir(c: &Connection, ino: Ino) -> Result<bool, FsError> {
     let any = c.query_row(
         "SELECT 1 FROM dentry WHERE parent=?1 LIMIT 1",
@@ -125,6 +143,32 @@ impl Fs {
             }
         })?;
         self.attr_of(&node)
+    }
+
+    /// 按编号找回一个 inode，不经过名字：给把挂载导出给别的机器的服务用，它重启后手里只有编号。
+    /// 不检查权限（调用方自己查），但只找得到 `root` 这个目录以下的：编号是客户端给的，猜一个编号
+    /// 不能读到没有挂载出来的文件。已经删除的（包括还有程序开着的）是 [`FsError::NotFound`]。
+    pub fn by_number(&self, root: Ino, ino: Ino) -> Result<Attr, FsError> {
+        let node = self.read_conn(|c| {
+            let node = require(c, ino)?;
+            if node.nlink == 0 || !reachable(c, &node, root)? {
+                return Err(FsError::NotFound);
+            }
+            Ok(node)
+        })?;
+        self.attr_of(&node)
+    }
+
+    /// 按编号找一个目录的上一级，规则同 [`Fs::by_number`]；`root` 的上一级是它自己。
+    pub fn parent_by_number(&self, root: Ino, ino: Ino) -> Result<Attr, FsError> {
+        let dir = self.by_number(root, ino)?;
+        if dir.kind != Kind::Dir {
+            return Err(FsError::NotDir);
+        }
+        if ino == root {
+            return Ok(dir);
+        }
+        self.by_number(root, self.parent_of_dir(ino)?)
     }
 
     #[allow(clippy::too_many_arguments)]

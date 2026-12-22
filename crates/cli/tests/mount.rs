@@ -59,8 +59,11 @@ fn mount(db: &Path, mnt: &Path) -> Stop {
 fn is_mounted(mnt: &Path) -> bool {
     std::fs::read_to_string("/proc/self/mountinfo")
         .map(|s| {
-            s.lines()
-                .any(|l| l.contains(mnt.to_str().unwrap()) && l.contains("fuse.filestore"))
+            // 有权限直接挂载时（以 root 运行）类型只写 `fuse`。
+            s.lines().any(|l| {
+                l.contains(mnt.to_str().unwrap())
+                    && (l.contains("fuse.filestore") || l.contains(" - fuse filestore "))
+            })
         })
         .unwrap_or(false)
 }
@@ -1864,4 +1867,175 @@ fn stopping_names_the_files_whose_data_could_not_be_written() {
     );
     assert!(!said.contains("saved.txt"), "{said}");
     assert!(!is_mounted(&mnt));
+}
+
+/// 有没有某项内核权限（`/proc/self/status` 的 `CapEff`）。
+fn has_capability(bit: u32) -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << bit) != 0)
+}
+
+/// 内核给文件的句柄：NFS 服务发给客户端的就是它。
+#[repr(C)]
+struct Handle {
+    bytes: u32,
+    kind: i32,
+    data: [u8; 128],
+}
+
+fn handle_of(path: &Path) -> Handle {
+    let c = cstr(path.to_str().unwrap());
+    let mut h = Handle {
+        bytes: 128,
+        kind: 0,
+        data: [0; 128],
+    };
+    let mut mount_id = 0i32;
+    // SAFETY: `h` 开头写着后面缓冲区的大小，内核最多写这么多。
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_name_to_handle_at,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            &mut h as *mut Handle,
+            &mut mount_id as *mut i32,
+            0,
+        )
+    };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    h
+}
+
+/// 用句柄打开，和 NFS 服务收到客户端请求时一样。失败时是错误号。
+fn open_handle(mnt: &Path, h: &Handle) -> Result<std::fs::File, i32> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let at = std::fs::File::open(mnt).unwrap();
+    // SAFETY: 传入的是上面那个系统调用填好的结构；成功时返回一个新的描述符，只交给这个 `File`。
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_open_by_handle_at,
+            at.as_raw_fd(),
+            h as *const Handle,
+            libc::O_RDONLY,
+        );
+        if fd < 0 {
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap())
+        } else {
+            Ok(std::fs::File::from_raw_fd(fd as i32))
+        }
+    }
+}
+
+#[test]
+fn file_handles_stay_valid_after_a_restart() {
+    use std::io::Read;
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    if !has_capability(CAP_DAC_READ_SEARCH) {
+        eprintln!("用句柄打开文件要有 CAP_DAC_READ_SEARCH（以 root 运行），跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (mnt, disk) = (dir.path().join("mnt"), dir.path().join("disk"));
+    std::fs::create_dir(&mnt).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    let child = mount(&db, &mnt);
+    std::fs::create_dir_all(mnt.join("a/b")).unwrap();
+    std::fs::write(mnt.join("a/b/f"), b"hello").unwrap();
+    std::fs::write(mnt.join("deleted"), b"x").unwrap();
+    std::fs::write(mnt.join("outside"), b"x").unwrap();
+    let [root, a, b, f, deleted, outside] =
+        ["", "a", "a/b", "a/b/f", "deleted", "outside"].map(|p| handle_of(&mnt.join(p)));
+    std::fs::remove_file(mnt.join("deleted")).unwrap();
+    unmount(&mnt, child);
+
+    let read = |h: &Handle| -> Result<String, i32> {
+        let mut s = String::new();
+        open_handle(&mnt, h)?.read_to_string(&mut s).unwrap();
+        Ok(s)
+    };
+    let child = mount(&db, &mnt);
+    assert_eq!(read(&f).as_deref(), Ok("hello"));
+    for h in [&root, &a, &b] {
+        assert!(open_handle(&mnt, h).unwrap().metadata().unwrap().is_dir());
+    }
+    assert_eq!(read(&deleted), Err(libc::ESTALE));
+    unmount(&mnt, child);
+
+    // 只挂载 a：里面的照样找得到，外面的（包括整个文件系统的根）找不到。
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["mount", "--subtree", "/a"])
+            .arg(&mnt)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("挂上子目录", || is_mounted(&mnt));
+    assert_eq!(read(&f).as_deref(), Ok("hello"));
+    assert!(open_handle(&mnt, &b).is_ok());
+    assert_eq!(read(&outside), Err(libc::ESTALE));
+    assert_eq!(open_handle(&mnt, &a).unwrap_err(), libc::ESTALE);
+    unmount(&mnt, child);
+}
+
+#[test]
+fn a_file_deleted_elsewhere_is_reported_as_missing() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (mnt, disk) = (dir.path().join("mnt"), dir.path().join("disk"));
+    std::fs::create_dir(&mnt).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    let child = mount(&db, &mnt);
+    std::fs::write(mnt.join("f"), b"x").unwrap();
+    // 内核还记着这个名字时，在命令行里删掉它。
+    assert!(mnt.join("f").exists());
+    cli(&db, &["file", "rm", "/f"]);
+    let e = std::fs::read(mnt.join("f")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    unmount(&mnt, child);
 }

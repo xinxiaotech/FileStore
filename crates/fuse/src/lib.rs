@@ -26,6 +26,9 @@ use fuser::{
 /// 要等这么久才会被挂载点看到。
 const TTL: Duration = Duration::from_secs(1);
 const BLOCK: u32 = 4096;
+/// inode 的“代”，用来区分先后用过同一个编号的两个文件。编号从不重复使用，所以是个常数，
+/// 重启之后也不变。
+const GENERATION: Generation = Generation(0);
 
 struct DirHandle {
     entries: Vec<(u64, FileType, String)>,
@@ -71,6 +74,21 @@ impl FuseFs {
     /// 文件系统里的 inode 号换成给内核的。
     fn out(&self, ino: u64) -> u64 {
         if ino == self.root { 1 } else { ino }
+    }
+
+    /// 按内核给的编号找回一个 inode，或者它（目录）的上一级。只找得到这个挂载里的；不检查权限，
+    /// 能这样问的只有内核里的导出代码，拿到之后的访问照常检查。
+    fn by_number(&self, n: INodeNo, parent: bool) -> Result<Attr, FsError> {
+        // 这个挂载的根目录给内核的编号总是 1，用别的编号来问的是以前按别的子目录挂载时留下的。
+        if n.0 == self.root && self.root != 1 {
+            return Err(FsError::NotFound);
+        }
+        let ino = self.i(n);
+        if parent {
+            self.fs.parent_by_number(self.root, ino)
+        } else {
+            self.fs.by_number(self.root, ino)
+        }
     }
 
     fn attr(&self, a: &Attr) -> FileAttr {
@@ -139,6 +157,15 @@ fn err(e: &FsError) -> Errno {
     Errno::from_i32(e.errno())
 }
 
+/// 按编号（而不是按名字）操作的错误：inode 已经不在了是 `ESTALE`。内核收到它会按名字重新找一次，
+/// 真没有了再告诉程序“不存在”；经 NFS 访问的机器也据此知道手里的文件作废了。
+fn gone(e: &FsError) -> Errno {
+    match e {
+        FsError::NotFound => Errno::ESTALE,
+        e => err(e),
+    }
+}
+
 fn time(t: Timestamp) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(t.0)
 }
@@ -190,13 +217,29 @@ fn timestamp(t: TimeOrNow, now: Timestamp) -> Timestamp {
 }
 
 impl fuser::Filesystem for FuseFs {
+    /// 声明能按编号找回 inode（见 [`FuseFs::by_number`]）。不声明时，内核里没有记录的编号一律算失效：
+    /// 重启之后，经 NFS 访问的机器手里的文件和目录就全部作废，要重新挂载。
+    #[cfg(target_os = "linux")]
+    fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        // 内核不支持时照常挂载，只是不能这样恢复。
+        let _ = config.add_capabilities(fuser::InitFlags::FUSE_EXPORT_SUPPORT);
+        Ok(())
+    }
+
     fn lookup(&self, req: &Request, parent: INodeNo, n: &OsStr, reply: ReplyEntry) {
+        // 平常走路径时 `.` 和 `..` 由内核处理，不会发到这里；发来的是按编号找回 inode。
+        if n == "." || n == ".." {
+            return match self.by_number(parent, n == "..") {
+                Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
+                Err(e) => reply.error(gone(&e)),
+            };
+        }
         let n = match name(n) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
         match self.fs.lookup(&ctx(req), self.i(parent), n) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -204,7 +247,7 @@ impl fuser::Filesystem for FuseFs {
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         match self.fs.getattr(self.i(ino)) {
             Ok(a) => reply.attr(&TTL, &self.attr(&a)),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -267,14 +310,14 @@ impl fuser::Filesystem for FuseFs {
         };
         match self.fs.setattr(&c, self.i(ino), &set) {
             Ok(a) => reply.attr(&TTL, &self.attr(&a)),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         match self.fs.readlink(self.i(ino)) {
             Ok(t) => reply.data(t.as_bytes()),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -311,7 +354,7 @@ impl fuser::Filesystem for FuseFs {
                 .mknod(&ctx(req), self.i(parent), n, kind, m, u, rdev)
         };
         match r {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -337,7 +380,7 @@ impl fuser::Filesystem for FuseFs {
             (mode & 0o7777) as u16,
             umask as u16,
         ) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -378,7 +421,7 @@ impl fuser::Filesystem for FuseFs {
             _ => return reply.error(Errno::EINVAL),
         };
         match self.fs.symlink(&ctx(req), self.i(parent), n, t) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -424,7 +467,7 @@ impl fuser::Filesystem for FuseFs {
             Err(e) => return reply.error(e),
         };
         match self.fs.link(&ctx(req), self.i(ino), self.i(newparent), n) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -444,7 +487,7 @@ impl fuser::Filesystem for FuseFs {
                     .insert(fh, FileHandleState { written: false });
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -484,7 +527,7 @@ impl fuser::Filesystem for FuseFs {
                 reply.created(
                     &TTL,
                     &self.attr(&a),
-                    Generation(0),
+                    GENERATION,
                     FileHandle(fh),
                     FopenFlags::empty(),
                 );
@@ -506,7 +549,7 @@ impl fuser::Filesystem for FuseFs {
     ) {
         match self.fs.read(self.i(ino), offset, size as u64) {
             Ok(d) => reply.data(&d),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -529,7 +572,7 @@ impl fuser::Filesystem for FuseFs {
                 }
                 reply.written(data.len() as u32);
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -552,7 +595,7 @@ impl fuser::Filesystem for FuseFs {
         }
         match self.fs.flush(self.i(ino)) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -566,7 +609,7 @@ impl fuser::Filesystem for FuseFs {
     ) {
         match self.fs.flush(self.i(ino)) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -620,7 +663,7 @@ impl fuser::Filesystem for FuseFs {
                 self.dirs.lock().unwrap().insert(fh, DirHandle { entries });
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -679,7 +722,7 @@ impl fuser::Filesystem for FuseFs {
         // 权限由内核按 default_permissions 检查；这里只确认 inode 存在。
         match self.fs.getattr(self.i(ino)) {
             Ok(_) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -709,7 +752,7 @@ impl fuser::Filesystem for FuseFs {
             .set_xattr(&ctx(req), self.i(ino), n, value, flag, Entry::Mount)
         {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -722,7 +765,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(v) if size == 0 => reply.size(v.len() as u32),
             Ok(v) if v.len() <= size as usize => reply.data(&v),
             Ok(_) => reply.error(Errno::ERANGE),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -742,7 +785,7 @@ impl fuser::Filesystem for FuseFs {
                     reply.error(Errno::ERANGE);
                 }
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -753,7 +796,7 @@ impl fuser::Filesystem for FuseFs {
         };
         match self.fs.remove_xattr(&ctx(req), self.i(ino), n) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
