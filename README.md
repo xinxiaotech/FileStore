@@ -72,7 +72,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
    filestore driver enable rclone
    ```
 
-4. 先试一下通不通（在那个目录下另起一个子目录，做完删掉），再添加存储位置：
+4. 先试一下通不通（在那个目录下另起一个子目录，做完删掉；要传一两百 MB，按流量计费的用 `--big 100000` 改小），再添加存储位置：
 
    ```sh
    filestore driver test rclone -c remote=我的远端 -c path=filestore
