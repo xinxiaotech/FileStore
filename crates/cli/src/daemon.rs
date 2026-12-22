@@ -116,7 +116,11 @@ impl Daemon {
         // 网页停了，不会再有手动开始的任务。进行中的后台任务（包括手动开始的）都要求停下：
         // 它们在下一个取消点停下，停下时没有做了一半的事，记成被中断；排着的不再开始。
         self.tasks.cancel_all();
-        self.maintainer.stop();
+        if !self.maintainer.stop() {
+            eprintln!(
+                "后台维护 10 秒内没有停下（多半是有存储位置没有回应），不再等它；没做完的下次启动后再做"
+            );
+        }
         // 手动开始的任务在自己的线程里：等它们停下、记下结果。等不到的，下次启动时记成被中断。
         if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");

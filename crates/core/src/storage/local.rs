@@ -395,16 +395,21 @@ impl LocalStore {
     }
 
     /// 每次调用前的检查：没有关闭，目录还在，所在设备没有变（盘没被换掉或没挂载）。
+    ///
+    /// 访问目录时不拿着 `inner` 的锁：目录所在的文件系统卡住时，`close` 还能马上放开独占锁。
     fn guard(&self) -> Result<(), StorageError> {
-        let inner = self.inner.lock().unwrap();
-        if inner.lock.is_none() {
-            return Err(StorageError::Unavailable);
-        }
+        let expected = {
+            let inner = self.inner.lock().unwrap();
+            if inner.lock.is_none() {
+                return Err(StorageError::Unavailable);
+            }
+            inner.expected
+        };
         let meta = fs::metadata(&self.root).map_err(|e| classify(&e))?;
         if device_of(&meta) != self.device {
             // 设备变了：重新核对标记，和接入时一致才继续。
             let now = self.read_identity()?;
-            if inner.expected.is_none() || now != inner.expected {
+            if expected.is_none() || now != expected {
                 return Err(StorageError::IdentityMismatch);
             }
         }

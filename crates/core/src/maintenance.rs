@@ -1,8 +1,8 @@
 //! 后台维护：探测存储位置状态、存储位置状态变化时立即调和、定期调和、淘汰缓存和回收。
 //!
 //! 巡视线程每隔一小段时间在后台核对各存储位置的身份标记、重新查在线的存储位置的空间、
-//! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、处理读缓存
-//! 的排队、写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
+//! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、
+//! 写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
 //! 耗时的事。到时候的任务交给这种任务自己的执行线程（调和、淘汰缓存、回收、读到损坏之后的
 //! 核对各一个），所以一种任务暂停着、限速或者卡住时，别的种类照常做。每个都作为常驻进程发起
 //! 的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同组任务不会同时跑。
@@ -12,7 +12,8 @@
 //! 让执行线程核对那些 object、按检查的规则修复（读到损坏之后的核对）。
 //! 定期检查由第三个线程做：它每隔一会儿看有没有到期的副本（见 [`crate::periodic`]），有就做一轮，
 //! 两轮之间至少隔 [`MaintenanceOptions::periodic_gap`]；一轮可能很久，不耽误调和、淘汰和回收。
-//! 停止时取消正在做的任务，它在下一个取消点停下。
+//! 建读缓存排队的副本由第四个线程做。停止时取消正在做的任务，它在下一个取消点停下；
+//! 卡在没有回应的存储位置里的线程等一会儿就不再等。
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex};
@@ -37,6 +38,8 @@ pub struct MaintenanceOptions {
     pub periodic_poll: Duration,
     /// 两轮定期检查之间至少隔多久（从上一轮结束或被取消算起）。
     pub periodic_gap: Duration,
+    /// 停止时最多等各线程多久。
+    pub stop_timeout: Duration,
 }
 
 impl Default for MaintenanceOptions {
@@ -48,6 +51,7 @@ impl Default for MaintenanceOptions {
             reclaim_every: Duration::from_secs(60),
             periodic_poll: Duration::from_secs(60),
             periodic_gap: Duration::from_secs(24 * 3600),
+            stop_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -76,6 +80,9 @@ pub struct Maintainer {
     /// 每种自动任务（调和、淘汰缓存、回收、读到损坏之后的核对）一个执行线程。
     workers: Vec<JoinHandle<()>>,
     checker: Option<JoinHandle<()>>,
+    /// 建读缓存副本的线程。
+    cacher: Option<JoinHandle<()>>,
+    stop_timeout: Duration,
 }
 
 /// 各线程共享的状态：要不要停，哪些任务到时候了还没做，执行线程正在做哪些。
@@ -235,8 +242,7 @@ impl Maintainer {
                         schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
                         due.push(Kind::Reconcile);
                     }
-                    // 读缓存：建排队的缓存副本、给读过的缓存副本续期；写回核对时间。
-                    layer.run_cache_jobs(16);
+                    // 给读过的缓存副本续期；写回核对时间。
                     layer.flush_touches();
                     layer.flush_verified();
                     let hit: Vec<LocationId> = view
@@ -270,6 +276,25 @@ impl Maintainer {
                         st.invalidated |= invalidated;
                         shared.cv.notify_all();
                     }
+                }
+            })
+        };
+        // 建排队的读缓存副本要读写存储位置：在自己的线程里做，卡住时不耽误巡视线程。
+        let cacher = {
+            let (shared, layer) = (shared.clone(), layer.clone());
+            let every = opts.probe_every;
+            std::thread::spawn(move || {
+                loop {
+                    let guard = shared.state.lock().unwrap();
+                    let (guard, _) = shared
+                        .cv
+                        .wait_timeout_while(guard, every, |s| !s.stop)
+                        .unwrap();
+                    if guard.stop {
+                        break;
+                    }
+                    drop(guard);
+                    layer.run_cache_jobs(16);
                 }
             })
         };
@@ -309,15 +334,18 @@ impl Maintainer {
             ticker: Some(ticker),
             workers,
             checker: Some(checker),
+            cacher: Some(cacher),
+            stop_timeout: opts.stop_timeout,
         }
     }
 
-    /// 停止：取消正在做的任务，等各线程结束。
-    pub fn stop(mut self) {
-        self.shutdown();
+    /// 停止：取消正在做的任务，等各线程结束。有线程一直不结束（卡在没有回应的存储位置里）时
+    /// 等满 [`MaintenanceOptions::stop_timeout`] 就不再等，返回假；没做完的下次启动后照常再做。
+    pub fn stop(mut self) -> bool {
+        self.shutdown()
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self) -> bool {
         self.tasks.set_requester(None);
         {
             let mut st = self.shared.state.lock().unwrap();
@@ -328,12 +356,18 @@ impl Maintainer {
             self.shared.cv.notify_all();
         }
         let joined = self.ticker.is_some();
-        for h in [self.ticker.take(), self.checker.take()]
+        let mut left: Vec<_> = [self.ticker.take(), self.checker.take(), self.cacher.take()]
             .into_iter()
             .flatten()
             .chain(std::mem::take(&mut self.workers))
-        {
-            let _ = h.join();
+            .collect();
+        let deadline = Instant::now() + self.stop_timeout;
+        loop {
+            left.retain(|h| !h.is_finished());
+            if left.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         if joined {
             // 停止前把还没写回的核对时间写回；还等着重新规划的 blob 记成全量调和的请求，
@@ -341,6 +375,7 @@ impl Maintainer {
             self.layer.flush_verified();
             let _ = self.layer.persist_invalidated();
         }
+        left.is_empty()
     }
 }
 
@@ -726,6 +761,66 @@ mod tests {
                 .any(|e| matches!(e, Event::ViewChanged))
         );
         assert_eq!(layer.read_at(id, 0, 10).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn a_hung_location_holds_up_neither_the_loop_nor_stopping() {
+        let (layer, managed, controls, view, _policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        layer.wait_background_writes();
+        // 第一个存储位置卡住：什么调用都不返回。
+        for op in [Op::Put, Op::Get, Op::Delete, Op::Stat, Op::Identity] {
+            controls[0].hold(op);
+        }
+        // 删掉文件：回收要在它上面删，会卡住。
+        layer.delete(id).unwrap();
+        layer
+            .meta()
+            .with(|c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
+                     VALUES(x'00112233445566778899aabbccddeeff', ?1, 0, 0)",
+                    rusqlite::params![[1u8; 16].as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let m = Maintainer::start(
+            layer,
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            Arc::new(Tasks::default()),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                reclaim_every: Duration::from_millis(20),
+                stop_timeout: Duration::from_millis(300),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        // 巡视照常：另一个存储位置丢了、又接回来，都看得到。
+        // 第一个卡着三个调用：读身份标记、查空间、回收的删除。
+        controls[0].wait_held(3);
+        controls[1].set_offline(true);
+        wait_for("第二个判定离线", || {
+            managed[1].health().offline_for().is_some()
+        });
+        controls[1].set_offline(false);
+        wait_for("第二个又能访问了", || {
+            managed[1].health().reachable()
+        });
+        let started = Instant::now();
+        assert!(!m.stop(), "回收的线程还卡着");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        for op in [Op::Put, Op::Get, Op::Delete, Op::Stat, Op::Identity] {
+            controls[0].release(op);
+        }
     }
 
     #[test]
@@ -1267,6 +1362,7 @@ mod tests {
                 reclaim_every: Duration::from_secs(3600),
                 periodic_poll: Duration::from_millis(10),
                 periodic_gap: Duration::from_secs(3600),
+                ..Default::default()
             },
             |_| {},
         );

@@ -608,12 +608,24 @@ pub struct LiveLocations {
     managed: std::sync::RwLock<Vec<(LocationId, Arc<ManagedStore>)>>,
     /// 没能接入的存储位置和原因。
     problems: std::sync::Mutex<Vec<(LocationId, String)>>,
-    /// 接入、上线和放开下线的存储位置一个一个来：同一个存储位置不会同时被接入两次，
-    /// 刚上线的也不会被放开。
-    attaching: std::sync::Mutex<()>,
+    /// 正在接入、上线或放开的存储位置：同一个存储位置不会同时被接入两次，刚上线的也不会被
+    /// 放开。各记各的，接入时访问驱动不拿着任何锁：一个卡住了不耽误别的。
+    busy: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
     /// 记录和文件系统级的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
+}
+
+/// 占着一个存储位置：放开之前别人不能接入、上线或放开它。
+struct Claim<'a> {
+    live: &'a LiveLocations,
+    id: LocationId,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.live.busy.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl LiveLocations {
@@ -631,10 +643,17 @@ impl LiveLocations {
             meta,
             managed: std::sync::RwLock::new(attached.managed.clone()),
             problems: std::sync::Mutex::new(problems),
-            attaching: std::sync::Mutex::new(()),
+            busy: std::sync::Mutex::default(),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
         }
+    }
+
+    /// 占住一个存储位置；正有人在接入、上线或放开它时返回 `None`，不等。
+    fn claim(&self, id: LocationId) -> Option<Claim<'_>> {
+        // 占不到时不能造出 `Claim`：丢弃它会放开别人占着的。
+        let free = self.busy.lock().unwrap().insert(id);
+        free.then(|| Claim { live: self, id })
     }
 
     pub fn health_of(&self, id: LocationId) -> Option<Arc<Health>> {
@@ -668,7 +687,9 @@ impl LiveLocations {
             .into_iter()
             .find(|r| r.name == name)
             .ok_or_else(|| format!("没有叫 {name} 的存储位置"))?;
-        let _guard = self.attaching.lock().unwrap();
+        let _claim = self
+            .claim(rec.id)
+            .ok_or_else(|| format!("存储位置 {name} 正在接入，还没有结束"))?;
         if self.health_of(rec.id).is_some() {
             return Ok(());
         }
@@ -697,8 +718,17 @@ impl LiveLocations {
     /// 不受影响，它们结束后驱动实例随之释放。
     pub fn detach(&self, layer: &crate::data::DataLayer, id: LocationId) {
         layer.detach(id);
-        self.managed.write().unwrap().retain(|(i, _)| *i != id);
+        let mut gone = Vec::new();
+        self.managed.write().unwrap().retain(|(i, m)| {
+            let keep = *i != id;
+            if !keep {
+                gone.push(m.clone());
+            }
+            keep
+        });
         self.invalidate();
+        // 最后一个句柄放开时驱动会关掉锁文件，卡住的文件系统上这一步也可能不返回：不在这里等。
+        let _ = std::thread::Builder::new().spawn(move || drop(gone));
     }
 
     /// 没能接入的原因（启动时或上线时），之后接入成功就清掉。
@@ -719,14 +749,26 @@ impl LiveLocations {
 
     /// 放开期望状态是下线、却还接入着的存储位置：不再经数据层访问它，进行中的调用结束后
     /// 驱动实例释放（目录上的锁随之放开）。期望状态可能是别的进程改的，所以直接读记录，不用缓存。
+    /// 不访问存储位置，不会卡住。正在上线的跳过，下一次再看。
     pub fn release_taken_offline(&self, layer: &crate::data::DataLayer) {
-        let _guard = self.attaching.lock().unwrap();
-        let Ok(records) = list(&self.meta) else {
-            return;
+        let taken_offline = || {
+            list(&self.meta)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.desired == DesiredState::Offline)
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
         };
-        for r in records {
-            if r.desired == DesiredState::Offline && self.health_of(r.id).is_some() {
-                self.detach(layer, r.id);
+        for id in taken_offline() {
+            if self.health_of(id).is_none() {
+                continue;
+            }
+            let Some(_claim) = self.claim(id) else {
+                continue;
+            };
+            // 占住之后再看一次：刚才可能正好上线完，期望状态已经不是下线了。
+            if taken_offline().contains(&id) {
+                self.detach(layer, id);
             }
         }
     }
@@ -743,11 +785,14 @@ impl LiveLocations {
         drivers: &[Arc<dyn Driver>],
         name: &str,
     ) -> Result<BroughtOnline, OnlineError> {
-        let _guard = self.attaching.lock().unwrap();
+        let id = find_by_name(&self.meta, name).map_err(|e| OnlineError::Failed(e.0))?;
+        let _claim = self.claim(id).ok_or_else(|| {
+            OnlineError::Failed("它正在接入、上线或放开，还没有结束，过一会儿再试".into())
+        })?;
         let records = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
         let rec = records
             .iter()
-            .find(|r| r.name == name)
+            .find(|r| r.id == id)
             .ok_or_else(|| OnlineError::Failed(format!("没有名为 {name} 的存储位置")))?;
         let current = self
             .managed
@@ -1527,6 +1572,58 @@ mod tests {
             r.live.bring_online(&r.layer, &r.drivers, "a"),
             Ok(BroughtOnline::Already)
         );
+    }
+
+    /// 在另一个线程里做 `f`，卡住（5 秒内没做完）就失败。
+    fn finishes<T: Send>(what: &str, f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| {
+            let h = s.spawn(f);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !h.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("卡住了：{what}");
+                    std::process::abort();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            h.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_hung_location_does_not_hold_up_bringing_others_online_or_taking_them_offline() {
+        use crate::storage::memory::Op;
+        let r = rig();
+        for n in ["a", "b"] {
+            set_desired(&r.meta, n, DesiredState::Offline).unwrap();
+        }
+        r.live.release_taken_offline(&r.layer);
+        let a = r.mem.control("a").unwrap();
+        a.hold(Op::Identity);
+        std::thread::scope(|s| {
+            // a 卡在读身份标记里。
+            let hung = s.spawn(|| r.live.bring_online(&r.layer, &r.drivers, "a"));
+            a.wait_held(1);
+            assert_eq!(
+                finishes("上线 b", || r
+                    .live
+                    .bring_online(&r.layer, &r.drivers, "b")),
+                Ok(BroughtOnline::Online(DesiredState::Enabled))
+            );
+            set_desired(&r.meta, "b", DesiredState::Offline).unwrap();
+            finishes("放开 b", || r.live.release_taken_offline(&r.layer));
+            assert!(r.live.health_of(r.id("b")).is_none());
+            // 同一个存储位置再点一次：马上说还没有结束，不排队。
+            let again = finishes("再上线 a", || {
+                r.live.bring_online(&r.layer, &r.drivers, "a")
+            });
+            assert!(again.unwrap_err().to_string().contains("还没有结束"));
+            a.release(Op::Identity);
+            assert_eq!(
+                hung.join().unwrap(),
+                Ok(BroughtOnline::Online(DesiredState::Enabled))
+            );
+        });
     }
 
     #[test]
