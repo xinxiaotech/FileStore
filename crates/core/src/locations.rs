@@ -869,7 +869,7 @@ impl LiveLocations {
         self.put_attached(layer, rec.id, store);
         self.still_wanted(rec.id, false).map(drop).map_err(|e| {
             self.close(layer, rec.id);
-            e.to_string()
+            OnlineError::from(e).to_string()
         })
     }
 
@@ -1120,9 +1120,11 @@ impl LiveLocations {
             .find(|r| r.id == id)
             .ok_or_else(|| OnlineError::Failed("它已经被移除了".into()))?;
         if auto && rec.desired == DesiredState::Offline {
-            return Err(OnlineError::Failed("它的期望状态改成了下线".into()));
+            return Err(OnlineError::Unwanted("它的期望状态改成了下线"));
         }
         let current = self.store_of(rec.id);
+        // 为什么不能用：关掉原来的实例之后靠它记着，没有重新接入成功也还算意外离线的。
+        let mut why = None;
         // 记着在线的也重新读一次标记：盘可能刚被换掉，还没有别的调用发现。
         if rec.desired != DesiredState::Offline
             && let Some(m) = &current
@@ -1135,10 +1137,16 @@ impl LiveLocations {
                         "没能核对它的身份标记（{e}），它的状态没有变，过一会儿再试"
                     )));
                 }
-                Err(_) => {}
+                Err(e) => {
+                    let known = m.health().last_error().filter(|_| !m.health().online());
+                    why = Some(known.map_or_else(|| e.to_string(), |e| e.message));
+                }
             }
         }
         self.close(layer, rec.id);
+        if let Some(why) = why {
+            self.set_problem(rec.id, why);
+        }
         let store = match attach_one(rec, drivers) {
             Ok(s) => s,
             Err(e) => {
@@ -1170,33 +1178,55 @@ impl LiveLocations {
             let _ = store.close();
             return Err(OnlineError::Failed(e.to_string()));
         }
+        let loss = (self.problem_of(id), self.auto.lost_since(id));
         if let Err(e) = self.still_wanted(id, auto) {
             let _ = store.close();
-            return Err(e);
+            self.keep_loss(id, loss, &e);
+            return Err(e.into());
         }
         self.put_attached(layer, id, store);
         match self.still_wanted(id, auto) {
             Ok(desired) => Ok(BroughtOnline::Online(desired)),
             Err(e) => {
                 self.close(layer, id);
-                Err(e)
+                self.keep_loss(id, loss, &e);
+                Err(e.into())
             }
         }
     }
 
+    /// 原来的实例关掉了，却没有接入：还是意外离线的，记着原因和从什么时候起（`loss`），之后照样能
+    /// 自动恢复。用户下线了、移除了它的不算意外离线，不留。
+    fn keep_loss(
+        &self,
+        id: LocationId,
+        loss: (Option<String>, Option<auto_online::Lost>),
+        e: &Stop,
+    ) {
+        let (reason, since) = match e {
+            Stop::User(_) => (None, None),
+            Stop::Paused | Stop::Unknown(_) => loss,
+        };
+        match reason {
+            Some(reason) => self.set_problem(id, reason),
+            None => self.problems.lock().unwrap().retain(|(i, _)| *i != id),
+        }
+        self.auto.set_lost(id, since);
+    }
+
     /// 正在接入的存储位置现在的期望状态；接入期间它被移除了、或者被改成了下线，就不该再接入。
     /// 自动恢复的（`auto`），用户关了这个设置、或者常驻进程要停止了，也不再接入。
-    fn still_wanted(&self, id: LocationId, auto: bool) -> Result<DesiredState, OnlineError> {
-        let now = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
+    fn still_wanted(&self, id: LocationId, auto: bool) -> Result<DesiredState, Stop> {
+        let now = list(&self.meta).map_err(|e| Stop::Unknown(e.0))?;
         match now.iter().find(|r| r.id == id) {
-            Some(r) if r.desired == DesiredState::Offline => Err(OnlineError::Failed(
-                "接入期间它的期望状态改成了下线，没有接入".into(),
-            )),
+            Some(r) if r.desired == DesiredState::Offline => {
+                Err(Stop::User("接入期间它的期望状态改成了下线，没有接入"))
+            }
             Some(r) if auto && !(self.auto.running() && auto_online::may_return(r)) => {
-                Err(OnlineError::Failed("不再自动恢复它，没有接入".into()))
+                Err(Stop::Paused)
             }
             Some(r) => Ok(r.desired),
-            None => Err(OnlineError::Failed("接入期间它被移除了".into())),
+            None => Err(Stop::User("接入期间它被移除了")),
         }
     }
 
@@ -1293,8 +1323,30 @@ pub enum OnlineError {
         /// 配置里的目录（驱动有这一项时）。
         path: Option<String>,
     },
+    /// 接入期间用户改了主意（下线、移除、关了自动恢复），或者在停止了：不是没有成功。
+    Unwanted(&'static str),
     /// 接入不上，或者别的原因。
     Failed(String),
+}
+
+/// 接到一半不再接入的原因。
+enum Stop {
+    /// 用户下线了它，或者移除了它。
+    User(&'static str),
+    /// 不再自动恢复：用户关了这个设置，或者常驻进程要停止了。它仍是意外离线的。
+    Paused,
+    /// 读不出还要不要它。
+    Unknown(String),
+}
+
+impl From<Stop> for OnlineError {
+    fn from(s: Stop) -> Self {
+        match s {
+            Stop::User(m) => Self::Unwanted(m),
+            Stop::Paused => Self::Unwanted("不再自动恢复它，没有接入"),
+            Stop::Unknown(m) => Self::Failed(m),
+        }
+    }
 }
 
 impl fmt::Display for OnlineError {
@@ -1312,6 +1364,7 @@ impl fmt::Display for OnlineError {
                     "身份标记不符：接上的不是这个存储位置（读到的标记是 {found}，这个文件系统里没有它）。接错盘了吗？"
                 ),
             },
+            Self::Unwanted(m) => write!(f, "{m}"),
             Self::Failed(m) => write!(f, "{m}"),
         }
     }

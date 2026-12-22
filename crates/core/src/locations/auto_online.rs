@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{BroughtOnline, LiveLocations, LocationRecord, find_driver, list};
+use super::{BroughtOnline, LiveLocations, LocationRecord, OnlineError, find_driver, list};
 use crate::data::DataLayer;
 use crate::placement::DesiredState;
 use crate::snapshot::readable_time;
@@ -108,6 +108,9 @@ pub(super) fn duration_text(d: Duration) -> String {
     }
 }
 
+/// 不能用了：从什么时候起（毫秒），那时是不是使用中。
+pub(super) type Lost = (u64, bool);
+
 /// 看着的一个存储位置。
 #[derive(Default)]
 struct Track {
@@ -115,8 +118,7 @@ struct Track {
     user_offline: bool,
     /// 看到它在线的时候。
     online_since: Option<Instant>,
-    /// 不能用了：从什么时候起（毫秒），那时是不是使用中。
-    lost: Option<(u64, bool)>,
+    lost: Option<Lost>,
     /// 接连离线了几次（没能恢复的尝试也算），在线够久之后从头数。
     losses: u32,
     /// 又能访问了：从什么时候起一直能访问，和那时起看到的探测次数。
@@ -152,6 +154,17 @@ impl AutoOnline {
         t.lost = None;
         t.reachable = None;
         t.failure = None;
+    }
+
+    /// 不能用了的，从什么时候起。
+    pub(super) fn lost_since(&self, id: LocationId) -> Option<Lost> {
+        let tracks = self.tracks.lock().unwrap();
+        tracks.get(&id).and_then(|t| t.lost)
+    }
+
+    pub(super) fn set_lost(&self, id: LocationId, lost: Option<Lost>) {
+        let mut tracks = self.tracks.lock().unwrap();
+        tracks.entry(id).or_default().lost = lost;
     }
 
     /// 用户要它上线（虽然没有成功）：不再算是用户让它下线的。
@@ -347,10 +360,7 @@ impl LiveLocations {
         drivers: &[Arc<dyn Driver>],
         id: LocationId,
     ) -> Option<AutoEvent> {
-        let lost = {
-            let tracks = self.auto.tracks.lock().unwrap();
-            tracks.get(&id).and_then(|t| t.lost)
-        };
+        let lost = self.auto.lost_since(id);
         // 占不到：用户正在上线或下线它，以那边的为准。
         let result = self
             .claim(id)
@@ -377,6 +387,7 @@ impl LiveLocations {
                     back_ms,
                 })
             }
+            Err(OnlineError::Unwanted(_)) => None,
             Err(_) if !wanted => None,
             Err(e) => {
                 t.losses = t.losses.saturating_add(1);
@@ -491,9 +502,7 @@ impl ObjectStore for MarkerOnly {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        Attached, OnlineError, add, attach_all, set_auto_online, set_desired as desire,
-    };
+    use super::super::{Attached, add, attach_all, set_auto_online, set_desired as desire};
     use super::*;
     use crate::meta::Meta;
     use crate::storage::memory::{Control, MemoryDriver, Op};
@@ -852,43 +861,100 @@ mod tests {
         assert!((20..=35).contains(&took), "{took}");
     }
 
+    /// 丢了又接回来，自动上线卡在 `at` 里的时候做 `change`，再让它做完。返回它报告的事。
+    /// [`Op::Identity`] 在接入里，[`Op::Stat`] 在接入之后、交给数据层之前。
+    fn change_while_coming_back(r: &mut Rig, at: Op, change: fn(&Rig)) -> Option<AutoEvent> {
+        r.lose();
+        r.disk.set_offline(false);
+        let held = r.disk.hold_until_dropped(at);
+        {
+            let mut tracks = r.live.auto.tracks.lock().unwrap();
+            tracks.get_mut(&r.id).unwrap().attempting = true;
+        }
+        let (live, layer, drivers, id) = (r.live.clone(), r.layer.clone(), r.drivers.clone(), r.id);
+        let coming = std::thread::spawn(move || live.come_back(&layer, &drivers, id));
+        r.disk.wait_held(1);
+        // 用户同时点上线：马上告知还没有结束。
+        let e = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
+        assert!(matches!(e, OnlineError::Failed(m) if m.contains("还没有结束")));
+        change(r);
+        drop(held);
+        coming.join().unwrap()
+    }
+
     /// 自动上线卡在接入里的时候，用户（可能是别的进程）下线、关了设置、移除了它，或者常驻进程开始
     /// 停止：以用户的为准，不接入，也不当作没有成功。
     #[test]
     fn what_the_user_does_while_it_is_coming_back_wins() {
         type Change = fn(&Rig);
-        let changes: [Change; 4] = [
+        let gone: [Change; 2] = [
             |r| r.desire(DesiredState::Offline),
-            |r| set_auto_online(&r.meta, "a", false).unwrap(),
             |r| {
                 super::super::remove(&r.meta, "a", true).unwrap();
             },
-            |r| r.live.stop_auto_online(),
         ];
-        for (n, change) in changes.into_iter().enumerate() {
-            let mut r = rig(|_, _| {});
-            r.lose();
-            r.disk.set_offline(false);
-            let held = r.disk.hold_until_dropped(Op::Identity);
-            let events = r.events.clone();
-            {
-                let mut tracks = r.live.auto.tracks.lock().unwrap();
-                tracks.get_mut(&r.id).unwrap().attempting = true;
+        // 这两样改回来之后，它还是意外离线的，照样自动恢复。
+        let paused: [(Change, Change); 2] = [
+            (
+                |r| set_auto_online(&r.meta, "a", false).unwrap(),
+                |r| set_auto_online(&r.meta, "a", true).unwrap(),
+            ),
+            (
+                |r| r.live.stop_auto_online(),
+                |r| r.live.start_auto_online(),
+            ),
+        ];
+        let changes = gone.map(|c| (c, None)).into_iter();
+        let changes = changes.chain(paused.map(|(c, back)| (c, Some(back))));
+        for (n, (change, back)) in changes.enumerate() {
+            for at in [Op::Identity, Op::Stat] {
+                let mut r = rig(|_, _| {});
+                let reported = change_while_coming_back(&mut r, at, change);
+                assert_eq!(reported, None, "第 {n} 种 {at:?}");
+                assert!(!r.online(), "第 {n} 种 {at:?}");
+                r.patrol_for(120);
+                assert!(!r.online(), "第 {n} 种 {at:?}");
+                assert_eq!(r.events(), []);
+                let Some(back) = back else {
+                    assert_eq!(r.live.problem_of(r.id), None, "第 {n} 种 {at:?}");
+                    continue;
+                };
+                let w = r.live.waiting()[0].clone();
+                assert!(w.auto.is_none() && w.reason.is_some(), "{w:?}");
+                back(&r);
+                r.patrol();
+                assert!(r.auto().is_some(), "第 {n} 种 {at:?}");
+                r.seconds_until_online();
+                // 仍记得是使用中离线的，不是没有接入过。
+                assert!(
+                    matches!(
+                        r.events()[..],
+                        [AutoEvent::Back {
+                            was_attached: true,
+                            ..
+                        }]
+                    ),
+                    "第 {n} 种 {at:?}"
+                );
             }
-            let (live, layer, drivers, id) =
-                (r.live.clone(), r.layer.clone(), r.drivers.clone(), r.id);
-            let coming = std::thread::spawn(move || live.come_back(&layer, &drivers, id));
-            r.disk.wait_held(1);
-            // 用户同时点上线：马上告知还没有结束。
-            let e = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
-            assert!(matches!(e, OnlineError::Failed(m) if m.contains("还没有结束")));
-            change(&r);
-            drop(held);
-            assert_eq!(coming.join().unwrap(), None, "第 {n} 种");
-            assert!(!r.online(), "第 {n} 种");
-            r.patrol_for(120);
-            assert!(!r.online(), "第 {n} 种");
-            assert_eq!(*events.lock().unwrap(), []);
+        }
+    }
+
+    /// 自动上线期间元数据库读不出来，不知道还要不要它：不接入，过一会儿再试。
+    #[test]
+    fn a_metadata_error_while_it_is_coming_back_does_not_lose_track_of_it() {
+        for at in [Op::Identity, Op::Stat] {
+            let mut r = rig(|_, _| {});
+            change_while_coming_back(&mut r, at, |r| {
+                let sql = "ALTER TABLE location RENAME TO location_away";
+                r.meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+            });
+            let sql = "ALTER TABLE location_away RENAME TO location";
+            r.meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+            assert!(!r.online());
+            r.patrol();
+            assert!(r.auto().is_some(), "{at:?}");
+            r.seconds_until_online();
         }
     }
 
