@@ -1,6 +1,7 @@
 import { cloud, oldDisk, seagate, ssd, wd8t } from './locations'
 import { REQUIREMENT_DEFS, clauseMatches } from './requirements'
 import type { PickableLocation } from '../views/LocationSelector'
+import { laterText } from '../model/policy'
 import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NamedLocation, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../model/policy'
 
 const GiB = 1024 ** 3
@@ -190,16 +191,16 @@ export const zeroNoCacheNotes: DraftNote[] = [
 ]
 
 /**
- * 原始录像从文件系统级的“保留”（两块盘各一份）改成“只存一份”：不用复制，回收多出的一份。
- * 有一份在离线的 WD-8T 上：每份副本都读得到之前不删多余的，所以不说回收哪一份。
+ * 原始录像从文件系统级的“保留”（两块盘各一份）改成“只存一份”：不用复制，多出一份。
+ * 有一份在离线的 WD-8T 上：每份副本都读得到之前不删多余的，所以现在不回收，另外说以后会回收多少。
  */
 export const preview: PolicyPreview = {
   fileCount: 912,
   copyBytes: 0,
   moves: [],
-  reclaimBytes: 1.2 * 1024 * GiB,
+  reclaimBytes: 0,
   reclaimFrom: [],
-  fewerCopies: '这 912 个文件的持久副本会从 2 份减到 1 份，多出的一份会被回收。外置盘 WD-8T 现在离线，它上线、每份副本都读得到之后才会回收。',
+  later: laterText({ bytes: 1.2 * 1024 * GiB, waiting: ['外置盘 WD-8T'], onHold: false }),
   space: null,
 }
 

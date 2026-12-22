@@ -140,6 +140,19 @@ fn preview_json(p: &Preview) -> String {
             }),
         ),
         (
+            "later",
+            p.later.as_ref().map_or("null".into(), |l| {
+                json::object(&[
+                    ("bytes", l.bytes.to_string()),
+                    (
+                        "waiting",
+                        json::array(l.waiting.iter().map(|n| json::string(n)).collect()),
+                    ),
+                    ("on_hold", l.on_hold.to_string()),
+                ])
+            }),
+        ),
+        (
             "short",
             json::array(
                 p.short

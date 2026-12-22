@@ -1,3 +1,4 @@
+import { size } from '../format'
 import type { Tag } from './tag'
 import type { Duration, SizeValue } from './units'
 
@@ -159,6 +160,8 @@ export interface PolicyPreview {
   reclaimFrom: string[]
   /** 持久副本会变少时的提醒，例如“这 912 个文件的持久副本会从 2 份减到 1 份”；不会变少时没有。 */
   fewerCopies?: string
+  /** 现在先留着、以后才会回收的多余副本（见 laterText），不算在 reclaimBytes 和 fewerCopies 里；没有就不给。 */
+  later?: string
   /** 复制的目标空间够不够；不用复制时为 null。 */
   space: { ok: boolean; text: string } | null
   /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */
@@ -175,4 +178,10 @@ export interface PendingChange {
   title: string
   preview?: PolicyPreview
   error?: string
+}
+
+/** 现在先留着、以后才会回收的多余副本：在等哪些存储位置上线，是不是在等恢复保护结束。 */
+export function laterText(l: { bytes: number; waiting: string[]; onHold: boolean }): string {
+  const until = [...(l.waiting.length > 0 ? [`${l.waiting.join('、')} 上线、每份副本都读得到`] : []), ...(l.onHold ? ['恢复保护结束'] : [])]
+  return `多余的副本里有 ${size(l.bytes)} 现在先留着，等${until.join('、')}之后才会回收。`
 }

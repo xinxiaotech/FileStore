@@ -9,7 +9,7 @@ mod check;
 mod compact;
 mod error;
 mod extents;
-mod forecast;
+pub(crate) mod forecast;
 mod inspect;
 mod quarantine;
 mod reconcile;
@@ -1544,7 +1544,7 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
     Ok(())
 }
 
-fn to16(v: Vec<u8>) -> Result<[u8; 16], DataError> {
+pub(crate) fn to16(v: Vec<u8>) -> Result<[u8; 16], DataError> {
     v.try_into()
         .map_err(|_| DataError::Meta("id 长度不是 16 字节".into()))
 }

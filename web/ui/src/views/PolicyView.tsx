@@ -372,6 +372,7 @@ function PreviewBlock({ preview: v }: { preview?: PolicyPreview }) {
       {v.conflict && <Note kind="warn">{v.conflict}</Note>}
       {v.space && !v.space.ok && <Note kind="bad">{v.space.text}</Note>}
       {v.fewerCopies && <Note kind="warn">{v.fewerCopies}</Note>}
+      {v.later && <Note kind="warn">{v.later}</Note>}
       <div className="grid4">
         <div><div className="muted">受影响的文件</div><div className="big">{v.fileCount.toLocaleString()}</div></div>
         <div>

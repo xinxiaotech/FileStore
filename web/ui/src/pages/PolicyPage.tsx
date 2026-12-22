@@ -8,7 +8,7 @@ import { Overlay } from '../components/Overlay'
 import { size } from '../format'
 import { useLoad } from '../hooks'
 import { DESIRED_LABEL, OBSERVED_LABEL, type LocationInfo } from '../model/location'
-import type { BindingDraft, BindingRow, DraftNote, FsLevelParts, FsLevelSettings, NamedLocation, PendingChange, PolicyParts, PolicyPreview, ReplicaRequirement } from '../model/policy'
+import { laterText, type BindingDraft, type BindingRow, type DraftNote, type FsLevelParts, type FsLevelSettings, type NamedLocation, type PendingChange, type PolicyParts, type PolicyPreview, type ReplicaRequirement } from '../model/policy'
 import { tagsText } from '../model/tag'
 import { durationText, type Duration } from '../model/units'
 import { LoadFailed, Loading } from '../views/parts'
@@ -139,7 +139,8 @@ function toPreview(v: ApiPreview): PolicyPreview {
     moves: v.routes.map((r) => `${r.from ?? '现在读不到的副本'} → ${r.to}（${size(r.bytes)}）`),
     reclaimBytes: v.reclaimBytes,
     reclaimFrom: v.reclaimFrom.map((r) => r.location),
-    fewerCopies: v.fewer ? `这 ${v.fewer.files.toLocaleString()} 个文件的持久副本会从 ${v.fewer.from} 份减到 ${v.fewer.to} 份，多出的会被回收。` : undefined,
+    fewerCopies: v.fewer ? `这 ${v.fewer.files.toLocaleString()} 个文件的持久副本会从 ${v.fewer.from} 份减到 ${v.fewer.to} 份${v.reclaimBytes > 0 ? '，多出的会被回收' : ''}。` : undefined,
+    later: v.later ? laterText(v.later) : undefined,
     space: short.length ? { ok: false, text: `不足 · ${short.join('；')}` } : v.copyBytes ? { ok: true, text: '够' } : null,
     conflict: notes.length ? notes.join(' ') : undefined,
   }

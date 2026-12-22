@@ -79,6 +79,8 @@ export interface ApiPreview {
   reclaimFrom: { location: string; bytes: number }[]
   /** 持久副本会变少的文件数和变化前后的份数；不会变少时为 null。 */
   fewer: { files: number; from: number; to: number } | null
+  /** 现在留着、以后才会回收的多余副本：在等哪些存储位置上线、是不是在等恢复保护结束；没有时为 null。 */
+  later: { bytes: number; waiting: string[]; onHold: boolean } | null
   /** 放不下的存储位置：要放的字节数和现在的余量（不知道时为 null）。 */
   short: { location: string; need: number; room: number | null }[]
   /** 保存后看得出的矛盾，例如保底份数多于预期位置能凑出的。 */

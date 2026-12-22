@@ -1,7 +1,7 @@
 import { get, post } from '../api'
 import { size } from '../format'
 import type { ApplyGroupId, ApplyImpact, ApplyRulesData } from '../model/applyRules'
-import type { NewFileRules } from '../model/policy'
+import { laterText, type NewFileRules } from '../model/policy'
 import type { Tag } from '../model/tag'
 import type { Submitted } from './tasks'
 
@@ -77,6 +77,7 @@ interface ApiPreview {
   routes: { from: string | null; to: string; bytes: number }[]
   reclaimBytes: number
   fewer: { fileCount: number; from: number; to: number } | null
+  later: { bytes: number; waiting: string[]; onHold: boolean } | null
   short: { location: string; need: number; room: number | null }[]
   conflicts: string[]
 }
@@ -106,7 +107,8 @@ export const fileKey = (group: ApplyGroupId, path: string, name: string) => `${g
 
 function toImpact(p: ApiPreview): ApplyImpact {
   const notes = [...p.conflicts]
-  if (p.fewer) notes.unshift(`${p.fewer.fileCount.toLocaleString()} 个文件的持久副本会从 ${p.fewer.from} 份减到 ${p.fewer.to} 份，多出的会被回收。`)
+  if (p.fewer) notes.unshift(`${p.fewer.fileCount.toLocaleString()} 个文件的持久副本会从 ${p.fewer.from} 份减到 ${p.fewer.to} 份${p.reclaimBytes > 0 ? '，多出的会被回收' : ''}。`)
+  if (p.later) notes.push(laterText(p.later))
   for (const s of p.short) notes.push(`${s.location} 要放 ${size(s.need)}，${s.room == null ? '不知道还剩多少' : `只剩 ${size(s.room)}`}。`)
   return {
     files: p.fileCount,

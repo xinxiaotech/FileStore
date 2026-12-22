@@ -5,10 +5,13 @@
 //! 判断，预览因此说得出调和真会移除哪些副本。要读存储位置才知道的条件（复制是否成功等）
 //! 由调和器在这些判断之后另外核对，只会让移除更少。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{ObjectReplicas, Replica};
-use crate::placement::{DesiredState, LocationInfo, MinCopies, Plan, Selector, fallback_targets};
+use crate::placement::{
+    DesiredState, LocationInfo, MinCopies, Plan, Policy, Selector, fallback_targets, needing_room,
+    plan_avoiding,
+};
 use crate::storage::LocationId;
 
 /// 一份多余的副本这次调和怎么处理。
@@ -30,6 +33,11 @@ impl ObjectReplicas {
             .filter(|r| !r.cache)
             .map(|r| r.loc)
             .collect()
+    }
+
+    /// 有没有算数的副本在 `loc` 上。
+    fn has(&self, loc: LocationId) -> bool {
+        self.counted.iter().any(|r| r.loc == loc)
     }
 
     /// 去掉 `loc` 上那份之后，剩下的副本按计数键算是几份；`fallback` 为假时不含备用副本。
@@ -159,6 +167,115 @@ impl ObjectReplicas {
             .chain(self.counted.iter().map(|r| r.loc))
             .collect();
         fallback_targets(selector, min, view, &staying, &exclude, min.required())
+    }
+}
+
+/// 现在调和一个 object，会做什么。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Forecast {
+    /// 往哪些存储位置复制（包括备用存储位置），不含把已有的缓存副本直接转成持久副本的。
+    pub copy: Vec<LocationId>,
+    /// 从哪些存储位置移除。
+    pub remove: Vec<LocationId>,
+    /// 做完之后留下的副本在哪里：持久副本、备用副本，和这次为保底份数转成缓存副本留下的。
+    /// 别的缓存副本会过期，不算。
+    pub remain: BTreeSet<LocationId>,
+}
+
+/// 预测现在调和这个 object 会做什么，不改变任何状态。
+///
+/// 策略、备用存储位置（`fallback`）和存储位置视图（`view`，用 [`RoomViews`] 按这个 object 的大小给出）
+/// 都可以是假设的。`on_hold` 是恢复保护期间，不移除任何副本。假定读写存储位置都成功；
+/// 一份读得到的副本都没有时复制不成，随之也不移除。正在后台写的副本不知道，当作没有。
+pub(crate) fn forecast(
+    policy: &Policy,
+    fallback: Option<&Selector>,
+    view: &[LocationInfo],
+    replicas: &ObjectReplicas,
+    on_hold: bool,
+) -> Forecast {
+    let min = &policy.min_copies;
+    let plan = plan_avoiding(policy, view, &replicas.durable(), &replicas.quarantined);
+    let readable = replicas
+        .counted
+        .iter()
+        .any(|r| view.iter().any(|l| l.id == r.loc && l.available()));
+    let mut out = Forecast::default();
+    let mut after = replicas.clone();
+    let mut place = |after: &mut ObjectReplicas, loc: LocationId, fallback: bool| {
+        out.copy.push(loc);
+        if readable {
+            after.counted.push(Replica {
+                loc,
+                cache: fallback,
+                fallback,
+                held: false,
+            });
+        }
+    };
+    for &loc in &plan.add {
+        match after.counted.iter_mut().find(|r| r.loc == loc) {
+            Some(r) => (r.cache, r.fallback) = (false, false),
+            None => place(&mut after, loc, false),
+        }
+    }
+    if let Some(selector) = fallback {
+        let settled = plan.unavailable() == 0 && plan.add.iter().all(|l| after.has(*l));
+        for loc in after.fallback_picks(selector, min, view, settled) {
+            place(&mut after, loc, true);
+        }
+    }
+    let all_copied = out.copy.iter().all(|l| after.has(*l));
+    if all_copied && !on_hold {
+        out.remove = after
+            .removals(&plan, min, view)
+            .into_iter()
+            .filter(|(_, fate)| *fate == Fate::Remove)
+            .map(|(loc, _)| loc)
+            .collect();
+    }
+    out.remain = after
+        .counted
+        .iter()
+        .filter(|r| (!r.cache || r.fallback) && !out.remove.contains(&r.loc))
+        .map(|r| r.loc)
+        .collect();
+    out
+}
+
+/// 放不同大小的 object 时用的存储位置视图（见 [`needing_room`]）：放下之后会低于保留空间的
+/// 存储位置算没有空间。各存储位置放不放得下都一样的大小共用一份。
+pub(crate) struct RoomViews<'a> {
+    base: &'a [LocationInfo],
+    made: BTreeMap<Vec<bool>, Vec<LocationInfo>>,
+}
+
+impl<'a> RoomViews<'a> {
+    pub(crate) fn new(base: &'a [LocationInfo]) -> Self {
+        Self {
+            base,
+            made: BTreeMap::new(),
+        }
+    }
+
+    /// 各存储位置放不放得下这么大的 object。
+    fn fits(&self, size: u64) -> Vec<bool> {
+        let least = |l: &LocationInfo| l.reserve.saturating_add(size.saturating_sub(1));
+        self.base
+            .iter()
+            .map(|l| l.free.is_none_or(|f| f > least(l)))
+            .collect()
+    }
+
+    /// 有没有还没触到保留空间、但放不下这么大的 object 的存储位置。
+    pub(crate) fn tight(&self, size: u64) -> bool {
+        self.fits(size) != self.fits(0)
+    }
+
+    pub(crate) fn get(&mut self, size: u64) -> &[LocationInfo] {
+        self.made
+            .entry(self.fits(size))
+            .or_insert_with(|| needing_room(self.base, size, |_| 0))
     }
 }
 

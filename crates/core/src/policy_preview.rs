@@ -1,21 +1,22 @@
 //! 改动放置设置之前的预览：哪些文件的策略会变，调和之后预计要复制、回收多少数据，从哪里到
 //! 哪里，目标空间够不够，持久副本会不会变少，新的设置有什么矛盾。
 //!
-//! 按现在的副本和存储位置，对策略变了的文件的每个 object 分别按改动前后的策略规划一次，只算
-//! 两次规划的差别：改动前就该做、还没做完的事不算在这次改动上。是估计：调和时存储位置的状态
-//! 可能已经不同，保底份数不够时多余的副本也会先留着。
+//! 按现在的副本和存储位置，对策略变了的文件的每个 object 分别按改动前后的设置预测现在调和会做
+//! 什么（和调和器同一套判断，见 [`crate::data::forecast`]），只算两次预测的差别：改动前就该做、
+//! 还没做完的事不算在这次改动上；改动前因为要求凑不满而留着、改动后会被移除的副本算在内。
+//! 现在因为有存储位置读不到、恢复保护还没结束而留着、以后才移除的副本另外说（[`Later`]）。
+//! 是估计：调和时存储位置的状态可能已经不同。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::params;
 
-use crate::data::{BlobId, DataError};
+use crate::data::forecast::{Forecast, RoomViews, forecast};
+use crate::data::{BlobId, DataError, replicas_of};
 use crate::meta::Meta;
-use crate::placement::{
-    DesiredState, LocationInfo, ObservedState, Policy, Selector, Tags, plan_avoiding,
-};
+use crate::placement::{DesiredState, LocationInfo, ObservedState, Policy, Selector, Tags};
 use crate::policy_store::{self, ConfigChange, PolicyConfig};
-use crate::storage::LocationId;
+use crate::storage::{LocationId, ObjectId};
 
 /// 一条复制路线：从哪个存储位置（没有可读的持久副本时为空）复制到哪个，多少字节。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +34,21 @@ pub struct Short {
     pub room: Option<u64>,
 }
 
-/// 持久副本会变少的文件：多少个，以及按预期位置的份数从几份到几份（各文件不同时取最常见的）。
+/// 持久副本会变少的文件：多少个，以及调和之后真正留下的份数从几份到几份（各文件不同时取最
+/// 常见的）。为保底份数留下的、放在备用存储位置上的也算留下的。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fewer {
     pub files: usize,
     pub from: usize,
     pub to: usize,
+}
+
+/// 现在留着、以后才会移除的多余副本：多少字节，在等哪些存储位置上线、是不是在等恢复保护结束。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Later {
+    pub bytes: u64,
+    pub waiting: Vec<String>,
+    pub on_hold: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +64,8 @@ pub struct Preview {
     /// 回收的副本在哪些存储位置上，各多少字节。
     pub reclaim_from: Vec<(String, u64)>,
     pub fewer: Option<Fewer>,
+    /// 不在 `reclaim_bytes` 和 `fewer` 里。
+    pub later: Option<Later>,
     /// 空的是够（或者不用复制）。
     pub short: Vec<Short>,
     /// 新的设置下能看出的矛盾（每条一句话，去重）。
@@ -111,6 +123,20 @@ impl Preview {
                 f.files, f.from, f.to
             ));
         }
+        if let Some(l) = &self.later {
+            let mut until = Vec::new();
+            if !l.waiting.is_empty() {
+                until.push(format!("{} 上线", l.waiting.join("、")));
+            }
+            if l.on_hold {
+                until.push("恢复保护结束".into());
+            }
+            out.push(format!(
+                "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
+                l.bytes,
+                until.join("、")
+            ));
+        }
         for s in &self.short {
             out.push(match s.room {
                 Some(room) => format!(
@@ -148,6 +174,7 @@ pub fn preview(
     before: &PolicyConfig,
     after: &PolicyConfig,
 ) -> Result<Preview, DataError> {
+    let old_fallback = policy_store::fallback(meta)?;
     meta.with(|c| {
         policy_store::check_named_exist(c, before, after)?;
         if let Some(sel) = fallback {
@@ -219,7 +246,15 @@ pub fn preview(
                 changed.push((blob, ino.is_some(), old, new));
             }
         }
-        let (mut out, mut new_policies) = estimate(c, locations, &changed)?;
+        let old = Situation {
+            locations,
+            fallback: old_fallback.as_ref(),
+        };
+        let new = Situation {
+            locations,
+            fallback,
+        };
+        let (mut out, mut new_policies) = estimate(c, &old, &new, &changed)?;
         out.files = files;
         // 文件系统级设置总在用（没有标签的文件、没有文件的 blob），它的矛盾也列出。
         let fs_level = after.fs_level_policy()?;
@@ -280,13 +315,50 @@ pub fn unwritable_named(
         .collect()
 }
 
-/// 一批策略变了的 blob（blob，有没有文件，之前的策略，之后的策略）调和之后预计的复制、回收、
-/// 去向、空间和持久副本的变化；还返回出现过的新策略（去重），给 [`conflicts`] 用。
-fn estimate(
+/// 同样的存储位置，离线、下线的都读得到之后的视图。下线的当作只读：读得到，但不往那里放。
+fn reachable(locations: &[LocationInfo]) -> Vec<LocationInfo> {
+    locations
+        .iter()
+        .cloned()
+        .map(|mut l| {
+            l.observed = ObservedState::Online;
+            if l.desired == DesiredState::Offline {
+                l.desired = DesiredState::ReadOnly;
+            }
+            l
+        })
+        .collect()
+}
+
+/// 预测时假定的情形：存储位置视图和备用存储位置。策略按 blob 另给。
+#[derive(Clone, Copy)]
+pub(crate) struct Situation<'a> {
+    pub locations: &'a [LocationInfo],
+    pub fallback: Option<&'a Selector>,
+}
+
+/// 一批 blob（blob，有没有文件，之前的策略，之后的策略）从情形 `before` 变成 `after`，调和之后
+/// 预计的复制、回收、去向、空间和持久副本的变化；还返回出现过的新策略（去重），给
+/// [`conflicts`] 用。
+pub(crate) fn estimate(
     c: &rusqlite::Connection,
-    locations: &[LocationInfo],
+    before: &Situation<'_>,
+    after: &Situation<'_>,
     changed: &[(BlobId, bool, Policy, Policy)],
 ) -> Result<(Preview, Vec<Policy>), DataError> {
+    let on_hold = crate::recovery::on_hold(c)?;
+    let locations = after.locations;
+    let mut now = (
+        RoomViews::new(before.locations),
+        RoomViews::new(after.locations),
+    );
+    // 都读得到、恢复保护也结束了的情形：和现在的差别是现在留着、以后才移除的。
+    let reached = (reachable(before.locations), reachable(after.locations));
+    let mut later = (RoomViews::new(&reached.0), RoomViews::new(&reached.1));
+    let may_wait =
+        on_hold || (&reached.0[..], &reached.1[..]) != (before.locations, after.locations);
+    let mut later_bytes = 0;
+    let mut waiting: BTreeSet<LocationId> = BTreeSet::new();
     let names: HashMap<LocationId, &str> =
         locations.iter().map(|l| (l.id, l.name.as_str())).collect();
     let name = |id: &LocationId| {
@@ -306,10 +378,6 @@ fn estimate(
         "SELECT DISTINCT s.object_id, o.stored_size FROM slice s
          JOIN object o ON o.object_id=s.object_id WHERE s.blob_id=?1",
     )?;
-    let mut replicas = c.prepare(
-        "SELECT location_id, expire_at IS NULL, quarantined_at IS NOT NULL FROM replica
-         WHERE object_id=?1",
-    )?;
     for (blob, has_file, old, new) in changed {
         let (blob, old, new) = (*blob, old.clone(), new.clone());
         if !has_file {
@@ -324,47 +392,67 @@ fn estimate(
         let mut worst: Option<(usize, usize)> = None;
         for (object, size) in list {
             let size = size.max(0) as u64;
-            let mut durable = Vec::new();
-            let mut avoid = BTreeSet::new();
-            let rows = replicas.query_map(params![object], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, bool>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (loc, is_durable, quarantined) = row?;
-                let loc = LocationId(
-                    loc.try_into()
-                        .map_err(|_| DataError::Meta("存储位置 id 长度不对".into()))?,
-                );
-                if quarantined {
-                    avoid.insert(loc);
-                } else if is_durable {
-                    durable.push(loc);
-                }
-            }
+            let object = ObjectId(crate::data::to16(object)?);
+            let replicas = replicas_of(c, object)?;
+            let predict = |views: &mut (RoomViews<'_>, RoomViews<'_>), size, on_hold| {
+                (
+                    forecast(&old, before.fallback, views.0.get(size), &replicas, on_hold),
+                    forecast(&new, after.fallback, views.1.get(size), &replicas, on_hold),
+                )
+            };
+            let new_in = |(old, new): &(Forecast, Forecast)| -> Vec<LocationId> {
+                let more = new.copy.iter().filter(|l| !old.copy.contains(l));
+                more.copied().collect()
+            };
+            let both = predict(&mut now, size, on_hold);
+            let mut durable = replicas.durable();
             durable.sort();
-            let p_old = plan_avoiding(&old, locations, &durable, &avoid);
-            let p_new = plan_avoiding(&new, locations, &durable, &avoid);
             let from = durable
                 .iter()
                 .find(|l| locations.iter().any(|x| x.id == **l && x.available()))
                 .copied();
-            for to in p_new.add.iter().filter(|l| !p_old.add.contains(l)) {
-                *routes.entry((from, *to)).or_default() += size;
-                *need.entry(*to).or_default() += size;
+            let copied = new_in(&both);
+            for &to in &copied {
+                *routes.entry((from, to)).or_default() += size;
                 out.copy_bytes += size;
             }
-            // 要的份数现在就能分配满才移除多余的副本（和调和一样）：目标还不能写时先留着。
-            let removable = p_new.surplus.iter().filter(|_| p_new.full());
-            for l in removable.filter(|l| !p_old.surplus.contains(l)) {
+            // 目标还有空间、只是放不下这一个 object 时调和不往那里放，也要说空间不够：要放多少按
+            // 不看 object 大小的规划算。
+            let wanted = if now.0.tight(size) || now.1.tight(size) {
+                new_in(&predict(&mut now, 0, on_hold))
+            } else {
+                copied
+            };
+            for to in wanted {
+                *need.entry(to).or_default() += size;
+            }
+            if may_wait {
+                let (old, new) = predict(&mut later, size, false);
+                let kept = new
+                    .remove
+                    .iter()
+                    .filter(|l| !old.remove.contains(l) && !both.1.remove.contains(l))
+                    .count() as u64;
+                if kept > 0 {
+                    later_bytes += kept * size;
+                    // 有这个 object 的副本、或者要往那里复制，现在却读不到的。
+                    let involved = |id: &LocationId| {
+                        replicas.counted.iter().any(|r| r.loc == *id) || new.copy.contains(id)
+                    };
+                    waiting.extend(
+                        locations
+                            .iter()
+                            .filter(|l| !l.available() && involved(&l.id))
+                            .map(|l| l.id),
+                    );
+                }
+            }
+            let (old, new) = both;
+            for l in new.remove.iter().filter(|l| !old.remove.contains(l)) {
                 *reclaim.entry(*l).or_default() += size;
                 out.reclaim_bytes += size;
             }
-            let count = |p: &crate::placement::Plan| p.assigned.iter().map(Vec::len).sum();
-            let (a, b): (usize, usize) = (count(&p_old), count(&p_new));
+            let (a, b) = (old.remain.len(), new.remain.len());
             if b < a && worst.is_none_or(|(x, y)| x - y < a - b) {
                 worst = Some((a, b));
             }
@@ -384,6 +472,13 @@ fn estimate(
         })
         .collect();
     out.reclaim_from = reclaim.into_iter().map(|(l, b)| (name(&l), b)).collect();
+    if later_bytes > 0 {
+        out.later = Some(Later {
+            bytes: later_bytes,
+            waiting: waiting.iter().map(&name).collect(),
+            on_hold,
+        });
+    }
     let total: usize = fewer.values().sum();
     if let Some(((from, to), _)) = fewer.iter().max_by_key(|(_, n)| **n) {
         out.fewer = Some(Fewer {
@@ -469,7 +564,12 @@ pub fn preview_tag_changes(
         }
     }
     meta.with(|c| {
-        let (mut out, policies) = estimate(c, locations, &changed)?;
+        // 设置和存储位置都不变，变的是文件的标签。
+        let now = Situation {
+            locations,
+            fallback,
+        };
+        let (mut out, policies) = estimate(c, &now, &now, &changed)?;
         out.files = count;
         conflicts(&mut out, &policies, locations, fallback);
         Ok(out)

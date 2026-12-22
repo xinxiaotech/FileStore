@@ -431,6 +431,11 @@ fn preview_and_commit_with(
     if unknown && shown.copy_bytes > 0 {
         println!("  目标空间够不够：命令行不接入存储位置，看不出来（网页界面的预览会算）");
     }
+    if shown.reclaim_bytes > 0 || shown.fewer.is_some() {
+        println!(
+            "  上面按存储位置都接入、在线算；分到的副本里有读不到的时，多余的副本先留着，等它上线再移除"
+        );
+    }
     // 预览把存储位置都当作能写；用户设成只读、下线的看得出来，点名了要说。在不在线看不出来。
     let known: Vec<LocationInfo> = view
         .into_iter()
