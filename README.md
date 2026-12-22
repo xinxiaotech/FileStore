@@ -113,6 +113,8 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 元数据库丢了（盘坏了、误删了）或者损坏了时，从存储位置里的快照恢复：
 
+先看 `serve` 或 `mount` 是不是还在运行：如果是在它运行时误删了 `fs.db`，它还拿着完整的元数据库，**先不要停止它**，用 `filestore metadata backup <别处的新文件>` 经它保存一份（网页的设置页也行），这样什么都不丢；保存好再停止它，按第 0 步挪开旁边留下的文件，用 `filestore metadata restore <那个文件>` 恢复，接着做第 5 步。否则：
+
 0. 停掉 `serve` 和 `mount`。原来的元数据库不要删，连同它旁边的文件一起挪到别的目录里留着：`fs.db`（如果还在）、`fs.db-wal`、`fs.db-shm`、`fs.db-journal`（有哪个挪哪个，名字不要改）。WAL 里可能有快照还没有的最新改动；它们留在原处时恢复会拒绝，因为它们会弄坏新的元数据库。`filestore metadata path` 显示元数据库的路径。
 1. 接上存储位置的盘，找到它们的目录（目录里有 `.location` 和 `metadata/`）。把能接上的都接上、都用 `--from` 给出：有一个放着快照的就能恢复，但很久没接的盘上只有旧的快照，用它恢复会丢掉更多。
 2. 先列出找到的快照：`filestore metadata recover --from /mnt/disk1 --from /mnt/disk2 --list`。目录里有几个文件系统的快照时，记下要恢复的那个文件系统 id。

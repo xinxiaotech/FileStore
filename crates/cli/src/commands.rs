@@ -33,7 +33,11 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                     | MaintainCommand::Reclaim { .. }
                     | MaintainCommand::Compact { .. }
             )
-            | Command::Metadata(MetadataCommand::Snapshot { .. } | MetadataCommand::Snapshots)
+            | Command::Metadata(
+                MetadataCommand::Backup { .. }
+                    | MetadataCommand::Snapshot { .. }
+                    | MetadataCommand::Snapshots
+            )
     ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
@@ -545,14 +549,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
         }
         MetadataCommand::Backup { dest } => {
             let meta = open_meta(db, true)?;
-            meta.backup_to(&dest).map_err(|e| e.to_string())?;
-            // 记下这次备份，界面据此提醒多久没备份了。这一行只是给人看的记录，常驻进程不缓存它，
-            // 所以它运行着时也直接写；写不进去不算备份失败。
-            let _ = meta.record_backup(SystemClock.now().0, &dest.display().to_string());
-            println!(
-                "已把元数据库备份到 {}（只有文件名、目录和存储位置记录，不含文件内容）",
-                dest.display()
-            );
+            backup(&meta, &dest, &mut std::io::stdout().lock())?;
         }
         MetadataCommand::Restore { source } => {
             let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
@@ -720,11 +717,32 @@ pub(crate) fn print_snapshots(
     Ok(())
 }
 
+/// `metadata backup`：有常驻进程时由它执行，没有时在命令里直接做。
+pub(crate) fn backup(
+    meta: &Meta,
+    dest: &std::path::Path,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    meta.backup_to(dest).map_err(|e| e.to_string())?;
+    // 记下这次备份，界面据此提醒多久没备份了。只是给人看的记录，写不进去不算备份失败。
+    let _ = meta.record_backup(SystemClock.now().0, &dest.display().to_string());
+    writeln!(
+        out,
+        "已把元数据库备份到 {}（只有文件名、目录和存储位置记录，不含文件内容）",
+        dest.display()
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// 恢复成 `target` 期间持有常驻进程的锁：没有别的进程在用这个路径（文件被删掉了、常驻进程还
 /// 开着它的也算），恢复期间也起不来。什么也还没写时先确认这里能新建。
 fn lock_for_recovery(target: &std::path::Path) -> Result<DaemonLock, Failure> {
     if target.exists() {
         return Err(format!("{} 已存在，不覆盖", target.display()));
+    }
+    // 先看常驻进程：它还开着的话，旁边的 WAL 也还在用，不能叫用户挪走。
+    if crate::daemon::held(target) {
+        return Err(crate::daemon::still_held(target));
     }
     filestore_core::recovery::refuse_leftovers(target)?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {

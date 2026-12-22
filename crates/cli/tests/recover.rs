@@ -76,6 +76,16 @@ impl Serve {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Serve {
+    /// 像按 Ctrl-C 一样停止。
+    fn interrupt(mut self) {
+        // SAFETY: 只给自己起的、还没有回收的子进程发信号。
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGINT) };
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
 impl Drop for Serve {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -352,4 +362,49 @@ fn recovery_names_what_was_not_given_and_what_it_does_not_know() {
         "{out}"
     );
     assert!(out.contains("d4 没有身份标记"), "{out}");
+}
+
+/// 常驻进程还在运行时元数据库文件被删掉：命令行照样找得到它，说清楚先别停、怎样保存；经它备份、
+/// 取快照都行；从备份恢复之后一点没丢。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_deleted_under_a_running_serve_is_saved_through_it() {
+    let r = Rig::new(1);
+    let s = Serve::start(&r.db);
+    put(&r.db, "/a.txt", b"hello");
+    std::fs::remove_file(&r.db).unwrap();
+    let bak = r.dir.path().join("fs.bak");
+    for args in [
+        vec!["location", "list"],
+        vec!["metadata", "restore", bak.to_str().unwrap()],
+        vec!["fs", "create"],
+        vec!["serve", "--listen", "127.0.0.1:0"],
+    ] {
+        let out = fails(&r.db, &args);
+        assert!(out.contains("先不要停止它"), "{args:?} {out}");
+        assert!(out.contains("metadata backup"), "{args:?} {out}");
+        assert!(!r.db.exists());
+    }
+    let out = text(&r.recover(&[1], &[]));
+    assert!(out.contains("先不要停止它"), "{out}");
+    // 转给它的照常能用。
+    put(&r.db, "/b.txt", b"later");
+    assert_eq!(r.cat("/b.txt"), b"later");
+    let out = ok(&r.db, &["metadata", "snapshot"]);
+    assert!(out.contains("放到了 1 个存储位置"), "{out}");
+    // 相对路径按命令行这一侧的目录算。
+    let o = filestore(&r.db)
+        .args(["metadata", "backup", "fs.bak"])
+        .current_dir(r.dir.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(bak.exists());
+    s.interrupt();
+    for f in ["-wal", "-shm"] {
+        let _ = std::fs::rename(r.beside(f), r.dir.path().join(format!("old{f}")));
+    }
+    ok(&r.db, &["metadata", "restore", bak.to_str().unwrap()]);
+    assert_eq!(r.cat("/b.txt"), b"later");
+    ok(&r.db, &["maintain", "check"]);
 }

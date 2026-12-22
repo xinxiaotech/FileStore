@@ -374,6 +374,22 @@ pub struct Meta {
     conn: Mutex<Connection>,
     /// 元数据库文件的路径；内存里的是 `None`。取快照时另开只读连接要用。
     path: Option<std::path::PathBuf>,
+    /// 打开时路径上的文件是哪一个（见 [`file_id`]）。
+    file: Option<(u64, u64)>,
+}
+
+/// 路径上的文件是哪一个：设备号和 inode 号。Windows 上拿不到，也删不掉正开着的文件。
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 impl Meta {
@@ -403,13 +419,21 @@ impl Meta {
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            file: path.as_deref().and_then(file_id),
             path,
         })
     }
 
+    /// 元数据库的文件已经不在它的路径上了（被删掉、挪走或者换成了别的），数据只剩这个连接还拿着。
+    fn detached(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(|p| !p.exists() || file_id(p) != self.file)
+    }
+
     /// 把元数据库的一致快照写到 `dest`（不能已存在），并做完整性检查。文件里的元数据库另开一个
     /// 只读连接，在一个读事务里整个写出去（`VACUUM INTO`），读写照常进行、不用等它；内存里的
-    /// 只能在写连接上做，期间别的操作等着。失败时删掉写了一半的 `dest`。
+    /// 和文件已经不在原处的只能在写连接上做，期间别的操作等着。失败时删掉写了一半的 `dest`。
     pub fn snapshot_to(&self, dest: &Path) -> Result<(), DataError> {
         if dest.exists() {
             return Err(DataError::Meta(format!(
@@ -422,7 +446,7 @@ impl Meta {
                 .to_str()
                 .ok_or_else(|| DataError::Meta(format!("路径不是 UTF-8：{}", dest.display())))?;
             match &self.path {
-                Some(path) => {
+                Some(path) if !self.detached() => {
                     let c = Connection::open_with_flags(
                         path,
                         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -431,7 +455,7 @@ impl Meta {
                     c.busy_timeout(std::time::Duration::from_secs(30))?;
                     c.execute("VACUUM INTO ?1", [target])?;
                 }
-                None => {
+                _ => {
                     self.with(|c| Ok(c.execute("VACUUM INTO ?1", [target])?))?;
                 }
             }

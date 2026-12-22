@@ -373,6 +373,8 @@ fn snapshots_taken_during_writes_are_consistent() {
                 })
                 .unwrap();
                 n += 1;
+                // 不全速写：库长得太快，取和核对一份就越来越慢，还会写满临时目录。
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
             n
         })

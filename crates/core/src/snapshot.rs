@@ -515,12 +515,20 @@ pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     Ok(Some(next))
 }
 
-/// 取快照的临时文件：放在元数据库旁边（同一个盘，取快照不跨盘）；内存里的元数据库放在系统的
+/// 文件所在的目录。
+fn dir_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// 取快照的临时文件：放在元数据库旁边（同一个盘，取快照不跨盘）；内存里的元数据库、所在的目录
+/// 也不在了的，放在系统的
 /// 临时目录。
 fn temp_file(meta: &Meta) -> TempFile {
     match meta.path() {
-        Some(p) => TempFile::beside(p, "snapshot"),
-        None => TempFile::beside(&std::env::temp_dir().join("filestore"), "snapshot"),
+        Some(p) if dir_of(p).is_dir() => TempFile::beside(p, "snapshot"),
+        _ => TempFile::beside(&std::env::temp_dir().join("filestore"), "snapshot"),
     }
 }
 
@@ -667,11 +675,10 @@ fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String>
 /// 按最小的，和报告可用空间时一样）。查不出来时当作放得下。
 fn room_for_copy(layer: &DataLayer, locations: &[LocationInfo]) -> Result<(), String> {
     let meta = layer.meta();
-    let dir = match meta.path() {
-        Some(p) => p.parent().filter(|d| !d.as_os_str().is_empty()),
-        None => return Ok(()),
+    let Some(path) = meta.path() else {
+        return Ok(());
     };
-    let disk = crate::storage::local::disk_of(dir.unwrap_or(Path::new(".")));
+    let disk = crate::storage::local::disk_of(dir_of(path));
     let (Ok((filesystem, free)), Ok(size)) = (disk, meta.size()) else {
         return Ok(());
     };
