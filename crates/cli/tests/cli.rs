@@ -219,6 +219,28 @@ fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_r
     assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置：spare=y"));
     let out = ok(&db, &["fs", "policy", "--fallback", ""], None);
     assert!(out.contains("备用存储位置：不用"), "{out}");
+    // 只改备用存储位置也先预览；--dry-run 不保存。
+    let out = ok(
+        &db,
+        &["fs", "policy", "--fallback", "spare=y", "--dry-run"],
+        None,
+    );
+    assert!(
+        out.contains("预览（没有保存）") && !out.contains("没有变化"),
+        "{out}"
+    );
+    assert!(ok(&db, &["fs", "policy"], None).contains("备用存储位置：不用"));
+    // 和别的部分一起改时，提示按新的备用存储位置算。
+    let out = ok(
+        &db,
+        &["fs", "policy", "--copies", "2", "--fallback", "spare=typo"],
+        None,
+    );
+    assert!(
+        out.contains("备用存储位置 spare=typo 没有匹配任何存储位置"),
+        "{out}"
+    );
+    assert!(out.contains("备用存储位置：spare=typo"), "{out}");
 }
 
 #[test]

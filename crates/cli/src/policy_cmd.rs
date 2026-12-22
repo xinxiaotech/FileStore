@@ -313,11 +313,26 @@ fn preview_and_commit(
     after: &PolicyConfig,
     dry_run: bool,
 ) -> Result<Option<PolicyConfig>, Failure> {
+    preview_and_commit_with(meta, version, before, after, None, dry_run)
+}
+
+/// 同 [`preview_and_commit`]，`new_fallback` 给了就同时改备用存储位置（空串表示不用）：
+/// 预览里的提示按新的算，和设置一起保存。
+fn preview_and_commit_with(
+    meta: &Meta,
+    version: &str,
+    before: &PolicyConfig,
+    after: &PolicyConfig,
+    new_fallback: Option<&str>,
+    dry_run: bool,
+) -> Result<Option<PolicyConfig>, Failure> {
     after.check().map_err(err)?;
     let view = configured_locations(meta)?;
-    let fallback = policy_store::fallback(meta)
-        .map_err(err)?
-        .and_then(|s| policy_store::parse_selector(&s).ok());
+    let fallback = match new_fallback {
+        Some(v) => Some(v.to_string()).filter(|v| !v.is_empty()),
+        None => policy_store::fallback(meta).map_err(err)?,
+    }
+    .and_then(|s| policy_store::parse_selector(&s).ok());
     let p = policy_preview::preview(
         meta,
         &by_configuration(&view),
@@ -351,7 +366,7 @@ fn preview_and_commit(
     if dry_run {
         return Ok(None);
     }
-    let saved = policy_store::commit(meta, version, after, None).map_err(err)?;
+    let saved = policy_store::commit(meta, version, after, new_fallback).map_err(err)?;
     println!("已保存；常驻进程在运行时会尽快按新的设置调和，没有时下次启动后调和。");
     Ok(Some(saved))
 }
@@ -383,32 +398,29 @@ pub(crate) fn policy(
             Ok::<_, Failure>(v)
         })
         .transpose()?;
-    let previewed = after != before;
-    if previewed {
-        if preview_and_commit(meta, &version, &before, &after, dry_run)?.is_none() {
-            return Ok(());
-        }
-    } else if dry_run {
-        println!("预览（没有保存）：策略没有变化");
+    let current = policy_store::fallback(meta)
+        .map_err(err)?
+        .unwrap_or_default();
+    let fallback = fallback.filter(|v| {
+        policy_store::parse_selector(v).map_or(String::new(), |s| s.to_string()) != current
+    });
+    if after == before && fallback.is_none() {
+        println!("没有变化");
+    } else if preview_and_commit_with(
+        meta,
+        &version,
+        &before,
+        &after,
+        fallback.as_deref(),
+        dry_run,
+    )?
+    .is_none()
+    {
         return Ok(());
-    }
-    if let Some(v) = &fallback {
-        // 备用存储位置不属于策略，单独保存；改了它也要尽快全量调和。
-        let (version, now) = policy_store::snapshot(meta).map_err(err)?;
-        policy_store::commit(meta, &version, &now, Some(v)).map_err(err)?;
     }
     let (_, now) = policy_store::snapshot(meta).map_err(err)?;
     let fb = policy_store::fallback(meta).map_err(err)?;
     print_fs_level(&now, fb.as_deref());
-    let view = configured_locations(meta)?;
-    let selector = fb.and_then(|s| policy_store::parse_selector(&s).ok());
-    let policy = now.fs_level_policy().map_err(err)?;
-    // 改了策略时预览里已经列出了矛盾。
-    if !previewed {
-        for w in policy_store::warnings(&policy, selector.as_ref(), &view) {
-            println!("提示：{}", w.text);
-        }
-    }
     Ok(())
 }
 
