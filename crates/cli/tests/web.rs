@@ -1600,7 +1600,7 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
     // 没在排空：没有这几项。
     assert!(
         loc("d1")
-            .contains("\"drain_fallback\":null,\"protected_count\":null,\"protected_bytes\":null,\"unplaced_count\":null,\"unplaced_bytes\":null"),
+            .contains("\"drain_fallback\":null,\"protected_count\":null,\"protected_bytes\":null,\"unplaced_count\":null,\"unplaced_bytes\":null,\"unreachable_count\":null,\"unreachable_bytes\":null,\"unreachable_at\":null"),
         "{}",
         loc("d1")
     );
@@ -1649,7 +1649,7 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
     }
     assert!(
         loc("d1").contains(
-            "\"protected_count\":0,\"protected_bytes\":0,\"unplaced_count\":1,\"unplaced_bytes\":300"
+            "\"protected_count\":0,\"protected_bytes\":0,\"unplaced_count\":1,\"unplaced_bytes\":300,\"unreachable_count\":0,\"unreachable_bytes\":0,\"unreachable_at\":[]"
         ),
         "{}",
         loc("d1")

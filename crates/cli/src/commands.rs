@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use filestore_core::clock::{Clock, SystemClock};
+use filestore_core::data::DrainWaits;
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::DesiredState;
+use filestore_core::placement::{DesiredState, LocationNames};
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
@@ -370,11 +371,15 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     .layer
                     .protected_on(rec.id)
                     .map_err(|e| e.to_string())?;
-                let unplaced = opened
+                let waits = opened
                     .layer
-                    .unplaced_on(rec.id)
+                    .drain_waits(rec.id)
                     .map_err(|e| e.to_string())?;
-                println!("{}", drain_note(rec.drain_fallback, protected, unplaced));
+                let names = locations::names(&opened.meta).map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    drain_note(rec.drain_fallback, protected, &waits, &names)
+                );
             }
         }
         LocationCommand::Remove { name, force } => {
@@ -514,9 +519,15 @@ fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
 }
 
 /// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，挡着排空
-/// 完成的副本：预期位置放不下的副本，和受保护的缓存副本（保底份数还要它们、别处放不下）。
-/// 两个都是（份数, 字节数）。
-fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -> String {
+/// 完成的副本：预期位置放不下的、等别的存储位置上线的副本，和受保护的缓存副本（保底份数还要
+/// 它们、别处放不下）。`protected` 是（份数, 字节数）。
+fn drain_note(
+    fallback: bool,
+    protected: (usize, u64),
+    waits: &DrainWaits,
+    names: &LocationNames,
+) -> String {
+    let unplaced = waits.unplaced;
     let mut out = if fallback {
         "排空：可以用备用存储位置".to_string()
     } else {
@@ -531,6 +542,19 @@ fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -
         out += &format!(
             "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），{why}。它们留在这里，能放下之前排空不会完成",
             unplaced.0, unplaced.1
+        );
+    }
+    if waits.unreachable.0 > 0 {
+        let at: Vec<String> = waits
+            .unreachable_at
+            .iter()
+            .map(|l| names.show(*l))
+            .collect();
+        out += &format!(
+            "；等存储位置 {} 上线的副本 {}（{} 字节）：策略要的副本里有的在那里，现在读不到；读得到之前这里的先留着，上线之后排空接着进行",
+            at.join("、"),
+            waits.unreachable.0,
+            waits.unreachable.1
         );
     }
     if protected.0 > 0 {

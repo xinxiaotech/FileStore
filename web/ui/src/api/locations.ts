@@ -19,6 +19,10 @@ export interface ApiLocation {
   /** 排空中：这里预期位置放不下的副本的份数和字节数，排空等着它们；不在排空时为 null。 */
   unplacedCount: number | null
   unplacedBytes: number | null
+  /** 排空中：别处的份数够了、但有的在读不到的存储位置上，因此先留着的副本的份数和字节数，和等哪些存储位置上线；不在排空时为 null。 */
+  unreachableCount: number | null
+  unreachableBytes: number | null
+  unreachableAt: string[] | null
   tags: Record<string, string>
   online: boolean
   /** 启动时接入成功了没有；没有接入的当作离线，原因在 error 里。 */
@@ -95,8 +99,10 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
   const draining = l.desired === 'drained' && l.replicaCount > 0
   const protectedCount = l.protectedCount ?? 0
   const unplacedCount = l.unplacedCount ?? 0
+  const unreachableCount = l.unreachableCount ?? 0
   const waiting = [
     unplacedCount > 0 ? `${unplacedCount.toLocaleString()} 份预期位置放不下` : '',
+    unreachableCount > 0 ? `${unreachableCount.toLocaleString()} 份等 ${l.unreachableAt?.join('、')} 上线` : '',
     protectedCount > 0 ? `${protectedCount.toLocaleString()} 份为保底份数留着` : '',
   ].filter(Boolean).join('，')
   return {
@@ -111,6 +117,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     drainFallback: l.drainFallback ?? undefined,
     drainProtected: l.protectedCount == null ? undefined : { count: l.protectedCount, bytes: l.protectedBytes ?? 0 },
     drainUnplaced: l.unplacedCount == null ? undefined : { count: l.unplacedCount, bytes: l.unplacedBytes ?? 0 },
+    drainUnreachable: l.unreachableCount == null ? undefined : { count: l.unreachableCount, bytes: l.unreachableBytes ?? 0, at: l.unreachableAt ?? [] },
     total: l.total,
     free: l.free,
     reserve: l.reserve > 0 ? l.reserve : null,

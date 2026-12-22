@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
-import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskUnplaced, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
+import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
 import { overviewBusy, overviewCalm, overviewFresh } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftFsNamed, requirementNamesRemoved, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
@@ -111,6 +111,7 @@ const stories: Story[] = [
   { id: 'loc-draining', group: '存储位置', title: '排空中', desc: '有进度；可以取消排空。', el: <LocationsStory locations={mixed} first={oldDisk.id} /> },
   { id: 'loc-draining-held', group: '存储位置', title: '排空中（没有允许用备用存储位置）', desc: '排空时没勾“放到备用存储位置”：能搬的都搬走了，保底份数需要、别处放不下的 2,140 份留在这里，进度下面说明原因和怎样让排空完成。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskHeld : l))} first={oldDisk.id} /> },
   { id: 'loc-draining-unplaced', group: '存储位置', title: '排空中（预期位置放不下）', desc: '要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T：能搬的都搬走了，剩下的 1,870 份留在这里，保底份数不缺它们，不放到备用存储位置；进度下面说明原因和怎样让排空接着进行。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskUnplaced : l))} first={oldDisk.id} /> },
+  { id: 'loc-draining-waiting', group: '存储位置', title: '排空中（等别的存储位置上线）', desc: '别处的份数够了，但其中一份在离线的 WD-8T 上：它上线之前这里的 1,870 份先留着，进度里说在等哪个存储位置。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskWaiting : l))} first={oldDisk.id} /> },
   { id: 'loc-drained', group: '存储位置', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
   { id: 'loc-fallback', group: '存储位置', title: '上面有备用副本', desc: '设置了备用存储位置 media=ssd，外置盘 WD-8T 离线这 3 天写入的第二份临时放在内置 SSD 上：详情里写出份数和大小，预期位置补上之后淘汰。没有备用副本的存储位置不显示这一项。', el: <LocationsStory locations={withFallback} first={ssdFallback.id} /> },
   { id: 'loc-cloud', group: '存储位置', title: '需要处理（网盘登录过期）', desc: '网盘自己把定期检查设成了每 90 天（读要花流量）。', el: <LocationsStory locations={mixed} first={cloud.id} /> },

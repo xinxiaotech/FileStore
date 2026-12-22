@@ -50,7 +50,7 @@ pub use quarantine::{
     QuarantineDeleted, QuarantineList, QuarantineReason, QuarantineSelection, QuarantineTotals,
     QuarantinedAt, QuarantinedCopy, Refill,
 };
-pub use reconcile::ReconcileReport;
+pub use reconcile::{DrainWaits, ReconcileReport};
 pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};

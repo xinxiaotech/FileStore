@@ -259,7 +259,7 @@ impl<'a> RoomViews<'a> {
     }
 
     /// 各存储位置放不放得下这么大的 object。
-    fn fits(&self, size: u64) -> Vec<bool> {
+    pub(crate) fn fits(&self, size: u64) -> Vec<bool> {
         let least = |l: &LocationInfo| l.reserve.saturating_add(size.saturating_sub(1));
         self.base
             .iter()

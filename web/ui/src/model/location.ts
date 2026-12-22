@@ -62,6 +62,8 @@ export interface LocationInfo {
   drainProtected?: { count: number; bytes: number }
   /** 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。 */
   drainUnplaced?: { count: number; bytes: number }
+  /** 排空中：别处的份数够了、但有的在读不到的存储位置（at，名字）上，因此先留在这里的副本，排空等它们上线。不在排空时不给。 */
+  drainUnreachable?: { count: number; bytes: number; at: string[] }
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
   total: number | null
@@ -224,6 +226,13 @@ export function drainUnplacedText(l: LocationInfo): string | null {
     ? '这次排空没有允许放到备用存储位置；其中保底份数需要的，取消排空后再排空一次并勾上“保底份数需要、别处放不下的副本放到备用存储位置”，会放到那里。'
     : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者备用存储位置也放不下。'
   return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
+}
+
+/** 排空中有副本在等别的存储位置上线时，说明等哪些、为什么；没有时返回 null。 */
+export function drainUnreachableText(l: LocationInfo): string | null {
+  if (l.desired !== 'drained' || !l.drainUnreachable?.count) return null
+  const { count, bytes, at } = l.drainUnreachable
+  return `${count.toLocaleString()} 份副本（${size(bytes)}）等存储位置 ${at.join('、')} 上线：策略要的副本里有的在那里，现在读不到。读得到之前这里的先留着，上线之后排空接着进行。`
 }
 
 /** 排空中有副本因为保底份数留在这里时，说明为什么、怎样让排空完成；没有时返回 null。 */

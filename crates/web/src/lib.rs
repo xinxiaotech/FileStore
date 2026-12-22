@@ -28,12 +28,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use filestore_core::data::DataLayer;
+use filestore_core::data::{DataLayer, DrainWaits};
 use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
-use filestore_core::placement::{DesiredState, Locations, ObservedState, Tags};
+use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -909,24 +909,23 @@ fn locations_json(svc: &Services) -> String {
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
     let policy = filestore_core::policy_store::config(&svc.meta)
         .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
+    let names: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
         let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
-        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、
-        // 受保护的缓存副本）。
+        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、等
+        // 别的存储位置上线的、受保护的缓存副本）。
         let draining = r.desired == DesiredState::Drained;
-        let waiting = |f: &dyn Fn() -> Result<(usize, u64), _>| {
-            if draining && occ.replica_count > 0 {
-                f().ok()
-            } else if draining {
-                Some((0, 0))
-            } else {
-                None
-            }
+        let empty = occ.replica_count == 0;
+        let (protected, waits) = match (draining, empty) {
+            (false, _) => (None, None),
+            (true, true) => (Some((0, 0)), Some(DrainWaits::default())),
+            (true, false) => (
+                svc.layer.protected_on(r.id).ok(),
+                svc.layer.drain_waits(r.id).ok(),
+            ),
         };
-        let protected = waiting(&|| svc.layer.protected_on(r.id));
-        let unplaced = waiting(&|| svc.layer.unplaced_on(r.id));
         let problem = svc
             .problems
             .iter()
@@ -987,9 +986,32 @@ fn locations_json(svc: &Services) -> String {
             ("protected_bytes", json::opt_u64(protected.map(|p| p.1))),
             (
                 "unplaced_count",
-                json::opt_u64(unplaced.map(|p| p.0 as u64)),
+                json::opt_u64(waits.as_ref().map(|w| w.unplaced.0 as u64)),
             ),
-            ("unplaced_bytes", json::opt_u64(unplaced.map(|p| p.1))),
+            (
+                "unplaced_bytes",
+                json::opt_u64(waits.as_ref().map(|w| w.unplaced.1)),
+            ),
+            // 别处的份数够了，但有的在这几个读不到的存储位置上。
+            (
+                "unreachable_count",
+                json::opt_u64(waits.as_ref().map(|w| w.unreachable.0 as u64)),
+            ),
+            (
+                "unreachable_bytes",
+                json::opt_u64(waits.as_ref().map(|w| w.unreachable.1)),
+            ),
+            (
+                "unreachable_at",
+                waits.as_ref().map_or("null".into(), |w| {
+                    strings(
+                        &w.unreachable_at
+                            .iter()
+                            .map(|l| names.show(*l))
+                            .collect::<Vec<_>>(),
+                    )
+                }),
+            ),
             ("tags", format!("{{{}}}", tags.join(","))),
             // 定期检查：生效的周期（毫秒，0 是不定期检查）、来自哪一层、存储位置自己的设置
             // （没有是 null，跟随文件系统级的）。

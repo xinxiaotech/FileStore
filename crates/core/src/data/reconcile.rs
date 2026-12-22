@@ -18,7 +18,7 @@ use rusqlite::{OptionalExtension, params};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::forecast::Fate;
+use super::forecast::{Fate, RoomViews};
 use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, is_intact, replicas_of, to16, ts};
 use crate::placement::{LocationInfo, MinCopies, Plan, Policy, plan_avoiding};
@@ -565,13 +565,12 @@ impl DataLayer {
 }
 
 impl DataLayer {
-    /// 排空中的存储位置 `loc` 上预期位置放不下的副本的份数和大小：这里的持久副本，它的 object
-    /// 按现在的存储位置视图规划，预期位置的条目凑不满（符合条件的存储位置不够、分散不开、离线
-    /// 或写满）。调和不移除它们（备用副本接下了的除外，那时它已经不在了），排空等着它们。
+    /// 排空中的存储位置 `loc` 上挡着排空完成的持久副本，按原因分开（见 [`DrainWaits`]）。
+    /// 受保护的缓存副本另算（[`DataLayer::protected_on`]）。
     ///
-    /// 和调和用同一个规划、同一个视图（接入了的存储位置），按显示时算，不记下来。
+    /// 和调和用同一个规划、同一个视图，按显示时算，不记下来。备用副本接下了的已经不在了；
     /// 被隔离的副本、没有被引用的 object 不算。
-    pub fn unplaced_on(&self, loc: LocationId) -> Result<(usize, u64), DataError> {
+    pub fn drain_waits(&self, loc: LocationId) -> Result<DrainWaits, DataError> {
         let candidates: Vec<(ObjectId, u64, BlobId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT r.object_id, o.stored_size,
@@ -596,12 +595,13 @@ impl DataLayer {
             Ok(v)
         })?;
         let view = self.view();
+        let mut rooms = RoomViews::new(&view);
         // 很多 object 的策略和副本分布相同：同样的规划只算一次。
         let mut policies: Vec<Policy> = Vec::new();
         let mut policy_of: HashMap<BlobId, usize> = HashMap::new();
-        type Key = (usize, Vec<LocationId>, Vec<LocationId>);
-        let mut plans: HashMap<Key, bool> = HashMap::new();
-        let (mut count, mut bytes) = (0, 0);
+        type Key = (usize, Vec<LocationId>, Vec<LocationId>, Vec<bool>);
+        let mut plans: HashMap<Key, Wait> = HashMap::new();
+        let mut out = DrainWaits::default();
         for (object, size, blob) in candidates {
             let k = match policy_of.get(&blob) {
                 Some(k) => *k,
@@ -620,17 +620,60 @@ impl DataLayer {
             };
             let replicas = self.meta.with(|c| replicas_of(c, object))?;
             let quarantined = &replicas.quarantined;
-            let key = (k, replicas.durable(), quarantined.iter().copied().collect());
-            let full = *plans.entry(key).or_insert_with_key(|(_, existing, _)| {
-                plan_avoiding(&policies[k], &view, existing, quarantined).full()
+            let key = (
+                k,
+                replicas.durable(),
+                quarantined.iter().copied().collect(),
+                rooms.fits(size),
+            );
+            let wait = plans.entry(key).or_insert_with_key(|(_, existing, ..)| {
+                let view = rooms.get(size);
+                let plan = plan_avoiding(&policies[k], view, existing, quarantined);
+                if !plan.full() {
+                    return Wait::Unplaced;
+                }
+                let read = |id: &LocationId| view.iter().any(|l| l.id == *id && l.available());
+                let assigned = plan.assigned.iter().flatten();
+                Wait::Unreachable(
+                    assigned
+                        .filter(|id| existing.contains(id) && !read(id))
+                        .copied()
+                        .collect(),
+                )
             });
-            if !full {
-                count += 1;
-                bytes += size;
+            match wait {
+                Wait::Unplaced => {
+                    out.unplaced.0 += 1;
+                    out.unplaced.1 += size;
+                }
+                Wait::Unreachable(at) if !at.is_empty() => {
+                    out.unreachable.0 += 1;
+                    out.unreachable.1 += size;
+                    out.unreachable_at.extend(at.iter().copied());
+                }
+                Wait::Unreachable(_) => {}
             }
         }
-        Ok((count, bytes))
+        Ok(out)
     }
+}
+
+/// 排空中的存储位置上挡着排空完成的持久副本：份数和字节数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrainWaits {
+    /// 预期位置放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
+    /// 它们。
+    pub unplaced: (usize, u64),
+    /// 条目凑得满，但分到的副本里有的在读不到的存储位置上：每份都读得到之前调和不移除多余的。
+    pub unreachable: (usize, u64),
+    /// `unreachable` 在等的存储位置。
+    pub unreachable_at: BTreeSet<LocationId>,
+}
+
+/// 一份副本为什么还留在排空中的存储位置上。`Unreachable` 里是空的时没有挡着，下次调和就移除。
+enum Wait {
+    Unplaced,
+    Unreachable(Vec<LocationId>),
 }
 
 #[derive(Default)]

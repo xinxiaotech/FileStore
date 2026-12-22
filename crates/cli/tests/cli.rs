@@ -824,6 +824,42 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "keep me");
 }
 
+/// 策略要的副本里有一份在没接上的盘上：排空等它，`location usage` 说等哪个存储位置。
+#[test]
+fn a_drain_names_the_storage_location_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let disk = |i: usize| dir.path().join(format!("disk{i}"));
+    for i in 0..3 {
+        std::fs::create_dir(disk(i)).unwrap();
+        let (name, path) = (format!("d{i}"), format!("path={}", disk(i).display()));
+        let add = ["location", "add", &name, "--driver", "local-dir"];
+        ok(&db, &[&add[..], &["-c", &path]].concat(), None);
+    }
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    ok(&db, &["blob", "write", &id], Some(b"hello"));
+    let on: Vec<usize> = (0..3).filter(|i| count_objects(&disk(*i)) > 0).collect();
+    let (from, away) = (format!("d{}", on[0]), format!("d{}", on[1]));
+    let elsewhere = dir.path().join("away");
+    std::fs::rename(disk(on[1]), &elsewhere).unwrap();
+    let drain = ["location", "set", &from, "--desired", "drained"];
+    ok(&db, &drain, None);
+    ok(&db, &["maintain", "reconcile"], None);
+    let usage = || ok(&db, &["location", "usage", &from], None);
+    let out = usage();
+    assert!(
+        out.contains(&format!("等存储位置 {away} 上线的副本 1（5 字节）"))
+            && !out.contains("预期位置放不下的副本"),
+        "{out}"
+    );
+    std::fs::rename(&elsewhere, disk(on[1])).unwrap();
+    assert!(!usage().contains("上线的副本"));
+    ok(&db, &["maintain", "reconcile"], None);
+    assert!(usage().contains("副本 0，"));
+}
+
 #[test]
 fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     let dir = tempfile::tempdir().unwrap();
