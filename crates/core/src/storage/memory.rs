@@ -139,6 +139,11 @@ impl Control {
         Held(self.clone(), op)
     }
 
+    /// 停在 [`hold`](Self::hold) 上的调用数。
+    pub fn held(&self) -> usize {
+        self.disk.lock().waiting
+    }
+
     /// 等到有 `n` 个调用停在 [`hold`](Self::hold) 上。
     pub fn wait_held(&self, n: usize) {
         while self.disk.lock().waiting < n {

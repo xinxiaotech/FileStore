@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 use filestore_core::clock::SystemClock;
@@ -131,28 +132,44 @@ pub(crate) struct Daemon {
     pub(crate) tasks: Arc<filestore_core::tasks::Tasks>,
     pub(crate) web: Option<filestore_web::Server>,
     pub(crate) live: Arc<LiveLocations>,
+    layer: Arc<filestore_core::data::DataLayer>,
+    /// 停止时：数据都写出去了，剩下的收尾都有时限。
+    stopped: Arc<AtomicBool>,
 }
 
-/// 停止时隔多久看一次是不是只剩卡住的调用；连着这么多次都是、期间也没有别的读写做完，就不再等。
+/// 停止时隔多久看一次是不是只剩卡住的调用；连着这么多次都是、期间也没有任何进展，就不再等。
 const STUCK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const STUCK_TIMES: u32 = 3;
 
 impl Daemon {
-    /// 开始停止之前调用。写出没写完的数据、卸载、等后台的写入都没有时限（盘慢的时候要等它写完），
-    /// 但卡在没有回应的存储位置里的调用可能永远不返回：剩下的都是这样的调用时，说明原因然后退出。
-    pub(crate) fn exit_if_stuck(&self) {
-        let (live, mounts) = (self.live.clone(), self.mounts.clone());
+    /// 开始停止：后台任务（检查、调和、快照……）都要求停下，不再开始新的，然后看着是不是只剩卡住的
+    /// 调用。
+    ///
+    /// 写出没写完的数据、卸载、等后台的写入都没有时限（盘慢的时候要等它写完），但卡在没有回应的
+    /// 存储位置里的调用可能永远不返回：剩下的都是这样的调用时，说明原因和丢了哪些文件的数据，
+    /// 然后退出。
+    fn begin_stop(&self) {
+        self.tasks.cancel_all();
+        self.maintainer.request_stop();
+        let (live, mounts, fs, layer, stopped) = (
+            self.live.clone(),
+            self.mounts.clone(),
+            self.fs.clone(),
+            self.layer.clone(),
+            self.stopped.clone(),
+        );
         std::thread::spawn(move || {
-            let (mut times, mut done) = (0, live.calls_done());
+            let progress = || (live.calls_done(), layer.flush_progress());
+            let (mut times, mut done) = (0, progress());
             loop {
                 std::thread::sleep(STUCK_POLL);
-                // 后台维护可能已经停了：在这里接着核对，没有回应的才会判定离线。
+                // 后台维护停了：在这里接着核对，没有回应的才会判定离线。
                 for m in live.managed() {
                     m.check_in_background();
                 }
                 live.check_released();
                 let stuck = live.stuck();
-                let progressed = std::mem::replace(&mut done, live.calls_done()) != done;
+                let progressed = std::mem::replace(&mut done, progress()) != done;
                 times = if stuck.is_empty() || progressed {
                     0
                 } else {
@@ -161,9 +178,15 @@ impl Daemon {
                 if times < STUCK_TIMES {
                     continue;
                 }
+                // 数据都写出去了、只剩有时限的收尾：不用抢着退出。
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                let lost = lost_text(&fs.unsaved_files());
                 eprintln!(
-                    "存储位置 {} 一直没有回应，不再等它，直接退出。还没写到存储位置上的数据会丢失",
-                    stuck.join("、")
+                    "错误：存储位置 {} 一直没有回应，不再等它，直接退出。{}",
+                    stuck.join("、"),
+                    lost.as_deref().unwrap_or("没有数据因此丢失")
                 );
                 // 还挂着的尽量卸载：进程没了它们就成了断开的挂载点。同样不一直等。
                 let (unmounted, wait) = std::sync::mpsc::channel();
@@ -174,16 +197,21 @@ impl Daemon {
         });
     }
 
-    pub(crate) fn stop(self) {
+    /// 停止。有文件的数据没能写到存储位置上时返回错误，说明是哪些。
+    pub(crate) fn stop(mut self) -> Result<(), Failure> {
+        self.begin_stop();
+        save_all(&self.fs, &self.live);
         self.listener.stop();
         for f in self.mounts.unmount_all() {
             eprintln!("没能卸载 {f}");
         }
-        if let Some(w) = self.web {
+        if let Some(w) = self.web.take() {
             w.stop();
         }
-        // 网页停了，不会再有手动开始的任务。进行中的后台任务（包括手动开始的）都要求停下：
-        // 它们在下一个取消点停下，停下时没有做了一半的事，记成被中断；排着的不再开始。
+        // 上面的停下之前可能又写进了数据。
+        save_all(&self.fs, &self.live);
+        self.stopped.store(true, Ordering::SeqCst);
+        // 停止期间从网页手动开始的任务也要求停下。
         self.tasks.cancel_all();
         if !self.maintainer.stop() {
             eprintln!(
@@ -194,7 +222,27 @@ impl Daemon {
         if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
         }
+        lost_text(&self.fs.unsaved_files()).map_or(Ok(()), Err)
     }
+}
+
+/// 把没写出的数据都写到存储位置上。有存储位置正在确认是不是离线了时，往它的写马上失败：等它
+/// 确认完（几秒到二十几秒），回到在线的再写一次，离线的换别处写。
+fn save_all(fs: &filestore_core::naming::Fs, live: &LiveLocations) {
+    while fs.flush_all() > 0 && live.confirming() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// 停止时有数据没写到存储位置上的文件；没有时是 `None`。
+fn lost_text(files: &[String]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        format!(
+            "{} 个文件有数据没能写到存储位置上，这些数据已经丢失：\n  {}",
+            files.len(),
+            files.join("\n  ")
+        )
+    })
 }
 
 /// 新出现的等着用户上线的存储位置各说一句，又能访问了时再说一句；没有变化的不重复。
@@ -556,6 +604,8 @@ pub(crate) fn start_daemon(
         tasks,
         web,
         live: o.live,
+        layer: o.layer,
+        stopped: Arc::default(),
     })
 }
 

@@ -436,6 +436,17 @@ impl Maintainer {
         }
     }
 
+    /// 不再开始新的任务，进行中的要求停下；不等。之后还要用 [`stop`](Self::stop)。存储位置的定期
+    /// 核对也随之停了，要接着核对的自己做。
+    pub fn request_stop(&self) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.stop = true;
+        for t in st.current.iter().chain(st.checking.iter()) {
+            t.request_cancel();
+        }
+        self.shared.cv.notify_all();
+    }
+
     /// 停止：取消正在做的任务，等各线程结束。有线程一直不结束（卡在没有回应的存储位置里）时
     /// 等满 [`MaintenanceOptions::stop_timeout`] 就不再等，返回假；没做完的下次启动后照常再做。
     pub fn stop(mut self) -> bool {
@@ -444,14 +455,7 @@ impl Maintainer {
 
     fn shutdown(&mut self) -> bool {
         self.tasks.set_requester(None);
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.stop = true;
-            for t in st.current.iter().chain(st.checking.iter()) {
-                t.request_cancel();
-            }
-            self.shared.cv.notify_all();
-        }
+        self.request_stop();
         let joined = self.ticker.is_some();
         let mut left: Vec<_> = [self.ticker.take(), self.checker.take(), self.cacher.take()]
             .into_iter()

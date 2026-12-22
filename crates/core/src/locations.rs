@@ -874,6 +874,11 @@ impl LiveLocations {
         attached + released.iter().map(|(_, m)| m.calls_done()).sum::<u64>()
     }
 
+    /// 有没有接入着的存储位置正在确认是不是离线了：几秒后回到在线，或者判定离线。
+    pub fn confirming(&self) -> bool {
+        self.managed().iter().any(|m| m.health().confirming())
+    }
+
     /// 停止时用：剩下的调用是不是都卡在没有回应的存储位置里（见 [`ManagedStore::stuck`]，放开了的
     /// 也一样看），是就返回它们的名字。别的存储位置上还有调用在做，或者什么调用都没有时是空的。
     pub fn stuck(&self) -> Vec<String> {

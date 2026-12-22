@@ -299,6 +299,22 @@ fn file_tags_are_read_and_written_as_extended_attributes_on_a_mount() {
     let mnt = dir.path().join("mnt");
     std::fs::create_dir(&mnt).unwrap();
     create_fs(&db, &[]);
+    // 没有存储位置的话写下的内容没处放，停止时算丢失、退出码不是 0。
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
     let child = mount(&db, &mnt);
     let f = mnt.join("f");
     std::fs::write(&f, b"hello").unwrap();
@@ -1757,4 +1773,63 @@ fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
     // 勾上要有常驻进程：没有列表，不知道照什么选项挂。
     let (ok, text) = run(&["mounts", "auto", &s(&m1)]);
     assert!(!ok && text.contains("没有运行中的"), "{text}");
+}
+
+/// 停止时有数据写不出去（唯一的存储位置不见了）：退出时说明是哪些文件，退出码不是 0；写出去了的
+/// 不提。
+#[test]
+fn stopping_names_the_files_whose_data_could_not_be_written() {
+    use std::io::{Read, Write};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (disk, mnt) = (dir.path().join("disk"), dir.path().join("mnt"));
+    for d in [&disk, &mnt] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &["--tile-size", "4096"]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    let mut fg = mount(&db, &mnt);
+    std::fs::create_dir(mnt.join("sub")).unwrap();
+    std::fs::write(mnt.join("sub/saved.txt"), b"saved").unwrap();
+    std::fs::rename(&disk, dir.path().join("gone")).unwrap();
+    // 关闭时写不出去，程序当时就知道；数据还留在内存里。
+    let mut f = std::fs::File::create(mnt.join("sub/lost.txt")).unwrap();
+    f.write_all(b"lost").unwrap();
+    assert!(f.sync_all().is_err());
+    drop(f);
+    Command::new("kill")
+        .args(["-INT", &fg.0.id().to_string()])
+        .status()
+        .unwrap();
+    let start = Instant::now();
+    while fg.0.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(60), "没有退出");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut said = String::new();
+    let mut err = fg.0.stderr.take().unwrap();
+    err.read_to_string(&mut said).unwrap();
+    assert!(!fg.0.wait().unwrap().success(), "{said}");
+    assert!(
+        said.contains("1 个文件有数据没能写到存储位置上") && said.contains("  /sub/lost.txt"),
+        "{said}"
+    );
+    assert!(!said.contains("saved.txt"), "{said}");
+    assert!(!is_mounted(&mnt));
 }

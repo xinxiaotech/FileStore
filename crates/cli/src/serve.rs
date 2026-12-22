@@ -73,10 +73,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         }),
     )?;
     let _ = rx.recv();
-    daemon.exit_if_stuck();
-    daemon.fs.flush_all();
-    daemon.stop();
-    Ok(())
+    daemon.stop()
 }
 
 #[cfg(any(
@@ -148,7 +145,7 @@ pub(crate) fn mount(
             .mount_this_run(&mountpoint, &subtree, read_only, allow_other)
     };
     if let Err(e) = mounted {
-        daemon.stop();
+        let _ = daemon.stop();
         return Err(e);
     }
     ctrlc::set_handler(move || {
@@ -169,9 +166,7 @@ pub(crate) fn mount(
             _ => break,
         }
     }
-    daemon.exit_if_stuck();
-    daemon.stop();
-    Ok(())
+    daemon.stop()
 }
 
 #[cfg(not(any(

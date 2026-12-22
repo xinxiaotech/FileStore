@@ -21,8 +21,9 @@ mod writes;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -123,6 +124,12 @@ impl Default for Options {
     }
 }
 
+/// 刷出全部时一开始同时刷出几个 blob，最多加到几个，多久没有进展就加一个。初值，未实测。一个没有
+/// 回应的存储位置里至多卡住它的并发上限那么多，再往后的排着队，判定离线之后马上失败、换地方写。
+const FLUSH_THREADS: usize = 4;
+const FLUSH_THREADS_MAX: usize = 64;
+const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
+
 /// 测试挂钩的类型。
 #[cfg(test)]
 pub(crate) type TestHook = Box<dyn Fn(&DataLayer) + Send>;
@@ -162,6 +169,8 @@ pub struct DataLayer {
     tile_size: u64,
     options: Options,
     blobs: Mutex<HashMap<BlobId, Arc<Blob>>>,
+    /// 见 [`DataLayer::flush_progress`]。
+    flush_progress: AtomicU64,
     /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
     dirty_total: Mutex<u64>,
     dirty_drained: std::sync::Condvar,
@@ -219,6 +228,7 @@ impl DataLayer {
             tile_size,
             options,
             blobs: Mutex::default(),
+            flush_progress: AtomicU64::new(0),
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
@@ -346,11 +356,71 @@ impl DataLayer {
     }
 
     /// 刷出所有有未提交数据的 blob，返回失败的个数。卸载或退出之前调用。
+    ///
+    /// 几个 blob 同时刷出。有的卡在没有回应的存储位置里时不耽误别的：一会儿没有任何进展，就再加一个
+    /// 线程去刷还没轮到的，最多加到 [`FLUSH_THREADS_MAX`] 个。
     pub fn flush_all(&self) -> usize {
-        let ids: Vec<BlobId> = self.blobs.lock().unwrap().keys().copied().collect();
-        ids.into_iter()
-            .filter(|id| !matches!(self.flush(*id), Ok(()) | Err(DataError::BlobNotFound)))
-            .count()
+        let queue = Mutex::new(self.unsaved().into_iter().map(|(id, _)| id));
+        let failed = AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let Some(id) = queue.lock().unwrap().next() else {
+                    return;
+                };
+                self.flush_progress.fetch_add(1, Ordering::Relaxed);
+                if !matches!(self.flush(id), Ok(()) | Err(DataError::BlobNotFound)) {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+                self.flush_progress.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let waiting = || queue.lock().unwrap().len();
+        std::thread::scope(|s| {
+            let start = || std::thread::Builder::new().spawn_scoped(s, work);
+            let mut threads: Vec<_> = (0..waiting().min(FLUSH_THREADS))
+                .map_while(|_| start().ok())
+                .collect();
+            if threads.is_empty() {
+                // 一个线程也起不来：就在这里做。
+                return work();
+            }
+            let mut seen = (self.flush_progress(), Instant::now());
+            while !threads.iter().all(|t| t.is_finished()) {
+                std::thread::sleep(Duration::from_millis(2));
+                let now = self.flush_progress();
+                if now != seen.0 {
+                    seen = (now, Instant::now());
+                } else if seen.1.elapsed() >= FLUSH_STALL
+                    && waiting() > 0
+                    && threads.len() < FLUSH_THREADS_MAX
+                {
+                    threads.extend(start());
+                    seen.1 = Instant::now();
+                }
+            }
+        });
+        failed.into_inner()
+    }
+
+    /// [`flush_all`](Self::flush_all) 开始刷出和刷完了多少次：在变就是还有进展，停止时靠它看出剩下的
+    /// 是不是都卡住了。
+    pub fn flush_progress(&self) -> u64 {
+        self.flush_progress.load(Ordering::Relaxed)
+    }
+
+    /// 还没写到存储位置上的 blob，和各自没写的字节数，按 id 排。
+    pub fn unsaved(&self) -> Vec<(BlobId, u64)> {
+        let all: Vec<(BlobId, Arc<Blob>)> = {
+            let blobs = self.blobs.lock().unwrap();
+            blobs.iter().map(|(id, b)| (*id, b.clone())).collect()
+        };
+        let mut left: Vec<(BlobId, u64)> = all
+            .into_iter()
+            .map(|(id, b)| (id, b.state.lock().unwrap().accounted))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        left.sort();
+        left
     }
 
     /// 删除 blob。之后对它的所有调用返回“不存在”；重复删除返回“不存在”。
