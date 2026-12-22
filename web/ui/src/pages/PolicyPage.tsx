@@ -40,12 +40,29 @@ function summary(p: ApiParts, name: (id: number) => string): PolicyParts {
   return out
 }
 
+/** 按没有转义的逗号分段（`\,` 是逗号本身，`\\` 是反斜杠），和后端的写法一致。 */
+function splitConditions(s: string): string[] {
+  const out: string[] = []
+  let start = 0
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') i++
+    else if (s[i] === ',') {
+      out.push(s.slice(start, i))
+      start = i + 1
+    }
+  }
+  out.push(s.slice(start))
+  return out
+}
+
+const unescape = (s: string) => s.replace(/\\([\\,])/g, '$1')
+
 /** 条件（逗号分隔的 键=值，全部符合才算）现在匹配到的存储位置；空表示任意存储位置；有一段写得不对就什么都不匹配。 */
 function matching(selector: string, locations: LocationInfo[]): string[] {
   if (!selector.trim()) return locations.map((l) => l.name)
-  const conditions = selector.split(',').map((c) => {
+  const conditions = splitConditions(selector).map((c) => {
     const at = c.indexOf('=')
-    return at > 0 ? [c.slice(0, at).trim(), c.slice(at + 1).trim()] : null
+    return at > 0 ? [unescape(c.slice(0, at).trim()), unescape(c.slice(at + 1).trim())] : null
   })
   if (conditions.some((c) => c == null || !c[0])) return []
   return locations.filter((l) => conditions.every((c) => l.tags[c![0]] === c![1])).map((l) => l.name)

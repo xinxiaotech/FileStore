@@ -19,7 +19,7 @@ use crate::meta::Meta;
 use crate::placement::{
     CacheRequirement, Count, FallbackProvider, LocationInfo, MinCopies, Policy,
     ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration, fallback_targets,
-    write_targets,
+    split_conditions, unescape, write_targets,
 };
 
 /// 存在元数据库里的备用存储位置设置。
@@ -281,10 +281,11 @@ pub fn condition_text(condition: &[(String, String)]) -> String {
 }
 
 /// 备用存储位置的写法：`键=值`，几个条件用逗号分隔，全部符合才算；至少一个条件。
-/// 条件前后的空白去掉；键不能为空。
+/// 条件前后的空白去掉；键不能为空。键和值里的逗号和反斜杠写成 `\,`、`\\`（存储位置标签里
+/// 可以有逗号），和 [`Selector`] 写出来的一样。
 pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
     let mut out = Vec::new();
-    for part in s.split(',') {
+    for part in split_conditions(s) {
         let part = part.trim();
         let Some((k, v)) = part.split_once('=') else {
             return Err(invalid(
@@ -295,7 +296,7 @@ pub fn parse_selector(s: &str) -> Result<Selector, DataError> {
         if k.is_empty() {
             return Err(invalid("备用存储位置的条件里，等号前的键不能为空"));
         }
-        out.push((k.to_string(), v.to_string()));
+        out.push((unescape(k), unescape(v)));
     }
     Ok(Selector(out))
 }
@@ -1082,8 +1083,9 @@ pub(crate) fn migrate_params(c: &Connection) -> Result<(), DataError> {
     let concurrent = get("policy.concurrent_copies")?.and_then(|s| parse_concurrent_copies(&s));
     let cache_tag = |v: Option<String>| -> Option<Selector> {
         let v = v?;
-        let (k, v) = v.split_once('=').filter(|(k, _)| !k.is_empty())?;
-        Some(Selector::tag(k, v))
+        // 和解析选择器时一样去掉首尾的空白，免得存下读不回来的写法。
+        let (k, v) = v.split_once('=').filter(|(k, _)| !k.trim().is_empty())?;
+        Some(Selector::tag(k.trim(), v.trim()))
     };
     let read_cache = cache_tag(get("policy.read_cache")?);
     let write_cache = cache_tag(get("policy.write_cache")?);
@@ -1141,6 +1143,24 @@ pub(crate) fn migrate_params(c: &Connection) -> Result<(), DataError> {
         },
     )?;
     c.execute("DELETE FROM param WHERE key LIKE 'policy.%'", [])?;
+    // 原来的备用存储位置按逗号分条件，没有转义：换成现在的写法，意思不变（反斜杠后面跟着
+    // 逗号的不再被当成转义）。
+    if let Some(old) = get(FALLBACK_KEY)?.filter(|s| !s.is_empty()) {
+        let conditions: Option<Vec<(String, String)>> = old
+            .split(',')
+            .map(|p| {
+                let (k, v) = p.trim().split_once('=')?;
+                let (k, v) = (k.trim(), v.trim());
+                (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
+            })
+            .collect();
+        if let Some(conditions) = conditions {
+            c.execute(
+                "UPDATE param SET value=?2 WHERE key=?1",
+                params![FALLBACK_KEY, Selector(conditions).to_string()],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -2191,6 +2211,28 @@ mod tests {
                 .unwrap()
                 .describe()
                 .ends_with("备用存储位置 不用")
+        );
+    }
+
+    #[test]
+    fn a_selector_with_commas_in_its_values_reads_back_as_written() {
+        for sel in [
+            Selector::tag("tier", "ssd,fast"),
+            Selector::tag("a,b", r"c\").and("d", r"\,e"),
+            Selector::tag("path", r"C:\x"),
+        ] {
+            let text = sel.to_string();
+            assert_eq!(parse_selector(&text).unwrap(), sel, "{text}");
+            assert_eq!(parse_clause_selector(&text).unwrap(), sel, "{text}");
+        }
+        assert_eq!(
+            Selector::tag("tier", "ssd,fast").to_string(),
+            r"tier=ssd\,fast"
+        );
+        // 反斜杠后面不是逗号或反斜杠时原样留着。
+        assert_eq!(
+            parse_selector(r"path=C:\x, media = hdd").unwrap(),
+            Selector::tag("path", r"C:\x").and("media", "hdd")
         );
     }
 

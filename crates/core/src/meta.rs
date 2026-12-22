@@ -892,6 +892,44 @@ mod version_tests {
     }
 
     #[test]
+    fn a_version_11_cache_setting_whose_value_has_a_comma_keeps_its_meaning() {
+        use crate::placement::{ReplicaRequirementClause, Selector};
+        use crate::policy_store;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 原来的缓存设置是一个 标签=值，值里可以有逗号和反斜杠。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                r"CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO param VALUES('policy.read_cache', 'tier=ssd,fast');
+                 INSERT INTO param VALUES('policy.write_cache', 'tier=ssd,place=home\');
+                 INSERT INTO param VALUES('fallback_locations', 'disk=a\,b=c');
+                 PRAGMA user_version=11;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let config = policy_store::config(&m).unwrap();
+        let clauses = |id: Option<i64>| config.requirement(id.unwrap()).unwrap().clauses.clone();
+        let one = |v: &str| vec![ReplicaRequirementClause::n_of(1, Selector::tag("tier", v))];
+        assert_eq!(
+            clauses(config.fs_level.read.clone().unwrap().cache),
+            one("ssd,fast")
+        );
+        assert_eq!(
+            clauses(config.fs_level.write.clone().unwrap().cache),
+            one(r"ssd,place=home\")
+        );
+        // 备用存储位置原来就按逗号分成几个条件，意思不变。
+        let fallback = policy_store::fallback(&m).unwrap().unwrap();
+        assert_eq!(
+            policy_store::parse_selector(&fallback).unwrap(),
+            Selector::tag("disk", r"a\").and("b", "c")
+        );
+    }
+
+    #[test]
     fn a_version_7_database_records_that_ongoing_drains_may_use_fallback_locations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db");

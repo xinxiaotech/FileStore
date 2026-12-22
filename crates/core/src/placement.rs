@@ -35,17 +35,62 @@ impl Selector {
     }
 }
 
-/// 写成 `键=值`，几个条件用逗号分隔。
+/// 写成 `键=值`，几个条件用逗号分隔；键和值里的逗号和反斜杠前面加一个反斜杠（`\,`、`\\`），
+/// 存储位置标签里可以有逗号。
 impl std::fmt::Display for Selector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (i, (k, v)) in self.0.iter().enumerate() {
             if i > 0 {
                 f.write_str(",")?;
             }
-            write!(f, "{k}={v}")?;
+            write!(f, "{}={}", escape(k), escape(v))?;
         }
         Ok(())
     }
+}
+
+fn escape(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\\', ',']) {
+        s.replace('\\', "\\\\").replace(',', "\\,").into()
+    } else {
+        s.into()
+    }
+}
+
+/// 按没有转义的逗号把选择器的写法分成一个个条件，各段原样（转义还在）。
+pub fn split_conditions(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut escaped) = (0, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            ',' => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// 去掉转义：`\,` 是逗号，`\\` 是反斜杠；反斜杠后面是别的字符（或者在末尾）时原样留着。
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next @ ('\\' | ',')) = chars.peek()
+        {
+            out.push(next);
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
