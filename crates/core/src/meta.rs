@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS replica(
 );
 CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
     WHERE quarantined_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS replica_verified ON replica(location_id, verified_at)
+    WHERE quarantined_at IS NULL;
 CREATE TABLE IF NOT EXISTS location(
     location_id BLOB PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -257,6 +259,7 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     }
     // 版本 13：后台任务的记录（`task_record`）和后台事件（`event`）记进元数据库。两张都是新表，
     // 由建表补上，升级时没有要改的。
+    // 版本 14：算定期检查到期的副本用的索引（`replica_verified`），由建表建出。
     tx.commit()?;
     Ok(())
 }
@@ -587,6 +590,7 @@ mod version_tests {
             [
                 "dentry_by_ino",
                 "replica_quarantined",
+                "replica_verified",
                 "slice_by_object",
                 "slice_by_tile"
             ]
@@ -901,6 +905,41 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!((v, tasks, events), (SCHEMA_VERSION, 0, 0));
+    }
+
+    #[test]
+    fn a_version_13_database_gets_the_index_for_due_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   expire_at INTEGER, verified_at INTEGER, quarantined_at INTEGER,
+                   quarantine_reason TEXT, fallback INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY(object_id, location_id));
+                 INSERT INTO replica(object_id, location_id, verified_at) VALUES(x'01', x'02', 7);
+                 PRAGMA user_version=13;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, index, rows): (i64, i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'index' AND name = 'replica_verified'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row("SELECT COUNT(*) FROM replica", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
     }
 
     #[test]
