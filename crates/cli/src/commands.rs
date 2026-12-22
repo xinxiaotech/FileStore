@@ -357,6 +357,13 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 .into_iter()
                 .find(|r| r.name == name)
                 .ok_or(format!("没有名为 {name} 的存储位置"))?;
+            let named = opened
+                .meta
+                .with(|c| policy_store::named_by(c, rec.id))
+                .map_err(|e| e.to_string())?;
+            if !named.is_empty() {
+                println!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
+            }
             if rec.desired == DesiredState::Drained {
                 let protected = opened
                     .layer
@@ -386,6 +393,12 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 println!(
                     "这里的 {} 份被隔离的副本的记录一并丢掉了，它们的文件留在存储位置里",
                     r.quarantined
+                );
+            }
+            if !r.named_by.is_empty() {
+                println!(
+                    "还点名它的设置：{}。它们从此显示“已移除的存储位置”，用到它的条目算未达成；没有别的存储位置可放时，新的写入会失败。请改掉它们（fs requirement set、fs policy）",
+                    r.named_by.join("、")
                 );
             }
         }
@@ -515,7 +528,7 @@ fn drain_note(fallback: bool, protected: (usize, u64), unplaced: (usize, u64)) -
             "这次排空不放到备用存储位置；其中保底份数需要的，重新排空并允许用备用存储位置后会放到那里"
         };
         out += &format!(
-            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间），{why}。它们留在这里，能放下之前排空不会完成",
+            "；预期位置放不下的副本 {}（{} 字节）：按策略别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），{why}。它们留在这里，能放下之前排空不会完成",
             unplaced.0, unplaced.1
         );
     }
@@ -1202,6 +1215,15 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             }
             let mut todo = Vec::new();
             todo.extend(hold_text(&o.meta)?);
+            for text in o
+                .meta
+                .with(|c| policy_store::naming_removed(c))
+                .map_err(|e| e.to_string())?
+            {
+                todo.push(format!(
+                    "{text}：用 fs requirement set 或 fs policy 去掉或换掉"
+                ));
+            }
             if v.under_replicated_count > 0 {
                 todo.push(format!(
                     "{} 个 object 的副本不足：运行 maintain reconcile（存储位置都在线时才补得了）",

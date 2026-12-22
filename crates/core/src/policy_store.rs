@@ -9,7 +9,7 @@
 //! 任何改动都在同一个事务里把 `param` 里的 `policy_version` 加一（内存里的一套据此重读），并
 //! 记下需要一次全量调和（[`crate::data::request_full_reconcile`]）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1308,6 +1308,30 @@ pub fn check_named_exist(
 pub fn check_fallback_exists(c: &Connection, new: &Selector) -> Result<(), DataError> {
     let old = load_fallback(c)?;
     check_new_names(c, &old.iter().collect::<Vec<_>>(), new, "备用存储位置")
+}
+
+/// 点名了已经移除的存储位置的设置，各写成一句，提醒用户改掉。
+pub fn naming_removed(c: &Connection) -> Result<Vec<String>, DataError> {
+    let config = load_config(c)?;
+    let fallback = load_fallback(c)?;
+    let mut st = c.prepare("SELECT 1 FROM location WHERE location_id=?1")?;
+    let named: BTreeSet<LocationId> = config
+        .requirements
+        .iter()
+        .flat_map(|r| r.clauses.iter().flat_map(|c| c.selector.named_ids()))
+        .chain(fallback.iter().flat_map(|s| s.named_ids()))
+        .collect();
+    let mut out = Vec::new();
+    for id in named {
+        if !st.exists(params![id.0.as_slice()])? {
+            out.push(format!(
+                "{} 点名的{}",
+                naming(&config, fallback.as_ref(), id).join("、"),
+                LocationNames::default().show(id)
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// 哪些设置点名了这个存储位置，各写成一句：`副本要求 异地（第 2 条 · 预期位置）`、`备用存储位置`。

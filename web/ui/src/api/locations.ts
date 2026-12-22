@@ -7,6 +7,8 @@ import type { Reserve, SizeUnit } from '../model/units'
 export interface ApiLocation {
   id: string
   name: string
+  /** 点名它的设置，例如“副本要求 异地（第 2 条 · 预期位置）”“备用存储位置”；设置读不出来时为 null。 */
+  namedBy: string[] | null
   driver: string
   desired: Exclude<DesiredState, 'pending'>
   /** 排空中：这次排空可不可以用备用存储位置；不在排空时为 null。 */
@@ -100,6 +102,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
   return {
     id: l.id,
     name: l.name,
+    namedBy: l.namedBy ?? undefined,
     driver: l.driver,
     tags: l.tags,
     desired: l.desired,
@@ -214,9 +217,10 @@ export const getUsage = (name: string) => get<LocationUsage>('/api/location/usag
 
 /**
  * 移除存储位置的记录（不动里面的文件）。这里被隔离的副本不挡移除，记录一并丢掉、文件留在原处（quarantined 是份数）；
- * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数。
+ * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数；namedBy 是还点名它的设置，从此显示“已移除的存储位置”。
+ * 不是 force 时，还有设置点名它就拒绝。
  */
-export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number }>('/api/location/remove', { name, force })
+export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number; namedBy: string[] }>('/api/location/remove', { name, force })
 
 /** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
 export const setLocationReserve = (name: string, setting: Reserve | null) =>

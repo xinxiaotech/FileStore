@@ -114,6 +114,11 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
       )}
       {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐。`}</span>}
       {(p.l.quarantinedCount ?? 0) > 0 && <span className="muted">{`这里还有 ${p.l.quarantinedCount!.toLocaleString()} 份被隔离的副本：它们的记录一并丢掉，文件留在存储位置里。`}</span>}
+      {(p.l.namedBy?.length ?? 0) > 0 && (
+        <Note kind="warn">
+          <b>还有设置点名它：</b>{p.l.namedBy!.join('、')}。移除后它们显示“已移除的存储位置”，用到它的条目算未达成，也不会换到别的存储位置；没有别的存储位置可放时，新的写入会失败。最好先到放置策略页改掉它们。
+        </Note>
+      )}
       <span className="muted">{SNAPSHOTS_STAY}</span>
       <label className="field">
         <span>输入名称确认</span>
@@ -411,18 +416,25 @@ const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录，没有�
 /**
  * 移除（已排空，或者已下线并且这里没有副本）：输入名称确认。
  * pendingDeleteCount：这里还等着回收的文件数（已经搬走或删掉、过了宽限期才真正删除的旧文件）；还有的时候不能移除，说明原因。
+ * 还有副本要求或备用存储位置点名它（l.namedBy）时也不能移除，列出是哪些。
  * 这里还有被隔离的副本（l.quarantinedCount）时照样能移除，先说明有几份：它们的记录随之丢掉，文件留在存储位置里。
  */
 export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
   const quarantined = p.l.quarantinedCount ?? 0
   const waiting = (p.pendingDeleteCount ?? 0) > 0
+  const named = p.l.namedBy ?? []
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting} onClick={p.onConfirm}>移除</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
     >
       <span className="muted">{`“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
+      {named.length > 0 && (
+        <Note kind="warn">
+          <b>现在还不能移除：</b>还有设置点名它：{named.join('、')}。先到放置策略页，在这些设置里去掉或换掉它，再来移除。
+        </Note>
+      )}
       {quarantined > 0 && (
         <Note kind="warn">
           这里还有 <b>{quarantined.toLocaleString()} 份被隔离的副本</b>（检查时发现损坏或丢失的，已经不算副本）。移除时它们的记录随之丢掉，文件留在存储位置里，之后不会再被 FileStore 列出或删除。

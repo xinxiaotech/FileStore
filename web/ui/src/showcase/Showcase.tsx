@@ -150,6 +150,8 @@ const stories: Story[] = [
   { id: 'dlg-remove', group: '存储位置 · 对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-quarantined', group: '存储位置 · 对话框', title: '移除（还有被隔离的副本）', desc: '已经排空，这里还有检查时隔离的副本：它们不挡移除，对话框先说明有几份，移除时记录丢掉、文件留在存储位置里。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, quarantinedCount: 3 }} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-remove-named', group: '存储位置 · 对话框', title: '移除（还被点名）', desc: '已经排空，但有副本要求和备用存储位置点名它：列出是哪些，先改掉才能移除。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, namedBy: ['副本要求 归档（第 3 条 · 预期位置）', '备用存储位置'] }} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-named', group: '存储位置 · 对话框', title: '强制移除（还被点名）', desc: '点名它的设置不挡强制移除，先说明移除之后会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] }} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force', group: '存储位置 · 对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有唯一副本）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },

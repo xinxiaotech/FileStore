@@ -2055,6 +2055,55 @@ fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() 
     assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
 }
 
+/// 强制移除点名的存储位置：那里的副本没了，别处的一份都不少，也不往没点名的地方补；从副本要求里
+/// 去掉它之后照新的条目调和。
+#[test]
+fn forcing_out_a_named_location_drops_no_other_copy() {
+    let named = |ids: &[usize]| {
+        Policy::new(vec![ReplicaRequirementClause::all_of(Selector::named(
+            ids.iter().map(|i| lid(*i)),
+        ))])
+    };
+    let m = Multi::new(4, copies(4));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    m.meta
+        .with(|c| {
+            Ok(c.execute(
+                "INSERT INTO location(location_id, name, driver, config, created_at)
+                 VALUES(?1, 'loc0', 'memory', '', 0)",
+                rusqlite::params![lid(0).0.as_slice()],
+            )?)
+        })
+        .unwrap();
+    m.set_policy(named(&[0, 1]));
+    assert!(
+        crate::data::full_reconcile_requested(&m.meta)
+            .unwrap()
+            .is_none()
+    );
+    crate::locations::remove(&m.meta, "loc0", true).unwrap();
+    assert!(
+        crate::data::full_reconcile_requested(&m.meta)
+            .unwrap()
+            .is_some()
+    );
+    m.layer.detach(lid(0));
+    m.view.lock().unwrap().retain(|l| l.id != lid(0));
+    let at = |m: &Multi| m.replicas().into_values().next().unwrap();
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed, r.unsatisfied), (0, 0, 1));
+    assert_eq!(at(&m), BTreeSet::from([lid(1), lid(2), lid(3)]));
+    let c = m.layer.placement_status(id).unwrap().clauses.remove(0);
+    assert_eq!((c.needed, c.have, c.removed), (2, 1, 1));
+    // 从条目里去掉它：达成，多余的才去掉。
+    m.set_policy(named(&[1]));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.removed, r.unsatisfied), (2, 0));
+    assert_eq!(at(&m), BTreeSet::from([lid(1)]));
+}
+
 /// 启动时没有接入的存储位置（盘没插上）和离线的一样：那里的副本仍算数，调和不会因此往别处补，
 /// 也不会把它当成多余的去掉。
 #[test]

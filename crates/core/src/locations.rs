@@ -477,12 +477,15 @@ pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
 }
 
 /// 移除存储位置的结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removed {
     /// 只在这里有副本、因此从此读不到的 object 数（只有强制移除时可能不是 0）。
     pub lost: usize,
     /// 随之丢掉记录的被隔离的副本数：它们的文件留在存储位置里。
     pub quarantined: usize,
+    /// 还点名它的设置（见 [`crate::policy_store::named_by`]；只有强制移除时可能有）：从此显示
+    /// “已移除的存储位置”，条目算未达成。
+    pub named_by: Vec<String>,
 }
 
 /// 移除一个存储位置的记录（不动里面的文件）。
@@ -490,6 +493,9 @@ pub struct Removed {
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
 /// 新的写入）时才允许。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
 /// 还丢掉这里的副本记录和待删除记录：只在这里有副本的 object 从此读不到。
+///
+/// 还有副本要求或备用存储位置点名它时也拒绝，说明是哪些：先改掉它们。`force` 时照样移除，它们
+/// 继续记着这个 id，从此不匹配任何存储位置；在别处的副本留着，并请求一次全量调和去补缺的。
 pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlError> {
     let rec = list(meta)?
         .into_iter()
@@ -498,7 +504,18 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
     // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
     crate::recovery::refuse_while_held(meta)?;
     let occ = occupancy(meta, name)?;
+    let still_named = |named: &[String]| {
+        ControlError(format!(
+            "这个存储位置还被点名：{}。先改掉这些设置，再移除",
+            named.join("、")
+        ))
+    };
     if !force {
+        // 排空等不完：点名它的条目没有它可能凑不满。所以先说这个。
+        let named = meta.with(|c| crate::policy_store::named_by(c, rec.id))?;
+        if !named.is_empty() {
+            return Err(still_named(&named));
+        }
         if matches!(rec.desired, DesiredState::Enabled | DesiredState::ReadOnly) {
             return Err(ControlError(
                 "这个存储位置还在使用中：先设为排空（drained）或离线（offline）".into(),
@@ -517,18 +534,33 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
             )));
         }
     }
-    meta.with(|c| {
-        let tx = c.transaction()?;
+    let named = meta.with(|c| {
+        // 一开始就拿写锁：核对有没有被点名和删除记录之间，别的进程改不了设置。
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let loc = rec.id.0.as_slice();
+        let named = match crate::policy_store::named_by(&tx, rec.id) {
+            Ok(named) => named,
+            // 设置读不懂时强制移除照样能做。
+            Err(_) if force => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        if !named.is_empty() && !force {
+            return Ok(Err(named));
+        }
         tx.execute("DELETE FROM replica WHERE location_id=?1", params![loc])?;
         tx.execute("DELETE FROM gc_queue WHERE location_id=?1", params![loc])?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
+        if force {
+            crate::data::request_full_reconcile(&tx)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(Ok(named))
     })?;
+    let named = named.map_err(|n| still_named(&n))?;
     Ok(Removed {
         lost: occ.only_copy_count,
         quarantined: occ.quarantined_count,
+        named_by: named,
     })
 }
 
@@ -1166,6 +1198,86 @@ mod tests {
     }
 
     #[test]
+    fn a_named_location_is_only_removed_once_nothing_names_it_or_by_force() {
+        use crate::placement::{Count, ReplicaRequirementClause, Selector};
+        use crate::policy_store::{self, ConfigChange, PolicyParts, WritePart};
+        let (meta, drivers, clock) = setup();
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let add_dir = |name: &str, i: usize| {
+            let config = dir_config(dirs[i].path());
+            add(&meta, &drivers, &clock, name, "local-dir", config).unwrap()
+        };
+        let (a, b) = (add_dir("a", 0), add_dir("b", 1));
+        let clauses = |ids: &[LocationId]| {
+            vec![ReplicaRequirementClause::n_of(
+                1,
+                Selector::named(ids.iter().copied()),
+            )]
+        };
+        let change = |c: &ConfigChange| policy_store::change(&meta, c).unwrap();
+        let (_, id) = change(&ConfigChange::CreateRequirement {
+            name: "快".into(),
+            clauses: clauses(&[a.id]),
+        });
+        let id = id.unwrap();
+        change(&ConfigChange::SetFsLevel(PolicyParts {
+            write: Some(WritePart {
+                concurrent_copies: Count::All,
+                cache: Some(id),
+                ttl: 60,
+            }),
+            ..PolicyParts::default()
+        }));
+        let fallback = |s: Option<&Selector>| {
+            let (version, config) = policy_store::snapshot(&meta).unwrap();
+            policy_store::commit(&meta, &version, &config, Some(s)).unwrap();
+        };
+        fallback(Some(&Selector::named([a.id, b.id])));
+        // 改了名照样指着它；排空了、空了也不能移除，说出是哪些设置。
+        rename(&meta, "a", "新名字").unwrap();
+        rename(&meta, "b", "a").unwrap();
+        set_desired(&meta, "新名字", DesiredState::Drained).unwrap();
+        let refused = remove(&meta, "新名字", false).unwrap_err().0;
+        assert!(
+            refused.contains("副本要求 快（文件系统级设置 · 写缓存）、备用存储位置"),
+            "{refused}"
+        );
+        assert_eq!(list(&meta).unwrap().len(), 2);
+        // 都改掉了才能移除。
+        change(&ConfigChange::UpdateRequirement {
+            id,
+            name: "快".into(),
+            clauses: clauses(&[b.id]),
+        });
+        assert!(
+            remove(&meta, "新名字", false)
+                .unwrap_err()
+                .0
+                .contains("备用")
+        );
+        fallback(Some(&Selector::named([b.id])));
+        let done = remove(&meta, "新名字", false).unwrap();
+        assert!(done.named_by.is_empty());
+        // 强制：照样移除，说出还点名它的。
+        let done = remove(&meta, "a", true).unwrap();
+        assert_eq!(done.named_by.len(), 2, "{done:?}");
+        assert!(policy_store::fallback(&meta).unwrap().is_some());
+        // 同一个目录、同一个名字再加回来是另一个存储位置：仍然不匹配。
+        std::fs::remove_file(dirs[1].path().join(".location")).unwrap();
+        let again = add_dir("a", 1);
+        let nothing = Attached {
+            stores: Vec::new(),
+            managed: Vec::new(),
+            problems: Vec::new(),
+        };
+        let selector = policy_store::fallback(&meta).unwrap().unwrap();
+        let view = view(&meta, &nothing).unwrap();
+        assert_eq!((view.len(), view[0].id), (1, again.id));
+        assert!(!selector.matches(&view[0]));
+        assert_eq!(selector.removed(&view), 1);
+    }
+
+    #[test]
     fn quarantined_replicas_are_counted_apart_and_do_not_hold_up_removal() {
         let (meta, drivers, clock) = setup();
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1236,7 +1348,8 @@ mod tests {
             remove(&meta, "a", false).unwrap(),
             Removed {
                 lost: 0,
-                quarantined: 1
+                quarantined: 1,
+                named_by: Vec::new(),
             }
         );
         assert_eq!(list(&meta).unwrap().len(), 1);

@@ -92,6 +92,8 @@ export interface LocationInfo {
   /** 这里的备用副本（凑不够保底份数时临时放在这里的副本）的份数和字节数；它们也算在 objectCount 和 bytes 里。没有时可以不给。 */
   fallbackReplicaCount?: number
   fallbackReplicaBytes?: number
+  /** 点名它的设置（副本要求和被哪里引用、备用存储位置），移除之前要先改掉；没有就是空，后端读不出设置时不给。 */
+  namedBy?: string[]
   /** 有条目匹配到这个存储位置的副本要求；后端还没有时不给。 */
   matched?: MatchedRequirement[]
   /** 状态历史；后端还没有时不给。 */
@@ -221,7 +223,7 @@ export function drainUnplacedText(l: LocationInfo): string | null {
   const fallback = l.drainFallback === false
     ? '这次排空没有允许放到备用存储位置；其中保底份数需要的，取消排空后再排空一次并勾上“保底份数需要、别处放不下的副本放到备用存储位置”，会放到那里。'
     : '备用存储位置只接下保底份数需要的副本，这些副本保底份数不缺，或者备用存储位置也放不下。'
-  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
+  return `${n}按策略在别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间，或者条目点名的存储位置已移除），留在这里，排空不会完成；能放下之后（例如启用或添加符合条件的存储位置、腾出空间）排空接着进行。${fallback}`
 }
 
 /** 排空中有副本因为保底份数留在这里时，说明为什么、怎样让排空完成；没有时返回 null。 */

@@ -560,6 +560,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 json::object(&[
                     ("lost", removed.lost.to_string()),
                     ("quarantined", removed.quarantined.to_string()),
+                    // 还点名它的设置（强制移除时可能有）：从此显示“已移除的存储位置”。
+                    ("named_by", strings(&removed.named_by)),
                 ]),
             ))
         }
@@ -897,10 +899,16 @@ fn status(svc: &Services) -> Response {
     )
 }
 
+fn strings(list: &[String]) -> String {
+    json::array(list.iter().map(|s| json::string(s)).collect())
+}
+
 fn locations_json(svc: &Services) -> String {
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
+    let policy = filestore_core::policy_store::config(&svc.meta)
+        .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
@@ -955,6 +963,13 @@ fn locations_json(svc: &Services) -> String {
         out.push(json::object(&[
             ("id", json::string(&r.id.to_string())),
             ("name", json::string(&r.name)),
+            // 点名它的设置，移除之前要先改掉；设置读不出来时是 null。
+            (
+                "named_by",
+                policy.as_ref().map_or("null".into(), |(c, f)| {
+                    strings(&filestore_core::policy_store::naming(c, f.as_ref(), r.id))
+                }),
+            ),
             ("driver", json::string(&r.driver)),
             ("desired", json::string(locations::desired_name(r.desired))),
             (
