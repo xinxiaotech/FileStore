@@ -243,10 +243,10 @@ impl Daemon {
         }
         // 停下的任务（整理）可能也留下了还在写的副本。
         let left = self.layer.wait_background_writes_or_lost();
-        if !left.is_empty() {
-            eprintln!("{}", unfinished_text(&self.meta, &left));
-        }
         let lost = lost_text(&self.fs.unsaved_files());
+        if !left.is_empty() {
+            eprintln!("{}", unfinished_text(&self.meta, &left, lost.is_none()));
+        }
         // 数据层和元数据库都还有别处拿着（上面不释放的、没停下的后台任务），不会因为丢掉引用而收尾：
         // 该做的都在这里明着做。
         close_down(&self.db_path, &self.meta, &self.layer, CLOSE_LIMIT);
@@ -256,8 +256,9 @@ impl Daemon {
     }
 }
 
-/// 停止时还没写完、不再等的副本：`left` 是它们各写往的存储位置。没有别处可放的数据由 [`lost_text`] 另外说。
-fn unfinished_text(meta: &Meta, left: &[LocationId]) -> String {
+/// 停止时还没写完、不再等的副本：`left` 是它们各写往的存储位置。`saved`：没有丢失的数据，这些都只是
+/// 多出的几份；有丢失的（由 [`lost_text`] 说）时分不清，不说会补上。
+fn unfinished_text(meta: &Meta, left: &[LocationId], saved: bool) -> String {
     let names: std::collections::BTreeSet<String> = {
         let records = filestore_core::locations::list(meta).unwrap_or_default();
         left.iter()
@@ -270,9 +271,14 @@ fn unfinished_text(meta: &Meta, left: &[LocationId]) -> String {
             .collect()
     };
     format!(
-        "存储位置 {} 离线了，不再等往那里写的 {} 份副本；还缺的副本以后由调和补上",
+        "存储位置 {} 离线了，不再等往那里写的 {} 份副本{}",
         names.into_iter().collect::<Vec<_>>().join("、"),
-        left.len()
+        left.len(),
+        if saved {
+            "；还缺的副本以后由调和补上"
+        } else {
+            ""
+        }
     )
 }
 
