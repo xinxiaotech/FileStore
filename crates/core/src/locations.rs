@@ -491,6 +491,18 @@ pub struct Removed {
 /// 还有设置点名它、因此拒绝移除时，错误的开头。
 pub const STILL_NAMED: &str = "这个存储位置还被点名";
 
+/// 丢掉这个存储位置上的副本记录、待删除的记录和暂缓修复的记录。最后一种留着的话，那些 object
+/// 总像有一份有问题的副本，多余的副本再也不会移除。
+pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Result<(), DataError> {
+    for table in ["replica", "gc_queue", "repair_held"] {
+        c.execute(
+            &format!("DELETE FROM {table} WHERE location_id=?1"),
+            params![id.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
 /// 移除一个存储位置的记录（不动里面的文件）。
 ///
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
@@ -550,8 +562,7 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
         if !named.is_empty() && !force {
             return Ok(Err(named));
         }
-        tx.execute("DELETE FROM replica WHERE location_id=?1", params![loc])?;
-        tx.execute("DELETE FROM gc_queue WHERE location_id=?1", params![loc])?;
+        forget_replicas(&tx, rec.id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
         if force {
             crate::data::request_full_reconcile(&tx)?;
@@ -1338,8 +1349,13 @@ mod tests {
         assert_eq!((v.object_count, v.under_replicated_count), (2, 1));
         assert_eq!((v.cache_only_count, v.quarantined_count), (0, 1));
 
-        // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉。
+        // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉；暂缓修复的记录也不留。
         set_desired(&meta, "a", DesiredState::Drained).unwrap();
+        let held = |sql: &str| {
+            let p = params![[2u8; 16].as_slice(), ra.id.0.as_slice()];
+            meta.with(|c| Ok(c.query_row(sql, p, |r| r.get::<_, i64>(0))?))
+        };
+        held("INSERT INTO repair_held VALUES(?1, ?2, 'corrupt', 0) RETURNING 1").unwrap();
         meta.with(|c| {
             Ok(c.execute(
                 "DELETE FROM replica WHERE location_id=?1 AND quarantined_at IS NULL",
@@ -1357,5 +1373,7 @@ mod tests {
         );
         assert_eq!(list(&meta).unwrap().len(), 1);
         assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
+        let left = "SELECT COUNT(*) FROM repair_held WHERE object_id=?1 AND location_id=?2";
+        assert_eq!(held(left).unwrap(), 0);
     }
 }
