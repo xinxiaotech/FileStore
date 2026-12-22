@@ -265,3 +265,6 @@ export function onlineRejected(e: unknown): OnlineRejected | null {
   const d = e instanceof ApiError ? (e.detail as Partial<OnlineRejected> | null) : null
   return d?.foundId && d.expectedId ? { expectedId: d.expectedId, foundId: d.foundId, foundName: d.foundName ?? null, path: d.path ?? null } : null
 }
+
+/** 取消排空：回到排空之前的期望状态（启用或只读），返回它。已经搬走的数据不再搬回。 */
+export const cancelDrain = (name: string) => post<{ desired: 'enabled' | 'read-only' }>('/api/location/cancel-drain', { name })

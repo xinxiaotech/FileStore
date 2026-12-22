@@ -397,6 +397,23 @@ pub fn drain(meta: &Meta, name: &str, fallback: bool) -> Result<(), ControlError
     write_desired(meta, name, DesiredState::Drained, fallback)
 }
 
+/// 取消排空：回到排空之前的期望状态（启用或只读），返回它。已经搬走的数据不再搬回。
+/// 不在排空的存储位置报错。
+pub fn cancel_drain(meta: &Meta, name: &str) -> Result<DesiredState, ControlError> {
+    let rec = list(meta)?
+        .into_iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
+    if rec.desired != DesiredState::Drained {
+        return Err(ControlError(format!(
+            "{name} 没有在排空（期望状态是 {}）",
+            desired_name(rec.desired)
+        )));
+    }
+    set_desired(meta, name, rec.resume_desired)?;
+    Ok(rec.resume_desired)
+}
+
 /// 期望状态和排空时用不用备用存储位置一起写：后者只在排空时记下，改成别的期望状态就清掉。
 /// 从启用或只读改成下线或排空时记下原来的那个，上线和取消排空时回到它；改回启用或只读时清掉，
 /// 下线和排空之间互相改时留着。
@@ -1615,5 +1632,39 @@ mod tests {
             Ok(BroughtOnline::Online(DesiredState::Enabled))
         );
         assert_eq!(desired().desired, DesiredState::Enabled);
+    }
+
+    #[test]
+    fn cancelling_a_drain_goes_back_to_the_state_before_it() {
+        let (meta, drivers, clock) = setup();
+        let a = tempfile::tempdir().unwrap();
+        add(
+            &meta,
+            &drivers,
+            &clock,
+            "a",
+            "local-dir",
+            dir_config(a.path()),
+        )
+        .unwrap();
+        let desired = || list(&meta).unwrap()[0].desired;
+        assert!(
+            cancel_drain(&meta, "a")
+                .unwrap_err()
+                .0
+                .contains("没有在排空")
+        );
+        drain(&meta, "a", false).unwrap();
+        assert_eq!(cancel_drain(&meta, "a"), Ok(DesiredState::Enabled));
+        assert_eq!(desired(), DesiredState::Enabled);
+        assert!(
+            list(&meta).unwrap()[0].drain_fallback,
+            "不再记着这次排空的选择"
+        );
+        set_desired(&meta, "a", DesiredState::ReadOnly).unwrap();
+        drain(&meta, "a", true).unwrap();
+        assert_eq!(cancel_drain(&meta, "a"), Ok(DesiredState::ReadOnly));
+        assert_eq!(desired(), DesiredState::ReadOnly);
+        assert!(cancel_drain(&meta, "nope").is_err());
     }
 }

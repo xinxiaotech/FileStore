@@ -507,6 +507,16 @@ fn route(svc: &Services, req: &mut Request) -> R {
             svc.live.invalidate();
             Ok(ok())
         }
+        "/api/location/cancel-drain" => {
+            need_post(req)?;
+            let back = locations::cancel_drain(&svc.meta, param(req, "name")?)
+                .map_err(|e| (409, e.to_string()))?;
+            svc.live.invalidate();
+            Ok(Response::json(
+                200,
+                json::object(&[("desired", json::string(locations::desired_name(back)))]),
+            ))
+        }
         "/api/location/online" => {
             need_post(req)?;
             match svc

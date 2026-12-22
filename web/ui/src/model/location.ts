@@ -198,7 +198,7 @@ function writeBlockReason(l: LocationInfo): string | null {
     case 'drained':
       return drainDone(l)
         ? '已经排空，这里没有副本了，可以移除。'
-        : '正在排空，不再放入新数据。'
+        : `正在排空，不再放入新数据${l.resumeDesired === 'read-only' ? '；取消排空后回到排空之前的只读' : ''}。`
     case 'offline':
       return `已下线，系统暂停访问它。接回后点“上线”；上线时会确认接上的是原来那块盘${l.resumeDesired === 'read-only' ? '，之后回到下线之前的只读' : ''}。`
     case 'enabled':

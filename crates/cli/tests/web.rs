@@ -1522,12 +1522,27 @@ fn draining_through_the_web_api_can_leave_out_fallback_locations() {
         "{}",
         loc("d1")
     );
-    // 取消排空就清掉。
-    assert_eq!(post("/api/location/desired?name=d1&desired=enabled").0, 200);
+    // 取消排空就清掉，回到排空之前的期望状态。
+    assert_eq!(
+        post("/api/location/cancel-drain?name=d1"),
+        (200, "{\"desired\":\"enabled\"}".to_string())
+    );
     assert!(
-        loc("d1").contains("\"drain_fallback\":null"),
+        loc("d1").contains("\"desired\":\"enabled\",\"drain_fallback\":null"),
         "{}",
         loc("d1")
+    );
+    // 不在排空的取消不了。
+    assert_eq!(post("/api/location/cancel-drain?name=d1").0, 409);
+    // 只读时排空：取消后回到只读。
+    assert_eq!(
+        post("/api/location/desired?name=d1&desired=read-only").0,
+        200
+    );
+    assert_eq!(post("/api/location/desired?name=d1&desired=drained").0, 200);
+    assert_eq!(
+        post("/api/location/cancel-drain?name=d1"),
+        (200, "{\"desired\":\"read-only\"}".to_string())
     );
 }
 

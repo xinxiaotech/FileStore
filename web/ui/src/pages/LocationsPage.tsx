@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { errorText } from '../api'
-import { bringOnline, drainLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, toReserve, onlineRejected, type OnlineRejected } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, toReserve, onlineRejected, type OnlineRejected } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
@@ -104,6 +104,18 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
+  /** 取消排空：回到排空之前的期望状态（启用或只读）。 */
+  const cancel = async (l: LocationInfo) => {
+    try {
+      const { desired } = await cancelDrain(l.name)
+      notify('ok', `已取消排空“${l.name}”，它${desired === 'read-only' ? '回到排空之前的只读' : '恢复启用'}；已经搬走的数据不会搬回。`)
+    } catch (e) {
+      notify('bad', `取消排空“${l.name}”没有成功：${errorText(e)}`)
+    } finally {
+      reload()
+    }
+  }
+
   /** 上线：后端重新接入并核对身份标记。身份标记不符时打开说明的对话框，别的原因在页面顶部报告。 */
   const online = async (l: LocationInfo) => {
     try {
@@ -149,7 +161,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'read-write':
         return void run(`恢复“${l.name}”读写`, () => setDesired(l.name, 'enabled'), `“${l.name}”已恢复读写。`)
       case 'cancel-drain':
-        return void run(`取消排空“${l.name}”`, () => setDesired(l.name, 'enabled'), `已取消排空“${l.name}”，它恢复启用；已经搬走的数据不会搬回。`)
+        return void cancel(l)
       case 'online':
         // 下线的和意外离线的都一样：重新接入、核对身份标记。
         return void online(l)

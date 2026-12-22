@@ -1524,4 +1524,18 @@ fn bringing_a_location_online_checks_its_identity_marker() {
     );
     assert!(ok(&db, &["location", "online", "d1"], None).contains("期望状态 read-only"));
     assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
+    // 只读时排空，再取消排空：回到只读。
+    let out = run(&db, &["location", "cancel-drain", "d1"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("没有在排空"));
+    ok(
+        &db,
+        &["location", "set", "d1", "--desired", "drained"],
+        None,
+    );
+    assert!(
+        ok(&db, &["location", "cancel-drain", "d1"], None)
+            .contains("已取消排空 d1，回到 read-only")
+    );
+    assert!(line("d1").contains("在线  read-only"), "{}", line("d1"));
 }

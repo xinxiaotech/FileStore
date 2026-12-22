@@ -384,6 +384,14 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
         }
+        LocationCommand::CancelDrain { name } => {
+            let meta = open_meta(db, true)?;
+            let back = locations::cancel_drain(&meta, &name).map_err(|e| e.to_string())?;
+            println!(
+                "已取消排空 {name}，回到 {}；已经搬走的数据不再搬回",
+                locations::desired_name(back)
+            );
+        }
         LocationCommand::Online { name } => {
             // 没有常驻进程：这次接入核对身份标记；下线的改回启用，之后的命令启动时照常接入它。
             let o = open_all(db, Need::Report)?;
