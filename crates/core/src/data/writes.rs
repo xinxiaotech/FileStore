@@ -27,6 +27,8 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension, params};
 
 use super::DataError;
+use super::extents::Bytes;
+use super::writers::Writers;
 use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 
@@ -296,6 +298,7 @@ const MAX_BACKGROUND_WRITES: usize = 64;
 pub(crate) struct Background {
     state: Mutex<BackgroundState>,
     idle: Condvar,
+    writers: Writers,
 }
 
 impl Background {
@@ -368,9 +371,9 @@ impl Drop for Reservation {
     }
 }
 
-/// 写线程共用的一份数据。最后一个用它的线程结束时释放，占着的额度随之归还。
+/// 写线程共用的一份数据。最后一个用它的写结束时释放，占着的额度随之归还。
 pub(crate) struct Payload {
-    data: Box<[u8]>,
+    data: Bytes,
     _reservation: Option<Reservation>,
 }
 
@@ -418,15 +421,16 @@ fn put(
 
 /// 发起一批写（调用方已经为每一份在待删除表里登记）。
 ///
-/// 各自一个线程（只有一份时也是：卡在没有回应的存储位置里时，刷出还能换一个写），立刻返回，之后
-/// 用 [`ObjectWrites::wait`] 等；数据拷贝一份由这些线程共用（`shared`，同一个 object 的几批写
-/// 用同一份），`reservation` 是为它占的额度。
+/// 各自一个线程（见 [`Writers`]；只有一份时也是：卡在没有回应的存储位置里时，刷出还能换一个写），
+/// 立刻返回，之后用 [`ObjectWrites::wait`] 等。数据由这些线程共用（`shared`，同一个 object 的几批写
+/// 用同一份），不拷贝。`reservation` 是回报之后还可能在写时为它占的额度：这时拷贝一份，免得这几份写完
+/// 之前一直占着整个文件的缓冲，占的比额度多。
 pub(crate) fn start(
     writes: &Arc<ObjectWrites>,
     background: &Arc<Background>,
     meta: &Arc<Meta>,
     jobs: Vec<WriteJob>,
-    data: &[u8],
+    data: &Bytes,
     shared: &mut Option<Arc<Payload>>,
     reservation: Option<Reservation>,
 ) {
@@ -443,7 +447,10 @@ pub(crate) fn start(
     let payload = shared
         .get_or_insert_with(|| {
             Arc::new(Payload {
-                data: data.into(),
+                data: match &reservation {
+                    Some(_) => data.detached(),
+                    None => data.clone(),
+                },
                 _reservation: reservation,
             })
         })
@@ -464,17 +471,15 @@ pub(crate) fn start(
         };
         let payload = payload.clone();
         let object = writes.object;
-        // 线程没能启动时闭包被丢弃，`finish` 照样报告失败。
-        let _ = std::thread::Builder::new()
-            .name("filestore-write".into())
-            .spawn(move || {
-                let mut finish = finish;
-                let result = put(&job.store, object, &payload.data);
-                // 先放开数据再报告：等到“没有写线程了”的人看到的是内存已经归还。
-                drop(payload);
-                finish.result = Some(result);
-                drop(finish);
-            });
+        // 没有线程能做时闭包被丢弃，`finish` 照样报告失败。
+        background.writers.run(move || {
+            let mut finish = finish;
+            let result = put(&job.store, object, &payload.data);
+            // 先放开数据再报告：等到“没有写线程了”的人看到的是内存已经归还。
+            drop(payload);
+            finish.result = Some(result);
+            drop(finish);
+        });
     }
 }
 

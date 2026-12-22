@@ -16,6 +16,7 @@ mod refind;
 mod repair;
 mod resolve;
 mod verify;
+mod writers;
 mod writes;
 
 use std::collections::hash_map::Entry;
@@ -41,7 +42,7 @@ pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
 pub use compact::{CompactOutcome, CompactReport};
 pub use error::DataError;
-use extents::Extents;
+use extents::{Bytes, Extents};
 pub use inspect::{
     BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
@@ -772,9 +773,9 @@ impl DataLayer {
         extra: Option<&CommitHook>,
     ) -> Result<BTreeSet<u64>, DataError> {
         let mut uploaded = Vec::new();
-        for (start, data) in taken.iter() {
-            for (chunk_start, chunk) in self.split(start, data) {
-                uploaded.push(self.upload(id, chunk_start, chunk, Purpose::Write)?);
+        for (start, data) in taken.iter_shared() {
+            for (chunk_start, chunk) in self.split(start, &data) {
+                uploaded.push(self.upload(id, chunk_start, &chunk, Purpose::Write)?);
             }
         }
         let now = self.clock.now();
@@ -1025,7 +1026,7 @@ impl DataLayer {
     }
 
     /// 按 tile 边界和 `max_object_size` 切分一段连续的写入。
-    fn split<'a>(&self, start: u64, data: &'a [u8]) -> Vec<(u64, &'a [u8])> {
+    fn split(&self, start: u64, data: &Bytes) -> Vec<(u64, Bytes)> {
         let mut out = Vec::new();
         let mut pos = 0usize;
         while pos < data.len() {
@@ -1034,7 +1035,7 @@ impl DataLayer {
             let n = to_tile_end
                 .min(self.options.max_object_size)
                 .min((data.len() - pos) as u64);
-            out.push((abs, &data[pos..pos + n as usize]));
+            out.push((abs, data.slice(pos..pos + n as usize)));
             pos += n as usize;
         }
         out
@@ -1072,7 +1073,7 @@ impl DataLayer {
         &self,
         blob: BlobId,
         blob_offset: u64,
-        data: &[u8],
+        data: &Bytes,
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob)?;
