@@ -36,6 +36,9 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
 const taskName = (task: MaintainTask, origin: 'manual' | 'auto', target?: string | null) => ((origin === 'auto' && TASKS[task].auto?.name) || TASKS[task].name) + (target ? ` ${target}` : '')
 
 
+/** 限速作用的那种任务的名字：限速按任务种类记，调和的限速对常驻进程发起的调和和手动开始的重新规划都起作用。 */
+const limitName = (task: MaintainTask) => (task === 'reconcile' ? '调和和重新规划' : TASKS[task].name)
+
 const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile', compact: 'compact' }
 
 /**
@@ -258,7 +261,7 @@ export function TasksPage() {
   const onTask = (id: string, action: 'pause' | 'limit' | 'cancel') => {
     const t = list?.running.find((r) => String(r.id) === id)
     if (action === 'limit') {
-      if (t) setLimitEdit({ task: t.task, name: TASKS[t.task].name })
+      if (t) setLimitEdit({ task: t.task, name: limitName(t.task) })
       return
     }
     const failed = (what: string) => (e: unknown) => {
