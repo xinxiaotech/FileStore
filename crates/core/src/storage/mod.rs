@@ -80,6 +80,12 @@ pub trait ObjectStore: Send + Sync {
     /// 读出身份标记；没有标记返回 `None`。
     fn identity(&self) -> Result<Option<LocationId>, StorageError>;
 
+    /// 同 [`identity`](Self::identity)，但真的从存储设备上读，不用系统的缓存：盘坏了、拔了，它的
+    /// 文件系统还在时，读过的东西仍读得到。会把休眠的盘叫醒，所以只在要拿它下结论时用。
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
+        self.identity()
+    }
+
     /// 接入记录里 id 是 `expected` 的存储位置：身份标记正是它时才独占根目录、清理上次留下的临时
     /// 文件，之后才能存取。不是它（接着别的盘）返回 [`StorageError::IdentityMismatch`]，没有标记
     /// 也算；这时什么都没有改动。

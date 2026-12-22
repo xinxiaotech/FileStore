@@ -141,6 +141,8 @@ enum Marker {
 #[derive(Default)]
 struct MarkerRead {
     running: bool,
+    /// 正在读的这一次是从设备上读的，没有用缓存。
+    from_device: bool,
     /// 读完了几次。
     done: u64,
     last: Option<Marker>,
@@ -258,13 +260,21 @@ impl ManagedStore {
     }
 
     /// 同 [`Self::check_in_background`]，只核对身份标记，不查空间。
+    ///
+    /// 平时可以用系统缓存里的，免得盘一直睡不着；有调用在驱动里时盘本来就醒着，从设备上读，
+    /// 卡住的盘才看得出来。
     pub fn check_marker_in_background(&self) {
-        in_background(&self.0, |s| &s.checking, Shared::check);
+        let job: fn(&Arc<Shared>) = if self.in_use() {
+            |s| s.check(true)
+        } else {
+            |s| s.check(false)
+        };
+        in_background(&self.0, |s| &s.checking, job);
     }
 
     /// 核对一次身份标记，做完才返回（读有时限）。
     pub fn check(&self) {
-        self.0.check();
+        self.0.check(false);
     }
 }
 
@@ -284,24 +294,24 @@ fn in_background(s: &Arc<Shared>, busy: fn(&Shared) -> &AtomicBool, job: fn(&Arc
 }
 
 impl Shared {
-    fn check(self: &Arc<Self>) {
+    fn check(self: &Arc<Self>, from_device: bool) {
         if self.health.offline() {
-            self.probe();
+            self.probe(from_device);
         } else {
-            let _ = self.identity();
+            let _ = self.identity(from_device);
         }
     }
 
     /// 靠身份标记确认这个存储位置还在不在（见模块说明）。
     fn confirm(self: &Arc<Self>) {
-        match self.read_marker() {
+        match self.read_marker(true) {
             Marker::Unreadable(e) => {
                 self.update(|h| {
                     h.last_error = Some(failure(&e, false));
                     h.confirming = true;
                 });
                 std::thread::sleep(self.opts.confirm_after);
-                match self.read_marker() {
+                match self.read_marker(true) {
                     Marker::Unreadable(e) => self.go_offline(&e),
                     m => self.settle(m),
                 }
@@ -325,8 +335,8 @@ impl Shared {
     /// 离线的存储位置：读到的是它自己的身份标记，就记下又能访问了。
     ///
     /// 不因此回到在线，那要用户上线。以后要是改成自动上线，就从这里触发，只有这一处。
-    fn probe(self: &Arc<Self>) {
-        let reachable = match self.read_marker() {
+    fn probe(self: &Arc<Self>, from_device: bool) {
+        let reachable = match self.read_marker(from_device) {
             Marker::Own => true,
             Marker::Foreign | Marker::Unreadable(_) => false,
             Marker::Unknown(_) => return,
@@ -352,14 +362,28 @@ impl Shared {
         }
     }
 
-    /// 读一次身份标记，最多等 `marker_timeout`。已经有一次在读时等它的结果。
-    fn read_marker(self: &Arc<Self>) -> Marker {
-        let mut r = self.marker.lock().unwrap();
+    /// 读一次身份标记，最多等 `marker_timeout`。已经有一次在读时等它的结果。`from_device`：从设备
+    /// 上读，不用系统的缓存（见 [`ObjectStore::identity_from_device`]）；正在读的那一次可能来自缓存
+    /// 时，等它读完再另读一次。
+    fn read_marker(self: &Arc<Self>, from_device: bool) -> Marker {
+        let deadline = Instant::now() + self.opts.marker_timeout;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let (mut r, _) = self
+            .marker_read
+            .wait_timeout_while(self.marker.lock().unwrap(), left(), |r| {
+                from_device && r.running && !r.from_device
+            })
+            .unwrap();
         let want = r.done + 1;
         if !r.running {
             let me = self.clone();
             let started = std::thread::Builder::new().spawn(move || {
-                let m = match me.inner.identity() {
+                let read = if from_device {
+                    me.inner.identity_from_device()
+                } else {
+                    me.inner.identity()
+                };
+                let m = match read {
                     Ok(Some(id)) if id == me.id => Marker::Own,
                     Ok(_) | Err(StorageError::IdentityMismatch) => Marker::Foreign,
                     Err(e @ StorageError::ProcessLimit(_)) => Marker::Unknown(e),
@@ -375,10 +399,11 @@ impl Shared {
                 return Marker::Unknown(StorageError::ProcessLimit(e.to_string()));
             }
             r.running = true;
+            r.from_device = from_device;
         }
         let (r, _) = self
             .marker_read
-            .wait_timeout_while(r, self.opts.marker_timeout, |r| r.done < want)
+            .wait_timeout_while(r, left(), |r| r.done < want)
             .unwrap();
         match &r.last {
             Some(m) if r.done >= want => m.clone(),
@@ -439,11 +464,11 @@ impl Shared {
     /// 重新读身份标记并和记录的 id 核对：不是它自己的（包括没有标记）就马上离线，返回
     /// “身份不符”；已经离线、正在确认的立刻失败。不占并发名额：别的调用占满时也要能核对。
     /// 有时限，驱动卡住时算读不到。
-    fn identity(self: &Arc<Self>) -> Result<Option<LocationId>, StorageError> {
+    fn identity(self: &Arc<Self>, from_device: bool) -> Result<Option<LocationId>, StorageError> {
         if !self.health.online() {
             return Err(StorageError::Unavailable);
         }
-        let r = match self.read_marker() {
+        let r = match self.read_marker(from_device) {
             Marker::Own => return Ok(Some(self.id)),
             Marker::Foreign => Err(StorageError::IdentityMismatch),
             Marker::Unreadable(e) | Marker::Unknown(e) => Err(e),
@@ -575,7 +600,11 @@ impl ObjectStore for ManagedStore {
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        self.0.identity()
+        self.0.identity(false)
+    }
+
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
+        self.0.identity(true)
     }
 
     fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
@@ -744,6 +773,41 @@ mod tests {
             m.health().reachable()
         });
         assert!(!m.health().online());
+    }
+
+    #[test]
+    fn a_marker_still_in_the_cache_does_not_keep_a_dead_location_online() {
+        let (m, c) = managed(ManagedOptions::default());
+        c.set_marker_cached(true);
+        c.set_offline(true);
+        // 定期核对不访问设备（免得盘一直醒着），看不出来。
+        m.check();
+        assert!(m.health().online());
+        for _ in 0..3 {
+            let _ = m.get(oid(1));
+        }
+        wait_offline(&m);
+    }
+
+    #[test]
+    fn a_location_that_hangs_with_its_marker_in_the_cache_is_noticed_by_the_periodic_check() {
+        let (m, c) = managed(ManagedOptions {
+            marker_timeout: Duration::from_millis(50),
+            ..Default::default()
+        });
+        c.set_marker_cached(true);
+        let held = [Op::Put, Op::Identity].map(|op| c.hold_until_dropped(op));
+        std::thread::scope(|s| {
+            s.spawn(|| m.put(oid(1), b"x"));
+            c.wait_held(1);
+            // 有调用卡在里面：盘本来就醒着，定期核对也从设备上读。
+            wait_until("判定离线", || {
+                m.check_marker_in_background();
+                m.health().offline()
+            });
+            assert!(m.stuck());
+            drop(held);
+        });
     }
 
     #[test]

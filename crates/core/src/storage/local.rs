@@ -87,6 +87,17 @@ mod sys {
             || e.raw_os_error().is_some_and(|c| too_many.contains(&c))
     }
 
+    /// 之后从 `f` 读到的来自设备，不是系统缓存里以前读过的。Linux 上丢掉这个文件干净的缓存页；
+    /// macOS 上让这个句柄的读写不经过缓存；别的系统没有做。是提示，做不成也照常读。
+    pub fn skip_cache(f: &std::fs::File) {
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fadvise(f, 0, None, rustix::fs::Advice::DontNeed);
+        #[cfg(target_os = "macos")]
+        let _ = rustix::fs::fcntl_nocache(f, true);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = f;
+    }
+
     /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。
     #[cfg(unix)]
     pub fn sync_dir(path: &Path) -> io::Result<()> {
@@ -465,8 +476,15 @@ impl LocalStore {
         self.root.join(".location")
     }
 
-    fn read_identity(&self) -> Result<Option<LocationId>, StorageError> {
-        match fs::read_to_string(self.marker()) {
+    fn read_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
+        let read = || {
+            let mut f = File::open(self.marker())?;
+            if from_device {
+                sys::skip_cache(&f);
+            }
+            io::read_to_string(&mut f)
+        };
+        match read() {
             Ok(s) => parse_hex16(&s)
                 .map(|b| Some(LocationId(b)))
                 .ok_or_else(|| StorageError::NeedsAttention("身份标记内容无法识别".into())),
@@ -498,6 +516,13 @@ impl LocalStore {
         self.guard()
     }
 
+    fn check_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
+        self.guard_present()?;
+        let id = self.read_identity(from_device)?;
+        self.inner.lock().unwrap().expected = id;
+        Ok(id)
+    }
+
     /// 没有关闭，目录还在，所在设备没有变（盘没被换掉或没挂载）。
     ///
     /// 访问目录时不拿着 `inner` 的锁：目录所在的文件系统卡住时，`close` 还能马上放开独占锁。
@@ -512,7 +537,7 @@ impl LocalStore {
         let meta = fs::metadata(&self.root).map_err(|e| classify(&e))?;
         if device_of(&meta) != self.device {
             // 设备变了：重新核对标记，和接入时一致才继续。
-            let now = self.read_identity()?;
+            let now = self.read_identity(false)?;
             if expected.is_none() || now != expected {
                 return Err(StorageError::IdentityMismatch);
             }
@@ -628,10 +653,11 @@ impl ObjectStore for LocalStore {
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        self.guard_present()?;
-        let id = self.read_identity()?;
-        self.inner.lock().unwrap().expected = id;
-        Ok(id)
+        self.check_identity(false)
+    }
+
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
+        self.check_identity(true)
     }
 
     fn claim(&self, expected: LocationId) -> Result<(), StorageError> {

@@ -2185,6 +2185,23 @@ mod tests {
     }
 
     #[test]
+    fn a_surplus_copy_stays_when_the_other_one_is_on_a_dead_disk_with_a_cached_marker() {
+        use crate::placement::{ReplicaRequirementClause, Selector};
+        let r = rig();
+        r.write_file();
+        // a 的盘坏了，身份标记还在系统的缓存里；此后还没有人访问过它。
+        let a = r.mem.control("a").unwrap();
+        a.set_marker_cached(true);
+        a.set_offline(true);
+        r.policy.0.lock().unwrap().expected_placement =
+            vec![ReplicaRequirementClause::n_of(1, Selector::any())];
+        r.live.invalidate();
+        let _ = r.layer.reconcile();
+        let left = occupancy(&r.meta, "b").unwrap().replica_count;
+        assert_eq!(left, 1, "b 上的是唯一读得到的一份");
+    }
+
+    #[test]
     fn bringing_online_a_location_whose_disk_was_just_swapped_does_not_say_it_is_online() {
         let r = rig();
         // 没有任何调用发现它被换掉了，记着的还是在线。

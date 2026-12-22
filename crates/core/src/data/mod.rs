@@ -878,10 +878,14 @@ impl DataLayer {
     }
 
     /// 现在能不能靠这个存储位置上的文件：视图里可用、已经接入，并且读得到自己的身份标记。
-    /// 视图里的在线可能是旧的，盘刚被换掉、还没有别的调用发现时，那里其实没有副本。移除别处的副本
+    /// 视图里的在线可能是旧的，盘刚坏了、被换掉、还没有别的调用发现时，那里其实没有副本；所以标记
+    /// 从设备上读，不用系统的缓存。移除别处的副本
     /// 之前、把找回的文件记成副本之前都按它判断。
     pub(crate) fn can_rely_on(&self, l: &LocationInfo) -> bool {
-        l.available() && self.store(l.id).is_some_and(|s| s.identity().is_ok())
+        l.available()
+            && self
+                .store(l.id)
+                .is_some_and(|s| s.identity_from_device().is_ok())
     }
 
     // ---- 内部 ----

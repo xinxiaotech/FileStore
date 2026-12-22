@@ -48,6 +48,8 @@ struct State {
     capacity: Option<u64>,
     identity: Option<LocationId>,
     offline: bool,
+    /// 盘没了，身份标记还能从缓存里读到（见 [`Control::set_marker_cached`]）。
+    marker_cached: bool,
     read_only: bool,
     delay: Duration,
     failures: HashMap<Op, VecDeque<StorageError>>,
@@ -80,6 +82,12 @@ impl Control {
     /// 让整块盘离线：所有调用返回“不可用”。数据保留。
     pub fn set_offline(&self, offline: bool) {
         self.disk.lock().offline = offline;
+    }
+
+    /// 身份标记在系统的缓存里：盘离线、卡住时平常的读照样读得到它，
+    /// [`ObjectStore::identity_from_device`] 才看得出来。
+    pub fn set_marker_cached(&self, cached: bool) {
+        self.disk.lock().marker_cached = cached;
     }
 
     /// 让整块盘变成只读：写入类调用返回“只读”。
@@ -385,6 +393,16 @@ impl ObjectStore for MemoryStore {
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
+        {
+            let st = self.disk.lock();
+            if st.marker_cached {
+                return Ok(st.identity);
+            }
+        }
+        self.identity_from_device()
+    }
+
+    fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
         let id = self.enter(Op::Identity)?.identity;
         if let Some(id) = id {
             let _ = self.expected.set(id);
