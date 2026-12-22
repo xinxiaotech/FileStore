@@ -386,7 +386,16 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         }
         LocationCommand::Remove { name, force } => {
             let meta = open_meta(db, true)?;
-            let r = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
+            let r = locations::remove(&meta, &name, force).map_err(|e| {
+                let e = e.to_string();
+                if e.starts_with(locations::STILL_NAMED) {
+                    format!(
+                        "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
+                    )
+                } else {
+                    e
+                }
+            })?;
             println!("已移除 {name}");
             println!(
                 "它里面的文件都没有删：如果有元数据库快照（metadata/ 目录，没有加密，含全部文件名和目录），也留在那里。盘要给别人用时，先删掉它们"

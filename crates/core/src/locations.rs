@@ -488,6 +488,9 @@ pub struct Removed {
     pub named_by: Vec<String>,
 }
 
+/// 还有设置点名它、因此拒绝移除时，错误的开头。
+pub const STILL_NAMED: &str = "这个存储位置还被点名";
+
 /// 移除一个存储位置的记录（不动里面的文件）。
 ///
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
@@ -506,7 +509,7 @@ pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<Removed, ControlEr
     let occ = occupancy(meta, name)?;
     let still_named = |named: &[String]| {
         ControlError(format!(
-            "这个存储位置还被点名：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
+            "{STILL_NAMED}：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
             named.join("、")
         ))
     };

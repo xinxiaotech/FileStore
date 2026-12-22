@@ -187,8 +187,32 @@ fn err(e: impl ToString) -> Failure {
     e.to_string()
 }
 
+/// `text` 写在要条件（`标签=值`）的地方，没有读懂，出错的说法是 `error`。里面有现有的存储位置的名字时
+/// 改成提示用哪个参数点名（`how` 给出名字时的写法），别的照原来的说。
+fn or_name_hint(meta: &Meta, text: &str, error: Failure, how: impl Fn(&str) -> String) -> Failure {
+    let list = locations::list(meta).unwrap_or_default();
+    let is_name = |t: &&str| list.iter().any(|r| r.name == *t);
+    let name = std::iter::once(text)
+        .chain(text.split([',', '，', '、']))
+        .map(str::trim)
+        .find(is_name);
+    match name {
+        Some(n) => format!(
+            "{n} 是存储位置的名字，这里要写存储位置条件（标签=值）；点名存储位置用 {}",
+            how(n)
+        ),
+        None => error,
+    }
+}
+
 /// 引用一个副本要求：先按名字找；找不到又写成 `标签=值` 的，用自动生成的“1 份，放在 标签=值”。
-fn cache_requirement(config: &mut PolicyConfig, text: &str) -> Result<RequirementId, Failure> {
+/// `at` 是点名存储位置的参数。
+fn cache_requirement(
+    meta: &Meta,
+    config: &mut PolicyConfig,
+    text: &str,
+    at: &str,
+) -> Result<RequirementId, Failure> {
     if let Some(r) = config.requirement_named(text) {
         return Ok(r.id);
     }
@@ -196,9 +220,8 @@ fn cache_requirement(config: &mut PolicyConfig, text: &str) -> Result<Requiremen
         let sel = policy_store::parse_selector(text).map_err(err)?;
         return Ok(config.auto_requirement(&[ReplicaRequirementClause::n_of(1, sel)]));
     }
-    Err(format!(
-        "没有名为 {text} 的副本要求（缓存也可以写成 标签=值）"
-    ))
+    let error = format!("没有名为 {text} 的副本要求（缓存也可以写成 标签=值）");
+    Err(or_name_hint(meta, text, error, |n| format!("{at} {n}")))
 }
 
 /// 点名的存储位置：执行命令这时的名字换成 id，没有这个名字就拒绝。
@@ -279,7 +302,7 @@ fn edit_parts(
         if let Some(text) = &a.read_cache {
             r.cache = match text.as_str() {
                 "" => None,
-                t => Some(cache_requirement(config, t)?),
+                t => Some(cache_requirement(meta, config, t, "--read-cache-at")?),
             };
         }
         if read_at.is_some() {
@@ -306,7 +329,7 @@ fn edit_parts(
         if let Some(text) = &a.write_cache {
             w.cache = match text.as_str() {
                 "" => None,
-                t => Some(cache_requirement(config, t)?),
+                t => Some(cache_requirement(meta, config, t, "--write-cache-at")?),
             };
         }
         if write_at.is_some() {
@@ -483,7 +506,9 @@ pub(crate) fn policy(
         fallback
             .map(|v| match v.trim() {
                 "" => Ok(None),
-                v => policy_store::parse_selector(v).map(Some).map_err(err),
+                v => policy_store::parse_selector(v)
+                    .map(Some)
+                    .map_err(|e| or_name_hint(meta, v, err(e), |n| format!("--fallback-at {n}"))),
             })
             .transpose()?
     } else {
@@ -510,7 +535,12 @@ pub(crate) fn policy(
     Ok(())
 }
 
-fn parse_clause(text: &str) -> Result<ReplicaRequirementClause, Failure> {
+/// 第 `number` 个 `--clause`。
+fn parse_clause(
+    meta: &Meta,
+    number: usize,
+    text: &str,
+) -> Result<ReplicaRequirementClause, Failure> {
     let mut it = text.splitn(3, ':');
     let count = it.next().unwrap_or_default().trim();
     let count = match count {
@@ -520,8 +550,12 @@ fn parse_clause(text: &str) -> Result<ReplicaRequirementClause, Failure> {
                 .map_err(|_| format!("条目的份数要是正整数或 all：{text}"))?,
         ),
     };
-    let selector =
-        policy_store::parse_clause_selector(it.next().unwrap_or_default().trim()).map_err(err)?;
+    let conditions = it.next().unwrap_or_default().trim();
+    let selector = policy_store::parse_clause_selector(conditions).map_err(|e| {
+        or_name_hint(meta, conditions, err(e), |n| {
+            format!("--at {number}={n}，这个 --clause 里不写条件")
+        })
+    })?;
     let spread_by = it
         .next()
         .map(|s| s.trim().to_string())
@@ -541,7 +575,8 @@ fn parse_clauses(
 ) -> Result<Vec<ReplicaRequirementClause>, Failure> {
     let mut out = clauses
         .iter()
-        .map(|c| parse_clause(c))
+        .enumerate()
+        .map(|(i, c)| parse_clause(meta, i + 1, c))
         .collect::<Result<Vec<_>, _>>()?;
     let mut named: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
     for a in at {

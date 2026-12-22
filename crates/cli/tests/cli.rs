@@ -279,7 +279,23 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     assert!(fail(&with(&["1", "--at", "2=d0"])).contains("第 2 个条目不存在"));
     assert!(fail(&with(&["1", "--at", "d0"])).contains("条目的序号"));
     assert!(fail(&with(&["1:a=b", "--at", "1=d0"])).contains("只能用一种"));
-    fail(&with(&["1:d0"]));
+    // 名字写在了要条件的地方：说该用哪个参数；不是名字的照原来的说。
+    let why = fail(&with(&["1", "--clause", "all:d0"]));
+    assert!(why.contains("点名存储位置用 --at 2=d0"), "{why}");
+    let why = fail(&with(&["1:dx"]));
+    assert!(
+        why.contains("要写成 键=值") && !why.contains("--at"),
+        "{why}"
+    );
+    for (arg, at) in [
+        ("--fallback", "--fallback-at d1"),
+        ("--read-cache", "--read-cache-at d1"),
+        ("--write-cache", "--write-cache-at d1"),
+    ] {
+        let why = fail(&["fs", "policy", arg, "d1"]);
+        assert!(why.contains(at), "{arg}: {why}");
+        assert!(!fail(&["fs", "policy", arg, "dx"]).contains("-at"));
+    }
     assert!(ok(&db, &["fs", "requirement", "list"], None).contains("还没有副本要求"));
     // 第 1 个条目点名两块，第 2 个照旧。
     let named = with(&["all", "--clause", "1:a=b", "--at", "1=d0", "--at", "1=d1"]);
@@ -373,7 +389,8 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     assert!(
         refused.contains("副本要求 两块（文件系统级设置 · 预期位置）")
             && refused.contains("文件系统级设置 · 写缓存")
-            && refused.contains("备用存储位置"),
+            && refused.contains("备用存储位置")
+            && refused.contains("fs requirement set（--clause 和 --at）改"),
         "{refused}"
     );
     // 强制移除之后显示“已移除的存储位置”，条目算未达成，别处的副本都在。
