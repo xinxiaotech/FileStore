@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { errorText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected } from '../api/locations'
+import { ApiError, errorText } from '../api'
+import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, getUsage, removeLocation, renameLocation, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { getPeriodic } from '../api/tasks'
 import { getPolicy } from '../api/policy'
 import { takeIntent, useApp } from '../app'
@@ -14,7 +14,7 @@ import { checkEveryText, drainOfflineText, type CheckEvery, type LocationAction,
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { navigate } from '../route'
-import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, OnlineRejectedDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog } from '../views/LocationDialogs'
+import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, OnlineRejectedDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog, type RefusedRemoval } from '../views/LocationDialogs'
 import { namedText } from '../views/clause'
 import { LocationsView } from '../views/LocationsView'
 
@@ -79,11 +79,33 @@ function CheckEveryEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo;
   return <CheckEveryDialog l={l} global={fs.data?.setting ?? null} globalError={fs.error} builtin={fs.data?.builtin} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
+/** 强制移除：带着看过的两个数去移除；被拒绝时留在对话框里，重新算。onRemoved 的 at 是还有好副本、但现在读不到的存储位置。 */
+function ForceRemoveConfirm({ l, onCancel, onRemoved }: { l: LocationInfo; onCancel: () => void; onRemoved: (r: Removed, at: string[]) => void }) {
+  const { state, again, stop } = useLocationPreview({ name: l.name, change: 'remove' })
+  const [busy, setBusy] = useState(false)
+  const [refused, setRefused] = useState<RefusedRemoval>()
+  if (state == null) return null
+  const remove = async () => {
+    if (state.at !== 'ready') return
+    const { lost, unreadable } = state.preview
+    setBusy(true)
+    setRefused(undefined)
+    try {
+      onRemoved(await forceRemoveLocation(l.name, lost.count, unreadable.count), unreadable.at)
+    } catch (e) {
+      setBusy(false)
+      setRefused({ error: errorText(e), lost: lost.count, unreadable: unreadable.count })
+      if (e instanceof ApiError && e.status === 409) again()
+    }
+  }
+  return <ForceRemoveDialog l={l} preview={state} onAgain={again} onStop={stop} refused={refused} busy={busy} onCancel={onCancel} onConfirm={() => void remove()} />
+}
+
 /**
  * 下线、排空、移除、强制移除前的确认：副本数、唯一副本的字节数、等待回收的文件数用刚读到的。
  * 下线时后端给不出涉及哪些文件，对话框在那里标“未实现”。排空时 onConfirm 收到这次排空可不可以用备用存储位置。
  */
-function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void }) {
+function ConfirmDialog({ kind, l, onCancel, onConfirm, onRemoved }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void; onRemoved: (r: Removed, at: string[]) => void }) {
   const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data
   const now: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
   switch (kind) {
@@ -94,7 +116,7 @@ function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l:
     case 'remove':
       return <RemoveDialog l={now} pendingDeleteCount={usage?.pendingDeleteCount} onCancel={onCancel} onConfirm={() => onConfirm()} />
     case 'force-remove':
-      return <ForceRemoveDialog l={now} onCancel={onCancel} onConfirm={() => onConfirm()} />
+      return <ForceRemoveConfirm l={now} onCancel={onCancel} onRemoved={onRemoved} />
   }
 }
 
@@ -135,17 +157,22 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   /** 改了一个离线的存储位置的期望状态：报告里接着说明它还是离线，不能让人以为已经能用了。 */
   const stillOffline = (l: LocationInfo) => (l.observed === 'offline' ? '它现在离线，点“上线”之后才能使用。' : '')
 
-  const remove = async (l: LocationInfo, force: boolean) => {
+  /** 移除之后报告结果，并离开它的详情。 */
+  const removed = (l: LocationInfo, r: Removed, at: string[] = []) => {
+    const lost = r.lost > 0 ? `有 ${r.lost.toLocaleString()} 个 object 别处没有好的副本，这些数据从此读不到。` : ''
+    const unreadable = r.unreadable > 0 ? `有 ${r.unreadable.toLocaleString()} 个 object 的好副本都在现在读不到的${at.length > 0 ? ` ${at.join('、')} ` : '存储位置'}上，等它们上线才读得到。` : ''
+    const q = r.quarantined > 0 ? `${r.quarantined.toLocaleString()} 份被隔离的副本的记录一并丢掉了。` : ''
+    const named = r.namedBy.length > 0 ? `还点名它的设置：${r.namedBy.join('、')}，到放置策略页去掉或换掉它。` : ''
+    notify(lost || unreadable ? 'bad' : 'ok', `已移除“${l.name}”。${lost}${unreadable}${q}${named}存储位置里的文件没有删除。`)
+    if (selectedId === l.id) navigate('locations')
+    reload()
+  }
+
+  const remove = async (l: LocationInfo) => {
     try {
-      const { lost, quarantined, namedBy } = await removeLocation(l.name, force)
-      const q = quarantined > 0 ? `${quarantined.toLocaleString()} 份被隔离的副本的记录一并丢掉了。` : ''
-      const named = namedBy.length > 0 ? `还点名它的设置：${namedBy.join('、')}，到放置策略页去掉或换掉它。` : ''
-      if (lost > 0) notify('bad', `已强制移除“${l.name}”：有 ${lost.toLocaleString()} 个 object 只在它上面有副本，这些数据在 FileStore 里从此读不到。${q}${named}存储位置里的文件没有删除。`)
-      else notify('ok', `已${force ? '强制' : ''}移除“${l.name}”${force ? '，没有数据因此读不到' : ''}。${q}${named}存储位置里的文件没有删除。`)
-      if (selectedId === l.id) navigate('locations')
+      removed(l, await removeLocation(l.name))
     } catch (e) {
       notify('bad', `移除“${l.name}”没有成功：${errorText(e)}`)
-    } finally {
       reload()
     }
   }
@@ -181,7 +208,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
-  const confirmed = (kind: ConfirmKind, l: LocationInfo, allowFallback = true) => {
+  const confirmed = (kind: Exclude<ConfirmKind, 'force-remove'>, l: LocationInfo, allowFallback = true) => {
     show(null)
     switch (kind) {
       case 'take-offline':
@@ -193,9 +220,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
           `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${drainOfflineText(l) ?? ''}${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
         )
       case 'remove':
-        return void remove(l, false)
-      case 'force-remove':
-        return void remove(l, true)
+        return void remove(l)
     }
   }
 
@@ -279,7 +304,18 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     if (kind === 'edit-tags') return <TagsEdit l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
     if (kind === 'set-check-every') return <CheckEveryEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveCheckEvery(l, setting)} />
     if (kind === 'set-reserve') return <ReserveEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveReserve(l, setting)} />
-    return <ConfirmDialog kind={kind} l={l} onCancel={close} onConfirm={(allowFallback) => confirmed(kind, l, allowFallback)} />
+    return (
+      <ConfirmDialog
+        kind={kind}
+        l={l}
+        onCancel={close}
+        onConfirm={(allowFallback) => kind !== 'force-remove' && confirmed(kind, l, allowFallback)}
+        onRemoved={(r, at) => {
+          show(null)
+          removed(l, r, at)
+        }}
+      />
+    )
   }
 
   return (

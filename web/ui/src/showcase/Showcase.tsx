@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
-import { computing, drainNamed, drainNoFallback, drainOffline, drainPartly, drainWithFallback, enableCannotWrite, enableCopies, enableManyRoutes, failed, previewNothing, queued, ready, stopped, tagsMove, tagsShort } from '../fixtures/locationPreview'
+import { computing, drainNamed, drainNoFallback, drainOffline, drainPartly, drainWithFallback, enableCannotWrite, enableCopies, enableManyRoutes, failed, previewNothing, queued, ready, removeLosing, removeSafe, removeSettingsUnreadable, removeUnreadable, removeWorse, stopped, tagsMove, tagsShort } from '../fixtures/locationPreview'
 import { overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftFsNamed, requirementNamesRemoved, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
@@ -37,7 +37,7 @@ interface Story { id: string; group: string; title: string; desc: string; el: Re
 
 const noop = () => {}
 const GiB = 1024 ** 3
-/** WD-8T 上的唯一副本：下线前的检查和强制移除列出的同一批。 */
+/** WD-8T 上的唯一副本：下线前的检查列出的。 */
 const wd8tOnly = [{ what: '/照片/2024/原片/…', fileCount: 611, bytes: 4.17 * GiB }, { what: '/照片/2024/IMG_2043.CR3', fileCount: 1, bytes: 30.2 * 1024 ** 2 }]
 
 /** 还没有排空的旧盘，和排空对话框里的几个操作。 */
@@ -183,10 +183,18 @@ const stories: Story[] = [
   { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-quarantined', group: '存储位置 · 对话框', title: '移除（还有被隔离的副本）', desc: '已经排空，这里还有检查时隔离的副本：它们不挡移除，对话框先说明有几份，移除时记录丢掉、文件留在存储位置里。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, quarantinedCount: 3 }} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-named', group: '存储位置 · 对话框', title: '移除（还被点名）', desc: '已经排空，但有副本要求和备用存储位置点名它：列出是哪些，先改掉才能移除。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, namedBy: ['副本要求 归档（第 3 条 · 预期位置）', '备用存储位置'] }} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-force-named', group: '存储位置 · 对话框', title: '强制移除（还被点名）', desc: '点名它的设置不挡强制移除，先说明移除之后会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] }} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-force-named-fallback', group: '存储位置 · 对话框', title: '强制移除（只有备用存储位置点名它）', desc: '没有条目点名它，不说条目未达成：说明备用存储位置少了它会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['备用存储位置'] }} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-force', group: '存储位置 · 对话框', title: '强制移除', desc: '要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有唯一副本）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force', group: '存储位置 · 对话框', title: '强制移除（会丢失数据）', desc: '先说会永久读不到多少，列出其中一些文件（最多 20 个）；要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeLosing)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-safe', group: '存储位置 · 对话框', title: '强制移除（没有数据读不到）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-unreadable', group: '存储位置 · 对话框', title: '强制移除（要等别的存储位置上线、只剩被隔离的副本）', desc: '这两种不算丢失，分开说；同样要再确认一次。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], quarantinedCount: 2 }} preview={ready(removeUnreadable)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-worse', group: '存储位置 · 对话框', title: '强制移除：确认之后变多了，没有移除', desc: '服务端按移除那一刻重新数，比确认的多就拒绝：说从多少变成多少，看过新的数字、重新勾选再确认。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeWorse)} refused={{ error: '', lost: removeLosing.lost.count, unreadable: 0 }} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-refused', group: '存储位置 · 对话框', title: '强制移除：别的原因没有移除', desc: '照服务端给的原因说。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeLosing)} refused={{ error: '元数据库正忙', lost: removeLosing.lost.count, unreadable: 0 }} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-computing', group: '存储位置 · 对话框', title: '强制移除：正在算', desc: '算出来之前不能移除。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={computing} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-stopped', group: '存储位置 · 对话框', title: '强制移除：用户不等了', desc: '说不出会读不到什么，不能移除，只能重新算。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={stopped} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-failed', group: '存储位置 · 对话框', title: '强制移除：没算出来', desc: '说明原因；不能移除，只能重新算。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={failed} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-stale', group: '存储位置 · 对话框', title: '强制移除：算好之后情况变了', desc: '重新算之前不能移除。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeLosing, true)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-settings', group: '存储位置 · 对话框', title: '强制移除：放置设置读不懂', desc: '会读不到哪些数据照样说得出，说不出别处要补多少；仍可以移除。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeSettingsUnreadable)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-named', group: '存储位置 · 对话框', title: '强制移除（还被点名）', desc: '点名它的设置不挡强制移除，先说明移除之后会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] }} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-force-named-fallback', group: '存储位置 · 对话框', title: '强制移除（只有备用存储位置点名它）', desc: '没有条目点名它，不说条目未达成：说明备用存储位置少了它会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['备用存储位置'] }} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
   { id: 'pol-list', group: '放置策略', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
   { id: 'pol-edit', group: '放置策略', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：有一份在离线的盘上，多余的现在不回收，单独说明以后会回收多少。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
   { id: 'pol-conflict', group: '放置策略', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：多出的份数靠写缓存或备用存储位置补，都凑不够时这些文件的写入失败，不悄悄少存。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },

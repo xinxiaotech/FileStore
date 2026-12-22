@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
-import type { PreviewState } from '../model/locationPreview'
+import { losesData, type LocationPreview, type PreviewState } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { PreviewPanel } from './PreviewPanel'
@@ -74,14 +74,24 @@ export function TakeOfflineDialog(p: {
   )
 }
 
+/** 上一次强制移除被拒绝：服务端给的原因，和那次确认的两个数。 */
+export interface RefusedRemoval {
+  error: string
+  lost: number
+  unreadable: number
+}
+
 /**
- * 强制移除：没有排空就移除。要输入名称；它还有唯一副本时再确认一次。
- * affected 是唯一副本在这里的数据（和下线前的检查一样按目录或文件列出），移除后读不到；后端还没有时不给，列表处标“未实现”。
+ * 强制移除：没有排空就移除。先看过会读不到哪些数据，输入名称；有数据会读不到时再确认一次。
+ * 没有算出来、或者算好之后情况变了，都不能移除：说不出会丢失什么时不让人确认。
+ * refused：确认之后被拒绝（多半是预览之后丢失的变多了），这时重新算，看过新的数字再确认。
  */
-export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData; onCancel: () => void; onConfirm: () => void }) {
+export function ForceRemoveDialog(p: PreviewProps & { l: LocationInfo; refused?: RefusedRemoval; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
-  const [ok, setOk] = useState(false)
-  const unique = p.l.uniqueBytes > 0
+  // 勾的是哪一次的数字：重新算出来的要重新勾。
+  const [okFor, setOkFor] = useState<LocationPreview | null>(null)
+  const plan = p.preview.at === 'ready' && !p.preview.stale ? p.preview.preview : null
+  const loses = plan != null && losesData(plan)
   return (
     <Dialog
       title={`强制移除“${p.l.name}”`}
@@ -89,30 +99,15 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn danger-fill" disabled={typed !== p.l.name || (unique && !ok)} onClick={p.onConfirm}>
+          <button type="button" className="btn danger-fill" disabled={plan == null || typed !== p.l.name || (loses && okFor !== plan) || p.busy} onClick={p.onConfirm}>
             强制移除
           </button>
         </>
       }
     >
-      {unique ? (
-        <Note kind="bad">
-          它还有 <b>{size(p.l.uniqueBytes)} 唯一副本</b>。强制移除后，系统不再认得这里的数据：存储位置里的文件不会被删除，但{' '}
-          <b>{p.l.uniqueFileCount == null ? '这些数据涉及的文件' : `${p.l.uniqueFileCount.toLocaleString()} 个文件`}</b>在 FileStore 里将永久读不到。
-        </Note>
-      ) : (
-        <Note kind="warn">
-          它没有排空。这里没有唯一副本，强制移除不会让文件读不到；系统不再管理它，存储位置里的文件不会被删除。
-        </Note>
-      )}
-      {unique && p.affected == null && <div><Pending state="未实现">按目录或文件列出读不到的数据</Pending></div>}
-      {p.affected != null && p.affected.length > 0 && (
-        <table style={{ minWidth: 0 }}>
-          <thead><tr><th>读不到的数据</th><th>文件</th><th>字节</th></tr></thead>
-          <tbody>{p.affected.map((a) => <tr key={a.what}><td>{a.what}</td><td>{a.fileCount.toLocaleString()}</td><td>{size(a.bytes)}</td></tr>)}</tbody>
-        </table>
-      )}
-      {p.l.bytes > p.l.uniqueBytes && <span className="muted">{`${unique ? '其余' : '这里的'} ${size(p.l.bytes - p.l.uniqueBytes)} 在别处有副本，移除后按放置策略在其他存储位置补齐${namedByRequirement(p.l) ? '；点名它的条目只在它点名的别的存储位置里补' : ''}。`}</span>}
+      <span>系统不再管理它，里面的文件不会被删除。</span>
+      {p.refused && <Note kind="bad"><b>刚才没有移除：</b>{refusedText(p.refused, p.preview)}</Note>}
+      <PreviewPanel state={p.preview} kind="remove" onAgain={p.onAgain} onStop={p.onStop} />
       {(p.l.quarantinedCount ?? 0) > 0 && <span className="muted">{`这里还有 ${p.l.quarantinedCount!.toLocaleString()} 份被隔离的副本：它们的记录一并丢掉，文件留在存储位置里。`}</span>}
       {(p.l.namedBy?.length ?? 0) > 0 && (
         <Note kind="warn">
@@ -124,14 +119,26 @@ export function ForceRemoveDialog(p: { l: LocationInfo; affected?: AffectedData;
         <span>输入名称确认</span>
         <input type="text" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={p.l.name} />
       </label>
-      {unique && (
+      {loses && (
         <label className="check">
-          <input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
-          <span>我明白这些数据将无法从 FileStore 找回</span>
+          <input type="checkbox" checked={okFor === plan} onChange={(e) => setOkFor(e.target.checked ? plan : null)} />
+          <span>我看过了，知道这些数据会读不到</span>
         </label>
       )}
     </Dialog>
   )
+}
+
+/** 被拒绝的原因：重新算出来真的变多了就直接说从多少变成多少，别的原因照服务端说的。 */
+function refusedText(r: RefusedRemoval, now: PreviewState): string {
+  if (now.at === 'computing') return '正在重新算会读不到哪些数据。'
+  if (now.at === 'ready') {
+    const { lost, unreadable } = now.preview
+    const grew = (what: string, from: number, to: number) => (to > from ? `${what}的从 ${from.toLocaleString()} 个 object 变成了 ${to.toLocaleString()} 个` : '')
+    const more = [grew('永久读不到', r.lost, lost.count), grew('暂时读不到', r.unreadable, unreadable.count)].filter(Boolean)
+    if (more.length > 0) return `你确认之后情况变了，${more.join('，')}。看过下面的数字，再决定要不要移除。`
+  }
+  return r.error
 }
 
 /** 强制移除之后，点名它的设置会怎样：副本要求的条目和备用存储位置不一样。 */

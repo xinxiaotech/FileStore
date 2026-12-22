@@ -107,6 +107,11 @@ function Moves({ p, kind, noFallback }: { p: LocationPreview; kind: PreviewKind;
   if (p.settingsUnreadable) return <Note kind="warn">{`放置设置读不懂（${p.settingsUnreadable}），算不出移除后别处要补多少副本。`}</Note>
   const nothing = nothingMoves(p)
   const stuck = sum(p.stuck)
+  // 会丢失的文件上面已经说了：只有它们的副本变少时不再说一遍。
+  const beyond = (count: number) => (count > p.lost.fileCount ? count : 0)
+  const belowMin = beyond(p.belowMinFileCount)
+  const belowPolicy = beyond(p.belowPolicyFileCount)
+  const fewer = p.fewer && beyond(p.fewer.files) > 0 ? p.fewer : null
   const tight = p.targets.filter((t) => t.room != null)
   return (
     <>
@@ -137,11 +142,11 @@ function Moves({ p, kind, noFallback }: { p: LocationPreview; kind: PreviewKind;
           {noFallback && <div>勾上下面那一项，其中保底份数需要的就可以放到备用存储位置。</div>}
         </Note>
       )}
-      {(p.belowMinFileCount > 0 || p.belowPolicyFileCount > 0 || p.fewer) && (
+      {(belowMin > 0 || belowPolicy > 0 || fewer) && (
         <Note kind="warn">
-          {p.fewer && <div>{`${n(p.fewer.files)} 个文件的持久副本会从 ${p.fewer.from} 份减到 ${p.fewer.to} 份。`}</div>}
-          {p.belowPolicyFileCount > 0 && <div>{`${n(p.belowPolicyFileCount)} 个文件的副本会少于策略要求的。`}</div>}
-          {p.belowMinFileCount > 0 && <div>{`${n(p.belowMinFileCount)} 个文件的副本会少于保底份数。`}</div>}
+          {fewer && <div>{`${n(fewer.files)} 个文件的持久副本会从 ${fewer.from} 份减到 ${fewer.to} 份。`}</div>}
+          {belowPolicy > 0 && <div>{`${n(belowPolicy)} 个文件的副本会少于策略要求的。`}</div>}
+          {belowMin > 0 && <div>{`${n(belowMin)} 个文件的副本会少于保底份数。`}</div>}
         </Note>
       )}
       {p.later && <span className="muted">{laterText(p.later)}</span>}
@@ -170,7 +175,8 @@ function Losses({ p }: { p: LocationPreview }) {
 
 function lossWho(l: Loss): string {
   const who = [l.fileCount > 0 && `${n(l.fileCount)} 个文件`, l.orphanBlobCount > 0 && `${n(l.orphanBlobCount)} 个不属于任何文件的 blob`].filter(Boolean).join('和 ')
-  return `${who || `${n(l.count)} 个 object`} `
+  // 英文词后面空一格。
+  return l.orphanBlobCount > 0 || !who ? `${who || `${n(l.count)} 个 object`} ` : who
 }
 
 function LossNote({ kind, head, why, l }: { kind: 'bad' | 'warn'; head: string; why: string; l: Loss }) {

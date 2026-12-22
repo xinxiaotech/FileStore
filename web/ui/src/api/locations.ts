@@ -235,12 +235,22 @@ export interface LocationUsage {
 
 export const getUsage = (name: string) => get<LocationUsage>('/api/location/usage', { name })
 
-/**
- * 移除存储位置的记录（不动里面的文件）。这里被隔离的副本不挡移除，记录一并丢掉、文件留在原处（quarantined 是份数）；
- * force 时还丢掉这里的副本记录，lost 是因此读不到的 object 数；namedBy 是还点名它的设置，从此显示“已移除的存储位置”。
- * 不是 force 时，还有设置点名它就拒绝。
- */
-export const removeLocation = (name: string, force: boolean) => post<{ lost: number; quarantined: number; namedBy: string[] }>('/api/location/remove', { name, force })
+/** 移除的结果：quarantined 是一并丢掉的被隔离的副本的记录份数，它们的文件留在原处。 */
+export interface Removed {
+  /** 从此读不到的 object 数。 */
+  lost: number
+  /** 要等别的存储位置上线才读得到的 object 数。 */
+  unreadable: number
+  quarantined: number
+  /** 还点名它的设置（强制移除时可能有），从此显示“已移除的存储位置”。 */
+  namedBy: string[]
+}
+
+/** 移除一个空的存储位置的记录（不动里面的文件）。还有副本、等待回收的文件，或者还有设置点名它时拒绝。 */
+export const removeLocation = (name: string) => post<Removed>('/api/location/remove', { name })
+
+/** 强制移除：连同这里的副本记录。lost、unreadable 是用户确认过的、预览说的 object 数，现在比它们多就拒绝（409）。 */
+export const forceRemoveLocation = (name: string, lost: number, unreadable: number) => post<Removed>('/api/location/remove', { name, force: true, lost, unreadable })
 
 /** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
 export const setLocationReserve = (name: string, setting: Reserve | null) =>
