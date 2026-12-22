@@ -9,6 +9,7 @@ mod check;
 mod compact;
 mod error;
 mod extents;
+mod forecast;
 mod inspect;
 mod quarantine;
 mod reconcile;
@@ -1714,41 +1715,59 @@ pub struct ReclaimReport {
 pub(crate) struct Replica {
     pub loc: LocationId,
     pub cache: bool,
+    /// 备用副本（总是缓存副本）。
+    pub fallback: bool,
+    /// 暂缓修复的（检查发现有问题、因为存储位置暂停了自动修复而没有隔离），或者照常修复之后
+    /// 确认丢失的：多半是坏的。
+    pub held: bool,
 }
 
 /// 一个 object 的副本记录，分成算数的和被隔离的。
 ///
 /// 被隔离的副本不满足预期位置的条目、不算进保底份数、读取不用；但它的文件还占着那个存储
 /// 位置上这个 object 的名字，所以那里不能再放一份，直到用户删掉它。
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ObjectReplicas {
     /// 算数的副本（没有被隔离的）。
     pub counted: Vec<Replica>,
     /// 有这个 object 被隔离的副本的存储位置。
     pub quarantined: BTreeSet<LocationId>,
+    /// 有没有哪个存储位置记着这个 object 有暂缓修复的或者确认丢失的副本。
+    pub any_held: bool,
 }
 
-fn replicas_of(c: &rusqlite::Connection, object: ObjectId) -> Result<ObjectReplicas, DataError> {
-    let mut stmt = c.prepare(
-        "SELECT location_id, expire_at, quarantined_at IS NOT NULL FROM replica WHERE object_id=?1",
+pub(crate) fn replicas_of(
+    c: &rusqlite::Connection,
+    object: ObjectId,
+) -> Result<ObjectReplicas, DataError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT location_id, expire_at IS NOT NULL, quarantined_at IS NOT NULL, fallback
+         FROM replica WHERE object_id=?1 ORDER BY location_id",
     )?;
     let rows = stmt.query_map(params![object.0.as_slice()], |r| {
         Ok((
             r.get::<_, Vec<u8>>(0)?,
-            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, bool>(1)?,
             r.get::<_, bool>(2)?,
+            r.get::<_, bool>(3)?,
         ))
     })?;
-    let mut out = ObjectReplicas::default();
+    let held = repair::held_locations(c, object)?;
+    let mut out = ObjectReplicas {
+        any_held: !held.is_empty(),
+        ..ObjectReplicas::default()
+    };
     for row in rows {
-        let (loc, exp, quarantined) = row?;
+        let (loc, cache, quarantined, fallback) = row?;
         let loc = LocationId(to16(loc)?);
         if quarantined {
             out.quarantined.insert(loc);
         } else {
             out.counted.push(Replica {
                 loc,
-                cache: exp.is_some(),
+                cache,
+                fallback,
+                held: held.contains(&loc),
             });
         }
     }
@@ -1763,16 +1782,8 @@ fn replica_locations(
     Ok(replicas_of(c, object)?.counted)
 }
 
-/// 去掉 `loc` 上那份之后，`object` 剩下的副本按计数键算还够不够保底份数（至少一份）。
-///
-/// 持久副本和缓存副本都算，被隔离的不算，不看所在的存储位置现在是否读得到。暂缓修复的副本
-/// （检查发现有问题、因为存储位置暂停了自动修复而没有隔离的，以及照常修复之后确认丢失的）
-/// 也不算：它们多半是坏的，不能靠它们让别的副本被删。淘汰缓存副本、移除多余的副本
-/// 之前，在删副本记录的同一个事务里问它：不够就不能删。`locations` 是所有存储位置（用来按
-/// 计数键分组），不只是已接入的。
-///
-/// `loc` 正在排空、而这次排空不用备用存储位置时，备用副本不算：这里的副本不能靠备用存储位置
-/// 上的副本凑够保底份数而去掉，要别处有了才去掉。
+/// 去掉 `loc` 上那份之后，`object` 剩下的副本还够不够保底份数（见
+/// [`ObjectReplicas::min_copies_kept_without`]），在删副本记录的同一个事务里问。
 fn min_copies_kept_without(
     c: &rusqlite::Connection,
     min: &MinCopies,
@@ -1780,54 +1791,7 @@ fn min_copies_kept_without(
     object: ObjectId,
     loc: LocationId,
 ) -> Result<bool, DataError> {
-    let without_fallback = locations
-        .iter()
-        .any(|l| l.id == loc && l.drains_without_fallback());
-    let rest = replicas_besides(c, object, loc, !without_fallback)?;
-    Ok(min.count(locations, rest) >= min.required())
-}
-
-/// 去掉 `loc` 上那份之后够保底份数、而且只是靠备用副本才够：这份的角色已经由备用副本接下。
-/// 排空中的存储位置上的副本在预期位置放不下时，只有这样才能去掉（排空可以用备用存储位置时）。
-/// 计法同 [`min_copies_kept_without`]，在删副本记录的同一个事务里问。
-fn min_copies_held_by_fallback(
-    c: &rusqlite::Connection,
-    min: &MinCopies,
-    locations: &[LocationInfo],
-    object: ObjectId,
-    loc: LocationId,
-) -> Result<bool, DataError> {
-    let with = replicas_besides(c, object, loc, true)?;
-    let without = replicas_besides(c, object, loc, false)?;
-    Ok(min.count(locations, with) >= min.required()
-        && min.count(locations, without) < min.required())
-}
-
-/// `object` 在 `loc` 之外算数的副本所在的存储位置；`fallback` 为假时不含备用副本。
-/// 暂缓修复的和确认丢失的副本（记在 `repair_held` 里）不在其中：检查发现它们有问题，
-/// 不能靠它们凑保底份数。
-fn replicas_besides(
-    c: &rusqlite::Connection,
-    object: ObjectId,
-    loc: LocationId,
-    fallback: bool,
-) -> Result<Vec<LocationId>, DataError> {
-    let mut stmt = c.prepare(
-        "SELECT location_id FROM replica r
-         WHERE object_id=?1 AND location_id<>?2 AND quarantined_at IS NULL
-           AND (?3 OR fallback=0)
-           AND NOT EXISTS (SELECT 1 FROM repair_held h
-                           WHERE h.object_id = r.object_id AND h.location_id = r.location_id)",
-    )?;
-    let rows = stmt.query_map(
-        params![object.0.as_slice(), loc.0.as_slice(), fallback],
-        |r| r.get::<_, Vec<u8>>(0),
-    )?;
-    let mut v = Vec::new();
-    for row in rows {
-        v.push(LocationId(to16(row?)?));
-    }
-    Ok(v)
+    Ok(replicas_of(c, object)?.min_copies_kept_without(min, locations, loc))
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。

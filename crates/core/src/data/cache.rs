@@ -159,6 +159,7 @@ impl DataLayer {
         let super::ObjectReplicas {
             counted: replicas,
             quarantined,
+            ..
         } = self.meta.with(|c| replicas_of(c, object))?;
         let existing: Vec<LocationId> = replicas.iter().map(|r| r.loc).collect();
         let view = self.room_for(&self.view(), info.stored_size, super::Purpose::Write);

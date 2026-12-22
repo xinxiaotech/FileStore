@@ -18,14 +18,10 @@ use rusqlite::{OptionalExtension, params};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::forecast::Fate;
 use super::writes::Written;
-use super::{
-    BlobId, DataError, DataLayer, is_intact, min_copies_held_by_fallback, min_copies_kept_without,
-    to16, ts,
-};
-use crate::placement::{
-    DesiredState, LocationInfo, MinCopies, Policy, Selector, fallback_targets, plan_avoiding,
-};
+use super::{BlobId, DataError, DataLayer, is_intact, replicas_of, to16, ts};
+use crate::placement::{LocationInfo, MinCopies, Plan, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一次调和的统计。
@@ -270,22 +266,15 @@ impl DataLayer {
         };
         let blob = BlobId(to16(blob)?);
         let checksum = checksum as u32;
-        let super::ObjectReplicas {
-            counted: replicas,
-            quarantined,
-        } = self.meta.with(|c| super::replicas_of(c, object))?;
         // 持久要求只看持久副本；缓存副本由有效期管理，不算数也不当多余的删。
         // 被隔离的副本不算数，它所在的存储位置上也不再放这个 object 的新副本。
-        let existing: Vec<LocationId> = replicas
-            .iter()
-            .filter(|r| !r.cache)
-            .map(|r| r.loc)
-            .collect();
+        let existing = self.meta.with(|c| replicas_of(c, object))?;
+        let replicas = &existing.counted;
         let policy = self.policy.policy_of(blob)?;
         // 放下这个 object 之后会低于保留空间的存储位置不放新副本。
         let size = stored_size as u64;
         let view = self.room_for(&self.view(), size, super::Purpose::Write);
-        let p = plan_avoiding(&policy, &view, &existing, &quarantined);
+        let p = plan_avoiding(&policy, &view, &existing.durable(), &existing.quarantined);
 
         let mut all_added = true;
         // 刷出回报之后还在后台写的那几份：不重复复制，等它写完；这期间也不删多余的副本。
@@ -306,7 +295,7 @@ impl DataLayer {
                 object,
                 stored_size as u64,
                 checksum,
-                &replicas,
+                replicas,
                 Written::durable(*loc),
             ) {
                 Ok(true) => report.copied += 1,
@@ -314,35 +303,11 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        // 有暂缓修复的副本（检查发现有问题、还没隔离）时不移除任何副本：规划和保底份数的
-        // 核对把它当成好副本，可能留下它、删掉好的。
-        let held = !self
-            .meta
-            .with(|c| super::repair::held_locations(c, object))?
-            .is_empty();
-        // 规划里的复制都做成了、没有后台还在写的、没有哪份暂时读不到：这一轮能移除副本。
-        let settled = all_added && !pending && p.unavailable() == 0;
-        // 多余的副本只在要求的份数都已分配满时才移除，移除前受保底份数保护。
-        let removing = settled && p.full();
-        let all = self.room_for(&self.view.locations(), size, super::Purpose::Write);
         // 规划里的复制做完了还不够保底份数：往备用存储位置复制。后台还在写的先等它写完。
-        // 不用备用存储位置的排空：那里的副本照旧算，不为搬走它们往备用存储位置复制。
-        let leaving: BTreeSet<LocationId> = all
-            .iter()
-            .filter(|l| l.desired == DesiredState::Drained && l.drain_fallback)
-            .map(|l| l.id)
-            .collect();
-        if !pending && let Some(selector) = self.fallback_selector() {
-            match self.copy_to_fallback(
-                object,
-                stored_size as u64,
-                checksum,
-                &policy,
-                &selector,
-                &all,
-                &leaving,
-                settled,
-            ) {
+        if !pending {
+            let settled = all_added && p.unavailable() == 0;
+            match self.copy_to_fallback(object, size, checksum, &policy.min_copies, &view, settled)
+            {
                 Ok(n) => {
                     report.copied += n;
                     report.fallback += n;
@@ -353,21 +318,16 @@ impl DataLayer {
         // 恢复保护：副本表是旧的，它说多余的那份可能已经是最后一份好的。只补，不移除。
         if !p.surplus.is_empty() && self.recovery_hold()?.is_some() {
             report.held = p.surplus.len();
-        } else if settled && all_added && !held {
-            for loc in &p.surplus {
-                let outcome = if removing {
-                    self.drop_replica(object, *loc, &policy.min_copies, &all)?
-                } else if leaving.contains(loc) {
-                    // 要求没有满足：预期位置放不下排空中的这份。只有备用副本接下了它的角色
-                    // 时才移除，否则留着，排空不完成。
-                    self.drop_replaced_by_fallback(object, *loc, &policy.min_copies, &all)?
-                } else {
-                    continue;
-                };
-                match outcome {
-                    Dropped::Removed => report.removed += 1,
-                    Dropped::Protected => report.protected += 1,
-                    Dropped::Gone | Dropped::Kept => {}
+        } else if all_added && !pending {
+            // 移除哪些由和预览共用的判断决定；要读存储位置才知道的条件在它之后核对。
+            let removals = self
+                .meta
+                .with(|c| Ok(replicas_of(c, object)?.removals(&p, &policy.min_copies, &view)))?;
+            for (loc, _) in removals {
+                match self.drop_replica(object, loc, &p, &policy.min_copies, &view)? {
+                    Fate::Remove => report.removed += 1,
+                    Fate::Protect => report.protected += 1,
+                    Fate::Keep => {}
                 }
             }
         }
@@ -378,48 +338,24 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份。
-    ///
-    /// `leaving` 是可以用备用存储位置的、排空中的存储位置，那里的副本要搬走的不算：缓存副本
-    /// 会被淘汰，持久副本在 `settled`（这一轮能移除副本）时会被移除（预期位置放不下它时，
-    /// 正是因为备用副本接下了它才移除）；不能移除时它照旧算，
-    /// 等能移除的那一轮再复制，免得复制出的备用副本因为它还在又被淘汰。不用备用存储位置的
-    /// 排空中的存储位置上的副本照旧算：它们要别处放得下才搬走。所在存储位置离线的照旧算。
+    /// 保有的副本少于保底份数时往备用存储位置复制，能放几份放几份，返回放了几份（见
+    /// [`super::ObjectReplicas::fallback_picks`]）。没有接入的存储位置在 `view` 里是离线的，不放。
     /// 有一份复制失败就返回错误，已经放下的照旧算数。
-    #[allow(clippy::too_many_arguments)]
     fn copy_to_fallback(
         &self,
         object: ObjectId,
         stored_size: u64,
         checksum: u32,
-        policy: &Policy,
-        selector: &Selector,
-        all: &[LocationInfo],
-        leaving: &BTreeSet<LocationId>,
+        min: &MinCopies,
+        view: &[LocationInfo],
         settled: bool,
     ) -> Result<usize, DataError> {
-        let min = &policy.min_copies;
-        let super::ObjectReplicas {
-            counted,
-            quarantined,
-        } = self.meta.with(|c| super::replicas_of(c, object))?;
-        let staying: Vec<_> = counted
-            .iter()
-            .filter(|r| !(leaving.contains(&r.loc) && (r.cache || settled)))
-            .map(|r| r.loc)
-            .collect();
-        if min.count(all, staying.iter().copied()) >= min.required() {
+        let Some(selector) = self.fallback_selector() else {
             return Ok(0);
-        }
-        // 已经有副本的（包括要搬走的）、有被隔离的副本的、没有接入的存储位置不放。
-        let mut exclude = quarantined;
-        exclude.extend(counted.iter().map(|r| r.loc));
-        exclude.extend(
-            all.iter()
-                .filter(|l| self.store(l.id).is_none())
-                .map(|l| l.id),
-        );
-        let picks = fallback_targets(selector, min, all, &staying, &exclude, min.required());
+        };
+        let replicas = self.meta.with(|c| replicas_of(c, object))?;
+        let picks = replicas.fallback_picks(&selector, min, view, settled);
+        let counted = replicas.counted;
         let now = ts(self.clock.now());
         let mut placed = 0;
         let mut failed = None;
@@ -579,50 +515,51 @@ impl DataLayer {
         })
     }
 
-    /// 去掉一份多余的持久副本的记录，物理文件在宽限期后由回收删除（读者可能还在用）。
+    /// 处理 `loc` 上一份多余的持久副本：在改记录的同一个事务里按现在的副本再判断一次
+    /// （见 [`super::ObjectReplicas::fate`]），返回实际做了什么。
     ///
-    /// 去掉之后剩下的副本会少于保底份数（或者一份都不剩）时不去掉，把它转成已到期的缓存副本：
-    /// 之后归淘汰管，受保底份数保护，别处的副本补够了才淘汰。
+    /// 移除：去掉记录，物理文件在宽限期后由回收删除（读者可能还在用）。去掉之后剩下的副本会少于
+    /// 保底份数（或者一份都不剩）时，把它转成已到期的缓存副本：之后归淘汰管，受保底份数保护，
+    /// 别处的副本补够了才淘汰。这份已经不在了、已经不是持久副本时什么也不做。
     fn drop_replica(
         &self,
         object: ObjectId,
         loc: LocationId,
+        plan: &Plan,
         min: &MinCopies,
-        locations: &[LocationInfo],
-    ) -> Result<Dropped, DataError> {
+        view: &[LocationInfo],
+    ) -> Result<Fate, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
+            let replicas = replicas_of(&tx, object)?;
+            if !replicas.durable().contains(&loc) {
+                return Ok(Fate::Keep);
+            }
+            let fate = replicas.fate(plan, min, view, loc);
             let key = params![object.0.as_slice(), loc.0.as_slice()];
-            let outcome = if !min_copies_kept_without(&tx, min, locations, object, loc)? {
-                let n = tx.execute(
-                    "UPDATE replica SET expire_at=?3
-                     WHERE object_id=?1 AND location_id=?2 AND expire_at IS NULL
-                       AND quarantined_at IS NULL",
-                    params![object.0.as_slice(), loc.0.as_slice(), now],
-                )?;
-                if n > 0 {
-                    Dropped::Protected
-                } else {
-                    Dropped::Gone
+            match fate {
+                Fate::Remove => {
+                    tx.execute(
+                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
+                        key,
+                    )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                        params![object.0.as_slice(), loc.0.as_slice(), due],
+                    )?;
                 }
-            } else if tx.execute(
-                "DELETE FROM replica
-                 WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
-                key,
-            )? > 0
-            {
-                tx.execute(
-                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object.0.as_slice(), loc.0.as_slice(), due],
-                )?;
-                Dropped::Removed
-            } else {
-                Dropped::Gone
-            };
+                Fate::Protect => {
+                    tx.execute(
+                        "UPDATE replica SET expire_at=?3 WHERE object_id=?1 AND location_id=?2",
+                        params![object.0.as_slice(), loc.0.as_slice(), now],
+                    )?;
+                }
+                Fate::Keep => {}
+            }
             tx.commit()?;
-            Ok(outcome)
+            Ok(fate)
         })
     }
 }
@@ -681,15 +618,11 @@ impl DataLayer {
                     k
                 }
             };
-            let super::ObjectReplicas {
-                counted,
-                quarantined,
-            } = self.meta.with(|c| super::replicas_of(c, object))?;
-            let existing: Vec<LocationId> =
-                counted.iter().filter(|r| !r.cache).map(|r| r.loc).collect();
-            let key = (k, existing, quarantined.iter().copied().collect());
+            let replicas = self.meta.with(|c| replicas_of(c, object))?;
+            let quarantined = &replicas.quarantined;
+            let key = (k, replicas.durable(), quarantined.iter().copied().collect());
             let full = *plans.entry(key).or_insert_with_key(|(_, existing, _)| {
-                plan_avoiding(&policies[k], &view, existing, &quarantined).full()
+                plan_avoiding(&policies[k], &view, existing, quarantined).full()
             });
             if !full {
                 count += 1;
@@ -698,52 +631,6 @@ impl DataLayer {
         }
         Ok((count, bytes))
     }
-
-    /// 移除排空中的存储位置上的一份持久副本，前提是去掉它之后保底份数靠备用副本才够（见
-    /// [`super::min_copies_held_by_fallback`]），在删记录的同一个事务里判断。不是这样时它原样
-    /// 留着：预期位置放不下它、保底份数又不靠备用副本，或者备用存储位置也没接下它。
-    fn drop_replaced_by_fallback(
-        &self,
-        object: ObjectId,
-        loc: LocationId,
-        min: &MinCopies,
-        locations: &[LocationInfo],
-    ) -> Result<Dropped, DataError> {
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
-        self.meta.with(|c| {
-            let tx = c.transaction()?;
-            let outcome = if !min_copies_held_by_fallback(&tx, min, locations, object, loc)? {
-                Dropped::Kept
-            } else if tx.execute(
-                "DELETE FROM replica
-                 WHERE object_id=?1 AND location_id=?2 AND expire_at IS NULL
-                   AND quarantined_at IS NULL",
-                params![object.0.as_slice(), loc.0.as_slice()],
-            )? > 0
-            {
-                tx.execute(
-                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object.0.as_slice(), loc.0.as_slice(), due],
-                )?;
-                Dropped::Removed
-            } else {
-                Dropped::Gone
-            };
-            tx.commit()?;
-            Ok(outcome)
-        })
-    }
-}
-
-/// 移除一份多余副本的结果。
-enum Dropped {
-    Removed,
-    /// 没有移除：它还是保底的一部分，转成了缓存副本。
-    Protected,
-    /// 这份副本的记录已经不在（或者已经不是持久副本）。
-    Gone,
-    /// 没有动：排空中的存储位置上预期位置放不下的那份，备用副本没有接下它的角色。
-    Kept,
 }
 
 #[derive(Default)]

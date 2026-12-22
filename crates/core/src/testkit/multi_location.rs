@@ -948,6 +948,8 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
     let sources = [crate::data::Replica {
         loc: locs[0],
         cache: false,
+        fallback: false,
+        held: false,
     }];
     let _ = m.layer.copy_replica(
         object,
