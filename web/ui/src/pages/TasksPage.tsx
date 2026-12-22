@@ -27,7 +27,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: { name: '回收', desc: (every) => `常驻进程每 ${every}一次：物理删除已到期的旧数据` } },
   evict: { name: '淘汰缓存', desc: '移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次（存储位置新触到保留空间时马上一次）：移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本` } },
   recheck: { name: '读到损坏之后的核对', desc: '读取时读到了损坏的副本：核对那些 object 的每份副本，按检查的规则修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
-  'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份到期的副本` },
+  'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   compact: { name: '整理', desc: '看遍所有 tile，碎片化、相互遮蔽的 slice 达到触发条件的合并成完整的 object（刷出之后也会顺带整理刚写的 tile）', action: 'compact', unit: (d, t) => `已看 ${d} / ${t} 个 tile` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }

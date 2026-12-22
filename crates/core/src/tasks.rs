@@ -498,7 +498,7 @@ impl Report {
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
-                "{cancelled}定期检查核对 {} 份到期的副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),

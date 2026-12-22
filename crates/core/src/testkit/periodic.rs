@@ -221,3 +221,31 @@ fn a_round_can_pause_repair_but_never_lifts_a_pause() {
     m.layer.check().unwrap();
     assert!(!m.layer.repair_paused_at(a).unwrap());
 }
+
+#[test]
+fn a_bad_due_replica_is_judged_on_all_replicas_of_its_object() {
+    let m = Multi::new(2, copies(2));
+    records(&m, 2);
+    let (ids, objs) = objects(&m, 1);
+    let o = objs[0];
+    let (a, b) = (lid(0), lid(1));
+    m.clock.advance(Duration::from_millis(40 * DAY));
+    let now = m.clock.now().0;
+    // A 31 天前核对过、现在坏了；B 昨天核对过、是好的。这一轮只有 A 到期。
+    set_verified(&m, o, a, Some(now - 31 * DAY));
+    set_verified(&m, o, b, Some(now - DAY));
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    let (r, read) = round(&m);
+    // B 也读了：object 没有丢失，A 被隔离。
+    assert!(r.lost.is_empty(), "{r:?}");
+    assert_eq!((r.corrupt.len(), r.repaired, r.good), (1, 1, 1));
+    assert_eq!(read, BTreeSet::from([(o, b)]));
+    assert_eq!(
+        m.quarantined().into_iter().collect::<Vec<_>>(),
+        [((o, a), QuarantineReason::Corrupt)]
+    );
+    assert_eq!(m.layer.read_at(ids[0], 0, 6).unwrap(), b"abcdef");
+    // 下一轮不再读 A，也不再报告。
+    let (r, _) = round(&m);
+    assert_eq!((r.checked, r.corrupt.len()), (0, 0));
+}

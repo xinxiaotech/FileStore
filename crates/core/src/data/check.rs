@@ -195,8 +195,10 @@ impl DataLayer {
 
     /// 一轮定期检查：只核对在线的存储位置上到期的算数的副本（最后核对时间早于那里生效的
     /// 周期，从来没核对过的也算），最久没核对的先查；离线的存储位置这一轮跳过，不定期检查的
-    /// 存储位置不查，被隔离的副本不读（它们的恢复留给整体检查）。核对的规则、修复和暂停同整体
-    /// 检查，但只看了一部分副本：只会让存储位置暂停、不解除。被取消时不修复。不算“上次检查”，
+    /// 存储位置不查，被隔离的副本不读（它们的恢复留给整体检查）。到期的副本里有丢失或损坏的，
+    /// 再读一遍那些 object 的其他算数的副本（没到期、在离线的存储位置上的也算，离线的算接入不上），
+    /// 丢没丢、能不能修复按它们全部下结论：否则另有好副本的 object 会被误判为丢失。核对的规则、
+    /// 修复和暂停同整体检查，但只看了一部分副本：只会让存储位置暂停、不解除。被取消时不修复。不算“上次检查”，
     /// 做完（没有被取消）时记成“上一轮定期检查”。
     pub fn periodic_check_with(
         &self,
@@ -239,7 +241,7 @@ impl DataLayer {
         // 最久没核对的先查，从来没核对过的最先。
         rows.sort_by_key(|(at, r)| (*at, r.0, r.1));
         let rows = rows.into_iter().map(|(_, r)| r).collect();
-        let report = self.check_rows(rows, Scope::Part, progress)?;
+        let report = self.check_rows_widened(rows, progress)?;
         if !report.cancelled {
             self.meta.record_periodic_check(
                 &LastCheck {
@@ -404,13 +406,58 @@ impl DataLayer {
         scope: Scope,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
-        let mut report = CheckReport::default();
+        let mut found = Vec::with_capacity(rows.len());
         let total = rows.len();
-        let mut found = Vec::with_capacity(total);
-        for (done, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
-            if !progress(done, total) {
-                report.cancelled = true;
-                break;
+        let cancelled = !self.read_rows(rows, &mut found, 0, total, progress);
+        self.conclude(found, scope, cancelled)
+    }
+
+    /// 同 [`DataLayer::check_rows`]（只看了一部分），读完之后再读一遍有丢失或损坏的副本的
+    /// object 的其他算数的副本，按这些 object 的全部副本下结论。进度的总数跟着加上补读的份数。
+    fn check_rows_widened(
+        &self,
+        rows: Vec<Row>,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CheckReport, DataError> {
+        let mut found = Vec::with_capacity(rows.len());
+        let first = rows.len();
+        if !self.read_rows(rows, &mut found, 0, first, progress) {
+            return self.conclude(found, Scope::Part, true);
+        }
+        let bad: BTreeSet<ObjectId> = found
+            .iter()
+            .filter(|f| matches!(f.result, ReplicaCheck::Missing | ReplicaCheck::Corrupt))
+            .map(|f| f.object)
+            .collect();
+        if !bad.is_empty() {
+            let read: BTreeSet<(ObjectId, LocationId)> =
+                found.iter().map(|f| (f.object, f.loc)).collect();
+            let more: Vec<Row> = self
+                .replica_rows(Some(&bad))?
+                .into_iter()
+                .filter(|r| !r.4 && !read.contains(&(r.0, r.1)))
+                .collect();
+            let total = first + more.len();
+            if !self.read_rows(more, &mut found, first, total, progress) {
+                return self.conclude(found, Scope::Part, true);
+            }
+        }
+        self.conclude(found, Scope::Part, false)
+    }
+
+    /// 读出这些副本，结论记进 `found`；每读一份之前调用 `progress(done + 已读, total)`。
+    /// 返回假表示被取消了。
+    fn read_rows(
+        &self,
+        rows: Vec<Row>,
+        found: &mut Vec<Found>,
+        done: usize,
+        total: usize,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> bool {
+        for (i, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
+            if !progress(done + i, total) {
+                return false;
             }
             let result = if self.store(loc).is_none() {
                 ReplicaCheck::Unreachable
@@ -426,6 +473,20 @@ impl DataLayer {
                 quarantined,
             });
         }
+        true
+    }
+
+    /// 核对完（或被取消）之后：没有被取消时按 `scope` 下结论并修复，给出报告。
+    fn conclude(
+        &self,
+        found: Vec<Found>,
+        scope: Scope,
+        cancelled: bool,
+    ) -> Result<CheckReport, DataError> {
+        let mut report = CheckReport {
+            cancelled,
+            ..Default::default()
+        };
         self.flush_verified();
         if report.cancelled {
             count(&mut report, &found);
