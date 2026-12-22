@@ -2398,3 +2398,79 @@ fn every_thread_of_the_service_is_marked_as_writing_out_data_when_allowed() {
     assert!(flags.len() > 1);
     assert!(flags.iter().all(|f| f & NO_IO != 0), "{flags:x?}");
 }
+
+/// 另一个进程能不能拿到这个文件的锁（不等）：`flock`，或者 `fcntl` 锁住从 `start` 起的 10 个字节。
+fn another_process_can_lock(path: &Path, start: Option<i64>) -> bool {
+    let c = cstr(path.to_str().unwrap());
+    // SAFETY: 子进程里只做系统调用，做完直接退出，不碰别的线程可能拿着的锁。
+    unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            let fd = libc::open(c.as_ptr(), libc::O_RDWR);
+            let r = match start {
+                None => libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB),
+                Some(start) => lock_range(fd, start),
+            };
+            libc::_exit(if fd < 0 { 2 } else { (r != 0) as i32 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) < 2);
+        libc::WEXITSTATUS(status) == 0
+    }
+}
+
+fn lock_range(fd: i32, start: i64) -> i32 {
+    // SAFETY: 全零的 `flock` 是合法的值，内核只读它。
+    unsafe {
+        let mut l: libc::flock = std::mem::zeroed();
+        l.l_type = libc::F_WRLCK as i16;
+        l.l_whence = libc::SEEK_SET as i16;
+        l.l_start = start;
+        l.l_len = 10;
+        libc::fcntl(fd, libc::F_SETLK, &l)
+    }
+}
+
+/// 文件锁由内核在一个挂载之内管，本程序不参与。同一个文件系统的两个挂载之间互相看不见，设计里写明了；
+/// 这里一起测，免得说明和实际不一致。
+#[test]
+fn file_locks_work_between_processes_on_one_mount() {
+    use std::os::fd::AsRawFd;
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (m, n) = (dir.path().join("m"), dir.path().join("n"));
+    for d in [&m, &n] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let child = mount(&db, &m);
+    let f = m.join("f");
+    std::fs::write(&f, b"").unwrap();
+    let open = || {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).open(&f).unwrap()
+    };
+    assert!(another_process_can_lock(&f, None) && another_process_can_lock(&f, Some(0)));
+    let held = open();
+    // SAFETY: 描述符开着。
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert!(!another_process_can_lock(&f, None));
+    cli(&db, &["mount", n.to_str().unwrap()]);
+    assert!(another_process_can_lock(&n.join("f"), None), "两个挂载之间");
+    cli(&db, &["umount", n.to_str().unwrap()]);
+    drop(held);
+    assert!(another_process_can_lock(&f, None));
+
+    let held = open();
+    assert_eq!(lock_range(held.as_raw_fd(), 0), 0);
+    assert!(!another_process_can_lock(&f, Some(5)));
+    assert!(another_process_can_lock(&f, Some(10)), "没有重叠的一段");
+    drop(held);
+    assert!(another_process_can_lock(&f, Some(0)));
+    unmount(&m, child);
+}
