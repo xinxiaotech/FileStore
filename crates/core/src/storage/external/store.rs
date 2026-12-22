@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::ExternalDriver;
 use super::manifest::PROTOCOL;
-use super::process::{CallError, Process, Reply};
+use super::process::{CallError, Process, Reply, Wait};
 use crate::storage::{
     Capabilities, Config, Limits, LocationId, ObjectId, ObjectStore, Stat, StorageError,
 };
@@ -314,7 +314,12 @@ fn request_within(
     (body, max_body): (Option<Vec<u8>>, u64),
     (silent, total): (Duration, Duration),
 ) -> Result<Reply, StorageError> {
-    p.call(op, fields, body, max_body, silent, total)
+    let wait = Wait {
+        turn: None,
+        silent,
+        total,
+    };
+    p.call(op, fields, body, max_body, wait)
         .map_err(|e| match e {
             CallError::Refused { class, message } => refused(op, &class, message),
             CallError::Gone(why) => {
@@ -373,6 +378,7 @@ fn start(driver: &Arc<ExternalDriver>, config: &Config) -> Result<Opened, Storag
         &args,
         &state_dir,
         driver.manifest.secrets(config),
+        driver.manifest.concurrency,
     )
     .map_err(StorageError::NeedsAttention)?;
     let settings: Map<String, Value> = config
@@ -529,6 +535,10 @@ impl ObjectStore for ExternalStore {
             _ => *recent = Recent::default(),
         }
         r
+    }
+
+    fn marker_queued(&self) -> bool {
+        matches!(&self.state.lock().unwrap().phase, Phase::Live(p) if p.marker_queued())
     }
 
     fn claim(&self, expected: LocationId) -> Result<(), StorageError> {

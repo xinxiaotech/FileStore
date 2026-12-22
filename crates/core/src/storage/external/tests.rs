@@ -69,6 +69,7 @@ while line := sys.stdin.buffer.readline():
         if mode == "exit" and once(): os._exit(1)
         if mode == "forever" and once():
             while True: say(id=i, progress=True); time.sleep(0.02)
+        if mode == "slow": time.sleep(1.2)
         if mode == "late":
             for _ in range(35): say(id=i, progress=True); time.sleep(0.1)
         if mode == "nonsense": say(id=i, error="not-found"); continue
@@ -137,8 +138,13 @@ fn rig(id: &str, manifest: &str, program: &str) -> Rig {
 }
 
 fn naughty(python: &str) -> Rig {
+    naughty_doing(python, 4)
+}
+
+/// 说自己同时做 `concurrency` 件事。
+fn naughty_doing(python: &str, concurrency: usize) -> Rig {
     let manifest = format!(
-        r#"{{"id":"naughty","name":"捣乱的","version":"1","protocol":1,"command":["{python}","{{dir}}/driver.py"],
+        r#"{{"id":"naughty","name":"捣乱的","version":"1","protocol":1,"concurrency":{concurrency},"command":["{python}","{{dir}}/driver.py"],
         "settings":[{{"key":"path","kind":"path","required":true}},{{"key":"mode","kind":"text"}},
         {{"key":"token","kind":"secret"}}]}}"#
     );
@@ -382,6 +388,43 @@ fn a_call_that_reports_progress_is_waited_for_and_a_slow_one_does_not_hold_up_ot
         assert_eq!(s.get(oid(1)).unwrap(), b"one");
         assert_eq!(first.join().unwrap().unwrap(), b"held");
     });
+}
+
+#[test]
+fn a_driver_that_does_one_thing_at_a_time_is_neither_killed_nor_taken_for_lost() {
+    use crate::storage::managed::ManagedStore;
+    let Some(python) = python() else { return };
+    // 四个一起写，每个 1.2 秒：排在后面的等的时间超过“没有回应”的 2.5 秒。
+    let r = naughty_doing(python, 1);
+    let s = r.ready("slow");
+    std::thread::scope(|scope| {
+        for n in 1..=4 {
+            let s = &s;
+            scope.spawn(move || s.put(oid(n), b"x").unwrap());
+        }
+    });
+    assert_eq!(r.started(), 1);
+
+    // 写着一个要 3.5 秒的，后面还排着别的：等不到标记（最多等 1 秒）不算访问不到，轮到时先读标记。
+    let r = naughty_doing(python, 1);
+    let s = Arc::new(r.ready("late"));
+    let m = ManagedStore::new(ID, s.clone(), Default::default());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| m.put(oid(1), b"x"));
+        while !s.current().unwrap().waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = scope.spawn(|| m.put(oid(2), b"x"));
+        for _ in 0..3 {
+            m.check();
+            assert_eq!(m.health().last_error(), None);
+        }
+        first.join().unwrap().unwrap();
+        assert_eq!(m.identity(), Ok(Some(ID)));
+        assert!(!second.is_finished());
+        second.join().unwrap().unwrap();
+    });
+    assert_eq!(r.started(), 1);
 }
 
 #[test]

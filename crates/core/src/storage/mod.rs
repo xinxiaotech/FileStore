@@ -113,6 +113,12 @@ pub trait ObjectStore: Send + Sync {
         self.identity()
     }
 
+    /// 现在有读身份标记的调用在排队：实例一次只做得了几件事，都在做别的，还没有卡住。这时等不到标记
+    /// 说明不了存储位置怎样。
+    fn marker_queued(&self) -> bool {
+        false
+    }
+
     /// 接入记录里 id 是 `expected` 的存储位置：身份标记正是它时才独占根目录、清理上次留下的临时
     /// 文件，之后才能存取。不是它（接着别的盘）返回 [`StorageError::IdentityMismatch`]，没有标记
     /// 也算；这时什么都没有改动。

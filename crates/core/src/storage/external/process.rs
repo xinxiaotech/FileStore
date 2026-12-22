@@ -66,6 +66,17 @@ pub enum CallError {
     Gone(String),
 }
 
+/// 一个请求各处最多等多久。
+#[derive(Clone, Copy, Debug)]
+pub struct Wait {
+    /// 排队等前面的请求做完：不算没有回应。`None` 是不限，前面的各自有时限，总会轮到。
+    pub turn: Option<Duration>,
+    /// 发出之后多久没有消息就算没有回应。
+    pub silent: Duration,
+    /// 发出之后总共多久。
+    pub total: Duration,
+}
+
 struct Slot {
     /// 最近一次听到它的消息。
     heard: Instant,
@@ -78,11 +89,20 @@ struct Slot {
 struct State {
     next: u64,
     slots: HashMap<u64, Slot>,
+    /// 正在排队的核对一类的请求（见 [`urgent`]）：先让它们做。
+    urgent: usize,
+    /// 其中读身份标记的。
+    markers: usize,
     /// 不能再用了，和原因。
     dead: Option<String>,
     died_at: Option<Instant>,
     /// 正在停止：不再接受新的请求。
     stopping: bool,
+}
+
+/// 排队时先做的：核对存储位置还在不在、接入、停止。不能让一个接一个的大文件挡着它们。
+fn urgent(op: &str) -> bool {
+    matches!(op, "open" | "identity" | "claim" | "stat" | "close")
 }
 
 type Message = (Vec<u8>, Option<Vec<u8>>);
@@ -96,6 +116,8 @@ pub struct Process {
     /// 收走之后是 `None`。
     child: Mutex<Option<sys::Group>>,
     secrets: Vec<String>,
+    /// 最多同时有几个没有回答的请求。
+    concurrency: usize,
     last_stderr: Mutex<String>,
     pub started: Instant,
 }
@@ -134,13 +156,15 @@ fn own_variable(name: &std::ffi::OsStr) -> bool {
 }
 
 impl Process {
-    /// 启动程序。`label` 是日志里的名字；`secrets` 是要遮住的值。
+    /// 启动程序。`label` 是日志里的名字；`secrets` 是要遮住的值，`concurrency` 是它最多同时做几个
+    /// 请求。
     pub fn spawn(
         label: &str,
         program: &Path,
         args: &[String],
         dir: &Path,
         secrets: Vec<String>,
+        concurrency: usize,
     ) -> Result<Arc<Self>, String> {
         if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("系统正在退出，不再启动驱动".into());
@@ -172,6 +196,7 @@ impl Process {
             outbox: Mutex::new(Some(tx)),
             child: Mutex::new(Some(child)),
             secrets,
+            concurrency: concurrency.max(1),
             last_stderr: Mutex::default(),
             started: Instant::now(),
         });
@@ -217,24 +242,62 @@ impl Process {
         Ok(me)
     }
 
-    /// 发一个请求，等它的回答。`limit` 是多久没有消息就算没有回应。
+    /// 等到驱动能再做一件事。返回时已经拿着状态的锁。
+    fn turn(
+        &self,
+        op: &str,
+        limit: Option<Duration>,
+    ) -> Result<std::sync::MutexGuard<'_, State>, CallError> {
+        let begun = Instant::now();
+        let (urgent, marker) = (urgent(op), op == "identity");
+        let mut s = self.state.lock().unwrap();
+        s.urgent += usize::from(urgent);
+        s.markers += usize::from(marker);
+        let result = loop {
+            if let Some(why) = &s.dead {
+                break Err(CallError::Gone(why.clone()));
+            }
+            if s.stopping && op != "close" {
+                break Err(CallError::Gone("正在停止".into()));
+            }
+            if s.slots.len() < self.concurrency && (urgent || s.urgent == 0) {
+                break Ok(());
+            }
+            s = match limit.map(|l| l.checked_sub(begun.elapsed())) {
+                None => self.changed.wait(s).unwrap(),
+                Some(Some(left)) => self.changed.wait_timeout(s, left).unwrap().0,
+                Some(None) => break Err(CallError::Gone("它一直忙着别的".into())),
+            };
+        };
+        s.urgent -= usize::from(urgent);
+        s.markers -= usize::from(marker);
+        if urgent {
+            // 让着它的可以接着看了。
+            self.changed.notify_all();
+        }
+        result.map(|()| s)
+    }
+
+    /// 有读身份标记的请求在排队：前面的还在做，都没有超过时限。
+    pub fn marker_queued(&self) -> bool {
+        self.state.lock().unwrap().markers > 0
+    }
+
+    /// 发一个请求，等它的回答。同时没有回答的请求不超过说明文件里写的那么多，多的在这里排队。
     pub fn call(
         &self,
         op: &str,
         mut fields: Map<String, Value>,
         body: Option<Vec<u8>>,
         max_body: u64,
-        limit: Duration,
-        total: Duration,
+        Wait {
+            turn,
+            silent,
+            total,
+        }: Wait,
     ) -> Result<Reply, CallError> {
+        let mut s = self.turn(op, turn)?;
         let begun = Instant::now();
-        let mut s = self.state.lock().unwrap();
-        if let Some(why) = &s.dead {
-            return Err(CallError::Gone(why.clone()));
-        }
-        if s.stopping && op != "close" {
-            return Err(CallError::Gone("正在停止".into()));
-        }
         s.next += 1;
         let id = s.next;
         s.slots.insert(
@@ -262,6 +325,8 @@ impl Process {
             let slot = s.slots.get(&id).expect("自己的请求");
             if slot.done.is_some() {
                 let slot = s.slots.remove(&id).expect("自己的请求");
+                // 空出来了：叫醒排队的。
+                self.changed.notify_all();
                 return slot.done.expect("刚看过");
             }
             if let Some(why) = s.dead.clone() {
@@ -269,7 +334,7 @@ impl Process {
                 return Err(CallError::Gone(why));
             }
             let now = Instant::now();
-            let deadline = (slot.heard + limit).min(begun + total);
+            let deadline = (slot.heard + silent).min(begun + total);
             if now >= deadline {
                 let heard = slot.heard > begun;
                 s.slots.remove(&id);
@@ -494,9 +559,17 @@ impl Process {
             }
             !std::mem::replace(&mut s.stopping, true)
         };
+        // 排着队的不再发了。
+        self.changed.notify_all();
         if first {
-            // 给它一大半的时间放开资源，留一点给退出。
-            let _ = self.call("close", Map::new(), None, 0, limit * 3 / 4, limit * 3 / 4);
+            // 给它一大半的时间放开资源，留一点给退出。正忙着、轮不到的也只等这么久。
+            let most = limit * 3 / 4;
+            let wait = Wait {
+                turn: Some(most),
+                silent: most,
+                total: most,
+            };
+            let _ = self.call("close", Map::new(), None, 0, wait);
             // 关掉它的标准输入。
             *self.outbox.lock().unwrap() = None;
         }

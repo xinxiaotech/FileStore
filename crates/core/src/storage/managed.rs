@@ -154,7 +154,7 @@ enum Marker {
     /// 读不到，或者等太久。
     Unreadable(StorageError),
     /// 说明不了存储位置怎样：因为本进程的问题没读成（例如打开的文件太多），或者等太久、但别的读写
-    /// 这期间照样成功（盘只是忙不过来）。
+    /// 这期间照样成功、或者还在驱动前面排着队（只是忙不过来）。
     Unknown(StorageError),
 }
 
@@ -422,7 +422,7 @@ impl Shared {
     /// 时，等它读完再另读一次。
     ///
     /// 等不到时，别的读写删从 `since`（那时的 `succeeded`）之后又做成过的，盘只是忙不过来，不算读不到；
-    /// 查空间不算，它不访问设备也能成功。
+    /// 查空间不算，它不访问设备也能成功。驱动一次只做得了几件事、还没轮到读标记的也一样。
     fn read_marker(self: &Arc<Self>, from_device: bool, since: u64) -> Marker {
         let deadline = Instant::now() + self.opts.marker_timeout;
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -470,7 +470,8 @@ impl Shared {
                     "读身份标记超过 {} 秒没有回应",
                     self.opts.marker_timeout.as_secs()
                 ));
-                if self.succeeded.load(Ordering::Relaxed) == since {
+                let busy = self.inner.marker_queued();
+                if !busy && self.succeeded.load(Ordering::Relaxed) == since {
                     Marker::Unreadable(late)
                 } else {
                     Marker::Unknown(late)

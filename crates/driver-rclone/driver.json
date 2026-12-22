@@ -26,5 +26,6 @@
       "help": "专门给 FileStore 用的一个目录，没有时会建；对象存储要带上桶名，例如 我的桶/filestore"
     }
   ],
-  "network": true
+  "network": true,
+  "concurrency": 10
 }

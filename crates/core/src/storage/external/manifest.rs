@@ -11,6 +11,9 @@ pub const FILE: &str = "driver.json";
 /// 认得的协议版本。
 pub const PROTOCOL: u64 = 1;
 
+/// 一个驱动最多能说自己同时做几个请求。
+const MAX_CONCURRENCY: usize = 64;
+
 /// 说明文件最大多大。
 const MAX_BYTES: u64 = 256 * 1024;
 
@@ -61,6 +64,8 @@ pub struct Manifest {
     pub settings: Vec<Setting>,
     pub network: bool,
     pub unknown_space: bool,
+    /// 最多同时交给它几个请求。
+    pub concurrency: usize,
 }
 
 /// 驱动的 id 是否合法：小写字母、数字、`-`，不以 `-` 开头。
@@ -249,6 +254,12 @@ impl Manifest {
                 settings.push(s);
             }
         }
+        let concurrency = match m.get("concurrency") {
+            None | Some(Value::Null) => 1,
+            Some(v) => (v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .filter(|n| (1..=MAX_CONCURRENCY).contains(n))
+                .ok_or_else(|| format!("concurrency 要写成 1 到 {MAX_CONCURRENCY} 的整数"))?,
+        };
         if settings.iter().filter(|s| s.test_subdir).count() > 1 {
             return Err("至多一个配置项能写 test_subdir".into());
         }
@@ -261,6 +272,7 @@ impl Manifest {
             settings,
             network: yes(m, "network")?,
             unknown_space: yes(m, "unknown_space")?,
+            concurrency,
         })
     }
 
@@ -380,6 +392,11 @@ mod tests {
             ("\"key\":\"n\"", "\"key\":\"path\"", "重复"),
             ("\"key\":\"n\"", "\"key\":\"a=b\"", "key"),
             ("\"version\":\"1\"", "\"version\":1", "version"),
+            (
+                "\"protocol\":1",
+                "\"protocol\":1,\"concurrency\":0",
+                "concurrency",
+            ),
         ] {
             let text = GOOD.replacen(from, to, 1);
             assert_ne!(text, GOOD);

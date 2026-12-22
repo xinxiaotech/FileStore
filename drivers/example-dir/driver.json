@@ -9,6 +9,7 @@
     "macos": ["python3", "{dir}/driver.py"],
     "windows": ["python", "{dir}/driver.py"]
   },
+  "concurrency": 8,
   "settings": [
     {
       "key": "path",
