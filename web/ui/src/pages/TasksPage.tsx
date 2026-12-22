@@ -158,7 +158,12 @@ export function TasksPage() {
     const name = taskName(t.task, t.origin, t.target)
     if (t.interrupted) app.notify('bad', `${name}：${t.message}`)
     else if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
-    else app.notify('ok', t.cancelled ? `${name}：${t.message}` : `${name}完成。${t.message}`)
+    else if (t.task === 'snapshot' || t.task === 'apply-rules') app.notify('ok', t.message)
+    else {
+      // 有的结果自己就以任务的名字开头：前面已经写了名字，不重复。
+      const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复)：/, '$1')
+      app.notify('ok', t.cancelled ? `${name}：${result}` : `${name}完成。${result}`)
+    }
   }
   const tasks = useTasks((list) => {
     const done = list.finished.filter((t) => mine.has(t.id))
