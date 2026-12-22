@@ -55,25 +55,35 @@ export function query(q: Query = {}): string {
   return s ? '?' + s : ''
 }
 
-async function request<T>(path: string, init: RequestInit): Promise<T> {
+/**
+ * 读接口这么久没有读完就不等了，算读取失败。页面每隔几秒读一次、上一次没读完不发下一次，没有回应的请求
+ * 不中断的话，之后就再也不读了；同一个服务能同时发的请求也只有几个。服务慢（副本很多时第一次数要十几秒）
+ * 不会到这么久。
+ */
+const READ_LIMIT = 60_000
+
+async function request<T>(path: string, init: RequestInit, limit?: AbortSignal): Promise<T> {
   let r: Response
+  let body
   try {
-    r = await fetch(path, { ...init, headers: { 'X-Requested-With': 'filestore', ...(init.headers ?? {}) } })
+    r = await fetch(path, { ...init, signal: limit ?? init.signal, headers: { 'X-Requested-With': 'filestore', ...(init.headers ?? {}) } })
+    const isJson = (r.headers.get('content-type') ?? '').includes('json')
+    // 内容也要在时限内收完。
+    body = isJson ? await r.json() : null
   } catch (e) {
     // 自己中断的，不是断了。
     if (init.signal?.aborted) throw e
     reportConnection(false)
-    throw new Error('连不上常驻进程')
+    throw new Error(limit?.aborted ? `常驻进程 ${READ_LIMIT / 1000} 秒没有回应` : '连不上常驻进程')
   }
   reportConnection(true)
-  const isJson = (r.headers.get('content-type') ?? '').includes('json')
-  const body = isJson ? await r.json() : null
   if (!r.ok) throw new ApiError(r.status, body?.error ?? r.statusText, camel(body))
   return camel(body) as T
 }
 
-/** 读接口；signal 用来中断不再需要的请求。 */
-export const get = <T = unknown>(path: string, q?: Query, signal?: AbortSignal) => request<T>(path + query(q), { signal })
+/** 读接口，过了 READ_LIMIT 不等；给了 signal 的由调用方决定什么时候中断（例如要算很久的预览），没有时限。 */
+export const get = <T = unknown>(path: string, q?: Query, signal?: AbortSignal) =>
+  request<T>(path + query(q), { signal }, signal ? undefined : AbortSignal.timeout(READ_LIMIT))
 
 /** 写接口：参数放在查询串里；body 传文件内容，或者整组一起保存的设置（表单编码，URLSearchParams）。 */
 export const post = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body })
