@@ -1,0 +1,424 @@
+//! 用两个 Python 写的驱动测：仓库里的例子（`drivers/example-dir`），和一个专门捣乱的。没有装
+//! Python 的机器上跳过。
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::storage::contract;
+use crate::storage::{LocationId, ObjectId};
+
+/// 这台机器上的 Python 叫什么；没有就跳过用它的测试。
+fn python() -> Option<&'static str> {
+    let found = ["python3", "python"].into_iter().find(|p| {
+        std::process::Command::new(p)
+            .args(["-c", "import sys; sys.exit(sys.version_info < (3, 8))"])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if found.is_none() {
+        eprintln!("跳过：这台机器上没有 Python 3.8 或更新的");
+    }
+    found
+}
+
+/// 捣乱的驱动：身份标记和 object 放在目录里，按配置项 `mode` 在某一步出错。
+const NAUGHTY: &str = r#"
+import json, os, subprocess, sys, time
+out = sys.stdout.buffer
+mode = root = secret = None
+held = None
+def say(**m):
+    body = m.pop("content", None)
+    if body is not None: m["body"] = len(body)
+    out.write(json.dumps(m).encode() + b"\n" + (body or b"")); out.flush()
+def once():
+    # 只捣乱一次：之后重新启动的照常。
+    flag = os.path.join(root, "done")
+    if os.path.exists(flag): return False
+    open(flag, "w").close(); return True
+while line := sys.stdin.buffer.readline():
+    r = json.loads(line); body = sys.stdin.buffer.read(r.get("body", 0)); i, op = r["id"], r["op"]
+    if op == "open":
+        mode, root = r["settings"]["mode"], r["settings"]["path"]
+        secret = r["settings"].get("token")
+        open(os.path.join(root, "started"), "a").write("x")
+        if mode == "no-open": time.sleep(1000)
+        if mode == "dies": print("cannot find the cloud", file=sys.stderr); sys.exit(3)
+        if mode == "child":
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1000)"])
+            open(os.path.join(root, "child"), "w").write(str(p.pid))
+        say(id=i, ok=True, protocol=2 if mode == "version" else 1,
+            max_object_size=1000 if mode == "small" else 1 << 25); continue
+    if op == "close":
+        if mode == "stays":
+            while True: time.sleep(1)
+        say(id=i, ok=True); break
+    marker = os.path.join(root, ".location")
+    path = os.path.join(root, r.get("object", ""))
+    if op == "identity":
+        say(id=i, ok=True, location=open(marker).read() if os.path.exists(marker) else None)
+    elif op == "init":
+        open(marker, "w").write(r["location"]); say(id=i, ok=True)
+    elif op == "claim": say(id=i, ok=True)
+    elif op == "put":
+        if mode == "hang" and once(): time.sleep(1000)
+        if mode == "exit" and once(): os._exit(1)
+        if mode == "forever" and once():
+            while True: say(id=i, progress=True); time.sleep(0.02)
+        if mode == "late":
+            for _ in range(15): say(id=i, progress=True); time.sleep(0.1)
+        if mode == "nonsense": say(id=i, error="not-found"); continue
+        if mode == "leaks":
+            print("token is " + secret, file=sys.stderr, flush=True)
+            say(id=i, error="needs-attention", message="refused " + secret); continue
+        open(path, "wb").write(body); say(id=i, ok=True)
+    elif op == "get":
+        if mode == "hold" and held is None: held = i; continue
+        if mode == "garbage" and once(): out.write(b"hello there\n"); out.flush(); continue
+        if mode == "stranger" and once(): say(id=i + 77, ok=True); continue
+        if mode == "huge" and once(): say(id=i, ok=True, body=1 << 40); continue
+        if mode == "long" and once(): out.write(b"x" * 200000); out.flush(); continue
+        if mode == "half" and once(): out.write(b'{"id":%d,"ok":true,"body":10}\nabc' % i); out.flush(); os._exit(0)
+        if mode == "empty-handed" and once(): say(id=i, ok=True); continue
+        say(id=i, ok=True, content=open(path, "rb").read())
+        if held: say(id=held, ok=True, content=b"held"); held = None
+    else: say(id=i, error="unsupported")
+"#;
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    registry: Registry,
+    disk: PathBuf,
+}
+
+fn timing() -> Timing {
+    Timing {
+        open: Duration::from_secs(5),
+        silent: Duration::from_millis(700),
+        total: Duration::from_secs(3),
+        stop: Duration::from_secs(1),
+        pause: Duration::from_millis(50),
+        pause_max: Duration::from_millis(400),
+    }
+}
+
+/// 装上一个驱动，还没有启用。
+fn rig(id: &str, manifest: &str, program: &str) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("config/drivers").join(id);
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("driver.json"), manifest).unwrap();
+    std::fs::write(own.join("driver.py"), program).unwrap();
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let mut registry = Registry::new(Ok(dir.path().join("config")));
+    registry.timing = timing();
+    Rig {
+        registry,
+        disk,
+        _dir: dir,
+    }
+}
+
+fn naughty(python: &str) -> Rig {
+    let manifest = format!(
+        r#"{{"id":"naughty","name":"捣乱的","version":"1","protocol":1,"command":["{python}","driver.py"],
+        "settings":[{{"key":"path","kind":"path","required":true}},{{"key":"mode","kind":"text"}},
+        {{"key":"token","kind":"secret"}}]}}"#
+    );
+    let r = rig("naughty", &manifest, NAUGHTY);
+    r.enable("naughty");
+    r
+}
+
+const ID: LocationId = LocationId([9; 16]);
+
+fn oid(n: u8) -> ObjectId {
+    ObjectId([n; 16])
+}
+
+impl Rig {
+    fn enable(&self, id: &str) {
+        let seen = self.registry.get(id).unwrap().fingerprint.unwrap();
+        self.registry.enable(id, &seen).unwrap();
+    }
+
+    fn config(&self, mode: &str) -> Config {
+        Config::new()
+            .with("path", self.disk.to_str().unwrap())
+            .with("mode", mode)
+    }
+
+    fn open(&self, mode: &str) -> Result<ExternalStore, StorageError> {
+        self.registry
+            .external("naughty")
+            .unwrap()
+            .open_store(&self.config(mode))
+    }
+
+    fn ready(&self, mode: &str) -> ExternalStore {
+        let s = self.open(mode).unwrap();
+        s.init(ID).unwrap();
+        s
+    }
+
+    fn started(&self) -> usize {
+        std::fs::read(self.disk.join("started")).map_or(0, |b| b.len())
+    }
+}
+
+/// 失败过的驱动过一会儿就恢复。
+fn recovers<T>(what: &str, f: impl Fn() -> Result<T, StorageError>) -> T {
+    let begun = Instant::now();
+    loop {
+        match f() {
+            Ok(v) => return v,
+            Err(e) if begun.elapsed() > Duration::from_secs(20) => panic!("{what}：{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn transient(r: Result<Vec<u8>, StorageError>) -> String {
+    match r {
+        Err(StorageError::Transient(m)) => m,
+        other => panic!("应当是临时错误：{other:?}"),
+    }
+}
+
+#[test]
+fn the_example_driver_keeps_the_contract_even_when_it_is_killed_in_the_middle() {
+    let Some(python) = python() else { return };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../drivers/example-dir");
+    let read = |n: &str| std::fs::read_to_string(source.join(n)).unwrap();
+    // 不同机器上 Python 的名字不同。
+    let manifest = read("driver.json")
+        .replace("[\"python3\"", &format!("[\"{python}\""))
+        .replace("[\"python\"", &format!("[\"{python}\""));
+    let mut r = rig("example-dir", &manifest, &read("driver.py"));
+    r.registry.timing = Timing {
+        pause: Duration::from_millis(50),
+        ..Default::default()
+    };
+    r.enable("example-dir");
+    let driver = r.registry.external("example-dir").unwrap();
+    let place = r.disk.join("sub");
+    let config = Config::new().with("path", place.to_str().unwrap());
+    let last: Mutex<Option<Arc<ExternalStore>>> = Mutex::new(None);
+    let current = || last.lock().unwrap().clone().unwrap();
+    let mut out = Vec::new();
+    let good = contract::run(
+        &contract::Subject {
+            open: &|| {
+                let s = Arc::new(driver.open_store(&config)?);
+                *last.lock().unwrap() = Some(s.clone());
+                Ok(s)
+            },
+            crash: Some(&|| current().crash()),
+            uninit: Some(&|id| current().uninit(id)),
+        },
+        2_000_000,
+        &mut |n, o| out.push((n.to_string(), o.clone())),
+    );
+    assert!(good, "{out:#?}");
+    assert_eq!(out.len(), 12, "{out:#?}");
+    assert!(!place.exists(), "清理之后不留东西");
+}
+
+#[test]
+fn nothing_runs_before_it_was_enabled_or_after_it_changed() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    r.registry.disable("naughty").unwrap();
+    let why = |r: &Rig| r.registry.external("naughty").err().unwrap();
+    assert!(why(&r).contains("没有启用"), "{}", why(&r));
+    r.registry.list().unwrap();
+    assert_eq!(r.started(), 0);
+
+    r.enable("naughty");
+    let s = r.ready("ok");
+    assert_eq!(r.started(), 1);
+    // 程序变了：列表里看得出来，正在运行的照常，重新启动时拒绝。
+    let program = r.registry.dir().unwrap().join("naughty/driver.py");
+    let old = std::fs::read(&program).unwrap();
+    let seen = r.registry.get("naughty").unwrap().fingerprint.unwrap();
+    std::fs::write(&program, [&old[..], b"# new\n"].concat()).unwrap();
+    let state = r.registry.get("naughty").unwrap().state;
+    assert_eq!(state, DriverState::Changed);
+    assert!(why(&r).contains("重新启用"));
+    assert_eq!(s.identity(), Ok(Some(ID)));
+    s.crash();
+    std::thread::sleep(Duration::from_millis(100));
+    match s.identity() {
+        Err(StorageError::NeedsAttention(e)) => assert!(e.contains("重新启用"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(r.started(), 1);
+    // 给用户看过的是原来那份：不能启用成现在这份。
+    assert!(r.registry.enable("naughty", &seen).is_err());
+    r.enable("naughty");
+    assert_eq!(
+        r.registry.get("naughty").unwrap().state,
+        DriverState::Enabled
+    );
+}
+
+#[test]
+fn a_file_of_enabled_drivers_that_cannot_be_read_enables_nothing() {
+    let r = rig("naughty", "{}", "");
+    assert!(matches!(
+        r.registry.get("naughty").unwrap().state,
+        DriverState::Broken(_)
+    ));
+    let file = r.registry.base.clone().unwrap().join(ENABLED_FILE);
+    std::fs::write(&file, "something else\n").unwrap();
+    assert!(r.registry.list().unwrap_err().contains("第 1 行"));
+    assert!(r.registry.disable("naughty").is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "something else\n");
+}
+
+#[test]
+fn a_driver_that_hangs_dies_or_talks_nonsense_fails_the_call_and_is_started_again() {
+    let Some(python) = python() else { return };
+    for mode in ["hang", "exit", "forever"] {
+        let r = naughty(python);
+        let s = r.ready(mode);
+        let begun = Instant::now();
+        transient(s.put(oid(1), b"x").map(|()| Vec::new()));
+        assert!(begun.elapsed() < Duration::from_secs(5), "{mode}");
+        recovers(mode, || s.put(oid(2), b"y"));
+        assert_eq!(s.get(oid(2)).unwrap(), b"y", "{mode}");
+        assert_eq!(r.started(), 2, "{mode}");
+    }
+    for mode in [
+        "garbage",
+        "stranger",
+        "huge",
+        "long",
+        "half",
+        "empty-handed",
+    ] {
+        let r = naughty(python);
+        let s = r.ready(mode);
+        s.put(oid(1), b"data").unwrap();
+        let why = transient(s.get(oid(1)));
+        assert!(!why.is_empty());
+        assert_eq!(recovers(mode, || s.get(oid(1))), b"data", "{mode}");
+    }
+}
+
+#[test]
+fn a_driver_that_does_not_open_properly_is_refused_with_the_reason() {
+    let Some(python) = python() else { return };
+    let mut r = naughty(python);
+    r.registry.timing.open = Duration::from_millis(800);
+    for (mode, why) in [
+        ("no-open", "没有回应"),
+        ("version", "协议版本是 2"),
+        ("small", "太小"),
+        ("dies", "cannot find the cloud"),
+    ] {
+        let begun = Instant::now();
+        let e = r.open(mode).err().unwrap().to_string();
+        assert!(e.contains(why), "{mode}：{e}");
+        assert!(begun.elapsed() < Duration::from_secs(8), "{mode}");
+        let noted = r.registry.get("naughty").unwrap().last_error.unwrap();
+        assert!(noted.0.contains(why), "{mode}：{}", noted.0);
+    }
+}
+
+#[test]
+fn an_error_that_makes_no_sense_is_only_a_temporary_failure() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let e = transient(r.ready("nonsense").put(oid(1), b"x").map(|()| Vec::new()));
+    assert!(e.contains("说不通"), "{e}");
+}
+
+#[test]
+fn a_call_that_reports_progress_is_waited_for_and_a_slow_one_does_not_hold_up_others() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    // 一共 1.5 秒，超过“没有回应”的 0.7 秒。
+    r.ready("late").put(oid(1), b"x").unwrap();
+
+    let mut r = naughty(python);
+    r.registry.timing.silent = Duration::from_secs(20);
+    let s = r.ready("hold");
+    s.put(oid(1), b"one").unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| s.get(oid(1)));
+        while !s.current().unwrap().waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 第二个先答完，第一个才得到回答。
+        assert_eq!(s.get(oid(1)).unwrap(), b"one");
+        assert_eq!(first.join().unwrap().unwrap(), b"held");
+    });
+}
+
+#[test]
+fn a_location_swapped_while_the_driver_was_down_is_not_used() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let s = r.ready("ok");
+    s.crash();
+    std::fs::write(r.disk.join(".location"), "0b".repeat(16)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.put(oid(1), b"x"), Err(StorageError::IdentityMismatch));
+    assert!(!r.disk.join(oid(1).to_string()).exists());
+}
+
+#[test]
+fn stopping_does_not_wait_for_a_driver_that_will_not_leave() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let s = r.ready("stays");
+    let begun = Instant::now();
+    s.close().unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(4));
+    assert_eq!(s.get(oid(1)), Err(StorageError::Unavailable));
+    assert_eq!(r.started(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn processes_the_driver_started_end_with_it() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let s = r.ready("child");
+    let child = std::fs::read_to_string(r.disk.join("child")).unwrap();
+    // 僵尸进程的 cmdline 是空的。
+    let gone =
+        |pid: &str| std::fs::read(format!("/proc/{pid}/cmdline")).map_or(true, |b| b.is_empty());
+    let own = s.current().unwrap().pid().unwrap().to_string();
+    assert!(!gone(&child) && !gone(&own));
+    s.crash();
+    let begun = Instant::now();
+    while !gone(&child) || !gone(&own) {
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn secret_values_are_neither_shown_nor_repeated() {
+    let Some(python) = python() else { return };
+    let r = naughty(python);
+    let config = r.config("leaks").with("token", "hunter2-abc");
+    let driver = r.registry.external("naughty").unwrap();
+    let s = driver.open_store(&config).unwrap();
+    s.init(ID).unwrap();
+    match s.put(oid(1), b"x") {
+        Err(StorageError::NeedsAttention(m)) => assert_eq!(m, "refused ***"),
+        other => panic!("{other:?}"),
+    }
+    let shown = r.registry.shown_config("naughty", &config);
+    assert!(shown.contains(&("token".into(), None)), "{shown:?}");
+    assert!(shown.contains(&("mode".into(), Some("leaks".into()))));
+    // 说明文件不在了就分不清哪些是密钥：都不给。
+    let unknown = r.registry.shown_config("gone", &config);
+    assert!(unknown.iter().all(|(_, v)| v.is_none()));
+}

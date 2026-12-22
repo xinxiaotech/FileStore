@@ -13,13 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{BroughtOnline, LiveLocations, LocationRecord, OnlineError, find_driver, list};
+use super::{BroughtOnline, LiveLocations, LocationRecord, OnlineError, list};
 use crate::data::DataLayer;
 use crate::placement::DesiredState;
 use crate::snapshot::readable_time;
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore};
 use crate::storage::{
-    Capabilities, Config, Driver, Limits, LocationId, ObjectId, ObjectStore, Stat, StorageError,
+    Capabilities, Config, Driver, DriverSource, Limits, LocationId, ObjectId, ObjectStore, Stat,
+    StorageError,
 };
 use crate::tasks::now_ms;
 
@@ -265,7 +266,7 @@ impl LiveLocations {
     pub fn auto_online(
         self: &Arc<Self>,
         layer: &Arc<DataLayer>,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &Arc<dyn DriverSource>,
         now: Instant,
         on_event: &Arc<dyn Fn(AutoEvent) + Send + Sync>,
     ) {
@@ -361,11 +362,11 @@ impl LiveLocations {
             let (live, layer, drivers, on_event) = (
                 self.clone(),
                 layer.clone(),
-                drivers.to_vec(),
+                drivers.clone(),
                 on_event.clone(),
             );
             let started = std::thread::Builder::new().spawn(move || {
-                if let Some(e) = live.come_back(&layer, &drivers, id) {
+                if let Some(e) = live.come_back(&layer, drivers.as_ref(), id) {
                     on_event(e);
                 }
             });
@@ -386,7 +387,7 @@ impl LiveLocations {
     fn come_back(
         &self,
         layer: &DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         id: LocationId,
     ) -> Option<AutoEvent> {
         let lost = self.auto.lost_since(id);
@@ -439,14 +440,16 @@ impl LiveLocations {
 fn watch(
     watched: &mut Vec<Watched>,
     r: &LocationRecord,
-    drivers: &[Arc<dyn Driver>],
+    drivers: &Arc<dyn DriverSource>,
 ) -> Arc<ManagedStore> {
     if let Some((_, _, m)) = watched.iter().find(|(id, _, _)| *id == r.id) {
         return m.clone();
     }
     let store = Arc::new(MarkerOnly {
-        driver: find_driver(drivers, &r.driver).ok().cloned(),
+        drivers: drivers.clone(),
+        driver: r.driver.clone(),
         config: r.config.clone(),
+        open: std::sync::Mutex::new(None),
     });
     let m = Arc::new(ManagedStore::unattached(
         r.id,
@@ -457,10 +460,16 @@ fn watch(
     m
 }
 
-/// 只会读身份标记的实例：每次现打开、读完就关，不接入（不上锁、不清理、不写）。
+/// 一直开着的实例，和打开它的驱动。
+type Kept = (Arc<dyn Driver>, Arc<dyn ObjectStore>);
+
+/// 只会读身份标记的实例：不接入（不上锁、不清理、不写）。每次现打开、读完就关；打开的代价大的驱动
+/// （见 [`Driver::keep_open`]）一直开着。
 struct MarkerOnly {
-    driver: Option<Arc<dyn Driver>>,
+    drivers: Arc<dyn DriverSource>,
+    driver: String,
     config: Config,
+    open: std::sync::Mutex<Option<Kept>>,
 }
 
 impl MarkerOnly {
@@ -468,11 +477,24 @@ impl MarkerOnly {
         &self,
         f: impl FnOnce(&dyn ObjectStore) -> Result<Option<LocationId>, StorageError>,
     ) -> Result<Option<LocationId>, StorageError> {
-        let store = self
-            .driver
-            .as_ref()
-            .ok_or(StorageError::Unsupported)?
-            .open(&self.config)?;
+        // 每次现找：驱动可能刚被启用、停用，或者换了。
+        let driver = self.drivers.find(&self.driver);
+        let mut open = self.open.lock().unwrap();
+        // 换了驱动、或者用不了了，原来开着的就关掉。
+        open.take_if(|(d, _)| !driver.as_ref().is_ok_and(|now| Arc::ptr_eq(now, d)));
+        let driver = driver.map_err(|_| StorageError::Unsupported)?;
+        if let Some((_, store)) = &*open {
+            let store = store.clone();
+            drop(open);
+            return f(store.as_ref());
+        }
+        let store: Arc<dyn ObjectStore> = Arc::from(driver.open(&self.config)?);
+        if driver.keep_open() {
+            *open = Some((driver, store.clone()));
+            drop(open);
+            return f(store.as_ref());
+        }
+        drop(open);
         let id = f(store.as_ref());
         let _ = store.close();
         id
@@ -540,7 +562,7 @@ mod tests {
     struct Rig {
         meta: Arc<Meta>,
         disk: Control,
-        drivers: Vec<Arc<dyn Driver>>,
+        drivers: Arc<dyn DriverSource>,
         live: Arc<LiveLocations>,
         layer: Arc<DataLayer>,
         events: Arc<Mutex<Vec<AutoEvent>>>,
@@ -575,7 +597,7 @@ mod tests {
         Rig {
             meta,
             disk,
-            drivers,
+            drivers: Arc::new(drivers),
             live,
             layer: Arc::new(layer),
             events: Arc::default(),
@@ -857,7 +879,9 @@ mod tests {
         assert!(!r.online());
         assert_eq!(r.auto(), None);
         // 先意外离线，再被用户下线的也一样。
-        r.live.bring_online(&r.layer, &r.drivers, "a").unwrap();
+        r.live
+            .bring_online(&r.layer, r.drivers.as_ref(), "a")
+            .unwrap();
         r.lose();
         r.desire(DesiredState::Offline);
         r.patrol();
@@ -868,7 +892,9 @@ mod tests {
         assert!(!r.online());
         assert_eq!(r.events(), []);
         // 用户上线之后又意外离线：这回自己回来，仍是只读。
-        r.live.bring_online(&r.layer, &r.drivers, "a").unwrap();
+        r.live
+            .bring_online(&r.layer, r.drivers.as_ref(), "a")
+            .unwrap();
         r.lose();
         r.disk.set_offline(false);
         r.seconds_until_online();
@@ -990,10 +1016,13 @@ mod tests {
             tracks.get_mut(&r.id).unwrap().attempting = Some(Instant::now());
         }
         let (live, layer, drivers, id) = (r.live.clone(), r.layer.clone(), r.drivers.clone(), r.id);
-        let coming = std::thread::spawn(move || live.come_back(&layer, &drivers, id));
+        let coming = std::thread::spawn(move || live.come_back(&layer, drivers.as_ref(), id));
         r.disk.wait_held(1);
         // 用户同时点上线：马上告知还没有结束。
-        let e = r.live.bring_online(&r.layer, &r.drivers, "a").unwrap_err();
+        let e = r
+            .live
+            .bring_online(&r.layer, r.drivers.as_ref(), "a")
+            .unwrap_err();
         assert!(matches!(e, OnlineError::Failed(m) if m.contains("还没有结束")));
         change(r);
         drop(held);
@@ -1075,7 +1104,9 @@ mod tests {
             assert!(!r.online(), "{at:?}");
             assert_eq!((r.auto(), r.events()), (None, vec![]), "{at:?}");
             assert_eq!(r.live.waiting()[0].reason, None);
-            r.live.bring_online(&r.layer, &r.drivers, "a").unwrap();
+            r.live
+                .bring_online(&r.layer, r.drivers.as_ref(), "a")
+                .unwrap();
             r.lose();
             r.disk.set_offline(false);
             r.seconds_until_online();
@@ -1105,10 +1136,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("disk");
         std::fs::create_dir(&disk).unwrap();
-        let driver: Arc<dyn Driver> = Arc::new(crate::storage::local::LocalDirDriver);
         let probe = MarkerOnly {
-            driver: Some(driver),
+            drivers: Arc::new(crate::storage::builtin_drivers()),
+            driver: "local-dir".into(),
             config: Config::new().with("path", disk.to_str().unwrap()),
+            open: Default::default(),
         };
         assert_eq!(probe.identity_from_device(), Ok(None));
         std::fs::create_dir(disk.join("incoming")).unwrap();

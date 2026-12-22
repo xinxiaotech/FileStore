@@ -20,7 +20,7 @@ use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore, WeakManaged};
-use crate::storage::{Config, Driver, LocationId, ObjectStore, StorageError};
+use crate::storage::{Config, DriverSource, LocationId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,20 +81,10 @@ fn decode(s: &str) -> Config {
     c
 }
 
-fn find_driver<'a>(
-    drivers: &'a [Arc<dyn Driver>],
-    name: &str,
-) -> Result<&'a Arc<dyn Driver>, ControlError> {
-    drivers
-        .iter()
-        .find(|d| d.info().name == name)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的驱动")))
-}
-
 /// 添加存储位置：检查配置，接入，要求目录里还没有身份标记，写入标记，再记录。
 pub fn add(
     meta: &Meta,
-    drivers: &[Arc<dyn Driver>],
+    drivers: &dyn DriverSource,
     clock: &dyn Clock,
     name: &str,
     driver: &str,
@@ -120,7 +110,8 @@ pub fn add(
     if taken > 0 {
         return Err(ControlError(format!("名称 {name} 已被使用")));
     }
-    let d = find_driver(drivers, driver)?;
+    let d = drivers.find(driver).map_err(ControlError)?;
+    let config = d.complete(config);
     d.check(&config).map_err(ControlError)?;
     let store = d
         .open(&config)
@@ -883,7 +874,7 @@ impl LiveLocations {
     pub fn attach_new(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         name: &str,
     ) -> Result<(), String> {
         let rec = list(&self.meta)
@@ -1127,7 +1118,7 @@ impl LiveLocations {
     pub fn bring_online(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         name: &str,
     ) -> Result<BroughtOnline, OnlineError> {
         let id = find_by_name(&self.meta, name).map_err(|e| OnlineError::Failed(e.0))?;
@@ -1142,7 +1133,7 @@ impl LiveLocations {
     fn reattach(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         id: LocationId,
         auto: bool,
     ) -> Result<BroughtOnline, OnlineError> {
@@ -1432,9 +1423,9 @@ impl fmt::Display for AttachError {
 /// 接入一个存储位置：打开实例并核对身份标记。
 fn attach_one(
     rec: &LocationRecord,
-    drivers: &[Arc<dyn Driver>],
+    drivers: &dyn DriverSource,
 ) -> Result<Arc<dyn ObjectStore>, AttachError> {
-    let d = find_driver(drivers, &rec.driver).map_err(|e| AttachError::Other(e.0))?;
+    let d = drivers.find(&rec.driver).map_err(AttachError::Other)?;
     let store = d
         .open(&rec.config)
         .map_err(|e| AttachError::Other(e.to_string()))?;
@@ -1454,17 +1445,32 @@ fn attach_one(
 }
 
 /// 对每个记录的存储位置尝试接入一次，并核对身份标记。期望状态是下线的不接入：它们等用户上线。
-pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, ControlError> {
+pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, ControlError> {
     let mut out = Attached {
         stores: Vec::new(),
         managed: Vec::new(),
         problems: Vec::new(),
     };
-    for rec in list(meta)? {
-        if rec.desired == DesiredState::Offline {
-            continue;
-        }
-        match attach_one(&rec, drivers) {
+    let records: Vec<_> = list(meta)?
+        .into_iter()
+        .filter(|r| r.desired != DesiredState::Offline)
+        .collect();
+    // 同时接入：有一个很久没有回应（网络上的、驱动卡住的）时，只等最慢的那一个，不一个个地等。
+    let results: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = records
+            .iter()
+            .map(|rec| s.spawn(move || attach_one(rec, drivers)))
+            .collect();
+        running
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(AttachError::Other("内部错误：接入时出错".into())))
+            })
+            .collect()
+    });
+    for (rec, result) in records.into_iter().zip(results) {
+        match result {
             Ok(store) => {
                 let m = Arc::new(ManagedStore::new(rec.id, store, ManagedOptions::default()));
                 // 先查一次空间：保留空间的判断从第一次写入起就要用，一次性的命令没有后台的查询。
@@ -1482,7 +1488,7 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
 mod tests {
     use super::*;
     use crate::clock::{ManualClock, Timestamp};
-    use crate::storage::builtin_drivers;
+    use crate::storage::{Driver, builtin_drivers};
 
     fn setup() -> (Meta, Vec<Arc<dyn Driver>>, ManualClock) {
         (

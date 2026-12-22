@@ -11,7 +11,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::policy_store::StoredFallback;
-use filestore_core::storage::{Driver, builtin_drivers};
+use filestore_core::storage::{DriverSource, builtin_drivers};
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
 /// `name` 是文件系统名称，只用来显示，可以不起。
@@ -73,7 +73,7 @@ pub(crate) struct Opened {
     pub(crate) meta: Arc<Meta>,
     pub(crate) layer: Arc<DataLayer>,
     pub(crate) live: Arc<locations::LiveLocations>,
-    pub(crate) drivers: Vec<Arc<dyn Driver>>,
+    pub(crate) drivers: Arc<dyn DriverSource>,
 }
 
 /// 一个命令对存储位置的需求。存储位置同一时刻只能被一个实例（运行中的 serve 或 mount，
@@ -97,14 +97,14 @@ pub(crate) fn open_layer(db: &Option<PathBuf>, need: Need) -> Result<DataLayer, 
 }
 
 pub(crate) fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failure> {
-    open_with(db, need, &builtin_drivers())
+    open_with(db, need, Arc::new(builtin_drivers()))
 }
 
 /// 同 [`open_all`]，用给出的驱动（测试用内存里的存储位置）。
 pub(crate) fn open_with(
     db: &Option<PathBuf>,
     need: Need,
-    drivers: &[Arc<dyn Driver>],
+    drivers: Arc<dyn DriverSource>,
 ) -> Result<Opened, Failure> {
     let meta = open_meta(db, true)?;
     let mut attached = if need == Need::Nothing {
@@ -114,7 +114,7 @@ pub(crate) fn open_with(
             problems: Vec::new(),
         }
     } else {
-        locations::attach_all(&meta, drivers).map_err(|e| e.to_string())?
+        locations::attach_all(&meta, drivers.as_ref()).map_err(|e| e.to_string())?
     };
     if matches!(need, Need::Data | Need::Daemon) {
         if let Some((name, _)) = attached
@@ -149,7 +149,7 @@ pub(crate) fn open_with(
         meta,
         layer: Arc::new(layer),
         live,
-        drivers: drivers.to_vec(),
+        drivers,
     })
 }
 

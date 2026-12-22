@@ -741,7 +741,7 @@ mod tests {
                 .unwrap();
         }
         drop(meta);
-        let o = open_with(&Some(db), Need::Daemon, &drivers).unwrap();
+        let o = open_with(&Some(db), Need::Daemon, Arc::new(drivers)).unwrap();
         (start_daemon(o, None, false, Arc::new(|| {})).unwrap(), mem)
     }
 
