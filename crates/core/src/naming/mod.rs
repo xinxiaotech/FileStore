@@ -8,6 +8,8 @@ mod error;
 mod ops;
 pub mod path;
 mod policy;
+mod position;
+pub(crate) use position::place_all;
 mod rules;
 pub(crate) use rules::dir_path;
 mod tags;
@@ -149,6 +151,8 @@ pub struct DirEntry {
     pub name: String,
     pub ino: Ino,
     pub kind: Kind,
+    /// 在目录里的位置（见 [`Fs::readdir_from`]），大于 2，小于 2 的 31 次方。
+    pub pos: u64,
 }
 
 #[derive(Clone, Debug, Default)]

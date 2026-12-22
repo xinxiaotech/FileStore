@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 
 use super::{
     Attr, Ctx, DirEntry, EXEC_MASK, Fs, FsError, Ino, Inode, Kind, MAX_SYMLINK, READ_MASK, ROOT,
-    RenameFlags, SetAttr, WRITE_MASK, allowed, check_name, dentry, load, require,
+    RenameFlags, SetAttr, WRITE_MASK, allowed, check_name, dentry, load, position, require,
 };
 use crate::clock::Timestamp;
 use crate::data::DataError;
@@ -21,6 +21,15 @@ fn touch_ctime(tx: &Connection, ino: Ino, now: Timestamp) -> Result<(), FsError>
     tx.execute(
         "UPDATE inode SET ctime=?1 WHERE ino=?2",
         params![now.0 as i64, ino as i64],
+    )?;
+    Ok(())
+}
+
+fn add_dentry(tx: &Connection, parent: Ino, name: &str, ino: Ino) -> Result<(), FsError> {
+    let pos = position::place(tx, parent, name)?;
+    tx.execute(
+        "INSERT INTO dentry(parent, name, ino, pos) VALUES(?1, ?2, ?3, ?4)",
+        params![parent as i64, name, ino as i64, pos],
     )?;
     Ok(())
 }
@@ -233,10 +242,7 @@ impl Fs {
                 ],
             )?;
             let ino = tx.last_insert_rowid() as u64;
-            tx.execute(
-                "INSERT INTO dentry(parent, name, ino) VALUES(?1, ?2, ?3)",
-                params![parent as i64, name, ino as i64],
-            )?;
+            add_dentry(tx, parent, name, ino)?;
             if kind == Kind::Dir {
                 add_nlink(tx, parent, 1)?;
             }
@@ -405,10 +411,7 @@ impl Fs {
             if dentry(tx, parent, name)?.is_some() {
                 return Err(FsError::Exists);
             }
-            tx.execute(
-                "INSERT INTO dentry(parent, name, ino) VALUES(?1, ?2, ?3)",
-                params![parent as i64, name, ino as i64],
-            )?;
+            add_dentry(tx, parent, name, ino)?;
             add_nlink(tx, ino, 1)?;
             touch_ctime(tx, ino, now)?;
             touch_dir(tx, parent, now)?;
@@ -622,9 +625,16 @@ impl Fs {
                 }
                 removed = Some(d.ino);
             }
+            let pos = position::place(tx, dst_parent, dst_name)?;
             tx.execute(
-                "UPDATE dentry SET parent=?1, name=?2 WHERE parent=?3 AND name=?4",
-                params![dst_parent as i64, dst_name, src_parent as i64, src_name],
+                "UPDATE dentry SET parent=?1, name=?2, pos=?3 WHERE parent=?4 AND name=?5",
+                params![
+                    dst_parent as i64,
+                    dst_name,
+                    pos,
+                    src_parent as i64,
+                    src_name
+                ],
             )?;
             if src.kind == Kind::Dir {
                 tx.execute(
@@ -658,32 +668,62 @@ impl Fs {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DirEntry>, FsError> {
+        self.entries(
+            ctx,
+            ino,
+            "d.name > ?2 ORDER BY d.name",
+            &after.unwrap_or(""),
+            limit,
+        )
+    }
+
+    /// 读目录：按位置排序，返回位置大于 `after` 的最多 `limit` 项（不含 `.` 和 `..`）。从头读给 0，
+    /// 接着读给上一项的位置。没动过的目录项位置不变，所以两次读之间目录里别的项变了，也不会漏掉
+    /// 或重复它们。
+    pub fn readdir_from(
+        &self,
+        ctx: &Ctx,
+        ino: Ino,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, FsError> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        self.entries(ctx, ino, "d.pos > ?2 ORDER BY d.pos", &after, limit)
+    }
+
+    fn entries(
+        &self,
+        ctx: &Ctx,
+        ino: Ino,
+        which: &str,
+        after: &dyn rusqlite::ToSql,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, FsError> {
         self.read_conn(|c| {
             let dir = require_dir(c, ino)?;
             if !allowed(ctx, &dir, READ_MASK) {
                 return Err(FsError::Access);
             }
-            let mut stmt = c.prepare(
-                "SELECT d.name, d.ino, i.kind FROM dentry d JOIN inode i ON i.ino = d.ino
-                 WHERE d.parent=?1 AND d.name > ?2 ORDER BY d.name LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(
-                params![ino as i64, after.unwrap_or(""), limit as i64],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT d.name, d.ino, i.kind, d.pos FROM dentry d JOIN inode i ON i.ino = d.ino
+                 WHERE d.parent=?1 AND {which} LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![ino as i64, after, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
             let mut v = Vec::new();
             for row in rows {
-                let (name, ino, kind) = row?;
+                let (name, ino, kind, pos) = row?;
                 v.push(DirEntry {
                     name,
                     ino: ino as u64,
                     kind: Kind::from_code(kind)?,
+                    pos: pos as u64,
                 });
             }
             Ok(v)

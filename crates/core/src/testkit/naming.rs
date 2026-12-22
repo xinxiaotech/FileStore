@@ -1393,3 +1393,56 @@ fn access_checked_by_the_caller_is_not_checked_again_but_identity_still_counts()
     assert_eq!((a.gid, a.mode), (7, 0o700));
     w.fs.unlink(&trusted, d.ino, "f").unwrap();
 }
+
+#[test]
+fn reading_a_directory_by_position_misses_nothing_while_it_changes() {
+    let w = World::new();
+    let root = Ctx::root();
+    let make = |n: &str| w.fs.create(&root, ROOT, n, 0o644, 0).unwrap();
+    for i in 0..300 {
+        make(&format!("old{i}"));
+    }
+    let mut seen = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = w.fs.readdir_from(&root, ROOT, after, 7).unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(after < page[0].pos && page.is_sorted_by_key(|e| e.pos));
+        after = last.pos;
+        // 每读一批就删掉读到的一项、新建一项、用改名覆盖一项（编辑器保存文件的做法）。
+        let first = page[0].name.clone();
+        w.fs.unlink(&root, ROOT, &first).unwrap();
+        make(&format!("new{after}"));
+        make("tmp");
+        let target = &page[page.len() - 1].name;
+        let flags = RenameFlags::default();
+        w.fs.rename(&root, ROOT, "tmp", ROOT, target, flags)
+            .unwrap();
+        seen.extend(page.into_iter().map(|e| e.name));
+        assert!(seen.len() < 1000, "一边列一边建，列不完");
+    }
+    let mut old: Vec<_> = seen.iter().filter(|n| n.starts_with("old")).collect();
+    old.sort();
+    let n = old.len();
+    old.dedup();
+    assert_eq!((n, old.len()), (300, 300));
+}
+
+#[test]
+fn a_replaced_name_keeps_its_place_in_the_directory() {
+    let w = World::new();
+    let root = Ctx::root();
+    let place = |n: &str| {
+        let all = w.fs.readdir(&root, ROOT, None, 100).unwrap();
+        all.into_iter().find(|e| e.name == n).unwrap().pos
+    };
+    w.fs.create(&root, ROOT, "a", 0o644, 0).unwrap();
+    let before = place("a");
+    w.fs.create(&root, ROOT, "tmp", 0o644, 0).unwrap();
+    w.fs.rename(&root, ROOT, "tmp", ROOT, "a", RenameFlags::default())
+        .unwrap();
+    assert_eq!(place("a"), before);
+    w.fs.unlink(&root, ROOT, "a").unwrap();
+    w.fs.create(&root, ROOT, "a", 0o644, 0).unwrap();
+    assert_eq!(place("a"), before);
+}

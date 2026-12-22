@@ -1,7 +1,7 @@
 //! 把命名层挂载成 FUSE 文件系统。
 //!
-//! 内核通过 inode 编号访问：根目录编号 1，与命名层一致。目录读取在打开时取一份快照，
-//! 偏移就是快照里的序号。每次 `flush`（对应应用的 close）和 `fsync` 都把数据刷出。
+//! 内核通过 inode 编号访问：根目录编号 1，与命名层一致。读目录的偏移是目录项的位置
+//! （见 [`Fs::readdir_from`]），不依赖这一次打开。每次 `flush`（对应应用的 close）和 `fsync` 都把数据刷出。
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -30,8 +30,25 @@ const BLOCK: u32 = 4096;
 /// 重启之后也不变。
 const GENERATION: Generation = Generation(0);
 
+/// 读目录一次从元数据库取多少项。内核一次只要几十到几百项，剩下的留给下一次。
+const DIR_BATCH: usize = 1000;
+
+/// 打开的目录：从 `after` 这个位置往后取来、还没有读完的一批。
+#[derive(Default)]
 struct DirHandle {
-    entries: Vec<(u64, FileType, String)>,
+    after: u64,
+    entries: Vec<DirEntry>,
+}
+
+impl DirHandle {
+    /// 位置 `offset` 之后的几项；手里没有接得上的是 `None`。
+    fn rest(&self, offset: u64) -> Option<&[DirEntry]> {
+        let last = self.entries.last()?.pos;
+        if offset < self.after || offset >= last {
+            return None;
+        }
+        Some(&self.entries[self.entries.partition_point(|e| e.pos <= offset)..])
+    }
 }
 
 struct FileHandleState {
@@ -618,36 +635,12 @@ impl fuser::Filesystem for FuseFs {
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let c = ctx(req);
-        let result = (|| -> Result<Vec<(u64, FileType, String)>, FsError> {
-            // 打开目录只需要读权限；用 lookup 取 . 和 .. 会要求执行权限，所以直接取上一级。
-            let up = self.fs.parent_of_dir(self.i(ino))?;
-            let mut v = vec![
-                (self.i(ino), FileType::Directory, ".".to_string()),
-                (
-                    if self.i(ino) == self.root {
-                        self.root
-                    } else {
-                        up
-                    },
-                    FileType::Directory,
-                    "..".to_string(),
-                ),
-            ];
-            let mut after: Option<String> = None;
-            loop {
-                let page: Vec<DirEntry> =
-                    self.fs.readdir(&c, self.i(ino), after.as_deref(), 1000)?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.name.clone());
-                v.extend(page.into_iter().map(|e| (e.ino, file_type(e.kind), e.name)));
-            }
-            Ok(v)
-        })();
-        match result {
-            Ok(entries) => {
+        // 只确认是目录、能读（打开目录只需要读权限）。内容等读的时候再取：NFS 服务每次请求都重新打开、
+        // 从上次的位置接着读，在这里取全部的话，目录越大每次请求越慢。
+        match self.fs.readdir_from(&ctx(req), self.i(ino), 0, 0) {
+            Ok(_) => {
                 let fh = self.fh();
-                self.dirs.lock().unwrap().insert(fh, DirHandle { entries });
+                self.dirs.lock().unwrap().insert(fh, DirHandle::default());
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(e) => reply.error(gone(&e)),
@@ -657,21 +650,64 @@ impl fuser::Filesystem for FuseFs {
     fn readdir(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let dirs = self.dirs.lock().unwrap();
-        let Some(d) = dirs.get(&fh.0) else {
+        // 内核对同一个打开的目录一次只读一处；取元数据库时不占着整张表的锁。
+        let Some(mut d) = self.dirs.lock().unwrap().get_mut(&fh.0).map(std::mem::take) else {
             return reply.error(Errno::EBADF);
         };
-        for (i, (ino, kind, n)) in d.entries.iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(self.out(*ino)), i as u64 + 1, *kind, n) {
-                break;
+        let i = self.i(ino);
+        let filled = (|| -> Result<(), FsError> {
+            // 从头读（包括 rewinddir）要看到现在的样子。
+            if offset == 0 {
+                d = DirHandle::default();
             }
+            // `.` 和 `..` 的位置是 1 和 2，目录项的都比它们大。
+            if offset < 1 && reply.add(INodeNo(self.out(i)), 1, FileType::Directory, ".") {
+                return Ok(());
+            }
+            if offset < 2 {
+                let up = if i == self.root {
+                    i
+                } else {
+                    self.fs.parent_of_dir(i)?
+                };
+                if reply.add(INodeNo(self.out(up)), 2, FileType::Directory, "..") {
+                    return Ok(());
+                }
+            }
+            let mut offset = offset.max(2);
+            loop {
+                if d.rest(offset).is_none() {
+                    // 打开时查过权限了。
+                    let entries = self.fs.readdir_from(&Ctx::root(), i, offset, DIR_BATCH)?;
+                    if entries.is_empty() {
+                        return Ok(());
+                    }
+                    d = DirHandle {
+                        after: offset,
+                        entries,
+                    };
+                }
+                for e in d.rest(offset).unwrap_or_default() {
+                    let ino = INodeNo(self.out(e.ino));
+                    if reply.add(ino, e.pos, file_type(e.kind), &e.name) {
+                        return Ok(());
+                    }
+                    offset = e.pos;
+                }
+            }
+        })();
+        if let Some(slot) = self.dirs.lock().unwrap().get_mut(&fh.0) {
+            *slot = d;
         }
-        reply.ok();
+        match filled {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(gone(&e)),
+        }
     }
 
     fn releasedir(

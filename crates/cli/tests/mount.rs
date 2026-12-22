@@ -2176,3 +2176,86 @@ fn supplementary_groups_count_on_a_mount() {
     assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o7777, 0o770);
     unmount(&mnt, child);
 }
+
+/// 从 `cookie` 接着读目录，最多 `n` 项：像 NFS 服务那样每次重新打开。返回读到的名字和下一次的位置。
+fn list_from(dir: &Path, cookie: i64, n: usize) -> (Vec<String>, i64) {
+    let c = cstr(dir.to_str().unwrap());
+    let mut names = Vec::new();
+    // SAFETY: 目录流只在这里用，用完关掉；`readdir` 返回的名字在下一次调用之前拷走。
+    unsafe {
+        let d = libc::opendir(c.as_ptr());
+        assert!(!d.is_null());
+        if cookie != 0 {
+            libc::seekdir(d, cookie);
+        }
+        while names.len() < n {
+            let e = libc::readdir(d);
+            if e.is_null() {
+                break;
+            }
+            let name = std::ffi::CStr::from_ptr((*e).d_name.as_ptr());
+            names.push(name.to_str().unwrap().to_string());
+        }
+        let at = libc::telldir(d);
+        libc::closedir(d);
+        (names, at)
+    }
+}
+
+#[test]
+fn deleting_and_creating_while_listing_skips_nothing() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    create_fs(&db, &[]);
+    let child = mount(&db, &mnt);
+    let d = mnt.join("d");
+    std::fs::create_dir(&d).unwrap();
+    const N: usize = 700;
+    for i in 0..N {
+        std::os::unix::fs::symlink("x", d.join(format!("old{i}"))).unwrap();
+    }
+    let (mut seen, mut at) = (Vec::new(), 0);
+    loop {
+        let (page, next) = list_from(&d, at, 50);
+        if page.is_empty() {
+            break;
+        }
+        for n in page.iter().filter(|n| n.starts_with("old")) {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        std::os::unix::fs::symlink("x", d.join(format!("new{at}"))).unwrap();
+        at = next;
+        seen.extend(page);
+        assert!(seen.len() < 2 * N, "列不完");
+    }
+    for n in [".", ".."] {
+        assert_eq!(seen.iter().filter(|s| *s == n).count(), 1);
+    }
+    assert_eq!(seen.iter().filter(|s| s.starts_with("old")).count(), N);
+    // 不重新打开、边列边删也一样；倒回开头看得到打开之后新建的。
+    let c = cstr(d.to_str().unwrap());
+    // SAFETY: 目录流只在这里用，用完关掉。
+    unsafe {
+        let stream = libc::opendir(c.as_ptr());
+        let count = || {
+            let mut n = 0;
+            while !libc::readdir(stream).is_null() {
+                n += 1;
+            }
+            n
+        };
+        let before = count();
+        std::os::unix::fs::symlink("x", d.join("later")).unwrap();
+        libc::rewinddir(stream);
+        assert_eq!(count(), before + 1);
+        libc::closedir(stream);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    unmount(&mnt, child);
+}
