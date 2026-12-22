@@ -780,12 +780,37 @@ impl DataLayer {
         length: u64,
         extra: Option<&CommitHook>,
     ) -> Result<BTreeSet<u64>, DataError> {
-        let mut uploaded = Vec::new();
+        let mut chunks = Vec::new();
         for (start, data) in taken.iter_shared() {
-            for (chunk_start, chunk) in self.split(start, &data) {
-                uploaded.push(self.upload(id, chunk_start, &chunk, Purpose::Write)?);
+            chunks.extend(self.split(start, &data));
+        }
+        let mut uploaded = Vec::new();
+        for (start, chunk) in &chunks {
+            uploaded.push(self.upload(id, *start, chunk, Purpose::Write)?);
+        }
+        loop {
+            let short = match self.commit_flush(id, &uploaded, length, extra)? {
+                Ok(touched) => return Ok(touched),
+                Err(short) => short,
+            };
+            // 写的期间移除了存储位置，这几个 object 剩下的副本不够保底份数：只重写它们。移除了的
+            // 不会再被选中（见 `register_writes`），所以重写的次数不超过存储位置的个数。
+            for i in short {
+                let (start, chunk) = &chunks[i];
+                uploaded[i] = self.upload(id, *start, chunk, Purpose::Write)?;
             }
         }
+    }
+
+    /// 在一个事务里把刷出写好的 object 切换成 blob 的内容，返回被改动的 tile。有 object 写到的
+    /// 存储位置移除了、剩下的副本不够保底份数时什么都不提交，返回是第几个。
+    fn commit_flush(
+        &self,
+        id: BlobId,
+        uploaded: &[Uploaded],
+        length: u64,
+        extra: Option<&CommitHook>,
+    ) -> Result<Result<BTreeSet<u64>, Vec<usize>>, DataError> {
         let now = self.clock.now();
         let tile_size = self.tile_size;
         let mut touched = BTreeSet::new();
@@ -794,9 +819,20 @@ impl DataLayer {
         let result = self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
+            let mut kept = Vec::new();
+            let mut short = Vec::new();
             for (i, u) in uploaded.iter().enumerate() {
+                kept.push(still_recordable(&tx, committing.written(i))?);
+                if !u.enough(&kept[i]) {
+                    short.push(i);
+                }
+            }
+            if !short.is_empty() {
+                return Ok(Err(short));
+            }
+            for (u, written) in uploaded.iter().zip(&kept) {
                 let size = u.len as i64;
-                commit_object(&tx, u, committing.written(i))?;
+                commit_object(&tx, u, written)?;
                 let tile = u.blob_offset / tile_size;
                 let seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM slice WHERE blob_id=?1 AND tile_idx=?2",
@@ -829,11 +865,15 @@ impl DataLayer {
                 f(&tx)?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(Ok(()))
         });
+        if let Ok(Err(short)) = result {
+            // 别的 object 之后还要提交。
+            committing.undecided();
+            return Ok(Err(short));
+        }
         committing.finish(result.is_ok());
-        result?;
-        Ok(touched)
+        result.map(|r| r.map(|()| touched))
     }
 
     // ---- 回收 ----
@@ -1156,6 +1196,8 @@ impl DataLayer {
             len: data.len() as u64,
             object_id,
             checksum: crc32fast::hash(data),
+            min: min.clone(),
+            view: view.clone(),
             writes: Arc::new(ObjectWrites::new(object_id)),
         };
         let mut batch: Vec<Written> = targets
@@ -1556,8 +1598,19 @@ struct Uploaded {
     len: u64,
     object_id: ObjectId,
     checksum: u32,
+    /// 写入时的保底份数和存储位置视图：看剩下的副本够不够。
+    min: MinCopies,
+    view: Vec<LocationInfo>,
     /// 各份副本写得怎样了。回报时已经达到保底份数，其余可能还在后台写。
     writes: Arc<ObjectWrites>,
+}
+
+impl Uploaded {
+    /// 这几份副本够不够保底份数。
+    fn enough(&self, written: &[Written]) -> bool {
+        let at = written.iter().map(|w| w.loc);
+        self.min.count(&self.view, at) >= self.min.required()
+    }
 }
 
 impl Drop for Uploaded {
@@ -1663,7 +1716,7 @@ impl SliceRow {
 /// `loc` 上能不能记新的副本：它的记录还在，并且启用过。
 ///
 /// 移除一个存储位置先删掉记录，数据层之后才放开它，视图又缓存着旧的记录：这期间照旧的规划可能还往
-/// 那里写。所以登记写入、记下副本的事务里都要再问一次，不行的按登记失效处理。移除在自己的事务里
+/// 那里写。所以登记写入、记下副本的事务里都要再问一次，不行的不记，不够的换别处写。移除在自己的事务里
 /// 连待删除记录一起删，之后又不再登记，那里就不会留下没有人处理的登记。
 pub(crate) fn takes_replicas(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
     let mut stmt = c.prepare_cached(
@@ -1672,15 +1725,26 @@ pub(crate) fn takes_replicas(c: &rusqlite::Connection, loc: LocationId) -> Resul
     Ok(stmt.query_row(params![loc.0.as_slice()], |r| r.get(0))?)
 }
 
+/// 写成的副本里，存储位置还在、能记进副本表的。
+fn still_recordable(tx: &Transaction<'_>, written: &[Written]) -> Result<Vec<Written>, DataError> {
+    let mut out = Vec::new();
+    for w in written {
+        if takes_replicas(tx, w.loc)? {
+            out.push(*w);
+        }
+    }
+    Ok(out)
+}
+
 /// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
-/// `written` 是到提交时为止写成的副本。
+/// `written` 是到提交时为止写成、能记的副本（见 [`still_recordable`]）。
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
     for w in written {
         let n = tx.execute(
             "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
             params![u.object_id.0.as_slice(), w.loc.0.as_slice()],
         )?;
-        if n == 0 || !takes_replicas(tx, w.loc)? {
+        if n == 0 {
             return Err(DataError::RegistrationLost);
         }
     }

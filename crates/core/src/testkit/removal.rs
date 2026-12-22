@@ -7,6 +7,7 @@ use super::multi_location::{Multi, copies, lid};
 use crate::data::{BlobId, DataError};
 use crate::location_preview::{LocationChange, LocationPreview};
 use crate::locations::Removed;
+use crate::placement::MinCopies;
 use crate::storage::ObjectId;
 use crate::storage::memory::Op;
 
@@ -66,31 +67,106 @@ fn a_write_goes_elsewhere_when_its_location_was_just_removed() {
     assert_eq!(rows(&m, "gc_queue", 0), 0);
 }
 
-/// 写的期间移除：提交放弃，数据还在缓冲里；待删除表里不留它的登记。
+/// 写的期间移除，没有别处能写：刷出失败，数据还在缓冲里；待删除表里不留它的登记。
 #[test]
 fn a_flush_does_not_commit_onto_a_location_removed_while_it_wrote() {
     for pending in [false, true] {
         let m = Multi::new(1, copies(1));
         let id = m.layer.create().unwrap();
         m.layer.write_at(id, 0, b"abcdef").unwrap();
-        m.controls[0].hold(Op::Put);
-        let r = std::thread::scope(|s| {
-            let flush = s.spawn(|| m.layer.flush(id));
-            m.controls[0].wait_held(1);
+        let r = flush_and(&m, id, || {
             if pending {
                 unused_again(&m, 0);
             } else {
                 remove_record(&m, 0);
             }
-            m.controls[0].release(Op::Put);
-            flush.join().unwrap()
         });
-        assert_eq!(r, Err(DataError::RegistrationLost));
+        assert!(matches!(r, Err(DataError::MinCopiesNotMet { .. })), "{r:?}");
         assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
         assert_eq!(rows(&m, "replica", 0), 0);
         // 待启用的还接着，登记留着，到期后回收删掉写下的文件；移除了的没有人会去删，不留。
         assert_eq!(rows(&m, "gc_queue", 0), i64::from(pending));
     }
+}
+
+/// 刷出，第一份写到 loc0 上、还没写完时做 `meanwhile`。
+fn flush_and(m: &Multi, id: BlobId, meanwhile: impl FnOnce()) -> Result<(), DataError> {
+    m.controls[0].hold(Op::Put);
+    let r = std::thread::scope(|s| {
+        let flush = s.spawn(|| m.layer.flush(id));
+        m.controls[0].wait_held(1);
+        meanwhile();
+        m.controls[0].release(Op::Put);
+        flush.join().unwrap()
+    });
+    m.layer.wait_background_writes();
+    r
+}
+
+/// 写的期间移除：换别的存储位置写，只重写写在那里的那一部分。
+#[test]
+fn a_flush_rewrites_elsewhere_what_it_wrote_to_a_location_removed_meanwhile() {
+    let m = Multi::new(2, copies(1));
+    m.edit_location(1, |l| l.free = Some(1 << 20));
+    let id = m.layer.create().unwrap();
+    // 三个 object：第一个写往 loc0，写的时候它移除了；之后的都写往 loc1。
+    m.layer.write_at(id, 0, b"abcdefghijklmnop").unwrap();
+    flush_and(&m, id, || {
+        remove_record(&m, 0);
+        m.edit_location(0, |l| l.free = Some(1 << 10));
+    })
+    .unwrap();
+    m.layer.detach(lid(0));
+    assert_eq!(m.layer.read_at(id, 0, 16).unwrap(), b"abcdefghijklmnop");
+    assert_eq!((rows(&m, "replica", 0), rows(&m, "replica", 1)), (0, 3));
+    assert_eq!((rows(&m, "gc_queue", 0), rows(&m, "gc_queue", 1)), (0, 0));
+    // 后两个没有重写。
+    assert_eq!(m.controls[1].object_count(), 3);
+}
+
+/// 写的期间移除，剩下的副本够保底份数：照样提交，不重写。
+#[test]
+fn a_flush_goes_on_without_the_copy_on_a_removed_location_when_the_rest_is_enough() {
+    let m = Multi::new(3, copies(3));
+    let mut policy = copies(3);
+    policy.min_copies = MinCopies::of(3);
+    m.set_policy(policy.clone());
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    // 要三份，移除之后只剩两处：达不到，失败。
+    assert!(flush_and(&m, id, || remove_record(&m, 0)).is_err());
+
+    // 同时写三份、保底两份：三份都写完了才移除，提交时少一份也够。
+    let m = Multi::new(3, copies(3));
+    policy.min_copies = MinCopies::of(2);
+    m.set_policy(policy);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdefghijkl").unwrap();
+    // 第一个 object 的三份都写完；第二个卡在 loc1、loc2，凑不够保底，刷出还等着。
+    let writes = |i: usize| m.controls[i].object_count();
+    std::thread::scope(|s| {
+        for i in [1, 2] {
+            m.controls[i].hold(Op::Put);
+        }
+        let flush = s.spawn(|| m.layer.flush(id));
+        for i in [1, 2] {
+            m.controls[i].wait_held(1);
+        }
+        while writes(0) < 1 {
+            std::thread::yield_now();
+        }
+        remove_record(&m, 0);
+        for i in [1, 2] {
+            m.controls[i].release(Op::Put);
+        }
+        flush.join().unwrap().unwrap();
+    });
+    m.layer.wait_background_writes();
+    m.layer.detach(lid(0));
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
+    let copies = [0, 1, 2].map(|i| rows(&m, "replica", i));
+    assert_eq!(copies, [0, 2, 2]);
+    assert_eq!((writes(1), writes(2)), (2, 2), "没有重写");
 }
 
 /// 回报之后才写完的那一份：不记成副本，也不留登记。

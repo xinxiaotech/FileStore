@@ -189,14 +189,14 @@ impl ObjectWrites {
 /// 才知道是记进这次提交、自己补记，还是不记。
 pub(crate) struct Committing<'a> {
     guards: Vec<MutexGuard<'a, WritesState>>,
-    committed: bool,
+    outcome: Phase,
 }
 
 impl<'a> Committing<'a> {
     pub(crate) fn begin(writes: impl Iterator<Item = &'a ObjectWrites>) -> Self {
         Self {
             guards: writes.map(|w| w.state.lock().unwrap()).collect(),
-            committed: false,
+            outcome: Phase::Abandoned,
         }
     }
 
@@ -207,18 +207,26 @@ impl<'a> Committing<'a> {
 
     /// 提交有了结果。没有调用它就丢弃（中途出错返回）时按没有提交算。
     pub(crate) fn finish(mut self, committed: bool) {
-        self.committed = committed;
+        self.outcome = if committed {
+            Phase::Committed
+        } else {
+            Phase::Abandoned
+        };
+    }
+
+    /// 这次没有提交，之后还要再提交：写成的副本照旧等着。
+    pub(crate) fn undecided(mut self) {
+        self.outcome = Phase::Open;
     }
 }
 
 impl Drop for Committing<'_> {
     fn drop(&mut self) {
+        if self.outcome == Phase::Open {
+            return;
+        }
         for st in &mut self.guards {
-            st.phase = if self.committed {
-                Phase::Committed
-            } else {
-                Phase::Abandoned
-            };
+            st.phase = self.outcome;
             st.done.clear();
         }
     }

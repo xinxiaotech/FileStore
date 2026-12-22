@@ -235,7 +235,12 @@ impl DataLayer {
                 return Ok(CompactOutcome::Conflict);
             }
             for (i, u) in uploaded.iter().enumerate() {
-                super::commit_object(&tx, u, committing.written(i))?;
+                let written = super::still_recordable(&tx, committing.written(i))?;
+                // 写的期间移除了存储位置，剩下的不够：这次不整理，之后再来。
+                if !u.enough(&written) {
+                    return Err(DataError::RegistrationLost);
+                }
+                super::commit_object(&tx, u, &written)?;
             }
             for (r, k) in rows.iter().zip(&keep) {
                 if !*k {
