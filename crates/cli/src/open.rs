@@ -24,6 +24,11 @@ pub(crate) fn create_fs(
     if db.exists() {
         return Err(format!("{} 已经存在", db.display()));
     }
+    if crate::daemon::held(db) {
+        return Err(crate::daemon::still_held(db));
+    }
+    // 旁边留着 WAL：这里原来有一个元数据库，新建的会把它冲掉。
+    filestore_core::recovery::refuse_leftovers(db)?;
     if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
     }
@@ -54,6 +59,9 @@ pub(crate) fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Me
         .as_ref()
         .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?;
     if must_exist && !path.exists() {
+        if crate::daemon::held(path) {
+            return Err(crate::daemon::still_held(path));
+        }
         return Err(format!("{} 不存在，先用 fs create 创建", path.display()));
     }
     Ok(Arc::new(Meta::open(path).map_err(|e| e.to_string())?))

@@ -12,6 +12,9 @@ use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 use rusqlite::params;
 
+/// 检查每读这么多份副本写回一次核对时间。
+const FLUSH_EVERY: usize = 16;
+
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
 type Row = (ObjectId, LocationId, u64, u32, bool);
 
@@ -33,20 +36,49 @@ pub struct CheckReport {
     pub repaired: usize,
     /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
     pub restored: usize,
+    /// 在别的存储位置上找回、记成副本的（副本表里原来没有）：要判为丢失之前先找一遍。
+    pub refound: Vec<(ObjectId, LocationId)>,
     /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本数。
     pub held: usize,
     /// 这次检查之后暂停了自动修复的存储位置（一次出现大量丢失）。
     pub paused: Vec<LocationId>,
     /// 没能核对的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
+    /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
+    pub unsure: Vec<ObjectId>,
+    /// 恢复保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
+    pub hold: Option<HoldOutcome>,
+    /// 恢复保护期间的整体检查：恢复之后已经核对通过、这次没有重读的份数，也算在 `checked` 和 `good`
+    /// 里（见 [`DataLayer::check_after_recovery_with`]）。
+    pub earlier: usize,
     /// 中途被取消：只核对了一部分，不下“丢失”的结论，也不修复，不改变暂停。
     pub cancelled: bool,
 }
 
+/// 恢复之后的整体检查做完时，恢复保护（见 [`crate::recovery`]）的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldOutcome {
+    /// 全部存储位置都查到了，保护解除。
+    Lifted,
+    /// 这些存储位置（名字）没查全，保护还在。
+    Waiting(Vec<String>),
+}
+
 impl CheckReport {
-    /// 修复改动了副本表（隔离或恢复了副本）：要调和补齐或移除多余的副本。
+    /// 有没重读的副本时，跟在核对的份数后面的说明；没有时是空的。
+    pub fn earlier_note(&self) -> String {
+        if self.earlier == 0 {
+            return String::new();
+        }
+        format!(
+            "（其中 {} 份在恢复元数据库之后已经核对过，没有重读）",
+            self.earlier.min(self.checked)
+        )
+    }
+
+    /// 检查改动了副本表（隔离、恢复或找回了副本）：要调和补齐或移除多余的副本。
     pub fn changed_replicas(&self) -> bool {
-        self.repaired + self.restored > 0
+        self.repaired + self.restored + self.refound.len() > 0
     }
 }
 
@@ -145,7 +177,8 @@ impl DataLayer {
         }
     }
 
-    /// 核对所有副本；做完（没有被取消）时修复，并把结果记成“上次检查”。
+    /// 核对所有副本；做完（没有被取消）时修复，并把结果记成“上次检查”。元数据库恢复之后还没有做完过
+    /// 一次整体检查时，接着做没做完的（同 [`DataLayer::check_after_recovery_with`]）；别的时候全部重读。
     pub fn check(&self) -> Result<CheckReport, DataError> {
         self.check_with(&mut |_, _| true)
     }
@@ -156,7 +189,31 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
-        let report = self.check_inner(progress)?;
+        let since = self
+            .recovery_hold()?
+            .filter(|h| h.checked.is_none())
+            .and_then(|h| h.started());
+        self.check_whole(since, progress)
+    }
+
+    /// 为解除恢复保护做的整体检查：恢复之后已经核对通过的副本不重读，只读剩下的，没有剩下的就算查完
+    /// 了。数据很多、机器常关的话一次查不完，被打断的检查这样才能接着做，保护才有结束的时候。
+    /// 没有恢复保护时同平常的整体检查。
+    pub fn check_after_recovery_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CheckReport, DataError> {
+        let since = self.recovery_hold()?.and_then(|h| h.started());
+        self.check_whole(since, progress)
+    }
+
+    /// 整体检查；给了 `since`（毫秒）时，那之后核对通过的副本不重读。
+    fn check_whole(
+        &self,
+        since: Option<u64>,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<CheckReport, DataError> {
+        let report = self.check_inner(since, progress)?;
         if report.cancelled {
             return Ok(report);
         }
@@ -186,11 +243,62 @@ impl DataLayer {
 
     fn check_inner(
         &self,
+        since: Option<u64>,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         // 被隔离的副本也读：文件被放回、网盘恢复一致之后，它可能又通过核对。
         let rows = self.replica_rows(None)?;
-        self.check_rows(rows, Scope::All, progress)
+        let total = rows.len();
+        let (passed, rows): (Vec<Row>, Vec<Row>) = match since {
+            None => (Vec::new(), rows),
+            Some(t) => {
+                let passed = self.passed_since(t)?;
+                // 现在接入不上的不跳过：照常算接入不上。
+                let absent = self.absent_locations();
+                rows.into_iter()
+                    .partition(|r| !absent.contains(&r.1) && passed.contains(&(r.0, r.1)))
+            }
+        };
+        let earlier = passed.len();
+        let mut found: Vec<Found> = passed
+            .into_iter()
+            .map(|(object, loc, size, checksum, quarantined)| Found {
+                object,
+                loc,
+                size,
+                checksum,
+                result: ReplicaCheck::Ok,
+                quarantined,
+            })
+            .collect();
+        // 进度从已经核对过的份数往下数。
+        let cancelled = !self.read_rows(rows, &mut found, earlier, total, progress);
+        let mut report = self.conclude(found, Scope::All, cancelled, progress)?;
+        report.earlier = earlier;
+        Ok(report)
+    }
+
+    /// `since`（毫秒）之后核对通过的副本。被隔离的、之后又查出有问题而暂缓修复的不算：它们要重新读。
+    fn passed_since(&self, since: u64) -> Result<BTreeSet<(ObjectId, LocationId)>, DataError> {
+        self.flush_verified();
+        self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT object_id, location_id FROM replica r
+                 WHERE verified_at > ?1 AND quarantined_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM repair_held h
+                                   WHERE h.object_id = r.object_id
+                                     AND h.location_id = r.location_id)",
+            )?;
+            let rows = stmt.query_map([since as i64], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut out = BTreeSet::new();
+            for row in rows {
+                let (o, l) = row?;
+                out.insert((ObjectId(to16(o)?), LocationId(to16(l)?)));
+            }
+            Ok(out)
+        })
     }
 
     /// 一轮定期检查：只核对在线的存储位置上到期的算数的副本（最后核对时间早于那里生效的
@@ -396,7 +504,7 @@ impl DataLayer {
         let mut found = Vec::with_capacity(rows.len());
         let total = rows.len();
         let cancelled = !self.read_rows(rows, &mut found, 0, total, progress);
-        self.conclude(found, scope, cancelled)
+        self.conclude(found, scope, cancelled, progress)
     }
 
     /// 同 [`DataLayer::check_rows`]（只看了一部分），读完之后再读一遍有丢失或损坏的副本的
@@ -409,7 +517,7 @@ impl DataLayer {
         let mut found = Vec::with_capacity(rows.len());
         let first = rows.len();
         if !self.read_rows(rows, &mut found, 0, first, progress) {
-            return self.conclude(found, Scope::Part, true);
+            return self.conclude(found, Scope::Part, true, progress);
         }
         let bad: BTreeSet<ObjectId> = found
             .iter()
@@ -426,14 +534,14 @@ impl DataLayer {
                 .collect();
             let total = first + more.len();
             if !self.read_rows(more, &mut found, first, total, progress) {
-                return self.conclude(found, Scope::Part, true);
+                return self.conclude(found, Scope::Part, true, progress);
             }
         }
-        self.conclude(found, Scope::Part, false)
+        self.conclude(found, Scope::Part, false, progress)
     }
 
     /// 读出这些副本，结论记进 `found`；每读一份之前调用 `progress(done + 已读, total)`。
-    /// 返回假表示被取消了。
+    /// 返回假表示被取消了。每读 [`FLUSH_EVERY`] 份写回一次核对时间：读到一半进程没了，下次不用全部重来。
     fn read_rows(
         &self,
         rows: Vec<Row>,
@@ -443,6 +551,9 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> bool {
         for (i, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
+            if i > 0 && i % FLUSH_EVERY == 0 {
+                self.flush_verified();
+            }
             if !progress(done + i, total) {
                 return false;
             }
@@ -463,17 +574,30 @@ impl DataLayer {
         true
     }
 
-    /// 核对完（或被取消）之后：没有被取消时按 `scope` 下结论并修复，给出报告。
+    /// 核对完（或被取消）之后：没有被取消时，要判为丢失的先在别的存储位置上找一遍（进度的总数
+    /// 跟着加上要找的个数，也能取消），再按 `scope` 下结论并修复，给出报告。
     fn conclude(
         &self,
-        found: Vec<Found>,
+        mut found: Vec<Found>,
         scope: Scope,
         cancelled: bool,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         let mut report = CheckReport {
             cancelled,
             ..Default::default()
         };
+        let mut moved = BTreeSet::new();
+        let mut unsearched = BTreeSet::new();
+        if !cancelled {
+            let read = found.len();
+            let refound =
+                self.find_elsewhere(&mut found, &mut |i, n| progress(read + i, read + n))?;
+            moved = refound.objects();
+            report.cancelled = refound.cancelled;
+            unsearched = refound.unsearched;
+            report.refound = refound.copies;
+        }
         self.flush_verified();
         if report.cancelled {
             count(&mut report, &found);
@@ -481,7 +605,7 @@ impl DataLayer {
         }
         // 检查期间被删掉的副本（文件被删除并回收、淘汰、排空、整理）不算：下结论的只是现在
         // 还记着的。
-        let Some(settled) = self.settle(found, scope, &|| false)? else {
+        let Some(settled) = self.settle(found, scope, &moved, &|| false)? else {
             unreachable!("没有取消的办法");
         };
         count(&mut report, &settled.found);
@@ -490,7 +614,41 @@ impl DataLayer {
         report.restored = settled.restored;
         report.held = settled.held.len();
         report.paused = settled.paused;
+        if self.recovery_hold()?.is_some() {
+            // 副本表是旧的：没接入的、读不出来的存储位置上有什么不知道。
+            let mut missing = self.absent_locations();
+            missing.extend(unsearched);
+            missing.extend(&report.unreachable_at);
+            if !missing.is_empty() {
+                report.unsure = std::mem::take(&mut report.lost);
+            }
+            if scope == Scope::All {
+                report.hold = Some(self.end_hold(missing)?);
+            }
+        }
         Ok(report)
+    }
+
+    /// 恢复之后的整体检查做完了，`missing` 是没查全的存储位置。
+    fn end_hold(&self, missing: BTreeSet<LocationId>) -> Result<HoldOutcome, DataError> {
+        let names: Vec<String> = self
+            .view
+            .locations()
+            .into_iter()
+            .filter(|l| missing.contains(&l.id))
+            .map(|l| l.name)
+            .collect();
+        let done = missing.is_empty();
+        crate::recovery::note_checked(
+            &self.meta,
+            self.clock.now().0,
+            missing.into_iter().collect(),
+        )?;
+        Ok(if done {
+            HoldOutcome::Lifted
+        } else {
+            HoldOutcome::Waiting(names)
+        })
     }
 }
 

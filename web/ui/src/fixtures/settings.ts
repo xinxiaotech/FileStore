@@ -1,9 +1,73 @@
-import type { SettingsData } from '../model/settings'
+import type { SettingsData, SnapshotInfo } from '../model/settings'
 import { NOW } from './locations'
+
+const H = 3600_000
+const FS_ID = '3f9c2a1b7d4e5f60718293a4b5c6d7e8'
+const snapName = (at: number) => `fs-${FS_ID}-00000212-${new Date(at).toISOString().replace(/[-:.]/g, '')}-39845888-1a2b3c4d.db`
+
+/** 元数据库快照：每 6 小时，三个存储位置里一个只读、一个放成了、一个这次写不进去。 */
+export const snapshotInfo: SnapshotInfo = {
+  every: 6 * H,
+  everyBuiltin: true,
+  keep: 8,
+  keepBuiltin: true,
+  fsId: FS_ID,
+  last: {
+    at: NOW - 2 * H,
+    name: snapName(NOW - 2 * H),
+    size: 38 * 1024 ** 2,
+    written: ['ssd-1', 'nas-share'],
+    skipped: [{ location: 'archive', reason: '只读' }],
+    failed: [{ location: 'usb-a', reason: '空间不足' }],
+    pruned: 2,
+    newer: [],
+    cancelled: false,
+    error: null,
+  },
+  lastOk: NOW - 2 * H,
+  next: NOW + 4 * H,
+  running: false,
+  locations: [
+    { location: 'archive', count: 8, newest: NOW - 9 * 24 * H, error: null },
+    { location: 'nas-share', count: 8, newest: NOW - 2 * H, error: null },
+    { location: 'ssd-1', count: 8, newest: NOW - 2 * H, error: null },
+    { location: 'usb-a', count: 3, newest: NOW - 26 * H, error: null },
+  ],
+}
+
+/** 上一次一份也没放成（存储位置都离线），之前成功过一次。 */
+export const snapshotFailed: SnapshotInfo = {
+  ...snapshotInfo,
+  last: { ...snapshotInfo.last!, at: NOW - 20 * 60_000, written: [], skipped: [{ location: 'ssd-1', reason: '离线' }, { location: 'nas-share', reason: '离线' }], failed: [{ location: 'usb-a', reason: '存储位置不可用' }], pruned: 0 },
+  lastOk: NOW - 3 * 24 * H,
+  next: NOW + 40 * 60_000,
+  locations: snapshotInfo.locations.map((l) => (l.location === 'archive' ? l : { ...l, count: 0, newest: null, error: '存储位置不可用' })),
+}
+
+/** 关掉了定期做，上一次手动做的又没放成：不会自己再试。 */
+export const snapshotOffFailed: SnapshotInfo = { ...snapshotFailed, every: null, everyBuiltin: false, next: null }
+
+/** 放到第一个存储位置之前就取消了。 */
+export const snapshotCancelled: SnapshotInfo = {
+  ...snapshotInfo,
+  last: { ...snapshotInfo.last!, at: NOW - 5 * 60_000, name: '', written: [], skipped: [], failed: [], pruned: 0, cancelled: true },
+  lastOk: NOW - 8 * H,
+  next: NOW + 55 * 60_000,
+}
+
+/** 间隔是默认的，但还没有存储位置：没有地方放。 */
+export const snapshotNoLocation: SnapshotInfo = { ...snapshotInfo, last: null, lastOk: null, next: null, locations: [] }
+
+/** 从快照恢复之后：存储位置上还有恢复之前取的、序号更大的快照。 */
+export const snapshotNewerThere: SnapshotInfo = { ...snapshotInfo, last: { ...snapshotInfo.last!, newer: [{ location: 'archive', count: 3 }] } }
+
+/** 刚创建，还没做过快照；间隔改成了不定期做、保留 3 份。 */
+export const snapshotNever: SnapshotInfo = { ...snapshotInfo, every: null, everyBuiltin: false, keep: 3, keepBuiltin: false, last: null, lastOk: null, next: null, locations: [] }
 
 export const settingsData: SettingsData = {
   fs: { name: '家庭库', owner: 'user', uid: 1000, tileSize: '64 MiB', version: 5, createdAt: Date.UTC(2026, 9, 2) },
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, integrity: '通过', backup: { last: NOW - 6 * 24 * 3600_000, target: '/mnt/backup/fs.db.bak' } },
+  snapshot: snapshotInfo,
   access: { listen: '127.0.0.1:8080', auth: false, webdav: 'http://127.0.0.1:8080/dav/' },
   defaults: { reserve: { size: { value: 20, unit: 'GiB' }, percent: null }, offlineThreshold: { failures: 5, seconds: 30 }, notifyOffline: true },
   builtinReserve: { size: { value: 1, unit: 'GiB' }, percent: null },
@@ -15,7 +79,7 @@ export const settingsData: SettingsData = {
 }
 
 /** 设置了登录，监听在非本机地址。 */
-export const settingsRemote: SettingsData = { ...settingsData, access: { listen: '0.0.0.0:8080', auth: true, webdav: 'https://nas.example/dav/' }, metadata: { ...settingsData.metadata, backup: { last: NOW - 3600_000, target: '/mnt/backup/fs.db.bak' } } }
+export const settingsRemote: SettingsData = { ...settingsData, access: { listen: '0.0.0.0:8080', auth: true, webdav: 'https://nas.example/dav/' }, metadata: { ...settingsData.metadata, backup: { last: NOW - 3600_000, target: '/mnt/backup/fs.db.bak' } }, snapshot: snapshotFailed }
 
 /** 刚创建、没有起名字、从未备份。 */
-export const settingsUnnamed: SettingsData = { ...settingsData, fs: { ...settingsData.fs, name: '', owner: '1000:1000', uid: null }, metadata: { ...settingsData.metadata, backup: { last: null, target: null } }, access: { ...settingsData.access, webdav: null } }
+export const settingsUnnamed: SettingsData = { ...settingsData, fs: { ...settingsData.fs, name: '', owner: '1000:1000', uid: null }, metadata: { ...settingsData.metadata, backup: { last: null, target: null } }, snapshot: snapshotNever, access: { ...settingsData.access, webdav: null } }

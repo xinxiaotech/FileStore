@@ -98,12 +98,16 @@ impl DataLayer {
     /// 缓存副本被淘汰、副本被排空或整理换掉的，读的时候已经没有文件，不能算丢失，否则会
     /// 让存储位置误判为大量丢失，object 误判为丢失。
     ///
+    /// `moved` 是刚在别处找回了副本的 object（见 `refind` 模块）：它们原来的副本丢失是因为搬了家，
+    /// 不是那个存储位置出了问题，不计入大量丢失的判定。
+    ///
     /// 和别的修复错开：等它们做完才开始。等的时候和等完之后 `cancelled` 返回真（被取消了）时
     /// 不再等、不修复，返回 `None`。
     pub(super) fn settle(
         &self,
         found: Vec<Found>,
         scope: Scope,
+        moved: &BTreeSet<ObjectId>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Settled>, DataError> {
         // 别的修复（照常修复可能暂停着、等着限速）不知道要多久：等的时候每隔一会儿看一次
@@ -133,6 +137,7 @@ impl DataLayer {
         for f in found.iter().filter(|f| !f.quarantined && !is_confirmed(f)) {
             let entry = per_loc.entry(f.loc).or_default();
             match f.result {
+                ReplicaCheck::Missing if moved.contains(&f.object) => {}
                 ReplicaCheck::Ok | ReplicaCheck::Corrupt => entry.0 += 1,
                 ReplicaCheck::Missing => {
                     entry.0 += 1;

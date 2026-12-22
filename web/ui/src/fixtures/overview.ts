@@ -49,7 +49,7 @@ export const overviewBusy: OverviewData = {
     { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
     { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份接入不上' },
   ],
-  metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, integrity: '通过' },
+  metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 24 * 3600_000 }, integrity: '通过' },
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },
 }
 
@@ -71,7 +71,7 @@ export const overviewCalm: OverviewData = {
     { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
     { label: '上次检查', value: '2 天前 · 全部通过' },
   ],
-  metadata: { ...overviewBusy.metadata, backup: { last: NOW - 3600_000 } },
+  metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 3600_000 } },
 }
 
 /** 刚创建：只有一个存储位置，提示只有一份副本。 */
@@ -98,6 +98,6 @@ export const overviewFresh: OverviewData = {
   cacheOnlyAt: [],
   unmet: { objectCount: 0, note: '全部达成' },
   tasks: [],
-  metadata: { ...overviewBusy.metadata, backup: { last: null } },
+  metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: null } },
   access: { ...overviewBusy.access, webdav: null, mountCount: 0 },
 }

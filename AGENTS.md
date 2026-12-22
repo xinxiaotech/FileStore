@@ -31,7 +31,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - 改了 Windows 或 macOS 相关代码：在本机用交叉检查确认能编译，**带和不带 `--features winfsp` 两种都要查**（不带时用的是“不支持挂载”的桩函数，改了挂载相关函数的参数要同步改它）。例如 `env CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --target x86_64-pc-windows-gnu -p filestore-cli [--features winfsp]`。macOS 的挂载前端需要临时把 `crates/fuse/Cargo.toml` 里 fuser 的特性设为 `["macos-no-mount"]` 才能交叉检查，检查完必须还原。
 - CI（`.github/workflows/ci.yml`）有 Linux、macOS、Windows 的测试，网页前端核对，Windows 上用真实 WinFsp 的挂载冒烟测试。
 
-- 给会被转发的命令（`file`、`blob`、`mount`、`umount`、`mounts`、`maintain tasks|check|reconcile|reclaim|compact`）加参数时，要同时改 `client.rs`（重建转发的参数）和 `daemon.rs`（常驻进程里的处理）。
+- 给会被转发的命令（`file`、`blob`、`mount`、`umount`、`mounts`、`maintain tasks|check|reconcile|reclaim|compact`、`metadata backup|snapshot|snapshots`）加参数时，要同时改 `client.rs`（重建转发的参数）和 `daemon.rs`（常驻进程里的处理）。
 - 改元数据库的表结构：把 `crates/core/src/meta.rs` 里的 `SCHEMA_VERSION` 加一，并在 `migrate` 里写从上一版升级的步骤。目前先保留这些升级步骤；第一个 release 之前可能会把开发期间的升级步骤删掉，不要依赖它们长期存在。
 
 ## 其他测试

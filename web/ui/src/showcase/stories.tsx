@@ -293,7 +293,7 @@ export function TasksStory({ data, busy, queuedActions }: { data: TasksData; bus
   const [last, setLast] = useState('')
   return (
     <Framed active="tasks" badges={(data.check?.lostObjects ?? 0) > 0 || data.repairPaused.length > 0 || (data.quarantined?.length ?? 0) > 0 ? { tasks: 1 } : {}} last={last}>
-      <TasksView data={data} now={NOW} busy={busy} queuedActions={queuedActions} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(w) => setLast(w === 'all' ? '删除全部被隔离的副本（先弹出确认）' : `删除被隔离的副本 ${w.length} 份（先弹出确认）：${w.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} onSetPeriodic={() => setLast('设置定期检查')} />
+      <TasksView data={data} now={NOW} busy={busy} queuedActions={queuedActions} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDeleteQuarantined={(w) => setLast(w === 'all' ? '删除全部被隔离的副本（先弹出确认）' : `删除被隔离的副本 ${w.length} 份（先弹出确认）：${w.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onLiftHold={() => setLast('解除恢复保护（先弹出确认）')} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} onSetPeriodic={() => setLast('设置定期检查')} />
     </Framed>
   )
 }
@@ -314,7 +314,7 @@ export function SettingsStory({ data }: { data: SettingsData }) {
   const l = (s: string) => () => setLast(s)
   return (
     <Framed active="settings" daemon={{ ...daemon, web: data.access.listen }} last={last}>
-      <SettingsView data={data} now={NOW} onRename={l('改名')} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onWebdavHelp={l('WebDAV 使用说明')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
+      <SettingsView data={data} now={NOW} onRename={l('改名')} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onWebdavHelp={l('WebDAV 使用说明')} onSnapshotNow={l('现在做一份快照')} onSnapshotSettings={l('修改快照的设置')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
     </Framed>
   )
 }

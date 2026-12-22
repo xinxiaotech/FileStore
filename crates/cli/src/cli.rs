@@ -166,13 +166,57 @@ pub enum FsCommand {
 pub enum MetadataCommand {
     /// 显示当前使用的元数据库文件路径
     Path,
-    /// 把元数据库的一致快照备份到一个新文件（可以在使用中进行）。只备份元数据，不含文件内容
+    /// 把元数据库备份到一个你指定的新文件（可以在使用中进行），用 metadata restore 恢复。只有元数据，
+    /// 不含文件内容。放到存储位置里、自动清理的那种是快照，见 metadata snapshot
     Backup { dest: PathBuf },
     /// 从元数据库备份恢复：校验后写成 --db 指定的新元数据库（该路径不能已存在）。
     /// 文件内容在存储位置里，不受影响
     Restore { source: PathBuf },
     /// 检查一个元数据库文件是否完整（默认检查当前的）
     Verify { file: Option<PathBuf> },
+    /// 现在取一份元数据库快照，放到每个能接收新数据的存储位置（读回核对，再清理更早的）。
+    /// serve 或 mount 在运行时交给它作为后台任务执行；它们也会按 snapshot-every 的间隔自己做
+    Snapshot {
+        #[command(flatten)]
+        wait: NoWait,
+    },
+    /// 元数据库快照：设置、最近一次的结果、下一次的时间，以及各存储位置上的快照。
+    /// serve 或 mount 在运行时转给它回答
+    Snapshots,
+    /// 查看或设置元数据库快照的间隔（不带参数时显示当前的）：小时数（6h 或 6）、天数（1d），
+    /// 或 off（不定期做，只在手动时做）。至少 1 小时
+    SnapshotEvery {
+        #[arg(value_name = "间隔", conflicts_with = "builtin")]
+        value: Option<String>,
+        /// 去掉设置，用内置默认（每 6 小时）
+        #[arg(long)]
+        builtin: bool,
+    },
+    /// 查看或设置每个存储位置上留几份元数据库快照（不带参数时显示当前的），1 到 1000
+    SnapshotKeep {
+        #[arg(value_name = "份数", conflicts_with = "builtin")]
+        value: Option<usize>,
+        /// 去掉设置，用内置默认（8 份）
+        #[arg(long)]
+        builtin: bool,
+    },
+    /// 元数据库丢失时，从存储位置里的快照恢复：在给出的存储位置目录里找这个文件系统最新的、
+    /// 核对通过的快照，写成 --db 指定的新元数据库（该路径不能已存在）。会丢失的：快照之后写入的数据，
+    /// 之后删除的文件的内容，以及之后被整理过的部分（文件内容没变也算：旧的存储已经回收）
+    Recover {
+        /// 存储位置的目录（本地目录驱动的根目录，里面有 metadata/），可以给几个
+        #[arg(long = "from", value_name = "目录", required = true)]
+        from: Vec<PathBuf>,
+        /// 目录里有几个文件系统的快照时，指定用哪一个（文件系统 id）
+        #[arg(long = "fs", value_name = "文件系统 id")]
+        fs: Option<String>,
+        /// 不用最新的，用名字是它的那一份（名字见 --list）
+        #[arg(long, value_name = "快照名字", conflicts_with = "list")]
+        snapshot: Option<String>,
+        /// 只列出找到的快照，不恢复
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -303,6 +347,14 @@ pub enum MaintainCommand {
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),
+    /// 解除恢复保护，不等没查到的存储位置。元数据库从快照或备份恢复之后，整体检查查过全部存储位置
+    /// 之前不删除任何 object 文件、不移除任何副本；有存储位置再也接不上时用它。不带 --yes 时只说明
+    /// 后果，不解除
+    LiftRecoveryHold {
+        /// 确认解除
+        #[arg(long)]
+        yes: bool,
+    },
     /// 照常修复一个暂停了自动修复的存储位置（它一次丢失了大量副本）：确认那些副本真的丢了之后用。
     /// 它上面暂缓修复的副本按修复的规则处理：重新读一遍，这个 object 另有一份当下通过的副本才隔离；
     /// 然后解除暂停，接着调和。路径或挂载出了问题的，应该先修好再重新检查

@@ -283,12 +283,45 @@ impl ObjectStore for ManagedStore {
         self.inner.identity()
     }
 
+    fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+        self.inner.claim(expected)
+    }
+
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
         self.inner.init(id)
     }
 
     fn close(&self) -> Result<(), StorageError> {
         self.inner.close()
+    }
+
+    fn put_snapshot(
+        &self,
+        name: &str,
+        src: &mut dyn std::io::Read,
+        len: u64,
+    ) -> Result<(), StorageError> {
+        self.begin_put(len);
+        let r = self.call(false, true, |s| s.put_snapshot(name, src, len));
+        self.end_put(len, &r);
+        super::meter::add(len);
+        r
+    }
+
+    fn get_snapshot(&self, name: &str, dst: &mut dyn std::io::Write) -> Result<u64, StorageError> {
+        let r = self.call(false, false, |s| s.get_snapshot(name, dst));
+        if let Ok(n) = &r {
+            super::meter::add(*n);
+        }
+        r
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<String>, StorageError> {
+        self.call(false, false, |s| s.list_snapshots())
+    }
+
+    fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
+        self.call(false, false, |s| s.delete_snapshot(name))
     }
 }
 

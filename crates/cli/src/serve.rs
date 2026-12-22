@@ -22,6 +22,11 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
     // 数据库还不存在：先只提供一个创建页面，创建完成后换成正常的服务。
     let mut db = db.clone();
     if let Some(path) = db.clone().filter(|p| !p.exists()) {
+        if crate::daemon::held(&path) {
+            return Err(crate::daemon::still_held(&path));
+        }
+        // 旁边留着原来的 WAL：不是第一次用，是元数据库丢了，不能引导用户新建一个。
+        filestore_core::recovery::refuse_leftovers(&path)?;
         let created = tx.clone();
         let chosen = Arc::new(std::sync::Mutex::new(path.clone()));
         let result = chosen.clone();
@@ -48,7 +53,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         )
         .map_err(|e| e.to_string())?;
         eprintln!(
-            "还没有文件系统 {}：请在浏览器打开 http://{}/ 创建",
+            "还没有文件系统 {}：请在浏览器打开 http://{}/ 创建。如果原来有、是元数据库丢了，不要创建：停止这个进程，用 metadata recover 从存储位置里的快照恢复",
             path.display(),
             setup.addr
         );

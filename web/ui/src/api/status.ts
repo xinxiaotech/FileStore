@@ -1,5 +1,6 @@
 import { get } from '../api'
 import { span } from '../format'
+import type { RecoveryHold } from '../model/tasks'
 import type { LastCheckInfo, RepairPauseInfo } from './tasks'
 
 /** 常驻进程和文件系统的整体状态（`/api/status`）。 */
@@ -36,6 +37,8 @@ export interface Status {
   schemaVersion: number
   /** 上次备份元数据库的时间（毫秒）和备份到的文件；没有备份过时都是 null。 */
   backup: { last: number | null; target: string | null }
+  /** 元数据库快照的间隔（毫秒，0 是不定期做）和最近一次成功的时间；读不出时是 null。 */
+  snapshot: { every: number; lastOk: number | null } | null
   /** 这次启动以来最近一次检查元数据库的结果；没检查过是 null。 */
   dbCheck: { at: number; ok: boolean; message: string } | null
   /** 能不能从网页停止常驻进程。 */
@@ -46,6 +49,8 @@ export interface Status {
   quarantinedCount: number
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPauseInfo[]
+  /** 恢复保护；没有是 null。 */
+  recoveryHold: RecoveryHold | null
 }
 
 export const getStatus = () => get<Status>('/api/status')

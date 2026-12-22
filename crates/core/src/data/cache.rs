@@ -46,11 +46,16 @@ pub struct EvictReport {
     pub for_space: usize,
     /// 中途被取消：没处理的过期缓存副本留给下一次。
     pub cancelled: bool,
+    /// 恢复保护期间（见 [`crate::recovery`]），一份也没淘汰。
+    pub held: bool,
 }
 
 impl EvictReport {
     /// 给人看的一句话（不含“已取消”）。
     pub fn message(&self) -> String {
+        if self.held {
+            return format!("没有淘汰缓存副本：{}", crate::recovery::HELD);
+        }
         let expired = self.evicted - self.for_space;
         if self.for_space == 0 {
             format!("淘汰了 {expired} 份过期的缓存副本")
@@ -234,6 +239,12 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<EvictReport, DataError> {
+        if self.recovery_hold()?.is_some() {
+            return Ok(EvictReport {
+                held: true,
+                ..Default::default()
+            });
+        }
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let locations = self.view.locations();
@@ -339,7 +350,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<EvictReport, DataError> {
         let mut report = self.evict_expired_with(progress)?;
-        if report.cancelled {
+        if report.cancelled || report.held {
             return Ok(report);
         }
         let more = self.evict_for_space_with(progress)?;
@@ -362,7 +373,13 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<EvictReport, DataError> {
-        let mut report = EvictReport::default();
+        let mut report = EvictReport {
+            held: self.recovery_hold()?.is_some(),
+            ..Default::default()
+        };
+        if report.held {
+            return Ok(report);
+        }
         let locations = self.view.locations();
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         // (存储位置, 还要腾出的字节数, 那里的缓存副本：object、大小)

@@ -12,6 +12,7 @@
 //! 让执行线程核对那些 object、按检查的规则修复（读到损坏之后的核对）。
 //! 定期检查由第三个线程做：它每隔一会儿看有没有到期的副本（见 [`crate::periodic`]），有就做一轮，
 //! 两轮之间至少隔 [`MaintenanceOptions::periodic_gap`]；一轮可能很久，不耽误调和、淘汰和回收。
+//! 元数据库是恢复出来的时候，它自己做一次整体检查（见 [`crate::recovery`]）。
 //! 停止时取消正在做的任务，它在下一个取消点停下。
 
 use std::panic::AssertUnwindSafe;
@@ -37,6 +38,8 @@ pub struct MaintenanceOptions {
     pub periodic_poll: Duration,
     /// 两轮定期检查之间至少隔多久（从上一轮结束或被取消算起）。
     pub periodic_gap: Duration,
+    /// 按设置的间隔做元数据库快照。
+    pub snapshots: bool,
 }
 
 impl Default for MaintenanceOptions {
@@ -48,6 +51,7 @@ impl Default for MaintenanceOptions {
             reclaim_every: Duration::from_secs(60),
             periodic_poll: Duration::from_secs(60),
             periodic_gap: Duration::from_secs(24 * 3600),
+            snapshots: true,
         }
     }
 }
@@ -65,6 +69,10 @@ pub enum Event {
     Rechecked(crate::data::CheckReport),
     /// 做了一轮定期检查（可能被取消）。
     PeriodicChecked(crate::data::CheckReport),
+    /// 元数据库恢复之后自己做了一次整体检查（可能被取消）。
+    Checked(crate::data::CheckReport),
+    /// 做了一次元数据库快照（可能被取消；一份也没放成的是 [`Event::Failed`]）。
+    Snapshot(crate::snapshot::SnapshotReport),
     Failed(String),
 }
 
@@ -88,6 +96,12 @@ struct Wanted {
     evict: bool,
     reclaim: bool,
     recheck: bool,
+    /// 元数据库快照到时候了。
+    snapshot: bool,
+    /// 元数据库是恢复出来的，要做一次整体检查。
+    check: bool,
+    /// 什么时候（毫秒）要求的：这之后已经做完过一次（手动的）就不用再做。
+    check_asked_ms: u64,
     /// 各执行线程正在做的任务。
     current: Vec<Arc<Task>>,
     /// 定期检查的线程正在做的那一轮。
@@ -130,11 +144,9 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         Kind::Evict => Some(&mut st.evict),
         Kind::Reclaim => Some(&mut st.reclaim),
         Kind::Recheck => Some(&mut st.recheck),
-        Kind::Check
-        | Kind::ResumeRepair
-        | Kind::PeriodicCheck
-        | Kind::Compact
-        | Kind::ApplyRules => None,
+        Kind::Snapshot => Some(&mut st.snapshot),
+        Kind::Check => Some(&mut st.check),
+        Kind::ResumeRepair | Kind::PeriodicCheck | Kind::Compact | Kind::ApplyRules => None,
     }
 }
 
@@ -147,6 +159,52 @@ fn wanted(st: &mut Wanted, kind: Kind) -> bool {
 fn mark(st: &mut Wanted, kind: Kind) {
     if let Some(f) = flag(st, kind) {
         *f = true;
+    }
+}
+
+/// 恢复之后的检查被取消或者没做成，过多久自己再试。
+const RECOVERY_CHECK_RETRY: Duration = Duration::from_secs(3600);
+
+/// 元数据库恢复之后，什么时候要自己做整体检查（见 [`crate::recovery`]）。
+#[derive(Default)]
+struct RecoveryWatch {
+    /// 上一次看时在线的存储位置。
+    online: std::collections::BTreeSet<LocationId>,
+    /// 这次运行里上一次要求检查的时间。
+    tried: Option<Instant>,
+}
+
+impl RecoveryWatch {
+    /// 现在该不该做：恢复之后还没有做完过检查的（被取消、没做成的过一会儿再试）；做完过、但有没查全
+    /// 的存储位置的，其中有一个刚上线（或者这次启动时已经接上）就再做一次。一直在线、只是有副本读不
+    /// 出来的，隔 `gap` 才再做一次：整体检查要读出全部副本。
+    fn due(&mut self, layer: &DataLayer, view: &dyn Locations, gap: Duration) -> bool {
+        let online = view
+            .locations()
+            .into_iter()
+            .filter(|l| l.observed == ObservedState::Online)
+            .map(|l| l.id)
+            .collect();
+        let before = std::mem::replace(&mut self.online, online);
+        let Ok(Some(hold)) = layer.recovery_hold() else {
+            self.tried = None;
+            return false;
+        };
+        let waited = |d: Duration| self.tried.is_none_or(|t| t.elapsed() >= d);
+        let due = match &hold.checked {
+            None => waited(RECOVERY_CHECK_RETRY),
+            Some(c) => {
+                let back = |l: &&LocationId| self.online.contains(l);
+                c.missing.iter().filter(back).any(|l| !before.contains(l))
+                    || (c.missing.iter().any(|l| self.online.contains(l))
+                        && now_ms().saturating_sub(c.at_ms) >= gap.as_millis() as u64
+                        && waited(gap))
+            }
+        };
+        if due {
+            self.tried = Some(Instant::now());
+        }
+        due
     }
 }
 
@@ -200,6 +258,7 @@ impl Maintainer {
                 let mut last_evict = Instant::now();
                 // 上一次看到的触到保留空间的存储位置：新触到的马上淘汰缓存副本腾空间，不等定期的。
                 let mut last_hit: Vec<LocationId> = Vec::new();
+                let mut recovery = RecoveryWatch::default();
                 loop {
                     {
                         let guard = shared.state.lock().unwrap();
@@ -264,9 +323,22 @@ impl Maintainer {
                     if layer.has_suspects() {
                         due.push(Kind::Recheck);
                     }
+                    // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有存储位置
+                    // 时不做。
+                    if opts.snapshots && snapshot_due(&layer, &tasks, !view.locations().is_empty())
+                    {
+                        due.push(Kind::Snapshot);
+                    }
+                    // 元数据库是恢复出来的：自己做整体检查，查全之后恢复保护才解除。
+                    if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
+                        due.push(Kind::Check);
+                    }
                     let invalidated = layer.has_invalidated();
                     if !due.is_empty() || invalidated {
                         let mut st = shared.state.lock().unwrap();
+                        if due.contains(&Kind::Check) && !st.check {
+                            st.check_asked_ms = now_ms();
+                        }
                         for kind in due {
                             mark(&mut st, kind);
                         }
@@ -290,21 +362,28 @@ impl Maintainer {
         };
         // 每种自动任务一个执行线程：一种任务被暂停、限速或者卡住时，别的种类照常做（触到保留
         // 空间时的淘汰不等暂停着的调和）。
-        let workers = [Kind::Reconcile, Kind::Evict, Kind::Reclaim, Kind::Recheck]
-            .into_iter()
-            .map(|kind| {
-                let (shared, layer, tasks, on_event) = (
-                    shared.clone(),
-                    layer.clone(),
-                    tasks.clone(),
-                    on_event.clone(),
-                );
-                let probe_every = opts.probe_every;
-                std::thread::spawn(move || {
-                    auto_worker(kind, &shared, &layer, &tasks, probe_every, &*on_event)
-                })
+        let workers = [
+            Kind::Reconcile,
+            Kind::Evict,
+            Kind::Reclaim,
+            Kind::Recheck,
+            Kind::Snapshot,
+            Kind::Check,
+        ]
+        .into_iter()
+        .map(|kind| {
+            let (shared, layer, tasks, on_event) = (
+                shared.clone(),
+                layer.clone(),
+                tasks.clone(),
+                on_event.clone(),
+            );
+            let probe_every = opts.probe_every;
+            std::thread::spawn(move || {
+                auto_worker(kind, &shared, &layer, &tasks, probe_every, &*on_event)
             })
-            .collect();
+        })
+        .collect();
         Maintainer {
             shared,
             layer,
@@ -392,6 +471,25 @@ fn auto_worker(
             if !full && !only_invalidated {
                 continue;
             }
+            // 快照：巡视线程叫了之后可能已经做过一次（手动的刚做完），不再到期就不做。
+            if kind == Kind::Snapshot
+                && !crate::snapshot::next_at(layer.meta())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|next| next <= now_ms())
+            {
+                continue;
+            }
+            // 恢复之后的检查：等着的时候用户手动做完了一次，就不用再做。
+            if kind == Kind::Check
+                && layer
+                    .recovery_hold()
+                    .ok()
+                    .flatten()
+                    .is_none_or(|h| h.checked.is_some_and(|c| c.at_ms >= guard.check_asked_ms))
+            {
+                continue;
+            }
             // 登记和记下“正在做”在同一把锁里，停止时一定取消得到它。
             match tasks.begin(kind, Origin::Auto) {
                 Ok(t) => {
@@ -418,6 +516,11 @@ fn auto_worker(
                 layer
                     .reconcile_invalidated_with(&mut progress)
                     .map(Report::Reconcile)
+            } else if kind == Kind::Check {
+                // 自己发起的整体检查只有恢复之后的那一种。
+                layer
+                    .check_after_recovery_with(&mut progress)
+                    .map(Report::Check)
             } else {
                 crate::tasks::execute(layer, kind, &mut progress)
             }
@@ -443,18 +546,40 @@ fn auto_worker(
             Ok(Report::Evict(r)) => Event::Evicted(r),
             Ok(Report::Reclaim(r)) => Event::Reclaimed(r),
             Ok(Report::Recheck(r)) => Event::Rechecked(r),
+            Ok(Report::Snapshot(r)) => Event::Snapshot(r),
+            Ok(Report::Check(r)) => Event::Checked(r),
             Ok(
-                Report::Check(_)
-                | Report::ResumeRepair(_)
+                Report::ResumeRepair(_)
                 | Report::PeriodicCheck(_)
                 | Report::Compact(_)
                 | Report::ApplyRules(_),
             ) => {
-                unreachable!("执行线程不做检查和整理")
+                unreachable!("执行线程不做这些")
             }
             Err(e) => Event::Failed(format!("{what}：{e}")),
         });
     }
+}
+
+/// 更新元数据库快照的排程，返回现在是不是该做了。不定期做时、还没有存储位置（`any` 是假）时去掉排程。
+fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
+    let meta = layer.meta();
+    let (true, Ok(Some(next)), Ok((every, _))) = (
+        any,
+        crate::snapshot::next_at(meta),
+        crate::snapshot::every(meta),
+    ) else {
+        tasks.remove_schedule(Kind::Snapshot);
+        return false;
+    };
+    let now = now_ms();
+    tasks.set_schedule(Schedule {
+        kind: Kind::Snapshot,
+        every_ms: every.api_ms(),
+        // 从来没做过（0）的写成现在：已经到期。
+        next_at_ms: if next == 0 { now } else { next },
+    });
+    next <= now && !tasks.running().iter().any(|t| t.kind == Kind::Snapshot)
 }
 
 /// 定期检查的线程：每隔 `periodic_poll` 看一次在线的存储位置上有没有到期的副本，有、并且离
@@ -696,7 +821,7 @@ mod tests {
                 probe_every: Duration::from_millis(20),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
-                ..Default::default()
+                ..quiet()
             },
             move |e| log.lock().unwrap().push(e),
         );
@@ -735,7 +860,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_millis(30),
                 reclaim_every: Duration::from_millis(30),
-                ..Default::default()
+                ..quiet()
             },
             move |e| match e {
                 Event::Reconciled(_) => c.lock().unwrap().0 += 1,
@@ -762,12 +887,70 @@ mod tests {
         id
     }
 
+    /// 默认的选项，只是不做元数据库快照：这里的测试看的是别的任务。
+    fn quiet() -> MaintenanceOptions {
+        MaintenanceOptions {
+            snapshots: false,
+            ..Default::default()
+        }
+    }
+
     fn fast() -> MaintenanceOptions {
         MaintenanceOptions {
             probe_every: Duration::from_millis(10),
             reconcile_every: Duration::from_millis(10),
             reclaim_every: Duration::from_secs(3600),
-            ..Default::default()
+            ..quiet()
+        }
+    }
+
+    #[test]
+    fn a_due_metadata_snapshot_is_taken_once_and_scheduled_after_the_interval() {
+        let (layer, managed, _controls, view, _) = setup(2, 1);
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view,
+            tasks.clone(),
+            MaintenanceOptions {
+                snapshots: true,
+                ..fast()
+            },
+            |_| {},
+        );
+        wait_for("从来没做过：马上做一次", || {
+            tasks
+                .finished()
+                .iter()
+                .any(|f| f.kind == Kind::Snapshot && f.origin == Origin::Auto && f.ok)
+        });
+        // 做完之后排到间隔之后，不再马上做。
+        std::thread::sleep(Duration::from_millis(200));
+        let done = tasks
+            .finished()
+            .iter()
+            .filter(|f| f.kind == Kind::Snapshot)
+            .count();
+        assert_eq!(done, 1);
+        let s = tasks
+            .schedules()
+            .into_iter()
+            .find(|s| s.kind == Kind::Snapshot)
+            .unwrap();
+        assert_eq!(s.every_ms, crate::snapshot::BUILTIN_EVERY.api_ms());
+        assert!(s.next_at_ms > now_ms() + 5 * 3600 * 1000);
+        // 关掉之后不再排。
+        crate::snapshot::set_every(layer.meta(), Some(crate::snapshot::Every::Off)).unwrap();
+        wait_for("排程去掉", || {
+            !tasks.schedules().iter().any(|s| s.kind == Kind::Snapshot)
+        });
+        m.stop();
+        for s in &managed {
+            assert_eq!(s.list_snapshots().unwrap().len(), 1);
         }
     }
 
@@ -899,7 +1082,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
-                ..Default::default()
+                ..quiet()
             },
             |_| {},
         );
@@ -937,7 +1120,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
-                ..Default::default()
+                ..quiet()
             },
             |_| {},
         );
@@ -1019,7 +1202,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_millis(30),
                 reclaim_every: Duration::from_millis(30),
-                ..Default::default()
+                ..quiet()
             },
             move |e| log.lock().unwrap().push(e),
         );
@@ -1114,7 +1297,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
-                ..Default::default()
+                ..quiet()
             },
             |_| {},
         );
@@ -1175,7 +1358,7 @@ mod tests {
                 probe_every: Duration::from_millis(10),
                 reconcile_every: Duration::from_secs(3600),
                 reclaim_every: Duration::from_secs(3600),
-                ..Default::default()
+                ..quiet()
             },
             move |e| log.lock().unwrap().push(e),
         );
@@ -1202,6 +1385,159 @@ mod tests {
         let now = layer.tile_detail(id, 0).unwrap().objects[0].clone();
         assert_eq!(now.replicas.len(), 2);
         assert!(now.replicas.iter().all(|r| r.location != bad));
+    }
+
+    #[test]
+    fn a_recovered_database_is_checked_by_itself_until_every_location_was_seen() {
+        let (layer, managed, controls, view, _policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        controls[1].set_offline(true);
+        let _ = managed[1].put(crate::storage::ObjectId([0; 16]), b"x");
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Snapshot, None).unwrap();
+        let tasks = Arc::new(Tasks::default());
+        let start = || {
+            Maintainer::start(
+                layer.clone(),
+                {
+                    let m = managed.clone();
+                    move || m.clone()
+                },
+                view.clone(),
+                tasks.clone(),
+                MaintenanceOptions {
+                    probe_every: Duration::from_millis(10),
+                    reconcile_every: Duration::from_secs(3600),
+                    ..quiet()
+                },
+                |_| {},
+            )
+        };
+        let checks = || {
+            tasks
+                .finished()
+                .iter()
+                .filter(|f| f.kind == Kind::Check && f.origin == Origin::Auto && f.ok)
+                .count()
+        };
+        let m = start();
+        wait_for("自己做一次检查", || checks() == 1);
+        // 有一个没接上：保护还在，也不会一遍遍重查。
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(checks(), 1);
+        let h = layer.recovery_hold().unwrap().unwrap();
+        assert_eq!(h.checked.unwrap().missing, vec![LocationId([2; 16])]);
+        // 它回来了：再查一次，保护解除，之后不再查。
+        controls[1].set_offline(false);
+        wait_for("保护解除", || layer.recovery_hold().unwrap().is_none());
+        wait_for("第二次检查记下", || checks() == 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(checks(), 2);
+        m.stop();
+    }
+
+    /// 有核对时间的副本。
+    fn verified(layer: &DataLayer) -> Vec<crate::storage::ObjectId> {
+        layer
+            .meta()
+            .with(|c| {
+                let mut s =
+                    c.prepare("SELECT object_id FROM replica WHERE verified_at NOT NULL")?;
+                let rows = s.query_map([], |r| r.get(0))?;
+                Ok(rows.map(|r| crate::storage::ObjectId(r.unwrap())).collect())
+            })
+            .unwrap()
+    }
+
+    /// 恢复之后的检查被打断：已经核对过的记着，重新启动之后只读剩下的，读完就解除保护。
+    #[test]
+    fn an_interrupted_check_after_recovery_goes_on_where_it_stopped() {
+        let (layer, managed, controls, view, _policy) = setup(1, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, &[7; 160]).unwrap();
+        layer.flush(id).unwrap();
+        let total = controls[0].object_count();
+        assert!(total > 24, "{total}");
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Snapshot, None).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        // 读到一半：进程这时没了，也只丢掉最近的几份。
+        let mut kept = 0;
+        let r = layer
+            .check_with(&mut |n, _| {
+                if n == 20 {
+                    kept = verified(&layer).len();
+                }
+                n < 21
+            })
+            .unwrap();
+        assert!(r.cancelled);
+        assert!((16..=20).contains(&kept), "{kept}");
+        let done = verified(&layer);
+        assert_eq!(done.len(), 21, "取消时都写回");
+        assert!(layer.recovery_hold().unwrap().is_some());
+        // 查过的后来坏了：再读到它们就会报告出来，用来看出读了没有。
+        for o in &done {
+            controls[0].overwrite_directly(*o, b"broken".to_vec());
+        }
+        let tasks = Arc::new(Tasks::default());
+        let m = Maintainer::start(
+            layer.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
+            view.clone(),
+            tasks.clone(),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(10),
+                reconcile_every: Duration::from_secs(3600),
+                ..quiet()
+            },
+            |_| {},
+        );
+        wait_for("保护解除", || layer.recovery_hold().unwrap().is_none());
+        m.stop();
+        let last = layer.last_check().unwrap().unwrap();
+        assert_eq!((last.good, last.corrupt, last.lost), (total, 0, 0));
+        let f = tasks.finished();
+        let check = f.iter().find(|f| f.kind == Kind::Check).unwrap();
+        assert!(check.message.contains("21 份"), "{}", check.message);
+        // 用户自己要求的检查全部重读。
+        assert_eq!(layer.check().unwrap().corrupt.len(), done.len());
+    }
+
+    /// 能跳过的只有恢复之后确实核对通过的：恢复出的库里记着的核对时间哪怕比恢复还晚（时钟不准）也不
+    /// 算；之后又查出有问题、暂缓修复的要重新读。
+    #[test]
+    fn only_copies_that_passed_after_the_recovery_are_skipped() {
+        let (layer, _managed, controls, _view, _policy) = setup(1, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdefghijkl").unwrap();
+        layer.flush(id).unwrap();
+        let objects = controls[0].object_ids();
+        assert_eq!(objects.len(), 2);
+        let sql = |s: &str, o: crate::storage::ObjectId| {
+            let run = |c: &mut rusqlite::Connection| Ok(c.execute(s, [o.0.as_slice()])?);
+            assert_eq!(layer.meta().with(run).unwrap(), 1);
+        };
+        let later = "UPDATE replica SET verified_at=4000000000000 WHERE object_id=?1";
+        for o in &objects {
+            sql(later, *o);
+            controls[0].remove_directly(*o);
+        }
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
+        let r = layer.check_after_recovery_with(&mut |_, _| true).unwrap();
+        assert_eq!(r.missing.len(), 2);
+        crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
+        objects.iter().for_each(|o| sql(later, *o));
+        sql(
+            "INSERT INTO repair_held(object_id, location_id, reason, found_at)
+             SELECT object_id, location_id, 'missing', 1 FROM replica WHERE object_id=?1",
+            objects[0],
+        );
+        let r = layer.check_after_recovery_with(&mut |_, _| true).unwrap();
+        assert_eq!(r.missing, [(objects[0], LocationId([1; 16]))]);
     }
 
     /// 给 `setup` 的存储位置补上记录：定期检查按记录里的周期选副本。
@@ -1254,6 +1590,7 @@ mod tests {
                 reclaim_every: Duration::from_secs(3600),
                 periodic_poll: Duration::from_millis(10),
                 periodic_gap: Duration::from_secs(3600),
+                snapshots: false,
             },
             |_| {},
         );

@@ -1456,3 +1456,151 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     let tags = ok(&db, &["file", "tag", "ls", "/录播/2024/新.ts"], None);
     assert!(tags.contains("规则已删除（原设在 /录播）"), "{tags}");
 }
+
+/// 元数据库丢了：从存储位置里的快照恢复，文件读得回来；快照之后的改动不在。
+#[test]
+fn a_lost_metadata_database_is_recovered_from_snapshots_on_storage_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disks: Vec<_> = ["d1", "d2", "d3"]
+        .iter()
+        .map(|n| {
+            let p = dir.path().join(n);
+            std::fs::create_dir(&p).unwrap();
+            p
+        })
+        .collect();
+    create_fs(&db, &["--tile-size", "1024", "--name", "家里"]);
+    for (i, d) in disks.iter().enumerate() {
+        ok(
+            &db,
+            &[
+                "location",
+                "add",
+                &format!("d{}", i + 1),
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", d.display()),
+            ],
+            None,
+        );
+    }
+    // d3 只读：不放快照。
+    ok(
+        &db,
+        &["location", "set", "d3", "--desired", "read-only"],
+        None,
+    );
+    let big: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+    ok(&db, &["file", "mkdir", "/docs"], None);
+    ok(&db, &["file", "put", "/docs/a.bin"], Some(&big));
+    ok(&db, &["file", "put", "/b.txt"], Some(b"hello snapshot"));
+    let msg = ok(&db, &["metadata", "snapshot"], None);
+    assert!(msg.contains("放到了 2 个存储位置"), "{msg}");
+    assert!(msg.contains("d3（只读）"), "{msg}");
+    assert_eq!(
+        std::fs::read_dir(disks[0].join("metadata"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(!disks[2].join("metadata").exists());
+    let listing = ok(&db, &["metadata", "snapshots"], None);
+    assert!(listing.contains("每 6 小时（内置默认）"), "{listing}");
+    assert!(listing.contains("d1：1 份，最新的是第 1 份"), "{listing}");
+    assert!(listing.contains("d3：没有"), "{listing}");
+    // 只能是 --no-wait 交给常驻进程时才行。
+    assert!(
+        !run(&db, &["metadata", "snapshot", "--no-wait"], None)
+            .status
+            .success()
+    );
+    // 快照之后的改动。
+    ok(&db, &["file", "put", "/later.txt"], Some(b"later"));
+
+    // 元数据库连同 WAL 一起丢了。
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+    let from = |i: usize| disks[i].to_str().unwrap().to_string();
+    let listed = ok(
+        &db,
+        &["metadata", "recover", "--from", &from(0), "--list"],
+        None,
+    );
+    assert!(listed.contains("1 份快照"), "{listed}");
+    assert!(!db.exists(), "--list 不恢复");
+    let out = ok(
+        &db,
+        &[
+            "metadata",
+            "recover",
+            "--from",
+            &from(0),
+            "--from",
+            &from(1),
+            "--from",
+            &from(2),
+        ],
+        None,
+    );
+    assert!(out.contains("恢复出的元数据库里记着 3 个存储位置"), "{out}");
+    assert!(out.contains("d3：就是给出的"), "{out}");
+    assert!(out.contains("maintain check"), "{out}");
+    assert_eq!(ok(&db, &["file", "cat", "/b.txt"], None), "hello snapshot");
+    let back = run(&db, &["file", "cat", "/docs/a.bin"], None);
+    assert!(back.status.success());
+    assert_eq!(back.stdout, big);
+    assert!(
+        !run(&db, &["file", "cat", "/later.txt"], None)
+            .status
+            .success()
+    );
+    assert!(ok(&db, &["fs", "info"], None).contains("家里"));
+    // 恢复出的元数据库照常能用：再做一份快照，存储位置上的旧快照还在。
+    let msg = ok(&db, &["metadata", "snapshot"], None);
+    assert!(msg.contains("放到了 2 个存储位置"), "{msg}");
+    assert_eq!(
+        std::fs::read_dir(disks[0].join("metadata"))
+            .unwrap()
+            .count(),
+        2
+    );
+    // 目标已经存在时不覆盖。
+    let again = run(&db, &["metadata", "recover", "--from", &from(0)], None);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("已存在"));
+}
+
+#[test]
+fn snapshot_settings_are_shown_and_changed_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    assert!(ok(&db, &["metadata", "snapshot-every"], None).contains("每 6 小时（内置默认）"));
+    assert!(ok(&db, &["metadata", "snapshot-every", "2d"], None).contains("每 2 天"));
+    assert!(
+        !run(&db, &["metadata", "snapshot-every", "30m"], None)
+            .status
+            .success()
+    );
+    assert!(ok(&db, &["metadata", "snapshot-every", "off"], None).contains("不定期做"));
+    assert!(ok(&db, &["metadata", "snapshot-every", "--builtin"], None).contains("内置默认"));
+    assert!(ok(&db, &["metadata", "snapshot-keep", "3"], None).contains("最新的 3 份"));
+    assert!(
+        !run(&db, &["metadata", "snapshot-keep", "0"], None)
+            .status
+            .success()
+    );
+    // 还没有存储位置：做不成，说明原因。
+    let none = run(&db, &["metadata", "snapshot"], None);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("还没有存储位置"));
+    // 不算做过一次；也不说“已经到期”，添加存储位置之前不会做。
+    let shown = ok(&db, &["metadata", "snapshots"], None);
+    assert!(shown.contains("还没有做过"), "{shown}");
+    assert!(shown.contains("还没有存储位置，添加之后才做"), "{shown}");
+}

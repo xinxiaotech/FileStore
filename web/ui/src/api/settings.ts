@@ -1,4 +1,5 @@
-import { post } from '../api'
+import { get, post } from '../api'
+import type { SnapshotInfo } from '../model/settings'
 import type { Status } from './status'
 
 /** 检查元数据库的完整性。有问题不算请求失败，结果在返回值里。 */
@@ -12,3 +13,57 @@ export const setFsName = (name: string) => post('/api/fs/name', { name })
 
 /** 让常驻进程停止：先卸载全部挂载，再退出。之后网页就连不上了。 */
 export const stopDaemon = () => post('/api/stop')
+
+/** 接口给的元数据库快照的情况（字段已转成小驼峰）。间隔 0 是不定期做。 */
+interface SnapshotsReply {
+  every: number
+  everyBuiltin: boolean
+  keep: number
+  keepBuiltin: boolean
+  builtinEvery: number
+  builtinKeep: number
+  fsId: string
+  last: {
+    at: number
+    name: string
+    size: number
+    written: string[]
+    skipped: { location: string; reason: string }[]
+    failed: { location: string; reason: string }[]
+    pruned: number
+    newer: { location: string; count: number }[]
+    cancelled: boolean
+    error: string | null
+  } | null
+  lastOk: number | null
+  next: number | null
+  running: boolean
+  locations: { location: string; count: number; newest: number | null; error: string | null }[]
+}
+
+/** 元数据库快照的设置、最近的结果和各存储位置上的快照，以及内置默认的间隔和份数。 */
+export async function getSnapshots(): Promise<{ info: SnapshotInfo; builtin: { every: number; keep: number } }> {
+  const r = await get<SnapshotsReply>('/api/metadata/snapshots')
+  return {
+    info: {
+      every: r.every === 0 ? null : r.every,
+      everyBuiltin: r.everyBuiltin,
+      keep: r.keep,
+      keepBuiltin: r.keepBuiltin,
+      fsId: r.fsId,
+      last: r.last,
+      lastOk: r.lastOk,
+      next: r.next,
+      running: r.running,
+      locations: r.locations,
+    },
+    builtin: { every: r.builtinEvery, keep: r.builtinKeep },
+  }
+}
+
+/** 改快照的间隔（毫秒，null 是不定期做）和保留份数；'builtin' 改回内置默认。 */
+export const setSnapshotSettings = (v: { every: number | null | 'builtin'; keep: number | 'builtin' }) =>
+  post('/api/metadata/snapshot/settings', {
+    ...(v.every === 'builtin' ? { every_builtin: true } : { every: v.every ?? 0 }),
+    ...(v.keep === 'builtin' ? { keep_builtin: true } : { keep: v.keep }),
+  })

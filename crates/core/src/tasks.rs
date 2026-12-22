@@ -17,8 +17,8 @@ use std::time::Duration;
 use rusqlite::params;
 
 use crate::data::{
-    CheckReport, CompactReport, DataError, DataLayer, EvictReport, ReclaimReport, ReconcileReport,
-    ResumeReport,
+    CheckReport, CompactReport, DataError, DataLayer, EvictReport, HoldOutcome, ReclaimReport,
+    ReconcileReport, ResumeReport,
 };
 use crate::meta::Meta;
 
@@ -43,6 +43,8 @@ pub enum Kind {
     /// 对已有文件应用新文件规则：按用户确认过的改动给一个目录下的文件改标签。只由用户开始，
     /// 不经 [`execute`] 执行。
     ApplyRules,
+    /// 元数据库快照：取一份快照放到各存储位置（见 [`crate::snapshot`]）。
+    Snapshot,
 }
 
 impl Kind {
@@ -57,6 +59,7 @@ impl Kind {
             "periodic-check" => Kind::PeriodicCheck,
             "compact" => Kind::Compact,
             "apply-rules" => Kind::ApplyRules,
+            "snapshot" => Kind::Snapshot,
             _ => return None,
         })
     }
@@ -72,6 +75,7 @@ impl Kind {
             Kind::PeriodicCheck => "periodic-check",
             Kind::Compact => "compact",
             Kind::ApplyRules => "apply-rules",
+            Kind::Snapshot => "snapshot",
         }
     }
 
@@ -88,6 +92,7 @@ impl Kind {
             (Kind::PeriodicCheck, _) => "定期检查",
             (Kind::Compact, _) => "整理",
             (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
+            (Kind::Snapshot, _) => "元数据库快照",
         }
     }
 
@@ -112,6 +117,7 @@ impl Kind {
             Kind::Check | Kind::ResumeRepair | Kind::Recheck | Kind::PeriodicCheck => 3,
             Kind::Compact => 4,
             Kind::ApplyRules => 5,
+            Kind::Snapshot => 6,
         }
     }
 }
@@ -440,6 +446,7 @@ pub enum Report {
     PeriodicCheck(CheckReport),
     Compact(CompactReport),
     ApplyRules(crate::naming::ApplyReport),
+    Snapshot(crate::snapshot::SnapshotReport),
 }
 
 impl Report {
@@ -453,6 +460,7 @@ impl Report {
             Report::ResumeRepair(r) => r.cancelled,
             Report::Compact(r) => r.cancelled,
             Report::ApplyRules(r) => r.cancelled,
+            Report::Snapshot(r) => r.cancelled,
         }
     }
 
@@ -479,6 +487,8 @@ impl Report {
             Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
             Report::Compact(r) => r.compacted + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
+            // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
+            Report::Snapshot(_) => true,
         }
     }
 
@@ -499,6 +509,7 @@ impl Report {
         let cancelled = if self.cancelled() { "已取消，" } else { "" };
         match self {
             Report::ApplyRules(r) => r.message(),
+            Report::Snapshot(r) => r.message(),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
                 r.checked,
@@ -508,11 +519,13 @@ impl Report {
                 r.failed,
                 r.protected_note()
             ),
+            Report::Reclaim(r) if r.held => format!("没有回收：{}", crate::recovery::HELD),
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
+                "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}{}",
                 r.checked,
+                r.earlier_note(),
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
@@ -522,26 +535,29 @@ impl Report {
                 } else {
                     String::new()
                 },
+                refound_note(r),
                 lost_note(r),
                 paused_note(r)
             ),
             Report::Recheck(r) => format!(
-                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
+                refound_note(r),
                 lost_note(r),
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
-                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}",
+                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
                 r.repaired,
+                refound_note(r),
                 lost_note(r),
                 paused_note(r)
             ),
@@ -567,13 +583,38 @@ impl Report {
     }
 }
 
-/// 检查发现有 object 没有好副本时补的一句。
-fn lost_note(r: &CheckReport) -> String {
-    if r.lost.is_empty() {
+/// 检查在别的存储位置上找回了副本时补的一句。
+fn refound_note(r: &CheckReport) -> String {
+    if r.refound.is_empty() {
         String::new()
     } else {
-        format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len())
+        format!(
+            "，在别的存储位置上找回 {} 份没有记录的副本",
+            r.refound.len()
+        )
     }
+}
+
+/// 检查发现有 object 没有好副本时补的一句。
+fn lost_note(r: &CheckReport) -> String {
+    let mut out = String::new();
+    if !r.lost.is_empty() {
+        out += &format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len());
+    }
+    if !r.unsure.is_empty() {
+        out += &format!(
+            "；{} 个 object 现在没有找到好副本，可能在没查到的存储位置上",
+            r.unsure.len()
+        );
+    }
+    match &r.hold {
+        Some(HoldOutcome::Lifted) => out += "；恢复之后的检查查过了全部存储位置，恢复保护解除",
+        Some(HoldOutcome::Waiting(names)) => {
+            out += &format!("；这些存储位置没有查全：{}，恢复保护还在", names.join("、"));
+        }
+        None => {}
+    }
+    out
 }
 
 /// 检查之后有存储位置暂停了自动修复时补的一句。
@@ -1341,6 +1382,7 @@ pub fn execute(
         Kind::Recheck => Report::Recheck(layer.recheck_suspects_with(&mut track)?),
         Kind::PeriodicCheck => Report::PeriodicCheck(layer.periodic_check_with(&mut track)?),
         Kind::Compact => Report::Compact(layer.compact_all_with(&mut track)?),
+        Kind::Snapshot => Report::Snapshot(crate::snapshot::take(layer, &mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }
@@ -1379,6 +1421,7 @@ mod tests {
         check.end(&Ok(Report::Reclaim(ReclaimReport {
             removed: 2,
             cancelled: false,
+            held: false,
         })));
         assert_eq!(tasks.running().len(), 1);
         let _again = tasks.begin(Kind::Check, Origin::Auto).unwrap();
@@ -1457,12 +1500,14 @@ mod tests {
         let some = Ok(Report::Reclaim(ReclaimReport {
             removed: 1,
             cancelled: false,
+            held: false,
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&some);
         let cancelled = Ok(Report::Reclaim(ReclaimReport {
             removed: 0,
             cancelled: true,
+            held: false,
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&cancelled);
@@ -1553,6 +1598,7 @@ mod tests {
             Ok(Report::Reclaim(ReclaimReport {
                 removed: n,
                 cancelled: false,
+                held: false,
             }))
         })
     }
@@ -1713,6 +1759,7 @@ mod tests {
         let ok = Ok(Report::Reclaim(ReclaimReport {
             removed: 2,
             cancelled: false,
+            held: false,
         }));
         tasks.begin(Kind::Reclaim, Origin::Manual).unwrap().end(&ok);
         // 常驻进程发起、什么也没改的不留，元数据库里也不留。
