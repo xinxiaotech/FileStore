@@ -74,6 +74,7 @@
 | 后台事件 | event，表 `event` | 常驻进程记下的一句话的事件（后台任务的结果、出错等），只留最近的 500 条 |
 | 发起方 | `Origin`，字段 `origin`：`manual`（手动开始）、`auto`（常驻进程自己发起） | 后台任务是谁开始的 |
 | 重新规划 | 任务种类 `reconcile`，发起方 `manual` | 用户手动开始的调和在界面上的叫法 |
+| 元数据库备份 | backup，命令 `metadata backup`、`metadata restore` | 用户手动把元数据库拷到自己选的路径上的一个文件，系统不清理，用 `metadata restore` 恢复；和放在存储位置里、定期做、自动清理的元数据库快照不是一回事 |
 | 元数据库快照 | snapshot，任务 `snapshot`，模块 `snapshot`，命令 `metadata snapshot` | 元数据库在某一时刻的完整、一致的拷贝，放在存储位置的快照区里，用来在元数据库丢失时恢复；常驻进程按间隔定期做，也可以手动做 |
 | 快照区 | snapshot area，驱动方法 `put_snapshot`、`get_snapshot`、`list_snapshots`、`delete_snapshot`；本地目录驱动的目录 `metadata/` | 存储位置里和 object 分开、按名字存取整个文件的地方，只放元数据库快照 |
 | 文件系统 id | `fs_id`（`param` 表的键） | 创建文件系统时生成的随机 id，快照的名字带着它，用来认出快照属于哪个文件系统 |

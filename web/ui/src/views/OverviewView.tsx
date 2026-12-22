@@ -1,6 +1,7 @@
 import { size, span } from '../format'
 import { DESIRED_LABEL, reserveHit, spaceText, usedPercent } from '../model/location'
 import type { OverviewData } from '../model/overview'
+import { snapshotLevel } from '../model/settings'
 import type { PageId } from '../model/shell'
 import { DesiredChip, ObservedChips } from './LocationChips'
 import { Bar, Card, Chip, InfoTip, Kv, PageHead, Pending, Stat } from './parts'
@@ -16,7 +17,10 @@ export interface OverviewViewProps {
 
 export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBackup }: OverviewViewProps) {
   const lastBackup = d.metadata.backup?.last ?? null
-  const backupKind = lastBackup == null ? 'bad' : now - lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'
+  const snapshot = d.metadata.snapshot
+  // 有近期的快照时，没有另外备份不算问题。
+  const covered = snapshot != null && snapshotLevel(snapshot, now) === 'ok'
+  const backupKind = lastBackup == null ? 'bad' : covered ? 'mute' : now - lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'
   const todo = <Pending state="未实现" />
   return (
     <div className="fs">
@@ -98,7 +102,8 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
               rows={[
                 ['路径', <span className="mono" key="p">{d.metadata.path}</span>],
                 ['大小', size(d.metadata.size)],
-                ['上次备份', !d.metadata.backup ? todo : lastBackup == null ? <Chip kind="bad" key="b">从未备份</Chip> : <Chip kind={backupKind} key="b">{`${span(now - lastBackup)}前`}</Chip>],
+                ['快照', !snapshot ? '读不到' : <Chip kind={snapshot.lastOk == null && d.locationCount === 0 ? 'mute' : snapshotLevel(snapshot, now)} key="s">{snapshot.lastOk == null ? '还没有' : `${span(Math.max(0, now - snapshot.lastOk))}前`}</Chip>],
+                ['另外备份', !d.metadata.backup ? todo : lastBackup == null ? <Chip kind={covered || d.locationCount === 0 ? 'mute' : 'bad'} key="b">{covered ? '没有' : '从未备份'}</Chip> : <Chip kind={backupKind} key="b">{`${span(now - lastBackup)}前`}</Chip>],
                 ['数据库自检', d.metadata.integrity ?? todo],
               ]}
             />

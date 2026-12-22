@@ -52,6 +52,18 @@ fn report_json(r: &SnapshotReport) -> String {
     ])
 }
 
+/// 整体状态里的快照情况（JSON）：间隔（毫秒，0 是不定期做）和最近一次成功的时间。概览据此判断元数据库
+/// 有没有近期的拷贝；读不出时是 null。
+pub(crate) fn brief_json(svc: &Services) -> String {
+    match (snapshot::every(&svc.meta), snapshot::last(&svc.meta)) {
+        (Ok((every, _)), Ok((_, last_ok))) => json::object(&[
+            ("every", every.api_ms().to_string()),
+            ("last_ok", json::opt_u64(last_ok)),
+        ]),
+        _ => "null".into(),
+    }
+}
+
 /// `/api/metadata/snapshots`（GET）：间隔（毫秒，0 是不定期做）和保留份数、是不是内置默认、
 /// 内置默认的值、文件系统 id、最近一次的结果和最近一次成功的时间、下一次的时间（不定期做、
 /// 还没有存储位置时是 null，已经到期的写成现在）、是不是正在做或排着，以及各存储位置上这个文件系统的快照

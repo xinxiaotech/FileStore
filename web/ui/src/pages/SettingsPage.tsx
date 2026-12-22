@@ -125,7 +125,7 @@ export function SettingsPage() {
     setBusy(true)
     verifyMetadata()
       .then(
-        (r) => notify(r.ok ? 'ok' : 'bad', r.ok ? '元数据库完好。' : `元数据库有问题：${r.message}。请尽快从最近的备份恢复。`),
+        (r) => notify(r.ok ? 'ok' : 'bad', r.ok ? '元数据库完好。' : `元数据库有问题：${r.message}。请尽快恢复：停止服务，把它连同旁边的 -wal、-shm 文件挪开留着，再用命令行 metadata recover 从存储位置里的快照恢复，或者用 metadata restore 从备份恢复。`),
         (e: unknown) => notify('bad', `检查元数据库失败：${errorText(e)}`),
       )
       .finally(() => {

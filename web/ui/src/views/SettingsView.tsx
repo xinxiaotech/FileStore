@@ -1,5 +1,5 @@
 import { date, dateTime, size, span } from '../format'
-import type { SettingsData, SettingsDefaults, SnapshotInfo } from '../model/settings'
+import { snapshotLevel, type SettingsData, type SettingsDefaults, type SnapshotInfo } from '../model/settings'
 import { reserveText } from '../model/units'
 import { useState } from 'react'
 import { Card, Check, Chip, Dialog, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
@@ -29,6 +29,8 @@ export interface SettingsViewProps {
 export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const m = d.metadata
+  // 有近期的快照时，没有另外备份不算问题。
+  const covered = d.snapshot != null && !('error' in d.snapshot) && snapshotLevel(d.snapshot, now) === 'ok'
   const todo = <Pending state="未实现" />
   return (
     <div className="fs">
@@ -55,7 +57,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                   ['路径', <span className="mono" key="p">{m.path}</span>],
                   ['大小', size(m.size)],
                   ['数据库自检', m.integrity ?? todo],
-                  ['上次备份', !m.backup ? todo : m.backup.last == null ? <Chip kind="bad" key="b">从未备份</Chip> : <span key="b"><Chip kind={now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
+                  ['另外备份', !m.backup ? todo : m.backup.last == null ? <Chip kind={covered ? 'mute' : 'bad'} key="b">{covered ? '没有（有近期的快照）' : '从未备份'}</Chip> : <span key="b"><Chip kind={covered ? 'mute' : now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
                 ]}
               />
               <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里。{snapshotNote(d.snapshot)}</Note>

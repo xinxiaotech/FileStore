@@ -871,6 +871,7 @@ fn status(svc: &Services) -> Response {
                 filestore_core::meta::SCHEMA_VERSION.to_string(),
             ),
             ("backup", admin_api::backup_json(svc)),
+            ("snapshot", snapshot_api::brief_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
             ("can_stop", svc.stop.is_some().to_string()),
             // 现在被隔离、还没删除的副本数。

@@ -37,6 +37,8 @@ export interface Status {
   schemaVersion: number
   /** 上次备份元数据库的时间（毫秒）和备份到的文件；没有备份过时都是 null。 */
   backup: { last: number | null; target: string | null }
+  /** 元数据库快照的间隔（毫秒，0 是不定期做）和最近一次成功的时间；读不出时是 null。 */
+  snapshot: { every: number; lastOk: number | null } | null
   /** 这次启动以来最近一次检查元数据库的结果；没检查过是 null。 */
   dbCheck: { at: number; ok: boolean; message: string } | null
   /** 能不能从网页停止常驻进程。 */

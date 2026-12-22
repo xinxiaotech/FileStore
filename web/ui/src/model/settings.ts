@@ -84,3 +84,16 @@ export interface SettingsData {
   /** 多机访问的节点；后端还没有时不给。 */
   nodes?: { name: string; role: string; subtree: string; status: string }[]
 }
+
+/** 元数据库快照的概况：间隔（null 是不定期做）和最近一次成功的时间。 */
+export interface SnapshotBrief {
+  every: number | null
+  lastOk: number | null
+}
+
+/** 快照够不够新：没有是 bad；比间隔的两倍（至少一天，不定期做时三天）还久是 warn。 */
+export function snapshotLevel(s: SnapshotBrief, now: number): 'ok' | 'warn' | 'bad' {
+  if (s.lastOk == null) return 'bad'
+  const day = 24 * 3600_000
+  return now - s.lastOk > (s.every == null ? 3 * day : Math.max(2 * s.every, day)) ? 'warn' : 'ok'
+}
