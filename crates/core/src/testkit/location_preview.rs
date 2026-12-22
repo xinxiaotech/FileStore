@@ -304,9 +304,23 @@ fn remembering_equal_objects_changes_nothing() {
             p.min_copies.count_by = by_disk.then(|| "disk".into());
             p
         });
-    let location = (0u8..4, 40u64..120, 0u8..12, any::<bool>());
-    // 每个 object：大小、哪个策略、各存储位置上有没有副本（和是哪一种）。
-    let object = (1u64..9, any::<bool>(), prop::collection::vec(0u8..12, 7));
+    // 可用空间有的不多，几个 object 就放满；有的够放全部。
+    let free = prop_oneof![10u64..40, 40u64..120];
+    let location = (0u8..4, free, 0u8..12, any::<bool>());
+    // 每个 object：大小、哪个策略、各存储位置上有没有副本（和是哪一种）。副本分布只有几种，这样才有
+    // 很多 object 相同；被隔离的多一些。
+    let kind = prop_oneof![4 => 0u8..12, 1 => Just(5u8)];
+    let spots = prop::collection::vec(prop::collection::vec(kind, 7), 1..5);
+    let objects = prop::collection::vec(
+        (1u64..9, any::<bool>(), any::<prop::sample::Index>()),
+        1..60,
+    );
+    let objects = (spots, objects).prop_map(|(spots, objects)| {
+        let of = |(size, second, i): (u64, bool, prop::sample::Index)| {
+            (size, second, i.get(&spots).clone())
+        };
+        objects.into_iter().map(of).collect::<Vec<_>>()
+    });
     let change = prop_oneof![
         Just(LocationChange::Drain { fallback: true }),
         Just(LocationChange::Drain { fallback: false }),
@@ -320,7 +334,7 @@ fn remembering_equal_objects_changes_nothing() {
     let case = (
         prop::collection::vec(location, 2..8),
         [policy.clone(), policy],
-        prop::collection::vec(object, 1..60),
+        objects,
         change,
         any::<bool>(),
     );
@@ -404,7 +418,7 @@ fn remembering_equal_objects_changes_nothing() {
         prop_assert_eq!(&some, &none);
         Ok(())
     };
-    // 随机试出来过的两种：能放的不止一个、但因为别处只读只放得了一份；以后才移除的副本要看离线的
+    // 随机试出来过的几种。能放的不止一个、但因为别处只读只放得了一份；以后才移除的副本要看离线的
     // 存储位置放不放得下。
     let two = Policy::new(vec![
         ReplicaRequirementClause::n_of(1, Selector::any()),
@@ -439,6 +453,39 @@ fn remembering_equal_objects_changes_nothing() {
         [all.clone(), all],
         objects.map(|(size, at)| (size, false, one(at))).to_vec(),
         LocationChange::Remove,
+        false,
+    ))
+    .unwrap();
+    // 放不下的原因里，不说那里有它被隔离的副本的：有空间也不放。
+    let two_any = Policy::new(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
+    let l = |disk, free| (disk, free, 4, false);
+    run((
+        vec![l(0, 29), l(0, 19), l(0, 10), l(1, 17), (1, 10, 4, true)],
+        [two_any.clone(), two_any.clone()],
+        [(1, one([0, 6, 0])), (8, one([0, 6, 0]))]
+            .map(|(size, mut at)| {
+                (at[3], at[4]) = (5, 3);
+                (size, false, at)
+            })
+            .to_vec(),
+        LocationChange::Remove,
+        false,
+    ))
+    .unwrap();
+    // 不缺副本的，留下哪几份也随别处放不放得下而变。
+    let mut any = Policy::new(vec![ReplicaRequirementClause::n_of(1, Selector::any())]);
+    any.min_copies.count_by = Some("disk".into());
+    let all = Policy::new(vec![ReplicaRequirementClause::all_of(Selector::any())]);
+    let states = [(0, 0), (2, 1), (0, 0), (0, 4), (1, 4), (0, 1), (2, 0)];
+    run((
+        states
+            .map(|(disk, state)| (disk, 10, state, false))
+            .to_vec(),
+        [all, any],
+        [(1, true), (6, false), (5, true)]
+            .map(|(size, second)| (size, second, vec![5, 7, 0, 0, 0, 0, 0]))
+            .to_vec(),
+        LocationChange::Enable,
         false,
     ))
     .unwrap();

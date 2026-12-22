@@ -716,7 +716,8 @@ impl<'a> World<'a> {
                 .filter(|(i, class)| class.is_some() && !fits(*i))
                 .map(|(i, _)| i as u16),
         );
-        if into.class_of.is_empty() {
+        // 没有要放的：只看放不放得下。
+        if into.depth == 0 {
             return out;
         }
         // 都要放、也都放得下时不看先后。
@@ -738,13 +739,13 @@ impl<'a> World<'a> {
 }
 
 /// 一个 object 缺的副本可以放到哪些存储位置，只看设置和它现在的副本，不看空间。
-#[derive(Default)]
 struct Candidates {
     /// 视图里的每个存储位置：不能放是空的；能放的分类，同一类的（满足同样的条目，分散和计数的取值也
     /// 相同）换着用结果只差是哪一个。
     class_of: Vec<Option<usize>>,
     classes: usize,
-    /// 每一类里最多看可用空间最多的几个：要放的份数有限，再往后的轮不到。
+    /// 每一类里最多看可用空间最多的几个：要放的份数有限，再往后的轮不到。没有要放的是 0；这时放不放
+    /// 得下仍要看：规划在一样好的几份里留下哪一份，会随能不能放到别处而变。
     depth: usize,
     /// 都放得下时每一个都会放。
     all: bool,
@@ -754,7 +755,7 @@ struct Candidates {
 struct Shape {
     /// 这次改动碰不到它，它也没有要放的副本。
     skip: bool,
-    /// 改动前后各自可以放到哪里；没有要放的是空的。
+    /// 改动前后各自可以放到哪里。
     into: [Candidates; 2],
 }
 
@@ -826,12 +827,12 @@ impl Compare<'_> {
             || replicas.quarantined.contains(&loc)
             || replicas.counted.iter().any(|r| r.loc == loc);
         Shape {
-            skip: !here && !self.wanted(policy) && into.iter().all(|c| c.class_of.is_empty()),
+            skip: !here && !self.wanted(policy) && into.iter().all(|c| c.depth == 0),
             into,
         }
     }
 
-    /// 按配置（都在线、可写、有空间）也没有要放的，就不会往任何地方放，和空间无关。
+    /// 按配置（都在线、可写、有空间）也没有要放的，就不会往任何地方放。
     fn candidates(
         &self,
         policy: &Policy,
@@ -841,9 +842,7 @@ impl Compare<'_> {
         let durable = replicas.durable();
         let plan = plan_avoiding(policy, &world.ideal, &durable, &replicas.quarantined);
         let ideal = forecast(policy, self.input.fallback, &world.ideal, replicas, false);
-        if plan.add.is_empty() && ideal.copy.is_empty() {
-            return Candidates::default();
-        }
+        let adds = !(plan.add.is_empty() && ideal.copy.is_empty());
         let roomy = plan_avoiding(policy, &world.roomy, &durable, &replicas.quarantined);
         let clauses = &policy.expected_placement;
         let min = &policy.min_copies;
@@ -895,7 +894,11 @@ impl Compare<'_> {
         Candidates {
             classes: classes.len(),
             // 有的放不下时可能换着多放几份才凑得够，多看保底份数那么几个。
-            depth: most.into_iter().max().unwrap_or(0) + min.required(),
+            depth: if adds {
+                most.into_iter().max().unwrap_or(0) + min.required()
+            } else {
+                0
+            },
             all: roomy.add.len() == count(true) && (!self.may_wait || all_later()),
             class_of,
         }
@@ -1078,6 +1081,7 @@ impl Compare<'_> {
         {
             return (Obstacle::Named, Vec::new());
         }
+        let quarantined = |l: &LocationInfo| replicas.quarantined.contains(&l.id);
         // 还没有副本、可以满足没凑满的条目的存储位置里，因为 `why` 放不了的。
         let blocked = |why: &dyn Fn(&LocationInfo) -> bool| -> Vec<LocationId> {
             view.iter()
@@ -1096,7 +1100,7 @@ impl Compare<'_> {
             return (Obstacle::NoMatch, Vec::new());
         }
         if !plan_avoiding(policy, &ideal, &durable, &replicas.quarantined).full() {
-            let at = blocked(&|l| replicas.quarantined.contains(&l.id));
+            let at = blocked(&quarantined);
             return (Obstacle::Quarantined, at);
         }
         let mut roomy = plain.to_vec();
@@ -1105,14 +1109,18 @@ impl Compare<'_> {
         }
         if plan_avoiding(policy, &roomy, &durable, &replicas.quarantined).full() {
             let at = blocked(&|l| {
-                l.desired == DesiredState::Enabled
+                // 有它被隔离的副本的，有空间也不放。
+                !quarantined(l)
+                    && l.desired == DesiredState::Enabled
                     && l.observed == ObservedState::Online
                     && !l.has_room()
             });
             return (Obstacle::NoRoom, at);
         }
-        let at =
-            blocked(&|l| l.desired != DesiredState::Enabled || l.observed != ObservedState::Online);
+        let at = blocked(&|l| {
+            !quarantined(l)
+                && (l.desired != DesiredState::Enabled || l.observed != ObservedState::Online)
+        });
         (Obstacle::Unwritable, at)
     }
 }
