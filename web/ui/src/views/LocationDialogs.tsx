@@ -1,10 +1,12 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo } from '../model/location'
+import type { PreviewState } from '../model/locationPreview'
 import type { ClauseRef } from '../model/policy'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { clauseRefText } from './clause'
+import { PreviewPanel } from './PreviewPanel'
 import { TagsField } from './TagsField'
 import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, NumberBox, Pending, ReserveField, Select } from './parts'
 
@@ -350,78 +352,69 @@ export function EnablePreviewDialog(p: {
   )
 }
 
+/** 对话框里的预览：算到哪里了，重新算，不等了。 */
+export interface PreviewProps {
+  preview: PreviewState
+  onAgain: () => void
+  onStop: () => void
+}
+
 /**
- * 排空预览：搬到哪里。有搬不了的部分时说明原因，仍然可以开始：能搬的先搬，排空保持未完成。
- * targets：各去向和搬不了的部分；后端还没有这个预览时不给，这时只说这里有多少要搬，去向处标“未实现”。
- * fallback：文件系统设置的备用存储位置（选择器的写法，或者点名的存储位置的名字）；设置了、这里又有副本时问这次排空可不可以用它，默认勾上；没有设置或没有副本时不问。
+ * 排空：开始之前先说清搬到哪里、什么搬不走。有搬不走的仍然可以开始：能搬的先搬，排空保持未完成。
+ * fallback：文件系统设置的备用存储位置（选择器的写法，或者点名的存储位置的名字）；设置了、这里又有副本时问这次排空可不可以用它，默认可以；没有设置或没有副本时不问。
  * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
  * policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
+ * allowFallback、onFallback：这次排空可不可以用备用存储位置；改了要重新预览，所以由调用方拿着。
  * 还有设置点名它（l.namedBy）时先说明：用作预期位置的副本要求没有别的存储位置可选时排空完不成；onOpenPolicy 到放置策略页。
- * onConfirm 收到的是这次排空可不可以用备用存储位置（不问时是 true）。
  */
-export function DrainDialog(p: {
+export function DrainDialog(p: PreviewProps & {
   l: LocationInfo
-  targets?: { name: string; objectCount: number | null; text: string }[]
-  problem: string | null
   fallback: string | null
   fallbackMatched?: string[]
   policyError?: string | null
+  allowFallback: boolean
+  onFallback: (allow: boolean) => void
   onOpenPolicy: () => void
   onCancel: () => void
-  onConfirm: (allowFallback: boolean) => void
+  onConfirm: () => void
 }) {
-  const [allowFallback, setAllowFallback] = useState(true)
   const hasReplicas = p.l.objectCount > 0
   const unknown = p.policyError != null
   const ask = hasReplicas && (p.fallback != null || unknown)
-  const useFallback = !ask || allowFallback
   const matched = p.fallbackMatched?.filter((n) => n !== p.l.name)
-  const where = p.fallback == null
-    ? '设置了备用存储位置时，保底份数需要、别处放不下的副本放到那里'
-    : `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。保底份数需要、别处放不下的副本放到那里`
+  const plan = p.preview.at === 'ready' ? p.preview.preview : null
+  const partly = plan != null && plan.stuck.length > 0 && plan.copy.count + plan.reclaim.count > 0
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
-      tag={p.targets ? <Chip kind="info">预览</Chip> : undefined}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" onClick={() => p.onConfirm(useFallback)}>{p.problem ? '先搬能搬的' : '开始排空'}</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.preview.at === 'computing'} onClick={p.onConfirm}>{partly ? '先搬能搬的' : '开始排空'}</button></>}
     >
-      {p.targets ? (
-        <table style={{ minWidth: 0 }}>
-          <thead><tr><th>去向</th><th>object</th><th>数据量</th></tr></thead>
-          <tbody>{p.targets.map((t) => <tr key={t.name}><td>{t.name}</td><td>{t.objectCount?.toLocaleString() ?? '—'}</td><td>{t.text}</td></tr>)}</tbody>
-        </table>
-      ) : (
-        <>
-          <div>
-            {p.l.objectCount > 0
-              ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 个 object（{size(p.l.bytes)}）</b>会按放置策略搬到别的存储位置{p.l.observed === 'offline' ? '' : '；搬完之前照常可读'}。</>
-              : `这里现在没有副本，不用搬数据。排空后不再往这里放新数据${p.l.namedBy?.length ? '' : '，可以移除'}。`}
-          </div>
-          {hasReplicas && <div className="muted">别处按策略放不下的副本留在这里，排空不会完成{p.fallback == null && !unknown ? '；设置了备用存储位置时，其中保底份数需要的可以放到那里' : ''}。</div>}
-          {p.l.objectCount > 0 && <div><Pending state="未实现">预览搬到哪些存储位置、有没有搬不了的部分</Pending></div>}
-        </>
-      )}
+      <span>
+        {hasReplicas
+          ? <>排空后不再往这里放新数据，这里的 <b>{p.l.objectCount.toLocaleString()} 份副本</b>按放置策略搬到别处。</>
+          : `排空后不再往这里放新数据${p.l.namedBy?.length ? '' : '，可以移除'}。`}
+      </span>
       {drainOfflineText(p.l) && <Note kind="warn">{drainOfflineText(p.l)}</Note>}
-      {(p.l.namedBy?.length ?? 0) > 0 && (
-        <Note kind="warn">
-          <b>点名它的设置：</b>{p.l.namedBy!.join('、')}。{hasReplicas && namedByRequirement(p.l) ? '其中用作预期位置的副本要求，没有别的存储位置可选时，这里的副本搬不走：到放置策略页换成或加上别的存储位置，排空才能完成。移除之前也要先改掉它们。' : '移除之前要先到放置策略页改掉它们。'}
-          <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onOpenPolicy}>到放置策略页</button></div>
-        </Note>
-      )}
+      <PreviewPanel state={p.preview} kind="drain" noFallback={ask && !p.allowFallback} onAgain={p.onAgain} onStop={p.onStop} />
       {ask && unknown && <Note kind="warn">读不到放置策略，不知道有没有设置备用存储位置：{p.policyError}。下面这一项照样记下，设置了备用存储位置时按它做。</Note>}
       {ask && (
         <Check
           label="保底份数需要、别处放不下的副本放到备用存储位置"
-          checked={allowFallback}
-          onChange={setAllowFallback}
-          hint={allowFallback
-            ? `${where}，那里放得下（在线、有空间）时，这部分不挡着排空完成；预期位置之后能放下时，它们从备用存储位置上淘汰。保底份数不缺的副本不放过去。`
-            : `这样的副本留在“${p.l.name}”上，排空不会完成，它一直停在排空中，也不能移除。`}
+          checked={p.allowFallback}
+          onChange={p.onFallback}
+          hint={!p.allowFallback
+            ? '不勾：这样的副本留在这里，排空不会完成，也不能移除它。'
+            : p.fallback != null && `备用存储位置是 ${p.fallback}${matched?.length ? `（现在符合的：${matched.join('、')}）` : ''}。`}
         />
       )}
-      {ask && allowFallback && matched?.length === 0 && <Note kind="warn">现在没有别的存储位置符合 {p.fallback}，这样的副本放不下，会留在“{p.l.name}”上，排空不会完成。</Note>}
-      {p.problem && <Note kind="warn"><b>有一部分现在搬不了：</b>{p.problem}<br />可以先开始，能搬的先搬。这部分搬走之前排空不会完成，“{p.l.name}”会一直停在排空中，也不能移除。</Note>}
-      <span className="muted">取消排空后，已搬走的数据不会搬回。</span>
+      {ask && p.allowFallback && matched?.length === 0 && <Note kind="warn">现在没有别的存储位置符合 {p.fallback}，这样的副本会留在这里，排空不会完成。</Note>}
+      {(p.l.namedBy?.length ?? 0) > 0 && (
+        <Note kind="warn">
+          <b>点名它的设置：</b>{p.l.namedBy!.join('、')}。{hasReplicas && namedByRequirement(p.l) ? '到放置策略页换成或加上别的存储位置，不然只能放在这里的搬不走；移除之前也要先改掉它们。' : '移除之前要先到放置策略页改掉它们。'}
+          <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onOpenPolicy}>到放置策略页</button></div>
+        </Note>
+      )}
+      {hasReplicas && <span className="muted">{p.l.observed === 'offline' ? '' : '搬完之前照常可读。'}可以随时取消排空，已经搬走的不会搬回。</span>}
     </Dialog>
   )
 }

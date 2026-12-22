@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { date, dateTime } from '../format'
 import { daemonNoWebdav, filesystem } from '../fixtures/shell'
 import { NOW, cloud, fresh, healthy, mixed, none, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssd, ssdFallback, wd8t, withFallback } from '../fixtures/locations'
+import { computing, drainNamed, drainNoFallback, drainOffline, drainPartly, drainWithFallback, failed, previewNothing, queued, ready, stopped } from '../fixtures/locationPreview'
 import { overviewBusy, overviewCalm, overviewFresh, overviewReachable } from '../fixtures/overview'
 import { applyNothing, applyRecordings } from '../fixtures/applyRules'
 import { draftFsNamed, requirementNamesRemoved, draftConflict, draftFs, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, manyOrphans, newFileRules, pendingDelete, pendingMove, preview, previewConflict, previewNoSpace, replicaRequirements, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../fixtures/policy'
@@ -38,6 +39,10 @@ const noop = () => {}
 const GiB = 1024 ** 3
 /** WD-8T 上的唯一副本：下线前的检查和强制移除列出的同一批。 */
 const wd8tOnly = [{ what: '/照片/2024/原片/…', fileCount: 611, bytes: 4.17 * GiB }, { what: '/照片/2024/IMG_2043.CR3', fileCount: 1, bytes: 30.2 * 1024 ** 2 }]
+
+/** 还没有排空的旧盘，和排空对话框里的几个操作。 */
+const drainable = { ...oldDisk, desired: 'enabled' as const }
+const drainOps = { onFallback: noop, onOpenPolicy: noop, onCancel: noop, onConfirm: noop, onAgain: noop, onStop: noop }
 
 const pano = photoBlobs['全景.jpg']
 const wedding = videoBlobs['婚礼-4K.mov']
@@ -152,15 +157,19 @@ const stories: Story[] = [
   { id: 'dlg-reject-unknown', group: '存储位置 · 对话框', title: '上线被拒绝（不认识的盘）', desc: '读到的标记不属于这个文件系统里的任何存储位置；驱动没有目录这一项时不显示目录。', bare: true, el: <OnlineRejectedDialog expected={{ name: wd8t.name, id: wd8t.id }} actual={{ id: '2b7d…c04f' }} onClose={noop} onRetry={noop} /> },
   { id: 'dlg-offline', group: '存储位置 · 对话框', title: '下线前的检查（有唯一副本）', desc: '列出下线后读不到的数据，确认后才能继续。', bare: true, el: <TakeOfflineDialog l={wd8t} affected={wd8tOnly} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-offline-safe', group: '存储位置 · 对话框', title: '下线前的检查（没有风险）', desc: '', bare: true, el: <TakeOfflineDialog l={healthy[1]} affected={[]} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-plain', group: '存储位置 · 对话框', title: '排空（没有设置备用存储位置）', desc: '现在的后端：没有预览，标“未实现”。没有设置备用存储位置，不问用不用，说明别处放不下的副本会留在这里，排空不会完成。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback={null} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-offline', group: '存储位置 · 对话框', title: '排空（它离线着）', desc: '下线之后再排空，或者意外离线时排空：照样可以开始，先说明只有这里有的数据要等它上线之后才搬得走。', bare: true, el: <DrainDialog l={{ ...oldDisk, observed: 'offline' }} problem={null} fallback={null} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-ask', group: '存储位置 · 对话框', title: '排空（问用不用备用存储位置）', desc: '现在的后端，设置了备用存储位置 media=ssd：问这次排空可不可以把保底份数需要、别处放不下的副本放到那里，默认勾上，说明现在符合的存储位置、那里放得下时才不挡着排空；取消勾选时提示说明它们会留在这里、排空不会完成。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback="media=ssd" fallbackMatched={[ssd.name]} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-ask-none', group: '存储位置 · 对话框', title: '排空（备用存储位置没有符合的）', desc: '设置了备用存储位置 media=ssd，但现在没有符合的存储位置：照样问，勾着时提醒这样的副本放不下、排空不会完成。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback="media=ssd" fallbackMatched={[]} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-policy-unknown', group: '存储位置 · 对话框', title: '排空（读不到放置策略）', desc: '读不到放置策略，不知道有没有设置备用存储位置：照样问（默认勾上），并说明读不到；设置了时按勾选做。', bare: true, el: <DrainDialog l={oldDisk} problem={null} fallback={null} policyError="连不上常驻进程" onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-named', group: '存储位置 · 对话框', title: '排空（设置点名了它）', desc: '有副本要求和备用存储位置点名它：开始之前先说是哪些、怎样会让排空完不成，有去放置策略页的按钮。', bare: true, el: <DrainDialog l={{ ...oldDisk, desired: 'enabled', namedBy: oldDiskNamed.namedBy }} problem={null} fallback={null} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-empty', group: '存储位置 · 对话框', title: '排空（这里没有副本）', desc: '设置了备用存储位置，但这里没有副本，没有要搬的：不问用不用备用存储位置。', bare: true, el: <DrainDialog l={oldDiskDrained} problem={null} fallback="media=ssd" fallbackMatched={[ssd.name]} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain-fallback', group: '存储位置 · 对话框', title: '排空预览（一部分放到备用存储位置）', desc: '设置了备用存储位置 media=ssd：另一块机械硬盘离线，保底份数需要的那部分先放到内置 SSD 上，排空能完成；WD-8T 回来补上之后淘汰。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: `${ssd.name}（备用存储位置）`, objectCount: 2_140, text: '15 GiB · 预期位置补上之后淘汰' }]} problem={null} fallback="media=ssd" onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
-  { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空预览（有一部分搬不了）', desc: '说明原因，仍可以开始：能搬的先搬，排空保持未完成。', bare: true, el: <DrainDialog l={oldDisk} targets={[{ name: seagate.name, objectCount: 10_386, text: '71 GiB' }, { name: wd8t.name + '（离线）', objectCount: null, text: '15 GiB 无法搬' }]} problem="这部分另一份在外置盘 Seagate-4T 上，副本要求“保留”的条目“2 份，放在 media=hdd，disk 相同的至多一份”要把新的一份放到别的盘，现在只有离线的外置盘 WD-8T。让它上线、启用一块新的机械硬盘，或者设置备用存储位置之后就能继续。" fallback={null} onOpenPolicy={noop} onCancel={noop} onConfirm={noop} /> },
+  { id: 'dlg-drain', group: '存储位置 · 对话框', title: '排空（有一部分搬不走）', desc: '说清搬到哪里、哪些搬不走、为什么、怎么办；仍可以开始：能搬的先搬，排空保持未完成。没有设置备用存储位置，不问用不用。', bare: true, el: <DrainDialog l={drainable} preview={ready(drainPartly)} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-fallback', group: '存储位置 · 对话框', title: '排空（一部分放到备用存储位置）', desc: '设置了备用存储位置 media=ssd：默认勾上，另一块机械硬盘离线时，保底份数需要的那部分先放到内置 SSD 上，排空能完成。', bare: true, el: <DrainDialog l={drainable} preview={ready(drainWithFallback)} fallback="media=ssd" fallbackMatched={[ssd.name]} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-fallback-off', group: '存储位置 · 对话框', title: '排空（这次不用备用存储位置）', desc: '取消勾选后重新预览：说明这部分会留在这里。', bare: true, el: <DrainDialog l={drainable} preview={ready(drainNoFallback)} fallback="media=ssd" fallbackMatched={[ssd.name]} allowFallback={false} {...drainOps} /> },
+  { id: 'dlg-drain-computing', group: '存储位置 · 对话框', title: '排空：正在算', desc: '副本很多时要算几秒：显示进度，可以不等了；这时还不能开始。', bare: true, el: <DrainDialog l={drainable} preview={computing} fallback="media=ssd" fallbackMatched={[ssd.name]} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-queued', group: '存储位置 · 对话框', title: '排空：在排队', desc: '一次只算一个预览，前一个没算完时排队。', bare: true, el: <DrainDialog l={drainable} preview={queued} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-failed', group: '存储位置 · 对话框', title: '排空：没算出来', desc: '说明原因，可以重新算，也可以直接开始。', bare: true, el: <DrainDialog l={drainable} preview={failed} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-stopped', group: '存储位置 · 对话框', title: '排空：用户不等了', desc: '没有算完也可以开始，也可以重新算。', bare: true, el: <DrainDialog l={drainable} preview={stopped} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-stale', group: '存储位置 · 对话框', title: '排空：算好之后情况变了', desc: '有别的存储位置离线、上线或改了设置：说明数字可能不对，可以重新算。', bare: true, el: <DrainDialog l={drainable} preview={ready(drainPartly, true)} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-offline', group: '存储位置 · 对话框', title: '排空（它离线着）', desc: '照样可以开始，先说明只有这里有的数据要等它上线之后才搬得走。', bare: true, el: <DrainDialog l={{ ...drainable, observed: 'offline' }} preview={ready(drainOffline)} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-ask-none', group: '存储位置 · 对话框', title: '排空（备用存储位置没有符合的）', desc: '设置了备用存储位置 media=ssd，但现在没有符合的存储位置：照样问，勾着时提醒这样的副本放不下、排空不会完成。', bare: true, el: <DrainDialog l={drainable} preview={ready(drainPartly)} fallback="media=ssd" fallbackMatched={[]} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-policy-unknown', group: '存储位置 · 对话框', title: '排空（读不到放置策略）', desc: '不知道有没有设置备用存储位置：照样问（默认勾上），并说明读不到；设置了时按勾选做。', bare: true, el: <DrainDialog l={drainable} preview={ready(drainPartly)} fallback={null} policyError="连不上常驻进程" allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-named', group: '存储位置 · 对话框', title: '排空（设置点名了它）', desc: '有副本要求和备用存储位置点名它：说是哪些、怎样会让排空完不成，有去放置策略页的按钮。', bare: true, el: <DrainDialog l={{ ...drainable, namedBy: oldDiskNamed.namedBy }} preview={ready(drainNamed)} fallback={null} allowFallback {...drainOps} /> },
+  { id: 'dlg-drain-empty', group: '存储位置 · 对话框', title: '排空（这里没有副本）', desc: '没有要搬的，一句话说完；不问用不用备用存储位置。', bare: true, el: <DrainDialog l={{ ...oldDiskDrained, desired: 'enabled' }} preview={ready(previewNothing)} fallback="media=ssd" fallbackMatched={[ssd.name]} allowFallback {...drainOps} /> },
   { id: 'dlg-remove', group: '存储位置 · 对话框', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-waiting', group: '存储位置 · 对话框', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
   { id: 'dlg-remove-quarantined', group: '存储位置 · 对话框', title: '移除（还有被隔离的副本）', desc: '已经排空，这里还有检查时隔离的副本：它们不挡移除，对话框先说明有几份，移除时记录丢掉、文件留在存储位置里。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, quarantinedCount: 3 }} onCancel={noop} onConfirm={noop} /> },

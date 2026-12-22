@@ -7,6 +7,7 @@ import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
+import { useLocationPreview } from '../components/useLocationPreview'
 import { useLoad } from '../hooks'
 import { checkEveryText, drainOfflineText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
 import type { Tag } from '../model/tag'
@@ -23,12 +24,29 @@ type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
 type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
-/** 排空前的确认：设置了备用存储位置时，对话框问这次排空可不可以用它，所以先读放置策略。 */
+/** 排空前的确认：先预览。设置了备用存储位置时，对话框问这次排空可不可以用它，所以还要读放置策略。 */
 function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
   const policy = useLoad(getPolicy, [])
+  const [allowFallback, setAllowFallback] = useState(true)
+  const { state, again, stop } = useLocationPreview({ name: l.name, change: 'drain', noFallback: !allowFallback })
   // 读不到放置策略时照样问，对话框里说明读不到。
-  if (policy.data == null && policy.error == null) return null
-  return <DrainDialog l={l} problem={null} fallback={policy.data ? (policy.data.fallbackNamed ? namedText(policy.data.fallbackNamed) : policy.data.fallback) : null} fallbackMatched={policy.data?.fallbackMatched} policyError={policy.error ?? null} onOpenPolicy={() => navigate('policy')} onCancel={onCancel} onConfirm={onConfirm} />
+  if (state == null || (policy.data == null && policy.error == null)) return null
+  return (
+    <DrainDialog
+      l={l}
+      preview={state}
+      onAgain={again}
+      onStop={stop}
+      fallback={policy.data ? (policy.data.fallbackNamed ? namedText(policy.data.fallbackNamed) : policy.data.fallback) : null}
+      fallbackMatched={policy.data?.fallbackMatched}
+      policyError={policy.error ?? null}
+      allowFallback={allowFallback}
+      onFallback={setAllowFallback}
+      onOpenPolicy={() => navigate('policy')}
+      onCancel={onCancel}
+      onConfirm={() => onConfirm(allowFallback)}
+    />
+  )
 }
 
 /** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
@@ -47,8 +65,8 @@ function CheckEveryEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo;
 }
 
 /**
- * 下线、排空、移除、强制移除前的确认。后端给不出涉及哪些文件、会搬到哪里，对话框在那些地方标“未实现”；
- * 给得出的（副本数、唯一副本的字节数、等待回收的文件数）用刚读到的。排空时 onConfirm 收到这次排空可不可以用备用存储位置。
+ * 下线、排空、移除、强制移除前的确认：副本数、唯一副本的字节数、等待回收的文件数用刚读到的。
+ * 下线时后端给不出涉及哪些文件，对话框在那里标“未实现”。排空时 onConfirm 收到这次排空可不可以用备用存储位置。
  */
 function ConfirmDialog({ kind, l, onCancel, onConfirm }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void }) {
   const usage = useLoad(() => getUsage(l.name), [l.name], 2000).data

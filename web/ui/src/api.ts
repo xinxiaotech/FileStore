@@ -59,7 +59,9 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
   let r: Response
   try {
     r = await fetch(path, { ...init, headers: { 'X-Requested-With': 'filestore', ...(init.headers ?? {}) } })
-  } catch {
+  } catch (e) {
+    // 自己中断的，不是断了。
+    if (init.signal?.aborted) throw e
     reportConnection(false)
     throw new Error('连不上常驻进程')
   }
@@ -70,8 +72,8 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
   return camel(body) as T
 }
 
-/** 读接口。 */
-export const get = <T = unknown>(path: string, q?: Query) => request<T>(path + query(q), {})
+/** 读接口；signal 用来中断不再需要的请求。 */
+export const get = <T = unknown>(path: string, q?: Query, signal?: AbortSignal) => request<T>(path + query(q), { signal })
 
 /** 写接口：参数放在查询串里；body 传文件内容，或者整组一起保存的设置（表单编码，URLSearchParams）。 */
 export const post = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body })

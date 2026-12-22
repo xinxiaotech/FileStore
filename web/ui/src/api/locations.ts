@@ -208,15 +208,15 @@ export function tagsProblem(tags: Tag[]): string | null {
   return null
 }
 
+/** 接口里一组标签的写法。先用 tagsProblem 检查过。 */
+export const tagsQuery = (tags: Tag[]) =>
+  tags
+    .filter((t) => t.key.trim())
+    .map((t) => `${t.key.trim()}=${t.value.trim()}`)
+    .join(',')
+
 /** 整体替换一个存储位置的标签。先用 tagsProblem 检查过再调。 */
-export const setLocationTags = (name: string, tags: Tag[]) =>
-  post('/api/location/tags', {
-    name,
-    tags: tags
-      .filter((t) => t.key.trim())
-      .map((t) => `${t.key.trim()}=${t.value.trim()}`)
-      .join(','),
-  })
+export const setLocationTags = (name: string, tags: Tag[]) => post('/api/location/tags', { name, tags: tagsQuery(tags) })
 
 export const renameLocation = (name: string, newName: string) => post('/api/location/rename', { name, new_name: newName })
 
