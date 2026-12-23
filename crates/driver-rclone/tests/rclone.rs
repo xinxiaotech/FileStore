@@ -113,6 +113,7 @@ fn the_rclone_driver_on_a_real_rclone() {
     a_location_that_cannot_be_attached_is_not_created(&here, &dir.path().join("refused"));
     only_one_instance_at_a_time(&here, &there, &dir.path().join("shared"));
     a_remote_that_vanished_is_not_missing_objects(&here, &dir.path().join("vanishing"));
+    a_long_list_of_snapshots_is_read_whole(&here, &dir.path().join("listed"));
 
     // SAFETY: 上面的都做完了，它们的线程已经结束。
     unsafe { std::env::set_var("RCLONE_BWLIMIT", "1M") };
@@ -192,6 +193,22 @@ fn a_remote_that_vanished_is_not_missing_objects(here: &Registry, path: &Path) {
     assert_eq!(s.identity_from_device(), Ok(None));
     std::fs::rename(&away, path).unwrap();
     assert_eq!(s.get(oid(1)).unwrap(), b"x");
+    s.close().unwrap();
+}
+
+/// 列表长了，rclone 的回答里没有长度。
+fn a_long_list_of_snapshots_is_read_whole(here: &Registry, path: &Path) {
+    let s = open(here, path);
+    s.init(ID).unwrap();
+    let mut names: Vec<String> = (0..60).map(|n| format!("some-snapshot-{n:03}")).collect();
+    std::fs::create_dir(path.join("metadata")).unwrap();
+    for n in &names {
+        std::fs::write(path.join("metadata").join(n), b"x").unwrap();
+    }
+    let mut seen = s.list_snapshots().unwrap();
+    seen.sort();
+    names.sort();
+    assert_eq!(seen, names);
     s.close().unwrap();
 }
 

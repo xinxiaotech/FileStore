@@ -183,8 +183,13 @@ impl Rclone {
         })
     }
 
-    /// 发一个请求，返回状态码和内容。
-    fn http(&self, head: &str, body: &[u8], wait: Duration) -> Result<(u16, Vec<u8>), Refuse> {
+    /// 发一个请求，返回状态码、内容和内容确定是不是完整的。
+    fn http(
+        &self,
+        head: &str,
+        body: &[u8],
+        wait: Duration,
+    ) -> Result<(u16, Vec<u8>, bool), Refuse> {
         let lost = |e: std::io::Error| Refuse::transient(format!("和 rclone 的连接断了：{e}"));
         let mut s = match TcpStream::connect(&self.address) {
             Ok(s) => s,
@@ -234,19 +239,20 @@ impl Rclone {
                 length = v.trim().parse::<u64>().ok();
             }
         }
-        // 没有长度就分不清是读完了还是断在半路。
-        let length = length.ok_or_else(|| Refuse::transient("rclone 的回答没有写长度".into()))?;
         let mut out = Vec::new();
-        r.take(length).read_to_end(&mut out).map_err(lost)?;
-        if out.len() as u64 != length {
+        r.take(length.unwrap_or(u64::MAX))
+            .read_to_end(&mut out)
+            .map_err(lost)?;
+        if length.is_some_and(|n| n != out.len() as u64) {
             return Err(Refuse::transient("rclone 的回答断在了半路".into()));
         }
-        Ok((status, out))
+        Ok((status, out, length.is_some()))
     }
 
     /// 调用一个接口。`Ok(None)` 是没有这个文件或目录。
     fn rc(&self, command: &str, input: &Value, wait: Duration) -> Result<Option<Value>, Refuse> {
-        let (status, body) = self.http(
+        // 长一些的列表它不写长度；断在半路的 JSON 看不懂，不会当成完整的。
+        let (status, body, _) = self.http(
             &format!("POST /{command}"),
             input.to_string().as_bytes(),
             wait,
@@ -275,8 +281,12 @@ impl Rclone {
     /// 读出整个文件；没有是 `None`。
     pub fn read(&self, fs: &str, remote: &str) -> Result<Option<Vec<u8>>, Refuse> {
         let path = escape(&format!("[{fs}]/{remote}"));
-        let (status, body) = self.http(&format!("GET /{path}"), &[], SHORT)?;
+        let (status, body, whole) = self.http(&format!("GET /{path}"), &[], SHORT)?;
         if status == 200 {
+            // 没有长度就分不清是读完了还是断在半路。
+            if !whole {
+                return Err(Refuse::transient("rclone 的回答没有写长度".into()));
+            }
             return Ok(Some(body));
         }
         missing_or_error(status, &body)
