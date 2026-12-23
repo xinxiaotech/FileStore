@@ -51,6 +51,8 @@ filestore mount /mnt/filestore       # 挂载成普通目录（挂载点是一�
 filestore fs policy --copies 2       # 每个 object 存两份
 ```
 
+想让局域网里别的电脑、或 k3s 的 Pod 用它的空间，见[经 NFS 共享的教程](docs/guide/nfs.md)。
+
 元数据库的位置可以用 `--db` 或环境变量 `FILESTORE_DB` 指定。`file` 子命令还有 `ls`、`cat`、`mkdir`、`rm`、`mv` 等。
 
 ## 自动挂载与随系统启动
@@ -132,6 +134,8 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 网页界面默认只监听本机地址，没有登录。要让别的机器访问，设置环境变量 `FILESTORE_AUTH=用户名:密码`（HTTP Basic，明文传输，只适合本机或可信网络，或放在加密的代理后面）。
 
 ## 文档
+
+教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)。
 
 设计文档在 [docs/design](docs/design/README.md)，实现状态在 [docs/design/status.md](docs/design/status.md)。给 agent 的工作约定见 [AGENTS.md](AGENTS.md)。
 
