@@ -256,6 +256,41 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     };
     assert_eq!(count("d1"), count("d2"));
     assert!(count("d1") >= 1);
+
+    // 压得动的压着存，关掉之后写的不压；换了设置再挂载，两个都读得出来。
+    let stored = || -> u64 {
+        let mut stack = vec![dir.path().join("d1/object")];
+        let mut n = 0;
+        while let Some(p) = stack.pop() {
+            for e in std::fs::read_dir(p).unwrap() {
+                let m = e.as_ref().unwrap().metadata().unwrap();
+                if m.is_dir() {
+                    stack.push(e.unwrap().path());
+                } else {
+                    n += m.len();
+                }
+            }
+        }
+        n
+    };
+    let before = stored();
+    let child = mount(&db, &mnt);
+    std::fs::write(mnt.join("packed"), &payload).unwrap();
+    unmount(&mnt, child);
+    let packed = stored() - before;
+    assert!(packed > 0 && packed < 100_000, "{packed}");
+    cli(&db, &["fs", "compression", "off"]);
+    let child = mount(&db, &mnt);
+    std::fs::write(mnt.join("plain"), &payload).unwrap();
+    assert_eq!(std::fs::read(mnt.join("packed")).unwrap(), payload);
+    unmount(&mnt, child);
+    assert!(stored() - before - packed >= payload.len() as u64);
+    cli(&db, &["fs", "compression", "--builtin"]);
+    let child = mount(&db, &mnt);
+    for f in ["packed", "plain"] {
+        assert_eq!(std::fs::read(mnt.join(f)).unwrap(), payload);
+    }
+    unmount(&mnt, child);
 }
 
 fn cstr(s: &str) -> std::ffi::CString {

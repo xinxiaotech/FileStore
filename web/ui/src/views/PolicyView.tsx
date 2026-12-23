@@ -282,12 +282,11 @@ export function PolicyView(p: PolicyViewProps) {
                 {p.fsLevel.parts.form == null ? (
                   <div className="stack" style={{ gap: 12 }}>
                     <b>存储形态</b>
-                    <div className="row"><span className="muted">object 最大大小、压缩、加密</span>{todo}</div>
+                    <div className="row"><span className="muted">object 最大大小、加密</span>{todo}</div>
                   </div>
                 ) : (
                   <PartSwitch offText={offText('form')} label="存储形态" on={d.setForm} onChange={(v) => set('setForm', v)}>
                     <SizeField label="object 最大大小" value={d.objectMax} onChange={(v) => set('objectMax', v)} hint="只影响之后新写入的数据。" />
-                    <Check label="压缩" checked={d.compress} onChange={(v) => set('compress', v)} hint={<Pending state="未实现" />} />
                     <Check label="加密" checked={d.encrypt} onChange={(v) => set('encrypt', v)} hint={<Pending state="待设计">密钥管理</Pending>} />
                   </PartSwitch>
                 )}

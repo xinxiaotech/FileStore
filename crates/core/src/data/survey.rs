@@ -90,7 +90,10 @@ impl Survey {
 /// 只看元数据库就数得出来的。被隔离的副本不算副本，另外计数。
 #[derive(Default)]
 struct Tally {
+    /// 有几个，解开之后一共多大。
     objects: Amount,
+    /// 存下的一共多大（一份副本）。
+    stored_bytes: u64,
     /// 有这么多份持久副本的 object 有几个。
     durable: BTreeMap<usize, usize>,
     locations: BTreeMap<LocationId, Occupancy>,
@@ -139,7 +142,9 @@ fn tally(
             let object = ObjectId(id_at(row, 0)?);
             let size = row.get::<_, i64>(1)?.max(0) as u64;
             out.objects.0 += 1;
-            out.objects.1 += row.get::<_, i64>(2)?.max(0) as u64;
+            let content = row.get::<_, i64>(2)?.max(0) as u64;
+            out.objects.1 += content;
+            out.stored_bytes += size;
             let of = replicas.of(object)?;
             for l in &of.quarantined {
                 let o = out.locations.entry(*l).or_default();
@@ -150,6 +155,7 @@ fn tally(
                 let o = out.locations.entry(r.loc).or_default();
                 o.replica_count += 1;
                 o.replica_bytes += size;
+                o.content_bytes += content;
                 if of.counted.len() == 1 {
                     o.only_copy_count += 1;
                     o.only_copy_bytes += size;
@@ -207,6 +213,7 @@ pub(crate) fn overview(meta: &Meta, copies: usize) -> Result<Overview, DataError
     Ok(Overview {
         object_count: t.objects.0 as u64,
         object_bytes: t.objects.1,
+        stored_bytes: t.stored_bytes,
         under_replicated_count: t.durable.range(..copies).map(|(_, n)| *n as u64).sum(),
         cache_only_count: t.cache_only.0 as u64,
         pending_delete_count: t.pending_delete as u64,

@@ -135,7 +135,6 @@ export interface BindingDraft {
   writeTtl: Duration
   setForm: boolean
   objectMax: SizeValue
-  compress: boolean
   encrypt: boolean
   /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空、也没有点名表示不用。 */
   fallback: string

@@ -107,7 +107,10 @@ export interface LocationInfo {
   /** 份数和大小（到期的、挡着排空的也一样）是什么时候数的（毫秒）：副本很多时不是每次都现数。现数的可以不给。 */
   countedAt?: number
   objectCount: number
+  /** 这里的副本占的字节数（压缩之后的）。 */
   bytes: number
+  /** 这些副本压缩之前一共多大。没有时可以不给。 */
+  contentBytes?: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
   uniqueBytes: number
   /** 涉及的文件数；后端还没有时不给。 */

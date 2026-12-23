@@ -142,6 +142,8 @@ interface ApiFile {
   structure: {
     blobId: string
     length: number
+    objectBytes: number
+    storedBytes: number
     tileSize: number
     maxObjectSize: number
     compactSliceThreshold: number
@@ -208,7 +210,7 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
     // 接口只列写过的 tile；没写过的格子在这里补上。
     const tiles: TileInfo[] = Array.from({ length: st.tileCount }, (_, index) => ({ index, sliceCount: 0, readable: 'all', fragmented: false }))
     for (const t of st.tiles) if (t.index < tiles.length) tiles[t.index] = { index: t.index, sliceCount: t.sliceCount, readable: t.readable, fragmented: t.needsCompaction }
-    structure = { blobId: st.blobId, tileSize: st.tileSize, maxObjectSize: st.maxObjectSize, compactAt: st.compactSliceThreshold, tiles }
+    structure = { blobId: st.blobId, tileSize: st.tileSize, maxObjectSize: st.maxObjectSize, objectBytes: st.objectBytes, storedBytes: st.storedBytes, compactAt: st.compactSliceThreshold, tiles }
   }
   return {
     ...base,
@@ -255,7 +257,7 @@ interface ApiTile {
   offset: number
   length: number
   slices: { seq: number; start: number; length: number; objectId: string; objectOffset: number }[]
-  objects: { id: string; size: number; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[]; quarantined: { location: string; reason: 'corrupt' | 'missing'; at: number }[] }[]
+  objects: { id: string; size: number; storedSize: number; codec: string; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[]; quarantined: { location: string; reason: 'corrupt' | 'missing'; at: number }[] }[]
 }
 
 /** 一个 tile 的细节：slice 的叠层、它们指向的 object 和各份副本。 */
@@ -269,6 +271,8 @@ export async function getTile(path: string[], index: number): Promise<TileDetail
     objects: t.objects.map((o) => ({
       id: o.id,
       size: o.size,
+      storedSize: o.storedSize,
+      codec: o.codec,
       checksumAlgo: o.checksumAlgo,
       liveBytes: o.liveBytes,
       replicas: o.replicas.map((x) => ({ location: x.location, status: x.available ? 'online' : 'offline', verifiedAt: x.verifiedAt, check: x.check ?? undefined })),

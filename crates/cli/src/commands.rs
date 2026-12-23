@@ -301,6 +301,25 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             }
             check_cost(&meta, None)?;
         }
+        FsCommand::Compression { value, builtin } => {
+            use filestore_core::compression;
+            let meta = open_meta(db, true)?;
+            let on = match value.as_deref() {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(_) => return Err("只能是 on 或 off".into()),
+                None => None,
+            };
+            if on.is_some() || builtin {
+                compression::set(&meta, on).map_err(|e| e.to_string())?;
+            }
+            let (on, own) = compression::get(&meta).map_err(|e| e.to_string())?;
+            println!(
+                "压缩以后写入的数据：{}{}。已有的数据不动，照样读得出来",
+                if on { "开" } else { "关" },
+                if own { "" } else { "（内置默认）" }
+            );
+        }
         FsCommand::ConfirmWindow { value, builtin } => {
             use filestore_core::confirm_window;
             let meta = open_meta(db, true)?;
@@ -416,14 +435,16 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             )?;
             let o = locations::occupancy(&opened.meta, &name).map_err(|e| e.to_string())?;
             println!(
-                "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}",
+                "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}；这些副本占 {} 字节，压缩前是 {} 字节",
                 o.replica_count,
                 o.only_copy_count,
                 o.only_copy_bytes,
                 o.fallback_replica_count,
                 o.fallback_replica_bytes,
                 o.pending_delete_count,
-                o.quarantined_count
+                o.quarantined_count,
+                o.replica_bytes,
+                o.content_bytes
             );
             let rec = locations::list(&opened.meta)
                 .map_err(|e| e.to_string())?
@@ -1626,9 +1647,9 @@ pub(crate) fn maintain_status(
     .map_err(|e| e.to_string())?;
     writeln!(
         out,
-        "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节\
+        "数据：{} 个 object，{} 字节，存下 {} 字节（压缩之后，一份副本）；可用空间 {free} / {total} 字节\
          （只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
-        v.object_count, v.object_bytes
+        v.object_count, v.object_bytes, v.stored_bytes
     )
     .map_err(|e| e.to_string())?;
     if let Some(w) = exposed_text(meta) {

@@ -326,6 +326,9 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
             ("blob_id", json::string(&s.blob.to_string())),
             // 已经存到存储位置上的长度；还在内存里没刷出的写入不算。
             ("length", s.length.to_string()),
+            // 用到的 object 解开之后和存下的（一份副本）各多大。
+            ("object_bytes", s.object_bytes.to_string()),
+            ("stored_bytes", s.stored_bytes.to_string()),
             ("tile_size", s.tile_size.to_string()),
             ("max_object_size", s.max_object_size.to_string()),
             (
@@ -540,6 +543,8 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
             json::object(&[
                 ("id", json::string(&o.id.to_string())),
                 ("size", o.size.to_string()),
+                ("stored_size", o.stored_size.to_string()),
+                ("codec", json::string(o.codec.name())),
                 ("live_bytes", o.live_bytes.to_string()),
                 ("checksum_algo", json::string("CRC32")),
                 ("replicas", json::array(replicas)),

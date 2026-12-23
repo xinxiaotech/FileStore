@@ -1782,8 +1782,13 @@ fn serve_two_copies(dir: &Path) -> (Server, String) {
 }
 
 fn serve_two_copies_with(dir: &Path, extra: &[&str]) -> (Server, String) {
+    serve_two_copies_of(dir, "1024", extra)
+}
+
+/// 指定 tile 大小。
+fn serve_two_copies_of(dir: &Path, tile: &str, extra: &[&str]) -> (Server, String) {
     let db = dir.join("fs.db");
-    create_fs(&db, &["--tile-size", "1024"]);
+    create_fs(&db, &["--tile-size", tile]);
     for name in ["d1", "d2"] {
         let disk = dir.join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -3521,6 +3526,61 @@ fn snapshots_are_shown_set_and_taken_through_the_web_api() {
     let (code, _) = post("/api/metadata/snapshot/settings?every_builtin=1&keep_builtin=1");
     assert_eq!(code, 200);
     assert!(get().contains("\"every_builtin\":true"));
+}
+
+#[test]
+fn compression_is_a_setting_and_files_tell_how_they_are_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies_of(dir.path(), "1048576", &[]);
+    let get = |target: &str| {
+        let (code, body) = http(&addr, "GET", target, &[], b"");
+        assert_eq!(code, 200, "{target}");
+        String::from_utf8(body).unwrap()
+    };
+    let post = |target: &str| http(&addr, "POST", target, &[X], b"");
+    // 压缩：默认开，压得动的存得少，每个 object 说得出怎么存的；关掉只管之后写的。
+    let compression = "/api/fs/compression";
+    assert!(get(compression).contains("\"on\":true,\"set\":false"));
+    assert_eq!(post("/api/fs/compression?state=1").0, 400);
+    let body = b"compressible ".repeat(1000);
+    let put = |name: &str| {
+        let up = format!("/api/upload?path=/{name}");
+        assert_eq!(http(&addr, "POST", &up, &[X], &body).0, 200);
+        let (code, back) = http(
+            &addr,
+            "GET",
+            &format!("/api/download?path=/{name}"),
+            &[],
+            b"",
+        );
+        assert!(code == 200 && back == body);
+        let of = |api: &str| get(&format!("{api}?path=/{name}&index=0"));
+        (of("/api/file"), of("/api/file/tile"))
+    };
+    let (file, tile) = put("packed");
+    assert!(
+        file.contains("\"object_bytes\":13000,\"stored_bytes\":"),
+        "{file}"
+    );
+    assert!(!file.contains("\"stored_bytes\":13000"), "{file}");
+    assert!(tile.contains("\"codec\":\"zstd\""), "{tile}");
+    assert_eq!(post("/api/fs/compression?state=off").0, 200);
+    let (file, tile) = put("plain");
+    assert!(file.contains("\"stored_bytes\":13000"), "{file}");
+    assert!(tile.contains("\"codec\":\"none\""), "{tile}");
+    assert!(get(compression).contains("\"on\":false,\"set\":true"));
+    assert_eq!(post("/api/fs/compression?builtin=1").0, 200);
+    // 存储位置上的数隔一会儿才重新数。
+    let start = std::time::Instant::now();
+    let usage = loop {
+        let s = get("/api/locations");
+        if s.contains("\"content_bytes\":26000") {
+            break s;
+        }
+        assert!(start.elapsed().as_secs() < 60, "{s}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(!usage.contains("\"replica_bytes\":26000"), "{usage}");
 }
 
 /// 离线的存储位置上的副本确认不了：多余的副本先不删，列在它名下；用户可以不等，只删看过的那一批；

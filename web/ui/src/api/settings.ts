@@ -67,3 +67,14 @@ export const setSnapshotSettings = (v: { every: number | null | 'builtin'; keep:
     ...(v.every === 'builtin' ? { every_builtin: true } : { every: v.every ?? 0 }),
     ...(v.keep === 'builtin' ? { keep_builtin: true } : { keep: v.keep }),
   })
+
+/** 压缩的总开关；set：是用户设的，不是内置默认。 */
+export interface CompressionSetting {
+  on: boolean
+  set: boolean
+  builtin: boolean
+}
+
+export const getCompression = () => get<CompressionSetting>('/api/fs/compression')
+
+export const setCompression = (on: boolean) => post<CompressionSetting>('/api/fs/compression', { state: on ? 'on' : 'off' })

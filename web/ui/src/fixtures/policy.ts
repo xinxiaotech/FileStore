@@ -93,7 +93,6 @@ export const draftRecording: BindingDraft = {
   setForm: false,
   objectMax: { value: 8, unit: 'MiB' },
   fallback: '',
-  compress: false,
   encrypt: false,
 }
 

@@ -2294,6 +2294,53 @@ fn lowering_copies_reads_the_one_to_keep_before_removing_the_other() {
     assert!(show(&["--builtin"]).contains("内置默认"));
 }
 
+#[test]
+fn compression_is_on_until_switched_off_and_what_it_saves_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("d");
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "d", "--driver", "local-dir"];
+    ok(&db, &[&add[..], &["-c", &path]].concat(), None);
+
+    let show = |args: &[&str]| ok(&db, &[&["fs", "compression"], args].concat(), None);
+    assert!(show(&[]).contains("开（内置默认）"), "{}", show(&[]));
+    let text = "一行一行的文字压得动\n".repeat(1000);
+    let write = || {
+        let id = ok(&db, &["blob", "create"], None).trim().to_string();
+        ok(&db, &["blob", "write", &id], Some(text.as_bytes()));
+        assert_eq!(ok(&db, &["blob", "read", &id], None), text);
+        id
+    };
+    let first = write();
+    let usage = || {
+        let out = ok(&db, &["location", "usage", "d"], None);
+        let tail = out.split("这些副本占 ").nth(1).unwrap().to_string();
+        let mut n = tail
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty());
+        let mut next = || n.next().unwrap().parse::<usize>().unwrap();
+        (next(), next())
+    };
+    let (stored, content) = usage();
+    assert!(stored < 2000 && content == text.len(), "{stored} {content}");
+    assert!(show(&["off"]).contains("关。"));
+    write();
+    let (after, content) = usage();
+    assert_eq!((after - stored, content), (text.len(), 2 * text.len()));
+    // 关着也读得出原来压缩的。
+    assert_eq!(ok(&db, &["blob", "read", &first], None), text);
+    assert!(ok(&db, &["maintain", "check"], None).contains("损坏 0"));
+    assert!(
+        !run(&db, &["fs", "compression", "maybe"], None)
+            .status
+            .success()
+    );
+    assert!(show(&["--builtin"]).contains("内置默认"));
+}
+
 /// 元数据库里有全部文件名：新建的、备份和恢复出来的都只有属主能读写；已经有的不改权限，只提醒。
 #[cfg(unix)]
 #[test]

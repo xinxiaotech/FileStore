@@ -37,7 +37,8 @@ function verifiedAt(id: string, salt: number): number | null {
  * 第一个 object 在网盘上有一份被隔离的副本（检查时发现损坏，已在别处补齐）。
  */
 interface Cond { sparse?: boolean; frag?: boolean; lost?: 'some' | 'all'; quarantined?: boolean }
-interface Spec { id: string; size: number; cond: (index: number) => Cond }
+/** ratio：压缩之后是原来的几分之几；不给是压不动。 */
+interface Spec { id: string; size: number; ratio?: number; cond: (index: number) => Cond }
 
 /** 一格的 slice 和 object：先是按 object 上限切开、互不重叠的一排，再叠上若干次小改动。 */
 function buildTile(spec: Spec, index: number): TileDetail {
@@ -56,6 +57,8 @@ function buildTile(spec: Spec, index: number): TileDetail {
     objects.push({
       id,
       size: len,
+      storedSize: Math.round(len * (spec.ratio ?? 1)),
+      codec: spec.ratio ? 'zstd' : 'none',
       checksumAlgo: 'CRC32',
       liveBytes: len,
       replicas: down
@@ -107,10 +110,13 @@ interface ObjectStats { minHave: number; minOnline: number; downCount: number }
 function structureOf(spec: Spec): { structure: BlobStructure; tile: (i: number) => TileDetail; stats: ObjectStats } {
   const n = Math.ceil(spec.size / TILE)
   const stats: ObjectStats = { minHave: Infinity, minOnline: Infinity, downCount: 0 }
+  let [objectBytes, storedBytes] = [0, 0]
   const tiles: TileInfo[] = Array.from({ length: n }, (_, i) => {
     if (spec.cond(i).sparse) return { index: i, sliceCount: 0, readable: 'all', fragmented: false }
     const d = buildTile(spec, i)
     for (const o of d.objects) {
+      objectBytes += o.size
+      storedBytes += o.storedSize
       if (o.liveBytes === 0) continue
       const online = o.replicas.filter((x) => x.status === 'online').length
       stats.minHave = Math.min(stats.minHave, o.replicas.length)
@@ -119,7 +125,7 @@ function structureOf(spec: Spec): { structure: BlobStructure; tile: (i: number) 
     }
     return infoOf(d)
   })
-  return { structure: { blobId: spec.id, tileSize: TILE, maxObjectSize: MAX_OBJECT, compactAt: COMPACT_AT, tiles }, tile: (i) => buildTile(spec, i), stats }
+  return { structure: { blobId: spec.id, tileSize: TILE, maxObjectSize: MAX_OBJECT, objectBytes, storedBytes, compactAt: COMPACT_AT, tiles }, tile: (i) => buildTile(spec, i), stats }
 }
 
 const file = (b: BlobFixture, mtime: number): FileEntry => ({ name: b.detail.name, kind: 'file', size: b.detail.size, mtime, health: b.health })
@@ -130,8 +136,8 @@ const T = Date.UTC(2024, 9, 3)
  * /照片 下的两个是从别的目录移进来的：新文件规则只在创建时生效，所以没有 /照片 给的“重要度=高”。
  * 副本只在外置盘 Seagate-4T 和外置盘 WD-8T（离线）上。放置状态和文件的状态按最差的 object 算。
  */
-function make(name: string, path: string, size: number, cond: Spec['cond']): BlobFixture {
-  const b = structureOf({ id: `blob-${name}`, size, cond })
+function make(name: string, path: string, size: number, cond: Spec['cond'], ratio?: number): BlobFixture {
+  const b = structureOf({ id: `blob-${name}`, size, ratio, cond })
   const { minHave, minOnline, downCount } = b.stats
   const detail: FullDetail = {
     ...detailOk,
@@ -185,7 +191,7 @@ const vm = make('win10.qcow2', '/视频/win10.qcow2', 24 * GiB, (i) =>
   i < 40 ? {}
     : i % 29 === 3 || (i > 200 && i < 214) ? (i % 2 ? { frag: true } : {})
     : i % 7 === 0 ? {}
-    : { sparse: true })
+    : { sparse: true }, 0.6)
 /** 1 TiB：16384 个 tile，超过一屏能一格一个铺开的上限，改按组缩小。 */
 const huge = make('备份-2023.img', '/视频/备份-2023.img', 1024 * GiB, (i) =>
   i > 15000 ? { sparse: true }

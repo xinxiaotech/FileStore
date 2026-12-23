@@ -124,6 +124,12 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                 hint={`删一份副本之前，会先确认别的副本还在、内容没坏：最近核对过的直接算，别的整份读一遍。调长些读得少，但刚坏的可能发现不了；填 0 表示每次都重读，网盘上要花流量和时间。默认 1 天，最长 ${CONFIRM_MAX_DAYS} 天。`}
               />
               {!windowOk && <Note kind="bad">{`要填 0 到 ${CONFIRM_MAX_DAYS} 天。`}</Note>}
+              <Check
+                label="压缩以后写入的数据"
+                checked={f.compression}
+                onChange={(v) => onDefaults({ ...f, compression: v })}
+                hint="写入时先试着压，省得下八分之一以上才压着存；照片、视频这样压不动的原样存。压得动的数据写的时候会多用一些处理器。已有的数据不动，开或关都照样读得出来。默认开。"
+              />
               {f.offlineThreshold ? (
                 <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint={<>两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。<Pending state="待决定">阈值，以及是否让用户设置</Pending></>} />
               ) : (
@@ -143,7 +149,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
           </Card>
           ) : (
           <Card title="文件系统级设置" right={todo}>
-            <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知；还有删副本前的核对。</span>
+            <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知；还有删副本前的核对和压缩。</span>
           </Card>
           )}
           <Card title="危险操作">

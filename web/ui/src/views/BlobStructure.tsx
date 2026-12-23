@@ -258,6 +258,7 @@ function TilePanel({ t, compactAt, now, by }: { t: TileDetail; compactAt: number
                   <dt>slice 范围</dt><dd>tile 内 {size(slice.start)} 起，长 {size(slice.length)}</dd>
                   <dt>object 范围</dt><dd>object 内 {size(slice.objectOffset)} 起</dd>
                   <dt>object 大小</dt><dd>{size(obj.size)}</dd>
+                  <dt>存下的大小</dt><dd>{size(obj.storedSize)}（{obj.codec === 'none' ? '原样存的' : `${obj.codec} 压缩过`}）</dd>
                   <dt>仍在用</dt><dd>{size(obj.liveBytes)}（{Math.round((obj.liveBytes / obj.size) * 100)}%）</dd>
                   <dt>校验和</dt><dd>{obj.checksumAlgo}</dd>
                 </dl>

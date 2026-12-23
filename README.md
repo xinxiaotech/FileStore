@@ -12,7 +12,7 @@
 - 访问方式：命令行、网页界面、WebDAV（需要时开启），以及挂载成普通目录（Linux、macOS 用 FUSE，Windows 用 WinFsp）。
 - 一个常驻进程可以同时提供网页界面和多个挂载（不同子树挂到不同目录）。
 
-还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如压缩和加密。
+还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如加密。
 
 ## 构建
 
