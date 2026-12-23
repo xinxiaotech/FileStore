@@ -15,6 +15,7 @@ mod extents;
 pub(crate) mod forecast;
 mod inspect;
 mod memory;
+mod pending;
 mod quarantine;
 mod reconcile;
 mod refind;
@@ -60,6 +61,7 @@ pub use inspect::{
     BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
+pub use pending::PendingDeletes;
 pub use quarantine::{
     QuarantineDeleted, QuarantineList, QuarantineReason, QuarantineSelection, QuarantineTotals,
     QuarantinedAt, QuarantinedCopy, Refill,

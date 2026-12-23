@@ -37,6 +37,8 @@ export interface Status {
   tileSize: number | null
   /** 元数据库的结构版本。 */
   schemaVersion: number
+  /** 不再用的旧数据留多久才删（毫秒）。 */
+  gcGrace: number
   /** 上次备份元数据库的时间（毫秒）和备份到的文件；没有备份过时都是 null。 */
   backup: { last: number | null; target: string | null }
   /** 元数据库快照的间隔（毫秒，0 是不定期做）和最近一次成功的时间；读不出时是 null。 */

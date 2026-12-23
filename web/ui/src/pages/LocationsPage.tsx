@@ -7,6 +7,7 @@ import { getPolicy } from '../api/policy'
 import { getWaiting } from '../api/waiting'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
+import { DeleteNow } from '../components/DeleteNow'
 import { DropWaiting } from '../components/DropWaiting'
 import { EnableLocation } from '../components/EnableLocation'
 import { notImplemented } from '../components/notImplemented'
@@ -190,13 +191,14 @@ function useSpeedTests() {
 
 /** 存储位置页：列表和选中那个的详情，各个操作接到接口上；后端还没有的操作弹“未实现”的说明。 */
 export function LocationsPage({ selectedId }: { selectedId?: string }) {
-  const { locations, now, notify, reload } = useApp()
+  const { status, locations, now, notify, reload } = useApp()
   // 从别的页面点“添加存储位置”过来的：一进来就打开添加。
   const [open, setOpen] = useState<Open | null>(() => (takeIntent('add-location') ? { kind: 'add' } : null))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const waiting = useLoad(getWaiting, [], 10_000)
   const [dropping, setDropping] = useState<WaitingAt>()
+  const [deletingNow, setDeletingNow] = useState<LocationInfo>()
   const speedTest = useSpeedTests()
 
   const show = (o: Open | null) => {
@@ -413,9 +415,13 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         onAdd={() => show({ kind: 'add' })}
         onOpenRequirement={() => navigate('policy')}
         onOpenPolicy={() => navigate('policy')}
+        graceMs={status.gcGrace}
+        held={status.recoveryHold != null}
+        onDeleteNow={setDeletingNow}
         waiting={waiting.data?.locations}
         onDropWaiting={setDropping}
       />
+      {deletingNow?.pendingDelete && <DeleteNow location={deletingNow.name} count={deletingNow.pendingDelete.count} onClose={() => setDeletingNow(undefined)} />}
       {dropping && (
         <DropWaiting
           w={dropping}

@@ -12,7 +12,7 @@ function TasksStory({ data, busy, queuedActions }: { data: TasksData; busy?: Mai
   const [last, setLast] = useState('')
   return (
     <Framed active="tasks" badges={(data.check?.lostObjects ?? 0) > 0 || data.repairPaused.length > 0 || (data.quarantined?.length ?? 0) > 0 ? { tasks: 1 } : {}} last={last}>
-      <TasksView data={data} now={NOW} busy={busy} queuedActions={queuedActions} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onMaintain={(w) => setLast(w)} onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)} onDeleteQuarantined={(w) => setLast(w === 'all' ? '删除全部被隔离的副本（先弹出确认）' : `删除被隔离的副本 ${w.length} 份（先弹出确认）：${w.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onLiftHold={() => setLast('解除恢复保护（先弹出确认）')} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} onSetPeriodic={() => setLast('设置定期检查')} />
+      <TasksView data={data} now={NOW} busy={busy} queuedActions={queuedActions} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onDeleteNow={() => setLast('现在就全部删')} onMaintain={(w) => setLast(w)} onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)} onDeleteQuarantined={(w) => setLast(w === 'all' ? '删除全部被隔离的副本（先弹出确认）' : `删除被隔离的副本 ${w.length} 份（先弹出确认）：${w.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onLiftHold={() => setLast('解除恢复保护（先弹出确认）')} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} onSetPeriodic={() => setLast('设置定期检查')} />
     </Framed>
   )
 }

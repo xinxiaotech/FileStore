@@ -1,5 +1,6 @@
 import { shortSpan, size } from '../format'
 import type { Clause } from './policy'
+import type { PendingDelete } from './pendingDelete'
 import type { SpeedTestInfo } from './speedTest'
 import type { Reserve } from './units'
 
@@ -120,6 +121,8 @@ export interface LocationInfo {
   uniqueFileCount?: number
   /** 这里被隔离的副本数（检查时发现损坏或丢失的，不算副本，不在 objectCount 里）；不挡移除，移除时记录一并丢掉。没有时可以不给。 */
   quarantinedCount?: number
+  /** 这里等着删除的旧数据（删掉的文件、搬走的副本）：过了宽限期才删，删之前还占着空间，也还不能移除这个存储位置。没有时不给。 */
+  pendingDelete?: PendingDelete
   /** 这里的备用副本（凑不够保底份数时临时放在这里的副本）的份数和字节数；它们也算在 objectCount 和 bytes 里。没有时可以不给。 */
   fallbackReplicaCount?: number
   fallbackReplicaBytes?: number
@@ -257,7 +260,9 @@ function writeBlockReason(l: LocationInfo): string | null {
       if (drainDone(l)) {
         return l.namedBy?.length
           ? `已经排空，这里没有副本了。还有设置点名它（${l.namedBy.join('、')}），到放置策略页改掉它们之后可以移除。`
-          : '已经排空，这里没有副本了，可以移除。'
+          : l.pendingDelete
+            ? `已经排空，这里没有副本了。还有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等着删除，删完之后可以移除。`
+            : '已经排空，这里没有副本了，可以移除。'
       }
   }
   // 现在访问不到的，读和写都不行：先说为什么、怎样恢复，再说恢复之后仍然是只读或排空。

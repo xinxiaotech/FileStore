@@ -21,6 +21,7 @@ export function OverviewPage() {
   const tasks = useLoad(getTasks, [], 5000).data
   const short = useLoad(getWaiting, [], 10_000).data?.short ?? []
 
+  const pendingCount = locations.reduce((n, l) => n + (l.pendingDelete?.count ?? 0), 0)
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const confirming = locations.filter((l) => l.observed === 'confirming').length
   const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now), ...policyAttention(status)]
@@ -69,7 +70,7 @@ export function OverviewPage() {
     tasks: [
       { label: '调和', value: tasks ? taskStateText(tasks, 'reconcile', now) : '' },
       { label: '整理', value: tasks ? (tasks.running.some((t) => t.task === 'compact') ? taskStateText(tasks, 'compact', now) : '刷出之后顺带做') : '' },
-      { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (tasks.pendingDeleteCount > 0 ? `，待删 ${tasks.pendingDeleteCount.toLocaleString()} 项` : '') : '' },
+      { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (pendingCount > 0 ? `，${pendingCount.toLocaleString()} 份旧数据等待删除` : '') : '' },
       { label: '上次检查', value: lastCheckText(status.lastCheck, now) },
     ],
     metadata: {

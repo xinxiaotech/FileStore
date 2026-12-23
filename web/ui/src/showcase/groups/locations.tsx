@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { daemonNoWebdav } from '../../fixtures/shell'
-import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, sameDisk, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
+import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDeleting, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, sameDisk, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
 import { ACTION_LABEL, type LocationInfo } from '../../model/location'
 import { waitingUsb } from '../../fixtures/waiting'
 import type { WaitingAt } from '../../model/waiting'
@@ -24,6 +24,8 @@ function LocationsStory({ locations, waiting, first, badges = { locations: 3, ta
         onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
         onOpenPolicy={() => setLast('到放置策略页')}
         waiting={waiting}
+        graceMs={5 * 60_000}
+        onDeleteNow={(l) => setLast(`现在就删：${l.name}`)}
         onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)}
       />
     </Framed>
@@ -55,6 +57,7 @@ export default {
     { id: 'loc-draining-unplaced', title: '排空中（预期位置放不下）', desc: '要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T：能搬的都搬走了，剩下的 1,870 份留在这里，保底份数不缺它们，不放到备用存储位置；进度下面说明原因和怎样让排空接着进行。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskUnplaced : l))} first={oldDisk.id} /> },
     { id: 'loc-draining-named', title: '排空中（设置点名了它）', desc: '第 3 条绑定的预期位置只点名了这块盘：剩下的副本没有别的地方可放，说明是哪个设置、改掉它排空才能完成，有去放置策略页的按钮，不让人以为只能强制移除。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskNamed : l))} first={oldDisk.id} /> },
     { id: 'loc-draining-waiting', title: '排空中（等别的存储位置上线）', desc: '别处的份数够了，但其中一份在离线的 WD-8T 上：它上线之前这里的 1,870 份先留着，进度里说在等哪个存储位置。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskWaiting : l))} first={oldDisk.id} /> },
+    { id: 'loc-drained-deleting', title: '排空完成，旧数据还没删', desc: '搬走的副本还在宽限期里，空间没有腾出来：写明多少、最早什么时候删，可以选现在就删；删完才能移除。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDeleting : l))} first={oldDisk.id} /> },
     { id: 'loc-drained', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
     { id: 'loc-drained-named', title: '排空完成（还被点名）', desc: '这里没有副本了，但还有设置点名它，不能普通移除：先说要改掉哪些。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? { ...oldDiskDrained, namedBy: oldDiskNamed.namedBy } : l))} first={oldDisk.id} /> },
     { id: 'loc-fallback', title: '上面有备用副本', desc: '设置了备用存储位置 media=ssd，外置盘 WD-8T 离线这 3 天写入的第二份临时放在内置 SSD 上：详情里写出份数和大小，预期位置补上之后淘汰。没有备用副本的存储位置不显示这一项。', el: <LocationsStory locations={withFallback} first={ssdFallback.id} /> },

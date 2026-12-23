@@ -1,5 +1,6 @@
 import { ApiError, get, post } from '../api'
 import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
+import type { PendingDelete } from '../model/pendingDelete'
 import type { SpeedTestInfo } from '../model/speedTest'
 import type { Submitted } from './tasks'
 import type { Tag } from '../model/tag'
@@ -58,6 +59,8 @@ export interface ApiLocation {
   onlyCopyCount: number
   onlyCopyBytes: number
   pendingDeleteCount: number
+  /** 这里等着删除的旧数据（不含进行中的写入的登记）；没有是 null。 */
+  pendingDelete: PendingDelete | null
   /** 这里被隔离的副本数；它们不算在 replicaCount 里。 */
   quarantinedCount: number
   /** 这里的备用副本的份数和字节数；它们也算在 replicaCount、replicaBytes 里。 */
@@ -168,6 +171,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     bytes: l.replicaBytes,
     contentBytes: l.contentBytes,
     uniqueBytes: l.onlyCopyBytes,
+    pendingDelete: l.pendingDelete ?? undefined,
     quarantinedCount: l.quarantinedCount,
     fallbackReplicaCount: l.fallbackReplicaCount,
     fallbackReplicaBytes: l.fallbackReplicaBytes,

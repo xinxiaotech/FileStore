@@ -48,7 +48,7 @@ export const overviewBusy: OverviewData = {
   tasks: [
     { label: '调和', value: '复制中 · 剩 263 个 object 1.8 GiB' },
     { label: '整理', value: '刷出之后顺带做' },
-    { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
+    { label: '回收', value: '空闲 · 下次约 1 分钟后，2,938 份旧数据等待删除' },
     { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份接入不上' },
   ],
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 24 * 3600_000 }, integrity: '通过' },
@@ -92,7 +92,7 @@ export const overviewCalm: OverviewData = {
   tasks: [
     { label: '调和', value: '空闲 · 下次约 4 分钟后' },
     { label: '整理', value: '刷出之后顺带做' },
-    { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
+    { label: '回收', value: '空闲 · 下次约 1 分钟后，2,938 份旧数据等待删除' },
     { label: '上次检查', value: '2 天前 · 全部通过' },
   ],
   metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 3600_000 } },

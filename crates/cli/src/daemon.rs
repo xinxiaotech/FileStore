@@ -122,6 +122,11 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
             | MaintainCommand::Tasks
             | MaintainCommand::Waiting
             | MaintainCommand::DropWaiting { confirm: None, .. }
+            | MaintainCommand::Reclaim {
+                now: true,
+                yes: false,
+                ..
+            }
             | MaintainCommand::LiftRecoveryHold { .. },
         ) => false,
         Command::Maintain(_) => true,
@@ -627,7 +632,7 @@ pub(crate) fn start_daemon(
                     Command::Maintain(
                         c @ (MaintainCommand::Check { wait }
                         | MaintainCommand::Reconcile { wait }
-                        | MaintainCommand::Reclaim { wait }
+                        | MaintainCommand::Reclaim { wait, .. }
                         | MaintainCommand::Compact { wait }),
                     ) => {
                         use filestore_core::tasks::Kind;
@@ -637,6 +642,22 @@ pub(crate) fn start_daemon(
                             MaintainCommand::Compact { .. } => Kind::Compact,
                             _ => Kind::Reclaim,
                         };
+                        if let MaintainCommand::Reclaim {
+                            now: true,
+                            location,
+                            yes,
+                            ..
+                        } = &c
+                            && !crate::commands::end_grace(
+                                &layer,
+                                &meta,
+                                location.as_deref(),
+                                *yes,
+                                io.out,
+                            )?
+                        {
+                            return Ok(());
+                        }
                         crate::commands::run_in_daemon(
                             &tasks,
                             &layer,

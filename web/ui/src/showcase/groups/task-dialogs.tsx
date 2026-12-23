@@ -1,6 +1,7 @@
 import { tasksBusy, tasksLoss } from '../../fixtures/tasks'
 import { summarize } from '../../model/tasks'
-import { DeleteQuarantinedDialog, PeriodicCheckDialog, ShortenGraceDialog, TaskLimitDialog } from '../../views/TasksView'
+import { DeleteQuarantinedDialog, PeriodicCheckDialog, TaskLimitDialog } from '../../views/TasksView'
+import { DeleteNowDialog } from '../../views/PendingDelete'
 import { waitingTogether, waitingUsb } from '../../fixtures/waiting'
 import { DropWaitingDialog } from '../../views/WaitingView'
 import type { StoryGroup } from '../groups'
@@ -18,6 +19,7 @@ export default {
     { id: 'dlg-delete-quarantined', title: '删除被隔离的副本', desc: '任务页里选中被隔离的副本后点删除。说明删了找不回来；丢失的副本只删记录，删后放回不会自动认回；只能补在原处的会在删除后补一份。', bare: true, el: <DeleteQuarantinedDialog summary={summarize(tasksBusy.quarantined.concat(tasksLoss.quarantined.slice(2)))} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-drop-waiting', title: '不等存储位置上线，直接删', desc: '两类分别勾选，默认只勾到期的缓存副本；删完后多少文件只剩那个存储位置上的副本，随勾选变；已经坏了的引导去移除它。', bare: true, el: <DropWaitingDialog w={waitingUsb} onCancel={noop} onConfirm={noop} onForceRemove={noop} /> },
     { id: 'dlg-drop-waiting-changed', title: '不等了：这期间变了', desc: '确认时等着的已经不是看到的那一批：什么都不删，换成现在的请用户重新看。没有的那一类不能勾。', bare: true, el: <DropWaitingDialog w={waitingTogether} error="这期间等着的副本变了，什么都没有删。上面已经换成现在的，请重新看过再决定。" onCancel={noop} onConfirm={noop} onForceRemove={noop} /> },
-    { id: 'dlg-shorten-grace', title: '用更短的宽限期回收', desc: '必须显式确认，并说明正在读取的文件会读失败；只对这一次生效。', bare: true, el: <ShortenGraceDialog graceMinutes={5} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-delete-now', title: '现在就删旧数据', desc: '不等宽限期：说清正在读它们的程序可能读到错误，和不影响什么。', bare: true, el: <DeleteNowDialog location="旧盘 sdb1" count={7_420} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-delete-now-failed', title: '现在就删：没能开始', desc: '原因留在对话框里。', bare: true, el: <DeleteNowDialog count={2_926} error="没能开始：恢复保护期间不删除任何文件：检查做完、保护解除之后再删" onCancel={noop} onConfirm={noop} /> },
   ],
 } satisfies StoryGroup

@@ -86,6 +86,8 @@
 | 整理 | compact | 把 tile 里零碎、被遮住的 slice 重写成新 object |
 | 回收 | reclaim | 物理删除到期的待删除记录对应的文件 |
 | 淘汰 | evict | 去掉到期的缓存副本的记录（所在的存储位置触到保留空间时没到期的也去掉），文件交给回收 |
+| 等待删除的旧数据 | `PendingDeletes`，字段 `pending_delete`（`count`、`bytes`、`unsized_count`、`first_due_at`、`last_due_at`） | 待删除表里要删的文件（不含进行中的写入和复制的登记），过了宽限期由回收删掉 |
+| 现在就删 | `end_grace_now`，接口 `/api/reclaim/now`，命令行 `maintain reclaim --now` | 不等宽限期，把等着删除的都算到期，接着回收一次 |
 | 删副本前的核对 | 模块 `data/confirm` | 还在用的 object 的一份副本被删之前，把剩下的副本读出来核对，确认完好的够保底份数才删 |
 | 确认有效期 | `confirm_window`（`param` 表的键，毫秒数；接口里同名）；命令 `fs confirm-window` | 最近这么久之内核对过的副本，删别的副本之前不再重读；0 是每次都重读 |
 | 等待确认（的副本） | waiting，`Waits`，`WaitingAt`，模块 `data/waits`，命令 `maintain waiting` | 该删、但剩下的副本现在确认不了的副本，按在等哪个离线的存储位置上线汇总 |

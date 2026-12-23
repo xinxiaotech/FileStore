@@ -6,6 +6,7 @@ import { Overlay } from '../components/Overlay'
 import { rulesOfDir } from '../api/rules'
 import type { DeleteTarget, DownloadProblem, MovePicker } from '../model/fileOps'
 import type { FileTag } from '../model/files'
+import { shortSpan } from '../format'
 import { navigate } from '../route'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, MoveDialog, RenameDialog } from '../views/FileDialogs'
 import { EditFileTagsDialog } from '../views/FileTagDialogs'
@@ -35,7 +36,7 @@ type Op =
  * dir 是这些文件所在的目录，entries 是它里面的各项（查重名、作移动的起点用）。
  */
 export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (c: FileChange) => void }): { act: (action: FileAction, name?: string) => void; dialogs: ReactNode } {
-  const { notify } = useApp()
+  const { notify, status } = useApp()
   const [op, setOp] = useState<Op>()
   /** 一个请求还没回来时，不再发第二个（连点两下“删除”）。 */
   const busy = useRef(false)
@@ -176,7 +177,7 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
   } else if (op?.kind === 'delete') {
     const name = op.entry.name
     const recursive = op.target.kind === 'dir' && !op.target.empty
-    dialog = <DeleteDialog t={op.target} onCancel={close} onConfirm={() => submit(remove([...o.dir, name], recursive), `已删除“${name}”。`, '删除失败', { kind: 'delete', name })} />
+    dialog = <DeleteDialog t={op.target} onCancel={close} onConfirm={() => submit(remove([...o.dir, name], recursive), `已删除“${name}”。占用的空间约 ${shortSpan(status.gcGrace)}后腾出来，在任务页看得到。`, '删除失败', { kind: 'delete', name })} />
   } else if (op?.kind === 'tags') {
     const name = op.entry.name
     dialog = (

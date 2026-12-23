@@ -1,4 +1,5 @@
 import type { LocationInfo } from '../model/location'
+import type { PendingDelete } from '../model/pendingDelete'
 import type { SpeedResult, SpeedTestInfo } from '../model/speedTest'
 import { matchedRequirements } from './requirements'
 
@@ -210,6 +211,12 @@ export const oldDiskWaiting: LocationInfo = {
 }
 
 /** 排空完成的旧盘：没有副本了，可以移除。 */
+const draining: PendingDelete = { count: 7_420, bytes: 53 * GiB, unsizedCount: 0, firstDueAt: NOW + 3 * 60_000, lastDueAt: NOW + 5 * 60_000 }
+
+/** 刚排空完的旧盘：搬走的副本还没有真正删除。 */
+export const oldDiskDeleting: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, free: 427 * GiB, pendingDelete: draining }
+
+/** 删完了，可以移除。 */
 export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, uniqueBytes: 0, uniqueFileCount: 0, free: 480 * GiB }
 
 export const fresh: LocationInfo = {

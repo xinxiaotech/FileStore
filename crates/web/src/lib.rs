@@ -832,6 +832,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/tasks" => tasks_api::list(svc),
         "/api/tasks/start" => tasks_api::start(svc, req),
+        "/api/reclaim/now" => tasks_api::delete_now(svc, req),
         "/api/tasks/cancel" => tasks_api::cancel(svc, req),
         "/api/tasks/pause" => tasks_api::pause(svc, req),
         "/api/tasks/pause-all" => tasks_api::pause_all(svc, req),
@@ -1015,6 +1016,8 @@ fn status(svc: &Services) -> Response {
                 "schema_version",
                 filestore_core::meta::SCHEMA_VERSION.to_string(),
             ),
+            // 不再用的数据留多久才删（毫秒）。
+            ("gc_grace", svc.layer.gc_grace().as_millis().to_string()),
             ("backup", admin_api::backup_json(svc)),
             ("snapshot", snapshot_api::brief_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
@@ -1058,6 +1061,17 @@ fn status(svc: &Services) -> Response {
     )
 }
 
+/// 等着删除的文件：份数，说得出大小的一共多大、说不出的有几份，最早和最晚什么时候可以删。
+fn pending_json(p: &filestore_core::data::PendingDeletes) -> String {
+    json::object(&[
+        ("count", p.count.to_string()),
+        ("bytes", p.bytes.to_string()),
+        ("unsized_count", p.unsized_count.to_string()),
+        ("first_due_at", p.first_due_ms.to_string()),
+        ("last_due_at", p.last_due_ms.to_string()),
+    ])
+}
+
 fn strings(list: &[String]) -> String {
     json::array(list.iter().map(|s| json::string(s)).collect())
 }
@@ -1072,6 +1086,7 @@ fn uncounted() -> (u16, String) {
 
 fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
     let survey = counts::survey(svc, false).ok_or_else(uncounted)?;
+    let pending = counts::pending(svc).ok_or_else(uncounted)?;
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
@@ -1250,6 +1265,11 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             ("content_bytes", occ.content_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),
             ("only_copy_bytes", occ.only_copy_bytes.to_string()),
+            // 等着删除的文件；没有是 null。上面的份数含进行中的写入的登记，这里不含。
+            (
+                "pending_delete",
+                pending.value.get(&r.id).map_or("null".into(), pending_json),
+            ),
             ("pending_delete_count", occ.pending_delete_count.to_string()),
             ("quarantined_count", occ.quarantined_count.to_string()),
             (

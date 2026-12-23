@@ -40,10 +40,13 @@ export function WaitingDetail({ w, onDrop }: { w: WaitingAt; onDrop: () => void 
   )
 }
 
+/** 任务页上这张卡片的 id，别处链到它。 */
+export const WAITING_CARD = 'waiting-card'
+
 /** 任务页的卡片：每个在等的存储位置一段。 */
 export function WaitingCard({ waiting, onDrop }: { waiting: WaitingAt[]; onDrop: (w: WaitingAt) => void }) {
   return (
-    <Card title="等存储位置上线才能删的副本">
+    <div id={WAITING_CARD}><Card title="等存储位置上线才能删的副本">
       <div className="stack" style={{ gap: 16 }}>
         <span className="muted">{`${WHY}下面这些要等存储位置上线才能确认，上线之后会自动删除，不用管它们。`}</span>
         {waiting.map((w) => (
@@ -53,7 +56,7 @@ export function WaitingCard({ waiting, onDrop }: { waiting: WaitingAt[]; onDrop:
           </section>
         ))}
       </div>
-    </Card>
+    </Card></div>
   )
 }
 

@@ -19,6 +19,7 @@ import { reserveText } from '../model/units'
 import { clauseText } from './clause'
 import type { WaitingAt } from '../model/waiting'
 import { DesiredChip, ObservedChips } from './LocationChips'
+import { PendingHere } from './PendingDelete'
 import { SpaceUse, spaceNote } from './SpaceUse'
 import { SpeedTestSection } from './SpeedTest'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
@@ -48,6 +49,11 @@ export interface LocationsViewProps {
   onOpenRequirement: (name: string) => void
   /** 到放置策略页，改掉点名它的设置。 */
   onOpenPolicy: () => void
+  /** 宽限期（毫秒），和是不是在恢复保护期间（不删除任何文件）。 */
+  graceMs: number
+  held?: boolean
+  /** 不等宽限期，现在就删这个存储位置上等着删除的旧数据（对话框由调用方弹出）。 */
+  onDeleteNow: (l: LocationInfo) => void
   /** 等存储位置上线才能删的副本；没有时是空的。 */
   waiting?: WaitingAt[]
   /** 不等了，直接删（对话框由调用方弹出）。 */
@@ -100,6 +106,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td><ObservedChips l={l} now={p.now} /></td>
                       <td>
                         <SpaceUse l={l} />
+                        {l.pendingDelete && <div className="muted" style={{ marginTop: 4 }}>{`另有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等待删除`}</div>}
                       </td>
                       <td>{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
                     </tr>
@@ -109,14 +116,14 @@ export function LocationsView(p: LocationsViewProps) {
             </div>
             {ago && <p className="muted" style={{ margin: '10px 0 0' }}>{`副本很多，份数和大小隔一会儿才重新数一次：现在显示的是 ${ago}的。`}</p>}
           </Card>
-          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDropWaiting={p.onDropWaiting} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
+          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDropWaiting={p.onDropWaiting} graceMs={p.graceMs} held={p.held} onDeleteNow={p.onDeleteNow} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDropWaiting }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDropWaiting'>) {
+function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDropWaiting, graceMs, held, onDeleteNow }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDropWaiting' | 'graceMs' | 'held' | 'onDeleteNow'>) {
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
   const ago = countedAgo(l.countedAt, now)
@@ -182,6 +189,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
               {`${l.objectCount.toLocaleString()} 个 object`}{saved && `，${saved}`}{ago && `（${ago}数的）`}。{spaceNote(l)}
             </div>
           </div>
+          {l.pendingDelete && <PendingHere pending={l.pendingDelete} offline={l.observed === 'offline'} graceMs={graceMs} held={held ?? false} now={now} onDeleteNow={() => onDeleteNow(l)} />}
           {l.progress && (
             <div>
               <div className="label">进度</div>
@@ -203,7 +211,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
               <button
                 key={a}
                 type="button"
-                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l) && !l.namedBy?.length) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
+                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l) && !l.namedBy?.length && !l.pendingDelete) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
                 onClick={() => onAction(a, l)}
               >
                 {ACTION_LABEL[a]}

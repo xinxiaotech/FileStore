@@ -495,7 +495,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       )}
       {(p.pendingDeleteCount ?? 0) > 0 && (
         <Note kind="warn">
-          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 个已经不用的旧文件等着回收（过了宽限期才真正删除，一般几分钟）。回收完这里会自动更新，到时再移除。
+          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 个已经不用的旧文件等着回收（过了宽限期才真正删除，一般几分钟）。删完这里会自动更新，到时再移除；不想等，关掉这个对话框，在详情里点“现在就删…”。
         </Note>
       )}
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
