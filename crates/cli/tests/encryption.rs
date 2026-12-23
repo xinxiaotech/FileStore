@@ -84,8 +84,12 @@ impl Rig {
     }
 
     fn start(&mut self) {
+        self.start_at("127.0.0.1:0");
+    }
+
+    fn start_at(&mut self, listen: &str) {
         let mut child = self
-            .command(&["serve", "--listen", "127.0.0.1:0"])
+            .command(&["serve", "--listen", listen])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -212,8 +216,10 @@ impl Rig {
             .flat_map(|l| l.split('-').map(str::to_string))
             .collect();
         assert_eq!(groups.len(), 14, "{text}");
-        let (a, b) = (format!("3={}", groups[2]), format!("11={}", groups[10]));
-        self.ok(&["key", "confirm", &a, &b]);
+        // 从标准输入给：写在参数里会留在进程列表和 shell 的历史里。
+        let typed = format!("3={}\n11={}\n", groups[2], groups[10]);
+        let (ok, e) = self.with_input(&["key", "confirm"], typed.as_bytes());
+        assert!(ok, "{e}");
         groups
     }
 
@@ -377,8 +383,10 @@ fn a_running_service_switches_encryption_and_keys_while_files_stay_readable() {
     );
     r.put("/new", content(9).as_bytes());
     r.ok(&["maintain", "rewrite"]);
-    let s = r.ok(&["key", "status"]);
-    assert!(s.contains("a：加密\n"), "{s}");
+    // 没有加密的旧快照随后也换掉。
+    r.wait_for("数据和快照都换过来", || {
+        r.ok(&["key", "status"]).contains("a：加密\n")
+    });
     for i in 0..5 {
         assert_eq!(r.cat(&format!("/{i}")), content(i));
     }
@@ -398,7 +406,13 @@ fn a_running_service_switches_encryption_and_keys_while_files_stay_readable() {
     let second = r.back_up_master(&["--new"]);
     assert_ne!(second, master);
     let said = r.ok(&["key", "change"]);
-    assert!(said.contains("旧主密钥的备份可以不要了"), "{said}");
+    assert!(
+        said.contains("还要用它打开") && said.contains("a：上面的元数据库快照"),
+        "{said}"
+    );
+    r.wait_for("旧主密钥没有用了", || {
+        !r.ok(&["key", "status"]).contains("别扔")
+    });
     r.kill();
     std::fs::rename(r.at("config"), r.at("config-gone")).unwrap();
     r.start();
@@ -413,7 +427,11 @@ fn a_running_service_switches_encryption_and_keys_while_files_stay_readable() {
     std::fs::remove_dir_all(r.at("config-gone")).unwrap();
     r.assert_nothing_leaked(&[&master, &second]);
 
-    r.ok(&["location", "encrypt", "a", "off"]);
+    // 最后一个加密的：快照之后也不加密，要明说才停用。
+    let e = r.fails(&["location", "encrypt", "a", "off"]);
+    assert!(e.contains("快照") && e.contains("--yes"), "{e}");
+    assert!(r.ok(&["key", "status"]).contains("a：加密"));
+    r.ok(&["location", "encrypt", "a", "off", "--yes"]);
     r.ok(&["maintain", "rewrite"]);
     assert_eq!(r.cat("/new"), content(9));
 }
@@ -429,10 +447,12 @@ fn backups_are_encrypted_unless_asked_and_need_the_master_key() {
         .filter(|l| l.split('-').count() == 7)
         .flat_map(|l| l.split('-'))
         .collect();
-    let (a, b) = (format!("1={}", groups[0]), format!("13={}", groups[12]));
     // 输错了不算确认过。
-    r.fails(&["key", "confirm", "1=AAAAA", &b]);
-    r.ok(&["key", "confirm", &a, &b]);
+    let confirm = |first: &str| {
+        let typed = format!("1={first}\n13={}\n", groups[12]);
+        r.with_input(&["key", "confirm"], typed.as_bytes()).0
+    };
+    assert!(!confirm("AAAAA") && confirm(groups[0]));
     r.add("a", &["--encrypt"]);
     r.put(&format!("/{FILE_NAME}"), b"x");
     let (sealed, plain) = (r.at("sealed"), r.at("plain.db"));
@@ -455,6 +475,51 @@ fn backups_are_encrypted_unless_asked_and_need_the_master_key() {
     ]);
     assert!(r.ok(&["file", "ls", "/"]).contains(FILE_NAME));
     assert_eq!(r.cat(&format!("/{FILE_NAME}")), "x");
+}
+
+/// 换主密钥之后说的是实情：手动备份、没有更新的存储位置还要旧的；都不要了才说可以不要。
+#[test]
+fn the_old_master_key_can_go_only_when_nothing_needs_it() {
+    let r = Rig::new();
+    let first = r.back_up_master(&[]);
+    r.add("a", &["--encrypt"]);
+    r.add("b", &[]);
+    r.put("/x", b"x");
+    r.ok(&["metadata", "snapshot"]);
+    let kept = r.at("by-hand");
+    r.ok(&["metadata", "backup", kept.to_str().unwrap()]);
+    // 没有加密的 b 离线：上面的快照也是旧主密钥锁着的。
+    std::fs::rename(r.at("b"), r.at("b-away")).unwrap();
+    r.back_up_master(&["--new"]);
+    let said = r.ok(&["key", "change"]);
+    assert!(!said.contains("可以不要"), "{said}");
+    assert!(
+        said.contains("b：上面的元数据库快照") && said.contains("by-hand"),
+        "{said}"
+    );
+    std::fs::rename(r.at("b-away"), r.at("b")).unwrap();
+    r.ok(&["metadata", "snapshot"]);
+    let s = r.ok(&["key", "status"]);
+    assert!(!s.contains("b：不加密，") && s.contains("by-hand"), "{s}");
+    r.ok(&["metadata", "backup", r.at("again").to_str().unwrap()]);
+    assert!(!r.ok(&["key", "status"]).contains("别扔"));
+    r.back_up_master(&["--new"]);
+    r.ok(&["metadata", "snapshot"]);
+    r.assert_nothing_leaked(&[&first]);
+}
+
+/// 说了 --new 就总是另做一把：以前准备好、没有换上的那把也可能被人看到过。
+#[test]
+fn asking_for_a_new_master_key_never_gives_one_prepared_before() {
+    let r = Rig::new();
+    let first = r.back_up_master(&[]);
+    r.add("a", &["--encrypt"]);
+    let second = r.back_up_master(&["--new"]);
+    let third = r.back_up_master(&["--new"]);
+    assert!(third != second && third != first);
+    r.ok(&["key", "change", "--leaked"]);
+    let now = r.ok(&["key", "backup"]);
+    assert!(now.contains(&third[..7].join("-")), "换上的不是最后那把");
 }
 
 /// 例子驱动：它看到的只有加密过的；声明在网络上的默认加密。
@@ -509,6 +574,21 @@ fn an_external_driver_only_ever_sees_encrypted_content() {
     let (ok, e) = add(&[]);
     assert!(ok && e.contains("加密"), "{e}");
     r.start();
+    // 网页接口没有说要不要加密时一样：网络上的驱动加密，本地目录不加密。
+    std::fs::create_dir_all(r.at("local")).unwrap();
+    for (name, driver, at) in [
+        ("net2", "example-dir", "remote2"),
+        ("plain", "local-dir", "local"),
+    ] {
+        let at = r.at(at).display().to_string().replace('\\', "%5C");
+        let add = format!("/api/location/add?name={name}&driver={driver}");
+        r.post(&add, &format!("config=path%3D{at}"));
+    }
+    let s = r.ok(&["key", "status"]);
+    assert!(
+        s.contains("net2：加密") && s.contains("plain：不加密"),
+        "{s}"
+    );
     r.put(&format!("/{FILE_NAME}"), content(1).as_bytes());
     r.ok(&["metadata", "snapshot"]);
     r.ok(&["location", "encrypt", "net", "renew"]);
@@ -569,7 +649,11 @@ fn the_web_page_can_do_everything_and_shows_the_key_only_when_asked() {
 
     let second = r.back_up_on_the_page("");
     let said = r.post("/api/encryption/master/change", "");
-    assert_eq!(said, "{\"behind\":[]}");
+    // 数据用的密钥马上换好，快照随后换：换好之前旧的还用得上。
+    assert!(!said.contains("\"keys\""), "{said}");
+    r.wait_for("旧主密钥没有用了", || {
+        r.encryption().matches("\"behind\":[]").count() == 2
+    });
     let third = r.back_up_on_the_page("?fresh=1");
     r.post("/api/encryption/master/change?leaked=1", "");
     // 旧文件要过了宽限期才回收，那之后才销毁旧的（核心库里用假的时钟测）；这里看数据和快照都换了。
@@ -607,6 +691,43 @@ fn the_web_page_can_do_everything_and_shows_the_key_only_when_asked() {
     assert!(said.contains("\"failed\":[]"), "{said}");
     assert_eq!(r.cat(&format!("/{FILE_NAME}")), content(1));
     r.assert_nothing_leaked(&[&first, &second, &third]);
+}
+
+/// 没有设置登录时，别的机器伪造了请求里的 Host 也不能启用、停用加密，不能取主密钥。
+#[test]
+fn another_machine_can_not_switch_encryption_without_a_login() {
+    // 经这台机器对外的地址连自己，和别的机器连过来一样不是本机回环。只问路由，不发东西。
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let own = udp
+        .connect("192.0.2.1:9")
+        .and_then(|()| udp.local_addr())
+        .map(|a| a.ip());
+    let Some(own) = own.ok().filter(|ip| !ip.is_loopback()) else {
+        eprintln!("跳过：这台机器没有对外的地址");
+        return;
+    };
+    let mut r = Rig::new();
+    r.back_up_master(&[]);
+    r.add("a", &["--encrypt"]);
+    r.start_at("0.0.0.0:0");
+    let port = r.addr.rsplit(':').next().unwrap().to_string();
+    for target in [
+        "/api/location/encryption?name=a&to=off",
+        "/api/encryption/master/prepare",
+    ] {
+        let mut s = std::net::TcpStream::connect(format!("{own}:{port}")).unwrap();
+        write!(
+            s,
+            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Requested-With: filestore\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 403"), "{target}：{out}");
+        assert!(out.contains("只有本机能看和改主密钥"), "{out}");
+    }
+    assert!(r.ok(&["key", "status"]).contains("a：加密"));
 }
 
 /// 挂载着读写时启用、换主密钥、停用加密：文件一直对，重新挂载之后也对。
@@ -676,7 +797,7 @@ fn a_mount_reads_and_writes_the_same_while_encryption_is_switched() {
     unmount(&mut r);
     mount(&mut r);
     assert_eq!(std::fs::read(&path).unwrap(), want);
-    r.ok(&["location", "encrypt", "a", "off"]);
+    r.ok(&["location", "encrypt", "a", "off", "--yes"]);
     r.ok(&["maintain", "rewrite"]);
     unmount(&mut r);
     mount(&mut r);

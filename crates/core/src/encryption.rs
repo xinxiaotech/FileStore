@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::data::{DataError, DataLayer};
@@ -16,6 +16,7 @@ use crate::keys::{
 };
 use crate::meta::Meta;
 use crate::placement::DesiredState;
+use crate::snapshot::LockedBy;
 use crate::storage::{LocationId, ObjectStore};
 use crate::util::now_ms;
 
@@ -29,6 +30,21 @@ const DESTROYED_KEY: &str = "destroyed_masters";
 pub(crate) fn destroyed_masters(meta: &Meta) -> Result<BTreeSet<KeyId>, DataError> {
     let ids = meta.get_param(DESTROYED_KEY)?.unwrap_or_default();
     Ok(ids.split_whitespace().filter_map(KeyId::parse).collect())
+}
+
+pub(crate) fn put_destroyed_masters(
+    c: &rusqlite::Connection,
+    ids: &BTreeSet<KeyId>,
+) -> Result<(), DataError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = ids.iter().map(KeyId::to_string).collect();
+    c.execute(
+        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+        params![DESTROYED_KEY, ids.join(" ")],
+    )?;
+    Ok(())
 }
 
 /// 能不能开始用加密：主密钥在这台机器上，备份确认过。
@@ -74,7 +90,22 @@ fn use_new_key(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<
             (id, &Secret::random(), now_ms()),
             (master_id, &master),
         );
-        meta.with(|c| keys::put_data_key(c, loc, &locked))?;
+        meta.with(|c| {
+            let tx = c.transaction()?;
+            let there: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM location WHERE location_id=?1)",
+                [loc.0.as_slice()],
+                |r| r.get(0),
+            )?;
+            if !there {
+                return Ok(false);
+            }
+            keys::put_data_key(&tx, loc, &locked)?;
+            tx.commit()?;
+            Ok(true)
+        })?
+        .then_some(())
+        .ok_or_else(|| KeyError::Other("这个存储位置刚被移除".into()))?;
     }
     let stored = (|| {
         // 从元数据库里读回来、打开，和以后用它时一样。
@@ -86,7 +117,7 @@ fn use_new_key(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<
         step(meta, 2);
         let n = meta.with(|c| {
             Ok(c.execute(
-                "UPDATE location SET key_id=?2 WHERE location_id=?1",
+                "UPDATE location SET key_id=?2, settled_key=NULL WHERE location_id=?1",
                 params![loc.0.as_slice(), id.0.as_slice()],
             )?)
         })?;
@@ -97,13 +128,22 @@ fn use_new_key(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<
     })();
     if stored.is_err() {
         // 没有用过：去掉它。密钥文件里可能还有，下次收尾时一起改对。
-        let _ = destroy(meta, loc, id);
+        let _ = drop_key(meta, loc, id);
     }
     stored
 }
 
-/// 销毁一把没有东西再用的数据密钥；还有东西用着、或者是现在写入用的，不动，返回假。
+/// 销毁一把没有东西再用的数据密钥；还有东西用着、或者是现在写入用的，不动，返回假。副本记录说不准的
+/// 时候（见 [`crate::unchecked`]）也不动：它说没有副本用的可能正用着。
 fn destroy(meta: &Meta, loc: LocationId, id: KeyId) -> Result<bool, DataError> {
+    if meta.with(|c| Ok(crate::recovery::on_hold(c)? || crate::unchecked::of(c, loc)?.is_some()))? {
+        return Ok(false);
+    }
+    drop_key(meta, loc, id)
+}
+
+/// 同 [`destroy`]，不看记录说不说得准：只用于刚做出来、还没有用过的。
+fn drop_key(meta: &Meta, loc: LocationId, id: KeyId) -> Result<bool, DataError> {
     let gone = meta.with(|c| {
         let tx = c.transaction()?;
         let gone = tx.execute(
@@ -203,7 +243,7 @@ pub fn set_encrypted(layer: &DataLayer, name: &str, on: bool) -> Result<bool, Ke
         let _turn = meta.keys.turn(r.id)?;
         meta.with(|c| {
             Ok(c.execute(
-                "UPDATE location SET key_id=?2 WHERE location_id=?1",
+                "UPDATE location SET key_id=?2, settled_key=NULL WHERE location_id=?1",
                 params![r.id.0.as_slice(), KeyId::PLAIN.0.as_slice()],
             )?)
         })?;
@@ -298,8 +338,8 @@ fn leak(meta: &Meta) -> Result<Option<Leak>, DataError> {
 
 /// 换成准备好、确认过备份的新主密钥：重新锁一遍各数据密钥，不动数据。`leaked` 是怀疑旧的泄露了：另外
 /// 给每个加密的存储位置换新的数据密钥，重做元数据库快照，最后销毁旧的（离线的上线之后接着做）。
-/// 返回还没有更新的存储位置（名字）。
-pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<Vec<String>, KeyError> {
+/// 返回旧主密钥的备份还有什么用得上。
+pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<OldMasterUse, KeyError> {
     let meta = layer.meta();
     {
         let _one = meta.keys.change.lock().unwrap();
@@ -340,7 +380,111 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<Vec<String>, Key
         meta.with(|c| crate::snapshot::ask_soon(c))?;
     }
     upkeep(layer);
-    Ok(behind(meta)?)
+    Ok(old_master_use(meta)?)
+}
+
+/// 旧主密钥的备份还有什么用得上：这些都没有了才能说可以不要了。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OldMasterUse {
+    /// 存储位置（名字）和上面的什么。
+    pub locations: Vec<(String, Vec<StillOld>)>,
+    /// 换之前做的加密的手动备份；之后重新做过的不算。
+    pub backups: Option<OldBackups>,
+}
+
+impl OldMasterUse {
+    pub fn is_none(&self) -> bool {
+        self.locations.is_empty() && self.backups.is_none()
+    }
+}
+
+/// 一个存储位置上的什么还是旧主密钥锁着的（或者说不准）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StillOld {
+    /// 打开数据用的密钥。
+    Keys,
+    /// 元数据库快照。
+    Snapshot,
+    /// 恢复元数据库之后还没有查过它，不知道。
+    Unchecked,
+}
+
+impl StillOld {
+    pub fn name(self) -> &'static str {
+        match self {
+            StillOld::Keys => "keys",
+            StillOld::Snapshot => "snapshot",
+            StillOld::Unchecked => "unchecked",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StillOld::Keys => "上面的密钥是旧主密钥锁着的",
+            StillOld::Snapshot => "上面的元数据库快照是旧主密钥锁着的",
+            StillOld::Unchecked => "恢复元数据库之后还没有查过它",
+        }
+    }
+}
+
+/// 旧主密钥锁着的手动备份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldBackups {
+    pub count: usize,
+    /// 其中最近的一份：什么时候做的，文件名。
+    pub last_at_ms: u64,
+    pub last_name: String,
+}
+
+/// 旧主密钥还有什么用得上；没有换过主密钥时没有。
+pub fn old_master_use(meta: &Meta) -> Result<OldMasterUse, DataError> {
+    let records = crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))?;
+    let leaked = leak(meta)?.is_some();
+    let destroyed = !destroyed_masters(meta)?.is_empty();
+    let snapshots = crate::snapshot::placed_masters(meta)?;
+    let backups = crate::snapshot::encrypted_backups(meta)?;
+    let taking = crate::snapshot::taking_with(meta)?;
+    let (current, behind, unchecked, any_old) = meta.with(|c| {
+        let current = keys::current_master(c)?;
+        Ok((
+            current,
+            current.map_or(Ok(Vec::new()), |m| file::locations_behind(c, m))?,
+            crate::unchecked::all_in(c)?,
+            !keys::old_masters(c)?.is_empty(),
+        ))
+    })?;
+    let Some(current) = current else {
+        return Ok(OldMasterUse::default());
+    };
+    let taking = taking.is_some_and(|m| m != current);
+    let mut out = OldMasterUse::default();
+    for r in records {
+        let mut why = Vec::new();
+        if behind.contains(&r.id) && (any_old || leaked) {
+            why.push(StillOld::Keys);
+        }
+        // 正在取的那份可能放到任何一个已经启用的存储位置上，没有放过新的都算上。
+        let there = snapshots.iter().find(|(l, _)| *l == r.id).map(|(_, by)| by);
+        let coming = r.desired != DesiredState::Pending
+            && !matches!(there, Some(LockedBy::Master(m)) if *m == current)
+            && !matches!(there, Some(LockedBy::NoArea));
+        if matches!(there, Some(LockedBy::Master(m)) if *m != current) || taking && coming {
+            why.push(StillOld::Snapshot);
+        }
+        if (any_old || leaked || destroyed) && unchecked.iter().any(|u| u.location == r.id) {
+            why.push(StillOld::Unchecked);
+        }
+        if !why.is_empty() {
+            out.locations.push((r.name, why));
+        }
+    }
+    let old: Vec<_> = backups.iter().filter(|b| b.master != current).collect();
+    out.backups = old.iter().max_by_key(|b| b.at_ms).map(|last| OldBackups {
+        count: old.len(),
+        last_at_ms: last.at_ms,
+        last_name: last.name.clone(),
+    });
+    Ok(out)
 }
 
 /// 密钥文件还是旧主密钥锁着的存储位置（名字）。
@@ -369,6 +513,16 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
     let Ok(true) = meta.with(|c| Ok(keys::current_master(c)?.is_some())) else {
         return problems;
     };
+    // 存储位置移除之后才存下的密钥：没有东西用它，留着会让快照一直加密、泄露之后换不完。
+    let orphans = meta.with(|c| {
+        Ok(c.execute(
+            "DELETE FROM data_key WHERE location_id NOT IN (SELECT location_id FROM location)",
+            [],
+        )?)
+    });
+    if let Err(e) = orphans {
+        problems.push(("加密".into(), e.to_string()));
+    }
     let leaked = match leak(meta) {
         Ok(l) => l,
         Err(e) => {
@@ -392,7 +546,6 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
 fn upkeep_locations(layer: &DataLayer, leaked: Option<&Leak>) -> Vec<(String, String)> {
     let meta = layer.meta();
     let mut problems = Vec::new();
-    let held = !matches!(crate::recovery::hold(meta), Ok(None));
     for l in layer.location_view() {
         if !l.available() {
             continue;
@@ -403,7 +556,7 @@ fn upkeep_locations(layer: &DataLayer, leaked: Option<&Leak>) -> Vec<(String, St
         let Ok(_turn) = meta.keys.turn(l.id) else {
             continue;
         };
-        if let Err(e) = upkeep_one(meta, l.id, store.as_ref(), leaked, held) {
+        if let Err(e) = upkeep_one(meta, l.id, store.as_ref(), leaked) {
             problems.push((l.name, e.to_string()));
         }
     }
@@ -415,7 +568,6 @@ fn upkeep_one(
     loc: LocationId,
     store: &dyn ObjectStore,
     leaked: Option<&Leak>,
-    held: bool,
 ) -> Result<(), KeyError> {
     let (write, all, file_seq) = meta.with(|c| {
         let seq: i64 = c.query_row(
@@ -431,11 +583,8 @@ fn upkeep_one(
     if leaked.is_some_and(|l| l.data.contains(&write)) {
         use_new_key(meta, loc, store)?;
     }
-    // 恢复保护期间副本记录是旧的，它说没有副本用的密钥可能还有用。
-    if !held {
-        for k in &all {
-            destroy(meta, loc, k.id)?;
-        }
+    for k in &all {
+        destroy(meta, loc, k.id)?;
     }
     let needed = meta.with(|c| {
         let current = keys::current_master(c)?;
@@ -467,7 +616,9 @@ fn finish_leak(meta: &Meta, l: &Leak) -> Result<bool, KeyError> {
         }
         Ok(old)
     })?;
-    if left || !behind(meta)?.is_empty() || !snapshots_left(meta, l)?.is_empty() {
+    // 恢复元数据库之后还没有查过的，上面用着哪把不知道。
+    let unsure = !crate::unchecked::all(meta)?.is_empty() || crate::recovery::hold(meta)?.is_some();
+    if left || unsure || !behind(meta)?.is_empty() || !snapshots_left(meta, l)?.is_empty() {
         return Ok(false);
     }
     let _one = meta.keys.change.lock().unwrap();
@@ -497,13 +648,9 @@ fn finish_leak(meta: &Meta, l: &Leak) -> Result<bool, KeyError> {
     step(meta, 4);
     let mut destroyed = destroyed_masters(meta)?;
     destroyed.extend(l.masters.iter().filter(|id| Some(**id) != current));
-    let destroyed: Vec<String> = destroyed.iter().map(KeyId::to_string).collect();
     meta.with(|c| {
         let tx = c.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-            params![DESTROYED_KEY, destroyed.join(" ")],
-        )?;
+        put_destroyed_masters(&tx, &destroyed)?;
         for id in &l.masters {
             tx.execute(
                 "DELETE FROM master_key WHERE key_id=?1 AND locked_by IS NOT NULL",
@@ -531,14 +678,33 @@ fn snapshots_left(meta: &Meta, l: &Leak) -> Result<Vec<String>, DataError> {
         .collect())
 }
 
-/// 这个存储位置上的旧快照都换掉了（或者驱动没有快照区）。
-pub(crate) fn note_snapshots_clean(meta: &Meta, loc: LocationId) -> Result<(), DataError> {
-    if let Some(mut l) = leak(meta)?
-        && l.clean.insert(loc)
-    {
-        meta.put_param(LEAK_KEY, Some(&l.encode()))?;
-    }
-    Ok(())
+/// 这个存储位置上的旧快照都换掉了，剩下的是 `master` 锁着的（驱动没有快照区、不加密时没有）。它就是要
+/// 去掉的那几把之一时不算：取的时候还没有换。读出来、改、写回去在一个事务里：期间又说了一次泄露的不丢。
+pub(crate) fn note_snapshots_clean(
+    meta: &Meta,
+    loc: LocationId,
+    master: Option<KeyId>,
+) -> Result<(), DataError> {
+    meta.with(|c| {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now: Option<String> = tx
+            .query_row("SELECT value FROM param WHERE key=?1", [LEAK_KEY], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(mut l) = now.as_deref().and_then(Leak::decode) else {
+            return Ok(());
+        };
+        if master.is_some_and(|m| l.masters.contains(&m)) || !l.clean.insert(loc) {
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE param SET value=?2 WHERE key=?1",
+            params![LEAK_KEY, l.encode()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 /// 怀疑主密钥泄露之后，这个存储位置上的旧快照还没有全部换掉。
@@ -548,9 +714,15 @@ pub(crate) fn replacing_snapshots(meta: &Meta, loc: LocationId) -> Result<bool, 
 
 /// 各存储位置都更新过之后，这台机器上不再留旧主密钥（锁着的还在元数据库里，打得开旧快照）。
 fn drop_old_masters_here(meta: &Meta) -> Result<(), KeyError> {
-    if leak(meta)?.is_some() || !behind(meta)?.is_empty() {
+    // 记录说不准、还有东西是旧的锁着的：都留着。
+    if leak(meta)?.is_some()
+        || crate::recovery::hold(meta)?.is_some()
+        || !crate::unchecked::all(meta)?.is_empty()
+        || !old_master_use(meta)?.locations.is_empty()
+    {
         return Ok(());
     }
+    drop_destroyed_masters_here(meta)?;
     let old: BTreeSet<KeyId> =
         meta.with(|c| Ok(keys::old_masters(c)?.iter().map(|k| k.id).collect()))?;
     let stored = meta.stored_masters()?;
@@ -561,6 +733,36 @@ fn drop_old_masters_here(meta: &Meta) -> Result<(), KeyError> {
             open_locked_master(meta, *id)?;
         }
         meta.change_stored_masters(|k| k.retain(|k| !old.contains(&k.id)))?;
+    }
+    Ok(())
+}
+
+/// 已经销毁了、又从备份导入的（或者恢复了旧的元数据库，这台机器上还有的）：没有东西是它锁着的了就去掉。
+fn drop_destroyed_masters_here(meta: &Meta) -> Result<(), KeyError> {
+    let mut destroyed = destroyed_masters(meta)?;
+    if destroyed.is_empty() {
+        return Ok(());
+    }
+    let _one = meta.keys.change.lock().unwrap();
+    meta.with(|c| {
+        if let Some(m) = keys::current_master(c)? {
+            destroyed.remove(&m);
+        }
+        let mut st = c.prepare(
+            "SELECT locked_by FROM data_key
+             UNION SELECT locked_by FROM master_key WHERE locked_by IS NOT NULL",
+        )?;
+        for id in st.query_map([], |r| keys::key_at(r, 0))? {
+            destroyed.remove(&id?);
+        }
+        Ok(())
+    })?;
+    if meta
+        .stored_masters()?
+        .iter()
+        .any(|m| destroyed.contains(&m.id))
+    {
+        meta.change_stored_masters(|k| k.retain(|k| !destroyed.contains(&k.id)))?;
     }
     Ok(())
 }
@@ -593,8 +795,14 @@ pub struct LocationEncryption {
     /// 还没有换成现在的方式的副本：份数、字节数。
     pub left_count: u64,
     pub left_bytes: u64,
-    /// 上面的密钥还是旧主密钥锁着的：上线之后更新。
-    pub behind: bool,
+    /// 上面还有什么是旧主密钥锁着的，旧主密钥的备份因此还不能扔。
+    pub behind: Vec<StillOld>,
+    /// 上面可能还有没有加密的旧快照，里面有全部文件名。
+    pub plain_snapshots: bool,
+    /// 恢复元数据库之后（或者它被换成以前的拷贝之后）还没有查过它：查过之前不销毁它的密钥、不删它的文件。
+    pub unchecked: bool,
+    /// 启用加密之前就被隔离的、没有加密的副本：不重写，删掉之前一直在。
+    pub plain_quarantined: u64,
     /// 怀疑主密钥泄露之后，上面还没有换完。
     pub leaked: bool,
 }
@@ -605,6 +813,8 @@ pub struct LeakProgress {
     pub at_ms: u64,
     /// 旧快照还没有换掉的存储位置（名字）。
     pub snapshots_left: Vec<String>,
+    /// 其中上面有序号更大的快照的（元数据库恢复之前留下的）：不替用户删，要用户删了才换得完。
+    pub snapshots_newer: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -616,6 +826,8 @@ pub struct Status {
     /// 放出去的元数据库快照会加密。
     pub snapshots_encrypted: bool,
     pub leak: Option<LeakProgress>,
+    /// 换之前做的加密的手动备份，只有旧主密钥打得开。
+    pub old_backups: Option<OldBackups>,
 }
 
 pub fn status(meta: &Meta) -> Result<Status, DataError> {
@@ -624,14 +836,14 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
         Err(e) => (MasterStatus::default(), Some(e.to_string())),
     };
     let leaked = leak(meta)?;
-    let behind = meta.with(|c| match keys::current_master(c)? {
-        Some(m) => file::locations_behind(c, m),
-        None => Ok(Vec::new()),
-    })?;
+    let old = old_master_use(meta)?;
+    let (encrypted_snapshots, unchecked) =
+        meta.with(|c| Ok((keys::in_use(c)?, crate::unchecked::all_in(c)?)))?;
+    let placed = crate::snapshot::placed_masters(meta)?;
     let mut locations = Vec::new();
     for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
         // 数的时候别的操作照常。
-        let (left, old) = meta.read(|c| {
+        let (left, leaked, plain_quarantined) = meta.read(|c| {
             let k = keys::data_keys(c, r.id)?;
             let left = match k.is_empty() {
                 // 从来没有加密过的不用数。
@@ -641,23 +853,53 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
             let old = leaked
                 .as_ref()
                 .is_some_and(|l| k.iter().any(|k| l.data.contains(&k.id)));
-            Ok((left, old))
+            let quarantined: i64 = match r.encrypted() {
+                false => 0,
+                true => c.query_row(
+                    "SELECT COUNT(*) FROM replica
+                     WHERE location_id=?1 AND key_id=?2 AND quarantined_at IS NOT NULL",
+                    params![r.id.0.as_slice(), KeyId::PLAIN.0.as_slice()],
+                    |r| r.get(0),
+                )?,
+            };
+            Ok((left, old, quarantined as u64))
         })?;
+        let why = old.locations.iter().find(|(n, _)| *n == r.name);
+        // 没有放过的，上面没有；元数据库可能比它旧时，说不准。
+        let unchecked = unchecked.iter().any(|u| u.location == r.id);
+        let plain_there = match placed.iter().find(|(l, _)| *l == r.id) {
+            Some((_, by)) => *by == LockedBy::Nothing,
+            None => unchecked,
+        };
         locations.push(LocationEncryption {
             id: r.id,
             encrypted: r.encrypted(),
+            behind: why.map(|(_, w)| w.clone()).unwrap_or_default(),
+            plain_snapshots: encrypted_snapshots
+                && r.desired != DesiredState::Pending
+                && plain_there,
+            unchecked,
+            plain_quarantined,
             name: r.name,
             left_count: left.0,
             left_bytes: left.1,
-            behind: behind.contains(&r.id),
-            leaked: old,
+            leaked,
         });
     }
     let leak = match &leaked {
-        Some(l) => Some(LeakProgress {
-            at_ms: l.at_ms,
-            snapshots_left: snapshots_left(meta, l)?,
-        }),
+        Some(l) => {
+            let snapshots_left = snapshots_left(meta, l)?;
+            let mut snapshots_newer: Vec<String> = match crate::snapshot::last(meta)?.0 {
+                Some(r) => r.newer.into_iter().map(|(name, _)| name).collect(),
+                None => Vec::new(),
+            };
+            snapshots_newer.retain(|n| snapshots_left.contains(n));
+            Some(LeakProgress {
+                at_ms: l.at_ms,
+                snapshots_left,
+                snapshots_newer,
+            })
+        }
         None => None,
     };
     Ok(Status {
@@ -666,7 +908,15 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
         locations,
         snapshots_encrypted: meta.with(|c| keys::in_use(c))?,
         leak,
+        old_backups: old.backups,
     })
+}
+
+/// 停用它的加密之后，就没有加密的存储位置了：元数据库快照随后也不加密。
+pub fn is_last_encrypted(layer: &DataLayer, name: &str) -> Result<bool, DataError> {
+    let all = crate::locations::list(layer.meta()).map_err(|e| DataError::Meta(e.to_string()))?;
+    let mut on = all.into_iter().filter(|l| l.encrypted());
+    Ok(on.next().is_some_and(|l| l.name == name) && on.next().is_none())
 }
 
 /// 一个存储位置（按名字）的加密现在怎样。

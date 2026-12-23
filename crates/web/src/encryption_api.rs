@@ -3,7 +3,7 @@
 //! 主密钥只出现在一个回答里：`/api/encryption/master/export`，用户明确要显示或者存成文件时才调用。
 //! 用户输入的主密钥和核对用的几组放在请求体里，不放在地址里：地址会被别的程序记下来。
 
-use filestore_core::encryption;
+use filestore_core::encryption::{self, OldBackups, StillOld};
 use filestore_core::keys::{self, KeyId, MasterInfo};
 use filestore_core::tasks::Kind;
 
@@ -16,7 +16,7 @@ fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
         true => Ok(()),
         false => Err((
             403,
-            "没有设置登录时，只有本机能看和改主密钥；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码"
+            "没有设置登录时，只有本机能看和改主密钥、启用和停用加密；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码"
                 .into(),
         )),
     }
@@ -26,10 +26,28 @@ fn conflict(e: impl ToString) -> (u16, String) {
     (409, e.to_string())
 }
 
-/// 在用的主密钥不在这台机器上时，它的编号。
-pub(crate) fn missing(svc: &Services) -> Option<String> {
-    let m = encryption::current_master(&svc.meta).ok()??;
-    (!m.present).then(|| m.id.short())
+/// 在用的主密钥不在这台机器上时，它的编号；这台机器上存主密钥的文件读不出来时，原因。
+pub(crate) fn missing(svc: &Services) -> (Option<String>, Option<String>) {
+    match encryption::current_master(&svc.meta) {
+        Ok(m) => (m.filter(|m| !m.present).map(|m| m.id.short()), None),
+        Err(e) => (None, Some(e.to_string())),
+    }
+}
+
+/// 旧主密钥锁着的手动备份。
+fn old_backups(b: Option<&OldBackups>) -> String {
+    b.map_or("null".into(), |b| {
+        json::object(&[
+            ("count", b.count.to_string()),
+            ("last_at", b.last_at_ms.to_string()),
+            ("last_name", json::string(&b.last_name)),
+        ])
+    })
+}
+
+/// 还要用旧主密钥打开的是什么：`keys`、`snapshot`、`unchecked`（没有查过，不知道）。
+fn still_old(what: &[StillOld]) -> String {
+    json::array(what.iter().map(|w| json::string(w.name())).collect())
 }
 
 fn master_json(m: Option<&MasterInfo>) -> String {
@@ -57,8 +75,14 @@ pub(crate) fn status(svc: &Services) -> R {
             // 还没有换成现在的方式的副本。
             ("left_count", l.left_count.to_string()),
             ("left_bytes", l.left_bytes.to_string()),
-            // 上面的密钥还是旧主密钥锁着的，上线之后更新。
-            ("behind", l.behind.to_string()),
+            // 上面还有什么要用旧主密钥打开。
+            ("behind", still_old(&l.behind)),
+            // 上面可能还有没有加密的旧快照。
+            ("plain_snapshots", l.plain_snapshots.to_string()),
+            // 元数据库可能比它旧，还没有整个检查过它。
+            ("unchecked", l.unchecked.to_string()),
+            // 启用加密之前就被隔离的、没有加密的副本：不会换过来。
+            ("plain_quarantined", l.plain_quarantined.to_string()),
             // 怀疑主密钥泄露之后，还有数据用着那之前的密钥。
             ("leaked", l.leaked.to_string()),
         ])
@@ -98,9 +122,12 @@ pub(crate) fn status(svc: &Services) -> R {
                     json::object(&[
                         ("at", l.at_ms.to_string()),
                         ("snapshots_left", strings(&l.snapshots_left)),
+                        // 其中上面有序号更大的快照的，要用户删。
+                        ("snapshots_newer", strings(&l.snapshots_newer)),
                     ])
                 }),
             ),
+            ("old_backups", old_backups(s.old_backups.as_ref())),
             (
                 "rewrite",
                 json::object(&[
@@ -247,19 +274,32 @@ pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
 }
 
 /// `POST /api/encryption/master/change`：换上准备好、确认过备份的新主密钥。`leaked=1` 是怀疑旧的泄露
-/// 了，另外换掉它锁着的一切。返回还没有更新的存储位置。
+/// 了，另外换掉它锁着的一切。返回旧主密钥还有什么用得上：各存储位置上的，和手动备份。
 pub(crate) fn change(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
     let leaked = flag(req, "leaked")?;
-    let behind = encryption::change_master(&svc.layer, leaked).map_err(conflict)?;
+    let old = encryption::change_master(&svc.layer, leaked).map_err(conflict)?;
     svc.events.push(match leaked {
         true => "换了主密钥，正在换掉旧的锁着的一切".to_string(),
         false => "换了主密钥".to_string(),
     });
     Ok(Response::json(
         200,
-        json::object(&[("behind", strings(&behind))]),
+        json::object(&[
+            (
+                "behind",
+                json::array(
+                    old.locations
+                        .iter()
+                        .map(|(name, what)| {
+                            json::object(&[("name", json::string(name)), ("what", still_old(what))])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("old_backups", old_backups(old.backups.as_ref())),
+        ]),
     ))
 }
 
@@ -267,6 +307,7 @@ pub(crate) fn change(svc: &Services, req: &Request) -> R {
 /// 存储位置还有多少副本要在后台换过来。
 pub(crate) fn location(svc: &Services, req: &Request) -> R {
     need_post(req)?;
+    need_trusted(req)?;
     let name = param(req, "name")?;
     match param(req, "to")? {
         "on" => encryption::set_encrypted(&svc.layer, name, true).map(drop),

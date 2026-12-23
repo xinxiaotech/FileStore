@@ -10,6 +10,7 @@
 //!   字节。
 //! - 恢复：[`scan`] 和 [`recover`] 只用存储位置的实例，不需要元数据库。
 
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
@@ -49,6 +50,12 @@ const LAST_OK_KEY: &str = "snapshot_last_ok";
 const SEQ_KEY: &str = "snapshot_seq";
 /// 尽快再做一次（启用了加密、换了主密钥）：值不看。
 const SOON_KEY: &str = "snapshot_soon";
+/// 正在取的（或者取到一半程序就停了的）快照用哪把主密钥锁：放好、记下之前，旧主密钥不能算没有用了。
+const TAKING_KEY: &str = "snapshot_taking";
+/// 这一份取的时间，和序号一样取之前写进去：名字没有认证，恢复时拿它们和名字对。
+const TAKEN_KEY: &str = "snapshot_taken";
+/// 做过的加密的手动备份：每行一份，锁着它的主密钥、时间、文件名。
+const BACKUPS_KEY: &str = "encrypted_backups";
 
 /// 快照间隔：多久做一次，或者不定期做。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,6 +557,7 @@ pub fn last(meta: &Meta) -> Result<(Option<SnapshotReport>, Option<u64>), DataEr
 fn record(meta: &Meta, r: &SnapshotReport) {
     // 记不下只影响显示和排程，不让快照本身失败。
     let _ = meta.put_param(LAST_KEY, Some(&r.encode()));
+    let _ = meta.put_param(TAKING_KEY, None);
     if r.ok() {
         let _ = meta.put_param(LAST_OK_KEY, Some(&r.at_ms.to_string()));
     }
@@ -615,6 +623,54 @@ pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     Ok(Some(next))
 }
 
+/// 下一次快照的时间：[`next_at`]，或者有能放的存储位置上还是不该再留着的旧快照（没有加密的、旧主密钥
+/// 锁着的）时马上做；试过没成的隔 [`RETRY_MS`] 再试。它离线、只读期间换的主密钥，上线之后靠这个补上。
+pub fn due_at(layer: &DataLayer) -> Result<Option<u64>, DataError> {
+    let meta = layer.meta();
+    let regular = next_at(meta)?;
+    let now = crate::tasks::now_ms();
+    let last = last(meta)?.0.filter(|l| l.at_ms <= now);
+    let mut next = regular;
+    let size = last.as_ref().map_or(0, |r| r.size);
+    for l in layer.location_view() {
+        if cannot_take(layer, &l, size).is_some() || !wants_replacing(meta, l.id)? {
+            continue;
+        }
+        // 上面有序号更大的、不替用户删的：再放也换不掉，等用户删。
+        if last
+            .as_ref()
+            .is_some_and(|r| r.newer.iter().any(|(n, _)| *n == l.name))
+        {
+            continue;
+        }
+        let tried = last.as_ref().filter(|r| {
+            r.error.is_some()
+                || r.failed.iter().any(|(n, _)| *n == l.name)
+                || r.written.contains(&l.name)
+                || r.unchanged.contains(&l.name)
+        });
+        let at = tried.map_or(0, |r| r.at_ms.saturating_add(RETRY_MS));
+        next = Some(next.map_or(at, |n| n.min(at)));
+    }
+    Ok(next)
+}
+
+/// 这个存储位置上的快照要换：该加密的没有加密，是旧主密钥锁着的，或者怀疑泄露之后还没有换完。
+fn wants_replacing(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
+    if crate::encryption::replacing_snapshots(meta, loc)? {
+        return Ok(true);
+    }
+    let (used, current) =
+        meta.with(|c| Ok((crate::keys::in_use(c)?, crate::keys::current_master(c)?)))?;
+    let Some(current) = current.filter(|_| used) else {
+        return Ok(false);
+    };
+    Ok(match placed(meta, loc)? {
+        None => true,
+        Some(p) => !p.no_area() && (p.master != Some(current) || p.leftover),
+    })
+}
+
 /// 请求尽快做一次快照：启用了加密、换了主密钥之后，存储位置上的旧快照要换掉。
 pub(crate) fn ask_soon(c: &rusqlite::Connection) -> Result<(), DataError> {
     c.execute(
@@ -632,7 +688,101 @@ struct Placed {
     at_ms: u64,
     /// 锁着它的主密钥；没有加密时没有。
     master: Option<KeyId>,
+    /// 驱动没有快照区时是 `-`。
     name: String,
+    /// 该删的更早的没有删掉。
+    leftover: bool,
+}
+
+impl Placed {
+    fn no_area(&self) -> bool {
+        self.name == "-"
+    }
+}
+
+/// 一个存储位置上的元数据库快照是什么锁着的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockedBy {
+    /// 没有加密，或者没有加密的还没有删掉。
+    Nothing,
+    Master(KeyId),
+    /// 驱动没有快照区，上面没有快照。
+    NoArea,
+}
+
+/// 各存储位置上最近一次放好的快照是什么锁着的；没有放过、不知道的不在里面。
+pub(crate) fn placed_masters(meta: &Meta) -> Result<Vec<(LocationId, LockedBy)>, DataError> {
+    let ids: Vec<LocationId> = meta.with(|c| {
+        let mut st = c.prepare("SELECT location_id FROM location")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(LocationId(crate::data::to16(r?)?));
+        }
+        Ok(v)
+    })?;
+    let mut out = Vec::new();
+    for loc in ids {
+        if let Some(p) = placed(meta, loc)? {
+            let by = match p.master {
+                _ if p.no_area() => LockedBy::NoArea,
+                _ if p.leftover => LockedBy::Nothing,
+                None => LockedBy::Nothing,
+                Some(m) => LockedBy::Master(m),
+            };
+            out.push((loc, by));
+        }
+    }
+    Ok(out)
+}
+
+/// 正在取的快照用的主密钥。
+pub(crate) fn taking_with(meta: &Meta) -> Result<Option<KeyId>, DataError> {
+    Ok(meta
+        .get_param(TAKING_KEY)?
+        .as_deref()
+        .and_then(KeyId::parse))
+}
+
+/// 一份加密的手动备份。
+pub(crate) struct EncryptedBackup {
+    pub master: KeyId,
+    pub at_ms: u64,
+    pub name: String,
+}
+
+/// 做过的加密的手动备份，换主密钥之后又重新做过的不算。
+pub(crate) fn encrypted_backups(meta: &Meta) -> Result<Vec<EncryptedBackup>, DataError> {
+    let text = meta.get_param(BACKUPS_KEY)?.unwrap_or_default();
+    let line = |l: &str| {
+        let mut f = l.splitn(3, ' ');
+        Some(EncryptedBackup {
+            master: KeyId::parse(f.next()?)?,
+            at_ms: f.next()?.parse().ok()?,
+            name: f.next()?.to_string(),
+        })
+    };
+    Ok(text.lines().filter_map(line).collect())
+}
+
+/// 最多记这么多份：只用来说清旧主密钥的备份还有什么用得上。
+const BACKUPS_KEPT: usize = 50;
+
+fn note_backup(meta: &Meta, master: KeyId, dest: &Path) -> Result<(), DataError> {
+    let mut all = encrypted_backups(meta)?;
+    all.retain(|b| b.master == master);
+    let name = dest.file_name().unwrap_or(dest.as_os_str());
+    all.push(EncryptedBackup {
+        master,
+        at_ms: crate::tasks::now_ms(),
+        name: name.to_string_lossy().replace(['\n', '\r'], " "),
+    });
+    let from = all.len().saturating_sub(BACKUPS_KEPT);
+    let lines: Vec<String> = all[from..]
+        .iter()
+        .map(|b| format!("{} {} {}", b.master, b.at_ms, b.name))
+        .collect();
+    meta.put_param(BACKUPS_KEY, Some(&lines.join("\n")))
 }
 
 fn placed_key(loc: LocationId) -> String {
@@ -650,13 +800,15 @@ fn placed(meta: &Meta, loc: LocationId) -> Result<Option<Placed>, DataError> {
                 m => Some(KeyId::parse(m)?),
             },
             name: f.next()?.to_string(),
+            leftover: f.next() == Some("leftover"),
         })
     }))
 }
 
 fn note_placed(meta: &Meta, loc: LocationId, p: &Placed) -> Result<(), DataError> {
     let master = p.master.map_or("-".to_string(), |m| m.to_string());
-    let text = format!("{} {} {master} {}", p.digest, p.at_ms, p.name);
+    let leftover = if p.leftover { " leftover" } else { "" };
+    let text = format!("{} {} {master} {}{leftover}", p.digest, p.at_ms, p.name);
     meta.put_param(&placed_key(loc), Some(&text))
 }
 
@@ -743,9 +895,15 @@ fn lock_for(meta: &Meta) -> Result<Option<Lock>, DataError> {
     let Some(id) = current.filter(|_| used) else {
         return Ok(None);
     };
-    let secret = meta
-        .master(id)
-        .map_err(|e| DataError::Invalid(format!("快照要加密，但{e}")))?;
+    let secret = meta.master(id).map_err(|e| {
+        DataError::Invalid(match e {
+            crate::keys::KeyError::NoMaster(id) => format!(
+                "元数据库快照和备份要用主密钥加密，这台机器上没有它（编号 {}）：先导入它的备份（key import，或者网页的“加密”页）",
+                id.short()
+            ),
+            e => format!("元数据库快照和备份要用主密钥加密，但是{e}"),
+        })
+    })?;
     Ok(Some(Lock {
         fs: crate::keys::fs_bytes(meta)?,
         master: (id, secret),
@@ -805,6 +963,8 @@ pub fn backup(meta: &Meta, dest: &Path, plain: bool) -> Result<bool, DataError> 
         }
         return Err(at(e));
     }
+    // 换主密钥之后靠它说清旧主密钥还有什么用得上；备份已经做成，记不下不算失败。
+    let _ = note_backup(meta, lock.master.0, dest);
     Ok(true)
 }
 
@@ -902,9 +1062,15 @@ pub fn take_with(
         fail(report, e)
     };
     // 要加密而没有主密钥时一份也不放：不能退回不加密的。
-    let lock = match lock_for(meta) {
-        Ok(l) => l,
-        Err(e) => return fail(report, e.to_string()),
+    // 先记下用哪一把再取它：这之后换主密钥的看得到记的，这之前换的这里拿到的就是新的。
+    let lock = loop {
+        let now = meta.with(|c| crate::keys::current_master(c))?;
+        meta.put_param(TAKING_KEY, now.map(|m| m.to_string()).as_deref())?;
+        match lock_for(meta) {
+            Ok(l) if l.as_ref().is_none_or(|l| Some(l.master.0) == now) => break l,
+            Ok(_) => {}
+            Err(e) => return fail(report, e.to_string()),
+        }
     };
     let master = lock.as_ref().map(|l| l.master.0);
     // 先记下序号再取：快照里的序号就是它自己的，从它恢复之后接着往下排。
@@ -912,6 +1078,9 @@ pub fn take_with(
         Ok(n) => n,
         Err(e) => return fail(report, e.to_string()),
     };
+    if let Err(e) = meta.put_param(TAKEN_KEY, Some(&report.at_ms.to_string())) {
+        return fail(report, e.to_string());
+    }
     let tmp = temp_file(meta);
     if let Err(e) = meta.snapshot_to(&tmp.0) {
         return fail(report, e.to_string());
@@ -973,6 +1142,15 @@ pub fn take_with(
                     .list_snapshots()
                     .is_ok_and(|names| names.contains(&p.name));
             if there {
+                // 上次没有删掉的，再删一次。
+                if p.leftover
+                    && let Some(kept) = SnapshotName::parse(&p.name)
+                {
+                    let done = prune(store.as_ref(), &kept, keep, false);
+                    report.pruned += done.removed;
+                    let leftover = done.failed;
+                    note_placed(meta, l.id, &Placed { leftover, ..p })?;
+                }
                 match same {
                     true => report.unchanged.push(l.name.clone()),
                     false => report.recent.push(l.name.clone()),
@@ -983,25 +1161,36 @@ pub fn take_with(
         match place(store.as_ref(), &packed.0, &report.name, size, crc) {
             Ok(()) => {
                 report.written.push(l.name.clone());
-                let now = Placed {
+                let mut now = Placed {
                     digest: digest.clone(),
                     at_ms: report.at_ms,
                     master,
                     name: report.name.clone(),
+                    leftover: true,
                 };
                 note_placed(meta, l.id, &now)?;
                 let leaked = crate::encryption::replacing_snapshots(meta, l.id)?;
-                let (pruned, newer) = prune(store.as_ref(), &name, keep, leaked);
-                if leaked && newer == 0 && only_this_left(store.as_ref(), &name) {
-                    crate::encryption::note_snapshots_clean(meta, l.id)?;
+                let done = prune(store.as_ref(), &name, keep, leaked);
+                now.leftover = done.failed;
+                note_placed(meta, l.id, &now)?;
+                if leaked && done.newer == 0 && only_this_left(store.as_ref(), &name) {
+                    crate::encryption::note_snapshots_clean(meta, l.id, master)?;
                 }
-                report.pruned += pruned;
-                if newer > 0 {
-                    report.newer.push((l.name.clone(), newer));
+                report.pruned += done.removed;
+                if done.newer > 0 {
+                    report.newer.push((l.name.clone(), done.newer));
                 }
             }
             Err(StorageError::Unsupported) => {
-                crate::encryption::note_snapshots_clean(meta, l.id)?;
+                crate::encryption::note_snapshots_clean(meta, l.id, None)?;
+                let none = Placed {
+                    digest: "-".into(),
+                    at_ms: report.at_ms,
+                    master,
+                    name: "-".into(),
+                    leftover: false,
+                };
+                note_placed(meta, l.id, &none)?;
                 report
                     .skipped
                     .push((l.name.clone(), "驱动没有快照区".into()));
@@ -1112,13 +1301,16 @@ fn place(
 
 /// 清理一个存储位置上这个文件系统更早的快照：连刚放好的 `just` 在内留最新的 `keep` 份，
 /// `just` 本身不删。序号比它大的不删、也不占份数：它们取自恢复之前，里面可能有现在没有的改动。
-/// 别的文件系统的、名字读不懂的文件不动。返回删掉的份数和序号更大的份数。
+/// 别的文件系统的、名字读不懂的文件不动。
 ///
 /// `just` 是加密的时，更早的没有加密的全部删掉，不管留几份：里面有全部文件名。`only` 时更早的一份也不
 /// 留（怀疑主密钥泄露了）。
-fn prune(store: &dyn ObjectStore, just: &SnapshotName, keep: usize, only: bool) -> (usize, usize) {
+fn prune(store: &dyn ObjectStore, just: &SnapshotName, keep: usize, only: bool) -> Pruned {
     let Ok(names) = store.list_snapshots() else {
-        return (0, 0);
+        return Pruned {
+            failed: true,
+            ..Default::default()
+        };
     };
     let ours = names
         .into_iter()
@@ -1130,16 +1322,31 @@ fn prune(store: &dyn ObjectStore, just: &SnapshotName, keep: usize, only: bool) 
     let open = |s: &SnapshotName| just.form == Form::Encrypted && s.form != Form::Encrypted;
     let (gone, others): (Vec<_>, Vec<_>) =
         others.into_iter().partition(|(_, _, s)| only || open(s));
-    let mut removed = 0;
+    let mut done = Pruned {
+        newer: newer.len(),
+        ..Default::default()
+    };
     for (_, n, _) in gone
         .into_iter()
         .chain(others.into_iter().skip(keep.saturating_sub(1)))
     {
-        if store.delete_snapshot(&n).is_ok() {
-            removed += 1;
+        match store.delete_snapshot(&n) {
+            Ok(()) => done.removed += 1,
+            Err(StorageError::NotFound) => {}
+            Err(_) => done.failed = true,
         }
     }
-    (removed, newer.len())
+    done
+}
+
+/// [`prune`] 的结果。
+#[derive(Default)]
+struct Pruned {
+    removed: usize,
+    /// 序号更大、没有动的份数。
+    newer: usize,
+    /// 有该删的没有删掉。
+    failed: bool,
 }
 
 /// 这个存储位置上这个文件系统的快照只剩 `just`。
@@ -1372,9 +1579,21 @@ fn unpack(src: &Path, form: Form, dest: &Path, opened: &mut Opened) -> Result<()
         std::fs::File::open(src).map_err(OpenError::Io)?,
     );
     let to = crate::meta::new_private_file(dest).map_err(OpenError::Write)?;
+    // 没有加密的快照谁都能造：解开之后大得离谱的不要，免得把盘写满。元数据库压得到原来的几分之一。
+    let limit = match form {
+        Form::Encrypted => u64::MAX,
+        _ => from
+            .get_ref()
+            .metadata()
+            .map_err(OpenError::Io)?
+            .len()
+            .saturating_mul(256)
+            .saturating_add(1 << 30),
+    };
     let mut out = Output {
         file: to,
         error: None,
+        left: limit,
     };
     let result = (|| {
         let mut z = zstd::stream::write::Decoder::new(&mut out).map_err(OpenError::Io)?;
@@ -1438,6 +1657,25 @@ pub fn is_encrypted_backup(path: &Path) -> std::io::Result<bool> {
     Ok(Head::looks_encrypted(&start))
 }
 
+/// `db` 是这个文件系统现在的元数据库时，里面锁着的旧主密钥。
+fn old_masters_in(db: &Path, fs_id: &str) -> Option<Vec<LockedKey>> {
+    if !db.is_file() {
+        return None;
+    }
+    // 只读地打开，关上时会留下 -wal 和 -shm；这里不写，但按能写打开。
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .ok()?;
+    let id: String = c
+        .query_row("SELECT value FROM param WHERE key='fs_id'", [], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    match id == fs_id {
+        true => crate::keys::old_masters(&c).ok(),
+        false => None,
+    }
+}
+
 /// 把加密的备份 `source` 解开成 `beside` 旁边的临时文件，核对它是一个完整的元数据库。
 fn open_backup(
     source: &Path,
@@ -1450,6 +1688,10 @@ fn open_backup(
         .map_err(|e| at(&e))?;
     let fs_id = crate::util::hex(&head.fs);
     let mut opened = Opened::new(&fs_id, unlock)?;
+    // 换过主密钥的：现在的元数据库里有锁着的旧的。
+    if let Some(old) = old_masters_in(beside, &fs_id) {
+        crate::keys::open_chain(opened.fs, &mut opened.masters, &old);
+    }
     let tmp = TempFile::beside(beside, recovery::RECOVER);
     unpack(source, Form::Encrypted, &tmp.0, &mut opened).map_err(|e| match e {
         OpenError::NoMaster(id) => opened.missing(id, unlock),
@@ -1616,9 +1858,11 @@ pub fn recover(
         .map(|f| f.name.fs_id.clone())
         .unwrap_or_default();
     let mut opened = Opened::new(&fs_id, unlock)?;
+    let mut was_encrypted = found.iter().any(|f| f.name.form == Form::Encrypted);
     for s in sources {
         for file in crate::keys::file::all_in(s.store.as_ref()) {
             if file.fs == opened.fs {
+                was_encrypted = true;
                 opened.learn(file.master, &file.old_masters);
             }
         }
@@ -1640,6 +1884,15 @@ pub fn recover(
             }
         }
         let name = f.name.format();
+        // 名字和内容谁都能造一份没有加密的；用过加密的文件系统，要用户看过再用。
+        if picked.is_none() && f.name.form != Form::Encrypted && was_encrypted {
+            return Err(format!(
+                "最新的一份快照没有加密（{name}，取于 {}，在 {}），这些存储位置上却有加密用的密钥文件或者加密的快照。停用加密之后、刚启用加密时会这样；也可能是别人放进去的一份假的。什么也没有写：确定是自己的，用 --snapshot {name} 指定它；用 --list 看别的",
+                readable_time(f.name.at_ms),
+                f.sources.join("、"),
+            )
+            .into());
+        }
         for label in &f.sources {
             let Some(src) = sources.iter().find(|s| &s.label == label) else {
                 continue;
@@ -1735,10 +1988,16 @@ enum Refused {
 struct Output {
     file: std::fs::File,
     error: Option<String>,
+    /// 还能写多少字节。
+    left: u64,
 }
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.left = self
+            .left
+            .checked_sub(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("解开之后太大了，不像元数据库"))?;
         self.file
             .write(buf)
             .inspect_err(|e| self.error = Some(e.to_string()))
@@ -1768,7 +2027,11 @@ fn fetch(
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let file = o.open(&tmp.0).map_err(at)?;
-        let mut out = Output { file, error: None };
+        let mut out = Output {
+            file,
+            error: None,
+            left: u64::MAX,
+        };
         let got = store.get_snapshot(&name.format(), &mut out);
         if let Some(e) = out.error {
             return Err(Target(format!("{}：{e}", tmp.0.display())));
@@ -1809,6 +2072,19 @@ fn fetch(
             return Err(Bad(format!(
                 "库里记的文件系统 id 是 {inside}，和名字里的不一样"
             )));
+        }
+        // 名字没有认证：改过名字的旧快照不能当成新的。
+        let recorded = |key: &str| -> Result<Option<u64>, Refused> {
+            let v: Option<String> = c
+                .query_row("SELECT value FROM param WHERE key=?1", [key], |r| r.get(0))
+                .optional()
+                .map_err(bad)?;
+            Ok(v.and_then(|v| v.parse().ok()))
+        };
+        if recorded(SEQ_KEY)? != Some(name.seq)
+            || recorded(TAKEN_KEY)?.is_some_and(|t| t != name.at_ms)
+        {
+            return Err(Bad("里面记的序号或时间和名字里的不一样，名字改过".into()));
         }
     }
     // 主密钥先存好：恢复成功之后就能接着用。

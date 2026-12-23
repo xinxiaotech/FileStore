@@ -98,17 +98,21 @@ impl DataLayer {
 
     /// `loc` 上可能有这个 object 的别的名字：元数据库从旧快照恢复之后，副本可能在那之后重写过，记着的
     /// 密钥是旧的。`loc` 从来没有加密过时没有别的名字。
+    ///
+    /// 没有加密的名字只在元数据库可能是旧的时候算：没有加密的文件谁都写得出大小和校验和一样的，平常只有
+    /// 记录说它没有加密才接受（见加密设计的“谁能改内容”）。
     fn other_keys(&self, loc: LocationId, but: KeyId) -> Result<Vec<KeyId>, DataError> {
         let mut keys: Vec<KeyId> = self.meta.with(|c| {
             let mut st = c.prepare_cached(
                 "SELECT key_id FROM data_key WHERE location_id=?1 ORDER BY created_at DESC",
             )?;
             let rows = st.query_map([loc.0.as_slice()], |r| key_at(r, 0))?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let mut keys: Vec<KeyId> = rows.collect::<Result<_, _>>()?;
+            if !keys.is_empty() && crate::unchecked::database_may_be_older(c, loc)? {
+                keys.push(KeyId::PLAIN);
+            }
+            Ok(keys)
         })?;
-        if !keys.is_empty() {
-            keys.push(KeyId::PLAIN);
-        }
         keys.retain(|k| *k != but);
         Ok(keys)
     }

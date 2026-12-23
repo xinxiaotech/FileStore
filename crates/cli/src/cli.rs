@@ -107,15 +107,13 @@ pub enum KeyCommand {
         /// 存成这个新文件，不显示出来
         #[arg(long, value_name = "文件")]
         file: Option<PathBuf>,
-        /// 另做一把新的，用来换掉现在的（之后用 key change 换上）
+        /// 另做一把新的，用来换掉现在的（之后用 key change 换上）。以前准备过、没有换上的不再用
         #[arg(long)]
         new: bool,
     },
-    /// 确认备份存好了：照着存下的输入其中两组，写成 第几组=内容，例如 3=XXXXX 9=XXXXX
-    Confirm {
-        #[arg(value_name = "第几组=内容", required = true, num_args = 2..)]
-        groups: Vec<String>,
-    },
+    /// 确认备份存好了：照着存下的输入其中两组。从终端输入时会问是哪两组；从别处输入时一行一组，写成
+    /// 第几组=内容，例如 3=XXXXX
+    Confirm,
     /// 导入主密钥的备份（换了机器、本机配置丢了时），之后接入等着它的存储位置。从标准输入读，或者用
     /// --file 指定存成的文件
     Import {
@@ -342,7 +340,13 @@ pub enum LocationCommand {
     },
     /// 启用（on）、停用（off）一个存储位置的加密，或者换一把新的密钥（renew）。之后写进去的马上用新的
     /// 方式，已有的由 serve 或 mount 在后台一份份重写，期间照常读写
-    Encrypt { name: String, to: EncryptTo },
+    Encrypt {
+        name: String,
+        to: EncryptTo,
+        /// 停用最后一个加密的存储位置时要加：之后放到各存储位置的元数据库快照也不加密
+        #[arg(long)]
+        yes: bool,
+    },
     /// 列出存储位置
     List,
     /// 接入并检查每个存储位置的状态：在线与否、空间

@@ -811,6 +811,7 @@ pub fn remove_confirmed(
         forget_replicas(&tx, id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
         tx.execute("DELETE FROM data_key WHERE location_id=?1", params![loc])?;
+        crate::unchecked::forget(&tx, id)?;
         if force {
             crate::data::request_full_reconcile(&tx)?;
         }
@@ -1757,7 +1758,12 @@ fn attach_one(
         // 身份对上了才独占、清理（接着别的盘时那里的东西一点不动）。
         Ok(Some(id)) if id == rec.id => match store.claim(rec.id) {
             // 里面有这台机器打不开的内容时不接入：读不懂的副本不是坏了。
-            Ok(()) => match crate::keys::file::check_in(meta, rec.id, store.as_ref()) {
+            Ok(()) => match crate::keys::file::check_in(
+                meta,
+                rec.id,
+                store.as_ref(),
+                rec.desired == DesiredState::Enabled,
+            ) {
                 Ok(()) => return Ok(Arc::from(store)),
                 Err(e) => AttachError::Other(e.to_string()),
             },

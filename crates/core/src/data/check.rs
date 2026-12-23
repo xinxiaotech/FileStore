@@ -49,6 +49,8 @@ pub struct CheckReport {
     pub paused: Vec<LocationId>,
     /// 没能核对的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
+    /// 找别处的副本时没能在那里找（没有接入、待启用、读出错）的存储位置。
+    pub unsearched: BTreeSet<LocationId>,
     /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
     pub unsure: Vec<ObjectId>,
     /// 恢复保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
@@ -247,6 +249,7 @@ impl DataLayer {
     ) -> Result<Vec<u8>, CopyError> {
         let db = |e: DataError| CopyError::Storage(StorageError::ProcessLimit(e.to_string()));
         let mut last = None;
+        let mut no_key = None;
         // 读的时候可能正好重写完、换了密钥，旧的过了宽限期已经回收：记录变了就按新的再读。
         for _ in 0..3 {
             // 记录已经没有了的（刚移除）按不加密的找：调用方会看到记录不在，不下结论。
@@ -256,15 +259,21 @@ impl DataLayer {
             }
             last = Some(key);
             let key = key.unwrap_or(KeyId::PLAIN);
-            match self.copy_at(loc, key)?.get_from_device(object) {
+            let copies = self.copy_at(loc, key).map_err(CopyError::from);
+            no_key = None;
+            match copies.and_then(|c| c.get_from_device(object)) {
                 Err(CopyError::Storage(StorageError::NotFound)) => {}
+                // 记着的那把打不开：也许其实用着别的。都不是时，不知道有没有，不是不在了。
+                Err(CopyError::Storage(StorageError::NoKey(why))) => no_key = Some(why),
                 r => return r,
             }
         }
         let was = last.flatten().unwrap_or(KeyId::PLAIN);
         match self.find_under_other_keys(object, loc, was, (size, checksum))? {
             Some((data, now)) if self.correct_key(object, loc, was, now).map_err(db)? => Ok(data),
-            _ => Err(StorageError::NotFound.into()),
+            _ => Err(no_key
+                .map_or(StorageError::NotFound, StorageError::NoKey)
+                .into()),
         }
     }
 
@@ -294,7 +303,14 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
-        let since = self.recovery_hold()?.and_then(|h| h.started());
+        let hold = self.recovery_hold()?;
+        // 解除保护之后，没有查过的存储位置上线了：同样只读还没有核对过的。
+        let unchecked = crate::unchecked::all(&self.meta)?;
+        let marks = unchecked.iter().map(|u| u.since_ms).max();
+        let since = match (hold, marks) {
+            (Some(h), marks) => h.started().map(|t| t.max(marks.unwrap_or(0))),
+            (None, marks) => marks.filter(|t| *t > 0),
+        };
         self.check_whole(since, progress)
     }
 
@@ -338,6 +354,9 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         let started_ms = self.clock.now().0;
+        // 还没有查过的存储位置：这次从头到尾读到的，之后就说得准了。
+        let unchecked = crate::unchecked::all(&self.meta)?;
+        let absent_before = self.absent_locations();
         // 被隔离的副本也读：文件被放回、网盘恢复一致之后，它可能又通过核对。
         let rows = self.replica_rows(None)?;
         let total = rows.len();
@@ -374,6 +393,20 @@ impl DataLayer {
             progress,
         )?;
         report.earlier = earlier;
+        if !report.cancelled {
+            let absent = self.absent_locations();
+            for u in &unchecked {
+                let loc = &u.location;
+                if absent_before.contains(loc)
+                    || absent.contains(loc)
+                    || report.unsearched.contains(loc)
+                {
+                    continue;
+                }
+                let whole = !report.unreachable_at.contains(loc);
+                crate::unchecked::note_read(&self.meta, u, whole, started_ms)?;
+            }
+        }
         Ok(report)
     }
 
@@ -700,6 +733,7 @@ impl DataLayer {
             moved = refound.objects();
             report.cancelled = refound.cancelled;
             unsearched = refound.unsearched;
+            report.unsearched = unsearched.clone();
             report.refound = refound.copies;
         }
         self.flush_verified();

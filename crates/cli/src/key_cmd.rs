@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use filestore_core::data::DataLayer;
-use filestore_core::encryption;
+use filestore_core::encryption::{self, OldBackups, StillOld};
 use filestore_core::keys::{self, KeyId, Secret};
 use filestore_core::meta::Meta;
 use filestore_core::snapshot::{RecoverError, Unlock};
@@ -32,11 +32,14 @@ pub(crate) fn key(db: &Option<PathBuf>, cmd: KeyCommand) -> Result<(), Failure> 
     match cmd {
         KeyCommand::Status => status(&*open_meta(db, true)?, out),
         KeyCommand::Backup { file, new } => backup(&*open_meta(db, true)?, file, new),
-        KeyCommand::Confirm { groups } => {
+        KeyCommand::Confirm => {
             let meta = open_meta(db, true)?;
             let s = keys::master_status(&meta).map_err(text)?;
             let id = waiting(&s).ok_or("没有等着确认备份的主密钥")?;
-            confirm(&meta, id, &parse_groups(&groups)?)
+            if std::io::stdin().is_terminal() {
+                return ask(&meta, id);
+            }
+            confirm(&meta, id, &parse_groups(&read_backup(None)?)?)
         }
         KeyCommand::Import { file } => {
             let input = read_backup(file.as_deref())?;
@@ -86,10 +89,12 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
         line(format!(
             "准备好的新主密钥：编号 {}，{}",
             p.id.short(),
-            match (p.confirmed, s.master.current.is_some()) {
+            match (p.confirmed, &s.master.current) {
                 (false, _) => "还没有确认备份（key backup）",
-                (true, true) => "备份确认过了，还没有换上（key change）",
-                (true, false) => "备份确认过了，可以启用加密（location encrypt 名字 on）",
+                (true, Some(m)) if !m.present =>
+                    "备份确认过了。元数据库是换上它之前的话，接入已经用着它的存储位置就会换上",
+                (true, Some(_)) => "备份确认过了，还没有换上（key change）",
+                (true, None) => "备份确认过了，可以启用加密（location encrypt 名字 on）",
             }
         ));
     }
@@ -101,8 +106,20 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
                 l.left_count, l.left_bytes
             );
         }
-        if l.behind {
-            state += "，上面的密钥还没有换成新主密钥锁着的（上线之后更新）：之前旧主密钥的备份别扔";
+        if !l.behind.is_empty() {
+            state += &format!("，{}，旧主密钥的备份别扔", still_old(&l.behind));
+        }
+        if l.unchecked {
+            state += "，元数据库可能比它旧：整个检查一遍（serve 或 mount 运行时自动做）之前，不销毁它的密钥，也不删它上面打不开的密钥";
+        }
+        if l.plain_snapshots {
+            state += "，上面可能还有没有加密的旧元数据库快照，里面有全部文件名（能写入时换掉）";
+        }
+        if l.plain_quarantined > 0 {
+            state += &format!(
+                "，有 {} 份启用加密之前就被隔离的副本没有加密（删掉它们之前一直在）",
+                l.plain_quarantined
+            );
         }
         if l.leaked {
             state += "，还有数据用着泄露之前的密钥";
@@ -111,23 +128,45 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
     }
     line(
         if s.snapshots_encrypted {
-            "元数据库快照：放到哪个存储位置的都加密"
+            "元数据库快照：新放的都加密，不管放到哪个存储位置"
         } else {
             "元数据库快照：不加密（没有存储位置启用加密），里面有全部文件名"
         }
         .into(),
     );
     if let Some(l) = &s.leak {
-        line(format!(
-            "正在换掉可能泄露了的主密钥锁着的一切{}",
-            if l.snapshots_left.is_empty() {
-                String::new()
-            } else {
-                format!("；旧快照还没有换掉的：{}", l.snapshots_left.join("、"))
-            }
-        ));
+        let mut state = "正在换掉可能泄露了的主密钥锁着的一切".to_string();
+        if !l.snapshots_left.is_empty() {
+            state += &format!("；旧快照还没有换掉的：{}", l.snapshots_left.join("、"));
+        }
+        if !l.snapshots_newer.is_empty() {
+            state += &format!(
+                "。{} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了就删掉它们，再运行 metadata snapshot",
+                l.snapshots_newer.join("、")
+            );
+        }
+        line(state);
+    }
+    if let Some(b) = &s.old_backups {
+        line(old_backups(b));
     }
     out
+}
+
+/// 一个存储位置上还有什么要用旧主密钥打开。
+fn still_old(what: &[StillOld]) -> String {
+    let what: Vec<_> = what.iter().map(|w| w.label()).collect();
+    what.join("，")
+}
+
+/// 换主密钥之前做的加密备份。
+fn old_backups(b: &OldBackups) -> String {
+    format!(
+        "换主密钥之前用 metadata backup 做的加密备份有 {} 份，要用旧主密钥打开，最近的是 {}（{}）。重新做一份之前，旧主密钥的备份别扔",
+        b.count,
+        b.last_name,
+        filestore_core::snapshot::readable_time(b.last_at_ms)
+    )
 }
 
 const KEEP_SAFE: &str = "拿到主密钥和你的盘的人看得到全部内容；丢了它、这台机器又坏了，加密的内容谁也打不开。\
@@ -137,8 +176,8 @@ fn backup(meta: &Meta, file: Option<PathBuf>, new: bool) -> Result<(), Failure> 
     let s = keys::master_status(meta).map_err(text)?;
     let id = match (&s.current, new) {
         (Some(m), false) if s.pending.is_none() => m.id,
-        // 第一次，或者要换的新的那一把：没有就新做，已经准备好的沿用。
-        _ => keys::prepare_master(meta, new && s.pending.is_none()).map_err(text)?,
+        // 说了 --new 总是另做一把：以前准备过、没有换上的那把也可能被人看到过。没有说时，准备好的沿用。
+        _ => keys::prepare_master(meta, new).map_err(text)?,
     };
     let secret = keys::export_master(meta, id).map_err(text)?;
     match &file {
@@ -159,18 +198,20 @@ fn backup(meta: &Meta, file: Option<PathBuf>, new: bool) -> Result<(), Failure> 
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        println!(
-            "存好之后确认一下：照着存下的输入其中两组，例如 key confirm 3=XXXXX 9=XXXXX（第几组=那一组的 5 个字符）"
-        );
+        println!("存好之后用 key confirm 确认一下：照着存下的输入其中两组。没有确认过的不能用。");
         return Ok(());
     }
+    println!("\n存好了吗？不想现在确认就按 Ctrl-C，之后用 key confirm。");
+    ask(meta, id)
+}
+
+/// 在终端上随机问两组。
+fn ask(meta: &Meta, id: KeyId) -> Result<(), Failure> {
     // 每次问的组不同；从不会用到的随机数里取。
     let pick = KeyId::random().0;
     let a = 1 + pick[0] as usize % keys::KEY_GROUPS;
     let b = 1 + (a + pick[1] as usize % (keys::KEY_GROUPS - 1)) % keys::KEY_GROUPS;
-    println!(
-        "\n存好了吗？照着存下的输入其中两组确认一下（不想现在确认就按 Ctrl-C，之后用 key confirm）。"
-    );
+    println!("照着存下的（编号 {}）输入其中两组：", id.short());
     let mut typed = Vec::new();
     for n in [a, b] {
         print!("第 {n} 组：");
@@ -196,14 +237,15 @@ fn confirm(meta: &Meta, id: KeyId, typed: &[(usize, String)]) -> Result<(), Fail
     Ok(())
 }
 
-fn parse_groups(args: &[String]) -> Result<Vec<(usize, String)>, Failure> {
-    args.iter()
+fn parse_groups(input: &str) -> Result<Vec<(usize, String)>, Failure> {
+    let lines = input.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines
         .map(|a| {
             let (n, t) = a
                 .split_once('=')
                 .ok_or_else(|| format!("“{a}”要写成 第几组=那一组的 5 个字符"))?;
             let n = n.trim().parse().map_err(|_| format!("“{n}”不是第几组"))?;
-            Ok((n, t.to_string()))
+            Ok((n, t.trim().to_string()))
         })
         .collect()
 }
@@ -277,7 +319,7 @@ pub(crate) fn attach_waiting(
 
 /// 换上准备好的新主密钥。
 pub(crate) fn change(layer: &DataLayer, leaked: bool, out: &mut dyn Write) -> Result<(), Failure> {
-    let behind = encryption::change_master(layer, leaked).map_err(text)?;
+    let old = encryption::change_master(layer, leaked).map_err(text)?;
     let mut line = |l: &str| writeln!(out, "{l}").map_err(text);
     if leaked {
         line(
@@ -287,14 +329,20 @@ pub(crate) fn change(layer: &DataLayer, leaked: bool, out: &mut dyn Write) -> Re
     } else {
         line("换上了新主密钥。数据没有动，不用重写。")?;
     }
-    if behind.is_empty() {
-        line("各存储位置都更新了，旧主密钥的备份可以不要了。")
-    } else {
-        line(&format!(
-            "这些存储位置现在没有更新，上线之后会自动更新：{}。更新之前别扔旧主密钥的备份：机器和别的盘都没了、只剩它们时要用。",
-            behind.join("、")
-        ))
+    if old.is_none() {
+        return line("各存储位置都更新了，旧主密钥的备份可以不要了。");
     }
+    line("旧主密钥的备份现在别扔，这些还要用它打开：")?;
+    for (name, what) in &old.locations {
+        line(&format!("  {name}：{}", still_old(what)))?;
+    }
+    if let Some(b) = &old.backups {
+        line(&format!("  {}", old_backups(b)))?;
+    }
+    if !old.locations.is_empty() {
+        line("存储位置上的，serve 或 mount 运行时、能写入时自动更新。key status 看还剩什么。")?;
+    }
+    Ok(())
 }
 
 /// `location encrypt`。
@@ -302,6 +350,7 @@ pub(crate) fn encrypt(
     layer: &DataLayer,
     name: &str,
     to: EncryptTo,
+    yes: bool,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     let left = |layer: &DataLayer| -> Result<u64, Failure> {
@@ -326,6 +375,11 @@ pub(crate) fn encrypt(
             }
         }
         EncryptTo::Off => {
+            if !yes && encryption::is_last_encrypted(layer, name).map_err(text)? {
+                return Err(format!(
+                    "{name} 是最后一个加密的存储位置。停用之后，放到各存储位置的元数据库快照也不加密，里面有全部文件名。确定要停用就加 --yes"
+                ));
+            }
             if !encryption::set_encrypted(layer, name, false).map_err(text)? {
                 return line(format!("{name} 本来就没有加密"));
             }

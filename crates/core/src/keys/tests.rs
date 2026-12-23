@@ -38,10 +38,13 @@ fn a_new_master_key_waits_until_its_backup_is_confirmed() {
     confirm_backup(&meta, id, &typed(&s, &[3, 12])).unwrap();
     crate::encryption::ready(&meta).unwrap();
 
-    // 怀疑泄露时另做一把，没有用上的丢掉。
+    // 怀疑泄露时另做一把。确认过备份的那把还留着，只是不再等着换上；没有确认过的丢掉。
+    let unseen = prepare_master(&meta, true).unwrap();
     let other = prepare_master(&meta, true).unwrap();
     assert_ne!(other, id);
-    assert!(export_master(&meta, id).is_err());
+    assert!(export_master(&meta, unseen).is_err());
+    assert!(export_master(&meta, id).is_ok());
+    assert_eq!(master_status(&meta).unwrap().pending.unwrap().id, other);
     // 换一个程序打开还在：存在文件里。
     let again = Meta::open_memory().unwrap();
     again

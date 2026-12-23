@@ -998,6 +998,12 @@ impl DataLayer {
                 "SELECT object_id, location_id, key_id FROM gc_queue WHERE due_at <= ?1
                  ORDER BY due_at, object_id, location_id, key_id",
             )?;
+            // 还没有查过的存储位置上一个文件也不删：记录说多余的那份可能是最后一份好的。
+            let unread: BTreeSet<LocationId> = crate::unchecked::all_in(c)?
+                .into_iter()
+                .filter(|u| u.read_at_ms.is_none())
+                .map(|u| u.location)
+                .collect();
             let rows = stmt.query_map(params![now], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
@@ -1008,7 +1014,10 @@ impl DataLayer {
             let mut v = Vec::new();
             for row in rows {
                 let (o, l, k) = row?;
-                v.push((ObjectId(to16(o)?), LocationId(to16(l)?), k));
+                let l = LocationId(to16(l)?);
+                if !unread.contains(&l) {
+                    v.push((ObjectId(to16(o)?), l, k));
+                }
             }
             Ok(v)
         })?;
@@ -1737,7 +1746,12 @@ codec,
                     ReadFor::Copy => c.get_from_device(object_id),
                     ReadFor::Content => c.get(object_id),
                 });
-                if got == Err(CopyError::Storage(StorageError::NotFound)) {
+                if matches!(
+                    got,
+                    Err(CopyError::Storage(
+                        StorageError::NotFound | StorageError::NoKey(_)
+                    ))
+                ) {
                     // 元数据库从旧快照恢复之后，副本可能在那之后换过密钥。
                     let known = (stored_size, checksum);
                     match self.find_under_other_keys(object_id, r.loc, r.key, known) {

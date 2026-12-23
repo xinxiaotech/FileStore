@@ -695,11 +695,11 @@ pub(crate) fn start_daemon(
                     Command::Metadata(MetadataCommand::Backup { dest, plain }) => {
                         crate::commands::backup(&meta, &dest, plain, io.out)
                     }
-                    Command::Location(LocationCommand::Encrypt { name, to }) => {
+                    Command::Location(LocationCommand::Encrypt { name, to, yes }) => {
                         // 可能刚添加，下一次探测还没到：先接入。
                         live.attach_added(&layer, &drivers);
                         live.invalidate();
-                        let r = crate::key_cmd::encrypt(&layer, &name, to, io.out);
+                        let r = crate::key_cmd::encrypt(&layer, &name, to, yes, io.out);
                         live.invalidate();
                         r
                     }

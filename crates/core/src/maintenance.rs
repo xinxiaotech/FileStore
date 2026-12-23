@@ -232,9 +232,32 @@ impl RecoveryWatch {
             .filter(|l| l.observed == ObservedState::Online && l.desired != DesiredState::Pending)
             .map(|l| (l.id, self.online.get(&l.id).copied().unwrap_or(now)))
             .collect();
-        let Ok(Some(hold)) = layer.recovery_hold() else {
-            self.tried = None;
-            return false;
+        let hold = match layer.recovery_hold() {
+            Ok(Some(h)) => h,
+            // 没有保护（解除了），还有没查过的存储位置：它在线就查。读过、有副本读不出来的隔 `gap` 再查。
+            Ok(None) => {
+                let marks = crate::unchecked::all(layer.meta()).unwrap_or_default();
+                let due = marks.iter().any(|u| {
+                    let since = |t: u64| now.saturating_sub(t);
+                    let Some(at) = self.online.get(&u.location).copied() else {
+                        return false;
+                    };
+                    let waited =
+                        |d: Duration| self.tried.is_none_or(|t| since(t) >= d.as_millis() as u64);
+                    match u.read_at_ms {
+                        None => self.tried < Some(at) || waited(RECOVERY_CHECK_RETRY),
+                        Some(t) => since(t) >= gap.as_millis() as u64 && waited(gap),
+                    }
+                });
+                if due || marks.is_empty() {
+                    self.tried = due.then_some(now);
+                }
+                return due;
+            }
+            Err(_) => {
+                self.tried = None;
+                return false;
+            }
         };
         let waited = |d: Duration| {
             self.tried
@@ -572,7 +595,7 @@ fn auto_worker(
             }
             // 快照：巡视线程叫了之后可能已经做过一次（手动的刚做完），不再到期就不做。
             if kind == Kind::Snapshot
-                && !crate::snapshot::next_at(layer.meta())
+                && !crate::snapshot::due_at(layer)
                     .ok()
                     .flatten()
                     .is_some_and(|next| next <= now_ms())
@@ -582,12 +605,16 @@ fn auto_worker(
             // 恢复之后的检查：等着的时候已经做完了一次（比如用户手动的），就不用再做；做着的时候
             // 又有没查全的存储位置上线的除外。
             if kind == Kind::Check
-                && layer.recovery_hold().ok().flatten().is_none_or(|h| {
-                    h.checked.is_some_and(|c| {
+                && match layer.recovery_hold().ok().flatten() {
+                    Some(h) => h.checked.is_some_and(|c| {
                         c.at_ms >= guard.check_asked_ms
                             && came_online_since(&c, &guard.online_since).is_none()
-                    })
-                })
+                    }),
+                    None => crate::unchecked::all(layer.meta())
+                        .unwrap_or_default()
+                        .iter()
+                        .all(|u| u.read_at_ms.is_some_and(|t| t >= guard.check_asked_ms)),
+                }
             {
                 continue;
             }
@@ -742,7 +769,7 @@ fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let meta = layer.meta();
     let (true, Ok(Some(next)), Ok((every, _))) = (
         any,
-        crate::snapshot::next_at(meta),
+        crate::snapshot::due_at(layer),
         crate::snapshot::every(meta),
     ) else {
         tasks.remove_schedule(Kind::Snapshot);

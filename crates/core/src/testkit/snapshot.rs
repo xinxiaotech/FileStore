@@ -278,20 +278,50 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
     assert_eq!(last.unwrap().newer, rep.newer);
 }
 
+/// 同一份内容，但取的时候是第 `seq` 份、时间是 `at_ms`（里面和名字里都是）：名字和内容。
+fn as_taken(name: &str, bytes: &[u8], seq: u64, at_ms: u64) -> (SnapshotName, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.db");
+    std::fs::write(&db, zstd::decode_all(bytes).unwrap()).unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = c
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    for (k, v) in [("snapshot_seq", seq), ("snapshot_taken", at_ms)] {
+        c.execute(
+            "UPDATE param SET value=?2 WHERE key=?1",
+            [k, &v.to_string()],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let bytes = zstd::encode_all(&*std::fs::read(&db).unwrap(), 3).unwrap();
+    let name = SnapshotName {
+        seq,
+        at_ms,
+        size: bytes.len() as u64,
+        crc: crc32fast::hash(&bytes),
+        ..SnapshotName::parse(name).unwrap()
+    };
+    (name, bytes)
+}
+
 /// 时钟曾经拨快过：记下的“最近一次成功”在将来，也不挡住之后的快照；恢复时不悄悄选将来的那份，请用户
 /// 指定；恢复出的元数据库接着找到的最大序号往下排。
 #[test]
 fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
     let r = rig(1);
     let rep = take(&r).unwrap();
-    let mut early = SnapshotName::parse(&rep.name).unwrap();
+    let early = SnapshotName::parse(&rep.name).unwrap();
     let bytes = {
         let mut v = Vec::new();
         r.stores[0].get_snapshot(&rep.name, &mut v).unwrap();
         v
     };
     r.stores[0].delete_snapshot(&rep.name).unwrap();
-    early.at_ms += 400 * 24 * 3600 * 1000;
+    let ahead = early.at_ms + 400 * 24 * 3600 * 1000;
+    let (early, bytes) = as_taken(&rep.name, &bytes, early.seq, ahead);
     r.controls[0].overwrite_snapshot(&early.format(), bytes);
     r.meta
         .put_param("snapshot_last_ok", Some(&early.at_ms.to_string()))
@@ -343,11 +373,13 @@ fn two_histories_are_not_chosen_between_without_the_user() {
             r.stores[1].delete_snapshot(&n).ok();
         }
     }
+    let contents = std::cell::RefCell::new(std::collections::HashMap::new());
     let name = |seq: u64, at_ms: u64| {
-        let mut n = SnapshotName::parse(&first.name).unwrap();
-        (n.seq, n.at_ms) = (seq, at_ms);
+        let (n, bytes) = as_taken(&first.name, &good, seq, at_ms);
+        contents.borrow_mut().insert(n.format(), bytes);
         n.format()
     };
+    let content = |n: &String| contents.borrow()[n].clone();
     let sources = || -> Vec<Source> {
         (0..2)
             .map(|i| Source {
@@ -364,12 +396,12 @@ fn two_histories_are_not_chosen_between_without_the_user() {
             [name(4, at(90)), name(9, at(50))],
             [name(4, at(20)), name(5, at(10))],
         );
-        r.controls[0].overwrite_snapshot(&common, good.clone());
+        r.controls[0].overwrite_snapshot(&common, content(&common));
         for n in &lost {
-            r.controls[0].overwrite_snapshot(n, good.clone());
+            r.controls[0].overwrite_snapshot(n, content(n));
         }
         for n in &now_used {
-            r.controls[1].overwrite_snapshot(n, good.clone());
+            r.controls[1].overwrite_snapshot(n, content(n));
         }
         let target = r.db.with_file_name(format!("back{ahead}.db"));
         let before = std::fs::read_dir(target.parent().unwrap()).unwrap().count();

@@ -12,6 +12,7 @@ pub mod naming;
 pub mod object_store;
 mod periodic;
 mod quarantine;
+mod recovered_keys;
 mod recovery;
 mod refind;
 mod removal;

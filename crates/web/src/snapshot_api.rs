@@ -81,7 +81,7 @@ pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     let (keep, keep_builtin) = snapshot::keep(meta).map_err(fs_err)?;
     let (last, last_ok) = snapshot::last(meta).map_err(fs_err)?;
     let now = now_ms();
-    let next = snapshot::next_at(meta)
+    let next = snapshot::due_at(&svc.layer)
         .map_err(fs_err)?
         .filter(|_| filestore_core::snapshot::wanted(&*svc.live))
         .map(|t| t.max(now));

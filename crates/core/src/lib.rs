@@ -23,6 +23,7 @@ pub mod snapshot;
 pub mod speed;
 pub mod storage;
 pub mod tasks;
+pub mod unchecked;
 mod util;
 
 #[cfg(test)]

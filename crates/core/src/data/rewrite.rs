@@ -80,6 +80,12 @@ impl DataLayer {
         self.view()
             .iter()
             .filter(|l| l.writable())
+            .filter(|l| {
+                matches!(
+                    self.meta.with(|c| crate::unchecked::unread(c, l.id)),
+                    Ok(false)
+                )
+            })
             .any(|l| self.has_stale_copies(l.id).unwrap_or(false))
     }
 
@@ -160,6 +166,8 @@ impl DataLayer {
                 DesiredState::Enabled if !l.available() => Some("离线"),
                 DesiredState::Enabled => None,
             };
+            let unread = self.meta.with(|c| crate::unchecked::unread(c, l.id))?;
+            let why = why.or(unread.then_some("还没有查过它上面实际有什么，查过之后再重写"));
             if let Some(why) = why {
                 report.waiting.push((l.name, why.into()));
                 continue;

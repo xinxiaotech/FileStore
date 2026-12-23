@@ -414,10 +414,10 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
         }
-        LocationCommand::Encrypt { name, to } => {
+        LocationCommand::Encrypt { name, to, yes } => {
             // 没有常驻进程：在这个进程里接入它。
             let o = open_all(db, Need::Report)?;
-            crate::key_cmd::encrypt(&o.layer, &name, to, &mut std::io::stdout())?;
+            crate::key_cmd::encrypt(&o.layer, &name, to, yes, &mut std::io::stdout())?;
         }
         LocationCommand::List => {
             let meta = open_meta(db, true)?;
@@ -1157,7 +1157,7 @@ pub(crate) fn print_snapshots(
             .any(|t| t.kind == filestore_core::tasks::Kind::Snapshot)
     });
     let all = snapshot::list(layer).map_err(err)?;
-    let next = match (snapshot::next_at(meta).map_err(err)?, running) {
+    let next = match (snapshot::due_at(layer).map_err(err)?, running) {
         (_, true) => "正在做".to_string(),
         (None, _) => "不定期做，只在手动时做（metadata snapshot）".to_string(),
         (Some(_), _) if all.is_empty() => "还没有存储位置，添加之后才做".to_string(),

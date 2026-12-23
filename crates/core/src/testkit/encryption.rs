@@ -209,7 +209,7 @@ impl World {
 }
 
 /// 从这些目录恢复用的来源。
-fn sources(dirs: &[PathBuf]) -> Vec<Source> {
+pub fn sources(dirs: &[PathBuf]) -> Vec<Source> {
     let open = |d: &PathBuf| Source {
         label: d.display().to_string(),
         store: Arc::new(LocalStore::read_only(d).unwrap()),
@@ -596,11 +596,10 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     let e = encryption::change_master(&w.r().layer, false).unwrap_err();
     assert!(e.to_string().contains("备份"), "{e}");
     let second = confirm(&w.r().meta, next);
-    assert_eq!(
-        encryption::change_master(&w.r().layer, false).unwrap(),
-        ["b"]
-    );
-    assert!(w.status("b").behind && !w.status("a").behind);
+    encryption::change_master(&w.r().layer, false).unwrap();
+    use encryption::StillOld;
+    assert_eq!(w.status("b").behind, [StillOld::Keys]);
+    assert!(w.status("a").behind.is_empty());
     w.assert_reads(&all);
     // 旧的还留在这台机器上，直到 b 更新。
     let here = |w: &World| -> BTreeSet<KeyId> {
@@ -615,7 +614,7 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     w.start();
     assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
     assert!(encryption::upkeep(&w.r().layer).is_empty());
-    assert!(!w.status("b").behind);
+    assert!(w.status("b").behind.is_empty());
     assert_eq!(here(&w), BTreeSet::from([next]));
     // 只有新的那把，换一台机器也都打得开。
     w.stop();
@@ -855,7 +854,7 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     let s = encryption::status(&w.r().meta).unwrap();
     assert_eq!(s.leak, None, "{s:?}");
     // 去掉旧主密钥之后，密钥文件马上又写了一遍，不会还说等着更新。
-    assert!(s.locations.iter().all(|l| !l.behind), "{s:?}");
+    assert!(s.locations.iter().all(|l| l.behind.is_empty()), "{s:?}");
     assert_eq!(s.master.current.unwrap().id, next);
     assert!(s.master.pending.is_none());
     w.start();
@@ -864,7 +863,7 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     let stored = w.r().meta.stored_masters().unwrap();
     assert_eq!(stored.iter().map(|m| m.id).collect::<Vec<_>>(), [next]);
     // 旧的编号在哪里都没有了，也没有一份快照能用它打开。
-    let old = leaked.master_id().to_string();
+    let old = format!("\"id\":\"{}\"", leaked.master_id());
     for at in ["a", "b", "c"] {
         assert!(!found_in(&w.location_dir(at), old.as_bytes()), "{at}");
         let from = sources(&[w.location_dir(at)]);
@@ -920,8 +919,11 @@ fn a_crash_between_any_two_steps_of_changing_a_leaked_master_key_loses_nothing()
         assert_eq!(s.leak, None, "{at}：{s:?}");
         assert_eq!(s.master.current.unwrap().id, next, "{at}");
         assert!(s.master.pending.is_none(), "{at}");
-        assert!(s.locations.iter().all(|l| !l.behind && !l.leaked), "{at}");
-        let old = leaked.master_id().to_string();
+        assert!(
+            s.locations.iter().all(|l| l.behind.is_empty() && !l.leaked),
+            "{at}"
+        );
+        let old = format!("\"id\":\"{}\"", leaked.master_id());
         for name in ["a", "b"] {
             assert!(!found_in(&w.location_dir(name), old.as_bytes()), "{at}");
         }

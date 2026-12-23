@@ -163,15 +163,18 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             v.extend(["--".into(), dest.display().to_string()]);
             v
         }
-        Command::Location(LocationCommand::Encrypt { name, to }) => {
+        Command::Location(LocationCommand::Encrypt { name, to, yes }) => {
             let to = match to {
                 EncryptTo::On => "on",
                 EncryptTo::Off => "off",
                 EncryptTo::Renew => "renew",
             };
-            ["location", "encrypt", "--", name, to]
-                .map(String::from)
-                .to_vec()
+            let mut v = vec!["location".to_string(), "encrypt".into()];
+            if *yes {
+                v.push("--yes".into());
+            }
+            v.extend(["--".into(), name.clone(), to.into()]);
+            v
         }
         // 主密钥经标准输入传过去，不放在参数里。
         Command::Key(KeyCommand::Import { .. }) => vec!["key".into(), "import".into()],

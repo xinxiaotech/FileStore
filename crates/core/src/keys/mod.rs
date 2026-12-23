@@ -491,10 +491,13 @@ pub fn master_status(meta: &Meta) -> Result<MasterStatus, KeyError> {
             info,
         )
     });
+    // 销毁了的、另做一把时跳过去的，还存在这台机器上也不是等着换上的。
+    let mut not_next = crate::encryption::destroyed_masters(meta)?;
+    not_next.extend(passed_over(meta)?);
     let pending = stored
         .iter()
         .rev()
-        .find(|m| !known.contains(&m.id))
+        .find(|m| !known.contains(&m.id) && !not_next.contains(&m.id))
         .map(info);
     let have: BTreeSet<KeyId> = stored.iter().map(|m| m.id).collect();
     let mut wanted: BTreeSet<KeyId> = meta.wanted_masters().into_iter().collect();
@@ -522,8 +525,18 @@ fn known_masters(c: &mut Connection) -> Result<(Option<(KeyId, u64)>, BTreeSet<K
     Ok((current(c)?, known))
 }
 
+/// 确认过备份、没有换上，后来又另做了一把的主密钥（编号），记在 `param` 里。
+const PASSED_OVER_KEY: &str = "passed_over_masters";
+
+fn passed_over(meta: &Meta) -> Result<BTreeSet<KeyId>, DataError> {
+    let ids = meta.get_param(PASSED_OVER_KEY)?.unwrap_or_default();
+    Ok(ids.split_whitespace().filter_map(KeyId::parse).collect())
+}
+
 /// 准备一把新的主密钥：存进本机配置、落盘，还没有用它锁任何东西。已经有一把没有用上的，沿用那一把；
-/// `fresh` 时总是另做一把（怀疑泄露了，那一把可能也被看到过），没有用上的丢掉。返回它的编号。
+/// `fresh` 时总是另做一把（怀疑泄露了，那一把可能也被看到过）。没有用上的那把，备份没有确认过的丢掉；确认
+/// 过的留在这台机器上，只是不再等着换上：元数据库是恢复出来的旧的时，它可能正锁着存储位置上的东西。
+/// 返回新的编号。
 pub fn prepare_master(meta: &Meta, fresh: bool) -> Result<KeyId, KeyError> {
     let _one = meta.keys.change.lock().unwrap();
     let status = master_status(meta)?;
@@ -537,8 +550,14 @@ pub fn prepare_master(meta: &Meta, fresh: bool) -> Result<KeyId, KeyError> {
     }
     let secret = Secret::random();
     let id = secret.master_id();
+    if let Some(p) = status.pending.as_ref().filter(|p| p.confirmed) {
+        let mut ids = passed_over(meta)?;
+        ids.insert(p.id);
+        let ids: Vec<String> = ids.iter().map(KeyId::to_string).collect();
+        meta.put_param(PASSED_OVER_KEY, Some(&ids.join(" ")))?;
+    }
     meta.change_stored_masters(|keys| {
-        if let Some(p) = &status.pending {
+        if let Some(p) = status.pending.as_ref().filter(|p| !p.confirmed) {
             keys.retain(|k| k.id != p.id);
         }
         keys.push(StoredMaster {
