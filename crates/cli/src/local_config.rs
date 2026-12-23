@@ -15,6 +15,8 @@
 
 use std::path::{Path, PathBuf};
 
+use filestore_web::MountFlags;
+
 /// 指定本机配置目录的环境变量。
 pub const DIR_VAR: &str = "FILESTORE_CONFIG_DIR";
 
@@ -26,8 +28,7 @@ const VERSION: u32 = 1;
 pub struct AutoMount {
     pub mountpoint: PathBuf,
     pub subtree: String,
-    pub read_only: bool,
-    pub allow_other: bool,
+    pub flags: MountFlags,
 }
 
 /// 一个文件系统在这台机器上的自动挂载记录。
@@ -183,8 +184,7 @@ impl AutoMounts {
                             unescape(f[1]).ok_or_else(|| bad("的挂载点写法不对"))?,
                         ),
                         subtree: unescape(f[2]).ok_or_else(|| bad("的子目录写法不对"))?,
-                        read_only: false,
-                        allow_other: false,
+                        flags: MountFlags::default(),
                     };
                     for opt in &f[3..] {
                         let (k, v) = opt.split_once('=').ok_or_else(|| bad("的选项写法不对"))?;
@@ -194,8 +194,8 @@ impl AutoMounts {
                             _ => return Err(bad("的选项只能是 yes 或 no")),
                         };
                         match k {
-                            "read_only" => m.read_only = v,
-                            "allow_other" => m.allow_other = v,
+                            "read_only" => m.flags.read_only = v,
+                            "allow_other" => m.flags.allow_other = v,
                             _ => return Err(bad(&format!("有不认识的选项 {k}"))),
                         }
                     }
@@ -230,8 +230,8 @@ impl AutoMounts {
                 "mount {} {} read_only={} allow_other={}\n",
                 escape(mp),
                 escape(&m.subtree),
-                yes_no(m.read_only),
-                yes_no(m.allow_other)
+                yes_no(m.flags.read_only),
+                yes_no(m.flags.allow_other)
             ));
         }
         Ok(s)
@@ -311,8 +311,10 @@ mod tests {
         AutoMount {
             mountpoint: PathBuf::from(mp),
             subtree: "/照片 2024".into(),
-            read_only: true,
-            allow_other: false,
+            flags: MountFlags {
+                read_only: true,
+                allow_other: false,
+            },
         }
     }
 
@@ -325,14 +327,14 @@ mod tests {
         assert!(c.load().unwrap().is_empty());
         let a = sample("/mnt/a b%c\t挂载");
         let mut b = sample("/mnt/b");
-        b.read_only = false;
-        b.allow_other = true;
+        b.flags.read_only = false;
+        b.flags.allow_other = true;
         c.set(a.clone()).unwrap();
         c.set(b.clone()).unwrap();
         assert_eq!(c.load().unwrap(), vec![a.clone(), b.clone()]);
         // 换掉同一个挂载点的记录，去掉一条。
         let mut a2 = a.clone();
-        a2.read_only = false;
+        a2.flags.read_only = false;
         c.set(a2.clone()).unwrap();
         c.remove(&b.mountpoint).unwrap();
         assert_eq!(c.load().unwrap(), vec![a2]);

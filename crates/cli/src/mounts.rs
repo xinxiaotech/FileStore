@@ -15,6 +15,8 @@ use filestore_core::naming::{Ctx, Fs, Kind};
 
 use crate::local_config::{AutoMount, AutoMounts};
 
+/// 挂载时可以开关的选项。
+pub use filestore_web::MountFlags as Flags;
 /// 列表里一个挂载的状态：挂着；被外部卸载了（现在没有挂着，记录还在）；或者没有挂上
 /// （常驻进程启动时自动挂载失败）。
 pub use filestore_web::MountStatus as Status;
@@ -23,9 +25,7 @@ pub use filestore_web::MountStatus as Status;
 pub struct Info {
     pub mountpoint: PathBuf,
     pub subtree: String,
-    pub read_only: bool,
-    /// 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。
-    pub allow_other: bool,
+    pub flags: Flags,
     /// 记在本机配置里，常驻进程启动时自动挂载。
     pub auto_mount: bool,
     /// 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能自动挂载。
@@ -40,8 +40,7 @@ struct Record {
     mountpoint: PathBuf,
     /// 记的是路径，每次挂载时再找这个目录：它要是改了名或删了，重新挂载会失败并说明。
     subtree: String,
-    read_only: bool,
-    allow_other: bool,
+    flags: Flags,
     /// 记在本机配置里。
     auto: bool,
     /// 前台运行的 mount 在命令行上给的：只在这次运行里有效，不能自动挂载。
@@ -53,8 +52,7 @@ impl Record {
         AutoMount {
             mountpoint: self.mountpoint.clone(),
             subtree: self.subtree.clone(),
-            read_only: self.read_only,
-            allow_other: self.allow_other,
+            flags: self.flags,
         }
     }
 }
@@ -98,8 +96,7 @@ pub fn line(
     mountpoint: &Path,
     status: Option<(Status, Option<&str>)>,
     subtree: &str,
-    read_only: bool,
-    allow_other: bool,
+    flags: Flags,
     auto_mount: bool,
     this_run_only: bool,
 ) -> String {
@@ -112,10 +109,10 @@ pub fn line(
         });
     }
     s.push_str(&format!("  文件系统的 {subtree}"));
-    if read_only {
+    if flags.read_only {
         s.push_str("  只读");
     }
-    if allow_other {
+    if flags.allow_other {
         s.push_str("  允许其他用户访问");
     }
     if auto_mount {
@@ -136,10 +133,16 @@ pub fn line(
     target_os = "macos",
     all(windows, feature = "winfsp")
 ))]
-pub fn same_options(r: &AutoMount, subtree: &str, read_only: bool, allow_other: bool) -> bool {
-    r.subtree == subtree
-        && r.read_only == read_only
-        && r.allow_other == (allow_other && sys::HAS_ALLOW_OTHER)
+pub fn same_options(r: &AutoMount, subtree: &str, flags: Flags) -> bool {
+    r.subtree == subtree && r.flags == available(flags)
+}
+
+/// 去掉这个系统上没有的选项。
+fn available(flags: Flags) -> Flags {
+    Flags {
+        allow_other: flags.allow_other && sys::HAS_ALLOW_OTHER,
+        ..flags
+    }
 }
 
 /// 常驻进程一启动就调用，在起别的线程、接入存储位置之前：准备好卸载要用的东西，之后有存储位置
@@ -225,8 +228,7 @@ impl Mounts {
             let record = Record {
                 mountpoint: r.mountpoint,
                 subtree: r.subtree,
-                read_only: r.read_only,
-                allow_other: r.allow_other,
+                flags: r.flags,
                 auto: true,
                 this_run_only: false,
             };
@@ -320,7 +322,7 @@ impl Mounts {
         if self.fs.getattr(ino).map_err(|e| e.to_string())?.kind != Kind::Dir {
             return Err(format!("{} 不是目录", r.subtree));
         }
-        let h = sys::mount(&self.fs, &r.mountpoint, ino, r.read_only, r.allow_other)?;
+        let h = sys::mount(&self.fs, &r.mountpoint, ino, r.flags)?;
         let mut all = self.detachers.lock().unwrap();
         // 同一个挂载点上一次的已经不在了，否则挂不上。
         all.retain(|(p, _)| *p != r.mountpoint);
@@ -334,15 +336,13 @@ impl Mounts {
         &self,
         mountpoint: &Path,
         subtree: &str,
-        read_only: bool,
-        allow_other: bool,
+        flags: Flags,
         auto: bool,
     ) -> Result<(), String> {
         self.add(Record {
             mountpoint: sys::normalize(mountpoint)?,
             subtree: subtree.to_string(),
-            read_only,
-            allow_other: allow_other && sys::HAS_ALLOW_OTHER,
+            flags: available(flags),
             auto,
             this_run_only: false,
         })
@@ -359,14 +359,12 @@ impl Mounts {
         &self,
         mountpoint: &Path,
         subtree: &str,
-        read_only: bool,
-        allow_other: bool,
+        flags: Flags,
     ) -> Result<(), String> {
         self.add(Record {
             mountpoint: sys::normalize(mountpoint)?,
             subtree: subtree.to_string(),
-            read_only,
-            allow_other: allow_other && sys::HAS_ALLOW_OTHER,
+            flags: available(flags),
             auto: false,
             this_run_only: true,
         })
@@ -556,8 +554,7 @@ impl Mounts {
             .map(|e| Info {
                 mountpoint: e.record.mountpoint.clone(),
                 subtree: e.record.subtree.clone(),
-                read_only: e.record.read_only,
-                allow_other: e.record.allow_other,
+                flags: e.record.flags,
                 auto_mount: e.record.auto,
                 this_run_only: e.record.this_run_only,
                 status: e.status(),
@@ -628,8 +625,7 @@ impl filestore_web::MountControl for Mounts {
             .map(|m| filestore_web::MountInfo {
                 mountpoint: m.mountpoint.display().to_string(),
                 subtree: m.subtree,
-                read_only: m.read_only,
-                allow_other: m.allow_other,
+                flags: m.flags,
                 auto_mount: m.auto_mount,
                 this_run_only: m.this_run_only,
                 status: m.status,
@@ -647,18 +643,10 @@ impl filestore_web::MountControl for Mounts {
         &self,
         mountpoint: &str,
         subtree: &str,
-        read_only: bool,
-        allow_other: bool,
+        flags: Flags,
         auto_mount: bool,
     ) -> Result<(), String> {
-        Mounts::mount(
-            self,
-            Path::new(mountpoint),
-            subtree,
-            read_only,
-            allow_other,
-            auto_mount,
-        )
+        Mounts::mount(self, Path::new(mountpoint), subtree, flags, auto_mount)
     }
 
     fn set_auto_mount(&self, mountpoint: &str, on: bool) -> Result<(), String> {
@@ -754,16 +742,10 @@ mod sys {
         filestore_fuse::is_mounted(p)
     }
 
-    pub fn mount(
-        fs: &Arc<Fs>,
-        p: &Path,
-        root: u64,
-        read_only: bool,
-        allow_other: bool,
-    ) -> Result<Handle, String> {
+    pub fn mount(fs: &Arc<Fs>, p: &Path, root: u64, flags: Flags) -> Result<Handle, String> {
         let opts = filestore_fuse::MountOptions {
-            allow_other,
-            read_only,
+            allow_other: flags.allow_other,
+            read_only: flags.read_only,
             root,
         };
         filestore_fuse::spawn(fs.clone(), p, &opts).map_err(|e| {
@@ -865,18 +847,15 @@ mod sys {
         root_of(p).exists()
     }
 
-    pub fn mount(
-        fs: &Arc<Fs>,
-        p: &Path,
-        root: u64,
-        read_only: bool,
-        _allow_other: bool,
-    ) -> Result<Handle, String> {
+    pub fn mount(fs: &Arc<Fs>, p: &Path, root: u64, flags: Flags) -> Result<Handle, String> {
         use std::sync::OnceLock;
         static INIT: OnceLock<Result<(), String>> = OnceLock::new();
         INIT.get_or_init(|| filestore_winfsp::init().map_err(|e| format!("{e}；请先安装 WinFsp")))
             .clone()?;
-        let opts = filestore_winfsp::MountOptions { root, read_only };
+        let opts = filestore_winfsp::MountOptions {
+            root,
+            read_only: flags.read_only,
+        };
         filestore_winfsp::mount(fs.clone(), p.to_str(), &opts)
             .map(|m| Handle(Arc::new(Mutex::new(Some(m)))))
     }
@@ -939,7 +918,7 @@ mod sys {
     pub fn alive(_: &Path) -> bool {
         false
     }
-    pub fn mount(_: &Arc<Fs>, _: &Path, _: u64, _: bool, _: bool) -> Result<Handle, String> {
+    pub fn mount(_: &Arc<Fs>, _: &Path, _: u64, _: Flags) -> Result<Handle, String> {
         Err(UNSUPPORTED.into())
     }
     pub fn unmount(_: &mut Handle) -> Result<(), String> {
@@ -989,20 +968,29 @@ mod tests {
                 .set(AutoMount {
                     mountpoint: m.clone(),
                     subtree: "/".into(),
-                    read_only: true,
-                    allow_other: false,
+                    flags: Flags {
+                        read_only: true,
+                        ..Flags::default()
+                    },
                 })
                 .unwrap();
         }
         let mounts = Mounts::new(fs, AutoMounts::in_dir(&conf, &db));
         // a：挂上，不勾自动挂载；b：挂上，勾了自动挂载、读写。
-        mounts.mount(&a, "/", false, false, false).unwrap();
-        mounts.mount(&b, "/", false, false, true).unwrap();
+        mounts.mount(&a, "/", Flags::default(), false).unwrap();
+        mounts.mount(&b, "/", Flags::default(), true).unwrap();
         let said = mounts.mount_recorded();
         let list = mounts.list();
         let got: Vec<_> = list
             .iter()
-            .map(|m| (m.mountpoint.clone(), m.status, m.read_only, m.auto_mount))
+            .map(|m| {
+                (
+                    m.mountpoint.clone(),
+                    m.status,
+                    m.flags.read_only,
+                    m.auto_mount,
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -1015,7 +1003,7 @@ mod tests {
         let left = config.load().unwrap();
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(left[0].mountpoint, b);
-        assert!(!left[0].read_only);
+        assert!(!left[0].flags.read_only);
         assert!(mounts.unmount_all().is_empty());
     }
 
@@ -1042,7 +1030,7 @@ mod tests {
         let points = ["idle", "busy", "taken"].map(|n| d.path().join(n));
         for p in &points {
             std::fs::create_dir(p).unwrap();
-            ours.mount(p, "/", false, false, false).unwrap();
+            ours.mount(p, "/", Flags::default(), false).unwrap();
         }
         let [idle, busy, taken] = &points;
         // 用户在外面卸载了一个，另一个文件系统挂在了同一个目录上，这里还没有发现。
@@ -1064,7 +1052,7 @@ mod tests {
             assert!(Instant::now() < deadline, "会话没有结束");
             std::thread::sleep(Duration::from_millis(5));
         }
-        other.mount(taken, "/", false, false, false).unwrap();
+        other.mount(taken, "/", Flags::default(), false).unwrap();
         let _open = std::fs::File::open(busy).unwrap();
         {
             let _held = ours.list.lock().unwrap();
@@ -1094,8 +1082,7 @@ mod tests {
             .set(AutoMount {
                 mountpoint: gone.clone(),
                 subtree: "/".into(),
-                read_only: false,
-                allow_other: false,
+                flags: Flags::default(),
             })
             .unwrap();
         let mounts = Mounts::new(fs, AutoMounts::in_dir(&conf, &db));
