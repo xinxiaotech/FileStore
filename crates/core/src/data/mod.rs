@@ -152,6 +152,9 @@ const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 200 } else {
 /// 刷出全部时两次看进展之间最多算过了这么久，见 [`DataLayer::flush_all`]。
 const FLUSH_LOOK_MAX: Duration = Duration::from_millis(20);
 
+/// 这么大的几段才同时压：小的起线程不值得。
+const PACK_TOGETHER_FROM: usize = 1 << 20;
+
 /// 测试挂钩的类型。
 #[cfg(test)]
 pub(crate) type TestHook = Box<dyn Fn(&DataLayer) + Send>;
@@ -195,6 +198,8 @@ pub struct DataLayer {
     flush_progress: AtomicU64,
     /// 刷出全部时多久没有进展就加一个线程，平时是 [`FLUSH_STALL`]。
     pub(crate) flush_stall: Duration,
+    /// 正在帮忙压缩的线程数（见 [`DataLayer::pack`]）。
+    packing: Mutex<usize>,
     /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
     dirty_total: Mutex<u64>,
     dirty_drained: std::sync::Condvar,
@@ -265,6 +270,7 @@ impl DataLayer {
             blobs: Mutex::default(),
             flush_progress: AtomicU64::new(0),
             flush_stall: FLUSH_STALL,
+            packing: Mutex::new(0),
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
@@ -841,8 +847,12 @@ impl DataLayer {
             chunks.extend(self.split(start, &data));
         }
         let mut uploaded = Vec::new();
-        for (start, chunk) in &chunks {
-            uploaded.push(self.upload(id, *start, chunk, Purpose::Write)?);
+        while let rest @ [_, ..] = &chunks[uploaded.len()..] {
+            // 一起压好的几个，一个一个写。
+            let next: Vec<&Bytes> = rest.iter().map(|(_, chunk)| chunk).collect();
+            for (packed, (start, _)) in self.pack(&next)?.into_iter().zip(rest) {
+                uploaded.push(self.upload(id, *start, packed, Purpose::Write)?);
+            }
         }
         loop {
             let short = match self.commit_flush(id, &uploaded, length, extra)? {
@@ -853,7 +863,8 @@ impl DataLayer {
             // 不会再被选中（见 `register_writes`），所以重写的次数不超过存储位置的个数。
             for i in short {
                 let (start, chunk) = &chunks[i];
-                uploaded[i] = self.upload(id, *start, chunk, Purpose::Write)?;
+                let packed = self.pack(&[chunk])?.remove(0);
+                uploaded[i] = self.upload(id, *start, packed, Purpose::Write)?;
             }
         }
     }
@@ -1182,6 +1193,43 @@ impl DataLayer {
         })
     }
 
+    /// 按总开关把开头的几段编码成要存的样子，至少一段，返回做好的。大的几段用空着的核同时压：一个写者
+    /// 写压得动的大文件时，压缩比盘慢。
+    ///
+    /// 做好了、还没写下的占着内存，所以一次只做一起压的那几段，帮忙的线程所有刷出共用、不多于核数。
+    fn pack(&self, chunks: &[&Bytes]) -> Result<Vec<Packed>, DataError> {
+        let on = crate::compression::get(&self.meta)?.0;
+        let pack = |chunk: &Bytes| match on.then(|| codec::compress(chunk)).flatten() {
+            Some(packed) => Packed {
+                size: chunk.len() as u64,
+                data: packed.into(),
+                codec: Codec::Zstd,
+            },
+            None => Packed {
+                size: chunk.len() as u64,
+                data: chunk.clone(),
+                codec: Codec::None,
+            },
+        };
+        let (first, rest) = chunks.split_first().expect("至少一段");
+        let large = |c: &&&Bytes| c.len() >= PACK_TOGETHER_FROM;
+        let more = match on && first.len() >= PACK_TOGETHER_FROM {
+            true => rest.iter().take_while(large).count(),
+            false => 0,
+        };
+        let helpers = Helpers::take(&self.packing, more);
+        Ok(std::thread::scope(|s| {
+            let start = |c| std::thread::Builder::new().spawn_scoped(s, move || pack(c));
+            let others: Vec<_> = rest[..helpers.count]
+                .iter()
+                .map_while(|c| start(*c).ok())
+                .collect();
+            let mut out = vec![pack(first)];
+            out.extend(others.into_iter().map(|h| h.join().expect("压缩中途崩溃")));
+            out
+        }))
+    }
+
     /// 生成 object id，按策略挑出要写的副本，对每个目标先登记、再写入。
     ///
     /// 同时发起写缓存要求的全部副本和写策略给出份数的持久副本，写成的副本按计数键算达到
@@ -1195,21 +1243,13 @@ impl DataLayer {
         &self,
         blob: BlobId,
         blob_offset: u64,
-        data: &Bytes,
+        Packed { data, codec, size }: Packed,
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
+        let data = &data;
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
-        // 先压缩再规划：放不放得下看存下的大小。
-        let size = data.len() as u64;
-        let packed = match crate::compression::get(&self.meta)?.0 {
-            true => codec::compress(data),
-            false => None,
-        };
-        let (data, codec) = match packed {
-            Some(packed) => (&Bytes::from(packed), Codec::Zstd),
-            None => (data, Codec::None),
-        };
+        // 放不放得下看存下的大小。
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
         let min = &policy.min_copies;
         let need = min.required();
@@ -1698,6 +1738,39 @@ pub(crate) enum Purpose {
     Write,
     /// 整理重写 tile。
     Compact,
+}
+
+/// 一段内容编码成要存的样子；`size` 是内容的大小。
+struct Packed {
+    data: Bytes,
+    codec: Codec,
+    size: u64,
+}
+
+/// 帮忙压缩的几个名额，丢弃时还回去。
+struct Helpers<'a> {
+    busy: &'a Mutex<usize>,
+    count: usize,
+}
+
+impl<'a> Helpers<'a> {
+    /// 最多要 `want` 个，没有空着的就少给。
+    fn take(busy: &'a Mutex<usize>, want: usize) -> Self {
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cores =
+            *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+        let mut now = busy.lock().unwrap();
+        let count = want.min((cores - 1).saturating_sub(*now));
+        *now += count;
+        drop(now);
+        Self { busy, count }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        *self.busy.lock().unwrap() -= self.count;
+    }
 }
 
 /// 一个刚写好、等着提交的 object。

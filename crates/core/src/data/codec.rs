@@ -10,10 +10,12 @@ use zstd::bulk::{Compressor, Decompressor};
 
 /// 不超过这么大的不试：盘上的文件至少占一个块，压了也不少占。
 const BLOCK: usize = 4096;
-/// 大于这个的先抽几段试。
-const SAMPLE_OVER: usize = 256 << 10;
-const SAMPLES: usize = 4;
-const SAMPLE_LEN: usize = 32 << 10;
+/// 大于这个的先抽几段试，至少两段压得动才整个压：照片、视频开头常有一小段压得动的信息，只看一段会被
+/// 它骗过去。
+const SAMPLE_OVER: usize = 512 << 10;
+const SAMPLES: usize = 8;
+const SAMPLE_LEN: usize = 16 << 10;
+const SAMPLES_SHRINK: usize = 2;
 /// zstd 的档：文字一类的数据上，更快的几档快不了多少，压得差不少。
 const LEVEL: i32 = 1;
 
@@ -62,11 +64,12 @@ pub(super) fn compress(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() > SAMPLE_OVER {
         let mut scratch = Vec::with_capacity(SAMPLE_LEN);
         let step = (data.len() - SAMPLE_LEN) / (SAMPLES - 1);
-        let shrinks = (0..SAMPLES).any(|i| {
+        let shrinks = |i: &usize| {
             let part = &data[i * step..i * step + SAMPLE_LEN];
             squeeze(&mut c, part, &mut scratch)
-        });
-        if !shrinks {
+        };
+        let found = (0..SAMPLES).filter(shrinks).take(SAMPLES_SHRINK).count();
+        if found < SAMPLES_SHRINK {
             return None;
         }
     }
@@ -159,9 +162,9 @@ mod tests {
             8192,
             8193,
             65_536,
-            262_143,
-            262_144,
-            262_145,
+            524_287,
+            524_288,
+            524_289,
             1_000_003,
             8 << 20,
         ];
@@ -192,13 +195,16 @@ mod tests {
         assert!(compress(&vec![0; 4097]).is_some());
     }
 
-    /// 大的先抽样：只有一段压得动也整个试；省下的不到八分之一的照原样存。
+    /// 大的先抽样：只有开头压得动的不试；省下的不到八分之一的照原样存。
     #[test]
     fn samples_decide_for_large_objects_and_little_gain_is_not_worth_it() {
         let mut data = random(1 << 20);
         assert_eq!(compress(&data), None);
-        data[(1 << 20) - 200_000..].fill(7);
+        data[..200_000].fill(7);
         assert!(compress(&data).is_some());
+        let mut data = random(1 << 20);
+        data[..140_000].fill(7);
+        assert_eq!(compress(&data), None);
         let mut data = random(1 << 20);
         data[(1 << 20) - 100_000..].fill(7);
         assert_eq!(compress(&data), None);

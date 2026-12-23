@@ -238,3 +238,31 @@ fn switching_while_writing_changes_nothing_that_is_read() {
     let all = codecs(&m);
     assert!(all.contains(&Codec::Zstd) && all.contains(&Codec::None));
 }
+
+/// 大文件的几个 object 同时压：顺序、内容都不乱；压不动的夹在中间照原样存。
+#[test]
+fn large_objects_are_compressed_together_and_stay_in_order() {
+    let m = Multi::stretched(1, copies(1), 512 * KIB);
+    let id = m.layer.create().unwrap();
+    // 每个 object 3 MiB，压得动和压不动的交替。
+    let bytes: Vec<u8> = (0..40u8)
+        .map(|i| if i / 6 % 2 == 0 { 1 + i } else { 4 * i })
+        .collect();
+    let data = stretch(&bytes, 512 * KIB);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let other = m.layer.create().unwrap();
+                m.layer.write_at(other, 0, &data).unwrap();
+                m.layer.flush(other).unwrap();
+                assert!(m.layer.read_at(other, 0, u64::MAX).unwrap() == data);
+            });
+        }
+        m.layer.write_at(id, 0, &data).unwrap();
+        m.layer.flush(id).unwrap();
+    });
+    assert!(m.layer.read_at(id, 0, u64::MAX).unwrap() == data);
+    let all = codecs(&m);
+    assert!(all.contains(&Codec::Zstd) && all.contains(&Codec::None));
+    assert_eq!(m.layer.check().unwrap().corrupt.len(), 0);
+}

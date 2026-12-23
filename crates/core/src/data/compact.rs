@@ -193,7 +193,8 @@ impl DataLayer {
         let mut uploaded = Vec::new();
         for (run_start, buf) in &new_data {
             for (chunk_start, chunk) in self.split(*run_start, buf) {
-                uploaded.push(self.upload(id, chunk_start, &chunk, Purpose::Compact)?);
+                let packed = self.pack(&[&chunk])?.remove(0);
+                uploaded.push(self.upload(id, chunk_start, packed, Purpose::Compact)?);
             }
         }
 
