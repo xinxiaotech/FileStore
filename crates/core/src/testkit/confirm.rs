@@ -483,12 +483,14 @@ fn what_cannot_be_confirmed_is_read_once_and_not_every_round() {
     assert_eq!(m.layer.unconfirmed().unwrap().at.len(), 2);
 }
 
-/// 依据变了、过了一天、用户自己检查过，就再试。
+/// 依据变了、过了一小时、用户自己检查过，就再试。
 #[test]
 fn an_unreadable_copy_is_tried_again_when_something_changed() {
     type Change = fn(&Multi, ObjectId, usize);
     let changes: [(&str, Change); 5] = [
-        ("过了一天", |m, _, _| m.clock.advance(DAY)),
+        ("过了一小时", |m, _, _| {
+            m.clock.advance(Duration::from_secs(3600))
+        }),
         ("重新上线", |m, _, at| {
             m.set_offline(at, true);
             assert_eq!(evict(m).2, 0);
@@ -525,6 +527,81 @@ fn an_unreadable_copy_is_tried_again_when_something_changed() {
         assert_eq!(evict(&m).0, 1, "{what}");
         assert_eq!(m.layer.unconfirmed().unwrap(), Default::default(), "{what}");
     }
+}
+
+/// 每分钟淘汰一次，说出第几分钟淘汰掉了，和这期间读了几次。
+fn minutes_until_evicted(m: &Multi, most: u64) -> (u64, usize) {
+    let mut reads = 0;
+    for minute in 1..=most {
+        m.clock.advance(Duration::from_secs(60));
+        let (evicted, waiting, read) = evict(m);
+        reads += read;
+        if evicted == 1 {
+            return (minute, reads);
+        }
+        assert_eq!(waiting, 1);
+        assert_eq!(m.layer.unconfirmed().unwrap().objects, 1, "{minute}");
+    }
+    panic!("一直没有淘汰，读了 {reads} 次");
+}
+
+/// 一时读不出来的一小时后再试，不会因为记着“在等”又多等；丢了、坏了的不会自己好，一天后再试。
+#[test]
+fn an_error_is_tried_again_after_an_hour_a_broken_copy_after_a_day() {
+    let hour = 60;
+    let io = || Some(StorageError::Transient("I/O error".into()));
+    let (m, _, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    m.controls[durable].fail_object(o, io());
+    assert_eq!(evict(&m), (0, 1, 1));
+    // 过了一小时还是读不出来，再等一小时。
+    for minute in 1..=hour + 10 {
+        m.clock.advance(Duration::from_secs(60));
+        assert_eq!(evict(&m), (0, 1, usize::from(minute == hour)), "{minute}");
+        assert_eq!(m.layer.unconfirmed().unwrap().objects, 1);
+    }
+    m.controls[durable].fail_object(o, None);
+    assert_eq!(minutes_until_evicted(&m, 3 * hour), (hour - 10, 1));
+
+    type Spoil = fn(&Multi, usize, ObjectId);
+    let spoils: [Spoil; 2] = [
+        |m, i, o| assert!(m.controls[i].remove_directly(o)),
+        |m, i, o| m.controls[i].overwrite_directly(o, b"garbage".to_vec()),
+    ];
+    for spoil in spoils {
+        let (m, _, o) = expired_cache();
+        let durable = durable_at(&m, o);
+        spoil(&m, durable, o);
+        assert_eq!(evict(&m).1, 1);
+        // 没有人修，文件自己回来了（例如用户放回去的）。
+        m.controls[durable].overwrite_directly(o, b"abcdef".to_vec());
+        let (minutes, reads) = minutes_until_evicted(&m, 26 * hour);
+        assert!((24 * hour..=25 * hour).contains(&minutes), "{minutes}");
+        assert_eq!(reads, 1);
+    }
+}
+
+/// 几份读不出来的各记各的时间：一份出错、一份坏了，一小时后只再读出错的那份。
+#[test]
+fn each_unreadable_copy_has_its_own_time_to_be_tried_again() {
+    let m = Multi::new(3, named(&[0, 1, 2]));
+    let (_, o) = one_object(&m);
+    m.set_policy(named(&[0, 1]));
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    m.controls[1].fail_object(o, Some(StorageError::Transient("I/O error".into())));
+    let reads = || [0, 1].map(|i| m.controls[i].gets());
+    for _ in 0..3 {
+        assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+        assert_eq!(reads(), [1, 1]);
+    }
+    for hour in 1..=24 {
+        m.clock.advance(Duration::from_secs(3600));
+        assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+        // 满一天：先读坏了的那份，还是坏的，这一轮就到此为止。
+        let want = if hour < 24 { [1, 1 + hour] } else { [2, 24] };
+        assert_eq!(reads(), want);
+    }
+    assert_eq!(at(&m, o).len(), 3);
 }
 
 /// 从设备上读不出来的，用户从系统缓存里读到了也不算确认过。

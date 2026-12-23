@@ -1,9 +1,10 @@
 //! 为确认读过、没有读出好的内容（丢失、损坏、读出错）的副本。
 //!
 //! 删副本前的核对（见 `confirm` 模块）读到这样的副本，这份就先不删。淘汰每分钟来一次，不记着的话，每次
-//! 都要把同一份坏的再读一遍，永远读不完。所以记下来，一天之内不再为确认去读它，当作现在读不到。副本
-//! 记录、策略、副本所在的存储位置上线，有一样变了就不算数了，马上再试。只记在内存里：重启之后也再试。
-//! 用户做的检查、照常修复照样读，读出来是好的就忘掉。
+//! 都要把同一份坏的再读一遍，永远读不完。所以记下来，一段时间里不再为确认去读它，当作现在读不到：读
+//! 出错的（超时、盘上那一块坏了、没有权限）可能是一时的，一小时；丢了、内容坏了的不会自己好，一天。
+//! 每份副本各记各的时间。副本记录、策略、副本所在的存储位置上线，有一样变了就不算数了，马上再试。只
+//! 记在内存里：重启之后也再试。用户做的检查、照常修复照样读，读出来是好的就忘掉。
 //!
 //! 因此没有删的既不是在等哪个存储位置上线，也没有确认，要让用户看到：[`DataLayer::unconfirmed`]。
 
@@ -12,33 +13,59 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use super::confirm::Confirming;
+use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, ObjectReplicas, replicas_of};
 use crate::clock::Timestamp;
 use crate::placement::Policy;
 use crate::storage::{LocationId, ObjectId};
 
-/// 多久之后再试。
-const RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// 读出错的多久之后再试。
+const RETRY_ERROR: Duration = Duration::from_secs(3600);
+/// 丢失、损坏的多久之后再试。
+const RETRY_BROKEN: Duration = Duration::from_secs(24 * 3600);
+/// 该再试了、还没轮到的，再给用户看这么久：调和每隔几分钟才来一次，免得说着说着没了又有。
+const SHOWN_LONGER: Duration = Duration::from_secs(600);
 /// 最多记这么多个 object（每个约 100 字节）。
 const MAX: usize = if cfg!(test) { 20 } else { 100_000 };
 /// 记满之后，隔这么久看一遍有没有已经不算数的可以去掉。
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
 
-struct Tried {
+/// 读不出来的一份。
+struct Bad {
+    loc: LocationId,
     /// 最近一次读的时间。
     at: Timestamp,
-    /// 那时的副本记录、策略、各存储位置上线过几次（见 [`depends_on`]）。
+    /// 读出错，说不定是一时的；假的是丢失、损坏。
+    passing: bool,
+}
+
+impl Bad {
+    /// 读过之后又过了该再试的时间加上 `more`。
+    fn stale(&self, now: Timestamp, more: Duration) -> bool {
+        let wait = if self.passing {
+            RETRY_ERROR
+        } else {
+            RETRY_BROKEN
+        };
+        // 时钟往回走过的也算过期：最多多读一次。
+        self.at > now || self.at.plus(wait + more) <= now
+    }
+}
+
+struct Tried {
+    /// 读的时候的副本记录、策略、各存储位置上线过几次（见 [`Unreadable::depends_on`]）。
     on: u64,
-    bad: Vec<LocationId>,
+    bad: Vec<Bad>,
     /// 因此没有删成时，object 的大小。
     blocked: Option<u64>,
 }
 
-impl Tried {
-    fn stale(&self, now: Timestamp) -> bool {
-        // 时钟往回走过的也算过期：最多多读一次。
-        self.at > now || self.at.plus(RETRY_AFTER) <= now
-    }
+/// 现在不用再读的几份。
+#[derive(Default)]
+pub(super) struct KnownBad {
+    pub at: BTreeSet<LocationId>,
+    /// 其中有读出错的：不用多久就再试。
+    pub passing: bool,
 }
 
 #[derive(Default)]
@@ -64,7 +91,7 @@ impl Unreadable {
             return false;
         };
         let before = t.bad.len();
-        t.bad.retain(|l| *l != loc);
+        t.bad.retain(|b| b.loc != loc);
         let known = t.bad.len() < before;
         if t.bad.is_empty() {
             self.of.remove(&object);
@@ -129,66 +156,70 @@ impl DataLayer {
     }
 
     /// 这个 object 的哪几份不久前为确认读过、没有读出好的内容，现在不用再读。
-    pub(super) fn known_unreadable(
-        &self,
-        of: &Confirming,
-        replicas: &ObjectReplicas,
-    ) -> BTreeSet<LocationId> {
+    pub(super) fn known_unreadable(&self, of: &Confirming, replicas: &ObjectReplicas) -> KnownBad {
         {
             let u = self.unreadable.lock().unwrap();
             if u.too_many.is_empty() && !u.of.contains_key(&of.object) {
-                return BTreeSet::new();
+                return KnownBad::default();
             }
         }
         self.notice_online();
         let mut u = self.unreadable.lock().unwrap();
         // 记不下了的存储位置：最近核对过的照样算，只是不去读。
         let unread = replicas.counted.iter().filter(|r| !r.recent);
-        let mut out: BTreeSet<LocationId> = unread
-            .map(|r| r.loc)
-            .filter(|l| u.too_many.contains(l))
-            .collect();
+        let mut out = KnownBad {
+            at: unread
+                .map(|r| r.loc)
+                .filter(|l| u.too_many.contains(l))
+                .collect(),
+            passing: false,
+        };
         let on = u.depends_on(&of.policy, replicas);
-        if let Some(t) = u.of.get(&of.object) {
-            if t.on == on && !t.stale(self.clock.now()) {
-                out.extend(&t.bad);
-            } else {
+        let now = self.clock.now();
+        if let Some(t) = u.of.get_mut(&of.object) {
+            t.bad
+                .retain(|b| t.on == on && !b.stale(now, Duration::ZERO));
+            out.at.extend(t.bad.iter().map(|b| b.loc));
+            out.passing = t.bad.iter().any(|b| b.passing);
+            if t.bad.is_empty() {
                 u.of.remove(&of.object);
             }
         }
         out
     }
 
-    /// 为确认读了 `loc` 上那份，没有读出好的内容：记下来。
+    /// 为确认读了 `loc` 上那份，没有读出好的内容（`found`）：记下来。
     pub(super) fn remember_unreadable(
         &self,
         of: &Confirming,
         loc: LocationId,
+        found: ReplicaCheck,
     ) -> Result<(), DataError> {
         self.notice_online();
         let replicas = self.meta.with(|c| replicas_of(c, of.object))?;
-        let now = self.clock.now();
+        let new = Bad {
+            loc,
+            at: self.clock.now(),
+            passing: !matches!(found, ReplicaCheck::Missing | ReplicaCheck::Corrupt),
+        };
         let mut u = self.unreadable.lock().unwrap();
         let on = u.depends_on(&of.policy, &replicas);
         let full = u.of.len() >= MAX;
         match u.of.get_mut(&of.object) {
             Some(t) if t.on == on => {
-                t.at = now;
-                if !t.bad.contains(&loc) {
-                    t.bad.push(loc);
-                }
+                t.bad.retain(|b| b.loc != loc);
+                t.bad.push(new);
             }
             None if full => {
                 u.too_many.insert(loc);
             }
             _ => {
-                let new = Tried {
-                    at: now,
+                let tried = Tried {
                     on,
-                    bad: vec![loc],
+                    bad: vec![new],
                     blocked: None,
                 };
-                u.of.insert(of.object, new);
+                u.of.insert(of.object, tried);
             }
         }
         Ok(())
@@ -233,7 +264,10 @@ impl DataLayer {
         let mut u = self.unreadable.lock().unwrap();
         // 看的时候新记下的留着。
         u.of.retain(|o, t| match judged.get(o) {
-            Some((on, valid)) if *on == t.on => *valid && !t.stale(now),
+            Some((on, valid)) if *on == t.on => {
+                t.bad.retain(|b| *valid && !b.stale(now, SHOWN_LONGER));
+                !t.bad.is_empty()
+            }
             _ => true,
         });
         u.pruned = Some(now);
@@ -250,8 +284,8 @@ impl DataLayer {
             let Some(size) = t.blocked else { continue };
             out.objects += 1;
             out.bytes += size;
-            for l in &t.bad {
-                *out.at.entry(*l).or_default() += 1;
+            for b in &t.bad {
+                *out.at.entry(b.loc).or_default() += 1;
             }
         }
         Ok(out)

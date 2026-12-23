@@ -190,8 +190,9 @@ impl DataLayer {
         let fallback = super::forecast::fallback_counts(view, loc);
         // 读不出来的、靠不住的。
         let mut refused: BTreeSet<LocationId> = BTreeSet::new();
-        // 其中因为副本自己有问题的。
+        // 其中因为副本自己有问题的，和里面有没有说不定是一时读出错的。
         let mut bad: BTreeSet<LocationId> = BTreeSet::new();
+        let mut passing = false;
         loop {
             let mut replicas = self.replicas_with_recent(of.object, of.began)?;
             for r in &mut replicas.counted {
@@ -204,7 +205,9 @@ impl DataLayer {
                     }
                 }
             }
-            bad.extend(self.known_unreadable(of, &replicas));
+            let known = self.known_unreadable(of, &replicas);
+            bad.extend(known.at);
+            passing |= known.passing;
             refused.extend(&bad);
             let online = |id| available(view, id) && !refused.contains(&id);
             let ready = |r: &super::Replica| r.recent && !refused.contains(&r.loc);
@@ -214,8 +217,9 @@ impl DataLayer {
                 if !bad.is_empty() {
                     self.unreadable.lock().unwrap().block(of.object, of.size);
                 }
-                // 靠不住的都是因为副本自己有问题，已经记下来了。
-                let settled = refused.is_subset(&bad);
+                // 靠不住的都是因为副本自己丢了、坏了，已经记下来了。一时读出错的到时候就要再试，不能
+                // 当作情况没变跳过。
+                let settled = !passing && refused.is_subset(&bad);
                 return Ok(Confirmed::Wait { settled });
             }
             // 在线的都要现在还读得到自己的身份标记，最近核对过的也一样：盘可能刚被换掉。
@@ -262,7 +266,8 @@ impl DataLayer {
             let (found, its_own) = self.try_replica(of.object, next.loc, of.size, of.checksum);
             if its_own {
                 bad.insert(next.loc);
-                self.remember_unreadable(of, next.loc)?;
+                passing |= found == ReplicaCheck::Unreachable;
+                self.remember_unreadable(of, next.loc, found)?;
             }
             match found {
                 // 内容对得上，那里就是原来的存储位置。
@@ -303,7 +308,7 @@ impl DataLayer {
             if !r.recent {
                 let (found, its_own) = self.try_replica(of.object, r.loc, of.size, of.checksum);
                 if its_own {
-                    self.remember_unreadable(of, r.loc)?;
+                    self.remember_unreadable(of, r.loc, found)?;
                 }
                 if found != ReplicaCheck::Ok {
                     continue;

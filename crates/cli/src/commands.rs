@@ -2157,7 +2157,8 @@ fn unread_text(
         let at: Vec<String> = u.too_many.iter().map(name).collect();
         out += &format!("；{} 上读不出来的太多，暂时不再读那里来确认", at.join("、"));
     }
-    out + "：过一天会再试；看看那些盘是不是坏了，修好之后运行 maintain check 马上重新检查"
+    out + "：读出错的过一小时会再试，丢了、坏了的过一天；看看那些盘是不是坏了，修好之后运行 maintain check \
+           马上重新检查"
 }
 
 /// 等待确认的副本，按在等哪个存储位置；和别的副本读不出来、因而没有删的。
