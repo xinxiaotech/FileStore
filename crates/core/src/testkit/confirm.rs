@@ -707,6 +707,44 @@ fn what_the_user_read_does_not_count_as_confirmed() {
     assert_eq!((r.earlier, r.good, r.corrupt.len()), (0, 1, 1), "{r:?}");
 }
 
+/// 内容留在内存缓存里，盘上的坏了：用户还读得到，但删别的副本之前要从设备上读，好的那份不删。取的时候
+/// 读出坏的照样清空核对时间；从内存里读到、放进内存都不算核对过。
+#[test]
+fn what_is_kept_in_memory_neither_confirms_nor_hides_a_broken_copy() {
+    let mut m = Multi::new(2, named(&[0, 1]));
+    m.layer.set_memory_cache(1 << 20);
+    let (id, o) = one_object(&m);
+    let read = |m: &Multi| m.layer.read_at(id, 0, 6).unwrap();
+    assert_eq!(read(&m), b"abcdef");
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    let before = gets(&m);
+    assert_eq!(read(&m), b"abcdef");
+    assert_eq!(gets(&m), before, "从内存里读到的");
+    m.layer.flush_verified();
+    assert!(m.verified_times().values().all(|at| at.is_none()));
+
+    m.set_policy(named(&[0]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+    assert!(m.layer.has_suspects());
+    m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+    m.reclaim_everything();
+    m.layer.reconcile().unwrap();
+    m.clock.advance(Duration::from_secs(60));
+    m.layer.release_idle_memory();
+    assert_eq!(read(&m), b"abcdef");
+
+    // 隔着缓存取的时候读出坏的：照样记下。
+    let mut m = Multi::new(2, named(&[0, 1]));
+    m.layer.set_memory_cache(1 << 20);
+    let (id, o) = one_object(&m);
+    m.layer.check().unwrap();
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(m.verified_times()[&(o, lid(0))], None);
+    assert!(m.verified_times()[&(o, lid(1))].is_some());
+}
+
 /// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。
 #[test]
 fn a_failure_noted_while_an_object_is_handled_counts_at_once() {

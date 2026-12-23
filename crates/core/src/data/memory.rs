@@ -249,6 +249,12 @@ impl DataLayer {
         Ok((data, remembered))
     }
 
+    /// 换掉内存缓存的上限。
+    #[cfg(test)]
+    pub(crate) fn set_memory_cache(&mut self, limit: u64) {
+        self.memory = MemoryCache::new(limit);
+    }
+
     /// 放开内存缓存里一段时间没有人读的内容，由后台维护调用。
     pub fn release_idle_memory(&self) {
         if self.memory.release_idle(self.clock.now()) {

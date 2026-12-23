@@ -61,7 +61,11 @@ struct Attack {
 
 impl Attack {
     fn new(seed: u64) -> Self {
-        let m = Multi::new(N, copies(2));
+        let mut m = Multi::new(N, copies(2));
+        // 一半的时候，用户读过的留在内存里：盘上坏了也读得到。
+        if seed.is_multiple_of(2) {
+            m.layer.set_memory_cache(1 << 20);
+        }
         m.mark_spare(3);
         // 每问一次时间就过去一点：同一毫秒里先后做的事分得清。
         m.clock.tick(1);
