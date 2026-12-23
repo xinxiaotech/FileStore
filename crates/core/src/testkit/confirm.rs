@@ -870,6 +870,24 @@ fn local_copies_are_read_before_those_over_the_network() {
     assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (0, 1));
 }
 
+/// 用户读也先读不在网络上的，网络上的是缓存副本也一样；只剩网络上的在线时照样读它。
+#[test]
+fn the_user_reads_local_copies_before_those_over_the_network() {
+    let m = Multi::new(4, cached(false, true));
+    let (id, o) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    let durable = durable_at(&m, o);
+    let cache = at(&m, o).into_iter().find(|i| *i != durable).unwrap();
+    m.controls[cache].set_network(true);
+    let reads = || [durable, cache].map(|i| m.controls[i].gets());
+    let before = reads();
+    m.layer.read_at(id, 0, 6).unwrap();
+    assert_eq!(reads(), [before[0] + 1, before[1]]);
+    m.set_offline(durable, true);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(reads(), [before[0] + 1, before[1] + 1]);
+}
+
 /// 只是先后：复制的来源、有坏的时找另一份好的，都先读本地的；只剩网络上的能确认时照样读它。
 #[test]
 fn the_network_is_read_last_but_read_when_nothing_else_will_do() {
