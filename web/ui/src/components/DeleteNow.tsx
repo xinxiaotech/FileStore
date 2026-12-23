@@ -16,7 +16,7 @@ export function DeleteNow({ location, count, onClose, onStarted }: { location?: 
     deleteNow(location).then(
       (s) => {
         startedHere.add(s.id)
-        notify('ok', '已经开始删旧数据，进度和结果在任务页。')
+        notify('ok', s.queued ? '删旧数据排在正在做的回收后面，等它结束就开始；进度和结果在任务页。' : '已经开始删旧数据，进度和结果在任务页。')
         reload()
         onStarted?.()
         onClose()
