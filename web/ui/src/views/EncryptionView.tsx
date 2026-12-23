@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { dateTime, size } from '../format'
-import { canEncrypt, leftText, type EncryptionInfo, type ExportedKey, type LocationEncryption, type TypedGroup } from '../model/encryption'
+import { canEncrypt, leftText, STILL_OLD_LABEL, type EncryptionInfo, type ExportedKey, type LocationEncryption, type TypedGroup } from '../model/encryption'
 import { Bar, Card, Chip, Dialog, Field, Kv, Note, PageHead } from './parts'
 
 export interface EncryptionViewProps {
@@ -32,7 +32,7 @@ export function EncryptionView(p: EncryptionViewProps) {
         <div className="stack">
           <Card title="挡得住什么">
             <div className="stack" style={{ gap: 12 }}>
-              <div><b>看不到</b><div className="muted">文件内容、文件名、目录结构。元数据库快照放到哪个存储位置都加密{d.snapshotsEncrypted ? '' : '（有存储位置启用加密之后）'}。</div></div>
+              <div><b>看不到</b><div className="muted">文件内容、文件名、目录结构。{d.snapshotsEncrypted ? '新放的元数据库快照也加密，不管放到哪个存储位置。' : '有存储位置启用加密之后，元数据库快照也加密，不管放到哪个存储位置。'}</div></div>
               <div><b>仍然看得到</b><div className="muted">大约有多少数据、每份多大、什么时候写的。</div></div>
               <div><b>不防</b><div className="muted">拿走这台机器，或者能登录它的人：主密钥和元数据库都在这台机器上。要防这个，用操作系统的整盘加密。</div></div>
               <div><b>没有后门</b><div className="muted">主密钥的备份丢了、这台机器又坏了，加密的内容谁也打不开。</div></div>
@@ -117,7 +117,9 @@ function StateChips({ l }: { l: LocationEncryption }) {
       <Chip kind={l.encrypted ? 'ok' : 'mute'}>{l.encrypted ? '加密' : '不加密'}</Chip>
       {left && <Chip kind="info">{left}</Chip>}
       {l.leaked && <Chip kind="warn">还没有换完</Chip>}
-      {l.behind && <Chip kind="warn">等它上线更新</Chip>}
+      {l.plainSnapshots && <Chip kind="warn">有没加密的旧快照</Chip>}
+      {l.unchecked && <Chip kind="warn">恢复之后还没有查过</Chip>}
+      {l.plainQuarantined > 0 && <Chip kind="warn">{`${l.plainQuarantined.toLocaleString()} 份被隔离的没有加密`}</Chip>}
     </span>
   )
 }
@@ -159,8 +161,11 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
   const { running, queued, last, held } = d.rewrite
   const left = d.locations.reduce((n, l) => n + l.leftCount, 0)
   const bytes = d.locations.reduce((n, l) => n + l.leftBytes, 0)
-  const behind = d.locations.filter((l) => l.behind).map((l) => l.name)
-  if (left === 0 && behind.length === 0 && !d.leak && !running) return null
+  const behind = d.locations.filter((l) => l.behind.length > 0)
+  const plain = d.locations.filter((l) => l.plainSnapshots).map((l) => l.name)
+  const newer = d.leak?.snapshotsNewer ?? []
+  const quarantined = d.locations.filter((l) => l.plainQuarantined > 0).map((l) => l.name)
+  if (left === 0 && behind.length === 0 && plain.length === 0 && quarantined.length === 0 && !d.oldBackups && !d.leak && !running) return null
   const state = running
     ? running.paused ? '已暂停' : '正在换'
     : held ? '等恢复之后的检查做完' : queued ? '排着，等别的任务做完' : left > 0 ? '等着做' : null
@@ -172,12 +177,23 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
             <b>正在换掉旧主密钥保护着的一切。</b>
             全部换完之前，拿着旧主密钥的人还打得开没有换的那些。
             {d.leak.snapshotsLeft.length > 0 && ` 旧的元数据库快照还没有换掉的：${d.leak.snapshotsLeft.join('、')}。`}
-            {left > 0 || behind.length > 0 || d.leak.snapshotsLeft.length > 0 ? '离线、只读的存储位置要能写入了才换得了。' : '都重写好了，等旧的文件删掉（一般几分钟），旧主密钥就作废。'}
+            {newer.length > 0 && ` ${newer.join('、')} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了，删掉它们，再做一次快照。`}
+            {left > 0 || behind.length > 0 || d.leak.snapshotsLeft.length > newer.length
+              ? ' 离线、只读的存储位置要能写入了才换得了。'
+              : newer.length === 0 && '都重写好了，等旧的文件删掉（一般几分钟），旧主密钥就作废。'}
           </Note>
         )}
-        {behind.length > 0 && (
-          <Note kind="warn"><b>旧主密钥的备份先别扔。</b>{behind.join('、')} 还没有更新，上线之后会自动更新。这台机器和别的盘都没了、只剩它们时，要用旧的才打得开。</Note>
+        {(behind.length > 0 || d.oldBackups) && (
+          <Note kind="warn">
+            <b>旧主密钥的备份先别扔</b>，还要用它打开：
+            <ul style={{ margin: '4px 0 0', paddingLeft: 20 }}>
+              {behind.map((l) => <li key={l.id}>{l.name}：{l.behind.map((w) => STILL_OLD_LABEL[w]).join('，')}。{l.unchecked ? '上线之后自动检查、更新。' : '能写入时自动更新。'}</li>)}
+              {d.oldBackups && <li>{`换之前做的加密备份 ${d.oldBackups.count} 份，最近的是 `}<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.oldBackups.lastName}</span>{`（${dateTime(d.oldBackups.lastAt)}）。在设置页重新备份一次元数据库，就用不着它们了。`}</li>}
+            </ul>
+          </Note>
         )}
+        {plain.length > 0 && <Note kind="warn">{plain.join('、')} 上可能还有没加密的旧元数据库快照，里面有全部文件名。能写入时自动换成加密的。</Note>}
+        {quarantined.length > 0 && <Note kind="warn">{quarantined.join('、')} 上有启用加密之前就被隔离的副本，没有加密，也不会换过来：删掉它们之前一直在。</Note>}
         {left > 0 && <span>{`还有 ${left.toLocaleString()} 份副本（${size(bytes)}）要换过来。在后台一份份地做，期间照常读写。`}</span>}
         {running && running.total > 0 && (
           <div>
@@ -213,6 +229,8 @@ export function BackupMasterKeyDialog(p: {
   ask: [number, number] | null
   /** 换上的是新的一把，不是第一次。 */
   replacing?: boolean
+  /** 页面不是从本机打开的，也没有用 HTTPS，主密钥会明着经过网络：先问，点了才取出来。 */
+  onShowAnyway?: () => void
   busy?: boolean
   error?: string
   onSaveFile: () => void
@@ -233,6 +251,15 @@ export function BackupMasterKeyDialog(p: {
       >
         <span>照着你<b>刚存下的备份</b>输入这两组，确认没有抄错。</span>
         {ask.map((n, i) => <Field key={n} label={`第 ${n} 组`} mono value={text[i]} onChange={(v) => setText(text.map((t, j) => (j === i ? v : t)))} placeholder="5 个字符，不分大小写" />)}
+        <Failed error={p.error} />
+      </Dialog>
+    )
+  }
+  if (p.onShowAnyway) {
+    return (
+      <Dialog title={title} foot={<>{cancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={p.busy} onClick={p.onShowAnyway}>仍然在这里显示</button></>}>
+        <Note kind="bad"><b>在这里显示，主密钥会不加密地经过网络。</b>这个页面不是从本机打开的，也没有用 HTTPS：能看到这段网络的人拿得到它。</Note>
+        <span>更稳妥的是在那台机器上运行 <span className="mono">filestore key backup</span>。</span>
         <Failed error={p.error} />
       </Dialog>
     )
@@ -292,14 +319,15 @@ export function ChangeMasterKeyDialog(p: { leaked: boolean; offline: string[]; b
       <ol style={{ margin: 0, paddingLeft: 20 }}>{items.map((t, i) => <li key={i}>{t}</li>)}</ol>
       {p.leaked && <Note kind="warn">别人已经拷走的旧数据救不回来：拿着旧主密钥仍然打得开。</Note>}
       {!p.leaked && <Note kind="info">怀疑旧的被人看到过，不要用这个，用“主密钥可能泄露了”：这里换了之后，旧的仍然打得开别人拷走的盘。</Note>}
-      {p.offline.length > 0 && <Note kind="warn">{p.offline.join('、')} 现在离线，上线之后才更新。在那之前，旧主密钥的备份别扔。</Note>}
+      {p.offline.length > 0 && <Note kind="warn">{p.offline.join('、')} 现在离线，上线之后才更新。</Note>}
+      <Note kind="info">旧主密钥的备份先别扔：换了之后，这一页写明还有什么要用它打开。</Note>
       <Failed error={p.error} />
     </Dialog>
   )
 }
 
-/** 启用或停用一个存储位置的加密。objectCount：现在有多少份副本要换过来。 */
-export function SwitchEncryptionDialog(p: { name: string; on: boolean; objectCount: number; network?: boolean; needsBackup?: boolean; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
+/** 启用或停用一个存储位置的加密。objectCount：现在有多少份副本要换过来。last：停用的是最后一个加密的，元数据库快照之后也不加密。 */
+export function SwitchEncryptionDialog(p: { name: string; on: boolean; objectCount: number; network?: boolean; needsBackup?: boolean; last?: boolean; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   const n = p.objectCount
   return (
     <Dialog
@@ -308,6 +336,7 @@ export function SwitchEncryptionDialog(p: { name: string; on: boolean; objectCou
     >
       <span>{p.on ? '之后写进去的都加密。拿到它的人看不到文件内容和文件名。' : '之后写进去的不加密，拿到它的人看得到文件内容。'}</span>
       {n > 0 && <span>{`已有的 ${n.toLocaleString()} 份副本在后台一份份${p.on ? '换成加密的' : '换成不加密的'}，期间照常读写${p.network ? '。网盘上要全部下载、再上传一遍，占流量' : ''}。`}</span>}
+      {p.last && <Note kind="warn"><b>它是最后一个加密的存储位置。</b>停用之后，放到各存储位置的元数据库快照也不加密，里面有全部文件名。</Note>}
       {p.on && n > 0 && (
         <Note kind="warn"><b>以前没有加密的内容，删掉之后仍可能被恢复工具找回来。</b>很在意的话，换一块新的盘、一开始就加密，再把旧盘彻底擦除。</Note>
       )}

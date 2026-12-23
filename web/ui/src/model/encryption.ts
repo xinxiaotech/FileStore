@@ -13,6 +13,30 @@ export interface MasterKeyInfo {
   present: boolean
 }
 
+/** 要用旧主密钥打开的：打开数据用的密钥、元数据库快照；unchecked 是还没有查过，不知道。 */
+export type StillOld = 'keys' | 'snapshot' | 'unchecked'
+
+export const STILL_OLD_LABEL: Record<StillOld, string> = {
+  keys: '上面的密钥是旧主密钥锁着的',
+  snapshot: '上面的元数据库快照是旧主密钥锁着的',
+  unchecked: '恢复元数据库之后还没有查过它',
+}
+
+/** 换主密钥之前做的加密的手动备份，要用旧主密钥打开；lastAt、lastName 是最近的一份。 */
+export interface OldBackups {
+  count: number
+  lastAt: number
+  lastName: string
+}
+
+export const oldBackupsText = (b: OldBackups) => `之前做的加密备份 ${b.count} 份（最近的是 ${b.lastName}）`
+
+/** 换了主密钥之后，旧的还有什么用得上；都没有了，它的备份才可以不要。 */
+export interface OldMasterUse {
+  behind: { name: string; what: StillOld[] }[]
+  oldBackups: OldBackups | null
+}
+
 /** 一个存储位置的加密现在怎样。 */
 export interface LocationEncryption {
   id: string
@@ -21,8 +45,14 @@ export interface LocationEncryption {
   /** 还没有换成现在的方式的副本：启用之后是还没有加密的，停用之后是还加密着的。 */
   leftCount: number
   leftBytes: number
-  /** 换了主密钥之后还没有更新（上线之后自动更新）：之前旧主密钥的备份别扔。 */
-  behind: boolean
+  /** 上面还有什么要用旧主密钥打开：旧主密钥的备份因此别扔。 */
+  behind: StillOld[]
+  /** 上面可能还有没有加密的旧元数据库快照。 */
+  plainSnapshots: boolean
+  /** 恢复元数据库之后还没有整个检查过它：检查之前不销毁它的密钥。 */
+  unchecked: boolean
+  /** 启用加密之前就被隔离的、没有加密的副本数：不会换过来。 */
+  plainQuarantined: number
   /** 怀疑主密钥泄露之后，还有数据没有重写。 */
   leaked: boolean
 }
@@ -38,8 +68,12 @@ export interface EncryptionInfo {
   problem: string | null
   locations: LocationEncryption[]
   snapshotsEncrypted: boolean
-  /** 怀疑主密钥泄露之后还没有换完；snapshotsLeft 是旧快照还没有换掉的存储位置。 */
-  leak: { at: number; snapshotsLeft: string[] } | null
+  /**
+   * 怀疑主密钥泄露之后还没有换完；snapshotsLeft 是旧快照还没有换掉的存储位置，snapshotsNewer 是其中上面有
+   * 恢复元数据库之前留下的、序号更大的快照的：不自动删，要用户删。
+   */
+  leak: { at: number; snapshotsLeft: string[]; snapshotsNewer: string[] } | null
+  oldBackups: OldBackups | null
   rewrite: {
     running: { id: number; done: number; total: number; paused: boolean } | null
     queued: boolean
@@ -69,6 +103,12 @@ export interface TypedGroup {
 
 /** 主密钥备份好、确认过了，可以启用加密。 */
 export const canEncrypt = (e: EncryptionInfo): boolean => (e.current ? e.current.present : (e.pending?.confirmed ?? false))
+
+/** 停用它的加密之后就没有加密的存储位置了：元数据库快照也不再加密。 */
+export const isLastEncrypted = (e: EncryptionInfo, name: string): boolean => {
+  const on = e.locations.filter((l) => l.encrypted)
+  return on.length === 1 && on[0].name === name
+}
 
 /** 随机挑两组让用户输回来：每次不同，免得只看了一眼就过去。 */
 export function groupsToAsk(count: number): [number, number] {

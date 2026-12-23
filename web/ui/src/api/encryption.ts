@@ -1,5 +1,5 @@
 import { get, post } from '../api'
-import type { EncryptionInfo, ExportedKey, TypedGroup } from '../model/encryption'
+import type { EncryptionInfo, ExportedKey, OldMasterUse, TypedGroup } from '../model/encryption'
 
 export const getEncryption = () => get<EncryptionInfo>('/api/encryption')
 
@@ -17,8 +17,8 @@ export const confirmMasterKey = (id: string, typed: TypedGroup[]) =>
 export const importMasterKey = (key: string) =>
   post<{ shortId: string; attached: string[]; failed: { location: string; reason: string }[] }>('/api/encryption/master/import', {}, new URLSearchParams({ key }))
 
-/** 换上确认过备份的新主密钥；leaked：旧的可能泄露了，连它保护着的一起换掉。返回还没有更新的存储位置。 */
-export const changeMasterKey = (leaked: boolean) => post<{ behind: string[] }>('/api/encryption/master/change', { leaked })
+/** 换上确认过备份的新主密钥；leaked：旧的可能泄露了，连它保护着的一起换掉。返回旧的还有什么用得上。 */
+export const changeMasterKey = (leaked: boolean) => post<OldMasterUse>('/api/encryption/master/change', { leaked })
 
 /** 启用或停用一个存储位置的加密；返回要在后台换过来的副本。 */
 export const setLocationEncryption = (name: string, on: boolean) => post<{ leftCount: number; leftBytes: number }>('/api/location/encryption', { name, to: on ? 'on' : 'off' })

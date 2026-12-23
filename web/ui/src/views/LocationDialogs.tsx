@@ -341,7 +341,7 @@ export function AddLocationDialog(p: {
       {d?.builtin && p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
       {d && !d.builtin && (
         <Note kind="warn">
-          {encrypt ? '写进去的内容和文件名都加密，这个驱动和网盘服务商看不到。' : '不加密时，这个驱动看得到放进去的全部数据。'}
+          {encrypt ? `写进去的内容和文件名都加密${d.network ? '，网盘服务商看不到' : ''}。驱动本身是在这台机器上运行的程序，要信得过。` : '不加密时，这个驱动看得到放进去的全部数据。'}
           {d.network && '它的存储位置在网络上，读写都占流量，可能按次计费。'}
           {d.unknownSpace && '它给不出剩余空间，保留空间对它不起作用。'}
         </Note>

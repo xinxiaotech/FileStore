@@ -48,8 +48,11 @@ export function policyAttention(status: Status): AttentionItem[] {
   return out
 }
 
-/** 加密的存储位置打不开：这台机器上没有主密钥。概览页列出，导航上计在加密页。 */
+/** 加密的存储位置打不开：这台机器上没有主密钥，或者存它的文件读不出来。概览页列出，导航上计在加密页。 */
 export function encryptionAttention(status: Status): AttentionItem[] {
+  if (status.masterKeyProblem != null) {
+    return [{ level: 'bad', title: '这台机器上存主密钥的文件读不出来', detail: `加密的存储位置打不开：${status.masterKeyProblem}`, action: { label: '查看', page: 'encryption' } }]
+  }
   const id = status.masterKeyMissing
   return id == null ? [] : [{ level: 'bad', title: '这台机器上没有主密钥', detail: `加密的存储位置打不开。导入编号 ${id} 的主密钥的备份就能用，数据没有坏。`, action: { label: '导入', page: 'encryption' } }]
 }

@@ -6,7 +6,7 @@ const DAY = 24 * 3600_000
 const key: MasterKeyInfo = { id: '7c41e09ab25d6f1388e2a4c90b7d5e16', shortId: '7c41e09a', createdAt: NOW - 90 * DAY, confirmed: true, present: true }
 const nextKey: MasterKeyInfo = { id: 'd20f7a635be14c8996a01c3f47e8b25d', shortId: 'd20f7a63', createdAt: NOW - DAY, confirmed: false, present: true }
 
-const plain = (id: string, name: string): LocationEncryption => ({ id, name, encrypted: false, leftCount: 0, leftBytes: 0, behind: false, leaked: false })
+const plain = (id: string, name: string): LocationEncryption => ({ id, name, encrypted: false, leftCount: 0, leftBytes: 0, behind: [], plainSnapshots: false, unchecked: false, plainQuarantined: 0, leaked: false })
 const sealed = (id: string, name: string): LocationEncryption => ({ ...plain(id, name), encrypted: true })
 
 /** 还没有用过加密。 */
@@ -18,6 +18,7 @@ export const encryptionNever: EncryptionInfo = {
   locations: [plain('1', '内置 SSD'), plain('2', 'WD 8T'), plain('3', '网盘')],
   snapshotsEncrypted: false,
   leak: null,
+  oldBackups: null,
   rewrite: { running: null, queued: false, last: null, held: false },
   keyGroups: 13,
 }
@@ -52,13 +53,19 @@ export const encryptionTurningOff: EncryptionInfo = {
   ...encryptionOn,
   locations: [plain('1', '内置 SSD'), { ...plain('2', '移动盘'), leftCount: 640, leftBytes: 5 * GiB }, sealed('3', '网盘')],
 }
-export const encryptionBehind: EncryptionInfo = { ...encryptionOn, locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), behind: true }, sealed('3', '网盘')] }
+export const encryptionBehind: EncryptionInfo = { ...encryptionOn, oldBackups: { count: 2, lastAt: NOW - 6 * DAY, lastName: 'fs.db.backup-20260929-093000' }, locations: [{ ...plain('1', '内置 SSD'), behind: ['snapshot'] }, { ...sealed('2', '移动盘'), behind: ['keys', 'snapshot'] }, sealed('3', '网盘')] }
 export const encryptionLeaked: EncryptionInfo = {
   ...encryptionRewriting,
-  locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), behind: true, leaked: true, leftCount: 8_412, leftBytes: 61 * GiB }, { ...sealed('3', '网盘'), leaked: true, leftCount: 20_145, leftBytes: 212 * GiB }],
-  leak: { at: NOW - 2 * 3600_000, snapshotsLeft: ['移动盘'] },
+  locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), behind: ['keys'], leaked: true, leftCount: 8_412, leftBytes: 61 * GiB }, { ...sealed('3', '网盘'), leaked: true, leftCount: 20_145, leftBytes: 212 * GiB }],
+  leak: { at: NOW - 2 * 3600_000, snapshotsLeft: ['移动盘'], snapshotsNewer: [] },
 }
-export const encryptionLeakEnding: EncryptionInfo = { ...encryptionOn, leak: { at: NOW - 5 * 3600_000, snapshotsLeft: [] } }
+export const encryptionLeakNewer: EncryptionInfo = { ...encryptionOn, leak: { at: NOW - 5 * 3600_000, snapshotsLeft: ['移动盘'], snapshotsNewer: ['移动盘'] } }
+/** 启用加密时离线的：旧快照还没有换；还有以前隔离的、恢复之后没有查过的。 */
+export const encryptionPlainLeft: EncryptionInfo = {
+  ...encryptionOn,
+  locations: [{ ...plain('1', '内置 SSD'), plainSnapshots: true }, { ...sealed('2', '移动盘'), unchecked: true }, { ...sealed('3', '网盘'), plainQuarantined: 3 }],
+}
+export const encryptionLeakEnding: EncryptionInfo = { ...encryptionOn, leak: { at: NOW - 5 * 3600_000, snapshotsLeft: [], snapshotsNewer: [] } }
 export const encryptionPending: EncryptionInfo = { ...encryptionOn, pending: nextKey }
 export const encryptionMissing: EncryptionInfo = { ...encryptionOn, current: { ...key, present: false, confirmed: false }, wanted: ['7c41e09a'] }
 export const encryptionProblem: EncryptionInfo = { ...encryptionOn, current: null, problem: '/home/user/.config/filestore/keys/3f0c.json：权限不够' }

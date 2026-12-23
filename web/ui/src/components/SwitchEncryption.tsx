@@ -3,7 +3,7 @@ import { errorText } from '../api'
 import { getEncryption, setLocationEncryption } from '../api/encryption'
 import { useApp } from '../app'
 import { useLoad } from '../hooks'
-import { canEncrypt } from '../model/encryption'
+import { canEncrypt, isLastEncrypted } from '../model/encryption'
 import { SwitchEncryptionDialog } from '../views/EncryptionView'
 import { MasterKeyFlow } from './MasterKeyFlow'
 import { Overlay } from './Overlay'
@@ -54,6 +54,7 @@ export function SwitchEncryption({ name, on, onDone, onClose }: { name: string; 
         objectCount={l?.objectCount ?? 0}
         network={l?.speedTest?.network}
         needsBackup={needsBackup}
+        last={!on && info.data != null && isLastEncrypted(info.data, name)}
         busy={busy || (info.data == null && info.error == null)}
         error={error ?? info.error}
         onCancel={onClose}

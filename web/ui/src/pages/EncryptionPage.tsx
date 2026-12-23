@@ -6,7 +6,7 @@ import { MasterKeyFlow } from '../components/MasterKeyFlow'
 import { Overlay } from '../components/Overlay'
 import { SwitchEncryption } from '../components/SwitchEncryption'
 import { useLoad } from '../hooks'
-import type { LocationEncryption } from '../model/encryption'
+import { oldBackupsText, type LocationEncryption, type OldMasterUse } from '../model/encryption'
 import { navigate } from '../route'
 import { EncryptionView, ImportMasterKeyDialog } from '../views/EncryptionView'
 import { LoadFailed, Loading } from '../views/parts'
@@ -45,8 +45,9 @@ export function EncryptionPage() {
       setBusy(false)
     }
   }
-  const changed = (leaked: boolean, behind: string[]) => {
-    const wait = behind.length > 0 ? `${behind.join('、')} 还没有更新，上线之后自动更新，在那之前别扔旧主密钥的备份。` : leaked ? '' : '各存储位置都更新了，旧主密钥的备份可以不要了。'
+  const changed = (leaked: boolean, old?: OldMasterUse) => {
+    const still = [...(old?.behind.map((l) => l.name) ?? []), ...(old?.oldBackups ? [oldBackupsText(old.oldBackups)] : [])]
+    const wait = still.length > 0 ? `旧主密钥的备份先别扔，还要用它打开：${still.join('、')}。` : '旧主密钥的备份可以不要了。'
     notify('ok', `换上了新的主密钥。${leaked ? '已有的数据在后台重写，进度在这一页。' : ''}${wait}`)
     done()
   }
@@ -73,7 +74,7 @@ export function EncryptionPage() {
           }}
         />
       )}
-      {(open?.what === 'change' || open?.what === 'leaked') && <MasterKeyFlow key={open.what} purpose={open.what} offline={offline} onClose={done} onDone={(behind) => changed(open.what === 'leaked', behind)} />}
+      {(open?.what === 'change' || open?.what === 'leaked') && <MasterKeyFlow key={open.what} purpose={open.what} offline={offline} onClose={done} onDone={(old) => changed(open.what === 'leaked', old)} />}
       {open?.what === 'import' && (
         <Overlay onClose={() => show(undefined)}>
           <ImportMasterKeyDialog wanted={d.wanted} busy={busy} error={error} onCancel={() => show(undefined)} onImport={(t) => void importKey(t)} />

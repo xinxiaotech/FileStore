@@ -198,7 +198,7 @@ export const DIR_DRIVER = 'local-dir'
 /** 添加存储位置。config 是驱动的配置项。添加之后立即接入，但是待启用：用 setDesired 启用之后才往那里放数据。 */
 export const addLocation = (name: string, driver: string, config: Record<string, string>, encrypt: boolean) =>
   // 配置里可能有密钥，放在请求体里，不进地址。
-  post('/api/location/add', { name, driver, encrypt }, new URLSearchParams({
+  post('/api/location/add', { name, driver, encrypt: encrypt ? '1' : '0' }, new URLSearchParams({
     config: Object.entries(config)
       .filter(([, v]) => v.trim())
       .map(([k, v]) => `${k}=${v.trim()}`)
