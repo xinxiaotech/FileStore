@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { NoAnswer } from '../../api'
 import {
   encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeaked, encryptionMissing, encryptionNever, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
   encryptionQueued, encryptionReady, encryptionRewriting, encryptionTurningOff, encryptionWaiting, exampleKey,
@@ -55,15 +56,16 @@ export default {
     { id: 'enc-problem', title: '存主密钥的文件读不出来', desc: '不当成还没有用过加密。', el: page(encryptionProblem) },
     { id: 'dlg-key-backup', title: '备份主密钥', desc: '抄下或者存成文件；存好了要输回两组。', bare: true, el: <BackupMasterKeyDialog {...backup} keyData={exampleKey} ask={[3, 11]} /> },
     { id: 'dlg-key-backup-loading', title: '备份主密钥：正在取出', desc: '', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} /> },
-    { id: 'dlg-key-backup-failed', title: '备份主密钥：取不出来', desc: '例如没有设置登录、又不是从本机打开的网页。', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} error="没有设置登录时，只有本机能看和改主密钥" /> },
+    { id: 'dlg-key-backup-failed', title: '备份主密钥：取不出来', desc: '例如没有设置登录、又不是从本机打开的网页。', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} error="没有准备好主密钥：没有设置登录时，只有本机能看和改主密钥" /> },
     { id: 'dlg-key-backup-insecure', title: '备份主密钥：从别的机器、没有用 HTTPS', desc: '取出来之前先说明主密钥会不加密地经过网络。', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} onShowAnyway={noop} /> },
     { id: 'dlg-key-backup-again', title: '再备份一次', desc: '以前确认过，不再问。', bare: true, el: <BackupMasterKeyDialog {...backup} keyData={exampleKey} ask={null} /> },
-    { id: 'dlg-key-import', title: '导入主密钥', desc: '说清要的是哪一把；输错时说得出是哪一组。', bare: true, el: <ImportMasterKeyDialog wanted={['7c41e09a']} error="第 5 组输错了：看一下备份再输一遍" onCancel={noop} onImport={noop} /> },
+    { id: 'dlg-key-import-unknown', title: '导入主密钥：没有收到回应', desc: '不说没有导入；可以再点一次。', bare: true, el: <ImportMasterKeyDialog wanted={['7c41e09a']} error={new NoAnswer().message} onCancel={noop} onImport={noop} /> },
+    { id: 'dlg-key-import', title: '导入主密钥', desc: '说清要的是哪一把；输错时说得出是哪一组。', bare: true, el: <ImportMasterKeyDialog wanted={['7c41e09a']} error="没有导入：第 5 组输错了：看一下备份再输一遍" onCancel={noop} onImport={noop} /> },
     { id: 'dlg-key-change', title: '换主密钥', desc: '数据不用重写；有离线的先说明。', bare: true, el: <ChangeMasterKeyDialog {...change} leaked={false} offline={['移动盘']} /> },
     { id: 'dlg-key-leaked', title: '主密钥可能泄露了', desc: '一次做完全部；说清要多久、救不回什么。', bare: true, el: <ChangeMasterKeyDialog {...change} leaked offline={[]} /> },
     { id: 'dlg-encrypt-on', title: '启用加密', desc: '说清已有的怎么办、删掉的旧内容可能找得回来。', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={11_532} /> },
     { id: 'dlg-encrypt-first', title: '第一次启用加密，网盘', desc: '先备份主密钥；网盘上占流量。', bare: true, el: <SwitchEncryptionDialog {...sw} name="网盘" on network needsBackup objectCount={11_532} /> },
-    { id: 'dlg-encrypt-failed', title: '启用加密没有成功', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={0} error="存储位置 移动盘 现在不在线：要先上线，把打开它要用的密钥存到它上面" /> },
+    { id: 'dlg-encrypt-failed', title: '启用加密没有成功', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={0} error="没有启用：存储位置 移动盘 现在不在线：要先上线，把打开它要用的密钥存到它上面" /> },
     { id: 'dlg-encrypt-off', title: '停用加密', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on={false} objectCount={640} /> },
     { id: 'dlg-encrypt-off-last', title: '停用最后一个加密的', desc: '元数据库快照之后也不加密，先说清。', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on={false} last objectCount={640} /> },
   ],

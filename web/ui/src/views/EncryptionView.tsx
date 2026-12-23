@@ -209,7 +209,7 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
 }
 
 const cancel = (label: string, onClick: () => void) => <button type="button" className="btn" onClick={onClick}>{label}</button>
-const Failed = ({ error }: { error?: string }) => (error ? <Note kind="bad"><b>没有成功：</b>{error}</Note> : null)
+const Failed = ({ error }: { error?: string }) => (error ? <Note kind="bad">{error}</Note> : null)
 
 /** 主密钥的各组，每组标着是第几组。 */
 function KeyGroups({ groups }: { groups: string[] }) {
@@ -231,6 +231,8 @@ export function BackupMasterKeyDialog(p: {
   replacing?: boolean
   /** 页面不是从本机打开的，也没有用 HTTPS，主密钥会明着经过网络：先问，点了才取出来。 */
   onShowAnyway?: () => void
+  /** 换主密钥的请求没有收到回应，不知道换上了没有。 */
+  unsure?: boolean
   busy?: boolean
   error?: string
   onSaveFile: () => void
@@ -249,6 +251,7 @@ export function BackupMasterKeyDialog(p: {
         title={title}
         foot={<>{cancel('取消', p.onCancel)}{cancel('再看一次', () => setTyping(false))}<button type="button" className="btn primary" disabled={!full || p.busy} onClick={() => p.onConfirm(ask.map((group, i) => ({ group, text: text[i] })))}>{p.busy ? '正在核对…' : '确认'}</button></>}
       >
+        {p.unsure && <Note kind="warn"><b>不知道换上了没有。</b>新旧两把主密钥的备份都留着，直到加密页写明用的是哪一把。再点一次“确认”会先看换上了没有。</Note>}
         <span>照着你<b>刚存下的备份</b>输入这两组，确认没有抄错。</span>
         {ask.map((n, i) => <Field key={n} label={`第 ${n} 组`} mono value={text[i]} onChange={(v) => setText(text.map((t, j) => (j === i ? v : t)))} placeholder="5 个字符，不分大小写" />)}
         <Failed error={p.error} />

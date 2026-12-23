@@ -1,4 +1,4 @@
-import { get, post } from '../api'
+import { ask, get, post } from '../api'
 import type { EncryptionInfo, ExportedKey, OldMasterUse, TypedGroup } from '../model/encryption'
 
 export const getEncryption = () => get<EncryptionInfo>('/api/encryption')
@@ -6,8 +6,8 @@ export const getEncryption = () => get<EncryptionInfo>('/api/encryption')
 /** 准备一把主密钥等用户备份；已经有一把没有用上的沿用它，fresh 时总是另做一把。 */
 export const prepareMasterKey = (fresh: boolean) => post<{ id: string; shortId: string }>('/api/encryption/master/prepare', { fresh })
 
-/** 取出主密钥给用户备份。 */
-export const exportMasterKey = (id: string) => post<ExportedKey>('/api/encryption/master/export', { id })
+/** 取出主密钥给用户备份；什么也不改。 */
+export const exportMasterKey = (id: string) => ask<ExportedKey>('/api/encryption/master/export', { id })
 
 /** 用户照着备份输回来的几组；对不上时出错。内容放在请求体里，不进地址。 */
 export const confirmMasterKey = (id: string, typed: TypedGroup[]) =>

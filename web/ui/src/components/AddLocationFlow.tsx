@@ -185,7 +185,8 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
       <MasterKeyFlow
         purpose="start"
         onClose={onClose}
-        onDone={() => {
+        onDone={(_, shown) => {
+          if (!shown) return notify('ok', '主密钥备份好了。')
           void encryption.reload()
           go(then)
         }}

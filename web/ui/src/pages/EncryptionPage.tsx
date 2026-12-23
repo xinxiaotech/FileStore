@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { errorText } from '../api'
 import { getEncryption, importMasterKey } from '../api/encryption'
 import { useApp } from '../app'
 import { MasterKeyFlow } from '../components/MasterKeyFlow'
 import { Overlay } from '../components/Overlay'
 import { SwitchEncryption } from '../components/SwitchEncryption'
+import { useSubmit } from '../components/useSubmit'
 import { useLoad } from '../hooks'
 import { oldBackupsText, type LocationEncryption, type OldMasterUse } from '../model/encryption'
 import { navigate } from '../route'
@@ -17,39 +17,34 @@ export function EncryptionPage() {
   const { locations, notify, reload } = useApp()
   const info = useLoad(getEncryption, [], 3000)
   const [open, setOpen] = useState<Open>()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
+  const sent = useSubmit(() => void info.reload())
   const d = info.data
   if (!d) return info.error ? <LoadFailed what="加密的情况" error={info.error} onRetry={() => void info.reload()} /> : <Loading what="加密的情况" />
 
   const show = (o?: Open) => {
-    setBusy(false)
-    setError(undefined)
+    sent.reset()
     setOpen(o)
   }
-  const done = () => {
-    show(undefined)
+  /** 做完了；对话框已经关掉（可能又开了别的）时只重读。 */
+  const done = (shown = true) => {
+    if (shown) show(undefined)
     void info.reload()
     reload()
   }
-  const importKey = async (text: string) => {
-    setBusy(true)
-    setError(undefined)
-    try {
-      const r = await importMasterKey(text)
+  // 再导入一次同一把没有关系。
+  const importKey = (text: string) => {
+    if (sent.sending.current) return
+    sent.submit(importMasterKey(text), '没有导入', (r, shown) => {
       const failed = r.failed.map((f) => `${f.location}（${f.reason}）`).join('；')
       notify(failed ? 'bad' : 'ok', `主密钥（编号 ${r.shortId}）导入了。${r.attached.length > 0 ? `${r.attached.join('、')} 接入了。` : ''}${failed ? `还没有接入的：${failed}` : ''}`)
-      done()
-    } catch (e) {
-      setError(errorText(e))
-      setBusy(false)
-    }
+      done(shown)
+    })
   }
-  const changed = (leaked: boolean, old?: OldMasterUse) => {
+  const changed = (leaked: boolean, old: OldMasterUse | undefined, shown: boolean) => {
     const still = [...(old?.behind.map((l) => l.name) ?? []), ...(old?.oldBackups ? [oldBackupsText(old.oldBackups)] : [])]
     const wait = still.length > 0 ? `旧主密钥的备份先别扔，还要用它打开：${still.join('、')}。` : '旧主密钥的备份可以不要了。'
     notify('ok', `换上了新的主密钥。${leaked ? '已有的数据在后台重写，进度在这一页。' : ''}${wait}`)
-    done()
+    done(shown)
   }
   const offline = d.locations.filter((l) => l.encrypted && locations.find((x) => x.id === l.id)?.observed === 'offline').map((l) => l.name)
 
@@ -67,20 +62,20 @@ export function EncryptionPage() {
       {open?.what === 'backup' && (
         <MasterKeyFlow
           purpose={d.current ? 'again' : 'start'}
-          onClose={done}
-          onDone={() => {
+          onClose={() => done()}
+          onDone={(_, shown) => {
             notify('ok', '主密钥备份好了。')
-            done()
+            done(shown)
           }}
         />
       )}
-      {(open?.what === 'change' || open?.what === 'leaked') && <MasterKeyFlow key={open.what} purpose={open.what} offline={offline} onClose={done} onDone={(old) => changed(open.what === 'leaked', old)} />}
+      {(open?.what === 'change' || open?.what === 'leaked') && <MasterKeyFlow key={open.what} purpose={open.what} offline={offline} onClose={() => done()} onDone={(old, shown) => changed(open.what === 'leaked', old, shown)} />}
       {open?.what === 'import' && (
         <Overlay onClose={() => show(undefined)}>
-          <ImportMasterKeyDialog wanted={d.wanted} busy={busy} error={error} onCancel={() => show(undefined)} onImport={(t) => void importKey(t)} />
+          <ImportMasterKeyDialog wanted={d.wanted} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onImport={(t) => importKey(t)} />
         </Overlay>
       )}
-      {open?.what === 'switch' && <SwitchEncryption name={open.l.name} on={!open.l.encrypted} onDone={done} onClose={() => show(undefined)} />}
+      {open?.what === 'switch' && <SwitchEncryption name={open.l.name} on={!open.l.encrypted} onDone={() => done()} onClose={() => show(undefined)} />}
     </>
   )
 }

@@ -1,64 +1,68 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { useEffect, useRef, useState } from 'react'
+import { NoAnswer } from '../api'
 import { changeMasterKey, confirmMasterKey, exportMasterKey, getEncryption, prepareMasterKey } from '../api/encryption'
 import { groupsToAsk, type ExportedKey, type OldMasterUse, type TypedGroup } from '../model/encryption'
 import { BackupMasterKeyDialog, ChangeMasterKeyDialog } from '../views/EncryptionView'
 import { Overlay } from './Overlay'
+import { useSubmit } from './useSubmit'
+
+/** 现在用着的已经是这一把：换成了，返回旧的还有什么用得上；还不是就是 undefined。 */
+async function alreadyChanged(id: string): Promise<OldMasterUse | undefined> {
+  const e = await getEncryption()
+  if (e.current?.id !== id) return undefined
+  return { behind: e.locations.filter((l) => l.behind.length > 0).map((l) => ({ name: l.name, what: l.behind })), oldBackups: e.oldBackups }
+}
 
 /**
  * 备份主密钥，需要时接着换上它。
  * purpose：start 是用加密之前的第一次备份（已经备份好的直接完成）；again 是再看一次在用的；change 是换主密钥；
  * leaked 是怀疑旧的泄露了，总是另做一把新的。
- * offline：现在离线的加密的存储位置，换之前说明。做完回调 onDone；change 和 leaked 时带上旧的还有什么用得上。
+ * offline：现在离线的加密的存储位置，换之前说明。做完回调 onDone；change 和 leaked 时带上旧的还有什么用得上；shown：对话框还开着，由调用方关掉。
  */
-export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purpose: 'start' | 'again' | 'change' | 'leaked'; offline?: string[]; onDone: (old?: OldMasterUse) => void; onClose: () => void }) {
+export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purpose: 'start' | 'again' | 'change' | 'leaked'; offline?: string[]; onDone: (old: OldMasterUse | undefined, shown: boolean) => void; onClose: () => void }) {
   const changing = purpose === 'change' || purpose === 'leaked'
   const [explained, setExplained] = useState(!changing)
   const [keyData, setKeyData] = useState<ExportedKey>()
   // 准备好了、等用户同意经过没有加密的网络取出来的那一把。
   const [waiting, setWaiting] = useState<string>()
   const [ask, setAsk] = useState<[number, number] | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
-  // 开发时 effect 会跑两遍：主密钥只准备一次。
-  const begun = useRef(false)
+  // 发过换上的请求、没有收到回应：可能已经换上了。
+  const [unsure, setUnsure] = useState(false)
+  const sent = useSubmit()
+  const { submit } = sent
 
-  const show = useCallback(async (id: string) => {
-    setBusy(true)
-    setError(undefined)
-    try {
-      setKeyData(await exportMasterKey(id))
-      setWaiting(undefined)
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setBusy(false)
-    }
-  }, [])
+  const show = (id: string) => submit(exportMasterKey(id), '取不出主密钥', (k) => {
+    setKeyData(k)
+    setWaiting(undefined)
+  })
 
-  const begin = useCallback(async () => {
-    setBusy(true)
-    setError(undefined)
-    try {
+  /**
+   * 没有收到回应时再来一次就行：准备好的还没有用，start、change 沿用它；leaked 另做一把，没有确认过备份的那把丢掉。
+   */
+  const begin = () => {
+    const prepare = async () => {
       const e = await getEncryption()
       const id = purpose === 'again' && e.current ? e.current.id : (await prepareMasterKey(purpose === 'leaked')).id
       const known = [e.current, e.pending].find((m) => m?.id === id)
-      setAsk(known?.confirmed && purpose !== 'change' ? null : groupsToAsk(e.keyGroups))
-      if (window.isSecureContext) setKeyData(await exportMasterKey(id))
-      else setWaiting(id)
-      setExplained(true)
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setBusy(false)
+      const ask = known?.confirmed && purpose !== 'change' ? null : groupsToAsk(e.keyGroups)
+      return { id, ask, key: window.isSecureContext ? await exportMasterKey(id) : undefined }
     }
-  }, [purpose])
+    submit(prepare(), '没有准备好主密钥', (r) => {
+      setAsk(r.ask)
+      setKeyData(r.key)
+      setWaiting(r.key ? undefined : r.id)
+      setExplained(true)
+    })
+  }
 
+  // 不用先说明的，打开就开始。开发时 effect 会跑两遍：推到下一刻再做，第一遍的取消掉，主密钥只准备一次。
+  const start = useRef(begin)
+  start.current = begin
   useEffect(() => {
-    if (changing || begun.current) return
-    begun.current = true
-    void begin()
-  }, [changing, begin])
+    if (changing) return
+    const t = setTimeout(() => start.current(), 0)
+    return () => clearTimeout(t)
+  }, [changing])
 
   const save = () => {
     if (!keyData) return
@@ -70,25 +74,33 @@ export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purp
     URL.revokeObjectURL(url)
   }
 
-  const confirm = async (typed: TypedGroup[]) => {
-    if (!keyData) return
-    setBusy(true)
-    setError(undefined)
+  /** 确认备份可以重来；换主密钥不行：换成了再换一次会说没有等着换上的，所以先看现在用的是哪一把。 */
+  const finish = async (id: string, typed: TypedGroup[]): Promise<OldMasterUse | undefined> => {
+    const done = unsure ? await alreadyChanged(id) : undefined
+    if (done) return done
+    await confirmMasterKey(id, typed)
+    if (!changing) return undefined
     try {
-      await confirmMasterKey(keyData.id, typed)
-      onDone(changing ? await changeMasterKey(purpose === 'leaked') : undefined)
+      return await changeMasterKey(purpose === 'leaked')
     } catch (e) {
-      setError(errorText(e))
-      setBusy(false)
+      if (!(e instanceof NoAnswer)) throw e
+      const now = await alreadyChanged(id).catch(() => undefined)
+      if (now) return now
+      setUnsure(true)
+      throw e
     }
+  }
+  const confirm = (typed: TypedGroup[]) => {
+    if (!keyData || sent.sending.current) return
+    submit(finish(keyData.id, typed), changing ? '没有换上' : '没有确认', (old, shown) => onDone(old, shown))
   }
 
   return (
     <Overlay onClose={onClose}>
       {explained ? (
-        <BackupMasterKeyDialog keyData={keyData} ask={ask} replacing={changing} onShowAnyway={waiting ? () => void show(waiting) : undefined} busy={busy} error={error} onSaveFile={save} onCancel={onClose} onConfirm={(t) => void confirm(t)} />
+        <BackupMasterKeyDialog keyData={keyData} ask={ask} replacing={changing} onShowAnyway={waiting ? () => show(waiting) : undefined} unsure={unsure} busy={sent.busy} error={sent.error} onSaveFile={save} onCancel={onClose} onConfirm={confirm} />
       ) : (
-        <ChangeMasterKeyDialog leaked={purpose === 'leaked'} offline={offline} busy={busy} error={error} onCancel={onClose} onNext={() => void begin()} />
+        <ChangeMasterKeyDialog leaked={purpose === 'leaked'} offline={offline} busy={sent.busy} error={sent.error} onCancel={onClose} onNext={begin} />
       )}
     </Overlay>
   )
