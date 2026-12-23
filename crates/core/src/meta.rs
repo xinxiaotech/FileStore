@@ -425,6 +425,7 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     if (1..25).contains(&from) {
         for (table, column, kind) in [
             ("gc_queue", "file_size", "INTEGER"),
+            ("location", "settled_key", "BLOB"),
             ("location", "key_file_stale", "INTEGER NOT NULL DEFAULT 0"),
             ("data_key", "leaked", "INTEGER NOT NULL DEFAULT 0"),
             ("master_key", "leaked", "INTEGER NOT NULL DEFAULT 0"),
@@ -1900,6 +1901,7 @@ mod version_tests {
             .unwrap()
             .execute_batch(
                 "ALTER TABLE gc_queue DROP COLUMN file_size;
+                 ALTER TABLE location DROP COLUMN settled_key;
                  ALTER TABLE location DROP COLUMN key_file_stale;
                  ALTER TABLE data_key DROP COLUMN leaked;
                  ALTER TABLE master_key DROP COLUMN leaked;
@@ -1919,6 +1921,14 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!(row, (None, false));
+        // 列出副本、重写都要读它。
+        m.with(|c| {
+            Ok(
+                c.prepare("SELECT settled_key, key_file_stale FROM location")?
+                    .column_count(),
+            )
+        })
+        .unwrap();
     }
 
     /// 版本 24：已有的副本、待删除的记录、存储位置都是没有加密的；待删除表换了主键，记录一条不少，同一个
