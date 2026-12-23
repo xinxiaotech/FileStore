@@ -149,7 +149,7 @@ pub enum FsCommand {
         builtin: bool,
     },
     /// 查看或设置压缩：以后写入的数据要不要先试着压缩（不带参数时显示当前的）。省得下八分之一以上
-    /// 才压着存，照片、视频这样压不动的原样存。已有的数据不动，开或关都照样读得出来
+    /// 才压着存，照片、视频这样压不动的原样存。压着存的数据，写和读都多用一些处理器。已有的数据不动，开或关都照样读得出来
     Compression {
         #[arg(value_name = "on 或 off", conflicts_with = "builtin")]
         value: Option<String>,
