@@ -57,7 +57,7 @@ pub enum Command {
         /// 同时提供网页界面，监听这个地址（例如 127.0.0.1:8080）
         #[arg(long)]
         web: Option<String>,
-        /// 网页界面同时在 /dav/ 下提供 WebDAV，默认不开
+        /// 网页界面同时在 /dav/ 下提供 WebDAV。默认不开，也可以在网页的“访问方式”页开关
         #[arg(long, requires = "web")]
         webdav: bool,
         /// 只挂载文件系统里的这个目录，它在挂载点上就是根目录
@@ -84,7 +84,7 @@ pub enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
-        /// 同时在 /dav/ 下提供 WebDAV，默认不开
+        /// 同时在 /dav/ 下提供 WebDAV。默认不开，也可以在网页的“访问方式”页开关
         #[arg(long)]
         webdav: bool,
     },

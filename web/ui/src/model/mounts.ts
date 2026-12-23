@@ -1,4 +1,6 @@
-/** 挂载页的数据形状。挂载发生在运行服务的那台机器上。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
+/** 访问方式页的数据形状。挂载发生在运行服务的那台机器上。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
+
+import type { AccessInfo } from './access'
 
 export interface MountRow {
   mountpoint: string
@@ -43,8 +45,8 @@ export interface MountsData {
    * unsupported：这个版本在这个系统上不能挂载；forbidden：没有设置登录，而请求不是从本机来的。
    */
   unavailable?: 'unsupported' | 'forbidden'
-  /** WebDAV 的地址，没开就是 null；不能挂载时提示可以改用它。 */
-  webdav?: string | null
+  /** 网页和 WebDAV 的地址、谁能连、登录。 */
+  access: AccessInfo
   mounts: MountRow[]
   /** 自动挂载的记录在本机配置的哪个文件里；本机配置用不了时没有。 */
   configFile?: string | null

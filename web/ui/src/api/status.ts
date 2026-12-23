@@ -28,6 +28,8 @@ export interface Status {
   /** 元数据库文件的大小；取不到时为 null。 */
   dbBytes: number | null
   webdav: boolean
+  /** 这次启动带了 `--webdav`。 */
+  webdavByFlag: boolean
   /** 运行常驻进程的机器。 */
   host: string
   platform: 'linux' | 'macos' | 'windows'
@@ -35,6 +37,10 @@ export interface Status {
   listen: string
   /** 是否设置了登录。 */
   auth: boolean
+  /** 只监听本机。 */
+  listenLocal: boolean
+  /** 没有登录时也接受用别的地址打开的请求。 */
+  anyHost: boolean
   mountCount: number
   tileSize: number | null
   /** 元数据库的结构版本。 */

@@ -4,7 +4,7 @@ import { noop } from '../shared'
 
 export default {
   id: 'mount-dialogs',
-  title: '挂载 · 对话框',
+  title: '访问方式 · 对话框',
   order: 170,
   stories: [
     { id: 'dlg-unmount', title: '卸载前确认', desc: '', bare: true, el: <UnmountDialog mountpoint="/mnt/build" host="nas-home" onCancel={noop} onConfirm={noop} /> },

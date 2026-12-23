@@ -1,0 +1,113 @@
+import type { AccessInfo } from '../model/access'
+import { Card, Chip, Kv, Note } from './parts'
+
+/** 监听在网络上又没有登录：网页和 WebDAV 都没有保护。 */
+const exposed = (a: AccessInfo) => !a.listenLocal && !a.auth
+
+/** 没有保护时放在页面最上面的说明。 */
+export function ExposedNote({ a }: { a: AccessInfo }) {
+  if (!exposed(a)) return null
+  return (
+    <Note kind="bad">
+      <b>没有登录，却能从网络上连到。</b>
+      {`服务监听在 ${a.listen}。`}
+      {a.anyHost
+        ? '能连到这里的任何设备都能看、改、删全部文件。'
+        : '普通的浏览器和客户端用别的地址打开会被拒绝，但伪造一个请求头就能绕过去，之后能看、改、删全部文件。'}
+      请设置登录（环境变量 <span className="mono">FILESTORE_AUTH=用户名:密码</span>），或者只监听本机（<span className="mono">--listen 127.0.0.1:端口</span>），再重新启动服务。
+    </Note>
+  )
+}
+
+function whoText(a: AccessInfo) {
+  if (a.listenLocal) return a.viaProxy ? `直接连的只有 ${a.host} 自己；你现在是经代理打开的，还有谁能连由代理决定` : `只有 ${a.host} 这台机器`
+  return a.auth || a.anyHost ? `能从网络上连到 ${a.host} 的设备` : `能从网络上连到 ${a.host} 的设备（用别的地址打开会被拒绝，但拦不住有意的人）`
+}
+
+const loginText = (a: AccessInfo) => (a.auth ? '要用户名和密码' : exposed(a) ? <Chip kind="bad">没有登录</Chip> : '不用登录')
+
+/** 在那台机器上用本机的地址打开时，别的设备不能照抄这个地址。 */
+function Elsewhere({ a }: { a: AccessInfo }) {
+  const local = a.webAddress.match(/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/)?.[1]
+  if (!local || a.listenLocal) return null
+  return <span className="muted">{`在别的设备上，把 ${local} 换成 ${a.host} 在网络上的地址。`}</span>
+}
+
+/** 别的设备连不上时，怎样让它们能连。 */
+function OpenUp({ a }: { a: AccessInfo }) {
+  if (!a.listenLocal || a.viaProxy) return null
+  return (
+    <span className="muted">
+      要让别的设备也能连：设置环境变量 <span className="mono">FILESTORE_AUTH=用户名:密码</span>，启动服务时加 <span className="mono">--listen 0.0.0.0:8080</span>。
+    </span>
+  )
+}
+
+/** 网页的地址、谁能连、登录。 */
+export function WebCard({ a }: { a: AccessInfo }) {
+  return (
+    <Card title="网页">
+      <div className="stack" style={{ gap: 12 }}>
+        <Kv
+          label={64}
+          rows={[
+            ['地址', <span key="a"><span className="mono">{a.webAddress}</span> <Elsewhere a={a} /></span>],
+            ['监听', <span className="mono" key="l">{a.listen}</span>],
+            ['谁能连', whoText(a)],
+            ['登录', loginText(a)],
+          ]}
+        />
+        {a.auth && !a.listenLocal && a.webAddress.startsWith('http:') && <Note kind="warn">这个地址没有加密：密码和文件在网络上能被看到。网络不可信时，放在 HTTPS 代理后面。</Note>}
+        <OpenUp a={a} />
+      </div>
+    </Card>
+  )
+}
+
+/** WebDAV：开关、地址、谁能连、各系统怎么连。busy：正在开关；error：没有开成或没有记下来的原因。 */
+export function WebdavCard({ a, busy, error, onSwitch }: { a: AccessInfo; busy?: boolean; error?: string; onSwitch: (on: boolean) => void }) {
+  const on = a.webdav.on
+  const secure = a.webdav.address.startsWith('https:')
+  return (
+    <Card
+      title="WebDAV"
+      right={
+        <>
+          <Chip kind={on ? 'ok' : 'mute'}>{on ? '已开启' : '未开启'}</Chip>
+          <button type="button" className="btn small" aria-label={busy ? undefined : on ? '关闭 WebDAV' : '打开 WebDAV'} disabled={busy || !a.canChange} onClick={() => onSwitch(!on)}>{busy ? (on ? '正在关闭…' : '正在打开…') : on ? '关闭' : '打开'}</button>
+        </>
+      }
+    >
+      <div className="stack" style={{ gap: 12 }}>
+        <span>不装任何东西，用系统或手机应用自带的功能连上来，像网络驱动器一样读写全部文件。</span>
+        {error && <Note kind="bad">{error}</Note>}
+        <Kv
+          label={64}
+          rows={[
+            ['地址', <span key="a"><span className="mono">{a.webdav.address}</span>{!on && <span className="muted">（打开后才能连）</span>} <Elsewhere a={a} /></span>],
+            ['谁能连', whoText(a)],
+            ['登录', a.auth ? '和网页用同一组用户名和密码' : loginText(a)],
+          ]}
+        />
+        {on && (
+          <Kv
+            label={64}
+            rows={[
+              ['Windows', `文件资源管理器里“映射网络驱动器”，填上面的地址。${a.auth && !secure ? 'Windows 默认不肯通过没有加密的 HTTP 发密码，要用 HTTPS 地址。' : ''}`],
+              ['macOS', '访达里“前往 → 连接服务器”，填上面的地址。'],
+              ['手机', a.listenLocal && !a.viaProxy ? `现在连不上：只有 ${a.host} 能连。` : exposed(a) && !a.anyHost ? '现在连不上：没有登录时，用别的地址打开会被拒绝。先设置登录。' : '用支持 WebDAV 的文件管理应用，填上面的地址。'],
+            ]}
+          />
+        )}
+        {!a.canChange && <span className="muted">{`没有设置登录时，只有在 ${a.host} 上打开这个页面才能开关。`}</span>}
+        <span className="muted">
+          {a.webdav.byFlag && !on
+            ? '只在这次运行里关掉了：这次启动带了 --webdav，下次带着它启动又会打开。'
+            : a.webdav.byFlag
+              ? '由启动参数 --webdav 打开。'
+              : `默认关闭。开关记在 ${a.host} 上，重启服务后不变。`}
+        </span>
+      </div>
+    </Card>
+  )
+}

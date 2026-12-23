@@ -1,5 +1,5 @@
 import { snapshotInfo } from '../../fixtures/settings'
-import { BackupDialog, FsNameDialog, SnapshotSettingsDialog, StopDialog, WebdavHelpDialog } from '../../views/SettingsView'
+import { BackupDialog, FsNameDialog, SnapshotSettingsDialog, StopDialog } from '../../views/SettingsView'
 import type { StoryGroup } from '../groups'
 import { noop } from '../shared'
 
@@ -8,8 +8,6 @@ export default {
   title: '设置 · 对话框',
   order: 190,
   stories: [
-    { id: 'dlg-webdav', title: 'WebDAV 使用说明', desc: '地址、登录用哪一组、由启动参数决定。', bare: true, el: <WebdavHelpDialog address="http://127.0.0.1:8080/dav/" enabled auth={false} onClose={noop} /> },
-    { id: 'dlg-webdav-off', title: 'WebDAV 使用说明（没有开启）', desc: '说明怎么开启。', bare: true, el: <WebdavHelpDialog address="https://nas.example/dav/" enabled={false} auth onClose={noop} /> },
     { id: 'dlg-fs-name', title: '给文件系统改名', desc: '名称只用来显示；没改动时不能保存，留空是去掉名字。', bare: true, el: <FsNameDialog name="家里的文件" onCancel={noop} onSave={noop} /> },
     { id: 'dlg-snapshot-settings', title: '元数据库快照的设置', desc: '间隔按小时填，可以不定期做；保留份数 1 到 1000；都可以改回内置默认。', bare: true, el: <SnapshotSettingsDialog snapshot={{ ...snapshotInfo, everyBuiltin: false, every: 12 * 3600_000 }} builtin={{ every: 6 * 3600_000, keep: 8 }} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-backup', title: '备份元数据库', desc: '先填好上次备份所在的目录和一个带时间的文件名。', bare: true, el: <BackupDialog host="nas" suggested="/mnt/backup/fs.db.backup-20261005-093000" onCancel={noop} onBackup={noop} /> },

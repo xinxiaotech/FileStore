@@ -23,8 +23,10 @@ pub mod rules_api;
 mod snapshot_api;
 mod speed_api;
 mod tasks_api;
+mod webdav_api;
 
 pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
+pub use webdav_api::Webdav;
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
@@ -61,8 +63,8 @@ pub struct Services {
     pub db_path: String,
     /// 管理挂载的能力；没有就没有挂载功能。
     pub mounts: Option<Arc<dyn MountControl>>,
-    /// 是否在 `/dav/` 下提供 WebDAV。
-    pub webdav: bool,
+    /// `/dav/` 下的 WebDAV 开不开。
+    pub webdav: Webdav,
     /// 网页实际监听的地址，界面里显示；`serve` 绑定端口之后填上，创建时留空。
     pub listen: std::sync::OnceLock<String>,
     /// 对单个文件的核对：进行中的和留着的结果。
@@ -361,8 +363,11 @@ fn handle(svc: &Services, mut req: Request) -> Response {
         return r;
     }
     if req.path == "/dav" || req.path.starts_with("/dav/") {
-        if !svc.webdav {
-            return Response::error(404, "WebDAV 没有开启：启动时加 --webdav");
+        if !svc.webdav.on() {
+            return Response::error(
+                404,
+                "WebDAV 没有开启：在网页的“访问方式”页打开，或者启动时加 --webdav",
+            );
         }
         return dav::handle(svc, req);
     }
@@ -600,6 +605,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/mounts/remount" => mounts_api::remount(svc, req),
         "/api/mounts/forget" => mounts_api::forget(svc, req),
         "/api/mounts/auto-mount" => mounts_api::auto_mount(svc, req),
+        "/api/webdav" => webdav_api::switch(svc, req),
         "/api/browse" => mounts_api::browse(req),
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
@@ -1020,7 +1026,9 @@ fn status(svc: &Services) -> Response {
                 "db_bytes",
                 json::opt_u64(std::fs::metadata(&svc.db_path).ok().map(|m| m.len())),
             ),
-            ("webdav", svc.webdav.to_string()),
+            ("webdav", svc.webdav.on().to_string()),
+            // 这次启动带了 --webdav：在网页上关掉，下次带着它启动又会打开。
+            ("webdav_by_flag", svc.webdav.by_flag().to_string()),
             ("host", json::string(&mounts_api::host_name())),
             ("platform", json::string(mounts_api::platform())),
             (
@@ -1028,6 +1036,16 @@ fn status(svc: &Services) -> Response {
                 json::string(svc.listen.get().map_or("", String::as_str)),
             ),
             ("auth", auth_configured().to_string()),
+            // 只监听本机，别的机器连不上。
+            (
+                "listen_local",
+                svc.listen
+                    .get()
+                    .is_none_or(|l| listen_is_loopback(l))
+                    .to_string(),
+            ),
+            // 没有登录时也接受用别的地址打开的请求（FILESTORE_WEB_ANY_HOST）。
+            ("any_host", (!svc_is_loopback_required()).to_string()),
             (
                 // 只数挂着的：被外部卸载的留在列表里，但不算。
                 "mount_count",

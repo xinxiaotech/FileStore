@@ -1,0 +1,84 @@
+//! WebDAV 的开关：运行中就能开关，记在这台机器的本机配置里，不进元数据库。
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::http::{Request, Response};
+use crate::json;
+use crate::mounts_api::need_trusted;
+use crate::{R, Services, need_post};
+
+/// 把开关记进本机配置。
+type Record = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+/// `/dav/` 下的 WebDAV 现在开不开，和怎样记下来。
+pub struct Webdav {
+    on: AtomicBool,
+    by_flag: bool,
+    /// 拿着它改开关：两个请求同时到时，运行中的状态和记下的不会一个开一个关。
+    record: Mutex<Record>,
+}
+
+impl Webdav {
+    /// `by_flag`：启动参数里要求打开；`on`：启动时开不开（参数要求，或者本机配置里记着）。
+    pub fn new(by_flag: bool, on: bool, record: Record) -> Self {
+        Self {
+            on: AtomicBool::new(on),
+            by_flag,
+            record: Mutex::new(record),
+        }
+    }
+
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    pub fn by_flag(&self) -> bool {
+        self.by_flag
+    }
+
+    /// 开或关。打开要先记得下来才打开；关闭总是立即生效，记不下来时返回原因。
+    fn set(&self, on: bool) -> Result<(), String> {
+        let record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            record(true)?;
+            self.on.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.on.store(false, Ordering::SeqCst);
+        record(false)
+    }
+}
+
+/// 打开（`on=1`）或关闭（不给 `on`）WebDAV。`not_recorded`：关掉了，但没能记下来的原因。
+pub fn switch(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    need_trusted(req)?;
+    let on = crate::flag(req, "on")?;
+    let result = svc.webdav.set(on);
+    if on {
+        result.clone().map_err(|e| (409, e))?;
+    }
+    Ok(Response::json(
+        200,
+        json::object(&[
+            ("on", svc.webdav.on().to_string()),
+            ("not_recorded", json::opt_string(result.err().as_deref())),
+        ]),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turning_on_needs_the_record_and_turning_off_does_not() {
+        let w = Webdav::new(false, false, Box::new(|_| Err("记不下来".into())));
+        assert!(w.set(true).is_err());
+        assert!(!w.on());
+        let w = Webdav::new(true, true, Box::new(|_| Err("记不下来".into())));
+        assert!(w.set(false).is_err());
+        assert!(!w.on(), "记不下来也要关掉");
+    }
+}

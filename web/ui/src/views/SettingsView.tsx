@@ -14,7 +14,8 @@ export interface SettingsViewProps {
   onRestore: () => void
   onSetAuth: () => void
   onStop: () => void
-  onWebdavHelp: () => void
+  /** 到访问方式页：WebDAV 的开关、谁能连、怎么连。 */
+  onOpenAccess: () => void
   /** 现在做一份元数据库快照。 */
   onSnapshotNow: () => void
   /** 改快照的间隔和保留份数。 */
@@ -29,7 +30,7 @@ export interface SettingsViewProps {
 /** 确认有效期最长几天，和服务端的一样。 */
 const CONFIRM_MAX_DAYS = 30
 
-export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const window = f ? durationMs(f.confirmWindow) : 0
   const windowOk = window != null && window >= 0 && window <= CONFIRM_MAX_DAYS * 24 * 3600_000
@@ -129,11 +130,11 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               <Note kind="info">
                 {d.access.auth
                   ? '已设置登录：所有请求（界面、接口、WebDAV）都要通过 HTTP Basic 认证。它在明文 HTTP 上不安全，请放在加密的代理之后。'
-                  : '没有设置登录时，只接受本机地址的请求，挂载、卸载、浏览服务器目录也只允许本机。监听在其他地址前请先设置登录，并放在加密代理之后。'}
+                  : '没有设置登录时，只接受用本机地址打开的请求；要监听别的地址，先设置登录，并放在加密的代理之后。'}
               </Note>
               <div className="row">
                 <button type="button" className="btn" onClick={onSetAuth}>{d.access.auth ? '修改登录' : '设置登录'}</button>
-                <button type="button" className="btn" onClick={onWebdavHelp}>WebDAV 使用说明</button>
+                <button type="button" className="btn" onClick={onOpenAccess}>到访问方式页</button>
               </div>
               <span className="muted">现在只有一组共用的 HTTP Basic 账号；多用户、会话、令牌，以及 WebDAV 单独的应用密码、只读密码都还没定。</span>
             </div>
@@ -161,31 +162,6 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
         </div>
       </div>
     </div>
-  )
-}
-
-/**
- * WebDAV 使用说明：地址、怎么开启、登录用哪一组。
- * address：WebDAV 的地址（没开时是开了之后的地址）；enabled：现在开着没有；auth：是否设置了登录。
- */
-export function WebdavHelpDialog(p: { address: string; enabled: boolean; auth: boolean; onClose: () => void }) {
-  return (
-    <Dialog title="WebDAV 使用说明" tag={<Chip kind={p.enabled ? 'ok' : 'mute'}>{p.enabled ? '已开启' : '未开启'}</Chip>} foot={<button type="button" className="btn primary" onClick={p.onClose}>知道了</button>}>
-      <div>不想安装挂载用的驱动时，可以把文件系统当作网络驱动器来用：系统自带的“连接到服务器”（macOS 访达）、“映射网络驱动器”（Windows 资源管理器）、文件管理器和 rclone 都能连。</div>
-      <Kv
-        label={70}
-        rows={[
-          ['地址', <span className="mono" style={{ overflowWrap: 'anywhere' }} key="a">{p.address}</span>],
-          ['登录', p.auth ? '和网页用同一组用户名、密码（HTTP Basic）。' : '没有设置登录，不用填用户名和密码；这时只接受本机地址的请求。'],
-        ]}
-      />
-      {p.enabled ? (
-        <span className="muted">WebDAV 开不开由启动服务时的参数决定，不保存在元数据库里。</span>
-      ) : (
-        <Note kind="info">现在没有开启，上面的地址连不上。启动服务时加 <span className="mono">--webdav</span> 才有（例如 <span className="mono">filestore serve --webdav</span>）；开不开由启动参数决定，不保存在元数据库里。</Note>
-      )}
-      <span className="muted">WebDAV 不区分用户：新建的文件都归文件系统的所有者。</span>
-    </Dialog>
   )
 }
 

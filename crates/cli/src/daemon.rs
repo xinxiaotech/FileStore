@@ -832,7 +832,10 @@ pub(crate) fn start_daemon(
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
-                webdav,
+                webdav: filestore_web::Webdav::new(webdav, webdav || mounts.webdav_recorded(), {
+                    let mounts = mounts.clone();
+                    Box::new(move |on| mounts.record_webdav(on))
+                }),
                 listen: Default::default(),
                 verify: Default::default(),
                 stop: Some(stop),
@@ -842,9 +845,10 @@ pub(crate) fn start_daemon(
                 location_previews: Default::default(),
                 counts: Default::default(),
             });
-            let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
+            let server =
+                filestore_web::serve(svc.clone(), addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
-            if webdav {
+            if svc.webdav.on() {
                 eprintln!("WebDAV：http://{}/dav/", server.addr);
             }
             Some(server)

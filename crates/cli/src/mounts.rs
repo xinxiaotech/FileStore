@@ -189,6 +189,22 @@ impl Mounts {
         }
     }
 
+    /// 本机配置里记着 WebDAV 打开吗。读不了时算没有，原因由 `mount_recorded` 报告。
+    pub fn webdav_recorded(&self) -> bool {
+        match &*self.config.lock().unwrap() {
+            Ok(c) => c.load_all().is_ok_and(|s| s.webdav),
+            Err(_) => false,
+        }
+    }
+
+    /// 在本机配置里记下 WebDAV 开不开。
+    pub fn record_webdav(&self, on: bool) -> Result<(), String> {
+        match &*self.config.lock().unwrap() {
+            Ok(c) => c.set_webdav(on),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     /// 常驻进程启动时：照本机配置里的记录挂上。没挂上的留在列表里，写明原因。
     /// 返回要告诉用户的话（挂上了哪些、哪些没挂上、记录读不了）。
     ///

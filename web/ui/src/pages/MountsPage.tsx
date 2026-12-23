@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
+import { accessOf, switchWebdav } from '../api/access'
 import { browse, forget, getMounts, makeServerDir, mount, remount, setAutoMount, unmount, type ServerDir } from '../api/mounts'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
@@ -27,6 +28,9 @@ export function MountsPage() {
   const info = useLoad(getMounts, [], 5000)
   const [form, setForm] = useState(EMPTY_FORM)
   const [busy, setBusy] = useState(false)
+  /** 上次没有挂上的原因，留在表单里；改了表单就去掉。 */
+  const [mountError, setMountError] = useState<string>()
+  const [webdav, setWebdav] = useState<{ busy?: boolean; error?: string }>({})
   const [dialog, setDialog] = useState<DialogState>()
 
   // 选挂载点：服务端列出目录。dir 是读到的最近一个目录；读不了别的目录时它不变，另给出原因。
@@ -78,7 +82,7 @@ export function MountsPage() {
   if (!d) {
     return (
       <div className="fs">
-        <PageHead title="挂载" lead="" />
+        <PageHead title="访问方式" lead="" />
         {info.error ? <LoadFailed what="挂载列表" error={info.error} onRetry={info.reload} /> : <Loading what="挂载列表" />}
       </div>
     )
@@ -107,7 +111,7 @@ export function MountsPage() {
     host: d.host || status.host || '运行服务的机器',
     platform: d.platform,
     unavailable: !d.supported ? 'unsupported' : !d.allowed ? 'forbidden' : undefined,
-    webdav: status.webdav ? `${location.origin}/dav/` : null,
+    access: accessOf(status, location, d.allowed),
     mounts: d.mounts,
     configFile: d.configFile,
     configError: d.configError,
@@ -135,6 +139,7 @@ export function MountsPage() {
     const sub = form.subtree.trim()
     const subtree = !sub ? '/' : sub.startsWith('/') ? sub : `/${sub}`
     setBusy(true)
+    setMountError(undefined)
     const autoMount = form.autoMount && !d.configError
     mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows, freshContents: form.freshContents && data.platform === 'linux', autoMount })
       .then(
@@ -143,9 +148,22 @@ export function MountsPage() {
           setForm((f) => ({ ...f, mountpoint: '' }))
           refresh()
         },
-        (e: unknown) => notify('bad', failed('挂载', e)),
+        (e: unknown) => setMountError(failed('挂载', e)),
       )
       .finally(() => setBusy(false))
+  }
+
+  const doWebdav = (on: boolean) => {
+    setWebdav({ busy: true })
+    switchWebdav(on).then(
+      (r) => {
+        // 等状态重读完再说做完了：在那之前按钮还是原来的字。
+        reloadApp()
+        setWebdav({ error: r.notRecorded ? `已经关闭，但没能记下来，重启服务后可能又会打开：${r.notRecorded}` : undefined })
+        notify('ok', on ? `WebDAV 已打开：${location.origin}/dav/` : 'WebDAV 已关闭。')
+      },
+      (e: unknown) => setWebdav({ error: `${on ? '没有打开' : '没有关闭'}：${errorText(e)}` }),
+    )
   }
 
   const doUnmount = (mountpoint: string, autoMount: boolean) => {
@@ -193,7 +211,14 @@ export function MountsPage() {
       <MountsView
         data={data}
         busy={busy}
-        onForm={setForm}
+        error={mountError}
+        webdavBusy={webdav.busy}
+        webdavError={webdav.error}
+        onWebdav={doWebdav}
+        onForm={(f) => {
+          setMountError(undefined)
+          setForm(f)
+        }}
         onMount={doMount}
         onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, autoMount: d.mounts.some((m) => m.mountpoint === mountpoint && m.autoMount), busy: false })}
         onRemount={(mountpoint) => act(mountpoint, '重新挂载', remount, `已重新挂载 ${mountpoint}`)}

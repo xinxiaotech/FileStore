@@ -43,7 +43,7 @@ export function OverviewPage() {
     { text: '创建文件系统', done: true },
     // 待启用的还不能存东西，不算做完。
     { text: '添加存储位置', done: locations.some((l) => l.desired !== 'pending'), detail: locations.length > 0 ? '已经添加，还没有启用：到存储位置页启用它，文件才能存进去。' : '一块盘、一个分区或一个目录；文件内容存在那里。', actions: [{ label: locations.length > 0 ? '去启用' : '添加存储位置', page: 'locations' }] },
-    { text: '上传第一个文件', done: progress?.hasFiles ?? false, detail: '用右上角的“上传文件”，或者挂载之后直接往里拷。', actions: [{ label: '挂载', page: 'mounts' }] },
+    { text: '上传第一个文件', done: progress?.hasFiles ?? false, detail: '用右上角的“上传文件”，或者挂载之后直接往里拷。', actions: [{ label: '访问方式', page: 'mounts' }] },
     {
       text: '每个文件存两份',
       done: locations.length >= 2 && (progress?.copies ?? 1) >= 2,

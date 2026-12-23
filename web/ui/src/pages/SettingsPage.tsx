@@ -12,7 +12,8 @@ import { size } from '../format'
 import { useLoad } from '../hooks'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
 import { durationMs, durationText, reserveText, toDuration } from '../model/units'
-import { BackupDialog, FsNameDialog, SettingsView, SnapshotSettingsDialog, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
+import { navigate } from '../route'
+import { BackupDialog, FsNameDialog, SettingsView, SnapshotSettingsDialog, StopDialog } from '../views/SettingsView'
 
 /** 路径所在的目录（带结尾的分隔符）和文件名；Windows 的反斜杠也认。 */
 function splitPath(path: string): [string, string] {
@@ -27,7 +28,7 @@ function stamp(ms: number): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
-type Open = 'webdav' | 'name' | 'backup' | 'stop' | 'snapshot'
+type Open = 'name' | 'backup' | 'stop' | 'snapshot'
 
 export function SettingsPage() {
   const { status: s, now, notify, reload } = useApp()
@@ -167,7 +168,7 @@ export function SettingsPage() {
         onRestore={() => notImplemented('在网页上从备份恢复', { reason: '恢复是把备份校验后写成一个新的元数据库文件，服务要改用它启动。', alternative: `${onMachine}filestore --db <新的元数据库路径> metadata restore <备份文件>（新路径上不能已有文件），再用它启动服务。` })}
         onSetAuth={() => notImplemented(s.auth ? '在网页上修改登录' : '在网页上设置登录', { reason: '登录由启动服务时的环境变量决定，不保存在元数据库里。', alternative: '设置环境变量 FILESTORE_AUTH=用户名:密码 后重新启动服务。' })}
         onStop={() => (s.canStop ? show('stop') : notImplemented('在网页上停止这个进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' }))}
-        onWebdavHelp={() => show('webdav')}
+        onOpenAccess={() => navigate('mounts')}
         onSnapshotNow={snapshotNow}
         onSnapshotSettings={() => show('snapshot')}
         defaults={defaults}
@@ -176,7 +177,6 @@ export function SettingsPage() {
       />
       {open && (
         <Overlay onClose={() => show(undefined)}>
-          {open === 'webdav' && <WebdavHelpDialog address={davAddress} enabled={s.webdav} auth={s.auth} onClose={() => show(undefined)} />}
           {open === 'name' && (
             <FsNameDialog name={s.name} busy={busy} error={error} onCancel={() => show(undefined)} onSave={(name) => run(setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
           )}
