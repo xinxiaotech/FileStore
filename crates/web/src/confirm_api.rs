@@ -44,7 +44,8 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
 
 /// `/api/waiting`：等待确认的副本，按在等哪个存储位置。每个里 `cache`、`surplus` 是两类各多少，
 /// `batch` 是只等它的那一批（可以选不等），`confirm` 是那一批的摘要，开始删时原样带回。`short` 是触到
-/// 保留空间的存储位置上有多少在等。和别的份数一样留着再用一会儿；`fresh=1` 时现数。
+/// 保留空间的存储位置上有多少在等。`unread` 是别的副本读不出来、因而没有删的：几个 object、多大，
+/// `at` 是读不出来的副本在哪里，`too_many` 是读不出来的太多、暂时不再读的存储位置。和别的份数一样留着再用一会儿；`fresh=1` 时现数。
 pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
     let waits = counts::waits(svc, flag(req, "fresh")?).ok_or_else(crate::uncounted)?;
     let names: HashMap<LocationId, String> = locations::list(&svc.meta)
@@ -56,7 +57,8 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
     let amount = |(count, bytes): (usize, u64)| {
         json::object(&[("count", count.to_string()), ("bytes", bytes.to_string())])
     };
-    let listed = waits.value.at.values().flat_map(|w| &w.listed).copied();
+    let (waits, unread, at_ms) = (&waits.value.0, &waits.value.1, waits.at_ms);
+    let listed = waits.at.values().flat_map(|w| &w.listed).copied();
     let listed: Vec<_> = listed.collect();
     let files = files_of_blobs(&svc.meta, &listed).map_err(fs_err)?;
     let on = |id: &LocationId, a: (usize, u64)| {
@@ -103,7 +105,7 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
             ),
         ])
     };
-    let short = waits.value.short.iter().map(|(id, (a, needs))| {
+    let short = waits.short.iter().map(|(id, (a, needs))| {
         json::object(&[
             ("location", name(id)),
             ("count", a.0.to_string()),
@@ -111,15 +113,28 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
             ("waiting_for", json::array(needs.iter().map(name).collect())),
         ])
     });
+    let unread_at = unread
+        .at
+        .iter()
+        .map(|(id, n)| json::object(&[("location", name(id)), ("count", n.to_string())]));
     Ok(Response::json(
         200,
         json::object(&[
-            ("counted_at", waits.at_ms.to_string()),
-            (
-                "locations",
-                json::array(waits.value.at.iter().map(one).collect()),
-            ),
+            ("counted_at", at_ms.to_string()),
+            ("locations", json::array(waits.at.iter().map(one).collect())),
             ("short", json::array(short.collect())),
+            (
+                "unread",
+                json::object(&[
+                    ("count", unread.objects.to_string()),
+                    ("bytes", unread.bytes.to_string()),
+                    ("at", json::array(unread_at.collect())),
+                    (
+                        "too_many",
+                        json::array(unread.too_many.iter().map(name).collect()),
+                    ),
+                ]),
+            ),
         ]),
     ))
 }
@@ -147,7 +162,7 @@ pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
         return Err(bad("没有说要删哪一类"));
     }
     let now = counts::waits(svc, true).ok_or_else(crate::uncounted)?;
-    let batch = now.value.at.get(&location).map(|w| w.batch.digest);
+    let batch = now.value.0.at.get(&location).map(|w| w.batch.digest);
     if batch != Some(what.confirm) {
         return Err((409, CHANGED.into()));
     }

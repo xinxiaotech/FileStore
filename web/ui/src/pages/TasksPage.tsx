@@ -204,6 +204,7 @@ export function TasksPage() {
     quarantined: quarantine.data?.copies ?? [],
     quarantineTotal: quarantine.data?.total,
     waiting: waiting.data?.locations,
+    unread: waiting.data?.unread,
     // 检查做完就修复；给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
     periodic: periodic.data && withRound(periodic.data, list?.running.find((t) => t.task === 'periodic-check')),
     check: list && {

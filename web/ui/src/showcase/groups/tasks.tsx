@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NOW } from '../../fixtures/locations'
 import { periodicOff, periodicRunning, tasksBackend, tasksBackendQuarantined, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksPausedLimited, tasksQueued, tasksRecovered, tasksRecoveredWaiting } from '../../fixtures/tasks'
-import { waitingOnlyTogether, waitingTogether, waitingUsb } from '../../fixtures/waiting'
+import { unreadSeagate, unreadTooMany, waitingOnlyTogether, waitingTogether, waitingUsb } from '../../fixtures/waiting'
 import type { MaintainAction, TasksData } from '../../model/tasks'
 import { LiftRecoveryHoldDialog, TasksView } from '../../views/TasksView'
 import { Framed } from '../Framed'
@@ -25,6 +25,8 @@ export default {
     { id: 'task-busy', title: '有任务在跑', desc: '调和、排空有进度；两天前的检查发现 3 份损坏，已自动修复（隔离），另有一批接入不上。被隔离的副本列在下面：一份已在别处补齐，一份等待补齐，一份要删除后才能在原处补（它只能放在那块盘上）。', el: <TasksStory data={tasksBusy} /> },
     { id: 'task-idle', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
     { id: 'task-waiting', title: '有副本要等存储位置上线才能删', desc: '按在等哪个存储位置分开写：两类各多少、占着哪里、涉及哪些文件；上线之后自动删。没有在等的时不显示这张卡片。', el: <TasksStory data={{ ...tasksIdle, waiting: [waitingUsb] }} /> },
+    { id: 'task-unread', title: '其他副本读不出来，先不删', desc: '多余或到期的副本，靠来确认的别的副本读不出来：不是在等谁上线，写出多少、读不出来的在哪里，请用户看看那些盘。', el: <TasksStory data={{ ...tasksIdle, unread: unreadSeagate }} /> },
+    { id: 'task-unread-too-many', title: '读不出来的太多', desc: '记不下了：不再读那块盘来确认，说明白。', el: <TasksStory data={{ ...tasksIdle, unread: unreadTooMany }} /> },
     { id: 'task-waiting-together', title: '要几个存储位置一起上线才能删', desc: '外置盘上线还不够、要和网盘一起上线的，两边都列出并说明；没有只等一个的，就没有“不等了”。', el: <TasksStory data={{ ...tasksIdle, waiting: [waitingTogether, { ...waitingOnlyTogether, locationId: 'cloud', location: '网盘', others: [waitingUsb.location] }] }} /> },
     { id: 'task-loss', title: '检查发现丢失', desc: '5 份副本有问题：3 份已自动修复（隔离）；另外 2 个 object 没有好副本，已丢失，记录不动。副本的结论和 object 的结论分开写，并列出受影响的文件。', el: <TasksStory data={tasksLoss} /> },
     { id: 'task-paused', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查、修好后重新检查；确认真的丢了再点“照常修复”。一次丢失至少 10 份、并且不少于这个存储位置这次核对的副本的 5% 算大量。', el: <TasksStory data={tasksPaused} /> },

@@ -19,6 +19,7 @@ mod repair;
 pub(crate) mod replica_stream;
 mod resolve;
 mod survey;
+mod unreadable;
 mod verify;
 mod waits;
 mod writers;
@@ -63,6 +64,7 @@ pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport
 use resolve::{SliceSpan, resolve};
 pub use survey::{DrainBlockers, DrainWaits, Survey};
 pub(crate) use survey::{occupancies, overview};
+pub use unreadable::Unconfirmed;
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
@@ -189,6 +191,8 @@ pub struct DataLayer {
     /// 副本最后一次通过核对的时间，批量写进元数据库（`replica.verified_at`）；之后读出来有问题的
     /// 记着要清空。
     pub(crate) verified: confirm::Verified,
+    /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
+    pub(crate) unreadable: Mutex<unreadable::Unreadable>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
     /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
@@ -247,6 +251,7 @@ impl DataLayer {
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
             verified: confirm::Verified::default(),
+            unreadable: Mutex::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
             repair_lock: Mutex::default(),
@@ -1070,6 +1075,8 @@ impl DataLayer {
             return false;
         }
         stores.push((id, store));
+        drop(stores);
+        self.unreadable.lock().unwrap().came_online(id);
         true
     }
 

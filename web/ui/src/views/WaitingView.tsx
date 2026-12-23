@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { size } from '../format'
-import { onlyThere, type Amount, type DropKinds, type WaitingAt } from '../model/waiting'
+import { onlyThere, type Amount, type DropKinds, type Unread, type WaitingAt } from '../model/waiting'
 import { Card, Check, Dialog, Kv, Note } from './parts'
 
 const amount = (a: Amount) => `${a.count.toLocaleString()} 份，${size(a.bytes)}`
@@ -52,6 +52,20 @@ export function WaitingCard({ waiting, onDrop }: { waiting: WaitingAt[]; onDrop:
             <WaitingDetail w={w} onDrop={() => onDrop(w)} />
           </section>
         ))}
+      </div>
+    </Card>
+  )
+}
+
+/** 任务页的卡片：其他副本读不出来，因而先留着的。不是在等谁上线，要用户看看那些盘。 */
+export function UnreadCard({ unread: u }: { unread: Unread }) {
+  return (
+    <Card title="其他副本读不出来，先留着的副本">
+      <div className="stack" style={{ gap: 10 }}>
+        <span>{`${u.count.toLocaleString()} 个 object（${size(u.bytes)}）的其他副本读不出来，多余的、到期的副本先留着，不删。`}</span>
+        <Kv label={120} rows={[['读不出来的', u.at.map((a) => `${a.location} ${a.count.toLocaleString()} 份`).join('、')]]} />
+        {u.tooMany.length > 0 && <Note kind="warn">{`${u.tooMany.join('、')} 上读不出来的太多，暂时不再读那里来确认。`}</Note>}
+        <span className="muted">看看那些盘是不是坏了。过一天会自动再试；修好之后可以马上做一次完整性检查，读得出来就会接着删。</span>
       </div>
     </Card>
   )

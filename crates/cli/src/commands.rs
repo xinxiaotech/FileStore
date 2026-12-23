@@ -1698,6 +1698,10 @@ pub(crate) fn maintain_status(
             ));
         }
     }
+    let unread = layer.unconfirmed().map_err(|e| e.to_string())?;
+    if unread != Default::default() {
+        todo.push(unread_text(&unread, &location_names(meta)?));
+    }
     let pauses = layer.repair_pauses().map_err(|e| e.to_string())?;
     if !pauses.is_empty() {
         let names: std::collections::HashMap<_, _> = locations::list(meta)
@@ -2119,7 +2123,30 @@ pub(crate) fn submit_and_wait(
     Ok(())
 }
 
-/// 等待确认的副本，按在等哪个存储位置。
+/// 别的副本读不出来、因而没有删的：多少，读不出来的在哪里，怎么办。
+fn unread_text(
+    u: &filestore_core::data::Unconfirmed,
+    name: &impl Fn(&filestore_core::storage::LocationId) -> String,
+) -> String {
+    let mut out = format!(
+        "{} 个 object 的其他副本读不出来，多余的、到期的副本先留着",
+        u.objects
+    );
+    if !u.at.is_empty() {
+        let at: Vec<String> =
+            u.at.iter()
+                .map(|(l, n)| format!("{} 上 {n} 份", name(l)))
+                .collect();
+        out += &format!("（读不出来的：{}）", at.join("，"));
+    }
+    if !u.too_many.is_empty() {
+        let at: Vec<String> = u.too_many.iter().map(name).collect();
+        out += &format!("；{} 上读不出来的太多，暂时不再读那里来确认", at.join("、"));
+    }
+    out + "：过一天会再试；看看那些盘是不是坏了，修好之后运行 maintain check 马上重新检查"
+}
+
+/// 等待确认的副本，按在等哪个存储位置；和别的副本读不出来、因而没有删的。
 pub(crate) fn print_waiting(
     layer: &filestore_core::data::DataLayer,
     meta: &Meta,
@@ -2164,6 +2191,10 @@ pub(crate) fn print_waiting(
         if w.batch != Default::default() {
             lines.push(format!("  不想等：maintain drop-waiting {}", name(loc)));
         }
+    }
+    let unread = layer.unconfirmed().map_err(|e| e.to_string())?;
+    if unread != Default::default() {
+        lines.push(unread_text(&unread, &name));
     }
     for l in lines {
         writeln!(out, "{l}").map_err(|e| e.to_string())?;

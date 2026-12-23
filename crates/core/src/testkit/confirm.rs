@@ -264,6 +264,147 @@ fn a_time_from_a_clock_that_was_ahead_neither_sticks_nor_comes_true_later() {
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
+// ---- 别的副本读不出来：不一遍遍重读，要看得到 ----
+
+fn evict(m: &Multi) -> (usize, usize, usize) {
+    let before = gets(m);
+    let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+    (r.evicted, r.waiting, gets(m) - before)
+}
+
+/// 确认不了的，读过一次就不再每一轮重读。
+#[test]
+fn what_cannot_be_confirmed_is_read_once_and_not_every_round() {
+    // 两份都坏了。
+    let (m, _, o) = expired_cache();
+    confirm_window::set(&m.meta, Some(0)).unwrap();
+    for i in at(&m, o) {
+        m.controls[i].overwrite_directly(o, b"garbage".to_vec());
+    }
+    assert_eq!(evict(&m), (0, 1, 2));
+    // 只有一份读不出来。
+    let (m2, _, o2) = expired_cache();
+    let durable = durable_at(&m2, o2);
+    let io = || Some(StorageError::Transient("I/O error".into()));
+    m2.controls[durable].fail_object(o2, io());
+    assert_eq!(evict(&m2), (0, 1, 1));
+    // 每次都重读、要两份：好的那份也不再读。
+    let two = |ids: &[usize]| {
+        let mut p = named(ids);
+        p.min_copies = MinCopies::of(2);
+        p
+    };
+    let m3 = Multi::new(3, two(&[0, 1, 2]));
+    let (_, o3) = one_object(&m3);
+    confirm_window::set(&m3.meta, Some(0)).unwrap();
+    m3.controls[1].fail_object(o3, io());
+    m3.set_policy(two(&[0, 1]));
+    assert_eq!(m3.layer.reconcile().unwrap().waiting, 1);
+    assert_eq!(gets(&m3), 2);
+    for _ in 0..20 {
+        for m in [&m, &m2] {
+            m.clock.advance(Duration::from_secs(60));
+            assert_eq!(evict(m), (0, 1, 0));
+        }
+        m3.clock.advance(Duration::from_secs(60));
+        assert_eq!(m3.layer.reconcile().unwrap().waiting, 1);
+        assert_eq!(gets(&m3), 2);
+    }
+    for (m, o, at) in [(&m2, o2, durable), (&m3, o3, 1)] {
+        let shown = m.layer.unconfirmed().unwrap();
+        assert_eq!((shown.objects, shown.bytes), (1, 6));
+        assert_eq!(shown.at, BTreeMap::from([(lid(at), 1)]), "{o:?}");
+        assert_eq!(m.layer.waits().unwrap(), Waits::default());
+    }
+    assert_eq!(m.layer.unconfirmed().unwrap().at.len(), 2);
+}
+
+/// 依据变了、过了一天、用户自己检查过，就再试。
+#[test]
+fn an_unreadable_copy_is_tried_again_when_something_changed() {
+    type Change = fn(&Multi, ObjectId, usize);
+    let changes: [(&str, Change); 5] = [
+        ("过了一天", |m, _, _| m.clock.advance(DAY)),
+        ("重新上线", |m, _, at| {
+            m.set_offline(at, true);
+            assert_eq!(evict(m).2, 0);
+            m.set_offline(at, false);
+        }),
+        ("副本要求变了", |m, _, _| {
+            let mut p = cached(false, true);
+            p.min_copies = MinCopies::of(1).counted_by("disk");
+            m.set_policy(p);
+        }),
+        ("用户检查过，读出来是好的", |m, _, _| {
+            m.layer.check().unwrap();
+        }),
+        ("副本记录变了", |m, o, _| {
+            exec(
+                &m.meta,
+                "UPDATE replica SET fallback=1 WHERE object_id=?1 AND ?2 NOT NULL AND expire_at NOT NULL",
+                o,
+            );
+        }),
+    ];
+    for (what, change) in changes {
+        let (m, _, o) = expired_cache();
+        let durable = durable_at(&m, o);
+        let io = StorageError::Transient("I/O error".into());
+        m.controls[durable].fail_object(o, Some(io));
+        assert_eq!(evict(&m), (0, 1, 1));
+        assert_eq!(evict(&m), (0, 1, 0));
+        // 好了，但是没有人告诉我们：先不读。
+        m.controls[durable].fail_object(o, None);
+        assert_eq!(evict(&m), (0, 1, 0));
+        change(&m, o, durable);
+        assert_eq!(evict(&m).0, 1, "{what}");
+        assert_eq!(m.layer.unconfirmed().unwrap(), Default::default(), "{what}");
+    }
+}
+
+/// 从设备上读不出来的，用户从系统缓存里读到了也不算确认过。
+#[test]
+fn a_read_by_the_user_does_not_confirm_what_the_device_could_not_give() {
+    let (m, id, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    let io = StorageError::Transient("I/O error".into());
+    m.controls[durable].fail_object(o, Some(io));
+    assert_eq!(evict(&m), (0, 1, 1));
+    m.layer.note_verified(o, lid(durable));
+    assert_eq!(evict(&m), (0, 1, 0));
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+/// 记的个数有上限：记满之后又读出问题的存储位置，腾出地方之前不为确认去读它；别的照常。
+#[test]
+fn a_disk_with_too_many_unreadable_copies_is_left_alone() {
+    let m = Multi::new(3, named(&[0, 1]));
+    let objects: Vec<_> = (0..30).map(|_| one_object(&m).1).collect();
+    m.set_policy(named(&[0]));
+    for o in &objects {
+        m.controls[0].fail_object(*o, Some(StorageError::Transient("x".into())));
+    }
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    let first = gets(&m);
+    assert_eq!(first, 21);
+    for _ in 0..3 {
+        assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    }
+    assert_eq!(gets(&m), first);
+    let shown = m.layer.unconfirmed().unwrap();
+    assert_eq!((shown.objects, shown.at[&lid(0)]), (20, 20));
+    assert_eq!(shown.too_many, BTreeSet::from([lid(0)]));
+    // 换了好盘，重新上线。
+    for o in &objects {
+        m.controls[0].fail_object(*o, None);
+    }
+    m.set_offline(0, true);
+    m.layer.reconcile().unwrap();
+    m.set_offline(0, false);
+    assert_eq!(m.layer.reconcile().unwrap().removed, 30);
+    assert_eq!(m.layer.unconfirmed().unwrap(), Default::default());
+}
+
 /// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。
 #[test]
 fn a_failure_noted_while_an_object_is_handled_counts_at_once() {
@@ -570,6 +711,9 @@ fn draining_confirms_what_it_leaves_behind() {
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed, r.waiting), (1, 0, 1));
     assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+    // 一天之后再试。
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    m.clock.advance(DAY);
     assert_eq!(m.layer.reconcile().unwrap().removed, 1);
     assert_eq!(at(&m, o), BTreeSet::from([1]));
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");

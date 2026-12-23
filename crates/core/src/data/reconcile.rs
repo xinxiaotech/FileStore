@@ -17,6 +17,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::confirm::{Confirmed, Confirming, Sure, still_sure};
 use super::forecast::Fate;
@@ -217,6 +218,7 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReconcileReport, DataError> {
+        self.notice_online();
         let requested = full_reconcile_requested(&self.meta)?;
         let started_after = self.invalidated.lock().unwrap().last;
         let ids: Vec<ObjectId> = self.meta.with(|c| {
@@ -281,7 +283,7 @@ impl DataLayer {
         // 被隔离的副本不算数，它所在的存储位置上也不再放这个 object 的新副本。
         let existing = self.meta.with(|c| replicas_of(c, object))?;
         let replicas = &existing.counted;
-        let policy = self.policy.policy_of(blob)?;
+        let policy = Rc::new(self.policy.policy_of(blob)?);
         // 放下这个 object 之后会低于保留空间的存储位置不放新副本。
         let size = stored_size as u64;
         let view = self.room_for(&self.view(), size, super::Purpose::Write);
@@ -335,7 +337,7 @@ impl DataLayer {
             let removals = self
                 .replicas_with_recent(object, began)?
                 .removals(&p, min, &view);
-            let mut of = Confirming::new(object, size, checksum, began);
+            let mut of = Confirming::new(object, size, checksum, policy.clone(), began);
             for (loc, fate) in removals {
                 if fate == Fate::Wait {
                     report.waiting += 1;

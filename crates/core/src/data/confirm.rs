@@ -11,6 +11,7 @@
 //! 问题、或者这一份读不出来了就清空，不能还当最近核对过。先记在内存里，由维护循环批量写回；判断时两边都看。
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -19,7 +20,7 @@ use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, ObjectReplicas, replicas_judged, ts};
 use crate::clock::Timestamp;
 use crate::confirm_window::Recent;
-use crate::placement::{CopyGroup, DesiredState, LocationInfo, MinCopies};
+use crate::placement::{CopyGroup, DesiredState, LocationInfo, MinCopies, Policy};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
 type Key = (ObjectId, LocationId);
@@ -51,6 +52,8 @@ pub(super) struct Confirming {
     pub object: ObjectId,
     pub size: u64,
     pub checksum: u32,
+    /// 开始处理它时的策略。
+    pub policy: Rc<Policy>,
     /// 从什么时候开始处理：之后读过的都算确认过，确认有效期是 0 也一样，不重复读。
     pub began: Timestamp,
     /// 这个存储位置离线时，上面的副本不经核对就算数（不等了，直接删）。
@@ -63,11 +66,18 @@ pub(super) struct Confirming {
 }
 
 impl Confirming {
-    pub(super) fn new(object: ObjectId, size: u64, checksum: u32, began: Timestamp) -> Self {
+    pub(super) fn new(
+        object: ObjectId,
+        size: u64,
+        checksum: u32,
+        policy: Rc<Policy>,
+        began: Timestamp,
+    ) -> Self {
         Self {
             object,
             size,
             checksum,
+            policy,
             began,
             trust: None,
             relied: BTreeSet::new(),
@@ -87,7 +97,7 @@ pub(super) struct Sure {
 pub(super) enum Confirmed {
     /// 剩下的里这几份确认完好，够保底份数。
     Yes(Vec<Sure>),
-    /// 现在确认不够：要等存储位置上线，或者一时读不出来。
+    /// 现在确认不够：要等存储位置上线，或者别的副本读不出来。
     Wait,
     /// 读出了丢失或损坏的副本，这一轮不删。
     Problem,
@@ -139,6 +149,8 @@ impl DataLayer {
 
     /// 去掉 `loc` 上那份之前，确认剩下的副本里有够保底份数的几份完好。`view` 是规划用的视图。
     /// 读副本时不占着元数据库，这期间什么都可能变，删记录的事务里要用 [`still_sure`] 再看一次。
+    ///
+    /// 不久前为确认读过、没有读出好的内容的副本不再读，当作现在读不到（见 `unreadable` 模块）。
     pub(super) fn confirm_without(
         &self,
         of: &mut Confirming,
@@ -147,8 +159,10 @@ impl DataLayer {
         loc: LocationId,
     ) -> Result<Confirmed, DataError> {
         let fallback = super::forecast::fallback_counts(view, loc);
-        // 一时读不出来、靠不住的。
+        // 读不出来的、靠不住的。
         let mut refused: BTreeSet<LocationId> = BTreeSet::new();
+        // 其中因为副本自己有问题的。
+        let mut bad: BTreeSet<LocationId> = BTreeSet::new();
         loop {
             let mut replicas = self.replicas_with_recent(of.object, of.began)?;
             for r in &mut replicas.counted {
@@ -161,11 +175,16 @@ impl DataLayer {
                     }
                 }
             }
+            bad.extend(self.known_unreadable(of, &replicas));
+            refused.extend(&bad);
             let online = |id| available(view, id) && !refused.contains(&id);
             let ready = |r: &super::Replica| r.recent && !refused.contains(&r.loc);
             let trusted = |r: &super::Replica| of.trust == Some(r.loc) && !available(view, r.loc);
             let possible = |r: &super::Replica| ready(r) || online(r.loc) || trusted(r);
             if !replicas.kept_by(min, view, loc, possible) {
+                if !bad.is_empty() {
+                    self.unreadable.lock().unwrap().block(of.object, of.size);
+                }
                 return Ok(Confirmed::Wait);
             }
             // 在线的都要现在还读得到自己的身份标记，最近核对过的也一样：盘可能刚被换掉。
@@ -208,14 +227,20 @@ impl DataLayer {
                         .collect(),
                 ));
             };
-            match self.check_replica(of.object, next.loc, of.size, of.checksum) {
+            let (found, its_own) = self.try_replica(of.object, next.loc, of.size, of.checksum);
+            if its_own {
+                bad.insert(next.loc);
+                self.remember_unreadable(of, next.loc)?;
+            }
+            match found {
                 // 内容对得上，那里就是原来的存储位置。
                 ReplicaCheck::Ok => {
                     of.relied.insert(next.loc);
                     of.read.insert(next.loc);
                 }
                 ReplicaCheck::Missing | ReplicaCheck::Corrupt => {
-                    self.suspect_if_repairable(of, view, next.loc)?;
+                    self.suspect_if_repairable(of, view, next.loc, &refused)?;
+                    self.unreadable.lock().unwrap().block(of.object, of.size);
                     return Ok(Confirmed::Problem);
                 }
                 _ => {
@@ -229,23 +254,32 @@ impl DataLayer {
     /// 隔离、修复。一份好的也没有时修复不了，不记，留给之后的检查报告。
     fn suspect_if_repairable(
         &self,
-        of: &Confirming,
+        of: &mut Confirming,
         view: &[LocationInfo],
         bad: LocationId,
+        refused: &BTreeSet<LocationId>,
     ) -> Result<(), DataError> {
         let replicas = self.replicas_with_recent(of.object, of.began)?;
         let mut others: Vec<_> = replicas
             .counted
             .iter()
             .filter(|r| r.loc != bad && !r.held && available(view, r.loc))
+            .filter(|r| !refused.contains(&r.loc))
             .collect();
         others.sort_by_key(|r| !r.recent);
-        let good = others.iter().any(|r| {
-            r.recent
-                || self.check_replica(of.object, r.loc, of.size, of.checksum) == ReplicaCheck::Ok
-        });
-        if good {
+        for r in others {
+            if !r.recent {
+                let (found, its_own) = self.try_replica(of.object, r.loc, of.size, of.checksum);
+                if its_own {
+                    self.remember_unreadable(of, r.loc)?;
+                }
+                if found != ReplicaCheck::Ok {
+                    continue;
+                }
+                of.read.insert(r.loc);
+            }
             self.note_suspect(of.object, &[bad]);
+            return Ok(());
         }
         Ok(())
     }
@@ -291,8 +325,13 @@ impl DataLayer {
 
     /// 读一份副本时出了错，核对时间还算不算数。整个存储位置读不到、那里是别的盘、本进程的资源不够，
     /// 都说明不了这一份的好坏，照旧；别的（盘上那一块坏了、没有权限、超时）不下结论，但不能再算
-    /// 确认过。分不清是哪一种时按后者算：最多多读一次。
-    pub(super) fn note_read_error(&self, object: ObjectId, loc: LocationId, e: &StorageError) {
+    /// 确认过。分不清是哪一种时按后者算：最多多读一次。返回是不是后者。
+    pub(super) fn note_read_error(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        e: &StorageError,
+    ) -> bool {
         let not_about_it = matches!(
             e,
             StorageError::Unavailable
@@ -302,6 +341,7 @@ impl DataLayer {
         if !not_about_it {
             self.note_failed(object, loc);
         }
+        !not_about_it
     }
 
     /// 马上要在 `loc` 上记一份新的副本：以前那份留下的核对结果先写掉，不能算在新的这份上。

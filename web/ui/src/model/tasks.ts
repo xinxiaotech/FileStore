@@ -1,5 +1,5 @@
 import type { CheckEvery } from './location'
-import type { WaitingAt } from './waiting'
+import type { Unread, WaitingAt } from './waiting'
 
 /** 任务与维护页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 
@@ -184,6 +184,8 @@ export interface TasksData {
   quarantineTotal?: QuarantineSummary
   /** 等存储位置上线才能删的副本；没有时是空的或者不给。 */
   waiting?: WaitingAt[]
+  /** 其他副本读不出来，因而先留着的。 */
+  unread?: Unread
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPause[]
   /** 恢复保护：元数据库恢复之后还没有查完全部存储位置；没有时不给。 */

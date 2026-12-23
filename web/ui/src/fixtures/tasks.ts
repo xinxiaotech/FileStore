@@ -53,7 +53,7 @@ export const periodicOff: PeriodicCheckInfo = {
 export const periodicRunning: PeriodicCheckInfo = { ...periodicNormal, nextAt: NOW - 3600_000, running: { done: 840, total: 2_310 } }
 
 /** 示意数据里各块都有；真实页面上后端还没有的块不给，见 TasksData。 */
-type FullTasks = Required<Omit<TasksData, 'quarantineTotal' | 'recoveryHold' | 'checking' | 'waiting'>> & Pick<TasksData, 'recoveryHold' | 'checking' | 'waiting'>
+type FullTasks = Required<Omit<TasksData, 'quarantineTotal' | 'recoveryHold' | 'checking' | 'waiting' | 'unread'>> & Pick<TasksData, 'recoveryHold' | 'checking' | 'waiting' | 'unread'>
 
 export const tasksBusy: FullTasks = {
   running: [

@@ -1,4 +1,4 @@
-import type { WaitingAt } from '../model/waiting'
+import type { Unread, WaitingAt } from '../model/waiting'
 import { NOW, wd8t } from './locations'
 
 const GiB = 1024 ** 3
@@ -36,5 +36,11 @@ export const waitingOnlyTogether: WaitingAt = {
   on: [{ location: 'Seagate-4T', count: 318, bytes: 2.1 * GiB }],
   batch: { ...waitingUsb.batch, cache: none, surplus: none, onlyThereCache: 0, onlyThereBoth: 0 },
 }
+
+/** 外置盘上有一片读不出来：靠它确认的都先留着。 */
+export const unreadSeagate: Unread = { count: 86, bytes: 640 * 1024 ** 2, at: [{ location: 'Seagate-4T', count: 86 }, { location: '内置 SSD', count: 2 }], tooMany: [] }
+
+/** 整块盘都快坏了：读不出来的太多，不再去读它。 */
+export const unreadTooMany: Unread = { count: 100_000, bytes: 760 * GiB, at: [{ location: 'Seagate-4T', count: 100_000 }], tooMany: ['Seagate-4T'] }
 
 export const waitingCountedAt = NOW - 20_000

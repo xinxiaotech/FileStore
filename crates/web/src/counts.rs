@@ -7,7 +7,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use filestore_core::data::{Survey, Waits};
+use filestore_core::data::{Survey, Unconfirmed, Waits};
 use filestore_core::locations;
 use filestore_core::placement::Locations;
 use filestore_core::policy_preview;
@@ -175,7 +175,7 @@ type Hits = (Vec<usize>, usize);
 #[derive(Default)]
 pub struct PageCounts {
     survey: Counts<Survey>,
-    waits: Counts<Waits>,
+    waits: Counts<(Waits, Unconfirmed)>,
     hits: Counts<Hits>,
 }
 
@@ -191,12 +191,12 @@ pub(crate) fn survey(svc: &Services, fresh: bool) -> Option<Arc<Counted<Survey>>
     svc.counts.survey.get(&key, Some(PATIENCE), count)
 }
 
-/// 等待确认的副本，和 [`survey`] 一样留着再用一会儿。
-pub(crate) fn waits(svc: &Services, fresh: bool) -> Option<Arc<Counted<Waits>>> {
+/// 等待确认的副本，和别的副本读不出来、因而没有删的。和 [`survey`] 一样留着再用一会儿。
+pub(crate) fn waits(svc: &Services, fresh: bool) -> Option<Arc<Counted<(Waits, Unconfirmed)>>> {
     let window = filestore_core::confirm_window::get(&svc.meta).ok()?.0;
     let key = format!("{}\n{window}", situation(svc)?);
     let layer = svc.layer.clone();
-    let count = move || layer.waits().ok();
+    let count = move || Some((layer.waits().ok()?, layer.unconfirmed().ok()?));
     if fresh {
         return svc.counts.waits.fresh(&key, count);
     }

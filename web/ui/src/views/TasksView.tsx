@@ -4,7 +4,7 @@ import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysTo
 import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type RecoveryHold, type TasksData } from '../model/tasks'
 import type { WaitingAt } from '../model/waiting'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
-import { WaitingCard } from './WaitingView'
+import { UnreadCard, WaitingCard } from './WaitingView'
 
 export interface TasksViewProps {
   data: TasksData
@@ -98,6 +98,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
           )}
         </Card>
         {d.waiting != null && d.waiting.length > 0 && <WaitingCard waiting={d.waiting} onDrop={onDropWaiting} />}
+        {d.unread != null && d.unread.count + d.unread.tooMany.length > 0 && <UnreadCard unread={d.unread} />}
         <div className="grid2">
           <Card title="回收" right={d.reclaim ? <Chip kind="info">默认只预览</Chip> : <Pending state="未实现">预览</Pending>}>
             <div className="stack" style={{ gap: 12 }}>

@@ -42,6 +42,16 @@ export interface Waiting {
   locations: WaitingAt[]
   /** 触到保留空间的存储位置上，有多少缓存副本因此腾不出来，和在等哪些存储位置。 */
   short: (Amount & { location: string; waitingFor: string[] })[]
+  /** 不是在等哪个存储位置，是别的副本读不出来，因而没有删的。 */
+  unread: Unread
+}
+
+/** 多余或到期、但其他副本读不出来（丢失、损坏、读出错），先留着的：几个 object、多大（各算一份）。 */
+export interface Unread extends Amount {
+  /** 读不出来的副本在哪里，各几份。 */
+  at: { location: string; count: number }[]
+  /** 读不出来的太多，暂时不再读它们来确认的存储位置。 */
+  tooMany: string[]
 }
 
 /** 删哪几类。 */

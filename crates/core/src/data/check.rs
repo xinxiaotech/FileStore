@@ -164,24 +164,41 @@ impl DataLayer {
         size: u64,
         checksum: u32,
     ) -> ReplicaCheck {
+        self.try_replica(object, loc, size, checksum).0
+    }
+
+    /// 同 [`DataLayer::check_replica`]，另外说出是不是这一份的问题（丢失、损坏、只有它读不出来），而
+    /// 不是整个存储位置读不到。
+    pub(super) fn try_replica(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+    ) -> (ReplicaCheck, bool) {
         let Some(store) = self.store(loc) else {
-            return ReplicaCheck::Unreachable;
+            return (ReplicaCheck::Unreachable, false);
         };
+        let mut its_own = true;
         let result = match store.get_from_device(object) {
             Ok(data) if is_intact(&data, size, checksum) => ReplicaCheck::Ok,
             Ok(_) => ReplicaCheck::Corrupt,
             Err(StorageError::NotFound) => ReplicaCheck::Missing,
             Err(e) => {
-                self.note_read_error(object, loc, &e);
+                its_own = self.note_read_error(object, loc, &e);
                 ReplicaCheck::Unreachable
             }
         };
         match result {
-            ReplicaCheck::Ok => self.note_verified(object, loc),
+            ReplicaCheck::Ok => {
+                self.note_verified(object, loc);
+                self.unreadable.lock().unwrap().forget(object, loc);
+                its_own = false;
+            }
             ReplicaCheck::Corrupt | ReplicaCheck::Missing => self.note_failed(object, loc),
             _ => {}
         }
-        result
+        (result, its_own)
     }
 
     /// 核对所有副本；做完（没有被取消）时修复，并把结果记成“上次检查”。元数据库恢复之后还没有做完过

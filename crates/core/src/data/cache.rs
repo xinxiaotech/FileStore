@@ -7,6 +7,7 @@
 //! 不受保护的，删之前还要确认剩下的副本完好（见 `confirm` 模块），确认不了的先留着。
 
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -349,8 +350,9 @@ impl DataLayer {
         let Some(info) = self.object_info(object)? else {
             return Ok(None);
         };
-        let min = self.policy.policy_of(info.blob)?.min_copies;
-        let of = Confirming::new(object, info.stored_size, info.checksum, began);
+        let policy = Rc::new(self.policy.policy_of(info.blob)?);
+        let min = policy.min_copies.clone();
+        let of = Confirming::new(object, info.stored_size, info.checksum, policy, began);
         Ok(Some((of, min)))
     }
 
@@ -410,6 +412,8 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<EvictReport, DataError> {
+        self.notice_online();
+        self.make_room_for_unreadable()?;
         let mut report = self.evict_expired_with(progress)?;
         if report.cancelled || report.held {
             return Ok(report);

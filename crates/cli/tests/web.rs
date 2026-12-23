@@ -3656,6 +3656,8 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
         [7u8; 500]
     );
 
+    assert!(get("/api/waiting?fresh=1").contains("\"unread\":{\"count\":0,"));
+
     // 上线之后自己接着删：再来一次，这次等。
     cli(&db, &["fs", "policy", "--copies", "2"]);
     until("又有两份", &|| {
@@ -3672,4 +3674,31 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     until("自动删掉", &|| {
         get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":0")
     });
+
+    // 要留的那份也坏了：别的副本读不出来，一份都不删，状态里、网页上都说得出来。
+    cli(&db, &["fs", "policy", "--copies", "2"]);
+    until("第三次有两份", &|| {
+        get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":2")
+    });
+    cli(&db, &["fs", "confirm-window", "0"]);
+    for d in ["d1", "d2"] {
+        for sub in std::fs::read_dir(dir.path().join(d).join("object")).unwrap() {
+            for f in std::fs::read_dir(sub.unwrap().path()).unwrap() {
+                std::fs::write(f.unwrap().path(), b"bad").unwrap();
+            }
+        }
+    }
+    cli(&db, &["fs", "policy", "--placement", "只要一"]);
+    let said = "2 个 object 的其他副本读不出来，多余的、到期的副本先留着（读不出来的：";
+    until("读不出来的说得出来", &|| {
+        cli(&db, &["maintain", "status"]).contains(said)
+    });
+    assert!(cli(&db, &["maintain", "waiting"]).contains(said));
+    let shown = get("/api/waiting?fresh=1");
+    assert!(
+        shown.contains("\"unread\":{\"count\":2,\"bytes\":1000,")
+            && shown.contains("{\"location\":\"d1\",\"count\":2}"),
+        "{shown}"
+    );
+    assert!(get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":2"));
 }
