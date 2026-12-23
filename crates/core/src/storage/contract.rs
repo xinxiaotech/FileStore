@@ -655,11 +655,12 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
         let id = self.new_id();
         let begun = Instant::now();
         worked("写", s.put(id, &content(50, self.big)))?;
-        let one = begun.elapsed();
+        let mut one = begun.elapsed();
         let begun = Instant::now();
-        let (mut total, mut rounds) = ([0; 3], 0);
+        // `caught`：结束的时候还有没写完的，有几次。
+        let (mut total, mut rounds, mut caught) = ([0; 3], 0, 0);
         for n in 0..ROUNDS {
-            if (self.subject.stopped)() || (n >= 3 && begun.elapsed() > ENOUGH) {
+            if (self.subject.stopped)() || (caught >= 3 && begun.elapsed() > ENOUGH) {
                 break;
             }
             // 几个同时写比一个慢：时刻铺到两倍的时间。隔着取，次数不够时也早晚都有。
@@ -682,6 +683,12 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
             let ids: Vec<ObjectId> = tried.iter().map(|t| t.0).collect();
             let seen = survived(&*s, tried)?;
             (0..3).for_each(|i| total[i] += seen[i]);
+            if seen[1] + seen[2] > 0 {
+                caught += 1;
+            } else {
+                // 都写完了才结束它：量的那一次碰巧慢，之后早一些。
+                one /= 2;
+            }
             rounds += 1;
             // 都很大：看过就删，不攒着。
             for id in ids {
