@@ -167,7 +167,7 @@ pub fn clean_leftover(fs: &Fs) -> Result<(), String> {
     meta.put_param(LEFT_KEY, None).map_err(|e| e.to_string())
 }
 
-/// 元数据库落盘一次要几毫秒：反复改一条没有用处的设置。
+/// 元数据库落盘一次要几毫秒：反复改一条没有用处的设置。写文件时每次改的更多，只会更慢。
 fn commit_ms(meta: &Meta, opts: &Options) -> Result<Range, DataError> {
     let mut took = Vec::new();
     let from = (opts.now)();
@@ -218,7 +218,10 @@ impl DirReport {
                 Err(e) => out.push(format!("  {e}")),
             }
         }
-        out.push(format!("元数据库落盘一次约 {:.1} 毫秒", self.commit_ms.mid));
+        out.push(format!(
+            "元数据库落盘一次至少约 {:.1} 毫秒，写一个小文件要 3 次",
+            self.commit_ms.mid
+        ));
         out.extend(self.where_time_goes());
         out
     }
@@ -239,7 +242,7 @@ impl DirReport {
         let store = 1000.0 / slowest(|s| s.small_write.mid);
         let own = (each - store).max(0.0);
         let small = format!(
-            "写一个小文件约 {each:.1} 毫秒：存储位置约 {:.1} 毫秒，系统自己约 {own:.1} 毫秒（主要是元数据库落盘）。{}",
+            "写一个小文件约 {each:.1} 毫秒：存储位置约 {:.1} 毫秒，系统自己约 {own:.1} 毫秒。{}",
             store.min(each),
             if own > store {
                 "慢在系统"
