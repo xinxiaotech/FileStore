@@ -492,7 +492,7 @@ impl DataLayer {
     ) -> Result<bool, DataError> {
         let target = replica.loc;
         let what_for = if replica.expire_at.is_some() && !replica.fallback {
-            super::ReadFor::Cache
+            super::ReadFor::Content
         } else {
             super::ReadFor::Copy
         };

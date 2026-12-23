@@ -543,11 +543,38 @@ fn what_was_copied_from_the_system_cache_does_not_count_as_confirmed() {
     let durable = durable_at(&m, o);
     spoiled(&m, o, durable);
     m.layer.read_at(id, 0, 6).unwrap();
-    // 用户的读取记下的不看，只看建缓存那次。
-    m.layer.note_failed(o, lid(durable));
     assert_eq!(m.layer.run_cache_jobs(10), 1);
     m.layer.flush_verified();
     assert_eq!(m.verified_times()[&(o, lid(durable))], None);
+}
+
+/// 用户的读取从系统缓存里拿到了原来的内容，盘上的早就坏了：不能凭它删掉另一份好的，恢复之后的检查也
+/// 不能凭它不读这一份。盘上真的好着的，用户读过也不算：分不出内容是从哪里来的。
+#[test]
+fn what_the_user_read_does_not_count_as_confirmed() {
+    let (m, id, o) = lowered(|m, o| {
+        m.controls[0].keep_cached(o);
+        m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    });
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(m.controls[0].gets(), 1);
+    m.layer.flush_verified();
+    assert_eq!(m.verified_times()[&(o, lid(0))], None);
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    assert_eq!(at(&m, o), BTreeSet::from([0, 1]));
+    m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+
+    let m = Multi::new(2, named(&[0, 1]));
+    let (id, o) = one_object(&m);
+    crate::recovery::begin(&m.meta, crate::recovery::Origin::Snapshot, None).unwrap();
+    m.controls[0].keep_cached(o);
+    m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+    m.clock.advance(Duration::from_secs(1));
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    m.clock.advance(Duration::from_secs(1));
+    let r = m.layer.check_after_recovery_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.earlier, r.good, r.corrupt.len()), (0, 1, 1), "{r:?}");
 }
 
 /// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。

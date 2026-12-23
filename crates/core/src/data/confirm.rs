@@ -7,8 +7,9 @@
 //!
 //! 移除多余的副本（`reconcile`）、淘汰缓存副本（`cache`）、不等了直接删（`waits`）都用它。
 //!
-//! 核对时间（`replica.verified_at`）也在这里记：只有整份读出、大小和校验和都对才记，之后读出来有
-//! 问题、或者这一份读不出来了就清空，不能还当最近核对过。先记在内存里，由维护循环批量写回；判断时两边都看。
+//! 核对时间（`replica.verified_at`）也在这里记：只有从设备上整份读出、大小和校验和都对才记（用户的读取
+//! 可能来自系统的缓存，不算），之后读出来有问题、或者这一份读不出来了就清空，不能还当最近核对过。先记
+//! 在内存里，由维护循环批量写回；判断时两边都看。
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -339,7 +340,8 @@ impl DataLayer {
         sure.iter().all(|s| s.offline || available(&now, s.loc))
     }
 
-    /// 记下一份副本刚刚整份读出、通过核对；由 `flush_verified` 批量写回。
+    /// 记下一份副本刚刚从设备上整份读出、通过核对；由 `flush_verified` 批量写回。可能从系统的缓存里
+    /// 读到的（[`crate::storage::ObjectStore::get`]）不能记：盘上的可能已经坏了。
     pub(crate) fn note_verified(&self, object: ObjectId, loc: LocationId) {
         self.verified.note((object, loc), Some(self.clock.now()));
     }

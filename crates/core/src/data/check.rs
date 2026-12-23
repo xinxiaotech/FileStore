@@ -339,7 +339,7 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
-        // 读取时记下、还没写回的核对时间先写回：刚读过的不必再查。
+        // 记下、还没写回的核对时间先写回：刚核对过的不必再查。
         self.flush_verified();
         let now = self.clock.now().0;
         let mut rows: Vec<(Option<i64>, Row)> = Vec::new();

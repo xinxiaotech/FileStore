@@ -57,7 +57,7 @@ struct State {
     over_network: bool,
     failures: HashMap<Op, VecDeque<StorageError>>,
     /// 开始记之后每一次读 object 读出了什么：内容的 CRC32，读不出来（丢了、出错）是 `None`。整个存储
-    /// 位置读不到的不记。
+    /// 位置读不到的、从系统缓存里读到的（没有碰到盘）不记。
     reads: Option<Vec<(ObjectId, Option<u32>)>>,
     /// 还在系统缓存里的内容：平常的读得到它，从设备上读时丢掉。
     cached: HashMap<ObjectId, Vec<u8>>,
@@ -195,8 +195,9 @@ impl Control {
     /// [`ObjectStore::get_from_device`] 才看得出来。
     pub fn keep_cached(&self, id: ObjectId) {
         let mut st = self.disk.lock();
-        let data = st.objects[&id].clone();
-        st.cached.insert(id, data);
+        if let Some(data) = st.objects.get(&id).cloned() {
+            st.cached.insert(id, data);
+        }
     }
 
     /// 这一个 object 现在读不读得出来（见 [`fail_object`](Self::fail_object)）。
@@ -414,10 +415,12 @@ impl ObjectStore for MemoryStore {
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
         self.disk.lock().gets += 1;
         let mut st = self.enter(Op::Get)?;
-        let read = match (st.cached.get(&id), st.unreadable.get(&id)) {
-            (Some(data), _) => Ok(data.clone()),
-            (None, Some(e)) => Err(e.clone()),
-            (None, None) => st.objects.get(&id).cloned().ok_or(StorageError::NotFound),
+        if let Some(data) = st.cached.get(&id) {
+            return Ok(data.clone());
+        }
+        let read = match st.unreadable.get(&id) {
+            Some(e) => Err(e.clone()),
+            None => st.objects.get(&id).cloned().ok_or(StorageError::NotFound),
         };
         if let Some(log) = &mut st.reads {
             log.push((id, read.as_ref().ok().map(|d| crc32fast::hash(d))));
@@ -439,6 +442,7 @@ impl ObjectStore for MemoryStore {
         if st.read_only {
             return Err(StorageError::ReadOnly);
         }
+        st.cached.remove(&id);
         match st.objects.remove(&id) {
             Some(data) => {
                 st.used -= data.len() as u64;

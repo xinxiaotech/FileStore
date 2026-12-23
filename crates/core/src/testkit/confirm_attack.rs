@@ -126,7 +126,28 @@ impl Attack {
                 }
             }
         }
-        if d.one_in(3) && !self.good_reads.is_empty() {
+        if d.one_in(3) {
+            // 盘上的坏了，系统缓存里还是好的：用户读得到，接着用户少要几份。
+            let (rows, blobs) = (m.replicas(), blob_of_objects(m));
+            if let Some((o, at)) = rows.iter().nth(d.roll(rows.len().max(1)))
+                && let Some(blob) = blobs.get(o)
+            {
+                let l = *at.iter().nth(d.roll(at.len())).unwrap();
+                let c = &m.controls[Multi::index_of(l)];
+                if !c.object_fails(*o) && c.read_directly(*o).as_ref() == self.contents.get(o) {
+                    c.keep_cached(*o);
+                    if d.one_in(2) {
+                        c.overwrite_directly(*o, b"garbage".to_vec());
+                    } else {
+                        c.fail_object(*o, Some(StorageError::Transient("I/O error".into())));
+                    }
+                    let _ = m.layer.read_at(*blob, 0, 10);
+                    let k = self.files.iter().position(|f| f == blob).unwrap();
+                    self.policies[k] = copies(1);
+                    m.set_blob_policy(*blob, Some(copies(1)));
+                }
+            }
+        } else if d.one_in(3) && !self.good_reads.is_empty() {
             // 盯着最近读出来是好的一份：它坏了，检查或者用户读到了，接着用户少要几份。
             let (o, l) = *self
                 .good_reads

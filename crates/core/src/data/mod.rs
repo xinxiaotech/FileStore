@@ -191,7 +191,7 @@ pub struct DataLayer {
     dirty_drained: std::sync::Condvar,
     /// 最近从缓存副本读取的时间，批量写进元数据库续期。
     touches: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
-    /// 副本最后一次通过核对的时间，批量写进元数据库（`replica.verified_at`）；之后读出来有问题的
+    /// 副本最后一次从设备上读出来、通过核对的时间，批量写进元数据库（`replica.verified_at`）；之后读出来有问题的
     /// 记着要清空。
     pub(crate) verified: confirm::Verified,
     /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
@@ -1577,7 +1577,7 @@ impl DataLayer {
                 };
                 let got = match what_for {
                     ReadFor::Copy => store.get_from_device(object_id),
-                    ReadFor::Content | ReadFor::Cache => store.get(object_id),
+                    ReadFor::Content => store.get(object_id),
                 };
                 let data = match got {
                     Ok(data) => data,
@@ -1587,7 +1587,7 @@ impl DataLayer {
                     }
                 };
                 if is_intact(&data, stored_size, checksum) {
-                    if what_for != ReadFor::Cache {
+                    if what_for == ReadFor::Copy {
                         self.note_verified(object_id, r.loc);
                     }
                     if r.cache {
@@ -1642,12 +1642,11 @@ impl Locations for AllOnline {
 /// 取一份副本的内容是为了什么。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadFor {
-    /// 用户读，或者整理：用系统的缓存，照样算核对过。
+    /// 用户读、整理、建读缓存：照常读，可能来自系统的缓存。读到好的说明不了盘上的好坏，不算核对过；
+    /// 读到坏的、读不出来的照样记下。
     Content,
     /// 调和的复制：来源多半留着，删别的副本时要靠它，所以从设备上读，算核对过，之后不用再读一遍。
     Copy,
-    /// 建读缓存：数据多半刚被读过，还在系统的缓存里，照常读；读到的说明不了盘上的好坏，不算核对过。
-    Cache,
 }
 
 /// 往存储位置写新 object 是为了什么：整理可以占用保留空间的一小部分，别的写入不行。

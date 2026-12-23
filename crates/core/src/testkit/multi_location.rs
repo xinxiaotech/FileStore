@@ -3076,7 +3076,7 @@ fn an_unusable_write_cache_makes_the_write_go_straight_to_durable_copies() {
 }
 
 #[test]
-fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_clears_it() {
+fn a_passing_check_records_the_verified_time_a_read_does_not_and_a_failing_check_clears_it() {
     let m = Multi::new(3, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
@@ -3084,18 +3084,17 @@ fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_clears_
     // 新写的副本没有核对过。
     assert!(m.verified_times().values().all(|t| t.is_none()));
 
-    // 读成功的副本记下时间；写回之前元数据库里还没有。
+    // 用户读到了不算：可能是从系统的缓存里读到的。
     m.clock.advance(Duration::from_secs(10));
     assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+    assert_eq!(m.layer.flush_verified(), 0);
     assert!(m.verified_times().values().all(|t| t.is_none()));
-    let read_at = m.clock.now().0 as i64;
-    assert!(m.layer.flush_verified() > 0);
-    let after_read = m.verified_times();
-    assert!(after_read.values().any(|t| *t == Some(read_at)));
 
     // 检查让所有通过的副本都更新；损坏的那份清空：它不能还当最近核对过。
     let (o, locs) = m.replicas().into_iter().next().unwrap();
     let bad = *locs.iter().next().unwrap();
+    m.layer.check().unwrap();
+    assert!(m.verified_times().values().all(|t| t.is_some()));
     m.controls[bad.0[0] as usize - 1].overwrite_directly(o, b"garbage".to_vec());
     m.clock.advance(Duration::from_secs(10));
     let check_at = m.clock.now().0 as i64;

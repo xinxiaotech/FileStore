@@ -762,7 +762,7 @@ impl Drop for Maintainer {
 mod tests {
     use super::*;
     use crate::clock::SystemClock;
-    use crate::data::Options;
+    use crate::data::{Options, VerifyRuns};
     use crate::meta::Meta;
     use crate::placement::{LocationInfo, Policy, ReplicaRequirementClause, Selector};
     use crate::storage::ObjectStore;
@@ -1119,8 +1119,9 @@ mod tests {
         assert!(running[0].total() >= 3, "按 object 报进度");
         // 手动开始的调和和它撞上，被拒绝。
         assert!(tasks.begin(Kind::Reconcile, Origin::Manual).is_err());
-        // 巡视照常进行：读取记下的核对时间被写回元数据库。
-        assert_eq!(layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdefghij");
+        // 巡视照常进行：记下的核对时间被写回元数据库。
+        let run = VerifyRuns::default().begin(&layer, id).unwrap().unwrap();
+        assert!(run.step(&layer));
         wait_for("核对时间写回", || {
             layer.tile_detail(id, 0).unwrap().objects[0].replicas[0]
                 .verified_at
