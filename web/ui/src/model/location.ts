@@ -1,5 +1,6 @@
 import { shortSpan, size } from '../format'
 import type { Clause } from './policy'
+import type { SpeedTestInfo } from './speedTest'
 import type { Reserve } from './units'
 
 /** 匹配到某个存储位置的副本要求：名字、全部条目，和其中匹配到它的条目（序号）。 */
@@ -129,6 +130,8 @@ export interface LocationInfo {
   lastErrorResolved?: boolean
   /** 进行中的任务和排队的待删除项，一句话一条；后端还没有时不给。 */
   tasks?: string[]
+  /** 测速：上次的结果、正在测的、现在能不能测；后端还没有时不给。 */
+  speedTest?: SpeedTestInfo
   /** 把它用作写缓存的绑定，例如“第 4 条绑定（用途=录制）”；它不接收新数据时，这些文件改为直接写持久副本。没有就不写。 */
   writeCacheOf?: string[]
 }
@@ -152,6 +155,8 @@ export type LocationAction =
   | 'set-check-every'
   /** 打开或关掉意外离线后自动恢复（现在是开就关，是关就开）。 */
   | 'toggle-auto-online'
+  | 'speed-test'
+  | 'cancel-speed-test'
 
 export const DESIRED_LABEL: Record<DesiredState, string> = {
   pending: '待启用',
@@ -186,6 +191,8 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'set-reserve': '设置保留空间',
   'set-check-every': '设置定期检查',
   'toggle-auto-online': '打开或关掉自动恢复',
+  'speed-test': '测速',
+  'cancel-speed-test': '取消测速',
 }
 
 /** 意外离线后自动恢复：打开和关掉各是什么意思，设置的地方要说明。 */

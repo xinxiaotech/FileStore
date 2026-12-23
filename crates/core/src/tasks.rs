@@ -48,6 +48,8 @@ pub enum Kind {
     /// 不等了，直接删：把等一个存储位置上线、好确认完好的副本不等就删。只由用户开始，要带上看过的是
     /// 哪一批，不经 [`execute`] 执行。
     DropWaiting,
+    /// 存储位置测速（见 [`crate::speed`]）。只由用户开始，要指定存储位置，不经 [`execute`] 执行。
+    SpeedTest,
 }
 
 impl Kind {
@@ -64,6 +66,7 @@ impl Kind {
             "apply-rules" => Kind::ApplyRules,
             "snapshot" => Kind::Snapshot,
             "drop-waiting" => Kind::DropWaiting,
+            "speed-test" => Kind::SpeedTest,
             _ => return None,
         })
     }
@@ -81,6 +84,7 @@ impl Kind {
             Kind::ApplyRules => "apply-rules",
             Kind::Snapshot => "snapshot",
             Kind::DropWaiting => "drop-waiting",
+            Kind::SpeedTest => "speed-test",
         }
     }
 
@@ -99,13 +103,24 @@ impl Kind {
             (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
             (Kind::Snapshot, _) => "元数据库快照",
             (Kind::DropWaiting, _) => "不等了，直接删",
+            (Kind::SpeedTest, _) => "测速",
         }
     }
 
     /// 能限速的任务：读写数据的（调和复制副本，检查类的读出副本，调和和淘汰缓存在删之前读出剩下的
-    /// 副本核对）。回收只删东西，不限速。
+    /// 副本核对）。回收只删东西，不限速；测速限了速就测不出来。
     pub fn limitable(self) -> bool {
-        !matches!(self, Kind::Reclaim | Kind::ApplyRules)
+        !matches!(self, Kind::Reclaim | Kind::ApplyRules | Kind::SpeedTest)
+    }
+
+    /// 不能限速的说明。
+    fn not_limitable(self) -> DataError {
+        let label = self.label(Origin::Manual);
+        DataError::Invalid(if self == Kind::SpeedTest {
+            format!("{label}要量出能有多快，不能限速")
+        } else {
+            format!("{label}只删除东西，不读写数据，不能限速")
+        })
     }
 
     /// 排着的同一种任务能不能并成一次：对已有文件应用新文件规则每次带着用户挑选的改动，不等了直接删
@@ -126,6 +141,8 @@ impl Kind {
             Kind::ApplyRules => 5,
             Kind::Snapshot => 6,
             Kind::DropWaiting => 7,
+            // 同时只测一个：两个一起测会互相影响。
+            Kind::SpeedTest => 8,
         }
     }
 }
@@ -328,10 +345,7 @@ pub fn limits(meta: &Meta) -> Result<Vec<(Kind, u64)>, DataError> {
 /// 设置一种任务的限速，`None` 是不限。
 pub fn set_limit(meta: &Meta, kind: Kind, limit: Option<u64>) -> Result<(), DataError> {
     if !kind.limitable() {
-        return Err(DataError::Invalid(format!(
-            "{}只删除东西，不读写数据，不能限速",
-            kind.label(Origin::Manual)
-        )));
+        return Err(kind.not_limitable());
     }
     meta.with(|c| {
         match limit.filter(|&l| l > 0) {
@@ -456,6 +470,7 @@ pub enum Report {
     ApplyRules(crate::naming::ApplyReport),
     Snapshot(crate::snapshot::SnapshotReport),
     DropWaiting(DroppedReport),
+    SpeedTest(crate::speed::SpeedReport),
 }
 
 impl Report {
@@ -471,6 +486,7 @@ impl Report {
             Report::ApplyRules(r) => r.cancelled,
             Report::Snapshot(r) => r.cancelled,
             Report::DropWaiting(r) => r.cancelled,
+            Report::SpeedTest(r) => r.result.is_none(),
         }
     }
 
@@ -498,7 +514,7 @@ impl Report {
             Report::Compact(r) => r.compacted + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
-            Report::Snapshot(_) | Report::DropWaiting(_) => true,
+            Report::Snapshot(_) | Report::DropWaiting(_) | Report::SpeedTest(_) => true,
         }
     }
 
@@ -521,6 +537,7 @@ impl Report {
             Report::ApplyRules(r) => r.message(),
             Report::Snapshot(r) => r.message(),
             Report::DropWaiting(r) => format!("{cancelled}{}", r.message()),
+            Report::SpeedTest(r) => r.message(),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
                 r.checked,
@@ -1244,10 +1261,7 @@ impl Tasks {
         match &store {
             Some(meta) => set_limit(meta, kind, limit)?,
             None if !kind.limitable() => {
-                return Err(DataError::Invalid(format!(
-                    "{}只删除东西，不读写数据，不能限速",
-                    kind.label(Origin::Manual)
-                )));
+                return Err(kind.not_limitable());
             }
             None => {}
         }
@@ -1401,6 +1415,9 @@ pub fn execute(
             return Err(DataError::Invalid(
                 "不等了直接删要先给用户看过是哪一批".into(),
             ));
+        }
+        Kind::SpeedTest => {
+            return Err(DataError::Invalid("测速要指定存储位置".into()));
         }
         Kind::ApplyRules => {
             return Err(DataError::Invalid(

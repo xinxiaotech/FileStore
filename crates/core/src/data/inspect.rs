@@ -264,7 +264,7 @@ impl DataLayer {
             };
             // 先列出 object，没有任何副本记录的也要在结果里。
             let mut out: BTreeMap<ObjectId, Vec<ReplicaRow>> = BTreeMap::new();
-            let mut stmt = c.prepare(&format!(
+            let mut stmt = c.prepare_cached(&format!(
                 "SELECT DISTINCT s.object_id FROM slice s
                  JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 {filter}"
@@ -273,7 +273,7 @@ impl DataLayer {
             for row in rows {
                 out.insert(ObjectId(to16(row?)?), Vec::new());
             }
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
                 "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at, r.fallback
                  FROM replica r
                  WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)
@@ -311,7 +311,7 @@ impl DataLayer {
         id: BlobId,
     ) -> Result<BTreeMap<ObjectId, Vec<QuarantinedReplica>>, DataError> {
         self.meta.with(|c| {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
                 "SELECT r.object_id, r.location_id, r.quarantined_at, r.quarantine_reason
                  FROM replica r
                  WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)

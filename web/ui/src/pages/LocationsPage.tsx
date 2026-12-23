@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ApiError, errorText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
-import { getPeriodic } from '../api/tasks'
+import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startSpeedTest, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
+import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
 import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
 import { getWaiting } from '../api/waiting'
@@ -22,13 +22,14 @@ import { navigate } from '../route'
 import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, OnlineRejectedDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog, type RefusedRemoval } from '../views/LocationDialogs'
 import { namedText } from '../views/clause'
 import { LocationsView } from '../views/LocationsView'
+import { SpeedTestDialog } from '../views/SpeedTest'
 
 /** 要先确认的操作。 */
 type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
 type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
-type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind | 'enable'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
+type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind | 'enable' | 'speed-test'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
 /** 排空前的确认：先预览。设置了备用存储位置时，对话框问这次排空可不可以用它，所以还要读放置策略。 */
 function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
@@ -138,6 +139,55 @@ const BACK = {
   offline: '现在是下线，系统不再读写它。',
 } as const
 
+/** 从这个页面开始的测速：编号 → 存储位置的名字。记在页面之外，切到别的页面再回来仍然会报告结果。 */
+const speedTests = new Map<number, string>()
+
+/** 正在测速时勤一点重读，看得到进度；这里开始的做完了，在页面顶部报告。 */
+function useSpeedTests() {
+  const { locations, notify, reload } = useApp()
+  const running = locations.some((l) => l.speedTest?.running != null)
+  const [started, setStarted] = useState(speedTests.size)
+  const waiting = running || started > 0
+  useEffect(() => {
+    if (!waiting) return
+    let reading = false
+    const t = setInterval(() => {
+      reload()
+      if (reading || speedTests.size === 0) return
+      reading = true
+      getTasks()
+        .then((list) => {
+          for (const f of list.finished) {
+            const name = speedTests.get(f.id)
+            if (name == null) continue
+            speedTests.delete(f.id)
+            if (f.interrupted || !f.ok) notify('bad', `“${name}”的测速：${f.message}`)
+            else notify('ok', f.cancelled ? `“${name}”的测速已取消，临时数据已经清理。` : `“${name}”测完了，结果在它的详情里。`)
+          }
+          // 记录已经不在了的不再等。
+          const alive = new Set([...list.running, ...list.queued].map((x) => x.id))
+          for (const id of [...speedTests.keys()]) if (!alive.has(id)) speedTests.delete(id)
+          setStarted(speedTests.size)
+        }, () => {})
+        .finally(() => {
+          reading = false
+        })
+    }, 1000)
+    return () => clearInterval(t)
+  }, [waiting, notify, reload])
+  return async (l: LocationInfo, acceptTraffic: boolean) => {
+    try {
+      const { id } = await startSpeedTest(l.name, acceptTraffic)
+      speedTests.set(id, l.name)
+      setStarted(speedTests.size)
+    } catch (e) {
+      notify('bad', errorText(e))
+    } finally {
+      reload()
+    }
+  }
+}
+
 /** 存储位置页：列表和选中那个的详情，各个操作接到接口上；后端还没有的操作弹“未实现”的说明。 */
 export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const { locations, now, notify, reload } = useApp()
@@ -147,6 +197,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const [error, setError] = useState<string>()
   const waiting = useLoad(getWaiting, [], 10_000)
   const [dropping, setDropping] = useState<WaitingAt>()
+  const speedTest = useSpeedTests()
 
   const show = (o: Open | null) => {
     setBusy(false)
@@ -253,6 +304,14 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
           () => setAutoOnline(l.name, !l.autoOnline),
           l.autoOnline ? `“${l.name}”意外离线后不再自动恢复：又能访问之后等你点“上线”。` : `“${l.name}”意外离线后会自动恢复：又能访问、确认还是原来那块盘，过一会儿就恢复使用。`,
         )
+      case 'speed-test':
+        // 占用流量的先问。
+        return l.speedTest?.network ? show({ kind: 'speed-test', id: l.id }) : void speedTest(l, false)
+      case 'cancel-speed-test': {
+        const id = l.speedTest?.running?.id
+        if (id != null) cancelTask(id).then(reload, (e: unknown) => notify('bad', `取消测速没有成功：${errorText(e)}`))
+        return
+      }
       case 'enable':
       case 'take-offline':
       case 'drain':
@@ -316,6 +375,13 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     if (kind === 'online-rejected') {
       const r = (o as { rejected: OnlineRejected }).rejected
       return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} autoBack={l.autoBack != null} onClose={close} onRetry={() => void online(l)} />
+    }
+    if (kind === 'speed-test') {
+      const start = () => {
+        close()
+        void speedTest(l, true)
+      }
+      return <SpeedTestDialog l={l} maxBytes={l.speedTest?.maxBytes ?? 0} onCancel={close} onConfirm={start} />
     }
     if (kind === 'enable') return <EnableLocation name={l.name} onCancel={close} onEnabled={close} />
     if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />

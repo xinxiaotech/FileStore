@@ -387,7 +387,7 @@ fn the_network_flag_of_a_driver_is_what_its_locations_say_about_themselves() {
         );
         let r = rig("naughty", &manifest, NAUGHTY);
         r.enable("naughty");
-        assert_eq!(r.open("ok").unwrap().over_network(), network);
+        assert_eq!(r.open("ok").unwrap().network(), network);
     }
 }
 

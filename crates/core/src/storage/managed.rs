@@ -681,10 +681,6 @@ impl ObjectStore for ManagedStore {
         r
     }
 
-    fn over_network(&self) -> bool {
-        self.0.inner.over_network()
-    }
-
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
         self.count(false, |s| s.delete(id))
     }
@@ -708,6 +704,16 @@ impl ObjectStore for ManagedStore {
 
     fn capabilities(&self) -> Capabilities {
         self.0.inner.capabilities()
+    }
+
+    fn drop_cache(&self, id: ObjectId) -> bool {
+        self.0
+            .call(Use::Space, |s| Ok(s.drop_cache(id)))
+            .unwrap_or(false)
+    }
+
+    fn network(&self) -> bool {
+        self.0.inner.network()
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {

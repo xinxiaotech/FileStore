@@ -114,6 +114,8 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         ) => false,
         Command::Blob(_) => true,
         Command::Location(LocationCommand::Remove { dry_run, .. }) => !dry_run,
+        // 往存储位置里写临时数据。
+        Command::Location(LocationCommand::SpeedTest { last, .. }) => !last,
         // 解除恢复保护只改一个设置，运行中的常驻进程每次都重新读它。
         Command::Maintain(
             MaintainCommand::Status
@@ -399,6 +401,10 @@ pub(crate) fn start_daemon(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
     );
+    // 上次目录测速中途退出留下的临时子目录。
+    if let Err(e) = filestore_core::speed::dir::clean_leftover(&fs) {
+        eprintln!("注意：上次测速留下的临时目录没能删掉，下次启动时再试：{e}");
+    }
     // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
     // 任务的记录和后台事件记在元数据库里，重启后还在；上次没来得及记下结果的任务记成被中断。
     let tasks = Arc::new(
@@ -434,6 +440,22 @@ pub(crate) fn start_daemon(
                     .map_err(|e| e.to_string())?;
                 let mut io = files::Io { stdin, out };
                 match cli.command {
+                    Command::File(files::FileCommand::SpeedTest { dir, yes, .. }) => {
+                        // 读完（空的）标准输入，之后才看得出命令行还在不在：不在了就停下、清理。
+                        let _ = std::io::copy(io.stdin, &mut std::io::sink());
+                        crate::speed_cmd::dir_in_daemon(
+                            &fs, &live, &tasks, &dir, yes, io.out, client,
+                        )
+                    }
+                    Command::Location(LocationCommand::SpeedTest {
+                        name, yes, wait, ..
+                    }) => {
+                        // 可能刚添加，下一次探测还没到：先接入。
+                        live.attach_added(&layer, &drivers);
+                        crate::speed_cmd::location_in_daemon(
+                            &meta, &tasks, &layer, &live, &events, &name, yes, wait, io.out,
+                        )
+                    }
                     // 本地文件由命令行那一侧读写，内容经输入输出传过来。
                     Command::File(mut cmd) => {
                         if let files::FileCommand::Put { file, .. } = &mut cmd {

@@ -48,13 +48,13 @@ struct State {
     capacity: Option<u64>,
     identity: Option<LocationId>,
     offline: bool,
+    network: bool,
     /// 盘没了，身份标记还能从缓存里读到（见 [`Control::set_marker_cached`]）。
     marker_cached: bool,
     read_only: bool,
     delay: Duration,
     /// 被要求读过几次 object（读不到的也算）。
     gets: usize,
-    over_network: bool,
     failures: HashMap<Op, VecDeque<StorageError>>,
     /// 开始记之后每一次读 object 读出了什么：内容的 CRC32，读不出来（丢了、出错）是 `None`。整个存储
     /// 位置读不到的、从系统缓存里读到的（没有碰到盘）不记。
@@ -116,6 +116,11 @@ impl Control {
         self.disk.lock().identity = id;
     }
 
+    /// 之后算在网络上（见 [`ObjectStore::network`]）。
+    pub fn set_network(&self, network: bool) {
+        self.disk.lock().network = network;
+    }
+
     /// 给每次调用增加固定延迟。
     pub fn set_delay(&self, delay: Duration) {
         self.disk.lock().delay = delay;
@@ -164,11 +169,6 @@ impl Control {
     /// 到现在为止被要求读过几次 object，读不到的也算。
     pub fn gets(&self) -> usize {
         self.disk.lock().gets
-    }
-
-    /// 当作要经过网络的存储位置。
-    pub fn set_over_network(&self, over_network: bool) {
-        self.disk.lock().over_network = over_network;
     }
 
     /// 让读这一个 object 一直返回 `error`（盘上那一块坏了），别的照常；`None` 恢复正常。
@@ -433,10 +433,6 @@ impl ObjectStore for MemoryStore {
         self.get(id)
     }
 
-    fn over_network(&self) -> bool {
-        self.disk.lock().over_network
-    }
-
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
         let mut st = self.enter(Op::Delete)?;
         if st.read_only {
@@ -470,6 +466,10 @@ impl ObjectStore for MemoryStore {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn network(&self) -> bool {
+        self.disk.lock().network
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {

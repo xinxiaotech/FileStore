@@ -337,7 +337,7 @@ impl DataLayer {
     }
 
     pub(super) fn over_network(&self, loc: LocationId) -> bool {
-        self.store(loc).is_some_and(|s| s.over_network())
+        self.store(loc).is_some_and(|s| s.network())
     }
 
     /// 确认之后、删记录之前：核对可能花了很久（大的 object、慢的盘），这期间策略、存储位置的期望状态、

@@ -24,6 +24,13 @@ use crate::open::*;
 use crate::{blob, files, serve};
 
 pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
+    // 测这台机器上的普通目录：和元数据库没有关系。
+    if let Command::File(files::FileCommand::SpeedTest {
+        dir, mounted: true, ..
+    }) = &cli.command
+    {
+        return crate::speed_cmd::os_dir(dir);
+    }
     if matches!(
         cli.command,
         Command::File(_)
@@ -31,7 +38,11 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Mount { .. }
             | Command::Umount { .. }
             | Command::Mounts { .. }
-            | Command::Location(LocationCommand::Online { .. } | LocationCommand::Status)
+            | Command::Location(
+                LocationCommand::Online { .. }
+                    | LocationCommand::Status
+                    | LocationCommand::SpeedTest { last: false, .. }
+            )
             | Command::Maintain(
                 MaintainCommand::Status
                     | MaintainCommand::Tasks
@@ -87,7 +98,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         | MaintainCommand::Reclaim { wait }
         | MaintainCommand::Compact { wait },
     )
-    | Command::Metadata(MetadataCommand::Snapshot { wait }) = &cli.command
+    | Command::Metadata(MetadataCommand::Snapshot { wait })
+    | Command::Location(LocationCommand::SpeedTest { wait, .. }) = &cli.command
         && wait.no_wait
     {
         return Err(
@@ -328,6 +340,16 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
 
 pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(), Failure> {
     match cmd {
+        LocationCommand::SpeedTest {
+            name, last, yes, ..
+        } => {
+            if last {
+                crate::speed_cmd::print_last(db, &name)?;
+            } else {
+                // 有常驻进程时已经转给它了，到这里说明没有：在这个进程里直接做。
+                crate::speed_cmd::location_here(db, &name, yes)?;
+            }
+        }
         LocationCommand::Add {
             name,
             enable,
@@ -1359,6 +1381,7 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
         Kind::ApplyRules => "个文件",
         Kind::DropWaiting => "个 object",
         Kind::Snapshot => "个存储位置",
+        Kind::SpeedTest => "步",
     }
 }
 
@@ -2036,7 +2059,7 @@ pub(crate) fn submit_and_wait(
     + Send
     + 'static,
 ) -> Result<(), Failure> {
-    use filestore_core::tasks::{Origin, Report, Status};
+    use filestore_core::tasks::{Origin, Report};
     let label = kind.label(Origin::Manual);
     let report: Arc<std::sync::Mutex<Option<Report>>> = Default::default();
     let s = {
@@ -2058,6 +2081,42 @@ pub(crate) fn submit_and_wait(
             }),
         )
     };
+    let Some(finished) = follow(tasks, s, kind, no_wait, out)? else {
+        return Ok(());
+    };
+    let gone = |e: std::io::Error| e.to_string();
+    // 并进了别人交的那一次时，拿不到详细的结果，只有一句话；失败与否看那个任务的记录。
+    let report = report.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match report {
+        Some(Report::Check(r)) => {
+            write_check_report(out, layer, meta, &r)?;
+            if !r.lost.is_empty() {
+                return Err(LOST.into());
+            }
+        }
+        Some(Report::Reconcile(r)) => writeln!(out, "{}", reconcile_line(&r)).map_err(gone)?,
+        Some(Report::Reclaim(r)) => writeln!(out, "{}", reclaim_line(r)).map_err(gone)?,
+        _ => {
+            writeln!(out, "{}", finished.message).map_err(gone)?;
+            if finished.lost > 0 {
+                return Err(LOST.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 说明交给登记处的任务开始了没有，等它做完、显示进度；`no_wait` 时不等，返回 `None`。没做成的
+/// 是错误。
+pub(crate) fn follow(
+    tasks: &filestore_core::tasks::Tasks,
+    s: filestore_core::tasks::Submitted,
+    kind: filestore_core::tasks::Kind,
+    no_wait: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<Option<filestore_core::tasks::Finished>, Failure> {
+    use filestore_core::tasks::{Origin, Status};
+    let label = kind.label(Origin::Manual);
     let state = if s.merged {
         "已经有一次一样的排着，并进那一次"
     } else if s.queued {
@@ -2074,7 +2133,7 @@ pub(crate) fn submit_and_wait(
             s.id
         )
         .map_err(gone)?;
-        return Ok(());
+        return Ok(None);
     }
     writeln!(
         out,
@@ -2116,25 +2175,7 @@ pub(crate) fn submit_and_wait(
             format!("{label}失败：{}", finished.message)
         });
     }
-    // 并进了别人交的那一次时，拿不到详细的结果，只有一句话；失败与否看那个任务的记录。
-    let report = report.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match report {
-        Some(Report::Check(r)) => {
-            write_check_report(out, layer, meta, &r)?;
-            if !r.lost.is_empty() {
-                return Err(LOST.into());
-            }
-        }
-        Some(Report::Reconcile(r)) => writeln!(out, "{}", reconcile_line(&r)).map_err(gone)?,
-        Some(Report::Reclaim(r)) => writeln!(out, "{}", reclaim_line(r)).map_err(gone)?,
-        _ => {
-            writeln!(out, "{}", finished.message).map_err(gone)?;
-            if finished.lost > 0 {
-                return Err(LOST.into());
-            }
-        }
-    }
-    Ok(())
+    Ok(Some(finished))
 }
 
 /// 别的副本读不出来、因而没有删的：多少，读不出来的在哪里，怎么办。
@@ -2502,6 +2543,7 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
         files::FileCommand::Put { .. }
             | files::FileCommand::Cat { .. }
             | files::FileCommand::Truncate { .. }
+            | files::FileCommand::SpeedTest { .. }
     ) {
         Need::Data
     } else if matches!(
@@ -2517,6 +2559,9 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
     let layer = o.layer.clone();
     let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
         .map_err(|e| e.to_string())?;
+    if let files::FileCommand::SpeedTest { dir, yes, .. } = &cmd {
+        return crate::speed_cmd::dir_here(&fs, &o.live, dir, *yes);
+    }
     let result = files::run(
         &fs,
         cmd,

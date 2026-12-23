@@ -6,9 +6,9 @@ import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../m
 
 /**
  * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
- * apply-rules（对已有文件应用新文件规则）在它的确认页里开始。
+ * apply-rules（对已有文件应用新文件规则）在它的确认页里开始；speed-test（测速）在存储位置的详情里开始。
  */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting' | 'speed-test'
 
 /**
  * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，
@@ -163,8 +163,8 @@ export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', p
 /** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和对已有文件应用新文件规则不能限速。 */
 export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
 
-/** 能限速的任务：读写数据的（淘汰缓存在删之前要读出别的副本核对）。回收只删东西，对已有文件应用新文件规则只改标签。 */
-export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules'
+/** 能限速的任务：读写数据的（淘汰缓存在删之前要读出别的副本核对）。回收只删东西，对已有文件应用新文件规则只改标签，测速限了就测不出来。 */
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules' && task !== 'speed-test'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')

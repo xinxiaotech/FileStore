@@ -85,6 +85,27 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
         Command::Location(LocationCommand::Online { name }) => {
             vec!["location".into(), "online".into(), name.clone()]
         }
+        Command::Location(LocationCommand::SpeedTest {
+            name, yes, wait, ..
+        }) => {
+            let mut v = vec!["location".to_string(), "speed-test".into()];
+            if *yes {
+                v.push("--yes".into());
+            }
+            if wait.no_wait {
+                v.push("--no-wait".into());
+            }
+            v.extend(["--".into(), name.clone()]);
+            v
+        }
+        Command::File(files::FileCommand::SpeedTest { dir, yes, .. }) => {
+            let mut v = vec!["file".to_string(), "speed-test".into()];
+            if *yes {
+                v.push("--yes".into());
+            }
+            v.extend(["--".into(), dir.clone()]);
+            v
+        }
         Command::Location(LocationCommand::Status) => vec!["location".into(), "status".into()],
         Command::Maintain(MaintainCommand::Status) => vec!["maintain".into(), "status".into()],
         Command::Maintain(MaintainCommand::Tasks) => vec!["maintain".into(), "tasks".into()],

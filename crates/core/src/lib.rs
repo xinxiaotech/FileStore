@@ -17,6 +17,7 @@ pub mod policy_store;
 pub mod recovery;
 pub mod reserve;
 pub mod snapshot;
+pub mod speed;
 pub mod storage;
 pub mod tasks;
 mod util;

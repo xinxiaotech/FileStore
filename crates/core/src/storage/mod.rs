@@ -95,11 +95,6 @@ pub trait ObjectStore: Send + Sync {
         self.get(id)
     }
 
-    /// 读写要经过网络（流量、时间都贵）。几份副本读哪份都行时先读不经过网络的。
-    fn over_network(&self) -> bool {
-        false
-    }
-
     /// 删除；不存在返回 [`StorageError::NotFound`]。不要求立即释放空间。
     fn delete(&self, id: ObjectId) -> Result<(), StorageError>;
 
@@ -114,6 +109,17 @@ pub trait ObjectStore: Send + Sync {
     fn limits(&self) -> Limits;
 
     fn capabilities(&self) -> Capabilities;
+
+    /// 把这个 object 从系统的缓存里去掉，之后读到的来自设备：测速时用。做不到时返回假。
+    fn drop_cache(&self, _id: ObjectId) -> bool {
+        false
+    }
+
+    /// 存储位置在网络上，或者可能在：读写占用流量。测速之前要问过用户；几份副本读哪份都行时先读
+    /// 不在网络上的。不访问存储位置。
+    fn network(&self) -> bool {
+        false
+    }
 
     /// 读出身份标记；没有标记返回 `None`。
     fn identity(&self) -> Result<Option<LocationId>, StorageError>;

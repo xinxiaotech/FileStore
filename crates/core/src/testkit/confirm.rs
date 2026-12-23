@@ -864,7 +864,7 @@ fn only_copies_that_add_to_the_count_are_read() {
 fn local_copies_are_read_before_those_over_the_network() {
     let m = Multi::new(3, named(&[0, 1, 2]));
     one_object(&m);
-    m.controls[0].set_over_network(true);
+    m.controls[0].set_network(true);
     m.set_policy(named(&[0, 1]));
     assert_eq!(m.layer.reconcile().unwrap().removed, 1);
     assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (0, 1));
@@ -876,7 +876,7 @@ fn the_network_is_read_last_but_read_when_nothing_else_will_do() {
     let networked = |ids: &[usize]| {
         let m = Multi::new(4, named(ids));
         let (_, o) = one_object(&m);
-        m.controls[0].set_over_network(true);
+        m.controls[0].set_network(true);
         (m, o)
     };
     let (m, _) = networked(&[0, 1]);

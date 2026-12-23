@@ -518,10 +518,6 @@ impl ObjectStore for ExternalStore {
             .ok_or_else(|| StorageError::Transient("驱动说读到了，却没有给内容（body）".into()))
     }
 
-    fn over_network(&self) -> bool {
-        self.driver.manifest.network
-    }
-
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
         self.call("delete", object(id), None, 0)
             .map(drop)
@@ -557,6 +553,10 @@ impl ObjectStore for ExternalStore {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn network(&self) -> bool {
+        self.driver.manifest.network
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {

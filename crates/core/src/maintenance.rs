@@ -161,7 +161,8 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         | Kind::PeriodicCheck
         | Kind::Compact
         | Kind::ApplyRules
-        | Kind::DropWaiting => None,
+        | Kind::DropWaiting
+        | Kind::SpeedTest => None,
     }
 }
 
@@ -326,6 +327,7 @@ impl Maintainer {
                     // 给读过的缓存副本续期；写回核对时间。
                     layer.flush_touches();
                     layer.flush_verified();
+                    layer.release_idle_memory();
                     let hit: Vec<LocationId> = view
                         .locations()
                         .into_iter()
@@ -612,7 +614,8 @@ fn auto_worker(
                 | Report::PeriodicCheck(_)
                 | Report::Compact(_)
                 | Report::ApplyRules(_)
-                | Report::DropWaiting(_),
+                | Report::DropWaiting(_)
+                | Report::SpeedTest(_),
             ) => {
                 unreachable!("执行线程不做这些")
             }

@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::storage::{ObjectId, StorageError};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataError {
     /// blob 不存在（没创建过，或已删除）。
     BlobNotFound,

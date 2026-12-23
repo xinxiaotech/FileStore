@@ -135,6 +135,8 @@ impl Multi {
             lease,
             gc_grace,
             max_background_write_bytes,
+            // 模型按副本现在读不读得到判断，不让读过的留在内存里。
+            memory_cache_bytes: 0,
         };
         let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
             .unwrap()
