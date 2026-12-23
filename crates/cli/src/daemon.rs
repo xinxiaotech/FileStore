@@ -11,6 +11,7 @@ use filestore_core::data::DataLayer;
 use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
 use filestore_core::storage::LocationId;
+use filestore_web::MountFlags;
 
 use crate::blob::blob;
 use crate::cli::*;
@@ -449,6 +450,7 @@ pub(crate) fn start_daemon(
                     Command::Mount {
                         mountpoint,
                         allow_other,
+                        fresh_contents,
                         web,
                         subtree,
                         read_only,
@@ -458,7 +460,12 @@ pub(crate) fn start_daemon(
                         if web.is_some() {
                             return Err("服务已经在运行，网页界面请用它自己的地址".into());
                         }
-                        mounts.mount(&mountpoint, &subtree, read_only, allow_other, auto_mount)?;
+                        let flags = MountFlags {
+                            read_only,
+                            allow_other,
+                            fresh_contents,
+                        };
+                        mounts.mount(&mountpoint, &subtree, flags, auto_mount)?;
                         files::outln!(
                             io,
                             "已挂载 {}{}",
@@ -490,8 +497,7 @@ pub(crate) fn start_daemon(
                                     &m.mountpoint,
                                     Some((m.status, m.error.as_deref())),
                                     &m.subtree,
-                                    m.read_only,
-                                    m.allow_other,
+                                    m.flags,
                                     m.auto_mount,
                                     m.this_run_only
                                 )

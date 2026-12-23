@@ -48,6 +48,12 @@ pub enum Command {
         /// 允许其他用户访问（需要 /etc/fuse.conf 启用 user_allow_other，超级用户除外）
         #[arg(long)]
         allow_other: bool,
+        /// 文件一直打开着时，在别的挂载或用命令行改了的内容也马上读得到（只在 Linux 上有）
+        ///
+        /// 不加时要重新打开才保证读到新的。代价：每次在这个挂载上写一个文件，它缓存着的内容就全部
+        /// 作废，边写边读同一个文件（例如数据库）会慢很多。只读挂载总是这样，不用加。
+        #[arg(long)]
+        fresh_contents: bool,
         /// 同时提供网页界面，监听这个地址（例如 127.0.0.1:8080）
         #[arg(long)]
         web: Option<String>,

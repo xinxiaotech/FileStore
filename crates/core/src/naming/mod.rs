@@ -148,6 +148,8 @@ pub struct Attr {
     pub atime: Timestamp,
     pub mtime: Timestamp,
     pub ctime: Timestamp,
+    /// 给内核看的 `mtime` 和 `ctime` 再加上这么多纳秒，平常是 0（见 [`Fs::shown`]）。
+    pub time_nanos: u32,
     pub nlink: u32,
     /// 普通文件是内容长度；目录和符号链接是 0 或目标长度。
     pub length: u64,
@@ -318,6 +320,18 @@ struct OpenState {
     count: usize,
     /// 还没写进元数据库的修改时间。
     dirty_time: Option<Timestamp>,
+    /// 靠修改时间认内容变没变的挂载看到过的修改时间（见 [`Fs::shown`]），和之后要加上的纳秒数。
+    shown: Option<Timestamp>,
+    nanos: u32,
+}
+
+impl OpenState {
+    /// 内容改了、或者修改时间被设成了 `t`：和看到过的分不开时让它差一点。
+    fn retime(&mut self, t: Timestamp) {
+        if self.shown.is_some_and(|s| s >= t) {
+            self.nanos = (self.nanos + 1) % 1_000_000;
+        }
+    }
 }
 
 /// 创建根目录（已存在则不动）。文件系统创建时用创建者的身份调用，
@@ -409,6 +423,7 @@ impl Fs {
     }
 
     fn attr_of(&self, node: &Inode) -> Result<Attr, FsError> {
+        let mut time_nanos = 0;
         let (length, mtime) = match node.kind {
             Kind::File => {
                 let blob = node
@@ -420,12 +435,10 @@ impl Fs {
                     Err(DataError::BlobNotFound) => 0,
                     Err(e) => return Err(e.into()),
                 };
-                let dirty = self
-                    .open
-                    .lock()
-                    .unwrap()
-                    .get(&node.ino)
-                    .and_then(|s| s.dirty_time);
+                let dirty = self.open.lock().unwrap().get(&node.ino).and_then(|s| {
+                    time_nanos = s.nanos;
+                    s.dirty_time
+                });
                 (len, dirty.map_or(node.mtime, |d| d.max(node.mtime)))
             }
             Kind::Symlink => (
@@ -445,6 +458,7 @@ impl Fs {
             atime: node.atime,
             mtime,
             ctime: node.ctime.max(mtime),
+            time_nanos,
             nlink: node.nlink,
             rdev: node.rdev,
             length,
@@ -503,6 +517,16 @@ impl Fs {
     pub fn getattr(&self, ino: Ino) -> Result<Attr, FsError> {
         let node = self.read_conn(|c| require(c, ino))?;
         self.attr_of(&node)
+    }
+
+    /// 把这些属性告诉一个靠修改时间认内容变没变的挂载之前调用。
+    ///
+    /// 时间只到毫秒：它看到之后，同一毫秒里内容又变了，时间却一样，它就一直不知道。记下它看到过什么，
+    /// 之后分不开的改动让时间多出一点纳秒。只在文件开着时记、只在内存里：重新打开时它本来就重读。
+    pub fn shown(&self, a: &Attr) {
+        if let Some(s) = self.open.lock().unwrap().get_mut(&a.ino) {
+            s.shown = s.shown.max(Some(a.mtime));
+        }
     }
 
     // ---- 打开的文件 ----
@@ -592,7 +616,12 @@ impl Fs {
     pub fn write(&self, ctx: &Ctx, ino: Ino, offset: u64, data: &[u8]) -> Result<(), FsError> {
         let (node, blob) = self.file_blob(ino)?;
         self.data.write_at(blob, offset, data)?;
-        self.open.lock().unwrap().entry(ino).or_default().dirty_time = Some(self.now());
+        {
+            let mut open = self.open.lock().unwrap();
+            let (s, now) = (open.entry(ino).or_default(), self.now());
+            s.dirty_time = Some(now);
+            s.retime(now);
+        }
         if ctx.uid != 0 && node.mode & 0o6000 != 0 {
             self.txn(|tx| {
                 tx.execute(

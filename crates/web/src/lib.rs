@@ -22,7 +22,7 @@ pub mod rules_api;
 mod snapshot_api;
 mod tasks_api;
 
-pub use mounts_api::{MountControl, MountInfo, MountStatus};
+pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};

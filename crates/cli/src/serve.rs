@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use filestore_web::MountFlags;
+
 use crate::cli::Failure;
 use crate::daemon::start_daemon;
 use crate::open::*;
@@ -99,11 +101,10 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
 pub(crate) fn mount(
     db: &Option<PathBuf>,
     mountpoint: PathBuf,
-    allow_other: bool,
+    flags: MountFlags,
     web: Option<String>,
     webdav: bool,
     subtree: String,
-    read_only: bool,
 ) -> Result<(), Failure> {
     crate::mounts::prepare();
     let opened = open_all(db, Need::Daemon)?;
@@ -117,21 +118,13 @@ pub(crate) fn mount(
         .ok()
         .and_then(|list| list.into_iter().find(|m| m.mountpoint == target));
     if let Some(r) = &recorded
-        && !crate::mounts::same_options(r, &subtree, read_only, allow_other)
+        && !crate::mounts::same_options(r, &subtree, flags)
     {
         return Err(format!(
             "{shown} 记在这台机器的自动挂载里，记下的选项和这次给的不同（记下的：{}），没有挂载任何东西。\
              要按这次的选项挂，先用 filestore mounts auto {shown} --off 去掉那条记录再运行；\
              要按记下的选项挂，就给同样的选项，或者用 serve 启动；也可以换一个目录",
-            crate::mounts::line(
-                &r.mountpoint,
-                None,
-                &r.subtree,
-                r.read_only,
-                r.allow_other,
-                true,
-                false
-            )
+            crate::mounts::line(&r.mountpoint, None, &r.subtree, r.flags, true, false)
         ));
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -156,9 +149,7 @@ pub(crate) fn mount(
             )),
         }
     } else {
-        daemon
-            .mounts
-            .mount_this_run(&mountpoint, &subtree, read_only, allow_other)
+        daemon.mounts.mount_this_run(&mountpoint, &subtree, flags)
     };
     if let Err(e) = mounted {
         let _ = daemon.stop();
@@ -193,11 +184,10 @@ pub(crate) fn mount(
 pub(crate) fn mount(
     _db: &Option<PathBuf>,
     _mountpoint: PathBuf,
-    _allow_other: bool,
+    _flags: MountFlags,
     _web: Option<String>,
     _webdav: bool,
     _subtree: String,
-    _read_only: bool,
 ) -> Result<(), Failure> {
     Err("这个版本不带挂载；用 serve --webdav 启动后，在系统里连接 WebDAV 地址（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本".into())
 }

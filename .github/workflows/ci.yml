@@ -37,10 +37,14 @@ jobs:
             a_dead_mount_with_live_mounts_inside_is_left_alone
             a_former_owner_cannot_change_an_open_file_through_another_mount
           )
-          t=$(cargo test -p filestore-cli --test mount --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "mount").executable')
-          sudo env FILESTORE_CONFIG_DIR="$(mktemp -d)" "$t" --exact --nocapture "${tests[@]}" 2>&1 | tee root-tests.log
-          grep -q "^test result: ok\. ${#tests[@]} passed" root-tests.log
-          if grep "跳过" root-tests.log; then exit 1; fi
+          run() {
+            t=$(cargo test -p filestore-cli "$1" "$2" --no-run --message-format=json | jq -r --arg name "$2" 'select(.executable != null and .profile.test and .target.name == $name).executable')
+            sudo env FILESTORE_CONFIG_DIR="$(mktemp -d)" "$t" --exact --nocapture "${@:3}" 2>&1 | tee root-tests.log
+            grep -q "^test result: ok\. $(($# - 2)) passed" root-tests.log
+            if grep "跳过" root-tests.log; then exit 1; fi
+          }
+          run --test mount "${tests[@]}"
+          run --bin filestore mounts::tests::leaving_keeps_a_mount_with_someone_elses_inside
 
   other-platforms:
     name: ${{ matrix.os }}
