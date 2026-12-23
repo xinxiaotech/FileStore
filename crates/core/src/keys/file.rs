@@ -198,6 +198,17 @@ fn ours(names: &[String], fs: [u8; 16], loc: LocationId) -> Vec<(u64, String)> {
     v
 }
 
+/// 快照区里的全部密钥文件（任何文件系统、任何存储位置的），读得懂的：恢复元数据库时用，还没有认证。
+pub(crate) fn all_in(store: &dyn ObjectStore) -> Vec<KeyFile> {
+    let names = store.list_snapshots().unwrap_or_default();
+    names
+        .iter()
+        .filter(|n| parse_name(n).is_some())
+        .filter_map(|n| KeyFile::decode(&read_small(store, n).ok()?).ok())
+        .map(|(f, _)| f)
+        .collect()
+}
+
 /// 接入时核对密钥：先把存储位置上的密钥文件里元数据库不知道的补进元数据库，再确认这个存储位置要用的
 /// 每一把都打得开。打不开时不能接入：那里的副本读不懂，不是坏了。
 pub(crate) fn check_in(

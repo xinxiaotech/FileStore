@@ -88,9 +88,56 @@ pub enum Command {
         #[arg(long)]
         webdav: bool,
     },
+    /// 主密钥：备份、导入、换掉。加密的存储位置靠它打开；启用和停用加密用 location encrypt
+    #[command(subcommand)]
+    Key(KeyCommand),
     /// 文件和目录的操作：ls、cat、put、mkdir、rm、mv 等
     #[command(subcommand)]
     File(files::FileCommand),
+}
+
+/// 主密钥：每个文件系统一把，放在这台机器的本机配置里。加密的内容和元数据库快照都要靠它打开。
+#[derive(Subcommand)]
+pub enum KeyCommand {
+    /// 加密现在怎样：主密钥在不在、备份确认过没有、各存储位置加密了没有、还剩多少没有换过来
+    Status,
+    /// 备份主密钥：显示出来抄下，或者存成文件；还没有主密钥时先做一把。第一次的、新换的，存好之后要
+    /// 输入其中两组确认，才能用它
+    Backup {
+        /// 存成这个新文件，不显示出来
+        #[arg(long, value_name = "文件")]
+        file: Option<PathBuf>,
+        /// 另做一把新的，用来换掉现在的（之后用 key change 换上）
+        #[arg(long)]
+        new: bool,
+    },
+    /// 确认备份存好了：照着存下的输入其中两组，写成 第几组=内容，例如 3=XXXXX 9=XXXXX
+    Confirm {
+        #[arg(value_name = "第几组=内容", required = true, num_args = 2..)]
+        groups: Vec<String>,
+    },
+    /// 导入主密钥的备份（换了机器、本机配置丢了时），之后接入等着它的存储位置。从标准输入读，或者用
+    /// --file 指定存成的文件
+    Import {
+        #[arg(long, value_name = "文件")]
+        file: Option<PathBuf>,
+    },
+    /// 换上 key backup --new 准备好、确认过备份的新主密钥。只重新锁一遍，不动数据
+    Change {
+        /// 旧的主密钥可能泄露了：另外给每个加密的存储位置换新的密钥、把已有的数据重写一遍、换掉旧的
+        /// 元数据库快照，最后销毁旧的
+        #[arg(long)]
+        leaked: bool,
+    },
+}
+
+/// `location encrypt` 改成什么样。
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptTo {
+    On,
+    Off,
+    /// 换一把新的密钥重写一遍
+    Renew,
 }
 
 #[derive(Subcommand)]
@@ -200,12 +247,29 @@ pub enum MetadataCommand {
     Path,
     /// 把元数据库备份到一个你指定的新文件（可以在使用中进行），用 metadata restore 恢复。只有元数据，
     /// 不含文件内容。放到存储位置里、自动清理的那种是快照，见 metadata snapshot
-    Backup { dest: PathBuf },
+    ///
+    /// 有存储位置启用了加密时，备份也是加密的，恢复要主密钥。
+    Backup {
+        dest: PathBuf,
+        /// 不加密：里面有全部文件名
+        #[arg(long)]
+        plain: bool,
+    },
     /// 从元数据库备份恢复：校验后写成 --db 指定的新元数据库（该路径不能已存在）。
     /// 文件内容在存储位置里，不受影响
-    Restore { source: PathBuf },
+    Restore {
+        source: PathBuf,
+        /// 加密的备份要的主密钥，存成的文件；不给时从标准输入读
+        #[arg(long, value_name = "文件")]
+        master_key_file: Option<PathBuf>,
+    },
     /// 检查一个元数据库文件是否完整（默认检查当前的）
-    Verify { file: Option<PathBuf> },
+    Verify {
+        file: Option<PathBuf>,
+        /// 加密的备份要的主密钥，存成的文件；不给时用这台机器上的，没有时从标准输入读
+        #[arg(long, value_name = "文件")]
+        master_key_file: Option<PathBuf>,
+    },
     /// 现在取一份元数据库快照，放到每个能接收新数据的存储位置（读回核对，再清理更早的）。
     /// serve 或 mount 在运行时交给它作为后台任务执行；它们也会按 snapshot-every 的间隔自己做
     Snapshot {
@@ -248,6 +312,9 @@ pub enum MetadataCommand {
         /// 只列出找到的快照，不恢复
         #[arg(long)]
         list: bool,
+        /// 加密的快照要的主密钥，存成的文件；不给时用这台机器上的，没有时从标准输入读
+        #[arg(long, value_name = "文件")]
+        master_key_file: Option<PathBuf>,
     },
 }
 
@@ -265,7 +332,17 @@ pub enum LocationCommand {
         /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1；有哪些见 driver list
         #[arg(short, long = "config", value_name = "键=值")]
         config: Vec<String>,
+        /// 加密：拿到这块盘或这个账号的人看不到内容和文件名。经过网络的驱动默认加密。第一次用要先备份
+        /// 主密钥（key backup）
+        #[arg(long)]
+        encrypt: bool,
+        /// 不加密
+        #[arg(long, conflicts_with = "encrypt")]
+        no_encrypt: bool,
     },
+    /// 启用（on）、停用（off）一个存储位置的加密，或者换一把新的密钥（renew）。之后写进去的马上用新的
+    /// 方式，已有的由 serve 或 mount 在后台一份份重写，期间照常读写
+    Encrypt { name: String, to: EncryptTo },
     /// 列出存储位置
     List,
     /// 接入并检查每个存储位置的状态：在线与否、空间
@@ -408,6 +485,12 @@ pub enum MaintainCommand {
     /// 一样，只是看遍所有 tile）。压缩开着时，原来没有压缩、压得动的数据也压缩了重写，一天之内
     /// 改过的先不动。serve 或 mount 在运行时交给它作为后台任务执行
     Compact {
+        #[command(flatten)]
+        wait: NoWait,
+    },
+    /// 重写副本：启用、停用加密或换了密钥之后，把以前写的副本换成现在的方式。serve 或 mount 运行时会
+    /// 自己做，在运行时交给它作为后台任务执行
+    Rewrite {
         #[command(flatten)]
         wait: NoWait,
     },

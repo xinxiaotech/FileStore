@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS location(
     auto_online INTEGER NOT NULL DEFAULT 1,
     key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
     key_file_seq INTEGER NOT NULL DEFAULT 0,
-    key_file_master BLOB
+    key_file_master BLOB,
+    settled_key BLOB
 );
 CREATE TABLE IF NOT EXISTS master_key(
     key_id BLOB PRIMARY KEY,
@@ -382,7 +383,8 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         if has_table(&tx, "location")? && !has_column(&tx, "location", "key_file_seq")? {
             tx.execute_batch(
                 "ALTER TABLE location ADD COLUMN key_file_seq INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE location ADD COLUMN key_file_master BLOB;",
+                 ALTER TABLE location ADD COLUMN key_file_master BLOB;
+                 ALTER TABLE location ADD COLUMN settled_key BLOB;",
             )?;
         }
         if has_table(&tx, "object")? && has_column(&tx, "object", "key_id")? {
@@ -466,6 +468,15 @@ fn create_private(path: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let _ = o.open(path);
+}
+
+/// 新建一个只有属主能读写（Unix）的文件，已经有时报错。
+pub(crate) fn new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
 }
 
 /// 把 `c` 的整个数据库拷成 `dest`（不能已存在）并做完整性检查；失败时删掉写了一半的。
@@ -1869,6 +1880,7 @@ mod version_tests {
                  ALTER TABLE location DROP COLUMN key_id;
                  ALTER TABLE location DROP COLUMN key_file_seq;
                  ALTER TABLE location DROP COLUMN key_file_master;
+                 ALTER TABLE location DROP COLUMN settled_key;
                  ALTER TABLE object ADD COLUMN key_id TEXT;
                  DROP TABLE gc_queue;
                  CREATE TABLE gc_queue(object_id BLOB NOT NULL, location_id BLOB NOT NULL,

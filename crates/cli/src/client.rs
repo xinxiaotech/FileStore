@@ -113,12 +113,14 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             c @ (MaintainCommand::Check { wait }
             | MaintainCommand::Reconcile { wait }
             | MaintainCommand::Reclaim { wait }
+            | MaintainCommand::Rewrite { wait }
             | MaintainCommand::Compact { wait }),
         ) => {
             let name = match c {
                 MaintainCommand::Check { .. } => "check",
                 MaintainCommand::Reconcile { .. } => "reconcile",
                 MaintainCommand::Compact { .. } => "compact",
+                MaintainCommand::Rewrite { .. } => "rewrite",
                 _ => "reclaim",
             };
             let mut v = vec!["maintain".to_string(), name.into()];
@@ -152,14 +154,33 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             }
             v
         }
-        Command::Metadata(MetadataCommand::Backup { dest }) => {
+        Command::Metadata(MetadataCommand::Backup { dest, plain }) => {
             let dest = std::path::absolute(dest).map_err(|e| format!("{}：{e}", dest.display()))?;
-            vec![
-                "metadata".into(),
-                "backup".into(),
-                "--".into(),
-                dest.display().to_string(),
-            ]
+            let mut v = vec!["metadata".to_string(), "backup".into()];
+            if *plain {
+                v.push("--plain".into());
+            }
+            v.extend(["--".into(), dest.display().to_string()]);
+            v
+        }
+        Command::Location(LocationCommand::Encrypt { name, to }) => {
+            let to = match to {
+                EncryptTo::On => "on",
+                EncryptTo::Off => "off",
+                EncryptTo::Renew => "renew",
+            };
+            ["location", "encrypt", "--", name, to]
+                .map(String::from)
+                .to_vec()
+        }
+        // 主密钥经标准输入传过去，不放在参数里。
+        Command::Key(KeyCommand::Import { .. }) => vec!["key".into(), "import".into()],
+        Command::Key(KeyCommand::Change { leaked }) => {
+            let mut v = vec!["key".to_string(), "change".into()];
+            if *leaked {
+                v.push("--leaked".into());
+            }
+            v
         }
         Command::Metadata(MetadataCommand::Snapshots) => {
             vec!["metadata".into(), "snapshots".into()]
@@ -188,6 +209,8 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
     let open = |p: &PathBuf| std::fs::File::open(p).map_err(|x| format!("{}：{x}", p.display()));
     let mut local_file;
     let mut stdin_handle;
+    let backup;
+    let mut backup_bytes: &[u8];
     let stdin: Option<&mut dyn Read> = match command {
         Command::File(files::FileCommand::Put { file, .. })
         | Command::Blob(BlobCommand::Write { file, .. }) => match file {
@@ -200,6 +223,11 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
                 Some(&mut stdin_handle)
             }
         },
+        Command::Key(KeyCommand::Import { file }) => {
+            backup = crate::key_cmd::read_backup(file.as_deref())?;
+            backup_bytes = backup.as_bytes();
+            Some(&mut backup_bytes)
+        }
         _ => None,
     };
     let mut out_file;

@@ -13,6 +13,7 @@ mod cipher;
 pub(crate) mod copy;
 pub(crate) mod file;
 pub(crate) mod store;
+pub(crate) mod stream;
 mod written;
 
 use std::collections::{BTreeSet, HashMap};
@@ -27,7 +28,9 @@ pub(crate) use cipher::ALGORITHM;
 pub use cipher::{KeyId, NotAuthentic, Secret};
 pub use copy::{COPY_OVERHEAD, DataKey};
 pub use store::write_private_file;
-pub use written::{GROUPS, KEY_GROUPS, Mistyped, file_text, group_matches, groups, parse, text};
+pub use written::{
+    GROUP_LEN, GROUPS, KEY_GROUPS, Mistyped, file_text, group_matches, groups, parse, text,
+};
 
 use crate::data::DataError;
 use crate::meta::Meta;

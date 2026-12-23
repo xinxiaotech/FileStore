@@ -191,6 +191,7 @@ impl DataLayer {
                 "INSERT INTO replica(object_id, location_id, key_id) VALUES(?1, ?2, ?3)",
                 file,
             )?;
+            super::rewrite::unsettle(&tx, loc)?;
             tx.commit()?;
             Ok(true)
         })?;

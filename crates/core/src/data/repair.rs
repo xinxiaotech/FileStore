@@ -314,6 +314,10 @@ impl DataLayer {
                 params![f.object.0.as_slice(), f.loc.0.as_slice()],
             )?)
         })?;
+        if n > 0 {
+            // 隔离着的时候没有重写。
+            self.meta.with(|c| super::rewrite::unsettle(c, f.loc))?;
+        }
         self.replicas_changed(f.object);
         Ok(n > 0)
     }

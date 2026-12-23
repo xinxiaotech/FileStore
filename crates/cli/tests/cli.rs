@@ -2391,7 +2391,7 @@ fn a_new_metadata_database_and_its_copies_are_private() {
     ok(&db, &["metadata", "snapshot"], None);
     let find = Command::new("find")
         .arg(&disk)
-        .args(["-type", "f", "-size", "+4k"])
+        .args(["-path", "*metadata/fs-*", "-type", "f"])
         .output()
         .unwrap();
     let found = String::from_utf8(find.stdout).unwrap();

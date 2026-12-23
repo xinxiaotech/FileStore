@@ -32,6 +32,14 @@ fn report_json(r: &SnapshotReport) -> String {
             "written",
             json::array(r.written.iter().map(|n| json::string(n)).collect()),
         ),
+        (
+            "unchanged",
+            json::array(r.unchanged.iter().map(|n| json::string(n)).collect()),
+        ),
+        (
+            "recent",
+            json::array(r.recent.iter().map(|n| json::string(n)).collect()),
+        ),
         ("skipped", reasons(&r.skipped)),
         ("failed", reasons(&r.failed)),
         ("pruned", r.pruned.to_string()),

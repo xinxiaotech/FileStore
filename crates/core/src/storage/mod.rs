@@ -67,6 +67,12 @@ pub trait Driver: Send + Sync {
         config
     }
 
+    /// 它的存储位置都在网络上（驱动自己声明的）：添加时默认加密。看某个存储位置在不在，用
+    /// [`ObjectStore::network`]。
+    fn network(&self) -> bool {
+        false
+    }
+
     /// 打开、关掉一个实例的代价大（要启动一个进程）：定期探测时一直开着，不每次重新打开。
     fn keep_open(&self) -> bool {
         false

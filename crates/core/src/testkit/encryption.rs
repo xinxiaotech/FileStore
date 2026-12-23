@@ -14,6 +14,8 @@ use crate::meta::Meta;
 use crate::placement::{
     DesiredState, FixedPolicy, MinCopies, Policy, ReplicaRequirementClause, Selector,
 };
+use crate::snapshot::{self, Form, RecoverError, SnapshotName, Source, Unlock};
+use crate::storage::local::LocalStore;
 use crate::storage::{Config, LocationId, builtin_drivers};
 
 /// 写进去的内容里都有的一段：在存储位置上不该找得到。
@@ -204,6 +206,15 @@ impl World {
             "{r:?}"
         );
     }
+}
+
+/// 从这些目录恢复用的来源。
+fn sources(dirs: &[PathBuf]) -> Vec<Source> {
+    let open = |d: &PathBuf| Source {
+        label: d.display().to_string(),
+        store: Arc::new(LocalStore::read_only(d).unwrap()),
+    };
+    dirs.iter().map(open).collect()
 }
 
 /// 确认备份，返回主密钥。
@@ -616,4 +627,278 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
     w.assert_reads(&all);
     w.assert_check_is_clean();
+}
+
+/// 只剩主密钥的备份和一块存着数据的盘：在一台新机器上恢复，全部读得到。
+#[test]
+fn a_new_machine_recovers_from_one_location_and_the_master_key_alone() {
+    let mut w = World::new(1);
+    let master = w.master();
+    w.add("a", true);
+    let mut all: Vec<_> = (0..3).map(|i| w.write(i, 9000)).collect();
+    let r = snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+    assert_eq!(SnapshotName::parse(&r.name).unwrap().form, Form::Encrypted);
+    w.stop();
+    let (a, fresh) = (w.location_dir("a"), w.dir.path().join("fresh-config"));
+    std::fs::remove_dir_all(&w.config).unwrap();
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", w.db().display()));
+    }
+    let from = || sources(std::slice::from_ref(&a));
+    let recover = |given: Vec<Secret>| {
+        let unlock = Unlock {
+            dir: Some(fresh.clone()),
+            given,
+        };
+        snapshot::recover(&from(), None, None, &w.db(), &unlock)
+    };
+    // 没有给、给错了：说得清要哪一把，什么也不留下。
+    let e = recover(vec![]).unwrap_err();
+    assert_eq!(
+        matches!(&e, RecoverError::NeedsMaster(id, _) if *id == master.master_id()),
+        true,
+        "{e}"
+    );
+    let e = recover(vec![Secret::random()]).unwrap_err();
+    assert!(e.to_string().contains("不是这一把"), "{e}");
+    assert!(!w.db().exists() && !fresh.exists());
+    recover(vec![master.clone()]).unwrap();
+    w.config = fresh;
+    w.start();
+    assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
+    w.assert_reads(&all);
+    let r = w.r().layer.check().unwrap();
+    assert!(r.lost.is_empty() && r.missing.is_empty(), "{r:?}");
+    all.push(w.write(8, 5000));
+    w.start();
+    w.assert_reads(&all);
+    assert!(!found_in(&w.location_dir("a"), PLAINTEXT));
+}
+
+/// 名字在快照里：一启用加密，哪里的快照都加密，以前没有加密的换掉；换完之前一直有一份能用的。
+#[test]
+fn once_one_location_is_encrypted_no_location_keeps_a_readable_snapshot() {
+    let mut w = World::new(1);
+    w.add("a", false);
+    w.add("b", false);
+    let take = |w: &World| snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+    let names = |w: &World, at: &str| -> Vec<SnapshotName> {
+        files(&w.location_dir(at).join("metadata"))
+            .iter()
+            .filter_map(|f| SnapshotName::parse(f.file_name()?.to_str()?))
+            .collect()
+    };
+    let secret_name = b"a-very-secret-file-name";
+    w.r()
+        .meta
+        .with(|c| {
+            Ok(c.execute(
+                "INSERT INTO dentry(parent, name, ino, pos) VALUES(1, ?1, 2, 1)",
+                [std::str::from_utf8(secret_name).unwrap()],
+            )?)
+        })
+        .unwrap();
+    // 以前的版本取的，原样的。
+    w.r()
+        .meta
+        .snapshot_to(&w.dir.path().join("old.db"))
+        .unwrap();
+    let bytes = std::fs::read(w.dir.path().join("old.db")).unwrap();
+    let old = SnapshotName {
+        fs_id: w.r().meta.fs_id().unwrap(),
+        seq: 1,
+        at_ms: 5,
+        size: bytes.len() as u64,
+        crc: crc32fast::hash(&bytes),
+        form: Form::Plain,
+    };
+    for at in ["a", "b"] {
+        std::fs::create_dir_all(w.location_dir(at).join("metadata")).unwrap();
+        std::fs::write(
+            w.location_dir(at).join("metadata").join(old.format()),
+            &bytes,
+        )
+        .unwrap();
+    }
+    crate::snapshot::raise_seq(&w.r().meta, 1).unwrap();
+    assert!(found_in(&w.location_dir("b"), secret_name));
+    // 没有加密时压缩着放；没有改动就不再放。
+    let r = take(&w);
+    assert_eq!(r.written.len(), 2);
+    assert_eq!(names(&w, "a").len(), 2);
+    let r = take(&w);
+    assert!(
+        r.written.is_empty() && r.unchanged.len() == 2 && r.ok(),
+        "{r:?}"
+    );
+    w.r().layer.check().unwrap();
+    assert_eq!(take(&w).unchanged.len(), 2, "检查不算改动");
+
+    w.master();
+    encryption::set_encrypted(&w.r().layer, "a", true).unwrap();
+    assert_eq!(
+        snapshot::next_at(&w.r().meta).unwrap(),
+        Some(0),
+        "马上再做一次"
+    );
+    // b 这次写不进去：旧的留着。
+    let b = w.location_dir("b").join("metadata");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| std::fs::set_permissions(&b, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let r = take(&w);
+        // 以管理员身份运行时权限拦不住。
+        if !r.failed.is_empty() {
+            assert_eq!(names(&w, "b").len(), 2);
+        }
+        mode(0o700);
+    }
+    take(&w);
+    for at in ["a", "b"] {
+        let left = names(&w, at);
+        assert!(
+            !left.is_empty() && left.iter().all(|n| n.form == Form::Encrypted),
+            "{at}：{left:?}"
+        );
+        assert!(!found_in(&w.location_dir(at), secret_name));
+    }
+    // 没有主密钥时一份也不放，更不会放没有加密的。
+    w.stop();
+    let away = w.dir.path().join("config-away");
+    std::fs::rename(&w.config, &away).unwrap();
+    w.start();
+    w.r().meta.put_param("test", Some("changed")).unwrap();
+    let e = snapshot::take(&w.r().layer, &mut |_, _| true).unwrap_err();
+    assert!(e.to_string().contains("主密钥"), "{e}");
+    assert!(names(&w, "b").iter().all(|n| n.form == Form::Encrypted));
+}
+
+/// 备份默认加密，可以选不加密；恢复要主密钥。
+#[test]
+fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
+    let mut w = World::new(1);
+    let at = |n: &str| w.dir.path().join(n);
+    assert!(!snapshot::backup(&w.r().meta, &at("before.db"), false).unwrap());
+    Meta::verify(&at("before.db")).unwrap();
+    let master = w.master();
+    w.add("a", true);
+    let all = vec![w.write(1, 5000)];
+    let at = |n: &str| w.dir.path().join(n);
+    assert!(snapshot::backup(&w.r().meta, &at("sealed"), false).unwrap());
+    assert!(!snapshot::backup(&w.r().meta, &at("plain.db"), true).unwrap());
+    assert!(snapshot::backup(&w.r().meta, &at("sealed"), false).is_err());
+    Meta::verify(&at("plain.db")).unwrap();
+    assert!(snapshot::is_encrypted_backup(&at("sealed")).unwrap());
+    let none = Unlock::default();
+    let mine = Unlock {
+        dir: Some(at("other-config")),
+        given: vec![master],
+    };
+    let e = snapshot::restore_backup(&at("sealed"), &at("r.db"), &none).unwrap_err();
+    assert!(matches!(e, RecoverError::NeedsMaster(..)), "{e}");
+    snapshot::verify_backup(&at("sealed"), &at("sealed"), &mine).unwrap();
+    // 改过一个字节就不能用。
+    let mut bytes = std::fs::read(at("sealed")).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 1;
+    std::fs::write(at("bad"), bytes).unwrap();
+    let e = snapshot::verify_backup(&at("bad"), &at("bad"), &mine).unwrap_err();
+    assert!(matches!(e, RecoverError::Other(_)), "{e}");
+    snapshot::restore_backup(&at("sealed"), &w.dir.path().join("fs2.db"), &mine).unwrap();
+    w.stop();
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", w.db().display()));
+    }
+    std::fs::rename(w.dir.path().join("fs2.db"), w.db()).unwrap();
+    w.config = w.dir.path().join("other-config");
+    w.start();
+    w.assert_reads(&all);
+}
+
+/// 主密钥可能泄露了：全部换掉，旧的主密钥之后什么也打不开；离线的上线之后接着换完。
+#[test]
+fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
+    let mut w = World::new(2);
+    let leaked = w.master();
+    w.add("a", true);
+    w.add("b", true);
+    w.add("c", false);
+    let mut all: Vec<_> = (0..3).map(|i| w.write(i, 9000)).collect();
+    let take = |w: &World| snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+    take(&w);
+    w.stop();
+    let (b, away) = (w.location_dir("b"), w.dir.path().join("away"));
+    std::fs::rename(&b, &away).unwrap();
+    w.start();
+    let next = keys::prepare_master(&w.r().meta, true).unwrap();
+    let fresh = confirm(&w.r().meta, next);
+    encryption::change_master(&w.r().layer, true).unwrap();
+    let finish = |w: &World| {
+        encryption::upkeep(&w.r().layer);
+        w.rewrite();
+        w.reclaim();
+        take(w);
+        encryption::upkeep(&w.r().layer);
+        encryption::upkeep(&w.r().layer);
+    };
+    finish(&w);
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert_eq!(s.leak.unwrap().snapshots_left, ["b"]);
+    all.push(w.write(9, 5000));
+    w.assert_reads(&all);
+    w.stop();
+    std::fs::rename(&away, &b).unwrap();
+    w.start();
+    assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
+    finish(&w);
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert_eq!(s.leak, None, "{s:?}");
+    assert_eq!(s.master.current.unwrap().id, next);
+    assert!(s.master.pending.is_none());
+    w.start();
+    w.assert_reads(&all);
+    w.assert_check_is_clean();
+    let stored = w.r().meta.stored_masters().unwrap();
+    assert_eq!(stored.iter().map(|m| m.id).collect::<Vec<_>>(), [next]);
+    // 旧的编号在哪里都没有了，也没有一份快照能用它打开。
+    let old = leaked.master_id().to_string();
+    for at in ["a", "b", "c"] {
+        assert!(!found_in(&w.location_dir(at), old.as_bytes()), "{at}");
+        let from = sources(&[w.location_dir(at)]);
+        let target = w.dir.path().join(format!("{at}.db"));
+        let with = |s: &Secret| Unlock {
+            dir: None,
+            given: vec![s.clone()],
+        };
+        let e = snapshot::recover(&from, None, None, &target, &with(&leaked)).unwrap_err();
+        assert!(matches!(e, RecoverError::NeedsMaster(..)), "{at}：{e}");
+        snapshot::recover(&from, None, None, &target, &with(&fresh)).unwrap();
+    }
+}
+
+/// 平常地换主密钥之后，只有新的那把，也打得开以前用旧的锁着的快照。
+#[test]
+fn an_older_snapshot_opens_with_the_newer_master_key() {
+    let mut w = World::new(1);
+    w.master();
+    w.add("a", true);
+    w.add("plain", false);
+    w.write(1, 5000);
+    let first = snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+    let next = keys::prepare_master(&w.r().meta, false).unwrap();
+    let new = confirm(&w.r().meta, next);
+    encryption::change_master(&w.r().layer, false).unwrap();
+    snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+    // 有密钥文件的存储位置，和只有快照的。
+    for at in ["a", "plain"] {
+        let target = w.dir.path().join(format!("{at}.db"));
+        let unlock = Unlock {
+            dir: None,
+            given: vec![new.clone()],
+        };
+        let from = sources(&[w.location_dir(at)]);
+        snapshot::recover(&from, None, Some(&first.name), &target, &unlock).unwrap();
+    }
 }

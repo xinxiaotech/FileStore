@@ -95,14 +95,43 @@ impl DataLayer {
             if !used {
                 return Ok(false);
             }
+            if settled(c, loc)? {
+                return Ok(false);
+            }
             let key = crate::keys::write_key(c, loc)?;
-            Ok(c.query_row(
+            let stale: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM replica WHERE location_id=?1 AND key_id<>?2
                                   AND quarantined_at IS NULL)",
                 params![loc.0.as_slice(), key.0.as_slice()],
                 |r| r.get(0),
-            )?)
+            )?;
+            if !stale {
+                // 换之前登记、还没有提交的写入，写成之后还是旧的方式：它们结束之前不能记成换完了。
+                c.execute(
+                    "UPDATE location SET settled_key=key_id
+                     WHERE location_id=?1 AND key_id=?2
+                       AND NOT EXISTS (SELECT 1 FROM gc_queue
+                                       WHERE location_id=?1 AND key_id<>?2 AND lease=1)",
+                    params![loc.0.as_slice(), key.0.as_slice()],
+                )?;
+            }
+            Ok(stale)
         })
+    }
+
+    /// 各存储位置现在写入用的密钥：换了没有，靠它看。
+    pub(crate) fn write_keys(&self) -> Vec<(LocationId, KeyId)> {
+        let keys = self.meta.with(|c| {
+            let mut st = c.prepare_cached("SELECT location_id, key_id FROM location ORDER BY 1")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, key_at(r, 1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (loc, key) = r?;
+                out.push((LocationId(to16(loc)?), key));
+            }
+            Ok(out)
+        });
+        keys.unwrap_or_default()
     }
 
     /// 把各存储位置上还是旧方式的副本重写一遍；放不下、不能写的存储位置先跳过，说明原因。每重写一份
@@ -361,11 +390,32 @@ impl DataLayer {
     }
 }
 
+/// 这里的副本都已经是现在的方式（看过一遍，记在 `settled_key` 里）：副本很多时不用每次都数。
+fn settled(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
+    Ok(c.query_row(
+        "SELECT COALESCE((SELECT settled_key = key_id FROM location WHERE location_id=?1), 0)",
+        [loc.0.as_slice()],
+        |r| r.get(0),
+    )?)
+}
+
+/// 记下了一份可能不是现在的方式的副本：要重新看过。
+pub(super) fn unsettle(c: &rusqlite::Connection, loc: LocationId) -> Result<(), DataError> {
+    c.execute(
+        "UPDATE location SET settled_key=NULL WHERE location_id=?1 AND settled_key IS NOT NULL",
+        [loc.0.as_slice()],
+    )?;
+    Ok(())
+}
+
 /// 一个存储位置上还没有换成现在的方式的算数的副本：份数、字节数。
 pub(crate) fn stale_copies(
     c: &rusqlite::Connection,
     loc: LocationId,
 ) -> Result<(u64, u64), DataError> {
+    if settled(c, loc)? {
+        return Ok((0, 0));
+    }
     let key = crate::keys::write_key(c, loc)?;
     Ok(c.query_row(
         "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)

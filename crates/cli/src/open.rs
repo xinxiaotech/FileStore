@@ -64,7 +64,12 @@ pub(crate) fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Me
         }
         return Err(format!("{} 不存在，先用 fs create 创建", path.display()));
     }
-    Ok(Arc::new(Meta::open(path).map_err(|e| e.to_string())?))
+    let meta = Meta::open(path).map_err(|e| e.to_string())?;
+    // 找不到本机配置目录时照样能用，只是用不了加密。
+    if let Ok(dir) = crate::key_cmd::dir() {
+        meta.keep_master_keys_in(dir);
+    }
+    Ok(Arc::new(meta))
 }
 
 pub(crate) struct Opened {

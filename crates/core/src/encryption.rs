@@ -185,6 +185,8 @@ pub fn set_encrypted(layer: &DataLayer, name: &str, on: bool) -> Result<bool, Ke
         let (r, store) = attached(layer, name)?;
         room_for_overhead(layer, store.as_ref(), name)?;
         turn_on(meta, r.id, store.as_ref())?;
+        // 各处没有加密的快照尽快换掉：里面有全部文件名。
+        meta.with(|c| crate::snapshot::ask_soon(c))?;
     } else {
         let _turn = meta.keys.turn(r.id)?;
         meta.with(|c| {
@@ -321,6 +323,7 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<Vec<String>, Key
         };
         // 要接着做什么和换主密钥记在同一个事务里：不会只有一半。
         file::relock_to(meta, next.id, note)?;
+        meta.with(|c| crate::snapshot::ask_soon(c))?;
     }
     upkeep(layer);
     Ok(behind(meta)?)
@@ -478,6 +481,21 @@ fn snapshots_left(meta: &Meta, l: &Leak) -> Result<Vec<String>, DataError> {
         .collect())
 }
 
+/// 这个存储位置上的旧快照都换掉了（或者驱动没有快照区）。
+pub(crate) fn note_snapshots_clean(meta: &Meta, loc: LocationId) -> Result<(), DataError> {
+    if let Some(mut l) = leak(meta)?
+        && l.clean.insert(loc)
+    {
+        meta.put_param(LEAK_KEY, Some(&l.encode()))?;
+    }
+    Ok(())
+}
+
+/// 怀疑主密钥泄露之后，这个存储位置上的旧快照还没有全部换掉。
+pub(crate) fn replacing_snapshots(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
+    Ok(leak(meta)?.is_some_and(|l| !l.clean.contains(&loc)))
+}
+
 /// 各存储位置都更新过之后，这台机器上不再留旧主密钥（锁着的还在元数据库里，打得开旧快照）。
 fn drop_old_masters_here(meta: &Meta) -> Result<(), KeyError> {
     if leak(meta)?.is_some() || !behind(meta)?.is_empty() {
@@ -562,7 +580,8 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
     })?;
     let mut locations = Vec::new();
     for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
-        let (left, old) = meta.with(|c| {
+        // 数的时候别的操作照常。
+        let (left, old) = meta.read(|c| {
             let k = keys::data_keys(c, r.id)?;
             let left = match k.is_empty() {
                 // 从来没有加密过的不用数。
@@ -598,6 +617,12 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
         snapshots_encrypted: meta.with(|c| keys::in_use(c))?,
         leak,
     })
+}
+
+/// 一个存储位置（按名字）的加密现在怎样。
+pub fn status_of(layer: &DataLayer, name: &str) -> Result<Option<LocationEncryption>, DataError> {
+    let s = status(layer.meta())?;
+    Ok(s.locations.into_iter().find(|l| l.name == name))
 }
 
 /// 当前主密钥给人看的样子（还没有用过加密时没有）。

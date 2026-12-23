@@ -184,6 +184,7 @@ impl DataLayer {
                 ],
             )?;
             if n > 0 {
+                super::rewrite::unsettle(&tx, loc)?;
                 tx.execute(
                     "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     key,

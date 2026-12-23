@@ -1322,9 +1322,15 @@ impl DataLayer {
         if targets.at_once.len() > 1 {
             let needed = needed_write_targets(&policy, &view, &self.background.busy());
             if needed.at_once.len() < targets.at_once.len() {
+                // 加密的各份写的时候另有一份加密之后的。
+                let encrypted = targets.at_once.iter().filter(|t| {
+                    let l = view.iter().find(|l| l.id == t.location);
+                    l.is_some_and(|l| l.overhead > 0)
+                });
+                let held = data.len() * (1 + encrypted.count());
                 reservation = self
                     .background
-                    .reserve(data.len() as u64, self.options.max_background_write_bytes);
+                    .reserve(held as u64, self.options.max_background_write_bytes);
                 if reservation.is_none() {
                     targets = needed;
                 }

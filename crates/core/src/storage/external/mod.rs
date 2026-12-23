@@ -141,6 +141,10 @@ impl Driver for ExternalDriver {
     fn keep_open(&self) -> bool {
         true
     }
+
+    fn network(&self) -> bool {
+        self.manifest.network
+    }
 }
 
 /// 一个装着的外部驱动现在怎样。

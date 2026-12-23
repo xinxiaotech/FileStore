@@ -114,6 +114,9 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         ) => false,
         Command::Blob(_) => true,
         Command::Location(LocationCommand::Remove { dry_run, .. }) => !dry_run,
+        // 要用接入着的存储位置。
+        Command::Location(LocationCommand::Encrypt { .. })
+        | Command::Key(KeyCommand::Import { .. } | KeyCommand::Change { .. }) => true,
         // 往存储位置里写临时数据。
         Command::Location(LocationCommand::SpeedTest { last, .. }) => !last,
         // 解除恢复保护只改一个设置，运行中的常驻进程每次都重新读它。
@@ -628,6 +631,7 @@ pub(crate) fn start_daemon(
                         c @ (MaintainCommand::Check { wait }
                         | MaintainCommand::Reconcile { wait }
                         | MaintainCommand::Reclaim { wait }
+                        | MaintainCommand::Rewrite { wait }
                         | MaintainCommand::Compact { wait }),
                     ) => {
                         use filestore_core::tasks::Kind;
@@ -635,6 +639,7 @@ pub(crate) fn start_daemon(
                             MaintainCommand::Check { .. } => Kind::Check,
                             MaintainCommand::Reconcile { .. } => Kind::Reconcile,
                             MaintainCommand::Compact { .. } => Kind::Compact,
+                            MaintainCommand::Rewrite { .. } => Kind::Rewrite,
                             _ => Kind::Reclaim,
                         };
                         crate::commands::run_in_daemon(
@@ -687,8 +692,19 @@ pub(crate) fn start_daemon(
                         )
                     }
                     // 目标路径已经由命令行那一侧换成绝对路径。
-                    Command::Metadata(MetadataCommand::Backup { dest }) => {
-                        crate::commands::backup(&meta, &dest, io.out)
+                    Command::Metadata(MetadataCommand::Backup { dest, plain }) => {
+                        crate::commands::backup(&meta, &dest, plain, io.out)
+                    }
+                    Command::Location(LocationCommand::Encrypt { name, to }) => {
+                        // 可能刚添加，下一次探测还没到：先接入。
+                        live.attach_added(&layer, &drivers);
+                        live.invalidate();
+                        let r = crate::key_cmd::encrypt(&layer, &name, to, io.out);
+                        live.invalidate();
+                        r
+                    }
+                    Command::Key(c) => {
+                        crate::key_cmd::in_daemon(&meta, &live, &layer, c, io.stdin, io.out)
                     }
                     Command::Metadata(MetadataCommand::Snapshots) => {
                         crate::commands::print_snapshots(Some(&tasks), &layer, &meta, io.out)
@@ -790,6 +806,9 @@ pub(crate) fn start_daemon(
                         Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
                     }
                     Event::Snapshot(r) => Some(r.message()),
+                    Event::Rewritten(r) => {
+                        (r.rewritten + r.damaged + r.failed > 0).then(|| r.message())
+                    }
                     Event::Failed(m) => Some(format!("后台任务出错：{m}")),
                     _ => None,
                 };
