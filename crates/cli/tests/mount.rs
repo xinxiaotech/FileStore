@@ -2684,3 +2684,64 @@ fn attributes_changed_elsewhere_show_up_without_waiting_for_the_cache() {
     }
     unmount(&m, child);
 }
+
+/// 断开的旧挂载里面还挂着别的文件系统：不能连它们一起撤掉，要说明是哪些、怎么办。
+#[test]
+fn a_dead_mount_with_live_mounts_inside_is_left_alone() {
+    const CAP_SYS_ADMIN: u32 = 21;
+    if !fuse_available() || !has_capability(CAP_SYS_ADMIN) {
+        eprintln!("没有 FUSE，或者不能挂载别的文件系统（要以 root 运行），跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let m = dir.path().join("m");
+    std::fs::create_dir(&m).unwrap();
+    create_fs(&db, &[]);
+    let mut child = mount(&db, &m);
+    let inside = m.join("a/b");
+    std::fs::create_dir_all(&inside).unwrap();
+    let st = Command::new("mount")
+        .args(["-t", "tmpfs", "none"])
+        .arg(&inside)
+        .status();
+    assert!(st.unwrap().success());
+    std::fs::write(inside.join("f"), b"still here").unwrap();
+    let mut held = std::fs::File::open(inside.join("f")).unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+
+    let mut again = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .arg("mount")
+            .arg(&m)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("没有挂上就退出", || {
+        again.0.try_wait().unwrap().is_some()
+    });
+    assert!(!again.0.wait().unwrap().success());
+    let mut said = String::new();
+    let stderr = again.0.stderr.take().unwrap();
+    std::io::Read::read_to_string(&mut { stderr }, &mut said).unwrap();
+    assert!(said.contains(inside.to_str().unwrap()), "{said}");
+    let command = format!("umount -l {}", m.display());
+    assert!(said.contains(&command), "{said}");
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(table.contains(inside.to_str().unwrap()), "{table}");
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut held, &mut s).unwrap();
+    assert_eq!(s, "still here");
+
+    // 照说的做，就能再挂上。
+    drop(held);
+    let st = Command::new("umount").arg("-l").arg(&m).status();
+    assert!(st.unwrap().success());
+    let child = mount(&db, &m);
+    assert!(inside.is_dir());
+    unmount(&m, child);
+}
