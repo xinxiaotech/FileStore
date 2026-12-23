@@ -732,6 +732,59 @@ fn another_machine_can_not_switch_encryption_without_a_login() {
     assert!(r.ok(&["key", "status"]).contains("a：加密"));
 }
 
+/// 主密钥和备份都没有了：先说清哪些读不出来，确定了才用新的重新开始；以后找到旧的，导入就能读。
+#[test]
+fn encryption_starts_over_after_the_master_key_is_lost() {
+    let mut r = Rig::new();
+    let first = r.back_up_master(&[]);
+    r.add("a", &["--encrypt"]);
+    r.start();
+    r.put("/old.txt", content(1).as_bytes());
+    r.kill();
+    let lost = files(&r.at("a/object"));
+    let forget = |r: &Rig| std::fs::remove_dir_all(r.at("config")).unwrap();
+    forget(&r);
+
+    // 不经常驻进程。
+    assert!(r.ok(&["key", "status"]).contains("--lost"));
+    r.fails(&["key", "backup"]);
+    let second = r.back_up_master(&["--new"]);
+    let e = r.fails(&["key", "change"]);
+    assert!(e.contains("key import"), "{e}");
+    let e = r.fails(&["key", "change", "--lost"]);
+    assert!(e.contains("a 上 1 份") && e.contains("别处没有"), "{e}");
+    let said = r.ok(&["key", "change", "--lost", "--yes"]);
+    assert!(said.contains("存储位置 a 接入了"), "{said}");
+    r.fails(&["key", "change", "--lost", "--yes"]);
+    r.put("/new.txt", content(2).as_bytes());
+    assert_eq!(r.cat("/new.txt"), content(2));
+    r.fails(&["file", "cat", "/old.txt"]);
+
+    // 又丢了一次，这次从网页上。
+    forget(&r);
+    r.start();
+    let s = r.encryption();
+    assert!(s.contains("\"only_count\":2"), "{s}");
+    let (status, _) = r.http("POST", "/api/encryption/master/prepare", "");
+    assert_eq!(status, 409);
+    let third = r.back_up_on_the_page("?fresh=1");
+    r.post("/api/encryption/master/change?lost=1", "");
+    r.put("/newer.txt", content(3).as_bytes());
+    assert_eq!(r.cat("/newer.txt"), content(3));
+    assert!(lost.iter().all(|f| f.exists()));
+
+    for (key, name, n) in [(&first, "/old.txt", 1), (&second, "/new.txt", 2)] {
+        let form = format!("key={}", key.join("-"));
+        r.post("/api/encryption/master/import", &form);
+        assert_eq!(r.cat(name), content(n));
+    }
+    r.wait_for("都用新的主密钥加密", || {
+        let s = r.encryption();
+        s.contains("\"lost\":null") && s.contains("\"left_count\":0")
+    });
+    r.assert_nothing_leaked(&[&first, &second, &third]);
+}
+
 /// 挂载着读写时启用、换主密钥、停用加密：文件一直对，重新挂载之后也对。
 #[cfg(target_os = "linux")]
 #[test]

@@ -3,7 +3,7 @@
 //! 主密钥只出现在一个回答里：`/api/encryption/master/export`，用户明确要显示或者存成文件时才调用。
 //! 用户输入的主密钥和核对用的几组放在请求体里，不放在地址里：地址会被别的程序记下来。
 
-use filestore_core::encryption::{self, OldBackups, StillOld};
+use filestore_core::encryption::{self, Lost, OldBackups, StillOld};
 use filestore_core::keys::{self, KeyId, MasterInfo};
 use filestore_core::tasks::Kind;
 
@@ -41,6 +41,28 @@ fn old_backups(b: Option<&OldBackups>) -> String {
             ("count", b.count.to_string()),
             ("last_at", b.last_at_ms.to_string()),
             ("last_name", json::string(&b.last_name)),
+        ])
+    })
+}
+
+/// 主密钥不在这台机器上、现在读不出来的有哪些。
+fn lost(l: Option<&Lost>) -> String {
+    l.map_or("null".into(), |l| {
+        let at = l.locations.iter().map(|a| {
+            json::object(&[
+                ("name", json::string(&a.name)),
+                ("count", a.count.to_string()),
+                ("bytes", a.bytes.to_string()),
+            ])
+        });
+        let masters: Vec<String> = l.masters.iter().map(|m| m.short()).collect();
+        json::object(&[
+            ("masters", strings(&masters)),
+            ("locations", json::array(at.collect())),
+            // 其中别处也没有打得开的副本的 object。
+            ("only_count", l.only_count.to_string()),
+            ("only_bytes", l.only_bytes.to_string()),
+            ("backups", old_backups(l.backups.as_ref())),
         ])
     })
 }
@@ -134,6 +156,7 @@ pub(crate) fn status(svc: &Services) -> R {
                 }),
             ),
             ("old_backups", old_backups(s.old_backups.as_ref())),
+            ("lost", lost(s.lost.as_ref())),
             (
                 "rewrite",
                 json::object(&[
@@ -240,16 +263,8 @@ pub(crate) fn confirm(svc: &Services, req: &mut Request) -> R {
     Ok(ok())
 }
 
-/// `POST /api/encryption/master/import`：请求体里的 `key` 是主密钥的备份（各组字符，或者存成的文件的
-/// 内容）。收下之后把没有接入的存储位置再接入一次，返回各个的结果。
-pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
-    need_post(req)?;
-    need_trusted(req)?;
-    refuse_in_query(req, &["key"])?;
-    let form = read_form(req)?;
-    let key = form.iter().find(|(k, _)| k == "key");
-    let key = &key.ok_or_else(|| bad("请求体里缺少 key"))?.1;
-    let id = keys::import_master(&svc.meta, key).map_err(conflict)?;
+/// 没有接入的存储位置都再接入一次：接入了的名字，和没有接入的（名字、原因）。
+fn attach_waiting(svc: &Services) -> (Vec<String>, Vec<String>) {
     let mut attached = Vec::new();
     let mut failed = Vec::new();
     for w in svc.live.waiting().into_iter().filter(|w| !w.attached) {
@@ -265,6 +280,20 @@ pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
         }
     }
     svc.live.invalidate();
+    (attached, failed)
+}
+
+/// `POST /api/encryption/master/import`：请求体里的 `key` 是主密钥的备份（各组字符，或者存成的文件的
+/// 内容）。收下之后把没有接入的存储位置再接入一次，返回各个的结果。
+pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
+    need_post(req)?;
+    need_trusted(req)?;
+    refuse_in_query(req, &["key"])?;
+    let form = read_form(req)?;
+    let key = form.iter().find(|(k, _)| k == "key");
+    let key = &key.ok_or_else(|| bad("请求体里缺少 key"))?.1;
+    let id = keys::import_master(&svc.meta, key).map_err(conflict)?;
+    let (attached, failed) = attach_waiting(svc);
     // 离线期间换过主密钥的，上面的密钥马上更新，不等常驻进程下一次看。出的错它会再试、记进事件。
     let _ = encryption::upkeep(&svc.layer);
     svc.events
@@ -280,16 +309,26 @@ pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
 }
 
 /// `POST /api/encryption/master/change`：换上准备好、确认过备份的新主密钥。`leaked=1` 是怀疑旧的泄露
-/// 了，另外换掉它锁着的一切。返回旧主密钥还有什么用得上：各存储位置上的，和手动备份。
+/// 了，另外换掉它锁着的一切；`lost=1` 是旧的和它的备份都找不回来了，用新的重新开始，没有接入的存储位置再
+/// 接入一次。返回旧主密钥还有什么用得上：各存储位置上的，和手动备份。
 pub(crate) fn change(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
     let leaked = flag(req, "leaked")?;
-    let old = encryption::change_master(&svc.layer, leaked).map_err(conflict)?;
-    svc.events.push(match leaked {
-        true => "换了主密钥，正在换掉旧的锁着的一切".to_string(),
-        false => "换了主密钥".to_string(),
-    });
+    let old = if flag(req, "lost")? {
+        encryption::start_over(&svc.layer).map_err(conflict)?;
+        attach_waiting(svc);
+        svc.events
+            .push("旧的主密钥找不回来了，换了新的重新开始用加密".into());
+        encryption::old_master_use(&svc.meta).map_err(|e| (500, e.to_string()))?
+    } else {
+        let old = encryption::change_master(&svc.layer, leaked).map_err(conflict)?;
+        svc.events.push(match leaked {
+            true => "换了主密钥，正在换掉旧的锁着的一切".to_string(),
+            false => "换了主密钥".to_string(),
+        });
+        old
+    };
     Ok(Response::json(
         200,
         json::object(&[

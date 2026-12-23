@@ -191,10 +191,12 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
         }
         // 主密钥经标准输入传过去，不放在参数里。
         Command::Key(KeyCommand::Import { .. }) => vec!["key".into(), "import".into()],
-        Command::Key(KeyCommand::Change { leaked }) => {
+        Command::Key(KeyCommand::Change { leaked, lost, yes }) => {
             let mut v = vec!["key".to_string(), "change".into()];
-            if *leaked {
-                v.push("--leaked".into());
+            for (on, name) in [(leaked, "--leaked"), (lost, "--lost"), (yes, "--yes")] {
+                if *on {
+                    v.push(name.into());
+                }
             }
             v
         }

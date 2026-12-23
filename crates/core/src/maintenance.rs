@@ -190,7 +190,7 @@ fn mark(st: &mut Wanted, kind: Kind) {
     }
 }
 
-/// 重写副本被用户取消之后，过多久自己接着做。
+/// 重写副本被用户取消之后，或者只剩打不开的，过多久自己再看一次。
 const REWRITE_AFTER_CANCEL: Duration = Duration::from_secs(3600);
 /// 一份也没有重写成（没有空间、旧的有问题）时，过多久再试：等旧的文件回收、检查修复。
 const REWRITE_RETRY: Duration = Duration::from_secs(300);
@@ -674,6 +674,10 @@ fn auto_worker(
                 let rest = match &result {
                     Ok(Ok(Report::Rewrite(r))) if r.cancelled => Some(REWRITE_AFTER_CANCEL),
                     Ok(Ok(Report::Rewrite(r))) if r.rewritten > 0 => None,
+                    // 剩下的只是打不开的，等用户找到主密钥。
+                    Ok(Ok(Report::Rewrite(r))) if r.no_key > 0 && r.damaged + r.failed == 0 => {
+                        Some(REWRITE_AFTER_CANCEL)
+                    }
                     _ => Some(REWRITE_RETRY),
                 };
                 st.rewrite_rest = rest.map(|d| (Instant::now() + d, keys));

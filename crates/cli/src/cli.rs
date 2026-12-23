@@ -120,12 +120,19 @@ pub enum KeyCommand {
         #[arg(long, value_name = "文件")]
         file: Option<PathBuf>,
     },
-    /// 换上 key backup --new 准备好、确认过备份的新主密钥。只重新锁一遍，不动数据
+    /// 换上 key backup --new 准备好、确认过备份的新主密钥。平常只重新锁一遍，不动数据
     Change {
         /// 旧的主密钥可能泄露了：另外给每个加密的存储位置换新的密钥、把已有的数据重写一遍、换掉旧的
         /// 元数据库快照
         #[arg(long)]
         leaked: bool,
+        /// 现在的主密钥和它的备份都找不回来了：用新的重新开始。以前加密的读不出来，但都不删，以后找到旧的
+        /// 主密钥，导入就能读
+        #[arg(long, conflicts_with = "leaked")]
+        lost: bool,
+        /// 看过 --lost 说的有哪些读不出来，确定要重新开始
+        #[arg(long, requires = "lost")]
+        yes: bool,
     },
 }
 

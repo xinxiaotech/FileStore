@@ -51,7 +51,11 @@ fn begin_master(meta: &Meta) -> Result<(KeyId, Secret), KeyError> {
 }
 
 /// 给存储位置做一把新的数据密钥，存好、核对，换成以后写入用的。
-fn use_new_key(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<KeyId, KeyError> {
+pub(crate) fn use_new_key(
+    meta: &Meta,
+    loc: LocationId,
+    store: &dyn ObjectStore,
+) -> Result<KeyId, KeyError> {
     let id = KeyId::random();
     // 读不了它的快照区时先不做密钥：做出来的都留着。
     let before = file::before_new_key(meta, loc, store)?;
@@ -272,17 +276,13 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<OldMasterUse, Ke
         if !current.present {
             return Err(KeyError::NoMaster(current.id));
         }
-        let Some(next) = s.pending.filter(|p| p.confirmed) else {
-            return Err(KeyError::Other(
-                "新的主密钥还没有备份：先显示或者存下它，再输入其中几组确认存好了，才能换上".into(),
-            ));
-        };
+        let next = confirmed(s.pending)?;
         if meta.with(|c| Ok(keys::old_masters(c)?.len()))? >= file::MAX_KEYS {
             return Err(KeyError::Other("换过太多次主密钥了，不能再换".into()));
         }
-        keys::export_master(meta, next.id)?;
+        keys::export_master(meta, next)?;
         // 要接着做什么和换主密钥记在同一个事务里：不会只有一半。
-        file::relock_to(meta, next.id, leaked)?;
+        file::relock_to(meta, next, leaked)?;
         #[cfg(test)]
         step(meta, 3);
         meta.with(|c| crate::snapshot::ask_soon(c))?;
@@ -291,7 +291,147 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<OldMasterUse, Ke
     Ok(old_master_use(meta)?)
 }
 
-/// 旧主密钥的备份还有什么用得上：这些都没有了才能说可以不要了。
+// ---- 主密钥找不回来了 ----
+
+/// 一个存储位置上用打不开的主密钥加密的副本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostAt {
+    pub name: String,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+/// 这台机器上没有的主密钥，和只有它们打得开、现在读不出来的东西。都没有动，找到备份、导入之后就能读。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lost {
+    pub masters: Vec<KeyId>,
+    pub locations: Vec<LostAt>,
+    /// 其中别处也没有打得开的副本的 object：个数，和存下的字节数。
+    pub only_count: u64,
+    pub only_bytes: u64,
+    /// 放弃了的主密钥锁着的手动备份。
+    pub backups: Option<OldBackups>,
+}
+
+/// 见 [`Lost`]；数据密钥都打得开时没有。
+fn lost(meta: &Meta) -> Result<Option<Lost>, DataError> {
+    let (used, current) = meta.with(|c| {
+        let mut st = c.prepare("SELECT DISTINCT locked_by FROM data_key")?;
+        let ids = st.query_map([], |r| keys::key_at(r, 0))?;
+        Ok((
+            ids.collect::<Result<Vec<_>, _>>()?,
+            keys::current_master(c)?,
+        ))
+    })?;
+    let absent = |id: &KeyId| matches!(meta.master(*id), Err(KeyError::NoMaster(_)));
+    let mut out = Lost {
+        masters: used.into_iter().filter(absent).collect(),
+        ..Lost::default()
+    };
+    let gone = meta.with(|c| keys::gone(c))?;
+    let backups = crate::snapshot::encrypted_backups(meta)?;
+    let backups = backups.iter().filter(|b| {
+        gone.contains(&b.master) || Some(b.master) == current && out.masters.contains(&b.master)
+    });
+    out.backups = summed(backups);
+    if !out.masters.is_empty() {
+        let list = |n: usize| vec!["?"; n].join(",");
+        let keys = format!(
+            "SELECT key_id FROM data_key WHERE locked_by IN ({})",
+            list(out.masters.len())
+        );
+        let ids: Vec<&[u8]> = out.masters.iter().map(|m| m.0.as_slice()).collect();
+        // 数的时候别的操作照常。
+        (out.locations, out.only_count, out.only_bytes) = meta.read(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT l.name, COUNT(*), COALESCE(SUM(o.stored_size), 0)
+                 FROM replica r JOIN location l USING(location_id) JOIN object o USING(object_id)
+                 WHERE r.quarantined_at IS NULL AND r.key_id IN ({keys})
+                 GROUP BY r.location_id ORDER BY l.created_at, l.name"
+            ))?;
+            let at = st.query_map(rusqlite::params_from_iter(&ids), |r| {
+                Ok(LostAt {
+                    name: r.get(0)?,
+                    count: r.get::<_, i64>(1)? as u64,
+                    bytes: r.get::<_, i64>(2)? as u64,
+                })
+            })?;
+            let at = at.collect::<Result<Vec<_>, _>>()?;
+            let twice = ids.iter().chain(&ids);
+            let only: (i64, i64) = c.query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)
+                     FROM (SELECT DISTINCT object_id FROM replica
+                           WHERE quarantined_at IS NULL AND key_id IN ({keys})) x
+                     JOIN object o USING(object_id)
+                     WHERE NOT EXISTS (SELECT 1 FROM replica r WHERE r.object_id=x.object_id
+                                         AND r.quarantined_at IS NULL AND r.key_id NOT IN ({keys}))"
+                ),
+                rusqlite::params_from_iter(twice),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((at, only.0 as u64, only.1 as u64))
+        })?;
+    }
+    // 没有什么用着它们的，不用说。
+    let any = !out.locations.is_empty() || out.backups.is_some();
+    Ok(any.then_some(out))
+}
+
+/// 当前的主密钥和它的备份都找不回来了：换成准备好、确认过备份的新主密钥，重新开始用加密。现在想用而没有的
+/// 主密钥都放弃，不再为它们等着；它们锁着的一个也不删，以后找到了，导入就能读。没有换数据密钥的
+/// 加密的存储位置，接入时换。
+pub fn start_over(layer: &DataLayer) -> Result<(), KeyError> {
+    let meta = layer.meta();
+    {
+        let _one = meta.keys.change.lock().unwrap();
+        let s = keys::master_status(meta)?;
+        let Some(current) = s.current else {
+            return Err(KeyError::Other("还没有用过加密，没有丢掉的主密钥".into()));
+        };
+        if current.present {
+            return Err(KeyError::Other(format!(
+                "主密钥（编号 {}）在这台机器上，没有丢：想换一把就平常地换",
+                current.id.short()
+            )));
+        }
+        let next = confirmed(s.pending)?;
+        keys::export_master(meta, next)?;
+        meta.with(|c| {
+            let tx = c.transaction()?;
+            for id in s.wanted.iter().chain([&current.id]) {
+                // 元数据库里锁着它的，打开锁着它的那把就有了：留着。
+                let known: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM master_key WHERE key_id=?1)",
+                    [id.0.as_slice()],
+                    |r| r.get(0),
+                )?;
+                if *id == current.id || !known {
+                    let it = LockedKey::given_up(*id, current.created_at_ms);
+                    keys::put_old_master(&tx, &it)?;
+                }
+            }
+            keys::put_current_master(&tx, next, now_ms())?;
+            crate::snapshot::ask_soon(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+    upkeep(layer);
+    Ok(())
+}
+
+/// 等着换上的主密钥，备份确认过的。
+fn confirmed(pending: Option<MasterInfo>) -> Result<KeyId, KeyError> {
+    let ready = pending.filter(|p| p.confirmed).map(|p| p.id);
+    ready.ok_or_else(|| {
+        KeyError::Other(
+            "新的主密钥还没有备份：先显示或者存下它，再输入其中几组确认存好了，才能换上".into(),
+        )
+    })
+}
+
+/// 旧主密钥的备份还有什么用得上：这些都没有了才能说可以不要了。放弃了的不算在里面，见 [`Lost`]。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OldMasterUse {
     /// 存储位置（名字）和上面的什么。
@@ -344,25 +484,38 @@ pub struct OldBackups {
     pub last_name: String,
 }
 
+fn summed<'a>(
+    backups: impl Iterator<Item = &'a crate::snapshot::EncryptedBackups>,
+) -> Option<OldBackups> {
+    let all: Vec<_> = backups.collect();
+    all.iter().max_by_key(|b| b.at_ms).map(|last| OldBackups {
+        count: all.iter().map(|b| b.count).sum(),
+        last_at_ms: last.at_ms,
+        last_name: last.name.clone(),
+    })
+}
+
 /// 旧主密钥还有什么用得上；没有换过主密钥时没有。
 pub fn old_master_use(meta: &Meta) -> Result<OldMasterUse, DataError> {
     let records = crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))?;
     let snapshots = crate::snapshot::all_placed(meta)?;
     let backups = crate::snapshot::encrypted_backups(meta)?;
     let taking = crate::snapshot::taking_with(meta)?;
-    let (current, behind, unchecked, any_old) = meta.with(|c| {
+    let (current, behind, unchecked, any_old, gone) = meta.with(|c| {
         let current = keys::current_master(c)?;
         Ok((
             current,
             current.map_or(Ok(Vec::new()), |m| file::locations_behind(c, m))?,
             crate::unchecked::all_in(c)?,
             !keys::old_masters(c)?.is_empty(),
+            keys::gone(c)?,
         ))
     })?;
     let Some(current) = current.filter(|_| any_old) else {
         return Ok(OldMasterUse::default());
     };
-    let taking = taking.is_some_and(|m| m != current);
+    let needed = |m: KeyId| m != current && !gone.contains(&m);
+    let taking = taking.is_some_and(needed);
     let mut out = OldMasterUse::default();
     for r in records {
         let mut why = Vec::new();
@@ -374,9 +527,8 @@ pub fn old_master_use(meta: &Meta) -> Result<OldMasterUse, DataError> {
         let coming = r.desired != DesiredState::Pending
             && !there.is_some_and(|p| p.no_area() || p.master == Some(current));
         // 该删的没有删掉的，不知道是什么锁着的。
-        let old = there.is_some_and(|p| {
-            !p.no_area() && (p.leftover || p.master.is_some_and(|m| m != current))
-        });
+        let old =
+            there.is_some_and(|p| !p.no_area() && (p.leftover || p.master.is_some_and(needed)));
         if old || taking && coming {
             why.push(StillOld::Snapshot);
         }
@@ -387,12 +539,7 @@ pub fn old_master_use(meta: &Meta) -> Result<OldMasterUse, DataError> {
             out.locations.push((r.name, why));
         }
     }
-    let old: Vec<_> = backups.iter().filter(|b| b.master != current).collect();
-    out.backups = old.iter().max_by_key(|b| b.at_ms).map(|last| OldBackups {
-        count: old.iter().map(|b| b.count).sum(),
-        last_at_ms: last.at_ms,
-        last_name: last.name.clone(),
-    });
+    out.backups = summed(backups.iter().filter(|b| needed(b.master)));
     Ok(out)
 }
 
@@ -406,6 +553,14 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
     let Ok(true) = meta.with(|c| Ok(keys::current_master(c)?.is_some())) else {
         return problems;
     };
+    // 放弃了的主密钥又找到了：用它锁着的改用现在的锁。
+    let found = {
+        let _one = meta.keys.change.lock().unwrap();
+        file::relock(meta)
+    };
+    if let Err(e) = found {
+        problems.push(("加密".into(), e.to_string()));
+    }
     for l in layer.location_view().into_iter().filter(|l| l.available()) {
         let (Some(store), Ok(_turn)) = (layer.store_of(l.id), meta.keys.turn(l.id)) else {
             continue;
@@ -421,7 +576,9 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
 }
 
 fn upkeep_one(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<(), KeyError> {
-    let (leaked, stale) = meta.with(|c| {
+    let (renew, stale) = meta.with(|c| {
+        // 跟着主密钥一起放弃了的。
+        let gone = file::write_key_gone(c, loc)?;
         let ask = |sql: &str, p: &[&dyn rusqlite::ToSql]| c.query_row(sql, p, |r| r.get(0));
         let loc = loc.0.as_slice();
         let leaked: bool = ask(
@@ -437,9 +594,9 @@ fn upkeep_one(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<(
                AND EXISTS (SELECT 1 FROM data_key d WHERE d.location_id=?1))",
             &[&loc],
         )?;
-        Ok((leaked, stale))
+        Ok((leaked || gone, stale))
     })?;
-    match (leaked, stale) {
+    match (renew, stale) {
         (true, _) => use_new_key(meta, loc, store).map(drop),
         (_, true) => file::bring_up_to_date(meta, loc, store, None),
         _ => Ok(()),
@@ -492,7 +649,7 @@ pub struct LocationEncryption {
     pub id: LocationId,
     pub name: String,
     pub encrypted: bool,
-    /// 还没有换成现在的方式的副本：份数、字节数。
+    /// 还没有换成现在的方式的副本：份数、字节数。打不开的不算，见 [`Lost`]。
     pub left_count: u64,
     pub left_bytes: u64,
     /// 上面还有什么是旧主密钥锁着的，旧主密钥的备份因此还不能扔。
@@ -534,6 +691,7 @@ pub struct Status {
     pub leak: Option<LeakProgress>,
     /// 换之前做的加密的手动备份，只有旧主密钥打得开。
     pub old_backups: Option<OldBackups>,
+    pub lost: Option<Lost>,
 }
 
 pub fn status(meta: &Meta) -> Result<Status, DataError> {
@@ -543,6 +701,8 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
     };
     let leaked = leaked_at(meta)?;
     let old = old_master_use(meta)?;
+    let lost = lost(meta)?;
+    let unopened: Vec<KeyId> = lost.iter().flat_map(|l| l.masters.clone()).collect();
     let (encrypted_snapshots, unchecked) =
         meta.with(|c| Ok((keys::in_use(c)?, crate::unchecked::all_in(c)?)))?;
     let placed = crate::snapshot::all_placed(meta)?;
@@ -550,7 +710,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
     for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
         // 数的时候别的操作照常。
         let (left, leaked, plain_quarantined, leaked_quarantined) = meta.read(|c| {
-            let left = crate::data::rewrite::stale_copies(c, r.id)?;
+            let left = crate::data::rewrite::stale_copies(c, r.id, &unopened)?;
             let old = leaked.is_some() && uses_leaked_key(c, r.id)?;
             let quarantined: i64 = match r.encrypted() {
                 false => 0,
@@ -628,6 +788,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
         snapshots_encrypted: meta.with(|c| keys::in_use(c))?,
         leak,
         old_backups: old.backups,
+        lost,
     })
 }
 

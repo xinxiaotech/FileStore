@@ -269,7 +269,7 @@ fn look(
     names: &[String],
 ) -> Result<Found, KeyError> {
     let files = ours(names, fs_bytes(meta)?, loc);
-    let (seen, unsure, known, have) = meta.with(|c| {
+    let (seen, unsure, known, have, gone) = meta.with(|c| {
         let mut known: Vec<KeyId> = old_masters(c)?.iter().map(|k| k.id).collect();
         known.extend(current_master(c)?);
         Ok((
@@ -277,6 +277,7 @@ fn look(
             unchecked::may_differ(c, loc)?,
             known,
             data_keys(c, loc)?,
+            super::gone(c)?,
         ))
     })?;
     if files.is_empty() && seen == 0 && have.is_empty() {
@@ -296,7 +297,9 @@ fn look(
             Err(why) => why,
         };
         let stranger = matches!(&why, Unreadable::Master(id) if !known.contains(id));
-        if found.good.is_empty() && (unsure || *seq > seen || stranger) {
+        // 用户说过找不回来了：不再为它等着。
+        let gone = matches!(&why, Unreadable::Master(id) if gone.contains(id));
+        if found.good.is_empty() && !gone && (unsure || *seq > seen || stranger) {
             return Err(KeyError::Other(match why {
                 Unreadable::Master(id) => format!(
                     "它的密钥文件 {name} 是主密钥（编号 {}）锁着的，这台机器上没有这一把，不知道里面有没有元数据库没有的密钥：先导入它的备份（key import，或者网页的“加密”页），再上线。文件没有动；确定不要它了就把它挪到别处",
@@ -399,7 +402,7 @@ pub(crate) fn unopened(meta: &Meta, loc: LocationId) -> Result<Vec<String>, Data
 }
 
 /// 接入时核对密钥：看一遍密钥文件（见 [`look`]），再确认写入用的那把打得开、已经在它上面。别的密钥打不开
-/// 不妨碍接入：用着它的副本读的时候说没有密钥，不当成坏了。
+/// 不妨碍接入：用着它的副本读的时候说没有密钥，不当成坏了。写入用的那把跟着主密钥一起放弃了的，换一把新的。
 ///
 /// `writes` 是接入之后会往里写。
 pub(crate) fn check_in(
@@ -422,9 +425,16 @@ pub(crate) fn check_in(
     if write.is_plain() {
         return Ok(());
     }
+    if meta.with(|c| write_key_gone(c, loc))? {
+        // 只读的不写它，读的时候也用不着；占不到的，占着它的正在换。
+        let Some(_turn) = writes.then(|| meta.keys.turn(loc).ok()).flatten() else {
+            return Ok(());
+        };
+        return crate::encryption::use_new_key(meta, loc, store).map(drop);
+    }
     meta.data_key(loc, write).map_err(|e| match e {
         KeyError::NoMaster(_) => KeyError::Other(format!(
-            "{e}。这把主密钥找不回来了的话，先停用这个存储位置的加密再上线：没有加密的副本照样用，用它加密的读不出来"
+            "{e}。备份也找不回来了的话，用它加密的就读不出来了，可以换一把新的主密钥重新开始（key backup --new，再 key change --lost，或者网页的“加密”页）；也可以停用这个存储位置的加密再上线。没有加密的副本照样用"
         )),
         e => e,
     })?;
@@ -444,6 +454,16 @@ pub(crate) fn check_in(
         })?;
     }
     Ok(())
+}
+
+/// 写入用的那把数据密钥是放弃了的主密钥锁着的，再也打不开。
+pub(crate) fn write_key_gone(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
+    let sql = format!(
+        "{} SELECT EXISTS (SELECT 1 FROM location l JOIN data_key d ON d.key_id=l.key_id
+                           JOIN gone ON gone.id=d.locked_by WHERE l.location_id=?1)",
+        super::GONE
+    );
+    Ok(c.query_row(&sql, [loc.0.as_slice()], |r| r.get(0))?)
 }
 
 /// 删掉这个存储位置的全部密钥文件：添加没有成功时撤掉。
@@ -653,9 +673,14 @@ fn relock_what(
         LockedKey::lock(fs, holds, (id, secret, at), (to, &holder))
     };
     let again = |holds, k: &LockedKey| -> Result<LockedKey, KeyError> {
-        let secret = k
-            .open(fs, holds, &meta.master(k.locked_by)?)
-            .map_err(|_| KeyError::Damaged(format!("锁着的密钥（编号 {}）坏了", k.id.short())))?;
+        let master = meta.master(k.locked_by)?;
+        let secret = match k.is_given_up() {
+            // 找回来了。
+            true => master,
+            false => k.open(fs, holds, &master).map_err(|_| {
+                KeyError::Damaged(format!("锁着的密钥（编号 {}）坏了", k.id.short()))
+            })?,
+        };
         Ok(LockedKey {
             leaked: k.leaked,
             ..lock(holds, k.id, &secret, k.created_at_ms)
@@ -676,6 +701,11 @@ fn relock_what(
         let tx = c.transaction()?;
         for (loc, k) in &new_data {
             put_data_key(&tx, *loc, k)?;
+            // 它的密钥文件里还是以前锁的，写了新的才算换好。
+            tx.execute(
+                "UPDATE location SET key_file_master=NULL WHERE location_id=?1",
+                [loc.0.as_slice()],
+            )?;
         }
         for k in &new_old {
             put_old_master(&tx, k)?;
@@ -684,11 +714,11 @@ fn relock_what(
             put_current_master(&tx, to, now_ms())?;
         }
         if leaked {
-            tx.execute("UPDATE data_key SET leaked=1", [])?;
-            tx.execute(
-                "UPDATE master_key SET leaked=1 WHERE key_id<>?1",
-                [to.0.as_slice()],
-            )?;
+            // 没有能重新锁的，泄露了的那把也打不开。
+            for table in ["data_key", "master_key"] {
+                let sql = format!("UPDATE {table} SET leaked=1 WHERE locked_by=?1");
+                tx.execute(&sql, [to.0.as_slice()])?;
+            }
             crate::encryption::begin_leak(&tx)?;
         }
         tx.commit()?;
@@ -818,17 +848,20 @@ pub(crate) fn bring_up_to_date(
     Ok(())
 }
 
-/// 密钥还不是 `current` 锁着的存储位置：上面的密钥文件不是（或者没有），或者元数据库里有一把不是。
+/// 密钥还不是 `current` 锁着的存储位置：上面的密钥文件不是（或者没有），或者元数据库里有一把不是。放弃了的
+/// 主密钥锁着的不算：等不到了。
 pub(crate) fn locations_behind(
     c: &rusqlite::Connection,
     current: KeyId,
 ) -> Result<Vec<LocationId>, DataError> {
-    let mut st = c.prepare(
-        "SELECT location_id FROM location l
+    let mut st = c.prepare(&format!(
+        "{} SELECT location_id FROM location l
          WHERE EXISTS (SELECT 1 FROM data_key d WHERE d.location_id = l.location_id
-                         AND (l.key_file_master IS NOT ?1 OR d.locked_by <> ?1))
+                         AND (l.key_file_master IS NOT ?1
+                              OR d.locked_by <> ?1 AND d.locked_by NOT IN (SELECT id FROM gone)))
          ORDER BY created_at, name",
-    )?;
+        super::GONE
+    ))?;
     let rows = st.query_map([current.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
     let mut out = Vec::new();
     for r in rows {

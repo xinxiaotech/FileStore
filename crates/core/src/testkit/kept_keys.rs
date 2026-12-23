@@ -1199,3 +1199,174 @@ fn a_master_key_opened_along_the_way_is_kept_when_the_restored_database_uses_it(
     crate::recovery::lift(&w.r().meta).unwrap();
     encryption::set_encrypted(&w.r().layer, "b", true).unwrap();
 }
+
+/// 主密钥和它的备份都没有了：换一把新的重新开始。打不开的都留着，打得开的照常；以后找到了旧的，导入就能读。
+#[test]
+fn encryption_starts_over_when_the_master_key_is_lost() {
+    let mut w = World::new(1);
+    let old = w.master();
+    w.add("a", true);
+    let lost: Files = (0..3).map(|i| w.write(i, 9000)).collect();
+    take(&w);
+    let backup = w.dir.path().join("before.backup");
+    assert!(snapshot::backup(&w.r().meta, &backup, false).unwrap());
+    let objects = w.object_files("a");
+    let old_file = key_files(&w, "a").pop().unwrap();
+    new_machine(&mut w, &[]);
+    assert!(
+        w.r().problems[0].1.contains("--lost"),
+        "{:?}",
+        w.r().problems
+    );
+    let s = encryption::status(&w.r().meta).unwrap();
+    let l = s.lost.unwrap();
+    assert_eq!(l.masters, [old.master_id()]);
+    assert_eq!(l.locations.len(), 1);
+    assert_eq!(l.locations[0].count, objects.len() as u64);
+    assert_eq!(l.only_count, objects.len() as u64);
+    assert_eq!(l.backups.unwrap().count, 1);
+
+    // 不能当成平常的换；没有准备好新的也不行。
+    assert!(encryption::change_master(&w.r().layer, false).is_err());
+    assert!(encryption::start_over(&w.r().layer).is_err());
+    let id = keys::prepare_master(&w.r().meta, true).unwrap();
+    let new = super::encryption::confirm(&w.r().meta, id);
+    encryption::start_over(&w.r().layer).unwrap();
+    assert!(encryption::start_over(&w.r().layer).is_err());
+    w.start();
+    assert_attached(&w);
+    // 新写的用新的密钥加密，快照也取得了；旧的一个也没有动，说得出还有多少打不开。
+    let fresh: Files = (5..8).map(|i| w.write(i, 9000)).collect();
+    settle(&w);
+    settle(&w);
+    w.assert_reads(&fresh);
+    assert_eq!(readable(&w, &lost), 0);
+    for f in objects.iter().chain([&old_file]) {
+        assert!(f.exists(), "{}", f.display());
+    }
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert!(
+        s.master
+            .current
+            .as_ref()
+            .is_some_and(|m| m.present && m.id == id)
+    );
+    let l = s.lost.unwrap();
+    assert_eq!(
+        (l.only_count, l.masters),
+        (objects.len() as u64, vec![old.master_id()])
+    );
+    assert_eq!(w.status("a").left_count, 0);
+    assert!(encryption::old_master_use(&w.r().meta).unwrap().is_none());
+    // 换主密钥、怀疑泄露都照常，做得完：打不开的那些和现在的主密钥没有关系。
+    change(&w, false);
+    let last = change(&w, true);
+    for _ in 0..3 {
+        settle(&w);
+    }
+    assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+    w.assert_reads(&fresh);
+    // 又换了机器，元数据库是从快照恢复的：新的主密钥就够了。
+    w.stop();
+    std::fs::remove_dir_all(&w.config).unwrap();
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", w.db().display()));
+    }
+    let given = Unlock {
+        dir: Some(w.config.clone()),
+        given: vec![last],
+    };
+    let from = super::encryption::sources(&[w.location_dir("a")]);
+    snapshot::recover(&from, None, None, &w.db(), &given).unwrap();
+    w.start();
+    assert_attached(&w);
+    w.assert_reads(&fresh);
+    // 找到了旧的：导入就能读，重写之后不再要它。
+    keys::import_master(&w.r().meta, &keys::text(&old)).unwrap();
+    encryption::upkeep(&w.r().layer);
+    w.assert_reads(&lost);
+    w.r().layer.check().unwrap();
+    settle(&w);
+    settle(&w);
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert_eq!(s.lost, None);
+    assert_eq!(w.status("a").left_count, 0);
+    assert!(!old_file.exists());
+    w.assert_reads(&lost);
+    drop(new);
+}
+
+/// 打不开的副本在别处有好的：照着重写，份数补得回来。
+#[test]
+fn a_copy_under_a_lost_master_key_is_rewritten_from_a_good_one() {
+    let mut w = World::new(2);
+    w.master();
+    w.add("a", true);
+    w.add("b", false);
+    let all: Files = (0..3).map(|i| w.write(i, 9000)).collect();
+    new_machine(&mut w, &[]);
+    let id = keys::prepare_master(&w.r().meta, true).unwrap();
+    super::encryption::confirm(&w.r().meta, id);
+    encryption::start_over(&w.r().layer).unwrap();
+    w.start();
+    assert_attached(&w);
+    let l = encryption::status(&w.r().meta).unwrap().lost.unwrap();
+    assert!(l.locations[0].count > 0);
+    assert_eq!((l.only_count, l.only_bytes), (0, 0));
+    settle(&w);
+    assert_eq!(encryption::status(&w.r().meta).unwrap().lost, None);
+    w.assert_check_is_clean();
+    w.assert_reads(&all);
+}
+
+/// 只读的存储位置写入用的密钥打不开了：照样接上读得到没有加密的，不写它；能写了再换密钥。
+#[test]
+fn a_read_only_location_attaches_after_starting_over() {
+    let mut w = World::new(1);
+    w.master();
+    w.add("a", false);
+    let all: Files = (0..2).map(|i| w.write(i, 9000)).collect();
+    encryption::set_encrypted(&w.r().layer, "a", true).unwrap();
+    use crate::placement::DesiredState;
+    crate::locations::set_desired(&w.r().meta, "a", DesiredState::ReadOnly).unwrap();
+    new_machine(&mut w, &[]);
+    let id = keys::prepare_master(&w.r().meta, true).unwrap();
+    super::encryption::confirm(&w.r().meta, id);
+    encryption::start_over(&w.r().layer).unwrap();
+    let files = key_files(&w, "a");
+    w.start();
+    assert_attached(&w);
+    assert_eq!(key_files(&w, "a"), files);
+    w.assert_reads(&all);
+    crate::locations::set_desired(&w.r().meta, "a", DesiredState::Enabled).unwrap();
+    w.start();
+    settle(&w);
+    let s = w.status("a");
+    assert!(s.encrypted && s.left_count == 0, "{s:?}");
+    w.assert_reads(&all);
+}
+
+/// 元数据库还是旧的：盘上的密钥文件里有它不知道的密钥，锁着它们的主密钥也找不回来了。放弃了就不再等。
+#[test]
+fn starting_over_does_not_wait_for_key_files_that_will_never_open() {
+    let (mut w, _) = one(true);
+    w.write(1, 3000);
+    let old = save_db(&w, "old.db");
+    encryption::change_data_key(&w.r().layer, "a").unwrap();
+    change(&w, false);
+    settle(&w);
+    let before = key_files(&w, "a");
+    restore_db(&mut w, &old);
+    new_machine(&mut w, &[]);
+    assert_eq!(w.r().problems.len(), 1);
+    let id = keys::prepare_master(&w.r().meta, true).unwrap();
+    super::encryption::confirm(&w.r().meta, id);
+    encryption::start_over(&w.r().layer).unwrap();
+    w.start();
+    assert_attached(&w);
+    let all = [w.write(2, 3000)];
+    w.start();
+    w.assert_reads(&all);
+    assert!(before.iter().all(|f| f.exists()));
+    assert_eq!(w.status("a").unopened.len(), before.len());
+}

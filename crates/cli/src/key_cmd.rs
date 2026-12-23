@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use filestore_core::data::DataLayer;
-use filestore_core::encryption::{self, OldBackups, StillOld};
+use filestore_core::encryption::{self, Lost, OldBackups, StillOld};
 use filestore_core::keys::{self, KeyId, Secret};
 use filestore_core::meta::Meta;
 use filestore_core::snapshot::{RecoverError, Unlock};
@@ -46,9 +46,12 @@ pub(crate) fn key(db: &Option<PathBuf>, cmd: KeyCommand) -> Result<(), Failure> 
             let o = open_all(db, Need::Report)?;
             import(&o.meta, &o.live, &o.layer, &input, out)
         }
-        KeyCommand::Change { leaked } => {
+        KeyCommand::Change { leaked, lost, yes } => {
             let o = open_all(db, Need::Report)?;
-            change(&o.layer, leaked, out)
+            match lost {
+                true => start_over(&o.meta, &o.live, &o.layer, yes, out),
+                false => change(&o.meta, &o.layer, leaked, out),
+            }
         }
     }
 }
@@ -77,7 +80,7 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
     match &s.master.current {
         None => line("还没有用过加密".into()),
         Some(m) if !m.present => line(format!(
-            "主密钥（编号 {}）不在这台机器上，加密的存储位置打不开：用 key import 导入它的备份",
+            "主密钥（编号 {}）不在这台机器上，加密的存储位置打不开：用 key import 导入它的备份。备份也找不回来了，用 key backup --new 准备一把新的，再用 key change --lost 重新开始",
             m.id.short()
         )),
         Some(m) => line(format!(
@@ -96,7 +99,7 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
             match (p.confirmed, &s.master.current) {
                 (false, _) => "还没有确认备份（key backup）",
                 (true, Some(m)) if !m.present =>
-                    "备份确认过了。元数据库是换上它之前的话，接入已经用着它的存储位置就会换上",
+                    "备份确认过了。元数据库是换上它之前的话，接入已经用着它的存储位置就会换上；现在的主密钥找不回来了的话，用 key change --lost 换上",
                 (true, Some(_)) => "备份确认过了，还没有换上（key change）",
                 (true, None) => "备份确认过了，可以启用加密（location encrypt 名字 on）",
             }
@@ -169,6 +172,9 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
     if let Some(b) = &s.old_backups {
         line(old_backups(b));
     }
+    if let Some(l) = &s.lost {
+        line(lost(l));
+    }
     out
 }
 
@@ -176,6 +182,74 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
 fn still_old(what: &[StillOld]) -> String {
     let what: Vec<_> = what.iter().map(|w| w.label()).collect();
     what.join("，")
+}
+
+/// 主密钥不在、现在读不出来的有哪些。
+fn lost(l: &Lost) -> String {
+    let size = |bytes: u64| filestore_core::reserve::size_text(bytes);
+    let ids: Vec<String> = l.masters.iter().map(|m| m.short()).collect();
+    let mut out = String::new();
+    if !l.locations.is_empty() {
+        let at: Vec<String> = l
+            .locations
+            .iter()
+            .map(|a| format!("{} 上 {} 份（{}）", a.name, a.count, size(a.bytes)))
+            .collect();
+        out += &format!(
+            "这台机器上没有的主密钥（编号 {}）加密的副本读不出来：{}",
+            ids.join("、"),
+            at.join("、")
+        );
+        out += &match l.only_count {
+            0 => "。它们在别处都有打得开的副本".to_string(),
+            n => format!(
+                "。其中 {n} 个 object（{}）别处没有打得开的副本，用到它们的文件读不全",
+                size(l.only_bytes)
+            ),
+        };
+    }
+    if let Some(b) = &l.backups {
+        let sep = if out.is_empty() { "" } else { "。" };
+        out += &format!(
+            "{sep}手动做的加密备份有 {} 份也打不开，最近的是 {}（{}）",
+            b.count,
+            b.last_name,
+            filestore_core::snapshot::readable_time(b.last_at_ms)
+        );
+    }
+    out + "。都没有动：找到那把主密钥的备份，导入就能读"
+}
+
+/// 主密钥找不回来了，用新的重新开始：先说清哪些读不出来，加了 `--yes` 才做。
+fn start_over(
+    meta: &Meta,
+    live: &filestore_core::locations::LiveLocations,
+    layer: &DataLayer,
+    yes: bool,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let s = encryption::status(meta).map_err(text)?;
+    // 主密钥在的，由它说清不用这样做。
+    let absent = s.master.current.is_some_and(|m| !m.present);
+    if absent && !yes {
+        let what = s.lost.as_ref().map_or(String::new(), |l| lost(l) + "。\n");
+        return Err(format!(
+            "{what}先再找一找旧主密钥的备份：找到了用 key import 导入，不用重新开始。\n重新开始不删上面这些，只是不再等旧的主密钥；存储位置上用它加密的旧元数据库快照照常随新的快照换掉。确定要重新开始，加上 --yes"
+        ));
+    }
+    encryption::start_over(layer).map_err(text)?;
+    writeln!(out, "换上了新主密钥，重新开始用加密。").map_err(text)?;
+    for (name, result) in attach_waiting(live, layer, crate::drivers_cmd::drivers().as_ref()) {
+        match result {
+            Ok(()) => writeln!(out, "存储位置 {name} 接入了"),
+            Err(e) => writeln!(out, "存储位置 {name} 还没有接入：{e}"),
+        }
+        .map_err(text)?;
+    }
+    if let Some(l) = encryption::status(meta).map_err(text)?.lost {
+        writeln!(out, "{}。", lost(&l)).map_err(text)?;
+    }
+    Ok(())
 }
 
 /// 换主密钥之前做的加密备份。
@@ -244,15 +318,13 @@ fn ask(meta: &Meta, id: KeyId) -> Result<(), Failure> {
 
 fn confirm(meta: &Meta, id: KeyId, typed: &[(usize, String)]) -> Result<(), Failure> {
     keys::confirm_backup(meta, id, typed).map_err(text)?;
-    let first = keys::master_status(meta).map_err(text)?.current.is_none();
-    println!(
-        "对上了，备份确认过了。{}",
-        if first {
-            "现在可以启用加密：location encrypt 名字 on，或者添加时加 --encrypt"
-        } else {
-            "换上它：key change"
-        }
-    );
+    let next = match keys::master_status(meta).map_err(text)?.current {
+        None => "现在可以启用加密：location encrypt 名字 on，或者添加时加 --encrypt",
+        Some(m) if m.id == id => "",
+        Some(m) if !m.present => "旧的找不回来了的话，换上它重新开始：key change --lost",
+        Some(_) => "换上它：key change",
+    };
+    println!("对上了，备份确认过了。{next}");
     Ok(())
 }
 
@@ -337,20 +409,31 @@ pub(crate) fn attach_waiting(
 }
 
 /// 换上准备好的新主密钥。
-pub(crate) fn change(layer: &DataLayer, leaked: bool, out: &mut dyn Write) -> Result<(), Failure> {
+pub(crate) fn change(
+    meta: &Meta,
+    layer: &DataLayer,
+    leaked: bool,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
     let old = encryption::change_master(layer, leaked).map_err(text)?;
     let mut line = |l: &str| writeln!(out, "{l}").map_err(text);
     if leaked {
         line(
             "换上了新主密钥，各加密的存储位置也换了新的密钥。serve 或 mount 运行时会把已有的数据都重写一遍、\
-             把旧的元数据库快照换掉（key status 看进度）；都做完之后，存储位置上没有旧主密钥打得开的东西了。\
+             把旧的元数据库快照换掉（key status 看进度）；都做完之后，这些存储位置上的副本和快照，旧主密钥都打不开。\
              别人已经拷走的旧数据救不回来。",
         )?;
     } else {
         line("换上了新主密钥。数据没有动，不用重写。")?;
     }
+    let lost_still = encryption::status(meta).map_err(text)?.lost;
+    if let Some(l) = &lost_still {
+        line(&format!("{}。", lost(l)))?;
+    }
     if old.is_none() {
-        return line("各存储位置都更新了，现在有的都用新主密钥打得开，旧主密钥的备份可以不要了。");
+        return line(
+            "各存储位置都更新了，上面的都用新主密钥打得开，刚换下的那把主密钥的备份可以不要了。自己另外留的旧拷贝（整盘的镜像、拷到别处的元数据库备份）除外：它们仍然要用旧的打开。",
+        );
     }
     line("旧主密钥的备份现在别扔，这些还要用它打开：")?;
     for (name, what) in &old.locations {
@@ -480,7 +563,10 @@ pub(crate) fn in_daemon(
                 .map_err(text)?;
             import(meta, live, layer, &input, out)
         }
-        KeyCommand::Change { leaked } => change(layer, leaked, out),
+        KeyCommand::Change {
+            lost: true, yes, ..
+        } => start_over(meta, live, layer, yes, out),
+        KeyCommand::Change { leaked, .. } => change(meta, layer, leaked, out),
         _ => Err("这条命令不能转给运行中的服务".into()),
     }
 }

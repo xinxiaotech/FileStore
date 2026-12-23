@@ -3,14 +3,14 @@
 //! 只看副本记录用的密钥和存储位置现在写入用的一不一样，不另外记进度：中断了接着做，中途又换一次也
 //! 一样。一份的步骤（每一步之后停下都不丢数据）：
 //!
-//! 1. 从设备上读出旧的，核对；不好的不动，交给检查。
+//! 1. 从设备上读出旧的，核对；不好的不动，交给检查。没有打开它的主密钥的，读别处的好副本。
 //! 2. 登记新的那个文件待删除，写下它，从设备上读回来核对。旧的还在、还算数。
 //! 3. 在一个事务里撤销登记、把记录改到新的上、登记旧的待删除（过宽限期才删，正在读的人不受影响）。
 
 use rusqlite::{OptionalExtension, params};
 
 use super::copies::CopyError;
-use super::{DataError, DataLayer, Purpose, is_intact, to16, ts};
+use super::{DataError, DataLayer, Purpose, ReadFor, is_intact, to16, ts};
 use crate::keys::{KeyId, key_at};
 use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -23,6 +23,8 @@ pub struct RewriteReport {
     pub bytes: u64,
     /// 旧的读出来有问题、没有重写的：留给检查和修复。
     pub damaged: usize,
+    /// 没有打开它的主密钥、别处也没有好的，没有动。
+    pub no_key: usize,
     /// 没有做成的（写不进去、读回来不对、期间变了），之后再试；第一个的原因。
     pub failed: usize,
     pub first_error: Option<String>,
@@ -44,6 +46,12 @@ impl RewriteReport {
                 self.damaged
             );
         }
+        if self.no_key > 0 {
+            out += &format!(
+                "，{} 份没有打开它的主密钥，别处也没有好的，没有动：找到那把主密钥的备份、导入之后再重写",
+                self.no_key
+            );
+        }
         if let Some(e) = &self.first_error {
             out += &format!("，{} 份没做成，之后再试（{e}）", self.failed);
         }
@@ -58,6 +66,7 @@ impl RewriteReport {
 enum Skip {
     /// 旧的有问题。
     Damaged,
+    NoKey,
     /// 期间移除了、整理掉了、又换了：不用做了。
     Gone,
     /// 整个存储位置现在做不了，原因。
@@ -201,6 +210,7 @@ impl DataLayer {
                     }
                     Err(Skip::Gone) => {}
                     Err(Skip::Damaged) => report.damaged += 1,
+                    Err(Skip::NoKey) => report.no_key += 1,
                     Err(Skip::Failed(e)) => {
                         report.failed += 1;
                         report.first_error.get_or_insert(e);
@@ -255,11 +265,19 @@ impl DataLayer {
             }
             e => Skip::Location(e.to_string()),
         };
-        let data = match self
-            .copy_at(loc, old)
-            .map_err(unusable)?
-            .get_from_device(object)
-        {
+        let read = match self.copy_at(loc, old) {
+            Ok(c) => c.get_from_device(object),
+            // 这一份打不开，用别处的好的。
+            Err(StorageError::NoKey(_)) => {
+                let mut others = self.meta.with(|c| super::replica_locations(c, object))?;
+                others.retain(|r| r.loc != loc);
+                self.fetch_replica(object, size, checksum, others, ReadFor::Copy)
+                    .map(Ok)
+                    .map_err(|_| Skip::NoKey)?
+            }
+            Err(e) => return Err(unusable(e)),
+        };
+        let data = match read {
             Ok(d) if is_intact(&d, size, checksum) => d,
             Ok(_) | Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => {
                 self.note_failed(object, loc);
@@ -415,20 +433,27 @@ pub(super) fn unsettle(c: &rusqlite::Connection, loc: LocationId) -> Result<(), 
     Ok(())
 }
 
-/// 一个存储位置上还没有换成现在的方式的算数的副本：份数、字节数。
+/// 一个存储位置上还没有换成现在的方式的算数的副本：份数、字节数。主密钥是 `but` 里的、打不开的不算。
 pub(crate) fn stale_copies(
     c: &rusqlite::Connection,
     loc: LocationId,
+    but: &[KeyId],
 ) -> Result<(u64, u64), DataError> {
     if !ever_encrypted(c, loc)? || settled(c, loc)? {
         return Ok((0, 0));
     }
     let key = crate::keys::write_key(c, loc)?;
+    let mut values = vec![loc.0.as_slice(), key.0.as_slice()];
+    values.extend(but.iter().map(|m| m.0.as_slice()));
     Ok(c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)
-         FROM replica r JOIN object o ON o.object_id = r.object_id
-         WHERE r.location_id=?1 AND r.key_id<>?2 AND r.quarantined_at IS NULL",
-        params![loc.0.as_slice(), key.0.as_slice()],
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0)
+             FROM replica r JOIN object o ON o.object_id = r.object_id
+             WHERE r.location_id=?1 AND r.key_id<>?2 AND r.quarantined_at IS NULL
+               AND r.key_id NOT IN (SELECT key_id FROM data_key WHERE locked_by IN ({}))",
+            vec!["?"; but.len()].join(",")
+        ),
+        rusqlite::params_from_iter(values),
         |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
     )?)
 }

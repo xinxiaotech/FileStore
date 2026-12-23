@@ -119,6 +119,30 @@ pub(crate) struct LockedKey {
     pub leaked: bool,
 }
 
+impl LockedKey {
+    /// 放弃了的主密钥（见 [`crate::encryption::start_over`]）：写成锁着它的是它自己，没有内容。以后找到、导入
+    /// 了，再用当前的锁好。
+    pub fn given_up(id: KeyId, created_at_ms: u64) -> Self {
+        LockedKey {
+            id,
+            algorithm: ALGORITHM.into(),
+            created_at_ms,
+            locked_by: id,
+            sealed: vec![0; 32 + cipher::SEALED],
+            leaked: false,
+        }
+    }
+
+    pub fn is_given_up(&self) -> bool {
+        self.id == self.locked_by
+    }
+}
+
+/// 接在它后面的语句里，`gone` 是放弃了的主密钥，和只有它们打得开的旧主密钥。
+pub(crate) const GONE: &str = "WITH RECURSIVE gone(id) AS (
+    SELECT key_id FROM master_key WHERE locked_by=key_id
+    UNION SELECT m.key_id FROM master_key m JOIN gone ON m.locked_by=gone.id) ";
+
 /// 锁着的是什么。
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Holds {
@@ -243,7 +267,14 @@ pub(crate) fn current_master(c: &Connection) -> Result<Option<KeyId>, DataError>
     Ok(current(c)?.map(|(id, _)| id))
 }
 
-/// 换过的、用后来的主密钥锁着的旧主密钥。
+/// 见 [`GONE`]。
+pub(crate) fn gone(c: &Connection) -> Result<BTreeSet<KeyId>, DataError> {
+    let mut st = c.prepare_cached(&format!("{GONE} SELECT id FROM gone"))?;
+    let ids = st.query_map([], |r| key_at(r, 0))?;
+    Ok(ids.collect::<Result<_, _>>()?)
+}
+
+/// 换过的、用后来的主密钥锁着的旧主密钥，包括放弃了的。
 pub(crate) fn old_masters(c: &Connection) -> Result<Vec<LockedKey>, DataError> {
     let mut st = c.prepare(&format!(
         "SELECT {LOCKED} FROM master_key WHERE locked_by IS NOT NULL ORDER BY created_at, key_id"
@@ -539,11 +570,29 @@ fn known_masters(c: &mut Connection) -> Result<(Option<(KeyId, u64)>, BTreeSet<K
 /// `fresh` 时总是另做一把（怀疑泄露了，那一把可能也被看到过）。没有用上的那把，备份没有确认过的丢掉；确认
 /// 过的留在这台机器上，只是不再等着换上：元数据库是恢复出来的旧的时，它可能正锁着存储位置上的东西。
 /// 返回新的编号。
+///
+/// 当前的不在这台机器上时，说了 `fresh` 才做：是要换掉找不回来的那一把（[`crate::encryption::start_over`]）。
 pub fn prepare_master(meta: &Meta, fresh: bool) -> Result<KeyId, KeyError> {
     let _one = meta.keys.change.lock().unwrap();
     let status = master_status(meta)?;
     if let Some(c) = status.current.filter(|c| !c.present) {
-        return Err(KeyError::NoMaster(c.id));
+        if !fresh {
+            return Err(KeyError::NoMaster(c.id));
+        }
+        // 只是存着它的文件没有了，内存里还有：没有丢，存回去。
+        if let Ok(secret) = meta.master(c.id) {
+            let it = StoredMaster {
+                id: c.id,
+                secret,
+                created_at_ms: c.created_at_ms,
+                confirmed: false,
+            };
+            meta.change_stored_masters(|keys| keys.push(it))?;
+            return Err(KeyError::Other(format!(
+                "主密钥（编号 {}）没有丢：运行着的程序里还有它，已经存回这台机器。现在就备份它",
+                c.id.short()
+            )));
+        }
     }
     if let Some(p) = &status.pending
         && !fresh
