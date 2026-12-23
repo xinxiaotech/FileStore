@@ -227,6 +227,17 @@ spec:
 
 升级 FileStore 就是换掉程序再 `systemctl restart filestore`。
 
+## 恢复旧的元数据库之后
+
+用 `metadata restore` 或 `metadata recover` 恢复的，客户端手里旧的文件编号不会指到别的文件，最多报“过期的文件句柄”（`Stale file handle`），重新打开就好；挂载点本身也报时，重新挂载。
+
+**直接把以前拷出来的 `fs.db` 拷回去，或者把整台虚拟机、整块盘回滚到以前的快照**，FileStore 不知道，会把用过的编号再分给新的文件，客户端手里的旧编号可能指到另一个文件，读错、写坏。所以：
+
+- 要退回以前的元数据库，用 `metadata restore`，不要拷文件。
+- 回滚了虚拟机的，先停掉 FileStore 和 NFS，在所有客户端上卸载共享（k3s 上停掉用它的 Pod），再启动服务、重新挂载。
+
+（这一节是按程序的做法写的，没有经 NFS 试过。）
+
 ## 文件锁
 
 两台客户端之间，`flock` 和 `fcntl` 锁都有效（试过）。装 FileStore 的机器上的程序和客户端之间，只有 `fcntl` 有效，`flock` 互相看不见。网页、WebDAV 和 `filestore` 命令不理会锁。
