@@ -178,6 +178,29 @@ mod tests {
         assert!(pending[&lid(0)].first_due_ms < pending[&lid(1)].first_due_ms);
     }
 
+    /// 正在读的时候内容被换掉、旧的 object 不等宽限期就删了：读到换过之后的内容，不是错误。
+    #[test]
+    fn a_read_in_progress_survives_when_what_it_reads_is_replaced_and_deleted_now() {
+        let m = Multi::new(1, copies(1));
+        let id = m.layer.create().unwrap();
+        m.layer.write_at(id, 0, b"abcdef").unwrap();
+        m.flush(id).unwrap();
+        let held = m.controls[0].hold_until_dropped(Op::Get);
+        let read = std::thread::scope(|s| {
+            let reader = s.spawn(|| m.layer.read_at(id, 0, 6));
+            m.controls[0].wait_held(1);
+            m.layer.truncate(id, 0).unwrap();
+            m.layer.write_at(id, 0, b"ghijkl").unwrap();
+            m.flush(id).unwrap();
+            m.layer.end_grace_now(None, None).unwrap();
+            assert_eq!(m.layer.reclaim().unwrap(), 1);
+            drop(held);
+            reader.join().unwrap()
+        });
+        assert_eq!(read.unwrap(), b"ghijkl");
+        m.check_consistent().unwrap();
+    }
+
     /// 看过列出的再确认：这期间才删掉的不在列出的里面，照常留够宽限期。
     #[test]
     fn only_what_was_listed_is_hurried() {

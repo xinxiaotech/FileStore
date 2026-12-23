@@ -659,7 +659,30 @@ impl DataLayer {
     ///
     /// 先在锁内取得一个一致的视图（slice 列表和缓冲里相关部分的拷贝），再释放锁去读
     /// object，所以读不会挡住写，也不会挡住刷出。
+    ///
+    /// 读的途中有的 object 被整理或改写换掉、又已经删除了（正常要过了宽限期，现在就删时马上）：按现在的
+    /// 切片重读一次。
     pub fn read_at(&self, id: BlobId, offset: u64, len: u64) -> Result<Vec<u8>, DataError> {
+        match self.read_once(id, offset, len) {
+            Err(DataError::ObjectUnavailable(o)) if !self.object_in_use(o)? => {
+                self.read_once(id, offset, len)
+            }
+            r => r,
+        }
+    }
+
+    /// 还有没有切片引用这个 object。
+    fn object_in_use(&self, o: ObjectId) -> Result<bool, DataError> {
+        self.meta.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM slice WHERE object_id=?1)",
+                params![o.0.as_slice()],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    fn read_once(&self, id: BlobId, offset: u64, len: u64) -> Result<Vec<u8>, DataError> {
         let blob = self.blob(id)?;
         let (end, slices, flushing, dirty) = {
             let st = blob.state.lock().unwrap();
