@@ -23,6 +23,8 @@
 | 文件系统名称 | 字段 `name`（文件系统信息里） | 给文件系统起的名字，只用来显示；创建时起，之后可以改 |
 | tile | `Tile`，字段 `tile_size` | blob 偏移空间里定长、对齐的一格；tile 大小创建文件系统时定下，之后不能改 |
 | object | `Object` | blob 数据的不可变片段，复制和迁移的单位 |
+| 编码 | codec，`Codec`，列 `object.codec`，取值 `none`、`zstd` | 一个 object 存下的字节是原样还是压缩过的 |
+| 存下的大小 | `stored_size`，合计写作 `stored_bytes` | object（或文件的数据）压缩之后的字节数，一份副本占的空间；`size` 是压缩之前的 |
 | 副本 | `Replica` | 某个 object 在某个存储位置上的一份拷贝 |
 | 核对 | verify，字段 `verified_at` | 把一份副本整份读出，核对大小和校验和；结果是无误、有问题，或接入不上 |
 | 完整性检查 | check | 逐个核对一批副本（一个文件或全部）的任务，发现可修复的副本时自动修复 |
@@ -140,7 +142,8 @@
 | 写策略 | `WritePolicy`，字段 `write` | 同时写几份持久副本，和写缓存：一个缓存要求，或不用 |
 | 同时写几份持久副本 | `concurrent_copies` | 写入时同时直接写的持久副本份数；配了写缓存时可以是 0 |
 | 读缓存、写缓存 | `ReadPolicy.cache`、`WritePolicy.cache` | 读策略、写策略里的缓存要求 |
-| 存储形态 | `StorageForm`，字段 `storage_form` | object 大小、压缩、加密 |
+| 存储形态 | `StorageForm`，字段 `storage_form` | object 大小、加密 |
+| 压缩（总开关） | `compression`（`param` 表的键，`on` 或 `off`；没有就是内置默认，开），模块 `compression`；命令 `fs compression`，接口 `/api/fs/compression` | 以后写入的 object 要不要先试着压缩；文件系统级设置 |
 | 份数里的“全部” | `all` | 条目里是符合条件的每个存储位置；同时写几份持久副本里是预期位置能达到的上限。保底份数没有“全部” |
 
 ## 文件标签与放置规则
