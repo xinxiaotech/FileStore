@@ -6,8 +6,6 @@ use std::time::{Duration, Instant};
 pub(super) const MIB: u64 = 1024 * 1024;
 /// 小文件的大小。
 pub const SMALL: u64 = 4096;
-/// 先试写这么大的，看能不能用更大的。
-const PROBE: u64 = MIB;
 /// 试写用的时间不超过它，才用更大的块：一次读写开始之后停不下来。
 const PROBE_FAST: Duration = Duration::from_millis(125);
 
@@ -15,6 +13,8 @@ const PROBE_FAST: Duration = Duration::from_millis(125);
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub rounds: usize,
+    /// 先试写这么大的一块，看能不能用更大的。
+    pub probe: u64,
     /// 一轮里大块的写和读各最多用多久、多少字节。
     pub large_time: Duration,
     pub large_bytes: u64,
@@ -31,6 +31,7 @@ impl Default for Limits {
         if std::env::var_os("FILESTORE_SPEED_TEST_TINY").is_some() {
             return Limits {
                 rounds: 1,
+                probe: 64 << 10,
                 large_time: Duration::from_millis(50),
                 large_bytes: 2 * MIB,
                 small_time: Duration::from_millis(50),
@@ -40,6 +41,7 @@ impl Default for Limits {
         }
         Limits {
             rounds: 3,
+            probe: MIB,
             large_time: Duration::from_secs(4),
             large_bytes: 128 * MIB,
             small_time: Duration::from_millis(2500),
@@ -67,7 +69,7 @@ impl Limits {
 
     /// 总共最多写多少字节；读的也这么多。
     pub fn total_bytes(&self) -> u64 {
-        self.round_bytes() * self.rounds as u64 + PROBE
+        self.round_bytes() * self.rounds as u64 + self.probe
     }
 }
 
@@ -235,9 +237,9 @@ impl Run<'_> {
     }
 
     /// 试写一次，定大块用多大。
-    fn probe(&mut self) -> Result<u64, Stop> {
+    fn probe(&mut self, size: u64) -> Result<u64, Stop> {
         let (min, max) = self.target.sizes();
-        let size = PROBE.clamp(min, max.max(min));
+        let size = size.clamp(min, max.max(min));
         self.target.begin(1)?;
         let took = self.go_on(size).and_then(|()| {
             let data = fill(self.seed, size);
@@ -278,7 +280,7 @@ pub(super) fn measure(
         cached: false,
         stopped: None,
     };
-    match run.probe() {
+    match run.probe(limits.probe) {
         Err(e) => out.stopped = Some(e),
         Ok(size) => {
             out.large_size = size;

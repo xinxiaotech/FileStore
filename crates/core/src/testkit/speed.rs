@@ -70,7 +70,8 @@ fn ticking(step: Duration) -> speed::Now {
 
 fn small() -> Limits {
     Limits {
-        large_bytes: 2 * MIB,
+        probe: 64 << 10,
+        large_bytes: 128 << 10,
         small_count: 3,
         ..Default::default()
     }
@@ -79,7 +80,7 @@ fn small() -> Limits {
 fn quick() -> Options {
     Options {
         limits: Some(small()),
-        // 试写显得慢，大块留在 1 MiB。
+        // 试写显得慢，大块留在 64 KiB。
         now: ticking(Duration::from_millis(200)),
     }
 }
@@ -139,15 +140,15 @@ fn a_test_leaves_a_result_and_nothing_else() {
         })
         .unwrap();
     let result = report.result.clone().unwrap();
-    assert_eq!((result.rounds, result.large_size), (3, MIB));
+    assert_eq!((result.rounds, result.large_size), (3, 64 << 10));
     assert!(!result.disturbed && result.stopped.is_none());
     // 内存驱动说不了自己有没有缓存。
     assert!(result.cached);
     assert!(steps.is_sorted() && steps.last() == Some(&12));
-    // 每次 200 毫秒：每秒 5 MiB、5 个。
+    // 每次 200 毫秒：每秒 320 KiB、5 个。
     assert_eq!(
         report.message(),
-        "大文件：写入约 5.0 MiB/s，读取约 5.0 MiB/s；小文件（4 KiB）：每秒写入约 5.0 个，\
+        "大文件：写入约 0.3 MiB/s，读取约 0.3 MiB/s；小文件（4 KiB）：每秒写入约 5.0 个，\
          读取每个约 200 毫秒。比较慢，适合放不常读写的数据，比如备份。\
          读的速度可能来自系统缓存，比盘实际的快"
     );
@@ -259,7 +260,7 @@ fn content_that_comes_back_different_fails_the_test() {
         .test(&mut |d| {
             if d == 1 {
                 for id in c.object_ids() {
-                    c.overwrite_directly(id, vec![0; MIB as usize]);
+                    c.overwrite_directly(id, vec![0; 64 << 10]);
                 }
             }
             true
