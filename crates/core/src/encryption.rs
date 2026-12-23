@@ -505,6 +505,8 @@ pub struct LocationEncryption {
     pub plain_quarantined: u64,
     /// 怀疑主密钥泄露之后，上面还没有换完。
     pub leaked: bool,
+    /// 其中被隔离的副本：不重写，删掉之前一直换不完。
+    pub leaked_quarantined: u64,
     /// 上面打不开的密钥文件和原因：不动它们，要用户看一下。
     pub unopened: Vec<String>,
 }
@@ -517,6 +519,8 @@ pub struct LeakProgress {
     pub snapshots_left: Vec<String>,
     /// 其中上面有序号更大的快照的（元数据库恢复之前留下的）：不替用户删，要用户删了才换得完。
     pub snapshots_newer: Vec<String>,
+    /// 用着泄露了的密钥、登记着待删除的文件：过了宽限期、那里在线就删。
+    pub waiting_deletion: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -545,7 +549,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
     let mut locations = Vec::new();
     for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
         // 数的时候别的操作照常。
-        let (left, leaked, plain_quarantined) = meta.read(|c| {
+        let (left, leaked, plain_quarantined, leaked_quarantined) = meta.read(|c| {
             let left = crate::data::rewrite::stale_copies(c, r.id)?;
             let old = leaked.is_some() && uses_leaked_key(c, r.id)?;
             let quarantined: i64 = match r.encrypted() {
@@ -557,7 +561,16 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
                     |r| r.get(0),
                 )?,
             };
-            Ok((left, old, quarantined as u64))
+            let leaked: i64 = match old {
+                false => 0,
+                true => c.query_row(
+                    "SELECT COUNT(*) FROM replica r JOIN data_key d ON d.key_id=r.key_id
+                     WHERE r.location_id=?1 AND d.leaked=1 AND r.quarantined_at IS NOT NULL",
+                    [r.id.0.as_slice()],
+                    |r| r.get(0),
+                )?,
+            };
+            Ok((left, old, quarantined as u64, leaked as u64))
         })?;
         let why = old.locations.iter().find(|(n, _)| *n == r.name);
         // 没有放过的，上面没有；元数据库可能比它旧时，说不准。
@@ -576,6 +589,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
             unchecked,
             unopened: file::unopened(meta, r.id)?,
             plain_quarantined,
+            leaked_quarantined,
             name: r.name,
             left_count: left.0,
             left_bytes: left.1,
@@ -594,6 +608,15 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
                 at_ms,
                 snapshots_left,
                 snapshots_newer,
+                waiting_deletion: meta.with(|c| {
+                    let n: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM gc_queue g JOIN data_key d ON d.key_id=g.key_id
+                         WHERE d.leaked=1",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok(n as u64)
+                })?,
             })
         }
         None => None,

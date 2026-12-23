@@ -1077,3 +1077,65 @@ fn learning_of_a_leak_later_replaces_the_older_snapshots_too() {
     settle(&w);
     assert_eq!(snapshot_files(&w).len(), 1);
 }
+
+/// 几把打不开的密钥里有一把有好的副本（这里是没有加密的）：找得到，不停在第一把打不开的上。
+#[test]
+fn a_good_copy_is_found_behind_several_keys_that_do_not_open() {
+    let (mut w, _) = one(true);
+    let all: Files = (0..2).map(|i| w.write(i, 3000)).collect();
+    encryption::change_data_key(&w.r().layer, "a").unwrap();
+    settle(&w);
+    let old = save_db(&w, "old.db");
+    encryption::set_encrypted(&w.r().layer, "a", false).unwrap();
+    settle(&w);
+    restore_db(&mut w, &old);
+    for f in key_files(&w, "a") {
+        std::fs::remove_file(f).unwrap();
+    }
+    new_machine(&mut w, &[]);
+    encryption::set_encrypted(&w.r().layer, "a", false).unwrap();
+    w.start();
+    assert_attached(&w);
+    w.assert_reads(&all);
+    w.assert_check_is_clean();
+    assert!(!w.status("a").unchecked);
+}
+
+/// 用着泄露了的密钥的副本被隔离着：说得出是它在挡着，删掉它就换得完。
+#[test]
+fn a_quarantined_copy_under_a_leaked_key_is_named_and_deleting_it_ends_the_leak() {
+    let mut w = World::new(2);
+    w.master();
+    w.add("a", true);
+    w.add("b", true);
+    let all: Files = vec![w.write(1, 3000)];
+    std::fs::write(&w.object_files("a")[0], b"bad").unwrap();
+    assert_eq!(w.r().layer.check().unwrap().repaired, 1);
+    change(&w, true);
+    for _ in 0..3 {
+        settle(&w);
+    }
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert_eq!(s.leak.unwrap().waiting_deletion, 0);
+    let a = w.status("a");
+    assert_eq!((a.leaked, a.leaked_quarantined, a.left_count), (true, 1, 0));
+    let l = &w.r().layer;
+    assert_eq!(l.quarantined_count().unwrap(), 1);
+    l.delete_quarantined(&crate::data::QuarantineSelection::All {
+        location: None,
+        until: None,
+    })
+    .unwrap();
+    assert_eq!(
+        encryption::status(&w.r().meta)
+            .unwrap()
+            .leak
+            .unwrap()
+            .waiting_deletion,
+        1
+    );
+    settle(&w);
+    settle(&w);
+    assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+    w.assert_reads(&all);
+}

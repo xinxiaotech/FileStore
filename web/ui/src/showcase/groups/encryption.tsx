@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NoAnswer } from '../../api'
 import {
-  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeaked, encryptionMissing, encryptionNever, encryptionOldBackups, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
+  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionOldBackups, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
   encryptionQueued, encryptionReady, encryptionRewriting, encryptionTurningOff, encryptionWaiting, exampleKey,
 } from '../../fixtures/encryption'
 import type { EncryptionInfo } from '../../model/encryption'
@@ -53,6 +53,7 @@ export default {
     { id: 'enc-leak-newer', title: '主密钥可能泄露，有的旧快照要用户删', desc: '恢复元数据库之前留下的、序号更大的快照不自动删。', el: page(encryptionLeakNewer) },
     { id: 'enc-plain-left', title: '还有没加密的', desc: '没加密的旧快照、以前隔离的副本；还没有查过的，上面有打不开的密钥文件的。', el: page(encryptionPlainLeft) },
     { id: 'enc-leak-ending', title: '主密钥可能泄露，快做完了', desc: '数据和快照都换了，等旧文件过了宽限期删掉。', el: page(encryptionLeakEnding) },
+    { id: 'enc-leak-stuck', title: '主密钥可能泄露，被隔离的副本挡着', desc: '不会自己做完：说清是哪些、到哪里删。', el: page(encryptionLeakStuck) },
     { id: 'enc-missing', title: '这台机器上没有主密钥', desc: '说清数据没有坏，导入就能用。', el: page(encryptionMissing) },
     { id: 'enc-problem', title: '存主密钥的文件读不出来', desc: '不当成还没有用过加密。', el: page(encryptionProblem) },
     { id: 'dlg-key-backup', title: '备份主密钥', desc: '抄下或者存成文件；存好了要输回两组。', bare: true, el: <BackupMasterKeyDialog {...backup} keyData={exampleKey} ask={[3, 11]} /> },

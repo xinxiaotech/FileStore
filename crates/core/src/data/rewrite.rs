@@ -40,7 +40,7 @@ impl RewriteReport {
         );
         if self.damaged > 0 {
             out += &format!(
-                "，{} 份原来的读出来有问题，没有动，等检查和修复",
+                "，{} 份原来的坏了，没有动：别处有好副本的，检查之后会修好；没有的，内容已经丢了，删掉它所在的文件才不再等",
                 self.damaged
             );
         }

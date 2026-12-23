@@ -127,6 +127,12 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
         if l.leaked {
             state += "，还有数据用着泄露之前的密钥";
         }
+        if l.leaked_quarantined > 0 {
+            state += &format!(
+                "，其中 {} 份是被隔离的副本，不会重写：删掉它们才换得完（maintain quarantine delete --all --location {}）",
+                l.leaked_quarantined, l.name
+            );
+        }
         line(format!("{}：{state}", l.name));
     }
     line(
@@ -146,6 +152,12 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
             state += &format!(
                 "。{} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了就删掉它们，再运行 metadata snapshot",
                 l.snapshots_newer.join("、")
+            );
+        }
+        if l.waiting_deletion > 0 {
+            state += &format!(
+                "。有 {} 个旧文件等着删除，过了宽限期、那里在线就删",
+                l.waiting_deletion
             );
         }
         line(state);

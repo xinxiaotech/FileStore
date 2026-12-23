@@ -173,6 +173,7 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
   const unchecked = d.locations.filter((l) => l.unchecked).map((l) => l.name)
   const unopened = d.locations.filter((l) => l.unopened.length > 0)
   const quarantined = d.locations.filter((l) => l.plainQuarantined > 0).map((l) => l.name)
+  const stuck = d.locations.filter((l) => l.leakedQuarantined > 0)
   if (left === 0 && behind.length === 0 && plain.length === 0 && quarantined.length === 0 && unchecked.length === 0 && unopened.length === 0 && !d.leak && !running) return null
   const state = running
     ? running.paused ? '已暂停' : '正在换'
@@ -186,9 +187,9 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
             全部换完之前，拿着旧主密钥的人还打得开没有换的那些。
             {d.leak.snapshotsLeft.length > 0 && ` 旧的元数据库快照还没有换掉的：${d.leak.snapshotsLeft.join('、')}。`}
             {newer.length > 0 && ` ${newer.join('、')} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了，删掉它们，再做一次快照。`}
-            {left > 0 || behind.length > 0 || d.leak.snapshotsLeft.length > newer.length
-              ? ' 离线、只读的存储位置要能写入了才换得了。'
-              : newer.length === 0 && '都重写好了，等旧的文件删掉（一般几分钟），旧主密钥就打不开留在存储位置上的任何东西了。'}
+            {(left > 0 || behind.length > 0 || d.leak.snapshotsLeft.length > newer.length) && ' 离线、只读的存储位置要能写入了才换得了。'}
+            {d.leak.waitingDeletion > 0 && ` 有 ${d.leak.waitingDeletion.toLocaleString()} 个旧文件等着删除：过了宽限期（一般几分钟）、那里在线就删。`}
+            {stuck.length > 0 && ` ${stuck.map((l) => `${l.name} 上 ${l.leakedQuarantined.toLocaleString()} 份`).join('、')}被隔离的副本还是用旧的密钥加密的，不会重写：到任务与维护页删掉它们，才换得完。`}
           </Note>
         )}
         {behind.length > 0 && (

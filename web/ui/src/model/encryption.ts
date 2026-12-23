@@ -57,6 +57,8 @@ export interface LocationEncryption {
   plainQuarantined: number
   /** 怀疑主密钥泄露之后，还有数据没有重写。 */
   leaked: boolean
+  /** 其中被隔离的副本数：不会重写，删掉它们才换得完。 */
+  leakedQuarantined: number
 }
 
 export interface EncryptionInfo {
@@ -72,9 +74,9 @@ export interface EncryptionInfo {
   snapshotsEncrypted: boolean
   /**
    * 怀疑主密钥泄露之后还没有换完；snapshotsLeft 是旧快照还没有换掉的存储位置，snapshotsNewer 是其中上面有
-   * 恢复元数据库之前留下的、序号更大的快照的：不自动删，要用户删。
+   * 恢复元数据库之前留下的、序号更大的快照的：不自动删，要用户删；waitingDeletion 是等着删除的旧文件数。
    */
-  leak: { at: number; snapshotsLeft: string[]; snapshotsNewer: string[] } | null
+  leak: { at: number; snapshotsLeft: string[]; snapshotsNewer: string[]; waitingDeletion: number } | null
   oldBackups: OldBackups | null
   rewrite: {
     running: { id: number; done: number; total: number; paused: boolean } | null

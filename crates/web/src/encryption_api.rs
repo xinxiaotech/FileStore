@@ -87,6 +87,8 @@ pub(crate) fn status(svc: &Services) -> R {
             ("plain_quarantined", l.plain_quarantined.to_string()),
             // 怀疑主密钥泄露之后，还有数据用着那之前的密钥。
             ("leaked", l.leaked.to_string()),
+            // 其中被隔离的副本：不会重写，删掉它们才换得完。
+            ("leaked_quarantined", l.leaked_quarantined.to_string()),
         ])
     });
     let running = svc.tasks.running();
@@ -126,6 +128,8 @@ pub(crate) fn status(svc: &Services) -> R {
                         ("snapshots_left", strings(&l.snapshots_left)),
                         // 其中上面有序号更大的快照的，要用户删。
                         ("snapshots_newer", strings(&l.snapshots_newer)),
+                        // 等着删除的旧文件。
+                        ("waiting_deletion", l.waiting_deletion.to_string()),
                     ])
                 }),
             ),
