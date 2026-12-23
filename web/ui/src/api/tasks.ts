@@ -163,7 +163,7 @@ export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', p
 /** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和对已有文件应用新文件规则不能限速。 */
 export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
 
-/** 能限速的任务：读写数据的。回收和淘汰缓存只删东西，对已有文件应用新文件规则只改标签。 */
+/** 能限速的任务：读写数据的（淘汰缓存在删之前要读出别的副本核对）。回收只删东西，对已有文件应用新文件规则只改标签。 */
 export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
