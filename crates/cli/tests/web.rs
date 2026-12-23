@@ -494,6 +494,11 @@ fn browse_upload_download_delete_and_guard_rails() {
         .0,
         400
     );
+    // 使用中的不能直接移除。先排空再改放置设置：下面要求两份，它还在用的话，常驻进程随时会往这里
+    // 复制，而别处放不下第二份，就排不空了。
+    let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
+    assert_eq!(c, 409, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(set("drained"), 200);
     // 放置设置：先建副本要求，文件系统级设置引用它们。
     for body in [
         "name=two&count=2&selector=&spread_by=",
@@ -573,24 +578,9 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     assert_eq!(c, 400, "{out}");
     assert!(out.contains("还在用"), "{out}");
-    // 空的、已排空的存储位置可以直接移除；使用中的需要 force。
-    let (c, _) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
-    assert_eq!(c, 409);
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/desired?name=d2&desired=drained",
-            &[X],
-            b""
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"").0,
-        200
-    );
+    // 空的、已排空的存储位置可以直接移除。
+    let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
+    assert_eq!(c, 200, "{}", String::from_utf8_lossy(&out));
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
     // 全部改回内置默认要明说。
