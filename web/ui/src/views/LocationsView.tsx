@@ -21,6 +21,7 @@ import {
 import { reserveText } from '../model/units'
 import { clauseText } from './clause'
 import { DesiredChip, ObservedChips } from './LocationChips'
+import { SpeedTestSection } from './SpeedTest'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
@@ -224,6 +225,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
               <div className="muted" style={{ marginTop: 6 }}>预期位置补上之后，这些副本由淘汰去掉；文件详情里写着各自为什么放在这里。</div>
             </div>
           )}
+          <SpeedTestSection l={l} now={now} onAction={onAction} />
           <div>
             <div className="label">状态历史</div>
             {l.history == null ? <Pending state="未实现" /> : l.history.length ? (

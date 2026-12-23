@@ -19,6 +19,7 @@ mod quarantine_api;
 mod repair_api;
 pub mod rules_api;
 mod snapshot_api;
+mod speed_api;
 mod tasks_api;
 
 pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
@@ -625,6 +626,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        "/api/location/speed-test" => speed_api::start(svc, req),
         "/api/location/preview" => location_api::get(svc, req),
         "/api/location/preview/progress" => location_api::progress(svc, req),
         "/api/location/preview/cancel" => location_api::cancel(svc, req),
@@ -1223,6 +1225,8 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 "fallback_replica_bytes",
                 occ.fallback_replica_bytes.to_string(),
             ),
+            // 测速：上次的结果、正在测的、现在能不能测。
+            ("speed_test", speed_api::of_location(svc, r.id, &r.name)),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
             // 保留空间：生效的字节数（0 是不保留），来自哪一层，这个存储位置自己的设置，

@@ -36,6 +36,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
     unit: (d, t) => `已处理 ${d} / ${t} 个存储位置`,
     auto: { name: '元数据库快照', desc: (every) => `常驻进程每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置` },
   },
+  'speed-test': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 

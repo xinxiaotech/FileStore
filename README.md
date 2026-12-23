@@ -55,6 +55,8 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 元数据库的位置可以用 `--db` 或环境变量 `FILESTORE_DB` 指定。`file` 子命令还有 `ls`、`cat`、`mkdir`、`rm`、`mv` 等。
 
+想知道一块盘大约有多快、适合放什么：在网页的存储位置详情里点“测速”，或者运行 `filestore location speed-test disk1`。觉得写文件慢、想看慢在盘还是慢在系统：`filestore file speed-test /目录`。都是写一些临时数据再读出来，测完删掉；不会自己测。
+
 ## 自动挂载与随系统启动
 
 挂载时勾上“常驻进程启动时自动挂载”（命令行是 `filestore mount <目录> --auto-mount`，要先有运行中的 `serve`），这个挂载就记在这台机器的用户配置目录里（Linux `~/.config/filestore`，macOS `~/Library/Application Support/FileStore`，Windows `%LOCALAPPDATA%\FileStore`），不进元数据库；以后 `serve` 每次启动时自动挂上。`filestore mounts` 列出挂载和自动挂载的记录。

@@ -1,6 +1,8 @@
 import type { LocationInfo } from '../model/location'
+import type { SpeedResult, SpeedTestInfo } from '../model/speedTest'
 import { matchedRequirements } from './requirements'
 
+const MiB = 1024 ** 2
 const GiB = 1024 ** 3
 const TiB = 1024 ** 4
 
@@ -28,7 +30,23 @@ const base = {
   checkEverySetting: null,
   autoOnline: true,
   checkDue: { count: 1_240, bytes: 18 * GiB },
+  speedTest: { last: null, running: null, blocked: null, maxBytes: 387 * MiB, network: false },
 } satisfies Partial<LocationInfo>
+
+/** 一块机械硬盘测过之后的样子。 */
+export const hddSpeed: SpeedResult = {
+  at: ago(2 * DAY),
+  roundCount: 3,
+  write: { low: 82 * MiB, high: 118 * MiB },
+  read: { low: 121 * MiB, high: 134 * MiB },
+  smallWrite: { low: 21, high: 34 },
+  smallReadMs: { low: 6.1, high: 9.4 },
+  verdict: '适合存大文件；一次写很多小文件会比较慢',
+  notes: [],
+}
+
+/** 换掉一个存储位置的测速状态。 */
+export const withSpeed = (l: LocationInfo, s: Partial<SpeedTestInfo>): LocationInfo => ({ ...l, speedTest: { last: null, running: null, blocked: null, maxBytes: 387 * MiB, network: false, ...s } })
 
 export const ssd: LocationInfo = {
   ...base,
