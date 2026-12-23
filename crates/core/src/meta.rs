@@ -377,9 +377,20 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     Ok(())
 }
 
+/// 还没有就建一个空文件，只有它的属主能读写（Unix）：元数据库、快照和备份里有全部文件名。SQLite 打开
+/// 空文件和新建一样，旁边的 WAL 等文件也用它的权限位。已经有的不动；建不了时不管，接着的打开会报错。
+fn create_private(path: &Path) {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let _ = o.open(path);
+}
+
 /// 把 `c` 的整个数据库拷成 `dest`（不能已存在）并做完整性检查；失败时删掉写了一半的。
 pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError> {
     let result = (|| {
+        create_private(dest);
         let mut out = Connection::open(dest)?;
         {
             let b = rusqlite::backup::Backup::new(c, &mut out)?;
@@ -465,7 +476,9 @@ impl Meta {
         Self::setup(Connection::open_in_memory()?, None)
     }
 
+    /// 还没有时新建，只有属主能读写。
     pub fn open(path: &Path) -> Result<Self, DataError> {
+        create_private(path);
         Self::setup(Connection::open(path)?, Some(path.to_path_buf()))
     }
 
@@ -514,6 +527,7 @@ impl Meta {
             let target = dest
                 .to_str()
                 .ok_or_else(|| DataError::Meta(format!("路径不是 UTF-8：{}", dest.display())))?;
+            create_private(dest);
             match &self.path {
                 Some(path) if !self.detached() => {
                     let c = open_read_only(path)?;
@@ -553,6 +567,30 @@ impl Meta {
     /// 元数据库文件的路径；内存里的是 `None`。
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// 这台机器上别的用户读不读得到元数据库（或它的 WAL）：文件的权限位允许，所在的目录也进得去。更上面
+    /// 的目录不看。Windows 上不知道，算读不到。
+    pub fn readable_by_others(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(path) = &self.path else {
+                return false;
+            };
+            let mode = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.mode());
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let mut wal = path.clone().into_os_string();
+            wal.push("-wal");
+            let files = mode(path) | mode(Path::new(&wal));
+            let dir = mode(dir.unwrap_or(Path::new(".")));
+            // 组和其他人各看各的：既能进目录，又能读文件。
+            [(0o010, 0o040), (0o001, 0o004)]
+                .iter()
+                .any(|(enter, read)| dir & enter != 0 && files & read != 0)
+        }
+        #[cfg(not(unix))]
+        false
     }
 
     /// 文件系统 id：创建文件系统时生成的 128 位随机数，写成 32 个十六进制字符。快照的名字带着它。
