@@ -8,6 +8,8 @@ export type Health =
   /** 未达成。 */
   | { state: 'partial'; have: number; need: number; repairing: boolean; namesRemoved?: boolean }
   | { state: 'unreadable' }
+  /** 有内容的副本完好、却解不开：读不出来，等存储位置上线也没有用。 */
+  | { state: 'undecodable' }
   /** 一部分 object 的副本都在离线或需要处理的存储位置上：文件的状态按最差的 object 算。 */
   | { state: 'partly-unreadable' }
   | { state: 'cache-only' }

@@ -3581,6 +3581,42 @@ fn compression_is_a_setting_and_files_tell_how_they_are_stored() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
     assert!(!usage.contains("\"replica_bytes\":26000"), "{usage}");
+
+    // 副本完好却解不开的：核对文件时查得出来，文件的状态、下载、状态页和日志都说得出。
+    let meta = filestore_core::meta::Meta::open(&dir.path().join("fs.db")).unwrap();
+    let wrong = "UPDATE object SET size=size+1 WHERE codec='zstd'";
+    meta.with(|c| Ok(c.execute_batch(wrong)?)).unwrap();
+    drop(meta);
+    assert_eq!(post("/api/file/verify/start?path=/packed").0, 200);
+    let until = |what: &str, target: &str, part: &str| {
+        let start = std::time::Instant::now();
+        loop {
+            let s = get(target);
+            if s.contains(part) {
+                return s;
+            }
+            assert!(start.elapsed().as_secs() < 60, "{what}：{s}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let s = until(
+        "核对完",
+        "/api/file/verify?path=/packed",
+        "\"done\",\"plan\"",
+    );
+    assert!(
+        s.contains("\"corrupt\":0") && s.contains("\"why\":\""),
+        "{s}"
+    );
+    assert!(get("/api/ls?path=/").contains("\"state\":\"undecodable\""));
+    assert!(get("/api/status").contains("\"undecodable_object_count\":1"));
+    let tile = get("/api/file/tile?path=/packed&index=0");
+    assert!(!tile.contains("\"undecodable\":null"), "{tile}");
+    let (code, _) = http(&addr, "GET", "/api/download?path=/packed", &[], b"");
+    assert_eq!(code, 409);
+    let check = get("/api/download/check?path=/packed");
+    assert!(check.contains("解不开"), "{check}");
+    until("日志", "/api/events", "/packed 有内容读不出来");
 }
 
 /// 离线的存储位置上的副本确认不了：多余的副本先不删，列在它名下；用户可以不等，只删看过的那一批；

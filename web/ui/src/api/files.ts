@@ -26,7 +26,7 @@ interface ApiEntry {
 
 /** 文件的副本状况：各条目加起来需要几份、已有几份（按最差的 object 算），其中几份暂时读不到。 */
 interface ApiHealth {
-  state: 'ok' | 'partial' | 'unreadable' | 'partly-unreadable' | 'cache-only'
+  state: 'ok' | 'partial' | 'unreadable' | 'partly-unreadable' | 'cache-only' | 'undecodable'
   need: number
   have: number
   unavailable: number
@@ -257,7 +257,7 @@ interface ApiTile {
   offset: number
   length: number
   slices: { seq: number; start: number; length: number; objectId: string; objectOffset: number }[]
-  objects: { id: string; size: number; storedSize: number; codec: string; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[]; quarantined: { location: string; reason: 'corrupt' | 'missing'; at: number }[] }[]
+  objects: { id: string; size: number; storedSize: number; codec: string; undecodable: string | null; liveBytes: number; checksumAlgo: string; replicas: { location: string; available: boolean; verifiedAt: number | null; check: ReplicaCheck | null }[]; quarantined: { location: string; reason: 'corrupt' | 'missing'; at: number }[] }[]
 }
 
 /** 一个 tile 的细节：slice 的叠层、它们指向的 object 和各份副本。 */
@@ -273,6 +273,7 @@ export async function getTile(path: string[], index: number): Promise<TileDetail
       size: o.size,
       storedSize: o.storedSize,
       codec: o.codec,
+      undecodable: o.undecodable ?? undefined,
       checksumAlgo: o.checksumAlgo,
       liveBytes: o.liveBytes,
       replicas: o.replicas.map((x) => ({ location: x.location, status: x.available ? 'online' : 'offline', verifiedAt: x.verifiedAt, check: x.check ?? undefined })),

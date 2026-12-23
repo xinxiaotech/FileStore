@@ -79,6 +79,8 @@ pub enum Event {
     Checked(crate::data::CheckReport),
     /// 做了一次元数据库快照（可能被取消；一份也没放成的是 [`Event::Failed`]）。
     Snapshot(crate::snapshot::SnapshotReport),
+    /// 新发现的副本完好、却解不开的 object，和所属的 blob；每个只说一次。
+    Undecodable(Vec<(Option<crate::data::BlobId>, crate::data::Undecodable)>),
     Failed(String),
 }
 
@@ -328,6 +330,10 @@ impl Maintainer {
                     layer.flush_touches();
                     layer.flush_verified();
                     layer.release_idle_memory();
+                    let news = layer.take_undecodable_news();
+                    if !news.is_empty() {
+                        on_event(Event::Undecodable(news));
+                    }
                     let hit: Vec<LocationId> = view
                         .locations()
                         .into_iter()

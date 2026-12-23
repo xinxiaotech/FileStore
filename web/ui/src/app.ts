@@ -60,6 +60,10 @@ export function checkAttention(status: Status): AttentionItem[] {
   if (c && c.lostObjectCount > 0) {
     out.push({ level: 'bad', title: `上次检查发现 ${c.lostObjectCount.toLocaleString()} 个 object 没有好副本`, detail: '它们的副本都损坏或丢失，这部分数据读不出来，要从备份找回。', action })
   }
+  const broken = status.undecodableObjectCount
+  if (broken > 0) {
+    out.push({ level: 'bad', title: `${broken.toLocaleString()} 个 object 的副本完好，但解不开`, detail: '读到它们的文件会失败。每份副本都一样，不是存储位置的问题。先在设置页检查元数据库；哪些文件、什么原因写在后台事件里。', action })
+  }
   const h = status.recoveryHold
   if (h) {
     const from = h.origin === 'snapshot' ? '快照' : '备份'

@@ -19,6 +19,15 @@ const vCancelled = verifyOf(wedding, { phase: 'cancelled', progress: 0.3, allOnl
 const vOk = verifyOf(pano, { phase: 'done', allOnline: true })
 const vUnreachable = verifyOf(pano, { phase: 'done' })
 const vProblems = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults })
+const why = '记着 8388609 字节，压缩数据里写着 8388608 字节'
+const vUndecodable: VerifyFixture = {
+  ...vOk,
+  run: { ...vOk.run, tiles: vOk.run.tiles.map((t, i) => (i === 0 ? 'problem' : t)), undecodable: [{ tile: 0, objectId: vOk.tile(0).objects[0].id, why }] },
+  tile: (i) => {
+    const t = vOk.tile(i)
+    return i === 0 ? { ...t, objects: t.objects.map((o, n) => (n === 0 ? { ...o, codec: 'zstd', undecodable: why } : o)) } : t
+  },
+}
 const vProblemsPaused = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults, paused: true })
 
 /** 文件详情页加核对：格子可以按“能不能读”或“核对状态”着色，左边是核对的控制和结果。 */
@@ -56,6 +65,7 @@ export default {
     { id: 'fv-ok', title: '核对完成，全部无误', desc: '', el: <FileVerifyStory blob={pano} v={vOk} /> },
     { id: 'fv-unreachable', title: '核对完成，一部分接入不上', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
     { id: 'fv-problems', title: '核对完成，发现问题', desc: '核对完自动修复：另有完好副本的，有问题的副本被隔离，格子变成空心框（等待补齐）；第一个 tile 只有能修的问题，是空心框。没有另一份完好副本的 object 只能报告，数据要从备份找回；第二个 tile 里有一个这样的 object，保持红色。', el: <FileVerifyStory blob={pano} v={vProblems} /> },
+    { id: 'fv-undecodable', title: '核对完成，有内容解不开', desc: '副本都是完好的，但其中一个 object 解不开：单独说明，不算副本损坏、不隔离，所在的格子标成有问题。', el: <FileVerifyStory blob={pano} v={vUndecodable} firstTile={0} /> },
     { id: 'fv-problems-paused', title: '核对完成，有存储位置暂停了自动修复', desc: '和上一个是同样的问题，但丢失的副本所在的存储位置一次丢失了大量副本，暂停了自动修复：丢失的那份不隔离，格子保持红色，标“暂停了自动修复，没有隔离”，并说明到任务页处理；损坏的照常隔离。两份都有问题的 object 里丢失的那份不下结论，算“暂时无法修复”，不报告丢失。', el: <FileVerifyStory blob={pano} v={vProblemsPaused} /> },
   ],
 } satisfies StoryGroup

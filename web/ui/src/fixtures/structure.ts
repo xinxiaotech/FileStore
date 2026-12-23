@@ -57,7 +57,7 @@ function buildTile(spec: Spec, index: number): TileDetail {
     objects.push({
       id,
       size: len,
-      storedSize: Math.round(len * (spec.ratio ?? 1)),
+      storedSize: spec.ratio ? Math.round(len * spec.ratio) : len,
       codec: spec.ratio ? 'zstd' : 'none',
       checksumAlgo: 'CRC32',
       liveBytes: len,

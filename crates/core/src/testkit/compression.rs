@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::multi_location::{Multi, copies, lid};
 use super::{STRETCHED as KIB, stretch};
 use crate::compression;
-use crate::data::{Codec, CompactReport, DataError};
+use crate::data::{Codec, CompactReport, DataError, TileCheck, VerifyRuns, undecodable_count};
 use crate::storage::ObjectId;
 
 /// tile 是 16 KiB，object 最大 6 KiB。
@@ -156,9 +156,34 @@ fn bytes_that_are_intact_but_do_not_decode_are_not_a_damaged_copy() {
         assert!(matches!(e, DataError::Undecodable(..)), "{wrong}：{e}");
         assert!(e.to_string().contains("没有损坏"), "{e}");
         assert!(m.layer.suspects.lock().unwrap().is_empty());
+        // 读到就记下，每个只说一次；检查单独报告它，两份只解一遍。
+        let o = *m.replicas().keys().next().unwrap();
+        m.layer.read_at(id, 0, 10).unwrap_err();
+        let news = m.layer.take_undecodable_news();
+        assert!(news.len() == 1 && news[0].0 == Some(id) && news[0].1.0 == o);
+        let bad = |m: &Multi| {
+            let n = m
+                .layer
+                .placement_status(id)
+                .unwrap()
+                .undecodable_object_count;
+            assert_eq!(undecodable_count(&m.meta).unwrap(), n as u64);
+            n
+        };
+        assert_eq!(bad(&m), 1);
         let r = m.layer.check().unwrap();
         assert_eq!((r.checked, r.corrupt.len(), r.lost.len()), (2, 0, 0));
+        assert!(r.undecodable.len() == 1 && r.undecodable[0].0 == o);
         assert!(m.quarantined().is_empty());
+        let runs = VerifyRuns::default();
+        let run = runs.begin(&m.layer, id).unwrap().unwrap();
+        while run.step(&m.layer) {}
+        let v = runs.report(&m.layer, id).unwrap();
+        assert_eq!((v.ok, v.problems.len(), v.undecodable.len()), (2, 0, 1));
+        assert_eq!(v.tiles, vec![(0, TileCheck::Problem)]);
+        let tile = m.layer.tile_detail(id, 0).unwrap();
+        assert!(tile.objects[0].undecodable.is_some());
+        assert!(m.layer.take_undecodable_news().is_empty());
         // 写在它中间，整理要读它：做不成，写的和它都留着。
         m.layer.write_at(id, KIB, &[1; 10]).unwrap();
         m.flush(id).unwrap();
@@ -171,7 +196,25 @@ fn bytes_that_are_intact_but_do_not_decode_are_not_a_damaged_copy() {
         let mut want = data;
         want[KIB as usize..KIB as usize + 10].fill(1);
         assert_eq!(m.layer.read_at(id, 0, 6 * KIB).unwrap(), want);
+        // 检查解得开了，记录去掉。
+        assert_eq!(bad(&m), 1);
+        assert!(m.layer.check().unwrap().undecodable.is_empty());
+        assert_eq!(bad(&m), 0);
     }
+}
+
+/// 不去读也查得出来：检查每份副本时解一遍，定期检查也一样。
+#[test]
+fn a_periodic_check_finds_what_does_not_decode_before_anyone_reads_it() {
+    let m = setup(2, 2);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, &content(1)).unwrap();
+    m.flush(id).unwrap();
+    update(&m, "UPDATE object SET size=size+1");
+    m.clock.advance(DAY);
+    let r = m.layer.periodic_check_with(&mut |_, _| true).unwrap();
+    assert_eq!((r.checked, r.good, r.undecodable.len()), (2, 2, 1));
+    assert_eq!(m.layer.take_undecodable_news().len(), 1);
 }
 
 /// 放不放得下看存下的大小。

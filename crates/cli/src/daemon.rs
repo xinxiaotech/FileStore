@@ -345,6 +345,36 @@ fn lost_text(files: &[String]) -> Option<String> {
     })
 }
 
+/// 新发现的解不开的 object 写成日志里的几行，说出是哪个文件；很多时只列前几个。
+fn undecodable_lines(
+    meta: &Meta,
+    news: &[(
+        Option<filestore_core::data::BlobId>,
+        filestore_core::data::Undecodable,
+    )],
+) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let blobs: Vec<_> = news.iter().take(SHOWN).filter_map(|n| n.0).collect();
+    let files = filestore_core::naming::path::files_of_blobs(meta, &blobs).unwrap_or_default();
+    let mut out: Vec<String> = news
+        .iter()
+        .take(SHOWN)
+        .map(|(blob, (object, why))| {
+            let file = blob
+                .and_then(|b| files.get(&b).map(|f| f.path.clone()))
+                .unwrap_or("（没有找到所属的文件）".into());
+            format!("{file} 有内容读不出来：object {object} 的副本完好，但解不开（{why}）。不是存储位置的问题")
+        })
+        .collect();
+    if news.len() > SHOWN {
+        out.push(format!(
+            "另有 {} 个 object 也解不开，运行一次检查看全部",
+            news.len() - SHOWN
+        ));
+    }
+    out
+}
+
 /// 新出现的等着上线的存储位置各说一句，又能访问了时、自动接入很久没有回应时再说一句；没有变化的
 /// 不重复。
 /// `seen` 是上一次看到的。
@@ -715,48 +745,58 @@ pub(crate) fn start_daemon(
         o.live.clone(),
         tasks.clone(),
         Default::default(),
-        move |e| {
-            let cancelled = |c: bool| if c { "（已取消）" } else { "" };
-            let line = match e {
-                Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
-                Event::Reconciled(r)
-                    if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
-                {
-                    Some(format!(
-                        "调和{}：复制 {}，移除 {}，未满足 {}，出错 {}{}",
-                        cancelled(r.cancelled),
-                        r.copied,
+        {
+            let meta = o.meta.clone();
+            move |e| {
+                if let Event::Undecodable(news) = &e {
+                    for line in undecodable_lines(&meta, news) {
+                        eprintln!("{line}");
+                        log.push(line);
+                    }
+                    return;
+                }
+                let cancelled = |c: bool| if c { "（已取消）" } else { "" };
+                let line = match e {
+                    Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
+                    Event::Reconciled(r)
+                        if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
+                    {
+                        Some(format!(
+                            "调和{}：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                            cancelled(r.cancelled),
+                            r.copied,
+                            r.removed,
+                            r.unsatisfied,
+                            r.failed,
+                            r.protected_note()
+                        ))
+                    }
+                    // 什么也没改的不记（和任务页的最近结束的任务一样）。
+                    Event::Rechecked(r) => {
+                        let report = filestore_core::tasks::Report::Recheck(r);
+                        (report.cancelled() || report.changed_anything()).then(|| report.message())
+                    }
+                    Event::PeriodicChecked(r) => {
+                        let report = filestore_core::tasks::Report::PeriodicCheck(r);
+                        (report.cancelled() || report.changed_anything()).then(|| report.message())
+                    }
+                    Event::Checked(r) => Some(filestore_core::tasks::Report::Check(r).message()),
+                    Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
+                        "回收了 {} 个 object{}",
                         r.removed,
-                        r.unsatisfied,
-                        r.failed,
-                        r.protected_note()
-                    ))
+                        cancelled(r.cancelled)
+                    )),
+                    Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
+                        Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
+                    }
+                    Event::Snapshot(r) => Some(r.message()),
+                    Event::Failed(m) => Some(format!("后台任务出错：{m}")),
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    eprintln!("{line}");
+                    log.push(line);
                 }
-                // 什么也没改的不记（和任务页的最近结束的任务一样）。
-                Event::Rechecked(r) => {
-                    let report = filestore_core::tasks::Report::Recheck(r);
-                    (report.cancelled() || report.changed_anything()).then(|| report.message())
-                }
-                Event::PeriodicChecked(r) => {
-                    let report = filestore_core::tasks::Report::PeriodicCheck(r);
-                    (report.cancelled() || report.changed_anything()).then(|| report.message())
-                }
-                Event::Checked(r) => Some(filestore_core::tasks::Report::Check(r).message()),
-                Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
-                    "回收了 {} 个 object{}",
-                    r.removed,
-                    cancelled(r.cancelled)
-                )),
-                Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
-                    Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
-                }
-                Event::Snapshot(r) => Some(r.message()),
-                Event::Failed(m) => Some(format!("后台任务出错：{m}")),
-                _ => None,
-            };
-            if let Some(line) = line {
-                eprintln!("{line}");
-                log.push(line);
             }
         },
     );

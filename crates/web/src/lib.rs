@@ -1024,6 +1024,13 @@ fn status(svc: &Services) -> Response {
                 "quarantined_count",
                 svc.layer.quarantined_count().unwrap_or(0).to_string(),
             ),
+            // 现在记着的、副本完好却解不开的 object 数（读取或检查发现过的）。
+            (
+                "undecodable_object_count",
+                filestore_core::data::undecodable_count(&svc.meta)
+                    .unwrap_or(0)
+                    .to_string(),
+            ),
             (
                 "last_check",
                 tasks_api::last_check_json(svc).unwrap_or_else(|_| "null".into()),

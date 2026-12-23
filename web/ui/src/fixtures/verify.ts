@@ -86,12 +86,13 @@ export function verifyOf(blob: BlobFixture, sc: Scenario): VerifyFixture {
   const tiles = st.tiles.map((t) => (t.sliceCount === 0 ? null : tileCheckOf(items.filter((x) => x.tile === t.index).map((x) => state.get(x)!))))
   const run: VerifyRun = {
     phase: sc.phase,
-    plan: { replicaCount: total, bytes: items.reduce((n, x) => n + x.obj.size, 0), remote: sc.remote ?? [] },
+    plan: { replicaCount: total, bytes: items.reduce((n, x) => n + x.obj.storedSize, 0), remote: sc.remote ?? [] },
     done: doneN,
     tiles,
     counts,
     unreachableAt: [...unreachableAt],
     problems,
+    undecodable: [],
     quarantined,
   }
   const tile = (i: number): TileDetail => {

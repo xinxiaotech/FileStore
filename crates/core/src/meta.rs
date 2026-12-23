@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -49,8 +49,11 @@ CREATE TABLE IF NOT EXISTS object(
     codec TEXT NOT NULL,
     key_id TEXT,
     live_bytes INTEGER NOT NULL,
-    incompressible INTEGER NOT NULL DEFAULT 0
+    incompressible INTEGER NOT NULL DEFAULT 0,
+    undecodable TEXT
 );
+CREATE INDEX IF NOT EXISTS object_undecodable ON object(object_id)
+    WHERE undecodable IS NOT NULL;
 CREATE TABLE IF NOT EXISTS replica(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
@@ -336,6 +339,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         tx.execute_batch(
             "ALTER TABLE object ADD COLUMN incompressible INTEGER NOT NULL DEFAULT 0",
         )?;
+    }
+    // 版本 23：object 记下存下的字节完好却解不开的原因；它的索引由建表建出，所以也要在版本 12 之前。
+    if (1..23).contains(&from)
+        && has_table(&tx, "object")?
+        && !has_column(&tx, "object", "undecodable")?
+    {
+        tx.execute_batch("ALTER TABLE object ADD COLUMN undecodable TEXT")?;
     }
     // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
     // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
@@ -1126,6 +1136,7 @@ mod version_tests {
                 "file_tag_by_rule",
                 "file_tag_by_value",
                 "inode_by_blob",
+                "object_undecodable",
                 "replica_quarantined",
                 "replica_verified",
                 "slice_by_object",

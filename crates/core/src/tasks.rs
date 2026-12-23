@@ -510,7 +510,12 @@ impl Report {
             // 只在有到期的副本时才做，核对了就留着（一天最多一轮）。
             Report::PeriodicCheck(r) => r.checked + r.unreachable > 0,
             Report::ResumeRepair(r) => r.checked > 0,
-            Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
+            Report::Recheck(r) => {
+                r.changed_replicas()
+                    || r.held > 0
+                    || !r.lost.is_empty()
+                    || !r.undecodable.is_empty()
+            }
             Report::Compact(r) => r.compacted + r.compressed + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
@@ -564,7 +569,7 @@ impl Report {
                     String::new()
                 },
                 refound_note(r),
-                lost_note(r),
+                undecodable_note(r) + &lost_note(r),
                 paused_note(r)
             ),
             Report::Recheck(r) => format!(
@@ -575,7 +580,7 @@ impl Report {
                 r.unreachable,
                 r.repaired,
                 refound_note(r),
-                lost_note(r),
+                undecodable_note(r) + &lost_note(r),
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
@@ -586,7 +591,7 @@ impl Report {
                 r.unreachable,
                 r.repaired,
                 refound_note(r),
-                lost_note(r),
+                undecodable_note(r) + &lost_note(r),
                 paused_note(r)
             ),
             Report::Compact(r) => format!(
@@ -640,6 +645,14 @@ fn refound_note(r: &CheckReport) -> String {
             "，在别的存储位置上找回 {} 份没有记录的副本",
             r.refound.len()
         )
+    }
+}
+
+/// 检查发现有 object 副本完好、却解不开时补的一句。
+fn undecodable_note(r: &CheckReport) -> String {
+    match r.undecodable.len() {
+        0 => String::new(),
+        n => format!("；{n} 个 object 的副本完好，但解不开，读不出来"),
     }
 }
 

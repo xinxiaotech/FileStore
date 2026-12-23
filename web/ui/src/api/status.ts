@@ -53,6 +53,8 @@ export interface Status {
   repairPaused: RepairPauseInfo[]
   /** 点名了已经移除的存储位置的设置，每个这样的存储位置一句，例如“副本要求 归档（第 3 条 · 预期位置） 点名的已移除的存储位置 3d5a90c1”。 */
   namedRemoved: string[]
+  /** 副本完好、却解不开的 object 数。 */
+  undecodableObjectCount: number
   /** 恢复保护；没有是 null。 */
   recoveryHold: RecoveryHold | null
 }

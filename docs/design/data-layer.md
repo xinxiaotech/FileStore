@@ -28,7 +28,8 @@ blob(blob_id, length, created_at, delete_started_at)   -- 记录在 Create 时�
 slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
     索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
-object(object_id, size, stored_size, checksum, codec, key_id, live_bytes, incompressible)   -- incompressible 为 1 表示试过压缩、压不动
+object(object_id, size, stored_size, checksum, codec, key_id, live_bytes, incompressible, undecodable)   -- incompressible 为 1 表示试过压缩、压不动；undecodable 非空表示存下的字节完好、却解不开，内容是原因
+    索引 (object_id)，只含解不开的行
 replica(object_id, location_id, expire_at, verified_at, quarantined_at, quarantine_reason, fallback)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离；fallback 为 1 表示是放在备用存储位置上的备用副本
     索引 (location_id, object_id)，只含被隔离的行
 location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
@@ -153,9 +154,9 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 
 **读**：
 
-- 先核对存下的字节的大小和校验和，和没有压缩的一样；检查、复制、隔离、找回、迁移都只看存下的字节，不解压，各份副本一模一样。
+- 先核对存下的字节的大小和校验和，和没有压缩的一样；复制、隔离、找回、迁移都只看存下的字节，不解压，各份副本一模一样；检查另外解一遍（见完整性设计）。
 - 解压之前先核对压缩数据自己写着的原来的大小，和 `size` 不同就不解：不会因为坏了的记录占掉大量内存。解出来的大小不对、后面有多余的内容，也算解不开。
-- **校验和对、却解不开**：每份副本的内容都一样，换一份也没有用，也说明不了哪份副本坏了。所以不换副本、不隔离、不记成损坏，报告一个单独的错误，说明是解不开，不是盘的问题。
+- **校验和对、却解不开**：每份副本的内容都一样，换一份也没有用，也说明不了哪份副本坏了。所以不换副本、不隔离、不记成损坏，报告一个单独的错误，说明是解不开，不是盘的问题，并记在 object 上（`undecodable`）；之后又解得开时去掉。
 - **不认识的编码**：同样报告清楚，不把存下的字节当作内容交出去。以后的版本写的元数据库结构版本更高，旧程序本来就打不开它；不知道压缩的旧程序也一样。
 
 **和加密的关系**：加密过的数据压不动，所以先压缩、再加密；读的时候反过来。

@@ -2,7 +2,7 @@ import { createContext, useContext, useState, type ReactNode } from 'react'
 import { size, span } from '../format'
 import { visibleSegments, type BlobStructure, type ObjectInfo, type Readable, type TileDetail, type TileInfo } from '../model/structure'
 import { REPLICA_CHECK_TEXT, TILE_CHECK_TEXT, tileCheckOf, worstCheck, type ReplicaCheck, type TileCheck } from '../model/verify'
-import { Chip, type Kind } from './parts'
+import { Chip, Note, type Kind } from './parts'
 import { UnreachableTip } from './VerifyTips'
 
 const READ_TEXT: Record<Readable, string> = { all: '可读', partial: '部分可读', none: '暂不可读' }
@@ -262,6 +262,7 @@ function TilePanel({ t, compactAt, now, by }: { t: TileDetail; compactAt: number
                   <dt>仍在用</dt><dd>{size(obj.liveBytes)}（{Math.round((obj.liveBytes / obj.size) * 100)}%）</dd>
                   <dt>校验和</dt><dd>{obj.checksumAlgo}</dd>
                 </dl>
+                {obj.undecodable && <Note kind="bad">副本完好，但解不开：{obj.undecodable}。每份副本都一样，不是存储位置的问题。</Note>}
                 <div className="label" style={{ margin: '10px 0 6px' }}>副本</div>
                 <div className="stack" style={{ gap: 6 }}>
                   {obj.replicas.map((r) => (

@@ -25,6 +25,7 @@
 | object | `Object` | blob 数据的不可变片段，复制和迁移的单位 |
 | 编码 | codec，`Codec`，列 `object.codec`，取值 `none`、`zstd` | 一个 object 存下的字节是原样还是压缩过的 |
 | 压不动的（object） | 列 `object.incompressible` | 试过压缩、省不下多少的 object，手动整理不再为压缩读它 |
+| 解不开（的 object） | undecodable，列 `object.undecodable`（原因），模块 `data/undecodable`，字段 `undecodable_object_count`，文件状态的值 `undecodable` | 存下的字节和校验和对得上，却解不出内容；每份副本都一样，不算损坏、不隔离 |
 | 存下的大小 | `stored_size`，合计写作 `stored_bytes` | object（或文件的数据）压缩之后的字节数，一份副本占的空间；`size` 是压缩之前的 |
 | 副本 | `Replica` | 某个 object 在某个存储位置上的一份拷贝 |
 | 核对 | verify，字段 `verified_at` | 把一份副本整份读出，核对大小和校验和；结果是无误、有问题，或接入不上 |

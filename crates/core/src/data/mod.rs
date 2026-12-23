@@ -23,6 +23,7 @@ pub(crate) mod replica_stream;
 mod resolve;
 mod scratch;
 mod survey;
+mod undecodable;
 mod unreadable;
 mod verify;
 mod waits;
@@ -69,6 +70,7 @@ pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport
 use resolve::{SliceSpan, resolve};
 pub use survey::{DrainBlockers, DrainWaits, Survey};
 pub(crate) use survey::{occupancies, overview};
+pub use undecodable::{Undecodable, undecodable_count};
 pub use unreadable::Unconfirmed;
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
@@ -210,6 +212,8 @@ pub struct DataLayer {
     pub(crate) verified: confirm::Verified,
     /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
     pub(crate) unreadable: Mutex<unreadable::Unreadable>,
+    /// 发现的解不开的 object（见 `undecodable` 模块）。
+    undecodable: Mutex<undecodable::Noted>,
     /// 已经看过、现在淘汰不了的缓存副本（见 `backlog` 模块）。
     backlog: Arc<Mutex<backlog::Backlog>>,
     /// 最近读过的 object 的内容，只给用户的读取用。
@@ -276,6 +280,7 @@ impl DataLayer {
             touches: Mutex::default(),
             verified: confirm::Verified::default(),
             unreadable: Mutex::default(),
+            undecodable: Mutex::default(),
             backlog: Arc::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
@@ -1652,8 +1657,10 @@ codec,
             ReadFor::Content,
         )?;
         // 存下的字节核对过了，解不开的话换一份副本也一样，不算哪份副本坏了。
-        codec::decode(stored, &s.codec, s.size)
-            .map_err(|why| DataError::Undecodable(s.object_id, why))
+        codec::decode(stored, &s.codec, s.size).map_err(|why| {
+            self.note_decoding(s.object_id, Some(&why));
+            DataError::Undecodable(s.object_id, why)
+        })
     }
 
     /// 取一份通过核对的副本存下的字节，不解开。

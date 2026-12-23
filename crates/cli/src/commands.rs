@@ -1687,6 +1687,13 @@ pub(crate) fn maintain_status(
             (false, None) => format!("存储位置 {} 没有接入", l.name),
         });
     }
+    let undecodable = filestore_core::data::undecodable_count(meta).map_err(|e| e.to_string())?;
+    if undecodable > 0 {
+        todo.push(format!(
+            "{undecodable} 个 object 的副本完好，但解不开，读不出来：运行 maintain check 看是哪些和原因。\
+             先用 metadata verify 看元数据库是否完好；是更新的版本写的就换用那个版本，不然只能从备份找回"
+        ));
+    }
     if v.under_replicated_count > 0 {
         // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
         let policy = policy_store::get(meta).map_err(|e| e.to_string())?;
@@ -1819,9 +1826,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             if r.changed_replicas() {
                 reconcile_and_repair(&o.layer, &o.meta, "调和：", &mut out)?;
             }
-            if !r.lost.is_empty() {
-                return Err(LOST.into());
-            }
+            failed_check(&r)?;
         }
         MaintainCommand::Waiting => {
             let o = open_all(db, Need::Report)?;
@@ -1912,6 +1917,17 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
     Ok(())
 }
 
+/// 检查发现有读不出来的数据时，命令失败。
+fn failed_check(r: &filestore_core::data::CheckReport) -> Result<(), Failure> {
+    if !r.lost.is_empty() {
+        return Err(LOST.into());
+    }
+    if !r.undecodable.is_empty() {
+        return Err("有 object 的内容解不开".into());
+    }
+    Ok(())
+}
+
 /// 检查发现有 object 没有好副本时命令的失败说明。
 const LOST: &str = "有 object 的所有副本都已丢失";
 
@@ -1989,6 +2005,15 @@ fn write_check_report(
     }
     for o in &r.lost {
         lines.push(format!("  已丢失：object {o}"));
+    }
+    if !r.undecodable.is_empty() {
+        lines.push(format!(
+            "{} 个 object 的副本完好，但解不开，读不出来（每份副本都一样，不是存储位置的问题，没有隔离）：",
+            r.undecodable.len()
+        ));
+        for (o, why) in &r.undecodable {
+            lines.push(format!("  解不开：object {o}：{why}"));
+        }
     }
     if !r.unsure.is_empty() {
         lines.push(format!(
@@ -2111,9 +2136,7 @@ pub(crate) fn submit_and_wait(
     match report {
         Some(Report::Check(r)) => {
             write_check_report(out, layer, meta, &r)?;
-            if !r.lost.is_empty() {
-                return Err(LOST.into());
-            }
+            failed_check(&r)?;
         }
         Some(Report::Reconcile(r)) => writeln!(out, "{}", reconcile_line(&r)).map_err(gone)?,
         Some(Report::Reclaim(r)) => writeln!(out, "{}", reclaim_line(r)).map_err(gone)?,

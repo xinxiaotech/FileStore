@@ -108,6 +108,8 @@ pub struct ObjectDetail {
     /// 存下的大小：一份副本占的空间。
     pub stored_size: u64,
     pub codec: Codec,
+    /// 存下的字节完好、却解不开的原因；读取或检查发现过才有。
+    pub undecodable: Option<String>,
     /// 仍被 slice 引用、没被遮住的字节数。
     pub live_bytes: u64,
     /// 算数的副本；被隔离的不在其中。
@@ -204,6 +206,8 @@ pub struct PlacementStatus {
     pub unreadable_object_count: usize,
     /// 这些读不到的 object 的副本所在的存储位置。
     pub unreadable_at: Vec<LocationId>,
+    /// 副本完好、却解不开的 object 数（读取或检查发现过的）：不管有没有副本在线，都读不出来。
+    pub undecodable_object_count: usize,
     /// 只有缓存副本、还没有持久副本的 object 数。
     pub cache_only_object_count: usize,
     /// 靠缓存副本才达到保底份数的 object 数：持久副本按计数键算不够保底份数，有缓存副本补着。
@@ -523,6 +527,7 @@ impl DataLayer {
             })
             .collect();
         slices.sort_by_key(|s| s.seq);
+        let undecodable = self.undecodable_of(id)?;
         let mut objects: Vec<ObjectDetail> = Vec::new();
         for row in &rows {
             if objects.iter().any(|o| o.id == row.object_id) {
@@ -533,6 +538,10 @@ impl DataLayer {
                 size: row.size,
                 stored_size: row.stored_size,
                 codec: row.codec.clone(),
+                undecodable: undecodable
+                    .iter()
+                    .find(|(o, _)| *o == row.object_id)
+                    .map(|(_, why)| why.clone()),
                 live_bytes: live.get(&row.object_id).copied().unwrap_or(0),
                 replicas: replicas
                     .get(&row.object_id)
@@ -675,6 +684,7 @@ impl DataLayer {
         }
         Ok(PlacementStatus {
             object_count: replicas.len(),
+            undecodable_object_count: self.undecodable_in(id)?,
             clauses,
             // 没有数据：没有东西要保，算已达成。
             min_copies: {
