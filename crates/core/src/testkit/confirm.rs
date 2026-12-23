@@ -110,6 +110,31 @@ fn a_copy_confirmed_within_the_window_is_not_read_again() {
     }
 }
 
+/// 核对途中系统时钟往回走：刚读的照样算，不一遍遍重读。
+#[test]
+fn a_clock_that_steps_back_does_not_cause_endless_reading() {
+    let (m, _, o) = lowered(|_, _| {});
+    confirm_window::set(&m.meta, Some(0)).unwrap();
+    // 真的一遍遍重读时，读到第三次就出错，测试不会停不下来。
+    m.controls[0].hold(Op::Get);
+    let removed = std::thread::scope(|s| {
+        let work = s.spawn(|| m.layer.reconcile().unwrap().removed);
+        m.controls[0].wait_held(1);
+        m.clock.set(crate::clock::Timestamp(1000));
+        m.clock.tick(1);
+        m.controls[0].release(Op::Get);
+        while !work.is_finished() {
+            if m.controls[0].gets() >= 3 {
+                m.controls[0].set_offline(true);
+            }
+            std::thread::yield_now();
+        }
+        work.join().unwrap()
+    });
+    assert_eq!((removed, m.controls[0].gets()), (1, 1));
+    assert_eq!(at(&m, o), BTreeSet::from([0]));
+}
+
 /// 核对通过之后又发现坏了：之前的核对时间不算数，不能凭它删掉好的那份。
 #[test]
 fn a_later_failure_cancels_an_earlier_confirmation() {

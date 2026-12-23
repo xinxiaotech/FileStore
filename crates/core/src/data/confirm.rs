@@ -57,6 +57,9 @@ pub(super) struct Confirming {
     pub trust: Option<LocationId>,
     /// 处理它的时候确认过现在还在的存储位置：读得到自己的身份标记，或者刚从那里读出了好的副本。
     pub relied: BTreeSet<LocationId>,
+    /// 处理它的时候读出来核对通过的。不只看核对时间：时钟往回走的时候，刚读的也不像最近核对过，
+    /// 会一遍遍重读。
+    read: BTreeSet<LocationId>,
 }
 
 impl Confirming {
@@ -68,6 +71,7 @@ impl Confirming {
             began,
             trust: None,
             relied: BTreeSet::new(),
+            read: BTreeSet::new(),
         }
     }
 }
@@ -130,7 +134,10 @@ impl DataLayer {
         // 一时读不出来、靠不住的。
         let mut refused: BTreeSet<LocationId> = BTreeSet::new();
         loop {
-            let replicas = self.replicas_with_recent(of.object, of.began)?;
+            let mut replicas = self.replicas_with_recent(of.object, of.began)?;
+            for r in &mut replicas.counted {
+                r.recent |= of.read.contains(&r.loc);
+            }
             let online = |id| available(view, id) && !refused.contains(&id);
             let ready = |r: &super::Replica| r.recent && !refused.contains(&r.loc);
             let trusted = |r: &super::Replica| of.trust == Some(r.loc) && !available(view, r.loc);
@@ -179,8 +186,11 @@ impl DataLayer {
                 ));
             };
             match self.check_replica(of.object, next.loc, of.size, of.checksum) {
-                // 记下了核对时间，下一圈就算确认过。内容对得上，那里就是原来的存储位置。
-                ReplicaCheck::Ok => _ = of.relied.insert(next.loc),
+                // 内容对得上，那里就是原来的存储位置。
+                ReplicaCheck::Ok => {
+                    of.relied.insert(next.loc);
+                    of.read.insert(next.loc);
+                }
                 ReplicaCheck::Missing | ReplicaCheck::Corrupt => {
                     self.suspect_if_repairable(of, view, next.loc)?;
                     return Ok(Confirmed::Problem);

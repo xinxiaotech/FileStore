@@ -41,18 +41,26 @@ impl Clock for SystemClock {
 #[derive(Clone, Debug, Default)]
 pub struct ManualClock {
     millis: Arc<AtomicU64>,
+    /// 每问一次往前走这么多毫秒。
+    tick: Arc<AtomicU64>,
 }
 
 impl ManualClock {
     pub fn new(start: Timestamp) -> Self {
         Self {
             millis: Arc::new(AtomicU64::new(start.0)),
+            tick: Arc::default(),
         }
     }
 
     pub fn advance(&self, d: Duration) {
         self.millis
             .fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// 之后每问一次时间就往前走 `millis` 毫秒，像做事总要花一点时间那样。
+    pub fn tick(&self, millis: u64) {
+        self.tick.store(millis, Ordering::SeqCst);
     }
 
     pub fn set(&self, t: Timestamp) {
@@ -62,7 +70,8 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Timestamp {
-        Timestamp(self.millis.load(Ordering::SeqCst))
+        let tick = self.tick.load(Ordering::SeqCst);
+        Timestamp(self.millis.fetch_add(tick, Ordering::SeqCst))
     }
 }
 
