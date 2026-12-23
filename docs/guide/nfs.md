@@ -95,7 +95,7 @@ After=filestore.service
 |---|---|
 | `fsid=1` | 必须写。给这个共享一个固定的编号，重启之后客户端才认得它。有几个 FileStore 共享时各用一个数 |
 | `mp` | `/srv/fs` 没有挂上时不共享，免得客户端写进下面的空目录 |
-| `no_root_squash` | 客户端的 root 在共享里也是 root。k3s 需要它；只给普通电脑用时可以去掉，更安全，但客户端的 root 就不能改属主 |
+| `no_root_squash` | 客户端的 root 在共享里也是 root。k3s 需要它；只给普通电脑用时可以去掉，更安全：客户端的 root 就当作没有特权的用户，不能新建顶层目录、不能改属主，这些到服务器上做 |
 | `no_subtree_check` | 常规写法，少一些出错的可能 |
 
 再写入 `/etc/nfs.conf.d/filestore.conf`：
@@ -134,10 +134,10 @@ mount -t nfs4 -o vers=4.2,hard 192.168.1.10:/srv/fs /mnt/fs
 192.168.1.10:/srv/fs /mnt/fs nfs4 vers=4.2,hard,_netdev,nofail 0 0
 ```
 
-**文件归谁**：NFS 只传用户和组的编号，不传名字。两台电脑上同一个人的编号要一样（用 `id` 看）。刚建好的共享只有 root 能写，先给自己建一个目录，编号换成自己的：
+**文件归谁**：NFS 只传用户和组的编号，不传名字。两台电脑上同一个人的编号要一样（用 `id` 看）。刚建好的共享只有 root 能写，先**在装 FileStore 的机器上**给自己建一个目录，编号换成自己的（在客户端上做，去掉了 `no_root_squash` 时会报 `Permission denied`）：
 
 ```sh
-mkdir /mnt/fs/me && chown 1000:1000 /mnt/fs/me      # 以 root 运行
+mkdir /srv/fs/me && chown 1000:1000 /srv/fs/me      # 以 root 运行
 ```
 
 ## 三、在 k3s 里用（试过，单节点的 k3s，csi-driver-nfs v4.13.6）
