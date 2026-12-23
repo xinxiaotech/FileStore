@@ -3,6 +3,7 @@ import { ApiError, errorText } from '../api'
 import { download, downloadProblem, du, getFileDetail, listDir, mkdir, pathOf, remove, rename, setFileTags, type DirEntry } from '../api/files'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import { rulesOfDir } from '../api/rules'
 import type { DeleteTarget, DownloadProblem, MovePicker } from '../model/fileOps'
 import type { FileTag } from '../model/files'
@@ -38,37 +39,36 @@ type Op =
 export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (c: FileChange) => void }): { act: (action: FileAction, name?: string) => void; dialogs: ReactNode } {
   const { notify, status } = useApp()
   const [op, setOp] = useState<Op>()
-  /** 一个请求还没回来时，不再发第二个（连点两下“删除”）。 */
-  const busy = useRef(false)
+  const sent = useSubmit()
+  const { reset } = sent
   /** 目录选择器读到第几次了：晚到的旧结果不要盖掉新的。 */
   const pickerTurn = useRef(0)
-  const close = useCallback(() => setOp(undefined), [])
+  const close = useCallback(() => {
+    reset()
+    setOp(undefined)
+  }, [reset])
   const names = o.entries.map((e) => e.name)
   const rules = useRuleEditor(() => {})
 
-  /** 发一个写请求：成了就关对话框、报告、通知页面；不成就报告原因。onError 返回 true 表示它自己处理了。 */
-  const submit = (request: Promise<unknown>, done: string, failed: string, change: FileChange, onError?: (e: unknown) => boolean) => {
-    if (busy.current) return
-    busy.current = true
-    request
-      .then(
-        () => {
-          close()
-          notify('ok', done)
-          o.onChanged(change)
-        },
-        (e: unknown) => {
-          if (onError?.(e)) return
-          close()
-          notify('bad', `${failed}：${errorText(e)}`)
-        },
-      )
-      .finally(() => {
-        busy.current = false
-      })
+  /** 发一个写请求：成了就关对话框、报告、通知页面；不成时对话框留着，写明原因。onError 返回 true 表示它自己说明了。 */
+  const submit = (request: () => Promise<unknown>, done: string, failed: string, change: FileChange, onError?: (e: unknown) => boolean) => {
+    // 一个请求还没回来时，不再发第二个（连点两下“删除”）。
+    if (sent.sending.current) return
+    sent.submit(
+      request(),
+      failed,
+      (_, shown) => {
+        if (shown) close()
+        notify('ok', done)
+        o.onChanged(change)
+      },
+      onError,
+    )
   }
 
   const openPicker = (path: string[]) => {
+    // 换了目录，上次没有移成的原因就不对了。
+    reset()
     const turn = ++pickerTurn.current
     listDir(path).then(
       (l) => {
@@ -134,22 +134,26 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
   if (op?.kind === 'mkdir') {
     dialog = (
       <MkdirDialog
+        busy={sent.busy}
+        error={sent.error}
         parent={pathOf(o.dir)}
         siblings={names}
         rulesFrom={op.rulesFrom}
         onCancel={close}
-        onCreate={(name) => submit(mkdir([...o.dir, name]), `已新建目录“${name}”。`, '新建目录失败', { kind: 'mkdir', name })}
+        onCreate={(name) => submit(() => mkdir([...o.dir, name]), `已新建目录“${name}”。`, '没有新建', { kind: 'mkdir', name })}
       />
     )
   } else if (op?.kind === 'rename') {
     const from = op.entry.name
     dialog = (
       <RenameDialog
+        busy={sent.busy}
+        error={sent.error}
         name={from}
         kind={op.entry.kind}
         siblings={names}
         onCancel={close}
-        onSave={(to) => submit(rename([...o.dir, from], [...o.dir, to]), `已把“${from}”改名为“${to}”。`, '改名失败', { kind: 'rename', name: from, to })}
+        onSave={(to) => submit(() => rename([...o.dir, from], [...o.dir, to]), `已把“${from}”改名为“${to}”。`, '没有改名', { kind: 'rename', name: from, to })}
       />
     )
   } else if (op?.kind === 'move') {
@@ -157,6 +161,8 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
     const to = op.picker.path
     dialog = (
       <MoveDialog
+        busy={sent.busy}
+        error={sent.error}
         from={pathOf([...o.dir, name])}
         kind={op.entry.kind}
         picker={op.picker}
@@ -165,7 +171,7 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
         onUp={() => openPicker(to.slice(0, -1))}
         onCancel={close}
         onMove={() =>
-          submit(rename([...o.dir, name], [...to, name]), `已把“${name}”移到 ${pathOf(to)}。`, '移动失败', { kind: 'move', name, to }, (e) => {
+          submit(() => rename([...o.dir, name], [...to, name]), `已把“${name}”移到 ${pathOf(to)}。`, '没有移动', { kind: 'move', name, to }, (e) => {
             // 目标目录里有同名的：留在对话框里说明，让用户换一个目录或先去改名。
             if (!(e instanceof ApiError && e.status === 409)) return false
             setOp((cur) => (cur?.kind === 'move' ? { ...cur, conflict: true } : cur))
@@ -177,15 +183,17 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
   } else if (op?.kind === 'delete') {
     const name = op.entry.name
     const recursive = op.target.kind === 'dir' && !op.target.empty
-    dialog = <DeleteDialog t={op.target} onCancel={close} onConfirm={() => submit(remove([...o.dir, name], recursive), `已删除“${name}”。占用的空间约 ${shortSpan(status.gcGrace)}后腾出来，在任务页看得到。`, '删除失败', { kind: 'delete', name })} />
+    dialog = <DeleteDialog t={op.target} busy={sent.busy} error={sent.error} onCancel={close} onConfirm={() => submit(() => remove([...o.dir, name], recursive), `已删除“${name}”。占用的空间约 ${shortSpan(status.gcGrace)}后腾出来，在任务页看得到。`, '没有删除', { kind: 'delete', name })} />
   } else if (op?.kind === 'tags') {
     const name = op.entry.name
     dialog = (
       <EditFileTagsDialog
+        busy={sent.busy}
+        error={sent.error}
         name={name}
         fileTags={op.fileTags}
         onCancel={close}
-        onSave={(fileTags, note) => submit(setFileTags([...o.dir, name], fileTags, note), `已保存“${name}”的标签。`, '保存标签失败', { kind: 'tags', name })}
+        onSave={(fileTags, note) => submit(() => setFileTags([...o.dir, name], fileTags, note), `已保存“${name}”的标签。`, '没有保存', { kind: 'tags', name })}
       />
     )
   } else if (op?.kind === 'download-failed') {

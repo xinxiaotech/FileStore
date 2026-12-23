@@ -254,10 +254,11 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
 }
 
 /** 确认卸载：正在用它的程序会出错。autoMount：它是自动挂载的，卸载会一并去掉记录。 */
-export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?: boolean; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
+export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?: boolean; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
       title="卸载"
+      error={p.error}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
@@ -273,22 +274,24 @@ export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?:
 }
 
 /** 选挂载点时顺手在服务器上新建一个目录。siblings：这个目录里已有的子目录名。 */
-export function NewMountDirDialog(p: { host: string; parent: string; siblings: string[]; onCancel: () => void; onCreate: (name: string) => void }) {
+export function NewMountDirDialog(p: { host: string; parent: string; siblings: string[]; busy?: boolean; error?: string; onCancel: () => void; onCreate: (name: string) => void }) {
   const [name, setName] = useState('')
   const n = name.trim()
   const problem = !n ? null : /[/\\]/.test(n) ? '名字里不能有 / 或 \\' : n === '.' || n === '..' ? '不能用 . 或 .. 作名字' : p.siblings.includes(n) ? '这个目录里已经有叫这个名字的目录' : null
   return (
     <Dialog
       title="新建目录"
+      error={p.error}
+      why={!n ? '先填目录名' : null}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={!n || !!problem} onClick={() => p.onCreate(n)}>新建</button>
+          <button type="button" className="btn primary" disabled={p.busy || !n || !!problem} onClick={() => p.onCreate(n)}>{p.busy ? '正在新建…' : '新建'}</button>
         </>
       }
     >
       <span className="muted">建在 {p.host} 上的 <span className="mono">{p.parent}</span> 里，不是文件系统里的目录。</span>
-      <Field label="目录名" value={name} onChange={setName} hint={problem ?? undefined} />
+      <Field label="目录名" value={name} onChange={setName} error={problem} />
     </Dialog>
   )
 }

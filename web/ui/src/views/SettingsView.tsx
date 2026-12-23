@@ -23,6 +23,8 @@ export interface SettingsViewProps {
   /** 正在编辑的文件系统级设置，开始时等于 data.defaults；data.defaults 没有时不用给。 */
   defaults?: SettingsDefaults
   onDefaults: (d: SettingsDefaults) => void
+  /** 上次没有保存成的原因，写在“保存”上面；改过的都还在。 */
+  saveError?: string
   /** 保存文件系统级设置；没有改动时按钮不可点。 */
   onSave: () => void
 }
@@ -30,7 +32,7 @@ export interface SettingsViewProps {
 /** 确认有效期最长几天，和服务端的一样。 */
 const CONFIRM_MAX_DAYS = 30
 
-export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const window = f ? durationMs(f.confirmWindow) : 0
   const windowOk = window != null && window >= 0 && window <= CONFIRM_MAX_DAYS * 24 * 3600_000
@@ -112,7 +114,8 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               ) : (
                 <div className="row" style={{ justifyContent: 'space-between' }}><span>离线时通知我</span>{todo}</div>
               )}
-              <div className="row"><button type="button" className="btn primary" disabled={!changed || !windowOk} onClick={onSave}>保存</button></div>
+              {saveError && <Note kind="bad">{saveError}</Note>}
+              <div className="row"><button type="button" className="btn primary" disabled={!changed || !windowOk} onClick={onSave}>保存</button>{!changed && <small className="muted">还没有改</small>}</div>
             </div>
           </Card>
           ) : d.defaultsError ? (

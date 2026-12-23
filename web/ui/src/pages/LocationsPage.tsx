@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiError, errorText } from '../api'
 import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startSpeedTest, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
@@ -33,7 +33,7 @@ type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind | 'enable' | 'speed-test'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
 /** 排空前的确认：先预览。设置了备用存储位置时，对话框问这次排空可不可以用它，所以还要读放置策略。 */
-function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
+function DrainConfirm({ l, busy, error, onCancel, onConfirm }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
   const policy = useLoad(getPolicy, [])
   const [allowFallback, setAllowFallback] = useState(true)
   const { state, again, stop } = useLocationPreview({ name: l.name, change: 'drain', noFallback: !allowFallback })
@@ -51,6 +51,8 @@ function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: (
       policyError={policy.error ?? null}
       allowFallback={allowFallback}
       onFallback={setAllowFallback}
+      busy={busy}
+      error={error}
       onOpenPolicy={() => navigate('policy')}
       onCancel={onCancel}
       onConfirm={() => onConfirm(allowFallback)}
@@ -110,23 +112,23 @@ function ForceRemoveConfirm({ l, onCancel, onRemoved }: { l: LocationInfo; onCan
 }
 
 /** 下线、移除前的确认：用现数的份数和大小，没有数完时对话框里说明。下线时后端给不出涉及哪些文件，对话框在那里标“未实现”。 */
-function CountedConfirm({ kind, l, onCancel, onConfirm }: { kind: 'take-offline' | 'remove'; l: LocationInfo; onCancel: () => void; onConfirm: () => void }) {
+function CountedConfirm({ kind, l, busy, error, onCancel, onConfirm }: { kind: 'take-offline' | 'remove'; l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   const { now } = useApp()
   const { usage, uncounted, again } = useFreshUsage(l.name)
   if (!usage && !uncounted) return null
   const counted: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
-  const common = { l: counted, uncounted, onRecount: again, onCancel, onConfirm }
+  const common = { l: counted, uncounted, onRecount: again, busy, error, onCancel, onConfirm }
   return kind === 'take-offline' ? <TakeOfflineDialog {...common} countedAgo={countedAgo(usage?.countedAt, now)} /> : <RemoveDialog {...common} pendingDeleteCount={usage?.pendingDeleteCount} />
 }
 
 /** 下线、排空、移除、强制移除前的确认。排空和强制移除先预览（预览自己数）。排空时 onConfirm 收到这次排空可不可以用备用存储位置。 */
-function ConfirmDialog({ kind, l, onCancel, onConfirm, onRemoved }: { kind: ConfirmKind; l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void; onRemoved: (r: Removed, at: string[]) => void }) {
+function ConfirmDialog({ kind, l, busy, error, onCancel, onConfirm, onRemoved }: { kind: ConfirmKind; l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onConfirm: (allowFallback?: boolean) => void; onRemoved: (r: Removed, at: string[]) => void }) {
   switch (kind) {
     case 'take-offline':
     case 'remove':
-      return <CountedConfirm kind={kind} l={l} onCancel={onCancel} onConfirm={() => onConfirm()} />
+      return <CountedConfirm kind={kind} l={l} busy={busy} error={error} onCancel={onCancel} onConfirm={() => onConfirm()} />
     case 'drain':
-      return <DrainConfirm l={l} onCancel={onCancel} onConfirm={onConfirm} />
+      return <DrainConfirm l={l} busy={busy} error={error} onCancel={onCancel} onConfirm={onConfirm} />
     case 'force-remove':
       return <ForceRemoveConfirm l={l} onCancel={onCancel} onRemoved={onRemoved} />
   }
@@ -201,7 +203,10 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const [deletingNow, setDeletingNow] = useState<LocationInfo>()
   const speedTest = useSpeedTests()
 
+  // 每次打开或关掉对话框加一：晚到的结果只管自己那个对话框。
+  const turn = useRef(0)
   const show = (o: Open | null) => {
+    turn.current++
     setBusy(false)
     setError(undefined)
     setOpen(o)
@@ -231,15 +236,6 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     notify(lost || unreadable ? 'bad' : 'ok', `已移除“${l.name}”。${lost}${unreadable}${q}${named}存储位置里的文件没有删除。`)
     if (selectedId === l.id) navigate('locations')
     reload()
-  }
-
-  const remove = async (l: LocationInfo) => {
-    try {
-      removed(l, await removeLocation(l.name))
-    } catch (e) {
-      notify('bad', `移除“${l.name}”没有成功：${errorText(e)}`)
-      reload()
-    }
   }
 
   /** 取消排空：回到排空之前的期望状态（启用或只读）。 */
@@ -274,18 +270,16 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   }
 
   const confirmed = (kind: Exclude<ConfirmKind, 'force-remove'>, l: LocationInfo, allowFallback = true) => {
-    show(null)
     switch (kind) {
       case 'take-offline':
-        return void run(`下线“${l.name}”`, () => setDesired(l.name, 'offline'), `“${l.name}”已下线：系统不再读写它，进行中的读写结束后放开它（包括它目录里的锁文件）。记录和数据都保留，随时可以上线。拔出前请先在操作系统中卸载。`)
+        return void save(() => setDesired(l.name, 'offline'), `“${l.name}”已下线：系统不再读写它，进行中的读写结束后放开它（包括它目录里的锁文件）。记录和数据都保留，随时可以上线。拔出前请先在操作系统中卸载。`)
       case 'drain':
-        return void run(
-          `排空“${l.name}”`,
+        return void save(
           () => drainLocation(l.name, allowFallback),
           `“${l.name}”开始排空：不再往里放新数据，已有的数据陆续搬到别的存储位置，进度在它的详情里。${drainOfflineText(l) ?? ''}${allowFallback ? '' : '保底份数需要、别处放不下的副本不放到备用存储位置，会留在这里，排空不会完成。'}`,
         )
       case 'remove':
-        return void remove(l)
+        return void save(() => removeLocation(l.name), (r) => removed(l, r))
     }
   }
 
@@ -329,26 +323,27 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
     }
   }
 
-  /** 保存要填东西的对话框：成功就关掉并报告，失败留在对话框里。 */
-  const save = async (fn: () => Promise<unknown>, done: string) => {
+  /** 对话框里确认的事：成功就关掉并报告，失败时原因留在对话框里；对话框已经关掉的，在页面顶部报告。 */
+  const save = async <T,>(fn: () => Promise<T>, done: string | ((r: T) => void)) => {
+    const mine = turn.current
     setBusy(true)
     setError(undefined)
     try {
-      await fn()
-      notify('ok', done)
-      show(null)
+      const r = await fn()
+      if (mine === turn.current) show(null)
+      if (typeof done === 'string') notify('ok', done)
+      else done(r)
     } catch (e) {
-      setBusy(false)
-      setError(errorText(e))
+      if (mine === turn.current) {
+        setBusy(false)
+        setError(errorText(e))
+      } else notify('bad', `没有成功：${errorText(e)}`)
     } finally {
       reload()
     }
   }
 
-  const rename = (l: LocationInfo, name: string) => {
-    if (locations.some((x) => x.id !== l.id && x.name === name)) return setError(`已有名为“${name}”的存储位置，换一个名字。`)
-    void save(() => renameLocation(l.name, name), `“${l.name}”已改名为“${name}”。`)
-  }
+  const rename = (l: LocationInfo, name: string) => void save(() => renameLocation(l.name, name), `“${l.name}”已改名为“${name}”。`)
 
   const saveTags = (l: LocationInfo, tags: Tag[]) => {
     const problem = tagsProblem(tags)
@@ -386,7 +381,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       return <SpeedTestDialog l={l} maxBytes={l.speedTest?.maxBytes ?? 0} onCancel={close} onConfirm={start} />
     }
     if (kind === 'enable') return <EnableLocation name={l.name} onCancel={close} onEnabled={close} />
-    if (kind === 'rename') return <RenameLocationDialog l={l} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
+    if (kind === 'rename') return <RenameLocationDialog l={l} taken={locations.filter((x) => x.id !== l.id).map((x) => x.name)} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
     if (kind === 'edit-tags') return <TagsEdit l={l} busy={busy} error={error} onCancel={close} onSave={(tags) => saveTags(l, tags)} />
     if (kind === 'set-check-every') return <CheckEveryEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveCheckEvery(l, setting)} />
     if (kind === 'set-reserve') return <ReserveEdit l={l} busy={busy} error={error} onCancel={close} onSave={(setting) => saveReserve(l, setting)} />
@@ -394,6 +389,8 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       <ConfirmDialog
         kind={kind}
         l={l}
+        busy={busy}
+        error={error}
         onCancel={close}
         onConfirm={(allowFallback) => kind !== 'force-remove' && confirmed(kind, l, allowFallback)}
         onRemoved={(r, at) => {

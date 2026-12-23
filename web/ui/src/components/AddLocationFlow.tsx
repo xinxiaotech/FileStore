@@ -162,7 +162,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     return <ServerDirPicker title={step.driver === DIR_DRIVER ? '选择存储位置的目录' : `选择“${label ?? step.key}”`} start={/^(\/|[A-Za-z]:)/.test(now) ? now : ''} onPick={back} onClose={() => back(step.config[step.key] ?? '')} />
   }
   return (
-    <Overlay onClose={onClose}>
+    <Overlay onClose={onClose} dirty={step.at === 'name' || step.config != null}>
       {!drivers.data ? (
         <Dialog title="添加存储位置" foot={<button type="button" className="btn" onClick={onClose}>取消</button>}>
           {drivers.error ? (
@@ -196,6 +196,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
           suggestedName={step.name}
           suggestedTags={step.tags}
           firstData={firstData}
+          taken={locations.map((l) => l.name)}
           busy={busy}
           error={error}
           onCancel={onClose}

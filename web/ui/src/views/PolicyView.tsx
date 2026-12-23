@@ -32,6 +32,8 @@ export interface PolicyViewProps {
   previewLoading?: boolean
   /** 点了就要做的改动（调整顺序、删除）：先显示预览，确认后才保存；没有就不显示。 */
   pending?: PendingChange
+  /** 上次没有保存成的原因，写在那一处的按钮上面；填的都还在。 */
+  failed?: { at: 'draft' | 'requirement' | 'pending'; text: string }
   onConfirmPending?: () => void
   onCancelPending?: () => void
   onDraft: (d: BindingDraft) => void
@@ -237,6 +239,7 @@ export function PolicyView(p: PolicyViewProps) {
           <Card title={`确认：${p.pending.title}`}>
             <div className="stack">
               {p.pending.error ? <Note kind="bad">{p.pending.error}</Note> : <PreviewBlock preview={p.pending.preview} />}
+              {p.failed?.at === 'pending' && <Note kind="bad">{p.failed.text}</Note>}
               <div className="row">
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancelPending}>取消</button>
@@ -251,7 +254,7 @@ export function PolicyView(p: PolicyViewProps) {
             title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
           >
             <div className="stack">
-              {!fs && <TagsField label="文件标签条件" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
+              {!fs && <TagsField label="文件标签条件" kind="file" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
                 <PartSwitch offText={offText('placement')} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个副本要求" value={d.placement} options={d.placement ? options : [{ value: '', label: '选一个副本要求' }, ...options]} onChange={pick('placement')} />
@@ -303,6 +306,7 @@ export function PolicyView(p: PolicyViewProps) {
               )}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               {(p.preview || p.previewLoading) && <PreviewBlock preview={p.preview} />}
+              {p.failed?.at === 'draft' && <Note kind="bad">{p.failed.text}</Note>}
 
               <div className="row">
                 {p.onDelete && !fs && <button type="button" className="btn danger" onClick={p.onDelete}>删除这条绑定</button>}
@@ -333,7 +337,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor failed={p.failed?.at === 'requirement' ? p.failed.text : undefined} d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
           </div>
         </Card>
         )}
@@ -412,7 +416,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
+function ReplicaRequirementEditor({ failed, d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { failed?: string; d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
   const box = useRef<HTMLDivElement>(null)
   // 从上面的下拉框跳过来的：滚到编辑器这里。
@@ -435,6 +439,7 @@ function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, 
       <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”按标签时填存储位置标签（键=值），几个用逗号分隔、全部符合才算；点名时从列表里勾选，之后改名不受影响。只看标签和点名，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。</Note>
       {notes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
       {(preview || previewLoading) && <PreviewBlock preview={preview} />}
+      {failed && <Note kind="bad">{failed}</Note>}
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
         {onDelete && <button type="button" className="btn danger" disabled={d.usedBy.length > 0} onClick={onDelete}>删除这个副本要求</button>}

@@ -2,7 +2,7 @@ import { ApiError, get, post, query, reportConnection } from '../api'
 import type { ApiNamed } from './policy'
 import type { DownloadProblem } from '../model/fileOps'
 import type { FileDetail, FileEntry, FileTag, Health } from '../model/files'
-import type { Tag } from '../model/tag'
+import { cleanTags, type Tag } from '../model/tag'
 import type { BlobStructure, Readable, TileDetail, TileInfo } from '../model/structure'
 import type { ReplicaCheck } from '../model/verify'
 import { clauseText } from '../views/clause'
@@ -244,9 +244,10 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
 /** 整组替换一个文件的标签，来源记成网页；note 是这次改动的说明。返回改完的标签。 */
 export async function setFileTags(path: string[], fileTags: Tag[], note: string): Promise<FileTag[]> {
   const body = new URLSearchParams()
-  for (const t of fileTags) body.append('tag', `${t.key}=${t.value}`)
+  const kept = cleanTags(fileTags)
+  for (const t of kept) body.append('tag', `${t.key}=${t.value}`)
   // 一个标签也不留要明说，空的请求体不当成清空。
-  if (fileTags.length === 0) body.append('clear', '1')
+  if (kept.length === 0) body.append('clear', '1')
   body.append('note', note)
   const r = await post<{ changed: boolean; fileTags: ApiFileTag[] }>('/api/file/tags', { path: pathOf(path), entry: 'web' }, body)
   return toFileTags(r.fileTags)

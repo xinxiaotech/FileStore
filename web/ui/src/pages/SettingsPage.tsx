@@ -69,10 +69,12 @@ export function SettingsPage() {
   }
   // 正在改的文件系统级设置；没改过时跟着保存着的值。
   const [editing, setEditing] = useState<SettingsDefaults>()
+  const [saveError, setSaveError] = useState<string>()
   const defaults = editing ?? saved
   const saveDefaults = async () => {
     if (busy || !defaults || !saved) return
     setBusy(true)
+    setSaveError(undefined)
     const { reserve: r, confirmWindow: w } = defaults
     const done: string[] = []
     try {
@@ -94,7 +96,7 @@ export function SettingsPage() {
       setEditing(undefined)
       reload()
     } catch (e) {
-      notify('bad', `${done.join('')}保存文件系统级设置没有成功：${errorText(e)}`)
+      setSaveError(`${done.length > 0 ? `前面的已经保存：${done.join('')}其余` : ''}没有保存：${errorText(e)}`)
     } finally {
       setBusy(false)
     }
@@ -172,7 +174,11 @@ export function SettingsPage() {
         onSnapshotNow={snapshotNow}
         onSnapshotSettings={() => show('snapshot')}
         defaults={defaults}
-        onDefaults={setEditing}
+        onDefaults={(d) => {
+          setSaveError(undefined)
+          setEditing(d)
+        }}
+        saveError={saveError}
         onSave={() => void saveDefaults()}
       />
       {open && (

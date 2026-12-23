@@ -1,10 +1,11 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { errorText } from '../api'
 import { deleteRules, rulesOfDir, setRules, type RuleInfo } from '../api/rules'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import type { NewFileRules } from '../model/policy'
-import type { Tag } from '../model/tag'
+import { cleanTags, type Tag } from '../model/tag'
 import { navigate } from '../route'
 import { NewFileRulesDialog } from '../views/FileTagDialogs'
 
@@ -17,9 +18,12 @@ export const openApply = (dir: string) => navigate('policy', ['apply', ...dir.sp
  */
 export function useRuleEditor(onSaved: () => void): { edit: (dir: string, known?: RuleInfo) => void; dialogs: ReactNode } {
   const { notify } = useApp()
-  const [open, setOpen] = useState<{ dir: string; info?: RuleInfo; error?: string }>()
-  const busy = useRef(false)
-  const close = () => setOpen(undefined)
+  const [open, setOpen] = useState<{ dir: string; info?: RuleInfo }>()
+  const sent = useSubmit()
+  const close = () => {
+    sent.reset()
+    setOpen(undefined)
+  }
 
   const edit = (dir: string, known?: RuleInfo) => {
     if (known) return setOpen({ dir, info: known })
@@ -30,10 +34,10 @@ export function useRuleEditor(onSaved: () => void): { edit: (dir: string, known?
   }
 
   const save = (rows: { extensions: string; fileTags: Tag[] }[], thenApply: boolean) => {
-    if (!open || busy.current) return
+    if (!open || sent.sending.current) return
     const dir = open.dir
-    // 没填键的标签行不算。
-    const lines = rows.map((r) => ({ extensions: r.extensions.trim(), fileTags: r.fileTags.filter((t) => t.key.trim()) }))
+    // 空的标签行不算。
+    const lines = rows.map((r) => ({ extensions: r.extensions.trim(), fileTags: cleanTags(r.fileTags) }))
     let request: Promise<string>
     if (lines.length === 0) {
       if (!open.info) return close()
@@ -45,27 +49,18 @@ export function useRuleEditor(onSaved: () => void): { edit: (dir: string, known?
           (r.fileCount > 0 && !thenApply ? `${r.fileCount.toLocaleString()} 个已有的文件带着这里的规则以前打的标签，没有改动；要按新规则重算，用“对已有文件应用”。` : ''),
       )
     }
-    busy.current = true
-    request
-      .then(
-        (done) => {
-          close()
-          notify('ok', done)
-          onSaved()
-          if (thenApply && lines.length > 0) openApply(dir)
-        },
-        // 规则写得不对时留在对话框里说明，改了再存。
-        (e: unknown) => setOpen((cur) => cur && { ...cur, error: `保存失败：${errorText(e)}` }),
-      )
-      .finally(() => {
-        busy.current = false
-      })
+    sent.submit(request, '没有保存', (done, shown) => {
+      if (shown) close()
+      notify('ok', done)
+      onSaved()
+      if (shown && thenApply && lines.length > 0) openApply(dir)
+    })
   }
 
   let dialog: ReactNode = null
   if (open) {
     const rules: NewFileRules = open.info?.rules ?? { id: '', dir: open.dir, rules: [{ extensions: '', fileTags: [], fileCount: 0 }] }
-    dialog = <NewFileRulesDialog key={open.dir} rules={{ ...rules, dir: open.dir }} taggedFiles={open.info?.fileCount ?? 0} error={open.error} onCancel={close} onSave={save} />
+    dialog = <NewFileRulesDialog key={open.dir} rules={{ ...rules, dir: open.dir }} taggedFiles={open.info?.fileCount ?? 0} busy={sent.busy} error={sent.error} onCancel={close} onSave={save} />
   }
   return { edit, dialogs: dialog && <Overlay onClose={close}>{dialog}</Overlay> }
 }

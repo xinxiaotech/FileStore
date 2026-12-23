@@ -7,13 +7,13 @@ import type { SettingsData } from '../../model/settings'
 import { Framed } from '../Framed'
 import type { StoryGroup } from '../groups'
 
-function SettingsStory({ data }: { data: SettingsData }) {
+function SettingsStory({ data, saveError }: { data: SettingsData; saveError?: string }) {
   const [last, setLast] = useState('')
   const [defaults, setDefaults] = useState(data.defaults)
   const l = (s: string) => () => setLast(s)
   return (
     <Framed active="settings" daemon={{ ...daemon, web: data.access.listen }} last={last}>
-      <SettingsView data={data} now={NOW} onRename={l('改名')} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onOpenAccess={l('到访问方式页')} onSnapshotNow={l('现在做一份快照')} onSnapshotSettings={l('修改快照的设置')} defaults={defaults} onDefaults={setDefaults} onSave={l('保存')} />
+      <SettingsView data={data} now={NOW} onRename={l('改名')} onBackup={l('立即备份')} onVerify={l('检查元数据库')} onRestore={l('从备份恢复')} onSetAuth={l('设置登录')} onStop={l('停止常驻进程')} onOpenAccess={l('到访问方式页')} onSnapshotNow={l('现在做一份快照')} onSnapshotSettings={l('修改快照的设置')} defaults={defaults} onDefaults={setDefaults} saveError={saveError} onSave={l('保存')} />
     </Framed>
   )
 }
@@ -24,6 +24,7 @@ export default {
   order: 180,
   stories: [
     { id: 'set-normal', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
+    { id: 'set-save-failed', title: '文件系统级设置没有保存', desc: '原因写在“保存”上面，改过的都还在。', el: <SettingsStory data={settingsData} saveError="没有保存：连不上常驻进程" /> },
     { id: 'set-remote', title: '已设置登录、监听在其他地址；上一次快照没放成', desc: '元数据库快照一份也没放成时标红并写出各存储位置的原因，最近一次成功的时间照写。', el: <SettingsStory data={settingsRemote} /> },
     { id: 'set-snapshot-running', title: '元数据库快照正在做', desc: '按钮不能再点。', el: <SettingsStory data={{ ...settingsData, snapshot: { ...snapshotInfo, running: true } }} /> },
     { id: 'set-snapshot-off-failed', title: '不定期做快照，上一次手动做的没放成', desc: '各处都不说“定期”“过一会儿会再试”。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotOffFailed }} /> },

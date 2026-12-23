@@ -138,6 +138,9 @@
 
 .fs .dialog { background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 8px 28px rgba(29, 34, 39, .12); max-width: 480px; }
 .fs .dialog-body { padding: 18px 20px 16px; display: flex; flex-direction: column; gap: 12px; }
+.fs .dialog-error { padding: 0 20px 14px; }
+.fs .dialog-foot .why { margin-right: auto; align-self: center; }
+.fs .field .hint.bad { color: var(--bad); }
 .fs .dialog-foot { padding: 14px 20px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 
 /* 页面外框 */
@@ -347,7 +350,7 @@
 .fs .tags-col { font-size: 12px; margin-bottom: -4px; }
 .fs .tags-grid input { min-height: 44px; padding: 0 12px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); min-width: 0; }
 .fs .tags-grid input.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
-.fs .tags-grid input[aria-invalid='true']:not(:placeholder-shown), .fs .tags-grid input[aria-invalid='true']:focus { border-color: var(--bad); }
+.fs .tags-grid input[aria-invalid='true'], .fs .field input[aria-invalid='true'] { border-color: var(--bad); }
 .fs .tags-err { grid-column: 1 / -1; color: var(--bad); font-size: 12px; }
 
 /* 由几个小控件拼成的字段：数字加单位、保留空间、离线阈值 */

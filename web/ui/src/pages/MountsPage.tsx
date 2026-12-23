@@ -4,6 +4,7 @@ import { accessOf, switchWebdav } from '../api/access'
 import { browse, forget, getMounts, makeServerDir, mount, remount, setAutoMount, unmount, type ServerDir } from '../api/mounts'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import { useLoad } from '../hooks'
 import type { DirEntry, MountForm, MountsData } from '../model/mounts'
 import { MountsView, NewMountDirDialog, UnmountDialog } from '../views/MountsView'
@@ -21,7 +22,7 @@ function failed(what: string, e: unknown): string {
 /** df 的口径后端还没有，表单里不给这一项。 */
 const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false, freshContents: false, autoMount: false }
 
-type DialogState = { kind: 'unmount'; mountpoint: string; autoMount: boolean; busy: boolean } | { kind: 'mkdir' }
+type DialogState = { kind: 'unmount'; mountpoint: string; autoMount: boolean } | { kind: 'mkdir' }
 
 export function MountsPage() {
   const { status, notify, reload: reloadApp } = useApp()
@@ -77,7 +78,12 @@ export function MountsPage() {
     if (canBrowse) load()
   }, [canBrowse, load])
 
-  const closeDialog = useCallback(() => setDialog(undefined), [])
+  const sent = useSubmit()
+  const { reset } = sent
+  const closeDialog = useCallback(() => {
+    reset()
+    setDialog(undefined)
+  }, [reset])
 
   if (!d) {
     return (
@@ -167,30 +173,23 @@ export function MountsPage() {
   }
 
   const doUnmount = (mountpoint: string, autoMount: boolean) => {
-    setDialog({ kind: 'unmount', mountpoint, autoMount, busy: true })
-    unmount(mountpoint)
-      .then(
-        () => {
-          notify('ok', `已卸载 ${mountpoint}${autoMount ? '，它的自动挂载记录一起去掉了' : ''}`)
-          refresh()
-        },
-        (e: unknown) => notify('bad', failed('卸载', e)),
-      )
-      .finally(closeDialog)
+    if (sent.sending.current) return
+    sent.submit(unmount(mountpoint), '没有卸载', (_, shown) => {
+      if (shown) closeDialog()
+      notify('ok', `已卸载 ${mountpoint}${autoMount ? '，它的自动挂载记录一起去掉了' : ''}`)
+      refresh()
+    })
   }
 
   const doMkdir = (name: string) => {
-    if (!dir) return
+    if (!dir || sent.sending.current) return
     const parent = dir.path
-    closeDialog()
-    makeServerDir(parent, name).then(
-      () => {
-        // 刚建的目录是空的，直接选中它。
-        setEmptiness((m) => ({ ...m, [join(parent, name)]: true }))
-        open(parent, name)
-      },
-      (e: unknown) => notify('bad', `在 ${parent} 里新建目录“${name}”失败：${errorText(e)}`),
-    )
+    sent.submit(makeServerDir(parent, name), '没有新建', (_, shown) => {
+      if (shown) closeDialog()
+      // 刚建的目录是空的，直接选中它。
+      setEmptiness((m) => ({ ...m, [join(parent, name)]: true }))
+      open(parent, name)
+    })
   }
 
   /** 对列表里的一条做一件事（重新挂载、清除记录、勾选或取消自动挂载）；不论成败都重读列表，它的状态可能已经变了。 */
@@ -220,7 +219,7 @@ export function MountsPage() {
           setForm(f)
         }}
         onMount={doMount}
-        onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, autoMount: d.mounts.some((m) => m.mountpoint === mountpoint && m.autoMount), busy: false })}
+        onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, autoMount: d.mounts.some((m) => m.mountpoint === mountpoint && m.autoMount)})}
         onRemount={(mountpoint) => act(mountpoint, '重新挂载', remount, `已重新挂载 ${mountpoint}`)}
         onForget={(mountpoint) => act(mountpoint, '清除记录', forget, `已清除 ${mountpoint} 的记录`)}
         onAutoMount={(mountpoint, on) =>
@@ -240,12 +239,12 @@ export function MountsPage() {
       />
       {dialog?.kind === 'unmount' && (
         <Overlay onClose={closeDialog}>
-          <UnmountDialog mountpoint={dialog.mountpoint} host={data.host} autoMount={dialog.autoMount} busy={dialog.busy} onCancel={closeDialog} onConfirm={() => doUnmount(dialog.mountpoint, dialog.autoMount)} />
+          <UnmountDialog mountpoint={dialog.mountpoint} host={data.host} autoMount={dialog.autoMount} busy={sent.busy} error={sent.error} onCancel={closeDialog} onConfirm={() => doUnmount(dialog.mountpoint, dialog.autoMount)} />
         </Overlay>
       )}
       {dialog?.kind === 'mkdir' && dir && (
         <Overlay onClose={closeDialog}>
-          <NewMountDirDialog host={data.host} parent={dir.path} siblings={dir.dirs} onCancel={closeDialog} onCreate={doMkdir} />
+          <NewMountDirDialog host={data.host} parent={dir.path} siblings={dir.dirs} busy={sent.busy} error={sent.error} onCancel={closeDialog} onCreate={doMkdir} />
         </Overlay>
       )}
     </>

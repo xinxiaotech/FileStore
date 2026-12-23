@@ -3,7 +3,7 @@ import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../mo
 import type { PendingDelete } from '../model/pendingDelete'
 import type { SpeedTestInfo } from '../model/speedTest'
 import type { Submitted } from './tasks'
-import type { Tag } from '../model/tag'
+import { tagsProblem as problemOf, type Tag } from '../model/tag'
 import type { Reserve, SizeUnit } from '../model/units'
 
 /** `/api/locations` 的一项。 */
@@ -215,21 +215,8 @@ export const setDesired = (name: string, desired: Exclude<DesiredState, 'pending
 /** 排空。allowFallback 为假时这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里，排空不会完成。 */
 export const drainLocation = (name: string, allowFallback: boolean) => post('/api/location/desired', { name, desired: 'drained', no_fallback: !allowFallback })
 
-/**
- * 接口把标签写成“键=值”、用逗号隔开，所以键里不能有 = 和逗号，值里不能有逗号。
- * 返回第一处写不进去的原因；都能写时返回 null。键和值都空的行不算（保存时丢掉）。
- */
-export function tagsProblem(tags: Tag[]): string | null {
-  const rows = tags.filter((t) => t.key.trim() || t.value.trim())
-  for (const [i, t] of rows.entries()) {
-    const key = t.key.trim()
-    if (!key) return `值“${t.value.trim()}”前面的键不能为空`
-    if (/[=,\n]/.test(key)) return `键“${key}”里不能有等号和逗号`
-    if (/[,\n]/.test(t.value)) return `标签 ${key} 的值里不能有逗号`
-    if (rows.findIndex((x) => x.key.trim() === key) !== i) return `键“${key}”写了不止一次，一个键只有一个值`
-  }
-  return null
-}
+/** 存储位置标签第一处写不进去的原因；都能写时返回 null。 */
+export const tagsProblem = (tags: Tag[]) => problemOf(tags, 'location')
 
 /** 接口里一组标签的写法。先用 tagsProblem 检查过。 */
 export const tagsQuery = (tags: Tag[]) =>

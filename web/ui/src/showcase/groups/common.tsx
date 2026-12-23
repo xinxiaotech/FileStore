@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { mixed, NOW } from '../../fixtures/locations'
 import { connectionLost, notices } from '../../fixtures/fileOps'
 import { notImplemented, NotImplementedHost } from '../../components/notImplemented'
+import { DiscardDialog } from '../../components/Overlay'
 import { NotImplementedDialog } from '../../views/NotImplementedDialog'
 import { offlineNotice, photos2024 } from '../../fixtures/files'
 import { InfoTip, LoadFailed, Loading, PageHead } from '../../views/parts'
@@ -54,6 +55,7 @@ export default {
     { id: 'dlg-ni', title: '未实现（带原因和替代做法）', desc: '点了后端还没有的操作时弹出，只说明现在做不了。', bare: true, el: <NotImplementedDialog feature="下线存储位置" reason="（这里写为什么还没有，示意文字）" alternative="（这里写现在能用的替代做法；没有就不写）" autoFocus={false} onClose={noop} /> },
     { id: 'dlg-ni-min', title: '未实现（只有功能名）', desc: '', bare: true, el: <NotImplementedDialog feature="编辑文件标签" autoFocus={false} onClose={noop} /> },
     { id: 'dlg-ni-live', title: '未实现（真实弹出）', desc: '点按钮会盖住整个页面弹出，点“知道了”、遮罩或按 Esc 关闭。真实界面里用 notImplemented(功能名, { reason, alternative }) 调用。', bare: true, el: <div className="fs"><div className="row"><button type="button" className="btn" onClick={() => notImplemented('下线存储位置', { reason: '（原因，示意文字）', alternative: '（替代做法，示意文字）' })}>下线</button><button type="button" className="btn" onClick={() => notImplemented('编辑文件标签')}>编辑标签</button><NotImplementedHost /></div></div> },
+    { id: 'dlg-discard', title: '填过东西时按 Esc', desc: '先问一句再关，点对话框外面什么也不发生。“取消”按钮直接关。', bare: true, el: <DiscardDialog onKeep={noop} onDiscard={noop} /> },
     { id: 'part-infotip', title: '说明提示（小“i”）', desc: '用来解释界面里的状态词，触屏和键盘都能用：点一下展开，再点一下、按 Esc、点别处或焦点移走收起；鼠标移上去也会展开。不再只靠浏览器自带的悬停提示。文件详情里 tile 格子的说明（鼠标移上去立即显示）是另一种：格子太多，整个格子区共用一个说明框。', el: <InfoTipShowcase /> },
   ],
 } satisfies StoryGroup

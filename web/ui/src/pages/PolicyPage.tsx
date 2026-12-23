@@ -9,7 +9,7 @@ import { countedAgo, size } from '../format'
 import { useLoad } from '../hooks'
 import { DESIRED_LABEL, OBSERVED_LABEL, type LocationInfo } from '../model/location'
 import { laterText, type BindingDraft, type BindingRow, type DraftNote, type FsLevelParts, type FsLevelSettings, type NamedLocation, type PendingChange, type PolicyParts, type PolicyPreview, type ReplicaRequirement } from '../model/policy'
-import { tagsText } from '../model/tag'
+import { tagsProblem, tagsText } from '../model/tag'
 import { durationText, type Duration } from '../model/units'
 import { LoadFailed, Loading } from '../views/parts'
 import type { PickableLocation } from '../views/LocationSelector'
@@ -190,6 +190,8 @@ export function PolicyPage() {
   const [req, setReq] = useState<{ id?: number; d: ReplicaRequirement; fillsIn?: RequirementPart }>()
   const [pending, setPending] = useState<{ title: string; change: PolicyChange; version: string; preview?: PolicyPreview; error?: string }>()
   const [saving, setSaving] = useState(false)
+  /** 上次没有保存成的原因，写在那一处的按钮上面。 */
+  const [failed, setFailed] = useState<{ at: 'draft' | 'requirement' | 'pending'; text: string }>()
   const rules = useLoad(listRules, [], 10_000)
   const ruleEditor = useRuleEditor(rules.reload)
   // 正在重新设到别的目录的失效规则，和选目录的状态。
@@ -210,7 +212,7 @@ export function PolicyPage() {
       : condition.length === 0 ? '绑定要有至少一个文件标签条件。'
       : condition.some((c) => !c.key.trim()) ? '文件标签条件的键不能为空。'
       : new Set(condition.map((c) => c.key.trim())).size < condition.length ? '文件标签条件里一个键只能写一次。'
-      : undefined
+      : tagsProblem(condition, 'file') ?? undefined
     change =
       typeof parts === 'string' ? parts
       : bindingProblem ? bindingProblem
@@ -280,9 +282,10 @@ export function PolicyPage() {
   }))
 
   /** 保存一次改动；version 是预览时的版本号。成功后重新读出设置。 */
-  const commit = (c: PolicyChange, version: string, done: string, after?: (p: { newId: number | null; policy: ApiPolicy }) => void) => {
+  const commit = (at: 'draft' | 'requirement' | 'pending', c: PolicyChange, version: string, done: string, after?: (p: { newId: number | null; policy: ApiPolicy }) => void) => {
     if (saving) return
     setSaving(true)
+    setFailed(undefined)
     saveChange(c, version)
       .then(
         (r) => {
@@ -292,7 +295,7 @@ export function PolicyPage() {
           app.reload()
         },
         (e: unknown) => {
-          app.notify('bad', `保存失败：${errorText(e)}`)
+          setFailed({ at, text: `没有保存：${errorText(e)}` })
           if (e instanceof ApiError && e.status === 409) policy.reload()
         },
       )
@@ -302,6 +305,7 @@ export function PolicyPage() {
   /** 点了就要做的改动：先预览，确认后保存。 */
   const ask = (title: string, c: PolicyChange) => {
     const version = data.version
+    setFailed(undefined)
     setPending({ title, change: c, version })
     previewChange(c).then(
       (p) => setPending((x) => (x?.change === c ? { ...x, preview: toPreview(p) } : x)),
@@ -314,7 +318,7 @@ export function PolicyPage() {
     if (!draft || !change || typeof change === 'string') return
     if (!draftReady) return
     const what = draft.target.kind === 'fs' ? '文件系统级设置已保存' : draft.target.kind === 'new' ? '绑定已添加' : `第 ${draft.target.number} 条绑定已保存`
-    commit(change, draftPreview.version, what, () => setDraft(undefined))
+    commit('draft', change, draftPreview.version, what, () => setDraft(undefined))
   }
 
   const saveRequirement = () => {
@@ -323,7 +327,7 @@ export function PolicyPage() {
     const ready = reqPreview && reqPreview.key !== '' && reqPreview.preview
     if (req.id !== undefined && !ready) return
     const n = req.d.name.trim()
-    commit(reqChange, ready ? reqPreview.version : data.version, `副本要求“${n}”已保存`, () => {
+    commit('requirement', reqChange, ready ? reqPreview.version : data.version, `副本要求“${n}”已保存`, () => {
       if (req.fillsIn && draft) setDraft({ ...draft, d: { ...draft.d, [req.fillsIn]: n } })
       setReq(undefined)
     })
@@ -355,9 +359,13 @@ export function PolicyPage() {
       locations={app.locations.map(pickable)}
       fallbackMatched={draft ? (draft.d.fallback.trim() ? matching(draft.d.fallback, app.locations) : []) : undefined}
       pending={pendingView}
-      onConfirmPending={() => pending && commit(pending.change, pending.version, `${pending.title}：已保存`, () => setPending(undefined))}
+      failed={failed}
+      onConfirmPending={() => pending && commit('pending', pending.change, pending.version, `${pending.title}：已保存`, () => setPending(undefined))}
       onCancelPending={() => setPending(undefined)}
-      onDraft={(d) => draft && setDraft({ ...draft, d })}
+      onDraft={(d) => {
+        setFailed(undefined)
+        if (draft) setDraft({ ...draft, d })
+      }}
       onNewBinding={() => {
         setPending(undefined)
         setDraft({ target: { kind: 'new' }, d: toDraft({ expectedPlacement: null, minCopies: null, read: null, write: null }, [], NO_FALLBACK, name) })
@@ -378,7 +386,10 @@ export function PolicyPage() {
         ask(`第 ${i + 1} 条${by < 0 ? '上移' : '下移'}`, { op: 'reorder_bindings', order })
       }}
       onSave={save}
-      onCancel={() => setDraft(undefined)}
+      onCancel={() => {
+        setFailed(undefined)
+        setDraft(undefined)
+      }}
       onDelete={
         editing?.kind === 'binding'
           ? () => {
@@ -400,15 +411,21 @@ export function PolicyPage() {
       // 新建的副本要求还没有被引用，不影响任何文件，不给预览。
       replicaRequirementPreview={req?.id !== undefined && reqPreview?.key ? reqPreview.preview : undefined}
       replicaRequirementPreviewLoading={req?.id !== undefined && !reqPreview?.error && !(reqPreview?.key && reqPreview.preview)}
-      onReplicaRequirementDraft={(d) => req && setReq({ ...req, d })}
+      onReplicaRequirementDraft={(d) => {
+        setFailed(undefined)
+        if (req) setReq({ ...req, d })
+      }}
       onSaveReplicaRequirement={saveRequirement}
-      onCancelReplicaRequirement={() => setReq(undefined)}
+      onCancelReplicaRequirement={() => {
+        setFailed(undefined)
+        setReq(undefined)
+      }}
       onDeleteReplicaRequirement={
         req?.id !== undefined
           ? () => {
               // 还被引用的不能删（按钮不可点）；没被引用的删了不影响任何文件，直接删。
               const id = req.id!
-              commit({ op: 'delete_requirement', id }, data.version, `副本要求“${req.d.name}”已删除`, () => setReq(undefined))
+              commit('requirement', { op: 'delete_requirement', id }, data.version, `副本要求“${req.d.name}”已删除`, () => setReq(undefined))
             }
           : undefined
       }
