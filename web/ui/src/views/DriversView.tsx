@@ -1,10 +1,12 @@
 import type { ReactNode } from 'react'
 import { dateTime } from '../format'
-import { canEnable, type DriverInfo, type DriversData } from '../model/driver'
+import { canEnable, stoppedNotes, type DriverInfo, type DriversData, type DriverUse } from '../model/driver'
 import { Card, Chip, Dialog, Kv, Note, PageHead } from './parts'
 
 export interface DriversViewProps {
   data: DriversData
+  /** 全部存储位置：用驱动的那些现在怎样。 */
+  locations: DriverUse[]
   onRefresh: () => void
   /** 打开启用（或重新启用）前的说明。 */
   onEnable: (d: DriverInfo) => void
@@ -31,14 +33,18 @@ function UsedBy({ d, onOpenLocation }: { d: DriverInfo; onOpenLocation: (name: s
 }
 
 function DriverCard({ d, p }: { d: DriverInfo; p: DriversViewProps }) {
-  const stopped = d.usedBy.length > 0 && d.state !== 'enabled'
+  const stopped = stoppedNotes(d, p.locations)
   return (
     <Card title={<>{d.title}{d.version && <span className="muted" style={{ fontWeight: 400 }}>{` ${d.version}`}</span>}</>} right={<StateChip d={d} />}>
       <div className="stack" style={{ gap: 14 }}>
         {d.description && <p style={{ margin: 0 }}>{d.description}</p>}
-        {d.problem && <Note kind={d.state === 'broken' ? 'bad' : 'warn'}>{d.problem}。{d.state === 'changed' && '没有再运行它；是你更新的，就重新启用。'}</Note>}
-        {d.state === 'missing' && <Note kind="bad">{`${p.data.host} 上没有名为 ${d.name} 的驱动。用它的存储位置一直离线，装上并启用之后自动恢复。`}</Note>}
-        {stopped && d.state !== 'missing' && <Note kind="warn">{`用它的存储位置（${d.usedBy.join('、')}）现在接入不了，${d.state === 'broken' ? '修好' : '启用'}之后自动恢复。`}</Note>}
+        {d.problem && <Note kind={d.state === 'broken' ? 'bad' : 'warn'}>{d.problem}。{d.state === 'changed' && '重新启用之前不会再启动它；是你更新的，就重新启用。'}</Note>}
+        {d.state === 'missing' && <Note kind="bad">{`${p.data.host} 上没有名为 ${d.name} 的驱动。`}</Note>}
+        {stopped.length > 0 && (
+          <Note kind="warn">
+            <span className="stack" style={{ gap: 4 }}>{stopped.map((t) => <span key={t}>{t}</span>)}</span>
+          </Note>
+        )}
         <Kv
           label={150}
           rows={[

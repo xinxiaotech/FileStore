@@ -5,6 +5,7 @@ import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
 import { useLoad } from '../hooks'
 import { navigate } from '../route'
+import { enabledNote } from '../model/driver'
 import { DisableDriverDialog, DriversView, EnableDriverDialog } from '../views/DriversView'
 import { LoadFailed, Loading } from '../views/parts'
 
@@ -53,6 +54,7 @@ export function DriversPage() {
     <>
       <DriversView
         data={data}
+        locations={locations}
         onRefresh={() => void drivers.reload()}
         onEnable={(x) => show({ what: 'enable', name: x.name, fingerprint: x.fingerprint })}
         onDisable={(x) => show({ what: 'disable', name: x.name, fingerprint: x.fingerprint })}
@@ -67,7 +69,7 @@ export function DriversPage() {
             busy={busy}
             error={error ?? (changed ? '打开这个对话框之后程序又变了，关掉它重新看一遍' : undefined)}
             onCancel={() => show(undefined)}
-            onConfirm={() => run(enableDriver(d.name, open.fingerprint ?? ''), `已启用驱动“${d.title}”。${d.usedBy.length > 0 ? '用它的存储位置过一会儿自动恢复。' : '添加存储位置时可以选它。'}`, `在 ${data.host} 的终端里运行 filestore driver enable ${d.name}`)}
+            onConfirm={() => run(enableDriver(d.name, open.fingerprint ?? ''), `已启用驱动“${d.title}”。${enabledNote(d, locations)}`, `在 ${data.host} 的终端里运行 filestore driver enable ${d.name}`)}
           />
         </Overlay>
       )}

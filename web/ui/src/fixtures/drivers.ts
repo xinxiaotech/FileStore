@@ -1,4 +1,4 @@
-import type { DriverInfo, DriversData, DriverSetting } from '../model/driver'
+import type { DriverInfo, DriversData, DriverSetting, DriverUse } from '../model/driver'
 import { NOW } from './locations'
 
 const DIR = '/home/user/.config/filestore/drivers'
@@ -67,7 +67,17 @@ export const exampleKinds: DriverInfo = {
 const data = (drivers: DriverInfo[], more: Partial<DriversData> = {}): DriversData => ({ host: 'nas-home', dir: DIR, problem: null, cannotEnable: null, drivers: [localDir, ...drivers], ...more })
 
 export const disabled: DriverInfo = { ...rclone, state: 'disabled', usedBy: [] }
-export const changed: DriverInfo = { ...rclone, state: 'changed', problem: '程序和启用时不一样了（改了 filestore-driver-rclone、driver.json）', lastError: { message: '驱动 rclone 的程序和启用时不一样了，没有运行它', at: NOW - 12 * 60_000 } }
+export const changed: DriverInfo = { ...rclone, usedBy: ['网盘', '公司网盘', '旧网盘'], state: 'changed', problem: '程序和启用时不一样了（改了 filestore-driver-rclone、driver.json）', lastError: { message: '驱动 rclone 的程序和启用时不一样了，没有运行它', at: NOW - 12 * 60_000 } }
+
+const autoBack = { waitMs: 10_000, inMs: null }
+/** 用外部驱动的存储位置：一个还开着，一个等着自动恢复，一个是用户下线的，别的都离线。 */
+export const driverUsers: DriverUse[] = [
+  { name: '网盘', desired: 'enabled', observed: 'online' },
+  { name: '公司网盘', desired: 'enabled', observed: 'offline', autoBack },
+  { name: '旧网盘', desired: 'offline', observed: 'offline' },
+  { name: '办公室', desired: 'enabled', observed: 'offline', autoBack },
+  { name: '旧的桶', desired: 'enabled', observed: 'offline', autoBack },
+]
 
 export const driversNone = data([])
 export const driversWorking = data([rclone])
