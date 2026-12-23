@@ -2,6 +2,7 @@
 //! 和 `driver test` 命令逐项打印的 [`run`]。
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,8 @@ pub struct Subject<'a, S: ObjectStore + ?Sized> {
     pub crash: Option<fn(&S)>,
     /// 不先核对身份标记，直接让驱动自己接入；外面没有包一层核对的驱动不给，平常的接入就是。
     pub claim: Option<ClaimUnchecked<S>>,
+    /// 那里是这台机器上的哪个目录；是网盘之类的、或者不知道时不给，跳过要直接看目录的那一项。
+    pub folder: Option<&'a Path>,
     /// 用户不想等了：不再做后面的，只清理。
     pub stopped: &'a (dyn Fn() -> bool + Sync),
     /// 写下了还没有删掉的，随时看得到：来不及清理时告诉用户留下了什么。
@@ -107,6 +110,7 @@ pub fn run<'r, S: ObjectStore + ?Sized>(
         store: None,
         id: LocationId(random16()),
         big,
+        undone: false,
     };
     type Step<'r, S> = (&'static str, fn(&mut Run<'r, S>) -> Outcome);
     let mut steps: Vec<Step<'r, S>> = vec![
@@ -151,6 +155,13 @@ pub fn run<'r, S: ObjectStore + ?Sized>(
         good &= r.is_ok();
         report("清理", &r);
     }
+    if let Some(folder) = subject.folder.filter(|_| t.undone && !(subject.stopped)()) {
+        let r = t.spares(folder);
+        good &= r.is_ok();
+        if !((subject.stopped)() && r.is_err()) {
+            report("撤销新建，原来就有的空目录还在", &r);
+        }
+    }
     if let Some(s) = &t.store {
         let _ = s.close();
     }
@@ -162,6 +173,8 @@ struct Run<'a, S: ObjectStore + ?Sized> {
     store: Option<Arc<S>>,
     id: LocationId,
     big: usize,
+    /// 清理时用 `uninit` 撤掉了身份标记。
+    undone: bool,
 }
 
 /// 看上去随机、写法固定的内容。
@@ -198,6 +211,10 @@ fn want<T: PartialEq + std::fmt::Debug>(what: &str, got: T, expected: T) -> Resu
 }
 
 fn worked<T>(what: &str, r: Result<T, StorageError>) -> Result<T, String> {
+    r.map_err(|e| format!("{what}：{e}"))
+}
+
+fn worked_io<T>(what: &str, r: std::io::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("{what}：{e}"))
 }
 
@@ -710,6 +727,7 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
             Ok(()) => {
                 want("删掉了身份标记", s.identity_from_device(), Ok(None))?;
                 left().marker = None;
+                self.undone = true;
                 Ok("都删掉了".into())
             }
             Err(StorageError::Unsupported) => Ok(
@@ -717,6 +735,65 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
             ),
             Err(e) => Err(format!("删身份标记：{e}")),
         }
+    }
+
+    /// 添加没有成功时用 `uninit` 撤销，那里可能是用户自己的目录：只能删驱动自己建的，原来就有的空目录
+    /// （包括根目录）要留着。撤销前换一个实例，和驱动写下标记之后就崩溃了时一样。
+    fn spares(&mut self, folder: &Path) -> Outcome {
+        let there = folder.exists();
+        let theirs = folder.join(format!("filestore-driver-test-{}", ObjectId(random16())));
+        let r = (|| {
+            worked_io("建目录", std::fs::create_dir_all(theirs.join("empty")))?;
+            self.undo(folder)?;
+            if !theirs.join("empty").is_dir() {
+                return Err("把别人的空目录也删掉了：只能删驱动自己建的".into());
+            }
+            if there {
+                return Ok(String::new());
+            }
+            worked_io("删目录", std::fs::remove_dir_all(&theirs))?;
+            self.undo(folder)?;
+            if !folder.is_dir() {
+                return Err("根目录原来就有，也删掉了：只有 init 建的才能删".into());
+            }
+            Ok(String::new())
+        })();
+        if let Some(s) = self.store.take() {
+            let _ = s.close();
+        }
+        let _ = std::fs::remove_dir_all(&theirs);
+        // 整个都是这里建的，没有撤掉的也一起删。
+        if !there && std::fs::remove_dir_all(folder).is_ok() {
+            self.subject.left.lock().unwrap().marker = None;
+        }
+        r
+    }
+
+    /// 在 `folder` 里新建、写一个再删掉、换一个实例撤销；做完那里的东西要和原来一样。
+    fn undo(&mut self, folder: &Path) -> Result<(), String> {
+        let names = || -> Result<BTreeSet<_>, String> {
+            let list = worked_io("列目录", std::fs::read_dir(folder))?;
+            Ok(list.flatten().map(|e| e.file_name()).collect())
+        };
+        let before = names()?;
+        self.id = LocationId(random16());
+        let s = self.open()?;
+        self.subject.left.lock().unwrap().marker = Some(self.id);
+        worked("写入身份标记", s.init(self.id))?;
+        let object = ObjectId(random16());
+        worked("写", s.put(object, b"x"))?;
+        worked("删", s.delete(object))?;
+        let s = self.again()?;
+        worked("撤销", s.uninit(self.id))?;
+        self.subject.left.lock().unwrap().marker = None;
+        // 根目录不见了的由调用方说。
+        if folder.exists() {
+            let more: Vec<_> = names()?.difference(&before).cloned().collect();
+            if !more.is_empty() {
+                return Err(format!("撤销之后还留着自己建的：{more:?}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -734,6 +811,7 @@ mod tests {
             open,
             crash: None,
             claim: None,
+            folder: None,
             stopped: &|| false,
             left: &Mutex::default(),
         };

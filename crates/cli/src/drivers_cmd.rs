@@ -229,6 +229,8 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
         None => println!("驱动没有说哪个配置项是目录（test_subdir），直接在给出的地方测试"),
     }
     let place = m.settings.iter().find(|s| s.test_subdir);
+    let folder = place.filter(|s| s.kind == Kind::Path);
+    let folder = folder.and_then(|s| config.get(&s.key)).map(PathBuf::from);
     let place = place.and_then(|s| config.get(&s.key)).map(str::to_string);
     let running = Arc::new(Running {
         stopped: AtomicBool::new(false),
@@ -247,6 +249,7 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
             },
             crash: Some(ExternalStore::crash),
             claim: Some(ExternalStore::claim_unchecked),
+            folder: folder.as_deref(),
             stopped: &|| running.stopped.load(Ordering::SeqCst),
             left: &running.left,
         },
@@ -265,7 +268,12 @@ fn test(id: &str, config: &Config, big: usize) -> Result<(), Failure> {
         });
     }
     println!(
-        "  没有测  断网：没有通用的办法模拟；断电之后数据还在不在；两台机器同时用同一个存储位置，拦不拦得住"
+        "  没有测  断网：没有通用的办法模拟；断电之后数据还在不在；两台机器同时用同一个存储位置，拦不拦得住{}",
+        if folder.is_some() {
+            ""
+        } else {
+            "；撤销新建时动不动原来就有的空目录（测试的地方不是这台机器上的目录）"
+        }
     );
     if let Some(l) = left {
         println!("{l}");

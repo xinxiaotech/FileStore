@@ -18,6 +18,9 @@ else:
     import msvcrt
 
 
+TEMPORARY = "example-dir."  # 临时文件名的开头，清理时认得出是自己的
+
+
 class Refuse(Exception):
     """回答一个错误：类别，和给用户看的原因。"""
 
@@ -55,7 +58,7 @@ def make_dir(path, top=None):
 
 def create(path, write):
     """只创建、不覆盖，成功返回时已经落盘；别人看不到写了一半的。根目录不见了时不重新建一个。"""
-    tmp = os.path.join(root, "incoming", uuid.uuid4().hex)
+    tmp = os.path.join(root, "incoming", TEMPORARY + uuid.uuid4().hex)
     make_dir(os.path.dirname(path), top=root)
     make_dir(os.path.dirname(tmp), top=root)
     try:
@@ -97,6 +100,18 @@ def copy_from(path):
     return write
 
 
+def made_root(location):
+    """这个文件在，说明根目录是新建这个存储位置时建的。放在系统给的工作目录里：撤销新建的可能是下一个进程。"""
+    return os.path.join(state_dir, location + ".made-root")
+
+
+def remove_empty(*parts):
+    try:
+        os.rmdir(os.path.join(root, *parts))  # 只删得掉空的
+    except OSError:
+        pass
+
+
 held = None
 
 
@@ -127,8 +142,9 @@ def unlock():
 
 
 def op_open(request, body):
-    global root
+    global root, state_dir
     root = os.path.abspath(request["settings"]["path"])
+    state_dir = request["state_dir"]
     return {"protocol": 1, "snapshots": True}, None
 
 
@@ -137,7 +153,11 @@ def op_identity(request, body):
 
 
 def op_init(request, body):
-    make_dir(root)
+    if not os.path.isdir(root):
+        make_dir(os.path.dirname(root))
+        open(made_root(request["location"]), "w").close()  # 先记下再建
+        os.mkdir(root)
+        sync_dir(os.path.dirname(root))
     create(os.path.join(root, ".location"), lambda f: f.write(request["location"].encode()))
     lock()
     return {}, None
@@ -147,7 +167,11 @@ def op_claim(request, body):
     if marker() != request["location"]:
         raise Refuse("identity-mismatch")
     lock()  # 占住之后才能清理：别的进程可能正在用
-    shutil.rmtree(os.path.join(root, "incoming"), ignore_errors=True)
+    # 只删自己起的名字：目录成为存储位置之前，里面可能就有别人的文件。
+    incoming = os.path.join(root, "incoming")
+    for name in os.listdir(incoming) if os.path.isdir(incoming) else []:
+        if name.startswith(TEMPORARY):
+            os.unlink(os.path.join(incoming, name))
     return {}, None
 
 
@@ -202,11 +226,14 @@ def op_uninit(request, body):
     for name in (".location", ".lock"):
         if os.path.exists(os.path.join(root, name)):
             os.unlink(os.path.join(root, name))
-    for path, _, _ in os.walk(root, topdown=False):
-        try:
-            os.rmdir(path)  # 只删得掉空的
-        except OSError:
-            pass
+    # 只删这个驱动建的：别的空目录是用户的，根目录也是，除非是新建时建的。
+    for n in range(256):
+        remove_empty("object", f"{n:02x}")
+    for name in ("object", "metadata", "incoming"):
+        remove_empty(name)
+    if os.path.exists(made_root(request["location"])):
+        remove_empty()
+        os.unlink(made_root(request["location"]))
     return {}, None
 
 

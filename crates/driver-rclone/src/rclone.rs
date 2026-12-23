@@ -345,10 +345,26 @@ impl Rclone {
         }
     }
 
-    /// 删掉里面的空目录；`root`：连它自己。
-    pub fn remove_empty_dirs(&self, fs: &str, root: bool) -> Result<(), Refuse> {
-        let input = json!({"fs": fs, "remote": "", "leaveRoot": !root});
-        self.rc("operations/rmdirs", &input, SHORT).map(drop)
+    /// 一个目录里的文件和目录，名字相对于它；`deep`：连同下面各层的。没有这个目录是 `None`。
+    pub fn names(&self, fs: &str, dir: &str, deep: bool) -> Result<Option<Vec<String>>, Refuse> {
+        let input = json!({"fs": fs, "remote": dir,
+            "opt": {"recurse": deep, "noModTime": true, "noMimeType": true}});
+        let Some(v) = self.rc("operations/list", &input, SHORT)? else {
+            return Ok(None);
+        };
+        let list = v["list"].as_array().cloned().unwrap_or_default();
+        let name = |i: &Value| {
+            let path = i["Path"].as_str()?;
+            let rest = path.strip_prefix(dir).unwrap_or(path);
+            Some(rest.trim_start_matches('/').to_string())
+        };
+        Ok(Some(list.iter().filter_map(name).collect()))
+    }
+
+    /// 删掉一个目录。先看过它是空的：不是空的时，有的远端会报错，有的不会。
+    pub fn remove_dir(&self, fs: &str, dir: &str) -> Result<(), Refuse> {
+        let input = json!({"fs": fs, "remote": dir});
+        self.rc("operations/rmdir", &input, SHORT).map(drop)
     }
 }
 

@@ -137,6 +137,7 @@ fn keeps_the_contract(here: &Registry, path: &Path) {
             open: &|| driver.open_store(&config(path)).map(Arc::new),
             crash: Some(ExternalStore::crash),
             claim: Some(ExternalStore::claim_unchecked),
+            folder: Some(path),
             stopped: &|| false,
             left: &Mutex::default(),
         },

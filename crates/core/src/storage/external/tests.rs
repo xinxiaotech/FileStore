@@ -262,6 +262,7 @@ fn tested(r: &Rig, place: &Path) -> (bool, Outcomes) {
             open: &|| driver.open_store(&config).map(Arc::new),
             crash: Some(ExternalStore::crash),
             claim: Some(ExternalStore::claim_unchecked),
+            folder: Some(place),
             stopped: &|| failed.load(Ordering::SeqCst),
             left: &Mutex::default(),
         },
@@ -281,7 +282,7 @@ fn the_example_driver_keeps_the_contract_even_when_it_is_killed_in_the_middle() 
     let place = r.disk.join("sub");
     let (good, out) = tested(&r, &place);
     assert!(good, "{out:#?}");
-    assert_eq!(out.len(), 15, "{out:#?}");
+    assert_eq!(out.len(), 16, "{out:#?}");
     assert!(!place.exists(), "清理之后不留东西");
 }
 
@@ -578,6 +579,36 @@ fn the_example_driver_does_not_go_on_without_its_directory() {
     std::fs::remove_dir(&place).unwrap();
     std::fs::rename(&away, &place).unwrap();
     assert_eq!(s.get(oid(1)).unwrap(), b"x");
+}
+
+/// 目录成为存储位置之前里面就有的，接入时的清理和撤销新建都不动。
+#[test]
+fn the_example_driver_leaves_alone_what_was_there_before() {
+    let Some(python) = python() else { return };
+    let r = example(python, &[]);
+    let theirs = [
+        "incoming/photo.jpg",
+        "object/photos/a.jpg",
+        "metadata/notes",
+    ];
+    for f in theirs {
+        let f = r.disk.join(f);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "theirs").unwrap();
+    }
+    let ours = r.disk.join("incoming/example-dir.0a");
+    let s = open_example(&r, &r.disk);
+    s.init(ID).unwrap();
+    std::fs::write(&ours, "half").unwrap();
+    s.close().unwrap();
+    let s = open_example(&r, &r.disk);
+    s.claim(ID).unwrap();
+    assert!(!ours.exists());
+    s.uninit(ID).unwrap();
+    for f in theirs {
+        assert!(r.disk.join(f).exists(), "{f}");
+    }
+    assert!(!r.disk.join(".location").exists() && !r.disk.join(".lock").exists());
 }
 
 /// 写下了身份标记、没来得及回答就退出了：不能让再添加时说“已被某个文件系统使用”，又不说怎么办。

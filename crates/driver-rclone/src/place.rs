@@ -8,7 +8,8 @@
 //! ```
 //!
 //! 本机的工作目录里，每个存储位置一个子目录：`lock`（同一台机器上只能有一个实例）、`owner`（租约里
-//! 代表这台机器的随机 id）、`upload/`（正在上传的内容；崩溃后留下的说明哪些没有传完）。
+//! 代表这台机器的随机 id）、`upload/`（正在上传的内容；崩溃后留下的说明哪些没有传完）、`made-root`（有它
+//! 说明远端的目录是新建这个存储位置时建的，撤销新建时才能删）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use crate::rclone::Rclone;
 
 const MARKER: &str = ".location";
 const LEASE: &str = ".lease";
+const MADE_ROOT: &str = "made-root";
 
 /// 租约多久到期，秒。到期前会续三次。测试里用环境变量改短。
 const LEASE_SECONDS: u64 = 600;
@@ -95,6 +97,19 @@ fn object_path(id: &str) -> String {
     format!("object/{}/{id}", &id[..2])
 }
 
+/// `object/` 下面的全部名字里，按 id 的头两个字符分的目录中空的那些。
+fn unused_shards(all: &[String]) -> Vec<&str> {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    let used: HashSet<&str> = all
+        .iter()
+        .filter_map(|n| Some(n.split_once('/')?.0))
+        .collect();
+    all.iter()
+        .map(String::as_str)
+        .filter(|n| n.len() == 2 && n.bytes().all(hex) && !used.contains(n))
+        .collect()
+}
+
 fn snapshot_path(name: &str) -> Result<String, Refuse> {
     let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
     if name.is_empty() || name.starts_with('.') || !name.bytes().all(ok) {
@@ -155,6 +170,10 @@ impl Place {
             return Err(Refuse::exists());
         }
         let dir = me.work_dir(location)?;
+        // 目录是不是这次建的，先记下再建：撤销新建的可能是下一个进程。
+        if me.rclone.names(&me.fs, "", false)?.is_none() {
+            std::fs::write(dir.join(MADE_ROOT), b"").map_err(local)?;
+        }
         let file = Temporary(dir.join("marker"));
         std::fs::write(&file.0, location).map_err(local)?;
         me.create(&file.0, MARKER)?;
@@ -464,17 +483,37 @@ impl Place {
         }
     }
 
-    /// 撤销 `init`：删掉租约、身份标记和空目录。
+    /// 删掉驱动建的目录里空的。用户自己放在里面的，空的也不动。
+    fn remove_own_dirs(&self) -> Result<(), Refuse> {
+        let all = self.rclone.names(&self.fs, "object", true)?;
+        for name in unused_shards(&all.unwrap_or_default()) {
+            self.rclone
+                .remove_dir(&self.fs, &format!("object/{name}"))?;
+        }
+        for name in ["object", "metadata"] {
+            if matches!(self.rclone.names(&self.fs, name, false)?, Some(l) if l.is_empty()) {
+                self.rclone.remove_dir(&self.fs, name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 撤销 `init`：删掉租约、身份标记和驱动自己建的空目录；根目录只在是 `init` 建的时候删。
     pub fn uninit(&self, location: &str) -> Result<(), Refuse> {
         if self.identity()?.as_deref() != Some(location) {
             return Err(Refuse::mismatch());
         }
         self.writable()?;
         let dir = self.claimed.lock().unwrap().take().map(|c| c.dir);
+        // 标记最后删：前面的没有做成时还能再来一次。
+        self.remove_own_dirs()?;
         self.rclone.delete(&self.fs, LEASE)?;
         self.rclone.delete(&self.fs, MARKER)?;
-        self.rclone.remove_empty_dirs(&self.fs, true)?;
         if let Some(d) = dir {
+            let made = d.join(MADE_ROOT).exists();
+            if made && matches!(self.rclone.names(&self.fs, "", false)?, Some(l) if l.is_empty()) {
+                self.rclone.remove_dir(&self.fs, "")?;
+            }
             let _ = std::fs::remove_dir_all(d);
         }
         Ok(())
@@ -559,6 +598,12 @@ fn machine() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_empty_directories_named_after_ids_are_the_drivers_own() {
+        let all = ["0a", "1b", "1b/x", "photos", "ZZ", "abc", "cd"].map(String::from);
+        assert_eq!(unused_shards(&all), ["0a", "cd"]);
+    }
 
     #[test]
     fn only_the_name_of_a_configured_remote_and_a_directory_in_it() {
