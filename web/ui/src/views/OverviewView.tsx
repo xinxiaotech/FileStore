@@ -63,7 +63,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
         )}
         <div className="stats">
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
-          <Stat label="可用空间" value={size(d.freeBytes)} chip={<span className="muted">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? '，已扣保留空间' : ''}${d.locations.some((l) => l.sameDisk?.length) ? '，同一块盘只算一次' : ''}`}</span>} />
+          <Stat label="可用空间" value={size(d.freeBytes)} chip={<span className="muted">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? '，已扣保留空间' : ''}${d.locations.some((l) => l.sameDisk?.length) ? '，已知在同一块盘上的只算一次' : ''}`}</span>} />
           <Stat
             label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
             value={size(d.cacheOnlyBytes)}
