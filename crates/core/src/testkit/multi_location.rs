@@ -3889,15 +3889,17 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
 /// 停止时刷出全部，盘只是慢：一直有写完的 object 就是有进展，不加线程。
 #[test]
 fn flushing_large_files_to_a_slow_disk_does_not_start_more_threads() {
-    let m = Multi::new(1, copies(1));
+    let mut m = Multi::new(1, copies(1));
+    // 写一份 0.2 秒，刷完一个文件 3.2 秒：时限在两者中间，离两边都远，机器忙时也分得清。
+    m.layer.flush_stall = Duration::from_secs(2);
     let step = m.layer.tile_size();
-    for _ in 0..8 {
+    for _ in 0..5 {
         let id = m.layer.create().unwrap();
         for n in 0..16 {
             m.layer.write_at(id, n * step, b"x").unwrap();
         }
     }
-    m.controls[0].set_delay(Duration::from_millis(50));
+    m.controls[0].set_delay(Duration::from_millis(200));
     std::thread::scope(|s| {
         let all = s.spawn(|| m.layer.flush_all());
         let mut most = 0;
