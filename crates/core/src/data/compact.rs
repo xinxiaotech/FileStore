@@ -57,6 +57,8 @@ pub(super) struct TileShape {
     pub triggered: bool,
     /// 整理之后确实会更好（slice 变少或有垃圾可清）。
     pub worthwhile: bool,
+    /// 要重写的 slice 里被遮住的字节数。
+    pub garbage: u64,
 }
 
 pub(super) fn tile_shape(rows: &[SliceRow], start: u64, end: u64, options: &Options) -> TileShape {
@@ -119,16 +121,42 @@ pub(super) fn tile_shape(rows: &[SliceRow], start: u64, end: u64, options: &Opti
         runs,
         triggered,
         worthwhile,
+        garbage,
     }
 }
 
 impl DataLayer {
+    /// 换掉触发整理的 slice 数。
+    #[cfg(test)]
+    pub(crate) fn set_compact_slice_threshold(&mut self, n: usize) {
+        self.options.compact_slice_threshold = n;
+    }
+
     /// 整理一个 tile。`force` 为真时不看触发条件，只要整理之后会更好就整理。
     pub fn compact_tile(
         &self,
         id: BlobId,
         tile: u64,
         force: bool,
+    ) -> Result<CompactOutcome, DataError> {
+        self.compact_tile_in(id, tile, force, false)
+    }
+
+    /// 刷出之后顺带整理。
+    pub(super) fn compact_after_flush(
+        &self,
+        id: BlobId,
+        tile: u64,
+    ) -> Result<CompactOutcome, DataError> {
+        self.compact_tile_in(id, tile, false, true)
+    }
+
+    fn compact_tile_in(
+        &self,
+        id: BlobId,
+        tile: u64,
+        force: bool,
+        after_flush: bool,
     ) -> Result<CompactOutcome, DataError> {
         let tile_size = self.tile_size;
         let (start, end) = (tile * tile_size, (tile + 1) * tile_size);
@@ -161,6 +189,7 @@ impl DataLayer {
             runs,
             triggered,
             worthwhile,
+            garbage,
         } = tile_shape(&rows, start, end, &self.options);
         if !force && !triggered {
             return Ok(CompactOutcome::NotNeeded);
@@ -190,13 +219,14 @@ impl DataLayer {
             }
             new_data.push((*run_start, buf.into()));
         }
-        let mut uploaded = Vec::new();
-        for (run_start, buf) in &new_data {
-            for (chunk_start, chunk) in self.split(*run_start, buf) {
-                let packed = self.pack(&[&chunk])?.remove(0);
-                uploaded.push(self.upload(id, chunk_start, packed, Purpose::Compact)?);
-            }
-        }
+        let split = |(start, buf): &(u64, Bytes)| self.split(*start, buf);
+        let chunks: Vec<_> = new_data.iter().flat_map(split).collect();
+        // 数据库、虚拟机的盘这样的大文件，一直在各处改几块：每改十几次就要把旁边的几十 MiB 重写一遍，
+        // 再压一遍很慢，而且很快又要重写，所以原样存。
+        let rewritten: u64 = runs.iter().map(|(_, len)| len).sum();
+        let busy = after_flush && garbage > 0 && rewritten >= self.options.max_object_size;
+        let compress = !busy && self.compressing()?;
+        let uploaded = self.upload_all(id, &chunks, compress, Purpose::Compact)?;
 
         #[cfg(test)]
         {

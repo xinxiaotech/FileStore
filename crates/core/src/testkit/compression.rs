@@ -266,3 +266,42 @@ fn large_objects_are_compressed_together_and_stay_in_order() {
     assert!(all.contains(&Codec::Zstd) && all.contains(&Codec::None));
     assert_eq!(m.layer.check().unwrap().corrupt.len(), 0);
 }
+
+/// 刷出之后顺带整理：一直在各处改的大文件，重写的原样存；一点点追加的照样压；手动整理都压。
+#[test]
+fn a_large_file_under_constant_small_changes_is_rewritten_as_it_is() {
+    let small = |m: &Multi, id, at: u64, byte| {
+        m.layer.write_at(id, at, &[byte; 100]).unwrap();
+        m.flush(id).unwrap();
+    };
+    let mut m = setup(1, 1);
+    m.layer.set_compact_slice_threshold(8);
+    let id = m.layer.create().unwrap();
+    let data = stretch(&[1; 12], KIB);
+    m.layer.write_at(id, 0, &data).unwrap();
+    m.flush(id).unwrap();
+    assert_eq!(codecs(&m), vec![Codec::Zstd; 2]);
+    // 两个 object 各被改碎，第 8 个 slice 时整理。
+    let mut want = data;
+    for i in 0..6 {
+        let at = 500 + i * 2 * KIB;
+        small(&m, id, at, 9);
+        want[at as usize..at as usize + 100].fill(9);
+    }
+    assert_eq!(codecs(&m), vec![Codec::None; 2]);
+    assert_eq!(m.layer.read_at(id, 0, 12 * KIB).unwrap(), want);
+    // 手动整理按总开关来。
+    small(&m, id, 0, 9);
+    small(&m, id, 7000, 9);
+    m.layer.compact_blob(id, true).unwrap();
+    assert_eq!(codecs(&m), vec![Codec::Zstd; 2]);
+
+    let log = m.layer.create().unwrap();
+    let before = codecs(&m).len();
+    for i in 0..8 {
+        m.layer.write_at(log, i * 800, &stretch(&[3], 800)).unwrap();
+        m.flush(log).unwrap();
+    }
+    assert_eq!(codecs(&m).len(), before + 2);
+    assert_eq!(codecs(&m).iter().filter(|c| **c == Codec::Zstd).count(), 3);
+}

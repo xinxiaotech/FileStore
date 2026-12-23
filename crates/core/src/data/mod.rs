@@ -813,7 +813,7 @@ impl DataLayer {
                 // 刷出之后 slice 堆积的 tile 马上整理（这是刷出串行位置里的同步整理）；
                 // 整理失败不影响这次刷出，留给之后的维护。
                 for tile in touched {
-                    let _ = self.compact_tile(id, tile, false);
+                    let _ = self.compact_after_flush(id, tile);
                 }
                 Ok(extra.is_some())
             }
@@ -846,14 +846,8 @@ impl DataLayer {
         for (start, data) in taken.iter_shared() {
             chunks.extend(self.split(start, &data));
         }
-        let mut uploaded = Vec::new();
-        while let rest @ [_, ..] = &chunks[uploaded.len()..] {
-            // 一起压好的几个，一个一个写。
-            let next: Vec<&Bytes> = rest.iter().map(|(_, chunk)| chunk).collect();
-            for (packed, (start, _)) in self.pack(&next)?.into_iter().zip(rest) {
-                uploaded.push(self.upload(id, *start, packed, Purpose::Write)?);
-            }
-        }
+        let compress = self.compressing()?;
+        let mut uploaded = self.upload_all(id, &chunks, compress, Purpose::Write)?;
         loop {
             let short = match self.commit_flush(id, &uploaded, length, extra)? {
                 Ok(touched) => return Ok(touched),
@@ -863,7 +857,7 @@ impl DataLayer {
             // 不会再被选中（见 `register_writes`），所以重写的次数不超过存储位置的个数。
             for i in short {
                 let (start, chunk) = &chunks[i];
-                let packed = self.pack(&[chunk])?.remove(0);
+                let packed = self.pack(&[chunk], compress).remove(0);
                 uploaded[i] = self.upload(id, *start, packed, Purpose::Write)?;
             }
         }
@@ -1193,13 +1187,36 @@ impl DataLayer {
         })
     }
 
-    /// 按总开关把开头的几段编码成要存的样子，至少一段，返回做好的。大的几段用空着的核同时压：一个写者
+    /// 压缩的总开关现在开着没有。
+    fn compressing(&self) -> Result<bool, DataError> {
+        Ok(crate::compression::get(&self.meta)?.0)
+    }
+
+    /// 把几段内容（和各自在 blob 里的起点）编码、写成 object。
+    fn upload_all(
+        &self,
+        id: BlobId,
+        chunks: &[(u64, Bytes)],
+        compress: bool,
+        purpose: Purpose,
+    ) -> Result<Vec<Uploaded>, DataError> {
+        let mut uploaded = Vec::new();
+        while let rest @ [_, ..] = &chunks[uploaded.len()..] {
+            // 一起压好的几个，一个一个写。
+            let next: Vec<&Bytes> = rest.iter().map(|(_, chunk)| chunk).collect();
+            for (packed, (start, _)) in self.pack(&next, compress).into_iter().zip(rest) {
+                uploaded.push(self.upload(id, *start, packed, purpose)?);
+            }
+        }
+        Ok(uploaded)
+    }
+
+    /// 把开头的几段编码成要存的样子（`compress`：先试着压），至少一段，返回做好的。大的几段用空着的核同时压：一个写者
     /// 写压得动的大文件时，压缩比盘慢。
     ///
     /// 做好了、还没写下的占着内存，所以一次只做一起压的那几段，帮忙的线程所有刷出共用、不多于核数。
-    fn pack(&self, chunks: &[&Bytes]) -> Result<Vec<Packed>, DataError> {
-        let on = crate::compression::get(&self.meta)?.0;
-        let pack = |chunk: &Bytes| match on.then(|| codec::compress(chunk)).flatten() {
+    fn pack(&self, chunks: &[&Bytes], compress: bool) -> Vec<Packed> {
+        let pack = |chunk: &Bytes| match compress.then(|| codec::compress(chunk)).flatten() {
             Some(packed) => Packed {
                 size: chunk.len() as u64,
                 data: packed.into(),
@@ -1213,12 +1230,12 @@ impl DataLayer {
         };
         let (first, rest) = chunks.split_first().expect("至少一段");
         let large = |c: &&&Bytes| c.len() >= PACK_TOGETHER_FROM;
-        let more = match on && first.len() >= PACK_TOGETHER_FROM {
+        let more = match compress && first.len() >= PACK_TOGETHER_FROM {
             true => rest.iter().take_while(large).count(),
             false => 0,
         };
         let helpers = Helpers::take(&self.packing, more);
-        Ok(std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let start = |c| std::thread::Builder::new().spawn_scoped(s, move || pack(c));
             let others: Vec<_> = rest[..helpers.count]
                 .iter()
@@ -1227,7 +1244,7 @@ impl DataLayer {
             let mut out = vec![pack(first)];
             out.extend(others.into_iter().map(|h| h.join().expect("压缩中途崩溃")));
             out
-        }))
+        })
     }
 
     /// 生成 object id，按策略挑出要写的副本，对每个目标先登记、再写入。
