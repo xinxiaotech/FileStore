@@ -45,5 +45,6 @@ export function SpaceUse({ l }: { l: LocationInfo }) {
 export function spaceNote(l: LocationInfo): string {
   if (spaceUse(l).other == null) return ''
   const also = l.sameDisk?.length ? `${names(l.sameDisk)}存的、` : ''
-  return `“其他占用”是这块盘上别的东西：别的程序的文件、${also}等着删除的旧数据。${l.sameDisk?.length ? `“还剩”由同一块盘上的几个存储位置共用，不能加起来。` : ''}`
+  const held = l.quarantinedCount ? `被隔离的 ${l.quarantinedCount.toLocaleString()} 份副本、` : ''
+  return `“其他占用”是这块盘上别的东西：别的程序的文件、${also}等着删除的旧数据、${held}FileStore 自己的其他文件（元数据库快照、正在写的）。${l.sameDisk?.length ? `“还剩”由同一块盘上的几个存储位置共用，不能加起来。` : ''}`
 }

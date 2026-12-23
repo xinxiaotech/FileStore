@@ -67,6 +67,7 @@ export default {
     { id: 'loc-healthy', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
     { id: 'loc-same-disk', title: '几个存储位置在同一块盘上', desc: '各写自己存了多少；“其他占用”和“还剩”说的是整块盘，写明和谁在同一块盘上。驱动给不出剩余空间的照实说。', el: <LocationsStory locations={sameDisk} first={sameDisk[0].id} badges={{}} /> },
     { id: 'loc-offline-old-numbers', title: '离线，带着离线之前的数', desc: '拔掉之前查到过还剩多少：离线之后不当成现在的，只写这里存了多少（记录里的，仍然准）和总共多大，不画“其他占用”。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, free: 5.1 * 1024 ** 4 } : l))} first={wd8t.id} /> },
+    { id: 'loc-other-use', title: '“其他占用”里有被隔离的副本', desc: '被隔离的副本不算这里存的，文件还占着地方：说明里写出有几份。', el: <LocationsStory locations={healthy.map((l) => (l.id === healthy[1].id ? { ...l, quarantinedCount: 12 } : l))} first={healthy[1].id} badges={{}} /> },
     { id: 'loc-readonly', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
     { id: 'loc-empty', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   ],
