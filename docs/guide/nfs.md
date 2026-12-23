@@ -32,10 +32,21 @@ apt install fuse3 nfs-kernel-server
 cp target/release/filestore /usr/local/bin/
 
 mkdir -p /srv/fs /data/config /data/disk1
+chmod 700 /data
 export FILESTORE_DB=/data/fs.db FILESTORE_CONFIG_DIR=/data/config
 filestore fs create
 filestore location add d1 --driver local-dir -c path=/data/disk1 --enable
 ```
+
+`chmod 700` 让这台机器上别的用户看不到里面：文件的内容在 `disk1` 里，不受共享里的权限约束。
+
+**这台机器上还有别的用户时**，要给网页界面设密码：它只监听本机，但没有密码时本机的任何用户都能打开它，用管理员的权限读写全部文件。写入 `/etc/filestore.env`（名字和密码换成自己的），再 `chmod 600 /etc/filestore.env`：
+
+```
+FILESTORE_AUTH=admin:换成自己的密码
+```
+
+然后在第 3 步的 `filestore.service` 的 `[Service]` 里加一行 `EnvironmentFile=/etc/filestore.env`。不要直接写成 `Environment=`，那样别的用户用 `systemctl show` 就看得到（按 systemd 的文档写的，这个文件和这一行没有试过；带着 `FILESTORE_AUTH` 启动、命令行照常能用，试过）。设好之前先不要让服务运行着，包括第 2 步那一次。
 
 ### 2. 记下要自动挂载（试过）
 
