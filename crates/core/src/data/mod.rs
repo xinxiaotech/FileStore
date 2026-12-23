@@ -147,6 +147,8 @@ impl Default for Options {
 const FLUSH_THREADS: usize = 4;
 const FLUSH_THREADS_MAX: usize = 64;
 const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// 刷出全部时两次看进展之间最多算过了这么久，见 [`DataLayer::flush_all`]。
+const FLUSH_LOOK_MAX: Duration = Duration::from_millis(20);
 
 /// 测试挂钩的类型。
 #[cfg(test)]
@@ -424,19 +426,24 @@ impl DataLayer {
                 // 一个线程也起不来：就在这里做。
                 return work();
             }
+            // 多久没有进展，按看的次数累计：机器忙得连这个线程都轮不上、或者整台机器停了一会儿时，别的
+            // 线程多半也没轮上，那段时间不算存储位置没有回应。
+            let mut idle = Duration::ZERO;
             let mut seen = (self.flush_progress(), Instant::now());
             while !threads.iter().all(|t| t.is_finished()) {
                 std::thread::sleep(Duration::from_millis(2));
-                let now = self.flush_progress();
-                if now != seen.0 {
-                    seen = (now, Instant::now());
-                } else if seen.1.elapsed() >= self.flush_stall
+                let now = (self.flush_progress(), Instant::now());
+                idle += (now.1 - seen.1).min(FLUSH_LOOK_MAX);
+                if now.0 != seen.0 {
+                    idle = Duration::ZERO;
+                } else if idle >= self.flush_stall
                     && waiting() > 0
                     && threads.len() < FLUSH_THREADS_MAX
                 {
                     threads.extend(start());
-                    seen.1 = Instant::now();
+                    idle = Duration::ZERO;
                 }
+                seen = now;
             }
         });
         failed.into_inner()
