@@ -15,7 +15,7 @@
       "label": "远端名称",
       "kind": "text",
       "required": true,
-      "help": "用 rclone config 配好的远端的名字，rclone listremotes 能列出来。FileStore 现在不加密，网盘服务商看得到内容：建议先在 rclone 里建一个 crypt 远端套在外面，这里填那个 crypt 远端"
+      "help": "用 rclone config 配好的远端的名字，rclone listremotes 能列出来。存储位置保持加密（默认）时，网盘服务商看不到内容，不用再套 crypt 远端"
     },
     {
       "key": "path",

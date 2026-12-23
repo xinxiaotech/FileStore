@@ -187,8 +187,8 @@ fn enable(id: &str, yes: bool) -> Result<(), Failure> {
     println!("将要运行：{}", m.shown_command(&d.dir).unwrap_or_default());
     println!("指纹：{print}");
     println!(
-        "启用之后，这个程序会以你的权限在这台机器上运行：能读写你能读写的一切，并看得到交给它的全部数据\n\
-         （FileStore 现在不加密）。只启用信得过的来源。"
+        "启用之后，这个程序会以你的权限在这台机器上运行：能读写你能读写的一切，并看得到交给它的、\n\
+         没有加密的数据。只启用信得过的来源。"
     );
     if !yes {
         if !std::io::stdin().is_terminal() {

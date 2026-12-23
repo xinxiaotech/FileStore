@@ -8,11 +8,12 @@
 
 - 多个存储位置合成一个目录树，可以随时添加、排空、移除存储位置。
 - 副本和缓存：每个对象存几份，按标签分散放置；可设读缓存、写缓存。
+- 加密：每个存储位置可以选要不要加密，拿到那块盘或那个网盘账号的人看不到内容和文件名。怎么用、机器坏了怎么恢复见 [docs/guide/encryption.md](docs/guide/encryption.md)。
 - 目录结构和文件属性存在元数据库里，不依赖存储位置在线。
 - 访问方式：命令行、网页界面、WebDAV（需要时开启），以及挂载成普通目录（Linux、macOS 用 FUSE，Windows 用 WinFsp）。
 - 一个常驻进程可以同时提供网页界面和多个挂载（不同子树挂到不同目录）。
 
-还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如加密。
+还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如加密本机的元数据库。
 
 ## 构建
 
@@ -61,7 +62,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 存储位置除了本地目录，还可以由**外部驱动**提供：一个单独的程序加一份说明文件。仓库里带了一个 rclone 驱动，[rclone](https://rclone.org) 支持的网盘、对象存储、SFTP、WebDAV 都能用。现在是初版。装好之后（下面第 1、2 步），启用、添加存储位置也可以在网页的“驱动”和“存储位置”页里做；启用只能在运行服务的那台机器的浏览器里做。
 
-1. 装 rclone（1.64 或更新），用 `rclone config` 配好一个远端。**FileStore 现在不加密，网盘服务商看得到文件内容和元数据库快照里的全部文件名**：建议再配一个 `crypt` 远端套在它外面，下面用那个 `crypt` 远端。
+1. 装 rclone（1.64 或更新），用 `rclone config` 配好一个远端。经过网络的存储位置默认加密，网盘服务商看不到文件内容和文件名；第一次用之前要先备份主密钥（`filestore key backup`，见 [加密的教程](docs/guide/encryption.md)）。
 2. 构建驱动，放进驱动目录（`filestore driver list` 最后一行写着它在哪里；Linux 上是 `~/.config/filestore/drivers`）：
 
    ```sh
@@ -70,7 +71,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
    cp target/release/filestore-driver-rclone crates/driver-rclone/driver.json ~/.config/filestore/drivers/rclone/
    ```
 
-3. 启用。没有启用的驱动一次也不会运行；启用之后它以你的权限运行，看得到交给它的全部数据，所以只启用信得过的。更新了驱动的文件之后要重新启用。
+3. 启用。没有启用的驱动一次也不会运行；启用之后它以你的权限运行，看得到交给它的、没有加密的数据，所以只启用信得过的。更新了驱动的文件之后要重新启用。
 
    ```sh
    filestore driver enable rclone
@@ -175,7 +176,7 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 ## 文档
 
-教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)。
+教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)、[加密和主密钥](docs/guide/encryption.md)。
 
 设计文档在 [docs/design](docs/design/README.md)，实现状态在 [docs/design/status.md](docs/design/status.md)。给 agent 的工作约定见 [AGENTS.md](AGENTS.md)。
 

@@ -536,7 +536,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             })?;
             println!("已移除 {name}");
             println!(
-                "它里面的文件都没有删：如果有元数据库快照（metadata/ 目录，没有加密，含全部文件名和目录），也留在那里。盘要给别人用时，先删掉它们"
+                "它里面的文件都没有删：如果有元数据库快照（metadata/ 目录，没有启用过加密的话看得到全部文件名和目录），也留在那里。盘要给别人用时，先删掉它们"
             );
             if r.lost > 0 {
                 println!(
