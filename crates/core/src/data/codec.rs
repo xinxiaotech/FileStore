@@ -106,6 +106,11 @@ pub(super) fn decode(stored: Vec<u8>, codec: &Codec, size: u64) -> Result<Vec<u8
 }
 
 fn decompress(stored: &[u8], size: u64) -> Result<Vec<u8>, String> {
+    // 正好是一帧，后面没有多余的：解压时空的、可以跳过的帧会被当作没有。
+    let frame = zstd::zstd_safe::find_frame_compressed_size(stored);
+    if frame.is_ok_and(|n| n != stored.len()) {
+        return Err("压缩数据后面有多余的内容".into());
+    }
     // 先看压缩数据自己写着的大小，对得上才按它分配内存。
     let written = zstd::zstd_safe::get_frame_content_size(stored)
         .ok()
@@ -229,8 +234,12 @@ mod tests {
         for n in 0..good.len() {
             assert!(zstd(&good[..n], 20_000).is_err(), "截断到 {n}");
         }
-        for tail in [&b"\0"[..], b"garbage garbage", &good] {
+        // 空的一帧、可以跳过的一帧，解压时本来会当作没有。
+        let empty = zstd::bulk::compress(b"", 1).unwrap();
+        let skippable = b"\x50\x2a\x4d\x18\x03\0\0\0abc";
+        for tail in [b"\0", &b"garbage garbage"[..], &good, &empty, skippable] {
             assert!(zstd(&[&good, tail].concat(), 20_000).is_err());
+            assert!(zstd(&[tail, &good].concat(), 20_000).is_err());
         }
         for i in 0..good.len() {
             let mut bad = good.clone();
