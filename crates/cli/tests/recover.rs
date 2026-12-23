@@ -729,7 +729,9 @@ fn after_an_older_backup_was_restored_the_user_says_which_history_to_use() {
     put(&r.db, "/a.txt", b"hello");
     let bak = r.dir.path().join("fs.bak");
     ok(&r.db, &["metadata", "backup", bak.to_str().unwrap()]);
-    for _ in 0..3 {
+    for i in 0..3 {
+        // 没有变化的不再放一份。
+        put(&r.db, &format!("/{i}.txt"), b"x");
         ok(&r.db, &["metadata", "snapshot"]);
     }
     std::fs::remove_file(&r.db).unwrap();
