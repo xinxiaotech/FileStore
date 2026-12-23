@@ -21,6 +21,7 @@ export function OverviewPage() {
   const tasks = useLoad(getTasks, [], 5000).data
   const short = useLoad(getWaiting, [], 10_000).data?.short ?? []
 
+  const pendingCount = locations.reduce((n, l) => n + (l.pendingDelete?.count ?? 0), 0)
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const confirming = locations.filter((l) => l.observed === 'confirming').length
   const attention: AttentionItem[] = [...encryptionAttention(status), ...checkAttention(status), ...locationAttention(locations, now), ...policyAttention(status)]
@@ -42,7 +43,7 @@ export function OverviewPage() {
     { text: '创建文件系统', done: true },
     // 待启用的还不能存东西，不算做完。
     { text: '添加存储位置', done: locations.some((l) => l.desired !== 'pending'), detail: locations.length > 0 ? '已经添加，还没有启用：到存储位置页启用它，文件才能存进去。' : '一块盘、一个分区或一个目录；文件内容存在那里。', actions: [{ label: locations.length > 0 ? '去启用' : '添加存储位置', page: 'locations' }] },
-    { text: '上传第一个文件', done: progress?.hasFiles ?? false, detail: '用右上角的“上传文件”，或者挂载之后直接往里拷。', actions: [{ label: '挂载', page: 'mounts' }] },
+    { text: '上传第一个文件', done: progress?.hasFiles ?? false, detail: '用右上角的“上传文件”，或者挂载之后直接往里拷。', actions: [{ label: '访问方式', page: 'mounts' }] },
     {
       text: '每个文件存两份',
       done: locations.length >= 2 && (progress?.copies ?? 1) >= 2,
@@ -63,13 +64,14 @@ export function OverviewPage() {
     freeMinusReserve: true,
     cacheOnlyBytes: status.cacheOnlyBytes,
     cacheOnlyAgo: countedAgo(status.countedAt, now),
+    short: status.short,
     attention,
     locations,
     // 整理在刷出之后顺带做，另外可以在任务页手动整理（后台任务）。各项的状态读到之前先空着。
     tasks: [
       { label: '调和', value: tasks ? taskStateText(tasks, 'reconcile', now) : '' },
       { label: '整理', value: tasks ? (tasks.running.some((t) => t.task === 'compact') ? taskStateText(tasks, 'compact', now) : '刷出之后顺带做') : '' },
-      { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (tasks.pendingDeleteCount > 0 ? `，待删 ${tasks.pendingDeleteCount.toLocaleString()} 项` : '') : '' },
+      { label: '回收', value: tasks ? taskStateText(tasks, 'reclaim', now) + (pendingCount > 0 ? `，${pendingCount.toLocaleString()} 份旧数据等待删除` : '') : '' },
       { label: '上次检查', value: lastCheckText(status.lastCheck, now) },
     ],
     metadata: {

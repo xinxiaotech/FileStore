@@ -1,10 +1,15 @@
+import { useState } from 'react'
 import { size, span } from '../format'
-import { DESIRED_LABEL, reserveHit, spaceText, usedPercent } from '../model/location'
+import { DESIRED_LABEL, writeBlock } from '../model/location'
 import type { OverviewData } from '../model/overview'
 import { snapshotLevel } from '../model/settings'
 import type { PageId } from '../model/shell'
 import { DesiredChip, ObservedChips } from './LocationChips'
-import { Bar, Card, Chip, InfoTip, Kv, PageHead, Pending, Stat } from './parts'
+import { Card, Chip, InfoTip, Kv, PageHead, Pending, Stat } from './parts'
+import { SpaceUse } from './SpaceUse'
+
+/** “需要你处理”先列出几件。 */
+const ATTENTION_SHOWN = 3
 
 export interface OverviewViewProps {
   data: OverviewData
@@ -16,6 +21,10 @@ export interface OverviewViewProps {
   onBackup: () => void
 }
 
+/** 还差副本：能放的存储位置比要的份数少时补不齐，照实说；够的时候也不保证补得上（条目可能还限定了放哪里）。 */
+const shortText = (copies: number, writable: number) =>
+  writable >= copies ? '还差副本' : writable === 0 ? '还差副本，现在没有能放的存储位置' : `还差副本，能放的存储位置只有 ${writable} 个`
+
 export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBackup }: OverviewViewProps) {
   const lastBackup = d.metadata.backup?.last ?? null
   const snapshot = d.metadata.snapshot
@@ -23,6 +32,11 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
   const covered = snapshot != null && snapshotLevel(snapshot, now) === 'ok'
   const backupKind = lastBackup == null ? 'bad' : covered ? 'mute' : now - lastBackup > 3 * 24 * 3600_000 ? 'warn' : 'ok'
   const todo = <Pending state="未实现" />
+  // 要紧的排在前面；多的先收起，下面的存储位置不用翻很久才看得到。
+  const [allShown, setAllShown] = useState(false)
+  const order = { bad: 0, warn: 1, info: 2 }
+  const attention = [...d.attention].sort((a, b) => order[a.level] - order[b.level])
+  const shown = allShown || attention.length <= ATTENTION_SHOWN + 1 ? attention : attention.slice(0, ATTENTION_SHOWN)
   return (
     <div className="fs">
       <PageHead title="概览" lead="这个文件系统的整体状态。存储位置离线时目录仍可浏览，只有副本都在离线的存储位置上的数据读不了。">
@@ -47,22 +61,22 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
             <p className="muted" style={{ marginTop: 10 }}>全部完成后这个清单自动收起。</p>
           </Card>
         )}
-        <div className="grid4">
+        <div className="stats">
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
-          <Stat label="可用空间" value={size(d.freeBytes)} chip={<Chip kind="mute">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? ' · 已扣保留空间' : ''}`}</Chip>} />
+          <Stat label="可用空间" value={size(d.freeBytes)} chip={<span className="muted">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? '，已扣保留空间' : ''}${d.locations.some((l) => l.sameDisk?.length) ? '，已知在同一块盘上的只算一次' : ''}`}</span>} />
           <Stat
             label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
             value={size(d.cacheOnlyBytes)}
             chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
-          <Stat label="放置未达成的 object" value={d.unmet ? d.unmet.objectCount.toLocaleString() : '—'} chip={d.unmet ? <Chip kind={d.unmet.objectCount ? 'warn' : 'ok'}>{d.unmet.note}</Chip> : todo} />
+          {d.short && <Stat label={`持久副本不到 ${d.short.copies} 份的 object`} value={d.short.objectCount.toLocaleString()} chip={<Chip kind={d.short.objectCount ? 'warn' : 'ok'}>{d.short.objectCount ? shortText(d.short.copies, d.locations.filter((l) => writeBlock(l) == null).length) : '没有'}</Chip>} />}
         </div>
-        <div className="grid2">
-          <Card title="需要你处理" right={<span className="muted">{d.attention.length} 项</span>}>
-            {d.attention.length === 0 && <p style={{ margin: 0 }}>没有需要处理的事。</p>}
-            {d.attention.map((a) => (
+        <Card title="需要你处理" right={<span className="muted">{attention.length} 项</span>}>
+          {attention.length === 0 && <p style={{ margin: 0 }}>没有需要处理的事。</p>}
+          <div className="items">
+            {shown.map((a) => (
               <div className="item" key={a.title}>
-                <Chip kind={a.level === 'info' ? 'info' : a.level}>{{ bad: '数据风险', warn: '需要处理', info: '提示' }[a.level]}</Chip>
+                <Chip kind={a.level}>{{ bad: '数据风险', warn: '需要处理', info: '提示' }[a.level]}</Chip>
                 <div className="grow">
                   <div className="title">{a.title}</div>
                   <div className="desc">{a.detail}</div>
@@ -70,34 +84,35 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 <button type="button" className="btn small" onClick={() => onGo(a.action.page, a.action.locationId)}>{a.action.label}</button>
               </div>
             ))}
-          </Card>
-          <Card title="存储位置" right={<a href="#locations" onClick={(e) => { e.preventDefault(); onGo('locations') }}>管理</a>}>
+          </div>
+          {shown.length < attention.length && <p style={{ margin: '12px 0 0' }}><button type="button" className="btn small" onClick={() => setAllShown(true)}>{`显示其余 ${attention.length - shown.length} 项`}</button></p>}
+        </Card>
+        <Card title="存储位置" right={<a href="#locations" onClick={(e) => { e.preventDefault(); onGo('locations') }}>管理</a>}>
+          {d.locations.length === 0 && <p style={{ margin: 0 }}>还没有存储位置。</p>}
+          <div>
             {d.locations.map((l) => (
-              <div className="item" key={l.id} style={{ alignItems: 'center' }}>
-                <div className="grow">
-                  <div className="title">{l.name}</div>
+              <div className="loc-row" key={l.id}>
+                <div>
+                  <div className="row-title">{l.name}</div>
                   <div className="muted">{l.driver}</div>
                 </div>
-                <div style={{ width: 120 }}>
-                  <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
-                  <div className="muted" style={{ marginTop: 4 }}>
-                    {l.desired === 'drained' ? (l.progress?.label ?? DESIRED_LABEL[l.desired]) : spaceText(l)}
-                  </div>
+                <div>
+                  <SpaceUse l={l} />
+                  {l.desired === 'drained' && <div className="muted">{l.progress?.label ?? DESIRED_LABEL[l.desired]}</div>}
                 </div>
-                <div className="stack" style={{ width: 130, gap: 4, alignItems: 'flex-end', textAlign: 'right' }}>
+                <div className="row" style={{ gap: 6 }}>
                   {l.desired !== 'enabled' && <DesiredChip l={l} />}
                   <ObservedChips l={l} now={now} brief />
                 </div>
               </div>
             ))}
-          </Card>
-        </div>
+          </div>
+        </Card>
         <div className="grid3">
-          <Card title="后台任务">
+          <Card title="后台任务" foot={<button type="button" className="btn small" onClick={() => onGo('tasks')}>任务与维护</button>}>
             {d.tasks == null ? todo : d.tasks.length ? <Kv label={84} rows={d.tasks.map((t) => [t.label, t.value ?? <Pending state="未实现" key={t.label} />])} /> : <span className="muted">没有后台任务。</span>}
-            <p style={{ marginBottom: 0 }}><a href="#tasks" onClick={(e) => { e.preventDefault(); onGo('tasks') }}>任务与维护 →</a></p>
           </Card>
-          <Card title="元数据库">
+          <Card title="元数据库" foot={<button type="button" className="btn small" onClick={onBackup}>立即备份</button>}>
             <Kv
               label={84}
               rows={[
@@ -108,9 +123,8 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 ['数据库自检', d.metadata.integrity ?? todo],
               ]}
             />
-            <p style={{ marginBottom: 0 }}><button type="button" className="btn small" onClick={onBackup}>立即备份</button></p>
           </Card>
-          <Card title="访问方式">
+          <Card title="访问方式" foot={<button type="button" className="btn small" onClick={() => onGo('mounts')}>管理</button>}>
             <Kv
               label={84}
               rows={[

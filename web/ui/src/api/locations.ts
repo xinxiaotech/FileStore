@@ -1,8 +1,9 @@
 import { ApiError, get, post } from '../api'
 import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
+import type { PendingDelete } from '../model/pendingDelete'
 import type { SpeedTestInfo } from '../model/speedTest'
 import type { Submitted } from './tasks'
-import type { Tag } from '../model/tag'
+import { tagsProblem as problemOf, type Tag } from '../model/tag'
 import type { Reserve, SizeUnit } from '../model/units'
 
 /** `/api/locations` 的一项。 */
@@ -60,6 +61,8 @@ export interface ApiLocation {
   onlyCopyCount: number
   onlyCopyBytes: number
   pendingDeleteCount: number
+  /** 这里等着删除的旧数据（不含进行中的写入的登记）；没有是 null。 */
+  pendingDelete: PendingDelete | null
   /** 这里被隔离的副本数；它们不算在 replicaCount 里。 */
   quarantinedCount: number
   /** 这里的备用副本的份数和字节数；它们也算在 replicaCount、replicaBytes 里。 */
@@ -67,6 +70,8 @@ export interface ApiLocation {
   fallbackReplicaBytes: number
   total: number | null
   free: number | null
+  /** 和它在同一块盘上的别的存储位置（名字）；离线的、驱动给不出的不在里面。 */
+  sameDisk: string[]
   /** 生效的保留空间（字节），0 是不保留。 */
   reserve: number
   /** 生效值来自哪一层。 */
@@ -155,6 +160,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     drainUnreachable: l.unreachableCount == null ? undefined : { count: l.unreachableCount, bytes: l.unreachableBytes ?? 0, at: l.unreachableAt ?? [] },
     total: l.total,
     free: l.free,
+    sameDisk: l.sameDisk,
     reserve: l.reserve > 0 ? l.reserve : null,
     reserveFrom: l.reserveFrom,
     reserveSetting: l.reserveSetting && toReserve(l.reserveSetting),
@@ -168,6 +174,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     bytes: l.replicaBytes,
     contentBytes: l.contentBytes,
     uniqueBytes: l.onlyCopyBytes,
+    pendingDelete: l.pendingDelete ?? undefined,
     quarantinedCount: l.quarantinedCount,
     fallbackReplicaCount: l.fallbackReplicaCount,
     fallbackReplicaBytes: l.fallbackReplicaBytes,
@@ -211,21 +218,8 @@ export const setDesired = (name: string, desired: Exclude<DesiredState, 'pending
 /** 排空。allowFallback 为假时这次排空不用备用存储位置：保底份数需要、别处放不下的副本留在这里，排空不会完成。 */
 export const drainLocation = (name: string, allowFallback: boolean) => post('/api/location/desired', { name, desired: 'drained', no_fallback: !allowFallback })
 
-/**
- * 接口把标签写成“键=值”、用逗号隔开，所以键里不能有 = 和逗号，值里不能有逗号。
- * 返回第一处写不进去的原因；都能写时返回 null。键和值都空的行不算（保存时丢掉）。
- */
-export function tagsProblem(tags: Tag[]): string | null {
-  const rows = tags.filter((t) => t.key.trim() || t.value.trim())
-  for (const [i, t] of rows.entries()) {
-    const key = t.key.trim()
-    if (!key) return `值“${t.value.trim()}”前面的键不能为空`
-    if (/[=,\n]/.test(key)) return `键“${key}”里不能有等号和逗号`
-    if (/[,\n]/.test(t.value)) return `标签 ${key} 的值里不能有逗号`
-    if (rows.findIndex((x) => x.key.trim() === key) !== i) return `键“${key}”写了不止一次，一个键只有一个值`
-  }
-  return null
-}
+/** 存储位置标签第一处写不进去的原因；都能写时返回 null。 */
+export const tagsProblem = (tags: Tag[]) => problemOf(tags, 'location')
 
 /** 接口里一组标签的写法。先用 tagsProblem 检查过。 */
 export const tagsQuery = (tags: Tag[]) =>

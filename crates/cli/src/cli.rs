@@ -57,7 +57,7 @@ pub enum Command {
         /// 同时提供网页界面，监听这个地址（例如 127.0.0.1:8080）
         #[arg(long)]
         web: Option<String>,
-        /// 网页界面同时在 /dav/ 下提供 WebDAV，默认不开
+        /// 网页界面同时在 /dav/ 下提供 WebDAV。默认不开，也可以在网页的“访问方式”页开关
         #[arg(long, requires = "web")]
         webdav: bool,
         /// 只挂载文件系统里的这个目录，它在挂载点上就是根目录
@@ -84,7 +84,7 @@ pub enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
-        /// 同时在 /dav/ 下提供 WebDAV，默认不开
+        /// 同时在 /dav/ 下提供 WebDAV。默认不开，也可以在网页的“访问方式”页开关
         #[arg(long)]
         webdav: bool,
     },
@@ -465,8 +465,23 @@ pub enum MaintainCommand {
     /// 后台任务：进行中的（进度、由谁发起）、定期任务下次什么时候做、最近结束的，以及上次检查。
     /// 后台任务只在 serve 或 mount 里进行，这条命令转给它来回答
     Tasks,
-    /// 物理删除已到期的待删除 object。serve 或 mount 在运行时交给它作为后台任务执行
+    /// 物理删除已到期的待删除 object。serve 或 mount 在运行时交给它作为后台任务执行。
+    /// 删掉的文件、搬走的副本先留一段时间（宽限期）才到期，让正在读它们的程序读完
     Reclaim {
+        /// 不等宽限期，把还没到期的也现在就删。只加它时先列出有多少，不删；加上 --yes 才删。
+        /// 正在读它们的程序可能读到错误
+        #[arg(long)]
+        now: bool,
+        /// 只把这个存储位置上的提前（配合 --now）
+        #[arg(long, requires = "now")]
+        location: Option<String>,
+        /// 确认现在就删（配合 --now）
+        #[arg(long, requires = "now")]
+        yes: bool,
+        /// 只提前到期不晚于这个时间（毫秒时间戳）的，也就是先列出来看过的那些：照抄列出时给的
+        /// （配合 --yes）。不写就是执行时等着的全部
+        #[arg(long, value_name = "时间", requires = "yes")]
+        until: Option<u64>,
         #[command(flatten)]
         wait: NoWait,
     },

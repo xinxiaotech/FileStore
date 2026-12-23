@@ -1,8 +1,10 @@
 import type { MountsData } from '../model/mounts'
+import { accessExposed, accessExposedAnyHost, accessLocal, accessLocalAnyHost, accessLocalWebdav, accessNetwork, accessProxy, accessProxyExposed } from './access'
 
 export const mountsData: MountsData = {
   host: 'nas-home',
   platform: 'linux',
+  access: accessLocalWebdav,
   mounts: [
     { mountpoint: '/mnt/filestore', subtree: '/', readOnly: false, allowOther: true, freshContents: false, autoMount: true, thisRunOnly: false, status: 'mounted' },
     { mountpoint: '/mnt/build', subtree: '/构建', readOnly: false, allowOther: false, freshContents: true, autoMount: false, thisRunOnly: false, status: 'mounted' },
@@ -44,6 +46,7 @@ export const mountsForeground: MountsData = {
 /** 还没有挂载：表单从空的子目录开始（挂整个文件系统），/mnt 下也没有被占用的目录。 */
 export const mountsEmpty: MountsData = {
   ...mountsData,
+  access: accessLocal,
   mounts: [],
   form: { ...mountsData.form, mountpoint: '/mnt/filestore', subtree: '' },
   picker: { path: '/mnt/', entries: [{ name: 'filestore', state: 'free' }, { name: 'backup-old', state: 'notEmpty' }], selected: 'filestore' },
@@ -53,6 +56,7 @@ export const mountsEmpty: MountsData = {
 export const mountsWindows: MountsData = {
   ...mountsData,
   host: 'DESKTOP-7K2',
+  access: { ...accessLocal, host: 'DESKTOP-7K2' },
   platform: 'windows',
   mounts: [{ mountpoint: 'Z:', subtree: '/', readOnly: false, allowOther: false, freshContents: false, autoMount: true, thisRunOnly: false, status: 'mounted' }],
   configFile: 'C:\\Users\\user\\AppData\\Local\\FileStore\\mounts\\fs-0c51d2e8a4b79f36.txt',
@@ -64,17 +68,25 @@ export const mountsWindows: MountsData = {
 export const mountsMac: MountsData = {
   ...mountsData,
   host: 'mac-mini',
+  access: { ...accessLocalWebdav, host: 'mac-mini' },
   platform: 'macos',
   mounts: [{ ...mountsData.mounts[0], mountpoint: '/Users/user/FileStore', allowOther: false }],
   configFile: '/Users/user/Library/Application Support/FileStore/mounts/fs-7e20b9c3d1a8f564.txt',
 }
 
 /** 这个版本不带挂载（Windows 上没有 WinFsp 特性的版本）；WebDAV 开着，提示可以改用它。 */
-export const mountsUnsupported: MountsData = { ...mountsWindows, unavailable: 'unsupported', webdav: 'http://127.0.0.1:8080/dav/', mounts: [] }
+export const mountsUnsupported: MountsData = { ...mountsWindows, unavailable: 'unsupported', access: { ...accessLocalWebdav, host: 'DESKTOP-7K2' }, mounts: [] }
 
 /** 没有设置登录，页面又是从别的机器打开的：不能管理挂载，也不能浏览服务器上的目录。WebDAV 没开。 */
-export const mountsForbidden: MountsData = { ...mountsData, unavailable: 'forbidden', webdav: null, mounts: [] }
+export const mountsForbidden: MountsData = { ...mountsData, unavailable: 'forbidden', access: accessExposedAnyHost, mounts: [] }
 
 /** 选挂载点：选中的目录不空，不能用；另一个目录读不了。 */
 export const mountsPickerNotEmpty: MountsData = { ...mountsData, picker: { ...mountsData.picker, selected: 'backup-old' } }
 export const mountsPickerError: MountsData = { ...mountsData, picker: { ...mountsData.picker, selected: null, error: '/mnt/private：Permission denied (os error 13)' } }
+
+/** 能从网络上连：有登录；在 HTTPS 代理后面；没有登录。 */
+export const mountsNetwork: MountsData = { ...mountsData, access: accessNetwork }
+export const mountsProxy: MountsData = { ...mountsData, access: accessProxy }
+export const mountsExposed: MountsData = { ...mountsData, access: accessExposed }
+export const mountsProxyExposed: MountsData = { ...mountsData, access: accessProxyExposed }
+export const mountsLocalAnyHost: MountsData = { ...mountsData, access: accessLocalAnyHost }

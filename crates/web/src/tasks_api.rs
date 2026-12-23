@@ -76,6 +76,34 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
     Ok(submitted_json(submit(svc, kind, Origin::Manual)))
 }
 
+/// 不等宽限期，现在就删等着删除的文件：把它们改成已到期，接着开始一次回收，立刻返回。正在读它们的
+/// 程序会读到错误，界面要先说明。`name`：只改这个存储位置上的。`until` 必须给：只改到期
+/// 不晚于这个时间（毫秒）的，也就是调用方列出来过的那些。恢复保护期间、它离线时拒绝。
+pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    let only = match req.query.get("name") {
+        None => None,
+        Some(name) => Some(
+            locations::list(&svc.meta)
+                .map_err(|e| (500, e.to_string()))?
+                .into_iter()
+                .find(|l| l.name == *name)
+                .map(|l| l.id)
+                .ok_or((404, format!("没有名为 {name} 的存储位置")))?,
+        ),
+    };
+    let until: u64 = param(req, "until")?
+        .parse()
+        .map_err(|_| bad("until 要是毫秒时间戳"))?;
+    svc.layer
+        .end_grace_now(only, Some(until))
+        .map_err(|e| match e {
+            filestore_core::data::DataError::Invalid(m) => (409, m),
+            e => (500, e.to_string()),
+        })?;
+    Ok(submitted_json(submit(svc, Kind::Reclaim, Origin::Manual)))
+}
+
 /// 取消一个进行中或者排着的任务。
 pub(crate) fn cancel(svc: &Services, req: &Request) -> R {
     need_post(req)?;

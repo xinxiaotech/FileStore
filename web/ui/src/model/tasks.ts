@@ -1,4 +1,5 @@
 import type { CheckEvery } from './location'
+import type { PendingDeleteAt } from './pendingDelete'
 import type { Unread, WaitingAt } from './waiting'
 
 /** 任务与维护页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
@@ -28,17 +29,6 @@ export interface QueuedTask {
   desc: string
   /** 等谁、什么时候交来的。 */
   state: string
-}
-
-export interface ReclaimPreview {
-  /** 宽限期：保护还持有旧元数据的读者。 */
-  graceMinutes: number
-  /** 租约：保护进行中的写入和复制，由操作自己续期。 */
-  leaseMinutes: number
-  /** itemCount、bytes 是已到期的；notDue 是还没到期、这次会排除的记录数。 */
-  rows: { what: string; itemCount: number; bytes: number; notDue: number }[]
-  /** 因为存储位置离线而暂时无法处理的待删除项。 */
-  blocked: { location: string; itemCount: number } | null
 }
 
 /** 上次完整性检查：前四项按副本计（好、损坏、丢失、接入不上），lostObjects 按 object 计。 */
@@ -161,7 +151,7 @@ export interface OrphanRow {
 }
 
 /** 可以在页面上手动执行的维护操作。 */
-export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'shorten-grace' | 'check' | 'orphans'
+export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'check' | 'orphans'
 
 export interface TasksData {
   /** 进行中的后台任务，包括常驻进程自己发起的；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */
@@ -172,8 +162,10 @@ export interface TasksData {
   idle: string[]
   /** 常驻进程最近记下的后台事件，一条一句话，旧的在前；不显示这一块时不给。 */
   events?: { at: number; text: string }[]
-  /** 回收的预览和两个时限；后端还没有时不给。 */
-  reclaim?: ReclaimPreview
+  /** 各存储位置上等着删除的旧数据；都没有时是空的。 */
+  pendingDeletes: PendingDeleteAt[]
+  /** 宽限期（毫秒）。 */
+  graceMs: number
   /** 上次完整性检查的结果；后端还没有时不给。 */
   check?: CheckResult
   /** 定期检查；后端还没有时不给。 */

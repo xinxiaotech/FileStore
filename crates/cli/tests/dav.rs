@@ -38,7 +38,9 @@ fn start(db: &Path, auth: Option<&str>) -> (Server, String) {
 
 fn start_with(db: &Path, auth: Option<&str>, webdav: bool) -> (Server, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_filestore"));
-    cmd.arg("--db")
+    // 本机配置和元数据库放在一起，各个测试互不影响。
+    cmd.env("FILESTORE_CONFIG_DIR", db.with_file_name("config"))
+        .arg("--db")
         .arg(db)
         .args(["serve", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped());
@@ -124,6 +126,77 @@ fn webdav_is_off_unless_asked_for() {
     let (_s2, a2) = start(&db, None);
     let (_, _, status) = req(&a2, "GET", "/api/status", &[], b"");
     assert!(String::from_utf8_lossy(&status).contains("\"webdav\":true"));
+}
+
+#[test]
+fn webdav_is_switched_while_running_and_remembered_on_this_machine() {
+    let (dir, db) = setup();
+    let switch = |a: &str, on: bool| {
+        let target = if on {
+            "/api/webdav?on=1"
+        } else {
+            "/api/webdav"
+        };
+        let own = [("X-Requested-With", "filestore")];
+        let (c, _, body) = req(a, "POST", target, &own, b"");
+        (c, String::from_utf8_lossy(&body).into_owned())
+    };
+    let answers = |a: &str| req(a, "OPTIONS", "/dav/", &[], b"").0 == 200;
+    let (s, a) = start_with(&db, None, false);
+    assert!(!answers(&a));
+    // 不是从自己的网页来的请求不能打开它。
+    assert_eq!(req(&a, "POST", "/api/webdav?on=1", &[], b"").0, 403);
+    assert!(!answers(&a));
+    assert_eq!(switch(&a, true).0, 200);
+    assert!(answers(&a));
+    drop(s);
+    // 重启之后还开着；关掉之后重启就不再开。
+    let (s, a) = start_with(&db, None, false);
+    assert!(answers(&a));
+    assert_eq!(switch(&a, false).0, 200);
+    assert!(!answers(&a));
+    drop(s);
+    let (s, a) = start_with(&db, None, false);
+    assert!(!answers(&a));
+    drop(s);
+    // 启动参数打开的也关得掉，只管这次运行。
+    let (s, a) = start_with(&db, None, true);
+    assert!(answers(&a));
+    assert_eq!(switch(&a, false).0, 200);
+    assert!(!answers(&a));
+    // 又在网页上打开的就记下了，不带参数启动也会打开：状态里说得出来。
+    let recorded = |a: &str| {
+        let status = req(a, "GET", "/api/status", &[], b"").2;
+        String::from_utf8_lossy(&status).contains("\"webdav_recorded\":true")
+    };
+    assert!(!recorded(&a));
+    assert_eq!(switch(&a, true).0, 200);
+    assert!(recorded(&a));
+    drop(s);
+    // 本机配置看不懂：打不开并说明原因，不改那个文件；带参数启动的照样关得掉。
+    let (s, a) = start_with(&db, None, false);
+    assert!(answers(&a) && recorded(&a));
+    drop(s);
+    let file = std::fs::read_dir(dir.path().join("config/mounts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&file, "garbage\n").unwrap();
+    let (s, a) = start_with(&db, None, false);
+    assert!(!answers(&a));
+    let (c, body) = switch(&a, true);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("看不懂"), "{body}");
+    assert!(!answers(&a));
+    drop(s);
+    let (_s, a) = start_with(&db, None, true);
+    let (c, body) = switch(&a, false);
+    assert_eq!(c, 200, "{body}");
+    assert!(body.contains("看不懂"), "{body}");
+    assert!(!answers(&a));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "garbage\n");
 }
 
 #[test]

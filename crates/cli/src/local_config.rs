@@ -1,5 +1,5 @@
 //! 本机配置：这台机器自己的设置，不进元数据库（元数据库会被备份、恢复到别的机器）。
-//! 现在只有要自动挂载的挂载：每个文件系统一个文件，按元数据库的路径对应。
+//! 现在有要自动挂载的挂载和 WebDAV 的开关：每个文件系统一个文件，按元数据库的路径对应。
 //!
 //! 位置是各平台放用户配置的目录，可以用环境变量 `FILESTORE_CONFIG_DIR` 换掉（测试用它
 //! 指到临时目录）。文件是几行文字：
@@ -7,9 +7,11 @@
 //! ```text
 //! filestore-mounts 1
 //! db /home/user/.local/share/filestore/fs.db
+//! webdav on
 //! mount /mnt/filestore / read_only=no allow_other=no fresh_contents=no
 //! ```
 //!
+//! 没有 `webdav on` 这一行就是没有打开。
 //! 路径里的 `%`、空白和控制字符写成 `%XX`。写入先写临时文件再改名，中途出错不会留下半个文件；
 //! 读不了或看不懂的文件只报告，不覆盖。
 
@@ -31,7 +33,15 @@ pub struct AutoMount {
     pub flags: MountFlags,
 }
 
-/// 一个文件系统在这台机器上的自动挂载记录。
+/// 一个文件里记着的全部内容。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Saved {
+    pub mounts: Vec<AutoMount>,
+    /// 常驻进程启动时打开 WebDAV。
+    pub webdav: bool,
+}
+
+/// 一个文件系统在这台机器上的记录：自动挂载和 WebDAV 的开关。
 pub struct AutoMounts {
     /// 记录所在的文件。
     pub file: PathBuf,
@@ -138,11 +148,16 @@ impl AutoMounts {
         })
     }
 
-    /// 读出记录。文件还没有就是没有记录。
+    /// 读出自动挂载的记录。文件还没有就是没有记录。
     pub fn load(&self) -> Result<Vec<AutoMount>, String> {
+        Ok(self.load_all()?.mounts)
+    }
+
+    /// 读出全部记录。
+    pub fn load_all(&self) -> Result<Saved, String> {
         let text = match std::fs::read(&self.file) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Saved::default()),
             Err(e) => return Err(format!("读不了本机配置 {}：{e}", self.file.display())),
         };
         self.parse(&text).map_err(|e| {
@@ -153,7 +168,7 @@ impl AutoMounts {
         })
     }
 
-    fn parse(&self, text: &[u8]) -> Result<Vec<AutoMount>, String> {
+    fn parse(&self, text: &[u8]) -> Result<Saved, String> {
         let text = std::str::from_utf8(text).map_err(|_| "不是有效的 UTF-8".to_string())?;
         let mut lines = text
             .lines()
@@ -170,6 +185,7 @@ impl AutoMounts {
             _ => return Err(format!("第一行应当是“{HEADER} {VERSION}”")),
         }
         let mut db = None;
+        let mut webdav = false;
         let mut mounts: Vec<AutoMount> = Vec::new();
         for (n, line) in lines {
             let bad = |why: &str| format!("第 {n} 行{why}");
@@ -178,6 +194,7 @@ impl AutoMounts {
                 "db" if f.len() == 2 && db.is_none() => {
                     db = Some(unescape(f[1]).ok_or_else(|| bad("的路径写法不对"))?);
                 }
+                "webdav" if f.len() == 2 && f[1] == "on" => webdav = true,
                 "mount" if f.len() >= 5 => {
                     let mut m = AutoMount {
                         mountpoint: PathBuf::from(
@@ -209,18 +226,21 @@ impl AutoMounts {
             }
         }
         match db {
-            Some(d) if d == self.db => Ok(mounts),
+            Some(d) if d == self.db => Ok(Saved { mounts, webdav }),
             Some(d) => Err(format!("记的是另一个元数据库 {d}")),
             None => Err("没有写是哪个元数据库".into()),
         }
     }
 
-    fn render(&self, mounts: &[AutoMount]) -> Result<String, String> {
+    fn render(&self, saved: &Saved) -> Result<String, String> {
         let mut s = format!(
-            "# FileStore 的本机配置：常驻进程启动时要自动挂载的挂载。由 filestore 写入，常驻进程运行时不要手工修改。\n{HEADER} {VERSION}\ndb {}\n",
+            "# FileStore 的本机配置：常驻进程启动时要自动挂载的挂载，和 WebDAV 开不开。由 filestore 写入，常驻进程运行时不要手工修改。\n{HEADER} {VERSION}\ndb {}\n",
             escape(&self.db)
         );
-        for m in mounts {
+        if saved.webdav {
+            s.push_str("webdav on\n");
+        }
+        for m in &saved.mounts {
             let mp = m.mountpoint.to_str().ok_or_else(|| {
                 format!(
                     "挂载点的路径不是有效的 UTF-8，记不进本机配置：{}",
@@ -241,10 +261,10 @@ impl AutoMounts {
 
     /// 改记录：读出现在的，交给 `change` 改，再整个写回。读不了或看不懂时不写。
     /// 一条也不剩时删掉文件。
-    pub fn update(&self, change: impl FnOnce(&mut Vec<AutoMount>)) -> Result<(), String> {
-        let mut mounts = self.load()?;
-        change(&mut mounts);
-        if mounts.is_empty() {
+    fn update(&self, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
+        let mut saved = self.load_all()?;
+        change(&mut saved);
+        if saved == Saved::default() {
             return match std::fs::remove_file(&self.file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     Err(format!("{}：{e}", self.file.display()))
@@ -252,7 +272,7 @@ impl AutoMounts {
                 _ => Ok(()),
             };
         }
-        let text = self.render(&mounts)?;
+        let text = self.render(&saved)?;
         let fail = |e: std::io::Error| format!("写本机配置 {} 失败：{e}", self.file.display());
         let dir = self.file.parent().expect("配置文件在一个目录里");
         std::fs::create_dir_all(dir).map_err(fail)?;
@@ -281,9 +301,9 @@ impl AutoMounts {
     /// 记下或换掉一个挂载点的记录。
     pub fn set(&self, m: AutoMount) -> Result<(), String> {
         self.update(
-            |list| match list.iter_mut().find(|x| x.mountpoint == m.mountpoint) {
+            |s| match s.mounts.iter_mut().find(|x| x.mountpoint == m.mountpoint) {
                 Some(x) => *x = m,
-                None => list.push(m),
+                None => s.mounts.push(m),
             },
         )
     }
@@ -293,7 +313,15 @@ impl AutoMounts {
         if !self.load()?.iter().any(|x| x.mountpoint == mountpoint) {
             return Ok(());
         }
-        self.update(|list| list.retain(|x| x.mountpoint != mountpoint))
+        self.update(|s| s.mounts.retain(|x| x.mountpoint != mountpoint))
+    }
+
+    /// 记下 WebDAV 开不开；和记着的一样时什么也不做（也不创建文件）。
+    pub fn set_webdav(&self, on: bool) -> Result<(), String> {
+        if self.load_all()?.webdav == on {
+            return Ok(());
+        }
+        self.update(|s| s.webdav = on)
     }
 }
 
@@ -358,12 +386,49 @@ mod tests {
     }
 
     #[test]
+    fn the_webdav_switch_and_the_mounts_do_not_disturb_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fs.db");
+        std::fs::write(&db, b"").unwrap();
+        let c = at(d.path(), &db);
+        // 本来就没有开时去关，不创建文件。
+        c.set_webdav(false).unwrap();
+        assert!(!c.file.exists());
+        c.set_webdav(true).unwrap();
+        assert_eq!(
+            c.load_all().unwrap(),
+            Saved {
+                mounts: vec![],
+                webdav: true
+            }
+        );
+        let m = sample("/mnt/a");
+        c.set(m.clone()).unwrap();
+        assert!(c.load_all().unwrap().webdav);
+        // 最后一个挂载去掉了，开关还在。
+        c.remove(&m.mountpoint).unwrap();
+        assert!(c.load_all().unwrap().webdav);
+        c.set(m.clone()).unwrap();
+        c.set_webdav(false).unwrap();
+        assert_eq!(
+            c.load_all().unwrap(),
+            Saved {
+                mounts: vec![m.clone()],
+                webdav: false
+            }
+        );
+        c.remove(&m.mountpoint).unwrap();
+        assert!(!c.file.exists());
+    }
+
+    #[test]
     fn a_file_that_cannot_be_understood_is_reported_and_left_alone() {
         let d = tempfile::tempdir().unwrap();
         let db = d.path().join("fs.db");
         std::fs::write(&db, b"").unwrap();
         let c = at(d.path(), &db);
-        let cases: [&[u8]; 6] = [
+        let cases: [&[u8]; 7] = [
+            b"filestore-mounts 1\ndb X\nwebdav maybe\n",
             b"garbage\n",
             b"filestore-mounts 2\n",
             b"filestore-mounts 1\nmount /a / read_only=no allow_other=no\n",

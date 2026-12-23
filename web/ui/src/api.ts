@@ -15,6 +15,15 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * 要改动什么的请求发出去了，没有收到回应：可能已经做了，也可能没有。不能说“没有做成”。
+ */
+export class NoAnswer extends Error {
+  constructor() {
+    super('没有收到回应，不知道做成了没有，先看看现在的情况再试')
+  }
+}
+
 type ConnectionListener = (ok: boolean) => void
 const listeners = new Set<ConnectionListener>()
 
@@ -62,7 +71,7 @@ export function query(q: Query = {}): string {
  */
 const READ_LIMIT = 60_000
 
-async function request<T>(path: string, init: RequestInit, limit?: AbortSignal): Promise<T> {
+async function request<T>(path: string, init: RequestInit, limit?: AbortSignal, writes = false): Promise<T> {
   let r: Response
   let body
   try {
@@ -74,9 +83,12 @@ async function request<T>(path: string, init: RequestInit, limit?: AbortSignal):
     // 自己中断的，不是断了。
     if (init.signal?.aborted) throw e
     reportConnection(false)
+    if (writes) throw new NoAnswer()
     throw new Error(limit?.aborted ? `常驻进程 ${READ_LIMIT / 1000} 秒没有回应` : '连不上常驻进程')
   }
   reportConnection(true)
+  // 中间的代理没有等到服务的回应：做没做一样不知道。
+  if (writes && (r.status === 502 || r.status === 504)) throw new NoAnswer()
   if (!r.ok) throw new ApiError(r.status, body?.error ?? r.statusText, camel(body))
   return camel(body) as T
 }
@@ -86,7 +98,13 @@ export const get = <T = unknown>(path: string, q?: Query, signal?: AbortSignal) 
   request<T>(path + query(q), { signal }, signal ? undefined : AbortSignal.timeout(READ_LIMIT))
 
 /** 写接口：参数放在查询串里；body 传文件内容，或者整组一起保存的设置（表单编码，URLSearchParams）。 */
-export const post = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body })
+export const post = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body }, undefined, true)
+
+/** 用 POST 发、但什么也不改的（预览之类）：没有收到回应就是没有算出来。 */
+export const ask = <T = unknown>(path: string, q?: Query, body?: BodyInit) => request<T>(path + query(q), { method: 'POST', body })
 
 /** 错误 → 给用户看的一句话。 */
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/** 一次改动没有做成时的话：failed 是写在原因前面的（“没有删除”）；没有收到回应时不能这样说，只说不知道。 */
+export const failText = (failed: string, e: unknown) => (e instanceof NoAnswer ? e.message : `${failed}：${errorText(e)}`)

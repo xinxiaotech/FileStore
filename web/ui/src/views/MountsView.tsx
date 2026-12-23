@@ -1,11 +1,20 @@
 import { useState } from 'react'
 import type { DirEntry, MountForm, MountRow, MountsData } from '../model/mounts'
+import { ExposedNote, WebCard, WebdavCard } from './AccessCards'
 import { Card, Check, Chip, Dialog, Field, Note, PageHead } from './parts'
 
 export interface MountsViewProps {
   data: MountsData
   /** 正在挂载：等常驻进程回应，“挂载”不能再点。 */
   busy?: boolean
+  /** 上次没有挂上的原因，写在“挂载”按钮上面。 */
+  error?: string
+  /** 正在开关 WebDAV；没有开成或没有记下来的原因。 */
+  webdavBusy?: boolean
+  webdavError?: string
+  /** 新建挂载的表单一开始展开着；不给时没有挂载才展开。 */
+  defaultFormOpen?: boolean
+  onWebdav: (on: boolean) => void
   onForm: (f: MountForm) => void
   onMount: () => void
   onUnmount: (mountpoint: string) => void
@@ -53,32 +62,41 @@ function statusCell(m: MountRow) {
   )
 }
 
-export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemount, onForget, onAutoMount, onRefresh, onPick, onOpen, onUp, onMkdir, onChoose }: MountsViewProps) {
+/** 访问方式页：挂载在前，然后是 WebDAV 和网页的地址、谁能连、登录。 */
+export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defaultFormOpen, onWebdav, onForm, onMount, onUnmount, onRemount, onForget, onAutoMount, onRefresh, onPick, onOpen, onUp, onMkdir, onChoose }: MountsViewProps) {
   const win = d.platform === 'windows'
   const f = d.form
   const set = <K extends keyof MountForm>(k: K, v: MountForm[K]) => onForm({ ...f, [k]: v })
-  const head = <PageHead title="挂载" lead="把文件系统的全部或一棵子树挂载成本机的目录或盘符。挂载发生在运行服务的那台机器上，不是你现在用的这台。" />
-  const where = <Note kind="info">当前操作的服务运行在 <b>{d.host}</b>（{PLATFORM[d.platform]}）。{d.unavailable ? '挂载要在这台机器上做。' : '下面列出的挂载点是这台机器上的路径。'}</Note>
+  // 还没有挂载时直接给出表单；有了就收起来，页面下面的 WebDAV 和网页才看得到。
+  const [opened, setOpened] = useState(defaultFormOpen)
+  const formOpen = opened ?? d.mounts.length === 0
+  const access = (
+    <div className="grid2">
+      <WebdavCard a={d.access} busy={webdavBusy} error={webdavError} onSwitch={onWebdav} />
+      <WebCard a={d.access} />
+    </div>
+  )
+  const head = <PageHead title="访问方式" lead="用到这些文件的几种办法：挂载成目录或盘符，用 WebDAV 连，或者在网页里。" />
   if (d.unavailable) {
-    const webdav = d.webdav ? <>也可以不挂载：在系统里用“连接到服务器”或“映射网络驱动器”连接 WebDAV 地址 <span className="mono">{d.webdav}</span>。</> : <>也可以不挂载：启动服务时加 <span className="mono">--webdav</span>，再在系统里用“连接到服务器”或“映射网络驱动器”连接它的 WebDAV 地址。</>
     return (
       <div className="fs">
         {head}
         <div className="stack">
-          {where}
-          {d.unavailable === 'unsupported' ? (
-            <Note kind="warn">
-              <b>这个版本在这个系统上不能挂载。</b>
-              {d.platform === 'windows' ? 'Windows 上挂载需要先安装 WinFsp，并使用带 WinFsp 特性的版本。' : '请换用带挂载功能的版本。'}
-              <br />{webdav}
-            </Note>
-          ) : (
-            <Note kind="warn">
-              <b>没有设置登录时，只有本机能管理挂载和浏览服务器上的目录。</b>
-              要从别的机器管理，请设置环境变量 <span className="mono">FILESTORE_AUTH=用户名:密码</span> 后重新启动服务；或者在 {d.host} 上打开这个页面。
-              <br />{webdav}
-            </Note>
-          )}
+          <ExposedNote a={d.access} />
+          <Card title="挂载">
+            {d.unavailable === 'unsupported' ? (
+              <Note kind="warn">
+                <b>这个版本在这个系统上不能挂载。</b>
+                {d.platform === 'windows' ? 'Windows 上挂载需要先安装 WinFsp，并使用带 WinFsp 特性的版本。' : '请换用带挂载功能的版本。'}也可以不挂载，用下面的 WebDAV。
+              </Note>
+            ) : (
+              <Note kind="warn">
+                <b>没有设置登录时，只有本机能管理挂载和浏览服务器上的目录。</b>
+                在 {d.host} 上打开这个页面；或者设置环境变量 <span className="mono">FILESTORE_AUTH=用户名:密码</span> 后重新启动服务。
+              </Note>
+            )}
+          </Card>
+          {access}
         </div>
       </div>
     )
@@ -88,20 +106,30 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
     <div className="fs">
       {head}
       <div className="stack">
-        {where}
-        <Card title="当前挂载" right={<button type="button" className="btn small" onClick={onRefresh}>刷新</button>}>
-          {d.mounts.length === 0 ? (
-            <p style={{ margin: 0 }}>还没有挂载。在下面新建一个，之后可以在 {d.host} 上像普通目录一样使用。</p>
-          ) : (
+        <ExposedNote a={d.access} />
+        <Card
+          title="挂载"
+          right={
+            <>
+              <button type="button" className="btn small" onClick={onRefresh}>刷新</button>
+              {d.mounts.length > 0 && <button type="button" className="btn small" aria-expanded={formOpen} onClick={() => setOpened(!formOpen)}>{formOpen ? '收起新建挂载' : '新建挂载…'}</button>}
+            </>
+          }
+        >
+          <p style={{ margin: '0 0 12px' }}>
+            挂载后，文件系统在 <b>{d.host}</b>（{PLATFORM[d.platform]}，运行服务的机器）上就是{win ? '一个盘符或目录' : '一个目录'}，那台机器上的程序都能用。
+            {d.mounts.length === 0 && '现在还没有挂载，在下面新建一个。'}
+          </p>
+          {d.mounts.length > 0 && (
             <div className="table-wrap">
-              <table style={{ minWidth: 720 }}>
+              <table className="narrow" style={{ minWidth: 720 }}>
                 <thead><tr><th>挂载点</th><th>挂载的子目录</th><th>选项</th><th>状态</th><th /></tr></thead>
                 <tbody>
                   {d.mounts.map((m) => (
                     <tr key={m.mountpoint}>
                       <td className="mono">{m.mountpoint}</td>
-                      <td>{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
-                      <td>
+                      <td data-label="子目录">{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
+                      <td data-label="选项">
                         <span className="stack" style={{ gap: 4 }}>
                           <span>{optionsText(m)}</span>
                           <label className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
@@ -111,7 +139,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                           {m.thisRunOnly && <small className="muted">前台运行的 mount 在命令行上给的，只在这次运行里有效</small>}
                         </span>
                       </td>
-                      <td>{statusCell(m)}</td>
+                      <td data-label="状态">{statusCell(m)}</td>
                       <td>
                         {m.status === 'mounted' ? (
                           <button type="button" className="btn small" onClick={() => onUnmount(m.mountpoint)}>卸载</button>
@@ -128,24 +156,18 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
               </table>
             </div>
           )}
-          {d.configError && (
+          {d.configError ? (
             <div style={{ marginTop: 12 }}>
-              <Note kind="bad"><b>自动挂载现在用不了：</b>{d.configError}</Note>
+              <Note kind="bad"><b>自动挂载和 WebDAV 开关的记录现在用不了：</b>{d.configError}。这次运行里挂上的，常驻进程退出时卸载，下次不会自动挂上。</Note>
             </div>
+          ) : (
+            <p className="muted" style={{ margin: '12px 0 0' }}>
+              勾了“自动挂载”的，常驻进程每次启动时挂上；没勾的只在这次运行里有效。常驻进程退出时全部卸载。要开机就挂上，还要让常驻进程随系统启动。
+              {d.configFile && <>自动挂载记在 <span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>。</>}
+            </p>
           )}
-          <p className="muted" style={{ margin: '12px 0 0' }}>
-            状态以系统里实际的挂载为准；在终端里卸载后，刷新即可更新，这样的挂载留在列表里，可以重新挂载或清除记录。
-            {d.configError ? (
-              <>自动挂载现在用不了（见上面的说明）：这次运行里挂上的都不会记进本机配置，常驻进程退出时卸载。</>
-            ) : (
-              <>
-                勾了“自动挂载”的记在 {d.host} 的本机配置里{d.configFile && <>（<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>）</>}，不进元数据库；常驻进程（serve 或 mount）每次启动时挂上它们，没挂上的写明原因，可以重新挂载。
-                没勾的只在这次运行里有效。卸载或清除记录会一并去掉自动挂载；常驻进程退出时卸载全部挂载，自动挂载的记录留着。
-                要开机就挂上，需要让常驻进程随系统启动（在系统里自己设置）。
-              </>
-            )}
-          </p>
         </Card>
+        {formOpen && (
         <div className="grid2">
           <Card title="新建挂载">
             <div className="stack" style={{ gap: 14 }}>
@@ -173,6 +195,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                 checked={f.autoMount && !d.configError}
                 onChange={d.configError ? undefined : (v) => set('autoMount', v)}
               />
+              {error && <Note kind="bad">{error}</Note>}
               <div className="row"><button type="button" className="btn primary" disabled={busy || !f.mountpoint.trim()} onClick={onMount}>{busy ? '正在挂载…' : '挂载'}</button></div>
             </div>
           </Card>
@@ -223,16 +246,19 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
             </div>
           </Card>
         </div>
+        )}
+        {access}
       </div>
     </div>
   )
 }
 
 /** 确认卸载：正在用它的程序会出错。autoMount：它是自动挂载的，卸载会一并去掉记录。 */
-export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?: boolean; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
+export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?: boolean; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
       title="卸载"
+      error={p.error}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
@@ -248,22 +274,24 @@ export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?:
 }
 
 /** 选挂载点时顺手在服务器上新建一个目录。siblings：这个目录里已有的子目录名。 */
-export function NewMountDirDialog(p: { host: string; parent: string; siblings: string[]; onCancel: () => void; onCreate: (name: string) => void }) {
+export function NewMountDirDialog(p: { host: string; parent: string; siblings: string[]; busy?: boolean; error?: string; onCancel: () => void; onCreate: (name: string) => void }) {
   const [name, setName] = useState('')
   const n = name.trim()
   const problem = !n ? null : /[/\\]/.test(n) ? '名字里不能有 / 或 \\' : n === '.' || n === '..' ? '不能用 . 或 .. 作名字' : p.siblings.includes(n) ? '这个目录里已经有叫这个名字的目录' : null
   return (
     <Dialog
       title="新建目录"
+      error={p.error}
+      why={!n ? '先填目录名' : null}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={!n || !!problem} onClick={() => p.onCreate(n)}>新建</button>
+          <button type="button" className="btn primary" disabled={p.busy || !n || !!problem} onClick={() => p.onCreate(n)}>{p.busy ? '正在新建…' : '新建'}</button>
         </>
       }
     >
       <span className="muted">建在 {p.host} 上的 <span className="mono">{p.parent}</span> 里，不是文件系统里的目录。</span>
-      <Field label="目录名" value={name} onChange={setName} hint={problem ?? undefined} />
+      <Field label="目录名" value={name} onChange={setName} error={problem} />
     </Dialog>
   )
 }

@@ -11,9 +11,6 @@ import {
   RESERVE_LAYER_LABEL,
   autoOnlineText,
   checkEveryText,
-  reserveHit,
-  spaceText,
-  usedPercent,
   writeBlock,
   type LocationAction,
   type LocationInfo,
@@ -23,6 +20,8 @@ import { reserveText } from '../model/units'
 import { clauseText } from './clause'
 import type { WaitingAt } from '../model/waiting'
 import { DesiredChip, ObservedChips } from './LocationChips'
+import { PendingHere } from './PendingDelete'
+import { SpaceUse, spaceNote } from './SpaceUse'
 import { SpeedTestSection } from './SpeedTest'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
 import { WaitingHere } from './WaitingView'
@@ -51,6 +50,11 @@ export interface LocationsViewProps {
   onOpenRequirement: (name: string) => void
   /** 到放置策略页，改掉点名它的设置。 */
   onOpenPolicy: () => void
+  /** 宽限期（毫秒），和是不是在恢复保护期间（不删除任何文件）。 */
+  graceMs: number
+  held?: boolean
+  /** 不等宽限期，现在就删这个存储位置上等着删除的旧数据（对话框由调用方弹出）。 */
+  onDeleteNow: (l: LocationInfo) => void
   /** 等存储位置上线才能删的副本；没有时是空的。 */
   waiting?: WaitingAt[]
   /** 不等了，直接删（对话框由调用方弹出）。 */
@@ -79,14 +83,14 @@ export function LocationsView(p: LocationsViewProps) {
         <div className="stack">
           <Card>
             <div className="table-wrap">
-              <table>
+              <table className="narrow">
                 <thead>
                   <tr>
                     <th>名称 · 驱动 · 标签</th>
                     <th>期望状态 <InfoTip label="期望状态">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
                     <th>观察状态 <InfoTip label="观察状态">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
-                    <th>空间</th>
-                    <th>唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
+                    <th>空间 <InfoTip label="空间">“这里存了”是 FileStore 在这里的数据，压缩之后的大小。“其他占用”是这块盘上别的东西。</InfoTip></th>
+                    <th className="num">唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -100,13 +104,15 @@ export function LocationsView(p: LocationsViewProps) {
                           <Tags tags={l.tags} />
                         </div>
                       </td>
-                      <td><DesiredChip l={l} /></td>
-                      <td><ObservedChips l={l} now={p.now} /></td>
-                      <td>
-                        <div className="muted" style={{ marginBottom: 4 }}>{spaceText(l)}</div>
-                        <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
+                      <td data-label="期望状态"><DesiredChip l={l} /></td>
+                      <td data-label="观察状态"><ObservedChips l={l} now={p.now} /></td>
+                      <td data-label="空间">
+                        <div>
+                          <SpaceUse l={l} />
+                          {l.pendingDelete && <div className="muted" style={{ marginTop: 4 }}>{`另有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等待删除`}</div>}
+                        </div>
                       </td>
-                      <td>{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
+                      <td className="num" data-label="唯一副本">{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -114,26 +120,56 @@ export function LocationsView(p: LocationsViewProps) {
             </div>
             {ago && <p className="muted" style={{ margin: '10px 0 0' }}>{`副本很多，份数和大小隔一会儿才重新数一次：现在显示的是 ${ago}的。`}</p>}
           </Card>
-          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDropWaiting={p.onDropWaiting} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
+          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDropWaiting={p.onDropWaiting} graceMs={p.graceMs} held={p.held} onDeleteNow={p.onDeleteNow} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDropWaiting }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDropWaiting'>) {
+function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDropWaiting, graceMs, held, onDeleteNow }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDropWaiting' | 'graceMs' | 'held' | 'onDeleteNow'>) {
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
   const ago = countedAgo(l.countedAt, now)
   const saved = l.contentBytes != null && savedText(l.contentBytes, l.bytes)
   return (
-    <div className="cols">
-      <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
-        <div className="stack" style={{ gap: 16 }}>
-          {why && (drainDone(l) && !l.namedBy?.length ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
-              <b>{drainDone(l) ? '还不能移除：' : l.observed === 'offline' || l.observed === 'confirming' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
-              {why}
-            </Note>)}
+    <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
+      <div className="stack">
+        {why && (drainDone(l) && !l.namedBy?.length ? <Note kind="info">{why}</Note> : <Note kind={l.observed === 'offline' ? 'bad' : 'warn'}>
+            <b>{drainDone(l) ? '还不能移除：' : l.observed === 'offline' || l.observed === 'confirming' || l.observed === 'needs-action' ? '现在读写不了：' : '为什么现在不能写入：'}</b>
+            {why}
+          </Note>)}
+        {l.progress && (
+          <div>
+            <div className="label">进度</div>
+            {l.progress.percent != null && <Bar percent={l.progress.percent} label="已完成" />}
+            <div className="muted" style={{ marginTop: 6 }}>{l.progress.label}</div>
+            {l.desired === 'drained' && drainOfflineText(l) && <Note kind="warn">{drainOfflineText(l)}</Note>}
+            {drainUnplacedText(l) && (
+              <Note kind="warn">
+                {drainUnplacedText(l)}
+                {drainStuckByNaming(l) && <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={onOpenPolicy}>到放置策略页</button></div>}
+              </Note>
+            )}
+            {drainUnreachableText(l) && <Note kind="warn">{drainUnreachableText(l)}</Note>}
+            {drainProtectedText(l) && <Note kind="warn">{drainProtectedText(l)}</Note>}
+          </div>
+        )}
+        <div className="row">
+          {actionsOf(l).map((a) => (
+            <button
+              key={a}
+              type="button"
+              className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l) && !l.namedBy?.length && !l.pendingDelete) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
+              onClick={() => onAction(a, l)}
+            >
+              {ACTION_LABEL[a]}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="split sep" style={{ marginTop: 16, paddingTop: 20 }}>
+        <div className="stack">
           <dl className="kv">
             <dt>名称</dt>
             <dd className="row">{l.name}<button type="button" className="btn small" onClick={() => onAction('rename', l)}>改名</button></dd>
@@ -189,45 +225,16 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
               {l.matched != null && l.matched.length > 0 && l.desired === 'drained' && !drainDone(l) && <div className="muted">排空中：这里的副本不再算满足这些条目，不会往这里放新副本。</div>}
             </dd>
           </dl>
-          <div>
-            <div className="label">容量</div>
-            <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
-            <div className="muted" style={{ marginTop: 6 }}>
-              {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)}{saved && `（${saved}）`} · {l.objectCount.toLocaleString()} 个 object{ago && `（${ago}数的）`}
-            </div>
-          </div>
-          {l.progress && (
-            <div>
-              <div className="label">进度</div>
-              {l.progress.percent != null && <Bar percent={l.progress.percent} label="已完成" />}
-              <div className="muted" style={{ marginTop: 6 }}>{l.progress.label}</div>
-              {l.desired === 'drained' && drainOfflineText(l) && <Note kind="warn">{drainOfflineText(l)}</Note>}
-              {drainUnplacedText(l) && (
-                <Note kind="warn">
-                  {drainUnplacedText(l)}
-                  {drainStuckByNaming(l) && <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={onOpenPolicy}>到放置策略页</button></div>}
-                </Note>
-              )}
-              {drainUnreachableText(l) && <Note kind="warn">{drainUnreachableText(l)}</Note>}
-              {drainProtectedText(l) && <Note kind="warn">{drainProtectedText(l)}</Note>}
-            </div>
-          )}
-          <div className="row">
-            {actionsOf(l).map((a) => (
-              <button
-                key={a}
-                type="button"
-                className={'btn' + (a === 'online' || a === 'enable' || a === 'resolve' || (a === 'remove' && drainDone(l) && !l.namedBy?.length) ? ' primary' : a === 'remove' || a === 'force-remove' ? ' danger' : '')}
-                onClick={() => onAction(a, l)}
-              >
-                {ACTION_LABEL[a]}
-              </button>
-            ))}
-          </div>
         </div>
-      </Card>
-      <Card>
-        <div className="stack" style={{ gap: 16 }}>
+        <div className="stack">
+          <div>
+            <div className="label">空间</div>
+            <SpaceUse l={l} />
+            <div className="muted" style={{ marginTop: 6 }}>
+              {`${l.objectCount.toLocaleString()} 个 object`}{saved && `，${saved}`}{ago && `（${ago}数的）`}。{spaceNote(l)}
+            </div>
+          </div>
+          {l.pendingDelete && <PendingHere pending={l.pendingDelete} offline={l.observed === 'offline'} graceMs={graceMs} held={held ?? false} now={now} onDeleteNow={() => onDeleteNow(l)} />}
           <div>
             <div className="label">唯一副本（这里不可用时读不到{ago && `；${ago}数的`}）</div>
             {unique ? (
@@ -245,9 +252,14 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             </div>
           )}
           <SpeedTestSection l={l} now={now} onAction={onAction} />
-          <div>
-            <div className="label">状态历史</div>
-            {l.history == null ? <Pending state="未实现" /> : l.history.length ? (
+          <dl className="kv">
+            <dt>最近错误</dt>
+            <dd>{l.lastError ? <span>{l.lastError}{(l.lastErrorAt != null || l.lastErrorResolved) && <span className="muted">{l.lastErrorAt != null ? ` · ${span(Math.max(0, now - l.lastErrorAt))}前` : ''}{l.lastErrorResolved ? ' · 之后的操作已经成功' : ''}</span>}</span> : <span className="muted">没有</span>}</dd>
+            <dt>进行中的任务</dt>
+            <dd>{l.tasks == null ? <Pending state="未实现" /> : l.tasks.length ? l.tasks.map((t) => <div key={t}>{t}</div>) : <span className="muted">没有</span>}</dd>
+            <dt>状态历史</dt>
+            <dd>
+              {l.history == null ? <Pending state="未实现" /> : l.history.length ? (
               <table style={{ minWidth: 0 }}>
                 <tbody>
                   {l.history.map((h) => (
@@ -261,17 +273,10 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             ) : (
               <span className="muted">没有变化记录</span>
             )}
-          </div>
-          <div>
-            <div className="label">进行中的任务</div>
-            {l.tasks == null ? <Pending state="未实现" /> : l.tasks.length ? l.tasks.map((t) => <div key={t}>{t}</div>) : <span className="muted">没有</span>}
-          </div>
-          <div>
-            <div className="label">最近错误</div>
-            {l.lastError ? <span>{l.lastError}{(l.lastErrorAt != null || l.lastErrorResolved) && <span className="muted">{l.lastErrorAt != null ? ` · ${span(Math.max(0, now - l.lastErrorAt))}前` : ''}{l.lastErrorResolved ? ' · 之后的操作已经成功' : ''}</span>}</span> : <span className="muted">没有</span>}
-          </div>
+            </dd>
+          </dl>
         </div>
-      </Card>
-    </div>
+      </div>
+    </Card>
   )
 }

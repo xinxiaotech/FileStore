@@ -68,17 +68,12 @@ export const tasksBusy: FullTasks = {
     { at: NOW - 5 * 3600_000, text: '回收了 96 个 object' },
     { at: NOW - 12 * 60_000, text: '淘汰了 14 份过期的缓存副本' },
   ],
-  reclaim: {
-    // 和代码里的初值一致（未实测）。
-    graceMinutes: 5,
-    leaseMinutes: 10,
-    rows: [
-      { what: '文件改写、截断后不再用的旧数据', itemCount: 2114, bytes: 18.2 * GiB, notDue: 340 },
-      { what: '搬走后多出的副本、过期的缓存副本', itemCount: 812, bytes: 6.4 * GiB, notDue: 96 },
-      { what: '中断的写入和复制留下的', itemCount: 155, bytes: 2.1 * GiB, notDue: 4 },
-    ],
-    blocked: { location: '外置盘 WD-8T', itemCount: 12 },
-  },
+  pendingDeletes: [
+    { locationId: 'a1d0…53be', location: '内置 SSD', offline: false, count: 2_114, bytes: 18.2 * GiB, unsizedCount: 0, firstDueAt: NOW - 20_000, lastDueAt: NOW + 4 * 60_000 },
+    { locationId: '5be9…1c30', location: '旧盘 sdb1', offline: false, count: 812, bytes: 6.4 * GiB, unsizedCount: 120, firstDueAt: NOW + 2 * 60_000, lastDueAt: NOW + 5 * 60_000 },
+    { locationId: '8f3c…a91e', location: '外置盘 WD-8T', offline: true, count: 12, bytes: 0, unsizedCount: 12, firstDueAt: NOW - 2 * DAY, lastDueAt: NOW - 2 * DAY },
+  ],
+  graceMs: 5 * 60_000,
   // 两天前检查时 WD-8T 已经离线：它上面的副本都接入不上；其余存储位置的副本数加起来是 302,663。
   check: { good: 302_660, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 232_158, at: NOW - 2 * DAY, quarantinedNow: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
   periodic: periodicNormal,
@@ -97,7 +92,7 @@ export const tasksIdle: FullTasks = {
   ...tasksBusy,
   running: [],
   queued: [],
-  reclaim: { ...tasksBusy.reclaim, blocked: null },
+  pendingDeletes: [],
   check: { ...tasksBusy.check, good: 534_821, corrupt: 0, missing: 0, quarantinedNow: 0, unreachable: 0, unreachableLocations: [], lostObjects: 0 },
   quarantined: [],
 }
@@ -140,6 +135,8 @@ export const tasksBackend: TasksData = {
   queued: [],
   idle: ['淘汰缓存：下次不到 1 分钟后'],
   events: tasksBusy.events,
+  pendingDeletes: tasksBusy.pendingDeletes,
+  graceMs: 5 * 60_000,
   check: { good: 534_817, corrupt: 3, missing: 1, lostObjects: 1, unreachable: 0, at: NOW - 3600_000, quarantinedNow: 2, unreachableLocations: [] },
   periodic: { ...periodicNormal, nextAt: NOW - 60_000, offlineDueCount: 0, last: null },
   quarantined: [],

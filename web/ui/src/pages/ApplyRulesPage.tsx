@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, errorText } from '../api'
+import { ApiError, errorText, failText } from '../api'
 import { fileKey, planApply, startApply, viewApply, type ApplyPlanView, type ApplySelection } from '../api/rules'
 import { startedHere } from '../api/tasks'
 import { useApp } from '../app'
@@ -103,7 +103,7 @@ export function ApplyRulesPage({ dir }: { dir: string }) {
             app.notify('bad', `${errorText(e)}。已重新列出，请再确认一次。`)
             return list()
           }
-          app.notify('bad', `没能开始：${errorText(e)}`)
+          app.notify('bad', failText('没能开始', e))
         },
       )
       .finally(() => setStarting(false))

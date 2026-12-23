@@ -1,4 +1,5 @@
 import type { LocationInfo } from '../model/location'
+import type { PendingDelete } from '../model/pendingDelete'
 import type { SpeedResult, SpeedTestInfo } from '../model/speedTest'
 import { matchedRequirements } from './requirements'
 
@@ -215,6 +216,12 @@ export const oldDiskWaiting: LocationInfo = {
 }
 
 /** 排空完成的旧盘：没有副本了，可以移除。 */
+const draining: PendingDelete = { count: 7_420, bytes: 53 * GiB, unsizedCount: 0, firstDueAt: NOW + 3 * 60_000, lastDueAt: NOW + 5 * 60_000 }
+
+/** 刚排空完的旧盘：搬走的副本还没有真正删除。 */
+export const oldDiskDeleting: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, free: 427 * GiB, pendingDelete: draining }
+
+/** 删完了，可以移除。 */
 export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, uniqueBytes: 0, uniqueFileCount: 0, free: 480 * GiB }
 
 export const fresh: LocationInfo = {
@@ -268,6 +275,13 @@ export const ssdFallback: LocationInfo = {
   fallbackReplicaBytes: 6.4 * GiB,
 }
 export const withFallback: LocationInfo[] = mixed.map((l) => (l.id === ssd.id ? ssdFallback : l.id === seagate.id ? { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 } : l))
+
+/** 一块盘上放了两个存储位置，另有一个驱动给不出剩余空间的。 */
+export const sameDisk: LocationInfo[] = [
+  { ...healthy[1], free: 1.5 * TiB, sameDisk: ['下载盘分区'] },
+  { ...healthy[1], free: 1.5 * TiB, id: '77c1…e0a2', name: '下载盘分区', bytes: 210 * GiB, contentBytes: undefined, objectCount: 31_022, sameDisk: ['外置盘 Seagate-4T'] },
+  { ...cloud, observed: 'online', since: undefined, total: null, lastError: null, history: [] },
+]
 
 /** 只读的和设备本身只读的。 */
 export const readOnly: LocationInfo[] = [

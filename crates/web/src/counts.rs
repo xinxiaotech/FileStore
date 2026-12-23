@@ -4,14 +4,16 @@
 //! 几倍的时间里就还用这一次的；数得快的每次都现数。同一种同时只数一次。请求只等一小会儿：还没数完
 //! 就先给上一次的，带着那是什么时候的数，由界面说明。
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use filestore_core::data::{Survey, Unconfirmed, Waits};
+use filestore_core::data::{PendingDeletes, Survey, Unconfirmed, Waits};
 use filestore_core::locations;
 use filestore_core::placement::Locations;
 use filestore_core::policy_preview;
 use filestore_core::policy_store::{self, PolicyConfig};
+use filestore_core::storage::LocationId;
 
 use crate::Services;
 
@@ -177,6 +179,7 @@ pub struct PageCounts {
     survey: Counts<Survey>,
     waits: Counts<(Waits, Unconfirmed)>,
     hits: Counts<Hits>,
+    pending: Counts<BTreeMap<LocationId, PendingDeletes>>,
 }
 
 /// 各存储位置和整个文件系统的份数和大小。存储位置的设置和状态、放置设置变了马上重新数（可能是命令行
@@ -201,6 +204,15 @@ pub(crate) fn waits(svc: &Services, fresh: bool) -> Option<Arc<Counted<(Waits, U
         return svc.counts.waits.fresh(&key, count);
     }
     svc.counts.waits.get(&key, Some(PATIENCE), count)
+}
+
+/// 各存储位置上等着删除的文件。
+pub(crate) fn pending(
+    svc: &Services,
+) -> Option<Arc<Counted<BTreeMap<LocationId, PendingDeletes>>>> {
+    let layer = svc.layer.clone();
+    let count = move || layer.pending_deletes().ok();
+    svc.counts.pending.get("", Some(PATIENCE), count)
 }
 
 /// 数出来的结果取决于的设置和存储位置的状态。

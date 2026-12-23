@@ -405,6 +405,10 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
             assert!(text(&o).contains("恢复保护"), "{}", text(&o));
         }
         assert!(ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+        // 不列出来问要不要现在就删：反正删不了。
+        let now = fails(&r.db, &["maintain", "reclaim", "--now"]);
+        assert!(now.contains("恢复保护期间不删除任何文件"), "{now}");
+        assert!(!now.contains("--yes"), "{now}");
         assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
         fails(&r.db, &["location", "remove", "d1", "--force"]);
         fails(&r.db, &["maintain", "lift-recovery-hold", "--yes"]);

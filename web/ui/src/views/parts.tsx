@@ -49,7 +49,8 @@ export function Bar({ percent, tone, label = '已用' }: { percent: number; tone
   )
 }
 
-export function Card({ title, right, children }: { title?: ReactNode; right?: ReactNode; children: ReactNode }) {
+/** 卡片。foot：底部的按钮；并排的卡片一样高，按钮都贴着底边。 */
+export function Card({ title, right, foot, children }: { title?: ReactNode; right?: ReactNode; foot?: ReactNode; children: ReactNode }) {
   return (
     <section className="card">
       {(title || right) && (
@@ -59,6 +60,7 @@ export function Card({ title, right, children }: { title?: ReactNode; right?: Re
         </div>
       )}
       {children}
+      {foot && <div className="card-foot">{foot}</div>}
     </section>
   )
 }
@@ -145,6 +147,8 @@ export function Field(p: {
   label: string
   value: string
   hint?: ReactNode
+  /** 填的有什么不对，写在下面。 */
+  error?: string | null
   mono?: boolean
   onChange?: (v: string) => void
   placeholder?: string
@@ -162,7 +166,9 @@ export function Field(p: {
         className={p.mono ? 'mono' : undefined}
         onChange={(e) => p.onChange?.(e.target.value)}
         readOnly={!p.onChange}
+        aria-invalid={p.error ? true : undefined}
       />
+      {p.error && <small className="hint bad">{p.error}</small>}
       {p.hint && <small className="hint">{p.hint}</small>}
     </label>
   )
@@ -349,7 +355,7 @@ export function Stat({ label, value, chip }: { label: ReactNode; value: ReactNod
     <section className="card stat">
       <div className="muted">{label}</div>
       <div className="stat-value">{value}</div>
-      {chip}
+      <div>{chip}</div>
     </section>
   )
 }
@@ -366,8 +372,11 @@ export function PageHead({ title, lead, children }: { title: string; lead: React
   )
 }
 
-/** 对话框的外壳：标题、可选标签、正文和底部按钮。遮罩和定位由使用它的地方负责。 */
-export function Dialog({ title, tag, foot, children }: { title: string; tag?: ReactNode; foot: ReactNode; children: ReactNode }) {
+/**
+ * 对话框的外壳：标题、可选标签、正文和底部按钮。遮罩和定位由使用它的地方负责。
+ * error：上次没有做成的原因，写在按钮上面；why：按钮为什么现在点不了，写在按钮旁边。
+ */
+export function Dialog({ title, tag, foot, error, why, children }: { title: string; tag?: ReactNode; foot: ReactNode; error?: string; why?: string | null; children: ReactNode }) {
   return (
     <div className="fs">
       <section className="dialog" role="dialog" aria-label={title}>
@@ -378,7 +387,11 @@ export function Dialog({ title, tag, foot, children }: { title: string; tag?: Re
           </div>
           {children}
         </div>
-        <div className="dialog-foot">{foot}</div>
+        {error && <div className="dialog-error" role="alert"><Note kind="bad">{error}</Note></div>}
+        <div className="dialog-foot">
+          {why && <small className="muted why">{why}</small>}
+          {foot}
+        </div>
       </section>
     </div>
   )

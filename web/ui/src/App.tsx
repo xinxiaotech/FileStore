@@ -92,7 +92,11 @@ function Main() {
         nav={nav}
         active={route.page}
         daemon={{ host: s.host, web: s.listen, webdav: s.webdav ? '/dav/' : null, mountCount: s.mountCount }}
-        onNavigate={(id) => navigate(id)}
+        onNavigate={(id) => {
+          navigate(id)
+          // 左侧不跟着滚：在长页面下面点别的页面，从头看起。
+          window.scrollTo(0, 0)
+        }}
         connection={connection.state === 'lost' ? { ...connection, retrying } : connection}
         onReconnect={() => {
           setRetrying(true)

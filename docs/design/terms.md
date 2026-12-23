@@ -86,6 +86,8 @@
 | 整理 | compact | 把 tile 里零碎、被遮住的 slice 重写成新 object |
 | 回收 | reclaim | 物理删除到期的待删除记录对应的文件 |
 | 淘汰 | evict | 去掉到期的缓存副本的记录（所在的存储位置触到保留空间时没到期的也去掉），文件交给回收 |
+| 等待删除的旧数据 | `PendingDeletes`，字段 `pending_delete`（`count`、`bytes`、`unsized_count`、`first_due_at`、`last_due_at`） | 待删除表里要删的文件（不含进行中的写入和复制的登记），过了宽限期由回收删掉 |
+| 现在就删 | `end_grace_now`，接口 `/api/reclaim/now`，命令行 `maintain reclaim --now` | 不等宽限期，把等着删除的都算到期，接着回收一次 |
 | 删副本前的核对 | 模块 `data/confirm` | 还在用的 object 的一份副本被删之前，把剩下的副本读出来核对，确认完好的够保底份数才删 |
 | 确认有效期 | `confirm_window`（`param` 表的键，毫秒数；接口里同名）；命令 `fs confirm-window` | 最近这么久之内核对过的副本，删别的副本之前不再重读；0 是每次都重读 |
 | 等待确认（的副本） | waiting，`Waits`，`WaitingAt`，模块 `data/waits`，命令 `maintain waiting` | 该删、但剩下的副本现在确认不了的副本，按在等哪个离线的存储位置上线汇总 |
@@ -140,6 +142,7 @@
 | 保底份数 | `MinCopies`，字段 `min_copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | 保底份数按哪个存储位置标签的键去重计数 |
 | 保留空间 | `Reserve`，列 `location.reserve`（存储位置自己的设置），`param` 里的键 `reserve`（文件系统级设置）；字段 `reserve`（生效的字节数）、`reserve_setting`（存储位置自己的设置）、`reserve_from`（生效值来自哪一层：`location`、`global`、`builtin`）、`reserve_share_unknown`（有比例而总空间不知道） | 存储位置的可用空间不高于它时不再往那里放新数据；绝对值、占总空间的比例或两者（取较大者） |
+| 这里存了、其他占用、还剩 | 字段 `replica_bytes`、（算出来的）、`free`；`same_disk`（同一块盘上的别的存储位置） | 一个存储位置所在的盘的空间分成的三段：FileStore 在这里的副本、盘上别的东西（包括等着删除的旧数据、被隔离的副本、FileStore 自己的其他文件）、剩余空间 |
 | 触到保留空间 | `reserve_hit` | 存储位置设了保留空间，可用空间已经不高于它 |
 | 备用存储位置 | `fallback_locations`（一个 `Selector`） | 预期位置和写缓存凑不够保底份数时，临时放副本的存储位置；文件系统级设置，默认为空 |
 | 排空时用备用存储位置 | 列 `location.drain_fallback`，字段 `drain_fallback`；命令行 `--no-fallback`、网页接口参数 `no_fallback` 表示不用 | 这次排空可不可以把保底份数需要、别处放不下的副本放到备用存储位置；只在排空期间记着，默认可以 |
@@ -186,4 +189,5 @@
 | 清除记录 | `forget` | 把没有挂着的挂载从列表里去掉；自动挂载的，本机配置里的记录也去掉 |
 | 自动挂载 | `auto_mount`（命令行 `--auto-mount`、`mounts auto`） | 挂载的选项：记进本机配置，常驻进程启动时按记下的选项挂上 |
 | 只在这次运行里有效 | `this_run_only` | 前台运行的 `mount <目录>` 在命令行上给的挂载：不记进本机配置，不能勾选自动挂载，进程退出就没有了 |
-| 本机配置 | 模块 `local_config`，记录 `AutoMounts`；环境变量 `FILESTORE_CONFIG_DIR` | 这台机器自己的设置，放在用户配置目录里，不进元数据库；现在只有要自动挂载的挂载，每个文件系统一个文件，按元数据库的路径对应 |
+| 访问方式 | 网页界面的一页（地址 `#mounts`） | 用到文件的几种办法：挂载、WebDAV、网页；写明各自的地址、谁能连、要不要登录 |
+| 本机配置 | 模块 `local_config`，记录 `AutoMounts`；环境变量 `FILESTORE_CONFIG_DIR` | 这台机器自己的设置，放在用户配置目录里，不进元数据库；现在有要自动挂载的挂载和 WebDAV 开不开，每个文件系统一个文件，按元数据库的路径对应 |

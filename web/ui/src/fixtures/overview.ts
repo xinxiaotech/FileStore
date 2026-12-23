@@ -24,7 +24,7 @@ export const overviewBusy: OverviewData = {
   cacheOnlyBytes: 1.8 * GiB,
   cacheOnlyAt: ['内置 SSD'],
   // 写缓存里正在复制的 263 个，加上只有一份、要等 WD-8T 上线才能补第二份的（Seagate 上 936 个、WD-8T 上 615 个）。
-  unmet: { objectCount: 1814, note: '多数要等外置盘 WD-8T 上线' },
+  short: { copies: 2, objectCount: 1814 },
   attention: [
     {
       level: 'bad',
@@ -48,7 +48,7 @@ export const overviewBusy: OverviewData = {
   tasks: [
     { label: '调和', value: '复制中 · 剩 263 个 object 1.8 GiB' },
     { label: '整理', value: '刷出之后顺带做' },
-    { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
+    { label: '回收', value: '空闲 · 下次约 1 分钟后，2,938 份旧数据等待删除' },
     { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份接入不上' },
   ],
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 24 * 3600_000 }, integrity: '通过' },
@@ -85,14 +85,14 @@ export const overviewCalm: OverviewData = {
   locationsNote: '全部在线',
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
-  unmet: { objectCount: 0, note: '全部达成' },
+  short: { copies: 2, objectCount: 0 },
   attention: [],
   locations: healthy,
   ...space(healthy),
   tasks: [
     { label: '调和', value: '空闲 · 下次约 4 分钟后' },
     { label: '整理', value: '刷出之后顺带做' },
-    { label: '回收', value: '空闲 · 下次约 1 分钟后，待删 3,081 项' },
+    { label: '回收', value: '空闲 · 下次约 1 分钟后，2,938 份旧数据等待删除' },
     { label: '上次检查', value: '2 天前 · 全部通过' },
   ],
   metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 3600_000 } },
@@ -120,7 +120,7 @@ export const overviewFresh: OverviewData = {
   ...space([firstDisk]),
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
-  unmet: { objectCount: 0, note: '全部达成' },
+  short: { copies: 1, objectCount: 0 },
   tasks: [],
   metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: null } },
   access: { ...overviewBusy.access, webdav: null, mountCount: 0 },

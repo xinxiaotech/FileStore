@@ -23,7 +23,7 @@ export interface FileDetailViewProps {
   onAction: (action: 'download' | 'rename' | 'move' | 'tags' | 'delete', name: string) => void
 }
 
-/** 单独的文件详情页：左边是放置、副本等基本信息，右边是只读的存储结构。 */
+/** 单独的文件详情页：左边是放置、副本等基本信息，右边是只读的存储结构和核对。 */
 export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, colorBy, onColorBy, onVerify, onBack, onAction }: FileDetailViewProps) {
   const dir = d.path.slice(0, d.path.lastIndexOf('/')) || '/'
   const saved = d.structure && savedText(d.structure.objectBytes, d.structure.storedBytes)
@@ -34,7 +34,6 @@ export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, col
         <ActionBar d={d} onAction={onAction} />
       </PageHead>
       <div className="detailcols">
-        <div className="stack">
           <Card title="基本信息">
             <div className="stack" style={{ gap: 14 }}>
               <FileTagsBlock d={d} sources />
@@ -44,14 +43,15 @@ export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, col
               <MetaBlock d={d} />
             </div>
           </Card>
+        <div className="stack">
+          {!d.structure && <Card title="存储结构" right={<span className="muted">只读</span>}><Pending state="未实现" /></Card>}
+          {d.structure && (
+            <Card title="存储结构" right={<span className="muted">只读</span>}>
+              <BlobStructurePanel s={d.structure} tile={tile} onSelectTile={onSelectTile} now={now} checks={verify && verify.phase !== 'idle' ? verify.tiles : undefined} pending={verify?.phase === 'cancelled' ? '本次未核对' : '等待核对'} colorBy={colorBy} onColorBy={onColorBy} />
+            </Card>
+          )}
           {verify && onVerify && <VerifyPanel run={verify} onAction={onVerify} onSelectTile={onSelectTile} />}
         </div>
-        {!d.structure && <Card title="存储结构" right={<span className="muted">只读</span>}><Pending state="未实现" /></Card>}
-        {d.structure && (
-          <Card title="存储结构" right={<span className="muted">只读</span>}>
-            <BlobStructurePanel s={d.structure} tile={tile} onSelectTile={onSelectTile} now={now} checks={verify && verify.phase !== 'idle' ? verify.tiles : undefined} pending={verify?.phase === 'cancelled' ? '本次未核对' : '等待核对'} colorBy={colorBy} onColorBy={onColorBy} />
-          </Card>
-        )}
       </div>
     </div>
   )

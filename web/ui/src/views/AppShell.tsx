@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { dateTime } from '../format'
 import type { Connection, Notice } from '../model/fileOps'
 import type { DaemonInfo, FilesystemInfo, NavItem, PageId } from '../model/shell'
@@ -28,17 +28,37 @@ export interface AppShellProps {
   /** 操作结果（成功的几秒后由调用方移走，失败的等用户关掉）。 */
   notices?: Notice[]
   onDismiss?: (id: string) => void
+  /** 窄屏上一开始就展开菜单（展示页用）。 */
+  defaultMenuOpen?: boolean
   children: ReactNode
 }
 
-/** 页面外框：左侧导航加文件系统信息和常驻进程状态，右侧是页面内容。 */
+/**
+ * 页面外框：左侧导航加文件系统信息和常驻进程状态，右侧是页面内容。左侧固定在窗口里，不跟着内容滚走。
+ * 窄屏上左侧收成顶上的一条，点“菜单”展开。
+ */
 export function AppShell(p: AppShellProps) {
   const lost = p.connection?.state === 'lost' ? p.connection : null
+  const [menu, setMenu] = useState(p.defaultMenuOpen ?? false)
+  useEffect(() => {
+    if (!menu) return
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setMenu(false)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [menu])
+  const waiting = p.nav.reduce((n, i) => n + (i.badge ?? 0), 0)
   return (
     <div className="fs shell">
-      <aside className="side">
+      <aside className={menu ? 'side open' : 'side'}>
+        <div className="side-bar">
+          <span className="brand">FileStore</span>
+          <span className="here">{p.nav.find((n) => n.id === p.active)?.label}</span>
+          <button type="button" className="menu-btn" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+            {menu ? '收起' : '菜单'}
+            {!menu && waiting > 0 && <span className="badge" aria-label={`${waiting} 件事要处理`}>{waiting}</span>}
+          </button>
+        </div>
         <div className="side-top">
-          <div className="brand">FileStore</div>
           <div className="fsbox">
             <div className="small">文件系统</div>
             <div className="fsname">{p.fs.name}</div>
@@ -54,6 +74,7 @@ export function AppShell(p: AppShellProps) {
               aria-current={n.id === p.active ? 'page' : undefined}
               onClick={(e) => {
                 e.preventDefault()
+                setMenu(false)
                 p.onNavigate(n.id)
               }}
             >

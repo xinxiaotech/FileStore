@@ -442,7 +442,7 @@ impl Multi {
 }
 
 /// 任意存储位置上 `n` 份；保底一份，写入时同时写全部。
-pub(super) fn copies(n: usize) -> Policy {
+pub(crate) fn copies(n: usize) -> Policy {
     Policy::new(vec![ReplicaRequirementClause::n_of(n, Selector::any())])
 }
 
@@ -452,7 +452,7 @@ pub(super) fn spare_selector() -> Selector {
 }
 
 /// 任意存储位置上 `n` 份，保底 `min` 份（按存储位置计）。
-pub(super) fn copies_min(n: usize, min: usize) -> Policy {
+pub(crate) fn copies_min(n: usize, min: usize) -> Policy {
     let mut p = copies(n);
     p.min_copies = MinCopies::of(min);
     p

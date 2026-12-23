@@ -1,4 +1,4 @@
-import { get, post } from '../api'
+import { ask, get, post } from '../api'
 import { size } from '../format'
 import type { ApplyGroupId, ApplyImpact, ApplyRulesData } from '../model/applyRules'
 import { laterText, type NewFileRules } from '../model/policy'
@@ -159,10 +159,10 @@ function selectionBody(s: ApplySelection): URLSearchParams {
 }
 
 /** 算出对这个目录应用规则会有哪些改动（按默认的挑选）。 */
-export const planApply = (path: string) => post<ApiView>('/api/rules/apply/plan', { path }).then(toView)
+export const planApply = (path: string) => ask<ApiView>('/api/rules/apply/plan', { path }).then(toView)
 
 /** 按挑选重新给出各组的改动和对放置的影响。 */
-export const viewApply = (plan: number, s: ApplySelection) => post<ApiView>('/api/rules/apply/view', { plan }, selectionBody(s)).then(toView)
+export const viewApply = (plan: number, s: ApplySelection) => ask<ApiView>('/api/rules/apply/view', { plan }, selectionBody(s)).then(toView)
 
 /** 按挑选作为后台任务执行。 */
 export const startApply = (plan: number, s: ApplySelection) => post<Submitted>('/api/rules/apply/start', { plan }, selectionBody(s))

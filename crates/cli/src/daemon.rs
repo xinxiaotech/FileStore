@@ -125,6 +125,11 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
             | MaintainCommand::Tasks
             | MaintainCommand::Waiting
             | MaintainCommand::DropWaiting { confirm: None, .. }
+            | MaintainCommand::Reclaim {
+                now: true,
+                yes: false,
+                ..
+            }
             | MaintainCommand::LiftRecoveryHold { .. },
         ) => false,
         Command::Maintain(_) => true,
@@ -630,7 +635,7 @@ pub(crate) fn start_daemon(
                     Command::Maintain(
                         c @ (MaintainCommand::Check { wait }
                         | MaintainCommand::Reconcile { wait }
-                        | MaintainCommand::Reclaim { wait }
+                        | MaintainCommand::Reclaim { wait, .. }
                         | MaintainCommand::Rewrite { wait }
                         | MaintainCommand::Compact { wait }),
                     ) => {
@@ -642,6 +647,23 @@ pub(crate) fn start_daemon(
                             MaintainCommand::Rewrite { .. } => Kind::Rewrite,
                             _ => Kind::Reclaim,
                         };
+                        if let MaintainCommand::Reclaim {
+                            now: true,
+                            location,
+                            yes,
+                            until,
+                            ..
+                        } = &c
+                            && !crate::commands::end_grace(
+                                &layer,
+                                &meta,
+                                location.as_deref(),
+                                yes.then_some(*until),
+                                io.out,
+                            )?
+                        {
+                            return Ok(());
+                        }
                         crate::commands::run_in_daemon(
                             &tasks,
                             &layer,
@@ -830,7 +852,10 @@ pub(crate) fn start_daemon(
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
-                webdav,
+                webdav: filestore_web::Webdav::new(webdav, mounts.webdav_recorded(), {
+                    let mounts = mounts.clone();
+                    Box::new(move |on| mounts.record_webdav(on))
+                }),
                 listen: Default::default(),
                 verify: Default::default(),
                 stop: Some(stop),
@@ -840,9 +865,10 @@ pub(crate) fn start_daemon(
                 location_previews: Default::default(),
                 counts: Default::default(),
             });
-            let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
+            let server =
+                filestore_web::serve(svc.clone(), addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
-            if webdav {
+            if svc.webdav.on() {
                 eprintln!("WebDAV：http://{}/dav/", server.addr);
             }
             Some(server)

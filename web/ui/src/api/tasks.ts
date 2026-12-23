@@ -1,7 +1,7 @@
 import { get, post } from '../api'
 import type { CheckEvery } from '../model/location'
 import { checkEveryQuery, toCheckEvery } from './locations'
-import { span } from '../format'
+import { after } from '../format'
 import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
 /**
@@ -123,8 +123,7 @@ export const PERIODIC_DUE = '已经到期：常驻进程每分钟看一次，看
 export function nextRun(s: ScheduledTaskInfo, now: number): string {
   // 定期检查到期之后要等常驻进程下一次查看（每分钟一次），同组的检查类任务在进行时等它结束。
   if (s.nextAt <= now) return s.task === 'periodic-check' ? PERIODIC_DUE : '等同种任务结束后就做'
-  const left = span(s.nextAt - now)
-  return left.startsWith('不到') ? `下次${left}后` : `下次约 ${left}后`
+  return `下次${after(s.nextAt - now)}`
 }
 
 /** 概览里一种任务的一句话：在做的给进度（手动开始的注明），没在做的说下次什么时候做。 */
@@ -144,6 +143,9 @@ export interface Submitted {
 
 /** 在后台开始一个任务，立刻返回；同组的任务在进行时排在它后面。 */
 export const startTask = (task: MaintainTask) => post<Submitted>('/api/tasks/start', { task })
+
+/** 不等宽限期，现在就删等着删除的旧数据（until：只删到期不晚于这个时间的，也就是列给用户看过的；name：只删这个存储位置上的），在后台进行，立刻返回。恢复保护期间、它离线时失败。 */
+export const deleteNow = (until: number, name?: string) => post<Submitted>('/api/reclaim/now', { until, name })
 
 /** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回；它没有暂停时失败，检查之类同组的任务在进行时排在后面。 */
 export const resumeRepair = (location: string) => post<Submitted>('/api/repair/resume', { location })

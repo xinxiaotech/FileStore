@@ -87,13 +87,13 @@ pub fn trusted(req: &Request) -> bool {
     crate::auth_configured() || req.peer_loopback
 }
 
-fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
+pub(crate) fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
     if trusted(req) {
         Ok(())
     } else {
         Err((
             403,
-            "没有设置登录时，只有本机能管理挂载和浏览目录；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码"
+            "没有设置登录时，只有本机能管理挂载、开关 WebDAV 和浏览目录；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码"
                 .into(),
         ))
     }
