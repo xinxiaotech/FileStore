@@ -114,7 +114,7 @@
 
 - **时好时坏的测试**：`a_location_that_is_not_enabled_yet_waits_for_the_user`（自动恢复）在机器忙时偶尔失败（8 个同时跑，48 次里 1 次）：真的线程没跟上模拟的时钟。和被测的行为无关，还没有修。
 - **未核对** 崩溃点注入是否覆盖测试文档列出的每一处（写路径、迁移、整理、回收的每两步之间）。已有：数据层、对象存储、多存储位置放置变化、命名层的参照模型随机测试，内存驱动的故障注入，可控时钟，整进程被强杀的测试，以及 pjdfstest。
-- **未查明** 机器很忙时，常驻进程运行着又启动第二个 `serve`，出现过一次“database is locked”，而不是说明正被另一个实例使用（测试 `commands_coexist_with_a_running_serve`）。推测是打开元数据库时等写锁的时间不够。
+- **未查明** 机器很忙时，常驻进程运行着又启动第二个 `serve`，出现过一次“database is locked”，而不是说明正被另一个实例使用（测试 `commands_coexist_with_a_running_serve`）。推测是打开元数据库时等写锁的时间不够；之后从 5 秒加到了 30 秒，没有再专门试过。
 - **未验证** 需要实测的参数（`tile_size`、`max_object_size`、整理阈值、租约和宽限期、判定离线的阈值、并发上限、目录分层深度）仍是初值；基准文档里是一组粗略测量。
 - **未核对** 挂载测试 `auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts` 和 `letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now` 在整套测试里各偶然失败过一次（后者是常驻进程刚起来时转给它的 `mount` 没有成功），原因没有找到：之后没有重现，单独把这组挂载测试连跑 12 轮都通过；2026-12-22 又在两个占满 CPU 的空循环和另一组并行的编译测试下把 `crates/cli/tests/mount.rs` 整组连跑 12 轮，也都通过（每轮耗时和不加负载时差不多，约 16 秒，负载可能没有压到要紧的地方）。失败时命令行那一侧的输出本来就打在断言里，这两个测试现在还会打出常驻进程的标准错误，下次失败时能看到常驻进程那一侧。看过的一处：常驻进程启动时按本机配置自动挂载，挂的时候拿着挂载列表的锁，这时转来的挂载只是等它挂完，不会因此失败；后一个测试没有自动挂载的记录，碰不到这里。另外，网页接口的测试 `browse_upload_download_delete_and_guard_rails` 在机器很忙时失败过一次（移除刚排空的 `d2` 没有回 200），随后连跑 3 遍都通过，原因没有查。
 
