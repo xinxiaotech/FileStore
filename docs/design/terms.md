@@ -42,6 +42,7 @@
 | 持久副本 | durable replica | 满足预期位置里某个条目的副本 |
 | 缓存副本 | cached replica | 不满足任何条目的副本，带有效期 |
 | 受保护的缓存副本 | protected cached replica，字段里写作 `protected`、`protected_cache` | 去掉它剩下的副本就少于保底份数（或一份都不剩）的缓存副本：过了有效期也不淘汰 |
+| 内存缓存 | memory cache，`MemoryCache`，参数 `memory_cache_bytes` | 常驻进程（或一次命令）内存里留着的、最近读过的 object 的内容；和读缓存、缓存副本不是一回事，那些是存储位置上的副本 |
 | 预期位置放不下的副本 | unplaced replica，字段 `unplaced_count`、`unplaced_bytes`，界面 `drainUnplaced` | 排空中的存储位置上的持久副本，它的 object 按现在的存储位置规划，预期位置的条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）：它留在那里，挡着排空完成 |
 | 存储位置管理 | 模块 `locations` | 保存存储位置的记录、执行生命周期操作的控制面组件 |
 | 存储位置视图 | 接口 `Locations`，元素 `LocationInfo` | 数据层读到的各存储位置的名称、标签、期望状态和观察状态 |
