@@ -170,6 +170,21 @@ function request(c: PolicyChange): { q: Record<string, string | number>; body: U
 
 export const getPolicy = () => get<ApiPolicy>('/api/policy')
 
+/**
+ * 没有命中绑定的文件要存几份持久副本：文件系统级设置的预期位置里各个条目的份数加起来（每个条目各占不同的存储位置）。
+ * 按配置凑不满的条目不算。没有设置预期位置时是内置默认的 1 份。
+ */
+export function fsLevelCopies(p: ApiPolicy): number {
+  const id = p.fsLevel.expectedPlacement
+  if (id == null) return 1
+  const clauses = p.requirements.find((r) => r.id === id)?.clauses ?? []
+  // “全部”带分散条件时每个取值只有一份，接口没有给出有几个取值，至少一份。
+  return clauses.filter((c) => c.canFill).reduce((n, c) => n + (c.count !== 'all' ? c.count : c.spreadBy ? Math.min(1, c.matched.length) : c.matched.length), 0)
+}
+
+/** 现有的普通文件数（各条绑定命中的，加上一条都没命中的）。 */
+export const fileTotal = (p: ApiPolicy) => p.fsLevelFileCount + p.bindings.reduce((n, b) => n + b.fileCount, 0)
+
 /** 改完会怎样：不保存；改动不合理时抛出原因。 */
 export async function previewChange(c: PolicyChange): Promise<ApiPreview> {
   const { q, body } = request(c)
