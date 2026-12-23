@@ -6,7 +6,7 @@
 //! 路径。
 //!
 //! 恢复出的元数据库是旧的，它说的不一定对：副本后来搬过家，它说多余、待删除的那份可能已经是最后
-//! 一份好的。所以恢复时清空待删除表，并记下**恢复保护**（[`RecoveryHold`]）：整体检查查过全部存储
+//! 一份好的。所以恢复时记下**恢复保护**（[`RecoveryHold`]）：整体检查查过全部存储
 //! 位置之前，不删任何 object 文件、不移除任何副本，只允许复制。
 
 use std::io;
@@ -431,8 +431,8 @@ fn inode_floor(seq: i64, now_ms: u64) -> i64 {
     by_time.max(seq.saturating_add(INODE_GAP))
 }
 
-/// 清空待删除表（恢复出的待删除记录可能指着后来又成了最后一份好副本的文件；不删最多是漏掉些空间），
-/// 记下恢复保护，清掉全部核对时间：它们说的是快照或备份那时候，之后文件可能没了、搬走了，删别的
+/// 留下要删的文件的登记（恢复出的可能指着后来又成了最后一份好副本的文件：查过之前不删，删之前也会先看
+/// 代替它的那份在不在），记下恢复保护，清掉全部核对时间：它们说的是快照或备份那时候，之后文件可能没了、搬走了，删别的
 /// 副本之前不能凭它们算确认过；恢复之后的检查要跳过已经核对过的，也只能凭恢复之后记下的。
 pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
     let hold = RecoveryHold {
@@ -443,7 +443,15 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
     };
     meta.with(|c| {
         let tx = c.transaction()?;
-        tx.execute("DELETE FROM gc_queue", [])?;
+        // 做到一半的写入、复制的登记不要：那些文件之后可能写成了，更新的快照里记着它们。重写到一半的留着，
+        // 回收会先看清哪一份是好的。
+        tx.execute(
+            "DELETE FROM gc_queue WHERE lease=1 AND NOT EXISTS (
+               SELECT 1 FROM replica r WHERE r.object_id=gc_queue.object_id
+                                         AND r.location_id=gc_queue.location_id)",
+            [],
+        )?;
+        tx.execute("UPDATE gc_queue SET lease=0, claimed=0", [])?;
         // 每个存储位置都要查过才说得准：解除保护不去掉这个（见 [`crate::unchecked`]）。
         for loc in crate::locations::ids(&tx)? {
             crate::unchecked::mark(&tx, loc)?;

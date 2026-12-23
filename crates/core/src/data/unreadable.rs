@@ -76,13 +76,21 @@ pub(crate) struct Unreadable {
     pruned: Option<Timestamp>,
     /// 各存储位置现在读不读得到、上线过几次。
     seen: BTreeMap<LocationId, (bool, u64)>,
+    /// 各存储位置最近一次接入、上线是什么时候。
+    since: BTreeMap<LocationId, Timestamp>,
 }
 
 impl Unreadable {
     /// 接入了一个存储位置：可能换了盘、修好了。
-    pub(super) fn came_online(&mut self, loc: LocationId) {
+    pub(super) fn came_online(&mut self, loc: LocationId, now: Timestamp) {
+        self.since.insert(loc, now);
         self.seen.entry(loc).or_default().1 += 1;
         self.too_many.remove(&loc);
+    }
+
+    /// 这个存储位置最近一次接入、上线是什么时候；这次启动时就接入着的没有。
+    pub(super) fn online_since(&self, loc: LocationId) -> Option<Timestamp> {
+        self.since.get(&loc).copied()
     }
 
     /// `loc` 上那份从设备上读出来是好的。返回原来记着它没有。
@@ -145,11 +153,12 @@ impl DataLayer {
     /// 看一眼哪些存储位置刚上线。每一轮调和、淘汰开始时，和用到记下的之前都看。
     pub(super) fn notice_online(&self) {
         let view = self.view();
+        let now = self.clock.now();
         let mut u = self.unreadable.lock().unwrap();
         for l in &view {
             let was = u.seen.get(&l.id).map(|s| s.0);
             if l.available() && was == Some(false) {
-                u.came_online(l.id);
+                u.came_online(l.id, now);
             }
             u.seen.entry(l.id).or_default().0 = l.available();
         }

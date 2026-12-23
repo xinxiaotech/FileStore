@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::clock::Clock;
+use crate::clock::{Clock, Timestamp};
 use crate::confirm_window::Recent;
 use crate::keys::{KeyId, key_at};
 use crate::meta::Meta;
@@ -200,6 +200,8 @@ pub struct DataLayer {
     fallback: Arc<dyn FallbackProvider>,
     view: Arc<dyn Locations>,
     clock: Arc<dyn Clock>,
+    /// 这个实例是什么时候建的：之前核对过的，盘可能已经换过。
+    started: Timestamp,
     tile_size: u64,
     options: Options,
     blobs: Mutex<HashMap<BlobId, Arc<Blob>>>,
@@ -278,6 +280,7 @@ impl DataLayer {
             policy: Arc::new(FixedPolicy(Policy::single_copy_anywhere())),
             fallback: Arc::new(FixedFallback(None)),
             view,
+            started: clock.now(),
             clock,
             tile_size,
             memory: memory::MemoryCache::new(options.memory_cache_bytes),
@@ -998,7 +1001,8 @@ impl DataLayer {
     /// 文件成了副本），复制可能沿用了这条登记并延长了期限。这时文件有主，不能删。
     ///
     /// 认领之前还要复核副本表：这个存储位置上记着这个 object 的副本（不管什么状态）时，
-    /// 文件是那条副本记录的，丢弃待删除记录，不删文件。
+    /// 文件是那条副本记录的，丢弃待删除记录，不删文件。还要看代替它的那份真的在
+    /// （见 [`DataLayer::still_needed`]）。
     pub fn reclaim(&self) -> Result<usize, DataError> {
         Ok(self.reclaim_with(&mut |_, _| true)?.removed)
     }
@@ -1047,6 +1051,7 @@ impl DataLayer {
             Ok(v)
         })?;
         let mut report = ReclaimReport::default();
+        self.notice_online();
         let total = due.len();
         for (done, (oid, loc, data_key)) in due.into_iter().enumerate() {
             if !progress(done, total) {
@@ -1056,6 +1061,9 @@ impl DataLayer {
             let Some(store) = self.store(loc) else {
                 continue;
             };
+            if self.still_needed(oid, loc, data_key)? {
+                continue;
+            }
             let claimed = self.meta.with(|c| {
                 let tx = c.transaction()?;
                 let file = params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()];
@@ -1179,7 +1187,8 @@ impl DataLayer {
         }
         stores.push((id, store));
         drop(stores);
-        self.unreadable.lock().unwrap().came_online(id);
+        let now = self.clock.now();
+        self.unreadable.lock().unwrap().came_online(id, now);
         true
     }
 

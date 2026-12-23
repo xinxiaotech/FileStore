@@ -751,3 +751,127 @@ fn a_checked_location_takes_no_plain_files_while_another_is_still_awaited() {
     w.start();
     assert!(w.r().layer.read_at(id, 0, u64::MAX).is_err());
 }
+
+/// 一份副本读得出来的 blob 有几个。
+fn readable(w: &World, all: &Files) -> usize {
+    let read = |id| w.r().layer.read_at(id, 0, u64::MAX);
+    all.iter()
+        .filter(|(id, d)| read(*id).is_ok_and(|got| got == *d))
+        .count()
+}
+
+/// 重写到一半时的盘的拷贝又换了回来，密钥文件看不出来：新的不在，旧的就不删，查过之后照旧用旧的。
+#[test]
+fn a_disk_from_the_middle_of_a_rewrite_keeps_the_old_files() {
+    for encrypted_before in [true, false] {
+        let (mut w, _) = one(encrypted_before);
+        let all: Files = (0..4).map(|i| w.write(i, 3000)).collect();
+        match encrypted_before {
+            true => encryption::change_data_key(&w.r().layer, "a").unwrap(),
+            false => drop(encryption::set_encrypted(&w.r().layer, "a", true).unwrap()),
+        }
+        let some = |n| {
+            move |l: &crate::data::DataLayer| {
+                l.rewrite_copies_with(&mut |done, _| done < n).unwrap();
+            }
+        };
+        some(1)(&w.r().layer);
+        let image = save_disk(&mut w, "a", "image");
+        some(2)(&w.r().layer);
+        swap_disk(&mut w, "a", &image);
+        w.start();
+        assert!(!w.status("a").unchecked, "看得出来的话这个测试就没有意义");
+        w.reclaim();
+        assert!(w.status("a").unchecked);
+        assert_eq!(readable(&w, &all), 4, "以前加密 {encrypted_before}");
+        w.assert_check_is_clean();
+        settle(&w);
+        settle(&w);
+        w.assert_reads(&all);
+        w.assert_check_is_clean();
+        let s = w.status("a");
+        assert!(!s.unchecked && s.left_count == 0, "{s:?}");
+        w.assert_one_file_per_copy("a");
+    }
+}
+
+/// 副本搬到了另一块盘，那块盘又换回搬之前的拷贝：原来那份还没有删，就留着，查过之后又算数。
+#[test]
+fn a_moved_copy_stays_when_the_disk_it_went_to_is_put_back() {
+    let mut w = World::new(1);
+    w.add("a", false);
+    let all: Files = (0..3).map(|i| w.write(i, 3000)).collect();
+    w.add("b", false);
+    let image = save_disk(&mut w, "b", "image");
+    let meta = w.r().meta.clone();
+    crate::locations::set_desired(&meta, "a", crate::placement::DesiredState::Drained).unwrap();
+    w.start();
+    w.r().layer.reconcile().unwrap();
+    w.r().layer.wait_background_writes();
+    w.r().layer.reconcile().unwrap();
+    let on = |w: &World, n: &str| {
+        let sql =
+            "SELECT COUNT(*) FROM replica r JOIN location l USING(location_id) WHERE l.name=?1";
+        w.r()
+            .meta
+            .with(|c| Ok(c.query_row(sql, [n], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    assert_eq!(on(&w, "a"), 0, "都搬走了");
+    drop(meta);
+    swap_disk(&mut w, "b", &image);
+    w.clock.advance(std::time::Duration::from_secs(1));
+    w.start();
+    w.reclaim();
+    assert!(w.status("b").unchecked);
+    let r = w.r().layer.check().unwrap();
+    assert!(r.lost.is_empty() && r.refound.len() >= 3, "{r:?}");
+    w.assert_reads(&all);
+    w.reclaim();
+    w.assert_reads(&all);
+}
+
+/// 没有换过盘时，搬走、重写之后旧的照常删掉，不多留。
+#[test]
+fn an_old_file_that_is_not_needed_goes_as_before() {
+    let (w, _) = one(true);
+    let all: Files = (0..3).map(|i| w.write(i, 3000)).collect();
+    let old = w.object_files("a");
+    encryption::change_data_key(&w.r().layer, "a").unwrap();
+    w.rewrite();
+    // 一份旧的坏了也照样删。
+    std::fs::write(&old[0], b"bad").unwrap();
+    assert_eq!(w.reclaim(), 3);
+    w.assert_one_file_per_copy("a");
+    // 新旧都坏了：没有什么可留的，不一直留着，也不一遍遍检查。
+    let old = w.object_files("a");
+    encryption::change_data_key(&w.r().layer, "a").unwrap();
+    w.rewrite();
+    for f in w.object_files("a") {
+        std::fs::write(f, b"bad").unwrap();
+    }
+    assert_eq!(w.reclaim(), old.len());
+    assert!(!w.status("a").unchecked && readable(&w, &all) == 0);
+}
+
+/// 重写完、旧的还等着删时做的快照，之后从它恢复：旧的还是会删掉，泄露了的不会一直留着又说换完了。
+#[test]
+fn files_that_waited_for_deletion_still_go_after_a_restore() {
+    let (mut w, _) = one(true);
+    let all: Files = (0..3).map(|i| w.write(i, 9000)).collect();
+    change(&w, true);
+    w.rewrite();
+    let db = save_db(&w, "db");
+    let waiting = w.object_files("a").len();
+    restore_db(&mut w, &db);
+    w.start();
+    assert_eq!(w.reclaim(), 0, "查过之前不删");
+    w.assert_check_is_clean();
+    for _ in 0..3 {
+        settle(&w);
+    }
+    assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+    assert!(w.object_files("a").len() < waiting);
+    w.assert_one_file_per_copy("a");
+    w.assert_reads(&all);
+}

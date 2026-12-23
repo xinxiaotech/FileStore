@@ -5,7 +5,8 @@
 //! 的离线的全都完好也不够时一份也不读，等离线的上线。读出有问题的，这一轮不删，记下来交给读到损坏
 //! 之后的核对去隔离、修复。读的时候不占着元数据库；删记录的事务里再看一次确认过的还算不算数。
 //!
-//! 移除多余的副本（`reconcile`）、淘汰缓存副本（`cache`）、不等了直接删（`waits`）都用它。
+//! 移除多余的副本（`reconcile`）、淘汰缓存副本（`cache`）、不等了直接删（`waits`）都用它。文件过了宽限期
+//! 真的要删时，回收再看一次代替它的那份还在（[`DataLayer::still_needed`]）。
 //!
 //! 核对时间（`replica.verified_at`）也在这里记：只有从设备上整份读出、大小和校验和都对才记（用户的读取
 //! 可能来自系统的缓存，不算），之后读出来有问题、或者这一份读不出来了就马上清空，不能还当最近核对过。
@@ -18,10 +19,12 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::cache::ObjectInfo;
+use super::copies::CopyError;
 use super::verify::ReplicaCheck;
-use super::{BlobId, DataError, DataLayer, ObjectReplicas, replicas_judged, ts};
+use super::{BlobId, DataError, DataLayer, ObjectReplicas, is_intact, replicas_judged, ts};
 use crate::clock::Timestamp;
 use crate::confirm_window::Recent;
+use crate::keys::KeyId;
 use crate::placement::{CopyGroup, DesiredState, LocationInfo, MinCopies, Policy};
 use crate::storage::{LocationId, ObjectId, StorageError};
 
@@ -285,6 +288,121 @@ impl DataLayer {
                 }
             }
         }
+    }
+
+    /// 回收删一个文件之前的最后一次核对：它的 object 还在用时，代替它的那份得真的在。不管它是重写、搬走
+    /// 之后剩下的，还是淘汰的缓存副本，都是这一条规则。
+    ///
+    /// 登记它待删除的时候，代替它的那份是好的；之后那块盘可能换回了以前的拷贝，那时还没有新的那份，
+    /// 而元数据库、密钥文件都看不出来。所以：同一个存储位置上换了密钥重写的，总是从设备上读一遍新的；
+    /// 在别的存储位置上的，它那次上线之后核对过的、现在离线的照原来的判断，别的读一遍。
+    ///
+    /// 都不在、这个文件又是好的：不删它，把该有新的那份的存储位置记成“还没有查过”，整体检查会重新用上
+    /// 它。这个文件自己也坏了的，没有什么可留的。说不准的（读不到、没有密钥）下次再看。
+    pub(super) fn still_needed(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        key: KeyId,
+    ) -> Result<bool, DataError> {
+        let (known, mut others, unread) = self.meta.with(|c| {
+            let known: Option<(i64, u32)> = c
+                .prepare_cached("SELECT stored_size, checksum FROM object WHERE object_id=?1")?
+                .query_row([object.0.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let marked = crate::unchecked::all_in(c)?;
+            let unread: BTreeSet<LocationId> = marked.iter().map(|u| u.location).collect();
+            Ok((known, super::replica_locations(c, object)?, unread))
+        })?;
+        // object 不用了；或者这个文件就是记着的那份副本，回收自己会看到。
+        let Some((size, checksum)) = known
+            .filter(|_| !others.iter().any(|r| (r.loc, r.key) == (loc, key)) && !others.is_empty())
+        else {
+            return Ok(false);
+        };
+        // 好不好；说不准时没有。
+        let good = |loc, key| match self.copy_at(loc, key).map_err(CopyError::from) {
+            Ok(c) => match c.get_from_device(object) {
+                Ok(d) => Some(is_intact(&d, size as u64, checksum)),
+                Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => Some(false),
+                Err(CopyError::Storage(_)) => None,
+            },
+            Err(_) => None,
+        };
+        let here = others.iter().any(|r| r.loc == loc);
+        let mut itself = None;
+        if here {
+            others.retain(|r| r.loc == loc);
+        } else {
+            let view = self.view();
+            for r in &others {
+                let relied = match available(&view, r.loc) {
+                    true => self.verified_since_online(object, r.loc)?,
+                    false => !unread.contains(&r.loc),
+                };
+                if relied && !r.held {
+                    return Ok(false);
+                }
+            }
+            itself = good(loc, key);
+            if itself == Some(false) {
+                return Ok(false);
+            }
+        }
+        others.sort_by_key(|r| self.over_network(r.loc));
+        let mut gone = Vec::new();
+        for r in &others {
+            match good(r.loc, r.key) {
+                Some(true) => {
+                    self.note_verified(object, r.loc);
+                    return Ok(false);
+                }
+                Some(false) => gone.push(r.loc),
+                None => return Ok(true),
+            }
+        }
+        if here {
+            itself = good(loc, key);
+        }
+        match itself {
+            None => return Ok(true),
+            Some(false) => return Ok(false),
+            Some(true) => {}
+        }
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            for l in gone {
+                crate::unchecked::mark(&tx, l)?;
+            }
+            // 以前认领过、没有删成的，也重新算能用。
+            tx.execute(
+                "UPDATE gc_queue SET claimed=0 WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                params![object.0.as_slice(), loc.0.as_slice(), key.0.as_slice()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// `loc` 上那份在它最近一次上线之后从设备上读出来核对过。
+    fn verified_since_online(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
+        let since = self.unreadable.lock().unwrap().online_since(loc);
+        let since = since.map_or(self.started, |t| t.max(self.started));
+        let now = ts(self.clock.now());
+        self.with_notes(|c, notes| {
+            let at = match notes.get(&(object, loc)) {
+                Some(at) => at.map(ts),
+                None => c
+                    .prepare_cached(
+                        "SELECT verified_at FROM replica WHERE object_id=?1 AND location_id=?2",
+                    )?
+                    .query_row(params![object.0.as_slice(), loc.0.as_slice()], |r| r.get(0))
+                    .optional()?
+                    .flatten(),
+            };
+            Ok(at.is_some_and(|t| t > ts(since) && t <= now))
+        })
     }
 
     /// 核对出 `bad` 上的副本有问题：另有一份读得出来的好副本时记下这个 object，由读到损坏之后的核对
