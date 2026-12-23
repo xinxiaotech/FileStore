@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, params};
 use super::confirm::{Confirmed, Confirming, still_sure};
 use super::writes::Written;
 use super::{BlobId, DataError, DataLayer, SliceRow, replicas_of, to16, ts};
-use crate::placement::{DesiredState, LocationInfo, MinCopies, Policy, plan_avoiding};
+use crate::placement::{DesiredState, LocationInfo, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
 const MAX_JOBS: usize = 1024;
@@ -326,51 +326,56 @@ impl DataLayer {
         victims.sort_by_key(|(object, loc, fallback, expire_at)| {
             (*object, !is_drained(loc), !*fallback, *expire_at, *loc)
         });
-        let mut current: Option<(Confirming, MinCopies)> = None;
+        let mut current: Option<Confirming> = None;
+        let mut view = locations;
         let total = victims.len();
         for (done, (object, loc, _, _)) in victims.into_iter().enumerate() {
             if !progress(done, total) {
                 report.cancelled = true;
                 break;
             }
-            // 排空中的存储位置上的缓存副本过没过期都能去掉。
-            let until = if is_drained(&loc) { i64::MAX } else { now };
-            if current.as_ref().is_none_or(|(c, _)| c.object != object) {
+            // 全部做完可能要很久：每个 object 都按现在的存储位置和策略看，排空可能取消了。
+            if current.as_ref().is_none_or(|c| c.object != object) {
                 current = self.confirming(object)?;
+                view = self.view();
             }
+            // 排空中的存储位置上的缓存副本过没过期都能去掉。
+            let until = if drained_in(&view, loc) {
+                i64::MAX
+            } else {
+                now
+            };
             // 没有被引用的 object 等着被回收，不管它。
-            let Some((of, min)) = current.as_mut() else {
+            let Some(of) = current.as_mut() else {
                 continue;
             };
-            self.evict_and_note(&mut report, of, loc, min, &locations, until)?;
+            self.evict_and_note(&mut report, of, loc, &view, until, false)?;
         }
         Ok(report)
     }
 
-    /// 开始处理一个 object 要用的：校验信息和保底份数。没有被引用的是 `None`。
-    pub(super) fn confirming(
-        &self,
-        object: ObjectId,
-    ) -> Result<Option<(Confirming, MinCopies)>, DataError> {
+    /// 开始处理一个 object 要用的：校验信息和策略。没有被引用的是 `None`。
+    pub(super) fn confirming(&self, object: ObjectId) -> Result<Option<Confirming>, DataError> {
         let began = self.clock.now();
         let Some(info) = self.object_info(object)? else {
             return Ok(None);
         };
         let policy = Rc::new(self.policy.policy_of(info.blob)?);
-        let min = policy.min_copies.clone();
-        let of = Confirming::new(object, info.stored_size, info.checksum, policy, began);
-        Ok(Some((of, min)))
+        Ok(Some(Confirming::new(object, &info, policy, began)))
     }
 
-    /// 淘汰 `loc` 上到期时间不晚于 `until` 的缓存副本：受保底份数保护的不动，剩下的副本先确认完好。
+    /// 淘汰 `loc` 上到期时间不晚于 `until` 的缓存副本，`for_space` 时是为它腾空间：受保底份数保护的
+    /// 不动，剩下的副本先确认完好。`view` 是现在的存储位置；核对完了再看一次，要删的理由没有了就不删。
     pub(super) fn evict_one(
         &self,
         of: &mut Confirming,
         loc: LocationId,
-        min: &MinCopies,
         view: &[LocationInfo],
         until: i64,
+        for_space: bool,
     ) -> Result<Evicted, DataError> {
+        let policy = of.policy.clone();
+        let min = &policy.min_copies;
         let kept = self
             .meta
             .with(|c| Ok(replicas_of(c, of.object)?.min_copies_kept_without(min, view, loc)))?;
@@ -384,6 +389,9 @@ impl DataLayer {
         };
         if !self.still_online(&sure) {
             return Ok(Evicted::Wait);
+        }
+        if !self.still_due(of, view)? || (for_space && !short_at(&self.view(), loc)) {
+            return Ok(Evicted::No);
         }
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数，确认过的都还算数。
@@ -421,12 +429,12 @@ impl DataLayer {
         report: &mut EvictReport,
         of: &mut Confirming,
         loc: LocationId,
-        min: &MinCopies,
         view: &[LocationInfo],
         until: i64,
+        for_space: bool,
     ) -> Result<bool, DataError> {
         let changes = self.backlog.lock().unwrap().changes();
-        let done = self.evict_one(of, loc, min, view, until)?;
+        let done = self.evict_one(of, loc, view, until, for_space)?;
         let note = |waiting| {
             let mut b = self.backlog.lock().unwrap();
             b.note(of.object, loc, waiting, changes);
@@ -533,10 +541,15 @@ impl DataLayer {
                     return Ok(report);
                 }
                 done += 1;
-                let Some((mut of, min)) = self.confirming(object)? else {
+                let view = self.view();
+                // 这期间有空间了，或者保留空间改小了。
+                if !short_at(&view, loc) {
+                    break;
+                }
+                let Some(mut of) = self.confirming(object)? else {
                     continue;
                 };
-                if self.evict_and_note(&mut report, &mut of, loc, &min, &locations, i64::MAX)? {
+                if self.evict_and_note(&mut report, &mut of, loc, &view, i64::MAX, true)? {
                     report.for_space += 1;
                     short = short.saturating_sub(size);
                 }
@@ -544,6 +557,17 @@ impl DataLayer {
         }
         Ok(report)
     }
+}
+
+/// `loc` 是不是正在排空。
+pub(super) fn drained_in(view: &[LocationInfo], loc: LocationId) -> bool {
+    view.iter()
+        .any(|l| l.id == loc && l.desired == DesiredState::Drained)
+}
+
+/// `loc` 是不是触到了保留空间。
+pub(super) fn short_at(view: &[LocationInfo], loc: LocationId) -> bool {
+    view.iter().any(|l| l.id == loc && l.reserve_hit())
 }
 
 /// 触到保留空间的存储位置还要淘汰多少字节的缓存副本；没有触到、或者等着回收的文件删掉之后就够了的

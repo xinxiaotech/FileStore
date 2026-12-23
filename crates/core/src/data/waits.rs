@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use super::cache::{Evicted, short_of_space};
+use super::cache::{Evicted, drained_in, short_at, short_of_space};
 use super::confirm::Confirming;
 use super::forecast::{Fate, RoomViews};
 use super::reconcile::Removal;
@@ -548,25 +548,24 @@ impl DataLayer {
         trusted: LocationId,
         report: &mut DroppedReport,
     ) -> Result<(), DataError> {
-        let Some((mut of, min)) = self.confirming(item.object)? else {
+        let Some(mut of) = self.confirming(item.object)? else {
             return Ok(());
         };
         of.trust = Some(trusted);
         let of: &mut Confirming = &mut of;
-        let policy = self.policy.policy_of(item.blob)?;
+        let policy = of.policy.clone();
+        let min = policy.min_copies.clone();
         for d in &item.drops {
             let view = self.room_for(&self.view(), item.size, super::Purpose::Write);
             let gone = match d.kind {
                 WaitKind::Cache => {
-                    let drained = view
-                        .iter()
-                        .any(|l| l.id == d.at && l.desired == DesiredState::Drained);
-                    let until = if d.for_space || drained {
+                    let for_space = d.for_space && short_at(&view, d.at);
+                    let until = if for_space || drained_in(&view, d.at) {
                         i64::MAX
                     } else {
                         ts(self.clock.now())
                     };
-                    self.evict_one(of, d.at, &min, &view, until)? == Evicted::Yes
+                    self.evict_one(of, d.at, &view, until, false)? == Evicted::Yes
                 }
                 WaitKind::Surplus => {
                     let planned = online(&view, &[trusted]);

@@ -784,6 +784,96 @@ fn a_change_between_confirming_and_deleting_stops_the_deletion() {
     }
 }
 
+/// 淘汰很久才做完：开始时该删的理由，轮到这一份时可能已经没有了。
+#[test]
+fn a_reason_that_goes_away_during_a_long_eviction_saves_the_rest() {
+    type Edit = fn(&Multi);
+    // 缓存副本在 0（没有到期），持久副本在 2；轮到第二个 object 之前、和第二个核对完要删之前改。
+    let by_disk = {
+        let mut p = cached(false, true);
+        p.min_copies = MinCopies::of(2).counted_by("disk");
+        p.expected_placement[0].count = crate::placement::Count::All;
+        p
+    };
+    let drain: Edit = |m| m.edit_location(0, |l| l.desired = DesiredState::Drained);
+    let expire: Edit = |m| m.clock.advance(Duration::from_secs(1000));
+    let fill: Edit = |m| m.edit_location(0, |l| (l.free, l.reserve) = (Some(1), 40));
+    let cases: [(&str, Policy, Edit, Edit); 4] = [
+        ("取消排空", cached(false, true), drain, |m| {
+            m.edit_location(0, |l| l.desired = DesiredState::Enabled)
+        }),
+        ("有空间了", cached(false, true), fill, |m| {
+            m.edit_location(0, |l| l.free = Some(1000))
+        }),
+        ("策略要的多了", cached(false, true), expire, |m| {
+            let mut p = cached(false, true);
+            p.min_copies = MinCopies::of(2);
+            m.set_policy(p);
+        }),
+        // 2 和 3 原来算两份，改了标签就只算一份了。
+        ("改了标签", by_disk, expire, |m| {
+            m.edit_location(3, |l| _ = l.tags.insert("disk".into(), "b".into()))
+        }),
+    ];
+    for (what, policy, start, change) in cases {
+        for in_the_middle in [false, true] {
+            let m = std::sync::Arc::new(Multi::new(4, policy.clone()));
+            m.edit_location(1, |l| l.desired = DesiredState::ReadOnly);
+            if what == "改了标签" {
+                m.edit_location(3, |l| _ = l.tags.remove("disk"));
+                let mut p = policy.clone();
+                p.expected_placement = named(&[2, 3]).expected_placement;
+                m.set_policy(p);
+            }
+            for _ in 0..3 {
+                one_object(&m);
+            }
+            m.layer.reconcile().unwrap();
+            m.layer.flush_verified();
+            start(&m);
+            let weak = std::sync::Arc::downgrade(&m);
+            let seen = std::sync::atomic::AtomicUsize::new(0);
+            *m.layer.after_confirm.lock().unwrap() = Some(Box::new(move |_| {
+                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if in_the_middle && n == 1 {
+                    change(&weak.upgrade().unwrap());
+                }
+            }));
+            let mut step = 0;
+            let r = m.layer.evict_with(&mut |_, _| {
+                if !in_the_middle && step == 1 {
+                    change(&m);
+                }
+                step += 1;
+                true
+            });
+            let r = r.unwrap();
+            assert_eq!(r.evicted, 1, "{what} {in_the_middle} {r:?}");
+            *m.layer.after_confirm.lock().unwrap() = None;
+        }
+    }
+}
+
+/// 调和核对的时候策略、存储位置变了：按原来的规划要删的不删，下一轮按新的来。
+#[test]
+fn a_surplus_copy_stays_when_the_policy_or_a_location_changes_meanwhile() {
+    let changes: [fn(&Multi); 3] = [
+        |m| m.set_policy(named(&[0, 1])),
+        |m| m.edit_location(0, |l| l.desired = DesiredState::Drained),
+        |m| m.edit_location(0, |l| _ = l.tags.insert("disk".into(), "b".into())),
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let (m, _, o) = lowered(|_, _| {});
+        let m = std::sync::Arc::new(m);
+        let weak = std::sync::Arc::downgrade(&m);
+        *m.layer.after_confirm.lock().unwrap() =
+            Some(Box::new(move |_| change(&weak.upgrade().unwrap())));
+        assert_eq!(m.layer.reconcile().unwrap().removed, 0, "第 {n} 种");
+        assert_eq!(at(&m, o).len(), 2, "第 {n} 种");
+        *m.layer.after_confirm.lock().unwrap() = None;
+    }
+}
+
 fn exec(meta: &Meta, sql: &str, o: ObjectId) {
     meta.with(|c| {
         c.execute(sql, rusqlite::params![o.0.as_slice(), lid(0).0.as_slice()])?;

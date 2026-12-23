@@ -16,8 +16,9 @@ use std::sync::Mutex;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::cache::ObjectInfo;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, ObjectReplicas, replicas_judged, ts};
+use super::{BlobId, DataError, DataLayer, ObjectReplicas, replicas_judged, ts};
 use crate::clock::Timestamp;
 use crate::confirm_window::Recent;
 use crate::placement::{CopyGroup, DesiredState, LocationInfo, MinCopies, Policy};
@@ -50,6 +51,8 @@ impl Verified {
 /// 正在处理的一个 object，几份要删的副本一起用。
 pub(super) struct Confirming {
     pub object: ObjectId,
+    /// 它属于哪个 blob：策略按它问。
+    pub blob: BlobId,
     pub size: u64,
     pub checksum: u32,
     /// 开始处理它时的策略。
@@ -68,15 +71,15 @@ pub(super) struct Confirming {
 impl Confirming {
     pub(super) fn new(
         object: ObjectId,
-        size: u64,
-        checksum: u32,
+        info: &ObjectInfo,
         policy: Rc<Policy>,
         began: Timestamp,
     ) -> Self {
         Self {
             object,
-            size,
-            checksum,
+            blob: info.blob,
+            size: info.stored_size,
+            checksum: info.checksum,
             policy,
             began,
             trust: None,
@@ -304,6 +307,26 @@ impl DataLayer {
 
     fn over_network(&self, loc: LocationId) -> bool {
         self.store(loc).is_some_and(|s| s.over_network())
+    }
+
+    /// 确认之后、删记录之前：核对可能花了很久（大的 object、慢的盘），这期间策略、存储位置的期望状态、
+    /// 标签、在不在线变了没有。`view` 是判断要删时的。变了的不删，下一轮按新的再判断。
+    pub(super) fn still_due(
+        &self,
+        of: &Confirming,
+        view: &[LocationInfo],
+    ) -> Result<bool, DataError> {
+        let now = self.view();
+        let same = |a: &LocationInfo, b: &LocationInfo| {
+            a.id == b.id
+                && a.desired == b.desired
+                && a.drain_fallback == b.drain_fallback
+                && a.available() == b.available()
+                && a.tags == b.tags
+        };
+        Ok(now.len() == view.len()
+            && view.iter().all(|a| now.iter().any(|b| same(a, b)))
+            && self.policy.policy_of(of.blob)? == *of.policy)
     }
 
     /// 确认之后、删记录之前：靠在线算数的那几份，所在的存储位置现在还在线。

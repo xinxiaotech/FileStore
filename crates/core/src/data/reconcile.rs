@@ -19,6 +19,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::cache::ObjectInfo;
 use super::confirm::{Confirmed, Confirming, Sure, still_sure};
 use super::forecast::Fate;
 use super::writes::Written;
@@ -342,7 +343,12 @@ impl DataLayer {
             let removals = self
                 .replicas_with_recent(object, began)?
                 .removals(&p, min, &view);
-            let mut of = Confirming::new(object, size, checksum, policy.clone(), began);
+            let info = ObjectInfo {
+                blob,
+                stored_size: size,
+                checksum,
+            };
+            let mut of = Confirming::new(object, &info, policy.clone(), began);
             for (loc, fate) in removals {
                 if fate == Fate::Wait {
                     report.waiting += 1;
@@ -397,7 +403,7 @@ impl DataLayer {
                 Confirmed::Problem => return Ok(Removal::Stop),
             }
         };
-        if !self.still_online(&sure) {
+        if !self.still_online(&sure) || !self.still_due(of, view)? {
             return Ok(Removal::Stop);
         }
         let fate = self.drop_replica(of.object, loc, plan, min, planned, &sure)?;
@@ -674,7 +680,7 @@ impl DataLayer {
 pub(super) enum Removal {
     /// 做了什么，或者先不移除。
     Done(Fate),
-    /// 别处的盘被换掉了，或者读出了有问题的副本：这个 object 这一轮不再动。
+    /// 别处的盘被换掉了，读出了有问题的副本，或者这期间策略、存储位置变了：这个 object 这一轮不再动。
     Stop,
 }
 
