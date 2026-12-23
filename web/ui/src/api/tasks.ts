@@ -144,8 +144,8 @@ export interface Submitted {
 /** 在后台开始一个任务，立刻返回；同组的任务在进行时排在它后面。 */
 export const startTask = (task: MaintainTask) => post<Submitted>('/api/tasks/start', { task })
 
-/** 不等宽限期，现在就删等着删除的旧数据（name：只删这个存储位置上的），在后台进行，立刻返回。恢复保护期间、它离线时失败。 */
-export const deleteNow = (name?: string) => post<Submitted>('/api/reclaim/now', { name })
+/** 不等宽限期，现在就删等着删除的旧数据（until：只删到期不晚于这个时间的，也就是列给用户看过的；name：只删这个存储位置上的），在后台进行，立刻返回。恢复保护期间、它离线时失败。 */
+export const deleteNow = (until: number, name?: string) => post<Submitted>('/api/reclaim/now', { until, name })
 
 /** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回；它没有暂停时失败，检查之类同组的任务在进行时排在后面。 */
 export const resumeRepair = (location: string) => post<Submitted>('/api/repair/resume', { location })

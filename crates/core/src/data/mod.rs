@@ -61,7 +61,7 @@ pub use inspect::{
     BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
-pub use pending::PendingDeletes;
+pub use pending::{NOTHING_DELETED_WHILE_HELD, PendingDeletes};
 pub use quarantine::{
     QuarantineDeleted, QuarantineList, QuarantineReason, QuarantineSelection, QuarantineTotals,
     QuarantinedAt, QuarantinedCopy, Refill,
@@ -1059,7 +1059,7 @@ impl DataLayer {
     }
 
     /// 现在没有接入或者离线的存储位置：那里有什么不知道。
-    pub(crate) fn absent_locations(&self) -> BTreeSet<LocationId> {
+    pub fn absent_locations(&self) -> BTreeSet<LocationId> {
         self.view
             .locations()
             .into_iter()

@@ -144,7 +144,8 @@ export function TasksPage() {
   const periodic = useLoad(getPeriodic, [], 15000)
   const waiting = useLoad(getWaiting, [], 10_000)
   const [dropping, setDropping] = useState<WaitingAt>()
-  const [deletingNow, setDeletingNow] = useState(false)
+  // 点“现在就全部删”时列着的：几份，最晚什么时候到期。之后才等着删的不在里面。
+  const [deletingNow, setDeletingNow] = useState<{ count: number; until: number }>()
   // 设置一种任务限速的对话框：开着时是哪种任务和它的状态。
   const [limitEdit, setLimitEdit] = useState<{ task: MaintainTask; name: string; busy?: boolean; error?: string } | null>(null)
   // 设置文件系统级定期检查周期的对话框：开着时是它的状态。
@@ -352,7 +353,10 @@ export function TasksPage() {
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}
       onDropWaiting={setDropping}
-      onDeleteNow={() => setDeletingNow(true)}
+      onDeleteNow={() => {
+        const online = data.pendingDeletes.filter((p) => !p.offline)
+        setDeletingNow({ count: online.reduce((n, p) => n + p.count, 0), until: Math.max(...online.map((p) => p.lastDueAt)) })
+      }}
       onResumeRepair={onResumeRepair}
       onLiftHold={() => setLifting({})}
       // 下面这些操作对应的区块现在都标着“未实现”或“待决定”，按钮出不来；留着是为了后端有了之后只改这里。
@@ -361,7 +365,7 @@ export function TasksPage() {
       onOpenFile={(path) => navigate('file', path.split('/').filter(Boolean))}
       onSetPeriodic={() => setPeriodicEdit({})}
     />
-    {deletingNow && <DeleteNow count={data.pendingDeletes.reduce((n, p) => n + (p.offline ? 0 : p.count), 0)} onClose={() => setDeletingNow(false)} onStarted={tasks.reload} />}
+    {deletingNow && <DeleteNow {...deletingNow} onClose={() => setDeletingNow(undefined)} onStarted={tasks.reload} />}
     {dropping && (
       <DropWaiting
         w={dropping}

@@ -397,6 +397,10 @@ pub enum MaintainCommand {
         /// 确认现在就删（配合 --now）
         #[arg(long, requires = "now")]
         yes: bool,
+        /// 只提前到期不晚于这个时间（毫秒时间戳）的，也就是先列出来看过的那些：照抄列出时给的
+        /// （配合 --yes）。不写就是执行时等着的全部
+        #[arg(long, value_name = "时间", requires = "yes")]
+        until: Option<u64>,
         #[command(flatten)]
         wait: NoWait,
     },

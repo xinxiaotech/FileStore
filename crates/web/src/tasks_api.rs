@@ -77,7 +77,8 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
 }
 
 /// 不等宽限期，现在就删等着删除的文件：把它们改成已到期，接着开始一次回收，立刻返回。正在读它们的
-/// 程序会读到错误，界面要先说明。`name`：只改这个存储位置上的。恢复保护期间、它离线时拒绝。
+/// 程序会读到错误，界面要先说明。`name`：只改这个存储位置上的。`until` 必须给：只改到期
+/// 不晚于这个时间（毫秒）的，也就是调用方列出来过的那些。恢复保护期间、它离线时拒绝。
 pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let only = match req.query.get("name") {
@@ -91,10 +92,15 @@ pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
                 .ok_or((404, format!("没有名为 {name} 的存储位置")))?,
         ),
     };
-    svc.layer.end_grace_now(only).map_err(|e| match e {
-        filestore_core::data::DataError::Invalid(m) => (409, m),
-        e => (500, e.to_string()),
-    })?;
+    let until: u64 = param(req, "until")?
+        .parse()
+        .map_err(|_| bad("until 要是毫秒时间戳"))?;
+    svc.layer
+        .end_grace_now(only, Some(until))
+        .map_err(|e| match e {
+            filestore_core::data::DataError::Invalid(m) => (409, m),
+            e => (500, e.to_string()),
+        })?;
     Ok(submitted_json(submit(svc, Kind::Reclaim, Origin::Manual)))
 }
 

@@ -646,13 +646,14 @@ pub(crate) fn start_daemon(
                             now: true,
                             location,
                             yes,
+                            until,
                             ..
                         } = &c
                             && !crate::commands::end_grace(
                                 &layer,
                                 &meta,
                                 location.as_deref(),
-                                *yes,
+                                yes.then_some(*until),
                                 io.out,
                             )?
                         {

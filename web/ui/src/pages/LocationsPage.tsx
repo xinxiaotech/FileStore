@@ -418,7 +418,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         waiting={waiting.data?.locations}
         onDropWaiting={setDropping}
       />
-      {deletingNow?.pendingDelete && <DeleteNow location={deletingNow.name} count={deletingNow.pendingDelete.count} onClose={() => setDeletingNow(undefined)} />}
+      {deletingNow?.pendingDelete && <DeleteNow location={deletingNow.name} count={deletingNow.pendingDelete.count} until={deletingNow.pendingDelete.lastDueAt} onClose={() => setDeletingNow(undefined)} />}
       {dropping && (
         <DropWaiting
           w={dropping}

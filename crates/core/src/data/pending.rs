@@ -9,6 +9,10 @@ use super::replica_stream::id_at;
 use super::{DataError, DataLayer, ts};
 use crate::storage::LocationId;
 
+/// 恢复保护期间要“现在就删”时的回答。
+pub const NOTHING_DELETED_WHILE_HELD: &str =
+    "恢复保护期间不删除任何文件：检查做完、保护解除之后再删";
+
 /// 一个存储位置上等着删除的文件。进行中的写入和复制的登记不算：它们做成了就是副本，不会删。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingDeletes {
@@ -57,13 +61,17 @@ impl DataLayer {
     }
 
     /// 取消宽限期：把等着删除的都改成现在到期，返回改了几条，之后的一次回收就会删掉它们。正在读
-    /// 它们的程序会读到错误。`only`：只改这个存储位置上的。进行中的写入和复制的登记不动；读不到的
-    /// 存储位置上的也不动，删不了。恢复保护期间一个文件也不能删，拒绝。
-    pub fn end_grace_now(&self, only: Option<LocationId>) -> Result<usize, DataError> {
+    /// 它们的程序会读到错误。`only`：只改这个存储位置上的。`until`：只改到期不晚于这个时间（毫秒）
+    /// 的，也就是调用方列出来过的那些（给列出时最晚的 [`PendingDeletes::last_due_ms`]），之后才删掉的
+    /// 照常留够宽限期；不给就是现在等着的全部。进行中的写入和复制的登记不动；读不到的存储位置上的也
+    /// 不动，删不了。恢复保护期间一个文件也不能删，拒绝。
+    pub fn end_grace_now(
+        &self,
+        only: Option<LocationId>,
+        until: Option<u64>,
+    ) -> Result<usize, DataError> {
         if self.recovery_hold()?.is_some() {
-            return Err(DataError::Invalid(
-                "恢复保护期间不删除任何文件：检查做完、保护解除之后再删".into(),
-            ));
+            return Err(DataError::Invalid(NOTHING_DELETED_WHILE_HELD.into()));
         }
         let absent = self.absent_locations();
         if only.is_some_and(|l| absent.contains(&l)) {
@@ -72,6 +80,7 @@ impl DataLayer {
             ));
         }
         let now = ts(self.clock.now());
+        let until = until.map_or(i64::MAX, |t| i64::try_from(t).unwrap_or(i64::MAX));
         let at: Vec<LocationId> = match only {
             Some(l) => vec![l],
             None => self
@@ -88,8 +97,8 @@ impl DataLayer {
             for l in at {
                 changed += tx.execute(
                     "UPDATE gc_queue SET due_at=?2
-                     WHERE location_id=?1 AND lease=0 AND claimed=0 AND due_at > ?2",
-                    params![l.0.as_slice(), now],
+                     WHERE location_id=?1 AND lease=0 AND claimed=0 AND due_at > ?2 AND due_at <= ?3",
+                    params![l.0.as_slice(), now, until],
                 )?;
             }
             tx.commit()?;
@@ -124,12 +133,16 @@ mod tests {
         assert_eq!(p.first_due_ms, p.last_due_ms);
         assert_eq!(m.layer.reclaim().unwrap(), 0, "宽限期还没有过");
         // 只要一个存储位置现在就删。
-        assert_eq!(m.layer.end_grace_now(Some(lid(0))).unwrap(), 1);
+        assert_eq!(m.layer.end_grace_now(Some(lid(0)), None).unwrap(), 1);
         assert_eq!(m.layer.reclaim().unwrap(), 1);
         assert_eq!(m.controls[0].object_count(), 0);
         assert_eq!(m.controls[1].object_count(), 1);
-        assert_eq!(m.layer.end_grace_now(None).unwrap(), 1);
-        assert_eq!(m.layer.end_grace_now(None).unwrap(), 0, "没有还要等的了");
+        assert_eq!(m.layer.end_grace_now(None, None).unwrap(), 1);
+        assert_eq!(
+            m.layer.end_grace_now(None, None).unwrap(),
+            0,
+            "没有还要等的了"
+        );
         assert_eq!(m.layer.reclaim().unwrap(), 1);
         assert!(m.layer.pending_deletes().unwrap().is_empty());
         m.check_consistent().unwrap();
@@ -145,7 +158,7 @@ mod tests {
         m.controls[1].wait_held(1);
         assert_eq!(m.layer.pending_delete_count().unwrap(), 1);
         assert!(m.layer.pending_deletes().unwrap().is_empty());
-        assert_eq!(m.layer.end_grace_now(None).unwrap(), 0);
+        assert_eq!(m.layer.end_grace_now(None, None).unwrap(), 0);
         assert_eq!(m.layer.reclaim().unwrap(), 0);
         m.controls[1].release(Op::Put);
         m.layer.wait_background_writes();
@@ -158,10 +171,31 @@ mod tests {
         let m = Multi::new(2, copies(2));
         write_and_delete(&m);
         m.edit_location(1, |l| l.observed = crate::placement::ObservedState::Offline);
-        assert!(m.layer.end_grace_now(Some(lid(1))).is_err());
-        assert_eq!(m.layer.end_grace_now(None).unwrap(), 1);
+        assert!(m.layer.end_grace_now(Some(lid(1)), None).is_err());
+        assert_eq!(m.layer.end_grace_now(None, None).unwrap(), 1);
         m.clock.advance(Duration::from_secs(1));
         let pending = m.layer.pending_deletes().unwrap();
         assert!(pending[&lid(0)].first_due_ms < pending[&lid(1)].first_due_ms);
+    }
+
+    /// 看过列出的再确认：这期间才删掉的不在列出的里面，照常留够宽限期。
+    #[test]
+    fn only_what_was_listed_is_hurried() {
+        let m = Multi::new(1, copies(1));
+        write_and_delete(&m);
+        let listed = m.layer.pending_deletes().unwrap()[&lid(0)];
+        m.clock.advance(Duration::from_secs(1));
+        write_and_delete(&m);
+        let until = Some(listed.last_due_ms);
+        assert_eq!(m.layer.end_grace_now(None, until).unwrap(), 1);
+        assert_eq!(m.layer.reclaim().unwrap(), 1);
+        let left = m.layer.pending_deletes().unwrap()[&lid(0)];
+        assert_eq!(left.count, 1);
+        assert!(left.first_due_ms > listed.last_due_ms);
+        assert_eq!(m.layer.end_grace_now(Some(lid(0)), until).unwrap(), 0);
+        assert_eq!(m.controls[0].object_count(), 1);
+        m.layer.end_grace_now(None, None).unwrap();
+        assert_eq!(m.layer.reclaim().unwrap(), 1);
+        m.check_consistent().unwrap();
     }
 }
