@@ -7,6 +7,7 @@
 mod backlog;
 mod cache;
 mod check;
+mod codec;
 mod compact;
 mod confirm;
 mod error;
@@ -22,6 +23,7 @@ pub(crate) mod replica_stream;
 mod resolve;
 mod scratch;
 mod survey;
+mod undecodable;
 mod unreadable;
 mod verify;
 mod waits;
@@ -50,6 +52,7 @@ use crate::util::random16;
 
 pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
+pub use codec::Codec;
 pub use compact::{CompactOutcome, CompactReport};
 pub use error::DataError;
 use extents::{Bytes, Extents};
@@ -67,6 +70,7 @@ pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport
 use resolve::{SliceSpan, resolve};
 pub use survey::{DrainBlockers, DrainWaits, Survey};
 pub(crate) use survey::{occupancies, overview};
+pub use undecodable::{Undecodable, undecodable_count};
 pub use unreadable::Unconfirmed;
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
@@ -147,6 +151,11 @@ impl Default for Options {
 const FLUSH_THREADS: usize = 4;
 const FLUSH_THREADS_MAX: usize = 64;
 const FLUSH_STALL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// 刷出全部时两次看进展之间最多算过了这么久，见 [`DataLayer::flush_all`]。
+const FLUSH_LOOK_MAX: Duration = Duration::from_millis(20);
+
+/// 这么大的几段才同时压：小的起线程不值得。
+const PACK_TOGETHER_FROM: usize = 1 << 20;
 
 /// 测试挂钩的类型。
 #[cfg(test)]
@@ -191,6 +200,8 @@ pub struct DataLayer {
     flush_progress: AtomicU64,
     /// 刷出全部时多久没有进展就加一个线程，平时是 [`FLUSH_STALL`]。
     pub(crate) flush_stall: Duration,
+    /// 正在帮忙压缩的线程数（见 [`DataLayer::pack`]）。
+    packing: Mutex<usize>,
     /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
     dirty_total: Mutex<u64>,
     dirty_drained: std::sync::Condvar,
@@ -201,6 +212,8 @@ pub struct DataLayer {
     pub(crate) verified: confirm::Verified,
     /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
     pub(crate) unreadable: Mutex<unreadable::Unreadable>,
+    /// 发现的解不开的 object（见 `undecodable` 模块）。
+    undecodable: Mutex<undecodable::Noted>,
     /// 已经看过、现在淘汰不了的缓存副本（见 `backlog` 模块）。
     backlog: Arc<Mutex<backlog::Backlog>>,
     /// 最近读过的 object 的内容，只给用户的读取用。
@@ -261,11 +274,13 @@ impl DataLayer {
             blobs: Mutex::default(),
             flush_progress: AtomicU64::new(0),
             flush_stall: FLUSH_STALL,
+            packing: Mutex::new(0),
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
             verified: confirm::Verified::default(),
             unreadable: Mutex::default(),
+            undecodable: Mutex::default(),
             backlog: Arc::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
@@ -424,19 +439,24 @@ impl DataLayer {
                 // 一个线程也起不来：就在这里做。
                 return work();
             }
+            // 多久没有进展，按看的次数累计：机器忙得连这个线程都轮不上、或者整台机器停了一会儿时，别的
+            // 线程多半也没轮上，那段时间不算存储位置没有回应。
+            let mut idle = Duration::ZERO;
             let mut seen = (self.flush_progress(), Instant::now());
             while !threads.iter().all(|t| t.is_finished()) {
                 std::thread::sleep(Duration::from_millis(2));
-                let now = self.flush_progress();
-                if now != seen.0 {
-                    seen = (now, Instant::now());
-                } else if seen.1.elapsed() >= self.flush_stall
+                let now = (self.flush_progress(), Instant::now());
+                idle += (now.1 - seen.1).min(FLUSH_LOOK_MAX);
+                if now.0 != seen.0 {
+                    idle = Duration::ZERO;
+                } else if idle >= self.flush_stall
                     && waiting() > 0
                     && threads.len() < FLUSH_THREADS_MAX
                 {
                     threads.extend(start());
-                    seen.1 = Instant::now();
+                    idle = Duration::ZERO;
                 }
+                seen = now;
             }
         });
         failed.into_inner()
@@ -533,6 +553,10 @@ impl DataLayer {
             let mut st = blob.state.lock().unwrap();
             if st.deleted {
                 return Err(DataError::BlobNotFound);
+            }
+            // 没有内容的写什么也不改，长度也不变。
+            if data.is_empty() {
+                return Ok(());
             }
             st.dirty.write(offset, data);
             st.length = st.length.max(offset + data.len() as u64);
@@ -798,7 +822,7 @@ impl DataLayer {
                 // 刷出之后 slice 堆积的 tile 马上整理（这是刷出串行位置里的同步整理）；
                 // 整理失败不影响这次刷出，留给之后的维护。
                 for tile in touched {
-                    let _ = self.compact_tile(id, tile, false);
+                    let _ = self.compact_after_flush(id, tile);
                 }
                 Ok(extra.is_some())
             }
@@ -831,10 +855,8 @@ impl DataLayer {
         for (start, data) in taken.iter_shared() {
             chunks.extend(self.split(start, &data));
         }
-        let mut uploaded = Vec::new();
-        for (start, chunk) in &chunks {
-            uploaded.push(self.upload(id, *start, chunk, Purpose::Write)?);
-        }
+        let compress = self.compressing()?;
+        let mut uploaded = self.upload_all(id, &chunks, compress, Purpose::Write)?;
         loop {
             let short = match self.commit_flush(id, &uploaded, length, extra)? {
                 Ok(touched) => return Ok(touched),
@@ -844,7 +866,8 @@ impl DataLayer {
             // 不会再被选中（见 `register_writes`），所以重写的次数不超过存储位置的个数。
             for i in short {
                 let (start, chunk) = &chunks[i];
-                uploaded[i] = self.upload(id, *start, chunk, Purpose::Write)?;
+                let packed = self.pack(&[chunk], compress).remove(0);
+                uploaded[i] = self.upload(id, *start, packed, Purpose::Write)?;
             }
         }
     }
@@ -1173,6 +1196,68 @@ impl DataLayer {
         })
     }
 
+    /// 压缩的总开关现在开着没有。
+    fn compressing(&self) -> Result<bool, DataError> {
+        Ok(crate::compression::get(&self.meta)?.0)
+    }
+
+    /// 把几段内容（和各自在 blob 里的起点）编码、写成 object。
+    fn upload_all(
+        &self,
+        id: BlobId,
+        chunks: &[(u64, Bytes)],
+        compress: bool,
+        purpose: Purpose,
+    ) -> Result<Vec<Uploaded>, DataError> {
+        let mut uploaded = Vec::new();
+        while let rest @ [_, ..] = &chunks[uploaded.len()..] {
+            // 一起压好的几个，一个一个写。
+            let next: Vec<&Bytes> = rest.iter().map(|(_, chunk)| chunk).collect();
+            for (packed, (start, _)) in self.pack(&next, compress).into_iter().zip(rest) {
+                uploaded.push(self.upload(id, *start, packed, purpose)?);
+            }
+        }
+        Ok(uploaded)
+    }
+
+    /// 把开头的几段编码成要存的样子（`compress`：先试着压），至少一段，返回做好的。大的几段用空着的核同时压：一个写者
+    /// 写压得动的大文件时，压缩比盘慢。
+    ///
+    /// 做好了、还没写下的占着内存，所以一次只做一起压的那几段，帮忙的线程所有刷出共用、不多于核数。
+    fn pack(&self, chunks: &[&Bytes], compress: bool) -> Vec<Packed> {
+        let pack = |chunk: &Bytes| match compress.then(|| codec::compress(chunk)).flatten() {
+            Some(packed) => Packed {
+                size: chunk.len() as u64,
+                data: packed.into(),
+                codec: Codec::Zstd,
+                incompressible: false,
+            },
+            None => Packed {
+                size: chunk.len() as u64,
+                data: chunk.clone(),
+                codec: Codec::None,
+                incompressible: compress,
+            },
+        };
+        let (first, rest) = chunks.split_first().expect("至少一段");
+        let large = |c: &&&Bytes| c.len() >= PACK_TOGETHER_FROM;
+        let more = match compress && first.len() >= PACK_TOGETHER_FROM {
+            true => rest.iter().take_while(large).count(),
+            false => 0,
+        };
+        let helpers = Helpers::take(&self.packing, more);
+        std::thread::scope(|s| {
+            let start = |c| std::thread::Builder::new().spawn_scoped(s, move || pack(c));
+            let others: Vec<_> = rest[..helpers.count]
+                .iter()
+                .map_while(|c| start(*c).ok())
+                .collect();
+            let mut out = vec![pack(first)];
+            out.extend(others.into_iter().map(|h| h.join().expect("压缩中途崩溃")));
+            out
+        })
+    }
+
     /// 生成 object id，按策略挑出要写的副本，对每个目标先登记、再写入。
     ///
     /// 同时发起写缓存要求的全部副本和写策略给出份数的持久副本，写成的副本按计数键算达到
@@ -1186,11 +1271,18 @@ impl DataLayer {
         &self,
         blob: BlobId,
         blob_offset: u64,
-        data: &Bytes,
+        Packed {
+            data,
+            codec,
+            size,
+            incompressible,
+        }: Packed,
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
+        let data = &data;
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
+        // 放不放得下看存下的大小。
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
         let min = &policy.min_copies;
         let need = min.required();
@@ -1242,7 +1334,10 @@ impl DataLayer {
         // 中途出错返回时它被丢弃，这个 object 的写随之作废（见 `Uploaded` 的 `Drop`）。
         let uploaded = Uploaded {
             blob_offset,
-            len: data.len() as u64,
+            len: size,
+            stored_size: data.len() as u64,
+            codec,
+            incompressible,
             object_id,
             checksum: crc32fast::hash(data),
             min: min.clone(),
@@ -1498,7 +1593,7 @@ impl DataLayer {
         let last_tile = (end - 1) / self.tile_size;
         self.meta.with(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
+                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
                  FROM slice s JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
                    AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
@@ -1520,12 +1615,14 @@ impl DataLayer {
                         r.get::<_, Vec<u8>>(4)?,
                         r.get::<_, u32>(5)?,
                         r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Codec>(8)?,
                     ))
                 },
             )?;
             let mut out = Vec::new();
             for row in rows {
-                let (bo, len, oo, seq, oid, checksum, stored) = row?;
+                let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
                 out.push(SliceRow {
                     blob_offset: bo as u64,
                     length: len as u64,
@@ -1534,6 +1631,8 @@ impl DataLayer {
                     object_id: ObjectId(to16(oid)?),
                     checksum,
                     stored_size: stored as u64,
+size: size as u64,
+codec,
                     locations: Vec::new(),
                     quarantined: BTreeSet::new(),
                 });
@@ -1545,20 +1644,26 @@ impl DataLayer {
         })
     }
 
-    /// 从某个副本取整个 object 并校验，不经过内存缓存（读 blob 用 [`Self::object_content`]）。
+    /// 从某个副本取整个 object，校验并解开，不经过内存缓存（读 blob 用 [`Self::object_content`]）。
     ///
     /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
     /// object 搬到了别处并删掉了旧副本。在线的存储位置排在前面。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
-        self.fetch_replica(
+        let stored = self.fetch_replica(
             s.object_id,
             s.stored_size,
             s.checksum,
             s.locations.clone(),
             ReadFor::Content,
-        )
+        )?;
+        // 存下的字节核对过了，解不开的话换一份副本也一样，不算哪份副本坏了。
+        codec::decode(stored, &s.codec, s.size).map_err(|why| {
+            self.note_decoding(s.object_id, Some(&why));
+            DataError::Undecodable(s.object_id, why)
+        })
     }
 
+    /// 取一份通过核对的副本存下的字节，不解开。
     fn fetch_replica(
         &self,
         object_id: ObjectId,
@@ -1671,10 +1776,49 @@ pub(crate) enum Purpose {
     Compact,
 }
 
+/// 一段内容编码成要存的样子；`size` 是内容的大小。
+struct Packed {
+    data: Bytes,
+    codec: Codec,
+    size: u64,
+    /// 试过压缩，压不动（或者太小不值得）。
+    incompressible: bool,
+}
+
+/// 帮忙压缩的几个名额，丢弃时还回去。
+struct Helpers<'a> {
+    busy: &'a Mutex<usize>,
+    count: usize,
+}
+
+impl<'a> Helpers<'a> {
+    /// 最多要 `want` 个，没有空着的就少给。
+    fn take(busy: &'a Mutex<usize>, want: usize) -> Self {
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cores =
+            *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+        let mut now = busy.lock().unwrap();
+        let count = want.min((cores - 1).saturating_sub(*now));
+        *now += count;
+        drop(now);
+        Self { busy, count }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        *self.busy.lock().unwrap() -= self.count;
+    }
+}
+
 /// 一个刚写好、等着提交的 object。
 struct Uploaded {
     blob_offset: u64,
+    /// 内容的大小；存下的（压缩过的）是 `stored_size`，`checksum` 是存下的字节的。
     len: u64,
+    stored_size: u64,
+    codec: Codec,
+    incompressible: bool,
     object_id: ObjectId,
     checksum: u32,
     /// 写入时的保底份数和存储位置视图：看剩下的副本够不够。
@@ -1768,6 +1912,9 @@ pub(crate) struct SliceRow {
     object_id: ObjectId,
     checksum: u32,
     stored_size: u64,
+    /// 解开之后的大小。
+    size: u64,
+    codec: Codec,
     /// 取 slice 列表的同一时刻记下的副本所在的存储位置。读者之后用它读 object，不再查询副本表：
     /// object 被整理替换之后副本记录会立刻删除，但物理文件在宽限期内仍然在。
     /// 被隔离的副本不在其中：读取不用它们。
@@ -1828,9 +1975,16 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
         }
     }
     tx.execute(
-        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-         VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
-        params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
+        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes, incompressible)
+         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?2, ?6)",
+        params![
+            u.object_id.0.as_slice(),
+            u.len as i64,
+            u.stored_size as i64,
+            u.checksum,
+            u.codec.name(),
+            u.incompressible
+        ],
     )?;
     for w in written {
         tx.execute(
@@ -1892,7 +2046,7 @@ fn recompute_live_bytes(
 /// 一个 tile 里的全部 slice，连同所属 object 的校验信息。
 fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<SliceRow>, DataError> {
     let mut stmt = c.prepare(
-        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
+        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
          FROM slice s JOIN object o ON o.object_id = s.object_id
          WHERE s.blob_id=?1 AND s.tile_idx=?2",
     )?;
@@ -1905,11 +2059,13 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             r.get::<_, Vec<u8>>(4)?,
             r.get::<_, u32>(5)?,
             r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, Codec>(8)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (bo, len, oo, seq, oid, checksum, stored) = row?;
+        let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
         out.push(SliceRow {
             blob_offset: bo as u64,
             length: len as u64,
@@ -1918,6 +2074,8 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             object_id: ObjectId(to16(oid)?),
             checksum,
             stored_size: stored as u64,
+            size: size as u64,
+            codec,
             locations: Vec::new(),
             quarantined: BTreeSet::new(),
         });

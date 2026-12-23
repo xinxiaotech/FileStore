@@ -715,6 +715,30 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        // 压缩的总开关：查看（GET）或设置（POST，`state` 是 on 或 off；或 `builtin=1` 改回内置默认）。
+        "/api/fs/compression" => {
+            use filestore_core::compression;
+            if req.method == "POST" {
+                let on = match flag(req, "builtin")? {
+                    true => None,
+                    false => match param(req, "state")? {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => return Err(bad("state 只能是 on 或 off")),
+                    },
+                };
+                compression::set(&svc.meta, on).map_err(fs_err)?;
+            }
+            let (on, own) = compression::get(&svc.meta).map_err(fs_err)?;
+            Ok(Response::json(
+                200,
+                json::object(&[
+                    ("on", on.to_string()),
+                    ("set", own.to_string()),
+                    ("builtin", compression::BUILTIN.to_string()),
+                ]),
+            ))
+        }
         "/api/fs/confirm-window" => confirm_api::window(svc, req),
         "/api/waiting" => confirm_api::waiting(svc, req),
         "/api/waiting/drop" => confirm_api::drop_waiting(svc, req),
@@ -1000,6 +1024,13 @@ fn status(svc: &Services) -> Response {
                 "quarantined_count",
                 svc.layer.quarantined_count().unwrap_or(0).to_string(),
             ),
+            // 现在记着的、副本完好却解不开的 object 数（读取或检查发现过的）。
+            (
+                "undecodable_object_count",
+                filestore_core::data::undecodable_count(&svc.meta)
+                    .unwrap_or(0)
+                    .to_string(),
+            ),
             (
                 "last_check",
                 tasks_api::last_check_json(svc).unwrap_or_else(|_| "null".into()),
@@ -1214,6 +1245,8 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             ("counted_at", survey.at_ms.to_string()),
             ("replica_count", occ.replica_count.to_string()),
             ("replica_bytes", occ.replica_bytes.to_string()),
+            // 这些副本解开之后多大：减去 replica_bytes 是压缩省下的。
+            ("content_bytes", occ.content_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),
             ("only_copy_bytes", occ.only_copy_bytes.to_string()),
             ("pending_delete_count", occ.pending_delete_count.to_string()),

@@ -73,7 +73,14 @@ fn main() {
         let (meta, layer) = setup(&root, copies, 64 << 20, Options::default());
         let blob = layer.create().unwrap();
         let total: u64 = 256 << 20;
-        let chunk = vec![0xA5u8; 1 << 20];
+        // 看着随机的内容：压缩不了，量到的才是盘。
+        let mut x = 1u64;
+        let chunk: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                (x >> 56) as u8
+            })
+            .collect();
         let t = Instant::now();
         for i in 0..(total >> 20) {
             layer.write_at(blob, i << 20, &chunk).unwrap();

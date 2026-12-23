@@ -53,6 +53,8 @@ export interface ApiLocation {
   countedAt: number
   replicaCount: number
   replicaBytes: number
+  /** 这些副本压缩之前多大。 */
+  contentBytes: number
   onlyCopyCount: number
   onlyCopyBytes: number
   pendingDeleteCount: number
@@ -161,6 +163,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     countedAt: l.countedAt,
     objectCount: l.replicaCount,
     bytes: l.replicaBytes,
+    contentBytes: l.contentBytes,
     uniqueBytes: l.onlyCopyBytes,
     quarantinedCount: l.quarantinedCount,
     fallbackReplicaCount: l.fallbackReplicaCount,

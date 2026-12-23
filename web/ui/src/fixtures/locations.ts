@@ -64,6 +64,7 @@ export const ssd: LocationInfo = {
   writeCacheOf: ['第 4 条绑定（用途=录制）'],
   objectCount: 18_286,
   bytes: 125 * GiB,
+  contentBytes: 141 * GiB,
   // 写缓存里还没有持久副本的 1.8 GiB（受保护的缓存副本，算唯一副本）。
   uniqueBytes: 1.8 * GiB,
   uniqueFileCount: 4,

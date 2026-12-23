@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use super::repair::{Found, Scope};
+use super::undecodable::{Decoded, Undecodable};
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, to16, ts};
 use crate::placement::ObservedState;
@@ -32,6 +33,8 @@ pub struct CheckReport {
     pub unreachable: usize,
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object：数据已经丢失。
     pub lost: Vec<ObjectId>,
+    /// 存下的字节完好、却解不开的 object 和原因：每份副本都一样，不是副本坏了，不隔离。
+    pub undecodable: Vec<Undecodable>,
     /// 修复时隔离的副本数。
     pub repaired: usize,
     /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
@@ -176,12 +179,41 @@ impl DataLayer {
         size: u64,
         checksum: u32,
     ) -> (ReplicaCheck, bool) {
+        self.read_replica(object, loc, size, checksum, &mut |_| {})
+    }
+
+    /// 同 [`DataLayer::check_replica`]，通过时把读出的字节交给 `decoded`：同一次检查里第一次读到这个
+    /// object 就解一遍。
+    pub(super) fn check_replica_decoding(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+        decoded: &mut Decoded,
+    ) -> ReplicaCheck {
+        let mut decode = |stored| decoded.check(self, object, stored);
+        self.read_replica(object, loc, size, checksum, &mut decode)
+            .0
+    }
+
+    fn read_replica(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+        intact: &mut dyn FnMut(Vec<u8>),
+    ) -> (ReplicaCheck, bool) {
         let Some(store) = self.store(loc) else {
             return (ReplicaCheck::Unreachable, false);
         };
         let mut its_own = true;
         let result = match store.get_from_device(object) {
-            Ok(data) if is_intact(&data, size, checksum) => ReplicaCheck::Ok,
+            Ok(data) if is_intact(&data, size, checksum) => {
+                intact(data);
+                ReplicaCheck::Ok
+            }
             Ok(_) => ReplicaCheck::Corrupt,
             Err(StorageError::NotFound) => ReplicaCheck::Missing,
             Err(e) => {
@@ -299,8 +331,15 @@ impl DataLayer {
             })
             .collect();
         // 进度从已经核对过的份数往下数。
-        let cancelled = !self.read_rows(rows, &mut found, earlier, total, progress);
-        let mut report = self.conclude(found, Scope::All { started_ms }, cancelled, progress)?;
+        let mut decoded = Decoded::default();
+        let cancelled = !self.read_rows(rows, &mut found, &mut decoded, earlier, total, progress);
+        let mut report = self.conclude(
+            found,
+            decoded,
+            Scope::All { started_ms },
+            cancelled,
+            progress,
+        )?;
         report.earlier = earlier;
         Ok(report)
     }
@@ -530,8 +569,9 @@ impl DataLayer {
     ) -> Result<CheckReport, DataError> {
         let mut found = Vec::with_capacity(rows.len());
         let total = rows.len();
-        let cancelled = !self.read_rows(rows, &mut found, 0, total, progress);
-        self.conclude(found, scope, cancelled, progress)
+        let mut decoded = Decoded::default();
+        let cancelled = !self.read_rows(rows, &mut found, &mut decoded, 0, total, progress);
+        self.conclude(found, decoded, scope, cancelled, progress)
     }
 
     /// 同 [`DataLayer::check_rows`]（只看了一部分），读完之后再读一遍有丢失或损坏的副本的
@@ -542,9 +582,10 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         let mut found = Vec::with_capacity(rows.len());
+        let mut decoded = Decoded::default();
         let first = rows.len();
-        if !self.read_rows(rows, &mut found, 0, first, progress) {
-            return self.conclude(found, Scope::Part, true, progress);
+        if !self.read_rows(rows, &mut found, &mut decoded, 0, first, progress) {
+            return self.conclude(found, decoded, Scope::Part, true, progress);
         }
         let bad: BTreeSet<ObjectId> = found
             .iter()
@@ -560,11 +601,11 @@ impl DataLayer {
                 .filter(|r| !r.4 && !read.contains(&(r.0, r.1)))
                 .collect();
             let total = first + more.len();
-            if !self.read_rows(more, &mut found, first, total, progress) {
-                return self.conclude(found, Scope::Part, true, progress);
+            if !self.read_rows(more, &mut found, &mut decoded, first, total, progress) {
+                return self.conclude(found, decoded, Scope::Part, true, progress);
             }
         }
-        self.conclude(found, Scope::Part, false, progress)
+        self.conclude(found, decoded, Scope::Part, false, progress)
     }
 
     /// 读出这些副本，结论记进 `found`；每读一份之前调用 `progress(done + 已读, total)`。
@@ -573,6 +614,7 @@ impl DataLayer {
         &self,
         rows: Vec<Row>,
         found: &mut Vec<Found>,
+        decoded: &mut Decoded,
         done: usize,
         total: usize,
         progress: &mut dyn FnMut(usize, usize) -> bool,
@@ -587,7 +629,7 @@ impl DataLayer {
             let result = if self.store(loc).is_none() {
                 ReplicaCheck::Unreachable
             } else {
-                self.check_replica(object, loc, size, checksum)
+                self.check_replica_decoding(object, loc, size, checksum, decoded)
             };
             found.push(Found {
                 object,
@@ -606,12 +648,14 @@ impl DataLayer {
     fn conclude(
         &self,
         mut found: Vec<Found>,
+        decoded: Decoded,
         scope: Scope,
         cancelled: bool,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
         let mut report = CheckReport {
             cancelled,
+            undecodable: decoded.bad,
             ..Default::default()
         };
         let mut moved = BTreeSet::new();

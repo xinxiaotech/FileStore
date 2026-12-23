@@ -10,6 +10,8 @@ pub enum DataError {
     ObjectUnavailable(ObjectId),
     /// 读到的 object 校验和或大小不对。
     Corrupt(ObjectId),
+    /// object 存下的字节核对过是对的，却解不开（第二项是原因）：每份副本都一样，不是哪份副本坏了。
+    Undecodable(ObjectId, String),
     /// 提交时发现 object 在待删除表里的登记已失效，这次刷出放弃，缓冲保留，可以重试。
     RegistrationLost,
     /// 没有可写的存储位置，或所有存储位置都写入失败。
@@ -41,6 +43,10 @@ impl fmt::Display for DataError {
             Self::BlobNotFound => write!(f, "blob 不存在"),
             Self::ObjectUnavailable(id) => write!(f, "object {id} 没有可用的副本"),
             Self::Corrupt(id) => write!(f, "object {id} 校验失败"),
+            Self::Undecodable(id, why) => write!(
+                f,
+                "object {id} 存下的内容没有损坏，但解不开：{why}。每份副本都一样，不是存储位置的问题"
+            ),
             Self::RegistrationLost => write!(f, "待删除表里的登记已失效"),
             Self::Storage(e) => write!(f, "存储层错误：{e}"),
             Self::Meta(m) => write!(f, "元数据库错误：{m}"),

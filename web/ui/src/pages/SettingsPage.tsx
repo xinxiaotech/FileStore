@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { errorText } from '../api'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
-import { backupMetadata, getSnapshots, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
+import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
 import { getConfirmWindow, setConfirmWindow } from '../api/waiting'
 import { dbCheckText } from '../api/status'
@@ -57,12 +57,14 @@ export function SettingsPage() {
       .finally(() => setBusy(false))
   }
 
-  // 文件系统级设置里保留空间和确认有效期接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
+  // 文件系统级设置里保留空间、确认有效期和压缩接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
   const fsReserve = useLoad(getFsReserve, [])
   const confirmWindow = useLoad(getConfirmWindow, [])
-  const saved: SettingsDefaults | undefined = fsReserve.data && confirmWindow.data && {
+  const compression = useLoad(getCompression, [])
+  const saved: SettingsDefaults | undefined = fsReserve.data && confirmWindow.data && compression.data && {
     reserve: fsReserve.data.setting && toReserve(fsReserve.data.setting),
     confirmWindow: toDuration(confirmWindow.data.ms),
+    compression: compression.data.on,
   }
   // 正在改的文件系统级设置；没改过时跟着保存着的值。
   const [editing, setEditing] = useState<SettingsDefaults>()
@@ -82,8 +84,12 @@ export function SettingsPage() {
         await setConfirmWindow(ms)
         done.push(ms === 0 ? '删副本前每次都重读别的副本核对。' : `删副本前，最近 ${durationText(w)}内核对过的不再重读。`)
       }
+      if (defaults.compression !== saved.compression) {
+        await setCompression(defaults.compression)
+        done.push(defaults.compression ? '以后写入的数据先试着压缩。' : '以后写入的数据不压缩，已经压缩的照样读得出来。')
+      }
       if (done.length > 0) notify('ok', done.join(''))
-      await Promise.all([fsReserve.reload(), confirmWindow.reload()])
+      await Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
       setEditing(undefined)
       reload()
     } catch (e) {
@@ -126,7 +132,7 @@ export function SettingsPage() {
     snapshot: snapshots.data ? snapshots.data.info : snapshots.error ? { error: snapshots.error } : undefined,
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
     defaults: saved,
-    defaultsError: fsReserve.error ?? confirmWindow.error,
+    defaultsError: fsReserve.error ?? confirmWindow.error ?? compression.error,
     builtinReserve: fsReserve.data && toReserve(fsReserve.data.builtin),
   }
 

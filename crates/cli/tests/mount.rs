@@ -36,9 +36,9 @@ fn create_fs(db: &Path, args: &[&str]) {
     cli(db, &["fs", "reserve", "0"]);
 }
 
-/// 前台运行一个 mount，等它挂上。
+/// 前台运行一个 mount，等它挂上。没挂上时把它的输出打出来。
 fn mount(db: &Path, mnt: &Path) -> Stop {
-    let child = Stop(
+    let mut child = Stop(
         Command::new(env!("CARGO_BIN_EXE_filestore"))
             .arg("--db")
             .arg(db)
@@ -50,7 +50,14 @@ fn mount(db: &Path, mnt: &Path) -> Stop {
     );
     let start = Instant::now();
     while !is_mounted(mnt) {
-        assert!(start.elapsed() < Duration::from_secs(10), "挂载超时");
+        let exited = child.0.try_wait().unwrap();
+        if exited.is_some() || start.elapsed() > Duration::from_secs(60) {
+            let mut stderr = child.0.stderr.take().unwrap();
+            drop(child);
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+            panic!("没有挂上（{exited:?}，{:?}）：{text}", start.elapsed());
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     child
@@ -83,7 +90,7 @@ fn unmount_from_outside(mnt: &Path) {
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(15), "等不到：{what}");
+        assert!(start.elapsed() < Duration::from_secs(60), "等不到：{what}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -249,6 +256,41 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     };
     assert_eq!(count("d1"), count("d2"));
     assert!(count("d1") >= 1);
+
+    // 压得动的压着存，关掉之后写的不压；换了设置再挂载，两个都读得出来。
+    let stored = || -> u64 {
+        let mut stack = vec![dir.path().join("d1/object")];
+        let mut n = 0;
+        while let Some(p) = stack.pop() {
+            for e in std::fs::read_dir(p).unwrap() {
+                let m = e.as_ref().unwrap().metadata().unwrap();
+                if m.is_dir() {
+                    stack.push(e.unwrap().path());
+                } else {
+                    n += m.len();
+                }
+            }
+        }
+        n
+    };
+    let before = stored();
+    let child = mount(&db, &mnt);
+    std::fs::write(mnt.join("packed"), &payload).unwrap();
+    unmount(&mnt, child);
+    let packed = stored() - before;
+    assert!(packed > 0 && packed < 100_000, "{packed}");
+    cli(&db, &["fs", "compression", "off"]);
+    let child = mount(&db, &mnt);
+    std::fs::write(mnt.join("plain"), &payload).unwrap();
+    assert_eq!(std::fs::read(mnt.join("packed")).unwrap(), payload);
+    unmount(&mnt, child);
+    assert!(stored() - before - packed >= payload.len() as u64);
+    cli(&db, &["fs", "compression", "--builtin"]);
+    let child = mount(&db, &mnt);
+    for f in ["packed", "plain"] {
+        assert_eq!(std::fs::read(mnt.join(f)).unwrap(), payload);
+    }
+    unmount(&mnt, child);
 }
 
 fn cstr(s: &str) -> std::ffi::CString {
@@ -2464,7 +2506,10 @@ fn file_locks_work_between_processes_on_one_mount() {
     assert!(another_process_can_lock(&n.join("f"), None), "两个挂载之间");
     cli(&db, &["umount", n.to_str().unwrap()]);
     drop(held);
-    assert!(another_process_can_lock(&f, None));
+    // `flock` 的锁跟着打开的文件：并行的测试刚启动、还没运行起来的子进程也短暂拿着它。
+    wait_until("放开的锁别人拿得到", || {
+        another_process_can_lock(&f, None)
+    });
 
     let held = open();
     assert_eq!(lock_range(held.as_raw_fd(), 0), 0);

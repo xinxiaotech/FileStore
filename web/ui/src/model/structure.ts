@@ -24,6 +24,9 @@ export interface BlobStructure {
   /** 格式化时定死，之后不可改。 */
   tileSize: number
   maxObjectSize: number
+  /** 用到的 object 压缩之前和存下的（一份副本）各多大。 */
+  objectBytes: number
+  storedBytes: number
   /** 达到这个数才可能触发整理。 */
   compactAt: number
   /** 按 tile 编号排列，包含没写过的格子。 */
@@ -50,7 +53,14 @@ export interface ObjectReplica {
 
 export interface ObjectInfo {
   id: string
+  /** 压缩之前的大小。 */
   size: number
+  /** 存下的大小：一份副本占的空间。 */
+  storedSize: number
+  /** 存下的字节怎么编码：none 原样，zstd 压缩过；以后可能有别的。 */
+  codec: string
+  /** 副本完好、却解不开的原因；没有发现过不给。 */
+  undecodable?: string
   /** 校验和算法，如 CRC32。每个 object 各记各的，以后换算法时旧 object 仍按旧的校验。 */
   checksumAlgo: string
   /** 仍被 slice 引用的字节数；小于 size 说明有一部分被遮住了。 */

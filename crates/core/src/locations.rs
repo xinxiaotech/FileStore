@@ -333,7 +333,9 @@ fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overview {
     pub object_count: u64,
+    /// 压缩之前的大小，和存下的（压缩之后的）大小；一个 object 只算一次，不管有几份副本。
     pub object_bytes: u64,
+    pub stored_bytes: u64,
     /// 持久副本数少于要求的 object 数（不算缓存副本）。
     pub under_replicated_count: u64,
     /// 没有任何持久副本、只在缓存里的 object 数。
@@ -537,6 +539,8 @@ pub struct Occupancy {
     pub replica_count: usize,
     /// 这些副本占的字节数。
     pub replica_bytes: u64,
+    /// 这些副本解开之后一共多大：减去 `replica_bytes` 是压缩省下的。
+    pub content_bytes: u64,
     /// 其中 object 在别处没有任何副本的数目：移除会丢失这些 object 的数据。
     pub only_copy_count: usize,
     /// 这些唯一副本占的字节数。

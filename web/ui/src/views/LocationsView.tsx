@@ -1,4 +1,4 @@
-import { countedAgo, dateTime, size, span } from '../format'
+import { countedAgo, dateTime, savedText, size, span } from '../format'
 import {
   ACTION_LABEL,
   actionsOf,
@@ -123,6 +123,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
   const ago = countedAgo(l.countedAt, now)
+  const saved = l.contentBytes != null && savedText(l.contentBytes, l.bytes)
   return (
     <div className="cols">
       <Card title={`${l.name} 的详情`} right={<ObservedChips l={l} now={now} />}>
@@ -181,7 +182,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             <div className="label">容量</div>
             <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)} · {l.objectCount.toLocaleString()} 个 object{ago && `（${ago}数的）`}
+              {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)}{saved && `（${saved}）`} · {l.objectCount.toLocaleString()} 个 object{ago && `（${ago}数的）`}
             </div>
           </div>
           {l.progress && (

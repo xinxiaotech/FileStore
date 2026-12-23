@@ -70,6 +70,8 @@ export interface VerifyRun {
   /** 接入不上的副本在哪些存储位置上。 */
   unreachableAt: string[]
   problems: VerifyProblem[]
+  /** 副本完好、却解不开的 object：所在的第一个 tile 和原因。每份副本都一样，不隔离。 */
+  undecodable: { tile: number; objectId: string; why: string }[]
   /** 核对完自动隔离的副本数。 */
   quarantined: number
 }

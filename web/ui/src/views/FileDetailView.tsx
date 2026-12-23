@@ -1,4 +1,4 @@
-import { size } from '../format'
+import { savedText, size } from '../format'
 import type { FileDetail } from '../model/files'
 import type { TileDetail } from '../model/structure'
 import type { VerifyRun } from '../model/verify'
@@ -26,10 +26,11 @@ export interface FileDetailViewProps {
 /** 单独的文件详情页：左边是放置、副本等基本信息，右边是只读的存储结构。 */
 export function FileDetailView({ detail: d, tile, onSelectTile, now, verify, colorBy, onColorBy, onVerify, onBack, onAction }: FileDetailViewProps) {
   const dir = d.path.slice(0, d.path.lastIndexOf('/')) || '/'
+  const saved = d.structure && savedText(d.structure.objectBytes, d.structure.storedBytes)
   return (
     <div className="fs">
       <p style={{ margin: '0 0 8px' }}><a href="#back" onClick={(e) => { e.preventDefault(); onBack() }}>← 返回 {dir}</a></p>
-      <PageHead title={d.name} lead={<><span className="mono">{d.path}</span> · {size(d.size)}</>}>
+      <PageHead title={d.name} lead={<><span className="mono">{d.path}</span> · {size(d.size)}{saved && ` · 每份副本占 ${size(d.structure!.storedBytes)}（${saved}）`}</>}>
         <ActionBar d={d} onAction={onAction} />
       </PageHead>
       <div className="detailcols">

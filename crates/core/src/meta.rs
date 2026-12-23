@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 23;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -48,8 +48,12 @@ CREATE TABLE IF NOT EXISTS object(
     checksum INTEGER NOT NULL,
     codec TEXT NOT NULL,
     key_id TEXT,
-    live_bytes INTEGER NOT NULL
+    live_bytes INTEGER NOT NULL,
+    incompressible INTEGER NOT NULL DEFAULT 0,
+    undecodable TEXT
 );
+CREATE INDEX IF NOT EXISTS object_undecodable ON object(object_id)
+    WHERE undecodable IS NOT NULL;
 CREATE TABLE IF NOT EXISTS replica(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
@@ -327,6 +331,22 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
         tx.execute_batch("ALTER TABLE dentry ADD COLUMN pos INTEGER NOT NULL DEFAULT 0")?;
         crate::naming::place_all(&tx)?;
     }
+    // 版本 22：object 记下试过、压不动，手动整理不再一遍遍读它。已有的都没有试过。
+    if (1..22).contains(&from)
+        && has_table(&tx, "object")?
+        && !has_column(&tx, "object", "incompressible")?
+    {
+        tx.execute_batch(
+            "ALTER TABLE object ADD COLUMN incompressible INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    // 版本 23：object 记下存下的字节完好却解不开的原因；它的索引由建表建出，所以也要在版本 12 之前。
+    if (1..23).contains(&from)
+        && has_table(&tx, "object")?
+        && !has_column(&tx, "object", "undecodable")?
+    {
+        tx.execute_batch("ALTER TABLE object ADD COLUMN undecodable TEXT")?;
+    }
     // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
     // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
     // 自动生成的副本要求；没有存过的部分不设置，用内置默认（和原来没有存过时的默认值相同）。
@@ -373,6 +393,8 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     {
         tx.execute_batch("ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1")?;
     }
+    // 版本 21：object 可以是压缩过的（`object.codec` 的新值 `zstd`）。表不变，已有的都是原样存的；加版本号
+    // 是为了让不认识它的旧程序拒绝打开，而不是把压缩过的字节当成内容。
     tx.commit()?;
     Ok(())
 }
@@ -1114,6 +1136,7 @@ mod version_tests {
                 "file_tag_by_rule",
                 "file_tag_by_value",
                 "inode_by_blob",
+                "object_undecodable",
                 "replica_quarantined",
                 "replica_verified",
                 "slice_by_object",
@@ -1733,6 +1756,35 @@ mod version_tests {
         assert!(m.read(|_| Ok(())).is_err(), "关闭之后不再另开连接");
         let wal = path.with_file_name("m.db-wal");
         assert!(!wal.exists());
+    }
+
+    /// 版本 22：已有的 object 都算没有试过压缩。
+    #[test]
+    fn objects_from_before_version_22_count_as_not_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE object(object_id BLOB PRIMARY KEY, size INTEGER NOT NULL,
+                   stored_size INTEGER NOT NULL, checksum INTEGER NOT NULL, codec TEXT NOT NULL,
+                   key_id TEXT, live_bytes INTEGER NOT NULL);
+                 INSERT INTO object VALUES(x'01', 9, 5, 7, 'zstd', NULL, 9);
+                 PRAGMA user_version=21;",
+            )
+            .unwrap();
+        let m = Meta::open(&path).unwrap();
+        let row: (i64, i64, String, i64) = m
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT size, stored_size, codec, incompressible FROM object",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(row, (9, 5, "zstd".into(), 0));
     }
 
     /// 版本 18 不改表，19 加一列：从 16、17、18 升上来的，和在没有“待启用”的程序上直接升到 19 的，

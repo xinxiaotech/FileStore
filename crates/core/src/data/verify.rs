@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::repair::{Found, Scope};
+use super::undecodable::{Decoded, Undecodable};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -115,6 +116,8 @@ pub struct VerifyReport {
     /// 接入不上的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
     pub problems: Vec<VerifyProblem>,
+    /// 副本完好、却解不开的 object：所在的第一个 tile，和原因。不隔离。
+    pub undecodable: Vec<(u64, Undecodable)>,
     /// 核对完隔离的份数。
     pub quarantined: usize,
 }
@@ -132,6 +135,8 @@ struct RunState {
     next: usize,
     /// 每份副本核对的结论（无误、丢失、损坏、接入不上）；修复之后也不改。
     results: HashMap<(ObjectId, LocationId), ReplicaCheck>,
+    /// 解过的 object，和其中解不开的。
+    decoded: Decoded,
     /// 核对完修复时隔离的副本。
     quarantined: BTreeSet<(ObjectId, LocationId)>,
     /// 所在的存储位置暂停了自动修复、没有隔离的有问题的副本。
@@ -172,12 +177,20 @@ impl VerifyRun {
         };
         let t = &self.targets[index];
         // 副本记录已经不在了（被整理换掉、被迁走、文件被删）：不属于这个 blob 了，不读。
+        let mut decoded = std::mem::take(&mut self.state.lock().unwrap().decoded);
         let result = match layer.has_replica(t.object, t.location) {
-            Ok(true) => Some(layer.check_replica(t.object, t.location, t.size, t.checksum)),
+            Ok(true) => Some(layer.check_replica_decoding(
+                t.object,
+                t.location,
+                t.size,
+                t.checksum,
+                &mut decoded,
+            )),
             Ok(false) => None,
             Err(_) => Some(ReplicaCheck::Unreachable),
         };
         let mut st = self.state.lock().unwrap();
+        st.decoded = decoded;
         if let Some(r) = result {
             st.results.insert((t.object, t.location), r);
         }
@@ -293,6 +306,7 @@ impl VerifyRuns {
                 phase: VerifyPhase::Running,
                 next: 0,
                 results: HashMap::new(),
+                decoded: Decoded::default(),
                 quarantined: BTreeSet::new(),
                 held: BTreeSet::new(),
                 refound: BTreeSet::new(),
@@ -374,15 +388,17 @@ impl VerifyRuns {
                 unreachable: 0,
                 unreachable_at: Vec::new(),
                 problems: Vec::new(),
+                undecodable: Vec::new(),
                 quarantined: 0,
             });
         };
-        let (phase, done, results, quarantined, held, refound) = {
+        let (phase, done, results, undecodable, quarantined, held, refound) = {
             let st = run.state.lock().unwrap();
             (
                 st.phase,
                 st.next,
                 st.results.clone(),
+                st.decoded.bad.clone(),
                 st.quarantined.clone(),
                 st.held.clone(),
                 st.refound.clone(),
@@ -418,12 +434,14 @@ impl VerifyRuns {
             unreachable: 0,
             unreachable_at: Vec::new(),
             problems: Vec::new(),
+            undecodable: Vec::new(),
             quarantined: quarantined.len(),
         };
         let mut seen: BTreeSet<ObjectId> = BTreeSet::new();
         let mut unreachable_at: BTreeSet<LocationId> = BTreeSet::new();
         for (tile, objects) in &visible {
             let mut states = Vec::new();
+            let mut broken = false;
             for o in objects {
                 // 现在还算数的副本加上这次隔离的，只要这次核对过的。
                 let mut list: Vec<LocationId> = replicas
@@ -445,9 +463,12 @@ impl VerifyRuns {
                 let of_object: Vec<ReplicaCheck> =
                     list.iter().map(|l| state_of(o.id, *l)).collect();
                 states.extend(&of_object);
+                let bad = undecodable.iter().find(|(b, _)| *b == o.id);
+                broken |= bad.is_some();
                 if !seen.insert(o.id) {
                     continue;
                 }
+                report.undecodable.extend(bad.map(|b| (*tile, b.clone())));
                 let verdicts: Vec<ReplicaCheck> = list
                     .iter()
                     .map(|l| {
@@ -492,7 +513,11 @@ impl VerifyRuns {
                     }
                 }
             }
-            report.tiles.push((*tile, TileCheck::of(&states)));
+            let check = match broken {
+                true => TileCheck::Problem,
+                false => TileCheck::of(&states),
+            };
+            report.tiles.push((*tile, check));
         }
         report.unreachable_at = unreachable_at.into_iter().collect();
         Ok(report)

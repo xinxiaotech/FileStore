@@ -11,6 +11,11 @@ export function size(n: number | null | undefined): string {
   return (i ? v.toFixed(1).replace(/\.0$/, '') : String(v)) + '\u00a0' + units[i]
 }
 
+/** “压缩省了 1.2 GiB”；没有省下时是 null。content、stored：压缩之前和之后的字节数。 */
+export function savedText(content: number, stored: number): string | null {
+  return content > stored ? `压缩省了 ${size(content - stored)}` : null
+}
+
 /** 毫秒数 → “3 天”“5 小时”这样的粗略时长。 */
 export function span(ms: number): string {
   const m = Math.floor(ms / 60000)

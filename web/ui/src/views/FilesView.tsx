@@ -8,6 +8,7 @@ function health(h: Health): { kind: Kind; text: string } {
     case 'ok': return h.unavailable ? { kind: 'warn', text: `${h.have} / ${h.need} 份 · ${h.unavailable} 份暂不可用` } : { kind: 'ok', text: `${h.have} / ${h.need} 份` }
     case 'partial': return { kind: 'warn', text: `${h.have} / ${h.need} 份${h.repairing ? ' · 补齐中' : ''}` }
     case 'unreadable': return { kind: 'bad', text: '暂不可读 · 存储位置离线' }
+    case 'undecodable': return { kind: 'bad', text: '有内容解不开' }
     case 'partly-unreadable': return { kind: 'bad', text: '部分暂不可读' }
     case 'cache-only': return { kind: 'warn', text: '还没有持久副本' }
     case 'unmet-dir': return { kind: 'warn', text: '部分未达成' }

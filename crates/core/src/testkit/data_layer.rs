@@ -57,6 +57,10 @@ pub enum Action {
     Compact {
         blob: usize,
     },
+    /// 过两天之后手动整理全部：原样存着、压得动的也压上。
+    CompactAll,
+    /// 压缩的总开关：以后写的压不压，已有的照样读得出来。
+    Compression(bool),
     /// 丢掉所有内存状态重新打开，未刷出的写入丢失。
     Restart,
     /// 让时间走过租约和宽限期，再回收。
@@ -78,6 +82,8 @@ pub fn actions_strategy() -> impl Strategy<Value = Vec<Action>> {
         1 => blob.clone().prop_map(|blob| Action::Delete { blob }),
         1 => (0usize..8).prop_map(|pick| Action::UseDeleted { pick }),
         2 => blob.clone().prop_map(|blob| Action::Compact { blob }),
+        1 => any::<bool>().prop_map(Action::Compression),
+        1 => Just(Action::CompactAll),
         2 => Just(Action::Restart),
         2 => Just(Action::Reclaim),
     ];
@@ -96,6 +102,8 @@ pub struct Env {
     control: Control,
     clock: ManualClock,
     compact_threshold: usize,
+    /// 所有大小放大的倍数（见 [`super::stretch`]）。
+    unit: u64,
     pub layer: DataLayer,
 }
 
@@ -106,19 +114,24 @@ impl Env {
 
     /// 刷出之后 tile 里的 slice 数达到 `threshold` 就自动整理。
     pub fn with_compact_threshold(threshold: usize) -> Self {
+        Self::build(threshold, 1)
+    }
+
+    fn build(threshold: usize, unit: u64) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(TILE_SIZE).unwrap();
+        meta.init_tile_size(TILE_SIZE * unit).unwrap();
         super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
         let (store, control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
         let clock = ManualClock::new(Timestamp(1_000_000));
-        let layer = Self::layer(&meta, &store, &clock, threshold);
+        let layer = Self::layer(&meta, &store, &clock, threshold, unit);
         Env {
             meta,
             store,
             control,
             clock,
             compact_threshold: threshold,
+            unit,
             layer,
         }
     }
@@ -128,11 +141,12 @@ impl Env {
         store: &Arc<MemoryStore>,
         clock: &ManualClock,
         threshold: usize,
+        unit: u64,
     ) -> DataLayer {
         let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =
             vec![(LocationId([1; 16]), store.clone() as Arc<dyn ObjectStore>)];
         let options = Options {
-            max_object_size: MAX_OBJECT_SIZE,
+            max_object_size: MAX_OBJECT_SIZE * unit,
             // 很低的触发条件，让随机测试里也会自动整理。
             compact_slice_threshold: threshold,
             // 阈值取最大值表示关闭自动整理：占比条件也一并关掉。
@@ -141,14 +155,20 @@ impl Env {
             max_dirty_per_blob: u64::MAX,
             max_dirty_total: u64::MAX,
             // 只留得下几个 object，让随机测试里一直有进有出。
-            memory_cache_bytes: 4096,
+            memory_cache_bytes: 4096 * if unit == 1 { 1 } else { 4 },
             ..Options::default()
         };
         DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options).unwrap()
     }
 
     pub fn restart(&mut self) {
-        self.layer = Self::layer(&self.meta, &self.store, &self.clock, self.compact_threshold);
+        self.layer = Self::layer(
+            &self.meta,
+            &self.store,
+            &self.clock,
+            self.compact_threshold,
+            self.unit,
+        );
     }
 
     pub fn control(&self) -> &Control {
@@ -187,6 +207,12 @@ impl Env {
         let mut tiles: std::collections::BTreeMap<(Vec<u8>, i64), Painted> = Default::default();
         for (blob, tile, off, len, oid, _seq) in rows {
             let entry = tiles.entry((blob, tile)).or_insert((0, vec![None; 256]));
+            // 放大了的，每一格都是整个地写、整个地被遮住。
+            let unit = self.unit as i64;
+            if off % unit != 0 || len % unit != 0 {
+                return Err(format!("slice 没有对齐：{off} 起的 {len} 字节"));
+            }
+            let (off, len) = (off / unit, len / unit);
             entry.0 += len as u64;
             for p in off..off + len {
                 entry.1[p as usize] = Some(oid.clone());
@@ -203,7 +229,7 @@ impl Env {
             per_tile.push((blob, tile, total, visible));
         }
         for (oid, live) in recorded {
-            let expected = per_object.get(&oid).copied().unwrap_or(0);
+            let expected = per_object.get(&oid).copied().unwrap_or(0) * self.unit as i64;
             if live != expected {
                 return Err(format!(
                     "object 的 live_bytes 是 {live}，实际可见 {expected}"
@@ -293,8 +319,9 @@ fn check<T: PartialEq + std::fmt::Debug>(
     }
 }
 
-pub fn run_actions(actions: &[Action]) -> Result<(), String> {
-    let mut env = Env::new();
+/// `unit`：所有的大小和偏移放大的倍数，内容随之放大（见 [`super::stretch`]）。
+pub fn run_actions(actions: &[Action], unit: u64) -> Result<(), String> {
+    let mut env = Env::build(3, unit);
     let mut live: Vec<ModelBlob> = Vec::new();
     let mut deleted: Vec<BlobId> = Vec::new();
 
@@ -341,6 +368,20 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
                 let nf = Err(DataError::BlobNotFound);
                 check(step, "已删除 blob 的 delete", env.layer.delete(id), nf)?;
             }
+            Action::CompactAll => {
+                env.clock.advance(Duration::from_secs(2 * 24 * 3600));
+                let r = env
+                    .layer
+                    .compact_all_with(&mut |_, _| true)
+                    .map_err(|e| format!("第 {step} 步 整理全部：{e}"))?;
+                check(step, "没做成的", r.failed + r.conflicts, 0)?;
+                for b in &live {
+                    let all = env.layer.read_at(b.id, 0, 1000 * unit);
+                    check(step, "整理全部之后的内容", all, Ok(b.current.clone()))?;
+                }
+            }
+            Action::Compression(on) => crate::compression::set(&env.meta, Some(*on))
+                .map_err(|e| format!("第 {step} 步 压缩的开关：{e}"))?,
             Action::Restart => {
                 env.restart();
                 for b in &mut live {
@@ -367,28 +408,32 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
                 let b = &mut live[idx];
                 match action {
                     Action::Write { offset, data, .. } => {
+                        let (offset, data) = (offset * unit, &super::stretch(data, unit));
                         env.layer
-                            .write_at(b.id, *offset, data)
+                            .write_at(b.id, offset, data)
                             .map_err(|e| format!("第 {step} 步 write：{e}"))?;
-                        let end = *offset as usize + data.len();
+                        let end = offset as usize + data.len();
                         if b.current.len() < end {
                             set_len(&mut b.current, end);
                         }
-                        b.current[*offset as usize..end].copy_from_slice(data);
+                        b.current[offset as usize..end].copy_from_slice(data);
                     }
                     Action::Read { offset, len, .. } => {
-                        let actual = env.layer.read_at(b.id, *offset, *len);
-                        let start = (*offset as usize).min(b.current.len());
-                        let stop = (offset.saturating_add(*len) as usize).min(b.current.len());
+                        // 读的范围不必对齐。
+                        let (offset, len) = (offset * unit + unit / 3, len * unit);
+                        let actual = env.layer.read_at(b.id, offset, len);
+                        let start = (offset as usize).min(b.current.len());
+                        let stop = (offset.saturating_add(len) as usize).min(b.current.len());
                         let expected = Ok(b.current[start..stop].to_vec());
                         check(step, &format!("read({offset}, {len})"), actual, expected)?;
                     }
                     Action::Truncate { len, .. } => {
+                        let len = len * unit;
                         env.layer
-                            .truncate(b.id, *len)
+                            .truncate(b.id, len)
                             .map_err(|e| format!("第 {step} 步 truncate：{e}"))?;
-                        set_len(&mut b.current, *len as usize);
-                        set_len(&mut b.durable, *len as usize);
+                        set_len(&mut b.current, len as usize);
+                        set_len(&mut b.durable, len as usize);
                     }
                     Action::Length { .. } => {
                         check(
@@ -412,7 +457,7 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
                         check(
                             step,
                             "整理之后的内容",
-                            env.layer.read_at(b.id, 0, 1000),
+                            env.layer.read_at(b.id, 0, 1000 * unit),
                             Ok(b.current.clone()),
                         )?;
                         // 整理之后这个 blob 的每个 tile 里都没有被遮蔽的部分。
@@ -472,7 +517,7 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
         check(
             actions.len(),
             "收尾时的完整内容",
-            env.layer.read_at(b.id, 0, 1000),
+            env.layer.read_at(b.id, 0, 1000 * unit),
             Ok(b.current.clone()),
         )?;
     }
@@ -490,8 +535,12 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(300))]
         #[test]
-        fn data_layer_matches_the_reference_model(actions in actions_strategy()) {
-            run_actions(&actions).map_err(proptest::test_runner::TestCaseError::fail)?;
+        fn data_layer_matches_the_reference_model(
+            actions in actions_strategy(),
+            stretched in any::<bool>(),
+        ) {
+            let unit = if stretched { crate::testkit::STRETCHED } else { 1 };
+            run_actions(&actions, unit).map_err(proptest::test_runner::TestCaseError::fail)?;
         }
     }
 
@@ -518,6 +567,23 @@ mod tests {
         assert_eq!(env.layer.read_at(id, 0, 5).unwrap(), b"hello");
         env.restart();
         assert_eq!(env.layer.length(id).unwrap(), 0);
+    }
+
+    #[test]
+    fn writing_nothing_beyond_the_end_does_not_lengthen_the_blob() {
+        let mut env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"abc").unwrap();
+        env.layer.write_at(id, 100, b"").unwrap();
+        assert_eq!(env.layer.length(id).unwrap(), 3);
+        env.layer.flush(id).unwrap();
+        env.layer.write_at(id, 100, b"").unwrap();
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.length(id).unwrap(), 3);
+        env.restart();
+        assert_eq!(env.layer.length(id).unwrap(), 3);
+        env.layer.delete(id).unwrap();
+        assert_eq!(env.layer.write_at(id, 0, b""), Err(DataError::BlobNotFound));
     }
 
     #[test]

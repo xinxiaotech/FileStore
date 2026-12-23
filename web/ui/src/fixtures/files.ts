@@ -16,6 +16,7 @@ export const photos2024: FullEntry[] = [
   file('IMG_2041.CR3', 31.4 * MiB, { state: 'ok', have: 3, need: 3, unavailable: 2 }),
   file('IMG_2042.CR3', 29.8 * MiB, { state: 'partial', have: 1, need: 2, repairing: true }),
   file('IMG_2043.CR3', 30.2 * MiB, { state: 'unreadable' }),
+  file('旧笔记.txt', 30 * 1024, { state: 'undecodable' }),
   file('IMG_2044.CR3', 28.1 * MiB, { state: 'ok', have: 2, need: 2, unavailable: 1 }),
   // WD-8T 离线时写入的：第二份放在备用存储位置上。
   file('IMG_2045.CR3', 30.6 * MiB, { state: 'partial', have: 1, need: 2, repairing: false }),

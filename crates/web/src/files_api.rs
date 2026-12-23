@@ -70,6 +70,7 @@ fn readable_name(r: Readable) -> &'static str {
 }
 
 /// 一个文件的副本状况，按它最差的 object 算。状态从重到轻：
+/// `undecodable` 有 object 副本完好、却解不开，读不出来（等存储位置上线也没有用）；
 /// `unreadable` 全都读不到；`partly-unreadable` 一部分读不到；`cache-only` 有数据还没有持久副本；
 /// `partial` 预期位置没有达成（持久副本不够）；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
 /// `names_removed` 是有条目点名的存储位置已经移除，和达没达成分开说，要用户改掉。
@@ -83,6 +84,7 @@ fn health_json(p: &PlacementStatus, names: &Names) -> String {
         .map(|c| c.have.saturating_sub(c.available))
         .sum();
     let state = match p.readable {
+        _ if p.undecodable_object_count > 0 => "undecodable",
         Readable::None if p.object_count > 0 => "unreadable",
         Readable::Partial => "partly-unreadable",
         _ if p.cache_only_object_count > 0 => "cache-only",
@@ -308,6 +310,10 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
             ("min_copies", min_copies_json(&p.min_copies, true)),
             ("clauses", json::array(clauses)),
             ("replicas", json::array(replicas)),
+            (
+                "undecodable_object_count",
+                p.undecodable_object_count.to_string(),
+            ),
         ]);
         let s = svc.layer.blob_structure(blob).map_err(fs_err)?;
         let tiles = s
@@ -326,6 +332,9 @@ pub(crate) fn file(svc: &Services, req: &Request) -> R {
             ("blob_id", json::string(&s.blob.to_string())),
             // 已经存到存储位置上的长度；还在内存里没刷出的写入不算。
             ("length", s.length.to_string()),
+            // 用到的 object 解开之后和存下的（一份副本）各多大。
+            ("object_bytes", s.object_bytes.to_string()),
+            ("stored_bytes", s.stored_bytes.to_string()),
             ("tile_size", s.tile_size.to_string()),
             ("max_object_size", s.max_object_size.to_string()),
             (
@@ -540,6 +549,10 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
             json::object(&[
                 ("id", json::string(&o.id.to_string())),
                 ("size", o.size.to_string()),
+                ("stored_size", o.stored_size.to_string()),
+                ("codec", json::string(o.codec.name())),
+                // 副本完好、却解不开的原因；没有发现过是 null。
+                ("undecodable", json::opt_string(o.undecodable.as_deref())),
                 ("live_bytes", o.live_bytes.to_string()),
                 ("checksum_algo", json::string("CRC32")),
                 ("replicas", json::array(replicas)),
@@ -656,6 +669,22 @@ fn verify_json(r: &VerifyReport, names: &Names) -> String {
             ),
         ),
         ("problems", json::array(problems)),
+        // 副本完好、却解不开的 object。
+        (
+            "undecodable",
+            json::array(
+                r.undecodable
+                    .iter()
+                    .map(|(tile, (object, why))| {
+                        json::object(&[
+                            ("tile", tile.to_string()),
+                            ("object_id", json::string(&object.to_string())),
+                            ("why", json::string(why)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         ("quarantined", r.quarantined.to_string()),
     ])
 }
@@ -736,16 +765,19 @@ pub(crate) fn du(svc: &Services, req: &Request) -> R {
 }
 
 /// 这个文件现在读得全吗；读不全时是哪些存储位置不可用。
-fn unreadable(svc: &Services, attr: &Attr) -> Option<(Readable, Vec<String>)> {
+fn unreadable(svc: &Services, attr: &Attr) -> Option<(String, Vec<String>)> {
     let p = placement_of(svc, attr.ino)?;
+    if p.undecodable_object_count > 0 {
+        let why =
+            "它有一部分内容解不开：副本是完好的，每份都一样，不是存储位置的问题。原因见文件详情";
+        return Some((why.into(), Vec::new()));
+    }
     if p.readable == Readable::All {
         return None;
     }
     let names = Names::load(svc);
-    Some((
-        p.readable,
-        p.unreadable_at.iter().map(|l| names.of(*l)).collect(),
-    ))
+    let at: Vec<String> = p.unreadable_at.iter().map(|l| names.of(*l)).collect();
+    Some((unreadable_reason(p.readable, &at), at))
 }
 
 fn unreadable_reason(r: Readable, locations: &[String]) -> String {
@@ -772,9 +804,9 @@ pub(crate) fn download_check(svc: &Services, req: &Request) -> R {
     }
     let body = match unreadable(svc, &attr) {
         None => json::object(&[("readable", "true".into())]),
-        Some((r, locations)) => json::object(&[
+        Some((why, locations)) => json::object(&[
             ("readable", "false".into()),
-            ("reason", json::string(&unreadable_reason(r, &locations))),
+            ("reason", json::string(&why)),
             (
                 "locations",
                 json::array(locations.iter().map(|l| json::string(l)).collect()),
@@ -791,8 +823,8 @@ pub(crate) fn download(svc: &Services, req: &Request) -> R {
     if attr.kind != Kind::File {
         return Err(bad("不是普通文件"));
     }
-    if let Some((r, locations)) = unreadable(svc, &attr) {
-        return Err((409, unreadable_reason(r, &locations)));
+    if let Some((why, _)) = unreadable(svc, &attr) {
+        return Err((409, why));
     }
     svc.fs.open(&ctx, attr.ino, true, false).map_err(fs_err)?;
     let name = path.rsplit('/').next().unwrap_or("file");

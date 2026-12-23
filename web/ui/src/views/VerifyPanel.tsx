@@ -21,7 +21,7 @@ const hex = (id: string) => id.slice(0, 6)
  * 所在的存储位置暂停了自动修复的有问题的副本不隔离，说明原因。
  */
 export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
-  const { phase, plan, done, counts, problems, unreachableAt, quarantined } = run
+  const { phase, plan, done, counts, problems, undecodable, unreachableAt, quarantined } = run
   const unrepaired = problems.filter((p) => p.unrepaired).length
   const held = problems.filter((p) => p.unrepaired && p.held).length
   // 还没核对完的不下“丢失”的结论：这个 object 剩下的副本可能是好的。
@@ -66,7 +66,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
               {counts.unreachable > 0 && <UnreachableTip />}
               <span className="muted">按副本计</span>
             </div>
-            {phase === 'done' && bad === 0 && counts.unreachable === 0 && <div className="muted">所有副本的大小和校验和都对得上。</div>}
+            {phase === 'done' && bad === 0 && counts.unreachable === 0 && undecodable.length === 0 && <div className="muted">所有副本的大小和校验和都对得上。</div>}
             {counts.unreachable > 0 && (
               <Note kind="warn">{counts.unreachable} 份副本所在的 <b>{unreachableAt.join('、')}</b> 暂时读不到（离线、需要登录或出错），没有核对，也不能说它们有没有问题。恢复之后再核对。</Note>
             )}
@@ -100,6 +100,16 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
             <b>{unrepaired} 份有问题的副本没有修复</b>：它们的 object 另有通过核对的副本，数据还在，读取会自动用好的那份。
             {held > 0 && `其中 ${held} 份所在的存储位置一次丢失了大量副本，暂停了自动修复（多半是路径或挂载出了问题），到任务页处理。`}
             {held < unrepaired && `${held > 0 ? '其余的' : '它们'}在修复前重新核对时情况变了（又读得通，或者好的那份一时读不到），再核对一次。`}
+          </Note>
+        )}
+        {undecodable.length > 0 && (
+          <Note kind="bad">
+            <b>{undecodable.length} 个 object 解不开</b>：它们的副本是完好的，每份都一样，不是存储位置的问题，没有隔离；读到它会失败。先在设置页检查元数据库；是更新的版本写的就换用那个版本，不然请从备份找回这个文件。
+            {undecodable.slice(0, SHOWN).map((u) => (
+              <span key={u.objectId} style={{ display: 'block' }}>
+                <a href="#tile" onClick={(e) => { e.preventDefault(); onSelectTile(u.tile) }}>tile {u.tile}</a>{' · object '}<span className="mono">{hex(u.objectId)}</span>：{u.why}
+              </span>
+            ))}
           </Note>
         )}
         {lost.size > 0 && (

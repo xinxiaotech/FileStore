@@ -81,7 +81,13 @@ impl Multi {
 
     /// 指定登记的租约和回收的宽限期。
     pub fn with_times(n: usize, policy: Policy, lease: Duration, gc_grace: Duration) -> Self {
-        Self::build(n, policy, lease, gc_grace, 64 << 20)
+        Self::build(n, policy, lease, gc_grace, 64 << 20, 1)
+    }
+
+    /// 同 [`Multi::new`]，tile 和 object 放大 `unit` 倍（见 [`super::stretch`]）。
+    pub fn stretched(n: usize, policy: Policy, unit: u64) -> Self {
+        let (lease, grace) = (Duration::from_secs(600), Duration::from_secs(300));
+        Self::build(n, policy, lease, grace, 64 << 20, unit)
     }
 
     /// 指定为回报之后还在写的副本最多留多少字节在内存里。
@@ -92,6 +98,7 @@ impl Multi {
             Duration::from_secs(600),
             Duration::from_secs(300),
             cap,
+            1,
         )
     }
 
@@ -101,9 +108,10 @@ impl Multi {
         lease: Duration,
         gc_grace: Duration,
         max_background_write_bytes: u64,
+        unit: u64,
     ) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(TILE_SIZE).unwrap();
+        meta.init_tile_size(TILE_SIZE * unit).unwrap();
         let clock = ManualClock::new(Timestamp(1_000_000));
         let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
         let mut controls = Vec::new();
@@ -126,7 +134,7 @@ impl Multi {
         }));
         let fallback = Arc::new(Mutex::new(None));
         let options = Options {
-            max_object_size: 6,
+            max_object_size: 6 * unit,
             compact_slice_threshold: usize::MAX,
             compact_garbage_ratio: 2.0,
             // 模型假定没刷出的写入留在缓冲里，所以关掉自动刷出。
@@ -1247,6 +1255,10 @@ enum Step {
         data: Vec<u8>,
     },
     Flush(usize),
+    /// 压缩的总开关。
+    Compression(bool),
+    /// 过两天之后手动整理全部。
+    CompactAll,
     Truncate(usize, u64),
     /// 默认的策略（文件系统级设置）换成第几种。
     Policy(usize),
@@ -1420,6 +1432,8 @@ fn arb_step() -> impl Strategy<Value = Step> {
         4 => (0..FILES, 0u64..40, prop::collection::vec(any::<u8>(), 1..14))
             .prop_map(|(file, off, data)| Step::Write { file, off, data }),
         3 => (0..FILES).prop_map(Step::Flush),
+        1 => any::<bool>().prop_map(Step::Compression),
+        1 => Just(Step::CompactAll),
         1 => (0..FILES, 0u64..50).prop_map(|(f, len)| Step::Truncate(f, len)),
         3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
         3 => (0..POLICY_VARIANTS).prop_map(Step::PreviewedPolicy),
@@ -1487,13 +1501,14 @@ fn arb_setting_step() -> impl Strategy<Value = Step> {
     ]
 }
 
-fn run(steps: &[Step]) -> Result<(), String> {
-    run_then_remove(steps, None)
+fn run(steps: &[Step], unit: u64) -> Result<(), String> {
+    run_then_remove(steps, None, unit)
 }
 
 /// 做完这些步骤之后，给了 `remove` 时预览并强制移除这个存储位置，核对之后就结束。
-fn run_then_remove(steps: &[Step], remove: Option<usize>) -> Result<(), String> {
-    let m = Multi::new(4, copies(1));
+/// `unit`：所有大小放大的倍数。
+fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(), String> {
+    let m = Multi::stretched(4, copies(1), unit);
     let ids = [m.layer.create().unwrap(), m.layer.create().unwrap()];
     // 预览按文件计数，文件是有 inode 的 blob。
     for id in ids {
@@ -1508,16 +1523,24 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>) -> Result<(), String> 
     for (n, step) in steps.iter().enumerate() {
         let before = copy_counts(&m, &policies);
         match step {
-            Step::Write { file, off, data } => {
+            Step::CompactAll => {
+                m.clock.advance(Duration::from_secs(2 * 24 * 3600));
                 m.layer
-                    .write_at(ids[*file], *off, data)
+                    .compact_all_with(&mut |_, _| true)
+                    .map_err(|e| format!("{n} compact all {e}"))?;
+            }
+            Step::Compression(on) => crate::compression::set(&m.meta, Some(*on)).unwrap(),
+            Step::Write { file, off, data } => {
+                let (off, data) = (off * unit, &super::stretch(data, unit));
+                m.layer
+                    .write_at(ids[*file], off, data)
                     .map_err(|e| format!("{n} write {e}"))?;
                 let model = &mut models[*file];
-                let end = *off as usize + data.len();
+                let end = off as usize + data.len();
                 if model.len() < end {
                     model.resize(end, 0);
                 }
-                model[*off as usize..end].copy_from_slice(data);
+                model[off as usize..end].copy_from_slice(data);
             }
             Step::Flush(file) => {
                 // 存储位置离线或被排空时刷出可以失败，但失败后内容必须不变。
@@ -1530,8 +1553,8 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>) -> Result<(), String> 
                     }
                 }
             }
-            Step::Truncate(file, len) => match m.layer.truncate(ids[*file], *len) {
-                Ok(()) => models[*file].resize(*len as usize, 0),
+            Step::Truncate(file, len) => match m.layer.truncate(ids[*file], len * unit) {
+                Ok(()) => models[*file].resize((len * unit) as usize, 0),
                 Err(DataError::NoLocation) | Err(DataError::MinCopiesNotMet { .. }) => {}
                 Err(e) => return Err(format!("{n} truncate {e}")),
             },
@@ -2267,7 +2290,7 @@ proptest! {
     /// 两个文件都有数据之后随便改设置和存储位置的状态：每次预览说的和调和做的一样。
     #[test]
     fn a_preview_says_what_reconcile_then_does(
-        steps in prop::collection::vec(arb_setting_step(), 1..16)
+        steps in prop::collection::vec(arb_setting_step(), 1..16), stretched in any::<bool>()
     ) {
         let mut all: Vec<Step> = (0..FILES)
             .flat_map(|file| [
@@ -2276,13 +2299,14 @@ proptest! {
             ])
             .collect();
         all.extend(steps);
-        run(&all).map_err(TestCaseError::fail)?;
+        run(&all, if stretched { super::STRETCHED } else { 1 }).map_err(TestCaseError::fail)?;
     }
 
     /// 随便改设置和存储位置的状态之后强制移除一个：预览说的丢失、补齐和移除与实际一样。
     #[test]
     fn a_preview_of_a_forced_removal_says_what_then_happens(
-        steps in prop::collection::vec(arb_setting_step(), 0..10), i in 0usize..4
+        steps in prop::collection::vec(arb_setting_step(), 0..10), i in 0usize..4,
+        stretched in any::<bool>(),
     ) {
         let mut all: Vec<Step> = (0..FILES)
             .flat_map(|file| [
@@ -2291,14 +2315,16 @@ proptest! {
             ])
             .collect();
         all.extend(steps);
-        run_then_remove(&all, Some(i)).map_err(TestCaseError::fail)?;
+        let unit = if stretched { super::STRETCHED } else { 1 };
+        run_then_remove(&all, Some(i), unit).map_err(TestCaseError::fail)?;
     }
 
     #[test]
     fn random_placement_changes_never_lose_or_corrupt_data(
-        steps in prop::collection::vec(arb_step(), 1..40)
+        steps in prop::collection::vec(arb_step(), 1..40),
+        stretched in any::<bool>(),
     ) {
-        run(&steps).map_err(TestCaseError::fail)?;
+        run(&steps, if stretched { super::STRETCHED } else { 1 }).map_err(TestCaseError::fail)?;
     }
 }
 

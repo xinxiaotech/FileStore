@@ -61,9 +61,17 @@ fn http(addr: &str, method: &str, target: &str, body: &[u8]) -> Option<(u16, Vec
     Some((code, raw[split + 4..].to_vec()))
 }
 
+/// 多数压得动，每第三个压不动。
 fn content(i: usize) -> Vec<u8> {
-    (0..(3000 + i * 997 % 9000))
-        .map(|b| ((b + i) % 251) as u8)
+    let mut x = i as u64;
+    (0..(3000 + i * 997 % 19000))
+        .map(|b| {
+            x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(11);
+            match i % 3 {
+                0 => (x >> 56) as u8,
+                _ => ((b + i) % 251) as u8,
+            }
+        })
         .collect()
 }
 
@@ -75,7 +83,7 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
         std::fs::create_dir(dir.path().join(d)).unwrap();
     }
     assert!(
-        cli(&db, &["fs", "create", "--tile-size", "4096"])
+        cli(&db, &["fs", "create", "--tile-size", "16384"])
             .status
             .success()
     );
