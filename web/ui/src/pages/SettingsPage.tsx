@@ -8,6 +8,7 @@ import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import { size } from '../format'
 import { useLoad } from '../hooks'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
@@ -35,27 +36,21 @@ export function SettingsPage() {
   // 从概览点“立即备份”过来的：直接打开备份的对话框。
   const [open, setOpen] = useState<Open | undefined>(() => (takeIntent('backup') ? 'backup' : undefined))
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
+  const sent = useSubmit()
   const davAddress = `${location.origin}/dav/`
   const show = (o?: Open) => {
+    sent.reset()
     setOpen(o)
-    setError(undefined)
   }
 
-  /** 发一个请求：成了关对话框并报告；不成把原因留在对话框里（没有对话框的直接报告）。 */
-  const run = (request: Promise<unknown>, done: string, failed: string) => {
-    if (busy) return
-    setBusy(true)
-    request
-      .then(
-        () => {
-          show(undefined)
-          notify('ok', done)
-          reload()
-        },
-        (e: unknown) => (open ? setError(`${failed}：${errorText(e)}`) : notify('bad', `${failed}：${errorText(e)}`)),
-      )
-      .finally(() => setBusy(false))
+  /** 对话框里发一个请求：成了就关掉并报告；不成把原因留在对话框里。换了对话框之后才到的结果，只在页面顶部报告。 */
+  const run = (request: () => Promise<unknown>, done: string, failed: string) => {
+    if (sent.sending.current) return
+    sent.submit(request(), failed, (_, shown) => {
+      if (shown) show(undefined)
+      notify('ok', done)
+      reload()
+    })
   }
 
   // 文件系统级设置里保留空间、确认有效期和压缩接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
@@ -93,7 +88,8 @@ export function SettingsPage() {
       }
       if (done.length > 0) notify('ok', done.join(''))
       await Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
-      setEditing(undefined)
+      // 保存期间又改过的留着。
+      setEditing((cur) => (cur === defaults ? undefined : cur))
       reload()
     } catch (e) {
       setSaveError(`${done.length > 0 ? `前面的已经保存：${done.join('')}其余` : ''}${failText('没有保存', e)}`)
@@ -186,23 +182,23 @@ export function SettingsPage() {
       {open && (
         <Overlay onClose={() => show(undefined)}>
           {open === 'name' && (
-            <FsNameDialog name={s.name} busy={busy} error={error} onCancel={() => show(undefined)} onSave={(name) => run(setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
+            <FsNameDialog name={s.name} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onSave={(name) => run(() => setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
           )}
           {open === 'backup' && (
-            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={busy} error={error} onCancel={() => show(undefined)} onBackup={(path) => run(backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
+            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onBackup={(path) => run(() => backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
           )}
           {open === 'snapshot' && snapshots.data && (
             <SnapshotSettingsDialog
               snapshot={snapshots.data.info}
               builtin={snapshots.data.builtin}
-              busy={busy}
-              error={error}
+              busy={sent.busy}
+              error={sent.error}
               onCancel={() => show(undefined)}
-              onSave={(v) => run(setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存没有成功')}
+              onSave={(v) => run(() => setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存没有成功')}
             />
           )}
           {open === 'stop' && (
-            <StopDialog host={s.host} mountCount={s.mountCount} busy={busy} onCancel={() => show(undefined)} onStop={() => run(stopDaemon(), '常驻进程正在停止。', '停止失败')} />
+            <StopDialog host={s.host} mountCount={s.mountCount} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onStop={() => run(stopDaemon, '常驻进程正在停止。', '停止失败')} />
           )}
         </Overlay>
       )}

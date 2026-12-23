@@ -205,10 +205,11 @@ export function BackupDialog(p: { host: string; suggested: string; besideDb?: bo
 }
 
 /** 停止常驻进程前的确认。mountCount：现在有几个挂载。 */
-export function StopDialog(p: { host: string; mountCount: number; busy?: boolean; onCancel: () => void; onStop: () => void }) {
+export function StopDialog(p: { host: string; mountCount: number; busy?: boolean; error?: string; onCancel: () => void; onStop: () => void }) {
   return (
     <Dialog
       title="停止常驻进程？"
+      error={p.error}
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn danger" disabled={p.busy} onClick={p.onStop}>{p.busy ? '正在停止…' : '停止'}</button></>}
     >
       <div>它会先把还没写完的数据写完{p.mountCount > 0 ? `、卸载 ${p.mountCount} 个挂载` : ''}，再退出。文件和存储位置里的数据不受影响。</div>
