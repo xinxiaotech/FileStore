@@ -1,7 +1,7 @@
 //! 端到端：装上、启用一个外部驱动，经命令行和运行中的 `serve` 用它。用仓库里的 Python 例子，没有装
 //! Python 时跳过。
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -95,7 +95,6 @@ impl Rig {
         self.serve = Some(child);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            use std::io::BufRead;
             let mut line = String::new();
             while err.read_line(&mut line).is_ok_and(|n| n > 0) {
                 if let Some(a) = line.trim().strip_prefix("网页界面：http://") {
@@ -384,7 +383,7 @@ fn interrupting_a_test_cleans_up_or_says_what_is_left() {
     r.ok(&["driver", "enable", "example-dir", "--yes"]);
     let path = format!("path={}", place.display());
     let run = |times: u32| {
-        let child = r
+        let mut child = r
             .command(&["driver", "test", "example-dir", "-c", &path])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -401,16 +400,21 @@ fn interrupting_a_test_cleans_up_or_says_what_is_left() {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(500));
+        let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut said = String::new();
         for _ in 0..times {
             let sent = Command::new("kill")
                 .args(["-INT", &child.id().to_string()])
                 .status();
             assert!(sent.unwrap().success());
-            std::thread::sleep(Duration::from_millis(30));
+            // 等它说收到了再按下一次：挨得太近的两次，系统可能只送到一次。
+            while !said.contains("再按一次 Ctrl-C") {
+                assert_ne!(stderr.read_line(&mut said).unwrap(), 0, "{said}");
+            }
         }
-        let out = child.wait_with_output().unwrap();
-        assert!(!out.status.success());
-        String::from_utf8_lossy(&out.stderr).to_string()
+        stderr.read_to_string(&mut said).unwrap();
+        assert!(!child.wait().unwrap().success());
+        said
     };
     let said = run(1);
     assert!(said.contains("写下的都删掉了"), "{said}");

@@ -565,6 +565,8 @@ fn an_object_is_only_missing_when_the_location_is_still_there() {
 }
 
 /// 例子不能把“整个目录不见了”说成“没有这个 object”，也不能在那里重新建一个。
+/// Windows 上挪不走正在用的目录（里面的锁文件开着）。
+#[cfg(unix)]
 #[test]
 fn the_example_driver_does_not_go_on_without_its_directory() {
     let Some(python) = python() else { return };
