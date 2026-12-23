@@ -105,7 +105,6 @@ function toDraft(p: ApiParts, condition: BindingDraft['condition'], fallback: { 
     writeTtl: toDuration(p.write?.ttl ?? 7 * DAY),
     setForm: false,
     objectMax: { value: null, unit: 'MiB' },
-    encrypt: false,
     fallback: fallback.selector,
     fallbackNamed: fallback.named,
   }

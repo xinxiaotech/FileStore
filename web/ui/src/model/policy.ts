@@ -135,7 +135,6 @@ export interface BindingDraft {
   writeTtl: Duration
   setForm: boolean
   objectMax: SizeValue
-  encrypt: boolean
   /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空、也没有点名表示不用。 */
   fallback: string
   /** 备用存储位置点名的存储位置；不给就是按标签。空的是还没有选，不能保存。 */
