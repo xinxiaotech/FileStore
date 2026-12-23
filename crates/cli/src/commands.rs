@@ -315,7 +315,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             }
             let (on, own) = compression::get(&meta).map_err(|e| e.to_string())?;
             println!(
-                "压缩以后写入的数据：{}{}。已有的数据不动，照样读得出来",
+                "压缩以后写入的数据：{}{}。已有的数据不动，照样读得出来（以前写的用 maintain compact 压上）",
                 if on { "开" } else { "关" },
                 if own { "" } else { "（内置默认）" }
             );

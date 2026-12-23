@@ -149,7 +149,8 @@ pub enum FsCommand {
         builtin: bool,
     },
     /// 查看或设置压缩：以后写入的数据要不要先试着压缩（不带参数时显示当前的）。省得下八分之一以上
-    /// 才压着存，照片、视频这样压不动的原样存。压着存的数据，写和读都多用一些处理器。已有的数据不动，开或关都照样读得出来
+    /// 才压着存，照片、视频这样压不动的原样存。压着存的数据，写和读都多用一些处理器。已有的数据不动，开或关都照样读得出来；
+    /// 想把以前写的也压上，用 maintain compact
     Compression {
         #[arg(value_name = "on 或 off", conflicts_with = "builtin")]
         value: Option<String>,
@@ -404,7 +405,8 @@ pub enum MaintainCommand {
         wait: NoWait,
     },
     /// 整理整个文件系统：达到触发条件的 tile 合并成互不重叠的完整 object（和刷出之后顺带做的
-    /// 一样，只是看遍所有 tile）。serve 或 mount 在运行时交给它作为后台任务执行
+    /// 一样，只是看遍所有 tile）。压缩开着时，原来没有压缩、压得动的数据也压缩了重写，一天之内
+    /// 改过的先不动。serve 或 mount 在运行时交给它作为后台任务执行
     Compact {
         #[command(flatten)]
         wait: NoWait,

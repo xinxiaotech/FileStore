@@ -9,7 +9,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 use zstd::bulk::{Compressor, Decompressor};
 
 /// 不超过这么大的不试：盘上的文件至少占一个块，压了也不少占。
-const BLOCK: usize = 4096;
+pub(super) const BLOCK: usize = 4096;
 /// 大于这个的先抽几段试，至少两段压得动才整个压：照片、视频开头常有一小段压得动的信息，只看一段会被
 /// 它骗过去。
 const SAMPLE_OVER: usize = 512 << 10;

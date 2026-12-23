@@ -57,6 +57,8 @@ pub enum Action {
     Compact {
         blob: usize,
     },
+    /// 过两天之后手动整理全部：原样存着、压得动的也压上。
+    CompactAll,
     /// 压缩的总开关：以后写的压不压，已有的照样读得出来。
     Compression(bool),
     /// 丢掉所有内存状态重新打开，未刷出的写入丢失。
@@ -81,6 +83,7 @@ pub fn actions_strategy() -> impl Strategy<Value = Vec<Action>> {
         1 => (0usize..8).prop_map(|pick| Action::UseDeleted { pick }),
         2 => blob.clone().prop_map(|blob| Action::Compact { blob }),
         1 => any::<bool>().prop_map(Action::Compression),
+        1 => Just(Action::CompactAll),
         2 => Just(Action::Restart),
         2 => Just(Action::Reclaim),
     ];
@@ -364,6 +367,18 @@ pub fn run_actions(actions: &[Action], unit: u64) -> Result<(), String> {
                 check(step, "已删除 blob 的 flush", env.layer.flush(id), nf)?;
                 let nf = Err(DataError::BlobNotFound);
                 check(step, "已删除 blob 的 delete", env.layer.delete(id), nf)?;
+            }
+            Action::CompactAll => {
+                env.clock.advance(Duration::from_secs(2 * 24 * 3600));
+                let r = env
+                    .layer
+                    .compact_all_with(&mut |_, _| true)
+                    .map_err(|e| format!("第 {step} 步 整理全部：{e}"))?;
+                check(step, "没做成的", r.failed + r.conflicts, 0)?;
+                for b in &live {
+                    let all = env.layer.read_at(b.id, 0, 1000 * unit);
+                    check(step, "整理全部之后的内容", all, Ok(b.current.clone()))?;
+                }
             }
             Action::Compression(on) => crate::compression::set(&env.meta, Some(*on))
                 .map_err(|e| format!("第 {step} 步 压缩的开关：{e}"))?,

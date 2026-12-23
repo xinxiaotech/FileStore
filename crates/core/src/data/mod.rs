@@ -1225,11 +1225,13 @@ impl DataLayer {
                 size: chunk.len() as u64,
                 data: packed.into(),
                 codec: Codec::Zstd,
+                incompressible: false,
             },
             None => Packed {
                 size: chunk.len() as u64,
                 data: chunk.clone(),
                 codec: Codec::None,
+                incompressible: compress,
             },
         };
         let (first, rest) = chunks.split_first().expect("至少一段");
@@ -1264,7 +1266,12 @@ impl DataLayer {
         &self,
         blob: BlobId,
         blob_offset: u64,
-        Packed { data, codec, size }: Packed,
+        Packed {
+            data,
+            codec,
+            size,
+            incompressible,
+        }: Packed,
         purpose: Purpose,
     ) -> Result<Uploaded, DataError> {
         let data = &data;
@@ -1325,6 +1332,7 @@ impl DataLayer {
             len: size,
             stored_size: data.len() as u64,
             codec,
+            incompressible,
             object_id,
             checksum: crc32fast::hash(data),
             min: min.clone(),
@@ -1766,6 +1774,8 @@ struct Packed {
     data: Bytes,
     codec: Codec,
     size: u64,
+    /// 试过压缩，压不动（或者太小不值得）。
+    incompressible: bool,
 }
 
 /// 帮忙压缩的几个名额，丢弃时还回去。
@@ -1801,6 +1811,7 @@ struct Uploaded {
     len: u64,
     stored_size: u64,
     codec: Codec,
+    incompressible: bool,
     object_id: ObjectId,
     checksum: u32,
     /// 写入时的保底份数和存储位置视图：看剩下的副本够不够。
@@ -1957,14 +1968,15 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
         }
     }
     tx.execute(
-        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?2)",
+        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes, incompressible)
+         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?2, ?6)",
         params![
             u.object_id.0.as_slice(),
             u.len as i64,
             u.stored_size as i64,
             u.checksum,
-            u.codec.name()
+            u.codec.name(),
+            u.incompressible
         ],
     )?;
     for w in written {

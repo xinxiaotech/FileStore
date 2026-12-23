@@ -128,7 +128,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                 label="压缩以后写入的数据"
                 checked={f.compression}
                 onChange={(v) => onDefaults({ ...f, compression: v })}
-                hint="写入时先试着压，省得下八分之一以上才压着存；照片、视频这样压不动的原样存。压着存的数据，写和读都多用一些处理器。已有的数据不动，开或关都照样读得出来。默认开。"
+                hint="写入时先试着压，省得下八分之一以上才压着存；照片、视频这样压不动的原样存。压着存的数据，写和读都多用一些处理器。已有的数据不动，开或关都照样读得出来；想把以前写的也压上，在任务页点“整理”（一天之内改过的先不压）。默认开。"
               />
               {f.offlineThreshold ? (
                 <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint={<>两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。<Pending state="待决定">阈值，以及是否让用户设置</Pending></>} />

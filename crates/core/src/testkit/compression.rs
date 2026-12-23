@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use super::multi_location::{Multi, copies, lid};
 use super::{STRETCHED as KIB, stretch};
 use crate::compression;
-use crate::data::{Codec, DataError};
+use crate::data::{Codec, CompactReport, DataError};
 use crate::storage::ObjectId;
 
 /// tile 是 16 KiB，object 最大 6 KiB。
@@ -304,4 +305,120 @@ fn a_large_file_under_constant_small_changes_is_rewritten_as_it_is() {
     }
     assert_eq!(codecs(&m).len(), before + 2);
     assert_eq!(codecs(&m).iter().filter(|c| **c == Codec::Zstd).count(), 3);
+}
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+fn compact(m: &Multi) -> CompactReport {
+    m.layer.compact_all_with(&mut |_, _| true).unwrap()
+}
+
+/// 一年里改了二十来次的大文本文件：顺带的整理让它变成原样存的，手动整理把它压回去。
+#[test]
+fn compacting_by_hand_compresses_again_what_small_edits_undid() {
+    let mut m = setup(2, 2);
+    m.layer.set_compact_slice_threshold(8);
+    let id = m.layer.create().unwrap();
+    let mut want = stretch(&[1; 12], KIB);
+    m.layer.write_at(id, 0, &want).unwrap();
+    m.flush(id).unwrap();
+    let small = objects(&m).values().map(|o| o.1).sum::<u64>();
+    for i in 0..20u64 {
+        m.clock.advance(DAY * 18);
+        let at = i * 541;
+        m.layer.write_at(id, at, &[9; 20]).unwrap();
+        m.flush(id).unwrap();
+        want[at as usize..at as usize + 20].fill(9);
+    }
+    assert!(codecs(&m).contains(&Codec::None));
+    let raw = |m: &Multi| {
+        let of = objects(m);
+        of.values()
+            .filter(|o| o.2 == Codec::None && o.0 > 4096)
+            .count()
+    };
+    let large = raw(&m);
+    assert!(large > 0);
+
+    // 刚改过的先不动。
+    let r = compact(&m);
+    assert_eq!((r.compressed, r.too_recent), (0, large), "{r:?}");
+    m.clock.advance(DAY * 2);
+    let before = objects(&m).values().map(|o| o.1).sum::<u64>();
+    let r = compact(&m);
+    m.layer.wait_background_writes();
+    assert_eq!((r.compressed, r.failed, r.too_recent), (large, 0, 0));
+    let after = objects(&m).values().map(|o| o.1).sum::<u64>();
+    assert_eq!(r.saved_bytes, before - after);
+    assert!(raw(&m) == 0 && after < small * 20, "{after}");
+    assert_eq!(m.layer.read_at(id, 0, 12 * KIB).unwrap(), want);
+    // 两份副本都换了，旧的过了宽限期回收，之后没有可做的。
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.clock.advance(DAY);
+    m.layer.reclaim().unwrap();
+    m.check_consistent().unwrap();
+    assert_eq!(m.controls[0].object_count(), objects(&m).len());
+    assert_eq!(compact(&m).compressed, 0);
+}
+
+/// 开关打开之前写的，从来没有整理过，也压得上；压不动的只读一遍，以后不再读。
+#[test]
+fn compacting_by_hand_compresses_what_was_written_before_the_switch() {
+    let m = setup(1, 1);
+    compression::set(&m.meta, Some(false)).unwrap();
+    let write = |byte| {
+        let id = m.layer.create().unwrap();
+        m.layer.write_at(id, 0, &content(byte)).unwrap();
+        m.flush(id).unwrap();
+        id
+    };
+    let (text, photo) = (write(1), write(0));
+    m.clock.advance(DAY * 2);
+    assert_eq!(compact(&m).compressed, 0, "关着的时候不压");
+    compression::set(&m.meta, Some(true)).unwrap();
+    // 写的时候就知道压不动的，一次也不读。
+    write(0);
+    m.clock.advance(DAY * 2);
+    let gets = m.controls[0].gets();
+    let r = compact(&m);
+    assert_eq!((r.compressed, r.failed), (1, 0), "{r:?}");
+    assert_eq!(m.controls[0].gets() - gets, 2);
+    assert_eq!(compact(&m).compressed, 0);
+    assert_eq!(m.controls[0].gets() - gets, 2, "压不动的又读了一遍");
+    assert_eq!(m.layer.read_at(text, 0, 6 * KIB).unwrap(), content(1));
+    assert_eq!(m.layer.read_at(photo, 0, 6 * KIB).unwrap(), content(0));
+}
+
+/// 可以在两个 object 之间取消；放不下时停下，不占保留空间，不接着白读。
+#[test]
+fn compressing_old_data_can_be_cancelled_and_keeps_to_the_reserve() {
+    let m = setup(1, 1);
+    compression::set(&m.meta, Some(false)).unwrap();
+    for byte in 1..=3 {
+        let id = m.layer.create().unwrap();
+        m.layer.write_at(id, 0, &content(byte)).unwrap();
+        m.flush(id).unwrap();
+    }
+    compression::set(&m.meta, None).unwrap();
+    m.clock.advance(DAY * 2);
+    m.edit_location(0, |l| {
+        l.free = Some(100_000);
+        l.reserve = 100_000;
+    });
+    let gets = m.controls[0].gets();
+    let r = compact(&m);
+    assert!(r.stopped && r.compressed == 0 && r.failed == 1, "{r:?}");
+    assert_eq!(m.controls[0].gets() - gets, 1);
+    m.edit_location(0, |l| l.reserve = 0);
+    let mut seen = Vec::new();
+    let r = m
+        .layer
+        .compact_all_with(&mut |done, total| {
+            seen.push((done, total));
+            done < 4
+        })
+        .unwrap();
+    assert!(r.cancelled && r.compressed == 1, "{r:?}");
+    assert_eq!(seen, [(0, 3), (1, 3), (2, 3), (3, 6), (4, 6)]);
+    assert_eq!(compact(&m).compressed, 2);
 }

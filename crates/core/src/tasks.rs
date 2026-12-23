@@ -511,7 +511,7 @@ impl Report {
             Report::PeriodicCheck(r) => r.checked + r.unreachable > 0,
             Report::ResumeRepair(r) => r.checked > 0,
             Report::Recheck(r) => r.changed_replicas() || r.held > 0 || !r.lost.is_empty(),
-            Report::Compact(r) => r.compacted + r.failed > 0,
+            Report::Compact(r) => r.compacted + r.compressed + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
             Report::Snapshot(_) | Report::DropWaiting(_) | Report::SpeedTest(_) => true,
@@ -590,7 +590,7 @@ impl Report {
                 paused_note(r)
             ),
             Report::Compact(r) => format!(
-                "{cancelled}整理：看了 {} 个 tile，整理了 {}{}{}",
+                "{cancelled}整理：看了 {} 个 tile，整理了 {}{}{}{}",
                 r.checked,
                 r.compacted,
                 if r.conflicts > 0 {
@@ -599,9 +599,10 @@ impl Report {
                     String::new()
                 },
                 match &r.first_error {
-                    Some(e) => format!("，{} 个没整理成（{e}）", r.failed),
+                    Some(e) => format!("，{} 个没做成（{e}）", r.failed),
                     None => String::new(),
-                }
+                },
+                compressed_note(r)
             ),
             Report::ResumeRepair(r) => format!(
                 "{cancelled}照常修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
@@ -609,6 +610,25 @@ impl Report {
             ),
         }
     }
+}
+
+/// 手动整理压缩了原样存着的 object 时补的一句。
+fn compressed_note(r: &CompactReport) -> String {
+    let mut out = String::new();
+    if r.compressed > 0 {
+        out += &format!(
+            "；压缩了 {} 个原来没有压缩的 object，每份副本省下 {}",
+            r.compressed,
+            crate::reserve::size_text(r.saved_bytes)
+        );
+    }
+    if r.too_recent > 0 {
+        out += &format!("；{} 个没有压缩的一天之内改过，这次先不压", r.too_recent);
+    }
+    if r.stopped {
+        out += "；新的写不下，后面的没有再压：旧的几分钟后回收、放出空间，之后再整理会接着压";
+    }
+    out
 }
 
 /// 检查在别的存储位置上找回了副本时补的一句。

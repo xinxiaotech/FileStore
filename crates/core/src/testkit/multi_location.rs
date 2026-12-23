@@ -1257,6 +1257,8 @@ enum Step {
     Flush(usize),
     /// 压缩的总开关。
     Compression(bool),
+    /// 过两天之后手动整理全部。
+    CompactAll,
     Truncate(usize, u64),
     /// 默认的策略（文件系统级设置）换成第几种。
     Policy(usize),
@@ -1431,6 +1433,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
             .prop_map(|(file, off, data)| Step::Write { file, off, data }),
         3 => (0..FILES).prop_map(Step::Flush),
         1 => any::<bool>().prop_map(Step::Compression),
+        1 => Just(Step::CompactAll),
         1 => (0..FILES, 0u64..50).prop_map(|(f, len)| Step::Truncate(f, len)),
         3 => (0..POLICY_VARIANTS).prop_map(Step::Policy),
         3 => (0..POLICY_VARIANTS).prop_map(Step::PreviewedPolicy),
@@ -1520,6 +1523,12 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
     for (n, step) in steps.iter().enumerate() {
         let before = copy_counts(&m, &policies);
         match step {
+            Step::CompactAll => {
+                m.clock.advance(Duration::from_secs(2 * 24 * 3600));
+                m.layer
+                    .compact_all_with(&mut |_, _| true)
+                    .map_err(|e| format!("{n} compact all {e}"))?;
+            }
             Step::Compression(on) => crate::compression::set(&m.meta, Some(*on)).unwrap(),
             Step::Write { file, off, data } => {
                 let (off, data) = (off * unit, &super::stretch(data, unit));
