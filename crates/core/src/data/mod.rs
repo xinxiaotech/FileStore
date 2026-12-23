@@ -11,6 +11,7 @@ mod error;
 mod extents;
 pub(crate) mod forecast;
 mod inspect;
+mod memory;
 mod quarantine;
 mod reconcile;
 mod refind;
@@ -113,6 +114,8 @@ pub struct Options {
     /// 写入回报完成之后还在写的副本，数据留在内存里直到写完；这些数据的总量上限。
     /// 占满时新的写入只写达到保底份数必须的那几份，别的副本留给调和器。
     pub max_background_write_bytes: u64,
+    /// 内存缓存（最近读过的 object 的内容）的总大小上限；0 是不留。
+    pub memory_cache_bytes: u64,
 }
 
 impl Default for Options {
@@ -127,6 +130,7 @@ impl Default for Options {
             max_dirty_per_blob: 32 << 20,
             max_dirty_total: 256 << 20,
             max_background_write_bytes: 64 << 20,
+            memory_cache_bytes: memory::default_limit(),
         }
     }
 }
@@ -187,6 +191,8 @@ pub struct DataLayer {
     touches: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
     /// 副本最后一次通过核对的时间，批量写进元数据库（`replicas.verified_at`）。
     pub(crate) verified: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
+    /// 最近读过的 object 的内容。
+    memory: memory::MemoryCache,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
     /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
@@ -235,6 +241,7 @@ impl DataLayer {
             view,
             clock,
             tile_size,
+            memory: memory::MemoryCache::new(options.memory_cache_bytes),
             options,
             blobs: Mutex::default(),
             flush_progress: AtomicU64::new(0),
@@ -619,20 +626,28 @@ impl DataLayer {
         };
         let mut out = vec![0u8; (end - offset) as usize];
         let spans: Vec<SliceSpan> = slices.iter().map(SliceRow::span).collect();
-        let mut fetched: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+        let mut fetched: HashMap<ObjectId, memory::Content> = HashMap::new();
+        let mut all_remembered = true;
         for seg in resolve(&spans, offset, end) {
             let s = &slices[seg.slice];
-            let data = match fetched.entry(s.object_id) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(self.fetch_object(s)?),
-            };
             let from = seg.object_offset as usize;
             let to = from + seg.len as usize;
+            let data = match fetched.entry(s.object_id) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let (data, remembered) = self.object_content(s, to as u64)?;
+                    all_remembered &= remembered;
+                    e.insert(data)
+                }
+            };
             let dst = (seg.start - offset) as usize;
             out[dst..dst + seg.len as usize].copy_from_slice(&data[from..to]);
         }
         // 读到的 object 如果在读缓存要求的存储位置上还没有副本，排队建缓存（不阻塞这次读）。
-        self.queue_read_cache(id, &slices);
+        // 都在内存里的，取的时候已经排过了。
+        if !all_remembered {
+            self.queue_read_cache(id, &slices);
+        }
         // 刷出中缓冲在下，脏缓冲在上。
         if let Some(f) = flushing {
             f.overlay(offset, &mut out);
@@ -1456,7 +1471,7 @@ impl DataLayer {
         let first_tile = start / self.tile_size;
         let last_tile = (end - 1) / self.tile_size;
         self.meta.with(|c| {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
                 "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
                  FROM slice s JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
@@ -1504,7 +1519,7 @@ impl DataLayer {
         })
     }
 
-    /// 从某个副本取整个 object 并校验。
+    /// 从某个副本取整个 object 并校验，不经过内存缓存（读 blob 用 [`Self::object_content`]）。
     ///
     /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
     /// object 搬到了别处并删掉了旧副本。在线的存储位置排在前面。

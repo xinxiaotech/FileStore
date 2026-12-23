@@ -2858,3 +2858,78 @@ fn contents_changed_elsewhere_are_read_through_a_file_that_stays_open() {
     }
     unmount(&plain, child);
 }
+
+/// 几个文件同时一小段一小段地顺着读：内容都对，每个 object 只取大约一次，不是每一段都整个重取。
+#[test]
+fn sequential_reads_do_not_fetch_the_same_object_over_and_over() {
+    if !fuse_available() {
+        eprintln!("跳过：没有 /dev/fuse 或 fusermount3");
+        return;
+    }
+    const MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mnt, disk) = (
+        dir.path().join("fs.db"),
+        dir.path().join("mnt"),
+        dir.path().join("disk"),
+    );
+    std::fs::create_dir_all(&mnt).unwrap();
+    std::fs::create_dir_all(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    let content =
+        |n: usize| -> Vec<u8> { (0..10 * MIB).map(|i| (i / 977 + n * 31) as u8).collect() };
+    let child = mount(&db, &mnt);
+    for n in 0..2 {
+        std::fs::write(mnt.join(format!("f{n}")), content(n)).unwrap();
+    }
+    unmount(&mnt, child);
+
+    // 重新挂载，内核里没有这些文件的缓存。
+    let child = mount(&db, &mnt);
+    let fetched = || -> usize {
+        let io = std::fs::read_to_string(format!("/proc/{}/io", child.0.id())).unwrap();
+        let line = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
+        line.parse().unwrap()
+    };
+    let before = fetched();
+    std::thread::scope(|s| {
+        for n in 0..2 {
+            let file = mnt.join(format!("f{n}"));
+            s.spawn(move || {
+                use std::io::Read;
+                let mut f = std::fs::File::open(file).unwrap();
+                let (mut got, mut part) = (Vec::new(), vec![0; 100_000]);
+                loop {
+                    let k = f.read(&mut part).unwrap();
+                    if k == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&part[..k]);
+                }
+                assert!(got == content(n), "f{n} 的内容不对");
+            });
+        }
+    });
+    // 每一段都重取的话是 1 GiB 以上。
+    let read = fetched() - before;
+    assert!(
+        read < 100 * MIB,
+        "读 20 MiB 从存储位置取了 {} MiB",
+        read / MIB
+    );
+    unmount(&mnt, child);
+}

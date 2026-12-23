@@ -140,6 +140,8 @@ impl Env {
             // 模型假定没刷出的写入留在缓冲里，所以关掉自动刷出。
             max_dirty_per_blob: u64::MAX,
             max_dirty_total: u64::MAX,
+            // 只留得下几个 object，让随机测试里一直有进有出。
+            memory_cache_bytes: 4096,
             ..Options::default()
         };
         DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options).unwrap()
@@ -954,6 +956,44 @@ mod tests {
         let layer = open(false);
         assert_eq!(layer.length(id).unwrap(), 52);
         assert_eq!(layer.read_at(id, 7, 45).unwrap(), data);
+    }
+
+    /// 读过的留在内存里：文件不在了、存储位置离线了照样读得到；检查直接读副本，看得出问题。
+    #[test]
+    fn recently_read_content_is_served_from_memory() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, &[1, 2, 3]).unwrap();
+        env.layer.flush(id).unwrap();
+        // 写进去的不留，第一次读要取。
+        env.control().set_offline(true);
+        assert!(env.layer.read_at(id, 0, 3).is_err());
+        env.control().set_offline(false);
+        assert_eq!(env.layer.read_at(id, 0, 1).unwrap(), [1]);
+
+        env.control().set_offline(true);
+        assert_eq!(env.layer.read_at(id, 1, 2).unwrap(), [2, 3]);
+        env.control().set_offline(false);
+        env.layer.flush_verified();
+        let verified = || -> Option<i64> {
+            let sql = "SELECT verified_at FROM replica";
+            let get = |c: &mut rusqlite::Connection| Ok(c.query_row(sql, [], |r| r.get(0))?);
+            env.meta.with(get).unwrap()
+        };
+        let before = verified();
+        env.clock.advance(Duration::from_secs(1));
+        assert_eq!(env.layer.read_at(id, 1, 2).unwrap(), [2, 3]);
+        env.layer.flush_verified();
+        assert_eq!(verified(), before);
+
+        let oid = env.control().object_ids()[0];
+        env.control().remove_directly(oid);
+        assert_eq!(env.layer.read_at(id, 0, 3).unwrap(), [1, 2, 3]);
+        assert_eq!(env.layer.check().unwrap().missing.len(), 1);
+        // 一段时间没有人读，就不留了。
+        env.clock.advance(Duration::from_secs(60));
+        env.layer.release_idle_memory();
+        assert!(env.layer.read_at(id, 0, 3).is_err());
     }
 
     #[test]
