@@ -840,6 +840,11 @@ impl Fs {
             Ok((require(tx, ino)?, truncate))
         })?;
         let truncated = truncate.map_or(Ok(()), |(blob, size)| self.data.truncate(blob, size));
+        if let Some(t) = set.mtime
+            && let Some(s) = self.open.lock().unwrap().get_mut(&ino)
+        {
+            s.retime(t);
+        }
         self.changed(ctx, &[ino]);
         truncated?;
         self.attr_of(&node)

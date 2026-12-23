@@ -65,6 +65,9 @@ pub struct FuseFs {
     gone: Arc<AtomicBool>,
     /// 在别处改了的 inode，要告诉这个挂载的内核（见 [`tell_kernel`]）。
     watch: Arc<Watch>,
+    /// 见 [`MountOptions::fresh_contents`]。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fresh_contents: bool,
 }
 
 impl Drop for FuseFs {
@@ -88,6 +91,7 @@ impl FuseFs {
             files: Mutex::default(),
             dirs: Mutex::default(),
             gone: Arc::default(),
+            fresh_contents: false,
         }
     }
 
@@ -117,6 +121,9 @@ impl FuseFs {
     }
 
     fn attr(&self, a: &Attr) -> FileAttr {
+        if self.fresh_contents {
+            self.fs.shown(a);
+        }
         let mut x = attr(a);
         x.ino = INodeNo(self.out(a.ino));
         x
@@ -201,13 +208,14 @@ fn file_type(k: Kind) -> FileType {
 }
 
 fn attr(a: &Attr) -> FileAttr {
+    let more = Duration::from_nanos(a.time_nanos.into());
     FileAttr {
         ino: INodeNo(a.ino),
         size: a.length,
         blocks: a.length.div_ceil(512),
         atime: time(a.atime),
-        mtime: time(a.mtime),
-        ctime: time(a.ctime),
+        mtime: time(a.mtime) + more,
+        ctime: time(a.ctime) + more,
         crtime: time(a.ctime),
         kind: file_type(a.kind),
         perm: a.mode & 0o7777,
@@ -241,6 +249,10 @@ impl fuser::Filesystem for FuseFs {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
         // 内核不支持时照常挂载，只是不能这样恢复。
         let _ = config.add_capabilities(fuser::InitFlags::FUSE_EXPORT_SUPPORT);
+        if self.fresh_contents {
+            // 内核每次读之前核对修改时间，变了就丢掉这个文件缓存着的内容（见 [`tell_kernel`]）。
+            let _ = config.add_capabilities(fuser::InitFlags::FUSE_AUTO_INVAL_DATA);
+        }
         Ok(())
     }
 
@@ -874,6 +886,10 @@ pub struct MountOptions {
     /// 让其他用户也能访问（需要 /etc/fuse.conf 里启用 user_allow_other，除非以超级用户运行）。
     pub allow_other: bool,
     pub read_only: bool,
+    /// 文件一直打开着时，在别处改了的内容也马上读得到；只读的挂载总是这样。只在 Linux 上有。
+    ///
+    /// 平常不开：内核只看修改时间变没变，不分是谁改的，自己每写一次，这个文件缓存着的内容也全部作废。
+    pub fresh_contents: bool,
     /// 挂载文件系统里的哪个目录（inode 号）；0 表示整个文件系统。
     pub root: u64,
 }
@@ -958,7 +974,8 @@ impl Detacher {
 pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Result<Mounted> {
     let root = if opts.root == 0 { 1 } else { opts.root };
     let path = std::fs::canonicalize(mountpoint)?;
-    let front = FuseFs::with_root(fs.clone(), root);
+    let mut front = FuseFs::with_root(fs.clone(), root);
+    front.fresh_contents = opts.fresh_contents || opts.read_only;
     let gone = front.gone.clone();
     #[cfg(target_os = "linux")]
     let watch = front.watch.clone();
@@ -985,7 +1002,12 @@ pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Re
 /// 只丢属性，这不用等任何请求。改了的名字不通知（最多过 [`TTL`] 看得到），因为没有稳妥的办法：
 /// 单独作废一个名字，内核要先拿目录的锁，锁可能正被等着本进程答复的程序拿着，这个等待打断不了，这时
 /// 本进程被强杀就收不走，挂载断不开，那个程序也一直等下去；让全部名字一起过期的，会把挂在里面的别的
-/// 文件系统撤掉。文件内容也不通知，内核要等正在读的页，同样的问题。
+/// 文件系统撤掉。
+///
+/// 文件内容也不在这里作废：内核要先拿到缓存着的每一页的锁，正在读的页要等本进程答复才放开，等待同样
+/// 打断不了。答复不了的时候（存储位置没有回应、还没轮到）本进程被强杀，这个线程收不走，挂载断不开，
+/// 等着的程序也一直等下去（试过）。[`MountOptions::fresh_contents`] 换一头来做：这里照常只丢属性，
+/// 读文件的程序读之前重新取，看到修改时间变了，由它自己丢掉旧的内容；本进程从不等，没了也只是它收到错误。
 ///
 /// 只在 Linux 上做：macFUSE 没有核对过，那里命名层自己再查一遍权限。
 #[cfg(target_os = "linux")]

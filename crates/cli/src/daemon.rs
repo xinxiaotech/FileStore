@@ -448,6 +448,7 @@ pub(crate) fn start_daemon(
                     Command::Mount {
                         mountpoint,
                         allow_other,
+                        fresh_contents,
                         web,
                         subtree,
                         read_only,
@@ -460,6 +461,7 @@ pub(crate) fn start_daemon(
                         let flags = MountFlags {
                             read_only,
                             allow_other,
+                            fresh_contents,
                         };
                         mounts.mount(&mountpoint, &subtree, flags, auto_mount)?;
                         files::outln!(

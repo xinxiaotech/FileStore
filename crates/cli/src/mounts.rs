@@ -115,6 +115,9 @@ pub fn line(
     if flags.allow_other {
         s.push_str("  允许其他用户访问");
     }
+    if flags.fresh_contents {
+        s.push_str("  内容保持最新");
+    }
     if auto_mount {
         s.push_str("  自动挂载");
     }
@@ -141,6 +144,7 @@ pub fn same_options(r: &AutoMount, subtree: &str, flags: Flags) -> bool {
 fn available(flags: Flags) -> Flags {
     Flags {
         allow_other: flags.allow_other && sys::HAS_ALLOW_OTHER,
+        fresh_contents: flags.fresh_contents && cfg!(target_os = "linux"),
         ..flags
     }
 }
@@ -746,6 +750,7 @@ mod sys {
         let opts = filestore_fuse::MountOptions {
             allow_other: flags.allow_other,
             read_only: flags.read_only,
+            fresh_contents: flags.fresh_contents,
             root,
         };
         filestore_fuse::spawn(fs.clone(), p, &opts).map_err(|e| {

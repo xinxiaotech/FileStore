@@ -125,6 +125,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         Command::Mount {
             mountpoint,
             allow_other,
+            fresh_contents,
             web,
             webdav,
             subtree,
@@ -134,6 +135,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             let flags = MountFlags {
                 read_only,
                 allow_other,
+                fresh_contents,
             };
             serve::mount(db, mountpoint, flags, web, webdav, subtree)
         }

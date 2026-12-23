@@ -2745,3 +2745,116 @@ fn a_dead_mount_with_live_mounts_inside_is_left_alone() {
     assert!(inside.is_dir());
     unmount(&m, child);
 }
+
+/// 打开着的文件在别处改了内容、长度没变：只读的挂载和选了“内容保持最新”的挂载接着读就读得到新的，
+/// 自己用内存映射改了、还没写出去的那部分不丢。
+#[test]
+fn contents_changed_elsewhere_are_read_through_a_file_that_stays_open() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    const PAGE: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    let [plain, fresh, ro] = ["plain", "fresh", "ro"].map(|n| dir.path().join(n));
+    for d in [&plain, &fresh, &ro, &disk] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "d1", "--driver", "local-dir"];
+    cli(&db, &[&add[..], &["-c", &path]].concat());
+    let child = mount(&db, &plain);
+    cli(&db, &["mount", fresh.to_str().unwrap(), "--fresh-contents"]);
+    cli(&db, &["mount", ro.to_str().unwrap(), "--read-only"]);
+
+    let size = 4 * PAGE;
+    std::fs::write(plain.join("f"), vec![b'0'; size]).unwrap();
+    let open = |d: &Path| std::fs::File::open(d.join("f")).unwrap();
+    let readers = [("内容保持最新", open(&fresh)), ("只读", open(&ro))];
+    let read = |f: &std::fs::File| {
+        let mut b = vec![0; size];
+        f.read_exact_at(&mut b, 0).unwrap();
+        b
+    };
+    // 每次改之前都读一遍，让内核缓存着旧的。
+    let changed = |how: &str, change: &dyn Fn(), new: &[u8]| {
+        for (_, f) in &readers {
+            read(f);
+        }
+        change();
+        for (what, f) in &readers {
+            wait_until(
+                &format!("{how}之后，{what}的挂载读到新的"),
+                || read(f) == new,
+            );
+        }
+    };
+    let elsewhere = std::fs::File::options().write(true).open(plain.join("f"));
+    let elsewhere = elsewhere.unwrap();
+    let mut now = vec![b'0'; size];
+    now[PAGE..PAGE + 3].copy_from_slice(b"new");
+    let write = || elsewhere.write_all_at(b"new", PAGE as u64).unwrap();
+    changed("在别的挂载上改", &write, &now);
+
+    let local = dir.path().join("local");
+    std::fs::write(&local, vec![b'2'; size]).unwrap();
+    let put = || {
+        cli(
+            &db,
+            &["file", "put", "/f", "--file", local.to_str().unwrap()],
+        )
+    };
+    changed("用命令行换掉", &put, &vec![b'2'; size]);
+
+    // 在“内容保持最新”的挂载上用内存映射改第一页，不写出去；别处改第三页。
+    let mapped = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(fresh.join("f"))
+        .unwrap();
+    // SAFETY: 映射的长度和文件一样，用完解除，之后不再用这个指针。
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            mapped.as_raw_fd(),
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED);
+        p.cast::<u8>().write_bytes(b'm', PAGE);
+        elsewhere
+            .write_all_at(b"elsewhere", 2 * PAGE as u64)
+            .unwrap();
+        let mut now = vec![b'2'; size];
+        now[..PAGE].fill(b'm');
+        now[2 * PAGE..2 * PAGE + 9].copy_from_slice(b"elsewhere");
+        wait_until("映射着的文件读到两边的改动", || {
+            read(&mapped) == now
+        });
+        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), size), now);
+        assert_eq!(libc::msync(p, size, libc::MS_SYNC), 0);
+        assert_eq!(libc::munmap(p, size), 0);
+        assert_eq!(std::fs::read(plain.join("f")).unwrap(), now);
+    }
+    drop((mapped, readers, elsewhere));
+
+    let list = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .arg("mounts")
+        .output()
+        .unwrap();
+    let list = String::from_utf8(list.stdout).unwrap();
+    let line = list.lines().find(|l| l.contains(fresh.to_str().unwrap()));
+    assert!(line.unwrap().contains("内容保持最新"), "{list}");
+    for d in [&fresh, &ro] {
+        cli(&db, &["umount", d.to_str().unwrap()]);
+    }
+    unmount(&plain, child);
+}

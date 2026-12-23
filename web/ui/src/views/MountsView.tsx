@@ -39,7 +39,7 @@ function entryChip(s: DirEntry['state']) {
 
 /** 一个挂载的选项，一句话（自动挂载另有勾选框）。 */
 function optionsText(m: MountRow): string {
-  return [m.readOnly ? '只读' : '读写', m.allowOther && '其他用户可访问'].filter(Boolean).join(' · ')
+  return [m.readOnly ? '只读' : '读写', m.allowOther && '其他用户可访问', m.freshContents && '内容保持最新'].filter(Boolean).join(' · ')
 }
 
 function statusCell(m: MountRow) {
@@ -159,6 +159,14 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
               <Field label="只挂载子目录" value={f.subtree} onChange={(v) => set('subtree', v)} hint="这个目录在挂载点上就是根目录，.. 走不出去。留空挂载整个文件系统。" />
               <Check label="只读" checked={f.readOnly} onChange={(v) => set('readOnly', v)} />
               {!win && <Check label="允许其他用户访问" hint="需要系统允许（Linux：user_allow_other）" checked={f.allowOther} onChange={(v) => set('allowOther', v)} />}
+              {d.platform === 'linux' && (
+                <Check
+                  label="内容保持最新"
+                  hint={f.readOnly ? '只读的挂载总是这样' : '一直打开着的文件在别处改了内容，也马上读得到。边写边读同一个文件（例如数据库）会慢很多'}
+                  checked={f.freshContents || f.readOnly}
+                  onChange={f.readOnly ? undefined : (v) => set('freshContents', v)}
+                />
+              )}
               <Check
                 label="常驻进程启动时自动挂载"
                 hint={d.configError ? '本机配置用不了，见上面的说明' : '记在这台机器上；常驻进程（serve 或 mount）每次启动时挂上。随系统启动要另外设置'}

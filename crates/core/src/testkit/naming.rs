@@ -1641,3 +1641,45 @@ fn a_mount_hears_of_every_change_made_elsewhere_and_not_of_its_own() {
     fs.setattr(&own, last, &set).unwrap();
     heard(&[last]);
 }
+
+/// 时间只到毫秒，靠它认内容变没变的挂载看过之后，同一毫秒里的改动也要分得开；没有这样的挂载时不变。
+#[test]
+fn a_change_in_the_millisecond_a_mount_has_seen_still_moves_the_time() {
+    let w = World::new();
+    let (fs, root) = (&w.fs, Ctx::root());
+    let f = fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;
+    fs.open(&root, f, true, true).unwrap();
+    let time = || {
+        let a = fs.getattr(f).unwrap();
+        (a.mtime, a.time_nanos)
+    };
+    let write = |b: &[u8]| fs.write(&root, f, 0, b).unwrap();
+    write(b"a");
+    let first = time();
+    write(b"b");
+    assert_eq!(time(), first, "没有挂载看过");
+
+    fs.shown(&fs.getattr(f).unwrap());
+    write(b"c");
+    let second = time();
+    assert_eq!(second.0, first.0);
+    assert_ne!(second, first);
+    fs.flush(f).unwrap();
+    assert_eq!(time(), second, "写进元数据库之后不变回去");
+
+    // 写完再把时间设回看过的那个（保留原来时间的程序）。
+    w.clock.advance(std::time::Duration::from_millis(5));
+    write(b"d");
+    let set = SetAttr {
+        mtime: Some(first.0),
+        ..Default::default()
+    };
+    fs.flush(f).unwrap();
+    fs.setattr(&root, f, &set).unwrap();
+    let third = time();
+    assert_eq!(third.0, first.0);
+    assert!(third != first && third != second);
+
+    fs.close(f).unwrap();
+    assert_eq!(time(), (first.0, 0), "都关掉之后就是原来的时间");
+}

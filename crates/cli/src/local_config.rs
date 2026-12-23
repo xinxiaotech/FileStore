@@ -7,7 +7,7 @@
 //! ```text
 //! filestore-mounts 1
 //! db /home/user/.local/share/filestore/fs.db
-//! mount /mnt/filestore / read_only=no allow_other=no
+//! mount /mnt/filestore / read_only=no allow_other=no fresh_contents=no
 //! ```
 //!
 //! 路径里的 `%`、空白和控制字符写成 `%XX`。写入先写临时文件再改名，中途出错不会留下半个文件；
@@ -178,7 +178,7 @@ impl AutoMounts {
                 "db" if f.len() == 2 && db.is_none() => {
                     db = Some(unescape(f[1]).ok_or_else(|| bad("的路径写法不对"))?);
                 }
-                "mount" if f.len() == 5 => {
+                "mount" if f.len() >= 5 => {
                     let mut m = AutoMount {
                         mountpoint: PathBuf::from(
                             unescape(f[1]).ok_or_else(|| bad("的挂载点写法不对"))?,
@@ -196,6 +196,7 @@ impl AutoMounts {
                         match k {
                             "read_only" => m.flags.read_only = v,
                             "allow_other" => m.flags.allow_other = v,
+                            "fresh_contents" => m.flags.fresh_contents = v,
                             _ => return Err(bad(&format!("有不认识的选项 {k}"))),
                         }
                     }
@@ -227,11 +228,12 @@ impl AutoMounts {
                 )
             })?;
             s.push_str(&format!(
-                "mount {} {} read_only={} allow_other={}\n",
+                "mount {} {} read_only={} allow_other={} fresh_contents={}\n",
                 escape(mp),
                 escape(&m.subtree),
                 yes_no(m.flags.read_only),
-                yes_no(m.flags.allow_other)
+                yes_no(m.flags.allow_other),
+                yes_no(m.flags.fresh_contents)
             ));
         }
         Ok(s)
@@ -313,7 +315,7 @@ mod tests {
             subtree: "/照片 2024".into(),
             flags: MountFlags {
                 read_only: true,
-                allow_other: false,
+                ..MountFlags::default()
             },
         }
     }
@@ -329,6 +331,7 @@ mod tests {
         let mut b = sample("/mnt/b");
         b.flags.read_only = false;
         b.flags.allow_other = true;
+        b.flags.fresh_contents = true;
         c.set(a.clone()).unwrap();
         c.set(b.clone()).unwrap();
         assert_eq!(c.load().unwrap(), vec![a.clone(), b.clone()]);
