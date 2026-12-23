@@ -28,12 +28,12 @@ blob(blob_id, length, created_at, delete_started_at)   -- 记录在 Create 时�
 slice(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
     索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
-object(object_id, size, stored_size, checksum, codec, key_id, live_bytes, incompressible, undecodable)   -- incompressible 为 1 表示试过压缩、压不动；undecodable 非空表示存下的字节完好、却解不开，内容是原因
+object(object_id, size, stored_size, checksum, codec, live_bytes, incompressible, undecodable)   -- incompressible 为 1 表示试过压缩、压不动；undecodable 非空表示存下的字节完好、却解不开，内容是原因
     索引 (object_id)，只含解不开的行
-replica(object_id, location_id, expire_at, verified_at, quarantined_at, quarantine_reason, fallback)   -- expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离；fallback 为 1 表示是放在备用存储位置上的备用副本
+replica(object_id, location_id, key_id, expire_at, verified_at, quarantined_at, quarantine_reason, fallback)   -- key_id 是加密这份副本的数据密钥的编号，全 0 是没有加密；expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离；fallback 为 1 表示是放在备用存储位置上的备用副本
     索引 (location_id, object_id)，只含被隔离的行
 location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
-gc_queue(object_id, location_id, due_at, claimed, lease)   -- 待物理删除的 object，详见回收设计；lease 为 1 表示进行中的写入或复制的登记
+gc_queue(object_id, location_id, key_id, due_at, claimed, lease)   -- 待物理删除的文件，详见回收设计；key_id 同副本表，和前两列一起是主键；lease 为 1 表示进行中的写入或复制的登记
 repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本：所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本，详见完整性设计
     主键 (location_id, object_id)
 ```
@@ -41,7 +41,7 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 - `object_id` 是 128 位随机数，是 `object` 的主键。`Put` 只创建不覆盖：id 已存在时存储层或数据库报错，数据层换新 id 重试。完整性靠 `checksum` 列校验。
 - `size` 是 object 解压后的大小，`stored_size` 是存下的大小；没有压缩的两者相等。占的空间、要读写的量、放不放得下都按 `stored_size` 算，文件的大小、tile、slice、`max_object_size`、`live_bytes` 都按解压后的算。
 - `codec` 是存下的字节怎么编码：`none` 是原样，`zstd` 是压缩过的，见“压缩”。
-- `object_offset` 是 object 解压后的偏移；`checksum` 对存储的字节（压缩加密之后）计算，因此不必解密就能校验。
+- `object_offset` 是 object 解压后的偏移；`checksum` 对压缩之后、加密之前的字节计算，所以各份副本共用一个；加密的副本先解密再核对。
 - `last_write` 用于判断 tile 是否闲置（整理）。
 - `live_bytes` 是该 object 中仍被 slice 引用的字节数，用来计算垃圾比。
 - 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slice` 的 `object_id` 索引反查，`object` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
@@ -56,7 +56,7 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 
 1. `WriteAt` 把数据放入该 blob 的内存缓冲。
 2. 在 `Flush`、关闭、缓冲写满、定时器或内存压力时刷出。
-3. 刷出：按 tile 边界拆分 → 按 object 上限切分 → 压缩（见“压缩”）→ 加密（暂不做）→ 生成随机 `object_id` → 在待删除表登记 → 按放置策略规划出的目标存储位置 `Put`（有写缓存则同时写到写缓存要求指定的存储位置）。
+3. 刷出：按 tile 边界拆分 → 按 object 上限切分 → 压缩（见“压缩”）→ 生成随机 `object_id` → 在待删除表登记 → 按放置策略规划出的目标存储位置 `Put`，加密的存储位置各用自己的密钥先加密（有写缓存则同时写到写缓存要求指定的存储位置）。
 4. **数据落盘后**，在一个 SQLite 事务里写入 `object`、`replica`、新 slice（`seq` 递增）、更新 tile 的 `version` 和 blob 长度，并删除第 3 步的登记。事务里还要检查该 blob 仍然存在（有记录且 `delete_started_at` 为空）；已被删除则放弃提交，第 3 步写下的 object 由登记到期后回收，不会留下属于已删除 blob 的 slice。
 
 崩溃发生在第 3、4 步之间，只会留下没有元数据引用的 object，待删除表里的登记到期后会把它删除；已提交的数据完整。未 `Flush` 的缓冲丢失，符合常规文件系统语义。
@@ -69,7 +69,7 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 
 1. 对读范围覆盖到的每个 tile，取其 slice 列表，按 `seq` 解析遮蔽关系，得到每一段应读哪个 object。
 2. 没有 slice 覆盖的部分读为零（稀疏）。
-3. 每段选一个在线的副本（优先缓存副本），取整个 object，先核对存下的字节，再解密、解压，按 `object_offset` 截取所需部分。
+3. 每段选一个在线的副本（优先缓存副本），取整个 object，加密的先解密，核对字节，再解压，按 `object_offset` 截取所需部分。
 4. 所有副本都不可用的 object，只让对应范围返回错误。
 5. 最后用内存缓冲里尚未刷出的写入覆盖结果，保证 `ReadAt` 总能读到自己刚写入的数据。
 
