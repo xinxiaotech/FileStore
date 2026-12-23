@@ -1550,27 +1550,28 @@ impl DataLayer {
                 let Some(store) = self.store(r.loc) else {
                     continue;
                 };
-                let got = store.get(object_id);
-                if got == Err(StorageError::NotFound) {
-                    self.note_failed(object_id, r.loc);
-                }
-                if let Ok(data) = got {
-                    if is_intact(&data, stored_size, checksum) {
-                        self.note_verified(object_id, r.loc);
-                        if r.cache {
-                            self.touches
-                                .lock()
-                                .unwrap()
-                                .insert((object_id, r.loc), self.clock.now());
-                        }
-                        if !corrupt.is_empty() {
-                            self.note_suspect(object_id, &corrupt);
-                        }
-                        return Ok(data);
+                let data = match store.get(object_id) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        self.note_read_error(object_id, r.loc, &e);
+                        continue;
                     }
-                    corrupt.push(r.loc);
-                    self.note_failed(object_id, r.loc);
+                };
+                if is_intact(&data, stored_size, checksum) {
+                    self.note_verified(object_id, r.loc);
+                    if r.cache {
+                        self.touches
+                            .lock()
+                            .unwrap()
+                            .insert((object_id, r.loc), self.clock.now());
+                    }
+                    if !corrupt.is_empty() {
+                        self.note_suspect(object_id, &corrupt);
+                    }
+                    return Ok(data);
                 }
+                corrupt.push(r.loc);
+                self.note_failed(object_id, r.loc);
             }
             if round == 0 {
                 candidates = self.meta.with(|c| replica_locations(c, object_id))?;

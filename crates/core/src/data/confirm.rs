@@ -8,7 +8,7 @@
 //! 移除多余的副本（`reconcile`）、淘汰缓存副本（`cache`）、不等了直接删（`waits`）都用它。
 //!
 //! 核对时间（`replica.verified_at`）也在这里记：只有整份读出、大小和校验和都对才记，之后读出来有
-//! 问题就清空，不能还当最近核对过。先记在内存里，由维护循环批量写回；判断时两边都看。
+//! 问题、或者这一份读不出来了就清空，不能还当最近核对过。先记在内存里，由维护循环批量写回；判断时两边都看。
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -20,7 +20,7 @@ use super::{DataError, DataLayer, ObjectReplicas, replicas_judged, ts};
 use crate::clock::Timestamp;
 use crate::confirm_window::Recent;
 use crate::placement::{CopyGroup, DesiredState, LocationInfo, MinCopies};
-use crate::storage::{LocationId, ObjectId};
+use crate::storage::{LocationId, ObjectId, StorageError};
 
 type Key = (ObjectId, LocationId);
 
@@ -121,6 +121,22 @@ impl DataLayer {
         })
     }
 
+    /// 一份副本现在有没有核对时间，还没写回的也算；读出过问题的没有。
+    fn has_verified_time(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
+        let notes = self.verified.notes.lock().unwrap();
+        let key = (object, loc);
+        if let Some(at) = notes.new.get(&key).or_else(|| notes.writing.get(&key)) {
+            return Ok(at.is_some());
+        }
+        self.meta.with(|c| {
+            Ok(c.prepare_cached(
+                "SELECT 1 FROM replica
+                 WHERE object_id=?1 AND location_id=?2 AND verified_at IS NOT NULL",
+            )?
+            .exists(params![object.0.as_slice(), loc.0.as_slice()])?)
+        })
+    }
+
     /// 去掉 `loc` 上那份之前，确认剩下的副本里有够保底份数的几份完好。`view` 是规划用的视图。
     /// 读副本时不占着元数据库，这期间什么都可能变，删记录的事务里要用 [`still_sure`] 再看一次。
     pub(super) fn confirm_without(
@@ -136,7 +152,14 @@ impl DataLayer {
         loop {
             let mut replicas = self.replicas_with_recent(of.object, of.began)?;
             for r in &mut replicas.counted {
-                r.recent |= of.read.contains(&r.loc);
+                if !r.recent && of.read.contains(&r.loc) {
+                    // 刚读过是好的，之后别处又读出了问题：不重读，也不算数。
+                    if self.has_verified_time(of.object, r.loc)? {
+                        r.recent = true;
+                    } else {
+                        refused.insert(r.loc);
+                    }
+                }
             }
             let online = |id| available(view, id) && !refused.contains(&id);
             let ready = |r: &super::Replica| r.recent && !refused.contains(&r.loc);
@@ -261,9 +284,24 @@ impl DataLayer {
         self.verified.note((object, loc), Some(self.clock.now()));
     }
 
-    /// 记下一份副本读出来丢失或损坏：之前的核对时间不再算数，由 `flush_verified` 清空。
+    /// 记下一份副本读出来丢失、损坏，或者读不出来：之前的核对时间不再算数，由 `flush_verified` 清空。
     pub(crate) fn note_failed(&self, object: ObjectId, loc: LocationId) {
         self.verified.note((object, loc), None);
+    }
+
+    /// 读一份副本时出了错，核对时间还算不算数。整个存储位置读不到、那里是别的盘、本进程的资源不够，
+    /// 都说明不了这一份的好坏，照旧；别的（盘上那一块坏了、没有权限、超时）不下结论，但不能再算
+    /// 确认过。分不清是哪一种时按后者算：最多多读一次。
+    pub(super) fn note_read_error(&self, object: ObjectId, loc: LocationId, e: &StorageError) {
+        let not_about_it = matches!(
+            e,
+            StorageError::Unavailable
+                | StorageError::IdentityMismatch
+                | StorageError::ProcessLimit(_)
+        );
+        if !not_about_it {
+            self.note_failed(object, loc);
+        }
     }
 
     /// 马上要在 `loc` 上记一份新的副本：以前那份留下的核对结果先写掉，不能算在新的这份上。

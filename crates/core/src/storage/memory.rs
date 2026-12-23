@@ -56,6 +56,8 @@ struct State {
     gets: usize,
     over_network: bool,
     failures: HashMap<Op, VecDeque<StorageError>>,
+    /// 读不出来的 object（盘上那一块坏了），别的照常。
+    unreadable: HashMap<ObjectId, StorageError>,
     /// 被停住的调用：进来之后等到放行才继续。
     held: HashSet<Op>,
     /// 正停着等放行的调用数。
@@ -162,6 +164,20 @@ impl Control {
     /// 当作要经过网络的存储位置。
     pub fn set_over_network(&self, over_network: bool) {
         self.disk.lock().over_network = over_network;
+    }
+
+    /// 让读这一个 object 一直返回 `error`（盘上那一块坏了），别的照常；`None` 恢复正常。
+    pub fn fail_object(&self, id: ObjectId, error: Option<StorageError>) {
+        let mut st = self.disk.lock();
+        match error {
+            Some(e) => st.unreadable.insert(id, e),
+            None => st.unreadable.remove(&id),
+        };
+    }
+
+    /// 这一个 object 现在读不读得出来（见 [`fail_object`](Self::fail_object)）。
+    pub fn object_fails(&self, id: ObjectId) -> bool {
+        self.disk.lock().unreadable.contains_key(&id)
     }
 
     /// 取消所有尚未用掉的注入故障。
@@ -374,6 +390,9 @@ impl ObjectStore for MemoryStore {
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
         self.disk.lock().gets += 1;
         let st = self.enter(Op::Get)?;
+        if let Some(e) = st.unreadable.get(&id) {
+            return Err(e.clone());
+        }
         st.objects.get(&id).cloned().ok_or(StorageError::NotFound)
     }
 

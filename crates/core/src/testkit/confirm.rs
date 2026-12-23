@@ -157,6 +157,78 @@ fn a_later_failure_cancels_an_earlier_confirmation() {
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
+/// 盘上一块坏了：存储位置在线，只有这一份读不出来。之前的核对时间不能再算数，不管是哪里读到的。
+#[test]
+fn a_copy_that_can_no_longer_be_read_is_not_confirmed_any_more() {
+    type Read = fn(&Multi, BlobId, ObjectId);
+    let reads: [(&str, Read); 3] = [
+        ("检查", |m, _, _| _ = m.layer.check().unwrap()),
+        ("用户的读取", |m, id, _| {
+            assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef")
+        }),
+        ("复制", |m, _, _| {
+            m.set_policy(named(&[0, 1, 2]));
+            assert_eq!(m.layer.reconcile().unwrap().copied, 1);
+        }),
+    ];
+    let errors = [
+        StorageError::Transient("I/O error".into()),
+        StorageError::NeedsAttention("没有权限".into()),
+    ];
+    for (what, read) in reads {
+        for error in &errors {
+            let m = Multi::new(3, named(&[0, 1]));
+            let (id, o) = one_object(&m);
+            m.layer.check().unwrap();
+            m.clock.advance(Duration::from_secs(60));
+            m.controls[0].fail_object(o, Some(error.clone()));
+            read(&m, id, o);
+            m.layer.flush_verified();
+            assert_eq!(m.verified_times()[&(o, lid(0))], None, "{what} {error}");
+            m.set_policy(named(&[0]));
+            for _ in 0..3 {
+                m.layer.reconcile().unwrap();
+            }
+            // 读得出来的留着一份（复制过的那次有两份，去掉一份是对的）。
+            assert!(at(&m, o).len() == 2, "{what} {error}");
+            assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef", "{what}");
+        }
+    }
+}
+
+/// 整个存储位置读不到、换了盘、本进程的资源不够，都说明不了这一份的好坏：核对时间留着。
+#[test]
+fn an_error_that_is_not_about_the_copy_keeps_its_time() {
+    for error in [
+        StorageError::Unavailable,
+        StorageError::IdentityMismatch,
+        StorageError::ProcessLimit("too many open files".into()),
+    ] {
+        let m = Multi::new(2, named(&[0, 1]));
+        let (id, o) = one_object(&m);
+        m.layer.check().unwrap();
+        let before = m.verified_times()[&(o, lid(0))];
+        m.controls[0].fail_object(o, Some(error.clone()));
+        m.layer.read_at(id, 0, 6).unwrap();
+        m.layer.check().unwrap();
+        assert_eq!(m.verified_times()[&(o, lid(0))], before, "{error}");
+    }
+}
+
+/// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。
+#[test]
+fn a_failure_noted_while_an_object_is_handled_counts_at_once() {
+    let m = Multi::new(3, named(&[0, 1, 2]));
+    let (_, o) = one_object(&m);
+    m.set_policy(named(&[0]));
+    *m.layer.after_confirm.lock().unwrap() = Some(Box::new(move |layer| {
+        layer.note_failed(o, lid(0));
+    }));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.removed, r.waiting), (1, 1), "{r:?}");
+    assert_eq!(at(&m, o).len(), 2);
+}
+
 /// 以前在这里的那份核对过，删掉之后又复制回来的是另一份，没有核对过。
 #[test]
 fn a_new_copy_does_not_inherit_what_was_noted_about_the_old_one() {

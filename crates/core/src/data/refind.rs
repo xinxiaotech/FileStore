@@ -143,6 +143,7 @@ impl DataLayer {
         checksum: u32,
     ) -> Result<bool, DataError> {
         let key = params![object.0.as_slice(), loc.0.as_slice()];
+        self.forget_verified(object, loc);
         let recorded = self.meta.with(|c| {
             let tx = c.transaction()?;
             let usable: bool = tx.query_row(

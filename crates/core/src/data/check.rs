@@ -154,8 +154,8 @@ impl LastCheck {
 }
 
 impl DataLayer {
-    /// 从存储设备上读出一份副本，核对大小和校验和；通过时记下最后核对时间，丢失或损坏时清空它。各种
-    /// 检查和删副本前的核对共用。
+    /// 从存储设备上读出一份副本，核对大小和校验和；通过时记下最后核对时间，丢失、损坏、或者只是这
+    /// 一份读不出来时清空它。各种检查和删副本前的核对共用。
     /// 结果只会是无误、丢失、损坏、接入不上之一。
     pub(super) fn check_replica(
         &self,
@@ -171,7 +171,10 @@ impl DataLayer {
             Ok(data) if is_intact(&data, size, checksum) => ReplicaCheck::Ok,
             Ok(_) => ReplicaCheck::Corrupt,
             Err(StorageError::NotFound) => ReplicaCheck::Missing,
-            Err(_) => ReplicaCheck::Unreachable,
+            Err(e) => {
+                self.note_read_error(object, loc, &e);
+                ReplicaCheck::Unreachable
+            }
         };
         match result {
             ReplicaCheck::Ok => self.note_verified(object, loc),
