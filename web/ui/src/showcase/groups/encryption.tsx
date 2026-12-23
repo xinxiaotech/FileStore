@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NoAnswer } from '../../api'
 import {
-  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeaked, encryptionMissing, encryptionNever, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
+  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeaked, encryptionMissing, encryptionNever, encryptionOldBackups, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
   encryptionQueued, encryptionReady, encryptionRewriting, encryptionTurningOff, encryptionWaiting, exampleKey,
 } from '../../fixtures/encryption'
 import type { EncryptionInfo } from '../../model/encryption'
@@ -48,9 +48,10 @@ export default {
     { id: 'enc-turning-off', title: '停用之后还没有换完', desc: '以前加密的在后台换成不加密的。', el: page(encryptionTurningOff) },
     { id: 'enc-pending', title: '新的主密钥准备了一半', desc: '还没有换上，可以接着做。', el: page(encryptionPending) },
     { id: 'enc-behind', title: '换了主密钥，有的离线', desc: '列出还要用旧主密钥打开的存储位置和手动备份，说清是上面的什么。', el: page(encryptionBehind) },
+    { id: 'enc-old-backups', title: '换了主密钥，以前做过加密备份', desc: '备份要旧的那把才打得开；别的都不用它了。', el: page(encryptionOldBackups) },
     { id: 'enc-leaked', title: '主密钥可能泄露，正在换掉一切', desc: '还差哪些存储位置、哪些旧快照。', el: page(encryptionLeaked) },
     { id: 'enc-leak-newer', title: '主密钥可能泄露，有的旧快照要用户删', desc: '恢复元数据库之前留下的、序号更大的快照不自动删。', el: page(encryptionLeakNewer) },
-    { id: 'enc-plain-left', title: '还有没加密的', desc: '没加密的旧快照、以前隔离的副本；恢复元数据库之后还没有查过的。', el: page(encryptionPlainLeft) },
+    { id: 'enc-plain-left', title: '还有没加密的', desc: '没加密的旧快照、以前隔离的副本；还没有查过的，上面有打不开的密钥文件的。', el: page(encryptionPlainLeft) },
     { id: 'enc-leak-ending', title: '主密钥可能泄露，快做完了', desc: '数据和快照都换了，等旧文件过了宽限期删掉。', el: page(encryptionLeakEnding) },
     { id: 'enc-missing', title: '这台机器上没有主密钥', desc: '说清数据没有坏，导入就能用。', el: page(encryptionMissing) },
     { id: 'enc-problem', title: '存主密钥的文件读不出来', desc: '不当成还没有用过加密。', el: page(encryptionProblem) },

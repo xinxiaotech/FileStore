@@ -19,7 +19,7 @@ export type StillOld = 'keys' | 'snapshot' | 'unchecked'
 export const STILL_OLD_LABEL: Record<StillOld, string> = {
   keys: '上面的密钥是旧主密钥锁着的',
   snapshot: '上面的元数据库快照是旧主密钥锁着的',
-  unchecked: '恢复元数据库之后还没有查过它',
+  unchecked: '还没有整个查过它，不知道',
 }
 
 /** 换主密钥之前做的加密的手动备份，要用旧主密钥打开；lastAt、lastName 是最近的一份。 */
@@ -49,8 +49,10 @@ export interface LocationEncryption {
   behind: StillOld[]
   /** 上面可能还有没有加密的旧元数据库快照。 */
   plainSnapshots: boolean
-  /** 恢复元数据库之后还没有整个检查过它：检查之前不销毁它的密钥。 */
+  /** 元数据库和它可能不是同一个时候的，还没有整个检查过它：检查之前不删、不重写上面的副本。 */
   unchecked: boolean
+  /** 上面打不开、没有动的密钥文件：每个是名字和原因。 */
+  unopened: string[]
   /** 启用加密之前就被隔离的、没有加密的副本数：不会换过来。 */
   plainQuarantined: number
   /** 怀疑主密钥泄露之后，还有数据没有重写。 */

@@ -502,7 +502,9 @@ fn the_old_master_key_can_go_only_when_nothing_needs_it() {
     let s = r.ok(&["key", "status"]);
     assert!(!s.contains("b：不加密，") && s.contains("by-hand"), "{s}");
     r.ok(&["metadata", "backup", r.at("again").to_str().unwrap()]);
-    assert!(!r.ok(&["key", "status"]).contains("别扔"));
+    // 新做的一份不用旧的；以前那份照样要。
+    let s = r.ok(&["key", "status"]);
+    assert!(s.contains("1 份") && s.contains("by-hand"), "{s}");
     r.back_up_master(&["--new"]);
     r.ok(&["metadata", "snapshot"]);
     r.assert_nothing_leaked(&[&first]);
@@ -656,7 +658,7 @@ fn the_web_page_can_do_everything_and_shows_the_key_only_when_asked() {
     });
     let third = r.back_up_on_the_page("?fresh=1");
     r.post("/api/encryption/master/change?leaked=1", "");
-    // 旧文件要过了宽限期才回收，那之后才销毁旧的（核心库里用假的时钟测）；这里看数据和快照都换了。
+    // 旧文件要过了宽限期才回收，那之后才算换完（核心库里用假的时钟测）；这里看数据和快照都换了。
     r.wait_for("数据和快照都换掉", || {
         let s = r.encryption();
         s.contains("\"snapshots_left\":[]")

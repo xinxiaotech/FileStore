@@ -79,8 +79,10 @@ pub(crate) fn status(svc: &Services) -> R {
             ("behind", still_old(&l.behind)),
             // 上面可能还有没有加密的旧快照。
             ("plain_snapshots", l.plain_snapshots.to_string()),
-            // 元数据库可能比它旧，还没有整个检查过它。
+            // 元数据库和它可能不是同一个时候的，还没有整个检查过它。
             ("unchecked", l.unchecked.to_string()),
+            // 上面打不开、没有动的密钥文件，名字和原因。
+            ("unopened", strings(&l.unopened)),
             // 启用加密之前就被隔离的、没有加密的副本：不会换过来。
             ("plain_quarantined", l.plain_quarantined.to_string()),
             // 怀疑主密钥泄露之后，还有数据用着那之前的密钥。

@@ -96,6 +96,11 @@ function MasterKeyCard({ data: d, onBackup, onImport, onChange }: EncryptionView
         {d.wanted.length > 0 && (
           <Note kind="warn">有的内容还要另一把主密钥（编号 {d.wanted.join('、')}）才打得开，把它也导入。</Note>
         )}
+        {d.oldBackups && (
+          <Note kind="info">
+            {`换主密钥之前做的加密备份 ${d.oldBackups.count} 份，只有旧主密钥打得开，最近的是 `}<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.oldBackups.lastName}</span>{`（${dateTime(d.oldBackups.lastAt)}）。还要它们的话，旧主密钥的备份别扔。`}
+          </Note>
+        )}
         <div className="row">
           <button type="button" className="btn" onClick={onBackup}>再备份一次</button>
           <button type="button" className="btn" onClick={() => onChange(false)}>换主密钥</button>
@@ -118,7 +123,8 @@ function StateChips({ l }: { l: LocationEncryption }) {
       {left && <Chip kind="info">{left}</Chip>}
       {l.leaked && <Chip kind="warn">还没有换完</Chip>}
       {l.plainSnapshots && <Chip kind="warn">有没加密的旧快照</Chip>}
-      {l.unchecked && <Chip kind="warn">恢复之后还没有查过</Chip>}
+      {l.unchecked && <Chip kind="warn">还没有查过</Chip>}
+      {l.unopened.length > 0 && <Chip kind="warn">有打不开的密钥文件</Chip>}
       {l.plainQuarantined > 0 && <Chip kind="warn">{`${l.plainQuarantined.toLocaleString()} 份被隔离的没有加密`}</Chip>}
     </span>
   )
@@ -164,8 +170,10 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
   const behind = d.locations.filter((l) => l.behind.length > 0)
   const plain = d.locations.filter((l) => l.plainSnapshots).map((l) => l.name)
   const newer = d.leak?.snapshotsNewer ?? []
+  const unchecked = d.locations.filter((l) => l.unchecked).map((l) => l.name)
+  const unopened = d.locations.filter((l) => l.unopened.length > 0)
   const quarantined = d.locations.filter((l) => l.plainQuarantined > 0).map((l) => l.name)
-  if (left === 0 && behind.length === 0 && plain.length === 0 && quarantined.length === 0 && !d.oldBackups && !d.leak && !running) return null
+  if (left === 0 && behind.length === 0 && plain.length === 0 && quarantined.length === 0 && unchecked.length === 0 && unopened.length === 0 && !d.leak && !running) return null
   const state = running
     ? running.paused ? '已暂停' : '正在换'
     : held ? '等恢复之后的检查做完' : queued ? '排着，等别的任务做完' : left > 0 ? '等着做' : null
@@ -180,18 +188,24 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
             {newer.length > 0 && ` ${newer.join('、')} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了，删掉它们，再做一次快照。`}
             {left > 0 || behind.length > 0 || d.leak.snapshotsLeft.length > newer.length
               ? ' 离线、只读的存储位置要能写入了才换得了。'
-              : newer.length === 0 && '都重写好了，等旧的文件删掉（一般几分钟），旧主密钥就作废。'}
+              : newer.length === 0 && '都重写好了，等旧的文件删掉（一般几分钟），旧主密钥就打不开留在存储位置上的任何东西了。'}
           </Note>
         )}
-        {(behind.length > 0 || d.oldBackups) && (
+        {behind.length > 0 && (
           <Note kind="warn">
             <b>旧主密钥的备份先别扔</b>，还要用它打开：
             <ul style={{ margin: '4px 0 0', paddingLeft: 20 }}>
               {behind.map((l) => <li key={l.id}>{l.name}：{l.behind.map((w) => STILL_OLD_LABEL[w]).join('，')}。{l.unchecked ? '上线之后自动检查、更新。' : '能写入时自动更新。'}</li>)}
-              {d.oldBackups && <li>{`换之前做的加密备份 ${d.oldBackups.count} 份，最近的是 `}<span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.oldBackups.lastName}</span>{`（${dateTime(d.oldBackups.lastAt)}）。在设置页重新备份一次元数据库，就用不着它们了。`}</li>}
             </ul>
           </Note>
         )}
+        {unchecked.length > 0 && <Note kind="warn">{unchecked.join('、')} 还没有整个查过：元数据库和它可能不是同一个时候的，查过之前不删、不重写上面的副本。在线时自动查。再也接不上、或者有副本一直读不出来的，移除它才不再等。</Note>}
+        {unopened.map((l) => (
+          <Note key={l.id} kind="warn">
+            {l.name} 上有打不开的密钥文件，没有动它：
+            <ul style={{ margin: '4px 0 0', paddingLeft: 20 }}>{l.unopened.map((f) => <li key={f} style={{ overflowWrap: 'anywhere' }}>{f}</li>)}</ul>
+          </Note>
+        ))}
         {plain.length > 0 && <Note kind="warn">{plain.join('、')} 上可能还有没加密的旧元数据库快照，里面有全部文件名。能写入时自动换成加密的。</Note>}
         {quarantined.length > 0 && <Note kind="warn">{quarantined.join('、')} 上有启用加密之前就被隔离的副本，没有加密，也不会换过来：删掉它们之前一直在。</Note>}
         {left > 0 && <span>{`还有 ${left.toLocaleString()} 份副本（${size(bytes)}）要换过来。在后台一份份地做，期间照常读写。`}</span>}
@@ -310,7 +324,7 @@ export function ChangeMasterKeyDialog(p: { leaked: boolean; offline: string[]; b
     ? [
         '换一把新的主密钥，重新备份。',
         '已经加密的数据在后台全部重写一遍，数据多时要很久，网盘上会占流量。期间照常读写。',
-        '旧的元数据库快照换成新的，最后作废旧主密钥。',
+        '旧的元数据库快照换成新的。都做完之后，旧主密钥打不开留在存储位置上的任何东西。',
       ]
     : ['换一把新的主密钥，重新备份。', '数据不用重写，马上就好。']
   return (

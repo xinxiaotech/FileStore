@@ -110,7 +110,7 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
             state += &format!("，{}，旧主密钥的备份别扔", still_old(&l.behind));
         }
         if l.unchecked {
-            state += "，元数据库可能比它旧：整个检查一遍（serve 或 mount 运行时自动做）之前，不销毁它的密钥，也不删它上面打不开的密钥";
+            state += "，还没有整个查过（元数据库和它可能不是同一个时候的）：查过之前不删、不重写上面的副本。serve 或 mount 运行时、它在线时自动查；一直查不完、不要里面的东西了，可以移除它";
         }
         if l.plain_snapshots {
             state += "，上面可能还有没有加密的旧元数据库快照，里面有全部文件名（能写入时换掉）";
@@ -120,6 +120,9 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
                 "，有 {} 份启用加密之前就被隔离的副本没有加密（删掉它们之前一直在）",
                 l.plain_quarantined
             );
+        }
+        for f in &l.unopened {
+            state += &format!("，上面有打不开的密钥文件，没有动它：{f}");
         }
         if l.leaked {
             state += "，还有数据用着泄露之前的密钥";
@@ -162,7 +165,7 @@ fn still_old(what: &[StillOld]) -> String {
 /// 换主密钥之前做的加密备份。
 fn old_backups(b: &OldBackups) -> String {
     format!(
-        "换主密钥之前用 metadata backup 做的加密备份有 {} 份，要用旧主密钥打开，最近的是 {}（{}）。重新做一份之前，旧主密钥的备份别扔",
+        "换主密钥之前用 metadata backup 做的加密备份有 {} 份，要用旧主密钥打开，最近的是 {}（{}）。还要这些备份的话，旧主密钥的备份别扔",
         b.count,
         b.last_name,
         filestore_core::snapshot::readable_time(b.last_at_ms)
@@ -324,13 +327,14 @@ pub(crate) fn change(layer: &DataLayer, leaked: bool, out: &mut dyn Write) -> Re
     if leaked {
         line(
             "换上了新主密钥，各加密的存储位置也换了新的密钥。serve 或 mount 运行时会把已有的数据都重写一遍、\
-             把旧的元数据库快照换掉，都做完之后销毁旧的（key status 看进度）。别人已经拷走的旧数据救不回来。",
+             把旧的元数据库快照换掉（key status 看进度）；都做完之后，存储位置上没有旧主密钥打得开的东西了。\
+             别人已经拷走的旧数据救不回来。",
         )?;
     } else {
         line("换上了新主密钥。数据没有动，不用重写。")?;
     }
     if old.is_none() {
-        return line("各存储位置都更新了，旧主密钥的备份可以不要了。");
+        return line("各存储位置都更新了，现在有的都用新主密钥打得开，旧主密钥的备份可以不要了。");
     }
     line("旧主密钥的备份现在别扔，这些还要用它打开：")?;
     for (name, what) in &old.locations {
