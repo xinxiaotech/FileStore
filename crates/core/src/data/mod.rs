@@ -184,6 +184,8 @@ pub struct DataLayer {
     blobs: Mutex<HashMap<BlobId, Arc<Blob>>>,
     /// 见 [`DataLayer::flush_progress`]。
     flush_progress: AtomicU64,
+    /// 刷出全部时多久没有进展就加一个线程，平时是 [`FLUSH_STALL`]。
+    pub(crate) flush_stall: Duration,
     /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
     dirty_total: Mutex<u64>,
     dirty_drained: std::sync::Condvar,
@@ -250,6 +252,7 @@ impl DataLayer {
             options,
             blobs: Mutex::default(),
             flush_progress: AtomicU64::new(0),
+            flush_stall: FLUSH_STALL,
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
@@ -419,7 +422,7 @@ impl DataLayer {
                 let now = self.flush_progress();
                 if now != seen.0 {
                     seen = (now, Instant::now());
-                } else if seen.1.elapsed() >= FLUSH_STALL
+                } else if seen.1.elapsed() >= self.flush_stall
                     && waiting() > 0
                     && threads.len() < FLUSH_THREADS_MAX
                 {

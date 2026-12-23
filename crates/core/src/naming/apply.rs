@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rusqlite::{Connection, params};
 
 use super::rules::{self, RuleId, RuleLine, RuleResult};
-use super::{Fs, FsError, Ino, Kind, ROOT, require};
+use super::{Ctx, Fs, FsError, Ino, Kind, ROOT, require};
 use crate::clock::Timestamp;
 use crate::data::BlobId;
 use crate::placement::Tags;
@@ -595,6 +595,7 @@ impl Fs {
                 },
             ))
         })?;
+        self.changed(&Ctx::root(), &[ino]);
         if let Some(b) = blob {
             self.data.invalidate(&[b]);
         }

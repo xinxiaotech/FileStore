@@ -7,6 +7,7 @@ import { NotImplementedHost } from './components/notImplemented'
 import { useLoad, useNow } from './hooks'
 import type { Connection, Notice } from './model/fileOps'
 import { PAGE_LABEL, type NavItem, type PageId } from './model/shell'
+import { DriversPage } from './pages/DriversPage'
 import { FilesPage } from './pages/FilesPage'
 import { LocationsPage } from './pages/LocationsPage'
 import { MountsPage } from './pages/MountsPage'
@@ -104,6 +105,7 @@ function Main() {
         {route.page === 'policy' && (route.rest[0] === 'apply' ? <ApplyRulesPage key={route.rest.join('/')} dir={'/' + route.rest.slice(1).join('/')} /> : <PolicyPage />)}
         {route.page === 'tasks' && <TasksPage />}
         {route.page === 'mounts' && <MountsPage />}
+        {route.page === 'drivers' && <DriversPage />}
         {route.page === 'settings' && <SettingsPage />}
       </AppShell>
       <NotImplementedHost />

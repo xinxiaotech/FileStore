@@ -2293,3 +2293,68 @@ fn lowering_copies_reads_the_one_to_keep_before_removing_the_other() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("最长 30 天"));
     assert!(show(&["--builtin"]).contains("内置默认"));
 }
+
+/// 元数据库里有全部文件名：新建的、备份和恢复出来的都只有属主能读写；已经有的不改权限，只提醒。
+#[cfg(unix)]
+#[test]
+fn a_new_metadata_database_and_its_copies_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    let chmod = |p: &Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let private = |p: &Path| {
+        let mode = std::fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600, "{}", p.display());
+    };
+    chmod(dir.path(), 0o755);
+    let (db, disk, backup) = (at("fs.db"), at("disk"), at("backup.db"));
+    std::fs::create_dir(&disk).unwrap();
+    ok(&db, &["fs", "create"], None);
+    ok(&db, &["fs", "reserve", "0"], None);
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "d1", "--driver", "local-dir"];
+    ok(&db, &[&add[..], &["-c", &path]].concat(), None);
+    private(&db);
+    {
+        // 开着、写过时才有 WAL 和共享内存。
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        meta.set_fs_name("n").unwrap();
+        private(&at("fs.db-wal"));
+        private(&at("fs.db-shm"));
+    }
+    ok(&db, &["metadata", "backup", backup.to_str().unwrap()], None);
+    private(&backup);
+    ok(&db, &["metadata", "snapshot"], None);
+    let find = Command::new("find")
+        .arg(&disk)
+        .args(["-type", "f", "-size", "+4k"])
+        .output()
+        .unwrap();
+    let found = String::from_utf8(find.stdout).unwrap();
+    assert!(found.lines().count() > 0);
+    found.lines().for_each(|l| private(Path::new(l)));
+
+    // 从别人能读的备份和从快照恢复出来的也一样。
+    chmod(&backup, 0o644);
+    let (restored, recovered) = (at("restored.db"), at("recovered.db"));
+    let from = backup.to_str().unwrap();
+    ok(&restored, &["metadata", "restore", from], None);
+    private(&restored);
+    let from = disk.to_str().unwrap();
+    ok(&recovered, &["metadata", "recover", "--from", from], None);
+    private(&recovered);
+
+    let warned = || {
+        let said = ok(&db, &["maintain", "status"], None);
+        said.contains("别的用户能读元数据库")
+    };
+    assert!(!warned());
+    chmod(&db, 0o644);
+    assert!(warned());
+    let mode = std::fs::metadata(&db).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644, "已经有的不改");
+    chmod(dir.path(), 0o700);
+    assert!(!warned(), "目录进不去就读不到");
+}

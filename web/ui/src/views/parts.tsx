@@ -148,12 +148,15 @@ export function Field(p: {
   mono?: boolean
   onChange?: (v: string) => void
   placeholder?: string
+  /** 密钥：不显示填了什么，浏览器也不记。 */
+  secret?: boolean
 }) {
   return (
     <label className="field">
       <span>{p.label}</span>
       <input
-        type="text"
+        type={p.secret ? 'password' : 'text'}
+        autoComplete={p.secret ? 'new-password' : undefined}
         value={p.value}
         placeholder={p.placeholder}
         className={p.mono ? 'mono' : undefined}

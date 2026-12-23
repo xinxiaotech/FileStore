@@ -7,6 +7,8 @@ export interface MountRow {
   readOnly: boolean
   /** 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。 */
   allowOther: boolean
+  /** 内容保持最新：文件一直打开着时，在别处改了的内容也马上读得到。只在 Linux 上有。 */
+  freshContents: boolean
   /** 自动挂载：记在本机配置里，常驻进程启动时挂上。 */
   autoMount: boolean
   /** 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能勾选自动挂载。 */
@@ -22,6 +24,7 @@ export interface MountForm {
   subtree: string
   readOnly: boolean
   allowOther: boolean
+  freshContents: boolean
   /** 自动挂载：记进本机配置，常驻进程启动时挂上。 */
   autoMount: boolean
 }

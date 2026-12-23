@@ -1100,11 +1100,12 @@ fn fetch(
     let tmp = TempFile::beside(target, recovery::RECOVER);
     let at = |e: std::io::Error| Target(format!("{}：{e}", tmp.0.display()));
     {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp.0)
-            .map_err(at)?;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        // 它会成为元数据库：只有属主能读写。
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let file = o.open(&tmp.0).map_err(at)?;
         let mut out = Output { file, error: None };
         let got = store.get_snapshot(&name.format(), &mut out);
         if let Some(e) = out.error {

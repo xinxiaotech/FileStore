@@ -75,8 +75,8 @@ pub(crate) fn get(svc: &Services, req: &Request) -> R {
         None => None,
     };
     // 命令行可能刚改过记录，或者刚添加了它。
-    svc.live
-        .attach_added(&svc.layer, &filestore_core::storage::builtin_drivers());
+    let drivers: std::sync::Arc<dyn filestore_core::storage::DriverSource> = svc.drivers.clone();
+    svc.live.attach_added(&svc.layer, &drivers);
     svc.live.invalidate();
     let changes = [change];
     let p = preview(&svc.layer, param(req, "name")?, &changes, &mut |at| {

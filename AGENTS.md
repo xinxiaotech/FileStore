@@ -7,6 +7,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`local_config.rs` 本机配置（自动挂载的记录，不进元数据库）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
+- 外部驱动（单独的程序，经标准输入输出通信，设计在 `docs/design/external-drivers.md`）：`crates/core/src/storage/external` 是说明文件、启用、进程和协议，`crates/core/src/storage/contract.rs` 是 `driver test` 逐项做的检查，`crates/cli/src/drivers_cmd.rs` 是命令；`crates/driver-rclone` 是 rclone 驱动，`drivers/example-dir` 是给写驱动的人看的 Python 例子（测试也用它）。改了协议要同时改这几处和设计文档。
 - `web/ui/src`：网页前端源码（React + TypeScript）。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
   - `views/`：各页面和对话框的视图，只收数据和回调，不取数据、不读时钟。`model/` 是界面用的数据形状（小驼峰），`fixtures/` 是示意数据，`showcase/` 是展示页，把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）：左边目录、右边一次一组，地址是 `#组/故事`（只写故事 id 也行）。故事在 `showcase/groups/` 里，一组一个文件，只给这一组用的部件也放在那个文件里；新的一组放一个新文件就会出现，不用登记；组和故事的 id 都不能重复。视图加展示页就是网页界面的预期样子。
   - `pages/`：一个页面一个容器，取数据、调接口、管对话框，把结果交给视图。`App.tsx` 判断要不要先创建文件系统、装外框、切换页面；`route.ts` 是地址里 `#` 后面的页面和路径；`app.ts` 是各页面共用的数据（状态、存储位置、时间、提示条）。
@@ -15,6 +16,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 ## 文档
 
+- `docs/guide/` 是给用户的教程，用普通的话写；每一步注明有没有试过。
 - 设计文档只写意图，不写完成情况。哪些没做、哪些与设计不一致，记在 `docs/design/status.md`，只列部分完成和未做的。改动功能的提交要同步改它。
 - 代码和文档不一致时，同步文档。
 - 网页界面的预期样子是 `web/ui/src/views` 加展示页（见上）。改了界面的预期行为要同步改它和 `fixtures`；它和实现不一致的地方记在 `status.md`。
@@ -39,6 +41,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - 挂载相关的测试（`crates/cli/tests/mount.rs` 等）需要系统装有 FUSE 和 `/dev/fuse`。
 - `tests/pjdfstest/run.sh`：在容器里挂载并跑 POSIX 一致性测试（需要 Docker 和 `/dev/fuse`，先 `cargo build --release -p filestore-cli`）。改了命名层或挂载前端要跑。
 - `tests/winfsp/smoke.ps1`：Windows 上真实 WinFsp 的冒烟测试，只在 CI 的 `windows-mount` 任务里跑。
+- 外部驱动的测试要用 Python 3.8 以上，rclone 驱动的（`crates/driver-rclone/tests/rclone.rs`）要在搜索路径里有 rclone 1.64 以上；没有时跳过并在输出里说明，`cargo test` 照样通过。改了 rclone 驱动要在有 rclone 的环境里跑一遍。
 - 崩溃测试（`crates/cli/tests/crash.rs`）：持续上传时强杀服务进程，重启后核对数据。
 
 ## 验证网页界面

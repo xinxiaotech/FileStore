@@ -32,13 +32,21 @@ impl MountStatus {
     }
 }
 
+/// 挂载时可以开关的选项。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountFlags {
+    pub read_only: bool,
+    /// 是否允许其他用户访问。Windows 的挂载没有这个选项，总是 false。
+    pub allow_other: bool,
+    /// 文件一直打开着时，在别处改了的内容也马上读得到。只在 Linux 上有，别的系统总是 false。
+    pub fresh_contents: bool,
+}
+
 /// 列表里的一个挂载：挂载点、挂载时的选项和现在的状态。
 pub struct MountInfo {
     pub mountpoint: String,
     pub subtree: String,
-    pub read_only: bool,
-    /// 是否允许其他用户访问。
-    pub allow_other: bool,
+    pub flags: MountFlags,
     /// 记在本机配置里，常驻进程启动时自动挂载。
     pub auto_mount: bool,
     /// 前台运行的 mount 在命令行上给的挂载：只在这次运行里有效，不能自动挂载。
@@ -61,8 +69,7 @@ pub trait MountControl: Send + Sync {
         &self,
         mountpoint: &str,
         subtree: &str,
-        read_only: bool,
-        allow_other: bool,
+        flags: MountFlags,
         auto_mount: bool,
     ) -> Result<(), String>;
     /// 让列表里的一个挂载自动挂载，或不再自动挂载（只改本机配置里的记录）。
@@ -140,8 +147,9 @@ fn mount_json(m: &MountInfo) -> String {
     json::object(&[
         ("mountpoint", json::string(&m.mountpoint)),
         ("subtree", json::string(&m.subtree)),
-        ("read_only", m.read_only.to_string()),
-        ("allow_other", m.allow_other.to_string()),
+        ("read_only", m.flags.read_only.to_string()),
+        ("allow_other", m.flags.allow_other.to_string()),
+        ("fresh_contents", m.flags.fresh_contents.to_string()),
         ("auto_mount", m.auto_mount.to_string()),
         ("this_run_only", m.this_run_only.to_string()),
         ("status", json::string(m.status.name())),
@@ -191,8 +199,11 @@ pub fn mount(svc: &Services, req: &Request) -> R {
         .mount(
             param(req, "mountpoint")?,
             if subtree.is_empty() { "/" } else { subtree },
-            crate::flag(req, "read_only")?,
-            crate::flag(req, "allow_other")?,
+            MountFlags {
+                read_only: crate::flag(req, "read_only")?,
+                allow_other: crate::flag(req, "allow_other")?,
+                fresh_contents: crate::flag(req, "fresh_contents")?,
+            },
             crate::flag(req, "auto_mount")?,
         )
         .map_err(|e| (409, e))?;
@@ -327,8 +338,11 @@ mod tests {
         let mut m = MountInfo {
             mountpoint: "/mnt/a b".into(),
             subtree: "/照片".into(),
-            read_only: true,
-            allow_other: true,
+            flags: MountFlags {
+                read_only: true,
+                allow_other: true,
+                fresh_contents: true,
+            },
             auto_mount: true,
             this_run_only: false,
             status: MountStatus::Mounted,
@@ -336,7 +350,7 @@ mod tests {
         };
         assert_eq!(
             mount_json(&m),
-            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"auto_mount":true,"this_run_only":false,"status":"mounted","error":null}"#
+            r#"{"mountpoint":"/mnt/a b","subtree":"/照片","read_only":true,"allow_other":true,"fresh_contents":true,"auto_mount":true,"this_run_only":false,"status":"mounted","error":null}"#
         );
         m.status = MountStatus::UnmountedExternally;
         assert!(mount_json(&m).ends_with(r#","status":"unmounted-externally","error":null}"#));

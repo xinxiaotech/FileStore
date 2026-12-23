@@ -20,7 +20,7 @@ use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
 use crate::storage::managed::{Health, ManagedOptions, ManagedStore, WeakManaged};
-use crate::storage::{Config, Driver, LocationId, ObjectId, ObjectStore, StorageError};
+use crate::storage::{Config, DriverSource, LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,21 +81,11 @@ fn decode(s: &str) -> Config {
     c
 }
 
-fn find_driver<'a>(
-    drivers: &'a [Arc<dyn Driver>],
-    name: &str,
-) -> Result<&'a Arc<dyn Driver>, ControlError> {
-    drivers
-        .iter()
-        .find(|d| d.info().name == name)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的驱动")))
-}
-
 /// 添加存储位置：检查配置，接入，要求目录里还没有身份标记，写入标记，再记录。添加之后是待启用，
 /// 不接收任何数据，用 [`set_desired`] 启用。
 pub fn add(
     meta: &Meta,
-    drivers: &[Arc<dyn Driver>],
+    drivers: &dyn DriverSource,
     clock: &dyn Clock,
     name: &str,
     driver: &str,
@@ -121,7 +111,8 @@ pub fn add(
     if taken > 0 {
         return Err(ControlError(format!("名称 {name} 已被使用")));
     }
-    let d = find_driver(drivers, driver)?;
+    let d = drivers.find(driver).map_err(ControlError)?;
+    let config = d.complete(config);
     d.check(&config).map_err(ControlError)?;
     let store = d
         .open(&config)
@@ -129,17 +120,17 @@ pub fn add(
     let result = (|| {
         match store.identity() {
             Ok(None) => {}
-            Ok(Some(_)) => {
-                return Err(ControlError(
-                    "这个存储位置已有身份标记，已被某个文件系统使用，拒绝添加".into(),
-                ));
+            Ok(Some(found)) => {
+                return Err(ControlError(format!(
+                    "这个存储位置已有身份标记（{found}），已被某个文件系统使用，拒绝添加"
+                )));
             }
             Err(e) => return Err(ControlError(format!("无法读取身份标记：{e}"))),
         }
         let id = LocationId(random16());
         store
             .init(id)
-            .map_err(|e| ControlError(format!("无法写入身份标记：{e}")))?;
+            .map_err(|e| take_back(store.as_ref(), id, format!("无法写入身份标记：{e}")))?;
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
@@ -147,7 +138,8 @@ pub fn add(
                 params![id.0.as_slice(), name, driver, encode(&config), now, desired_name(DesiredState::Pending)],
             )?;
             Ok(())
-        })?;
+        })
+        .map_err(|e| take_back(store.as_ref(), id, format!("没能记下这个存储位置：{e}")))?;
         Ok(LocationRecord {
             id,
             name: name.into(),
@@ -165,6 +157,38 @@ pub fn add(
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
     let _ = store.close();
     result
+}
+
+/// 添加没有成功（`why`）时标记可能已经写下了，例如驱动写完、没来得及回答就退出了。留着它，再添加时会
+/// 说已被别的文件系统使用：是刚生成的 `id` 就撤掉，撤不掉的说清楚要删什么。
+fn take_back(store: &dyn ObjectStore, id: LocationId, why: String) -> ControlError {
+    // 退出了的驱动隔一会儿才重新启动，等它。
+    let begun = std::time::Instant::now();
+    let found = loop {
+        match store.identity_from_device() {
+            Err(_) if begun.elapsed() < std::time::Duration::from_secs(10) => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            r => break r,
+        }
+    };
+    let undone = match found {
+        Ok(Some(found)) if found == id => store.claim(id).and_then(|()| store.uninit(id)),
+        Ok(_) => return ControlError(why),
+        Err(e) => {
+            return ControlError(format!(
+                "{why}。之后读不到那里（{e}），不知道标记写下了没有：再添加时如果说已有身份标记（{id}），\
+                 就是这次留下的，删掉它（一般是根目录里的 .location 文件）就能重新添加"
+            ));
+        }
+    };
+    ControlError(match undone {
+        Ok(()) => format!("{why}。写下了的身份标记已经撤掉，可以重新添加"),
+        Err(_) => format!(
+            "{why}。身份标记其实写下了，没能撤掉：再添加之前先删掉它，一般是根目录里的 .location 文件，\
+             内容是 {id}"
+        ),
+    })
 }
 
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
@@ -1028,7 +1052,7 @@ impl LiveLocations {
     pub fn attach_added(
         self: &Arc<Self>,
         layer: &Arc<crate::data::DataLayer>,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &Arc<dyn DriverSource>,
     ) -> Vec<String> {
         let added: Vec<LocationRecord> = {
             let records = list(&self.meta).unwrap_or_default();
@@ -1038,11 +1062,11 @@ impl LiveLocations {
         };
         let mut attached = Vec::new();
         for rec in added {
-            let (live, layer, drivers) = (self.clone(), layer.clone(), drivers.to_vec());
+            let (live, layer, drivers) = (self.clone(), layer.clone(), drivers.clone());
             let (done, wait) = std::sync::mpsc::channel();
             let name = rec.name.clone();
             let _ = std::thread::Builder::new().spawn(move || {
-                let _ = done.send(live.attach_once(&layer, &drivers, &rec));
+                let _ = done.send(live.attach_once(&layer, drivers.as_ref(), &rec));
             });
             if wait.recv_timeout(std::time::Duration::from_secs(5)) == Ok(true) {
                 attached.push(name);
@@ -1055,7 +1079,7 @@ impl LiveLocations {
     fn attach_once(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         rec: &LocationRecord,
     ) -> bool {
         // 占不到：正由添加它的网页请求接入。
@@ -1098,7 +1122,7 @@ impl LiveLocations {
     pub fn attach_new(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         name: &str,
     ) -> Result<(), String> {
         let rec = list(&self.meta)
@@ -1129,9 +1153,7 @@ impl LiveLocations {
         store: Arc<dyn ObjectStore>,
         auto: bool,
     ) {
-        let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
-        // 先查一次空间：保留空间的判断从第一次写入起就要用。
-        let _ = m.stat();
+        let m = managed(id, store);
         layer.attach(id, m.clone());
         self.managed.write().unwrap().push((id, m));
         self.problems.lock().unwrap().retain(|(i, _)| *i != id);
@@ -1180,6 +1202,11 @@ impl LiveLocations {
                     Some(h) => h.last_error().map(|e| e.message),
                     None => self.problem_of(r.id),
                 };
+                // 刚添加、正在接入的：还没有结果，不用等用户做什么。
+                if health.is_none() && reason.is_none() && self.busy.lock().unwrap().contains(&r.id)
+                {
+                    return None;
+                }
                 let reachable = self.reachable(r.id);
                 let failed = health.is_some() || reason.is_some();
                 Some(Waiting {
@@ -1343,7 +1370,7 @@ impl LiveLocations {
     pub fn bring_online(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         name: &str,
     ) -> Result<BroughtOnline, OnlineError> {
         let id = find_by_name(&self.meta, name).map_err(|e| OnlineError::Failed(e.0))?;
@@ -1358,7 +1385,7 @@ impl LiveLocations {
     fn reattach(
         &self,
         layer: &crate::data::DataLayer,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         id: LocationId,
         auto: bool,
     ) -> Result<BroughtOnline, OnlineError> {
@@ -1648,9 +1675,9 @@ impl fmt::Display for AttachError {
 /// 接入一个存储位置：打开实例并核对身份标记。
 fn attach_one(
     rec: &LocationRecord,
-    drivers: &[Arc<dyn Driver>],
+    drivers: &dyn DriverSource,
 ) -> Result<Arc<dyn ObjectStore>, AttachError> {
-    let d = find_driver(drivers, &rec.driver).map_err(|e| AttachError::Other(e.0))?;
+    let d = drivers.find(&rec.driver).map_err(AttachError::Other)?;
     let store = d
         .open(&rec.config)
         .map_err(|e| AttachError::Other(e.to_string()))?;
@@ -1669,22 +1696,46 @@ fn attach_one(
     Err(r)
 }
 
+/// 接入之后查第一次空间最多等多久。
+const FIRST_STAT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 接入了的实例包上管理句柄，先查一次空间：一次性的命令没有后台的查询。
+fn managed(id: LocationId, store: Arc<dyn ObjectStore>) -> Arc<ManagedStore> {
+    let m = Arc::new(ManagedStore::new(id, store, ManagedOptions::default()));
+    m.first_stat(FIRST_STAT);
+    m
+}
+
 /// 对每个记录的存储位置尝试接入一次，并核对身份标记。期望状态是下线的不接入：它们等用户上线。
-pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, ControlError> {
+pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, ControlError> {
     let mut out = Attached {
         stores: Vec::new(),
         managed: Vec::new(),
         problems: Vec::new(),
     };
-    for rec in list(meta)? {
-        if rec.desired == DesiredState::Offline {
-            continue;
-        }
-        match attach_one(&rec, drivers) {
-            Ok(store) => {
-                let m = Arc::new(ManagedStore::new(rec.id, store, ManagedOptions::default()));
-                // 先查一次空间：保留空间的判断从第一次写入起就要用，一次性的命令没有后台的查询。
-                let _ = m.stat();
+    let records: Vec<_> = list(meta)?
+        .into_iter()
+        .filter(|r| r.desired != DesiredState::Offline)
+        .collect();
+    // 同时接入：有一个很久没有回应（网络上的、驱动卡住的）时，只等最慢的那一个，不一个个地等。
+    let results: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = records
+            .iter()
+            .map(|rec| {
+                s.spawn(move || attach_one(rec, drivers).map(|store| managed(rec.id, store)))
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(AttachError::Other("内部错误：接入时出错".into())))
+            })
+            .collect()
+    });
+    for (rec, result) in records.into_iter().zip(results) {
+        match result {
+            Ok(m) => {
                 out.stores.push((rec.id, m.clone()));
                 out.managed.push((rec.id, m));
             }
@@ -1698,7 +1749,7 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
 mod tests {
     use super::*;
     use crate::clock::{ManualClock, Timestamp};
-    use crate::storage::builtin_drivers;
+    use crate::storage::{Driver, builtin_drivers};
 
     fn setup() -> (Meta, Vec<Arc<dyn Driver>>, ManualClock) {
         (
@@ -1711,7 +1762,7 @@ mod tests {
     /// 添加并启用。
     fn add(
         meta: &Meta,
-        drivers: &[Arc<dyn Driver>],
+        drivers: &dyn DriverSource,
         clock: &dyn Clock,
         name: &str,
         driver: &str,
@@ -2436,7 +2487,8 @@ mod tests {
         let config = |n: &str| Config::new().with("name", n);
         let clock = ManualClock::new(Timestamp(5));
         let add = |n: &str| super::add(&r.meta, &r.drivers, &clock, n, "memory", config(n));
-        let attach = || r.live.attach_added(&layer, &r.drivers);
+        let drivers: Arc<dyn DriverSource> = Arc::new(r.drivers.clone());
+        let attach = || r.live.attach_added(&layer, &drivers);
         let id = |n: &str| find_by_name(&r.meta, n).unwrap();
         // 启动时就有的 a 判定离线，又能访问了：不碰。
         r.mem.control("a").unwrap().set_offline(true);
@@ -2470,6 +2522,55 @@ mod tests {
         add("f").unwrap();
         r.live.attach_new(&layer, &r.drivers, "f").unwrap();
         assert!(attach().is_empty());
+    }
+
+    /// 接入要好一会儿的（网络上的），接入着的时候不说它没有接入、要用户上线。
+    #[test]
+    fn a_new_location_is_not_waiting_for_the_user_while_it_is_being_attached() {
+        let r = rig();
+        let clock = ManualClock::new(Timestamp(5));
+        let config = Config::new().with("name", "c");
+        super::add(&r.meta, &r.drivers, &clock, "c", "memory", config).unwrap();
+        let waits = || r.live.waiting().iter().any(|w| w.name == "c");
+        assert!(waits());
+        let c = r.mem.control("c").unwrap();
+        std::thread::scope(|s| {
+            let held = c.hold_until_dropped(crate::storage::memory::Op::Identity);
+            s.spawn(|| r.live.attach_new(&r.layer, &r.drivers, "c").unwrap());
+            c.wait_held(1);
+            let seen = waits();
+            drop(held);
+            assert!(!seen);
+        });
+        assert!(!waits());
+    }
+
+    /// 查空间很慢的不拖住启动，也不拖住别的：空间先不知道，查到了再补上。
+    #[test]
+    fn a_location_that_is_slow_to_tell_its_space_does_not_hold_up_the_start() {
+        let r = rig();
+        let a = r.mem.control("a").unwrap();
+        a.set_capacity(Some(1000));
+        for m in r.live.managed() {
+            m.close().unwrap();
+        }
+        let held = a.hold_until_dropped(crate::storage::memory::Op::Stat);
+        let begun = std::time::Instant::now();
+        let attached = attach_all(&r.meta, &r.drivers).unwrap();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(30));
+        assert!(attached.problems.is_empty());
+        let of_a = attached.managed[0].1.health();
+        assert_eq!(of_a.space().0, None);
+        assert!(
+            attached.managed[1..]
+                .iter()
+                .all(|(_, m)| m.health().online())
+        );
+        drop(held);
+        while of_a.space().0 != Some(1000) {
+            assert!(begun.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// 待启用的丢失过、又上线了也还是待启用：只有启用（先有预览）才往那里放数据。

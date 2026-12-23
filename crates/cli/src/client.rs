@@ -31,6 +31,7 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
         Command::Mount {
             mountpoint,
             allow_other,
+            fresh_contents,
             subtree,
             read_only,
             auto_mount,
@@ -44,6 +45,9 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             ];
             if *allow_other {
                 v.push("--allow-other".into());
+            }
+            if *fresh_contents {
+                v.push("--fresh-contents".into());
             }
             if *read_only {
                 v.push("--read-only".into());

@@ -1310,3 +1310,376 @@ fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
     w.fs.unlink(&root, ROOT, "f").unwrap();
     assert!(w.fs.inodes_with_tag("重要度", "高").unwrap().is_empty());
 }
+
+#[test]
+fn an_inode_is_found_by_number_only_below_the_mounted_directory() {
+    let w = World::new();
+    let root = Ctx::root();
+    let a = w.fs.mkdir(&root, ROOT, "a", 0o700, 0).unwrap();
+    let sub = w.fs.mkdir(&root, a.ino, "sub", 0o700, 0).unwrap();
+    let inside = w.fs.create(&root, sub.ino, "f", 0o600, 0).unwrap();
+    let outside = w.fs.create(&root, ROOT, "g", 0o600, 0).unwrap();
+    let find = |top, ino| w.fs.by_number(top, ino).map(|x| x.ino);
+    let up = |top, ino| w.fs.parent_by_number(top, ino).map(|x| x.ino);
+
+    for ino in [ROOT, a.ino, sub.ino, inside.ino, outside.ino] {
+        assert_eq!(find(ROOT, ino), Ok(ino));
+    }
+    for ino in [a.ino, sub.ino, inside.ino] {
+        assert_eq!(find(a.ino, ino), Ok(ino));
+    }
+    // 只挂载了 a 时，猜编号找不到外面的，也不能从它往上走。
+    for ino in [ROOT, outside.ino, 9999] {
+        assert_eq!(find(a.ino, ino), Err(FsError::NotFound));
+    }
+    assert_eq!(up(a.ino, sub.ino), Ok(a.ino));
+    assert_eq!(up(a.ino, a.ino), Ok(a.ino));
+    assert_eq!(up(ROOT, a.ino), Ok(ROOT));
+    assert_eq!(up(ROOT, ROOT), Ok(ROOT));
+    assert_eq!(up(ROOT, inside.ino), Err(FsError::NotDir));
+
+    // 外面的文件在里面也有一个名字时，找得到；去掉那个名字就找不到了。
+    w.fs.link(&root, outside.ino, sub.ino, "h").unwrap();
+    assert_eq!(find(a.ino, outside.ino), Ok(outside.ino));
+    w.fs.unlink(&root, sub.ino, "h").unwrap();
+    assert_eq!(find(a.ino, outside.ino), Err(FsError::NotFound));
+
+    // 删掉的找不到，还有程序开着的也一样；它的编号不会再给别的文件。
+    w.fs.open(&root, inside.ino, true, false).unwrap();
+    w.fs.unlink(&root, sub.ino, "f").unwrap();
+    assert_eq!(find(ROOT, inside.ino), Err(FsError::NotFound));
+    w.fs.close(inside.ino).unwrap();
+    assert_eq!(find(ROOT, inside.ino), Err(FsError::NotFound));
+    let again = w.fs.create(&root, sub.ino, "f", 0o600, 0).unwrap();
+    assert!(again.ino > outside.ino);
+}
+
+#[test]
+fn inode_numbers_given_out_after_a_snapshot_are_not_given_out_again_when_it_is_restored() {
+    let w = World::new();
+    let make = |name| {
+        let a = w.fs.create(&Ctx::root(), ROOT, name, 0o644, 0);
+        a.unwrap().ino
+    };
+    let last_in_snapshot = make("a");
+    let origin = crate::recovery::Origin::Snapshot;
+    crate::recovery::begin(&w.fs.meta, origin, Some(1)).unwrap();
+    // 快照之后就算又新建过一百万个文件，它们的编号也不会再出现。
+    assert!(make("b") > last_in_snapshot + 1_000_000);
+}
+
+/// 同一份备份恢复两次：两次恢复之间新建的文件，编号不会再给第二次恢复之后新建的。
+#[test]
+fn restoring_the_same_backup_twice_gives_out_different_inode_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = dir.path().join("backup.db");
+    {
+        let meta = crate::meta::Meta::open(&backup).unwrap();
+        meta.init_tile_size(16).unwrap();
+        crate::naming::init_root(&meta, 0, 0, crate::clock::Timestamp(1)).unwrap();
+    }
+    let next = |name: &str| {
+        let db = dir.path().join(name);
+        crate::recovery::restore(&backup, &db).unwrap();
+        let meta = crate::meta::Meta::open(&db).unwrap();
+        // 新建一个 inode 分到的编号，和之后再新建一百个分到的。
+        let make = || {
+            meta.with(|c| {
+                c.execute(
+                    "INSERT INTO inode(kind, mode, uid, gid, atime, mtime, ctime, nlink)
+                     VALUES(1, 0, 0, 0, 0, 0, 0, 1)",
+                    [],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap()
+        };
+        let first = make();
+        for _ in 0..100 {
+            make();
+        }
+        (first, make())
+    };
+    let (first, second) = (next("a.db"), next("b.db"));
+    assert!(second.0 > first.1, "{first:?} {second:?}");
+    // 能精确地写成双精度浮点数：不少程序（例如 JavaScript 写的）这样存。
+    assert!(second.1 < 1 << 53);
+}
+
+#[test]
+fn access_checked_by_the_caller_is_not_checked_again_but_identity_still_counts() {
+    let w = World::new();
+    let root = Ctx::root();
+    let d = w.fs.mkdir(&root, ROOT, "d", 0o1700, 0).unwrap();
+    w.fs.create(&root, d.ino, "f", 0o600, 0).unwrap();
+    let bob = bob();
+    assert_eq!(
+        w.fs.create(&bob, d.ino, "g", 0o644, 0),
+        Err(FsError::Access)
+    );
+    let trusted = Ctx {
+        access_checked: true,
+        ..bob
+    };
+    let g = w.fs.create(&trusted, d.ino, "g", 0o6700, 0).unwrap();
+    assert_eq!((g.uid, g.gid), (1001, 1001));
+    let set = SetAttr {
+        gid: Some(7),
+        ..Default::default()
+    };
+    let a = w.fs.setattr(&trusted, g.ino, &set).unwrap();
+    assert_eq!((a.gid, a.mode), (7, 0o700));
+    w.fs.unlink(&trusted, d.ino, "f").unwrap();
+}
+
+/// 内核按它记着的属主判断，属主可能在别的入口已经改了：改属性的再对一遍现在的属主。
+#[test]
+fn a_former_owner_cannot_change_attributes_even_if_the_caller_checked() {
+    let w = World::new();
+    let f = w.fs.create(&alice(), ROOT, "f", 0o6750, 0);
+    assert_eq!(f, Err(FsError::Access), "根目录归超级用户");
+    let trusted = |c: Ctx| Ctx {
+        access_checked: true,
+        ..c
+    };
+    let (alice, bob) = (trusted(alice()), trusted(bob()));
+    let f = w.fs.create(&alice, ROOT, "f", 0o6750, 0).unwrap().ino;
+    let owner = SetAttr {
+        uid: Some(1001),
+        gid: Some(1001),
+        ..Default::default()
+    };
+    w.fs.setattr(&Ctx::root(), f, &owner).unwrap();
+    let before = w.fs.getattr(f).unwrap();
+    assert_eq!(before.mode, 0o6750);
+    let time = Some(crate::clock::Timestamp(5));
+    let set = SetAttr::default;
+    let refused = [
+        SetAttr {
+            mode: Some(0o777),
+            ..set()
+        },
+        SetAttr {
+            mode: Some(0o6777),
+            ..set()
+        },
+        SetAttr {
+            mode: Some(0o600),
+            ..set()
+        },
+        SetAttr {
+            uid: Some(1000),
+            ..set()
+        },
+        SetAttr {
+            uid: Some(1001),
+            ..set()
+        },
+        SetAttr {
+            gid: Some(1000),
+            ..set()
+        },
+        SetAttr {
+            mtime: time,
+            ..set()
+        },
+        SetAttr {
+            atime: time,
+            ..set()
+        },
+        // 连着截断一起来的也一样，整个不做。
+        SetAttr {
+            mode: Some(0o777),
+            size: Some(0),
+            opened_for_write: true,
+            ..set()
+        },
+    ];
+    for s in &refused {
+        assert_eq!(w.fs.setattr(&alice, f, s), Err(FsError::Perm), "{s:?}");
+    }
+    assert_eq!(w.fs.getattr(f).unwrap(), before);
+
+    // 有写权限就能做的照常：截断（内核顺带清掉 setuid、setgid），把时间设成现在。
+    let truncate = SetAttr {
+        size: Some(3),
+        mode: Some(0o750),
+        ..set()
+    };
+    let a = w.fs.setattr(&alice, f, &truncate).unwrap();
+    assert_eq!((a.length, a.mode), (3, 0o750));
+    // 两个程序同时写，后到的那一次清理没有什么可清的。
+    w.fs.setattr(&alice, f, &truncate).unwrap();
+    let touch = SetAttr {
+        times_now: true,
+        mtime: time,
+        atime: time,
+        ..set()
+    };
+    w.fs.setattr(&alice, f, &touch).unwrap();
+    // 现在的属主都可以。
+    for s in &refused {
+        w.fs.setattr(&Ctx::root(), f, &owner).unwrap();
+        w.fs.setattr(&bob, f, s).unwrap();
+    }
+}
+
+#[test]
+fn reading_a_directory_by_position_misses_nothing_while_it_changes() {
+    let w = World::new();
+    let root = Ctx::root();
+    let make = |n: &str| w.fs.create(&root, ROOT, n, 0o644, 0).unwrap();
+    for i in 0..300 {
+        make(&format!("old{i}"));
+    }
+    let mut seen = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = w.fs.readdir_from(&root, ROOT, after, 7).unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(after < page[0].pos && page.is_sorted_by_key(|e| e.pos));
+        after = last.pos;
+        // 每读一批就删掉读到的一项、新建一项、用改名覆盖一项（编辑器保存文件的做法）。
+        let first = page[0].name.clone();
+        w.fs.unlink(&root, ROOT, &first).unwrap();
+        make(&format!("new{after}"));
+        make("tmp");
+        let target = &page[page.len() - 1].name;
+        let flags = RenameFlags::default();
+        w.fs.rename(&root, ROOT, "tmp", ROOT, target, flags)
+            .unwrap();
+        seen.extend(page.into_iter().map(|e| e.name));
+        assert!(seen.len() < 1000, "一边列一边建，列不完");
+    }
+    let mut old: Vec<_> = seen.iter().filter(|n| n.starts_with("old")).collect();
+    old.sort();
+    let n = old.len();
+    old.dedup();
+    assert_eq!((n, old.len()), (300, 300));
+}
+
+#[test]
+fn a_replaced_name_keeps_its_place_in_the_directory() {
+    let w = World::new();
+    let root = Ctx::root();
+    let place = |n: &str| {
+        let all = w.fs.readdir(&root, ROOT, None, 100).unwrap();
+        all.into_iter().find(|e| e.name == n).unwrap().pos
+    };
+    w.fs.create(&root, ROOT, "a", 0o644, 0).unwrap();
+    let before = place("a");
+    w.fs.create(&root, ROOT, "tmp", 0o644, 0).unwrap();
+    w.fs.rename(&root, ROOT, "tmp", ROOT, "a", RenameFlags::default())
+        .unwrap();
+    assert_eq!(place("a"), before);
+    w.fs.unlink(&root, ROOT, "a").unwrap();
+    w.fs.create(&root, ROOT, "a", 0o644, 0).unwrap();
+    assert_eq!(place("a"), before);
+}
+
+#[test]
+fn a_mount_hears_of_every_change_made_elsewhere_and_not_of_its_own() {
+    let w = World::new();
+    let fs = &w.fs;
+    let (here, there) = (fs.watch(), fs.watch());
+    let own = Ctx {
+        via: Some(here.id()),
+        ..Ctx::root()
+    };
+    // `here` 自己做的：`there` 知道，它自己不知道。
+    let heard = |want: &[u64]| {
+        let mut got = there.wait().unwrap();
+        got.sort();
+        let mut want = want.to_vec();
+        want.sort();
+        assert_eq!(got, want);
+    };
+    let d = fs.mkdir(&own, ROOT, "d", 0o755, 0).unwrap().ino;
+    heard(&[ROOT]);
+    let f = fs.create(&own, d, "f", 0o644, 0).unwrap().ino;
+    heard(&[d]);
+    let g = fs.symlink(&own, ROOT, "g", "f").unwrap().ino;
+    heard(&[ROOT]);
+    fs.link(&own, f, ROOT, "h").unwrap();
+    heard(&[ROOT, f]);
+    fs.write(&own, f, 0, b"x").unwrap();
+    heard(&[f]);
+    let set = SetAttr {
+        mode: Some(0o600),
+        ..Default::default()
+    };
+    fs.setattr(&own, f, &set).unwrap();
+    heard(&[f]);
+    let entry = crate::naming::Entry::Mount;
+    for name in ["user.a", "user.filestore.tag.k"] {
+        fs.set_xattr(&own, f, name, b"v", XattrFlag::Any, entry)
+            .unwrap();
+        heard(&[f]);
+        fs.remove_xattr(&own, f, name).unwrap();
+        heard(&[f]);
+    }
+    let flags = RenameFlags::default();
+    fs.rename(&own, ROOT, "g", d, "f", flags).unwrap();
+    heard(&[ROOT, d, f, g]);
+    fs.unlink(&own, ROOT, "h").unwrap();
+    heard(&[ROOT, f]);
+    fs.unlink(&own, d, "f").unwrap();
+    heard(&[d, g]);
+    fs.rmdir(&own, ROOT, "d").unwrap();
+    heard(&[ROOT, d]);
+    // 没有做成的不算；没有经挂载来的，都知道。
+    fs.rmdir(&own, ROOT, "d").unwrap_err();
+    let last = fs.create(&Ctx::root(), ROOT, "z", 0o644, 0).unwrap().ino;
+    fs.setattr(&Ctx::root(), last, &set).unwrap();
+    heard(&[ROOT, last]);
+    let mut got = here.wait().unwrap();
+    got.sort();
+    assert_eq!(got, [ROOT, last]);
+
+    fs.unwatch(&here);
+    assert_eq!(here.wait(), None);
+    fs.setattr(&own, last, &set).unwrap();
+    heard(&[last]);
+}
+
+/// 时间只到毫秒，靠它认内容变没变的挂载看过之后，同一毫秒里的改动也要分得开；没有这样的挂载时不变。
+#[test]
+fn a_change_in_the_millisecond_a_mount_has_seen_still_moves_the_time() {
+    let w = World::new();
+    let (fs, root) = (&w.fs, Ctx::root());
+    let f = fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;
+    fs.open(&root, f, true, true).unwrap();
+    let time = || {
+        let a = fs.getattr(f).unwrap();
+        (a.mtime, a.time_nanos)
+    };
+    let write = |b: &[u8]| fs.write(&root, f, 0, b).unwrap();
+    write(b"a");
+    let first = time();
+    write(b"b");
+    assert_eq!(time(), first, "没有挂载看过");
+
+    fs.shown(&fs.getattr(f).unwrap());
+    write(b"c");
+    let second = time();
+    assert_eq!(second.0, first.0);
+    assert_ne!(second, first);
+    fs.flush(f).unwrap();
+    assert_eq!(time(), second, "写进元数据库之后不变回去");
+
+    // 写完再把时间设回看过的那个（保留原来时间的程序）。
+    w.clock.advance(std::time::Duration::from_millis(5));
+    write(b"d");
+    let set = SetAttr {
+        mtime: Some(first.0),
+        ..Default::default()
+    };
+    fs.flush(f).unwrap();
+    fs.setattr(&root, f, &set).unwrap();
+    let third = time();
+    assert_eq!(third.0, first.0);
+    assert!(third != first && third != second);
+
+    fs.close(f).unwrap();
+    assert_eq!(time(), (first.0, 0), "都关掉之后就是原来的时间");
+}

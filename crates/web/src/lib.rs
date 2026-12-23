@@ -9,6 +9,7 @@ mod admin_api;
 mod confirm_api;
 mod counts;
 mod dav;
+mod drivers_api;
 mod files_api;
 pub mod http;
 mod json;
@@ -22,7 +23,7 @@ pub mod rules_api;
 mod snapshot_api;
 mod tasks_api;
 
-pub use mounts_api::{MountControl, MountInfo, MountStatus};
+pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
@@ -38,7 +39,8 @@ use filestore_core::naming::path::parent_of;
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
-use filestore_core::storage::{Config, builtin_drivers};
+use filestore_core::storage::Config;
+use filestore_core::storage::external::Registry;
 
 use http::{Request, Response};
 
@@ -50,6 +52,8 @@ pub struct Services {
     pub meta: Arc<Meta>,
     pub layer: Arc<DataLayer>,
     pub live: Arc<LiveLocations>,
+    /// 内置的和这台机器上装着的驱动。
+    pub drivers: Arc<Registry>,
     /// 界面里最近的后台事件（新的在后）。
     pub events: Arc<Events>,
     /// 元数据库文件的路径，界面里提醒用户备份。
@@ -540,7 +544,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             need_post(req)?;
             match svc
                 .live
-                .bring_online(&svc.layer, &builtin_drivers(), param(req, "name")?)
+                .bring_online(&svc.layer, svc.drivers.as_ref(), param(req, "name")?)
             {
                 Ok(r) => Ok(Response::json(
                     200,
@@ -739,28 +743,22 @@ fn route(svc: &Services, req: &mut Request) -> R {
             svc.live.invalidate();
             Ok(ok())
         }
-        "/api/drivers" => Ok(Response::json(
-            200,
-            json::array(
-                builtin_drivers()
-                    .iter()
-                    .map(|d| {
-                        let i = d.info();
-                        json::object(&[
-                            ("name", json::string(&i.name)),
-                            ("description", json::string(&i.description)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        )),
+        "/api/drivers" => drivers_api::list(svc),
+        "/api/drivers/info" => drivers_api::info(svc, req),
+        "/api/drivers/enable" => drivers_api::enable(svc, req),
+        "/api/drivers/disable" => drivers_api::disable(svc, req),
         "/api/location/add" => {
             need_post(req)?;
             let mut cfg = Config::new();
-            for line in param(req, "config")?
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-            {
+            // 里面可能有密钥，地址会被别的程序记下来：可以放在表单编码的请求体里。
+            let config = if req.body_len > 0 {
+                let form = http::read_form(req)?;
+                let config = form.into_iter().find(|(k, _)| k == "config");
+                config.ok_or_else(|| bad("请求体里缺少 config"))?.1
+            } else {
+                param(req, "config")?.to_string()
+            };
+            for line in config.lines().filter(|l| !l.trim().is_empty()) {
                 let (k, v) = line
                     .split_once('=')
                     .ok_or_else(|| bad("配置项要写成 键=值，一行一个"))?;
@@ -769,10 +767,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let name = param(req, "name")?;
             // 添加之后是待启用；enable=1 马上启用。
             let enable = flag(req, "enable")?;
-            let drivers = builtin_drivers();
             locations::add(
                 &svc.meta,
-                &drivers,
+                svc.drivers.as_ref(),
                 &filestore_core::clock::SystemClock,
                 name,
                 param(req, "driver")?,
@@ -784,8 +781,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
             }
             // 添加成功后立即接入，不用重启：待启用的也要看得到空间。
             svc.live
-                .attach_new(&svc.layer, &drivers, name)
-                .map_err(|e| (500, e))?;
+                .attach_new(&svc.layer, svc.drivers.as_ref(), name)
+                .map_err(|e| (500, format!("已经添加了“{name}”，但现在接入不上：{e}")))?;
             Ok(ok())
         }
         "/api/policy" => policy_api::get(svc),

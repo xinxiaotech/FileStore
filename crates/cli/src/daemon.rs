@@ -10,7 +10,8 @@ use filestore_core::clock::SystemClock;
 use filestore_core::data::DataLayer;
 use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
-use filestore_core::storage::{LocationId, builtin_drivers};
+use filestore_core::storage::LocationId;
+use filestore_web::MountFlags;
 
 use crate::blob::blob;
 use crate::cli::*;
@@ -214,6 +215,7 @@ impl Daemon {
                 }
                 close_down(&db_path, &meta, &layer, CLOSE_LIMIT_FORCED);
                 let _ = std::fs::remove_file(remote::endpoint_path(&db_path));
+                filestore_core::storage::external::kill_all();
                 std::process::exit(1);
             }
         });
@@ -387,6 +389,9 @@ pub(crate) fn start_daemon(
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
         eprintln!("注意：{w}");
     }
+    if let Some(w) = crate::commands::exposed_text(&o.meta) {
+        eprintln!("注意：{w}");
+    }
     if let Some(h) = crate::commands::hold_text(&o.meta)? {
         eprintln!("注意：{h}");
     }
@@ -410,7 +415,7 @@ pub(crate) fn start_daemon(
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta, events, live) = (
+        let (fs, layer, mounts, tasks, meta, events, live, drivers) = (
             fs.clone(),
             o.layer.clone(),
             mounts.clone(),
@@ -418,6 +423,7 @@ pub(crate) fn start_daemon(
             o.meta.clone(),
             events.clone(),
             o.live.clone(),
+            o.drivers.clone(),
         );
         Arc::new(
             move |args: Vec<String>,
@@ -446,6 +452,7 @@ pub(crate) fn start_daemon(
                     Command::Mount {
                         mountpoint,
                         allow_other,
+                        fresh_contents,
                         web,
                         subtree,
                         read_only,
@@ -455,7 +462,12 @@ pub(crate) fn start_daemon(
                         if web.is_some() {
                             return Err("服务已经在运行，网页界面请用它自己的地址".into());
                         }
-                        mounts.mount(&mountpoint, &subtree, read_only, allow_other, auto_mount)?;
+                        let flags = MountFlags {
+                            read_only,
+                            allow_other,
+                            fresh_contents,
+                        };
+                        mounts.mount(&mountpoint, &subtree, flags, auto_mount)?;
                         files::outln!(
                             io,
                             "已挂载 {}{}",
@@ -487,8 +499,7 @@ pub(crate) fn start_daemon(
                                     &m.mountpoint,
                                     Some((m.status, m.error.as_deref())),
                                     &m.subtree,
-                                    m.read_only,
-                                    m.allow_other,
+                                    m.flags,
                                     m.auto_mount,
                                     m.this_run_only
                                 )
@@ -537,7 +548,7 @@ pub(crate) fn start_daemon(
                         | LocationCommand::Remove { dry_run: true, .. }),
                     ) => {
                         // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
-                        live.attach_added(&layer, &builtin_drivers());
+                        live.attach_added(&layer, &drivers);
                         live.invalidate();
                         // 读完（空的）标准输入，之后才看得出命令行还在不在。
                         let _ = std::io::copy(io.stdin, &mut std::io::sink());
@@ -734,6 +745,7 @@ pub(crate) fn start_daemon(
                 meta: o.meta.clone(),
                 layer: o.layer.clone(),
                 live: o.live.clone(),
+                drivers: crate::drivers_cmd::drivers(),
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
@@ -803,7 +815,7 @@ mod tests {
             filestore_core::locations::set_desired(&meta, name, enabled).unwrap();
         }
         drop(meta);
-        let o = open_with(&Some(db), Need::Daemon, &drivers).unwrap();
+        let o = open_with(&Some(db), Need::Daemon, Arc::new(drivers)).unwrap();
         (start_daemon(o, None, false, Arc::new(|| {})).unwrap(), mem)
     }
 

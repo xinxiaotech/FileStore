@@ -25,6 +25,26 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --no-fail-fast
+      # 按句柄打开文件（NFS 服务的做法）等几个测试要 root 的权限，上面会跳过；这里单独用 root 跑一遍。
+      # 跳过的测试也算通过，改了名字的不会被选中：核对正好跑了这么多个，并且没有跳过的。
+      - name: mount tests that need root
+        shell: bash
+        run: |
+          tests=(
+            file_handles_stay_valid_after_a_restart
+            every_thread_of_the_service_is_marked_as_writing_out_data_when_allowed
+            a_dead_mount_left_by_a_killed_service_is_replaced_at_the_next_start
+            a_dead_mount_with_live_mounts_inside_is_left_alone
+            a_former_owner_cannot_change_an_open_file_through_another_mount
+          )
+          run() {
+            t=$(cargo test -p filestore-cli "$1" "$2" --no-run --message-format=json | jq -r --arg name "$2" 'select(.executable != null and .profile.test and .target.name == $name).executable')
+            sudo env FILESTORE_CONFIG_DIR="$(mktemp -d)" "$t" --exact --nocapture "${@:3}" 2>&1 | tee root-tests.log
+            grep -q "^test result: ok\. $(($# - 2)) passed" root-tests.log
+            if grep "跳过" root-tests.log; then exit 1; fi
+          }
+          run --test mount "${tests[@]}"
+          run --bin filestore mounts::tests::leaving_keeps_a_mount_with_someone_elses_inside
 
   other-platforms:
     name: ${{ matrix.os }}
@@ -81,11 +101,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            exe: filestore
+            exe: ""
           - os: macos-latest
-            exe: filestore
+            exe: ""
           - os: windows-latest
-            exe: filestore.exe
+            exe: .exe
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -96,11 +116,20 @@ jobs:
       - name: macFUSE
         if: runner.os == 'macOS'
         run: brew install --cask macfuse && brew install pkgconf
-      - run: cargo build --release -p filestore-cli
+      - run: cargo build --release -p filestore-cli -p filestore-driver-rclone
       - uses: actions/upload-artifact@v7
         with:
           name: filestore-${{ matrix.os }}
-          path: target/release/${{ matrix.exe }}
+          path: target/release/filestore${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 3
+      # rclone 驱动：程序和说明文件，两个都放进驱动目录的 rclone/ 里。
+      - run: mkdir driver-package && cp target/release/filestore-driver-rclone${{ matrix.exe }} crates/driver-rclone/driver.json driver-package/
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: filestore-driver-rclone-${{ matrix.os }}
+          path: driver-package
           if-no-files-found: error
           retention-days: 3
 

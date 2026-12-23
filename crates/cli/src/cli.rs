@@ -26,6 +26,9 @@ pub enum Command {
     /// 存储位置
     #[command(subcommand)]
     Location(LocationCommand),
+    /// 外部驱动：列出、启用、停用、测试
+    #[command(subcommand)]
+    Driver(crate::drivers_cmd::DriverCommand),
     /// 元数据库：路径、备份、恢复、检查
     #[command(subcommand)]
     Metadata(MetadataCommand),
@@ -45,6 +48,12 @@ pub enum Command {
         /// 允许其他用户访问（需要 /etc/fuse.conf 启用 user_allow_other，超级用户除外）
         #[arg(long)]
         allow_other: bool,
+        /// 文件一直打开着时，在别的挂载或用命令行改了的内容也马上读得到（只在 Linux 上有）
+        ///
+        /// 不加时要重新打开才保证读到新的。代价：每次在这个挂载上写一个文件，它缓存着的内容就全部
+        /// 作废，边写边读同一个文件（例如数据库）会慢很多。只读挂载总是这样，不用加。
+        #[arg(long)]
+        fresh_contents: bool,
         /// 同时提供网页界面，监听这个地址（例如 127.0.0.1:8080）
         #[arg(long)]
         web: Option<String>,
@@ -243,7 +252,7 @@ pub enum LocationCommand {
         enable: bool,
         #[arg(long)]
         driver: String,
-        /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1
+        /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1；有哪些见 driver list
         #[arg(short, long = "config", value_name = "键=值")]
         config: Vec<String>,
     },

@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 
 use super::{
     Attr, Ctx, DirEntry, EXEC_MASK, Fs, FsError, Ino, Inode, Kind, MAX_SYMLINK, READ_MASK, ROOT,
-    RenameFlags, SetAttr, WRITE_MASK, allowed, check_name, dentry, load, require,
+    RenameFlags, SetAttr, WRITE_MASK, allowed, check_name, dentry, load, position, require,
 };
 use crate::clock::Timestamp;
 use crate::data::DataError;
@@ -25,6 +25,15 @@ fn touch_ctime(tx: &Connection, ino: Ino, now: Timestamp) -> Result<(), FsError>
     Ok(())
 }
 
+fn add_dentry(tx: &Connection, parent: Ino, name: &str, ino: Ino) -> Result<(), FsError> {
+    let pos = position::place(tx, parent, name)?;
+    tx.execute(
+        "INSERT INTO dentry(parent, name, ino, pos) VALUES(?1, ?2, ?3, ?4)",
+        params![parent as i64, name, ino as i64, pos],
+    )?;
+    Ok(())
+}
+
 fn add_nlink(tx: &Connection, ino: Ino, delta: i64) -> Result<(), FsError> {
     tx.execute(
         "UPDATE inode SET nlink = nlink + ?1 WHERE ino=?2",
@@ -35,7 +44,16 @@ fn add_nlink(tx: &Connection, ino: Ino, delta: i64) -> Result<(), FsError> {
 
 /// 删除 `victim` 时，带粘滞位的目录只允许目录属主、文件属主和超级用户。
 fn sticky_ok(ctx: &Ctx, dir: &Inode, victim: &Inode) -> bool {
-    dir.mode & 0o1000 == 0 || ctx.uid == 0 || ctx.uid == dir.uid || ctx.uid == victim.uid
+    ctx.access_checked
+        || dir.mode & 0o1000 == 0
+        || ctx.uid == 0
+        || ctx.uid == dir.uid
+        || ctx.uid == victim.uid
+}
+
+/// 从 `old` 改成 `new` 最多只是去掉 setuid、setgid 位。
+fn only_clears_setid(old: u16, new: u16) -> bool {
+    new & !old == 0 && old & !new & !0o6000 == 0
 }
 
 fn require_dir(c: &Connection, ino: Ino) -> Result<Inode, FsError> {
@@ -57,6 +75,24 @@ fn within(c: &Connection, mut node: Ino, ancestor: Ino) -> Result<bool, FsError>
         }
         node = require(c, node)?.parent;
     }
+}
+
+/// 从 `root` 往下能不能走到 `node`：普通文件只要有一个名字在 `root` 下面就算。
+fn reachable(c: &Connection, node: &Inode, root: Ino) -> Result<bool, FsError> {
+    if root == ROOT {
+        return Ok(true);
+    }
+    if node.kind == Kind::Dir {
+        return within(c, node.ino, root);
+    }
+    let mut stmt = c.prepare("SELECT parent FROM dentry WHERE ino=?1")?;
+    let mut rows = stmt.query(params![node.ino as i64])?;
+    while let Some(r) = rows.next()? {
+        if within(c, r.get::<_, i64>(0)? as u64, root)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_empty_dir(c: &Connection, ino: Ino) -> Result<bool, FsError> {
@@ -127,6 +163,32 @@ impl Fs {
         self.attr_of(&node)
     }
 
+    /// 按编号找回一个 inode，不经过名字：给把挂载导出给别的机器的服务用，它重启后手里只有编号。
+    /// 不检查权限（调用方自己查），但只找得到 `root` 这个目录以下的：编号是客户端给的，猜一个编号
+    /// 不能读到没有挂载出来的文件。已经删除的（包括还有程序开着的）是 [`FsError::NotFound`]。
+    pub fn by_number(&self, root: Ino, ino: Ino) -> Result<Attr, FsError> {
+        let node = self.read_conn(|c| {
+            let node = require(c, ino)?;
+            if node.nlink == 0 || !reachable(c, &node, root)? {
+                return Err(FsError::NotFound);
+            }
+            Ok(node)
+        })?;
+        self.attr_of(&node)
+    }
+
+    /// 按编号找一个目录的上一级，规则同 [`Fs::by_number`]；`root` 的上一级是它自己。
+    pub fn parent_by_number(&self, root: Ino, ino: Ino) -> Result<Attr, FsError> {
+        let dir = self.by_number(root, ino)?;
+        if dir.kind != Kind::Dir {
+            return Err(FsError::NotDir);
+        }
+        if ino == root {
+            return Ok(dir);
+        }
+        self.by_number(root, self.parent_of_dir(ino)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_node(
         &self,
@@ -185,10 +247,7 @@ impl Fs {
                 ],
             )?;
             let ino = tx.last_insert_rowid() as u64;
-            tx.execute(
-                "INSERT INTO dentry(parent, name, ino) VALUES(?1, ?2, ?3)",
-                params![parent as i64, name, ino as i64],
-            )?;
+            add_dentry(tx, parent, name, ino)?;
             if kind == Kind::Dir {
                 add_nlink(tx, parent, 1)?;
             }
@@ -211,7 +270,9 @@ impl Fs {
         if let (Err(_), Some(ino)) = (&result, registered) {
             self.uploads.lock().unwrap().remove(&ino);
         }
-        self.attr_of(&result?)
+        let node = result?;
+        self.changed(ctx, &[parent]);
+        self.attr_of(&node)
     }
 
     /// 创建特殊文件（管道、套接字、字符设备、块设备）。设备文件需要超级用户。
@@ -237,7 +298,7 @@ impl Fs {
     ) -> Result<Attr, FsError> {
         match kind {
             Kind::Fifo | Kind::Socket => {}
-            Kind::CharDev | Kind::BlockDev if ctx.uid == 0 => {}
+            Kind::CharDev | Kind::BlockDev if ctx.uid == 0 || ctx.access_checked => {}
             Kind::CharDev | Kind::BlockDev => return Err(FsError::Perm),
             _ => return Err(FsError::Invalid),
         }
@@ -357,15 +418,13 @@ impl Fs {
             if dentry(tx, parent, name)?.is_some() {
                 return Err(FsError::Exists);
             }
-            tx.execute(
-                "INSERT INTO dentry(parent, name, ino) VALUES(?1, ?2, ?3)",
-                params![parent as i64, name, ino as i64],
-            )?;
+            add_dentry(tx, parent, name, ino)?;
             add_nlink(tx, ino, 1)?;
             touch_ctime(tx, ino, now)?;
             touch_dir(tx, parent, now)?;
             require(tx, ino)
         })?;
+        self.changed(ctx, &[parent, ino]);
         self.attr_of(&node)
     }
 
@@ -395,6 +454,7 @@ impl Fs {
             self.uploads.lock().unwrap().remove(&ino);
             Ok(ino)
         })?;
+        self.changed(ctx, &[parent, ino]);
         self.maybe_purge(ino)
     }
 
@@ -428,6 +488,7 @@ impl Fs {
             touch_dir(tx, parent, now)?;
             Ok(ino)
         })?;
+        self.changed(ctx, &[parent, ino]);
         self.maybe_purge(ino)
     }
 
@@ -464,6 +525,7 @@ impl Fs {
             }
         }
         let now = self.now();
+        let mut touched = vec![src_parent, dst_parent];
         let (removed, carried) = self.txn(|tx| {
             let sp = require_dir(tx, src_parent)?;
             let dp = require_dir(tx, dst_parent)?;
@@ -484,6 +546,8 @@ impl Fs {
                 Some(i) => Some(require(tx, i)?),
                 None => None,
             };
+            touched.push(src.ino);
+            touched.extend(dst.as_ref().map(|d| d.ino));
             if flags.exchange {
                 let dst = dst.ok_or(FsError::NotFound)?;
                 if !sticky_ok(ctx, &dp, &dst) {
@@ -574,9 +638,16 @@ impl Fs {
                 }
                 removed = Some(d.ino);
             }
+            let pos = position::place(tx, dst_parent, dst_name)?;
             tx.execute(
-                "UPDATE dentry SET parent=?1, name=?2 WHERE parent=?3 AND name=?4",
-                params![dst_parent as i64, dst_name, src_parent as i64, src_name],
+                "UPDATE dentry SET parent=?1, name=?2, pos=?3 WHERE parent=?4 AND name=?5",
+                params![
+                    dst_parent as i64,
+                    dst_name,
+                    pos,
+                    src_parent as i64,
+                    src_name
+                ],
             )?;
             if src.kind == Kind::Dir {
                 tx.execute(
@@ -593,6 +664,7 @@ impl Fs {
             self.uploads.lock().unwrap().remove(&src.ino);
             Ok((removed, carried))
         })?;
+        self.changed(ctx, &touched);
         if let Some(blob) = carried {
             self.data.invalidate(&[blob]);
         }
@@ -610,45 +682,86 @@ impl Fs {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DirEntry>, FsError> {
+        self.entries(
+            ctx,
+            ino,
+            "d.name > ?2 ORDER BY d.name",
+            &after.unwrap_or(""),
+            limit,
+        )
+    }
+
+    /// 读目录：按位置排序，返回位置大于 `after` 的最多 `limit` 项（不含 `.` 和 `..`）。从头读给 0，
+    /// 接着读给上一项的位置。没动过的目录项位置不变，所以两次读之间目录里别的项变了，也不会漏掉
+    /// 或重复它们。
+    pub fn readdir_from(
+        &self,
+        ctx: &Ctx,
+        ino: Ino,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, FsError> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        self.entries(ctx, ino, "d.pos > ?2 ORDER BY d.pos", &after, limit)
+    }
+
+    fn entries(
+        &self,
+        ctx: &Ctx,
+        ino: Ino,
+        which: &str,
+        after: &dyn rusqlite::ToSql,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, FsError> {
         self.read_conn(|c| {
             let dir = require_dir(c, ino)?;
             if !allowed(ctx, &dir, READ_MASK) {
                 return Err(FsError::Access);
             }
-            let mut stmt = c.prepare(
-                "SELECT d.name, d.ino, i.kind FROM dentry d JOIN inode i ON i.ino = d.ino
-                 WHERE d.parent=?1 AND d.name > ?2 ORDER BY d.name LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(
-                params![ino as i64, after.unwrap_or(""), limit as i64],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT d.name, d.ino, i.kind, d.pos FROM dentry d JOIN inode i ON i.ino = d.ino
+                 WHERE d.parent=?1 AND {which} LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![ino as i64, after, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
             let mut v = Vec::new();
             for row in rows {
-                let (name, ino, kind) = row?;
+                let (name, ino, kind, pos) = row?;
                 v.push(DirEntry {
                     name,
                     ino: ino as u64,
                     kind: Kind::from_code(kind)?,
+                    pos: pos as u64,
                 });
             }
             Ok(v)
         })
     }
 
+    /// 改属性。调用方已经查过权限时（[`Ctx::access_checked`]）也再对一遍属主：改权限位、属主、属组和
+    /// 把时间设成某个值，只有超级用户和现在的属主可以。
     pub fn setattr(&self, ctx: &Ctx, ino: Ino, set: &SetAttr) -> Result<Attr, FsError> {
         let now = self.now();
         let (node, truncate) = self.txn(|tx| {
             let node = require(tx, ino)?;
+            // 是不是属主总按现在的记录看：调用方（内核）查过，但按的是它记着的属主，经已经打开的
+            // 文件改属性时它不会重新来取，记着的可能早就过时了。
             let owner = ctx.uid == 0 || ctx.uid == node.uid;
+            // 别的（能改给谁、改成哪个组）调用方查过的就算数。
+            let privileged = ctx.uid == 0 || ctx.access_checked;
+            if ctx.access_checked && !owner && (set.uid.is_some() || set.gid.is_some()) {
+                return Err(FsError::Perm);
+            }
             if let Some(mode) = set.mode {
-                if !owner {
+                // 有写权限的人写入或截断时，内核顺带清掉这两位，不是用户在改权限。
+                let kernel_clears = ctx.access_checked && only_clears_setid(node.mode, mode);
+                if !owner && !kernel_clears {
                     return Err(FsError::Perm);
                 }
                 tx.execute(
@@ -656,12 +769,12 @@ impl Fs {
                     params![(mode & 0o7777) as i64, ino as i64],
                 )?;
             }
-            if set.uid.is_some_and(|u| u != node.uid) && ctx.uid != 0 {
+            if set.uid.is_some_and(|u| u != node.uid) && !privileged {
                 return Err(FsError::Perm);
             }
             if let Some(g) = set.gid
                 && g != node.gid
-                && ctx.uid != 0
+                && !privileged
                 && !(owner && ctx.in_group(g))
             {
                 return Err(FsError::Perm);
@@ -726,9 +839,14 @@ impl Fs {
             touch_ctime(tx, ino, now)?;
             Ok((require(tx, ino)?, truncate))
         })?;
-        if let Some((blob, size)) = truncate {
-            self.data.truncate(blob, size)?;
+        let truncated = truncate.map_or(Ok(()), |(blob, size)| self.data.truncate(blob, size));
+        if let Some(t) = set.mtime
+            && let Some(s) = self.open.lock().unwrap().get_mut(&ino)
+        {
+            s.retime(t);
         }
+        self.changed(ctx, &[ino]);
+        truncated?;
         self.attr_of(&node)
     }
 }
