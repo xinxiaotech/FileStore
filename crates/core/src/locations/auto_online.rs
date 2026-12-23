@@ -808,6 +808,12 @@ mod tests {
             assert!(says(&r).contains("再试"), "{}", says(&r));
             r.patrol();
         }
+        // 刚试过一次就拔：下一次还早，不会正好在拔掉之后的那次巡视里又去试，换了原因。
+        let losses = |r: &Rig| r.live.auto.tracks.lock().unwrap()[&r.id].losses;
+        let before = losses(&r);
+        while losses(&r) == before {
+            r.patrol();
+        }
         // 又拔掉了：原因和上次一样的只说一次。
         r.disk.set_offline(true);
         r.patrol();
