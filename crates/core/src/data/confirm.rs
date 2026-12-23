@@ -8,8 +8,8 @@
 //! 移除多余的副本（`reconcile`）、淘汰缓存副本（`cache`）、不等了直接删（`waits`）都用它。
 //!
 //! 核对时间（`replica.verified_at`）也在这里记：只有从设备上整份读出、大小和校验和都对才记（用户的读取
-//! 可能来自系统的缓存，不算），之后读出来有问题、或者这一份读不出来了就清空，不能还当最近核对过。先记
-//! 在内存里，由维护循环批量写回；判断时两边都看。
+//! 可能来自系统的缓存，不算），之后读出来有问题、或者这一份读不出来了就马上清空，不能还当最近核对过。
+//! 通过的先记在内存里，由维护循环批量写回；判断时两边都看。
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -27,7 +27,7 @@ use crate::storage::{LocationId, ObjectId, StorageError};
 
 type Key = (ObjectId, LocationId);
 
-/// 记在内存里、还没写回的核对结果：通过的是时间，读出来有问题的是 `None`。
+/// 记在内存里、还没写回的核对结果：通过的是时间；读出来有问题、当时没能马上清空的是 `None`。
 #[derive(Default)]
 pub(super) struct Notes {
     new: HashMap<Key, Option<Timestamp>>,
@@ -371,9 +371,27 @@ impl DataLayer {
         self.verified.note((object, loc), Some(self.clock.now()));
     }
 
-    /// 记下一份副本读出来丢失、损坏，或者读不出来：之前的核对时间不再算数，由 `flush_verified` 清空。
+    /// 一份副本读出来丢失、损坏，或者读不出来：之前的核对时间不再算数，马上在元数据库里清空，免得进程
+    /// 这时没了，重新启动之后还当最近核对过。原来就没有核对时间的不写。写不进去时记着，判断时按没有
+    /// 核对过，由 `flush_verified` 再清。
     pub(crate) fn note_failed(&self, object: ObjectId, loc: LocationId) {
-        self.verified.note((object, loc), None);
+        // 等正在做的写回做完：它手里可能有这一份更早的“通过”，后写会把清空的盖掉。
+        let flushing = self.verified.flushing.lock();
+        let _flushing = flushing.unwrap_or_else(|e| e.into_inner());
+        let mut notes = self.verified.notes.lock().unwrap();
+        notes.new.remove(&(object, loc));
+        let cleared = self.meta.with(|c| {
+            if notes.verified(c, object, loc)? {
+                c.prepare_cached(
+                    "UPDATE replica SET verified_at=NULL WHERE object_id=?1 AND location_id=?2",
+                )?
+                .execute(params![object.0.as_slice(), loc.0.as_slice()])?;
+            }
+            Ok(())
+        });
+        if cleared.is_err() {
+            notes.new.insert((object, loc), None);
+        }
     }
 
     /// 读一份副本时出了错，核对时间还算不算数。整个存储位置读不到、那里是别的盘、本进程的资源不够，

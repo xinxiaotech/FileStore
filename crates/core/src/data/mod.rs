@@ -191,8 +191,8 @@ pub struct DataLayer {
     dirty_drained: std::sync::Condvar,
     /// 最近从缓存副本读取的时间，批量写进元数据库续期。
     touches: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
-    /// 副本最后一次从设备上读出来、通过核对的时间，批量写进元数据库（`replica.verified_at`）；之后读出来有问题的
-    /// 记着要清空。
+    /// 副本最后一次从设备上读出来、通过核对的时间，批量写进元数据库（`replica.verified_at`）；之后读出
+    /// 来有问题的马上清空。
     pub(crate) verified: confirm::Verified,
     /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
     pub(crate) unreadable: Mutex<unreadable::Unreadable>,

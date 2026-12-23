@@ -197,6 +197,39 @@ fn a_copy_that_can_no_longer_be_read_is_not_confirmed_any_more() {
     }
 }
 
+/// 读出问题时马上清空元数据库里的核对时间，不等写回：进程这时没了，重新启动之后也不能还当核对过。
+/// 清不了（元数据库这时写不进去）的先记着，判断照样按没有核对过，之后再清。
+#[test]
+fn a_failure_clears_the_time_in_the_database_at_once() {
+    let checked = || {
+        let m = Multi::new(2, named(&[0, 1]));
+        let (id, o) = one_object(&m);
+        m.layer.check().unwrap();
+        m.clock.advance(Duration::from_secs(60));
+        m.controls[0].overwrite_directly(o, b"garbage".to_vec());
+        // 还没写回的“通过”更早，不能晚到把清空的盖掉。
+        m.layer.note_verified(o, lid(0));
+        (m, id, o)
+    };
+    let (m, id, o) = checked();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(m.verified_times()[&(o, lid(0))], None);
+    m.layer.flush_verified();
+    assert_eq!(m.verified_times()[&(o, lid(0))], None);
+
+    let (m, id, o) = checked();
+    let sql = |s: &str| m.meta.with(|c| Ok(c.execute_batch(s)?)).unwrap();
+    sql("CREATE TRIGGER no BEFORE UPDATE ON replica BEGIN SELECT RAISE(ABORT, 'full'); END;");
+    m.layer.read_at(id, 0, 6).unwrap();
+    assert!(m.verified_times()[&(o, lid(0))].is_some());
+    m.set_policy(named(&[0]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    m.layer.flush_verified();
+    sql("DROP TRIGGER no;");
+    m.layer.flush_verified();
+    assert_eq!(m.verified_times()[&(o, lid(0))], None);
+}
+
 /// 整个存储位置读不到、换了盘、本进程的资源不够，都说明不了这一份的好坏：核对时间留着。
 #[test]
 fn an_error_that_is_not_about_the_copy_keeps_its_time() {
