@@ -1,0 +1,23 @@
+{
+  "id": "example-dir",
+  "name": "示例：一个目录",
+  "version": "1",
+  "protocol": 1,
+  "description": "给写驱动的人看的例子：用 Python 把 object 存成一个目录里的文件。存数据请用内置的 local-dir",
+  "command": {
+    "linux": ["python3", "{dir}/driver.py"],
+    "macos": ["python3", "{dir}/driver.py"],
+    "windows": ["python", "{dir}/driver.py"]
+  },
+  "concurrency": 8,
+  "settings": [
+    {
+      "key": "path",
+      "label": "目录",
+      "kind": "path",
+      "required": true,
+      "test_subdir": true,
+      "help": "object 放在这个目录里；没有时会建"
+    }
+  ]
+}

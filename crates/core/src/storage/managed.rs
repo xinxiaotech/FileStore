@@ -34,11 +34,11 @@ pub struct ManagedOptions {
 
 impl Default for ManagedOptions {
     fn default() -> Self {
-        // 初值，未实测。单元测试里不用等那么久。
+        // 初值，未实测。确认前隔的那几秒，单元测试里不用等；时限照旧：机器忙时短了会等不到。
         Self {
             max_concurrent: 8,
             fail_threshold: 3,
-            marker_timeout: Duration::from_secs(if cfg!(test) { 1 } else { 10 }),
+            marker_timeout: Duration::from_secs(10),
             confirm_after: Duration::from_millis(if cfg!(test) { 20 } else { 3000 }),
         }
     }
@@ -154,7 +154,7 @@ enum Marker {
     /// 读不到，或者等太久。
     Unreadable(StorageError),
     /// 说明不了存储位置怎样：因为本进程的问题没读成（例如打开的文件太多），或者等太久、但别的读写
-    /// 这期间照样成功（盘只是忙不过来）。
+    /// 这期间照样成功、或者还在驱动前面排着队（只是忙不过来）。
     Unknown(StorageError),
 }
 
@@ -252,6 +252,15 @@ impl ManagedStore {
         Self::new(self.0.id, self.0.inner.clone(), self.0.opts.clone())
     }
 
+    /// 后台没有正在做的检查：测试里等它们做完，不和下一步抢。
+    #[cfg(test)]
+    pub(crate) fn settled(&self) -> bool {
+        let s = &self.0;
+        [&s.confirming, &s.checking, &s.refreshing]
+            .iter()
+            .all(|b| !b.load(Ordering::SeqCst))
+    }
+
     /// 有没有正在驱动里的调用。
     pub fn in_use(&self) -> bool {
         *self.0.in_flight.lock().unwrap() > 0
@@ -300,6 +309,25 @@ impl ManagedStore {
         self.check_marker_in_background();
         if self.0.health.online() {
             in_background(&self.0, |s| &s.refreshing, |s| drop(s.stat()));
+        }
+    }
+
+    /// 接入之后查第一次空间：保留空间的判断从第一次写入起就要用。最多等 `limit`，等不到的在后台接着
+    /// 查，这期间不知道空间有多少：查空间很慢的存储位置不能拖住启动。
+    pub fn first_stat(&self, limit: Duration) {
+        let s = self.0.clone();
+        if s.refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().spawn(move || {
+            let _ = s.stat();
+            s.refreshing.store(false, Ordering::SeqCst);
+            let _ = done.send(());
+        });
+        match started {
+            Ok(_) => drop(wait.recv_timeout(limit)),
+            Err(_) => self.0.refreshing.store(false, Ordering::SeqCst),
         }
     }
 
@@ -422,7 +450,7 @@ impl Shared {
     /// 时，等它读完再另读一次。
     ///
     /// 等不到时，别的读写删从 `since`（那时的 `succeeded`）之后又做成过的，盘只是忙不过来，不算读不到；
-    /// 查空间不算，它不访问设备也能成功。
+    /// 查空间不算，它不访问设备也能成功。驱动一次只做得了几件事、还没轮到读标记的也一样。
     fn read_marker(self: &Arc<Self>, from_device: bool, since: u64) -> Marker {
         let deadline = Instant::now() + self.opts.marker_timeout;
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -470,7 +498,8 @@ impl Shared {
                     "读身份标记超过 {} 秒没有回应",
                     self.opts.marker_timeout.as_secs()
                 ));
-                if self.succeeded.load(Ordering::Relaxed) == since {
+                let busy = self.inner.marker_queued();
+                if !busy && self.succeeded.load(Ordering::Relaxed) == since {
                     Marker::Unreadable(late)
                 } else {
                     Marker::Unknown(late)

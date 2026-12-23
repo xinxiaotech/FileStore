@@ -1,6 +1,8 @@
 //! 存储层：驱动接口、错误分类，以及内存驱动。
 
+pub mod contract;
 mod error;
+pub mod external;
 pub mod local;
 pub mod managed;
 pub mod memory;
@@ -30,7 +32,22 @@ pub mod meter {
 /// 目录正被另一个实例（运行中的 serve 或 mount）独占时的说明，调用方靠它认出这种情况。
 pub const BUSY: &str = "目录已被另一个实例占用";
 
-/// 内置驱动的静态注册表。第一版只有本地目录驱动；内存驱动只用于测试，不在其中。
+/// 按名字找驱动的地方：内置的一张表，或者连同这台机器上装着的外部驱动（见 [`external::Registry`]）。
+pub trait DriverSource: Send + Sync {
+    /// 找不到、用不了时说明原因，给用户看。每次现找：外部驱动可能在运行中启用、停用。
+    fn find(&self, name: &str) -> Result<std::sync::Arc<dyn Driver>, String>;
+}
+
+impl DriverSource for Vec<std::sync::Arc<dyn Driver>> {
+    fn find(&self, name: &str) -> Result<std::sync::Arc<dyn Driver>, String> {
+        self.iter()
+            .find(|d| d.info().name == name)
+            .cloned()
+            .ok_or_else(|| format!("没有名为 {name} 的驱动"))
+    }
+}
+
+/// 内置驱动的静态注册表。只有本地目录驱动；内存驱动只用于测试，不在其中。
 pub fn builtin_drivers() -> Vec<std::sync::Arc<dyn Driver>> {
     vec![std::sync::Arc::new(local::LocalDirDriver)]
 }
@@ -44,6 +61,16 @@ pub trait Driver: Send + Sync {
 
     /// 检查一份配置是否有效，失败时返回可展示给用户的原因。
     fn check(&self, config: &Config) -> Result<(), String>;
+
+    /// 补上用户没填的配置项的默认值；添加存储位置时用，补上的一起记下来。
+    fn complete(&self, config: Config) -> Config {
+        config
+    }
+
+    /// 打开、关掉一个实例的代价大（要启动一个进程）：定期探测时一直开着，不每次重新打开。
+    fn keep_open(&self) -> bool {
+        false
+    }
 
     /// 用配置创建实例。只拿到句柄，不核对身份，也不改动那里的任何东西：由调用方看过
     /// [`ObjectStore::identity`] 之后用 [`ObjectStore::claim`] 接入，或者用
@@ -86,6 +113,12 @@ pub trait ObjectStore: Send + Sync {
         self.identity()
     }
 
+    /// 现在有读身份标记的调用在排队：实例一次只做得了几件事，都在做别的，还没有卡住。这时等不到标记
+    /// 说明不了存储位置怎样。
+    fn marker_queued(&self) -> bool {
+        false
+    }
+
     /// 接入记录里 id 是 `expected` 的存储位置：身份标记正是它时才独占根目录、清理上次留下的临时
     /// 文件，之后才能存取。不是它（接着别的盘）返回 [`StorageError::IdentityMismatch`]，没有标记
     /// 也算；这时什么都没有改动。
@@ -99,6 +132,12 @@ pub trait ObjectStore: Send + Sync {
 
     /// 新建存储位置时写入身份标记，之后就能存取。原来就在里面的文件不动。
     fn init(&self, id: LocationId) -> Result<(), StorageError>;
+
+    /// 撤销 [`init`](Self::init)：身份标记正是 `id` 时删掉它。添加做到一半没有成功时用；做不到的驱动
+    /// 返回“不支持”。
+    fn uninit(&self, _id: LocationId) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported)
+    }
 
     /// 释放所有资源，用于下线。
     fn close(&self) -> Result<(), StorageError>;

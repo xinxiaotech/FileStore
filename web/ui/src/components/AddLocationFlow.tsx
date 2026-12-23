@@ -1,42 +1,49 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, errorText } from '../api'
-import { addLocation, DIR_DRIVER, getDrivers, getLocations, setDesired, setLocationTags, tagsProblem } from '../api/locations'
+import { getDrivers } from '../api/drivers'
+import { addLocation, DIR_DRIVER, getLocations, setDesired, setLocationTags, tagsProblem } from '../api/locations'
 import { previewLocation } from '../api/locationPreview'
 import { browseDir, lastSegment } from '../api/serverDirs'
 import { useApp } from '../app'
 import { useLoad } from '../hooks'
+import { canEnable, configProblem, nameSource } from '../model/driver'
 import { enableWithoutAsking } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
 import { AddLocationDialog, NameTagsDialog } from '../views/LocationDialogs'
 import { Dialog, Note } from '../views/parts'
 import { EnableLocation } from './EnableLocation'
-import { notImplemented } from './notImplemented'
+import { navigate } from '../route'
 import { Overlay } from './Overlay'
 import { ServerDirPicker } from './ServerDirPicker'
 
-/** 在“名称与标签”那一步填过的东西：回上一步再回来时接着用（目录换了就重新按目录起名）。 */
+/** 在“名称与标签”那一步填过的东西：回上一步再回来时接着用（配置换了就重新按它起名）。 */
 interface Named {
-  forDir: string
+  /** 按什么起的名：目录，或者别的驱动里代表这个存储位置的那一项。 */
+  forSource: string
   name: string
   tags: Tag[]
 }
 
+/** 驱动的配置：配置项 → 填的值。 */
+type Config = Record<string, string>
+
 type Step =
-  | { at: 'config'; driver?: string; dir: string; named?: Named }
-  | { at: 'browse'; driver: string; dir: string; named?: Named }
-  | { at: 'name'; driver: string; dir: string; name: string; tags: Tag[] }
+  | { at: 'config'; driver?: string; config?: Config; named?: Named }
+  /** 给配置项 key 选目录。 */
+  | { at: 'browse'; driver: string; config: Config; key: string; named?: Named }
+  | { at: 'name'; driver: string; config: Config; source: string; name: string; tags: Tag[] }
   /** 已经添加好了，是待启用。warning：标签没有设上。 */
   | { at: 'enable'; name: string; warning?: string }
 
 /**
- * 添加存储位置：选驱动和目录（可以让服务端列目录来选）→ 名称与标签 → 添加（这时是待启用）→ 预览启用会复制什么 → 启用。
+ * 添加存储位置：选驱动、按它声明的配置项填配置（目录可以让服务端列出来选）→ 名称与标签 → 添加（这时是待启用）→ 预览启用会复制什么 → 启用。
  * 没有要复制的数据、也没有要提醒的时不再问，直接启用并说明；文件系统里还没有数据时多半是这样，按钮写“添加并启用”。
  * 添加之后关掉对话框时回调 onAdded（带新存储位置的 ID，取不到时不带），再回调 onClose。
  */
 export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) => void; onClose: () => void }) {
   const { locations, notify, reload } = useApp()
   const drivers = useLoad(getDrivers)
-  const [step, setStep] = useState<Step>({ at: 'config', dir: '' })
+  const [step, setStep] = useState<Step>({ at: 'config' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   // 请求回来时对话框可能已经关了：这时只报告结果，不再动界面。
@@ -55,37 +62,36 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     setStep(s)
   }
 
-  const toName = async (driver: string, typed: string, named?: Named) => {
-    const dir = typed.trim()
-    if (!driver) {
+  const toName = async (driver: string, config: Config, named?: Named) => {
+    const d = drivers.data?.find((x) => x.name === driver)
+    if (!d) {
       setError('没有可用的驱动。')
       return
     }
-    if (driver !== DIR_DRIVER) {
-      notImplemented(`用驱动 ${driver} 添加存储位置`, {
-        reason: '驱动还不能声明自己的配置项，界面只会填“目录”这一种配置。',
-        alternative: '在运行服务的机器上用命令行 filestore location add <名称> --driver <驱动> -c <键>=<值>。',
-      })
+    const problem = configProblem(d.settings, config)
+    if (problem) {
+      setError(problem)
       return
     }
-    if (!dir) {
-      setError('先填目录，或者点“浏览…”选一个。')
-      return
-    }
-    setBusy(true)
-    setError(undefined)
-    try {
-      await browseDir(dir)
-    } catch (e) {
-      // 只拦“这个目录打不开”；没有权限让服务端列目录（403）或别的问题不拦，留给添加那一步报告。
-      if (e instanceof ApiError && e.status === 400) {
-        setBusy(false)
-        setError(errorText(e))
-        return
+    const source = nameSource(d.settings, config)
+    // 外部驱动的目录可以还没有（由驱动建），只有本地目录先看一眼。
+    if (driver === DIR_DRIVER) {
+      setBusy(true)
+      setError(undefined)
+      try {
+        await browseDir(source)
+      } catch (e) {
+        // 只拦“这个目录打不开”；没有权限让服务端列目录（403）或别的问题不拦，留给添加那一步报告。
+        if (e instanceof ApiError && e.status === 400) {
+          setBusy(false)
+          setError(errorText(e))
+          return
+        }
       }
+      setBusy(false)
     }
-    setBusy(false)
-    if (open.current) go({ at: 'name', driver, dir, name: named?.forDir === dir ? named.name : lastSegment(dir), tags: named?.tags ?? [] })
+    const name = named?.forSource === source ? named.name : lastSegment(source) || d.title
+    if (open.current) go({ at: 'name', driver, config, source, name, tags: named?.tags ?? [] })
   }
 
   const add = async (s: Extract<Step, { at: 'name' }>, v: { name: string; tags: Tag[] }) => {
@@ -98,7 +104,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     setBusy(true)
     setError(undefined)
     try {
-      await addLocation(name, s.driver, { path: s.dir })
+      await addLocation(name, s.driver, s.config)
     } catch (e) {
       setBusy(false)
       setError(errorText(e))
@@ -150,8 +156,10 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     )
   }
   if (step.at === 'browse') {
-    const back = (dir: string) => go({ at: 'config', driver: step.driver, dir, named: step.named })
-    return <ServerDirPicker title="选择存储位置的目录" start={/^(\/|[A-Za-z]:)/.test(step.dir.trim()) ? step.dir.trim() : ''} onPick={back} onClose={() => back(step.dir)} />
+    const now = (step.config[step.key] ?? '').trim()
+    const back = (dir: string) => go({ at: 'config', driver: step.driver, config: { ...step.config, [step.key]: dir }, named: step.named })
+    const label = drivers.data?.find((d) => d.name === step.driver)?.settings.find((s) => s.key === step.key)?.label
+    return <ServerDirPicker title={step.driver === DIR_DRIVER ? '选择存储位置的目录' : `选择“${label ?? step.key}”`} start={/^(\/|[A-Za-z]:)/.test(now) ? now : ''} onPick={back} onClose={() => back(step.config[step.key] ?? '')} />
   }
   return (
     <Overlay onClose={onClose}>
@@ -168,15 +176,20 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
         </Dialog>
       ) : step.at === 'config' ? (
         <AddLocationDialog
-          drivers={drivers.data.map((d) => ({ value: d.name, label: `${d.name}（${d.description}）` }))}
+          drivers={drivers.data.filter((d) => d.state === 'enabled')}
+          notEnabled={drivers.data.filter(canEnable).map((d) => d.title)}
           initialDriver={step.driver}
-          initialDir={step.dir}
+          initialConfig={step.config}
           firstData={firstData}
           busy={busy}
           error={error}
           onCancel={onClose}
-          onBrowse={(v) => go({ at: 'browse', driver: v.driver, dir: v.dir, named: step.named })}
-          onNext={(v) => void toName(v.driver, v.dir, step.named)}
+          onBrowse={(v) => go({ at: 'browse', ...v, named: step.named })}
+          onNext={(v) => void toName(v.driver, v.config, step.named)}
+          onOpenDrivers={() => {
+            onClose()
+            navigate('drivers')
+          }}
         />
       ) : (
         <NameTagsDialog
@@ -186,7 +199,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
           busy={busy}
           error={error}
           onCancel={onClose}
-          onBack={(v) => go({ at: 'config', driver: step.driver, dir: step.dir, named: { forDir: step.dir, ...v } })}
+          onBack={(v) => go({ at: 'config', driver: step.driver, config: step.config, named: { forSource: step.source, ...v } })}
           onNext={(v) => void add(step, v)}
         />
       )}
