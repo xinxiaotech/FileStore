@@ -638,18 +638,18 @@ impl DataLayer {
     ) -> Result<Fate, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
-        let fate = self.meta.with(|c| {
+        let fate = self.with_notes(|c, notes| {
             let tx = c.transaction()?;
             let replicas = replicas_of(&tx, object)?.with_sure(sure);
             if !replicas.durable().contains(&loc) {
                 return Ok(Fate::Keep);
             }
             let fate = replicas.fate(plan, min, view, loc);
+            let good = still_sure(&tx, notes, object, sure)?;
+            let sure_enough = replicas.kept_by(min, view, loc, |r| good.contains(&r.loc));
             let key = params![object.0.as_slice(), loc.0.as_slice()];
             match fate {
-                Fate::Remove if !still_sure(&tx, &replicas, min, view, loc, sure)? => {
-                    return Ok(Fate::Wait);
-                }
+                Fate::Remove if !sure_enough => return Ok(Fate::Wait),
                 Fate::Remove => {
                     tx.execute(
                         "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",

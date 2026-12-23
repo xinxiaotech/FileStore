@@ -843,6 +843,59 @@ fn a_change_between_confirming_and_deleting_stops_the_deletion() {
     }
 }
 
+/// 确认之后、删记录之前，别处（用户的读取、检查）读出靠着的那份坏了：不能再删。不管这个结果是还记在
+/// 内存里，还是已经写回去了。
+#[test]
+fn a_failure_noted_between_confirming_and_deleting_stops_the_deletion() {
+    for written_back in [false, true] {
+        let spoil = |m: Multi, id: BlobId, o: ObjectId, relied: usize| {
+            let m = std::sync::Arc::new(m);
+            let weak = std::sync::Arc::downgrade(&m);
+            *m.layer.after_confirm.lock().unwrap() = Some(Box::new(move |layer| {
+                let m = weak.upgrade().unwrap();
+                m.controls[relied].overwrite_directly(o, b"garbage".to_vec());
+                let _ = layer.read_at(id, 0, 6);
+                if written_back {
+                    layer.flush_verified();
+                }
+            }));
+            m
+        };
+        let (m, id, o) = lowered(|_, _| {});
+        let m = spoil(m, id, o, 0);
+        let r = m.layer.reconcile().unwrap();
+        assert_eq!((r.removed, r.waiting), (0, 1), "{written_back}");
+        assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+        *m.layer.after_confirm.lock().unwrap() = None;
+
+        // 淘汰也一样。缓存副本读起来在先：让它这一次读不出来，用户才读到持久的那份。
+        let (m, id, o) = expired_cache();
+        let durable = durable_at(&m, o);
+        let cache = at(&m, o).into_iter().find(|i| *i != durable).unwrap();
+        // 确认读的是持久的那份，不碰缓存副本。
+        let busy = StorageError::Transient("x".into());
+        m.controls[cache].fail_next(Op::Get, busy, 1);
+        let m = spoil(m, id, o, durable);
+        let r = m.layer.evict_with(&mut |_, _| true).unwrap();
+        assert_eq!((r.evicted, r.waiting), (0, 1), "{written_back}");
+        assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+        *m.layer.after_confirm.lock().unwrap() = None;
+    }
+}
+
+/// 用户说了不等的那个存储位置上的，本来就不经核对：读出过问题也算数。
+#[test]
+fn a_failure_noted_about_the_location_not_waited_for_changes_nothing() {
+    let (m, _, o) = expired_cache();
+    let durable = durable_at(&m, o);
+    m.set_offline(durable, true);
+    let what = drop_waiting(&m.layer.waits().unwrap(), durable, true, true);
+    let l = lid(durable);
+    *m.layer.after_confirm.lock().unwrap() = Some(Box::new(move |x| x.note_failed(o, l)));
+    let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    assert_eq!((r.cache.0, r.kept), (1, 0));
+}
+
 /// 淘汰很久才做完：开始时该删的理由，轮到这一份时可能已经没有了。
 #[test]
 fn a_reason_that_goes_away_during_a_long_eviction_saves_the_rest() {

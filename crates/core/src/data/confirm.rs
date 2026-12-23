@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::cache::ObjectInfo;
 use super::verify::ReplicaCheck;
@@ -29,13 +29,37 @@ type Key = (ObjectId, LocationId);
 
 /// 记在内存里、还没写回的核对结果：通过的是时间，读出来有问题的是 `None`。
 #[derive(Default)]
-struct Notes {
+pub(super) struct Notes {
     new: HashMap<Key, Option<Timestamp>>,
     /// 正在写进元数据库的。
     writing: HashMap<Key, Option<Timestamp>>,
 }
 
-/// 加锁顺序：`flushing`，然后 `notes`，然后元数据库。
+impl Notes {
+    /// 这一份记着什么：读出来通过的时间，或者读出过问题（`None`）。没有记着时，元数据库里的算数。
+    fn get(&self, key: &Key) -> Option<Option<Timestamp>> {
+        self.new.get(key).or_else(|| self.writing.get(key)).copied()
+    }
+
+    /// 一份副本现在有没有核对时间，还没写回的也算；读出过问题的没有。
+    fn verified(
+        &self,
+        c: &Connection,
+        object: ObjectId,
+        loc: LocationId,
+    ) -> Result<bool, DataError> {
+        if let Some(at) = self.get(&(object, loc)) {
+            return Ok(at.is_some());
+        }
+        Ok(c.prepare_cached(
+            "SELECT 1 FROM replica
+             WHERE object_id=?1 AND location_id=?2 AND verified_at IS NOT NULL",
+        )?
+        .exists(params![object.0.as_slice(), loc.0.as_slice()])?)
+    }
+}
+
+/// 加锁顺序：`flushing`，然后 `notes`，然后元数据库。拿着元数据库时不能再拿这里的锁。
 #[derive(Default)]
 pub(crate) struct Verified {
     notes: Mutex<Notes>,
@@ -96,6 +120,8 @@ pub(super) struct Sure {
     loc: LocationId,
     /// 所在的存储位置现在读不到，靠最近核对过（或者用户说了不等）算数。
     offline: bool,
+    /// 用户说了不等它：不经核对就算数。
+    trusted: bool,
 }
 
 pub(super) enum Confirmed {
@@ -127,8 +153,7 @@ impl DataLayer {
             let recent = Recent::new(c, began.0, now.0)?;
             let mut out = replicas_judged(c, object, Some(&recent))?;
             for r in &mut out.counted {
-                let key = (object, r.loc);
-                if let Some(at) = notes.new.get(&key).or_else(|| notes.writing.get(&key)) {
+                if let Some(at) = notes.get(&(object, r.loc)) {
                     r.recent = recent.holds(at.map(ts));
                 }
             }
@@ -136,20 +161,19 @@ impl DataLayer {
         })
     }
 
+    /// 拿着记下的核对结果用元数据库：删记录的事务用它，期间别处读出来的结果要等它做完才记得下，不会
+    /// 正好漏在判断和删之间。
+    pub(super) fn with_notes<T>(
+        &self,
+        f: impl FnOnce(&mut Connection, &Notes) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        let notes = self.verified.notes.lock().unwrap();
+        self.meta.with(|c| f(c, &notes))
+    }
+
     /// 一份副本现在有没有核对时间，还没写回的也算；读出过问题的没有。
     fn has_verified_time(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
-        let notes = self.verified.notes.lock().unwrap();
-        let key = (object, loc);
-        if let Some(at) = notes.new.get(&key).or_else(|| notes.writing.get(&key)) {
-            return Ok(at.is_some());
-        }
-        self.meta.with(|c| {
-            Ok(c.prepare_cached(
-                "SELECT 1 FROM replica
-                 WHERE object_id=?1 AND location_id=?2 AND verified_at IS NOT NULL",
-            )?
-            .exists(params![object.0.as_slice(), loc.0.as_slice()])?)
-        })
+        self.with_notes(|c, notes| notes.verified(c, object, loc))
     }
 
     /// 去掉 `loc` 上那份之前，确认剩下的副本里有够保底份数的几份完好。`view` 是规划用的视图。
@@ -230,6 +254,7 @@ impl DataLayer {
                         .map(|r| Sure {
                             loc: r.loc,
                             offline: !available(view, r.loc),
+                            trusted: trusted(r),
                         })
                         .collect(),
                 ));
@@ -468,23 +493,22 @@ impl DataLayer {
     }
 }
 
-/// 在删 `loc` 上那份的记录的事务里：确认过的（`sure`）里现在记录还在、还算数、所在的存储位置还在用
-/// 的，够不够保底份数。`replicas` 是在这个事务里读出的副本。
+/// 在删记录的事务里：确认过的（`sure`）里现在还靠得住的在哪里，调用方按它们再数一次够不够。所在的存储
+/// 位置还在用；`notes` 是记下的核对结果（见 [`DataLayer::with_notes`]），确认之后又读出了问题的，核对
+/// 时间已经没有了，不算。用户说了不等的那份本来就没有核对，不看。
 pub(super) fn still_sure(
     tx: &Transaction<'_>,
-    replicas: &ObjectReplicas,
-    min: &MinCopies,
-    view: &[LocationInfo],
-    loc: LocationId,
+    notes: &Notes,
+    object: ObjectId,
     sure: &[Sure],
-) -> Result<bool, DataError> {
+) -> Result<BTreeSet<LocationId>, DataError> {
     let mut good = BTreeSet::new();
     for s in sure {
-        if in_use(tx, s.loc, s.offline)? {
+        if in_use(tx, s.loc, s.offline)? && (s.trusted || notes.verified(tx, object, s.loc)?) {
             good.insert(s.loc);
         }
     }
-    Ok(replicas.kept_by(min, view, loc, |r| good.contains(&r.loc)))
+    Ok(good)
 }
 
 /// 存储位置还在用：记录还在，启用过；靠在线算数的，没有被下线。

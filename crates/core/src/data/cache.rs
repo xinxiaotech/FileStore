@@ -395,13 +395,14 @@ impl DataLayer {
         }
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数，确认过的都还算数。
-        let done = self.meta.with(|c| {
+        let done = self.with_notes(|c, notes| {
             let tx = c.transaction()?;
             let replicas = replicas_of(&tx, of.object)?;
             if !replicas.min_copies_kept_without(min, view, loc) {
                 return Ok(Evicted::No);
             }
-            if !still_sure(&tx, &replicas, min, view, loc, &sure)? {
+            let good = still_sure(&tx, notes, of.object, &sure)?;
+            if !replicas.kept_by(min, view, loc, |r| good.contains(&r.loc)) {
                 return Ok(Evicted::Wait);
             }
             let n = tx.execute(
