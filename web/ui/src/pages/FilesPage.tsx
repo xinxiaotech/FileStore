@@ -280,6 +280,8 @@ function FileDetailPage({ path }: { path: string[] }) {
         ) : (
           <Note kind="warn">{`${pathOf(dir)} 里没有叫“${name}”的文件：可能已经被删除、改名或移走。`}</Note>
         )}
+        {/* 不知道做成了没有的操作，重读之后文件不在了：说明还在对话框里。 */}
+        {ops.dialogs}
       </div>
     )
   }
