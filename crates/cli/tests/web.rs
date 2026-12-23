@@ -3962,7 +3962,7 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     assert_eq!(shown.matches(one).count(), 2, "{shown}");
     let status = ok(&["maintain", "status"]);
     assert!(
-        status.contains("d1 上 1 份旧数据等待删除，最早约"),
+        status.contains("d1 上 1 份旧数据等待删除，共 5 B，最早约"),
         "{status}"
     );
     // 只列出，不删。
@@ -3979,7 +3979,7 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     ok(&["file", "rm", "/c"]);
     let two = one
         .replace("\"count\":1,", "\"count\":2,")
-        .replace("\"unsized_count\":1,", "\"unsized_count\":2,");
+        .replace("\"bytes\":5,", "\"bytes\":10,");
     assert_eq!(locations().matches(&two).count(), 2, "{}", locations());
     let done = ok(&[
         "maintain",
@@ -4009,7 +4009,7 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     for yes in [&[][..], &["--yes"][..]] {
         let said = ok(&[&["maintain", "reclaim", "--now"][..], yes].concat());
         assert!(
-            said.contains("d1 上 2 份旧数据等待删除，它现在离线，等它上线后删")
+            said.contains("d1 上 2 份旧数据等待删除，共 10 B，它现在离线，等它上线后删")
                 && said.contains("现在删不了")
                 && !said.contains("--yes"),
             "{said}"
