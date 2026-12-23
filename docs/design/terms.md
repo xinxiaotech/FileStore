@@ -106,6 +106,8 @@
 | 快照区 | snapshot area，驱动方法 `put_snapshot`、`get_snapshot`、`list_snapshots`、`delete_snapshot`；本地目录驱动的目录 `metadata/` | 存储位置里和 object 分开、按名字存取整个文件的地方，只放元数据库快照 |
 | 文件系统 id | `fs_id`（`param` 表的键） | 创建文件系统时生成的随机 id，快照的名字带着它，用来认出快照属于哪个文件系统 |
 | 快照间隔 | `snapshot_every`（`param` 表的键；元数据库里是毫秒数或 `off`，接口里是毫秒数，0 是不定期做） | 常驻进程多久做一次元数据库快照 |
+| 主密钥 | master key（还没有实现） | 每个文件系统一把，锁住数据密钥，自己不加密数据；备份它就是把它显示出来抄下或存成文件，不另起名字 |
+| 数据密钥 | data key（还没有实现） | 真正加密副本和元数据库快照的密钥，每个加密的存储位置一把，用主密钥锁好存放；界面上不出现 |
 | 快照保留份数 | `snapshot_keep`（`param` 表的键） | 每个存储位置上同一个文件系统的快照留最新的几份 |
 | 找回（副本） | refound，`CheckReport::refound`，模块 `data/refind` | 副本表说在的地方没有好副本时，在别的存储位置上按 id 找到、核对通过、记成副本 |
 | 恢复保护 | recovery hold，`RecoveryHold`，`recovery_hold`（`param` 表的键），命令 `maintain lift-recovery-hold` | 元数据库从快照或备份恢复之后，整体检查查过全部存储位置之前，不删除任何 object 文件、不移除任何副本 |

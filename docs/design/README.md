@@ -20,6 +20,8 @@
 - 检查工具
   - [integrity.md](integrity.md) — 数据完整性：校验和、读路径上的校验、检查与修复、局限
   - （未设计）核对孤儿 blob、孤儿 object、指向不存在 blob 的记录
+- 加密
+  - [encryption.md](encryption.md) — 草稿：主密钥和数据密钥、备份、启用停用和轮换、元数据库快照的加密
 - 控制面（与上面各层并列，不在数据路径上）
   - [locations.md](locations.md) — 存储位置管理：存储位置的状态，以及添加、只读、下线、上线、排空、移除
   - 驱动管理：[layering.md](layering.md) 的“驱动管理”一节；用户自己装的驱动见 [external-drivers.md](external-drivers.md)
