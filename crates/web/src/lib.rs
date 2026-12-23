@@ -1029,6 +1029,8 @@ fn status(svc: &Services) -> Response {
             ("webdav", svc.webdav.on().to_string()),
             // 这次启动带了 --webdav：在网页上关掉，下次带着它启动又会打开。
             ("webdav_by_flag", svc.webdav.by_flag().to_string()),
+            // 本机配置里记着打开：不带 --webdav 启动也会打开。
+            ("webdav_recorded", svc.webdav.recorded().to_string()),
             ("host", json::string(&mounts_api::host_name())),
             ("platform", json::string(mounts_api::platform())),
             (

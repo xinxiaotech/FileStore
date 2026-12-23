@@ -30,6 +30,8 @@ export interface Status {
   webdav: boolean
   /** 这次启动带了 `--webdav`。 */
   webdavByFlag: boolean
+  /** 本机配置里记着打开：不带 `--webdav` 启动也会打开。 */
+  webdavRecorded: boolean
   /** 运行常驻进程的机器。 */
   host: string
   platform: 'linux' | 'macos' | 'windows'

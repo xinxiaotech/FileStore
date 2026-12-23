@@ -164,10 +164,18 @@ fn webdav_is_switched_while_running_and_remembered_on_this_machine() {
     assert!(answers(&a));
     assert_eq!(switch(&a, false).0, 200);
     assert!(!answers(&a));
+    // 又在网页上打开的就记下了，不带参数启动也会打开：状态里说得出来。
+    let recorded = |a: &str| {
+        let status = req(a, "GET", "/api/status", &[], b"").2;
+        String::from_utf8_lossy(&status).contains("\"webdav_recorded\":true")
+    };
+    assert!(!recorded(&a));
+    assert_eq!(switch(&a, true).0, 200);
+    assert!(recorded(&a));
     drop(s);
     // 本机配置看不懂：打不开并说明原因，不改那个文件；带参数启动的照样关得掉。
     let (s, a) = start_with(&db, None, false);
-    assert_eq!(switch(&a, true).0, 200);
+    assert!(answers(&a) && recorded(&a));
     drop(s);
     let file = std::fs::read_dir(dir.path().join("config/mounts"))
         .unwrap()

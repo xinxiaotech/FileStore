@@ -15,7 +15,7 @@ export function accessOf(s: Status, at: { origin: string; hostname: string }, ca
     auth: s.auth,
     anyHost: s.anyHost,
     canChange,
-    webdav: { on: s.webdav, address: `${at.origin}/dav/`, byFlag: s.webdavByFlag },
+    webdav: { on: s.webdav, address: `${at.origin}/dav/`, byFlag: s.webdavByFlag, recorded: s.webdavRecorded },
   }
 }
 

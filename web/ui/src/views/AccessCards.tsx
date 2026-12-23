@@ -127,7 +127,7 @@ export function WebdavCard({ a, busy, error, onSwitch }: { a: AccessInfo; busy?:
           {a.webdav.byFlag && !on
             ? '只在这次运行里关掉了：这次启动带了 --webdav，下次带着它启动又会打开。'
             : a.webdav.byFlag
-              ? '由启动参数 --webdav 打开。'
+              ? `由启动参数 --webdav 打开${a.webdav.recorded ? `；也记在 ${a.host} 上，不带 --webdav 启动也会打开` : '，不带它启动时不打开'}。`
               : `默认关闭。开关记在 ${a.host} 上，重启服务后不变。`}
         </span>
       </div>

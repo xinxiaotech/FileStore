@@ -15,6 +15,6 @@ export interface AccessInfo {
   anyHost: boolean
   /** 这个页面能不能开关 WebDAV：设置了登录，或者是在那台机器上打开的。 */
   canChange: boolean
-  /** byFlag：这次启动带了 `--webdav`。没有开时 address 是开了之后的地址。 */
-  webdav: { on: boolean; address: string; byFlag: boolean }
+  /** byFlag：这次启动带了 `--webdav`。recorded：本机配置里记着打开，不带它启动也会打开。没有开时 address 是开了之后的地址。 */
+  webdav: { on: boolean; address: string; byFlag: boolean; recorded: boolean }
 }

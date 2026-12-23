@@ -27,7 +27,7 @@ export default {
     { id: 'mnt-empty', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
     { id: 'mnt-failed', title: '没有挂上', desc: '原因写在“挂载”按钮上面，填的都还在。', el: <MountsStory data={mountsData} defaultFormOpen error="挂载失败：挂载点 /mnt/archive 不是空目录" /> },
     { id: 'acc-network', title: '能从网络上连，有登录', desc: '写明谁能连、要登录、地址没有加密，和各系统怎么连。', el: <MountsStory data={mountsNetwork} /> },
-    { id: 'acc-proxy', title: '在 HTTPS 代理后面', desc: '服务只监听本机，页面是经代理打开的。WebDAV 由启动参数打开。', el: <MountsStory data={mountsProxy} /> },
+    { id: 'acc-proxy', title: '在 HTTPS 代理后面', desc: '服务只监听本机，页面是经代理打开的。WebDAV 由启动参数打开，也记在了这台机器上。', el: <MountsStory data={mountsProxy} /> },
     { id: 'acc-exposed', title: '能从网络上连，没有登录', desc: '顶上用红色说明有什么危险、怎么办。', el: <MountsStory data={mountsExposed} /> },
     { id: 'acc-proxy-exposed', title: '经代理能连到，没有登录', desc: '服务只监听本机，但页面是经代理打开的：代理放进来的谁都能用，同样用红色说明。', el: <MountsStory data={mountsProxyExposed} /> },
     { id: 'acc-local-any-host', title: '只监听本机，放开了用别的地址打开', desc: '为代理准备的设置，没有登录：页面在本机打开，看不出有没有代理，照实说前面有代理时会怎样。', el: <MountsStory data={mountsLocalAnyHost} /> },

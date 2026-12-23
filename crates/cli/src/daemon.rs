@@ -832,7 +832,7 @@ pub(crate) fn start_daemon(
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
-                webdav: filestore_web::Webdav::new(webdav, webdav || mounts.webdav_recorded(), {
+                webdav: filestore_web::Webdav::new(webdav, mounts.webdav_recorded(), {
                     let mounts = mounts.clone();
                     Box::new(move |on| mounts.record_webdav(on))
                 }),
