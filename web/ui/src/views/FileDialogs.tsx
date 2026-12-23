@@ -179,7 +179,7 @@ export function DeleteDialog(p: { t: DeleteTarget; busy?: boolean; error?: strin
             : [['大小', size(p.t.bytes)] as [string, ReactNode]]),
         ]}
       />
-      <Note kind="bad">没有回收站，删除后找不回来。{p.t.bytes > 0 && '不再用的数据过了宽限期由回收删掉，空间那时才腾出来。'}</Note>
+      <Note kind="bad">没有回收站，删除后找不回来。{p.t.bytes !== 0 && '不再用的数据过了宽限期由回收删掉，空间那时才腾出来。'}</Note>
       {p.t.offline && (
         <span className="muted">{`其中 ${p.t.offline.fileCount.toLocaleString()} 个文件的数据只在离线的 ${p.t.offline.location} 上：现在就会从目录里消失，那里的数据等它上线后再清理。`}</span>
       )}
