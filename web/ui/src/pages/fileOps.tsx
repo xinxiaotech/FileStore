@@ -34,12 +34,12 @@ type Op =
 
 /**
  * 文件页和文件详情页共用的操作：新建目录、改名、移动、删除、下载，以及它们的对话框。
- * dir 是这些文件所在的目录，entries 是它里面的各项（查重名、作移动的起点用）。
+ * dir 是这些文件所在的目录，entries 是它里面的各项（查重名、作移动的起点用）；onUnknown：不知道做成了没有，重读。
  */
-export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (c: FileChange) => void }): { act: (action: FileAction, name?: string) => void; dialogs: ReactNode } {
+export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (c: FileChange) => void; onUnknown: () => void }): { act: (action: FileAction, name?: string) => void; dialogs: ReactNode } {
   const { notify, status } = useApp()
   const [op, setOp] = useState<Op>()
-  const sent = useSubmit()
+  const sent = useSubmit(o.onUnknown)
   const { reset } = sent
   /** 目录选择器读到第几次了：晚到的旧结果不要盖掉新的。 */
   const pickerTurn = useRef(0)

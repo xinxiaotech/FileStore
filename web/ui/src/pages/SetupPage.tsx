@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { errorText } from '../api'
+import { failText } from '../api'
 import { createFilesystem } from '../api/setup'
 import { getSetup, type SetupInfo } from '../api/status'
 import { TILE_SIZES } from '../model/create'
@@ -44,7 +44,7 @@ export function SetupPage({ info }: { info: SetupInfo }) {
         owner: form.owner.trim() || undefined,
       })
     } catch (e) {
-      setError(`创建失败：${errorText(e)}`)
+      setError(failText('创建失败', e))
       setBusy(undefined)
       return
     }

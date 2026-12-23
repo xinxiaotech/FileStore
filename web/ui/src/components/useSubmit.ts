@@ -1,13 +1,14 @@
 import { useCallback, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { failText, NoAnswer } from '../api'
 import { useApp } from '../app'
 
 /**
  * 对话框里的提交：做着的时候不能再点；没有做成时原因留在对话框里，填的东西还在，可以改了再试。
  * 对话框已经关掉（或换成别的）时，没有做成的改在页面顶部报告。关掉和换对话框时都要调 reset。
+ * 没有收到回应的不知道做成了没有：照实说，重读页面上的数据；onUnknown 重读这一页自己的。
  */
-export function useSubmit() {
-  const { notify } = useApp()
+export function useSubmit(onUnknown?: () => void) {
+  const { notify, reload } = useApp()
   const [state, setState] = useState<{ busy: boolean; error?: string }>({ busy: false })
   // 每次 reset 加一：晚到的结果只管自己那个对话框。
   const turn = useRef(0)
@@ -32,7 +33,11 @@ export function useSubmit() {
         ok(r, shown)
       },
       (e: unknown) => {
-        const text = `${failed}：${errorText(e)}`
+        const text = failText(failed, e)
+        if (e instanceof NoAnswer) {
+          reload()
+          onUnknown?.()
+        }
         if (mine !== turn.current) return notify('bad', text)
         sending.current = false
         setState({ busy: false, error: onError?.(e) ? undefined : text })

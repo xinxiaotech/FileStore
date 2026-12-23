@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { errorText } from '../api'
+import { errorText, failText } from '../api'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
 import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
@@ -96,7 +96,9 @@ export function SettingsPage() {
       setEditing(undefined)
       reload()
     } catch (e) {
-      setSaveError(`${done.length > 0 ? `前面的已经保存：${done.join('')}其余` : ''}没有保存：${errorText(e)}`)
+      setSaveError(`${done.length > 0 ? `前面的已经保存：${done.join('')}其余` : ''}${failText('没有保存', e)}`)
+      // 有的已经保存了，或者不知道保存了没有：读出现在的。
+      void Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
     } finally {
       setBusy(false)
     }
@@ -113,7 +115,7 @@ export function SettingsPage() {
           notify('ok', r.queued ? '元数据库快照排在正在做的那一次后面。' : '开始做元数据库快照，结果在这里和任务页查看。')
           void snapshots.reload()
         },
-        (e: unknown) => notify('bad', `没能开始元数据库快照：${errorText(e)}`),
+        (e: unknown) => notify('bad', failText('没能开始元数据库快照', e)),
       )
       .finally(() => setBusy(false))
   }

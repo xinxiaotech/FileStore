@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { NoAnswer } from '../../api'
 import { newFileRules } from '../../fixtures/policy'
 import { deleteDir, deleteEmptyDir, deleteFile, dirTree, downloadOffline, uploadConflicts } from '../../fixtures/fileOps'
 import { DeleteDialog, DownloadFailedDialog, MkdirDialog, MoveDialog, RenameDialog, UploadConflictDialog } from '../../views/FileDialogs'
@@ -35,11 +36,12 @@ export default {
   stories: [
     { id: 'dlg-file-tags', title: '编辑文件标签', desc: '规则打的标签旁边有“规则”，其余的不标；删掉规则打的标签试试，会提示规则不会自己再打上。', bare: true, el: <EditFileTagsDialog name={detailOk.name} fileTags={detailOk.fileTags} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-file-tags-bad', title: '编辑文件标签：写得不对', desc: '边填边在那一行下面说明哪里不对，规则和服务端的一样；改好之前“保存”不能点。', bare: true, el: <EditFileTagsDialog name={detailOk.name} fileTags={[{ key: '类型', value: '照片' }, { key: 'a=b', value: '1' }, { key: '', value: '没有键' }, { key: '类型', value: '视频,短片' }].map((t) => ({ ...detailOk.fileTags![0], ...t, byRule: false }))} onCancel={noop} onSave={noop} /> },
-    { id: 'dlg-file-tags-failed', title: '编辑文件标签：没有保存', desc: '原因写在按钮上面，填的都还在，可以再试。别的对话框也一样。', bare: true, el: <EditFileTagsDialog name={detailOk.name} fileTags={detailOk.fileTags} error="没有保存：连不上常驻进程" onCancel={noop} onSave={noop} /> },
+    { id: 'dlg-file-tags-failed', title: '编辑文件标签：没有保存', desc: '原因写在按钮上面，填的都还在，可以再试。别的对话框也一样。', bare: true, el: <EditFileTagsDialog name={detailOk.name} fileTags={detailOk.fileTags} error="没有保存：没有权限" onCancel={noop} onSave={noop} /> },
     { id: 'dlg-newfile-rules', title: '目录的新文件规则', desc: '按扩展名自动加标签。保存不改动已有的文件；要按新规则重算，用“保存并对已有文件应用…”，进入确认页查看和挑选。', bare: true, el: <NewFileRulesDialog rules={newFileRules[0]} taggedFiles={6510} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-upload-conflict', title: '上传时同名文件已存在', desc: '逐个勾选要覆盖的，其余跳过；默认一个都不勾。覆盖找不回原来的内容。', bare: true, el: <UploadConflictDialog dir="/照片/2024" conflicts={uploadConflicts} onSkipAll={noop} onOverwrite={noop} /> },
     { id: 'dlg-delete-file', title: '删除文件', desc: '没有回收站，说清楚找不回来。', bare: true, el: <DeleteDialog t={deleteFile} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-delete-busy', title: '删除文件：正在删', desc: '请求发出去了，不能再点。', bare: true, el: <DeleteDialog t={deleteFile} busy onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-delete-unknown', title: '删除文件：没有收到回应', desc: '可能已经删了，也可能没有：不说“没有删除”，说不知道、先看现在的情况；同时重读列表。', bare: true, el: <DeleteDialog t={deleteFile} error={new NoAnswer().message} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-delete-dir', title: '删除非空目录', desc: '列出里面有多少；要输入目录名才能删。里面有数据在离线存储位置上的，说明数据等它上线后才清理。', bare: true, el: <DeleteDialog t={deleteDir} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-delete-empty', title: '删除空目录', desc: '空目录不用输入目录名。', bare: true, el: <DeleteDialog t={deleteEmptyDir} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-newfile-rules-new', title: '目录的新文件规则：还没有设，保存没成', desc: '目录还没有自己的规则时先给一条空的；把各条都删掉再保存就是去掉这个目录的规则。保存没成时在对话框里说明原因，改了再存。', bare: true, el: <NewFileRulesDialog rules={{ id: '', dir: '/下载', rules: [{ extensions: 'a.b', fileTags: [], fileCount: 0 }] }} taggedFiles={0} error="保存失败：扩展名里不能有点、斜杠、等号、冒号和控制字符：a.b（只比较文件名最后一个点之后的部分）" onCancel={noop} onSave={noop} /> },

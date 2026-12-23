@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { errorText } from '../api'
+import { failText } from '../api'
 import { browseDir, joinServerPath, makeServerDir } from '../api/serverDirs'
 import { useApp } from '../app'
 import { useLoad } from '../hooks'
@@ -31,7 +31,7 @@ export function ServerDirPicker({ title, start = '', onPick, onClose }: { title:
       await makeServerDir(here.path, name)
       setPath(joinServerPath(here.path, name))
     } catch (e) {
-      setFailed(`没有建成“${name}”：${errorText(e)}`)
+      setFailed(failText(`没有建成“${name}”`, e))
     } finally {
       setBusy(false)
     }

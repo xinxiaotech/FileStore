@@ -1,4 +1,4 @@
-import { get, post } from '../api'
+import { ask, get, post } from '../api'
 
 /**
  * 放置设置（`/api/policy`）：起了名字的副本要求、按文件标签的绑定、文件系统级设置、备用存储位置。
@@ -188,7 +188,7 @@ export const fileTotal = (p: ApiPolicy) => p.fsLevelFileCount + p.bindings.reduc
 /** 改完会怎样：不保存；改动不合理时抛出原因。 */
 export async function previewChange(c: PolicyChange): Promise<ApiPreview> {
   const { q, body } = request(c)
-  return (await post<{ preview: ApiPreview }>('/api/policy/change', { ...q, action: 'preview' }, body)).preview
+  return (await ask<{ preview: ApiPreview }>('/api/policy/change', { ...q, action: 'preview' }, body)).preview
 }
 
 /** 保存。version 是读出设置时的版本号；这期间被别处改过时被拒绝（409）。新建的副本要求和绑定的编号在 newId。 */

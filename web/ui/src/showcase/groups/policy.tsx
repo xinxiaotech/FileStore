@@ -122,7 +122,7 @@ export default {
   stories: [
     { id: 'pol-list', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用文件系统级设置。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
     { id: 'pol-edit', title: '编辑绑定：加上预期位置', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：有一份在离线的盘上，多余的现在不回收，单独说明以后会回收多少。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
-    { id: 'pol-save-failed', title: '编辑绑定：没有保存', desc: '原因写在按钮上面，填的都还在。', el: <PolicyStory failed={{ at: 'draft', text: '没有保存：连不上常驻进程' }} draft={draftRecording} label="第 3 条" preview={preview} /> },
+    { id: 'pol-save-failed', title: '编辑绑定：没有保存', desc: '原因写在按钮上面，填的都还在。', el: <PolicyStory failed={{ at: 'draft', text: '没有保存：设置刚在别处改过，请重新预览' }} draft={draftRecording} label="第 3 条" preview={preview} /> },
     { id: 'pol-conflict', title: '编辑绑定：保底份数多于预期位置能凑出的', desc: '保存时提示，但可以保存：多出的份数靠写缓存或备用存储位置补，都凑不够时这些文件的写入失败，不悄悄少存。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
     { id: 'pol-nospace', title: '编辑绑定：目标空间不足', desc: '', el: <PolicyStory draft={draftRecordingOffsite} label="第 3 条" preview={previewNoSpace} /> },
     { id: 'pol-window', title: '编辑绑定：写回缓存', desc: '同时写 0 份持久副本、写缓存 SSD 一份、保底 1 份：写入只写写缓存，持久副本由后台复制；写好时还没有持久副本，提示持久性窗口。', el: <PolicyStory draft={draftWriteCache} label="第 4 条" notes={writeCacheNotes} /> },

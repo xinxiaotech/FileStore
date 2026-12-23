@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ApiError, errorText } from '../api'
+import { ApiError, errorText, failText, NoAnswer } from '../api'
 import { getPolicy, previewChange, saveChange, type ApiNamed, type ApiParts, type ApiPolicy, type ApiPreview, type PolicyChange } from '../api/policy'
 import { useApp } from '../app'
 import { attachRules, deleteRules, listRules } from '../api/rules'
@@ -295,8 +295,8 @@ export function PolicyPage() {
           app.reload()
         },
         (e: unknown) => {
-          setFailed({ at, text: `没有保存：${errorText(e)}` })
-          if (e instanceof ApiError && e.status === 409) policy.reload()
+          setFailed({ at, text: failText('没有保存', e) })
+          if (e instanceof NoAnswer || (e instanceof ApiError && e.status === 409)) policy.reload()
         },
       )
       .finally(() => setSaving(false))
@@ -441,7 +441,7 @@ export function PolicyPage() {
               app.notify('ok', `已删除原来 ${r.dir} 的新文件规则。` + (n > 0 ? `${n.toLocaleString()} 个文件带着它打的标签，标签保留，来源显示为“规则已删除”。` : ''))
               rules.reload()
             },
-            (e: unknown) => app.notify('bad', `删除规则失败：${errorText(e)}`),
+            (e: unknown) => app.notify('bad', failText('删除规则失败', e)),
           )
           .finally(() => setSaving(false))
       }}

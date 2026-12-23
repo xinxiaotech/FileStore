@@ -326,7 +326,7 @@ export function upload(path: string[], file: File, o: { overwrite: boolean; onPr
     }
     xhr.onerror = () => {
       reportConnection(false)
-      reject(new Error('上传途中连接断了。'))
+      reject(new Error('上传途中连接断了，不知道传成了没有，先看看列表里的文件再重试。'))
     }
     xhr.onabort = () => reject(new UploadAborted('已取消'))
     xhr.send(file)

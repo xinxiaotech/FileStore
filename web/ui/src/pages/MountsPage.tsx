@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { errorText, failText, NoAnswer } from '../api'
 import { accessOf, switchWebdav } from '../api/access'
 import { browse, forget, getMounts, makeServerDir, mount, remount, setAutoMount, unmount, type ServerDir } from '../api/mounts'
 import { useApp } from '../app'
@@ -15,6 +15,7 @@ const join = (dir: string, name: string) => (dir.endsWith('/') ? dir + name : `$
 
 /** 失败的提示。服务端给的原因里通常已经写了路径，有的还写了“挂载 … 失败”，不再重复。 */
 function failed(what: string, e: unknown): string {
+  if (e instanceof NoAnswer) return e.message
   const text = errorText(e)
   return text.includes('失败') ? text : `${what}失败：${text}`
 }
@@ -78,7 +79,7 @@ export function MountsPage() {
     if (canBrowse) load()
   }, [canBrowse, load])
 
-  const sent = useSubmit()
+  const sent = useSubmit(info.reload)
   const { reset } = sent
   const closeDialog = useCallback(() => {
     reset()
@@ -168,7 +169,7 @@ export function MountsPage() {
         setWebdav({ error: r.notRecorded ? `已经关闭，但没能记下来，重启服务后可能又会打开：${r.notRecorded}` : undefined })
         notify('ok', on ? `WebDAV 已打开：${location.origin}/dav/` : 'WebDAV 已关闭。')
       },
-      (e: unknown) => setWebdav({ error: `${on ? '没有打开' : '没有关闭'}：${errorText(e)}` }),
+      (e: unknown) => setWebdav({ error: failText(on ? '没有打开' : '没有关闭', e) }),
     )
   }
 

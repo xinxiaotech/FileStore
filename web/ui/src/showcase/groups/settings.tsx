@@ -24,7 +24,7 @@ export default {
   order: 180,
   stories: [
     { id: 'set-normal', title: '本机，未设置登录', desc: '', el: <SettingsStory data={settingsData} /> },
-    { id: 'set-save-failed', title: '文件系统级设置没有保存', desc: '原因写在“保存”上面，改过的都还在。', el: <SettingsStory data={settingsData} saveError="没有保存：连不上常驻进程" /> },
+    { id: 'set-save-failed', title: '文件系统级设置没有保存', desc: '原因写在“保存”上面，改过的都还在。', el: <SettingsStory data={settingsData} saveError="没有保存：保留空间不能超过总空间" /> },
     { id: 'set-remote', title: '已设置登录、监听在其他地址；上一次快照没放成', desc: '元数据库快照一份也没放成时标红并写出各存储位置的原因，最近一次成功的时间照写。', el: <SettingsStory data={settingsRemote} /> },
     { id: 'set-snapshot-running', title: '元数据库快照正在做', desc: '按钮不能再点。', el: <SettingsStory data={{ ...settingsData, snapshot: { ...snapshotInfo, running: true } }} /> },
     { id: 'set-snapshot-off-failed', title: '不定期做快照，上一次手动做的没放成', desc: '各处都不说“定期”“过一会儿会再试”。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotOffFailed }} /> },

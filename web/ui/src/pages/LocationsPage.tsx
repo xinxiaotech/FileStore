@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, errorText } from '../api'
+import { ApiError, errorText, failText } from '../api'
 import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startSpeedTest, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
 import { countedAgo } from '../format'
@@ -218,7 +218,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       await fn()
       notify('ok', done)
     } catch (e) {
-      notify('bad', `${what}没有成功：${errorText(e)}`)
+      notify('bad', failText(`${what}没有成功`, e))
     } finally {
       reload()
     }
@@ -244,7 +244,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       const { desired } = await cancelDrain(l.name)
       notify('ok', `已取消排空“${l.name}”，它${desired === 'read-only' ? '回到排空之前的只读' : '恢复启用'}；已经搬走的数据不会搬回。${stillOffline(l)}`)
     } catch (e) {
-      notify('bad', `取消排空“${l.name}”没有成功：${errorText(e)}`)
+      notify('bad', failText(`取消排空“${l.name}”没有成功`, e))
     } finally {
       reload()
     }
@@ -262,7 +262,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       if (rejected) show({ kind: 'online-rejected', id: l.id, rejected })
       else {
         show(null)
-        notify('bad', `上线“${l.name}”没有成功：${errorText(e)}`)
+        notify('bad', failText(`上线“${l.name}”没有成功`, e))
       }
     } finally {
       reload()
@@ -305,7 +305,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         return l.speedTest?.network ? show({ kind: 'speed-test', id: l.id }) : void speedTest(l, false)
       case 'cancel-speed-test': {
         const id = l.speedTest?.running?.id
-        if (id != null) cancelTask(id).then(reload, (e: unknown) => notify('bad', `取消测速没有成功：${errorText(e)}`))
+        if (id != null) cancelTask(id).then(reload, (e: unknown) => notify('bad', failText('取消测速没有成功', e)))
         return
       }
       case 'enable':
@@ -337,7 +337,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       if (mine === turn.current) {
         setBusy(false)
         setError(errorText(e))
-      } else notify('bad', `没有成功：${errorText(e)}`)
+      } else notify('bad', failText('没有成功', e))
     } finally {
       reload()
     }

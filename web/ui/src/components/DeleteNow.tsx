@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { errorText } from '../api'
+import { failText } from '../api'
 import { deleteNow, startedHere } from '../api/tasks'
 import { useApp } from '../app'
 import { DeleteNowDialog } from '../views/PendingDelete'
@@ -23,7 +23,7 @@ export function DeleteNow({ location, count, onClose, onStarted }: { location?: 
       },
       (e: unknown) => {
         setBusy(false)
-        setError(`没能开始：${errorText(e)}`)
+        setError(failText('没能开始', e))
       },
     )
   }

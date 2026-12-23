@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { failText } from '../api'
 import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, liftRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { getWaiting } from '../api/waiting'
 import { useApp } from '../app'
@@ -162,7 +162,7 @@ export function TasksPage() {
         app.reload()
         events.reload()
       },
-      (e: unknown) => setLifting({ error: `没能解除：${errorText(e)}` }),
+      (e: unknown) => setLifting({ error: failText('没能解除', e) }),
     )
   }
   // 开始任务的请求发出去、还没出现在列表里的那一小会儿，按钮也不能再点。
@@ -240,7 +240,7 @@ export function TasksPage() {
           if (note) app.notify('ok', note)
           tasks.reload()
         },
-        (e: unknown) => app.notify('bad', `没能开始${TASKS[task].name}：${errorText(e)}`),
+        (e: unknown) => app.notify('bad', failText(`没能开始${TASKS[task].name}`, e)),
       )
       .finally(() => setStarting((s) => s.filter((a) => a !== what)))
   }
@@ -263,7 +263,7 @@ export function TasksPage() {
           setDeleting(null)
           app.notify('ok', `已删除 ${r.deleted.toLocaleString()} 份被隔离的副本${r.files > 0 ? `：${r.files.toLocaleString()} 个文件（${size(r.bytes)}）交给待删除，过了宽限期删掉` : ''}${r.deleted > r.files ? `${r.files > 0 ? '；' : '：'}${(r.deleted - r.files).toLocaleString()} 份丢失的副本只删了记录` : ''}。${r.kept > 0 ? `${r.kept.toLocaleString()} 份没有删：它们的 object 已经没有别的好副本，这一份是最后的指望。` : ''}`)
         },
-        (e: unknown) => setDeleting({ which, error: `删除失败：${errorText(e)}` }),
+        (e: unknown) => setDeleting({ which, error: failText('删除失败', e) }),
       )
       .finally(() => {
         quarantine.reload()
@@ -286,7 +286,7 @@ export function TasksPage() {
           if (note) app.notify('ok', note)
           tasks.reload()
         },
-        (e: unknown) => app.notify('bad', `没能照常修复 ${location}：${errorText(e)}`),
+        (e: unknown) => app.notify('bad', failText(`没能照常修复 ${location}`, e)),
       )
       .finally(() => resuming.current.delete(location))
   }
@@ -300,7 +300,7 @@ export function TasksPage() {
         periodic.reload()
         tasks.reload()
       },
-      (e: unknown) => setPeriodicEdit({ error: `保存没有成功：${errorText(e)}` }),
+      (e: unknown) => setPeriodicEdit({ error: failText('保存没有成功', e) }),
     )
   }
 
@@ -311,7 +311,7 @@ export function TasksPage() {
       return
     }
     const failed = (what: string) => (e: unknown) => {
-      app.notify('bad', `${what}失败：${errorText(e)}`)
+      app.notify('bad', failText(`${what}失败`, e))
       tasks.reload()
     }
     if (action === 'pause') {
@@ -324,7 +324,7 @@ export function TasksPage() {
   const onPauseAll = () => {
     const running = list?.running ?? []
     const pause = !(running.length > 0 && running.every((t) => t.paused))
-    pauseAllTasks(pause).then(tasks.reload, (e: unknown) => app.notify('bad', `${pause ? '全部暂停' : '全部继续'}失败：${errorText(e)}`))
+    pauseAllTasks(pause).then(tasks.reload, (e: unknown) => app.notify('bad', failText(`${pause ? '全部暂停' : '全部继续'}失败`, e)))
   }
 
   const saveLimit = (bytesPerSec: number | null) => {
@@ -337,7 +337,7 @@ export function TasksPage() {
         app.notify('ok', bytesPerSec == null ? `${name}不再限速。` : `${name}限速每秒 ${size(bytesPerSec)}，以后的${name}也按它。`)
         tasks.reload()
       },
-      (e: unknown) => setLimitEdit({ task, name, error: `保存没有成功：${errorText(e)}` }),
+      (e: unknown) => setLimitEdit({ task, name, error: failText('保存没有成功', e) }),
     )
   }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { failText } from '../api'
 import { getFileDetail, getTile, listDir, pathOf, toFileDetail } from '../api/files'
 import { getVerify, verifyControl } from '../api/verify'
 import { takeIntent, useApp } from '../app'
@@ -92,6 +92,7 @@ function DirPage({ path }: { path: string[] }) {
       if (c.kind === 'tags') full.reload()
       else if (c.name === selected) setSelected(c.kind === 'rename' ? c.to : undefined)
     },
+    onUnknown: reload,
   })
 
   // 把文件拖到窗口里的任何地方都算传到当前目录。不拦的话浏览器会直接打开拖进来的文件，离开这个页面。
@@ -243,7 +244,7 @@ function FileDetailPage({ path }: { path: string[] }) {
         reloadVerify()
         reloadTile()
       },
-      (e: unknown) => notify('bad', `${a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '关闭核对结果'}失败：${errorText(e)}`),
+      (e: unknown) => notify('bad', failText(`${a === 'start' ? '开始核对' : a === 'cancel' ? '取消核对' : '关闭核对结果'}失败`, e)),
     )
   }
 
@@ -260,6 +261,10 @@ function FileDetailPage({ path }: { path: string[] }) {
       else if (c.kind === 'move') replaceRoute('file', [...c.to, c.name])
       else if (c.kind === 'delete') replaceRoute('files', dir)
       else if (c.kind === 'tags') full.reload()
+    },
+    onUnknown: () => {
+      listing.reload()
+      full.reload()
     },
   })
 

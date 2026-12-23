@@ -19,7 +19,7 @@ export const openApply = (dir: string) => navigate('policy', ['apply', ...dir.sp
 export function useRuleEditor(onSaved: () => void): { edit: (dir: string, known?: RuleInfo) => void; dialogs: ReactNode } {
   const { notify } = useApp()
   const [open, setOpen] = useState<{ dir: string; info?: RuleInfo }>()
-  const sent = useSubmit()
+  const sent = useSubmit(onSaved)
   const close = () => {
     sent.reset()
     setOpen(undefined)
