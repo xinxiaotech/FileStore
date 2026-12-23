@@ -82,6 +82,18 @@ const STAGES: [&str; 13] = [
     "都换成不加密的了，又做了快照",
 ];
 
+/// 这个阶段写入要加密。不加密的那几个，除了开头，都是用户停用的。
+fn encrypts(stage: usize) -> bool {
+    !matches!(stage, 0 | 6 | 7 | 11 | 12)
+}
+
+/// 加密的存储位置不会没人说就变成不加密的：元数据库、更新的盘有一边说加密，就加密。盘旧的只听元数据库的。
+#[track_caller]
+fn assert_encrypted_as_said(w: &World, older: usize, now: usize, what: &str) {
+    let said = encrypts(older) || (now > older && encrypts(now));
+    assert_eq!(w.status("a").encrypted, said, "{what}");
+}
+
 fn step(w: &World, stage: usize) {
     let l = &w.r().layer;
     let next = |fresh| {
@@ -212,6 +224,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
                 }
                 assert!(w.r().problems.is_empty(), "{what}：{:?}", w.r().problems);
                 w.assert_reads(&known);
+                assert_encrypted_as_said(&w, older, now, &what);
                 assert_eq!(
                     w.status("a").unchecked,
                     now != older || !disk_older,
@@ -237,6 +250,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
                     settle(&w);
                     w.assert_reads(&known);
                     assert_no_key_is_gone(&w, "a", &what);
+                    assert_encrypted_as_said(&w, older, now, &what);
                     w.start();
                     assert!(w.r().problems.is_empty(), "{what}：{:?}", w.r().problems);
                     w.assert_reads(&known);
@@ -253,6 +267,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
                 w.assert_reads(&known);
                 w.assert_check_is_clean();
                 assert_eq!(w.status("a").left_count, 0, "{what}");
+                assert_encrypted_as_said(&w, older, now, &what);
                 if let Some(m) = &masters[now]
                     && w.status("a").encrypted
                 {
@@ -267,6 +282,91 @@ fn from_every_stage(absent: bool, fresh: bool) {
                     w.assert_reads(&known);
                 }
             }
+        }
+    }
+}
+
+/// 每个阶段之后 a 拿走，说主密钥泄露了，只有 b 换了；然后恢复那个阶段或更早的元数据库，从 b 上知道泄露了，
+/// a 再放回来。它的密钥文件是泄露了的主密钥认证的：该加密的还是加密，泄露过的都换掉。
+#[test]
+fn a_leak_while_a_location_is_away_never_makes_it_plain_after_a_restore() {
+    let mut w = World::new(2);
+    w.master();
+    w.add("a", false);
+    w.add("b", true);
+    let at = |w: &World, i: usize, what: &str| w.dir.path().join(format!("stage-{i}-{what}"));
+    let mut all: Files = Vec::new();
+    let mut counts = Vec::new();
+    for i in 0..STAGES.len() {
+        step(&w, i);
+        all.push(w.write(i as u8, 5000));
+        counts.push(all.len());
+        w.r().meta.backup_to(&at(&w, i, "db")).unwrap();
+        w.stop();
+        copy_dir(&w.location_dir("a"), &at(&w, i, "a"));
+        copy_dir(&w.location_dir("b"), &at(&w, i, "b"));
+        copy_dir(&w.config, &at(&w, i, "config"));
+        w.start();
+    }
+    for now in 0..STAGES.len() {
+        let from = at(&w, now, "db");
+        super::kept_keys::swap_db(&mut w, &from);
+        copy_dir(&at(&w, now, "b"), &w.location_dir("b"));
+        copy_dir(&at(&w, now, "config"), &w.config);
+        std::fs::remove_dir_all(w.location_dir("a")).unwrap();
+        w.start();
+        change(&w, true);
+        settle(&w);
+        w.stop();
+        copy_dir(&w.location_dir("b"), &at(&w, now, "b"));
+        copy_dir(&w.config, &at(&w, now, "config"));
+        for older in 0..=now {
+            let what = format!(
+                "元数据库是“{}”的，盘是“{}”的，之后泄露了",
+                STAGES[older], STAGES[now]
+            );
+            let from = at(&w, older, "db");
+            restore_db(&mut w, &from);
+            copy_dir(&at(&w, now, "b"), &w.location_dir("b"));
+            copy_dir(&at(&w, now, "config"), &w.config);
+            let _ = std::fs::remove_dir_all(w.location_dir("a"));
+            w.start();
+            w.r().layer.check().unwrap();
+            crate::recovery::lift(&w.r().meta).unwrap();
+            assert!(
+                encryption::status(&w.r().meta).unwrap().leak.is_some(),
+                "{what}"
+            );
+            w.stop();
+            copy_dir(&at(&w, now, "a"), &w.location_dir("a"));
+            let bad = keys_in_use(&w, "a");
+            w.start();
+            assert!(w.r().problems.is_empty(), "{what}：{:?}", w.r().problems);
+            assert_encrypted_as_said(&w, older, now, &what);
+            // 一接上写进去的就已经是没有泄露过的密钥。
+            let known: Files = all[..counts[older]].to_vec();
+            let mut more = known.clone();
+            more.push(w.write(99, 3000));
+            let new = keys_in_use(&w, "a");
+            assert!(
+                !encrypts(older) && !encrypts(now) || new.difference(&bad).count() == 1,
+                "{what}：{bad:?} {new:?}, {:?}",
+                w.status("a")
+            );
+            for _ in 0..3 {
+                w.r().layer.check().unwrap();
+                settle(&w);
+            }
+            w.assert_reads(&more);
+            assert_encrypted_as_said(&w, older, now, &what);
+            // 恢复之前留下的、序号更大的快照要用户自己删，别的都换完了。
+            if let Some(left) = encryption::status(&w.r().meta).unwrap().leak {
+                assert_eq!(left.snapshots_left, left.snapshots_newer, "{what}");
+                assert_eq!(left.waiting_deletion, 0, "{what}");
+            }
+            let s = w.status("a");
+            assert!(!s.unchecked && s.left_count == 0, "{what}：{s:?}");
+            assert!(w.r().problems.is_empty(), "{what}：{:?}", w.r().problems);
         }
     }
 }

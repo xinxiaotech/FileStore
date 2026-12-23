@@ -342,9 +342,15 @@ fn look(
         let ours = |f: &&KeyFile| !leaked.contains(&f.master);
         // 元数据库旧：现在写入用的是文件说的那把。说“不加密”的不跟：不能因为一个文件就把后面的内容写成
         // 不加密的，要停用由用户说。
-        let to = match all.iter().copied().find(ours) {
-            Some(f) if f.seq > seen && !f.write_key.is_plain() => f.write_key,
-            _ => write,
+        let says = |f: Option<&KeyFile>| {
+            f.filter(|f| f.seq > seen && !f.write_key.is_plain())
+                .map(|f| f.write_key)
+        };
+        let to = says(all.iter().copied().find(ours)).unwrap_or(write);
+        // 泄露了的认证的说要加密，不因此就写成不加密的：先用它那把，它算泄露过的，写入之前就换掉。
+        let to = match to.is_plain() {
+            true => says(all.first().copied()).unwrap_or(to),
+            false => to,
         };
         let keys = data_keys(&tx, loc)?;
         let done = settled(&tx, loc)?;
@@ -402,7 +408,8 @@ pub(crate) fn unopened(meta: &Meta, loc: LocationId) -> Result<Vec<String>, Data
 }
 
 /// 接入时核对密钥：看一遍密钥文件（见 [`look`]），再确认写入用的那把打得开、已经在它上面。别的密钥打不开
-/// 不妨碍接入：用着它的副本读的时候说没有密钥，不当成坏了。写入用的那把跟着主密钥一起放弃了的，换一把新的。
+/// 不妨碍接入：用着它的副本读的时候说没有密钥，不当成坏了。写入用的那把泄露过、或者跟着主密钥一起放弃了的，
+/// 换一把新的。
 ///
 /// `writes` 是接入之后会往里写。
 pub(crate) fn check_in(
@@ -431,6 +438,14 @@ pub(crate) fn check_in(
             return Ok(());
         };
         return crate::encryption::use_new_key(meta, loc, store).map(drop);
+    }
+    // 泄露过的不拿来写新的。现在换不成的（主密钥还不在）照旧接入，后台接着换。
+    if writes
+        && meta.with(|c| write_key_leaked(c, loc))?
+        && let Ok(_turn) = meta.keys.turn(loc)
+        && crate::encryption::use_new_key(meta, loc, store).is_ok()
+    {
+        return Ok(());
     }
     meta.data_key(loc, write).map_err(|e| match e {
         KeyError::NoMaster(_) => KeyError::Other(format!(
@@ -464,6 +479,16 @@ pub(crate) fn write_key_gone(c: &Connection, loc: LocationId) -> Result<bool, Da
         super::GONE
     );
     Ok(c.query_row(&sql, [loc.0.as_slice()], |r| r.get(0))?)
+}
+
+/// 写入用的那把数据密钥泄露过。
+fn write_key_leaked(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM location l JOIN data_key d ON d.key_id=l.key_id
+                        WHERE l.location_id=?1 AND d.leaked)",
+        [loc.0.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 /// 删掉这个存储位置的全部密钥文件：添加没有成功时撤掉。
