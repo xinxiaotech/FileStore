@@ -446,7 +446,7 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
         tx.execute("DELETE FROM gc_queue", [])?;
         // 每个存储位置都要查过才说得准：解除保护不去掉这个（见 [`crate::unchecked`]）。
         for loc in crate::locations::ids(&tx)? {
-            crate::unchecked::mark(&tx, loc, crate::unchecked::Older::Database)?;
+            crate::unchecked::mark(&tx, loc)?;
         }
         // 快照之后分出去的 inode 编号，恢复出的库不知道。跳过它们：别的机器经 NFS 拿着的旧编号
         // 会找不到，而不是指到恢复之后新建的另一个文件。

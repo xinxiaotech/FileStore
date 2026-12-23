@@ -4,7 +4,7 @@
 //! 旧的是盘。这两种情况下程序不知道那里的文件实际用着什么，所以在一次整体检查读过它之前：不删它的
 //! 副本，不重写它的副本；记着的那份读不出来时，别的密钥的、没有加密的好副本也认。解除恢复保护（用户决定不等它）不去掉这个记号。
 //!
-//! 每个存储位置一条，记在 `param` 里：`unchecked.<存储位置 id>` = `<原因> <从什么时候起> <读过没有>`。
+//! 每个存储位置一条，记在 `param` 里：`unchecked.<存储位置 id>` = `<从什么时候起> <读过没有>`。
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -14,19 +14,9 @@ use crate::storage::LocationId;
 
 const PREFIX: &str = "unchecked.";
 
-/// 哪一边是旧的。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Older {
-    /// 元数据库（从快照或备份恢复的，或者被换成了以前的拷贝）。
-    Database,
-    /// 存储位置（换成了以前的拷贝）。
-    Location,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unchecked {
     pub location: LocationId,
-    pub older: Older,
     pub since_ms: u64,
     /// 整体检查读过它，但有副本读不出来，所以还不能算查完：别的密钥的副本仍然认，回收、重写照常。
     pub read_at_ms: Option<u64>,
@@ -35,27 +25,19 @@ pub struct Unchecked {
 impl Unchecked {
     fn encode(&self) -> String {
         format!(
-            "{} {} {}",
-            match self.older {
-                Older::Database => "database",
-                Older::Location => "location",
-            },
+            "{} {}",
             self.since_ms,
             self.read_at_ms.map_or("-".into(), |t| t.to_string())
         )
     }
 
-    /// 读不懂的按“元数据库是旧的、没有读过”算：宁可多查一次。
+    /// 读不懂的按没有读过算：宁可多查一次。
     fn decode(location: LocationId, s: &str) -> Self {
         let f: Vec<&str> = s.split(' ').collect();
         Unchecked {
             location,
-            older: match f.first() {
-                Some(&"location") => Older::Location,
-                _ => Older::Database,
-            },
-            since_ms: f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
-            read_at_ms: f.get(2).and_then(|v| v.parse().ok()),
+            since_ms: f.first().and_then(|v| v.parse().ok()).unwrap_or(0),
+            read_at_ms: f.get(1).and_then(|v| v.parse().ok()),
         }
     }
 }
@@ -92,14 +74,9 @@ pub(crate) fn of(c: &Connection, loc: LocationId) -> Result<Option<Unchecked>, D
     Ok(v.map(|v| Unchecked::decode(loc, &v)))
 }
 
-/// 元数据库可能比这个存储位置旧：恢复保护着，或者恢复之后还没有查过它。
-pub(crate) fn database_may_be_older(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
-    Ok(crate::recovery::on_hold(c)? || of(c, loc)?.is_some_and(|u| u.older == Older::Database))
-}
-
-/// 元数据库和这个存储位置可能不是同一个时候的（不管哪一边旧），所以记着的那份之外也找找。
+/// 元数据库和这个存储位置可能不是同一个时候的，所以记着的那份之外也找找。
 pub(crate) fn may_differ(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
-    Ok(crate::recovery::on_hold(c)? || of(c, loc)?.is_some())
+    Ok(of(c, loc)?.is_some())
 }
 
 /// 这里的文件现在不能删、不能重写：还没有读过一遍。
@@ -107,15 +84,10 @@ pub(crate) fn unread(c: &Connection, loc: LocationId) -> Result<bool, DataError>
     Ok(of(c, loc)?.is_some_and(|u| u.read_at_ms.is_none()))
 }
 
-/// 记下从现在起不知道这个存储位置上实际是什么。已经记着的、元数据库是旧的那种更要紧，不改成另一种。
-pub(crate) fn mark(c: &Connection, loc: LocationId, older: Older) -> Result<(), DataError> {
-    let older = match of(c, loc)? {
-        Some(u) if u.older == Older::Database => Older::Database,
-        _ => older,
-    };
+/// 记下从现在起不知道这个存储位置上实际是什么。
+pub(crate) fn mark(c: &Connection, loc: LocationId) -> Result<(), DataError> {
     let u = Unchecked {
         location: loc,
-        older,
         since_ms: crate::util::now_ms(),
         read_at_ms: None,
     };

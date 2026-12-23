@@ -645,9 +645,7 @@ fn a_location_that_was_away_during_the_check_was_not_read() {
         let id = m.layer.create().unwrap();
         m.layer.write_at(id, 0, b"abcdef").unwrap();
         m.flush(id).unwrap();
-        let mark = |c: &mut rusqlite::Connection| {
-            crate::unchecked::mark(c, lid(0), crate::unchecked::Older::Database)
-        };
+        let mark = |c: &mut rusqlite::Connection| crate::unchecked::mark(c, lid(0));
         m.meta.with(mark).unwrap();
         m.controls[0].fail_next(Op::Get, error, 1);
         m.layer.check().unwrap();
@@ -709,4 +707,47 @@ fn a_key_file_that_does_not_open_is_told_until_it_is_taken_away() {
     std::fs::remove_file(&bad).unwrap();
     w.start();
     assert!(w.status("a").unopened.is_empty());
+}
+
+/// 把盘拿走。
+fn move_away(w: &mut World, name: &str) {
+    w.stop();
+    std::fs::rename(
+        w.location_dir(name),
+        w.location_dir(&format!("{name}.away")),
+    )
+    .unwrap();
+}
+
+/// 恢复之后还在等别的存储位置时，查过了的那个上面已经不认不加密的文件。
+#[test]
+fn a_checked_location_takes_no_plain_files_while_another_is_still_awaited() {
+    let mut w = World::new(1);
+    w.master();
+    w.add("a", false);
+    let (id, _) = w.write(1, 3000);
+    let kept: Vec<_> = w
+        .object_files("a")
+        .into_iter()
+        .map(|f| (std::fs::read(&f).unwrap(), f))
+        .collect();
+    encryption::set_encrypted(&w.r().layer, "a", true).unwrap();
+    settle(&w);
+    w.add("b", true);
+    let db = save_db(&w, "db");
+    restore_db(&mut w, &db);
+    move_away(&mut w, "b");
+    w.start();
+    w.r().layer.check().unwrap();
+    assert!(!w.status("a").unchecked && w.status("b").unchecked);
+    assert!(w.r().layer.recovery_hold().unwrap().is_some());
+    for f in w.object_files("a") {
+        std::fs::remove_file(f).unwrap();
+    }
+    for (bytes, f) in &kept {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, bytes).unwrap();
+    }
+    w.start();
+    assert!(w.r().layer.read_at(id, 0, u64::MAX).is_err());
 }

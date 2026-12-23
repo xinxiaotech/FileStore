@@ -15,7 +15,7 @@ use crate::data::DataError;
 use crate::data::rewrite::settled;
 use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectStore, StorageError};
-use crate::unchecked::{self, Older};
+use crate::unchecked;
 use crate::util::{hex, now_ms, parse_hex16};
 
 const FORMAT: u64 = 1;
@@ -269,12 +269,12 @@ fn look(
     names: &[String],
 ) -> Result<Found, KeyError> {
     let files = ours(names, fs_bytes(meta)?, loc);
-    let (seen, older, known, have) = meta.with(|c| {
+    let (seen, unsure, known, have) = meta.with(|c| {
         let mut known: Vec<KeyId> = old_masters(c)?.iter().map(|k| k.id).collect();
         known.extend(current_master(c)?);
         Ok((
             seen(c, loc)?,
-            unchecked::database_may_be_older(c, loc)?,
+            unchecked::may_differ(c, loc)?,
             known,
             data_keys(c, loc)?,
         ))
@@ -296,7 +296,7 @@ fn look(
             Err(why) => why,
         };
         let stranger = matches!(&why, Unreadable::Master(id) if !known.contains(id));
-        if found.good.is_empty() && (older || *seq > seen || stranger) {
+        if found.good.is_empty() && (unsure || *seq > seen || stranger) {
             return Err(KeyError::Other(match why {
                 Unreadable::Master(id) => format!(
                     "它的密钥文件 {name} 是主密钥（编号 {}）锁着的，这台机器上没有这一把，不知道里面有没有元数据库没有的密钥：先导入它的备份（key import，或者网页的“加密”页），再上线。文件没有动；确定不要它了就把它挪到别处",
@@ -314,15 +314,10 @@ fn look(
     }
     let all: Vec<&KeyFile> = found.good.iter().map(|(_, f)| f).collect();
     let stranger = |k: &LockedKey| !have.iter().any(|h| h.id == k.id);
-    let doubt = match found.top.cmp(&seen) {
-        std::cmp::Ordering::Greater => Some(Older::Database),
-        std::cmp::Ordering::Less => Some(Older::Location),
-        _ if all.iter().any(|f| f.data_keys.iter().any(stranger)) => Some(Older::Database),
-        _ => None,
-    };
+    let doubt = found.top != seen || all.iter().any(|f| f.data_keys.iter().any(stranger));
     // 先记下再收：停在中间的话，下次看不出有过不认识的密钥。
-    if let Some(older) = doubt {
-        meta.with(|c| unchecked::mark(c, loc, older))?;
+    if doubt {
+        meta.with(|c| unchecked::mark(c, loc))?;
     }
     if !all.is_empty() {
         let _one = meta.keys.change.lock().unwrap();
@@ -344,12 +339,9 @@ fn look(
         let keys = data_keys(&tx, loc)?;
         let done = settled(&tx, loc)?;
         let whole = found.newest().is_some_and(|f| {
-            f.write_key == to
-                && (f.settled || !done)
-                && f.data_keys.len() == keys.len()
-                && doubt.is_none()
+            f.write_key == to && (f.settled || !done) && f.data_keys.len() == keys.len() && !doubt
         });
-        if !whole && (doubt.is_some() || !keys.is_empty()) {
+        if !whole && (doubt || !keys.is_empty()) {
             tx.execute(
                 "UPDATE location SET key_id=?2, key_file_seq=?3, key_file_master=?5,
                         key_file_stale=1,
@@ -359,7 +351,7 @@ fn look(
                     loc.0.as_slice(),
                     to.0.as_slice(),
                     found.top as i64,
-                    doubt.is_some(),
+                    doubt,
                     found.good.first().map(|(_, f)| f.master.0.to_vec())
                 ],
             )?;
@@ -412,7 +404,7 @@ pub(crate) fn check_in(
     let found = match store.list_snapshots() {
         Ok(names) => Some(look(meta, loc, store, &names)?),
         Err(StorageError::Unsupported) => None,
-        Err(e) if meta.with(|c| unchecked::database_may_be_older(c, loc))? => {
+        Err(e) if meta.with(|c| unchecked::may_differ(c, loc))? => {
             return Err(KeyError::Other(format!(
                 "读不出它的快照区，不知道里面有没有元数据库没有的密钥：{e}"
             )));
