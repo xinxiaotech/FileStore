@@ -22,6 +22,15 @@ use crate::util::now_ms;
 /// 怀疑主密钥泄露之后还没有做完的事，记在 `param` 里。
 const LEAK_KEY: &str = "encryption_leak";
 
+/// 怀疑泄露之后销毁了的主密钥（编号），记在 `param` 里。
+const DESTROYED_KEY: &str = "destroyed_masters";
+
+/// 销毁了的主密钥。存储位置上没来得及重写的密钥文件里可能还带着锁好的，不能又收回来。
+pub(crate) fn destroyed_masters(meta: &Meta) -> Result<BTreeSet<KeyId>, DataError> {
+    let ids = meta.get_param(DESTROYED_KEY)?.unwrap_or_default();
+    Ok(ids.split_whitespace().filter_map(KeyId::parse).collect())
+}
+
 /// 能不能开始用加密：主密钥在这台机器上，备份确认过。
 pub fn ready(meta: &Meta) -> Result<(), KeyError> {
     let s = keys::master_status(meta)?;
@@ -326,6 +335,8 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<Vec<String>, Key
         };
         // 要接着做什么和换主密钥记在同一个事务里：不会只有一半。
         file::relock_to(meta, next.id, note)?;
+        #[cfg(test)]
+        step(meta, 3);
         meta.with(|c| crate::snapshot::ask_soon(c))?;
     }
     upkeep(layer);
@@ -482,8 +493,17 @@ fn finish_leak(meta: &Meta, l: &Leak) -> Result<bool, KeyError> {
     meta.change_stored_masters(|k| {
         k.retain(|k| Some(k.id) == current || !l.masters.contains(&k.id))
     })?;
+    #[cfg(test)]
+    step(meta, 4);
+    let mut destroyed = destroyed_masters(meta)?;
+    destroyed.extend(l.masters.iter().filter(|id| Some(**id) != current));
+    let destroyed: Vec<String> = destroyed.iter().map(KeyId::to_string).collect();
     meta.with(|c| {
         let tx = c.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+            params![DESTROYED_KEY, destroyed.join(" ")],
+        )?;
         for id in &l.masters {
             tx.execute(
                 "DELETE FROM master_key WHERE key_id=?1 AND locked_by IS NOT NULL",
@@ -496,6 +516,8 @@ fn finish_leak(meta: &Meta, l: &Leak) -> Result<bool, KeyError> {
         tx.commit()?;
         Ok(())
     })?;
+    #[cfg(test)]
+    step(meta, 5);
     Ok(true)
 }
 
@@ -658,14 +680,14 @@ pub fn current_master(meta: &Meta) -> Result<Option<MasterInfo>, KeyError> {
     Ok(keys::master_status(meta)?.current)
 }
 
-/// 测试挂钩：启用加密的各步之后调用，用来模拟在那里崩溃。
+/// 测试挂钩：存密钥、换主密钥的各步之后调用，用来模拟在那里崩溃。一项是文件系统和第几步，几个测试同时用。
 #[cfg(test)]
-pub(crate) static AFTER_STEP: std::sync::Mutex<Option<(String, u8)>> = std::sync::Mutex::new(None);
+pub(crate) static STOP_AT: std::sync::Mutex<Vec<(String, u8)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn step(meta: &Meta, n: u8) {
-    let at = AFTER_STEP.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if at.is_some_and(|(fs, s)| s == n && meta.fs_id().is_ok_and(|id| id == fs)) {
+    let stop = STOP_AT.lock().unwrap().clone();
+    if !stop.is_empty() && meta.fs_id().is_ok_and(|id| stop.contains(&(id, n))) {
         panic!("在第 {n} 步停下");
     }
 }

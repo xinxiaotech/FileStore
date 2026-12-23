@@ -433,6 +433,16 @@ fn a_crash_between_any_two_steps_of_rewriting_loses_nothing() {
     }
 }
 
+/// 做 `f`，在第 `at` 步停下。
+fn crash_at(w: &World, at: u8, f: impl Fn(&DataLayer)) {
+    let stop = (w.r().meta.fs_id().unwrap(), at);
+    encryption::STOP_AT.lock().unwrap().push(stop.clone());
+    let layer = w.r().layer.clone();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&layer)));
+    encryption::STOP_AT.lock().unwrap().retain(|s| *s != stop);
+    assert!(died.is_err(), "没有做到第 {at} 步");
+}
+
 #[test]
 fn a_crash_while_a_key_is_being_stored_leaves_nothing_that_cannot_be_read() {
     for at in 1..=2u8 {
@@ -440,19 +450,9 @@ fn a_crash_while_a_key_is_being_stored_leaves_nothing_that_cannot_be_read() {
         w.master();
         w.add("a", false);
         let mut all = vec![w.write(1, 9000)];
-        let fs = w.r().meta.fs_id().unwrap();
-        *encryption::AFTER_STEP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((fs, at));
-        let layer = w.r().layer.clone();
-        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            encryption::set_encrypted(&layer, "a", true)
-        }));
-        assert!(died.is_err());
-        *encryption::AFTER_STEP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        drop(layer);
+        crash_at(&w, at, |l| {
+            let _ = encryption::set_encrypted(l, "a", true);
+        });
         w.start();
         assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
         encryption::upkeep(&w.r().layer);
@@ -876,6 +876,64 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
         let e = snapshot::recover(&from, None, None, &target, &with(&leaked)).unwrap_err();
         assert!(matches!(e, RecoverError::NeedsMaster(..)), "{at}：{e}");
         snapshot::recover(&from, None, None, &target, &with(&fresh)).unwrap();
+    }
+}
+
+/// 怀疑泄露之后换主密钥，停在任何一步：什么都读得到，重新启动之后接着换完，旧的不留下。
+#[test]
+fn a_crash_between_any_two_steps_of_changing_a_leaked_master_key_loses_nothing() {
+    for at in 1..=5u8 {
+        let mut w = World::new(2);
+        let leaked = w.master();
+        w.add("a", true);
+        w.add("b", true);
+        let mut all: Vec<_> = (0..3).map(|i| w.write(i, 9000)).collect();
+        snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+        let next = keys::prepare_master(&w.r().meta, true).unwrap();
+        let fresh = confirm(&w.r().meta, next);
+        let finish = |l: &DataLayer| {
+            encryption::upkeep(l);
+            l.rewrite_copies_with(&mut |_, _| true).unwrap();
+            w.clock.advance(Duration::from_secs(3600));
+            l.reclaim().unwrap();
+            snapshot::take(l, &mut |_, _| true).unwrap();
+            encryption::upkeep(l);
+            encryption::upkeep(l);
+        };
+        crash_at(&w, at, |l| {
+            encryption::change_master(l, true).unwrap();
+            finish(l);
+        });
+        w.start();
+        assert!(w.r().problems.is_empty(), "{at}：{:?}", w.r().problems);
+        w.assert_reads(&all);
+        // 停下时两把里至少有一把在这台机器上打得开全部；接着做完。
+        all.push(w.write(9, 5000));
+        for _ in 0..2 {
+            encryption::upkeep(&w.r().layer);
+            w.rewrite();
+            w.reclaim();
+            snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+        }
+        encryption::upkeep(&w.r().layer);
+        let s = encryption::status(&w.r().meta).unwrap();
+        assert_eq!(s.leak, None, "{at}：{s:?}");
+        assert_eq!(s.master.current.unwrap().id, next, "{at}");
+        assert!(s.master.pending.is_none(), "{at}");
+        assert!(s.locations.iter().all(|l| !l.behind && !l.leaked), "{at}");
+        let old = leaked.master_id().to_string();
+        for name in ["a", "b"] {
+            assert!(!found_in(&w.location_dir(name), old.as_bytes()), "{at}");
+        }
+        // 换一台机器，只有新的那把，全部读得到。
+        w.stop();
+        std::fs::remove_dir_all(&w.config).unwrap();
+        w.start();
+        assert_eq!(w.r().problems.len(), 2, "{at}");
+        keys::import_master(&w.r().meta, &keys::text(&fresh)).unwrap();
+        w.start();
+        w.assert_reads(&all);
+        w.assert_check_is_clean();
     }
 }
 

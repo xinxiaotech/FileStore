@@ -326,6 +326,7 @@ fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
     let mut chain = std::collections::HashMap::from([(file.master, master.clone())]);
     super::open_chain(fs, &mut chain, &file.old_masters);
     let current = meta.with(|c| current_master(c))?;
+    let destroyed = crate::encryption::destroyed_masters(meta)?;
     // 文件是后来的主密钥写的：元数据库是从换之前的快照恢复的，跟着换过来。
     let newer = match current {
         None => true,
@@ -354,6 +355,7 @@ fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
         let known: Vec<KeyId> = old_masters(&tx)?.iter().map(|k| k.id).collect();
         for k in &file.old_masters {
             if !known.contains(&k.id)
+                && !destroyed.contains(&k.id)
                 && (newer || Some(k.id) != current)
                 && chain.contains_key(&k.id)
             {
