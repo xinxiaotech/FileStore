@@ -663,7 +663,8 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
                 break;
             }
             // 几个同时写比一个慢：时刻铺到两倍的时间。隔着取，次数不够时也早晚都有。
-            let at = one.mul_f64(f64::from(n * 11 % ROUNDS) * 2.0 / f64::from(ROUNDS));
+            // 刚开始写的那一刻最看不出什么，放在最后。
+            let at = one.mul_f64(f64::from((n + 1) * 11 % ROUNDS) * 2.0 / f64::from(ROUNDS));
             let tried: Vec<Tried> = std::thread::scope(|scope| {
                 let running: Vec<_> = (0..WRITERS)
                     .map(|t| {

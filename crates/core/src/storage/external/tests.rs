@@ -296,11 +296,11 @@ fn the_contract_finds_out_a_driver_that_leaves_something_out() {
          if os.path.exists(path): raise Refuse(\"already-exists\")\n    \
          with open(path, \"wb\") as f: f.write(body)\n",
     )];
-    // 写得慢，像写到网络上的，写一个要半秒：本机的盘写这一下太短，不一定撞得上。
+    // 写得慢，像写到网络上的，写一个要一秒多：本机的盘写这一下太短，不一定撞得上。
     let slowly = (
         "as f: f.write(body)",
         "as f:\n        import time\n        for i in range(0, len(body), 1 << 19): \
-         f.write(body[i:i + (1 << 19)]); f.flush(); time.sleep(0.03)",
+         f.write(body[i:i + (1 << 19)]); f.flush(); time.sleep(0.08)",
     );
     let one = ("\"concurrency\": 8", "\"concurrency\": 1");
     let same_id = "if marker() != request[\"location\"]:\n        raise Refuse(\"identity-mismatch\")\n    lock()";
@@ -322,7 +322,7 @@ fn the_contract_finds_out_a_driver_that_leaves_something_out() {
     ] {
         let r = example(python, changes);
         let (good, out) = tested(&r, &r.disk.join("sub"));
-        assert!(!good, "{what}");
+        assert!(!good, "{what}：{out:#?}");
         let step = out.iter().find(|(_, o)| o.is_err()).unwrap();
         assert!(step.0.contains(found_by), "{what}：{out:#?}");
     }
