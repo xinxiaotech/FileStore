@@ -11,9 +11,6 @@ import {
   RESERVE_LAYER_LABEL,
   autoOnlineText,
   checkEveryText,
-  reserveHit,
-  spaceText,
-  usedPercent,
   writeBlock,
   type LocationAction,
   type LocationInfo,
@@ -22,6 +19,7 @@ import { reserveText } from '../model/units'
 import { clauseText } from './clause'
 import type { WaitingAt } from '../model/waiting'
 import { DesiredChip, ObservedChips } from './LocationChips'
+import { SpaceUse, spaceNote } from './SpaceUse'
 import { SpeedTestSection } from './SpeedTest'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
 import { WaitingHere } from './WaitingView'
@@ -84,7 +82,7 @@ export function LocationsView(p: LocationsViewProps) {
                     <th>名称 · 驱动 · 标签</th>
                     <th>期望状态 <InfoTip label="期望状态">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
                     <th>观察状态 <InfoTip label="观察状态">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
-                    <th>空间</th>
+                    <th>空间 <InfoTip label="空间">“这里存了”是 FileStore 在这里的数据，压缩之后的大小。“其他占用”是这块盘上别的东西。</InfoTip></th>
                     <th>唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>
@@ -101,8 +99,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td><DesiredChip l={l} /></td>
                       <td><ObservedChips l={l} now={p.now} /></td>
                       <td>
-                        <div className="muted" style={{ marginBottom: 4 }}>{spaceText(l)}</div>
-                        <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
+                        <SpaceUse l={l} />
                       </td>
                       <td>{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
                     </tr>
@@ -179,10 +176,10 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             </dd>
           </dl>
           <div>
-            <div className="label">容量</div>
-            <Bar percent={usedPercent(l)} tone={l.observed === 'offline' ? 'off' : reserveHit(l) ? 'warn' : undefined} />
+            <div className="label">空间</div>
+            <SpaceUse l={l} />
             <div className="muted" style={{ marginTop: 6 }}>
-              {l.free != null && <>{spaceText(l)}<br /></>}{l.free == null ? '最后一次所见：' : ''}这个文件系统的数据 {size(l.bytes)}{saved && `（${saved}）`} · {l.objectCount.toLocaleString()} 个 object{ago && `（${ago}数的）`}
+              {`${l.objectCount.toLocaleString()} 个 object`}{saved && `，${saved}`}{ago && `（${ago}数的）`}。{spaceNote(l)}
             </div>
           </div>
           {l.progress && (

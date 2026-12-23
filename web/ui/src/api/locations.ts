@@ -65,6 +65,8 @@ export interface ApiLocation {
   fallbackReplicaBytes: number
   total: number | null
   free: number | null
+  /** 和它在同一块盘上的别的存储位置（名字）；离线的、驱动给不出的不在里面。 */
+  sameDisk: string[]
   /** 生效的保留空间（字节），0 是不保留。 */
   reserve: number
   /** 生效值来自哪一层。 */
@@ -152,6 +154,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     drainUnreachable: l.unreachableCount == null ? undefined : { count: l.unreachableCount, bytes: l.unreachableBytes ?? 0, at: l.unreachableAt ?? [] },
     total: l.total,
     free: l.free,
+    sameDisk: l.sameDisk,
     reserve: l.reserve > 0 ? l.reserve : null,
     reserveFrom: l.reserveFrom,
     reserveSetting: l.reserveSetting && toReserve(l.reserveSetting),

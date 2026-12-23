@@ -87,8 +87,11 @@ export interface LocationInfo {
   notAttached?: 'failed' | 'never-tried'
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
+  /** 所在的盘的总空间和剩余空间，别的程序也在用；不知道时为 null。 */
   total: number | null
   free: number | null
+  /** 和它在同一块盘上、共用上面两个数的别的存储位置（名字）；没有或不知道时可以不给。 */
+  sameDisk?: string[]
   /** 保留空间的生效值（字节）；剩余空间不高于它就不再放入新数据（触到保留空间）。生效值是 0（不保留，或只按比例而总空间不知道）时为 null。 */
   reserve: number | null
   /** 生效值来自哪一层：这个存储位置自己的设置、文件系统级设置，还是内置默认。保留空间后端还没有时不给。 */
@@ -218,19 +221,19 @@ export function reserveHit(l: LocationInfo): boolean {
   return l.reserve != null && l.free != null && l.free <= l.reserve
 }
 
-/** 已用百分比。拿不到剩余空间（例如离线）时，用最后一次所见的用量估算。 */
 /**
- * 空间写成“已用 X / 总量”，和用量条说的是同一个数：知道剩余空间时，已用 = 总量 − 剩余（含别的程序占的）；
- * 不知道时（例如离线）只能写这个文件系统自己的数据量。
+ * 一块盘的空间分成三段：这里存了多少（FileStore 的副本，压缩之后的）、其他占用、还剩（free）。
+ * 等着删除的旧数据已经不算这里存的，删掉之前算在其他占用里。不知道剩余空间时（离线、驱动给不出）other 是 null。
  */
-export function spaceText(l: LocationInfo): string {
-  if (l.total != null && l.free != null) return `已用 ${size(l.total - l.free)} / ${size(l.total)}`
-  return `这个文件系统的数据 ${size(l.bytes)} / ${size(l.total)}`
+export function spaceUse(l: LocationInfo): { here: number; other: number | null; total: number | null } {
+  return { here: l.bytes, other: l.total != null && l.free != null ? Math.max(0, l.total - l.free - l.bytes) : null, total: l.total }
 }
 
-export function usedPercent(l: LocationInfo): number {
-  if (!l.total) return 0
-  return l.free != null ? (1 - l.free / l.total) * 100 : (l.bytes / l.total) * 100
+/** 不知道还剩多少时的说明。 */
+export function spaceUnknownText(l: LocationInfo): string {
+  const of = l.total != null ? `，总共 ${size(l.total)}` : ''
+  if (l.observed === 'offline') return `离线，不知道还剩多少${of}`
+  return l.observed === 'online' ? `驱动给不出还剩多少${of}` : `现在不知道还剩多少${of}`
 }
 
 /** 能否往这里写：期望状态是启用且观察状态为在线；用一句话说明现在为什么不能写，它是写缓存时再说明写入会怎样。能写时返回 null。 */

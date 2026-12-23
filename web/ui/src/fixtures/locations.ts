@@ -263,6 +263,13 @@ export const ssdFallback: LocationInfo = {
 }
 export const withFallback: LocationInfo[] = mixed.map((l) => (l.id === ssd.id ? ssdFallback : l.id === seagate.id ? { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 } : l))
 
+/** 一块盘上放了两个存储位置，另有一个驱动给不出剩余空间的。 */
+export const sameDisk: LocationInfo[] = [
+  { ...healthy[1], free: 1.5 * TiB, sameDisk: ['下载盘分区'] },
+  { ...healthy[1], free: 1.5 * TiB, id: '77c1…e0a2', name: '下载盘分区', bytes: 210 * GiB, contentBytes: undefined, objectCount: 31_022, sameDisk: ['外置盘 Seagate-4T'] },
+  { ...cloud, observed: 'online', since: undefined, total: null, lastError: null, history: [] },
+]
+
 /** 只读的和设备本身只读的。 */
 export const readOnly: LocationInfo[] = [
   { ...seagate, desired: 'read-only' },

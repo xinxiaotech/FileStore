@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { daemonNoWebdav } from '../../fixtures/shell'
-import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
+import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, sameDisk, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
 import { ACTION_LABEL, type LocationInfo } from '../../model/location'
 import { waitingUsb } from '../../fixtures/waiting'
 import type { WaitingAt } from '../../model/waiting'
@@ -62,6 +62,7 @@ export default {
     { id: 'loc-check-off', title: '不定期检查', desc: '外置盘 Seagate-4T 自己设成不定期检查：详情里写明这里的冷数据坏了不会被发现。', el: <LocationsStory locations={mixed.map((l) => (l.id === seagate.id ? { ...l, checkEvery: 'off', checkEveryFrom: 'location', checkEverySetting: 'off' } : l))} first={seagate.id} /> },
     { id: 'loc-counted-ago', title: '份数和大小是几分钟前数的', desc: '副本很多时不是每次都重新数；旧得超过一分钟就说出来，不当成现在的。', el: <LocationsStory locations={healthy.map((l) => ({ ...l, countedAt: NOW - 3 * 60_000 }))} first={healthy[1].id} badges={{}} /> },
     { id: 'loc-healthy', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
+    { id: 'loc-same-disk', title: '几个存储位置在同一块盘上', desc: '各写自己存了多少；“其他占用”和“还剩”说的是整块盘，写明和谁在同一块盘上。驱动给不出剩余空间的照实说。', el: <LocationsStory locations={sameDisk} first={sameDisk[0].id} badges={{}} /> },
     { id: 'loc-readonly', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
     { id: 'loc-empty', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   ],

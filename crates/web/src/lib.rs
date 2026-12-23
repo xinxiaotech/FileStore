@@ -1079,6 +1079,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
     let names: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
     let waiting = svc.live.waiting();
+    let disks = svc.layer.filesystems();
     let mut out = Vec::new();
     for r in records {
         let waiting = waiting.iter().find(|w| w.id == r.id);
@@ -1263,6 +1264,15 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             ("speed_test", speed_api::of_location(svc, r.id, &r.name)),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
+            // 和它在同一块盘上、因此共用上面两个数的别的存储位置。离线的、驱动给不出的不知道，不在里面。
+            (
+                "same_disk",
+                strings(
+                    &filestore_core::reserve::same_filesystem(&disks, r.id)
+                        .map(|l| names.show(l))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             // 保留空间：生效的字节数（0 是不保留），来自哪一层，这个存储位置自己的设置，
             // 是否已经触到。
             ("reserve", reserve.to_string()),

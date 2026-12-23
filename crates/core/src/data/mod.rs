@@ -1068,7 +1068,7 @@ impl DataLayer {
 
     /// 已接入的存储位置各在哪个底层文件系统上：同一个上的几个共用可用空间。驱动给不出的不在里面。
     /// 用记着的，不去问存储位置：一个没有回应的盘不能卡住预览。
-    pub(crate) fn filesystems(&self) -> Vec<(LocationId, u64)> {
+    pub fn filesystems(&self) -> Vec<(LocationId, u64)> {
         let stores = self.stores.read().unwrap().clone();
         stores
             .iter()

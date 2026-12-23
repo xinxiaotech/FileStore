@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::data::DataError;
 use crate::meta::Meta;
+use crate::storage::LocationId;
 
 /// 内置默认值：1 GiB（初值，没有实测）。
 pub const BUILTIN_RESERVE: Reserve = Reserve {
@@ -280,11 +281,33 @@ pub fn set_global(meta: &Meta, value: Option<Reserve>) -> Result<(), DataError> 
     })
 }
 
+/// 和 `of` 在同一个底层文件系统上的别的存储位置；`disks` 是各存储位置在哪个上（见
+/// [`crate::data::DataLayer::filesystems`]）。
+pub fn same_filesystem(
+    disks: &[(LocationId, u64)],
+    of: LocationId,
+) -> impl Iterator<Item = LocationId> {
+    let on = disks.iter().find(|(l, _)| *l == of).map(|(_, f)| *f);
+    disks
+        .iter()
+        .filter(move |(l, f)| *l != of && Some(*f) == on)
+        .map(|(l, _)| *l)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn locations_on_one_disk_name_each_other_and_unknown_ones_nobody() {
+        let id = |n| LocationId([n; 16]);
+        let disks = [(id(1), 7), (id(2), 8), (id(3), 7)];
+        let with = |n| same_filesystem(&disks, id(n)).collect::<Vec<_>>();
+        assert_eq!((with(1), with(3)), (vec![id(3)], vec![id(1)]));
+        assert_eq!((with(2), with(9)), (vec![], vec![]));
+    }
 
     #[test]
     fn written_forms_parse_and_print_back() {
