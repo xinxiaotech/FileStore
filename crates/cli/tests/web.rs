@@ -3270,11 +3270,26 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
     }
     assert_eq!(post("/api/location/auto-online?name=d1&state=off").0, 200);
     assert!(loc("d1").contains("\"auto_online\":false"), "{}", loc("d1"));
+    // 两个目录在同一块盘上，空间是共用的。
+    let knows_space = |name: &str| {
+        let l = loc(name);
+        (
+            !l.contains("\"free\":null"),
+            !l.contains("\"same_disk\":[]"),
+        )
+    };
+    wait("查到 d1 和 d2 的空间", &|| {
+        (knows_space("d1"), knows_space("d2")) == ((true, true), (true, true))
+    });
     // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
     std::fs::rename(&pulled, &away).unwrap();
     wait("d1 判定离线", &|| {
         loc("d1").contains("\"online\":false") && loc("d1").contains("\"confirming\":false")
     });
+    // 离线了就不知道还剩多少，也不再说和谁在同一块盘上；总空间不变，接着给。
+    assert_eq!(knows_space("d1"), (false, false), "{}", loc("d1"));
+    assert_eq!(knows_space("d2"), (true, false), "{}", loc("d2"));
+    assert!(!loc("d1").contains("\"total\":null"), "{}", loc("d1"));
     // 命令行的状态和概况都说它离线了、要用户做什么；日志里也有。
     let db = dir.path().join("fs.db");
     let says = |args: &[&str], what: &str| {

@@ -1145,7 +1145,10 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
     let names: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
     let waiting = svc.live.waiting();
-    let disks = svc.layer.filesystems();
+    // 判定离线之后还记着离线之前的数：不当成现在的。
+    let online = |l| svc.live.health_of(l).is_some_and(|h| h.online());
+    let mut disks = svc.layer.filesystems();
+    disks.retain(|(l, _)| online(*l));
     let mut out = Vec::new();
     for r in records {
         let waiting = waiting.iter().find(|w| w.id == r.id);
@@ -1168,6 +1171,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         );
         let problem = svc.live.problem_of(r.id);
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
+        let free = free.filter(|_| online(r.id));
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
         let (check_every, check_from) =
             filestore_core::periodic::resolve(r.check_every, check_global);

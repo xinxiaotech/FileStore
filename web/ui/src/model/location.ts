@@ -226,10 +226,11 @@ export function reserveHit(l: LocationInfo): boolean {
 
 /**
  * 一块盘的空间分成三段：这里存了多少（FileStore 的副本，压缩之后的）、其他占用、还剩（free）。
- * 等着删除的旧数据已经不算这里存的，删掉之前算在其他占用里。不知道剩余空间时（离线、驱动给不出）other 是 null。
+ * 等着删除的旧数据已经不算这里存的，删掉之前算在其他占用里。不知道剩余空间时（离线、驱动给不出）other 是 null；
+ * 离线的即使给了 free，也是离线之前的，不用。
  */
 export function spaceUse(l: LocationInfo): { here: number; other: number | null; total: number | null } {
-  return { here: l.bytes, other: l.total != null && l.free != null ? Math.max(0, l.total - l.free - l.bytes) : null, total: l.total }
+  return { here: l.bytes, other: l.total != null && l.free != null && l.observed !== 'offline' ? Math.max(0, l.total - l.free - l.bytes) : null, total: l.total }
 }
 
 /** 不知道还剩多少时的说明。 */
