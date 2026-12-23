@@ -3513,3 +3513,101 @@ fn snapshots_are_shown_set_and_taken_through_the_web_api() {
     assert_eq!(code, 200);
     assert!(get().contains("\"every_builtin\":true"));
 }
+
+/// 测速：没有带要求的请求头、存储位置不对的拒绝；开始后是后台任务，做完结果在列表里，什么也不留下；
+/// 命令转给常驻进程；目录测速和存储位置测速的数字摆在一起。
+#[test]
+fn speed_tests_run_as_tasks_and_leave_only_a_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let disk = dir.path().join("d1");
+    std::fs::create_dir(&disk).unwrap();
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "d1", "--driver", "local-dir"];
+    cli(&db, &[&add[..], &["-c", &path]].concat());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("FILESTORE_SPEED_TEST_TINY", "1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = loop {
+        let line = lines.next().unwrap().unwrap();
+        if let Some(rest) = line.strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    let _server = Server(child);
+    std::thread::spawn(move || lines.for_each(drop));
+
+    let call = |method: &str, target: &str, headers: &[(&str, &str)]| {
+        let (code, body) = http(&addr, method, target, headers, b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let speed = || {
+        let (code, body) = call("GET", "/api/locations", &[]);
+        assert_eq!(code, 200);
+        let at = body.find("\"speed_test\":").unwrap();
+        body[at..body[at..].find("\"total\":").map_or(body.len(), |i| at + i)].to_string()
+    };
+    assert!(speed().contains("\"last\":null"), "{}", speed());
+    assert!(speed().contains("\"blocked\":null"), "{}", speed());
+    let start = "/api/location/speed-test?name=d1";
+    assert_eq!(call("POST", start, &[]).0, 403);
+    assert_eq!(call("GET", start, &[]).0, 405);
+    let (code, e) = call("POST", "/api/location/speed-test?name=no", &[X]);
+    assert!(code == 409 && e.contains("没有名为 no"), "{e}");
+    let (code, e) = call("POST", "/api/tasks/start?task=speed-test", &[X]);
+    assert!(code == 400 && e.contains("/api/location/speed-test"), "{e}");
+    let (code, e) = call("POST", "/api/tasks/limit?task=speed-test&bytes=1", &[X]);
+    assert!(code == 400 && e.contains("不能限速"), "{e}");
+
+    let (code, body) = call("POST", start, &[X]);
+    assert!(code == 200 && body.contains("\"id\":"), "{body}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while speed().contains("\"last\":null") {
+        assert!(std::time::Instant::now() < deadline, "测速没有做完");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let s = speed();
+    assert!(
+        s.contains("\"verdict\":") && s.contains("\"small_read_ms\":{\"low\":"),
+        "{s}"
+    );
+
+    // 命令转给常驻进程。
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+        (o.status.success(), text.into_owned())
+    };
+    let (ok, out) = run(&["location", "speed-test", "d1"]);
+    assert!(
+        ok && out.contains("测速（任务") && out.contains("看起来："),
+        "{out}"
+    );
+    let (ok, out) = run(&["file", "speed-test", "/"]);
+    assert!(ok && out.contains("经过整个文件系统（目录 /）"), "{out}");
+    assert!(
+        out.contains("直接在存储位置 d1 上") && out.contains("元数据库落盘一次"),
+        "{out}"
+    );
+    let (_, listed) = call("GET", "/api/ls?path=/", &[]);
+    assert!(listed.contains("\"entries\":[]"), "{listed}");
+
+    // 只读之后不能测，说明原因；上次的结果还在。
+    cli(&db, &["location", "set", "d1", "--desired", "read-only"]);
+    let (ok, out) = run(&["location", "speed-test", "d1"]);
+    assert!(!ok && out.contains("只读"), "{out}");
+    let (ok, out) = run(&["location", "speed-test", "d1", "--last"]);
+    assert!(ok && out.contains("上次测速"), "{out}");
+}

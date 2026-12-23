@@ -555,6 +555,10 @@ impl ObjectStore for ExternalStore {
         Capabilities::default()
     }
 
+    fn network(&self) -> bool {
+        self.driver.manifest.network
+    }
+
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
         if self.driver.manifest.network
             && self.running()

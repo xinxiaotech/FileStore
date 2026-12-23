@@ -55,6 +55,8 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 元数据库的位置可以用 `--db` 或环境变量 `FILESTORE_DB` 指定。`file` 子命令还有 `ls`、`cat`、`mkdir`、`rm`、`mv` 等。
 
+想知道一块盘大约有多快、适合放什么：在网页的存储位置详情里点“测速”，或者运行 `filestore location speed-test disk1`。觉得写文件慢、想看慢在盘还是慢在系统：`filestore file speed-test /目录`。都是写一些临时数据再读出来，测完删掉；不会自己测。
+
 ## 把网盘或对象存储当作存储位置（rclone）
 
 存储位置除了本地目录，还可以由**外部驱动**提供：一个单独的程序加一份说明文件。仓库里带了一个 rclone 驱动，[rclone](https://rclone.org) 支持的网盘、对象存储、SFTP、WebDAV 都能用。现在是初版。装好之后（下面第 1、2 步），启用、添加存储位置也可以在网页的“驱动”和“存储位置”页里做；启用只能在运行服务的那台机器的浏览器里做。

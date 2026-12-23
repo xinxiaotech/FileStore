@@ -68,6 +68,17 @@ pub enum FileCommand {
     /// 文件标签：决定普通文件按哪条绑定放置
     #[command(subcommand)]
     Tag(TagCommand),
+    /// 测速：在一个目录里建临时子目录，经过整个文件系统写、读、删一些文件，再直接测放了副本的存储
+    /// 位置，看慢在盘还是慢在系统。要一两分钟，测完删掉
+    SpeedTest {
+        dir: String,
+        /// 要用到的存储位置在网络上时，确认可以占用流量（不加时说明最多要多少，不开始）
+        #[arg(long)]
+        yes: bool,
+        /// 目录是这台机器上的路径（例如挂载点里的），经过操作系统测，不和存储位置比
+        #[arg(long)]
+        mounted: bool,
+    },
     /// 新文件规则：设在目录上，新建的普通文件自动打哪些标签；以及对已有文件应用
     #[command(subcommand)]
     Rule(crate::rules_cmd::RuleCommand),
@@ -413,6 +424,8 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                 }
             }
         },
+        // 要用到存储位置，由调用方处理（见 `speed_cmd`）。
+        FileCommand::SpeedTest { .. } => return Err("测速不能这样执行".into()),
         FileCommand::Rule(r) => crate::rules_cmd::run(fs, r, io)?,
         FileCommand::Xattr(x) => match x {
             XattrCommand::Get { path, name } => {

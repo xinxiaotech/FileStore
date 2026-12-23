@@ -691,6 +691,7 @@ pub(crate) fn losses(
 /// 丢掉这个存储位置上的副本记录、待删除的记录和暂缓修复的记录。最后一种留着的话，那些 object
 /// 总像有一份有问题的副本，多余的副本再也不会移除。
 pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Result<(), DataError> {
+    crate::speed::forget(c, id)?;
     for table in ["replica", "gc_queue", "repair_held"] {
         c.execute(
             &format!("DELETE FROM {table} WHERE location_id=?1"),
@@ -1051,6 +1052,11 @@ impl LiveLocations {
             .iter()
             .map(|(_, m)| m.clone())
             .collect()
+    }
+
+    /// 一个接入着的存储位置的管理句柄。
+    pub(crate) fn managed_of(&self, id: LocationId) -> Option<Arc<ManagedStore>> {
+        self.store_of(id)
     }
 
     /// 占住一个存储位置，正有人占着时等一会儿：只用在刚添加的，别处最多正好也在接入它。

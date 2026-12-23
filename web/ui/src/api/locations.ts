@@ -1,5 +1,7 @@
 import { ApiError, get, post } from '../api'
 import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
+import type { SpeedTestInfo } from '../model/speedTest'
+import type { Submitted } from './tasks'
 import type { Tag } from '../model/tag'
 import type { Reserve, SizeUnit } from '../model/units'
 
@@ -80,6 +82,7 @@ export interface ApiLocation {
   /** 按生效的周期现在到期的副本份数和大小；不定期检查的、读不出来的为 null。 */
   checkDueCount: number | null
   checkDueBytes: number | null
+  speedTest: SpeedTestInfo
   error: string | null
   /** 这个错误发生的时间（毫秒）；启动时没接入的原因没有时间，为 null。 */
   errorAt: number | null
@@ -162,6 +165,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     quarantinedCount: l.quarantinedCount,
     fallbackReplicaCount: l.fallbackReplicaCount,
     fallbackReplicaBytes: l.fallbackReplicaBytes,
+    speedTest: l.speedTest,
     lastError: l.error,
     lastErrorAt: l.errorAt,
     lastErrorResolved: l.errorResolved,
@@ -178,6 +182,9 @@ export const checkEveryQuery = (c: CheckEvery) => (c === 'off' ? 0 : c)
 export const getApiLocations = () => get<ApiLocation[]>('/api/locations')
 
 export const getLocations = async () => (await getApiLocations()).map(toLocationInfo)
+
+/** 开始测一个存储位置的速度，在后台做，立刻返回。acceptTraffic：在网络上的，用户已经知道会占用多少流量。 */
+export const startSpeedTest = (name: string, acceptTraffic: boolean) => post<Submitted>('/api/location/speed-test', { name, accept_traffic: acceptTraffic || undefined })
 
 /** 内置的本地目录驱动：目录要已经在，下一步之前就能先看一眼。 */
 export const DIR_DRIVER = 'local-dir'

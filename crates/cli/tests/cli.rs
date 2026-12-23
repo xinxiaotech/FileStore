@@ -2300,3 +2300,63 @@ fn a_new_metadata_database_and_its_copies_are_private() {
     chmod(dir.path(), 0o700);
     assert!(!warned(), "目录进不去就读不到");
 }
+
+/// 没有常驻进程时测速：直接做，做完存储位置里不留东西；`--last` 看上次的；普通目录也能测。
+#[test]
+fn a_location_is_speed_tested_without_a_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    ok(&db, &["fs", "create"], None);
+    ok(&db, &["fs", "reserve", "0"], None);
+    let path = format!("path={}", disk.display());
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+        None,
+    );
+    let tiny = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .env("FILESTORE_SPEED_TEST_TINY", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+        (o.status.success(), text.into_owned())
+    };
+    let last = ["location", "speed-test", "d1", "--last"];
+    assert!(ok(&db, &last, None).contains("还没有测过速"));
+    // 还没启用的也能测。
+    let (good, out) = tiny(&["location", "speed-test", "d1"]);
+    assert!(good, "{out}");
+    for line in ["大文件：写入", "小文件（4 KiB）：每秒写入", "看起来："] {
+        assert!(out.contains(line), "{out}");
+    }
+    assert!(ok(&db, &last, None).contains("看起来："));
+    let mut objects = std::fs::read_dir(disk.join("object")).unwrap();
+    assert!(objects.all(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count() == 0));
+    assert!(!tiny(&["location", "speed-test", "d1", "--no-wait"]).0);
+    assert!(!tiny(&["location", "speed-test", "nope"]).0);
+
+    // 没有启用的存储位置时，文件系统写不进去：说明原因，临时目录删掉。
+    let (good, out) = tiny(&["file", "speed-test", "/"]);
+    assert!(!good && out.contains("没有测成"), "{out}");
+    assert_eq!(ok(&db, &["file", "ls", "/"], None), "");
+
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let (good, out) = tiny(&["file", "speed-test", "--mounted", plain.to_str().unwrap()]);
+    assert!(good && out.contains("经过操作系统"), "{out}");
+    assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 0);
+}
