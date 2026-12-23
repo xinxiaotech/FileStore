@@ -18,6 +18,8 @@ export interface Status {
   countedAt: number | null
   cacheOnlyObjectCount: number
   cacheOnlyBytes: number
+  /** 持久副本不到 copies 份的 object 有几个；各文件要的份数不一样时是 null。 */
+  short: { copies: number; objectCount: number } | null
   locationCount: number
   onlineLocationCount: number
   capacityTotal: number
@@ -26,6 +28,10 @@ export interface Status {
   /** 元数据库文件的大小；取不到时为 null。 */
   dbBytes: number | null
   webdav: boolean
+  /** 这次启动带了 `--webdav`。 */
+  webdavByFlag: boolean
+  /** 本机配置里记着打开：不带 `--webdav` 启动也会打开。 */
+  webdavRecorded: boolean
   /** 运行常驻进程的机器。 */
   host: string
   platform: 'linux' | 'macos' | 'windows'
@@ -33,10 +39,16 @@ export interface Status {
   listen: string
   /** 是否设置了登录。 */
   auth: boolean
+  /** 只监听本机。 */
+  listenLocal: boolean
+  /** 没有登录时也接受用别的地址打开的请求。 */
+  anyHost: boolean
   mountCount: number
   tileSize: number | null
   /** 元数据库的结构版本。 */
   schemaVersion: number
+  /** 不再用的旧数据留多久才删（毫秒）。 */
+  gcGrace: number
   /** 上次备份元数据库的时间（毫秒）和备份到的文件；没有备份过时都是 null。 */
   backup: { last: number | null; target: string | null }
   /** 元数据库快照的间隔（毫秒，0 是不定期做）和最近一次成功的时间；读不出时是 null。 */

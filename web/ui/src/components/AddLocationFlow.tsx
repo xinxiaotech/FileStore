@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, errorText } from '../api'
+import { ApiError, errorText, failText } from '../api'
 import { getDrivers } from '../api/drivers'
 import { addLocation, DIR_DRIVER, getLocations, setDesired, setLocationTags, tagsProblem } from '../api/locations'
 import { previewLocation } from '../api/locationPreview'
@@ -108,7 +108,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     } catch (e) {
       setBusy(false)
       setError(errorText(e))
-      if (!open.current) notify('bad', `添加“${name}”没有成功：${errorText(e)}`)
+      if (!open.current) notify('bad', failText(`添加“${name}”没有成功`, e))
       return
     }
     // 标签另外设置：添加已经成功，设不上也不算添加失败。还没有启用，所以不会先按没有标签的放数据。
@@ -117,7 +117,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
       try {
         await setLocationTags(name, v.tags)
       } catch (e) {
-        warning = `标签没有设上：${errorText(e)}。最好先不启用，在它的详情里重新编辑标签。`
+        warning = `${failText('标签没有设上', e)}。最好先不启用，在它的详情里重新编辑标签。`
       }
     }
     // 没有数据要搬时直接启用；有要搬的、要提醒的、没算出来或者一会儿算不完，就到下一步说明。
@@ -162,7 +162,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     return <ServerDirPicker title={step.driver === DIR_DRIVER ? '选择存储位置的目录' : `选择“${label ?? step.key}”`} start={/^(\/|[A-Za-z]:)/.test(now) ? now : ''} onPick={back} onClose={() => back(step.config[step.key] ?? '')} />
   }
   return (
-    <Overlay onClose={onClose}>
+    <Overlay onClose={onClose} dirty={step.at === 'name' || step.config != null}>
       {!drivers.data ? (
         <Dialog title="添加存储位置" foot={<button type="button" className="btn" onClick={onClose}>取消</button>}>
           {drivers.error ? (
@@ -196,6 +196,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
           suggestedName={step.name}
           suggestedTags={step.tags}
           firstData={firstData}
+          taken={locations.map((l) => l.name)}
           busy={busy}
           error={error}
           onCancel={onClose}

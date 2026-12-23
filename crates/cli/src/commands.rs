@@ -95,7 +95,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     if let Command::Maintain(
         MaintainCommand::Check { wait }
         | MaintainCommand::Reconcile { wait }
-        | MaintainCommand::Reclaim { wait }
+        | MaintainCommand::Reclaim { wait, .. }
         | MaintainCommand::Compact { wait },
     )
     | Command::Metadata(MetadataCommand::Snapshot { wait })
@@ -1730,11 +1730,17 @@ pub(crate) fn maintain_status(
                     "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"
                 ));
     }
-    if v.pending_delete_count > 0 {
-        todo.push(format!(
-            "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",
-            v.pending_delete_count
-        ));
+    let held = layer.recovery_hold().map_err(|e| e.to_string())?.is_some();
+    for p in pending_lines(layer, meta, None)? {
+        // 离线的那一行里已经说了等它上线；恢复保护期间什么都不删。
+        let what = match (held, p.offline) {
+            (true, _) => "：恢复保护解除之后才删",
+            (_, true) => "",
+            _ => {
+                "：到期后运行 maintain reclaim，或让 serve 自动回收；不想等用 maintain reclaim --now"
+            }
+        };
+        todo.push(format!("{}{what}", p.text));
     }
     if v.quarantined_count > 0 {
         todo.push(format!(
@@ -1810,9 +1816,27 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 false,
             )?;
         }
-        MaintainCommand::Reclaim { .. } => {
-            let layer = open_layer(db, Need::Data)?;
-            let r = layer
+        MaintainCommand::Reclaim {
+            now,
+            location,
+            yes,
+            until,
+            ..
+        } => {
+            let need = if now && !yes {
+                Need::Report
+            } else {
+                Need::Data
+            };
+            let o = open_all(db, need)?;
+            let mut out = std::io::stdout().lock();
+            let confirmed = yes.then_some(until);
+            if now && !end_grace(&o.layer, &o.meta, location.as_deref(), confirmed, &mut out)? {
+                return Ok(());
+            }
+            drop(out);
+            let r = o
+                .layer
                 .reclaim_with(&mut |_, _| true)
                 .map_err(|e| e.to_string())?;
             println!("{}", reclaim_line(r));
@@ -1930,6 +1954,111 @@ fn failed_check(r: &filestore_core::data::CheckReport) -> Result<(), Failure> {
 
 /// 检查发现有 object 没有好副本时命令的失败说明。
 const LOST: &str = "有 object 的所有副本都已丢失";
+
+/// 一个存储位置上等着删除的旧数据，写成一行。
+struct PendingLine {
+    text: String,
+    /// 现在读不到，要等它上线才删。
+    offline: bool,
+    last_due_ms: u64,
+}
+
+/// 各存储位置上有多少文件等着删除、最早什么时候删，一个一行；`only`：只要这个存储位置的。
+fn pending_lines(
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    only: Option<filestore_core::storage::LocationId>,
+) -> Result<Vec<PendingLine>, Failure> {
+    use filestore_core::clock::{Clock, SystemClock};
+    let name = location_names(meta)?;
+    let now = SystemClock.now().0;
+    let pending = layer.pending_deletes().map_err(|e| e.to_string())?;
+    let absent = layer.absent_locations();
+    let shown = pending
+        .iter()
+        .filter(|(l, _)| only.is_none_or(|o| o == **l));
+    Ok(shown
+        .map(|(l, p)| {
+            let bytes = filestore_core::reserve::size_text(p.bytes);
+            let size = match p.unsized_count {
+                0 => format!("，共 {bytes}"),
+                n if n < p.count => {
+                    format!("，其中 {} 份共 {bytes}，别的大小没有记下", p.count - n)
+                }
+                _ => String::new(),
+            };
+            let offline = absent.contains(l);
+            let when = match p.first_due_ms.saturating_sub(now).div_ceil(60_000) {
+                _ if offline => "它现在离线，等它上线后删".to_string(),
+                0 => "已经到期".to_string(),
+                m => format!("最早约 {m} 分钟后到期"),
+            };
+            PendingLine {
+                text: format!("{} 上 {} 份旧数据等待删除{size}，{when}", name(l), p.count),
+                offline,
+                last_due_ms: p.last_due_ms,
+            }
+        })
+        .collect())
+}
+
+/// 不等宽限期（`maintain reclaim --now`）：说明有多少、有什么风险；`confirmed` 给了时（`--yes`）把它们
+/// 改成已到期，里面是只改到期不晚于什么时候的（`--until`），没写就是这次列出的。返回接着要不要回收。
+pub(crate) fn end_grace(
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    location: Option<&str>,
+    confirmed: Option<Option<u64>>,
+    out: &mut dyn std::io::Write,
+) -> Result<bool, Failure> {
+    let gone = |e: std::io::Error| e.to_string();
+    let only = match location {
+        None => None,
+        Some(name) => Some(
+            locations::list(meta)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|l| l.name == name)
+                .map(|l| l.id)
+                .ok_or(format!("没有名为 {name} 的存储位置"))?,
+        ),
+    };
+    // 恢复保护期间不删：先说，不列出来问要不要删。
+    if layer.recovery_hold().map_err(|e| e.to_string())?.is_some() {
+        return Err(filestore_core::data::NOTHING_DELETED_WHILE_HELD.into());
+    }
+    let lines = pending_lines(layer, meta, only)?;
+    if lines.is_empty() {
+        writeln!(out, "没有等待删除的旧数据").map_err(gone)?;
+        return Ok(false);
+    }
+    for l in &lines {
+        writeln!(out, "{}", l.text).map_err(gone)?;
+    }
+    let Some(last) = lines
+        .iter()
+        .filter(|l| !l.offline)
+        .map(|l| l.last_due_ms)
+        .max()
+    else {
+        writeln!(out, "都在离线的存储位置上，现在删不了").map_err(gone)?;
+        return Ok(false);
+    };
+    let Some(until) = confirmed else {
+        writeln!(
+            out,
+            "旧数据到期前先留 {} 分钟（宽限期），让正在读它们的程序读完。现在就删，这些程序可能读到错误，再读一次就好；正在写入和复制的数据不受影响。\
+             这次什么也没有删：确认要删上面这些就加上 --yes --until {last}（只写 --yes 的话，这之后才等着删的也一起删）",
+            layer.gc_grace().as_secs().div_ceil(60)
+        )
+        .map_err(gone)?;
+        return Ok(false);
+    };
+    layer
+        .end_grace_now(only, Some(until.unwrap_or(last)))
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
 
 fn reclaim_line(r: filestore_core::data::ReclaimReport) -> String {
     if r.held {

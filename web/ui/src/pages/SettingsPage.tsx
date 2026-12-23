@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { errorText } from '../api'
+import { errorText, failText } from '../api'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
 import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
@@ -8,11 +8,13 @@ import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import { size } from '../format'
 import { useLoad } from '../hooks'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
 import { durationMs, durationText, reserveText, toDuration } from '../model/units'
-import { BackupDialog, FsNameDialog, SettingsView, SnapshotSettingsDialog, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
+import { navigate } from '../route'
+import { BackupDialog, FsNameDialog, SettingsView, SnapshotSettingsDialog, StopDialog } from '../views/SettingsView'
 
 /** 路径所在的目录（带结尾的分隔符）和文件名；Windows 的反斜杠也认。 */
 function splitPath(path: string): [string, string] {
@@ -27,34 +29,28 @@ function stamp(ms: number): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
-type Open = 'webdav' | 'name' | 'backup' | 'stop' | 'snapshot'
+type Open = 'name' | 'backup' | 'stop' | 'snapshot'
 
 export function SettingsPage() {
   const { status: s, now, notify, reload } = useApp()
   // 从概览点“立即备份”过来的：直接打开备份的对话框。
   const [open, setOpen] = useState<Open | undefined>(() => (takeIntent('backup') ? 'backup' : undefined))
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
+  const sent = useSubmit()
   const davAddress = `${location.origin}/dav/`
   const show = (o?: Open) => {
+    sent.reset()
     setOpen(o)
-    setError(undefined)
   }
 
-  /** 发一个请求：成了关对话框并报告；不成把原因留在对话框里（没有对话框的直接报告）。 */
-  const run = (request: Promise<unknown>, done: string, failed: string) => {
-    if (busy) return
-    setBusy(true)
-    request
-      .then(
-        () => {
-          show(undefined)
-          notify('ok', done)
-          reload()
-        },
-        (e: unknown) => (open ? setError(`${failed}：${errorText(e)}`) : notify('bad', `${failed}：${errorText(e)}`)),
-      )
-      .finally(() => setBusy(false))
+  /** 对话框里发一个请求：成了就关掉并报告；不成把原因留在对话框里。换了对话框之后才到的结果，只在页面顶部报告。 */
+  const run = (request: () => Promise<unknown>, done: string, failed: string) => {
+    if (sent.sending.current) return
+    sent.submit(request(), failed, (_, shown) => {
+      if (shown) show(undefined)
+      notify('ok', done)
+      reload()
+    })
   }
 
   // 文件系统级设置里保留空间、确认有效期和压缩接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
@@ -68,10 +64,12 @@ export function SettingsPage() {
   }
   // 正在改的文件系统级设置；没改过时跟着保存着的值。
   const [editing, setEditing] = useState<SettingsDefaults>()
+  const [saveError, setSaveError] = useState<string>()
   const defaults = editing ?? saved
   const saveDefaults = async () => {
     if (busy || !defaults || !saved) return
     setBusy(true)
+    setSaveError(undefined)
     const { reserve: r, confirmWindow: w } = defaults
     const done: string[] = []
     try {
@@ -90,10 +88,13 @@ export function SettingsPage() {
       }
       if (done.length > 0) notify('ok', done.join(''))
       await Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
-      setEditing(undefined)
+      // 保存期间又改过的留着。
+      setEditing((cur) => (cur === defaults ? undefined : cur))
       reload()
     } catch (e) {
-      notify('bad', `${done.join('')}保存文件系统级设置没有成功：${errorText(e)}`)
+      setSaveError(`${done.length > 0 ? `前面的已经保存：${done.join('')}其余` : ''}${failText('没有保存', e)}`)
+      // 有的已经保存了，或者不知道保存了没有：读出现在的。
+      void Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
     } finally {
       setBusy(false)
     }
@@ -110,7 +111,7 @@ export function SettingsPage() {
           notify('ok', r.queued ? '元数据库快照排在正在做的那一次后面。' : '开始做元数据库快照，结果在这里和任务页查看。')
           void snapshots.reload()
         },
-        (e: unknown) => notify('bad', `没能开始元数据库快照：${errorText(e)}`),
+        (e: unknown) => notify('bad', failText('没能开始元数据库快照', e)),
       )
       .finally(() => setBusy(false))
   }
@@ -167,34 +168,37 @@ export function SettingsPage() {
         onRestore={() => notImplemented('在网页上从备份恢复', { reason: '恢复是把备份校验后写成一个新的元数据库文件，服务要改用它启动。', alternative: `${onMachine}filestore --db <新的元数据库路径> metadata restore <备份文件>（新路径上不能已有文件），再用它启动服务。` })}
         onSetAuth={() => notImplemented(s.auth ? '在网页上修改登录' : '在网页上设置登录', { reason: '登录由启动服务时的环境变量决定，不保存在元数据库里。', alternative: '设置环境变量 FILESTORE_AUTH=用户名:密码 后重新启动服务。' })}
         onStop={() => (s.canStop ? show('stop') : notImplemented('在网页上停止这个进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' }))}
-        onWebdavHelp={() => show('webdav')}
+        onOpenAccess={() => navigate('mounts')}
         onSnapshotNow={snapshotNow}
         onSnapshotSettings={() => show('snapshot')}
         defaults={defaults}
-        onDefaults={setEditing}
+        onDefaults={(d) => {
+          setSaveError(undefined)
+          setEditing(d)
+        }}
+        saveError={saveError}
         onSave={() => void saveDefaults()}
       />
       {open && (
         <Overlay onClose={() => show(undefined)}>
-          {open === 'webdav' && <WebdavHelpDialog address={davAddress} enabled={s.webdav} auth={s.auth} onClose={() => show(undefined)} />}
           {open === 'name' && (
-            <FsNameDialog name={s.name} busy={busy} error={error} onCancel={() => show(undefined)} onSave={(name) => run(setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
+            <FsNameDialog name={s.name} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onSave={(name) => run(() => setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
           )}
           {open === 'backup' && (
-            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={busy} error={error} onCancel={() => show(undefined)} onBackup={(path) => run(backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
+            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onBackup={(path) => run(() => backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
           )}
           {open === 'snapshot' && snapshots.data && (
             <SnapshotSettingsDialog
               snapshot={snapshots.data.info}
               builtin={snapshots.data.builtin}
-              busy={busy}
-              error={error}
+              busy={sent.busy}
+              error={sent.error}
               onCancel={() => show(undefined)}
-              onSave={(v) => run(setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存没有成功')}
+              onSave={(v) => run(() => setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存没有成功')}
             />
           )}
           {open === 'stop' && (
-            <StopDialog host={s.host} mountCount={s.mountCount} busy={busy} onCancel={() => show(undefined)} onStop={() => run(stopDaemon(), '常驻进程正在停止。', '停止失败')} />
+            <StopDialog host={s.host} mountCount={s.mountCount} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onStop={() => run(stopDaemon, '常驻进程正在停止。', '停止失败')} />
           )}
         </Overlay>
       )}

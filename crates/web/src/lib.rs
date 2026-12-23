@@ -23,8 +23,10 @@ pub mod rules_api;
 mod snapshot_api;
 mod speed_api;
 mod tasks_api;
+mod webdav_api;
 
 pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
+pub use webdav_api::Webdav;
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
@@ -61,8 +63,8 @@ pub struct Services {
     pub db_path: String,
     /// 管理挂载的能力；没有就没有挂载功能。
     pub mounts: Option<Arc<dyn MountControl>>,
-    /// 是否在 `/dav/` 下提供 WebDAV。
-    pub webdav: bool,
+    /// `/dav/` 下的 WebDAV 开不开。
+    pub webdav: Webdav,
     /// 网页实际监听的地址，界面里显示；`serve` 绑定端口之后填上，创建时留空。
     pub listen: std::sync::OnceLock<String>,
     /// 对单个文件的核对：进行中的和留着的结果。
@@ -361,8 +363,11 @@ fn handle(svc: &Services, mut req: Request) -> Response {
         return r;
     }
     if req.path == "/dav" || req.path.starts_with("/dav/") {
-        if !svc.webdav {
-            return Response::error(404, "WebDAV 没有开启：启动时加 --webdav");
+        if !svc.webdav.on() {
+            return Response::error(
+                404,
+                "WebDAV 没有开启：在网页的“访问方式”页打开，或者启动时加 --webdav",
+            );
         }
         return dav::handle(svc, req);
     }
@@ -600,6 +605,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/mounts/remount" => mounts_api::remount(svc, req),
         "/api/mounts/forget" => mounts_api::forget(svc, req),
         "/api/mounts/auto-mount" => mounts_api::auto_mount(svc, req),
+        "/api/webdav" => webdav_api::switch(svc, req),
         "/api/browse" => mounts_api::browse(req),
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
@@ -832,6 +838,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/tasks" => tasks_api::list(svc),
         "/api/tasks/start" => tasks_api::start(svc, req),
+        "/api/reclaim/now" => tasks_api::delete_now(svc, req),
         "/api/tasks/cancel" => tasks_api::cancel(svc, req),
         "/api/tasks/pause" => tasks_api::pause(svc, req),
         "/api/tasks/pause-all" => tasks_api::pause_all(svc, req),
@@ -940,6 +947,28 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
     fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
 }
 
+/// 每个文件都要这么多份持久副本：没有绑定另设预期位置，条目写的都是数。
+fn copies_wanted(svc: &Services) -> Option<usize> {
+    use filestore_core::placement::Count;
+    let config = filestore_core::policy_store::config(&svc.meta).ok()?;
+    if config
+        .bindings
+        .iter()
+        .any(|b| b.parts.expected_placement.is_some())
+    {
+        return None;
+    }
+    let policy = config.fs_level_policy().ok()?;
+    policy
+        .expected_placement
+        .iter()
+        .map(|c| match c.count {
+            Count::N(n) => Some(n),
+            Count::All => None,
+        })
+        .sum()
+}
+
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let survey = counts::survey(svc, false);
@@ -963,6 +992,17 @@ fn status(svc: &Services) -> Response {
             ),
             ("cache_only_object_count", cache_only.0.to_string()),
             ("cache_only_bytes", cache_only.1.to_string()),
+            // 持久副本不到要求的份数的 object；各文件要的份数不一样时没有一个数可说，是 null。
+            (
+                "short",
+                match (survey.as_ref(), copies_wanted(svc)) {
+                    (Some(s), Some(copies)) => json::object(&[
+                        ("copies", copies.to_string()),
+                        ("object_count", s.value.short_of(copies).to_string()),
+                    ]),
+                    _ => "null".into(),
+                },
+            ),
             // 靠缓存副本才达到保底份数的 object（只有缓存副本的也在其中）。
             ("protected_cache_object_count", protected.0.to_string()),
             ("protected_cache_bytes", protected.1.to_string()),
@@ -986,7 +1026,11 @@ fn status(svc: &Services) -> Response {
                 "db_bytes",
                 json::opt_u64(std::fs::metadata(&svc.db_path).ok().map(|m| m.len())),
             ),
-            ("webdav", svc.webdav.to_string()),
+            ("webdav", svc.webdav.on().to_string()),
+            // 这次启动带了 --webdav：在网页上关掉，下次带着它启动又会打开。
+            ("webdav_by_flag", svc.webdav.by_flag().to_string()),
+            // 本机配置里记着打开：不带 --webdav 启动也会打开。
+            ("webdav_recorded", svc.webdav.recorded().to_string()),
             ("host", json::string(&mounts_api::host_name())),
             ("platform", json::string(mounts_api::platform())),
             (
@@ -994,6 +1038,16 @@ fn status(svc: &Services) -> Response {
                 json::string(svc.listen.get().map_or("", String::as_str)),
             ),
             ("auth", auth_configured().to_string()),
+            // 只监听本机，别的机器连不上。
+            (
+                "listen_local",
+                svc.listen
+                    .get()
+                    .is_none_or(|l| listen_is_loopback(l))
+                    .to_string(),
+            ),
+            // 没有登录时也接受用别的地址打开的请求（FILESTORE_WEB_ANY_HOST）。
+            ("any_host", (!svc_is_loopback_required()).to_string()),
             (
                 // 只数挂着的：被外部卸载的留在列表里，但不算。
                 "mount_count",
@@ -1015,6 +1069,8 @@ fn status(svc: &Services) -> Response {
                 "schema_version",
                 filestore_core::meta::SCHEMA_VERSION.to_string(),
             ),
+            // 不再用的数据留多久才删（毫秒）。
+            ("gc_grace", svc.layer.gc_grace().as_millis().to_string()),
             ("backup", admin_api::backup_json(svc)),
             ("snapshot", snapshot_api::brief_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
@@ -1058,6 +1114,17 @@ fn status(svc: &Services) -> Response {
     )
 }
 
+/// 等着删除的文件：份数，说得出大小的一共多大、说不出的有几份，最早和最晚什么时候可以删。
+fn pending_json(p: &filestore_core::data::PendingDeletes) -> String {
+    json::object(&[
+        ("count", p.count.to_string()),
+        ("bytes", p.bytes.to_string()),
+        ("unsized_count", p.unsized_count.to_string()),
+        ("first_due_at", p.first_due_ms.to_string()),
+        ("last_due_at", p.last_due_ms.to_string()),
+    ])
+}
+
 fn strings(list: &[String]) -> String {
     json::array(list.iter().map(|s| json::string(s)).collect())
 }
@@ -1072,6 +1139,7 @@ fn uncounted() -> (u16, String) {
 
 fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
     let survey = counts::survey(svc, false).ok_or_else(uncounted)?;
+    let pending = counts::pending(svc).ok_or_else(uncounted)?;
     let records = locations::list(&svc.meta).unwrap_or_default();
     let global = filestore_core::reserve::global(&svc.meta).ok().flatten();
     let check_global = filestore_core::periodic::global(&svc.meta).ok().flatten();
@@ -1079,6 +1147,10 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         .and_then(|c| Ok((c, filestore_core::policy_store::fallback(&svc.meta)?)));
     let names: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
     let waiting = svc.live.waiting();
+    // 判定离线之后还记着离线之前的数：不当成现在的。
+    let online = |l| svc.live.health_of(l).is_some_and(|h| h.online());
+    let mut disks = svc.layer.filesystems();
+    disks.retain(|(l, _)| online(*l));
     let mut out = Vec::new();
     for r in records {
         let waiting = waiting.iter().find(|w| w.id == r.id);
@@ -1101,6 +1173,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         );
         let problem = svc.live.problem_of(r.id);
         let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
+        let free = free.filter(|_| online(r.id));
         let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
         let (check_every, check_from) =
             filestore_core::periodic::resolve(r.check_every, check_global);
@@ -1249,6 +1322,11 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             ("content_bytes", occ.content_bytes.to_string()),
             ("only_copy_count", occ.only_copy_count.to_string()),
             ("only_copy_bytes", occ.only_copy_bytes.to_string()),
+            // 等着删除的文件；没有是 null。上面的份数含进行中的写入的登记，这里不含。
+            (
+                "pending_delete",
+                pending.value.get(&r.id).map_or("null".into(), pending_json),
+            ),
             ("pending_delete_count", occ.pending_delete_count.to_string()),
             ("quarantined_count", occ.quarantined_count.to_string()),
             (
@@ -1263,6 +1341,15 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             ("speed_test", speed_api::of_location(svc, r.id, &r.name)),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
+            // 和它在同一块盘上、因此共用上面两个数的别的存储位置。离线的、驱动给不出的不知道，不在里面。
+            (
+                "same_disk",
+                strings(
+                    &filestore_core::reserve::same_filesystem(&disks, r.id)
+                        .map(|l| names.show(l))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             // 保留空间：生效的字节数（0 是不保留），来自哪一层，这个存储位置自己的设置，
             // 是否已经触到。
             ("reserve", reserve.to_string()),

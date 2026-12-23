@@ -3270,11 +3270,26 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
     }
     assert_eq!(post("/api/location/auto-online?name=d1&state=off").0, 200);
     assert!(loc("d1").contains("\"auto_online\":false"), "{}", loc("d1"));
+    // 两个目录在同一块盘上，空间是共用的。
+    let knows_space = |name: &str| {
+        let l = loc(name);
+        (
+            !l.contains("\"free\":null"),
+            !l.contains("\"same_disk\":[]"),
+        )
+    };
+    wait("查到 d1 和 d2 的空间", &|| {
+        (knows_space("d1"), knows_space("d2")) == ((true, true), (true, true))
+    });
     // 拔掉 d1，没有人读写它：后台核对身份标记发现了，确认之后判定离线。
     std::fs::rename(&pulled, &away).unwrap();
     wait("d1 判定离线", &|| {
         loc("d1").contains("\"online\":false") && loc("d1").contains("\"confirming\":false")
     });
+    // 离线了就不知道还剩多少，也不再说和谁在同一块盘上；总空间不变，接着给。
+    assert_eq!(knows_space("d1"), (false, false), "{}", loc("d1"));
+    assert_eq!(knows_space("d2"), (true, false), "{}", loc("d2"));
+    assert!(!loc("d1").contains("\"total\":null"), "{}", loc("d1"));
     // 命令行的状态和概况都说它离线了、要用户做什么；日志里也有。
     let db = dir.path().join("fs.db");
     let says = |args: &[&str], what: &str| {
@@ -3911,4 +3926,114 @@ fn speed_tests_run_as_tasks_and_leave_only_a_result() {
     assert!(!ok && out.contains("只读"), "{out}");
     let (ok, out) = run(&["location", "speed-test", "d1", "--last"]);
     assert!(ok && out.contains("上次测速"), "{out}");
+}
+
+/// 删掉的文件还占着空间：网页和命令行说出还有多少份在等，不想等的确认之后现在就删。
+#[test]
+fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_two_copies(dir.path());
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        let out = c.arg("--db").arg(&db).args(args).output().unwrap();
+        (out.status.success(), format!("{out:?}"), out.stdout)
+    };
+    let ok = |args: &[&str]| {
+        let (good, all, out) = run(args);
+        assert!(good, "{args:?} {all}");
+        String::from_utf8(out).unwrap()
+    };
+    let locations = || String::from_utf8(http(&addr, "GET", "/api/locations", &[], b"").1).unwrap();
+    for name in ["a", "b", "c"] {
+        let (code, _) = http(
+            &addr,
+            "POST",
+            &format!("/api/upload?path=/{name}"),
+            &[X],
+            b"hello",
+        );
+        assert_eq!(code, 200);
+    }
+    assert_eq!(locations().matches("\"pending_delete\":null").count(), 2);
+    ok(&["file", "rm", "/a"]);
+    let shown = locations();
+    let one = "\"pending_delete\":{\"count\":1,\"bytes\":0,\"unsized_count\":1,";
+    assert_eq!(shown.matches(one).count(), 2, "{shown}");
+    let status = ok(&["maintain", "status"]);
+    assert!(
+        status.contains("d1 上 1 份旧数据等待删除，最早约"),
+        "{status}"
+    );
+    // 只列出，不删。
+    let listed = ok(&["maintain", "reclaim", "--now"]);
+    assert!(
+        listed.contains("加上 --yes") && listed.contains("可能读到错误"),
+        "{listed}"
+    );
+    assert_eq!(locations().matches(one).count(), 2);
+    // 只提前列出过的：之后才删的文件照常等宽限期。
+    let until = listed.split("--until ").nth(1).unwrap();
+    let until = until.split(char::is_whitespace).next().unwrap();
+    let until = until.trim_end_matches(|c: char| !c.is_ascii_digit());
+    ok(&["file", "rm", "/c"]);
+    let two = one
+        .replace("\"count\":1,", "\"count\":2,")
+        .replace("\"unsized_count\":1,", "\"unsized_count\":2,");
+    assert_eq!(locations().matches(&two).count(), 2, "{}", locations());
+    let done = ok(&[
+        "maintain",
+        "reclaim",
+        "--now",
+        "--yes",
+        "--until",
+        until,
+        "--location",
+        "d2",
+    ]);
+    assert!(done.contains("已回收 1 个 object"), "{done}");
+    assert_eq!(locations().matches(one).count(), 1, "{}", locations());
+    assert_eq!(locations().matches(&two).count(), 1, "{}", locations());
+    // 只删一个存储位置上的，现在等着的全部。
+    let done = ok(&["maintain", "reclaim", "--now", "--yes", "--location", "d2"]);
+    assert!(done.contains("已回收 1 个 object"), "{done}");
+    assert_eq!(locations().matches(&two).count(), 1);
+    assert_eq!(locations().matches("\"pending_delete\":null").count(), 1);
+    assert!(!run(&["maintain", "reclaim", "--now", "--location", "d9"]).0);
+    // 离线的要等它上线：照实说，不问要不要现在就删。
+    let desired = |to: &str| {
+        let target = format!("/api/location/{to}");
+        http(&addr, "POST", &target, &[X], b"").0
+    };
+    assert_eq!(desired("desired?name=d1&desired=offline"), 200);
+    for yes in [&[][..], &["--yes"][..]] {
+        let said = ok(&[&["maintain", "reclaim", "--now"][..], yes].concat());
+        assert!(
+            said.contains("d1 上 2 份旧数据等待删除，它现在离线，等它上线后删")
+                && said.contains("现在删不了")
+                && !said.contains("--yes"),
+            "{said}"
+        );
+    }
+    assert!(!ok(&["maintain", "status"]).contains("reclaim --now"));
+    assert_eq!(locations().matches(&two).count(), 1);
+    assert_eq!(desired("online?name=d1"), 200);
+    // 从网页把剩下的都删掉。
+    let now = |q: &str| http(&addr, "POST", &format!("/api/reclaim/now{q}"), &[X], b"").0;
+    // 要说看过的是到什么时候的，免得多删。
+    assert_eq!((now("?name=d1"), now("?until=x")), (400, 400));
+    let all = locations();
+    let last = all.split("\"last_due_at\":").nth(1).unwrap();
+    let last: String = last.chars().take_while(char::is_ascii_digit).collect();
+    assert_eq!(now(&format!("?name=d9&until={last}")), 404);
+    assert_eq!(now(&format!("?until={last}")), 200);
+    for _ in 0..300 {
+        if locations().matches("\"pending_delete\":null").count() == 2 {
+            assert_eq!(ok(&["file", "cat", "/b"]), "hello");
+            assert!(ok(&["maintain", "reclaim", "--now"]).contains("没有等待删除"));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("没有删掉：{}", locations());
 }

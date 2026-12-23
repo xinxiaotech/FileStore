@@ -30,7 +30,7 @@ export const PAGE_LABEL: Record<PageId, string> = {
   locations: '存储位置',
   policy: '放置策略',
   tasks: '任务与维护',
-  mounts: '挂载',
+  mounts: '访问方式',
   drivers: '驱动',
   settings: '设置',
 }

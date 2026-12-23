@@ -152,7 +152,7 @@ export function UploadConflictDialog(p: {
  * 删除文件或目录。没有回收站：删除后找不回来，占用的空间过了宽限期由回收释放。
  * 非空目录会连同里面的一切删除，要输入目录名确认。
  */
-export function DeleteDialog(p: { t: DeleteTarget; onCancel: () => void; onConfirm: () => void }) {
+export function DeleteDialog(p: { t: DeleteTarget; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   const name = base(p.t.path)
   const [typed, setTyped] = useState('')
   // 各层的统计后端还没有时，只知道空不空：非空的照样要输入目录名。
@@ -161,10 +161,12 @@ export function DeleteDialog(p: { t: DeleteTarget; onCancel: () => void; onConfi
   return (
     <Dialog
       title={`删除“${name}”`}
+      error={p.error}
+      why={tree && typed !== name ? '先输入目录名' : null}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn danger-fill" disabled={tree && typed !== name} onClick={p.onConfirm}>删除</button>
+          <button type="button" className="btn danger-fill" disabled={p.busy || (tree && typed !== name)} onClick={p.onConfirm}>{p.busy ? '正在删除…' : '删除'}</button>
         </>
       }
     >
@@ -177,7 +179,7 @@ export function DeleteDialog(p: { t: DeleteTarget; onCancel: () => void; onConfi
             : [['大小', size(p.t.bytes)] as [string, ReactNode]]),
         ]}
       />
-      <Note kind="bad">没有回收站，删除后找不回来。占用的空间过了宽限期由回收释放。</Note>
+      <Note kind="bad">没有回收站，删除后找不回来。{p.t.bytes !== 0 && '不再用的数据过了宽限期由回收删掉，空间那时才腾出来。'}</Note>
       {p.t.offline && (
         <span className="muted">{`其中 ${p.t.offline.fileCount.toLocaleString()} 个文件的数据只在离线的 ${p.t.offline.location} 上：现在就会从目录里消失，那里的数据等它上线后再清理。`}</span>
       )}
@@ -187,41 +189,45 @@ export function DeleteDialog(p: { t: DeleteTarget; onCancel: () => void; onConfi
 }
 
 /** 新建目录。rulesFrom：上级（或更上级）目录设了新文件规则时，新目录里新建的文件也按它打标签。 */
-export function MkdirDialog(p: { parent: string; siblings: string[]; rulesFrom?: string; onCancel: () => void; onCreate: (name: string) => void }) {
+export function MkdirDialog(p: { parent: string; siblings: string[]; rulesFrom?: string; busy?: boolean; error?: string; onCancel: () => void; onCreate: (name: string) => void }) {
   const [name, setName] = useState('')
-  const problem = name ? nameProblem(name, p.siblings) : null
+  const problem = name.trim() ? nameProblem(name, p.siblings) : null
   return (
     <Dialog
       title="新建目录"
+      error={p.error}
+      why={!name.trim() ? '先填目录名' : null}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={!name || !!problem} onClick={() => p.onCreate(name.trim())}>新建</button>
+          <button type="button" className="btn primary" disabled={p.busy || !name.trim() || !!problem} onClick={() => p.onCreate(name.trim())}>{p.busy ? '正在新建…' : '新建'}</button>
         </>
       }
     >
       <span className="muted">{`建在 ${p.parent} 里。`}</span>
-      <Field label="目录名" value={name} onChange={setName} hint={problem ?? undefined} />
+      <Field label="目录名" value={name} onChange={setName} error={problem} />
       {p.rulesFrom && <span className="muted">{`${p.rulesFrom} 设了新文件规则，在新目录里新建的文件也会按它自动加标签。`}</span>}
     </Dialog>
   )
 }
 
 /** 改名（同一目录里）。只改名字，不搬数据，标签和放置策略不变。 */
-export function RenameDialog(p: { name: string; kind: 'file' | 'dir'; siblings: string[]; onCancel: () => void; onSave: (name: string) => void }) {
+export function RenameDialog(p: { name: string; kind: 'file' | 'dir'; siblings: string[]; busy?: boolean; error?: string; onCancel: () => void; onSave: (name: string) => void }) {
   const [name, setName] = useState(p.name)
   const problem = nameProblem(name, p.siblings, p.name)
   return (
     <Dialog
       title={`改名“${p.name}”`}
+      error={p.error}
+      why={name.trim() === p.name ? '名字还没有改' : null}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={!!problem || name.trim() === p.name} onClick={() => p.onSave(name.trim())}>保存</button>
+          <button type="button" className="btn primary" disabled={p.busy || !!problem || name.trim() === p.name} onClick={() => p.onSave(name.trim())}>{p.busy ? '正在保存…' : '保存'}</button>
         </>
       }
     >
-      <Field label="新名字" value={name} onChange={setName} hint={problem ?? undefined} />
+      <Field label="新名字" value={name} onChange={setName} error={problem} />
       <span className="muted">{`只改名字，不搬数据；${p.kind === 'dir' ? '里面文件的' : ''}标签和放置策略都不变。`}</span>
     </Dialog>
   )
@@ -238,6 +244,8 @@ export function MoveDialog(p: {
   picker: MovePicker
   /** 目标目录里已有同名的（移动时服务端拒绝后告诉用户）。 */
   conflict?: boolean
+  busy?: boolean
+  error?: string
   onOpen: (dir: string) => void
   onUp: () => void
   onCancel: () => void
@@ -251,10 +259,11 @@ export function MoveDialog(p: {
   return (
     <Dialog
       title={`移动“${name}”`}
+      error={p.error}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={!!problem} onClick={p.onMove}>{`移到 ${here}`}</button>
+          <button type="button" className="btn primary" disabled={p.busy || !!problem} onClick={p.onMove}>{p.busy ? '正在移动…' : `移到 ${here}`}</button>
         </>
       }
     >
@@ -262,14 +271,14 @@ export function MoveDialog(p: {
       <div className="picker">
         <div className="picker-head">
           <span className="mono">{here}</span>
-          <button type="button" className="btn small" onClick={p.onUp} disabled={p.picker.path.length === 0}>上一级</button>
+          <button type="button" className="btn small" onClick={p.onUp} disabled={p.busy || p.picker.path.length === 0}>上一级</button>
         </div>
         <ul aria-label={`${here} 里的目录`}>
           {p.picker.dirs.length === 0 && <li className="muted">没有子目录</li>}
           {p.picker.dirs.map((d) => (
             <li key={d}>
               <span className="mono">{d}</span>
-              <button type="button" className="btn small" aria-label={`打开 ${d}`} onClick={() => p.onOpen(d)}>打开</button>
+              <button type="button" className="btn small" aria-label={`打开 ${d}`} disabled={p.busy} onClick={() => p.onOpen(d)}>打开</button>
             </li>
           ))}
         </ul>

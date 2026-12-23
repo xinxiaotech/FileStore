@@ -32,6 +32,10 @@ export interface PolicyViewProps {
   previewLoading?: boolean
   /** 点了就要做的改动（调整顺序、删除）：先显示预览，确认后才保存；没有就不显示。 */
   pending?: PendingChange
+  /** 上次没有保存成的原因，写在那一处的按钮上面；填的都还在。 */
+  failed?: { at: 'draft' | 'requirement' | 'pending'; text: string }
+  /** 正在保存：整页先不能改，也不能取消或换去编辑别的；没有保存成的原因要写回同一处。 */
+  saving?: boolean
   onConfirmPending?: () => void
   onCancelPending?: () => void
   onDraft: (d: BindingDraft) => void
@@ -159,7 +163,7 @@ export function PolicyView(p: PolicyViewProps) {
     </div>
   )
   return (
-    <div className="fs">
+    <fieldset className="fs plain" disabled={p.saving}>
       <PageHead title="放置策略" lead="决定数据放在哪些存储位置、读写时怎样用缓存。给文件打标签，再把标签绑定到策略；没有绑定管到的部分用文件系统级设置。">
         <button type="button" className="btn primary" onClick={p.onNewBinding}>新建绑定</button>
       </PageHead>
@@ -170,7 +174,7 @@ export function PolicyView(p: PolicyViewProps) {
               ? <Note kind="info">五个部分分别决定：每一部分用排在最前面、命中并且设置了它的那条绑定；都没有就用文件系统级设置。“—”表示这条绑定不管这一部分。</Note>
               : <Note kind="info">按文件标签给文件绑定策略还没有实现：现在所有文件都用下面的文件系统级设置。</Note>}
             <div className="table-wrap">
-              <table style={{ minWidth: 860 }}>
+              <table className="narrow" style={{ minWidth: 860 }}>
                 <thead>
                   <tr>
                     <th>顺序</th><th>文件标签</th>
@@ -188,9 +192,9 @@ export function PolicyView(p: PolicyViewProps) {
                           <button type="button" className="btn small" aria-label={`第 ${i + 1} 条下移`} disabled={i === bindings.length - 1} onClick={() => p.onMove(r.id, 1)}>↓</button>
                         </div>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>{tagsText(r.condition)}</td>
-                      {PARTS.map((x) => <td key={x.key} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
-                      <td>
+                      <td data-label="文件标签" style={{ whiteSpace: 'nowrap' }}>{tagsText(r.condition)}</td>
+                      {PARTS.map((x) => <td key={x.key} data-label={x.label} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
+                      <td data-label="命中的文件">
                         <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
                           {r.fileCount.toLocaleString()}
                           {r.placement === undefined ? <Pending state="未实现">预期位置是否达成</Pending> : <PlacementState s={r.placement} files={r.fileCount} />}
@@ -203,12 +207,14 @@ export function PolicyView(p: PolicyViewProps) {
                     <td style={{ whiteSpace: 'nowrap' }}><b>最后</b></td>
                     <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
                     {PARTS.map((x) => (
-                      <td key={x.key} style={p.fsLevel.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
-                        {p.fsLevel.parts[x.key] ?? todo}
-                        {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
+                      <td key={x.key} data-label={x.label} style={p.fsLevel.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
+                        <div>
+                          {p.fsLevel.parts[x.key] ?? todo}
+                          {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
+                        </div>
                       </td>
                     ))}
-                    <td style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.fsLevel.filesAgo && <><br />{`文件数是 ${p.fsLevel.filesAgo}数的`}</>}</div></> : todo}</td>
+                    <td data-label="命中的文件" style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <div>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.fsLevel.filesAgo && <><br />{`文件数是 ${p.fsLevel.filesAgo}数的`}</>}</div></div> : todo}</td>
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
@@ -235,10 +241,11 @@ export function PolicyView(p: PolicyViewProps) {
           <Card title={`确认：${p.pending.title}`}>
             <div className="stack">
               {p.pending.error ? <Note kind="bad">{p.pending.error}</Note> : <PreviewBlock preview={p.pending.preview} />}
+              {p.failed?.at === 'pending' && <Note kind="bad">{p.failed.text}</Note>}
               <div className="row">
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancelPending}>取消</button>
-                <button type="button" className="btn primary" disabled={!p.pending.preview || !!p.pending.error} onClick={p.onConfirmPending}>确认</button>
+                <button type="button" className="btn primary" disabled={!p.pending.preview || !!p.pending.error} onClick={p.onConfirmPending}>{p.saving ? '正在保存…' : '确认'}</button>
               </div>
             </div>
           </Card>
@@ -249,7 +256,7 @@ export function PolicyView(p: PolicyViewProps) {
             title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
           >
             <div className="stack">
-              {!fs && <TagsField label="文件标签条件" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
+              {!fs && <TagsField label="文件标签条件" kind="file" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
                 <PartSwitch offText={offText('placement')} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
                   <Select label="用哪个副本要求" value={d.placement} options={d.placement ? options : [{ value: '', label: '选一个副本要求' }, ...options]} onChange={pick('placement')} />
@@ -301,12 +308,13 @@ export function PolicyView(p: PolicyViewProps) {
               )}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               {(p.preview || p.previewLoading) && <PreviewBlock preview={p.preview} />}
+              {p.failed?.at === 'draft' && <Note kind="bad">{p.failed.text}</Note>}
 
               <div className="row">
                 {p.onDelete && !fs && <button type="button" className="btn danger" onClick={p.onDelete}>删除这条绑定</button>}
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-                <button type="button" className="btn primary" disabled={p.previewLoading || p.draftNotes?.some((x) => x.kind === 'bad')} title={p.previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={p.onSave}>保存</button>
+                <button type="button" className="btn primary" disabled={p.previewLoading || p.draftNotes?.some((x) => x.kind === 'bad')} title={p.previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={p.onSave}>{p.saving ? '正在保存…' : '保存'}</button>
               </div>
             </div>
           </Card>
@@ -323,7 +331,7 @@ export function PolicyView(p: PolicyViewProps) {
             <Note kind="info">副本要求描述在哪些存储位置各放一份。预期位置、读缓存、写缓存都从这里选。</Note>
             {requirements.map((x) => (
               <div key={x.name} data-requirement={x.name} className={'row' + (x.name === p.focusRequirement ? ' focused' : '')} style={{ padding: '12px 0', borderBottom: '1px solid var(--line-soft)', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 16 }}>
-                <div style={{ flex: '0 0 96px' }}>
+                <div style={{ flex: '0 0 clamp(96px, 22%, 200px)', overflowWrap: 'anywhere' }}>
                   <div className="row-title">{x.name}</div>
                   <span className="muted">{x.usedBy.length ? x.usedBy.map((u) => <div key={u}>{u}</div>) : '没有用到'}</span>
                 </div>
@@ -331,7 +339,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor saving={p.saving} failed={p.failed?.at === 'requirement' ? p.failed.text : undefined} d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
           </div>
         </Card>
         )}
@@ -351,7 +359,7 @@ export function PolicyView(p: PolicyViewProps) {
           </div>
         </Card>
       </div>
-    </div>
+    </fieldset>
   )
 }
 
@@ -410,7 +418,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
+function ReplicaRequirementEditor({ saving, failed, d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { saving?: boolean; failed?: string; d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
   const box = useRef<HTMLDivElement>(null)
   // 从上面的下拉框跳过来的：滚到编辑器这里。
@@ -433,12 +441,13 @@ function ReplicaRequirementEditor({ d, fillsIn, notes, preview, previewLoading, 
       <Note kind="info">“存几份”选“全部”是符合的每个存储位置各一份。“放在哪些存储位置”按标签时填存储位置标签（键=值），几个用逗号分隔、全部符合才算；点名时从列表里勾选，之后改名不受影响。只看标签和点名，不看在线状态和可用空间：拔掉一块盘不会让预期变化、引起来回搬数据。“这个标签相同的至多一份”里，没有这个标签的存储位置各自算一组；同一块物理盘上的多个存储位置要打上相同的标签。</Note>
       {notes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
       {(preview || previewLoading) && <PreviewBlock preview={preview} />}
+      {failed && <Note kind="bad">{failed}</Note>}
       <div className="row">
         <button type="button" className="btn" onClick={() => onChange({ ...d, clauses: [...d.clauses, { n: 1, selector: '', spreadBy: '', matched: [] }] })}>＋ 添加一个条目</button>
         {onDelete && <button type="button" className="btn danger" disabled={d.usedBy.length > 0} onClick={onDelete}>删除这个副本要求</button>}
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" onClick={onCancel}>取消</button>
-        <button type="button" className="btn primary" disabled={previewLoading || notes?.some((x) => x.kind === 'bad')} title={previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={onSave}>保存</button>
+        <button type="button" className="btn primary" disabled={previewLoading || notes?.some((x) => x.kind === 'bad')} title={previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={onSave}>{saving ? '正在保存…' : '保存'}</button>
       </div>
       {onDelete && d.usedBy.length > 0 && <span className="muted">{`还在用：${d.usedBy.join('、')}。改掉这些引用后才能删除。`}</span>}
     </div>

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { errorText, failText, NoAnswer } from '../api'
+import { accessOf, switchWebdav } from '../api/access'
 import { browse, forget, getMounts, makeServerDir, mount, remount, setAutoMount, unmount, type ServerDir } from '../api/mounts'
 import { useApp } from '../app'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import { useLoad } from '../hooks'
 import type { DirEntry, MountForm, MountsData } from '../model/mounts'
 import { MountsView, NewMountDirDialog, UnmountDialog } from '../views/MountsView'
@@ -13,6 +15,7 @@ const join = (dir: string, name: string) => (dir.endsWith('/') ? dir + name : `$
 
 /** 失败的提示。服务端给的原因里通常已经写了路径，有的还写了“挂载 … 失败”，不再重复。 */
 function failed(what: string, e: unknown): string {
+  if (e instanceof NoAnswer) return e.message
   const text = errorText(e)
   return text.includes('失败') ? text : `${what}失败：${text}`
 }
@@ -20,13 +23,16 @@ function failed(what: string, e: unknown): string {
 /** df 的口径后端还没有，表单里不给这一项。 */
 const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false, freshContents: false, autoMount: false }
 
-type DialogState = { kind: 'unmount'; mountpoint: string; autoMount: boolean; busy: boolean } | { kind: 'mkdir' }
+type DialogState = { kind: 'unmount'; mountpoint: string; autoMount: boolean } | { kind: 'mkdir' }
 
 export function MountsPage() {
   const { status, notify, reload: reloadApp } = useApp()
   const info = useLoad(getMounts, [], 5000)
   const [form, setForm] = useState(EMPTY_FORM)
   const [busy, setBusy] = useState(false)
+  /** 上次没有挂上的原因，留在表单里；改了表单就去掉。 */
+  const [mountError, setMountError] = useState<string>()
+  const [webdav, setWebdav] = useState<{ busy?: boolean; error?: string }>({})
   const [dialog, setDialog] = useState<DialogState>()
 
   // 选挂载点：服务端列出目录。dir 是读到的最近一个目录；读不了别的目录时它不变，另给出原因。
@@ -73,12 +79,17 @@ export function MountsPage() {
     if (canBrowse) load()
   }, [canBrowse, load])
 
-  const closeDialog = useCallback(() => setDialog(undefined), [])
+  const sent = useSubmit(info.reload)
+  const { reset } = sent
+  const closeDialog = useCallback(() => {
+    reset()
+    setDialog(undefined)
+  }, [reset])
 
   if (!d) {
     return (
       <div className="fs">
-        <PageHead title="挂载" lead="" />
+        <PageHead title="访问方式" lead="" />
         {info.error ? <LoadFailed what="挂载列表" error={info.error} onRetry={info.reload} /> : <Loading what="挂载列表" />}
       </div>
     )
@@ -107,7 +118,7 @@ export function MountsPage() {
     host: d.host || status.host || '运行服务的机器',
     platform: d.platform,
     unavailable: !d.supported ? 'unsupported' : !d.allowed ? 'forbidden' : undefined,
-    webdav: status.webdav ? `${location.origin}/dav/` : null,
+    access: accessOf(status, location, d.allowed),
     mounts: d.mounts,
     configFile: d.configFile,
     configError: d.configError,
@@ -135,6 +146,7 @@ export function MountsPage() {
     const sub = form.subtree.trim()
     const subtree = !sub ? '/' : sub.startsWith('/') ? sub : `/${sub}`
     setBusy(true)
+    setMountError(undefined)
     const autoMount = form.autoMount && !d.configError
     mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows, freshContents: form.freshContents && data.platform === 'linux', autoMount })
       .then(
@@ -143,36 +155,42 @@ export function MountsPage() {
           setForm((f) => ({ ...f, mountpoint: '' }))
           refresh()
         },
-        (e: unknown) => notify('bad', failed('挂载', e)),
+        (e: unknown) => setMountError(failed('挂载', e)),
       )
       .finally(() => setBusy(false))
   }
 
+  const doWebdav = (on: boolean) => {
+    setWebdav({ busy: true })
+    switchWebdav(on).then(
+      (r) => {
+        // 等状态重读完再说做完了：在那之前按钮还是原来的字。
+        reloadApp()
+        setWebdav({ error: r.notRecorded ? `已经关闭，但没能记下来，重启服务后可能又会打开：${r.notRecorded}` : undefined })
+        notify('ok', on ? `WebDAV 已打开：${location.origin}/dav/` : 'WebDAV 已关闭：新的请求不再接受，正在传的会传完。')
+      },
+      (e: unknown) => setWebdav({ error: failText(on ? '没有打开' : '没有关闭', e) }),
+    )
+  }
+
   const doUnmount = (mountpoint: string, autoMount: boolean) => {
-    setDialog({ kind: 'unmount', mountpoint, autoMount, busy: true })
-    unmount(mountpoint)
-      .then(
-        () => {
-          notify('ok', `已卸载 ${mountpoint}${autoMount ? '，它的自动挂载记录一起去掉了' : ''}`)
-          refresh()
-        },
-        (e: unknown) => notify('bad', failed('卸载', e)),
-      )
-      .finally(closeDialog)
+    if (sent.sending.current) return
+    sent.submit(unmount(mountpoint), '没有卸载', (_, shown) => {
+      if (shown) closeDialog()
+      notify('ok', `已卸载 ${mountpoint}${autoMount ? '，它的自动挂载记录一起去掉了' : ''}`)
+      refresh()
+    })
   }
 
   const doMkdir = (name: string) => {
-    if (!dir) return
+    if (!dir || sent.sending.current) return
     const parent = dir.path
-    closeDialog()
-    makeServerDir(parent, name).then(
-      () => {
-        // 刚建的目录是空的，直接选中它。
-        setEmptiness((m) => ({ ...m, [join(parent, name)]: true }))
-        open(parent, name)
-      },
-      (e: unknown) => notify('bad', `在 ${parent} 里新建目录“${name}”失败：${errorText(e)}`),
-    )
+    sent.submit(makeServerDir(parent, name), '没有新建', (_, shown) => {
+      if (shown) closeDialog()
+      // 刚建的目录是空的，直接选中它。
+      setEmptiness((m) => ({ ...m, [join(parent, name)]: true }))
+      open(parent, name)
+    })
   }
 
   /** 对列表里的一条做一件事（重新挂载、清除记录、勾选或取消自动挂载）；不论成败都重读列表，它的状态可能已经变了。 */
@@ -193,9 +211,16 @@ export function MountsPage() {
       <MountsView
         data={data}
         busy={busy}
-        onForm={setForm}
+        error={mountError}
+        webdavBusy={webdav.busy}
+        webdavError={webdav.error}
+        onWebdav={doWebdav}
+        onForm={(f) => {
+          setMountError(undefined)
+          setForm(f)
+        }}
         onMount={doMount}
-        onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, autoMount: d.mounts.some((m) => m.mountpoint === mountpoint && m.autoMount), busy: false })}
+        onUnmount={(mountpoint) => setDialog({ kind: 'unmount', mountpoint, autoMount: d.mounts.some((m) => m.mountpoint === mountpoint && m.autoMount)})}
         onRemount={(mountpoint) => act(mountpoint, '重新挂载', remount, `已重新挂载 ${mountpoint}`)}
         onForget={(mountpoint) => act(mountpoint, '清除记录', forget, `已清除 ${mountpoint} 的记录`)}
         onAutoMount={(mountpoint, on) =>
@@ -215,12 +240,12 @@ export function MountsPage() {
       />
       {dialog?.kind === 'unmount' && (
         <Overlay onClose={closeDialog}>
-          <UnmountDialog mountpoint={dialog.mountpoint} host={data.host} autoMount={dialog.autoMount} busy={dialog.busy} onCancel={closeDialog} onConfirm={() => doUnmount(dialog.mountpoint, dialog.autoMount)} />
+          <UnmountDialog mountpoint={dialog.mountpoint} host={data.host} autoMount={dialog.autoMount} busy={sent.busy} error={sent.error} onCancel={closeDialog} onConfirm={() => doUnmount(dialog.mountpoint, dialog.autoMount)} />
         </Overlay>
       )}
       {dialog?.kind === 'mkdir' && dir && (
         <Overlay onClose={closeDialog}>
-          <NewMountDirDialog host={data.host} parent={dir.path} siblings={dir.dirs} onCancel={closeDialog} onCreate={doMkdir} />
+          <NewMountDirDialog host={data.host} parent={dir.path} siblings={dir.dirs} busy={sent.busy} error={sent.error} onCancel={closeDialog} onCreate={doMkdir} />
         </Overlay>
       )}
     </>

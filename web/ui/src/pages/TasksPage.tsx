@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorText } from '../api'
+import { failText } from '../api'
 import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, liftRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { getWaiting } from '../api/waiting'
 import { useApp } from '../app'
+import { DeleteNow } from '../components/DeleteNow'
 import { DropWaiting } from '../components/DropWaiting'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
 import { useLoad } from '../hooks'
-import { checkEveryText, type CheckEvery } from '../model/location'
+import { checkEveryText, type CheckEvery, type LocationInfo } from '../model/location'
+import type { PendingDeleteAt } from '../model/pendingDelete'
 import { summarize, type MaintainAction, type PeriodicCheckInfo, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import type { WaitingAt } from '../model/waiting'
 import { navigate } from '../route'
@@ -131,6 +133,10 @@ function useTasks(onData: (list: TaskList) => void): { data?: TaskList; reload: 
   return { data, reload }
 }
 
+/** 各存储位置上等着删除的旧数据，任务页的表用。 */
+const pendingDeletes = (locations: LocationInfo[]): PendingDeleteAt[] =>
+  locations.flatMap((l) => (l.pendingDelete ? [{ ...l.pendingDelete, locationId: l.id, location: l.name, offline: l.observed === 'offline' }] : []))
+
 export function TasksPage() {
   const app = useApp()
   const events = useLoad(getEvents, [], 5000)
@@ -138,6 +144,8 @@ export function TasksPage() {
   const periodic = useLoad(getPeriodic, [], 15000)
   const waiting = useLoad(getWaiting, [], 10_000)
   const [dropping, setDropping] = useState<WaitingAt>()
+  // 点“现在就全部删”时列着的：几份，最晚什么时候到期。之后才等着删的不在里面。
+  const [deletingNow, setDeletingNow] = useState<{ count: number; until: number }>()
   // 设置一种任务限速的对话框：开着时是哪种任务和它的状态。
   const [limitEdit, setLimitEdit] = useState<{ task: MaintainTask; name: string; busy?: boolean; error?: string } | null>(null)
   // 设置文件系统级定期检查周期的对话框：开着时是它的状态。
@@ -155,7 +163,7 @@ export function TasksPage() {
         app.reload()
         events.reload()
       },
-      (e: unknown) => setLifting({ error: `没能解除：${errorText(e)}` }),
+      (e: unknown) => setLifting({ error: failText('没能解除', e) }),
     )
   }
   // 开始任务的请求发出去、还没出现在列表里的那一小会儿，按钮也不能再点。
@@ -206,7 +214,9 @@ export function TasksPage() {
     quarantineTotal: quarantine.data?.total,
     waiting: waiting.data?.locations,
     unread: waiting.data?.unread,
-    // 检查做完就修复；给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
+    pendingDeletes: pendingDeletes(app.locations),
+    graceMs: app.status.gcGrace,
+    // 检查做完就修复；给不出受影响的文件。加速模式、孤儿检查都还没有，不给，视图标“未实现”。
     periodic: periodic.data && withRound(periodic.data, list?.running.find((t) => t.task === 'periodic-check')),
     check: list && {
       good: last?.good ?? 0,
@@ -231,7 +241,7 @@ export function TasksPage() {
           if (note) app.notify('ok', note)
           tasks.reload()
         },
-        (e: unknown) => app.notify('bad', `没能开始${TASKS[task].name}：${errorText(e)}`),
+        (e: unknown) => app.notify('bad', failText(`没能开始${TASKS[task].name}`, e)),
       )
       .finally(() => setStarting((s) => s.filter((a) => a !== what)))
   }
@@ -239,7 +249,6 @@ export function TasksPage() {
   const onMaintain = (what: MaintainAction) => {
     const task = TASK_OF[what]
     if (task) return start(what, task)
-    if (what === 'shorten-grace') return notImplemented('用更短的宽限期回收', { reason: '网页接口现在只能按设定的宽限期回收。' })
     notImplemented('孤儿与一致性检查')
   }
 
@@ -255,7 +264,7 @@ export function TasksPage() {
           setDeleting(null)
           app.notify('ok', `已删除 ${r.deleted.toLocaleString()} 份被隔离的副本${r.files > 0 ? `：${r.files.toLocaleString()} 个文件（${size(r.bytes)}）交给待删除，过了宽限期删掉` : ''}${r.deleted > r.files ? `${r.files > 0 ? '；' : '：'}${(r.deleted - r.files).toLocaleString()} 份丢失的副本只删了记录` : ''}。${r.kept > 0 ? `${r.kept.toLocaleString()} 份没有删：它们的 object 已经没有别的好副本，这一份是最后的指望。` : ''}`)
         },
-        (e: unknown) => setDeleting({ which, error: `删除失败：${errorText(e)}` }),
+        (e: unknown) => setDeleting({ which, error: failText('删除失败', e) }),
       )
       .finally(() => {
         quarantine.reload()
@@ -278,7 +287,7 @@ export function TasksPage() {
           if (note) app.notify('ok', note)
           tasks.reload()
         },
-        (e: unknown) => app.notify('bad', `没能照常修复 ${location}：${errorText(e)}`),
+        (e: unknown) => app.notify('bad', failText(`没能照常修复 ${location}`, e)),
       )
       .finally(() => resuming.current.delete(location))
   }
@@ -292,7 +301,7 @@ export function TasksPage() {
         periodic.reload()
         tasks.reload()
       },
-      (e: unknown) => setPeriodicEdit({ error: `保存没有成功：${errorText(e)}` }),
+      (e: unknown) => setPeriodicEdit({ error: failText('保存没有成功', e) }),
     )
   }
 
@@ -303,7 +312,7 @@ export function TasksPage() {
       return
     }
     const failed = (what: string) => (e: unknown) => {
-      app.notify('bad', `${what}失败：${errorText(e)}`)
+      app.notify('bad', failText(`${what}失败`, e))
       tasks.reload()
     }
     if (action === 'pause') {
@@ -316,7 +325,7 @@ export function TasksPage() {
   const onPauseAll = () => {
     const running = list?.running ?? []
     const pause = !(running.length > 0 && running.every((t) => t.paused))
-    pauseAllTasks(pause).then(tasks.reload, (e: unknown) => app.notify('bad', `${pause ? '全部暂停' : '全部继续'}失败：${errorText(e)}`))
+    pauseAllTasks(pause).then(tasks.reload, (e: unknown) => app.notify('bad', failText(`${pause ? '全部暂停' : '全部继续'}失败`, e)))
   }
 
   const saveLimit = (bytesPerSec: number | null) => {
@@ -329,7 +338,7 @@ export function TasksPage() {
         app.notify('ok', bytesPerSec == null ? `${name}不再限速。` : `${name}限速每秒 ${size(bytesPerSec)}，以后的${name}也按它。`)
         tasks.reload()
       },
-      (e: unknown) => setLimitEdit({ task, name, error: `保存没有成功：${errorText(e)}` }),
+      (e: unknown) => setLimitEdit({ task, name, error: failText('保存没有成功', e) }),
     )
   }
 
@@ -344,6 +353,10 @@ export function TasksPage() {
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}
       onDropWaiting={setDropping}
+      onDeleteNow={() => {
+        const online = data.pendingDeletes.filter((p) => !p.offline)
+        setDeletingNow({ count: online.reduce((n, p) => n + p.count, 0), until: Math.max(...online.map((p) => p.lastDueAt)) })
+      }}
       onResumeRepair={onResumeRepair}
       onLiftHold={() => setLifting({})}
       // 下面这些操作对应的区块现在都标着“未实现”或“待决定”，按钮出不来；留着是为了后端有了之后只改这里。
@@ -352,6 +365,7 @@ export function TasksPage() {
       onOpenFile={(path) => navigate('file', path.split('/').filter(Boolean))}
       onSetPeriodic={() => setPeriodicEdit({})}
     />
+    {deletingNow && <DeleteNow {...deletingNow} onClose={() => setDeletingNow(undefined)} onStarted={tasks.reload} />}
     {dropping && (
       <DropWaiting
         w={dropping}

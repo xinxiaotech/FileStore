@@ -3,7 +3,7 @@ import { size } from '../format'
 import { defaultConfig, type DriverInfo, type DriverSetting } from '../model/driver'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo, type Uncounted } from '../model/location'
 import { losesData, type LocationPreview, type PreviewState } from '../model/locationPreview'
-import type { Tag } from '../model/tag'
+import { tagsProblem, type Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
 import { PreviewPanel } from './PreviewPanel'
 import { TagsField } from './TagsField'
@@ -40,6 +40,8 @@ export function TakeOfflineDialog(p: {
   /** 还没有数完、或者没有数出来：l 里的数是旧的，不显示。下线随时可以撤回，所以可以不等。 */
   uncounted?: Uncounted
   onRecount?: () => void
+  busy?: boolean
+  error?: string
   onCancel: () => void
   onConfirm: () => void
 }) {
@@ -50,11 +52,13 @@ export function TakeOfflineDialog(p: {
   return (
     <Dialog
       title={`下线“${p.l.name}”前的检查`}
+      error={p.error && `没有下线：${p.error}`}
+      why={risky && ok !== ask ? '先勾选上面那一条' : null}
       tag={p.uncounted ? (p.uncounted.at === 'counting' ? <Chip kind="info">正在统计</Chip> : <Chip kind="warn">没有数出来</Chip>) : risky ? <Chip kind="bad">可能不可读</Chip> : <Chip kind="ok">可以放心下线</Chip>}
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className={risky ? 'btn danger-fill' : 'btn primary'} disabled={risky && ok !== ask} onClick={p.onConfirm}>下线</button>
+          <button type="button" className={risky ? 'btn danger-fill' : 'btn primary'} disabled={p.busy || (risky && ok !== ask)} onClick={p.onConfirm}>{p.busy ? '正在下线…' : '下线'}</button>
         </>
       }
     >
@@ -194,15 +198,20 @@ function LocationTagTips() {
 /** 存储位置标签：LocationInfo 里是键到值的表，编辑时按行。 */
 const tagRows = (tags: Record<string, string>): Tag[] => Object.entries(tags).map(([key, value]) => ({ key, value }))
 
-/** 改存储位置的名字。busy：正在保存；error：上一次保存没成功的原因。 */
-export function RenameLocationDialog(p: { l: LocationInfo; busy?: boolean; error?: string; onCancel: () => void; onSave: (name: string) => void }) {
+/** 名称已经有别的存储位置用了。 */
+const takenProblem = (name: string, taken?: string[]) => (taken?.includes(name.trim()) ? `已有名为“${name.trim()}”的存储位置，换一个名称` : null)
+
+/** 改存储位置的名字。taken：别的存储位置的名字；busy：正在保存；error：上一次保存没成功的原因。 */
+export function RenameLocationDialog(p: { l: LocationInfo; taken?: string[]; busy?: boolean; error?: string; onCancel: () => void; onSave: (name: string) => void }) {
   const [name, setName] = useState(p.l.name)
+  const problem = takenProblem(name, p.taken)
   return (
     <Dialog
       title={`改名“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!name.trim() || name.trim() === p.l.name || p.busy} onClick={() => p.onSave(name.trim())}>保存</button></>}
+      why={!name.trim() ? '先填名称' : name.trim() === p.l.name ? '名称还没有改' : null}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!name.trim() || name.trim() === p.l.name || !!problem || p.busy} onClick={() => p.onSave(name.trim())}>保存</button></>}
     >
-      <Field label="名称" value={name} onChange={setName} />
+      <Field label="名称" value={name} onChange={setName} error={problem} />
       <Failed error={p.error} />
     </Dialog>
   )
@@ -225,13 +234,15 @@ export function EditLocationTagsDialog(p: Omit<PreviewProps, 'preview'> & {
 }) {
   const [tags, setTags] = useState(tagRows(p.l.tags))
   const plan = p.preview?.at === 'ready' ? p.preview.preview : null
+  const problem = tagsProblem(tags, 'location')
   const moving = plan != null && plan.copy.count + plan.reclaim.count > 0
   return (
     <Dialog
       title={`编辑“${p.l.name}”的标签`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.unchanged || p.preview?.at === 'computing' || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
+      why={problem ? '有标签写得不对，见上面' : p.unchanged ? '标签还没有改' : p.preview?.at === 'computing' ? '正在算要搬多少数据' : null}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!!problem || p.unchanged || p.preview?.at === 'computing' || p.busy} onClick={() => p.onSave(tags)}>{moving ? '保存并搬动数据' : '保存'}</button></>}
     >
-      <TagsField label="存储位置标签" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
+      <TagsField label="存储位置标签" kind="location" tags={tags} onChange={(v) => { setTags(v); p.onTags?.(v) }} />
       <Failed error={p.error} />
       {p.preview ? <PreviewPanel state={p.preview} kind="tags" onAgain={p.onAgain} onStop={p.onStop} /> : <span className="muted">放置策略按标签挑存储位置：改了标签，已有的数据可能要搬，保存之前会先说明。</span>}
       <LocationTagTips />
@@ -345,6 +356,8 @@ export function NameTagsDialog(p: {
   suggestedName: string
   suggestedTags: Tag[]
   firstData?: boolean
+  /** 已经有的存储位置的名字。 */
+  taken?: string[]
   busy?: boolean
   error?: string
   onCancel: () => void
@@ -353,14 +366,17 @@ export function NameTagsDialog(p: {
 }) {
   const [name, setName] = useState(p.suggestedName)
   const [tags, setTags] = useState(p.suggestedTags)
+  const nameProblem = takenProblem(name, p.taken)
+  const tagProblem = tagsProblem(tags, 'location')
   return (
     <Dialog
       title="添加存储位置"
-      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ name, tags })}>{p.busy ? '正在添加…' : p.firstData ? '添加并启用' : '添加'}</button></>}
+      why={!name.trim() ? '先填名称' : tagProblem ? '有标签写得不对，见上面' : null}
+      foot={<>{btnCancel('取消', p.onCancel)}{btnCancel('上一步', () => p.onBack({ name, tags }))}<button type="button" className="btn primary" disabled={p.busy || !name.trim() || !!nameProblem || !!tagProblem} onClick={() => p.onNext({ name, tags })}>{p.busy ? '正在添加…' : p.firstData ? '添加并启用' : '添加'}</button></>}
     >
       <AddSteps current={2} firstData={p.firstData} />
-      <Field label="名称" value={name} onChange={setName} />
-      <TagsField label="存储位置标签" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
+      <Field label="名称" value={name} onChange={setName} error={nameProblem} />
+      <TagsField label="存储位置标签" kind="location" tags={tags} onChange={setTags} hint="放置策略按标签挑存储位置。可以先不填，之后再改。" />
       <Failed error={p.error} />
       {!p.firstData && <span className="muted">添加之后先看启用会不会往这里复制已有的数据：没有要复制的就直接启用，有的话先告诉你要复制多少，由你决定。</span>}
       <LocationTagTips />
@@ -412,6 +428,8 @@ export function DrainDialog(p: PreviewProps & {
   policyError?: string | null
   allowFallback: boolean
   onFallback: (allow: boolean) => void
+  busy?: boolean
+  error?: string
   onOpenPolicy: () => void
   onCancel: () => void
   onConfirm: () => void
@@ -425,7 +443,8 @@ export function DrainDialog(p: PreviewProps & {
   return (
     <Dialog
       title={`排空“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.preview.at === 'computing' || p.policyLoading} onClick={p.onConfirm}>{partly ? '先搬能搬的' : '开始排空'}</button></>}
+      error={p.error && `没有排空：${p.error}`}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy || p.preview.at === 'computing' || p.policyLoading} onClick={p.onConfirm}>{partly ? '先搬能搬的' : '开始排空'}</button></>}
     >
       <span>
         {hasReplicas
@@ -468,7 +487,7 @@ const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录，没有�
  * 这里还有被隔离的副本（l.quarantinedCount）时照样能移除，先说明有几份：它们的记录随之丢掉，文件留在存储位置里。
  */
 /** 移除：移除时被隔离的副本的记录会丢掉，所以没有数完（uncounted）时不能移除，也不显示旧的数。 */
-export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; uncounted?: Uncounted; onRecount?: () => void; onCancel: () => void; onConfirm: () => void }) {
+export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; uncounted?: Uncounted; onRecount?: () => void; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('')
   const quarantined = p.uncounted ? 0 : (p.l.quarantinedCount ?? 0)
   // 打开之前看到的是没有副本，现数的却有：例如排空取消了，又写了数据。
@@ -478,7 +497,9 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
   return (
     <Dialog
       title={`移除“${p.l.name}”`}
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={typed !== p.l.name || p.uncounted != null || left > 0 || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
+      error={p.error && `没有移除：${p.error}`}
+      why={typed !== p.l.name ? '先输入名称' : null}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={p.busy || typed !== p.l.name || p.uncounted != null || left > 0 || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
     >
       <span className="muted">{`${p.uncounted || left > 0 ? '' : `“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。`}移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
       {p.uncounted && <UncountedNote u={p.uncounted} what="这里还有没有副本、等着回收的文件和被隔离的副本" onRecount={p.onRecount} />}
@@ -495,7 +516,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       )}
       {(p.pendingDeleteCount ?? 0) > 0 && (
         <Note kind="warn">
-          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 个已经不用的旧文件等着回收（过了宽限期才真正删除，一般几分钟）。回收完这里会自动更新，到时再移除。
+          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 个已经不用的旧文件等着回收（过了宽限期才真正删除，一般几分钟）。删完这里会自动更新，到时再移除；不想等，关掉这个对话框，在详情里点“现在就删…”。
         </Note>
       )}
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />

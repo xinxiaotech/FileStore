@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { daemonNoWebdav } from '../../fixtures/shell'
-import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
+import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDeleting, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, sameDisk, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
 import { ACTION_LABEL, type LocationInfo } from '../../model/location'
 import { waitingUsb } from '../../fixtures/waiting'
 import type { WaitingAt } from '../../model/waiting'
@@ -24,6 +24,8 @@ function LocationsStory({ locations, waiting, first, badges = { locations: 3, ta
         onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
         onOpenPolicy={() => setLast('到放置策略页')}
         waiting={waiting}
+        graceMs={5 * 60_000}
+        onDeleteNow={(l) => setLast(`现在就删：${l.name}`)}
         onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)}
       />
     </Framed>
@@ -55,6 +57,7 @@ export default {
     { id: 'loc-draining-unplaced', title: '排空中（预期位置放不下）', desc: '要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T：能搬的都搬走了，剩下的 1,870 份留在这里，保底份数不缺它们，不放到备用存储位置；进度下面说明原因和怎样让排空接着进行。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskUnplaced : l))} first={oldDisk.id} /> },
     { id: 'loc-draining-named', title: '排空中（设置点名了它）', desc: '第 3 条绑定的预期位置只点名了这块盘：剩下的副本没有别的地方可放，说明是哪个设置、改掉它排空才能完成，有去放置策略页的按钮，不让人以为只能强制移除。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskNamed : l))} first={oldDisk.id} /> },
     { id: 'loc-draining-waiting', title: '排空中（等别的存储位置上线）', desc: '别处的份数够了，但其中一份在离线的 WD-8T 上：它上线之前这里的 1,870 份先留着，进度里说在等哪个存储位置。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskWaiting : l))} first={oldDisk.id} /> },
+    { id: 'loc-drained-deleting', title: '排空完成，旧数据还没删', desc: '搬走的副本还在宽限期里，空间没有腾出来：写明多少、最早什么时候删，可以选现在就删；删完才能移除。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDeleting : l))} first={oldDisk.id} /> },
     { id: 'loc-drained', title: '排空完成', desc: '这里没有副本了：移除成为主要操作。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? oldDiskDrained : l))} first={oldDisk.id} /> },
     { id: 'loc-drained-named', title: '排空完成（还被点名）', desc: '这里没有副本了，但还有设置点名它，不能普通移除：先说要改掉哪些。', el: <LocationsStory locations={mixed.map((l) => (l.id === oldDisk.id ? { ...oldDiskDrained, namedBy: oldDiskNamed.namedBy } : l))} first={oldDisk.id} /> },
     { id: 'loc-fallback', title: '上面有备用副本', desc: '设置了备用存储位置 media=ssd，外置盘 WD-8T 离线这 3 天写入的第二份临时放在内置 SSD 上：详情里写出份数和大小，预期位置补上之后淘汰。没有备用副本的存储位置不显示这一项。', el: <LocationsStory locations={withFallback} first={ssdFallback.id} /> },
@@ -62,6 +65,9 @@ export default {
     { id: 'loc-check-off', title: '不定期检查', desc: '外置盘 Seagate-4T 自己设成不定期检查：详情里写明这里的冷数据坏了不会被发现。', el: <LocationsStory locations={mixed.map((l) => (l.id === seagate.id ? { ...l, checkEvery: 'off', checkEveryFrom: 'location', checkEverySetting: 'off' } : l))} first={seagate.id} /> },
     { id: 'loc-counted-ago', title: '份数和大小是几分钟前数的', desc: '副本很多时不是每次都重新数；旧得超过一分钟就说出来，不当成现在的。', el: <LocationsStory locations={healthy.map((l) => ({ ...l, countedAt: NOW - 3 * 60_000 }))} first={healthy[1].id} badges={{}} /> },
     { id: 'loc-healthy', title: '全部正常', desc: '没有任何需要处理的事。', el: <LocationsStory locations={healthy} first={healthy[1].id} badges={{}} /> },
+    { id: 'loc-same-disk', title: '几个存储位置在同一块盘上', desc: '各写自己存了多少；“其他占用”和“还剩”说的是整块盘，写明和谁在同一块盘上。驱动给不出剩余空间的照实说。', el: <LocationsStory locations={sameDisk} first={sameDisk[0].id} badges={{}} /> },
+    { id: 'loc-offline-old-numbers', title: '离线，带着离线之前的数', desc: '拔掉之前查到过还剩多少：离线之后不当成现在的，只写这里存了多少（记录里的，仍然准）和总共多大，不画“其他占用”。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, free: 5.1 * 1024 ** 4 } : l))} first={wd8t.id} /> },
+    { id: 'loc-other-use', title: '“其他占用”里有被隔离的副本', desc: '被隔离的副本不算这里存的，文件还占着地方：说明里写出有几份。', el: <LocationsStory locations={healthy.map((l) => (l.id === healthy[1].id ? { ...l, quarantinedCount: 12 } : l))} first={healthy[1].id} badges={{}} /> },
     { id: 'loc-readonly', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
     { id: 'loc-empty', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   ],

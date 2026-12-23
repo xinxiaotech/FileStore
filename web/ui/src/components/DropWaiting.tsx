@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ApiError, errorText } from '../api'
+import { ApiError, failText } from '../api'
 import { startedHere } from '../api/tasks'
 import { dropWaiting, getWaiting } from '../api/waiting'
 import { useApp } from '../app'
@@ -28,7 +28,7 @@ export function DropWaiting({ w: first, onClose, onStarted, onForceRemove }: { w
           setW(now)
           setError('这期间等着的副本变了，什么都没有删。上面已经换成现在的，请重新看过再决定。')
         } else setError('这期间情况变了，什么都没有删：现在没有在等它的副本。')
-      } else setError(`没能开始：${errorText(e)}`)
+      } else setError(failText('没能开始', e))
       setBusy(false)
     }
   }

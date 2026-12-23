@@ -11,6 +11,7 @@ export default {
   stories: [
     { id: 'dlg-rename', title: '存储位置改名', desc: '没改或为空时不能保存。', bare: true, el: <RenameLocationDialog l={wd8t} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-rename-failed', title: '存储位置改名：没有成功', desc: '保存失败时对话框不关，原因写在里面，填的东西还在；添加存储位置和编辑标签也一样。', bare: true, el: <RenameLocationDialog l={wd8t} error={`已有名为“${seagate.name}”的存储位置，换一个名字。`} onCancel={noop} onSave={noop} /> },
+    { id: 'dlg-rename-taken', title: '存储位置改名：名称已经有了', desc: '边填边在那一栏下面说明。', bare: true, el: <RenameLocationDialog l={wd8t} taken={[wd8t.name]} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-edit-tags', title: '编辑存储位置标签', desc: '逐行写键和值。停下打字后预览，会搬数据时先说清楚，保存即开始搬。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={ready(tagsMove)} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-edit-tags-unchanged', title: '编辑存储位置标签：还没有改', desc: '没有可保存的。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={null} unchanged onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-edit-tags-nothing', title: '编辑存储位置标签：不用搬数据', desc: '一句话说完。', bare: true, el: <EditLocationTagsDialog l={healthy[2]} preview={ready(previewNothing)} onAgain={noop} onStop={noop} onCancel={noop} onSave={noop} /> },

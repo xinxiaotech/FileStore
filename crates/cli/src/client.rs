@@ -112,7 +112,7 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
         Command::Maintain(
             c @ (MaintainCommand::Check { wait }
             | MaintainCommand::Reconcile { wait }
-            | MaintainCommand::Reclaim { wait }
+            | MaintainCommand::Reclaim { wait, .. }
             | MaintainCommand::Compact { wait }),
         ) => {
             let name = match c {
@@ -122,6 +122,19 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
                 _ => "reclaim",
             };
             let mut v = vec!["maintain".to_string(), name.into()];
+            if let MaintainCommand::Reclaim {
+                now,
+                location,
+                yes,
+                until,
+                ..
+            } = c
+            {
+                v.extend(now.then(|| "--now".into()));
+                v.extend(yes.then(|| "--yes".into()));
+                v.extend(until.iter().map(|t| format!("--until={t}")));
+                v.extend(location.iter().map(|l| format!("--location={l}")));
+            }
             if wait.no_wait {
                 v.push("--no-wait".into());
             }
