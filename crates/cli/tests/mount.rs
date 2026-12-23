@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")] // 真实挂载测试只在 Linux 上跑；macOS 的 macFUSE 需要手动批准内核扩展。
 //! 真实挂载：需要 /dev/fuse 和 fusermount3，没有就跳过。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -2473,4 +2473,138 @@ fn file_locks_work_between_processes_on_one_mount() {
     drop(held);
     assert!(another_process_can_lock(&f, Some(0)));
     unmount(&m, child);
+}
+
+/// 在单独的线程里换成普通用户 `id`（用户和组同一个编号）做 `f`：只换这个线程的，别的线程不变。
+fn as_user<T: Send>(id: u32, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let work = move || {
+            // SAFETY: 直接的系统调用只改这个线程的身份（C 库的函数会改全部线程的），没有指针被写。
+            unsafe {
+                let none = std::ptr::null::<libc::gid_t>();
+                assert_eq!(libc::syscall(libc::SYS_setgroups, 0, none), 0);
+                assert_eq!(libc::syscall(libc::SYS_setresgid, id, id, id), 0);
+                assert_eq!(libc::syscall(libc::SYS_setresuid, id, id, id), 0);
+            }
+            f()
+        };
+        s.spawn(work).join().unwrap()
+    })
+}
+
+/// 一个常驻进程，两个挂载，别的用户都能访问。
+fn two_mounts_for_everyone(dir: &Path) -> (Stop, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let db = dir.join("fs.db");
+    let (m, n) = (dir.join("m"), dir.join("n"));
+    for d in [&m, &n] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("常驻进程起来", || {
+        dir.join("fs.db.daemon.addr").exists()
+    });
+    for d in [&m, &n] {
+        cli(&db, &["mount", d.to_str().unwrap(), "--allow-other"]);
+    }
+    (child, db, m, n)
+}
+
+type Change = fn(&std::fs::File) -> std::io::Result<()>;
+
+/// 打开着文件，属主在另一个挂载上被改掉：内核还记着原来的属主，不会重新来取，不能因此让他接着改。
+#[test]
+fn a_former_owner_cannot_change_an_open_file_through_another_mount() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    const CAP_SETUID: u32 = 7;
+    if !fuse_available() || !has_capability(CAP_SETUID) {
+        eprintln!("没有 FUSE，或者不能换用户（要以 root 运行），跳过");
+        return;
+    }
+    const OLD: u32 = 1000;
+    const NEW: u32 = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let (child, db, m, n) = two_mounts_for_everyone(dir.path());
+    fn mode(file: &std::fs::File, m: u32) -> std::io::Result<()> {
+        file.set_permissions(std::fs::Permissions::from_mode(m))
+    }
+    // 改普通文件的属主时内核会先重新取一次属性，所以每样各用一个没有动过的。
+    let ways: [(&str, bool, Change); 6] = [
+        ("chmod", false, |f| mode(f, 0o666)),
+        ("times", false, |f| {
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(5))
+        }),
+        ("dir-chmod", true, |f| mode(f, 0o777)),
+        ("dir-owner", true, |f| {
+            std::os::unix::fs::fchown(f, Some(OLD), None)
+        }),
+        ("dir-group", true, |f| {
+            std::os::unix::fs::fchown(f, None, Some(OLD))
+        }),
+        ("owner", false, |f| {
+            std::os::unix::fs::fchown(f, Some(OLD), None)
+        }),
+    ];
+    let held = ways.map(|(name, dir, change)| {
+        let p = m.join(name);
+        if dir {
+            std::fs::create_dir(&p).unwrap();
+        } else {
+            std::fs::write(&p, b"x").unwrap();
+        }
+        chown(&p, Some(OLD), Some(OLD)).unwrap();
+        let file = as_user(OLD, || std::fs::File::open(&p).unwrap());
+        as_user(OLD, || mode(&file, 0o640)).unwrap();
+        (name, file, change)
+    });
+    for (name, ..) in &held {
+        chown(n.join(name), Some(NEW), Some(NEW)).unwrap();
+    }
+    // 比属性缓存的时间长：靠缓存过期是等不来的。
+    std::thread::sleep(Duration::from_millis(1500));
+    for (name, file, change) in &held {
+        let e = as_user(OLD, || change(file));
+        assert_eq!(
+            e.map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EPERM)),
+            "{name}"
+        );
+        let now = std::fs::metadata(n.join(name)).unwrap();
+        let state = (now.uid(), now.gid(), now.mode() & 0o7777);
+        assert_eq!(state, (NEW, NEW, 0o640), "{name}");
+        assert_ne!(now.mtime(), 5);
+    }
+    let f = m.join("f");
+    std::fs::write(&f, b"x").unwrap();
+    chown(&f, Some(NEW), Some(NEW)).unwrap();
+    let open = |id| {
+        as_user(id, || {
+            std::fs::File::options().write(true).open(&f).unwrap()
+        })
+    };
+    // 现在的属主照常。
+    let theirs = open(NEW);
+    as_user(NEW, || mode(&theirs, 0o660)).unwrap();
+    // 不是属主、靠权限位能写的照常写和截断，内核顺带清掉 setuid 也不受影响。
+    chown(&f, Some(NEW), Some(OLD)).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o6770)).unwrap();
+    as_user(OLD, || std::fs::write(&f, b"by group")).unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"by group");
+    let now = std::fs::metadata(&f).unwrap();
+    assert_eq!(now.mode() & 0o7777, 0o770);
+    drop((held, theirs));
+    for d in [&m, &n] {
+        cli(&db, &["umount", d.to_str().unwrap()]);
+    }
+    drop(child);
 }

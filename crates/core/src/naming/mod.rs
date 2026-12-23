@@ -90,7 +90,8 @@ pub struct Ctx {
     /// 但新建的文件和目录归文件系统的所有者。
     pub owner: Option<(u32, u32)>,
     /// 调用方已经按完整的身份（附加组、内核权限）查过这次访问，这里不再查；身份只用来决定
-    /// 新建项归谁、要不要清除 setuid 和 setgid 位。
+    /// 新建项归谁、要不要清除 setuid 和 setgid 位，以及改属性的是不是现在的属主（见
+    /// [`Fs::setattr`]）。
     pub access_checked: bool,
 }
 

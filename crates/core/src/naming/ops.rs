@@ -51,6 +51,11 @@ fn sticky_ok(ctx: &Ctx, dir: &Inode, victim: &Inode) -> bool {
         || ctx.uid == victim.uid
 }
 
+/// 从 `old` 改成 `new` 最多只是去掉 setuid、setgid 位。
+fn only_clears_setid(old: u16, new: u16) -> bool {
+    new & !old == 0 && old & !new & !0o6000 == 0
+}
+
 fn require_dir(c: &Connection, ino: Ino) -> Result<Inode, FsError> {
     let n = require(c, ino)?;
     if n.kind != Kind::Dir {
@@ -730,15 +735,24 @@ impl Fs {
         })
     }
 
+    /// 改属性。调用方已经查过权限时（[`Ctx::access_checked`]）也再对一遍属主：改权限位、属主、属组和
+    /// 把时间设成某个值，只有超级用户和现在的属主可以。
     pub fn setattr(&self, ctx: &Ctx, ino: Ino, set: &SetAttr) -> Result<Attr, FsError> {
         let now = self.now();
         let (node, truncate) = self.txn(|tx| {
             let node = require(tx, ino)?;
-            // 超级用户，或者调用方已经查过这次改动合不合规矩。
+            // 是不是属主总按现在的记录看：调用方（内核）查过，但按的是它记着的属主，经已经打开的
+            // 文件改属性时它不会重新来取，记着的可能早就过时了。
+            let owner = ctx.uid == 0 || ctx.uid == node.uid;
+            // 别的（能改给谁、改成哪个组）调用方查过的就算数。
             let privileged = ctx.uid == 0 || ctx.access_checked;
-            let owner = privileged || ctx.uid == node.uid;
+            if ctx.access_checked && !owner && (set.uid.is_some() || set.gid.is_some()) {
+                return Err(FsError::Perm);
+            }
             if let Some(mode) = set.mode {
-                if !owner {
+                // 有写权限的人写入或截断时，内核顺带清掉这两位，不是用户在改权限。
+                let kernel_clears = ctx.access_checked && only_clears_setid(node.mode, mode);
+                if !owner && !kernel_clears {
                     return Err(FsError::Perm);
                 }
                 tx.execute(

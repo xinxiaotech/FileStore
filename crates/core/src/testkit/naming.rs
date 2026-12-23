@@ -1373,7 +1373,7 @@ fn access_checked_by_the_caller_is_not_checked_again_but_identity_still_counts()
     let w = World::new();
     let root = Ctx::root();
     let d = w.fs.mkdir(&root, ROOT, "d", 0o1700, 0).unwrap();
-    let f = w.fs.create(&root, d.ino, "f", 0o6700, 0).unwrap();
+    w.fs.create(&root, d.ino, "f", 0o600, 0).unwrap();
     let bob = bob();
     assert_eq!(
         w.fs.create(&bob, d.ino, "g", 0o644, 0),
@@ -1383,15 +1383,107 @@ fn access_checked_by_the_caller_is_not_checked_again_but_identity_still_counts()
         access_checked: true,
         ..bob
     };
-    let g = w.fs.create(&trusted, d.ino, "g", 0o644, 0).unwrap();
+    let g = w.fs.create(&trusted, d.ino, "g", 0o6700, 0).unwrap();
     assert_eq!((g.uid, g.gid), (1001, 1001));
     let set = SetAttr {
         gid: Some(7),
         ..Default::default()
     };
-    let a = w.fs.setattr(&trusted, f.ino, &set).unwrap();
+    let a = w.fs.setattr(&trusted, g.ino, &set).unwrap();
     assert_eq!((a.gid, a.mode), (7, 0o700));
     w.fs.unlink(&trusted, d.ino, "f").unwrap();
+}
+
+/// 内核按它记着的属主判断，属主可能在别的入口已经改了：改属性的再对一遍现在的属主。
+#[test]
+fn a_former_owner_cannot_change_attributes_even_if_the_caller_checked() {
+    let w = World::new();
+    let f = w.fs.create(&alice(), ROOT, "f", 0o6750, 0);
+    assert_eq!(f, Err(FsError::Access), "根目录归超级用户");
+    let trusted = |c: Ctx| Ctx {
+        access_checked: true,
+        ..c
+    };
+    let (alice, bob) = (trusted(alice()), trusted(bob()));
+    let f = w.fs.create(&alice, ROOT, "f", 0o6750, 0).unwrap().ino;
+    let owner = SetAttr {
+        uid: Some(1001),
+        gid: Some(1001),
+        ..Default::default()
+    };
+    w.fs.setattr(&Ctx::root(), f, &owner).unwrap();
+    let before = w.fs.getattr(f).unwrap();
+    assert_eq!(before.mode, 0o6750);
+    let time = Some(crate::clock::Timestamp(5));
+    let set = SetAttr::default;
+    let refused = [
+        SetAttr {
+            mode: Some(0o777),
+            ..set()
+        },
+        SetAttr {
+            mode: Some(0o6777),
+            ..set()
+        },
+        SetAttr {
+            mode: Some(0o600),
+            ..set()
+        },
+        SetAttr {
+            uid: Some(1000),
+            ..set()
+        },
+        SetAttr {
+            uid: Some(1001),
+            ..set()
+        },
+        SetAttr {
+            gid: Some(1000),
+            ..set()
+        },
+        SetAttr {
+            mtime: time,
+            ..set()
+        },
+        SetAttr {
+            atime: time,
+            ..set()
+        },
+        // 连着截断一起来的也一样，整个不做。
+        SetAttr {
+            mode: Some(0o777),
+            size: Some(0),
+            opened_for_write: true,
+            ..set()
+        },
+    ];
+    for s in &refused {
+        assert_eq!(w.fs.setattr(&alice, f, s), Err(FsError::Perm), "{s:?}");
+    }
+    assert_eq!(w.fs.getattr(f).unwrap(), before);
+
+    // 有写权限就能做的照常：截断（内核顺带清掉 setuid、setgid），把时间设成现在。
+    let truncate = SetAttr {
+        size: Some(3),
+        mode: Some(0o750),
+        ..set()
+    };
+    let a = w.fs.setattr(&alice, f, &truncate).unwrap();
+    assert_eq!((a.length, a.mode), (3, 0o750));
+    // 两个程序同时写，后到的那一次清理没有什么可清的。
+    w.fs.setattr(&alice, f, &truncate).unwrap();
+    let touch = SetAttr {
+        times_now: true,
+        mtime: time,
+        atime: time,
+        ..set()
+    };
+    w.fs.setattr(&alice, f, &touch).unwrap();
+    // 现在的属主都可以。
+    for s in &refused {
+        w.fs.setattr(&Ctx::root(), f, &owner).unwrap();
+        w.fs.setattr(&bob, f, s).unwrap();
+    }
 }
 
 #[test]
