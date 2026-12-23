@@ -81,8 +81,12 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
             m.id.short()
         )),
         Some(m) => line(format!(
-            "主密钥：编号 {}，在这台机器上，备份确认过",
-            m.id.short()
+            "主密钥：编号 {}，在这台机器上，{}",
+            m.id.short(),
+            match m.confirmed {
+                true => "备份确认过",
+                false => "还没有确认过备份（key backup）",
+            }
         )),
     }
     if let Some(p) = &s.master.pending {

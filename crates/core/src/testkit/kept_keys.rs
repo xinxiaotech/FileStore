@@ -1139,3 +1139,63 @@ fn a_quarantined_copy_under_a_leaked_key_is_named_and_deleting_it_ends_the_leak(
     assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
     w.assert_reads(&all);
 }
+
+/// 照提示扔掉了旧主密钥的备份，机器和加密的盘又都坏了：剩下的更早的快照靠别的快照开头带着的旧主密钥打开，
+/// 恢复出来的元数据库当前的就是它。它要存到这台机器上，不然以后取不了快照，也再用不了加密。
+#[test]
+fn a_master_key_opened_along_the_way_is_kept_when_the_restored_database_uses_it() {
+    let (mut w, old) = one(true);
+    w.add("b", false);
+    w.write(1, 3000);
+    take(&w);
+    let on_b = |w: &World| {
+        let mut f = super::encryption::files(&w.location_dir("b"));
+        f.retain(|p| {
+            snapshot::SnapshotName::parse(&p.file_name().unwrap().to_string_lossy()).is_some()
+        });
+        f
+    };
+    let first: Vec<_> = on_b(&w)
+        .into_iter()
+        .map(|f| (std::fs::read(&f).unwrap(), f))
+        .collect();
+    let new = change(&w, false);
+    settle(&w);
+    w.write(2, 3000);
+    take(&w);
+    w.stop();
+    // 换之后的快照，除了开头都坏了；换之前的还在。
+    for f in on_b(&w) {
+        let mut b = std::fs::read(&f).unwrap();
+        *b.last_mut().unwrap() ^= 1;
+        std::fs::write(&f, b).unwrap();
+    }
+    for (b, f) in &first {
+        std::fs::write(f, b).unwrap();
+    }
+    std::fs::remove_dir_all(&w.config).unwrap();
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", w.db().display()));
+    }
+    let given = Unlock {
+        dir: Some(w.config.clone()),
+        given: vec![new],
+    };
+    let from = super::encryption::sources(&[w.location_dir("b")]);
+    snapshot::recover(&from, None, None, &w.db(), &given).unwrap();
+    move_away(&mut w, "a");
+    w.start();
+    let s = keys::master_status(&w.r().meta).unwrap();
+    let current = s.current.unwrap();
+    assert_eq!(current.id, old.master_id());
+    assert!(current.present);
+    // 用户手里的备份是新的那把，这一把没有备份过。
+    assert!(!current.confirmed);
+    assert_eq!(s.pending, None);
+    // 快照、换主密钥、启用加密都照常。
+    take(&w);
+    change(&w, false);
+    w.r().layer.check().unwrap();
+    crate::recovery::lift(&w.r().meta).unwrap();
+    encryption::set_encrypted(&w.r().layer, "b", true).unwrap();
+}

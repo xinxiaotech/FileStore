@@ -1503,32 +1503,39 @@ impl Opened {
         crate::keys::open_chain(self.fs, &mut self.masters, old);
     }
 
-    /// 存到这台机器上：用户给出的里和这个文件系统有关的。返回之后已经落盘。
-    fn keep(&self, fs_id: &str, unlock: &Unlock) -> Result<(), String> {
+    /// 存到这台机器上：用户给出的里和这个文件系统有关的，和恢复出来的元数据库当前的那一把（`current`，可能是
+    /// 一路打开的，用户手里没有它的备份）。返回之后已经落盘。
+    fn keep(&self, fs_id: &str, unlock: &Unlock, current: Option<KeyId>) -> Result<(), String> {
         let Some(dir) = &unlock.dir else {
             return Ok(());
         };
-        let useful: Vec<&Secret> = unlock
-            .given
-            .iter()
-            .filter(|s| self.related.contains(&s.master_id()))
-            .collect();
+        let given = unlock.given.iter().map(|s| (s.master_id(), s));
+        let mut useful: Vec<(KeyId, &Secret)> =
+            given.filter(|(id, _)| self.related.contains(id)).collect();
+        let backed_up = useful.len();
+        if let Some(id) = current.filter(|id| !useful.iter().any(|(u, _)| u == id)) {
+            useful.extend(self.masters.get(&id).map(|s| (id, s)));
+        }
         if useful.is_empty() {
             return Ok(());
         }
         MasterStore::new(dir, fs_id)
             .update(|keys| {
-                for s in useful {
-                    let id = s.master_id();
-                    if !keys.iter().any(|k| k.id == id) {
+                for (i, (id, s)) in useful.into_iter().enumerate() {
+                    if keys.iter().any(|k| k.id == id) {
+                        continue;
+                    }
+                    let it = StoredMaster {
+                        id,
+                        secret: s.clone(),
+                        created_at_ms: crate::util::now_ms(),
+                        confirmed: i < backed_up,
+                    };
+                    match i < backed_up {
                         // 放在最前：给出来的不是等着换上的。
-                        let it = StoredMaster {
-                            id,
-                            secret: s.clone(),
-                            created_at_ms: crate::util::now_ms(),
-                            confirmed: true,
-                        };
-                        keys.insert(0, it);
+                        true => keys.insert(0, it),
+                        // 当前的放在最后：排在它后面的才是等着换上的，那些是以前的。
+                        false => keys.push(it),
                     }
                 }
             })
@@ -1689,7 +1696,8 @@ pub fn restore_backup(source: &Path, target: &Path, unlock: &Unlock) -> Result<(
     }
     recovery::refuse_leftovers(target)?;
     let (tmp, opened, fs_id) = open_backup(source, target, unlock)?;
-    opened.keep(&fs_id, unlock)?;
+    // 备份是它自己当前的主密钥锁着的，不会是一路打开的。
+    opened.keep(&fs_id, unlock, None)?;
     Ok(recovery::restore(&tmp.0, target)?)
 }
 
@@ -2050,7 +2058,7 @@ fn fetch(
         })?;
         open
     };
-    {
+    let current = {
         let bad = |e: rusqlite::Error| Bad(e.to_string());
         let c = recovery::open_untouched(&tmp.0).map_err(bad)?;
         let version = recovery::version_of(&c).map_err(bad)?;
@@ -2081,9 +2089,11 @@ fn fetch(
         {
             return Err(Bad("里面记的序号或时间和名字里的不一样，名字改过".into()));
         }
-    }
+        // 早先的版本没有这张表。
+        crate::keys::current_master(&c).ok().flatten()
+    };
     // 主密钥先存好：恢复成功之后就能接着用。
-    opened.keep(&name.fs_id, unlock).map_err(Target)?;
+    opened.keep(&name.fs_id, unlock, current).map_err(Target)?;
     recovery::prepare(
         &tmp.0,
         recovery::Origin::Snapshot,
