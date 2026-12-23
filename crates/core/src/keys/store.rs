@@ -212,12 +212,22 @@ fn private(path: PathBuf, new: bool) -> io::Result<std::fs::File> {
     o.open(path)
 }
 
+/// 建目录（连同上面缺的），新建的每一个的名字也落盘。
 fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+        .collect();
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
+    b.create(dir)?;
+    for d in missing {
+        let up = d.parent().filter(|p| !p.as_os_str().is_empty());
+        crate::storage::local::sync_dir(up.unwrap_or(Path::new(".")))?;
+    }
+    Ok(())
 }
 
 /// 把要给用户存起来的内容写成一个新文件，只有本人能读写；已经有的不覆盖。
