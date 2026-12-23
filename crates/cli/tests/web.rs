@@ -410,10 +410,11 @@ fn browse_upload_download_delete_and_guard_rails() {
     // 运行中添加存储位置，立即接入；策略可以读写。
     let disk2 = dir.path().join("disk2");
     std::fs::create_dir(&disk2).unwrap();
-    let add = format!(
-        "/api/location/add?name=d2&driver=local-dir&config=path%3D{}",
-        disk2.display()
-    );
+    let add_url = |name: &str, disk: &Path| {
+        let disk = disk.display();
+        format!("/api/location/add?name={name}&driver=local-dir&config=path%3D{disk}")
+    };
+    let add = add_url("d2", &disk2);
     assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     let loc = String::from_utf8(loc).unwrap();
@@ -438,8 +439,9 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
     let disk3 = dir.path().join("disk3");
     std::fs::create_dir(&disk3).unwrap();
-    let add = add.replace("d2", "d3").replace("disk2", "disk3") + "&enable=1";
-    assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
+    let add = add_url("d3", &disk3) + "&enable=1";
+    let (c, out) = http(&addr, "POST", &add, &[X], b"");
+    assert_eq!(c, 200, "{}", String::from_utf8_lossy(&out));
     assert_eq!(desired("d3"), "enabled");
     let remove = format!("/api/location/remove?name=d3&force=1&confirm={NO_LOSS}");
     assert_eq!(http(&addr, "POST", &remove, &[X], b"").0, 200);
