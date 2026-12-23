@@ -54,7 +54,7 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; taggedFiles: number
         <div className="stack rule-block" key={i} style={{ gap: 10 }}>
           <div className="row" style={{ alignItems: 'flex-end', flexWrap: 'nowrap' }}>
             <div style={{ flex: 1 }}><Field label={`第 ${i + 1} 条 · 扩展名`} mono value={r.extensions} onChange={(v) => edit(i, { extensions: v })} placeholder="留空：其他所有文件" /></div>
-            <button type="button" className="btn" aria-label={`删除第 ${i + 1} 条`} onClick={() => setRows(rows.filter((_, j) => j !== i))}>删除这条</button>
+            <button type="button" className="btn" data-edits aria-label={`删除第 ${i + 1} 条`} onClick={() => setRows(rows.filter((_, j) => j !== i))}>删除这条</button>
           </div>
           <TagsField label="自动加的标签" name={`第 ${i + 1} 条自动加的标签`} kind="file" tags={r.fileTags} onChange={(v) => edit(i, { fileTags: v })} valueOptional />
         </div>

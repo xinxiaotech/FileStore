@@ -40,7 +40,7 @@ export function TagsField(p: {
                 <span className="muted">=</span>
                 <input className="mono" aria-label={`${name}第 ${i + 1} 个的值`} value={t.value} placeholder={p.valuePlaceholder} onChange={(e) => edit(i, { value: e.target.value })} aria-invalid={bad.value != null} aria-describedby={why} />
                 <span>{p.extra?.(t, i)}</span>
-                <button type="button" className="btn" aria-label={`删除${name} ${t.key}`} onClick={() => p.onChange(p.tags.filter((_, j) => j !== i))}>删除</button>
+                <button type="button" className="btn" data-edits aria-label={`删除${name} ${t.key}`} onClick={() => p.onChange(p.tags.filter((_, j) => j !== i))}>删除</button>
                 {why && <small id={why} className="tags-err">{[bad.key, bad.value].filter(Boolean).join('；')}</small>}
               </Fragment>
             )
