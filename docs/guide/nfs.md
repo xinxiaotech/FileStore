@@ -109,6 +109,16 @@ After=filestore.service
 | `no_root_squash` | 客户端的 root 在共享里也是 root。k3s 需要它；只给普通电脑用时可以去掉，更安全：客户端的 root 就当作没有特权的用户，不能新建顶层目录、不能改属主，这些到服务器上做 |
 | `no_subtree_check` | 常规写法，少一些出错的可能 |
 
+**只共享其中一个目录**时，不要把 `/srv/fs/photos` 这样的子目录写进 `/etc/exports`：配 `no_subtree_check` 时服务器不核对客户端要的文件是不是在这个目录里，客户端编造文件的编号，就能读写整个 FileStore 的文件。应当另外挂载那个目录，共享这个挂载，FileStore 自己会拒绝外面的编号：
+
+```sh
+filestore file mkdir /photos          # 还没有时
+mkdir -p /srv/photos
+filestore mount /srv/photos --subtree /photos --allow-other --auto-mount
+```
+
+`/etc/exports` 里写 `/srv/photos`，`fsid` 用另一个数，并在 `filestore.service` 的 `ExecStartPost` 后面照样加一行等 `/srv/photos` 挂上（挂载子目录、外面的编号被拒绝都试过，经 NFS 共享它没有试过）。
+
 再写入 `/etc/nfs.conf.d/filestore.conf`：
 
 ```ini
