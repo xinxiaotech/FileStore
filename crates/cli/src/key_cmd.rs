@@ -254,6 +254,8 @@ pub(crate) fn import(
         }
         .map_err(text)?;
     }
+    // 离线期间换过主密钥的，上面的密钥马上更新；出的错常驻进程会再试、说明。
+    let _ = encryption::upkeep(layer);
     Ok(())
 }
 

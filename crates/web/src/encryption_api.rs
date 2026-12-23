@@ -232,6 +232,8 @@ pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
         }
     }
     svc.live.invalidate();
+    // 离线期间换过主密钥的，上面的密钥马上更新，不等常驻进程下一次看。出的错它会再试、记进事件。
+    let _ = encryption::upkeep(&svc.layer);
     svc.events
         .push(format!("导入了主密钥（编号 {}）", id.short()));
     Ok(Response::json(

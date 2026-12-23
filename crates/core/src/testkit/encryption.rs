@@ -854,6 +854,8 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     finish(&w);
     let s = encryption::status(&w.r().meta).unwrap();
     assert_eq!(s.leak, None, "{s:?}");
+    // 去掉旧主密钥之后，密钥文件马上又写了一遍，不会还说等着更新。
+    assert!(s.locations.iter().all(|l| !l.behind), "{s:?}");
     assert_eq!(s.master.current.unwrap().id, next);
     assert!(s.master.pending.is_none());
     w.start();

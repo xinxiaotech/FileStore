@@ -36,9 +36,9 @@ pub fn ready(meta: &Meta) -> Result<(), KeyError> {
 }
 
 /// 开始用主密钥：第一次启用加密时，把确认过备份的那一把定为当前的。
+/// 调用方占着 `meta.keys.change`，直到用它锁好的存进元数据库：中间不会换主密钥。
 fn begin_master(meta: &Meta) -> Result<(KeyId, Secret), KeyError> {
     ready(meta)?;
-    let _one = meta.keys.change.lock().unwrap();
     let s = keys::master_status(meta)?;
     let id = match (s.current, s.pending) {
         (Some(c), _) => c.id,
@@ -55,15 +55,18 @@ fn begin_master(meta: &Meta) -> Result<(KeyId, Secret), KeyError> {
 
 /// 给存储位置做一把新的数据密钥，存好、核对，换成以后写入用的。
 fn use_new_key(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<KeyId, KeyError> {
-    let (master_id, master) = begin_master(meta)?;
     let id = KeyId::random();
-    let locked = LockedKey::lock(
-        fs_bytes(meta)?,
-        keys::Holds::Data(loc),
-        (id, &Secret::random(), now_ms()),
-        (master_id, &master),
-    );
-    meta.with(|c| keys::put_data_key(c, loc, &locked))?;
+    {
+        let _one = meta.keys.change.lock().unwrap();
+        let (master_id, master) = begin_master(meta)?;
+        let locked = LockedKey::lock(
+            fs_bytes(meta)?,
+            keys::Holds::Data(loc),
+            (id, &Secret::random(), now_ms()),
+            (master_id, &master),
+        );
+        meta.with(|c| keys::put_data_key(c, loc, &locked))?;
+    }
     let stored = (|| {
         // 从元数据库里读回来、打开，和以后用它时一样。
         meta.data_key(loc, id)?;
@@ -362,6 +365,22 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
             None
         }
     };
+    problems.extend(upkeep_locations(layer, leaked.as_ref()));
+    match leaked.as_ref().map(|l| finish_leak(meta, l)) {
+        // 旧主密钥刚销毁：密钥文件里还带着它，马上再写一遍。
+        Some(Ok(true)) => problems.extend(upkeep_locations(layer, None)),
+        Some(Err(e)) => problems.push(("加密".into(), e.to_string())),
+        Some(Ok(false)) | None => {}
+    }
+    if let Err(e) = drop_old_masters_here(meta) {
+        problems.push(("加密".into(), e.to_string()));
+    }
+    problems
+}
+
+fn upkeep_locations(layer: &DataLayer, leaked: Option<&Leak>) -> Vec<(String, String)> {
+    let meta = layer.meta();
+    let mut problems = Vec::new();
     let held = !matches!(crate::recovery::hold(meta), Ok(None));
     for l in layer.location_view() {
         if !l.available() {
@@ -373,17 +392,9 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
         let Ok(_turn) = meta.keys.turn(l.id) else {
             continue;
         };
-        if let Err(e) = upkeep_one(meta, l.id, store.as_ref(), leaked.as_ref(), held) {
+        if let Err(e) = upkeep_one(meta, l.id, store.as_ref(), leaked, held) {
             problems.push((l.name, e.to_string()));
         }
-    }
-    if let Some(l) = leaked
-        && let Err(e) = finish_leak(meta, &l)
-    {
-        problems.push(("加密".into(), e.to_string()));
-    }
-    if let Err(e) = drop_old_masters_here(meta) {
-        problems.push(("加密".into(), e.to_string()));
     }
     problems
 }
@@ -435,8 +446,8 @@ fn upkeep_one(
     Ok(())
 }
 
-/// 怀疑泄露之后：全部换完了就销毁旧的主密钥。
-fn finish_leak(meta: &Meta, l: &Leak) -> Result<(), KeyError> {
+/// 怀疑泄露之后：全部换完了就销毁旧的主密钥，返回真。
+fn finish_leak(meta: &Meta, l: &Leak) -> Result<bool, KeyError> {
     let left = meta.with(|c| {
         let mut st = c.prepare("SELECT key_id FROM data_key")?;
         let mut old = false;
@@ -446,9 +457,26 @@ fn finish_leak(meta: &Meta, l: &Leak) -> Result<(), KeyError> {
         Ok(old)
     })?;
     if left || !behind(meta)?.is_empty() || !snapshots_left(meta, l)?.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let _one = meta.keys.change.lock().unwrap();
+    // 还有东西是用要去掉的那几把锁着的就不去掉：去掉了就再也打不开。
+    let needed = meta.with(|c| {
+        let mut st = c.prepare(
+            "SELECT locked_by FROM data_key
+             UNION SELECT locked_by FROM master_key WHERE locked_by IS NOT NULL",
+        )?;
+        let mut needed = false;
+        for id in st.query_map([], |r| keys::key_at(r, 0))? {
+            needed |= l.masters.contains(&id?);
+        }
+        Ok(needed)
+    })?;
+    if needed {
+        return Err(KeyError::Other(
+            "还有密钥是用旧主密钥锁着的，没有销毁旧的；重新启动服务时会重新锁一遍".into(),
+        ));
+    }
     // 当前的那把无论如何不去掉。先去掉这台机器上的：反过来的话，停在中间时它像一把准备好的新主密钥。
     let current = meta.with(|c| keys::current_master(c))?;
     meta.change_stored_masters(|k| {
@@ -468,7 +496,7 @@ fn finish_leak(meta: &Meta, l: &Leak) -> Result<(), KeyError> {
         tx.commit()?;
         Ok(())
     })?;
-    Ok(())
+    Ok(true)
 }
 
 /// 旧快照（用旧主密钥锁着的、没有加密的）还没有换掉的存储位置：待启用的没有放过，不算。

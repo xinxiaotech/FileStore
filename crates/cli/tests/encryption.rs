@@ -608,3 +608,79 @@ fn the_web_page_can_do_everything_and_shows_the_key_only_when_asked() {
     assert_eq!(r.cat(&format!("/{FILE_NAME}")), content(1));
     r.assert_nothing_leaked(&[&first, &second, &third]);
 }
+
+/// 挂载着读写时启用、换主密钥、停用加密：文件一直对，重新挂载之后也对。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_reads_and_writes_the_same_while_encryption_is_switched() {
+    use std::os::unix::fs::FileExt;
+    let fuse = Command::new("fusermount3").arg("-V").output();
+    if !Path::new("/dev/fuse").exists() || !fuse.is_ok_and(|o| o.status.success()) {
+        eprintln!("跳过：这台机器上不能挂载");
+        return;
+    }
+    let mut r = Rig::new();
+    let master = r.back_up_master(&[]);
+    r.add("a", &[]);
+    let mnt = r.at("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    let mount = |r: &mut Rig| {
+        let child = r
+            .command(&["mount", mnt.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        r.serve = Some(child);
+        let begun = Instant::now();
+        while !std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .contains(mnt.to_str().unwrap())
+        {
+            assert!(begun.elapsed() < Duration::from_secs(60), "没有挂上");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let unmount = |r: &mut Rig| {
+        r.wait_for("卸载", || {
+            let mut c = Command::new("fusermount3");
+            c.arg("-u").arg(&mnt).stderr(Stdio::null());
+            c.status().unwrap().success()
+        });
+        assert!(r.serve.take().unwrap().wait().unwrap().success());
+    };
+    mount(&mut r);
+    let mut want = content(1).into_bytes();
+    let path = mnt.join(FILE_NAME);
+    std::fs::write(&path, &want).unwrap();
+    let mut change = |step: usize| {
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        let part = format!("改过的第 {step} 段").into_bytes();
+        f.write_all_at(&part, (step * 7001) as u64).unwrap();
+        f.sync_all().unwrap();
+        want[step * 7001..step * 7001 + part.len()].copy_from_slice(&part);
+        assert_eq!(std::fs::read(&path).unwrap(), want, "第 {step} 步");
+        want.clone()
+    };
+    change(1);
+    r.ok(&["location", "encrypt", "a", "on"]);
+    change(2);
+    r.ok(&["maintain", "rewrite"]);
+    change(3);
+    let second = r.back_up_master(&["--new"]);
+    r.ok(&["key", "change", "--leaked"]);
+    change(4);
+    r.ok(&["maintain", "rewrite"]);
+    let want = change(5);
+    unmount(&mut r);
+    mount(&mut r);
+    assert_eq!(std::fs::read(&path).unwrap(), want);
+    r.ok(&["location", "encrypt", "a", "off"]);
+    r.ok(&["maintain", "rewrite"]);
+    unmount(&mut r);
+    mount(&mut r);
+    assert_eq!(std::fs::read(&path).unwrap(), want);
+    unmount(&mut r);
+    r.assert_nothing_leaked(&[&master, &second]);
+}
