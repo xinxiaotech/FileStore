@@ -330,15 +330,22 @@ fn look(
     meta.with(|c| {
         let tx = c.transaction()?;
         let write = write_key(&tx, loc)?;
+        let leaked: Vec<KeyId> = old_masters(&tx)?
+            .into_iter()
+            .filter(|k| k.leaked)
+            .map(|k| k.id)
+            .collect();
+        // 泄露了的主密钥认证的，别人也写得出来：里面的密钥收下，但不照它说的写入。
+        let ours = |f: &&KeyFile| !leaked.contains(&f.master);
         // 元数据库旧：现在写入用的是文件说的那把。说“不加密”的不跟：不能因为一个文件就把后面的内容写成
         // 不加密的，要停用由用户说。
-        let to = match found.newest() {
+        let to = match all.iter().copied().find(ours) {
             Some(f) if f.seq > seen && !f.write_key.is_plain() => f.write_key,
             _ => write,
         };
         let keys = data_keys(&tx, loc)?;
         let done = settled(&tx, loc)?;
-        let whole = found.newest().is_some_and(|f| {
+        let whole = found.newest().filter(ours).is_some_and(|f| {
             f.write_key == to && (f.settled || !done) && f.data_keys.len() == keys.len() && !doubt
         });
         if !whole && (doubt || !keys.is_empty()) {
@@ -523,6 +530,12 @@ fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
         .filter(|k| dead(k))
         .map(|k| k.id)
         .collect();
+    // 认证它的主密钥泄露了：里面元数据库没有的密钥可能是别人做的，按泄露了的收下，接着换掉。
+    let tainted = masters.iter().any(|k| k.id == file.master && k.leaked);
+    let taken = |k: &LockedKey| LockedKey {
+        leaked: k.leaked || tainted,
+        ..k.clone()
+    };
     let take = |mine: &[LockedKey], k: &LockedKey| {
         !mine.iter().any(|m| m.id == k.id)
             || dead.contains(&k.id) && chain.contains_key(&k.locked_by)
@@ -531,7 +544,7 @@ fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
         let tx = c.transaction()?;
         for k in &file.old_masters {
             if take(&masters, k) && (newer || Some(k.id) != current) {
-                put_old_master(&tx, k)?;
+                put_old_master(&tx, &taken(k))?;
             }
         }
         if let Some(k) = &foreign {
@@ -541,9 +554,10 @@ fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
             put_current_master(&tx, file.master, now_ms())?;
         }
         for k in file.data_keys.iter().filter(|k| take(&have, k)) {
-            put_data_key(&tx, loc, k)?;
+            put_data_key(&tx, loc, &taken(k))?;
         }
         // 泄露了的：元数据库不知道的话，接着换完。
+        let mut any = tainted && file.data_keys.iter().any(|k| take(&have, k));
         let leaked = |mine: &[LockedKey], k: &&LockedKey| {
             k.leaked && !mine.iter().any(|m| m.id == k.id && m.leaked)
         };
@@ -552,8 +566,26 @@ fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
                 "UPDATE master_key SET leaked=1 WHERE key_id=?1",
                 [k.id.0.as_slice()],
             )?;
+            // 元数据库那时还不知道，已经有的数据密钥就都可能是它锁过的，不管是哪个存储位置的（那时不在的，它的
+            // 密钥文件说不出来）。这个文件说没有泄露的，是之后做的。
+            let since: Vec<KeyId> = file
+                .data_keys
+                .iter()
+                .filter(|k| !k.leaked)
+                .map(|k| k.id)
+                .collect();
+            let known: Vec<KeyId> = tx
+                .prepare("SELECT key_id FROM data_key")?
+                .query_map([], |r| super::key_at(r, 0))?
+                .collect::<Result<_, _>>()?;
+            for id in known.iter().filter(|id| !since.contains(id)) {
+                tx.execute(
+                    "UPDATE data_key SET leaked=1 WHERE key_id=?1",
+                    [id.0.as_slice()],
+                )?;
+            }
+            any = true;
         }
-        let mut any = false;
         for k in file.data_keys.iter().filter(|k| leaked(&have, k)) {
             tx.execute(
                 "UPDATE data_key SET leaked=1 WHERE key_id=?1",

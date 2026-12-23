@@ -35,7 +35,7 @@ pub(super) fn restore_db(w: &mut World, from: &Path) {
 }
 
 /// 存储位置上的文件实际用着的密钥，从每个文件明文的开头读。
-fn keys_in_use(w: &World, name: &str) -> BTreeSet<KeyId> {
+pub(super) fn keys_in_use(w: &World, name: &str) -> BTreeSet<KeyId> {
     let mut out = BTreeSet::new();
     for f in w.object_files(name) {
         let b = std::fs::read(f).unwrap();

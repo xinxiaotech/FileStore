@@ -655,8 +655,8 @@ pub fn due_at(layer: &DataLayer) -> Result<Option<u64>, DataError> {
     Ok(next)
 }
 
-/// 这个存储位置上的快照要换：该加密的没有加密，是旧主密钥锁着的，该删的更早的没有删掉；怀疑泄露之后不加密
-/// 的也要换（里面有那时锁好的密钥）。
+/// 这个存储位置上的快照要换：该加密的没有加密，是旧主密钥锁着的，该删的更早的没有删掉；怀疑泄露之前取的也
+/// 都要换（不加密的里面有那时锁好的密钥；旁边更早的可能是泄露了的主密钥锁着的）。
 pub(crate) fn wants_replacing(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
     let (used, current) =
         meta.with(|c| Ok((crate::keys::in_use(c)?, crate::keys::current_master(c)?)))?;
@@ -667,7 +667,7 @@ pub(crate) fn wants_replacing(meta: &Meta, loc: LocationId) -> Result<bool, Data
     let Some(p) = placed(meta, loc)? else {
         return Ok(true);
     };
-    let early = !used && leaked.is_some_and(|at| p.at_ms < at);
+    let early = leaked.is_some_and(|at| p.at_ms < at);
     Ok(!p.no_area() && (p.leftover || p.master != current.filter(|_| used) || early))
 }
 
@@ -1835,11 +1835,15 @@ pub fn recover(
         .map(|f| f.name.fs_id.clone())
         .unwrap_or_default();
     let mut opened = Opened::new(&fs_id, unlock)?;
+    // 泄露了的主密钥。没有认证过也算：最多是多问用户一次。
+    let mut leaked: BTreeSet<KeyId> = BTreeSet::new();
     let mut was_encrypted = found.iter().any(|f| f.name.form == Form::Encrypted);
     for s in sources {
         for file in crate::keys::file::all_in(s.store.as_ref()) {
             if file.fs == opened.fs {
                 was_encrypted = true;
+                let old = file.old_masters.iter().filter(|k| k.leaked);
+                leaked.extend(old.map(|k| k.id));
                 opened.learn(file.master, &file.old_masters);
             }
         }
@@ -1869,6 +1873,20 @@ pub fn recover(
                 f.sources.join("、"),
             )
             .into());
+        }
+        if picked.is_none() && f.name.form == Form::Encrypted && !leaked.is_empty() {
+            let head = sources
+                .iter()
+                .filter(|s| f.sources.contains(&s.label))
+                .find_map(|s| read_head(s.store.as_ref(), &name));
+            if head.is_some_and(|h| leaked.contains(&h.master)) {
+                return Err(format!(
+                    "最新的一份快照（{name}，取于 {}，在 {}）是怀疑泄露了的旧主密钥锁着的。换主密钥之后还没有来得及放新的快照时会这样；也可能是拿着旧主密钥的人放进去的一份假的。什么也没有写：确定是自己的，用 --snapshot {name} 指定它；用 --list 看别的",
+                    readable_time(f.name.at_ms),
+                    f.sources.join("、"),
+                )
+                .into());
+            }
         }
         for label in &f.sources {
             let Some(src) = sources.iter().find(|s| &s.label == label) else {

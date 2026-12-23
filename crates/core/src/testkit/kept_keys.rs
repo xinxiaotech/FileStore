@@ -709,12 +709,21 @@ fn a_key_file_that_does_not_open_is_told_until_it_is_taken_away() {
     assert!(w.status("a").unopened.is_empty());
 }
 
-/// 把盘拿走。
+/// 把盘拿走，或者放回来。
 fn move_away(w: &mut World, name: &str) {
     w.stop();
     std::fs::rename(
         w.location_dir(name),
         w.location_dir(&format!("{name}.away")),
+    )
+    .unwrap();
+}
+
+fn put_back(w: &mut World, name: &str) {
+    w.stop();
+    std::fs::rename(
+        w.location_dir(&format!("{name}.away")),
+        w.location_dir(name),
     )
     .unwrap();
 }
@@ -874,4 +883,197 @@ fn files_that_waited_for_deletion_still_go_after_a_restore() {
     assert!(w.object_files("a").len() < waiting);
     w.assert_one_file_per_copy("a");
     w.assert_reads(&all);
+}
+
+/// 换主密钥时一块盘不在，换之前的备份又恢复回来：从别的盘知道旧主密钥泄露了，这块盘上的也接着换掉。
+#[test]
+fn a_location_away_during_the_leak_gets_a_new_key_after_a_restore_too() {
+    let mut w = World::new(2);
+    let old = w.master();
+    w.add("a", true);
+    w.add("b", true);
+    let all: Files = (0..4).map(|i| w.write(i, 3000)).collect();
+
+    take(&w);
+    let db = save_db(&w, "db");
+    move_away(&mut w, "b");
+    w.start();
+    let new = change(&w, true);
+    settle(&w);
+    restore_db(&mut w, &db);
+    w.start();
+    // 恢复之后、知道泄露之前。
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert!(s.leak.is_some());
+    w.r().layer.check().unwrap();
+    crate::recovery::lift(&w.r().meta).unwrap();
+    put_back(&mut w, "b");
+    w.start();
+    assert_attached(&w);
+    let bad: BTreeSet<_> = super::recovered_keys::keys_in_use(&w, "b");
+    assert!(!bad.is_empty());
+    let loc = w.status("b").id;
+    let written_with = |w: &World| w.r().meta.with(|c| keys::write_key(c, loc)).unwrap();
+    for _ in 0..4 {
+        w.r().layer.check().unwrap();
+        settle(&w);
+    }
+    assert!(!bad.contains(&written_with(&w)));
+    assert!(super::recovered_keys::keys_in_use(&w, "b").is_disjoint(&bad));
+    assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+    w.assert_reads(&all);
+    assert_ne!(old.master_id(), new.master_id());
+}
+
+/// 用一把主密钥写一个密钥文件，放到存储位置上：说写入用的是自己的那把。返回那把的编号。
+fn forge(w: &World, name: &str, master: &Secret, newer_by: u64) -> keys::KeyId {
+    use crate::keys::{Holds, KeyId, LockedKey, file};
+    let last = key_files(w, name).pop().unwrap();
+    let text = last.file_name().unwrap().to_string_lossy().to_string();
+    let (fs, location, seq) = file::parse_name(&text).unwrap();
+    let id = KeyId::random();
+    let with = (master.master_id(), master);
+    let mine = LockedKey::lock(fs, Holds::Data(location), (id, &Secret::random(), 1), with);
+    let f = file::KeyFile {
+        fs,
+        location,
+        seq: seq + newer_by,
+        master: master.master_id(),
+        write_key: id,
+        settled: false,
+        data_keys: vec![mine],
+        old_masters: Vec::new(),
+    };
+    let to = last.with_file_name(file::name(fs, location, f.seq));
+    std::fs::write(to, f.encode(master)).unwrap();
+    id
+}
+
+/// 拿着泄露了的主密钥、又能写存储位置的人放一个密钥文件，说写入用他的密钥：不跟着它。元数据库知道旧的泄露
+/// 了，或者恢复成还不知道的，都一样。
+#[test]
+fn a_key_file_made_with_a_leaked_master_key_is_not_followed() {
+    for restored in [false, true] {
+        let (mut w, old) = one(true);
+        let all: Files = (0..4).map(|i| w.write(i, 3000)).collect();
+        let db = save_db(&w, "db");
+        change(&w, true);
+        settle(&w);
+        settle(&w);
+        assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+        match restored {
+            true => restore_db(&mut w, &db),
+            false => w.stop(),
+        }
+        let theirs = forge(&w, "a", &old, 3);
+        w.start();
+        assert_attached(&w);
+        let loc = w.status("a").id;
+        let writes = w.r().meta.with(|c| keys::write_key(c, loc)).unwrap();
+        assert_ne!(writes, theirs, "恢复过 {restored}");
+        assert!(encryption::status(&w.r().meta).unwrap().leak.is_some());
+        let more = w.write(9, 3000);
+        for _ in 0..3 {
+            w.r().layer.check().unwrap();
+            settle(&w);
+        }
+        assert!(!super::recovered_keys::keys_in_use(&w, "a").contains(&theirs));
+        assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+        w.assert_reads(&all);
+        w.assert_reads(&[more]);
+    }
+}
+
+/// 泄露了的主密钥锁着的快照可能是别人造的：恢复时不自己选它，要用户指定。
+#[test]
+fn a_snapshot_made_with_a_leaked_master_key_is_not_picked_by_itself() {
+    let (mut w, old) = one(true);
+    w.write(1, 3000);
+    take(&w);
+    // 拿着旧主密钥的人自己做的：恢复旧的元数据库，把序号排到后面再取一份。
+    let db = save_db(&w, "db");
+    let before = save_disk(&mut w, "a", "before");
+    let new = change(&w, true);
+    settle(&w);
+    settle(&w);
+    let after = save_disk(&mut w, "a", "after");
+    swap_disk(&mut w, "a", &before);
+    swap_db(&mut w, &db);
+    w.start();
+    snapshot::raise_seq(&w.r().meta, 100).unwrap();
+    w.write(2, 3000);
+    take(&w);
+    let forged = snapshot_files(&w).pop().unwrap();
+    let name = forged.file_name().unwrap().to_string_lossy().to_string();
+    let bytes = std::fs::read(&forged).unwrap();
+    swap_disk(&mut w, "a", &after);
+    std::fs::write(&forged, bytes).unwrap();
+    w.stop();
+    let from = super::encryption::sources(&[w.location_dir("a")]);
+    let target = w.dir.path().join("recovered.db");
+    let with = Unlock {
+        dir: None,
+        given: vec![new.clone(), old.clone()],
+    };
+    let e = snapshot::recover(&from, None, None, &target, &with).unwrap_err();
+    assert!(e.to_string().contains(&name), "{e}");
+    assert!(!target.exists());
+    // 用户看过、指定它的照办。
+    snapshot::recover(&from, None, Some(&name), &target, &with).unwrap();
+}
+
+fn snapshot_files(w: &World) -> Vec<PathBuf> {
+    let all = super::encryption::files(&w.location_dir("a"));
+    let is = |p: &PathBuf| {
+        let n = p.file_name().unwrap().to_string_lossy();
+        snapshot::SnapshotName::parse(&n).is_some()
+    };
+    all.into_iter().filter(is).collect()
+}
+
+/// 换完之后，用泄露了的数据密钥造的副本不认。
+#[test]
+fn after_a_finished_leak_a_copy_under_a_leaked_key_is_not_accepted() {
+    let (mut w, _) = one(true);
+    let (id, _) = w.write(1, 3000);
+    let kept: Vec<_> = w
+        .object_files("a")
+        .into_iter()
+        .map(|f| (std::fs::read(&f).unwrap(), f))
+        .collect();
+    change(&w, true);
+    settle(&w);
+    settle(&w);
+    assert_eq!(encryption::status(&w.r().meta).unwrap().leak, None);
+    for f in w.object_files("a") {
+        std::fs::remove_file(f).unwrap();
+    }
+    for (bytes, f) in &kept {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, bytes).unwrap();
+    }
+    w.start();
+    assert!(w.r().layer.read_at(id, 0, u64::MAX).is_err());
+}
+
+/// 平常换过一次主密钥、之后才知道以前的泄露了：更早的快照还是那把锁着的，也换掉。
+#[test]
+fn learning_of_a_leak_later_replaces_the_older_snapshots_too() {
+    let (w, _) = one(true);
+    w.write(1, 3000);
+    take(&w);
+    change(&w, false);
+    settle(&w);
+    assert!(snapshot_files(&w).len() > 1);
+    w.r().meta.with(|c| encryption::begin_leak(c)).unwrap();
+    assert!(
+        !encryption::status(&w.r().meta)
+            .unwrap()
+            .leak
+            .unwrap()
+            .snapshots_left
+            .is_empty()
+    );
+    settle(&w);
+    assert_eq!(snapshot_files(&w).len(), 1);
 }

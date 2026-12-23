@@ -220,7 +220,7 @@ pub fn change_data_key(layer: &DataLayer, name: &str) -> Result<(), KeyError> {
 // ---- 主密钥 ----
 
 /// 怀疑主密钥泄露是什么时候说的；都换完了就没有了。
-fn leak(c: &rusqlite::Connection) -> Result<Option<u64>, DataError> {
+pub(crate) fn leak(c: &rusqlite::Connection) -> Result<Option<u64>, DataError> {
     let at: Option<String> = c
         .query_row("SELECT value FROM param WHERE key=?1", [LEAK_KEY], |r| {
             r.get(0)

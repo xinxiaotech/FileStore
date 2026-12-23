@@ -100,15 +100,19 @@ impl DataLayer {
     /// 密钥就不是文件用着的。`loc` 从来没有加密过时没有别的名字。
     ///
     /// 没有加密的名字只在还没有查过它的时候算：没有加密的文件谁都写得出大小和校验和一样的，平常只有
-    /// 记录说它没有加密才接受（见加密设计的“谁能改内容”）。
+    /// 记录说它没有加密才接受（见加密设计的“谁能改内容”）。用泄露了的密钥加密的别人也写得出来：换完
+    /// 之后就不找了。
     fn other_keys(&self, loc: LocationId, but: KeyId) -> Result<Vec<KeyId>, DataError> {
         let mut keys: Vec<KeyId> = self.meta.with(|c| {
+            let differ = crate::unchecked::may_differ(c, loc)?;
+            let leaked = differ || crate::encryption::leak(c)?.is_some();
             let mut st = c.prepare_cached(
-                "SELECT key_id FROM data_key WHERE location_id=?1 ORDER BY created_at DESC",
+                "SELECT key_id FROM data_key WHERE location_id=?1 AND (leaked=0 OR ?2)
+                 ORDER BY created_at DESC",
             )?;
-            let rows = st.query_map([loc.0.as_slice()], |r| key_at(r, 0))?;
+            let rows = st.query_map(params![loc.0.as_slice(), leaked], |r| key_at(r, 0))?;
             let mut keys: Vec<KeyId> = rows.collect::<Result<_, _>>()?;
-            if !keys.is_empty() && crate::unchecked::may_differ(c, loc)? {
+            if !keys.is_empty() && differ {
                 keys.push(KeyId::PLAIN);
             }
             Ok(keys)
