@@ -18,6 +18,8 @@ export interface Status {
   countedAt: number | null
   cacheOnlyObjectCount: number
   cacheOnlyBytes: number
+  /** 持久副本不到 copies 份的 object 有几个；各文件要的份数不一样时是 null。 */
+  short: { copies: number; objectCount: number } | null
   locationCount: number
   onlineLocationCount: number
   capacityTotal: number

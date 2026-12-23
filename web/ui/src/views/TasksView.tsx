@@ -104,24 +104,28 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
         {d.waiting != null && d.waiting.length > 0 && <WaitingCard waiting={d.waiting} onDrop={onDropWaiting} />}
         {d.unread != null && d.unread.count + d.unread.tooMany.length > 0 && <UnreadCard unread={d.unread} />}
         <div className="grid2">
-          <Card title="等待删除的旧数据">
+          <Card
+            title="等待删除的旧数据"
+            foot={
+              <>
+                {run('reclaim', '删除已到期的')}
+                {d.recoveryHold == null && d.pendingDeletes.some((p) => !p.offline) && <button type="button" className="btn" onClick={onDeleteNow}>现在就全部删…</button>}
+              </>
+            }
+          >
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">{graceText(d.graceMs)}常驻进程约每分钟看一次，到期的就删。</span>
               {d.pendingDeletes.length > 0 ? <PendingTable rows={d.pendingDeletes} held={d.recoveryHold != null} now={now} /> : <span>没有等着删除的旧数据。</span>}
               {d.waiting != null && d.waiting.length > 0 && <span className="muted">另有副本要先等别的存储位置上线才能确定删不删，不在这里：见<a href="#waiting" onClick={(e) => { e.preventDefault(); document.getElementById(WAITING_CARD)?.scrollIntoView({ behavior: 'smooth' }) }}>等存储位置上线才能删的副本</a>。</span>}
-              <div className="row">
-                {run('reclaim', '删除已到期的')}
-                {d.recoveryHold == null && d.pendingDeletes.some((p) => !p.offline) && <button type="button" className="btn" onClick={onDeleteNow}>现在就全部删…</button>}
-              </div>
             </div>
           </Card>
           {c ? (
-          <Card title="完整性检查" right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
+          <Card title="完整性检查" foot={run('check', '检查', 'btn primary')} right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
               {c.at == null ? <span>还没有做完过一次检查。</span> : (
                 <>
-                  <div className="grid4">
+                  <div className="grid4 figures">
                     {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
                       <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
                     ))}
@@ -157,15 +161,13 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
                 </Note>
               ))}
               {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本接入不上（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
-              <div>{run('check', '检查', 'btn primary')}</div>
             </div>
           </Card>
           ) : (
-          <Card title="完整性检查" right={todo}>
+          <Card title="完整性检查" foot={run('check', '检查', 'btn primary')} right={todo}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">逐个副本读出并核对大小和校验和，做完自动修复。接入不上的副本只计数，不下结论。</span>
               <div className="row"><span className="muted">上次检查的时间和结果、受影响的文件</span>{todo}</div>
-              <div>{run('check', '检查', 'btn primary')}</div>
             </div>
           </Card>
           )}
@@ -205,7 +207,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
               )}
             </div>
           </Card>
-          <Card title="孤儿与一致性检查" right={<Pending state="待设计" />}>
+          <Card title="孤儿与一致性检查" foot={<button type="button" className="btn" onClick={() => onMaintain('orphans')}>检查</button>} right={<Pending state="待设计" />}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">发现元数据之外的问题：存储位置里有 object 而元数据没有记录；记录指向不存在的 blob；没有任何记录引用的 blob。</span>
               {d.orphans ? (
@@ -216,7 +218,6 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
               ) : (
                 <div className="row"><span className="muted">各类问题发现了多少、怎么处理</span>{todo}</div>
               )}
-              <div><button type="button" className="btn" onClick={() => onMaintain('orphans')}>检查</button></div>
             </div>
           </Card>
         </div>
@@ -343,22 +344,24 @@ function QuarantineCard({ copies, total, onDelete, onOpenFile }: { copies: Quara
           <Note kind="warn">{`其中 ${total.blocked.toLocaleString()} 份所属的 object 现在只能放在被隔离的副本所在的存储位置上，而同一个 object 在一个存储位置上只能有一个文件：删除被隔离的副本后才能在那里补一份，在那之前这些文件副本不足。`}</Note>
         )}
         <div className="table-wrap">
-          <table>
-            <thead><tr><th aria-label="选择" /><th>存储位置</th><th>文件</th><th>问题</th><th>占用</th><th>隔离于</th><th>补齐</th></tr></thead>
+          <table className="narrow">
+            <thead><tr><th aria-label="选择" /><th>存储位置</th><th>文件</th><th>问题</th><th className="num">占用</th><th>隔离于</th><th>补齐</th></tr></thead>
             <tbody>
               {shown.map((q) => (
                 <tr key={q.id}>
                   <td><input type="checkbox" aria-label={`选择 ${q.file ?? `object ${q.objectId.slice(0, 6)}`} 在 ${q.location} 上的副本`} checked={picked.has(q.id)} onChange={(e) => toggle(q.id, e.target.checked)} /></td>
-                  <td>{q.location}</td>
-                  <td>
-                    {q.file ? <a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(q.file!) }}>{q.file}</a> : <span className="muted">没有文件指向它</span>}
-                    {q.fileCount > 1 && <span className="muted">{` 等 ${q.fileCount} 个文件`}</span>}
-                    <span className="muted" style={{ display: 'block' }}>object <span className="mono">{q.objectId.slice(0, 6)}</span></span>
+                  <td data-label="存储位置">{q.location}</td>
+                  <td data-label="文件">
+                    <div>
+                      {q.file ? <a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(q.file!) }}>{q.file}</a> : <span className="muted">没有文件指向它</span>}
+                      {q.fileCount > 1 && <span className="muted">{` 等 ${q.fileCount} 个文件`}</span>}
+                      <span className="muted" style={{ display: 'block' }}>object <span className="mono">{q.objectId.slice(0, 6)}</span></span>
+                    </div>
                   </td>
-                  <td><Chip kind="bad">{q.reason === 'corrupt' ? '损坏' : '丢失'}</Chip></td>
-                  <td>{q.bytes == null ? '—' : size(q.bytes)}</td>
-                  <td>{dateTime(q.at)}</td>
-                  <td><Chip kind={q.refill === 'done' ? 'ok' : q.refill === 'waiting' ? 'info' : 'warn'}>{REFILL_TEXT[q.refill]}</Chip></td>
+                  <td data-label="问题"><Chip kind="bad">{q.reason === 'corrupt' ? '损坏' : '丢失'}</Chip></td>
+                  <td className="num" data-label="占用">{q.bytes == null ? '—' : size(q.bytes)}</td>
+                  <td data-label="隔离于">{dateTime(q.at)}</td>
+                  <td data-label="补齐"><Chip kind={q.refill === 'done' ? 'ok' : q.refill === 'waiting' ? 'info' : 'warn'}>{REFILL_TEXT[q.refill]}</Chip></td>
                 </tr>
               ))}
             </tbody>

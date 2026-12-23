@@ -170,7 +170,7 @@ export function PolicyView(p: PolicyViewProps) {
               ? <Note kind="info">五个部分分别决定：每一部分用排在最前面、命中并且设置了它的那条绑定；都没有就用文件系统级设置。“—”表示这条绑定不管这一部分。</Note>
               : <Note kind="info">按文件标签给文件绑定策略还没有实现：现在所有文件都用下面的文件系统级设置。</Note>}
             <div className="table-wrap">
-              <table style={{ minWidth: 860 }}>
+              <table className="narrow" style={{ minWidth: 860 }}>
                 <thead>
                   <tr>
                     <th>顺序</th><th>文件标签</th>
@@ -188,9 +188,9 @@ export function PolicyView(p: PolicyViewProps) {
                           <button type="button" className="btn small" aria-label={`第 ${i + 1} 条下移`} disabled={i === bindings.length - 1} onClick={() => p.onMove(r.id, 1)}>↓</button>
                         </div>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>{tagsText(r.condition)}</td>
-                      {PARTS.map((x) => <td key={x.key} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
-                      <td>
+                      <td data-label="文件标签" style={{ whiteSpace: 'nowrap' }}>{tagsText(r.condition)}</td>
+                      {PARTS.map((x) => <td key={x.key} data-label={x.label} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
+                      <td data-label="命中的文件">
                         <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
                           {r.fileCount.toLocaleString()}
                           {r.placement === undefined ? <Pending state="未实现">预期位置是否达成</Pending> : <PlacementState s={r.placement} files={r.fileCount} />}
@@ -203,12 +203,14 @@ export function PolicyView(p: PolicyViewProps) {
                     <td style={{ whiteSpace: 'nowrap' }}><b>最后</b></td>
                     <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
                     {PARTS.map((x) => (
-                      <td key={x.key} style={p.fsLevel.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
-                        {p.fsLevel.parts[x.key] ?? todo}
-                        {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
+                      <td key={x.key} data-label={x.label} style={p.fsLevel.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
+                        <div>
+                          {p.fsLevel.parts[x.key] ?? todo}
+                          {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
+                        </div>
                       </td>
                     ))}
-                    <td style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.fsLevel.filesAgo && <><br />{`文件数是 ${p.fsLevel.filesAgo}数的`}</>}</div></> : todo}</td>
+                    <td data-label="命中的文件" style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <div>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.fsLevel.filesAgo && <><br />{`文件数是 ${p.fsLevel.filesAgo}数的`}</>}</div></div> : todo}</td>
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
@@ -323,7 +325,7 @@ export function PolicyView(p: PolicyViewProps) {
             <Note kind="info">副本要求描述在哪些存储位置各放一份。预期位置、读缓存、写缓存都从这里选。</Note>
             {requirements.map((x) => (
               <div key={x.name} data-requirement={x.name} className={'row' + (x.name === p.focusRequirement ? ' focused' : '')} style={{ padding: '12px 0', borderBottom: '1px solid var(--line-soft)', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 16 }}>
-                <div style={{ flex: '0 0 96px' }}>
+                <div style={{ flex: '0 0 clamp(96px, 22%, 200px)', overflowWrap: 'anywhere' }}>
                   <div className="row-title">{x.name}</div>
                   <span className="muted">{x.usedBy.length ? x.usedBy.map((u) => <div key={u}>{u}</div>) : '没有用到'}</span>
                 </div>

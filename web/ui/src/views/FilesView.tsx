@@ -85,8 +85,8 @@ export function FilesView(p: FilesViewProps) {
         <div className="list">
           <Card>
             <div className="table-wrap">
-              <table>
-                <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>副本状态{noFileHealth ? <> <Pending state="未实现" /></> : noDirHealth && <> <Pending state="未实现">目录的汇总</Pending></>}</th></tr></thead>
+              <table className="narrow file-list">
+                <thead><tr><th>名称</th><th className="num">大小</th><th>修改时间</th><th>副本状态{noFileHealth ? <> <Pending state="未实现" /></> : noDirHealth && <> <Pending state="未实现">目录的汇总</Pending></>}</th></tr></thead>
                 <tbody>
                   {p.entries.length === 0 && (
                     <tr><td colSpan={4} className="muted">{p.filter.query.trim() || p.filter.problemsOnly ? '没有符合筛选条件的文件或目录。' : '这个目录是空的。点“上传”或把文件拖进来。'}</td></tr>
@@ -112,7 +112,7 @@ export function FilesView(p: FilesViewProps) {
                             {e.name}
                           </button>
                         </td>
-                        <td className="muted">{e.size == null ? '—' : size(e.size)}</td>
+                        <td className="muted num">{e.size == null ? '—' : size(e.size)}</td>
                         <td className="muted" style={{ whiteSpace: 'nowrap' }}>{date(e.mtime)}</td>
                         <td>
                           {h ? <Chip kind={h.kind}>{h.text}</Chip> : <span className="muted">—</span>}

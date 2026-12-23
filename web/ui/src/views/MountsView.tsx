@@ -94,14 +94,14 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
             <p style={{ margin: 0 }}>还没有挂载。在下面新建一个，之后可以在 {d.host} 上像普通目录一样使用。</p>
           ) : (
             <div className="table-wrap">
-              <table style={{ minWidth: 720 }}>
+              <table className="narrow" style={{ minWidth: 720 }}>
                 <thead><tr><th>挂载点</th><th>挂载的子目录</th><th>选项</th><th>状态</th><th /></tr></thead>
                 <tbody>
                   {d.mounts.map((m) => (
                     <tr key={m.mountpoint}>
                       <td className="mono">{m.mountpoint}</td>
-                      <td>{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
-                      <td>
+                      <td data-label="子目录">{m.subtree === '/' ? '整个文件系统（根目录）' : m.subtree}</td>
+                      <td data-label="选项">
                         <span className="stack" style={{ gap: 4 }}>
                           <span>{optionsText(m)}</span>
                           <label className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
@@ -111,7 +111,7 @@ export function MountsView({ data: d, busy, onForm, onMount, onUnmount, onRemoun
                           {m.thisRunOnly && <small className="muted">前台运行的 mount 在命令行上给的，只在这次运行里有效</small>}
                         </span>
                       </td>
-                      <td>{statusCell(m)}</td>
+                      <td data-label="状态">{statusCell(m)}</td>
                       <td>
                         {m.status === 'mounted' ? (
                           <button type="button" className="btn small" onClick={() => onUnmount(m.mountpoint)}>卸载</button>

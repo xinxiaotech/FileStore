@@ -9,18 +9,29 @@
 .fs * { box-sizing: border-box; }
 .fs h1 { margin: 0; font-size: 24px; font-weight: 700; }
 .fs h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.fs .lead { margin: 6px 0 0; color: var(--muted); font-size: 13px; max-width: 720px; line-height: 1.6; }
+.fs .lead { margin: 6px 0 0; color: var(--muted); font-size: 13px; max-width: 800px; line-height: 1.6; text-wrap: pretty; }
 .fs .muted { color: var(--muted); font-size: 12px; }
 .fs .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
 
-.fs .page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 22px; }
+.fs .page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 22px; }
+.fs .page-head > :first-child { flex: 1; min-width: 0; }
+.fs .page-head > :last-child { flex: none; }
+@media (max-width: 760px) { .fs .page-head { flex-wrap: wrap; } .fs .page-head > :first-child { flex-basis: 100%; } .fs .page-head > :last-child { flex: 0 1 auto; } }
 .fs .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .fs .stack { display: flex; flex-direction: column; gap: 16px; }
-.fs .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.fs .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 @media (max-width: 900px) { .fs .cols { grid-template-columns: minmax(0, 1fr); } }
 
 .fs .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-width: 0; }
 .fs .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.fs .card-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: auto; padding-top: 16px; }
+/* 并排的卡片一样高，底部的按钮对齐 */
+.fs .cols > .card, .fs .grid2 > .card, .fs .grid3 > .card { display: flex; flex-direction: column; }
+/* 两栏各放几张卡片：最后一张撑到同一条底边 */
+.fs .columns > .stack > .card:last-child, .fs .detailcols > .stack > .card:last-child { flex: 1; }
+/* 一张卡片里分左右两栏 */
+.fs .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 40px; }
+@media (max-width: 1100px) { .fs .split { grid-template-columns: minmax(0, 1fr); } }
 
 .fs .btn { white-space: nowrap; font: inherit; font-size: 13px; font-weight: 500; min-height: 44px; padding: 0 14px; border-radius: 8px; border: 1px solid #c9cac3; background: #fff; color: var(--fg); cursor: pointer; }
 .fs .btn:hover:not(:disabled) { border-color: var(--accent); }
@@ -104,7 +115,7 @@
 .fs tr.selected .chip, .fs .picker li.on .chip { background: var(--surface); } /* 选中行的底色和浅色标签的底色太近，标签换成白底 */
 .fs .row-title { font-weight: 600; }
 
-.fs .kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; font-size: 13px; margin: 0; }
+.fs .kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; font-size: 13px; margin: 0; align-items: baseline; }
 .fs .kv dt { color: var(--muted); }
 .fs .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .fs .label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
@@ -167,20 +178,66 @@
 .fs .radio { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; min-height: 44px; }
 .fs .radio input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
 .fs .radio b { font-weight: 600; }
-.fs .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
-.fs .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.fs .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.fs .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .fs .grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
 @media (max-width: 1000px) { .fs .grid3, .fs .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 700px) { .fs .grid2, .fs .grid3, .fs .grid4 { grid-template-columns: minmax(0, 1fr); } }
-.fs .stat { padding: 18px; }
-.fs .stat-value { font-size: 28px; font-weight: 700; margin: 6px 0 4px; }
+/* 两列放三张时，最后一张占满一行，不单独留半行 */
+@media (min-width: 701px) and (max-width: 1000px) { .fs .grid3 > :last-child:nth-child(odd) { grid-column: 1 / -1; } }
+.fs .grid4.figures { gap: 12px 16px; }
+@media (max-width: 700px) { .fs .grid2, .fs .grid3 { grid-template-columns: minmax(0, 1fr); } }
+/* 一排数字：标题、数字、说明各占一行，几张卡片之间对齐 */
+.fs .stats { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 16px; }
+.fs .stat { padding: 16px 18px; display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 6px; }
+.fs .stat-value { font-size: 28px; font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.fs .stat .chip { white-space: normal; border-radius: 12px; }
+@media (max-width: 1000px) {
+  .fs .stats { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fs .stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+@media (max-width: 700px) {
+  .fs .stats { gap: 12px; }
+  .fs .stat { padding: 14px; }
+  .fs .stat-value { font-size: 22px; }
+}
 .fs .sep { border-top: 1px solid var(--line); padding-top: 12px; }
 .fs .item { display: flex; gap: 14px; align-items: flex-start; padding: 14px 0; border-bottom: 1px solid var(--line-soft); }
 .fs .item .grow { flex: 1; min-width: 0; }
 .fs .item .title { font-weight: 600; }
 .fs .item .desc { color: var(--muted); font-size: 13px; margin-top: 4px; line-height: 1.6; }
-.fs .big { font-size: 22px; font-weight: 700; }
-.fs .num { text-align: right; }
+.fs .items > .item:first-child { padding-top: 0; }
+.fs .items > .item:last-child { padding-bottom: 0; border-bottom: 0; }
+.fs .item > .btn { min-width: 80px; }
+.fs .item > .chip { min-width: 84px; justify-content: center; }
+/* 概览里的一个存储位置：名称、空间、状态各占一列，几行之间对齐 */
+.fs .loc-row { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 5fr) minmax(0, 3fr); gap: 8px 24px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--line-soft); }
+.fs .loc-row:first-child { padding-top: 0; }
+.fs .loc-row:last-child { padding-bottom: 0; border-bottom: 0; }
+@media (max-width: 700px) {
+  .fs .item { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; }
+  .fs .item > .chip { justify-self: start; }
+  .fs .item > .grow { grid-column: 1 / -1; grid-row: 2; }
+  .fs .loc-row { grid-template-columns: minmax(0, 1fr); }
+}
+.fs .big { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.fs th.num, .fs td.num { text-align: right; font-variant-numeric: tabular-nums; }
+/* 窄屏上表格的每一行改成一块，表头的名字写在每个数的前面，不用左右滚动 */
+@media (max-width: 700px) {
+  .fs table.narrow { min-width: 0 !important; }
+  .fs table.narrow, .fs table.narrow tbody { display: block; }
+  .fs table.narrow thead { display: none; }
+  .fs table.narrow tr { display: block; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .fs table.narrow tr:last-child { border-bottom: 0; }
+  .fs table.narrow tr.selected { margin: 0 -12px; padding: 12px; }
+  .fs table.narrow td { display: block; width: auto; padding: 3px 0; border: 0; text-align: left; overflow-wrap: anywhere; white-space: normal !important; }
+  .fs table.narrow td:empty { display: none; }
+  .fs table.narrow td[data-label] { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; align-items: baseline; }
+  .fs table.narrow td[data-label] > .chip { justify-self: start; }
+  .fs table.file-list tr { padding: 6px 0; }
+  .fs table.file-list td { display: inline-block; margin-right: 12px; }
+  .fs table.file-list td:first-child { display: block; margin: 0; }
+  .fs table.narrow td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: 12px; }
+}
 .fs tr.dim { opacity: .62; }
 .fs .crumbs { display: flex; gap: 6px; align-items: center; font-size: 14px; flex-wrap: wrap; overflow-wrap: anywhere; } /* 很长的目录名在窄屏上折行，不撑出横向滚动 */
 .fs .crumbs a { color: var(--accent); }
@@ -201,6 +258,7 @@
 .fs .center { max-width: 720px; margin: 0 auto; padding: 56px 24px 64px; }
 
 .fs .files table { min-width: 0; }
+.fs .file-list th:first-child { width: 45%; }
 .fs .files .list td .chip { white-space: normal; }
 .fs .ico { vertical-align: -3px; margin-right: 8px; color: var(--muted); }
 
@@ -212,7 +270,7 @@
 .fs .note.info > i { width: 8px; height: 8px; border-radius: 50%; background: none; border: 2px solid currentColor; }
 
 /* 存储结构：tile 格子、slice 叠层 */
-.fs .detailcols { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.fs .detailcols { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 16px; }
 @media (max-width: 900px) { .fs .detailcols { grid-template-columns: minmax(0, 1fr); } }
 .fs .legend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .fs .tilegrid { display: grid; grid-template-columns: repeat(auto-fill, 14px); gap: 3px; }

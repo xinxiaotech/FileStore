@@ -24,7 +24,7 @@ export const overviewBusy: OverviewData = {
   cacheOnlyBytes: 1.8 * GiB,
   cacheOnlyAt: ['内置 SSD'],
   // 写缓存里正在复制的 263 个，加上只有一份、要等 WD-8T 上线才能补第二份的（Seagate 上 936 个、WD-8T 上 615 个）。
-  unmet: { objectCount: 1814, note: '多数要等外置盘 WD-8T 上线' },
+  short: { copies: 2, objectCount: 1814 },
   attention: [
     {
       level: 'bad',
@@ -85,7 +85,7 @@ export const overviewCalm: OverviewData = {
   locationsNote: '全部在线',
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
-  unmet: { objectCount: 0, note: '全部达成' },
+  short: { copies: 2, objectCount: 0 },
   attention: [],
   locations: healthy,
   ...space(healthy),
@@ -120,7 +120,7 @@ export const overviewFresh: OverviewData = {
   ...space([firstDisk]),
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
-  unmet: { objectCount: 0, note: '全部达成' },
+  short: { copies: 1, objectCount: 0 },
   tasks: [],
   metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: null } },
   access: { ...overviewBusy.access, webdav: null, mountCount: 0 },

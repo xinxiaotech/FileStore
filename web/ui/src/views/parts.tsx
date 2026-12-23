@@ -49,7 +49,8 @@ export function Bar({ percent, tone, label = '已用' }: { percent: number; tone
   )
 }
 
-export function Card({ title, right, children }: { title?: ReactNode; right?: ReactNode; children: ReactNode }) {
+/** 卡片。foot：底部的按钮；并排的卡片一样高，按钮都贴着底边。 */
+export function Card({ title, right, foot, children }: { title?: ReactNode; right?: ReactNode; foot?: ReactNode; children: ReactNode }) {
   return (
     <section className="card">
       {(title || right) && (
@@ -59,6 +60,7 @@ export function Card({ title, right, children }: { title?: ReactNode; right?: Re
         </div>
       )}
       {children}
+      {foot && <div className="card-foot">{foot}</div>}
     </section>
   )
 }
@@ -349,7 +351,7 @@ export function Stat({ label, value, chip }: { label: ReactNode; value: ReactNod
     <section className="card stat">
       <div className="muted">{label}</div>
       <div className="stat-value">{value}</div>
-      {chip}
+      <div>{chip}</div>
     </section>
   )
 }

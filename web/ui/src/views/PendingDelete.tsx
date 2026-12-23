@@ -17,15 +17,15 @@ export function PendingHere(p: { pending: PendingDelete; offline: boolean; grace
 export function PendingTable(p: { rows: PendingDeleteAt[]; held: boolean; now: number }) {
   return (
     <div className="table-wrap">
-      <table style={{ minWidth: 0 }}>
+      <table className="narrow" style={{ minWidth: 0 }}>
         <thead><tr><th>存储位置</th><th className="num">份数</th><th>大小</th><th>什么时候</th></tr></thead>
         <tbody>
           {p.rows.map((r) => (
             <tr key={r.locationId}>
               <td>{r.location}</td>
-              <td className="num">{r.count.toLocaleString()}</td>
-              <td>{pendingSizeText(r).replace(/^共 /, '')}</td>
-              <td>{p.held ? '恢复保护解除之后' : pendingWhenText(r, p.now, r.offline)}</td>
+              <td className="num" data-label="份数">{r.count.toLocaleString()}</td>
+              <td data-label="大小">{pendingSizeText(r).replace(/^共 /, '')}</td>
+              <td data-label="什么时候">{p.held ? '恢复保护解除之后' : pendingWhenText(r, p.now, r.offline)}</td>
             </tr>
           ))}
         </tbody>

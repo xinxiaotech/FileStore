@@ -40,7 +40,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
   return (
     <div className="fs">
       <PageHead title="设置" lead="文件系统本身的信息、备份、访问方式和文件系统级设置。" />
-      <div className="grid2">
+      <div className="grid2 columns">
         <div className="stack">
           <Card title="文件系统">
             <Kv
@@ -74,37 +74,8 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
             </div>
           </Card>
           <SnapshotCard snapshot={d.snapshot} now={now} onNow={onSnapshotNow} onSettings={onSnapshotSettings} />
-          <Card title="多机访问" right={<Pending state="待决定">是否做</Pending>}>
-            <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">让别的机器上的程序（如容器平台的节点）通过薄客户端使用同一个文件系统。存储位置仍只被这台机器接入。</span>
-              {d.nodes ? (
-                <table style={{ minWidth: 0 }}>
-                  <thead><tr><th>节点</th><th>角色</th><th>子树</th><th>状态</th></tr></thead>
-                  <tbody>{d.nodes.map((n) => <tr key={n.name}><td>{n.name}</td><td>{n.role}</td><td>{n.subtree}</td><td>{n.status}</td></tr>)}</tbody>
-                </table>
-              ) : (
-                <div className="row"><span className="muted">节点列表</span>{todo}</div>
-              )}
-              <div><Pending state="待设计">把子树交给指定节点管理（归属权、就近缓存、跨子树改名的限制）</Pending></div>
-            </div>
-          </Card>
         </div>
         <div className="stack">
-          <Card title="访问与登录" right={<Pending state="待决定">登录方案</Pending>}>
-            <div className="stack" style={{ gap: 12 }}>
-              <Kv label={110} rows={[['网页监听', d.access.listen || '—'], ['登录', d.access.auth ? '已设置' : '未设置'], ['WebDAV', d.access.webdav ? `已开启 · ${d.access.webdav}` : '未开启']]} />
-              <Note kind="info">
-                {d.access.auth
-                  ? '已设置登录：所有请求（界面、接口、WebDAV）都要通过 HTTP Basic 认证。它在明文 HTTP 上不安全，请放在加密的代理之后。'
-                  : '没有设置登录时，只接受本机地址的请求，挂载、卸载、浏览服务器目录也只允许本机。监听在其他地址前请先设置登录，并放在加密代理之后。'}
-              </Note>
-              <div className="row">
-                <button type="button" className="btn" onClick={onSetAuth}>{d.access.auth ? '修改登录' : '设置登录'}</button>
-                <button type="button" className="btn" onClick={onWebdavHelp}>WebDAV 使用说明</button>
-              </div>
-              <span className="muted">现在只有一组共用的 HTTP Basic 账号；多用户、会话、令牌，以及 WebDAV 单独的应用密码、只读密码都还没定。</span>
-            </div>
-          </Card>
           {f && d.defaults ? (
           <Card title="文件系统级设置">
             <div className="stack" style={{ gap: 14 }}>
@@ -152,6 +123,35 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
             <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知；还有删副本前的核对和压缩。</span>
           </Card>
           )}
+          <Card title="访问与登录" right={<Pending state="待决定">登录方案</Pending>}>
+            <div className="stack" style={{ gap: 12 }}>
+              <Kv label={110} rows={[['网页监听', d.access.listen || '—'], ['登录', d.access.auth ? '已设置' : '未设置'], ['WebDAV', d.access.webdav ? `已开启 · ${d.access.webdav}` : '未开启']]} />
+              <Note kind="info">
+                {d.access.auth
+                  ? '已设置登录：所有请求（界面、接口、WebDAV）都要通过 HTTP Basic 认证。它在明文 HTTP 上不安全，请放在加密的代理之后。'
+                  : '没有设置登录时，只接受本机地址的请求，挂载、卸载、浏览服务器目录也只允许本机。监听在其他地址前请先设置登录，并放在加密代理之后。'}
+              </Note>
+              <div className="row">
+                <button type="button" className="btn" onClick={onSetAuth}>{d.access.auth ? '修改登录' : '设置登录'}</button>
+                <button type="button" className="btn" onClick={onWebdavHelp}>WebDAV 使用说明</button>
+              </div>
+              <span className="muted">现在只有一组共用的 HTTP Basic 账号；多用户、会话、令牌，以及 WebDAV 单独的应用密码、只读密码都还没定。</span>
+            </div>
+          </Card>
+          <Card title="多机访问" right={<Pending state="待决定">是否做</Pending>}>
+            <div className="stack" style={{ gap: 12 }}>
+              <span className="muted">让别的机器上的程序（如容器平台的节点）通过薄客户端使用同一个文件系统。存储位置仍只被这台机器接入。</span>
+              {d.nodes ? (
+                <table style={{ minWidth: 0 }}>
+                  <thead><tr><th>节点</th><th>角色</th><th>子树</th><th>状态</th></tr></thead>
+                  <tbody>{d.nodes.map((n) => <tr key={n.name}><td>{n.name}</td><td>{n.role}</td><td>{n.subtree}</td><td>{n.status}</td></tr>)}</tbody>
+                </table>
+              ) : (
+                <div className="row"><span className="muted">节点列表</span>{todo}</div>
+              )}
+              <div><Pending state="待设计">把子树交给指定节点管理（归属权、就近缓存、跨子树改名的限制）</Pending></div>
+            </div>
+          </Card>
           <Card title="危险操作">
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <div><b>停止常驻进程</b><div className="muted">先卸载全部挂载，再退出。</div></div>
