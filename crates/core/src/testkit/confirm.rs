@@ -882,7 +882,7 @@ fn drop_waiting(w: &Waits, at: usize, cache: bool, surplus: bool) -> DropWaiting
         location: lid(at),
         cache,
         surplus,
-        confirm: w.at[&lid(at)].batch.digest,
+        confirm: w.at[&lid(at)].batch.confirm(cache, surplus),
     }
 }
 
@@ -984,6 +984,10 @@ fn not_waiting_deletes_just_the_batch_that_was_shown() {
     let cache = *at(&m, o).iter().next().unwrap();
     m.set_offline(durable, true);
     let shown = m.layer.waits().unwrap();
+    // 看的是只删缓存副本，不能拿去连多余的也删。
+    let mut other = drop_waiting(&shown, durable, true, false);
+    other.surplus = true;
+    assert!(m.layer.drop_waiting_with(&other, &mut |_, _| true).is_err());
     // 只勾多余的副本：没有这一类，什么都不删。
     let r = m
         .layer
@@ -1018,6 +1022,35 @@ fn not_waiting_deletes_just_the_batch_that_was_shown() {
     assert!(m.controls[cache].contains(o), "文件过了宽限期才删");
     m.set_offline(durable, false);
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+/// 要删的还是那几份，但删完只剩那里有副本的文件变多了：和用户看过的不一样，不做。
+#[test]
+fn not_waiting_is_refused_when_more_files_would_be_left_only_there() {
+    // 缓存副本在 0 或 1，持久副本在 2 和 3，都离线：等 2，删完还有 3 上的。
+    let mut policy = cached(false, true);
+    policy.expected_placement[0].count = crate::placement::Count::N(2);
+    let m = Multi::new(4, policy);
+    let (_, o) = one_object(&m);
+    m.layer.reconcile().unwrap();
+    m.layer.flush_verified();
+    m.clock.advance(Duration::from_secs(1000));
+    m.set_offline(2, true);
+    m.set_offline(3, true);
+    let shown = m.layer.waits().unwrap();
+    let batch = &shown.at[&lid(2)].batch;
+    assert_eq!((batch.cache.0, batch.only_there), (1, [0, 0, 0]));
+    m.quarantine(o, lid(3), QuarantineReason::Missing);
+    let now = m.layer.waits().unwrap();
+    let batch = &now.at[&lid(2)].batch;
+    assert_eq!((batch.cache.0, batch.only_there), (1, [1, 0, 1]));
+    let what = drop_waiting(&shown, 2, true, false);
+    let e = m.layer.drop_waiting_with(&what, &mut |_, _| true);
+    assert!(e.unwrap_err().to_string().contains("重新看过"));
+    assert_eq!(at(&m, o).len(), 2);
+    let what = drop_waiting(&now, 2, true, false);
+    let done = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    assert_eq!((done.cache.0, done.kept), (1, 0));
 }
 
 /// 不等了也照样先读在线的：读出有问题的不删。

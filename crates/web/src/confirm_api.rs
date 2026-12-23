@@ -151,19 +151,22 @@ pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
         .find(|l| l.name == name)
         .map(|l| l.id)
         .ok_or_else(|| (404, format!("没有名为 {name} 的存储位置")))?;
+    // 界面上看得到各种勾法删完会怎样，带回的是整批的摘要。
+    let shown = Digest::parse(param(req, "confirm")?)
+        .ok_or_else(|| bad("confirm 要照抄 /api/waiting 给的"))?;
+    let (cache, surplus) = (flag(req, "cache")?, flag(req, "surplus")?);
     let what = DropWaiting {
         location,
-        cache: flag(req, "cache")?,
-        surplus: flag(req, "surplus")?,
-        confirm: Digest::parse(param(req, "confirm")?)
-            .ok_or_else(|| bad("confirm 要照抄 /api/waiting 给的"))?,
+        cache,
+        surplus,
+        confirm: shown.for_kinds(cache, surplus),
     };
     if !what.cache && !what.surplus {
         return Err(bad("没有说要删哪一类"));
     }
     let now = counts::waits(svc, true).ok_or_else(crate::uncounted)?;
     let batch = now.value.0.at.get(&location).map(|w| w.batch.digest);
-    if batch != Some(what.confirm) {
+    if batch != Some(shown) {
         return Err((409, CHANGED.into()));
     }
     let (layer, events) = (svc.layer.clone(), svc.events.clone());

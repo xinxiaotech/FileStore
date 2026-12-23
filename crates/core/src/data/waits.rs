@@ -56,7 +56,15 @@ pub struct Batch {
     pub surplus: Amount,
     /// 只删缓存副本、只删多余的、两类都删之后，各有几个文件（里的 object）只剩那个存储位置上的副本。
     pub only_there: [usize; 3],
+    /// 有哪几份、`only_there` 是多少。
     pub digest: Digest,
+}
+
+impl Batch {
+    /// 确认删掉其中的这几类时要带回的摘要：看的是一种勾法，不能拿去确认另一种。
+    pub fn confirm(&self, cache: bool, surplus: bool) -> Digest {
+        self.digest.for_kinds(cache, surplus)
+    }
 }
 
 /// 每个在等的存储位置最多列出几个文件。
@@ -228,7 +236,7 @@ pub struct DropWaiting {
     /// 删哪几类。
     pub cache: bool,
     pub surplus: bool,
-    /// 用户看过的那一批的摘要。
+    /// 用户看过的那一批、这样勾时的摘要（见 [`Batch::confirm`]）。
     pub confirm: Digest,
 }
 
@@ -267,10 +275,15 @@ impl DataLayer {
     /// 现在等待确认的副本。存储位置都读得到时不用看副本；否则要看一遍，在只读的连接上，副本很多时要
     /// 几秒，期间别的操作照常。恢复保护期间什么都不删，没有在等的。
     pub fn waits(&self) -> Result<Waits, DataError> {
+        Ok(self.sum_up(&self.waiting_items()?))
+    }
+
+    /// 按在等哪个存储位置汇总。
+    fn sum_up(&self, items: &[Item]) -> Waits {
         let view = self.view();
         let mut out = Waits::default();
         let mut files: BTreeMap<LocationId, [BTreeSet<BlobId>; 4]> = BTreeMap::new();
-        for item in self.waiting_items()? {
+        for item in items {
             let needs = &item.outcome.needs;
             for need in needs {
                 let w = out.at.entry(*need).or_default();
@@ -317,8 +330,11 @@ impl DataLayer {
             for (i, only) in w.batch.only_there.iter_mut().enumerate() {
                 *only = blobs[i].len();
             }
+            if w.batch.cache.0 + w.batch.surplus.0 > 0 {
+                w.batch.digest.add_numbers(w.batch.only_there);
+            }
         }
-        Ok(out)
+        out
     }
 
     fn waiting_items(&self) -> Result<Vec<Item>, DataError> {
@@ -502,13 +518,9 @@ impl DataLayer {
         crate::recovery::refuse_while_held(&self.meta)?;
         let mut items = self.waiting_items()?;
         items.retain(|i| i.outcome.needs == [what.location]);
-        let mut digest = Digest::default();
-        for i in &items {
-            for d in &i.drops {
-                digest.add(i.tag(d), i.object);
-            }
-        }
-        if digest != what.confirm {
+        let batch = self.sum_up(&items).at.remove(&what.location);
+        let batch = batch.unwrap_or_default().batch;
+        if batch.confirm(what.cache, what.surplus) != what.confirm {
             return Err(DataError::Invalid(CHANGED.into()));
         }
         for i in &mut items {

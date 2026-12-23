@@ -2294,7 +2294,10 @@ pub(crate) fn drop_waiting_of(
         if !cache {
             again += " --no-cache";
         }
-        lines.push(format!("确认要删：{again} --confirm {}", batch.digest));
+        lines.push(format!(
+            "确认要删：{again} --confirm {}",
+            batch.confirm(cache, surplus)
+        ));
     }
     for l in lines {
         writeln!(out, "{l}").map_err(|e| e.to_string())?;

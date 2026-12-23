@@ -3611,7 +3611,17 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     let said = cli(&db, &["maintain", "drop-waiting", "d1", "--surplus"]);
     assert!(said.contains("2 个文件只剩 d1 上的副本"), "{said}");
     let code = said.rsplit("--confirm ").next().unwrap().trim().to_string();
-    assert!(shown.contains(&code), "{shown}");
+    // 看的是连多余的一起删，不能拿去确认别的勾法。
+    let refused = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["maintain", "drop-waiting", "d1", "--surplus", "--no-cache"])
+        .arg(format!("--confirm={code}"))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(objects("d2"), 2);
+    let code = shown.split("\"confirm\":\"").nth(1).unwrap()[..32].to_string();
 
     // 看过之后又多了一个文件：确认码对不上，什么都不删。
     let c = http(&addr, "POST", "/api/upload?path=/c.bin", &[X], &[8u8; 10]);

@@ -20,6 +20,20 @@ impl Digest {
         self.0 = self.0.wrapping_add(v);
     }
 
+    /// 连同给用户看过的几个数一起算。
+    pub(crate) fn add_numbers<const N: usize>(&mut self, numbers: [usize; N]) {
+        for (i, n) in numbers.into_iter().enumerate() {
+            self.add((i as u128 + 1) << 64 | n as u128, ObjectId([0; 16]));
+        }
+    }
+
+    /// 用户看的是同一组，但选了要处理其中的哪几类：不同的选法摘要不同。
+    pub fn for_kinds(mut self, cache: bool, surplus: bool) -> Self {
+        let kinds = 1u128 << 127 | u128::from(cache) << 1 | u128::from(surplus);
+        self.add(kinds, ObjectId([0; 16]));
+        self
+    }
+
     /// [`fmt::Display`] 写出来的样子。
     pub fn parse(s: &str) -> Option<Self> {
         let hex = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());

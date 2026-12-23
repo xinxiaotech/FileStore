@@ -31,7 +31,7 @@ export interface WaitingAt {
     onlyThereCache: number
     onlyThereSurplus: number
     onlyThereBoth: number
-    /** 这一批的摘要，确认时原样带回：变了就不删。 */
+    /** 这一批、和上面几个数的摘要，确认时原样带回：变了就不删。 */
     confirm: string
   }
 }
