@@ -1433,7 +1433,7 @@ fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
     Ok(())
 }
 
-fn held(m: &Multi) -> BTreeSet<(ObjectId, LocationId)> {
+pub(super) fn held(m: &Multi) -> BTreeSet<(ObjectId, LocationId)> {
     m.meta
         .with(|c| {
             let mut st = c.prepare("SELECT object_id, location_id FROM repair_held")?;

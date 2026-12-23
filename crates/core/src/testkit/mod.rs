@@ -1,6 +1,7 @@
 //! 测试工具：参照模型和随机操作。只在测试时编译。
 
 mod confirm;
+mod confirm_attack;
 pub mod data_layer;
 mod fallback;
 mod location_preview;
