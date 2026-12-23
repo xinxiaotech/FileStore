@@ -215,6 +215,26 @@ fn an_error_that_is_not_about_the_copy_keeps_its_time() {
     }
 }
 
+/// 从旧的元数据库恢复：里面的核对时间说的是那时候，之后文件可能没了、搬走了，一份都不能再算。
+/// 恢复之后的检查记下的照常算，检查完接着调和不用再读。
+#[test]
+fn confirmations_from_before_a_recovery_do_not_count_after_it() {
+    use crate::recovery::Origin;
+    for origin in [Origin::Snapshot, Origin::Backup] {
+        let m = Multi::new(2, named(&[0, 1]));
+        let (id, o) = one_object(&m);
+        m.layer.check().unwrap();
+        m.controls[0].remove_directly(o);
+        crate::recovery::begin(&m.meta, origin, None).unwrap();
+        assert!(m.verified_times().values().all(|at| at.is_none()));
+        // 用户不等检查查完，解除了保护。
+        super::multi_location::hold_recovery(&m, false);
+        m.set_policy(named(&[0]));
+        assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+        assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    }
+}
+
 /// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。
 #[test]
 fn a_failure_noted_while_an_object_is_handled_counts_at_once() {

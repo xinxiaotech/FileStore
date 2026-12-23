@@ -418,8 +418,8 @@ pub(crate) fn prepare(
 }
 
 /// 清空待删除表（恢复出的待删除记录可能指着后来又成了最后一份好副本的文件；不删最多是漏掉些空间），
-/// 记下恢复保护。恢复之后的检查跳过保护开始之后核对通过的副本，所以恢复出的库里不能有比现在还晚的
-/// 核对时间（记下它时或者现在时钟不准）：清掉，当作没有核对过。
+/// 记下恢复保护，清掉全部核对时间：它们说的是快照或备份那时候，之后文件可能没了、搬走了，删别的
+/// 副本之前不能凭它们算确认过；恢复之后的检查要跳过已经核对过的，也只能凭恢复之后记下的。
 pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
     let hold = RecoveryHold {
         since_ms: crate::tasks::now_ms(),
@@ -431,8 +431,8 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
         let tx = c.transaction()?;
         tx.execute("DELETE FROM gc_queue", [])?;
         tx.execute(
-            "UPDATE replica SET verified_at=NULL WHERE verified_at >= ?1",
-            [hold.since_ms as i64],
+            "UPDATE replica SET verified_at=NULL WHERE verified_at IS NOT NULL",
+            [],
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
