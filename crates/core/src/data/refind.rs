@@ -127,6 +127,7 @@ impl DataLayer {
                         size,
                         checksum,
                         result: ReplicaCheck::Ok,
+                        its_own: false,
                         quarantined: false,
                     });
                 }
@@ -159,13 +160,11 @@ impl DataLayer {
         Ok(found.map(|(_, key)| key))
     }
 
-    /// `loc` 上没有加密的 `object` 能不能信：这里现在写入就不加密，元数据库可能是旧的，或者元数据库记着
+    /// `loc` 上没有加密的 `object` 能不能信：这里现在写入就不加密，还没有查过它，或者元数据库记着
     /// 这里有它没有加密的一份（等着删）。别的时候，加密的存储位置上没有加密的文件不是我们写的。
     fn plain_is_possible(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
         self.meta.with(|c| {
-            if crate::keys::write_key(c, loc)?.is_plain()
-                || crate::unchecked::database_may_be_older(c, loc)?
-            {
+            if crate::keys::write_key(c, loc)?.is_plain() || crate::unchecked::may_differ(c, loc)? {
                 return Ok(true);
             }
             Ok(c.query_row(

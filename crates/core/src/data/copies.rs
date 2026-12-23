@@ -96,10 +96,10 @@ impl DataLayer {
         Ok(Copies { store, key })
     }
 
-    /// `loc` 上可能有这个 object 的别的名字：元数据库从旧快照恢复之后，副本可能在那之后重写过，记着的
-    /// 密钥是旧的。`loc` 从来没有加密过时没有别的名字。
+    /// `loc` 上可能有这个 object 的别的名字：元数据库和盘不是同一个时候的，副本在两者之间重写过，记着的
+    /// 密钥就不是文件用着的。`loc` 从来没有加密过时没有别的名字。
     ///
-    /// 没有加密的名字只在元数据库可能是旧的时候算：没有加密的文件谁都写得出大小和校验和一样的，平常只有
+    /// 没有加密的名字只在还没有查过它的时候算：没有加密的文件谁都写得出大小和校验和一样的，平常只有
     /// 记录说它没有加密才接受（见加密设计的“谁能改内容”）。
     fn other_keys(&self, loc: LocationId, but: KeyId) -> Result<Vec<KeyId>, DataError> {
         let mut keys: Vec<KeyId> = self.meta.with(|c| {
@@ -108,7 +108,7 @@ impl DataLayer {
             )?;
             let rows = st.query_map([loc.0.as_slice()], |r| key_at(r, 0))?;
             let mut keys: Vec<KeyId> = rows.collect::<Result<_, _>>()?;
-            if !keys.is_empty() && crate::unchecked::database_may_be_older(c, loc)? {
+            if !keys.is_empty() && crate::unchecked::may_differ(c, loc)? {
                 keys.push(KeyId::PLAIN);
             }
             Ok(keys)
@@ -137,6 +137,12 @@ impl DataLayer {
             }
         }
         Ok(None)
+    }
+
+    /// 记着的那份坏了时，别的密钥的名字下有没有好的也看看：只在还没有查过 `loc` 的时候。
+    pub(super) fn look_beside_damaged(&self, loc: LocationId) -> bool {
+        let differ = self.meta.with(|c| crate::unchecked::may_differ(c, loc));
+        differ.unwrap_or(false)
     }
 
     /// 副本记录里这份副本用的密钥；没有记录时是 `None`。

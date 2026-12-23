@@ -47,9 +47,9 @@ pub struct CheckReport {
     pub held: usize,
     /// 这次检查之后暂停了自动修复的存储位置（一次出现大量丢失）。
     pub paused: Vec<LocationId>,
-    /// 没能核对的副本所在的存储位置。
+    /// 没能核对的副本（包括被隔离的）所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
-    /// 找别处的副本时没能在那里找（没有接入、待启用、读出错）的存储位置。
+    /// 找别处的副本时没能在那里找（没有接入、待启用、读出错），或者核对时整个读不到过的存储位置。
     pub unsearched: BTreeSet<LocationId>,
     /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
     pub unsure: Vec<ObjectId>,
@@ -214,11 +214,11 @@ impl DataLayer {
         }
         let mut its_own = true;
         let result = match self.read_from_device(object, loc, size, checksum) {
-            Ok(data) if is_intact(&data, size, checksum) => {
+            Ok(data) => {
                 intact(data);
                 ReplicaCheck::Ok
             }
-            Ok(_) | Err(CopyError::Damaged) => ReplicaCheck::Corrupt,
+            Err(CopyError::Damaged) => ReplicaCheck::Corrupt,
             Err(CopyError::Storage(StorageError::NotFound)) => ReplicaCheck::Missing,
             Err(CopyError::Storage(e)) => {
                 its_own = self.note_read_error(object, loc, &e);
@@ -239,7 +239,8 @@ impl DataLayer {
         (result, its_own)
     }
 
-    /// 从设备上读出记录说的那一份。那个名字下没有时用别的密钥的名字找，找到了就把记录改对。
+    /// 从设备上读出记录说的那一份，大小和校验和对的才返回。那个名字下没有时（还没有查过这个存储位置的话，坏了时也）用别的密钥的
+    /// 名字找，找到了就把记录改对。
     fn read_from_device(
         &self,
         object: ObjectId,
@@ -249,7 +250,8 @@ impl DataLayer {
     ) -> Result<Vec<u8>, CopyError> {
         let db = |e: DataError| CopyError::Storage(StorageError::ProcessLimit(e.to_string()));
         let mut last = None;
-        let mut no_key = None;
+        // 哪里都找不到时的结论：没有，或者记着的那份的问题。
+        let mut otherwise = Err(StorageError::NotFound.into());
         // 读的时候可能正好重写完、换了密钥，旧的过了宽限期已经回收：记录变了就按新的再读。
         for _ in 0..3 {
             // 记录已经没有了的（刚移除）按不加密的找：调用方会看到记录不在，不下结论。
@@ -260,20 +262,22 @@ impl DataLayer {
             last = Some(key);
             let key = key.unwrap_or(KeyId::PLAIN);
             let copies = self.copy_at(loc, key).map_err(CopyError::from);
-            no_key = None;
-            match copies.and_then(|c| c.get_from_device(object)) {
-                Err(CopyError::Storage(StorageError::NotFound)) => {}
+            otherwise = match copies.and_then(|c| c.get_from_device(object)) {
+                Ok(d) if is_intact(&d, size, checksum) => return Ok(d),
+                Ok(_) => Err(CopyError::Damaged),
+                Err(e) => Err(e),
+            };
+            match &otherwise {
                 // 记着的那把打不开：也许其实用着别的。都不是时，不知道有没有，不是不在了。
-                Err(CopyError::Storage(StorageError::NoKey(why))) => no_key = Some(why),
-                r => return r,
+                Err(CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_))) => {}
+                Err(CopyError::Damaged) if self.look_beside_damaged(loc) => {}
+                _ => return otherwise,
             }
         }
         let was = last.flatten().unwrap_or(KeyId::PLAIN);
         match self.find_under_other_keys(object, loc, was, (size, checksum))? {
             Some((data, now)) if self.correct_key(object, loc, was, now).map_err(db)? => Ok(data),
-            _ => Err(no_key
-                .map_or(StorageError::NotFound, StorageError::NoKey)
-                .into()),
+            _ => otherwise,
         }
     }
 
@@ -379,6 +383,7 @@ impl DataLayer {
                 size,
                 checksum,
                 result: ReplicaCheck::Ok,
+                its_own: false,
                 quarantined,
             })
             .collect();
@@ -692,17 +697,15 @@ impl DataLayer {
             if !progress(done + i, total) {
                 return false;
             }
-            let result = if self.store(loc).is_none() {
-                ReplicaCheck::Unreachable
-            } else {
-                self.check_replica_decoding(object, loc, size, checksum, decoded)
-            };
+            let mut decode = |stored| decoded.check(self, object, stored);
+            let (result, its_own) = self.read_replica(object, loc, size, checksum, &mut decode);
             found.push(Found {
                 object,
                 loc,
                 size,
                 checksum,
                 result,
+                its_own,
                 quarantined,
             });
         }
@@ -795,9 +798,23 @@ impl DataLayer {
     }
 }
 
-/// 按核对的结论给各类副本计数。只算算数的副本：被隔离的本来就是有问题的。
+/// 按核对的结论给各类副本计数。只算算数的副本：被隔离的本来就是有问题的。没能核对的在哪些存储位置上，被
+/// 隔离的也算：不知道它们是什么。
 fn count(report: &mut CheckReport, found: &[Found]) {
     let mut unreachable_at: BTreeSet<LocationId> = BTreeSet::new();
+    for f in found {
+        let judged = matches!(
+            f.result,
+            ReplicaCheck::Ok | ReplicaCheck::Corrupt | ReplicaCheck::Missing
+        );
+        if !judged {
+            unreachable_at.insert(f.loc);
+            // 那时整个存储位置读不到（哪怕之后又回来了）：没有真的查过它。
+            if !f.its_own {
+                report.unsearched.insert(f.loc);
+            }
+        }
+    }
     for f in found.iter().filter(|f| !f.quarantined) {
         match f.result {
             ReplicaCheck::Ok => {
@@ -813,10 +830,7 @@ fn count(report: &mut CheckReport, found: &[Found]) {
                 report.missing.push((f.object, f.loc));
             }
             // 没有接入，或暂时读不出来（离线、超时等）：不下结论。
-            _ => {
-                report.unreachable += 1;
-                unreachable_at.insert(f.loc);
-            }
+            _ => report.unreachable += 1,
         }
     }
     report.unreachable_at = unreachable_at.into_iter().collect();

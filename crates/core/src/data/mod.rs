@@ -1469,7 +1469,7 @@ impl DataLayer {
 
     /// 写入之前在待删除表里登记：写到一半崩溃、或者这次刷出没能提交时，文件由回收删掉。
     /// 登记标为进行中的写入（`lease`）：写成之后它是副本，不会腾出空间。各份用哪把密钥也在这里定下
-    /// 来：登记着就不会销毁它。
+    /// 来：之后换了密钥也还是用它。
     ///
     /// 返回不能登记的：规划之后刚移除的存储位置（见 [`takes_replicas`]），那里不写，按写失败算。
     fn register_writes(
@@ -1773,18 +1773,24 @@ codec,
                     ReadFor::Copy => c.get_from_device(object_id),
                     ReadFor::Content => c.get(object_id),
                 });
-                if matches!(
-                    got,
-                    Err(CopyError::Storage(
-                        StorageError::NotFound | StorageError::NoKey(_)
-                    ))
-                ) {
-                    // 元数据库从旧快照恢复之后，副本可能在那之后换过密钥。
+                let intact = matches!(&got, Ok(d) if is_intact(d, stored_size, checksum));
+                let elsewhere = match &got {
+                    Err(CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_))) => {
+                        true
+                    }
+                    Err(CopyError::Storage(_)) => false,
+                    Ok(_) if intact => false,
+                    Ok(_) | Err(CopyError::Damaged) => self.look_beside_damaged(r.loc),
+                };
+                if elsewhere {
+                    // 元数据库和盘不是同一个时候的时，副本可能在两者之间换过密钥。
                     let known = (stored_size, checksum);
                     match self.find_under_other_keys(object_id, r.loc, r.key, known) {
                         Ok(Some((data, _))) => return Ok(data),
                         Ok(None) => {}
-                        Err(e) => got = Err(e.into()),
+                        // 记着的那份坏了的，还是说它坏了。
+                        Err(e) if got.is_err() => got = Err(e.into()),
+                        Err(_) => {}
                     }
                 }
                 let data = match got {
@@ -1800,7 +1806,7 @@ codec,
                         continue;
                     }
                 };
-                if is_intact(&data, stored_size, checksum) {
+                if intact {
                     if what_for == ReadFor::Copy {
                         self.note_verified(object_id, r.loc);
                     }

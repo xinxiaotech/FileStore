@@ -71,6 +71,8 @@ pub(super) struct Found {
     pub checksum: u32,
     /// 无误、丢失、损坏、接入不上之一。
     pub result: ReplicaCheck,
+    /// 接入不上的：只是这一份读不出来，不是整个存储位置读不到。
+    pub its_own: bool,
     /// 核对之前它已经被隔离。
     pub quarantined: bool,
 }
