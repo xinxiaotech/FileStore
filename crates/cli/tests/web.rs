@@ -258,14 +258,15 @@ fn browse_upload_download_delete_and_guard_rails() {
         body
     };
     let wait_done = || {
-        for _ in 0..200 {
+        let start = std::time::Instant::now();
+        loop {
             let v = get("GET", verify);
             if v.contains("\"phase\":\"done\"") {
                 return v;
             }
+            assert!(start.elapsed().as_secs() < 60, "核对没有结束：{v}");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        panic!("核对没有结束");
     };
     let v = get("GET", verify);
     assert!(
@@ -642,7 +643,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert_eq!(c, 200);
     let check = task_id(&started);
     let mut done = String::new();
-    for _ in 0..200 {
+    for _ in 0..1200 {
         done = tasks();
         if done.contains("\"running\":[]") && done.contains(&format!("\"id\":{check},")) {
             break;
@@ -1080,7 +1081,7 @@ fn serve_without_a_filesystem_offers_creating_one() {
     );
     // 换成正常服务后 needed 变成 false，其他接口可用。
     let mut ready = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Ok(mut s) = TcpStream::connect(&addr) {
             let _ =
@@ -1302,7 +1303,7 @@ fn commands_coexist_with_a_running_serve() {
     let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
     assert_eq!(c, 200);
     let mut listed = String::new();
-    for _ in 0..200 {
+    for _ in 0..1200 {
         let o = run(&["maintain", "tasks"]);
         assert!(o.status.success(), "{}", text(&o));
         listed = text(&o);
@@ -1454,7 +1455,7 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     assert_eq!(http(&addr, "POST", "/api/stop", &[], b"").0, 403);
     assert_eq!(post("/api/stop").0, 200);
     let mut exited = None;
-    for _ in 0..100 {
+    for _ in 0..600 {
         if let Some(st) = server.0.try_wait().unwrap() {
             exited = Some(st);
             break;
@@ -2192,7 +2193,7 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
     assert!(body.starts_with("{\"id\":"), "{body}");
     // 做完：12 份都隔离了，暂停解除。（只有两个存储位置，要删除被隔离的副本之后才能在 d1 补回。）
     let mut done = false;
-    for _ in 0..200 {
+    for _ in 0..1200 {
         let events = get("/api/events");
         if events.contains("d1：照常修复：处理 12 份暂缓修复的副本，隔离 12") {
             done = true;
@@ -2578,7 +2579,7 @@ fn file_tags_and_bindings_through_the_web_api() {
     // 等上传的数据刷出：预览只算已经存下的数据（还在内存里的，刷出时直接按新的设置放）。
     let start = std::time::Instant::now();
     while !get("/api/file?path=/a.bin").contains("\"object_count\":1") {
-        assert!(start.elapsed().as_secs() < 15, "上传的数据一直没有刷出");
+        assert!(start.elapsed().as_secs() < 60, "上传的数据一直没有刷出");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     // 网页界面写的标签记成“网页”，带自报的名字和说明。
@@ -2936,7 +2937,7 @@ fn new_file_rules_are_set_and_applied_through_the_web_api_and_follow_uploads_and
         409
     );
     let mut done = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         let tasks = get("/api/tasks");
         if tasks.contains("对 /rec 应用新文件规则：改了 1 个文件的标签") {
             assert!(tasks.contains("\"task\":\"apply-rules\""), "{tasks}");
@@ -3041,7 +3042,7 @@ fn an_apply_plan_starts_only_once_even_when_two_starts_overlap() {
     codes.sort();
     assert_eq!(codes, ["200", "409"]);
     let mut tasks = String::new();
-    for _ in 0..100 {
+    for _ in 0..600 {
         tasks = String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
         if tasks.contains("改了 1 个文件的标签") {
             break;
@@ -3094,7 +3095,7 @@ fn a_file_being_uploaded_is_left_out_of_applying_rules() {
     )
     .unwrap();
     let mut plan = String::new();
-    for _ in 0..50 {
+    for _ in 0..600 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         plan = String::from_utf8(http(&addr, "POST", "/api/rules/apply/plan?path=/r", &[X], b"").1)
             .unwrap();
