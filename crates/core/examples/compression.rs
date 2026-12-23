@@ -1,6 +1,6 @@
 //! 压缩的开销和效果：开关交替着写、读同样的数据，量速度、处理器时间、存下的比例和内存。用法：
 //! `cargo run --release -p filestore-core --example compression -- <目录> <写者个数> <轮数> <文件或目录>...`
-//! 给文件时每个写者把它的内容反复写满 64 MiB（一个 blob），读完再随机改写 200 次 4 KiB、每次刷出；给目录时各个文件一个 blob，写完一个刷出
+//! 给文件时每个写者把它的内容反复写满 64 MiB（一个 blob），读完再整体检查一遍（每份副本读出、核对，每个 object 解一遍），然后随机改写 200 次 4 KiB、每次刷出；给目录时各个文件一个 blob，写完一个刷出
 //! 一个。处理器时间和内存只在 Linux 上量得到。
 //! 改写会引起整理，每次平均重写几 MiB：在真的盘上，一个写者一轮要写约 1 GiB，盘上要留得下 64 MiB 的几倍。
 
@@ -26,7 +26,7 @@ fn main() {
     };
     let writers: usize = writers.parse().unwrap();
     println!(
-        "{:<14} {:>4} {:>4} {:>12} {:>14} {:>12} {:>14} {:>6} {:>10} {:>12}",
+        "{:<14} {:>4} {:>4} {:>12} {:>14} {:>12} {:>14} {:>6} {:>10} {:>12} {:>12} {:>14}",
         "数据",
         "写者",
         "压缩",
@@ -36,7 +36,9 @@ fn main() {
         "读 CPU 毫秒/MiB",
         "比例",
         "最多内存",
-        "改 4 KiB 毫秒"
+        "改 4 KiB 毫秒",
+        "检查 MiB/s",
+        "检查 CPU 毫秒/MiB"
     );
     for input in inputs {
         let files = contents(Path::new(input));
@@ -55,7 +57,7 @@ fn main() {
                 |(low, mid, high): (f64, f64, f64)| format!("{mid:.0}（{low:.0}–{high:.0}）");
             let cpu = |(low, mid, high): (f64, f64, f64)| format!("{mid:.2}（{low:.2}–{high:.2}）");
             println!(
-                "{:<14} {writers:>4} {:>4} {:>12} {:>14} {:>12} {:>14} {:>6.3} {:>6.0} MiB {:>12}",
+                "{:<14} {writers:>4} {:>4} {:>12} {:>14} {:>12} {:>14} {:>6.3} {:>6.0} MiB {:>12} {:>12} {:>14}",
                 Path::new(input).file_name().unwrap().to_string_lossy(),
                 if on == 1 { "开" } else { "关" },
                 speed(mid(0)),
@@ -65,6 +67,8 @@ fn main() {
                 mid(4).1,
                 mid(5).1,
                 cpu(mid(6)),
+                speed(mid(7)),
+                cpu(mid(8)),
             );
         }
     }
@@ -99,8 +103,8 @@ fn peak() -> f64 {
 }
 
 /// 写一遍、读一遍：[写的速度，每 MiB 写的处理器毫秒，读的速度，每 MiB 读的，存下的比例，写时最多内存，改写一次 4 KiB
-/// 几毫秒]。
-fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool) -> [f64; 7] {
+/// 几毫秒，检查的速度，每 MiB 检查的（MiB 按内容算）]。
+fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool) -> [f64; 9] {
     let dir = root.join("compression-bench");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("disk")).unwrap();
@@ -168,6 +172,10 @@ fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool) -> [f64; 7] {
     });
     let (read, read_cpu) = (start.elapsed().as_secs_f64(), cpu() - busy);
     let o = locations::overview(&meta, 1).unwrap();
+    let (start, busy) = (Instant::now(), cpu());
+    let checked = layer.check().unwrap();
+    assert!(checked.undecodable.is_empty() && checked.good == checked.checked);
+    let (check, check_cpu) = (start.elapsed().as_secs_f64(), cpu() - busy);
     let start = Instant::now();
     let mut x = 12345u64;
     let rewrites = if whole { 200 } else { 0 };
@@ -193,5 +201,7 @@ fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool) -> [f64; 7] {
         o.stored_bytes as f64 / o.object_bytes as f64,
         memory,
         rewrite,
+        mib / check,
+        check_cpu * 1000.0 / mib,
     ]
 }
