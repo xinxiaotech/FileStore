@@ -2,6 +2,7 @@
 //! `cargo run --release -p filestore-core --example compression -- <目录> <写者个数> <轮数> <文件或目录>...`
 //! 给文件时每个写者把它的内容反复写满 64 MiB（一个 blob），读完再整体检查一遍（每份副本读出、核对，每个 object 解一遍），然后随机改写 200 次 4 KiB、每次刷出；给目录时各个文件一个 blob，写完一个刷出
 //! 一个。处理器时间和内存只在 Linux 上量得到。
+//! 第一个参数前面加 `--encryption` 时，开关的是加密，压缩一直开着。
 //! 改写会引起整理，每次平均重写几 MiB：在真的盘上，一个写者一轮要写约 1 GiB，盘上要留得下 64 MiB 的几倍。
 
 use std::path::Path;
@@ -11,6 +12,7 @@ use std::time::Instant;
 use filestore_core::clock::SystemClock;
 use filestore_core::compression;
 use filestore_core::data::{BlobId, DataLayer, Options};
+use filestore_core::keys;
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::DesiredState;
@@ -20,7 +22,11 @@ const MIB: usize = 1 << 20;
 const PER_WRITER: usize = 64 * MIB;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let encryption = args.first().is_some_and(|a| a == "--encryption");
+    if encryption {
+        args.remove(0);
+    }
     let [root, writers, rounds, inputs @ ..] = &args[..] else {
         panic!("要给目录、写者个数、轮数和至少一个文件或目录");
     };
@@ -29,7 +35,7 @@ fn main() {
         "{:<14} {:>4} {:>4} {:>12} {:>14} {:>12} {:>14} {:>6} {:>10} {:>12} {:>12} {:>14}",
         "数据",
         "写者",
-        "压缩",
+        if encryption { "加密" } else { "压缩" },
         "写 MiB/s",
         "写 CPU 毫秒/MiB",
         "读 MiB/s",
@@ -45,7 +51,13 @@ fn main() {
         let mut results = [Vec::new(), Vec::new()];
         for round in 0..rounds.parse().unwrap() {
             for on in [round % 2 == 0, round % 2 != 0] {
-                results[usize::from(on)].push(run(Path::new(root), &files, writers, on));
+                results[usize::from(on)].push(run(
+                    Path::new(root),
+                    &files,
+                    writers,
+                    on,
+                    encryption,
+                ));
             }
         }
         for (on, mut r) in results.into_iter().enumerate() {
@@ -104,7 +116,7 @@ fn peak() -> f64 {
 
 /// 写一遍、读一遍：[写的速度，每 MiB 写的处理器毫秒，读的速度，每 MiB 读的，存下的比例，写时最多内存，改写一次 4 KiB
 /// 几毫秒，检查的速度，每 MiB 检查的（MiB 按内容算）]。
-fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool) -> [f64; 9] {
+fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool, encryption: bool) -> [f64; 9] {
     let dir = root.join("compression-bench");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("disk")).unwrap();
@@ -112,9 +124,26 @@ fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool) -> [f64; 9] {
     meta.init_tile_size(64 << 20).unwrap();
     let config = Config::new().with("path", dir.join("disk").to_str().unwrap());
     let drivers = builtin_drivers();
-    locations::add(&meta, &drivers, &SystemClock, "d", "local-dir", config).unwrap();
+    if encryption && on {
+        meta.keep_master_keys_in(dir.join("keys"));
+        let id = keys::prepare_master(&meta, false).unwrap();
+        let groups = keys::show(&keys::export_master(&meta, id).unwrap());
+        let typed = [(1, groups[0].clone()), (2, groups[1].clone())];
+        keys::confirm_backup(&meta, id, &typed).unwrap();
+    }
+    let sealed = encryption && on;
+    locations::add_with(
+        &meta,
+        &drivers,
+        &SystemClock,
+        "d",
+        "local-dir",
+        config,
+        sealed,
+    )
+    .unwrap();
     locations::set_desired(&meta, "d", DesiredState::Enabled).unwrap();
-    compression::set(&meta, Some(on)).unwrap();
+    compression::set(&meta, Some(on || encryption)).unwrap();
     let stores = locations::attach_all(&meta, &drivers).unwrap().stores;
     // 不留在内存里：每次读都取回、核对、解压。
     let options = Options {
