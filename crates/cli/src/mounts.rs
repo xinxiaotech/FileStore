@@ -222,7 +222,7 @@ impl Mounts {
             match loaded {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = format!("没有自动挂载：{e}");
+                    let msg = format!("没有自动挂载，也没有按记录打开 WebDAV：{e}");
                     *config = Err(e);
                     return vec![msg];
                 }
@@ -1209,6 +1209,28 @@ mod tests {
                 .load()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// 本机配置看不懂：自动挂载和 WebDAV 都没有照记录做，启动时的话里两样都要说。
+    #[test]
+    fn an_unreadable_record_says_that_webdav_was_not_opened_either() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fs.db");
+        create_fs(&db, 4096, None, None).unwrap();
+        let o = open_all(&Some(db.clone()), Need::Nothing).unwrap();
+        let fs = Arc::new(Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock)).unwrap());
+        let config = AutoMounts::in_dir(&d.path().join("conf"), &db).unwrap();
+        config.set_webdav(true).unwrap();
+        std::fs::write(&config.file, "garbage\n").unwrap();
+        let mounts = Mounts::new(fs, Ok(config));
+        assert!(!mounts.webdav_recorded());
+        let said = mounts.mount_recorded();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("没有自动挂载，也没有按记录打开 WebDAV：")
+                && said[0].contains("看不懂"),
+            "{said:?}"
         );
     }
 }

@@ -158,7 +158,7 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
           )}
           {d.configError ? (
             <div style={{ marginTop: 12 }}>
-              <Note kind="bad"><b>自动挂载现在用不了：</b>{d.configError}。这次运行里挂上的，常驻进程退出时卸载，下次不会自动挂上。</Note>
+              <Note kind="bad"><b>自动挂载和 WebDAV 开关的记录现在用不了：</b>{d.configError}。这次运行里挂上的，常驻进程退出时卸载，下次不会自动挂上。</Note>
             </div>
           ) : (
             <p className="muted" style={{ margin: '12px 0 0' }}>
