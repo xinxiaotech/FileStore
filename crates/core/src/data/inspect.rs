@@ -9,7 +9,7 @@ use rusqlite::params;
 use super::compact::tile_shape;
 use super::quarantine::QuarantineReason;
 use super::resolve::resolve;
-use super::{BlobId, DataError, DataLayer, SliceRow, to16};
+use super::{BlobId, Codec, DataError, DataLayer, SliceRow, to16};
 use crate::placement::{
     LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan, plan_avoiding,
     write_targets,
@@ -55,6 +55,9 @@ pub struct BlobStructure {
     pub blob: BlobId,
     /// 已提交的长度。
     pub length: u64,
+    /// 引用着的 object 一共多大，压缩之后存下的多大（一份副本算一次）。
+    pub object_bytes: u64,
+    pub stored_bytes: u64,
     pub tile_size: u64,
     pub max_object_size: u64,
     /// 一个 tile 里的 slice 达到这个数才可能触发整理。
@@ -100,7 +103,11 @@ pub struct QuarantinedReplica {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectDetail {
     pub id: ObjectId,
+    /// 解开之后的大小。
     pub size: u64,
+    /// 存下的大小：一份副本占的空间。
+    pub stored_size: u64,
+    pub codec: Codec,
     /// 仍被 slice 引用、没被遮住的字节数。
     pub live_bytes: u64,
     /// 算数的副本；被隔离的不在其中。
@@ -359,7 +366,7 @@ impl DataLayer {
                 })?;
             let mut stmt = c.prepare(
                 "SELECT s.tile_idx, s.blob_offset, s.length, s.object_offset, s.seq, s.object_id,
-                        o.checksum, o.stored_size
+                        o.checksum, o.stored_size, o.size, o.codec
                  FROM slice s JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 ORDER BY s.tile_idx",
             )?;
@@ -373,11 +380,13 @@ impl DataLayer {
                     r.get::<_, Vec<u8>>(5)?,
                     r.get::<_, u32>(6)?,
                     r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Codec>(9)?,
                 ))
             })?;
             let mut by_tile: BTreeMap<u64, Vec<SliceRow>> = BTreeMap::new();
             for row in rows {
-                let (tile, bo, len, oo, seq, oid, checksum, stored) = row?;
+                let (tile, bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
                 by_tile.entry(tile as u64).or_default().push(SliceRow {
                     blob_offset: bo as u64,
                     length: len as u64,
@@ -386,6 +395,8 @@ impl DataLayer {
                     object_id: ObjectId(to16(oid)?),
                     checksum,
                     stored_size: stored as u64,
+                    size: size as u64,
+                    codec,
                     locations: Vec::new(),
                     quarantined: BTreeSet::new(),
                 });
@@ -433,6 +444,14 @@ impl DataLayer {
                 .is_some_and(|list| list.iter().any(|r| available(r.loc)))
         };
         let mut tiles = Vec::with_capacity(by_tile.len());
+        let sizes: HashMap<ObjectId, (u64, u64)> = by_tile
+            .values()
+            .flatten()
+            .map(|r| (r.object_id, (r.size, r.stored_size)))
+            .collect();
+        let (object_bytes, stored_bytes) = sizes
+            .values()
+            .fold((0, 0), |a, (size, stored)| (a.0 + size, a.1 + stored));
         for (index, rows) in by_tile {
             let (start, end) = (index * tile_size, (index + 1) * tile_size);
             let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
@@ -452,6 +471,8 @@ impl DataLayer {
         Ok(BlobStructure {
             blob: id,
             length,
+            object_bytes,
+            stored_bytes,
             tile_size,
             max_object_size: self.options.max_object_size,
             compact_slice_threshold: self.options.compact_slice_threshold,
@@ -509,7 +530,9 @@ impl DataLayer {
             }
             objects.push(ObjectDetail {
                 id: row.object_id,
-                size: row.stored_size,
+                size: row.size,
+                stored_size: row.stored_size,
+                codec: row.codec.clone(),
                 live_bytes: live.get(&row.object_id).copied().unwrap_or(0),
                 replicas: replicas
                     .get(&row.object_id)

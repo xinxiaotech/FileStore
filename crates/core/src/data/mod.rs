@@ -7,6 +7,7 @@
 mod backlog;
 mod cache;
 mod check;
+mod codec;
 mod compact;
 mod confirm;
 mod error;
@@ -50,6 +51,7 @@ use crate::util::random16;
 
 pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
+pub use codec::Codec;
 pub use compact::{CompactOutcome, CompactReport};
 pub use error::DataError;
 use extents::{Bytes, Extents};
@@ -1198,6 +1200,16 @@ impl DataLayer {
     ) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
+        // 先压缩再规划：放不放得下看存下的大小。
+        let size = data.len() as u64;
+        let packed = match crate::compression::get(&self.meta)?.0 {
+            true => codec::compress(data),
+            false => None,
+        };
+        let (data, codec) = match packed {
+            Some(packed) => (&Bytes::from(packed), Codec::Zstd),
+            None => (data, Codec::None),
+        };
         let view = self.room_for(&self.view(), data.len() as u64, purpose);
         let min = &policy.min_copies;
         let need = min.required();
@@ -1249,7 +1261,9 @@ impl DataLayer {
         // 中途出错返回时它被丢弃，这个 object 的写随之作废（见 `Uploaded` 的 `Drop`）。
         let uploaded = Uploaded {
             blob_offset,
-            len: data.len() as u64,
+            len: size,
+            stored_size: data.len() as u64,
+            codec,
             object_id,
             checksum: crc32fast::hash(data),
             min: min.clone(),
@@ -1505,7 +1519,7 @@ impl DataLayer {
         let last_tile = (end - 1) / self.tile_size;
         self.meta.with(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
+                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
                  FROM slice s JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
                    AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
@@ -1527,12 +1541,14 @@ impl DataLayer {
                         r.get::<_, Vec<u8>>(4)?,
                         r.get::<_, u32>(5)?,
                         r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Codec>(8)?,
                     ))
                 },
             )?;
             let mut out = Vec::new();
             for row in rows {
-                let (bo, len, oo, seq, oid, checksum, stored) = row?;
+                let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
                 out.push(SliceRow {
                     blob_offset: bo as u64,
                     length: len as u64,
@@ -1541,6 +1557,8 @@ impl DataLayer {
                     object_id: ObjectId(to16(oid)?),
                     checksum,
                     stored_size: stored as u64,
+size: size as u64,
+codec,
                     locations: Vec::new(),
                     quarantined: BTreeSet::new(),
                 });
@@ -1552,20 +1570,24 @@ impl DataLayer {
         })
     }
 
-    /// 从某个副本取整个 object 并校验，不经过内存缓存（读 blob 用 [`Self::object_content`]）。
+    /// 从某个副本取整个 object，校验并解开，不经过内存缓存（读 blob 用 [`Self::object_content`]）。
     ///
     /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
     /// object 搬到了别处并删掉了旧副本。在线的存储位置排在前面。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
-        self.fetch_replica(
+        let stored = self.fetch_replica(
             s.object_id,
             s.stored_size,
             s.checksum,
             s.locations.clone(),
             ReadFor::Content,
-        )
+        )?;
+        // 存下的字节核对过了，解不开的话换一份副本也一样，不算哪份副本坏了。
+        codec::decode(stored, &s.codec, s.size)
+            .map_err(|why| DataError::Undecodable(s.object_id, why))
     }
 
+    /// 取一份通过核对的副本存下的字节，不解开。
     fn fetch_replica(
         &self,
         object_id: ObjectId,
@@ -1681,7 +1703,10 @@ pub(crate) enum Purpose {
 /// 一个刚写好、等着提交的 object。
 struct Uploaded {
     blob_offset: u64,
+    /// 内容的大小；存下的（压缩过的）是 `stored_size`，`checksum` 是存下的字节的。
     len: u64,
+    stored_size: u64,
+    codec: Codec,
     object_id: ObjectId,
     checksum: u32,
     /// 写入时的保底份数和存储位置视图：看剩下的副本够不够。
@@ -1775,6 +1800,9 @@ pub(crate) struct SliceRow {
     object_id: ObjectId,
     checksum: u32,
     stored_size: u64,
+    /// 解开之后的大小。
+    size: u64,
+    codec: Codec,
     /// 取 slice 列表的同一时刻记下的副本所在的存储位置。读者之后用它读 object，不再查询副本表：
     /// object 被整理替换之后副本记录会立刻删除，但物理文件在宽限期内仍然在。
     /// 被隔离的副本不在其中：读取不用它们。
@@ -1836,8 +1864,14 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
     }
     tx.execute(
         "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-         VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
-        params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
+         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?2)",
+        params![
+            u.object_id.0.as_slice(),
+            u.len as i64,
+            u.stored_size as i64,
+            u.checksum,
+            u.codec.name()
+        ],
     )?;
     for w in written {
         tx.execute(
@@ -1899,7 +1933,7 @@ fn recompute_live_bytes(
 /// 一个 tile 里的全部 slice，连同所属 object 的校验信息。
 fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<SliceRow>, DataError> {
     let mut stmt = c.prepare(
-        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
+        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
          FROM slice s JOIN object o ON o.object_id = s.object_id
          WHERE s.blob_id=?1 AND s.tile_idx=?2",
     )?;
@@ -1912,11 +1946,13 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             r.get::<_, Vec<u8>>(4)?,
             r.get::<_, u32>(5)?,
             r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, Codec>(8)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (bo, len, oo, seq, oid, checksum, stored) = row?;
+        let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
         out.push(SliceRow {
             blob_offset: bo as u64,
             length: len as u64,
@@ -1925,6 +1961,8 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             object_id: ObjectId(to16(oid)?),
             checksum,
             stored_size: stored as u64,
+            size: size as u64,
+            codec,
             locations: Vec::new(),
             quarantined: BTreeSet::new(),
         });

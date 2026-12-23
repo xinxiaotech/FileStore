@@ -57,11 +57,14 @@ struct Attack {
     good_reads: BTreeMap<(ObjectId, LocationId), Vec<u64>>,
     window: u64,
     snapshot: bool,
+    unit: u64,
 }
 
 impl Attack {
     fn new(seed: u64) -> Self {
-        let mut m = Multi::new(N, copies(2));
+        // 一半的时候文件大得够压缩，存下的是压缩过的。
+        let unit = if seed % 4 < 2 { super::STRETCHED } else { 1 };
+        let mut m = Multi::stretched(N, copies(2), unit);
         // 一半的时候，用户读过的留在内存里：盘上坏了也读得到。
         if seed.is_multiple_of(2) {
             m.layer.set_memory_cache(1 << 20);
@@ -85,11 +88,15 @@ impl Attack {
             good_reads: BTreeMap::new(),
             window,
             snapshot: false,
+            unit,
         }
     }
 
     fn write(&self, file: usize, byte: u8) {
-        let _ = self.m.layer.write_at(self.files[file], 0, &[byte; 10]);
+        let _ = self
+            .m
+            .layer
+            .write_at(self.files[file], 0, &super::stretch(&[byte; 10], self.unit));
         let _ = self.m.flush(self.files[file]);
     }
 

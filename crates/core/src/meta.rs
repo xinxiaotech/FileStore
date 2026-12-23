@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -373,6 +373,8 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     {
         tx.execute_batch("ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1")?;
     }
+    // 版本 21：object 可以是压缩过的（`object.codec` 的新值 `zstd`）。表不变，已有的都是原样存的；加版本号
+    // 是为了让不认识它的旧程序拒绝打开，而不是把压缩过的字节当成内容。
     tx.commit()?;
     Ok(())
 }

@@ -7,3 +7,7 @@ edition = "2024"
 version = "0.0.0"
 publish = false
 license = "MIT"
+
+# 测试里的数据也会压缩：不优化的 zstd 慢得多。
+[profile.dev.package.zstd-sys]
+opt-level = 3
