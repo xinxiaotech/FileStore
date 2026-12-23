@@ -413,6 +413,7 @@ impl DataLayer {
             StorageError::Unavailable
                 | StorageError::IdentityMismatch
                 | StorageError::ProcessLimit(_)
+                | StorageError::NoKey(_)
         );
         if !not_about_it {
             self.note_failed(object, loc);

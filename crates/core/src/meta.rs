@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -47,7 +47,6 @@ CREATE TABLE IF NOT EXISTS object(
     stored_size INTEGER NOT NULL,
     checksum INTEGER NOT NULL,
     codec TEXT NOT NULL,
-    key_id TEXT,
     live_bytes INTEGER NOT NULL,
     incompressible INTEGER NOT NULL DEFAULT 0,
     undecodable TEXT
@@ -62,8 +61,11 @@ CREATE TABLE IF NOT EXISTS replica(
     quarantined_at INTEGER,
     quarantine_reason TEXT,
     fallback INTEGER NOT NULL DEFAULT 0,
+    key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
     PRIMARY KEY(object_id, location_id)
 );
+CREATE INDEX IF NOT EXISTS replica_encrypted ON replica(location_id, key_id)
+    WHERE key_id <> x'00000000000000000000000000000000';
 CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
     WHERE quarantined_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS replica_verified ON replica(location_id, verified_at)
@@ -80,8 +82,27 @@ CREATE TABLE IF NOT EXISTS location(
     reserve TEXT,
     check_every TEXT,
     resume_desired TEXT,
-    auto_online INTEGER NOT NULL DEFAULT 1
+    auto_online INTEGER NOT NULL DEFAULT 1,
+    key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
+    key_file_seq INTEGER NOT NULL DEFAULT 0,
+    key_file_master BLOB
 );
+CREATE TABLE IF NOT EXISTS master_key(
+    key_id BLOB PRIMARY KEY,
+    algorithm TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    locked_by BLOB,
+    locked BLOB
+);
+CREATE TABLE IF NOT EXISTS data_key(
+    key_id BLOB PRIMARY KEY,
+    location_id BLOB NOT NULL,
+    algorithm TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    locked_by BLOB NOT NULL,
+    locked BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS data_key_by_location ON data_key(location_id);
 CREATE TABLE IF NOT EXISTS inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
     kind INTEGER NOT NULL,
@@ -193,7 +214,8 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     due_at INTEGER NOT NULL,
     claimed INTEGER NOT NULL DEFAULT 0,
     lease INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(object_id, location_id)
+    key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
+    PRIMARY KEY(object_id, location_id, key_id)
 );
 CREATE TABLE IF NOT EXISTS task_record(
     id INTEGER PRIMARY KEY,
@@ -347,6 +369,43 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     {
         tx.execute_batch("ALTER TABLE object ADD COLUMN undecodable TEXT")?;
     }
+    // 版本 24：加密。副本、待删除的记录和存储位置记着数据密钥（`key_id`，全 0 是没有加密），已有的都没有
+    // 加密；待删除表的主键因此多一列，要重建；锁好的密钥的两张新表由建表建出。原来预留、从来没有用过的
+    // `object.key_id` 去掉。索引由建表建出，所以也要在版本 12 之前。
+    if (1..24).contains(&from) {
+        const PLAIN: &str = "BLOB NOT NULL DEFAULT x'00000000000000000000000000000000'";
+        for table in ["replica", "location"] {
+            if has_table(&tx, table)? && !has_column(&tx, table, "key_id")? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN key_id {PLAIN}"))?;
+            }
+        }
+        if has_table(&tx, "location")? && !has_column(&tx, "location", "key_file_seq")? {
+            tx.execute_batch(
+                "ALTER TABLE location ADD COLUMN key_file_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE location ADD COLUMN key_file_master BLOB;",
+            )?;
+        }
+        if has_table(&tx, "object")? && has_column(&tx, "object", "key_id")? {
+            tx.execute_batch("ALTER TABLE object DROP COLUMN key_id")?;
+        }
+        if has_table(&tx, "gc_queue")? && !has_column(&tx, "gc_queue", "key_id")? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE gc_queue RENAME TO gc_queue_before_24;
+                 CREATE TABLE gc_queue(
+                     object_id BLOB NOT NULL,
+                     location_id BLOB NOT NULL,
+                     due_at INTEGER NOT NULL,
+                     claimed INTEGER NOT NULL DEFAULT 0,
+                     lease INTEGER NOT NULL DEFAULT 0,
+                     key_id {PLAIN},
+                     PRIMARY KEY(object_id, location_id, key_id)
+                 );
+                 INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease)
+                     SELECT object_id, location_id, due_at, claimed, lease FROM gc_queue_before_24;
+                 DROP TABLE gc_queue_before_24;"
+            ))?;
+        }
+    }
     // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
     // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
     // 自动生成的副本要求；没有存过的部分不设置，用内置默认（和原来没有存过时的默认值相同）。
@@ -438,6 +497,8 @@ pub struct Meta {
     /// 打开时路径上的文件是哪一个（见 [`file_id`]）。
     file: Option<(u64, u64)>,
     readers: Readers,
+    /// 打开了的密钥，只在内存里。
+    pub(crate) keys: crate::keys::Keys,
 }
 
 /// 正在 [`Meta::read`] 里读的只读连接：停止时打断它们，不然元数据库收不了尾。
@@ -532,6 +593,7 @@ impl Meta {
             file: path.as_deref().and_then(file_id),
             path,
             readers: Readers::default(),
+            keys: Default::default(),
         })
     }
 
@@ -1107,6 +1169,7 @@ mod version_tests {
             [
                 "binding",
                 "blob",
+                "data_key",
                 "dentry",
                 "event",
                 "file_rule",
@@ -1116,6 +1179,7 @@ mod version_tests {
                 "gc_queue",
                 "inode",
                 "location",
+                "master_key",
                 "object",
                 "param",
                 "repair_held",
@@ -1131,12 +1195,14 @@ mod version_tests {
         assert_eq!(
             names("index"),
             [
+                "data_key_by_location",
                 "dentry_by_ino",
                 "dentry_by_pos",
                 "file_tag_by_rule",
                 "file_tag_by_value",
                 "inode_by_blob",
                 "object_undecodable",
+                "replica_encrypted",
                 "replica_quarantined",
                 "replica_verified",
                 "slice_by_object",
@@ -1785,6 +1851,66 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!(row, (9, 5, "zstd".into(), 0));
+    }
+
+    /// 版本 24：已有的副本、待删除的记录、存储位置都是没有加密的；待删除表换了主键，记录一条不少，同一个
+    /// object 用不同密钥的两个文件都记得下。
+    #[test]
+    fn a_version_23_database_becomes_ready_for_encryption_without_losing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        // 从现在的结构退回版本 23 的样子。
+        drop(Meta::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX replica_encrypted; DROP TABLE data_key; DROP TABLE master_key;
+                 ALTER TABLE replica DROP COLUMN key_id;
+                 ALTER TABLE location DROP COLUMN key_id;
+                 ALTER TABLE location DROP COLUMN key_file_seq;
+                 ALTER TABLE location DROP COLUMN key_file_master;
+                 ALTER TABLE object ADD COLUMN key_id TEXT;
+                 DROP TABLE gc_queue;
+                 CREATE TABLE gc_queue(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
+                   due_at INTEGER NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
+                   lease INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(object_id, location_id));
+                 INSERT INTO gc_queue VALUES(x'01', x'02', 5, 1, 0);
+                 INSERT INTO gc_queue VALUES(x'03', x'02', 6, 0, 1);
+                 INSERT INTO replica(object_id, location_id, verified_at) VALUES(x'01', x'02', 7);
+                 INSERT INTO location(location_id, name, driver, config, created_at)
+                   VALUES(x'02', 'a', 'local', '', 1);
+                 PRAGMA user_version=23;",
+            )
+            .unwrap();
+        let m = Meta::open(&path).unwrap();
+        m.with(|c| {
+            let mut st = c.prepare(
+                "SELECT object_id, due_at, claimed, lease, key_id FROM gc_queue ORDER BY due_at",
+            )?;
+            type Row = (Vec<u8>, i64, i64, i64, Vec<u8>);
+            let rows: Vec<Row> = st
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let plain = vec![0u8; 16];
+            assert_eq!(
+                rows,
+                [(vec![1], 5, 1, 0, plain.clone()), (vec![3], 6, 0, 1, plain.clone())]
+            );
+            for table in ["replica", "location"] {
+                let k: Vec<u8> =
+                    c.query_row(&format!("SELECT key_id FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(k, plain, "{table}");
+            }
+            c.execute(
+                "INSERT INTO gc_queue(object_id, location_id, due_at, key_id) VALUES(x'01', x'02', 9, x'aa')",
+                [],
+            )?;
+            assert!(!has_column(c, "object", "key_id")?);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// 版本 18 不改表，19 加一列：从 16、17、18 升上来的，和在没有“待启用”的程序上直接升到 19 的，

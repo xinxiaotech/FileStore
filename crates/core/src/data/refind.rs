@@ -9,9 +9,11 @@ use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
 
+use super::copies::CopyError;
 use super::repair::Found;
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, replicas_of};
+use crate::keys::KeyId;
 use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 
@@ -109,15 +111,13 @@ impl DataLayer {
                 }
                 // 身份标记每次只核对一遍：之后不对了，读的时候也会失败。
                 relied.insert(loc);
-                let intact = match self.store(loc).map(|s| s.get(object)) {
-                    Some(Ok(d)) => is_intact(&d, size, checksum),
-                    Some(Err(StorageError::NotFound)) => false,
-                    Some(Err(_)) | None => {
-                        out.unsearched.insert(loc);
-                        false
-                    }
-                };
-                if intact && self.record_refound(object, loc, size, checksum)? {
+                let found_with = self.look_for(object, loc, size, checksum);
+                if found_with.is_err() {
+                    out.unsearched.insert(loc);
+                }
+                if let Ok(Some(key)) = found_with
+                    && self.record_refound(object, loc, key, size, checksum)?
+                {
                     out.copies.push((object, loc));
                     found.push(Found {
                         object,
@@ -133,16 +133,37 @@ impl DataLayer {
         Ok(out)
     }
 
+    /// 在 `loc` 上找 `object`：没有加密的名字和这里每把密钥的名字都试。找到核对通过的返回它用的密钥；
+    /// 有一个名字读的时候出了“不存在”以外的错，就不知道有没有。
+    fn look_for(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+    ) -> Result<Option<KeyId>, StorageError> {
+        match self.copy_at(loc, KeyId::PLAIN)?.get(object) {
+            Ok(d) if is_intact(&d, size, checksum) => return Ok(Some(KeyId::PLAIN)),
+            Ok(_) | Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => {}
+            Err(CopyError::Storage(e)) => return Err(e),
+        }
+        let known = (size, checksum);
+        let found = self.find_under_other_keys(object, loc, KeyId::PLAIN, known)?;
+        Ok(found.map(|(_, key)| key))
+    }
+
     /// 把 `loc` 上刚核对通过的文件记成 `object` 的副本，返回记下了没有。object 已经不在、这里已经有
     /// 记录、回收正在删它、存储位置刚移除时不记。这个文件原来登记着待删除的，撤销登记：没有别的好副本，它不多余。
     fn record_refound(
         &self,
         object: ObjectId,
         loc: LocationId,
+        data_key: KeyId,
         size: u64,
         checksum: u32,
     ) -> Result<bool, DataError> {
         let key = params![object.0.as_slice(), loc.0.as_slice()];
+        let file = params![object.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()];
         self.forget_verified(object, loc);
         let recorded = self.meta.with(|c| {
             let tx = c.transaction()?;
@@ -154,8 +175,8 @@ impl DataLayer {
             )?;
             let claimed: Option<bool> = tx
                 .query_row(
-                    "SELECT claimed FROM gc_queue WHERE object_id=?1 AND location_id=?2",
-                    key,
+                    "SELECT claimed FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    file,
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -163,12 +184,12 @@ impl DataLayer {
                 return Ok(false);
             }
             tx.execute(
-                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2",
-                key,
+                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                file,
             )?;
             tx.execute(
-                "INSERT INTO replica(object_id, location_id) VALUES(?1, ?2)",
-                key,
+                "INSERT INTO replica(object_id, location_id, key_id) VALUES(?1, ?2, ?3)",
+                file,
             )?;
             tx.commit()?;
             Ok(true)

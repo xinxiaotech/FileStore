@@ -308,8 +308,9 @@ impl DataLayer {
             Ok(c.execute(
                 "UPDATE replica SET quarantined_at=NULL, quarantine_reason=NULL
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM gc_queue
-                                   WHERE object_id=?1 AND location_id=?2)",
+                   AND NOT EXISTS (SELECT 1 FROM gc_queue g
+                                   WHERE g.object_id=?1 AND g.location_id=?2
+                                     AND g.key_id = replica.key_id)",
                 params![f.object.0.as_slice(), f.loc.0.as_slice()],
             )?)
         })?;

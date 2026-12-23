@@ -497,7 +497,9 @@ impl DataLayer {
             super::ReadFor::Copy
         };
         let data = self.fetch_replica(object, stored_size, checksum, sources.to_vec(), what_for)?;
-        let store = self.store(target).ok_or(DataError::NoLocation)?;
+        if self.store(target).is_none() {
+            return Err(DataError::NoLocation);
+        }
         let due = ts(self.clock.now().plus(self.options.lease));
         // 登记这次写入。这个存储位置上已有该 object 的未认领记录（上次失败的写入、或刚被移除
         // 还没回收的副本）时延长它的期限，沿用；已被回收认领的则放弃，等回收完成后再来。
@@ -529,26 +531,36 @@ impl DataLayer {
                 Some(false) => return Ok(None),
                 None => {}
             }
+            // 用哪把密钥这时定下来：登记着就不会销毁它。
+            let key = crate::keys::write_key(&tx, target)?;
             // 原来就有登记时记下它的期限：这次复制放弃时要放回去。
             let previous: Option<i64> = tx
                 .query_row(
-                    "SELECT due_at FROM gc_queue WHERE object_id=?1 AND location_id=?2",
-                    params![object.0.as_slice(), target.0.as_slice()],
+                    "SELECT due_at FROM gc_queue
+                     WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
                     |r| r.get(0),
                 )
                 .optional()?;
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)
-                 ON CONFLICT(object_id, location_id) DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
-                params![object.0.as_slice(), target.0.as_slice(), due],
+                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id)
+                 VALUES(?1, ?2, ?3, 0, 1, ?4)
+                 ON CONFLICT(object_id, location_id, key_id)
+                 DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
+                params![
+                    object.0.as_slice(),
+                    target.0.as_slice(),
+                    due,
+                    key.0.as_slice()
+                ],
             )?;
             tx.commit()?;
-            Ok(Some((n, previous)))
+            Ok(Some((n, previous, key)))
         })?;
-        let previous = match registered {
+        let (previous, key) = match registered {
             None => return Ok(true),
-            Some((0, _)) => return Err(DataError::RegistrationLost),
-            Some((_, previous)) => previous,
+            Some((0, ..)) => return Err(DataError::RegistrationLost),
+            Some((_, previous, key)) => (previous, key),
         };
         // 放弃这次复制：登记留给回收，原来就有的登记把期限放回原样。不放回的话，调和每来
         // 一次就把期限往后推一个租约，只要调和的间隔比租约短，这条登记永远到不了期：
@@ -558,20 +570,31 @@ impl DataLayer {
                 let _ = self.meta.with(|c| {
                     c.execute(
                         "UPDATE gc_queue SET due_at=?3, lease=0
-                         WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4",
-                        params![object.0.as_slice(), target.0.as_slice(), previous, due],
+                         WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4
+                           AND key_id=?5",
+                        params![
+                            object.0.as_slice(),
+                            target.0.as_slice(),
+                            previous,
+                            due,
+                            key.0.as_slice()
+                        ],
                     )?;
                     Ok(())
                 });
             }
             e
         };
-        match store.put(object, &data) {
+        let copies = match self.copy_at(target, key) {
+            Ok(c) => c,
+            Err(e) => return Err(give_up(DataError::Storage(e))),
+        };
+        match copies.put(object, &data) {
             Ok(()) => {}
             // 上一次复制写下了文件但没来得及提交，或者这个存储位置上留着一份损坏的旧文件。
             // 核对内容：相同就接着提交；不同就放弃，登记到期后由回收删掉，之后再复制。
             Err(crate::storage::StorageError::AlreadyExists) => {
-                let same = store
+                let same = copies
                     .get(object)
                     .map(|d| is_intact(&d, stored_size, checksum))
                     .unwrap_or(false);
@@ -596,20 +619,34 @@ impl DataLayer {
                 return Ok(false);
             }
             let n = tx.execute(
-                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-                params![object.0.as_slice(), target.0.as_slice()],
+                "DELETE FROM gc_queue
+                 WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
+                params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
             )?;
             if n == 0 || !super::takes_replicas(&tx, target)? {
                 return Err(DataError::RegistrationLost);
             }
+            // 这期间别处记下了一份（多半是同一个文件）：用的密钥不同的话，这次写的是多出来的文件，登记
+            // 留给回收。
+            let other: Option<bool> = tx
+                .query_row(
+                    "SELECT key_id<>?3 FROM replica WHERE object_id=?1 AND location_id=?2",
+                    params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if other == Some(true) {
+                return Err(DataError::RegistrationLost);
+            }
             tx.execute(
-                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at, fallback)
-                 VALUES(?1, ?2, ?3, ?4)",
+                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at, fallback, key_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![
                     object.0.as_slice(),
                     target.0.as_slice(),
                     replica.expire_at,
-                    replica.fallback
+                    replica.fallback,
+                    key.0.as_slice()
                 ],
             )?;
             tx.commit()?;
@@ -651,13 +688,20 @@ impl DataLayer {
             match fate {
                 Fate::Remove if !sure_enough => return Ok(Fate::Wait),
                 Fate::Remove => {
-                    tx.execute(
-                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2",
+                    let data_key = tx.query_row(
+                        "DELETE FROM replica WHERE object_id=?1 AND location_id=?2 RETURNING key_id",
                         key,
+                        |r| crate::keys::key_at(r, 0),
                     )?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                        params![object.0.as_slice(), loc.0.as_slice(), due],
+                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
+                         VALUES(?1, ?2, ?3, 0, ?4)",
+                        params![
+                            object.0.as_slice(),
+                            loc.0.as_slice(),
+                            due,
+                            data_key.0.as_slice()
+                        ],
                     )?;
                 }
                 Fate::Protect => {

@@ -11,3 +11,13 @@ license = "MIT"
 # 测试里的数据也会压缩：不优化的 zstd 慢得多。
 [profile.dev.package.zstd-sys]
 opt-level = 3
+
+# 加密也一样：不优化时慢几十倍。
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3

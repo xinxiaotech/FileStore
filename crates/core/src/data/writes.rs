@@ -28,10 +28,12 @@ use rusqlite::{OptionalExtension, params};
 
 use super::DataError;
 use super::backlog::Backlog;
+use super::copies::Copies;
 use super::extents::Bytes;
 use super::writers::Writers;
+use crate::keys::{KeyId, key_at};
 use crate::meta::Meta;
-use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
+use crate::storage::{LocationId, ObjectId, StorageError};
 
 /// 要写或写成的一份副本：所在的存储位置、缓存副本的到期时间（持久副本是 `None`），
 /// 以及它是不是放在备用存储位置上的备用副本。
@@ -40,6 +42,8 @@ pub(crate) struct Written {
     pub loc: LocationId,
     pub expire_at: Option<i64>,
     pub fallback: bool,
+    /// 用哪把数据密钥加密：登记写入时按存储位置那时的设置定下来。
+    pub key: KeyId,
 }
 
 impl Written {
@@ -48,6 +52,7 @@ impl Written {
             loc,
             expire_at: None,
             fallback: false,
+            key: KeyId::PLAIN,
         }
     }
 
@@ -56,6 +61,7 @@ impl Written {
             loc,
             expire_at,
             fallback: false,
+            key: KeyId::PLAIN,
         }
     }
 
@@ -65,6 +71,7 @@ impl Written {
             loc,
             expire_at: Some(now),
             fallback: true,
+            key: KeyId::PLAIN,
         }
     }
 }
@@ -249,6 +256,15 @@ fn record_late_write(
     meta.with(|c| {
         let tx = c.transaction()?;
         let key = params![object.0.as_slice(), loc.0.as_slice()];
+        let file = params![object.0.as_slice(), loc.0.as_slice(), w.key.0.as_slice()];
+        // 这里已经有它的副本了吗，用的哪把密钥：密钥不同的是另一个文件。
+        let replica: Option<KeyId> = tx
+            .query_row(
+                "SELECT key_id FROM replica WHERE object_id=?1 AND location_id=?2",
+                key,
+                |r| key_at(r, 0),
+            )
+            .optional()?;
         let alive: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM object WHERE object_id=?1",
@@ -260,37 +276,39 @@ fn record_late_write(
         let recorded = committed
             && known
             && alive.is_some()
+            && replica.is_none_or(|k| k == w.key)
             && tx.execute(
-                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-                key,
+                "DELETE FROM gc_queue
+                 WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
+                file,
             )? > 0;
         if recorded {
             tx.execute(
-                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at, fallback)
-                 VALUES(?1, ?2, ?3, ?4)",
-                params![object.0.as_slice(), loc.0.as_slice(), w.expire_at, w.fallback],
+                "INSERT OR IGNORE INTO replica(object_id, location_id, expire_at, fallback, key_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    object.0.as_slice(),
+                    loc.0.as_slice(),
+                    w.expire_at,
+                    w.fallback,
+                    w.key.0.as_slice()
+                ],
             )?;
         } else {
             // 调和器可能已经把同一份文件记成了副本：那就不是要删的文件。
-            let is_replica: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
-                    key,
-                    |r| r.get(0),
-                )
-                .optional()?;
             // 存储位置已经移除的不补登记：那里的文件不归这个文件系统管了。
             let exists: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM location WHERE location_id=?1)",
                 params![loc.0.as_slice()],
                 |r| r.get(0),
             )?;
-            if is_replica.is_none() && exists {
+            if replica != Some(w.key) && exists {
                 // 写已经结束，登记不再是进行中的写入：成了要删的文件。
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 0)
-                     ON CONFLICT(object_id, location_id) DO UPDATE SET lease=0",
-                    key,
+                    "INSERT INTO gc_queue(object_id, location_id, key_id, due_at, claimed)
+                     VALUES(?1, ?2, ?3, 0, 0)
+                     ON CONFLICT(object_id, location_id, key_id) DO UPDATE SET lease=0",
+                    file,
                 )?;
             }
         }
@@ -405,8 +423,8 @@ pub(crate) struct Payload {
 /// 要发起的一份写。
 pub(crate) struct WriteJob {
     pub replica: Written,
-    /// `None`：这个存储位置刚被卸下，按写失败算。
-    pub store: Option<Arc<dyn ObjectStore>>,
+    /// 错误：这个存储位置刚被卸下，或者没有它的密钥，按写失败算。
+    pub copies: Result<Copies, StorageError>,
 }
 
 /// 写线程结束时（正常返回、驱动崩溃、线程没能启动）都要报告结果，否则刷出会一直等。
@@ -439,13 +457,13 @@ impl Drop for Finish {
 
 /// 写一个存储位置；没有接入的按不可用算。
 fn put(
-    store: &Option<Arc<dyn ObjectStore>>,
+    copies: &Result<Copies, StorageError>,
     object: ObjectId,
     data: &[u8],
 ) -> Result<(), StorageError> {
-    match store {
-        Some(s) => s.put(object, data),
-        None => Err(StorageError::Unavailable),
+    match copies {
+        Ok(s) => s.put(object, data),
+        Err(e) => Err(e.clone()),
     }
 }
 
@@ -505,7 +523,7 @@ pub(crate) fn start(
         // 没有线程能做时闭包被丢弃，`finish` 照样报告失败。
         background.writers.run(move || {
             let mut finish = finish;
-            let result = put(&job.store, object, &payload.data);
+            let result = put(&job.copies, object, &payload.data);
             // 先放开数据再报告：等到“没有写线程了”的人看到的是内存已经归还。
             drop(payload);
             finish.result = Some(result);
@@ -530,8 +548,8 @@ mod tests {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.with(|c| {
             c.execute(
-                "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-                 VALUES(?1, 3, 3, 0, 'none', NULL, 3)",
+                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes)
+                 VALUES(?1, 3, 3, 0, 'none', 3)",
                 params![object.0.as_slice()],
             )?;
             for n in 1..=5 {
@@ -593,6 +611,7 @@ mod tests {
             loc: lid(1),
             expire_at: Some(42),
             fallback: true,
+            key: KeyId::PLAIN,
         };
         w.finished(&meta, fallback, Ok(()));
         // 记下的是这份写原样的到期时间和备用副本的标记。

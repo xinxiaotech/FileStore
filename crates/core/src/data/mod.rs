@@ -10,6 +10,7 @@ mod check;
 mod codec;
 mod compact;
 mod confirm;
+mod copies;
 mod error;
 mod extents;
 pub(crate) mod forecast;
@@ -21,6 +22,7 @@ mod refind;
 mod repair;
 pub(crate) mod replica_stream;
 mod resolve;
+pub(crate) mod rewrite;
 mod scratch;
 mod survey;
 mod undecodable;
@@ -41,6 +43,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::clock::Clock;
 use crate::confirm_window::Recent;
+use crate::keys::{KeyId, key_at};
 use crate::meta::Meta;
 use crate::placement::{
     CopyGroup, DesiredState, FallbackProvider, FixedFallback, FixedPolicy, LocationInfo, Locations,
@@ -54,6 +57,7 @@ pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
 pub use codec::Codec;
 pub use compact::{CompactOutcome, CompactReport};
+use copies::CopyError;
 pub use error::DataError;
 use extents::{Bytes, Extents};
 pub use inspect::{
@@ -68,6 +72,7 @@ pub use reconcile::ReconcileReport;
 pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};
+pub use rewrite::RewriteReport;
 pub use survey::{DrainBlockers, DrainWaits, Survey};
 pub(crate) use survey::{occupancies, overview};
 pub use undecodable::{Undecodable, undecodable_count};
@@ -237,6 +242,10 @@ pub struct DataLayer {
     /// 测试挂钩：确认剩下的副本完好之后、删记录之前调用。
     #[cfg(test)]
     pub(crate) after_confirm: Mutex<Option<TestHook>>,
+    /// 测试挂钩：重写一份副本的各步之后调用（见 `rewrite`）。
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) after_rewrite_step: Mutex<Option<Box<dyn Fn(&DataLayer, u8) + Send>>>,
 }
 
 fn ts(t: crate::clock::Timestamp) -> i64 {
@@ -291,6 +300,8 @@ impl DataLayer {
             after_compact_upload: Mutex::new(None),
             #[cfg(test)]
             after_confirm: Mutex::new(None),
+            #[cfg(test)]
+            after_rewrite_step: Mutex::new(None),
         })
     }
 
@@ -982,22 +993,28 @@ impl DataLayer {
             });
         }
         let now = ts(self.clock.now());
-        let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
-            let mut stmt =
-                c.prepare("SELECT object_id, location_id FROM gc_queue WHERE due_at <= ?1 ORDER BY due_at, object_id, location_id")?;
+        let due: Vec<(ObjectId, LocationId, KeyId)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT object_id, location_id, key_id FROM gc_queue WHERE due_at <= ?1
+                 ORDER BY due_at, object_id, location_id, key_id",
+            )?;
             let rows = stmt.query_map(params![now], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    key_at(r, 2)?,
+                ))
             })?;
             let mut v = Vec::new();
             for row in rows {
-                let (o, l) = row?;
-                v.push((ObjectId(to16(o)?), LocationId(to16(l)?)));
+                let (o, l, k) = row?;
+                v.push((ObjectId(to16(o)?), LocationId(to16(l)?), k));
             }
             Ok(v)
         })?;
         let mut report = ReclaimReport::default();
         let total = due.len();
-        for (done, (oid, loc)) in due.into_iter().enumerate() {
+        for (done, (oid, loc, data_key)) in due.into_iter().enumerate() {
             if !progress(done, total) {
                 report.cancelled = true;
                 break;
@@ -1007,25 +1024,31 @@ impl DataLayer {
             };
             let claimed = self.meta.with(|c| {
                 let tx = c.transaction()?;
-                let key = params![oid.0.as_slice(), loc.0.as_slice(), now];
+                let file = params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()];
+                let key = params![
+                    oid.0.as_slice(),
+                    loc.0.as_slice(),
+                    now,
+                    data_key.0.as_slice()
+                ];
                 let recorded: Option<i64> = tx
                     .query_row(
-                        "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2",
-                        params![oid.0.as_slice(), loc.0.as_slice()],
+                        "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                        file,
                         |r| r.get(0),
                     )
                     .optional()?;
                 let n = if recorded.is_some() {
                     tx.execute(
                         "DELETE FROM gc_queue
-                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
+                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
                         key,
                     )?;
                     0
                 } else {
                     tx.execute(
                         "UPDATE gc_queue SET claimed=1
-                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3",
+                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
                         key,
                     )?
                 };
@@ -1035,14 +1058,14 @@ impl DataLayer {
             if claimed == 0 {
                 continue;
             }
-            match store.delete(oid) {
+            match copies::delete_copy(store.as_ref(), oid, data_key) {
                 Ok(()) | Err(StorageError::NotFound) => {}
                 Err(_) => continue,
             }
             self.meta.with(|c| {
                 c.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2",
-                    params![oid.0.as_slice(), loc.0.as_slice()],
+                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()],
                 )?;
                 Ok(())
             })?;
@@ -1360,14 +1383,16 @@ impl DataLayer {
         let mut shared = None;
         loop {
             tried.extend(batch.iter().map(|w| w.loc));
-            let refused = self.register_writes(object_id, &batch)?;
+            let refused = self.register_writes(object_id, &mut batch)?;
             let jobs = batch
                 .iter()
                 .map(|&replica| WriteJob {
                     replica,
-                    store: (!refused.contains(&replica.loc))
-                        .then(|| self.store(replica.loc))
-                        .flatten(),
+                    copies: if refused.contains(&replica.loc) {
+                        Err(StorageError::Unavailable)
+                    } else {
+                        self.copy_at(replica.loc, replica.key)
+                    },
                 })
                 .collect();
             writes::start(
@@ -1403,13 +1428,14 @@ impl DataLayer {
     }
 
     /// 写入之前在待删除表里登记：写到一半崩溃、或者这次刷出没能提交时，文件由回收删掉。
-    /// 登记标为进行中的写入（`lease`）：写成之后它是副本，不会腾出空间。
+    /// 登记标为进行中的写入（`lease`）：写成之后它是副本，不会腾出空间。各份用哪把密钥也在这里定下
+    /// 来：登记着就不会销毁它。
     ///
     /// 返回不能登记的：规划之后刚移除的存储位置（见 [`takes_replicas`]），那里不写，按写失败算。
     fn register_writes(
         &self,
         object_id: ObjectId,
-        targets: &[Written],
+        targets: &mut [Written],
     ) -> Result<Vec<LocationId>, DataError> {
         let due = ts(self.clock.now().plus(self.options.lease));
         self.meta.with(|c| {
@@ -1420,9 +1446,16 @@ impl DataLayer {
                     refused.push(w.loc);
                     continue;
                 }
+                w.key = crate::keys::write_key(&tx, w.loc)?;
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease) VALUES(?1, ?2, ?3, 0, 1)",
-                    params![object_id.0.as_slice(), w.loc.0.as_slice(), due],
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id)
+                     VALUES(?1, ?2, ?3, 0, 1, ?4)",
+                    params![
+                        object_id.0.as_slice(),
+                        w.loc.0.as_slice(),
+                        due,
+                        w.key.0.as_slice()
+                    ],
                 )?;
             }
             tx.commit()?;
@@ -1690,16 +1723,32 @@ codec,
                 if !tried.insert(r.loc) {
                     continue;
                 }
-                let Some(store) = self.store(r.loc) else {
+                if self.store(r.loc).is_none() {
                     continue;
-                };
-                let got = match what_for {
-                    ReadFor::Copy => store.get_from_device(object_id),
-                    ReadFor::Content => store.get(object_id),
-                };
+                }
+                let copies = self.copy_at(r.loc, r.key).map_err(CopyError::from);
+                let mut got = copies.and_then(|c| match what_for {
+                    ReadFor::Copy => c.get_from_device(object_id),
+                    ReadFor::Content => c.get(object_id),
+                });
+                if got == Err(CopyError::Storage(StorageError::NotFound)) {
+                    // 元数据库从旧快照恢复之后，副本可能在那之后换过密钥。
+                    let known = (stored_size, checksum);
+                    match self.find_under_other_keys(object_id, r.loc, r.key, known) {
+                        Ok(Some((data, _))) => return Ok(data),
+                        Ok(None) => {}
+                        Err(e) => got = Err(e.into()),
+                    }
+                }
                 let data = match got {
                     Ok(data) => data,
-                    Err(e) => {
+                    // 解不开的和校验和不对的一样，是坏了的副本。
+                    Err(CopyError::Damaged) => {
+                        corrupt.push(r.loc);
+                        self.note_failed(object_id, r.loc);
+                        continue;
+                    }
+                    Err(CopyError::Storage(e)) => {
                         self.note_read_error(object_id, r.loc, &e);
                         continue;
                     }
@@ -1967,16 +2016,21 @@ fn still_recordable(tx: &Transaction<'_>, written: &[Written]) -> Result<Vec<Wri
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
     for w in written {
         let n = tx.execute(
-            "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-            params![u.object_id.0.as_slice(), w.loc.0.as_slice()],
+            "DELETE FROM gc_queue
+             WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
+            params![
+                u.object_id.0.as_slice(),
+                w.loc.0.as_slice(),
+                w.key.0.as_slice()
+            ],
         )?;
         if n == 0 {
             return Err(DataError::RegistrationLost);
         }
     }
     tx.execute(
-        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes, incompressible)
-         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?2, ?6)",
+        "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes, incompressible)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?2, ?6)",
         params![
             u.object_id.0.as_slice(),
             u.len as i64,
@@ -1988,8 +2042,15 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Res
     )?;
     for w in written {
         tx.execute(
-            "INSERT INTO replica(object_id, location_id, expire_at, fallback) VALUES(?1, ?2, ?3, ?4)",
-            params![u.object_id.0.as_slice(), w.loc.0.as_slice(), w.expire_at, w.fallback],
+            "INSERT INTO replica(object_id, location_id, expire_at, fallback, key_id)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                u.object_id.0.as_slice(),
+                w.loc.0.as_slice(),
+                w.expire_at,
+                w.fallback,
+                w.key.0.as_slice()
+            ],
         )?;
     }
     Ok(())
@@ -2139,6 +2200,8 @@ pub(crate) struct Replica {
     /// 最近（确认有效期之内）核对过是好的，删别的副本之前不用再读。只在读的时候问了
     /// （见 [`replicas_judged`]）才有，平常是假。
     pub recent: bool,
+    /// 用哪把数据密钥加密的。
+    pub key: KeyId,
 }
 
 /// 一个 object 的副本记录，分成算数的和被隔离的。
@@ -2170,7 +2233,8 @@ pub(crate) fn replicas_judged(
     recent: Option<&Recent>,
 ) -> Result<ObjectReplicas, DataError> {
     let mut stmt = c.prepare_cached(
-        "SELECT location_id, expire_at IS NOT NULL, quarantined_at IS NOT NULL, fallback, verified_at
+        "SELECT location_id, expire_at IS NOT NULL, quarantined_at IS NOT NULL, fallback, verified_at,
+                key_id
          FROM replica WHERE object_id=?1 ORDER BY location_id",
     )?;
     let rows = stmt.query_map(params![object.0.as_slice()], |r| {
@@ -2180,6 +2244,7 @@ pub(crate) fn replicas_judged(
             r.get::<_, bool>(2)?,
             r.get::<_, bool>(3)?,
             r.get::<_, Option<i64>>(4)?,
+            key_at(r, 5)?,
         ))
     })?;
     let held = repair::held_locations(c, object)?;
@@ -2188,7 +2253,7 @@ pub(crate) fn replicas_judged(
         ..ObjectReplicas::default()
     };
     for row in rows {
-        let (loc, cache, quarantined, fallback, verified_at) = row?;
+        let (loc, cache, quarantined, fallback, verified_at, key) = row?;
         let loc = LocationId(to16(loc)?);
         if quarantined {
             out.quarantined.insert(loc);
@@ -2199,6 +2264,7 @@ pub(crate) fn replicas_judged(
                 fallback,
                 held: held.contains(&loc),
                 recent: recent.is_some_and(|r| r.holds(verified_at)),
+                key,
             });
         }
     }
@@ -2242,8 +2308,8 @@ fn release_unreferenced(
             continue;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
-             SELECT object_id, location_id, ?2, 0 FROM replica WHERE object_id=?1",
+            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
+             SELECT object_id, location_id, ?2, 0, key_id FROM replica WHERE object_id=?1",
             params![oid.0.as_slice(), due_at],
         )?;
         tx.execute(

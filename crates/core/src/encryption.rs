@@ -1,0 +1,618 @@
+//! 加密的控制面：启用、停用、换数据密钥、换主密钥、怀疑主密钥泄露，和这些做到一半时的收尾。
+//!
+//! 顺序总是“先存好再用”：主密钥在本机配置里、用户确认过备份；数据密钥先写进元数据库和存储位置的密钥
+//! 文件，读回来打得开，才写进 `location.key_id`，之后的写入才用它。中间任何一步停下，留下的只是没有用过
+//! 的密钥，[`upkeep`] 会收拾。已有的副本由后台任务“重写副本”一份份换过去（见 `data/rewrite`）。
+
+use std::collections::BTreeSet;
+
+use rusqlite::params;
+use serde_json::{Value, json};
+
+use crate::data::{DataError, DataLayer};
+use crate::keys::{
+    self, COPY_OVERHEAD, KeyError, KeyId, LockedKey, MasterInfo, MasterStatus, Secret, file,
+    fs_bytes,
+};
+use crate::meta::Meta;
+use crate::placement::DesiredState;
+use crate::storage::{LocationId, ObjectStore};
+use crate::util::now_ms;
+
+/// 怀疑主密钥泄露之后还没有做完的事，记在 `param` 里。
+const LEAK_KEY: &str = "encryption_leak";
+
+/// 能不能开始用加密：主密钥在这台机器上，备份确认过。
+pub fn ready(meta: &Meta) -> Result<(), KeyError> {
+    let s = keys::master_status(meta)?;
+    match (s.current, s.pending) {
+        (Some(c), _) if !c.present => Err(KeyError::NoMaster(c.id)),
+        (Some(_), _) => Ok(()),
+        (None, Some(p)) if p.confirmed => Ok(()),
+        (None, _) => Err(KeyError::Other(
+            "还没有备份主密钥：先显示或者存下主密钥，再输入其中几组确认存好了（key backup，或者网页的“加密”页），才能启用加密".into(),
+        )),
+    }
+}
+
+/// 开始用主密钥：第一次启用加密时，把确认过备份的那一把定为当前的。
+fn begin_master(meta: &Meta) -> Result<(KeyId, Secret), KeyError> {
+    ready(meta)?;
+    let _one = meta.keys.change.lock().unwrap();
+    let s = keys::master_status(meta)?;
+    let id = match (s.current, s.pending) {
+        (Some(c), _) => c.id,
+        (None, Some(p)) if p.confirmed => {
+            // 从磁盘上再读一遍，不用内存里的：确实存着，才开始用它锁东西。
+            keys::export_master(meta, p.id)?;
+            meta.with(|c| keys::put_current_master(c, p.id, now_ms()))?;
+            p.id
+        }
+        _ => return Err(KeyError::Other("主密钥还没有确认过备份".into())),
+    };
+    Ok((id, keys::export_master(meta, id)?))
+}
+
+/// 给存储位置做一把新的数据密钥，存好、核对，换成以后写入用的。
+fn use_new_key(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) -> Result<KeyId, KeyError> {
+    let (master_id, master) = begin_master(meta)?;
+    let id = KeyId::random();
+    let locked = LockedKey::lock(
+        fs_bytes(meta)?,
+        keys::Holds::Data(loc),
+        (id, &Secret::random(), now_ms()),
+        (master_id, &master),
+    );
+    meta.with(|c| keys::put_data_key(c, loc, &locked))?;
+    let stored = (|| {
+        // 从元数据库里读回来、打开，和以后用它时一样。
+        meta.data_key(loc, id)?;
+        #[cfg(test)]
+        step(meta, 1);
+        file::bring_up_to_date(meta, loc, store, Some(id))?;
+        #[cfg(test)]
+        step(meta, 2);
+        let n = meta.with(|c| {
+            Ok(c.execute(
+                "UPDATE location SET key_id=?2 WHERE location_id=?1",
+                params![loc.0.as_slice(), id.0.as_slice()],
+            )?)
+        })?;
+        if n == 0 {
+            return Err(KeyError::Other("这个存储位置刚被移除".into()));
+        }
+        Ok(id)
+    })();
+    if stored.is_err() {
+        // 没有用过：去掉它。密钥文件里可能还有，下次收尾时一起改对。
+        let _ = destroy(meta, loc, id);
+    }
+    stored
+}
+
+/// 销毁一把没有东西再用的数据密钥；还有东西用着、或者是现在写入用的，不动，返回假。
+fn destroy(meta: &Meta, loc: LocationId, id: KeyId) -> Result<bool, DataError> {
+    let gone = meta.with(|c| {
+        let tx = c.transaction()?;
+        let gone = tx.execute(
+            "DELETE FROM data_key WHERE key_id=?1 AND location_id=?2
+               AND NOT EXISTS (SELECT 1 FROM location WHERE location_id=?2 AND key_id=?1)
+               AND NOT EXISTS (SELECT 1 FROM replica WHERE location_id=?2 AND key_id=?1)
+               AND NOT EXISTS (SELECT 1 FROM gc_queue WHERE location_id=?2 AND key_id=?1)",
+            params![id.0.as_slice(), loc.0.as_slice()],
+        )? > 0;
+        if gone {
+            file_is_stale(&tx, Some(loc))?;
+        }
+        tx.commit()?;
+        Ok(gone)
+    })?;
+    if gone {
+        meta.forget_data_key(id);
+    }
+    Ok(gone)
+}
+
+/// 记下密钥文件（`None` 是全部存储位置的）和元数据库不一样了，要重新写：用全 0 的编号，和哪把主密钥都
+/// 不同，写好之后才改回来，所以没写成的下次还会写。
+pub(crate) fn file_is_stale(
+    c: &rusqlite::Connection,
+    loc: Option<LocationId>,
+) -> Result<(), DataError> {
+    c.execute(
+        "UPDATE location SET key_file_master=?1
+         WHERE key_file_master IS NOT NULL AND (?2 IS NULL OR location_id=?2)",
+        params![KeyId::PLAIN.0.as_slice(), loc.map(|l| l.0.to_vec())],
+    )?;
+    Ok(())
+}
+
+/// 启用加密（已经启用的什么也不做），返回写入用的密钥。之后新写的都加密；已有的由“重写副本”换。
+/// `store` 是接入着的这个存储位置。
+pub(crate) fn turn_on(
+    meta: &Meta,
+    loc: LocationId,
+    store: &dyn ObjectStore,
+) -> Result<KeyId, KeyError> {
+    let _turn = meta.keys.turn(loc)?;
+    let now = meta.with(|c| keys::write_key(c, loc))?;
+    if !now.is_plain() {
+        return Ok(now);
+    }
+    use_new_key(meta, loc, store)
+}
+
+/// 按名字找存储位置和它接入着的实例；没有接入时说明。
+fn attached(
+    layer: &DataLayer,
+    name: &str,
+) -> Result<
+    (
+        crate::locations::LocationRecord,
+        std::sync::Arc<dyn ObjectStore>,
+    ),
+    KeyError,
+> {
+    let r = record(layer.meta(), name)?;
+    let online = layer
+        .location_view()
+        .into_iter()
+        .any(|l| l.id == r.id && l.available());
+    match layer.store_of(r.id).filter(|_| online) {
+        Some(s) => Ok((r, s)),
+        None => Err(KeyError::Other(format!(
+            "存储位置 {name} 现在不在线：要先上线，把打开它要用的密钥存到它上面"
+        ))),
+    }
+}
+
+fn record(meta: &Meta, name: &str) -> Result<crate::locations::LocationRecord, KeyError> {
+    crate::locations::list(meta)
+        .map_err(|e| KeyError::Other(e.to_string()))?
+        .into_iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| KeyError::Other(format!("没有名为 {name} 的存储位置")))
+}
+
+/// 启用或停用一个存储位置的加密。改了返回真。
+pub fn set_encrypted(layer: &DataLayer, name: &str, on: bool) -> Result<bool, KeyError> {
+    let meta = layer.meta();
+    let r = record(meta, name)?;
+    if r.encrypted() == on {
+        return Ok(false);
+    }
+    if on {
+        let (r, store) = attached(layer, name)?;
+        room_for_overhead(layer, store.as_ref(), name)?;
+        turn_on(meta, r.id, store.as_ref())?;
+    } else {
+        let _turn = meta.keys.turn(r.id)?;
+        meta.with(|c| {
+            Ok(c.execute(
+                "UPDATE location SET key_id=?2 WHERE location_id=?1",
+                params![r.id.0.as_slice(), KeyId::PLAIN.0.as_slice()],
+            )?)
+        })?;
+        // 密钥文件说的“现在写入用的”之后由收尾改；改不了（离线）也不要紧，它说加密时只会多加密。
+        if let Ok((_, store)) = attached(layer, name) {
+            let _ = file::bring_up_to_date(meta, r.id, store.as_ref(), None);
+        }
+    }
+    Ok(true)
+}
+
+/// 加密的副本多几十个字节：驱动一次存得下的要放得下最大的 object 加上它。
+fn room_for_overhead(
+    layer: &DataLayer,
+    store: &dyn ObjectStore,
+    name: &str,
+) -> Result<(), KeyError> {
+    let needed = layer.largest_object() + COPY_OVERHEAD as u64;
+    let max = store.limits().max;
+    if max < needed {
+        return Err(KeyError::Other(format!(
+            "存储位置 {name} 的驱动一次最多存 {max} 字节，加密之后最大的一份要 {needed} 字节，放不下，不能启用加密"
+        )));
+    }
+    Ok(())
+}
+
+/// 给一个加密的存储位置换新的数据密钥。
+pub fn change_data_key(layer: &DataLayer, name: &str) -> Result<(), KeyError> {
+    let (r, store) = attached(layer, name)?;
+    if !r.encrypted() {
+        return Err(KeyError::Other(format!("存储位置 {name} 没有启用加密")));
+    }
+    let _turn = layer.meta().keys.turn(r.id)?;
+    use_new_key(layer.meta(), r.id, store.as_ref()).map(drop)
+}
+
+// ---- 主密钥 ----
+
+/// 怀疑主密钥泄露之后要换掉的东西。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Leak {
+    at_ms: u64,
+    /// 那时的全部主密钥、全部数据密钥。
+    masters: BTreeSet<KeyId>,
+    data: BTreeSet<KeyId>,
+    /// 旧快照已经换掉的存储位置。
+    clean: BTreeSet<LocationId>,
+}
+
+impl Leak {
+    fn encode(&self) -> String {
+        let ids = |v: &BTreeSet<KeyId>| -> Value { v.iter().map(|k| k.to_string()).collect() };
+        json!({
+            "at_ms": self.at_ms,
+            "masters": ids(&self.masters),
+            "data": ids(&self.data),
+            "clean": self.clean.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    fn decode(s: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(s).ok()?;
+        let ids = |v: &Value| -> Option<BTreeSet<KeyId>> {
+            v.as_array()?
+                .iter()
+                .map(|k| KeyId::parse(k.as_str()?))
+                .collect()
+        };
+        Some(Leak {
+            at_ms: v["at_ms"].as_u64()?,
+            masters: ids(&v["masters"])?,
+            data: ids(&v["data"])?,
+            clean: v["clean"]
+                .as_array()?
+                .iter()
+                .map(|l| LocationId::parse(l.as_str()?))
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+fn leak(meta: &Meta) -> Result<Option<Leak>, DataError> {
+    match meta.get_param(LEAK_KEY)? {
+        None => Ok(None),
+        Some(s) => Leak::decode(&s)
+            .map(Some)
+            .ok_or_else(|| DataError::Meta("怀疑主密钥泄露之后的进度读不懂".into())),
+    }
+}
+
+/// 换成准备好、确认过备份的新主密钥：重新锁一遍各数据密钥，不动数据。`leaked` 是怀疑旧的泄露了：另外
+/// 给每个加密的存储位置换新的数据密钥，重做元数据库快照，最后销毁旧的（离线的上线之后接着做）。
+/// 返回还没有更新的存储位置（名字）。
+pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<Vec<String>, KeyError> {
+    let meta = layer.meta();
+    {
+        let _one = meta.keys.change.lock().unwrap();
+        let s = keys::master_status(meta)?;
+        let Some(current) = s.current else {
+            return Err(KeyError::Other("还没有用过加密，没有主密钥可换".into()));
+        };
+        if !current.present {
+            return Err(KeyError::NoMaster(current.id));
+        }
+        let Some(next) = s.pending.filter(|p| p.confirmed) else {
+            return Err(KeyError::Other(
+                "新的主密钥还没有备份：先显示或者存下它，再输入其中几组确认存好了，才能换上".into(),
+            ));
+        };
+        keys::export_master(meta, next.id)?;
+        let note = if leaked {
+            let mut l = leak(meta)?.unwrap_or_default();
+            l.at_ms = now_ms();
+            l.clean.clear();
+            meta.with(|c| {
+                l.masters.extend(keys::current_master(c)?);
+                l.masters.extend(keys::old_masters(c)?.iter().map(|k| k.id));
+                let mut st = c.prepare("SELECT key_id FROM data_key")?;
+                for id in st.query_map([], |r| keys::key_at(r, 0))? {
+                    l.data.insert(id?);
+                }
+                Ok(())
+            })?;
+            Some((LEAK_KEY, l.encode()))
+        } else {
+            None
+        };
+        // 要接着做什么和换主密钥记在同一个事务里：不会只有一半。
+        file::relock_to(meta, next.id, note)?;
+    }
+    upkeep(layer);
+    Ok(behind(meta)?)
+}
+
+/// 密钥文件还是旧主密钥锁着的存储位置（名字）。
+fn behind(meta: &Meta) -> Result<Vec<String>, DataError> {
+    let ids = meta.with(|c| match keys::current_master(c)? {
+        Some(m) => file::locations_behind(c, m),
+        None => Ok(Vec::new()),
+    })?;
+    let records = crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))?;
+    Ok(ids
+        .iter()
+        .filter_map(|id| {
+            let r = records.iter().find(|r| r.id == *id)?;
+            Some(r.name.clone())
+        })
+        .collect())
+}
+
+// ---- 收尾 ----
+
+/// 把做到一半的接着做：不再用的数据密钥销毁，在线的存储位置上的密钥文件改成现在的，怀疑泄露之后还没有
+/// 换的换掉。常驻进程定期做，存储位置上线、改了设置之后马上做。返回出的错（存储位置的名字和原因）。
+pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
+    let meta = layer.meta();
+    let mut problems = Vec::new();
+    let Ok(true) = meta.with(|c| Ok(keys::current_master(c)?.is_some())) else {
+        return problems;
+    };
+    let leaked = match leak(meta) {
+        Ok(l) => l,
+        Err(e) => {
+            problems.push(("加密".into(), e.to_string()));
+            None
+        }
+    };
+    let held = !matches!(crate::recovery::hold(meta), Ok(None));
+    for l in layer.location_view() {
+        if !l.available() {
+            continue;
+        }
+        let Some(store) = layer.store_of(l.id) else {
+            continue;
+        };
+        let Ok(_turn) = meta.keys.turn(l.id) else {
+            continue;
+        };
+        if let Err(e) = upkeep_one(meta, l.id, store.as_ref(), leaked.as_ref(), held) {
+            problems.push((l.name, e.to_string()));
+        }
+    }
+    if let Some(l) = leaked
+        && let Err(e) = finish_leak(meta, &l)
+    {
+        problems.push(("加密".into(), e.to_string()));
+    }
+    if let Err(e) = drop_old_masters_here(meta) {
+        problems.push(("加密".into(), e.to_string()));
+    }
+    problems
+}
+
+fn upkeep_one(
+    meta: &Meta,
+    loc: LocationId,
+    store: &dyn ObjectStore,
+    leaked: Option<&Leak>,
+    held: bool,
+) -> Result<(), KeyError> {
+    let (write, all, file_seq) = meta.with(|c| {
+        let seq: i64 = c.query_row(
+            "SELECT key_file_seq FROM location WHERE location_id=?1",
+            [loc.0.as_slice()],
+            |r| r.get(0),
+        )?;
+        Ok((keys::write_key(c, loc)?, keys::data_keys(c, loc)?, seq))
+    })?;
+    if all.is_empty() && file_seq == 0 {
+        return Ok(());
+    }
+    if leaked.is_some_and(|l| l.data.contains(&write)) {
+        use_new_key(meta, loc, store)?;
+    }
+    // 恢复保护期间副本记录是旧的，它说没有副本用的密钥可能还有用。
+    if !held {
+        for k in &all {
+            destroy(meta, loc, k.id)?;
+        }
+    }
+    let needed = meta.with(|c| {
+        let current = keys::current_master(c)?;
+        let master: Option<Vec<u8>> = c.query_row(
+            "SELECT key_file_master FROM location WHERE location_id=?1",
+            [loc.0.as_slice()],
+            |r| r.get(0),
+        )?;
+        let left = keys::data_keys(c, loc)?;
+        // 密钥没有变、文件是现在的主密钥写的：不用再读一遍存储位置。
+        Ok(match left.is_empty() {
+            true => master.is_some(),
+            false => master != current.map(|m| m.0.to_vec()),
+        })
+    })?;
+    if needed {
+        file::bring_up_to_date(meta, loc, store, None)?;
+    }
+    Ok(())
+}
+
+/// 怀疑泄露之后：全部换完了就销毁旧的主密钥。
+fn finish_leak(meta: &Meta, l: &Leak) -> Result<(), KeyError> {
+    let left = meta.with(|c| {
+        let mut st = c.prepare("SELECT key_id FROM data_key")?;
+        let mut old = false;
+        for id in st.query_map([], |r| keys::key_at(r, 0))? {
+            old |= l.data.contains(&id?);
+        }
+        Ok(old)
+    })?;
+    if left || !behind(meta)?.is_empty() || !snapshots_left(meta, l)?.is_empty() {
+        return Ok(());
+    }
+    let _one = meta.keys.change.lock().unwrap();
+    // 当前的那把无论如何不去掉。先去掉这台机器上的：反过来的话，停在中间时它像一把准备好的新主密钥。
+    let current = meta.with(|c| keys::current_master(c))?;
+    meta.change_stored_masters(|k| {
+        k.retain(|k| Some(k.id) == current || !l.masters.contains(&k.id))
+    })?;
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        for id in &l.masters {
+            tx.execute(
+                "DELETE FROM master_key WHERE key_id=?1 AND locked_by IS NOT NULL",
+                [id.0.as_slice()],
+            )?;
+        }
+        tx.execute("DELETE FROM param WHERE key=?1", [LEAK_KEY])?;
+        // 密钥文件里还带着锁好的旧主密钥：都重新写一遍。
+        file_is_stale(&tx, None)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 旧快照（用旧主密钥锁着的、没有加密的）还没有换掉的存储位置：待启用的没有放过，不算。
+fn snapshots_left(meta: &Meta, l: &Leak) -> Result<Vec<String>, DataError> {
+    Ok(crate::locations::list(meta)
+        .map_err(|e| DataError::Meta(e.to_string()))?
+        .into_iter()
+        .filter(|r| r.desired != DesiredState::Pending && !l.clean.contains(&r.id))
+        .map(|r| r.name)
+        .collect())
+}
+
+/// 各存储位置都更新过之后，这台机器上不再留旧主密钥（锁着的还在元数据库里，打得开旧快照）。
+fn drop_old_masters_here(meta: &Meta) -> Result<(), KeyError> {
+    if leak(meta)?.is_some() || !behind(meta)?.is_empty() {
+        return Ok(());
+    }
+    let old: BTreeSet<KeyId> =
+        meta.with(|c| Ok(keys::old_masters(c)?.iter().map(|k| k.id).collect()))?;
+    let stored = meta.stored_masters()?;
+    if stored.iter().any(|m| old.contains(&m.id)) {
+        let _one = meta.keys.change.lock().unwrap();
+        // 确认锁着的那份打得开，才去掉这台机器上的。
+        for id in &old {
+            open_locked_master(meta, *id)?;
+        }
+        meta.change_stored_masters(|k| k.retain(|k| !old.contains(&k.id)))?;
+    }
+    Ok(())
+}
+
+/// 只靠元数据库里锁着的那份打开一把旧主密钥。
+fn open_locked_master(meta: &Meta, id: KeyId) -> Result<(), KeyError> {
+    let fs = fs_bytes(meta)?;
+    let (current, old) = meta.with(|c| Ok((keys::current_master(c)?, keys::old_masters(c)?)))?;
+    let current = current.ok_or_else(|| KeyError::Other("没有当前的主密钥".into()))?;
+    let mut found =
+        std::collections::HashMap::from([(current, keys::export_master(meta, current)?)]);
+    keys::open_chain(fs, &mut found, &old);
+    match found.contains_key(&id) {
+        true => Ok(()),
+        false => Err(KeyError::Damaged(format!(
+            "锁着的旧主密钥（编号 {}）打不开",
+            id.short()
+        ))),
+    }
+}
+
+// ---- 看现在怎样 ----
+
+/// 一个存储位置的加密现在怎样。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocationEncryption {
+    pub id: LocationId,
+    pub name: String,
+    pub encrypted: bool,
+    /// 还没有换成现在的方式的副本：份数、字节数。
+    pub left_count: u64,
+    pub left_bytes: u64,
+    /// 上面的密钥还是旧主密钥锁着的：上线之后更新。
+    pub behind: bool,
+    /// 怀疑主密钥泄露之后，上面还没有换完。
+    pub leaked: bool,
+}
+
+/// 怀疑主密钥泄露之后的进度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeakProgress {
+    pub at_ms: u64,
+    /// 旧快照还没有换掉的存储位置（名字）。
+    pub snapshots_left: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub master: MasterStatus,
+    /// 主密钥读不出来的原因（本机的文件坏了、读不了）。
+    pub problem: Option<String>,
+    pub locations: Vec<LocationEncryption>,
+    /// 放出去的元数据库快照会加密。
+    pub snapshots_encrypted: bool,
+    pub leak: Option<LeakProgress>,
+}
+
+pub fn status(meta: &Meta) -> Result<Status, DataError> {
+    let (master, problem) = match keys::master_status(meta) {
+        Ok(m) => (m, None),
+        Err(e) => (MasterStatus::default(), Some(e.to_string())),
+    };
+    let leaked = leak(meta)?;
+    let behind = meta.with(|c| match keys::current_master(c)? {
+        Some(m) => file::locations_behind(c, m),
+        None => Ok(Vec::new()),
+    })?;
+    let mut locations = Vec::new();
+    for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
+        let (left, old) = meta.with(|c| {
+            let k = keys::data_keys(c, r.id)?;
+            let left = match k.is_empty() {
+                // 从来没有加密过的不用数。
+                true => (0, 0),
+                false => crate::data::rewrite::stale_copies(c, r.id)?,
+            };
+            let old = leaked
+                .as_ref()
+                .is_some_and(|l| k.iter().any(|k| l.data.contains(&k.id)));
+            Ok((left, old))
+        })?;
+        locations.push(LocationEncryption {
+            id: r.id,
+            encrypted: r.encrypted(),
+            name: r.name,
+            left_count: left.0,
+            left_bytes: left.1,
+            behind: behind.contains(&r.id),
+            leaked: old,
+        });
+    }
+    let leak = match &leaked {
+        Some(l) => Some(LeakProgress {
+            at_ms: l.at_ms,
+            snapshots_left: snapshots_left(meta, l)?,
+        }),
+        None => None,
+    };
+    Ok(Status {
+        master,
+        problem,
+        locations,
+        snapshots_encrypted: meta.with(|c| keys::in_use(c))?,
+        leak,
+    })
+}
+
+/// 当前主密钥给人看的样子（还没有用过加密时没有）。
+pub fn current_master(meta: &Meta) -> Result<Option<MasterInfo>, KeyError> {
+    Ok(keys::master_status(meta)?.current)
+}
+
+/// 测试挂钩：启用加密的各步之后调用，用来模拟在那里崩溃。
+#[cfg(test)]
+pub(crate) static AFTER_STEP: std::sync::Mutex<Option<(String, u8)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn step(meta: &Meta, n: u8) {
+    let at = AFTER_STEP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if at.is_some_and(|(fs, s)| s == n && meta.fs_id().is_ok_and(|id| id == fs)) {
+        panic!("在第 {n} 步停下");
+    }
+}

@@ -5,10 +5,12 @@
 
 use std::collections::BTreeSet;
 
+use super::copies::CopyError;
 use super::repair::{Found, Scope};
 use super::undecodable::{Decoded, Undecodable};
 use super::verify::ReplicaCheck;
 use super::{DataError, DataLayer, is_intact, to16, ts};
+use crate::keys::KeyId;
 use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 use rusqlite::params;
@@ -205,18 +207,18 @@ impl DataLayer {
         checksum: u32,
         intact: &mut dyn FnMut(Vec<u8>),
     ) -> (ReplicaCheck, bool) {
-        let Some(store) = self.store(loc) else {
+        if self.store(loc).is_none() {
             return (ReplicaCheck::Unreachable, false);
-        };
+        }
         let mut its_own = true;
-        let result = match store.get_from_device(object) {
+        let result = match self.read_from_device(object, loc, size, checksum) {
             Ok(data) if is_intact(&data, size, checksum) => {
                 intact(data);
                 ReplicaCheck::Ok
             }
-            Ok(_) => ReplicaCheck::Corrupt,
-            Err(StorageError::NotFound) => ReplicaCheck::Missing,
-            Err(e) => {
+            Ok(_) | Err(CopyError::Damaged) => ReplicaCheck::Corrupt,
+            Err(CopyError::Storage(StorageError::NotFound)) => ReplicaCheck::Missing,
+            Err(CopyError::Storage(e)) => {
                 its_own = self.note_read_error(object, loc, &e);
                 ReplicaCheck::Unreachable
             }
@@ -233,6 +235,37 @@ impl DataLayer {
             _ => {}
         }
         (result, its_own)
+    }
+
+    /// 从设备上读出记录说的那一份。那个名字下没有时用别的密钥的名字找，找到了就把记录改对。
+    fn read_from_device(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+    ) -> Result<Vec<u8>, CopyError> {
+        let db = |e: DataError| CopyError::Storage(StorageError::ProcessLimit(e.to_string()));
+        let mut last = None;
+        // 读的时候可能正好重写完、换了密钥，旧的过了宽限期已经回收：记录变了就按新的再读。
+        for _ in 0..3 {
+            // 记录已经没有了的（刚移除）按不加密的找：调用方会看到记录不在，不下结论。
+            let key = self.recorded_key(object, loc).map_err(db)?;
+            if last.is_some() && last == Some(key) {
+                break;
+            }
+            last = Some(key);
+            let key = key.unwrap_or(KeyId::PLAIN);
+            match self.copy_at(loc, key)?.get_from_device(object) {
+                Err(CopyError::Storage(StorageError::NotFound)) => {}
+                r => return r,
+            }
+        }
+        let was = last.flatten().unwrap_or(KeyId::PLAIN);
+        match self.find_under_other_keys(object, loc, was, (size, checksum))? {
+            Some((data, now)) if self.correct_key(object, loc, was, now).map_err(db)? => Ok(data),
+            _ => Err(StorageError::NotFound.into()),
+        }
     }
 
     /// 核对所有副本；做完（没有被取消）时修复，并把结果记成“上次检查”。元数据库恢复之后还没有做完过

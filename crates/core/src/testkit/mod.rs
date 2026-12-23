@@ -4,6 +4,7 @@ mod compression;
 mod confirm;
 mod confirm_attack;
 pub mod data_layer;
+pub mod encryption;
 mod fallback;
 mod location_preview;
 pub mod multi_location;

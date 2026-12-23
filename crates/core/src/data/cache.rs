@@ -405,17 +405,27 @@ impl DataLayer {
             if !replicas.kept_by(min, view, loc, |r| good.contains(&r.loc)) {
                 return Ok(Evicted::Wait);
             }
-            let n = tx.execute(
-                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                   AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL",
-                params![of.object.0.as_slice(), loc.0.as_slice(), until],
-            )?;
-            if n == 0 {
+            let gone = tx
+                .query_row(
+                    "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
+                       AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL
+                     RETURNING key_id",
+                    params![of.object.0.as_slice(), loc.0.as_slice(), until],
+                    |r| crate::keys::key_at(r, 0),
+                )
+                .optional()?;
+            let Some(data_key) = gone else {
                 return Ok(Evicted::No);
-            }
+            };
             tx.execute(
-                "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                params![of.object.0.as_slice(), loc.0.as_slice(), due],
+                "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
+                 VALUES(?1, ?2, ?3, 0, ?4)",
+                params![
+                    of.object.0.as_slice(),
+                    loc.0.as_slice(),
+                    due,
+                    data_key.0.as_slice()
+                ],
             )?;
             tx.commit()?;
             Ok(Evicted::Yes)
@@ -588,7 +598,8 @@ pub(super) fn short_of_space(
          WHERE g.location_id=?1 AND g.lease=0
            AND NOT EXISTS (SELECT 1 FROM replica r
                            WHERE r.object_id = g.object_id
-                             AND r.location_id = g.location_id)",
+                             AND r.location_id = g.location_id
+                             AND r.key_id = g.key_id)",
         params![l.id.0.as_slice()],
         |r| r.get(0),
     )?;
