@@ -569,15 +569,16 @@ impl Mounts {
 
     /// 不再等没有回应的存储位置、马上要直接退出时：只请系统撤掉还是自己的每个挂载点，免得进程
     /// 没了留下断开的挂载点。不拿列表的锁（可能正有人拿着它卡在写数据里），不等会话结束，不写出
-    /// 数据；各在各的线程里做，一共最多等 `limit`。返回没撤掉的说明。
+    /// 数据；各在各的线程里做，一共最多等 `limit`。里面还挂着别的文件系统的不撤。返回没撤掉的说明。
     pub fn detach_all(&self, limit: Duration) -> Vec<String> {
         let all = self.detachers.lock().unwrap().clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut left: Vec<PathBuf> = Vec::new();
+        let siblings: Vec<_> = all.iter().map(|(_, d)| d.clone()).collect();
         for (path, d) in all {
             left.push(path.clone());
-            let tx = tx.clone();
-            std::thread::spawn(move || tx.send((path, d.detach(limit))));
+            let (tx, siblings) = (tx.clone(), siblings.clone());
+            std::thread::spawn(move || tx.send((path, d.detach(limit, &siblings))));
         }
         let deadline = Instant::now() + limit + Duration::from_secs(1);
         let mut failed = Vec::new();
@@ -599,18 +600,25 @@ impl Mounts {
         let mut list = self.list.lock().unwrap();
         Self::refresh(&mut list);
         let mut failed = Vec::new();
+        let siblings: Vec<_> = {
+            let all = self.detachers.lock().unwrap();
+            all.iter().map(|(_, d)| d.clone()).collect()
+        };
+        // 自己的挂载可能一个挂在另一个里面：先卸里面的。
+        list.sort_by_key(|e| std::cmp::Reverse(e.record.mountpoint.components().count()));
         for mut e in list.drain(..) {
             if let Err(err) = Self::take_down(&e.record.mountpoint, &mut e.handle) {
                 // 正被使用：先让它从目录树上消失，免得进程没了留下断开的挂载点。
-                let gone = e.handle.take().is_some_and(|h| sys::let_go(h).is_ok());
+                let gone = e
+                    .handle
+                    .take()
+                    .map_or(Ok(()), |h| sys::let_go(h, &siblings));
                 failed.push(format!(
-                    "{}：{err}{}",
+                    "{}：{err}（{}）",
                     e.record.mountpoint.display(),
-                    if gone {
-                        "（已经从目录上撤下，还开着里面文件的程序之后读写会失败）"
-                    } else {
-                        ""
-                    }
+                    gone.err().unwrap_or_else(|| {
+                        "已经从目录上撤下，还开着里面文件的程序之后读写会失败".into()
+                    })
                 ));
             }
         }
@@ -682,8 +690,18 @@ mod sys {
     pub struct Detacher(filestore_fuse::Detacher);
 
     impl Detacher {
-        pub fn detach(&self, limit: Duration) -> Result<(), String> {
-            self.0.detach(limit).map_err(|e| e.to_string())
+        /// 里面还挂着别的（不是 `siblings` 里的）文件系统时不撤，算失败，说明是哪些、怎么办。
+        pub fn detach(&self, limit: Duration, siblings: &[Detacher]) -> Result<(), String> {
+            let siblings: Vec<_> = siblings.iter().map(|d| d.0.clone()).collect();
+            let below = self.0.detach(limit, &siblings).map_err(|e| e.to_string())?;
+            if below.is_empty() {
+                return Ok(());
+            }
+            Err(format!(
+                "它里面还挂着别的文件系统：{}。撤掉它会把它们一起撤掉，所以留着，退出之后访问这里只会报错。{}",
+                names(&below),
+                how_to_clear(self.0.path())
+            ))
         }
 
         #[cfg(all(test, target_os = "linux"))]
@@ -700,6 +718,24 @@ mod sys {
         std::path::absolute(p).map_err(|e| e.to_string())
     }
 
+    fn names(paths: &[PathBuf]) -> String {
+        let all: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+        all.join("、")
+    }
+
+    /// 断开的挂载里面还挂着别的时，用户要做什么。断开之后里面的路径走不通，里面的没法一个个单独卸载。
+    fn how_to_clear(p: &Path) -> String {
+        let command = if cfg!(target_os = "linux") {
+            "umount -l"
+        } else {
+            "umount -f"
+        };
+        format!(
+            "请先停掉正在用它们的程序，再运行 {command} {}（要有系统管理员的权限），重新挂载这里，然后把它们再挂上",
+            p.display()
+        )
+    }
+
     /// 撤掉这里留着的、本程序的断开的旧挂载（上次被强杀时留下的），返回撤掉了没有。里面还挂着别的时
     /// 不撤，返回说明；别的原因撤不掉的不报错，接下来的检查会说明挂载点用不了。
     pub fn clear_dead(p: &Path) -> Result<bool, String> {
@@ -708,18 +744,11 @@ mod sys {
             Ok(Dead::Covered(below)) => below,
             done => return Ok(matches!(done, Ok(Dead::Detached))),
         };
-        let below: Vec<_> = below.iter().map(|b| b.display().to_string()).collect();
-        // 断开的挂载里面的路径已经走不通，里面的没法一个个单独卸载。
-        let command = if cfg!(target_os = "linux") {
-            "umount -l"
-        } else {
-            "umount -f"
-        };
         Err(format!(
-            "上次没有正常退出，{p} 上留着断开的旧挂载，它里面还挂着别的文件系统：{}。撤掉它会把它们一起撤掉，所以没有动。\
-             请先停掉正在用它们的程序，再运行 {command} {p}（要有系统管理员的权限），重新挂载这里，然后把它们再挂上",
-            below.join("、"),
-            p = p.display()
+            "{} 上留着断开的旧挂载，它里面还挂着别的文件系统：{}。撤掉它会把它们一起撤掉，所以没有动。{}",
+            p.display(),
+            names(&below),
+            how_to_clear(p)
         ))
     }
 
@@ -765,9 +794,10 @@ mod sys {
         h.unmount().map_err(|e| e.to_string())
     }
 
-    /// 卸载不掉（正被使用）、又马上要退出：从目录树上撤下就放手，不等会话结束。
-    pub fn let_go(h: Handle) -> Result<(), String> {
-        let r = detacher(&h).detach(Duration::from_secs(5));
+    /// 卸载不掉（正被使用）、又马上要退出：从目录树上撤下就放手，不等会话结束。没有撤的说明为什么，
+    /// 见 [`Detacher::detach`]。
+    pub fn let_go(h: Handle, siblings: &[Detacher]) -> Result<(), String> {
+        let r = detacher(&h).detach(Duration::from_secs(5), siblings);
         h.abandon();
         r
     }
@@ -799,7 +829,7 @@ mod sys {
     impl Detacher {
         /// WinFsp 的绑定没有只撤挂载点的操作，只能停掉整个挂载：要等进行中的操作结束，等不等由
         /// 调用方决定。正被别人停着的不管。
-        pub fn detach(&self, _limit: Duration) -> Result<(), String> {
+        pub fn detach(&self, _: Duration, _: &[Detacher]) -> Result<(), String> {
             let taken = self.0.lock().unwrap().take();
             if let Some(m) = taken {
                 m.stop();
@@ -873,7 +903,7 @@ mod sys {
         Ok(())
     }
     /// 停掉不会因为正被使用而失败，不会走到这里。
-    pub fn let_go(h: Handle) -> Result<(), String> {
+    pub fn let_go(h: Handle, _: &[Detacher]) -> Result<(), String> {
         discard(h);
         Ok(())
     }
@@ -906,7 +936,7 @@ mod sys {
     }
 
     impl Detacher {
-        pub fn detach(&self, _: Duration) -> Result<(), String> {
+        pub fn detach(&self, _: Duration, _: &[Detacher]) -> Result<(), String> {
             Ok(())
         }
     }
@@ -930,7 +960,7 @@ mod sys {
         Ok(())
     }
     pub fn discard(_: Handle) {}
-    pub fn let_go(_: Handle) -> Result<(), String> {
+    pub fn let_go(_: Handle, _: &[Detacher]) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1068,6 +1098,66 @@ mod tests {
         assert!(sys::alive(taken), "别人的不能动");
         std::fs::write(idle.join("x"), b"").unwrap();
         assert!(other.unmount_all().is_empty());
+    }
+
+    /// 要退出时，里面还挂着别的文件系统的挂载不撤，不管是正常退出还是直接退出；里面只有自己的别的
+    /// 挂载时，一起撤掉。
+    #[test]
+    fn leaving_keeps_a_mount_with_someone_elses_inside() {
+        // SAFETY: 只取本进程的用户编号。
+        if !fuse_available() || unsafe { libc::geteuid() } != 0 {
+            eprintln!("没有 FUSE，或者不能在挂载里面再挂载（要以 root 运行），跳过");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mounts_of = |name: &str| {
+            let db = d.path().join(name);
+            create_fs(&db, 4096, None, None).unwrap();
+            let o = open_all(&Some(db.clone()), Need::Nothing).unwrap();
+            let fs = Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock)).unwrap();
+            Mounts::new(
+                Arc::new(fs),
+                AutoMounts::in_dir(&d.path().join("conf"), &db),
+            )
+        };
+        let (ours, other) = (mounts_of("fs.db"), mounts_of("other.db"));
+        let mut hold = Vec::new();
+        for hurry in [true, false] {
+            let at = |n: &str| d.path().join(format!("{n}{hurry}"));
+            let (theirs_in, ours_in) = (at("a"), at("b"));
+            let (theirs, nested) = (theirs_in.join("x/y"), ours_in.join("z"));
+            for p in [&theirs_in, &ours_in] {
+                std::fs::create_dir(p).unwrap();
+                ours.mount(p, "/", Flags::default(), false).unwrap();
+            }
+            std::fs::create_dir_all(&theirs).unwrap();
+            std::fs::create_dir_all(&nested).unwrap();
+            other.mount(&theirs, "/", Flags::default(), false).unwrap();
+            ours.mount(&nested, "/", Flags::default(), false).unwrap();
+            std::fs::write(theirs.join("f"), b"").unwrap();
+            hold.push(std::fs::File::open(nested.join("x")).unwrap());
+            let failed = if hurry {
+                ours.detach_all(Duration::from_secs(10))
+            } else {
+                ours.unmount_all()
+            };
+            let about = |p: &Path| {
+                let start = format!("{}：", p.display());
+                failed.iter().find(|f| f.starts_with(&start))
+            };
+            let said = about(&theirs_in).unwrap_or_else(|| panic!("{failed:?}"));
+            assert!(said.contains(theirs.to_str().unwrap()), "{said}");
+            assert!(theirs.join("f").exists(), "{failed:?}");
+            assert!(sys::alive(&theirs));
+            assert!(!sys::alive(&nested) && !sys::alive(&ours_in), "{failed:?}");
+            other.umount(&theirs).unwrap();
+            // 没有撤的那个还在，测试完撤掉。
+            let st = std::process::Command::new("fusermount3")
+                .arg("-u")
+                .arg(&theirs_in)
+                .status();
+            assert!(st.unwrap().success());
+        }
     }
 
     /// 启动时没挂上的自动挂载取消勾选后，既没有挂着，也没有记录，从列表里去掉；

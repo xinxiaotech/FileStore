@@ -946,6 +946,11 @@ struct Detach {
 }
 
 impl Detacher {
+    /// 挂载点，挂载时解析好的。
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
     /// 会话结束了：挂载已经不在，这个目录上再有什么都不是它。
     pub fn ended(&self) -> bool {
         self.0.gone.load(Ordering::SeqCst)
@@ -953,20 +958,36 @@ impl Detacher {
 
     /// 请系统撤掉挂载点，不等会话结束，不写出数据；正被使用的，让它先从目录树上消失（macOS 上
     /// 强制卸载）。挂载点上现在的不是这个挂载时什么也不做。最多等 `limit`。
-    pub fn detach(&self, limit: Duration) -> std::io::Result<()> {
+    ///
+    /// 正被使用、里面又挂着别的文件系统时不撤，返回它们的挂载点：撤掉会把它们一起撤掉。`siblings` 是
+    /// 同一个进程的全部挂载，它们反正都要没了，挂在里面不算。
+    pub fn detach(
+        &self,
+        limit: Duration,
+        siblings: &[Detacher],
+    ) -> std::io::Result<Vec<std::path::PathBuf>> {
         let d = &*self.0;
         let ours = || !d.gone.load(Ordering::SeqCst) && mount_id(&d.path) == d.id && d.id.is_some();
         if !ours() {
-            return Ok(());
+            return Ok(vec![]);
         }
         #[cfg(target_os = "linux")]
         let busy = ["-u", "-z"].as_slice();
         #[cfg(target_os = "macos")]
         let busy = ["-f"].as_slice();
         if umount_command(&d.path, UNMOUNT, limit / 2).is_ok() || !ours() {
-            return Ok(());
+            return Ok(vec![]);
         }
-        umount_command(&d.path, busy, limit / 2)
+        let sibling = |m: &Below| {
+            let same = |s: &Detacher| s.0.path == m.path && s.0.id.as_ref() == Some(&m.id);
+            siblings.iter().any(same)
+        };
+        let mut below = mounts_below(&d.path);
+        below.retain(|m| !sibling(m));
+        if below.is_empty() {
+            umount_command(&d.path, busy, limit / 2)?;
+        }
+        Ok(below.into_iter().map(|m| m.path).collect())
     }
 }
 
@@ -1254,7 +1275,7 @@ pub fn detach_dead(mountpoint: &Path) -> std::io::Result<Dead> {
         }
         let below = mounts_below(&path);
         if !below.is_empty() {
-            return Ok(Dead::Covered(below));
+            return Ok(Dead::Covered(below.into_iter().map(|m| m.path).collect()));
         }
         umount_command(&path, lazily, Duration::from_secs(5))?;
         done = Dead::Detached;
@@ -1262,25 +1283,32 @@ pub fn detach_dead(mountpoint: &Path) -> std::io::Result<Dead> {
     Ok(done)
 }
 
-/// 挂在这个路径最上面的那个挂载里面的（包括更深的）挂载点。
+/// 挂在一个挂载里面的另一个挂载，`id` 和 [`mount_id`] 给的是同一种标识。
+#[derive(Debug, PartialEq, Eq)]
+struct Below {
+    path: std::path::PathBuf,
+    id: String,
+}
+
+/// 挂在这个路径最上面的那个挂载里面的（包括更深的）。
 #[cfg(target_os = "linux")]
-fn mounts_below(path: &Path) -> Vec<std::path::PathBuf> {
+fn mounts_below(path: &Path) -> Vec<Below> {
     std::fs::read_to_string("/proc/self/mountinfo").map_or(vec![], |t| below_in(&t, path))
 }
 
 /// 从 mountinfo 的内容里找，按“挂在哪个挂载里”找，不按路径：被盖在下面的不算。
 #[cfg(target_os = "linux")]
-fn below_in(mountinfo: &str, path: &Path) -> Vec<std::path::PathBuf> {
-    // 编号，上一级的编号，挂载点。
-    let all: Vec<(&str, &str, std::path::PathBuf)> = mountinfo
+fn below_in(mountinfo: &str, path: &Path) -> Vec<Below> {
+    // 编号，上一级的编号，设备号，挂载点。
+    let all: Vec<(&str, &str, &str, std::path::PathBuf)> = mountinfo
         .lines()
         .filter_map(|l| {
             let mut f = l.split(' ');
-            let (id, parent) = (f.next()?, f.next()?);
-            Some((id, parent, unescape(f.nth(2)?).into()))
+            let (id, parent, device) = (f.next()?, f.next()?, f.next()?);
+            Some((id, parent, device, unescape(f.nth(1)?).into()))
         })
         .collect();
-    let Some(top) = all.iter().rfind(|m| m.2 == path) else {
+    let Some(top) = all.iter().rfind(|m| m.3 == path) else {
         return vec![];
     };
     let mut inside = vec![top.0];
@@ -1290,7 +1318,10 @@ fn below_in(mountinfo: &str, path: &Path) -> Vec<std::path::PathBuf> {
         next += 1;
         for m in all.iter().filter(|m| m.1 == id && m.0 != id) {
             inside.push(m.0);
-            out.push(m.2.clone());
+            out.push(Below {
+                path: m.3.clone(),
+                id: m.2.into(),
+            });
         }
     }
     out
@@ -1298,9 +1329,11 @@ fn below_in(mountinfo: &str, path: &Path) -> Vec<std::path::PathBuf> {
 
 /// macOS：系统记着的挂载列表里，挂载点在这个路径下面的。
 #[cfg(target_os = "macos")]
-fn mounts_below(path: &Path) -> Vec<std::path::PathBuf> {
-    let on = mount_table().into_iter().map(|m| m.0);
-    on.filter(|p| p != path && p.starts_with(path)).collect()
+fn mounts_below(path: &Path) -> Vec<Below> {
+    let all = mount_table().into_iter();
+    all.filter(|(p, ..)| p != path && p.starts_with(path))
+        .map(|(path, _, id)| Below { path, id })
+        .collect()
 }
 
 /// 这个路径上最上面的是不是本程序的挂载。不访问这个路径本身。
@@ -1418,7 +1451,7 @@ fn unescape(s: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{below_in, filestore_mounts, top_mount};
+    use super::{Below, below_in, filestore_mounts, top_mount};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1446,10 +1479,13 @@ mod tests {
 34 20 0:6 / /mnt/a\\040bc rw - tmpfs t rw
 ";
         let below = |p: &str| below_in(mountinfo, Path::new(p));
-        let inside = ["/mnt/a b/in", "/mnt/a b/in/deep"].map(PathBuf::from);
+        let inside = [("/mnt/a b/in", "0:4"), ("/mnt/a b/in/deep", "0:5")].map(|(p, id)| Below {
+            path: p.into(),
+            id: id.into(),
+        });
         assert_eq!(below("/mnt/a b"), inside);
-        assert_eq!(below("/mnt/a bc"), Vec::<PathBuf>::new());
-        assert_eq!(below("/mnt"), Vec::<PathBuf>::new());
+        assert_eq!(below("/mnt/a bc"), vec![]);
+        assert_eq!(below("/mnt"), vec![]);
     }
 
     #[test]
