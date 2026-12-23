@@ -280,6 +280,9 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<OldMasterUse, Ke
         if meta.with(|c| Ok(keys::old_masters(c)?.len()))? >= file::MAX_KEYS {
             return Err(KeyError::Other("换过太多次主密钥了，不能再换".into()));
         }
+        if leaked {
+            no_room_for_new_keys(meta)?;
+        }
         keys::export_master(meta, next)?;
         // 要接着做什么和换主密钥记在同一个事务里：不会只有一半。
         file::relock_to(meta, next, leaked)?;
@@ -429,6 +432,25 @@ fn confirmed(pending: Option<MasterInfo>) -> Result<KeyId, KeyError> {
             "新的主密钥还没有备份：先显示或者存下它，再输入其中几组确认存好了，才能换上".into(),
         )
     })
+}
+
+/// 怀疑泄露要给每个加密的存储位置换新的数据密钥：换不了的先说，不能标了泄露又接着用泄露了的写。
+fn no_room_for_new_keys(meta: &Meta) -> Result<(), KeyError> {
+    let records = crate::locations::list(meta).map_err(|e| KeyError::Other(e.to_string()))?;
+    let mut full = Vec::new();
+    for r in records.into_iter().filter(|r| r.encrypted()) {
+        if meta.with(|c| Ok(keys::data_keys(c, r.id)?.len()))? >= file::MAX_KEYS {
+            full.push(r.name);
+        }
+    }
+    match full.is_empty() {
+        true => Ok(()),
+        false => Err(KeyError::Other(format!(
+            "{} 换过太多次密钥了（最多 {} 把），不能再换，所以没有做。添加一个新的加密的存储位置，把它上面的排空过去、移除它，再来一次",
+            full.join("、"),
+            file::MAX_KEYS
+        ))),
+    }
 }
 
 /// 旧主密钥的备份还有什么用得上：这些都没有了才能说可以不要了。放弃了的不算在里面，见 [`Lost`]。

@@ -1370,3 +1370,30 @@ fn starting_over_does_not_wait_for_key_files_that_will_never_open() {
     assert!(before.iter().all(|f| f.exists()));
     assert_eq!(w.status("a").unopened.len(), before.len());
 }
+
+/// 密钥多到不能再换的存储位置：怀疑泄露时先说换不了、怎么办，不能标了泄露又接着用泄露了的写。
+#[test]
+fn a_leak_is_refused_while_a_location_can_take_no_new_key() {
+    let (w, m) = one(true);
+    let meta = &w.r().meta;
+    let loc = w.status("a").id;
+    let fs = keys::fs_bytes(meta).unwrap();
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        for at in 1..keys::file::MAX_KEYS as u64 {
+            let key = (keys::KeyId::random(), &Secret::random(), at);
+            let holds = keys::Holds::Data(loc);
+            let k = keys::LockedKey::lock(fs, holds, key, (m.master_id(), &m));
+            keys::put_data_key(&tx, loc, &k)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+    let id = keys::prepare_master(meta, true).unwrap();
+    super::encryption::confirm(meta, id);
+    let e = encryption::change_master(&w.r().layer, true).unwrap_err();
+    assert!(e.to_string().contains("a 换过太多次密钥"), "{e}");
+    assert_eq!(encryption::status(meta).unwrap().leak, None);
+    encryption::change_master(&w.r().layer, false).unwrap();
+}
