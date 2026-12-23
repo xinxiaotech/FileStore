@@ -9,7 +9,7 @@ import type { StoryGroup } from '../groups'
 import { noop } from '../shared'
 
 /** 移动对话框：在示意的目录树里逐层选。 */
-function MoveStory({ from, kind, start, conflict }: { from: string; kind: 'file' | 'dir'; start: string[]; conflict?: boolean }) {
+function MoveStory({ from, kind, start, conflict, busy }: { from: string; kind: 'file' | 'dir'; start: string[]; conflict?: boolean; busy?: boolean }) {
   const [path, setPath] = useState(start)
   const [last, setLast] = useState('')
   return (
@@ -19,6 +19,7 @@ function MoveStory({ from, kind, start, conflict }: { from: string; kind: 'file'
         kind={kind}
         picker={{ path, dirs: dirTree[path.join('/')] ?? [] }}
         conflict={conflict}
+        busy={busy}
         onOpen={(d) => setPath([...path, d])}
         onUp={() => setPath(path.slice(0, -1))}
         onCancel={() => setLast('取消')}
@@ -49,6 +50,7 @@ export default {
     { id: 'dlg-mkdir-failed', title: '新建目录：没有新建', desc: '', bare: true, el: <MkdirDialog parent="/录播/2025" siblings={[]} error="没有新建：没有权限" onCancel={noop} onCreate={noop} /> },
     { id: 'dlg-rename-file', title: '改名文件', desc: '没改、为空或和同目录里的重名时不能保存。说明改名不搬数据、不改标签。', bare: true, el: <RenameDialog name="IMG_2041.CR3" kind="file" siblings={photos2024.map((e) => e.name)} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-move', title: '移动', desc: '逐层选目标目录（可以点“打开”和“上一级”试试）。还在原来的目录时不能移；说明移动不搬数据、不改标签，目标目录的新文件规则不管移进来的。', bare: true, el: <MoveStory from="/照片/2024/IMG_2041.CR3" kind="file" start={['照片', '2024']} /> },
+    { id: 'dlg-move-busy', title: '移动：正在移动', desc: '请求发出去了：不能再点，也不能换目录。', bare: true, el: <MoveStory from="/照片/2024/IMG_2041.CR3" kind="file" start={['照片']} busy /> },
     { id: 'dlg-move-conflict', title: '移动：目标目录里有同名的', desc: '不覆盖，提示先改名。', bare: true, el: <MoveStory from="/照片/2024/IMG_2041.CR3" kind="file" start={['照片', '2023']} conflict /> },
     { id: 'dlg-download-failed', title: '下载不了', desc: '下载前先检查读不读得到；读不到时说明原因、给出去存储位置的入口，而不是让浏览器存下一个错误页。', bare: true, el: <DownloadFailedDialog x={downloadOffline} onClose={noop} onGoLocations={noop} /> },
   ],

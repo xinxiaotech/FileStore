@@ -271,14 +271,14 @@ export function MoveDialog(p: {
       <div className="picker">
         <div className="picker-head">
           <span className="mono">{here}</span>
-          <button type="button" className="btn small" onClick={p.onUp} disabled={p.picker.path.length === 0}>上一级</button>
+          <button type="button" className="btn small" onClick={p.onUp} disabled={p.busy || p.picker.path.length === 0}>上一级</button>
         </div>
         <ul aria-label={`${here} 里的目录`}>
           {p.picker.dirs.length === 0 && <li className="muted">没有子目录</li>}
           {p.picker.dirs.map((d) => (
             <li key={d}>
               <span className="mono">{d}</span>
-              <button type="button" className="btn small" aria-label={`打开 ${d}`} onClick={() => p.onOpen(d)}>打开</button>
+              <button type="button" className="btn small" aria-label={`打开 ${d}`} disabled={p.busy} onClick={() => p.onOpen(d)}>打开</button>
             </li>
           ))}
         </ul>

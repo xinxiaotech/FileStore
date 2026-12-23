@@ -170,14 +170,16 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
         onOpen={(d) => openPicker([...to, d])}
         onUp={() => openPicker(to.slice(0, -1))}
         onCancel={close}
-        onMove={() =>
+        onMove={() => {
+          // 正在读的目录不要了：移动期间显示的就是要移去的那个。
+          pickerTurn.current++
           submit(() => rename([...o.dir, name], [...to, name]), `已把“${name}”移到 ${pathOf(to)}。`, '没有移动', { kind: 'move', name, to }, (e) => {
             // 目标目录里有同名的：留在对话框里说明，让用户换一个目录或先去改名。
             if (!(e instanceof ApiError && e.status === 409)) return false
             setOp((cur) => (cur?.kind === 'move' ? { ...cur, conflict: true } : cur))
             return true
           })
-        }
+        }}
       />
     )
   } else if (op?.kind === 'delete') {
