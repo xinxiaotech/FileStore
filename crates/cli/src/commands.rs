@@ -1549,6 +1549,15 @@ pub(crate) fn print_tasks(
 }
 
 /// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
+/// 元数据库别的用户读得到时的提醒。
+pub(crate) fn exposed_text(meta: &Meta) -> Option<String> {
+    let path = meta.path().filter(|_| meta.readable_by_others())?;
+    let p = path.display();
+    Some(format!(
+        "这台机器上别的用户能读元数据库 {p}，里面有全部文件名和目录。只让自己读：chmod 600 {p}*，或者对它所在的目录 chmod 700"
+    ))
+}
+
 pub(crate) fn maintain_status(
     out: &mut dyn std::io::Write,
     meta: &Meta,
@@ -1581,6 +1590,9 @@ pub(crate) fn maintain_status(
         v.object_count, v.object_bytes
     )
     .map_err(|e| e.to_string())?;
+    if let Some(w) = exposed_text(meta) {
+        writeln!(out, "注意：{w}").map_err(|e| e.to_string())?;
+    }
     // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
     let survey = layer.survey().unwrap_or_default();
     let (fallback, fallback_bytes) = survey.fallback;
