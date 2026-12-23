@@ -517,6 +517,39 @@ fn a_disk_with_too_many_unreadable_copies_is_left_alone() {
     assert_eq!(m.layer.unconfirmed().unwrap(), Default::default());
 }
 
+/// 复制时的来源可能还在系统缓存里，盘上的其实坏了：不能凭它算确认过，删掉别的好的。
+#[test]
+fn what_was_copied_from_the_system_cache_does_not_count_as_confirmed() {
+    let spoiled = |m: &Multi, o, i: usize| {
+        m.controls[i].keep_cached(o);
+        m.controls[i].overwrite_directly(o, b"garbage".to_vec());
+    };
+    // 调和的复制：从 0 复制到 2，1 上的多余。
+    let two = |ids: &[usize]| {
+        let mut p = named(ids);
+        p.min_copies = MinCopies::of(2);
+        p
+    };
+    let m = Multi::new(3, two(&[0, 1]));
+    let (_, o) = one_object(&m);
+    spoiled(&m, o, 0);
+    m.set_policy(two(&[0, 2]));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.removed), (1, 0), "{r:?}");
+    assert!(at(&m, o).contains(&1));
+    // 建读缓存：数据多半刚被用户读过，照常从缓存里读，只是不算确认过。
+    let m = Multi::new(4, cached(true, false));
+    let (id, o) = one_object(&m);
+    let durable = durable_at(&m, o);
+    spoiled(&m, o, durable);
+    m.layer.read_at(id, 0, 6).unwrap();
+    // 用户的读取记下的不看，只看建缓存那次。
+    m.layer.note_failed(o, lid(durable));
+    assert_eq!(m.layer.run_cache_jobs(10), 1);
+    m.layer.flush_verified();
+    assert_eq!(m.verified_times()[&(o, lid(durable))], None);
+}
+
 /// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。
 #[test]
 fn a_failure_noted_while_an_object_is_handled_counts_at_once() {

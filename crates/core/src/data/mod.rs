@@ -1531,7 +1531,13 @@ impl DataLayer {
     /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
     /// object 搬到了别处并删掉了旧副本。在线的存储位置排在前面。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
-        self.fetch_replica(s.object_id, s.stored_size, s.checksum, s.locations.clone())
+        self.fetch_replica(
+            s.object_id,
+            s.stored_size,
+            s.checksum,
+            s.locations.clone(),
+            ReadFor::Content,
+        )
     }
 
     fn fetch_replica(
@@ -1540,6 +1546,7 @@ impl DataLayer {
         stored_size: u64,
         checksum: u32,
         mut candidates: Vec<Replica>,
+        what_for: ReadFor,
     ) -> Result<Vec<u8>, DataError> {
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         // 读到损坏的副本所在的存储位置。
@@ -1561,7 +1568,11 @@ impl DataLayer {
                 let Some(store) = self.store(r.loc) else {
                     continue;
                 };
-                let data = match store.get(object_id) {
+                let got = match what_for {
+                    ReadFor::Copy => store.get_from_device(object_id),
+                    ReadFor::Content | ReadFor::Cache => store.get(object_id),
+                };
+                let data = match got {
                     Ok(data) => data,
                     Err(e) => {
                         self.note_read_error(object_id, r.loc, &e);
@@ -1569,7 +1580,9 @@ impl DataLayer {
                     }
                 };
                 if is_intact(&data, stored_size, checksum) {
-                    self.note_verified(object_id, r.loc);
+                    if what_for != ReadFor::Cache {
+                        self.note_verified(object_id, r.loc);
+                    }
                     if r.cache {
                         self.touches
                             .lock()
@@ -1617,6 +1630,17 @@ impl Locations for AllOnline {
             .map(|id| LocationInfo::new(*id, &crate::util::hex(&id.0)))
             .collect()
     }
+}
+
+/// 取一份副本的内容是为了什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFor {
+    /// 用户读，或者整理：用系统的缓存，照样算核对过。
+    Content,
+    /// 调和的复制：来源多半留着，删别的副本时要靠它，所以从设备上读，算核对过，之后不用再读一遍。
+    Copy,
+    /// 建读缓存：数据多半刚被读过，还在系统的缓存里，照常读；读到的说明不了盘上的好坏，不算核对过。
+    Cache,
 }
 
 /// 往存储位置写新 object 是为了什么：整理可以占用保留空间的一小部分，别的写入不行。

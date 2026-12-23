@@ -485,7 +485,12 @@ impl DataLayer {
         replica: Written,
     ) -> Result<bool, DataError> {
         let target = replica.loc;
-        let data = self.fetch_replica(object, stored_size, checksum, sources.to_vec())?;
+        let what_for = if replica.expire_at.is_some() && !replica.fallback {
+            super::ReadFor::Cache
+        } else {
+            super::ReadFor::Copy
+        };
+        let data = self.fetch_replica(object, stored_size, checksum, sources.to_vec(), what_for)?;
         let store = self.store(target).ok_or(DataError::NoLocation)?;
         let due = ts(self.clock.now().plus(self.options.lease));
         // 登记这次写入。这个存储位置上已有该 object 的未认领记录（上次失败的写入、或刚被移除

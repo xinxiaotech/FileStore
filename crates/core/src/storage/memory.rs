@@ -56,6 +56,8 @@ struct State {
     gets: usize,
     over_network: bool,
     failures: HashMap<Op, VecDeque<StorageError>>,
+    /// 还在系统缓存里的内容：平常的读得到它，从设备上读时丢掉。
+    cached: HashMap<ObjectId, Vec<u8>>,
     /// 读不出来的 object（盘上那一块坏了），别的照常。
     unreadable: HashMap<ObjectId, StorageError>,
     /// 被停住的调用：进来之后等到放行才继续。
@@ -173,6 +175,14 @@ impl Control {
             Some(e) => st.unreadable.insert(id, e),
             None => st.unreadable.remove(&id),
         };
+    }
+
+    /// 这一个 object 现在的内容留在系统缓存里：之后盘上的坏了，平常的读还读得到原来的，
+    /// [`ObjectStore::get_from_device`] 才看得出来。
+    pub fn keep_cached(&self, id: ObjectId) {
+        let mut st = self.disk.lock();
+        let data = st.objects[&id].clone();
+        st.cached.insert(id, data);
     }
 
     /// 这一个 object 现在读不读得出来（见 [`fail_object`](Self::fail_object)）。
@@ -390,10 +400,18 @@ impl ObjectStore for MemoryStore {
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
         self.disk.lock().gets += 1;
         let st = self.enter(Op::Get)?;
+        if let Some(data) = st.cached.get(&id) {
+            return Ok(data.clone());
+        }
         if let Some(e) = st.unreadable.get(&id) {
             return Err(e.clone());
         }
         st.objects.get(&id).cloned().ok_or(StorageError::NotFound)
+    }
+
+    fn get_from_device(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        self.disk.lock().cached.remove(&id);
+        self.get(id)
     }
 
     fn over_network(&self) -> bool {
