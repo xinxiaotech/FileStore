@@ -306,7 +306,7 @@ mod tests {
             2 * CHUNK,
             2 * CHUNK + 77,
         ] {
-            let content: Vec<u8> = (0..len).map(|i| (i * 31 >> 3) as u8).collect();
+            let content: Vec<u8> = (0..len).map(|i| ((i * 31) >> 3) as u8).collect();
             let file = seal(&content, &m, &[]);
             assert!(Head::looks_encrypted(&file));
             assert_eq!(open(&file, &[&m]).unwrap(), content, "{len}");

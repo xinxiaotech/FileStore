@@ -654,9 +654,8 @@ fn a_new_machine_recovers_from_one_location_and_the_master_key_alone() {
     };
     // 没有给、给错了：说得清要哪一把，什么也不留下。
     let e = recover(vec![]).unwrap_err();
-    assert_eq!(
+    assert!(
         matches!(&e, RecoverError::NeedsMaster(id, _) if *id == master.master_id()),
-        true,
         "{e}"
     );
     let e = recover(vec![Secret::random()]).unwrap_err();

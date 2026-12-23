@@ -694,7 +694,9 @@ fn keep_encryption(
     every: Duration,
     on_event: &(dyn Fn(Event) + Send + Sync),
 ) {
-    let mut last: Option<(Instant, Vec<(LocationId, KeyId, bool)>)> = None;
+    /// 各存储位置写入用的密钥，和在不在线。
+    type Seen = Vec<(LocationId, KeyId, bool)>;
+    let mut last: Option<(Instant, Seen)> = None;
     let mut said = Vec::new();
     loop {
         {

@@ -12,6 +12,8 @@ const FILE_NAME: &str = "very-secret-file-name.txt";
 struct Rig {
     dir: tempfile::TempDir,
     serve: Option<Child>,
+    /// 网页界面的地址。
+    addr: String,
     /// 命令和常驻进程打印过的全部东西：里面不能有密钥和内容。
     said: Arc<Mutex<String>>,
 }
@@ -27,6 +29,7 @@ impl Rig {
         let r = Self {
             dir: tempfile::tempdir().unwrap(),
             serve: None,
+            addr: String::new(),
             said: Arc::default(),
         };
         r.ok(&["fs", "create"]);
@@ -94,14 +97,74 @@ impl Rig {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Some(Ok(l)) = lines.next() {
-                if l.contains("网页界面：http://") {
-                    let _ = tx.send(());
+                if let Some((_, addr)) = l.split_once("网页界面：http://") {
+                    let addr = addr.split(['/', ' ']).next().unwrap();
+                    let _ = tx.send(addr.to_string());
                 }
                 said.lock().unwrap().push_str(&(l + "\n"));
             }
         });
-        rx.recv_timeout(Duration::from_secs(60))
+        self.addr = rx
+            .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|_| panic!("serve 没有起来：{}", self.said.lock().unwrap()));
+    }
+
+    /// 一次网页请求；`form` 是表单编码的请求体。除了导出主密钥的回答，都算“打印过的”。
+    fn http(&self, method: &str, target: &str, form: &str) -> (u16, String) {
+        let mut s = std::net::TcpStream::connect(&self.addr).unwrap();
+        write!(
+            s,
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nX-Requested-With: filestore\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
+            self.addr,
+            form.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        if !target.contains("/master/export") {
+            self.said.lock().unwrap().push_str(body);
+        }
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_string())
+    }
+
+    fn post(&self, target: &str, form: &str) -> String {
+        let (status, body) = self.http("POST", target, form);
+        assert_eq!(status, 200, "{target}：{body}");
+        body
+    }
+
+    fn encryption(&self) -> String {
+        let (status, body) = self.http("GET", "/api/encryption", "");
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    /// 在网页上准备、导出、确认一把主密钥，返回各组。
+    fn back_up_on_the_page(&self, fresh: &str) -> Vec<String> {
+        let id = field(
+            &self.post(&format!("/api/encryption/master/prepare{fresh}"), ""),
+            "id",
+        );
+        let shown = self.post(&format!("/api/encryption/master/export?id={id}"), "");
+        let list = shown.split("\"groups\":[").nth(1).unwrap();
+        let groups: Vec<String> = list[..list.find(']').unwrap()]
+            .split(',')
+            .map(|g| g.trim_matches('"').to_string())
+            .collect();
+        assert_eq!(groups.len(), 14);
+        assert!(field(&shown, "file_text").contains(&groups[0]));
+        let confirm = format!("/api/encryption/master/confirm?id={id}");
+        let wrong = format!("group=3:{}&group=11:00000", groups[2]);
+        assert_eq!(self.http("POST", &confirm, &wrong).0, 409);
+        let right = format!("group=3:{}&group=11:{}", groups[2], groups[10]);
+        // 写在地址里的不收：地址会被记下来。
+        let (status, _) = self.http("POST", &format!("{confirm}&group=3:AAAAA"), &right);
+        assert_eq!(status, 400);
+        self.post(&confirm, &right);
+        groups
     }
 
     /// 强行结束，当作断电。
@@ -189,6 +252,13 @@ impl Rig {
             }
         }
     }
+}
+
+/// JSON 里一个字符串字段的值（第一次出现的）。
+fn field(json: &str, name: &str) -> String {
+    let rest = json.split(&format!("\"{name}\":\"")).nth(1);
+    let rest = rest.unwrap_or_else(|| panic!("没有 {name}：{json}"));
+    rest[..rest.find('"').unwrap()].to_string()
 }
 
 fn only_key_file(dir: &Path) -> PathBuf {
@@ -450,4 +520,91 @@ fn an_external_driver_only_ever_sees_encrypted_content() {
     );
     assert!(!found_in(&remote, PLAINTEXT) && !found_in(&remote, FILE_NAME));
     r.assert_nothing_leaked(&[&master]);
+}
+
+/// 全部在网页上做：备份、启用、换主密钥、怀疑泄露、导入；回答里除了导出那一次都没有密钥。
+#[test]
+fn the_web_page_can_do_everything_and_shows_the_key_only_when_asked() {
+    let mut r = Rig::new();
+    r.add("a", &[]);
+    r.start();
+    r.put(&format!("/{FILE_NAME}"), content(1).as_bytes());
+    let s = r.encryption();
+    assert!(
+        s.contains("\"current\":null") && s.contains("\"pending\":null"),
+        "{s}"
+    );
+    // 还没有备份：不能启用，不能添加加密的，什么也没有留下。
+    let (status, e) = r.http("POST", "/api/location/encryption?name=a&to=on", "");
+    assert!(status == 409 && e.contains("备份主密钥"), "{e}");
+    std::fs::create_dir_all(r.at("b")).unwrap();
+    let path = r.at("b").display().to_string().replace('\\', "%5C");
+    let add = "/api/location/add?name=b&driver=local-dir&enable=1&encrypt=1";
+    let config = format!("config=path%3D{path}");
+    assert_ne!(r.http("POST", add, &config).0, 200);
+    assert!(files(&r.at("b")).is_empty());
+
+    let first = r.back_up_on_the_page("");
+    r.post(add, &config);
+    let (_, l) = r.http("GET", "/api/locations", "");
+    assert!(
+        l.contains("\"encrypted\":true") && l.contains("\"encrypted\":false"),
+        "{l}"
+    );
+    let on = r.post("/api/location/encryption?name=a&to=on", "");
+    assert!(on.contains("\"left_count\":1"), "{on}");
+    assert_eq!(
+        r.http("POST", "/api/location/encryption?name=a&to=maybe", "")
+            .0,
+        400
+    );
+    let rewritten = || {
+        let s = r.encryption();
+        !s.contains("\"left_count\":1") && s.contains("\"running\":null")
+    };
+    r.wait_for("后台自己换过来", rewritten);
+    // 没有等着备份的，不能换。
+    let (status, _) = r.http("POST", "/api/encryption/master/change", "");
+    assert_eq!(status, 409);
+
+    let second = r.back_up_on_the_page("");
+    let said = r.post("/api/encryption/master/change", "");
+    assert_eq!(said, "{\"behind\":[]}");
+    let third = r.back_up_on_the_page("?fresh=1");
+    r.post("/api/encryption/master/change?leaked=1", "");
+    // 旧文件要过了宽限期才回收，那之后才销毁旧的（核心库里用假的时钟测）；这里看数据和快照都换了。
+    r.wait_for("数据和快照都换掉", || {
+        let s = r.encryption();
+        s.contains("\"snapshots_left\":[]")
+            && s.matches("\"left_count\":0").count() == 2
+            && s.contains("\"running\":null")
+    });
+
+    let (sealed, plain) = (r.at("sealed"), r.at("plain.db"));
+    for (at, more) in [(&sealed, ""), (&plain, "&plain=1")] {
+        let at = at.display().to_string().replace('\\', "%5C");
+        r.post(&format!("/api/metadata/backup?path={at}{more}"), "");
+    }
+    assert!(!contains(&sealed, FILE_NAME.as_bytes()) && contains(&plain, FILE_NAME.as_bytes()));
+    std::fs::remove_file(&plain).unwrap();
+
+    // 换了机器，元数据库还在：页面说缺哪一把，导入就接着用。
+    r.kill();
+    std::fs::remove_dir_all(r.at("config")).unwrap();
+    r.start();
+    let (_, s) = r.http("GET", "/api/status", "");
+    let missing = field(&s, "master_key_missing");
+    assert!(r.encryption().contains(&missing));
+    let import = "/api/encryption/master/import";
+    let mut typo = third.clone();
+    typo[4] = "00000".into();
+    let (status, e) = r.http("POST", import, &format!("key={}", typo.join("+")));
+    assert!(status == 409 && e.contains("第 5 组"), "{e}");
+    let other = Rig::new().back_up_master(&[]);
+    let (status, e) = r.http("POST", import, &format!("key={}", other.join("-")));
+    assert!(status == 409 && e.contains("不是这个文件系统"), "{e}");
+    let said = r.post(import, &format!("key={}", third.join("-")));
+    assert!(said.contains("\"failed\":[]"), "{said}");
+    assert_eq!(r.cat(&format!("/{FILE_NAME}")), content(1));
+    r.assert_nothing_leaked(&[&first, &second, &third]);
 }

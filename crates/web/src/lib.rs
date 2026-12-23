@@ -10,6 +10,7 @@ mod confirm_api;
 mod counts;
 mod dav;
 mod drivers_api;
+mod encryption_api;
 mod files_api;
 pub mod http;
 mod json;
@@ -769,6 +770,13 @@ fn route(svc: &Services, req: &mut Request) -> R {
             svc.live.invalidate();
             Ok(ok())
         }
+        "/api/encryption" => encryption_api::status(svc),
+        "/api/encryption/master/prepare" => encryption_api::prepare(svc, req),
+        "/api/encryption/master/export" => encryption_api::export(svc, req),
+        "/api/encryption/master/confirm" => encryption_api::confirm(svc, req),
+        "/api/encryption/master/import" => encryption_api::import(svc, req),
+        "/api/encryption/master/change" => encryption_api::change(svc, req),
+        "/api/location/encryption" => encryption_api::location(svc, req),
         "/api/drivers" => drivers_api::list(svc),
         "/api/drivers/info" => drivers_api::info(svc, req),
         "/api/drivers/enable" => drivers_api::enable(svc, req),
@@ -793,13 +801,16 @@ fn route(svc: &Services, req: &mut Request) -> R {
             let name = param(req, "name")?;
             // 添加之后是待启用；enable=1 马上启用。
             let enable = flag(req, "enable")?;
-            locations::add(
+            // 要不要加密由页面明说：网络上的驱动页面默认勾上。
+            let encrypt = flag(req, "encrypt")?;
+            locations::add_with(
                 &svc.meta,
                 svc.drivers.as_ref(),
                 &filestore_core::clock::SystemClock,
                 name,
                 param(req, "driver")?,
                 cfg,
+                encrypt,
             )
             .map_err(fs_err)?;
             if enable {
@@ -1049,6 +1060,11 @@ fn status(svc: &Services) -> Response {
                         .unwrap_or_default(),
                 ),
             ),
+            // 要用、但这台机器上没有的主密钥的编号；不缺（或者没有用过加密）时是 null。
+            (
+                "master_key_missing",
+                json::opt_string(encryption_api::missing(svc).as_deref()),
+            ),
             // 元数据库恢复之后的恢复保护；没有是 null。
             (
                 "recovery_hold",
@@ -1130,6 +1146,8 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 }),
             ),
             ("driver", json::string(&r.driver)),
+            // 新写进去的加不加密；还没有换过来的有多少见 `/api/encryption`。
+            ("encrypted", r.encrypted().to_string()),
             ("desired", json::string(locations::desired_name(r.desired))),
             (
                 "drain_fallback",
