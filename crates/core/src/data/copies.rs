@@ -122,7 +122,8 @@ impl DataLayer {
     }
 
     /// 记着的名字下没有时，用这个存储位置别的密钥的名字找：找到内容对得上的，返回内容和它用的密钥。
-    /// 哪个名字读的时候出了“不存在”以外的错，返回那个错误：说明不了有没有。
+    /// 哪个名字读的时候出了“不存在”以外的错，返回那个错误：说明不了有没有。有的密钥打不开的，别的都看过、都
+    /// 没有才这么说。
     pub(super) fn find_under_other_keys(
         &self,
         object: ObjectId,
@@ -133,14 +134,22 @@ impl DataLayer {
         let keys = self
             .other_keys(loc, but)
             .map_err(|e| StorageError::Transient(e.to_string()))?;
+        let mut no_key = None;
         for key in keys {
-            match self.copy_at(loc, key)?.get_from_device(object) {
+            let copies = match self.copy_at(loc, key) {
+                Err(e @ StorageError::NoKey(_)) => {
+                    no_key = Some(e);
+                    continue;
+                }
+                c => c?,
+            };
+            match copies.get_from_device(object) {
                 Ok(d) if is_intact(&d, size, checksum) => return Ok(Some((d, key))),
                 Ok(_) | Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => {}
                 Err(CopyError::Storage(e)) => return Err(e),
             }
         }
-        Ok(None)
+        no_key.map_or(Ok(None), Err)
     }
 
     /// 记着的那份坏了时，别的密钥的名字下有没有好的也看看：只在还没有查过 `loc` 的时候。
