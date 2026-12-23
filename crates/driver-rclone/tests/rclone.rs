@@ -259,7 +259,15 @@ fn rclone_never_outlives_the_driver(base: &Path) {
             .unwrap();
         let mut to = driver.stdin.take().unwrap();
         let mut from = BufReader::new(driver.stdout.take().unwrap());
-        let mut line = String::new();
+        // 慢的时候先说“还在做”，等到真正的回答。
+        let mut answer = || loop {
+            let mut line = String::new();
+            assert!(from.read_line(&mut line).unwrap() > 0, "驱动退出了");
+            if !line.contains("\"progress\"") {
+                assert!(line.contains("\"ok\":true"), "{line}");
+                break;
+            }
+        };
         let settings = config(&base.join(format!("place{round}")))
             .0
             .iter()
@@ -268,10 +276,9 @@ fn rclone_never_outlives_the_driver(base: &Path) {
         let open = serde_json::json!({"id": 1, "op": "open", "protocol": 1, "settings": settings,
             "state_dir": state.to_str().unwrap()});
         writeln!(to, "{open}").unwrap();
-        from.read_line(&mut line).unwrap();
+        answer();
         writeln!(to, r#"{{"id":2,"op":"init","location":"{ID}"}}"#).unwrap();
-        from.read_line(&mut line).unwrap();
-        assert_eq!(line.matches("\"ok\":true").count(), 2, "{line}");
+        answer();
         let rclone = children(driver.id());
         assert_eq!(rclone.len(), 1);
         // 大小不一：有的正好在回答，有的还在传。
