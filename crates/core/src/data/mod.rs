@@ -1471,7 +1471,7 @@ impl DataLayer {
         let first_tile = start / self.tile_size;
         let last_tile = (end - 1) / self.tile_size;
         self.meta.with(|c| {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
                 "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
                  FROM slice s JOIN object o ON o.object_id = s.object_id
                  WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
