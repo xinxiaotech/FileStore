@@ -6,6 +6,7 @@
   --mute: #4b535b; --mute-bg: #ecedea;
 }
 .fs { font: 14px/1.55 'Noto Sans SC', Inter, system-ui, sans-serif; color: var(--fg); }
+.fs.plain { border: 0; margin: 0; padding: 0; min-width: 0; }
 .fs * { box-sizing: border-box; }
 .fs h1 { margin: 0; font-size: 24px; font-weight: 700; }
 .fs h2 { margin: 0; font-size: 15px; font-weight: 600; }

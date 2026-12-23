@@ -34,6 +34,8 @@ export interface PolicyViewProps {
   pending?: PendingChange
   /** 上次没有保存成的原因，写在那一处的按钮上面；填的都还在。 */
   failed?: { at: 'draft' | 'requirement' | 'pending'; text: string }
+  /** 正在保存：整页先不能改，也不能取消或换去编辑别的；没有保存成的原因要写回同一处。 */
+  saving?: boolean
   onConfirmPending?: () => void
   onCancelPending?: () => void
   onDraft: (d: BindingDraft) => void
@@ -161,7 +163,7 @@ export function PolicyView(p: PolicyViewProps) {
     </div>
   )
   return (
-    <div className="fs">
+    <fieldset className="fs plain" disabled={p.saving}>
       <PageHead title="放置策略" lead="决定数据放在哪些存储位置、读写时怎样用缓存。给文件打标签，再把标签绑定到策略；没有绑定管到的部分用文件系统级设置。">
         <button type="button" className="btn primary" onClick={p.onNewBinding}>新建绑定</button>
       </PageHead>
@@ -243,7 +245,7 @@ export function PolicyView(p: PolicyViewProps) {
               <div className="row">
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancelPending}>取消</button>
-                <button type="button" className="btn primary" disabled={!p.pending.preview || !!p.pending.error} onClick={p.onConfirmPending}>确认</button>
+                <button type="button" className="btn primary" disabled={!p.pending.preview || !!p.pending.error} onClick={p.onConfirmPending}>{p.saving ? '正在保存…' : '确认'}</button>
               </div>
             </div>
           </Card>
@@ -312,7 +314,7 @@ export function PolicyView(p: PolicyViewProps) {
                 {p.onDelete && !fs && <button type="button" className="btn danger" onClick={p.onDelete}>删除这条绑定</button>}
                 <span style={{ flex: 1 }} />
                 <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-                <button type="button" className="btn primary" disabled={p.previewLoading || p.draftNotes?.some((x) => x.kind === 'bad')} title={p.previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={p.onSave}>保存</button>
+                <button type="button" className="btn primary" disabled={p.previewLoading || p.draftNotes?.some((x) => x.kind === 'bad')} title={p.previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={p.onSave}>{p.saving ? '正在保存…' : '保存'}</button>
               </div>
             </div>
           </Card>
@@ -337,7 +339,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <button type="button" className="btn small" onClick={() => p.onEditReplicaRequirement(x.name)}>编辑</button>
               </div>
             ))}
-            {p.replicaRequirementDraft && <ReplicaRequirementEditor failed={p.failed?.at === 'requirement' ? p.failed.text : undefined} d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
+            {p.replicaRequirementDraft && <ReplicaRequirementEditor saving={p.saving} failed={p.failed?.at === 'requirement' ? p.failed.text : undefined} d={p.replicaRequirementDraft} fillsIn={p.replicaRequirementFor && REQUIREMENT_PART_LABEL[p.replicaRequirementFor]} notes={p.replicaRequirementNotes} preview={p.replicaRequirementPreview} previewLoading={p.replicaRequirementPreviewLoading} onChange={p.onReplicaRequirementDraft} onSave={p.onSaveReplicaRequirement} onCancel={p.onCancelReplicaRequirement} onDelete={p.onDeleteReplicaRequirement} locations={p.locations} />}
           </div>
         </Card>
         )}
@@ -357,7 +359,7 @@ export function PolicyView(p: PolicyViewProps) {
           </div>
         </Card>
       </div>
-    </div>
+    </fieldset>
   )
 }
 
@@ -416,7 +418,7 @@ function ClauseList({ clauses }: { clauses: ReplicaRequirementClause[] }) {
 }
 
 /** 编辑一个副本要求：每个条目是一句填空的话，旁边列出选择器现在匹配到的存储位置。 */
-function ReplicaRequirementEditor({ failed, d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { failed?: string; d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
+function ReplicaRequirementEditor({ saving, failed, d, fillsIn, notes, preview, previewLoading, onChange, onSave, onCancel, onDelete, locations }: { saving?: boolean; failed?: string; d: ReplicaRequirement; fillsIn?: string; notes?: DraftNote[]; preview?: PolicyPreview; previewLoading?: boolean; onChange: (d: ReplicaRequirement) => void; onSave: () => void; onCancel: () => void; onDelete?: () => void; locations: PickableLocation[] }) {
   const edit = (i: number, patch: Partial<ReplicaRequirementClause>) => onChange({ ...d, clauses: d.clauses.map((r, j) => (j === i ? { ...r, ...patch } : r)) })
   const box = useRef<HTMLDivElement>(null)
   // 从上面的下拉框跳过来的：滚到编辑器这里。
@@ -445,7 +447,7 @@ function ReplicaRequirementEditor({ failed, d, fillsIn, notes, preview, previewL
         {onDelete && <button type="button" className="btn danger" disabled={d.usedBy.length > 0} onClick={onDelete}>删除这个副本要求</button>}
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" onClick={onCancel}>取消</button>
-        <button type="button" className="btn primary" disabled={previewLoading || notes?.some((x) => x.kind === 'bad')} title={previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={onSave}>保存</button>
+        <button type="button" className="btn primary" disabled={previewLoading || notes?.some((x) => x.kind === 'bad')} title={previewLoading ? '算出保存后会怎样之后才能保存' : undefined} onClick={onSave}>{saving ? '正在保存…' : '保存'}</button>
       </div>
       {onDelete && d.usedBy.length > 0 && <span className="muted">{`还在用：${d.usedBy.join('、')}。改掉这些引用后才能删除。`}</span>}
     </div>

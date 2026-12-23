@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { failText, NoAnswer } from '../api'
 import { useApp } from '../app'
 
@@ -17,6 +17,10 @@ export function useSubmit(onUnknown?: () => void) {
     turn.current++
     sending.current = false
     setState({ busy: false })
+  }, [])
+  // 离开了这一页的，和关掉对话框一样。
+  useEffect(() => () => {
+    turn.current++
   }, [])
   /** failed：没有做成时写在原因前面的话。ok 的 shown：对话框还开着，由它关掉。onError 返回 true 表示它自己说明了。 */
   const submit = <T,>(request: Promise<T>, failed: string, ok: (result: T, shown: boolean) => void, onError?: (e: unknown) => boolean) => {

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiError, errorText, failText, NoAnswer } from '../api'
 import { getPolicy, previewChange, saveChange, type ApiNamed, type ApiParts, type ApiPolicy, type ApiPreview, type PolicyChange } from '../api/policy'
 import { useApp } from '../app'
 import { attachRules, deleteRules, listRules } from '../api/rules'
 import { listDir } from '../api/files'
 import { Overlay } from '../components/Overlay'
+import { useSubmit } from '../components/useSubmit'
 import { countedAgo, size } from '../format'
 import { useLoad } from '../hooks'
 import { DESIRED_LABEL, OBSERVED_LABEL, type LocationInfo } from '../model/location'
@@ -190,12 +191,21 @@ export function PolicyPage() {
   const [req, setReq] = useState<{ id?: number; d: ReplicaRequirement; fillsIn?: RequirementPart }>()
   const [pending, setPending] = useState<{ title: string; change: PolicyChange; version: string; preview?: PolicyPreview; error?: string }>()
   const [saving, setSaving] = useState(false)
+  /** 离开了这一页的，没有保存成要在页面顶部说。 */
+  const left = useRef(false)
+  useEffect(() => {
+    left.current = false
+    return () => {
+      left.current = true
+    }
+  }, [])
   /** 上次没有保存成的原因，写在那一处的按钮上面。 */
   const [failed, setFailed] = useState<{ at: 'draft' | 'requirement' | 'pending'; text: string }>()
   const rules = useLoad(listRules, [], 10_000)
   const ruleEditor = useRuleEditor(rules.reload)
   // 正在重新设到别的目录的失效规则，和选目录的状态。
-  const [reattach, setReattach] = useState<{ rules: NewFileRules; picker: MovePicker; taken?: boolean; error?: string }>()
+  const [reattach, setReattach] = useState<{ rules: NewFileRules; picker: MovePicker; taken?: boolean }>()
+  const attaching = useSubmit(rules.reload)
 
   const data = policy.data
   const name = (id: number) => data?.requirements.find((r) => r.id === id)?.name ?? `（不存在的副本要求 ${id}）`
@@ -237,31 +247,31 @@ export function PolicyPage() {
 
   /** 选目录：列出 path 里的子目录，并看它是否已经有自己的规则。 */
   const openPicker = (r: NewFileRules, path: string[]) => {
+    // 换了目录，上次没有设成的原因就不对了。
+    attaching.reset()
     const at = '/' + path.join('/')
     listDir(path).then(
       (l) => {
         const picker = { path, dirs: l.entries.filter((e) => e.kind === 'dir').map((e) => e.name) }
         const taken = ruleList.some((x) => x.rules.orphanedAt === undefined && x.rules.dir === at)
-        setReattach((cur) => (cur?.rules.id === r.id ? { ...cur, picker, taken, error: undefined } : cur))
+        setReattach((cur) => (cur?.rules.id === r.id ? { ...cur, picker, taken } : cur))
       },
       (e: unknown) => app.notify('bad', `读取 ${at} 失败：${errorText(e)}`),
     )
   }
+  const closeReattach = () => {
+    attaching.reset()
+    setReattach(undefined)
+  }
   const attach = () => {
-    if (!reattach || saving) return
+    if (!reattach || attaching.sending.current) return
     const at = '/' + reattach.picker.path.join('/')
     const r = reattach.rules
-    setSaving(true)
-    attachRules(r.id, at)
-      .then(
-        () => {
-          setReattach(undefined)
-          app.notify('ok', `已把原来 ${r.dir} 的新文件规则设到 ${at}。已有的文件不变，要按规则补上，用“对已有文件应用”。`)
-          rules.reload()
-        },
-        (e: unknown) => setReattach((cur) => cur && { ...cur, error: errorText(e) }),
-      )
-      .finally(() => setSaving(false))
+    attaching.submit(attachRules(r.id, at), `没有设到 ${at}`, (_, shown) => {
+      if (shown) closeReattach()
+      app.notify('ok', `已把原来 ${r.dir} 的新文件规则设到 ${at}。已有的文件不变，要按规则补上，用“对已有文件应用”。`)
+      rules.reload()
+    })
   }
 
   const fsParts = summary(data.fsLevel, name)
@@ -295,7 +305,9 @@ export function PolicyPage() {
           app.reload()
         },
         (e: unknown) => {
-          setFailed({ at, text: failText('没有保存', e) })
+          const text = failText('没有保存', e)
+          if (left.current) app.notify('bad', text)
+          else setFailed({ at, text })
           if (e instanceof NoAnswer || (e instanceof ApiError && e.status === 409)) policy.reload()
         },
       )
@@ -360,17 +372,23 @@ export function PolicyPage() {
       fallbackMatched={draft ? (draft.d.fallback.trim() ? matching(draft.d.fallback, app.locations) : []) : undefined}
       pending={pendingView}
       failed={failed}
+      saving={saving}
       onConfirmPending={() => pending && commit('pending', pending.change, pending.version, `${pending.title}：已保存`, () => setPending(undefined))}
-      onCancelPending={() => setPending(undefined)}
+      onCancelPending={() => {
+        setFailed(undefined)
+        setPending(undefined)
+      }}
       onDraft={(d) => {
         setFailed(undefined)
         if (draft) setDraft({ ...draft, d })
       }}
       onNewBinding={() => {
+        setFailed(undefined)
         setPending(undefined)
         setDraft({ target: { kind: 'new' }, d: toDraft({ expectedPlacement: null, minCopies: null, read: null, write: null }, [], NO_FALLBACK, name) })
       }}
       onEdit={(id) => {
+        setFailed(undefined)
         setPending(undefined)
         if (id === 'fs') return setDraft({ target: { kind: 'fs' }, d: toDraft(data.fsLevel, [], { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed) }, name) })
         const i = data.bindings.findIndex((b) => String(b.id) === id)
@@ -452,15 +470,16 @@ export function PolicyPage() {
     />
     {ruleEditor.dialogs}
     {reattach && (
-      <Overlay onClose={() => setReattach(undefined)}>
+      <Overlay onClose={closeReattach}>
         <ReattachRulesDialog
           rules={reattach.rules}
           picker={reattach.picker}
           taken={reattach.taken}
-          error={reattach.error}
+          busy={attaching.busy}
+          error={attaching.error}
           onOpen={(d) => openPicker(reattach.rules, [...reattach.picker.path, d])}
           onUp={() => openPicker(reattach.rules, reattach.picker.path.slice(0, -1))}
-          onCancel={() => setReattach(undefined)}
+          onCancel={closeReattach}
           onAttach={attach}
         />
       </Overlay>

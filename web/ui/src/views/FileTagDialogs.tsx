@@ -77,7 +77,7 @@ export function NewFileRulesDialog(p: { rules: NewFileRules; taggedFiles: number
  * 把一条失效的规则（目录已删除）重新设到另一个目录上：在文件系统里选一个目录。
  * taken：当前看的目录已经有自己的规则，不能再设。
  */
-export function ReattachRulesDialog(p: { rules: NewFileRules; picker: MovePicker; taken?: boolean; error?: string; onOpen: (dir: string) => void; onUp: () => void; onCancel: () => void; onAttach: () => void }) {
+export function ReattachRulesDialog(p: { rules: NewFileRules; picker: MovePicker; taken?: boolean; busy?: boolean; error?: string; onOpen: (dir: string) => void; onUp: () => void; onCancel: () => void; onAttach: () => void }) {
   const here = '/' + p.picker.path.join('/')
   return (
     <Dialog
@@ -85,7 +85,7 @@ export function ReattachRulesDialog(p: { rules: NewFileRules; picker: MovePicker
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>
-          <button type="button" className="btn primary" disabled={p.taken} onClick={p.onAttach}>{`设到 ${here}`}</button>
+          <button type="button" className="btn primary" disabled={p.taken || p.busy} onClick={p.onAttach}>{p.busy ? '正在设…' : `设到 ${here}`}</button>
         </>
       }
     >
@@ -93,14 +93,14 @@ export function ReattachRulesDialog(p: { rules: NewFileRules; picker: MovePicker
       <div className="picker">
         <div className="picker-head">
           <span className="mono">{here}</span>
-          <button type="button" className="btn small" onClick={p.onUp} disabled={p.picker.path.length === 0}>上一级</button>
+          <button type="button" className="btn small" onClick={p.onUp} disabled={p.busy || p.picker.path.length === 0}>上一级</button>
         </div>
         <ul aria-label={`${here} 里的目录`}>
           {p.picker.dirs.length === 0 && <li className="muted">没有子目录</li>}
           {p.picker.dirs.map((d) => (
             <li key={d}>
               <span className="mono">{d}</span>
-              <button type="button" className="btn small" aria-label={`打开 ${d}`} onClick={() => p.onOpen(d)}>打开</button>
+              <button type="button" className="btn small" aria-label={`打开 ${d}`} disabled={p.busy} onClick={() => p.onOpen(d)}>打开</button>
             </li>
           ))}
         </ul>
