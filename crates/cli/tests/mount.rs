@@ -2608,3 +2608,79 @@ fn a_former_owner_cannot_change_an_open_file_through_another_mount() {
     }
     drop(child);
 }
+
+/// 在别的入口改的属性，不用等内核缓存的过期就看得到。
+#[test]
+fn attributes_changed_elsewhere_show_up_without_waiting_for_the_cache() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    let (m, n, sub) = (
+        dir.path().join("m"),
+        dir.path().join("n"),
+        dir.path().join("sub"),
+    );
+    for d in [&m, &n, &sub, &disk] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "d1", "--driver", "local-dir"];
+    cli(&db, &[&add[..], &["-c", &path]].concat());
+    let child = mount(&db, &m);
+    std::fs::create_dir(m.join("d")).unwrap();
+    std::fs::write(m.join("d/f"), b"x").unwrap();
+    cli(&db, &["mount", n.to_str().unwrap()]);
+    cli(&db, &["mount", "--subtree", "/d", sub.to_str().unwrap()]);
+
+    let perm = |p: &Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    // 缓存 1 秒过期。刚取来的属性在半秒之内变了，就不是等到过期的；机器忙时半秒可能不够，多试几次。
+    let soon = |what: &str, seen: &Path, change: &dyn Fn(u32), value: &dyn Fn() -> u32| {
+        for i in 0..8 {
+            std::thread::sleep(Duration::from_millis(1100));
+            std::fs::metadata(seen).unwrap();
+            let fetched = Instant::now();
+            change(i);
+            while fetched.elapsed() < Duration::from_millis(500) {
+                if value() == i {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("{what}：等到缓存过期才看得到");
+    };
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7;
+    let (mf, nf, sf) = (m.join("d/f"), n.join("d/f"), sub.join("f"));
+    soon("另一个挂载", &mf, &|i| perm(&nf, 0o600 + i), &|| {
+        mode(&mf)
+    });
+    soon(
+        "子目录的挂载",
+        &sf,
+        &|i| perm(&mf, 0o600 + i),
+        &|| mode(&sf),
+    );
+    // 子目录的挂载的根，在它那里的编号和别处不一样。
+    let md = m.join("d");
+    soon("子目录的根", &sub, &|i| perm(&md, 0o700 + i), &|| {
+        mode(&sub)
+    });
+    let write = |i: u32| std::fs::write(&nf, vec![b'x'; i as usize]).unwrap();
+    let size = || std::fs::metadata(&mf).unwrap().len() as u32;
+    soon("写入", &mf, &write, &size);
+    // 命令行转给常驻进程做的。
+    let mkdir = |i| cli(&db, &["file", "mkdir", &format!("/d/{i}")]);
+    let subdirs = || std::fs::metadata(&md).unwrap().nlink() as u32 - 2;
+    soon("命令行", &md, &mkdir, &|| subdirs().wrapping_sub(1));
+    for d in [&n, &sub] {
+        cli(&db, &["umount", d.to_str().unwrap()]);
+    }
+    unmount(&m, child);
+}

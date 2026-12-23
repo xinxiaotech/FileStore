@@ -270,7 +270,9 @@ impl Fs {
         if let (Err(_), Some(ino)) = (&result, registered) {
             self.uploads.lock().unwrap().remove(&ino);
         }
-        self.attr_of(&result?)
+        let node = result?;
+        self.changed(ctx, &[parent]);
+        self.attr_of(&node)
     }
 
     /// 创建特殊文件（管道、套接字、字符设备、块设备）。设备文件需要超级用户。
@@ -422,6 +424,7 @@ impl Fs {
             touch_dir(tx, parent, now)?;
             require(tx, ino)
         })?;
+        self.changed(ctx, &[parent, ino]);
         self.attr_of(&node)
     }
 
@@ -451,6 +454,7 @@ impl Fs {
             self.uploads.lock().unwrap().remove(&ino);
             Ok(ino)
         })?;
+        self.changed(ctx, &[parent, ino]);
         self.maybe_purge(ino)
     }
 
@@ -484,6 +488,7 @@ impl Fs {
             touch_dir(tx, parent, now)?;
             Ok(ino)
         })?;
+        self.changed(ctx, &[parent, ino]);
         self.maybe_purge(ino)
     }
 
@@ -520,6 +525,7 @@ impl Fs {
             }
         }
         let now = self.now();
+        let mut touched = vec![src_parent, dst_parent];
         let (removed, carried) = self.txn(|tx| {
             let sp = require_dir(tx, src_parent)?;
             let dp = require_dir(tx, dst_parent)?;
@@ -540,6 +546,8 @@ impl Fs {
                 Some(i) => Some(require(tx, i)?),
                 None => None,
             };
+            touched.push(src.ino);
+            touched.extend(dst.as_ref().map(|d| d.ino));
             if flags.exchange {
                 let dst = dst.ok_or(FsError::NotFound)?;
                 if !sticky_ok(ctx, &dp, &dst) {
@@ -656,6 +664,7 @@ impl Fs {
             self.uploads.lock().unwrap().remove(&src.ino);
             Ok((removed, carried))
         })?;
+        self.changed(ctx, &touched);
         if let Some(blob) = carried {
             self.data.invalidate(&[blob]);
         }
@@ -830,9 +839,9 @@ impl Fs {
             touch_ctime(tx, ino, now)?;
             Ok((require(tx, ino)?, truncate))
         })?;
-        if let Some((blob, size)) = truncate {
-            self.data.truncate(blob, size)?;
-        }
+        let truncated = truncate.map_or(Ok(()), |(blob, size)| self.data.truncate(blob, size));
+        self.changed(ctx, &[ino]);
+        truncated?;
         self.attr_of(&node)
     }
 }

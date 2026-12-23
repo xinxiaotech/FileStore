@@ -1538,3 +1538,68 @@ fn a_replaced_name_keeps_its_place_in_the_directory() {
     w.fs.create(&root, ROOT, "a", 0o644, 0).unwrap();
     assert_eq!(place("a"), before);
 }
+
+#[test]
+fn a_mount_hears_of_every_change_made_elsewhere_and_not_of_its_own() {
+    let w = World::new();
+    let fs = &w.fs;
+    let (here, there) = (fs.watch(), fs.watch());
+    let own = Ctx {
+        via: Some(here.id()),
+        ..Ctx::root()
+    };
+    // `here` 自己做的：`there` 知道，它自己不知道。
+    let heard = |want: &[u64]| {
+        let mut got = there.wait().unwrap();
+        got.sort();
+        let mut want = want.to_vec();
+        want.sort();
+        assert_eq!(got, want);
+    };
+    let d = fs.mkdir(&own, ROOT, "d", 0o755, 0).unwrap().ino;
+    heard(&[ROOT]);
+    let f = fs.create(&own, d, "f", 0o644, 0).unwrap().ino;
+    heard(&[d]);
+    let g = fs.symlink(&own, ROOT, "g", "f").unwrap().ino;
+    heard(&[ROOT]);
+    fs.link(&own, f, ROOT, "h").unwrap();
+    heard(&[ROOT, f]);
+    fs.write(&own, f, 0, b"x").unwrap();
+    heard(&[f]);
+    let set = SetAttr {
+        mode: Some(0o600),
+        ..Default::default()
+    };
+    fs.setattr(&own, f, &set).unwrap();
+    heard(&[f]);
+    let entry = crate::naming::Entry::Mount;
+    for name in ["user.a", "user.filestore.tag.k"] {
+        fs.set_xattr(&own, f, name, b"v", XattrFlag::Any, entry)
+            .unwrap();
+        heard(&[f]);
+        fs.remove_xattr(&own, f, name).unwrap();
+        heard(&[f]);
+    }
+    let flags = RenameFlags::default();
+    fs.rename(&own, ROOT, "g", d, "f", flags).unwrap();
+    heard(&[ROOT, d, f, g]);
+    fs.unlink(&own, ROOT, "h").unwrap();
+    heard(&[ROOT, f]);
+    fs.unlink(&own, d, "f").unwrap();
+    heard(&[d, g]);
+    fs.rmdir(&own, ROOT, "d").unwrap();
+    heard(&[ROOT, d]);
+    // 没有做成的不算；没有经挂载来的，都知道。
+    fs.rmdir(&own, ROOT, "d").unwrap_err();
+    let last = fs.create(&Ctx::root(), ROOT, "z", 0o644, 0).unwrap().ino;
+    fs.setattr(&Ctx::root(), last, &set).unwrap();
+    heard(&[ROOT, last]);
+    let mut got = here.wait().unwrap();
+    got.sort();
+    assert_eq!(got, [ROOT, last]);
+
+    fs.unwatch(&here);
+    assert_eq!(here.wait(), None);
+    fs.setattr(&own, last, &set).unwrap();
+    heard(&[last]);
+}

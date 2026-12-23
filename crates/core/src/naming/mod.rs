@@ -13,6 +13,7 @@ pub(crate) use position::place_all;
 mod rules;
 pub(crate) use rules::dir_path;
 mod tags;
+mod watch;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ pub use rules::{
 pub use tags::{Entry, FileTag, RuleTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
 
 pub use error::FsError;
+pub use watch::Watch;
 
 pub type Ino = u64;
 pub const ROOT: Ino = 1;
@@ -93,6 +95,8 @@ pub struct Ctx {
     /// 新建项归谁、要不要清除 setuid 和 setgid 位，以及改属性的是不是现在的属主（见
     /// [`Fs::setattr`]）。
     pub access_checked: bool,
+    /// 经哪个挂载来的（[`Watch::id`]）：改动不用再告诉它。不经挂载的没有。
+    pub via: Option<u64>,
 }
 
 impl Ctx {
@@ -103,6 +107,7 @@ impl Ctx {
             groups: vec![],
             owner: None,
             access_checked: false,
+            via: None,
         }
     }
 
@@ -121,6 +126,7 @@ impl Ctx {
             groups: vec![],
             owner: None,
             access_checked: false,
+            via: None,
         }
     }
 
@@ -350,6 +356,8 @@ pub struct Fs {
     /// 文件的 inode → （所在目录，最终的名字），在建它的事务里记下，改名或删除它的事务里去掉。
     /// 只在内存里：进程重启后，没写完的临时文件就只是普通文件。
     pub(crate) uploads: Mutex<HashMap<Ino, (Ino, String)>>,
+    /// 要知道哪些 inode 改了的挂载（见 [`Fs::watch`]）。
+    watches: Mutex<watch::Watches>,
 }
 
 impl Fs {
@@ -366,6 +374,7 @@ impl Fs {
             clock,
             open: Mutex::default(),
             uploads: Mutex::default(),
+            watches: Mutex::default(),
         };
         fs.purge_orphans()?;
         Ok(fs)
@@ -593,6 +602,7 @@ impl Fs {
                 Ok(())
             })?;
         }
+        self.changed(ctx, &[ino]);
         Ok(())
     }
 
@@ -777,7 +787,9 @@ impl Fs {
                 params![now, ino as i64],
             )?;
             Ok(())
-        })
+        })?;
+        self.changed(ctx, &[ino]);
+        Ok(())
     }
 
     /// 扩展属性的名字，文件标签以 [`TAG_XATTR_PREFIX`] 加键的形式列在里面，按名字排序。
@@ -821,6 +833,8 @@ impl Fs {
                 params![now, ino as i64],
             )?;
             Ok(())
-        })
+        })?;
+        self.changed(ctx, &[ino]);
+        Ok(())
     }
 }

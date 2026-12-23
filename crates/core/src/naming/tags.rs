@@ -278,6 +278,7 @@ impl Fs {
                 .then_some(node)
                 .and_then(placed))
         })?;
+        self.changed(ctx, &[ino]);
         self.invalidate(blob);
         Ok(())
     }
@@ -300,6 +301,7 @@ impl Fs {
             touch(tx, ino, now)?;
             Ok(placed(node))
         })?;
+        self.changed(ctx, &[ino]);
         self.invalidate(blob);
         Ok(())
     }
@@ -350,6 +352,9 @@ impl Fs {
             }
             Ok((changed, if changed { placed(node) } else { None }))
         })?;
+        if changed {
+            self.changed(ctx, &[ino]);
+        }
         self.invalidate(blob);
         Ok(changed)
     }

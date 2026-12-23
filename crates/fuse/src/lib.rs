@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use filestore_core::clock::Timestamp;
 use filestore_core::naming::{
-    Attr, Ctx, DirEntry, Entry, Fs, FsError, Kind, RenameFlags as NameRenameFlags, SetAttr,
+    Attr, Ctx, DirEntry, Entry, Fs, FsError, Kind, RenameFlags as NameRenameFlags, SetAttr, Watch,
     XattrFlag,
 };
 use fuser::{
@@ -63,6 +63,14 @@ pub struct FuseFs {
     dirs: Mutex<HashMap<u64, DirHandle>>,
     /// 会话结束了：挂载已经不在（见 [`Detach::gone`]）。
     gone: Arc<AtomicBool>,
+    /// 在别处改了的 inode，要告诉这个挂载的内核（见 [`tell_kernel`]）。
+    watch: Arc<Watch>,
+}
+
+impl Drop for FuseFs {
+    fn drop(&mut self) {
+        self.fs.unwatch(&self.watch);
+    }
 }
 
 impl FuseFs {
@@ -73,6 +81,7 @@ impl FuseFs {
     /// 只暴露 `root` 这个目录以下的部分，它在挂载点上就是根目录。
     pub fn with_root(fs: Arc<Fs>, root: u64) -> Self {
         FuseFs {
+            watch: fs.watch(),
             fs,
             root,
             next_fh: AtomicU64::new(1),
@@ -131,22 +140,25 @@ impl FuseFs {
 /// 只在 Linux 上这样做；macFUSE 是不是查得同样全没有核对过，那里仍然再查一遍，附加组当作没有。
 const CHECKED_BY_KERNEL: bool = cfg!(target_os = "linux");
 
-fn ctx(req: &Request) -> Ctx {
-    Ctx {
-        uid: req.uid().unwrap_or(0),
-        gid: req.gid().unwrap_or(0),
-        groups: vec![],
-        owner: None,
-        access_checked: CHECKED_BY_KERNEL,
+impl FuseFs {
+    fn ctx(&self, req: &Request) -> Ctx {
+        Ctx {
+            uid: req.uid().unwrap_or(0),
+            gid: req.gid().unwrap_or(0),
+            groups: vec![],
+            owner: None,
+            access_checked: CHECKED_BY_KERNEL,
+            via: Some(self.watch.id()),
+        }
     }
-}
 
-/// 读写扩展属性用的身份：内核只对这几类名字查权限，别的（`system.`）留给文件系统查。
-fn ctx_xattr(req: &Request, name: &str) -> Ctx {
-    let by_kernel = ["user.", "trusted.", "security."];
-    let mut c = ctx(req);
-    c.access_checked &= by_kernel.iter().any(|p| name.starts_with(p));
-    c
+    /// 读写扩展属性用的身份：内核只对这几类名字查权限，别的（`system.`）留给文件系统查。
+    fn ctx_xattr(&self, req: &Request, name: &str) -> Ctx {
+        let by_kernel = ["user.", "trusted.", "security."];
+        let mut c = self.ctx(req);
+        c.access_checked &= by_kernel.iter().any(|p| name.starts_with(p));
+        c
+    }
 }
 
 // macOS 上同样的两个意思叫 RENAME_EXCL 和 RENAME_SWAP。
@@ -244,7 +256,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.lookup(&ctx(req), self.i(parent), n) {
+        match self.fs.lookup(&self.ctx(req), self.i(parent), n) {
             Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
@@ -308,9 +320,12 @@ impl fuser::Filesystem for FuseFs {
                 new != cur.mode && new == cur.mode & !0o6000
             });
         let c = if only_mode && (kill_suid_gid || only_clears_priv_bits) {
-            Ctx::root()
+            Ctx {
+                via: Some(self.watch.id()),
+                ..Ctx::root()
+            }
         } else {
-            ctx(req)
+            self.ctx(req)
         };
         match self.fs.setattr(&c, self.i(ino), &set) {
             Ok(a) => reply.attr(&TTL, &self.attr(&a)),
@@ -352,10 +367,10 @@ impl fuser::Filesystem for FuseFs {
         };
         let (m, u) = ((mode & 0o7777) as u16, umask as u16);
         let r = if kind == Kind::File {
-            self.fs.create(&ctx(req), self.i(parent), n, m, u)
+            self.fs.create(&self.ctx(req), self.i(parent), n, m, u)
         } else {
             self.fs
-                .mknod(&ctx(req), self.i(parent), n, kind, m, u, rdev)
+                .mknod(&self.ctx(req), self.i(parent), n, kind, m, u, rdev)
         };
         match r {
             Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
@@ -378,7 +393,7 @@ impl fuser::Filesystem for FuseFs {
             Err(e) => return reply.error(e),
         };
         match self.fs.mkdir(
-            &ctx(req),
+            &self.ctx(req),
             self.i(parent),
             n,
             (mode & 0o7777) as u16,
@@ -394,7 +409,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.unlink(&ctx(req), self.i(parent), n) {
+        match self.fs.unlink(&self.ctx(req), self.i(parent), n) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
         }
@@ -405,7 +420,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.rmdir(&ctx(req), self.i(parent), n) {
+        match self.fs.rmdir(&self.ctx(req), self.i(parent), n) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
         }
@@ -424,7 +439,7 @@ impl fuser::Filesystem for FuseFs {
             (Ok(n), Some(t)) => (n, t),
             _ => return reply.error(Errno::EINVAL),
         };
-        match self.fs.symlink(&ctx(req), self.i(parent), n, t) {
+        match self.fs.symlink(&self.ctx(req), self.i(parent), n, t) {
             Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
@@ -451,7 +466,7 @@ impl fuser::Filesystem for FuseFs {
         };
         match self
             .fs
-            .rename(&ctx(req), self.i(parent), n, self.i(newparent), nn, f)
+            .rename(&self.ctx(req), self.i(parent), n, self.i(newparent), nn, f)
         {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
@@ -470,7 +485,10 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.link(&ctx(req), self.i(ino), self.i(newparent), n) {
+        match self
+            .fs
+            .link(&self.ctx(req), self.i(ino), self.i(newparent), n)
+        {
             Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
@@ -482,7 +500,7 @@ impl fuser::Filesystem for FuseFs {
             acc == libc::O_RDONLY || acc == libc::O_RDWR,
             acc != libc::O_RDONLY,
         );
-        match self.fs.open(&ctx(req), self.i(ino), read, write) {
+        match self.fs.open(&self.ctx(req), self.i(ino), read, write) {
             Ok(()) => {
                 let fh = self.fh();
                 self.files
@@ -511,7 +529,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        let c = ctx(req);
+        let c = self.ctx(req);
         let a = match self
             .fs
             .create(&c, self.i(parent), n, (mode & 0o7777) as u16, umask as u16)
@@ -569,7 +587,7 @@ impl fuser::Filesystem for FuseFs {
         _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.fs.write(&ctx(req), self.i(ino), offset, data) {
+        match self.fs.write(&self.ctx(req), self.i(ino), offset, data) {
             Ok(()) => {
                 if let Some(h) = self.files.lock().unwrap().get_mut(&fh.0) {
                     h.written = true;
@@ -637,7 +655,7 @@ impl fuser::Filesystem for FuseFs {
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         // 只确认是目录、能读（打开目录只需要读权限）。内容等读的时候再取：NFS 服务每次请求都重新打开、
         // 从上次的位置接着读，在这里取全部的话，目录越大每次请求越慢。
-        match self.fs.readdir_from(&ctx(req), self.i(ino), 0, 0) {
+        match self.fs.readdir_from(&self.ctx(req), self.i(ino), 0, 0) {
             Ok(_) => {
                 let fh = self.fh();
                 self.dirs.lock().unwrap().insert(fh, DirHandle::default());
@@ -771,7 +789,7 @@ impl fuser::Filesystem for FuseFs {
             XattrFlag::Any
         };
         match self.fs.set_xattr(
-            &ctx_xattr(req, n),
+            &self.ctx_xattr(req, n),
             self.i(ino),
             n,
             value,
@@ -788,7 +806,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.get_xattr(&ctx_xattr(req, n), self.i(ino), n) {
+        match self.fs.get_xattr(&self.ctx_xattr(req, n), self.i(ino), n) {
             Ok(v) if size == 0 => reply.size(v.len() as u32),
             Ok(v) if v.len() <= size as usize => reply.data(&v),
             Ok(_) => reply.error(Errno::ERANGE),
@@ -821,7 +839,10 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.remove_xattr(&ctx_xattr(req, n), self.i(ino), n) {
+        match self
+            .fs
+            .remove_xattr(&self.ctx_xattr(req, n), self.i(ino), n)
+        {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(gone(&e)),
         }
@@ -939,7 +960,11 @@ pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Re
     let path = std::fs::canonicalize(mountpoint)?;
     let front = FuseFs::with_root(fs.clone(), root);
     let gone = front.gone.clone();
+    #[cfg(target_os = "linux")]
+    let watch = front.watch.clone();
     let session = fuser::spawn_mount(front, mountpoint, &config(opts))?;
+    #[cfg(target_os = "linux")]
+    tell_kernel(session.notifier(), watch, root)?;
     Ok(Mounted {
         session: Some(session),
         fs,
@@ -950,6 +975,36 @@ pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Re
             gone,
         })),
     })
+}
+
+/// 起一个线程，把在别处改了的 inode 告诉这个挂载的内核，让它丢掉缓存的属性，下次用到时重新来取；挂载
+/// 结束时线程也结束。
+///
+/// 不在处理请求的线程里做：内核处理通知时可能要等正在进行的请求。
+///
+/// 只丢属性，这不用等任何请求。改了的名字不通知（最多过 [`TTL`] 看得到），因为没有稳妥的办法：
+/// 单独作废一个名字，内核要先拿目录的锁，锁可能正被等着本进程答复的程序拿着，这个等待打断不了，这时
+/// 本进程被强杀就收不走，挂载断不开，那个程序也一直等下去；让全部名字一起过期的，会把挂在里面的别的
+/// 文件系统撤掉。文件内容也不通知，内核要等正在读的页，同样的问题。
+///
+/// 只在 Linux 上做：macFUSE 没有核对过，那里命名层自己再查一遍权限。
+#[cfg(target_os = "linux")]
+fn tell_kernel(notifier: fuser::Notifier, watch: Arc<Watch>, root: u64) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(move || {
+        while let Some(changed) = watch.wait() {
+            for ino in changed {
+                let ino = match ino {
+                    i if i == root => 1,
+                    // 整个文件系统的根不在这个挂载里，它的编号在这里是别的目录。
+                    1 => continue,
+                    i => i,
+                };
+                // 失败了也没有关系：缓存很快自己过期。
+                let _ = notifier.inval_inode(INodeNo(ino), -1, 0);
+            }
+        }
+    })?;
+    Ok(())
 }
 
 impl Mounted {
