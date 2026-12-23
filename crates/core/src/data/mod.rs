@@ -17,6 +17,7 @@ mod refind;
 mod repair;
 pub(crate) mod replica_stream;
 mod resolve;
+mod scratch;
 mod survey;
 mod verify;
 mod writers;

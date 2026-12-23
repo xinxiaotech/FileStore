@@ -48,6 +48,7 @@ struct State {
     capacity: Option<u64>,
     identity: Option<LocationId>,
     offline: bool,
+    network: bool,
     /// 盘没了，身份标记还能从缓存里读到（见 [`Control::set_marker_cached`]）。
     marker_cached: bool,
     read_only: bool,
@@ -104,6 +105,11 @@ impl Control {
     /// 调用返回“身份不符”，和本地目录驱动发现设备变了一样。换回原来的标记就又能用了。
     pub fn swap_identity(&self, id: Option<LocationId>) {
         self.disk.lock().identity = id;
+    }
+
+    /// 之后算在网络上（见 [`ObjectStore::network`]）。
+    pub fn set_network(&self, network: bool) {
+        self.disk.lock().network = network;
     }
 
     /// 给每次调用增加固定延迟。
@@ -395,6 +401,10 @@ impl ObjectStore for MemoryStore {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn network(&self) -> bool {
+        self.disk.lock().network
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {

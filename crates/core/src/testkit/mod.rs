@@ -15,6 +15,7 @@ mod repair_pause;
 mod reserve;
 mod rules;
 mod snapshot;
+mod speed;
 mod tag_policy;
 
 /// 记下这几个存储位置（id 和名称），像真的添加、启用过一样：副本只能记在有记录的存储位置上。已经有

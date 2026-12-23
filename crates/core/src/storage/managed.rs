@@ -669,6 +669,16 @@ impl ObjectStore for ManagedStore {
         self.0.inner.capabilities()
     }
 
+    fn drop_cache(&self, id: ObjectId) -> bool {
+        self.0
+            .call(Use::Space, |s| Ok(s.drop_cache(id)))
+            .unwrap_or(false)
+    }
+
+    fn network(&self) -> bool {
+        self.0.inner.network()
+    }
+
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
         self.0.identity(false)
     }

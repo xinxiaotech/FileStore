@@ -3,7 +3,7 @@
 //! - `cli`：命令的定义。`commands`：各条命令的执行。`open`：按需要打开元数据库和存储位置。
 //! - `daemon`、`serve`：常驻进程（serve、mount）；`client`：发现常驻进程时把命令转给它；
 //!   `remote`：两者之间的本地协议；`mounts`：挂载管理；`local_config`：本机配置（要自动挂载的挂载）。
-//! - `files`、`blob`：文件和 blob 命令。
+//! - `files`、`blob`：文件和 blob 命令；`speed_cmd`：测速的命令。
 
 use std::process::ExitCode;
 
@@ -20,6 +20,7 @@ mod policy_cmd;
 mod remote;
 mod rules_cmd;
 mod serve;
+mod speed_cmd;
 
 use clap::Parser;
 

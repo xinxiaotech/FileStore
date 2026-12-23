@@ -98,6 +98,34 @@ mod sys {
         let _ = f;
     }
 
+    /// 把一个已经落盘的文件从系统的缓存里去掉。只有 Linux 上做得到（[`skip_cache`] 对别的句柄之后
+    /// 的读也有效）；macOS 上只能管自己的句柄，已经在缓存里的仍可能从缓存读。
+    pub fn drop_cache(path: &Path) -> bool {
+        cfg!(target_os = "linux") && std::fs::File::open(path).map(|f| skip_cache(&f)).is_ok()
+    }
+
+    /// 目录是不是在网络文件系统里，或者经 FUSE 挂载的目录里（可能是网盘，也可能不是）。只在 Linux
+    /// 上分得出，别的系统上算不在。
+    #[cfg(target_os = "linux")]
+    pub fn on_network(path: &Path) -> bool {
+        // NFS、SMB（三个）、CephFS、9p、AFS、FUSE，见 statfs(2)。
+        const KINDS: [u32; 8] = [
+            0x6969,
+            0x517b,
+            0xff53_4d42,
+            0xfe53_4d42,
+            0x00c3_6400,
+            0x0102_1997,
+            0x5346_414f,
+            0x6573_5546,
+        ];
+        rustix::fs::statfs(path).is_ok_and(|s| KINDS.contains(&(s.f_type as u32)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn on_network(_: &Path) -> bool {
+        false
+    }
+
     /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。
     #[cfg(unix)]
     pub fn sync_dir(path: &Path) -> io::Result<()> {
@@ -196,6 +224,11 @@ pub(crate) use sys::{rename_new, sync_dir};
 /// `path` 所在的盘的可用空间。
 pub(crate) fn disk_free(path: &Path) -> io::Result<u64> {
     Ok(sys::space(path)?.1)
+}
+
+/// 把一个已经落盘的文件从系统的缓存里去掉；做不到时返回假。
+pub(crate) fn drop_file_cache(path: &Path) -> bool {
+    sys::drop_cache(path)
 }
 
 fn default_limits() -> Limits {
@@ -395,6 +428,8 @@ pub struct LocalStore {
     limits: Limits,
     link: LinkMode,
     device: u64,
+    /// 打开时看的，见 [`ObjectStore::network`]。
+    network: bool,
     inner: Mutex<Inner>,
     /// `Rename` 方式下，保证“确认不存在再改名”不被同一实例内的并发打断。
     place: Mutex<()>,
@@ -410,6 +445,7 @@ impl LocalStore {
             )));
         }
         Ok(Self {
+            network: sys::on_network(&p.path),
             root: p.path,
             limits: p.limits,
             link: p.link,
@@ -650,6 +686,14 @@ impl ObjectStore for LocalStore {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn drop_cache(&self, id: ObjectId) -> bool {
+        sys::drop_cache(&self.object_path(id))
+    }
+
+    fn network(&self) -> bool {
+        self.network
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
