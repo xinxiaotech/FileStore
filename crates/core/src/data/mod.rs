@@ -549,6 +549,10 @@ impl DataLayer {
             if st.deleted {
                 return Err(DataError::BlobNotFound);
             }
+            // 没有内容的写什么也不改，长度也不变。
+            if data.is_empty() {
+                return Ok(());
+            }
             st.dirty.write(offset, data);
             st.length = st.length.max(offset + data.len() as u64);
             self.account(&mut st);

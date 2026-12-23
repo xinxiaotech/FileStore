@@ -823,6 +823,9 @@ fn writing_clears_setuid_for_ordinary_users_and_chown_too() {
     .unwrap();
     let f = w.fs.create(&alice(), ROOT, "bin", 0o4755, 0).unwrap();
     assert_eq!(f.mode, 0o4755);
+    w.fs.write(&alice(), f.ino, 9, b"").unwrap();
+    let same = w.fs.getattr(f.ino).unwrap();
+    assert_eq!((same.mode, same.length), (0o4755, 0), "没有内容的写不改");
     w.fs.write(&alice(), f.ino, 0, b"x").unwrap();
     assert_eq!(w.fs.getattr(f.ino).unwrap().mode, 0o755);
     w.fs.setattr(

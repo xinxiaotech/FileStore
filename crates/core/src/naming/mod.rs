@@ -613,6 +613,10 @@ impl Fs {
     pub fn write(&self, ctx: &Ctx, ino: Ino, offset: u64, data: &[u8]) -> Result<(), FsError> {
         let (node, blob) = self.file_blob(ino)?;
         self.data.write_at(blob, offset, data)?;
+        // 没有内容的写什么也不改，时间和权限位也不变。
+        if data.is_empty() {
+            return Ok(());
+        }
         {
             let mut open = self.open.lock().unwrap();
             let (s, now) = (open.entry(ino).or_default(), self.now());

@@ -555,6 +555,23 @@ mod tests {
     }
 
     #[test]
+    fn writing_nothing_beyond_the_end_does_not_lengthen_the_blob() {
+        let mut env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"abc").unwrap();
+        env.layer.write_at(id, 100, b"").unwrap();
+        assert_eq!(env.layer.length(id).unwrap(), 3);
+        env.layer.flush(id).unwrap();
+        env.layer.write_at(id, 100, b"").unwrap();
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.length(id).unwrap(), 3);
+        env.restart();
+        assert_eq!(env.layer.length(id).unwrap(), 3);
+        env.layer.delete(id).unwrap();
+        assert_eq!(env.layer.write_at(id, 0, b""), Err(DataError::BlobNotFound));
+    }
+
+    #[test]
     fn overwrite_shows_the_newest_data() {
         let env = Env::new();
         let id = env.layer.create().unwrap();
