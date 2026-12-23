@@ -62,6 +62,7 @@ function PolicyStory({ requirements = replicaRequirements, draft: first, target:
         onNewReplicaRequirement={() => { setEditing(blank()); setFillsIn(undefined); setLast('新建副本要求') }}
         onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
         replicaRequirementFor={editing ? fillsIn : undefined}
+        notEncrypted={['内置 SSD']}
         fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
         locations={pickable}
         onEditReplicaRequirement={(name) => { setEditing(reqs.find((x) => x.name === name)); setLast(`编辑副本要求 ${name}`) }}

@@ -352,6 +352,7 @@ export function PolicyPage() {
       preview={draftPreview?.preview}
       previewLoading={!!draft && !draftPreview?.error && !draftReady}
       locations={app.locations.map(pickable)}
+      notEncrypted={app.locations.some((l) => l.encrypted) ? app.locations.filter((l) => l.encrypted === false).map((l) => l.name) : undefined}
       fallbackMatched={draft ? (draft.d.fallback.trim() ? matching(draft.d.fallback, app.locations) : []) : undefined}
       pending={pendingView}
       onConfirmPending={() => pending && commit(pending.change, pending.version, `${pending.title}：已保存`, () => setPending(undefined))}

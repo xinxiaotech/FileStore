@@ -51,6 +51,8 @@ export interface PolicyViewProps {
   replicaRequirementFor?: RequirementPart
   /** 编辑文件系统级设置时，备用存储位置的选择器现在匹配到的存储位置。 */
   fallbackMatched?: string[]
+  /** 有的存储位置加密、有的不加密时，不加密的那些的名字。 */
+  notEncrypted?: string[]
   /** 现有的存储位置，点名时从里面勾选。 */
   locations: PickableLocation[]
   onEditReplicaRequirement: (name: string) => void
@@ -298,6 +300,7 @@ export function PolicyView(p: PolicyViewProps) {
                   {!d.fallbackNamed && d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
                 </div>
               )}
+              {p.notEncrypted && p.notEncrypted.length > 0 && <Note kind="info">{`没有加密的存储位置：${p.notEncrypted.join('、')}。预期位置、读缓存、写缓存${fs ? '、备用存储位置' : '和文件系统级设置里的备用存储位置'}用到它们时，放到那里的副本不加密。`}</Note>}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               {(p.preview || p.previewLoading) && <PreviewBlock preview={p.preview} />}
 
