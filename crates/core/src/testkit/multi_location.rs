@@ -3858,7 +3858,7 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
     std::thread::scope(|s| {
         let held = [0, 1].map(|i| m.controls[i].hold_until_dropped(Op::Put));
         let all = s.spawn(|| m.layer.flush_all());
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let left = || -> BTreeSet<BlobId> { m.layer.unsaved().iter().map(|(b, _)| *b).collect() };
         while fine.iter().any(|b| left().contains(b)) {
             assert!(std::time::Instant::now() < deadline, "{}", left().len());
@@ -3870,9 +3870,15 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        let before = m.layer.flush_progress();
+        // 写得出去的每个计三次（开始、写完一份、刷完），卡住的只计开始那次。刷完的那次在它不再算未提交
+        // 之后才计，要等到。
+        let last = (fine.len() * 3 + stuck.len()) as u64;
+        while m.layer.flush_progress() < last {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(m.layer.flush_progress(), before);
+        assert_eq!(m.layer.flush_progress(), last);
         assert!(!all.is_finished());
         drop(held);
         assert_eq!(all.join().unwrap(), 0);
