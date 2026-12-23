@@ -1,8 +1,8 @@
 //! “还没有查过”的存储位置：元数据库和它可能不是同一个时候的，还没有整个读过一遍来弄清楚。
 //!
 //! 元数据库从快照或备份恢复之后，它说的副本、密钥可能都是旧的；反过来，一块盘被换成以前的拷贝之后，
-//! 旧的是盘。这两种情况下程序不知道那里的文件实际用着什么，所以在一次整体检查读过它之前：不销毁它的
-//! 密钥，不删它的密钥文件，不删它的副本，不重写它的副本。解除恢复保护（用户决定不等它）不去掉这个记号。
+//! 旧的是盘。这两种情况下程序不知道那里的文件实际用着什么，所以在一次整体检查读过它之前：不删它的
+//! 副本，不重写它的副本；记着的那份读不出来时，别的密钥的、没有加密的好副本也认。解除恢复保护（用户决定不等它）不去掉这个记号。
 //!
 //! 每个存储位置一条，记在 `param` 里：`unchecked.<存储位置 id>` = `<原因> <从什么时候起> <读过没有>`。
 
@@ -28,7 +28,7 @@ pub struct Unchecked {
     pub location: LocationId,
     pub older: Older,
     pub since_ms: u64,
-    /// 整体检查读过它，但有副本读不出来，所以还不能算查完：密钥仍然留着，别的照常。
+    /// 整体检查读过它，但有副本读不出来，所以还不能算查完：别的密钥的副本仍然认，回收、重写照常。
     pub read_at_ms: Option<u64>,
 }
 
@@ -97,7 +97,12 @@ pub(crate) fn database_may_be_older(c: &Connection, loc: LocationId) -> Result<b
     Ok(crate::recovery::on_hold(c)? || of(c, loc)?.is_some_and(|u| u.older == Older::Database))
 }
 
-/// 这里的东西现在能不能销毁、重写：恢复保护着、还没有读过一遍时不能。
+/// 元数据库和这个存储位置可能不是同一个时候的（不管哪一边旧），所以记着的那份之外也找找。
+pub(crate) fn may_differ(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
+    Ok(crate::recovery::on_hold(c)? || of(c, loc)?.is_some())
+}
+
+/// 这里的文件现在不能删、不能重写：还没有读过一遍。
 pub(crate) fn unread(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
     Ok(of(c, loc)?.is_some_and(|u| u.read_at_ms.is_none()))
 }
@@ -140,8 +145,6 @@ pub(crate) fn note_read(
         }
         if whole {
             forget(&tx, u.location)?;
-            // 留着的旧密钥文件、不再用的密钥现在可以收拾了。
-            crate::encryption::file_is_stale(&tx, Some(u.location))?;
         } else {
             let read = Unchecked {
                 read_at_ms: Some(at_ms),

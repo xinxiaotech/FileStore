@@ -1321,7 +1321,7 @@ enum Step {
     Encrypt(usize, bool),
     /// 换主密钥；真是怀疑泄露了。
     ChangeMaster(bool),
-    /// 重写副本，销毁不再用的数据密钥。
+    /// 重写副本，收尾。
     Rewrite,
 }
 
@@ -1847,24 +1847,19 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
     if !problems.is_empty() {
         return Err(format!("收尾 upkeep {problems:?}"));
     }
-    let (stale, unused): (i64, i64) = m
+    let stale: i64 = m
         .meta
         .with(|c| {
             Ok(c.query_row(
                 "SELECT (SELECT COUNT(*) FROM replica r JOIN location l USING(location_id)
-                         WHERE r.key_id <> l.key_id AND r.quarantined_at IS NULL),
-                        (SELECT COUNT(*) FROM data_key d WHERE NOT EXISTS
-                           (SELECT 1 FROM location l WHERE l.key_id = d.key_id)
-                         AND NOT EXISTS (SELECT 1 FROM replica r WHERE r.key_id = d.key_id))",
+                         WHERE r.key_id <> l.key_id AND r.quarantined_at IS NULL)",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )?)
         })
         .unwrap();
-    if stale + unused > 0 {
-        return Err(format!(
-            "收尾还有 {stale} 份旧的副本，{unused} 把不用的密钥"
-        ));
+    if stale > 0 {
+        return Err(format!("收尾还有 {stale} 份旧的副本"));
     }
     for (id, model) in ids.iter().zip(&models) {
         let got = m

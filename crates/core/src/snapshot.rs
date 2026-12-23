@@ -655,20 +655,25 @@ pub fn due_at(layer: &DataLayer) -> Result<Option<u64>, DataError> {
     Ok(next)
 }
 
-/// 这个存储位置上的快照要换：该加密的没有加密，是旧主密钥锁着的，或者怀疑泄露之后还没有换完。
-fn wants_replacing(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
-    if crate::encryption::replacing_snapshots(meta, loc)? {
-        return Ok(true);
-    }
+/// 这个存储位置上的快照要换：该加密的没有加密，是旧主密钥锁着的，该删的更早的没有删掉；怀疑泄露之后不加密
+/// 的也要换（里面有那时锁好的密钥）。
+pub(crate) fn wants_replacing(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
     let (used, current) =
         meta.with(|c| Ok((crate::keys::in_use(c)?, crate::keys::current_master(c)?)))?;
-    let Some(current) = current.filter(|_| used) else {
+    let leaked = crate::encryption::leaked_at(meta)?;
+    if current.is_none() || !used && leaked.is_none() {
         return Ok(false);
+    }
+    let Some(p) = placed(meta, loc)? else {
+        return Ok(true);
     };
-    Ok(match placed(meta, loc)? {
-        None => true,
-        Some(p) => !p.no_area() && (p.master != Some(current) || p.leftover),
-    })
+    let early = !used && leaked.is_some_and(|at| p.at_ms < at);
+    Ok(!p.no_area() && (p.leftover || p.master != current.filter(|_| used) || early))
+}
+
+/// 怀疑主密钥泄露之后，这个存储位置上的旧快照还没有全部换掉。
+fn replacing_leaked(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
+    Ok(crate::encryption::leaked_at(meta)?.is_some() && wants_replacing(meta, loc)?)
 }
 
 /// 请求尽快做一次快照：启用了加密、换了主密钥之后，存储位置上的旧快照要换掉。
@@ -682,58 +687,32 @@ pub(crate) fn ask_soon(c: &rusqlite::Connection) -> Result<(), DataError> {
 
 /// 一个存储位置上最近一次放好的快照：这之后没有改动就不用再放。
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Placed {
+pub(crate) struct Placed {
     /// 内容的摘要，见 [`content_digest`]。
     digest: String,
     at_ms: u64,
     /// 锁着它的主密钥；没有加密时没有。
-    master: Option<KeyId>,
+    pub master: Option<KeyId>,
     /// 驱动没有快照区时是 `-`。
     name: String,
-    /// 该删的更早的没有删掉。
-    leftover: bool,
+    /// 该删的更早的没有删掉：可能有没有加密的，也可能有旧主密钥锁着的。
+    pub leftover: bool,
 }
 
 impl Placed {
-    fn no_area(&self) -> bool {
+    /// 驱动没有快照区，上面没有快照。
+    pub fn no_area(&self) -> bool {
         self.name == "-"
     }
 }
 
-/// 一个存储位置上的元数据库快照是什么锁着的。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LockedBy {
-    /// 没有加密，或者没有加密的还没有删掉。
-    Nothing,
-    Master(KeyId),
-    /// 驱动没有快照区，上面没有快照。
-    NoArea,
-}
-
-/// 各存储位置上最近一次放好的快照是什么锁着的；没有放过、不知道的不在里面。
-pub(crate) fn placed_masters(meta: &Meta) -> Result<Vec<(LocationId, LockedBy)>, DataError> {
-    let ids: Vec<LocationId> = meta.with(|c| {
-        let mut st = c.prepare("SELECT location_id FROM location")?;
-        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut v = Vec::new();
-        for r in rows {
-            v.push(LocationId(crate::data::to16(r?)?));
-        }
-        Ok(v)
-    })?;
-    let mut out = Vec::new();
-    for loc in ids {
-        if let Some(p) = placed(meta, loc)? {
-            let by = match p.master {
-                _ if p.no_area() => LockedBy::NoArea,
-                _ if p.leftover => LockedBy::Nothing,
-                None => LockedBy::Nothing,
-                Some(m) => LockedBy::Master(m),
-            };
-            out.push((loc, by));
-        }
-    }
-    Ok(out)
+/// 各存储位置上最近一次放好的快照；没有放过、不知道的不在里面。
+pub(crate) fn all_placed(meta: &Meta) -> Result<Vec<(LocationId, Placed)>, DataError> {
+    let ids = meta.with(|c| crate::locations::ids(c))?;
+    let placed = |id| Ok(placed(meta, id)?.map(|p| (id, p)));
+    ids.into_iter()
+        .filter_map(|id| placed(id).transpose())
+        .collect()
 }
 
 /// 正在取的快照用的主密钥。
@@ -744,20 +723,23 @@ pub(crate) fn taking_with(meta: &Meta) -> Result<Option<KeyId>, DataError> {
         .and_then(KeyId::parse))
 }
 
-/// 一份加密的手动备份。
-pub(crate) struct EncryptedBackup {
+/// 用一把主密钥做过的加密的手动备份。
+pub(crate) struct EncryptedBackups {
     pub master: KeyId,
+    pub count: usize,
+    /// 最近的一份：什么时候做的，文件名。
     pub at_ms: u64,
     pub name: String,
 }
 
-/// 做过的加密的手动备份，换主密钥之后又重新做过的不算。
-pub(crate) fn encrypted_backups(meta: &Meta) -> Result<Vec<EncryptedBackup>, DataError> {
+/// 做过的加密的手动备份，一把主密钥一条。程序不知道用户后来删了没有。
+pub(crate) fn encrypted_backups(meta: &Meta) -> Result<Vec<EncryptedBackups>, DataError> {
     let text = meta.get_param(BACKUPS_KEY)?.unwrap_or_default();
     let line = |l: &str| {
-        let mut f = l.splitn(3, ' ');
-        Some(EncryptedBackup {
+        let mut f = l.splitn(4, ' ');
+        Some(EncryptedBackups {
             master: KeyId::parse(f.next()?)?,
+            count: f.next()?.parse().ok()?,
             at_ms: f.next()?.parse().ok()?,
             name: f.next()?.to_string(),
         })
@@ -765,23 +747,20 @@ pub(crate) fn encrypted_backups(meta: &Meta) -> Result<Vec<EncryptedBackup>, Dat
     Ok(text.lines().filter_map(line).collect())
 }
 
-/// 最多记这么多份：只用来说清旧主密钥的备份还有什么用得上。
-const BACKUPS_KEPT: usize = 50;
-
 fn note_backup(meta: &Meta, master: KeyId, dest: &Path) -> Result<(), DataError> {
     let mut all = encrypted_backups(meta)?;
-    all.retain(|b| b.master == master);
+    let before = all.iter().find(|b| b.master == master);
+    let count = before.map_or(0, |b| b.count) + 1;
+    all.retain(|b| b.master != master);
     let name = dest.file_name().unwrap_or(dest.as_os_str());
-    all.push(EncryptedBackup {
+    all.push(EncryptedBackups {
         master,
+        count,
         at_ms: crate::tasks::now_ms(),
         name: name.to_string_lossy().replace(['\n', '\r'], " "),
     });
-    let from = all.len().saturating_sub(BACKUPS_KEPT);
-    let lines: Vec<String> = all[from..]
-        .iter()
-        .map(|b| format!("{} {} {}", b.master, b.at_ms, b.name))
-        .collect();
+    let line = |b: &EncryptedBackups| format!("{} {} {} {}", b.master, b.count, b.at_ms, b.name);
+    let lines: Vec<String> = all.iter().map(line).collect();
     meta.put_param(BACKUPS_KEY, Some(&lines.join("\n")))
 }
 
@@ -1127,7 +1106,7 @@ pub fn take_with(
         };
         // 上一份还在、是现在这样存的：没有改动就不用再放；定期做的，网络上的隔够一天再放。
         // 怀疑主密钥泄露之后还没有换完的，总要再放。
-        let last = match crate::encryption::replacing_snapshots(meta, l.id)? {
+        let last = match replacing_leaked(meta, l.id)? {
             true => None,
             false => placed(meta, l.id)?,
         };
@@ -1169,20 +1148,16 @@ pub fn take_with(
                     leftover: true,
                 };
                 note_placed(meta, l.id, &now)?;
-                let leaked = crate::encryption::replacing_snapshots(meta, l.id)?;
+                let leaked = replacing_leaked(meta, l.id)?;
                 let done = prune(store.as_ref(), &name, keep, leaked);
-                now.leftover = done.failed;
+                now.leftover = done.failed || leaked && !only_this_left(store.as_ref(), &name);
                 note_placed(meta, l.id, &now)?;
-                if leaked && done.newer == 0 && only_this_left(store.as_ref(), &name) {
-                    crate::encryption::note_snapshots_clean(meta, l.id, master)?;
-                }
                 report.pruned += done.removed;
                 if done.newer > 0 {
                     report.newer.push((l.name.clone(), done.newer));
                 }
             }
             Err(StorageError::Unsupported) => {
-                crate::encryption::note_snapshots_clean(meta, l.id, None)?;
                 let none = Placed {
                     digest: "-".into(),
                     at_ms: report.at_ms,
@@ -1546,12 +1521,14 @@ impl Opened {
                 for s in useful {
                     let id = s.master_id();
                     if !keys.iter().any(|k| k.id == id) {
-                        keys.push(StoredMaster {
+                        // 放在最前：给出来的不是等着换上的。
+                        let it = StoredMaster {
                             id,
                             secret: s.clone(),
                             created_at_ms: crate::util::now_ms(),
                             confirmed: true,
-                        });
+                        };
+                        keys.insert(0, it);
                     }
                 }
             })

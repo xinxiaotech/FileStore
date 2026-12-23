@@ -93,12 +93,7 @@ impl DataLayer {
     fn has_stale_copies(&self, loc: LocationId) -> Result<bool, DataError> {
         self.meta.with(|c| {
             // 从来没有加密过的（绝大多数）不用看副本表。
-            let used: bool = c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM data_key WHERE location_id=?1)",
-                [loc.0.as_slice()],
-                |r| r.get(0),
-            )?;
-            if !used {
+            if !ever_encrypted(c, loc)? {
                 return Ok(false);
             }
             if settled(c, loc)? {
@@ -114,7 +109,7 @@ impl DataLayer {
             if !stale {
                 // 换之前登记、还没有提交的写入，写成之后还是旧的方式：它们结束之前不能记成换完了。
                 c.execute(
-                    "UPDATE location SET settled_key=key_id
+                    "UPDATE location SET settled_key=key_id, key_file_stale=1
                      WHERE location_id=?1 AND key_id=?2
                        AND NOT EXISTS (SELECT 1 FROM gc_queue
                                        WHERE location_id=?1 AND key_id<>?2 AND lease=1)",
@@ -141,7 +136,7 @@ impl DataLayer {
     }
 
     /// 把各存储位置上还是旧方式的副本重写一遍；放不下、不能写的存储位置先跳过，说明原因。每重写一份
-    /// 之前调用 `progress(做过的份数, 总份数)`，返回假时停下。最后销毁不再用的数据密钥。
+    /// 之前调用 `progress(做过的份数, 总份数)`，返回假时停下。
     pub fn rewrite_copies_with(
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
@@ -190,6 +185,7 @@ impl DataLayer {
             work.push((l.id, l.name, objects));
         }
         let total: usize = work.iter().map(|w| w.2.len()).sum();
+        let touched: Vec<LocationId> = work.iter().map(|w| w.0).collect();
         let mut done = 0;
         'all: for (loc, name, objects) in work {
             let count = objects.len();
@@ -219,6 +215,10 @@ impl DataLayer {
         }
         if !report.cancelled {
             progress(total, total);
+        }
+        // 换完了的记下来。
+        for loc in touched {
+            self.has_stale_copies(loc)?;
         }
         Ok(report)
     }
@@ -271,7 +271,7 @@ impl DataLayer {
                 return Err(unusable(e));
             }
         };
-        // 登记，同时定下新的用哪把密钥：登记着就不会销毁它。这个名字登记着待删除的（刚停用又启用时
+        // 登记，同时定下新的用哪把密钥。这个名字登记着待删除的（刚停用又启用时
         // 可能有）沿用；回收正在删的，下次再来。
         let due = ts(self.clock.now().plus(self.options.lease));
         let new = self.meta.with(|c| {
@@ -389,8 +389,16 @@ impl DataLayer {
     }
 }
 
+fn ever_encrypted(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM data_key WHERE location_id=?1)",
+        [loc.0.as_slice()],
+        |r| r.get(0),
+    )?)
+}
+
 /// 这里的副本都已经是现在的方式（看过一遍，记在 `settled_key` 里）：副本很多时不用每次都数。
-fn settled(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
+pub(crate) fn settled(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
     Ok(c.query_row(
         "SELECT COALESCE((SELECT settled_key = key_id FROM location WHERE location_id=?1), 0)",
         [loc.0.as_slice()],
@@ -412,7 +420,7 @@ pub(crate) fn stale_copies(
     c: &rusqlite::Connection,
     loc: LocationId,
 ) -> Result<(u64, u64), DataError> {
-    if settled(c, loc)? {
+    if !ever_encrypted(c, loc)? || settled(c, loc)? {
         return Ok((0, 0));
     }
     let key = crate::keys::write_key(c, loc)?;

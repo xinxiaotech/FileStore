@@ -174,6 +174,8 @@ impl Head {
                 created_at_ms: u64::from_be_bytes(b[16..24].try_into().expect("正好 8 字节")),
                 locked_by: KeyId(id(&b[24..40])),
                 sealed: b[40..].to_vec(),
+                // 只用来打开它锁着的，不看这个。
+                leaked: false,
             });
         }
         take(PREFIX)?;

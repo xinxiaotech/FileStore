@@ -740,7 +740,15 @@ pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Resul
     Ok(())
 }
 
-/// 移除一个存储位置的记录（不动里面的文件）。
+/// 全部存储位置的 id。
+pub(crate) fn ids(c: &rusqlite::Connection) -> Result<Vec<LocationId>, DataError> {
+    let mut st = c.prepare("SELECT location_id FROM location ORDER BY location_id")?;
+    let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|id| Ok(LocationId(crate::data::to16(id?)?)))
+        .collect()
+}
+
+/// 移除一个存储位置的记录（不动里面的文件）。它的密钥留在元数据库里。
 ///
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
 /// 新的写入）时才允许；待启用的什么都没放过，直接就能移除。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
@@ -810,8 +818,8 @@ pub fn remove_confirmed(
         )?;
         forget_replicas(&tx, id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
-        tx.execute("DELETE FROM data_key WHERE location_id=?1", params![loc])?;
         crate::unchecked::forget(&tx, id)?;
+        crate::keys::file::note_unopened(&tx, id, &[])?;
         if force {
             crate::data::request_full_reconcile(&tx)?;
         }
@@ -866,7 +874,15 @@ fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>
         )));
     }
     let waiting = count("SELECT COUNT(*) FROM gc_queue WHERE location_id=?1")?;
-    Ok((waiting > 0).then(|| format!("这里还有 {waiting} 个文件等待删除，等回收完成再移除")))
+    if waiting > 0 {
+        return Ok(Some(format!(
+            "这里还有 {waiting} 个文件等待删除，等回收完成再移除"
+        )));
+    }
+    let unchecked = crate::unchecked::of(c, id)?.is_some();
+    Ok(unchecked.then(|| {
+        "元数据库和它可能不是同一个时候的，还没有整个查过它：记录说它是空的，上面也可能有只有这一份的数据。先让它上线检查一遍；接不上了、或者确定不要里面的东西了，再强制移除".into()
+    }))
 }
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。

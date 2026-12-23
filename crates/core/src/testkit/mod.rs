@@ -6,6 +6,7 @@ mod confirm_attack;
 pub mod data_layer;
 pub mod encryption;
 mod fallback;
+mod kept_keys;
 mod location_preview;
 pub mod multi_location;
 pub mod naming;

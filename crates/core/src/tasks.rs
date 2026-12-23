@@ -1453,9 +1453,7 @@ pub fn execute(
         Kind::Snapshot => Report::Snapshot(crate::snapshot::take(layer, &mut track)?),
         Kind::Rewrite => {
             crate::encryption::upkeep(layer);
-            let r = layer.rewrite_copies_with(&mut track)?;
-            // 旧的过了宽限期回收之后，不再用的密钥由定期的收尾销毁。
-            Report::Rewrite(r)
+            Report::Rewrite(layer.rewrite_copies_with(&mut track)?)
         }
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));

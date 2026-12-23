@@ -531,7 +531,7 @@ impl DataLayer {
                 Some(false) => return Ok(None),
                 None => {}
             }
-            // 用哪把密钥这时定下来：登记着就不会销毁它。
+            // 用哪把密钥这时定下来：之后换了密钥也还是用它。
             let key = crate::keys::write_key(&tx, target)?;
             // 原来就有登记时记下它的期限：这次复制放弃时要放回去。
             let previous: Option<i64> = tx

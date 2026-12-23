@@ -1,7 +1,7 @@
 //! 密钥文件：加密的存储位置的快照区里放着的锁好的密钥（见加密设计的“密钥文件”）。
 //!
 //! 两行：第一行是 JSON，第二行是用主密钥对第一行做的认证。每次改动写一个序号更大的新文件，读回核对
-//! 之后才删旧的。
+//! 之后才删旧的，而且旧的里面每一把密钥都要在新的里面。打不开、认证不了的从来不删。
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use super::{
     put_current_master, put_data_key, put_old_master, write_key,
 };
 use crate::data::DataError;
+use crate::data::rewrite::settled;
 use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectStore, StorageError};
 use crate::unchecked::{self, Older};
@@ -19,8 +20,10 @@ use crate::util::{hex, now_ms, parse_hex16};
 
 const FORMAT: u64 = 1;
 const CONTEXT: &[u8] = b"filestore key file 1\0";
-/// 密钥文件最多这么大：不是我们写的东西不读进内存。
-const MAX_SIZE: usize = 4 << 20;
+/// 密钥文件最多这么大：不是我们写的东西不读进内存，也不写。
+pub(crate) const MAX_SIZE: usize = 4 << 20;
+/// 一个存储位置的数据密钥、一个文件系统的主密钥各最多这么多把：都留着，合起来要放得进一个密钥文件。
+pub(crate) const MAX_KEYS: usize = 4000;
 /// 序号最大到这里：每次改动加一，用不完。
 const MAX_SEQ: u64 = 1 << 53;
 
@@ -34,10 +37,11 @@ pub(crate) struct KeyFile {
     pub master: KeyId,
     /// 现在写入用的数据密钥；全 0 是不加密。
     pub write_key: KeyId,
+    /// 上面的副本都换成写入用的那把了。写进来是为了让序号变一次：盘换成换完之前的拷贝时看得出来，那时没有
+    /// 加密的好副本才认。
+    pub settled: bool,
     pub data_keys: Vec<LockedKey>,
     pub old_masters: Vec<LockedKey>,
-    /// 已经销毁的主密钥，只有编号：靠它认出还停在那一把上的旧元数据库。
-    pub destroyed: Vec<KeyId>,
 }
 
 fn keys_json(keys: &[LockedKey]) -> Value {
@@ -49,6 +53,7 @@ fn keys_json(keys: &[LockedKey]) -> Value {
                 "created_at_ms": k.created_at_ms,
                 "locked_by": k.locked_by.to_string(),
                 "locked": hex(&k.sealed),
+                "leaked": k.leaked,
             })
         })
         .collect()
@@ -64,6 +69,7 @@ fn keys_from(v: &Value) -> Option<Vec<LockedKey>> {
                 created_at_ms: k["created_at_ms"].as_u64()?,
                 locked_by: KeyId::parse(k["locked_by"].as_str()?)?,
                 sealed: unhex(k["locked"].as_str()?)?,
+                leaked: k["leaked"].as_bool().unwrap_or(false),
             })
         })
         .collect()
@@ -108,9 +114,9 @@ impl KeyFile {
             "seq": self.seq,
             "master_key": self.master.to_string(),
             "write_key": self.write_key.to_string(),
+            "settled": self.settled,
             "data_keys": keys_json(&self.data_keys),
             "old_master_keys": keys_json(&self.old_masters),
-            "destroyed_master_keys": self.destroyed.iter().map(KeyId::to_string).collect::<Vec<_>>(),
         })
         .to_string();
         let proof = master.seal(&[CONTEXT, body.as_bytes()].concat(), b"");
@@ -134,16 +140,9 @@ impl KeyFile {
                 seq: v["seq"].as_u64()?,
                 master: KeyId::parse(v["master_key"].as_str()?)?,
                 write_key: KeyId::parse(v["write_key"].as_str()?)?,
+                settled: v["settled"].as_bool().unwrap_or(false),
                 data_keys: keys_from(&v["data_keys"])?,
                 old_masters: keys_from(&v["old_master_keys"])?,
-                destroyed: match &v["destroyed_master_keys"] {
-                    Value::Null => Vec::new(),
-                    v => v
-                        .as_array()?
-                        .iter()
-                        .map(|k| KeyId::parse(k.as_str()?))
-                        .collect::<Option<_>>()?,
-                },
             })
         })()
         .ok_or_else(bad)?;
@@ -238,77 +237,203 @@ fn seen(c: &Connection, loc: LocationId) -> Result<u64, DataError> {
     Ok(seq.unwrap_or(0) as u64)
 }
 
-/// 接入时核对密钥：先把存储位置上的密钥文件里元数据库不知道的补进元数据库，再确认这个存储位置要用的
-/// 每一把都打得开。打不开时不能接入：那里的副本读不懂，不是坏了。
+/// 一个存储位置上的密钥文件看过一遍的结果。
+#[derive(Default)]
+struct Found {
+    /// 上面有的最大的序号，没有时是 0。
+    top: u64,
+    /// 打开、认证了的（名字、内容），新的在前；里面的密钥元数据库都有了。
+    good: Vec<(String, KeyFile)>,
+}
+
+impl Found {
+    /// 序号最大的那个；它打不开时没有。
+    fn newest(&self) -> Option<&KeyFile> {
+        let (_, f) = self.good.first()?;
+        (f.seq == self.top).then_some(f)
+    }
+}
+
+/// 看一遍存储位置上的密钥文件（`names` 是快照区里的名字）：元数据库不知道的密钥不管在哪个文件里都收下；
+/// 看出元数据库和这个存储位置不是同一个时候的，记下“还没有查过”。
 ///
-/// 序号先记进元数据库再写文件，所以存储位置上有比记着的更大的序号，就是元数据库比它旧（不管是怎么换成
-/// 旧的）。元数据库可能是旧的时，最新的密钥文件读不出、读不懂也不接入：里面可能有元数据库没有的密钥，
-/// 不能当作没有这个文件。元数据库肯定不旧时它有全部密钥，一个坏了的文件不妨碍用，另写一个新的。
+/// 序号先记进元数据库再写文件，所以存储位置上最大的比记着的大，就是元数据库旧；比记着的小、没有了，就是
+/// 盘旧（或者那次没有写成，多查一遍）；一样大、里面却有不认识的密钥，是另一段历史写的。
 ///
-/// `writes` 是接入之后会往里写：写入用的密钥要先放到它上面。
+/// 打不开的文件一个也不动。比它新的有打得开的，写那个的时候它里面的密钥就都收下了；否则它可能有元数据库
+/// 没有的密钥时返回错误：元数据库可能比它旧，或者锁着它的主密钥元数据库不认识。别的只记下来给用户看。
+fn look(
+    meta: &Meta,
+    loc: LocationId,
+    store: &dyn ObjectStore,
+    names: &[String],
+) -> Result<Found, KeyError> {
+    let files = ours(names, fs_bytes(meta)?, loc);
+    let (seen, older, known, have) = meta.with(|c| {
+        let mut known: Vec<KeyId> = old_masters(c)?.iter().map(|k| k.id).collect();
+        known.extend(current_master(c)?);
+        Ok((
+            seen(c, loc)?,
+            unchecked::database_may_be_older(c, loc)?,
+            known,
+            data_keys(c, loc)?,
+        ))
+    })?;
+    if files.is_empty() && seen == 0 && have.is_empty() {
+        return Ok(Found::default());
+    }
+    let mut found = Found {
+        top: files.first().map_or(0, |(seq, _)| *seq),
+        good: Vec::new(),
+    };
+    let mut unopened = Vec::new();
+    for (seq, name) in &files {
+        let why = match read(meta, loc, store, name) {
+            Ok(f) => {
+                found.good.push((name.clone(), f));
+                continue;
+            }
+            Err(why) => why,
+        };
+        let stranger = matches!(&why, Unreadable::Master(id) if !known.contains(id));
+        if found.good.is_empty() && (older || *seq > seen || stranger) {
+            return Err(KeyError::Other(match why {
+                Unreadable::Master(id) => format!(
+                    "它的密钥文件 {name} 是主密钥（编号 {}）锁着的，这台机器上没有这一把，不知道里面有没有元数据库没有的密钥：先导入它的备份（key import，或者网页的“加密”页），再上线。文件没有动；确定不要它了就把它挪到别处",
+                    id.short()
+                ),
+                Unreadable::Other(why) => format!(
+                    "它的密钥文件 {name} {why}。元数据库可能比这个存储位置旧，不知道这个文件里有没有元数据库没有的密钥，所以没有接入。文件没有动；能修好就修好它再上线，确定不要它了就把它挪到别处"
+                ),
+            }));
+        }
+        unopened.push(match why {
+            Unreadable::Master(id) => format!("{name} 要主密钥（编号 {}）才能打开", id.short()),
+            Unreadable::Other(why) => format!("{name} {why}"),
+        });
+    }
+    let all: Vec<&KeyFile> = found.good.iter().map(|(_, f)| f).collect();
+    let stranger = |k: &LockedKey| !have.iter().any(|h| h.id == k.id);
+    let doubt = match found.top.cmp(&seen) {
+        std::cmp::Ordering::Greater => Some(Older::Database),
+        std::cmp::Ordering::Less => Some(Older::Location),
+        _ if all.iter().any(|f| f.data_keys.iter().any(stranger)) => Some(Older::Database),
+        _ => None,
+    };
+    // 先记下再收：停在中间的话，下次看不出有过不认识的密钥。
+    if let Some(older) = doubt {
+        meta.with(|c| unchecked::mark(c, loc, older))?;
+    }
+    if !all.is_empty() {
+        let _one = meta.keys.change.lock().unwrap();
+        for f in &all {
+            merge(meta, f)?;
+        }
+        relock(meta)?;
+    }
+    let told = self::unopened(meta, loc)? == unopened;
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        let write = write_key(&tx, loc)?;
+        // 元数据库旧：现在写入用的是文件说的那把。说“不加密”的不跟：不能因为一个文件就把后面的内容写成
+        // 不加密的，要停用由用户说。
+        let to = match found.newest() {
+            Some(f) if f.seq > seen && !f.write_key.is_plain() => f.write_key,
+            _ => write,
+        };
+        let keys = data_keys(&tx, loc)?;
+        let done = settled(&tx, loc)?;
+        let whole = found.newest().is_some_and(|f| {
+            f.write_key == to
+                && (f.settled || !done)
+                && f.data_keys.len() == keys.len()
+                && doubt.is_none()
+        });
+        if !whole && (doubt.is_some() || !keys.is_empty()) {
+            tx.execute(
+                "UPDATE location SET key_id=?2, key_file_seq=?3, key_file_master=?5,
+                        key_file_stale=1,
+                        settled_key=CASE WHEN ?4 THEN NULL ELSE settled_key END
+                 WHERE location_id=?1",
+                params![
+                    loc.0.as_slice(),
+                    to.0.as_slice(),
+                    found.top as i64,
+                    doubt.is_some(),
+                    found.good.first().map(|(_, f)| f.master.0.to_vec())
+                ],
+            )?;
+        }
+        if !told {
+            note_unopened(&tx, loc, &unopened)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn unopened_key(loc: LocationId) -> String {
+    format!("unopened_key_files.{loc}")
+}
+
+/// 记下这个存储位置上打不开、没有动的密钥文件和原因。
+pub(crate) fn note_unopened(
+    c: &Connection,
+    loc: LocationId,
+    files: &[String],
+) -> Result<(), DataError> {
+    match files.is_empty() {
+        true => c.execute("DELETE FROM param WHERE key=?1", [unopened_key(loc)])?,
+        false => c.execute(
+            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+            [unopened_key(loc), files.join("\n")],
+        )?,
+    };
+    Ok(())
+}
+
+/// 这个存储位置上打不开的密钥文件：每个是名字和原因。
+pub(crate) fn unopened(meta: &Meta, loc: LocationId) -> Result<Vec<String>, DataError> {
+    let text = meta.get_param(&unopened_key(loc))?.unwrap_or_default();
+    Ok(text.lines().map(str::to_string).collect())
+}
+
+/// 接入时核对密钥：看一遍密钥文件（见 [`look`]），再确认写入用的那把打得开、已经在它上面。别的密钥打不开
+/// 不妨碍接入：用着它的副本读的时候说没有密钥，不当成坏了。
+///
+/// `writes` 是接入之后会往里写。
 pub(crate) fn check_in(
     meta: &Meta,
     loc: LocationId,
     store: &dyn ObjectStore,
     writes: bool,
 ) -> Result<(), KeyError> {
-    let (encrypted, seen, mut older) = meta.with(|c| {
-        Ok((
-            !data_keys(c, loc)?.is_empty(),
-            seen(c, loc)?,
-            unchecked::database_may_be_older(c, loc)?,
-        ))
-    })?;
-    // 读存储位置时不拿着锁：一个没有回应的不耽误别的。
-    let mut found = None;
-    match store.list_snapshots() {
-        Ok(names) => {
-            let files = ours(&names, fs_bytes(meta)?, loc);
-            older |= files.first().is_some_and(|(seq, _)| *seq > seen);
-            for (_, name) in &files {
-                match read(meta, loc, store, name) {
-                    Ok(f) => {
-                        found = Some(f);
-                        break;
-                    }
-                    Err(_) if !older => {}
-                    Err(Unreadable::Master(id)) => return Err(KeyError::NoMaster(id)),
-                    Err(Unreadable::Other(why)) => {
-                        return Err(KeyError::Other(format!(
-                            "它的密钥文件 {name} {why}。元数据库可能比这个存储位置旧，不知道这个文件里有没有元数据库没有的密钥，所以没有接入。文件没有动；能修好就修好它再上线，确定不要它了就把它挪到别处"
-                        )));
-                    }
-                }
-            }
-        }
-        Err(StorageError::Unsupported) => {}
-        Err(e) if older => {
+    let found = match store.list_snapshots() {
+        Ok(names) => Some(look(meta, loc, store, &names)?),
+        Err(StorageError::Unsupported) => None,
+        Err(e) if meta.with(|c| unchecked::database_may_be_older(c, loc))? => {
             return Err(KeyError::Other(format!(
                 "读不出它的快照区，不知道里面有没有元数据库没有的密钥：{e}"
             )));
         }
-        Err(_) => {}
-    }
-    if let Some(f) = &found {
-        let _one = meta.keys.change.lock().unwrap();
-        merge(meta, f, older)?;
-    }
-    let (keys, write) = meta.with(|c| Ok((data_keys(c, loc)?, write_key(c, loc)?)))?;
-    for k in &keys {
-        meta.unlock(loc, k)?;
-    }
-    let on_it = |id: KeyId| {
-        let f = found.as_ref();
-        f.is_some_and(|f| f.data_keys.iter().any(|k| k.id == id))
+        Err(_) => None,
     };
-    if keys.iter().all(|k| on_it(k.id)) && found.as_ref().is_none_or(|f| f.seq >= seen) {
+    let write = meta.with(|c| write_key(c, loc))?;
+    if write.is_plain() {
         return Ok(());
     }
-    // 上面的密钥文件不全（没有、坏了，或者整个换成了以前的拷贝）：补上，才往这里写。
-    if (encrypted || found.is_some()) && !keys.is_empty() {
-        meta.with(|c| crate::encryption::file_is_stale(c, Some(loc)))?;
-    }
-    if writes && !write.is_plain() && !on_it(write) {
+    meta.data_key(loc, write).map_err(|e| match e {
+        KeyError::NoMaster(_) => KeyError::Other(format!(
+            "{e}。这把主密钥找不回来了的话，先停用这个存储位置的加密再上线：没有加密的副本照样用，用它加密的读不出来"
+        )),
+        e => e,
+    })?;
+    let on_it = found
+        .as_ref()
+        .and_then(Found::newest)
+        .is_some_and(|f| f.data_keys.iter().any(|k| k.id == write));
+    if writes && !on_it {
         // 占不到的，占着它的正在写。
         let Ok(_turn) = meta.keys.turn(loc) else {
             return Ok(());
@@ -330,6 +455,17 @@ pub(crate) fn remove_all(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) 
     for (_, n) in ours(&names, fs, loc) {
         let _ = store.delete_snapshot(&n);
     }
+}
+
+/// 做新的数据密钥之前看一遍，返回快照区里现在的名字：看不了、不该写的时候说明原因。
+pub(crate) fn before_new_key(
+    meta: &Meta,
+    loc: LocationId,
+    store: &dyn ObjectStore,
+) -> Result<Vec<String>, KeyError> {
+    let names = list(store)?;
+    look(meta, loc, store, &names)?;
+    Ok(names)
 }
 
 /// 一个密钥文件用不了的原因。
@@ -364,166 +500,104 @@ fn read(
     }
 }
 
-/// 把密钥文件里元数据库不知道的补进去；`older` 是元数据库可能比它旧。
-fn merge(meta: &Meta, file: &KeyFile, older: bool) -> Result<(), KeyError> {
+/// 把密钥文件里元数据库不知道的密钥补进去。调用方拿着 [`super::Keys::change`]。
+fn merge(meta: &Meta, file: &KeyFile) -> Result<(), KeyError> {
     let fs = fs_bytes(meta)?;
     let loc = file.location;
-    // 文件里的旧主密钥先打开：下面可能要用它们打开别的。
     let master = meta.master(file.master)?;
     let mut chain = std::collections::HashMap::from([(file.master, master.clone())]);
     super::open_chain(fs, &mut chain, &file.old_masters);
-    let (current, masters, have, seen) = meta.with(|c| {
-        Ok((
-            current_master(c)?,
-            old_masters(c)?,
-            data_keys(c, loc)?,
-            seen(c, loc)?,
-        ))
-    })?;
-    let mut destroyed = crate::encryption::destroyed_masters(meta)?;
-    destroyed.extend(&file.destroyed);
-    // 文件是后来的主密钥写的（元数据库是从换之前的恢复的）：跟着换过来。它说已经销毁的那把不在这台机器
-    // 上也一样：文件里的密钥都由后来的锁着。
-    let newer = current.is_none_or(|c| {
-        c != file.master
-            && (file.old_masters.iter().any(|k| k.id == c) || file.destroyed.contains(&c))
-    });
-    let known = |id: KeyId| masters.iter().any(|k| k.id == id);
+    let (current, masters, have) =
+        meta.with(|c| Ok((current_master(c)?, old_masters(c)?, data_keys(c, loc)?)))?;
+    let known = masters.iter().any(|k| k.id == file.master);
+    // 文件是后来的主密钥写的（元数据库是从换之前的恢复的）：跟着换过来。已经退役的不会又成为当前的。
+    let newer = !known
+        && current.is_none_or(|c| c != file.master && file.old_masters.iter().any(|k| k.id == c));
     // 两边都不认识对方的当前主密钥：把文件的那把锁进元数据库，两把都留着用。
     let foreign = match current {
-        Some(c) if !newer && c != file.master => {
-            if known(file.master) || destroyed.contains(&file.master) {
-                None
-            } else {
-                let holder = meta.master(c)?;
-                Some(LockedKey::lock(
-                    fs,
-                    Holds::Master,
-                    (file.master, &master, now_ms()),
-                    (c, &holder),
-                ))
-            }
-        }
+        Some(c) if !newer && !known && c != file.master => Some(LockedKey::lock(
+            fs,
+            Holds::Master,
+            (file.master, &master, now_ms()),
+            (c, &meta.master(c)?),
+        )),
         _ => None,
     };
-    let opens = |k: &LockedKey| meta.master(k.locked_by).is_ok();
-    // 元数据库里有、但锁着它的主密钥已经没有了的：文件里有同一把时用文件的；文件比元数据库新、也没有
-    // 它，就是早就换掉销毁了，说用着它的副本其实用着后来的。
-    let locked_out: Vec<KeyId> = have.iter().filter(|k| !opens(k)).map(|k| k.id).collect();
-    let in_file = |id: &KeyId| file.data_keys.iter().any(|k| k.id == *id);
-    let gone: Vec<KeyId> = match file.seq > seen {
-        true => locked_out.iter().filter(|k| !in_file(k)).copied().collect(),
-        false => Vec::new(),
-    };
-    let new: Vec<&LockedKey> = file
-        .data_keys
+    // 没有的收下；有、但锁着它的主密钥没有了的，用文件里打得开的换掉。
+    let dead = |k: &LockedKey| meta.master(k.locked_by).is_err();
+    let dead: Vec<KeyId> = masters
         .iter()
-        .filter(|k| !have.iter().any(|h| h.id == k.id))
-        // 文件就是元数据库记着的那个、元数据库又不旧：是它刚销毁、还没来得及从文件里去掉的。
-        .filter(|_| older || file.seq != seen)
+        .chain(&have)
+        .filter(|k| dead(k))
+        .map(|k| k.id)
         .collect();
-    let locked_out_masters: Vec<KeyId> =
-        masters.iter().filter(|k| !opens(k)).map(|k| k.id).collect();
+    let take = |mine: &[LockedKey], k: &LockedKey| {
+        !mine.iter().any(|m| m.id == k.id)
+            || dead.contains(&k.id) && chain.contains_key(&k.locked_by)
+    };
     meta.with(|c| {
         let tx = c.transaction()?;
         for k in &file.old_masters {
-            if (!known(k.id) || locked_out_masters.contains(&k.id))
-                && !destroyed.contains(&k.id)
-                && (newer || Some(k.id) != current)
-                && chain.contains_key(&k.id)
-            {
+            if take(&masters, k) && (newer || Some(k.id) != current) {
                 put_old_master(&tx, k)?;
             }
+        }
+        if let Some(k) = &foreign {
+            put_old_master(&tx, k)?;
         }
         if newer {
             put_current_master(&tx, file.master, now_ms())?;
         }
-        for id in &destroyed {
-            if *id != file.master {
-                tx.execute("DELETE FROM master_key WHERE key_id=?1", [id.0.as_slice()])?;
-            }
-        }
-        crate::encryption::put_destroyed_masters(&tx, &destroyed)?;
-        if let Some(k) = &foreign {
-            put_old_master(&tx, k)?;
-        }
-        for k in file.data_keys.iter().filter(|k| locked_out.contains(&k.id)) {
+        for k in file.data_keys.iter().filter(|k| take(&have, k)) {
             put_data_key(&tx, loc, k)?;
         }
-        for k in &new {
-            put_data_key(&tx, loc, k)?;
-        }
-        // 比元数据库记着的新：那时写入用的就是它说的那把。说“不加密”的不跟：不能因为一个文件就把后面
-        // 的内容写成不加密的，要停用由用户说。
-        if file.seq > seen {
-            let to = if file.write_key.is_plain() {
-                write_key(&tx, loc)?
-            } else {
-                file.write_key
-            };
-            tx.execute(
-                "UPDATE location SET key_id=?2, key_file_seq=?3, key_file_master=?4, settled_key=NULL
-                 WHERE location_id=?1",
-                params![
-                    loc.0.as_slice(),
-                    to.0.as_slice(),
-                    file.seq as i64,
-                    file.master.0.as_slice()
-                ],
-            )?;
-            for k in &gone {
-                tx.execute(
-                    "UPDATE replica SET key_id=?3 WHERE location_id=?1 AND key_id=?2",
-                    params![loc.0.as_slice(), k.0.as_slice(), to.0.as_slice()],
-                )?;
-                tx.execute(
-                    "DELETE FROM gc_queue WHERE location_id=?1 AND key_id=?2",
-                    params![loc.0.as_slice(), k.0.as_slice()],
-                )?;
-                tx.execute("DELETE FROM data_key WHERE key_id=?1", [k.0.as_slice()])?;
-            }
-        }
-        // 副本记录说不准了：读过一遍之前，这里的密钥、文件都不销毁。
-        let doubt = match file.seq {
-            s if s > seen => Some(Older::Database),
-            s if s < seen && !new.is_empty() => Some(Older::Location),
-            _ if !new.is_empty() => Some(Older::Database),
-            _ => None,
+        // 泄露了的：元数据库不知道的话，接着换完。
+        let leaked = |mine: &[LockedKey], k: &&LockedKey| {
+            k.leaked && !mine.iter().any(|m| m.id == k.id && m.leaked)
         };
-        if let Some(older) = doubt
-            && !unchecked::unread(&tx, loc)?
-        {
-            unchecked::mark(&tx, loc, older)?;
+        for k in file.old_masters.iter().filter(|k| leaked(&masters, k)) {
+            tx.execute(
+                "UPDATE master_key SET leaked=1 WHERE key_id=?1",
+                [k.id.0.as_slice()],
+            )?;
+        }
+        let mut any = false;
+        for k in file.data_keys.iter().filter(|k| leaked(&have, k)) {
+            tx.execute(
+                "UPDATE data_key SET leaked=1 WHERE key_id=?1",
+                [k.id.0.as_slice()],
+            )?;
+            any = true;
+        }
+        if any {
+            crate::encryption::begin_leak(&tx)?;
         }
         tx.commit()?;
         Ok(())
     })?;
-    relock(meta)
+    Ok(())
 }
 
 /// 用当前的主密钥重新锁一遍元数据库里还是旧主密钥锁着的（数据密钥和旧主密钥）。锁着它的主密钥现在没有
 /// 的先不动：那个存储位置接入时从它的密钥文件换过来，或者等用户导入。
 pub(crate) fn relock(meta: &Meta) -> Result<(), KeyError> {
     match meta.with(|c| current_master(c))? {
-        Some(current) => relock_what(meta, current, None, |k| meta.master(k.locked_by).is_ok()),
+        Some(current) => relock_what(meta, current, false, |k| meta.master(k.locked_by).is_ok()),
         None => Ok(()),
     }
 }
 
 /// 让 `to` 成为当前的主密钥：全部数据密钥和旧的主密钥（包括原来当前的那把）改用它锁着。先全部打得开、
-/// 重新锁好，再在一个事务里换过去，`note`（`param` 的一项）也在这个事务里记下。调用方拿着 [`super::Keys::change`]。
-pub(crate) fn relock_to(
-    meta: &Meta,
-    to: KeyId,
-    note: Option<(&str, String)>,
-) -> Result<(), KeyError> {
-    relock_what(meta, to, note, |_| true)
+/// 重新锁好，再在一个事务里换过去。`leaked` 时现在的全部密钥也在这个事务里标成泄露了的。调用方拿着
+/// [`super::Keys::change`]。
+pub(crate) fn relock_to(meta: &Meta, to: KeyId, leaked: bool) -> Result<(), KeyError> {
+    relock_what(meta, to, leaked, |k| meta.master(k.locked_by).is_ok())
 }
 
 fn relock_what(
     meta: &Meta,
     to: KeyId,
-    note: Option<(&str, String)>,
+    leaked: bool,
     only: impl Fn(&LockedKey) -> bool,
 ) -> Result<(), KeyError> {
     let fs = fs_bytes(meta)?;
@@ -558,7 +632,10 @@ fn relock_what(
         let secret = k
             .open(fs, holds, &meta.master(k.locked_by)?)
             .map_err(|_| KeyError::Damaged(format!("锁着的密钥（编号 {}）坏了", k.id.short())))?;
-        Ok(lock(holds, k.id, &secret, k.created_at_ms))
+        Ok(LockedKey {
+            leaked: k.leaked,
+            ..lock(holds, k.id, &secret, k.created_at_ms)
+        })
     };
     let mut new_data = Vec::new();
     for (loc, k) in &data {
@@ -582,11 +659,13 @@ fn relock_what(
         if changed {
             put_current_master(&tx, to, now_ms())?;
         }
-        if let Some((key, value)) = &note {
+        if leaked {
+            tx.execute("UPDATE data_key SET leaked=1", [])?;
             tx.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![key, value],
+                "UPDATE master_key SET leaked=1 WHERE key_id<>?1",
+                [to.0.as_slice()],
             )?;
+            crate::encryption::begin_leak(&tx)?;
         }
         tx.commit()?;
         Ok(())
@@ -594,30 +673,33 @@ fn relock_what(
     Ok(())
 }
 
-/// 让存储位置上的密钥文件和元数据库一致（调用方占着这个存储位置的密钥，见 [`super::Turn`]）：不一样就写一个新的，读回来认证通过、每把都打得开，再删旧的。
-/// `write_key` 是文件里要写的“现在写入用的”，`None` 是照元数据库的。返回新的序号；已经一致时不写，
-/// 返回现在的。不需要密钥文件了（不加密，也没有旧密钥）时删掉它，返回 0。
+/// 快照区里的全部名字：不能放密钥文件的说明原因。
+pub(crate) fn list(store: &dyn ObjectStore) -> Result<Vec<String>, KeyError> {
+    store.list_snapshots().map_err(|e| {
+        KeyError::Other(match e {
+            StorageError::Unsupported => {
+                "它的驱动没有快照区，没有地方放打开它要用的密钥，不能加密".into()
+            }
+            e => format!("读不出它的快照区：{e}"),
+        })
+    })
+}
+
+/// 让存储位置上的密钥文件和元数据库一致（调用方占着这个存储位置的密钥，见 [`super::Turn`]）：先收下上面有、
+/// 元数据库不知道的；不一样就写一个新的，读回来认证通过、每把都打得开，再删旧的。`write_key` 是文件里
+/// 要写的“现在写入用的”，`None` 是照元数据库的。从来没有加密过的不写。
 pub(crate) fn bring_up_to_date(
     meta: &Meta,
     loc: LocationId,
     store: &dyn ObjectStore,
     write_key_to_be: Option<KeyId>,
-) -> Result<u64, KeyError> {
+) -> Result<(), KeyError> {
     let fs = fs_bytes(meta)?;
-    let storage = |what: &str, e: StorageError| match e {
-        StorageError::Unsupported => {
-            KeyError::Other("它的驱动没有快照区，没有地方放打开它要用的密钥，不能加密".into())
-        }
-        e => KeyError::Other(format!("{what}：{e}")),
-    };
-    let names = store
-        .list_snapshots()
-        .map_err(|e| storage("读不出它的快照区", e))?;
-    let files = ours(&names, fs, loc);
+    let names = list(store)?;
+    let found = look(meta, loc, store, &names)?;
     let Some(master_id) = meta.with(|c| current_master(c))? else {
-        return Ok(0);
+        return Ok(());
     };
-    let master = meta.master(master_id)?;
     let mut wanted = meta.with(|c| {
         Ok(KeyFile {
             fs,
@@ -628,99 +710,99 @@ pub(crate) fn bring_up_to_date(
                 Some(k) => k,
                 None => write_key(c, loc)?,
             },
+            settled: settled(c, loc)?,
             data_keys: data_keys(c, loc)?,
             old_masters: old_masters(c)?,
-            destroyed: Vec::new(),
         })
     })?;
-    let destroyed = crate::encryption::destroyed_masters(meta)?;
-    wanted.destroyed = destroyed.iter().copied().collect();
-    // 还没有查过这个存储位置时一个也不删。读不懂、认证不了的从来不删，留在新的旁边；由已经销毁的主密钥
-    // 认证的除外：里面的都是那一把锁着的，谁也打不开了。返回要删的都删掉了没有。
-    let held =
-        meta.with(|c| Ok(unchecked::of(c, loc)?.is_some() || crate::recovery::on_hold(c)?))?;
-    let drop_older = |keep: Option<&str>| -> bool {
-        if held {
-            return true;
-        }
-        let mut clean = true;
-        for (_, n) in files.iter().filter(|(_, n)| Some(n.as_str()) != keep) {
-            let ours = match read(meta, loc, store, n) {
-                Ok(_) => true,
-                Err(Unreadable::Master(id)) => destroyed.contains(&id),
-                Err(Unreadable::Other(_)) => false,
-            };
-            clean &= !ours || store.delete_snapshot(n).is_ok();
-        }
-        clean
-    };
-    let record = |seq: u64, master: Option<KeyId>| {
+    if wanted.data_keys.is_empty() {
+        return Ok(());
+    }
+    // `written` 是写好了的那个：锁着它的主密钥，和旧的是不是都删掉了。没有写成的，下次收尾再写。
+    let record = |seq: u64, written: Option<(KeyId, bool)>| {
         meta.with(|c| {
             c.execute(
-                "UPDATE location SET key_file_seq=?2, key_file_master=?3 WHERE location_id=?1",
-                params![loc.0.as_slice(), seq as i64, master.map(|m| m.0.to_vec())],
+                "UPDATE location SET key_file_seq=?2, key_file_stale=?4,
+                        key_file_master=COALESCE(?3, key_file_master)
+                 WHERE location_id=?1",
+                params![
+                    loc.0.as_slice(),
+                    seq as i64,
+                    written.map(|(m, _)| m.0.to_vec()),
+                    written.is_none_or(|(_, clean)| !clean)
+                ],
             )?;
             Ok(())
         })
     };
-    if wanted.data_keys.is_empty() && wanted.write_key.is_plain() {
-        // 序号留着：以后再启用时接着往下排。没有删干净的，下次还会来删。
-        if drop_older(None) {
-            record(meta.with(|c| seen(c, loc))?, None)?;
+    wanted.seq = match found.newest().filter(|f| f.same_keys(&wanted)) {
+        Some(f) => f.seq,
+        None => {
+            let master = meta.master(master_id)?;
+            let seq = found.top.max(meta.with(|c| seen(c, loc))?) + 1;
+            wanted.seq = seq;
+            let n = name(fs, loc, seq);
+            let bytes = wanted.encode(&master);
+            if bytes.len() > MAX_SIZE || seq > MAX_SEQ {
+                return Err(KeyError::Other(format!(
+                    "它的密钥太多了（{} 把），一个密钥文件放不下，没有写；原来的文件没有动",
+                    wanted.data_keys.len() + wanted.old_masters.len()
+                )));
+            }
+            // 序号先记下再写：之后看到更大的序号，就知道是元数据库换成了旧的，不是上次写到一半。
+            record(seq, None)?;
+            let put = store.put_snapshot(&n, &mut bytes.as_slice(), bytes.len() as u64);
+            if let Err(e) = put {
+                // 确实没有写下的，序号改回去：不然看着像盘换成了旧的。
+                if store.list_snapshots().is_ok_and(|now| !now.contains(&n)) {
+                    record(found.top, None)?;
+                }
+                return Err(KeyError::Other(format!("密钥文件写不进去：{e}")));
+            }
+            // 锁着它的主密钥早就没有了的照样带着，那些本来就打不开。
+            let opens = |f: &KeyFile| {
+                let mut keys = f.data_keys.iter().filter(|k| k.locked_by == master_id);
+                keys.all(|k| k.open(fs, Holds::Data(loc), &master).is_ok())
+            };
+            if !read(meta, loc, store, &n).is_ok_and(|f| f == wanted && opens(&f)) {
+                let _ = store.delete_snapshot(&n);
+                return Err(KeyError::Other(
+                    "密钥文件写进去之后读回来不对，没有用它".into(),
+                ));
+            }
+            seq
         }
-        return Ok(0);
-    }
-    let good = |name: &str, file: &KeyFile| -> bool {
-        let Ok((back, proof)) = read_small(store, name)
-            .map_err(|e| e.to_string())
-            .and_then(|b| KeyFile::decode(&b))
-        else {
-            return false;
-        };
-        back.same_keys(file)
-            && proof.holds(&master)
-            && back
-                .data_keys
-                .iter()
-                .all(|k| k.open(fs, Holds::Data(loc), &master).is_ok())
     };
-    if let Some((seq, n)) = files.first()
-        && good(n, &wanted)
-    {
-        let clean = drop_older(Some(n));
-        record(*seq, Some(if clean { master_id } else { KeyId::PLAIN }))?;
-        return Ok(*seq);
+    // 旧的：里面每一把新的里都有，才删。
+    let there = |mine: &[LockedKey], old: &[LockedKey]| {
+        let same = |m: &LockedKey, k: &LockedKey| {
+            m.id == k.id && (m.locked_by == master_id || m.locked_by == k.locked_by)
+        };
+        old.iter().all(|k| mine.iter().any(|m| same(m, k)))
+    };
+    let mut clean = true;
+    for (n, f) in found.good.iter().filter(|(_, f)| f.seq != wanted.seq) {
+        let mut masters = f.old_masters.clone();
+        masters.retain(|k| k.id != master_id);
+        let its_own = f.master == master_id || wanted.old_masters.iter().any(|k| k.id == f.master);
+        if its_own && there(&wanted.data_keys, &f.data_keys) && there(&wanted.old_masters, &masters)
+        {
+            clean &= store.delete_snapshot(n).is_ok();
+        }
     }
-    let last = meta.with(|c| seen(c, loc))?;
-    let seq = files.first().map_or(0, |(s, _)| *s).max(last) + 1;
-    // 序号先记下再写：之后看到更大的序号，就知道是元数据库换成了旧的，不是上次写到一半。
-    record(seq, Some(KeyId::PLAIN))?;
-    wanted.seq = seq;
-    let n = name(fs, loc, seq);
-    let bytes = wanted.encode(&master);
-    store
-        .put_snapshot(&n, &mut bytes.as_slice(), bytes.len() as u64)
-        .map_err(|e| storage("密钥文件写不进去", e))?;
-    if !good(&n, &wanted) {
-        let _ = store.delete_snapshot(&n);
-        return Err(KeyError::Other(
-            "密钥文件写进去之后读回来不对，没有用它".into(),
-        ));
-    }
-    let clean = drop_older(Some(&n));
-    record(seq, Some(if clean { master_id } else { KeyId::PLAIN }))?;
-    Ok(seq)
+    record(wanted.seq, Some((master_id, clean)))?;
+    Ok(())
 }
 
-/// 各把主密钥还被哪些存储位置的密钥文件用着（[`bring_up_to_date`] 记下的）。
+/// 密钥还不是 `current` 锁着的存储位置：上面的密钥文件不是（或者没有），或者元数据库里有一把不是。
 pub(crate) fn locations_behind(
     c: &rusqlite::Connection,
     current: KeyId,
 ) -> Result<Vec<LocationId>, DataError> {
     let mut st = c.prepare(
         "SELECT location_id FROM location l
-         WHERE EXISTS (SELECT 1 FROM data_key d WHERE d.location_id = l.location_id)
-           AND key_file_master IS NOT ?1
+         WHERE EXISTS (SELECT 1 FROM data_key d WHERE d.location_id = l.location_id
+                         AND (l.key_file_master IS NOT ?1 OR d.locked_by <> ?1))
          ORDER BY created_at, name",
     )?;
     let rows = st.query_map([current.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;

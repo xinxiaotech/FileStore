@@ -84,7 +84,7 @@ pub struct Keys {
     turns: Mutex<BTreeSet<LocationId>>,
 }
 
-/// 占着一个存储位置的密钥：启用、停用、换、销毁它的数据密钥，写它的密钥文件，同时只做一件。
+/// 占着一个存储位置的密钥：启用、停用、换它的数据密钥，写它的密钥文件，同时只做一件。
 pub(crate) struct Turn<'a>(&'a Keys, LocationId);
 
 impl Drop for Turn<'_> {
@@ -115,6 +115,8 @@ pub(crate) struct LockedKey {
     pub created_at_ms: u64,
     pub locked_by: KeyId,
     pub sealed: Vec<u8>,
+    /// 怀疑主密钥泄露时已经有的：换掉了，只用来打开以前的。
+    pub leaked: bool,
 }
 
 /// 锁着的是什么。
@@ -163,6 +165,7 @@ impl LockedKey {
             created_at_ms,
             locked_by: master.0,
             sealed: master.1.seal(&context, &secret.0),
+            leaked: false,
         }
     }
 
@@ -219,10 +222,11 @@ fn locked_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<LockedKey> {
         created_at_ms: r.get::<_, i64>(at + 2)? as u64,
         locked_by: key_at(r, at + 3)?,
         sealed: r.get(at + 4)?,
+        leaked: r.get(at + 5)?,
     })
 }
 
-const LOCKED: &str = "key_id, algorithm, created_at, locked_by, locked";
+const LOCKED: &str = "key_id, algorithm, created_at, locked_by, locked, leaked";
 
 /// 当前的主密钥的编号，和开始用它的时间；还没有用过加密时没有。
 pub(crate) fn current(c: &Connection) -> Result<Option<(KeyId, u64)>, DataError> {
@@ -263,15 +267,16 @@ pub(crate) fn put_data_key(
     k: &LockedKey,
 ) -> Result<(), DataError> {
     c.execute(
-        "INSERT OR REPLACE INTO data_key(key_id, location_id, algorithm, created_at, locked_by, locked)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO data_key(key_id, location_id, algorithm, created_at, locked_by, locked, leaked)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             k.id.0.as_slice(),
             loc.0.as_slice(),
             k.algorithm,
             k.created_at_ms as i64,
             k.locked_by.0.as_slice(),
-            k.sealed
+            k.sealed,
+            k.leaked
         ],
     )?;
     Ok(())
@@ -279,14 +284,15 @@ pub(crate) fn put_data_key(
 
 pub(crate) fn put_old_master(c: &Connection, k: &LockedKey) -> Result<(), DataError> {
     c.execute(
-        "INSERT OR REPLACE INTO master_key(key_id, algorithm, created_at, locked_by, locked)
-         VALUES(?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO master_key(key_id, algorithm, created_at, locked_by, locked, leaked)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             k.id.0.as_slice(),
             k.algorithm,
             k.created_at_ms as i64,
             k.locked_by.0.as_slice(),
-            k.sealed
+            k.sealed,
+            k.leaked
         ],
     )?;
     Ok(())
@@ -315,9 +321,13 @@ pub(crate) fn write_key(c: &Connection, loc: LocationId) -> Result<KeyId, DataEr
     )
 }
 
-/// 有没有哪个存储位置启用了加密（或者还有加密的内容没有转换完）：快照因此要加密。
+/// 有没有哪个存储位置启用了加密：快照因此要加密。看存储位置，不看有没有密钥：停用之后密钥还留着。
 pub(crate) fn in_use(c: &Connection) -> Result<bool, DataError> {
-    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM data_key)", [], |r| r.get(0))?)
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM location WHERE key_id<>?1)",
+        [KeyId::PLAIN.0.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 impl Meta {
@@ -414,7 +424,7 @@ impl Meta {
         Ok(data.entry(locked.id).or_insert(key).clone())
     }
 
-    /// 从内存里去掉一把数据密钥：它已经从元数据库里销毁了。
+    /// 从内存里去掉一把数据密钥：刚做出来，没有存好。
     pub(crate) fn forget_data_key(&self, id: KeyId) {
         self.keys.data.write().unwrap().remove(&id);
     }
@@ -491,13 +501,13 @@ pub fn master_status(meta: &Meta) -> Result<MasterStatus, KeyError> {
             info,
         )
     });
-    // 销毁了的、另做一把时跳过去的，还存在这台机器上也不是等着换上的。
-    let mut not_next = crate::encryption::destroyed_masters(meta)?;
-    not_next.extend(passed_over(meta)?);
-    let pending = stored
+    // 新做的总放在最后、导入的放在最前：排在当前的前面的是以前用过的、另做一把时跳过去的，不会又换上。
+    let after = current
+        .as_ref()
+        .and_then(|c| stored.iter().position(|m| m.id == c.id));
+    let pending = stored[after.map_or(0, |at| at + 1)..]
         .iter()
-        .rev()
-        .find(|m| !known.contains(&m.id) && !not_next.contains(&m.id))
+        .rfind(|m| !known.contains(&m.id))
         .map(info);
     let have: BTreeSet<KeyId> = stored.iter().map(|m| m.id).collect();
     let mut wanted: BTreeSet<KeyId> = meta.wanted_masters().into_iter().collect();
@@ -525,14 +535,6 @@ fn known_masters(c: &mut Connection) -> Result<(Option<(KeyId, u64)>, BTreeSet<K
     Ok((current(c)?, known))
 }
 
-/// 确认过备份、没有换上，后来又另做了一把的主密钥（编号），记在 `param` 里。
-const PASSED_OVER_KEY: &str = "passed_over_masters";
-
-fn passed_over(meta: &Meta) -> Result<BTreeSet<KeyId>, DataError> {
-    let ids = meta.get_param(PASSED_OVER_KEY)?.unwrap_or_default();
-    Ok(ids.split_whitespace().filter_map(KeyId::parse).collect())
-}
-
 /// 准备一把新的主密钥：存进本机配置、落盘，还没有用它锁任何东西。已经有一把没有用上的，沿用那一把；
 /// `fresh` 时总是另做一把（怀疑泄露了，那一把可能也被看到过）。没有用上的那把，备份没有确认过的丢掉；确认
 /// 过的留在这台机器上，只是不再等着换上：元数据库是恢复出来的旧的时，它可能正锁着存储位置上的东西。
@@ -550,12 +552,6 @@ pub fn prepare_master(meta: &Meta, fresh: bool) -> Result<KeyId, KeyError> {
     }
     let secret = Secret::random();
     let id = secret.master_id();
-    if let Some(p) = status.pending.as_ref().filter(|p| p.confirmed) {
-        let mut ids = passed_over(meta)?;
-        ids.insert(p.id);
-        let ids: Vec<String> = ids.iter().map(KeyId::to_string).collect();
-        meta.put_param(PASSED_OVER_KEY, Some(&ids.join(" ")))?;
-    }
     meta.change_stored_masters(|keys| {
         if let Some(p) = status.pending.as_ref().filter(|p| !p.confirmed) {
             keys.retain(|k| k.id != p.id);
@@ -648,12 +644,16 @@ pub(crate) fn add_master(meta: &Meta, secret: Secret) -> Result<(), KeyError> {
     let id = secret.master_id();
     meta.change_stored_masters(|keys| match keys.iter_mut().find(|k| k.id == id) {
         Some(k) => k.confirmed = true,
-        None => keys.push(StoredMaster {
-            id,
-            secret,
-            created_at_ms: now_ms(),
-            confirmed: true,
-        }),
+        // 放在最前：导入的不是等着换上的（见 [`master_status`]）。
+        None => keys.insert(
+            0,
+            StoredMaster {
+                id,
+                secret,
+                created_at_ms: now_ms(),
+                confirmed: true,
+            },
+        ),
     })?;
     // 以前打不开的，现在也许能打开了。
     meta.keys.wanted.lock().unwrap().remove(&id);

@@ -9,10 +9,10 @@ use crate::encryption::{self, StillOld};
 use crate::keys::{self, KeyId, Secret};
 use crate::snapshot::{self, Unlock};
 
-type Files = Vec<(BlobId, Vec<u8>)>;
+pub(super) type Files = Vec<(BlobId, Vec<u8>)>;
 
 /// 把 `from` 整个拷成 `to`（原来有的先去掉）。
-fn copy_dir(from: &Path, to: &Path) {
+pub(super) fn copy_dir(from: &Path, to: &Path) {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -26,7 +26,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// 用备份 `from` 换掉现在的元数据库，像用户恢复那样。
-fn restore_db(w: &mut World, from: &Path) {
+pub(super) fn restore_db(w: &mut World, from: &Path) {
     w.stop();
     for s in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{s}", w.db().display()));
@@ -47,7 +47,7 @@ fn keys_in_use(w: &World, name: &str) -> BTreeSet<KeyId> {
 }
 
 /// 实际用着的密钥，元数据库里都打得开。
-fn assert_no_key_is_gone(w: &World, name: &str, what: &str) {
+pub(super) fn assert_no_key_is_gone(w: &World, name: &str, what: &str) {
     let loc = w.status(name).id;
     for k in keys_in_use(w, name) {
         let r = w.r().meta.data_key(loc, k);
@@ -55,7 +55,7 @@ fn assert_no_key_is_gone(w: &World, name: &str, what: &str) {
     }
 }
 
-fn settle(w: &World) {
+pub(super) fn settle(w: &World) {
     encryption::upkeep(&w.r().layer);
     // 恢复保护期间不重写。
     let _ = w.r().layer.rewrite_copies_with(&mut |_, _| true);
@@ -66,7 +66,7 @@ fn settle(w: &World) {
 }
 
 /// 一个存储位置的一生，每一步之后停下来都是一个阶段。
-const STAGES: [&str; 11] = [
+const STAGES: [&str; 13] = [
     "没有加密",
     "启用了，旧的没有重写",
     "都加密了",
@@ -78,6 +78,8 @@ const STAGES: [&str; 11] = [
     "又启用了，重写过",
     "平常地换了主密钥",
     "怀疑泄露，换完了",
+    "换过主密钥之后停用了，没有重写",
+    "都换成不加密的了，又做了快照",
 ];
 
 fn step(w: &World, stage: usize) {
@@ -90,8 +92,8 @@ fn step(w: &World, stage: usize) {
         0 => {}
         1 => drop(encryption::set_encrypted(l, "a", true).unwrap()),
         3 | 4 => encryption::change_data_key(l, "a").unwrap(),
-        2 | 5 | 7 => settle(w),
-        6 => drop(encryption::set_encrypted(l, "a", false).unwrap()),
+        2 | 5 | 7 | 12 => settle(w),
+        6 | 11 => drop(encryption::set_encrypted(l, "a", false).unwrap()),
         8 => {
             encryption::set_encrypted(l, "a", true).unwrap();
             settle(w);
@@ -131,8 +133,8 @@ fn an_older_database_on_a_new_machine_whose_location_comes_back_later_never_cost
     from_every_stage(true, true);
 }
 
-/// 恢复任何一个阶段的旧元数据库，存储位置停在之后的任何一个阶段：在线、离线过，本机有密钥、换了机器只有
-/// 现在的主密钥。以前读得到的都读得到，还用着的密钥一把也没有销毁，检查不说丢了什么。
+/// 元数据库和存储位置各停在任何一个阶段，哪一边旧都有：在线、离线过，本机有密钥、换了机器只有
+/// 现在的主密钥。两边那时都有的都读得到，密钥一把也不少，检查不说丢了什么。
 fn from_every_stage(absent: bool, fresh: bool) {
     let mut w = World::new(1);
     w.master();
@@ -158,8 +160,10 @@ fn from_every_stage(absent: bool, fresh: bool) {
     }
     let away = w.dir.path().join("away");
     for older in 0..STAGES.len() {
-        for now in older..STAGES.len() {
-            {
+        for now in 0..STAGES.len() {
+            // 盘是旧的：不靠恢复保护，也就没有“先离线、解除”这一种。
+            let disk_older = now < older;
+            if !(disk_older && absent) {
                 let what = format!(
                     "元数据库是“{}”的，盘是“{}”的，{}，{}",
                     STAGES[older],
@@ -172,14 +176,18 @@ fn from_every_stage(absent: bool, fresh: bool) {
                     }
                 );
                 let from = at(&w, older, "db");
-                restore_db(&mut w, &from);
+                match disk_older {
+                    true => super::kept_keys::swap_db(&mut w, &from),
+                    false => restore_db(&mut w, &from),
+                }
+                let last = now.max(older);
                 copy_dir(&at(&w, now, "a"), &w.location_dir("a"));
-                copy_dir(&at(&w, now, "config"), &w.config);
+                copy_dir(&at(&w, last, "config"), &w.config);
                 if fresh {
                     std::fs::remove_dir_all(&w.config).unwrap();
                 }
-                // 那时的元数据库知道的文件；之后写的它本来就不知道。
-                let known: Files = all[..counts[older]].to_vec();
+                // 元数据库知道、盘上也有的文件。
+                let known: Files = all[..counts[older.min(now)]].to_vec();
                 if absent {
                     std::fs::rename(w.location_dir("a"), &away).unwrap();
                     w.start();
@@ -190,16 +198,26 @@ fn from_every_stage(absent: bool, fresh: bool) {
                     std::fs::rename(&away, w.location_dir("a")).unwrap();
                 }
                 w.start();
+                // 停用了的不用主密钥也接得上，里面还有加密的副本：主密钥没有的话说得出来。
+                let absent_master = |w: &World| {
+                    !w.r().problems.is_empty()
+                        || !keys::master_status(&w.r().meta).unwrap().wanted.is_empty()
+                };
                 if fresh
-                    && let Some(m) = &masters[now]
-                    && !w.r().problems.is_empty()
+                    && let Some(m) = &masters[last]
+                    && absent_master(&w)
                 {
                     keys::import_master(&w.r().meta, &keys::text(m)).unwrap();
                     w.start();
                 }
                 assert!(w.r().problems.is_empty(), "{what}：{:?}", w.r().problems);
                 w.assert_reads(&known);
-                // 查过之前：什么都做一遍，什么也没有销毁。
+                assert_eq!(
+                    w.status("a").unchecked,
+                    now != older || !disk_older,
+                    "{what}"
+                );
+                // 查过之前：什么都做一遍，什么也不删。
                 let before = w.object_files("a");
                 settle(&w);
                 w.assert_reads(&known);
@@ -213,6 +231,17 @@ fn from_every_stage(absent: bool, fresh: bool) {
                 w.assert_reads(&known);
                 // 查过之后：收拾干净，照样读得到，只靠现在的主密钥也打得开。
                 let r = w.r().layer.check().unwrap();
+                if disk_older {
+                    // 之后写的不在盘上，是真的没有了；两边都有的一份也没有丢。
+                    settle(&w);
+                    settle(&w);
+                    w.assert_reads(&known);
+                    assert_no_key_is_gone(&w, "a", &what);
+                    w.start();
+                    assert!(w.r().problems.is_empty(), "{what}：{:?}", w.r().problems);
+                    w.assert_reads(&known);
+                    continue;
+                }
                 assert!(
                     r.missing.is_empty()
                         && r.corrupt.is_empty()
@@ -242,7 +271,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
     }
 }
 
-fn key_files(w: &World, name: &str) -> Vec<std::path::PathBuf> {
+pub(super) fn key_files(w: &World, name: &str) -> Vec<std::path::PathBuf> {
     let all = files(&w.location_dir(name));
     let is_key = |p: &std::path::PathBuf| {
         let n = p.file_name().unwrap().to_string_lossy();
@@ -362,7 +391,6 @@ fn a_location_put_back_to_an_older_state_gets_the_present_keys_before_it_is_writ
     copy_dir(&w.location_dir("a"), &image);
     w.start();
     encryption::change_data_key(&w.r().layer, "a").unwrap();
-    // 有没有重写过：旧的密钥还在，或者已经销毁了。
     settle(&w);
     w.stop();
     copy_dir(&image, &w.location_dir("a"));
@@ -448,14 +476,14 @@ fn preparing_a_fresh_master_key_never_drops_one_whose_backup_was_confirmed() {
     w.assert_reads(&all);
 }
 
-fn change(w: &World, leaked: bool) -> Secret {
+pub(super) fn change(w: &World, leaked: bool) -> Secret {
     let id = keys::prepare_master(&w.r().meta, leaked).unwrap();
     let s = confirm(&w.r().meta, id);
     encryption::change_master(&w.r().layer, leaked).unwrap();
     s
 }
 
-fn take(w: &World) -> snapshot::SnapshotReport {
+pub(super) fn take(w: &World) -> snapshot::SnapshotReport {
     snapshot::take(&w.r().layer, &mut |_, _| true).unwrap()
 }
 
@@ -497,9 +525,10 @@ fn the_old_master_key_is_needed_until_snapshots_and_manual_backups_are_replaced(
     assert_eq!(snapshot::due_at(&w.r().layer).unwrap(), Some(0));
     take(&w);
     assert!(need(&w).locations.is_empty());
+    // 又做了一份新的：旧的那份照样只有旧的打得开。
     let y = w.dir.path().join("y.backup");
     snapshot::backup(&w.r().meta, &y, false).unwrap();
-    assert!(need(&w).is_none());
+    assert_eq!(need(&w).backups.unwrap().count, 1);
 }
 
 /// 正在放快照时说了主密钥泄露：用旧主密钥锁着的那份不算换掉了。
@@ -657,9 +686,9 @@ fn a_prepared_master_key_that_was_passed_over_is_never_offered_again() {
     assert_eq!((s.current.unwrap().id, s.pending), (fresh, None));
 }
 
-/// 已经销毁的主密钥又从备份导入：不会成为当前的，收尾时又从这台机器上去掉。
+/// 泄露了、换掉的主密钥又从备份导入：不会又成为当前的；它和它锁过的都由新的锁着。
 #[test]
-fn a_destroyed_master_key_that_is_imported_again_does_not_become_current() {
+fn a_leaked_master_key_that_is_imported_again_does_not_become_current() {
     let mut w = World::new(1);
     let old = w.master();
     w.add("a", true);
@@ -683,22 +712,17 @@ fn a_destroyed_master_key_that_is_imported_again_does_not_become_current() {
     settle(&w);
     let s = keys::master_status(&w.r().meta).unwrap();
     assert_eq!((s.current.unwrap().id, s.pending), (new.master_id(), None));
-    let here = w.r().meta.stored_masters().unwrap();
-    assert_eq!(
-        here.iter().map(|m| m.id).collect::<Vec<_>>(),
-        [new.master_id()]
-    );
     let id = old.master_id().to_string();
-    assert!(key_files(&w, "a").iter().all(|f| {
-        // 编号记着，锁着的密钥不在。
+    for f in key_files(&w, "a") {
         let t = std::fs::read_to_string(f).unwrap();
-        !t.contains(&format!("\"id\":\"{id}\""))
-    }));
+        assert!(t.contains(&format!("\"id\":\"{id}\"")));
+        assert!(!t.contains(&format!("\"locked_by\":\"{id}\"")));
+    }
 }
 
-/// 存储位置移除之后才存下的密钥会收拾掉；序号大得离谱的名字不当作密钥文件。
+/// 移除了的存储位置的密钥留着，不让快照一直加密；序号大得离谱的名字不当作密钥文件。
 #[test]
-fn leftovers_do_not_keep_encryption_on_or_break_the_numbering() {
+fn the_keys_of_a_removed_location_stay_and_do_not_keep_encryption_on() {
     let mut w = World::new(1);
     w.master();
     let loc = w.add("a", true);
@@ -711,24 +735,21 @@ fn leftovers_do_not_keep_encryption_on_or_break_the_numbering() {
         std::fs::write(beside, b"x").unwrap();
     }
     encryption::change_data_key(&w.r().layer, "a").unwrap();
-    meta.with(|c| {
-        c.execute(
-            "INSERT INTO data_key SELECT randomblob(16), randomblob(16), algorithm, created_at,
-                    locked_by, locked FROM data_key LIMIT 1",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    encryption::upkeep(&w.r().layer);
+    crate::locations::remove(meta, "a", true).unwrap();
     let left: i64 = meta
         .with(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(*) FROM data_key WHERE location_id<>?1",
+                "SELECT COUNT(*) FROM data_key WHERE location_id=?1",
                 [loc.0.as_slice()],
                 |r| r.get(0),
             )?)
         })
         .unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left, 2);
+    assert!(!encryption::status(meta).unwrap().snapshots_encrypted);
+    w.add("b", false);
+    change(&w, true);
+    settle(&w);
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert_eq!(s.leak, None, "{s:?}");
 }

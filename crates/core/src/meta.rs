@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -86,14 +86,16 @@ CREATE TABLE IF NOT EXISTS location(
     key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
     key_file_seq INTEGER NOT NULL DEFAULT 0,
     key_file_master BLOB,
-    settled_key BLOB
+    settled_key BLOB,
+    key_file_stale INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS master_key(
     key_id BLOB PRIMARY KEY,
     algorithm TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     locked_by BLOB,
-    locked BLOB
+    locked BLOB,
+    leaked INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS data_key(
     key_id BLOB PRIMARY KEY,
@@ -101,7 +103,8 @@ CREATE TABLE IF NOT EXISTS data_key(
     algorithm TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     locked_by BLOB NOT NULL,
-    locked BLOB NOT NULL
+    locked BLOB NOT NULL,
+    leaked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS data_key_by_location ON data_key(location_id);
 CREATE TABLE IF NOT EXISTS inode(
@@ -415,6 +418,20 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
                      FROM gc_queue_before_24 g;
                  DROP TABLE gc_queue_before_24;"
             ))?;
+        }
+    }
+    // 版本 25：密钥记下是不是怀疑泄露时已经有的（`leaked`），存储位置记下密钥文件要不要重新写；版本 24 刚有时待删除表还没有文件的大小，
+    // 那时升级的补上。
+    if (1..25).contains(&from) {
+        for (table, column, kind) in [
+            ("gc_queue", "file_size", "INTEGER"),
+            ("location", "key_file_stale", "INTEGER NOT NULL DEFAULT 0"),
+            ("data_key", "leaked", "INTEGER NOT NULL DEFAULT 0"),
+            ("master_key", "leaked", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if has_table(&tx, table)? && !has_column(&tx, table, column)? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+            }
         }
     }
     // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
@@ -1871,6 +1888,37 @@ mod version_tests {
             })
             .unwrap();
         assert_eq!(row, (9, 5, "zstd".into(), 0));
+    }
+
+    /// 版本 24 刚有时建的库没有文件大小一列，密钥也没有泄露没有的记号：补上，记录都在。
+    #[test]
+    fn an_early_version_24_database_gets_the_columns_it_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        drop(Meta::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE gc_queue DROP COLUMN file_size;
+                 ALTER TABLE location DROP COLUMN key_file_stale;
+                 ALTER TABLE data_key DROP COLUMN leaked;
+                 ALTER TABLE master_key DROP COLUMN leaked;
+                 INSERT INTO gc_queue(object_id, location_id, due_at) VALUES(x'01', x'02', 5);
+                 INSERT INTO data_key VALUES(x'01', x'02', 'x', 1, x'03', x'04');
+                 PRAGMA user_version=24;",
+            )
+            .unwrap();
+        let m = Meta::open(&path).unwrap();
+        let row: (Option<i64>, bool) = m
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT g.file_size, d.leaked FROM gc_queue g, data_key d",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(row, (None, false));
     }
 
     /// 版本 24：已有的副本、待删除的记录、存储位置都是没有加密的；待删除表换了主键，记录一条不少，同一个

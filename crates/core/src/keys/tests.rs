@@ -142,3 +142,33 @@ fn a_key_record_that_was_changed_is_reported_as_damaged_not_as_a_missing_key() {
     meta.with(|c| put_data_key(c, loc, &k)).unwrap();
     assert!(matches!(meta.data_key(loc, id), Err(KeyError::Damaged(_))));
 }
+
+/// 各到了上限，合起来也写得进、读得回一个密钥文件。
+#[test]
+fn a_key_file_holds_as_many_keys_as_may_be_made() {
+    let (m, d) = (Secret::random(), Secret::random());
+    let loc = LocationId([1; 16]);
+    let one = |holds| LockedKey {
+        leaked: true,
+        ..LockedKey::lock(
+            [2; 16],
+            holds,
+            (KeyId([9; 16]), &d, u64::MAX),
+            (m.master_id(), &m),
+        )
+    };
+    let file = file::KeyFile {
+        fs: [2; 16],
+        location: loc,
+        seq: 1 << 53,
+        master: m.master_id(),
+        write_key: KeyId([9; 16]),
+        settled: true,
+        data_keys: vec![one(Holds::Data(loc)); file::MAX_KEYS],
+        old_masters: vec![one(Holds::Master); file::MAX_KEYS],
+    };
+    let bytes = file.encode(&m);
+    assert!(bytes.len() <= file::MAX_SIZE, "{}", bytes.len());
+    let (back, proof) = file::KeyFile::decode(&bytes).unwrap();
+    assert!(back == file && proof.holds(&m));
+}

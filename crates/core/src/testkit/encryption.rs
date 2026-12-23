@@ -358,7 +358,7 @@ fn turning_on_and_off_rewrites_what_is_there_while_everything_stays_readable() {
     w.assert_one_file_per_copy("a");
     w.assert_check_is_clean();
 
-    // 换数据密钥：旧的那把用完之后销毁。
+    // 换数据密钥：旧的那把一直留着，不再用来写。
     encryption::change_data_key(&w.r().layer, "a").unwrap();
     let count = |w: &World| -> i64 {
         w.r()
@@ -371,23 +371,24 @@ fn turning_on_and_off_rewrites_what_is_there_while_everything_stays_readable() {
     all.push(w.write(10, 5000));
     w.rewrite();
     encryption::upkeep(&w.r().layer);
-    assert_eq!(count(&w), 2, "旧的文件还等着回收，它的密钥还在");
     w.assert_reads(&all);
     w.reclaim();
     assert!(encryption::upkeep(&w.r().layer).is_empty());
-    assert_eq!(count(&w), 1);
+    assert_eq!(count(&w), 2);
+    let files_there = files(&w.location_dir("a").join("metadata"));
+    assert_eq!(files_there.len(), 1, "换过之后只留最新的密钥文件");
     w.start();
     w.assert_reads(&all);
 
-    // 停用：换回不加密的，密钥和密钥文件都没有了。
+    // 停用：换回不加密的，密钥和密钥文件留着。
     assert!(encryption::set_encrypted(&w.r().layer, "a", false).unwrap());
     all.push(w.write(11, 5000));
     w.assert_reads(&all);
     w.rewrite();
     w.reclaim();
     encryption::upkeep(&w.r().layer);
-    assert_eq!(count(&w), 0);
-    assert!(files(&w.location_dir("a").join("metadata")).is_empty());
+    assert_eq!(count(&w), 2);
+    assert_eq!(files(&w.location_dir("a").join("metadata")).len(), 1);
     w.start();
     w.assert_reads(&all);
     w.assert_check_is_clean();
@@ -601,7 +602,7 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     assert_eq!(w.status("b").behind, [StillOld::Keys]);
     assert!(w.status("a").behind.is_empty());
     w.assert_reads(&all);
-    // 旧的还留在这台机器上，直到 b 更新。
+    // 旧的还留在这台机器上，新的在后面。
     let here = |w: &World| -> BTreeSet<KeyId> {
         let stored = w.r().meta.stored_masters().unwrap();
         stored.iter().map(|m| m.id).collect()
@@ -615,7 +616,6 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
     assert!(encryption::upkeep(&w.r().layer).is_empty());
     assert!(w.status("b").behind.is_empty());
-    assert_eq!(here(&w), BTreeSet::from([next]));
     // 只有新的那把，换一台机器也都打得开。
     w.stop();
     std::fs::remove_dir_all(&w.config).unwrap();
@@ -815,7 +815,7 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     w.assert_reads(&all);
 }
 
-/// 主密钥可能泄露了：全部换掉，旧的主密钥之后什么也打不开；离线的上线之后接着换完。
+/// 主密钥可能泄露了：全部换掉，旧的主密钥之后打不开留在存储位置上的任何东西；离线的上线之后接着换完。
 #[test]
 fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     let mut w = World::new(2);
@@ -860,10 +860,8 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     w.start();
     w.assert_reads(&all);
     w.assert_check_is_clean();
-    let stored = w.r().meta.stored_masters().unwrap();
-    assert_eq!(stored.iter().map(|m| m.id).collect::<Vec<_>>(), [next]);
-    // 旧的编号在哪里都没有了，也没有一份快照能用它打开。
-    let old = format!("\"id\":\"{}\"", leaked.master_id());
+    // 哪里都没有它锁着的东西了，也没有一份快照能用它打开。
+    let old = format!("\"locked_by\":\"{}\"", leaked.master_id());
     for at in ["a", "b", "c"] {
         assert!(!found_in(&w.location_dir(at), old.as_bytes()), "{at}");
         let from = sources(&[w.location_dir(at)]);
@@ -878,10 +876,10 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     }
 }
 
-/// 怀疑泄露之后换主密钥，停在任何一步：什么都读得到，重新启动之后接着换完，旧的不留下。
+/// 怀疑泄露之后换主密钥，停在任何一步：什么都读得到，重新启动之后接着换完，没有旧的锁着的。
 #[test]
 fn a_crash_between_any_two_steps_of_changing_a_leaked_master_key_loses_nothing() {
-    for at in 1..=5u8 {
+    for at in 1..=3u8 {
         let mut w = World::new(2);
         let leaked = w.master();
         w.add("a", true);
@@ -923,7 +921,7 @@ fn a_crash_between_any_two_steps_of_changing_a_leaked_master_key_loses_nothing()
             s.locations.iter().all(|l| l.behind.is_empty() && !l.leaked),
             "{at}"
         );
-        let old = format!("\"id\":\"{}\"", leaked.master_id());
+        let old = format!("\"locked_by\":\"{}\"", leaked.master_id());
         for name in ["a", "b"] {
             assert!(!found_in(&w.location_dir(name), old.as_bytes()), "{at}");
         }
