@@ -17,7 +17,7 @@ use super::multi_location::{
 };
 use crate::clock::{Clock, Timestamp};
 use crate::confirm_window;
-use crate::data::{BlobId, DropWaiting};
+use crate::data::{BlobId, CHANGED, DataError, DropWaiting};
 use crate::placement::{DesiredState, Policy};
 use crate::recovery::Origin;
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -322,9 +322,12 @@ impl Attack {
                     surplus: true,
                     confirm: w.batch.confirm(true, true),
                 };
-                // 这期间变了就不做。
-                m.layer.drop_waiting_with(&what, &mut |_, _| true).ok()?;
-                Some(*loc)
+                match m.layer.drop_waiting_with(&what, &mut |_, _| true) {
+                    Ok(_) => Some(*loc),
+                    // 这期间变了，什么都没有做。别的错误可能已经删了一些，不能当作没有做过。
+                    Err(DataError::Invalid(e)) if e == CHANGED => None,
+                    Err(e) => panic!("不等 {loc:?} 上线，删的时候出错：{e}"),
+                }
             });
             dropping.join().unwrap().into_iter().collect()
         })
