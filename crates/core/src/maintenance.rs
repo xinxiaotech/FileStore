@@ -326,6 +326,7 @@ impl Maintainer {
                     // 给读过的缓存副本续期；写回核对时间。
                     layer.flush_touches();
                     layer.flush_verified();
+                    layer.release_idle_memory();
                     let hit: Vec<LocationId> = view
                         .locations()
                         .into_iter()

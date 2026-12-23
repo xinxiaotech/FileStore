@@ -90,11 +90,12 @@ impl DataLayer {
         self.options.lease
     }
 
-    /// 把一个 blob 的各份副本从系统的缓存里去掉（见 [`crate::storage::ObjectStore::drop_cache`]）；
+    /// 把一个 blob 的内容从内存缓存里、各份副本从系统的缓存里去掉（见 [`crate::storage::ObjectStore::drop_cache`]）；
     /// 有一份做不到就返回假。
     pub(crate) fn drop_blob_cache(&self, id: super::BlobId) -> Result<bool, DataError> {
         let mut all = true;
         for (object, replicas) in self.blob_replicas(id, true)? {
+            self.memory.forget(object);
             for r in replicas {
                 all &= self
                     .store(r.loc)
