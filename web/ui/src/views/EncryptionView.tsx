@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { dateTime, size } from '../format'
-import { canEncrypt, leftText, STILL_OLD_LABEL, type EncryptionInfo, type ExportedKey, type LocationEncryption, type TypedGroup } from '../model/encryption'
+import { canEncrypt, leftText, lostText, STILL_OLD_LABEL, type EncryptionInfo, type ExportedKey, type LocationEncryption, type LostKeys, type TypedGroup } from '../model/encryption'
 import { Bar, Card, Chip, Dialog, Field, Kv, Note, PageHead } from './parts'
 
 export interface EncryptionViewProps {
@@ -10,6 +10,8 @@ export interface EncryptionViewProps {
   onImport: () => void
   /** 换主密钥；leaked：旧的可能泄露了。 */
   onChange: (leaked: boolean) => void
+  /** 主密钥和备份都找不回来了，换新的重新开始。 */
+  onStartOver: () => void
   /** 启用或停用一个存储位置的加密。 */
   onSwitch: (l: LocationEncryption) => void
   /** 看一个存储位置的详情。 */
@@ -52,7 +54,7 @@ export function EncryptionView(p: EncryptionViewProps) {
   )
 }
 
-function MasterKeyCard({ data: d, onBackup, onImport, onChange }: EncryptionViewProps) {
+function MasterKeyCard({ data: d, onBackup, onImport, onChange, onStartOver }: EncryptionViewProps) {
   const { current, pending } = d
   if (d.problem) {
     return (
@@ -84,16 +86,22 @@ function MasterKeyCard({ data: d, onBackup, onImport, onChange }: EncryptionView
         <div className="stack" style={{ gap: 12 }}>
           <Note kind="bad"><b>加密的存储位置现在打不开。</b>要导入编号 <span className="mono">{current.shortId}</span> 的主密钥。数据没有坏，导入之后就能用。</Note>
           <div className="row"><button type="button" className="btn primary" onClick={onImport}>导入主密钥</button></div>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <span className="muted">备份也找不回来了：</span>
+            <button type="button" className="btn danger" onClick={onStartOver}>用新的主密钥重新开始</button>
+          </div>
         </div>
       </Card>
     )
   }
   return (
-    <Card title="主密钥" right={<Chip kind="ok">已备份</Chip>}>
+    <Card title="主密钥" right={current.confirmed ? <Chip kind="ok">已备份</Chip> : <Chip kind="warn">没有备份过</Chip>}>
       <div className="stack" style={{ gap: 12 }}>
+        {!current.confirmed && <Note kind="warn">还没有确认过它的备份：这台机器坏了，就打不开加密的内容。现在就备份。</Note>}
         <Kv label={90} rows={[['编号', <span className="mono" key="i">{current.shortId}</span>], ['创建于', dateTime(current.createdAt)]]} />
         {pending && !d.leak && <Note kind="info">准备好了一把新的（编号 <span className="mono">{pending.shortId}</span>），{pending.confirmed ? '也备份好了，还没有换上。' : '还没有备份，没有换上。'}点“换主密钥”接着做。</Note>}
-        {d.wanted.length > 0 && (
+        {d.lost && <Note kind="warn">{lostText(d.lost)}</Note>}
+        {d.wanted.length > 0 && !d.lost && (
           <Note kind="warn">有的内容还要另一把主密钥（编号 {d.wanted.join('、')}）才打得开，把它也导入。</Note>
         )}
         {d.oldBackups && (
@@ -102,7 +110,7 @@ function MasterKeyCard({ data: d, onBackup, onImport, onChange }: EncryptionView
           </Note>
         )}
         <div className="row">
-          <button type="button" className="btn" onClick={onBackup}>再备份一次</button>
+          <button type="button" className={current.confirmed ? 'btn' : 'btn primary'} onClick={onBackup}>{current.confirmed ? '再备份一次' : '备份主密钥'}</button>
           <button type="button" className="btn" onClick={() => onChange(false)}>换主密钥</button>
           <button type="button" className="btn" onClick={onImport}>导入主密钥</button>
         </div>
@@ -325,7 +333,7 @@ export function ChangeMasterKeyDialog(p: { leaked: boolean; offline: string[]; b
     ? [
         '换一把新的主密钥，重新备份。',
         '已经加密的数据在后台全部重写一遍，数据多时要很久，网盘上会占流量。期间照常读写。',
-        '旧的元数据库快照换成新的。都做完之后，旧主密钥打不开留在存储位置上的任何东西。',
+        '旧的元数据库快照换成新的。都做完之后，程序放在存储位置上的，旧主密钥都打不开了。',
       ]
     : ['换一把新的主密钥，重新备份。', '数据不用重写，马上就好。']
   return (
@@ -339,6 +347,32 @@ export function ChangeMasterKeyDialog(p: { leaked: boolean; offline: string[]; b
       {!p.leaked && <Note kind="info">怀疑旧的被人看到过，不要用这个，用“主密钥可能泄露了”：这里换了之后，旧的仍然打得开别人拷走的盘。</Note>}
       {p.offline.length > 0 && <Note kind="warn">{p.offline.join('、')} 现在离线，上线之后才更新。</Note>}
       <Note kind="info">旧主密钥的备份先别扔：换了之后，这一页写明还有什么要用它打开。</Note>
+      <Failed error={p.error} />
+    </Dialog>
+  )
+}
+
+/** 主密钥和备份都找不回来了，换新的重新开始之前的说明；lost：因此读不出来的，没有时是 null。 */
+export function StartOverDialog(p: { lost: LostKeys | null; busy?: boolean; error?: string; onCancel: () => void; onNext: () => void }) {
+  return (
+    <Dialog
+      title="用新的主密钥重新开始"
+      foot={<>{cancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={p.busy} onClick={p.onNext}>下一步：备份新的主密钥</button></>}
+    >
+      <Note kind="bad"><b>先再找一找旧主密钥的备份。</b>抄下的纸、存成的文件都行，找到了导入就能用，不用重新开始。</Note>
+      {p.lost ? (
+        <>
+          <span>重新开始之后，下面这些仍然读不出来：</span>
+          <ul style={{ margin: 0, paddingLeft: 20 }}>
+            {p.lost.locations.map((l) => <li key={l.name}>{`${l.name} 上 ${l.count.toLocaleString()} 份副本（${size(l.bytes)}）`}</li>)}
+            {p.lost.backups && <li>{`手动做的加密备份 ${p.lost.backups.count} 份，最近的是 `}<span className="mono" style={{ overflowWrap: 'anywhere' }}>{p.lost.backups.lastName}</span></li>}
+          </ul>
+          {p.lost.locations.length > 0 && (p.lost.onlyCount > 0
+            ? <Note kind="warn">{`其中 ${p.lost.onlyCount.toLocaleString()} 个 object（${size(p.lost.onlyBytes)}）别处没有打得开的副本，用到它们的文件读不全。`}</Note>
+            : <Note kind="info">它们在别处都有打得开的副本，会照着重写。</Note>)}
+        </>
+      ) : <span>没有副本是用旧的主密钥加密的。</span>}
+      <Note kind="info">这些都不删，以后找到旧主密钥的备份，导入就能读。存储位置上用旧主密钥加密的旧元数据库快照，照常随新的快照换掉。</Note>
       <Failed error={p.error} />
     </Dialog>
   )

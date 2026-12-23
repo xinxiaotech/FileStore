@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { NoAnswer } from '../api'
 import { changeMasterKey, confirmMasterKey, exportMasterKey, getEncryption, prepareMasterKey } from '../api/encryption'
-import { groupsToAsk, type ExportedKey, type OldMasterUse, type TypedGroup } from '../model/encryption'
-import { BackupMasterKeyDialog, ChangeMasterKeyDialog } from '../views/EncryptionView'
+import { groupsToAsk, type ExportedKey, type LostKeys, type OldMasterUse, type TypedGroup } from '../model/encryption'
+import { BackupMasterKeyDialog, ChangeMasterKeyDialog, StartOverDialog } from '../views/EncryptionView'
 import { Overlay } from './Overlay'
 import { useSubmit } from './useSubmit'
 
@@ -16,11 +16,11 @@ async function alreadyChanged(id: string): Promise<OldMasterUse | undefined> {
 /**
  * 备份主密钥，需要时接着换上它。
  * purpose：start 是用加密之前的第一次备份（已经备份好的直接完成）；again 是再看一次在用的；change 是换主密钥；
- * leaked 是怀疑旧的泄露了，总是另做一把新的。
- * offline：现在离线的加密的存储位置，换之前说明。做完回调 onDone；change 和 leaked 时带上旧的还有什么用得上；shown：对话框还开着，由调用方关掉。
+ * leaked 是怀疑旧的泄露了，总是另做一把新的；lost 是旧的找不回来了，用新的重新开始，lost 是因此读不出来的。
+ * offline：现在离线的加密的存储位置，换之前说明。做完回调 onDone；换了的带上旧的还有什么用得上；shown：对话框还开着，由调用方关掉。
  */
-export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purpose: 'start' | 'again' | 'change' | 'leaked'; offline?: string[]; onDone: (old: OldMasterUse | undefined, shown: boolean) => void; onClose: () => void }) {
-  const changing = purpose === 'change' || purpose === 'leaked'
+export function MasterKeyFlow({ purpose, offline = [], lost = null, onDone, onClose }: { purpose: 'start' | 'again' | 'change' | 'leaked' | 'lost'; offline?: string[]; lost?: LostKeys | null; onDone: (old: OldMasterUse | undefined, shown: boolean) => void; onClose: () => void }) {
+  const changing = purpose === 'change' || purpose === 'leaked' || purpose === 'lost'
   const [explained, setExplained] = useState(!changing)
   const [keyData, setKeyData] = useState<ExportedKey>()
   // 准备好了、等用户同意经过没有加密的网络取出来的那一把。
@@ -37,12 +37,12 @@ export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purp
   })
 
   /**
-   * 没有收到回应时再来一次就行：准备好的还没有用，start、change 沿用它；leaked 另做一把，没有确认过备份的那把丢掉。
+   * 没有收到回应时再来一次就行：准备好的还没有用，start、change 沿用它；leaked、lost 另做一把，没有确认过备份的那把丢掉。
    */
   const begin = () => {
     const prepare = async () => {
       const e = await getEncryption()
-      const id = purpose === 'again' && e.current ? e.current.id : (await prepareMasterKey(purpose === 'leaked')).id
+      const id = purpose === 'again' && e.current ? e.current.id : (await prepareMasterKey(purpose === 'leaked' || purpose === 'lost')).id
       const known = [e.current, e.pending].find((m) => m?.id === id)
       const ask = known?.confirmed && purpose !== 'change' ? null : groupsToAsk(e.keyGroups)
       return { id, ask, key: window.isSecureContext ? await exportMasterKey(id) : undefined }
@@ -81,7 +81,7 @@ export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purp
     await confirmMasterKey(id, typed)
     if (!changing) return undefined
     try {
-      return await changeMasterKey(purpose === 'leaked')
+      return await changeMasterKey(purpose === 'leaked' || purpose === 'lost' ? purpose : 'plain')
     } catch (e) {
       if (!(e instanceof NoAnswer)) throw e
       const now = await alreadyChanged(id).catch(() => undefined)
@@ -99,6 +99,8 @@ export function MasterKeyFlow({ purpose, offline = [], onDone, onClose }: { purp
     <Overlay onClose={onClose}>
       {explained ? (
         <BackupMasterKeyDialog keyData={keyData} ask={ask} replacing={changing} onShowAnyway={waiting ? () => show(waiting) : undefined} unsure={unsure} busy={sent.busy} error={sent.error} onSaveFile={save} onCancel={onClose} onConfirm={confirm} />
+      ) : purpose === 'lost' ? (
+        <StartOverDialog lost={lost} busy={sent.busy} error={sent.error} onCancel={onClose} onNext={begin} />
       ) : (
         <ChangeMasterKeyDialog leaked={purpose === 'leaked'} offline={offline} busy={sent.busy} error={sent.error} onCancel={onClose} onNext={begin} />
       )}

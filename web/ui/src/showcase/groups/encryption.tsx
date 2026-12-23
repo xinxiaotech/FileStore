@@ -1,11 +1,11 @@
 import { useState } from 'react'
 import { NoAnswer } from '../../api'
 import {
-  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionOldBackups, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
-  encryptionQueued, encryptionReady, encryptionRewriting, encryptionTurningOff, encryptionWaiting, exampleKey,
+  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionNotBackedUp, encryptionOldBackups, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
+  encryptionQueued, encryptionReady, encryptionRewriting, encryptionStartedOver, encryptionTurningOff, encryptionWaiting, exampleKey, lostElsewhere,
 } from '../../fixtures/encryption'
 import type { EncryptionInfo } from '../../model/encryption'
-import { BackupMasterKeyDialog, ChangeMasterKeyDialog, EncryptionView, ImportMasterKeyDialog, SwitchEncryptionDialog } from '../../views/EncryptionView'
+import { BackupMasterKeyDialog, ChangeMasterKeyDialog, EncryptionView, ImportMasterKeyDialog, StartOverDialog, SwitchEncryptionDialog } from '../../views/EncryptionView'
 import { Framed } from '../Framed'
 import type { StoryGroup } from '../groups'
 import { noop } from '../shared'
@@ -19,6 +19,7 @@ function EncryptionStory({ data }: { data: EncryptionInfo }) {
         onBackup={() => setLast('备份主密钥')}
         onImport={() => setLast('导入主密钥')}
         onChange={(leaked) => setLast(leaked ? '主密钥可能泄露了' : '换主密钥')}
+        onStartOver={() => setLast('用新的主密钥重新开始')}
         onSwitch={(l) => setLast(`${l.encrypted ? '停用' : '启用'} ${l.name}`)}
         onOpenLocation={(id) => setLast(`详情 ${id}`)}
         onOpenTasks={() => setLast('到任务页')}
@@ -54,7 +55,9 @@ export default {
     { id: 'enc-plain-left', title: '还有没加密的', desc: '没加密的旧快照、以前隔离的副本；还没有查过的，上面有打不开的密钥文件的。', el: page(encryptionPlainLeft) },
     { id: 'enc-leak-ending', title: '主密钥可能泄露，快做完了', desc: '数据和快照都换了，等旧文件过了宽限期删掉。', el: page(encryptionLeakEnding) },
     { id: 'enc-leak-stuck', title: '主密钥可能泄露，被隔离的副本挡着', desc: '不会自己做完：说清是哪些、到哪里删。', el: page(encryptionLeakStuck) },
-    { id: 'enc-missing', title: '这台机器上没有主密钥', desc: '说清数据没有坏，导入就能用。', el: page(encryptionMissing) },
+    { id: 'enc-missing', title: '这台机器上没有主密钥', desc: '说清数据没有坏，导入就能用；备份也找不回来了，可以重新开始。', el: page(encryptionMissing) },
+    { id: 'enc-started-over', title: '主密钥丢了，换了新的重新开始', desc: '以前加密的读不出来，一直列着，没有删。', el: page(encryptionStartedOver) },
+    { id: 'enc-not-backed-up', title: '在用的主密钥没有备份过', desc: '恢复元数据库时一路打开的那一把，用户手里没有它的备份。', el: page(encryptionNotBackedUp) },
     { id: 'enc-problem', title: '存主密钥的文件读不出来', desc: '不当成还没有用过加密。', el: page(encryptionProblem) },
     { id: 'dlg-key-backup', title: '备份主密钥', desc: '抄下或者存成文件；存好了要输回两组。', bare: true, el: <BackupMasterKeyDialog {...backup} keyData={exampleKey} ask={[3, 11]} /> },
     { id: 'dlg-key-backup-loading', title: '备份主密钥：正在取出', desc: '', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} /> },
@@ -65,6 +68,8 @@ export default {
     { id: 'dlg-key-import', title: '导入主密钥', desc: '说清要的是哪一把；输错时说得出是哪一组。', bare: true, el: <ImportMasterKeyDialog wanted={['7c41e09a']} error="没有导入：第 5 组输错了：看一下备份再输一遍" onCancel={noop} onImport={noop} /> },
     { id: 'dlg-key-change', title: '换主密钥', desc: '数据不用重写；有离线的先说明。', bare: true, el: <ChangeMasterKeyDialog {...change} leaked={false} offline={['移动盘']} /> },
     { id: 'dlg-key-leaked', title: '主密钥可能泄露了', desc: '一次做完全部；说清要多久、救不回什么。', bare: true, el: <ChangeMasterKeyDialog {...change} leaked offline={[]} /> },
+    { id: 'dlg-key-start-over', title: '用新的主密钥重新开始', desc: '先劝再找一找备份，说清哪些读不出来、都不删。', bare: true, el: <StartOverDialog {...change} lost={encryptionMissing.lost} /> },
+    { id: 'dlg-key-start-over-elsewhere', title: '重新开始：别处都有好的', desc: '会照着重写。', bare: true, el: <StartOverDialog {...change} lost={lostElsewhere} /> },
     { id: 'dlg-encrypt-on', title: '启用加密', desc: '说清已有的怎么办、删掉的旧内容可能找得回来。', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={11_532} /> },
     { id: 'dlg-encrypt-first', title: '第一次启用加密，网盘', desc: '先备份主密钥；网盘上占流量。', bare: true, el: <SwitchEncryptionDialog {...sw} name="网盘" on network needsBackup objectCount={11_532} /> },
     { id: 'dlg-encrypt-failed', title: '启用加密没有成功', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={0} error="没有启用：存储位置 移动盘 现在不在线：要先上线，把打开它要用的密钥存到它上面" /> },

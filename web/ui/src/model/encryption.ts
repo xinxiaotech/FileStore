@@ -1,5 +1,7 @@
 /** 加密用的数据形状。用户只需要知道主密钥一个词。 */
 
+import { size } from '../format'
+
 /** 一把主密钥，不含它的内容。 */
 export interface MasterKeyInfo {
   /** 完整的编号，调接口用。 */
@@ -35,6 +37,16 @@ export const oldBackupsText = (b: OldBackups) => `之前做的加密备份 ${b.c
 export interface OldMasterUse {
   behind: { name: string; what: StillOld[] }[]
   oldBackups: OldBackups | null
+}
+
+/** 这台机器上没有的主密钥（编号），和用它们加密、现在读不出来的；都没有动，导入之后就能读。 */
+export interface LostKeys {
+  masters: string[]
+  locations: { name: string; count: number; bytes: number }[]
+  /** 其中别处也没有打得开的副本的 object。 */
+  onlyCount: number
+  onlyBytes: number
+  backups: OldBackups | null
 }
 
 /** 一个存储位置的加密现在怎样。 */
@@ -78,6 +90,8 @@ export interface EncryptionInfo {
    */
   leak: { at: number; snapshotsLeft: string[]; snapshotsNewer: string[]; waitingDeletion: number } | null
   oldBackups: OldBackups | null
+  /** 有主密钥不在、因此读不出来的；没有时是 null。 */
+  lost: LostKeys | null
   rewrite: {
     running: { id: number; done: number; total: number; paused: boolean } | null
     queued: boolean
@@ -127,4 +141,15 @@ export function leftText(l: Pick<LocationEncryption, 'encrypted' | 'leftCount'>)
   if (l.leftCount === 0) return null
   const n = l.leftCount.toLocaleString()
   return l.encrypted ? `还有 ${n} 份以前写的没有换过来` : `还有 ${n} 份以前加密的没有换过来`
+}
+
+/** 主密钥不在、因此读不出来的有哪些，一两句话。 */
+export function lostText(l: LostKeys): string {
+  const at = l.locations.map((x) => `${x.name} 上 ${x.count.toLocaleString()} 份（${size(x.bytes)}）`).join('、')
+  const only = l.onlyCount > 0 ? `其中 ${l.onlyCount.toLocaleString()} 个 object（${size(l.onlyBytes)}）别处没有打得开的副本，用到它们的文件读不全。` : '它们在别处都有打得开的副本，会照着重写。'
+  return (
+    (at ? `用这台机器上没有的主密钥（编号 ${l.masters.join('、')}）加密的副本读不出来：${at}。${only}` : '') +
+    (l.backups ? `手动做的加密备份有 ${l.backups.count} 份也打不开（最近的是 ${l.backups.lastName}）。` : '') +
+    '都没有删，找到那把主密钥的备份，导入就能读。'
+  )
 }

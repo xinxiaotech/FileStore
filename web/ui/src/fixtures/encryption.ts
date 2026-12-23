@@ -19,6 +19,7 @@ export const encryptionNever: EncryptionInfo = {
   snapshotsEncrypted: false,
   leak: null,
   oldBackups: null,
+  lost: null,
   rewrite: { running: null, queued: false, last: null, held: false },
   keyGroups: 13,
 }
@@ -71,7 +72,13 @@ export const encryptionLeakEnding: EncryptionInfo = { ...encryptionOn, leak: { a
 /** 只剩被隔离的副本挡着：要用户删。 */
 export const encryptionLeakStuck: EncryptionInfo = { ...encryptionLeakEnding, locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), leaked: true, leakedQuarantined: 2 }, sealed('3', '网盘')], leak: { at: NOW - 5 * 3600_000, snapshotsLeft: [], snapshotsNewer: [], waitingDeletion: 0 } }
 export const encryptionPending: EncryptionInfo = { ...encryptionOn, pending: nextKey }
-export const encryptionMissing: EncryptionInfo = { ...encryptionOn, current: { ...key, present: false, confirmed: false }, wanted: ['7c41e09a'] }
+export const encryptionMissing: EncryptionInfo = { ...encryptionOn, current: { ...key, present: false, confirmed: false }, wanted: ['7c41e09a'], lost: { masters: ['7c41e09a'], locations: [{ name: '移动盘', count: 11_532, bytes: 83 * GiB }, { name: '网盘', count: 20_145, bytes: 212 * GiB }], onlyCount: 3_120, onlyBytes: 22 * GiB, backups: { count: 1, lastAt: NOW - 6 * DAY, lastName: 'fs.db.backup-20260929-093000' } } }
+/** 放弃了旧的，换了新的重新开始：打不开的还列着。 */
+export const encryptionStartedOver: EncryptionInfo = { ...encryptionOn, current: { ...nextKey, confirmed: true }, wanted: ['7c41e09a'], lost: { ...encryptionMissing.lost!, locations: [{ name: '移动盘', count: 3_120, bytes: 22 * GiB }], backups: null } }
+/** 恢复元数据库时一路打开的主密钥，用户手里没有它的备份。 */
+export const encryptionNotBackedUp: EncryptionInfo = { ...encryptionOn, current: { ...key, confirmed: false } }
+/** 打不开的在别处都有好的。 */
+export const lostElsewhere = { ...encryptionMissing.lost!, onlyCount: 0, onlyBytes: 0, backups: null }
 export const encryptionProblem: EncryptionInfo = { ...encryptionOn, current: null, problem: '/home/user/.config/filestore/keys/3f0c.json：权限不够' }
 
 /** 示意的主密钥，不是真的。 */

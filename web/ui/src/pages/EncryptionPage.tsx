@@ -6,12 +6,12 @@ import { Overlay } from '../components/Overlay'
 import { SwitchEncryption } from '../components/SwitchEncryption'
 import { useSubmit } from '../components/useSubmit'
 import { useLoad } from '../hooks'
-import { oldBackupsText, type LocationEncryption, type OldMasterUse } from '../model/encryption'
+import { lostText, oldBackupsText, type LocationEncryption, type OldMasterUse } from '../model/encryption'
 import { navigate } from '../route'
 import { EncryptionView, ImportMasterKeyDialog } from '../views/EncryptionView'
 import { LoadFailed, Loading } from '../views/parts'
 
-type Open = { what: 'backup' | 'change' | 'leaked' | 'import' } | { what: 'switch'; l: LocationEncryption }
+type Open = { what: 'backup' | 'change' | 'leaked' | 'lost' | 'import' } | { what: 'switch'; l: LocationEncryption }
 
 export function EncryptionPage() {
   const { locations, notify, reload } = useApp()
@@ -40,12 +40,17 @@ export function EncryptionPage() {
       done(shown)
     })
   }
-  const changed = (leaked: boolean, old: OldMasterUse | undefined, shown: boolean) => {
+  const changed = (why: 'change' | 'leaked' | 'lost', old: OldMasterUse | undefined, shown: boolean) => {
+    if (why === 'lost') {
+      notify('ok', '换上了新的主密钥，重新开始用加密。读不出来的都留着，这一页列着。')
+      return done(shown)
+    }
     const still = [...(old?.behind.map((l) => l.name) ?? []), ...(old?.oldBackups ? [oldBackupsText(old.oldBackups)] : [])]
-    const wait = still.length > 0 ? `旧主密钥的备份先别扔，还要用它打开：${still.join('、')}。` : '旧主密钥的备份可以不要了。'
-    notify('ok', `换上了新的主密钥。${leaked ? '已有的数据在后台重写，进度在这一页。' : ''}${wait}`)
+    const wait = still.length > 0 ? `旧主密钥的备份先别扔，还要用它打开：${still.join('、')}。` : `旧主密钥的备份可以不要了；自己另外留的旧拷贝（整盘的镜像、拷走的元数据库备份）除外，它们仍然要用旧的打开。${d.lost ? lostText(d.lost) : ''}`
+    notify('ok', `换上了新的主密钥。${why === 'leaked' ? '已有的数据在后台重写，进度在这一页。' : ''}${wait}`)
     done(shown)
   }
+  const why = open?.what === 'change' || open?.what === 'leaked' || open?.what === 'lost' ? open.what : undefined
   const offline = d.locations.filter((l) => l.encrypted && locations.find((x) => x.id === l.id)?.observed === 'offline').map((l) => l.name)
 
   return (
@@ -55,6 +60,7 @@ export function EncryptionPage() {
         onBackup={() => show({ what: 'backup' })}
         onImport={() => show({ what: 'import' })}
         onChange={(leaked) => show({ what: leaked ? 'leaked' : 'change' })}
+        onStartOver={() => show({ what: 'lost' })}
         onSwitch={(l) => show({ what: 'switch', l })}
         onOpenLocation={(id) => navigate('locations', [id])}
         onOpenTasks={() => navigate('tasks')}
@@ -69,7 +75,7 @@ export function EncryptionPage() {
           }}
         />
       )}
-      {(open?.what === 'change' || open?.what === 'leaked') && <MasterKeyFlow key={open.what} purpose={open.what} offline={offline} onClose={() => done()} onDone={(old, shown) => changed(open.what === 'leaked', old, shown)} />}
+      {why && <MasterKeyFlow key={why} purpose={why} offline={offline} lost={d.lost} onClose={() => done()} onDone={(old, shown) => changed(why, old, shown)} />}
       {open?.what === 'import' && (
         <Overlay onClose={() => show(undefined)}>
           <ImportMasterKeyDialog wanted={d.wanted} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onImport={(t) => importKey(t)} />
