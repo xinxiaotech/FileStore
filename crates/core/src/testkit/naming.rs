@@ -1368,6 +1368,44 @@ fn inode_numbers_given_out_after_a_snapshot_are_not_given_out_again_when_it_is_r
     assert!(make("b") > last_in_snapshot + 1_000_000);
 }
 
+/// 同一份备份恢复两次：两次恢复之间新建的文件，编号不会再给第二次恢复之后新建的。
+#[test]
+fn restoring_the_same_backup_twice_gives_out_different_inode_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = dir.path().join("backup.db");
+    {
+        let meta = crate::meta::Meta::open(&backup).unwrap();
+        meta.init_tile_size(16).unwrap();
+        crate::naming::init_root(&meta, 0, 0, crate::clock::Timestamp(1)).unwrap();
+    }
+    let next = |name: &str| {
+        let db = dir.path().join(name);
+        crate::recovery::restore(&backup, &db).unwrap();
+        let meta = crate::meta::Meta::open(&db).unwrap();
+        // 新建一个 inode 分到的编号，和之后再新建一百个分到的。
+        let make = || {
+            meta.with(|c| {
+                c.execute(
+                    "INSERT INTO inode(kind, mode, uid, gid, atime, mtime, ctime, nlink)
+                     VALUES(1, 0, 0, 0, 0, 0, 0, 1)",
+                    [],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap()
+        };
+        let first = make();
+        for _ in 0..100 {
+            make();
+        }
+        (first, make())
+    };
+    let (first, second) = (next("a.db"), next("b.db"));
+    assert!(second.0 > first.1, "{first:?} {second:?}");
+    // 能精确地写成双精度浮点数：不少程序（例如 JavaScript 写的）这样存。
+    assert!(second.1 < 1 << 53);
+}
+
 #[test]
 fn access_checked_by_the_caller_is_not_checked_again_but_identity_still_counts() {
     let w = World::new();

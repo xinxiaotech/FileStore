@@ -12,7 +12,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::data::DataError;
 use crate::meta::{Meta, SCHEMA_VERSION};
@@ -417,9 +417,19 @@ pub(crate) fn prepare(
     })
 }
 
-/// 恢复之后新的 inode 编号跳过多少个：比两次快照之间能新建的多得多，恢复几百次编号也还在 32 位以内
-/// （有的 32 位程序看不了更大的）。
+/// 时钟不准时，恢复之后新的 inode 编号至少跳过多少个：比两次快照之间能新建的多得多。
 const INODE_GAP: i64 = 10_000_000;
+
+/// 恢复之后，新的 inode 编号从哪个数之后开始；`seq` 是库里记的最大的。
+///
+/// 恢复的时间（毫秒）乘 1024：同一份备份恢复几次，每次都在不同的一段。两次恢复之间新建得没有每毫秒
+/// 1024 个那么快，所以不会伸进后一次的那一段。到 2248 年都小于 2 的 53 次方，把编号存成双精度浮点数的
+/// 程序也不会出错。时钟落在库里的编号后面时（调慢了，或者没有时间），在库里的上面跳过一段；只有这时，
+/// 同一份备份恢复两次会分到一样的编号。
+fn inode_floor(seq: i64, now_ms: u64) -> i64 {
+    let by_time = now_ms.min((1 << 43) - 1) as i64 * 1024;
+    by_time.max(seq.saturating_add(INODE_GAP))
+}
 
 /// 清空待删除表（恢复出的待删除记录可能指着后来又成了最后一份好副本的文件；不删最多是漏掉些空间），
 /// 记下恢复保护。恢复之后的检查跳过保护开始之后核对通过的副本，所以恢复出的库里不能有比现在还晚的
@@ -436,10 +446,19 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
         tx.execute("DELETE FROM gc_queue", [])?;
         // 快照之后分出去的 inode 编号，恢复出的库不知道。跳过它们：别的机器经 NFS 拿着的旧编号
         // 会找不到，而不是指到恢复之后新建的另一个文件。
-        tx.execute(
-            "UPDATE sqlite_sequence SET seq = seq + ?1 WHERE name='inode'",
-            [INODE_GAP],
-        )?;
+        let seq = tx
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name='inode'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(seq) = seq {
+            tx.execute(
+                "UPDATE sqlite_sequence SET seq = ?1 WHERE name='inode'",
+                [inode_floor(seq, hold.since_ms)],
+            )?;
+        }
         tx.execute(
             "UPDATE replica SET verified_at=NULL WHERE verified_at >= ?1",
             [hold.since_ms as i64],
@@ -552,6 +571,25 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
             assert_eq!(std::fs::read(&tmp).unwrap(), b"newer");
         }
+    }
+
+    #[test]
+    fn inode_numbers_start_higher_after_every_restore() {
+        let now = 1_800_000_000_000;
+        let first = inode_floor(500, now);
+        // 同一份备份晚一毫秒再恢复；从恢复之后的库接着恢复。
+        assert!(inode_floor(500, now + 1) >= first + 1024);
+        assert!(inode_floor(first + 9, now + 1) > first + 9);
+        // 时钟倒退、没有时间：仍然比库里的大。
+        for clock in [0, now - 1, now] {
+            assert_eq!(inode_floor(first, clock), first + INODE_GAP);
+        }
+        // 几百年以后，和错得离谱的时钟。
+        let year_2240 = 8_520_000_000_000;
+        assert!(inode_floor(1, year_2240) < 1 << 53);
+        assert!((1..1 << 53).contains(&inode_floor(1, u64::MAX)));
+        // 以后每次都只能靠跳：几百次也远远没有用完。
+        assert!((0..500).fold(1 << 53, |n, _| inode_floor(n, 0)) < 1 << 54);
     }
 
     #[test]
