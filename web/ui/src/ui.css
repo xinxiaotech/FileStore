@@ -147,10 +147,17 @@
   .fs .content { padding: 20px 16px 32px; }
 }
 
+/* 主密钥的各组：每组标着是第几组 */
+.fs .key-groups { list-style: none; margin: 0; padding: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px 12px; border: 1px solid #bdbeb6; border-radius: 8px; }
+.fs .key-groups li { display: flex; gap: 6px; align-items: baseline; }
+.fs .key-groups li .muted { min-width: 16px; text-align: right; font-size: 11px; }
+.fs .key-groups li .mono { font-size: 15px; font-weight: 600; user-select: all; }
+
 /* 表单与通用 */
 .fs .hint { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; line-height: 1.5; font-weight: 400; }
 .fs .field select { width: 100%; min-height: 44px; padding: 0 10px; border: 1px solid #bdbeb6; border-radius: 8px; font: inherit; background: #fff; color: var(--fg); }
-.fs .field input.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.fs .field textarea { width: 100%; padding: 10px; border: 1px solid #bdbeb6; border-radius: 8px; background: #fff; color: var(--fg); resize: vertical; }
+.fs .field input.mono, .fs .field textarea.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .fs .radio { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; min-height: 44px; }
 .fs .radio input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); }
 .fs .radio b { font-weight: 600; }

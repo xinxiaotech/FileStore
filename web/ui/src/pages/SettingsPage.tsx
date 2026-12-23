@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { errorText } from '../api'
+import { getEncryption } from '../api/encryption'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
 import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
@@ -35,6 +36,7 @@ export function SettingsPage() {
   const [open, setOpen] = useState<Open | undefined>(() => (takeIntent('backup') ? 'backup' : undefined))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const encryption = useLoad(getEncryption, []).data
   const davAddress = `${location.origin}/dav/`
   const show = (o?: Open) => {
     setOpen(o)
@@ -181,7 +183,7 @@ export function SettingsPage() {
             <FsNameDialog name={s.name} busy={busy} error={error} onCancel={() => show(undefined)} onSave={(name) => run(setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
           )}
           {open === 'backup' && (
-            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={busy} error={error} onCancel={() => show(undefined)} onBackup={(path) => run(backupMetadata(path), `元数据库已备份到 ${path}。`, '备份失败')} />
+            <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={busy} error={error} onCancel={() => show(undefined)} encrypted={encryption?.snapshotsEncrypted} onBackup={(path, plain) => run(backupMetadata(path, plain), `元数据库已备份到 ${path}。`, '备份失败')} />
           )}
           {open === 'snapshot' && snapshots.data && (
             <SnapshotSettingsDialog

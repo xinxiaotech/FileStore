@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ApiError, errorText } from '../api'
 import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startSpeedTest, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
 import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
+import { getEncryption } from '../api/encryption'
 import { getWaiting } from '../api/waiting'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
@@ -11,6 +12,7 @@ import { DropWaiting } from '../components/DropWaiting'
 import { EnableLocation } from '../components/EnableLocation'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
+import { SwitchEncryption } from '../components/SwitchEncryption'
 import { useFreshUsage } from '../components/useFreshUsage'
 import { useLocationPreview } from '../components/useLocationPreview'
 import { useLoad } from '../hooks'
@@ -29,7 +31,7 @@ type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
 type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
-type Open = { kind: 'add' } | { kind: ConfirmKind | EditKind | 'enable' | 'speed-test'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
+type Open = { kind: 'add' } | { kind: 'toggle-encryption'; id: string } | { kind: ConfirmKind | EditKind | 'enable' | 'speed-test'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
 /** 排空前的确认：先预览。设置了备用存储位置时，对话框问这次排空可不可以用它，所以还要读放置策略。 */
 function DrainConfirm({ l, onCancel, onConfirm }: { l: LocationInfo; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
@@ -196,6 +198,9 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const waiting = useLoad(getWaiting, [], 10_000)
+  // 换加密的方式时还剩多少：列表里没有，另外读；读到之前不说。
+  const encryption = useLoad(getEncryption, [], 5000).data
+  const shown = useMemo(() => locations.map((l) => ({ ...l, encryptionLeft: encryption?.locations.find((e) => e.id === l.id)?.leftCount })), [locations, encryption])
   const [dropping, setDropping] = useState<WaitingAt>()
   const speedTest = useSpeedTests()
 
@@ -321,6 +326,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       case 'edit-tags':
       case 'set-reserve':
       case 'set-check-every':
+      case 'toggle-encryption':
         return show({ kind: a, id: l.id })
       case 'resolve':
         return notImplemented(`处理“${l.name}”`, { reason: '驱动还不能声明自己的处理办法（例如网盘重新登录），后端也还不会报告“需要处理”这个观察状态。' })
@@ -370,7 +376,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   // 对话框开着的时候，它说的那个存储位置被移除了（例如在别的窗口里）：对话框跟着消失。
   const target = open && open.kind !== 'add' ? locations.find((l) => l.id === open.id) : undefined
 
-  const dialogFor = (o: Exclude<Open, { kind: 'add' }>, l: LocationInfo) => {
+  const dialogFor = (o: Exclude<Open, { kind: 'add' | 'toggle-encryption' }>, l: LocationInfo) => {
     const kind = o.kind
     if (kind === 'online-rejected') {
       const r = (o as { rejected: OnlineRejected }).rejected
@@ -405,7 +411,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   return (
     <>
       <LocationsView
-        locations={locations}
+        locations={shown}
         selectedId={selectedId}
         now={now}
         onSelect={(id) => navigate('locations', [id])}
@@ -431,7 +437,8 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         />
       )}
       {open?.kind === 'add' && <AddLocationFlow onAdded={(id) => id && navigate('locations', [id])} onClose={close} />}
-      {open && open.kind !== 'add' && target && <Overlay onClose={close}>{dialogFor(open, target)}</Overlay>}
+      {open?.kind === 'toggle-encryption' && target && <SwitchEncryption name={target.name} on={!target.encrypted} onDone={close} onClose={close} />}
+      {open && open.kind !== 'add' && open.kind !== 'toggle-encryption' && target && <Overlay onClose={close}>{dialogFor(open, target)}</Overlay>}
     </>
   )
 }

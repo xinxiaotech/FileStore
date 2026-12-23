@@ -1,0 +1,73 @@
+import type { EncryptionInfo, ExportedKey, LocationEncryption, MasterKeyInfo } from '../model/encryption'
+import { NOW } from './locations'
+
+const DAY = 24 * 3600_000
+
+const key: MasterKeyInfo = { id: '7c41e09ab25d6f1388e2a4c90b7d5e16', shortId: '7c41e09a', createdAt: NOW - 90 * DAY, confirmed: true, present: true }
+const nextKey: MasterKeyInfo = { id: 'd20f7a635be14c8996a01c3f47e8b25d', shortId: 'd20f7a63', createdAt: NOW - DAY, confirmed: false, present: true }
+
+const plain = (id: string, name: string): LocationEncryption => ({ id, name, encrypted: false, leftCount: 0, leftBytes: 0, behind: false, leaked: false })
+const sealed = (id: string, name: string): LocationEncryption => ({ ...plain(id, name), encrypted: true })
+
+/** 还没有用过加密。 */
+export const encryptionNever: EncryptionInfo = {
+  current: null,
+  pending: null,
+  wanted: [],
+  problem: null,
+  locations: [plain('1', '内置 SSD'), plain('2', 'WD 8T'), plain('3', '网盘')],
+  snapshotsEncrypted: false,
+  leak: null,
+  rewrite: { running: null, queued: false, last: null, held: false },
+  keyGroups: 13,
+}
+
+/** 主密钥备份好了，还没有启用。 */
+export const encryptionReady: EncryptionInfo = { ...encryptionNever, pending: { ...key, createdAt: NOW - 60_000 } }
+
+/** 平常的样子：网盘和移动盘加密，都换完了。 */
+export const encryptionOn: EncryptionInfo = {
+  ...encryptionNever,
+  current: key,
+  locations: [plain('1', '内置 SSD'), sealed('2', '移动盘'), sealed('3', '网盘')],
+  snapshotsEncrypted: true,
+}
+
+const GiB = 1024 ** 3
+const half: LocationEncryption[] = [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), leftCount: 8_412, leftBytes: 61 * GiB }, sealed('3', '网盘')]
+
+export const encryptionRewriting: EncryptionInfo = { ...encryptionOn, locations: half, rewrite: { ...encryptionNever.rewrite, running: { id: 31, done: 3_120, total: 11_532, paused: false } } }
+export const encryptionPaused: EncryptionInfo = { ...encryptionRewriting, rewrite: { ...encryptionRewriting.rewrite, running: { id: 31, done: 3_120, total: 11_532, paused: true } } }
+export const encryptionQueued: EncryptionInfo = { ...encryptionRewriting, rewrite: { ...encryptionNever.rewrite, queued: true } }
+export const encryptionWaiting: EncryptionInfo = {
+  ...encryptionRewriting,
+  rewrite: { ...encryptionNever.rewrite, last: { at: NOW - 12 * 60_000, ok: true, message: '重写副本：重写了 3120 份（22.4 GiB）；移动盘 上的还没有做完：放下新的一份之后会低于保留空间，等旧的回收、腾出空间再接着做' } },
+}
+export const encryptionFailed: EncryptionInfo = {
+  ...encryptionRewriting,
+  rewrite: { ...encryptionNever.rewrite, last: { at: NOW - 12 * 60_000, ok: false, message: '写元数据库失败：磁盘空间不足' } },
+}
+export const encryptionHeld: EncryptionInfo = { ...encryptionRewriting, rewrite: { ...encryptionNever.rewrite, held: true } }
+export const encryptionTurningOff: EncryptionInfo = {
+  ...encryptionOn,
+  locations: [plain('1', '内置 SSD'), { ...plain('2', '移动盘'), leftCount: 640, leftBytes: 5 * GiB }, sealed('3', '网盘')],
+}
+export const encryptionBehind: EncryptionInfo = { ...encryptionOn, locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), behind: true }, sealed('3', '网盘')] }
+export const encryptionLeaked: EncryptionInfo = {
+  ...encryptionRewriting,
+  locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), behind: true, leaked: true, leftCount: 8_412, leftBytes: 61 * GiB }, { ...sealed('3', '网盘'), leaked: true, leftCount: 20_145, leftBytes: 212 * GiB }],
+  leak: { at: NOW - 2 * 3600_000, snapshotsLeft: ['移动盘'] },
+}
+export const encryptionLeakEnding: EncryptionInfo = { ...encryptionOn, leak: { at: NOW - 5 * 3600_000, snapshotsLeft: [] } }
+export const encryptionPending: EncryptionInfo = { ...encryptionOn, pending: nextKey }
+export const encryptionMissing: EncryptionInfo = { ...encryptionOn, current: { ...key, present: false, confirmed: false }, wanted: ['7c41e09a'] }
+export const encryptionProblem: EncryptionInfo = { ...encryptionOn, current: null, problem: '/home/user/.config/filestore/keys/3f0c.json：权限不够' }
+
+/** 示意的主密钥，不是真的。 */
+export const exampleKey: ExportedKey = {
+  id: key.id,
+  shortId: key.shortId,
+  groups: ['7K3MX', 'Q0V8R', 'D2HWT', '9BNE4', 'XAF61', 'C8PJY', '5GTZ0', 'M4SKW', 'E7RQ2', 'V1HDN', '3YBX8', 'JT06P', 'W9FCM', 'K2AQ5'],
+  fileName: 'filestore-master-key-7c41e09a.txt',
+  fileText: '',
+}

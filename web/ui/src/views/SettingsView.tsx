@@ -206,19 +206,22 @@ export function FsNameDialog(p: { name: string; busy?: boolean; error?: string; 
 
 /**
  * 立即备份元数据库：写到运行服务的机器上的一个文件。suggested 是先填好的路径；
+ * encrypted：有存储位置启用了加密，这时备份默认也加密，可以选不加密。
  * besideDb：这个路径和元数据库在同一个目录里（没有更好的建议时），提醒换到别的盘。
  */
-export function BackupDialog(p: { host: string; suggested: string; besideDb?: boolean; busy?: boolean; error?: string; onCancel: () => void; onBackup: (path: string) => void }) {
+export function BackupDialog(p: { host: string; suggested: string; besideDb?: boolean; encrypted?: boolean; busy?: boolean; error?: string; onCancel: () => void; onBackup: (path: string, plain: boolean) => void }) {
   const [path, setPath] = useState(p.suggested)
+  const [encrypt, setEncrypt] = useState(true)
   const next = path.trim()
   return (
     <Dialog
       title="备份元数据库"
-      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" disabled={p.busy || !next} onClick={() => p.onBackup(next)}>{p.busy ? '正在备份…' : '备份'}</button></>}
+      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" disabled={p.busy || !next} onClick={() => p.onBackup(next, p.encrypted === true && !encrypt)}>{p.busy ? '正在备份…' : '备份'}</button></>}
     >
       <div>把元数据库现在的样子完整地写成一个文件，写完后检查它是否完好。服务照常运行，不用停。</div>
       <Field label={`备份到（${p.host} 上的文件路径）`} value={path} onChange={setPath} mono hint="要写绝对路径；这个文件已经存在时不会覆盖，请换一个名字。" />
       {p.besideDb && <Note kind="warn">先填的路径和元数据库在同一个目录里。备份最好放到另一块盘上：这块盘坏了，两份会一起丢。</Note>}
+      {p.encrypted && <Check label="加密这份备份" checked={encrypt} onChange={setEncrypt} hint={encrypt ? '恢复时要用主密钥。' : '拿到它的人看得到全部文件名和目录。'} />}
       <span className="muted">备份里只有文件名、目录和文件在哪些存储位置的记录，不含文件内容。</span>
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
@@ -266,12 +269,16 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
   const retry = p.every == null ? '现在是不定期做，不会自己再试：处理好之后再做一份。' : '过一会儿会再试。'
   const builtin = (b: boolean) => (b ? <span className="muted">（内置默认）</span> : null)
   const none = p.locations.length === 0
+  // 没有要放的也是好的：那里已经有同样的，或者今天放过了。
+  const same = last ? [...(last.unchanged ?? []), ...(last.recent ?? [])] : []
   const lastText = !last ? (
     <Chip kind={none ? 'mute' : 'bad'}>还没有做过</Chip>
   ) : last.written.length > 0 ? (
     <span>
       <Chip kind={last.failed.length > 0 || last.cancelled ? 'warn' : 'ok'}>{ago(last.at)}</Chip> {last.cancelled ? '已取消，' : ''}放到了 {last.written.join('、')}（{size(last.size)}）
     </span>
+  ) : same.length > 0 && last.failed.length === 0 && !last.error ? (
+    <span><Chip kind={last.cancelled ? 'warn' : 'ok'}>{ago(last.at)}</Chip> 不用再放</span>
   ) : last.cancelled && last.failed.length === 0 ? (
     <span>
       <Chip kind="warn">{ago(last.at)}，已取消</Chip> 还没有放到任何存储位置
@@ -296,12 +303,14 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
           ]}
         />
         {last && last.error && <Note kind="bad">上一次快照没有取成：{last.error}。{retry}</Note>}
-        {last && !last.error && last.written.length === 0 && !last.cancelled && <Note kind="bad">上一次快照一份也没有放成。请看下面的原因：要有至少一个启用、在线、空间够的存储位置。{retry}</Note>}
+        {last && !last.error && last.written.length === 0 && same.length === 0 && !last.cancelled && <Note kind="bad">上一次快照一份也没有放成。请看下面的原因：要有至少一个启用、在线、空间够的存储位置。{retry}</Note>}
         {last && last.failed.length > 0 && (
           <Note kind={last.written.length > 0 ? 'warn' : 'bad'}>
             没放成：{last.failed.map((f) => `${f.location}（${f.reason}）`).join('；')}
           </Note>
         )}
+        {last && (last.unchanged?.length ?? 0) > 0 && <span className="muted">没有变化、不用再放：{last.unchanged!.join('、')}</span>}
+        {last && (last.recent?.length ?? 0) > 0 && <span className="muted">在网络上，一天最多放一份，今天放过了：{last.recent!.join('、')}</span>}
         {last && last.skipped.length > 0 && <span className="muted">这次跳过：{last.skipped.map((f) => `${f.location}（${f.reason}）`).join('；')}</span>}
         {last && last.newer.length > 0 && <Note kind="warn">{last.newer.map((n) => `${n.location} 上有 ${n.count} 份`).join('、')}序号更大的快照，没有清理：它们可能取自恢复元数据库之前，里面有现在没有的改动。确认不要了，请自己从存储位置的 metadata/ 里删；留着的话，以后从快照恢复时可能要用 --snapshot 指定用哪一份。</Note>}
         {p.locations.length > 0 && (

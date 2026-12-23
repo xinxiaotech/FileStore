@@ -2,7 +2,7 @@ import { fileTotal, fsLevelCopies, getPolicy } from '../api/policy'
 import { dbCheckText, lastCheckText } from '../api/status'
 import { getTasks, taskStateText } from '../api/tasks'
 import { getWaiting } from '../api/waiting'
-import { checkAttention, locationAttention, policyAttention, setIntent, useApp } from '../app'
+import { checkAttention, encryptionAttention, locationAttention, policyAttention, setIntent, useApp } from '../app'
 import { countedAgo, size } from '../format'
 import { useLoad } from '../hooks'
 import type { AttentionItem, OverviewData } from '../model/overview'
@@ -23,7 +23,7 @@ export function OverviewPage() {
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const confirming = locations.filter((l) => l.observed === 'confirming').length
-  const attention: AttentionItem[] = [...checkAttention(status), ...locationAttention(locations, now), ...policyAttention(status)]
+  const attention: AttentionItem[] = [...encryptionAttention(status), ...checkAttention(status), ...locationAttention(locations, now), ...policyAttention(status)]
   // 调和被暂停，又有副本不足的数据：它们要等调和继续才补。
   if (tasks?.reconcilePausedShort) {
     attention.push({ level: 'warn', title: '调和已暂停', detail: `${tasks.reconcilePausedShort.toLocaleString()} 个 object 的副本不足，要等调和继续才会补齐。`, action: { label: '去继续', page: 'tasks' } })

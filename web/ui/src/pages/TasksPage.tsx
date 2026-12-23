@@ -41,6 +41,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   },
   'drop-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
   'speed-test': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
+  rewrite: { name: '重写副本', desc: '启用、停用加密或换了密钥之后，把以前写的副本一份份换过来；新的读回核对过，旧的才删', unit: (d, t) => `已处理 ${d} / ${t} 份副本` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
@@ -168,7 +169,7 @@ export function TasksPage() {
     else if (t.task === 'snapshot' || t.task === 'apply-rules' || (t.task === 'drop-waiting' && !t.cancelled)) app.notify('ok', t.message)
     else {
       // 有的结果自己就以任务的名字开头：前面已经写了名字，不重复。
-      const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复)：/, '$1')
+      const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复|重写副本)：/, '$1')
       app.notify('ok', t.cancelled ? `${name}：${result}` : `${name}完成。${result}`)
     }
   }

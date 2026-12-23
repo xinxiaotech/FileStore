@@ -85,6 +85,10 @@ export interface LocationInfo {
    * never-tried 是没有试过（例如下线之后只改了期望状态）。使用中意外离线的、在线的不给。
    */
   notAttached?: 'failed' | 'never-tried'
+  /** 之后写进去的加不加密；后端还没有时不给。 */
+  encrypted?: boolean
+  /** 启用或停用加密之后，还没有换过来的副本数；没有或还没数出来时不给。 */
+  encryptionLeft?: number
   /** 当前观察状态是从什么时候开始的（毫秒时间戳）。 */
   since?: number
   total: number | null
@@ -158,6 +162,8 @@ export type LocationAction =
   | 'set-check-every'
   /** 打开或关掉意外离线后自动恢复（现在是开就关，是关就开）。 */
   | 'toggle-auto-online'
+  /** 启用或停用加密（现在加密就停用）。 */
+  | 'toggle-encryption'
   | 'speed-test'
   | 'cancel-speed-test'
 
@@ -194,6 +200,7 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'set-reserve': '设置保留空间',
   'set-check-every': '设置定期检查',
   'toggle-auto-online': '打开或关掉自动恢复',
+  'toggle-encryption': '启用或停用加密',
   'speed-test': '测速',
   'cancel-speed-test': '取消测速',
 }

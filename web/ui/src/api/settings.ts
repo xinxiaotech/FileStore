@@ -5,8 +5,9 @@ import type { Status } from './status'
 /** 检查元数据库的完整性。有问题不算请求失败，结果在返回值里。 */
 export const verifyMetadata = () => post<NonNullable<Status['dbCheck']>>('/api/metadata/verify')
 
+/** plain：有存储位置启用了加密时，备份默认也加密；这是不加密。 */
 /** 把元数据库备份到运行服务的机器上的一个文件；这个文件已经存在时服务端回 409，不覆盖。 */
-export const backupMetadata = (path: string) => post<Status['backup']>('/api/metadata/backup', { path })
+export const backupMetadata = (path: string, plain: boolean) => post<Status['backup']>('/api/metadata/backup', { path, plain })
 
 /** 给文件系统起名或改名；空串是去掉名字。 */
 export const setFsName = (name: string) => post('/api/fs/name', { name })
@@ -28,6 +29,8 @@ interface SnapshotsReply {
     name: string
     size: number
     written: string[]
+    unchanged: string[]
+    recent: string[]
     skipped: { location: string; reason: string }[]
     failed: { location: string; reason: string }[]
     pruned: number

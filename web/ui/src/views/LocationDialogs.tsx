@@ -287,19 +287,26 @@ export function AddLocationDialog(p: {
   notEnabled?: string[]
   initialDriver?: string
   initialConfig?: Record<string, string>
+  /** 用户选过要不要加密；没有选过时不给，按驱动是不是经过网络。 */
+  initialEncrypt?: boolean
+  /** 还没有备份过主密钥：选了加密时下一步先备份。 */
+  needsBackup?: boolean
   systemDisk?: boolean
   firstData?: boolean
   busy?: boolean
   error?: string
   onDir?: (dir: string) => void
   onCancel: () => void
-  onNext: (v: { driver: string; config: Record<string, string> }) => void
+  onNext: (v: { driver: string; config: Record<string, string>; encrypt: boolean }) => void
   /** 给配置项 key 打开由服务器列出目录的选择器；带上现在选的驱动和填的配置，选完回来时接着用。 */
-  onBrowse: (v: { driver: string; config: Record<string, string>; key: string }) => void
+  onBrowse: (v: { driver: string; config: Record<string, string>; encrypt?: boolean; key: string }) => void
   onOpenDrivers?: () => void
 }) {
   const [driver, setDriver] = useState(p.initialDriver ?? p.drivers[0]?.name ?? '')
   const d = p.drivers.find((x) => x.name === driver)
+  // 没有选过时，经过网络的默认加密。
+  const [picked, setPicked] = useState(p.initialEncrypt)
+  const encrypt = picked ?? d?.network ?? false
   // 每个驱动填过的各记各的：换过去再换回来还在。
   const [filled, setFilled] = useState<Record<string, Record<string, string>>>(p.initialConfig ? { [driver]: p.initialConfig } : {})
   const config = { ...defaultConfig(d?.settings ?? []), ...filled[driver] }
@@ -310,7 +317,7 @@ export function AddLocationDialog(p: {
   return (
     <Dialog
       title="添加存储位置"
-      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, config })}>下一步</button></>}
+      foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onNext({ driver, config, encrypt })}>下一步</button></>}
     >
       <AddSteps current={0} firstData={p.firstData} />
       <Select label="驱动" value={driver} options={p.drivers.map((x) => ({ value: x.name, label: x.title }))} onChange={setDriver} hint={d?.description} />
@@ -320,13 +327,21 @@ export function AddLocationDialog(p: {
           {p.onOpenDrivers && <button type="button" className="btn small" style={{ marginLeft: 6 }} onClick={p.onOpenDrivers}>到驱动页</button>}
         </span>
       )}
-      {d?.settings.map((s) => <SettingField key={`${driver} ${s.key}`} s={s} value={config[s.key]} onChange={(v) => set(s.key, v)} onBrowse={() => p.onBrowse({ driver, config, key: s.key })} />)}
+      {d?.settings.map((s) => <SettingField key={`${driver} ${s.key}`} s={s} value={config[s.key]} onChange={(v) => set(s.key, v)} onBrowse={() => p.onBrowse({ driver, config, encrypt: picked, key: s.key })} />)}
+      {d && (
+        <Check
+          label="加密"
+          checked={encrypt}
+          onChange={setPicked}
+          hint={encrypt ? `拿到${d.network ? '这个账号' : '这块盘'}的人看不到文件内容和文件名。打开它要用主密钥${p.needsBackup ? '，下一步先备份它' : ''}。` : `拿到${d.network ? '这个账号' : '这块盘'}的人看得到文件内容。以后也可以启用，但删掉的旧内容可能被恢复工具找回来，所以最好一开始就决定。`}
+        />
+      )}
       <Failed error={p.error} />
       {d?.builtin && p.systemDisk == null && <div><Pending state="未实现">目录在系统盘上时，提醒设置保留空间</Pending></div>}
       {d?.builtin && p.systemDisk && <Note kind="warn">这个目录在系统盘上。建议设置保留空间，避免写满系统盘。</Note>}
       {d && !d.builtin && (
         <Note kind="warn">
-          这个驱动看得到放进去的全部数据：FileStore 现在不加密。
+          {encrypt ? '写进去的内容和文件名都加密，这个驱动和网盘服务商看不到。' : '不加密时，这个驱动看得到放进去的全部数据。'}
           {d.network && '它的存储位置在网络上，读写都占流量，可能按次计费。'}
           {d.unknownSpace && '它给不出剩余空间，保留空间对它不起作用。'}
         </Note>
@@ -458,8 +473,8 @@ export function DrainDialog(p: PreviewProps & {
   )
 }
 
-/** 移除之后元数据库快照也留在存储位置里：它们没有加密。 */
-const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录，没有加密，含全部文件名和目录）也留着：盘要给别人用时，先删掉它们。'
+/** 移除之后元数据库快照也留在存储位置里。 */
+const SNAPSHOTS_STAY = '里面的元数据库快照（metadata/ 目录）也留着：没有启用过加密的话，里面看得到全部文件名和目录。盘要给别人用时，先删掉它们。'
 
 /**
  * 移除（已排空，或者已下线并且这里没有副本）：输入名称确认。

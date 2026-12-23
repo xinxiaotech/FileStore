@@ -8,7 +8,7 @@ import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../m
  * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
  * apply-rules（对已有文件应用新文件规则）在它的确认页里开始；speed-test（测速）在存储位置的详情里开始。
  */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting' | 'speed-test'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting' | 'speed-test' | 'rewrite'
 
 /**
  * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，

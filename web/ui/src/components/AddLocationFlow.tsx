@@ -2,15 +2,18 @@ import { useEffect, useRef, useState } from 'react'
 import { ApiError, errorText } from '../api'
 import { getDrivers } from '../api/drivers'
 import { addLocation, DIR_DRIVER, getLocations, setDesired, setLocationTags, tagsProblem } from '../api/locations'
+import { getEncryption } from '../api/encryption'
 import { previewLocation } from '../api/locationPreview'
 import { browseDir, lastSegment } from '../api/serverDirs'
 import { useApp } from '../app'
 import { useLoad } from '../hooks'
+import { canEncrypt } from '../model/encryption'
 import { canEnable, configProblem, nameSource } from '../model/driver'
 import { enableWithoutAsking } from '../model/locationPreview'
 import type { Tag } from '../model/tag'
 import { AddLocationDialog, NameTagsDialog } from '../views/LocationDialogs'
 import { Dialog, Note } from '../views/parts'
+import { MasterKeyFlow } from './MasterKeyFlow'
 import { EnableLocation } from './EnableLocation'
 import { navigate } from '../route'
 import { Overlay } from './Overlay'
@@ -27,11 +30,23 @@ interface Named {
 /** 驱动的配置：配置项 → 填的值。 */
 type Config = Record<string, string>
 
+interface NameStep {
+  at: 'name'
+  driver: string
+  config: Config
+  encrypt: boolean
+  source: string
+  name: string
+  tags: Tag[]
+}
+
 type Step =
-  | { at: 'config'; driver?: string; config?: Config; named?: Named }
+  | { at: 'config'; driver?: string; config?: Config; encrypt?: boolean; named?: Named }
   /** 给配置项 key 选目录。 */
-  | { at: 'browse'; driver: string; config: Config; key: string; named?: Named }
-  | { at: 'name'; driver: string; config: Config; source: string; name: string; tags: Tag[] }
+  | { at: 'browse'; driver: string; config: Config; encrypt?: boolean; key: string; named?: Named }
+  /** 选了加密、还没有备份过主密钥：先备份，再到名称与标签。 */
+  | { at: 'master'; then: NameStep }
+  | NameStep
   /** 已经添加好了，是待启用。warning：标签没有设上。 */
   | { at: 'enable'; name: string; warning?: string }
 
@@ -43,6 +58,8 @@ type Step =
 export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) => void; onClose: () => void }) {
   const { locations, notify, reload } = useApp()
   const drivers = useLoad(getDrivers)
+  const encryption = useLoad(getEncryption)
+  const needsBackup = encryption.data != null && encryption.data.current == null && !canEncrypt(encryption.data)
   const [step, setStep] = useState<Step>({ at: 'config' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
@@ -62,7 +79,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     setStep(s)
   }
 
-  const toName = async (driver: string, config: Config, named?: Named) => {
+  const toName = async (driver: string, config: Config, encrypt: boolean, named?: Named) => {
     const d = drivers.data?.find((x) => x.name === driver)
     if (!d) {
       setError('没有可用的驱动。')
@@ -91,10 +108,11 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
       setBusy(false)
     }
     const name = named?.forSource === source ? named.name : lastSegment(source) || d.title
-    if (open.current) go({ at: 'name', driver, config, source, name, tags: named?.tags ?? [] })
+    const next: NameStep = { at: 'name', driver, config, encrypt, source, name, tags: named?.tags ?? [] }
+    if (open.current) go(encrypt && needsBackup ? { at: 'master', then: next } : next)
   }
 
-  const add = async (s: Extract<Step, { at: 'name' }>, v: { name: string; tags: Tag[] }) => {
+  const add = async (s: NameStep, v: { name: string; tags: Tag[] }) => {
     const name = v.name.trim()
     const problem = !name ? '名称不能为空。' : locations.some((l) => l.name === name) ? `已有名为“${name}”的存储位置，换一个名字。` : tagsProblem(v.tags)
     if (problem) {
@@ -104,7 +122,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     setBusy(true)
     setError(undefined)
     try {
-      await addLocation(name, s.driver, s.config)
+      await addLocation(name, s.driver, s.config, s.encrypt)
     } catch (e) {
       setBusy(false)
       setError(errorText(e))
@@ -157,9 +175,22 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
   }
   if (step.at === 'browse') {
     const now = (step.config[step.key] ?? '').trim()
-    const back = (dir: string) => go({ at: 'config', driver: step.driver, config: { ...step.config, [step.key]: dir }, named: step.named })
+    const back = (dir: string) => go({ at: 'config', driver: step.driver, config: { ...step.config, [step.key]: dir }, encrypt: step.encrypt, named: step.named })
     const label = drivers.data?.find((d) => d.name === step.driver)?.settings.find((s) => s.key === step.key)?.label
     return <ServerDirPicker title={step.driver === DIR_DRIVER ? '选择存储位置的目录' : `选择“${label ?? step.key}”`} start={/^(\/|[A-Za-z]:)/.test(now) ? now : ''} onPick={back} onClose={() => back(step.config[step.key] ?? '')} />
+  }
+  if (step.at === 'master') {
+    const { then } = step
+    return (
+      <MasterKeyFlow
+        purpose="start"
+        onClose={onClose}
+        onDone={() => {
+          void encryption.reload()
+          go(then)
+        }}
+      />
+    )
   }
   return (
     <Overlay onClose={onClose}>
@@ -180,12 +211,14 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
           notEnabled={drivers.data.filter(canEnable).map((d) => d.title)}
           initialDriver={step.driver}
           initialConfig={step.config}
+          initialEncrypt={step.encrypt}
+          needsBackup={needsBackup}
           firstData={firstData}
           busy={busy}
           error={error}
           onCancel={onClose}
           onBrowse={(v) => go({ at: 'browse', ...v, named: step.named })}
-          onNext={(v) => void toName(v.driver, v.config, step.named)}
+          onNext={(v) => void toName(v.driver, v.config, v.encrypt, step.named)}
           onOpenDrivers={() => {
             onClose()
             navigate('drivers')
@@ -199,7 +232,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
           busy={busy}
           error={error}
           onCancel={onClose}
-          onBack={(v) => go({ at: 'config', driver: step.driver, config: step.config, named: { forSource: step.source, ...v } })}
+          onBack={(v) => go({ at: 'config', driver: step.driver, config: step.config, encrypt: step.encrypt, named: { forSource: step.source, ...v } })}
           onNext={(v) => void add(step, v)}
         />
       )}

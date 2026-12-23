@@ -119,7 +119,7 @@ export function EnableDriverDialog(p: { d: DriverInfo; host: string; cannotEnabl
     >
       <Note kind="warn">
         <b>启用就是让这个程序在{` ${p.host} `}上运行。</b>
-        它有运行 FileStore 的那个用户的全部权限，能读写那个用户能读写的一切，并看得到交给它的全部数据（FileStore 现在不加密）。只启用信得过的来源。
+        它有运行 FileStore 的那个用户的全部权限，能读写那个用户能读写的一切，并看得到交给它的、没有加密的数据。只启用信得过的来源。
       </Note>
       {p.d.problem && <Note kind="warn">{p.d.problem}。不是你改的就不要启用，先查清楚。</Note>}
       <Kv

@@ -48,6 +48,12 @@ export function policyAttention(status: Status): AttentionItem[] {
   return out
 }
 
+/** 加密的存储位置打不开：这台机器上没有主密钥。概览页列出，导航上计在加密页。 */
+export function encryptionAttention(status: Status): AttentionItem[] {
+  const id = status.masterKeyMissing
+  return id == null ? [] : [{ level: 'bad', title: '这台机器上没有主密钥', detail: `加密的存储位置打不开。导入编号 ${id} 的主密钥的备份就能用，数据没有坏。`, action: { label: '导入', page: 'encryption' } }]
+}
+
 /**
  * 完整性方面需要用户处理的事，概览页列出，导航上计数：上次检查发现没有好副本的 object，
  * 暂停了自动修复的存储位置（照常修复或者重新检查之后消失），上次检查发现、但没有隔离的其他有问题的副本

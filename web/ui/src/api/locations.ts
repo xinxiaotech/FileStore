@@ -12,6 +12,8 @@ export interface ApiLocation {
   /** 点名它的设置，例如“副本要求 异地（第 2 条 · 预期位置）”“备用存储位置”；设置读不出来时为 null。 */
   namedBy: string[] | null
   driver: string
+  /** 之后写进去的加不加密。 */
+  encrypted: boolean
   desired: DesiredState
   /** 下线或排空中：上线、取消排空之后回到的期望状态；不在下线或排空时为 null。 */
   resumeDesired: 'enabled' | 'read-only' | null
@@ -137,6 +139,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     name: l.name,
     namedBy: l.namedBy ?? undefined,
     driver: l.driver,
+    encrypted: l.encrypted,
     tags: l.tags,
     desired: l.desired,
     observed: l.confirming ? 'confirming' : l.attached && l.online ? 'online' : 'offline',
@@ -193,9 +196,9 @@ export const startSpeedTest = (name: string, acceptTraffic: boolean) => post<Sub
 export const DIR_DRIVER = 'local-dir'
 
 /** 添加存储位置。config 是驱动的配置项。添加之后立即接入，但是待启用：用 setDesired 启用之后才往那里放数据。 */
-export const addLocation = (name: string, driver: string, config: Record<string, string>) =>
+export const addLocation = (name: string, driver: string, config: Record<string, string>, encrypt: boolean) =>
   // 配置里可能有密钥，放在请求体里，不进地址。
-  post('/api/location/add', { name, driver }, new URLSearchParams({
+  post('/api/location/add', { name, driver, encrypt }, new URLSearchParams({
     config: Object.entries(config)
       .filter(([, v]) => v.trim())
       .map(([k, v]) => `${k}=${v.trim()}`)
