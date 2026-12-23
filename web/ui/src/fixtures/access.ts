@@ -39,3 +39,9 @@ export const accessExposed: AccessInfo = { ...accessNetwork, webAddress: 'http:/
 
 /** 同上，还放开了用别的地址打开；页面从别的机器打开，不能开关。 */
 export const accessExposedAnyHost: AccessInfo = { ...accessNetwork, auth: false, anyHost: true, canChange: false, webdav: { ...accessNetwork.webdav, on: false } }
+
+/** 在代理后面，没有登录：代理放进来的谁都能用。 */
+export const accessProxyExposed: AccessInfo = { ...accessProxy, auth: false, webdav: { ...accessProxy.webdav, byFlag: false } }
+
+/** 只监听本机、没有登录，为代理放开了用别的地址打开；页面在本机打开。 */
+export const accessLocalAnyHost: AccessInfo = { ...accessLocalWebdav, anyHost: true }

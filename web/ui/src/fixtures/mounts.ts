@@ -1,5 +1,5 @@
 import type { MountsData } from '../model/mounts'
-import { accessExposed, accessExposedAnyHost, accessLocal, accessLocalWebdav, accessNetwork, accessProxy } from './access'
+import { accessExposed, accessExposedAnyHost, accessLocal, accessLocalAnyHost, accessLocalWebdav, accessNetwork, accessProxy, accessProxyExposed } from './access'
 
 export const mountsData: MountsData = {
   host: 'nas-home',
@@ -88,3 +88,5 @@ export const mountsPickerError: MountsData = { ...mountsData, picker: { ...mount
 export const mountsNetwork: MountsData = { ...mountsData, access: accessNetwork }
 export const mountsProxy: MountsData = { ...mountsData, access: accessProxy }
 export const mountsExposed: MountsData = { ...mountsData, access: accessExposed }
+export const mountsProxyExposed: MountsData = { ...mountsData, access: accessProxyExposed }
+export const mountsLocalAnyHost: MountsData = { ...mountsData, access: accessLocalAnyHost }

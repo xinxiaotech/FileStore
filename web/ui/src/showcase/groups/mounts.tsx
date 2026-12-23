@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { daemon } from '../../fixtures/shell'
-import { mountsConfigError, mountsData, mountsEmpty, mountsForbidden, mountsForeground, mountsExposed, mountsMac, mountsNetwork, mountsPickerError, mountsPickerNotEmpty, mountsProxy, mountsUnsupported, mountsWindows } from '../../fixtures/mounts'
+import { mountsConfigError, mountsData, mountsEmpty, mountsForbidden, mountsForeground, mountsExposed, mountsMac, mountsNetwork, mountsPickerError, mountsPickerNotEmpty, mountsLocalAnyHost, mountsProxy, mountsProxyExposed, mountsUnsupported, mountsWindows } from '../../fixtures/mounts'
 import { MountsView, type MountsViewProps } from '../../views/MountsView'
 import type { MountsData } from '../../model/mounts'
 import { Framed } from '../Framed'
@@ -29,6 +29,8 @@ export default {
     { id: 'acc-network', title: '能从网络上连，有登录', desc: '写明谁能连、要登录、地址没有加密，和各系统怎么连。', el: <MountsStory data={mountsNetwork} /> },
     { id: 'acc-proxy', title: '在 HTTPS 代理后面', desc: '服务只监听本机，页面是经代理打开的。WebDAV 由启动参数打开。', el: <MountsStory data={mountsProxy} /> },
     { id: 'acc-exposed', title: '能从网络上连，没有登录', desc: '顶上用红色说明有什么危险、怎么办。', el: <MountsStory data={mountsExposed} /> },
+    { id: 'acc-proxy-exposed', title: '经代理能连到，没有登录', desc: '服务只监听本机，但页面是经代理打开的：代理放进来的谁都能用，同样用红色说明。', el: <MountsStory data={mountsProxyExposed} /> },
+    { id: 'acc-local-any-host', title: '只监听本机，放开了用别的地址打开', desc: '为代理准备的设置，没有登录：页面在本机打开，看不出有没有代理，照实说前面有代理时会怎样。', el: <MountsStory data={mountsLocalAnyHost} /> },
     { id: 'acc-webdav-failed', title: 'WebDAV 没有打开', desc: '开关记不进本机配置，所以没有打开，写明原因。', el: <MountsStory data={mountsEmpty} webdavError="没有打开：写本机配置 /home/user/.config/filestore/mounts/fs-3f9a6c1e2b7d4a50.txt 失败：No space left on device (os error 28)" /> },
     { id: 'mnt-win', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
     { id: 'mnt-mac', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },
