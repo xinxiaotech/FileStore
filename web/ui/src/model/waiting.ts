@@ -40,7 +40,7 @@ export interface Waiting {
   /** 从什么时候开始数的（毫秒）。 */
   countedAt: number
   locations: WaitingAt[]
-  /** 触到保留空间的存储位置上，有多少缓存副本因此腾不出来，和在等哪些存储位置。 */
+  /** 触到保留空间的存储位置上，有多少副本因此腾不出来，和在等哪些存储位置。 */
   short: (Amount & { location: string; waitingFor: string[] })[]
   /** 不是在等哪个存储位置，是别的副本读不出来，因而没有删的。 */
   unread: Unread

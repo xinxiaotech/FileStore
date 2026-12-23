@@ -1689,12 +1689,14 @@ pub(crate) fn maintain_status(
                 name(loc)
             ));
         }
-        for (loc, (a, _)) in &waits.short {
+        for (loc, (a, needs)) in &waits.short {
+            let needs: Vec<String> = needs.iter().map(&name).collect();
             todo.push(format!(
-                "{} 触到了保留空间，那里有 {} 份（{}）缓存副本因此腾不出来",
+                "{} 触到了保留空间，那里有 {} 份副本（{}）可以删，要先等 {} 上线，现在腾不出来",
                 name(loc),
                 a.0,
-                filestore_core::reserve::size_text(a.1)
+                filestore_core::reserve::size_text(a.1),
+                needs.join("、")
             ));
         }
     }
@@ -2189,7 +2191,16 @@ pub(crate) fn print_waiting(
             lines.push(format!("    ……还有 {} 个", w.files - paths.len()));
         }
         if w.batch != Default::default() {
-            lines.push(format!("  不想等：maintain drop-waiting {}", name(loc)));
+            // 默认只删到期的缓存副本：在等的都是多余的副本时，不加 --surplus 什么也删不了。
+            let surplus = if w.batch.cache.0 == 0 {
+                " --surplus"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  不想等：maintain drop-waiting {}{surplus}",
+                name(loc)
+            ));
         }
     }
     let unread = layer.unconfirmed().map_err(|e| e.to_string())?;

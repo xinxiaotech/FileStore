@@ -3600,6 +3600,11 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     assert_eq!(objects("d2"), 2);
     let listed = cli(&db, &["maintain", "waiting"]);
     assert!(listed.contains("等 d1 上线"), "{listed}");
+    // 在等的只有多余的副本：照着提示做删得了。
+    assert!(
+        listed.contains("maintain drop-waiting d1 --surplus"),
+        "{listed}"
+    );
     assert!(listed.contains("/a.bin"), "{listed}");
 
     // 命令行先说明，给确认码；默认不删多余的副本。
