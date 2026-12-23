@@ -594,7 +594,15 @@ fn browse_upload_download_delete_and_guard_rails() {
     );
     // 等着做完的检查也登记成结束的任务，记下了结果；常驻进程定期做的几种任务列出安排。
     let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
-    let t = tasks();
+    // 常驻进程自己的调和、快照可能正在做，或者在它之后才做完：等到都做完，不管次序。
+    let mut t = tasks();
+    for _ in 0..1200 {
+        if t.starts_with("{\"running\":[],\"queued\":[],\"finished\":[") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        t = tasks();
+    }
     assert!(
         t.starts_with("{\"running\":[],\"queued\":[],\"finished\":[{\"id\":")
             && t.contains(",\"task\":\"check\",\"origin\":\"manual\",")
