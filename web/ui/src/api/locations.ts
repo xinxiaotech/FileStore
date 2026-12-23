@@ -186,26 +186,18 @@ export const getLocations = async () => (await getApiLocations()).map(toLocation
 /** 开始测一个存储位置的速度，在后台做，立刻返回。acceptTraffic：在网络上的，用户已经知道会占用多少流量。 */
 export const startSpeedTest = (name: string, acceptTraffic: boolean) => post<Submitted>('/api/location/speed-test', { name, accept_traffic: acceptTraffic || undefined })
 
-/** 一种驱动：name 是添加存储位置时用的名字，description 是一句说明。 */
-export interface ApiDriver {
-  name: string
-  description: string
-}
-
-export const getDrivers = () => get<ApiDriver[]>('/api/drivers')
-
-/** 配置里只有一个目录路径（配置项 path）的驱动。驱动还不能声明自己的配置项，界面只会填这一种。 */
+/** 内置的本地目录驱动：目录要已经在，下一步之前就能先看一眼。 */
 export const DIR_DRIVER = 'local-dir'
 
 /** 添加存储位置。config 是驱动的配置项。添加之后立即接入，但是待启用：用 setDesired 启用之后才往那里放数据。 */
 export const addLocation = (name: string, driver: string, config: Record<string, string>) =>
-  post('/api/location/add', {
-    name,
-    driver,
+  // 配置里可能有密钥，放在请求体里，不进地址。
+  post('/api/location/add', { name, driver }, new URLSearchParams({
     config: Object.entries(config)
-      .map(([k, v]) => `${k}=${v}`)
+      .filter(([, v]) => v.trim())
+      .map(([k, v]) => `${k}=${v.trim()}`)
       .join('\n'),
-  })
+  }))
 
 /** 设置期望状态。接口按名称找存储位置。 */
 export const setDesired = (name: string, desired: Exclude<DesiredState, 'pending'>) => post('/api/location/desired', { name, desired })

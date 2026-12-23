@@ -16,12 +16,13 @@
   - [concurrency.md](concurrency.md) — 并发：blob 锁与缓冲、读的一致性
 - 存储层
   - [storage-layer.md](storage-layer.md) — 驱动接口、错误分类、持久性约定、存储管理器、本地目录驱动
+  - [external-drivers.md](external-drivers.md) — 外部驱动：说明文件、启用、进程、协议、测试命令、rclone 驱动
 - 检查工具
   - [integrity.md](integrity.md) — 数据完整性：校验和、读路径上的校验、检查与修复、局限
   - （未设计）核对孤儿 blob、孤儿 object、指向不存在 blob 的记录
 - 控制面（与上面各层并列，不在数据路径上）
   - [locations.md](locations.md) — 存储位置管理：存储位置的状态，以及添加、只读、下线、上线、排空、移除
-  - 驱动管理：目前只在 [layering.md](layering.md) 的“驱动管理”一节中描述
+  - 驱动管理：[layering.md](layering.md) 的“驱动管理”一节；用户自己装的驱动见 [external-drivers.md](external-drivers.md)
   - [speed-test.md](speed-test.md) — 测速：存储位置测速、目录测速，量什么、临时数据怎么清理
 - 测试与验证
   - [testing.md](testing.md) — 参照模型、随机测试、崩溃与故障注入、构建顺序、端到端场景

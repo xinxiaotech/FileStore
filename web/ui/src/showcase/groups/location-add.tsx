@@ -1,4 +1,5 @@
 import { fresh } from '../../fixtures/locations'
+import { exampleKinds, localDir, rclone } from '../../fixtures/drivers'
 import { computing, enableCannotWrite, enableCopies, enableManyRoutes, failed, previewNothing, ready } from '../../fixtures/locationPreview'
 import { AddLocationDialog, EnablePreviewDialog, NameTagsDialog } from '../../views/LocationDialogs'
 import { ServerDirDialog } from '../../views/ServerDirDialog'
@@ -10,7 +11,10 @@ export default {
   title: '存储位置 · 添加与启用',
   order: 80,
   stories: [
-    { id: 'dlg-add', title: '添加存储位置', desc: '', bare: true, el: <AddLocationDialog drivers={[{ value: 'local', label: '本地目录' }, { value: 'cloud', label: '网盘' }, { value: 'object', label: '对象存储' }]} initialDir="/mnt/new-disk" systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
+    { id: 'dlg-add', title: '添加存储位置', desc: '内置的本地目录驱动。', bare: true, el: <AddLocationDialog drivers={[localDir, rclone]} initialConfig={{ path: '/mnt/new-disk' }} systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
+    { id: 'dlg-add-external', title: '添加存储位置：外部驱动', desc: '表单按驱动的说明文件生成；说明它看得到数据、占流量。', bare: true, el: <AddLocationDialog drivers={[localDir, rclone]} initialDriver="rclone" initialConfig={{ remote: '网盘加密', path: 'filestore' }} onCancel={noop} onNext={noop} onBrowse={noop} /> },
+    { id: 'dlg-add-kinds', title: '添加存储位置：各种配置项', desc: '文字、数字、选择、密钥（不显示）、路径，必填和可以不填的，有默认值的；必填的没有填时留在这一步。', bare: true, el: <AddLocationDialog drivers={[localDir, exampleKinds]} initialDriver={exampleKinds.name} error="先填服务器。" onCancel={noop} onNext={noop} onBrowse={noop} /> },
+    { id: 'dlg-add-not-enabled', title: '添加存储位置：有驱动还没有启用', desc: '装着、还没有启用的不能选，指到驱动页。', bare: true, el: <AddLocationDialog drivers={[localDir]} notEnabled={[rclone.title]} initialConfig={{ path: '' }} onOpenDrivers={noop} onCancel={noop} onNext={noop} onBrowse={noop} /> },
     { id: 'dlg-pick-dir', title: '添加存储位置：选目录', desc: '点“浏览…”后由服务端列出运行服务的那台机器上的目录：点目录名进入，选的是当前所在的目录；可以顺手新建一个。', bare: true, el: <ServerDirDialog title="选择存储位置的目录" host="nas" path="/mnt" dirs={['new-disk', 'seagate4t', 'wd8t']} canUp onUp={noop} onOpen={noop} onHome={noop} onMkdir={noop} onChoose={noop} onCancel={noop} /> },
     { id: 'dlg-pick-dir-failed', title: '添加存储位置：目录列不出来', desc: '写明服务端给的原因，可以回到默认目录；也可以取消后自己填路径。', bare: true, el: <ServerDirDialog title="选择存储位置的目录" host="nas" path="/mnt/new-disk" error="/mnt/new-disk：权限不够" canUp={false} onUp={noop} onOpen={noop} onHome={noop} onMkdir={noop} onChoose={noop} onCancel={noop} /> },
     { id: 'dlg-add-tags', title: '添加存储位置：名称与标签', desc: '标签全由用户填；用例子说明 disk 和 media 两个常用的键。添加之后是待启用，再看启用会复制什么。', bare: true, el: <NameTagsDialog suggestedName="新盘" suggestedTags={[]} onCancel={noop} onBack={noop} onNext={noop} /> },

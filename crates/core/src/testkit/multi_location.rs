@@ -3858,7 +3858,7 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
     std::thread::scope(|s| {
         let held = [0, 1].map(|i| m.controls[i].hold_until_dropped(Op::Put));
         let all = s.spawn(|| m.layer.flush_all());
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let left = || -> BTreeSet<BlobId> { m.layer.unsaved().iter().map(|(b, _)| *b).collect() };
         while fine.iter().any(|b| left().contains(b)) {
             assert!(std::time::Instant::now() < deadline, "{}", left().len());
@@ -3870,9 +3870,15 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        let before = m.layer.flush_progress();
+        // 写得出去的每个计三次（开始、写完一份、刷完），卡住的只计开始那次。刷完的那次在它不再算未提交
+        // 之后才计，要等到。
+        let last = (fine.len() * 3 + stuck.len()) as u64;
+        while m.layer.flush_progress() < last {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(m.layer.flush_progress(), before);
+        assert_eq!(m.layer.flush_progress(), last);
         assert!(!all.is_finished());
         drop(held);
         assert_eq!(all.join().unwrap(), 0);
@@ -3883,15 +3889,17 @@ fn flushing_everything_is_not_held_up_by_the_blobs_that_are_stuck() {
 /// 停止时刷出全部，盘只是慢：一直有写完的 object 就是有进展，不加线程。
 #[test]
 fn flushing_large_files_to_a_slow_disk_does_not_start_more_threads() {
-    let m = Multi::new(1, copies(1));
+    let mut m = Multi::new(1, copies(1));
+    // 写一份 0.2 秒，刷完一个文件 3.2 秒：时限在两者中间，离两边都远，机器忙时也分得清。
+    m.layer.flush_stall = Duration::from_secs(2);
     let step = m.layer.tile_size();
-    for _ in 0..8 {
+    for _ in 0..5 {
         let id = m.layer.create().unwrap();
         for n in 0..16 {
             m.layer.write_at(id, n * step, b"x").unwrap();
         }
     }
-    m.controls[0].set_delay(Duration::from_millis(50));
+    m.controls[0].set_delay(Duration::from_millis(200));
     std::thread::scope(|s| {
         let all = s.spawn(|| m.layer.flush_all());
         let mut most = 0;

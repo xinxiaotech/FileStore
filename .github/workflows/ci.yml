@@ -101,11 +101,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            exe: filestore
+            exe: ""
           - os: macos-latest
-            exe: filestore
+            exe: ""
           - os: windows-latest
-            exe: filestore.exe
+            exe: .exe
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -116,11 +116,20 @@ jobs:
       - name: macFUSE
         if: runner.os == 'macOS'
         run: brew install --cask macfuse && brew install pkgconf
-      - run: cargo build --release -p filestore-cli
+      - run: cargo build --release -p filestore-cli -p filestore-driver-rclone
       - uses: actions/upload-artifact@v7
         with:
           name: filestore-${{ matrix.os }}
-          path: target/release/${{ matrix.exe }}
+          path: target/release/filestore${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 3
+      # rclone 驱动：程序和说明文件，两个都放进驱动目录的 rclone/ 里。
+      - run: mkdir driver-package && cp target/release/filestore-driver-rclone${{ matrix.exe }} crates/driver-rclone/driver.json driver-package/
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: filestore-driver-rclone-${{ matrix.os }}
+          path: driver-package
           if-no-files-found: error
           retention-days: 3
 

@@ -96,7 +96,9 @@ impl DataLayer {
         let mut all = true;
         for (object, replicas) in self.blob_replicas(id, true)? {
             for r in replicas {
-                all &= self.store(r.loc).is_some_and(|s| s.drop_cache(object));
+                all &= self
+                    .store(r.loc)
+                    .is_some_and(|s| s.drop_cache(object) || s.network());
             }
         }
         Ok(all)

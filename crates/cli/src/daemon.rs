@@ -10,7 +10,7 @@ use filestore_core::clock::SystemClock;
 use filestore_core::data::DataLayer;
 use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
-use filestore_core::storage::{LocationId, builtin_drivers};
+use filestore_core::storage::LocationId;
 use filestore_web::MountFlags;
 
 use crate::blob::blob;
@@ -215,6 +215,7 @@ impl Daemon {
                 }
                 close_down(&db_path, &meta, &layer, CLOSE_LIMIT_FORCED);
                 let _ = std::fs::remove_file(remote::endpoint_path(&db_path));
+                filestore_core::storage::external::kill_all();
                 std::process::exit(1);
             }
         });
@@ -418,7 +419,7 @@ pub(crate) fn start_daemon(
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta, events, live) = (
+        let (fs, layer, mounts, tasks, meta, events, live, drivers) = (
             fs.clone(),
             o.layer.clone(),
             mounts.clone(),
@@ -426,6 +427,7 @@ pub(crate) fn start_daemon(
             o.meta.clone(),
             events.clone(),
             o.live.clone(),
+            o.drivers.clone(),
         );
         Arc::new(
             move |args: Vec<String>,
@@ -447,7 +449,7 @@ pub(crate) fn start_daemon(
                         name, yes, wait, ..
                     }) => {
                         // 可能刚添加，下一次探测还没到：先接入。
-                        live.attach_added(&layer, &builtin_drivers());
+                        live.attach_added(&layer, &drivers);
                         crate::speed_cmd::location_in_daemon(
                             &meta, &tasks, &layer, &live, &events, &name, yes, wait, io.out,
                         )
@@ -566,7 +568,7 @@ pub(crate) fn start_daemon(
                         | LocationCommand::Remove { dry_run: true, .. }),
                     ) => {
                         // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
-                        live.attach_added(&layer, &builtin_drivers());
+                        live.attach_added(&layer, &drivers);
                         live.invalidate();
                         // 读完（空的）标准输入，之后才看得出命令行还在不在。
                         let _ = std::io::copy(io.stdin, &mut std::io::sink());
@@ -735,6 +737,7 @@ pub(crate) fn start_daemon(
                 meta: o.meta.clone(),
                 layer: o.layer.clone(),
                 live: o.live.clone(),
+                drivers: crate::drivers_cmd::drivers(),
                 events,
                 db_path: o.db_path.display().to_string(),
                 mounts: Some(mounts.clone()),
@@ -804,7 +807,7 @@ mod tests {
             filestore_core::locations::set_desired(&meta, name, enabled).unwrap();
         }
         drop(meta);
-        let o = open_with(&Some(db), Need::Daemon, &drivers).unwrap();
+        let o = open_with(&Some(db), Need::Daemon, Arc::new(drivers)).unwrap();
         (start_daemon(o, None, false, Arc::new(|| {})).unwrap(), mem)
     }
 

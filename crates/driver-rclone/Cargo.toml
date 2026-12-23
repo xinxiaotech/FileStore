@@ -1,0 +1,24 @@
+[package]
+name = "filestore-driver-rclone"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# 外部驱动是单独的程序，只靠协议和 FileStore 通信：不依赖别的 crate 里的代码。
+[dependencies]
+getrandom = "0.4.4"
+serde_json = "1"
+
+# rclone 随驱动一起结束。
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
+
+# 租约里要有这台机器的标识。
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# 测试经 FileStore 真的启动驱动，跑同一套存储约定。
+filestore-core = { path = "../core" }
+tempfile = "3"
