@@ -36,8 +36,8 @@ struct Notes {
 #[derive(Default)]
 pub(crate) struct Verified {
     notes: Mutex<Notes>,
-    /// 写回一次只做一个，先后记下的才不会倒过来写。
-    flushing: Mutex<()>,
+    /// 写回一次只做一个，先后记下的才不会倒过来写。里面是上一次写回的时间，看得出时钟往回走过。
+    flushing: Mutex<Option<Timestamp>>,
 }
 
 impl Verified {
@@ -317,15 +317,42 @@ impl DataLayer {
         }
     }
 
-    /// 把记下的核对结果写进元数据库：通过的时间只增不减，读出来有问题的清空。返回更新的行数。
+    /// 清掉比现在还晚的核对时间：记下它时时钟快了，不知道其实是什么时候。留着的话，等时钟走到那里它就
+    /// 像刚核对过。
+    fn forget_future(&self, now: Timestamp) -> Result<(), DataError> {
+        const FUTURE: &str = "quarantined_at IS NULL AND verified_at > ?1
+                              AND location_id IN (SELECT DISTINCT location_id FROM location)";
+        self.meta.with(|c| {
+            // 几乎总是没有：先看一眼（走索引），没有就不写。
+            if c.prepare(&format!("SELECT 1 FROM replica WHERE {FUTURE}"))?
+                .exists([ts(now)])?
+            {
+                c.execute(
+                    &format!("UPDATE replica SET verified_at=NULL WHERE {FUTURE}"),
+                    [ts(now)],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 把记下的核对结果写进元数据库：通过的时间只增不减（元数据库里比现在还晚的不算，照样换掉），读
+    /// 出来有问题的清空。进程里第一次写回时、发现时钟往回走过时，先清掉比现在还晚的。返回更新的行数。
     /// 没写进去的（副本已被移除等）直接丢弃：最坏只是之后多核对一次；要清空的没写成时留着下次再写。
     /// 记下之后被隔离的副本不写通过的时间：它已经不是通过核对的副本。
     pub fn flush_verified(&self) -> usize {
-        let _one_at_a_time = self
+        let mut last = self
             .verified
             .flushing
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = self.clock.now();
+        if last.is_none_or(|t| t > now) && self.forget_future(now).is_err() {
+            // 下次再清。
+            *last = None;
+        } else {
+            *last = Some(now);
+        }
         let pending: Vec<(Key, Option<Timestamp>)> = {
             let mut notes = self.verified.notes.lock().unwrap();
             notes.writing = std::mem::take(&mut notes.new);
@@ -334,6 +361,8 @@ impl DataLayer {
         if pending.is_empty() {
             return 0;
         }
+        // 取走之后再看一次时间：取走之前刚记下的不会比它晚。
+        let now = self.clock.now();
         let written = self.meta.with(|c| {
             let tx = c.transaction()?;
             let mut n = 0;
@@ -341,7 +370,7 @@ impl DataLayer {
                 let mut passed = tx.prepare(
                     "UPDATE replica SET verified_at=?3
                      WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL
-                       AND (verified_at IS NULL OR verified_at < ?3)",
+                       AND (verified_at IS NULL OR verified_at < ?3 OR verified_at > ?4)",
                 )?;
                 let mut failed = tx.prepare(
                     "UPDATE replica SET verified_at=NULL
@@ -350,7 +379,9 @@ impl DataLayer {
                 for ((object, loc), at) in &pending {
                     let (object, loc) = (object.0.as_slice(), loc.0.as_slice());
                     n += match at {
-                        Some(at) => passed.execute(params![object, loc, ts(*at)])?,
+                        // 记下之后时钟往回走过：不知道是什么时候，当没有核对过。
+                        Some(at) if *at > now => 0,
+                        Some(at) => passed.execute(params![object, loc, ts(*at), ts(now)])?,
                         None => failed.execute(params![object, loc])?,
                     };
                 }

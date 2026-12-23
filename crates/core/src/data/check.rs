@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use super::repair::{Found, Scope};
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, to16};
+use super::{DataError, DataLayer, is_intact, to16, ts};
 use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 use rusqlite::params;
@@ -286,18 +286,18 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// `since`（毫秒）之后核对通过的副本。被隔离的、之后又查出有问题而暂缓修复的不算：它们要重新读。
+    /// `since`（毫秒）之后核对通过的副本。核对时间比现在还晚的（时钟不准）、被隔离的、之后又查出有问题而暂缓修复的不算：它们要重新读。
     fn passed_since(&self, since: u64) -> Result<BTreeSet<(ObjectId, LocationId)>, DataError> {
         self.flush_verified();
         self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT object_id, location_id FROM replica r
-                 WHERE verified_at > ?1 AND quarantined_at IS NULL
+                 WHERE verified_at > ?1 AND verified_at <= ?2 AND quarantined_at IS NULL
                    AND NOT EXISTS (SELECT 1 FROM repair_held h
                                    WHERE h.object_id = r.object_id
                                      AND h.location_id = r.location_id)",
             )?;
-            let rows = stmt.query_map([since as i64], |r| {
+            let rows = stmt.query_map([since as i64, ts(self.clock.now())], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
             let mut out = BTreeSet::new();

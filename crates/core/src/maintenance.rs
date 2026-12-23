@@ -1725,7 +1725,10 @@ mod tests {
         let r = layer.check_after_recovery_with(&mut |_, _| true).unwrap();
         assert_eq!(r.missing.len(), 2);
         crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
-        objects.iter().for_each(|o| sql(later, *o));
+        // 恢复之后核对通过的。
+        std::thread::sleep(Duration::from_millis(5));
+        let passed = later.replace("4000000000000", &crate::tasks::now_ms().to_string());
+        objects.iter().for_each(|o| sql(&passed, *o));
         sql(
             "INSERT INTO repair_held(object_id, location_id, reason, found_at)
              SELECT object_id, location_id, 'missing', 1 FROM replica WHERE object_id=?1",

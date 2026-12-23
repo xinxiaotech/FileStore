@@ -8,6 +8,7 @@ use proptest::prelude::*;
 use super::multi_location::{
     Multi, POLICY_VARIANTS, blob_of_objects, cached, copies, lid, policy_variant, spare_selector,
 };
+use crate::clock::Clock;
 use crate::confirm_window;
 use crate::data::{BlobId, QuarantineReason, QuarantineSelection};
 use crate::meta::Meta;
@@ -233,6 +234,34 @@ fn confirmations_from_before_a_recovery_do_not_count_after_it() {
         assert_eq!(m.layer.reconcile().unwrap().removed, 0);
         assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     }
+}
+
+/// 时钟快过一阵子：那时记下的核对时间比现在还晚，不算数，之后核对过就换成真的；没有再核对的，等时钟
+/// 走到那个时间也不能算刚核对过。
+#[test]
+fn a_time_from_a_clock_that_was_ahead_neither_sticks_nor_comes_true_later() {
+    let ahead = |m: &Multi| {
+        let real = m.clock.now();
+        m.clock.advance(DAY * 10);
+        m.layer.check().unwrap();
+        m.clock.set(real);
+        real
+    };
+    let m = Multi::new(2, named(&[0, 1]));
+    let (_, o) = one_object(&m);
+    let real = ahead(&m);
+    m.layer.check().unwrap();
+    assert_eq!(m.verified_times()[&(o, lid(0))], Some(real.0 as i64));
+
+    let m = Multi::new(2, named(&[0, 1]));
+    let (id, o) = one_object(&m);
+    ahead(&m);
+    m.layer.flush_verified();
+    m.controls[0].remove_directly(o);
+    m.clock.advance(DAY * 10);
+    m.set_policy(named(&[0]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
 /// 处理同一个 object 的途中，刚读过是好的那份又被别处读出了问题：不再算数。
