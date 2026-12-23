@@ -1,7 +1,7 @@
 //! 把命名层挂载成 FUSE 文件系统。
 //!
-//! 内核通过 inode 编号访问：根目录编号 1，与命名层一致。目录读取在打开时取一份快照，
-//! 偏移就是快照里的序号。每次 `flush`（对应应用的 close）和 `fsync` 都把数据刷出。
+//! 内核通过 inode 编号访问：根目录编号 1，与命名层一致。读目录的偏移是目录项的位置
+//! （见 [`Fs::readdir_from`]），不依赖这一次打开。每次 `flush`（对应应用的 close）和 `fsync` 都把数据刷出。
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use filestore_core::clock::Timestamp;
 use filestore_core::naming::{
-    Attr, Ctx, DirEntry, Entry, Fs, FsError, Kind, RenameFlags as NameRenameFlags, SetAttr,
+    Attr, Ctx, DirEntry, Entry, Fs, FsError, Kind, RenameFlags as NameRenameFlags, SetAttr, Watch,
     XattrFlag,
 };
 use fuser::{
@@ -22,13 +22,32 @@ use fuser::{
     TimeOrNow, WriteFlags,
 };
 
-/// 内核缓存属性和目录项的时间。命名层是唯一的写者，但网络之外的修改（命令行直接改库）
-/// 要等这么久才会被挂载点看到。
+/// 内核缓存属性和目录项的时间：在别的入口（别的挂载、网页、命令行）做的修改，最多过这么久看得到。
 const TTL: Duration = Duration::from_secs(1);
 const BLOCK: u32 = 4096;
+/// inode 的“代”，用来区分先后用过同一个编号的两个文件。编号从不重复使用，所以是个常数，
+/// 重启之后也不变。
+const GENERATION: Generation = Generation(0);
 
+/// 读目录一次从元数据库取多少项。内核一次只要几十到几百项，剩下的留给下一次。
+const DIR_BATCH: usize = 1000;
+
+/// 打开的目录：从 `after` 这个位置往后取来、还没有读完的一批。
+#[derive(Default)]
 struct DirHandle {
-    entries: Vec<(u64, FileType, String)>,
+    after: u64,
+    entries: Vec<DirEntry>,
+}
+
+impl DirHandle {
+    /// 位置 `offset` 之后的几项；手里没有接得上的是 `None`。
+    fn rest(&self, offset: u64) -> Option<&[DirEntry]> {
+        let last = self.entries.last()?.pos;
+        if offset < self.after || offset >= last {
+            return None;
+        }
+        Some(&self.entries[self.entries.partition_point(|e| e.pos <= offset)..])
+    }
 }
 
 struct FileHandleState {
@@ -44,6 +63,14 @@ pub struct FuseFs {
     dirs: Mutex<HashMap<u64, DirHandle>>,
     /// 会话结束了：挂载已经不在（见 [`Detach::gone`]）。
     gone: Arc<AtomicBool>,
+    /// 在别处改了的 inode，要告诉这个挂载的内核（见 [`tell_kernel`]）。
+    watch: Arc<Watch>,
+}
+
+impl Drop for FuseFs {
+    fn drop(&mut self) {
+        self.fs.unwatch(&self.watch);
+    }
 }
 
 impl FuseFs {
@@ -54,6 +81,7 @@ impl FuseFs {
     /// 只暴露 `root` 这个目录以下的部分，它在挂载点上就是根目录。
     pub fn with_root(fs: Arc<Fs>, root: u64) -> Self {
         FuseFs {
+            watch: fs.watch(),
             fs,
             root,
             next_fh: AtomicU64::new(1),
@@ -73,6 +101,21 @@ impl FuseFs {
         if ino == self.root { 1 } else { ino }
     }
 
+    /// 按内核给的编号找回一个 inode，或者它（目录）的上一级。只找得到这个挂载里的；不检查权限，
+    /// 能这样问的只有内核里的导出代码，拿到之后的访问照常检查。
+    fn by_number(&self, n: INodeNo, parent: bool) -> Result<Attr, FsError> {
+        // 这个挂载的根目录给内核的编号总是 1，用别的编号来问的是以前按别的子目录挂载时留下的。
+        if n.0 == self.root && self.root != 1 {
+            return Err(FsError::NotFound);
+        }
+        let ino = self.i(n);
+        if parent {
+            self.fs.parent_by_number(self.root, ino)
+        } else {
+            self.fs.by_number(self.root, ino)
+        }
+    }
+
     fn attr(&self, a: &Attr) -> FileAttr {
         let mut x = attr(a);
         x.ino = INodeNo(self.out(a.ino));
@@ -84,45 +127,38 @@ impl FuseFs {
     }
 }
 
-fn ctx(req: &Request) -> Ctx {
-    Ctx {
-        uid: req.uid().unwrap_or(0),
-        gid: req.gid().unwrap_or(0),
-        groups: vec![],
-        owner: None,
+/// 内核在把请求发过来之前已经查过权限，这里不再查。
+///
+/// 请求里只有 uid 和 gid，没有附加组，也没有调用者的内核权限；内核手里才是完整的身份（挂载时总是带
+/// `default_permissions`，见 [`config`]），再按不完整的查一遍只会错拒靠附加组才有权限的人。附加组也不能
+/// 从 `/proc/<pid>/status` 补：调用者在别的 PID 命名空间里时编号对不上，是内核里的 NFS 服务时那里写的
+/// 是服务线程自己的，不是客户端的。
+///
+/// 代价：内核按它缓存的属性判断，在别的入口（网页、命令行）改的权限最多过 [`TTL`] 才对新的打开和按路径的
+/// 访问生效。经已经打开的文件改属性时它不管缓存多旧，所以那时命名层再对一遍属主（见 [`Fs::setattr`]）。
+///
+/// 只在 Linux 上这样做；macFUSE 是不是查得同样全没有核对过，那里仍然再查一遍，附加组当作没有。
+const CHECKED_BY_KERNEL: bool = cfg!(target_os = "linux");
+
+impl FuseFs {
+    fn ctx(&self, req: &Request) -> Ctx {
+        Ctx {
+            uid: req.uid().unwrap_or(0),
+            gid: req.gid().unwrap_or(0),
+            groups: vec![],
+            owner: None,
+            access_checked: CHECKED_BY_KERNEL,
+            via: Some(self.watch.id()),
+        }
     }
-}
 
-/// 带附加组的调用者身份：请求里只有 uid 和 gid，附加组要从进程信息里读。
-/// 只在需要按组判断的操作（改属主属组）里用。读不到时退回没有附加组。
-fn ctx_with_groups(req: &Request) -> Ctx {
-    let mut c = ctx(req);
-    c.groups = supplementary_groups(req.pid());
-    c
-}
-
-/// Linux 从 `/proc` 读。其他系统没有这个办法，退回没有附加组：
-/// 非属主的用户按附加组改组归属会被拒绝，其余不受影响。
-#[cfg(target_os = "linux")]
-fn supplementary_groups(pid: u32) -> Vec<u32> {
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return vec![];
-    };
-    status
-        .lines()
-        .find(|l| l.starts_with("Groups:"))
-        .map(|line| {
-            line.trim_start_matches("Groups:")
-                .split_whitespace()
-                .filter_map(|g| g.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn supplementary_groups(_pid: u32) -> Vec<u32> {
-    vec![]
+    /// 读写扩展属性用的身份：内核只对这几类名字查权限，别的（`system.`）留给文件系统查。
+    fn ctx_xattr(&self, req: &Request, name: &str) -> Ctx {
+        let by_kernel = ["user.", "trusted.", "security."];
+        let mut c = self.ctx(req);
+        c.access_checked &= by_kernel.iter().any(|p| name.starts_with(p));
+        c
+    }
 }
 
 // macOS 上同样的两个意思叫 RENAME_EXCL 和 RENAME_SWAP。
@@ -137,6 +173,15 @@ const EXCHANGE: fuser::RenameFlags = fuser::RenameFlags::RENAME_EXCHANGE;
 
 fn err(e: &FsError) -> Errno {
     Errno::from_i32(e.errno())
+}
+
+/// 按编号（而不是按名字）操作的错误：inode 已经不在了是 `ESTALE`。内核收到它会按名字重新找一次，
+/// 真没有了再告诉程序“不存在”；经 NFS 访问的机器也据此知道手里的文件作废了。
+fn gone(e: &FsError) -> Errno {
+    match e {
+        FsError::NotFound => Errno::ESTALE,
+        e => err(e),
+    }
 }
 
 fn time(t: Timestamp) -> SystemTime {
@@ -190,13 +235,29 @@ fn timestamp(t: TimeOrNow, now: Timestamp) -> Timestamp {
 }
 
 impl fuser::Filesystem for FuseFs {
+    /// 声明能按编号找回 inode（见 [`FuseFs::by_number`]）。不声明时，内核里没有记录的编号一律算失效：
+    /// 重启之后，经 NFS 访问的机器手里的文件和目录就全部作废，要重新挂载。
+    #[cfg(target_os = "linux")]
+    fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        // 内核不支持时照常挂载，只是不能这样恢复。
+        let _ = config.add_capabilities(fuser::InitFlags::FUSE_EXPORT_SUPPORT);
+        Ok(())
+    }
+
     fn lookup(&self, req: &Request, parent: INodeNo, n: &OsStr, reply: ReplyEntry) {
+        // 平常走路径时 `.` 和 `..` 由内核处理，不会发到这里；发来的是按编号找回 inode。
+        if n == "." || n == ".." {
+            return match self.by_number(parent, n == "..") {
+                Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
+                Err(e) => reply.error(gone(&e)),
+            };
+        }
         let n = match name(n) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.lookup(&ctx(req), self.i(parent), n) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+        match self.fs.lookup(&self.ctx(req), self.i(parent), n) {
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -204,7 +265,7 @@ impl fuser::Filesystem for FuseFs {
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         match self.fs.getattr(self.i(ino)) {
             Ok(a) => reply.attr(&TTL, &self.attr(&a)),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -259,22 +320,23 @@ impl fuser::Filesystem for FuseFs {
                 new != cur.mode && new == cur.mode & !0o6000
             });
         let c = if only_mode && (kill_suid_gid || only_clears_priv_bits) {
-            Ctx::root()
-        } else if set.uid.is_some() || set.gid.is_some() {
-            ctx_with_groups(req)
+            Ctx {
+                via: Some(self.watch.id()),
+                ..Ctx::root()
+            }
         } else {
-            ctx(req)
+            self.ctx(req)
         };
         match self.fs.setattr(&c, self.i(ino), &set) {
             Ok(a) => reply.attr(&TTL, &self.attr(&a)),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         match self.fs.readlink(self.i(ino)) {
             Ok(t) => reply.data(t.as_bytes()),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -305,13 +367,13 @@ impl fuser::Filesystem for FuseFs {
         };
         let (m, u) = ((mode & 0o7777) as u16, umask as u16);
         let r = if kind == Kind::File {
-            self.fs.create(&ctx(req), self.i(parent), n, m, u)
+            self.fs.create(&self.ctx(req), self.i(parent), n, m, u)
         } else {
             self.fs
-                .mknod(&ctx(req), self.i(parent), n, kind, m, u, rdev)
+                .mknod(&self.ctx(req), self.i(parent), n, kind, m, u, rdev)
         };
         match r {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -331,13 +393,13 @@ impl fuser::Filesystem for FuseFs {
             Err(e) => return reply.error(e),
         };
         match self.fs.mkdir(
-            &ctx(req),
+            &self.ctx(req),
             self.i(parent),
             n,
             (mode & 0o7777) as u16,
             umask as u16,
         ) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -347,7 +409,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.unlink(&ctx(req), self.i(parent), n) {
+        match self.fs.unlink(&self.ctx(req), self.i(parent), n) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
         }
@@ -358,7 +420,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.rmdir(&ctx(req), self.i(parent), n) {
+        match self.fs.rmdir(&self.ctx(req), self.i(parent), n) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
         }
@@ -377,8 +439,8 @@ impl fuser::Filesystem for FuseFs {
             (Ok(n), Some(t)) => (n, t),
             _ => return reply.error(Errno::EINVAL),
         };
-        match self.fs.symlink(&ctx(req), self.i(parent), n, t) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+        match self.fs.symlink(&self.ctx(req), self.i(parent), n, t) {
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -404,7 +466,7 @@ impl fuser::Filesystem for FuseFs {
         };
         match self
             .fs
-            .rename(&ctx(req), self.i(parent), n, self.i(newparent), nn, f)
+            .rename(&self.ctx(req), self.i(parent), n, self.i(newparent), nn, f)
         {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err(&e)),
@@ -423,8 +485,11 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.link(&ctx(req), self.i(ino), self.i(newparent), n) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+        match self
+            .fs
+            .link(&self.ctx(req), self.i(ino), self.i(newparent), n)
+        {
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), GENERATION),
             Err(e) => reply.error(err(&e)),
         }
     }
@@ -435,7 +500,7 @@ impl fuser::Filesystem for FuseFs {
             acc == libc::O_RDONLY || acc == libc::O_RDWR,
             acc != libc::O_RDONLY,
         );
-        match self.fs.open(&ctx(req), self.i(ino), read, write) {
+        match self.fs.open(&self.ctx(req), self.i(ino), read, write) {
             Ok(()) => {
                 let fh = self.fh();
                 self.files
@@ -444,7 +509,7 @@ impl fuser::Filesystem for FuseFs {
                     .insert(fh, FileHandleState { written: false });
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -464,7 +529,7 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        let c = ctx(req);
+        let c = self.ctx(req);
         let a = match self
             .fs
             .create(&c, self.i(parent), n, (mode & 0o7777) as u16, umask as u16)
@@ -484,7 +549,7 @@ impl fuser::Filesystem for FuseFs {
                 reply.created(
                     &TTL,
                     &self.attr(&a),
-                    Generation(0),
+                    GENERATION,
                     FileHandle(fh),
                     FopenFlags::empty(),
                 );
@@ -506,7 +571,7 @@ impl fuser::Filesystem for FuseFs {
     ) {
         match self.fs.read(self.i(ino), offset, size as u64) {
             Ok(d) => reply.data(&d),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -522,14 +587,14 @@ impl fuser::Filesystem for FuseFs {
         _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.fs.write(&ctx(req), self.i(ino), offset, data) {
+        match self.fs.write(&self.ctx(req), self.i(ino), offset, data) {
             Ok(()) => {
                 if let Some(h) = self.files.lock().unwrap().get_mut(&fh.0) {
                     h.written = true;
                 }
                 reply.written(data.len() as u32);
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -552,7 +617,7 @@ impl fuser::Filesystem for FuseFs {
         }
         match self.fs.flush(self.i(ino)) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -566,7 +631,7 @@ impl fuser::Filesystem for FuseFs {
     ) {
         match self.fs.flush(self.i(ino)) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -588,60 +653,79 @@ impl fuser::Filesystem for FuseFs {
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let c = ctx(req);
-        let result = (|| -> Result<Vec<(u64, FileType, String)>, FsError> {
-            // 打开目录只需要读权限；用 lookup 取 . 和 .. 会要求执行权限，所以直接取上一级。
-            let up = self.fs.parent_of_dir(self.i(ino))?;
-            let mut v = vec![
-                (self.i(ino), FileType::Directory, ".".to_string()),
-                (
-                    if self.i(ino) == self.root {
-                        self.root
-                    } else {
-                        up
-                    },
-                    FileType::Directory,
-                    "..".to_string(),
-                ),
-            ];
-            let mut after: Option<String> = None;
-            loop {
-                let page: Vec<DirEntry> =
-                    self.fs.readdir(&c, self.i(ino), after.as_deref(), 1000)?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.name.clone());
-                v.extend(page.into_iter().map(|e| (e.ino, file_type(e.kind), e.name)));
-            }
-            Ok(v)
-        })();
-        match result {
-            Ok(entries) => {
+        // 只确认是目录、能读（打开目录只需要读权限）。内容等读的时候再取：NFS 服务每次请求都重新打开、
+        // 从上次的位置接着读，在这里取全部的话，目录越大每次请求越慢。
+        match self.fs.readdir_from(&self.ctx(req), self.i(ino), 0, 0) {
+            Ok(_) => {
                 let fh = self.fh();
-                self.dirs.lock().unwrap().insert(fh, DirHandle { entries });
+                self.dirs.lock().unwrap().insert(fh, DirHandle::default());
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
     fn readdir(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let dirs = self.dirs.lock().unwrap();
-        let Some(d) = dirs.get(&fh.0) else {
+        // 内核对同一个打开的目录一次只读一处；取元数据库时不占着整张表的锁。
+        let Some(mut d) = self.dirs.lock().unwrap().get_mut(&fh.0).map(std::mem::take) else {
             return reply.error(Errno::EBADF);
         };
-        for (i, (ino, kind, n)) in d.entries.iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(self.out(*ino)), i as u64 + 1, *kind, n) {
-                break;
+        let i = self.i(ino);
+        let filled = (|| -> Result<(), FsError> {
+            // 从头读（包括 rewinddir）要看到现在的样子。
+            if offset == 0 {
+                d = DirHandle::default();
             }
+            // `.` 和 `..` 的位置是 1 和 2，目录项的都比它们大。
+            if offset < 1 && reply.add(INodeNo(self.out(i)), 1, FileType::Directory, ".") {
+                return Ok(());
+            }
+            if offset < 2 {
+                let up = if i == self.root {
+                    i
+                } else {
+                    self.fs.parent_of_dir(i)?
+                };
+                if reply.add(INodeNo(self.out(up)), 2, FileType::Directory, "..") {
+                    return Ok(());
+                }
+            }
+            let mut offset = offset.max(2);
+            loop {
+                if d.rest(offset).is_none() {
+                    // 打开时查过权限了。
+                    let entries = self.fs.readdir_from(&Ctx::root(), i, offset, DIR_BATCH)?;
+                    if entries.is_empty() {
+                        return Ok(());
+                    }
+                    d = DirHandle {
+                        after: offset,
+                        entries,
+                    };
+                }
+                for e in d.rest(offset).unwrap_or_default() {
+                    let ino = INodeNo(self.out(e.ino));
+                    if reply.add(ino, e.pos, file_type(e.kind), &e.name) {
+                        return Ok(());
+                    }
+                    offset = e.pos;
+                }
+            }
+        })();
+        if let Some(slot) = self.dirs.lock().unwrap().get_mut(&fh.0) {
+            *slot = d;
         }
-        reply.ok();
+        match filled {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(gone(&e)),
+        }
     }
 
     fn releasedir(
@@ -679,7 +763,7 @@ impl fuser::Filesystem for FuseFs {
         // 权限由内核按 default_permissions 检查；这里只确认 inode 存在。
         match self.fs.getattr(self.i(ino)) {
             Ok(_) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -704,12 +788,16 @@ impl fuser::Filesystem for FuseFs {
         } else {
             XattrFlag::Any
         };
-        match self
-            .fs
-            .set_xattr(&ctx(req), self.i(ino), n, value, flag, Entry::Mount)
-        {
+        match self.fs.set_xattr(
+            &self.ctx_xattr(req, n),
+            self.i(ino),
+            n,
+            value,
+            flag,
+            Entry::Mount,
+        ) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -718,11 +806,11 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.get_xattr(&ctx(req), self.i(ino), n) {
+        match self.fs.get_xattr(&self.ctx_xattr(req, n), self.i(ino), n) {
             Ok(v) if size == 0 => reply.size(v.len() as u32),
             Ok(v) if v.len() <= size as usize => reply.data(&v),
             Ok(_) => reply.error(Errno::ERANGE),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -742,7 +830,7 @@ impl fuser::Filesystem for FuseFs {
                     reply.error(Errno::ERANGE);
                 }
             }
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -751,9 +839,12 @@ impl fuser::Filesystem for FuseFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self.fs.remove_xattr(&ctx(req), self.i(ino), n) {
+        match self
+            .fs
+            .remove_xattr(&self.ctx_xattr(req, n), self.i(ino), n)
+        {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(&e)),
+            Err(e) => reply.error(gone(&e)),
         }
     }
 
@@ -792,6 +883,7 @@ fn config(o: &MountOptions) -> Config {
     cfg.mount_options = vec![
         MountOption::FSName("filestore".into()),
         MountOption::Subtype("filestore".into()),
+        // 权限由内核查，不能去掉：见 [`CHECKED_BY_KERNEL`]。
         MountOption::DefaultPermissions,
     ];
     if o.read_only {
@@ -868,7 +960,11 @@ pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Re
     let path = std::fs::canonicalize(mountpoint)?;
     let front = FuseFs::with_root(fs.clone(), root);
     let gone = front.gone.clone();
+    #[cfg(target_os = "linux")]
+    let watch = front.watch.clone();
     let session = fuser::spawn_mount(front, mountpoint, &config(opts))?;
+    #[cfg(target_os = "linux")]
+    tell_kernel(session.notifier(), watch, root)?;
     Ok(Mounted {
         session: Some(session),
         fs,
@@ -879,6 +975,36 @@ pub fn spawn(fs: Arc<Fs>, mountpoint: &Path, opts: &MountOptions) -> std::io::Re
             gone,
         })),
     })
+}
+
+/// 起一个线程，把在别处改了的 inode 告诉这个挂载的内核，让它丢掉缓存的属性，下次用到时重新来取；挂载
+/// 结束时线程也结束。
+///
+/// 不在处理请求的线程里做：内核处理通知时可能要等正在进行的请求。
+///
+/// 只丢属性，这不用等任何请求。改了的名字不通知（最多过 [`TTL`] 看得到），因为没有稳妥的办法：
+/// 单独作废一个名字，内核要先拿目录的锁，锁可能正被等着本进程答复的程序拿着，这个等待打断不了，这时
+/// 本进程被强杀就收不走，挂载断不开，那个程序也一直等下去；让全部名字一起过期的，会把挂在里面的别的
+/// 文件系统撤掉。文件内容也不通知，内核要等正在读的页，同样的问题。
+///
+/// 只在 Linux 上做：macFUSE 没有核对过，那里命名层自己再查一遍权限。
+#[cfg(target_os = "linux")]
+fn tell_kernel(notifier: fuser::Notifier, watch: Arc<Watch>, root: u64) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(move || {
+        while let Some(changed) = watch.wait() {
+            for ino in changed {
+                let ino = match ino {
+                    i if i == root => 1,
+                    // 整个文件系统的根不在这个挂载里，它的编号在这里是别的目录。
+                    1 => continue,
+                    i => i,
+                };
+                // 失败了也没有关系：缓存很快自己过期。
+                let _ = notifier.inval_inode(INodeNo(ino), -1, 0);
+            }
+        }
+    })?;
+    Ok(())
 }
 
 impl Mounted {
@@ -936,9 +1062,25 @@ fn run_clean<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     rx.recv().expect("命令的线程没有正常结束")
 }
 
-/// 准备好运行卸载命令的线程（见 [`run_clean`]）。常驻进程在接入存储位置之前调用：之后再准备，
-/// 已经打开的文件要先从新的描述符表里关掉，照样会卡住。
+/// 告诉内核：别的程序写的数据要靠这个进程才能落盘，它要内存时不要让它反过来等那些数据写完。
+///
+/// 内核腾内存时会让要内存的进程等脏数据写出去。同一台机器上又挂着经 NFS 导出的这个文件系统时，
+/// 那些脏数据正等着本进程处理，就互相等住了。只对调用它的线程和它之后起的线程有效，所以要最先做。
+/// 需要 `CAP_SYS_RESOURCE`（root 有）；没有时做不成，照常运行，不提示：只有上面那种用法才需要它。
+#[cfg(target_os = "linux")]
+fn declare_io_flusher() {
+    // `linux/prctl.h` 里的 PR_SET_IO_FLUSHER，Linux 5.6 起有；更早的内核返回错误。
+    const PR_SET_IO_FLUSHER: libc::c_int = 57;
+    // SAFETY: 只改本线程的一个标志，没有指针参数。
+    unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) };
+}
+
+/// 常驻进程一启动就调用，在起别的线程、接入存储位置之前：声明自己替别人写数据（见
+/// [`declare_io_flusher`]），准备好运行卸载命令的线程（见 [`run_clean`]；接入存储位置之后再准备，
+/// 已经打开的文件要先从新的描述符表里关掉，照样会卡住）。
 pub fn prepare() {
+    #[cfg(target_os = "linux")]
+    declare_io_flusher();
     run_clean(|| ());
 }
 
@@ -1050,32 +1192,141 @@ pub fn is_mounted(mountpoint: &Path) -> bool {
     }
 }
 
+/// [`detach_dead`] 做了什么。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dead {
+    /// 没有断开的旧挂载。
+    None,
+    /// 有，撤掉了。
+    Detached,
+    /// 有，但它下面还挂着这些：撤掉它会把它们一起撤掉，所以没有动。
+    Covered(Vec<std::path::PathBuf>),
+}
+
+/// 挂载它的进程已经没了（被强杀、断电之外的崩溃），挂载点还留着、访问它只会报“没有连接”的，撤掉它。
+/// 只撤本程序的：系统的挂载表里这个路径最上面的是本程序的挂载，**并且**已经断开；别的程序的、还有进程
+/// 在服务的，都不动。里面又挂着别的文件系统的也不动：它们自己还好好的，可能正有程序在用。
+pub fn detach_dead(mountpoint: &Path) -> std::io::Result<Dead> {
+    // 断开的挂载点自己可能解析不了，上一级可以。
+    let path = std::fs::canonicalize(mountpoint).or_else(|e| {
+        match (mountpoint.parent(), mountpoint.file_name()) {
+            (Some(dir), Some(name)) => Ok(std::fs::canonicalize(dir)?.join(name)),
+            _ => Err(e),
+        }
+    })?;
+    #[cfg(target_os = "linux")]
+    let (dead, lazily) = ([libc::ENOTCONN].as_slice(), ["-u", "-z"].as_slice());
+    #[cfg(target_os = "macos")]
+    let (dead, lazily) = ([libc::ENOTCONN, libc::ENXIO].as_slice(), ["-f"].as_slice());
+    let is_dead = || {
+        std::fs::read_dir(&path)
+            .err()
+            .and_then(|e| e.raw_os_error())
+            .is_some_and(|n| dead.contains(&n))
+    };
+    // 上几次都没有正常退出时可能叠着几层。
+    let mut done = Dead::None;
+    for _ in 0..16 {
+        if !(is_dead() && is_ours(&path)) {
+            break;
+        }
+        let below = mounts_below(&path);
+        if !below.is_empty() {
+            return Ok(Dead::Covered(below));
+        }
+        umount_command(&path, lazily, Duration::from_secs(5))?;
+        done = Dead::Detached;
+    }
+    Ok(done)
+}
+
+/// 挂在这个路径最上面的那个挂载里面的（包括更深的）挂载点。
+#[cfg(target_os = "linux")]
+fn mounts_below(path: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_to_string("/proc/self/mountinfo").map_or(vec![], |t| below_in(&t, path))
+}
+
+/// 从 mountinfo 的内容里找，按“挂在哪个挂载里”找，不按路径：被盖在下面的不算。
+#[cfg(target_os = "linux")]
+fn below_in(mountinfo: &str, path: &Path) -> Vec<std::path::PathBuf> {
+    // 编号，上一级的编号，挂载点。
+    let all: Vec<(&str, &str, std::path::PathBuf)> = mountinfo
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            let (id, parent) = (f.next()?, f.next()?);
+            Some((id, parent, unescape(f.nth(2)?).into()))
+        })
+        .collect();
+    let Some(top) = all.iter().rfind(|m| m.2 == path) else {
+        return vec![];
+    };
+    let mut inside = vec![top.0];
+    let mut out = Vec::new();
+    let mut next = 0;
+    while let Some(&id) = inside.get(next) {
+        next += 1;
+        for m in all.iter().filter(|m| m.1 == id && m.0 != id) {
+            inside.push(m.0);
+            out.push(m.2.clone());
+        }
+    }
+    out
+}
+
+/// macOS：系统记着的挂载列表里，挂载点在这个路径下面的。
+#[cfg(target_os = "macos")]
+fn mounts_below(path: &Path) -> Vec<std::path::PathBuf> {
+    let on = mount_table().into_iter().map(|m| m.0);
+    on.filter(|p| p != path && p.starts_with(path)).collect()
+}
+
+/// 这个路径上最上面的是不是本程序的挂载。不访问这个路径本身。
+fn is_ours(path: &Path) -> bool {
+    let id = mount_id(path);
+    // macOS 上的标识就是挂载的来源，任何 FUSE 文件系统都有。
+    if cfg!(target_os = "macos") {
+        id.as_deref() == Some("filestore")
+    } else {
+        id.is_some()
+    }
+}
+
 /// 这个路径上现在最上面的挂载的标识；不是本程序的挂载时是 `None`。不访问这个路径本身。
 #[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Option<String> {
     top_mount(&std::fs::read_to_string("/proc/self/mountinfo").ok()?, path)
 }
 
-/// macOS：问系统记着的挂载列表，不去访问它们。
+/// macOS：列表按挂载的先后排，最后一个是最上面的。
 #[cfg(target_os = "macos")]
 fn mount_id(path: &Path) -> Option<String> {
+    let (_, kind, from) = mount_table().into_iter().rfind(|m| m.0 == path)?;
+    kind.contains("fuse").then_some(from)
+}
+
+/// macOS：问系统记着的挂载列表，不去访问它们。每一项是挂载点、类型和来源。
+#[cfg(target_os = "macos")]
+fn mount_table() -> Vec<(std::path::PathBuf, String, String)> {
     use std::ffi::CStr;
     // SAFETY: 第一次只问个数；第二次如实传入缓冲区的大小，系统只往里写，返回写了几项。
     unsafe {
         let n = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
-        let mut all: Vec<libc::statfs> = vec![std::mem::zeroed(); usize::try_from(n).ok()? + 8];
+        let room = usize::try_from(n).unwrap_or(0) + 8;
+        let mut all: Vec<libc::statfs> = vec![std::mem::zeroed(); room];
         let size = (all.len() * size_of::<libc::statfs>()) as libc::c_int;
         let n = libc::getfsstat(all.as_mut_ptr(), size, libc::MNT_NOWAIT);
-        all.truncate(usize::try_from(n).ok()?);
+        all.truncate(usize::try_from(n).unwrap_or(0));
         let text = |s: *const libc::c_char| CStr::from_ptr(s).to_string_lossy().into_owned();
-        // 列表按挂载的先后排：最后一个是最上面的。
-        let top = all
-            .iter()
-            .rfind(|m| Path::new(&text(m.f_mntonname.as_ptr())) == path)?;
-        let from = text(top.f_mntfromname.as_ptr());
-        text(top.f_fstypename.as_ptr())
-            .contains("fuse")
-            .then_some(from)
+        all.iter()
+            .map(|m| {
+                (
+                    text(m.f_mntonname.as_ptr()).into(),
+                    text(m.f_fstypename.as_ptr()),
+                    text(m.f_mntfromname.as_ptr()),
+                )
+            })
+            .collect()
     }
 }
 
@@ -1145,7 +1396,7 @@ fn unescape(s: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{filestore_mounts, top_mount};
+    use super::{below_in, filestore_mounts, top_mount};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1160,6 +1411,23 @@ mod tests {
             Some("0:45")
         );
         assert_eq!(top_mount(ours, Path::new("/mnt/a")), None);
+    }
+
+    #[test]
+    fn only_what_is_mounted_inside_the_topmost_mount_counts_as_below() {
+        let mountinfo = "\
+20 1 0:1 / / rw - ext4 /dev/sda1 rw
+30 20 0:2 / /mnt/a\\040b/hidden rw - tmpfs t rw
+31 20 0:3 / /mnt/a\\040b rw - fuse filestore rw
+32 31 0:4 / /mnt/a\\040b/in rw - tmpfs t rw
+33 32 0:5 / /mnt/a\\040b/in/deep rw - tmpfs t rw
+34 20 0:6 / /mnt/a\\040bc rw - tmpfs t rw
+";
+        let below = |p: &str| below_in(mountinfo, Path::new(p));
+        let inside = ["/mnt/a b/in", "/mnt/a b/in/deep"].map(PathBuf::from);
+        assert_eq!(below("/mnt/a b"), inside);
+        assert_eq!(below("/mnt/a bc"), Vec::<PathBuf>::new());
+        assert_eq!(below("/mnt"), Vec::<PathBuf>::new());
     }
 
     #[test]

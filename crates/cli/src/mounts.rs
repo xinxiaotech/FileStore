@@ -142,7 +142,8 @@ pub fn same_options(r: &AutoMount, subtree: &str, read_only: bool, allow_other: 
         && r.allow_other == (allow_other && sys::HAS_ALLOW_OTHER)
 }
 
-/// 常驻进程启动时、接入存储位置之前调用：准备好卸载要用的东西，之后有存储位置没有回应也卸载得了。
+/// 常驻进程一启动就调用，在起别的线程、接入存储位置之前：准备好卸载要用的东西，之后有存储位置
+/// 没有回应也卸载得了。
 pub fn prepare() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     filestore_fuse::prepare();
@@ -229,12 +230,18 @@ impl Mounts {
                 auto: true,
                 this_run_only: false,
             };
+            let shown = record.mountpoint.display().to_string();
+            // 有而撤不掉的，下面挂载时会说明。
+            if sys::clear_dead(&record.mountpoint) == Ok(true) {
+                said.push(format!(
+                    "上次没有正常退出，{shown} 上留着断开的旧挂载，已经撤掉"
+                ));
+            }
             let attached = if sys::SUPPORTED {
                 self.attach(&record)
             } else {
                 Err(sys::UNSUPPORTED.to_string())
             };
-            let shown = record.mountpoint.display().to_string();
             let (handle, failure) = match attached {
                 Ok(h) => {
                     said.push(format!("已自动挂载 {shown}"));
@@ -307,6 +314,7 @@ impl Mounts {
 
     /// 照记录挂上：挂载点要可用，子目录要还在。
     fn attach(&self, r: &Record) -> Result<sys::Handle, String> {
+        sys::clear_dead(&r.mountpoint)?;
         sys::check_mountpoint(&r.mountpoint)?;
         let ino = resolve(&self.fs, &Ctx::root(), &r.subtree)?;
         if self.fs.getattr(ino).map_err(|e| e.to_string())?.kind != Kind::Dir {
@@ -700,6 +708,29 @@ mod sys {
         std::path::absolute(p).map_err(|e| e.to_string())
     }
 
+    /// 撤掉这里留着的、本程序的断开的旧挂载（上次被强杀时留下的），返回撤掉了没有。里面还挂着别的时
+    /// 不撤，返回说明；别的原因撤不掉的不报错，接下来的检查会说明挂载点用不了。
+    pub fn clear_dead(p: &Path) -> Result<bool, String> {
+        use filestore_fuse::Dead;
+        let below = match filestore_fuse::detach_dead(p) {
+            Ok(Dead::Covered(below)) => below,
+            done => return Ok(matches!(done, Ok(Dead::Detached))),
+        };
+        let below: Vec<_> = below.iter().map(|b| b.display().to_string()).collect();
+        // 断开的挂载里面的路径已经走不通，里面的没法一个个单独卸载。
+        let command = if cfg!(target_os = "linux") {
+            "umount -l"
+        } else {
+            "umount -f"
+        };
+        Err(format!(
+            "上次没有正常退出，{p} 上留着断开的旧挂载，它里面还挂着别的文件系统：{}。撤掉它会把它们一起撤掉，所以没有动。\
+             请先停掉正在用它们的程序，再运行 {command} {p}（要有系统管理员的权限），重新挂载这里，然后把它们再挂上",
+            below.join("、"),
+            p = p.display()
+        ))
+    }
+
     pub fn check_mountpoint(p: &Path) -> Result<(), String> {
         match std::fs::metadata(p) {
             Ok(m) if m.is_dir() => {}
@@ -811,6 +842,11 @@ mod sys {
         }
     }
 
+    /// 进程没了，WinFsp 的驱动会自己撤掉挂载，没有断开的留下。
+    pub fn clear_dead(_: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// WinFsp 的挂载点是一个还不存在的盘符或目录。
     pub fn check_mountpoint(p: &Path) -> Result<(), String> {
         if root_of(p).exists() {
@@ -893,6 +929,9 @@ mod sys {
 
     pub fn normalize(p: &Path) -> Result<PathBuf, String> {
         Ok(p.to_path_buf())
+    }
+    pub fn clear_dead(_: &Path) -> Result<bool, String> {
+        Ok(false)
     }
     pub fn check_mountpoint(_: &Path) -> Result<(), String> {
         Ok(())

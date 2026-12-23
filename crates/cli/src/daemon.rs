@@ -386,6 +386,9 @@ pub(crate) fn start_daemon(
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
         eprintln!("注意：{w}");
     }
+    if let Some(w) = crate::commands::exposed_text(&o.meta) {
+        eprintln!("注意：{w}");
+    }
     if let Some(h) = crate::commands::hold_text(&o.meta)? {
         eprintln!("注意：{h}");
     }

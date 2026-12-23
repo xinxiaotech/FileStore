@@ -8,9 +8,12 @@ mod error;
 mod ops;
 pub mod path;
 mod policy;
+mod position;
+pub(crate) use position::place_all;
 mod rules;
 pub(crate) use rules::dir_path;
 mod tags;
+mod watch;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,6 +35,7 @@ pub use rules::{
 pub use tags::{Entry, FileTag, RuleTag, TAG_XATTR_PREFIX, TagOrigin, TagSource};
 
 pub use error::FsError;
+pub use watch::Watch;
 
 pub type Ino = u64;
 pub const ROOT: Ino = 1;
@@ -87,6 +91,12 @@ pub struct Ctx {
     /// 用来把“检查权限用的身份”和“新建项归谁”分开：管理类入口以超级用户身份操作，
     /// 但新建的文件和目录归文件系统的所有者。
     pub owner: Option<(u32, u32)>,
+    /// 调用方已经按完整的身份（附加组、内核权限）查过这次访问，这里不再查；身份只用来决定
+    /// 新建项归谁、要不要清除 setuid 和 setgid 位，以及改属性的是不是现在的属主（见
+    /// [`Fs::setattr`]）。
+    pub access_checked: bool,
+    /// 经哪个挂载来的（[`Watch::id`]）：改动不用再告诉它。不经挂载的没有。
+    pub via: Option<u64>,
 }
 
 impl Ctx {
@@ -96,6 +106,8 @@ impl Ctx {
             gid: 0,
             groups: vec![],
             owner: None,
+            access_checked: false,
+            via: None,
         }
     }
 
@@ -113,6 +125,8 @@ impl Ctx {
             gid,
             groups: vec![],
             owner: None,
+            access_checked: false,
+            via: None,
         }
     }
 
@@ -144,6 +158,8 @@ pub struct DirEntry {
     pub name: String,
     pub ino: Ino,
     pub kind: Kind,
+    /// 在目录里的位置（见 [`Fs::readdir_from`]），大于 2，小于 2 的 31 次方。
+    pub pos: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -269,6 +285,9 @@ pub(crate) const EXEC_MASK: u8 = 1;
 
 /// 按权限位检查。`mask` 是要求的 读(4)/写(2)/执行(1) 的组合。
 pub(crate) fn allowed(ctx: &Ctx, node: &Inode, mask: u8) -> bool {
+    if ctx.access_checked {
+        return true;
+    }
     if ctx.uid == 0 {
         // 超级用户不受读写限制；执行要求至少有一个执行位（目录除外）。
         return mask & EXEC_MASK == 0 || node.kind == Kind::Dir || node.mode & 0o111 != 0;
@@ -337,6 +356,8 @@ pub struct Fs {
     /// 文件的 inode → （所在目录，最终的名字），在建它的事务里记下，改名或删除它的事务里去掉。
     /// 只在内存里：进程重启后，没写完的临时文件就只是普通文件。
     pub(crate) uploads: Mutex<HashMap<Ino, (Ino, String)>>,
+    /// 要知道哪些 inode 改了的挂载（见 [`Fs::watch`]）。
+    watches: Mutex<watch::Watches>,
 }
 
 impl Fs {
@@ -353,6 +374,7 @@ impl Fs {
             clock,
             open: Mutex::default(),
             uploads: Mutex::default(),
+            watches: Mutex::default(),
         };
         fs.purge_orphans()?;
         Ok(fs)
@@ -580,6 +602,7 @@ impl Fs {
                 Ok(())
             })?;
         }
+        self.changed(ctx, &[ino]);
         Ok(())
     }
 
@@ -764,7 +787,9 @@ impl Fs {
                 params![now, ino as i64],
             )?;
             Ok(())
-        })
+        })?;
+        self.changed(ctx, &[ino]);
+        Ok(())
     }
 
     /// 扩展属性的名字，文件标签以 [`TAG_XATTR_PREFIX`] 加键的形式列在里面，按名字排序。
@@ -808,6 +833,8 @@ impl Fs {
                 params![now, ino as i64],
             )?;
             Ok(())
-        })
+        })?;
+        self.changed(ctx, &[ino]);
+        Ok(())
     }
 }

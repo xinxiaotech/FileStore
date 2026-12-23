@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")] // 真实挂载测试只在 Linux 上跑；macOS 的 macFUSE 需要手动批准内核扩展。
 //! 真实挂载：需要 /dev/fuse 和 fusermount3，没有就跳过。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -57,10 +57,15 @@ fn mount(db: &Path, mnt: &Path) -> Stop {
 }
 
 fn is_mounted(mnt: &Path) -> bool {
+    // 路径里的空格在挂载表里写成 `\040`。
+    let mnt = mnt.to_str().unwrap().replace(' ', "\\040");
     std::fs::read_to_string("/proc/self/mountinfo")
         .map(|s| {
-            s.lines()
-                .any(|l| l.contains(mnt.to_str().unwrap()) && l.contains("fuse.filestore"))
+            // 有权限直接挂载时（以 root 运行）类型只写 `fuse`。
+            s.lines().any(|l| {
+                l.contains(&mnt)
+                    && (l.contains("fuse.filestore") || l.contains(" - fuse filestore "))
+            })
         })
         .unwrap_or(false)
 }
@@ -1864,4 +1869,879 @@ fn stopping_names_the_files_whose_data_could_not_be_written() {
     );
     assert!(!said.contains("saved.txt"), "{said}");
     assert!(!is_mounted(&mnt));
+}
+
+/// 有没有某项内核权限（`/proc/self/status` 的 `CapEff`）。
+fn has_capability(bit: u32) -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << bit) != 0)
+}
+
+/// 内核给文件的句柄：NFS 服务发给客户端的就是它。
+#[repr(C)]
+struct Handle {
+    bytes: u32,
+    kind: i32,
+    data: [u8; 128],
+}
+
+fn handle_of(path: &Path) -> Handle {
+    let c = cstr(path.to_str().unwrap());
+    let mut h = Handle {
+        bytes: 128,
+        kind: 0,
+        data: [0; 128],
+    };
+    let mut mount_id = 0i32;
+    // SAFETY: `h` 开头写着后面缓冲区的大小，内核最多写这么多。
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_name_to_handle_at,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            &mut h as *mut Handle,
+            &mut mount_id as *mut i32,
+            0,
+        )
+    };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    h
+}
+
+/// 用句柄打开，和 NFS 服务收到客户端请求时一样。失败时是错误号。
+fn open_handle(mnt: &Path, h: &Handle) -> Result<std::fs::File, i32> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let at = std::fs::File::open(mnt).unwrap();
+    // SAFETY: 传入的是上面那个系统调用填好的结构；成功时返回一个新的描述符，只交给这个 `File`。
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_open_by_handle_at,
+            at.as_raw_fd(),
+            h as *const Handle,
+            libc::O_RDONLY,
+        );
+        if fd < 0 {
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap())
+        } else {
+            Ok(std::fs::File::from_raw_fd(fd as i32))
+        }
+    }
+}
+
+#[test]
+fn file_handles_stay_valid_after_a_restart() {
+    use std::io::Read;
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    if !has_capability(CAP_DAC_READ_SEARCH) {
+        eprintln!("用句柄打开文件要有 CAP_DAC_READ_SEARCH（以 root 运行），跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (mnt, disk) = (dir.path().join("mnt"), dir.path().join("disk"));
+    std::fs::create_dir(&mnt).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    let child = mount(&db, &mnt);
+    std::fs::create_dir_all(mnt.join("a/b")).unwrap();
+    std::fs::write(mnt.join("a/b/f"), b"hello").unwrap();
+    std::fs::write(mnt.join("deleted"), b"x").unwrap();
+    std::fs::write(mnt.join("outside"), b"x").unwrap();
+    let [root, a, b, f, deleted, outside] =
+        ["", "a", "a/b", "a/b/f", "deleted", "outside"].map(|p| handle_of(&mnt.join(p)));
+    std::fs::remove_file(mnt.join("deleted")).unwrap();
+    unmount(&mnt, child);
+
+    let read = |h: &Handle| -> Result<String, i32> {
+        let mut s = String::new();
+        open_handle(&mnt, h)?.read_to_string(&mut s).unwrap();
+        Ok(s)
+    };
+    let child = mount(&db, &mnt);
+    assert_eq!(read(&f).as_deref(), Ok("hello"));
+    for h in [&root, &a, &b] {
+        assert!(open_handle(&mnt, h).unwrap().metadata().unwrap().is_dir());
+    }
+    assert_eq!(read(&deleted), Err(libc::ESTALE));
+    unmount(&mnt, child);
+
+    // 只挂载 a：里面的照样找得到，外面的（包括整个文件系统的根）找不到。
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["mount", "--subtree", "/a"])
+            .arg(&mnt)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("挂上子目录", || is_mounted(&mnt));
+    assert_eq!(read(&f).as_deref(), Ok("hello"));
+    assert!(open_handle(&mnt, &b).is_ok());
+    assert_eq!(read(&outside), Err(libc::ESTALE));
+    assert_eq!(open_handle(&mnt, &a).unwrap_err(), libc::ESTALE);
+    unmount(&mnt, child);
+}
+
+#[test]
+fn a_file_deleted_elsewhere_is_reported_as_missing() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (mnt, disk) = (dir.path().join("mnt"), dir.path().join("disk"));
+    std::fs::create_dir(&mnt).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    let child = mount(&db, &mnt);
+    std::fs::write(mnt.join("f"), b"x").unwrap();
+    // 内核还记着这个名字时，在命令行里删掉它。
+    assert!(mnt.join("f").exists());
+    cli(&db, &["file", "rm", "/f"]);
+    let e = std::fs::read(mnt.join("f")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    unmount(&mnt, child);
+}
+
+/// 直接改元数据库里的属主、属组和权限位：普通用户自己做不到，命令行也没有这个操作。
+/// 只在没有常驻进程时用。
+fn set_owner(db: &Path, name: &str, uid: u32, gid: u32, mode: u32) {
+    let sql = format!(
+        "UPDATE inode SET uid={uid}, gid={gid}, mode={mode}
+         WHERE ino=(SELECT ino FROM dentry WHERE parent=1 AND name='{name}')"
+    );
+    let meta = filestore_core::meta::Meta::open(db).unwrap();
+    assert_eq!(meta.with(|c| Ok(c.execute(&sql, [])?)).unwrap(), 1);
+}
+
+#[test]
+fn supplementary_groups_count_on_a_mount() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    // SAFETY: 第一次只问个数，第二次缓冲区就是那么大；另外两个调用没有参数。
+    let (uid, gid, groups) = unsafe {
+        let n = libc::getgroups(0, std::ptr::null_mut());
+        let mut v = vec![0; n as usize];
+        libc::getgroups(n, v.as_mut_ptr());
+        (libc::geteuid(), libc::getegid(), v)
+    };
+    let Some(&mine) = groups.iter().find(|g| **g != gid) else {
+        eprintln!("运行测试的用户没有附加组，跳过");
+        return;
+    };
+    if uid == 0 {
+        eprintln!("超级用户不受权限位限制，跳过");
+        return;
+    }
+    // 不属于的组，和别的用户。
+    let other = (50_000..)
+        .find(|g| !groups.contains(g) && *g != gid)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (mnt, disk) = (dir.path().join("mnt"), dir.path().join("disk"));
+    std::fs::create_dir(&mnt).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &path,
+        ],
+    );
+    for d in ["/shared", "/closed", "/sticky"] {
+        cli(&db, &["file", "mkdir", d]);
+    }
+    let child = mount(&db, &mnt);
+    for f in ["shared-file", "closed-file"] {
+        std::fs::write(mnt.join(f), b"before").unwrap();
+    }
+    std::fs::write(mnt.join("sticky/theirs"), b"x").unwrap();
+    unmount(&mnt, child);
+    set_owner(&db, "shared", 60_000, mine, 0o2770);
+    set_owner(&db, "closed", 60_000, other, 0o2770);
+    set_owner(&db, "sticky", 60_000, mine, 0o1770);
+    set_owner(&db, "shared-file", 60_000, mine, 0o660);
+    set_owner(&db, "closed-file", 60_000, other, 0o660);
+    {
+        let meta = filestore_core::meta::Meta::open(&db).unwrap();
+        let sql =
+            "UPDATE inode SET uid=60000 WHERE ino=(SELECT ino FROM dentry WHERE name='theirs')";
+        meta.with(|c| Ok(c.execute(sql, [])?)).unwrap();
+    }
+
+    let child = mount(&db, &mnt);
+    let denied = |r: std::io::Result<()>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+    };
+    let not_permitted = |r: std::io::Result<()>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}");
+    };
+    // 靠附加组读、写、新建、改名、删除；新建的归目录的组。
+    let s = mnt.join("shared");
+    std::fs::write(s.join("a"), b"x").unwrap();
+    assert_eq!(std::fs::metadata(s.join("a")).unwrap().gid(), mine);
+    std::fs::rename(s.join("a"), s.join("b")).unwrap();
+    std::fs::create_dir(s.join("sub")).unwrap();
+    assert_eq!(
+        std::fs::metadata(s.join("sub")).unwrap().mode() & 0o7000,
+        0o2000
+    );
+    std::fs::remove_file(s.join("b")).unwrap();
+    assert_eq!(std::fs::read(mnt.join("shared-file")).unwrap(), b"before");
+    std::fs::write(mnt.join("shared-file"), b"after").unwrap();
+    setxattr(&mnt.join("shared-file"), "user.k", b"v", 0).unwrap();
+    assert_eq!(
+        getxattr(&mnt.join("shared-file"), "user.k", 10).unwrap(),
+        b"v"
+    );
+    // 不属于的组照样拦住。
+    let c = mnt.join("closed");
+    denied(std::fs::write(c.join("a"), b"x"));
+    denied(std::fs::read_dir(&c).map(|_| ()));
+    denied(std::fs::read(mnt.join("closed-file")).map(|_| ()));
+    denied(std::fs::write(mnt.join("closed-file"), b"x"));
+    assert_eq!(
+        setxattr(&mnt.join("closed-file"), "user.k", b"v", 0),
+        Err(libc::EACCES)
+    );
+    // 组里的人不是属主：不能改权限位和时间；粘滞位的目录里不能删别人的。
+    let perm = |m| std::fs::Permissions::from_mode(m);
+    not_permitted(std::fs::set_permissions(
+        mnt.join("shared-file"),
+        perm(0o666),
+    ));
+    not_permitted(std::fs::remove_file(mnt.join("sticky/theirs")));
+    // 自己的文件可以改给附加组，不能改给不属于的组，也不能改属主。
+    let f = mnt.join("mine");
+    std::fs::write(&f, b"x").unwrap();
+    chown(&f, None, Some(mine)).unwrap();
+    assert_eq!(std::fs::metadata(&f).unwrap().gid(), mine);
+    std::fs::set_permissions(&f, perm(0o2770)).unwrap();
+    assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o7777, 0o2770);
+    not_permitted(chown(&f, None, Some(other)));
+    not_permitted(chown(&f, Some(60_000), None));
+    // 改属组清掉 setgid。
+    chown(&f, None, Some(gid)).unwrap();
+    assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o7777, 0o770);
+    unmount(&mnt, child);
+}
+
+/// 从 `cookie` 接着读目录，最多 `n` 项：像 NFS 服务那样每次重新打开。返回读到的名字和下一次的位置。
+fn list_from(dir: &Path, cookie: i64, n: usize) -> (Vec<String>, i64) {
+    let c = cstr(dir.to_str().unwrap());
+    let mut names = Vec::new();
+    // SAFETY: 目录流只在这里用，用完关掉；`readdir` 返回的名字在下一次调用之前拷走。
+    unsafe {
+        let d = libc::opendir(c.as_ptr());
+        assert!(!d.is_null());
+        if cookie != 0 {
+            libc::seekdir(d, cookie);
+        }
+        while names.len() < n {
+            let e = libc::readdir(d);
+            if e.is_null() {
+                break;
+            }
+            let name = std::ffi::CStr::from_ptr((*e).d_name.as_ptr());
+            names.push(name.to_str().unwrap().to_string());
+        }
+        let at = libc::telldir(d);
+        libc::closedir(d);
+        (names, at)
+    }
+}
+
+#[test]
+fn deleting_and_creating_while_listing_skips_nothing() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    create_fs(&db, &[]);
+    let child = mount(&db, &mnt);
+    let d = mnt.join("d");
+    std::fs::create_dir(&d).unwrap();
+    const N: usize = 700;
+    for i in 0..N {
+        std::os::unix::fs::symlink("x", d.join(format!("old{i}"))).unwrap();
+    }
+    let (mut seen, mut at) = (Vec::new(), 0);
+    loop {
+        let (page, next) = list_from(&d, at, 50);
+        if page.is_empty() {
+            break;
+        }
+        for n in page.iter().filter(|n| n.starts_with("old")) {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        std::os::unix::fs::symlink("x", d.join(format!("new{at}"))).unwrap();
+        at = next;
+        seen.extend(page);
+        assert!(seen.len() < 2 * N, "列不完");
+    }
+    for n in [".", ".."] {
+        assert_eq!(seen.iter().filter(|s| *s == n).count(), 1);
+    }
+    assert_eq!(seen.iter().filter(|s| s.starts_with("old")).count(), N);
+    // 不重新打开、边列边删也一样；倒回开头看得到打开之后新建的。
+    let c = cstr(d.to_str().unwrap());
+    // SAFETY: 目录流只在这里用，用完关掉。
+    unsafe {
+        let stream = libc::opendir(c.as_ptr());
+        let count = || {
+            let mut n = 0;
+            while !libc::readdir(stream).is_null() {
+                n += 1;
+            }
+            n
+        };
+        let before = count();
+        std::os::unix::fs::symlink("x", d.join("later")).unwrap();
+        libc::rewinddir(stream);
+        assert_eq!(count(), before + 1);
+        libc::closedir(stream);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    unmount(&mnt, child);
+}
+
+#[test]
+fn a_dead_mount_left_by_a_killed_service_is_replaced_at_the_next_start() {
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    let (m, n) = (dir.path().join("a b"), dir.path().join("n"));
+    let (db, other) = (dir.path().join("fs.db"), dir.path().join("other.db"));
+    for d in [&m, &n] {
+        std::fs::create_dir(d).unwrap();
+    }
+    for d in [&db, &other] {
+        create_fs(d, &[]);
+        cli(d, &["file", "mkdir", "/inside"]);
+    }
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .env("FILESTORE_CONFIG_DIR", &conf)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let serve = || {
+        let child = Stop(
+            Command::new(env!("CARGO_BIN_EXE_filestore"))
+                .arg("--db")
+                .arg(&db)
+                .args(["serve", "--listen", "127.0.0.1:0"])
+                .env("FILESTORE_CONFIG_DIR", &conf)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_until("常驻进程起来", || {
+            dir.path().join("fs.db.daemon.addr").exists()
+        });
+        child
+    };
+    // 被强杀的进程来不及卸载：挂载点还在，访问它报“没有连接”。
+    let kill = |mut child: Stop| {
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        std::fs::remove_file(dir.path().join("fs.db.daemon.addr")).unwrap();
+        let e = std::fs::read_dir(&m).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTCONN), "{e}");
+    };
+    let paths = [&m, &n].map(|p| p.to_str().unwrap());
+    let child = serve();
+    for p in paths {
+        run(&["mount", p, "--auto-mount"]);
+    }
+    assert!(m.join("inside").exists());
+    kill(child);
+
+    // 其中一个断开之后被撤掉，换上了别的文件系统：不是断开的，不能动它。
+    let st = Command::new("fusermount3")
+        .args(["-u", "-z"])
+        .arg(&n)
+        .status();
+    assert!(st.unwrap().success());
+    let foreign = mount(&other, &n);
+
+    let child = serve();
+    wait_until("重新挂上", || m.join("inside").exists());
+    let listed = run(&["mounts"]);
+    let line = |p: &str| {
+        listed
+            .lines()
+            .find(|l| l.starts_with(p))
+            .unwrap()
+            .to_string()
+    };
+    assert!(line(paths[0]).contains("  已挂载"), "{listed}");
+    assert!(line(paths[1]).contains("  没有挂上"), "{listed}");
+    let mounts_at = |p: &Path| {
+        // 路径里的空格在挂载表里写成 `\040`。
+        let p = p.to_str().unwrap().replace(' ', "\\040");
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        table
+            .lines()
+            .filter(|l| l.split(' ').nth(4) == Some(&p))
+            .count()
+    };
+    assert_eq!((mounts_at(&m), mounts_at(&n)), (1, 1));
+    unmount(&n, foreign);
+
+    // 断开的挂载点上，用户自己再挂载也一样。
+    kill(child);
+    let child = mount(&db, &m);
+    wait_until("换掉断开的", || m.join("inside").exists());
+    assert_eq!(mounts_at(&m), 1);
+    unmount(&m, child);
+}
+
+#[test]
+fn every_thread_of_the_service_is_marked_as_writing_out_data_when_allowed() {
+    const CAP_SYS_RESOURCE: u32 = 24;
+    // 内核 `linux/sched.h` 里的 PF_MEMALLOC_NOIO：要内存时不等别的数据写出去。
+    const NO_IO: u64 = 0x0008_0000;
+    if !has_capability(CAP_SYS_RESOURCE) {
+        eprintln!("要有 CAP_SYS_RESOURCE（以 root 运行），跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("常驻进程起来", || {
+        dir.path().join("fs.db.daemon.addr").exists()
+    });
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", child.0.id())).unwrap();
+    let flags: Vec<u64> = tasks
+        .map(|t| {
+            let stat = std::fs::read_to_string(t.unwrap().path().join("stat")).unwrap();
+            // 名字在括号里，可能有空格；括号后面第 7 项是标志。
+            let after = stat.rsplit_once(") ").unwrap().1;
+            after.split(' ').nth(6).unwrap().parse().unwrap()
+        })
+        .collect();
+    assert!(flags.len() > 1);
+    assert!(flags.iter().all(|f| f & NO_IO != 0), "{flags:x?}");
+}
+
+/// 另一个进程能不能拿到这个文件的锁（不等）：`flock`，或者 `fcntl` 锁住从 `start` 起的 10 个字节。
+fn another_process_can_lock(path: &Path, start: Option<i64>) -> bool {
+    let c = cstr(path.to_str().unwrap());
+    // SAFETY: 子进程里只做系统调用，做完直接退出，不碰别的线程可能拿着的锁。
+    unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            let fd = libc::open(c.as_ptr(), libc::O_RDWR);
+            let r = match start {
+                None => libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB),
+                Some(start) => lock_range(fd, start),
+            };
+            libc::_exit(if fd < 0 { 2 } else { (r != 0) as i32 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) < 2);
+        libc::WEXITSTATUS(status) == 0
+    }
+}
+
+fn lock_range(fd: i32, start: i64) -> i32 {
+    // SAFETY: 全零的 `flock` 是合法的值，内核只读它。
+    unsafe {
+        let mut l: libc::flock = std::mem::zeroed();
+        l.l_type = libc::F_WRLCK as i16;
+        l.l_whence = libc::SEEK_SET as i16;
+        l.l_start = start;
+        l.l_len = 10;
+        libc::fcntl(fd, libc::F_SETLK, &l)
+    }
+}
+
+/// 文件锁由内核在一个挂载之内管，本程序不参与。同一个文件系统的两个挂载之间互相看不见，设计里写明了；
+/// 这里一起测，免得说明和实际不一致。
+#[test]
+fn file_locks_work_between_processes_on_one_mount() {
+    use std::os::fd::AsRawFd;
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let (m, n) = (dir.path().join("m"), dir.path().join("n"));
+    for d in [&m, &n] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let child = mount(&db, &m);
+    let f = m.join("f");
+    std::fs::write(&f, b"").unwrap();
+    let open = || {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).open(&f).unwrap()
+    };
+    assert!(another_process_can_lock(&f, None) && another_process_can_lock(&f, Some(0)));
+    let held = open();
+    // SAFETY: 描述符开着。
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert!(!another_process_can_lock(&f, None));
+    cli(&db, &["mount", n.to_str().unwrap()]);
+    assert!(another_process_can_lock(&n.join("f"), None), "两个挂载之间");
+    cli(&db, &["umount", n.to_str().unwrap()]);
+    drop(held);
+    assert!(another_process_can_lock(&f, None));
+
+    let held = open();
+    assert_eq!(lock_range(held.as_raw_fd(), 0), 0);
+    assert!(!another_process_can_lock(&f, Some(5)));
+    assert!(another_process_can_lock(&f, Some(10)), "没有重叠的一段");
+    drop(held);
+    assert!(another_process_can_lock(&f, Some(0)));
+    unmount(&m, child);
+}
+
+/// 在单独的线程里换成普通用户 `id`（用户和组同一个编号）做 `f`：只换这个线程的，别的线程不变。
+fn as_user<T: Send>(id: u32, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let work = move || {
+            // SAFETY: 直接的系统调用只改这个线程的身份（C 库的函数会改全部线程的），没有指针被写。
+            unsafe {
+                let none = std::ptr::null::<libc::gid_t>();
+                assert_eq!(libc::syscall(libc::SYS_setgroups, 0, none), 0);
+                assert_eq!(libc::syscall(libc::SYS_setresgid, id, id, id), 0);
+                assert_eq!(libc::syscall(libc::SYS_setresuid, id, id, id), 0);
+            }
+            f()
+        };
+        s.spawn(work).join().unwrap()
+    })
+}
+
+/// 一个常驻进程，两个挂载，别的用户都能访问。
+fn two_mounts_for_everyone(dir: &Path) -> (Stop, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let db = dir.join("fs.db");
+    let (m, n) = (dir.join("m"), dir.join("n"));
+    for d in [&m, &n] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let child = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("常驻进程起来", || {
+        dir.join("fs.db.daemon.addr").exists()
+    });
+    for d in [&m, &n] {
+        cli(&db, &["mount", d.to_str().unwrap(), "--allow-other"]);
+    }
+    (child, db, m, n)
+}
+
+type Change = fn(&std::fs::File) -> std::io::Result<()>;
+
+/// 打开着文件，属主在另一个挂载上被改掉：内核还记着原来的属主，不会重新来取，不能因此让他接着改。
+#[test]
+fn a_former_owner_cannot_change_an_open_file_through_another_mount() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    const CAP_SETUID: u32 = 7;
+    if !fuse_available() || !has_capability(CAP_SETUID) {
+        eprintln!("没有 FUSE，或者不能换用户（要以 root 运行），跳过");
+        return;
+    }
+    const OLD: u32 = 1000;
+    const NEW: u32 = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let (child, db, m, n) = two_mounts_for_everyone(dir.path());
+    fn mode(file: &std::fs::File, m: u32) -> std::io::Result<()> {
+        file.set_permissions(std::fs::Permissions::from_mode(m))
+    }
+    // 改普通文件的属主时内核会先重新取一次属性，所以每样各用一个没有动过的。
+    let ways: [(&str, bool, Change); 6] = [
+        ("chmod", false, |f| mode(f, 0o666)),
+        ("times", false, |f| {
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(5))
+        }),
+        ("dir-chmod", true, |f| mode(f, 0o777)),
+        ("dir-owner", true, |f| {
+            std::os::unix::fs::fchown(f, Some(OLD), None)
+        }),
+        ("dir-group", true, |f| {
+            std::os::unix::fs::fchown(f, None, Some(OLD))
+        }),
+        ("owner", false, |f| {
+            std::os::unix::fs::fchown(f, Some(OLD), None)
+        }),
+    ];
+    let held = ways.map(|(name, dir, change)| {
+        let p = m.join(name);
+        if dir {
+            std::fs::create_dir(&p).unwrap();
+        } else {
+            std::fs::write(&p, b"x").unwrap();
+        }
+        chown(&p, Some(OLD), Some(OLD)).unwrap();
+        let file = as_user(OLD, || std::fs::File::open(&p).unwrap());
+        as_user(OLD, || mode(&file, 0o640)).unwrap();
+        (name, file, change)
+    });
+    for (name, ..) in &held {
+        chown(n.join(name), Some(NEW), Some(NEW)).unwrap();
+    }
+    // 比属性缓存的时间长：靠缓存过期是等不来的。
+    std::thread::sleep(Duration::from_millis(1500));
+    for (name, file, change) in &held {
+        let e = as_user(OLD, || change(file));
+        assert_eq!(
+            e.map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EPERM)),
+            "{name}"
+        );
+        let now = std::fs::metadata(n.join(name)).unwrap();
+        let state = (now.uid(), now.gid(), now.mode() & 0o7777);
+        assert_eq!(state, (NEW, NEW, 0o640), "{name}");
+        assert_ne!(now.mtime(), 5);
+    }
+    let f = m.join("f");
+    std::fs::write(&f, b"x").unwrap();
+    chown(&f, Some(NEW), Some(NEW)).unwrap();
+    let open = |id| {
+        as_user(id, || {
+            std::fs::File::options().write(true).open(&f).unwrap()
+        })
+    };
+    // 现在的属主照常。
+    let theirs = open(NEW);
+    as_user(NEW, || mode(&theirs, 0o660)).unwrap();
+    // 不是属主、靠权限位能写的照常写和截断，内核顺带清掉 setuid 也不受影响。
+    chown(&f, Some(NEW), Some(OLD)).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o6770)).unwrap();
+    as_user(OLD, || std::fs::write(&f, b"by group")).unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"by group");
+    let now = std::fs::metadata(&f).unwrap();
+    assert_eq!(now.mode() & 0o7777, 0o770);
+    drop((held, theirs));
+    for d in [&m, &n] {
+        cli(&db, &["umount", d.to_str().unwrap()]);
+    }
+    drop(child);
+}
+
+/// 在别的入口改的属性，不用等内核缓存的过期就看得到。
+#[test]
+fn attributes_changed_elsewhere_show_up_without_waiting_for_the_cache() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    let (m, n, sub) = (
+        dir.path().join("m"),
+        dir.path().join("n"),
+        dir.path().join("sub"),
+    );
+    for d in [&m, &n, &sub, &disk] {
+        std::fs::create_dir(d).unwrap();
+    }
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "d1", "--driver", "local-dir"];
+    cli(&db, &[&add[..], &["-c", &path]].concat());
+    let child = mount(&db, &m);
+    std::fs::create_dir(m.join("d")).unwrap();
+    std::fs::write(m.join("d/f"), b"x").unwrap();
+    cli(&db, &["mount", n.to_str().unwrap()]);
+    cli(&db, &["mount", "--subtree", "/d", sub.to_str().unwrap()]);
+
+    let perm = |p: &Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    // 缓存 1 秒过期。刚取来的属性在半秒之内变了，就不是等到过期的；机器忙时半秒可能不够，多试几次。
+    let soon = |what: &str, seen: &Path, change: &dyn Fn(u32), value: &dyn Fn() -> u32| {
+        for i in 0..8 {
+            std::thread::sleep(Duration::from_millis(1100));
+            std::fs::metadata(seen).unwrap();
+            let fetched = Instant::now();
+            change(i);
+            while fetched.elapsed() < Duration::from_millis(500) {
+                if value() == i {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("{what}：等到缓存过期才看得到");
+    };
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7;
+    let (mf, nf, sf) = (m.join("d/f"), n.join("d/f"), sub.join("f"));
+    soon("另一个挂载", &mf, &|i| perm(&nf, 0o600 + i), &|| {
+        mode(&mf)
+    });
+    soon(
+        "子目录的挂载",
+        &sf,
+        &|i| perm(&mf, 0o600 + i),
+        &|| mode(&sf),
+    );
+    // 子目录的挂载的根，在它那里的编号和别处不一样。
+    let md = m.join("d");
+    soon("子目录的根", &sub, &|i| perm(&md, 0o700 + i), &|| {
+        mode(&sub)
+    });
+    let write = |i: u32| std::fs::write(&nf, vec![b'x'; i as usize]).unwrap();
+    let size = || std::fs::metadata(&mf).unwrap().len() as u32;
+    soon("写入", &mf, &write, &size);
+    // 命令行转给常驻进程做的。
+    let mkdir = |i| cli(&db, &["file", "mkdir", &format!("/d/{i}")]);
+    let subdirs = || std::fs::metadata(&md).unwrap().nlink() as u32 - 2;
+    soon("命令行", &md, &mkdir, &|| subdirs().wrapping_sub(1));
+    for d in [&n, &sub] {
+        cli(&db, &["umount", d.to_str().unwrap()]);
+    }
+    unmount(&m, child);
+}
+
+/// 断开的旧挂载里面还挂着别的文件系统：不能连它们一起撤掉，要说明是哪些、怎么办。
+#[test]
+fn a_dead_mount_with_live_mounts_inside_is_left_alone() {
+    const CAP_SYS_ADMIN: u32 = 21;
+    if !fuse_available() || !has_capability(CAP_SYS_ADMIN) {
+        eprintln!("没有 FUSE，或者不能挂载别的文件系统（要以 root 运行），跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let m = dir.path().join("m");
+    std::fs::create_dir(&m).unwrap();
+    create_fs(&db, &[]);
+    let mut child = mount(&db, &m);
+    let inside = m.join("a/b");
+    std::fs::create_dir_all(&inside).unwrap();
+    let st = Command::new("mount")
+        .args(["-t", "tmpfs", "none"])
+        .arg(&inside)
+        .status();
+    assert!(st.unwrap().success());
+    std::fs::write(inside.join("f"), b"still here").unwrap();
+    let mut held = std::fs::File::open(inside.join("f")).unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+
+    let mut again = Stop(
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .arg("mount")
+            .arg(&m)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("没有挂上就退出", || {
+        again.0.try_wait().unwrap().is_some()
+    });
+    assert!(!again.0.wait().unwrap().success());
+    let mut said = String::new();
+    let stderr = again.0.stderr.take().unwrap();
+    std::io::Read::read_to_string(&mut { stderr }, &mut said).unwrap();
+    assert!(said.contains(inside.to_str().unwrap()), "{said}");
+    let command = format!("umount -l {}", m.display());
+    assert!(said.contains(&command), "{said}");
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(table.contains(inside.to_str().unwrap()), "{table}");
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut held, &mut s).unwrap();
+    assert_eq!(s, "still here");
+
+    // 照说的做，就能再挂上。
+    drop(held);
+    let st = Command::new("umount").arg("-l").arg(&m).status();
+    assert!(st.unwrap().success());
+    let child = mount(&db, &m);
+    assert!(inside.is_dir());
+    unmount(&m, child);
 }

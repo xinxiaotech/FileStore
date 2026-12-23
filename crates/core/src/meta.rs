@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -97,9 +97,11 @@ CREATE TABLE IF NOT EXISTS dentry(
     parent INTEGER NOT NULL,
     name TEXT NOT NULL,
     ino INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
     PRIMARY KEY(parent, name)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS dentry_by_ino ON dentry(ino);
+CREATE INDEX IF NOT EXISTS dentry_by_pos ON dentry(parent, pos, ino);
 CREATE TABLE IF NOT EXISTS xattr(
     ino INTEGER NOT NULL,
     name TEXT NOT NULL,
@@ -319,6 +321,12 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     {
         tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN lease INTEGER NOT NULL DEFAULT 0")?;
     }
+    // 版本 20：目录项记下它在目录里的位置（`pos`），读目录按它往下读；它的索引由建表建出。
+    // 要在版本 12 那一步之前：那里会按现在的结构建表和索引。
+    if (1..20).contains(&from) && has_table(&tx, "dentry")? && !has_column(&tx, "dentry", "pos")? {
+        tx.execute_batch("ALTER TABLE dentry ADD COLUMN pos INTEGER NOT NULL DEFAULT 0")?;
+        crate::naming::place_all(&tx)?;
+    }
     // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
     // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
     // 自动生成的副本要求；没有存过的部分不设置，用内置默认（和原来没有存过时的默认值相同）。
@@ -369,9 +377,20 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
     Ok(())
 }
 
+/// 还没有就建一个空文件，只有它的属主能读写（Unix）：元数据库、快照和备份里有全部文件名。SQLite 打开
+/// 空文件和新建一样，旁边的 WAL 等文件也用它的权限位。已经有的不动；建不了时不管，接着的打开会报错。
+fn create_private(path: &Path) {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let _ = o.open(path);
+}
+
 /// 把 `c` 的整个数据库拷成 `dest`（不能已存在）并做完整性检查；失败时删掉写了一半的。
 pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError> {
     let result = (|| {
+        create_private(dest);
         let mut out = Connection::open(dest)?;
         {
             let b = rusqlite::backup::Backup::new(c, &mut out)?;
@@ -457,7 +476,9 @@ impl Meta {
         Self::setup(Connection::open_in_memory()?, None)
     }
 
+    /// 还没有时新建，只有属主能读写。
     pub fn open(path: &Path) -> Result<Self, DataError> {
+        create_private(path);
         Self::setup(Connection::open(path)?, Some(path.to_path_buf()))
     }
 
@@ -506,6 +527,7 @@ impl Meta {
             let target = dest
                 .to_str()
                 .ok_or_else(|| DataError::Meta(format!("路径不是 UTF-8：{}", dest.display())))?;
+            create_private(dest);
             match &self.path {
                 Some(path) if !self.detached() => {
                     let c = open_read_only(path)?;
@@ -545,6 +567,30 @@ impl Meta {
     /// 元数据库文件的路径；内存里的是 `None`。
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// 这台机器上别的用户读不读得到元数据库（或它的 WAL）：文件的权限位允许，所在的目录也进得去。更上面
+    /// 的目录不看。Windows 上不知道，算读不到。
+    pub fn readable_by_others(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(path) = &self.path else {
+                return false;
+            };
+            let mode = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.mode());
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let mut wal = path.clone().into_os_string();
+            wal.push("-wal");
+            let files = mode(path) | mode(Path::new(&wal));
+            let dir = mode(dir.unwrap_or(Path::new(".")));
+            // 组和其他人各看各的：既能进目录，又能读文件。
+            [(0o010, 0o040), (0o001, 0o004)]
+                .iter()
+                .any(|(enter, read)| dir & enter != 0 && files & read != 0)
+        }
+        #[cfg(not(unix))]
+        false
     }
 
     /// 文件系统 id：创建文件系统时生成的 128 位随机数，写成 32 个十六进制字符。快照的名字带着它。
@@ -945,6 +991,40 @@ mod version_tests {
         assert_eq!((v, at), (SCHEMA_VERSION, None));
     }
 
+    const DENTRY_BY_POS: &str =
+        "CREATE INDEX IF NOT EXISTS dentry_by_pos ON dentry(parent, pos, ino);\n";
+
+    #[test]
+    fn a_version_19_database_gets_positions_for_its_directory_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE dentry(parent INTEGER NOT NULL, name TEXT NOT NULL, ino INTEGER NOT NULL,
+                   PRIMARY KEY(parent, name)) WITHOUT ROWID;
+                 INSERT INTO dentry VALUES(1, 'a', 2), (1, 'b', 3), (2, 'a', 4);
+                 PRAGMA user_version=19;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, rows): (i64, Vec<(i64, i64)>) = m
+            .with(|c| {
+                let mut st = c.prepare("SELECT ino, pos FROM dentry ORDER BY ino")?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok((c.query_row("PRAGMA user_version", [], |r| r.get(0))?, rows))
+            })
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        // 都有了位置；同一个名字在不同的目录里位置相同，和新建时一样由名字决定。
+        assert!(rows.iter().all(|r| r.1 > 2), "{rows:?}");
+        assert!(rows[0].1 == rows[2].1 && rows[0].1 != rows[1].1, "{rows:?}");
+    }
+
     #[test]
     fn a_version_3_database_gets_singular_table_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -952,6 +1032,11 @@ mod version_tests {
         {
             // 版本 3 的结构：表名是复数，索引是旧名字。
             let old = SCHEMA
+                .replace(DENTRY_BY_POS, "")
+                .replace(
+                    "    pos INTEGER NOT NULL,\n    PRIMARY KEY(parent, name)",
+                    "    PRIMARY KEY(parent, name)",
+                )
                 .replace("param(", "params(")
                 .replace("blob(", "blobs(")
                 .replace("slice(", "slices(")
@@ -1018,6 +1103,7 @@ mod version_tests {
             names("index"),
             [
                 "dentry_by_ino",
+                "dentry_by_pos",
                 "file_tag_by_rule",
                 "file_tag_by_value",
                 "inode_by_blob",
