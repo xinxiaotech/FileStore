@@ -1562,8 +1562,12 @@ impl DataLayer {
                 .filter(|l| l.available())
                 .map(|l| l.id)
                 .collect();
-            // 在线的优先，其次缓存副本（读缓存副本比持久副本便宜）。
-            candidates.sort_by_key(|r| (!online.contains(&r.loc), !r.cache));
+            // 在线的优先，其次缓存副本（读缓存副本比持久副本便宜）。复制时先读不经过网络的：每份都要
+            // 真的从设备上读，网盘上是流量。
+            candidates.sort_by_key(|r| {
+                let network = what_for == ReadFor::Copy && self.over_network(r.loc);
+                (!online.contains(&r.loc), network, !r.cache)
+            });
             for r in &candidates {
                 if !tried.insert(r.loc) {
                     continue;

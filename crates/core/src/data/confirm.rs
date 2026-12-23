@@ -272,7 +272,7 @@ impl DataLayer {
             .filter(|r| r.loc != bad && !r.held && available(view, r.loc))
             .filter(|r| !refused.contains(&r.loc))
             .collect();
-        others.sort_by_key(|r| !r.recent);
+        others.sort_by_key(|r| (!r.recent, self.over_network(r.loc)));
         for r in others {
             if !r.recent {
                 let (found, its_own) = self.try_replica(of.object, r.loc, of.size, of.checksum);
@@ -305,7 +305,7 @@ impl DataLayer {
         reliable
     }
 
-    fn over_network(&self, loc: LocationId) -> bool {
+    pub(super) fn over_network(&self, loc: LocationId) -> bool {
         self.store(loc).is_some_and(|s| s.over_network())
     }
 

@@ -713,6 +713,38 @@ fn local_copies_are_read_before_those_over_the_network() {
     assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (0, 1));
 }
 
+/// 只是先后：复制的来源、有坏的时找另一份好的，都先读本地的；只剩网络上的能确认时照样读它。
+#[test]
+fn the_network_is_read_last_but_read_when_nothing_else_will_do() {
+    let networked = |ids: &[usize]| {
+        let m = Multi::new(4, named(ids));
+        let (_, o) = one_object(&m);
+        m.controls[0].set_over_network(true);
+        (m, o)
+    };
+    let (m, _) = networked(&[0, 1]);
+    m.set_policy(named(&[0, 1, 2]));
+    assert_eq!(m.layer.reconcile().unwrap().copied, 1);
+    assert_eq!((m.controls[0].gets(), m.controls[1].gets()), (0, 1));
+
+    // 1 上的坏了，另外找一份好的：2 上的就够，不读网络上的。
+    let (m, o) = networked(&[0, 1, 2, 3]);
+    m.controls[1].overwrite_directly(o, b"garbage".to_vec());
+    m.set_policy(named(&[0, 1, 2]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 0);
+    assert!(m.layer.has_suspects());
+    assert_eq!(
+        m.controls.iter().map(|c| c.gets()).collect::<Vec<_>>(),
+        [0, 1, 1, 0]
+    );
+
+    let (m, o) = networked(&[0, 1]);
+    m.set_policy(named(&[0]));
+    assert_eq!(m.layer.reconcile().unwrap().removed, 1);
+    assert_eq!(at(&m, o), BTreeSet::from([0]));
+    assert_eq!(m.controls[0].gets(), 1);
+}
+
 /// 搬走一份：来源为复制读一次，写下的那份读回来确认一次；确认有效期是 0 也不多读。
 #[test]
 fn moving_a_copy_reads_the_source_and_the_new_copy_once_each() {

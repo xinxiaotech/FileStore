@@ -375,6 +375,22 @@ fn nothing_runs_before_it_was_enabled_or_after_it_changed() {
     );
 }
 
+/// 说明文件里写了 `network` 的，读写都当作经过网络：几份副本读哪份都行时先读别的。
+#[test]
+fn the_network_flag_of_a_driver_is_what_its_locations_say_about_themselves() {
+    let Some(python) = python() else { return };
+    for (flag, network) in [("", false), (r#""network":true,"#, true)] {
+        let manifest = format!(
+            r#"{{"id":"naughty","name":"n","version":"1","protocol":1,{flag}
+            "command":["{python}","{{dir}}/driver.py"],
+            "settings":[{{"key":"path","kind":"path","required":true}},{{"key":"mode","kind":"text"}}]}}"#
+        );
+        let r = rig("naughty", &manifest, NAUGHTY);
+        r.enable("naughty");
+        assert_eq!(r.open("ok").unwrap().over_network(), network);
+    }
+}
+
 #[test]
 fn a_file_of_enabled_drivers_that_cannot_be_read_enables_nothing() {
     let r = rig("naughty", "{}", "");
