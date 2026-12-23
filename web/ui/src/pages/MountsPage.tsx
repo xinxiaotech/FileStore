@@ -167,7 +167,7 @@ export function MountsPage() {
         // 等状态重读完再说做完了：在那之前按钮还是原来的字。
         reloadApp()
         setWebdav({ error: r.notRecorded ? `已经关闭，但没能记下来，重启服务后可能又会打开：${r.notRecorded}` : undefined })
-        notify('ok', on ? `WebDAV 已打开：${location.origin}/dav/` : 'WebDAV 已关闭。')
+        notify('ok', on ? `WebDAV 已打开：${location.origin}/dav/` : 'WebDAV 已关闭：新的请求不再接受，正在传的会传完。')
       },
       (e: unknown) => setWebdav({ error: failText(on ? '没有打开' : '没有关闭', e) }),
     )

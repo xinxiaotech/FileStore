@@ -58,7 +58,7 @@ impl Webdav {
     }
 }
 
-/// 打开（`on=1`）或关闭（不给 `on`）WebDAV。`not_recorded`：关掉了，但没能记下来的原因。
+/// 打开（`on=1`）或关闭（不给 `on`）WebDAV。关闭只管之后的请求，正在传的会传完。`not_recorded`：关掉了，但没能记下来的原因。
 pub fn switch(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
