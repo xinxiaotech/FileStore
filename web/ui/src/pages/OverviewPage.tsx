@@ -1,8 +1,9 @@
 import { fileTotal, fsLevelCopies, getPolicy } from '../api/policy'
 import { dbCheckText, lastCheckText } from '../api/status'
 import { getTasks, taskStateText } from '../api/tasks'
+import { getWaiting } from '../api/waiting'
 import { checkAttention, locationAttention, policyAttention, setIntent, useApp } from '../app'
-import { countedAgo } from '../format'
+import { countedAgo, size } from '../format'
 import { useLoad } from '../hooks'
 import type { AttentionItem, OverviewData } from '../model/overview'
 import { navigate } from '../route'
@@ -18,6 +19,7 @@ export function OverviewPage() {
   const { status, locations, now } = useApp()
   const progress = useLoad(loadProgress, [], 10_000).data
   const tasks = useLoad(getTasks, [], 5000).data
+  const short = useLoad(getWaiting, [], 10_000).data?.short ?? []
 
   const offline = locations.filter((l) => l.observed === 'offline' && l.desired !== 'offline').length
   const confirming = locations.filter((l) => l.observed === 'confirming').length
@@ -25,6 +27,10 @@ export function OverviewPage() {
   // 调和被暂停，又有副本不足的数据：它们要等调和继续才补。
   if (tasks?.reconcilePausedShort) {
     attention.push({ level: 'warn', title: '调和已暂停', detail: `${tasks.reconcilePausedShort.toLocaleString()} 个 object 的副本不足，要等调和继续才会补齐。`, action: { label: '去继续', page: 'tasks' } })
+  }
+  // 快没空间了，而能腾出来的在等别的存储位置上线：没有快满时不提醒，在任务页和存储位置详情里看。
+  for (const s of short) {
+    attention.push({ level: 'warn', title: `“${s.location}”快满了，有 ${size(s.bytes)} 腾不出来`, detail: `那里有 ${s.count.toLocaleString()} 份副本可以删，但要先等 ${s.waitingFor.join('、')} 上线，确认别的副本完好。接上它就会自动腾出来；也可以选不等。在那之前新文件写到别的存储位置，都放不下时写不进去。`, action: { label: '查看', page: 'tasks' } })
   }
   if (locations.length === 0) {
     attention.push({ level: 'info', title: '还没有存储位置', detail: '添加一块盘或一个目录后，文件才有地方存放。', action: { label: '添加', page: 'locations' } })

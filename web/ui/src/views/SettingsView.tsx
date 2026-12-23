@@ -1,8 +1,8 @@
 import { date, dateTime, size, span } from '../format'
 import { snapshotLevel, type SettingsData, type SettingsDefaults, type SnapshotInfo } from '../model/settings'
-import { reserveText } from '../model/units'
+import { durationMs, reserveText } from '../model/units'
 import { useState } from 'react'
-import { Card, Check, Chip, Dialog, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
+import { Card, Check, Chip, Dialog, DurationField, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
 
 export interface SettingsViewProps {
   data: SettingsData
@@ -26,8 +26,13 @@ export interface SettingsViewProps {
   onSave: () => void
 }
 
+/** 确认有效期最长几天，和服务端的一样。 */
+const CONFIRM_MAX_DAYS = 30
+
 export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onWebdavHelp, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
+  const window = f ? durationMs(f.confirmWindow) : 0
+  const windowOk = window != null && window >= 0 && window <= CONFIRM_MAX_DAYS * 24 * 3600_000
   const m = d.metadata
   // 有近期的快照时，没有另外备份不算问题。
   const covered = d.snapshot != null && !('error' in d.snapshot) && snapshotLevel(d.snapshot, now) === 'ok'
@@ -112,6 +117,13 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               {f.reserve != null && (
                 <ReserveField label="保留空间（文件系统级）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
               )}
+              <DurationField
+                label="删副本前，最近多久内核对过的不再重读"
+                value={f.confirmWindow}
+                onChange={(v) => onDefaults({ ...f, confirmWindow: v })}
+                hint={`删一份副本之前，会先确认别的副本还在、内容没坏：最近核对过的直接算，别的整份读一遍。调长些读得少，但刚坏的可能发现不了；填 0 表示每次都重读，网盘上要花流量和时间。默认 1 天，最长 ${CONFIRM_MAX_DAYS} 天。`}
+              />
+              {!windowOk && <Note kind="bad">{`要填 0 到 ${CONFIRM_MAX_DAYS} 天。`}</Note>}
               {f.offlineThreshold ? (
                 <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint={<>两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。<Pending state="待决定">阈值，以及是否让用户设置</Pending></>} />
               ) : (
@@ -122,7 +134,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               ) : (
                 <div className="row" style={{ justifyContent: 'space-between' }}><span>离线时通知我</span>{todo}</div>
               )}
-              <div className="row"><button type="button" className="btn primary" disabled={!changed} onClick={onSave}>保存</button></div>
+              <div className="row"><button type="button" className="btn primary" disabled={!changed || !windowOk} onClick={onSave}>保存</button></div>
             </div>
           </Card>
           ) : d.defaultsError ? (
@@ -131,7 +143,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
           </Card>
           ) : (
           <Card title="文件系统级设置" right={todo}>
-            <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知。</span>
+            <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知；还有删副本前的核对。</span>
           </Card>
           )}
           <Card title="危险操作">

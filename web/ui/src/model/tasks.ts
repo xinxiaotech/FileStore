@@ -1,4 +1,5 @@
 import type { CheckEvery } from './location'
+import type { WaitingAt } from './waiting'
 
 /** 任务与维护页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 
@@ -16,7 +17,7 @@ export interface RunningTask {
   cancellable?: boolean
   /** 已经要求取消，等它停下。 */
   cancelling?: boolean
-  /** 能限速（读写数据的任务；回收和淘汰缓存只删东西）；不给时不显示“限速”。 */
+  /** 能限速（读写数据的任务；回收只删东西）；不给时不显示“限速”。 */
   limitable?: boolean
 }
 
@@ -181,6 +182,8 @@ export interface TasksData {
   quarantined?: QuarantinedCopy[]
   /** 全部被隔离的副本的合计；不给时按 quarantined 算（它就是全部）。 */
   quarantineTotal?: QuarantineSummary
+  /** 等存储位置上线才能删的副本；没有时是空的或者不给。 */
+  waiting?: WaitingAt[]
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPause[]
   /** 恢复保护：元数据库恢复之后还没有查完全部存储位置；没有时不给。 */

@@ -8,7 +8,7 @@ import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../m
  * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
  * apply-rules（对已有文件应用新文件规则）在它的确认页里开始。
  */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting'
 
 /**
  * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，
@@ -23,7 +23,7 @@ export interface RunningTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
-  /** 同种任务里它针对什么（照常修复的存储位置名）；没有是 null。 */
+  /** 同种任务里它针对什么（照常修复、不等了直接删的存储位置名）；没有是 null。 */
   target: string | null
   startedAt: number
   /** 进度：已经处理的份数和总数（检查按副本、调和按 object、回收按待删除记录、淘汰按缓存副本）；total 为 0 表示还没有算出总数。 */

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorText } from '../api'
 import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, liftRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
+import { getWaiting } from '../api/waiting'
 import { useApp } from '../app'
+import { DropWaiting } from '../components/DropWaiting'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
 import { useLoad } from '../hooks'
 import { checkEveryText, type CheckEvery } from '../model/location'
 import { summarize, type MaintainAction, type PeriodicCheckInfo, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
+import type { WaitingAt } from '../model/waiting'
 import { navigate } from '../route'
 import { DeleteQuarantinedDialog, LiftRecoveryHoldDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
 
@@ -36,6 +39,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
     unit: (d, t) => `已处理 ${d} / ${t} 个存储位置`,
     auto: { name: '元数据库快照', desc: (every) => `常驻进程每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置` },
   },
+  'drop-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
@@ -131,6 +135,8 @@ export function TasksPage() {
   const events = useLoad(getEvents, [], 5000)
   const quarantine = useLoad(getQuarantine, [], 15000)
   const periodic = useLoad(getPeriodic, [], 15000)
+  const waiting = useLoad(getWaiting, [], 10_000)
+  const [dropping, setDropping] = useState<WaitingAt>()
   // 设置一种任务限速的对话框：开着时是哪种任务和它的状态。
   const [limitEdit, setLimitEdit] = useState<{ task: MaintainTask; name: string; busy?: boolean; error?: string } | null>(null)
   // 设置文件系统级定期检查周期的对话框：开着时是它的状态。
@@ -158,7 +164,7 @@ export function TasksPage() {
     const name = taskName(t.task, t.origin, t.target)
     if (t.interrupted) app.notify('bad', `${name}：${t.message}`)
     else if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
-    else if (t.task === 'snapshot' || t.task === 'apply-rules') app.notify('ok', t.message)
+    else if (t.task === 'snapshot' || t.task === 'apply-rules' || (t.task === 'drop-waiting' && !t.cancelled)) app.notify('ok', t.message)
     else {
       // 有的结果自己就以任务的名字开头：前面已经写了名字，不重复。
       const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复)：/, '$1')
@@ -176,6 +182,7 @@ export function TasksPage() {
     events.reload()
     quarantine.reload()
     periodic.reload()
+    waiting.reload()
   })
 
   const list = tasks.data
@@ -196,6 +203,7 @@ export function TasksPage() {
     // 读到之前（或读不到时）当作没有，不显示这一块。
     quarantined: quarantine.data?.copies ?? [],
     quarantineTotal: quarantine.data?.total,
+    waiting: waiting.data?.locations,
     // 检查做完就修复；给不出受影响的文件。回收预览、加速模式、孤儿检查都还没有，不给，视图标“未实现”。
     periodic: periodic.data && withRound(periodic.data, list?.running.find((t) => t.task === 'periodic-check')),
     check: list && {
@@ -333,6 +341,7 @@ export function TasksPage() {
       onMaintain={onMaintain}
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}
+      onDropWaiting={setDropping}
       onResumeRepair={onResumeRepair}
       onLiftHold={() => setLifting({})}
       // 下面这些操作对应的区块现在都标着“未实现”或“待决定”，按钮出不来；留着是为了后端有了之后只改这里。
@@ -341,6 +350,18 @@ export function TasksPage() {
       onOpenFile={(path) => navigate('file', path.split('/').filter(Boolean))}
       onSetPeriodic={() => setPeriodicEdit({})}
     />
+    {dropping && (
+      <DropWaiting
+        w={dropping}
+        onClose={() => setDropping(undefined)}
+        onStarted={() => {
+          setDropping(undefined)
+          tasks.reload()
+          waiting.reload()
+        }}
+        onForceRemove={() => navigate('locations', [dropping.locationId])}
+      />
+    )}
     {limitEdit && list && (
       <Overlay onClose={() => setLimitEdit(null)}>
         <TaskLimitDialog kindName={limitEdit.name} limit={list.limits.find((l) => l.task === limitEdit.task)?.bytesPerSec ?? null} busy={limitEdit.busy} error={limitEdit.error} onCancel={() => setLimitEdit(null)} onSave={saveLimit} />

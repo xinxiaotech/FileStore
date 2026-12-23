@@ -3,6 +3,7 @@ import { errorText } from '../api'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
 import { backupMetadata, getSnapshots, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
+import { getConfirmWindow, setConfirmWindow } from '../api/waiting'
 import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
@@ -10,7 +11,7 @@ import { Overlay } from '../components/Overlay'
 import { size } from '../format'
 import { useLoad } from '../hooks'
 import type { SettingsData, SettingsDefaults } from '../model/settings'
-import { reserveText } from '../model/units'
+import { durationMs, durationText, reserveText, toDuration } from '../model/units'
 import { BackupDialog, FsNameDialog, SettingsView, SnapshotSettingsDialog, StopDialog, WebdavHelpDialog } from '../views/SettingsView'
 
 /** 路径所在的目录（带结尾的分隔符）和文件名；Windows 的反斜杠也认。 */
@@ -56,26 +57,40 @@ export function SettingsPage() {
       .finally(() => setBusy(false))
   }
 
-  // 文件系统级设置里只有保留空间接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
+  // 文件系统级设置里保留空间和确认有效期接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
   const fsReserve = useLoad(getFsReserve, [])
-  const saved: SettingsDefaults | undefined = fsReserve.data && { reserve: fsReserve.data.setting && toReserve(fsReserve.data.setting) }
+  const confirmWindow = useLoad(getConfirmWindow, [])
+  const saved: SettingsDefaults | undefined = fsReserve.data && confirmWindow.data && {
+    reserve: fsReserve.data.setting && toReserve(fsReserve.data.setting),
+    confirmWindow: toDuration(confirmWindow.data.ms),
+  }
   // 正在改的文件系统级设置；没改过时跟着保存着的值。
   const [editing, setEditing] = useState<SettingsDefaults>()
   const defaults = editing ?? saved
-  const saveDefaults = () => {
-    if (busy || !defaults) return
+  const saveDefaults = async () => {
+    if (busy || !defaults || !saved) return
     setBusy(true)
-    const r = defaults.reserve
-    setFsReserve(r)
-      .then(
-        () => {
-          notify('ok', r == null ? '文件系统级的保留空间改回内置默认。' : `文件系统级的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
-          void fsReserve.reload().then(() => setEditing(undefined))
-          reload()
-        },
-        (e: unknown) => notify('bad', `保存文件系统级设置没有成功：${errorText(e)}`),
-      )
-      .finally(() => setBusy(false))
+    const { reserve: r, confirmWindow: w } = defaults
+    const done: string[] = []
+    try {
+      if (JSON.stringify(r) !== JSON.stringify(saved.reserve)) {
+        await setFsReserve(r)
+        done.push(r == null ? '文件系统级的保留空间改回内置默认。' : `文件系统级的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
+      }
+      const ms = durationMs(w)
+      if (ms != null && ms !== durationMs(saved.confirmWindow)) {
+        await setConfirmWindow(ms)
+        done.push(ms === 0 ? '删副本前每次都重读别的副本核对。' : `删副本前，最近 ${durationText(w)}内核对过的不再重读。`)
+      }
+      if (done.length > 0) notify('ok', done.join(''))
+      await Promise.all([fsReserve.reload(), confirmWindow.reload()])
+      setEditing(undefined)
+      reload()
+    } catch (e) {
+      notify('bad', `${done.join('')}保存文件系统级设置没有成功：${errorText(e)}`)
+    } finally {
+      setBusy(false)
+    }
   }
   // 元数据库快照：在这一页时隔几秒刷新一次，看得到正在做和做完的结果。
   const snapshots = useLoad(getSnapshots, [], 5000)
@@ -111,7 +126,7 @@ export function SettingsPage() {
     snapshot: snapshots.data ? snapshots.data.info : snapshots.error ? { error: snapshots.error } : undefined,
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
     defaults: saved,
-    defaultsError: fsReserve.error,
+    defaultsError: fsReserve.error ?? confirmWindow.error,
     builtinReserve: fsReserve.data && toReserve(fsReserve.data.builtin),
   }
 
@@ -151,7 +166,7 @@ export function SettingsPage() {
         onSnapshotSettings={() => show('snapshot')}
         defaults={defaults}
         onDefaults={setEditing}
-        onSave={saveDefaults}
+        onSave={() => void saveDefaults()}
       />
       {open && (
         <Overlay onClose={() => show(undefined)}>

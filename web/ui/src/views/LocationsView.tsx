@@ -20,8 +20,10 @@ import {
 } from '../model/location'
 import { reserveText } from '../model/units'
 import { clauseText } from './clause'
+import type { WaitingAt } from '../model/waiting'
 import { DesiredChip, ObservedChips } from './LocationChips'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
+import { WaitingHere } from './WaitingView'
 
 function Tags({ tags }: { tags: Record<string, string> }) {
   const e = Object.entries(tags)
@@ -47,6 +49,10 @@ export interface LocationsViewProps {
   onOpenRequirement: (name: string) => void
   /** 到放置策略页，改掉点名它的设置。 */
   onOpenPolicy: () => void
+  /** 等存储位置上线才能删的副本；没有时是空的。 */
+  waiting?: WaitingAt[]
+  /** 不等了，直接删（对话框由调用方弹出）。 */
+  onDropWaiting: (w: WaitingAt) => void
 }
 
 export function LocationsView(p: LocationsViewProps) {
@@ -105,14 +111,14 @@ export function LocationsView(p: LocationsViewProps) {
             </div>
             {ago && <p className="muted" style={{ margin: '10px 0 0' }}>{`副本很多，份数和大小隔一会儿才重新数一次：现在显示的是 ${ago}的。`}</p>}
           </Card>
-          {selected ? <LocationDetail l={selected} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
+          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDropWaiting={p.onDropWaiting} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: { l: LocationInfo; now: number } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy'>) {
+function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDropWaiting }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDropWaiting'>) {
   const why = writeBlock(l)
   const unique = l.uniqueBytes > 0
   const ago = countedAgo(l.countedAt, now)
@@ -217,6 +223,7 @@ function LocationDetail({ l, now, onAction, onOpenRequirement, onOpenPolicy }: {
               <Chip kind="ok">没有，别处都有副本</Chip>
             )}
           </div>
+          {waiting && <WaitingHere w={waiting} onDrop={() => onDropWaiting(waiting)} />}
           {l.fallbackReplicaCount != null && l.fallbackReplicaCount > 0 && (
             <div>
               <div className="label">备用副本（凑不够保底份数时临时放在这里）</div>

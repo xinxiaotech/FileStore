@@ -1,9 +1,11 @@
-import type { Reserve } from './units'
+import type { Duration, Reserve } from './units'
 
 /** 文件系统级设置：存储位置自己没设置时用的值。 */
 export interface SettingsDefaults {
   /** null：文件系统级没设置，用内置默认（一个小的固定值，不是零）。 */
   reserve: Reserve | null
+  /** 确认有效期：删一份副本之前要确认别的副本完好，最近这么久之内核对过的不再重读；0 是每次都重读。 */
+  confirmWindow: Duration
   /** 连续失败几次、且持续几秒，两个都满足才判定离线。后端还没有时不给。 */
   offlineThreshold?: { failures: number | null; seconds: number | null }
   /** 离线时是否通知。后端还没有时不给。 */
