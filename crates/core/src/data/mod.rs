@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::clock::Clock;
 use crate::confirm_window::Recent;
@@ -1423,7 +1423,7 @@ impl DataLayer {
         let mut shared = None;
         loop {
             tried.extend(batch.iter().map(|w| w.loc));
-            let refused = self.register_writes(object_id, &mut batch)?;
+            let refused = self.register_writes(object_id, data.len() as u64, &mut batch)?;
             let jobs = batch
                 .iter()
                 .map(|&replica| WriteJob {
@@ -1475,6 +1475,7 @@ impl DataLayer {
     fn register_writes(
         &self,
         object_id: ObjectId,
+        size: u64,
         targets: &mut [Written],
     ) -> Result<Vec<LocationId>, DataError> {
         let due = ts(self.clock.now().plus(self.options.lease));
@@ -1488,13 +1489,14 @@ impl DataLayer {
                 }
                 w.key = crate::keys::write_key(&tx, w.loc)?;
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id)
-                     VALUES(?1, ?2, ?3, 0, 1, ?4)",
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                     VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)",
                     params![
                         object_id.0.as_slice(),
                         w.loc.0.as_slice(),
                         due,
-                        w.key.0.as_slice()
+                        w.key.0.as_slice(),
+                        (size + w.key.copy_overhead()) as i64
                     ],
                 )?;
             }
@@ -2334,6 +2336,40 @@ fn bump_tile(tx: &Transaction<'_>, id: BlobId, tile: u64, now: i64) -> Result<()
     Ok(())
 }
 
+/// 用密钥 `key` 存着的这个 object 的文件多大；object 的记录没有了时说不出。
+fn file_size(tx: &Connection, object: ObjectId, key: KeyId) -> Result<Option<i64>, DataError> {
+    let stored: Option<i64> = tx
+        .query_row(
+            "SELECT stored_size FROM object WHERE object_id=?1",
+            params![object.0.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stored.map(|n| n + key.copy_overhead() as i64))
+}
+
+/// 一个不再是副本的文件：登记成到 `due` 就删。object 的记录可能随后就没有了，所以这时记下大小。
+fn queue_delete(
+    tx: &Connection,
+    object: ObjectId,
+    loc: LocationId,
+    key: KeyId,
+    due: i64,
+) -> Result<(), DataError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size)
+         VALUES(?1, ?2, ?3, 0, ?4, ?5)",
+        params![
+            object.0.as_slice(),
+            loc.0.as_slice(),
+            due,
+            key.0.as_slice(),
+            file_size(tx, object, key)?
+        ],
+    )?;
+    Ok(())
+}
+
 /// 对不再被任何 slice 引用的 object：把它的副本登记到待删除表，并删除 object 和副本记录。
 /// 被隔离的副本一样处理：object 没有了，它的文件也就不用再留着。
 fn release_unreferenced(
@@ -2353,9 +2389,17 @@ fn release_unreferenced(
             continue;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
-             SELECT object_id, location_id, ?2, 0, key_id FROM replica WHERE object_id=?1",
-            params![oid.0.as_slice(), due_at],
+            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size)
+             SELECT r.object_id, r.location_id, ?2, 0, r.key_id,
+                    o.stored_size + CASE WHEN r.key_id=?3 THEN 0 ELSE ?4 END
+             FROM replica r LEFT JOIN object o ON o.object_id = r.object_id
+             WHERE r.object_id=?1",
+            params![
+                oid.0.as_slice(),
+                due_at,
+                KeyId::PLAIN.0.as_slice(),
+                crate::keys::COPY_OVERHEAD as i64
+            ],
         )?;
         tx.execute(
             "DELETE FROM replica WHERE object_id=?1",

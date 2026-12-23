@@ -284,11 +284,11 @@ impl DataLayer {
                 return Ok(None);
             }
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id)
-                 VALUES(?1, ?2, ?3, 0, 1, ?4)
+                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                 VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)
                  ON CONFLICT(object_id, location_id, key_id)
                  DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
-                params![object.0.as_slice(), loc.0.as_slice(), due, new.0.as_slice()],
+                params![object.0.as_slice(), loc.0.as_slice(), due, new.0.as_slice(), super::file_size(&tx, object, new)?],
             )?;
             tx.commit()?;
             Ok(Some((new, n > 0)))
@@ -358,16 +358,7 @@ impl DataLayer {
             if registered == 0 || n == 0 {
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
-                 VALUES(?1, ?2, ?3, 0, ?4)",
-                params![
-                    object.0.as_slice(),
-                    loc.0.as_slice(),
-                    grace,
-                    old.0.as_slice()
-                ],
-            )?;
+            super::queue_delete(&tx, object, loc, old, grace)?;
             tx.commit()?;
             Ok(true)
         });

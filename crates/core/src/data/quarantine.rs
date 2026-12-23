@@ -389,16 +389,7 @@ impl DataLayer {
                 )?;
                 done.count += 1;
                 if reason_of(reason.as_deref())? == QuarantineReason::Corrupt {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
-                         VALUES(?1, ?2, ?3, 0, ?4)",
-                        params![
-                            object.0.as_slice(),
-                            loc.0.as_slice(),
-                            due,
-                            data_key.0.as_slice()
-                        ],
-                    )?;
+                    super::queue_delete(&tx, object, loc, data_key, due)?;
                     done.files += 1;
                     done.bytes += size as u64;
                 }

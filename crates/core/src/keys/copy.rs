@@ -14,6 +14,16 @@ const HEAD: usize = CLEAR + NONCE;
 /// 加密的副本比内容多出的字节。
 pub const COPY_OVERHEAD: usize = HEAD + TAG;
 
+impl KeyId {
+    /// 用它写的一份副本比 object 存下的字节多出多少：没有加密的不多。
+    pub fn copy_overhead(self) -> u64 {
+        match self.is_plain() {
+            true => 0,
+            false => COPY_OVERHEAD as u64,
+        }
+    }
+}
+
 /// 打开了的数据密钥：一个存储位置上的一把。
 pub struct DataKey {
     pub(crate) id: KeyId,

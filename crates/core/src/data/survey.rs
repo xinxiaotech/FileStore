@@ -153,6 +153,8 @@ fn tally(
             }
             for (r, verified) in of.counted.iter().zip(replicas.verified()) {
                 let o = out.locations.entry(r.loc).or_default();
+                // 加密的副本在这里占的比存下的字节多一点。
+                let size = size + r.key.copy_overhead();
                 o.replica_count += 1;
                 o.replica_bytes += size;
                 o.content_bytes += content;

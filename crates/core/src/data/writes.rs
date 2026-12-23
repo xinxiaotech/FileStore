@@ -305,10 +305,15 @@ fn record_late_write(
             if replica != Some(w.key) && exists {
                 // 写已经结束，登记不再是进行中的写入：成了要删的文件。
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, key_id, due_at, claimed)
-                     VALUES(?1, ?2, ?3, 0, 0)
+                    "INSERT INTO gc_queue(object_id, location_id, key_id, due_at, claimed, file_size)
+                     VALUES(?1, ?2, ?3, 0, 0, ?4)
                      ON CONFLICT(object_id, location_id, key_id) DO UPDATE SET lease=0",
-                    file,
+                    params![
+                        object.0.as_slice(),
+                        loc.0.as_slice(),
+                        w.key.0.as_slice(),
+                        super::file_size(&tx, object, w.key)?
+                    ],
                 )?;
             }
         }

@@ -963,3 +963,36 @@ fn an_older_snapshot_opens_with_the_newer_master_key() {
         snapshot::recover(&from, None, Some(&first.name), &target, &unlock).unwrap();
     }
 }
+
+/// 说出来的大小就是文件占的：加密的副本比内容多 64 字节，等着删除的、object 的记录已经没有了的也说得出。
+#[test]
+fn the_sizes_told_are_those_of_the_files_on_the_location() {
+    let mut w = World::new(1);
+    w.master();
+    let a = w.add("a", true);
+    let kept = w.write(1, 5000).0;
+    let gone = w.write(2, 7000).0;
+    let there = |w: &World| -> u64 {
+        let files = w.object_files("a");
+        files.iter().map(|f| f.metadata().unwrap().len()).sum()
+    };
+    let layer = w.r().layer.clone();
+    let here = layer.survey().unwrap().locations[&a].clone();
+    assert_eq!(here.replica_bytes, there(&w));
+    layer.delete(gone).unwrap();
+    let p = layer.pending_deletes().unwrap()[&a];
+    let left = layer.survey().unwrap().locations[&a].replica_bytes;
+    assert_eq!(p.unsized_count, 0);
+    assert!(p.bytes > 0);
+    assert_eq!(left + p.bytes, there(&w));
+    // 停用之后重写：换下来的那份是加密的，记的是它的大小。
+    encryption::set_encrypted(&layer, "a", false).unwrap();
+    w.rewrite();
+    let p = layer.pending_deletes().unwrap()[&a];
+    let left = layer.survey().unwrap().locations[&a].replica_bytes;
+    assert_eq!(p.unsized_count, 0);
+    assert_eq!(left + p.bytes, there(&w));
+    layer.delete(kept).unwrap();
+    let p = layer.pending_deletes().unwrap()[&a];
+    assert_eq!((p.unsized_count, p.bytes), (0, there(&w)));
+}

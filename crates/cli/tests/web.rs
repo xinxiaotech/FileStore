@@ -3958,7 +3958,7 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     assert_eq!(locations().matches("\"pending_delete\":null").count(), 2);
     ok(&["file", "rm", "/a"]);
     let shown = locations();
-    let one = "\"pending_delete\":{\"count\":1,\"bytes\":0,\"unsized_count\":1,";
+    let one = "\"pending_delete\":{\"count\":1,\"bytes\":5,\"unsized_count\":0,";
     assert_eq!(shown.matches(one).count(), 2, "{shown}");
     let status = ok(&["maintain", "status"]);
     assert!(

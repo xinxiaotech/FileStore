@@ -543,15 +543,15 @@ impl DataLayer {
                 )
                 .optional()?;
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id)
-                 VALUES(?1, ?2, ?3, 0, 1, ?4)
+                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                 VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)
                  ON CONFLICT(object_id, location_id, key_id)
                  DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
                 params![
                     object.0.as_slice(),
                     target.0.as_slice(),
                     due,
-                    key.0.as_slice()
+                    key.0.as_slice(), super::file_size(&tx, object, key)?
                 ],
             )?;
             tx.commit()?;
@@ -693,16 +693,7 @@ impl DataLayer {
                         key,
                         |r| crate::keys::key_at(r, 0),
                     )?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id)
-                         VALUES(?1, ?2, ?3, 0, ?4)",
-                        params![
-                            object.0.as_slice(),
-                            loc.0.as_slice(),
-                            due,
-                            data_key.0.as_slice()
-                        ],
-                    )?;
+                    super::queue_delete(&tx, object, loc, data_key, due)?;
                 }
                 Fate::Protect => {
                     tx.execute(

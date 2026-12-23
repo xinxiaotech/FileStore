@@ -216,6 +216,7 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     claimed INTEGER NOT NULL DEFAULT 0,
     lease INTEGER NOT NULL DEFAULT 0,
     key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
+    file_size INTEGER,
     PRIMARY KEY(object_id, location_id, key_id)
 );
 CREATE TABLE IF NOT EXISTS task_record(
@@ -391,6 +392,11 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
             tx.execute_batch("ALTER TABLE object DROP COLUMN key_id")?;
         }
         if has_table(&tx, "gc_queue")? && !has_column(&tx, "gc_queue", "key_id")? {
+            // 大小：object 的记录还在的说得出，别的不知道。
+            let known_size = match has_table(&tx, "object")? {
+                true => "(SELECT o.stored_size FROM object o WHERE o.object_id = g.object_id)",
+                false => "NULL",
+            };
             tx.execute_batch(&format!(
                 "ALTER TABLE gc_queue RENAME TO gc_queue_before_24;
                  CREATE TABLE gc_queue(
@@ -400,10 +406,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
                      claimed INTEGER NOT NULL DEFAULT 0,
                      lease INTEGER NOT NULL DEFAULT 0,
                      key_id {PLAIN},
+                     file_size INTEGER,
                      PRIMARY KEY(object_id, location_id, key_id)
                  );
-                 INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease)
-                     SELECT object_id, location_id, due_at, claimed, lease FROM gc_queue_before_24;
+                 INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, file_size)
+                     SELECT g.object_id, g.location_id, g.due_at, g.claimed, g.lease,
+                            {known_size}
+                     FROM gc_queue_before_24 g;
                  DROP TABLE gc_queue_before_24;"
             ))?;
         }
@@ -1888,6 +1897,8 @@ mod version_tests {
                    lease INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(object_id, location_id));
                  INSERT INTO gc_queue VALUES(x'01', x'02', 5, 1, 0);
                  INSERT INTO gc_queue VALUES(x'03', x'02', 6, 0, 1);
+                 INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes)
+                   VALUES(x'01', 9, 8, 0, 'none', 9);
                  INSERT INTO replica(object_id, location_id, verified_at) VALUES(x'01', x'02', 7);
                  INSERT INTO location(location_id, name, driver, config, created_at)
                    VALUES(x'02', 'a', 'local', '', 1);
@@ -1910,6 +1921,11 @@ mod version_tests {
                 rows,
                 [(vec![1], 5, 1, 0, plain.clone()), (vec![3], 6, 0, 1, plain.clone())]
             );
+            let sizes: Vec<Option<i64>> = c
+                .prepare("SELECT file_size FROM gc_queue ORDER BY due_at")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(sizes, [Some(8), None]);
             for table in ["replica", "location"] {
                 let k: Vec<u8> =
                     c.query_row(&format!("SELECT key_id FROM {table}"), [], |r| r.get(0))?;

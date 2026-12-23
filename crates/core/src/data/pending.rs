@@ -19,7 +19,7 @@ pub struct PendingDeletes {
     pub count: usize,
     /// 其中说得出大小的一共多大。
     pub bytes: u64,
-    /// 说不出大小的份数：文件删了，object 的记录跟着删了，待删除表里又没有记大小。
+    /// 说不出大小的份数：以前的版本登记的，和没有删掉的测速数据。
     pub unsized_count: usize,
     /// 最早、最晚的什么时候可以删（毫秒）。已经过了的在等下一次回收，或者等存储位置上线。
     pub first_due_ms: u64,
@@ -36,10 +36,9 @@ impl DataLayer {
     pub fn pending_deletes(&self) -> Result<BTreeMap<LocationId, PendingDeletes>, DataError> {
         self.meta.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT g.location_id, COUNT(*), COALESCE(SUM(o.stored_size), 0),
-                        SUM(o.object_id IS NULL), MIN(g.due_at), MAX(g.due_at)
-                 FROM gc_queue g LEFT JOIN object o ON o.object_id = g.object_id
-                 WHERE g.lease = 0 GROUP BY g.location_id",
+                "SELECT g.location_id, COUNT(*), COALESCE(SUM(g.file_size), 0),
+                        SUM(g.file_size IS NULL), MIN(g.due_at), MAX(g.due_at)
+                 FROM gc_queue g WHERE g.lease = 0 GROUP BY g.location_id",
             )?;
             let mut rows = stmt.query([])?;
             let mut out = BTreeMap::new();
@@ -128,8 +127,14 @@ mod tests {
         write_and_delete(&m);
         let pending = m.layer.pending_deletes().unwrap();
         let p = pending[&lid(0)];
-        // 删掉的文件，元数据库里没有大小了。
-        assert_eq!((pending.len(), p.count, p.unsized_count), (2, 1, 1));
+        // object 的记录已经没有了，大小登记时记下了。
+        assert_eq!((pending.len(), p.count), (2, 1));
+        let there: u64 = m.controls[0]
+            .object_ids()
+            .iter()
+            .map(|id| m.controls[0].read_directly(*id).unwrap().len() as u64)
+            .sum();
+        assert_eq!((p.bytes, p.unsized_count), (there, 0));
         assert_eq!(p.first_due_ms, p.last_due_ms);
         assert_eq!(m.layer.reclaim().unwrap(), 0, "宽限期还没有过");
         // 只要一个存储位置现在就删。
