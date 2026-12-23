@@ -16,6 +16,7 @@ use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
 use filestore_core::storage::{Config, builtin_drivers};
+use filestore_web::MountFlags;
 
 use crate::cli::*;
 use crate::client::{forward, running_daemon};
@@ -124,12 +125,20 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         Command::Mount {
             mountpoint,
             allow_other,
+            fresh_contents,
             web,
             webdav,
             subtree,
             read_only,
             auto_mount: _,
-        } => serve::mount(db, mountpoint, allow_other, web, webdav, subtree, read_only),
+        } => {
+            let flags = MountFlags {
+                read_only,
+                allow_other,
+                fresh_contents,
+            };
+            serve::mount(db, mountpoint, flags, web, webdav, subtree)
+        }
         // 上面已经处理：有常驻进程就转给它，没有就报错。
         Command::Umount { .. } | Command::Mounts { .. } => unreachable!(),
     }
@@ -154,15 +163,7 @@ fn recorded_mounts(db: &Option<PathBuf>) -> Result<(), Failure> {
     for m in records {
         println!(
             "{}",
-            crate::mounts::line(
-                &m.mountpoint,
-                None,
-                &m.subtree,
-                m.read_only,
-                m.allow_other,
-                true,
-                false
-            )
+            crate::mounts::line(&m.mountpoint, None, &m.subtree, m.flags, true, false)
         );
     }
     Ok(())

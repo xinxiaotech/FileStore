@@ -2,7 +2,7 @@ import { get, post } from '../api'
 import type { MountRow } from '../model/mounts'
 
 /** 接口给出的一个挂载：`MountRow` 里后端现在有的那几项（没有 df 的口径）。 */
-type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'autoMount' | 'thisRunOnly' | 'status' | 'error'>
+type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'freshContents' | 'autoMount' | 'thisRunOnly' | 'status' | 'error'>
 
 /** `/api/mounts`：这台机器能不能挂载、这个请求能不能管理挂载，以及挂载列表。 */
 export interface MountsInfo {
@@ -27,8 +27,8 @@ export interface MountsInfo {
  */
 export const getMounts = () => get<MountsInfo>('/api/mounts')
 
-export const mount = (q: { mountpoint: string; subtree: string; readOnly: boolean; allowOther: boolean; autoMount: boolean }) =>
-  post('/api/mounts/mount', { mountpoint: q.mountpoint, subtree: q.subtree, read_only: q.readOnly, allow_other: q.allowOther, auto_mount: q.autoMount })
+export const mount = (q: { mountpoint: string; subtree: string; readOnly: boolean; allowOther: boolean; freshContents: boolean; autoMount: boolean }) =>
+  post('/api/mounts/mount', { mountpoint: q.mountpoint, subtree: q.subtree, read_only: q.readOnly, allow_other: q.allowOther, fresh_contents: q.freshContents, auto_mount: q.autoMount })
 
 /** 让列表里的一个挂载自动挂载，或不再自动挂载（只改本机配置里的记录，不挂载也不卸载）。 */
 export const setAutoMount = (mountpoint: string, on: boolean) => post('/api/mounts/auto-mount', { mountpoint, auto_mount: on })

@@ -18,7 +18,7 @@ function failed(what: string, e: unknown): string {
 }
 
 /** df 的口径后端还没有，表单里不给这一项。 */
-const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false, autoMount: false }
+const EMPTY_FORM: MountForm = { mountpoint: '', subtree: '', readOnly: false, allowOther: false, freshContents: false, autoMount: false }
 
 type DialogState = { kind: 'unmount'; mountpoint: string; autoMount: boolean; busy: boolean } | { kind: 'mkdir' }
 
@@ -136,7 +136,7 @@ export function MountsPage() {
     const subtree = !sub ? '/' : sub.startsWith('/') ? sub : `/${sub}`
     setBusy(true)
     const autoMount = form.autoMount && !d.configError
-    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows, autoMount })
+    mount({ mountpoint, subtree, readOnly: form.readOnly, allowOther: form.allowOther && !windows, freshContents: form.freshContents && data.platform === 'linux', autoMount })
       .then(
         () => {
           notify('ok', `已把${subtree === '/' ? '整个文件系统' : ` ${subtree} `}挂载到 ${data.host} 的 ${mountpoint}${autoMount ? '，常驻进程以后每次启动时自动挂载' : ''}`)
