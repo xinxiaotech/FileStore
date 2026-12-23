@@ -35,6 +35,7 @@ export default {
     { id: 'dlg-lift-hold', title: '确认解除恢复保护', desc: '说明解除之后的后果。', bare: true, el: <LiftRecoveryHoldDialog missing={['usb-a', 'archive']} onCancel={noop} onConfirm={noop} /> },
     { id: 'task-paused-corrupt-only', title: '自动修复暂停着，只剩损坏的副本', desc: '暂停时丢失的副本后来都没有记录了（比如文件被删除），暂停的存储位置上只剩暂缓修复的损坏副本：不再说“一次丢失了 0 份”，说明为什么还暂停着、怎样解除。', el: <TasksStory data={tasksPausedCorruptOnly} /> },
     { id: 'task-boost', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
+    { id: 'task-periodic-soon', title: '下一轮定期检查马上就到', desc: '不满一分钟的写“不到 1 分钟后”，前面不加“约”。', el: <TasksStory data={{ ...tasksBackend, periodic: { ...periodicRunning, running: undefined, nextAt: NOW + 30_000 } }} /> },
     { id: 'task-periodic-running', title: '一轮定期检查正在进行', desc: '定期检查的卡片说这一轮正在核对、下一轮在它结束之后，不说“已经到期”，也不把它正在读的当成下一轮要读的。', el: <TasksStory data={{ ...tasksBackend, running: [...(tasksBackend.running ?? []), { id: '12', name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', percent: 36, state: '已核对 840 / 2,310 份副本', paused: false, cancellable: true }], periodic: periodicRunning }} /> },
     { id: 'task-running-check', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮照常能点，再点会排在它后面。', el: <TasksStory data={tasksChecking} /> },
     { id: 'task-paused-limited', title: '暂停和限速', desc: '调和暂停着（停在两份之间，点“继续”接着做），检查限速 20 MiB/s；回收只删东西，没有“限速”。全部暂停时按钮变成“全部继续”。', el: <TasksStory data={tasksPausedLimited} /> },

@@ -1,7 +1,7 @@
 import { get, post } from '../api'
 import type { CheckEvery } from '../model/location'
 import { checkEveryQuery, toCheckEvery } from './locations'
-import { span } from '../format'
+import { after } from '../format'
 import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../model/tasks'
 
 /**
@@ -123,8 +123,7 @@ export const PERIODIC_DUE = '已经到期：常驻进程每分钟看一次，看
 export function nextRun(s: ScheduledTaskInfo, now: number): string {
   // 定期检查到期之后要等常驻进程下一次查看（每分钟一次），同组的检查类任务在进行时等它结束。
   if (s.nextAt <= now) return s.task === 'periodic-check' ? PERIODIC_DUE : '等同种任务结束后就做'
-  const left = span(s.nextAt - now)
-  return left.startsWith('不到') ? `下次${left}后` : `下次约 ${left}后`
+  return `下次${after(s.nextAt - now)}`
 }
 
 /** 概览里一种任务的一句话：在做的给进度（手动开始的注明），没在做的说下次什么时候做。 */
