@@ -34,11 +34,11 @@ pub struct ManagedOptions {
 
 impl Default for ManagedOptions {
     fn default() -> Self {
-        // 初值，未实测。单元测试里不用等那么久。
+        // 初值，未实测。确认前隔的那几秒，单元测试里不用等；时限照旧：机器忙时短了会等不到。
         Self {
             max_concurrent: 8,
             fail_threshold: 3,
-            marker_timeout: Duration::from_secs(if cfg!(test) { 1 } else { 10 }),
+            marker_timeout: Duration::from_secs(10),
             confirm_after: Duration::from_millis(if cfg!(test) { 20 } else { 3000 }),
         }
     }

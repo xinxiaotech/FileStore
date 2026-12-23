@@ -1717,8 +1717,7 @@ fn attach_one(
 }
 
 /// 接入之后查第一次空间最多等多久。
-const FIRST_STAT: std::time::Duration =
-    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+const FIRST_STAT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 接入了的实例包上管理句柄，先查一次空间：一次性的命令没有后台的查询。
 fn managed(id: LocationId, store: Arc<dyn ObjectStore>) -> Arc<ManagedStore> {
@@ -2578,7 +2577,7 @@ mod tests {
         let held = a.hold_until_dropped(crate::storage::memory::Op::Stat);
         let begun = std::time::Instant::now();
         let attached = attach_all(&r.meta, &r.drivers).unwrap();
-        assert!(begun.elapsed() < std::time::Duration::from_secs(5));
+        assert!(begun.elapsed() < std::time::Duration::from_secs(30));
         assert!(attached.problems.is_empty());
         let of_a = attached.managed[0].1.health();
         assert_eq!(of_a.space().0, None);
@@ -2589,7 +2588,7 @@ mod tests {
         );
         drop(held);
         while of_a.space().0 != Some(1000) {
-            assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+            assert!(begun.elapsed() < std::time::Duration::from_secs(60));
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }

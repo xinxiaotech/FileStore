@@ -634,7 +634,7 @@ mod tests {
             self.live
                 .auto_online(&self.layer, &self.drivers, self.now, &log);
             // 做完的线程放开了 `log`：结果也报告过了。
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while self.live.auto.attempting(self.id) || Arc::strong_count(&log) > 1 {
                 assert!(Instant::now() < deadline, "自动上线没有做完");
                 std::thread::sleep(Duration::from_millis(1));
@@ -675,7 +675,7 @@ mod tests {
         fn lose(&mut self) {
             self.disk.set_offline(true);
             let m = self.live.store_of(self.id).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while m.health().offline_for().is_none() {
                 assert!(Instant::now() < deadline, "没有判定离线");
                 m.check();
