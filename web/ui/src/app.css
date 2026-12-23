@@ -1,5 +1,7 @@
 /* 只在正式页面里用的样式：占满窗口。展示页不引入它。 */
 html, body { margin: 0; background: var(--bg); }
 .fs.shell { min-height: 100vh; }
+/* 左侧固定在窗口里；窗口矮、放不下时它自己滚动 */
+@media (min-width: 901px) { .fs .side { position: sticky; top: 0; align-self: flex-start; height: 100vh; overflow-y: auto; } }
 .fs-overlay { overflow: auto; }
 .fs-overlay > div { margin: auto; max-width: 100%; }

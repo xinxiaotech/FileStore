@@ -141,11 +141,13 @@
 .fs .dialog-foot { padding: 14px 20px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 
 /* 页面外框 */
-.fs.shell { display: flex; flex-wrap: wrap; min-height: 640px; background: var(--bg); }
+.fs.shell { display: flex; min-height: 640px; background: var(--bg); }
 .fs .side { flex: 0 0 220px; width: 220px; background: #1d2227; color: #e9eae6; padding: 22px 14px; display: flex; flex-direction: column; gap: 20px; }
 .fs .side-top { padding: 0 8px; }
+.fs .side-bar { padding: 0 8px; margin-bottom: -8px; }
+.fs .side-bar .here, .fs .menu-btn { display: none; }
 .fs .brand { font-size: 18px; font-weight: 700; }
-.fs .fsbox { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #2a3138; }
+.fs .fsbox { padding: 10px 12px; border-radius: 8px; background: #2a3138; }
 .fs .fsbox .small { font-size: 11px; color: #aeb4ba; margin-top: 2px; word-break: break-all; }
 .fs .fsbox .fsname { font-size: 14px; font-weight: 600; margin-top: 2px; }
 .fs .navlist { display: flex; flex-direction: column; gap: 2px; }
@@ -163,11 +165,22 @@
 .fs .daemon-title i { width: 8px; height: 8px; border-radius: 50%; background: #5fc59b; }
 .fs .daemon-title.lost i { background: #e0675c; }
 .fs .shell-notices { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
-.fs .content { flex: 999 1 560px; min-width: 0; padding: 28px 36px 48px; }
+.fs .content { flex: 1; min-width: 0; padding: 28px 36px 48px; }
+/* 窄屏：左侧收成顶上的一条，点“菜单”展开 */
+@media (max-width: 900px) {
+  .fs.shell { flex-direction: column; }
+  .fs .side { position: sticky; top: 0; z-index: 20; flex: none; width: 100%; padding: 0 16px; gap: 0; }
+  .fs .side-bar { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 0; margin: 0; }
+  .fs .side-bar .here { display: block; flex: 1; min-width: 0; padding-left: 12px; border-left: 1px solid #4a525a; color: #c9cdd1; }
+  .fs .menu-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border: 1px solid #4a525a; border-radius: 8px; background: none; color: #fff; font: inherit; font-size: 13px; cursor: pointer; }
+  .fs .menu-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  .fs .side:not(.open) > :not(.side-bar) { display: none; }
+  .fs .side.open { max-height: 100vh; max-height: 100dvh; overflow-y: auto; padding-bottom: 16px; }
+  .fs .side.open > .side-top { padding: 0; margin-bottom: 12px; }
+  .fs .side.open > .navlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .fs .side.open > .daemon { margin-top: 12px; }
+}
 @media (max-width: 760px) {
-  .fs .side { flex-basis: 100%; width: 100%; gap: 12px; }
-  .fs .navlist { flex-direction: row; flex-wrap: wrap; }
-  .fs .daemon { margin-top: 0; }
   .fs .content { padding: 20px 16px 32px; }
 }
 
