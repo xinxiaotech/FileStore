@@ -217,27 +217,24 @@ const INODE_COLS: &str =
 
 pub(crate) fn load(c: &Connection, ino: Ino) -> Result<Option<Inode>, FsError> {
     let row = c
-        .query_row(
-            &format!("SELECT {INODE_COLS} FROM inode WHERE ino=?1"),
-            params![ino as i64],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, Option<Vec<u8>>>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, i64>(12)?,
-                ))
-            },
-        )
+        .prepare_cached(&format!("SELECT {INODE_COLS} FROM inode WHERE ino=?1"))?
+        .query_row(params![ino as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, Option<Vec<u8>>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, i64>(12)?,
+            ))
+        })
         .optional()?;
     let Some((ino, kind, mode, uid, gid, at, mt, ct, nlink, parent, blob, target, rdev)) = row
     else {

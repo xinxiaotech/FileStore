@@ -946,13 +946,10 @@ pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
 
 /// 设置的版本号：任何改动都会让它变。
 pub fn version(c: &Connection) -> Result<String, DataError> {
-    Ok(c.query_row(
-        "SELECT value FROM param WHERE key=?1",
-        params![VERSION_KEY],
-        |r| r.get(0),
-    )
-    .optional()?
-    .unwrap_or_default())
+    Ok(c.prepare_cached("SELECT value FROM param WHERE key=?1")?
+        .query_row(params![VERSION_KEY], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default())
 }
 
 /// 把整套设置写下，替换原来的；新建的（编号不是正数）在这里得到编号，引用它们的地方跟着
