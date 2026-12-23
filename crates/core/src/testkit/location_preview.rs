@@ -582,6 +582,12 @@ fn measure(n: usize, equal: bool) {
     })
     .unwrap();
     drop(meta);
+    let away = {
+        let mut away = infos.clone();
+        away[last].observed = crate::placement::ObservedState::Offline;
+        away
+    };
+    let (_, offline) = layer_of(dir.path(), &clock, away);
     let (meta, layer) = layer_of(dir.path(), &clock, infos);
     println!(
         "== {n} 个存储位置，可用空间{}",
@@ -591,6 +597,18 @@ fn measure(n: usize, equal: bool) {
             "差得很多"
         }
     );
+    // 最后一个存储位置离线：一半文件在别处的副本多余，要等它上线确认；都在线时没有在等的。
+    let at = Instant::now();
+    let waits = offline.waits().unwrap();
+    println!(
+        "等待确认：{} 份在等，{:?}，内存最多 {}",
+        waits.at[&lid(last)].surplus.0,
+        at.elapsed(),
+        peak_memory()
+    );
+    let at = Instant::now();
+    assert_eq!(layer.waits().unwrap(), Default::default());
+    println!("都在线时：{:?}", at.elapsed());
     let slowest = Arc::new(std::sync::Mutex::new(Duration::ZERO));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = std::thread::spawn({
