@@ -408,6 +408,26 @@ fn protected_copies_and_eviction_for_space_are_not_judged_every_round_either() {
     assert_eq!(judged(&m), (0, 0));
 }
 
+/// 回报之后还在后台写的那份终于写成了：缓存副本不再受保护，下一轮就淘汰，不用等到忘掉以前的判断。
+#[test]
+fn a_copy_that_arrives_late_makes_eviction_look_again() {
+    let mut p = cached(false, true);
+    p.write.concurrent_copies = crate::placement::Count::N(1);
+    let m = Multi::new(4, p);
+    let slow = [2, 3].map(|i| m.controls[i].hold_until_dropped(Op::Put));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    m.clock.advance(Duration::from_secs(1000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    drop(slow);
+    m.layer.wait_background_writes();
+    let o = *m.replicas().keys().next().unwrap();
+    assert_eq!(at(&m, o).len(), 2);
+    assert_eq!(m.layer.evict_expired().unwrap(), 1);
+    assert_eq!(at(&m, o).len(), 1);
+}
+
 // ---- 别的副本读不出来：不一遍遍重读，要看得到 ----
 
 fn evict(m: &Multi) -> (usize, usize, usize) {

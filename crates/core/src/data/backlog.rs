@@ -9,7 +9,7 @@
 //! 只影响判断多久做一次，不影响判断本身：没有记着的照平常的规则走一遍。漏掉了某种变化时，最多晚
 //! [`FORGET_AFTER`] 再看。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
@@ -29,6 +29,8 @@ pub(crate) struct Backlog {
     since: Timestamp,
     /// 哪一份 → 是不是在等确认（否则是受保护的）。
     known: HashMap<u64, bool>,
+    /// 其中各份在哪些存储位置上。
+    at: BTreeSet<LocationId>,
     /// 副本记录变过几次：判断的途中变了的不记。
     changes: u64,
     /// 全部重来过几次，算进情况里。
@@ -55,6 +57,15 @@ impl Backlog {
     pub(super) fn note(&mut self, object: ObjectId, loc: LocationId, waiting: bool, changes: u64) {
         if self.changes == changes && self.known.len() < MAX {
             self.known.insert(key(object, loc), waiting);
+            self.at.insert(loc);
+        }
+    }
+
+    /// 这个 object 的副本记录变了：重看它。
+    pub(super) fn changed(&mut self, object: ObjectId) {
+        self.changes += 1;
+        for l in &self.at {
+            self.known.remove(&key(object, *l));
         }
     }
 
@@ -63,6 +74,7 @@ impl Backlog {
         self.changes += 1;
         self.resets += 1;
         self.known.clear();
+        self.at.clear();
     }
 }
 
@@ -104,6 +116,7 @@ impl DataLayer {
         let old = b.since > now || b.since.plus(FORGET_AFTER) <= now;
         if b.situation != situation || old {
             b.known = HashMap::new();
+            b.at.clear();
             (b.situation, b.since) = (situation, now);
         }
         Ok(())
@@ -111,13 +124,6 @@ impl DataLayer {
 
     /// 这个 object 的副本记录（或者哪几份有问题）变了：重看它。
     pub(crate) fn replicas_changed(&self, object: ObjectId) {
-        let locations = self.view.locations();
-        let mut b = self.backlog.lock().unwrap();
-        b.changes += 1;
-        if !b.known.is_empty() {
-            for l in locations {
-                b.known.remove(&key(object, l.id));
-            }
-        }
+        self.backlog.lock().unwrap().changed(object);
     }
 }

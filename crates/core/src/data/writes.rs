@@ -17,7 +17,7 @@
 //! 记成副本的，都确认待删除表里有它的登记，没有就补一条，不留下没有记录的文件。
 //!
 //! 加锁顺序：blob 的 `gate`、`state`，然后 object 的写状态（[`ObjectWrites`]），然后元数据库。
-//! 写线程只用 object 的写状态和元数据库，并且不同时持有两者。[`Background`] 的锁在最里层，
+//! 写线程只用 object 的写状态、元数据库和淘汰记着的判断（`backlog`），并且不同时持有两样。[`Background`] 的锁在最里层，
 //! 持有它时不再拿别的锁。
 
 use std::collections::BTreeSet;
@@ -27,6 +27,7 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension, params};
 
 use super::DataError;
+use super::backlog::Backlog;
 use super::extents::Bytes;
 use super::writers::Writers;
 use crate::meta::Meta;
@@ -116,8 +117,8 @@ impl ObjectWrites {
         }
     }
 
-    /// 一份写结束了。按所属刷出的进展决定怎么记（见模块说明）。
-    fn finished(&self, meta: &Meta, w: Written, result: Result<(), StorageError>) {
+    /// 一份写结束了。按所属刷出的进展决定怎么记（见模块说明）。返回是不是自己记进了副本表。
+    fn finished(&self, meta: &Meta, w: Written, result: Result<(), StorageError>) -> bool {
         let late = {
             let mut st = self.state.lock().unwrap();
             st.in_flight.retain(|l| *l != w.loc);
@@ -137,10 +138,10 @@ impl ObjectWrites {
             }
         };
         self.changed.notify_all();
-        if let Some(committed) = late {
-            // 元数据库出错时什么都没记：文件由登记兜底回收，缺的副本由调和器补。
-            let _ = record_late_write(meta, self.object, w, committed);
-        }
+        // 元数据库出错时什么都没记：文件由登记兜底回收，缺的副本由调和器补。
+        late.is_some_and(|committed| {
+            record_late_write(meta, self.object, w, committed).unwrap_or(false)
+        })
     }
 
     /// 等到写成的副本让 `enough` 满意，或者发起的写都结束了。`lost` 说一个存储位置是不是已经离线、
@@ -413,6 +414,7 @@ struct Finish {
     writes: Arc<ObjectWrites>,
     background: Arc<Background>,
     meta: Arc<Meta>,
+    backlog: Arc<Mutex<Backlog>>,
     replica: Written,
     result: Option<Result<(), StorageError>>,
 }
@@ -423,7 +425,10 @@ impl Drop for Finish {
             .result
             .take()
             .unwrap_or_else(|| Err(StorageError::Transient("写入没有正常结束".into())));
-        self.writes.finished(&self.meta, self.replica, result);
+        if self.writes.finished(&self.meta, self.replica, result) {
+            // 多了一份副本：以前因为不够而不能淘汰的，现在可能能了。
+            self.backlog.lock().unwrap().changed(self.writes.object);
+        }
         let mut st = self.background.state.lock().unwrap();
         st.writing.remove(&(self.replica.loc, self.writes.object));
         st.finished += 1;
@@ -453,7 +458,7 @@ fn put(
 pub(crate) fn start(
     writes: &Arc<ObjectWrites>,
     background: &Arc<Background>,
-    meta: &Arc<Meta>,
+    (meta, backlog): (&Arc<Meta>, &Arc<Mutex<Backlog>>),
     jobs: Vec<WriteJob>,
     data: &Bytes,
     shared: &mut Option<Arc<Payload>>,
@@ -491,6 +496,7 @@ pub(crate) fn start(
             writes: writes.clone(),
             background: background.clone(),
             meta: meta.clone(),
+            backlog: backlog.clone(),
             replica: job.replica,
             result: None,
         };
