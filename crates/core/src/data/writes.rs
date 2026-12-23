@@ -528,9 +528,12 @@ pub(crate) fn start(
         // 没有线程能做时闭包被丢弃，`finish` 照样报告失败。
         background.writers.run(move || {
             let mut finish = finish;
-            let result = put(&job.copies, object, &payload.data);
-            // 先放开数据再报告：等到“没有写线程了”的人看到的是内存已经归还。
+            let copies = job.copies;
+            let result = put(&copies, object, &payload.data);
+            // 先放开数据和存储位置再报告：等到“没有写线程了”的人看到的是内存已经归还，存储位置也没有人用着
+            // （占着的目录可以马上再打开）。
             drop(payload);
+            drop(copies);
             finish.result = Some(result);
             drop(finish);
         });
