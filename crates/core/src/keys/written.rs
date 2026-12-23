@@ -134,7 +134,8 @@ fn digit(c: char) -> Option<u8> {
 /// 读回来：用户输入的，或者存成的文件的全部内容。空白和 `-` 不管。
 pub fn parse(input: &str) -> Result<Secret, Mistyped> {
     // 是存成的文件：只看标题后面的几行。
-    let input = match input.split_once(HEADING) {
+    // 前面有文件系统的名称，里面写什么都行，所以找最后一个。
+    let input = match input.rsplit_once(HEADING) {
         Some((_, rest)) => rest
             .trim_start()
             .split("\n\n")
@@ -239,6 +240,8 @@ mod tests {
                 .replace('1', "l")
                 .replace('0', "o");
             assert_eq!(parse(&sloppy).unwrap().0, s.0);
+            let file = file_text(&s, "00", "主密钥：家里");
+            assert_eq!(parse(&file).unwrap().0, s.0);
             let file = file_text(&s, "00", "家里\n的");
             assert_eq!(parse(&file).unwrap().0, s.0);
             assert_eq!(parse(&file.replace('\n', "\r\n")).unwrap().0, s.0);
