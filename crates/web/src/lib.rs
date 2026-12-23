@@ -6,6 +6,7 @@
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod admin_api;
+mod confirm_api;
 mod counts;
 mod dav;
 mod drivers_api;
@@ -714,6 +715,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
+        "/api/fs/confirm-window" => confirm_api::window(svc, req),
+        "/api/waiting" => confirm_api::waiting(svc, req),
+        "/api/waiting/drop" => confirm_api::drop_waiting(svc, req),
         "/api/periodic-check" => periodic_api::periodic(svc, req),
         "/api/location/check-every" => periodic_api::location(svc, req),
         // 意外离线后自动恢复：`state` 是 on 或 off，要明说。

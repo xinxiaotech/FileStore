@@ -161,6 +161,7 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         | Kind::PeriodicCheck
         | Kind::Compact
         | Kind::ApplyRules
+        | Kind::DropWaiting
         | Kind::SpeedTest => None,
     }
 }
@@ -613,6 +614,7 @@ fn auto_worker(
                 | Report::PeriodicCheck(_)
                 | Report::Compact(_)
                 | Report::ApplyRules(_)
+                | Report::DropWaiting(_)
                 | Report::SpeedTest(_),
             ) => {
                 unreachable!("执行线程不做这些")
@@ -763,7 +765,7 @@ impl Drop for Maintainer {
 mod tests {
     use super::*;
     use crate::clock::SystemClock;
-    use crate::data::Options;
+    use crate::data::{Options, VerifyRuns};
     use crate::meta::Meta;
     use crate::placement::{LocationInfo, Policy, ReplicaRequirementClause, Selector};
     use crate::storage::ObjectStore;
@@ -1120,8 +1122,9 @@ mod tests {
         assert!(running[0].total() >= 3, "按 object 报进度");
         // 手动开始的调和和它撞上，被拒绝。
         assert!(tasks.begin(Kind::Reconcile, Origin::Manual).is_err());
-        // 巡视照常进行：读取记下的核对时间被写回元数据库。
-        assert_eq!(layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdefghij");
+        // 巡视照常进行：记下的核对时间被写回元数据库。
+        let run = VerifyRuns::default().begin(&layer, id).unwrap().unwrap();
+        assert!(run.step(&layer));
         wait_for("核对时间写回", || {
             layer.tile_detail(id, 0).unwrap().objects[0].replicas[0]
                 .verified_at
@@ -1726,7 +1729,10 @@ mod tests {
         let r = layer.check_after_recovery_with(&mut |_, _| true).unwrap();
         assert_eq!(r.missing.len(), 2);
         crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
-        objects.iter().for_each(|o| sql(later, *o));
+        // 恢复之后核对通过的。
+        std::thread::sleep(Duration::from_millis(5));
+        let passed = later.replace("4000000000000", &crate::tasks::now_ms().to_string());
+        objects.iter().for_each(|o| sql(&passed, *o));
         sql(
             "INSERT INTO repair_held(object_id, location_id, reason, found_at)
              SELECT object_id, location_id, 'missing', 1 FROM replica WHERE object_id=?1",

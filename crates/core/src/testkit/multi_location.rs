@@ -165,6 +165,7 @@ impl Multi {
     /// 改所有 blob 默认的策略；另设了策略的 blob 不受影响。
     pub fn set_policy(&self, p: Policy) {
         self.policy.lock().unwrap().default = p;
+        self.layer.policy_replaced();
     }
 
     /// 给一个 blob 另设策略（像它的文件标签命中了一条绑定）；`None` 回到默认的。
@@ -174,6 +175,8 @@ impl Multi {
             Some(p) => policies.of_blob.insert(blob, p),
             None => policies.of_blob.remove(&blob),
         };
+        drop(policies);
+        self.layer.policy_replaced();
     }
 
     /// 让询问策略一律失败（元数据库一时读不出），或恢复。
@@ -954,6 +957,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
         cache: false,
         fallback: false,
         held: false,
+        recent: false,
     }];
     let _ = m.layer.copy_replica(
         object,
@@ -1291,7 +1295,7 @@ enum Step {
 
 /// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
 /// 也有按配置凑不够保底份数的（写入会失败）。
-fn policy_variant(k: usize) -> Policy {
+pub(super) fn policy_variant(k: usize) -> Policy {
     match k {
         0..=2 => copies(k + 1),
         3 => copies_min(2, 2),
@@ -1348,7 +1352,7 @@ fn policy_variant(k: usize) -> Policy {
     }
 }
 
-const POLICY_VARIANTS: usize = 16;
+pub(super) const POLICY_VARIANTS: usize = 16;
 
 /// 点名了、但不在视图里的存储位置。
 const GONE: usize = 9;
@@ -1374,7 +1378,7 @@ impl FilePolicies {
 }
 
 /// 被引用的 object 属于哪个 blob。
-fn blob_of_objects(m: &Multi) -> BTreeMap<ObjectId, BlobId> {
+pub(super) fn blob_of_objects(m: &Multi) -> BTreeMap<ObjectId, BlobId> {
     m.meta
         .with(|c| {
             let mut stmt = c.prepare("SELECT DISTINCT object_id, blob_id FROM slice")?;
@@ -1861,7 +1865,7 @@ fn add_inode(m: &Multi, blob: BlobId) {
         .unwrap();
 }
 
-fn hold_recovery(m: &Multi, on: bool) {
+pub(super) fn hold_recovery(m: &Multi, on: bool) {
     m.meta
         .put_param("recovery_hold", on.then_some("1 snapshot -"))
         .unwrap();
@@ -1937,6 +1941,7 @@ pub(super) fn preview_change_at(
     i: usize,
     change: &LocationChange,
 ) -> LocationPreview {
+    m.layer.flush_verified();
     let view = m.view.lock().unwrap().clone();
     let fallback = m.fallback.lock().unwrap().clone();
     let input = crate::location_preview::Input {
@@ -1946,6 +1951,7 @@ pub(super) fn preview_change_at(
         policies,
         loc: lid(i),
         changes: std::slice::from_ref(change),
+        now: m.clock.now().0,
     };
     let tables = || {
         m.meta
@@ -2663,6 +2669,7 @@ fn preview_policy(
     old: &Policy,
     new: &Policy,
 ) -> crate::policy_preview::Preview {
+    m.layer.flush_verified();
     let view = m.view.lock().unwrap().clone();
     let fallback = m.fallback.lock().unwrap().clone();
     let now = crate::policy_preview::Situation {
@@ -2674,7 +2681,7 @@ fn preview_policy(
         .map(|b| (*b, true, old.clone(), new.clone()))
         .collect();
     m.meta
-        .with(|c| crate::policy_preview::estimate(c, &now, &now, &changed))
+        .with(|c| crate::policy_preview::estimate(c, &now, &now, &changed, m.clock.now().0))
         .unwrap()
         .0
 }
@@ -3071,7 +3078,7 @@ fn an_unusable_write_cache_makes_the_write_go_straight_to_durable_copies() {
 }
 
 #[test]
-fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_does_not() {
+fn a_passing_check_records_the_verified_time_a_read_does_not_and_a_failing_check_clears_it() {
     let m = Multi::new(3, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
@@ -3079,18 +3086,17 @@ fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_does_no
     // 新写的副本没有核对过。
     assert!(m.verified_times().values().all(|t| t.is_none()));
 
-    // 读成功的副本记下时间；写回之前元数据库里还没有。
+    // 用户读到了不算：可能是从系统的缓存里读到的。
     m.clock.advance(Duration::from_secs(10));
     assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+    assert_eq!(m.layer.flush_verified(), 0);
     assert!(m.verified_times().values().all(|t| t.is_none()));
-    let read_at = m.clock.now().0 as i64;
-    assert!(m.layer.flush_verified() > 0);
-    let after_read = m.verified_times();
-    assert!(after_read.values().any(|t| *t == Some(read_at)));
 
-    // 检查让所有通过的副本都更新；损坏的那份保持原值。
+    // 检查让所有通过的副本都更新；损坏的那份清空：它不能还当最近核对过。
     let (o, locs) = m.replicas().into_iter().next().unwrap();
     let bad = *locs.iter().next().unwrap();
+    m.layer.check().unwrap();
+    assert!(m.verified_times().values().all(|t| t.is_some()));
     m.controls[bad.0[0] as usize - 1].overwrite_directly(o, b"garbage".to_vec());
     m.clock.advance(Duration::from_secs(10));
     let check_at = m.clock.now().0 as i64;
@@ -3099,7 +3105,7 @@ fn a_read_or_a_passing_check_records_the_verified_time_and_a_failing_one_does_no
     let after_check = m.verified_times();
     for (k, t) in &after_check {
         if *k == (o, bad) {
-            assert_eq!(*t, after_read[k], "损坏的副本不更新");
+            assert_eq!(*t, None, "损坏的副本之前的核对时间不再算数");
         } else {
             assert_eq!(*t, Some(check_at));
         }
@@ -3121,9 +3127,7 @@ fn the_verified_time_never_goes_backwards() {
     // 一条更早的记录晚到，不能把时间改小。
     m.layer
         .verified
-        .lock()
-        .unwrap()
-        .insert((o, l), Timestamp((newer - 5000) as u64));
+        .note((o, l), Some(Timestamp((newer - 5000) as u64)));
     m.layer.flush_verified();
     assert_eq!(m.verified_times()[&(o, l)], Some(newer));
 }

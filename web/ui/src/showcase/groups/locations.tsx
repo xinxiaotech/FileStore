@@ -2,12 +2,14 @@ import { useState } from 'react'
 import { daemonNoWebdav } from '../../fixtures/shell'
 import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskUnplaced, oldDiskWaiting, readOnly, seagate, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
 import { ACTION_LABEL, type LocationInfo } from '../../model/location'
+import { waitingUsb } from '../../fixtures/waiting'
+import type { WaitingAt } from '../../model/waiting'
 import type { DaemonInfo, PageId } from '../../model/shell'
 import { LocationsView } from '../../views/LocationsView'
 import { Framed } from '../Framed'
 import type { StoryGroup } from '../groups'
 
-function LocationsStory({ locations, first, badges = { locations: 3, tasks: 1 }, daemon: dm }: { locations: LocationInfo[]; first?: string; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo }) {
+function LocationsStory({ locations, waiting, first, badges = { locations: 3, tasks: 1 }, daemon: dm }: { locations: LocationInfo[]; waiting?: WaitingAt[]; first?: string; badges?: Partial<Record<PageId, number>>; daemon?: DaemonInfo }) {
   const [sel, setSel] = useState(first)
   const [last, setLast] = useState('')
   return (
@@ -21,6 +23,8 @@ function LocationsStory({ locations, first, badges = { locations: 3, tasks: 1 },
         onAdd={() => setLast('添加存储位置')}
         onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
         onOpenPolicy={() => setLast('到放置策略页')}
+        waiting={waiting}
+        onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)}
       />
     </Framed>
   )
@@ -32,6 +36,7 @@ export default {
   order: 70,
   stories: [
     { id: 'loc-mixed', title: '各种状态都有', desc: '离线、需要处理、排空中、待启用、触到保留空间；选中的是离线的盘。', el: <LocationsStory locations={mixed} first={wd8t.id} /> },
+    { id: 'loc-waiting', title: '有副本在等它上线才能删', desc: '外置盘离线：到期的缓存副本和多余的副本要先确认它上面的那份完好才删，所以先留着，写出份数、大小、占着哪里、涉及哪些文件；上线之后自动删，也可以不等。', el: <LocationsStory locations={mixed} first={wd8t.id} waiting={[waitingUsb]} /> },
     { id: 'loc-offline-reachable', title: '意外离线后又能访问了', desc: '系统探测时读到了它自己的身份标记：观察状态仍是离线，旁边写着约多久后自动恢复，详情里说明不想等就点“上线”。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, autoBack: { waitMs: 10_000, inMs: 8000 } } : l))} first={wd8t.id} /> },
     { id: 'loc-back-failed', title: '自动恢复没有成功', desc: '又能访问了，但接入不了：旁边和详情里说明上次为什么没有成功、约多久后再试。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: 35_000, failed: '存储位置是只读的' }, since: undefined, lastError: '存储位置是只读的', lastErrorAt: undefined } : l))} first={wd8t.id} /> },
     { id: 'loc-back-failed-gone', title: '自动恢复没有成功，又访问不到了', desc: '仍然说上次为什么没有成功，和能访问之后多久再试。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: null, failed: '存储位置是只读的' }, since: undefined, lastError: '存储位置是只读的', lastErrorAt: undefined } : l))} first={wd8t.id} /> },

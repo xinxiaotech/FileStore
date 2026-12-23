@@ -120,6 +120,8 @@ pub(crate) fn modifies_files(c: &Command) -> bool {
         Command::Maintain(
             MaintainCommand::Status
             | MaintainCommand::Tasks
+            | MaintainCommand::Waiting
+            | MaintainCommand::DropWaiting { confirm: None, .. }
             | MaintainCommand::LiftRecoveryHold { .. },
         ) => false,
         Command::Maintain(_) => true,
@@ -615,6 +617,34 @@ pub(crate) fn start_daemon(
                             io.out,
                         )
                     }
+                    Command::Maintain(MaintainCommand::Waiting) => {
+                        crate::commands::print_waiting(&layer, &meta, io.out)
+                    }
+                    Command::Maintain(MaintainCommand::DropWaiting {
+                        location,
+                        surplus,
+                        no_cache,
+                        confirm,
+                    }) => {
+                        let what = crate::commands::drop_waiting_of(
+                            &layer, &meta, &location, !no_cache, surplus, confirm, io.out,
+                        )?;
+                        let Some(what) = what else { return Ok(()) };
+                        crate::commands::submit_and_wait(
+                            &tasks,
+                            &layer,
+                            &meta,
+                            &events,
+                            filestore_core::tasks::Kind::DropWaiting,
+                            Some(location),
+                            false,
+                            io.out,
+                            move |layer, progress| {
+                                let r = layer.drop_waiting_with(&what, progress)?;
+                                Ok(filestore_core::tasks::Report::DropWaiting(r))
+                            },
+                        )
+                    }
                     Command::Metadata(MetadataCommand::Snapshot { wait }) => {
                         crate::commands::run_in_daemon(
                             &tasks,
@@ -829,8 +859,9 @@ mod tests {
         d.layer.write_at(id, 0, b"hello").unwrap();
         d.layer.flush(id).unwrap();
         slow.wait_held(1);
-        // 读过一次：通过了核对，时间还只记在内存里。取快照的任务卡住时留下的临时文件。
-        assert_eq!(d.layer.read_at(id, 0, 5).unwrap(), b"hello");
+        // 核对过一份：时间还只记在内存里。取快照的任务卡住时留下的临时文件。
+        let runs = filestore_core::data::VerifyRuns::default();
+        assert!(runs.begin(&d.layer, id).unwrap().unwrap().step(&d.layer));
         let temp = format!("fs.db.filestore-tmp-snapshot-{}", "0a".repeat(16));
         let temp = dir.path().join(temp);
         std::fs::write(&temp, b"x").unwrap();

@@ -389,7 +389,7 @@ impl Target for LocationTarget<'_> {
             return Err(Stop::Because("空间不够了".into()));
         }
         if self.others() && (self.copying)() {
-            return Err(Stop::Because("正在用它复制副本，先让开".into()));
+            return Err(Stop::Because("正在用它复制或核对副本，先让开".into()));
         }
         if (self.now)().saturating_sub(self.renewed) >= self.layer.scratch_lease() / 3 {
             self.renewed = (self.now)();
@@ -464,7 +464,7 @@ impl Default for Options {
     }
 }
 
-/// 测一个存储位置，结果记进元数据库。`copying`：调和是不是正在复制副本。取消、不能测、一轮也没测完
+/// 测一个存储位置，结果记进元数据库。`copying`：是不是正在复制或核对副本（见 [`copying`]）。取消、不能测、一轮也没测完
 /// 的不改上次的结果。
 pub fn test_location(
     layer: &DataLayer,
@@ -485,7 +485,7 @@ pub fn test_location(
         return Err(refuse(why));
     }
     if copying() {
-        return Err(refuse("正在复制副本，等调和做完再测".into()));
+        return Err(refuse("正在复制或核对副本，等做完再测".into()));
     }
     let store = store.ok_or_else(|| refuse("它没有接入".into()))?;
     let location = live
@@ -559,12 +559,13 @@ pub fn test_location(
     })
 }
 
-/// 调和正在复制副本。
+/// 正在复制副本，或者为删副本读出别的副本核对：调和、淘汰缓存、不等了直接删。
 pub fn copying(tasks: &Tasks) -> bool {
+    let kinds = [Kind::Reconcile, Kind::Evict, Kind::DropWaiting];
     tasks
         .running()
         .iter()
-        .any(|t| t.kind == Kind::Reconcile && !t.paused() && t.moved() > 0)
+        .any(|t| kinds.contains(&t.kind) && !t.paused() && t.moved() > 0)
 }
 
 /// 交给登记处一次存储位置测速，在后台做。`accept_traffic`：用户知道会占用多少流量；在网络上的没有它

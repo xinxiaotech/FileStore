@@ -21,6 +21,9 @@ pub(crate) enum Fate {
     Remove,
     /// 去掉它剩下的不够保底份数：转成缓存副本留着。
     Protect,
+    /// 先不移除：剩下的副本现在确认不了完好（所在的存储位置读不到、最近又没有核对过），要等
+    /// 它们上线。
+    Wait,
     /// 不动：现在不能移除，或者排空中的存储位置上这份还没有副本接下它的角色。
     Keep,
 }
@@ -42,21 +45,18 @@ impl ObjectReplicas {
 
     /// 去掉 `loc` 上那份之后，剩下的副本按计数键算是几份；`fallback` 为假时不含备用副本。
     /// 持久副本和缓存副本都算，不看所在的存储位置现在是否读得到。暂缓修复的和确认丢失的
-    /// 不算：检查发现它们有问题，不能靠它们让别的副本被删。
+    /// 不算：检查发现它们有问题，不能靠它们让别的副本被删。只数 `sure` 说算的。
     fn count_without(
         &self,
         min: &MinCopies,
         view: &[LocationInfo],
         loc: LocationId,
         fallback: bool,
+        sure: impl Fn(&Replica) -> bool,
     ) -> usize {
-        min.count(
-            view,
-            self.counted
-                .iter()
-                .filter(|r| r.loc != loc && !r.held && (fallback || !r.fallback))
-                .map(|r| r.loc),
-        )
+        let counts = |r: &&Replica| r.loc != loc && !r.held && (fallback || !r.fallback) && sure(r);
+        let left = self.counted.iter().filter(counts);
+        min.count(view, left.map(|r| r.loc))
     }
 
     /// 去掉 `loc` 上那份之后，剩下的副本够不够保底份数（至少一份）。淘汰缓存副本、移除多余的副本
@@ -71,10 +71,31 @@ impl ObjectReplicas {
         view: &[LocationInfo],
         loc: LocationId,
     ) -> bool {
-        let fallback = !view
-            .iter()
-            .any(|l| l.id == loc && l.drains_without_fallback());
-        self.count_without(min, view, loc, fallback) >= min.required()
+        self.kept_by(min, view, loc, |_| true)
+    }
+
+    /// 同 [`Self::min_copies_kept_without`]，剩下的副本只数 `sure` 说算的（例如确认完好的）。
+    pub(crate) fn kept_by(
+        &self,
+        min: &MinCopies,
+        view: &[LocationInfo],
+        loc: LocationId,
+        sure: impl Fn(&Replica) -> bool,
+    ) -> bool {
+        let fallback = fallback_counts(view, loc);
+        self.count_without(min, view, loc, fallback, sure) >= min.required()
+    }
+
+    /// 去掉 `loc` 上那份之前，剩下的副本有没有可能确认够保底份数：最近核对过的，和现在读得到的
+    /// （假定读出来都好）。不可能时不用去读，等读不到的上线。
+    pub(crate) fn confirmable_without(
+        &self,
+        min: &MinCopies,
+        view: &[LocationInfo],
+        loc: LocationId,
+    ) -> bool {
+        let read = |id| view.iter().any(|l| l.id == id && l.available());
+        self.kept_by(min, view, loc, |r| r.recent || read(r.loc))
     }
 
     /// 这次调和怎么处理 `loc` 上多余的那份。`plan` 是按这些副本（和规划里已经复制好的）做的
@@ -83,6 +104,9 @@ impl ObjectReplicas {
     /// 分到的副本有读不到的、有暂缓修复的副本（规划把它当成好副本，可能留下它、删掉好的）时
     /// 都不动。要求满足了才移除，受保底份数保护。没有满足时只有一种例外：它在排空中的
     /// 存储位置上，这次排空可以用备用存储位置，而且去掉它之后保底份数靠备用副本才够。
+    ///
+    /// 可以移除、只是要等存储位置上线的（分到的副本读不到，或者剩下的确认不够保底份数）是
+    /// [`Fate::Wait`]。[`Fate::Remove`] 的也要先读出剩下的副本确认完好才真的移除，见 `confirm` 模块。
     pub(crate) fn fate(
         &self,
         plan: &Plan,
@@ -90,22 +114,33 @@ impl ObjectReplicas {
         view: &[LocationInfo],
         loc: LocationId,
     ) -> Fate {
-        if plan.unavailable() > 0 || self.any_held {
+        if self.any_held {
             return Fate::Keep;
         }
-        if plan.full() {
-            return if self.min_copies_kept_without(min, view, loc) {
+        let kept = || self.min_copies_kept_without(min, view, loc);
+        if plan.unavailable() > 0 {
+            return if plan.full() && kept() {
+                Fate::Wait
+            } else {
+                Fate::Keep
+            };
+        }
+        let remove = || {
+            if self.confirmable_without(min, view, loc) {
                 Fate::Remove
             } else {
-                Fate::Protect
-            };
+                Fate::Wait
+            }
+        };
+        if plan.full() {
+            return if kept() { remove() } else { Fate::Protect };
         }
         let replaced = view
             .iter()
             .any(|l| l.id == loc && leaving(l))
-            .then(|| [true, false].map(|f| self.count_without(min, view, loc, f)))
+            .then(|| [true, false].map(|f| self.count_without(min, view, loc, f, |_| true)))
             .is_some_and(|[with, without]| with >= min.required() && without < min.required());
-        if replaced { Fate::Remove } else { Fate::Keep }
+        if replaced { remove() } else { Fate::Keep }
     }
 
     /// 规划里的复制都做完之后，这次调和对各份多余副本的处理，不动的不列。一份一份地看：前一份
@@ -127,6 +162,7 @@ impl ObjectReplicas {
                         r.cache = true;
                     }
                 }
+                Fate::Wait => {}
                 Fate::Keep => continue,
             }
             out.push((loc, fate));
@@ -177,6 +213,8 @@ pub(crate) struct Forecast {
     pub copy: Vec<LocationId>,
     /// 从哪些存储位置移除。
     pub remove: Vec<LocationId>,
+    /// 哪些存储位置上的要等别的存储位置上线、确认剩下的副本完好之后才移除。
+    pub wait: Vec<LocationId>,
     /// 做完之后留下的副本在哪里：持久副本、备用副本，和这次为保底份数转成缓存副本留下的。
     /// 别的缓存副本会过期，不算。
     pub remain: BTreeSet<LocationId>,
@@ -212,6 +250,7 @@ pub(crate) fn forecast(
                 cache: fallback,
                 fallback,
                 held: false,
+                recent: false,
             });
         }
     };
@@ -233,7 +272,9 @@ pub(crate) fn forecast(
         for (loc, fate) in after.removals(&plan, min, view) {
             match fate {
                 Fate::Remove => out.remove.push(loc),
-                _ => _ = protected.insert(loc),
+                Fate::Wait => out.wait.push(loc),
+                Fate::Protect => _ = protected.insert(loc),
+                Fate::Keep => {}
             }
         }
     }
@@ -285,6 +326,14 @@ impl<'a> RoomViews<'a> {
             .entry(self.fits(size))
             .or_insert_with(|| needing_room(self.base, size, |_| 0))
     }
+}
+
+/// 看能不能去掉 `loc` 上的那份时，剩下的里面备用副本算不算（见
+/// [`ObjectReplicas::min_copies_kept_without`]）。
+pub(super) fn fallback_counts(view: &[LocationInfo], loc: LocationId) -> bool {
+    !view
+        .iter()
+        .any(|l| l.id == loc && l.drains_without_fallback())
 }
 
 /// 正在排空，而且可以用备用存储位置：这里的副本要搬走。

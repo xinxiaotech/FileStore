@@ -2,7 +2,9 @@ import { useId, useState, type ReactNode } from 'react'
 import { dateTime, size, span } from '../format'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, type CheckEvery } from '../model/location'
 import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type RecoveryHold, type TasksData } from '../model/tasks'
+import type { WaitingAt } from '../model/waiting'
 import { Bar, Card, Check, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
+import { UnreadCard, WaitingCard } from './WaitingView'
 
 export interface TasksViewProps {
   data: TasksData
@@ -18,6 +20,8 @@ export interface TasksViewProps {
   onMaintain: (what: MaintainAction) => void
   /** 删除被隔离的副本：选中的几份，或者 all（全部，包括没有列出的）。要先确认，确认对话框由调用方弹出。 */
   onDeleteQuarantined: (which: string[] | 'all') => void
+  /** 不等存储位置上线，直接删等着的副本（对话框由调用方弹出）。 */
+  onDropWaiting: (w: WaitingAt) => void
   /** 自动修复因大量丢失暂停后，用户确认照常修复这个存储位置。 */
   onResumeRepair: (location: string) => void
   /** 不等没查全的存储位置，解除恢复保护（确认对话框由调用方弹出）。 */
@@ -36,7 +40,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 ]
 
 
-export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onResumeRepair, onLiftHold, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onDropWaiting, onResumeRepair, onLiftHold, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
@@ -93,6 +97,8 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
             </div>
           )}
         </Card>
+        {d.waiting != null && d.waiting.length > 0 && <WaitingCard waiting={d.waiting} onDrop={onDropWaiting} />}
+        {d.unread != null && d.unread.count + d.unread.tooMany.length > 0 && <UnreadCard unread={d.unread} />}
         <div className="grid2">
           <Card title="回收" right={d.reclaim ? <Chip kind="info">默认只预览</Chip> : <Pending state="未实现">预览</Pending>}>
             <div className="stack" style={{ gap: 12 }}>

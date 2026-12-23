@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use super::repair::{Found, Scope};
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, to16};
+use super::{DataError, DataLayer, is_intact, to16, ts};
 use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
 use rusqlite::params;
@@ -154,7 +154,8 @@ impl LastCheck {
 }
 
 impl DataLayer {
-    /// 读出一份副本，核对大小和校验和；通过时记下最后核对时间。整体检查和核对单个 blob 共用。
+    /// 从存储设备上读出一份副本，核对大小和校验和；通过时记下最后核对时间，丢失、损坏、或者只是这
+    /// 一份读不出来时清空它。各种检查和删副本前的核对共用。
     /// 结果只会是无误、丢失、损坏、接入不上之一。
     pub(super) fn check_replica(
         &self,
@@ -163,18 +164,43 @@ impl DataLayer {
         size: u64,
         checksum: u32,
     ) -> ReplicaCheck {
+        self.try_replica(object, loc, size, checksum).0
+    }
+
+    /// 同 [`DataLayer::check_replica`]，另外说出是不是这一份的问题（丢失、损坏、只有它读不出来），而
+    /// 不是整个存储位置读不到。
+    pub(super) fn try_replica(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        size: u64,
+        checksum: u32,
+    ) -> (ReplicaCheck, bool) {
         let Some(store) = self.store(loc) else {
-            return ReplicaCheck::Unreachable;
+            return (ReplicaCheck::Unreachable, false);
         };
-        match store.get(object) {
-            Ok(data) if is_intact(&data, size, checksum) => {
-                self.note_verified(object, loc);
-                ReplicaCheck::Ok
-            }
+        let mut its_own = true;
+        let result = match store.get_from_device(object) {
+            Ok(data) if is_intact(&data, size, checksum) => ReplicaCheck::Ok,
             Ok(_) => ReplicaCheck::Corrupt,
             Err(StorageError::NotFound) => ReplicaCheck::Missing,
-            Err(_) => ReplicaCheck::Unreachable,
+            Err(e) => {
+                its_own = self.note_read_error(object, loc, &e);
+                ReplicaCheck::Unreachable
+            }
+        };
+        match result {
+            ReplicaCheck::Ok => {
+                self.note_verified(object, loc);
+                if self.unreadable.lock().unwrap().forget(object, loc) {
+                    self.replicas_changed(object);
+                }
+                its_own = false;
+            }
+            ReplicaCheck::Corrupt | ReplicaCheck::Missing => self.note_failed(object, loc),
+            _ => {}
         }
+        (result, its_own)
     }
 
     /// 核对所有副本；做完（没有被取消）时修复，并把结果记成“上次检查”。元数据库恢复之后还没有做完过
@@ -279,18 +305,18 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// `since`（毫秒）之后核对通过的副本。被隔离的、之后又查出有问题而暂缓修复的不算：它们要重新读。
+    /// `since`（毫秒）之后核对通过的副本。核对时间比现在还晚的（时钟不准）、被隔离的、之后又查出有问题而暂缓修复的不算：它们要重新读。
     fn passed_since(&self, since: u64) -> Result<BTreeSet<(ObjectId, LocationId)>, DataError> {
         self.flush_verified();
         self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT object_id, location_id FROM replica r
-                 WHERE verified_at > ?1 AND quarantined_at IS NULL
+                 WHERE verified_at > ?1 AND verified_at <= ?2 AND quarantined_at IS NULL
                    AND NOT EXISTS (SELECT 1 FROM repair_held h
                                    WHERE h.object_id = r.object_id
                                      AND h.location_id = r.location_id)",
             )?;
-            let rows = stmt.query_map([since as i64], |r| {
+            let rows = stmt.query_map([since as i64, ts(self.clock.now())], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
             let mut out = BTreeSet::new();
@@ -313,7 +339,7 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<CheckReport, DataError> {
-        // 读取时记下、还没写回的核对时间先写回：刚读过的不必再查。
+        // 记下、还没写回的核对时间先写回：刚核对过的不必再查。
         self.flush_verified();
         let now = self.clock.now().0;
         let mut rows: Vec<(Option<i64>, Row)> = Vec::new();

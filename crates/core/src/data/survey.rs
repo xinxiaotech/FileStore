@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::forecast::RoomViews;
 use super::replica_stream::{ReplicaStream, id_at};
 use super::{BlobId, DataError, DataLayer, MinCopiesStatus, ObjectReplicas};
+use crate::confirm_window::Recent;
 use crate::locations::{Occupancy, Overview};
 use crate::meta::Meta;
 use crate::placement::{
@@ -46,7 +47,8 @@ pub struct DrainWaits {
     pub named: (usize, u64),
     /// `named` 涉及的预期位置的条目，去重。
     pub named_placements: Vec<Vec<ReplicaRequirementClause>>,
-    /// 条目凑得满，但分到的副本里有的在读不到的存储位置上：每份都读得到之前调和不移除多余的。
+    /// 条目凑得满，但分到的副本里有的在读不到的存储位置上，或者剩下的副本要等读不到的存储位置上线才
+    /// 确认得了完好：在那之前不移除。这里的缓存副本为同样的原因淘汰不了的也算。
     pub unreachable: (usize, u64),
     /// `unreachable` 在等的存储位置。
     pub unreachable_at: BTreeSet<LocationId>,
@@ -103,12 +105,13 @@ struct Tally {
 }
 
 /// `due_before`：各存储位置上最后核对时间不晚于它的算到期；`draining`：要看是什么挡着排空的。
-/// `ask`：要不要记下 [`Tally::candidates`]。
+/// `ask`：要不要记下 [`Tally::candidates`]；给出现在的时间（毫秒）和现在读不到的存储位置，那里的副本
+/// 说得出最近核对过没有。
 fn tally(
     meta: &Meta,
     due_before: &BTreeMap<LocationId, i64>,
     draining: &[LocationId],
-    ask: bool,
+    ask: Option<(u64, BTreeSet<LocationId>)>,
 ) -> Result<Tally, DataError> {
     meta.read(|c| {
         let mut out = Tally::default();
@@ -127,6 +130,10 @@ fn tally(
             c.prepare("SELECT object_id, stored_size, size FROM object ORDER BY +object_id")?;
         let mut objects = objects.query([])?;
         let mut replicas = ReplicaStream::open(c)?;
+        let asked = ask.is_some();
+        if let Some((now, absent)) = ask {
+            replicas = replicas.judging(Recent::at(c, now)?, absent);
+        }
         let mut replicas = replicas.start()?;
         while let Some(row) = objects.next()? {
             let object = ObjectId(id_at(row, 0)?);
@@ -165,7 +172,7 @@ fn tally(
             if of.counted.iter().any(|r| r.fallback) {
                 add(&mut out.fallback, size);
             }
-            if ask
+            if asked
                 && of
                     .counted
                     .iter()
@@ -191,12 +198,12 @@ fn tally(
 
 /// 每个存储位置上有多少；什么都没有的不在里面。
 pub(crate) fn occupancies(meta: &Meta) -> Result<BTreeMap<LocationId, Occupancy>, DataError> {
-    Ok(tally(meta, &BTreeMap::new(), &[], false)?.locations)
+    Ok(tally(meta, &BTreeMap::new(), &[], None)?.locations)
 }
 
 /// 整个文件系统里数据的概况；`copies` 是策略要求的副本数。
 pub(crate) fn overview(meta: &Meta, copies: usize) -> Result<Overview, DataError> {
-    let t = tally(meta, &BTreeMap::new(), &[], false)?;
+    let t = tally(meta, &BTreeMap::new(), &[], None)?;
     Ok(Overview {
         object_count: t.objects.0 as u64,
         object_bytes: t.objects.1,
@@ -235,8 +242,10 @@ impl DataLayer {
             .into_iter()
             .filter_map(|(l, every)| Some((l, now - every.ms()? as i64)))
             .collect();
-        let t = tally(&self.meta, &due_before, draining, true)?;
         let view = self.view();
+        let absent = view.iter().filter(|l| !l.available()).map(|l| l.id);
+        let ask = Some((self.now_ms(), absent.collect()));
+        let t = tally(&self.meta, &due_before, draining, ask)?;
         let mut drains: BTreeMap<LocationId, DrainBlockers> = draining
             .iter()
             .map(|l| (*l, DrainBlockers::default()))
@@ -248,7 +257,7 @@ impl DataLayer {
         let mut leans: HashMap<(usize, u32), bool> = HashMap::new();
         let mut protects: HashMap<(usize, u32, LocationId), bool> = HashMap::new();
         let mut rooms = RoomViews::new(&view);
-        let mut waits: HashMap<(usize, u32, Vec<bool>), Wait> = HashMap::new();
+        let mut waits: HashMap<(usize, u32, LocationId, Vec<bool>), Wait> = HashMap::new();
         // 各个策略是不是因为点名了排空的存储位置才凑不满。
         let mut named: HashMap<(usize, LocationId), bool> = HashMap::new();
         for (shape, size, blob) in t.candidates {
@@ -279,8 +288,8 @@ impl DataLayer {
                 if !r.cache {
                     // 和调和用同一个规划、同一个视图。
                     let wait = waits
-                        .entry((k, shape, rooms.fits(size)))
-                        .or_insert_with(|| wait_of(policy, rooms.get(size), replicas));
+                        .entry((k, shape, r.loc, rooms.fits(size)))
+                        .or_insert_with(|| wait_of(policy, rooms.get(size), replicas, r.loc));
                     let by_name = || {
                         let of = named.entry((k, r.loc));
                         *of.or_insert_with(|| drain_stuck_by_naming(policy, &view, r.loc))
@@ -291,6 +300,9 @@ impl DataLayer {
                     .or_insert_with(|| !replicas.min_copies_kept_without(min, &view, r.loc))
                 {
                     add(&mut d.protected, size);
+                } else {
+                    let wait = Wait::Unreachable(unconfirmed(min, &view, replicas, r.loc));
+                    d.waits.count(&wait, size, policy, || false);
                 }
             }
         }
@@ -313,8 +325,32 @@ fn leans_on_cache(min: &MinCopies, view: &[LocationInfo], replicas: &ObjectRepli
     cache > 0 && have - cache < min.required()
 }
 
-/// 这个 object 在排空中的存储位置上的持久副本为什么还留着。
-fn wait_of(policy: &Policy, view: &[LocationInfo], replicas: &ObjectReplicas) -> Wait {
+/// 去掉 `loc` 上那份之前要确认剩下的副本完好、现在确认不够时，在等哪些读不到的存储位置；确认得了
+/// 是空的。
+fn unconfirmed(
+    min: &MinCopies,
+    view: &[LocationInfo],
+    replicas: &ObjectReplicas,
+    loc: LocationId,
+) -> Vec<LocationId> {
+    if replicas.confirmable_without(min, view, loc) {
+        return Vec::new();
+    }
+    let read = |id| view.iter().any(|l| l.id == id && l.available());
+    let others = replicas.counted.iter().filter(|r| r.loc != loc);
+    others
+        .filter(|r| !r.held && !r.recent && !read(r.loc))
+        .map(|r| r.loc)
+        .collect()
+}
+
+/// 这个 object 在排空中的存储位置 `loc` 上的持久副本为什么还留着。
+fn wait_of(
+    policy: &Policy,
+    view: &[LocationInfo],
+    replicas: &ObjectReplicas,
+    loc: LocationId,
+) -> Wait {
     let existing = replicas.durable();
     let plan = plan_avoiding(policy, view, &existing, &replicas.quarantined);
     if !plan.full() {
@@ -323,7 +359,12 @@ fn wait_of(policy: &Policy, view: &[LocationInfo], replicas: &ObjectReplicas) ->
     let read = |id: &LocationId| view.iter().any(|l| l.id == *id && l.available());
     let assigned = plan.assigned.iter().flatten();
     let unread = assigned.filter(|id| existing.contains(id) && !read(id));
-    Wait::Unreachable(unread.copied().collect())
+    let unread: Vec<LocationId> = unread.copied().collect();
+    Wait::Unreachable(if unread.is_empty() {
+        unconfirmed(&policy.min_copies, view, replicas, loc)
+    } else {
+        unread
+    })
 }
 
 impl DrainWaits {

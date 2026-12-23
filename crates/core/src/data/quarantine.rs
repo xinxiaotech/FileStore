@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::params;
 
-use super::{BlobId, DataError, DataLayer, to16, ts};
+use super::{BlobId, DataError, DataLayer, replicas_of, to16, ts};
 use crate::placement::{Plan, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
@@ -134,6 +134,8 @@ pub struct QuarantineDeleted {
     pub files: usize,
     /// 交给待删除表的文件的字节数。
     pub bytes: u64,
+    /// 没有删的份数：它们的 object 已经没有别的好副本的记录，这一份是最后的指望。
+    pub kept: usize,
 }
 
 /// 规划结果里分配到的份数，每个条目最多算到它需要的份数。
@@ -321,6 +323,9 @@ impl DataLayer {
 
     /// 删除被隔离的副本：删掉记录；因为损坏而隔离的，文件交给待删除表，过了宽限期由回收
     /// 删掉。因为丢失而隔离的没有文件，只删记录。已经不在、或者已经不是被隔离状态的略过。
+    ///
+    /// object 另外没有算数的、没有查出问题的副本记录时不删（[`QuarantineDeleted::kept`]）：没通过核对
+    /// 的那份也可能只是一时读错，或者救得回一部分。
     pub fn delete_quarantined(
         &self,
         which: &QuarantineSelection,
@@ -371,6 +376,10 @@ impl DataLayer {
                 let Some((reason, size)) = found else {
                     continue;
                 };
+                if !replicas_of(&tx, object)?.counted.iter().any(|r| !r.held) {
+                    done.kept += 1;
+                    continue;
+                }
                 tx.execute(
                     "DELETE FROM replica
                      WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NOT NULL",

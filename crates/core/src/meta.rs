@@ -437,6 +437,9 @@ fn stopped() -> DataError {
     DataError::Meta("已经关闭，服务正在停止".into())
 }
 
+/// 元数据库被别的连接占着时最多等多久。
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 登记着的一个只读连接；丢弃时去掉。
 struct Reading<'a>(&'a Readers, u64);
 
@@ -453,7 +456,7 @@ fn open_read_only(path: &Path) -> Result<Connection, DataError> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    c.busy_timeout(std::time::Duration::from_secs(30))?;
+    c.busy_timeout(BUSY_WAIT)?;
     Ok(c)
 }
 
@@ -483,9 +486,13 @@ impl Meta {
     }
 
     fn setup(mut conn: Connection, path: Option<std::path::PathBuf>) -> Result<Self, DataError> {
+        // 别的进程正在写时等一下（默认只等 5 秒：盘很忙时一次落盘就可能要几秒）。
+        conn.busy_timeout(BUSY_WAIT)?;
         // 内存数据库不支持 WAL，这条对它是空操作。
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        // 事务一开始就拿写锁：先读后写的，读了之后别的进程（命令行改设置）提交过，再写就一定失败。
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let existing = has_table(&conn, "params")? || has_table(&conn, "param")?;
         if version > SCHEMA_VERSION {
@@ -1815,5 +1822,33 @@ mod version_tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION + 1);
+    }
+
+    /// 命令行改设置时常驻进程正好也在提交：后来的等一下，不报“database is locked”。先读后写的事务读了
+    /// 之后别处提交过，再写就一定失败，等也没用，所以一开始就要拿写锁。
+    #[test]
+    fn a_transaction_that_reads_first_waits_for_the_other_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fs.db");
+        let (a, b) = (Meta::open(&path).unwrap(), Meta::open(&path).unwrap());
+        let add = "INSERT INTO param(key, value) VALUES('n', '1')
+                   ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1";
+        std::thread::scope(|s| {
+            a.with(|c| {
+                let tx = c.transaction()?;
+                let _: i64 = tx.query_row("SELECT COUNT(*) FROM param", [], |r| r.get(0))?;
+                let other = s.spawn(|| b.with(|c| Ok(c.execute(add, [])?)).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                assert!(!other.is_finished());
+                tx.execute(add, [])?;
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap()
+        });
+        let n: String = a
+            .with(|c| Ok(c.query_row("SELECT value FROM param WHERE key='n'", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(n, "2");
     }
 }

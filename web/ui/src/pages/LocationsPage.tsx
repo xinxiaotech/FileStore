@@ -4,8 +4,10 @@ import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsRese
 import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
 import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
+import { getWaiting } from '../api/waiting'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
+import { DropWaiting } from '../components/DropWaiting'
 import { EnableLocation } from '../components/EnableLocation'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
@@ -15,6 +17,7 @@ import { useLoad } from '../hooks'
 import { checkEveryText, drainOfflineText, type CheckEvery, type LocationAction, type LocationInfo } from '../model/location'
 import type { Tag } from '../model/tag'
 import { reserveText, type Reserve } from '../model/units'
+import type { WaitingAt } from '../model/waiting'
 import { navigate } from '../route'
 import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, OnlineRejectedDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog, type RefusedRemoval } from '../views/LocationDialogs'
 import { namedText } from '../views/clause'
@@ -192,6 +195,8 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const [open, setOpen] = useState<Open | null>(() => (takeIntent('add-location') ? { kind: 'add' } : null))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const waiting = useLoad(getWaiting, [], 10_000)
+  const [dropping, setDropping] = useState<WaitingAt>()
   const speedTest = useSpeedTests()
 
   const show = (o: Open | null) => {
@@ -408,7 +413,23 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         onAdd={() => show({ kind: 'add' })}
         onOpenRequirement={() => navigate('policy')}
         onOpenPolicy={() => navigate('policy')}
+        waiting={waiting.data?.locations}
+        onDropWaiting={setDropping}
       />
+      {dropping && (
+        <DropWaiting
+          w={dropping}
+          onClose={() => setDropping(undefined)}
+          onStarted={() => {
+            setDropping(undefined)
+            void waiting.reload()
+          }}
+          onForceRemove={() => {
+            setDropping(undefined)
+            show({ kind: 'force-remove', id: dropping.locationId })
+          }}
+        />
+      )}
       {open?.kind === 'add' && <AddLocationFlow onAdded={(id) => id && navigate('locations', [id])} onClose={close} />}
       {open && open.kind !== 'add' && target && <Overlay onClose={close}>{dialogFor(open, target)}</Overlay>}
     </>

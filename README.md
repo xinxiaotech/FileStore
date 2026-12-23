@@ -89,7 +89,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 ### 自己写一个驱动
 
-任何语言都行：从标准输入读请求，往标准输出写回答，每条消息是一行 JSON，后面跟着要传的字节。[drivers/example-dir](drivers/example-dir) 是一个完整的例子，用两百多行 Python 把数据存成目录里的文件；协议和各个操作的约定在[外部驱动设计](docs/design/external-drivers.md)。
+任何语言都行：从标准输入读请求，往标准输出写回答，每条消息是一行 JSON，后面跟着要传的字节。[drivers/example-dir](drivers/example-dir) 是一个完整的例子，用两百多行 Python 把数据存成目录里的文件；协议和各个操作的约定在[外部驱动设计](docs/design/external-drivers.md)。读 object 时要读存着的内容，选得了的话不要用本机的缓存来回答：系统靠读回来的内容断定那里的副本完好，才删别的副本。
 
 1. 在驱动目录里建一个子目录，名字就是驱动的 id，放进 `driver.json`（id、名称、版本、怎么启动、有哪些配置项；网页上添加存储位置的表单按它生成）和程序。可以从例子改起。默认一次只收到一个请求，能同时做几件事的在 `driver.json` 里写 `concurrency`。
 2. `filestore driver enable <id> --yes`，每次改了文件都要重新启用；目录里多出一个文件也算改了，所以驱动不要往自己的目录里写东西。用户给的目录里可能原来就有东西：清理和撤销（`uninit`）时只删驱动自己建的，别人的空目录也不能删。启动时的当前目录是系统给它的工作目录，不是驱动目录：`command` 里要用自己目录里的文件写成 `{dir}/driver.py`。

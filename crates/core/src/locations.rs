@@ -591,31 +591,11 @@ pub(crate) enum LossKind {
 
 /// 强制移除的影响里是哪些 object、各怎么了的摘要，和先后无关。预览时给出，确认移除时带回来：不一样
 /// 就是有用户没有看过的。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LossDigest(u128);
+pub type LossDigest = crate::digest::Digest;
 
-impl LossDigest {
-    pub(crate) fn add(&mut self, kind: LossKind, object: ObjectId) {
-        // object id 是随机的，打散之后相加：两组不同的 object 碰巧相同的可能可以不计。
-        const ODD: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
-        let mut v = u128::from_le_bytes(object.0) ^ (kind as u128 + 1);
-        for _ in 0..2 {
-            v = v.wrapping_mul(ODD);
-            v ^= v >> 67;
-        }
-        self.0 = self.0.wrapping_add(v);
-    }
-
-    /// [`fmt::Display`] 写出来的样子。
-    pub fn parse(s: &str) -> Option<Self> {
-        let hex = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        hex.then(|| u128::from_str_radix(s, 16).ok().map(Self))?
-    }
-}
-
-impl fmt::Display for LossDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:032x}", self.0)
+impl From<LossKind> for u128 {
+    fn from(kind: LossKind) -> u128 {
+        kind as u128 + 1
     }
 }
 

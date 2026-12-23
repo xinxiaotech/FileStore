@@ -4,9 +4,11 @@
 //! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
 //! 写入固定选第一个可用的存储位置。
 
+mod backlog;
 mod cache;
 mod check;
 mod compact;
+mod confirm;
 mod error;
 mod extents;
 pub(crate) mod forecast;
@@ -20,7 +22,9 @@ pub(crate) mod replica_stream;
 mod resolve;
 mod scratch;
 mod survey;
+mod unreadable;
 mod verify;
+mod waits;
 mod writers;
 mod writes;
 
@@ -34,6 +38,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::clock::Clock;
+use crate::confirm_window::Recent;
 use crate::meta::Meta;
 use crate::placement::{
     CopyGroup, DesiredState, FallbackProvider, FixedFallback, FixedPolicy, LocationInfo, Locations,
@@ -62,9 +67,11 @@ pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport
 use resolve::{SliceSpan, resolve};
 pub use survey::{DrainBlockers, DrainWaits, Survey};
 pub(crate) use survey::{occupancies, overview};
+pub use unreadable::Unconfirmed;
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
+pub use waits::{Batch, CHANGED, DropWaiting, DroppedReport, WaitKind, WaitingAt, Waits};
 pub(crate) use writes::Written;
 use writes::{Background, Committing, ObjectWrites, WriteJob};
 
@@ -189,9 +196,14 @@ pub struct DataLayer {
     dirty_drained: std::sync::Condvar,
     /// 最近从缓存副本读取的时间，批量写进元数据库续期。
     touches: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
-    /// 副本最后一次通过核对的时间，批量写进元数据库（`replicas.verified_at`）。
-    pub(crate) verified: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
-    /// 最近读过的 object 的内容。
+    /// 副本最后一次从设备上读出来、通过核对的时间，批量写进元数据库（`replica.verified_at`）；之后读出
+    /// 来有问题的马上清空。
+    pub(crate) verified: confirm::Verified,
+    /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
+    pub(crate) unreadable: Mutex<unreadable::Unreadable>,
+    /// 已经看过、现在淘汰不了的缓存副本（见 `backlog` 模块）。
+    backlog: Arc<Mutex<backlog::Backlog>>,
+    /// 最近读过的 object 的内容，只给用户的读取用。
     memory: memory::MemoryCache,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
@@ -209,6 +221,9 @@ pub struct DataLayer {
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
+    /// 测试挂钩：确认剩下的副本完好之后、删记录之前调用。
+    #[cfg(test)]
+    pub(crate) after_confirm: Mutex<Option<TestHook>>,
 }
 
 fn ts(t: crate::clock::Timestamp) -> i64 {
@@ -249,7 +264,9 @@ impl DataLayer {
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
             touches: Mutex::default(),
-            verified: Mutex::default(),
+            verified: confirm::Verified::default(),
+            unreadable: Mutex::default(),
+            backlog: Arc::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
             repair_lock: Mutex::default(),
@@ -257,6 +274,8 @@ impl DataLayer {
             invalidated: Mutex::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
+            #[cfg(test)]
+            after_confirm: Mutex::new(None),
         })
     }
 
@@ -290,6 +309,11 @@ impl DataLayer {
 
     pub fn tile_size(&self) -> u64 {
         self.tile_size
+    }
+
+    /// 数据层的时钟现在的时间（毫秒）。
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now().0
     }
 
     /// 元数据库：同一个库里别的模块（后台任务、定期检查的设置）要用。
@@ -1074,6 +1098,8 @@ impl DataLayer {
             return false;
         }
         stores.push((id, store));
+        drop(stores);
+        self.unreadable.lock().unwrap().came_online(id);
         true
     }
 
@@ -1252,7 +1278,7 @@ impl DataLayer {
             writes::start(
                 &uploaded.writes,
                 &self.background,
-                &self.meta,
+                (&self.meta, &self.backlog),
                 jobs,
                 data,
                 &mut shared,
@@ -1524,7 +1550,13 @@ impl DataLayer {
     /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
     /// object 搬到了别处并删掉了旧副本。在线的存储位置排在前面。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
-        self.fetch_replica(s.object_id, s.stored_size, s.checksum, s.locations.clone())
+        self.fetch_replica(
+            s.object_id,
+            s.stored_size,
+            s.checksum,
+            s.locations.clone(),
+            ReadFor::Content,
+        )
     }
 
     fn fetch_replica(
@@ -1533,6 +1565,7 @@ impl DataLayer {
         stored_size: u64,
         checksum: u32,
         mut candidates: Vec<Replica>,
+        what_for: ReadFor,
     ) -> Result<Vec<u8>, DataError> {
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         // 读到损坏的副本所在的存储位置。
@@ -1545,8 +1578,9 @@ impl DataLayer {
                 .filter(|l| l.available())
                 .map(|l| l.id)
                 .collect();
-            // 在线的优先，其次缓存副本（读缓存副本比持久副本便宜）。
-            candidates.sort_by_key(|r| (!online.contains(&r.loc), !r.cache));
+            // 在线的优先；其次不经过网络的，网盘上是流量；再其次缓存副本（读它比读持久副本便宜）。
+            candidates
+                .sort_by_key(|r| (!online.contains(&r.loc), self.over_network(r.loc), !r.cache));
             for r in &candidates {
                 if !tried.insert(r.loc) {
                     continue;
@@ -1554,22 +1588,34 @@ impl DataLayer {
                 let Some(store) = self.store(r.loc) else {
                     continue;
                 };
-                if let Ok(data) = store.get(object_id) {
-                    if is_intact(&data, stored_size, checksum) {
-                        self.note_verified(object_id, r.loc);
-                        if r.cache {
-                            self.touches
-                                .lock()
-                                .unwrap()
-                                .insert((object_id, r.loc), self.clock.now());
-                        }
-                        if !corrupt.is_empty() {
-                            self.note_suspect(object_id, &corrupt);
-                        }
-                        return Ok(data);
+                let got = match what_for {
+                    ReadFor::Copy => store.get_from_device(object_id),
+                    ReadFor::Content => store.get(object_id),
+                };
+                let data = match got {
+                    Ok(data) => data,
+                    Err(e) => {
+                        self.note_read_error(object_id, r.loc, &e);
+                        continue;
                     }
-                    corrupt.push(r.loc);
+                };
+                if is_intact(&data, stored_size, checksum) {
+                    if what_for == ReadFor::Copy {
+                        self.note_verified(object_id, r.loc);
+                    }
+                    if r.cache {
+                        self.touches
+                            .lock()
+                            .unwrap()
+                            .insert((object_id, r.loc), self.clock.now());
+                    }
+                    if !corrupt.is_empty() {
+                        self.note_suspect(object_id, &corrupt);
+                    }
+                    return Ok(data);
                 }
+                corrupt.push(r.loc);
+                self.note_failed(object_id, r.loc);
             }
             if round == 0 {
                 candidates = self.meta.with(|c| replica_locations(c, object_id))?;
@@ -1604,6 +1650,16 @@ impl Locations for AllOnline {
             .map(|id| LocationInfo::new(*id, &crate::util::hex(&id.0)))
             .collect()
     }
+}
+
+/// 取一份副本的内容是为了什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFor {
+    /// 用户读、整理、建读缓存：照常读，可能来自系统的缓存。读到好的说明不了盘上的好坏，不算核对过；
+    /// 读到坏的、读不出来的照样记下。
+    Content,
+    /// 调和的复制：来源多半留着，删别的副本时要靠它，所以从设备上读，算核对过，之后不用再读一遍。
+    Copy,
 }
 
 /// 往存储位置写新 object 是为了什么：整理可以占用保留空间的一小部分，别的写入不行。
@@ -1894,45 +1950,6 @@ impl DataLayer {
             s.insert(object);
         }
     }
-
-    /// 记下一份副本刚刚通过核对；由 `flush_verified` 批量写回。
-    pub(crate) fn note_verified(&self, object: ObjectId, loc: LocationId) {
-        self.verified
-            .lock()
-            .unwrap()
-            .insert((object, loc), self.clock.now());
-    }
-
-    /// 把记下的核对时间写进元数据库，只增不减。返回更新的行数。
-    /// 没写进去的（副本已被移除等）直接丢弃：最坏只是之后多核对一次。
-    /// 记下之后被隔离的副本不写：它已经不是通过核对的副本。
-    pub fn flush_verified(&self) -> usize {
-        let pending: Vec<_> = std::mem::take(&mut *self.verified.lock().unwrap())
-            .into_iter()
-            .collect();
-        if pending.is_empty() {
-            return 0;
-        }
-        self.meta
-            .with(|c| {
-                let tx = c.transaction()?;
-                let mut n = 0;
-                {
-                    let mut stmt = tx.prepare(
-                        "UPDATE replica SET verified_at=?1
-                         WHERE object_id=?2 AND location_id=?3 AND quarantined_at IS NULL
-                           AND (verified_at IS NULL OR verified_at < ?1)",
-                    )?;
-                    for ((object, loc), at) in &pending {
-                        n +=
-                            stmt.execute(params![ts(*at), object.0.as_slice(), loc.0.as_slice()])?;
-                    }
-                }
-                tx.commit()?;
-                Ok(n)
-            })
-            .unwrap_or(0)
-    }
 }
 
 /// 取回的 object 内容是否完好：大小和校验和都对得上。读取、检查、复制共用这一处。
@@ -1961,6 +1978,9 @@ pub(crate) struct Replica {
     /// 暂缓修复的（检查发现有问题、因为存储位置暂停了自动修复而没有隔离），或者照常修复之后
     /// 确认丢失的：多半是坏的。
     pub held: bool,
+    /// 最近（确认有效期之内）核对过是好的，删别的副本之前不用再读。只在读的时候问了
+    /// （见 [`replicas_judged`]）才有，平常是假。
+    pub recent: bool,
 }
 
 /// 一个 object 的副本记录，分成算数的和被隔离的。
@@ -1981,8 +2001,18 @@ pub(crate) fn replicas_of(
     c: &rusqlite::Connection,
     object: ObjectId,
 ) -> Result<ObjectReplicas, DataError> {
+    replicas_judged(c, object, None)
+}
+
+/// 同 [`replicas_of`]，给了 `recent` 时另外说出哪几份最近核对过。只看元数据库里的核对时间，还没有写回
+/// 的不知道（见 [`DataLayer::replicas_with_recent`]）。
+pub(crate) fn replicas_judged(
+    c: &rusqlite::Connection,
+    object: ObjectId,
+    recent: Option<&Recent>,
+) -> Result<ObjectReplicas, DataError> {
     let mut stmt = c.prepare_cached(
-        "SELECT location_id, expire_at IS NOT NULL, quarantined_at IS NOT NULL, fallback
+        "SELECT location_id, expire_at IS NOT NULL, quarantined_at IS NOT NULL, fallback, verified_at
          FROM replica WHERE object_id=?1 ORDER BY location_id",
     )?;
     let rows = stmt.query_map(params![object.0.as_slice()], |r| {
@@ -1991,6 +2021,7 @@ pub(crate) fn replicas_of(
             r.get::<_, bool>(1)?,
             r.get::<_, bool>(2)?,
             r.get::<_, bool>(3)?,
+            r.get::<_, Option<i64>>(4)?,
         ))
     })?;
     let held = repair::held_locations(c, object)?;
@@ -1999,7 +2030,7 @@ pub(crate) fn replicas_of(
         ..ObjectReplicas::default()
     };
     for row in rows {
-        let (loc, cache, quarantined, fallback) = row?;
+        let (loc, cache, quarantined, fallback, verified_at) = row?;
         let loc = LocationId(to16(loc)?);
         if quarantined {
             out.quarantined.insert(loc);
@@ -2009,6 +2040,7 @@ pub(crate) fn replicas_of(
                 cache,
                 fallback,
                 held: held.contains(&loc),
+                recent: recent.is_some_and(|r| r.holds(verified_at)),
             });
         }
     }
@@ -2021,18 +2053,6 @@ fn replica_locations(
     object: ObjectId,
 ) -> Result<Vec<Replica>, DataError> {
     Ok(replicas_of(c, object)?.counted)
-}
-
-/// 去掉 `loc` 上那份之后，`object` 剩下的副本还够不够保底份数（见
-/// [`ObjectReplicas::min_copies_kept_without`]），在删副本记录的同一个事务里问。
-fn min_copies_kept_without(
-    c: &rusqlite::Connection,
-    min: &MinCopies,
-    locations: &[LocationInfo],
-    object: ObjectId,
-    loc: LocationId,
-) -> Result<bool, DataError> {
-    Ok(replicas_of(c, object)?.min_copies_kept_without(min, locations, loc))
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。

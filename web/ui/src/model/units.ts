@@ -20,6 +20,17 @@ export interface Reserve {
   percent: number | null
 }
 
+const DURATION_MS: Record<DurationUnit, number> = { minute: 60_000, hour: 3600_000, day: 24 * 3600_000 }
+
+/** 毫秒数；没填是 null。 */
+export const durationMs = (d: Duration) => (d.value == null ? null : Math.round(d.value * DURATION_MS[d.unit]))
+
+/** 毫秒数写成能写成整数的最大的单位；0 写成 0 天。 */
+export function toDuration(ms: number): Duration {
+  const unit = (['day', 'hour', 'minute'] as const).find((u) => ms % DURATION_MS[u] === 0) ?? 'minute'
+  return { value: Math.ceil(ms / DURATION_MS[unit]), unit }
+}
+
 export const durationText = (d: Duration) => (d.value == null ? '—' : `${d.value} ${DURATION_UNIT_LABEL[d.unit]}`)
 export const sizeText = (s: SizeValue) => (s.value == null ? '—' : `${s.value} ${s.unit}`)
 

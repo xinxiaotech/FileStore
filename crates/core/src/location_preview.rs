@@ -15,6 +15,7 @@ use std::sync::{Condvar, Mutex};
 
 use rusqlite::Connection;
 
+use crate::confirm_window::Recent;
 use crate::data::forecast::{Forecast, forecast};
 use crate::data::replica_stream::{ReplicaStream, id_at};
 use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica};
@@ -220,7 +221,7 @@ impl Stuck {
             }
             Obstacle::Unreadable => format!("副本都在现在读不到的存储位置上（{at}），复制不了"),
             Obstacle::Unreachable => {
-                format!("别处要留的副本里有的在 {at} 上，现在读不到：读得到之前先留着")
+                format!("别处要留的副本里有的在 {at} 上，现在读不到：读得到、确认完好之前先留着")
             }
             Obstacle::Held => {
                 format!("它们在 {at} 上有检查发现有问题、暂缓修复的副本：处理完之前不移除别的副本")
@@ -445,6 +446,8 @@ pub fn preview(
         return Ok(None);
     }
     let shared = layer.filesystems();
+    // 刚核对过、还没写回的也要看得到。
+    layer.flush_verified();
     layer.meta().read(|c| {
         let settings = (|| {
             let config = policy_store::load_config(c)?;
@@ -468,6 +471,7 @@ pub fn preview(
             policies: &policies,
             loc,
             changes,
+            now: layer.now_ms(),
         };
         let Some((mut out, named)) = estimate(c, &input, progress)? else {
             return Ok(None);
@@ -611,6 +615,8 @@ pub(crate) struct Input<'a> {
     pub policies: &'a Policies,
     pub loc: LocationId,
     pub changes: &'a [LocationChange],
+    /// 现在的时间（毫秒）：看哪些副本最近核对过。
+    pub now: u64,
 }
 
 impl Input<'_> {
@@ -961,8 +967,18 @@ impl Compare<'_> {
         let gone = |l: &&LocationId| !old.remove.contains(l);
         let mut removed: Vec<_> = new.remove.iter().filter(gone).copied().collect();
         // 排空中的存储位置上的缓存副本由淘汰去掉，不等有效期。
-        let spare =
+        let kept =
             |r: &Replica| r.cache && new.after.min_copies_kept_without(min, &views[1], r.loc);
+        let spare = |r: &Replica| kept(r) && new.after.confirmable_without(min, &views[1], r.loc);
+        // 别处的副本要等上线了才能确认完好的，这里的先留着。
+        let unconfirmed = || -> Vec<LocationId> {
+            let read = |id| views[1].iter().any(|l| l.id == id && l.available());
+            let others = new.after.counted.iter().filter(|r| r.loc != loc);
+            others
+                .filter(|r| !r.held && !r.recent && !read(r.loc))
+                .map(|r| r.loc)
+                .collect()
+        };
         let here = new.after.counted.iter().find(|r| r.loc == loc);
         if self.input.draining() && !self.on_hold && here.is_some_and(spare) {
             removed.push(loc);
@@ -984,6 +1000,9 @@ impl Compare<'_> {
             _ if after_replicas.counted.is_empty() => None,
             (true, None) => None,
             (true, Some(r)) if spare(r) => Some((Obstacle::RecoveryHold, Vec::new())),
+            (true, Some(r)) if kept(r) || new.wait.contains(&loc) && !unconfirmed().is_empty() => {
+                Some((Obstacle::Unreachable, unconfirmed()))
+            }
             (true, Some(r)) if r.cache => Some((Obstacle::MinCopies, Vec::new())),
             (true, Some(_)) => Some(self.obstacle(policy, &views[1], &worlds[1].view, &new)),
             (false, _) => (below_policy || below_min)
@@ -1161,6 +1180,10 @@ pub(crate) fn estimate_remembering(
         after_view: after_view.clone(),
         input,
     };
+    // 读得到的调和时可以现读，核对过没有不影响结果。
+    let views = input.before.iter().chain(&after_view);
+    let absent = views.filter(|l| !l.available()).map(|l| l.id).collect();
+    let recent = Recent::at(c, input.now)?;
     let mut worlds = [
         World::new(input.before.to_vec(), input.shared),
         World::new(after_view, input.shared),
@@ -1191,7 +1214,7 @@ pub(crate) fn estimate_remembering(
         return Ok(None);
     }
     // 排序，副本很多时要几秒，期间停不下来。
-    let mut replicas = ReplicaStream::open(c)?;
+    let mut replicas = ReplicaStream::open(c)?.judging(recent, absent);
     let mut replicas = replicas.start()?;
     while let Some(row) = objects.next()? {
         done += 1;

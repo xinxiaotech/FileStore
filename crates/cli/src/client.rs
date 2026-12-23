@@ -127,6 +127,24 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
             }
             v
         }
+        Command::Maintain(MaintainCommand::Waiting) => vec!["maintain".into(), "waiting".into()],
+        Command::Maintain(MaintainCommand::DropWaiting {
+            location,
+            surplus,
+            no_cache,
+            confirm,
+        }) => {
+            let mut v = vec!["maintain".to_string(), "drop-waiting".into()];
+            if *surplus {
+                v.push("--surplus".into());
+            }
+            if *no_cache {
+                v.push("--no-cache".into());
+            }
+            v.extend(confirm.iter().map(|c| format!("--confirm={c}")));
+            v.extend(["--".into(), location.clone()]);
+            v
+        }
         Command::Metadata(MetadataCommand::Snapshot { wait }) => {
             let mut v = vec!["metadata".to_string(), "snapshot".into()];
             if wait.no_wait {

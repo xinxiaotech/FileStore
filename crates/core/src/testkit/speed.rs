@@ -426,7 +426,7 @@ fn other_use_is_told_and_copying_makes_it_give_way() {
 
     // 调和在复制，但没有用到这里：接着测。用到了就停。
     let e = r.test_with(&quick(), &|| true, &mut |_| true).unwrap_err();
-    assert!(e.to_string().contains("等调和做完再测"), "{e}");
+    assert!(e.to_string().contains("等做完再测"), "{e}");
     let started = std::cell::Cell::new(false);
     let result = r
         .test_with(&quick(), &|| started.get(), &mut |d| {
@@ -441,8 +441,28 @@ fn other_use_is_told_and_copying_makes_it_give_way() {
         .result
         .unwrap();
     assert_eq!(result.rounds, 1);
-    assert_eq!(result.stopped.unwrap(), "正在用它复制副本，先让开");
+    assert_eq!(result.stopped.unwrap(), "正在用它复制或核对副本，先让开");
     assert_eq!(r.queued(), 0);
+}
+
+/// 为删副本读出别的副本核对时，和调和复制时一样不测；还没有读写的不算。
+#[test]
+fn reads_that_confirm_copies_count_as_copying() {
+    use crate::tasks::{Kind, Origin, Tasks};
+    for (kind, counts) in [
+        (Kind::Reconcile, true),
+        (Kind::Evict, true),
+        (Kind::DropWaiting, true),
+        (Kind::Reclaim, false),
+    ] {
+        let tasks = std::sync::Arc::new(Tasks::default());
+        let task = tasks.begin(kind, Origin::Manual).unwrap();
+        task.progress(0, 2);
+        assert!(!speed::copying(&tasks));
+        crate::storage::meter::add(10);
+        task.progress(1, 2);
+        assert_eq!(speed::copying(&tasks), counts, "{kind:?}");
+    }
 }
 
 #[test]

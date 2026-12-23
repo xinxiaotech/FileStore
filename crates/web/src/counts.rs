@@ -7,7 +7,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use filestore_core::data::Survey;
+use filestore_core::data::{Survey, Unconfirmed, Waits};
 use filestore_core::locations;
 use filestore_core::placement::Locations;
 use filestore_core::policy_preview;
@@ -175,12 +175,36 @@ type Hits = (Vec<usize>, usize);
 #[derive(Default)]
 pub struct PageCounts {
     survey: Counts<Survey>,
+    waits: Counts<(Waits, Unconfirmed)>,
     hits: Counts<Hits>,
 }
 
 /// 各存储位置和整个文件系统的份数和大小。存储位置的设置和状态、放置设置变了马上重新数（可能是命令行
 /// 改的）；可用空间一直在变，不看。`fresh`：等到数完一次现在才开始数的。数不出来时是 `None`。
 pub(crate) fn survey(svc: &Services, fresh: bool) -> Option<Arc<Counted<Survey>>> {
+    let key = situation(svc)?;
+    let layer = svc.layer.clone();
+    let count = move || layer.survey().ok();
+    if fresh {
+        return svc.counts.survey.fresh(&key, count);
+    }
+    svc.counts.survey.get(&key, Some(PATIENCE), count)
+}
+
+/// 等待确认的副本，和别的副本读不出来、因而没有删的。和 [`survey`] 一样留着再用一会儿。
+pub(crate) fn waits(svc: &Services, fresh: bool) -> Option<Arc<Counted<(Waits, Unconfirmed)>>> {
+    let window = filestore_core::confirm_window::get(&svc.meta).ok()?.0;
+    let key = format!("{}\n{window}", situation(svc)?);
+    let layer = svc.layer.clone();
+    let count = move || Some((layer.waits().ok()?, layer.unconfirmed().ok()?));
+    if fresh {
+        return svc.counts.waits.fresh(&key, count);
+    }
+    svc.counts.waits.get(&key, Some(PATIENCE), count)
+}
+
+/// 数出来的结果取决于的设置和存储位置的状态。
+fn situation(svc: &Services) -> Option<String> {
     let mut key = svc.meta.with(|c| policy_store::version(c)).ok()?;
     key += &format!("{:?}", filestore_core::periodic::global(&svc.meta).ok()?);
     for r in locations::list(&svc.meta).ok()? {
@@ -193,12 +217,7 @@ pub(crate) fn survey(svc: &Services, fresh: bool) -> Option<Arc<Counted<Survey>>
     for l in svc.live.locations() {
         key += &format!("\n{} {:?} {}", l.id, l.observed, l.reserve_hit());
     }
-    let layer = svc.layer.clone();
-    let count = move || layer.survey().ok();
-    if fresh {
-        return svc.counts.survey.fresh(&key, count);
-    }
-    svc.counts.survey.get(&key, Some(PATIENCE), count)
+    Some(key)
 }
 
 /// 每条绑定命中的文件数，和一条都没有命中的文件数。换了设置的一定等到数完：绑定不一样，上一次的

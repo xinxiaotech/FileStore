@@ -8,7 +8,7 @@ import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../m
  * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
  * apply-rules（对已有文件应用新文件规则）在它的确认页里开始；speed-test（测速）在存储位置的详情里开始。
  */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'speed-test'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting' | 'speed-test'
 
 /**
  * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，
@@ -23,7 +23,7 @@ export interface RunningTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
-  /** 同种任务里它针对什么（照常修复的存储位置名）；没有是 null。 */
+  /** 同种任务里它针对什么（照常修复、不等了直接删的存储位置名）；没有是 null。 */
   target: string | null
   startedAt: number
   /** 进度：已经处理的份数和总数（检查按副本、调和按 object、回收按待删除记录、淘汰按缓存副本）；total 为 0 表示还没有算出总数。 */
@@ -160,11 +160,11 @@ export const pauseTask = (id: number, paused: boolean) => post('/api/tasks/pause
 /** 暂停或继续所有进行中的任务。 */
 export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', paused ? { paused: 1 } : {})
 
-/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收、淘汰缓存和对已有文件应用新文件规则不能限速。 */
+/** 设置一种任务的限速（每秒字节数，null 是不限），记在文件系统的设置里。回收和对已有文件应用新文件规则不能限速。 */
 export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
 
-/** 能限速的任务：读写数据的。回收和淘汰缓存只删东西，对已有文件应用新文件规则只改标签，测速限了就测不出来。 */
-export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'evict' && task !== 'apply-rules' && task !== 'speed-test'
+/** 能限速的任务：读写数据的（淘汰缓存在删之前要读出别的副本核对）。回收只删东西，对已有文件应用新文件规则只改标签，测速限了就测不出来。 */
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules' && task !== 'speed-test'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')
@@ -204,7 +204,7 @@ export async function getQuarantine(): Promise<QuarantineList> {
  */
 export function deleteQuarantined(which: { ids: string[] } | { until: number }) {
   const q = 'ids' in which ? { ids: which.ids.join(',') } : { all: true, until: which.until }
-  return post<{ deleted: number; files: number; bytes: number }>('/api/quarantine/delete', q)
+  return post<{ deleted: number; files: number; bytes: number; kept: number }>('/api/quarantine/delete', q)
 }
 
 /** `/api/periodic-check` 的原样。周期都是毫秒，0 是不定期检查。 */

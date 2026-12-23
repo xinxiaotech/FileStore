@@ -14,6 +14,7 @@ use crate::{R, Services, bad, flag, json, need_post, ok, param};
 pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     match Kind::parse(param(req, "task")?) {
         Some(Kind::ResumeRepair) => Err(bad("照常修复要指定存储位置，用 /api/repair/resume")),
+        Some(Kind::DropWaiting) => Err(bad("不等了直接删要说是哪一批，用 /api/waiting/drop")),
         Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由常驻进程自己发起")),
         Some(Kind::ApplyRules) => Err(bad(
             "对已有文件应用新文件规则要先列出改动再挑选开始，用 /api/rules/apply/plan 和 /api/rules/apply/start",
@@ -105,7 +106,7 @@ pub(crate) fn pause_all(svc: &Services, req: &Request) -> R {
 
 /// 设置一种任务的限速：`bytes` 是每秒最多读写的字节数，0 是不限；不给 `bytes` 的请求拒绝
 /// （和保留空间的接口一样，免得漏了参数被当成不限）。记在文件系统的设置里，进行中的这种任务
-/// 马上按它限速。回收和淘汰缓存只删东西，不能限速。
+/// 马上按它限速。回收只删东西，不能限速。
 pub(crate) fn limit(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let kind = Kind::parse(param(req, "task")?).ok_or_else(|| bad("未知任务"))?;
