@@ -511,6 +511,78 @@ fn a_million_replicas_are_previewed_in_seconds() {
     }
 }
 
+/// 这个线程用了多少处理器时间（只在 Linux 上有）：机器忙的时候比过去了多久准。
+fn cpu_time() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let ns = stat.split(' ').next().and_then(|n| n.parse().ok());
+    Duration::from_nanos(ns.unwrap_or(0))
+}
+
+/// 量很多缓存副本长期在等一个离线的存储位置时，每一轮淘汰要多久。
+/// `cargo test --release -p filestore-core rounds_of_eviction -- --ignored --nocapture`。
+#[test]
+#[ignore = "量耗时用，要一两分钟"]
+fn rounds_of_eviction_with_a_long_backlog_are_cheap() {
+    for objects in [100_000u32, 1_000_000] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let clock = ManualClock::new(Timestamp(1_000_000));
+        let mut infos: Vec<LocationInfo> = (0..2)
+            .map(|i| LocationInfo::new(lid(i), &format!("l{i}")))
+            .collect();
+        infos[1].observed = crate::placement::ObservedState::Offline;
+        let (meta, layer) = layer_of(dir.path(), &clock, infos);
+        let id = |kind: u8, n: u32| {
+            let mut b = [kind; 16];
+            let spread = (u64::from(n) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            b[..8].copy_from_slice(&spread.to_be_bytes());
+            b.to_vec()
+        };
+        // 每个文件一个 object，缓存副本到期了，持久副本离线、没有核对过。
+        let fill = |from: u32, to: u32| {
+            meta.with(|c| {
+                let tx = c.transaction()?;
+                for n in from..to {
+                    let (object, blob) = (id(2, n), id(1, n));
+                    tx.prepare_cached(
+                        "INSERT INTO inode(ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, blob_id)
+                         VALUES(?1, 0, 0, 0, 0, 0, 0, 0, 1, ?2)",
+                    )?
+                    .execute(params![n + 100, blob])?;
+                    tx.prepare_cached("INSERT INTO object VALUES(?1, 1000, 1000, 0, 'none', NULL, 1000)")?
+                        .execute(params![object])?;
+                    tx.prepare_cached("INSERT INTO slice VALUES(?1, 0, 0, 1000, ?2, 0, ?3)")?
+                        .execute(params![blob, object, n])?;
+                    let mut st = tx.prepare_cached(
+                        "INSERT INTO replica(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
+                    )?;
+                    st.execute(params![object, lid(0).0.as_slice(), 5])?;
+                    st.execute(params![object, lid(1).0.as_slice(), None::<i64>])?;
+                }
+                Ok(tx.commit()?)
+            })
+            .unwrap();
+        };
+        fill(0, objects);
+        let round = |what: &str, want: u32| {
+            peak_memory();
+            let (at, busy) = (Instant::now(), cpu_time());
+            let r = layer.evict_with(&mut |_, _| true).unwrap();
+            assert_eq!(r.waiting, want as usize);
+            println!(
+                "{want} 份在等，{what}：{:?}，其中处理器时间 {:?}，内存最多 {}",
+                at.elapsed(),
+                cpu_time().saturating_sub(busy),
+                peak_memory()
+            );
+        };
+        round("第一轮", objects);
+        round("第二轮", objects);
+        fill(objects, objects + 1000);
+        round("又多了 1000 份", objects + 1000);
+        round("再一轮", objects + 1000);
+    }
+}
+
 /// 进程用过的内存最多到多少（只在 Linux 上有），并从现在的用量重新算起。
 fn peak_memory() -> String {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();

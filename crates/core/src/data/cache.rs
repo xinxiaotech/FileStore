@@ -81,6 +81,10 @@ pub(super) enum Evicted {
     No,
     /// 剩下的副本现在确认不了完好：等存储位置上线，或者等修复。
     Wait,
+    /// 同上，而且情况不变的话再来一次也一样（见 `backlog` 模块）。
+    WaitSettled,
+    /// 受保底份数保护，情况不变的话再来一次也一样。
+    Protected,
 }
 
 /// 为触到保留空间的存储位置腾空间时，淘汰到预计的可用空间比保留空间多出这么多：保留值的
@@ -93,12 +97,13 @@ impl DataLayer {
     /// 某个 object 所属的 blob 和校验信息；没有被引用则 `None`。
     pub(crate) fn object_info(&self, object: ObjectId) -> Result<Option<ObjectInfo>, DataError> {
         let row: Option<(Vec<u8>, i64, i64)> = self.meta.with(|c| {
-            Ok(c.query_row(
+            Ok(c.prepare_cached(
                 "SELECT s.blob_id, o.stored_size, o.checksum FROM object o
                  JOIN slice s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
-                params![object.0.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            )?
+            .query_row(params![object.0.as_slice()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?)
         })?;
         row.map(|(b, size, sum)| {
@@ -263,6 +268,7 @@ impl DataLayer {
                 ..Default::default()
             });
         }
+        self.refresh_backlog()?;
         let now = ts(self.clock.now());
         let locations = self.view();
         let drained: Vec<LocationId> = locations
@@ -271,7 +277,9 @@ impl DataLayer {
             .map(|l| l.id)
             .collect();
         // (object, 存储位置, 是不是备用副本, 到期时间)
-        let mut victims: Vec<(ObjectId, LocationId, bool, i64)> = self.meta.with(|c| {
+        // 已经看过、情况没变的不再看；很多时看一遍副本表要一会儿，在只读的连接上，不占着元数据库。
+        let mut waiting = 0;
+        let mut victims: Vec<(ObjectId, LocationId, bool, i64)> = self.meta.read(|c| {
             let mut v = Vec::new();
             let mut collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<(), DataError> {
                 let mut stmt = c.prepare(sql)?;
@@ -285,12 +293,11 @@ impl DataLayer {
                 })?;
                 for row in rows {
                     let (o, l, fallback, expire_at) = row?;
-                    v.push((
-                        ObjectId(to16(o)?),
-                        LocationId(to16(l)?),
-                        fallback,
-                        expire_at,
-                    ));
+                    let (object, loc) = (ObjectId(to16(o)?), LocationId(to16(l)?));
+                    match self.backlog.lock().unwrap().get(object, loc) {
+                        Some(w) => waiting += usize::from(w),
+                        None => v.push((object, loc, fallback, expire_at)),
+                    }
                 }
                 Ok(())
             };
@@ -308,7 +315,10 @@ impl DataLayer {
             }
             Ok(v)
         })?;
-        let mut report = EvictReport::default();
+        let mut report = EvictReport {
+            waiting,
+            ..Default::default()
+        };
         if victims.is_empty() {
             return Ok(report);
         }
@@ -332,11 +342,7 @@ impl DataLayer {
             let Some((of, min)) = current.as_mut() else {
                 continue;
             };
-            match self.evict_one(of, loc, min, &locations, until)? {
-                Evicted::Yes => report.evicted += 1,
-                Evicted::Wait => report.waiting += 1,
-                Evicted::No => {}
-            }
+            self.evict_and_note(&mut report, of, loc, min, &locations, until)?;
         }
         Ok(report)
     }
@@ -369,18 +375,19 @@ impl DataLayer {
             .meta
             .with(|c| Ok(replicas_of(c, of.object)?.min_copies_kept_without(min, view, loc)))?;
         if !kept {
-            return Ok(Evicted::No);
+            return Ok(Evicted::Protected);
         }
         let sure = match self.confirm_without(of, min, view, loc)? {
             Confirmed::Yes(sure) => sure,
-            Confirmed::Wait | Confirmed::Problem => return Ok(Evicted::Wait),
+            Confirmed::Wait { settled: true } => return Ok(Evicted::WaitSettled),
+            Confirmed::Wait { settled: false } | Confirmed::Problem => return Ok(Evicted::Wait),
         };
         if !self.still_online(&sure) {
             return Ok(Evicted::Wait);
         }
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数，确认过的都还算数。
-        self.meta.with(|c| {
+        let done = self.meta.with(|c| {
             let tx = c.transaction()?;
             let replicas = replicas_of(&tx, of.object)?;
             if !replicas.min_copies_kept_without(min, view, loc) {
@@ -403,7 +410,38 @@ impl DataLayer {
             )?;
             tx.commit()?;
             Ok(Evicted::Yes)
-        })
+        })?;
+        self.replicas_changed(of.object);
+        Ok(done)
+    }
+
+    /// 淘汰一份，把情况不变就不用再看的记下来；返回淘汰了没有，计进 `report`。
+    fn evict_and_note(
+        &self,
+        report: &mut EvictReport,
+        of: &mut Confirming,
+        loc: LocationId,
+        min: &MinCopies,
+        view: &[LocationInfo],
+        until: i64,
+    ) -> Result<bool, DataError> {
+        let changes = self.backlog.lock().unwrap().changes();
+        let done = self.evict_one(of, loc, min, view, until)?;
+        let note = |waiting| {
+            let mut b = self.backlog.lock().unwrap();
+            b.note(of.object, loc, waiting, changes);
+        };
+        match done {
+            Evicted::Yes => report.evicted += 1,
+            Evicted::Wait => report.waiting += 1,
+            Evicted::WaitSettled => {
+                report.waiting += 1;
+                note(true);
+            }
+            Evicted::Protected => note(false),
+            Evicted::No => {}
+        }
+        Ok(done == Evicted::Yes)
     }
 
     /// 淘汰缓存副本：先淘汰过期的（见 [`DataLayer::evict_expired_with`]），再为触到保留空间的
@@ -412,7 +450,6 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<EvictReport, DataError> {
-        self.notice_online();
         self.make_room_for_unreadable()?;
         let mut report = self.evict_expired_with(progress)?;
         if report.cancelled || report.held {
@@ -446,6 +483,7 @@ impl DataLayer {
         if report.held {
             return Ok(report);
         }
+        self.refresh_backlog()?;
         let locations = self.view();
         // (存储位置, 还要腾出的字节数, 那里的缓存副本：object、大小)
         type Work = (LocationId, u64, Vec<(ObjectId, u64)>);
@@ -457,7 +495,7 @@ impl DataLayer {
             let Some(short) = self.meta.with(|c| short_of_space(c, l))? else {
                 continue;
             };
-            let candidates = self.meta.with(|c| {
+            let candidates = self.meta.read(|c| {
                 let mut stmt = c.prepare(
                     "SELECT r.object_id, o.stored_size FROM replica r
                      JOIN object o ON o.object_id = r.object_id
@@ -471,7 +509,11 @@ impl DataLayer {
                 let mut v = Vec::new();
                 for row in rows {
                     let (o, size) = row?;
-                    v.push((ObjectId(to16(o)?), size as u64));
+                    let object = ObjectId(to16(o)?);
+                    match self.backlog.lock().unwrap().get(object, l.id) {
+                        Some(w) => report.waiting += usize::from(w),
+                        None => v.push((object, size as u64)),
+                    }
                 }
                 Ok(v)
             })?;
@@ -494,14 +536,9 @@ impl DataLayer {
                 let Some((mut of, min)) = self.confirming(object)? else {
                     continue;
                 };
-                match self.evict_one(&mut of, loc, &min, &locations, i64::MAX)? {
-                    Evicted::Yes => {
-                        report.evicted += 1;
-                        report.for_space += 1;
-                        short = short.saturating_sub(size);
-                    }
-                    Evicted::Wait => report.waiting += 1,
-                    Evicted::No => {}
+                if self.evict_and_note(&mut report, &mut of, loc, &min, &locations, i64::MAX)? {
+                    report.for_space += 1;
+                    short = short.saturating_sub(size);
                 }
             }
         }

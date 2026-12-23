@@ -58,14 +58,18 @@ impl Unreadable {
         self.too_many.remove(&loc);
     }
 
-    /// `loc` 上那份从设备上读出来是好的。
-    pub(super) fn forget(&mut self, object: ObjectId, loc: LocationId) {
-        if let Some(t) = self.of.get_mut(&object) {
-            t.bad.retain(|l| *l != loc);
-            if t.bad.is_empty() {
-                self.of.remove(&object);
-            }
+    /// `loc` 上那份从设备上读出来是好的。返回原来记着它没有。
+    pub(super) fn forget(&mut self, object: ObjectId, loc: LocationId) -> bool {
+        let Some(t) = self.of.get_mut(&object) else {
+            return false;
+        };
+        let before = t.bad.len();
+        t.bad.retain(|l| *l != loc);
+        let known = t.bad.len() < before;
+        if t.bad.is_empty() {
+            self.of.remove(&object);
         }
+        known
     }
 
     /// 因为有副本读不出来，这个 object 有一份没有删成。
@@ -73,6 +77,11 @@ impl Unreadable {
         if let Some(t) = self.of.get_mut(&object) {
             t.blocked = Some(size);
         }
+    }
+
+    /// 各存储位置一共上线过几次。
+    pub(super) fn times_all_online(&self) -> u64 {
+        self.seen.values().map(|s| s.1).sum()
     }
 
     fn times_online(&self, loc: LocationId) -> u64 {
@@ -228,8 +237,10 @@ impl DataLayer {
             _ => true,
         });
         u.pruned = Some(now);
-        if u.of.len() < MAX {
+        if u.of.len() < MAX && !u.too_many.is_empty() {
+            // 那里的副本又可以读来确认了。
             u.too_many.clear();
+            self.backlog.lock().unwrap().reset();
         }
         let mut out = Unconfirmed {
             too_many: u.too_many.clone(),

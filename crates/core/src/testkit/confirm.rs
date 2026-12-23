@@ -264,6 +264,117 @@ fn a_time_from_a_clock_that_was_ahead_neither_sticks_nor_comes_true_later() {
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
+/// 在等的看过一次就记着：情况不变不再一份份判断；变了马上重看。
+#[test]
+fn what_is_known_to_wait_is_judged_again_only_when_something_changed() {
+    let judged = |m: &Multi| {
+        let mut n = 0;
+        let r = m.layer.evict_with(&mut |_, _| {
+            n += 1;
+            true
+        });
+        let r = r.unwrap();
+        (r.evicted, r.waiting, n)
+    };
+    type Change = fn(&Multi, ObjectId, usize);
+    // (变了什么，怎么变，之后淘汰几份、几份在等)
+    let changes: [(&str, Change, (usize, usize)); 7] = [
+        ("上线", |m, _, at| m.set_offline(at, false), (3, 0)),
+        (
+            "确认有效期",
+            |m, _, _| confirm_window::set(&m.meta, Some(2 * 24 * 3600 * 1000)).unwrap(),
+            (0, 3),
+        ),
+        (
+            "标签",
+            |m, _, at| m.edit_location(at, |l| _ = l.tags.insert("x".into(), "y".into())),
+            (0, 3),
+        ),
+        (
+            "文件的策略",
+            |m, _, _| m.layer.invalidate(&[BlobId([9; 16])]),
+            (0, 3),
+        ),
+        (
+            "过了一小时",
+            |m, _, _| m.clock.advance(Duration::from_secs(3600)),
+            (0, 3),
+        ),
+        (
+            // 另一个存储位置上补了一份：只重看这一个 object，别的照旧。
+            "一个 object 多了一份副本",
+            |m, o, at| {
+                let info = m.layer.object_info(o).unwrap().unwrap();
+                let from = m.meta.with(|c| crate::data::replicas_of(c, o)).unwrap();
+                let to = crate::data::Written::durable(lid(5 - at));
+                let (size, sum) = (info.stored_size, info.checksum);
+                assert!(
+                    m.layer
+                        .copy_replica(o, size, sum, &from.counted, to)
+                        .unwrap()
+                );
+            },
+            (1, 2),
+        ),
+        (
+            "暂缓修复的变了",
+            |m, _, _| _ = m.layer.check().unwrap(),
+            (0, 3),
+        ),
+    ];
+    for (what, change, want) in changes {
+        let m = Multi::new(4, cached(false, true));
+        // 都只有一份持久副本在同一个存储位置上。
+        m.edit_location(3, |l| l.desired = DesiredState::ReadOnly);
+        let objects: Vec<_> = (0..3).map(|_| one_object(&m).1).collect();
+        m.layer.reconcile().unwrap();
+        m.layer.flush_verified();
+        m.edit_location(3, |l| l.desired = DesiredState::Enabled);
+        m.clock.advance(Duration::from_secs(1000));
+        m.set_offline(2, true);
+        assert_eq!(judged(&m), (0, 3, 3), "{what}");
+        for _ in 0..3 {
+            m.clock.advance(Duration::from_secs(60));
+            assert_eq!(judged(&m), (0, 3, 0), "{what}");
+        }
+        // 新到期的只看它自己。
+        change(&m, objects[0], 2);
+        let (evicted, waiting, n) = judged(&m);
+        assert_eq!((evicted, waiting), want, "{what}");
+        let again = if what.contains("一个 object") { 1 } else { 3 };
+        assert_eq!(n, again, "{what}");
+    }
+}
+
+/// 受保底份数保护的也一样；腾空间时也一样。
+#[test]
+fn protected_copies_and_eviction_for_space_are_not_judged_every_round_either() {
+    let judged = |m: &Multi| {
+        let mut n = 0;
+        let r = m.layer.evict_with(&mut |_, _| {
+            n += 1;
+            true
+        });
+        (r.unwrap().waiting, n)
+    };
+    let (m, _, o) = expired_cache();
+    let (durable, cache) = (durable_at(&m, o), *at(&m, o).iter().next().unwrap());
+    m.set_offline(durable, true);
+    m.edit_location(cache, |l| (l.free, l.reserve) = (Some(1), 40));
+    // 到期的已经看过，腾空间时不再看。
+    assert_eq!(judged(&m), (2, 1));
+    assert_eq!(judged(&m), (2, 0));
+    m.set_offline(durable, false);
+    assert_eq!(judged(&m), (0, 1));
+
+    // 只有缓存副本：受保护。
+    let m = Multi::new(2, cached(false, true));
+    one_object(&m);
+    m.clock.advance(Duration::from_secs(1000));
+    assert_eq!(judged(&m), (0, 1));
+    assert_eq!(judged(&m), (0, 0));
+}
+
 // ---- 别的副本读不出来：不一遍遍重读，要看得到 ----
 
 fn evict(m: &Multi) -> (usize, usize, usize) {
@@ -344,6 +455,7 @@ fn an_unreadable_copy_is_tried_again_when_something_changed() {
                 "UPDATE replica SET fallback=1 WHERE object_id=?1 AND ?2 NOT NULL AND expire_at NOT NULL",
                 o,
             );
+            m.layer.replicas_changed(o);
         }),
     ];
     for (what, change) in changes {

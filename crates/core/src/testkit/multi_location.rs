@@ -163,6 +163,7 @@ impl Multi {
     /// 改所有 blob 默认的策略；另设了策略的 blob 不受影响。
     pub fn set_policy(&self, p: Policy) {
         self.policy.lock().unwrap().default = p;
+        self.layer.policy_replaced();
     }
 
     /// 给一个 blob 另设策略（像它的文件标签命中了一条绑定）；`None` 回到默认的。
@@ -172,6 +173,8 @@ impl Multi {
             Some(p) => policies.of_blob.insert(blob, p),
             None => policies.of_blob.remove(&blob),
         };
+        drop(policies);
+        self.layer.policy_replaced();
     }
 
     /// 让询问策略一律失败（元数据库一时读不出），或恢复。

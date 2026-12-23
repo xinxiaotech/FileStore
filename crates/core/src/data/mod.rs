@@ -4,6 +4,7 @@
 //! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
 //! 写入固定选第一个可用的存储位置。
 
+mod backlog;
 mod cache;
 mod check;
 mod compact;
@@ -193,6 +194,8 @@ pub struct DataLayer {
     pub(crate) verified: confirm::Verified,
     /// 为确认读过、没有读出好的内容的副本，一段时间里不再为确认去读（见 `unreadable` 模块）。
     pub(crate) unreadable: Mutex<unreadable::Unreadable>,
+    /// 已经看过、现在淘汰不了的缓存副本（见 `backlog` 模块）。
+    backlog: Mutex<backlog::Backlog>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
     /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
@@ -252,6 +255,7 @@ impl DataLayer {
             touches: Mutex::default(),
             verified: confirm::Verified::default(),
             unreadable: Mutex::default(),
+            backlog: Mutex::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
             repair_lock: Mutex::default(),

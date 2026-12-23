@@ -220,6 +220,8 @@ impl DataLayer {
             tx.commit()?;
             Ok(())
         })?;
+        // 哪些副本暂缓修复变了，都重看。
+        self.backlog.lock().unwrap().reset();
         out.held = held.iter().map(|f| (f.object, f.loc)).collect();
         out.paused = self.paused_locations()?.into_iter().collect();
         let paused: BTreeSet<LocationId> = out.paused.iter().copied().collect();
@@ -311,6 +313,7 @@ impl DataLayer {
                 params![f.object.0.as_slice(), f.loc.0.as_slice()],
             )?)
         })?;
+        self.replicas_changed(f.object);
         Ok(n > 0)
     }
 
@@ -344,7 +347,7 @@ impl DataLayer {
         good: LocationId,
     ) -> Result<usize, DataError> {
         let now = ts(self.clock.now());
-        self.meta.with(|c| {
+        let n = self.meta.with(|c| {
             Ok(c.execute(
                 "UPDATE replica SET quarantined_at=?3, quarantine_reason=?4
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL
@@ -360,7 +363,9 @@ impl DataLayer {
                     good.0.as_slice()
                 ],
             )?)
-        })
+        })?;
+        self.replicas_changed(object);
+        Ok(n)
     }
 }
 
@@ -529,6 +534,7 @@ impl DataLayer {
                 Ok(())
             })?;
         }
+        self.backlog.lock().unwrap().reset();
         self.flush_verified();
         // 上次检查的结果里“隔离了几份”跟着加上，界面按它算上次发现的还有几份没有隔离；
         // 不加的话，暂停解除之后这些副本会被说成“修复时没有隔离”。

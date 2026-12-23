@@ -45,11 +45,8 @@ impl TagPolicy {
             };
             // 一个 blob 只属于一个 inode；硬链接是同一个 inode，标签也是同一组。
             let ino: Option<i64> = c
-                .query_row(
-                    "SELECT ino FROM inode WHERE blob_id=?1 ORDER BY ino LIMIT 1",
-                    params![blob.0.to_vec()],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT ino FROM inode WHERE blob_id=?1 ORDER BY ino LIMIT 1")?
+                .query_row(params![blob.0.as_slice()], |r| r.get(0))
                 .optional()?;
             let mut tags = Tags::new();
             if let Some(ino) = ino {

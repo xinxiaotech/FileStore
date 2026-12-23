@@ -192,7 +192,9 @@ impl DataLayer {
         match result {
             ReplicaCheck::Ok => {
                 self.note_verified(object, loc);
-                self.unreadable.lock().unwrap().forget(object, loc);
+                if self.unreadable.lock().unwrap().forget(object, loc) {
+                    self.replicas_changed(object);
+                }
                 its_own = false;
             }
             ReplicaCheck::Corrupt | ReplicaCheck::Missing => self.note_failed(object, loc),

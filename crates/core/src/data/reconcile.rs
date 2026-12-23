@@ -114,6 +114,11 @@ pub(crate) struct Invalidated {
 }
 
 impl Invalidated {
+    /// 一共请求过几次。
+    pub(super) fn last(&self) -> u64 {
+        self.last
+    }
+
     fn add(&mut self, blobs: impl IntoIterator<Item = BlobId>) {
         for b in blobs {
             self.last += 1;
@@ -388,7 +393,7 @@ impl DataLayer {
         } else {
             match self.confirm_without(of, min, view, loc)? {
                 Confirmed::Yes(sure) => sure,
-                Confirmed::Wait => return Ok(Removal::Done(Fate::Wait)),
+                Confirmed::Wait { .. } => return Ok(Removal::Done(Fate::Wait)),
                 Confirmed::Problem => return Ok(Removal::Stop),
             }
         };
@@ -458,13 +463,15 @@ impl DataLayer {
 
     /// 把缓存副本转成持久副本（去掉有效期；是备用副本的，标记一起去掉）。
     fn promote_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
-        self.meta.with(|c| {
+        let promoted = self.meta.with(|c| {
             Ok(c.execute(
                 "UPDATE replica SET expire_at=NULL, fallback=0
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NULL",
                 params![object.0.as_slice(), loc.0.as_slice()],
             )? > 0)
-        })
+        })?;
+        self.replicas_changed(object);
+        Ok(promoted)
     }
 
     /// 把 object 复制成 `target` 描述的那份副本（所在存储位置、缓存副本的到期时间、
@@ -564,7 +571,7 @@ impl DataLayer {
             Err(e) => return Err(give_up(DataError::Storage(e))),
         }
         self.forget_verified(object, target);
-        self.meta.with(|c| {
+        let copied = self.meta.with(|c| {
             let tx = c.transaction()?;
             let alive: Option<i64> = tx
                 .query_row(
@@ -596,7 +603,9 @@ impl DataLayer {
             )?;
             tx.commit()?;
             Ok(true)
-        })
+        })?;
+        self.replicas_changed(object);
+        Ok(copied)
     }
 
     /// 处理 `loc` 上一份多余的持久副本：在改记录的同一个事务里按现在的副本再判断一次
@@ -618,7 +627,7 @@ impl DataLayer {
     ) -> Result<Fate, DataError> {
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
-        self.meta.with(|c| {
+        let fate = self.meta.with(|c| {
             let tx = c.transaction()?;
             let replicas = replicas_of(&tx, object)?.with_sure(sure);
             if !replicas.durable().contains(&loc) {
@@ -650,7 +659,9 @@ impl DataLayer {
             }
             tx.commit()?;
             Ok(fate)
-        })
+        })?;
+        self.replicas_changed(object);
+        Ok(fate)
     }
 }
 

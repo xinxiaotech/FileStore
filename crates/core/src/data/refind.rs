@@ -176,6 +176,7 @@ impl DataLayer {
         if !recorded {
             return Ok(false);
         }
+        self.replicas_changed(object);
         // 读到它之后、记下之前，回收可能刚好删完文件和登记：再读一次，不在了就撤掉这条记录。
         if self.check_replica(object, loc, size, checksum) == ReplicaCheck::Missing {
             self.meta.with(|c| {

@@ -97,8 +97,9 @@ pub(super) struct Sure {
 pub(super) enum Confirmed {
     /// 剩下的里这几份确认完好，够保底份数。
     Yes(Vec<Sure>),
-    /// 现在确认不够：要等存储位置上线，或者别的副本读不出来。
-    Wait,
+    /// 现在确认不够：要等存储位置上线，或者别的副本读不出来。`settled`：情况不变的话，再来一次也
+    /// 一样；为假时是一时靠不住（读不到身份标记之类），下一轮再看。
+    Wait { settled: bool },
     /// 读出了丢失或损坏的副本，这一轮不删。
     Problem,
 }
@@ -185,7 +186,9 @@ impl DataLayer {
                 if !bad.is_empty() {
                     self.unreadable.lock().unwrap().block(of.object, of.size);
                 }
-                return Ok(Confirmed::Wait);
+                // 靠不住的都是因为副本自己有问题，已经记下来了。
+                let settled = refused.is_subset(&bad);
+                return Ok(Confirmed::Wait { settled });
             }
             // 在线的都要现在还读得到自己的身份标记，最近核对过的也一样：盘可能刚被换掉。
             let unchecked = replicas.counted.iter().find(|r| {
