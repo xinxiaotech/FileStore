@@ -634,7 +634,7 @@ impl Meta {
         Ok(())
     }
 
-    /// 拿着连接的操作崩溃过也接着用：没有提交的事务在丢掉时已经退回，不在事务里的一次只改一条，所以
+    /// 拿着连接的操作崩溃过也接着用：没有提交的事务在丢掉时已经退回，不在事务里的一次只做一条语句，所以
     /// 库里没有做了一半的。
     fn conn(&self) -> MutexGuard<'_, Option<Connection>> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
