@@ -6,8 +6,6 @@ use clap::{Parser, Subcommand};
 
 use crate::files;
 
-const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
-
 #[derive(Parser)]
 #[command(name = "filestore", about = "多存储位置的虚拟文件存储")]
 pub struct Cli {
@@ -167,11 +165,11 @@ pub enum FsCommand {
     /// 创建文件系统：新建元数据库并定下创建后不可改的参数
     Create {
         /// tile 大小（字节），创建后不可改
-        #[arg(long, default_value_t = DEFAULT_TILE_SIZE)]
+        #[arg(long, default_value_t = filestore_core::meta::DEFAULT_TILE_SIZE)]
         tile_size: u64,
         /// 文件系统的所有者，写成 UID 或 UID:GID（只写 UID 时 GID 同它）。
         /// 根目录和网页、WebDAV、命令行新建的文件都归它；不指定时是运行本命令的用户
-        #[arg(long, value_parser = parse_owner)]
+        #[arg(long, value_parser = filestore_core::naming::parse_owner)]
         owner: Option<(u32, u32)>,
         /// 文件系统名称，只用来显示（网页界面的外框和设置页），可以之后用 fs name 改
         #[arg(long)]
@@ -738,14 +736,3 @@ impl Command {
 }
 
 pub type Failure = String;
-
-fn parse_owner(s: &str) -> Result<(u32, u32), String> {
-    let num = |t: &str| t.parse::<u32>().map_err(|_| format!("“{t}”不是数字"));
-    match s.split_once(':') {
-        Some((u, g)) => Ok((num(u)?, num(g)?)),
-        None => {
-            let u = num(s)?;
-            Ok((u, u))
-        }
-    }
-}

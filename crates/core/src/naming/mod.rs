@@ -344,6 +344,15 @@ pub fn init_root(meta: &Meta, uid: u32, gid: u32, now: Timestamp) -> Result<(), 
     Ok(())
 }
 
+/// 所有者写成 `UID` 或 `UID:GID`，只写 UID 时 GID 同它。
+pub fn parse_owner(s: &str) -> Result<(u32, u32), String> {
+    let (uid, gid) = s.split_once(':').unwrap_or((s, s));
+    match (uid.trim().parse(), gid.trim().parse()) {
+        (Ok(uid), Ok(gid)) => Ok((uid, gid)),
+        _ => Err("所有者要写成 UID 或 UID:GID，都是数字".into()),
+    }
+}
+
 /// 根目录的属主，也就是文件系统的所有者；根目录还不存在时是 `None`。
 pub fn root_owner(meta: &Meta) -> Result<Option<(u32, u32)>, FsError> {
     Ok(meta.with(|c| {

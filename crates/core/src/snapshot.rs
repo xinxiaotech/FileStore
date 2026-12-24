@@ -577,7 +577,7 @@ pub(crate) fn raise_seq(meta: &Meta, seq: u64) -> Result<(), DataError> {
 pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     if meta.get_param(SOON_KEY)?.is_some() {
         let failed = last(meta)?.0.filter(|l| !l.ok());
-        let now = crate::tasks::now_ms();
+        let now = crate::util::now_ms();
         return Ok(Some(
             failed
                 .filter(|l| l.at_ms <= now)
@@ -589,7 +589,7 @@ pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
         return Ok(None);
     };
     let (last, last_ok) = last(meta)?;
-    let now = crate::tasks::now_ms();
+    let now = crate::util::now_ms();
     let mut next = last_ok
         .filter(|t| *t <= now)
         .map_or(0, |t| t.saturating_add(every));
@@ -607,7 +607,7 @@ pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
 pub fn due_at(layer: &DataLayer) -> Result<Option<u64>, DataError> {
     let meta = layer.meta();
     let regular = next_at(meta)?;
-    let now = crate::tasks::now_ms();
+    let now = crate::util::now_ms();
     let last = last(meta)?.0.filter(|l| l.at_ms <= now);
     let mut next = regular;
     let size = last.as_ref().map_or(0, |r| r.size);
@@ -731,7 +731,7 @@ fn note_backup(meta: &Meta, master: KeyId, dest: &Path) -> Result<(), DataError>
     all.push(EncryptedBackups {
         master,
         count,
-        at_ms: crate::tasks::now_ms(),
+        at_ms: crate::util::now_ms(),
         name: name.to_string_lossy().replace(['\n', '\r'], " "),
     });
     let line = |b: &EncryptedBackups| format!("{} {} {} {}", b.master, b.count, b.at_ms, b.name);
@@ -962,7 +962,7 @@ pub fn take_with(
 ) -> Result<SnapshotReport, DataError> {
     let meta = layer.meta();
     let mut report = SnapshotReport {
-        at_ms: crate::tasks::now_ms(),
+        at_ms: crate::util::now_ms(),
         ..Default::default()
     };
     let fail = |mut report: SnapshotReport, e: String| {
@@ -1709,7 +1709,7 @@ const LISTED: usize = 8;
 /// 有两段历史、要用户指定用哪一份时的说法：两段各有哪些快照。
 fn two_histories(found: &[Found], later: &[&Found]) -> String {
     let list = |v: Vec<&Found>| {
-        let now = crate::tasks::now_ms();
+        let now = crate::util::now_ms();
         let mut out = String::new();
         for f in v.iter().take(LISTED) {
             out += &format!(

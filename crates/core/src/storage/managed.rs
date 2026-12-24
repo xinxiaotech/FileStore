@@ -648,9 +648,7 @@ impl HealthState {
 fn failure(e: &StorageError, write_only: bool) -> LastError {
     LastError {
         message: e.to_string(),
-        at_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64),
+        at_ms: crate::util::now_ms(),
         resolved: false,
         write_only,
     }

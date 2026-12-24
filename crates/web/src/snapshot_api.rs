@@ -3,15 +3,10 @@
 
 use filestore_core::snapshot::{self, Every, SnapshotReport};
 use filestore_core::tasks::Kind;
+use filestore_core::util::now_ms;
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, fs_err, json, need_post};
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
 
 fn reasons(v: &[(String, String)]) -> String {
     json::array(

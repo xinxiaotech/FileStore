@@ -24,6 +24,7 @@ use crate::events::Events;
 use crate::locations::{self, ControlError};
 use crate::meta::Meta;
 use crate::storage::LocationId;
+use crate::util::now_ms;
 
 /// 留多少条已经结束的任务。
 pub const KEEP: usize = 500;
@@ -1061,12 +1062,6 @@ fn request(state: &Shared, kind: Kind) -> bool {
         }
         None => false,
     }
-}
-
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Tasks {

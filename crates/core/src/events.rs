@@ -47,7 +47,7 @@ impl Events {
 
     /// 记下一条。记不进元数据库时只留在内存里，并在标准错误上说一句。
     pub fn push(&self, text: String) {
-        let at_ms = crate::tasks::now_ms();
+        let at_ms = crate::util::now_ms();
         if let Some(meta) = &self.store {
             let saved = meta.with(|c| {
                 let tx = c.transaction()?;
@@ -75,7 +75,7 @@ impl Events {
 
     /// 程序错误这类可能一直重复的（页面隔几秒取一次数据）：一小时内记过同样的就不再记。
     pub fn push_crash(&self, text: String) {
-        let since = crate::tasks::now_ms().saturating_sub(3_600_000);
+        let since = crate::util::now_ms().saturating_sub(crate::util::HOUR_MS);
         let said = |e: &Event| e.at_ms >= since && e.text == text;
         if !self.list().iter().any(said) {
             self.push(text);

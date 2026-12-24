@@ -535,7 +535,7 @@ pub fn test_location(
         return Err(refuse(stopped.unwrap_or_default()));
     };
     let result = SpeedResult {
-        at_ms: crate::tasks::now_ms(),
+        at_ms: crate::util::now_ms(),
         rounds: m.rounds.len(),
         large_size: m.large_size,
         speeds,

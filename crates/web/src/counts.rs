@@ -14,6 +14,7 @@ use filestore_core::placement::Locations;
 use filestore_core::policy_preview;
 use filestore_core::policy_store::{self, PolicyConfig};
 use filestore_core::storage::LocationId;
+use filestore_core::util::now_ms;
 
 use crate::Services;
 
@@ -163,11 +164,6 @@ impl<T> Drop for Done<T> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn now_ms() -> u64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |d| d.as_millis() as u64)
 }
 
 /// 每条绑定命中的文件数，和一条都没有命中的文件数。

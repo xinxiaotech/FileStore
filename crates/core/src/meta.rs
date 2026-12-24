@@ -326,6 +326,9 @@ pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError
     result
 }
 
+/// 创建文件系统时不指定 tile 大小用的。
+pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
+
 /// 读 `param` 表里的一项（文件系统级的设置、记着的时间等）。
 pub(crate) fn param(c: &Connection, key: &str) -> Result<Option<String>, DataError> {
     Ok(c.prepare_cached("SELECT value FROM param WHERE key=?1")?

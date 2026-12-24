@@ -819,9 +819,7 @@ pub(crate) fn bring_online(
 fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
     use filestore_core::periodic::{self, CheckEvery};
     let global = periodic::global(meta).map_err(|e| e.to_string())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+    let now = SystemClock.now().0;
     let mut periodic_any = false;
     let mut off_any = false;
     for r in locations::list(meta).map_err(|e| e.to_string())? {

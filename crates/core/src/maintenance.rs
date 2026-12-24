@@ -1931,7 +1931,7 @@ mod tests {
         crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
         // 恢复之后核对通过的。
         std::thread::sleep(Duration::from_millis(5));
-        let passed = later.replace("4000000000000", &crate::tasks::now_ms().to_string());
+        let passed = later.replace("4000000000000", &crate::util::now_ms().to_string());
         objects.iter().for_each(|o| sql(&passed, *o));
         sql(
             "INSERT INTO repair_held(object_id, location_id, reason, found_at)

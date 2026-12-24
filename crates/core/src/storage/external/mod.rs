@@ -67,13 +67,10 @@ impl ExternalDriver {
     }
 
     fn note(&self, error: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
         LAST_ERROR
             .lock()
             .unwrap()
-            .insert(self.dir.clone(), (error.to_string(), now));
+            .insert(self.dir.clone(), (error.to_string(), crate::util::now_ms()));
     }
 
     /// 打开实例，给出具体的类型（测试命令要用协议里只供测试的部分）。

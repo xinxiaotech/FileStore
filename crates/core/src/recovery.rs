@@ -433,7 +433,7 @@ fn inode_floor(seq: i64, now_ms: u64) -> i64 {
 /// 副本之前不能凭它们算确认过；恢复之后的检查要跳过已经核对过的，也只能凭恢复之后记下的。
 pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
     let hold = RecoveryHold {
-        since_ms: crate::tasks::now_ms(),
+        since_ms: crate::util::now_ms(),
         origin,
         data_at_ms,
         checked: None,

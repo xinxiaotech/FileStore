@@ -22,7 +22,7 @@ use crate::storage::{
     Capabilities, Config, Driver, DriverSource, Limits, LocationId, ObjectId, ObjectStore, Stat,
     StorageError,
 };
-use crate::tasks::now_ms;
+use crate::util::now_ms;
 
 // 下面几个数是初值，推测，没有实测。
 

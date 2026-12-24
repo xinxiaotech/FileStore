@@ -138,17 +138,6 @@ pub struct CreateRequest {
 /// 创建文件系统的回调。
 pub type CreateFn = Arc<dyn Fn(CreateRequest) -> Result<(), String> + Send + Sync>;
 
-/// 所有者写成 `UID` 或 `UID:GID`（只写 UID 时 GID 同它）。
-fn parse_owner(s: &str) -> Option<(u32, u32)> {
-    match s.split_once(':') {
-        Some((u, g)) => Some((u.trim().parse().ok()?, g.trim().parse().ok()?)),
-        None => {
-            let u = s.trim().parse().ok()?;
-            Some((u, u))
-        }
-    }
-}
-
 /// 监听地址是不是本机：只有本机的页面才允许改元数据库的路径。
 fn listen_is_loopback(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
@@ -171,8 +160,6 @@ pub fn serve_setup(addr: &str, db_path: String, create: CreateFn) -> std::io::Re
     )
 }
 
-pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
-
 fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request) -> Response {
     if let Some(r) = guard(&req) {
         return r;
@@ -183,7 +170,10 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
             200,
             json::object(&[
                 ("needed", "true".into()),
-                ("default_tile_size", DEFAULT_TILE_SIZE.to_string()),
+                (
+                    "default_tile_size",
+                    filestore_core::meta::DEFAULT_TILE_SIZE.to_string(),
+                ),
                 ("db_path", json::string(db_path)),
                 ("can_choose_path", can_choose.to_string()),
             ]),
@@ -207,11 +197,9 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
                 .filter(|n| !n.is_empty());
             let owner = match param(&req, "owner").ok().map(str::trim) {
                 None | Some("") => None,
-                Some(o) => match parse_owner(o) {
-                    Some(o) => Some(o),
-                    None => {
-                        return Response::error(400, "所有者要写成 UID 或 UID:GID，都是数字");
-                    }
+                Some(o) => match filestore_core::naming::parse_owner(o) {
+                    Ok(o) => Some(o),
+                    Err(e) => return Response::error(400, &e),
                 },
             };
             match create(CreateRequest {
