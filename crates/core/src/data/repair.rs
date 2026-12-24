@@ -82,6 +82,8 @@ pub(super) struct Found {
 pub(super) struct Settled {
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object。
     pub lost: Vec<ObjectId>,
+    /// 同上，但有一份坏了的副本旁边还有说不准的文件，见 [`super::CheckReport::unopened`]。
+    pub unopened: Vec<(ObjectId, String)>,
     /// 隔离的副本。
     pub repaired: Vec<(ObjectId, LocationId)>,
     /// 恢复成算数的份数。
@@ -246,6 +248,17 @@ impl DataLayer {
             .filter(|(_, (good, unknown))| *good == 0 && *unknown == 0)
             .map(|(o, _)| *o)
             .collect();
+        // 要判为丢失的才再问一遍：坏了的那份旁边，这个 object 别的文件是不是说不准。
+        for f in found {
+            if f.result == ReplicaCheck::Corrupt
+                && let Ok(at) = out.lost.binary_search(&f.object)
+                && let Some(key) = self.recorded_key(f.object, f.loc)?
+                && let Err(e) = self.find_copy(f.object, f.loc, Some(key), (f.size, f.checksum))
+            {
+                out.lost.remove(at);
+                out.unopened.push((f.object, e.to_string()));
+            }
+        }
         for f in found {
             if f.quarantined && f.result == ReplicaCheck::Ok && self.restore(f)? {
                 out.restored += 1;

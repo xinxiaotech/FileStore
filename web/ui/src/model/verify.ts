@@ -42,9 +42,11 @@ export interface VerifyProblem {
   held?: boolean
   /**
    * 不能修复，但这个 object 还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本：可能还在，恢复后再核对。
-   * 不能修复又不是这种情况的，object 已丢失。
+   * 有 unopened 的也算。不能修复又不是这种情况的，object 已丢失。
    */
   waiting: boolean
+  /** 没有好副本，但坏了的那份旁边还有这个 object 的一个文件说不准好不好（多半是缺打开它的主密钥）：原因。 */
+  unopened?: string
 }
 
 /** 开始前要告诉用户的开销。 */

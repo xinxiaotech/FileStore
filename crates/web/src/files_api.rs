@@ -634,6 +634,10 @@ fn verify_json(r: &VerifyReport, names: &Names) -> String {
                 ("state", json::string(replica_check_name(p.state))),
                 ("has_good", p.has_good.to_string()),
                 ("waiting", p.waiting.to_string()),
+                (
+                    "unopened",
+                    p.unopened.as_deref().map_or("null".into(), json::string),
+                ),
                 ("quarantined", p.quarantined.to_string()),
                 ("held", p.held.to_string()),
             ])

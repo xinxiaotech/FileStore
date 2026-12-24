@@ -2018,6 +2018,9 @@ fn failed_check(r: &filestore_core::data::CheckReport) -> Result<(), Failure> {
     if !r.lost.is_empty() {
         return Err(LOST.into());
     }
+    if !r.unopened.is_empty() {
+        return Err("有 object 现在读不出来".into());
+    }
     if !r.undecodable.is_empty() {
         return Err("有 object 的内容解不开".into());
     }
@@ -2206,6 +2209,15 @@ fn write_check_report(
     }
     for o in &r.lost {
         lines.push(format!("  已丢失：object {o}"));
+    }
+    if !r.unopened.is_empty() {
+        lines.push(format!(
+            "{} 个 object 现在读不出来，不判为丢失：没有好副本，坏了的那份旁边还有一个文件说不准好不好：",
+            r.unopened.len()
+        ));
+        for (o, why) in &r.unopened {
+            lines.push(format!("  读不出来：object {o}：{why}"));
+        }
     }
     if !r.undecodable.is_empty() {
         lines.push(format!(

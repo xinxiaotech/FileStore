@@ -1394,4 +1394,98 @@ fn a_key_that_does_not_open_does_not_hide_a_missing_copy() {
     let r = w.r().layer.check().unwrap();
     assert_eq!((r.missing.len(), r.lost.len()), (1, 1), "{r:?}");
     assert_eq!(r.unreachable, before.len(), "{r:?}");
+    // 记着的正是打不开的那把，也一样。
+    for f in before {
+        std::fs::remove_file(f).unwrap();
+    }
+    let r = w.r().layer.check().unwrap();
+    assert_eq!((r.unreachable, r.lost.len()), (0, 2), "{r:?}");
+}
+
+/// 记着的那份坏了，旁边还有打不开的密钥的一个文件：坏了的就是坏了，核对时间不算数，别处有好的马上修复。别处
+/// 没有好的，也不说丢了：打不开的那个文件可能是好的，说出要哪把主密钥；导入之后就读得到。
+#[test]
+fn a_damaged_copy_beside_one_whose_key_does_not_open_is_damaged_and_not_lost() {
+    for good_elsewhere in [true, false] {
+        let mut w = World::new(2);
+        let master = w.master();
+        w.add("a", true);
+        w.add("b", false);
+        let all: Files = vec![w.write(1, 3000)];
+        let locked = w.object_files("a");
+        new_machine(&mut w, &[]);
+        encryption::set_encrypted(&w.r().layer, "a", false).unwrap();
+        w.start();
+        w.r().layer.check().unwrap();
+        w.rewrite();
+        w.assert_check_is_clean();
+        let damage = |mut files: Vec<(PathBuf, Vec<u8>)>| {
+            files.retain(|(f, _)| !locked.contains(f));
+            assert!(!files.is_empty());
+            put_files(&files, true);
+            files.len()
+        };
+        let mut damaged = damage(take_files(&w, "a"));
+        if !good_elsewhere {
+            damaged += damage(take_files(&w, "b"));
+        }
+        let r = w.r().layer.check().unwrap();
+        assert_eq!((r.corrupt.len(), r.unreachable), (damaged, 0), "{r:?}");
+        assert!(r.lost.is_empty(), "{r:?}");
+        if good_elsewhere {
+            assert_eq!((r.repaired, r.unopened.len()), (damaged, 0), "{r:?}");
+            w.assert_reads(&all);
+            continue;
+        }
+        let verified: i64 = w
+            .r()
+            .meta
+            .with(|c| Ok(c.query_row("SELECT COUNT(verified_at) FROM replica", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(verified, 0, "坏了的不能再靠它");
+        assert_eq!((r.repaired, r.unopened.len()), (0, locked.len()), "{r:?}");
+        let id = master.master_id().short();
+        assert!(r.unopened[0].1.contains(&id), "{r:?}");
+        let runs = crate::data::VerifyRuns::default();
+        let run = runs.begin(&w.r().layer, all[0].0).unwrap().unwrap();
+        while run.step(&w.r().layer) {}
+        let of_file = runs.report(&w.r().layer, all[0].0).unwrap();
+        for p in &of_file.problems {
+            assert!(
+                p.waiting && p.unopened.as_ref().unwrap().contains(&id),
+                "{p:?}"
+            );
+        }
+        keys::import_master(&w.r().meta, &keys::text(&master)).unwrap();
+        w.start();
+        w.assert_reads(&all);
+        let r = w.r().layer.check().unwrap();
+        assert!(r.lost.is_empty() && r.unopened.is_empty(), "{r:?}");
+        w.assert_reads(&all);
+    }
+}
+
+/// 记录说的那把密钥打不开，好的那份在别的名字下：记录改过去之后，打不开的那个文件也登记删除，不一直占着地方。
+#[test]
+fn the_file_of_a_key_that_does_not_open_goes_once_the_record_moved_away() {
+    let (mut w, _) = one(true);
+    let all: Files = vec![w.write(1, 3000)];
+    let locked = take_files(&w, "a");
+    let old = save_db(&w, "old.db");
+    encryption::set_encrypted(&w.r().layer, "a", false).unwrap();
+    settle(&w);
+    restore_db(&mut w, &old);
+    put_files(&locked, false);
+    for f in key_files(&w, "a") {
+        std::fs::remove_file(f).unwrap();
+    }
+    new_machine(&mut w, &[]);
+    encryption::set_encrypted(&w.r().layer, "a", false).unwrap();
+    w.start();
+    w.assert_check_is_clean();
+    settle(&w);
+    settle(&w);
+    assert!(!locked[0].0.exists());
+    w.assert_one_file_per_copy("a");
+    w.assert_reads(&all);
 }

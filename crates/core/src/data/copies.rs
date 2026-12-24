@@ -96,6 +96,26 @@ impl DataLayer {
         Ok(Copies { store, key })
     }
 
+    /// 从设备上读 `loc` 上用 `key` 的那一份，解开，不核对。密钥打不开、那个名字下又没有文件的，是“不存在”：
+    /// 有没有不用密钥也看得到（驱动没有只问有没有的操作，所以要整份读一遍）。
+    pub(super) fn read_copy(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        key: KeyId,
+    ) -> Result<Vec<u8>, CopyError> {
+        let no_key = match self.copy_at(loc, key) {
+            Ok(c) => return c.get_from_device(object),
+            Err(e @ StorageError::NoKey(_)) => e,
+            Err(e) => return Err(e.into()),
+        };
+        let store = self.store(loc).ok_or(StorageError::Unavailable)?;
+        match store.get(key.stored_name(object)) {
+            Err(e @ StorageError::NotFound) => Err(e.into()),
+            _ => Err(no_key.into()),
+        }
+    }
+
     /// `loc` 上可能有这个 object 的名字：这里用过的每把密钥的，新的在前，再是没有加密的。
     fn possible_keys(&self, loc: LocationId) -> Result<Vec<KeyId>, DataError> {
         self.meta.with(|c| {
@@ -126,19 +146,7 @@ impl DataLayer {
             .map_err(|e| StorageError::Transient(e.to_string()))?;
         let mut unsure = None;
         for key in keys.into_iter().filter(|k| Some(*k) != but) {
-            let read = match self.copy_at(loc, key) {
-                Ok(c) => c.get_from_device(object),
-                Err(e @ StorageError::NoKey(_)) => {
-                    let store = self.store(loc).ok_or(StorageError::Unavailable)?;
-                    Err(match store.get(key.stored_name(object)) {
-                        Err(StorageError::NotFound) => StorageError::NotFound,
-                        _ => e,
-                    }
-                    .into())
-                }
-                Err(e) => return Err(e),
-            };
-            match read {
+            match self.read_copy(object, loc, key) {
                 Ok(d) if is_intact(&d, size, checksum) => return Ok(Some((d, key))),
                 Ok(_) | Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => {}
                 Err(CopyError::Storage(e @ StorageError::NoKey(_))) => unsure = Some(e),
@@ -166,15 +174,15 @@ impl DataLayer {
     }
 
     /// 这份副本其实是用 `now` 加密的（内容核对过）：把记录从 `was` 改过来。那个文件登记着待删除的，撤销
-    /// 登记；回收已经在删它、记录已经变了时不改，返回假。原来记着的那个文件在、但是坏了的（`damaged`），
-    /// 登记成待删除。
+    /// 登记；回收已经在删它、记录已经变了时不改，返回假。原来记着的那个文件还在、但是坏了或者
+    /// 打不开的（`left`），登记成待删除：删之前回收再读一遍现在的这份。
     pub(super) fn correct_key(
         &self,
         object: ObjectId,
         loc: LocationId,
         was: KeyId,
         now: KeyId,
-        damaged: bool,
+        left: bool,
     ) -> Result<bool, DataError> {
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         self.meta.with(|c| {
@@ -205,7 +213,7 @@ impl DataLayer {
                     "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     key,
                 )?;
-                if damaged {
+                if left {
                     super::queue_delete(&tx, object, loc, was, due, None)?;
                 }
             }

@@ -53,6 +53,9 @@ pub struct CheckReport {
     pub unsearched: BTreeSet<LocationId>,
     /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
     pub unsure: Vec<ObjectId>,
+    /// 没有好副本，但有一份坏了的副本旁边还有这个 object 的别的文件说不准好不好（多半是打不开它的密钥）的
+    /// object，和原因：不判为丢失。
+    pub unopened: Vec<(ObjectId, String)>,
     /// 恢复保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
     pub hold: Option<HoldOutcome>,
     /// 恢复保护期间的整体检查：恢复之后已经核对通过、这次没有重读的份数，也算在 `checked` 和 `good`
@@ -259,15 +262,13 @@ impl DataLayer {
                 break;
             }
             last = Some(key);
-            let key = key.unwrap_or(KeyId::PLAIN);
-            let copies = self.copy_at(loc, key).map_err(CopyError::from);
-            otherwise = match copies.and_then(|c| c.get_from_device(object)) {
+            otherwise = match self.read_copy(object, loc, key.unwrap_or(KeyId::PLAIN)) {
                 Ok(d) if is_intact(&d, size, checksum) => return Ok(d),
                 Ok(_) => Err(CopyError::Damaged),
                 Err(e) => Err(e),
             };
             match &otherwise {
-                // 记着的那把打不开：也许其实用着别的。都不是时，不知道有没有，不是不在了。
+                // 记着的那把打不开：也许别的名字下有好的。都没有时，说不准它好不好。
                 Err(
                     CopyError::Damaged
                     | CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_)),
@@ -277,14 +278,15 @@ impl DataLayer {
         }
         let was = last.flatten().unwrap_or(KeyId::PLAIN);
         let damaged = matches!(otherwise, Err(CopyError::Damaged));
-        match self.find_copy(object, loc, Some(was), (size, checksum))? {
-            Some((data, now))
-                if self
-                    .correct_key(object, loc, was, now, damaged)
-                    .map_err(db)? =>
+        let left = damaged || matches!(otherwise, Err(CopyError::Storage(StorageError::NoKey(_))));
+        match self.find_copy(object, loc, Some(was), (size, checksum)) {
+            Ok(Some((data, now)))
+                if self.correct_key(object, loc, was, now, left).map_err(db)? =>
             {
                 Ok(data)
             }
+            // 记着的那份坏了就是坏了，不管别的名字下说不说得准：不能再靠它，别处有好的就修复。
+            Err(e) if !damaged => Err(e.into()),
             _ => otherwise,
         }
     }
@@ -756,6 +758,7 @@ impl DataLayer {
         };
         count(&mut report, &settled.found);
         report.lost = settled.lost;
+        report.unopened = settled.unopened;
         report.repaired = settled.repaired.len();
         report.restored = settled.restored;
         report.held = settled.held.len();

@@ -350,13 +350,10 @@ impl DataLayer {
             return Ok(false);
         }
         // 好不好；说不准时没有。
-        let good = |loc, key| match self.copy_at(loc, key).map_err(CopyError::from) {
-            Ok(c) => match c.get_from_device(object) {
-                Ok(d) => Some(is_intact(&d, size as u64, checksum)),
-                Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => Some(false),
-                Err(CopyError::Storage(_)) => None,
-            },
-            Err(_) => None,
+        let good = |loc, key| match self.read_copy(object, loc, key) {
+            Ok(d) => Some(is_intact(&d, size as u64, checksum)),
+            Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => Some(false),
+            Err(CopyError::Storage(_)) => None,
         };
         if others.is_empty() {
             // 这里还有同一个 object 被隔离的一份：一个存储位置只记得下一份，等那份处理掉。
