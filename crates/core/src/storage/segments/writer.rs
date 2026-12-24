@@ -671,7 +671,9 @@ impl State {
         }
         let seg = (self.index.segments.get_mut(&a.slot)).expect("正在写的在索引里");
         seg.active = false;
-        seg.len = a.file.len().unwrap_or(a.end).max(a.end);
+        // 问不出来的按都写进去了算。
+        let len = a.file.len().unwrap_or(a.end + batch.size());
+        seg.len = len.max(a.end);
         seg.objects += seg.len - a.end;
         seg.listing = Listing::Memory(a.entries);
         let failed = batch.entries(a.end).into_iter().filter(|e| !e.delete);

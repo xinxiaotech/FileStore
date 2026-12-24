@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     Capabilities, Limits, LocationId, MergeSpace, MergeStep, MergeUrgency, ObjectId, ObjectStore,
-    Stat, StorageError,
+    Residue, Stat, StorageError,
 };
 
 #[derive(Clone, Debug)]
@@ -727,6 +727,12 @@ impl ObjectStore for ManagedStore {
 
     fn merge_point(&self) -> Result<u64, StorageError> {
         self.0.call(Use::Space, |s| s.merge_point())
+    }
+
+    fn residue(&self, before: u64) -> Residue {
+        self.0
+            .call(Use::Space, |s| Ok(s.residue(before)))
+            .unwrap_or_default()
     }
 
     fn abandon_merge(&self) {

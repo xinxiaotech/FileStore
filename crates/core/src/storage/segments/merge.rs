@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::root::{SEGMENT_TEMP, classify, temp_name};
-use super::super::{MergeBlocked, MergeSpace, MergeStep, MergeUrgency, StorageError};
+use super::super::{MergeBlocked, MergeSpace, MergeStep, MergeUrgency, Residue, StorageError};
 use super::files::{SegmentFile, read_exact, write_all};
 use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
@@ -158,6 +158,29 @@ impl Engine {
             .next()
             .or_else(|| whole.map(|u| (&u.name, &u.why)).next())?;
         Some(format!("段文件 {name} {why}"))
+    }
+
+    /// 编号小于 `before` 的段文件里还有没有删掉了的内容。`clean` 清掉合并留下的临时文件，返回是不是都没有了。
+    pub fn residue(&self, before: u64, clean: impl FnOnce() -> bool) -> Residue {
+        let merging = self.merging.lock().unwrap();
+        if merging.is_some() || !clean() {
+            return Residue::Possible;
+        }
+        let index = &self.lock().index;
+        // 读不懂的里面有什么、删不掉的有没有真的没了，都不知道。
+        if !index.unreadable.is_empty() || !index.gone.is_empty() {
+            return Residue::Possible;
+        }
+        let mut found = Residue::Empty;
+        for s in index.segments.values() {
+            if s.id.number < before && (s.kept.is_some() || index.dead_content(s) > 0) {
+                return Residue::Possible;
+            }
+            if s.objects > 0 {
+                found = Residue::None;
+            }
+        }
+        found
     }
 
     /// 到现在为止的段文件，编号都小于它。

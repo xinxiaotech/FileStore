@@ -82,7 +82,7 @@ pub fn read_only(
 pub(crate) use segments::{TunedDriver, Tuning};
 pub use types::{
     Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeSpace, MergeStep,
-    MergeUrgency, ObjectId, Stat,
+    MergeUrgency, ObjectId, Residue, Stat,
 };
 
 /// 驱动（类型）：一种存储实现，无状态。
@@ -155,6 +155,12 @@ pub trait ObjectStore: Send + Sync {
     /// 到现在为止写下的，给 [`MergeUrgency::Before`] 用。
     fn merge_point(&self) -> Result<u64, StorageError> {
         Err(StorageError::Unsupported)
+    }
+
+    /// 编号小于 `before`（见 [`merge_point`](Self::merge_point)）的那些里还有没有删掉了的内容。判断旧内容
+    /// 去掉了没有只能凭它，不能凭 [`Stat`] 里给人看的数：那些数不算合并不了的。弄不清的一律说可能有。
+    fn residue(&self, _before: u64) -> Residue {
+        Residue::Possible
     }
 
     /// 不接着合并了：扔掉做到一半的，它占着的空间还回来。没有在合并时什么也不做。

@@ -8,7 +8,9 @@
 //! - `1`：可能有。每次要删这样的文件之前记下，所以不会漏。
 //! - `2`：副本都换过了、旧的都删掉了，正在做一遍彻底的合并。期间又有旧的要删就回到 `1`。
 //!
-//! 只有从 `2` 开始、全部做完、期间没有变过，才回到 `0`；中断、重启、换了盘之后从头再做一遍。
+//! 只有从 `2` 开始、全部做完、期间没有变过，而且驱动明说没有了（[`ObjectStore::residue`]），才回到 `0`；
+//! 中断、重启、重新接入之后从头再做一遍。另外只有从来没有放过东西的存储位置换密钥时直接是 `0`
+//! （[`clear_if_never_used`]）。显示用的“还占着多少”不能用来判断：它不算合并不了的。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,9 +21,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::cache::eviction_margin;
 use super::{DataError, DataLayer, rewrite};
 use crate::keys::{KeyId, write_key};
+use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo};
 use crate::reserve::size_text;
-use crate::storage::{LocationId, MergeBlocked, MergeUrgency, ObjectStore, Stat, StorageError};
+use crate::storage::{
+    LocationId, MergeBlocked, MergeUrgency, ObjectStore, Residue, Stat, StorageError,
+};
 
 /// 每一步最多抄多少：机械硬盘上也只要一两百毫秒，暂停、取消、下线都等得起。
 const STEP: u64 = 8 << 20;
@@ -398,7 +403,6 @@ impl DataLayer {
             };
             let took = began.elapsed();
             let (calls, in_flight) = store.activity();
-            drop(store);
             seen = Some(calls);
             at.copied += step.copied;
             at.freed += step.freed;
@@ -412,8 +416,14 @@ impl DataLayer {
                 return Ok(Ended::Blocked(b));
             }
             if step.done {
+                // 做完了不等于没有了：要驱动明说。
                 if old {
-                    self.end_old_content_pass(loc)?;
+                    match urgency {
+                        MergeUrgency::Before(p) if store.residue(p) != Residue::Possible => {
+                            self.end_old_content_pass(loc)?;
+                        }
+                        _ => return Ok(Ended::Failed("可能还有旧内容没有去掉".into())),
+                    }
                 }
                 return Ok(Ended::Done);
             }
@@ -431,6 +441,7 @@ impl DataLayer {
                     How::LowSpace => GIVE_WAY_LOW_SPACE,
                     _ => GIVE_WAY,
                 };
+                drop(store);
                 let until = Instant::now() + (took * times).min(LONGEST_WAIT);
                 loop {
                     let left = until.saturating_duration_since(Instant::now());
@@ -551,16 +562,17 @@ impl DataLayer {
         })
     }
 
-    /// 做完了，期间没有新的旧内容：没有了。
+    /// 做完了，驱动说没有了，期间也没有新的旧内容：没有了。
     fn end_old_content_pass(&self, loc: LocationId) -> Result<(), DataError> {
         self.meta.with(|c| {
             let tx = c.transaction()?;
-            if nothing_old_coming(&tx, loc)? {
-                tx.execute(
-                    "UPDATE location SET old_content=0, old_bytes=NULL
-                     WHERE location_id=?1 AND old_content=2",
-                    [loc.0.as_slice()],
-                )?;
+            let same: bool = tx.query_row(
+                "SELECT COALESCE((SELECT old_content=2 FROM location WHERE location_id=?1), 0)",
+                [loc.0.as_slice()],
+                |r| r.get(0),
+            )?;
+            if same && nothing_old_coming(&tx, loc)? {
+                clear_old_content(&tx, loc)?;
                 tx.commit()?;
             }
             Ok(())
@@ -622,6 +634,45 @@ fn nothing_old_coming(c: &Connection, loc: LocationId) -> Result<bool, DataError
         params![loc.0.as_slice(), key.0.as_slice()],
         |r| r.get::<_, bool>(0),
     )?)
+}
+
+/// 去掉记号。只有两处调用，都先要驱动明说没有了（[`ObjectStore::residue`]）：做完了一遍的，和从来没有放过
+/// 东西的。
+fn clear_old_content(c: &Connection, loc: LocationId) -> Result<(), DataError> {
+    c.execute(
+        "UPDATE location SET old_content=0, old_bytes=NULL WHERE location_id=?1",
+        [loc.0.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// 刚换了密钥的 `loc` 从来没有放过东西：没有旧内容，不用等合并一遍。驱动说里面什么也没有，问它之前和之后
+/// 元数据库也都没有记着什么才算；换了之后写的用新的密钥，不是旧内容。
+pub(crate) fn clear_if_never_used(
+    meta: &Meta,
+    loc: LocationId,
+    store: &dyn ObjectStore,
+) -> Result<(), DataError> {
+    let unused = |c: &Connection| -> Result<bool, DataError> {
+        let files = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM replica WHERE location_id=?1)
+                 OR EXISTS (SELECT 1 FROM reclaim_queue WHERE location_id=?1)",
+            [loc.0.as_slice()],
+            |r| r.get::<_, bool>(0),
+        )?;
+        Ok(!files && !crate::unchecked::unread(c, loc)?)
+    };
+    if !store.merges() || !meta.with(|c| unused(c))? || store.residue(u64::MAX) != Residue::Empty {
+        return Ok(());
+    }
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        if unused(&tx)? {
+            clear_old_content(&tx, loc)?;
+            tx.commit()?;
+        }
+        Ok(())
+    })
 }
 
 /// 删掉了、可能还留在盘上的旧内容：没有加密的，或者用可能泄露了的密钥加密的。

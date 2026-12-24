@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use super::super::root::{Layout, LinkMode, Root, probe_writable};
+use super::super::root::{Layout, LinkMode, Root, SEGMENT_TEMP, probe_writable};
 use super::super::{
     Capabilities, Config, Driver, DriverInfo, Limits, LocationId, MergeStep, MergeUrgency,
-    ObjectId, ObjectStore, Stat, StorageError, sys,
+    ObjectId, ObjectStore, Residue, Stat, StorageError, sys,
 };
 use super::files::{Disk, Files, SEGMENT};
 use super::format::SegmentId;
@@ -370,6 +370,14 @@ impl ObjectStore for SegmentStore {
 
     fn merge_point(&self) -> Result<u64, StorageError> {
         Ok(self.engine()?.merge_point())
+    }
+
+    fn residue(&self, before: u64) -> Residue {
+        let clean = || self.shared.root.clean_temp(SEGMENT_TEMP);
+        match self.writing() {
+            Ok(e) => e.residue(before, clean),
+            Err(_) => Residue::Possible,
+        }
     }
 
     fn abandon_merge(&self) {

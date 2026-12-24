@@ -327,6 +327,25 @@ impl Root {
         }
     }
 
+    /// 清掉以 `what` 起名的临时文件，返回是不是确实一个也没有了。只在这时没有别人在写这种的时候调用。
+    pub fn clean_temp(&self, what: &str) -> bool {
+        let dir = self.path.join("incoming");
+        let ours = |name: &std::ffi::OsStr| {
+            let name = name.to_str().filter(|n| is_temp_name(n));
+            name.is_some_and(|n| n.starts_with(what))
+        };
+        let clean = || -> io::Result<()> {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if ours(&entry.file_name()) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            Ok(())
+        };
+        clean().map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |()| true)
+    }
+
     fn marker(&self) -> PathBuf {
         self.path.join(".location")
     }

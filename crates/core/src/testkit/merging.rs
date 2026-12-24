@@ -18,7 +18,8 @@ use crate::placement::{
     Selector,
 };
 use crate::storage::{
-    Config, Driver as _, LocationId, ObjectId, ObjectStore, TunedDriver, Tuning, builtin_drivers,
+    Config, Driver as _, LocationId, MergeUrgency, ObjectId, ObjectStore, TunedDriver, Tuning,
+    builtin_drivers,
 };
 
 const SEGMENTS: &str = "local-segments";
@@ -502,6 +503,78 @@ fn a_segment_that_cannot_be_merged_keeps_the_warning() {
     assert_eq!(state(&w), Some(told(&w)));
     w.merge_due();
     assert_eq!(state(&w), Some(told(&w)));
+    w.assert_reads(&all);
+}
+
+/// 启用加密之前就都删掉了的，也可能在合并不了的段文件里：显示的“还占着多少”是 0，不说明没有。
+#[test]
+fn what_was_deleted_from_a_damaged_segment_before_encrypting_is_told() {
+    for whole in [false, true] {
+        let mut w = world(1);
+        w.master();
+        w.add_with("s", SEGMENTS, false);
+        let gone: Vec<_> = (0..3).map(|i| w.write(i, 9000)).collect();
+        w.stop();
+        let last = files(&w.location_dir("s").join("segment"));
+        let last = last.iter().rfind(|f| f.extension().is_some()).unwrap();
+        let mut bytes = std::fs::read(last).unwrap();
+        bytes.extend(std::iter::repeat_n(7u8, 60 << 20));
+        if whole {
+            // 里面的 object 一个也认不出，只剩内容。
+            for at in (0..64 << 10).step_by(64) {
+                if bytes[at..at + 64]
+                    .windows(PLAINTEXT.len())
+                    .all(|x| x != PLAINTEXT)
+                {
+                    bytes[at] ^= 0x55;
+                }
+            }
+        }
+        std::fs::write(last, bytes).unwrap();
+        w.start();
+        gone.iter().for_each(|f| w.remove(f.0));
+        w.reclaim();
+        assert_eq!(w.r().layer.pending_delete_count().unwrap(), 0);
+        encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+        w.rewrite();
+        w.merge_due();
+        w.look();
+        assert!(w.shows_plaintext("s"), "测试没有测到要测的");
+        assert!(w.status("s").old_content.is_some(), "{whole}");
+    }
+}
+
+/// 说“没有旧内容了”只凭驱动明说的，不凭完成了一遍合并、也不凭显示用的数：做到一半的临时文件删不掉时也算有。
+#[test]
+fn a_half_merged_file_that_cannot_be_removed_keeps_the_warning() {
+    let mut w = world(1);
+    w.master();
+    let loc = w.add_with("s", SEGMENTS, false);
+    let mut all: Vec<_> = (0..40).map(|i| w.write(i, 4000)).collect();
+    for i in (0..10).rev() {
+        w.remove(all.remove(i * 4).0);
+    }
+    w.reclaim();
+    // 做到一半：`incoming/` 里有抄过去的，这时没有加密。
+    let store = w.r().layer.store_of(loc).unwrap();
+    store.merge_step(1, MergeUrgency::All).unwrap();
+    let incoming = w.location_dir("s").join("incoming");
+    let half = files(&incoming).pop().unwrap();
+    std::fs::remove_file(&half).unwrap();
+    std::fs::create_dir(&half).unwrap();
+    std::fs::write(half.join("x"), PLAINTEXT).unwrap();
+    store.abandon_merge();
+    encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+    w.rewrite();
+    w.reclaim();
+    w.merge_due();
+    assert!(w.status("s").old_content.is_some());
+    // 能删掉了，就没有了。
+    std::fs::remove_dir_all(&half).unwrap();
+    w.r().layer.forget_merge_rests();
+    w.merge_due();
+    assert_eq!(w.status("s").old_content, None);
+    assert!(!w.shows_plaintext("s"));
     w.assert_reads(&all);
 }
 

@@ -96,19 +96,14 @@ pub(crate) fn use_new_key(
         file::bring_up_to_date(meta, loc, store, Some(id))?;
         #[cfg(test)]
         step(meta, 2);
-        // 刚添加的什么也没有放过。
-        let was_used = store.merges() && {
-            let nothing_deleted = store.stat().is_ok_and(|s| s.reclaimable == Some(0));
-            !nothing_deleted || meta.with(|c| holds_files(c, loc))?
-        };
         let n = meta.with(|c| {
             let tx = c.transaction()?;
             let n = tx.execute(
                 "UPDATE location SET key_id=?2, settled_key=NULL WHERE location_id=?1",
                 params![loc.0.as_slice(), id.0.as_slice()],
             )?;
-            // 换之前删掉了的，内容可能还在。
-            if n > 0 && was_used {
+            // 换之前删掉了的，内容可能还在：先都算有，证明了没有才去掉。
+            if n > 0 {
                 crate::data::merge::suspect_old_content(&tx, loc)?;
             }
             tx.commit()?;
@@ -117,6 +112,8 @@ pub(crate) fn use_new_key(
         if n == 0 {
             return Err(KeyError::Other("这个存储位置刚被移除".into()));
         }
+        // 刚添加的什么也没有放过。
+        crate::data::merge::clear_if_never_used(meta, loc, store)?;
         Ok(id)
     })();
     // 没有写成：上面确实没有多出文件，这把密钥就没有放到别处过，去掉它。说不准的留着。
@@ -129,16 +126,6 @@ pub(crate) fn use_new_key(
         meta.forget_data_key(id);
     }
     stored
-}
-
-/// 元数据库记着这里有文件，或者有文件等着删。
-fn holds_files(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
-    Ok(c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM replica WHERE location_id=?1)
-             OR EXISTS (SELECT 1 FROM reclaim_queue WHERE location_id=?1)",
-        [loc.0.as_slice()],
-        |r| r.get(0),
-    )?)
 }
 
 /// 启用加密（已经启用的什么也不做），返回写入用的密钥。之后新写的都加密；已有的由“重写副本”换。

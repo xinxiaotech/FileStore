@@ -82,6 +82,18 @@ pub struct MergeSpace {
     pub keep_free: u64,
 }
 
+/// 盘上还有没有删掉了的内容（[`super::ObjectStore::residue`]）。查过、都清楚才说没有。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Residue {
+    /// 一个 object 的内容也没有，删掉的、在用的都没有。
+    Empty,
+    /// 没有删掉了的。
+    None,
+    /// 可能有：有删掉了还没有合并的，有读不懂的，或者说不出来。
+    #[default]
+    Possible,
+}
+
 /// 合并到什么程度。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeUrgency {
