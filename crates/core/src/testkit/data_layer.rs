@@ -1234,3 +1234,34 @@ mod backpressure {
         assert_eq!(layer.dirty_bytes(), 0);
     }
 }
+
+/// 提交到一半崩溃：事务里已经做了的（这里是去掉副本记录）全部退回，内容还读得到，别的读写和回收照常，不会
+/// 照着没有提交的去删文件。
+#[test]
+fn a_panic_inside_a_commit_rolls_back_and_nothing_acts_on_it() {
+    let m = super::multi_location::Multi::new(2, super::multi_location::copies(2));
+    let (a, b) = (m.layer.create().unwrap(), m.layer.create().unwrap());
+    m.layer.write_at(a, 0, b"abcdef").unwrap();
+    m.flush(a).unwrap();
+    let before = m.replicas();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.layer.flush_with(
+            a,
+            Some(&|tx| {
+                tx.execute_batch("DELETE FROM slice; DELETE FROM replica; DELETE FROM object")?;
+                panic!("测试")
+            }),
+        )
+    }));
+    assert!(died.is_err());
+    assert_eq!(m.replicas(), before);
+    m.layer.write_at(b, 0, b"ghijkl").unwrap();
+    m.flush(b).unwrap();
+    m.reclaim_everything();
+    m.layer.reconcile().unwrap();
+    for (id, want) in [(a, b"abcdef"), (b, b"ghijkl")] {
+        assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), want);
+    }
+    assert_eq!(m.replicas().len(), 2);
+    m.check_consistent().unwrap();
+}

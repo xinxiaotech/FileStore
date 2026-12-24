@@ -27,12 +27,13 @@ impl TagPolicy {
     /// 当前的整套设置。
     fn config(&self, c: &Connection) -> Result<Arc<PolicyConfig>, DataError> {
         let version = policy_store::version(c)?;
-        let mut cached = self.cached.lock().unwrap();
-        match &*cached {
-            Some((v, config)) if *v == version => Ok(config.clone()),
+        // 读的时候不拿着这把锁。
+        let cached = self.cached.lock().unwrap().clone();
+        match cached {
+            Some((v, config)) if v == version => Ok(config),
             _ => {
                 let config = Arc::new(policy_store::load_config(c)?);
-                *cached = Some((version, config.clone()));
+                *self.cached.lock().unwrap() = Some((version, config.clone()));
                 Ok(config)
             }
         }

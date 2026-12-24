@@ -24,7 +24,7 @@ pub mod speed;
 pub mod storage;
 pub mod tasks;
 pub mod unchecked;
-mod util;
+pub mod util;
 
 #[cfg(test)]
 mod testkit;

@@ -45,6 +45,7 @@ use filestore_core::placement::{DesiredState, LocationNames, Locations, Observed
 use filestore_core::reserve::Reserve;
 use filestore_core::storage::Config;
 use filestore_core::storage::external::Registry;
+use filestore_core::util::caught;
 
 use http::{Request, Response};
 
@@ -111,7 +112,12 @@ impl Drop for Server {
 
 pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
     let handler = svc.clone();
-    let server = spawn(addr, Arc::new(move |req| handle(&handler, req)))?;
+    let events = svc.events.clone();
+    let server = spawn(
+        addr,
+        Arc::new(move |req| handle(&handler, req)),
+        Arc::new(move |line| events.push_crash(line)),
+    )?;
     let _ = svc.listen.set(server.addr.to_string());
     Ok(server)
 }
@@ -160,6 +166,7 @@ pub fn serve_setup(addr: &str, db_path: String, create: CreateFn) -> std::io::Re
     spawn(
         addr,
         Arc::new(move |req| handle_setup(&create, &db_path, can_choose, req)),
+        Arc::new(|_| {}),
     )
 }
 
@@ -220,9 +227,11 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
     }
 }
 
+/// 处理一个请求时崩溃了，只这个请求失败：回答 500（响应还没开始发时），并用 `crashed` 告诉用户。
 fn spawn(
     addr: &str,
     handler: Arc<dyn Fn(Request) -> Response + Send + Sync>,
+    crashed: Arc<dyn Fn(String) + Send + Sync>,
 ) -> std::io::Result<Server> {
     let listener = TcpListener::bind(addr)?;
     let addr = listener.local_addr()?;
@@ -239,13 +248,21 @@ fn spawn(
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false).ok();
-                    let handler = handler.clone();
+                    let (handler, crashed) = (handler.clone(), crashed.clone());
                     std::thread::spawn(move || {
+                        let crashed = |why| {
+                            let line = format!("处理网页请求时遇到程序错误：{why}");
+                            crashed(line.clone());
+                            Response::error(500, &line)
+                        };
                         let resp = match http::read_request(&stream) {
-                            Ok(req) => handler(req),
+                            Ok(req) => caught(|| handler(req)).unwrap_or_else(crashed),
                             Err(code) => Response::error(code, "bad request"),
                         };
-                        http::write_response(&stream, resp);
+                        // 发到一半崩溃的，连接就这样断开，对方收到的比说好的短。
+                        if let Err(why) = caught(|| http::write_response(&stream, resp)) {
+                            crashed(why);
+                        }
                         // 请求体没读完就关连接，系统会发 RST，客户端可能读不到响应：
                         // 先关写端，再把对方还在发的内容有限地读掉。
                         let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -1375,4 +1392,40 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         ]));
     }
     Ok(json::array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 一个请求崩溃了：它得到 500，用户被告知，之后的请求照常。
+    #[test]
+    fn a_request_that_panics_is_answered_reported_and_does_not_stop_the_server() {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let log = said.clone();
+        let server = spawn(
+            "127.0.0.1:0",
+            Arc::new(|req| {
+                assert!(req.path != "/bad", "测试");
+                Response::json(200, "{}".into())
+            }),
+            Arc::new(move |line| log.lock().unwrap().push(line)),
+        )
+        .unwrap();
+        let get = |path: &str| {
+            let mut c = std::net::TcpStream::connect(server.addr).unwrap();
+            write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            c.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let bad = get("/bad");
+        assert!(
+            bad.starts_with("HTTP/1.1 500") && bad.contains("程序错误：测试"),
+            "{bad}"
+        );
+        assert!(get("/ok").starts_with("HTTP/1.1 200"));
+        assert_eq!(*said.lock().unwrap(), ["处理网页请求时遇到程序错误：测试"]);
+    }
 }

@@ -73,6 +73,15 @@ impl Events {
         }
     }
 
+    /// 程序错误这类可能一直重复的（页面隔几秒取一次数据）：一小时内记过同样的就不再记。
+    pub fn push_crash(&self, text: String) {
+        let since = crate::tasks::now_ms().saturating_sub(3_600_000);
+        let said = |e: &Event| e.at_ms >= since && e.text == text;
+        if !self.list().iter().any(said) {
+            self.push(text);
+        }
+    }
+
     /// 留着的事件，旧的在前。
     pub fn list(&self) -> Vec<Event> {
         let list = self.list.lock().unwrap_or_else(|e| e.into_inner());

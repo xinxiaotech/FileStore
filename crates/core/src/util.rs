@@ -23,6 +23,16 @@ pub(crate) fn parse_hex16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// 做 `f`；中途崩溃（panic）时返回它说的话，这个线程接着用。`f` 改到一半的东西由调用方负责：不能再用，
+/// 或者崩溃了也是完整的。
+pub fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
+        let text = e.downcast_ref::<&str>().map(|s| s.to_string());
+        text.or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "没有说明".into())
+    })
+}
+
 /// 系统时钟现在的时间（毫秒）。
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()

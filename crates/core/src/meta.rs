@@ -592,13 +592,18 @@ impl Meta {
         Ok(())
     }
 
-    /// 在连接上执行一段操作。需要事务的由调用方自己开。
+    /// 拿着连接的操作崩溃过也接着用：没有提交的事务在丢掉时已经退回，不在事务里的一次只改一条，所以
+    /// 库里没有做了一半的。
+    fn conn(&self) -> MutexGuard<'_, Option<Connection>> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 在连接上执行一段操作。需要事务的由调用方自己开；不止一条改动的都要放在事务里。
     pub fn with<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        let mut conn: MutexGuard<'_, Option<Connection>> = self.conn.lock().unwrap();
-        match conn.as_mut() {
+        match self.conn().as_mut() {
             Some(c) => f(c),
             None => Err(stopped()),
         }
@@ -642,7 +647,7 @@ impl Meta {
             drop(self.readers.changed.wait_timeout_while(open, limit, left));
         }
         let detached = self.detached();
-        let Some(conn) = self.conn.lock().unwrap().take() else {
+        let Some(conn) = self.conn().take() else {
             return Ok(());
         };
         // 还有别的连接（卡住的快照）时，关闭这个连接不会写回：先写回一次。
@@ -986,5 +991,47 @@ mod tests {
             .with(|c| Ok(c.query_row("SELECT value FROM param WHERE key='n'", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(n, "2");
+    }
+
+    /// 事务做到一半崩溃：没有提交的一点不留，之后照常读写、关闭。
+    #[test]
+    fn a_panic_halfway_through_a_transaction_leaves_nothing_and_does_not_stop_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Meta::open(&dir.path().join("fs.db")).unwrap();
+        let count = |c: &Connection| -> Result<i64, DataError> {
+            Ok(c.query_row("SELECT COUNT(*) FROM param", [], |r| r.get(0))?)
+        };
+        let add = "INSERT INTO param(key, value) VALUES(?1, '1')";
+        m.with(|c| Ok(c.execute(add, ["a"])?)).unwrap();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.with(|c| -> Result<(), DataError> {
+                let tx = c.transaction()?;
+                tx.execute(add, ["b"])?;
+                tx.execute("DELETE FROM param WHERE key='a'", [])?;
+                // 查询读到一半，语句还开着。
+                let mut st = tx.prepare_cached("SELECT key FROM param")?;
+                let mut rows = st.query([])?;
+                rows.next()?;
+                panic!("测试");
+            })
+        }));
+        assert!(died.is_err());
+        let keys = |c: &mut Connection| {
+            let sql = "SELECT group_concat(key) FROM param";
+            Ok(c.query_row(sql, [], |r| r.get::<_, String>(0))?)
+        };
+        assert_eq!(m.with(keys).unwrap(), "a");
+        // 能再开事务：上一个没有留着。
+        m.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute(add, ["c"])?;
+            Ok(tx.commit()?)
+        })
+        .unwrap();
+        assert_eq!(
+            (m.with(|c| count(c)).unwrap(), m.read(count).unwrap()),
+            (2, 2)
+        );
+        m.close().unwrap();
     }
 }
