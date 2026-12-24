@@ -192,36 +192,46 @@ impl Daemon {
     }
 
     /// 停止。有文件的数据没能写到存储位置上时返回错误，说明是哪些。
+    ///
+    /// 之前有操作中途崩溃过、或者这里的某一步崩溃了，后面的每一步照样做（见 [`step`]）。
     pub(crate) fn stop(mut self) -> Result<(), Failure> {
-        self.begin_stop();
-        save_all(&self.fs, &self.live);
-        self.listener.stop();
-        for f in self.mounts.unmount_all() {
+        step("叫停后台任务", || self.begin_stop());
+        step("写出数据", || save_all(&self.fs, &self.live));
+        step("关闭命令行接口", || self.listener.stop());
+        for f in step("卸载", || self.mounts.unmount_all()).unwrap_or_default() {
             eprintln!("没能卸载 {f}");
         }
         if let Some(w) = self.web.take() {
-            w.stop();
+            step("关闭网页接口", || w.stop());
         }
         // 上面的停下之前可能又写进了数据。
-        save_all(&self.fs, &self.live);
+        step("写出数据", || save_all(&self.fs, &self.live));
         // 回报之后还在写的副本也等它们写完：盘慢没有时限，只剩离线的存储位置里的才不等。
-        self.layer.wait_background_writes_or_lost();
+        step("等副本写完", || {
+            self.layer.wait_background_writes_or_lost()
+        });
         self.stopped.store(true, Ordering::SeqCst);
         // 停止期间从网页手动开始的任务也要求停下。
-        self.tasks.cancel_all();
-        if !self.maintainer.stop() {
+        step("叫停后台任务", || self.tasks.cancel_all());
+        if step("停止后台维护", || self.maintainer.stop()) == Some(false) {
             eprintln!(
                 "后台维护 10 秒内没有停下（多半是有存储位置没有回应），不再等它；没做完的下次启动后再做"
             );
         }
         // 手动开始的任务在自己的线程里：等它们停下、记下结果。等不到的，下次启动时记成被中断。
-        if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
+        let limit = std::time::Duration::from_secs(10);
+        if step("等后台任务停下", || self.tasks.wait_idle(limit)) == Some(false) {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
         }
         // 停下的任务（整理）可能也留下了还在写的副本。
-        let left = self.layer.wait_background_writes_or_lost();
-        let lost = lost_text(&self.fs.unsaved_files());
-        if !left.is_empty() {
+        let left = step("等副本写完", || {
+            self.layer.wait_background_writes_or_lost()
+        });
+        let lost = step("查看有没有没写下的数据", || {
+            lost_text(&self.fs.unsaved_files())
+        })
+        .unwrap_or_else(|| Some("不知道有没有数据没能写到存储位置上：查看时出错了".into()));
+        if let Some(left) = left.filter(|l| !l.is_empty()) {
             eprintln!("{}", unfinished_text(&self.meta, &left, lost.is_none()));
         }
         // 数据层和元数据库都还有别处拿着（上面不释放的、没停下的后台任务），不会因为丢掉引用而收尾：
@@ -260,6 +270,13 @@ fn within<T: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(f()));
     rx.recv_timeout(limit).ok()
+}
+
+/// 停止的一步。它中途崩溃也只说一声，后面的照样要做：没写下的数据、还挂着的挂载，不能因为别处的错误就不管。
+fn step<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    filestore_core::util::caught(f)
+        .inspect_err(|why| eprintln!("停止时{what}中途崩溃（{why}），接着做后面的"))
+        .ok()
 }
 
 /// 停止的最后一步：把只记在内存里的写进元数据库，清掉取快照的临时文件（取快照的任务可能卡着没停下），
@@ -994,6 +1011,38 @@ mod tests {
         assert_eq!((count(&db, "replica"), count(&db, "gc_queue")), (2, 0));
         assert_eq!(count(&db, "replica WHERE verified_at NOT NULL"), 1);
         assert!(!temp.exists() && !remote::endpoint_path(&db).exists());
+    }
+
+    /// 有操作中途崩溃过、留下坏掉的锁：停止时照样写下数据、卸载、关闭元数据库，做完每一步。
+    #[test]
+    fn a_stop_after_a_crash_still_does_every_step() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _mem) = daemon(dir.path());
+        let [a, b] = [0, 1].map(|_| {
+            let id = d.layer.create().unwrap();
+            d.layer.write_at(id, 0, b"hello").unwrap();
+            id
+        });
+        let hook: &filestore_core::data::CommitHook = &|_| panic!("测试：崩溃");
+        let crashed = catch_unwind(AssertUnwindSafe(|| d.layer.flush_with(a, Some(hook))));
+        assert!(crashed.is_err());
+        d.mounts.crash_while_listing();
+        assert_eq!(d.layer.unsaved().len(), 2);
+        assert_eq!(d.stop(), Ok(()));
+        let db = dir.path().join("fs.db");
+        for id in [a, b] {
+            let slices = format!("slice WHERE hex(blob_id)=upper('{id}')");
+            assert_eq!(count(&db, &slices), 1);
+        }
+        assert!(!remote::endpoint_path(&db).exists());
+        assert!(!dir.path().join("fs.db-wal").exists());
+    }
+
+    #[test]
+    fn a_step_of_stopping_that_crashes_is_only_told() {
+        assert_eq!(step("测试", || 1), Some(1));
+        assert_eq!(step("测试", || -> i32 { panic!("测试：崩溃") }), None);
     }
 
     #[test]

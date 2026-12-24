@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use filestore_core::naming::path::resolve;
 use filestore_core::naming::{Ctx, Fs, Kind};
+use filestore_core::util::{caught, even_if_poisoned};
 
 use crate::local_config::{AutoMount, AutoMounts};
 
@@ -587,7 +588,7 @@ impl Mounts {
     /// 没了留下断开的挂载点。不拿列表的锁（可能正有人拿着它卡在写数据里），不等会话结束，不写出
     /// 数据；各在各的线程里做，一共最多等 `limit`。里面还挂着别的文件系统的不撤。返回没撤掉的说明。
     pub fn detach_all(&self, limit: Duration) -> Vec<String> {
-        let all = self.detachers.lock().unwrap().clone();
+        let all = even_if_poisoned(&self.detachers).clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut left: Vec<PathBuf> = Vec::new();
         let siblings: Vec<_> = all.iter().map(|(_, d)| d.clone()).collect();
@@ -613,17 +614,19 @@ impl Mounts {
 
     /// 退出前卸载全部；忙的卸不掉，返回它们的说明。本机配置里的记录不动，下次启动时照样自动挂载。
     pub fn unmount_all(&self) -> Vec<String> {
-        let mut list = self.list.lock().unwrap();
+        let mut list = even_if_poisoned(&self.list);
         Self::refresh(&mut list);
         let mut failed = Vec::new();
         let siblings: Vec<_> = {
-            let all = self.detachers.lock().unwrap();
+            let all = even_if_poisoned(&self.detachers);
             all.iter().map(|(_, d)| d.clone()).collect()
         };
         // 自己的挂载可能一个挂在另一个里面：先卸里面的。
         list.sort_by_key(|e| std::cmp::Reverse(e.record.mountpoint.components().count()));
         for mut e in list.drain(..) {
-            if let Err(err) = Self::take_down(&e.record.mountpoint, &mut e.handle) {
+            // 卸载一个时崩溃，别的照样要卸。
+            let done = caught(|| Self::take_down(&e.record.mountpoint, &mut e.handle));
+            if let Err(err) = done.unwrap_or_else(Err) {
                 // 正被使用：先让它从目录树上消失，免得进程没了留下断开的挂载点。
                 let gone = e
                     .handle
@@ -639,6 +642,18 @@ impl Mounts {
             }
         }
         failed
+    }
+}
+
+#[cfg(test)]
+impl Mounts {
+    /// 拿着列表的锁时崩溃：锁坏了。
+    pub(crate) fn crash_while_listing(&self) {
+        let _ = filestore_core::util::caught(|| {
+            let _list = self.list.lock().unwrap();
+            panic!("测试：崩溃");
+        });
+        assert!(self.list.is_poisoned());
     }
 }
 
