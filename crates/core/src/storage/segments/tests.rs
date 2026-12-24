@@ -1023,6 +1023,30 @@ fn a_merged_file_stays_while_its_source_cannot_be_removed() {
     assert!(checked > 0);
 }
 
+/// 刚写进去的，要求从设备上读时每次都先从缓存里去掉。
+#[test]
+fn what_was_just_written_is_read_back_from_the_device() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    let mut all = Vec::new();
+    for n in [3, 4, 5, 6] {
+        fill(&e, [n]);
+        let (_, at) = place(&e, n);
+        let before = sim.skips().len();
+        assert_eq!(e.get(oid(n), true).unwrap(), content(n));
+        let skips = sim.skips();
+        assert!(skips.len() > before, "{n}");
+        assert!(skips[before].0 <= at.start && skips[before].1 >= at.end);
+        all.push(n);
+    }
+    // 接着读已经去掉的，不再去掉一次。
+    let before = sim.skips().len();
+    for n in all {
+        e.get(oid(n), true).unwrap();
+    }
+    assert_eq!(sim.skips().len(), before + 1);
+}
+
 /// 记录的开头坏了，内容是好的：照样给出，上层核对得过就能用。内容坏了的也给出，让上层认出这份坏了。
 #[test]
 fn a_damaged_head_is_not_a_temporary_error() {

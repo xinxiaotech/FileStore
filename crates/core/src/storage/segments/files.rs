@@ -34,7 +34,7 @@ pub trait SegmentFile: Send + Sync {
     fn write_at(&self, buf: &[u8], at: u64) -> io::Result<usize>;
     fn sync(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
-    /// 之后读这一段来自设备，不是系统的缓存。做不到时返回假。
+    /// 从这个打开的文件读这一段来自设备，不是系统的缓存。返回真时，不管从哪个打开的文件读都是。
     fn skip_cache(&self, _at: u64, _len: u64) -> bool {
         false
     }

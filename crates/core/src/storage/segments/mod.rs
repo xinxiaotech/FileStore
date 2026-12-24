@@ -155,7 +155,7 @@ impl Engine {
         let mut missing = String::new();
         // 查到之后、打开之前，合并可能把它搬走了：再查一次。
         for _ in 0..5 {
-            let (place, name) = {
+            let (place, name, synced) = {
                 let s = self.lock();
                 let Some(p) = s.index.objects.get(&id) else {
                     return Err(match s.index.doubt() {
@@ -166,7 +166,7 @@ impl Engine {
                     });
                 };
                 let segment = &s.index.segments[&p.slot];
-                (*p, segment.path())
+                (*p, segment.path(), segment.len)
             };
             let file = match self.files.open(&name, false) {
                 Ok(f) => f,
@@ -179,7 +179,7 @@ impl Engine {
             let at = u64::from(place.at) * UNIT;
             let mut data = vec![0; UNIT as usize + place.len as usize];
             if from_device {
-                self.skip_cache(&*file, place.slot, at, at + data.len() as u64);
+                self.skip_cache(&*file, place.slot, at, at + data.len() as u64, synced);
             }
             let bad = |why: String| StorageError::Transient(format!("{name} 第 {at} 字节处{why}"));
             let read = read_up_to(&*file, &mut data, at).map_err(|e| match classify(&e) {
@@ -195,7 +195,9 @@ impl Engine {
 
     /// 之后读 `from` 到 `to` 来自设备。一次多去掉一段：接着读后面的时候不再去掉，不然预读进来的都白读，
     /// 机械硬盘每读一个都要等一圈。同一处再读一次时重新去掉。
-    fn skip_cache(&self, file: &dyn SegmentFile, slot: u32, from: u64, to: u64) {
+    ///
+    /// `synced`：文件里到这里为止都落过盘。之后的不能算去掉了：正要写进去的还在缓存里。
+    fn skip_cache(&self, file: &dyn SegmentFile, slot: u32, from: u64, to: u64, synced: u64) {
         const AHEAD: u64 = 8 << 20;
         const LASTS: Duration = Duration::from_secs(30);
         let mut dropped = self.dropped.lock().unwrap();
@@ -209,9 +211,10 @@ impl Engine {
                 d.from = to;
             }
             other => {
-                let end = to.max(from + AHEAD);
-                file.skip_cache(from, end - from);
-                *other = Some(Dropped {
+                let end = to.max((from + AHEAD).min(synced));
+                // 有的系统上只管这一次打开的，下次要重新来。
+                let all = file.skip_cache(from, end - from);
+                *other = all.then(|| Dropped {
                     slot,
                     from: to,
                     to: end,

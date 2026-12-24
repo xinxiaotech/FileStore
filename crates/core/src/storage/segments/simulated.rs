@@ -91,6 +91,8 @@ struct World {
     off: bool,
     fault: Option<(u64, Fault)>,
     capacity: Option<u64>,
+    /// 从缓存里去掉过的，每次从哪里到哪里。
+    skips: Vec<(u64, u64)>,
     /// 每次只写下、读出一部分。
     short: bool,
     random: Random,
@@ -158,6 +160,7 @@ impl Sim {
             off: false,
             fault: None,
             capacity: None,
+            skips: Vec::new(),
             short: false,
             random: Random(seed),
         })))
@@ -176,6 +179,9 @@ impl Sim {
     }
     pub fn syncs(&self) -> u64 {
         self.world().syncs
+    }
+    pub fn skips(&self) -> Vec<(u64, u64)> {
+        self.world().skips.clone()
     }
     pub fn is_off(&self) -> bool {
         self.world().off
@@ -502,6 +508,7 @@ impl SegmentFile for SimFile {
     /// 落盘失败过的，缓存丢掉之后读到的是盘上的。按整页丢，还没有落盘的不丢，和 Linux 上一样。
     fn skip_cache(&self, at: u64, len: u64) -> bool {
         let mut w = self.sim.world();
+        w.skips.push((at, at + len));
         let d = w.files.get_mut(&self.file).unwrap();
         let from = at as usize / PAGE * PAGE;
         let to = (at + len).next_multiple_of(PAGE as u64) as usize;
