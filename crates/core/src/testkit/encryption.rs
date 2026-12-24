@@ -740,9 +740,9 @@ fn once_one_location_is_encrypted_no_location_keeps_a_readable_snapshot() {
         "马上再做一次"
     );
     // b 这次写不进去：旧的留着。
-    let b = w.location_dir("b").join("metadata");
     #[cfg(unix)]
     {
+        let b = w.location_dir("b").join("metadata");
         use std::os::unix::fs::PermissionsExt;
         let mode = |m| std::fs::set_permissions(&b, std::fs::Permissions::from_mode(m)).unwrap();
         mode(0o500);
