@@ -16,6 +16,10 @@
 //! 写得比登记的租约还久时，登记可能已经被回收用掉，而文件这时才写下。所以写成了却没有
 //! 记成副本的，都确认待删除表里有它的登记，没有就补一条，不留下没有记录的文件。
 //!
+//! 提交到一半崩溃（panic）时，object 的写状态的锁是坏的，里面却是完整的：[`Committing`] 收尾时照样标成
+//! 放弃了、清空了写成的副本。所以提交、放弃和写结束时照样拿它：在收尾里再崩溃一次，进程就直接中止了，
+//! 别的数据也没有机会写下。
+//!
 //! 加锁顺序：blob 的 `gate`、`state`，然后 object 的写状态（[`ObjectWrites`]），然后元数据库。
 //! 写线程只用 object 的写状态、元数据库和淘汰记着的判断（`backlog`），并且不同时持有两样。[`Background`] 的锁在最里层，
 //! 持有它时不再拿别的锁。
@@ -34,6 +38,7 @@ use super::writers::Writers;
 use crate::keys::{KeyId, key_at};
 use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectId, StorageError};
+use crate::util::{caught, even_if_poisoned};
 
 /// 要写或写成的一份副本：所在的存储位置、缓存副本的到期时间（持久副本是 `None`），
 /// 以及它是不是放在备用存储位置上的备用副本。
@@ -127,7 +132,7 @@ impl ObjectWrites {
     /// 一份写结束了。按所属刷出的进展决定怎么记（见模块说明）。返回是不是自己记进了副本表。
     fn finished(&self, meta: &Meta, w: Written, result: Result<(), StorageError>) -> bool {
         let late = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = even_if_poisoned(&self.state);
             st.in_flight.retain(|l| *l != w.loc);
             match (st.phase, result) {
                 (Phase::Open, Ok(())) => {
@@ -186,7 +191,7 @@ impl ObjectWrites {
 
     /// 所属的刷出不会提交了。已经提交的不受影响。
     pub(crate) fn abandon(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = even_if_poisoned(&self.state);
         if st.phase == Phase::Open {
             st.phase = Phase::Abandoned;
         }
@@ -203,7 +208,7 @@ pub(crate) struct Committing<'a> {
 impl<'a> Committing<'a> {
     pub(crate) fn begin(writes: impl Iterator<Item = &'a ObjectWrites>) -> Self {
         Self {
-            guards: writes.map(|w| w.state.lock().unwrap()).collect(),
+            guards: writes.map(|w| even_if_poisoned(&w.state)).collect(),
             outcome: Phase::Abandoned,
         }
     }
@@ -448,11 +453,14 @@ impl Drop for Finish {
             .result
             .take()
             .unwrap_or_else(|| Err(StorageError::Transient("写入没有正常结束".into())));
-        if self.writes.finished(&self.meta, self.replica, result) {
-            // 多了一份副本：以前因为不够而不能淘汰的，现在可能能了。
-            self.backlog.lock().unwrap().changed(self.writes.object);
-        }
-        let mut st = self.background.state.lock().unwrap();
+        // 这里崩溃也要走到下面，不然等写线程结束的（停止时）会一直等。
+        let _ = caught(|| {
+            if self.writes.finished(&self.meta, self.replica, result) {
+                // 多了一份副本：以前因为不够而不能淘汰的，现在可能能了。
+                self.backlog.lock().unwrap().changed(self.writes.object);
+            }
+        });
+        let mut st = even_if_poisoned(&self.background.state);
         st.writing.remove(&(self.replica.loc, self.writes.object));
         st.finished += 1;
         drop(st);

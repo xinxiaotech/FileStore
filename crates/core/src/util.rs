@@ -1,5 +1,7 @@
 //! 小工具。
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 pub(crate) const HOUR_MS: u64 = 3600 * 1000;
 pub(crate) const DAY_MS: u64 = 24 * HOUR_MS;
 
@@ -48,6 +50,12 @@ pub fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
         text.or_else(|| e.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "没有说明".into())
     })
+}
+
+/// 拿锁；拿着它的线程中途崩溃过也照样拿。只用在里面的东西那时也是完整的、或者只为写下和报告数据而读的
+/// 地方：别的宁可失败，不从坏掉的状态出发做下去。
+pub fn even_if_poisoned<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 系统时钟现在的时间（毫秒）。
