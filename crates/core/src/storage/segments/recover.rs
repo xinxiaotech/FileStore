@@ -1,18 +1,19 @@
-//! 接入时从段文件重新建起索引：写完的只读开头和末尾的目录记录，没有目录的从头读一遍、核对每条内容。
+//! 接入时从段文件重新建起索引：写完的只读开头和末尾的目录记录；正常停下时没有写目录的，再读目录之后写的
+//! 那一段；没有正常停下的从头读一遍、核对每条内容。
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
 use super::super::root::classify;
-use super::super::{LocationId, StorageError};
+use super::super::{LocationId, ObjectId, StorageError};
 use super::files::{Files, SegmentFile, read_exact, write_all};
 use super::format::{
-    Directory, Entry, FileHead, FileHeadRead, Kind, RecordHead, SegmentId, Source, UNIT, aligned,
+    Directory, End, Entry, FileHead, FileHeadRead, Kind, RecordHead, SegmentId, UNIT, aligned,
     decode_sources, sum16, units,
 };
-use super::index::{Deleted, Gone, Index, Listing, Place, Segment, Unreadable, path};
-use super::writer::Active;
+use super::index::{Deleted, Index, Listing, Segment, Unreadable, path};
+use super::writer::{Active, Covered};
 use super::{Tuning, size};
 
 pub struct Loaded {
@@ -41,13 +42,7 @@ pub struct NewDirectory<'a> {
 impl NewDirectory<'_> {
     /// 在 `at` 写下它和末尾的 64 字节。前面的都已经落盘；写完由调用方落盘。返回新的末尾。
     pub fn write(&self, f: &dyn SegmentFile, at: u64) -> io::Result<u64> {
-        let content = Directory::encode(
-            self.location,
-            self.id,
-            self.continues,
-            self.tail,
-            self.entries,
-        );
+        let content = Directory::encode(self.location, self.id, self.tail, self.entries);
         let head = RecordHead {
             kind: Kind::Directory,
             id: [0; 16],
@@ -58,19 +53,28 @@ impl NewDirectory<'_> {
         };
         write_all(f, &head.encode(&self.id, at), at)?;
         write_all(f, &content, at + UNIT)?;
-        let end = at + head.size();
-        let last = RecordHead::end(&self.id, at, self.settled);
-        write_all(f, &last.encode(&self.id, end), end)?;
-        Ok(end + UNIT)
+        let end = End {
+            directory: Some(at),
+            adjacent: true,
+            continues: self.continues,
+            settled: self.settled,
+        };
+        write_end(f, &self.id, at + head.size(), &end)
     }
 }
 
-/// 从 `at` 开始、正好到文件末尾那 64 字节之前的目录记录。不完好时没有。
+/// 在 `at` 写下末尾的 64 字节，由调用方落盘。返回新的末尾。
+pub fn write_end(f: &dyn SegmentFile, id: &SegmentId, at: u64, end: &End) -> io::Result<u64> {
+    write_all(f, &RecordHead::end(id, end).encode(id, at), at)?;
+    Ok(at + UNIT)
+}
+
+/// 从 `at` 开始的目录记录，和它后面的 64 字节到哪里为止。不完好时没有。
 pub fn read_directory(
     f: &dyn SegmentFile,
     id: &SegmentId,
     at: u64,
-) -> io::Result<Option<Directory>> {
+) -> io::Result<Option<(Directory, u64)>> {
     let len = f.len()?;
     if !at.is_multiple_of(UNIT) || at + 2 * UNIT > len {
         return Ok(None);
@@ -80,7 +84,8 @@ pub fn read_directory(
     let Some(h) = RecordHead::decode(id, at, &head).filter(|h| h.kind == Kind::Directory) else {
         return Ok(None);
     };
-    if at + h.size() + UNIT != len {
+    let after = at + h.size() + UNIT;
+    if after > len {
         return Ok(None);
     }
     let mut content = vec![0; h.value as usize];
@@ -88,7 +93,8 @@ pub fn read_directory(
     if sum16(&content) != h.sum {
         return Ok(None);
     }
-    Ok(Directory::decode(&content).filter(|d| d.segment == *id))
+    let directory = Directory::decode(&content).filter(|d| d.segment == *id);
+    Ok(directory.map(|d| (d, after)))
 }
 
 /// 一段一段地读，读不出来的地方当作 0，记下出过错。
@@ -176,14 +182,18 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// 从头读一遍得出的。
+/// 读一段得出的。
 #[derive(Debug, Default)]
 pub struct Scanned {
     /// 完好的，和落过盘、之后坏了的：坏了的也要说有，读的时候核对得出来。
     pub entries: Vec<Entry>,
+    /// 其中内容坏了的在哪里。
+    pub bad: HashSet<u32>,
+    /// 其中读得出来、说不准在不在盘上的在哪里：缓存里的，落盘又失败了。
+    pub unsure: HashSet<u32>,
     /// 最后一批里没有写完、认得出是谁的。
     pub unfinished: Vec<Entry>,
-    /// 最后一批里没有写完的，从哪里到哪里，一共多少。
+    /// 最后一批里没有写完的，从哪里到哪里。
     pub tail: (u64, u64),
     /// 落过盘的里面有这么多字节认不出是什么。
     pub lost: u64,
@@ -191,45 +201,51 @@ pub struct Scanned {
     pub settled: u64,
 }
 
-/// 从头读段文件 `id`。`merged`：是合并出来的，放进 `segment/` 时整个都已经落盘。
+/// 读哪一段，怎么看。
+struct Part {
+    from: u64,
+    to: u64,
+    /// 已经知道哪里之前的都落过盘。
+    settled: u64,
+    /// 读到的都在盘上。不是时（落盘失败），完好的也可能只在缓存里，断电就没有。最后一批回报过没有，从盘上
+    /// 看不出来，所以也不能说它们没有写成。
+    durable: bool,
+}
+
+/// 从头到尾一条一条地读段文件 `id` 的一段。
 ///
 /// 断电之后，最后一批（写了还没有落盘的）里哪些在、哪些不在说不准。每条记录的开头写着它那一批从哪里
 /// 开始，那之前的都落过盘：之前的不完好是坏了，之后的不完好是没有写完，从来没有回报过成功。
-fn scan(r: &mut Reader, id: &SegmentId, merged: bool) -> Scanned {
-    let mut end = r.len / UNIT * UNIT;
-    // 末尾那 64 字节在，目录记录没读成：目录自己不算丢了什么。
-    let ending = (end > UNIT)
-        .then(|| RecordHead::decode_end(end - UNIT, &r.head(end - UNIT)))
-        .flatten()
-        .filter(|(found, at, _)| found == id && *at < end && end == r.len);
-    let mut settled = if merged { u64::MAX } else { UNIT };
-    if let Some((_, directory, since)) = ending {
-        // 上次接入时补的目录：它也没有把最后一批没写完的当成落过盘的。
-        settled = settled.max(since);
-        end = directory;
-    }
-
+fn scan(r: &mut Reader, id: &SegmentId, part: &Part) -> Scanned {
+    let mut settled = part.settled;
     let mut records = Vec::new();
     let mut gaps: Vec<(u64, u64)> = Vec::new();
-    let mut gap = |from: u64, to: u64| match gaps.last_mut() {
-        Some(last) if last.1 == from => last.1 = to,
-        _ => gaps.push((from, to)),
-    };
+    fn gap(gaps: &mut Vec<(u64, u64)>, from: u64, to: u64) {
+        match gaps.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => gaps.push((from, to)),
+        }
+    }
     let mut listed = Vec::new();
-    let mut at = UNIT;
-    while at + UNIT <= r.len.min(end) {
+    let mut at = part.from;
+    while at + UNIT <= part.to {
         let Some(h) = RecordHead::decode(id, at, &r.head(at)) else {
-            gap(at, at + UNIT);
+            gap(&mut gaps, at, at + UNIT);
             at += UNIT;
             continue;
         };
-        if settled != u64::MAX {
-            settled = settled.max(u64::from(h.since) * UNIT);
-        }
+        settled = settled.max(u64::from(h.since) * UNIT);
         let good = match h.kind {
             Kind::Delete | Kind::End => true,
             _ => at + UNIT + h.content() <= r.len && r.sum(at + UNIT, h.content()) == h.sum,
         };
+        // 目录自己坏了不算丢了什么：后面的 64 字节说得出它从哪里开始。
+        if let Some(end) = h.as_end().filter(|e| e.adjacent)
+            && let Some(directory) = end.directory
+            && let Some(last) = gaps.last_mut().filter(|g| g.1 == at)
+        {
+            last.1 = last.1.min(directory.max(last.0));
+        }
         match Entry::from_head(at, &h) {
             Some(e) => records.push((e, good)),
             None if h.kind == Kind::Directory && good => {
@@ -242,8 +258,8 @@ fn scan(r: &mut Reader, id: &SegmentId, merged: bool) -> Scanned {
         }
         at += h.size();
     }
-    if at < r.len.min(end) {
-        gap(at, r.len.min(end));
+    if at < part.to {
+        gap(&mut gaps, at, part.to);
     }
 
     let mut out = Scanned {
@@ -254,7 +270,7 @@ fn scan(r: &mut Reader, id: &SegmentId, merged: bool) -> Scanned {
     let known: HashSet<u32> = records.iter().map(|(e, _)| e.at).collect();
     let recovered: Vec<_> = listed
         .into_iter()
-        .filter(|e| !known.contains(&e.at))
+        .filter(|e| !known.contains(&e.at) && e.offset() >= part.from)
         .collect();
     let mut loose = |from: u64, to: u64| {
         out.tail.0 = match out.tail.1 {
@@ -266,8 +282,7 @@ fn scan(r: &mut Reader, id: &SegmentId, merged: bool) -> Scanned {
     for (from, to) in gaps {
         if from >= settled {
             loose(from, to);
-        } else if !(merged && from == UNIT) {
-            // 合并出来的，第一条是来源，不是 object。
+        } else {
             let inside = recovered
                 .iter()
                 .filter(|e| (from..to).contains(&e.offset()));
@@ -276,16 +291,31 @@ fn scan(r: &mut Reader, id: &SegmentId, merged: bool) -> Scanned {
         }
     }
     for (e, good) in records {
-        if good || e.offset() < settled {
-            out.entries.push(e);
-        } else {
+        if !good && e.offset() >= settled {
             loose(e.offset(), e.offset() + e.size());
             out.unfinished.push(e);
+            continue;
         }
+        if !good {
+            out.bad.insert(e.at);
+        } else if e.offset() >= settled && !part.durable {
+            out.unsure.insert(e.at);
+        }
+        out.entries.push(e);
     }
     out.entries.extend(recovered);
     out.entries.sort_unstable_by_key(|e| e.at);
     out
+}
+
+/// 完好的结尾：写完了，或者正常停下的。
+#[derive(Clone, Copy)]
+struct Ending {
+    directory: Option<u64>,
+    /// 目录里没有列的，从哪里到哪里。
+    rest: (u64, u64),
+    /// 可以接着往后写：正常停下时写的，而且核对过都在盘上。
+    continues: bool,
 }
 
 /// 看过开头和末尾的一个段文件。
@@ -294,11 +324,13 @@ struct Seen {
     name: String,
     len: u64,
     merged: bool,
-    sources: Option<Vec<Source>>,
-    /// 完好的目录记录从哪里开始。
-    directory: Option<u64>,
-    continues: bool,
+    sources: Option<Vec<SegmentId>>,
+    ending: Option<Ending>,
     error: Option<String>,
+    /// `error` 是设备读不出来，不是内容坏了。
+    doubt: bool,
+    /// 刚才落盘失败过：再落盘一次即使成功也不算数。
+    unsynced: bool,
 }
 
 enum Look {
@@ -309,11 +341,14 @@ enum Look {
     Residue,
 }
 
+/// `synced`：刚落过盘。这时末尾那些从设备上读，核对得过才接着往里写：上次停下时没有来得及落盘、落盘失败
+/// 过的，缓存里的都不作数。
 fn look(
     file: &dyn SegmentFile,
     name: &str,
     named: SegmentId,
     location: LocationId,
+    synced: bool,
 ) -> Result<Look, StorageError> {
     let len = file.len().map_err(|e| classify(&e))?;
     let mut r = Reader::new(file, len);
@@ -342,31 +377,51 @@ fn look(
         FileHeadRead::Bad if len <= UNIT && r.error.is_none() => return Ok(Look::Residue),
         FileHeadRead::Bad => None,
     };
-    let end = (len.is_multiple_of(UNIT) && len >= 3 * UNIT)
-        .then(|| {
-            let mut b = [0; UNIT as usize];
-            read_exact(file, &mut b, len - UNIT).ok()?;
-            RecordHead::decode_end(len - UNIT, &b)
-        })
-        .flatten()
-        .filter(|(id, _, _)| head.is_none_or(|h| h.id == *id));
-    // 开头坏了：编号在目录和文件名里也有；记录开头的校验和连编号一起算，用错了认得出来。
-    let id = head.map(|h| h.id).or(end.map(|e| e.0)).unwrap_or(named);
-    let read = |at| match read_directory(file, &id, at) {
-        Err(e) if fatal(&e) => Err(classify(&e)),
+    let ending = || -> io::Result<Option<(SegmentId, Ending, Option<LocationId>)>> {
+        if !len.is_multiple_of(UNIT) || len < 2 * UNIT {
+            return Ok(None);
+        }
+        let last = len - UNIT;
+        if synced {
+            file.skip_cache(last, UNIT);
+        }
+        let mut b = [0; UNIT as usize];
+        read_exact(file, &mut b, last)?;
+        let found = RecordHead::decode_end(last, &b);
+        let Some((id, end)) = found.filter(|(id, _)| head.is_none_or(|h| h.id == *id)) else {
+            return Ok(None);
+        };
+        let from = end.directory.unwrap_or(UNIT);
+        if from > last {
+            return Ok(None);
+        }
+        if synced {
+            file.skip_cache(from, len - from);
+        }
+        let (rest, listed_in) = match end.directory {
+            None => (UNIT, None),
+            Some(at) => match read_directory(file, &id, at)? {
+                Some((d, after)) => (after, Some(d.location)),
+                None => return Ok(None),
+            },
+        };
+        let ending = Ending {
+            directory: end.directory,
+            rest: (rest, last.max(rest)),
+            continues: end.continues && synced,
+        };
+        Ok(Some((id, ending, listed_in)))
+    };
+    let ending = match ending() {
+        Err(e) if fatal(&e) => return Err(classify(&e)),
         // 别的错：重新从头读时说清楚是哪里。
-        r => Ok(r.ok().flatten().map(|d| (at, d))),
+        r => r.ok().flatten(),
     };
-    let mut directory = match end {
-        Some((_, at, _)) => read(at)?,
-        None => None,
-    };
-    // 要接着往后写的：上次停下时这条目录落盘失败过的话，缓存里的不作数，从设备上再读一次。
-    if let Some((at, _)) = directory.as_ref().filter(|(_, d)| d.continues) {
-        file.skip_cache(*at, len - at);
-        directory = read(*at)?;
-    }
-    if head.is_none() && (directory.as_ref()).is_some_and(|(_, d)| d.location != location) {
+    // 开头坏了：编号在末尾和文件名里也有；记录开头的校验和连编号一起算，用错了认得出来。
+    let id = head.map(|h| h.id);
+    let id = id.or(ending.as_ref().map(|e| e.0)).unwrap_or(named);
+    let listed_in = ending.as_ref().and_then(|e| e.2);
+    if head.is_none() && listed_in.is_some_and(|l| l != location) {
         return Ok(Look::Skip);
     }
     let mut merged = head.is_some_and(|h| h.merged);
@@ -390,19 +445,31 @@ fn look(
         len,
         merged,
         sources,
-        continues: directory.as_ref().is_some_and(|(_, d)| d.continues),
-        directory: directory.map(|(at, _)| at),
+        ending: ending.map(|e| e.1),
+        doubt: r.error.is_some(),
         error: r.error,
+        unsynced: false,
     }))
 }
 
-/// 列表：在文件里的读出来，没有的给出从头读到的。
+/// 列表：全部在文件末尾的目录里时现读，不同时都放在内存里；不是的已经读出来。
 struct Listed {
     seen: Seen,
-    scanned: Option<Scanned>,
+    read: Option<Read>,
 }
 
-/// 建起索引。`write`：可以改动——删掉已经合并过的，给没有目录的补上目录；只是看一眼时什么也不改。
+#[derive(Default)]
+struct Read {
+    entries: Vec<Entry>,
+    bad: HashSet<u32>,
+    unsure: HashSet<u32>,
+    unfinished: Vec<Entry>,
+    tail: u64,
+    /// 完整的列表在文件里的哪里，补上了的话。
+    directory: Option<u64>,
+}
+
+/// 建起索引。`write`：可以改动——给没有目录的补上目录；只是看一眼时什么也不改。
 pub fn load(
     files: &dyn Files,
     location: LocationId,
@@ -415,94 +482,117 @@ pub fn load(
         .filter_map(|n| Some((SegmentId::parse(&n)?, n)))
         .collect();
     names.sort();
-    index.next_number = names.last().map_or(0, |(id, _)| id.number) + 1;
+    let last = names.last().map(|(id, _)| *id);
+    index.next_number = last.map_or(0, |id| id.number) + 1;
 
     let mut seen: Vec<Seen> = Vec::new();
     let mut known: HashMap<SegmentId, String> = HashMap::new();
+    let mut residue = Vec::new();
     for (named, name) in names {
-        let unreadable = |why| Unreadable {
+        let unreadable = |why, doubt| Unreadable {
             name: name.clone(),
             why,
+            doubt,
         };
-        let file = match files.open(&path(&name), false) {
+        // 只有最新的那个会接着写：先落盘，不然缓存里看着在的，说成落过盘就错了。
+        let newest = write && last == Some(named);
+        let file = match files.open(&path(&name), newest) {
             Ok(f) => f,
             Err(e) if fatal(&e) => return Err(classify(&e)),
             Err(e) => {
-                index.unreadable.push(unreadable(format!("打不开：{e}")));
+                let why = format!("打不开：{e}");
+                index.unreadable.push(unreadable(why, true));
                 continue;
             }
         };
-        match look(&*file, &name, named, location)? {
+        let synced = newest && file.sync().is_ok();
+        match look(&*file, &name, named, location, synced)? {
             Look::Skip => {}
-            Look::Residue if write => {
-                let _ = files.remove(&path(&name));
-            }
-            Look::Residue => {}
-            Look::Seen(s) => match known.get(&s.id) {
-                Some(first) => index.unreadable.push(unreadable(format!(
-                    "和 {first} 是同一个段文件的两份，没有用它"
-                ))),
+            Look::Residue => residue.push(name),
+            Look::Seen(mut s) => match known.get(&s.id) {
+                Some(first) => {
+                    let why = format!("和 {first} 是同一个段文件的两份，没有用它");
+                    index.unreadable.push(unreadable(why, false));
+                }
                 None => {
                     known.insert(s.id, name.clone());
+                    s.unsynced = newest && !synced;
                     seen.push(s);
                 }
             },
         }
     }
-
-    remove_merged(files, &mut seen, &mut index, write)?;
+    if write {
+        // 合并来的和它的来源都在：是断在了一半，或者有人拷来的。来源里两边都有的接下来就删，先把留下的落盘。
+        let has = |id: &SegmentId| known.contains_key(id);
+        for s in &seen {
+            if s.sources.iter().flatten().any(has) {
+                let file = files.open(&path(&s.name), true).map_err(io_error)?;
+                file.sync().map_err(io_error)?;
+            }
+        }
+        // 上次进程死在改名、删除和目录落盘之间的话，看到的还只在缓存里：先落盘。不然照新的删了旧的、照
+        // 没有了的丢了删除记录，这时断电就错了。
+        files.sync_dir().map_err(io_error)?;
+        for name in residue {
+            let _ = files.remove(&path(&name));
+        }
+    }
 
     let mut all = Vec::new();
     for s in seen {
-        if s.directory.is_some() {
-            all.push(Listed {
+        match s.ending {
+            Some(e) if e.rest.0 == e.rest.1 => all.push(Listed {
                 seen: s,
-                scanned: None,
-            });
-        } else if let Some(l) = read_through(files, location, tuning, write, s, &mut index)? {
-            all.push(l);
+                read: None,
+            }),
+            Some(e) => all.push(read_rest(files, s, e)?),
+            None => all.extend(read_through(files, location, tuning, write, s, &mut index)?),
         }
     }
     let active = fill(files, tuning, write, all, &mut index)?;
     Ok(Loaded { index, active })
 }
 
-/// 去掉已经合并过的：现有的、完好的段文件写着由它合并来，还在用的都已经抄过去。比那时候长的不算：是
-/// 从别的拷贝来的，后面还写过别的。
-fn remove_merged(
-    files: &dyn Files,
-    seen: &mut Vec<Seen>,
-    index: &mut Index,
-    write: bool,
-) -> Result<(), StorageError> {
-    let mut merged: HashMap<SegmentId, u64> = HashMap::new();
-    for s in seen.iter().filter(|s| s.directory.is_some()) {
-        merged.extend(s.sources.iter().flatten().copied());
-    }
-    let old = |s: &Seen| merged.get(&s.id).is_some_and(|len| s.len <= *len);
-    if write && seen.iter().any(old) {
-        // 上次进程死在改名和落盘之间的话，新的名字还只在缓存里：先落盘，才能删掉旧的。
-        files.sync_dir().map_err(|e| classify(&e))?;
-    }
-    let mut removed = false;
-    for s in seen.extract_if(.., |s| old(s)) {
-        if write && files.remove(&path(&s.name)).is_ok() {
-            removed = true;
-        } else {
-            index.gone.push(Gone {
-                id: s.id,
-                name: s.name,
-                len: s.len,
-            });
-        }
-    }
-    if removed {
-        files.sync_dir().map_err(|e| classify(&e))?;
-    }
-    Ok(())
+fn lost(n: u64) -> String {
+    format!("里面有 {} 坏了，认不出是哪些 object", size(n))
 }
 
-/// 没有完好的目录：从头读一遍，补上目录。整个读不懂时记在 [`Index::unreadable`] 里。
+/// 正常停下时没有写目录：目录里的，加上之后写的那一段。
+fn read_rest(files: &dyn Files, mut seen: Seen, e: Ending) -> Result<Listed, StorageError> {
+    let file = files
+        .open(&path(&seen.name), false)
+        .map_err(|e| classify(&e))?;
+    let mut entries = Vec::new();
+    if let Some(at) = e.directory {
+        entries = reread(&*file, &seen, at)?.entries;
+    }
+    let mut r = Reader::new(&*file, seen.len);
+    let part = Part {
+        from: e.rest.0,
+        to: e.rest.1,
+        settled: e.rest.1,
+        durable: true,
+    };
+    let scanned = scan(&mut r, &seen.id, &part);
+    entries.extend(scanned.entries);
+    if let Some(why) = r.error {
+        (seen.error, seen.doubt) = (seen.error.or(Some(why)), true);
+    } else if scanned.lost > 0 {
+        seen.error = seen.error.or_else(|| Some(lost(scanned.lost)));
+    }
+    let read = Read {
+        entries,
+        bad: scanned.bad,
+        ..Read::default()
+    };
+    Ok(Listed {
+        seen,
+        read: Some(read),
+    })
+}
+
+/// 没有完好的结尾：从头读一遍，补上目录。整个读不懂时记在 [`Index::unreadable`] 里。
 fn read_through(
     files: &dyn Files,
     location: LocationId,
@@ -514,20 +604,39 @@ fn read_through(
     let file = files
         .open(&path(&seen.name), write)
         .map_err(|e| classify(&e))?;
-    // 上一次落盘失败过的话，系统缓存里的不作数。
+    // 上次可能只是进程没了，读到的还在缓存里：先落盘。落盘失败过的，缓存里的不作数，从设备上读。
+    let synced = write && !seen.unsynced && file.sync().is_ok();
     file.skip_cache(0, seen.len);
     let mut r = Reader::new(&*file, seen.len);
-    let scanned = scan(&mut r, &seen.id, seen.merged);
-    seen.error = seen.error.take().or(r.error);
+    let part = Part {
+        from: UNIT,
+        to: seen.len / UNIT * UNIT,
+        // 合并出来的，放进 `segment/` 时整个都已经落盘。
+        settled: if seen.merged { u64::MAX } else { UNIT },
+        durable: synced || !write,
+    };
+    let mut scanned = scan(&mut r, &seen.id, &part);
+    if part.to < seen.len {
+        scanned.tail = match scanned.tail {
+            (0, 0) => (part.to, seen.len),
+            (from, _) => (from, seen.len),
+        };
+    }
+    if seen.merged && seen.sources.is_none() {
+        // 坏了的是来源那一条，不是 object。
+        scanned.lost = scanned.lost.saturating_sub(sources_gap(&mut r, &seen));
+    }
+    if let Some(why) = r.error {
+        (seen.error, seen.doubt) = (seen.error.or(Some(why)), true);
+    }
     let tail = scanned.tail.1 - scanned.tail.0;
-    // 一批没有写完的不会比一批还大；认得出是谁的，它自己可能就很大。
+    // 没有写完的是一批，或者一条目录；认得出是谁的，它自己可能就很大。
     let named: u64 = scanned.unfinished.iter().map(Entry::size).sum();
-    let odd = tail.saturating_sub(named) > 2 * tuning.batch + UNIT;
+    let most = 2 * tuning.batch + UNIT + Directory::size_of(tuning.records);
     if seen.error.is_none() {
         if scanned.lost > 0 {
-            let lost = size(scanned.lost);
-            seen.error = Some(format!("里面有 {lost} 坏了，认不出是哪些 object"));
-        } else if odd {
+            seen.error = Some(lost(scanned.lost));
+        } else if tail.saturating_sub(named) > most {
             let tail = size(tail);
             seen.error = Some(format!("末尾有 {tail} 读不懂，不像是没有写完的"));
         }
@@ -538,58 +647,76 @@ fn read_through(
         index.unreadable.push(Unreadable {
             name: seen.name,
             why,
+            doubt: seen.doubt,
         });
         return Ok(None);
     }
-    if write && seen.error.is_none() {
-        // 从缓存里读到的可能还没有落盘（上次只是进程没了）：先落盘，目录说的才是真的。
-        let added = file.sync().and_then(|()| {
-            let at = aligned(seen.len);
-            let new = NewDirectory {
-                location,
-                id: seen.id,
-                continues: false,
-                tail: scanned.tail,
-                settled: scanned.settled,
-                entries: &scanned.entries,
-            };
-            let end = new.write(&*file, at)?;
-            file.sync()?;
-            Ok((at, end))
-        });
+    let mut directory = None;
+    if synced && seen.error.is_none() {
+        let at = aligned(seen.len);
+        let new = NewDirectory {
+            location,
+            id: seen.id,
+            continues: false,
+            tail: scanned.tail,
+            settled: scanned.settled,
+            entries: &scanned.entries,
+        };
         // 补不上（盘满了）也能用，下次再读一遍。
-        match added {
-            Ok((at, end)) => {
-                seen.directory = Some(at);
-                seen.len = end;
-            }
+        match new.write(&*file, at).and_then(|e| file.sync().map(|()| e)) {
+            Ok(end) => (directory, seen.len) = (Some(at), end),
             Err(_) => seen.len = file.len().unwrap_or(seen.len),
         }
     }
+    let read = Read {
+        entries: scanned.entries,
+        bad: scanned.bad,
+        unsure: scanned.unsure,
+        unfinished: scanned.unfinished,
+        tail,
+        directory,
+    };
     Ok(Some(Listed {
         seen,
-        scanned: Some(scanned),
+        read: Some(read),
     }))
 }
 
-/// 每个段文件的列表依次给出；在文件里的现读，不同时都放在内存里。
+/// 合并出来的段文件，来源那一条坏了时，它后面第一条完好的记录之前有多少。
+fn sources_gap(r: &mut Reader, seen: &Seen) -> u64 {
+    let mut at = UNIT;
+    while at + UNIT <= seen.len && RecordHead::decode(&seen.id, at, &r.head(at)).is_none() {
+        at += UNIT;
+    }
+    at - UNIT
+}
+
+/// 接入时读过一次的目录再读一次。刚才还读得出来：这时出错不当作里面什么都没有。
+fn reread(file: &dyn SegmentFile, seen: &Seen, at: u64) -> Result<Directory, StorageError> {
+    match read_directory(file, &seen.id, at) {
+        Ok(Some((d, _))) => Ok(d),
+        Ok(None) => Err(StorageError::Transient(format!(
+            "段文件 {} 的目录前后两次读得不一样",
+            seen.name
+        ))),
+        Err(e) => Err(classify(&e)),
+    }
+}
+
+/// 一个段文件的列表，和没写完的尾巴有多长。
 fn entries(files: &dyn Files, l: &Listed) -> Result<(Vec<Entry>, u64), StorageError> {
-    if let Some(s) = &l.scanned {
-        return Ok((s.entries.clone(), s.tail.1 - s.tail.0));
+    if let Some(r) = &l.read {
+        return Ok((r.entries.clone(), r.tail));
     }
     let file: Arc<dyn SegmentFile> = files
         .open(&path(&l.seen.name), false)
         .map_err(|e| classify(&e))?;
-    let at = l.seen.directory.expect("没有从头读的都有目录");
-    // 刚才还读得出来：这时出错不当作里面什么都没有。
-    match read_directory(&*file, &l.seen.id, at) {
-        Ok(Some(d)) => Ok((d.entries, d.tail.1 - d.tail.0)),
-        Ok(None) => Err(StorageError::Transient(format!(
-            "段文件 {} 的目录前后两次读得不一样",
-            l.seen.name
-        ))),
-        Err(e) => Err(classify(&e)),
-    }
+    let at = l.seen.ending.and_then(|e| e.directory);
+    let Some(at) = at else {
+        return Ok((Vec::new(), 0));
+    };
+    let d = reread(&*file, &l.seen, at)?;
+    Ok((d.entries, d.tail.1 - d.tail.0))
 }
 
 /// 先收集删除记录，再放进还在用的。返回接着写的那一个。
@@ -600,32 +727,27 @@ fn fill(
     mut all: Vec<Listed>,
     index: &mut Index,
 ) -> Result<Option<Active>, StorageError> {
-    let mut deletes: Vec<Deleted> = Vec::new();
+    let mut deletes: Vec<(ObjectId, u64)> = Vec::new();
     let mut objects = 0;
     for l in &all {
         let (list, _) = entries(files, l)?;
         objects += list.len();
-        deletes.extend(list.iter().filter(|e| e.delete).map(|e| Deleted {
-            id: e.id,
-            target: e.target(),
-            seq: e.value,
-        }));
+        deletes.extend(list.iter().filter(|e| e.delete).map(|e| (e.id, e.seq)));
     }
-    deletes.sort_unstable_by_key(|d| d.id);
+    deletes.sort_unstable();
     objects -= deletes.len();
     index.objects.reserve(objects);
 
-    // 接着写最新的那个，只要它是正常停下的；别处有说不清的地方时换新的。
     let last = all.iter().map(|l| l.seen.id).max();
     let mut active = None;
-    let mut top = 0;
-    let mut guess = !index.unreadable.is_empty();
+    // 放进索引的这一条内容坏了：有别的一份时用别的。
+    let mut bad: HashSet<ObjectId> = HashSet::new();
     for l in &mut all {
         let (list, tail) = entries(files, l)?;
         let s = &l.seen;
-        guess |= l.scanned.is_some() || s.error.is_some();
+        // 别处有说不清的地方时换新的。
         let continues = write
-            && s.continues
+            && s.ending.is_some_and(|e| e.continues)
             && s.error.is_none()
             && last == Some(s.id)
             && index.unreadable.is_empty()
@@ -643,71 +765,84 @@ fn fill(
             count: list.len(),
             listing: Listing::Memory(Vec::new()),
             kept: s.error.clone(),
+            doubt: s.doubt,
             merging: false,
         });
         for e in &list {
-            top = top.max(e.seq);
             let segment = index.segments.get_mut(&slot).unwrap();
+            let unsure = l.read.as_ref().is_some_and(|r| r.unsure.contains(&e.at));
             if e.delete {
                 *segment.deletes.entry(e.target()).or_default() += 1;
+                if unsure {
+                    // 照样算数，另外再写一条。
+                    index.deleted.push(Deleted::from(e));
+                }
                 continue;
             }
             segment.objects += e.size();
-            if deleted(&deletes, e, s) {
+            if deletes.binary_search(&(e.id, e.seq)).is_ok() {
                 continue;
             }
-            // 同一个 object 有几条时（只拷回了几个旧的段文件），号大的算数；内容都一样。
-            let old = index.objects.get(&e.id);
-            if old.is_none_or(|old| newer(&Place::new(slot, e), old)) {
-                index.insert(slot, e);
+            // 同一个 object 有几条时内容都一样，随便用哪一条完好的；合并到一半断了电的用新的，旧的就整个
+            // 用不着了。
+            let broken = l.read.as_ref().is_some_and(|r| r.bad.contains(&e.at));
+            // 有一份确实在盘上的就用那一份。
+            if (broken || unsure)
+                && let Some(better) = index.objects.get(&e.id)
+            {
+                // 用着的那份靠得住时，这一份才算删掉，不然以后又会冒出来。
+                let sure = !bad.contains(&e.id) && !index.unsure.contains(&e.id);
+                if sure && better.seq() != e.seq {
+                    index.deleted.push(Deleted {
+                        id: e.id,
+                        target: s.id,
+                        seq: e.seq,
+                    });
+                }
+                continue;
+            }
+            match broken {
+                true => bad.insert(e.id),
+                false => !bad.is_empty() && bad.remove(&e.id),
+            };
+            index.insert(slot, e);
+            if unsure {
+                index.unsure.insert(e.id);
             }
         }
-        if let Some(scanned) = &l.scanned {
+        for e in l.read.iter().flat_map(|r| &r.unfinished) {
             // 没有写完的不算数，写一条删除记录：以后目录坏了、再从头读时也不会当成坏了的 object。
-            index
-                .deleted
-                .extend(scanned.unfinished.iter().map(|e| Deleted {
-                    id: e.id,
-                    target: s.id,
-                    seq: e.short_seq(),
-                }));
-            top = (scanned.unfinished.iter()).fold(top, |t, e| t.max(e.seq));
+            index.deleted.push(Deleted {
+                id: e.id,
+                target: s.id,
+                seq: e.seq,
+            });
         }
+        let directory = match &l.read {
+            Some(r) => r.directory,
+            None => s.ending.and_then(|e| e.directory),
+        };
         if continues {
             let file = files.open(&path(&s.name), true).map_err(|e| classify(&e))?;
+            let ending = s.ending.expect("刚看过");
             active = Some(Active {
                 slot,
                 id: s.id,
                 file,
                 end: s.len,
                 entries: list,
-                directory: s.directory,
+                covered: Covered {
+                    directory: ending.directory,
+                    to: ending.rest.0,
+                },
+                stopped: true,
             });
         } else {
-            index.segments.get_mut(&slot).unwrap().listing = match s.directory {
+            index.segments.get_mut(&slot).unwrap().listing = match directory {
                 Some(at) => Listing::Disk(at),
                 None => Listing::Memory(list),
             };
         }
     }
-    // 没有写完的、读不懂的里面可能用过更大的号：隔开一段。
-    index.next_seq = top + if guess { 1 << 20 } else { 1 };
     Ok(active)
-}
-
-fn newer(a: &Place, b: &Place) -> bool {
-    a.seq.wrapping_sub(b.seq) as i32 >= 0
-}
-
-/// `s` 里的这一条是不是删掉了：删除记录说的正是它，或者说的是它合并之前所在的段文件里的那一条。
-fn deleted(deletes: &[Deleted], e: &Entry, s: &Seen) -> bool {
-    let from = deletes.partition_point(|d| d.id < e.id);
-    deletes[from..]
-        .iter()
-        .take_while(|d| d.id == e.id)
-        .any(|d| {
-            d.seq == e.short_seq()
-                && (d.target == s.id
-                    || (s.sources.iter().flatten()).any(|(from, _)| *from == d.target))
-        })
 }

@@ -379,7 +379,7 @@ fn damage_touches_only_what_it_hits_and_a_merge_never_hides_it() {
         };
         let last = bytes[bytes.len() - 64..].try_into().unwrap();
         let end = RecordHead::decode_end(bytes.len() as u64 - 64, last);
-        let directory = end.expect("正常停下的末尾有目录").1;
+        let directory = end.expect("正常停下的有结尾").1.directory.unwrap_or(0);
         let len = [1, 1, 64, 700][r.below(4) as usize].min(bytes.len() - at);
         let cut = r.chance(5);
         match (cut, r.chance(50)) {
@@ -473,8 +473,8 @@ fn damage_in_the_middle_of_an_unfinished_segment_loses_nothing_after_it() {
         assert_there(&e, (0..30).filter(|n| *n != 10));
         let got = e.get(oid(10), false);
         match header {
-            // 连是谁都认不出：不说没有，说有读不出来的地方。
-            true => assert!(matches!(got, Err(StorageError::Transient(_))), "{got:?}"),
+            // 连是谁都认不出：上层当作这份副本丢了，从别处补回来。
+            true => assert_eq!(got, Err(StorageError::NotFound)),
             false => assert!(got.is_ok_and(|d| d != content(10))),
         }
         // 认不出的那个段文件留着。
@@ -484,7 +484,8 @@ fn damage_in_the_middle_of_an_unfinished_segment_loses_nothing_after_it() {
         assert_eq!(sim.segments().contains(&name), header);
         let blocked = matches!(step.blocked, Some(MergeBlocked::Unreadable(_)));
         assert_eq!(blocked, header);
-        assert_ne!(e.get(oid(10), false), Err(StorageError::NotFound));
+        let got = e.get(oid(10), false);
+        assert_eq!(got == Err(StorageError::NotFound), header);
     }
 }
 
@@ -583,7 +584,7 @@ fn objects_inside_a_stored_segment_file_never_come_out() {
     let len = place(&other, 55).1.end.next_multiple_of(UNIT);
     let inner = other.files.open(&name, false).unwrap();
     let mut bytes = vec![0; len as usize];
-    super::read_exact(&*inner, &mut bytes, 0).unwrap();
+    super::files::read_exact(&*inner, &mut bytes, 0).unwrap();
 
     let e = open(&sim);
     fill(&e, [1]);
@@ -604,6 +605,466 @@ fn objects_inside_a_stored_segment_file_never_come_out() {
         .map(|(id, p)| (*id, *p))
         .collect();
     assert_eq!(there.len(), 2, "{there:?} {range:?}");
+}
+
+/// 两份拷贝从同一处分开，都接着往同一个段文件里写过；把那边的段文件都拿过来：这边写成的都在，内容都对。
+#[test]
+fn a_segment_merged_in_a_diverged_copy_never_takes_newer_objects_away() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3, 4]);
+    e.close(true);
+    let other = sim.copy();
+    let e = open(&other);
+    fill(&e, [10, 11, 12, 13, 17]);
+    e.delete(oid(10)).unwrap();
+    merge_all(&e, MergeUrgency::All);
+    e.close(true);
+    let e = open(&sim);
+    fill(&e, [20]);
+    e.close(true);
+    let names = sim.segments();
+    for n in other.segments().iter().filter(|n| !names.contains(n)) {
+        sim.write(n, other.read(n));
+    }
+    let e = open(&sim);
+    assert_there(&e, [3, 4, 11, 12, 13, 17, 20]);
+    merge_all(&e, MergeUrgency::All);
+    assert_there(&e, [3, 4, 11, 12, 13, 17, 20]);
+}
+
+/// 两份拷贝随意各用一阵，再把那边的一些段文件拿过来。保证的正是这些：
+/// - 分开之后这边写的，都在；分开之前写的，只要两边都没有删过，也都在；
+/// - 读到的内容都对。
+#[test]
+fn mixing_copies_loses_only_what_one_of_them_deleted() {
+    for seed in 0..400 {
+        let mut r = Random(seed);
+        let sim = Sim::new(seed);
+        let e = open(&sim);
+        fill(&e, 0..12);
+        // 一半正常停下，两边接着写同一个文件。
+        match r.chance(50) {
+            true => e.close(true),
+            false => drop(e.flush()),
+        }
+        drop(e);
+        let other = sim.copy();
+        // 同一个 id 两边都可能再写、再删：上层会在两边各补一份。
+        let mut play = |sim: &Sim| {
+            let e = open(sim);
+            let (mut there, mut deleted) = (BTreeSet::new(), BTreeSet::new());
+            for _ in 0..r.below(25) {
+                let n = r.below(30);
+                let has = e.lock().index.objects.contains_key(&oid(n));
+                match r.below(10) {
+                    0..5 if !has => {
+                        fill(&e, [n]);
+                        there.insert(n);
+                    }
+                    5..8 if has => {
+                        e.delete(oid(n)).unwrap();
+                        if !there.remove(&n) {
+                            deleted.insert(n);
+                        }
+                    }
+                    8 => drop(e.merge_step(3000, MergeUrgency::All)),
+                    9 => drop(e.flush()),
+                    _ => {}
+                }
+            }
+            e.close(true);
+            (there, deleted)
+        };
+        let (mine, gone) = play(&sim);
+        let (_, gone_there) = play(&other);
+        let names = sim.segments();
+        for name in other.segments() {
+            // 同名的是分开时正在写的那个：用这边的。
+            if !names.contains(&name) && r.chance(70) {
+                sim.write(&name, other.read(&name));
+            }
+        }
+        let mut e = open(&sim);
+        for _ in 0..2 {
+            let shared = (0..12).filter(|n| !gone.contains(n) && !gone_there.contains(n));
+            assert_there(&e, shared.chain(mine.iter().copied()));
+            for n in 0..30 {
+                match e.get(oid(n), false) {
+                    Ok(d) => assert_eq!(d, content(n), "种子 {seed}：{n}"),
+                    Err(why) => assert_eq!(why, StorageError::NotFound),
+                }
+            }
+            merge_all(&e, MergeUrgency::All);
+            e.close(true);
+            e = open(&sim);
+        }
+    }
+}
+
+/// 停下的时候进程被杀掉、或者落盘出错，重新接入、再写、断电：没有哪一个段文件被说成坏了。
+#[test]
+fn a_stop_that_did_not_reach_the_disk_is_not_trusted() {
+    for seed in 0..400 {
+        for how in 0..6 {
+            let sim = Sim::new(seed);
+            let e = open(&sim);
+            // 有的停下时写目录，有的只写结尾。
+            match seed % 2 {
+                0 => fill(&e, [1, 5]),
+                _ => fill(&e, (0..5).map(|n| n * 7)),
+            }
+            let first: Vec<u64> = match seed % 2 {
+                0 => vec![1, 5],
+                _ => (0..5).map(|n| n * 7).collect(),
+            };
+            let sim = match how {
+                0..4 => {
+                    sim.cut_after(1 + how);
+                    e.close(true);
+                    sim.restarted()
+                }
+                _ => {
+                    sim.fault_after(how - 2, Fault::Io);
+                    e.close(true);
+                    sim.no_fault();
+                    sim
+                }
+            };
+            drop(e);
+            let e = open(&sim);
+            assert_there(&e, first.iter().copied());
+            let t = e.enqueue(oid(6), &content(6)).unwrap();
+            sim.cut_after(1 + seed / 2 % 2);
+            let _ = e.wait(t);
+            drop(e);
+            let e = open(&sim.power_cut(Unsynced::Mixed, seed));
+            assert_there(&e, first);
+            assert_gone(&e, [99]);
+            let s = e.lock();
+            let kept: Vec<_> = s
+                .index
+                .segments
+                .values()
+                .filter_map(|s| s.kept.as_ref())
+                .collect();
+            assert!(
+                kept.is_empty() && s.index.unreadable.is_empty(),
+                "种子 {seed}，{how}：{kept:?}"
+            );
+        }
+    }
+}
+
+/// 进程被杀掉时写了、没有落盘的，接入时落盘又失败：缓存里读得到也不能说已经有了。
+#[test]
+fn what_could_not_be_synced_while_opening_is_not_said_to_be_there() {
+    let big = Tuning {
+        segment: 1 << 20,
+        ..small()
+    };
+    let open = |sim: &Sim| Engine::open(sim.files(), LOCATION, big.clone(), true).unwrap();
+    for damaged in [false, true] {
+        let sim = Sim::new(1);
+        let e = open(&sim);
+        // 读不出来的是整块：和要看的不在一块里。
+        fill(&e, [1, 9, 16, 23, 30]);
+        let (name, at) = place(&e, 23);
+        let t = e.enqueue(oid(5), &content(5)).unwrap();
+        sim.cut_after(2);
+        assert!(e.wait(t).is_err());
+        drop(e);
+        let sim = sim.restarted();
+        if damaged {
+            // 里面另有读不出来的：以前这时就不落盘了。
+            sim.make_unreadable(&name, at.start + 70..at.start + 71);
+        } else {
+            // 接入时头两步是落盘。
+            sim.fault_after(1, Fault::Io);
+        }
+        let e = open(&sim);
+        sim.no_fault();
+        let r = e.put(oid(5), &content(5));
+        if !damaged {
+            assert_eq!(r, Ok(()));
+        }
+        fill(&e, [6]);
+        e.flush().unwrap();
+        e.close(true);
+        drop(e);
+        let e = open(&sim.power_cut(Unsynced::Lost, 1));
+        assert_there(&e, [1, 5, 6]);
+    }
+}
+
+/// 同一个 id 有两次写下的（几份拷贝混在一起，或者说不准在不在的又写了一份）：删掉之后哪一份都不再出现。
+#[test]
+fn deleting_an_object_written_twice_deletes_both() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, 0..12);
+    e.close(true);
+    let other = sim.copy();
+    let e = open(&other);
+    let shared = other.segments();
+    fill(&e, 20..40);
+    e.close(true);
+    let e = open(&sim);
+    fill(&e, [24, 25, 26, 31]);
+    e.close(true);
+    for n in other.segments().iter().filter(|n| !shared.contains(n)) {
+        sim.write(n, other.read(n));
+    }
+    let e = open(&sim);
+    for n in [24, 25, 26, 31] {
+        assert_there(&e, [n]);
+        e.delete(oid(n)).unwrap();
+    }
+    e.flush().unwrap();
+    for _ in 0..2 {
+        let e = open(&sim);
+        assert_gone(&e, [24, 25, 26, 31]);
+        merge_all(&e, MergeUrgency::All);
+        e.close(true);
+    }
+}
+
+/// 合并出来的短了一截，来源还在：接入几次都从来源里读。
+#[test]
+fn a_damaged_merged_file_never_replaces_its_source() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3, 4, 5, 6]);
+    let source = sim.segments()[0].clone();
+    e.delete(oid(3)).unwrap();
+    e.close(true);
+    drop(e);
+    let old = sim.read(&source);
+    let e = open(&sim);
+    merge_all(&e, MergeUrgency::All);
+    let (merged, at) = place(&e, 6);
+    let (_, five) = place(&e, 5);
+    drop(e);
+    let whole = sim.read(&merged);
+    for short in [true, false] {
+        let sim = sim.copy();
+        sim.write(&source, old.clone());
+        let mut m = whole.clone();
+        match short {
+            true => m.truncate(at.start as usize),
+            // 目录坏了，从头读；内容坏了的那个用来源里的。
+            false => {
+                let len = m.len();
+                m[len - 10] ^= 1;
+                m[five.start as usize + 70] ^= 1;
+            }
+        }
+        sim.write(&merged, m);
+        for _ in 0..3 {
+            let e = open(&sim);
+            assert_there(&e, [4, 5, 6]);
+            assert_gone(&e, [3]);
+            e.close(true);
+        }
+    }
+}
+
+/// 合并出来的是有人刚拷进来的，还没有落盘：接入时先落盘，再删掉它的来源。
+#[test]
+fn a_merged_file_copied_in_by_hand_is_synced_before_its_source_goes() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, 0..20);
+    let (source, _) = place(&e, 3);
+    e.delete(oid(3)).unwrap();
+    e.close(true);
+    let other = sim.copy();
+    let e = open(&other);
+    e.merge_step(u64::MAX, MergeUrgency::All).unwrap();
+    let (merged, _) = place(&e, 4);
+    assert!(merged != source && !other.segments().contains(&source));
+    drop(e);
+    // 这边另外接着写过，它不是最新的那个。
+    let e = open(&sim);
+    fill(&e, 20..40);
+    e.close(true);
+    drop(e);
+    assert!(sim.segments().last() > Some(&merged));
+    let f = sim.files().create(&merged).unwrap();
+    super::files::write_all(&*f, &other.read(&merged), 0).unwrap();
+    drop(open(&sim));
+    assert!(!sim.segments().contains(&source));
+    let e = open(&sim.power_cut(Unsynced::Lost, 1));
+    assert_there(&e, (0..40).filter(|n| *n != 3));
+    assert_gone(&e, [3]);
+}
+
+/// 合并到改名、删旧的前后进程被强行结束，接入的每一步又断电：改名、删除还只在缓存里时，不能照着它们再删别的。
+#[test]
+fn a_merge_cut_short_and_a_power_cut_while_opening_lose_nothing() {
+    for kill in 6..13 {
+        for (cut, seed) in (1..12).flat_map(|c| (0..16).map(move |s| (c, s))) {
+            let sim = Sim::new(1);
+            let e = open(&sim);
+            // 说删掉了的那一条写在别的段文件里：旧的抄完就整个用不着了。
+            fill(&e, 0..20);
+            e.delete(oid(3)).unwrap();
+            e.flush().unwrap();
+            sim.cut_after(kill);
+            let _ = e.merge_step(u64::MAX, MergeUrgency::All);
+            drop(e);
+            let sim = sim.restarted();
+            sim.cut_after(cut);
+            drop(Engine::open(sim.files(), LOCATION, small(), true));
+            let e = open(&sim.power_cut(Unsynced::Mixed, kill << 16 | cut << 8 | seed));
+            assert_there(&e, (0..20).filter(|n| *n != 3));
+            assert_gone(&e, [3]);
+        }
+    }
+}
+
+/// 目录可能比一批大得多：写到一半断电，不当成坏了。
+#[test]
+fn a_directory_torn_by_a_power_cut_is_not_damage() {
+    let tuning = Tuning {
+        segment: 1 << 20,
+        records: 1000,
+        batch: 200,
+        ..small()
+    };
+    for seed in 0..60 {
+        let sim = Sim::new(seed);
+        let e = Engine::open(sim.files(), LOCATION, tuning.clone(), true).unwrap();
+        (0..120).for_each(|n| e.put(oid(n), &[n as u8; 60]).unwrap());
+        sim.cut_after(2 + seed % 3);
+        e.close(true);
+        drop(e);
+        let sim = sim.power_cut(Unsynced::Mixed, seed);
+        let e = Engine::open(sim.files(), LOCATION, tuning.clone(), true).unwrap();
+        (0..120).for_each(|n| assert_eq!(e.get(oid(n), false).unwrap(), [n as u8; 60]));
+        assert_gone(&e, [999]);
+        assert!(
+            e.lock().index.segments.values().all(|s| s.kept.is_none()),
+            "种子 {seed}"
+        );
+    }
+}
+
+/// 合并出来的整个用不着了、却删不掉：说到它的来源的删除记录还要写。合并到每一步都试，落盘删除记录的每一步
+/// 都出错；没有等着写的了，断电之后就都不在。
+#[test]
+fn deletes_are_kept_while_a_file_that_should_be_gone_is_still_there() {
+    let mut checked = 0;
+    for (before, after) in (0..6).flat_map(|b| (0..6).map(move |a| (b, a))) {
+        for fault in 1..5 {
+            let sim = Sim::new(1);
+            let e = open(&sim);
+            fill(&e, [3, 4, 5, 6]);
+            e.delete(oid(3)).unwrap();
+            e.flush().unwrap();
+            let steps = |n| {
+                for _ in 0..n {
+                    e.merge_step(1, MergeUrgency::All).unwrap();
+                }
+            };
+            steps(before);
+            // 抄过去了才删：记录说的是原来那个段文件。
+            e.delete(oid(4)).unwrap();
+            steps(after);
+            for n in [5, 6] {
+                e.delete(oid(n)).unwrap();
+            }
+            sim.fault_after(fault, Fault::Io);
+            let _ = e.flush();
+            let written = e.lock().index.deleted.is_empty();
+            drop(e);
+            let e = open(&sim.power_cut(Unsynced::Lost, 1));
+            if written {
+                checked += 1;
+                assert_gone(&e, 3..7);
+            }
+        }
+    }
+    assert!(checked > 36, "{checked}");
+}
+
+/// 旧的一直删不掉，合并出来的又整个用不着了：它不先删，不然说它的删除记录也跟着丢，旧的里那些又出现。
+#[test]
+fn a_merged_file_stays_while_its_source_cannot_be_removed() {
+    let mut checked = 0;
+    for first in 1..40 {
+        for second in 1..5 {
+            let sim = Sim::new(1);
+            let e = open(&sim);
+            fill(&e, [3, 4, 5, 6]);
+            e.delete(oid(3)).unwrap();
+            e.flush().unwrap();
+            let source = sim.segments()[0].clone();
+            sim.fault_after(first, Fault::Io);
+            let _ = e.merge_step(u64::MAX, MergeUrgency::All);
+            sim.no_fault();
+            if sim.segments().len() < 2 || !sim.segments().contains(&source) {
+                continue;
+            }
+            for n in [4, 5, 6] {
+                e.delete(oid(n)).unwrap();
+            }
+            sim.fault_after(second, Fault::Io);
+            let _ = e.flush();
+            sim.no_fault();
+            if !e.lock().index.deleted.is_empty() || !sim.segments().contains(&source) {
+                continue;
+            }
+            checked += 1;
+            drop(e);
+            assert_gone(&open(&sim), 3..7);
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// 写一点就停一次：不会每次都多一份全部的目录；以前的目录算在能腾出来的里面。
+#[test]
+fn many_short_runs_do_not_fill_the_disk_with_directories() {
+    let mut sim = Sim::new(1);
+    let tuning = Tuning {
+        segment: 1 << 20,
+        records: 100_000,
+        batch: 1 << 20,
+        ..small()
+    };
+    let open = |sim: &Sim| Engine::open(sim.files(), LOCATION, tuning.clone(), true).unwrap();
+    let mut before = 0;
+    for n in 0..300u64 {
+        let e = open(&sim);
+        e.put(oid(n), &[n as u8; 100]).unwrap();
+        e.close(true);
+        sim = sim.copy();
+        assert_eq!(sim.segments().len(), 1);
+        let len = sim.read(&sim.segments()[0]).len();
+        assert!(len > before);
+        before = len;
+    }
+    let e = open(&sim);
+    let sizes = |e: &Engine| {
+        let s = e.lock();
+        let all = s.index.segments.values();
+        all.fold((0, 0), |(len, live), s| (len + s.len, live + s.live))
+    };
+    let (len, live) = sizes(&e);
+    assert!(len < 3 * live, "{len} / {live}");
+    // 除去一份目录，多出来的都算在里面。
+    let extra = len - live - 300 * 48;
+    assert!(
+        e.reclaimable() + 1000 > extra && extra > 1000,
+        "{extra}，{}",
+        e.reclaimable()
+    );
+    e.delete(oid(0)).unwrap();
+    merge_all(&e, MergeUrgency::All);
+    let (len, live) = sizes(&e);
+    assert!(len < live + 300 * 48 + 1000 && e.reclaimable() < 200);
+    (1..300).for_each(|n| assert_eq!(e.get(oid(n), false).unwrap(), [n as u8; 100]));
 }
 
 /// 整块盘换回以前的拷贝，看到的就是那时候的；只拷回一个旧的段文件，在的都还在。
@@ -689,13 +1150,13 @@ fn a_newer_format_is_refused_and_another_location_is_left_alone() {
         super::format::FileHeadRead::Newer(2)
     ));
     sim.write(&name, bytes.clone());
-    let steps = sim.steps();
+    let names = sim.names();
     let Err(StorageError::NeedsAttention(why)) = Engine::open(sim.files(), LOCATION, small(), true)
     else {
         panic!("接入了更新的版本写的");
     };
     assert!(why.contains("更新程序") && why.contains(".seg"), "{why}");
-    assert_eq!((sim.steps(), sim.read(&name)), (steps, bytes));
+    assert!(sim.names() == names && sim.read(&name) == bytes);
 }
 
 // ---- 整个驱动，在真的目录上 ----

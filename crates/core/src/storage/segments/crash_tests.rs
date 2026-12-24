@@ -60,7 +60,20 @@ impl Model {
 
     /// 核对每一个。`reopened`：刚重新接入，说不准的从此看到的是什么就是什么。
     fn check(&mut self, e: &Engine, reopened: bool) -> Result<(), String> {
+        let settled = {
+            let s = e.lock();
+            // 盘没有坏过：没有哪个段文件该被说成坏了。
+            let kept = s.index.segments.values().filter_map(|s| s.kept.as_ref());
+            let kept: Vec<_> = kept
+                .chain(s.index.unreadable.iter().map(|u| &u.why))
+                .collect();
+            if !kept.is_empty() {
+                return Err(format!("说有坏了的：{kept:?}"));
+            }
+            s.index.deleted.is_empty()
+        };
         for (n, fate) in &mut self.0 {
+            let unsure = e.lock().index.unsure.contains(&oid(*n));
             let got = e.get(oid(*n), false);
             match (&got, *fate) {
                 (Ok(d), Fate::There | Fate::Either) if *d == content(*n) => {}
@@ -70,9 +83,17 @@ impl Model {
                     return Err(format!("{n} 应当 {fate:?}，读到（长度，对不对）{got:?}"));
                 }
             }
+            if got.is_ok() && !unsure {
+                // 原来说不准在不在盘上的，合并抄过去之后就在了。
+                *fate = Fate::There;
+            }
             if reopened {
                 *fate = match got {
+                    // 接入时落盘出了错：读得出来，也说了不一定在盘上。
+                    Ok(_) if unsure => *fate,
                     Ok(_) => Fate::There,
+                    // 接入时落盘出了错，删除记录还等着再写一遍。
+                    Err(_) if !settled && *fate == Fate::Either => Fate::Either,
                     Err(_) => Fate::Gone,
                 };
             }
@@ -80,10 +101,15 @@ impl Model {
         Ok(())
     }
 
-    /// 删除记录都落盘了。
-    fn flushed(&mut self) {
-        for f in self.0.values_mut().filter(|f| **f == Fate::Either) {
-            *f = Fate::Gone;
+    /// 删除记录都落盘了。还读得到的不是删掉的：没有写成，接入时又从缓存里读了出来，说不准在不在盘上。
+    fn flushed(&mut self, e: &Engine) {
+        let s = e.lock();
+        for (n, f) in self.0.iter_mut().filter(|(_, f)| **f == Fate::Either) {
+            if !s.index.objects.contains_key(&oid(*n)) {
+                *f = Fate::Gone;
+            } else {
+                assert!(s.index.unsure.contains(&oid(*n)), "{n} 删了，还在");
+            }
         }
     }
 }
@@ -118,6 +144,10 @@ impl Play {
         self.engine.as_ref().unwrap()
     }
 
+    fn unsure(&self, n: u64) -> bool {
+        self.engine().lock().index.unsure.contains(&oid(n))
+    }
+
     /// 随机做一件事。盘断电了、出错了都照实记进模型。
     fn act(&mut self) -> Result<(), String> {
         let what = self.random.below(100);
@@ -128,7 +158,7 @@ impl Play {
                 let mut waiting = Vec::new();
                 for _ in 0..count {
                     let n = self.random.below(self.ids);
-                    let there = self.model.0.get(&n) == Some(&Fate::There);
+                    let there = self.model.0.get(&n) == Some(&Fate::There) && !self.unsure(n);
                     let again = waiting.iter().any(|(m, _)| *m == n);
                     match self.engine().enqueue(oid(n), &content(n)) {
                         Ok(t) if !there && !again => waiting.push((n, t)),
@@ -138,12 +168,16 @@ impl Play {
                 }
                 for (n, ticket) in waiting {
                     let r = self.engine().wait(ticket);
-                    self.model
-                        .set(n, if r.is_ok() { Fate::There } else { Fate::Either });
+                    match r {
+                        Ok(()) => self.model.set(n, Fate::There),
+                        // 原来的那一份还在。
+                        Err(_) if self.unsure(n) => {}
+                        Err(_) => self.model.set(n, Fate::Either),
+                    }
                     if r.is_err() && !self.sim.is_off() {
                         // 没有断电：说没写成就读不到。
                         let got = self.engine().get(oid(n), false);
-                        if got != Err(StorageError::NotFound) {
+                        if got != Err(StorageError::NotFound) && !self.unsure(n) {
                             return Err(format!("{n} 说没有写成，却读得到"));
                         }
                     }
@@ -151,7 +185,7 @@ impl Play {
             }
             45..70 => {
                 let n = self.random.below(self.ids);
-                let there = self.model.0.get(&n) == Some(&Fate::There);
+                let there = self.model.0.get(&n) == Some(&Fate::There) || self.unsure(n);
                 match self.engine().delete(oid(n)) {
                     Ok(_) if there => self.model.set(n, Fate::Either),
                     Err(StorageError::NotFound) if !there => {}
@@ -160,7 +194,7 @@ impl Play {
             }
             70..78 => {
                 if self.engine().flush().is_ok() {
-                    self.model.flushed();
+                    self.model.flushed(self.engine.as_ref().unwrap());
                 }
             }
             78..96 => {
@@ -254,7 +288,7 @@ impl Play {
             .map_err(|e| format!("合并后：{e}"))?;
         e.close(true);
         self.open().map_err(|e| format!("停下后接入：{e}"))?;
-        self.model.flushed();
+        self.model.flushed(self.engine.as_ref().unwrap());
         let e = self.engine.take().unwrap();
         self.model
             .check(&e, true)
@@ -420,7 +454,7 @@ fn a_full_disk_refuses_and_recovers() {
             p.sim.capacity(Some(capacity + 3000));
             (p.engine().flush()).unwrap_or_else(|e| panic!("种子 {seed}：盘满时删不掉：{e}"));
         }
-        p.model.flushed();
+        p.model.flushed(p.engine.as_ref().unwrap());
         p.finish().unwrap_or_else(|e| panic!("种子 {seed}：{e}"));
         p.engine().put(oid(1), &content(1)).unwrap();
     }

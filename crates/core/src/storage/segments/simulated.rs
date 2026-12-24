@@ -36,7 +36,7 @@ struct Data {
     durable: Vec<u8>,
     /// 写了、还没有落盘的。
     pending: Vec<(usize, Vec<u8>)>,
-    /// 落盘失败了的：读得到，再落盘也不会写下去。
+    /// 落盘失败了、盘上没有的：缓存里读得到，再落盘也不会写下去。
     lost: Vec<(usize, Vec<u8>)>,
     /// 读不出来的地方。
     bad: Vec<Range<u64>>,
@@ -233,14 +233,9 @@ impl Sim {
                     if r.chance(50) {
                         disk.resize(d.now.len(), 0);
                     }
-                    for (at, b) in d.lost.iter().chain(&d.pending) {
-                        let mut from = 0;
-                        while from < b.len() {
-                            let to = (b.len()).min(((at + from) / 512 + 1) * 512 - at);
-                            if r.chance(part) {
-                                put(&mut disk, at + from, &b[from..to]);
-                            }
-                            from = to;
+                    for (at, b) in d.pending.iter().flat_map(sectors) {
+                        if r.chance(part) {
+                            put(&mut disk, at, b);
                         }
                     }
                 }
@@ -291,6 +286,7 @@ impl Sim {
             for d in o.files.values_mut() {
                 d.durable = d.now.clone();
                 d.pending.clear();
+                d.lost.clear();
             }
             o.names = w.names.clone();
             o.durable_names = w.names.clone();
@@ -477,10 +473,18 @@ impl SegmentFile for SimFile {
         let fault = w.step()?;
         w.alive()?;
         w.syncs += 1;
+        let mut random = w.random.clone();
+        w.random.next();
         let d = w.files.get_mut(&self.file).unwrap();
         let pending = std::mem::take(&mut d.pending);
         if let Some(f) = fault {
-            d.lost.extend(pending);
+            // 出错之前有一些已经写下去了。
+            for (at, b) in pending.iter().flat_map(sectors) {
+                match random.chance(50) {
+                    true => put(&mut d.durable, at, b),
+                    false => d.lost.push((at, b.to_vec())),
+                }
+            }
             return Err(failure(f));
         }
         for (at, b) in pending {
@@ -495,18 +499,37 @@ impl SegmentFile for SimFile {
         Ok(w.files[&self.file].now.len() as u64)
     }
 
-    /// 落盘失败过的，缓存丢掉之后读到的是盘上的。
-    fn skip_cache(&self, _at: u64, _len: u64) -> bool {
+    /// 落盘失败过的，缓存丢掉之后读到的是盘上的。按整页丢，还没有落盘的不丢，和 Linux 上一样。
+    fn skip_cache(&self, at: u64, len: u64) -> bool {
         let mut w = self.sim.world();
         let d = w.files.get_mut(&self.file).unwrap();
-        if !d.lost.is_empty() {
-            let len = d.now.len();
-            d.now = d.durable.clone();
-            for (at, b) in &d.pending {
-                put(&mut d.now, *at, b);
-            }
-            d.now.resize(len, 0);
+        let from = at as usize / PAGE * PAGE;
+        let to = (at + len).next_multiple_of(PAGE as u64) as usize;
+        let inside = |at: usize| (from..to).contains(&at);
+        for (at, b) in d.lost.extract_if(.., |(at, _)| inside(*at)) {
+            let mut disk = vec![0; b.len()];
+            let there = d.durable.get(at..).unwrap_or_default();
+            let n = there.len().min(b.len());
+            disk[..n].copy_from_slice(&there[..n]);
+            put(&mut d.now, at, &disk);
+        }
+        for (at, b) in &d.pending {
+            put(&mut d.now, *at, b);
         }
         true
     }
+}
+
+const PAGE: usize = 4096;
+
+/// 写下的一段按 512 字节分开：断电、出错时各自在或不在。
+fn sectors((at, b): &(usize, Vec<u8>)) -> Vec<(usize, &[u8])> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < b.len() {
+        let to = b.len().min(((at + from) / 512 + 1) * 512 - at);
+        out.push((at + from, &b[from..to]));
+        from = to;
+    }
+    out
 }

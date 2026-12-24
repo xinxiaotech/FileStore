@@ -82,6 +82,8 @@
 | 合并（段文件） | merge | 按钮“现在就合并” | 把几个段文件里还在用的 object 抄进新的，删掉旧的，腾出空间；和“整理”（重写零碎的 slice）是两回事 |
 | 删除记录 | delete record，`Kind::Delete` | | 段文件里没有内容的一条，说明哪个段文件里的哪一条 object 记录删掉了 |
 | 目录记录 | directory record，`Kind::Directory`，类型 `Directory` | | 段文件末尾的一条，列出里面全部的 object 和删除记录 |
+| 记录号 | record number，`seq` | | 段文件里每条 object 记录一个的 64 位数，每次接入从随机数开始，合并时不变；删除记录靠它认准一条 |
+| 结尾 | end record，`Kind::End`，类型 `End` | | 段文件最后的 64 字节，指出最近的目录记录在哪里、是不是正常停下的 |
 | 合并一步 | `merge_step`，`MergeStep`、`MergeUrgency` | | 段文件驱动合并的单位：上层给出最多抄多少、有多急，返回做了多少、还剩多少 |
 | 删掉了、还占着 | `reclaimable`（`Stat` 的字段） | | object 已经删掉、它在段文件里占的地方还没有腾出来 |
 | 身份标记 | `identity` | | 写在存储位置里的存储位置 ID，接入和上线时核对，防止接错 |

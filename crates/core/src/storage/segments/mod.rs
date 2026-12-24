@@ -138,6 +138,8 @@ impl Engine {
             tuning,
         };
         if write {
+            // 上次合并到一半留下的旧的。删不掉的以后再试。
+            let _ = engine.tidy();
             engine.make_spare();
         }
         Ok(engine)

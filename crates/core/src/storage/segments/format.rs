@@ -129,14 +129,31 @@ impl FileHead {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Object = 1,
-    /// 某个段文件里的某一条 object 记录删掉了。
+    /// 某一条 object 记录删掉了。
     Delete = 2,
     /// 这个段文件里全部 object 和删除记录的列表。
     Directory = 3,
     /// 这个段文件由哪几个合并来。
     Sources = 4,
-    /// 文件最后 64 字节：目录记录从哪里开始。
+    /// 写在目录记录后面，或者正常停下时单独写在末尾：最近的一条目录记录从哪里开始。
     End = 5,
+}
+
+/// [`Kind::End`] 的一项：正常停下时写的，以后还接着往这个文件里写。
+const CONTINUES: u32 = 1;
+/// [`Kind::End`] 的一项：目录记录紧挨在它前面。
+const ADJACENT: u32 = 2;
+
+/// 读出来的 [`Kind::End`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct End {
+    /// 最近的一条目录记录从哪里开始；之后写的还没有列进目录。还没有写过目录时没有。
+    pub directory: Option<u64>,
+    /// 目录紧挨在前面：全部列在里面。
+    pub adjacent: bool,
+    pub continues: bool,
+    /// 哪里之前的都落过盘。
+    pub settled: u64,
 }
 
 impl Kind {
@@ -159,11 +176,14 @@ pub struct RecordHead {
     pub kind: Kind,
     /// object id；[`Kind::End`] 的是段文件的编号，其余的是 0。
     pub id: [u8; 16],
-    /// 后面的内容多少字节。删除记录没有内容，这里是删掉的那一条先后号的低 32 位。
+    /// 后面的内容多少字节。[`Kind::End`] 没有内容，这里是 [`CONTINUES`]、[`ADJACENT`]。
     pub value: u32,
     /// 这一批从哪里开始，以 [`UNIT`] 计：写它的时候，这之前的都已经落盘。
     pub since: u32,
-    /// 先后号。
+    /// 这条 object 记录的号，合并抄的时候不变；删除记录的是它删掉的那一条的号。
+    ///
+    /// 每次接入从一个随机数开始，写一个 object 加一：几份拷贝各自往下写的不会有一样的，所以 id 和号都对得上
+    /// 就是同一次写下的。
     pub seq: u64,
     /// 内容的校验和。删除记录的是删掉的那条所在的段文件；[`Kind::End`] 的前 8 字节是目录记录从哪里开始。
     pub sum: [u8; 16],
@@ -210,25 +230,35 @@ impl RecordHead {
         })
     }
 
-    /// `since`：这之前的都落过盘。
-    pub fn end(segment: &SegmentId, directory: u64, since: u64) -> Self {
+    pub fn end(segment: &SegmentId, e: &End) -> Self {
         let mut sum = [0; 16];
-        sum[..8].copy_from_slice(&directory.to_le_bytes());
+        sum[..8].copy_from_slice(&e.directory.unwrap_or(0).to_le_bytes());
+        let flag = |on: bool, bit| if on { bit } else { 0 };
         Self {
             kind: Kind::End,
             id: segment.bytes(),
-            value: 0,
-            since: units(since),
+            value: flag(e.continues, CONTINUES) | flag(e.adjacent, ADJACENT),
+            since: units(e.settled),
             seq: 0,
             sum,
         }
     }
 
-    /// 文件最后 64 字节：段文件的编号，目录记录从哪里开始，哪里之前的都落过盘。不必先知道编号，里面写着。
-    pub fn decode_end(at: u64, b: &[u8; HEAD]) -> Option<(SegmentId, u64, u64)> {
+    /// [`Self::end`] 写下的是什么；`self` 不是 [`Kind::End`] 时没有。
+    pub fn as_end(&self) -> Option<End> {
+        let directory = u64_at(&self.sum, 0);
+        (self.kind == Kind::End).then(|| End {
+            directory: Some(directory).filter(|d| *d != 0),
+            adjacent: self.value & ADJACENT != 0,
+            continues: self.value & CONTINUES != 0,
+            settled: u64::from(self.since) * UNIT,
+        })
+    }
+
+    /// 文件最后 64 字节。不必先知道段文件的编号，里面写着。
+    pub fn decode_end(at: u64, b: &[u8; HEAD]) -> Option<(SegmentId, End)> {
         let id = SegmentId::from_bytes(&array(b, 4));
-        let head = Self::decode(&id, at, b).filter(|h| h.kind == Kind::End)?;
-        Some((id, u64_at(&head.sum, 0), u64::from(head.since) * UNIT))
+        Some((id, Self::decode(&id, at, b)?.as_end()?))
     }
 
     /// 后面的内容多长。
@@ -272,11 +302,6 @@ pub const ENTRY: usize = 48;
 impl Entry {
     pub fn offset(&self) -> u64 {
         u64::from(self.at) * UNIT
-    }
-
-    /// 先后号的低 32 位：索引和删除记录里只记这么多。
-    pub fn short_seq(&self) -> u32 {
-        self.seq as u32
     }
 
     pub fn size(&self) -> u64 {
@@ -327,8 +352,6 @@ impl Entry {
 pub struct Directory {
     pub location: LocationId,
     pub segment: SegmentId,
-    /// 正常停下时写的，以后还接着往这个文件里写。
-    pub continues: bool,
     /// 没写完的尾巴从哪里到哪里；没有时两个一样。
     pub tail: (u64, u64),
     pub entries: Vec<Entry>,
@@ -342,18 +365,21 @@ impl Directory {
         (DIRECTORY_HEAD + count * ENTRY) as u64
     }
 
+    /// 整条目录记录，连同后面的 64 字节，一共占多少。
+    pub fn size_of(count: usize) -> u64 {
+        2 * UNIT + aligned(Self::len_of(count))
+    }
+
     pub fn encode(
         location: LocationId,
         segment: SegmentId,
-        continues: bool,
         tail: (u64, u64),
         entries: &[Entry],
     ) -> Vec<u8> {
         let mut b = Vec::with_capacity(Self::len_of(entries.len()) as usize);
         b.extend_from_slice(&location.0);
         b.extend_from_slice(&segment.bytes());
-        b.extend_from_slice(&u32::from(continues).to_le_bytes());
-        b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(entries.len() as u64).to_le_bytes());
         b.extend_from_slice(&tail.0.to_le_bytes());
         b.extend_from_slice(&tail.1.to_le_bytes());
         b.resize(DIRECTORY_HEAD, 0);
@@ -371,7 +397,7 @@ impl Directory {
     /// 内容的校验和已经对过。
     pub fn decode(b: &[u8]) -> Option<Self> {
         let (head, rest) = b.split_at_checked(DIRECTORY_HEAD)?;
-        if rest.len() as u64 != u64::from(u32_at(head, 36)) * ENTRY as u64 {
+        if rest.len() as u64 != u64_at(head, 32).saturating_mul(ENTRY as u64) {
             return None;
         }
         let entry = |b: &[u8; ENTRY]| {
@@ -392,7 +418,6 @@ impl Directory {
         Some(Self {
             location: LocationId(array(head, 0)),
             segment: SegmentId::from_bytes(&array(head, 16)),
-            continues: u32_at(head, 32) & 1 == 1,
             tail: (u64_at(head, 40), u64_at(head, 48)),
             entries: rest
                 .as_chunks::<ENTRY>()
@@ -404,22 +429,14 @@ impl Directory {
     }
 }
 
-/// 合并的一个来源：段文件和它那时候多长。
-pub type Source = (SegmentId, u64);
-
-pub fn encode_sources(sources: &[Source]) -> Vec<u8> {
-    sources
-        .iter()
-        .flat_map(|(id, len)| [&id.bytes()[..], &len.to_le_bytes()[..]].concat())
-        .collect()
+/// 合并来源记录的内容：由哪几个段文件合并来。
+pub fn encode_sources(sources: &[SegmentId]) -> Vec<u8> {
+    sources.iter().flat_map(SegmentId::bytes).collect()
 }
 
-pub fn decode_sources(b: &[u8]) -> Vec<Source> {
-    b.as_chunks::<24>()
-        .0
-        .iter()
-        .map(|b| (SegmentId::from_bytes(&array(b, 0)), u64_at(b, 16)))
-        .collect()
+pub fn decode_sources(b: &[u8]) -> Vec<SegmentId> {
+    let ids = b.as_chunks::<16>().0.iter();
+    ids.map(SegmentId::from_bytes).collect()
 }
 
 fn array<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
@@ -522,17 +539,25 @@ mod tests {
         assert_eq!((e.offset(), e.size(), d.size()), (640, 192, 64));
         assert_eq!(d.target(), S);
         let location = LocationId([1; 16]);
-        let b = Directory::encode(location, S, true, (64, 128), &[e, d]);
+        let b = Directory::encode(location, S, (64, 128), &[e, d]);
         assert_eq!(b.len() as u64, Directory::len_of(2));
         let back = Directory::decode(&b).unwrap();
         assert_eq!(back.entries, [e, d]);
-        assert!(back.continues && back.segment == S && back.tail == (64, 128));
+        assert!(back.segment == S && back.tail == (64, 128));
         assert_eq!(Directory::decode(&b[..b.len() - 1]), None);
 
-        let end = RecordHead::end(&S, 4096, 640).encode(&S, 8192);
-        assert_eq!(RecordHead::decode_end(8192, &end), Some((S, 4096, 640)));
-        assert_eq!(RecordHead::decode_end(8256, &end), None);
-        let sources = [(S, 5), (S, 1 << 33)];
-        assert_eq!(decode_sources(&encode_sources(&sources)), sources);
+        for (directory, adjacent, continues) in [(Some(4096), true, false), (None, false, true)] {
+            let end = End {
+                directory,
+                adjacent,
+                continues,
+                settled: 640,
+            };
+            let b = RecordHead::end(&S, &end).encode(&S, 8192);
+            assert_eq!(RecordHead::decode_end(8192, &b), Some((S, end)));
+            assert_eq!(RecordHead::decode_end(8256, &b), None);
+        }
+        let other = SegmentId { number: 8, ..S };
+        assert_eq!(decode_sources(&encode_sources(&[S, other])), [S, other]);
     }
 }

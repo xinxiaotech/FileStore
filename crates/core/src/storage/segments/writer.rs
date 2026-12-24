@@ -8,9 +8,11 @@ use std::sync::{Arc, MutexGuard};
 use super::super::root::classify;
 use super::super::{ObjectId, StorageError};
 use super::files::{SEGMENT, SegmentFile, write_all};
-use super::format::{Entry, FileHead, MAX_OBJECT, SegmentId, UNIT, aligned, sum16, units};
-use super::index::{Deleted, Gone, Listing, Segment};
-use super::recover::NewDirectory;
+use super::format::{
+    Directory, End, Entry, FileHead, MAX_OBJECT, SegmentId, UNIT, aligned, sum16, units,
+};
+use super::index::{Deleted, Listing, Segment};
+use super::recover::{NewDirectory, write_end};
 use super::{Engine, State};
 use crate::util::caught;
 
@@ -22,8 +24,28 @@ pub struct Active {
     /// 写到哪里了：之前的都已经落盘。
     pub end: u64,
     pub entries: Vec<Entry>,
-    /// 上次正常停下时写的目录记录还在末尾，之后没有写过。
+    pub covered: Covered,
+    /// 正常停下时写的结尾还在末尾，之后没有写过。
+    pub stopped: bool,
+}
+
+/// 文件里最近的一条目录列到哪里。
+#[derive(Clone, Copy)]
+pub struct Covered {
+    /// 从哪里开始；还没有写过时没有。
     pub directory: Option<u64>,
+    /// 它结束的地方：之后写的不在里面。
+    pub to: u64,
+}
+
+impl Active {
+    /// 不再往里写时，列表在哪里。
+    fn listing(self) -> Listing {
+        match self.covered.directory {
+            Some(at) if self.covered.to == self.end => Listing::Disk(at),
+            _ => Listing::Memory(self.entries),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,25 +92,21 @@ impl Batch {
             id: d.id,
             at: 0,
             delete: true,
-            value: d.seq,
-            seq: 0,
+            value: 0,
+            seq: d.seq,
             sum: d.target.bytes(),
         });
-        let puts = self.puts.iter().map(|p| Entry {
+        let puts = self.puts.iter().zip(0..).map(|(p, n)| Entry {
             id: p.id,
             at: 0,
             delete: false,
             value: p.len,
-            seq: 0,
+            seq: self.seq.wrapping_add(n),
             sum: p.sum,
         });
-        (deletes.chain(puts).zip(self.seq..))
-            .map(|(e, seq)| {
-                let e = Entry {
-                    at: units(at),
-                    seq,
-                    ..e
-                };
+        (deletes.chain(puts))
+            .map(|e| {
+                let e = Entry { at: units(at), ..e };
                 at += e.size();
                 e
             })
@@ -169,7 +187,7 @@ impl Engine {
         let refuse = |s: &State| {
             if s.closed {
                 Err(StorageError::Unavailable)
-            } else if s.index.objects.contains_key(&id) || s.queue.ids.contains(&id) {
+            } else if s.index.stored(&id) || s.queue.ids.contains(&id) {
                 Err(StorageError::AlreadyExists)
             } else {
                 Ok(())
@@ -283,7 +301,7 @@ impl Engine {
         let mut deletes = std::mem::take(&mut s.index.deleted);
         if !deletes.is_empty() {
             // 那个段文件已经没有了的，不用写。
-            let needs = s.index.needs(&[]);
+            let needs = s.index.needs();
             deletes.retain(|d| needs.wants(&d.target));
             // 盘满时要放得进让出来的空间。
             let most = (self.tuning.spare / 2 / UNIT) as usize;
@@ -301,7 +319,7 @@ impl Engine {
             puts.extend(s.queue.waiting.pop_front());
         }
         let seq = s.index.next_seq;
-        s.index.next_seq += (puts.len() + deletes.len()) as u64;
+        s.index.next_seq = seq.wrapping_add(puts.len() as u64);
         Batch { puts, deletes, seq }
     }
 
@@ -331,7 +349,7 @@ impl Engine {
         let a = w.active.as_mut().expect("刚建好");
         let entries = batch.entries(a.end);
         let since = units(a.end);
-        a.directory = None;
+        a.stopped = false;
         let wrote = (|| {
             let mut out = Appender::new(&*a.file, a.end);
             let (deletes, puts) = entries.split_at(batch.deletes.len());
@@ -388,6 +406,7 @@ impl Engine {
             count: 0,
             listing: Listing::Memory(Vec::new()),
             kept: None,
+            doubt: false,
             merging: false,
         });
         Ok(Active {
@@ -396,7 +415,11 @@ impl Engine {
             file,
             end: UNIT,
             entries: Vec::new(),
-            directory: None,
+            covered: Covered {
+                directory: None,
+                to: UNIT,
+            },
+            stopped: false,
         })
     }
 
@@ -405,21 +428,19 @@ impl Engine {
         let Some(mut a) = w.active.take() else {
             return;
         };
-        let _ = self.add_directory(&mut a, false);
+        if a.covered.to != a.end {
+            let _ = self.add_directory(&mut a, false);
+        }
         let mut s = self.lock();
         let seg = (s.index.segments.get_mut(&a.slot)).expect("正在写的在索引里");
         seg.active = false;
         seg.len = a.file.len().unwrap_or(a.end).max(a.end);
-        seg.listing = match a.directory {
-            Some(at) => Listing::Disk(at),
-            None => Listing::Memory(a.entries),
-        };
+        // 目录写了一半的。
+        seg.objects += seg.len - a.end;
+        seg.listing = a.listing();
     }
 
     fn add_directory(&self, a: &mut Active, continues: bool) -> io::Result<()> {
-        if a.directory.is_some() {
-            return Ok(());
-        }
         let at = a.end;
         let new = NewDirectory {
             location: self.location,
@@ -432,7 +453,34 @@ impl Engine {
         let end = new.write(&*a.file, at)?;
         a.file.sync()?;
         a.end = end;
-        a.directory = Some(at);
+        a.covered = Covered {
+            directory: Some(at),
+            to: end,
+        };
+        a.stopped = continues;
+        Ok(())
+    }
+
+    /// 正常停下：下次接入时接着往里写，不用从头读。
+    ///
+    /// 目录列的是全部，每次都写的话，写一点就停一次的（每条命令是一个进程）会把盘写满；所以上次的目录之后
+    /// 写的比目录还少时，只写 64 字节，说目录在哪里，下次接入再读一遍之后写的这些。
+    fn stop(&self, a: &mut Active) -> io::Result<()> {
+        if a.stopped || a.entries.is_empty() {
+            return Ok(());
+        }
+        if a.end - a.covered.to >= Directory::size_of(a.entries.len()) {
+            return self.add_directory(a, true);
+        }
+        let end = End {
+            directory: a.covered.directory,
+            adjacent: false,
+            continues: true,
+            settled: a.end,
+        };
+        a.end = write_end(&*a.file, &a.id, a.end, &end)?;
+        a.file.sync()?;
+        a.stopped = true;
         Ok(())
     }
 
@@ -448,7 +496,7 @@ impl Engine {
     /// 有没有 [`Self::flush`] 要做的。
     pub fn has_chores(&self) -> bool {
         let s = self.lock();
-        let needs = s.index.needs(&[]);
+        let needs = s.index.needs();
         !s.index.deleted.is_empty()
             || !s.index.gone.is_empty()
             || (s.index.segments.values())
@@ -486,10 +534,7 @@ impl Engine {
         if let Some(a) = w.active.take_if(|a| unused(a)) {
             let seg = (s.index.segments.get_mut(&a.slot)).expect("正在写的在索引里");
             seg.active = false;
-            seg.listing = match a.directory {
-                Some(at) => Listing::Disk(at),
-                None => Listing::Memory(a.entries),
-            };
+            seg.listing = a.listing();
         }
         self.return_writer(&mut s, w);
     }
@@ -497,7 +542,7 @@ impl Engine {
     fn flush_deletes(&self) -> Result<(), StorageError> {
         loop {
             let (mut s, w) = self.take_writer(self.lock());
-            let needs = s.index.needs(&[]);
+            let needs = s.index.needs();
             s.index.deleted.retain(|d| needs.wants(&d.target));
             if s.index.deleted.is_empty() {
                 self.return_writer(&mut s, w);
@@ -521,24 +566,15 @@ impl Engine {
             let gone = {
                 let mut s = self.lock();
                 let index = &mut s.index;
-                let needs = index.needs(&[]);
-                // 合并出来的在旧的都删掉之前要留着：靠它说明旧的不算数。
-                let shields = |s: &Segment| {
-                    let from = s.sources.iter().flatten();
-                    { from }.any(|(id, _)| index.gone.iter().any(|g| g.id == *id))
-                };
-                let unused = |s: &Segment| !s.merging && index.unused(s, &needs) && !shields(s);
+                let needs = index.needs();
+                let unused = |s: &Segment| !s.merging && index.unused(s, &needs);
                 let slots: Vec<u32> = (index.segments.iter())
                     .filter(|(_, s)| unused(s))
                     .map(|(slot, _)| *slot)
                     .collect();
                 for slot in slots {
                     let s = index.segments.remove(&slot).expect("刚看到");
-                    index.gone.push(Gone {
-                        id: s.id,
-                        name: s.name,
-                        len: s.len,
-                    });
+                    index.gone.push(s.into());
                 }
                 index.gone.clone()
             };
@@ -568,7 +604,7 @@ impl Engine {
         }
     }
 
-    /// 正常停下：不再接收，等写着的写完，把删除记录落盘，写上目录：下次接入不用从头读，接着往后写。
+    /// 正常停下：不再接收，等写着的写完，把删除记录落盘，写上结尾：下次接入不用从头读，接着往后写。
     ///
     /// `write` 为假时（那里现在是别的盘）什么也不写，和断电一样。
     pub fn close(&self, write: bool) {
@@ -588,10 +624,8 @@ impl Engine {
         let _ = self.flush();
         let (s, mut w) = self.take_writer(self.lock());
         drop(s);
-        if let Some(a) = &mut w.active
-            && !a.entries.is_empty()
-        {
-            let _ = self.add_directory(a, true);
+        if let Some(a) = &mut w.active {
+            let _ = self.stop(a);
         }
         self.return_writer(&mut self.lock(), Writer::default());
     }
@@ -630,7 +664,7 @@ impl State {
         self.index.deleted.extend(failed.map(|e| Deleted {
             id: e.id,
             target: a.id,
-            seq: e.short_seq(),
+            seq: e.seq,
         }));
     }
 }

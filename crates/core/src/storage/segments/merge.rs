@@ -9,8 +9,8 @@ use super::super::root::{SEGMENT_TEMP, classify, temp_name};
 use super::super::{MergeBlocked, MergeStep, MergeUrgency, StorageError};
 use super::files::{SegmentFile, read_exact, write_all};
 use super::format::{
-    Directory, Entry, FileHead, Kind, RecordHead, SegmentId, Source, UNIT, aligned, encode_sources,
-    sum16, units,
+    Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
+    units,
 };
 use super::index::{Gone, Index, Listing, Needs, Place, Segment, path};
 use super::recover::{NewDirectory, read_directory};
@@ -26,7 +26,7 @@ struct Item {
 /// 做到一半的一次合并。
 pub struct Merging {
     inputs: Vec<u32>,
-    sources: Vec<Source>,
+    sources: Vec<SegmentId>,
     items: Vec<Item>,
     next: usize,
     /// 正在读的那个段文件。
@@ -65,7 +65,8 @@ fn qualifies(
         MergeUrgency::Routine => (2, tuning.segment / 8),
         MergeUrgency::LowSpace => (10, tuning.segment / 64),
         // 不管占多少，只要还有删掉了的内容。
-        MergeUrgency::All => return index.dead_content(s) > 0,
+        MergeUrgency::All if index.dead_content(s) > 0 => return true,
+        MergeUrgency::All => (2, tuning.segment / 8),
     };
     // 正在写的太小就不动它：很快又要换一个。
     dead > 0 && dead.saturating_mul(share) >= s.len && (!s.active || s.len >= least)
@@ -141,7 +142,7 @@ impl Engine {
     /// 这样做下去还能腾出多少。
     fn remaining(&self, how: MergeUrgency) -> u64 {
         let index = &self.lock().index;
-        let needs = index.needs(&[]);
+        let needs = index.needs();
         let doing = index.segments.values();
         let doing = doing.filter(|s| s.merging || qualifies(&self.tuning, index, s, how, &needs));
         doing.map(|s| index.dead(s, &needs)).sum()
@@ -153,7 +154,7 @@ impl Engine {
 
     /// 可以合并的，用不着的占得多的在前。
     fn candidates(&self, index: &Index, how: MergeUrgency) -> Vec<u32> {
-        let needs = index.needs(&[]);
+        let needs = index.needs();
         let mut found: Vec<(u64, u32)> = Vec::new();
         let mut small = Vec::new();
         for (slot, s) in &index.segments {
@@ -212,7 +213,7 @@ impl Engine {
             }
             // 小的要几个合在一起才有用，盘上只放得下一个时不做。
             if let [one] = inputs[..]
-                && s.index.dead(&s.index.segments[&one], &s.index.needs(&[])) == 0
+                && s.index.dead(&s.index.segments[&one], &s.index.needs()) == 0
             {
                 out.blocked = Some(MergeBlocked::NoSpace { need: None });
                 return Ok(None);
@@ -291,19 +292,22 @@ impl Engine {
         }
         let (id, sources) = {
             let mut s = self.lock();
-            let needs = s.index.needs(&inputs);
+            // 说到要合并的这几个的删除记录也留着：断电时它们可能还在，靠它们认得出哪些是删掉了的。
+            let needs = s.index.needs();
             items.retain(|i| match i.entry.delete {
-                true => needs.wants(&i.entry.target()),
+                true => needs.keeps(&s.index.segments[&i.slot], &i.entry.target()),
                 false => s.index.objects.get(&i.entry.id) == Some(&Place::new(i.slot, &i.entry)),
             });
-            let mut sources: Vec<Source> = Vec::new();
+            let mut sources: Vec<SegmentId> = Vec::new();
             for slot in &inputs {
                 let input = &s.index.segments[slot];
-                sources.push((input.id, input.len));
-                // 早该删掉、还在盘上的，也要由新的说明它不算数了。
+                sources.push(input.id);
+                // 它的来源还在盘上的，也写上：里面有同样的 object。
                 let from = input.sources.iter().flatten();
-                sources.extend(from.filter(|(id, _)| s.index.gone.iter().any(|g| g.id == *id)));
+                sources.extend(from.filter(|id| needs.present(id)));
             }
+            sources.sort_unstable();
+            sources.dedup();
             s.index.next_number += 1;
             (SegmentId::new(s.index.next_number - 1), sources)
         };
@@ -360,7 +364,7 @@ impl Engine {
             .open(&name, false)
             .and_then(|f| read_directory(&*f, &id, at));
         match read {
-            Ok(Some(d)) => Ok(d.entries),
+            Ok(Some((d, _))) => Ok(d.entries),
             Ok(None) => Err(Stopped::Unreadable(
                 slot,
                 "的目录坏了，重新接入时再看".into(),
@@ -456,6 +460,7 @@ impl Engine {
                     id: m.id,
                     name: m.id.file_name(),
                     len: m.end,
+                    sources: m.sources.clone(),
                 });
             }
             return Err(Stopped::Other(classify(&e)));
@@ -465,7 +470,7 @@ impl Engine {
 
     /// 索引改指新的，删掉旧的。返回腾出多少。
     fn switch(&self, m: Merging) -> Result<u64, StorageError> {
-        let directory = m.end - UNIT - UNIT - aligned(Directory::len_of(m.copied.len()));
+        let directory = m.end - Directory::size_of(m.copied.len());
         {
             let mut s = self.lock();
             let mut deletes = BTreeMap::new();
@@ -485,6 +490,7 @@ impl Engine {
                 count: m.copied.len(),
                 listing: Listing::Disk(directory),
                 kept: None,
+                doubt: false,
                 merging: false,
             });
             for (e, old) in &m.copied {
@@ -496,11 +502,7 @@ impl Engine {
             let State { index, .. } = &mut *s;
             for slot in &m.inputs {
                 let old = index.segments.remove(slot).expect("合并着的不会删");
-                index.gone.push(Gone {
-                    id: old.id,
-                    name: old.name,
-                    len: old.len,
-                });
+                index.gone.push(old.into());
             }
         }
         // Windows 上打开着的删不干净。
