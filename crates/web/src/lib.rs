@@ -13,6 +13,7 @@ mod counts;
 mod dav;
 mod drivers_api;
 mod encryption_api;
+mod file_info_api;
 mod files_api;
 mod fs_api;
 pub mod http;
@@ -32,6 +33,7 @@ mod setup;
 mod snapshot_api;
 mod status_api;
 mod tasks_api;
+mod transfer_api;
 mod webdav_api;
 
 pub use filestore_core::events::Events;
@@ -217,17 +219,17 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/repair/resume" => repair_api::resume(svc, req),
         "/api/recovery-hold/release" => repair_api::release_hold(svc, req),
         "/api/ls" => files_api::ls(svc, req),
-        "/api/file" => files_api::file(svc, req),
-        "/api/file/tags" => files_api::set_tags(svc, req),
-        "/api/file/tile" => files_api::tile(svc, req),
-        "/api/file/verify" => files_api::verify(svc, req),
-        "/api/file/verify/start" => files_api::verify_control(svc, req, "start"),
-        "/api/file/verify/cancel" => files_api::verify_control(svc, req, "cancel"),
-        "/api/file/verify/close" => files_api::verify_control(svc, req, "close"),
+        "/api/file" => file_info_api::file(svc, req),
+        "/api/file/tags" => file_info_api::set_tags(svc, req),
+        "/api/file/tile" => file_info_api::tile(svc, req),
+        "/api/file/verify" => file_info_api::verify(svc, req),
+        "/api/file/verify/start" => file_info_api::verify_control(svc, req, "start"),
+        "/api/file/verify/cancel" => file_info_api::verify_control(svc, req, "cancel"),
+        "/api/file/verify/close" => file_info_api::verify_control(svc, req, "close"),
         "/api/du" => files_api::du(svc, req),
-        "/api/download/check" => files_api::download_check(svc, req),
-        "/api/download" => files_api::download(svc, req),
-        "/api/upload" => files_api::upload(svc, req),
+        "/api/download/check" => transfer_api::download_check(svc, req),
+        "/api/download" => transfer_api::download(svc, req),
+        "/api/upload" => transfer_api::upload(svc, req),
         "/api/mkdir" => files_api::mkdir(svc, req),
         "/api/delete" => files_api::delete(svc, req),
         "/api/rename" => files_api::rename(svc, req),
