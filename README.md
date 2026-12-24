@@ -52,7 +52,7 @@ filestore mount /mnt/filestore       # 挂载成普通目录（挂载点是一�
 filestore policy set --copies 2      # 每个 object 存两份，要有两个存储位置
 ```
 
-机械硬盘上要存大量小文件时，可以把 `--driver local-dir` 换成 `--driver local-segments`：内容不再一个 object 一个文件，而是依次写进少数几个大文件（段文件）。代价是删除之后要合并才腾出空间，**现在还不会自动合并**，只有里面全部删掉了的段文件会自动删掉。同一个目录添加之后不能换驱动。各驱动的配置项见 `filestore driver list`。
+机械硬盘上要存大量小文件时，可以把 `--driver local-dir` 换成 `--driver local-segments`：内容不再一个 object 一个文件，而是依次写进少数几个大文件（段文件）。代价是坏一个文件丢得更多，删除之后也要等后台合并才腾出空间。同一个目录添加之后不能换驱动。怎么选、怎么把已有的换过来见[教程](docs/guide/segment-files.md)。各驱动的配置项见 `filestore driver list`。
 
 想让局域网里别的电脑、或 k3s 的 Pod 用它的空间，见[经 NFS 共享的教程](docs/guide/nfs.md)。
 
@@ -178,7 +178,7 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 ## 文档
 
-教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)、[加密和主密钥](docs/guide/encryption.md)。
+教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)、[加密和主密钥](docs/guide/encryption.md)、[机械硬盘上小文件很多：合成大文件](docs/guide/segment-files.md)。
 
 设计文档在 [docs/design](docs/design/README.md)，实现状态在 [docs/design/status.md](docs/design/status.md)。给 agent 的工作约定见 [AGENTS.md](AGENTS.md)。
 
