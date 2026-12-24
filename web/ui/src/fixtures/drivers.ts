@@ -35,7 +35,7 @@ export const rclone: DriverInfo = {
   dir: `${DIR}/rclone`,
   fingerprint: '6f1c0e8a5b9d4c27e3f8a1b2c4d5e6f70819a2b3c4d5e6f7a8b9c0d1e2f3a4b5',
   settings: [
-    setting({ key: 'remote', label: '远端名称', kind: 'text', required: true, help: '用 rclone config 配好的远端的名字，rclone listremotes 能列出来。FileStore 现在不加密，网盘服务商看得到内容：建议先在 rclone 里建一个 crypt 远端套在外面，这里填那个 crypt 远端' }),
+    setting({ key: 'remote', label: '远端名称', kind: 'text', required: true, help: '用 rclone config 配好的远端的名字，rclone listremotes 能列出来。存储位置保持加密（默认）时，网盘服务商看不到内容，不用再套 crypt 远端' }),
     setting({ key: 'path', label: '远端里的目录', kind: 'text', required: true, help: '专门给 FileStore 用的一个目录，没有时会建；对象存储要带上桶名，例如 我的桶/filestore' }),
   ],
   network: true,

@@ -23,6 +23,9 @@ export interface SnapshotResult {
   size: number
   /** 放成了的存储位置。 */
   written: string[]
+  /** 那里最新的一份之后元数据库没有变过、不用再放的，和经过网络、这一天里放过的存储位置。 */
+  unchanged?: string[]
+  recent?: string[]
   /** 按规则跳过的存储位置和原因（只读、排空中、下线、离线、放不下、驱动没有快照区）。 */
   skipped: { location: string; reason: string }[]
   /** 试了没放成的存储位置和原因。 */

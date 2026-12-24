@@ -16,6 +16,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::clock::Clock;
 use crate::data::DataError;
+use crate::keys::KeyId;
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
@@ -65,6 +66,22 @@ pub struct LocationRecord {
     /// 回到的期望状态：下线或排空之前的期望状态（启用或只读），上线和取消排空时回到它。
     /// 不在下线或排空时、或者不知道之前是什么时，是启用。
     pub resume_desired: DesiredState,
+    /// 现在写入用的数据密钥；全 0 是不加密。
+    pub key_id: KeyId,
+}
+
+impl LocationRecord {
+    /// 新写的副本要不要加密。
+    pub fn encrypted(&self) -> bool {
+        !self.key_id.is_plain()
+    }
+
+    fn copy_overhead(&self) -> u64 {
+        match self.encrypted() {
+            true => crate::keys::COPY_OVERHEAD as u64,
+            false => 0,
+        }
+    }
 }
 
 fn encode(config: &Config) -> String {
@@ -91,6 +108,20 @@ pub fn add(
     driver: &str,
     config: Config,
 ) -> Result<LocationRecord, ControlError> {
+    add_with(meta, drivers, clock, name, driver, config, false)
+}
+
+/// 同 [`add`]；`encrypt` 时从一开始就加密：打开它要用的密钥先存好、读回来核对过，才算添加成功，没有
+/// 不加密的内容写进去过。
+pub fn add_with(
+    meta: &Meta,
+    drivers: &dyn DriverSource,
+    clock: &dyn Clock,
+    name: &str,
+    driver: &str,
+    config: Config,
+    encrypt: bool,
+) -> Result<LocationRecord, ControlError> {
     if name.is_empty() {
         return Err(ControlError("名称不能为空".into()));
     }
@@ -110,6 +141,9 @@ pub fn add(
     })?;
     if taken > 0 {
         return Err(ControlError(format!("名称 {name} 已被使用")));
+    }
+    if encrypt {
+        crate::encryption::ready(meta).map_err(|e| ControlError(e.to_string()))?;
     }
     let d = drivers.find(driver).map_err(ControlError)?;
     let config = d.complete(config);
@@ -140,6 +174,23 @@ pub fn add(
             Ok(())
         })
         .map_err(|e| take_back(store.as_ref(), id, format!("没能记下这个存储位置：{e}")))?;
+        let key_id = if encrypt {
+            crate::encryption::turn_on(meta, id, store.as_ref()).map_err(|e| {
+                let _ = meta.with(|c| {
+                    for table in ["data_key", "location"] {
+                        c.execute(
+                            &format!("DELETE FROM {table} WHERE location_id=?1"),
+                            params![id.0.as_slice()],
+                        )?;
+                    }
+                    Ok(())
+                });
+                crate::keys::file::remove_all(meta, id, store.as_ref());
+                take_back(store.as_ref(), id, format!("没能启用加密：{e}"))
+            })?
+        } else {
+            KeyId::PLAIN
+        };
         Ok(LocationRecord {
             id,
             name: name.into(),
@@ -152,6 +203,7 @@ pub fn add(
             check_every: None,
             auto_online: true,
             resume_desired: DesiredState::Enabled,
+            key_id,
         })
     })();
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
@@ -195,7 +247,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
             "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve,
-                    check_every, resume_desired, auto_online
+                    check_every, resume_desired, auto_online, key_id
              FROM location ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -211,6 +263,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, bool>(10)?,
+                crate::keys::key_at(r, 11)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -233,6 +286,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 check_every,
                 resume,
                 auto_online,
+                key_id,
             )| {
                 let id: [u8; 16] = id
                     .try_into()
@@ -255,6 +309,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                         Some(DesiredState::ReadOnly) => DesiredState::ReadOnly,
                         _ => DesiredState::Enabled,
                     },
+                    key_id,
                 })
             },
         )
@@ -685,7 +740,15 @@ pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Resul
     Ok(())
 }
 
-/// 移除一个存储位置的记录（不动里面的文件）。
+/// 全部存储位置的 id。
+pub(crate) fn ids(c: &rusqlite::Connection) -> Result<Vec<LocationId>, DataError> {
+    let mut st = c.prepare("SELECT location_id FROM location ORDER BY location_id")?;
+    let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|id| Ok(LocationId(crate::data::to16(id?)?)))
+        .collect()
+}
+
+/// 移除一个存储位置的记录（不动里面的文件）。它的密钥留在元数据库里。
 ///
 /// 默认只在它已经空了（没有副本、没有待删除的文件）、并且期望状态不是启用或只读（还可能有
 /// 新的写入）时才允许；待启用的什么都没放过，直接就能移除。被隔离的副本不挡移除：它们的记录一并丢掉，文件留在原处。`force` 时
@@ -755,6 +818,8 @@ pub fn remove_confirmed(
         )?;
         forget_replicas(&tx, id)?;
         tx.execute("DELETE FROM location WHERE location_id=?1", params![loc])?;
+        crate::unchecked::forget(&tx, id)?;
+        crate::keys::file::note_unopened(&tx, id, &[])?;
         if force {
             crate::data::request_full_reconcile(&tx)?;
         }
@@ -809,7 +874,15 @@ fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>
         )));
     }
     let waiting = count("SELECT COUNT(*) FROM gc_queue WHERE location_id=?1")?;
-    Ok((waiting > 0).then(|| format!("这里还有 {waiting} 个文件等待删除，等回收完成再移除")))
+    if waiting > 0 {
+        return Ok(Some(format!(
+            "这里还有 {waiting} 个文件等待删除，等回收完成再移除"
+        )));
+    }
+    let unchecked = crate::unchecked::of(c, id)?.is_some();
+    Ok(unchecked.then(|| {
+        "元数据库和它可能不是同一个时候的，还没有整个查过它：记录说它是空的，上面也可能有只有这一份的数据。先让它上线检查一遍；接不上了、或者确定不要里面的东西了，再强制移除".into()
+    }))
 }
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。
@@ -824,6 +897,7 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
                 .iter()
                 .find(|(id, _)| *id == r.id)
                 .map_or((None, None), |(_, m)| m.health().space());
+            let overhead = r.copy_overhead();
             LocationInfo {
                 id: r.id,
                 name: r.name,
@@ -837,6 +911,7 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
                 },
                 free: space.1,
                 reserve: effective_reserve(r.reserve, global, space.0).2,
+                overhead,
             }
         })
         .collect())
@@ -1099,13 +1174,13 @@ impl LiveLocations {
         if self.health_of(rec.id).is_some() {
             return false;
         }
-        let mut result = attach_one(rec, drivers);
+        let mut result = attach_one(&self.meta, rec, drivers);
         // 添加它的命令记下它之后才放开目录里的锁：等它一下。
         for _ in 0..20 {
             match &result {
                 Err(e) if e.to_string().contains(crate::storage::BUSY) => {
                     std::thread::sleep(std::time::Duration::from_millis(100));
-                    result = attach_one(rec, drivers);
+                    result = attach_one(&self.meta, rec, drivers);
                 }
                 _ => break,
             }
@@ -1147,7 +1222,7 @@ impl LiveLocations {
         if self.health_of(rec.id).is_some() {
             return Ok(());
         }
-        let store = attach_one(&rec, drivers).map_err(|e| e.to_string())?;
+        let store = attach_one(&self.meta, &rec, drivers).map_err(|e| e.to_string())?;
         self.put_attached(layer, rec.id, store, false);
         self.still_wanted(rec.id, false).map(drop).map_err(|e| {
             self.close(layer, rec.id);
@@ -1436,7 +1511,7 @@ impl LiveLocations {
             self.set_problem(rec.id, why);
         }
         self.close(layer, rec.id);
-        let store = match attach_one(rec, drivers) {
+        let store = match attach_one(&self.meta, rec, drivers) {
             Ok(s) => s,
             Err(e) => {
                 let err = match e {
@@ -1566,6 +1641,7 @@ impl crate::placement::Locations for LiveLocations {
                 let h = self.health_of(r.id);
                 let online = h.as_ref().is_some_and(|h| h.online());
                 let (total, free) = h.as_ref().map_or((None, None), |h| h.space());
+                let overhead = r.copy_overhead();
                 LocationInfo {
                     id: r.id,
                     name: r.name,
@@ -1579,6 +1655,7 @@ impl crate::placement::Locations for LiveLocations {
                     },
                     free,
                     reserve: effective_reserve(r.reserve, global, total).2,
+                    overhead,
                 }
             })
             .collect()
@@ -1684,6 +1761,7 @@ impl fmt::Display for AttachError {
 
 /// 接入一个存储位置：打开实例并核对身份标记。
 fn attach_one(
+    meta: &Meta,
     rec: &LocationRecord,
     drivers: &dyn DriverSource,
 ) -> Result<Arc<dyn ObjectStore>, AttachError> {
@@ -1695,7 +1773,16 @@ fn attach_one(
     let r = match store.identity_from_device() {
         // 身份对上了才独占、清理（接着别的盘时那里的东西一点不动）。
         Ok(Some(id)) if id == rec.id => match store.claim(rec.id) {
-            Ok(()) => return Ok(Arc::from(store)),
+            // 里面有这台机器打不开的内容时不接入：读不懂的副本不是坏了。
+            Ok(()) => match crate::keys::file::check_in(
+                meta,
+                rec.id,
+                store.as_ref(),
+                rec.desired == DesiredState::Enabled,
+            ) {
+                Ok(()) => return Ok(Arc::from(store)),
+                Err(e) => AttachError::Other(e.to_string()),
+            },
             Err(e) => AttachError::Other(e.to_string()),
         },
         Ok(Some(other)) => AttachError::Mismatch(other),
@@ -1732,7 +1819,7 @@ pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, C
         let running: Vec<_> = records
             .iter()
             .map(|rec| {
-                s.spawn(move || attach_one(rec, drivers).map(|store| managed(rec.id, store)))
+                s.spawn(move || attach_one(meta, rec, drivers).map(|store| managed(rec.id, store)))
             })
             .collect();
         running

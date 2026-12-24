@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use crate::confirm_window::Recent;
 
 use super::{DataError, ObjectReplicas, Replica, to16};
+use crate::keys::key_at;
 use crate::storage::{LocationId, ObjectId};
 
 pub(crate) fn id_at(r: &rusqlite::Row<'_>, at: usize) -> Result<[u8; 16], DataError> {
@@ -49,7 +50,7 @@ impl<'c> ReplicaStream<'c> {
         Ok(Self {
             replicas: c.prepare(
                 "SELECT object_id, location_id, expire_at, fallback,
-                        quarantined_at IS NOT NULL, verified_at
+                        quarantined_at IS NOT NULL, verified_at, key_id
                  FROM replica ORDER BY +object_id, +location_id",
             )?,
             held,
@@ -90,6 +91,7 @@ impl ReplicaRows<'_> {
                     cache: expire.is_some(),
                     fallback: r.get(3)?,
                     held: false,
+                    key: key_at(r, 6)?,
                     recent: judged.is_some_and(|(recent, _)| recent.holds(verified)),
                 };
                 Some((ObjectId(id_at(r, 0)?), replica, r.get(4)?, verified, expire))

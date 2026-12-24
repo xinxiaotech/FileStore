@@ -391,6 +391,18 @@ impl Multi {
 
     /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
     /// 被隔离的副本：因为损坏而隔离的，文件留着；因为丢失而隔离的，没有文件。
+    /// 副本记录（算数的和被隔离的）说的那份副本在存储位置上的文件名：加密的和 object id 不同。
+    pub(super) fn file_name(&self, object: ObjectId, loc: LocationId) -> ObjectId {
+        let key = self.meta.with(|c| {
+            Ok(c.query_row(
+                "SELECT key_id FROM replica WHERE object_id=?1 AND location_id=?2",
+                rusqlite::params![object.0.as_slice(), loc.0.as_slice()],
+                |r| crate::keys::key_at(r, 0),
+            )?)
+        });
+        key.unwrap().stored_name(object)
+    }
+
     pub fn check_consistent(&self) -> Result<(), String> {
         let recorded = self.replicas();
         let quarantined = self.quarantined();
@@ -407,6 +419,7 @@ impl Multi {
                         })
                         .map(|((o, _), _)| *o),
                 )
+                .map(|o| self.file_name(o, lid(i)))
                 .collect();
             let have: HashSet<ObjectId> = control.object_ids().into_iter().collect();
             if want != have {
@@ -966,6 +979,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
         fallback: false,
         held: false,
         recent: false,
+        key: crate::keys::KeyId::PLAIN,
     }];
     let _ = m.layer.copy_replica(
         object,
@@ -1303,6 +1317,12 @@ enum Step {
     Fallback(bool),
     /// 备用存储位置点名第几个，和一个已经移除的。
     FallbackNamed(usize),
+    /// 启用或停用第几个存储位置的加密；已经启用的，换它的数据密钥。
+    Encrypt(usize, bool),
+    /// 换主密钥；真是怀疑泄露了。
+    ChangeMaster(bool),
+    /// 重写副本，收尾。
+    Rewrite,
 }
 
 /// 随机测试里轮换的策略：不同的份数、保底份数和计数键、同时写的份数、读缓存和写缓存，
@@ -1453,6 +1473,9 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Spare(i, b)),
         1 => any::<bool>().prop_map(Step::Fallback),
         1 => (0usize..4).prop_map(Step::FallbackNamed),
+        3 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Encrypt(i, b)),
+        1 => any::<bool>().prop_map(Step::ChangeMaster),
+        2 => Just(Step::Rewrite),
     ]
 }
 
@@ -1509,6 +1532,15 @@ fn run(steps: &[Step], unit: u64) -> Result<(), String> {
 /// `unit`：所有大小放大的倍数。
 fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(), String> {
     let m = Multi::stretched(4, copies(1), unit);
+    // 有加密的步骤时才准备主密钥：要落盘，慢一些。
+    let encrypts = |s: &Step| matches!(s, Step::Encrypt(..));
+    let _keys = steps.iter().any(encrypts).then(|| {
+        let dir = tempfile::tempdir().unwrap();
+        m.meta.keep_master_keys_in(dir.path().into());
+        let id = crate::keys::prepare_master(&m.meta, false).unwrap();
+        super::encryption::confirm(&m.meta, id);
+        dir
+    });
     let ids = [m.layer.create().unwrap(), m.layer.create().unwrap()];
     // 预览按文件计数，文件是有 inode 的 blob。
     for id in ids {
@@ -1528,6 +1560,39 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
                 m.layer
                     .compact_all_with(&mut |_, _| true)
                     .map_err(|e| format!("{n} compact all {e}"))?;
+            }
+            Step::Encrypt(i, on) => {
+                let name = format!("loc{i}");
+                let done = match crate::encryption::set_encrypted(&m.layer, &name, *on) {
+                    Ok(false) if *on => crate::encryption::change_data_key(&m.layer, &name),
+                    r => r.map(drop),
+                };
+                // 只有离线的（没有地方存密钥）做不成。
+                if let Err(e) = done
+                    && !e.to_string().contains("不在线")
+                {
+                    return Err(format!("{n} encrypt {e}"));
+                }
+            }
+            Step::ChangeMaster(leaked) => {
+                if crate::encryption::current_master(&m.meta).is_ok_and(|c| c.is_some()) {
+                    let id = crate::keys::prepare_master(&m.meta, true).unwrap();
+                    super::encryption::confirm(&m.meta, id);
+                    crate::encryption::change_master(&m.layer, *leaked)
+                        .map_err(|e| format!("{n} change master {e}"))?;
+                }
+            }
+            Step::Rewrite => {
+                let problems = crate::encryption::upkeep(&m.layer);
+                if !problems.is_empty() {
+                    return Err(format!("{n} upkeep {problems:?}"));
+                }
+                // 恢复保护期间不重写。
+                let r = m.layer.rewrite_copies_with(&mut |_, _| true);
+                if r.is_err() && m.layer.recovery_hold().unwrap().is_none() {
+                    return Err(format!("{n} rewrite {r:?}"));
+                }
+                crate::encryption::upkeep(&m.layer);
             }
             Step::Compression(on) => crate::compression::set(&m.meta, Some(*on)).unwrap(),
             Step::Write { file, off, data } => {
@@ -1654,10 +1719,11 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
                     .map(|(o, _)| o);
                 if let Some(object) = target {
                     let control = &m.controls[*i];
+                    let (id, object) = (object, m.file_name(object, lid(*i)));
                     let original = control.read_directly(object);
                     control.overwrite_directly(object, b"garbage".to_vec());
                     m.layer.check().map_err(|e| format!("{n} check {e}"))?;
-                    if !m.quarantined().contains_key(&(object, lid(*i)))
+                    if !m.quarantined().contains_key(&(id, lid(*i)))
                         && let Some(original) = original
                     {
                         control.overwrite_directly(object, original);
@@ -1706,7 +1772,9 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
         }
         // 因为损坏而隔离的副本，文件一直留着，直到用户确认删除。
         for ((o, l), reason) in m.quarantined() {
-            if reason == QuarantineReason::Corrupt && !m.controls[Multi::index_of(l)].contains(o) {
+            let file = m.file_name(o, l);
+            if reason == QuarantineReason::Corrupt && !m.controls[Multi::index_of(l)].contains(file)
+            {
                 return Err(format!("{n} {step:?} 之后被隔离的 {o:?}@{l:?} 的文件没了"));
             }
         }
@@ -1762,6 +1830,36 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
         // 持久副本补齐之后，留下的缓存副本（写缓存、读缓存、为保底份数留下的）都到期淘汰。
         m.layer.evict_expired().map_err(|e| e.to_string())?;
         m.layer.reclaim().map_err(|e| e.to_string())?;
+    }
+    // 重写做完：每份算数的副本都是存储位置现在的方式，旧的数据密钥一把不剩（被隔离的副本用着的除外）。
+    // 先收尾：离线过的，怀疑泄露之后的数据密钥这时才换。
+    crate::encryption::upkeep(&m.layer);
+    let left = m
+        .layer
+        .rewrite_copies_with(&mut |_, _| true)
+        .map_err(|e| format!("收尾 rewrite {e}"))?;
+    if left.failed + left.damaged + left.waiting.len() > 0 {
+        return Err(format!("收尾没有重写完：{left:?}"));
+    }
+    m.clock.advance(Duration::from_secs(3600));
+    m.layer.reclaim().map_err(|e| e.to_string())?;
+    let problems = crate::encryption::upkeep(&m.layer);
+    if !problems.is_empty() {
+        return Err(format!("收尾 upkeep {problems:?}"));
+    }
+    let stale: i64 = m
+        .meta
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT COUNT(*) FROM replica r JOIN location l USING(location_id)
+                         WHERE r.key_id <> l.key_id AND r.quarantined_at IS NULL)",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    if stale > 0 {
+        return Err(format!("收尾还有 {stale} 份旧的副本"));
     }
     for (id, model) in ids.iter().zip(&models) {
         let got = m

@@ -1,7 +1,7 @@
 import type { DaemonInfo, FilesystemInfo, NavItem } from '../model/shell'
 import { PAGE_LABEL, type PageId } from '../model/shell'
 
-const ids: PageId[] = ['overview', 'files', 'locations', 'policy', 'tasks', 'mounts', 'drivers', 'settings']
+const ids: PageId[] = ['overview', 'files', 'locations', 'policy', 'tasks', 'mounts', 'drivers', 'encryption', 'settings']
 
 /** 导航项；badges 里写哪页有几件事要处理。 */
 export const nav = (badges: Partial<Record<PageId, number>> = {}): NavItem[] =>

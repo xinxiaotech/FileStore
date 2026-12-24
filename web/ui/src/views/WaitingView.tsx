@@ -65,7 +65,7 @@ export function UnreadCard({ unread: u }: { unread: Unread }) {
   return (
     <Card title="其他副本读不出来，先留着的副本">
       <div className="stack" style={{ gap: 10 }}>
-        <span>{`${u.count.toLocaleString()} 个 object（${size(u.bytes)}）的其他副本读不出来，多余的、到期的副本先留着，不删。`}</span>
+        <span>{`${u.count.toLocaleString()} 个 object（${size(u.bytes)}）的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着，不删。`}</span>
         <Kv label={120} rows={[['读不出来的', u.at.map((a) => `${a.location} ${a.count.toLocaleString()} 份`).join('、')]]} />
         {u.tooMany.length > 0 && <Note kind="warn">{`${u.tooMany.join('、')} 上读不出来的太多，暂时不再读那里来确认。`}</Note>}
         <span className="muted">看看那些盘是不是坏了。读出错的过一小时会自动再试，丢了、坏了的过一天；修好之后可以马上做一次完整性检查，读得出来就会接着删。</span>
@@ -113,7 +113,7 @@ export function DropWaitingDialog(p: { w: WaitingAt; busy?: boolean; error?: str
             : <Note kind="info">{`删完后，没有文件只剩“${location}”上的副本。`}</Note>}
         </div>
       )}
-      <span className="muted">只删现在列出的这一批，之后新出现的照常等。</span>
+      <span className="muted">{`只删现在列出的这一批，之后新出现的照常等。文件过了宽限期才真的删：到时候“${location}”还离线，也照删；那时别处已经没有副本的记录了（比如移除了“${location}”），就不删，重新算作副本。`}</span>
       <span>{`“${location}”已经坏了、找不回来的话，不要在这里删，应当移除它：`}<button type="button" className="btn small" onClick={p.onForceRemove}>去移除它</button></span>
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>

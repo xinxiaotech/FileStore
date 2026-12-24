@@ -98,8 +98,8 @@ impl DataLayer {
             self.memory.forget(object);
             for r in replicas {
                 all &= self
-                    .store(r.loc)
-                    .is_some_and(|s| s.drop_cache(object) || s.network());
+                    .copy_at(r.loc, r.key)
+                    .is_ok_and(|s| s.drop_cache(object));
             }
         }
         Ok(all)

@@ -405,18 +405,19 @@ impl DataLayer {
             if !replicas.kept_by(min, view, loc, |r| good.contains(&r.loc)) {
                 return Ok(Evicted::Wait);
             }
-            let n = tx.execute(
-                "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
-                   AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL",
-                params![of.object.0.as_slice(), loc.0.as_slice(), until],
-            )?;
-            if n == 0 {
+            let gone = tx
+                .query_row(
+                    "DELETE FROM replica WHERE object_id=?1 AND location_id=?2
+                       AND expire_at IS NOT NULL AND expire_at <= ?3 AND quarantined_at IS NULL
+                     RETURNING key_id",
+                    params![of.object.0.as_slice(), loc.0.as_slice(), until],
+                    |r| crate::keys::key_at(r, 0),
+                )
+                .optional()?;
+            let Some(data_key) = gone else {
                 return Ok(Evicted::No);
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                params![of.object.0.as_slice(), loc.0.as_slice(), due],
-            )?;
+            };
+            super::queue_delete(&tx, of.object, loc, data_key, due, of.trust)?;
             tx.commit()?;
             Ok(Evicted::Yes)
         })?;
@@ -583,12 +584,12 @@ pub(super) fn short_of_space(
     // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。进行中的写入和
     // 复制的登记不算：写成之后是副本，不会腾出空间。
     let pending: i64 = c.query_row(
-        "SELECT COALESCE(SUM(o.stored_size), 0) FROM gc_queue g
-         JOIN object o ON o.object_id = g.object_id
+        "SELECT COALESCE(SUM(g.file_size), 0) FROM gc_queue g
          WHERE g.location_id=?1 AND g.lease=0
            AND NOT EXISTS (SELECT 1 FROM replica r
                            WHERE r.object_id = g.object_id
-                             AND r.location_id = g.location_id)",
+                             AND r.location_id = g.location_id
+                             AND r.key_id = g.key_id)",
         params![l.id.0.as_slice()],
         |r| r.get(0),
     )?;

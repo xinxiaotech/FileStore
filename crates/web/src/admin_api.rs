@@ -62,7 +62,7 @@ pub(crate) fn metadata_verify(svc: &Services, req: &Request) -> R {
 }
 
 /// 把元数据库备份到运行服务的机器上的一个文件（一致的快照，写完后检查完整性）。
-/// 目标已经存在时拒绝，不覆盖。
+/// 目标已经存在时拒绝，不覆盖。有存储位置启用了加密时备份也加密，`plain=1` 是不加密。
 pub(crate) fn metadata_backup(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let dest = param(req, "path")?;
@@ -76,7 +76,8 @@ pub(crate) fn metadata_backup(svc: &Services, req: &Request) -> R {
     if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
         return Err(bad(format!("目录 {} 不存在", dir.display())));
     }
-    svc.meta.backup_to(path).map_err(fs_err)?;
+    let plain = crate::flag(req, "plain")?;
+    filestore_core::snapshot::backup(&svc.meta, path, plain).map_err(fs_err)?;
     svc.meta.record_backup(now_ms(), dest).map_err(fs_err)?;
     Ok(Response::json(200, backup_json(svc)))
 }

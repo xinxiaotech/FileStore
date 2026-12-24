@@ -251,6 +251,7 @@ pub(crate) fn forecast(
                 fallback,
                 held: false,
                 recent: false,
+                key: crate::keys::KeyId::PLAIN,
             });
         }
     };

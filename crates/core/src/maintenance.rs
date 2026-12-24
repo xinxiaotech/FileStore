@@ -23,6 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::data::DataLayer;
+use crate::keys::KeyId;
 use crate::placement::{DesiredState, Locations, ObservedState};
 use crate::recovery::HoldCheck;
 use crate::storage::LocationId;
@@ -79,6 +80,8 @@ pub enum Event {
     Checked(crate::data::CheckReport),
     /// 做了一次元数据库快照（可能被取消；一份也没放成的是 [`Event::Failed`]）。
     Snapshot(crate::snapshot::SnapshotReport),
+    /// 重写了一些副本（启用、停用加密或换了密钥之后）。
+    Rewritten(crate::data::RewriteReport),
     /// 新发现的副本完好、却解不开的 object，和所属的 blob；每个只说一次。
     Undecodable(Vec<(Option<crate::data::BlobId>, crate::data::Undecodable)>),
     Failed(String),
@@ -94,6 +97,8 @@ pub struct Maintainer {
     checker: Option<JoinHandle<()>>,
     /// 建读缓存副本的线程。
     cacher: Option<JoinHandle<()>>,
+    /// 加密做到一半的收尾（见 [`crate::encryption::upkeep`]）。
+    keeper: Option<JoinHandle<()>>,
     stop_timeout: Duration,
 }
 
@@ -109,6 +114,10 @@ struct Wanted {
     recheck: bool,
     /// 元数据库快照到时候了。
     snapshot: bool,
+    /// 有副本要换成现在的加密方式。
+    rewrite: bool,
+    /// 这时之前、写入用的密钥还是这些时不自己接着重写：刚被用户取消，或者现在做不了更多。
+    rewrite_rest: Option<(Instant, Vec<(LocationId, KeyId)>)>,
     /// 元数据库是恢复出来的，要做一次整体检查。
     check: bool,
     /// 什么时候（毫秒）要求的：这之后已经做完过一次（手动的）就不用再做。
@@ -159,6 +168,7 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         Kind::Recheck => Some(&mut st.recheck),
         Kind::Snapshot => Some(&mut st.snapshot),
         Kind::Check => Some(&mut st.check),
+        Kind::Rewrite => Some(&mut st.rewrite),
         Kind::ResumeRepair
         | Kind::PeriodicCheck
         | Kind::Compact
@@ -179,6 +189,13 @@ fn mark(st: &mut Wanted, kind: Kind) {
         *f = true;
     }
 }
+
+/// 重写副本被用户取消之后，或者只剩打不开的，过多久自己再看一次。
+const REWRITE_AFTER_CANCEL: Duration = Duration::from_secs(3600);
+/// 一份也没有重写成（没有空间、旧的有问题）时，过多久再试：等旧的文件回收、检查修复。
+const REWRITE_RETRY: Duration = Duration::from_secs(300);
+/// 加密的收尾多久做一次；存储位置的状态、写入用的密钥变了就马上做。
+const UPKEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// 恢复之后的检查被取消或者没做成，过多久自己再试。
 const RECOVERY_CHECK_RETRY: Duration = Duration::from_secs(3600);
@@ -215,9 +232,32 @@ impl RecoveryWatch {
             .filter(|l| l.observed == ObservedState::Online && l.desired != DesiredState::Pending)
             .map(|l| (l.id, self.online.get(&l.id).copied().unwrap_or(now)))
             .collect();
-        let Ok(Some(hold)) = layer.recovery_hold() else {
-            self.tried = None;
-            return false;
+        let hold = match layer.recovery_hold() {
+            Ok(Some(h)) => h,
+            // 没有保护（解除了），还有没查过的存储位置：它在线就查。读过、有副本读不出来的隔 `gap` 再查。
+            Ok(None) => {
+                let marks = crate::unchecked::all(layer.meta()).unwrap_or_default();
+                let due = marks.iter().any(|u| {
+                    let since = |t: u64| now.saturating_sub(t);
+                    let Some(at) = self.online.get(&u.location).copied() else {
+                        return false;
+                    };
+                    let waited =
+                        |d: Duration| self.tried.is_none_or(|t| since(t) >= d.as_millis() as u64);
+                    match u.read_at_ms {
+                        None => self.tried < Some(at) || waited(RECOVERY_CHECK_RETRY),
+                        Some(t) => since(t) >= gap.as_millis() as u64 && waited(gap),
+                    }
+                });
+                if due || marks.is_empty() {
+                    self.tried = due.then_some(now);
+                }
+                return due;
+            }
+            Err(_) => {
+                self.tried = None;
+                return false;
+            }
         };
         let waited = |d: Duration| {
             self.tried
@@ -363,6 +403,10 @@ impl Maintainer {
                     {
                         due.push(Kind::Snapshot);
                     }
+                    // 启用、停用了加密或者换了密钥：把已有的副本换过去。
+                    if layer.wants_rewrite() && !rewrite_resting(&shared, &layer) {
+                        due.push(Kind::Rewrite);
+                    }
                     // 元数据库是恢复出来的：自己做整体检查，查全之后恢复保护才解除。
                     if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
                         due.push(Kind::Check);
@@ -402,6 +446,12 @@ impl Maintainer {
                 }
             })
         };
+        // 加密的收尾也要读写存储位置，同样在自己的线程里做。
+        let keeper = {
+            let (shared, layer, on_event) = (shared.clone(), layer.clone(), on_event.clone());
+            let every = opts.probe_every;
+            std::thread::spawn(move || keep_encryption(&shared, &layer, every, &*on_event))
+        };
         let checker = {
             let (shared, layer, tasks, on_event, opts) = (
                 shared.clone(),
@@ -423,6 +473,7 @@ impl Maintainer {
             Kind::Recheck,
             Kind::Snapshot,
             Kind::Check,
+            Kind::Rewrite,
         ]
         .into_iter()
         .map(|kind| {
@@ -446,6 +497,7 @@ impl Maintainer {
             workers,
             checker: Some(checker),
             cacher: Some(cacher),
+            keeper: Some(keeper),
             stop_timeout: opts.stop_timeout,
         }
     }
@@ -471,11 +523,16 @@ impl Maintainer {
         self.tasks.set_requester(None);
         self.request_stop();
         let joined = self.ticker.is_some();
-        let mut left: Vec<_> = [self.ticker.take(), self.checker.take(), self.cacher.take()]
-            .into_iter()
-            .flatten()
-            .chain(std::mem::take(&mut self.workers))
-            .collect();
+        let mut left: Vec<_> = [
+            self.ticker.take(),
+            self.checker.take(),
+            self.cacher.take(),
+            self.keeper.take(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(std::mem::take(&mut self.workers))
+        .collect();
         let deadline = Instant::now() + self.stop_timeout;
         loop {
             left.retain(|h| !h.is_finished());
@@ -538,7 +595,7 @@ fn auto_worker(
             }
             // 快照：巡视线程叫了之后可能已经做过一次（手动的刚做完），不再到期就不做。
             if kind == Kind::Snapshot
-                && !crate::snapshot::next_at(layer.meta())
+                && !crate::snapshot::due_at(layer)
                     .ok()
                     .flatten()
                     .is_some_and(|next| next <= now_ms())
@@ -548,12 +605,16 @@ fn auto_worker(
             // 恢复之后的检查：等着的时候已经做完了一次（比如用户手动的），就不用再做；做着的时候
             // 又有没查全的存储位置上线的除外。
             if kind == Kind::Check
-                && layer.recovery_hold().ok().flatten().is_none_or(|h| {
-                    h.checked.is_some_and(|c| {
+                && match layer.recovery_hold().ok().flatten() {
+                    Some(h) => h.checked.is_some_and(|c| {
                         c.at_ms >= guard.check_asked_ms
                             && came_online_since(&c, &guard.online_since).is_none()
-                    })
-                })
+                    }),
+                    None => crate::unchecked::all(layer.meta())
+                        .unwrap_or_default()
+                        .iter()
+                        .all(|u| u.read_at_ms.is_some_and(|t| t >= guard.check_asked_ms)),
+                }
             {
                 continue;
             }
@@ -588,6 +649,8 @@ fn auto_worker(
                 layer
                     .check_after_recovery_with(&mut progress)
                     .map(Report::Check)
+            } else if kind == Kind::Snapshot {
+                crate::snapshot::take_with(layer, true, &mut progress).map(Report::Snapshot)
             } else {
                 crate::tasks::execute(layer, kind, &mut progress)
             }
@@ -602,7 +665,24 @@ fn auto_worker(
                 Err(crate::tasks::ABORTED)
             }
         };
-        shared.state.lock().unwrap().current.retain(|t| t.id != id);
+        {
+            // 先查再拿锁：拿着它时不等元数据库。
+            let keys = (kind == Kind::Rewrite).then(|| layer.write_keys());
+            let mut st = shared.state.lock().unwrap();
+            st.current.retain(|t| t.id != id);
+            if let Some(keys) = keys {
+                let rest = match &result {
+                    Ok(Ok(Report::Rewrite(r))) if r.cancelled => Some(REWRITE_AFTER_CANCEL),
+                    Ok(Ok(Report::Rewrite(r))) if r.rewritten > 0 => None,
+                    // 剩下的只是打不开的，等用户找到主密钥。
+                    Ok(Ok(Report::Rewrite(r))) if r.no_key > 0 && r.damaged + r.failed == 0 => {
+                        Some(REWRITE_AFTER_CANCEL)
+                    }
+                    _ => Some(REWRITE_RETRY),
+                };
+                st.rewrite_rest = rest.map(|d| (Instant::now() + d, keys));
+            }
+        }
         let what = kind.label(Origin::Auto);
         let Ok(result) = result else {
             on_event(Event::Failed(format!("{what}：{}", crate::tasks::ABORTED)));
@@ -615,6 +695,7 @@ fn auto_worker(
             Ok(Report::Recheck(r)) => Event::Rechecked(r),
             Ok(Report::Snapshot(r)) => Event::Snapshot(r),
             Ok(Report::Check(r)) => Event::Checked(r),
+            Ok(Report::Rewrite(r)) => Event::Rewritten(r),
             Ok(
                 Report::ResumeRepair(_)
                 | Report::PeriodicCheck(_)
@@ -630,12 +711,69 @@ fn auto_worker(
     }
 }
 
+/// 重写副本这时先歇着（见 [`Wanted::rewrite_rest`]）；写入用的密钥又变了的不歇。
+fn rewrite_resting(shared: &Shared, layer: &DataLayer) -> bool {
+    let rest = shared.state.lock().unwrap().rewrite_rest.clone();
+    rest.is_some_and(|(until, keys)| Instant::now() < until && layer.write_keys() == keys)
+}
+
+/// 加密的收尾的线程：每隔一会儿，或者存储位置的状态、写入用的密钥变了，做一次
+/// [`crate::encryption::upkeep`]。同样的错误只说一次。
+fn keep_encryption(
+    shared: &Shared,
+    layer: &DataLayer,
+    every: Duration,
+    on_event: &(dyn Fn(Event) + Send + Sync),
+) {
+    /// 各存储位置写入用的密钥，和在不在线。
+    type Seen = Vec<(LocationId, KeyId, bool)>;
+    let mut last: Option<(Instant, Seen)> = None;
+    let mut said = Vec::new();
+    loop {
+        {
+            let guard = shared.state.lock().unwrap();
+            let (guard, _) = shared
+                .cv
+                .wait_timeout_while(guard, every, |s| !s.stop)
+                .unwrap();
+            if guard.stop {
+                break;
+            }
+        }
+        let online: Vec<LocationId> = layer
+            .location_view()
+            .iter()
+            .filter(|l| l.available())
+            .map(|l| l.id)
+            .collect();
+        let now: Vec<_> = layer
+            .write_keys()
+            .into_iter()
+            .map(|(l, k)| (l, k, online.contains(&l)))
+            .collect();
+        let due = last
+            .as_ref()
+            .is_none_or(|(at, was)| at.elapsed() >= UPKEEP_EVERY || *was != now);
+        if !due {
+            continue;
+        }
+        last = Some((Instant::now(), now));
+        let problems = crate::encryption::upkeep(layer);
+        for (what, why) in &problems {
+            if !said.contains(&(what.clone(), why.clone())) {
+                on_event(Event::Failed(format!("{what}：{why}")));
+            }
+        }
+        said = problems;
+    }
+}
+
 /// 更新元数据库快照的排程，返回现在是不是该做了。不定期做时、还没有存储位置（`any` 是假）时去掉排程。
 fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let meta = layer.meta();
     let (true, Ok(Some(next)), Ok((every, _))) = (
         any,
-        crate::snapshot::next_at(meta),
+        crate::snapshot::due_at(layer),
         crate::snapshot::every(meta),
     ) else {
         tasks.remove_schedule(Kind::Snapshot);

@@ -50,6 +50,8 @@ pub enum Kind {
     DropWaiting,
     /// 存储位置测速（见 [`crate::speed`]）。只由用户开始，要指定存储位置，不经 [`execute`] 执行。
     SpeedTest,
+    /// 重写副本：启用、停用加密或换了密钥之后，把已有的副本换成现在的方式。
+    Rewrite,
 }
 
 impl Kind {
@@ -67,6 +69,7 @@ impl Kind {
             "snapshot" => Kind::Snapshot,
             "drop-waiting" => Kind::DropWaiting,
             "speed-test" => Kind::SpeedTest,
+            "rewrite" => Kind::Rewrite,
             _ => return None,
         })
     }
@@ -85,6 +88,7 @@ impl Kind {
             Kind::Snapshot => "snapshot",
             Kind::DropWaiting => "drop-waiting",
             Kind::SpeedTest => "speed-test",
+            Kind::Rewrite => "rewrite",
         }
     }
 
@@ -104,6 +108,7 @@ impl Kind {
             (Kind::Snapshot, _) => "元数据库快照",
             (Kind::DropWaiting, _) => "不等了，直接删",
             (Kind::SpeedTest, _) => "测速",
+            (Kind::Rewrite, _) => "重写副本",
         }
     }
 
@@ -143,6 +148,7 @@ impl Kind {
             Kind::DropWaiting => 7,
             // 同时只测一个：两个一起测会互相影响。
             Kind::SpeedTest => 8,
+            Kind::Rewrite => 9,
         }
     }
 }
@@ -471,6 +477,7 @@ pub enum Report {
     Snapshot(crate::snapshot::SnapshotReport),
     DropWaiting(DroppedReport),
     SpeedTest(crate::speed::SpeedReport),
+    Rewrite(crate::data::RewriteReport),
 }
 
 impl Report {
@@ -487,6 +494,7 @@ impl Report {
             Report::Snapshot(r) => r.cancelled,
             Report::DropWaiting(r) => r.cancelled,
             Report::SpeedTest(r) => r.result.is_none(),
+            Report::Rewrite(r) => r.cancelled,
         }
     }
 
@@ -520,6 +528,7 @@ impl Report {
             Report::ApplyRules(r) => r.applied > 0,
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
             Report::Snapshot(_) | Report::DropWaiting(_) | Report::SpeedTest(_) => true,
+            Report::Rewrite(r) => r.rewritten + r.damaged + r.failed > 0,
         }
     }
 
@@ -543,6 +552,7 @@ impl Report {
             Report::Snapshot(r) => r.message(),
             Report::DropWaiting(r) => format!("{cancelled}{}", r.message()),
             Report::SpeedTest(r) => r.message(),
+            Report::Rewrite(r) => format!("{cancelled}{}", r.message()),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
                 r.checked,
@@ -1441,6 +1451,10 @@ pub fn execute(
         Kind::PeriodicCheck => Report::PeriodicCheck(layer.periodic_check_with(&mut track)?),
         Kind::Compact => Report::Compact(layer.compact_all_with(&mut track)?),
         Kind::Snapshot => Report::Snapshot(crate::snapshot::take(layer, &mut track)?),
+        Kind::Rewrite => {
+            crate::encryption::upkeep(layer);
+            Report::Rewrite(layer.rewrite_copies_with(&mut track)?)
+        }
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("照常修复要指定存储位置".into()));
         }

@@ -67,6 +67,10 @@ export interface Status {
   namedRemoved: string[]
   /** 副本完好、却解不开的 object 数。 */
   undecodableObjectCount: number
+  /** 要用、但这台机器上没有的主密钥的编号：加密的存储位置打不开；不缺时是 null。 */
+  masterKeyMissing: string | null
+  /** 这台机器上存主密钥的文件读不出来的原因。 */
+  masterKeyProblem: string | null
   /** 恢复保护；没有是 null。 */
   recoveryHold: RecoveryHold | null
 }

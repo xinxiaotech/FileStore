@@ -93,7 +93,6 @@ export const draftRecording: BindingDraft = {
   setForm: false,
   objectMax: { value: 8, unit: 'MiB' },
   fallback: '',
-  encrypt: false,
 }
 
 /** 每个各一份、点名的两个里有一个已经强制移除：条目算未达成，去掉它或换成别的。 */

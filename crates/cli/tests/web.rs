@@ -3816,7 +3816,8 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
         }
     }
     cli(&db, &["fs", "policy", "--placement", "只要一"]);
-    let said = "2 个 object 的其他副本读不出来，多余的、到期的副本先留着（读不出来的：";
+    let said =
+        "2 个 object 的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着（读不出来的：";
     until("读不出来的说得出来", &|| {
         cli(&db, &["maintain", "status"]).contains(said)
     });
@@ -3958,11 +3959,11 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     assert_eq!(locations().matches("\"pending_delete\":null").count(), 2);
     ok(&["file", "rm", "/a"]);
     let shown = locations();
-    let one = "\"pending_delete\":{\"count\":1,\"bytes\":0,\"unsized_count\":1,";
+    let one = "\"pending_delete\":{\"count\":1,\"bytes\":5,\"unsized_count\":0,";
     assert_eq!(shown.matches(one).count(), 2, "{shown}");
     let status = ok(&["maintain", "status"]);
     assert!(
-        status.contains("d1 上 1 份旧数据等待删除，最早约"),
+        status.contains("d1 上 1 份旧数据等待删除，共 5 B，最早约"),
         "{status}"
     );
     // 只列出，不删。
@@ -3979,7 +3980,7 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     ok(&["file", "rm", "/c"]);
     let two = one
         .replace("\"count\":1,", "\"count\":2,")
-        .replace("\"unsized_count\":1,", "\"unsized_count\":2,");
+        .replace("\"bytes\":5,", "\"bytes\":10,");
     assert_eq!(locations().matches(&two).count(), 2, "{}", locations());
     let done = ok(&[
         "maintain",
@@ -4009,7 +4010,7 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
     for yes in [&[][..], &["--yes"][..]] {
         let said = ok(&[&["maintain", "reclaim", "--now"][..], yes].concat());
         assert!(
-            said.contains("d1 上 2 份旧数据等待删除，它现在离线，等它上线后删")
+            said.contains("d1 上 2 份旧数据等待删除，共 10 B，它现在离线，等它上线后删")
                 && said.contains("现在删不了")
                 && !said.contains("--yes"),
             "{said}"

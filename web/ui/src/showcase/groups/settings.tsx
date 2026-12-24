@@ -29,6 +29,7 @@ export default {
     { id: 'set-snapshot-running', title: '元数据库快照正在做', desc: '按钮不能再点。', el: <SettingsStory data={{ ...settingsData, snapshot: { ...snapshotInfo, running: true } }} /> },
     { id: 'set-snapshot-off-failed', title: '不定期做快照，上一次手动做的没放成', desc: '各处都不说“定期”“过一会儿会再试”。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotOffFailed }} /> },
     { id: 'set-snapshot-cancelled', title: '元数据库快照放下第一份之前取消了', desc: '说已取消，不说没有放成。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotCancelled }} /> },
+    { id: 'set-snapshot-unchanged', title: '元数据库快照：没有变化', desc: '各处已经有同样的，或者网络上的今天放过了：不算没有放成。', el: <SettingsStory data={{ ...settingsData, snapshot: { ...snapshotInfo, last: { ...snapshotInfo.last!, written: [], skipped: [], failed: [], unchanged: ['ssd-1'], recent: ['网盘'] } } }} /> },
     { id: 'set-snapshot-no-location', title: '元数据库快照：还没有存储位置', desc: '下一次写“添加之后才做”，按钮不能点，不标红。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotNoLocation }} /> },
     { id: 'set-snapshot-newer', title: '存储位置上有恢复之前取的快照', desc: '序号比刚放的大，不清理，提醒用户自己处理。', el: <SettingsStory data={{ ...settingsData, snapshot: snapshotNewerThere }} /> },
     { id: 'set-snapshot-unread', title: '读不到元数据库快照的情况', desc: '', el: <SettingsStory data={{ ...settingsData, snapshot: { error: '连不上常驻进程' } }} /> },

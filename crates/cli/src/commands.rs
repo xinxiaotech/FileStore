@@ -42,7 +42,9 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                 LocationCommand::Online { .. }
                     | LocationCommand::Status
                     | LocationCommand::SpeedTest { last: false, .. }
+                    | LocationCommand::Encrypt { .. }
             )
+            | Command::Key(KeyCommand::Import { .. } | KeyCommand::Change { .. })
             | Command::Maintain(
                 MaintainCommand::Status
                     | MaintainCommand::Tasks
@@ -50,6 +52,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                     | MaintainCommand::Reconcile { .. }
                     | MaintainCommand::Reclaim { .. }
                     | MaintainCommand::Compact { .. }
+                    | MaintainCommand::Rewrite { .. }
                     | MaintainCommand::Waiting
                     | MaintainCommand::DropWaiting { .. }
             )
@@ -96,7 +99,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         MaintainCommand::Check { wait }
         | MaintainCommand::Reconcile { wait }
         | MaintainCommand::Reclaim { wait, .. }
-        | MaintainCommand::Compact { wait },
+        | MaintainCommand::Compact { wait }
+        | MaintainCommand::Rewrite { wait },
     )
     | Command::Metadata(MetadataCommand::Snapshot { wait })
     | Command::Location(LocationCommand::SpeedTest { wait, .. }) = &cli.command
@@ -133,6 +137,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         Command::Driver(c) => crate::drivers_cmd::driver(db, c),
         Command::Metadata(c) => metadata(db, c),
         Command::Maintain(c) => maintain(db, c),
+        Command::Key(c) => crate::key_cmd::key(db, c),
         Command::File(c) => file(db, c),
         Command::Blob(c) => blob_command(db, c),
         Command::Serve { listen, webdav } => serve::serve(db, listen, webdav),
@@ -374,14 +379,32 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             enable,
             driver,
             config,
+            encrypt,
+            no_encrypt,
         } => {
             let meta = open_meta(db, true)?;
             // 路径换成绝对的：之后接入它的常驻进程，当前目录和这里不一样。
             let drivers = drivers();
             let cfg = drivers.absolute(&driver, parse_config(&config)?)?;
-            let rec = locations::add(&meta, drivers.as_ref(), &SystemClock, &name, &driver, cfg)
-                .map_err(|e| e.to_string())?;
+            let encrypt =
+                crate::key_cmd::encrypt_new(drivers.as_ref(), &driver, encrypt, no_encrypt);
+            let rec = locations::add_with(
+                &meta,
+                drivers.as_ref(),
+                &SystemClock,
+                &name,
+                &driver,
+                cfg,
+                encrypt,
+            )
+            .map_err(|e| match encrypt {
+                true => format!("{e}。不想加密这个存储位置就加上 --no-encrypt"),
+                false => e.to_string(),
+            })?;
             println!("{} {}", rec.id, rec.name);
+            if encrypt {
+                println!("加密：写进去的内容、放到这里的元数据库快照都加密");
+            }
             if enable {
                 locations::set_desired(&meta, &name, DesiredState::Enabled)
                     .map_err(|e| e.to_string())?;
@@ -390,6 +413,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     "待启用：启用之前不往这里放任何数据。要设标签先设好（location set {name} --tag 键=值），再启用：location set {name} --desired enabled"
                 );
             }
+        }
+        LocationCommand::Encrypt { name, to, yes } => {
+            // 没有常驻进程：在这个进程里接入它。
+            let o = open_all(db, Need::Report)?;
+            crate::key_cmd::encrypt(&o.layer, &name, to, yes, &mut std::io::stdout())?;
         }
         LocationCommand::List => {
             let meta = open_meta(db, true)?;
@@ -508,7 +536,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             })?;
             println!("已移除 {name}");
             println!(
-                "它里面的文件都没有删：如果有元数据库快照（metadata/ 目录，没有加密，含全部文件名和目录），也留在那里。盘要给别人用时，先删掉它们"
+                "它里面的文件都没有删：如果有元数据库快照（metadata/ 目录，没有启用过加密的话看得到全部文件名和目录），也留在那里。盘要给别人用时，先删掉它们"
             );
             if r.lost > 0 {
                 println!(
@@ -981,24 +1009,39 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             let path = db.as_ref().ok_or("没有可用的默认位置，请用 --db 指定")?;
             println!("{}", path.display());
         }
-        MetadataCommand::Verify { file } => {
+        MetadataCommand::Verify {
+            file,
+            master_key_file,
+        } => {
             let path = file
                 .or_else(|| db.clone())
                 .ok_or("请指定要检查的文件，或用 --db 指定元数据库")?;
             if !path.exists() {
                 return Err(format!("{} 不存在", path.display()));
             }
-            Meta::verify(&path).map_err(|e| format!("{}：{e}", path.display()))?;
+            // 解开的临时文件放在元数据库旁边，不放到备份所在的盘上去；没有时放在系统的临时目录里。
+            let beside = db
+                .clone()
+                .filter(|d| d.parent().is_some_and(|p| p.is_dir()))
+                .unwrap_or_else(|| std::env::temp_dir().join("filestore"));
+            crate::key_cmd::with_master(master_key_file.as_deref(), |unlock| {
+                filestore_core::snapshot::verify_backup(&path, &beside, unlock)
+            })?;
             println!("{} 完整", path.display());
         }
-        MetadataCommand::Backup { dest } => {
+        MetadataCommand::Backup { dest, plain } => {
             let meta = open_meta(db, true)?;
-            backup(&meta, &dest, &mut std::io::stdout().lock())?;
+            backup(&meta, &dest, plain, &mut std::io::stdout().lock())?;
         }
-        MetadataCommand::Restore { source } => {
+        MetadataCommand::Restore {
+            source,
+            master_key_file,
+        } => {
             let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
             let _lock = lock_for_recovery(target, Some(&source))?;
-            filestore_core::recovery::restore(&source, target)?;
+            crate::key_cmd::with_master(master_key_file.as_deref(), |unlock| {
+                filestore_core::snapshot::restore_backup(&source, target, unlock)
+            })?;
             println!("已从 {} 恢复到 {}", source.display(), target.display());
             println!("{}", next_steps(target));
         }
@@ -1047,7 +1090,15 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             fs,
             snapshot,
             list,
-        } => recover(db, &from, fs.as_deref(), snapshot.as_deref(), list)?,
+            master_key_file,
+        } => recover(
+            db,
+            &from,
+            fs.as_deref(),
+            snapshot.as_deref(),
+            list,
+            master_key_file.as_deref(),
+        )?,
     }
     Ok(())
 }
@@ -1106,7 +1157,7 @@ pub(crate) fn print_snapshots(
             .any(|t| t.kind == filestore_core::tasks::Kind::Snapshot)
     });
     let all = snapshot::list(layer).map_err(err)?;
-    let next = match (snapshot::next_at(meta).map_err(err)?, running) {
+    let next = match (snapshot::due_at(layer).map_err(err)?, running) {
         (_, true) => "正在做".to_string(),
         (None, _) => "不定期做，只在手动时做（metadata snapshot）".to_string(),
         (Some(_), _) if all.is_empty() => "还没有存储位置，添加之后才做".to_string(),
@@ -1152,15 +1203,22 @@ pub(crate) fn print_snapshots(
 pub(crate) fn backup(
     meta: &Meta,
     dest: &std::path::Path,
+    plain: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), Failure> {
-    meta.backup_to(dest).map_err(|e| e.to_string())?;
+    let encrypted =
+        filestore_core::snapshot::backup(meta, dest, plain).map_err(|e| e.to_string())?;
     // 记下这次备份，界面据此提醒多久没备份了。只是给人看的记录，写不进去不算备份失败。
     let _ = meta.record_backup(SystemClock.now().0, &dest.display().to_string());
     writeln!(
         out,
-        "已把元数据库备份到 {}（只有文件名、目录和存储位置记录，不含文件内容）",
-        dest.display()
+        "已把元数据库备份到 {}（只有文件名、目录和存储位置记录，不含文件内容）{}",
+        dest.display(),
+        if encrypted {
+            "。它是加密的，恢复时要主密钥"
+        } else {
+            ""
+        }
     )
     .map_err(|e| e.to_string())
 }
@@ -1195,6 +1253,7 @@ fn recover(
     fs: Option<&str>,
     pick: Option<&str>,
     list: bool,
+    master_key_file: Option<&std::path::Path>,
 ) -> Result<(), Failure> {
     use filestore_core::snapshot::{self, Source};
     use filestore_core::storage::local::LocalStore;
@@ -1264,7 +1323,9 @@ fn recover(
         ));
     }
     let _lock = lock_for_recovery(target, None)?;
-    let got = snapshot::recover(&sources, fs, pick, target)?;
+    let got = crate::key_cmd::with_master(master_key_file, |unlock| {
+        snapshot::recover(&sources, fs, pick, target, unlock)
+    })?;
     for (name, label, why) in &got.skipped {
         println!("跳过 {label} 上的 {name}：{why}");
     }
@@ -1403,6 +1464,7 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
         Kind::DropWaiting => "个 object",
         Kind::Snapshot => "个存储位置",
         Kind::SpeedTest => "步",
+        Kind::Rewrite => "份副本",
     }
 }
 
@@ -1932,6 +1994,16 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 .map_err(|e| e.to_string())?;
             println!("{}", filestore_core::tasks::Report::Compact(r).message());
         }
+        MaintainCommand::Rewrite { .. } => {
+            let layer = open_layer(db, Need::Data)?;
+            let r = filestore_core::tasks::execute(
+                &layer,
+                filestore_core::tasks::Kind::Rewrite,
+                &mut |_, _| true,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{}", r.message());
+        }
         MaintainCommand::Reconcile { .. } => {
             let o = open_all(db, Need::Data)?;
             let mut out = std::io::stdout().lock();
@@ -2357,7 +2429,7 @@ fn unread_text(
     name: &impl Fn(&filestore_core::storage::LocationId) -> String,
 ) -> String {
     let mut out = format!(
-        "{} 个 object 的其他副本读不出来，多余的、到期的副本先留着",
+        "{} 个 object 的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着",
         u.objects
     );
     if !u.at.is_empty() {
@@ -2521,6 +2593,9 @@ pub(crate) fn drop_waiting_of(
     } else {
         lines.push(format!(
             "删完后，{only} 个文件只剩 {location} 上的副本。它上面的副本不会先核对；在线的副本照样先读出来核对"
+        ));
+        lines.push(format!(
+            "文件过了宽限期才真的删：到时候 {location} 还离线，也照删；那时别处已经没有副本的记录了（比如移除了 {location}），就不删，重新算作副本"
         ));
         lines.push(format!(
             "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force --dry-run 先看会丢失什么"

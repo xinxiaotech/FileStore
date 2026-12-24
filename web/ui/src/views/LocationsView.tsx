@@ -15,6 +15,7 @@ import {
   type LocationAction,
   type LocationInfo,
 } from '../model/location'
+import { leftText } from '../model/encryption'
 import { reserveText } from '../model/units'
 import { clauseText } from './clause'
 import type { WaitingAt } from '../model/waiting'
@@ -99,6 +100,7 @@ export function LocationsView(p: LocationsViewProps) {
                         <button type="button" className="row-title row-pick" aria-label={`${l.name} 的详情`} aria-pressed={l.id === p.selectedId} onClick={(e) => { e.stopPropagation(); p.onSelect(l.id) }}>{l.name}</button>
                         <div className="row" style={{ gap: 6, marginTop: 4 }}>
                           <span className="muted">{l.driver}</span>
+                          {l.encrypted && <Chip kind="mute">加密</Chip>}
                           <Tags tags={l.tags} />
                         </div>
                       </td>
@@ -175,6 +177,15 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             <dd className="row"><Tags tags={l.tags} /><button type="button" className="btn small" onClick={() => onAction('edit-tags', l)}>编辑</button></dd>
             <dt>存储位置 ID</dt><dd className="mono">{l.id}</dd>
             <dt>驱动</dt><dd>{l.driver}</dd>
+            <dt>加密</dt>
+            <dd>
+              {l.encrypted == null ? <Pending state="未实现" /> : (
+                <>
+                  <span className="row">{l.encrypted ? '加密' : '不加密'}<button type="button" className="btn small" aria-label={`${l.encrypted ? '停用' : '启用'}“${l.name}”的加密`} onClick={() => onAction('toggle-encryption', l)}>{l.encrypted ? '停用' : '启用'}</button></span>
+                  {l.encryptionLeft ? <span className="muted" style={{ display: 'block', marginTop: 4 }}>{leftText({ encrypted: l.encrypted, leftCount: l.encryptionLeft })}，在后台进行。</span> : null}
+                </>
+              )}
+            </dd>
             <dt>保留空间</dt>
             <dd className="row">
               {l.reserveFrom == null ? <Pending state="未实现" /> : <>{l.reserve == null ? (l.reserveShareUnknown ? '总空间不知道，暂按 0 算' : '不保留') : l.reserveShareUnknown ? `${size(l.reserve)}（总空间不知道，比例暂不算）` : size(l.reserve)}<span className="muted">{RESERVE_LAYER_LABEL[l.reserveFrom]}{l.reserveFrom === 'location' && l.reserveSetting?.percent != null ? `：${reserveText(l.reserveSetting)}` : ''}</span><button type="button" className="btn small" onClick={() => onAction('set-reserve', l)}>设置</button></>}

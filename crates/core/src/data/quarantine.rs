@@ -380,18 +380,16 @@ impl DataLayer {
                     done.kept += 1;
                     continue;
                 }
-                tx.execute(
+                let data_key = tx.query_row(
                     "DELETE FROM replica
-                     WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NOT NULL",
+                     WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NOT NULL
+                     RETURNING key_id",
                     key,
+                    |r| crate::keys::key_at(r, 0),
                 )?;
                 done.count += 1;
                 if reason_of(reason.as_deref())? == QuarantineReason::Corrupt {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
-                         VALUES(?1, ?2, ?3, 0)",
-                        params![object.0.as_slice(), loc.0.as_slice(), due],
-                    )?;
+                    super::queue_delete(&tx, object, loc, data_key, due, None)?;
                     done.files += 1;
                     done.bytes += size as u64;
                 }

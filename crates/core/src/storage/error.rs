@@ -23,6 +23,8 @@ pub enum StorageError {
     ProcessLimit(String),
     /// 调用了驱动没有声明的能力。
     Unsupported,
+    /// 打开那里的内容要用的密钥这时没有：不是驱动的错误，说明不了那里的文件好不好。
+    NoKey(String),
 }
 
 impl fmt::Display for StorageError {
@@ -41,6 +43,7 @@ impl fmt::Display for StorageError {
             ),
             Self::ProcessLimit(m) => write!(f, "本进程的资源不够：{m}"),
             Self::Unsupported => write!(f, "不支持"),
+            Self::NoKey(m) => write!(f, "{m}"),
         }
     }
 }

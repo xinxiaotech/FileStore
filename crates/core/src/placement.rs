@@ -400,6 +400,8 @@ pub struct LocationInfo {
     pub free: Option<u64>,
     /// 生效的保留空间（字节）：可用空间不高于它时不再往这里放新数据。0 表示不保留。
     pub reserve: u64,
+    /// 往这里写的每份副本比内容多占的字节：加密的存储位置上不是 0。
+    pub overhead: u64,
 }
 
 impl LocationInfo {
@@ -413,6 +415,7 @@ impl LocationInfo {
             observed: ObservedState::Online,
             free: None,
             reserve: 0,
+            overhead: 0,
         }
     }
 
@@ -886,7 +889,7 @@ pub fn needing_room(
             l.reserve = l
                 .reserve
                 .saturating_sub(allowance(l.reserve))
-                .saturating_add(size.saturating_sub(1));
+                .saturating_add(size.saturating_add(l.overhead).saturating_sub(1));
             l
         })
         .collect()

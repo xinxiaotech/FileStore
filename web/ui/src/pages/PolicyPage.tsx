@@ -106,7 +106,6 @@ function toDraft(p: ApiParts, condition: BindingDraft['condition'], fallback: { 
     writeTtl: toDuration(p.write?.ttl ?? 7 * DAY),
     setForm: false,
     objectMax: { value: null, unit: 'MiB' },
-    encrypt: false,
     fallback: fallback.selector,
     fallbackNamed: fallback.named,
   }
@@ -369,6 +368,7 @@ export function PolicyPage() {
       preview={draftPreview?.preview}
       previewLoading={!!draft && !draftPreview?.error && !draftReady}
       locations={app.locations.map(pickable)}
+      notEncrypted={app.locations.some((l) => l.encrypted) ? app.locations.filter((l) => l.encrypted === false).map((l) => l.name) : undefined}
       fallbackMatched={draft ? (draft.d.fallback.trim() ? matching(draft.d.fallback, app.locations) : []) : undefined}
       pending={pendingView}
       failed={failed}

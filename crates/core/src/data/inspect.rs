@@ -238,6 +238,8 @@ pub(super) struct ReplicaRow {
     /// 备用副本放下的时间（它的有效期就记成这个时间）；别的副本是 `None`。
     pub placed_at: Option<u64>,
     pub verified_at: Option<u64>,
+    /// 用哪把数据密钥加密的。
+    pub key: crate::keys::KeyId,
 }
 
 /// 一个 tile 里读得到的 object。
@@ -285,7 +287,8 @@ impl DataLayer {
                 out.insert(ObjectId(to16(row?)?), Vec::new());
             }
             let mut stmt = c.prepare_cached(
-                "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at, r.fallback
+                "SELECT r.object_id, r.location_id, r.expire_at, r.verified_at, r.fallback,
+                        r.key_id
                  FROM replica r
                  WHERE r.object_id IN (SELECT object_id FROM slice WHERE blob_id=?1)
                    AND r.quarantined_at IS NULL
@@ -298,10 +301,11 @@ impl DataLayer {
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<i64>>(3)?,
                     r.get::<_, bool>(4)?,
+                    crate::keys::key_at(r, 5)?,
                 ))
             })?;
             for row in rows {
-                let (object, loc, expire, verified, fallback) = row?;
+                let (object, loc, expire, verified, fallback, key) = row?;
                 if let Some(list) = out.get_mut(&ObjectId(to16(object)?)) {
                     list.push(ReplicaRow {
                         loc: LocationId(to16(loc)?),
@@ -309,6 +313,7 @@ impl DataLayer {
                         fallback,
                         placed_at: expire.filter(|_| fallback).map(|e| e as u64),
                         verified_at: verified.map(|v| v as u64),
+                        key,
                     });
                 }
             }

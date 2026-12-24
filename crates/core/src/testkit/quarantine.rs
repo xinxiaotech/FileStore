@@ -137,6 +137,7 @@ fn a_copy_refuses_a_location_whose_replica_was_just_quarantined() {
         fallback: false,
         held: false,
         recent: false,
+        key: crate::keys::KeyId::PLAIN,
     }];
     damage_and_quarantine(&m, object, bad);
     assert_eq!(

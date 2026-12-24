@@ -13,6 +13,7 @@ export default {
     { id: 'dlg-snapshot-settings', title: '元数据库快照的设置', desc: '间隔按小时填，可以不定期做；保留份数 1 到 1000；都可以改回内置默认。', bare: true, el: <SnapshotSettingsDialog snapshot={{ ...snapshotInfo, everyBuiltin: false, every: 12 * 3600_000 }} builtin={{ every: 6 * 3600_000, keep: 8 }} onCancel={noop} onSave={noop} /> },
     { id: 'dlg-backup', title: '备份元数据库', desc: '先填好上次备份所在的目录和一个带时间的文件名。', bare: true, el: <BackupDialog host="nas" suggested="/mnt/backup/fs.db.backup-20261005-093000" onCancel={noop} onBackup={noop} /> },
     { id: 'dlg-backup-first', title: '备份元数据库（第一次，目标已存在）', desc: '没有备份过时先填元数据库旁边，并提醒换到别的盘；目标文件已经存在时不覆盖，原因留在对话框里。', bare: true, el: <BackupDialog host="nas" suggested="/home/user/.local/share/filestore/fs.db.backup-20261005-093000" besideDb error="备份失败：/home/user/.local/share/filestore/fs.db.backup-20261005-093000 已存在，不覆盖；换一个文件名" onCancel={noop} onBackup={noop} /> },
+    { id: 'dlg-backup-encrypted', title: '备份元数据库（用了加密）', desc: '默认加密，可以选不加密。', bare: true, el: <BackupDialog host="nas" encrypted suggested="/mnt/backup/fs.db.backup-20261005-093000" onCancel={noop} onBackup={noop} /> },
     { id: 'dlg-stop-failed', title: '停止常驻进程：没有收到回应', desc: '原因留在对话框里，可以再试。', bare: true, el: <StopDialog host="nas" mountCount={2} error={new NoAnswer().message} onCancel={noop} onStop={noop} /> },
     { id: 'dlg-stop', title: '停止常驻进程', desc: '说明停止之后什么不能用、要到哪台机器上重新启动。', bare: true, el: <StopDialog host="nas" mountCount={2} onCancel={noop} onStop={noop} /> },
   ],

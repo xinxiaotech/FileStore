@@ -72,6 +72,22 @@ fn rig(n: usize) -> Rig {
     }
 }
 
+/// 改一点东西：没有改动时不会再放一份快照。
+fn change(r: &Rig) {
+    let n = crate::util::hex(&crate::util::random16());
+    r.meta.put_param("test", Some(&n)).unwrap();
+}
+
+/// 不给主密钥地恢复，错误写成文字。
+fn recover(
+    sources: &[Source],
+    fs_id: Option<&str>,
+    pick: Option<&str>,
+    target: &std::path::Path,
+) -> Result<snapshot::Recovered, String> {
+    snapshot::recover(sources, fs_id, pick, target, &Default::default()).map_err(String::from)
+}
+
 fn take(r: &Rig) -> Result<snapshot::SnapshotReport, crate::data::DataError> {
     snapshot::take(&r.layer, &mut |_, _| true)
 }
@@ -91,13 +107,23 @@ fn names_carry_the_file_system_the_time_the_size_and_the_checksum() {
         at_ms: 1_797_934_500_123,
         size: 4096,
         crc: 0xdead_beef,
+        form: snapshot::Form::Compressed,
     };
     let s = n.format();
     assert_eq!(
         s,
-        "fs-0123456789abcdef0123456789abcdef-00000042-20261222T101500123Z-4096-deadbeef.db"
+        "fs-0123456789abcdef0123456789abcdef-00000042-20261222T101500123Z-4096-deadbeef.db.zst"
     );
-    assert_eq!(SnapshotName::parse(&s), Some(n));
+    assert_eq!(SnapshotName::parse(&s), Some(n.clone()));
+    // 以前的版本取的、加密的也认得出，互相不混。
+    for (end, form) in [
+        ("", snapshot::Form::Plain),
+        (".zst.enc", snapshot::Form::Encrypted),
+    ] {
+        let name = s.replace(".zst", end);
+        let m = SnapshotName { form, ..n.clone() };
+        assert_eq!((m.format(), SnapshotName::parse(&name)), (name, Some(m)));
+    }
     for bad in [
         "fs-0123-1-20261222T101500123Z-4096-deadbeef.db",
         "fs-0123456789abcdef0123456789abcdef-1-20261322T101500123Z-4096-deadbeef.db",
@@ -139,7 +165,7 @@ fn a_snapshot_goes_to_every_location_that_takes_new_data_and_reads_back_as_the_d
     assert_eq!(name.size, rep.size);
     // 取回来是一个完整的、同一个文件系统的元数据库。
     let target = r.db.with_file_name("back.db");
-    let got = snapshot::recover(
+    let got = recover(
         &[Source {
             label: "l0".into(),
             store: r.stores[0].clone(),
@@ -178,6 +204,7 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
             at_ms,
             size: 1,
             crc: 0,
+            form: snapshot::Form::Plain,
         }
         .format()
     };
@@ -200,6 +227,7 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
         at_ms: 1,
         size: 1,
         crc: 0,
+        form: snapshot::Form::Plain,
     }
     .format();
     r.controls[0].overwrite_snapshot(&other, vec![0]);
@@ -232,6 +260,7 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
     assert_eq!(r.controls[1].snapshot_names().len(), 4);
     // 只留 1 份：只剩刚放的这一份，和序号更大的。
     snapshot::set_keep(&r.meta, Some(1)).unwrap();
+    change(&r);
     let rep = take(&r).unwrap();
     let mut seqs: Vec<u64> = ours(&r.controls[0])
         .into_iter()
@@ -249,20 +278,50 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
     assert_eq!(last.unwrap().newer, rep.newer);
 }
 
+/// 同一份内容，但取的时候是第 `seq` 份、时间是 `at_ms`（里面和名字里都是）：名字和内容。
+fn as_taken(name: &str, bytes: &[u8], seq: u64, at_ms: u64) -> (SnapshotName, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.db");
+    std::fs::write(&db, zstd::decode_all(bytes).unwrap()).unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = c
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    for (k, v) in [("snapshot_seq", seq), ("snapshot_taken", at_ms)] {
+        c.execute(
+            "UPDATE param SET value=?2 WHERE key=?1",
+            [k, &v.to_string()],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let bytes = zstd::encode_all(&*std::fs::read(&db).unwrap(), 3).unwrap();
+    let name = SnapshotName {
+        seq,
+        at_ms,
+        size: bytes.len() as u64,
+        crc: crc32fast::hash(&bytes),
+        ..SnapshotName::parse(name).unwrap()
+    };
+    (name, bytes)
+}
+
 /// 时钟曾经拨快过：记下的“最近一次成功”在将来，也不挡住之后的快照；恢复时不悄悄选将来的那份，请用户
 /// 指定；恢复出的元数据库接着找到的最大序号往下排。
 #[test]
 fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
     let r = rig(1);
     let rep = take(&r).unwrap();
-    let mut early = SnapshotName::parse(&rep.name).unwrap();
+    let early = SnapshotName::parse(&rep.name).unwrap();
     let bytes = {
         let mut v = Vec::new();
         r.stores[0].get_snapshot(&rep.name, &mut v).unwrap();
         v
     };
     r.stores[0].delete_snapshot(&rep.name).unwrap();
-    early.at_ms += 400 * 24 * 3600 * 1000;
+    let ahead = early.at_ms + 400 * 24 * 3600 * 1000;
+    let (early, bytes) = as_taken(&rep.name, &bytes, early.seq, ahead);
     r.controls[0].overwrite_snapshot(&early.format(), bytes);
     r.meta
         .put_param("snapshot_last_ok", Some(&early.at_ms.to_string()))
@@ -281,17 +340,17 @@ fn a_clock_that_was_ahead_neither_stops_snapshots_nor_wins_at_recovery() {
         }]
     };
     let target = r.db.with_file_name("back.db");
-    let e = snapshot::recover(&from(), None, None, &target).unwrap_err();
+    let e = recover(&from(), None, None, &target).unwrap_err();
     assert!(e.contains(&early.format()) && e.contains("比现在晚"), "{e}");
-    let got = snapshot::recover(&from(), None, Some(&newest.name), &target).unwrap();
+    let got = recover(&from(), None, Some(&newest.name), &target).unwrap();
     assert_eq!(got.name.format(), newest.name);
     let back = Meta::open(&target).unwrap();
     assert_eq!(back.get_param("snapshot_seq").unwrap().unwrap(), "70");
     // 指定一份：就用它。
     let target = r.db.with_file_name("picked.db");
-    let got = snapshot::recover(&from(), None, Some(&early.format()), &target).unwrap();
+    let got = recover(&from(), None, Some(&early.format()), &target).unwrap();
     assert_eq!(got.name, early);
-    let e = snapshot::recover(&from(), None, Some("nope"), &r.db.with_file_name("x.db"));
+    let e = recover(&from(), None, Some("nope"), &r.db.with_file_name("x.db"));
     assert!(e.unwrap_err().contains("--list"));
 }
 
@@ -314,11 +373,13 @@ fn two_histories_are_not_chosen_between_without_the_user() {
             r.stores[1].delete_snapshot(&n).ok();
         }
     }
+    let contents = std::cell::RefCell::new(std::collections::HashMap::new());
     let name = |seq: u64, at_ms: u64| {
-        let mut n = SnapshotName::parse(&first.name).unwrap();
-        (n.seq, n.at_ms) = (seq, at_ms);
+        let (n, bytes) = as_taken(&first.name, &good, seq, at_ms);
+        contents.borrow_mut().insert(n.format(), bytes);
         n.format()
     };
+    let content = |n: &String| contents.borrow()[n].clone();
     let sources = || -> Vec<Source> {
         (0..2)
             .map(|i| Source {
@@ -335,16 +396,16 @@ fn two_histories_are_not_chosen_between_without_the_user() {
             [name(4, at(90)), name(9, at(50))],
             [name(4, at(20)), name(5, at(10))],
         );
-        r.controls[0].overwrite_snapshot(&common, good.clone());
+        r.controls[0].overwrite_snapshot(&common, content(&common));
         for n in &lost {
-            r.controls[0].overwrite_snapshot(n, good.clone());
+            r.controls[0].overwrite_snapshot(n, content(n));
         }
         for n in &now_used {
-            r.controls[1].overwrite_snapshot(n, good.clone());
+            r.controls[1].overwrite_snapshot(n, content(n));
         }
         let target = r.db.with_file_name(format!("back{ahead}.db"));
         let before = std::fs::read_dir(target.parent().unwrap()).unwrap().count();
-        let e = snapshot::recover(&sources(), None, None, &target).unwrap_err();
+        let e = recover(&sources(), None, None, &target).unwrap_err();
         for n in lost.iter().chain(&now_used).chain([&common]) {
             assert!(e.contains(n.as_str()), "{n} 没有列出：{e}");
         }
@@ -355,7 +416,7 @@ fn two_histories_are_not_chosen_between_without_the_user() {
         // 最新的一份坏了，跳过它之后是两段：照样停下，说明坏了的是哪一份。
         let broken = name(10, at(5));
         r.controls[0].overwrite_snapshot(&broken, vec![1]);
-        let e = snapshot::recover(&sources(), None, None, &target).unwrap_err();
+        let e = recover(&sources(), None, None, &target).unwrap_err();
         assert!(e.contains("不能用的") && e.contains("校验和"), "{e}");
         let after = std::fs::read_dir(target.parent().unwrap()).unwrap().count();
         assert_eq!(after, before, "临时文件也收掉");
@@ -365,14 +426,11 @@ fn two_histories_are_not_chosen_between_without_the_user() {
             let one: Vec<Source> = sources().drain(from).collect();
             let target = r.db.with_file_name(format!("one-{n}"));
             assert_eq!(
-                snapshot::recover(&one, None, None, &target)
-                    .unwrap()
-                    .name
-                    .format(),
+                recover(&one, None, None, &target).unwrap().name.format(),
                 **n
             );
         }
-        let got = snapshot::recover(&sources(), None, Some(&now_used[1]), &target).unwrap();
+        let got = recover(&sources(), None, Some(&now_used[1]), &target).unwrap();
         assert_eq!(got.name.format(), now_used[1]);
         for i in 0..2 {
             for n in r.controls[i].snapshot_names() {
@@ -485,7 +543,7 @@ fn snapshots_taken_during_writes_are_consistent() {
         snapshot::set_keep(&r.meta, Some(100)).unwrap();
         let rep = take(&r).unwrap();
         let target = r.db.with_file_name(format!("check{i}.db"));
-        snapshot::recover(
+        recover(
             &[Source {
                 label: "l0".into(),
                 store: r.stores[0].clone(),
@@ -520,6 +578,7 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
     let r = rig(2);
     let first = take(&r).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(2));
+    change(&r);
     let second = take(&r).unwrap();
     // l0 上最新的一份被截断了（名字还在：像写了一半的文件被人拷了进来）。
     let full = {
@@ -538,18 +597,18 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
             .collect()
     };
     let target = r.db.with_file_name("r1.db");
-    let got = snapshot::recover(&sources(&[0]), None, None, &target).unwrap();
+    let got = recover(&sources(&[0]), None, None, &target).unwrap();
     assert_eq!(got.name.format(), first.name);
     assert_eq!(got.skipped.len(), 1);
     assert!(got.skipped[0].2.contains("校验和"), "{:?}", got.skipped);
     // 同一份在另一个存储位置上是好的：用那一份。
     let target2 = r.db.with_file_name("r2.db");
-    let got = snapshot::recover(&sources(&[0, 1]), None, None, &target2).unwrap();
+    let got = recover(&sources(&[0, 1]), None, None, &target2).unwrap();
     assert_eq!(got.name.format(), second.name);
     assert_eq!(got.source, "l1");
     // 已经存在的不覆盖。
     assert!(
-        snapshot::recover(&sources(&[1]), None, None, &target2)
+        recover(&sources(&[1]), None, None, &target2)
             .unwrap_err()
             .contains("已存在")
     );
@@ -567,7 +626,7 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
     forged.seq += 1000;
     r.controls[1].overwrite_snapshot(&forged.format(), bytes);
     let target3 = r.db.with_file_name("r3.db");
-    let got = snapshot::recover(&sources(&[1]), None, None, &target3).unwrap();
+    let got = recover(&sources(&[1]), None, None, &target3).unwrap();
     assert_eq!(got.name.format(), second.name);
     assert!(
         got.skipped[0].2.contains("文件系统 id"),
@@ -587,14 +646,13 @@ fn recovery_skips_torn_and_foreign_snapshots_and_takes_the_newest_good_one() {
         },
     ];
     let target4 = r.db.with_file_name("r4.db");
-    let err = snapshot::recover(&mixed, None, None, &target4).unwrap_err();
+    let err = recover(&mixed, None, None, &target4).unwrap_err();
     assert!(err.contains("--fs"), "{err}");
-    let got =
-        snapshot::recover(&mixed, Some(&other.meta.fs_id().unwrap()), None, &target4).unwrap();
+    let got = recover(&mixed, Some(&other.meta.fs_id().unwrap()), None, &target4).unwrap();
     assert_eq!(got.name.format(), theirs.name);
     // 什么也没有。
     let empty = rig(1);
-    let err = snapshot::recover(&sources(&[]), None, None, &empty.db.with_file_name("x.db"));
+    let err = recover(&sources(&[]), None, None, &empty.db.with_file_name("x.db"));
     assert!(err.unwrap_err().contains("没有找到"));
     let _ = empty;
 }
@@ -668,16 +726,16 @@ fn target_errors_and_newer_versions_stop_the_recovery() {
         store: r.stores[0].clone(),
     }];
     let nowhere = r.db.with_file_name("no-such-dir").join("fs.db");
-    let e = snapshot::recover(&from, None, None, &nowhere).unwrap_err();
+    let e = recover(&from, None, None, &nowhere).unwrap_err();
     assert!(!e.contains("没有一份快照"), "{e}");
     assert_eq!(e.matches("no-such-dir").count(), 1, "{e}");
     let target = r.db.with_file_name("back.db");
-    let e = snapshot::recover(&from, None, None, &target).unwrap_err();
+    let e = recover(&from, None, None, &target).unwrap_err();
     assert!(e.contains("请升级程序") && e.contains(&old.name), "{e}");
-    let e = snapshot::recover(&from, None, Some(&new.name), &target).unwrap_err();
+    let e = recover(&from, None, Some(&new.name), &target).unwrap_err();
     assert!(e.contains("请升级程序"), "{e}");
     assert!(!target.exists());
-    snapshot::recover(&from, None, Some(&old.name), &target).unwrap();
+    recover(&from, None, Some(&old.name), &target).unwrap();
     Meta::open(&target).unwrap();
 }
 
@@ -743,7 +801,7 @@ fn the_snapshot_does_not_contain_its_own_unfinished_task() {
         label: "l0".into(),
         store: r.stores[0].clone(),
     }];
-    snapshot::recover(&from, None, None, &target).unwrap();
+    recover(&from, None, None, &target).unwrap();
     let back = Arc::new(Meta::open(&target).unwrap());
     assert!(
         crate::tasks::Tasks::open(back)

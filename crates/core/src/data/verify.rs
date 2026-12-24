@@ -214,6 +214,7 @@ impl VerifyRun {
                         size: t.size,
                         checksum: t.checksum,
                         result,
+                        its_own: false,
                         quarantined: false,
                     })
                 })

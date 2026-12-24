@@ -1,6 +1,6 @@
 /** 页面外框（侧栏）用的数据形状。 */
 
-export type PageId = 'overview' | 'files' | 'locations' | 'policy' | 'tasks' | 'mounts' | 'drivers' | 'settings'
+export type PageId = 'overview' | 'files' | 'locations' | 'policy' | 'tasks' | 'mounts' | 'drivers' | 'encryption' | 'settings'
 
 export interface NavItem {
   id: PageId
@@ -32,5 +32,6 @@ export const PAGE_LABEL: Record<PageId, string> = {
   tasks: '任务与维护',
   mounts: '访问方式',
   drivers: '驱动',
+  encryption: '加密',
   settings: '设置',
 }

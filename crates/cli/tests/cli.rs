@@ -1058,7 +1058,7 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
         meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
     };
     sql(
-        "INSERT INTO object(object_id, size, stored_size, checksum, codec, key_id, live_bytes) VALUES(x'01', 1, 1, 0, 'none', NULL, 1)",
+        "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, 0, 'none', 1)",
     );
     let out = run(&db, &["location", "remove", "a", "--force"], None);
     let err = String::from_utf8_lossy(&out.stderr);
@@ -2391,7 +2391,7 @@ fn a_new_metadata_database_and_its_copies_are_private() {
     ok(&db, &["metadata", "snapshot"], None);
     let find = Command::new("find")
         .arg(&disk)
-        .args(["-type", "f", "-size", "+4k"])
+        .args(["-path", "*metadata/fs-*", "-type", "f"])
         .output()
         .unwrap();
     let found = String::from_utf8(find.stdout).unwrap();

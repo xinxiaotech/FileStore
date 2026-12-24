@@ -5,7 +5,9 @@ pub mod compression;
 pub mod confirm_window;
 pub mod data;
 pub mod digest;
+pub mod encryption;
 pub mod events;
+pub mod keys;
 pub mod location_preview;
 pub mod locations;
 pub mod maintenance;
@@ -21,6 +23,7 @@ pub mod snapshot;
 pub mod speed;
 pub mod storage;
 pub mod tasks;
+pub mod unchecked;
 mod util;
 
 #[cfg(test)]

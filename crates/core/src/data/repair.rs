@@ -71,6 +71,8 @@ pub(super) struct Found {
     pub checksum: u32,
     /// 无误、丢失、损坏、接入不上之一。
     pub result: ReplicaCheck,
+    /// 接入不上的：只是这一份读不出来，不是整个存储位置读不到。
+    pub its_own: bool,
     /// 核对之前它已经被隔离。
     pub quarantined: bool,
 }
@@ -308,11 +310,16 @@ impl DataLayer {
             Ok(c.execute(
                 "UPDATE replica SET quarantined_at=NULL, quarantine_reason=NULL
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM gc_queue
-                                   WHERE object_id=?1 AND location_id=?2)",
+                   AND NOT EXISTS (SELECT 1 FROM gc_queue g
+                                   WHERE g.object_id=?1 AND g.location_id=?2
+                                     AND g.key_id = replica.key_id)",
                 params![f.object.0.as_slice(), f.loc.0.as_slice()],
             )?)
         })?;
+        if n > 0 {
+            // 隔离着的时候没有重写。
+            self.meta.with(|c| super::rewrite::unsettle(c, f.loc))?;
+        }
         self.replicas_changed(f.object);
         Ok(n > 0)
     }
