@@ -308,7 +308,7 @@ fn a_leak_while_a_location_is_away_never_makes_it_plain_after_a_restore() {
         copy_dir(&w.config, &at(&w, i, "config"));
         w.start();
     }
-    for now in 0..STAGES.len() {
+    for (now, disk) in STAGES.iter().enumerate() {
         let from = at(&w, now, "db");
         super::kept_keys::swap_db(&mut w, &from);
         copy_dir(&at(&w, now, "b"), &w.location_dir("b"));
@@ -322,8 +322,8 @@ fn a_leak_while_a_location_is_away_never_makes_it_plain_after_a_restore() {
         copy_dir(&w.config, &at(&w, now, "config"));
         for older in 0..=now {
             let what = format!(
-                "元数据库是“{}”的，盘是“{}”的，之后泄露了",
-                STAGES[older], STAGES[now]
+                "元数据库是“{}”的，盘是“{disk}”的，之后泄露了",
+                STAGES[older]
             );
             let from = at(&w, older, "db");
             restore_db(&mut w, &from);
