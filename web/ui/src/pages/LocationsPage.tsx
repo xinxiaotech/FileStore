@@ -150,7 +150,7 @@ const benchmarks = new Map<number, string>()
 /** 正在测速、合并时勤一点重读，看得到进度；这里开始的做完了，在页面顶部报告。 */
 function useBenchmarks() {
   const { locations, notify, reload } = useApp()
-  const running = locations.some((l) => l.benchmark?.running != null || l.merge?.running)
+  const running = locations.some((l) => l.benchmark?.running != null || l.merge?.case === 'running' || l.merge?.case === 'gave_way')
   const [started, setStarted] = useState(benchmarks.size)
   const waiting = running || started > 0
   useEffect(() => {

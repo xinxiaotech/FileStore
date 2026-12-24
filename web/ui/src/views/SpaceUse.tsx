@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { Bar, Note } from './parts'
 import { size } from '../format'
-import { reserveHit, spaceUnknownText, spaceUse, type LocationInfo } from '../model/location'
+import { reserveHit, spaceUnknownText, spaceUse, type LocationInfo, type MergeCase } from '../model/location'
 
 const names = (list: string[]) => list.map((n) => `“${n}”`).join('、')
 
@@ -44,28 +44,29 @@ export function SpaceUse({ l }: { l: LocationInfo }) {
   )
 }
 
+const waits = new Set<MergeCase>(['no_room', 'failed'])
+
 /**
- * 删掉了、还占着的：在大文件里，合并之后才腾出来。正在合并时写进度，合并不了时写原因。
+ * 删掉了、还占着的：在段文件里，合并之后才腾出来。写明现在是哪种情形：正在合并（带进度），或者为什么现在不腾、
+ * 什么时候腾；有读不出来、合并不了的段文件时另外写。
  * 删掉就腾出空间的驱动没有这一项，什么都不显示；没有要腾出的、也没有话要说时也不显示。
  */
 export function MergeHere({ l, onMerge }: { l: LocationInfo; onMerge: () => void }) {
   const m = l.merge
   const held = spaceUse(l).deleted
-  if (!m || l.observed === 'offline' || (held === 0 && !m.running && !m.problem)) return null
+  if (!m || l.observed === 'offline' || (held === 0 && m.case !== 'running' && !m.problem)) return null
   const whole = m.freed + m.remaining
+  const doing = m.case === 'running' || m.case === 'gave_way' || m.case === 'paused'
   return (
     <div>
       <div className="label">{held > 0 ? `删掉了、还占着 ${size(held)}` : '合并'}</div>
       <div className="stack" style={{ gap: 8 }}>
-        {held > 0 && <span className="muted">在大文件里，后台合并之后腾出来：把还在用的抄进新的大文件，删掉旧的。</span>}
-        {m.running && (
-          <div>
-            <Bar percent={whole > 0 ? (m.freed / whole) * 100 : 0} label="已腾出" />
-            <div className="muted" style={{ marginTop: 6 }}>{`正在合并：已腾出 ${size(m.freed)}，还有 ${size(m.remaining)}。可以到任务页暂停、限速或取消。`}</div>
-          </div>
-        )}
-        {m.problem && <Note kind="warn">{`${m.running ? '有的合并不了' : '合并没有做完'}：${m.problem.replace(/。$/, '')}。`}</Note>}
-        {!m.running && held > 0 && <div className="row"><button type="button" className="btn small" aria-label={`现在就合并“${l.name}”`} onClick={onMerge}>现在就合并</button></div>}
+        {held > 0 && <span className="muted">在段文件（驱动用来装很多 object 的大文件）里，合并之后才腾出来：把还在用的抄进新的段文件，删掉旧的。</span>}
+        {doing && whole > 0 && <Bar percent={(m.freed / whole) * 100} label="已腾出" />}
+        {m.text && (waits.has(m.case) ? <Note kind="warn">{`${m.text}。`}</Note> : <span>{`${m.text}。`}</span>)}
+        {doing && whole > 0 && <span className="muted">{`还有 ${size(m.remaining)}。可以到任务页暂停、继续、限速或取消。`}</span>}
+        {m.problem && <Note kind="warn">{`有合并不了的：${m.problem.replace(/。$/, '')}。`}</Note>}
+        {!doing && held > 0 && <div className="row"><button type="button" className="btn small" aria-label={`现在就合并“${l.name}”`} onClick={onMerge}>现在就合并</button></div>}
       </div>
     </div>
   )

@@ -49,8 +49,32 @@ export type DesiredState = 'pending' | 'enabled' | 'read-only' | 'offline' | 'dr
 /** 系统观察到的实际状态。 */
 export type ObservedState = 'online' | 'confirming' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
 
+/**
+ * 删掉了、还占着的现在是哪种情形：没有还占着的、正在合并、做到一半先让快没有空间的、任务暂停着、没有常驻进程、
+ * 正在排空或没有启用、后台很快会做、占到一半才做、太零散只在要求时做、先等旧的副本换完、取消了歇着、没有地方抄、
+ * 上次没有做成。
+ */
+export type MergeCase =
+  | 'nothing'
+  | 'running'
+  | 'gave_way'
+  | 'paused'
+  | 'no_daemon'
+  | 'not_in_use'
+  | 'soon'
+  | 'until_half'
+  | 'scattered'
+  | 'after_rewrite'
+  | 'cancelled'
+  | 'no_room'
+  | 'failed'
+
 export interface MergeInfo {
-  running: boolean
+  case: MergeCase
+  /** 给人看的一句：什么时候腾出来，现在为什么不腾。和命令行说的一样，由服务端给。 */
+  text: string | null
+  /** 过多久自己再试（毫秒）；不是在等时间的是 null。 */
+  retryMs: number | null
   freed: number
   remaining: number
   problem: string | null
@@ -142,7 +166,7 @@ export interface LocationInfo {
    * 删掉就腾出空间的驱动、离线的，没有这一项（不给或为 null）。
    */
   reclaimable?: number | null
-  /** 合并得怎样，和 reclaimable 一起给：正在合并没有；这一次已经腾出的、还要腾出的字节数；合并不了的原因。 */
+  /** 合并得怎样，和 reclaimable 一起给：现在是哪种情形；这一次已经腾出的、还要腾出的字节数；读不出来、合并不了的段文件。 */
   merge?: MergeInfo | null
   /** 点名它的设置（副本要求和被哪里引用、备用存储位置），移除之前要先改掉；没有就是空，后端读不出设置时不给。 */
   namedBy?: string[]

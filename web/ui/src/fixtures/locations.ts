@@ -1,4 +1,4 @@
-import type { LocationInfo } from '../model/location'
+import type { LocationInfo, MergeInfo } from '../model/location'
 import type { PendingDelete } from '../model/pendingDelete'
 import type { BenchmarkResult, BenchmarkInfo } from '../model/benchmark'
 import { matchedRequirements } from './requirements'
@@ -311,10 +311,10 @@ export const segments: LocationInfo = {
   onlyCopyBytes: 0,
   onlyCopyFileCount: 0,
   reclaimable: 212 * GiB,
-  merge: { running: false, freed: 0, remaining: 212 * GiB, problem: null },
+  merge: { case: 'until_half', text: '段文件里用不着的占到一半、或者快没有空间时才自己合并；想早点腾出来可以要求现在就合并', retryMs: null, freed: 0, remaining: 0, problem: null },
 }
 /** 正在合并。 */
-export const segmentsMerging: LocationInfo = { ...segments, reclaimable: 134 * GiB, free: 2.28 * TiB, merge: { running: true, freed: 78 * GiB, remaining: 134 * GiB, problem: null } }
+export const segmentsMerging: LocationInfo = { ...segments, reclaimable: 134 * GiB, free: 2.28 * TiB, merge: { case: 'running', text: '正在合并，已腾出 78.0 GiB', retryMs: null, freed: 78 * GiB, remaining: 134 * GiB, problem: null } }
 /** 盘太满，抄都没地方抄。 */
 export const segmentsNoSpace: LocationInfo = {
   ...segments,
@@ -322,11 +322,31 @@ export const segmentsNoSpace: LocationInfo = {
   free: 0.4 * GiB,
   reserve: 1.1 * GiB,
   reserveFrom: 'merge',
-  merge: { running: false, freed: 0, remaining: 212 * GiB, problem: '空间不够：合并要先抄一份再删旧的，还要先腾出 640.0 MiB' },
+  merge: { case: 'no_room', text: '合并要先有地方抄，还要先腾出 640.0 MiB，腾出来了自己接着做', retryMs: null, freed: 0, remaining: 212 * GiB, problem: null },
 }
 /** 小文件很多：记着它们各在哪里要不少内存。 */
-export const segmentsMany: LocationInfo = { ...segments, objectCount: 9_640_000, bytes: 1.1 * TiB, reclaimable: 0, merge: { running: false, freed: 0, remaining: 0, problem: null } }
+export const segmentsMany: LocationInfo = { ...segments, objectCount: 9_640_000, bytes: 1.1 * TiB, reclaimable: 0, merge: { case: 'nothing', text: null, retryMs: null, freed: 0, remaining: 0, problem: null } }
+
+const mergeCase = (id: string, name: string, merge: Partial<MergeInfo> & Pick<MergeInfo, 'case' | 'text'>): LocationInfo => ({
+  ...segments,
+  id,
+  name,
+  merge: { retryMs: null, freed: 0, remaining: 0, problem: null, ...merge },
+})
+/** 删掉了、还占着的其余各种情形：故事的 id，和一个存储位置。 */
+export const segmentsCases: [string, LocationInfo][] = [
+  ['scattered', mergeCase('a001…0001', '零散地删的', { case: 'scattered', text: '零散地分在各个段文件里，每个都占不到一成，不会自己合并；要求现在就合并才腾得出来' })],
+  ['soon', mergeCase('a001…0002', '该合并的', { case: 'soon', text: '该合并了，后台很快会做' })],
+  ['gave-way', mergeCase('a001…0003', '让别处先做的', { case: 'gave_way', text: '合并到一半停着，先让快没有空间的存储位置合并，之后接着做', freed: 31 * GiB, remaining: 181 * GiB })],
+  ['paused', mergeCase('a001…0004', '暂停着的', { case: 'paused', text: '合并的任务暂停着，继续之后才腾出来', freed: 12 * GiB, remaining: 200 * GiB })],
+  ['cancelled', mergeCase('a001…0005', '取消了的', { case: 'cancelled', text: '合并取消了，约 42 分钟后自己再做；也可以要求现在就合并', retryMs: 42 * 60_000 })],
+  ['failed', mergeCase('a001…0006', '出错的', { case: 'failed', text: '上次合并没有做成（写入出错：输入/输出错误），约 5 分钟后再试', retryMs: 5 * 60_000 })],
+  ['fruitless', mergeCase('a001…0007', '白抄了的', { case: 'failed', text: '上次合并没有做成（写入出错：输入/输出错误），抄了也没有腾出来，有变化或者重新接入之后再试；也可以要求现在就合并' })],
+  ['kept', mergeCase('a001…0008', '有坏文件的', { case: 'until_half', text: '段文件里用不着的占到一半、或者快没有空间时才自己合并；想早点腾出来可以要求现在就合并', problem: '段文件 0000002a-91c0d7e35b6f2a18.seg 第 73400320 字节处读不出来：输入/输出错误，留着没有动' })],
+  ['after-rewrite', mergeCase('a001…0009', '等着换加密的', { case: 'after_rewrite', text: '里面可能有旧内容，等旧的副本都换完、删掉之后完整地合并一遍' })],
+  ['drained', { ...mergeCase('a001…000a', '排空着的', { case: 'not_in_use', text: '正在排空或者没有启用，不自己合并；想腾出来可以要求现在就合并' }), desired: 'drained', progress: { label: '排空中', percent: 40 }, resumeDesired: 'enabled', drainFallback: true }],
+]
+
 
 /** 刚创建文件系统：一个存储位置都没有。 */
 export const none: LocationInfo[] = []
-
