@@ -13,7 +13,6 @@ export interface AttentionItem {
 
 /** 写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 export interface OverviewData {
-  /** 快速开始清单；全部完成后为 null（清单收起）。 */
   /** 快速开始的几步；detail 是没做完时的说明，actions 是去哪个页面做。全部做完后为 null。 */
   quickStart: { text: string; done: boolean; detail?: string; actions?: { label: string; page: PageId }[] }[] | null
   onlineLocationCount: number

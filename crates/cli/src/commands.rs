@@ -1398,8 +1398,6 @@ fn length(ms: u64) -> String {
     }
 }
 
-/// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
-/// 并给出记在元数据库里的上次检查。
 /// 任务的进度按什么计。
 fn unit(k: filestore_core::tasks::Kind) -> &'static str {
     use filestore_core::tasks::Kind;
@@ -1422,6 +1420,8 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
 /// `maintain tasks` 列出几条最近结束的任务。
 const FINISHED_SHOWN: usize = 20;
 
+/// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
+/// 并给出记在元数据库里的上次检查。
 pub(crate) fn print_tasks(
     tasks: Option<&filestore_core::tasks::Tasks>,
     layer: &filestore_core::data::DataLayer,
@@ -1613,7 +1613,6 @@ pub(crate) fn print_tasks(
     Ok(())
 }
 
-/// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
 /// 元数据库别的用户读得到时的提醒。
 pub(crate) fn exposed_text(meta: &Meta) -> Option<String> {
     let path = meta.path().filter(|_| meta.readable_by_others())?;
@@ -1623,6 +1622,7 @@ pub(crate) fn exposed_text(meta: &Meta) -> Option<String> {
     ))
 }
 
+/// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
 pub(crate) fn maintain_status(
     out: &mut dyn std::io::Write,
     meta: &Meta,

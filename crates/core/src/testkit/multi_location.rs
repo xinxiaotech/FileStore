@@ -389,8 +389,6 @@ impl Multi {
         }
     }
 
-    /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
-    /// 被隔离的副本：因为损坏而隔离的，文件留着；因为丢失而隔离的，没有文件。
     /// 副本记录（算数的和被隔离的）说的那份副本在存储位置上的文件名：加密的和 object id 不同。
     pub(super) fn file_name(&self, object: ObjectId, loc: LocationId) -> ObjectId {
         let key = self.meta.with(|c| {
@@ -403,6 +401,8 @@ impl Multi {
         key.unwrap().stored_name(object)
     }
 
+    /// 每个存储位置里的文件恰好等于元数据里记录在该存储位置的副本，待删除表为空。
+    /// 被隔离的副本：因为损坏而隔离的，文件留着；因为丢失而隔离的，没有文件。
     pub fn check_consistent(&self) -> Result<(), String> {
         let recorded = self.replicas();
         let quarantined = self.quarantined();
