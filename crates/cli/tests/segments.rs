@@ -1,4 +1,4 @@
-//! 端到端：用段文件驱动（`local-segments`）的存储位置，添加、读写、每条命令都重新接入。
+//! 端到端：用段文件驱动（`local-segments`）的存储位置，从添加、读写、重启到从它上面的快照恢复。
 
 mod common;
 
@@ -135,4 +135,26 @@ fn drivers_and_their_settings_are_listed() {
     ] {
         assert!(list.contains(part), "{part}：{list}");
     }
+}
+
+/// 元数据库丢了：目录里是哪种驱动的由恢复自己看。
+#[test]
+fn a_lost_metadata_database_is_recovered_from_a_segment_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    ok(&db, &add("d1", "local-segments", &path));
+    put(&db, "/a", &noise(1, 50_000));
+    ok(&db, &["metadata", "snapshot", "create"]);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(dir.path().join(format!("fs.db{suffix}")));
+    }
+    let from = disk.to_str().unwrap();
+    let list = ok(&db, &["metadata", "snapshot", "list", "--from", from]);
+    assert!(list.contains("1 份快照"), "{list}");
+    let out = ok(&db, &["metadata", "snapshot", "restore", "--from", from]);
+    assert!(out.contains("d1：就是给出的"), "{out}");
+    assert_eq!(cat(&db, "/a"), noise(1, 50_000));
 }

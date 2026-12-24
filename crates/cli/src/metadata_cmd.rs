@@ -1,7 +1,6 @@
 //! 元数据库的命令：`metadata …`，备份、快照、恢复。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::locations;
@@ -230,7 +229,6 @@ fn lock_for_recovery(
 /// 给出的存储位置目录，只读地打开。
 fn snapshot_sources(from: &[PathBuf]) -> Result<Vec<filestore_core::snapshot::Source>, Failure> {
     use filestore_core::snapshot::Source;
-    use filestore_core::storage::local::LocalStore;
     let mut sources = Vec::new();
     let mut given = std::collections::BTreeSet::new();
     for dir in from {
@@ -240,8 +238,10 @@ fn snapshot_sources(from: &[PathBuf]) -> Result<Vec<filestore_core::snapshot::So
             continue;
         }
         // 只读地打开：恢复不能改动里面的任何东西，只读挂载的盘也要能读。
-        let store = LocalStore::read_only(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
-        if store.in_use() {
+        // 用哪个内置的驱动看目录里是什么样，这时还没有元数据库说是哪个。
+        let (store, in_use) = filestore_core::storage::read_only(dir)
+            .map_err(|e| format!("{}：{e}", dir.display()))?;
+        if in_use {
             println!(
                 "注意：{} 正被运行中的 filestore 使用。如果就是这个文件系统的 serve 或 mount，它可能还拿着完整的元数据库",
                 dir.display()
@@ -249,7 +249,7 @@ fn snapshot_sources(from: &[PathBuf]) -> Result<Vec<filestore_core::snapshot::So
         }
         sources.push(Source {
             label: dir.display().to_string(),
-            store: Arc::new(store),
+            store,
         });
     }
     Ok(sources)
@@ -346,7 +346,7 @@ fn restore_snapshot(
             canon(path) == canon(given)
         };
         // 别的驱动的配置不是本机的路径，也不用挂载到哪里。
-        let local = r.driver == "local-dir";
+        let local = filestore_core::storage::is_local_directory(&r.driver);
         let note = match given {
             _ if !local => format!(
                 "{}用驱动 {}，这台机器上要装着、启用了它才能接入",
