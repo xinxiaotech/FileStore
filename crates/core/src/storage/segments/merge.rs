@@ -134,11 +134,9 @@ impl Engine {
         }
         out.remaining = self.remaining(how);
         out.done = out.blocked.is_none() && merging.is_none() && !self.more(how);
-        if out.done || out.remaining == 0 {
-            // 可做的都做完了，还有的是不能动的。
-            if let (None, Some(why)) = (&out.blocked, self.kept_back(how)) {
-                out.blocked = Some(MergeBlocked::Unreadable(why));
-            }
+        // 可做的都做完了，还有的是不能动的。做到一半时不说：`remaining` 是 0 也可能在合并几个小的。
+        if out.done {
+            out.blocked = self.kept_back(how).map(MergeBlocked::Unreadable);
         }
         match tidied {
             Err(e) if out.copied == 0 => Err(e),

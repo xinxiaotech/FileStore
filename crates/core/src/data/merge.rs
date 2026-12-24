@@ -40,6 +40,8 @@ const WAIT_POLL: Duration = Duration::from_millis(50);
 const REST: Duration = Duration::from_secs(3600);
 /// 出错之后过多久再试。
 const RETRY: Duration = Duration::from_secs(300);
+/// 抄了一阵却什么也没有腾出来：至少歇 [`RETRY`]，再来一次就加倍，最多这么久。
+const LONGEST_RETRY: Duration = Duration::from_secs(24 * 3600);
 /// 连着这么多步什么也没有做成，就不再做：驱动说还有，又做不了。
 const MAX_IDLE: u32 = 16;
 
@@ -124,11 +126,49 @@ struct Rest {
 }
 
 impl Rest {
-    fn over(&self, st: &Stat) -> bool {
-        Instant::now() >= self.until
+    fn over(&self, now: Instant, st: &Stat) -> bool {
+        now >= self.until
             || self.space.is_some_and(|(free, reclaimable)| {
                 st.free.is_some_and(|f| f >= free) || st.reclaimable.unwrap_or(0) > reclaimable
             })
+    }
+}
+
+/// 上一次抄了一阵，什么也没有腾出来。状况没有变就不再开始，不管过了多久：不然没有人动这块盘，它也一直在写。
+/// 变了也要歇够，一次比一次久：可用空间忽多忽少时，每次都像是变了。
+#[derive(Clone, Copy, Debug)]
+struct Fruitless {
+    times: u32,
+    until: Instant,
+    shape: Shape,
+    /// 可用空间到了这么多，也算变了。
+    free: Option<u64>,
+}
+
+impl Fruitless {
+    fn holds(&self, now: Instant, st: &Stat, shape: Shape) -> bool {
+        let room = self.free.zip(st.free).is_some_and(|(want, f)| f >= want);
+        now < self.until || (self.shape == shape && !room)
+    }
+}
+
+/// 决定要不要合并的那些数，一样就是状况没有变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    reclaimable: Option<u64>,
+    gain: Option<u64>,
+    due: bool,
+    old: bool,
+}
+
+impl Shape {
+    fn of(st: &Stat, old: bool) -> Self {
+        Self {
+            reclaimable: st.reclaimable,
+            gain: st.merge.map(|m| m.gain),
+            due: st.merge.is_some_and(|m| m.due),
+            old,
+        }
     }
 }
 
@@ -138,6 +178,7 @@ struct Note {
     /// 写入因为没有空间失败过：不等到触到保留空间。
     asked: bool,
     rest: Option<Rest>,
+    fruitless: Option<Fruitless>,
     /// 去掉旧内容的那一遍歇着，不影响腾空间的。
     old_rest: Option<Rest>,
     /// 放不下，还要先腾出多少。
@@ -146,7 +187,12 @@ struct Note {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Notes(HashMap<LocationId, Note>);
+pub(super) struct Notes {
+    at: HashMap<LocationId, Note>,
+    /// 测试用：装作又过了这么久。
+    #[cfg(test)]
+    later: Duration,
+}
 
 /// 一个存储位置上的合并停在哪里。
 enum Ended {
@@ -155,13 +201,27 @@ enum Ended {
     /// 存储位置不在线了、不该再动它了：不算错，之后再看。
     Left(String),
     Blocked(MergeBlocked),
+    /// 这一步出错了，出错之前可能已经抄了一些。
+    Broke(String),
     Failed(String),
 }
 
 impl DataLayer {
     fn merge_note<T>(&self, loc: LocationId, f: impl FnOnce(&mut Note) -> T) -> T {
         let mut notes = self.merging.lock().unwrap_or_else(|e| e.into_inner());
-        f(notes.0.entry(loc).or_default())
+        f(notes.at.entry(loc).or_default())
+    }
+
+    fn merge_clock(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.merging.lock().unwrap().later;
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// 重新接入了：上次没有腾出来的原因可能不在了。
+    pub(super) fn merging_reattached(&self, loc: LocationId) {
+        self.merge_note(loc, |n| n.fruitless = None);
     }
 
     /// 这里现在能不能合并：在线，而且用户没有要停用它。排空中的本来就要搬空，只在要求时做。
@@ -177,6 +237,7 @@ impl DataLayer {
     /// 到时候该合并的。只看记着的数，不碰存储位置：没有事做时不吵醒、不磨损它。
     fn merges_due(&self) -> Vec<(How, LocationInfo)> {
         let mut out = Vec::new();
+        let now = self.merge_clock();
         for l in self.view() {
             let Some(store) = self.store(l.id).filter(|_| Self::may_merge(&l, false)) else {
                 continue;
@@ -188,13 +249,14 @@ impl DataLayer {
             let Some(m) = st.merge else { continue };
             let old = self.old_content_due(l.id);
             let how = self.merge_note(l.id, |n| {
-                if n.old_rest.is_some_and(|r| r.over(&st)) {
+                if n.old_rest.is_some_and(|r| r.over(now, &st)) {
                     n.old_rest = None;
                 }
-                if n.rest.is_some_and(|r| r.over(&st)) {
+                if n.rest.is_some_and(|r| r.over(now, &st)) {
                     n.rest = None;
                 }
-                if n.rest.is_some() {
+                let shape = Shape::of(&st, old);
+                if n.rest.is_some() || n.fruitless.is_some_and(|f| f.holds(now, &st, shape)) {
                     return None;
                 }
                 let line = l.reserve.saturating_add(eviction_margin(l.reserve));
@@ -292,6 +354,7 @@ impl DataLayer {
                 let _ = store.stat();
             }
             let cancelled = matches!(ended, Ended::Cancelled);
+            self.note_gain(l.id, &at, &ended);
             at.why = self.note_ended(l.id, how, ended)?;
             if at.freed > 0 || at.why.is_some() || at.copied > 0 || how == How::All {
                 report.at.push(at);
@@ -386,7 +449,7 @@ impl DataLayer {
                     Ended::Left("离线了".into())
                 }
                 StorageError::NoSpace => Ended::Blocked(MergeBlocked::NoSpace { need: None }),
-                e => Ended::Failed(e.to_string()),
+                e => Ended::Broke(e.to_string()),
             };
             let urgency = match urgency {
                 Some(u) => u,
@@ -457,6 +520,41 @@ impl DataLayer {
         }
     }
 
+    /// 记下有没有白抄一遍（见 [`Fruitless`]）。取消的、离线的不是做不成，不算。
+    fn note_gain(&self, loc: LocationId, at: &MergedAt, ended: &Ended) {
+        if matches!(ended, Ended::Cancelled | Ended::Left(_)) {
+            return;
+        }
+        let Some(st) = self.store(loc).map(|s| s.recorded_stat()) else {
+            return;
+        };
+        let free = match ended {
+            Ended::Blocked(MergeBlocked::NoSpace { need }) => {
+                let more = need.unwrap_or(at.copied).max(STEP);
+                st.free.map(|f| f.saturating_add(more))
+            }
+            _ => None,
+        };
+        let (now, old) = (self.merge_clock(), self.old_content_due(loc));
+        self.merge_note(loc, |n| {
+            let wrote = at.copied > 0 || matches!(ended, Ended::Broke(_));
+            if !wrote || at.freed > 0 {
+                if at.freed > 0 || matches!(ended, Ended::Done) {
+                    n.fruitless = None;
+                }
+                return;
+            }
+            let times = n.fruitless.map_or(0, |f| f.times) + 1;
+            let wait = RETRY * 2_u32.saturating_pow(times.min(20) - 1);
+            n.fruitless = Some(Fruitless {
+                times,
+                until: now + wait.min(LONGEST_RETRY),
+                shape: Shape::of(&st, old),
+                free,
+            });
+        });
+    }
+
     /// 记下停在哪里：多久不再试，和用户怎么说。返回没有做完的原因。
     fn note_ended(
         &self,
@@ -465,8 +563,9 @@ impl DataLayer {
         ended: Ended,
     ) -> Result<Option<String>, DataError> {
         let st = self.store(loc).map(|s| s.recorded_stat());
+        let now = self.merge_clock();
         let rest = |d: Duration| Rest {
-            until: Instant::now() + d,
+            until: now + d,
             space: None,
         };
         let mut need = None;
@@ -505,7 +604,7 @@ impl DataLayer {
                     }),
                 )
             }
-            Ended::Failed(e) => (Some(e), Some(rest(RETRY))),
+            Ended::Broke(e) | Ended::Failed(e) => (Some(e), Some(rest(RETRY))),
         };
         if why.is_none() && (how == How::All || !self.has_old_content(loc)?) {
             self.put_merge_problem(loc, None)?;
@@ -528,9 +627,15 @@ impl DataLayer {
     #[cfg(test)]
     pub(crate) fn forget_merge_rests(&self) {
         let mut notes = self.merging.lock().unwrap();
-        for n in notes.0.values_mut() {
-            (n.rest, n.old_rest) = (None, None);
+        for n in notes.at.values_mut() {
+            (n.rest, n.old_rest, n.fruitless) = (None, None, None);
         }
+    }
+
+    /// 测试用：装作又过了这么久。
+    #[cfg(test)]
+    pub(crate) fn advance_merges(&self, by: Duration) {
+        self.merging.lock().unwrap().later += by;
     }
 
     // ---- 该去掉的旧内容 ----

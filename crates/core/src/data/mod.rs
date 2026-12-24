@@ -1024,6 +1024,7 @@ impl DataLayer {
         }
         stores.push((id, store));
         drop(stores);
+        self.merging_reattached(id);
         let now = self.clock.now();
         self.unreadable.lock().unwrap().came_online(id, now);
         true

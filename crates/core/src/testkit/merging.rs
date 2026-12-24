@@ -22,10 +22,10 @@ use crate::storage::{
     builtin_drivers,
 };
 
-const SEGMENTS: &str = "local-segments";
+pub const SEGMENTS: &str = "local-segments";
 
 /// 几十 KiB 的段文件：几个小文件就能写满几个。
-fn small() -> Tuning {
+pub fn small() -> Tuning {
     Tuning {
         segment: 48 << 10,
         batch: 16 << 10,
@@ -61,7 +61,7 @@ impl World {
     }
 
     /// 重新查一次空间，和常驻进程的巡视一样。
-    fn look(&self) {
+    pub fn look(&self) {
         for l in self.r().layer.location_view() {
             if let Some(s) = self.r().layer.store_of(l.id) {
                 let _ = s.stat();
@@ -75,7 +75,7 @@ impl World {
         all.find(|l| l.name == name).unwrap().reclaimable
     }
 
-    fn remove(&self, id: BlobId) {
+    pub fn remove(&self, id: BlobId) {
         self.r().layer.delete(id).unwrap();
     }
 
@@ -92,7 +92,12 @@ impl World {
     }
 
     /// 拔下来又插上：旧的实例没来得及落盘的都没有了。
-    fn replug(&self, name: &str) {
+    pub fn replug(&self, name: &str) {
+        self.replug_after(name, |_| {});
+    }
+
+    /// 同上，拔下来的时候对目录做些什么。
+    pub fn replug_after(&self, name: &str, change: impl FnOnce(&std::path::Path)) {
         let (dir, away) = (self.location_dir(name), self.location_dir("away"));
         let online = || {
             self.r()
@@ -101,6 +106,7 @@ impl World {
         };
         std::fs::rename(&dir, &away).unwrap();
         assert!(online().is_err());
+        change(&away);
         std::fs::rename(&away, &dir).unwrap();
         online().unwrap();
     }

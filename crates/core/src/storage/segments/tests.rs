@@ -409,6 +409,57 @@ fn small_segments_are_put_together() {
     assert_there(&e2, (0..6).map(|n| n * 7 + 3));
 }
 
+/// 有一个读不出来、留着没有动的，别处的几个小的照样一步一步合并完，做完了才说有合并不了的。
+#[test]
+fn a_kept_segment_does_not_stop_the_others_halfway() {
+    let mut sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, 0..20);
+    let (name, at) = place(&e, 3);
+    drop(e);
+    sim = sim.power_cut(Unsynced::Lost, 0);
+    for n in 0..5 {
+        let e = open(&sim);
+        fill(&e, [n * 7 + 103]);
+        sim = sim.power_cut(Unsynced::Lost, n);
+    }
+    let tuning = Tuning {
+        segment: 60_000,
+        ..small()
+    };
+    let e = Engine::open(sim.files(), LOCATION, tuning, true).unwrap();
+    // 坏掉的那个里面有删掉了的内容，抄到它时才发现读不出来。
+    for n in 4..20 {
+        e.delete(oid(n)).unwrap();
+    }
+    e.flush().unwrap();
+    sim.make_unreadable(&name, at);
+    let mut copied = 0;
+    let mut told = None;
+    for _ in 0..1000 {
+        let s = e.merge_step(1, MergeUrgency::Routine).unwrap();
+        copied += s.copied;
+        if s_ended(&s) {
+            told = s.blocked;
+            break;
+        }
+    }
+    assert!(
+        matches!(told, Some(MergeBlocked::Unreadable(_))),
+        "{told:?}"
+    );
+    // 小的合在一起了，再来没有可抄的。
+    let before = sim.segments();
+    assert!(before.len() <= 4, "{before:?}");
+    assert!(copied > 0);
+    for _ in 0..10 {
+        let s = e.merge_step(1, MergeUrgency::Routine).unwrap();
+        assert_eq!((s.copied, s_ended(&s)), (0, true));
+    }
+    assert_eq!(sim.segments(), before);
+    assert_there(&e, (0..5).map(|n| n * 7 + 103).chain(0..3));
+}
+
 /// 盘上放不下抄的那一份：说差多少；腾出来之后接着做。
 #[test]
 fn a_merge_that_does_not_fit_says_how_much_is_missing() {
