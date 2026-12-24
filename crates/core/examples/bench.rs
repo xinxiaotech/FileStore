@@ -22,7 +22,7 @@ fn setup(
     opts: Options,
 ) -> (Arc<Meta>, Arc<DataLayer>) {
     let meta = Arc::new(Meta::open(&root.join(format!("meta-{copies}-{tile}.db"))).unwrap());
-    meta.init_tile_size(tile).unwrap();
+    meta.init(tile, 0).unwrap();
     for i in 0..copies.max(1) {
         let dir = root.join(format!("disk-{copies}-{tile}-{i}"));
         std::fs::create_dir_all(&dir).unwrap();

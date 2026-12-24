@@ -23,7 +23,7 @@ struct World {
 impl World {
     fn new() -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(16).unwrap();
+        meta.init(16, 0).unwrap();
         super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
         let (store, _control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
@@ -1378,7 +1378,7 @@ fn restoring_the_same_backup_twice_gives_out_different_inode_numbers() {
     let backup = dir.path().join("backup.db");
     {
         let meta = crate::meta::Meta::open(&backup).unwrap();
-        meta.init_tile_size(16).unwrap();
+        meta.init(16, 0).unwrap();
         crate::naming::init_root(&meta, 0, 0, crate::clock::Timestamp(1)).unwrap();
     }
     let next = |name: &str| {

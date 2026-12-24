@@ -32,7 +32,7 @@ fn rig() -> Rig {
     let mem = Arc::new(MemoryDriver::new());
     let drivers: Vec<Arc<dyn Driver>> = vec![mem.clone()];
     let meta = Arc::new(Meta::open_memory().unwrap());
-    meta.init_tile_size(64 * MIB).unwrap();
+    meta.init(64 * MIB, 0).unwrap();
     crate::reserve::set_global(&meta, Some(crate::reserve::Reserve::parse("0").unwrap())).unwrap();
     let clock = Arc::new(ManualClock::new(Timestamp(5)));
     for n in ["a", "b"] {

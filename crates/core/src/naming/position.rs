@@ -42,29 +42,6 @@ pub(super) fn place(c: &Connection, parent: Ino, name: &str) -> Result<i64, FsEr
     Ok(pos)
 }
 
-/// 给没有位置的旧元数据库里的全部目录项算出位置。
-pub(crate) fn place_all(c: &Connection) -> rusqlite::Result<()> {
-    let mut read = c.prepare("SELECT parent, name FROM dentry ORDER BY parent, name")?;
-    let all = read
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<(i64, String)>, _>>()?;
-    let mut write = c.prepare("UPDATE dentry SET pos=?1 WHERE parent=?2 AND name=?3")?;
-    let mut current = None;
-    let mut taken = std::collections::HashSet::new();
-    for (parent, name) in all {
-        if current != Some(parent) {
-            current = Some(parent);
-            taken.clear();
-        }
-        let mut pos = start(&name);
-        while !taken.insert(pos) {
-            pos = next(pos);
-        }
-        write.execute(params![pos, parent, name])?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,7 +59,7 @@ mod tests {
     }
 
     #[test]
-    fn colliding_names_get_different_positions_whether_new_or_upgraded() {
+    fn colliding_names_get_different_positions() {
         let (a, b) = colliding();
         let table = "CREATE TABLE dentry(parent INTEGER, name TEXT, ino INTEGER, pos INTEGER,
                      PRIMARY KEY(parent, name)) WITHOUT ROWID;";
@@ -97,16 +74,11 @@ mod tests {
         let insert = "INSERT INTO dentry VALUES(?1, ?2, 5, ?3)";
         let new = Connection::open_in_memory().unwrap();
         new.execute_batch(table).unwrap();
-        let old = Connection::open_in_memory().unwrap();
-        old.execute_batch(table).unwrap();
         for (parent, name) in [(1, &a), (1, &b), (2, &a)] {
             let pos = place(&new, parent as Ino, name).unwrap();
             new.execute(insert, params![parent, name, pos]).unwrap();
-            old.execute(insert, params![parent, name, 0]).unwrap();
         }
-        place_all(&old).unwrap();
         assert_eq!(positions(&new), [start(&a), next(start(&a))]);
-        assert_eq!(positions(&old), positions(&new));
         assert_eq!(next(LIMIT - 1), FIRST);
     }
 }

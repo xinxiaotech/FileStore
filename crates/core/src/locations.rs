@@ -1849,11 +1849,9 @@ mod tests {
     use crate::storage::{Driver, builtin_drivers};
 
     fn setup() -> (Meta, Vec<Arc<dyn Driver>>, ManualClock) {
-        (
-            Meta::open_memory().unwrap(),
-            builtin_drivers(),
-            ManualClock::new(Timestamp(5)),
-        )
+        let meta = Meta::open_memory().unwrap();
+        meta.init(16, 0).unwrap();
+        (meta, builtin_drivers(), ManualClock::new(Timestamp(5)))
     }
 
     /// 添加并启用。
@@ -2497,7 +2495,7 @@ mod tests {
         let mem = Arc::new(crate::storage::memory::MemoryDriver::new());
         let drivers: Vec<Arc<dyn Driver>> = vec![mem.clone()];
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(16).unwrap();
+        meta.init(16, 0).unwrap();
         let clock = ManualClock::new(Timestamp(5));
         for n in ["a", "b"] {
             add(
@@ -2826,7 +2824,6 @@ mod tests {
         )
         .unwrap();
         let meta = Arc::new(meta);
-        meta.init_tile_size(16).unwrap();
         let mut attached = attach_all(&meta, &drivers).unwrap();
         let live = LiveLocations::new(meta.clone(), &attached);
         let layer = crate::data::DataLayer::new(
@@ -3274,7 +3271,6 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         add(&meta, &drivers, &clock, "a", "local-dir", dir_config(&dir)).unwrap();
         let meta = Arc::new(meta);
-        meta.init_tile_size(16).unwrap();
         set_desired(&meta, "a", DesiredState::Offline).unwrap();
         let live = LiveLocations::new(meta.clone(), &attach_all(&meta, &drivers).unwrap());
         let layer = crate::data::DataLayer::new(

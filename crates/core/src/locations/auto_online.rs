@@ -575,7 +575,7 @@ mod tests {
         let mem = Arc::new(MemoryDriver::new());
         let drivers: Vec<Arc<dyn Driver>> = vec![mem.clone()];
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(16).unwrap();
+        meta.init(16, 0).unwrap();
         let config = Config::new().with("name", "a");
         let clock = crate::clock::SystemClock;
         let id = add(&meta, &drivers, &clock, "a", "memory", config)

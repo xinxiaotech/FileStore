@@ -49,7 +49,7 @@ impl World {
             on: None,
         };
         let meta = w.open_meta();
-        meta.init_tile_size(1 << 16).unwrap();
+        meta.init(1 << 16, 0).unwrap();
         // 测试的机器上还剩多少空间不该有影响。
         crate::reserve::set_global(&meta, Some(crate::reserve::Reserve::parse("0").unwrap()))
             .unwrap();
@@ -696,34 +696,10 @@ fn once_one_location_is_encrypted_no_location_keeps_a_readable_snapshot() {
             )?)
         })
         .unwrap();
-    // 以前的版本取的，原样的。
-    w.r()
-        .meta
-        .snapshot_to(&w.dir.path().join("old.db"))
-        .unwrap();
-    let bytes = std::fs::read(w.dir.path().join("old.db")).unwrap();
-    let old = SnapshotName {
-        fs_id: w.r().meta.fs_id().unwrap(),
-        seq: 1,
-        at_ms: 5,
-        size: bytes.len() as u64,
-        crc: crc32fast::hash(&bytes),
-        form: Form::Plain,
-    };
-    for at in ["a", "b"] {
-        std::fs::create_dir_all(w.location_dir(at).join("metadata")).unwrap();
-        std::fs::write(
-            w.location_dir(at).join("metadata").join(old.format()),
-            &bytes,
-        )
-        .unwrap();
-    }
-    crate::snapshot::raise_seq(&w.r().meta, 1).unwrap();
-    assert!(found_in(&w.location_dir("b"), secret_name));
     // 没有加密时压缩着放；没有改动就不再放。
     let r = take(&w);
     assert_eq!(r.written.len(), 2);
-    assert_eq!(names(&w, "a").len(), 2);
+    assert_eq!(names(&w, "a").len(), 1);
     let r = take(&w);
     assert!(
         r.written.is_empty() && r.unchanged.len() == 2 && r.ok(),
@@ -749,7 +725,7 @@ fn once_one_location_is_encrypted_no_location_keeps_a_readable_snapshot() {
         let r = take(&w);
         // 以管理员身份运行时权限拦不住。
         if !r.failed.is_empty() {
-            assert_eq!(names(&w, "b").len(), 2);
+            assert_eq!(names(&w, "b").len(), 1);
         }
         mode(0o700);
     }

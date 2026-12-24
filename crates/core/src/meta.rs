@@ -9,21 +9,27 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::data::DataError;
 
-/// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 26;
+/// 元数据库的结构版本，记在 `user_version` 里。改了表结构、或者里面存的内容的写法就加一，从不减小。
+pub const SCHEMA_VERSION: i64 = 27;
 
+/// 能升级上来的最早的版本；更早的拒绝打开。第一个 release 之前没有要保留的元数据库，它总和
+/// [`SCHEMA_VERSION`] 一样：改表只改 [`SCHEMA`]，不写升级步骤。第一个 release 之后它停在那时的版本，每次
+/// 改表在 [`upgrade`] 里加一步。
+const OLDEST_VERSION: i64 = SCHEMA_VERSION;
+
+/// 全部表和索引，只用来新建：绝不对已有的库执行，那会补出半新半旧的库。
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS param(
+CREATE TABLE param(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS blob(
+CREATE TABLE blob(
     blob_id BLOB PRIMARY KEY,
     length INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     delete_started_at INTEGER
 );
-CREATE TABLE IF NOT EXISTS slice(
+CREATE TABLE slice(
     blob_id BLOB NOT NULL,
     tile_idx INTEGER NOT NULL,
     blob_offset INTEGER NOT NULL,
@@ -32,16 +38,16 @@ CREATE TABLE IF NOT EXISTS slice(
     object_offset INTEGER NOT NULL,
     seq INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS slice_by_tile ON slice(blob_id, tile_idx, seq);
-CREATE INDEX IF NOT EXISTS slice_by_object ON slice(object_id);
-CREATE TABLE IF NOT EXISTS tile_state(
+CREATE INDEX slice_by_tile ON slice(blob_id, tile_idx, seq);
+CREATE INDEX slice_by_object ON slice(object_id);
+CREATE TABLE tile_state(
     blob_id BLOB NOT NULL,
     tile_idx INTEGER NOT NULL,
     version INTEGER NOT NULL,
     last_write INTEGER NOT NULL,
     PRIMARY KEY(blob_id, tile_idx)
 );
-CREATE TABLE IF NOT EXISTS object(
+CREATE TABLE object(
     object_id BLOB PRIMARY KEY,
     size INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
@@ -51,9 +57,9 @@ CREATE TABLE IF NOT EXISTS object(
     incompressible INTEGER NOT NULL DEFAULT 0,
     undecodable TEXT
 );
-CREATE INDEX IF NOT EXISTS object_undecodable ON object(object_id)
+CREATE INDEX object_undecodable ON object(object_id)
     WHERE undecodable IS NOT NULL;
-CREATE TABLE IF NOT EXISTS replica(
+CREATE TABLE replica(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
     expire_at INTEGER,
@@ -64,13 +70,13 @@ CREATE TABLE IF NOT EXISTS replica(
     key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
     PRIMARY KEY(object_id, location_id)
 );
-CREATE INDEX IF NOT EXISTS replica_encrypted ON replica(location_id, key_id)
+CREATE INDEX replica_encrypted ON replica(location_id, key_id)
     WHERE key_id <> x'00000000000000000000000000000000';
-CREATE INDEX IF NOT EXISTS replica_quarantined ON replica(location_id, object_id)
+CREATE INDEX replica_quarantined ON replica(location_id, object_id)
     WHERE quarantined_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS replica_verified ON replica(location_id, verified_at)
+CREATE INDEX replica_verified ON replica(location_id, verified_at)
     WHERE quarantined_at IS NULL;
-CREATE TABLE IF NOT EXISTS location(
+CREATE TABLE location(
     location_id BLOB PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     driver TEXT NOT NULL,
@@ -89,7 +95,7 @@ CREATE TABLE IF NOT EXISTS location(
     settled_key BLOB,
     key_file_stale INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS master_key(
+CREATE TABLE master_key(
     key_id BLOB PRIMARY KEY,
     algorithm TEXT NOT NULL,
     created_at INTEGER NOT NULL,
@@ -97,7 +103,7 @@ CREATE TABLE IF NOT EXISTS master_key(
     locked BLOB,
     leaked INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS data_key(
+CREATE TABLE data_key(
     key_id BLOB PRIMARY KEY,
     location_id BLOB NOT NULL,
     algorithm TEXT NOT NULL,
@@ -106,8 +112,8 @@ CREATE TABLE IF NOT EXISTS data_key(
     locked BLOB NOT NULL,
     leaked INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS data_key_by_location ON data_key(location_id);
-CREATE TABLE IF NOT EXISTS inode(
+CREATE INDEX data_key_by_location ON data_key(location_id);
+CREATE TABLE inode(
     ino INTEGER PRIMARY KEY AUTOINCREMENT,
     kind INTEGER NOT NULL,
     mode INTEGER NOT NULL,
@@ -122,30 +128,30 @@ CREATE TABLE IF NOT EXISTS inode(
     target TEXT,
     rdev INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS dentry(
+CREATE TABLE dentry(
     parent INTEGER NOT NULL,
     name TEXT NOT NULL,
     ino INTEGER NOT NULL,
     pos INTEGER NOT NULL,
     PRIMARY KEY(parent, name)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS dentry_by_ino ON dentry(ino);
-CREATE INDEX IF NOT EXISTS dentry_by_pos ON dentry(parent, pos, ino);
-CREATE TABLE IF NOT EXISTS xattr(
+CREATE INDEX dentry_by_ino ON dentry(ino);
+CREATE INDEX dentry_by_pos ON dentry(parent, pos, ino);
+CREATE TABLE xattr(
     ino INTEGER NOT NULL,
     name TEXT NOT NULL,
     value BLOB NOT NULL,
     PRIMARY KEY(ino, name)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS repair_held(
+CREATE TABLE repair_held(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
     reason TEXT NOT NULL,
     found_at INTEGER NOT NULL,
     PRIMARY KEY(location_id, object_id)
 );
-CREATE INDEX IF NOT EXISTS inode_by_blob ON inode(blob_id);
-CREATE TABLE IF NOT EXISTS file_tag(
+CREATE INDEX inode_by_blob ON inode(blob_id);
+CREATE TABLE file_tag(
     ino INTEGER NOT NULL,
     key TEXT NOT NULL,
     value TEXT NOT NULL,
@@ -157,26 +163,26 @@ CREATE TABLE IF NOT EXISTS file_tag(
     rule_id INTEGER,
     PRIMARY KEY(ino, key)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS file_tag_by_value ON file_tag(key, value);
-CREATE INDEX IF NOT EXISTS file_tag_by_rule ON file_tag(rule_id) WHERE rule_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS file_rule(
+CREATE INDEX file_tag_by_value ON file_tag(key, value);
+CREATE INDEX file_tag_by_rule ON file_tag(rule_id) WHERE rule_id IS NOT NULL;
+CREATE TABLE file_rule(
     rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
     dir_ino INTEGER UNIQUE,
     last_path TEXT NOT NULL DEFAULT '',
     orphaned_at INTEGER
 );
-CREATE TABLE IF NOT EXISTS file_rule_line(
+CREATE TABLE file_rule_line(
     rule_id INTEGER NOT NULL,
     position INTEGER NOT NULL,
     extensions TEXT NOT NULL,
     tags TEXT NOT NULL,
     PRIMARY KEY(rule_id, position)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS replica_requirement(
+CREATE TABLE replica_requirement(
     requirement_id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE
 );
-CREATE TABLE IF NOT EXISTS replica_requirement_clause(
+CREATE TABLE replica_requirement_clause(
     requirement_id INTEGER NOT NULL,
     position INTEGER NOT NULL,
     count INTEGER,
@@ -184,7 +190,7 @@ CREATE TABLE IF NOT EXISTS replica_requirement_clause(
     spread_by TEXT,
     PRIMARY KEY(requirement_id, position)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS binding(
+CREATE TABLE binding(
     binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
     position INTEGER NOT NULL,
     condition TEXT NOT NULL,
@@ -199,7 +205,7 @@ CREATE TABLE IF NOT EXISTS binding(
     write_cache INTEGER,
     write_ttl INTEGER
 );
-CREATE TABLE IF NOT EXISTS fs_level_settings(
+CREATE TABLE fs_level_settings(
     id INTEGER PRIMARY KEY CHECK(id = 1),
     expected_placement INTEGER,
     min_copies INTEGER,
@@ -212,7 +218,7 @@ CREATE TABLE IF NOT EXISTS fs_level_settings(
     write_cache INTEGER,
     write_ttl INTEGER
 );
-CREATE TABLE IF NOT EXISTS gc_queue(
+CREATE TABLE gc_queue(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
     due_at INTEGER NOT NULL,
@@ -223,7 +229,7 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     trusted BLOB,
     PRIMARY KEY(object_id, location_id, key_id)
 );
-CREATE TABLE IF NOT EXISTS task_record(
+CREATE TABLE task_record(
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL,
     origin TEXT NOT NULL,
@@ -233,266 +239,44 @@ CREATE TABLE IF NOT EXISTS task_record(
     outcome TEXT,
     message TEXT
 );
-CREATE TABLE IF NOT EXISTS event(
+CREATE TABLE event(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at INTEGER NOT NULL,
     text TEXT NOT NULL
 );
 ";
 
-/// 版本 4 之前的表名（复数）和现在的表名。
-const RENAMED_IN_4: [(&str, &str); 9] = [
-    ("params", "param"),
-    ("blobs", "blob"),
-    ("slices", "slice"),
-    ("objects", "object"),
-    ("replicas", "replica"),
-    ("locations", "location"),
-    ("inodes", "inode"),
-    ("dentries", "dentry"),
-    ("xattrs", "xattr"),
-];
-
-fn has_table(conn: &Connection, name: &str) -> Result<bool, DataError> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-        params![name],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
-}
-
-fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, DataError> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
-        params![table, column],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
-}
-
-/// 从 `from` 版本逐版升级到当前版本，在建表之前执行：旧库里的表这时还是旧的名字和结构，
-/// 旧库里没有的表由之后的建表补上。全新的库 `from` 是 0，什么也不做。
-fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
-    let tx = conn.transaction()?;
-    // 版本 2：inode 增加设备号，用来支持设备文件。
-    if from == 1 && has_table(&tx, "inodes")? && !has_column(&tx, "inodes", "rdev")? {
-        tx.execute_batch("ALTER TABLE inodes ADD COLUMN rdev INTEGER NOT NULL DEFAULT 0")?;
-    }
-    // 版本 3：副本记录最后核对时间。
-    if (1..3).contains(&from)
-        && has_table(&tx, "replicas")?
-        && !has_column(&tx, "replicas", "verified_at")?
-    {
-        tx.execute_batch("ALTER TABLE replicas ADD COLUMN verified_at INTEGER")?;
-    }
-    // 版本 4：表名不变复数，和代码里的名字一致；索引跟着改名，由建表重新建出。
-    if (1..4).contains(&from) {
-        for (old, new) in RENAMED_IN_4 {
-            if has_table(&tx, old)? {
-                tx.execute_batch(&format!("ALTER TABLE {old} RENAME TO {new}"))?;
-            }
-        }
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS slices_by_tile;
-             DROP INDEX IF EXISTS slices_by_object;
-             DROP INDEX IF EXISTS dentries_ino;",
-        )?;
-    }
-    // 版本 5：存储位置的“意图”改叫“期望状态”，排空的值从进行时改成目标状态。
-    if (1..5).contains(&from)
-        && has_table(&tx, "location")?
-        && has_column(&tx, "location", "intent")?
-    {
-        tx.execute_batch(
-            "ALTER TABLE location RENAME COLUMN intent TO desired;
-             UPDATE location SET desired='drained' WHERE desired='draining';",
-        )?;
-    }
-    // 版本 6：副本记录增加隔离的时间和原因；被隔离的副本另有索引，由建表建出。
-    if (1..6).contains(&from)
-        && has_table(&tx, "replica")?
-        && !has_column(&tx, "replica", "quarantined_at")?
-    {
-        tx.execute_batch(
-            "ALTER TABLE replica ADD COLUMN quarantined_at INTEGER;
-             ALTER TABLE replica ADD COLUMN quarantine_reason TEXT;",
-        )?;
-    }
-    // 版本 7：副本记录增加备用副本的标记；已有的副本都不是。
-    if (1..7).contains(&from)
-        && has_table(&tx, "replica")?
-        && !has_column(&tx, "replica", "fallback")?
-    {
-        tx.execute_batch("ALTER TABLE replica ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0")?;
-    }
-    // 版本 8：存储位置记下排空时可不可以用备用存储位置，只在排空时有值。已经在排空的
-    // 照旧可以用（这一版之前的排空都是这样）。
-    if (1..8).contains(&from)
-        && has_table(&tx, "location")?
-        && !has_column(&tx, "location", "drain_fallback")?
-    {
-        tx.execute_batch(
-            "ALTER TABLE location ADD COLUMN drain_fallback INTEGER;
-             UPDATE location SET drain_fallback=1 WHERE desired='drained';",
-        )?;
-    }
-    // 版本 9：暂停了自动修复的存储位置上没有隔离的有问题的副本（`repair_held`），新表由建表建出。
-    // 版本 10：存储位置自己的保留空间（`reserve`），空表示沿用文件系统级的设置；已有的都沿用。
-    if (1..10).contains(&from)
-        && has_table(&tx, "location")?
-        && !has_column(&tx, "location", "reserve")?
-    {
-        tx.execute_batch("ALTER TABLE location ADD COLUMN reserve TEXT")?;
-    }
-    // 版本 11：待删除表标出进行中的写入和复制的登记（`lease`）。升级时没有进行中的操作，
-    // 已有的记录都是要删的文件。
-    if (1..11).contains(&from)
-        && has_table(&tx, "gc_queue")?
-        && !has_column(&tx, "gc_queue", "lease")?
-    {
-        tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN lease INTEGER NOT NULL DEFAULT 0")?;
-    }
-    // 版本 20：目录项记下它在目录里的位置（`pos`），读目录按它往下读；它的索引由建表建出。
-    // 要在版本 12 那一步之前：那里会按现在的结构建表和索引。
-    if (1..20).contains(&from) && has_table(&tx, "dentry")? && !has_column(&tx, "dentry", "pos")? {
-        tx.execute_batch("ALTER TABLE dentry ADD COLUMN pos INTEGER NOT NULL DEFAULT 0")?;
-        crate::naming::place_all(&tx)?;
-    }
-    // 版本 22：object 记下试过、压不动，手动整理不再一遍遍读它。已有的都没有试过。
-    if (1..22).contains(&from)
-        && has_table(&tx, "object")?
-        && !has_column(&tx, "object", "incompressible")?
-    {
-        tx.execute_batch(
-            "ALTER TABLE object ADD COLUMN incompressible INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    // 版本 23：object 记下存下的字节完好却解不开的原因；它的索引由建表建出，所以也要在版本 12 之前。
-    if (1..23).contains(&from)
-        && has_table(&tx, "object")?
-        && !has_column(&tx, "object", "undecodable")?
-    {
-        tx.execute_batch("ALTER TABLE object ADD COLUMN undecodable TEXT")?;
-    }
-    // 版本 24：加密。副本、待删除的记录和存储位置记着数据密钥（`key_id`，全 0 是没有加密），已有的都没有
-    // 加密；待删除表的主键因此多一列，要重建；锁好的密钥的两张新表由建表建出。原来预留、从来没有用过的
-    // `object.key_id` 去掉。索引由建表建出，所以也要在版本 12 之前。
-    if (1..24).contains(&from) {
-        const PLAIN: &str = "BLOB NOT NULL DEFAULT x'00000000000000000000000000000000'";
-        for table in ["replica", "location"] {
-            if has_table(&tx, table)? && !has_column(&tx, table, "key_id")? {
-                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN key_id {PLAIN}"))?;
-            }
-        }
-        if has_table(&tx, "location")? && !has_column(&tx, "location", "key_file_seq")? {
-            tx.execute_batch(
-                "ALTER TABLE location ADD COLUMN key_file_seq INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE location ADD COLUMN key_file_master BLOB;
-                 ALTER TABLE location ADD COLUMN settled_key BLOB;",
-            )?;
-        }
-        if has_table(&tx, "object")? && has_column(&tx, "object", "key_id")? {
-            tx.execute_batch("ALTER TABLE object DROP COLUMN key_id")?;
-        }
-        if has_table(&tx, "gc_queue")? && !has_column(&tx, "gc_queue", "key_id")? {
-            // 大小：object 的记录还在的说得出，别的不知道。
-            let known_size = match has_table(&tx, "object")? {
-                true => "(SELECT o.stored_size FROM object o WHERE o.object_id = g.object_id)",
-                false => "NULL",
-            };
-            tx.execute_batch(&format!(
-                "ALTER TABLE gc_queue RENAME TO gc_queue_before_24;
-                 CREATE TABLE gc_queue(
-                     object_id BLOB NOT NULL,
-                     location_id BLOB NOT NULL,
-                     due_at INTEGER NOT NULL,
-                     claimed INTEGER NOT NULL DEFAULT 0,
-                     lease INTEGER NOT NULL DEFAULT 0,
-                     key_id {PLAIN},
-                     file_size INTEGER,
-                     PRIMARY KEY(object_id, location_id, key_id)
-                 );
-                 INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, file_size)
-                     SELECT g.object_id, g.location_id, g.due_at, g.claimed, g.lease,
-                            {known_size}
-                     FROM gc_queue_before_24 g;
-                 DROP TABLE gc_queue_before_24;"
-            ))?;
-        }
-    }
-    // 版本 25：密钥记下是不是怀疑泄露时已经有的（`leaked`），存储位置记下密钥文件要不要重新写；版本 24 刚有时待删除表还没有文件的大小，
-    // 那时升级的补上。
-    if (1..25).contains(&from) {
-        for (table, column, kind) in [
-            ("gc_queue", "file_size", "INTEGER"),
-            ("location", "settled_key", "BLOB"),
-            ("location", "key_file_stale", "INTEGER NOT NULL DEFAULT 0"),
-            ("data_key", "leaked", "INTEGER NOT NULL DEFAULT 0"),
-            ("master_key", "leaked", "INTEGER NOT NULL DEFAULT 0"),
-        ] {
-            if has_table(&tx, table)? && !has_column(&tx, table, column)? {
-                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-            }
-        }
-    }
-    // 版本 26：待删除表记下用户说了不等哪个存储位置（`trusted`）。已有的不知道，照没有说过算。
-    if (1..26).contains(&from)
-        && has_table(&tx, "gc_queue")?
-        && !has_column(&tx, "gc_queue", "trusted")?
-    {
-        tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN trusted BLOB")?;
-    }
-    // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
-    // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
-    // 自动生成的副本要求；没有存过的部分不设置，用内置默认（和原来没有存过时的默认值相同）。
-    if (1..12).contains(&from) && has_table(&tx, "param")? {
-        tx.execute_batch(SCHEMA)?;
-        crate::policy_store::migrate_params(&tx)?;
-    }
-    // 版本 13：存储位置自己的定期检查周期（`check_every`），空表示跟随文件系统级的设置；
-    // 已有的都跟随。
-    if (1..13).contains(&from)
-        && has_table(&tx, "location")?
-        && !has_column(&tx, "location", "check_every")?
-    {
-        tx.execute_batch("ALTER TABLE location ADD COLUMN check_every TEXT")?;
-    }
-    // 版本 14：后台任务的记录（`task_record`）和后台事件（`event`）记进元数据库。两张都是新表，
-    // 由建表补上，升级时没有要改的。
-    // 版本 15：算定期检查到期的副本用的索引（`replica_verified`），由建表建出。
-    // 版本 16：新文件规则（`file_rule`、`file_rule_line`，新表由建表建出）；文件标签记下类别
-    // （`by_rule`）和打它的规则（`rule_id`）。已有的标签都是非规则的。
-    if (1..16).contains(&from)
-        && has_table(&tx, "file_tag")?
-        && !has_column(&tx, "file_tag", "by_rule")?
-    {
-        tx.execute_batch(
-            "ALTER TABLE file_tag ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE file_tag ADD COLUMN rule_id INTEGER;",
-        )?;
-    }
-    // 版本 17：存储位置记下下线或排空之前的期望状态（`resume_desired`，启用或只读），上线和
-    // 取消排空时回到它。已经下线或排空的不知道之前是什么，按启用算（和以前一样）。
-    if (1..17).contains(&from)
-        && has_table(&tx, "location")?
-        && !has_column(&tx, "location", "resume_desired")?
-    {
-        tx.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")?;
-    }
-    // 版本 18：存储位置的期望状态多了“待启用”（`desired` 的新值 `pending`），新添加的才有。表不变，
-    // 已有的存储位置照旧；加版本号是为了让不认识它的旧程序拒绝打开，而不是读到一半出错。
-    // 版本 19：存储位置记下意外离线后要不要自动恢复（`auto_online`），已有的都要。
-    if (1..19).contains(&from)
-        && has_table(&tx, "location")?
-        && !has_column(&tx, "location", "auto_online")?
-    {
-        tx.execute_batch("ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1")?;
-    }
-    // 版本 21：object 可以是压缩过的（`object.codec` 的新值 `zstd`）。表不变，已有的都是原样存的；加版本号
-    // 是为了让不认识它的旧程序拒绝打开，而不是把压缩过的字节当成内容。
-    tx.commit()?;
+/// 从 `from`（不早于 [`OLDEST_VERSION`]）逐版升级到现在的结构，在一个事务里。每一步写成
+/// `if from < N { … }`，按版本从小到大，并配一个从那一版升上来的测试。
+fn upgrade(_tx: &Connection, _from: i64) -> Result<(), DataError> {
     Ok(())
+}
+
+pub(crate) fn version_of(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+/// 这个库的结构版本，能打开的才返回；什么也没有的空库是 0。打开、核对、恢复都先看它，再做别的。
+pub(crate) fn usable_version(c: &Connection) -> Result<i64, DataError> {
+    let version = version_of(c)?;
+    if (OLDEST_VERSION..=SCHEMA_VERSION).contains(&version) {
+        return Ok(version);
+    }
+    let known = format!("结构版本 {version}，本程序用的是 {SCHEMA_VERSION}");
+    Err(DataError::Meta(if version > SCHEMA_VERSION {
+        format!("它是更新的版本的程序创建的（{known}），请升级程序。没有改动它")
+    } else if version != 0 {
+        format!(
+            "它是更早的版本的程序创建的（{known}），这个版本打不开。没有改动它。要里面的文件，用创建它的那个版本取出来"
+        )
+    } else if c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })? > 0
+    {
+        "它不是 FileStore 的元数据库：里面有别的内容，没有结构版本。没有改动它".into()
+    } else {
+        return Ok(0);
+    }))
 }
 
 /// 还没有就建一个空文件，只有它的属主能读写（Unix）：元数据库、快照和备份里有全部文件名。SQLite 打开
@@ -610,6 +394,13 @@ impl Meta {
 
     /// 还没有时新建，只有属主能读写。
     pub fn open(path: &Path) -> Result<Self, DataError> {
+        // 不能用的在按能写打开之前就拒绝：那样打开、关上就可能改动它。这里读不出来的（没有写完的回滚日志）
+        // 接着往下，SQLite 收拾好之后再看一次。
+        if let Ok(c) = crate::recovery::open_untouched(path)
+            && version_of(&c).is_ok()
+        {
+            usable_version(&c)?;
+        }
         create_private(path);
         Self::setup(Connection::open(path)?, Some(path.to_path_buf()))
     }
@@ -617,23 +408,22 @@ impl Meta {
     fn setup(mut conn: Connection, path: Option<std::path::PathBuf>) -> Result<Self, DataError> {
         // 别的进程正在写时等一下（默认只等 5 秒：盘很忙时一次落盘就可能要几秒）。
         conn.busy_timeout(BUSY_WAIT)?;
+        let ready = usable_version(&conn)? == SCHEMA_VERSION;
         // 内存数据库不支持 WAL，这条对它是空操作。
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
         // 事务一开始就拿写锁：先读后写的，读了之后别的进程（命令行改设置）提交过，再写就一定失败。
         conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let existing = has_table(&conn, "params")? || has_table(&conn, "param")?;
-        if version > SCHEMA_VERSION {
-            return Err(DataError::Meta(format!(
-                "元数据库是更新的版本创建的（结构版本 {version}，本程序支持到 {SCHEMA_VERSION}），请升级程序"
-            )));
+        if !ready {
+            let tx = conn.transaction()?;
+            // 拿到写锁之后再看一次：别的进程可能刚建好。
+            match usable_version(&tx)? {
+                0 => tx.execute_batch(SCHEMA)?,
+                from => upgrade(&tx, from)?,
+            }
+            tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+            tx.commit()?;
         }
-        // 没有版本号但已有表：第一版之前创建的，结构就是版本 1。
-        let from = if existing && version == 0 { 1 } else { version };
-        migrate(&mut conn, from)?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
         Ok(Self {
             conn: Mutex::new(Some(conn)),
             file: path.as_deref().and_then(file_id),
@@ -731,27 +521,10 @@ impl Meta {
     }
 
     /// 文件系统 id：创建文件系统时生成的 128 位随机数，写成 32 个十六进制字符。快照的名字带着它。
-    /// 较早创建、还没有它的元数据库在这里补上。
     pub fn fs_id(&self) -> Result<String, DataError> {
-        if let Some(id) = self
-            .param("fs_id")?
-            .filter(|v| crate::util::parse_hex16(v).is_some())
-        {
-            return Ok(id);
-        }
-        let id = crate::util::hex(&crate::util::random16());
-        self.with(|c| {
-            // 只在还没有（或者读不懂）时写，两个调用同时补时以先写下的为准。
-            c.execute(
-                "INSERT INTO param(key, value) VALUES('fs_id', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                 WHERE length(param.value) != 32",
-                params![id],
-            )?;
-            Ok(())
-        })?;
         self.param("fs_id")?
-            .ok_or_else(|| DataError::Meta("记不下文件系统 id".into()))
+            .filter(|v| crate::util::parse_hex16(v).is_some())
+            .ok_or_else(|| DataError::Meta("没有文件系统 id".into()))
     }
 
     /// 读一个文件系统设置（`param` 表）。同一个库里别的模块（快照的设置）用。
@@ -782,7 +555,7 @@ impl Meta {
         self.with(|c| copy_database(c, dest))
     }
 
-    /// 检查 `path` 是不是一个完整的元数据库：能打开、通过完整性检查、已经创建过文件系统。不改动它，
+    /// 检查 `path` 是不是一个完整的元数据库：这个程序打得开、通过完整性检查、已经创建过文件系统。不改动它，
     /// 也不在旁边留下 WAL 和共享内存。
     pub fn verify(path: &Path) -> Result<(), DataError> {
         Self::check_connection(&crate::recovery::open_untouched(path)?)
@@ -790,6 +563,7 @@ impl Meta {
 
     /// 同 [`Meta::verify`]，用已经打开的连接。
     pub(crate) fn check_connection(c: &Connection) -> Result<(), DataError> {
+        usable_version(c)?;
         let check: String = c
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(|e| DataError::Meta(format!("不是有效的元数据库：{e}")))?;
@@ -909,20 +683,28 @@ impl Meta {
         }
     }
 
-    /// 写入创建文件系统时定下、之后不可改的参数。已经写过则返回错误。
-    pub fn init_tile_size(&self, tile_size: u64) -> Result<(), DataError> {
+    /// 记下创建文件系统时定下、之后不可改的：tile 大小、创建时间（毫秒）、随机的文件系统 id。已经创建过
+    /// 则返回错误。
+    pub fn init(&self, tile_size: u64, now_ms: u64) -> Result<(), DataError> {
+        let fs_id = crate::util::hex(&crate::util::random16());
         self.with(|c| {
-            let n = c.execute(
-                "INSERT OR IGNORE INTO param(key, value) VALUES('tile_size', ?1)",
-                params![tile_size.to_string()],
-            )?;
-            if n == 0 {
-                return Err(DataError::Meta("参数已经初始化".into()));
+            let tx = c.transaction()?;
+            for (key, value) in [
+                ("tile_size", tile_size.to_string()),
+                ("created_at", now_ms.to_string()),
+                ("fs_id", fs_id),
+            ] {
+                let new = tx.execute(
+                    "INSERT OR IGNORE INTO param(key, value) VALUES(?1, ?2)",
+                    params![key, value],
+                )?;
+                if new == 0 {
+                    return Err(DataError::Meta("已经创建过文件系统".into()));
+                }
             }
+            tx.commit()?;
             Ok(())
-        })?;
-        // 文件系统 id 也在创建时定下。
-        self.fs_id().map(|_| ())
+        })
     }
 
     fn param(&self, key: &str) -> Result<Option<String>, DataError> {
@@ -955,17 +737,11 @@ impl Meta {
         self.set_param("name", name.trim())
     }
 
-    /// 记下文件系统的创建时间（毫秒）；已经记过的不改。
-    pub fn init_created_at(&self, now_ms: u64) -> Result<(), DataError> {
-        if self.param("created_at")?.is_none() {
-            self.set_param("created_at", &now_ms.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// 文件系统的创建时间（毫秒）；较早创建的元数据库没有记，是 `None`。
-    pub fn created_at(&self) -> Result<Option<u64>, DataError> {
-        Ok(self.param("created_at")?.and_then(|v| v.parse().ok()))
+    /// 文件系统的创建时间（毫秒）。
+    pub fn created_at(&self) -> Result<u64, DataError> {
+        self.param("created_at")?
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| DataError::Meta("没有创建时间".into()))
     }
 
     /// 记下一次成功的备份：时间（毫秒）和备份到的文件。界面据此提醒多久没备份了。
@@ -1018,7 +794,7 @@ impl Meta {
 }
 
 #[cfg(test)]
-mod version_tests {
+mod tests {
     use super::*;
 
     /// 读 `path` 单独的一份拷贝里的文件系统名称：没有写回、只在 WAL 里的改动看不到。
@@ -1071,777 +847,6 @@ mod version_tests {
         assert!(!kept.is_empty() && std::fs::read(&wal).unwrap() == kept);
     }
 
-    #[test]
-    fn a_version_1_database_is_upgraded_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 1 的 inodes 表：没有 rdev。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE params(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE inodes(ino INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER NOT NULL,
-                   mode INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
-                   atime INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
-                   nlink INTEGER NOT NULL, parent INTEGER NOT NULL DEFAULT 0, blob_id BLOB, target TEXT);
-                 INSERT INTO inodes(kind, mode, uid, gid, atime, mtime, ctime, nlink) VALUES(1, 420, 0, 0, 1, 1, 1, 1);
-                 PRAGMA user_version=1;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, rdev): (i64, i64) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT rdev FROM inode", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, rdev), (SCHEMA_VERSION, 0));
-    }
-
-    #[test]
-    fn a_version_2_database_gets_the_verified_time_column() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE params(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE replicas(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
-                   expire_at INTEGER, PRIMARY KEY(object_id, location_id));
-                 INSERT INTO replicas VALUES(x'01', x'02', NULL);
-                 PRAGMA user_version=2;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, at): (i64, Option<i64>) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT verified_at FROM replica", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, at), (SCHEMA_VERSION, None));
-    }
-
-    const DENTRY_BY_POS: &str =
-        "CREATE INDEX IF NOT EXISTS dentry_by_pos ON dentry(parent, pos, ino);\n";
-
-    #[test]
-    fn a_version_19_database_gets_positions_for_its_directory_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE dentry(parent INTEGER NOT NULL, name TEXT NOT NULL, ino INTEGER NOT NULL,
-                   PRIMARY KEY(parent, name)) WITHOUT ROWID;
-                 INSERT INTO dentry VALUES(1, 'a', 2), (1, 'b', 3), (2, 'a', 4);
-                 PRAGMA user_version=19;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, rows): (i64, Vec<(i64, i64)>) = m
-            .with(|c| {
-                let mut st = c.prepare("SELECT ino, pos FROM dentry ORDER BY ino")?;
-                let rows = st
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_, _>>()?;
-                Ok((c.query_row("PRAGMA user_version", [], |r| r.get(0))?, rows))
-            })
-            .unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        // 都有了位置；同一个名字在不同的目录里位置相同，和新建时一样由名字决定。
-        assert!(rows.iter().all(|r| r.1 > 2), "{rows:?}");
-        assert!(rows[0].1 == rows[2].1 && rows[0].1 != rows[1].1, "{rows:?}");
-    }
-
-    #[test]
-    fn a_version_3_database_gets_singular_table_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 3 的结构：表名是复数，索引是旧名字。
-            let old = SCHEMA
-                .replace(DENTRY_BY_POS, "")
-                .replace(
-                    "    pos INTEGER NOT NULL,\n    PRIMARY KEY(parent, name)",
-                    "    PRIMARY KEY(parent, name)",
-                )
-                .replace("param(", "params(")
-                .replace("blob(", "blobs(")
-                .replace("slice(", "slices(")
-                .replace("slice_by_tile", "slices_by_tile")
-                .replace("slice_by_object", "slices_by_object")
-                .replace("object(", "objects(")
-                .replace("replica(", "replicas(")
-                .replace("location(", "locations(")
-                .replace("inode(", "inodes(")
-                .replace("dentry(", "dentries(")
-                .replace("dentry_by_ino", "dentries_ino")
-                .replace("xattr(", "xattrs(");
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(&old).unwrap();
-            c.execute_batch(
-                "INSERT INTO params VALUES('tile_size', '65536');
-                 INSERT INTO replicas(object_id, location_id) VALUES(x'01', x'02');
-                 INSERT INTO dentries VALUES(1, 'a', 2);
-                 PRAGMA user_version=3;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        assert_eq!(m.tile_size().unwrap(), Some(65536));
-        let names = |kind: &str| -> Vec<String> {
-            m.with(|c| {
-                let mut st = c.prepare(
-                    "SELECT name FROM sqlite_master WHERE type=?1 AND name NOT LIKE 'sqlite_%' ORDER BY name",
-                )?;
-                let v = st
-                    .query_map(params![kind], |r| r.get(0))?
-                    .collect::<Result<Vec<String>, _>>()?;
-                Ok(v)
-            })
-            .unwrap()
-        };
-        assert_eq!(
-            names("table"),
-            [
-                "binding",
-                "blob",
-                "data_key",
-                "dentry",
-                "event",
-                "file_rule",
-                "file_rule_line",
-                "file_tag",
-                "fs_level_settings",
-                "gc_queue",
-                "inode",
-                "location",
-                "master_key",
-                "object",
-                "param",
-                "repair_held",
-                "replica",
-                "replica_requirement",
-                "replica_requirement_clause",
-                "slice",
-                "task_record",
-                "tile_state",
-                "xattr"
-            ]
-        );
-        assert_eq!(
-            names("index"),
-            [
-                "data_key_by_location",
-                "dentry_by_ino",
-                "dentry_by_pos",
-                "file_tag_by_rule",
-                "file_tag_by_value",
-                "inode_by_blob",
-                "object_undecodable",
-                "replica_encrypted",
-                "replica_quarantined",
-                "replica_verified",
-                "slice_by_object",
-                "slice_by_tile"
-            ]
-        );
-        let (v, replicas, dentries): (i64, i64, i64) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT COUNT(*) FROM replica", [], |r| r.get(0))?,
-                    c.query_row("SELECT COUNT(*) FROM dentry", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, replicas, dentries), (SCHEMA_VERSION, 1, 1));
-    }
-
-    #[test]
-    fn a_version_4_database_gets_the_desired_state_column() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 4 的 location 表：期望状态那一列叫 intent，排空存成 draining。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                   tags TEXT NOT NULL DEFAULT '', intent TEXT NOT NULL DEFAULT 'enabled');
-                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'draining');
-                 INSERT INTO location VALUES(x'02', 'b', 'local', '', 2, '', 'read-only');
-                 PRAGMA user_version=4;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, desired): (i64, Vec<String>) = m
-            .with(|c| {
-                let mut st = c.prepare("SELECT desired FROM location ORDER BY name")?;
-                let d = st
-                    .query_map([], |r| r.get(0))?
-                    .collect::<Result<Vec<String>, _>>()?;
-                Ok((c.query_row("PRAGMA user_version", [], |r| r.get(0))?, d))
-            })
-            .unwrap();
-        assert_eq!(
-            (v, desired),
-            (SCHEMA_VERSION, vec!["drained".into(), "read-only".into()])
-        );
-    }
-
-    #[test]
-    fn a_version_5_database_gets_the_quarantine_columns() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 5 的 replica 表：没有隔离的时间和原因。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
-                   expire_at INTEGER, verified_at INTEGER, PRIMARY KEY(object_id, location_id));
-                 INSERT INTO replica VALUES(x'01', x'02', NULL, 7);
-                 PRAGMA user_version=5;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        type Row = (i64, Option<i64>, Option<i64>, Option<String>, i64);
-        let (v, verified, at, reason, indexed): Row = m
-            .with(|c| {
-                let (verified, at, reason) = c.query_row(
-                    "SELECT verified_at, quarantined_at, quarantine_reason FROM replica",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    verified,
-                    at,
-                    reason,
-                    c.query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='replica_quarantined'",
-                        [],
-                        |r| r.get(0),
-                    )?,
-                ))
-            })
-            .unwrap();
-        // 已有的副本照旧算数：隔离的时间为空。
-        assert_eq!(
-            (v, verified, at, reason, indexed),
-            (SCHEMA_VERSION, Some(7), None, None, 1)
-        );
-    }
-
-    #[test]
-    fn a_version_6_database_gets_the_fallback_column() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 6 的 replica 表：没有备用副本的标记。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
-                   expire_at INTEGER, verified_at INTEGER, quarantined_at INTEGER,
-                   quarantine_reason TEXT, PRIMARY KEY(object_id, location_id));
-                 INSERT INTO replica VALUES(x'01', x'02', 5, 7, NULL, NULL);
-                 PRAGMA user_version=6;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, expire, fallback): (i64, Option<i64>, i64) = m
-            .with(|c| {
-                let (expire, fallback) =
-                    c.query_row("SELECT expire_at, fallback FROM replica", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    expire,
-                    fallback,
-                ))
-            })
-            .unwrap();
-        // 已有的缓存副本不是备用副本。
-        assert_eq!((v, expire, fallback), (SCHEMA_VERSION, Some(5), 0));
-    }
-
-    #[test]
-    fn a_version_9_database_leaves_every_storage_location_on_the_shared_reserve() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 9 的 location 表：没有保留空间的列。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
-                   drain_fallback INTEGER);
-                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'enabled', NULL);
-                 PRAGMA user_version=9;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, reserve): (i64, Option<String>) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT reserve FROM location", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        // 已有的存储位置没有自己的设置，沿用文件系统级的。
-        assert_eq!((v, reserve), (SCHEMA_VERSION, None));
-    }
-
-    #[test]
-    fn a_version_12_database_leaves_every_storage_location_on_the_shared_check_period() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 12 的 location 表：没有定期检查周期的列。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
-                   drain_fallback INTEGER, reserve TEXT);
-                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'enabled', NULL, '0');
-                 PRAGMA user_version=12;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, row): (i64, (Option<String>, Option<String>)) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT reserve, check_every FROM location", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?,
-                ))
-            })
-            .unwrap();
-        // 已有的存储位置没有自己的周期，跟随文件系统级的；别的列不动。
-        assert_eq!((v, row), (SCHEMA_VERSION, (Some("0".into()), None)));
-    }
-
-    #[test]
-    fn a_version_10_database_marks_every_pending_deletion_as_a_file_to_delete() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 10 的待删除表：没有 lease 列。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE gc_queue(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
-                   due_at INTEGER NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
-                   PRIMARY KEY(object_id, location_id));
-                 INSERT INTO gc_queue VALUES(x'01', x'02', 5, 0);
-                 PRAGMA user_version=10;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, row): (i64, (i64, i64)) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT due_at, lease FROM gc_queue", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, row), (SCHEMA_VERSION, (5, 0)));
-    }
-
-    #[test]
-    fn a_version_11_database_turns_the_global_policy_into_file_system_level_settings() {
-        use crate::placement::{Count, MinCopies, ReplicaRequirementClause, Selector};
-        use crate::policy_store;
-        let open = |params: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("m.db");
-            {
-                let c = Connection::open(&path).unwrap();
-                c.execute_batch(&format!(
-                    "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                     {params}
-                     PRAGMA user_version=11;"
-                ))
-                .unwrap();
-            }
-            (dir, Meta::open(&path).unwrap())
-        };
-        let (_dir, m) = open(
-            "INSERT INTO param VALUES('policy.copies', '2');
-             INSERT INTO param VALUES('policy.spread', 'disk');
-             INSERT INTO param VALUES('policy.min_copies', '2');
-             INSERT INTO param VALUES('policy.count_by', '');
-             INSERT INTO param VALUES('policy.concurrent_copies', '0');
-             INSERT INTO param VALUES('policy.read_cache', 'tier=ssd');
-             INSERT INTO param VALUES('policy.write_cache', 'tier=ssd');
-             INSERT INTO param VALUES('policy.cache_ttl', '60');
-             INSERT INTO param VALUES('fallback_locations', 'spare=y');",
-        );
-        let v: i64 = m
-            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        let config = policy_store::config(&m).unwrap();
-        let fs = &config.fs_level;
-        let clauses = |id: Option<i64>| config.requirement(id.unwrap()).unwrap().clauses.clone();
-        assert_eq!(
-            clauses(fs.expected_placement),
-            vec![ReplicaRequirementClause::n_of(2, Selector::any()).spread_over("disk")]
-        );
-        assert_eq!(fs.min_copies, Some(MinCopies::of(2)));
-        let ssd = vec![ReplicaRequirementClause::n_of(
-            1,
-            Selector::tag("tier", "ssd"),
-        )];
-        // 读缓存和写缓存引用同一个自动生成的副本要求。
-        let read = fs.read.clone().unwrap();
-        assert_eq!((clauses(read.cache), read.ttl), (ssd.clone(), 60));
-        let write = fs.write.clone().unwrap();
-        assert_eq!(write.cache, read.cache);
-        assert_eq!((write.concurrent_copies, write.ttl), (Count::N(0), 60));
-        assert_eq!(config.requirements.len(), 2);
-        // 原来的参数去掉了，备用存储位置不变。
-        let left: Vec<String> = m
-            .with(|c| {
-                let mut st = c.prepare("SELECT key FROM param WHERE key LIKE 'policy.%'")?;
-                let v = st
-                    .query_map([], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(v)
-            })
-            .unwrap();
-        assert!(left.is_empty(), "{left:?}");
-        assert_eq!(
-            policy_store::fallback(&m)
-                .unwrap()
-                .and_then(|s| s.conditions_text())
-                .as_deref(),
-            Some("spare=y")
-        );
-
-        // 没有存过的部分不设置，用内置默认。
-        let (_dir, m) = open("INSERT INTO param VALUES('policy.min_copies', '3');");
-        let config = policy_store::config(&m).unwrap();
-        assert_eq!(
-            config.fs_level,
-            policy_store::PolicyParts {
-                min_copies: Some(MinCopies::of(3)),
-                ..Default::default()
-            }
-        );
-        assert!(config.requirements.is_empty());
-        let (_dir, m) = open("");
-        assert_eq!(policy_store::config(&m).unwrap(), Default::default());
-    }
-
-    #[test]
-    fn a_version_11_cache_setting_whose_value_has_a_comma_keeps_its_meaning() {
-        use crate::placement::{ReplicaRequirementClause, Selector};
-        use crate::policy_store;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 原来的缓存设置是一个 标签=值，值里可以有逗号和反斜杠。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                r"CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO param VALUES('policy.read_cache', 'tier=ssd,fast');
-                 INSERT INTO param VALUES('policy.write_cache', 'tier=ssd,place=home\');
-                 INSERT INTO param VALUES('fallback_locations', 'disk=a\,b=c');
-                 PRAGMA user_version=11;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let config = policy_store::config(&m).unwrap();
-        let clauses = |id: Option<i64>| config.requirement(id.unwrap()).unwrap().clauses.clone();
-        let one = |v: &str| vec![ReplicaRequirementClause::n_of(1, Selector::tag("tier", v))];
-        assert_eq!(
-            clauses(config.fs_level.read.clone().unwrap().cache),
-            one("ssd,fast")
-        );
-        assert_eq!(
-            clauses(config.fs_level.write.clone().unwrap().cache),
-            one(r"ssd,place=home\")
-        );
-        // 备用存储位置原来就按逗号分成几个条件，意思不变。
-        let fallback = policy_store::fallback(&m).unwrap().unwrap();
-        assert_eq!(fallback, Selector::tag("disk", r"a\").and("b", "c"));
-    }
-
-    #[test]
-    fn a_version_7_database_records_that_ongoing_drains_may_use_fallback_locations() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 7 的 location 表：没有排空时用不用备用存储位置的记录。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled');
-                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'drained');
-                 INSERT INTO location VALUES(x'02', 'b', 'local', '', 2, '', 'enabled');
-                 INSERT INTO location VALUES(x'03', 'c', 'local', '', 3, '', 'offline');
-                 PRAGMA user_version=7;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, rows): (i64, Vec<(String, Option<i64>)>) = m
-            .with(|c| {
-                let mut st =
-                    c.prepare("SELECT desired, drain_fallback FROM location ORDER BY name")?;
-                let rows = st
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((c.query_row("PRAGMA user_version", [], |r| r.get(0))?, rows))
-            })
-            .unwrap();
-        // 正在排空的照旧可以用备用存储位置；没有在排空的没有这一项。
-        assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(
-            rows,
-            vec![
-                ("drained".to_string(), Some(1)),
-                ("enabled".to_string(), None),
-                ("offline".to_string(), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn upgrading_from_version_8_adds_the_table_of_replicas_held_from_repair() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 PRAGMA user_version=8;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, rows): (i64, i64) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT COUNT(*) FROM repair_held", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, rows), (SCHEMA_VERSION, 0));
-    }
-
-    #[test]
-    fn a_version_13_database_gets_empty_task_records_and_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 PRAGMA user_version=13;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, tasks, events): (i64, i64, i64) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT COUNT(*) FROM task_record", [], |r| r.get(0))?,
-                    c.query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, tasks, events), (SCHEMA_VERSION, 0, 0));
-    }
-
-    #[test]
-    fn a_version_14_database_gets_the_index_for_due_replicas() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE replica(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
-                   expire_at INTEGER, verified_at INTEGER, quarantined_at INTEGER,
-                   quarantine_reason TEXT, fallback INTEGER NOT NULL DEFAULT 0,
-                   PRIMARY KEY(object_id, location_id));
-                 INSERT INTO replica(object_id, location_id, verified_at) VALUES(x'01', x'02', 7);
-                 PRAGMA user_version=14;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, index, rows): (i64, i64, i64) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row(
-                        "SELECT COUNT(*) FROM sqlite_master
-                         WHERE type = 'index' AND name = 'replica_verified'",
-                        [],
-                        |r| r.get(0),
-                    )?,
-                    c.query_row("SELECT COUNT(*) FROM replica", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, index, rows), (SCHEMA_VERSION, 1, 1));
-    }
-
-    /// 从版本 16 一次升到现在：17 加的列在，18 只改版本号。升上来的存储位置照旧，排空、取消排空、
-    /// 待启用都能用。
-    #[test]
-    fn a_version_16_database_is_upgraded_past_both_later_steps() {
-        use crate::locations;
-        use crate::placement::DesiredState::{Drained, Enabled, Pending, ReadOnly};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let m = Meta::open(&path).unwrap();
-            m.with(|c| {
-                Ok(c.execute_batch(
-                    "INSERT INTO location(location_id, name, driver, config, created_at, desired)
-                     VALUES(x'01010101010101010101010101010101', 'a', 'memory', '', 1, 'enabled'),
-                           (x'02020202020202020202020202020202', 'b', 'memory', '', 2, 'read-only'),
-                           (x'03030303030303030303030303030303', 'c', 'memory', '', 3, 'drained');
-                     ALTER TABLE location DROP COLUMN resume_desired;
-                     PRAGMA user_version=16;",
-                )?)
-            })
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let v: i64 = m
-            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
-            .unwrap();
-        // 版本 16、17 的程序看到更高的版本号就拒绝打开。
-        assert!(v == SCHEMA_VERSION && v >= 18);
-        let desired = || -> Vec<_> {
-            let list = locations::list(&m).unwrap();
-            list.iter().map(|l| (l.desired, l.resume_desired)).collect()
-        };
-        assert_eq!(
-            desired(),
-            [(Enabled, Enabled), (ReadOnly, Enabled), (Drained, Enabled)]
-        );
-        // 记得住排空之前的；升级之前就在排空的不知道，回到启用。
-        locations::drain(&m, "b", true).unwrap();
-        assert_eq!(desired()[1], (Drained, ReadOnly));
-        assert_eq!(locations::cancel_drain(&m, "b").unwrap(), ReadOnly);
-        assert_eq!(locations::cancel_drain(&m, "c").unwrap(), Enabled);
-        let drivers: Vec<std::sync::Arc<dyn crate::storage::Driver>> = vec![std::sync::Arc::new(
-            crate::storage::memory::MemoryDriver::new(),
-        )];
-        let config = crate::storage::Config::new().with("name", "d");
-        let clock = crate::clock::SystemClock;
-        locations::add(&m, &drivers, &clock, "d", "memory", config).unwrap();
-        assert_eq!(desired()[3], (Pending, Enabled));
-        assert!(locations::cancel_drain(&m, "d").is_err());
-    }
-
-    #[test]
-    fn a_version_15_database_gets_rules_and_its_tags_stay_non_rule_tags() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE file_tag(ino INTEGER NOT NULL, key TEXT NOT NULL,
-                   value TEXT NOT NULL, source_name TEXT NOT NULL DEFAULT '',
-                   entry TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
-                   PRIMARY KEY(ino, key)) WITHOUT ROWID;
-                 CREATE INDEX file_tag_by_value ON file_tag(key, value);
-                 INSERT INTO file_tag(ino, key, value, entry, at) VALUES(5, '类型', '照片', 'web', 7);
-                 PRAGMA user_version=15;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, row, rules): (i64, (i64, Option<i64>, String), i64) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT by_rule, rule_id, value FROM file_tag", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?,
-                    c.query_row("SELECT COUNT(*) FROM file_rule", [], |r| r.get(0))?,
-                ))
-            })
-            .unwrap();
-        assert_eq!(
-            (v, row, rules),
-            (SCHEMA_VERSION, (0, None, "照片".to_string()), 0)
-        );
-    }
-
-    #[test]
-    fn a_version_16_database_remembers_no_state_to_go_back_to() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            // 版本 16 的 location 表：没有记下回到的期望状态的列。
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                   driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                   tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
-                   drain_fallback INTEGER, reserve TEXT, check_every TEXT);
-                 INSERT INTO location VALUES(x'01', 'a', 'local', '', 1, '', 'offline', NULL, NULL, NULL);
-                 PRAGMA user_version=16;",
-            )
-            .unwrap();
-        }
-        let m = Meta::open(&path).unwrap();
-        let (v, row): (i64, (String, Option<String>)) = m
-            .with(|c| {
-                Ok((
-                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                    c.query_row("SELECT desired, resume_desired FROM location", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((v, row), (SCHEMA_VERSION, ("offline".to_string(), None)));
-    }
-
     /// 停止时打断长时间的读：不等它读完，元数据库照样收得了尾，旁边不留 WAL。
     #[test]
     fn closing_interrupts_a_long_read_and_leaves_no_wal() {
@@ -1870,256 +875,58 @@ mod version_tests {
         assert!(!wal.exists());
     }
 
-    /// 版本 22：已有的 object 都算没有试过压缩。
+    /// 新建的是现在的版本，再打开不改它。更早的、更新的、别的程序的都拒绝，一个字节也不动，旁边也不留文件；
+    /// 核对、从备份恢复用同一套判断。
     #[test]
-    fn objects_from_before_version_22_count_as_not_tried() {
+    fn only_the_current_version_opens_and_others_are_left_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db");
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE object(object_id BLOB PRIMARY KEY, size INTEGER NOT NULL,
-                   stored_size INTEGER NOT NULL, checksum INTEGER NOT NULL, codec TEXT NOT NULL,
-                   key_id TEXT, live_bytes INTEGER NOT NULL);
-                 INSERT INTO object VALUES(x'01', 9, 5, 7, 'zstd', NULL, 9);
-                 PRAGMA user_version=21;",
-            )
-            .unwrap();
         let m = Meta::open(&path).unwrap();
-        let row: (i64, i64, String, i64) = m
-            .with(|c| {
-                Ok(c.query_row(
-                    "SELECT size, stored_size, codec, incompressible FROM object",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(row, (9, 5, "zstd".into(), 0));
-    }
-
-    /// 版本 24 刚有时建的库没有文件大小一列，密钥也没有泄露没有的记号：补上，记录都在。
-    #[test]
-    fn a_version_25_database_remembers_whom_the_user_did_not_wait_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        drop(Meta::open(&path).unwrap());
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "ALTER TABLE gc_queue DROP COLUMN trusted;
-                 INSERT INTO gc_queue(object_id, location_id, due_at) VALUES(x'01', x'02', 5);
-                 PRAGMA user_version=25;",
-            )
-            .unwrap();
-        let row: (i64, Option<Vec<u8>>) = Meta::open(&path)
-            .unwrap()
-            .with(|c| {
-                Ok(
-                    c.query_row("SELECT due_at, trusted FROM gc_queue", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?,
-                )
-            })
-            .unwrap();
-        assert_eq!(row, (5, None));
-    }
-
-    #[test]
-    fn an_early_version_24_database_gets_the_columns_it_lacks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        drop(Meta::open(&path).unwrap());
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "ALTER TABLE gc_queue DROP COLUMN file_size;
-                 ALTER TABLE location DROP COLUMN settled_key;
-                 ALTER TABLE location DROP COLUMN key_file_stale;
-                 ALTER TABLE data_key DROP COLUMN leaked;
-                 ALTER TABLE master_key DROP COLUMN leaked;
-                 INSERT INTO gc_queue(object_id, location_id, due_at) VALUES(x'01', x'02', 5);
-                 INSERT INTO data_key VALUES(x'01', x'02', 'x', 1, x'03', x'04');
-                 PRAGMA user_version=24;",
-            )
-            .unwrap();
-        let m = Meta::open(&path).unwrap();
-        let row: (Option<i64>, bool) = m
-            .with(|c| {
-                Ok(c.query_row(
-                    "SELECT g.file_size, d.leaked FROM gc_queue g, data_key d",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(row, (None, false));
-        // 列出副本、重写都要读它。
-        m.with(|c| {
-            Ok(
-                c.prepare("SELECT settled_key, key_file_stale FROM location")?
-                    .column_count(),
-            )
-        })
-        .unwrap();
-    }
-
-    /// 版本 24：已有的副本、待删除的记录、存储位置都是没有加密的；待删除表换了主键，记录一条不少，同一个
-    /// object 用不同密钥的两个文件都记得下。
-    #[test]
-    fn a_version_23_database_becomes_ready_for_encryption_without_losing_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        // 从现在的结构退回版本 23 的样子。
-        drop(Meta::open(&path).unwrap());
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "DROP INDEX replica_encrypted; DROP TABLE data_key; DROP TABLE master_key;
-                 ALTER TABLE replica DROP COLUMN key_id;
-                 ALTER TABLE location DROP COLUMN key_id;
-                 ALTER TABLE location DROP COLUMN key_file_seq;
-                 ALTER TABLE location DROP COLUMN key_file_master;
-                 ALTER TABLE location DROP COLUMN settled_key;
-                 ALTER TABLE object ADD COLUMN key_id TEXT;
-                 DROP TABLE gc_queue;
-                 CREATE TABLE gc_queue(object_id BLOB NOT NULL, location_id BLOB NOT NULL,
-                   due_at INTEGER NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
-                   lease INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(object_id, location_id));
-                 INSERT INTO gc_queue VALUES(x'01', x'02', 5, 1, 0);
-                 INSERT INTO gc_queue VALUES(x'03', x'02', 6, 0, 1);
-                 INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes)
-                   VALUES(x'01', 9, 8, 0, 'none', 9);
-                 INSERT INTO replica(object_id, location_id, verified_at) VALUES(x'01', x'02', 7);
-                 INSERT INTO location(location_id, name, driver, config, created_at)
-                   VALUES(x'02', 'a', 'local', '', 1);
-                 PRAGMA user_version=23;",
-            )
-            .unwrap();
-        let m = Meta::open(&path).unwrap();
-        m.with(|c| {
-            let mut st = c.prepare(
-                "SELECT object_id, due_at, claimed, lease, key_id FROM gc_queue ORDER BY due_at",
-            )?;
-            type Row = (Vec<u8>, i64, i64, i64, Vec<u8>);
-            let rows: Vec<Row> = st
-                .query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })?
-                .collect::<Result<_, _>>()?;
-            let plain = vec![0u8; 16];
-            assert_eq!(
-                rows,
-                [(vec![1], 5, 1, 0, plain.clone()), (vec![3], 6, 0, 1, plain.clone())]
-            );
-            let sizes: Vec<Option<i64>> = c
-                .prepare("SELECT file_size FROM gc_queue ORDER BY due_at")?
-                .query_map([], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            assert_eq!(sizes, [Some(8), None]);
-            for table in ["replica", "location"] {
-                let k: Vec<u8> =
-                    c.query_row(&format!("SELECT key_id FROM {table}"), [], |r| r.get(0))?;
-                assert_eq!(k, plain, "{table}");
+        m.init(16, 1).unwrap();
+        assert_eq!(m.with(|c| Ok(version_of(c)?)).unwrap(), SCHEMA_VERSION);
+        assert!(m.init(16, 1).is_err(), "只能创建一次");
+        m.close().unwrap();
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+        for (version, says) in [
+            (0, "不是 FileStore 的元数据库"),
+            (1, "更早的版本"),
+            (SCHEMA_VERSION - 1, "更早的版本"),
+            (SCHEMA_VERSION + 1, "请升级程序"),
+        ] {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("PRAGMA user_version={version}"))
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let target = dir.path().join("restored.db");
+            for e in [
+                Meta::open(&path).map(drop).unwrap_err().to_string(),
+                Meta::verify(&path).unwrap_err().to_string(),
+                crate::recovery::restore(&path, &target).unwrap_err(),
+            ] {
+                assert!(e.contains(says), "{version}：{e}");
             }
-            c.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, key_id) VALUES(x'01', x'02', 9, x'aa')",
-                [],
-            )?;
-            assert!(!has_column(c, "object", "key_id")?);
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    /// 版本 18 不改表，19 加一列：从 16、17、18 升上来的，和在没有“待启用”的程序上直接升到 19 的，
-    /// 都读得出已有的存储位置（自动恢复，期望状态照旧），也都能记下待启用的。
-    #[test]
-    fn databases_from_before_and_after_the_pending_state_open() {
-        use crate::placement::DesiredState::{Drained, Enabled, Pending};
-        for from in 16..=19 {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("m.db");
-            {
-                let c = Connection::open(&path).unwrap();
-                c.execute_batch(
-                    "CREATE TABLE param(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                     CREATE TABLE location(location_id BLOB PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                       driver TEXT NOT NULL, config TEXT NOT NULL, created_at INTEGER NOT NULL,
-                       tags TEXT NOT NULL DEFAULT '', desired TEXT NOT NULL DEFAULT 'enabled',
-                       drain_fallback INTEGER, reserve TEXT, check_every TEXT);",
-                )
-                .unwrap();
-                if from >= 17 {
-                    c.execute_batch("ALTER TABLE location ADD COLUMN resume_desired TEXT")
-                        .unwrap();
-                }
-                if from >= 19 {
-                    c.execute_batch(
-                        "ALTER TABLE location ADD COLUMN auto_online INTEGER NOT NULL DEFAULT 1",
-                    )
-                    .unwrap();
-                }
-                c.execute_batch(&format!(
-                    "INSERT INTO location(location_id, name, driver, config, created_at, desired)
-                       VALUES(zeroblob(16), 'a', 'local-dir', '', 1, 'enabled'),
-                             (x'01010101010101010101010101010101', 'b', 'local-dir', '', 2, 'drained');
-                     PRAGMA user_version={from};"
-                ))
-                .unwrap();
-            }
-            for _ in 0..2 {
-                let m = Meta::open(&path).unwrap();
-                let version: i64 = m
-                    .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
-                    .unwrap();
-                assert_eq!(version, SCHEMA_VERSION, "{from}");
-                let all = crate::locations::list(&m).unwrap();
-                assert!(all.iter().all(|r| r.auto_online), "{from}");
-                let desired: Vec<_> = all.iter().map(|r| r.desired).collect();
-                assert_eq!(desired, [Enabled, Drained], "{from}");
-                m.close().unwrap();
-            }
-            let m = Meta::open(&path).unwrap();
-            crate::locations::set_desired(&m, "a", Pending).unwrap();
-            assert_eq!(crate::locations::list(&m).unwrap()[0].desired, Pending);
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{version}");
+            assert_eq!(files(), 1, "{version}");
         }
     }
 
+    /// 还有没写回的 WAL 的旧库：拒绝时 WAL 也不动。
     #[test]
-    fn new_databases_get_the_current_version_and_newer_ones_are_refused() {
+    fn a_refused_database_keeps_its_wal() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.db");
-        {
-            let m = Meta::open(&path).unwrap();
-            let v: i64 = m
-                .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
-                .unwrap();
-            assert_eq!(v, SCHEMA_VERSION);
-        }
-        // 没有版本号的旧库按版本 1 接受。
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch("PRAGMA user_version=0").unwrap();
-        }
-        Meta::open(&path).unwrap();
-        // 更新的版本创建的库拒绝打开，并且不改动它。
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))
-                .unwrap();
-        }
-        let err = match Meta::open(&path) {
-            Ok(_) => panic!("应该拒绝"),
-            Err(e) => e.to_string(),
-        };
-        assert!(err.contains("更新的版本"), "{err}");
-        let c = Connection::open(&path).unwrap();
-        let v: i64 = c
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
+        let (live, path) = (dir.path().join("live.db"), dir.path().join("m.db"));
+        let m = Meta::open(&live).unwrap();
+        m.with(|c| Ok(c.execute_batch("PRAGMA user_version=5")?))
             .unwrap();
-        assert_eq!(v, SCHEMA_VERSION + 1);
+        let wal = |p: &Path| p.with_extension("db-wal");
+        std::fs::copy(&live, &path).unwrap();
+        std::fs::copy(wal(&live), wal(&path)).unwrap();
+        let read = |p: &Path| (std::fs::read(p).unwrap(), std::fs::read(wal(p)).unwrap());
+        let before = read(&path);
+        let e = Meta::open(&path).map(drop).unwrap_err().to_string();
+        assert!(e.contains("更早的版本"), "{e}");
+        assert!(read(&path) == before);
     }
 
     /// 命令行改设置时常驻进程正好也在提交：后来的等一下，不报“database is locked”。先读后写的事务读了

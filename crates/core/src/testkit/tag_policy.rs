@@ -32,7 +32,7 @@ fn world() -> (Arc<Meta>, Fs) {
 
 fn world_with_locations() -> (Arc<Meta>, Fs, Vec<LocationInfo>) {
     let meta = Arc::new(Meta::open_memory().unwrap());
-    meta.init_tile_size(16).unwrap();
+    meta.init(16, 0).unwrap();
     let clock = ManualClock::new(Timestamp(1_000_000));
     let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
     let mut infos = Vec::new();

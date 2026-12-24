@@ -37,7 +37,7 @@ fn rig(n: usize) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     let meta = Arc::new(Meta::open(&db).unwrap());
-    meta.init_tile_size(16).unwrap();
+    meta.init(16, 0).unwrap();
     let mut stores = Vec::new();
     let mut controls = Vec::new();
     let mut infos = Vec::new();
@@ -115,21 +115,19 @@ fn names_carry_the_file_system_the_time_the_size_and_the_checksum() {
         "fs-0123456789abcdef0123456789abcdef-00000042-20261222T101500123Z-4096-deadbeef.db.zst"
     );
     assert_eq!(SnapshotName::parse(&s), Some(n.clone()));
-    // 以前的版本取的、加密的也认得出，互相不混。
-    for (end, form) in [
-        ("", snapshot::Form::Plain),
-        (".zst.enc", snapshot::Form::Encrypted),
-    ] {
-        let name = s.replace(".zst", end);
-        let m = SnapshotName { form, ..n.clone() };
-        assert_eq!((m.format(), SnapshotName::parse(&name)), (name, Some(m)));
-    }
+    // 加密的也认得出，互相不混。
+    let name = format!("{s}.enc");
+    let m = SnapshotName {
+        form: snapshot::Form::Encrypted,
+        ..n
+    };
+    assert_eq!((m.format(), SnapshotName::parse(&name)), (name, Some(m)));
     for bad in [
-        "fs-0123-1-20261222T101500123Z-4096-deadbeef.db",
-        "fs-0123456789abcdef0123456789abcdef-1-20261322T101500123Z-4096-deadbeef.db",
-        "fs-0123456789abcdef0123456789abcdef-1-20261222T101500123Z--deadbeef.db",
-        "fs-0123456789abcdef0123456789abcdef-1-20261222T101500123Z-4096-deadbeef.db.part",
-        "fs-0123456789abcdef0123456789abcdef-x1-20261222T101500123Z-4096-deadbeef.db",
+        "fs-0123-1-20261222T101500123Z-4096-deadbeef.db.zst",
+        "fs-0123456789abcdef0123456789abcdef-1-20261322T101500123Z-4096-deadbeef.db.zst",
+        "fs-0123456789abcdef0123456789abcdef-1-20261222T101500123Z--deadbeef.db.zst",
+        "fs-0123456789abcdef0123456789abcdef-1-20261222T101500123Z-4096-deadbeef.db",
+        "fs-0123456789abcdef0123456789abcdef-x1-20261222T101500123Z-4096-deadbeef.db.zst",
         "notes.txt",
     ] {
         assert_eq!(SnapshotName::parse(bad), None, "{bad}");
@@ -204,7 +202,7 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
             at_ms,
             size: 1,
             crc: 0,
-            form: snapshot::Form::Plain,
+            form: snapshot::Form::Compressed,
         }
         .format()
     };
@@ -227,7 +225,7 @@ fn old_snapshots_are_pruned_only_after_a_new_good_one_and_never_a_newer_one() {
         at_ms: 1,
         size: 1,
         crc: 0,
-        form: snapshot::Form::Plain,
+        form: snapshot::Form::Compressed,
     }
     .format();
     r.controls[0].overwrite_snapshot(&other, vec![0]);
@@ -705,21 +703,17 @@ fn a_location_whose_driver_has_no_snapshot_area_is_skipped() {
     assert!(err.to_string().contains("驱动没有快照区"), "{err}");
 }
 
-/// 目标写不进去是目标的问题，只说一次，不说成“没有一份快照通过核对”；最新的一份是更新的版本的程序
-/// 取的时，不悄悄退回更早的，也不留下打不开的文件，用户指定更早的才用。
+/// 目标写不进去是目标的问题，只说一次，不说成“没有一份快照通过核对”；最新的一份是别的版本的程序取的
+/// 时，不悄悄退回更早的，也不留下打不开的文件；是更新的版本取的，用户指定更早的才用。
 #[test]
-fn target_errors_and_newer_versions_stop_the_recovery() {
+fn target_errors_and_other_versions_stop_the_recovery() {
     let r = rig(1);
+    let version = |v: i64| {
+        let set = format!("PRAGMA user_version={v}");
+        r.meta.with(|c| Ok(c.execute_batch(&set)?)).unwrap();
+    };
     let old = take(&r).unwrap();
-    r.meta
-        .with(|c| {
-            c.execute_batch(&format!(
-                "PRAGMA user_version={}",
-                crate::meta::SCHEMA_VERSION + 1
-            ))?;
-            Ok(())
-        })
-        .unwrap();
+    version(crate::meta::SCHEMA_VERSION + 1);
     let new = take(&r).unwrap();
     let from = [Source {
         label: "l0".into(),
@@ -734,6 +728,11 @@ fn target_errors_and_newer_versions_stop_the_recovery() {
     assert!(e.contains("请升级程序") && e.contains(&old.name), "{e}");
     let e = recover(&from, None, Some(&new.name), &target).unwrap_err();
     assert!(e.contains("请升级程序"), "{e}");
+    version(crate::meta::SCHEMA_VERSION - 1);
+    let older = take(&r).unwrap();
+    let e = recover(&from, None, None, &target).unwrap_err();
+    assert!(e.contains("更早的版本") && e.contains(&older.name), "{e}");
+    assert!(!e.contains("--snapshot"), "{e}");
     assert!(!target.exists());
     recover(&from, None, Some(&old.name), &target).unwrap();
     Meta::open(&target).unwrap();

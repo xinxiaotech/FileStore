@@ -5,7 +5,7 @@
 //!   （[`crate::tasks::Kind::Snapshot`]），常驻进程按 [`every`] 定期做，也可以手动做。
 //! - 名字：`fs-<文件系统 id>-<序号>-<UTC 时间到毫秒>-<大小>-<CRC32>.<样子>`（[`SnapshotName`]），不要
 //!   元数据库也能认出属于哪个文件系统、怎样核对。新旧按序号比（每取一份加一，记在元数据库里），
-//!   不按时间：时钟可能不准。样子（[`Form`]）是 `db`（以前的，原样）、`db.zst`（压缩过的）、
+//!   不按时间：时钟可能不准。样子（[`Form`]）是 `db.zst`（压缩过的）、
 //!   `db.zst.enc`（压缩之后加密的，有存储位置启用了加密时放到哪里都是它）。大小和 CRC32 说的是存下的
 //!   字节。
 //! - 恢复：[`scan`] 和 [`recover`] 只用存储位置的实例，不需要元数据库。
@@ -180,8 +180,6 @@ pub fn set_keep(meta: &Meta, value: Option<usize>) -> Result<(), DataError> {
 /// 一份快照存成什么样。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
-    /// 原样的数据库文件，以前的版本取的。
-    Plain,
     /// 压缩过的。
     Compressed,
     /// 压缩之后加密的。
@@ -191,7 +189,6 @@ pub enum Form {
 impl Form {
     fn suffix(self) -> &'static str {
         match self {
-            Form::Plain => ".db",
             Form::Compressed => ".db.zst",
             Form::Encrypted => ".db.zst.enc",
         }
@@ -235,7 +232,7 @@ impl SnapshotName {
     /// 从名字读回来；不是这个写法的返回 `None`。
     pub fn parse(name: &str) -> Option<SnapshotName> {
         let rest = name.strip_prefix("fs-")?;
-        let (rest, form) = [Form::Plain, Form::Compressed, Form::Encrypted]
+        let (rest, form) = [Form::Compressed, Form::Encrypted]
             .into_iter()
             .find_map(|f| Some((rest.strip_suffix(f.suffix())?, f)))?;
         let mut parts = rest.split('-');
@@ -799,7 +796,7 @@ fn content_digest(path: &Path) -> Result<String, DataError> {
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut h = Sha256::new();
     // 升级过结构的算有改动。
-    let version = recovery::version_of(&c)?;
+    let version = crate::meta::version_of(&c)?;
     h.update(version.to_le_bytes());
     let tables: Vec<String> = c
         .prepare(
@@ -1595,7 +1592,7 @@ fn unpack(src: &Path, form: Form, dest: &Path, opened: &mut Opened) -> Result<()
                         e => e,
                     })?;
             }
-            Form::Plain | Form::Compressed => {
+            Form::Compressed => {
                 std::io::copy(&mut from, &mut z).map_err(damaged)?;
             }
         }
@@ -1945,12 +1942,12 @@ pub fn recover(
                 }
                 // 换一份快照也一样：只说一次，不当成快照不好。
                 Err(Refused::Target(why)) => return Err(why.into()),
-                Err(Refused::Newer(why)) => {
+                Err(Refused::Version { why, newer }) => {
                     let older = found.iter().find(|o| o.name.order() < f.name.order());
                     return Err(format!(
                         "{label} 上的 {name}：{why}{}",
                         match older {
-                            Some(o) if picked.is_none() => format!(
+                            Some(o) if newer && picked.is_none() => format!(
                                 "。更早的快照不自动用，免得悄悄丢掉这之间的改动；确定要用更早的，用 --snapshot 指定，例如 --snapshot {}",
                                 o.name.format()
                             ),
@@ -1979,8 +1976,8 @@ fn bad_ones(skipped: &[(String, String, String)]) -> String {
 enum Refused {
     /// 这份快照取不回来或者没通过核对：换一份再试。
     Bad(String),
-    /// 更新的版本的程序取的，这个程序打不开。
-    Newer(String),
+    /// 别的版本的程序取的，这个程序打不开。
+    Version { why: String, newer: bool },
     /// 目标那一侧做不成（写不进去、盘满了等）。
     Target(String),
     /// 它是加密的，没有这把主密钥。
@@ -2020,7 +2017,7 @@ fn fetch(
     opened: &mut Opened,
     unlock: &Unlock,
 ) -> Result<(), Refused> {
-    use Refused::{Bad, Newer, Target};
+    use Refused::{Bad, Target, Version};
     let tmp = TempFile::beside(target, recovery::RECOVER);
     let at = |e: std::io::Error| Target(format!("{}：{e}", tmp.0.display()));
     {
@@ -2046,24 +2043,24 @@ fn fetch(
     if size != name.size || crc != name.crc {
         return Err(Bad("大小或校验和和名字里写的不一样".into()));
     }
-    // 取回来的是压缩、加密过的：解开成另一个临时文件。
-    let tmp = if name.form == Form::Plain {
-        tmp
-    } else {
-        let open = TempFile::beside(target, recovery::RECOVER);
-        unpack(&tmp.0, name.form, &open.0, opened).map_err(|e| match e {
-            OpenError::NoMaster(id) => Refused::NoMaster(id),
-            OpenError::Write(e) => at(e),
-            e => Bad(e.to_string()),
-        })?;
-        open
-    };
+    // 解开成另一个临时文件。
+    let packed = tmp;
+    let tmp = TempFile::beside(target, recovery::RECOVER);
+    unpack(&packed.0, name.form, &tmp.0, opened).map_err(|e| match e {
+        OpenError::NoMaster(id) => Refused::NoMaster(id),
+        OpenError::Write(e) => Target(format!("{}：{e}", tmp.0.display())),
+        e => Bad(e.to_string()),
+    })?;
+    drop(packed);
     let current = {
         let bad = |e: rusqlite::Error| Bad(e.to_string());
         let c = recovery::open_untouched(&tmp.0).map_err(bad)?;
-        let version = recovery::version_of(&c).map_err(bad)?;
-        if version > crate::meta::SCHEMA_VERSION {
-            return Err(Newer(recovery::newer_schema(version)));
+        let version = crate::meta::version_of(&c).map_err(bad)?;
+        if let Err(e) = crate::meta::usable_version(&c) {
+            return Err(Version {
+                why: e.to_string(),
+                newer: version > crate::meta::SCHEMA_VERSION,
+            });
         }
         Meta::check_connection(&c).map_err(|e| Bad(e.to_string()))?;
         let inside: String = c
@@ -2084,13 +2081,10 @@ fn fetch(
                 .map_err(bad)?;
             Ok(v.and_then(|v| v.parse().ok()))
         };
-        if recorded(SEQ_KEY)? != Some(name.seq)
-            || recorded(TAKEN_KEY)?.is_some_and(|t| t != name.at_ms)
-        {
+        if (recorded(SEQ_KEY)?, recorded(TAKEN_KEY)?) != (Some(name.seq), Some(name.at_ms)) {
             return Err(Bad("里面记的序号或时间和名字里的不一样，名字改过".into()));
         }
-        // 早先的版本没有这张表。
-        crate::keys::current_master(&c).ok().flatten()
+        crate::keys::current_master(&c).map_err(|e| Bad(e.to_string()))?
     };
     // 主密钥先存好：恢复成功之后就能接着用。
     opened.keep(&name.fs_id, unlock, current).map_err(Target)?;

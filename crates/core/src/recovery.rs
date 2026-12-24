@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::data::DataError;
-use crate::meta::{Meta, SCHEMA_VERSION};
+use crate::meta::Meta;
 use crate::storage::LocationId;
 
 /// 路径后面加上 `suffix`。
@@ -164,10 +164,6 @@ pub fn restore(source: &Path, target: &Path) -> Result<(), String> {
     let from = |e: DataError| at(source, e);
     let c = open_untouched(source).map_err(|e| at(source, e))?;
     Meta::check_connection(&c).map_err(from)?;
-    let version = version_of(&c).map_err(|e| at(source, e))?;
-    if version > SCHEMA_VERSION {
-        return Err(at(source, newer_schema(version)));
-    }
     let tmp = TempFile::beside(target, RECOVER);
     crate::meta::copy_database(&c, &tmp.0).map_err(|e| at(&tmp.0, e))?;
     drop(c);
@@ -399,7 +395,7 @@ pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
     Ok(h)
 }
 
-/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：升级到现在的结构，开始恢复保护，快照的
+/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：开始恢复保护，快照的
 /// 序号至少从 `seq` 往下排。
 pub(crate) fn prepare(
     tmp: &Path,
@@ -482,16 +478,6 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
         tx.commit()?;
         Ok(())
     })
-}
-
-pub(crate) fn version_of(c: &Connection) -> rusqlite::Result<i64> {
-    c.query_row("PRAGMA user_version", [], |r| r.get(0))
-}
-
-pub(crate) fn newer_schema(version: i64) -> String {
-    format!(
-        "它是更新的版本的程序创建的（结构版本 {version}，本程序支持到 {SCHEMA_VERSION}），请升级程序再恢复"
-    )
 }
 
 /// 把核对过的 `tmp` 放到 `target`（不覆盖），再像平常使用时那样打开，用同一个连接核对一遍：最后关掉的
@@ -668,7 +654,7 @@ mod tests {
         let db = dir.path().join(odd);
         {
             let m = Meta::open(&db).unwrap();
-            m.init_tile_size(16).unwrap();
+            m.init(16, 0).unwrap();
         }
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let c = open_untouched(&db).unwrap();

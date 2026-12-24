@@ -111,7 +111,7 @@ impl Multi {
         unit: u64,
     ) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(TILE_SIZE * unit).unwrap();
+        meta.init(TILE_SIZE * unit, 0).unwrap();
         let clock = ManualClock::new(Timestamp(1_000_000));
         let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
         let mut controls = Vec::new();

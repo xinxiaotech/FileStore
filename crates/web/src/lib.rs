@@ -1036,10 +1036,7 @@ fn status(svc: &Services) -> Response {
             ),
             ("owner_uid", json::opt_u64(owner.map(|(u, _)| u as u64))),
             ("owner_gid", json::opt_u64(owner.map(|(_, g)| g as u64))),
-            (
-                "created_at",
-                json::opt_u64(svc.meta.created_at().ok().flatten()),
-            ),
+            ("created_at", json::opt_u64(svc.meta.created_at().ok())),
             ("db_path", json::string(&svc.db_path)),
             (
                 "db_bytes",

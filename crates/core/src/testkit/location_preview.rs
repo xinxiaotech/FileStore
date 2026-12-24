@@ -98,7 +98,7 @@ fn layer_of(
     let new = !path.exists();
     let meta = Arc::new(Meta::open(&path).unwrap());
     if new {
-        meta.init_tile_size(1 << 20).unwrap();
+        meta.init(1 << 20, 0).unwrap();
         crate::naming::init_root(&meta, 0, 0, Timestamp(1)).unwrap();
         super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
     }
