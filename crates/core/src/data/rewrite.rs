@@ -177,7 +177,7 @@ impl DataLayer {
                 let key = crate::keys::write_key(c, l.id)?;
                 let mut st = c.prepare(
                     "SELECT object_id FROM replica WHERE location_id=?1 AND key_id<>?2
-                       AND quarantined_at IS NULL ORDER BY object_id",
+                       AND quarantined_at IS NULL ORDER BY rowid",
                 )?;
                 let rows = st.query_map(params![l.id.0.as_slice(), key.0.as_slice()], |r| {
                     r.get::<_, Vec<u8>>(0)

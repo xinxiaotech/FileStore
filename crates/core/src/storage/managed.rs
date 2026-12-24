@@ -711,6 +711,11 @@ impl ObjectStore for ManagedStore {
             .unwrap_or(false)
     }
 
+    fn position(&self, id: ObjectId) -> Option<u64> {
+        let r = self.0.call(Use::Space, |s| Ok(s.position(id)));
+        r.ok().flatten()
+    }
+
     fn network(&self) -> bool {
         self.0.inner.network()
     }

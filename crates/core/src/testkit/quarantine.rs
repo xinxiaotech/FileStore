@@ -614,14 +614,16 @@ fn deleting_all_can_be_limited_to_one_location_and_to_what_was_listed() {
 
 // ---- 检查时修复 ----
 
-/// 写两个 object（各两份），返回按检查的顺序（object id、存储位置）排好的副本。
+/// 写两个 object（各两份），返回按检查的顺序（记下的先后）排好的副本。
 fn two_objects(m: &Multi) -> Vec<(ObjectId, LocationId)> {
     one_object(m);
     one_object(m);
-    m.replicas()
-        .into_iter()
-        .flat_map(|(o, locs)| locs.into_iter().map(move |l| (o, l)))
-        .collect()
+    let rows = m.meta.with(|c| {
+        let mut st = c.prepare("SELECT object_id, location_id FROM replica ORDER BY rowid")?;
+        let rows = st.query_map([], |r| Ok((ObjectId(r.get(0)?), LocationId(r.get(1)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    });
+    rows.unwrap()
 }
 
 #[test]

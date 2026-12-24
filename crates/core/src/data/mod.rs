@@ -58,6 +58,8 @@ use crate::storage::{LocationId, ObjectId, ObjectStore};
 use crate::util::{caught, even_if_poisoned, random16};
 
 pub use cache::EvictReport;
+#[cfg(test)]
+pub(crate) use check::BY_POSITION;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
 pub(crate) use checksum::Checksum;
 pub use codec::Codec;

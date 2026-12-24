@@ -117,6 +117,12 @@ pub trait ObjectStore: Send + Sync {
         false
     }
 
+    /// 这个 object 的内容在盘上哪里：只用来和同一个存储位置上别的比先后，按它读，机械硬盘的磁头少来回跑。
+    /// 不读内容。说不出、没有这个 object 时是 `None`。
+    fn position(&self, _id: ObjectId) -> Option<u64> {
+        None
+    }
+
     /// 存储位置在网络上，或者可能在：读写占用流量。测速之前要问过用户；几份副本读哪份都行时先读
     /// 不在网络上的。不访问存储位置。
     fn network(&self) -> bool {

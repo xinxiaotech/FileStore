@@ -13,10 +13,15 @@ use super::{Checksum, DataError, DataLayer, is_intact, to16, ts};
 use crate::keys::KeyId;
 use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
+use crate::util::DAY_MS;
 use rusqlite::params;
 
 /// 检查每读这么多份副本写回一次核对时间。
 const FLUSH_EVERY: usize = 16;
+
+/// 检查一次把这么多份副本按盘上的位置排好再读。问位置不读内容，但也要访问盘：太多了，两次能取消之间
+/// 隔得久；ext4 上 1024 份也只再少挪一点（量过）。
+pub(crate) const BY_POSITION: usize = 256;
 
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
 type Row = (ObjectId, LocationId, u64, Checksum, bool);
@@ -449,7 +454,7 @@ impl DataLayer {
     }
 
     /// 一轮定期检查：只核对在线的存储位置上到期的算数的副本（最后核对时间早于那里生效的
-    /// 周期，从来没核对过的也算），最久没核对的先查；离线的存储位置这一轮跳过，不定期检查的
+    /// 周期，从来没核对过的也算），最久没核对的先查（按天算）；离线的存储位置这一轮跳过，不定期检查的
     /// 存储位置不查，被隔离的副本不读（它们的恢复留给整体检查）。到期的副本里有丢失或损坏的，
     /// 再读一遍那些 object 的其他算数的副本（没到期、在离线的存储位置上的也算，离线的算读不到），
     /// 丢没丢、能不能修复按它们全部下结论：否则另有好副本的 object 会被误判为丢失。核对的规则、
@@ -462,7 +467,9 @@ impl DataLayer {
         // 记下、还没写回的核对时间先写回：刚核对过的不必再查。
         self.flush_verified();
         let now = self.clock.now().0;
-        let mut rows: Vec<(Option<i64>, Row)> = Vec::new();
+        // 最后核对在哪一天、记下的先后。
+        type Turn = (Option<i64>, i64);
+        let mut rows: Vec<(Turn, Row)> = Vec::new();
         for (loc, every, online) in self.periodic_plan()? {
             if !online {
                 continue;
@@ -470,7 +477,7 @@ impl DataLayer {
             let cutoff = now as i64 - every as i64;
             self.meta.with(|c| {
                 let mut stmt = c.prepare(&format!(
-                    "SELECT r.object_id, o.stored_size, o.checksum, r.verified_at
+                    "SELECT r.object_id, o.stored_size, o.checksum, r.verified_at, r.recorded
                      FROM ({}) r JOIN object o ON o.object_id = r.object_id",
                     crate::periodic::DUE
                 ))?;
@@ -480,17 +487,19 @@ impl DataLayer {
                         r.get::<_, i64>(1)?,
                         r.get::<_, Checksum>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 })?;
                 for row in found {
-                    let (o, size, sum, at) = row?;
-                    rows.push((at, (ObjectId(to16(o)?), loc, size as u64, sum, false)));
+                    let (o, size, sum, at, recorded) = row?;
+                    let turn = (at.map(|t| t.div_euclid(DAY_MS as i64)), recorded);
+                    rows.push((turn, (ObjectId(to16(o)?), loc, size as u64, sum, false)));
                 }
                 Ok(())
             })?;
         }
-        // 最久没核对的先查，从来没核对过的最先。
-        rows.sort_by_key(|(at, r)| (*at, r.0, r.1));
+        // 最久没核对的先查，从来没核对过的最先；同一天核对的不分先后，按记下的先后读，少来回跑。
+        rows.sort_unstable_by_key(|(turn, _)| *turn);
         let rows = rows.into_iter().map(|(_, r)| r).collect();
         let report = self.check_rows_widened(rows, progress)?;
         if !report.cancelled {
@@ -607,8 +616,8 @@ impl DataLayer {
             let mut rows: Vec<Raw> = Vec::new();
             match only {
                 None => {
-                    let mut stmt =
-                        c.prepare(&format!("{SELECT} ORDER BY r.object_id, r.location_id"))?;
+                    // 按记下的先后，差不多就是写到盘上的先后：id 是随机的，按它读机械硬盘的磁头来回跑。
+                    let mut stmt = c.prepare(&format!("{SELECT} ORDER BY r.rowid"))?;
                     for row in stmt.query_map([], raw)? {
                         rows.push(row?);
                     }
@@ -687,17 +696,25 @@ impl DataLayer {
     }
 
     /// 读出这些副本，结论记进 `found`；每读一份之前调用 `progress(done + 已读, total)`。
-    /// 返回假表示被取消了。每读 [`FLUSH_EVERY`] 份写回一次核对时间：读到一半进程没了，下次不用全部重来。
+    /// 返回假表示被取消了。大致按 `rows` 的先后，每 [`BY_POSITION`] 份之内按盘上的先后。每读 [`FLUSH_EVERY`] 份写回一次核对时间：读到一半进程没了，下次不用全部重来。
     fn read_rows(
         &self,
-        rows: Vec<Row>,
+        mut rows: Vec<Row>,
         found: &mut Vec<Found>,
         decoded: &mut Decoded,
         done: usize,
         total: usize,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> bool {
-        for (i, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
+        for i in 0..rows.len() {
+            if i % BY_POSITION == 0 {
+                let end = rows.len().min(i + BY_POSITION);
+                // 说不出位置的排在最后，仍按原来的先后。
+                rows[i..end].sort_by_cached_key(|&(object, loc, ..)| {
+                    (loc, self.position_of(object, loc).unwrap_or(u64::MAX))
+                });
+            }
+            let (object, loc, size, checksum, quarantined) = rows[i];
             if i > 0 && i % FLUSH_EVERY == 0 {
                 self.flush_verified();
             }

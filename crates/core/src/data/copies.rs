@@ -116,6 +116,12 @@ impl DataLayer {
         }
     }
 
+    /// 记录说的那一份在盘上哪里，见 [`ObjectStore::position`]。
+    pub(super) fn position_of(&self, object: ObjectId, loc: LocationId) -> Option<u64> {
+        let key = self.recorded_key(object, loc).ok()??;
+        self.store(loc)?.position(key.stored_name(object))
+    }
+
     /// `loc` 上可能有这个 object 的名字：这里用过的每把密钥的，新的在前，再是没有加密的。
     fn possible_keys(&self, loc: LocationId) -> Result<Vec<KeyId>, DataError> {
         self.meta.with(|c| {
