@@ -730,18 +730,16 @@ impl<'a> World<'a> {
         if into.depth == 0 {
             return out;
         }
-        // 都要放、也都放得下时不看先后。
-        if !(into.all && out.is_empty()) {
-            out.push(u16::MAX);
-            let mut seen = vec![0; into.classes];
-            for &i in &self.rank {
-                let Some(class) = into.class_of[i as usize] else {
-                    continue;
-                };
-                if seen[class] < into.depth && fits(i as usize) {
-                    seen[class] += 1;
-                    out.push(i);
-                }
+        // 都放得下、都会放时也看先后：放的先后不同，一样好的几份旧副本里留下的就不同。
+        out.push(u16::MAX);
+        let mut seen = vec![0; into.classes];
+        for &i in &self.rank {
+            let Some(class) = into.class_of[i as usize] else {
+                continue;
+            };
+            if seen[class] < into.depth && fits(i as usize) {
+                seen[class] += 1;
+                out.push(i);
             }
         }
         out
@@ -757,8 +755,6 @@ struct Candidates {
     /// 每一类里最多看可用空间最多的几个：要放的份数有限，再往后的轮不到。没有要放的是 0；这时放不放
     /// 得下仍要看：规划在一样好的几份里留下哪一份，会随能不能放到别处而变。
     depth: usize,
-    /// 都放得下时每一个都会放。
-    all: bool,
 }
 
 /// 策略和副本分布相同的 object 共同的：要不要预测，看哪些存储位置的空间。
@@ -889,18 +885,7 @@ impl Compare<'_> {
                 }))
             })
             .collect();
-        let count = |only_open: bool| {
-            let known = class_of.iter().zip(&world.view);
-            known
-                .filter(|(c, l)| c.is_some() && (!only_open || takes(l)))
-                .count()
-        };
         let most = [plan.add.len(), ideal.copy.len(), roomy.add.len()];
-        let all_later = || {
-            let roomy = reachable(&world.roomy);
-            let plan = plan_avoiding(policy, &roomy, &durable, &replicas.quarantined);
-            plan.add.len() == count(false)
-        };
         Candidates {
             classes: classes.len(),
             // 有的放不下时可能换着多放几份才凑得够，多看保底份数那么几个。
@@ -909,7 +894,6 @@ impl Compare<'_> {
             } else {
                 0
             },
-            all: roomy.add.len() == count(true) && (!self.may_wait || all_later()),
             class_of,
         }
     }

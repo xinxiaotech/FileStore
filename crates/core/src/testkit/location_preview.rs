@@ -437,7 +437,7 @@ fn remembering_equal_objects_changes_nothing() {
     ];
     run((
         vec![(0, 40, 1, false), (0, 105, 4, false), (2, 96, 4, false)],
-        [two.clone(), two],
+        [two.clone(), two.clone()],
         objects.map(|(size, at)| (size, false, one(at))).to_vec(),
         LocationChange::Drain { fallback: true },
         false,
@@ -451,9 +451,28 @@ fn remembering_equal_objects_changes_nothing() {
     ];
     run((
         vec![(0, 40, 0, true), (0, 40, 4, false), (0, 40, 2, false)],
-        [all.clone(), all],
+        [all.clone(), all.clone()],
         objects.map(|(size, at)| (size, false, one(at))).to_vec(),
         LocationChange::Remove,
+        false,
+    ))
+    .unwrap();
+    // 缺的那份只有一处可放、也放得下：放到第 7 个时先后变了，多余的那份换了一处。
+    let mut by_disk = two.clone();
+    by_disk.min_copies.copies = 2;
+    by_disk.min_copies.count_by = Some("disk".into());
+    run((
+        vec![
+            (1, 31, 4, false),
+            (2, 10, 2, false),
+            (1, 10, 4, false),
+            (2, 10, 4, false),
+        ],
+        [by_disk, all.clone()],
+        [3, 1, 5, 8, 3, 2, 1]
+            .map(|size| (size, false, vec![7, 0, 0, 3, 0, 0, 0]))
+            .to_vec(),
+        LocationChange::Enable,
         false,
     ))
     .unwrap();
