@@ -157,6 +157,67 @@ fn segment_id(n: u64) -> SegmentId {
     }
 }
 
+/// 坏了的那一份，每次接入都要认得出来，不能过一次就当成好的。
+#[test]
+fn a_damaged_record_is_known_as_damaged_at_every_open() {
+    let mut met = 0;
+    for seed in 0..200 {
+        let sim = Sim::new(seed);
+        let e = open(&sim);
+        fill(&e, [3, 4]);
+        // 报了错，其实写下去了一些，有时整个都在。
+        sim.fault_after(2, Fault::Io);
+        assert!(e.put(oid(5), &content(5)).is_err());
+        sim.no_fault();
+        fill(&e, [5, 6, 8]);
+        let (name, at) = place(&e, 5);
+        drop(e);
+        let sim = sim.power_cut(Unsynced::Lost, seed);
+        sim.damage(&name, at.start + UNIT..at.start + UNIT + 1);
+        let e = open(&sim);
+        if e.get(oid(5), false) != Ok(content(5)) {
+            continue;
+        }
+        met += 1;
+        for _ in 0..2 {
+            e.close(true);
+            let again = open(&sim);
+            assert_there(&again, [3, 4, 5, 6, 8]);
+            merge_all(&again, MergeUrgency::All);
+            assert_there(&again, [3, 4, 5, 6, 8]);
+            again.close(true);
+            assert_there(&open(&sim), [3, 4, 5, 6, 8]);
+        }
+    }
+    assert!(met > 20, "{met}");
+}
+
+/// 正常停下时没有写目录的那一段里有坏了的：不接着往这个段文件里写，不然以后补的目录里看不出它坏了。
+#[test]
+fn a_segment_with_a_damaged_record_is_not_continued() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [6]);
+    // 报了错，其实写成了。
+    sim.fault_after(2, Fault::Done);
+    assert!(e.put(oid(8), &content(8)).is_err());
+    sim.no_fault();
+    fill(&e, [8]);
+    let (name, at) = place(&e, 8);
+    e.close(true);
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.damage(&name, at.start + UNIT..at.start + UNIT + 1);
+    for n in [3, 4, 5] {
+        let e = open(&sim);
+        assert_there(&e, [8]);
+        fill(&e, [n]);
+        assert_ne!(place(&e, n).0, name);
+        e.close(true);
+    }
+    assert_there(&open(&sim), [3, 4, 5, 6, 8]);
+}
+
 /// 改名其实做成了，却报告出错：新的也在盘上，要算上它。
 #[test]
 fn a_merged_file_whose_rename_only_seemed_to_fail_is_not_forgotten() {

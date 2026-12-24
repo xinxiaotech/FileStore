@@ -651,8 +651,9 @@ fn read_through(
         });
         return Ok(None);
     }
+    // 有坏了的就不补：目录里看不出哪条是坏的，下次接入会当成好的，不用别处的那一份好的了。
     let mut directory = None;
-    if synced && seen.error.is_none() {
+    if synced && seen.error.is_none() && scanned.bad.is_empty() {
         let at = aligned(seen.len);
         let new = NewDirectory {
             location,
@@ -755,10 +756,11 @@ fn fill(
     for l in &mut all {
         let (list, tail) = entries(files, l)?;
         let s = &l.seen;
-        // 别处有说不清的地方时换新的。
+        // 别处有说不清的地方时换新的。里面有坏了的也换：接着写的话，以后要补一条看不出哪条坏了的目录。
         let continues = write
             && s.ending.is_some_and(|e| e.continues)
             && s.error.is_none()
+            && l.read.as_ref().is_none_or(|r| r.bad.is_empty())
             && last == Some(s.id)
             && index.unreadable.is_empty()
             && s.len < tuning.segment
