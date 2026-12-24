@@ -1,14 +1,15 @@
 //! 删副本前的核对：核对有效期的设置，等待确认的副本，不等了直接删。
 
-use filestore_core::check_valid_for;
 use filestore_core::data::{CHANGED, DeleteWaiting, WaitingAt};
 use filestore_core::digest::Digest;
-use filestore_core::locations;
 use filestore_core::naming::path::files_of_blobs;
 use filestore_core::storage::LocationId;
+use filestore_core::{check_valid_for, locations};
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, counts, flag, fs_err, json, need_post, param};
+use crate::params::{flag, need_post, param};
+use crate::reply::{R, bad, fs_err};
+use crate::{Services, counts, json};
 
 /// `/api/fs/check-valid-for`：查看（GET）或设置（POST，`ms`，0 是每次都重读；或 `builtin=1` 改回内置
 /// 默认）核对有效期。回答里带上是不是用户设的、内置默认和上限。
@@ -44,7 +45,7 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
 /// 保留空间的存储位置上有多少在等。`unread` 是别的副本读不出来、因而没有删的：几个 object、多大，
 /// `at` 是读不出来的副本在哪里，`too_many` 是读不出来的太多、暂时不再读的存储位置。和别的份数一样留着再用一会儿；`fresh=1` 时现数。
 pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
-    let waits = counts::waits(svc, flag(req, "fresh")?).ok_or_else(crate::uncounted)?;
+    let waits = counts::waits(svc, flag(req, "fresh")?).ok_or_else(crate::reply::uncounted)?;
     let names = locations::names(&svc.meta).map_err(fs_err)?;
     let name = |id: &LocationId| json::string(&names.show(*id));
     let amount = |(count, bytes): (usize, u64)| {
@@ -152,7 +153,7 @@ pub(crate) fn delete_waiting(svc: &Services, req: &Request) -> R {
     if !what.cache && !what.surplus {
         return Err(bad("没有说要删哪一类"));
     }
-    let now = counts::waits(svc, true).ok_or_else(crate::uncounted)?;
+    let now = counts::waits(svc, true).ok_or_else(crate::reply::uncounted)?;
     let batch = now.value.0.at.get(&location).map(|w| w.batch.digest);
     if batch != Some(shown) {
         return Err((409, CHANGED.into()));

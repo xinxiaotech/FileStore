@@ -4,9 +4,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::http::{Request, Response};
-use crate::json;
 use crate::mounts_api::need_trusted;
-use crate::{R, Services, need_post};
+use crate::params::need_post;
+use crate::reply::R;
+use crate::{Services, json};
 
 /// 把开关记进本机配置。
 type Record = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
@@ -62,7 +63,7 @@ impl Webdav {
 pub fn switch(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
-    let on = crate::flag(req, "on")?;
+    let on = crate::params::flag(req, "on")?;
     let result = svc.webdav.set(on);
     if on {
         result.clone().map_err(|e| (409, e))?;

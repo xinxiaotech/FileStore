@@ -16,7 +16,9 @@ use filestore_core::policy_store::{
 use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response, read_form};
-use crate::{R, Services, bad, fs_err, json, need_post};
+use crate::params::need_post;
+use crate::reply::{R, bad, fs_err};
+use crate::{Services, json};
 
 fn count_json(c: Count) -> String {
     match c {
@@ -453,7 +455,7 @@ impl Form {
 }
 
 fn id(req: &Request) -> Result<i64, (u16, String)> {
-    let v = crate::param(req, "id")?;
+    let v = crate::params::param(req, "id")?;
     v.parse().map_err(|_| bad(format!("id 要是编号：{v}")))
 }
 
@@ -484,7 +486,7 @@ const BODY_FIELDS: &[&str] = &[
 /// `POST /api/policy/change`：预览或保存一次改动。
 pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
-    let op = crate::param(req, "op")?.to_string();
+    let op = crate::params::param(req, "op")?.to_string();
     let save = match req.query.get("action").map(String::as_str) {
         Some("save") => true,
         Some("preview") | None => false,

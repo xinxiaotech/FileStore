@@ -8,7 +8,10 @@ use filestore_core::keys::{self, KeyId, MasterInfo};
 use filestore_core::tasks::Kind;
 
 use crate::http::{Request, Response, read_form, refuse_in_query};
-use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param, strings};
+use crate::json::strings;
+use crate::params::{flag, need_post, param};
+use crate::reply::{R, bad, fs_err, ok};
+use crate::{Services, json};
 
 /// 看主密钥、换主密钥的，要是信得过的：设置了登录的已经验证过；没有设置登录时只信本机。
 fn need_trusted(req: &Request) -> Result<(), (u16, String)> {

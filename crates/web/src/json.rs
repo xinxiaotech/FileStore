@@ -1,5 +1,7 @@
 //! 够用的 JSON 输出：只写，不解析（请求参数走查询串）。
 
+use crate::json;
+
 pub fn string(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
@@ -37,6 +39,10 @@ pub fn object(fields: &[(&str, String)]) -> String {
 
 pub fn array(items: Vec<String>) -> String {
     format!("[{}]", items.join(","))
+}
+
+pub(crate) fn strings(list: &[String]) -> String {
+    json::array(list.iter().map(|s| json::string(s)).collect())
 }
 
 #[cfg(test)]

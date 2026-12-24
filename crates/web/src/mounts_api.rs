@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, json, need_post, param};
+use crate::params::{need_post, param};
+use crate::reply::{R, bad};
+use crate::{Services, json};
 
 /// 列表里一个挂载的状态，以系统里实际的为准。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,7 +86,7 @@ pub trait MountControl: Send + Sync {
 
 /// 请求可信吗：设置了登录就已经在入口处验证过了；没有登录时只信本机的连接。
 pub fn trusted(req: &Request) -> bool {
-    crate::auth_configured() || req.peer_loopback
+    crate::auth::auth_configured() || req.peer_loopback
 }
 
 pub(crate) fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
@@ -200,14 +202,14 @@ pub fn mount(svc: &Services, req: &Request) -> R {
             param(req, "mountpoint")?,
             if subtree.is_empty() { "/" } else { subtree },
             MountFlags {
-                read_only: crate::flag(req, "read_only")?,
-                allow_other: crate::flag(req, "allow_other")?,
-                fresh_contents: crate::flag(req, "fresh_contents")?,
+                read_only: crate::params::flag(req, "read_only")?,
+                allow_other: crate::params::flag(req, "allow_other")?,
+                fresh_contents: crate::params::flag(req, "fresh_contents")?,
             },
-            crate::flag(req, "auto_mount")?,
+            crate::params::flag(req, "auto_mount")?,
         )
         .map_err(|e| (409, e))?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 /// 让列表里的一个挂载自动挂载（`auto_mount=1`），或不再自动挂载（不给 `auto_mount`）。
@@ -215,9 +217,12 @@ pub fn auto_mount(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
     control(svc)?
-        .set_auto_mount(param(req, "mountpoint")?, crate::flag(req, "auto_mount")?)
+        .set_auto_mount(
+            param(req, "mountpoint")?,
+            crate::params::flag(req, "auto_mount")?,
+        )
         .map_err(|e| (409, e))?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 pub fn umount(svc: &Services, req: &Request) -> R {
@@ -226,7 +231,7 @@ pub fn umount(svc: &Services, req: &Request) -> R {
     control(svc)?
         .umount(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 pub fn remount(svc: &Services, req: &Request) -> R {
@@ -235,7 +240,7 @@ pub fn remount(svc: &Services, req: &Request) -> R {
     control(svc)?
         .remount(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 pub fn forget(svc: &Services, req: &Request) -> R {
@@ -244,7 +249,7 @@ pub fn forget(svc: &Services, req: &Request) -> R {
     control(svc)?
         .forget(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 fn parent_text(p: &Path) -> Option<String> {
@@ -326,7 +331,7 @@ pub fn make_dir(req: &Request) -> R {
         return Err(bad("要写绝对路径"));
     }
     std::fs::create_dir(dir.join(name)).map_err(|e| bad(e.to_string()))?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 #[cfg(test)]

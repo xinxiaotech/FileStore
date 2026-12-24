@@ -15,7 +15,9 @@ use filestore_core::placement::{Count, LocationNames};
 use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
+use crate::params::{flag, need_post, param};
+use crate::reply::{R, bad, fs_err, ok};
+use crate::{Services, json};
 
 /// 存储位置 id 对应的名字；已经移除的存储位置没有名字，用 id 代替。
 struct Names(LocationNames);
@@ -913,4 +915,36 @@ pub(crate) fn upload(svc: &Services, req: &mut Request) -> R {
         return Err(e);
     }
     Ok(ok())
+}
+
+pub(crate) fn remove_tree(
+    fs: &Fs,
+    ctx: &Ctx,
+    dir: Ino,
+    name: &str,
+    ino: Ino,
+) -> Result<(), FsError> {
+    let mut after: Option<String> = None;
+    loop {
+        let page = fs.readdir(ctx, ino, after.as_deref(), 1000)?;
+        if page.is_empty() {
+            break;
+        }
+        for e in &page {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            if e.kind == Kind::Dir {
+                remove_tree(fs, ctx, ino, &e.name, e.ino)?;
+            } else {
+                fs.unlink(ctx, ino, &e.name)?;
+            }
+        }
+        // 删掉的条目已不在目录里，从头再读。
+        after = None;
+        if page.iter().all(|e| e.name == "." || e.name == "..") {
+            break;
+        }
+    }
+    fs.rmdir(ctx, dir, name)
 }
