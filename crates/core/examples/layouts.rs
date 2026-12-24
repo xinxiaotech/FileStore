@@ -260,6 +260,10 @@ impl ObjectStore for Appended {
         Ok(())
     }
 
+    fn position(&self, id: ObjectId) -> Option<u64> {
+        Some(self.state.lock().unwrap().index.get(&id)?.0)
+    }
+
     fn stat(&self) -> Result<Stat, StorageError> {
         Ok(Stat::default())
     }
@@ -614,23 +618,23 @@ impl Layout {
         }
     }
 
-    /// 按盘上的先后排：大文件里按位置，一个 object 一个文件时按 inode 编号。
-    fn in_storage_order(&self, ids: &[ObjectId]) -> Result<Vec<ObjectId>> {
-        let mut keyed = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            let key = match self {
-                Self::Appended(a) => a.state.lock().unwrap().index[id].0,
-                #[cfg(unix)]
-                Self::Files(_, dir) => {
-                    std::os::unix::fs::MetadataExt::ino(&fs::metadata(object_path(dir, *id))?)
-                }
-                #[cfg(not(unix))]
-                Self::Files(..) => i as u64,
-            };
-            keyed.push((key, i));
+    /// 像检查那样读：按写下的先后，每 256 个之内按盘上的位置；说不出位置的仍按写下的先后。
+    /// 问位置的时间不算在量出来的里面。
+    fn as_a_check_reads(&self, written: &[ObjectId]) -> Vec<ObjectId> {
+        let mut ids = written.to_vec();
+        for batch in ids.chunks_mut(256) {
+            batch.sort_by_cached_key(|id| self.store().position(*id).unwrap_or(u64::MAX));
         }
-        keyed.sort_unstable();
-        Ok(keyed.into_iter().map(|(_, i)| ids[i]).collect())
+        ids
+    }
+
+    /// 依次读这些小 object，有百分之几的开头离前一个的结尾在 1 MiB 以上：机械硬盘的磁头多半要挪。
+    /// 说不出位置时没有。
+    fn far_apart(&self, ids: &[ObjectId], size: usize) -> Option<f64> {
+        let at: Option<Vec<u64>> = ids.iter().map(|id| self.store().position(*id)).collect();
+        let at = at.filter(|at| at.len() > 1)?;
+        let far = |w: &&[u64]| w[1].abs_diff(w[0] + size as u64) > MIB as u64;
+        Some(at.windows(2).filter(far).count() as f64 * 100.0 / (at.len() - 1) as f64)
     }
 
     fn drop_caches(&self, ids: &[ObjectId], whole_system: bool) -> Result<()> {
@@ -652,12 +656,6 @@ impl Layout {
         }
         Ok(())
     }
-}
-
-#[cfg(unix)]
-fn object_path(dir: &Path, id: ObjectId) -> PathBuf {
-    let h = id.to_string();
-    dir.join("object").join(&h[..2]).join(&h)
 }
 
 /// 本地目录驱动的目录，256 个子目录先建好：它们只在存储位置刚开始用的时候建一次。
@@ -751,15 +749,18 @@ fn storage(
         (&mut spread, "读隔开的小 object"),
         (&mut dense, "读挨着的小 object"),
     ] {
-        let ordered = layout.in_storage_order(ids)?;
+        let written = ids.clone();
         random.shuffle(ids);
-        read(table, ids, &format!("{what}，随机（毫秒/个）"), false)?;
-        read(
-            table,
-            &ordered,
-            &format!("{what}，按盘上的先后（毫秒/个）"),
-            false,
-        )?;
+        for (order, how) in [
+            (ids.clone(), "随机"),
+            (written.clone(), "按写下的先后"),
+            (layout.as_a_check_reads(&written), "像检查那样"),
+        ] {
+            if let Some(far) = layout.far_apart(&order, args.small_size) {
+                table.add(&format!("{what}，{how}，隔 1 MiB 以上的（%）"), column, far);
+            }
+            read(table, &order, &format!("{what}，{how}（毫秒/个）"), false)?;
+        }
     }
     random.shuffle(&mut big);
     read(table, &big, "读 8 MiB 的 object，随机（MiB/秒）", true)?;
