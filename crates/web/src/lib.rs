@@ -43,24 +43,15 @@ pub use webdav_api::Webdav;
 use std::sync::{Arc, Mutex};
 
 use filestore_core::data::DataLayer;
-use filestore_core::locations::{self, LiveLocations, LossDigest};
+use filestore_core::locations::LiveLocations;
 use filestore_core::meta::Meta;
-use filestore_core::naming::path::parent_of;
-use filestore_core::naming::{Fs, Kind};
-use filestore_core::placement::DesiredState;
-use filestore_core::storage::Config;
+use filestore_core::naming::Fs;
 use filestore_core::storage::external::Registry;
 
 use crate::auth::guard;
-use crate::files_api::remove_tree;
-use crate::fs_api::reserve_json;
 use crate::http::{Request, Response};
-use crate::json::strings;
-use crate::location_api::{locations_json, tags_param};
-use crate::params::{flag, need_post, param, reserve_param};
-use crate::reply::{R, bad, fs_err, ok, uncounted};
+use crate::reply::R;
 use crate::server::spawn;
-use crate::status_api::{events_json, status};
 
 const INDEX: &str = include_str!("../assets/index.html");
 
@@ -154,89 +145,13 @@ fn handle(svc: &Services, mut req: Request) -> Response {
 }
 
 fn route(svc: &Services, req: &mut Request) -> R {
-    let ctx = svc.fs.admin_ctx();
     match req.path.as_str() {
-        "/api/status" => Ok(status(svc)),
-        "/api/locations" => Ok(Response::json(200, locations_json(svc)?)),
-        "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
-        "/api/location/desired" => {
-            need_post(req)?;
-            let desired =
-                locations::parse_settable_desired(param(req, "desired")?).map_err(fs_err)?;
-            let name = param(req, "name")?;
-            // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
-            let no_fallback = flag(req, "no_fallback")?;
-            if desired == DesiredState::Drained {
-                locations::drain(&svc.meta, name, !no_fallback).map_err(fs_err)?;
-            } else if no_fallback {
-                return Err(bad("no_fallback 只能和 desired=drained 一起用"));
-            } else {
-                locations::set_desired(&svc.meta, name, desired).map_err(fs_err)?;
-            }
-            // 下线的不再接入：放开它，进行中的调用结束后目录上的锁随之放开。
-            svc.live.release_taken_offline(&svc.layer);
-            svc.live.invalidate();
-            Ok(ok())
-        }
-        "/api/location/cancel-drain" => {
-            need_post(req)?;
-            let back = locations::cancel_drain(&svc.meta, param(req, "name")?).map_err(fs_err)?;
-            svc.live.invalidate();
-            Ok(Response::json(
-                200,
-                json::object(&[("desired", json::string(locations::desired_name(back)))]),
-            ))
-        }
-        "/api/location/online" => {
-            need_post(req)?;
-            match svc
-                .live
-                .bring_online(&svc.layer, svc.drivers.as_ref(), param(req, "name")?)
-            {
-                Ok(r) => Ok(Response::json(
-                    200,
-                    json::object(&[
-                        (
-                            "already",
-                            (r == locations::BroughtOnline::Already).to_string(),
-                        ),
-                        // 上线之后的期望状态：下线的回到下线之前的（启用或只读）。
-                        (
-                            "desired",
-                            match r {
-                                locations::BroughtOnline::Online(d) => {
-                                    json::string(locations::desired_name(d))
-                                }
-                                locations::BroughtOnline::Already => "null".into(),
-                            },
-                        ),
-                    ]),
-                )),
-                // 身份标记不符：界面要说明读到的像是哪个存储位置。
-                Err(
-                    ref e @ locations::OnlineError::Mismatch {
-                        expected,
-                        found,
-                        ref found_name,
-                        ref path,
-                    },
-                ) => Ok(Response::json(
-                    409,
-                    json::object(&[
-                        ("error", json::string(&e.to_string())),
-                        ("expected_id", json::string(&expected.to_string())),
-                        ("found_id", json::string(&found.to_string())),
-                        (
-                            "found_name",
-                            found_name.as_deref().map_or("null".into(), json::string),
-                        ),
-                        ("path", path.as_deref().map_or("null".into(), json::string)),
-                    ]),
-                )),
-                Err(locations::OnlineError::Control(e)) => Err(fs_err(e)),
-                Err(e) => Err((409, e.to_string())),
-            }
-        }
+        "/api/status" => Ok(status_api::status(svc)),
+        "/api/locations" => location_api::list(svc),
+        "/api/events" => Ok(status_api::events(svc)),
+        "/api/location/desired" => location_api::set_desired(svc, req),
+        "/api/location/cancel-drain" => location_api::cancel_drain(svc, req),
+        "/api/location/online" => location_api::online(svc, req),
         "/api/setup" => Ok(Response::json(
             200,
             json::object(&[("needed", "false".into())]),
@@ -250,165 +165,23 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/webdav" => webdav_api::switch(svc, req),
         "/api/browse" => mounts_api::browse(req),
         "/api/browse/mkdir" => mounts_api::make_dir(req),
-        "/api/location/usage" => {
-            let name = param(req, "name")?;
-            let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
-            // 下线、移除之前要现数的，宁可等：`fresh=1`。
-            let survey = counts::survey(svc, flag(req, "fresh")?).ok_or_else(uncounted)?;
-            let o = survey.value.locations.get(&id).cloned().unwrap_or_default();
-            Ok(Response::json(
-                200,
-                json::object(&[
-                    ("counted_at", survey.at_ms.to_string()),
-                    ("replica_count", o.replica_count.to_string()),
-                    ("only_copy_count", o.only_copy_count.to_string()),
-                    ("only_copy_bytes", o.only_copy_bytes.to_string()),
-                    ("pending_delete_count", o.pending_delete_count.to_string()),
-                    ("quarantined_count", o.quarantined_count.to_string()),
-                    ("quarantined_bytes", o.quarantined_bytes.to_string()),
-                    (
-                        "fallback_replica_count",
-                        o.fallback_replica_count.to_string(),
-                    ),
-                    (
-                        "fallback_replica_bytes",
-                        o.fallback_replica_bytes.to_string(),
-                    ),
-                ]),
-            ))
-        }
+        "/api/location/usage" => location_api::usage(svc, req),
         "/api/location/benchmark" => benchmark_api::start(svc, req),
         "/api/location/preview" => location_preview_api::get(svc, req),
         "/api/location/preview/progress" => location_preview_api::progress(svc, req),
         "/api/location/preview/cancel" => location_preview_api::cancel(svc, req),
-        "/api/location/remove" => {
-            need_post(req)?;
-            let name = param(req, "name")?;
-            let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
-            // 强制移除必须带上 confirm，照抄用户看过的那次预览给的：会读不到的数据和那时不一样就拒绝。
-            // 不带就不移除，不能让人没看过就丢数据。
-            let force = flag(req, "force")?;
-            let confirmed = if force {
-                let shown = req.query.get("confirm").and_then(|v| LossDigest::parse(v));
-                Some(shown.ok_or_else(|| {
-                    bad("强制移除要带上预览给的 confirm（见 /api/location/preview?change=remove）")
-                })?)
-            } else {
-                None
-            };
-            svc.live.invalidate();
-            let removed = locations::remove_confirmed(
-                &svc.meta,
-                name,
-                force,
-                &svc.layer.location_view(),
-                confirmed,
-            )
-            .map_err(fs_err)?;
-            svc.live.detach(&svc.layer, id);
-            Ok(Response::json(
-                200,
-                json::object(&[
-                    ("lost", removed.lost.to_string()),
-                    ("unreadable", removed.unreadable.to_string()),
-                    ("quarantined", removed.quarantined.to_string()),
-                    // 还点名它的设置（强制移除时可能有）：从此显示“已移除的存储位置”。
-                    ("named_by", strings(&removed.named_by)),
-                ]),
-            ))
-        }
-        "/api/location/reserve" => {
-            need_post(req)?;
-            // inherit=1：去掉这个存储位置自己的设置，用整个文件系统的。
-            let setting = if flag(req, "inherit")? {
-                None
-            } else {
-                Some(reserve_param(req)?)
-            };
-            locations::set_reserve(&svc.meta, param(req, "name")?, setting).map_err(fs_err)?;
-            svc.live.invalidate();
-            Ok(ok())
-        }
-        "/api/fs/reserve" => {
-            if req.method == "POST" {
-                // builtin=1：去掉整个文件系统的设置，用内置默认。
-                let setting = if flag(req, "builtin")? {
-                    None
-                } else {
-                    Some(reserve_param(req)?)
-                };
-                filestore_core::reserve::set_global(&svc.meta, setting).map_err(fs_err)?;
-                svc.live.invalidate();
-            }
-            let global = filestore_core::reserve::global(&svc.meta).map_err(fs_err)?;
-            Ok(Response::json(
-                200,
-                json::object(&[
-                    (
-                        "setting",
-                        global.map_or("null".into(), |r| reserve_json(&r)),
-                    ),
-                    (
-                        "builtin",
-                        reserve_json(&filestore_core::reserve::BUILTIN_RESERVE),
-                    ),
-                ]),
-            ))
-        }
-        // 压缩的总开关：查看（GET）或设置（POST，`state` 是 on 或 off；或 `builtin=1` 改回内置默认）。
-        "/api/fs/compression" => {
-            use filestore_core::compression;
-            if req.method == "POST" {
-                let on = match flag(req, "builtin")? {
-                    true => None,
-                    false => match param(req, "state")? {
-                        "on" => Some(true),
-                        "off" => Some(false),
-                        _ => return Err(bad("state 只能是 on 或 off")),
-                    },
-                };
-                compression::set(&svc.meta, on).map_err(fs_err)?;
-            }
-            let now = compression::get(&svc.meta).map_err(fs_err)?;
-            Ok(Response::json(
-                200,
-                json::object(&[
-                    ("on", now.value.to_string()),
-                    ("set", (!now.builtin).to_string()),
-                    ("builtin", compression::BUILTIN.to_string()),
-                ]),
-            ))
-        }
+        "/api/location/remove" => location_api::remove(svc, req),
+        "/api/location/reserve" => location_api::set_reserve(svc, req),
+        "/api/fs/reserve" => fs_api::reserve(svc, req),
+        "/api/fs/compression" => fs_api::compression(svc, req),
         "/api/fs/check-valid-for" => confirm_api::window(svc, req),
         "/api/waiting" => confirm_api::waiting(svc, req),
         "/api/waiting/delete" => confirm_api::delete_waiting(svc, req),
         "/api/periodic-check" => periodic_api::periodic(svc, req),
         "/api/location/check-every" => periodic_api::location(svc, req),
-        // 离线后自动上线：`state` 是 on 或 off，要明说。
-        "/api/location/auto-online" => {
-            need_post(req)?;
-            let on = match param(req, "state")? {
-                "on" => true,
-                "off" => false,
-                _ => return Err(bad("state 只能是 on 或 off")),
-            };
-            locations::set_auto_online(&svc.meta, param(req, "name")?, on).map_err(fs_err)?;
-            Ok(ok())
-        }
-        "/api/location/rename" => {
-            need_post(req)?;
-            locations::rename(&svc.meta, param(req, "name")?, param(req, "new_name")?)
-                .map_err(fs_err)?;
-            svc.live.invalidate();
-            Ok(ok())
-        }
-        "/api/location/tags" => {
-            need_post(req)?;
-            let tags = tags_param(req)?;
-            locations::set_tags(&svc.meta, param(req, "name")?, &tags).map_err(fs_err)?;
-            svc.live.invalidate();
-            Ok(ok())
-        }
+        "/api/location/auto-online" => location_api::set_auto_online(svc, req),
+        "/api/location/rename" => location_api::rename(svc, req),
+        "/api/location/tags" => location_api::set_tags(svc, req),
         "/api/encryption" => encryption_api::status(svc),
         "/api/encryption/master/prepare" => encryption_api::prepare(svc, req),
         "/api/encryption/master/export" => encryption_api::export(svc, req),
@@ -420,54 +193,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/drivers/info" => drivers_api::info(svc, req),
         "/api/drivers/enable" => drivers_api::enable(svc, req),
         "/api/drivers/disable" => drivers_api::disable(svc, req),
-        "/api/location/add" => {
-            need_post(req)?;
-            let mut cfg = Config::new();
-            // 里面可能有密钥，地址会被别的程序记下来：可以放在表单编码的请求体里。
-            let config = if req.body_len > 0 {
-                let form = http::read_form(req)?;
-                let config = form.into_iter().find(|(k, _)| k == "config");
-                config.ok_or_else(|| bad("请求体里缺少 config"))?.1
-            } else {
-                param(req, "config")?.to_string()
-            };
-            for line in config.lines().filter(|l| !l.trim().is_empty()) {
-                let (k, v) = line
-                    .split_once('=')
-                    .ok_or_else(|| bad("配置项要写成 键=值，一行一个"))?;
-                cfg = cfg.with(k.trim(), v.trim());
-            }
-            let name = param(req, "name")?;
-            // 添加之后是待启用；enable=1 马上启用。
-            let enable = flag(req, "enable")?;
-            let driver = param(req, "driver")?;
-            // 没有说要不要加密时，网络上的驱动默认加密。
-            let encrypt = match req.query.get("encrypt").map(String::as_str) {
-                Some("1" | "true") => true,
-                Some("0" | "false") => false,
-                Some(v) => return Err(bad(format!("参数 encrypt 只能是 1 或 0：{v}"))),
-                None => filestore_core::storage::DriverSource::find(&*svc.drivers, driver)
-                    .is_ok_and(|d| d.network()),
-            };
-            locations::add_with(
-                &svc.meta,
-                svc.drivers.as_ref(),
-                &filestore_core::clock::SystemClock,
-                name,
-                driver,
-                cfg,
-                encrypt,
-            )
-            .map_err(fs_err)?;
-            if enable {
-                locations::set_desired(&svc.meta, name, DesiredState::Enabled).map_err(fs_err)?;
-            }
-            // 添加成功后立即接入，不用重启：待启用的也要看得到空间。
-            svc.live
-                .attach_new(&svc.layer, svc.drivers.as_ref(), name)
-                .map_err(|e| (500, format!("已经添加了“{name}”，但现在接入不上：{e}")))?;
-            Ok(ok())
-        }
+        "/api/location/add" => location_api::add(svc, req),
         "/api/policy" => policy_api::get(svc),
         "/api/policy/change" => policy_api::change(svc, req),
         "/api/rules" => rules_api::list(svc),
@@ -478,15 +204,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/rules/apply/plan" => rules_api::plan(svc, req),
         "/api/rules/apply/view" => rules_api::view(svc, req),
         "/api/rules/apply/start" => rules_api::start(svc, req),
-        "/api/maintain" => {
-            need_post(req)?;
-            let kind = tasks_api::parse_kind(req)?;
-            let msg = tasks_api::run_blocking(svc, kind)?;
-            Ok(Response::json(
-                200,
-                json::object(&[("message", json::string(&msg))]),
-            ))
-        }
+        "/api/maintain" => tasks_api::maintain(svc, req),
         "/api/tasks" => tasks_api::list(svc),
         "/api/tasks/start" => tasks_api::start(svc, req),
         "/api/reclaim/now" => tasks_api::delete_now(svc, req),
@@ -510,52 +228,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/download/check" => files_api::download_check(svc, req),
         "/api/download" => files_api::download(svc, req),
         "/api/upload" => files_api::upload(svc, req),
-        "/api/mkdir" => {
-            need_post(req)?;
-            let (dir, name) = parent_of(&svc.fs, &ctx, param(req, "path")?).map_err(fs_err)?;
-            svc.fs
-                .mkdir(&ctx, dir, &name, 0o755, 0o022)
-                .map_err(fs_err)?;
-            Ok(ok())
-        }
-        "/api/delete" => {
-            need_post(req)?;
-            let path = param(req, "path")?;
-            if path.trim_matches('/').is_empty() {
-                return Err(bad("不能删除根目录"));
-            }
-            let (dir, name) = parent_of(&svc.fs, &ctx, path).map_err(fs_err)?;
-            let attr = svc.fs.lookup(&ctx, dir, &name).map_err(fs_err)?;
-            if attr.kind == Kind::Dir {
-                if !flag(req, "recursive")? {
-                    svc.fs.rmdir(&ctx, dir, &name).map_err(fs_err)?;
-                } else {
-                    remove_tree(&svc.fs, &ctx, dir, &name, attr.ino).map_err(fs_err)?;
-                }
-            } else {
-                svc.fs.unlink(&ctx, dir, &name).map_err(fs_err)?;
-            }
-            Ok(ok())
-        }
-        "/api/rename" => {
-            need_post(req)?;
-            let (sd, sn) = parent_of(&svc.fs, &ctx, param(req, "from")?).map_err(fs_err)?;
-            let (dd, dn) = parent_of(&svc.fs, &ctx, param(req, "to")?).map_err(fs_err)?;
-            svc.fs
-                .rename(
-                    &ctx,
-                    sd,
-                    &sn,
-                    dd,
-                    &dn,
-                    filestore_core::naming::RenameFlags {
-                        no_replace: true,
-                        exchange: false,
-                    },
-                )
-                .map_err(fs_err)?;
-            Ok(ok())
-        }
+        "/api/mkdir" => files_api::mkdir(svc, req),
+        "/api/delete" => files_api::delete(svc, req),
+        "/api/rename" => files_api::rename(svc, req),
         "/api/metadata/check" => admin_api::metadata_check(svc, req),
         "/api/metadata/backup" => admin_api::metadata_backup(svc, req),
         "/api/metadata/snapshots" => snapshot_api::snapshots(svc, req),

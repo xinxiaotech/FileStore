@@ -177,3 +177,8 @@ pub(crate) fn status(svc: &Services) -> Response {
         ]),
     )
 }
+
+/// `GET /api/events`：留着的后台事件。
+pub(crate) fn events(svc: &Services) -> Response {
+    Response::json(200, events_json(&svc.events))
+}

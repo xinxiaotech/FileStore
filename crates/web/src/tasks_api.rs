@@ -280,3 +280,14 @@ pub(crate) fn list(svc: &Services) -> R {
         ]),
     ))
 }
+
+/// `POST /api/maintain`：做一次维护，做完才回答。
+pub(crate) fn maintain(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    let kind = parse_kind(req)?;
+    let msg = run_blocking(svc, kind)?;
+    Ok(Response::json(
+        200,
+        json::object(&[("message", json::string(&msg))]),
+    ))
+}

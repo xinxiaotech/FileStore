@@ -948,3 +948,58 @@ pub(crate) fn remove_tree(
     }
     fs.rmdir(ctx, dir, name)
 }
+
+/// `POST /api/mkdir`：新建目录。
+pub(crate) fn mkdir(svc: &Services, req: &Request) -> R {
+    let ctx = svc.fs.admin_ctx();
+    need_post(req)?;
+    let (dir, name) = parent_of(&svc.fs, &ctx, param(req, "path")?).map_err(fs_err)?;
+    svc.fs
+        .mkdir(&ctx, dir, &name, 0o755, 0o022)
+        .map_err(fs_err)?;
+    Ok(ok())
+}
+
+/// `POST /api/delete`：删除文件或目录；非空的目录要带 `recursive=1`。
+pub(crate) fn delete(svc: &Services, req: &Request) -> R {
+    let ctx = svc.fs.admin_ctx();
+    need_post(req)?;
+    let path = param(req, "path")?;
+    if path.trim_matches('/').is_empty() {
+        return Err(bad("不能删除根目录"));
+    }
+    let (dir, name) = parent_of(&svc.fs, &ctx, path).map_err(fs_err)?;
+    let attr = svc.fs.lookup(&ctx, dir, &name).map_err(fs_err)?;
+    if attr.kind == Kind::Dir {
+        if !flag(req, "recursive")? {
+            svc.fs.rmdir(&ctx, dir, &name).map_err(fs_err)?;
+        } else {
+            remove_tree(&svc.fs, &ctx, dir, &name, attr.ino).map_err(fs_err)?;
+        }
+    } else {
+        svc.fs.unlink(&ctx, dir, &name).map_err(fs_err)?;
+    }
+    Ok(ok())
+}
+
+/// `POST /api/rename`：改名或移动，不覆盖已有的。
+pub(crate) fn rename(svc: &Services, req: &Request) -> R {
+    let ctx = svc.fs.admin_ctx();
+    need_post(req)?;
+    let (sd, sn) = parent_of(&svc.fs, &ctx, param(req, "from")?).map_err(fs_err)?;
+    let (dd, dn) = parent_of(&svc.fs, &ctx, param(req, "to")?).map_err(fs_err)?;
+    svc.fs
+        .rename(
+            &ctx,
+            sd,
+            &sn,
+            dd,
+            &dn,
+            filestore_core::naming::RenameFlags {
+                no_replace: true,
+                exchange: false,
+            },
+        )
+        .map_err(fs_err)?;
+    Ok(ok())
+}
