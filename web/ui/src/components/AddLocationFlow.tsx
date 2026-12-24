@@ -91,8 +91,8 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
       return
     }
     const source = nameSource(d.settings, config)
-    // 外部驱动的目录可以还没有（由驱动建），只有本地目录先看一眼。
-    if (driver === DIR_DRIVER) {
+    // 外部驱动的目录可以还没有（由驱动建），只有内置的先看一眼。
+    if (d.builtin) {
       setBusy(true)
       setError(undefined)
       try {

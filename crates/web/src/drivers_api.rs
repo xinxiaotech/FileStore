@@ -63,18 +63,41 @@ fn title(driver: &str) -> &'static str {
     }
 }
 
-/// 内置的本地目录驱动要填的：没有说明文件，写在这里。
-fn directory() -> Setting {
-    Setting {
-        key: "path".into(),
-        label: "目录".into(),
-        kind: Kind::Path,
+/// 内置驱动要填的：没有说明文件，写在这里。
+fn settings(driver: &str) -> Vec<Setting> {
+    let optional = |key: &str, label: &str, kind, help: &str| Setting {
+        key: key.into(),
+        label: label.into(),
+        kind,
         choices: Vec::new(),
-        required: true,
+        required: false,
         default: None,
-        help: String::new(),
+        help: help.into(),
         test_subdir: false,
+    };
+    let mut out = vec![Setting {
+        required: true,
+        ..optional("path", "目录", Kind::Path, "")
+    }];
+    if driver == "local-segments" {
+        out.push(optional(
+            "max_object_size",
+            "object 大小的上限（字节）",
+            Kind::Number,
+            "一个 object 最大能有多少。不填是 1 GiB，一般不用改",
+        ));
+        out.push(Setting {
+            choices: vec!["yes".into()],
+            ..optional(
+                "allow_fuse",
+                "目录经 FUSE 挂载也用",
+                Kind::Choice,
+                "经 FUSE 挂载的目录可能是网盘，每次接着写都可能把整个大文件重新上传，所以一般拒绝。\
+                 确定它是这台机器上的盘（例如 ntfs-3g 挂载的 NTFS）时才选 yes",
+            )
+        });
     }
+    out
 }
 
 fn external_json(d: &Installed, used_by: String) -> String {
@@ -147,7 +170,10 @@ pub(crate) fn list(svc: &Services) -> R {
                 ("title", json::string(title(&i.name))),
                 ("description", json::string(&i.description)),
                 ("state", json::string("enabled")),
-                ("settings", json::array(vec![setting_json(&directory())])),
+                (
+                    "settings",
+                    json::array(settings(&i.name).iter().map(setting_json).collect()),
+                ),
                 ("used_by", used_by(&i.name)),
             ])
         })
@@ -243,4 +269,24 @@ pub(crate) fn disable(svc: &Services, req: &Request) -> R {
     svc.drivers.disable(id).map_err(|e| (409, e))?;
     svc.events.push(format!("停用了驱动 {id}"));
     Ok(ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 表单里的配置项都是驱动认得的。
+    #[test]
+    fn the_form_lists_settings_the_driver_knows() {
+        for d in builtin_drivers() {
+            let name = d.info().name;
+            let form = settings(&name);
+            for s in &form {
+                let known = d.settings().iter().any(|(key, _)| *key == s.key);
+                assert!(known, "{name}：{}", s.key);
+            }
+            // 段文件驱动的全都在。
+            assert!(name != "local-segments" || form.len() == d.settings().len());
+        }
+    }
 }

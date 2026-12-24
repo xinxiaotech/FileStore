@@ -323,7 +323,7 @@ export function AddLocationDialog(p: {
   const config = { ...defaultConfig(d?.settings ?? []), ...filled[driver] }
   const set = (key: string, v: string) => {
     setFilled({ ...filled, [driver]: { ...config, [key]: v } })
-    if (d?.builtin) p.onDir?.(v)
+    if (d?.builtin && key === 'path') p.onDir?.(v)
   }
   return (
     <Dialog

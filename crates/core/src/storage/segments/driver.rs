@@ -74,7 +74,7 @@ fn refuse_fuse(fuse: bool, allow: bool) -> Result<(), String> {
     Err(
         "目录是经 FUSE 挂载的，可能是网盘：那里每次接着写都可能把整个段文件（约 1 GiB）重新上传，\
          不能用这个驱动；请用 local-dir。确定它是这台机器上的盘（例如 ntfs-3g 挂载的 NTFS），\
-         加上 -c allow_fuse=yes"
+         加上配置项 allow_fuse=yes"
             .into(),
     )
 }

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::create_fs;
+use common::{X, create_fs, http, serve};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -155,6 +155,38 @@ fn damage_in_a_segment_is_found_and_repaired_from_the_other_copy() {
     for n in 0..9 {
         assert_eq!(cat(&db, &format!("/{n}")), noise(n, size(n)), "{n}");
     }
+}
+
+/// 网页上添加时，表单里有它的全部配置项，填了的有用。
+#[test]
+fn the_web_form_offers_every_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let (_server, addr) = serve(&db, &[]);
+    let (_, list) = http(&addr, "GET", "/api/drivers", &[], b"");
+    let list = String::from_utf8(list).unwrap();
+    let ours = &list[list.find("\"name\":\"local-segments\"").unwrap()..];
+    for key in ["path", "max_object_size", "allow_fuse"] {
+        assert!(
+            ours.contains(&format!("\"key\":\"{key}\"")),
+            "{key}：{ours}"
+        );
+    }
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    let add = |name: &str, more: &str| {
+        let body = format!("config=path={}%0A{more}", disk.display());
+        let target = format!("/api/location/add?name={name}&driver=local-segments&encrypt=0");
+        let (code, said) = http(&addr, "POST", &target, &[X, form], body.as_bytes());
+        (code, String::from_utf8(said).unwrap())
+    };
+    let (code, said) = add("d1", "allow_fuse=maybe");
+    assert!(code == 400 && said.contains("yes 或 no"), "{code} {said}");
+    let (code, said) = add("d1", "allow_fuse=yes%0Amax_object_size=16777216");
+    assert_eq!(code, 200, "{said}");
+    let shown = ok(&db, &["location", "show", "d1"]);
+    assert!(shown.contains("max_object_size=16777216"), "{shown}");
 }
 
 #[test]
