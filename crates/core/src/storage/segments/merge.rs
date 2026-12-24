@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::root::{SEGMENT_TEMP, classify, temp_name};
-use super::super::{MergeBlocked, MergeStep, MergeUrgency, StorageError};
+use super::super::{MergeBlocked, MergeSpace, MergeStep, MergeUrgency, StorageError};
 use super::files::{SegmentFile, read_exact, write_all};
 use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
@@ -35,6 +35,8 @@ pub struct Merging {
     tmp: String,
     file: Arc<dyn SegmentFile>,
     end: u64,
+    /// 到这里为止落过盘。
+    synced: u64,
     /// 抄过去的在新文件里的样子，和 object 原来在哪里。
     copied: Vec<(Entry, Option<Place>)>,
 }
@@ -57,7 +59,7 @@ fn qualifies(
     how: MergeUrgency,
     needs: &Needs,
 ) -> bool {
-    if s.kept.is_some() {
+    if s.kept.is_some() || !within(how, s.id.number) {
         return false;
     }
     let dead = index.dead(s, needs);
@@ -65,12 +67,28 @@ fn qualifies(
         MergeUrgency::Routine => (2, tuning.segment / 8),
         MergeUrgency::LowSpace => (10, tuning.segment / 64),
         // 不管占多少，只要还有删掉了的内容。
-        MergeUrgency::All if index.dead_content(s) > 0 => return true,
-        MergeUrgency::All => (2, tuning.segment / 8),
+        MergeUrgency::All | MergeUrgency::Before(_) if index.dead_content(s) > 0 => return true,
+        MergeUrgency::All | MergeUrgency::Before(_) => (2, tuning.segment / 8),
     };
     // 正在写的太小就不动它：很快又要换一个。
     dead > 0 && dead.saturating_mul(share) >= s.len && (!s.active || s.len >= least)
 }
+
+/// 这个编号的段文件该不该管。
+fn within(how: MergeUrgency, number: u64) -> bool {
+    match how {
+        MergeUrgency::Before(point) => number < point,
+        _ => true,
+    }
+}
+
+/// 要求把删掉了的内容全部去掉。
+fn thorough(how: MergeUrgency) -> bool {
+    matches!(how, MergeUrgency::All | MergeUrgency::Before(_))
+}
+
+/// 合并时每抄这么多落一次盘。
+const SYNC_EVERY: u64 = 32 << 20;
 
 /// 没写满就停用的小段文件攒到这么多个就合在一起。
 const FEW: usize = 4;
@@ -118,17 +136,41 @@ impl Engine {
         out.done = out.blocked.is_none() && merging.is_none() && !self.more(how);
         if out.done || out.remaining == 0 {
             // 可做的都做完了，还有的是不能动的。
-            let s = self.lock();
-            let kept = s.index.segments.values();
-            let mut kept = kept.filter(|s| s.kept.is_some() && s.objects > s.live);
-            if let (None, Some(s)) = (&out.blocked, kept.next()) {
-                let why = s.kept.as_deref().unwrap_or_default();
-                out.blocked = Some(MergeBlocked::Unreadable(format!("段文件 {} {why}", s.name)));
+            if let (None, Some(why)) = (&out.blocked, self.kept_back(how)) {
+                out.blocked = Some(MergeBlocked::Unreadable(why));
             }
         }
         match tidied {
             Err(e) if out.copied == 0 => Err(e),
             _ => Ok(out),
+        }
+    }
+
+    /// 有删掉了的内容、却不能合并的一个段文件，和原因。要求全部去掉时，不知道里面有什么的都算。
+    fn kept_back(&self, how: MergeUrgency) -> Option<String> {
+        let index = &self.lock().index;
+        let part = index.segments.values().filter(|s| within(how, s.id.number));
+        let mut part = part
+            .filter(|s| s.objects > s.live || thorough(how))
+            .filter_map(|s| Some((&s.name, s.kept.as_ref()?)));
+        let whole = index.unreadable.iter().filter(|_| thorough(how));
+        let (name, why) = part
+            .next()
+            .or_else(|| whole.map(|u| (&u.name, &u.why)).next())?;
+        Some(format!("段文件 {name} {why}"))
+    }
+
+    /// 到现在为止的段文件，编号都小于它。
+    pub fn merge_point(&self) -> u64 {
+        self.lock().index.next_number
+    }
+
+    pub fn merge_space(&self) -> MergeSpace {
+        MergeSpace {
+            due: self.more(MergeUrgency::Routine),
+            gain: self.remaining(MergeUrgency::LowSpace),
+            copied: self.copied.load(Ordering::Relaxed),
+            keep_free: self.tuning.keep_free,
         }
     }
 
@@ -171,7 +213,7 @@ impl Engine {
             .iter()
             .map(|slot| index.segments[slot].count)
             .sum::<usize>();
-        if small.len() >= FEW && fit <= self.tuning.records && how != MergeUrgency::All {
+        if small.len() >= FEW && fit <= self.tuning.records && !thorough(how) {
             out.extend(small);
         }
         out
@@ -348,6 +390,7 @@ impl Engine {
             tmp,
             file,
             end: bytes.len() as u64,
+            synced: 0,
             copied: Vec::new(),
         })
     }
@@ -402,7 +445,13 @@ impl Engine {
             }
             m.end += new.size();
             *copied += new.size();
+            self.copied.store(m.end, Ordering::Relaxed);
             m.copied.push((new, old));
+            // 不攒到最后才落盘：那一下要写一个段文件那么多，期间别的读写都要等。
+            if m.end - m.synced >= SYNC_EVERY {
+                (out.finish().and_then(|()| m.file.sync())).map_err(Stopped::Output)?;
+                m.synced = m.end;
+            }
         }
         out.finish().map_err(Stopped::Output)?;
         Ok(m.next == m.items.len())
@@ -510,13 +559,16 @@ impl Engine {
         }
         // Windows 上打开着的删不干净。
         drop(m.reading);
-        Ok(self.tidy()?.saturating_sub(m.end))
+        let freed = self.tidy();
+        self.copied.store(0, Ordering::Relaxed);
+        Ok(freed?.saturating_sub(m.end))
     }
 
     fn discard(&self, m: Merging) {
         self.release(&m.inputs);
         drop(m.file);
         let _ = self.files.remove(&m.tmp);
+        self.copied.store(0, Ordering::Relaxed);
     }
 
     fn release(&self, inputs: &[u32]) {

@@ -250,6 +250,7 @@ impl Root {
             free: Some(free),
             filesystem: sys::filesystem_of(&self.path),
             reclaimable: None,
+            merge: None,
         })
     }
 

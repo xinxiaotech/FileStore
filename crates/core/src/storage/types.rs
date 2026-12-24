@@ -65,6 +65,21 @@ pub struct Stat {
     /// object 已经删掉、还没有腾出来的字节数，不算在可用空间里；要合并才腾得出来（见
     /// [`super::ObjectStore::merge_step`]）。删掉就腾出来的驱动不给。
     pub reclaimable: Option<u64>,
+    /// 合并要知道的；删掉就腾出来的驱动不给。
+    pub merge: Option<MergeSpace>,
+}
+
+/// 要靠合并腾出空间的存储位置，和空间有关的几个数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MergeSpace {
+    /// 有平时就该合并的（见 [`MergeUrgency::Routine`]）。
+    pub due: bool,
+    /// 照 [`MergeUrgency::LowSpace`] 合并能腾出多少字节。
+    pub gain: u64,
+    /// 正在合并的这一次已经抄了多少字节：做完、旧的删掉之后还回来。可用空间里已经少了这么多。
+    pub copied: u64,
+    /// 可用空间要留这么多给合并用，不然删掉多少都腾不出来：到这里就不再接收新数据。
+    pub keep_free: u64,
 }
 
 /// 合并到什么程度。
@@ -76,6 +91,9 @@ pub enum MergeUrgency {
     LowSpace,
     /// 只要还有删掉了的内容就合并，不管占多少：启用加密之后去掉没有加密的旧内容。
     All,
+    /// 同上，但只管 [`super::ObjectStore::merge_point`] 在这之前写下的：做的期间又删掉的不管，不然一边有人
+    /// 删，一边就一直做不完。
+    Before(u64),
 }
 
 /// 做了一步合并。

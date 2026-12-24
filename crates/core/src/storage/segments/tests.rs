@@ -268,6 +268,125 @@ fn how_much_is_unused_decides_what_is_merged() {
     in_order(&left);
 }
 
+/// 只管到某一处为止写下的：一边合并一边还有人写、有人删，也做得完。
+#[test]
+fn a_merge_up_to_a_point_ends_while_others_keep_deleting() {
+    let sim = Sim::new(3);
+    let e = open(&sim);
+    fill(&e, 0..60);
+    (0..60)
+        .step_by(2)
+        .for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+    let old: Vec<Vec<u8>> = (0..60)
+        .step_by(2)
+        .map(content)
+        .filter(|c| c.len() > 100)
+        .collect();
+    let how = MergeUrgency::Before(e.merge_point());
+    let mut next = 1000;
+    let mut steps = 0;
+    loop {
+        let s = e.merge_step(1500, how).unwrap();
+        assert_eq!(s.blocked, None);
+        if s.done {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 200, "停不下来");
+        // 每一步都又写、又删，还删掉刚抄过去的。
+        fill(&e, next..next + 4);
+        e.delete(oid(next)).unwrap();
+        next += 4;
+        if steps % 5 == 0 {
+            let _ = e.delete(oid(1 + 2 * (steps as u64 / 5)));
+        }
+    }
+    for name in sim.segments() {
+        let file = sim.read(&name);
+        for c in &old {
+            assert!(
+                !file.windows(c.len()).any(|w| w == c),
+                "{name} 里还有删掉了的内容"
+            );
+        }
+    }
+    // 之后删的不管，全部合并时才去掉。
+    assert!(e.reclaimable() > 0);
+}
+
+/// 不合并了：做到一半的扔掉，它占的地方还回来，一个 object 也不少。
+#[test]
+fn an_abandoned_merge_leaves_everything_as_it_was() {
+    let sim = Sim::new(4);
+    let e = open(&sim);
+    fill(&e, 0..60);
+    (0..60)
+        .filter(|n| n % 3 == 0)
+        .for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+    e.flush().unwrap();
+    let (before, waiting) = (sim_used(&sim), e.reclaimable());
+    let s = e.merge_step(1, MergeUrgency::All).unwrap();
+    assert!(!s.done && e.merge_space().copied > 0 && sim_used(&sim) > before);
+    e.stop_merging();
+    assert_eq!((sim_used(&sim), e.reclaimable()), (before, waiting));
+    assert_eq!(e.merge_space().copied, 0);
+    assert_there(&e, (0..60).filter(|n| n % 3 != 0));
+    assert!(merge_all(&e, MergeUrgency::All).done);
+    assert_there(&e, (0..60).filter(|n| n % 3 != 0));
+}
+
+/// 写到放不下为止，再删掉一些：不管删的是哪些，总有地方合并，之后又写得进去。
+#[test]
+fn a_full_disk_can_always_be_merged_and_written_again() {
+    for seed in 0..12 {
+        let sim = Sim::new(seed);
+        let total = 70 << 20;
+        sim.capacity(Some(total));
+        let mut r = Random(seed);
+        let e = Engine::open(sim.files(), LOCATION, Tuning::for_disk(total), true).unwrap();
+        let size = [3_000, 90_000, 700_000, 5 << 20][seed as usize % 4];
+        let data = |n: u64| vec![n as u8; size / 2 + (n as usize * 7919) % (size / 2)];
+        let mut n = 0;
+        while e.put(oid(n), &data(n)).is_ok() {
+            n += 1;
+        }
+        assert!(
+            sim_used(&sim) > total * 8 / 10,
+            "{} 就说满了",
+            sim_used(&sim)
+        );
+        let some = 20 + r.below(60);
+        let gone: BTreeSet<u64> = (0..n).filter(|_| r.chance(some)).collect();
+        let bytes: usize = gone.iter().map(|n| data(*n).len()).sum();
+        gone.iter().for_each(|n| assert!(e.delete(oid(*n)).is_ok()));
+        e.flush().unwrap();
+        for _ in 0..1000 {
+            let s = e.merge_step(1 << 20, MergeUrgency::LowSpace).unwrap();
+            assert_eq!(s.blocked, None, "{seed}");
+            if s.done {
+                break;
+            }
+        }
+        let mut again = 0;
+        for k in n.. {
+            match e.put(oid(k), &data(k)) {
+                Ok(()) => again += data(k).len(),
+                Err(e) => {
+                    assert_eq!(e, StorageError::NoSpace);
+                    break;
+                }
+            }
+        }
+        assert!(
+            again * 10 > bytes * 7,
+            "{seed}：删了 {bytes}，又写进 {again}"
+        );
+        for k in (0..n).filter(|k| !gone.contains(k)) {
+            assert_eq!(e.get(oid(k), false).unwrap(), data(k));
+        }
+    }
+}
+
 #[test]
 fn small_segments_are_put_together() {
     let mut sim = Sim::new(1);

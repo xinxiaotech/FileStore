@@ -329,10 +329,13 @@ impl Engine {
             return Err(untouched(io::Error::other("没有要写的")));
         }
         // 先看放不放得下：写到一半才满，这个段文件就不能接着写了。
-        if !batch.puts.is_empty()
-            && self.files.free().map_err(untouched)? < bytes + self.tuning.margin
-        {
-            return Err(untouched(io::ErrorKind::StorageFull.into()));
+        if !batch.puts.is_empty() {
+            // 正在合并的已经用掉了留给它的一部分，不能再算一遍。
+            let left = self.copied.load(Ordering::Relaxed);
+            let left = self.tuning.keep_free.saturating_sub(left);
+            if self.files.free().map_err(untouched)? < bytes + self.tuning.margin + left {
+                return Err(untouched(io::ErrorKind::StorageFull.into()));
+            }
         }
         let count = batch.puts.len() + batch.deletes.len();
         let full = |a: &Active| {

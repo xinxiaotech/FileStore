@@ -85,8 +85,7 @@ impl Driver for SegmentDriver {
             name: Layout::Segments.driver().into(),
             description:
                 "把 object 都接着写进本地目录下的少数几个大文件（段文件）：适合机械硬盘上的\
-                 大量小文件和 exFAT 盘。坏一个文件丢得更多；删除之后要合并才腾出空间，现在还不会\
-                 自动合并，只有整个用不着的段文件会删掉"
+                 大量小文件和 exFAT 盘。坏一个文件丢得更多；删掉的内容要等后台合并之后才腾出空间"
                     .into(),
             default_limits: default_limits(),
             capabilities: Capabilities::default(),
@@ -125,7 +124,10 @@ impl Driver for SegmentDriver {
 
     fn open(&self, config: &Config) -> Result<Box<dyn ObjectStore>, StorageError> {
         let p = parse(config).map_err(StorageError::NeedsAttention)?;
-        let store = SegmentStore::open(p.path, p.limits, Tuning::default())?;
+        // 查不到时按大盘。
+        let tuning =
+            sys::space(&p.path).map_or_else(|_| Tuning::default(), |s| Tuning::for_disk(s.0));
+        let store = SegmentStore::open(p.path, p.limits, tuning)?;
         Ok(Box::new(store))
     }
 }
@@ -323,14 +325,40 @@ impl ObjectStore for SegmentStore {
     fn stat(&self) -> Result<Stat, StorageError> {
         self.shared.open()?;
         let engine = self.shared.engine.lock().unwrap().clone();
+        // 先看驱动的再看盘上的：期间刚合并完时，说的可用空间下次查询之前偏多。反过来会偏少，像是忽然没有
+        // 空间了；真的放不放得下，写的时候还要看。
+        let (reclaimable, merge) = match engine {
+            Some(e) => (Some(e.reclaimable()), Some(e.merge_space())),
+            None => (None, None),
+        };
         Ok(Stat {
-            reclaimable: engine.map(|e| e.reclaimable()),
+            reclaimable,
+            merge,
             ..self.shared.root.stat()?
         })
     }
 
     fn merge_step(&self, most: u64, how: MergeUrgency) -> Result<MergeStep, StorageError> {
         self.writing()?.merge_step(most, how)
+    }
+
+    fn merges(&self) -> bool {
+        true
+    }
+
+    fn merge_point(&self) -> Result<u64, StorageError> {
+        Ok(self.engine()?.merge_point())
+    }
+
+    fn abandon_merge(&self) {
+        // 目录里现在是别的盘时什么也不动，重新接入时再清理。
+        if let Ok(e) = self.writing() {
+            e.stop_merging();
+        }
+    }
+
+    fn settle_deletes(&self) -> Result<(), StorageError> {
+        self.writing()?.flush().map(drop)
     }
 
     fn limits(&self) -> Limits {

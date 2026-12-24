@@ -18,7 +18,7 @@ mod simulated;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,9 @@ pub struct Tuning {
     pub spare: u64,
     /// 写之前至少要剩这么多，合并另外也留这么多。
     pub margin: u64,
+    /// 新写的 object 再留下这么多，给合并用：合并要先抄一份才能删旧的，没有地方抄的话，删掉多少都腾不
+    /// 出来。
+    pub keep_free: u64,
     /// 没有新的写入时，删除记录最多等多久落盘。
     pub delete_delay: Duration,
 }
@@ -60,7 +63,25 @@ impl Default for Tuning {
             batch: 16 * MIB,
             spare: 8 * MIB,
             margin: MIB,
+            keep_free: 0,
             delete_delay: Duration::from_secs(5),
+        }
+    }
+}
+
+impl Tuning {
+    /// 总空间是 `total` 的盘：段文件不超过它的六十四分之一，留给合并的地方因此也不多。
+    pub fn for_disk(total: u64) -> Self {
+        let base = Self::default();
+        let segment = (total / 64).clamp(1 << 20, base.segment);
+        // 快没有空间时用不着的占到一成才合并，所以最多抄九成，另加一条目录。最小的记录连内容约 128 字节。
+        let records = (segment / 128).min(base.records as u64) as usize;
+        Self {
+            segment,
+            batch: base.batch.min(segment),
+            spare: base.spare.min(segment / 4),
+            keep_free: segment / 10 * 9 + format::Directory::len_of(records) + base.margin,
+            ..base
         }
     }
 }
@@ -104,6 +125,8 @@ struct Engine {
     dropped: Mutex<Option<Dropped>>,
     /// `spare` 不在，有空间了再建。
     spare_missing: AtomicBool,
+    /// 正在做的合并已经写了多少：做完、旧的删掉之后还回来。
+    copied: AtomicU64,
 }
 
 fn spare() -> String {
@@ -135,6 +158,7 @@ impl Engine {
             changed: Condvar::new(),
             merging: Mutex::new(None),
             dropped: Mutex::new(None),
+            copied: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             spare_missing: AtomicBool::new(has_spare.ok() != Some(tuning.spare)),
             files,

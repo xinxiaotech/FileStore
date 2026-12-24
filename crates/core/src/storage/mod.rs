@@ -79,8 +79,8 @@ pub fn read_only(
 }
 
 pub use types::{
-    Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeStep, MergeUrgency,
-    ObjectId, Stat,
+    Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeSpace, MergeStep,
+    MergeUrgency, ObjectId, Stat,
 };
 
 /// 驱动（类型）：一种存储实现，无状态。
@@ -143,6 +143,30 @@ pub trait ObjectStore: Send + Sync {
     /// 下次接着做。删掉就腾出空间的驱动返回“不支持”。
     fn merge_step(&self, _max: u64, _how: MergeUrgency) -> Result<MergeStep, StorageError> {
         Err(StorageError::Unsupported)
+    }
+
+    /// 删掉的 object 还占着空间，要合并才腾得出来。为假的驱动不用管下面几个和合并有关的。
+    fn merges(&self) -> bool {
+        false
+    }
+
+    /// 到现在为止写下的，给 [`MergeUrgency::Before`] 用。
+    fn merge_point(&self) -> Result<u64, StorageError> {
+        Err(StorageError::Unsupported)
+    }
+
+    /// 不接着合并了：扔掉做到一半的，它占着的空间还回来。没有在合并时什么也不做。
+    fn abandon_merge(&self) {}
+
+    /// 返回时，之前删掉的都记在盘上了：进程被强行结束、断电之后也不会又出现。不成时返回错误，之后可以
+    /// 再来。删掉时就记下了的驱动什么也不用做。
+    fn settle_deletes(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// 做完了多少次读写删，和正在做的有几个：合并靠它看出别处在用这个存储位置，让着它。
+    fn activity(&self) -> (u64, usize) {
+        (0, 0)
     }
 
     /// 总空间和可用空间，按需查询。
