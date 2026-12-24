@@ -313,6 +313,8 @@ fn an_encrypted_location_never_holds_the_content() {
 fn files_of(dir: &Path) -> Vec<Vec<u8>> {
     files(dir)
         .iter()
+        // 锁着的文件在 Windows 上读不了；它是空的。
+        .filter(|f| !f.ends_with(".lock"))
         .map(|f| std::fs::read(f).unwrap())
         .collect()
 }

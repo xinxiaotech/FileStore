@@ -124,6 +124,9 @@ fn timing() -> Timing {
     }
 }
 
+/// 不测总时间上限的，把上限放宽到这么多：有的机器上驱动里的每次 `sleep` 都长出一截。
+const ENOUGH: Duration = Duration::from_secs(60);
+
 /// 装上一个驱动，还没有启用。
 fn rig(id: &str, manifest: &str, program: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
@@ -468,7 +471,8 @@ fn an_error_that_makes_no_sense_is_only_a_temporary_failure() {
 #[test]
 fn a_call_that_reports_progress_is_waited_for_and_a_slow_one_does_not_hold_up_others() {
     let Some(python) = python() else { return };
-    let r = naughty(python);
+    let mut r = naughty(python);
+    r.registry.timing.total = ENOUGH;
     // 一共 3.5 秒，超过“没有回应”的 2.5 秒。
     r.ready("late").put(oid(1), b"x").unwrap();
 
@@ -503,7 +507,8 @@ fn a_driver_that_does_one_thing_at_a_time_is_neither_killed_nor_taken_for_lost()
     assert_eq!(r.started(), 1);
 
     // 写着一个要 3.5 秒的，后面还排着别的：等不到标记（最多等 1 秒）不算访问不到，轮到时先读标记。
-    let r = naughty_doing(python, 1);
+    let mut r = naughty_doing(python, 1);
+    r.registry.timing.total = ENOUGH;
     let s = Arc::new(r.ready("late"));
     let m = ManagedStore::new(ID, s.clone(), Default::default());
     let before = r.asked();
