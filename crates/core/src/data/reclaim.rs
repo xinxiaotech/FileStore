@@ -1,13 +1,14 @@
 //! 回收：删掉到期的、不再用的文件。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
 
 use super::rows::to16;
 use super::{DataError, DataLayer, copies, ts};
 use crate::keys::{KeyId, key_at};
-use crate::storage::{LocationId, ObjectId, StorageError};
+use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 
 impl DataLayer {
     /// 待删除表里的记录数：到期和没到期的都算。
@@ -78,7 +79,7 @@ impl DataLayer {
         let mut report = ReclaimReport::default();
         self.notice_online();
         // 删掉了、驱动还没有说都记在盘上了的。
-        let mut deleted: Vec<(ObjectId, LocationId, KeyId)> = Vec::new();
+        let mut deleted: Vec<Deleted> = Vec::new();
         let total = due.len();
         for (done, (oid, loc, data_key)) in due.into_iter().enumerate() {
             if !progress(done, total) {
@@ -132,9 +133,13 @@ impl DataLayer {
                 Ok(()) | Err(StorageError::NotFound) => {}
                 Err(_) => continue,
             }
-            deleted.push((oid, loc, data_key));
+            let at_once = !store.merges();
+            deleted.push(Deleted {
+                file: (oid, loc, data_key),
+                by: store,
+            });
             // 删掉就算数的一个一个地去掉记录；要攒着落盘的攒一批。
-            if !store.merges() || deleted.len() >= TOGETHER {
+            if at_once || deleted.len() >= TOGETHER {
                 report.removed += self.forget_deleted(&mut deleted)?;
             }
         }
@@ -144,21 +149,23 @@ impl DataLayer {
 
     /// 去掉删好了的待删除记录，返回几条。先要驱动保证它们不会又出现：进程这时被强行结束的话，没有记在盘上
     /// 的删除不算数，那时记录还在，下次再删。做不到的留着记录。
-    fn forget_deleted(
-        &self,
-        deleted: &mut Vec<(ObjectId, LocationId, KeyId)>,
-    ) -> Result<usize, DataError> {
-        let mut at: BTreeMap<LocationId, bool> = BTreeMap::new();
-        for (_, loc, _) in &*deleted {
-            at.entry(*loc)
-                .or_insert_with(|| self.store(*loc).is_some_and(|s| s.settle_deletes().is_ok()));
-        }
-        deleted.retain(|(_, loc, _)| at[loc]);
+    ///
+    /// 问的是删它们的那个实例，不是现在用的：中间重新接入过的话，新的实例不知道旧的有哪些没有落盘。
+    fn forget_deleted(&self, deleted: &mut Vec<Deleted>) -> Result<usize, DataError> {
+        let mut settled: Vec<(Arc<dyn ObjectStore>, bool)> = Vec::new();
+        deleted.retain(|d| {
+            if let Some((_, ok)) = settled.iter().find(|(s, _)| Arc::ptr_eq(s, &d.by)) {
+                return *ok;
+            }
+            let ok = d.by.settle_deletes().is_ok();
+            settled.push((d.by.clone(), ok));
+            ok
+        });
         let n = deleted.len();
         if n > 0 {
             self.meta.with(|c| {
                 let tx = c.transaction()?;
-                for (oid, loc, key) in &*deleted {
+                for (oid, loc, key) in deleted.iter().map(|d| &d.file) {
                     tx.execute(
                         "DELETE FROM reclaim_queue
                          WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=1",
@@ -172,6 +179,12 @@ impl DataLayer {
         deleted.clear();
         Ok(n)
     }
+}
+
+/// 删掉了的一个文件，和删它的那个实例。
+struct Deleted {
+    file: (ObjectId, LocationId, KeyId),
+    by: Arc<dyn ObjectStore>,
 }
 
 /// 要攒着落盘的删除，攒这么多个去掉一次记录。

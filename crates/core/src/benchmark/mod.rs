@@ -430,6 +430,11 @@ impl Target for LocationTarget<'_> {
             };
             if deleted { &mut gone } else { &mut left }.push(id);
         }
+        // 删除还没有都落盘的，登记留着：进程这时被强行结束的话它们会又出现。
+        self.mine += 1;
+        if self.store.settle_deletes().is_err() {
+            left.append(&mut gone);
+        }
         // 没记成的，租约到期后由回收删掉。
         if let Err(e) = self.layer.drop_scratch(self.id, &gone, &left) {
             eprintln!("测速：没能去掉临时数据的登记，过一会儿由回收清理：{e}");

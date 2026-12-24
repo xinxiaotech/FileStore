@@ -11,6 +11,7 @@
 //! 只有从 `2` 开始、全部做完、期间没有变过，才回到 `0`；中断、重启、换了盘之后从头再做一遍。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,7 +21,7 @@ use super::{DataError, DataLayer, rewrite};
 use crate::keys::{KeyId, write_key};
 use crate::placement::{DesiredState, LocationInfo};
 use crate::reserve::size_text;
-use crate::storage::{LocationId, MergeBlocked, MergeUrgency, Stat, StorageError};
+use crate::storage::{LocationId, MergeBlocked, MergeUrgency, ObjectStore, Stat, StorageError};
 
 /// 每一步最多抄多少：机械硬盘上也只要一两百毫秒，暂停、取消、下线都等得起。
 const STEP: u64 = 8 << 20;
@@ -351,6 +352,7 @@ impl DataLayer {
         let mut remaining = 0;
         let mut seen = None;
         let mut idle = 0;
+        let mut first: Option<Arc<dyn ObjectStore>> = None;
         loop {
             let kib = |b: u64| (b >> 10) as usize;
             if !progress(kib(at.freed), kib(at.freed + remaining)) {
@@ -370,6 +372,10 @@ impl DataLayer {
             let Some(store) = self.store(loc) else {
                 return Ok(Ended::Left("离线了".into()));
             };
+            // 重新接入过：没来得及落盘的删除又回来了，或者根本是另一块盘，从头再来。
+            if !Arc::ptr_eq(first.get_or_insert_with(|| store.clone()), &store) {
+                return Ok(Ended::Left("重新接入了".into()));
+            }
             let gone = |e: StorageError| match e {
                 StorageError::Unavailable | StorageError::IdentityMismatch => {
                     Ended::Left("离线了".into())

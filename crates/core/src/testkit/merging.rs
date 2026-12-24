@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use proptest::prelude::*;
 
 use super::encryption::{PLAINTEXT, World, confirm, content, files};
+use crate::benchmark;
 use crate::data::{BlobId, MergeAsk, MergeReport};
 use crate::encryption;
 use crate::keys;
@@ -16,7 +17,9 @@ use crate::placement::{
     CacheRequirement, DesiredState, Locations as _, MinCopies, Policy, ReplicaRequirementClause,
     Selector,
 };
-use crate::storage::{Config, Driver as _, ObjectId, TunedDriver, Tuning, builtin_drivers};
+use crate::storage::{
+    Config, Driver as _, LocationId, ObjectId, ObjectStore, TunedDriver, Tuning, builtin_drivers,
+};
 
 const SEGMENTS: &str = "local-segments";
 
@@ -87,6 +90,35 @@ impl World {
             })
     }
 
+    /// 拔下来又插上：旧的实例没来得及落盘的都没有了。
+    fn replug(&self, name: &str) {
+        let (dir, away) = (self.location_dir(name), self.location_dir("away"));
+        let online = || {
+            self.r()
+                .live
+                .bring_online(&self.r().layer, &self.drivers, name)
+        };
+        std::fs::rename(&dir, &away).unwrap();
+        assert!(online().is_err());
+        std::fs::rename(&away, &dir).unwrap();
+        online().unwrap();
+    }
+
+    /// 进程这时被强行结束的话盘上是什么样：没有写下去的都没有了。
+    fn as_if_killed(&self, name: &str, loc: LocationId) -> Box<dyn ObjectStore> {
+        let dir = self.location_dir(name);
+        let copy = self.location_dir("copy");
+        std::fs::create_dir_all(copy.join("segment")).unwrap();
+        std::fs::copy(dir.join(".location"), copy.join(".location")).unwrap();
+        for f in files(&dir.join("segment")) {
+            std::fs::copy(&f, copy.join("segment").join(f.file_name().unwrap())).unwrap();
+        }
+        let config = Config::new().with("path", copy.to_str().unwrap());
+        let store = TunedDriver(small()).open(&config).unwrap();
+        store.claim(loc).unwrap();
+        store
+    }
+
     fn bytes_on(&self, name: &str) -> u64 {
         let all = files(&self.location_dir(name).join("segment"));
         all.iter().map(|f| f.metadata().unwrap().len()).sum()
@@ -111,22 +143,105 @@ fn what_reclaiming_has_forgotten_stays_deleted_if_the_process_dies_then() {
     let before = objects(&w);
     all[..5].iter().for_each(|f| w.remove(f.0));
     assert_eq!(w.reclaim(), 5);
-    // 强行结束时盘上的样子：没有写下去的都没有了。
-    let dir = w.location_dir("s");
-    let copy = w.location_dir("copy");
-    std::fs::create_dir_all(copy.join("segment")).unwrap();
-    std::fs::copy(dir.join(".location"), copy.join(".location")).unwrap();
-    for f in files(&dir.join("segment")) {
-        std::fs::copy(&f, copy.join("segment").join(f.file_name().unwrap())).unwrap();
-    }
-    let config = Config::new().with("path", copy.to_str().unwrap());
-    let store = TunedDriver(small()).open(&config).unwrap();
-    store.claim(loc).unwrap();
+    let store = w.as_if_killed("s", loc);
     let left = objects(&w);
     assert_eq!((before.len(), left.len()), (20, 15));
     for id in before {
         assert_eq!(store.get(id).is_ok(), left.contains(&id), "{id}");
     }
+}
+
+/// 盘在回收中间拔下来又插上：旧的实例删掉的没有落盘，新的实例说“都落盘了”不算数。
+#[test]
+fn a_disk_replugged_during_reclaim_forgets_no_delete() {
+    let mut w = world(1);
+    w.master();
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..12).map(|i| w.write(i, 9000)).collect();
+    encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+    w.rewrite();
+    w.clock.advance(Duration::from_secs(3600));
+    let l = &w.r().layer;
+    let r = l.reclaim_with(&mut |done, _| {
+        if done == 8 {
+            w.replug("s");
+        }
+        true
+    });
+    // 换之前删掉的都留着，下次再删。
+    assert_eq!(l.pending_delete_count().unwrap(), 8, "{r:?}");
+    assert_eq!(w.reclaim(), 8);
+    w.merge_due();
+    w.assert_reads(&all);
+    assert_eq!(w.status("s").old_content, None);
+    assert!(!w.shows_plaintext("s"));
+}
+
+/// 做去掉旧内容的那一遍时盘拔下来又插上：没有落盘的删除又回来了，不能接着做完就说没有了。
+#[test]
+fn a_disk_replugged_during_the_pass_starts_it_again() {
+    for at in 1.. {
+        let mut w = world(1);
+        w.master();
+        w.add_with("s", SEGMENTS, false);
+        let mut all: Vec<_> = (0..16).map(|i| w.write(i, 9000)).collect();
+        encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+        w.rewrite();
+        for i in (0..4).rev() {
+            w.remove(all.remove(i * 4).0);
+        }
+        w.reclaim();
+        let mut n = 0;
+        let r = w.r().layer.merge_with(MergeAsk::Due, &mut |_, _| {
+            n += 1;
+            if n == at {
+                w.replug("s");
+            }
+            true
+        });
+        if n < at {
+            assert!(at > 2, "一步就做完了，没有测到");
+            break;
+        }
+        // 第一步之前换的，从头到尾都是新的。
+        if at > 1 {
+            assert!(r.unwrap().at[0].why.is_some());
+            assert!(w.status("s").old_content.is_some());
+        }
+        w.merge_due();
+        assert_eq!(w.status("s").old_content, None);
+        assert!(!w.shows_plaintext("s"));
+        w.assert_reads(&all);
+    }
+}
+
+/// 测速用的临时数据也一样：去掉登记时，删除都落盘了。
+#[test]
+fn what_a_speed_test_wrote_stays_deleted_if_the_process_dies_then() {
+    let mut w = world(1);
+    let loc = w.add_with("s", SEGMENTS, false);
+    // 这个段文件里有在用的，不会因为整个用不着就删掉。
+    let kept = w.write(1, 2000);
+    let opts = benchmark::Options {
+        limits: Some(benchmark::Limits {
+            probe: 4 << 10,
+            large_bytes: 8 << 10,
+            small_count: 2,
+            rounds: 1,
+            ..Default::default()
+        }),
+        now: {
+            let n = AtomicU32::new(0);
+            Arc::new(move || Duration::from_millis(200) * n.fetch_add(1, Ordering::Relaxed))
+        },
+    };
+    let r = w.r();
+    benchmark::test_location(&r.layer, &r.live, loc, &opts, &|| false, &mut |_, _| true).unwrap();
+    assert_eq!(r.layer.pending_delete_count().unwrap(), 0);
+    let store = w.as_if_killed("s", loc);
+    let held = store.stat().unwrap().reclaimable;
+    assert!(held > Some(0) && held == w.held("s"), "{held:?}");
+    w.assert_reads(&[kept]);
 }
 
 #[test]
