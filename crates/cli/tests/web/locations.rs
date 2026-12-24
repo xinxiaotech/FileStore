@@ -1344,3 +1344,181 @@ fn benchmarks_run_as_tasks_and_leave_only_a_result() {
     let (ok, out) = run(&["location", "benchmark", "d1", "--last"]);
     assert!(ok && out.contains("上次测速"), "{out}");
 }
+
+#[test]
+fn a_location_tells_what_it_holds_and_takes_a_desired_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr, _) = serve_with_a_file(dir.path());
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    let loc = String::from_utf8(loc).unwrap();
+    assert!(
+        loc.contains("\"name\":\"d1\"") && loc.contains("\"online\":true"),
+        "{loc}"
+    );
+    // 存储位置带着 ID 和占用的字节数（刚上传的 5000 字节只有这一份）。
+    assert!(
+        loc.contains("\"id\":\"")
+            && loc.contains("\"replica_bytes\":5000")
+            && loc.contains("\"only_copy_bytes\":5000")
+            && loc.contains("\"error\":null,\"error_at\":null,\"error_resolved\":false"),
+        "{loc}"
+    );
+    let (_, st) = http(&addr, "GET", "/api/status", &[], b"");
+    let st = String::from_utf8(st).unwrap();
+    assert!(
+        st.contains(&format!("\"listen\":\"{addr}\""))
+            && st.contains("\"auth\":false")
+            && st.contains("\"tile_size\":1024")
+            && st.contains("\"mount_count\":0"),
+        "{st}"
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/desired?name=d1&desired=read-only",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/desired?name=d1&desired=bogus",
+            &[X],
+            b""
+        )
+        .0,
+        400
+    );
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    assert!(
+        String::from_utf8(loc)
+            .unwrap()
+            .contains("\"desired\":\"read-only\"")
+    );
+}
+
+#[test]
+fn a_location_is_added_enabled_renamed_drained_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_one_location(dir.path());
+    // 运行中添加存储位置，立即接入；策略可以读写。
+    let disk2 = dir.path().join("disk2");
+    std::fs::create_dir(&disk2).unwrap();
+    let add_url = |name: &str, disk: &Path| {
+        let disk = disk.display();
+        format!("/api/location/add?name={name}&driver=local-dir&config=path%3D{disk}")
+    };
+    let add = add_url("d2", &disk2);
+    assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    let loc = String::from_utf8(loc).unwrap();
+    assert!(
+        loc.contains("\"name\":\"d2\"") && loc.contains("\"attached\":true"),
+        "{loc}"
+    );
+    // 添加之后是待启用，只能启用；添加时带 enable=1 的马上启用。
+    let desired = |name: &str| {
+        let (_, all) = http(&addr, "GET", "/api/locations", &[], b"");
+        let all = String::from_utf8(all).unwrap();
+        let (_, at) = all.split_once(&format!("\"name\":\"{name}\"")).unwrap();
+        let (_, d) = at.split_once("\"desired\":\"").unwrap();
+        d.split('"').next().unwrap().to_string()
+    };
+    assert_eq!(desired("d2"), "pending");
+    let set = |d: &str| {
+        let url = format!("/api/location/desired?name=d2&desired={d}");
+        http(&addr, "POST", &url, &[X], b"").0
+    };
+    assert_eq!((set("drained"), set("pending")), (409, 400));
+    // 没有这个存储位置：不论做什么都是 404。
+    for what in [
+        "desired?desired=enabled&",
+        "desired?desired=drained&",
+        "cancel-drain?",
+        "online?",
+        "remove?",
+        "tags?tags=a%3Db&",
+        "rename?new_name=x&",
+        "reserve?bytes=1&",
+        "auto-online?state=on&",
+        "benchmark?",
+        "encryption?to=off&",
+    ] {
+        let url = format!("/api/location/{what}name=nope");
+        assert_eq!(http(&addr, "POST", &url, &[X], b"").0, 404, "{what}");
+    }
+    assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
+    let disk3 = dir.path().join("disk3");
+    std::fs::create_dir(&disk3).unwrap();
+    let add = add_url("d3", &disk3) + "&enable=1";
+    let (c, out) = http(&addr, "POST", &add, &[X], b"");
+    assert_eq!(c, 200, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(desired("d3"), "enabled");
+    let remove = format!("/api/location/remove?name=d3&force=1&confirm={NO_LOSS}");
+    assert_eq!(http(&addr, "POST", &remove, &[X], b"").0, 200);
+    // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/rename?name=d2&new_name=second",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    let loc = String::from_utf8(loc).unwrap();
+    assert!(
+        loc.contains("\"name\":\"second\"") && !loc.contains("\"name\":\"d2\""),
+        "{loc}"
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/rename?name=second&new_name=d1",
+            &[X],
+            b""
+        )
+        .0,
+        409
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/rename?name=second&new_name=d2",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/add?name=d2&driver=local-dir&config=path%3Dx",
+            &[X],
+            b""
+        )
+        .0,
+        409
+    );
+    // 使用中的不能直接移除，要先排空。
+    let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
+    assert_eq!(c, 409, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(set("drained"), 200);
+    // 空的、已排空的存储位置可以直接移除。
+    let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
+    assert_eq!(c, 200, "{}", String::from_utf8_lossy(&out));
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
+}

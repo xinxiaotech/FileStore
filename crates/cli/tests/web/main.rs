@@ -6,8 +6,10 @@ mod common;
 mod files;
 mod locations;
 mod metadata;
+mod policy;
 mod service;
 mod tags_and_rules;
+mod tasks;
 
 use common::{Server, X, cli, create_fs, http, serve, web_address};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -96,4 +98,48 @@ fn files_under(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// 起一个只有一个存储位置 `d1`（目录是 `disk`）的文件系统的 `serve`，返回它和网页地址。
+fn serve_one_location(dir: &Path) -> (Server, String) {
+    let db = dir.join("fs.db");
+    let disk = dir.join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &["--tile-size", "1024"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "--enable",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    serve(&db, &[])
+}
+
+/// 同 [`serve_one_location`]，并且上传了 `/docs/中 x.bin`；另外返回它的内容。
+fn serve_with_a_file(dir: &Path) -> (Server, String, Vec<u8>) {
+    let (server, addr) = serve_one_location(dir);
+    assert_eq!(
+        http(&addr, "POST", "/api/mkdir?path=/docs", &[X], b"").0,
+        200
+    );
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/upload?path=/docs/%E4%B8%AD%20x.bin",
+            &[X],
+            &payload
+        )
+        .0,
+        200
+    );
+    (server, addr, payload)
 }

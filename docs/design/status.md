@@ -128,7 +128,7 @@
 - 测试 `the_contract_finds_out_a_driver_that_leaves_something_out`（外部驱动）在机器很忙、整套测试慢了四倍时失败过一次，单独跑 3 次都通过：它靠在写到一半的时刻结束驱动，忙的时候可能撞不上。没有修。
 - 测试 `stuck_threads_never_hold_up_the_others`（写副本的线程）在全套测试里失败过一次（10 秒没有等到正好一个闲着的线程），单独跑 40 次、和数据层的测试一起跑 10 次都通过，原因没有查。
 - **没有重现** 挂载测试 `a_foreground_mount_exits_once_nothing_is_mounted_any_more` 在机器忙时失败过一次：10 秒没有挂上，当时没有打出挂载进程的输出。推测是盘卡住：挂上之前要依次落盘 3 次，每次多等 1.5 秒，挂上就晚 4.5 秒（用替换 `fsync` 的办法量的）。时限改成了 60 秒，挂载进程提前退出或没挂上时会打出它的输出；之后在占满 CPU 的负载下连跑 100 轮整组（同时 4 份 52 轮、8 份 48 轮）都通过。
-- **未核对** 挂载测试 `auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts` 和 `letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now` 在整套测试里各偶然失败过一次（后者是常驻进程刚起来时转给它的 `mount` 失败），原因没有找到：之后没有重现，单独把这组挂载测试连跑 12 轮都通过；2026-12-22 又在两个占满 CPU 的空循环和另一组并行的编译测试下把 `crates/cli/tests/mount.rs` 整组连跑 12 轮，也都通过（每轮耗时和不加负载时差不多，约 16 秒，负载可能没有压到要紧的地方）。失败时命令行那一侧的输出本来就打在断言里，这两个测试现在还会打出常驻进程的标准错误，下次失败时能看到常驻进程那一侧。看过的一处：常驻进程启动时按本机配置自动挂载，挂的时候拿着挂载列表的锁，这时转来的挂载只是等它挂完，不会因此失败；后一个测试没有自动挂载的记录，碰不到这里。另外，网页接口的测试 `browse_upload_download_delete_and_guard_rails` 在机器很忙时失败过一次（移除刚排空的 `d2` 没有回 200），随后连跑 3 遍都通过，原因没有查。
+- **未核对** 挂载测试 `auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts` 和 `letting_go_of_an_externally_unmounted_mount_leaves_what_is_mounted_there_now` 在整套测试里各偶然失败过一次（后者是常驻进程刚起来时转给它的 `mount` 失败），原因没有找到：之后没有重现，单独把这组挂载测试连跑 12 轮都通过；2026-12-22 又在两个占满 CPU 的空循环和另一组并行的编译测试下把 `crates/cli/tests/mount.rs` 整组连跑 12 轮，也都通过（每轮耗时和不加负载时差不多，约 16 秒，负载可能没有压到要紧的地方）。失败时命令行那一侧的输出本来就打在断言里，这两个测试现在还会打出常驻进程的标准错误，下次失败时能看到常驻进程那一侧。看过的一处：常驻进程启动时按本机配置自动挂载，挂的时候拿着挂载列表的锁，这时转来的挂载只是等它挂完，不会因此失败；后一个测试没有自动挂载的记录，碰不到这里。另外，网页接口的测试里移除刚排空的 `d2`（现在在 `a_location_is_added_enabled_renamed_drained_and_removed` 里）在机器很忙时失败过一次，没有回 200，随后连跑 3 遍都通过，原因没有查。
 
 ## 待所有者决定
 

@@ -3,57 +3,9 @@
 use super::*;
 
 #[test]
-fn browse_upload_download_delete_and_guard_rails() {
+fn a_file_is_uploaded_listed_described_and_downloaded() {
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("fs.db");
-    let disk = dir.path().join("disk");
-    std::fs::create_dir(&disk).unwrap();
-    create_fs(&db, &["--tile-size", "1024"]);
-    cli(
-        &db,
-        &[
-            "location",
-            "add",
-            "--enable",
-            "d1",
-            "--driver",
-            "local-dir",
-            "-c",
-            &format!("path={}", disk.display()),
-        ],
-    );
-
-    let (_server, addr) = serve(&db, &[]);
-
-    let (c, page) = http(&addr, "GET", "/", &[], b"");
-    assert_eq!(c, 200);
-    assert!(String::from_utf8_lossy(&page).contains("FileStore"));
-
-    // 写请求没带头：拒绝；Host 不是本机：拒绝。
-    assert_eq!(http(&addr, "POST", "/api/mkdir?path=/a", &[], b"").0, 403);
-    let mut s = TcpStream::connect(&addr).unwrap();
-    s.write_all(b"GET /api/status HTTP/1.1\r\nHost: evil.example\r\n\r\n")
-        .unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
-
-    assert_eq!(
-        http(&addr, "POST", "/api/mkdir?path=/docs", &[X], b"").0,
-        200
-    );
-    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/upload?path=/docs/%E4%B8%AD%20x.bin",
-            &[X],
-            &payload
-        )
-        .0,
-        200
-    );
+    let (_server, addr, payload) = serve_with_a_file(dir.path());
     // 已存在时需要确认才覆盖。
     assert_eq!(
         http(
@@ -143,6 +95,13 @@ fn browse_upload_download_delete_and_guard_rails() {
         b"",
     );
     assert_eq!(String::from_utf8(check).unwrap(), "{\"readable\":true}");
+}
+
+#[test]
+fn a_file_is_verified_and_a_corrupt_replica_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr, _) = serve_with_a_file(dir.path());
+    let disk = dir.path().join("disk");
     // 核对这个文件：先看要读多少，开始后等它核对完，每份副本都无误。
     let verify = "/api/file/verify?path=/docs/%E4%B8%AD%20x.bin";
     let get = |method: &str, url: &str| {
@@ -224,6 +183,12 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(v.starts_with("{\"phase\":\"idle\""), "{v}");
     let tile = get("GET", "/api/file/tile?path=/docs/%E4%B8%AD%20x.bin&index=4");
     assert!(tile.contains("\"check\":null"), "{tile}");
+}
+
+#[test]
+fn an_overwrite_that_breaks_off_keeps_the_old_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr, payload) = serve_with_a_file(dir.path());
     // 覆盖上传传到一半断开：旧内容保持原样，不留下临时文件。
     {
         let mut s = TcpStream::connect(&addr).unwrap();
@@ -249,369 +214,12 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert_eq!((c, body), (200, payload.clone()));
     let (_, listing) = http(&addr, "GET", "/api/ls?path=/docs", &[], b"");
     assert!(!String::from_utf8(listing).unwrap().contains(".upload-"));
+}
 
-    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
-    let loc = String::from_utf8(loc).unwrap();
-    assert!(
-        loc.contains("\"name\":\"d1\"") && loc.contains("\"online\":true"),
-        "{loc}"
-    );
-    // 存储位置带着 ID 和占用的字节数（刚上传的 5000 字节只有这一份）。
-    assert!(
-        loc.contains("\"id\":\"")
-            && loc.contains("\"replica_bytes\":5000")
-            && loc.contains("\"only_copy_bytes\":5000")
-            && loc.contains("\"error\":null,\"error_at\":null,\"error_resolved\":false"),
-        "{loc}"
-    );
-    let (_, st) = http(&addr, "GET", "/api/status", &[], b"");
-    let st = String::from_utf8(st).unwrap();
-    assert!(
-        st.contains(&format!("\"listen\":\"{addr}\""))
-            && st.contains("\"auth\":false")
-            && st.contains("\"tile_size\":1024")
-            && st.contains("\"mount_count\":0"),
-        "{st}"
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/desired?name=d1&desired=read-only",
-            &[X],
-            b""
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/desired?name=d1&desired=bogus",
-            &[X],
-            b""
-        )
-        .0,
-        400
-    );
-    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
-    assert!(
-        String::from_utf8(loc)
-            .unwrap()
-            .contains("\"desired\":\"read-only\"")
-    );
-    // 运行中添加存储位置，立即接入；策略可以读写。
-    let disk2 = dir.path().join("disk2");
-    std::fs::create_dir(&disk2).unwrap();
-    let add_url = |name: &str, disk: &Path| {
-        let disk = disk.display();
-        format!("/api/location/add?name={name}&driver=local-dir&config=path%3D{disk}")
-    };
-    let add = add_url("d2", &disk2);
-    assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
-    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
-    let loc = String::from_utf8(loc).unwrap();
-    assert!(
-        loc.contains("\"name\":\"d2\"") && loc.contains("\"attached\":true"),
-        "{loc}"
-    );
-    // 添加之后是待启用，只能启用；添加时带 enable=1 的马上启用。
-    let desired = |name: &str| {
-        let (_, all) = http(&addr, "GET", "/api/locations", &[], b"");
-        let all = String::from_utf8(all).unwrap();
-        let (_, at) = all.split_once(&format!("\"name\":\"{name}\"")).unwrap();
-        let (_, d) = at.split_once("\"desired\":\"").unwrap();
-        d.split('"').next().unwrap().to_string()
-    };
-    assert_eq!(desired("d2"), "pending");
-    let set = |d: &str| {
-        let url = format!("/api/location/desired?name=d2&desired={d}");
-        http(&addr, "POST", &url, &[X], b"").0
-    };
-    assert_eq!((set("drained"), set("pending")), (409, 400));
-    // 没有这个存储位置：不论做什么都是 404。
-    for what in [
-        "desired?desired=enabled&",
-        "desired?desired=drained&",
-        "cancel-drain?",
-        "online?",
-        "remove?",
-        "tags?tags=a%3Db&",
-        "rename?new_name=x&",
-        "reserve?bytes=1&",
-        "auto-online?state=on&",
-        "benchmark?",
-        "encryption?to=off&",
-    ] {
-        let url = format!("/api/location/{what}name=nope");
-        assert_eq!(http(&addr, "POST", &url, &[X], b"").0, 404, "{what}");
-    }
-    assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
-    let disk3 = dir.path().join("disk3");
-    std::fs::create_dir(&disk3).unwrap();
-    let add = add_url("d3", &disk3) + "&enable=1";
-    let (c, out) = http(&addr, "POST", &add, &[X], b"");
-    assert_eq!(c, 200, "{}", String::from_utf8_lossy(&out));
-    assert_eq!(desired("d3"), "enabled");
-    let remove = format!("/api/location/remove?name=d3&force=1&confirm={NO_LOSS}");
-    assert_eq!(http(&addr, "POST", &remove, &[X], b"").0, 200);
-    // 改名：新名字立刻生效，再改回来；和别的存储位置重名时拒绝。
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/rename?name=d2&new_name=second",
-            &[X],
-            b""
-        )
-        .0,
-        200
-    );
-    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
-    let loc = String::from_utf8(loc).unwrap();
-    assert!(
-        loc.contains("\"name\":\"second\"") && !loc.contains("\"name\":\"d2\""),
-        "{loc}"
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/rename?name=second&new_name=d1",
-            &[X],
-            b""
-        )
-        .0,
-        409
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/rename?name=second&new_name=d2",
-            &[X],
-            b""
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/api/location/add?name=d2&driver=local-dir&config=path%3Dx",
-            &[X],
-            b""
-        )
-        .0,
-        409
-    );
-    // 使用中的不能直接移除。先排空再改放置设置：下面要求两份，它还在用的话，常驻进程随时会往这里
-    // 复制，而别处放不下第二份，就排不空了。
-    let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
-    assert_eq!(c, 409, "{}", String::from_utf8_lossy(&out));
-    assert_eq!(set("drained"), 200);
-    // 放置设置：先建副本要求，默认策略引用它们。
-    for body in [
-        "name=two&count=2&selector=&spread_by=",
-        "name=ssd&count=1&selector=tier%3Dssd&spread_by=",
-    ] {
-        let (c, out) = policy_change(&addr, "op=create_requirement&action=save", body);
-        assert_eq!(c, 200, "{out}");
-    }
-    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
-    let pol = String::from_utf8(pol).unwrap();
-    let (two, ssd) = (requirement_id(&pol, "two"), requirement_id(&pol, "ssd"));
-    let (c, out) = policy_change(
-        &addr,
-        "op=set_default_policy&action=save",
-        &format!("durable={two}&write=1&write_cache={ssd}&write_ttl=60"),
-    );
-    assert_eq!(c, 200, "{out}");
-    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
-    let pol = String::from_utf8(pol).unwrap();
-    assert!(
-        pol.contains(&format!(
-            "\"default_policy\":{{\"durable_requirement\":{two},\"min_copies\":null,\"read\":null,\"write\":{{\"concurrent_copies\":\"all\",\"cache\":{ssd},\"ttl\":60}}}}"
-        )) && pol.contains("\"used_by\":[\"默认策略 · 持久副本要求\"]")
-            && pol.contains("\"warnings\":[]"),
-        "{pol}"
-    );
-    let parts = format!("durable={two}&write=1&write_cache={ssd}&write_ttl=60");
-    for (extra, code) in [
-        ("&min_copies=2&count_by=disk", 200),
-        ("&min_copies=0", 400),
-        ("&min_copies=1&count_by=disk%3Da", 400),
-        ("&min_copies=x", 400),
-        ("&write_cache=&concurrent_copies=0", 400),
-        ("&write_cache=999", 400),
-    ] {
-        let body = format!("{parts}{extra}");
-        let (c, out) = policy_change(&addr, "op=set_default_policy&action=save", &body);
-        assert_eq!(c, code, "{body}：{out}");
-    }
-    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
-    let pol = String::from_utf8(pol).unwrap();
-    assert!(
-        pol.contains("\"min_copies\":{\"copies\":2,\"count_by\":\"disk\"}"),
-        "{pol}"
-    );
-    // 只预览、不保存：回应是预览和看得出的矛盾，再读还是原来的。
-    let (c, out) = policy_change(
-        &addr,
-        "op=set_default_policy&action=preview",
-        &format!("{parts}&min_copies=3"),
-    );
-    assert_eq!(c, 200, "{out}");
-    assert!(
-        out.contains("\"preview\":{\"file_count\":1,") && out.contains("写入会失败"),
-        "{out}"
-    );
-    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
-    assert!(
-        String::from_utf8(pol)
-            .unwrap()
-            .contains("\"copies\":2,\"count_by\":\"disk\"")
-    );
-    // 保存要带读出设置时的版本号：没带或过时的拒绝。
-    let (c, _) = http(
-        &addr,
-        "POST",
-        "/api/policy/change?op=set_default_policy&action=save&version=0",
-        &[X, ("Content-Type", "application/x-www-form-urlencoded")],
-        b"min_copies=1",
-    );
-    assert_eq!(c, 409);
-    // 还在用的副本要求不能删。
-    let (c, out) = policy_change(
-        &addr,
-        &format!("op=delete_requirement&action=save&id={ssd}"),
-        "",
-    );
-    assert_eq!(c, 400, "{out}");
-    assert!(out.contains("还在用"), "{out}");
-    // 空的、已排空的存储位置可以直接移除。
-    let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
-    assert_eq!(c, 200, "{}", String::from_utf8_lossy(&out));
-    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
-    assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
-    // 全部改回内置默认要明说。
-    let (c, out) = policy_change(&addr, "op=set_default_policy&action=save", "clear=1");
-    assert_eq!(c, 200, "{out}");
-    assert_eq!(
-        http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
-        200
-    );
-    // 等着做完的检查也登记成结束的任务，记下了结果；常驻进程定期做的几种任务列出安排。
-    let tasks = || String::from_utf8(http(&addr, "GET", "/api/tasks", &[], b"").1).unwrap();
-    // 常驻进程自己的调和、快照可能正在做，或者在它之后才做完：等到都做完，不管次序。
-    let mut t = tasks();
-    for _ in 0..1200 {
-        if t.starts_with("{\"running\":[],\"queued\":[],\"finished\":[") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        t = tasks();
-    }
-    assert!(
-        t.starts_with("{\"running\":[],\"queued\":[],\"finished\":[{\"id\":")
-            && t.contains(",\"task\":\"check\",\"origin\":\"manual\",")
-            && t.contains("\"scheduled\":[{\"task\":\"reconcile\",\"every\":300000,\"next_at\":")
-            && t.contains("{\"task\":\"reclaim\",\"every\":60000,")
-            && t.contains("\"last_check\":{\"at\":")
-            && t.contains("\"last_check\":{\"at\":")
-            && t.contains(",\"good\":"),
-        "{t}"
-    );
-    // 结果记进后台事件，带着时间。
-    let events = String::from_utf8(http(&addr, "GET", "/api/events", &[], b"").1).unwrap();
-    assert!(
-        events.starts_with("[{\"at\":1") && events.contains(",\"text\":\"核对 "),
-        "{events}"
-    );
-    // 整体状态里也有上次检查。
-    let status = String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
-    assert!(status.contains("\"last_check\":{\"at\":"), "{status}");
-    // 在后台执行：立刻返回编号，做完后出现在结束的任务里，带着结果。
-    assert_eq!(
-        http(&addr, "POST", "/api/tasks/start?task=nope", &[X], b"").0,
-        400
-    );
-    assert_eq!(
-        http(&addr, "POST", "/api/tasks/start?task=check", &[], b"").0,
-        403
-    );
-    // 编号不一定接着上一个：常驻进程自己发起的任务（调和、淘汰缓存、回收）也占编号。
-    let task_id = |started: &[u8]| -> u64 {
-        let s = std::str::from_utf8(started).unwrap();
-        s.strip_prefix("{\"id\":")
-            .and_then(|s| s.split(',').next())
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("{s}"))
-    };
-    let (c, started) = http(&addr, "POST", "/api/tasks/start?task=check", &[X], b"");
-    assert_eq!(c, 200);
-    let check = task_id(&started);
-    let mut done = String::new();
-    for _ in 0..1200 {
-        done = tasks();
-        if done.contains("\"running\":[]") && done.contains(&format!("\"id\":{check},")) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(
-        done.contains(&format!(
-            "\"id\":{check},\"task\":\"check\",\"origin\":\"manual\""
-        )) && done
-            .contains("\"ok\":true,\"cancelled\":false,\"interrupted\":false,\"message\":\"核对 ")
-            && done
-                .contains("\"corrupt\":0,\"missing\":0,\"unreachable\":0,\"lost_object_count\":0"),
-        "{done}"
-    );
-    let (c, started) = http(&addr, "POST", "/api/tasks/start?task=reclaim", &[X], b"");
-    assert_eq!(c, 200);
-    assert!(task_id(&started) > check, "{started:?}");
-    // 已经结束的任务取消不了。
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            &format!("/api/tasks/cancel?id={check}"),
-            &[X],
-            b""
-        )
-        .0,
-        404
-    );
-
-    // 限速按任务种类记在文件系统的设置里；只删东西的任务不能限速。暂停只对进行中的任务。
-    let post = |q: &str| http(&addr, "POST", q, &[X], b"").0;
-    assert_eq!(post("/api/tasks/limit?task=check&bytes=1000"), 200);
-    assert!(
-        tasks().contains("\"limits\":[{\"task\":\"check\",\"bytes_per_sec\":1000}]"),
-        "{}",
-        tasks()
-    );
-    assert_eq!(post("/api/tasks/limit?task=reclaim&bytes=1000"), 400);
-    assert_eq!(post("/api/tasks/limit?task=check&bytes=x"), 400);
-    assert_eq!(
-        post("/api/tasks/limit?task=check"),
-        400,
-        "不给 bytes 的拒绝"
-    );
-    assert_eq!(post("/api/tasks/limit?task=check&bytes="), 400);
-    assert!(
-        tasks().contains("\"limits\":[{\"task\":\"check\",\"bytes_per_sec\":1000}]"),
-        "拒绝的请求不改限速：{}",
-        tasks()
-    );
-    assert_eq!(post("/api/tasks/limit?task=check&bytes=0"), 200);
-    assert!(tasks().contains("\"limits\":[]"), "{}", tasks());
-    assert_eq!(post(&format!("/api/tasks/pause?id={check}&paused=1")), 404);
-    assert_eq!(post("/api/tasks/pause-all?paused=1"), 200);
-    assert_eq!(post("/api/tasks/pause-all"), 200);
+#[test]
+fn a_directory_that_is_not_empty_is_deleted_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr, _) = serve_with_a_file(dir.path());
     // 非空目录：不带 recursive 删不掉，带了才删。
     assert_eq!(
         http(&addr, "POST", "/api/delete?path=/docs", &[X], b"").0,

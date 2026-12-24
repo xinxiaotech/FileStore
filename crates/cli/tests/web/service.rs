@@ -466,3 +466,21 @@ fn the_status_does_not_give_counts_that_could_not_be_made() {
     }
     assert_eq!(of(&st, "counted_at"), "null");
 }
+
+#[test]
+fn the_page_opens_and_requests_from_elsewhere_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, addr) = serve_one_location(dir.path());
+    let (c, page) = http(&addr, "GET", "/", &[], b"");
+    assert_eq!(c, 200);
+    assert!(String::from_utf8_lossy(&page).contains("FileStore"));
+
+    // 写请求没带头：拒绝；Host 不是本机：拒绝。
+    assert_eq!(http(&addr, "POST", "/api/mkdir?path=/a", &[], b"").0, 403);
+    let mut s = TcpStream::connect(&addr).unwrap();
+    s.write_all(b"GET /api/status HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+}
