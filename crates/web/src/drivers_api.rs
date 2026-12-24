@@ -55,6 +55,14 @@ fn setting_json(s: &Setting) -> String {
     ])
 }
 
+/// 内置驱动给人看的名字。
+fn title(driver: &str) -> &'static str {
+    match driver {
+        "local-segments" => "本地目录（合成大文件）",
+        _ => "本地目录",
+    }
+}
+
 /// 内置的本地目录驱动要填的：没有说明文件，写在这里。
 fn directory() -> Setting {
     Setting {
@@ -136,7 +144,7 @@ pub(crate) fn list(svc: &Services) -> R {
             json::object(&[
                 ("name", json::string(&i.name)),
                 ("builtin", "true".into()),
-                ("title", json::string("本地目录")),
+                ("title", json::string(title(&i.name))),
                 ("description", json::string(&i.description)),
                 ("state", json::string("enabled")),
                 ("settings", json::array(vec![setting_json(&directory())])),

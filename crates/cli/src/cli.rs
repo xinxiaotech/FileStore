@@ -369,6 +369,8 @@ pub enum LocationCommand {
         /// 添加完马上启用
         #[arg(long)]
         enable: bool,
+        /// 怎么存。本机的目录用 local-dir（每个 object 一个文件）或 local-segments（都接着写进少数几个大文件，
+        /// 适合机械硬盘上的大量小文件和 exFAT 盘）；添加之后不能换。全部的见 driver list
         #[arg(long)]
         driver: String,
         /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1；有哪些见 driver list

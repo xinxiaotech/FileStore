@@ -167,6 +167,9 @@ fn list(db: &Option<PathBuf>) -> Result<(), Failure> {
     for d in builtin_drivers() {
         let i = d.info();
         println!("{}  内置  {}", i.name, i.description);
+        for (key, what) in d.settings() {
+            println!("    -c {key}=…  {what}");
+        }
         used_by(&i.name)?;
     }
     let registry = drivers();
