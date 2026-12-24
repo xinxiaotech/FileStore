@@ -773,6 +773,21 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     let e = snapshot::restore_backup(&at("sealed"), &at("r.db"), &none).unwrap_err();
     assert!(matches!(e, RecoverError::NeedsMaster(..)), "{e}");
     snapshot::verify_backup(&at("sealed"), &at("sealed"), &mine).unwrap();
+    // 现在的元数据库是别的版本的程序的：不用它，也不动它，还没写回的 WAL 也留着。
+    let version = |v: i64| {
+        let set = format!("PRAGMA user_version={v}");
+        w.r().meta.with(|c| Ok(c.execute_batch(&set)?)).unwrap();
+    };
+    version(crate::meta::SCHEMA_VERSION - 1);
+    let old = [at("old.db"), at("old.db-wal")];
+    let wal = crate::recovery::beside(&w.db(), "-wal");
+    std::fs::copy(w.db(), &old[0]).unwrap();
+    std::fs::copy(wal, &old[1]).unwrap();
+    version(crate::meta::SCHEMA_VERSION);
+    let read = || old.clone().map(|f| std::fs::read(f).ok());
+    let before = read();
+    snapshot::verify_backup(&at("sealed"), &old[0], &mine).unwrap();
+    assert!(read() == before);
     // 改过一个字节就不能用。
     let mut bytes = std::fs::read(at("sealed")).unwrap();
     let mid = bytes.len() / 2;

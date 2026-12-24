@@ -12,6 +12,9 @@ use crate::data::DataError;
 /// 元数据库的结构版本，记在 `user_version` 里。改了表结构、或者里面存的内容的写法就加一，从不减小。
 pub const SCHEMA_VERSION: i64 = 28;
 
+/// 写在文件开头的 `application_id`：是 FileStore 的元数据库。别的程序的库版本号可能碰巧一样。
+const APPLICATION_ID: i64 = i64::from_be_bytes(*b"\0\0\0\0FSMD");
+
 /// 能升级上来的最早的版本；更早的拒绝打开。第一个 release 之前没有要保留的元数据库，它总和
 /// [`SCHEMA_VERSION`] 一样：改表只改 [`SCHEMA`]，不写升级步骤。第一个 release 之后它停在那时的版本，每次
 /// 改表在 [`upgrade`] 里加一步。
@@ -259,23 +262,27 @@ pub(crate) fn version_of(c: &Connection) -> rusqlite::Result<i64> {
 /// 这个库的结构版本，能打开的才返回；什么也没有的空库是 0。打开、核对、恢复都先看它，再做别的。
 pub(crate) fn usable_version(c: &Connection) -> Result<i64, DataError> {
     let version = version_of(c)?;
+    let id: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if id != APPLICATION_ID {
+        let things = "SELECT COUNT(*) FROM sqlite_master";
+        let things: i64 = c.query_row(things, [], |r| r.get(0))?;
+        return match (id, version, things) {
+            (0, 0, 0) => Ok(0),
+            _ => Err(DataError::Meta(
+                "它不是 FileStore 的元数据库，或者是第一个正式版本之前的程序创建的，打不开。里面的内容没有动".into(),
+            )),
+        };
+    }
     if (OLDEST_VERSION..=SCHEMA_VERSION).contains(&version) {
         return Ok(version);
     }
     let known = format!("结构版本 {version}，本程序用的是 {SCHEMA_VERSION}");
     Err(DataError::Meta(if version > SCHEMA_VERSION {
-        format!("它是更新的版本的程序创建的（{known}），请升级程序。没有改动它")
-    } else if version != 0 {
-        format!(
-            "它是更早的版本的程序创建的（{known}），这个版本打不开。没有改动它。要里面的文件，用创建它的那个版本取出来"
-        )
-    } else if c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
-        r.get::<_, i64>(0)
-    })? > 0
-    {
-        "它不是 FileStore 的元数据库：里面有别的内容，没有结构版本。没有改动它".into()
+        format!("它是更新的版本的程序创建的（{known}），请升级程序。里面的内容没有动")
     } else {
-        return Ok(0);
+        format!(
+            "它是更早的版本的程序创建的（{known}），这个版本打不开。里面的内容没有动。要里面的文件，用创建它的那个版本取出来"
+        )
     }))
 }
 
@@ -394,8 +401,8 @@ impl Meta {
 
     /// 还没有时新建，只有属主能读写。
     pub fn open(path: &Path) -> Result<Self, DataError> {
-        // 不能用的在按能写打开之前就拒绝：那样打开、关上就可能改动它。这里读不出来的（没有写完的回滚日志）
-        // 接着往下，SQLite 收拾好之后再看一次。
+        // 不能用的在按能写打开之前就拒绝：那样打开、关上会把 WAL 写回去。有 WAL 时 SQLite 可能在旁边建一个
+        // -shm。这里读不出来的（有没有写完的回滚日志）接着往下：SQLite 退回那次没写完的改动，再看一次。
         if let Ok(c) = crate::recovery::open_untouched(path)
             && version_of(&c).is_ok()
         {
@@ -421,7 +428,9 @@ impl Meta {
                 0 => tx.execute_batch(SCHEMA)?,
                 from => upgrade(&tx, from)?,
             }
-            tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+            tx.execute_batch(&format!(
+                "PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version={SCHEMA_VERSION}"
+            ))?;
             tx.commit()?;
         }
         Ok(Self {
@@ -555,8 +564,8 @@ impl Meta {
         self.with(|c| copy_database(c, dest))
     }
 
-    /// 检查 `path` 是不是一个完整的元数据库：这个程序打得开、通过完整性检查、已经创建过文件系统。不改动它，
-    /// 也不在旁边留下 WAL 和共享内存。
+    /// 检查 `path` 是不是一个完整的元数据库：这个程序打得开、通过完整性检查、已经创建过文件系统。不改动它
+    /// 和它的 WAL（有 WAL 时 SQLite 可能在旁边建一个 -shm）。
     pub fn verify(path: &Path) -> Result<(), DataError> {
         Self::check_connection(&crate::recovery::open_untouched(path)?)
     }
@@ -888,7 +897,6 @@ mod tests {
         m.close().unwrap();
         let files = || std::fs::read_dir(dir.path()).unwrap().count();
         for (version, says) in [
-            (0, "不是 FileStore 的元数据库"),
             (1, "更早的版本"),
             (SCHEMA_VERSION - 1, "更早的版本"),
             (SCHEMA_VERSION + 1, "请升级程序"),
@@ -908,6 +916,29 @@ mod tests {
             }
             assert_eq!(std::fs::read(&path).unwrap(), before, "{version}");
             assert_eq!(files(), 1, "{version}");
+        }
+    }
+
+    /// 别的程序的库，哪怕它的版本号碰巧一样：看得出来，一个字节也不动。
+    #[test]
+    fn a_database_of_another_program_is_refused_whatever_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.db");
+        for version in [0, SCHEMA_VERSION - 1, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TABLE IF NOT EXISTS param(x); PRAGMA user_version={version}"
+                ))
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            for e in [
+                Meta::open(&path).map(drop).unwrap_err().to_string(),
+                Meta::verify(&path).unwrap_err().to_string(),
+            ] {
+                assert!(e.contains("不是 FileStore 的元数据库"), "{version}：{e}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{version}");
         }
     }
 

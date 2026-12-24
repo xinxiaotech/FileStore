@@ -116,8 +116,9 @@ impl Drop for TempFile {
     }
 }
 
-/// 只读地打开用户给的一个数据库文件，不改动它，也不在它旁边留下文件。旁边没有 WAL 时说明没有别的
-/// 连接在用，当作不会变的文件打开（只读的盘上也行）；有 WAL 时照常只读打开，里面的改动也读得到；
+/// 只读地打开用户给的一个数据库文件，不改动它和它的 WAL。旁边没有 WAL 时说明没有别的连接在用，当作不会
+/// 变的文件打开（只读的盘上也行），旁边不留文件；有 WAL 时照常只读打开，里面的改动也读得到，SQLite 可能
+/// 在旁边留下一个 -shm；
 /// 有回滚日志时也照常打开，由 SQLite 说它没有写完。
 pub(crate) fn open_untouched(path: &Path) -> rusqlite::Result<Connection> {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());

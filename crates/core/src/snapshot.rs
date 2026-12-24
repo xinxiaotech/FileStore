@@ -1638,14 +1638,13 @@ pub fn is_encrypted_backup(path: &Path) -> std::io::Result<bool> {
     Ok(Head::looks_encrypted(&start))
 }
 
-/// `db` 是这个文件系统现在的元数据库时，里面锁着的旧主密钥。
+/// `db` 是这个文件系统现在的元数据库时，里面锁着的旧主密钥。不改动它；别的版本的不用。
 fn old_masters_in(db: &Path, fs_id: &str) -> Option<Vec<LockedKey>> {
     if !db.is_file() {
         return None;
     }
-    // 只读地打开，关上时会留下 -wal 和 -shm；这里不写，但按能写打开。
-    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .ok()?;
+    let c = recovery::open_untouched(db).ok()?;
+    crate::meta::usable_version(&c).ok()?;
     let id: String = c
         .query_row("SELECT value FROM param WHERE key='fs_id'", [], |r| {
             r.get(0)
