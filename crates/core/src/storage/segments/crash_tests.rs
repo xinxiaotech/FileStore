@@ -44,8 +44,10 @@ pub fn content(n: u64) -> Vec<u8> {
 enum Fate {
     /// 写成功了：一定在。
     There,
-    /// 删了、还没有落盘，或者写的时候出了错：断电之后在不在都行，在的话内容要对。
+    /// 删了、还没有落盘：断电之后在不在都行，在的话内容要对。
     Either,
+    /// 写的时候报了错：现在读不到，重新接入之后在不在都行。再删一次之后和别的删掉了的一样。
+    Unknown,
     /// 删了，也落盘了：一定不在。
     Gone,
 }
@@ -76,8 +78,8 @@ impl Model {
             let unsure = e.lock().index.unsure.contains(&oid(*n));
             let got = e.get(oid(*n), false);
             match (&got, *fate) {
-                (Ok(d), Fate::There | Fate::Either) if *d == content(*n) => {}
-                (Err(StorageError::NotFound), Fate::Gone | Fate::Either) => {}
+                (Ok(d), Fate::There | Fate::Either | Fate::Unknown) if *d == content(*n) => {}
+                (Err(StorageError::NotFound), Fate::Gone | Fate::Either | Fate::Unknown) => {}
                 _ => {
                     let got = got.map(|d| (d.len(), d == content(*n)));
                     return Err(format!("{n} 应当 {fate:?}，读到（长度，对不对）{got:?}"));
@@ -92,6 +94,7 @@ impl Model {
                     // 接入时落盘出了错：读得出来，也说了不一定在盘上。
                     Ok(_) if unsure => *fate,
                     Ok(_) => Fate::There,
+                    Err(_) if *fate == Fate::Unknown => Fate::Unknown,
                     // 接入时落盘出了错，删除记录还等着再写一遍。
                     Err(_) if !settled && *fate == Fate::Either => Fate::Either,
                     Err(_) => Fate::Gone,
@@ -172,7 +175,7 @@ impl Play {
                         Ok(()) => self.model.set(n, Fate::There),
                         // 原来的那一份还在。
                         Err(_) if self.unsure(n) => {}
-                        Err(_) => self.model.set(n, Fate::Either),
+                        Err(_) => self.model.set(n, Fate::Unknown),
                     }
                     if r.is_err() && !self.sim.is_off() {
                         // 没有断电：说没写成就读不到。
@@ -185,13 +188,20 @@ impl Play {
             }
             45..70 => {
                 let n = self.random.below(self.ids);
-                let there = self.model.0.get(&n) == Some(&Fate::There) || self.unsure(n);
+                let fate = self.model.0.get(&n).copied();
+                let there = fate == Some(Fate::There) || self.unsure(n);
+                let known = there || fate == Some(Fate::Unknown);
                 match self.engine().delete(oid(n)) {
                     Ok(_) if there => self.model.set(n, Fate::Either),
-                    Err(StorageError::NotFound) if !there => {}
+                    // 报了错的那一条也删掉。
+                    Err(StorageError::NotFound) if !there => {
+                        if known {
+                            self.model.set(n, Fate::Either);
+                        }
+                    }
                     // 上一次删除记录没有写下去：没有删。
                     Err(StorageError::Transient(_))
-                        if there && self.engine().lock().stuck.is_some() => {}
+                        if known && self.engine().lock().stuck.is_some() => {}
                     r => return Err(format!("删 {n}（在：{there}）：{r:?}")),
                 }
             }
@@ -531,7 +541,7 @@ fn a_full_disk_refuses_and_recovers() {
         p.open().unwrap();
         for _ in 0..6 {
             p.run(20).unwrap_or_else(|e| panic!("种子 {seed}：{e}"));
-            refused += p.model.0.values().filter(|f| **f == Fate::Either).count();
+            refused += p.model.0.values().filter(|f| **f == Fate::Unknown).count();
         }
         // 全部删掉：再满也删得掉、腾得出来。
         for n in 0..p.ids {

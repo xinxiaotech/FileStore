@@ -1,6 +1,6 @@
 //! 模拟的盘：记着哪些已经落盘、哪些只在缓存里，能在任何一步断电、出错、写满。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -91,6 +91,8 @@ struct World {
     off: bool,
     fault: Option<(u64, Fault)>,
     capacity: Option<u64>,
+    /// 删不掉的（只读的、别的程序占着的）。
+    stays: BTreeSet<String>,
     /// 从缓存里去掉过的，每次从哪里到哪里。
     skips: Vec<(u64, u64)>,
     /// 每次只写下、读出一部分。
@@ -160,6 +162,7 @@ impl Sim {
             off: false,
             fault: None,
             capacity: None,
+            stays: BTreeSet::new(),
             skips: Vec::new(),
             short: false,
             random: Random(seed),
@@ -200,6 +203,10 @@ impl Sim {
     }
     pub fn capacity(&self, n: Option<u64>) {
         self.world().capacity = n;
+    }
+    /// 从现在起，这几个文件删不掉；接回来之后仍然删不掉。
+    pub fn cannot_remove(&self, names: impl IntoIterator<Item = String>) {
+        self.world().stays = names.into_iter().collect();
     }
     pub fn short(&self) {
         self.world().short = true;
@@ -263,6 +270,7 @@ impl Sim {
             o.names = names;
             o.next = w.next;
             o.capacity = w.capacity;
+            o.stays = w.stays.clone();
         }
         out
     }
@@ -297,6 +305,7 @@ impl Sim {
             o.names = w.names.clone();
             o.durable_names = w.names.clone();
             o.next = w.next;
+            o.stays = w.stays.clone();
         }
         out
     }
@@ -330,6 +339,12 @@ impl Sim {
                 ..Data::default()
             },
         );
+        // 以前对这个名字做过、还没有落盘的不能盖到它上面。
+        w.pending_names.retain(|c| match c {
+            NameChange::Add(n, _) | NameChange::Rename(_, n, _) | NameChange::Remove(n) => {
+                n != name
+            }
+        });
         w.names.insert(name.into(), i);
         w.durable_names.insert(name.into(), i);
     }
@@ -401,6 +416,9 @@ impl Files for Sim {
         w.alive()?;
         if !w.names.contains_key(name) {
             return Err(io::ErrorKind::NotFound.into());
+        }
+        if w.stays.contains(name) {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         if let Some(f) = w.step()? {
             return Err(failure(f));
