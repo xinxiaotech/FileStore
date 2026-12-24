@@ -358,7 +358,7 @@ fn leans_on_cache(min: &MinCopies, view: &[LocationInfo], replicas: &ObjectRepli
 
 /// 去掉 `loc` 上那份之前要确认剩下的副本完好、现在确认不够时，在等哪些读不到的存储位置；确认得了
 /// 是空的。
-fn unconfirmed(
+pub(crate) fn unconfirmed(
     min: &MinCopies,
     view: &[LocationInfo],
     replicas: &ObjectReplicas,

@@ -2427,6 +2427,45 @@ proptest! {
     }
 }
 
+/// 恢复后保护期间，剩下的副本又有在离线的存储位置上的：排空的预览说等它上线，和排空之后的状态一样。
+/// 上面的随机测试很少碰到，这里把这样的几步全部试一遍。
+#[test]
+fn a_drain_previewed_under_the_recovery_hold_names_the_offline_locations() {
+    let with_offline = |offline: usize| {
+        let mut bad = Vec::new();
+        for n in 0..2 * POLICY_VARIANTS * 4 * 2 {
+            let (copies, then) = (n % 2 + 1, n / 2 % POLICY_VARIANTS);
+            let (drained, fallback) = (n / 2 / POLICY_VARIANTS % 4, n / 8 / POLICY_VARIANTS == 1);
+            if offline == drained {
+                continue;
+            }
+            let steps = [
+                Step::Write {
+                    file: 0,
+                    off: 0,
+                    data: vec![1; 10],
+                },
+                Step::Flush(0),
+                Step::PreviewedPolicy(copies),
+                Step::Evict(300),
+                Step::RecoveryHold(true),
+                Step::Offline(offline, true),
+                Step::Policy(then),
+                Step::PreviewedChange(drained, LocationChange::Drain { fallback }),
+            ];
+            if let Err(e) = run(&steps, 1) {
+                bad.push(format!("{:?}：{e}", &steps[2..]));
+            }
+        }
+        bad
+    };
+    let bad: Vec<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..4).map(|o| s.spawn(move || with_offline(o))).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(bad.is_empty(), "{} 个，第一个：{}", bad.len(), bad[0]);
+}
+
 #[test]
 fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reconcile_to_replace() {
     let m = Multi::new(3, copies(2));

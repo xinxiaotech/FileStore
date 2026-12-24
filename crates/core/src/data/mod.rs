@@ -89,8 +89,8 @@ use rows::{
     bump_tile, file_size, object_ids, queue_delete, recompute_live_bytes, release_unreferenced,
     replica_locations, require_blob, tile_rows,
 };
-pub(crate) use survey::occupancies;
 pub use survey::{DrainBlockers, DrainWaits, Short, Survey};
+pub(crate) use survey::{occupancies, unconfirmed};
 pub use undecodable::{Undecodable, undecodable_count};
 pub use unreadable::Unconfirmed;
 pub(crate) use upload::Purpose;
