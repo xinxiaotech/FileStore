@@ -487,7 +487,7 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
 /// 能用了。
 pub(crate) fn install(tmp: &Path, target: &Path) -> Result<(), String> {
     refuse_leftovers(target)?;
-    place_new(tmp, target, crate::storage::local::rename_new).map_err(|e| at(target, e))?;
+    place_new(tmp, target, crate::storage::sys::rename_new).map_err(|e| at(target, e))?;
     let opened = Meta::open(target)
         .and_then(|m| m.with(|c| Meta::check_connection(c)))
         .map_err(|e| e.to_string())
@@ -532,7 +532,7 @@ fn place_new(
 /// 把 `path` 的目录项落盘。
 fn sync_parent(path: &Path) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    crate::storage::local::sync_dir(dir.unwrap_or(Path::new(".")))
+    crate::storage::sys::sync_dir(dir.unwrap_or(Path::new(".")))
 }
 
 #[cfg(test)]
@@ -548,7 +548,7 @@ mod tests {
     fn placing_moves_the_finished_file_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let (tmp, target) = (dir.path().join("tmp"), dir.path().join("fs.db"));
-        for rename in [unsupported, crate::storage::local::rename_new] {
+        for rename in [unsupported, crate::storage::sys::rename_new] {
             let _ = std::fs::remove_file(&target);
             std::fs::write(&tmp, b"new").unwrap();
             let same_file = std::fs::File::open(&tmp).unwrap();

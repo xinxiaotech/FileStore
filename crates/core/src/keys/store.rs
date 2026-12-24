@@ -167,10 +167,10 @@ impl MasterStore {
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, &self.path)?;
-            crate::storage::local::sync_dir(dir)?;
+            crate::storage::sys::sync_dir(dir)?;
             // 目录是刚建的时，它自己的名字也要落盘。
             match dir.parent() {
-                Some(up) => crate::storage::local::sync_dir(up),
+                Some(up) => crate::storage::sys::sync_dir(up),
                 None => Ok(()),
             }
         })();
@@ -229,7 +229,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     b.create(dir)?;
     for d in missing {
         let up = d.parent().filter(|p| !p.as_os_str().is_empty());
-        crate::storage::local::sync_dir(up.unwrap_or(Path::new(".")))?;
+        crate::storage::sys::sync_dir(up.unwrap_or(Path::new(".")))?;
     }
     Ok(())
 }
@@ -245,7 +245,7 @@ pub fn write_private_file(path: &Path, text: &str) -> Result<(), String> {
         .and_then(|()| f.sync_all())
         .map_err(at)?;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    crate::storage::local::sync_dir(dir.unwrap_or(Path::new("."))).map_err(at)
+    crate::storage::sys::sync_dir(dir.unwrap_or(Path::new("."))).map_err(at)
 }
 
 #[cfg(test)]
