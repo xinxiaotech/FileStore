@@ -862,7 +862,10 @@ impl DataLayer {
                         MergeUrgency::Before(p) if store.residue(p) != Residue::Possible => {
                             self.end_old_content_pass(loc)?;
                         }
-                        _ => return Ok(Ended::Failed("可能还有旧内容没有去掉".into())),
+                        _ => {
+                            let why = "合并留下的文件删不掉，里面可能还有旧内容".into();
+                            return Ok(Ended::Blocked(MergeBlocked::Unreadable(why)));
+                        }
                     }
                 }
                 return Ok(Ended::Done);
@@ -1051,7 +1054,7 @@ impl DataLayer {
             let ready = old_content(&tx, loc)?.is_some() && nothing_old_coming(&tx, loc)?;
             if ready {
                 tx.execute(
-                    "UPDATE location SET old_content=2 WHERE location_id=?1",
+                    "UPDATE location SET old_content=2 WHERE location_id=?1 AND old_content<>2",
                     [loc.0.as_slice()],
                 )?;
                 tx.commit()?;

@@ -576,7 +576,8 @@ fn a_half_merged_file_that_cannot_be_removed_keeps_the_warning() {
     w.rewrite();
     w.reclaim();
     w.merge_due();
-    assert!(w.status("s").old_content.is_some());
+    let old = w.status("s").old_content.unwrap();
+    assert!(old.problem.unwrap().contains("删不掉"));
     // 能删掉了，就没有了。
     std::fs::remove_dir_all(&half).unwrap();
     w.r().layer.forget_merge_rests();
