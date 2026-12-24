@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use filestore_core::meta::Meta;
+use filestore_core::util::now_ms;
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, fs_err, json, need_post, ok, param};
@@ -14,12 +15,6 @@ pub struct DbCheck {
     pub ok: bool,
     /// 有问题时的说明；完好时为空。
     pub message: String,
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// 上次备份：没有备份过时 `last` 和 `target` 是 null。

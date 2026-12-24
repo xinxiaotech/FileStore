@@ -64,7 +64,8 @@ export function OverviewPage() {
     freeMinusReserve: true,
     cacheOnlyBytes: status.cacheOnlyBytes,
     cacheOnlyAgo: countedAgo(status.countedAt, now),
-    short: status.short,
+    shortObjectCount: status.shortObjectCount,
+    unfillableObjectCount: status.unfillableObjectCount,
     attention,
     locations,
     // 整理在刷出之后顺带做，另外可以在任务页手动整理（后台任务）。各项的状态读到之前先空着。

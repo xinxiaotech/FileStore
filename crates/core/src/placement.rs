@@ -474,6 +474,18 @@ pub trait Locations: Send + Sync {
 /// 数据层遇到错误时，写入失败，调和、淘汰跳过这个 object，留到下一次。
 pub trait PolicyProvider: Send + Sync {
     fn policy_of(&self, blob: crate::data::BlobId) -> Result<Policy, crate::data::DataError>;
+
+    /// 一次问很多个：给每个 blob 的策略调用一次 `each`。
+    fn policies_of(
+        &self,
+        blobs: &[crate::data::BlobId],
+        each: &mut dyn FnMut(crate::data::BlobId, Policy),
+    ) -> Result<(), crate::data::DataError> {
+        for &blob in blobs {
+            each(blob, self.policy_of(blob)?);
+        }
+        Ok(())
+    }
 }
 
 /// 提供备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的存储位置。它是文件系统级的

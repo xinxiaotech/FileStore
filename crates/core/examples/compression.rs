@@ -200,7 +200,7 @@ fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool, encryption: boo
         }
     });
     let (read, read_cpu) = (start.elapsed().as_secs_f64(), cpu() - busy);
-    let o = locations::overview(&meta, 1).unwrap();
+    let o = layer.survey().unwrap();
     let (start, busy) = (Instant::now(), cpu());
     let checked = layer.check().unwrap();
     assert!(checked.undecodable.is_empty() && checked.good == checked.checked);
@@ -227,7 +227,7 @@ fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool, encryption: boo
         wrote_cpu * 1000.0 / mib,
         mib / read,
         read_cpu * 1000.0 / mib,
-        o.stored_bytes as f64 / o.object_bytes as f64,
+        o.stored_bytes as f64 / o.objects.1 as f64,
         memory,
         rewrite,
         mib / check,

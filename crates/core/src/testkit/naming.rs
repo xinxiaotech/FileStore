@@ -1257,7 +1257,7 @@ fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
     w.fs.set_tag(&root, d, "类型", "封面", XattrFlag::Any, &cli)
         .unwrap();
     assert!(!w.fs.data.has_invalidated());
-    assert_eq!(w.fs.inodes_with_tag("类型", "封面").unwrap(), vec![f, d]);
+    assert_eq!(w.fs.tags(&root, d).unwrap().len(), 1);
     // 整组替换：值没变的保持原来的来源，变了的和新的记这次的，没列出的去掉。
     w.fs.set_tag(&root, f, "重要度", "高", XattrFlag::Any, &cli)
         .unwrap();
@@ -1311,7 +1311,11 @@ fn file_tags_keep_their_source_follow_the_flags_and_ask_for_replanning() {
     assert_eq!(w.fs.tags(&bob, g).unwrap_err(), FsError::Access);
     // 删掉文件，标签跟着没了。
     w.fs.unlink(&root, ROOT, "f").unwrap();
-    assert!(w.fs.inodes_with_tag("重要度", "高").unwrap().is_empty());
+    let left = "SELECT COUNT(*) FROM file_tag WHERE key='重要度'";
+    let left = w
+        .meta
+        .with(|c| Ok(c.query_row(left, [], |r| r.get::<_, i64>(0))?));
+    assert_eq!(left.unwrap(), 0);
 }
 
 #[test]

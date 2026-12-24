@@ -14,13 +14,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use filestore_core::data::DataError;
 use filestore_core::naming::path::resolve;
 use filestore_core::naming::{
     ApplyGroup, ApplyItem, ApplyPlan, FsError, Ino, Kind, NewFileRule, RuleLine, Selection,
     TagChange, extensions_text, parse_extensions, parse_rule_tags,
 };
 use filestore_core::policy_preview::Preview;
-use filestore_core::tasks::{Origin, Report};
+use filestore_core::tasks::{self, Report};
 
 use crate::http::{Request, Response, read_form, refuse_in_query};
 use crate::{R, Services, bad, fs_err, json, need_post, param};
@@ -446,26 +447,17 @@ pub(crate) fn start(svc: &Services, req: &mut Request) -> R {
         }
         plans.list.remove(at).1
     };
-    let (fs, events) = (svc.fs.clone(), svc.events.clone());
-    let submitted = svc.tasks.submit(
-        filestore_core::tasks::Kind::ApplyRules,
-        Origin::Manual,
-        Some(plan.dir_path.clone()),
-        Box::new(move |task| {
-            let result = fs
-                .apply_rules(&plan, &sel, &mut |done, total| task.progress(done, total))
-                .map(Report::ApplyRules)
-                .map_err(|e| match e {
-                    FsError::Data(d) => d,
-                    FsError::Rejected(m) => filestore_core::data::DataError::Invalid(m),
-                    other => filestore_core::data::DataError::Meta(other.to_string()),
-                });
-            events.push(match &result {
-                Ok(r) => r.message(),
-                Err(e) => format!("对 {} 应用新文件规则失败：{e}", plan.dir_path),
-            });
-            result
-        }),
-    );
+    let fs = svc.fs.clone();
+    let dir = plan.dir_path.clone();
+    let submitted = svc
+        .tasks
+        .start(&svc.events, tasks::Kind::ApplyRules, Some(&dir), move |p| {
+            let result = fs.apply_rules(&plan, &sel, p).map(Report::ApplyRules);
+            result.map_err(|e| match e {
+                FsError::Data(d) => d,
+                FsError::Rejected(m) => DataError::Invalid(m),
+                other => DataError::Meta(other.to_string()),
+            })
+        });
     Ok(crate::tasks_api::submitted_json(submitted))
 }

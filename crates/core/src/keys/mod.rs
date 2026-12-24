@@ -33,6 +33,7 @@ pub use written::{
 };
 
 use crate::data::DataError;
+use crate::locations::ControlError;
 use crate::meta::Meta;
 use crate::storage::LocationId;
 use crate::util::now_ms;
@@ -45,6 +46,8 @@ pub enum KeyError {
     NoMaster(KeyId),
     /// 有主密钥，锁着的数据密钥却打不开：记录坏了。
     Damaged(String),
+    /// 没有这个存储位置，或者元数据库出错。
+    Control(ControlError),
     Other(String),
 }
 
@@ -57,6 +60,7 @@ impl fmt::Display for KeyError {
                 id.short()
             ),
             KeyError::Damaged(m) | KeyError::Other(m) => write!(f, "{m}"),
+            KeyError::Control(e) => write!(f, "{e}"),
         }
     }
 }
@@ -65,7 +69,13 @@ impl std::error::Error for KeyError {}
 
 impl From<DataError> for KeyError {
     fn from(e: DataError) -> Self {
-        KeyError::Other(e.to_string())
+        KeyError::Control(e.into())
+    }
+}
+
+impl From<ControlError> for KeyError {
+    fn from(e: ControlError) -> Self {
+        KeyError::Control(e)
     }
 }
 

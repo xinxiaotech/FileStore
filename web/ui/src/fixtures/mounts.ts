@@ -1,5 +1,5 @@
 import type { MountsData } from '../model/mounts'
-import { accessExposed, accessExposedAnyHost, accessLocal, accessLocalAnyHost, accessLocalWebdav, accessNetwork, accessProxy, accessProxyExposed } from './access'
+import { accessExposed, accessForwarded, accessLocal, accessLocalWebdav, accessNetwork, accessProxy, accessProxyExposed } from './access'
 
 export const mountsData: MountsData = {
   host: 'nas-home',
@@ -77,8 +77,8 @@ export const mountsMac: MountsData = {
 /** 这个版本不带挂载（Windows 上没有 WinFsp 特性的版本）；WebDAV 开着，提示可以改用它。 */
 export const mountsUnsupported: MountsData = { ...mountsWindows, unavailable: 'unsupported', access: { ...accessLocalWebdav, host: 'DESKTOP-7K2' }, mounts: [] }
 
-/** 没有设置登录，页面又是从别的机器打开的：不能管理挂载，也不能浏览服务器上的目录。WebDAV 没开。 */
-export const mountsForbidden: MountsData = { ...mountsData, unavailable: 'forbidden', access: accessExposedAnyHost, mounts: [] }
+/** 没有设置登录，页面又是经端口转发打开的：不能管理挂载，也不能浏览服务器上的目录。WebDAV 没开。 */
+export const mountsForbidden: MountsData = { ...mountsData, unavailable: 'forbidden', access: accessForwarded, mounts: [] }
 
 /** 选挂载点：选中的目录不空，不能用；另一个目录读不了。 */
 export const mountsPickerNotEmpty: MountsData = { ...mountsData, picker: { ...mountsData.picker, selected: 'backup-old' } }
@@ -89,4 +89,3 @@ export const mountsNetwork: MountsData = { ...mountsData, access: accessNetwork 
 export const mountsProxy: MountsData = { ...mountsData, access: accessProxy }
 export const mountsExposed: MountsData = { ...mountsData, access: accessExposed }
 export const mountsProxyExposed: MountsData = { ...mountsData, access: accessProxyExposed }
-export const mountsLocalAnyHost: MountsData = { ...mountsData, access: accessLocalAnyHost }

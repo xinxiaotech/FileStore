@@ -67,13 +67,10 @@ impl ExternalDriver {
     }
 
     fn note(&self, error: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
         LAST_ERROR
             .lock()
             .unwrap()
-            .insert(self.dir.clone(), (error.to_string(), now));
+            .insert(self.dir.clone(), (error.to_string(), crate::util::now_ms()));
     }
 
     /// 打开实例，给出具体的类型（测试命令要用协议里只供测试的部分）。
@@ -402,24 +399,6 @@ impl Registry {
             }
         }
         Ok(out)
-    }
-
-    /// 一个存储位置的配置，给人看的：密钥的值不给出；不认识的驱动，说不准哪些是密钥，都不给出。
-    pub fn shown_config(&self, driver: &str, config: &Config) -> Vec<(String, Option<String>)> {
-        let builtin = builtin_drivers().iter().any(|d| d.info().name == driver);
-        let manifest = self.get(driver).ok().and_then(|d| d.manifest);
-        config
-            .0
-            .iter()
-            .map(|(k, v)| {
-                let shown = builtin
-                    || manifest
-                        .as_ref()
-                        .and_then(|m| m.settings.iter().find(|s| s.key == *k))
-                        .is_some_and(|s| s.kind != Kind::Secret);
-                (k.clone(), shown.then(|| v.clone()))
-            })
-            .collect()
     }
 }
 

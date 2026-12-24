@@ -11,7 +11,7 @@ use crate::data::{BlobId, DataLayer, Options};
 use crate::meta::Meta;
 use crate::naming::{Ctx, Entry, Fs, ROOT, TagOrigin, TagPolicy, XattrFlag};
 use crate::placement::{LocationInfo, Locations, ReplicaRequirementClause, Selector};
-use crate::policy_preview::preview_change;
+use crate::policy_preview::{Preview, preview};
 use crate::policy_store::{self, ConfigChange, PolicyParts};
 use crate::storage::memory::MemoryStore;
 use crate::storage::{LocationId, ObjectStore};
@@ -105,6 +105,15 @@ fn replan(fs: &Fs) {
     fs.data
         .reconcile_invalidated_with(&mut |_, _| true)
         .unwrap();
+}
+
+fn preview_change(
+    meta: &Meta,
+    locations: &[LocationInfo],
+    change: &ConfigChange,
+) -> Result<Preview, crate::data::DataError> {
+    let before = policy_store::config(meta)?;
+    preview(meta, locations, None, &before, &before.apply(change)?)
 }
 
 #[test]
@@ -211,7 +220,7 @@ fn a_preview_tells_what_reconcile_then_does() {
         condition: vec![("类型".into(), "热".into())],
         parts: placement(ssd),
     };
-    let p = preview_change(&meta, &locations, None, &add).unwrap();
+    let p = preview_change(&meta, &locations, &add).unwrap();
     assert_eq!(p.files, 3);
     assert!(p.copy_bytes > 0);
     assert_eq!(p.copy_bytes, p.reclaim_bytes);
@@ -243,18 +252,10 @@ fn a_preview_tells_what_reconcile_then_does() {
 
     // 删掉这条绑定：同样的文件回到机械盘。
     let id = policy_store::config(&meta).unwrap().bindings[0].id;
-    let p = preview_change(&meta, &locations, None, &ConfigChange::DeleteBinding(id)).unwrap();
+    let p = preview_change(&meta, &locations, &ConfigChange::DeleteBinding(id)).unwrap();
     assert_eq!((p.files, p.reclaim_bytes), (3, stored("ssd")));
     // 被引用的副本要求不能删，预览和保存一样报错。
-    assert!(
-        preview_change(
-            &meta,
-            &locations,
-            None,
-            &ConfigChange::DeleteRequirement(ssd)
-        )
-        .is_err()
-    );
+    assert!(preview_change(&meta, &locations, &ConfigChange::DeleteRequirement(ssd)).is_err());
     // 改名不改条目：没有文件的策略变。
     let rename = ConfigChange::UpdateRequirement {
         id: ssd,
@@ -264,12 +265,7 @@ fn a_preview_tells_what_reconcile_then_does() {
             Selector::tag("tier", "ssd"),
         )],
     };
-    assert_eq!(
-        preview_change(&meta, &locations, None, &rename)
-            .unwrap()
-            .files,
-        0
-    );
+    assert_eq!(preview_change(&meta, &locations, &rename).unwrap().files, 0);
     // 两份都要放在固态盘上：凑不出来，列为矛盾；持久副本不会变少。
     let two = ConfigChange::UpdateRequirement {
         id: ssd,
@@ -279,7 +275,7 @@ fn a_preview_tells_what_reconcile_then_does() {
             Selector::tag("tier", "ssd"),
         )],
     };
-    let p = preview_change(&meta, &locations, None, &two).unwrap();
+    let p = preview_change(&meta, &locations, &two).unwrap();
     assert_eq!((p.files, p.copy_bytes), (3, 0));
     assert_eq!(
         p.conflicts,
@@ -312,12 +308,12 @@ fn a_preview_of_named_locations_tells_what_reconcile_then_does() {
     // 点名的离线：现在不会往那里复制，说清楚；不是配置的矛盾。
     let mut down = locations.clone();
     down[2].observed = crate::placement::ObservedState::Offline;
-    let p = preview_change(&meta, &down, None, &to_ssd).unwrap();
+    let p = preview_change(&meta, &down, &to_ssd).unwrap();
     assert_eq!((p.files, p.copy_bytes, p.reclaim_bytes), (1, 0, 0));
     assert_eq!(p.conflicts.len(), 1, "{:?}", p.conflicts);
     assert!(p.conflicts[0].contains("点名的存储位置 loc2 现在离线"));
     // 在线：预览说复制到 loc2，调和照做。
-    let p = preview_change(&meta, &locations, None, &to_ssd).unwrap();
+    let p = preview_change(&meta, &locations, &to_ssd).unwrap();
     assert_eq!((p.copy_bytes, p.reclaim_bytes), (10, 10));
     assert!(p.routes.iter().all(|r| r.to == "loc2") && p.conflicts.is_empty());
     policy_store::change(&meta, &to_ssd).unwrap();

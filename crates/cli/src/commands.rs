@@ -8,9 +8,7 @@ use filestore_core::data::{DataLayer, DrainWaits};
 use filestore_core::location_preview::{self, LocationChange, LocationPreview, Progress};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::{
-    DesiredState, LocationNames, Locations as _, Tags, by_configuration, plan,
-};
+use filestore_core::placement::{DesiredState, LocationNames, Locations as _, Tags};
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
@@ -18,82 +16,18 @@ use filestore_web::MountFlags;
 
 use crate::cli::*;
 use crate::client::{forward, running_daemon};
-use crate::daemon::{DaemonLock, modifies_files};
+use crate::daemon::DaemonLock;
 use crate::drivers_cmd::{drivers, parse_config};
 use crate::open::*;
 use crate::{blob, files, serve};
 
 pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
-    // 测这台机器上的普通目录：和元数据库没有关系。
-    if let Command::File(files::FileCommand::SpeedTest {
-        dir, mounted: true, ..
-    }) = &cli.command
-    {
-        return crate::speed_cmd::os_dir(dir);
-    }
-    if matches!(
-        cli.command,
-        Command::File(_)
-            | Command::Blob(_)
-            | Command::Mount { .. }
-            | Command::Umount { .. }
-            | Command::Mounts { .. }
-            | Command::Location(
-                LocationCommand::Online { .. }
-                    | LocationCommand::Status
-                    | LocationCommand::SpeedTest { last: false, .. }
-                    | LocationCommand::Encrypt { .. }
-            )
-            | Command::Key(KeyCommand::Import { .. } | KeyCommand::Change { .. })
-            | Command::Maintain(
-                MaintainCommand::Status
-                    | MaintainCommand::Tasks
-                    | MaintainCommand::Check { .. }
-                    | MaintainCommand::Reconcile { .. }
-                    | MaintainCommand::Reclaim { .. }
-                    | MaintainCommand::Compact { .. }
-                    | MaintainCommand::Rewrite { .. }
-                    | MaintainCommand::Waiting
-                    | MaintainCommand::DropWaiting { .. }
-            )
-            | Command::Location(
-                LocationCommand::Set { dry_run: true, .. }
-                    | LocationCommand::Remove { dry_run: true, .. }
-            )
-            | Command::Metadata(
-                MetadataCommand::Backup { .. }
-                    | MetadataCommand::Snapshot { .. }
-                    | MetadataCommand::Snapshots
-            )
-    ) && let Some(db) = &cli.db
+    let way = cli.command.way();
+    if matches!(way, Way::Daemon | Way::DaemonOrAlone)
+        && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
-        if let Command::Mount { web: Some(_), .. } = &cli.command {
-            return Err("服务已经在运行，网页界面请用它自己的地址".into());
-        }
-        if let Command::Location(
-            c @ (LocationCommand::Set { dry_run: true, .. }
-            | LocationCommand::Remove { dry_run: true, .. }),
-        ) = &cli.command
-        {
-            previewed(c)?;
-        }
         return forward(&cli.command, &ep);
-    }
-    if let Command::Mounts { action: None } = &cli.command {
-        return recorded_mounts(&cli.db);
-    }
-    if let Command::Mounts {
-        action: Some(MountsCommand::Auto {
-            mountpoint,
-            off: true,
-        }),
-    } = &cli.command
-    {
-        return drop_recorded_mount(&cli.db, mountpoint);
-    }
-    if matches!(cli.command, Command::Umount { .. } | Command::Mounts { .. }) {
-        return Err("没有运行中的 serve 或 mount".into());
     }
     if let Command::Maintain(
         MaintainCommand::Check { wait }
@@ -127,7 +61,9 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         filestore_core::recovery::clean_leftovers(db, None);
     }
     let _guard = match &cli.db {
-        Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
+        Some(db) if matches!(way, Way::HereAlone | Way::DaemonOrAlone) => {
+            DaemonLock::hold_while_modifying(db)?
+        }
         _ => None,
     };
     let db = &cli.db;
@@ -158,8 +94,18 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             };
             serve::mount(db, mountpoint, flags, web, webdav, subtree)
         }
-        // 上面已经处理：有常驻进程就转给它，没有就报错。
-        Command::Umount { .. } | Command::Mounts { .. } => unreachable!(),
+        // 到这里说明没有常驻进程。
+        Command::Mounts { action: None } => recorded_mounts(db),
+        Command::Mounts {
+            action:
+                Some(MountsCommand::Auto {
+                    mountpoint,
+                    off: true,
+                }),
+        } => drop_recorded_mount(db, &mountpoint),
+        Command::Umount { .. } | Command::Mounts { .. } => {
+            Err("没有运行中的 serve 或 mount".into())
+        }
     }
 }
 
@@ -318,11 +264,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             if on.is_some() || builtin {
                 compression::set(&meta, on).map_err(|e| e.to_string())?;
             }
-            let (on, own) = compression::get(&meta).map_err(|e| e.to_string())?;
+            let now = compression::get(&meta).map_err(|e| e.to_string())?;
             println!(
                 "压缩以后写入的数据：{}{}。已有的数据不动，照样读得出来（以前写的用 maintain compact 压上）",
-                if on { "开" } else { "关" },
-                if own { "" } else { "（内置默认）" }
+                if now.value { "开" } else { "关" },
+                now.note()
             );
         }
         FsCommand::ConfirmWindow { value, builtin } => {
@@ -334,11 +280,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             } else if builtin {
                 confirm_window::set(&meta, None).map_err(|e| e.to_string())?;
             }
-            let (ms, own) = confirm_window::get(&meta).map_err(|e| e.to_string())?;
+            let now = confirm_window::get(&meta).map_err(|e| e.to_string())?;
             println!(
                 "删副本前，最近多久内核对过的不再重读：{}{}",
-                confirm_window::describe(ms),
-                if own { "" } else { "（内置默认）" }
+                confirm_window::describe(now.value),
+                now.note()
             );
         }
         FsCommand::Policy {
@@ -474,11 +420,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 o.replica_bytes,
                 o.content_bytes
             );
-            let rec = locations::list(&opened.meta)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|r| r.name == name)
-                .ok_or(format!("没有名为 {name} 的存储位置"))?;
+            let rec = locations::by_name(&opened.meta, &name).map_err(|e| e.to_string())?;
             let named = opened
                 .meta
                 .with(|c| policy_store::named_by(c, rec.id))
@@ -504,19 +446,22 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         LocationCommand::Remove {
             name,
             force,
+            yes,
             dry_run,
         } => {
-            if dry_run {
-                let c = LocationCommand::Remove {
-                    name,
-                    force,
-                    dry_run,
-                };
-                return preview_first(db, c, true);
+            if dry_run || (force && !yes) {
+                refuse_removal_while_held(&*open_meta(db, true)?)?;
+                preview_first(db, &name, &[LocationChange::Remove], true)?;
+                println!(
+                    "没有移除 {name}。看过上面这些，确认要移除就运行 {}",
+                    force_remove(&name)
+                );
+                return Ok(());
             }
             let removed = if force {
                 // 会读不到多少总要先说出来，算不出来就不移除。能走到这里说明没有常驻进程。
                 let o = open_all(db, Need::Report)?;
+                locations::by_name(&o.meta, &name).map_err(|e| e.to_string())?;
                 let shown = preview_here(&o, &name, &[LocationChange::Remove])
                     .map_err(|e| format!("没有移除 {name}：算不出会读不到多少数据（{e}）"))?;
                 let view = o.layer.location_view();
@@ -524,15 +469,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             } else {
                 locations::remove(&*open_meta(db, true)?, &name, false)
             };
-            let r = removed.map_err(|e| {
-                let e = e.to_string();
-                if e.starts_with(locations::STILL_NAMED) {
-                    format!(
-                        "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
-                    )
-                } else {
-                    e
-                }
+            let r = removed.map_err(|e| match e {
+                locations::ControlError::StillNamed(_) => format!(
+                    "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
+                ),
+                e => e.to_string(),
             })?;
             println!("已移除 {name}");
             println!(
@@ -622,22 +563,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 return Err(NOTHING_TO_PREVIEW.into());
             }
             if !changes.is_empty() {
-                let c = LocationCommand::Set {
-                    name: name.clone(),
-                    tags: tags.clone(),
-                    clear_tags,
-                    desired: desired
-                        .filter(|d| matches!(d, DesiredState::Enabled | DesiredState::Drained))
-                        .map(|d| locations::desired_name(d).to_string()),
-                    no_fallback,
-                    reserve: None,
-                    inherit_reserve: false,
-                    check_every: None,
-                    inherit_check_every: false,
-                    dry_run: true,
-                    auto_online: None,
-                };
-                preview_first(db, c, dry_run)?;
+                preview_first(db, &name, &changes, dry_run)?;
             }
             if dry_run {
                 return Ok(());
@@ -735,7 +661,7 @@ fn set_changes(
 }
 
 /// 带着 `--dry-run` 的 `location set`、`location remove` 预览哪个存储位置的什么改动。参数不合理、
-/// 没有可以预览的改动时说明，转给常驻进程之前就要核对。
+/// 没有可以预览的改动时说明。
 fn previewed(c: &LocationCommand) -> Result<(&str, Vec<LocationChange>), Failure> {
     match c {
         LocationCommand::Remove { name, .. } => Ok((name, vec![LocationChange::Remove])),
@@ -761,20 +687,64 @@ fn previewed(c: &LocationCommand) -> Result<(&str, Vec<LocationChange>), Failure
     }
 }
 
-/// 改之前先给出预览。`c` 是带着 `--dry-run` 的命令：有常驻进程时转给它（存储位置被它占着，只有它看得
-/// 到空间和在不在线），没有时在这里接入存储位置来算。`only` 是用户只要预览：这时算不出来就报错，
-/// 否则说一声、照样改。
-fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result<(), Failure> {
+/// 只预览这些改动的命令行参数（不含程序名）。
+fn preview_args(name: &str, changes: &[LocationChange]) -> Vec<String> {
+    let mut flags = Vec::new();
+    for c in changes {
+        match c {
+            LocationChange::Remove => {
+                return ["location", "remove", "--dry-run", "--", name]
+                    .map(String::from)
+                    .into();
+            }
+            // 预览的是整体替换成这些。
+            LocationChange::Tags(tags) => {
+                flags.push("--clear-tags".to_string());
+                flags.extend(tags.iter().map(|(k, v)| format!("--tag={k}={v}")));
+            }
+            LocationChange::Enable => flags.push("--desired=enabled".into()),
+            LocationChange::Drain { fallback } => {
+                flags.push("--desired=drained".into());
+                flags.extend((!fallback).then(|| "--no-fallback".into()));
+            }
+        }
+    }
+    let mut args = ["location", "set", "--dry-run"].map(String::from).to_vec();
+    args.extend(flags);
+    args.extend(["--".into(), name.into()]);
+    args
+}
+
+/// 恢复保护期间反正移除不了：不列出来问要不要移除。
+pub(crate) fn refuse_removal_while_held(meta: &Meta) -> Result<(), Failure> {
+    filestore_core::recovery::refuse_while_held(meta).map_err(|e| e.to_string())
+}
+
+/// 确认强制移除的命令。
+pub(crate) fn force_remove(name: &str) -> String {
+    format!("location remove {name} --force --yes")
+}
+
+/// 改之前先给出预览。有常驻进程时请它算（存储位置被它占着，只有它看得到空间和在不在线），没有时在
+/// 这里接入存储位置来算。`only` 是用户只要预览：这时算不出来就报错，否则说一声、照样改。
+fn preview_first(
+    db: &Option<PathBuf>,
+    name: &str,
+    changes: &[LocationChange],
+    only: bool,
+) -> Result<(), Failure> {
     let result = (|| {
-        // 只要预览时能走到这里，说明没有常驻进程：有的话整条命令已经转给它了。
         if let Some(path) = db
             && let Some(ep) = running_daemon(path)?
         {
-            return forward(&Command::Location(c), &ep);
+            let args: Vec<_> = preview_args(name, changes)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            return crate::remote::call(&ep, &args, None, &mut std::io::stdout().lock());
         }
         let o = open_all(db, Need::Report)?;
-        let (name, changes) = previewed(&c)?;
-        preview_here(&o, name, &changes).map(drop)
+        preview_here(&o, name, changes).map(drop)
     })();
     match result {
         Err(e) if !only => {
@@ -867,9 +837,7 @@ pub(crate) fn bring_online(
 fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
     use filestore_core::periodic::{self, CheckEvery};
     let global = periodic::global(meta).map_err(|e| e.to_string())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+    let now = SystemClock.now().0;
     let mut periodic_any = false;
     let mut off_any = false;
     for r in locations::list(meta).map_err(|e| e.to_string())? {
@@ -1064,11 +1032,11 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             } else if let Some(v) = value {
                 set_every(&meta, Some(Every::parse(&v)?)).map_err(|e| e.to_string())?;
             }
-            let (e, b) = every(&meta).map_err(|e| e.to_string())?;
+            let now = every(&meta).map_err(|e| e.to_string())?;
             println!(
                 "元数据库快照：{}{}（serve 或 mount 运行时按它做）",
-                e.describe(),
-                if b { "（内置默认）" } else { "" }
+                now.value.describe(),
+                now.note()
             );
         }
         MetadataCommand::SnapshotKeep { value, builtin } => {
@@ -1079,10 +1047,11 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             } else if let Some(v) = value {
                 set_keep(&meta, Some(v)).map_err(|e| e.to_string())?;
             }
-            let (n, b) = keep(&meta).map_err(|e| e.to_string())?;
+            let now = keep(&meta).map_err(|e| e.to_string())?;
             println!(
-                "每个存储位置留最新的 {n} 份元数据库快照{}（下一次放好快照之后清理）",
-                if b { "（内置默认）" } else { "" }
+                "每个存储位置留最新的 {} 份元数据库快照{}（下一次放好快照之后清理）",
+                now.value,
+                now.note()
             );
         }
         MetadataCommand::Recover {
@@ -1126,16 +1095,16 @@ pub(crate) fn print_snapshots(
     };
     let err = |e: filestore_core::data::DataError| e.to_string();
     let now = SystemClock.now().0;
-    let (every, every_builtin) = snapshot::every(meta).map_err(err)?;
-    let (keep, keep_builtin) = snapshot::keep(meta).map_err(err)?;
-    let mark = |b: bool| if b { "（内置默认）" } else { "" };
+    let every = snapshot::every(meta).map_err(err)?;
+    let keep = snapshot::keep(meta).map_err(err)?;
     w(
         out,
         format!(
-            "元数据库快照：{}{}，每个存储位置留最新的 {keep} 份{}",
-            every.describe(),
-            mark(every_builtin),
-            mark(keep_builtin)
+            "元数据库快照：{}{}，每个存储位置留最新的 {} 份{}",
+            every.value.describe(),
+            every.note(),
+            keep.value,
+            keep.note()
         ),
     )?;
     w(out, format!("文件系统 id：{}", meta.fs_id().map_err(err)?))?;
@@ -1447,8 +1416,6 @@ fn length(ms: u64) -> String {
     }
 }
 
-/// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
-/// 并给出记在元数据库里的上次检查。
 /// 任务的进度按什么计。
 fn unit(k: filestore_core::tasks::Kind) -> &'static str {
     use filestore_core::tasks::Kind;
@@ -1471,6 +1438,8 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
 /// `maintain tasks` 列出几条最近结束的任务。
 const FINISHED_SHOWN: usize = 20;
 
+/// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
+/// 并给出记在元数据库里的上次检查。
 pub(crate) fn print_tasks(
     tasks: Option<&filestore_core::tasks::Tasks>,
     layer: &filestore_core::data::DataLayer,
@@ -1620,11 +1589,7 @@ pub(crate) fn print_tasks(
             print_finished(out, &tasks.finished())?;
         }
     }
-    let names: std::collections::HashMap<_, _> = locations::list(meta)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|l| (l.id, l.name))
-        .collect();
+    let names = locations::names(meta).map_err(|e| e.to_string())?;
     if let Some(h) = hold_text(meta)? {
         w(out, format!("恢复保护：{h}"))?;
     }
@@ -1644,20 +1609,14 @@ pub(crate) fn print_tasks(
                 line.push_str(&format!("；隔离了 {} 份", c.repaired));
             }
             if !c.unreachable_at.is_empty() {
-                let at: Vec<&str> = c
-                    .unreachable_at
-                    .iter()
-                    .map(|l| names.get(l).map_or("已移除的存储位置", |n| n.as_str()))
-                    .collect();
+                let at: Vec<String> = c.unreachable_at.iter().map(|l| names.show(*l)).collect();
                 line.push_str(&format!("；接入不上的存储位置：{}", at.join("、")));
             }
             w(out, line)?;
         }
     }
     for p in layer.repair_pauses().map_err(|e| e.to_string())? {
-        let name = names
-            .get(&p.location)
-            .map_or("已移除的存储位置", |n| n.as_str());
+        let name = names.show(p.location);
         w(
             out,
             format!(
@@ -1672,7 +1631,6 @@ pub(crate) fn print_tasks(
     Ok(())
 }
 
-/// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
 /// 元数据库别的用户读得到时的提醒。
 pub(crate) fn exposed_text(meta: &Meta) -> Option<String> {
     let path = meta.path().filter(|_| meta.readable_by_others())?;
@@ -1682,6 +1640,7 @@ pub(crate) fn exposed_text(meta: &Meta) -> Option<String> {
     ))
 }
 
+/// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
 pub(crate) fn maintain_status(
     out: &mut dyn std::io::Write,
     meta: &Meta,
@@ -1691,14 +1650,7 @@ pub(crate) fn maintain_status(
 ) -> Result<(), Failure> {
     writeln!(out, "存储位置：").map_err(|e| e.to_string())?;
     write_locations(out, meta, live, daemon)?;
-    let copies = policy_store::get(meta)
-        .ok()
-        .and_then(|p| p.expected_placement.first().map(|r| r.count))
-        .map_or(1, |c| match c {
-            filestore_core::placement::Count::N(n) => n,
-            _ => 1,
-        });
-    let v = locations::overview(meta, copies).map_err(|e| e.to_string())?;
+    let survey = layer.survey().map_err(|e| e.to_string())?;
     let (total, free) = layer.capacity();
     writeln!(
         out,
@@ -1711,14 +1663,13 @@ pub(crate) fn maintain_status(
         out,
         "数据：{} 个 object，{} 字节，存下 {} 字节（压缩之后，一份副本）；可用空间 {free} / {total} 字节\
          （只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
-        v.object_count, v.object_bytes, v.stored_bytes
+        survey.objects.0, survey.objects.1, survey.stored_bytes
     )
     .map_err(|e| e.to_string())?;
     if let Some(w) = exposed_text(meta) {
         writeln!(out, "注意：{w}").map_err(|e| e.to_string())?;
     }
     // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
-    let survey = layer.survey().unwrap_or_default();
     let (fallback, fallback_bytes) = survey.fallback;
     if fallback > 0 {
         writeln!(
@@ -1756,34 +1707,26 @@ pub(crate) fn maintain_status(
              先用 metadata verify 看元数据库是否完好；是更新的版本写的就换用那个版本，不然只能从备份找回"
         ));
     }
-    if v.under_replicated_count > 0 {
+    for s in &survey.short {
         // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
-        let policy = policy_store::get(meta).map_err(|e| e.to_string())?;
-        let locations = live.locations();
-        let ideal = by_configuration(&locations);
-        let how = if plan(&policy, &ideal, &[]).full() {
-            "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
-        } else {
-            let selectors = policy.expected_placement.iter().map(|c| &c.selector);
-            let hint = policy_store::pending_hint(selectors, &locations);
+        let how = if s.unfillable {
+            let selectors = s.policy.expected_placement.iter().map(|c| &c.selector);
+            let hint = policy_store::pending_hint(selectors, &live.locations());
             let how = if hint.is_empty() {
-                "先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                "先改预期位置（fs policy、fs binding、fs requirement set），或者添加符合条件的存储位置、取消排空"
             } else {
                 &hint
             };
-            format!(
-                "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：{how}"
-            )
+            format!("按现在的存储位置，预期位置凑不满，maintain reconcile 补不齐：{how}")
+        } else {
+            "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
         };
-        todo.push(format!(
-            "{} 个 object 的副本不足：{how}",
-            v.under_replicated_count
-        ));
+        todo.push(format!("{} 个 object 的副本不足：{how}", s.object_count));
     }
-    if v.cache_only_count > 0 {
+    if survey.cache_only.0 > 0 {
         todo.push(format!(
             "{} 个 object 只有缓存副本，还没有持久副本：运行 maintain reconcile",
-            v.cache_only_count
+            survey.cache_only.0
         ));
     }
     let protected = survey.protected_cache.0;
@@ -1804,27 +1747,27 @@ pub(crate) fn maintain_status(
         };
         todo.push(format!("{}{what}", p.text));
     }
-    if v.quarantined_count > 0 {
+    let quarantined: usize = survey.locations.values().map(|o| o.quarantined_count).sum();
+    if quarantined > 0 {
         todo.push(format!(
-                    "{} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除",
-                    v.quarantined_count
+                    "{quarantined} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除"
                 ));
     }
     let waits = layer.waits().map_err(|e| e.to_string())?;
     if !waits.at.is_empty() {
-        let name = location_names(meta)?;
+        let names = locations::names(meta).map_err(|e| e.to_string())?;
         for (loc, w) in &waits.at {
             todo.push(format!(
                 "{} 份副本（到期的缓存副本、多余的副本）等 {} 上线、确认别的副本完好之后才删：接上它就会自动处理，用 maintain waiting 查看",
                 w.cache.0 + w.surplus.0,
-                name(loc)
+                names.show(*loc)
             ));
         }
         for (loc, (a, needs)) in &waits.short {
-            let needs: Vec<String> = needs.iter().map(&name).collect();
+            let needs: Vec<String> = needs.iter().map(|l| names.show(*l)).collect();
             todo.push(format!(
                 "{} 触到了保留空间，那里有 {} 份副本（{}）可以删，要先等 {} 上线，现在腾不出来",
-                name(loc),
+                names.show(*loc),
                 a.0,
                 filestore_core::reserve::size_text(a.1),
                 needs.join("、")
@@ -1833,17 +1776,16 @@ pub(crate) fn maintain_status(
     }
     let unread = layer.unconfirmed().map_err(|e| e.to_string())?;
     if unread != Default::default() {
-        todo.push(unread_text(&unread, &location_names(meta)?));
+        todo.push(unread_text(
+            &unread,
+            &locations::names(meta).map_err(|e| e.to_string())?,
+        ));
     }
     let pauses = layer.repair_pauses().map_err(|e| e.to_string())?;
     if !pauses.is_empty() {
-        let names: std::collections::HashMap<_, _> = locations::list(meta)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|l| (l.id, l.name))
-            .collect();
+        let names = locations::names(meta).map_err(|e| e.to_string())?;
         for p in pauses {
-            let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
+            let name = names.show(p.location);
             todo.push(format!(
                         "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
                         p.missing, p.corrupt
@@ -1943,7 +1885,11 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 writeln!(out, "{}", r.message()).map_err(|e| e.to_string())?;
             }
         }
-        MaintainCommand::Quarantine(c) => quarantine(db, c)?,
+        MaintainCommand::Quarantine(c) => {
+            // 补齐了没有要按接入的存储位置现算，所以和别的维护命令一样要接入存储位置。
+            let o = open_all(db, Need::Data)?;
+            quarantine(&o.layer, &o.meta, c, &mut std::io::stdout().lock())?;
+        }
         MaintainCommand::LiftRecoveryHold { yes } => {
             let meta = open_meta(db, true)?;
             let h = filestore_core::recovery::hold(&meta).map_err(|e| e.to_string())?;
@@ -1960,15 +1906,8 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
         MaintainCommand::ResumeRepair { location } => {
             let o = open_all(db, Need::Data)?;
-            let id = locations::list(&o.meta)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|l| l.name == location)
-                .map(|l| l.id)
-                .ok_or_else(|| format!("没有名为 {location} 的存储位置"))?;
-            if !o.layer.repair_paused_at(id).map_err(|e| e.to_string())? {
-                return Err(format!("{location} 没有暂停自动修复"));
-            }
+            let id = filestore_core::tasks::paused_location(&o.layer, &location)
+                .map_err(|e| e.to_string())?;
             let r = o
                 .layer
                 .resume_repair_with(id, &mut |_, _| true)
@@ -2045,7 +1984,7 @@ fn pending_lines(
     only: Option<filestore_core::storage::LocationId>,
 ) -> Result<Vec<PendingLine>, Failure> {
     use filestore_core::clock::{Clock, SystemClock};
-    let name = location_names(meta)?;
+    let names = locations::names(meta).map_err(|e| e.to_string())?;
     let now = SystemClock.now().0;
     let pending = layer.pending_deletes().map_err(|e| e.to_string())?;
     let absent = layer.absent_locations();
@@ -2069,7 +2008,11 @@ fn pending_lines(
                 m => format!("最早约 {m} 分钟后到期"),
             };
             PendingLine {
-                text: format!("{} 上 {} 份旧数据等待删除{size}，{when}", name(l), p.count),
+                text: format!(
+                    "{} 上 {} 份旧数据等待删除{size}，{when}",
+                    names.show(*l),
+                    p.count
+                ),
                 offline,
                 last_due_ms: p.last_due_ms,
             }
@@ -2090,12 +2033,9 @@ pub(crate) fn end_grace(
     let only = match location {
         None => None,
         Some(name) => Some(
-            locations::list(meta)
+            locations::by_name(meta, name)
                 .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|l| l.name == name)
-                .map(|l| l.id)
-                .ok_or(format!("没有名为 {name} 的存储位置"))?,
+                .id,
         ),
     };
     // 恢复保护期间不删：先说，不列出来问要不要删。
@@ -2189,11 +2129,7 @@ fn write_check_report(
     meta: &Meta,
     r: &filestore_core::data::CheckReport,
 ) -> Result<(), Failure> {
-    let names: std::collections::HashMap<_, _> = locations::list(meta)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|l| (l.id, l.name))
-        .collect();
+    let names = locations::names(meta).map_err(|e| e.to_string())?;
     let mut lines = vec![format!(
         "核对 {} 份副本{}：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
         r.checked,
@@ -2259,7 +2195,7 @@ fn write_check_report(
         ));
     }
     for p in layer.repair_pauses().map_err(|e| e.to_string())? {
-        let name = names.get(&p.location).map_or("已移除的存储位置", |n| n);
+        let name = names.show(p.location);
         lines.push(format!(
             "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
              这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查；\
@@ -2287,58 +2223,15 @@ pub(crate) fn run_in_daemon(
     no_wait: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), Failure> {
-    submit_and_wait(
-        tasks,
-        layer,
-        meta,
-        events,
-        kind,
-        None,
-        no_wait,
-        out,
-        move |layer, progress| filestore_core::tasks::execute(layer, kind, progress),
-    )
-}
-
-/// 同 [`run_in_daemon`]，做的事由 `work` 给出；`target` 是它针对什么。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn submit_and_wait(
-    tasks: &filestore_core::tasks::Tasks,
-    layer: &Arc<filestore_core::data::DataLayer>,
-    meta: &Meta,
-    events: &Arc<filestore_core::events::Events>,
-    kind: filestore_core::tasks::Kind,
-    target: Option<String>,
-    no_wait: bool,
-    out: &mut dyn std::io::Write,
-    work: impl FnOnce(
-        &filestore_core::data::DataLayer,
-        &mut dyn FnMut(usize, usize) -> bool,
-    ) -> Result<filestore_core::tasks::Report, filestore_core::data::DataError>
-    + Send
-    + 'static,
-) -> Result<(), Failure> {
-    use filestore_core::tasks::{Origin, Report};
-    let label = kind.label(Origin::Manual);
+    use filestore_core::tasks::Report;
     let report: Arc<std::sync::Mutex<Option<Report>>> = Default::default();
     let s = {
-        let (layer, events, report) = (layer.clone(), events.clone(), report.clone());
-        tasks.submit(
-            kind,
-            Origin::Manual,
-            target,
-            Box::new(move |task| {
-                let result = work(&layer, &mut |done, total| task.progress(done, total));
-                events.push(match &result {
-                    Ok(r) => r.message(),
-                    Err(e) => format!("{label}失败：{e}"),
-                });
-                if let Ok(r) = &result {
-                    *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
-                }
-                result
-            }),
-        )
+        let (layer, report) = (layer.clone(), report.clone());
+        tasks.start(events, kind, None, move |progress| {
+            let r = filestore_core::tasks::execute(&layer, kind, progress)?;
+            *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+            Ok(r)
+        })
     };
     let Some(finished) = follow(tasks, s, kind, no_wait, out)? else {
         return Ok(());
@@ -2359,6 +2252,19 @@ pub(crate) fn submit_and_wait(
                 return Err(LOST.into());
             }
         }
+    }
+    Ok(())
+}
+
+/// 等一个交给登记处的任务做完，写出结果的那一句话。
+pub(crate) fn follow_to_end(
+    tasks: &filestore_core::tasks::Tasks,
+    s: filestore_core::tasks::Submitted,
+    kind: filestore_core::tasks::Kind,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    if let Some(finished) = follow(tasks, s, kind, false, out)? {
+        writeln!(out, "{}", finished.message).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -2436,10 +2342,7 @@ pub(crate) fn follow(
 }
 
 /// 别的副本读不出来、因而没有删的：多少，读不出来的在哪里，怎么办。
-fn unread_text(
-    u: &filestore_core::data::Unconfirmed,
-    name: &impl Fn(&filestore_core::storage::LocationId) -> String,
-) -> String {
+fn unread_text(u: &filestore_core::data::Unconfirmed, names: &LocationNames) -> String {
     let mut out = format!(
         "{} 个 object 的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着",
         u.objects
@@ -2447,12 +2350,12 @@ fn unread_text(
     if !u.at.is_empty() {
         let at: Vec<String> =
             u.at.iter()
-                .map(|(l, n)| format!("{} 上 {n} 份", name(l)))
+                .map(|(l, n)| format!("{} 上 {n} 份", names.show(*l)))
                 .collect();
         out += &format!("（读不出来的：{}）", at.join("，"));
     }
     if !u.too_many.is_empty() {
-        let at: Vec<String> = u.too_many.iter().map(name).collect();
+        let at: Vec<String> = u.too_many.iter().map(|l| names.show(*l)).collect();
         out += &format!("；{} 上读不出来的太多，暂时不再读那里来确认", at.join("、"));
     }
     out + "：读出错的过一小时会再试，丢了、坏了的过一天；看看那些盘是不是坏了，修好之后运行 maintain check \
@@ -2471,7 +2374,7 @@ pub(crate) fn print_waiting(
     if waits.at.is_empty() {
         lines.push("没有等待确认的副本。".to_string());
     }
-    let name = location_names(meta)?;
+    let names = locations::names(meta).map_err(|e| e.to_string())?;
     let blobs: Vec<_> = waits.at.values().flat_map(|w| &w.listed).copied().collect();
     let files =
         filestore_core::naming::path::files_of_blobs(meta, &blobs).map_err(|e| e.to_string())?;
@@ -2480,14 +2383,17 @@ pub(crate) fn print_waiting(
             |what: &str, a: (usize, u64)| format!("{what} {} 份（{}）", a.0, size_text(a.1));
         lines.push(format!(
             "等 {} 上线，确认它上面的副本完好之后删除：{}，{}",
-            name(loc),
+            names.show(*loc),
             copies("到期的缓存副本", w.cache),
             copies("多余的副本", w.surplus)
         ));
-        let on: Vec<String> = w.on.iter().map(|(l, a)| copies(&name(l), *a)).collect();
+        let on: Vec<String> =
+            w.on.iter()
+                .map(|(l, a)| copies(&names.show(*l), *a))
+                .collect();
         lines.push(format!("  现在在：{}", on.join("，")));
         if w.with_others.0 > 0 {
-            let others: Vec<String> = w.others.iter().map(&name).collect();
+            let others: Vec<String> = w.others.iter().map(|l| names.show(*l)).collect();
             lines.push(format!(
                 "  其中 {}，还要 {} 一起上线",
                 copies("", w.with_others).trim_start(),
@@ -2510,35 +2416,18 @@ pub(crate) fn print_waiting(
             };
             lines.push(format!(
                 "  不想等：maintain drop-waiting {}{surplus}",
-                name(loc)
+                names.show(*loc)
             ));
         }
     }
     let unread = layer.unconfirmed().map_err(|e| e.to_string())?;
     if unread != Default::default() {
-        lines.push(unread_text(&unread, &name));
+        lines.push(unread_text(&unread, &names));
     }
     for l in lines {
         writeln!(out, "{l}").map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-/// 存储位置的名字，移除了的也说得出。
-fn location_names(
-    meta: &Meta,
-) -> Result<impl Fn(&filestore_core::storage::LocationId) -> String, Failure> {
-    let names: std::collections::HashMap<_, _> = locations::list(meta)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|l| (l.id, l.name))
-        .collect();
-    Ok(move |id: &filestore_core::storage::LocationId| {
-        names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| "已移除的存储位置".into())
-    })
 }
 
 /// 不等 `location` 上线直接删：没有给确认码时说明会删掉什么，返回 `None`；给了的返回要做的事。
@@ -2552,12 +2441,9 @@ pub(crate) fn drop_waiting_of(
     out: &mut dyn std::io::Write,
 ) -> Result<Option<filestore_core::data::DropWaiting>, Failure> {
     use filestore_core::reserve::size_text;
-    let id = locations::list(meta)
+    let id = locations::by_name(meta, location)
         .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|l| l.name == location)
-        .map(|l| l.id)
-        .ok_or_else(|| format!("没有名为 {location} 的存储位置"))?;
+        .id;
     if let Some(code) = confirm {
         let confirm = filestore_core::digest::Digest::parse(&code)
             .ok_or("确认码要照抄不带 --confirm 时给出的")?;
@@ -2610,7 +2496,7 @@ pub(crate) fn drop_waiting_of(
             "文件过了宽限期才真的删：到时候 {location} 还离线，也照删；那时别处已经没有副本的记录了（比如移除了 {location}），就不删，重新算作副本"
         ));
         lines.push(format!(
-            "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force --dry-run 先看会丢失什么"
+            "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force，先看会丢失什么"
         ));
         let mut again = format!("maintain drop-waiting {location}");
         if surplus {
@@ -2644,45 +2530,44 @@ fn elapsed(at: u64, now: u64) -> String {
     }
 }
 
-fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failure> {
+pub(crate) fn quarantine(
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    cmd: QuarantineCommand,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
     use filestore_core::data::{QuarantineReason, QuarantineSelection, Refill};
     use filestore_core::storage::ObjectId;
-    // 补齐了没有要按接入的存储位置现算，所以和别的维护命令一样要接入存储位置。
-    let o = open_all(db, Need::Data)?;
-    let records = locations::list(&o.meta).map_err(|e| e.to_string())?;
-    let name_of = |id| {
-        records
-            .iter()
-            .find(|r| r.id == id)
-            .map_or_else(|| id.to_string(), |r| r.name.clone())
-    };
+    let gone = |e: std::io::Error| e.to_string();
+    let names = locations::names(meta).map_err(|e| e.to_string())?;
     let id_of = |name: &str| {
-        records
-            .iter()
-            .find(|r| r.name == name)
-            .map(|r| r.id)
-            .ok_or_else(|| format!("没有名为 {name} 的存储位置"))
+        let found = locations::by_name(meta, name).map_err(|e| e.to_string())?;
+        Ok::<_, Failure>(found.id)
     };
     match cmd {
         QuarantineCommand::List => {
-            let list = o
-                .layer
+            let list = layer
                 .quarantined_replicas(QUARANTINE_LIST_LIMIT)
                 .map_err(|e| e.to_string())?;
             let t = &list.totals;
             if t.count == 0 {
-                println!("没有被隔离的副本。");
+                writeln!(out, "没有被隔离的副本。").map_err(gone)?;
                 return Ok(());
             }
-            println!(
-                "被隔离的副本 {} 份，文件占用 {} 字节；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
-                t.count, t.bytes, t.missing_count, t.blocked_count
-            );
+            writeln!(out, "被隔离的副本 {} 份，文件占用 {} 字节；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
+                t.count, t.bytes, t.missing_count, t.blocked_count).map_err(gone)?;
             for (id, at) in &t.by_location {
-                println!("  {}：{} 份，{} 字节", name_of(*id), at.count, at.bytes);
+                writeln!(
+                    out,
+                    "  {}：{} 份，{} 字节",
+                    names.show(*id),
+                    at.count,
+                    at.bytes
+                )
+                .map_err(gone)?;
             }
             let blobs: Vec<_> = list.copies.iter().filter_map(|q| q.blob).collect();
-            let files = filestore_core::naming::path::files_of_blobs(&o.meta, &blobs)
+            let files = filestore_core::naming::path::files_of_blobs(meta, &blobs)
                 .map_err(|e| e.to_string())?;
             for q in &list.copies {
                 let file = match q.blob.and_then(|b| files.get(&b)) {
@@ -2690,10 +2575,11 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     Some(f) => f.path.clone(),
                     None => "（没有文件指向它）".into(),
                 };
-                println!(
+                writeln!(
+                    out,
                     "{} {}  {}  {}  {}  {}",
                     q.object,
-                    name_of(q.location),
+                    names.show(q.location),
                     match q.reason {
                         QuarantineReason::Corrupt => format!("损坏 {} 字节", q.size),
                         QuarantineReason::Missing => "丢失".into(),
@@ -2705,10 +2591,11 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     },
                     file,
                     format_args!("{}前隔离", elapsed(q.at, SystemClock.now().0))
-                );
+                )
+                .map_err(gone)?;
             }
             if t.count > list.copies.len() {
-                println!("还有 {} 份没有列出。", t.count - list.copies.len());
+                writeln!(out, "还有 {} 份没有列出。", t.count - list.copies.len()).map_err(gone)?;
             }
         }
         QuarantineCommand::Delete {
@@ -2723,8 +2610,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     let id = ObjectId::parse(&object)
                         .ok_or_else(|| format!("认不出的 object id：{object}"))?;
                     let loc = id_of(&location)?;
-                    let listed = o
-                        .layer
+                    let listed = layer
                         .quarantined_replicas(usize::MAX)
                         .map_err(|e| e.to_string())?;
                     if !listed
@@ -2741,8 +2627,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                 }
                 _ => {
                     let loc = on.as_deref().map(id_of).transpose()?;
-                    let t = o
-                        .layer
+                    let t = layer
                         .quarantined_replicas(0)
                         .map_err(|e| e.to_string())?
                         .totals;
@@ -2754,7 +2639,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                         None => (t.count, t.bytes),
                     };
                     if count == 0 {
-                        println!("没有被隔离的副本。");
+                        writeln!(out, "没有被隔离的副本。").map_err(gone)?;
                         return Ok(());
                     }
                     (
@@ -2774,22 +2659,25 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     "会删除 {what}。删除后损坏的副本的文件交给待删除，过了宽限期删掉，之后找不回来；丢失的副本只删记录，之后把文件放回原处也不会自动认回，只有调和往那里补这个 object 时会核对它，内容对就沿用。确认要删就加上 --yes"
                 ));
             }
-            let done = o
-                .layer
+            let done = layer
                 .delete_quarantined(&which)
                 .map_err(|e| e.to_string())?;
-            println!(
+            writeln!(
+                out,
                 "已删除 {} 份被隔离的副本：{} 个文件（{} 字节）交给待删除，{} 份只删了记录",
                 done.count,
                 done.files,
                 done.bytes,
                 done.count - done.files
-            );
+            )
+            .map_err(gone)?;
             if done.kept > 0 {
-                println!(
+                writeln!(
+                    out,
                     "{} 份没有删：它们的 object 已经没有别的好副本，这一份是最后的指望",
                     done.kept
-                );
+                )
+                .map_err(gone)?;
             }
         }
     }
@@ -2797,6 +2685,12 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
 }
 
 pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), Failure> {
+    if let files::FileCommand::SpeedTest {
+        dir, mounted: true, ..
+    } = &cmd
+    {
+        return crate::speed_cmd::os_dir(dir);
+    }
     // 只有读写文件内容的命令才需要存储位置；ls、stat、mkdir、rm 等只动元数据。
     let need = if matches!(
         cmd,

@@ -20,13 +20,11 @@ use crate::data::{DataError, DataLayer};
 use crate::keys::store::{MasterStore, StoredMaster};
 use crate::keys::stream::{Head, OpenError, Sealer};
 use crate::keys::{KeyId, LockedKey, Secret};
-use crate::meta::Meta;
+use crate::meta::{Meta, Setting};
 use crate::placement::{DesiredState, LocationInfo, ObservedState};
 use crate::recovery::{self, TempFile};
 use crate::storage::{LocationId, ObjectStore, StorageError};
-
-const HOUR_MS: u64 = 3600 * 1000;
-const DAY_MS: u64 = 24 * HOUR_MS;
+use crate::util::{DAY_MS, HOUR_MS, parse_span};
 
 /// 内置默认的间隔：每 6 小时（初值，推测，没有实测）。
 pub const BUILTIN_EVERY: Every = Every::Every(6 * HOUR_MS);
@@ -94,15 +92,7 @@ impl Every {
             return Ok(Every::Off);
         }
         let bad = || format!("看不懂的间隔：{s}（例如 6h、1d，或者 off 表示不定期做）");
-        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (num, unit) = s.split_at(split);
-        let n: u64 = num.parse().map_err(|_| bad())?;
-        let unit_ms = match unit.trim().to_ascii_lowercase().as_str() {
-            "" | "h" | "小时" => HOUR_MS,
-            "d" | "天" => DAY_MS,
-            _ => return Err(bad()),
-        };
-        let ms = n.checked_mul(unit_ms).ok_or_else(bad)?;
+        let ms = parse_span(s, HOUR_MS).ok_or_else(bad)?;
         Every::from_api_ms(ms).and_then(|e| {
             if e == Every::Off {
                 Err("间隔至少 1 小时；不定期做请写 off".into())
@@ -122,10 +112,10 @@ impl Every {
     }
 }
 
-/// 生效的快照间隔，以及是不是内置默认。读不懂的设置按没有设置算。
-pub fn every(meta: &Meta) -> Result<(Every, bool), DataError> {
+/// 生效的快照间隔。读不懂的设置按没有设置算。
+pub fn every(meta: &Meta) -> Result<Setting<Every>, DataError> {
     let v = meta.get_param(EVERY_KEY)?;
-    let parsed = match v.as_deref() {
+    let own = match v.as_deref() {
         Some("off") => Some(Every::Off),
         Some(v) => v
             .parse::<u64>()
@@ -134,10 +124,7 @@ pub fn every(meta: &Meta) -> Result<(Every, bool), DataError> {
             .filter(|e| *e != Every::Off),
         None => None,
     };
-    Ok(match parsed {
-        Some(e) => (e, false),
-        None => (BUILTIN_EVERY, true),
-    })
+    Ok(Setting::new(own, BUILTIN_EVERY))
 }
 
 /// 设置快照间隔；`None` 改回内置默认。
@@ -149,18 +136,13 @@ pub fn set_every(meta: &Meta, value: Option<Every>) -> Result<(), DataError> {
     meta.put_param(EVERY_KEY, text.as_deref())
 }
 
-/// 生效的保留份数，以及是不是内置默认。读不懂的设置按没有设置算。
-pub fn keep(meta: &Meta) -> Result<(usize, bool), DataError> {
-    Ok(
-        match meta
-            .get_param(KEEP_KEY)?
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| (1..=MAX_KEEP).contains(n))
-        {
-            Some(n) => (n, false),
-            None => (BUILTIN_KEEP, true),
-        },
-    )
+/// 生效的保留份数。读不懂的设置按没有设置算。
+pub fn keep(meta: &Meta) -> Result<Setting<usize>, DataError> {
+    let own = meta.get_param(KEEP_KEY)?.and_then(|v| v.parse().ok());
+    Ok(Setting::new(
+        own.filter(|n| (1..=MAX_KEEP).contains(n)),
+        BUILTIN_KEEP,
+    ))
 }
 
 /// 设置保留份数（1 到 [`MAX_KEEP`]）；`None` 改回内置默认。
@@ -595,19 +577,19 @@ pub(crate) fn raise_seq(meta: &Meta, seq: u64) -> Result<(), DataError> {
 pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     if meta.get_param(SOON_KEY)?.is_some() {
         let failed = last(meta)?.0.filter(|l| !l.ok());
-        let now = crate::tasks::now_ms();
+        let now = crate::util::now_ms();
         return Ok(Some(
             failed
                 .filter(|l| l.at_ms <= now)
                 .map_or(0, |l| l.at_ms.saturating_add(RETRY_MS)),
         ));
     }
-    let (every, _) = every(meta)?;
+    let every = every(meta)?.value;
     let Some(every) = every.ms() else {
         return Ok(None);
     };
     let (last, last_ok) = last(meta)?;
-    let now = crate::tasks::now_ms();
+    let now = crate::util::now_ms();
     let mut next = last_ok
         .filter(|t| *t <= now)
         .map_or(0, |t| t.saturating_add(every));
@@ -625,7 +607,7 @@ pub fn next_at(meta: &Meta) -> Result<Option<u64>, DataError> {
 pub fn due_at(layer: &DataLayer) -> Result<Option<u64>, DataError> {
     let meta = layer.meta();
     let regular = next_at(meta)?;
-    let now = crate::tasks::now_ms();
+    let now = crate::util::now_ms();
     let last = last(meta)?.0.filter(|l| l.at_ms <= now);
     let mut next = regular;
     let size = last.as_ref().map_or(0, |r| r.size);
@@ -675,11 +657,7 @@ fn replacing_leaked(meta: &Meta, loc: LocationId) -> Result<bool, DataError> {
 
 /// 请求尽快做一次快照：启用了加密、换了主密钥之后，存储位置上的旧快照要换掉。
 pub(crate) fn ask_soon(c: &rusqlite::Connection) -> Result<(), DataError> {
-    c.execute(
-        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, '1')",
-        [SOON_KEY],
-    )?;
-    Ok(())
+    crate::meta::set_param(c, SOON_KEY, Some("1"))
 }
 
 /// 一个存储位置上最近一次放好的快照：这之后没有改动就不用再放。
@@ -753,7 +731,7 @@ fn note_backup(meta: &Meta, master: KeyId, dest: &Path) -> Result<(), DataError>
     all.push(EncryptedBackups {
         master,
         count,
-        at_ms: crate::tasks::now_ms(),
+        at_ms: crate::util::now_ms(),
         name: name.to_string_lossy().replace(['\n', '\r'], " "),
     });
     let line = |b: &EncryptedBackups| format!("{} {} {} {}", b.master, b.count, b.at_ms, b.name);
@@ -872,7 +850,7 @@ fn lock_for(meta: &Meta) -> Result<Option<Lock>, DataError> {
         return Ok(None);
     };
     let secret = meta.master(id).map_err(|e| {
-        DataError::Invalid(match e {
+        DataError::NotNow(match e {
             crate::keys::KeyError::NoMaster(id) => format!(
                 "元数据库快照和备份要用主密钥加密，这台机器上没有它（编号 {}）：先导入它的备份（key import，或者网页的“加密”页）",
                 id.short()
@@ -984,26 +962,26 @@ pub fn take_with(
 ) -> Result<SnapshotReport, DataError> {
     let meta = layer.meta();
     let mut report = SnapshotReport {
-        at_ms: crate::tasks::now_ms(),
+        at_ms: crate::util::now_ms(),
         ..Default::default()
     };
-    let fail = |mut report: SnapshotReport, e: String| {
-        report.error = Some(e.clone());
+    let fail = |mut report: SnapshotReport, e: DataError| {
+        report.error = Some(e.to_string());
         record(meta, &report);
-        Err(DataError::Invalid(format!("没有取成：{e}")))
+        Err(e.told("没有取成：", ""))
     };
     let mut locations = layer.location_view();
     if locations.is_empty() {
-        return Err(DataError::Invalid(
+        return Err(DataError::NotNow(
             "还没有存储位置，没有地方放：先添加存储位置".into(),
         ));
     }
     locations.sort_by(|a, b| a.name.cmp(&b.name));
     let fs_id = match meta.fs_id() {
         Ok(id) => id,
-        Err(e) => return fail(report, e.to_string()),
+        Err(e) => return fail(report, e),
     };
-    let (keep, _) = keep(meta)?;
+    let keep = keep(meta)?.value;
     let total = locations.len();
     let refused: Vec<Option<String>> = locations.iter().map(|l| cannot_take(layer, l, 0)).collect();
     if refused.iter().all(Option::is_some) {
@@ -1013,7 +991,7 @@ pub fn take_with(
                 .push((l.name.clone(), why.unwrap_or_default()));
         }
         record(meta, &report);
-        return Err(DataError::Invalid(report.failure()));
+        return Err(DataError::NotNow(report.failure()));
     }
     if !progress(0, total) {
         report.cancelled = true;
@@ -1021,7 +999,7 @@ pub fn take_with(
         return Ok(report);
     }
     if let Err(e) = room_for_copy(meta) {
-        return fail(report, e);
+        return fail(report, DataError::NotNow(e));
     }
     // 尽快做一次的请求：做着的时候又来的留着。
     let asked = meta.get_param(SOON_KEY)?.is_some();
@@ -1033,7 +1011,7 @@ pub fn take_with(
             let _ = meta.with(|c| ask_soon(c));
         }
     };
-    let fail = |report: SnapshotReport, e: String| {
+    let fail = |report: SnapshotReport, e: DataError| {
         ask_again(&SnapshotReport::default());
         fail(report, e)
     };
@@ -1045,34 +1023,37 @@ pub fn take_with(
         match lock_for(meta) {
             Ok(l) if l.as_ref().is_none_or(|l| Some(l.master.0) == now) => break l,
             Ok(_) => {}
-            Err(e) => return fail(report, e.to_string()),
+            Err(e) => return fail(report, e),
         }
     };
     let master = lock.as_ref().map(|l| l.master.0);
     // 先记下序号再取：快照里的序号就是它自己的，从它恢复之后接着往下排。
     let seq = match next_seq(meta) {
         Ok(n) => n,
-        Err(e) => return fail(report, e.to_string()),
+        Err(e) => return fail(report, e),
     };
     if let Err(e) = meta.put_param(TAKEN_KEY, Some(&report.at_ms.to_string())) {
-        return fail(report, e.to_string());
+        return fail(report, e);
     }
     let tmp = temp_file(meta);
     if let Err(e) = meta.snapshot_to(&tmp.0) {
-        return fail(report, e.to_string());
+        return fail(report, e);
     }
     let digest = match content_digest(&tmp.0) {
         Ok(d) => d,
-        Err(e) => return fail(report, e.to_string()),
+        Err(e) => return fail(report, e),
     };
     let packed = temp_file(meta);
     if let Err(e) = pack(&tmp.0, &packed.0, lock.as_ref()) {
-        return fail(report, format!("压缩取好的快照时出错：{e}"));
+        return fail(
+            report,
+            DataError::NotNow(format!("压缩取好的快照时出错：{e}")),
+        );
     }
     drop(tmp);
     let (size, crc) = match sum_file(&packed.0) {
         Ok(v) => v,
-        Err(e) => return fail(report, format!("读不出取好的快照：{e}")),
+        Err(e) => return fail(report, DataError::NotNow(format!("读不出取好的快照：{e}"))),
     };
     let name = SnapshotName {
         fs_id: fs_id.clone(),
@@ -1178,7 +1159,7 @@ pub fn take_with(
     if report.ok() || report.cancelled {
         Ok(report)
     } else {
-        Err(DataError::Invalid(report.failure()))
+        Err(DataError::NotNow(report.failure()))
     }
 }
 
@@ -1731,7 +1712,7 @@ const LISTED: usize = 8;
 /// 有两段历史、要用户指定用哪一份时的说法：两段各有哪些快照。
 fn two_histories(found: &[Found], later: &[&Found]) -> String {
     let list = |v: Vec<&Found>| {
-        let now = crate::tasks::now_ms();
+        let now = crate::util::now_ms();
         let mut out = String::new();
         for f in v.iter().take(LISTED) {
             out += &format!(

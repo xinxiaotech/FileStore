@@ -509,7 +509,6 @@ name = "filestore-web"
 version = "0.0.0"
 dependencies = [
  "filestore-core",
- "tempfile",
 ]
 
 [[package]]

@@ -731,10 +731,4 @@ fn secret_values_are_neither_shown_nor_repeated() {
         });
         assert!(!e.contains("hunt") && !e.contains('秘'), "{n}：{e}");
     }
-    let shown = r.registry.shown_config("naughty", &config);
-    assert!(shown.contains(&("token".into(), None)), "{shown:?}");
-    assert!(shown.contains(&("mode".into(), Some("leaks-late".into()))));
-    // 说明文件不在了就分不清哪些是密钥：都不给。
-    let unknown = r.registry.shown_config("gone", &config);
-    assert!(unknown.iter().all(|(_, v)| v.is_none()));
 }

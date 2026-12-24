@@ -326,6 +326,54 @@ pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError
     result
 }
 
+/// 创建文件系统时不指定 tile 大小用的。
+pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// 读 `param` 表里的一项（文件系统级的设置、记着的时间等）。
+pub(crate) fn param(c: &Connection, key: &str) -> Result<Option<String>, DataError> {
+    Ok(c.prepare_cached("SELECT value FROM param WHERE key=?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()?)
+}
+
+/// 写 `param` 表里的一项；`None` 删掉它。
+pub(crate) fn set_param(c: &Connection, key: &str, value: Option<&str>) -> Result<(), DataError> {
+    match value {
+        Some(v) => c.execute(
+            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
+            [key, v],
+        )?,
+        None => c.execute("DELETE FROM param WHERE key=?1", [key])?,
+    };
+    Ok(())
+}
+
+/// 一项设置现在的值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setting<T> {
+    pub value: T,
+    /// 用户没有设置（或者记着的读不懂），这是内置默认。
+    pub builtin: bool,
+}
+
+impl<T> Setting<T> {
+    pub(crate) fn new(own: Option<T>, builtin: T) -> Self {
+        Self {
+            builtin: own.is_none(),
+            value: own.unwrap_or(builtin),
+        }
+    }
+
+    /// 跟在值后面的说明：是内置默认时说出来。
+    pub fn note(&self) -> &'static str {
+        if self.builtin {
+            "（内置默认）"
+        } else {
+            ""
+        }
+    }
+}
+
 pub struct Meta {
     /// 关闭之后是 `None`（见 [`Meta::close`]）。
     conn: Mutex<Option<Connection>>,
@@ -531,25 +579,19 @@ impl Meta {
 
     /// 文件系统 id：创建文件系统时生成的 128 位随机数，写成 32 个十六进制字符。快照的名字带着它。
     pub fn fs_id(&self) -> Result<String, DataError> {
-        self.param("fs_id")?
+        self.get_param("fs_id")?
             .filter(|v| crate::util::parse_hex16(v).is_some())
             .ok_or_else(|| DataError::Meta("没有文件系统 id".into()))
     }
 
-    /// 读一个文件系统设置（`param` 表）。同一个库里别的模块（快照的设置）用。
+    /// 同 [`param`]。
     pub(crate) fn get_param(&self, key: &str) -> Result<Option<String>, DataError> {
-        self.param(key)
+        self.with(|c| param(c, key))
     }
 
-    /// 写一个文件系统设置；`None` 删掉它。
+    /// 同 [`set_param`]。
     pub(crate) fn put_param(&self, key: &str, value: Option<&str>) -> Result<(), DataError> {
-        match value {
-            Some(v) => self.set_param(key, v),
-            None => self.with(|c| {
-                c.execute("DELETE FROM param WHERE key=?1", [key])?;
-                Ok(())
-            }),
-        }
+        self.with(|c| set_param(c, key, value))
     }
 
     /// 把元数据库的一致快照写到 `dest`（不能已存在）。可以在使用中进行：
@@ -592,13 +634,18 @@ impl Meta {
         Ok(())
     }
 
-    /// 在连接上执行一段操作。需要事务的由调用方自己开。
+    /// 拿着连接的操作崩溃过也接着用：没有提交的事务在丢掉时已经退回，不在事务里的一次只做一条语句，所以
+    /// 库里没有做了一半的。
+    fn conn(&self) -> MutexGuard<'_, Option<Connection>> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 在连接上执行一段操作。需要事务的由调用方自己开；不止一条改动的都要放在事务里。
     pub fn with<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        let mut conn: MutexGuard<'_, Option<Connection>> = self.conn.lock().unwrap();
-        match conn.as_mut() {
+        match self.conn().as_mut() {
             Some(c) => f(c),
             None => Err(stopped()),
         }
@@ -642,7 +689,7 @@ impl Meta {
             drop(self.readers.changed.wait_timeout_while(open, limit, left));
         }
         let detached = self.detached();
-        let Some(conn) = self.conn.lock().unwrap().take() else {
+        let Some(conn) = self.conn().take() else {
             return Ok(());
         };
         // 还有别的连接（卡住的快照）时，关闭这个连接不会写回：先写回一次。
@@ -716,72 +763,54 @@ impl Meta {
         })
     }
 
-    fn param(&self, key: &str) -> Result<Option<String>, DataError> {
-        self.with(|c| {
-            Ok(
-                c.query_row("SELECT value FROM param WHERE key=?1", [key], |r| r.get(0))
-                    .optional()?,
-            )
-        })
-    }
-
-    fn set_param(&self, key: &str, value: &str) -> Result<(), DataError> {
-        self.with(|c| {
-            c.execute(
-                "INSERT INTO param(key, value) VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            )?;
-            Ok(())
-        })
-    }
-
     /// 文件系统名称：只用来显示，可以随时改；没起过名字时是 `None`。
     pub fn fs_name(&self) -> Result<Option<String>, DataError> {
-        Ok(self.param("name")?.filter(|n| !n.is_empty()))
+        Ok(self.get_param("name")?.filter(|n| !n.is_empty()))
     }
 
     /// 设置文件系统名称；首尾的空白去掉，空串表示清除。
     pub fn set_fs_name(&self, name: &str) -> Result<(), DataError> {
-        self.set_param("name", name.trim())
+        self.put_param("name", Some(name.trim()))
     }
 
     /// 文件系统的创建时间（毫秒）。
     pub fn created_at(&self) -> Result<u64, DataError> {
-        self.param("created_at")?
+        self.get_param("created_at")?
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| DataError::Meta("没有创建时间".into()))
     }
 
     /// 记下一次成功的备份：时间（毫秒）和备份到的文件。界面据此提醒多久没备份了。
     pub fn record_backup(&self, now_ms: u64, target: &str) -> Result<(), DataError> {
-        self.set_param("last_backup_at", &now_ms.to_string())?;
-        self.set_param("last_backup_target", target)
+        self.put_param("last_backup_at", Some(&now_ms.to_string()))?;
+        self.put_param("last_backup_target", Some(target))
     }
 
     /// 上一次备份的时间（毫秒）和目标；没有备份过是 `None`。
     pub fn last_backup(&self) -> Result<Option<(u64, String)>, DataError> {
-        let at = self.param("last_backup_at")?.and_then(|v| v.parse().ok());
-        let target = self.param("last_backup_target")?;
+        let at = self
+            .get_param("last_backup_at")?
+            .and_then(|v| v.parse().ok());
+        let target = self.get_param("last_backup_target")?;
         Ok(at.map(|at| (at, target.unwrap_or_default())))
     }
 
     /// 记下一次整体检查的结果（数据层编码的一行文字）。
     pub(crate) fn record_check(&self, line: &str) -> Result<(), DataError> {
-        self.set_param("last_check", line)
+        self.put_param("last_check", Some(line))
     }
 
     pub(crate) fn last_check(&self) -> Result<Option<String>, DataError> {
-        self.param("last_check")
+        self.get_param("last_check")
     }
 
     /// 记下一轮做完的定期检查的结果（写法和整体检查的一样）。
     pub(crate) fn record_periodic_check(&self, line: &str) -> Result<(), DataError> {
-        self.set_param("last_periodic_check", line)
+        self.put_param("last_periodic_check", Some(line))
     }
 
     pub(crate) fn last_periodic_check(&self) -> Result<Option<String>, DataError> {
-        self.param("last_periodic_check")
+        self.get_param("last_periodic_check")
     }
 
     pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
@@ -986,5 +1015,47 @@ mod tests {
             .with(|c| Ok(c.query_row("SELECT value FROM param WHERE key='n'", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(n, "2");
+    }
+
+    /// 事务做到一半崩溃：没有提交的一点不留，之后照常读写、关闭。
+    #[test]
+    fn a_panic_halfway_through_a_transaction_leaves_nothing_and_does_not_stop_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Meta::open(&dir.path().join("fs.db")).unwrap();
+        let count = |c: &Connection| -> Result<i64, DataError> {
+            Ok(c.query_row("SELECT COUNT(*) FROM param", [], |r| r.get(0))?)
+        };
+        let add = "INSERT INTO param(key, value) VALUES(?1, '1')";
+        m.with(|c| Ok(c.execute(add, ["a"])?)).unwrap();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.with(|c| -> Result<(), DataError> {
+                let tx = c.transaction()?;
+                tx.execute(add, ["b"])?;
+                tx.execute("DELETE FROM param WHERE key='a'", [])?;
+                // 查询读到一半，语句还开着。
+                let mut st = tx.prepare_cached("SELECT key FROM param")?;
+                let mut rows = st.query([])?;
+                rows.next()?;
+                panic!("测试");
+            })
+        }));
+        assert!(died.is_err());
+        let keys = |c: &mut Connection| {
+            let sql = "SELECT group_concat(key) FROM param";
+            Ok(c.query_row(sql, [], |r| r.get::<_, String>(0))?)
+        };
+        assert_eq!(m.with(keys).unwrap(), "a");
+        // 能再开事务：上一个没有留着。
+        m.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute(add, ["c"])?;
+            Ok(tx.commit()?)
+        })
+        .unwrap();
+        assert_eq!(
+            (m.with(|c| count(c)).unwrap(), m.read(count).unwrap()),
+            (2, 2)
+        );
+        m.close().unwrap();
     }
 }

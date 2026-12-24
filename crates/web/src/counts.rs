@@ -14,6 +14,7 @@ use filestore_core::placement::Locations;
 use filestore_core::policy_preview;
 use filestore_core::policy_store::{self, PolicyConfig};
 use filestore_core::storage::LocationId;
+use filestore_core::util::now_ms;
 
 use crate::Services;
 
@@ -165,11 +166,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now_ms() -> u64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |d| d.as_millis() as u64)
-}
-
 /// 每条绑定命中的文件数，和一条都没有命中的文件数。
 type Hits = (Vec<usize>, usize);
 
@@ -196,7 +192,7 @@ pub(crate) fn survey(svc: &Services, fresh: bool) -> Option<Arc<Counted<Survey>>
 
 /// 等待确认的副本，和别的副本读不出来、因而没有删的。和 [`survey`] 一样留着再用一会儿。
 pub(crate) fn waits(svc: &Services, fresh: bool) -> Option<Arc<Counted<(Waits, Unconfirmed)>>> {
-    let window = filestore_core::confirm_window::get(&svc.meta).ok()?.0;
+    let window = filestore_core::confirm_window::get(&svc.meta).ok()?.value;
     let key = format!("{}\n{window}", situation(svc)?);
     let layer = svc.layer.clone();
     let count = move || Some((layer.waits().ok()?, layer.unconfirmed().ok()?));

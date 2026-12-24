@@ -567,6 +567,8 @@ pub(crate) fn in_daemon(
             lost: true, yes, ..
         } => start_over(meta, live, layer, yes, out),
         KeyCommand::Change { leaked, .. } => change(meta, layer, leaked, out),
-        _ => Err("这条命令不能转给运行中的服务".into()),
+        KeyCommand::Status | KeyCommand::Backup { .. } | KeyCommand::Confirm => {
+            Err("这条命令不能转给运行中的服务".into())
+        }
     }
 }

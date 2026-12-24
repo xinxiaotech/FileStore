@@ -11,8 +11,6 @@ export interface AccessInfo {
   viaProxy: boolean
   /** 有没有设置登录。 */
   auth: boolean
-  /** 没有登录时也接受用别的地址打开的请求。 */
-  anyHost: boolean
   /** 这个页面能不能开关 WebDAV：设置了登录，或者是在那台机器上打开的。 */
   canChange: boolean
   /** byFlag：这次启动带了 `--webdav`。recorded：本机配置里记着打开，不带它启动也会打开。没有开时 address 是开了之后的地址。 */

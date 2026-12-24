@@ -252,7 +252,7 @@ fn a_bad_due_replica_is_judged_on_all_replicas_of_its_object() {
     assert_eq!((r.checked, r.corrupt.len()), (0, 0));
 }
 
-/// 界面上各存储位置到期的份数，和定期检查自己算的一样；不定期检查的没有。持久副本不够的另外数。
+/// 界面上各存储位置到期的份数，和定期检查自己算的一样；不定期检查的没有。
 #[test]
 fn the_survey_counts_what_is_due_like_the_periodic_check() {
     let m = Multi::new(3, copies(3));
@@ -278,5 +278,4 @@ fn the_survey_counts_what_is_due_like_the_periodic_check() {
     assert_eq!((due(0), due(1)), ((2, 12), (2, 12)));
     let want = [(lid(0), due(0)), (lid(1), due(1))];
     assert_eq!(s.due, want.into_iter().collect());
-    assert_eq!((s.short_of(4), s.short_of(3), s.short_of(2)), (3, 1, 0));
 }

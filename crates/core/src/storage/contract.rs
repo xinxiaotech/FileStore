@@ -541,7 +541,7 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
         let _ = two.close();
         want("它读身份标记", seen, Ok(Some(self.id)))?;
         match claimed {
-            Err(StorageError::NeedsAttention(_)) => {}
+            Err(StorageError::Busy(_)) => {}
             Ok(()) => {
                 return Err(
                     "它也接入了：接入时要占住存储位置，不能让两个程序同时用（见 claim）".into(),

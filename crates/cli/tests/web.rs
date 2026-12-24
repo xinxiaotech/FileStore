@@ -435,7 +435,24 @@ fn browse_upload_download_delete_and_guard_rails() {
         let url = format!("/api/location/desired?name=d2&desired={d}");
         http(&addr, "POST", &url, &[X], b"").0
     };
-    assert_eq!((set("drained"), set("pending")), (400, 400));
+    assert_eq!((set("drained"), set("pending")), (409, 400));
+    // 没有这个存储位置：不论做什么都是 404。
+    for what in [
+        "desired?desired=enabled&",
+        "desired?desired=drained&",
+        "cancel-drain?",
+        "online?",
+        "remove?",
+        "tags?tags=a%3Db&",
+        "rename?new_name=x&",
+        "reserve?bytes=1&",
+        "auto-online?state=on&",
+        "speed-test?",
+        "encryption?to=off&",
+    ] {
+        let url = format!("/api/location/{what}name=nope");
+        assert_eq!(http(&addr, "POST", &url, &[X], b"").0, 404, "{what}");
+    }
     assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
     let disk3 = dir.path().join("disk3");
     std::fs::create_dir(&disk3).unwrap();
@@ -472,7 +489,7 @@ fn browse_upload_download_delete_and_guard_rails() {
             b""
         )
         .0,
-        400
+        409
     );
     assert_eq!(
         http(
@@ -494,7 +511,7 @@ fn browse_upload_download_delete_and_guard_rails() {
             b""
         )
         .0,
-        400
+        409
     );
     // 使用中的不能直接移除。先排空再改放置设置：下面要求两份，它还在用的话，常驻进程随时会往这里
     // 复制，而别处放不下第二份，就排不空了。
@@ -1243,6 +1260,51 @@ fn commands_coexist_with_a_running_serve() {
             .success()
     );
     assert_eq!(std::fs::read(&saved).unwrap(), b"blob data");
+    // 相对路径按命令行的当前目录算，不是 serve 的；参数原样转过去，不管写在哪里、是不是 UTF-8。
+    let here = dir.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    std::fs::write(here.join("in.txt"), b"relative").unwrap();
+    let run_here = |args: &[&std::ffi::OsStr]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.current_dir(&here).args(args).arg("--db").arg(&db);
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        o
+    };
+    let words = |line: &'static str| line.split(' ').map(AsRef::as_ref).collect::<Vec<_>>();
+    run_here(&words("file put /docs/rel.txt --file ./in.txt"));
+    run_here(&words("metadata backup sub.db --plain"));
+    assert!(here.join("sub.db").exists());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"odd-\xff.db");
+        run_here(&["metadata".as_ref(), "backup".as_ref(), odd]);
+        assert!(here.join(odd).exists());
+    }
+    let mut read = words("blob read --out out.bin --offset 5");
+    read.push(id.as_ref());
+    let o = run_here(&read);
+    assert!(o.stdout.is_empty());
+    assert_eq!(std::fs::read(here.join("out.bin")).unwrap(), b"data");
+    // 不带 --dry-run 的设置也先请 serve 算预览，再改。
+    let o = run_here(&words(
+        "location set disk1 --tag kind=hdd --desired drained --no-fallback",
+    ));
+    let said = text(&o);
+    assert!(
+        said.starts_with("预览") && !said.contains("没能预览"),
+        "{said}"
+    );
+    run_here(&words("location cancel-drain disk1"));
+    assert!(text(&run(&["location", "list"])).contains("enabled  [kind=hdd]"));
+    // serve 那边不合要求的参数一样拒绝，说的是同一句话。
+    let o = run(&["location", "set", "disk1", "--dry-run"]);
+    assert!(
+        !o.status.success() && text(&o).contains("--dry-run 只预览"),
+        "{}",
+        text(&o)
+    );
     // 连接信息只有本人能读；令牌不对的连接被拒绝，什么也执行不了。
     let ep = dir.path().join("fs.db.daemon.addr");
     #[cfg(unix)]
@@ -1256,7 +1318,7 @@ fn commands_coexist_with_a_running_serve() {
     let text_ep = std::fs::read_to_string(&ep).unwrap();
     let cmd_addr = text_ep.split(' ').next().unwrap();
     let mut c = TcpStream::connect(cmd_addr).unwrap();
-    c.write_all(b"FILESTORE-CLI 1 wrong\n").unwrap();
+    c.write_all(b"FILESTORE-CLI 2 wrong\n").unwrap();
     let mut reply = Vec::new();
     c.read_to_end(&mut reply).unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("令牌不对"));
@@ -1285,20 +1347,13 @@ fn commands_coexist_with_a_running_serve() {
         "{}",
         text(&o)
     );
-    // 其他会改动数据的命令不能转发，说明原因。
-    for args in [
-        &["location", "remove", "disk1"][..],
-        &["maintain", "quarantine", "list"],
-        &["maintain", "quarantine", "delete", "--all", "--yes"],
-    ] {
-        let o = run(args);
-        assert!(!o.status.success(), "{args:?}");
-        assert!(
-            text(&o).contains("serve 或 mount 正在使用"),
-            "{args:?}: {}",
-            text(&o)
-        );
-    }
+    // 移除存储位置不能转发，说明原因。
+    let o = run(&["location", "remove", "disk1"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("serve 或 mount 正在使用"), "{}", text(&o));
+    let o = run(&["location", "remove", "disk1", "--force", "--yes"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("serve 或 mount 正在使用"), "{}", text(&o));
     // 查看后台任务：转给 serve 回答，列出网页上开始的任务和定期任务的安排。
     let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
     assert_eq!(c, 200);
@@ -1807,9 +1862,14 @@ fn serve_two_copies_of(dir: &Path, tile: &str, extra: &[&str]) -> (Server, Strin
         );
     }
     cli(&db, &["fs", "policy", "--copies", "2"]);
+    serve(&db, extra)
+}
+
+/// 对已有的文件系统启动服务，返回它和网页的地址。
+fn serve(db: &Path, extra: &[&str]) -> (Server, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
-        .arg(&db)
+        .arg(db)
         .args(["serve", "--listen", "127.0.0.1:0"])
         .args(extra)
         .stderr(Stdio::piped())
@@ -1887,8 +1947,12 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
         p.contains("符合条件的存储位置不够") && !p.contains("没有接入"),
         "{p}"
     );
-    let p = run(&["location", "remove", "d1", "--dry-run"]);
-    assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    // 强制移除不带 --yes 时一样由它算，说清楚没有移除、要怎样才移除。
+    for flag in ["--dry-run", "--force"] {
+        let p = run(&["location", "remove", "d1", flag]);
+        assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+        assert!(p.contains("没有移除 d1") && p.contains("停下 serve"), "{p}");
+    }
     // 参数和没有常驻进程时一样先核对：不对的、没有可预览的都报错，不说成“不会引起复制”。
     for (args, why) in [
         (&["--desired", "nope"][..], "期望状态只能是"),
@@ -2460,6 +2524,47 @@ fn files_under(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// 服务运行时，检查叫人去运行的几条命令都转给它做，不拒绝。
+#[test]
+fn quarantine_and_resume_repair_work_while_serve_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _) = serve_two_copies(dir.path());
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.arg("--db").arg(&db).args(args).stdin(Stdio::null());
+        let out = c.output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let local = dir.path().join("local.bin");
+    for i in 0..12 {
+        std::fs::write(&local, [i as u8; 500]).unwrap();
+        let (path, from) = (format!("/f{i}"), local.to_str().unwrap());
+        assert!(run(&["file", "put", &path, "--file", from]).0);
+    }
+    let (ok, s) = run(&["maintain", "quarantine", "list"]);
+    assert!(ok && s.contains("没有被隔离的副本"), "{s}");
+    std::fs::remove_dir_all(dir.path().join("d1").join("object")).unwrap();
+    let (ok, s) = run(&["maintain", "check"]);
+    assert!(ok && s.contains("maintain resume-repair d1"), "{s}");
+    for (name, why) in [("nope", "没有名为 nope"), ("d2", "d2 没有暂停自动修复")] {
+        let (ok, s) = run(&["maintain", "resume-repair", name]);
+        assert!(!ok && s.contains(why), "{s}");
+    }
+    let (ok, s) = run(&["maintain", "resume-repair", "d1"]);
+    assert!(ok && s.contains("处理 12 份暂缓修复的副本，隔离 12"), "{s}");
+    let (ok, s) = run(&["maintain", "quarantine", "list"]);
+    assert!(ok && s.contains("被隔离的副本 12 份"), "{s}");
+    let (ok, s) = run(&["maintain", "quarantine", "delete", "--all"]);
+    assert!(!ok && s.contains("加上 --yes"), "{s}");
+    let (ok, s) = run(&["maintain", "quarantine", "delete", "--all", "--yes"]);
+    assert!(ok && s.contains("已删除 12 份被隔离的副本"), "{s}");
 }
 
 #[test]
@@ -3397,7 +3502,7 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
         "{l}"
     );
     assert!(!l.contains("身份标记不符"), "{l}");
-    assert_eq!(post("/api/location/online?name=nope").0, 409);
+    assert_eq!(post("/api/location/online?name=nope").0, 404);
     // 只读时下线：记着只读。命令行的上线转给运行中的服务，上线后回到只读。
     assert_eq!(
         post("/api/location/desired?name=d1&desired=read-only").0,
@@ -3877,7 +3982,7 @@ fn speed_tests_run_as_tasks_and_leave_only_a_result() {
     assert_eq!(call("POST", start, &[]).0, 403);
     assert_eq!(call("GET", start, &[]).0, 405);
     let (code, e) = call("POST", "/api/location/speed-test?name=no", &[X]);
-    assert!(code == 409 && e.contains("没有名为 no"), "{e}");
+    assert!(code == 404 && e.contains("没有名为 no"), "{e}");
     let (code, e) = call("POST", "/api/tasks/start?task=speed-test", &[X]);
     assert!(code == 400 && e.contains("/api/location/speed-test"), "{e}");
     let (code, e) = call("POST", "/api/tasks/limit?task=speed-test&bytes=1", &[X]);
@@ -4037,4 +4142,37 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     panic!("没有删掉：{}", locations());
+}
+
+/// 副本不足的 object 数不出来（这里是有一条副本要求读不懂）：说没有数，不说一个也没有。
+#[test]
+fn the_status_does_not_give_counts_that_could_not_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr) = serve_two_copies(dir.path());
+    let (c, _) = http(&addr, "POST", "/api/upload?path=/a", &[X], b"hello");
+    assert!(c < 300, "{c}");
+    drop(server);
+    let db = dir.path().join("fs.db");
+    let of = |st: &str, key: &str| {
+        let rest = st.split(&format!("\"{key}\":")).nth(1).unwrap();
+        rest.split([',', '}']).next().unwrap().to_string()
+    };
+    let counts = [
+        "short_object_count",
+        "unfillable_object_count",
+        "cache_only_object_count",
+        "cache_only_bytes",
+        "protected_cache_object_count",
+        "protected_cache_bytes",
+    ];
+    let meta = filestore_core::meta::Meta::open(&db).unwrap();
+    let wrong = "UPDATE replica_requirement_clause SET selector='='";
+    assert!(meta.with(|c| Ok(c.execute(wrong, [])?)).unwrap() > 0);
+    drop(meta);
+    let (_server, addr) = serve(&db, &[]);
+    let st = String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
+    for key in counts {
+        assert_eq!(of(&st, key), "null", "{key}：{st}");
+    }
+    assert_eq!(of(&st, "counted_at"), "null");
 }

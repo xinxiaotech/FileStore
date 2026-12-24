@@ -1,14 +1,11 @@
 //! 删副本前的核对：确认有效期的设置，等待确认的副本，不等了直接删。
 
-use std::collections::HashMap;
-
 use filestore_core::confirm_window;
 use filestore_core::data::{CHANGED, DropWaiting, WaitingAt};
 use filestore_core::digest::Digest;
 use filestore_core::locations;
 use filestore_core::naming::path::files_of_blobs;
 use filestore_core::storage::LocationId;
-use filestore_core::tasks::{Kind, Origin, Report};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, counts, flag, fs_err, json, need_post, param};
@@ -30,12 +27,12 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
         };
         confirm_window::set(&svc.meta, ms).map_err(fs_err)?;
     }
-    let (ms, own) = confirm_window::get(&svc.meta).map_err(fs_err)?;
+    let window = confirm_window::get(&svc.meta).map_err(fs_err)?;
     Ok(Response::json(
         200,
         json::object(&[
-            ("ms", ms.to_string()),
-            ("set", own.to_string()),
+            ("ms", window.value.to_string()),
+            ("set", (!window.builtin).to_string()),
             ("builtin", confirm_window::BUILTIN_MS.to_string()),
             ("max", confirm_window::MAX_MS.to_string()),
         ]),
@@ -48,12 +45,8 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
 /// `at` 是读不出来的副本在哪里，`too_many` 是读不出来的太多、暂时不再读的存储位置。和别的份数一样留着再用一会儿；`fresh=1` 时现数。
 pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
     let waits = counts::waits(svc, flag(req, "fresh")?).ok_or_else(crate::uncounted)?;
-    let names: HashMap<LocationId, String> = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .map(|r| (r.id, r.name))
-        .collect();
-    let name = |id: &LocationId| json::string(names.get(id).map_or("已移除的存储位置", |n| n));
+    let names = locations::names(&svc.meta).map_err(fs_err)?;
+    let name = |id: &LocationId| json::string(&names.show(*id));
     let amount = |(count, bytes): (usize, u64)| {
         json::object(&[("count", count.to_string()), ("bytes", bytes.to_string())])
     };
@@ -144,13 +137,8 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
 /// 编号。
 pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    let name = param(req, "location")?.to_string();
-    let location = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .find(|l| l.name == name)
-        .map(|l| l.id)
-        .ok_or_else(|| (404, format!("没有名为 {name} 的存储位置")))?;
+    let name = param(req, "location")?;
+    let location = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
     // 界面上看得到各种勾法删完会怎样，带回的是整批的摘要。
     let shown = Digest::parse(param(req, "confirm")?)
         .ok_or_else(|| bad("confirm 要照抄 /api/waiting 给的"))?;
@@ -169,21 +157,8 @@ pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     if batch != Some(shown) {
         return Err((409, CHANGED.into()));
     }
-    let (layer, events) = (svc.layer.clone(), svc.events.clone());
-    let submitted = svc.tasks.submit(
-        Kind::DropWaiting,
-        Origin::Manual,
-        Some(name.clone()),
-        Box::new(move |task| {
-            let result = layer
-                .drop_waiting_with(&what, &mut |done, total| task.progress(done, total))
-                .map(Report::DropWaiting);
-            events.push(match &result {
-                Ok(r) => format!("{name}：{}", r.message()),
-                Err(e) => format!("不等 {name} 直接删失败：{e}"),
-            });
-            result
-        }),
-    );
+    let submitted = svc
+        .tasks
+        .start_drop_waiting(&svc.layer, &svc.events, name, what);
     Ok(crate::tasks_api::submitted_json(submitted))
 }

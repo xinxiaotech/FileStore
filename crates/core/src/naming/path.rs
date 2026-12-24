@@ -8,43 +8,71 @@ use super::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use crate::data::BlobId;
 use crate::meta::Meta;
 
-pub fn split(path: &str) -> Result<(&str, &str), String> {
+/// 路径用不了：哪条路径，为什么。
+#[derive(Debug, PartialEq, Eq)]
+pub struct PathError {
+    pub path: String,
+    pub why: FsError,
+}
+
+impl std::fmt::Display for PathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}：{}", self.path, self.why)
+    }
+}
+
+impl From<PathError> for String {
+    fn from(e: PathError) -> Self {
+        e.to_string()
+    }
+}
+
+fn at(path: &str) -> impl Fn(FsError) -> PathError {
+    move |why| PathError {
+        path: path.into(),
+        why,
+    }
+}
+
+fn wrong(path: &str, why: &str) -> PathError {
+    at(path)(FsError::Rejected(why.into()))
+}
+
+pub fn split(path: &str) -> Result<(&str, &str), PathError> {
     let trimmed = path.trim_end_matches('/');
     let (dir, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
     if name.is_empty() {
-        return Err(format!("路径没有名字：{path}"));
+        return Err(wrong(path, "路径没有名字"));
     }
     Ok((if dir.is_empty() { "/" } else { dir }, name))
 }
 
 /// 解析路径（必须以 / 开头），最后一级不跟随符号链接。
-pub fn resolve(fs: &Fs, ctx: &Ctx, path: &str) -> Result<Ino, String> {
+pub fn resolve(fs: &Fs, ctx: &Ctx, path: &str) -> Result<Ino, PathError> {
     if !path.starts_with('/') {
-        return Err(format!("路径要以 / 开头：{path}"));
+        return Err(wrong(path, "路径要以 / 开头"));
     }
     let mut cur = ROOT;
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     for (i, part) in parts.iter().enumerate() {
-        let mut attr = fs
-            .lookup(ctx, cur, part)
-            .map_err(|x| format!("{path}：{x}"))?;
+        let mut attr = fs.lookup(ctx, cur, part).map_err(at(path))?;
         // 中间各级的符号链接：只处理指向绝对路径的，最多跟随 8 次。
         let mut hops = 0;
         while attr.kind == Kind::Symlink && i + 1 < parts.len() {
             hops += 1;
             if hops > 8 {
-                return Err(format!("{path}：符号链接层数过多"));
+                return Err(wrong(path, "符号链接层数过多"));
             }
-            let target = fs.readlink(attr.ino).map_err(|x| x.to_string())?;
+            let target = fs.readlink(attr.ino).map_err(at(path))?;
             let ino = resolve(fs, ctx, &target)?;
-            attr = fs.getattr(ino).map_err(|x| x.to_string())?;
+            attr = fs.getattr(ino).map_err(at(path))?;
         }
         cur = attr.ino;
     }
     Ok(cur)
 }
 
-pub fn parent_of(fs: &Fs, ctx: &Ctx, path: &str) -> Result<(Ino, String), String> {
+pub fn parent_of(fs: &Fs, ctx: &Ctx, path: &str) -> Result<(Ino, String), PathError> {
     let (dir, name) = split(path)?;
     Ok((resolve(fs, ctx, dir)?, name.to_string()))
 }

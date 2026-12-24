@@ -22,10 +22,6 @@ fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
     }
 }
 
-fn conflict(e: impl ToString) -> (u16, String) {
-    (409, e.to_string())
-}
-
 /// 在用的主密钥不在这台机器上时，它的编号；这台机器上存主密钥的文件读不出来时，原因。
 pub(crate) fn missing(svc: &Services) -> (Option<String>, Option<String>) {
     match encryption::current_master(&svc.meta) {
@@ -88,7 +84,7 @@ fn master_json(m: Option<&MasterInfo>) -> String {
 /// `GET /api/encryption`：主密钥在不在、备份确认过没有，各存储位置加密了没有、还剩多少没有换过来，
 /// 换主密钥、怀疑泄露之后还差什么，重写副本的任务做到哪里。
 pub(crate) fn status(svc: &Services) -> R {
-    let s = encryption::status(&svc.meta).map_err(|e| (500, e.to_string()))?;
+    let s = encryption::status(&svc.meta).map_err(fs_err)?;
     let locations = s.locations.iter().map(|l| {
         json::object(&[
             ("id", json::string(&l.id.to_string())),
@@ -118,10 +114,7 @@ pub(crate) fn status(svc: &Services) -> R {
     let finished = svc.tasks.finished();
     let last = finished.iter().rev().find(|t| t.kind == Kind::Rewrite);
     let queued = svc.tasks.queued().iter().any(|q| q.kind == Kind::Rewrite);
-    let hold = svc
-        .layer
-        .recovery_hold()
-        .map_err(|e| (500, e.to_string()))?;
+    let hold = svc.layer.recovery_hold().map_err(fs_err)?;
     Ok(Response::json(
         200,
         json::object(&[
@@ -196,7 +189,7 @@ pub(crate) fn status(svc: &Services) -> R {
 pub(crate) fn prepare(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
-    let id = keys::prepare_master(&svc.meta, flag(req, "fresh")?).map_err(conflict)?;
+    let id = keys::prepare_master(&svc.meta, flag(req, "fresh")?).map_err(fs_err)?;
     Ok(id_json(id))
 }
 
@@ -219,7 +212,7 @@ pub(crate) fn export(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     need_trusted(req)?;
     let id = id_param(req)?;
-    let secret = keys::export_master(&svc.meta, id).map_err(conflict)?;
+    let secret = keys::export_master(&svc.meta, id).map_err(fs_err)?;
     let fs = svc.meta.fs_id().map_err(fs_err)?;
     let name = svc.meta.fs_name().map_err(fs_err)?.unwrap_or_default();
     let groups = keys::show(&secret);
@@ -259,7 +252,7 @@ pub(crate) fn confirm(svc: &Services, req: &mut Request) -> R {
         let n = n.parse().map_err(|_| bad("group 要写成 第几组:内容"))?;
         typed.push((n, text.to_string()));
     }
-    keys::confirm_backup(&svc.meta, id, &typed).map_err(conflict)?;
+    keys::confirm_backup(&svc.meta, id, &typed).map_err(fs_err)?;
     Ok(ok())
 }
 
@@ -292,7 +285,7 @@ pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
     let form = read_form(req)?;
     let key = form.iter().find(|(k, _)| k == "key");
     let key = &key.ok_or_else(|| bad("请求体里缺少 key"))?.1;
-    let id = keys::import_master(&svc.meta, key).map_err(conflict)?;
+    let id = keys::import_master(&svc.meta, key).map_err(fs_err)?;
     let (attached, failed) = attach_waiting(svc);
     // 离线期间换过主密钥的，上面的密钥马上更新，不等常驻进程下一次看。出的错它会再试、记进事件。
     let _ = encryption::upkeep(&svc.layer);
@@ -316,13 +309,13 @@ pub(crate) fn change(svc: &Services, req: &Request) -> R {
     need_trusted(req)?;
     let leaked = flag(req, "leaked")?;
     let old = if flag(req, "lost")? {
-        encryption::start_over(&svc.layer).map_err(conflict)?;
+        encryption::start_over(&svc.layer).map_err(fs_err)?;
         attach_waiting(svc);
         svc.events
             .push("旧的主密钥找不回来了，换了新的重新开始用加密".into());
-        encryption::old_master_use(&svc.meta).map_err(|e| (500, e.to_string()))?
+        encryption::old_master_use(&svc.meta).map_err(fs_err)?
     } else {
-        let old = encryption::change_master(&svc.layer, leaked).map_err(conflict)?;
+        let old = encryption::change_master(&svc.layer, leaked).map_err(fs_err)?;
         svc.events.push(match leaked {
             true => "换了主密钥，正在换掉旧的锁着的一切".to_string(),
             false => "换了主密钥".to_string(),
@@ -360,9 +353,9 @@ pub(crate) fn location(svc: &Services, req: &Request) -> R {
         "renew" => encryption::change_data_key(&svc.layer, name),
         _ => return Err(bad("to 只能是 on、off、renew")),
     }
-    .map_err(conflict)?;
+    .map_err(fs_err)?;
     svc.live.invalidate();
-    let now = encryption::status_of(&svc.layer, name).map_err(|e| (500, e.to_string()))?;
+    let now = encryption::status_of(&svc.layer, name).map_err(fs_err)?;
     let left = now.map_or((0, 0), |l| (l.left_count, l.left_bytes));
     Ok(Response::json(
         200,

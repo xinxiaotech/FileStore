@@ -1,9 +1,10 @@
 //! 数据层：保存和维护 blob。
 //!
-//! 当前是最小版本：写缓冲、`Flush` 切分成 object 写入存储位置并在一个事务里切换元数据、
-//! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
-//! 写入固定选第一个可用的存储位置。
+//! 这个文件里是写缓冲、`flush`（切分成 object、按放置写进存储位置、在一个事务里切换元数据）、
+//! 读取、截断和删除；整理、调和、回收、检查、缓存等各在自己的模块里。
 
+#[cfg(test)]
+mod after_panic;
 mod backlog;
 mod cache;
 mod check;
@@ -53,7 +54,7 @@ use crate::placement::{
     needed_write_targets, needing_room, plan_beside, write_targets,
 };
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
-use crate::util::random16;
+use crate::util::{caught, even_if_poisoned, random16};
 
 pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
@@ -77,8 +78,8 @@ pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};
 pub use rewrite::RewriteReport;
-pub use survey::{DrainBlockers, DrainWaits, Survey};
-pub(crate) use survey::{occupancies, overview};
+pub(crate) use survey::occupancies;
+pub use survey::{DrainBlockers, DrainWaits, Short, Survey};
 pub use undecodable::{Undecodable, undecodable_count};
 pub use unreadable::Unconfirmed;
 pub use verify::{
@@ -181,6 +182,25 @@ struct BlobState {
     deleted: bool,
     /// 已经计入全局未提交总量的字节数（脏缓冲加刷出中缓冲）。
     accounted: u64,
+}
+
+impl BlobState {
+    /// 还没提交的字节数：脏缓冲加刷出中的。
+    fn unsaved(&self) -> u64 {
+        self.dirty.bytes() + self.flushing.as_ref().map_or(0, |f| f.bytes())
+    }
+
+    /// 刷出没有成功：刷出中的数据退回脏缓冲，它在下，期间新写的在上。删除已经把两样都丢掉了。
+    fn take_back_flushing(&mut self) {
+        let Some(taken) = self.flushing.take() else {
+            return;
+        };
+        let mut merged = Arc::unwrap_or_clone(taken);
+        for (start, data) in self.dirty.iter() {
+            merged.write(start, data);
+        }
+        self.dirty = merged;
+    }
 }
 
 /// 一个 blob 在内存里的全部状态。
@@ -441,7 +461,9 @@ impl DataLayer {
                     return;
                 };
                 self.flush_progress.fetch_add(1, Ordering::Relaxed);
-                if !matches!(self.flush(id), Ok(()) | Err(DataError::BlobNotFound)) {
+                // 刷出它时崩溃的按失败算：别的照样要写下去。
+                let done = caught(|| self.flush(id));
+                if !matches!(done, Ok(Ok(()) | Err(DataError::BlobNotFound))) {
                     failed.fetch_add(1, Ordering::Relaxed);
                 }
                 self.flush_progress.fetch_add(1, Ordering::Relaxed);
@@ -494,15 +516,18 @@ impl DataLayer {
         blobs.values().filter(busy).count()
     }
 
-    /// 还没写到存储位置上的 blob，和各自没写的字节数，按 id 排。
+    /// 在内存里的 blob。
+    fn in_memory(&self) -> Vec<(BlobId, Arc<Blob>)> {
+        let blobs = even_if_poisoned(&self.blobs);
+        blobs.iter().map(|(id, b)| (*id, b.clone())).collect()
+    }
+
+    /// 还没写到存储位置上的 blob，和各自没写的字节数，按 id 排。有操作中途崩溃过的也在里面。
     pub fn unsaved(&self) -> Vec<(BlobId, u64)> {
-        let all: Vec<(BlobId, Arc<Blob>)> = {
-            let blobs = self.blobs.lock().unwrap();
-            blobs.iter().map(|(id, b)| (*id, b.clone())).collect()
-        };
-        let mut left: Vec<(BlobId, u64)> = all
+        let mut left: Vec<(BlobId, u64)> = self
+            .in_memory()
             .into_iter()
-            .map(|(id, b)| (id, b.state.lock().unwrap().accounted))
+            .map(|(id, b)| (id, even_if_poisoned(&b.state).unsaved()))
             .filter(|(_, n)| *n > 0)
             .collect();
         left.sort();
@@ -590,8 +615,8 @@ impl DataLayer {
 
     /// 把这个 blob 当前的未提交字节数记进全局总量。调用时持有它的状态锁。
     fn account(&self, st: &mut BlobState) {
-        let now = st.dirty.bytes() + st.flushing.as_ref().map_or(0, |f| f.bytes());
-        let mut total = self.dirty_total.lock().unwrap();
+        let now = st.unsaved();
+        let mut total = even_if_poisoned(&self.dirty_total);
         *total = *total - st.accounted + now;
         let shrank = now < st.accounted;
         st.accounted = now;
@@ -632,7 +657,8 @@ impl DataLayer {
             }
             match self.largest_dirty() {
                 Some(big) => {
-                    if self.flush(big).is_err() {
+                    // 多半是别的 blob：刷出它时崩溃，不能算在这次写入头上。
+                    if !matches!(caught(|| self.flush(big)), Ok(Ok(()))) {
                         flush_failed = true;
                         break;
                     }
@@ -657,15 +683,9 @@ impl DataLayer {
 
     /// 脏缓冲（不含刷出中的）最大的 blob。
     fn largest_dirty(&self) -> Option<BlobId> {
-        let all: Vec<(BlobId, Arc<Blob>)> = self
-            .blobs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-        all.into_iter()
-            .map(|(id, b)| (b.state.lock().unwrap().dirty.bytes(), id))
+        self.in_memory()
+            .into_iter()
+            .map(|(id, b)| (even_if_poisoned(&b.state).dirty.bytes(), id))
             .filter(|(n, _)| *n > 0)
             .max()
             .map(|(_, id)| id)
@@ -822,6 +842,9 @@ impl DataLayer {
     /// 同一个 blob 的刷出串行执行。物理写入期间不持有 blob 的状态锁，新的写入进入新的
     /// 脏缓冲。失败时数据退回脏缓冲（在新写入之下），可以重试；已经写入存储位置的
     /// object 由待删除表里的登记兜底回收。
+    ///
+    /// 有操作在这个 blob 上中途崩溃过，照样刷出：缓冲里的是已经收下的写入，刷出只增加 object 和切片，
+    /// 不删副本。用到它的别的操作（读、写、截断、删除）不能这样，照旧失败。
     pub fn flush(&self, id: BlobId) -> Result<(), DataError> {
         self.flush_with(id, None).map(|_| ())
     }
@@ -829,13 +852,16 @@ impl DataLayer {
     /// 同 [`flush`](Self::flush)，并让 `extra` 与切换元数据在同一次提交里执行，省一次落盘。
     /// 没有要刷出的数据时 `extra` 单独在一个事务里执行。返回 `extra` 是否已执行。
     pub fn flush_with(&self, id: BlobId, extra: Option<&CommitHook>) -> Result<bool, DataError> {
-        let blob = self.blob(id)?;
-        let _gate = blob.gate.lock().unwrap();
+        let known = even_if_poisoned(&self.blobs).get(&id).cloned();
+        let blob = known.map_or_else(|| self.blob(id), Ok)?;
+        let _gate = even_if_poisoned(&blob.gate);
         let (taken, length) = {
-            let mut st = blob.state.lock().unwrap();
+            let mut st = even_if_poisoned(&blob.state);
             if st.deleted {
                 return Err(DataError::BlobNotFound);
             }
+            // 拿着 `gate` 却还有刷出中的：上一次刷出中途崩溃留下的，接着刷出。
+            st.take_back_flushing();
             if st.dirty.is_empty() {
                 drop(st);
                 if let Some(f) = extra {
@@ -856,9 +882,13 @@ impl DataLayer {
         match self.flush_taken(id, &taken, length, extra) {
             Ok(touched) => {
                 {
-                    let mut st = blob.state.lock().unwrap();
+                    let mut st = even_if_poisoned(&blob.state);
                     st.flushing = None;
                     self.account(&mut st);
+                }
+                // 整理会换掉、删除 object：有操作崩溃过的 blob 不做。
+                if blob.gate.is_poisoned() || blob.state.is_poisoned() {
+                    return Ok(extra.is_some());
                 }
                 // 刷出之后 slice 堆积的 tile 马上整理（这是刷出串行位置里的同步整理）；
                 // 整理失败不影响这次刷出，留给之后的维护。
@@ -868,16 +898,8 @@ impl DataLayer {
                 Ok(extra.is_some())
             }
             Err(e) => {
-                let mut st = blob.state.lock().unwrap();
-                st.flushing = None;
-                if !st.deleted {
-                    // 退回：刷出的数据在下，期间新写的在上。
-                    let mut merged = (*taken).clone();
-                    for (start, data) in st.dirty.iter() {
-                        merged.write(start, data);
-                    }
-                    st.dirty = merged;
-                }
+                let mut st = even_if_poisoned(&blob.state);
+                st.take_back_flushing();
                 self.account(&mut st);
                 Err(e)
             }
@@ -1266,7 +1288,7 @@ impl DataLayer {
 
     /// 压缩的总开关现在开着没有。
     fn compressing(&self) -> Result<bool, DataError> {
-        Ok(crate::compression::get(&self.meta)?.0)
+        Ok(crate::compression::get(&self.meta)?.value)
     }
 
     /// 把几段内容（和各自在 blob 里的起点）编码、写成 object。
@@ -1678,13 +1700,10 @@ impl DataLayer {
         let first_tile = start / self.tile_size;
         let last_tile = (end - 1) / self.tile_size;
         self.meta.with(|c| {
-            let mut stmt = c.prepare_cached(
-                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
-                 FROM slice s JOIN object o ON o.object_id = s.object_id
-                 WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
-                   AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
-            )?;
-            let rows = stmt.query_map(
+            SliceRow::select_with_replicas(
+                c,
+                "s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
+                 AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
                 params![
                     id.0.as_slice(),
                     first_tile as i64,
@@ -1692,41 +1711,7 @@ impl DataLayer {
                     start as i64,
                     end as i64
                 ],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                        r.get::<_, Checksum>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, Codec>(8)?,
-                    ))
-                },
-            )?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
-                out.push(SliceRow {
-                    blob_offset: bo as u64,
-                    length: len as u64,
-                    object_offset: oo as u64,
-                    seq: seq as u64,
-                    object_id: ObjectId(to16(oid)?),
-                    checksum,
-                    stored_size: stored as u64,
-size: size as u64,
-codec,
-                    locations: Vec::new(),
-                    quarantined: BTreeSet::new(),
-                });
-            }
-            for row in &mut out {
-                row.set_replicas(replicas_of(c, row.object_id)?);
-            }
-            Ok(out)
+            )
         })
     }
 
@@ -2039,6 +2024,51 @@ pub(crate) struct SliceRow {
 }
 
 impl SliceRow {
+    /// 符合 `filter`（`s` 是 slice，`o` 是 object）的 slice，连同 object 的校验信息；不查副本。
+    fn select(
+        c: &rusqlite::Connection,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Self>, DataError> {
+        let mut stmt = c.prepare_cached(&format!(
+            "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id,
+                    o.checksum, o.stored_size, o.size, o.codec
+             FROM slice s JOIN object o ON o.object_id = s.object_id
+             WHERE {filter}"
+        ))?;
+        let mut rows = stmt.query(params)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(Self {
+                blob_offset: r.get::<_, i64>(0)? as u64,
+                length: r.get::<_, i64>(1)? as u64,
+                object_offset: r.get::<_, i64>(2)? as u64,
+                seq: r.get::<_, i64>(3)? as u64,
+                object_id: ObjectId(to16(r.get(4)?)?),
+                checksum: r.get(5)?,
+                stored_size: r.get::<_, i64>(6)? as u64,
+                size: r.get::<_, i64>(7)? as u64,
+                codec: r.get(8)?,
+                locations: Vec::new(),
+                quarantined: BTreeSet::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// 同 [`Self::select`]，连同各 object 的副本。
+    fn select_with_replicas(
+        c: &rusqlite::Connection,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Self>, DataError> {
+        let mut rows = Self::select(c, filter, params)?;
+        for row in &mut rows {
+            row.set_replicas(replicas_of(c, row.object_id)?);
+        }
+        Ok(rows)
+    }
+
     fn set_replicas(&mut self, r: ObjectReplicas) {
         self.locations = r.counted;
         self.quarantined = r.quarantined;
@@ -2172,45 +2202,11 @@ fn recompute_live_bytes(
 
 /// 一个 tile 里的全部 slice，连同所属 object 的校验信息。
 fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<SliceRow>, DataError> {
-    let mut stmt = c.prepare(
-        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
-         FROM slice s JOIN object o ON o.object_id = s.object_id
-         WHERE s.blob_id=?1 AND s.tile_idx=?2",
-    )?;
-    let rows = stmt.query_map(params![id.0.as_slice(), tile as i64], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Vec<u8>>(4)?,
-            r.get::<_, Checksum>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, Codec>(8)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
-        out.push(SliceRow {
-            blob_offset: bo as u64,
-            length: len as u64,
-            object_offset: oo as u64,
-            seq: seq as u64,
-            object_id: ObjectId(to16(oid)?),
-            checksum,
-            stored_size: stored as u64,
-            size: size as u64,
-            codec,
-            locations: Vec::new(),
-            quarantined: BTreeSet::new(),
-        });
-    }
-    for row in &mut out {
-        row.set_replicas(replicas_of(c, row.object_id)?);
-    }
-    Ok(out)
+    SliceRow::select_with_replicas(
+        c,
+        "s.blob_id=?1 AND s.tile_idx=?2",
+        params![id.0.as_slice(), tile as i64],
+    )
 }
 
 impl DataLayer {

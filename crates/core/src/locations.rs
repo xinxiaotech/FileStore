@@ -1,4 +1,4 @@
-//! 存储位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入，上线和下线。
+//! 存储位置管理：记录存储位置，添加时核对并写入身份标记，启动时接入，上线和下线。
 //!
 //! 记录里带标签和期望状态（待启用、启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
 //! 由接入结果和运行中的健康状况决定。接入总要核对身份标记：启动时各接入一次（下线的不接入），
@@ -16,7 +16,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::clock::Clock;
 use crate::data::DataError;
-use crate::keys::KeyId;
+use crate::keys::{KeyError, KeyId};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
@@ -24,26 +24,66 @@ use crate::storage::managed::{Health, ManagedOptions, ManagedStore, WeakManaged}
 use crate::storage::{Config, DriverSource, LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::{hex, random16};
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct ControlError(pub String);
+/// 管理存储位置的操作没有做成。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    /// 没有叫这个名字的存储位置。
+    NoSuch(String),
+    /// 还有设置点名它（是哪些），不能移除。
+    StillNamed(Vec<String>),
+    /// 给的名字、标签、配置等不合要求。内容是给用户看的说明。
+    Invalid(String),
+    /// 现在的状态不允许（例如名字已有、还在使用、接入不上）。内容是给用户看的说明。
+    NotNow(String),
+    Data(DataError),
+}
 
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        match self {
+            Self::NoSuch(name) => write!(f, "没有名为 {name} 的存储位置"),
+            Self::StillNamed(by) => write!(
+                f,
+                "这个存储位置还被点名：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
+                by.join("、")
+            ),
+            Self::Invalid(m) | Self::NotNow(m) => write!(f, "{m}"),
+            Self::Data(e) => write!(f, "{e}"),
+        }
     }
 }
 
 impl std::error::Error for ControlError {}
 
+impl ControlError {
+    /// 同 [`DataError::told`]。
+    fn told(self, before: &str, after: &str) -> Self {
+        match self {
+            Self::Data(e) => Self::Data(e.told(before, after)),
+            e => Self::NotNow(format!("{before}{e}{after}")),
+        }
+    }
+}
+
+impl From<KeyError> for ControlError {
+    fn from(e: KeyError) -> Self {
+        match e {
+            KeyError::Control(e) => e,
+            KeyError::Damaged(m) => Self::Data(DataError::Meta(m)),
+            KeyError::NoMaster(_) | KeyError::Other(_) => Self::NotNow(e.to_string()),
+        }
+    }
+}
+
 impl From<DataError> for ControlError {
     fn from(e: DataError) -> Self {
-        ControlError(e.to_string())
+        ControlError::Data(e)
     }
 }
 
 impl From<rusqlite::Error> for ControlError {
     fn from(e: rusqlite::Error) -> Self {
-        ControlError(e.to_string())
+        ControlError::Data(e.into())
     }
 }
 
@@ -123,14 +163,16 @@ pub fn add_with(
     encrypt: bool,
 ) -> Result<LocationRecord, ControlError> {
     if name.is_empty() {
-        return Err(ControlError("名称不能为空".into()));
+        return Err(ControlError::Invalid("名称不能为空".into()));
     }
     if config
         .0
         .iter()
         .any(|(k, v)| k.contains(['=', '\n']) || v.contains('\n'))
     {
-        return Err(ControlError("配置项里不能有换行，键里不能有 =".into()));
+        return Err(ControlError::Invalid(
+            "配置项里不能有换行，键里不能有 =".into(),
+        ));
     }
     let taken: i64 = meta.with(|c| {
         Ok(c.query_row(
@@ -140,31 +182,35 @@ pub fn add_with(
         )?)
     })?;
     if taken > 0 {
-        return Err(ControlError(format!("名称 {name} 已被使用")));
+        return Err(ControlError::NotNow(format!("名称 {name} 已被使用")));
     }
     if encrypt {
-        crate::encryption::ready(meta).map_err(|e| ControlError(e.to_string()))?;
+        crate::encryption::ready(meta)?;
     }
-    let d = drivers.find(driver).map_err(ControlError)?;
+    let d = drivers.find(driver).map_err(ControlError::Invalid)?;
     let config = d.complete(config);
-    d.check(&config).map_err(ControlError)?;
+    d.check(&config).map_err(ControlError::Invalid)?;
     let store = d
         .open(&config)
-        .map_err(|e| ControlError(format!("无法接入：{e}")))?;
+        .map_err(|e| ControlError::NotNow(format!("无法接入：{e}")))?;
     let result = (|| {
         match store.identity() {
             Ok(None) => {}
             Ok(Some(found)) => {
-                return Err(ControlError(format!(
+                return Err(ControlError::NotNow(format!(
                     "这个存储位置已有身份标记（{found}），已被某个文件系统使用，拒绝添加"
                 )));
             }
-            Err(e) => return Err(ControlError(format!("无法读取身份标记：{e}"))),
+            Err(e) => return Err(ControlError::NotNow(format!("无法读取身份标记：{e}"))),
         }
         let id = LocationId(random16());
-        store
-            .init(id)
-            .map_err(|e| take_back(store.as_ref(), id, format!("无法写入身份标记：{e}")))?;
+        store.init(id).map_err(|e| {
+            take_back(
+                store.as_ref(),
+                id,
+                ControlError::NotNow(format!("无法写入身份标记：{e}")),
+            )
+        })?;
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
@@ -173,20 +219,26 @@ pub fn add_with(
             )?;
             Ok(())
         })
-        .map_err(|e| take_back(store.as_ref(), id, format!("没能记下这个存储位置：{e}")))?;
+        .map_err(|e| take_back(store.as_ref(), id, ControlError::from(e).told("没能记下这个存储位置：", "")))?;
         let key_id = if encrypt {
             crate::encryption::turn_on(meta, id, store.as_ref()).map_err(|e| {
                 let _ = meta.with(|c| {
+                    let tx = c.transaction()?;
                     for table in ["data_key", "location"] {
-                        c.execute(
+                        tx.execute(
                             &format!("DELETE FROM {table} WHERE location_id=?1"),
                             params![id.0.as_slice()],
                         )?;
                     }
+                    tx.commit()?;
                     Ok(())
                 });
                 crate::keys::file::remove_all(meta, id, store.as_ref());
-                take_back(store.as_ref(), id, format!("没能启用加密：{e}"))
+                take_back(
+                    store.as_ref(),
+                    id,
+                    ControlError::from(e).told("没能启用加密：", ""),
+                )
             })?
         } else {
             KeyId::PLAIN
@@ -213,7 +265,7 @@ pub fn add_with(
 
 /// 添加没有成功（`why`）时标记可能已经写下了，例如驱动写完、没来得及回答就退出了。留着它，再添加时会
 /// 说已被别的文件系统使用：是刚生成的 `id` 就撤掉，撤不掉的说清楚要删什么。
-fn take_back(store: &dyn ObjectStore, id: LocationId, why: String) -> ControlError {
+fn take_back(store: &dyn ObjectStore, id: LocationId, why: ControlError) -> ControlError {
     // 退出了的驱动隔一会儿才重新启动，等它。
     let begun = std::time::Instant::now();
     let found = loop {
@@ -226,24 +278,24 @@ fn take_back(store: &dyn ObjectStore, id: LocationId, why: String) -> ControlErr
     };
     let undone = match found {
         Ok(Some(found)) if found == id => store.claim(id).and_then(|()| store.uninit(id)),
-        Ok(_) => return ControlError(why),
+        Ok(_) => return why,
         Err(e) => {
-            return ControlError(format!(
-                "{why}。之后读不到那里（{e}），不知道标记写下了没有：再添加时如果说已有身份标记（{id}），\
+            return why.told("", &format!(
+                "。之后读不到那里（{e}），不知道标记写下了没有：再添加时如果说已有身份标记（{id}），\
                  就是这次留下的，删掉它（一般是根目录里的 .location 文件）就能重新添加"
             ));
         }
     };
-    ControlError(match undone {
-        Ok(()) => format!("{why}。写下了的身份标记已经撤掉，可以重新添加"),
+    why.told("", &match undone {
+        Ok(()) => "。写下了的身份标记已经撤掉，可以重新添加".into(),
         Err(_) => format!(
-            "{why}。身份标记其实写下了，没能撤掉：再添加之前先删掉它，一般是根目录里的 .location 文件，\
+            "。身份标记其实写下了，没能撤掉：再添加之前先删掉它，一般是根目录里的 .location 文件，\
              内容是 {id}"
         ),
     })
 }
 
-pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
+pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, DataError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
             "SELECT location_id, name, driver, config, tags, desired, drain_fallback, reserve,
@@ -290,7 +342,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
             )| {
                 let id: [u8; 16] = id
                     .try_into()
-                    .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
+                    .map_err(|_| DataError::Meta("存储位置 id 长度不对".into()))?;
                 Ok(LocationRecord {
                     id: LocationId(id),
                     name: name.clone(),
@@ -298,7 +350,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                     config: decode(&config),
                     tags: decode_tags(&tags),
                     desired: parse_desired(&desired).ok_or_else(|| {
-                        ControlError(format!("存储位置 {name} 的期望状态无法识别：{desired}"))
+                        DataError::Meta(format!("存储位置 {name} 的期望状态无法识别：{desired}"))
                     })?,
                     drain_fallback: drain_fallback.unwrap_or(true),
                     reserve: crate::reserve::decode(reserve),
@@ -317,7 +369,7 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
 }
 
 /// 各存储位置现在的名字。
-pub fn names(meta: &Meta) -> Result<LocationNames, ControlError> {
+pub fn names(meta: &Meta) -> Result<LocationNames, DataError> {
     Ok(list(meta)?.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
@@ -352,11 +404,11 @@ pub fn parse_desired(s: &str) -> Option<DesiredState> {
 /// 用户能设成的期望状态：待启用不在里面，它只在添加之后、启用之前。
 pub fn parse_settable_desired(s: &str) -> Result<DesiredState, ControlError> {
     match parse_desired(s) {
-        Some(DesiredState::Pending) => Err(ControlError(
+        Some(DesiredState::Pending) => Err(ControlError::Invalid(
             "不能改回待启用：它只在添加之后、启用之前。不想再往这里放数据时设为只读（read-only）或排空（drained）".into(),
         )),
         Some(d) => Ok(d),
-        None => Err(ControlError(
+        None => Err(ControlError::Invalid(
             "期望状态只能是 enabled、read-only、offline、drained".into(),
         )),
     }
@@ -369,41 +421,17 @@ pub(crate) fn check_leaves_pending(
     to: DesiredState,
 ) -> Result<(), ControlError> {
     if from == DesiredState::Pending && to != DesiredState::Enabled {
-        return Err(ControlError(format!(
+        return Err(ControlError::NotNow(format!(
             "存储位置 {name} 还没有启用，里面没有数据：先启用它（enabled），不要了就直接移除"
         )));
     }
     Ok(())
 }
 
-fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
-    list(meta)?
-        .into_iter()
-        .find(|r| r.name == name)
-        .map(|r| r.id)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))
-}
-
-/// 整个文件系统里数据的概况。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Overview {
-    pub object_count: u64,
-    /// 压缩之前的大小，和存下的（压缩之后的）大小；一个 object 只算一次，不管有几份副本。
-    pub object_bytes: u64,
-    pub stored_bytes: u64,
-    /// 持久副本数少于要求的 object 数（不算缓存副本）。
-    pub under_replicated_count: u64,
-    /// 没有任何持久副本、只在缓存里的 object 数。
-    pub cache_only_count: u64,
-    /// 等待物理删除的文件数。
-    pub pending_delete_count: u64,
-    /// 被隔离的副本数。它们不算副本：上面几项都不把它们算进去。
-    pub quarantined_count: u64,
-}
-
-/// 数据概况；`copies` 是策略要求的副本数。
-pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
-    Ok(crate::data::overview(meta, copies)?)
+/// 名为 `name` 的存储位置的记录。
+pub fn by_name(meta: &Meta, name: &str) -> Result<LocationRecord, ControlError> {
+    let found = list(meta)?.into_iter().find(|r| r.name == name);
+    found.ok_or_else(|| ControlError::NoSuch(name.into()))
 }
 
 /// 存储位置标签写得对不对：预览和保存用同一套核对。
@@ -412,7 +440,7 @@ pub(crate) fn check_tags(tags: &Tags) -> Result<(), ControlError> {
         .iter()
         .any(|(k, v)| k.is_empty() || k.contains(['=', '\n']) || v.contains('\n'))
     {
-        return Err(ControlError(
+        return Err(ControlError::Invalid(
             "标签的键不能为空，不能含 = 或换行，值不能含换行".into(),
         ));
     }
@@ -422,7 +450,7 @@ pub(crate) fn check_tags(tags: &Tags) -> Result<(), ControlError> {
 /// 整体替换一个存储位置的标签。
 pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
     check_tags(tags)?;
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     let text: String = tags.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     meta.with(|c| {
         c.execute(
@@ -437,11 +465,13 @@ pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError
 /// 改名。名字不能和别的存储位置重复。
 pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlError> {
     if new_name.is_empty() {
-        return Err(ControlError("名字不能为空".into()));
+        return Err(ControlError::Invalid("名字不能为空".into()));
     }
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     if name != new_name && list(meta)?.iter().any(|r| r.name == new_name) {
-        return Err(ControlError(format!("已有名为 {new_name} 的存储位置")));
+        return Err(ControlError::NotNow(format!(
+            "已有名为 {new_name} 的存储位置"
+        )));
     }
     meta.with(|c| {
         c.execute(
@@ -456,9 +486,9 @@ pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlErro
 /// 设置存储位置自己的保留空间；`None` 表示沿用文件系统级的设置。
 pub fn set_reserve(meta: &Meta, name: &str, reserve: Option<Reserve>) -> Result<(), ControlError> {
     if let Some(r) = &reserve {
-        r.validate().map_err(ControlError)?;
+        r.validate().map_err(ControlError::Invalid)?;
     }
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     meta.with(|c| {
         c.execute(
             "UPDATE location SET reserve=?1 WHERE location_id=?2",
@@ -475,7 +505,7 @@ pub fn set_check_every(
     name: &str,
     every: Option<crate::periodic::CheckEvery>,
 ) -> Result<(), ControlError> {
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     meta.with(|c| {
         c.execute(
             "UPDATE location SET check_every=?1 WHERE location_id=?2",
@@ -488,7 +518,7 @@ pub fn set_check_every(
 
 /// 打开或关掉意外离线后自动恢复。
 pub fn set_auto_online(meta: &Meta, name: &str, on: bool) -> Result<(), ControlError> {
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     meta.with(|c| {
         c.execute(
             "UPDATE location SET auto_online=?1 WHERE location_id=?2",
@@ -524,15 +554,11 @@ pub fn drain(meta: &Meta, name: &str, fallback: bool) -> Result<(), ControlError
 /// 取消排空：回到排空之前的期望状态（启用或只读），返回它。已经搬走的数据不再搬回。
 /// 不在排空的存储位置报错。
 pub fn cancel_drain(meta: &Meta, name: &str) -> Result<DesiredState, ControlError> {
-    let id = find_by_name(meta, name)?;
-    if let Some(back) = resume(meta, id, DesiredState::Drained)? {
+    let rec = by_name(meta, name)?;
+    if let Some(back) = resume(meta, rec.id, DesiredState::Drained)? {
         return Ok(back);
     }
-    let rec = list(meta)?
-        .into_iter()
-        .find(|r| r.name == name)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
-    Err(ControlError(format!(
+    Err(ControlError::NotNow(format!(
         "{name} 没有在排空（期望状态是 {}）",
         desired_name(rec.desired)
     )))
@@ -567,10 +593,8 @@ fn write_desired(
     desired: DesiredState,
     drain_fallback: bool,
 ) -> Result<(), ControlError> {
-    let id = find_by_name(meta, name)?;
-    if let Some(r) = list(meta)?.iter().find(|r| r.id == id) {
-        check_leaves_pending(name, r.desired, desired)?;
-    }
+    let rec = by_name(meta, name)?;
+    check_leaves_pending(name, rec.desired, desired)?;
     let drain_fallback = (desired == DesiredState::Drained).then_some(drain_fallback);
     meta.with(|c| {
         c.execute(
@@ -580,7 +604,7 @@ fn write_desired(
                  WHEN desired IN ('enabled', 'read-only') THEN desired
                  ELSE resume_desired END
              WHERE location_id=?3",
-            params![desired_name(desired), drain_fallback, id.0.as_slice()],
+            params![desired_name(desired), drain_fallback, rec.id.0.as_slice()],
         )?;
         Ok(())
     })?;
@@ -613,7 +637,7 @@ pub struct Occupancy {
 }
 
 pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     Ok(crate::data::occupancies(meta)?
         .remove(&id)
         .unwrap_or_default())
@@ -633,9 +657,6 @@ pub struct Removed {
     /// “已移除的存储位置”，剩下的凑不满份数的条目未达成。
     pub named_by: Vec<String>,
 }
-
-/// 还有设置点名它、因此拒绝移除时，错误的开头。
-pub const STILL_NAMED: &str = "这个存储位置还被点名";
 
 /// 强制移除之后一个 object 怎么了。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -775,15 +796,9 @@ pub fn remove_confirmed(
     view: &[LocationInfo],
     confirmed: Option<LossDigest>,
 ) -> Result<Removed, ControlError> {
-    let id = find_by_name(meta, name)?;
+    let id = by_name(meta, name)?.id;
     // 恢复出的副本表是旧的：它说这里是空的，后来搬过来的副本也可能在这里。
     crate::recovery::refuse_while_held(meta)?;
-    let still_named = |named: &[String]| {
-        ControlError(format!(
-            "{STILL_NAMED}：{}。先改掉这些设置（没有被引用的副本要求可以删掉），再移除",
-            named.join("、")
-        ))
-    };
     // 核对和删除记录都在一个事务里，一开始就拿写锁：核对之后别处还能往这里记副本、改设置的话，
     // 就会丢掉没有核对过的东西。
     let in_transaction = |c: &mut rusqlite::Connection| {
@@ -798,15 +813,15 @@ pub fn remove_confirmed(
         if !force {
             // 排空等不完：点名它的条目没有它可能凑不满。所以先说这个。
             if !named.is_empty() {
-                return Ok(Err(still_named(&named)));
+                return Ok(Err(ControlError::StillNamed(named)));
             }
             if let Some(why) = still_used(&tx, id)? {
-                return Ok(Err(ControlError(why)));
+                return Ok(Err(ControlError::NotNow(why)));
             }
         }
         let now = losses(&tx, id, view)?;
         if confirmed.is_some_and(|shown| shown != now.digest) && !now.is_none() {
-            return Ok(Err(ControlError(format!(
+            return Ok(Err(ControlError::NotNow(format!(
                 "预览之后情况变了（例如这里有了新的数据，或者别的存储位置离线了），会读不到的和确认过的不是同一些：现在是 {} 个 object 丢失、{} 个要等别的存储位置上线才读得到、{} 个不能再从这里被隔离的副本恢复。重新预览再决定",
                 now.lost, now.unreadable, now.quarantined_only
             ))));
@@ -923,7 +938,7 @@ pub struct LiveLocations {
     meta: Arc<Meta>,
     managed: std::sync::RwLock<Vec<(LocationId, Arc<ManagedStore>)>>,
     /// 没能接入的存储位置和原因。
-    problems: std::sync::Mutex<Vec<(LocationId, String)>>,
+    problems: std::sync::Mutex<Vec<(LocationId, Problem)>>,
     /// 正在接入、上线或放开的存储位置：同一个存储位置不会同时被接入两次，刚上线的也不会被
     /// 放开。各记各的，接入时访问驱动不拿着任何锁：一个卡住了不耽误别的。
     busy: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
@@ -1178,7 +1193,7 @@ impl LiveLocations {
         // 添加它的命令记下它之后才放开目录里的锁：等它一下。
         for _ in 0..20 {
             match &result {
-                Err(e) if e.to_string().contains(crate::storage::BUSY) => {
+                Err(AttachError::Busy(_)) => {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     result = attach_one(&self.meta, rec, drivers);
                 }
@@ -1196,7 +1211,7 @@ impl LiveLocations {
                 wanted
             }
             Err(e) => {
-                self.set_problem(rec.id, e.to_string());
+                self.set_problem(rec.id, e);
                 self.invalidate();
                 false
             }
@@ -1210,11 +1225,7 @@ impl LiveLocations {
         drivers: &dyn DriverSource,
         name: &str,
     ) -> Result<(), String> {
-        let rec = list(&self.meta)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|r| r.name == name)
-            .ok_or_else(|| format!("没有叫 {name} 的存储位置"))?;
+        let rec = by_name(&self.meta, name).map_err(|e| e.to_string())?;
         self.known.lock().unwrap().insert(rec.id);
         let _claim = self
             .claim_soon(rec.id)
@@ -1285,7 +1296,7 @@ impl LiveLocations {
                 }
                 let reason = match &health {
                     Some(h) => h.last_error().map(|e| e.message),
-                    None => self.problem_of(r.id),
+                    None => self.problem_of(r.id).map(|p| p.text),
                 };
                 // 刚添加、正在接入的：还没有结果，不用等用户做什么。
                 if health.is_none() && reason.is_none() && self.busy.lock().unwrap().contains(&r.id)
@@ -1371,16 +1382,8 @@ impl LiveLocations {
                 return Vec::new();
             }
         }
-        let records = list(&self.meta).unwrap_or_default();
-        let mut names: Vec<String> = ids
-            .into_iter()
-            .map(|id| {
-                records
-                    .iter()
-                    .find(|r| r.id == id)
-                    .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
-            })
-            .collect();
+        let all = names(&self.meta).unwrap_or_default();
+        let mut names: Vec<String> = ids.into_iter().map(|id| all.show(id)).collect();
         names.sort();
         names.dedup();
         names
@@ -1405,7 +1408,7 @@ impl LiveLocations {
     }
 
     /// 没能接入的原因（启动时或上线时），之后接入成功就清掉。
-    pub fn problem_of(&self, id: LocationId) -> Option<String> {
+    pub fn problem_of(&self, id: LocationId) -> Option<Problem> {
         self.problems
             .lock()
             .unwrap()
@@ -1414,10 +1417,10 @@ impl LiveLocations {
             .map(|(_, p)| p.clone())
     }
 
-    fn set_problem(&self, id: LocationId, problem: String) {
+    fn set_problem(&self, id: LocationId, problem: impl Into<Problem>) {
         let mut p = self.problems.lock().unwrap();
         p.retain(|(i, _)| *i != id);
-        p.push((id, problem));
+        p.push((id, problem.into()));
     }
 
     /// 放开期望状态是下线、却还接入着的存储位置：不再经数据层访问它，进行中的调用结束后
@@ -1458,7 +1461,7 @@ impl LiveLocations {
         drivers: &dyn DriverSource,
         name: &str,
     ) -> Result<BroughtOnline, OnlineError> {
-        let id = find_by_name(&self.meta, name).map_err(|e| OnlineError::Failed(e.0))?;
+        let id = by_name(&self.meta, name)?.id;
         let _claim = self.claim(id).ok_or_else(|| {
             OnlineError::Failed("它正在接入、上线或放开，还没有结束，过一会儿再试".into())
         })?;
@@ -1477,7 +1480,7 @@ impl LiveLocations {
         if auto {
             self.still_wanted(id, true)?;
         }
-        let records = list(&self.meta).map_err(|e| OnlineError::Failed(e.0))?;
+        let records = list(&self.meta).map_err(ControlError::from)?;
         let rec = records
             .iter()
             .find(|r| r.id == id)
@@ -1564,7 +1567,7 @@ impl LiveLocations {
     fn keep_loss(
         &self,
         id: LocationId,
-        loss: (Option<String>, Option<auto_online::Lost>),
+        loss: (Option<Problem>, Option<auto_online::Lost>),
         e: &Stop,
     ) {
         let (reason, since) = match e {
@@ -1582,7 +1585,7 @@ impl LiveLocations {
     /// 自动恢复的（`auto`），用户关了这个设置、下线过它（又改了回来的也算）、或者常驻进程要停止了，
     /// 也不再接入。
     fn still_wanted(&self, id: LocationId, auto: bool) -> Result<DesiredState, Stop> {
-        let now = list(&self.meta).map_err(|e| Stop::Unknown(e.0))?;
+        let now = list(&self.meta).map_err(|e| Stop::Unknown(e.to_string()))?;
         match now.iter().find(|r| r.id == id) {
             Some(r) if r.desired == DesiredState::Offline => {
                 Err(Stop::User("接入期间它的期望状态改成了下线，没有接入"))
@@ -1669,7 +1672,7 @@ pub struct Attached {
     /// 同一批存储位置的管理句柄，后台探测和存储位置视图用。
     pub managed: Vec<(LocationId, Arc<ManagedStore>)>,
     /// 没能接入的存储位置及原因。数据层只会用接入成功的存储位置。
-    pub problems: Vec<(String, String)>,
+    pub problems: Vec<(String, Problem)>,
 }
 
 /// 上线的结果。
@@ -1695,6 +1698,8 @@ pub enum OnlineError {
     },
     /// 接入期间用户改了主意（下线、移除、关了自动恢复），或者在停止了：不是没有成功。
     Unwanted(&'static str),
+    /// 没有这个存储位置，或者元数据库出错。
+    Control(ControlError),
     /// 接入不上，或者别的原因。
     Failed(String),
 }
@@ -1707,6 +1712,12 @@ enum Stop {
     Paused,
     /// 读不出还要不要它。
     Unknown(String),
+}
+
+impl From<ControlError> for OnlineError {
+    fn from(e: ControlError) -> Self {
+        Self::Control(e)
+    }
 }
 
 impl From<Stop> for OnlineError {
@@ -1735,6 +1746,7 @@ impl fmt::Display for OnlineError {
                 ),
             },
             Self::Unwanted(m) => write!(f, "{m}"),
+            Self::Control(e) => write!(f, "{e}"),
             Self::Failed(m) => write!(f, "{m}"),
         }
     }
@@ -1747,14 +1759,49 @@ impl std::error::Error for OnlineError {}
 enum AttachError {
     /// 身份标记是另一个存储位置的。
     Mismatch(LocationId),
+    /// 正被另一个实例占用。
+    Busy(String),
     Other(String),
+}
+
+impl From<StorageError> for AttachError {
+    fn from(e: StorageError) -> Self {
+        match e {
+            StorageError::Busy(_) => Self::Busy(e.to_string()),
+            e => Self::Other(e.to_string()),
+        }
+    }
+}
+
+/// 一个存储位置没能接入的原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// 给用户看的说明。
+    pub text: String,
+    /// 正被另一个实例占用：不是它自己有问题。
+    pub busy: bool,
+}
+
+impl From<String> for Problem {
+    fn from(text: String) -> Self {
+        Self { text, busy: false }
+    }
+}
+
+impl From<AttachError> for Problem {
+    fn from(e: AttachError) -> Self {
+        Self {
+            text: e.to_string(),
+            busy: matches!(e, AttachError::Busy(_)),
+        }
+    }
 }
 
 impl fmt::Display for AttachError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Mismatch(other) => write!(f, "身份标记不符：标记是 {}", hex(&other.0)),
-            Self::Other(m) => write!(f, "{m}"),
+            Self::Busy(m) | Self::Other(m) => write!(f, "{m}"),
         }
     }
 }
@@ -1766,9 +1813,7 @@ fn attach_one(
     drivers: &dyn DriverSource,
 ) -> Result<Arc<dyn ObjectStore>, AttachError> {
     let d = drivers.find(&rec.driver).map_err(AttachError::Other)?;
-    let store = d
-        .open(&rec.config)
-        .map_err(|e| AttachError::Other(e.to_string()))?;
+    let store = d.open(&rec.config)?;
     // 从设备上读，不靠系统缓存里的：盘没了、它的文件系统还在时，缓存里的标记仍读得到。
     let r = match store.identity_from_device() {
         // 身份对上了才独占、清理（接着别的盘时那里的东西一点不动）。
@@ -1783,11 +1828,11 @@ fn attach_one(
                 Ok(()) => return Ok(Arc::from(store)),
                 Err(e) => AttachError::Other(e.to_string()),
             },
-            Err(e) => AttachError::Other(e.to_string()),
+            Err(e) => e.into(),
         },
         Ok(Some(other)) => AttachError::Mismatch(other),
         Ok(None) => AttachError::Other("没有身份标记，可能没有挂载".into()),
-        Err(e) => AttachError::Other(e.to_string()),
+        Err(e) => e.into(),
     };
     let _ = store.close();
     Err(r)
@@ -1836,7 +1881,7 @@ pub fn attach_all(meta: &Meta, drivers: &dyn DriverSource) -> Result<Attached, C
                 out.stores.push((rec.id, m.clone()));
                 out.managed.push((rec.id, m));
             }
-            Err(reason) => out.problems.push((rec.name, reason.to_string())),
+            Err(e) => out.problems.push((rec.name, e.into())),
         }
     }
     Ok(out)
@@ -1882,7 +1927,7 @@ mod tests {
         set_tags(&meta, "a", &Tags::from([("disk".into(), "x".into())])).unwrap();
         for d in ["read-only", "offline", "drained"] {
             let err = set_desired(&meta, "a", parse_settable_desired(d).unwrap()).unwrap_err();
-            assert!(err.0.contains("还没有启用"), "{err}");
+            assert!(err.to_string().contains("还没有启用"), "{err}");
         }
         assert_eq!(desired(), DesiredState::Pending);
         assert!(parse_settable_desired("pending").is_err());
@@ -1984,6 +2029,34 @@ mod tests {
         assert!(!left.exists());
     }
 
+    /// 添加时元数据库出错，和“现在不允许”分得开；说明里照样有做到哪一步、标记撤掉了没有。
+    #[test]
+    fn a_metadata_error_while_adding_is_told_as_one() {
+        let (meta, drivers, clock) = setup();
+        let run = |sql: &str| meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let try_add = |encrypt| {
+            let config = dir_config(dir.path());
+            add_with(&meta, &drivers, &clock, "a", "local-dir", config, encrypt).unwrap_err()
+        };
+        // 没有备份过主密钥：现在不允许。
+        assert!(matches!(try_add(true), ControlError::NotNow(_)));
+        run("CREATE TRIGGER bad BEFORE INSERT ON location BEGIN SELECT RAISE(ABORT, '坏了'); END");
+        let e = try_add(false);
+        assert!(matches!(e, ControlError::Data(DataError::Meta(_))), "{e:?}");
+        let text = e.to_string();
+        assert!(
+            text.contains("没能记下这个存储位置") && text.contains("坏了"),
+            "{text}"
+        );
+        // 这个驱动撤不掉标记：说了要删哪个文件，删掉再试。
+        assert!(text.contains(".location 文件"), "{text}");
+        std::fs::remove_file(dir.path().join(".location")).unwrap();
+        run("DROP TRIGGER bad; ALTER TABLE master_key RENAME TO gone");
+        let e = try_add(true);
+        assert!(matches!(e, ControlError::Data(DataError::Meta(_))), "{e:?}");
+    }
+
     #[test]
     fn adding_a_directory_removes_nothing_from_its_incoming() {
         let (meta, drivers, clock) = setup();
@@ -2005,7 +2078,12 @@ mod tests {
                 dir_config(dir.path()),
             )
         };
-        assert!(add_it("a").unwrap_err().0.contains("已有身份标记"));
+        assert!(
+            add_it("a")
+                .unwrap_err()
+                .to_string()
+                .contains("已有身份标记")
+        );
         assert_eq!(listing(dir.path()), before);
         // 用户自己的目录：能添加，原来的文件都在。
         std::fs::remove_file(dir.path().join(".location")).unwrap();
@@ -2189,7 +2267,7 @@ mod tests {
             "local-dir",
             dir_config(a.path()),
         );
-        assert!(err.unwrap_err().0.contains("身份标记"));
+        assert!(err.unwrap_err().to_string().contains("身份标记"));
         assert!(list(&other).unwrap().is_empty());
     }
 
@@ -2332,7 +2410,7 @@ mod tests {
         rename(&meta, "a", "新名字").unwrap();
         rename(&meta, "b", "a").unwrap();
         set_desired(&meta, "新名字", DesiredState::Drained).unwrap();
-        let refused = remove(&meta, "新名字", false).unwrap_err().0;
+        let refused = remove(&meta, "新名字", false).unwrap_err().to_string();
         assert!(
             refused.contains("副本要求 快（文件系统级设置 · 写缓存）、备用存储位置"),
             "{refused}"
@@ -2347,7 +2425,7 @@ mod tests {
         assert!(
             remove(&meta, "新名字", false)
                 .unwrap_err()
-                .0
+                .to_string()
                 .contains("备用")
         );
         fallback(Some(&Selector::named([b.id])));
@@ -2425,11 +2503,6 @@ mod tests {
         meta.with(|c| Ok(c.execute("UPDATE replica SET expire_at=NULL, fallback=0", [])?))
             .unwrap();
 
-        // 概况：1 号只有一份持久副本；被隔离的另外计数。
-        let v = overview(&meta, 2).unwrap();
-        assert_eq!((v.object_count, v.under_replicated_count), (2, 1));
-        assert_eq!((v.cache_only_count, v.quarantined_count), (0, 1));
-
         // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉；暂缓修复的记录也不留。
         set_desired(&meta, "a", DesiredState::Drained).unwrap();
         let held = |sql: &str| {
@@ -2454,7 +2527,11 @@ mod tests {
             }
         );
         assert_eq!(list(&meta).unwrap().len(), 1);
-        assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
+        assert!(
+            !crate::data::occupancies(&meta)
+                .unwrap()
+                .contains_key(&ra.id)
+        );
         let left = "SELECT COUNT(*) FROM repair_held WHERE object_id=?1 AND location_id=?2";
         assert_eq!(held(left).unwrap(), 0);
     }
@@ -2534,7 +2611,7 @@ mod tests {
 
     impl Rig {
         fn id(&self, name: &str) -> LocationId {
-            find_by_name(&self.meta, name).unwrap()
+            by_name(&self.meta, name).unwrap().id
         }
 
         fn observed(&self, name: &str) -> ObservedState {
@@ -2584,7 +2661,7 @@ mod tests {
         let add = |n: &str| super::add(&r.meta, &r.drivers, &clock, n, "memory", config(n));
         let drivers: Arc<dyn DriverSource> = Arc::new(r.drivers.clone());
         let attach = || r.live.attach_added(&layer, &drivers);
-        let id = |n: &str| find_by_name(&r.meta, n).unwrap();
+        let id = |n: &str| by_name(&r.meta, n).unwrap().id;
         // 启动时就有的 a 判定离线，又能访问了：不碰。
         r.mem.control("a").unwrap().set_offline(true);
         let a = r.live.managed()[0].clone();
@@ -3230,7 +3307,7 @@ mod tests {
         assert!(
             r.live
                 .problem_of(ida)
-                .is_some_and(|p| p.contains("身份标记不符"))
+                .is_some_and(|p| p.text.contains("身份标记不符"))
         );
         // 一块没有标记的新盘：也拒绝。
         r.meta
@@ -3394,7 +3471,7 @@ mod tests {
         assert!(
             cancel_drain(&meta, "a")
                 .unwrap_err()
-                .0
+                .to_string()
                 .contains("没有在排空")
         );
         drain(&meta, "a", false).unwrap();

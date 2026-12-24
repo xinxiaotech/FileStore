@@ -15,13 +15,13 @@ use measure::{MIB, Measured, Target, measure};
 
 use crate::data::{DataError, DataLayer};
 use crate::events::Events;
-use crate::locations::{self, LiveLocations};
+use crate::locations::{self, ControlError, LiveLocations};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, Locations, ObservedState};
 use crate::reserve::size_text;
 use crate::storage::managed::ManagedStore;
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
-use crate::tasks::{Kind, Origin, Report, Submitted, Tasks};
+use crate::tasks::{Kind, Report, Submitted, Tasks};
 
 // ---- 结果 ----
 
@@ -245,8 +245,7 @@ pub fn last(meta: &Meta, id: LocationId) -> Result<Option<SpeedResult>, DataErro
 
 /// 存储位置移除时去掉它的结果。
 pub(crate) fn forget(c: &rusqlite::Connection, id: LocationId) -> Result<(), DataError> {
-    c.execute("DELETE FROM param WHERE key=?1", params![key(id)])?;
-    Ok(())
+    crate::meta::set_param(c, &key(id), None)
 }
 
 // ---- 能不能测 ----
@@ -474,7 +473,7 @@ pub fn test_location(
     copying: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<SpeedReport, DataError> {
-    let refuse = |why: String| DataError::Invalid(format!("没有测成：{why}"));
+    let refuse = |why: String| DataError::NotNow(format!("没有测成：{why}"));
     // 探测到的空间可能旧了（刚接入、刚删了东西），先查一次。
     let store = live.managed_of(id);
     if let Some(s) = &store {
@@ -536,7 +535,7 @@ pub fn test_location(
         return Err(refuse(stopped.unwrap_or_default()));
     };
     let result = SpeedResult {
-        at_ms: crate::tasks::now_ms(),
+        at_ms: crate::util::now_ms(),
         rounds: m.rounds.len(),
         large_size: m.large_size,
         speeds,
@@ -577,39 +576,20 @@ pub fn submit(
     events: &Arc<Events>,
     name: &str,
     accept_traffic: bool,
-) -> Result<Submitted, String> {
-    let records = locations::list(layer.meta()).map_err(|e| e.to_string())?;
-    let id = records
-        .iter()
-        .find(|r| r.name == name)
-        .map(|r| r.id)
-        .ok_or_else(|| format!("没有名为 {name} 的存储位置"))?;
+) -> Result<Submitted, ControlError> {
+    let id = locations::by_name(layer.meta(), name)?.id;
     let plan = plan(live, id);
     if let Some(why) = plan.blocked {
-        return Err(format!("现在不能测 {name}：{why}"));
+        return Err(ControlError::NotNow(format!("现在不能测 {name}：{why}")));
     }
     if let Some(q) = plan.question().filter(|_| !accept_traffic) {
-        return Err(format!("没有开始测 {name}：{q}。确认之后再开始"));
+        return Err(ControlError::NotNow(format!(
+            "没有开始测 {name}：{q}。确认之后再开始"
+        )));
     }
-    let (all, layer, live, events) = (tasks.clone(), layer.clone(), live.clone(), events.clone());
-    Ok(tasks.submit(
-        Kind::SpeedTest,
-        Origin::Manual,
-        Some(name.to_string()),
-        Box::new(move |task| {
-            let r = test_location(
-                &layer,
-                &live,
-                id,
-                &Options::default(),
-                &|| copying(&all),
-                &mut |done, total| task.progress(done, total),
-            );
-            events.push(match &r {
-                Ok(r) => format!("测速 {}：{}", r.location, r.message()),
-                Err(e) => format!("测速失败：{e}"),
-            });
-            r.map(Report::SpeedTest)
-        }),
-    ))
+    let (all, layer, live) = (tasks.clone(), layer.clone(), live.clone());
+    Ok(tasks.start(events, Kind::SpeedTest, Some(name), move |p| {
+        let copying = || copying(&all);
+        test_location(&layer, &live, id, &Options::default(), &copying, p).map(Report::SpeedTest)
+    }))
 }

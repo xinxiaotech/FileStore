@@ -130,13 +130,8 @@ fn a_new_file_gets_tags_from_the_rules_of_its_directory_and_the_ones_above() {
     assert_eq!(tags(&fs, a), ["用途=录制@/录像", "类型=其他@/录像/2024"]);
     let e = touch(&fs, rec, "e");
     assert_eq!(tags(&fs, e), ["重要度=高@/录像"]);
-    assert_eq!(
-        fs.rule_tags_for(rec, "x.flv").unwrap(),
-        [
-            ("用途".to_string(), "录制".to_string()),
-            ("类型".to_string(), "录像".to_string())
-        ]
-    );
+    let x = touch(&fs, rec, "x.flv");
+    assert_eq!(tags(&fs, x), ["用途=录制@/录像", "类型=录像@/录像"]);
 }
 
 #[test]

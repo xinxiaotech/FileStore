@@ -521,7 +521,7 @@ impl DataLayer {
         let batch = self.sum_up(&items).at.remove(&what.location);
         let batch = batch.unwrap_or_default().batch;
         if batch.confirm(what.cache, what.surplus) != what.confirm {
-            return Err(DataError::Invalid(CHANGED.into()));
+            return Err(DataError::NotNow(CHANGED.into()));
         }
         for i in &mut items {
             i.drops.retain(|d| match d.kind {

@@ -486,7 +486,10 @@ fn a_location_on_the_network_is_only_tested_after_asking() {
     assert_eq!(plan.max_bytes, Limits::network().total_bytes());
     let start = |yes| speed::submit(&tasks, &r.layer, &r.live, &events, "a", yes);
     let e = start(false).unwrap_err();
-    assert!(e.contains("占用流量") && e.contains("97.6 MiB"), "{e}");
+    assert!(
+        e.to_string().contains("占用流量") && e.to_string().contains("97.6 MiB"),
+        "{e}"
+    );
     assert!(tasks.running().is_empty() && tasks.finished().is_empty());
 
     // 停住第一次写：看得到进行中，同一个存储位置再交一次排在后面。
@@ -509,7 +512,7 @@ fn a_location_on_the_network_is_only_tested_after_asking() {
     }
     r.assert_clean();
     let e = speed::submit(&tasks, &r.layer, &r.live, &events, "c", true).unwrap_err();
-    assert!(e.contains("没有名为 c"), "{e}");
+    assert!(e.to_string().contains("没有名为 c"), "{e}");
 }
 
 #[test]

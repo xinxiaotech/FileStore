@@ -14,12 +14,13 @@ export interface Status {
   createdAt: number | null
   /** 还在内存里、没有存到盘上的字节数。 */
   dirtyBytes: number
-  /** 下面两个数是什么时候数的（毫秒）；没数出来时为 null。 */
+  /** 下面几个数是什么时候数的（毫秒）；没数出来时，它和那几个数都为 null。 */
   countedAt: number | null
-  cacheOnlyObjectCount: number
-  cacheOnlyBytes: number
-  /** 持久副本不到 copies 份的 object 有几个；各文件要的份数不一样时是 null。 */
-  short: { copies: number; objectCount: number } | null
+  cacheOnlyObjectCount: number | null
+  cacheOnlyBytes: number | null
+  /** 副本不足的 object 有几个，和其中按现在的存储位置（都在线、可写）也补不齐的。 */
+  shortObjectCount: number | null
+  unfillableObjectCount: number | null
   locationCount: number
   onlineLocationCount: number
   capacityTotal: number
@@ -41,8 +42,6 @@ export interface Status {
   auth: boolean
   /** 只监听本机。 */
   listenLocal: boolean
-  /** 没有登录时也接受用别的地址打开的请求。 */
-  anyHost: boolean
   mountCount: number
   tileSize: number | null
   /** 元数据库的结构版本。 */

@@ -16,7 +16,7 @@ use filestore_core::policy_store::{
 use filestore_core::storage::LocationId;
 
 use crate::http::{Request, Response, read_form};
-use crate::{R, Services, bad, json, need_post};
+use crate::{R, Services, bad, fs_err, json, need_post};
 
 fn count_json(c: Count) -> String {
     match c {
@@ -187,26 +187,17 @@ fn preview_json(p: &Preview, can_fill: Option<&[bool]>) -> String {
     ])
 }
 
-fn err(e: impl ToString) -> (u16, String) {
-    let m = e.to_string();
-    if m.contains("被别处改过") {
-        (409, m)
-    } else {
-        (400, m)
-    }
-}
-
 /// 整套设置：`GET /api/policy`，保存之后也回它。
 fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String, (u16, String)> {
     let locs = svc.live.locations();
-    let fallback = policy_store::fallback(&svc.meta).map_err(err)?;
+    let fallback = policy_store::fallback(&svc.meta).map_err(fs_err)?;
     let names = LocationNames::from(locs.as_slice());
     let counted = crate::counts::binding_hits(svc, version, config);
     let counted = counted.ok_or((500, "数不出绑定命中的文件".to_string()))?;
     let (hits, unmatched) = &counted.value;
     let survey = crate::counts::survey(svc, false);
     let (on_fallback, on_fallback_bytes) = survey.as_ref().map_or((0, 0), |s| s.value.fallback);
-    let policy = config.fs_level_policy().map_err(err)?;
+    let policy = config.fs_level_policy().map_err(fs_err)?;
     let warnings = policy_store::warnings(&policy, fallback.as_ref(), &locs)
         .iter()
         .map(|w| {
@@ -313,7 +304,7 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
 }
 
 pub(crate) fn get(svc: &Services) -> R {
-    let (version, config) = policy_store::snapshot(&svc.meta).map_err(err)?;
+    let (version, config) = policy_store::snapshot(&svc.meta).map_err(fs_err)?;
     Ok(Response::json(200, state(svc, &version, &config)?))
 }
 
@@ -400,7 +391,7 @@ impl Form {
                     ),
                 };
                 let selector = match (sel.trim(), named.trim()) {
-                    (sel, "") => policy_store::parse_clause_selector(sel).map_err(err)?,
+                    (sel, "") => policy_store::parse_clause_selector(sel).map_err(fs_err)?,
                     ("", ids) => Self::named(ids)?,
                     _ => return Err(bad("一个条目不能既写存储位置条件又点名存储位置")),
                 };
@@ -457,7 +448,7 @@ impl Form {
     }
 
     fn condition(&self) -> Result<Vec<(String, String)>, (u16, String)> {
-        policy_store::parse_condition(self.one("condition").unwrap_or_default()).map_err(err)
+        policy_store::parse_condition(self.one("condition").unwrap_or_default()).map_err(fs_err)
     }
 }
 
@@ -506,9 +497,9 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         crate::http::refuse_in_query(req, BODY_FIELDS)?;
         Form(read_form(req)?)
     };
-    let (version, before) = policy_store::snapshot(&svc.meta).map_err(err)?;
+    let (version, before) = policy_store::snapshot(&svc.meta).map_err(fs_err)?;
     if save && req.query.get("version") != Some(&version) {
-        return Err((409, "放置设置在这期间被别处改过，请重新查看后再改".into()));
+        return Err((409, policy_store::CHANGED.into()));
     }
     // 备用存储位置不属于策略，和文件系统级设置一起改。
     let mut fallback: Option<Option<Selector>> = None;
@@ -553,7 +544,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
             }
             // 标签条件写在 `fallback`，点名的 id 写在 `fallback_named`；给了而两个都空就是不用。
             let (by_tag, named) = (form.one("fallback"), form.one("fallback_named"));
-            let now = policy_store::fallback(&svc.meta).map_err(err)?;
+            let now = policy_store::fallback(&svc.meta).map_err(fs_err)?;
             if named.is_none()
                 && by_tag.is_some()
                 && now.is_some_and(|s| s.named_ids().next().is_some())
@@ -566,7 +557,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
                 let text = |v: Option<&str>| v.unwrap_or_default().trim().to_string();
                 fallback = Some(match (text(by_tag).as_str(), text(named).as_str()) {
                     ("", "") => None,
-                    (v, "") => Some(policy_store::parse_selector(v).map_err(err)?),
+                    (v, "") => Some(policy_store::parse_selector(v).map_err(fs_err)?),
                     ("", ids) => Some(Form::named(ids)?),
                     _ => {
                         return Err(bad("备用存储位置不能既写存储位置条件又点名存储位置"));
@@ -599,14 +590,14 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         ),
         other => return Err(bad(format!("不认识的改动：{other}"))),
     };
-    let after = before.apply(&change).map_err(err)?;
+    let after = before.apply(&change).map_err(fs_err)?;
     let locs = svc.live.locations();
     let selector = match &fallback {
         Some(v) => v.clone(),
-        None => policy_store::fallback(&svc.meta).map_err(err)?,
+        None => policy_store::fallback(&svc.meta).map_err(fs_err)?,
     };
     let preview = policy_preview::preview(&svc.meta, &locs, selector.as_ref(), &before, &after)
-        .map_err(err)?;
+        .map_err(fs_err)?;
     let can_fill: Option<Vec<bool>> = match &change {
         ConfigChange::CreateRequirement { clauses, .. }
         | ConfigChange::UpdateRequirement { clauses, .. } => {
@@ -620,13 +611,13 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         return Ok(Response::json(200, json::object(&[("preview", preview)])));
     }
     let new_fallback = fallback.as_ref().map(Option::as_ref);
-    let saved = policy_store::commit(&svc.meta, &version, &after, new_fallback).map_err(err)?;
+    let saved = policy_store::commit(&svc.meta, &version, &after, new_fallback).map_err(fs_err)?;
     let new_id = match &change {
         ConfigChange::CreateRequirement { name, .. } => saved.requirement_named(name).map(|r| r.id),
         ConfigChange::AddBinding { .. } => saved.bindings.last().map(|b| b.id),
         _ => None,
     };
-    let (version, config) = policy_store::snapshot(&svc.meta).map_err(err)?;
+    let (version, config) = policy_store::snapshot(&svc.meta).map_err(fs_err)?;
     Ok(Response::json(
         200,
         json::object(&[

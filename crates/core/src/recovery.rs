@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::data::DataError;
-use crate::meta::Meta;
+use crate::meta::{Meta, set_param};
+use crate::placement::LocationNames;
 use crate::storage::LocationId;
 
 /// 路径后面加上 `suffix`。
@@ -282,14 +283,13 @@ impl RecoveryHold {
                 "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
             );
         };
-        let record = |id: &LocationId| records.iter().find(|r| r.id == *id);
         let pending = |id: &&LocationId| {
-            record(id).is_some_and(|r| r.desired == crate::placement::DesiredState::Pending)
+            let r = records.iter().find(|r| r.id == **id);
+            r.is_some_and(|r| r.desired == crate::placement::DesiredState::Pending)
         };
+        let all: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
         let names = |ids: &[&LocationId]| {
-            let names = ids
-                .iter()
-                .map(|id| record(id).map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone()));
+            let names = ids.iter().map(|id| all.show(**id));
             names.collect::<Vec<String>>().join("、")
         };
         let (unused, absent): (Vec<_>, Vec<_>) = c.missing.iter().partition(pending);
@@ -337,9 +337,9 @@ pub(crate) fn on_hold(c: &rusqlite::Connection) -> Result<bool, DataError> {
 }
 
 /// 恢复保护期间返回错误，说明为什么不能做。
-pub(crate) fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
+pub fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
     match hold(meta)? {
-        Some(_) => Err(DataError::Invalid(HELD.into())),
+        Some(_) => Err(DataError::NotNow(HELD.into())),
         None => Ok(()),
     }
 }
@@ -377,7 +377,7 @@ pub(crate) fn note_checked(
 fn clear(meta: &Meta) -> Result<(), DataError> {
     meta.with(|c| {
         let tx = c.transaction()?;
-        tx.execute("DELETE FROM param WHERE key=?1", [HOLD_KEY])?;
+        set_param(&tx, HOLD_KEY, None)?;
         crate::data::request_full_reconcile(&tx)?;
         tx.commit()?;
         Ok(())
@@ -386,9 +386,9 @@ fn clear(meta: &Meta) -> Result<(), DataError> {
 
 /// 用户决定不等没查到的存储位置：解除保护。恢复之后还没有做完过检查时拒绝。返回解除前的保护。
 pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
-    let h = hold(meta)?.ok_or_else(|| DataError::Invalid("现在没有恢复保护，不用解除".into()))?;
+    let h = hold(meta)?.ok_or_else(|| DataError::NotNow("现在没有恢复保护，不用解除".into()))?;
     if h.checked.is_none() {
-        return Err(DataError::Invalid(
+        return Err(DataError::NotNow(
             "恢复之后还没有做完过一次完整性检查，不能解除恢复保护：先检查（maintain check，或等 serve 做完）".into(),
         ));
     }
@@ -433,7 +433,7 @@ fn inode_floor(seq: i64, now_ms: u64) -> i64 {
 /// 副本之前不能凭它们算确认过；恢复之后的检查要跳过已经核对过的，也只能凭恢复之后记下的。
 pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
     let hold = RecoveryHold {
-        since_ms: crate::tasks::now_ms(),
+        since_ms: crate::util::now_ms(),
         origin,
         data_at_ms,
         checked: None,
@@ -472,10 +472,7 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
             "UPDATE replica SET verified_at=NULL WHERE verified_at IS NOT NULL",
             [],
         )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-            rusqlite::params![HOLD_KEY, hold.encode()],
-        )?;
+        set_param(&tx, HOLD_KEY, Some(&hold.encode()))?;
         tx.commit()?;
         Ok(())
     })

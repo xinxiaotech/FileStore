@@ -28,7 +28,7 @@ pub enum FsError {
 }
 
 impl FsError {
-    /// 对应的 POSIX 错误号，供将来挂载时使用。
+    /// 对应的 POSIX 错误号，挂载前端用。
     pub fn errno(&self) -> i32 {
         match self {
             Self::NotFound => 2,

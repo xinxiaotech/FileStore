@@ -16,9 +16,9 @@
 //! （见 [`crate::recovery`]）。停止时取消正在做的任务，它在下一个取消点停下；
 //! 卡在没有回应的存储位置里的线程等一会儿就不再等。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use crate::recovery::HoldCheck;
 use crate::storage::LocationId;
 use crate::storage::managed::ManagedStore;
 use crate::tasks::{Kind, Origin, Report, Schedule, Task, Tasks};
+use crate::util::{caught, now_ms};
 
 #[derive(Clone, Debug)]
 pub struct MaintenanceOptions {
@@ -85,6 +86,8 @@ pub enum Event {
     /// 新发现的副本完好、却解不开的 object，和所属的 blob；每个只说一次。
     Undecodable(Vec<(Option<crate::data::BlobId>, crate::data::Undecodable)>),
     Failed(String),
+    /// 自动做的任务中途崩溃了。一直崩溃的，每次调和都有一条：由收下的一方限制多久记一次。
+    Crashed(String),
 }
 
 pub struct Maintainer {
@@ -136,6 +139,47 @@ struct Shared {
     cv: Condvar,
 }
 
+impl Shared {
+    /// 只是些“要不要做”的标记：拿着它的线程崩溃过也照样用。
+    fn lock(&self) -> MutexGuard<'_, Wanted> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 等 `every` 这么久，要停止时马上返回；返回要不要停止。
+    fn stopped_after(&self, every: Duration) -> bool {
+        let wait = self.cv.wait_timeout_while(self.lock(), every, |s| !s.stop);
+        wait.unwrap_or_else(|e| e.into_inner()).0.stop
+    }
+}
+
+/// 同样的崩溃隔多久才再说一次。
+const SAY_AGAIN: Duration = Duration::from_secs(3600);
+
+/// 后台线程做的事，做到停止为止。中间崩溃了就告诉用户，过 `pause` 接着做：不然这个线程从此没有了，也没有
+/// 人知道。
+fn keep_going(
+    what: &str,
+    shared: &Shared,
+    pause: Duration,
+    on_event: &(dyn Fn(Event) + Send + Sync),
+    mut work: impl FnMut(),
+) {
+    let mut said: Option<(String, Instant)> = None;
+    while let Err(why) = caught(&mut work) {
+        if !said
+            .as_ref()
+            .is_some_and(|(s, at)| *s == why && at.elapsed() < SAY_AGAIN)
+        {
+            let line = format!("{what}遇到程序错误，过一会儿接着做：{why}");
+            let _ = caught(|| on_event(Event::Failed(line)));
+            said = Some((why, Instant::now()));
+        }
+        if shared.stopped_after(pause) {
+            return;
+        }
+    }
+}
+
 type Signature = Vec<(
     LocationId,
     ObservedState,
@@ -151,12 +195,6 @@ fn signature(view: &dyn Locations) -> Signature {
         .collect();
     v.sort_by_key(|x| x.0);
     v
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// 这种自动任务要不要做的标记；不是执行线程做的种类是 `None`。
@@ -305,7 +343,7 @@ impl Maintainer {
         {
             let shared = shared.clone();
             tasks.set_requester(Some(Arc::new(move |kind| {
-                let mut st = shared.state.lock().unwrap();
+                let mut st = shared.lock();
                 if let Some(f) = flag(&mut st, kind) {
                     *f = true;
                     shared.cv.notify_all();
@@ -331,126 +369,118 @@ impl Maintainer {
                 // 上一次看到的触到保留空间的存储位置：新触到的马上淘汰缓存副本腾空间，不等定期的。
                 let mut last_hit: Vec<LocationId> = Vec::new();
                 let mut recovery = RecoveryWatch::default();
-                loop {
-                    {
-                        let guard = shared.state.lock().unwrap();
-                        let (guard, _) = shared
-                            .cv
-                            .wait_timeout_while(guard, opts.probe_every, |s| !s.stop)
-                            .unwrap();
-                        if guard.stop {
-                            break;
+                // 到时候了、还没交给执行线程的；中途崩溃时留到下一轮。
+                let mut due = BTreeSet::new();
+                let patrol = || {
+                    while !shared.stopped_after(opts.probe_every) {
+                        // 在线的核对身份标记、重新查一次空间（保留空间的判断要用），离线的看是不是又
+                        // 能访问了。都在后台做，不等：一个存储位置卡住不耽误这里。用完一个放开一个
+                        // 句柄，不多占着正在下线的。
+                        for s in stores() {
+                            s.check_in_background();
+                        }
+                        let sig = signature(view.as_ref());
+                        let changed = sig != last_sig;
+                        if changed {
+                            last_sig = sig;
+                            on_event(Event::ViewChanged);
+                        }
+                        // 设置改了（可能是别的进程改的）要求尽快全量调和：和到时候的一样做，
+                        // 做完才清掉请求。已经有调和在做或排着时不再叫：它开始之后才来的请求
+                        // 留着，它做完之后这里再看到。
+                        let reconciling = shared.lock().reconcile
+                            || tasks.running().iter().any(|t| t.kind == Kind::Reconcile);
+                        let requested = !reconciling && layer.full_reconcile_requested();
+                        if changed || last_reconcile.elapsed() >= opts.reconcile_every || requested
+                        {
+                            last_reconcile = Instant::now();
+                            schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
+                            due.insert(Kind::Reconcile);
+                        }
+                        // 给读过的缓存副本续期；写回核对时间。
+                        layer.flush_touches();
+                        layer.flush_verified();
+                        layer.release_idle_memory();
+                        let news = layer.take_undecodable_news();
+                        if !news.is_empty() {
+                            on_event(Event::Undecodable(news));
+                        }
+                        let hit: Vec<LocationId> = view
+                            .locations()
+                            .into_iter()
+                            .filter(|l| l.reserve_hit())
+                            .map(|l| l.id)
+                            .collect();
+                        let newly_hit = hit.iter().any(|id| !last_hit.contains(id));
+                        last_hit = hit;
+                        if newly_hit || last_evict.elapsed() >= opts.reclaim_every {
+                            last_evict = Instant::now();
+                            schedule(&tasks, Kind::Evict, opts.reclaim_every);
+                            due.insert(Kind::Evict);
+                        }
+                        if last_reclaim.elapsed() >= opts.reclaim_every {
+                            last_reclaim = Instant::now();
+                            schedule(&tasks, Kind::Reclaim, opts.reclaim_every);
+                            due.insert(Kind::Reclaim);
+                        }
+                        // 读取时读到了损坏的副本：尽快核对。
+                        if layer.has_suspects() {
+                            due.insert(Kind::Recheck);
+                        }
+                        // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有启用
+                        // 过的存储位置时不做。
+                        if opts.snapshots
+                            && snapshot_due(&layer, &tasks, crate::snapshot::wanted(&*view))
+                        {
+                            due.insert(Kind::Snapshot);
+                        }
+                        // 启用、停用了加密或者换了密钥：把已有的副本换过去。
+                        if layer.wants_rewrite() && !rewrite_resting(&shared, &layer) {
+                            due.insert(Kind::Rewrite);
+                        }
+                        // 元数据库是恢复出来的：自己做整体检查，查全之后恢复保护才解除。
+                        if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
+                            due.insert(Kind::Check);
+                        }
+                        let invalidated = layer.has_invalidated();
+                        if !due.is_empty() || invalidated {
+                            let mut st = shared.lock();
+                            if due.contains(&Kind::Check) && !st.check {
+                                st.check_asked_ms = now_ms();
+                            }
+                            st.online_since.clone_from(&recovery.online);
+                            for kind in std::mem::take(&mut due) {
+                                mark(&mut st, kind);
+                            }
+                            st.invalidated |= invalidated;
+                            shared.cv.notify_all();
                         }
                     }
-                    // 在线的核对身份标记、重新查一次空间（保留空间的判断要用），离线的看是不是又
-                    // 能访问了。都在后台做，不等：一个存储位置卡住不耽误这里。用完一个放开一个
-                    // 句柄，不多占着正在下线的。
-                    for s in stores() {
-                        s.check_in_background();
-                    }
-                    let sig = signature(view.as_ref());
-                    let changed = sig != last_sig;
-                    if changed {
-                        last_sig = sig;
-                        on_event(Event::ViewChanged);
-                    }
-                    let mut due = Vec::new();
-                    // 设置改了（可能是别的进程改的）要求尽快全量调和：和到时候的一样做，
-                    // 做完才清掉请求。已经有调和在做或排着时不再叫：它开始之后才来的请求
-                    // 留着，它做完之后这里再看到。
-                    let reconciling = shared.state.lock().unwrap().reconcile
-                        || tasks.running().iter().any(|t| t.kind == Kind::Reconcile);
-                    let requested = !reconciling && layer.full_reconcile_requested();
-                    if changed || last_reconcile.elapsed() >= opts.reconcile_every || requested {
-                        last_reconcile = Instant::now();
-                        schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
-                        due.push(Kind::Reconcile);
-                    }
-                    // 给读过的缓存副本续期；写回核对时间。
-                    layer.flush_touches();
-                    layer.flush_verified();
-                    layer.release_idle_memory();
-                    let news = layer.take_undecodable_news();
-                    if !news.is_empty() {
-                        on_event(Event::Undecodable(news));
-                    }
-                    let hit: Vec<LocationId> = view
-                        .locations()
-                        .into_iter()
-                        .filter(|l| l.reserve_hit())
-                        .map(|l| l.id)
-                        .collect();
-                    let newly_hit = hit.iter().any(|id| !last_hit.contains(id));
-                    last_hit = hit;
-                    if newly_hit || last_evict.elapsed() >= opts.reclaim_every {
-                        last_evict = Instant::now();
-                        schedule(&tasks, Kind::Evict, opts.reclaim_every);
-                        due.push(Kind::Evict);
-                    }
-                    if last_reclaim.elapsed() >= opts.reclaim_every {
-                        last_reclaim = Instant::now();
-                        schedule(&tasks, Kind::Reclaim, opts.reclaim_every);
-                        due.push(Kind::Reclaim);
-                    }
-                    // 读取时读到了损坏的副本：尽快核对。
-                    if layer.has_suspects() {
-                        due.push(Kind::Recheck);
-                    }
-                    // 元数据库快照：按设置的间隔（可能被别处改过，每次都重新读）。还没有启用
-                    // 过的存储位置时不做。
-                    if opts.snapshots
-                        && snapshot_due(&layer, &tasks, crate::snapshot::wanted(&*view))
-                    {
-                        due.push(Kind::Snapshot);
-                    }
-                    // 启用、停用了加密或者换了密钥：把已有的副本换过去。
-                    if layer.wants_rewrite() && !rewrite_resting(&shared, &layer) {
-                        due.push(Kind::Rewrite);
-                    }
-                    // 元数据库是恢复出来的：自己做整体检查，查全之后恢复保护才解除。
-                    if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
-                        due.push(Kind::Check);
-                    }
-                    let invalidated = layer.has_invalidated();
-                    if !due.is_empty() || invalidated {
-                        let mut st = shared.state.lock().unwrap();
-                        if due.contains(&Kind::Check) && !st.check {
-                            st.check_asked_ms = now_ms();
-                        }
-                        st.online_since.clone_from(&recovery.online);
-                        for kind in due {
-                            mark(&mut st, kind);
-                        }
-                        st.invalidated |= invalidated;
-                        shared.cv.notify_all();
-                    }
-                }
+                };
+                keep_going("后台巡视", &shared, opts.probe_every, &*on_event, patrol);
             })
         };
         // 建排队的读缓存副本要读写存储位置：在自己的线程里做，卡住时不耽误巡视线程。
         let cacher = {
-            let (shared, layer) = (shared.clone(), layer.clone());
+            let (shared, layer, on_event) = (shared.clone(), layer.clone(), on_event.clone());
             let every = opts.probe_every;
             std::thread::spawn(move || {
-                loop {
-                    let guard = shared.state.lock().unwrap();
-                    let (guard, _) = shared
-                        .cv
-                        .wait_timeout_while(guard, every, |s| !s.stop)
-                        .unwrap();
-                    if guard.stop {
-                        break;
+                keep_going("建读缓存副本", &shared, every, &*on_event, || {
+                    while !shared.stopped_after(every) {
+                        layer.run_cache_jobs(16);
                     }
-                    drop(guard);
-                    layer.run_cache_jobs(16);
-                }
+                })
             })
         };
         // 加密的收尾也要读写存储位置，同样在自己的线程里做。
         let keeper = {
             let (shared, layer, on_event) = (shared.clone(), layer.clone(), on_event.clone());
             let every = opts.probe_every;
-            std::thread::spawn(move || keep_encryption(&shared, &layer, every, &*on_event))
+            std::thread::spawn(move || {
+                keep_going("加密的收尾", &shared, every, &*on_event, || {
+                    keep_encryption(&shared, &layer, every, &*on_event)
+                })
+            })
         };
         let checker = {
             let (shared, layer, tasks, on_event, opts) = (
@@ -461,7 +491,13 @@ impl Maintainer {
                 opts.clone(),
             );
             std::thread::spawn(move || {
-                periodic_checks(&shared, &layer, &tasks, &opts, &*on_event);
+                keep_going(
+                    "定期检查",
+                    &shared,
+                    opts.periodic_poll,
+                    &*on_event,
+                    || periodic_checks(&shared, &layer, &tasks, &opts, &*on_event),
+                );
             })
         };
         // 每种自动任务一个执行线程：一种任务被暂停、限速或者卡住时，别的种类照常做（触到保留
@@ -485,7 +521,10 @@ impl Maintainer {
             );
             let probe_every = opts.probe_every;
             std::thread::spawn(move || {
-                auto_worker(kind, &shared, &layer, &tasks, probe_every, &*on_event)
+                let what = kind.label(Origin::Auto);
+                keep_going(what, &shared, probe_every, &*on_event, || {
+                    auto_worker(kind, &shared, &layer, &tasks, probe_every, &*on_event)
+                })
             })
         })
         .collect();
@@ -505,7 +544,7 @@ impl Maintainer {
     /// 不再开始新的任务，进行中的要求停下；不等。之后还要用 [`stop`](Self::stop)。存储位置的定期
     /// 核对也随之停了，要接着核对的自己做。
     pub fn request_stop(&self) {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.lock();
         st.stop = true;
         for t in st.current.iter().chain(st.checking.iter()) {
             t.request_cancel();
@@ -562,19 +601,19 @@ fn auto_worker(
     let mut retry = false;
     loop {
         let (task, only_invalidated) = {
-            let guard = shared.state.lock().unwrap();
+            let guard = shared.lock();
             let mut guard = if retry {
                 // 留着没做的不算新的请求：等满这一段时间（或者要停止）再试。
                 shared
                     .cv
                     .wait_timeout_while(guard, probe_every, |s| !s.stop)
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .0
             } else {
                 shared
                     .cv
                     .wait_while(guard, |s| !s.stop && !wanted(s, kind))
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
             };
             retry = false;
             if guard.stop {
@@ -668,7 +707,7 @@ fn auto_worker(
         {
             // 先查再拿锁：拿着它时不等元数据库。
             let keys = (kind == Kind::Rewrite).then(|| layer.write_keys());
-            let mut st = shared.state.lock().unwrap();
+            let mut st = shared.lock();
             st.current.retain(|t| t.id != id);
             if let Some(keys) = keys {
                 let rest = match &result {
@@ -685,7 +724,7 @@ fn auto_worker(
         }
         let what = kind.label(Origin::Auto);
         let Ok(result) = result else {
-            on_event(Event::Failed(format!("{what}：{}", crate::tasks::ABORTED)));
+            on_event(Event::Crashed(format!("{what}：{}", crate::tasks::ABORTED)));
             continue;
         };
         on_event(match result {
@@ -713,7 +752,7 @@ fn auto_worker(
 
 /// 重写副本这时先歇着（见 [`Wanted::rewrite_rest`]）；写入用的密钥又变了的不歇。
 fn rewrite_resting(shared: &Shared, layer: &DataLayer) -> bool {
-    let rest = shared.state.lock().unwrap().rewrite_rest.clone();
+    let rest = shared.lock().rewrite_rest.clone();
     rest.is_some_and(|(until, keys)| Instant::now() < until && layer.write_keys() == keys)
 }
 
@@ -729,17 +768,7 @@ fn keep_encryption(
     type Seen = Vec<(LocationId, KeyId, bool)>;
     let mut last: Option<(Instant, Seen)> = None;
     let mut said = Vec::new();
-    loop {
-        {
-            let guard = shared.state.lock().unwrap();
-            let (guard, _) = shared
-                .cv
-                .wait_timeout_while(guard, every, |s| !s.stop)
-                .unwrap();
-            if guard.stop {
-                break;
-            }
-        }
+    while !shared.stopped_after(every) {
         let online: Vec<LocationId> = layer
             .location_view()
             .iter()
@@ -771,7 +800,7 @@ fn keep_encryption(
 /// 更新元数据库快照的排程，返回现在是不是该做了。不定期做时、还没有存储位置（`any` 是假）时去掉排程。
 fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let meta = layer.meta();
-    let (true, Ok(Some(next)), Ok((every, _))) = (
+    let (true, Ok(Some(next)), Ok(every)) = (
         any,
         crate::snapshot::due_at(layer),
         crate::snapshot::every(meta),
@@ -782,7 +811,7 @@ fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let now = now_ms();
     tasks.set_schedule(Schedule {
         kind: Kind::Snapshot,
-        every_ms: every.api_ms(),
+        every_ms: every.value.api_ms(),
         // 从来没做过（0）的写成现在：已经到期。
         next_at_ms: if next == 0 { now } else { next },
     });
@@ -806,17 +835,7 @@ fn periodic_checks(
         .ok()
         .flatten()
         .map_or(0, |c| c.at_ms);
-    loop {
-        {
-            let guard = shared.state.lock().unwrap();
-            let (guard, _) = shared
-                .cv
-                .wait_timeout_while(guard, opts.periodic_poll, |s| !s.stop)
-                .unwrap();
-            if guard.stop {
-                break;
-            }
-        }
+    while !shared.stopped_after(opts.periodic_poll) {
         let Some((due, next)) = periodic_schedule(layer, tasks, last_end, gap, on_event) else {
             continue;
         };
@@ -824,7 +843,7 @@ fn periodic_checks(
             continue;
         }
         let task = {
-            let mut st = shared.state.lock().unwrap();
+            let mut st = shared.lock();
             if st.stop {
                 break;
             }
@@ -852,7 +871,7 @@ fn periodic_checks(
                 Err(crate::tasks::ABORTED)
             }
         };
-        shared.state.lock().unwrap().checking = None;
+        shared.lock().checking = None;
         last_end = now_ms();
         // 马上更新排程，不等下一次查看：界面上的“下一轮”不该停在刚做完的这一轮。
         periodic_schedule(layer, tasks, last_end, gap, on_event);
@@ -860,7 +879,7 @@ fn periodic_checks(
             Ok(Ok(Report::PeriodicCheck(r))) => Event::PeriodicChecked(r),
             Ok(Ok(_)) => unreachable!("只做定期检查"),
             Ok(Err(e)) => Event::Failed(format!("定期检查：{e}")),
-            Err(e) => Event::Failed(format!("定期检查：{e}")),
+            Err(e) => Event::Crashed(format!("定期检查：{e}")),
         });
     }
 }
@@ -1062,6 +1081,45 @@ mod tests {
                 .any(|e| matches!(e, Event::ViewChanged))
         );
         assert_eq!(layer.read_at(id, 0, 10).unwrap(), b"0123456789");
+    }
+
+    /// 巡视里崩溃一次：告诉用户，之后照常巡视、调和。
+    #[test]
+    fn a_panic_in_the_patrol_is_reported_and_the_patrol_goes_on() {
+        let (layer, managed, controls, view, policy) = setup(2, 1);
+        let id = layer.create().unwrap();
+        layer.write_at(id, 0, b"abcdef").unwrap();
+        layer.flush(id).unwrap();
+        layer.wait_background_writes();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (log, rounds) = (events.clone(), std::sync::atomic::AtomicUsize::new(0));
+        let m = Maintainer::start(
+            layer.clone(),
+            move || {
+                let n = rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(!(2..5).contains(&n), "测试");
+                managed.clone()
+            },
+            view,
+            Arc::new(Tasks::default()),
+            MaintenanceOptions {
+                probe_every: Duration::from_millis(20),
+                reconcile_every: Duration::from_millis(400),
+                ..quiet()
+            },
+            move |e| log.lock().unwrap().push(e),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        policy.lock().unwrap().expected_placement =
+            vec![ReplicaRequirementClause::n_of(2, Selector::any())];
+        wait_for("崩溃之后的调和补上第二份", || {
+            controls.iter().all(|c| c.object_count() == 1)
+        });
+        assert!(m.stop());
+        let failed =
+            |e: &&Event| matches!(e, Event::Failed(m) if m.contains("巡视") && m.contains("测试"));
+        // 接连几次一样的只说一次。
+        assert_eq!(events.lock().unwrap().iter().filter(failed).count(), 1);
     }
 
     #[test]
@@ -1496,7 +1554,7 @@ mod tests {
             let e = events.lock().unwrap();
             let failed = e
                 .iter()
-                .filter(|e| matches!(e, Event::Failed(m) if m.contains(crate::tasks::ABORTED)))
+                .filter(|e| matches!(e, Event::Crashed(m) if m.contains(crate::tasks::ABORTED)))
                 .count();
             let reclaimed = e
                 .iter()
@@ -1875,7 +1933,7 @@ mod tests {
         crate::recovery::begin(layer.meta(), crate::recovery::Origin::Backup, None).unwrap();
         // 恢复之后核对通过的。
         std::thread::sleep(Duration::from_millis(5));
-        let passed = later.replace("4000000000000", &crate::tasks::now_ms().to_string());
+        let passed = later.replace("4000000000000", &crate::util::now_ms().to_string());
         objects.iter().for_each(|o| sql(&passed, *o));
         sql(
             "INSERT INTO repair_held(object_id, location_id, reason, found_at)

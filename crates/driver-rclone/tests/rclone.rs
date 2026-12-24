@@ -167,8 +167,7 @@ fn only_one_instance_at_a_time(here: &Registry, there: &Registry, path: &Path) {
     first.put(oid(1), b"mine").unwrap();
     // 同一台机器上的另一个实例，和另一台机器。
     let same = open(here, path);
-    let e = attention(same.claim(ID));
-    assert!(e.contains(filestore_core::storage::BUSY), "{e}");
+    assert!(matches!(same.claim(ID), Err(StorageError::Busy(_))));
     let other = open(there, path);
     let e = attention(other.claim(ID));
     assert!(e.contains("另一台机器"), "{e}");

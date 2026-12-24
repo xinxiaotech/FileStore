@@ -472,7 +472,7 @@ impl Attack {
                 match m.layer.drop_waiting_with(&what, &mut |_, _| true) {
                     Ok(_) => Some(*loc),
                     // 这期间变了，什么都没有做。别的错误可能已经删了一些，不能当作没有做过。
-                    Err(DataError::Invalid(e)) if e == CHANGED => None,
+                    Err(DataError::NotNow(e)) if e == CHANGED => None,
                     Err(e) => panic!("不等 {loc:?} 上线，删的时候出错：{e}"),
                 }
             });

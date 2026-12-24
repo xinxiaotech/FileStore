@@ -3,15 +3,10 @@
 
 use filestore_core::snapshot::{self, Every, SnapshotReport};
 use filestore_core::tasks::Kind;
+use filestore_core::util::now_ms;
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, fs_err, json, need_post};
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
 
 fn reasons(v: &[(String, String)]) -> String {
     json::array(
@@ -63,8 +58,8 @@ fn report_json(r: &SnapshotReport) -> String {
 /// 有没有近期的拷贝；读不出时是 null。
 pub(crate) fn brief_json(svc: &Services) -> String {
     match (snapshot::every(&svc.meta), snapshot::last(&svc.meta)) {
-        (Ok((every, _)), Ok((_, last_ok))) => json::object(&[
-            ("every", every.api_ms().to_string()),
+        (Ok(every), Ok((_, last_ok))) => json::object(&[
+            ("every", every.value.api_ms().to_string()),
             ("last_ok", json::opt_u64(last_ok)),
         ]),
         _ => "null".into(),
@@ -77,8 +72,8 @@ pub(crate) fn brief_json(svc: &Services) -> String {
 /// （份数、最新一份的时间；读不出时是原因）。
 pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     let meta = &svc.meta;
-    let (every, every_builtin) = snapshot::every(meta).map_err(fs_err)?;
-    let (keep, keep_builtin) = snapshot::keep(meta).map_err(fs_err)?;
+    let every = snapshot::every(meta).map_err(fs_err)?;
+    let keep = snapshot::keep(meta).map_err(fs_err)?;
     let (last, last_ok) = snapshot::last(meta).map_err(fs_err)?;
     let now = now_ms();
     let next = snapshot::due_at(&svc.layer)
@@ -106,10 +101,10 @@ pub(crate) fn snapshots(svc: &Services, _req: &Request) -> R {
     Ok(Response::json(
         200,
         json::object(&[
-            ("every", every.api_ms().to_string()),
-            ("every_builtin", every_builtin.to_string()),
-            ("keep", keep.to_string()),
-            ("keep_builtin", keep_builtin.to_string()),
+            ("every", every.value.api_ms().to_string()),
+            ("every_builtin", every.builtin.to_string()),
+            ("keep", keep.value.to_string()),
+            ("keep_builtin", keep.builtin.to_string()),
             (
                 "builtin_every",
                 snapshot::BUILTIN_EVERY.api_ms().to_string(),

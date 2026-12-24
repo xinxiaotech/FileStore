@@ -47,7 +47,7 @@ impl Events {
 
     /// 记下一条。记不进元数据库时只留在内存里，并在标准错误上说一句。
     pub fn push(&self, text: String) {
-        let at_ms = crate::tasks::now_ms();
+        let at_ms = crate::util::now_ms();
         if let Some(meta) = &self.store {
             let saved = meta.with(|c| {
                 let tx = c.transaction()?;
@@ -73,6 +73,18 @@ impl Events {
         }
     }
 
+    /// 程序错误这类可能一直重复的（页面隔几秒取一次数据）：一小时内记过同样的就不再记。
+    /// 返回这次记了没有。
+    pub fn push_crash(&self, text: String) -> bool {
+        let since = crate::util::now_ms().saturating_sub(crate::util::HOUR_MS);
+        let said = |e: &Event| e.at_ms >= since && e.text == text;
+        let new = !self.list().iter().any(said);
+        if new {
+            self.push(text);
+        }
+        new
+    }
+
     /// 留着的事件，旧的在前。
     pub fn list(&self) -> Vec<Event> {
         let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
@@ -83,6 +95,17 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_crash_is_recorded_once_an_hour() {
+        let events = Events::open(Arc::new(Meta::open_memory().unwrap())).unwrap();
+        assert!(events.push_crash("调和".into()));
+        assert!(!events.push_crash("调和".into()));
+        assert!(events.push_crash("回收".into()));
+        events.list.lock().unwrap()[0].at_ms -= crate::util::HOUR_MS + 1;
+        assert!(events.push_crash("调和".into()));
+        assert_eq!(events.list().len(), 3);
+    }
 
     #[test]
     fn events_survive_reopening_and_only_the_latest_are_kept() {

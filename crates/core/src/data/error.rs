@@ -20,6 +20,8 @@ pub enum DataError {
     Meta(String),
     /// 给的设置不合理（例如份数为零）。内容是给用户看的说明。
     Invalid(String),
+    /// 现在的状态不允许这样做（例如恢复保护期间、看过之后又变了）。内容是给用户看的说明。
+    NotNow(String),
     /// 没有配置任何存储位置。
     NoLocation,
     /// 写成的副本凑不够保底份数，写入失败，数据没有存下：要 `need` 份，按计数键算只凑得出
@@ -37,6 +39,16 @@ pub enum DataError {
     Quarantined(ObjectId),
 }
 
+impl DataError {
+    /// 说明前后各加一段。元数据库出错的还是元数据库出错，别的都成了“现在的状态不允许”。
+    pub(crate) fn told(self, before: &str, after: &str) -> Self {
+        match self {
+            Self::Meta(m) => Self::Meta(format!("{before}{m}{after}")),
+            e => Self::NotNow(format!("{before}{e}{after}")),
+        }
+    }
+}
+
 impl fmt::Display for DataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -50,7 +62,7 @@ impl fmt::Display for DataError {
             Self::RegistrationLost => write!(f, "待删除表里的登记已失效"),
             Self::Storage(e) => write!(f, "存储层错误：{e}"),
             Self::Meta(m) => write!(f, "元数据库错误：{m}"),
-            Self::Invalid(m) => write!(f, "{m}"),
+            Self::Invalid(m) | Self::NotNow(m) => write!(f, "{m}"),
             Self::NoLocation => write!(f, "没有可用的存储位置"),
             Self::MinCopiesNotMet {
                 need,

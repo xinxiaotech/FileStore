@@ -15,7 +15,7 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::data::DataError;
-use crate::meta::Meta;
+use crate::meta::{Meta, param, set_param};
 use crate::placement::{
     CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, LocationNames,
     MinCopies, Policy, ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration,
@@ -770,8 +770,9 @@ impl PolicyConfig {
                 have.sort_unstable();
                 want.sort_unstable();
                 if have != want {
-                    return Err(invalid(
-                        "新的顺序要把现有的每条绑定各列一次（绑定可能刚被别处改过，刷新后再试）",
+                    return Err(DataError::NotNow(
+                        "新的顺序要把现有的每条绑定各列一次（绑定可能刚被别处改过，刷新后再试）"
+                            .into(),
                     ));
                 }
                 out.bindings = ids
@@ -946,10 +947,7 @@ pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
 
 /// 设置的版本号：任何改动都会让它变。
 pub fn version(c: &Connection) -> Result<String, DataError> {
-    Ok(c.prepare_cached("SELECT value FROM param WHERE key=?1")?
-        .query_row(params![VERSION_KEY], |r| r.get(0))
-        .optional()?
-        .unwrap_or_default())
+    Ok(param(c, VERSION_KEY)?.unwrap_or_default())
 }
 
 /// 把整套设置写下，替换原来的；新建的（编号不是正数）在这里得到编号，引用它们的地方跟着
@@ -1062,6 +1060,9 @@ pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
     meta.with(|c| Ok((version(c)?, load_config(c)?)))
 }
 
+/// 保存或者预览之前，设置被别处改过了。
+pub const CHANGED: &str = "放置设置在这期间被别处改过，请重新查看后再改";
+
 /// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
 /// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
 /// `fallback` 给了就同时改备用存储位置（`Some(None)` 表示不用），和设置在同一个事务里、同样让
@@ -1079,7 +1080,7 @@ pub fn commit(
     meta.with(|c| {
         let tx = c.transaction()?;
         if version(&tx)? != base {
-            return Err(invalid("放置设置在这期间被别处改过，请重新查看后再改"));
+            return Err(DataError::NotNow(CHANGED.into()));
         }
         let out = save(&tx, config)?;
         if let Some(v) = fallback {
@@ -1112,49 +1113,15 @@ pub fn change(
     })
 }
 
-/// 有和 `clauses` 一模一样的副本要求就用它，没有就新建一个，名字由条目写成（重名时加序号）。
-/// 命令行的简写（`--copies`、`--read-cache 标签=值`）用它。返回副本要求的编号；新建的要写下
-/// 才有编号，所以这里直接写进元数据库。
-pub fn ensure_requirement(
-    meta: &Meta,
-    clauses: &[ReplicaRequirementClause],
-) -> Result<RequirementId, DataError> {
-    meta.with(|c| {
-        let tx = c.transaction()?;
-        let id = ensure_requirement_in(&tx, clauses)?;
-        tx.commit()?;
-        Ok(id)
-    })
-}
-
-fn ensure_requirement_in(
-    c: &Connection,
-    clauses: &[ReplicaRequirementClause],
-) -> Result<RequirementId, DataError> {
-    let mut config = load_config(c)?;
-    let id = config.auto_requirement(clauses);
-    if id > 0 {
-        return Ok(id);
-    }
-    let name = config.requirement(id).expect("刚加的").name.clone();
-    let after = save(c, &config)?;
-    Ok(after.requirement_named(&name).expect("刚建的").id)
-}
-
 /// 备用存储位置的设置；没有设置（或者读不懂）时 `None`。
 pub fn fallback(meta: &Meta) -> Result<Option<Selector>, DataError> {
     meta.with(|c| load_fallback(c))
 }
 
 pub(crate) fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
-    Ok(c.query_row(
-        "SELECT value FROM param WHERE key=?1",
-        params![FALLBACK_KEY],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .and_then(|s| stored_selector(&s).ok())
-    .filter(|s| !s.is_any()))
+    Ok(param(c, FALLBACK_KEY)?
+        .and_then(|s| stored_selector(&s).ok())
+        .filter(|s| !s.is_any()))
 }
 
 /// 写下备用存储位置的设置，`None` 是不用。新点名的存储位置要还在。
@@ -1162,14 +1129,11 @@ fn write_fallback(c: &Connection, selector: Option<&Selector>) -> Result<(), Dat
     if let Some(sel) = selector {
         check_fallback_exists(c, sel)?;
     }
-    c.execute(
-        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-        params![
-            FALLBACK_KEY,
-            selector.map(Selector::to_stored).unwrap_or_default()
-        ],
-    )?;
-    Ok(())
+    set_param(
+        c,
+        FALLBACK_KEY,
+        selector.map(Selector::to_stored).as_deref(),
+    )
 }
 
 // ---- 点名的存储位置 ----
@@ -1311,243 +1275,6 @@ pub struct Warning {
     pub text: String,
 }
 
-// ---- 简单写法 ----
-//
-// 文件系统级设置的一种简写：预期位置是“任意存储位置上存几份”，缓存是一个 `标签=值`，两个
-// 缓存共用一个有效期。保存时换成引用自动生成的副本要求。性能测试的程序和测试用它；命令行
-// 和网页接口改用副本要求和策略的各部分。
-
-/// 文件系统级设置的简单写法。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Settings {
-    /// 预期位置：任意存储位置上存几份。
-    pub copies: usize,
-    /// 预期位置的分散键。
-    pub spread_by: Option<String>,
-    /// 保底份数。
-    pub min_copies: usize,
-    /// 保底份数的计数键；没有就是按存储位置计。
-    pub count_by: Option<String>,
-    /// 写入时同时写几份持久副本；零只在配了写缓存时允许。
-    pub concurrent_copies: Count,
-    /// 读缓存放在哪些存储位置，写成 `标签=值`。
-    pub read_cache: Option<String>,
-    /// 写缓存放在哪些存储位置，写成 `标签=值`。
-    pub write_cache: Option<String>,
-    /// 缓存副本的有效期（秒），读缓存和写缓存共用。
-    pub cache_ttl: u64,
-    /// 备用存储位置，存下的写法（`键=值[,键=值]`，或者点名的写法）；`None` 表示不用。不属于策略。
-    pub fallback: Option<String>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            copies: 1,
-            spread_by: None,
-            min_copies: 1,
-            count_by: None,
-            concurrent_copies: Count::All,
-            read_cache: None,
-            write_cache: None,
-            cache_ttl: DEFAULT_CACHE_TTL,
-            fallback: None,
-        }
-    }
-}
-
-/// 一次修改：`None` 的项不改。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Change {
-    pub copies: Option<usize>,
-    /// 分散键跟着份数一起设置：只在给了 `copies` 时起作用，不给或给空串表示不分散。
-    pub spread_by: Option<String>,
-    pub min_copies: Option<usize>,
-    /// 空串表示按存储位置计。
-    pub count_by: Option<String>,
-    pub concurrent_copies: Option<Count>,
-    /// 空串表示不用读缓存。
-    pub read_cache: Option<String>,
-    /// 空串表示不用写缓存。
-    pub write_cache: Option<String>,
-    pub cache_ttl: Option<u64>,
-    /// 空串表示不用备用存储位置。
-    pub fallback: Option<String>,
-}
-
-impl Change {
-    pub fn is_empty(&self) -> bool {
-        *self == Change::default()
-    }
-}
-
-fn non_empty(v: Option<String>) -> Option<String> {
-    v.filter(|s| !s.is_empty())
-}
-
-fn cache_tag(s: &str) -> Option<(&str, &str)> {
-    s.split_once('=').filter(|(k, _)| !k.is_empty())
-}
-
-/// 只有一个条目、写成 `1 of 标签=值` 的副本要求写成 `标签=值`；别的写不成。
-fn as_cache_tag(clauses: &[ReplicaRequirementClause]) -> Option<String> {
-    match clauses {
-        [
-            ReplicaRequirementClause {
-                count: Count::N(1),
-                selector: selector @ Selector::Tags(conditions),
-                spread_by: None,
-            },
-        ] if conditions.len() == 1 => selector.conditions_text(),
-        _ => None,
-    }
-}
-
-impl Settings {
-    /// 文件系统级设置的简单写法；写不成简单写法的部分（例如预期位置引用了几个条目的副本
-    /// 要求）按它第一个条目的份数和分散键说。
-    pub fn of(config: &PolicyConfig, fallback: Option<String>) -> Settings {
-        let d = Settings::default();
-        let fs = &config.fs_level;
-        let placement = fs
-            .expected_placement
-            .and_then(|id| config.requirement(id))
-            .and_then(|r| r.clauses.first());
-        let read = fs.read.as_ref();
-        let write = fs.write.as_ref();
-        let tag_of = |id: Option<RequirementId>| {
-            id.and_then(|id| config.requirement(id))
-                .and_then(|r| as_cache_tag(&r.clauses))
-        };
-        Settings {
-            copies: placement.map_or(d.copies, |c| match c.count {
-                Count::N(n) => n,
-                Count::All => 1,
-            }),
-            spread_by: placement.and_then(|c| c.spread_by.clone()),
-            min_copies: fs.min_copies.as_ref().map_or(d.min_copies, |m| m.copies),
-            count_by: fs.min_copies.as_ref().and_then(|m| m.count_by.clone()),
-            concurrent_copies: write.map_or(d.concurrent_copies, |w| w.concurrent_copies),
-            read_cache: tag_of(read.and_then(|r| r.cache)),
-            write_cache: tag_of(write.and_then(|w| w.cache)),
-            cache_ttl: read
-                .filter(|r| r.cache.is_some())
-                .map(|r| r.ttl)
-                .or(write.filter(|w| w.cache.is_some()).map(|w| w.ttl))
-                .unwrap_or(d.cache_ttl),
-            fallback,
-        }
-    }
-
-    fn apply(&mut self, change: &Change) {
-        if let Some(copies) = change.copies {
-            self.copies = copies;
-            self.spread_by = non_empty(change.spread_by.clone());
-        }
-        if let Some(n) = change.min_copies {
-            self.min_copies = n;
-        }
-        if let Some(key) = &change.count_by {
-            self.count_by = non_empty(Some(key.clone()));
-        }
-        if let Some(c) = change.concurrent_copies {
-            self.concurrent_copies = c;
-        }
-        if let Some(v) = &change.read_cache {
-            self.read_cache = non_empty(Some(v.clone()));
-        }
-        if let Some(v) = &change.write_cache {
-            self.write_cache = non_empty(Some(v.clone()));
-        }
-        if let Some(t) = change.cache_ttl {
-            self.cache_ttl = t;
-        }
-        if let Some(v) = &change.fallback {
-            // 写法不对的原样留着，由 `validate` 报错；写对了的统一成同一种写法。
-            let v = v.trim();
-            self.fallback = (!v.is_empty())
-                .then(|| parse_selector(v).map_or_else(|_| v.to_string(), |sel| sel.to_stored()));
-        }
-    }
-
-    /// 备用存储位置的选择器；没有设置时 `None`。
-    pub fn fallback_selector(&self) -> Option<Selector> {
-        stored_selector(self.fallback.as_deref()?).ok()
-    }
-
-    /// 这样的设置能不能保存。
-    pub fn validate(&self) -> Result<(), DataError> {
-        if self.copies == 0 {
-            return Err(invalid("份数必须大于零"));
-        }
-        if self.min_copies == 0 {
-            return Err(invalid("保底份数必须是正整数"));
-        }
-        if self.count_by.as_ref().is_some_and(|k| k.contains('=')) {
-            return Err(invalid("计数键是存储位置标签的键，不带等号和取值"));
-        }
-        for v in [&self.read_cache, &self.write_cache].into_iter().flatten() {
-            if cache_tag(v).is_none() {
-                return Err(invalid("读缓存、写缓存要写成 标签=值"));
-            }
-        }
-        if (self.read_cache.is_some() || self.write_cache.is_some()) && self.cache_ttl == 0 {
-            return Err(invalid("缓存有效期要大于零"));
-        }
-        if let Some(v) = &self.fallback
-            && Selector::parse_named(v).flatten().is_none()
-        {
-            parse_selector(v)?;
-        }
-        if self.concurrent_copies == Count::N(0) && self.write_cache.is_none() {
-            return Err(invalid(
-                "没有写缓存时，同时写的持久副本不能是 0 份：那样写入时什么都没有写下。先设置写缓存，或把份数改成正整数或 all",
-            ));
-        }
-        Ok(())
-    }
-
-    fn placement_clause(&self) -> ReplicaRequirementClause {
-        let mut clause = ReplicaRequirementClause::n_of(self.copies, Selector::any());
-        clause.spread_by = self.spread_by.clone();
-        clause
-    }
-
-    fn cache_clause(v: &Option<String>) -> Option<ReplicaRequirementClause> {
-        let (k, v) = cache_tag(v.as_deref()?)?;
-        Some(ReplicaRequirementClause::n_of(1, Selector::tag(k, v)))
-    }
-
-    /// 这些设置对应的策略。
-    pub fn policy(&self) -> Policy {
-        let ttl = std::time::Duration::from_secs(self.cache_ttl);
-        let cache = |v: &Option<String>| {
-            Some(CacheRequirement {
-                clauses: vec![Self::cache_clause(v)?],
-                ttl,
-            })
-        };
-        Policy {
-            expected_placement: vec![self.placement_clause()],
-            min_copies: MinCopies {
-                copies: self.min_copies,
-                count_by: self.count_by.clone(),
-            },
-            read_cache: cache(&self.read_cache),
-            write: WritePolicy {
-                concurrent_copies: self.concurrent_copies,
-                cache: cache(&self.write_cache),
-            },
-        }
-    }
-}
-
-/// 读取文件系统级设置的简单写法。
-pub fn load(meta: &Meta) -> Result<Settings, DataError> {
-    let fallback = fallback(meta)?.map(|s| s.to_stored());
-    Ok(Settings::of(&config(meta)?, fallback))
-}
-
 /// 文件系统级设置和备用存储位置的一行说明，给命令行显示。
 pub fn describe(meta: &Meta, names: &LocationNames) -> Result<String, DataError> {
     let config = config(meta)?;
@@ -1567,58 +1294,6 @@ pub fn describe(meta: &Meta, names: &LocationNames) -> Result<String, DataError>
         fallback(meta)?.map_or("不用".into(), |s| s.text(names))
     ));
     Ok(out.join("；"))
-}
-
-/// 试着修改：把 `change` 叠到当前设置上，核对整体是否合理，返回改完会是什么样，不写下。
-/// 界面在保存之前用它给出提示。
-pub fn preview(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
-    let mut s = load(meta)?;
-    s.apply(change);
-    s.validate()?;
-    Ok(s)
-}
-
-/// 用简单写法修改文件系统级设置：把 `change` 叠到当前设置上，核对整体是否合理，合理才写下；
-/// 不合理时什么都不改。和内置默认相同的部分记成不设置。返回改完的设置。
-pub fn update(meta: &Meta, change: &Change) -> Result<Settings, DataError> {
-    let s = preview(meta, change)?;
-    let d = Settings::default();
-    meta.with(|c| {
-        let tx = c.transaction()?;
-        let mut parts = PolicyParts::default();
-        if (s.copies, &s.spread_by) != (d.copies, &d.spread_by) {
-            parts.expected_placement = Some(ensure_requirement_in(&tx, &[s.placement_clause()])?);
-        }
-        if (s.min_copies, &s.count_by) != (d.min_copies, &d.count_by) {
-            parts.min_copies = Some(MinCopies {
-                copies: s.min_copies,
-                count_by: s.count_by.clone(),
-            });
-        }
-        if let Some(clause) = Settings::cache_clause(&s.read_cache) {
-            parts.read = Some(ReadPart {
-                cache: Some(ensure_requirement_in(&tx, &[clause])?),
-                ttl: s.cache_ttl,
-            });
-        }
-        let write_cache = match Settings::cache_clause(&s.write_cache) {
-            Some(clause) => Some(ensure_requirement_in(&tx, &[clause])?),
-            None => None,
-        };
-        if s.concurrent_copies != d.concurrent_copies || write_cache.is_some() {
-            parts.write = Some(WritePart {
-                concurrent_copies: s.concurrent_copies,
-                cache: write_cache,
-                ttl: s.cache_ttl,
-            });
-        }
-        let config = load_config(&tx)?;
-        save(&tx, &config.apply(&ConfigChange::SetFsLevel(parts))?)?;
-        write_fallback(&tx, s.fallback_selector().as_ref())?;
-        tx.commit()?;
-        Ok(())
-    })?;
-    Ok(s)
 }
 
 /// 符合 `selectors` 之一、只差启用的存储位置叫什么，和怎样启用；没有时是空的。凑不满多半是忘了启用。
@@ -1847,12 +1522,6 @@ impl FallbackProvider for StoredFallback {
 mod tests {
     use super::*;
 
-    fn change(f: impl FnOnce(&mut Change)) -> Change {
-        let mut c = Change::default();
-        f(&mut c);
-        c
-    }
-
     #[test]
     fn new_requirements_get_their_numbers_on_commit_and_a_stale_edit_is_refused() {
         let meta = Meta::open_memory().unwrap();
@@ -1893,61 +1562,12 @@ mod tests {
         // 拿着旧版本号再保存：设置已经变了，拒绝。
         assert!(matches!(
             commit(&meta, &version, &config, None),
-            Err(DataError::Invalid(_))
+            Err(DataError::NotNow(_))
         ));
     }
 
     fn policy_store_config(meta: &Meta) -> PolicyConfig {
         config(meta).unwrap()
-    }
-
-    #[test]
-    fn defaults_and_round_trip() {
-        let meta = Meta::open_memory().unwrap();
-        assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
-        assert_eq!(load(&meta).unwrap(), Settings::default());
-        update(
-            &meta,
-            &change(|c| {
-                c.copies = Some(3);
-                c.spread_by = Some("disk".into());
-            }),
-        )
-        .unwrap();
-        let p = get(&meta).unwrap();
-        assert_eq!(p.expected_placement[0].count, Count::N(3));
-        assert_eq!(p.expected_placement[0].spread_by.as_deref(), Some("disk"));
-        // 分散键跟着份数走：只给份数就是不分散。
-        update(&meta, &change(|c| c.copies = Some(2))).unwrap();
-        assert_eq!(get(&meta).unwrap().expected_placement[0].spread_by, None);
-        assert!(update(&meta, &change(|c| c.copies = Some(0))).is_err());
-
-        update(
-            &meta,
-            &change(|c| {
-                c.read_cache = Some("tier=ssd".into());
-                c.write_cache = Some("tier=ssd".into());
-                c.cache_ttl = Some(60);
-            }),
-        )
-        .unwrap();
-        let p = get(&meta).unwrap();
-        assert_eq!(p.read_cache.unwrap().ttl.as_secs(), 60);
-        assert_eq!(
-            p.write.cache.unwrap().clauses[0].selector,
-            Selector::tag("tier", "ssd")
-        );
-        update(
-            &meta,
-            &change(|c| {
-                c.read_cache = Some(String::new());
-                c.write_cache = Some(String::new());
-            }),
-        )
-        .unwrap();
-        let p = get(&meta).unwrap();
-        assert!(p.read_cache.is_none() && p.write.cache.is_none());
-        assert!(update(&meta, &change(|c| c.read_cache = Some("bad".into()))).is_err());
     }
 
     fn tags(list: &[(&str, &str)]) -> Tags {
@@ -2218,14 +1838,6 @@ mod tests {
         super::change(&meta, &ConfigChange::DeleteBinding(b)).unwrap();
         let (config, _) = super::change(&meta, &ConfigChange::DeleteRequirement(a)).unwrap();
         assert_eq!(config, PolicyConfig::default());
-        // 简写用的自动生成的副本要求：条目一样就用同一个。
-        let two = vec![ReplicaRequirementClause::n_of(2, Selector::any())];
-        let x = ensure_requirement(&meta, &two).unwrap();
-        assert_eq!(ensure_requirement(&meta, &two).unwrap(), x);
-        assert_eq!(
-            super::config(&meta).unwrap().requirement(x).unwrap().name,
-            "2 份，放在任意存储位置"
-        );
     }
 
     #[test]
@@ -2235,58 +1847,32 @@ mod tests {
         assert_eq!(p.min_copies, MinCopies::of(1));
         assert_eq!(p.write.concurrent_copies, Count::All);
 
-        update(
-            &meta,
-            &change(|c| {
-                c.min_copies = Some(2);
-                c.count_by = Some("disk".into());
-                c.concurrent_copies = Some(Count::N(3));
-            }),
-        )
-        .unwrap();
+        let set = |min_copies: MinCopies, concurrent_copies: Count| {
+            let parts = PolicyParts {
+                min_copies: Some(min_copies),
+                write: Some(WritePart {
+                    concurrent_copies,
+                    cache: None,
+                    ttl: 0,
+                }),
+                ..Default::default()
+            };
+            super::change(&meta, &ConfigChange::SetFsLevel(parts))
+        };
+        let by_disk = MinCopies::of(2).counted_by("disk");
+        set(by_disk.clone(), Count::N(3)).unwrap();
         let p = get(&meta).unwrap();
-        assert_eq!(p.min_copies, MinCopies::of(2).counted_by("disk"));
-        assert_eq!(p.write.concurrent_copies, Count::N(3));
-        // 只改一项，其余保持。
-        update(&meta, &change(|c| c.count_by = Some(String::new()))).unwrap();
-        let p = get(&meta).unwrap();
-        assert_eq!(p.min_copies, MinCopies::of(2));
+        assert_eq!(p.min_copies, by_disk);
         assert_eq!(p.write.concurrent_copies, Count::N(3));
 
-        assert!(update(&meta, &change(|c| c.min_copies = Some(0))).is_err());
-        assert!(update(&meta, &change(|c| c.count_by = Some("disk=a".into()))).is_err());
+        assert!(set(MinCopies::of(0), Count::All).is_err());
+        assert!(set(MinCopies::of(1).counted_by("disk=a"), Count::All).is_err());
         // 没有写缓存时不能是 0 份；出错时什么都不改，同一次里别的项也不生效。
-        let before = load(&meta).unwrap();
-        let err = update(
-            &meta,
-            &change(|c| {
-                c.concurrent_copies = Some(Count::N(0));
-                c.min_copies = Some(5);
-            }),
-        )
-        .unwrap_err();
+        let err = set(MinCopies::of(5), Count::N(0)).unwrap_err();
         assert!(err.to_string().contains("写缓存"), "{err}");
-        assert_eq!(load(&meta).unwrap(), before);
-        // 配了写缓存就可以；之后去掉写缓存而份数还是 0 同样不行。
-        update(
-            &meta,
-            &change(|c| {
-                c.concurrent_copies = Some(Count::N(0));
-                c.write_cache = Some("tier=ssd".into());
-            }),
-        )
-        .unwrap();
-        assert_eq!(get(&meta).unwrap().write.concurrent_copies, Count::N(0));
-        assert!(update(&meta, &change(|c| c.write_cache = Some(String::new()))).is_err());
-        update(
-            &meta,
-            &change(|c| {
-                c.write_cache = Some(String::new());
-                c.concurrent_copies = Some(Count::All);
-            }),
-        )
-        .unwrap();
+        assert_eq!(get(&meta).unwrap(), p);
 
+        set(MinCopies::of(2), Count::All).unwrap();
         let text = describe(&meta, &LocationNames::default()).unwrap();
         assert!(
             text.contains("保底份数 2 份，按存储位置计；读缓存 不用；同时写持久副本 全部"),
@@ -2303,11 +1889,28 @@ mod tests {
         LocationInfo::new(LocationId([n; 16]), &format!("l{n}"))
     }
 
-    fn settings(f: impl FnOnce(&mut Settings)) -> Policy {
-        let mut s = Settings::default();
-        f(&mut s);
-        s.validate().unwrap();
-        s.policy()
+    /// 预期位置是任意存储位置上存 `copies` 份，保底 `min` 份，别的是内置默认。
+    fn plain(copies: usize, min: usize) -> Policy {
+        let mut p = Policy::single_copy_anywhere();
+        p.expected_placement[0].count = Count::N(copies);
+        p.min_copies = MinCopies::of(min);
+        p
+    }
+
+    /// 同 [`plain`]，写缓存放在 `tier=ssd`，同时写 `concurrent` 份持久副本。
+    fn cached(copies: usize, min: usize, concurrent: Count) -> Policy {
+        let mut p = plain(copies, min);
+        p.write = WritePolicy {
+            concurrent_copies: concurrent,
+            cache: Some(CacheRequirement {
+                clauses: vec![ReplicaRequirementClause::n_of(
+                    1,
+                    Selector::tag("tier", "ssd"),
+                )],
+                ttl: std::time::Duration::from_secs(DEFAULT_CACHE_TTL),
+            }),
+        };
+        p
     }
 
     fn codes(policy: &Policy, locations: &[LocationInfo]) -> Vec<&'static str> {
@@ -2321,23 +1924,20 @@ mod tests {
     fn saving_points_out_min_copies_that_the_configuration_cannot_reach() {
         let two = [loc(1).tag("disk", "a"), loc(2).tag("disk", "a")];
         // 默认策略没有可提示的。
-        assert!(codes(&settings(|_| {}), &two).is_empty());
+        assert!(codes(&plain(1, 1), &two).is_empty());
         // 预期位置一份、保底两份，没有写缓存：写入会失败。
-        let p = settings(|s| s.min_copies = 2);
+        let p = plain(1, 2);
         assert_eq!(codes(&p, &two), vec!["min_copies_unreachable"]);
         assert!(warnings(&p, None, &two)[0].text.contains("凑得出 1 份"));
         // 两份都在同一块盘上、按盘计两份：同样凑不够。
-        let p = settings(|s| {
-            s.copies = 2;
-            s.min_copies = 2;
-            s.count_by = Some("disk".into());
-        });
+        let p = {
+            let mut p = plain(2, 2);
+            p.min_copies = p.min_copies.counted_by("disk");
+            p
+        };
         assert_eq!(codes(&p, &two), vec!["min_copies_unreachable"]);
         // 按存储位置计就够了。
-        let p = settings(|s| {
-            s.copies = 2;
-            s.min_copies = 2;
-        });
+        let p = plain(2, 2);
         assert!(codes(&p, &two).is_empty());
         // 存储位置暂时离线、写满不算矛盾：按配置算。
         let mut down = two.clone();
@@ -2345,57 +1945,7 @@ mod tests {
         down[0].free = Some(0);
         assert!(codes(&p, &down).is_empty());
         // 还没有存储位置时不提示。
-        assert!(codes(&settings(|s| s.min_copies = 3), &[]).is_empty());
-    }
-
-    #[test]
-    fn the_fallback_setting_is_stored_normalised_and_checked() {
-        let meta = Meta::open_memory().unwrap();
-        assert_eq!(load(&meta).unwrap().fallback, None);
-        assert!(
-            StoredFallback(Arc::new(Meta::open_memory().unwrap()))
-                .fallback_locations()
-                .is_none()
-        );
-        let s = update(
-            &meta,
-            &change(|c| c.fallback = Some(" media=hdd , place=home ".into())),
-        )
-        .unwrap();
-        assert_eq!(s.fallback.as_deref(), Some("media=hdd,place=home"));
-        assert_eq!(
-            load(&meta).unwrap().fallback_selector(),
-            Some(Selector::tag("media", "hdd").and("place", "home"))
-        );
-        let said = || describe(&meta, &LocationNames::default()).unwrap();
-        assert!(said().ends_with("备用存储位置 media=hdd,place=home"));
-        // 它不属于策略。
-        assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
-        // 写法不对：什么都不改。
-        for bad in ["media", "=hdd", "media=hdd,", "media=hdd,,a=b"] {
-            assert!(
-                update(
-                    &meta,
-                    &change(|c| {
-                        c.fallback = Some(bad.into());
-                        c.copies = Some(2);
-                    })
-                )
-                .is_err(),
-                "{bad}"
-            );
-        }
-        assert_eq!(load(&meta).unwrap().copies, 1);
-        assert_eq!(
-            load(&meta).unwrap().fallback.as_deref(),
-            Some("media=hdd,place=home")
-        );
-        // 不给就不改，空串表示不用。
-        update(&meta, &change(|c| c.copies = Some(2))).unwrap();
-        assert!(load(&meta).unwrap().fallback.is_some());
-        update(&meta, &change(|c| c.fallback = Some(String::new()))).unwrap();
-        assert_eq!(load(&meta).unwrap().fallback, None);
-        assert!(said().ends_with("备用存储位置 不用"));
+        assert!(codes(&plain(1, 3), &[]).is_empty());
     }
 
     #[test]
@@ -2418,6 +1968,16 @@ mod tests {
             parse_selector(r"path=C:\x, media = hdd").unwrap(),
             Selector::tag("path", r"C:\x").and("media", "hdd")
         );
+    }
+
+    /// 备用存储位置的条件写得不对的不收，写对了的去掉多余的空白。
+    #[test]
+    fn fallback_conditions_are_checked_and_written_one_way() {
+        for bad in ["media", "=hdd", "media=hdd,", "media=hdd,,a=b", ""] {
+            assert!(parse_selector(bad).is_err(), "{bad}");
+        }
+        let sel = parse_selector(" media=hdd , place = home ").unwrap();
+        assert_eq!(sel.to_stored(), "media=hdd,place=home");
     }
 
     /// 加一条存储位置的记录，返回它的 id。
@@ -2602,8 +2162,13 @@ mod tests {
         let meta = Meta::open_memory().unwrap();
         let (base, config) = snapshot(&meta).unwrap();
         let spare = Selector::tag("spare", "y");
+        assert_eq!(fallback(&meta).unwrap(), None);
         commit(&meta, &base, &config, Some(Some(&spare))).unwrap();
         assert_eq!(fallback(&meta).unwrap(), Some(spare.clone()));
+        let said = || describe(&meta, &LocationNames::default()).unwrap();
+        assert!(said().ends_with("备用存储位置 spare=y"));
+        // 它不属于策略。
+        assert_eq!(get(&meta).unwrap(), Policy::single_copy_anywhere());
         assert!(
             crate::data::full_reconcile_requested(&meta)
                 .unwrap()
@@ -2619,6 +2184,7 @@ mod tests {
         );
         commit(&meta, &now, &config, Some(None)).unwrap();
         assert_eq!(fallback(&meta).unwrap(), None);
+        assert!(said().ends_with("备用存储位置 不用"));
     }
 
     #[test]
@@ -2634,10 +2200,11 @@ mod tests {
         };
         // 预期位置一份（只在 a 盘上）、保底两份按盘计：没有备用存储位置时写入会失败；
         // 有了就靠它补，副本会一直留在那里。
-        let mut p = settings(|s| {
-            s.min_copies = 2;
-            s.count_by = Some("disk".into());
-        });
+        let mut p = {
+            let mut p = plain(1, 2);
+            p.min_copies = p.min_copies.counted_by("disk");
+            p
+        };
         p.expected_placement[0].selector = Selector::tag("disk", "a");
         assert_eq!(codes(&p, None), vec!["min_copies_unreachable"]);
         assert_eq!(codes(&p, Some(&spare)), vec!["min_copies_needs_fallback"]);
@@ -2672,17 +2239,17 @@ mod tests {
             vec!["fallback_no_match", "min_copies_unreachable"]
         );
         // 预期位置自己就够：备用存储位置用不上，不提示。
-        assert!(codes(&settings(|_| {}), Some(&spare)).is_empty());
+        assert!(codes(&plain(1, 1), Some(&spare)).is_empty());
     }
 
     #[test]
     fn saving_points_out_a_concurrent_count_below_what_min_copies_needs() {
         let three = [loc(1), loc(2), loc(3)];
-        let p = settings(|s| {
-            s.copies = 3;
-            s.min_copies = 2;
-            s.concurrent_copies = Count::N(1);
-        });
+        let p = {
+            let mut p = plain(3, 2);
+            p.write.concurrent_copies = Count::N(1);
+            p
+        };
         let w = warnings(&p, None, &three);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].code, "concurrent_copies_raised");
@@ -2692,20 +2259,15 @@ mod tests {
             w[0].text
         );
         // 份数够了就不提示。
-        let p = settings(|s| {
-            s.copies = 3;
-            s.min_copies = 2;
-            s.concurrent_copies = Count::N(2);
-        });
+        let p = {
+            let mut p = plain(3, 2);
+            p.write.concurrent_copies = Count::N(2);
+            p
+        };
         assert!(codes(&p, &three).is_empty());
         // 写缓存所在的存储位置也被预期位置选中：那一份直接写成持久副本，提示里说的仍是填的份数。
         let two = [loc(1).tag("tier", "ssd"), loc(2)];
-        let p = settings(|s| {
-            s.copies = 2;
-            s.min_copies = 2;
-            s.write_cache = Some("tier=ssd".into());
-            s.concurrent_copies = Count::N(0);
-        });
+        let p = cached(2, 2, Count::N(0));
         let w = warnings(&p, None, &two);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
@@ -2719,24 +2281,13 @@ mod tests {
     fn saving_points_out_reliance_on_the_write_cache() {
         let locs = [loc(1), loc(2), loc(3).tag("tier", "ssd")];
         // 只写写缓存、保底一份：有持久性窗口。
-        let p = settings(|s| {
-            s.write_cache = Some("tier=ssd".into());
-            s.concurrent_copies = Count::N(0);
-        });
+        let p = cached(1, 1, Count::N(0));
         assert_eq!(codes(&p, &locs), vec!["durability_window"]);
         // 保底两份：写缓存一份，还要直接写一份持久副本；不再有窗口。
-        let p = settings(|s| {
-            s.copies = 2;
-            s.min_copies = 2;
-            s.write_cache = Some("tier=ssd".into());
-            s.concurrent_copies = Count::N(0);
-        });
+        let p = cached(2, 2, Count::N(0));
         assert_eq!(codes(&p, &locs), vec!["concurrent_copies_raised"]);
         // 预期位置只有一份、保底两份：靠写缓存的副本补足，它会一直留着。
-        let p = settings(|s| {
-            s.min_copies = 2;
-            s.write_cache = Some("tier=ssd".into());
-        });
+        let p = cached(1, 2, Count::All);
         assert_eq!(codes(&p, &locs), vec!["min_copies_needs_cache"]);
     }
 }

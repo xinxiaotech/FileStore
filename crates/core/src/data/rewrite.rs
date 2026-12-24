@@ -151,7 +151,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<RewriteReport, DataError> {
         if self.recovery_hold()?.is_some() {
-            return Err(DataError::Invalid(format!(
+            return Err(DataError::NotNow(format!(
                 "没有重写副本：{}",
                 crate::recovery::HELD
             )));
@@ -260,9 +260,9 @@ impl DataLayer {
             _ => return Err(Skip::Location("现在不能写".into())),
         }
         let unusable = |e: StorageError| match e {
-            StorageError::Transient(_) | StorageError::NeedsAttention(_) => {
-                Skip::Failed(e.to_string())
-            }
+            StorageError::Transient(_)
+            | StorageError::NeedsAttention(_)
+            | StorageError::Busy(_) => Skip::Failed(e.to_string()),
             e => Skip::Location(e.to_string()),
         };
         let read = match self.copy_at(loc, old) {

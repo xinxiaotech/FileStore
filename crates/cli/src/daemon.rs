@@ -1,5 +1,6 @@
 //! 常驻进程（serve、mount）：独占元数据库的锁、后台维护、网页界面和命令行接口。
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use filestore_core::data::DataLayer;
 use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
 use filestore_core::storage::LocationId;
+use filestore_core::tasks::Kind;
 use filestore_web::MountFlags;
 
 use crate::blob::blob;
@@ -94,48 +96,6 @@ impl DaemonLock {
             Err(std::fs::TryLockError::WouldBlock) => Err(DAEMON_RUNNING.into()),
             Err(std::fs::TryLockError::Error(e)) => Err(format!("{}：{e}", path.display())),
         }
-    }
-}
-
-/// 这条命令会不会改动文件、目录或数据。存储位置和策略的设置不算：运行中的守护进程会
-/// 重新读取它们。
-pub(crate) fn modifies_files(c: &Command) -> bool {
-    use files::{FileCommand as F, XattrCommand as X};
-    match c {
-        Command::File(
-            F::Ls { .. }
-            | F::Stat { .. }
-            | F::Cat { .. }
-            | F::Xattr(X::Get { .. } | X::List { .. }),
-        ) => false,
-        Command::File(_) => true,
-        Command::Blob(
-            BlobCommand::List | BlobCommand::Length { .. } | BlobCommand::Read { .. },
-        ) => false,
-        Command::Blob(_) => true,
-        Command::Location(LocationCommand::Remove { dry_run, .. }) => !dry_run,
-        // 要用接入着的存储位置。
-        Command::Location(LocationCommand::Encrypt { .. })
-        | Command::Key(KeyCommand::Import { .. } | KeyCommand::Change { .. }) => true,
-        // 往存储位置里写临时数据。
-        Command::Location(LocationCommand::SpeedTest { last, .. }) => !last,
-        // 解除恢复保护只改一个设置，运行中的常驻进程每次都重新读它。
-        Command::Maintain(
-            MaintainCommand::Status
-            | MaintainCommand::Tasks
-            | MaintainCommand::Waiting
-            | MaintainCommand::DropWaiting { confirm: None, .. }
-            | MaintainCommand::Reclaim {
-                now: true,
-                yes: false,
-                ..
-            }
-            | MaintainCommand::LiftRecoveryHold { .. },
-        ) => false,
-        Command::Maintain(_) => true,
-        // 往存储位置里放快照、清理更早的：和改动数据的命令一样，不和常驻进程同时做。
-        Command::Metadata(MetadataCommand::Snapshot { .. }) => true,
-        _ => false,
     }
 }
 
@@ -232,36 +192,46 @@ impl Daemon {
     }
 
     /// 停止。有文件的数据没能写到存储位置上时返回错误，说明是哪些。
+    ///
+    /// 之前有操作中途崩溃过、或者这里的某一步崩溃了，后面的每一步照样做（见 [`step`]）。
     pub(crate) fn stop(mut self) -> Result<(), Failure> {
-        self.begin_stop();
-        save_all(&self.fs, &self.live);
-        self.listener.stop();
-        for f in self.mounts.unmount_all() {
+        step("叫停后台任务", || self.begin_stop());
+        step("写出数据", || save_all(&self.fs, &self.live));
+        step("关闭命令行接口", || self.listener.stop());
+        for f in step("卸载", || self.mounts.unmount_all()).unwrap_or_default() {
             eprintln!("没能卸载 {f}");
         }
         if let Some(w) = self.web.take() {
-            w.stop();
+            step("关闭网页接口", || w.stop());
         }
         // 上面的停下之前可能又写进了数据。
-        save_all(&self.fs, &self.live);
+        step("写出数据", || save_all(&self.fs, &self.live));
         // 回报之后还在写的副本也等它们写完：盘慢没有时限，只剩离线的存储位置里的才不等。
-        self.layer.wait_background_writes_or_lost();
+        step("等副本写完", || {
+            self.layer.wait_background_writes_or_lost()
+        });
         self.stopped.store(true, Ordering::SeqCst);
         // 停止期间从网页手动开始的任务也要求停下。
-        self.tasks.cancel_all();
-        if !self.maintainer.stop() {
+        step("叫停后台任务", || self.tasks.cancel_all());
+        if step("停止后台维护", || self.maintainer.stop()) == Some(false) {
             eprintln!(
                 "后台维护 10 秒内没有停下（多半是有存储位置没有回应），不再等它；没做完的下次启动后再做"
             );
         }
         // 手动开始的任务在自己的线程里：等它们停下、记下结果。等不到的，下次启动时记成被中断。
-        if !self.tasks.wait_idle(std::time::Duration::from_secs(10)) {
+        let limit = std::time::Duration::from_secs(10);
+        if step("等后台任务停下", || self.tasks.wait_idle(limit)) == Some(false) {
             eprintln!("有后台任务 10 秒内没有停下，不再等它；下次启动时记成被中断");
         }
         // 停下的任务（整理）可能也留下了还在写的副本。
-        let left = self.layer.wait_background_writes_or_lost();
-        let lost = lost_text(&self.fs.unsaved_files());
-        if !left.is_empty() {
+        let left = step("等副本写完", || {
+            self.layer.wait_background_writes_or_lost()
+        });
+        let lost = step("查看有没有没写下的数据", || {
+            lost_text(&self.fs.unsaved_files())
+        })
+        .unwrap_or_else(|| Some("不知道有没有数据没能写到存储位置上：查看时出错了".into()));
+        if let Some(left) = left.filter(|l| !l.is_empty()) {
             eprintln!("{}", unfinished_text(&self.meta, &left, lost.is_none()));
         }
         // 数据层和元数据库都还有别处拿着（上面不释放的、没停下的后台任务），不会因为丢掉引用而收尾：
@@ -277,15 +247,8 @@ impl Daemon {
 /// 多出的几份；有丢失的（由 [`lost_text`] 说）时分不清，不说会补上。
 fn unfinished_text(meta: &Meta, left: &[LocationId], saved: bool) -> String {
     let names: std::collections::BTreeSet<String> = {
-        let records = filestore_core::locations::list(meta).unwrap_or_default();
-        left.iter()
-            .map(|id| {
-                records
-                    .iter()
-                    .find(|r| r.id == *id)
-                    .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
-            })
-            .collect()
+        let names = filestore_core::locations::names(meta).unwrap_or_default();
+        left.iter().map(|id| names.show(*id)).collect()
     };
     format!(
         "存储位置 {} 离线了，不再等往那里写的 {} 份副本{}",
@@ -307,6 +270,13 @@ fn within<T: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(f()));
     rx.recv_timeout(limit).ok()
+}
+
+/// 停止的一步。它中途崩溃也只说一声，后面的照样要做：没写下的数据、还挂着的挂载，不能因为别处的错误就不管。
+fn step<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    filestore_core::util::caught(f)
+        .inspect_err(|why| eprintln!("停止时{what}中途崩溃（{why}），接着做后面的"))
+        .ok()
 }
 
 /// 停止的最后一步：把只记在内存里的写进元数据库，清掉取快照的临时文件（取快照的任务可能卡着没停下），
@@ -401,6 +371,336 @@ fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<String> {
     lines
 }
 
+/// 执行命令行转来的命令要用的各部分。
+struct Service {
+    fs: Arc<filestore_core::naming::Fs>,
+    layer: Arc<DataLayer>,
+    mounts: Arc<mounts::Mounts>,
+    tasks: Arc<filestore_core::tasks::Tasks>,
+    meta: Arc<Meta>,
+    events: Arc<filestore_core::events::Events>,
+    live: Arc<LiveLocations>,
+    drivers: Arc<dyn filestore_core::storage::DriverSource>,
+}
+
+impl Service {
+    /// 命令里本机的相对路径按 `client` 的当前目录算。
+    fn run(
+        &self,
+        command: Command,
+        io: &mut files::Io<'_>,
+        client: &remote::Client<'_>,
+    ) -> Result<(), Failure> {
+        let Self {
+            fs,
+            layer,
+            mounts,
+            tasks,
+            meta,
+            events,
+            live,
+            drivers,
+        } = self;
+        let mountpoint_at = |p: &std::path::Path| mounts::normalize(&client.path(p)?);
+        match command {
+            Command::File(files::FileCommand::SpeedTest {
+                dir,
+                yes,
+                mounted: _,
+            }) => {
+                // 读完（空的）标准输入，之后才看得出命令行还在不在：不在了就停下、清理。
+                let _ = std::io::copy(io.stdin, &mut std::io::sink());
+                crate::speed_cmd::dir_in_daemon(fs, live, tasks, &dir, yes, io.out, client)
+            }
+            Command::Location(LocationCommand::SpeedTest {
+                name,
+                last: _,
+                yes,
+                wait,
+            }) => {
+                // 可能刚添加，下一次探测还没到：先接入。
+                live.attach_added(layer, drivers);
+                crate::speed_cmd::location_in_daemon(
+                    meta, tasks, layer, live, events, &name, yes, wait, io.out,
+                )
+            }
+            // 本地文件由命令行那一侧读写，内容经输入输出传过来。
+            Command::File(mut cmd) => {
+                if let files::FileCommand::Put { file, .. } = &mut cmd {
+                    *file = None;
+                }
+                files::run(fs, cmd, io)
+            }
+            Command::Blob(mut cmd) => {
+                match &mut cmd {
+                    BlobCommand::Write { file, .. } => *file = None,
+                    BlobCommand::Read { out, .. } => *out = None,
+                    _ => {}
+                }
+                blob(layer, cmd, io)
+            }
+            Command::Mount {
+                mountpoint,
+                allow_other,
+                fresh_contents,
+                web,
+                webdav: _,
+                subtree,
+                read_only,
+                auto_mount,
+            } => {
+                if web.is_some() {
+                    return Err("服务已经在运行，网页界面请用它自己的地址".into());
+                }
+                let flags = MountFlags {
+                    read_only,
+                    allow_other,
+                    fresh_contents,
+                };
+                let mountpoint = mountpoint_at(&mountpoint)?;
+                mounts.mount(&mountpoint, &subtree, flags, auto_mount)?;
+                files::outln!(
+                    io,
+                    "已挂载 {}{}",
+                    mountpoint.display(),
+                    if auto_mount {
+                        "，以后 serve 或 mount 启动时自动挂载"
+                    } else {
+                        ""
+                    }
+                );
+                Ok(())
+            }
+            Command::Umount { mountpoint } => {
+                let mountpoint = mountpoint_at(&mountpoint)?;
+                mounts.umount(&mountpoint)?;
+                files::outln!(io, "已卸载 {}", mountpoint.display());
+                Ok(())
+            }
+            Command::Mounts { action: None } => {
+                let list = mounts.list();
+                if list.is_empty() {
+                    files::outln!(io, "没有挂载");
+                }
+                // 一个挂载一行。
+                for m in list {
+                    files::outln!(
+                        io,
+                        "{}",
+                        mounts::line(
+                            &m.mountpoint,
+                            Some((m.status, m.error.as_deref())),
+                            &m.subtree,
+                            m.flags,
+                            m.auto_mount,
+                            m.this_run_only
+                        )
+                    );
+                }
+                if let (_, Some(e)) = mounts.config() {
+                    files::outln!(io, "自动挂载现在用不了：{e}");
+                }
+                Ok(())
+            }
+            Command::Mounts {
+                action: Some(MountsCommand::Remount { mountpoint }),
+            } => {
+                let mountpoint = mountpoint_at(&mountpoint)?;
+                mounts.remount(&mountpoint)?;
+                files::outln!(io, "已重新挂载 {}", mountpoint.display());
+                Ok(())
+            }
+            Command::Mounts {
+                action: Some(MountsCommand::Forget { mountpoint }),
+            } => {
+                let mountpoint = mountpoint_at(&mountpoint)?;
+                mounts.forget(&mountpoint)?;
+                files::outln!(io, "已清除 {} 的记录", mountpoint.display());
+                Ok(())
+            }
+            Command::Mounts {
+                action: Some(MountsCommand::Auto { mountpoint, off }),
+            } => {
+                let mountpoint = mountpoint_at(&mountpoint)?;
+                let dropped = mounts.set_auto(&mountpoint, !off)?;
+                files::outln!(
+                    io,
+                    "{} {}",
+                    mountpoint.display(),
+                    if dropped {
+                        "不再自动挂载；它启动时没有挂上，也就从列表里去掉了"
+                    } else if off {
+                        "不再自动挂载"
+                    } else {
+                        "以后 serve 或 mount 启动时自动挂载"
+                    }
+                );
+                Ok(())
+            }
+            // 命令行那一侧只转来预览，改是它自己改元数据库里的记录。
+            Command::Location(
+                c @ (LocationCommand::Set { dry_run: true, .. }
+                | LocationCommand::Remove { dry_run: true, .. }
+                | LocationCommand::Remove {
+                    force: true,
+                    yes: false,
+                    ..
+                }),
+            ) => {
+                if matches!(c, LocationCommand::Remove { .. }) {
+                    crate::commands::refuse_removal_while_held(meta)?;
+                }
+                // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
+                live.attach_added(layer, drivers);
+                live.invalidate();
+                // 读完（空的）标准输入，之后才看得出命令行还在不在。
+                let _ = std::io::copy(io.stdin, &mut std::io::sink());
+                let mut told = crate::commands::told_now_and_then(|t| client.note(&t));
+                crate::commands::preview_location(layer, &c, io.out, &mut |at| {
+                    told(at);
+                    !client.gone()
+                })?;
+                if let LocationCommand::Remove { name, .. } = &c {
+                    files::outln!(
+                        io,
+                        "没有移除 {name}。看过上面这些，确认要移除：在网页上强制移除，或者停下 serve、mount 之后运行 {}",
+                        crate::commands::force_remove(name)
+                    );
+                }
+                Ok(())
+            }
+            Command::Maintain(MaintainCommand::Tasks) => {
+                print_tasks(Some(tasks), layer, meta, io.out)
+            }
+            Command::Location(LocationCommand::Status) => write_locations(io.out, meta, live, true),
+            Command::Maintain(MaintainCommand::Status) => {
+                crate::commands::maintain_status(io.out, meta, layer, live, true)
+            }
+            Command::Location(LocationCommand::Online { name }) => {
+                let line = crate::commands::bring_online(live, layer, &name)?;
+                files::outln!(io, "{line}");
+                Ok(())
+            }
+            Command::Maintain(
+                c @ (MaintainCommand::Check { wait }
+                | MaintainCommand::Reconcile { wait }
+                | MaintainCommand::Reclaim { wait, .. }
+                | MaintainCommand::Rewrite { wait }
+                | MaintainCommand::Compact { wait }),
+            ) => {
+                let kind = match c {
+                    MaintainCommand::Check { .. } => Kind::Check,
+                    MaintainCommand::Reconcile { .. } => Kind::Reconcile,
+                    MaintainCommand::Compact { .. } => Kind::Compact,
+                    MaintainCommand::Rewrite { .. } => Kind::Rewrite,
+                    _ => Kind::Reclaim,
+                };
+                if let MaintainCommand::Reclaim {
+                    now: true,
+                    location,
+                    yes,
+                    until,
+                    ..
+                } = &c
+                    && !crate::commands::end_grace(
+                        layer,
+                        meta,
+                        location.as_deref(),
+                        yes.then_some(*until),
+                        io.out,
+                    )?
+                {
+                    return Ok(());
+                }
+                crate::commands::run_in_daemon(
+                    tasks,
+                    layer,
+                    meta,
+                    events,
+                    kind,
+                    wait.no_wait,
+                    io.out,
+                )
+            }
+            Command::Maintain(MaintainCommand::Waiting) => {
+                crate::commands::print_waiting(layer, meta, io.out)
+            }
+            Command::Maintain(MaintainCommand::DropWaiting {
+                location,
+                surplus,
+                no_cache,
+                confirm,
+            }) => {
+                let what = crate::commands::drop_waiting_of(
+                    layer, meta, &location, !no_cache, surplus, confirm, io.out,
+                )?;
+                let Some(what) = what else { return Ok(()) };
+                let s = tasks.start_drop_waiting(layer, events, &location, what);
+                crate::commands::follow_to_end(tasks, s, Kind::DropWaiting, io.out)
+            }
+            Command::Maintain(MaintainCommand::Quarantine(c)) => {
+                crate::commands::quarantine(layer, meta, c, io.out)
+            }
+            Command::Maintain(MaintainCommand::ResumeRepair { location }) => {
+                let s = tasks
+                    .start_resume_repair(layer, events, &location)
+                    .map_err(|e| e.to_string())?;
+                crate::commands::follow_to_end(tasks, s, Kind::ResumeRepair, io.out)
+            }
+            Command::Metadata(MetadataCommand::Snapshot { wait }) => {
+                crate::commands::run_in_daemon(
+                    tasks,
+                    layer,
+                    meta,
+                    events,
+                    Kind::Snapshot,
+                    wait.no_wait,
+                    io.out,
+                )
+            }
+            Command::Metadata(MetadataCommand::Backup { dest, plain }) => {
+                let dest = std::path::absolute(client.path(&dest)?)
+                    .map_err(|e| format!("{}：{e}", dest.display()))?;
+                crate::commands::backup(meta, &dest, plain, io.out)
+            }
+            Command::Location(LocationCommand::Encrypt { name, to, yes }) => {
+                // 可能刚添加，下一次探测还没到：先接入。
+                live.attach_added(layer, drivers);
+                live.invalidate();
+                let r = crate::key_cmd::encrypt(layer, &name, to, yes, io.out);
+                live.invalidate();
+                r
+            }
+            Command::Key(c) => crate::key_cmd::in_daemon(meta, live, layer, c, io.stdin, io.out),
+            Command::Metadata(MetadataCommand::Snapshots) => {
+                crate::commands::print_snapshots(Some(tasks), layer, meta, io.out)
+            }
+            // 不转来的（见 `Command::way`）。
+            Command::Fs(_)
+            | Command::Driver(_)
+            | Command::Serve { .. }
+            | Command::Location(
+                LocationCommand::Add { .. }
+                | LocationCommand::List
+                | LocationCommand::Usage { .. }
+                | LocationCommand::Rename { .. }
+                | LocationCommand::CancelDrain { .. }
+                | LocationCommand::Set { dry_run: false, .. }
+                | LocationCommand::Remove { .. },
+            )
+            | Command::Maintain(MaintainCommand::LiftRecoveryHold { .. })
+            | Command::Metadata(
+                MetadataCommand::Path
+                | MetadataCommand::Restore { .. }
+                | MetadataCommand::Verify { .. }
+                | MetadataCommand::SnapshotEvery { .. }
+                | MetadataCommand::SnapshotKeep { .. }
+                | MetadataCommand::Recover { .. },
+            ) => Err("这条命令不能转给运行中的服务".into()),
+        }
+    }
+}
+
 /// 启动后台维护，可选地启动网页界面。
 /// `stop`：让这个进程像收到退出信号一样停止，网页上的“停止”用它。
 pub(crate) fn start_daemon(
@@ -413,12 +713,12 @@ pub(crate) fn start_daemon(
     let lock = DaemonLock::acquire(&o.db_path)?;
     filestore_core::recovery::clean_leftovers(&o.db_path, None);
     let snapshots = match filestore_core::snapshot::every(&o.meta) {
-        Ok((filestore_core::snapshot::Every::Off, _)) => {
+        Ok(every) if every.value == filestore_core::snapshot::Every::Off => {
             "快照设成了不定期做，只在手动时做：filestore metadata snapshot".to_string()
         }
-        Ok((every, _)) => format!(
+        Ok(every) => format!(
             "{}把快照放到各存储位置一次，见 filestore metadata snapshots",
-            every.describe()
+            every.value.describe()
         ),
         Err(e) => format!("读不出快照的设置：{e}"),
     };
@@ -458,284 +758,32 @@ pub(crate) fn start_daemon(
         fs.clone(),
         crate::local_config::AutoMounts::for_db(&o.db_path),
     ));
-    let handler: Arc<remote::Handler> = {
-        let (fs, layer, mounts, tasks, meta, events, live, drivers) = (
-            fs.clone(),
-            o.layer.clone(),
-            mounts.clone(),
-            tasks.clone(),
-            o.meta.clone(),
-            events.clone(),
-            o.live.clone(),
-            o.drivers.clone(),
-        );
-        Arc::new(
-            move |args: Vec<String>,
-                  stdin: &mut dyn Read,
-                  out: &mut dyn Write,
-                  client: &remote::Client<'_>| {
-                let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
-                    .map_err(|e| e.to_string())?;
-                let mut io = files::Io { stdin, out };
-                match cli.command {
-                    Command::File(files::FileCommand::SpeedTest { dir, yes, .. }) => {
-                        // 读完（空的）标准输入，之后才看得出命令行还在不在：不在了就停下、清理。
-                        let _ = std::io::copy(io.stdin, &mut std::io::sink());
-                        crate::speed_cmd::dir_in_daemon(
-                            &fs, &live, &tasks, &dir, yes, io.out, client,
-                        )
-                    }
-                    Command::Location(LocationCommand::SpeedTest {
-                        name, yes, wait, ..
-                    }) => {
-                        // 可能刚添加，下一次探测还没到：先接入。
-                        live.attach_added(&layer, &drivers);
-                        crate::speed_cmd::location_in_daemon(
-                            &meta, &tasks, &layer, &live, &events, &name, yes, wait, io.out,
-                        )
-                    }
-                    // 本地文件由命令行那一侧读写，内容经输入输出传过来。
-                    Command::File(mut cmd) => {
-                        if let files::FileCommand::Put { file, .. } = &mut cmd {
-                            *file = None;
-                        }
-                        files::run(&fs, cmd, &mut io)
-                    }
-                    Command::Blob(mut cmd) => {
-                        match &mut cmd {
-                            BlobCommand::Write { file, .. } => *file = None,
-                            BlobCommand::Read { out, .. } => *out = None,
-                            _ => {}
-                        }
-                        blob(&layer, cmd, &mut io)
-                    }
-                    Command::Mount {
-                        mountpoint,
-                        allow_other,
-                        fresh_contents,
-                        web,
-                        subtree,
-                        read_only,
-                        auto_mount,
-                        ..
-                    } => {
-                        if web.is_some() {
-                            return Err("服务已经在运行，网页界面请用它自己的地址".into());
-                        }
-                        let flags = MountFlags {
-                            read_only,
-                            allow_other,
-                            fresh_contents,
-                        };
-                        mounts.mount(&mountpoint, &subtree, flags, auto_mount)?;
-                        files::outln!(
-                            io,
-                            "已挂载 {}{}",
-                            mountpoint.display(),
-                            if auto_mount {
-                                "，以后 serve 或 mount 启动时自动挂载"
-                            } else {
-                                ""
-                            }
-                        );
-                        Ok(())
-                    }
-                    Command::Umount { mountpoint } => {
-                        mounts.umount(&mountpoint)?;
-                        files::outln!(io, "已卸载 {}", mountpoint.display());
-                        Ok(())
-                    }
-                    Command::Mounts { action: None } => {
-                        let list = mounts.list();
-                        if list.is_empty() {
-                            files::outln!(io, "没有挂载");
-                        }
-                        // 一个挂载一行。
-                        for m in list {
-                            files::outln!(
-                                io,
-                                "{}",
-                                mounts::line(
-                                    &m.mountpoint,
-                                    Some((m.status, m.error.as_deref())),
-                                    &m.subtree,
-                                    m.flags,
-                                    m.auto_mount,
-                                    m.this_run_only
-                                )
-                            );
-                        }
-                        if let (_, Some(e)) = mounts.config() {
-                            files::outln!(io, "自动挂载现在用不了：{e}");
-                        }
-                        Ok(())
-                    }
-                    Command::Mounts {
-                        action: Some(MountsCommand::Remount { mountpoint }),
-                    } => {
-                        mounts.remount(&mountpoint)?;
-                        files::outln!(io, "已重新挂载 {}", mountpoint.display());
-                        Ok(())
-                    }
-                    Command::Mounts {
-                        action: Some(MountsCommand::Forget { mountpoint }),
-                    } => {
-                        mounts.forget(&mountpoint)?;
-                        files::outln!(io, "已清除 {} 的记录", mountpoint.display());
-                        Ok(())
-                    }
-                    Command::Mounts {
-                        action: Some(MountsCommand::Auto { mountpoint, off }),
-                    } => {
-                        let dropped = mounts.set_auto(&mountpoint, !off)?;
-                        files::outln!(
-                            io,
-                            "{} {}",
-                            mountpoint.display(),
-                            if dropped {
-                                "不再自动挂载；它启动时没有挂上，也就从列表里去掉了"
-                            } else if off {
-                                "不再自动挂载"
-                            } else {
-                                "以后 serve 或 mount 启动时自动挂载"
-                            }
-                        );
-                        Ok(())
-                    }
-                    // 命令行那一侧只转来预览，改是它自己改元数据库里的记录。
-                    Command::Location(
-                        c @ (LocationCommand::Set { dry_run: true, .. }
-                        | LocationCommand::Remove { dry_run: true, .. }),
-                    ) => {
-                        // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
-                        live.attach_added(&layer, &drivers);
-                        live.invalidate();
-                        // 读完（空的）标准输入，之后才看得出命令行还在不在。
-                        let _ = std::io::copy(io.stdin, &mut std::io::sink());
-                        let mut told = crate::commands::told_now_and_then(|t| client.note(&t));
-                        crate::commands::preview_location(&layer, &c, io.out, &mut |at| {
-                            told(at);
-                            !client.gone()
-                        })
-                    }
-                    Command::Maintain(MaintainCommand::Tasks) => {
-                        print_tasks(Some(&tasks), &layer, &meta, io.out)
-                    }
-                    Command::Location(LocationCommand::Status) => {
-                        write_locations(io.out, &meta, &live, true)
-                    }
-                    Command::Maintain(MaintainCommand::Status) => {
-                        crate::commands::maintain_status(io.out, &meta, &layer, &live, true)
-                    }
-                    Command::Location(LocationCommand::Online { name }) => {
-                        let line = crate::commands::bring_online(&live, &layer, &name)?;
-                        files::outln!(io, "{line}");
-                        Ok(())
-                    }
-                    Command::Maintain(
-                        c @ (MaintainCommand::Check { wait }
-                        | MaintainCommand::Reconcile { wait }
-                        | MaintainCommand::Reclaim { wait, .. }
-                        | MaintainCommand::Rewrite { wait }
-                        | MaintainCommand::Compact { wait }),
-                    ) => {
-                        use filestore_core::tasks::Kind;
-                        let kind = match c {
-                            MaintainCommand::Check { .. } => Kind::Check,
-                            MaintainCommand::Reconcile { .. } => Kind::Reconcile,
-                            MaintainCommand::Compact { .. } => Kind::Compact,
-                            MaintainCommand::Rewrite { .. } => Kind::Rewrite,
-                            _ => Kind::Reclaim,
-                        };
-                        if let MaintainCommand::Reclaim {
-                            now: true,
-                            location,
-                            yes,
-                            until,
-                            ..
-                        } = &c
-                            && !crate::commands::end_grace(
-                                &layer,
-                                &meta,
-                                location.as_deref(),
-                                yes.then_some(*until),
-                                io.out,
-                            )?
-                        {
-                            return Ok(());
-                        }
-                        crate::commands::run_in_daemon(
-                            &tasks,
-                            &layer,
-                            &meta,
-                            &events,
-                            kind,
-                            wait.no_wait,
-                            io.out,
-                        )
-                    }
-                    Command::Maintain(MaintainCommand::Waiting) => {
-                        crate::commands::print_waiting(&layer, &meta, io.out)
-                    }
-                    Command::Maintain(MaintainCommand::DropWaiting {
-                        location,
-                        surplus,
-                        no_cache,
-                        confirm,
-                    }) => {
-                        let what = crate::commands::drop_waiting_of(
-                            &layer, &meta, &location, !no_cache, surplus, confirm, io.out,
-                        )?;
-                        let Some(what) = what else { return Ok(()) };
-                        crate::commands::submit_and_wait(
-                            &tasks,
-                            &layer,
-                            &meta,
-                            &events,
-                            filestore_core::tasks::Kind::DropWaiting,
-                            Some(location),
-                            false,
-                            io.out,
-                            move |layer, progress| {
-                                let r = layer.drop_waiting_with(&what, progress)?;
-                                Ok(filestore_core::tasks::Report::DropWaiting(r))
-                            },
-                        )
-                    }
-                    Command::Metadata(MetadataCommand::Snapshot { wait }) => {
-                        crate::commands::run_in_daemon(
-                            &tasks,
-                            &layer,
-                            &meta,
-                            &events,
-                            filestore_core::tasks::Kind::Snapshot,
-                            wait.no_wait,
-                            io.out,
-                        )
-                    }
-                    // 目标路径已经由命令行那一侧换成绝对路径。
-                    Command::Metadata(MetadataCommand::Backup { dest, plain }) => {
-                        crate::commands::backup(&meta, &dest, plain, io.out)
-                    }
-                    Command::Location(LocationCommand::Encrypt { name, to, yes }) => {
-                        // 可能刚添加，下一次探测还没到：先接入。
-                        live.attach_added(&layer, &drivers);
-                        live.invalidate();
-                        let r = crate::key_cmd::encrypt(&layer, &name, to, yes, io.out);
-                        live.invalidate();
-                        r
-                    }
-                    Command::Key(c) => {
-                        crate::key_cmd::in_daemon(&meta, &live, &layer, c, io.stdin, io.out)
-                    }
-                    Command::Metadata(MetadataCommand::Snapshots) => {
-                        crate::commands::print_snapshots(Some(&tasks), &layer, &meta, io.out)
-                    }
-                    _ => Err("这条命令不能转给运行中的服务".into()),
-                }
-            },
-        )
+    let service = Service {
+        fs: fs.clone(),
+        layer: o.layer.clone(),
+        mounts: mounts.clone(),
+        tasks: tasks.clone(),
+        meta: o.meta.clone(),
+        events: events.clone(),
+        live: o.live.clone(),
+        drivers: o.drivers.clone(),
     };
+    let handler: Arc<remote::Handler> = Arc::new(
+        move |args: Vec<OsString>,
+              stdin: &mut dyn Read,
+              out: &mut dyn Write,
+              client: &remote::Client<'_>| {
+            let cli = Cli::try_parse_from(std::iter::once("filestore".into()).chain(args))
+                .map_err(|e| e.to_string())?;
+            let mut io = files::Io { stdin, out };
+            let run = || service.run(cli.command, &mut io, client);
+            filestore_core::util::caught(run).unwrap_or_else(|why| {
+                let line = format!("执行命令时遇到程序错误：{why}");
+                service.events.push_crash(line.clone());
+                Err(line)
+            })
+        },
+    );
     let listener = remote::Listener::start(&o.db_path, handler)
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let log = events.clone();
@@ -756,7 +804,8 @@ pub(crate) fn start_daemon(
             };
             let seen = std::sync::Mutex::new(Vec::new());
             let note = move |live: &LiveLocations| {
-                for line in new_waiting(&mut seen.lock().unwrap(), live.waiting()) {
+                let now = live.waiting();
+                for line in new_waiting(&mut seen.lock().unwrap(), now) {
                     eprintln!("{line}");
                     log.push(line);
                 }
@@ -790,6 +839,13 @@ pub(crate) fn start_daemon(
                     for line in undecodable_lines(&meta, news) {
                         eprintln!("{line}");
                         log.push(line);
+                    }
+                    return;
+                }
+                if let Event::Crashed(m) = &e {
+                    let line = format!("后台任务出错：{m}");
+                    if log.push_crash(line.clone()) {
+                        eprintln!("{line}");
                     }
                     return;
                 }
@@ -962,6 +1018,38 @@ mod tests {
         assert_eq!((count(&db, "replica"), count(&db, "gc_queue")), (2, 0));
         assert_eq!(count(&db, "replica WHERE verified_at NOT NULL"), 1);
         assert!(!temp.exists() && !remote::endpoint_path(&db).exists());
+    }
+
+    /// 有操作中途崩溃过、留下坏掉的锁：停止时照样写下数据、卸载、关闭元数据库，做完每一步。
+    #[test]
+    fn a_stop_after_a_crash_still_does_every_step() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _mem) = daemon(dir.path());
+        let [a, b] = [0, 1].map(|_| {
+            let id = d.layer.create().unwrap();
+            d.layer.write_at(id, 0, b"hello").unwrap();
+            id
+        });
+        let hook: &filestore_core::data::CommitHook = &|_| panic!("测试：崩溃");
+        let crashed = catch_unwind(AssertUnwindSafe(|| d.layer.flush_with(a, Some(hook))));
+        assert!(crashed.is_err());
+        d.mounts.crash_while_listing();
+        assert_eq!(d.layer.unsaved().len(), 2);
+        assert_eq!(d.stop(), Ok(()));
+        let db = dir.path().join("fs.db");
+        for id in [a, b] {
+            let slices = format!("slice WHERE hex(blob_id)=upper('{id}')");
+            assert_eq!(count(&db, &slices), 1);
+        }
+        assert!(!remote::endpoint_path(&db).exists());
+        assert!(!dir.path().join("fs.db-wal").exists());
+    }
+
+    #[test]
+    fn a_step_of_stopping_that_crashes_is_only_told() {
+        assert_eq!(step("测试", || 1), Some(1));
+        assert_eq!(step("测试", || -> i32 { panic!("测试：崩溃") }), None);
     }
 
     #[test]

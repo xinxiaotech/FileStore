@@ -415,7 +415,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
         "{refused}"
     );
     // 强制移除之后显示“已移除的存储位置”，每个各一份的条目算未达成，别处的副本都在。
-    let out = ok(&db, &["location", "remove", "d1", "--force"], None);
+    let out = ok(&db, &["location", "remove", "d1", "--force", "--yes"], None);
     assert!(out.contains("还点名它的设置："), "{out}");
     assert!(listed().contains("已移除的存储位置"));
     let status = ok(&db, &["maintain", "status"], None);
@@ -621,6 +621,25 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     // 元数据仍然记着这些副本，调和器不会发现它们丢了：发现物理文件丢失是检查工具的事。
     let out = ok(&db, &["maintain", "reconcile"], None);
     assert!(out.contains("复制 0"), "{out}");
+}
+
+/// 写入时只写写缓存（同时写 0 份持久副本）时，不能单独去掉写缓存：那样写入时什么都没写。
+#[test]
+fn the_write_cache_cannot_be_taken_away_while_nothing_else_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let policy = |args: &[&str]| run(&db, &[&["fs", "policy"], args].concat(), None);
+    let set = policy(&["--write-cache", "tier=ssd", "--concurrent-copies", "0"]);
+    assert!(set.status.success());
+    let before = ok(&db, &["fs", "policy"], None);
+    assert!(before.contains("同时写持久副本 0 份"), "{before}");
+    let out = policy(&["--write-cache", ""]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("写缓存"), "{said}");
+    assert_eq!(ok(&db, &["fs", "policy"], None), before);
+    let both = policy(&["--write-cache", "", "--concurrent-copies", "all"]);
+    assert!(both.status.success());
 }
 
 #[test]
@@ -1032,13 +1051,20 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
     let remove = ["location", "remove", "a", "--force", "--dry-run"];
     let p = ok(&db, &remove, None);
     assert!(p.contains("没有数据只靠这里的副本"), "{p}");
-    ok(&db, &["location", "remove", "b", "--force"], None);
+    ok(&db, &["location", "remove", "b", "--force", "--yes"], None);
     let p = ok(&db, &remove, None);
     assert!(
         p.contains("移除后读不到") && p.contains("/相册/一.jpg"),
         "{p}"
     );
     assert!(state().contains("  a  "), "--dry-run 没有移除");
+    // 不带 --yes 时一样只列出会丢什么，说怎样才移除。
+    let q = ok(&db, &["location", "remove", "a", "--force"], None);
+    assert!(
+        q.starts_with(&p) && q.contains("没有移除 a") && q.contains("--yes"),
+        "{q}"
+    );
+    assert!(state().contains("  a  "), "没有确认就没有移除");
     // 不引起复制的改动没有预览；待启用之外的核对和真改时一样。
     let out = run(
         &db,
@@ -1060,7 +1086,7 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
     sql(
         "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, zeroblob(32), 'none', 1)",
     );
-    let out = run(&db, &["location", "remove", "a", "--force"], None);
+    let out = run(&db, &["location", "remove", "a", "--force", "--yes"], None);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && err.contains("没有移除 a：算不出"),
@@ -1070,7 +1096,7 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
     sql("DELETE FROM object WHERE object_id=x'01'");
     // 放置设置读不懂也照样说清丢失什么，再移除。
     sql("UPDATE replica_requirement_clause SET selector='='");
-    let p = ok(&db, &["location", "remove", "a", "--force"], None);
+    let p = ok(&db, &["location", "remove", "a", "--force", "--yes"], None);
     assert!(
         p.contains("移除后读不到")
             && p.contains("/相册/一.jpg")
@@ -1141,7 +1167,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("等待删除"));
     // 强制移除不丢数据（副本在 d2 上）。
-    let msg = ok(&db, &["location", "remove", "d1", "--force"], None);
+    let msg = ok(&db, &["location", "remove", "d1", "--force", "--yes"], None);
     assert!(!msg.contains("读不到"), "{msg}");
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "drain me");
     let list = ok(&db, &["location", "list"], None);
@@ -1269,6 +1295,48 @@ fn maintain_status_points_at_what_needs_doing() {
     ok(&db, &["maintain", "reconcile"], None);
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("没有待处理的事"), "{s}");
+}
+
+/// 每个 object 按它自己文件的策略、看全部条目算，不是按文件系统级设置第一个条目的份数。
+#[test]
+fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let fs = |args: &[&str]| ok(&db, args, None);
+    for name in ["home", "away"] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        let path = format!("path={}", disk.display());
+        let add = ["--driver", "local-dir", "-c", &path];
+        fs(&[&["location", "add", "--enable", name], &add[..]].concat());
+        fs(&["location", "set", name, "--tag", &format!("at={name}")]);
+        // 第一个文件只放在 home 上。
+        if name == "home" {
+            ok(&db, &["file", "put", "/a"], Some(b"a"));
+        }
+    }
+    let clauses = ["--clause", "1:at=home", "--clause", "1:at=away"];
+    fs(&[&["fs", "requirement", "add", "两处"], &clauses[..]].concat());
+    fs(&["fs", "policy", "--placement", "两处"]);
+    let s = fs(&["maintain", "status"]);
+    assert!(
+        s.contains("1 个 object 的副本不足：运行 maintain reconcile"),
+        "{s}"
+    );
+    fs(&["maintain", "reconcile"]);
+    assert!(fs(&["maintain", "status"]).contains("没有待处理的事"));
+
+    // 绑定给它另设的预期位置凑不满：和文件系统级设置凑不凑得满无关。
+    fs(&["file", "tag", "set", "/a", "kind=x"]);
+    fs(&["fs", "requirement", "add", "三份", "--clause", "3"]);
+    fs(&["fs", "binding", "add", "kind=x", "--placement", "三份"]);
+    ok(&db, &["file", "put", "/b"], Some(b"b"));
+    let s = fs(&["maintain", "status"]);
+    assert!(
+        s.contains("1 个 object 的副本不足：按现在的存储位置") && s.contains("补不齐"),
+        "{s}"
+    );
 }
 
 /// 两个存储位置、要两份的文件系统，里面有一个文件。

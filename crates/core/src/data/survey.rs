@@ -4,17 +4,17 @@
 //! 副本各按 id 排好、并着走一遍，一次全数出来，期间不占着元数据库的锁，占的内存也和副本多少无关
 //! （挡着排空的、靠缓存副本的要记下来再问策略）。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::forecast::RoomViews;
 use super::replica_stream::{ReplicaStream, id_at};
 use super::{BlobId, DataError, DataLayer, MinCopiesStatus, ObjectReplicas};
 use crate::confirm_window::Recent;
-use crate::locations::{Occupancy, Overview};
+use crate::locations::Occupancy;
 use crate::meta::Meta;
 use crate::placement::{
-    DesiredState, LocationInfo, MinCopies, Policy, ReplicaRequirementClause, drain_stuck_by_naming,
-    plan_avoiding,
+    DesiredState, LocationInfo, MinCopies, Policy, ReplicaRequirementClause, by_configuration,
+    drain_stuck_by_naming, plan, plan_avoiding,
 };
 use crate::storage::{LocationId, ObjectId};
 
@@ -60,9 +60,22 @@ enum Wait {
     Unreachable(Vec<LocationId>),
 }
 
+/// 策略相同、副本不足的 object：预期位置有条目还缺份数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Short {
+    pub policy: Policy,
+    pub object_count: usize,
+    /// 按配置（存储位置都在线、可写、有空间）也凑不满：调和补不齐，要改预期位置或者添加、启用存储位置。
+    pub unfillable: bool,
+}
+
 /// 一次数出来的结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Survey {
+    /// object 有几个，解开之后一共多大；一个 object 只算一次，不管有几份副本。
+    pub objects: Amount,
+    /// 存下的（压缩之后的）一共多大，一份副本。
+    pub stored_bytes: u64,
     /// 每个存储位置上有多少。什么都没有的不在里面。
     pub locations: BTreeMap<LocationId, Occupancy>,
     /// 排空中的存储位置各被什么挡着。
@@ -76,14 +89,19 @@ pub struct Survey {
     pub protected_cache: Amount,
     /// 有备用副本的 object。
     pub fallback: Amount,
-    /// 有这么多份持久副本的 object 有几个。
-    durable: BTreeMap<usize, usize>,
+    /// 副本不足的 object，按策略分开。每个 object 按它自己文件的策略，用调和的那个规划算；没有
+    /// 被引用、等着回收的不算。
+    pub short: Vec<Short>,
 }
 
 impl Survey {
-    /// 持久副本少于 `copies` 份的 object 有几个。
-    pub fn short_of(&self, copies: usize) -> usize {
-        self.durable.range(..copies).map(|(_, n)| n).sum()
+    /// 副本不足的 object 有几个，其中按配置也凑不满的有几个。
+    pub fn short_count(&self) -> (usize, usize) {
+        let of = |only: bool| {
+            let counted = self.short.iter().filter(|s| s.unfillable || !only);
+            counted.map(|s| s.object_count).sum()
+        };
+        (of(false), of(true))
     }
 }
 
@@ -94,26 +112,21 @@ struct Tally {
     objects: Amount,
     /// 存下的一共多大（一份副本）。
     stored_bytes: u64,
-    /// 有这么多份持久副本的 object 有几个。
-    durable: BTreeMap<usize, usize>,
     locations: BTreeMap<LocationId, Occupancy>,
     due: BTreeMap<LocationId, Amount>,
     cache_only: Amount,
     fallback: Amount,
-    pending_delete: usize,
-    /// 要问策略才知道的：有缓存副本的、在排空中的存储位置上有副本的 object。副本分布是 `shapes`
-    /// 里的第几种，大小，所属的 blob。没有被引用的等着被回收，不在里面。
-    candidates: Vec<(u32, u64, BlobId)>,
+    /// 要问策略才知道的：每个 object 的副本分布是 `shapes` 里的第几种，大小，所属的 blob。没有被引用
+    /// 的等着被回收，不在里面。
+    asked: Vec<(u32, u64, BlobId)>,
     shapes: Vec<ObjectReplicas>,
 }
 
-/// `due_before`：各存储位置上最后核对时间不晚于它的算到期；`draining`：要看是什么挡着排空的。
-/// `ask`：要不要记下 [`Tally::candidates`]；给出现在的时间（毫秒）和现在读不到的存储位置，那里的副本
+/// `due_before`：各存储位置上最后核对时间不晚于它的算到期。`ask`：要不要记下 [`Tally::asked`]；给出现在的时间（毫秒）和现在读不到的存储位置，那里的副本
 /// 说得出最近核对过没有。
 fn tally(
     meta: &Meta,
     due_before: &BTreeMap<LocationId, i64>,
-    draining: &[LocationId],
     ask: Option<(u64, BTreeSet<LocationId>)>,
 ) -> Result<Tally, DataError> {
     meta.read(|c| {
@@ -123,11 +136,13 @@ fn tally(
         let mut rows = pending.query([])?;
         while let Some(r) = rows.next()? {
             let n = r.get::<_, i64>(1)? as usize;
-            out.pending_delete += n;
             let l = out.locations.entry(LocationId(id_at(r, 0)?)).or_default();
             l.pending_delete_count = n;
         }
-        let mut owner = c.prepare("SELECT blob_id FROM slice WHERE object_id=?1 LIMIT 1")?;
+        // 各 object 属于哪个 blob，也按 object 的先后读。
+        let mut owners = c.prepare("SELECT object_id, blob_id FROM slice ORDER BY +object_id")?;
+        let mut owners = owners.query([])?;
+        let mut owner = None;
         // 加号让 SQLite 顺着表读、自己排序：按主键的索引走要在表里来回跳。
         let mut objects =
             c.prepare("SELECT object_id, stored_size, size FROM object ORDER BY +object_id")?;
@@ -173,30 +188,23 @@ fn tally(
                 }
             }
             let durable = of.counted.iter().filter(|r| !r.cache).count();
-            *out.durable.entry(durable).or_default() += 1;
             if durable == 0 && !of.counted.is_empty() {
                 add(&mut out.cache_only, size);
             }
             if of.counted.iter().any(|r| r.fallback) {
                 add(&mut out.fallback, size);
             }
-            if asked
-                && of
-                    .counted
-                    .iter()
-                    .any(|r| r.cache || draining.contains(&r.loc))
-            {
-                let blob = owner
-                    .query([object.0.as_slice()])?
-                    .next()?
-                    .map(|r| id_at(r, 0))
-                    .transpose()?;
-                if let Some(blob) = blob {
+            if asked {
+                while owner.is_none_or(|(o, _)| o < object) {
+                    let Some(r) = owners.next()? else { break };
+                    owner = Some((ObjectId(id_at(r, 0)?), id_at(r, 1)?));
+                }
+                if let Some((_, blob)) = owner.filter(|(o, _)| *o == object) {
                     let shape = *numbers.entry(of).or_insert_with_key(|of| {
                         out.shapes.push(of.clone());
                         out.shapes.len() as u32 - 1
                     });
-                    out.candidates.push((shape, size, BlobId(blob)));
+                    out.asked.push((shape, size, BlobId(blob)));
                 }
             }
         }
@@ -206,25 +214,7 @@ fn tally(
 
 /// 每个存储位置上有多少；什么都没有的不在里面。
 pub(crate) fn occupancies(meta: &Meta) -> Result<BTreeMap<LocationId, Occupancy>, DataError> {
-    Ok(tally(meta, &BTreeMap::new(), &[], None)?.locations)
-}
-
-/// 整个文件系统里数据的概况；`copies` 是策略要求的副本数。
-pub(crate) fn overview(meta: &Meta, copies: usize) -> Result<Overview, DataError> {
-    let t = tally(meta, &BTreeMap::new(), &[], None)?;
-    Ok(Overview {
-        object_count: t.objects.0 as u64,
-        object_bytes: t.objects.1,
-        stored_bytes: t.stored_bytes,
-        under_replicated_count: t.durable.range(..copies).map(|(_, n)| *n as u64).sum(),
-        cache_only_count: t.cache_only.0 as u64,
-        pending_delete_count: t.pending_delete as u64,
-        quarantined_count: t
-            .locations
-            .values()
-            .map(|o| o.quarantined_count as u64)
-            .sum(),
-    })
+    Ok(tally(meta, &BTreeMap::new(), None)?.locations)
 }
 
 impl DataLayer {
@@ -254,7 +244,7 @@ impl DataLayer {
         let view = self.view();
         let absent = view.iter().filter(|l| !l.available()).map(|l| l.id);
         let ask = Some((self.now_ms(), absent.collect()));
-        let t = tally(&self.meta, &due_before, draining, ask)?;
+        let t = tally(&self.meta, &due_before, ask)?;
         let mut drains: BTreeMap<LocationId, DrainBlockers> = draining
             .iter()
             .map(|l| (*l, DrainBlockers::default()))
@@ -262,27 +252,34 @@ impl DataLayer {
         let mut protected_cache = (0, 0);
         // 很多 object 的策略和副本分布相同：同样的只算一次。
         let mut policies: Vec<Policy> = Vec::new();
-        let mut policy_of: HashMap<BlobId, usize> = HashMap::new();
+        let blobs: HashSet<BlobId> = t.asked.iter().map(|(_, _, blob)| *blob).collect();
+        let blobs: Vec<BlobId> = blobs.into_iter().collect();
+        let mut policy_of: HashMap<BlobId, usize> = HashMap::with_capacity(blobs.len());
+        self.policy.policies_of(&blobs, &mut |blob, p| {
+            let k = policies.iter().position(|q| *q == p).unwrap_or_else(|| {
+                policies.push(p);
+                policies.len() - 1
+            });
+            policy_of.insert(blob, k);
+        })?;
+        // 各个策略下，这样分布的 object 是不是副本不足；各有几个不足。
+        let mut shorts: HashMap<(usize, u32), bool> = HashMap::new();
+        let mut short_counts: BTreeMap<usize, usize> = BTreeMap::new();
         let mut leans: HashMap<(usize, u32), bool> = HashMap::new();
         let mut protects: HashMap<(usize, u32, LocationId), bool> = HashMap::new();
         let mut rooms = RoomViews::new(&view);
         let mut waits: HashMap<(usize, u32, LocationId, Vec<bool>), Wait> = HashMap::new();
         // 各个策略是不是因为点名了排空的存储位置才凑不满。
         let mut named: HashMap<(usize, LocationId), bool> = HashMap::new();
-        for (shape, size, blob) in t.candidates {
-            let k = match policy_of.get(&blob) {
-                Some(k) => *k,
-                None => {
-                    let p = self.policy.policy_of(blob)?;
-                    let k = policies.iter().position(|q| *q == p).unwrap_or_else(|| {
-                        policies.push(p);
-                        policies.len() - 1
-                    });
-                    policy_of.insert(blob, k);
-                    k
-                }
-            };
+        for (shape, size, blob) in t.asked {
+            let k = policy_of[&blob];
             let (policy, replicas) = (&policies[k], &t.shapes[shape as usize]);
+            if *shorts
+                .entry((k, shape))
+                .or_insert_with(|| short(policy, &view, replicas))
+            {
+                *short_counts.entry(k).or_default() += 1;
+            }
             let min = &policy.min_copies;
             if *leans
                 .entry((k, shape))
@@ -315,16 +312,30 @@ impl DataLayer {
                 }
             }
         }
+        let ideal = by_configuration(&view);
+        let short = short_counts.into_iter().map(|(k, object_count)| Short {
+            unfillable: !plan(&policies[k], &ideal, &[]).full(),
+            policy: policies[k].clone(),
+            object_count,
+        });
         Ok(Survey {
+            objects: t.objects,
+            stored_bytes: t.stored_bytes,
             locations: t.locations,
             drains,
             due: t.due,
             cache_only: t.cache_only,
             protected_cache,
             fallback: t.fallback,
-            durable: t.durable,
+            short: short.collect(),
         })
     }
+}
+
+/// 预期位置有没有条目还缺份数：现有的持久副本分给各条目，凑不满。
+fn short(policy: &Policy, view: &[LocationInfo], replicas: &ObjectReplicas) -> bool {
+    let plan = plan_avoiding(policy, view, &replicas.durable(), &replicas.quarantined);
+    plan.clauses.iter().any(|c| c.have < c.needed)
 }
 
 /// 有没有缓存副本补着保底份数。

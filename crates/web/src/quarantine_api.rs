@@ -1,7 +1,5 @@
 //! 被隔离的副本的接口：列出，按用户的确认删除。
 
-use std::collections::HashMap;
-
 use filestore_core::data::{QuarantineReason, QuarantineSelection};
 use filestore_core::locations;
 use filestore_core::naming::path::files_of_blobs;
@@ -20,12 +18,7 @@ const LIST_LIMIT: usize = 200;
 /// `file_count` 是一共几条）；没有文件指向它时是 null。
 pub(crate) fn list(svc: &Services) -> R {
     let list = svc.layer.quarantined_replicas(LIST_LIMIT).map_err(fs_err)?;
-    let names: HashMap<LocationId, String> = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .map(|r| (r.id, r.name))
-        .collect();
-    let name = |id: LocationId| names.get(&id).cloned().unwrap_or_else(|| id.to_string());
+    let names = locations::names(&svc.meta).map_err(fs_err)?;
     let blobs: Vec<_> = list.copies.iter().filter_map(|q| q.blob).collect();
     let files = files_of_blobs(&svc.meta, &blobs).map_err(fs_err)?;
     let copies = list
@@ -36,7 +29,7 @@ pub(crate) fn list(svc: &Services) -> R {
             json::object(&[
                 ("id", json::string(&format!("{}:{}", q.object, q.location))),
                 ("object_id", json::string(&q.object.to_string())),
-                ("location", json::string(&name(q.location))),
+                ("location", json::string(&names.show(q.location))),
                 ("location_id", json::string(&q.location.to_string())),
                 (
                     "file",
@@ -59,7 +52,7 @@ pub(crate) fn list(svc: &Services) -> R {
         .iter()
         .map(|(id, at)| {
             json::object(&[
-                ("location", json::string(&name(*id))),
+                ("location", json::string(&names.show(*id))),
                 ("location_id", json::string(&id.to_string())),
                 ("count", at.count.to_string()),
                 ("bytes", at.bytes.to_string()),
@@ -90,14 +83,7 @@ pub(crate) fn delete(svc: &Services, req: &Request) -> R {
             .parse()
             .map_err(|_| bad("until 要是毫秒时间戳"))?;
         let location = match req.query.get("location") {
-            Some(name) => Some(
-                locations::list(&svc.meta)
-                    .map_err(fs_err)?
-                    .into_iter()
-                    .find(|r| r.name == *name)
-                    .map(|r| r.id)
-                    .ok_or_else(|| (404, format!("没有名为 {name} 的存储位置")))?,
-            ),
+            Some(name) => Some(locations::by_name(&svc.meta, name).map_err(fs_err)?.id),
             None => None,
         };
         QuarantineSelection::All {

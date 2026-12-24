@@ -6,8 +6,6 @@ use clap::{Parser, Subcommand};
 
 use crate::files;
 
-const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
-
 #[derive(Parser)]
 #[command(name = "filestore", about = "多存储位置的虚拟文件存储")]
 pub struct Cli {
@@ -167,11 +165,11 @@ pub enum FsCommand {
     /// 创建文件系统：新建元数据库并定下创建后不可改的参数
     Create {
         /// tile 大小（字节），创建后不可改
-        #[arg(long, default_value_t = DEFAULT_TILE_SIZE)]
+        #[arg(long, default_value_t = filestore_core::meta::DEFAULT_TILE_SIZE)]
         tile_size: u64,
         /// 文件系统的所有者，写成 UID 或 UID:GID（只写 UID 时 GID 同它）。
         /// 根目录和网页、WebDAV、命令行新建的文件都归它；不指定时是运行本命令的用户
-        #[arg(long, value_parser = parse_owner)]
+        #[arg(long, value_parser = filestore_core::naming::parse_owner)]
         owner: Option<(u32, u32)>,
         /// 文件系统名称，只用来显示（网页界面的外框和设置页），可以之后用 fs name 改
         #[arg(long)]
@@ -364,10 +362,14 @@ pub enum LocationCommand {
     /// 点名它；这里被隔离的副本不挡移除，它们的记录一并丢掉，文件留着（有几份先用 usage 查看）
     Remove {
         name: String,
-        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目靠剩下的凑份数，凑不满就未达成
+        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目靠剩下的凑份数，凑不满就未达成。
+        /// 不带 --yes 时只列出会丢什么、要往别处补多少，不移除
         #[arg(long)]
         force: bool,
-        /// 只预览强制移除：哪些数据会读不到、要往别处补多少，不移除
+        /// 看过会丢什么，确认强制移除
+        #[arg(long, requires = "force")]
+        yes: bool,
+        /// 和 --force 不带 --yes 一样，只列出强制移除会怎样
         #[arg(long)]
         dry_run: bool,
     },
@@ -598,15 +600,148 @@ pub enum QuarantineCommand {
     },
 }
 
-pub type Failure = String;
+/// 一条命令在哪里做。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// 在这个进程里：只查看，或者只改设置（常驻进程每次重新读它们）。
+    Here,
+    /// 在这个进程里，要改动文件、目录或数据：有常驻进程时拒绝。
+    HereAlone,
+    /// 有常驻进程就转给它；没有时在这个进程里，只查看。
+    Daemon,
+    /// 有常驻进程就转给它；没有时在这个进程里，要改动文件、目录或数据。
+    DaemonOrAlone,
+}
 
-fn parse_owner(s: &str) -> Result<(u32, u32), String> {
-    let num = |t: &str| t.parse::<u32>().map_err(|_| format!("“{t}”不是数字"));
-    match s.split_once(':') {
-        Some((u, g)) => Ok((num(u)?, num(g)?)),
-        None => {
-            let u = num(s)?;
-            Ok((u, u))
+impl Command {
+    /// 每条命令都要列出来，不用 `_`：加了命令而忘了说怎么做，编译不过。转给常驻进程的在
+    /// `daemon.rs` 的 `Service::run` 里执行。
+    pub fn way(&self) -> Way {
+        use crate::drivers_cmd::DriverCommand as V;
+        use crate::policy_cmd::{BindingCommand as N, RequirementCommand as Q};
+        use crate::rules_cmd::RuleCommand as R;
+        use Way::*;
+        use files::{FileCommand as F, TagCommand as T, XattrCommand as A};
+        use {BlobCommand as B, FsCommand as S, KeyCommand as K, LocationCommand as L};
+        use {MaintainCommand as M, MetadataCommand as D, MountsCommand as P};
+        match self {
+            Self::Fs(
+                S::Create { .. }
+                | S::Info
+                | S::Name { .. }
+                | S::Reserve { .. }
+                | S::CheckEvery { .. }
+                | S::Compression { .. }
+                | S::ConfirmWindow { .. }
+                | S::Policy { .. }
+                | S::Requirement(Q::List | Q::Add { .. } | Q::Set { .. } | Q::Rm { .. })
+                | S::Binding(N::List | N::Add { .. } | N::Set { .. } | N::Mv { .. } | N::Rm { .. }),
+            ) => Here,
+            Self::Driver(V::List | V::Enable { .. } | V::Disable { .. } | V::Test { .. }) => Here,
+            Self::Serve { .. } => Here,
+            // 没有常驻进程时，自己就是常驻进程：那时独占。
+            Self::Mount { .. } => Daemon,
+            // 没有常驻进程时报错；看和去掉自动挂载的记录除外，那是本机配置。
+            Self::Umount { .. }
+            | Self::Mounts {
+                action: None | Some(P::Remount { .. } | P::Forget { .. } | P::Auto { .. }),
+            } => Daemon,
+            Self::Key(K::Status | K::Backup { .. } | K::Confirm) => Here,
+            // 要用接入着的存储位置。
+            Self::Key(K::Import { .. } | K::Change { .. }) => DaemonOrAlone,
+            Self::Location(
+                L::Add { .. }
+                | L::List
+                | L::Usage { .. }
+                | L::Rename { .. }
+                | L::CancelDrain { .. }
+                | L::Set { dry_run: false, .. }
+                | L::SpeedTest { last: true, .. },
+            ) => Here,
+            Self::Location(
+                L::Status
+                | L::Online { .. }
+                | L::Set { dry_run: true, .. }
+                | L::Remove { dry_run: true, .. }
+                | L::Remove {
+                    force: true,
+                    yes: false,
+                    ..
+                },
+            ) => Daemon,
+            Self::Location(L::Remove { .. }) => HereAlone,
+            // 测速往存储位置里写临时数据。
+            Self::Location(L::Encrypt { .. } | L::SpeedTest { last: false, .. }) => DaemonOrAlone,
+            Self::Metadata(
+                D::Path
+                | D::Restore { .. }
+                | D::Verify { .. }
+                | D::SnapshotEvery { .. }
+                | D::SnapshotKeep { .. }
+                | D::Recover { .. },
+            ) => Here,
+            Self::Metadata(D::Backup { .. } | D::Snapshots) => Daemon,
+            // 往存储位置里放快照、清理更早的。
+            Self::Metadata(D::Snapshot { .. }) => DaemonOrAlone,
+            // 解除恢复保护只改一个设置。
+            Self::Maintain(M::LiftRecoveryHold { .. }) => Here,
+            Self::Maintain(
+                M::Status
+                | M::Tasks
+                | M::Waiting
+                | M::DropWaiting { confirm: None, .. }
+                | M::Reclaim {
+                    now: true,
+                    yes: false,
+                    ..
+                }
+                | M::Quarantine(QuarantineCommand::List),
+            ) => Daemon,
+            Self::Maintain(
+                M::DropWaiting { .. }
+                | M::Reclaim { .. }
+                | M::Reconcile { .. }
+                | M::Check { .. }
+                | M::Compact { .. }
+                | M::Rewrite { .. }
+                | M::Quarantine(QuarantineCommand::Delete { .. })
+                | M::ResumeRepair { .. },
+            ) => DaemonOrAlone,
+            Self::Blob(B::List | B::Length { .. } | B::Read { .. }) => Daemon,
+            Self::Blob(B::Create | B::Write { .. } | B::Truncate { .. } | B::Delete { .. }) => {
+                DaemonOrAlone
+            }
+            // 测这台机器上的普通目录：和元数据库没有关系。
+            Self::File(F::SpeedTest { mounted: true, .. }) => Here,
+            Self::File(
+                F::Ls { .. }
+                | F::Stat { .. }
+                | F::Cat { .. }
+                | F::Xattr(A::Get { .. } | A::List { .. })
+                | F::Tag(T::Ls { .. })
+                | F::Rule(R::Ls | R::Show { .. } | R::Apply { dry_run: true, .. }),
+            ) => Daemon,
+            Self::File(
+                F::Mkdir { .. }
+                | F::Put { .. }
+                | F::Rm { .. }
+                | F::Rmdir { .. }
+                | F::Mv { .. }
+                | F::Ln { .. }
+                | F::Chmod { .. }
+                | F::Truncate { .. }
+                | F::Xattr(A::Set { .. } | A::Rm { .. })
+                | F::Tag(T::Set { .. } | T::Rm { .. })
+                | F::SpeedTest { mounted: false, .. }
+                | F::Rule(
+                    R::Set { .. }
+                    | R::Rm { .. }
+                    | R::Attach { .. }
+                    | R::Apply { dry_run: false, .. },
+                ),
+            ) => DaemonOrAlone,
         }
     }
 }
+
+pub type Failure = String;

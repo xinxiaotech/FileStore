@@ -36,15 +36,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use filestore_core::data::DataLayer;
-use filestore_core::locations::{self, LiveLocations, LossDigest};
+use filestore_core::data::{DataError, DataLayer};
+use filestore_core::keys::KeyError;
+use filestore_core::locations::{self, ControlError, LiveLocations, LossDigest};
 use filestore_core::meta::Meta;
-use filestore_core::naming::path::parent_of;
+use filestore_core::naming::path::{PathError, parent_of};
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
-use filestore_core::storage::Config;
 use filestore_core::storage::external::Registry;
+use filestore_core::storage::{Config, StorageError};
+use filestore_core::util::caught;
 
 use http::{Request, Response};
 
@@ -111,7 +113,14 @@ impl Drop for Server {
 
 pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
     let handler = svc.clone();
-    let server = spawn(addr, Arc::new(move |req| handle(&handler, req)))?;
+    let events = svc.events.clone();
+    let server = spawn(
+        addr,
+        Arc::new(move |req| handle(&handler, req)),
+        Arc::new(move |line| {
+            events.push_crash(line);
+        }),
+    )?;
     let _ = svc.listen.set(server.addr.to_string());
     Ok(server)
 }
@@ -131,17 +140,6 @@ pub struct CreateRequest {
 /// 创建文件系统的回调。
 pub type CreateFn = Arc<dyn Fn(CreateRequest) -> Result<(), String> + Send + Sync>;
 
-/// 所有者写成 `UID` 或 `UID:GID`（只写 UID 时 GID 同它）。
-fn parse_owner(s: &str) -> Option<(u32, u32)> {
-    match s.split_once(':') {
-        Some((u, g)) => Some((u.trim().parse().ok()?, g.trim().parse().ok()?)),
-        None => {
-            let u = s.trim().parse().ok()?;
-            Some((u, u))
-        }
-    }
-}
-
 /// 监听地址是不是本机：只有本机的页面才允许改元数据库的路径。
 fn listen_is_loopback(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
@@ -160,10 +158,9 @@ pub fn serve_setup(addr: &str, db_path: String, create: CreateFn) -> std::io::Re
     spawn(
         addr,
         Arc::new(move |req| handle_setup(&create, &db_path, can_choose, req)),
+        Arc::new(|_| {}),
     )
 }
-
-pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
 
 fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request) -> Response {
     if let Some(r) = guard(&req) {
@@ -175,7 +172,10 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
             200,
             json::object(&[
                 ("needed", "true".into()),
-                ("default_tile_size", DEFAULT_TILE_SIZE.to_string()),
+                (
+                    "default_tile_size",
+                    filestore_core::meta::DEFAULT_TILE_SIZE.to_string(),
+                ),
                 ("db_path", json::string(db_path)),
                 ("can_choose_path", can_choose.to_string()),
             ]),
@@ -199,11 +199,9 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
                 .filter(|n| !n.is_empty());
             let owner = match param(&req, "owner").ok().map(str::trim) {
                 None | Some("") => None,
-                Some(o) => match parse_owner(o) {
-                    Some(o) => Some(o),
-                    None => {
-                        return Response::error(400, "所有者要写成 UID 或 UID:GID，都是数字");
-                    }
+                Some(o) => match filestore_core::naming::parse_owner(o) {
+                    Ok(o) => Some(o),
+                    Err(e) => return Response::error(400, &e),
                 },
             };
             match create(CreateRequest {
@@ -220,9 +218,11 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
     }
 }
 
+/// 处理一个请求时崩溃了，只这个请求失败：回答 500（响应还没开始发时），并用 `crashed` 告诉用户。
 fn spawn(
     addr: &str,
     handler: Arc<dyn Fn(Request) -> Response + Send + Sync>,
+    crashed: Arc<dyn Fn(String) + Send + Sync>,
 ) -> std::io::Result<Server> {
     let listener = TcpListener::bind(addr)?;
     let addr = listener.local_addr()?;
@@ -239,13 +239,21 @@ fn spawn(
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false).ok();
-                    let handler = handler.clone();
+                    let (handler, crashed) = (handler.clone(), crashed.clone());
                     std::thread::spawn(move || {
+                        let crashed = |why| {
+                            let line = format!("处理网页请求时遇到程序错误：{why}");
+                            crashed(line.clone());
+                            Response::error(500, &line)
+                        };
                         let resp = match http::read_request(&stream) {
-                            Ok(req) => handler(req),
+                            Ok(req) => caught(|| handler(req)).unwrap_or_else(crashed),
                             Err(code) => Response::error(code, "bad request"),
                         };
-                        http::write_response(&stream, resp);
+                        // 发到一半崩溃的，连接就这样断开，对方收到的比说好的短。
+                        if let Err(why) = caught(|| http::write_response(&stream, resp)) {
+                            crashed(why);
+                        }
                         // 请求体没读完就关连接，系统会发 RST，客户端可能读不到响应：
                         // 先关写端，再把对方还在发的内容有限地读掉。
                         let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -278,7 +286,6 @@ fn is_local_host(h: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Host 和 Origin 检查，拒绝时返回响应。
 /// 是否设置了登录（环境变量 `FILESTORE_AUTH=用户名:密码`）。
 pub(crate) fn auth_configured() -> bool {
     std::env::var("FILESTORE_AUTH").is_ok_and(|v| !v.is_empty())
@@ -320,6 +327,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 登录，没有设置登录时是 Host 和 Origin 的检查；拒绝时返回响应。
 fn guard(req: &Request) -> Option<Response> {
     if auth_configured() {
         // 有登录保护时，没有通过认证的请求一律拒绝；通过的可以从任何地址访问，
@@ -334,16 +342,15 @@ fn guard(req: &Request) -> Option<Response> {
         ));
         return Some(r);
     }
-    if svc_is_loopback_required() {
-        match req.headers.get("host") {
-            Some(h) if is_local_host(h) => {}
-            _ => return Some(Response::error(403, "host not allowed")),
-        }
-        if let Some(o) = req.headers.get("origin") {
-            let host = o.split("://").nth(1).unwrap_or("");
-            if !is_local_host(host) {
-                return Some(Response::error(403, "origin not allowed"));
-            }
+    // 没有登录时只接受用本机的地址打开的页面，免得别的网页借浏览器发请求。
+    match req.headers.get("host") {
+        Some(h) if is_local_host(h) => {}
+        _ => return Some(Response::error(403, "host not allowed")),
+    }
+    if let Some(o) = req.headers.get("origin") {
+        let host = o.split("://").nth(1).unwrap_or("");
+        if !is_local_host(host) {
+            return Some(Response::error(403, "origin not allowed"));
         }
     }
     None
@@ -390,36 +397,83 @@ fn handle(svc: &Services, mut req: Request) -> Response {
     }
 }
 
-/// Host 校验始终开启（监听在非本机地址时用户也是用自己的地址访问，这时放开）。
-fn svc_is_loopback_required() -> bool {
-    std::env::var("FILESTORE_WEB_ANY_HOST").is_err()
-}
-
 type R = Result<Response, (u16, String)>;
 
 fn bad(msg: impl ToString) -> (u16, String) {
     (400, msg.to_string())
 }
 
-fn fs_err<E: ToString + 'static>(e: E) -> (u16, String) {
-    let m = e.to_string();
-    // 命名层的错误按种类回答；别的错误只有说明，按说明里的字眼猜。
-    if let Some(fe) = (&e as &dyn std::any::Any).downcast_ref::<FsError>() {
-        match fe {
-            FsError::Rejected(_) | FsError::Invalid | FsError::NameTooLong => return (400, m),
-            FsError::NoSuch(_) | FsError::NotFound => return (404, m),
-            FsError::Exists | FsError::NotEmpty => return (409, m),
-            _ => {}
+/// 没有做成的原因属于哪一种，决定回答哪个状态码：1. 给的东西不对 400，没有它 404；2. 现在的状态不允许
+/// 409；3. 读写不了存储位置 503，没有空间 507；4. 别的（元数据库出错、内容坏了）500。
+trait Status: ToString {
+    fn status(&self) -> u16;
+}
+
+impl Status for DataError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Invalid(_) => 400,
+            Self::BlobNotFound => 404,
+            Self::NotNow(_) => 409,
+            Self::BufferFull
+            | Self::MinCopiesNotMet { no_space: true, .. }
+            | Self::Storage(StorageError::NoSpace) => 507,
+            Self::ObjectUnavailable(_)
+            | Self::Storage(_)
+            | Self::NoLocation
+            | Self::MinCopiesNotMet { .. }
+            | Self::Quarantined(_) => 503,
+            Self::Corrupt(_) | Self::Undecodable(..) | Self::RegistrationLost | Self::Meta(_) => {
+                500
+            }
         }
     }
-    let code = if m.contains("不存在") {
-        404
-    } else if m.contains("已存在") || m.contains("非空") {
-        409
-    } else {
-        400
-    };
-    (code, m)
+}
+
+impl Status for FsError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Rejected(_) | Self::Invalid | Self::NameTooLong | Self::NotDir | Self::IsDir => {
+                400
+            }
+            Self::Access | Self::Perm => 403,
+            Self::NoSuch(_) | Self::NotFound | Self::NoAttr => 404,
+            Self::Exists | Self::NotEmpty => 409,
+            Self::Data(e) => e.status(),
+            Self::Meta(_) => 500,
+        }
+    }
+}
+
+impl Status for PathError {
+    fn status(&self) -> u16 {
+        self.why.status()
+    }
+}
+
+impl Status for ControlError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Invalid(_) => 400,
+            Self::NoSuch(_) => 404,
+            Self::StillNamed(_) | Self::NotNow(_) => 409,
+            Self::Data(e) => e.status(),
+        }
+    }
+}
+
+impl Status for KeyError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::NoMaster(_) | Self::Other(_) => 409,
+            Self::Control(e) => e.status(),
+            Self::Damaged(_) => 500,
+        }
+    }
+}
+
+fn fs_err(e: impl Status) -> (u16, String) {
+    (e.status(), e.to_string())
 }
 
 fn param<'a>(req: &'a Request, name: &str) -> Result<&'a str, (u16, String)> {
@@ -521,7 +575,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
         "/api/location/desired" => {
             need_post(req)?;
-            let desired = locations::parse_settable_desired(param(req, "desired")?).map_err(bad)?;
+            let desired =
+                locations::parse_settable_desired(param(req, "desired")?).map_err(fs_err)?;
             let name = param(req, "name")?;
             // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
             let no_fallback = flag(req, "no_fallback")?;
@@ -539,8 +594,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/location/cancel-drain" => {
             need_post(req)?;
-            let back = locations::cancel_drain(&svc.meta, param(req, "name")?)
-                .map_err(|e| (409, e.to_string()))?;
+            let back = locations::cancel_drain(&svc.meta, param(req, "name")?).map_err(fs_err)?;
             svc.live.invalidate();
             Ok(Response::json(
                 200,
@@ -593,6 +647,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                         ("path", path.as_deref().map_or("null".into(), json::string)),
                     ]),
                 )),
+                Err(locations::OnlineError::Control(e)) => Err(fs_err(e)),
                 Err(e) => Err((409, e.to_string())),
             }
         }
@@ -611,9 +666,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
             let name = param(req, "name")?;
-            let records = locations::list(&svc.meta).map_err(fs_err)?;
-            let id = records.into_iter().find(|r| r.name == name).map(|r| r.id);
-            let id = id.ok_or_else(|| bad(format!("没有名为 {name} 的存储位置")))?;
+            let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
             // 下线、移除之前要现数的，宁可等：`fresh=1`。
             let survey = counts::survey(svc, flag(req, "fresh")?).ok_or_else(uncounted)?;
             let o = survey.value.locations.get(&id).cloned().unwrap_or_default();
@@ -645,11 +698,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/location/remove" => {
             need_post(req)?;
             let name = param(req, "name")?;
-            let id = locations::list(&svc.meta)
-                .map_err(fs_err)?
-                .into_iter()
-                .find(|r| r.name == name)
-                .map(|r| r.id);
+            let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
             // 强制移除必须带上 confirm，照抄用户看过的那次预览给的：会读不到的数据和那时不一样就拒绝。
             // 不带就不移除，不能让人没看过就丢数据。
             let force = flag(req, "force")?;
@@ -669,10 +718,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 &svc.layer.location_view(),
                 confirmed,
             )
-            .map_err(|e| (409, e.to_string()))?;
-            if let Some(id) = id {
-                svc.live.detach(&svc.layer, id);
-            }
+            .map_err(fs_err)?;
+            svc.live.detach(&svc.layer, id);
             Ok(Response::json(
                 200,
                 json::object(&[
@@ -736,12 +783,12 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 };
                 compression::set(&svc.meta, on).map_err(fs_err)?;
             }
-            let (on, own) = compression::get(&svc.meta).map_err(fs_err)?;
+            let now = compression::get(&svc.meta).map_err(fs_err)?;
             Ok(Response::json(
                 200,
                 json::object(&[
-                    ("on", on.to_string()),
-                    ("set", own.to_string()),
+                    ("on", now.value.to_string()),
+                    ("set", (!now.builtin).to_string()),
                     ("builtin", compression::BUILTIN.to_string()),
                 ]),
             ))
@@ -937,12 +984,10 @@ fn ok() -> Response {
     Response::json(200, "{\"ok\":true}".into())
 }
 
-fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(), String> {
+fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(), FsError> {
     let mut after: Option<String> = None;
     loop {
-        let page = fs
-            .readdir(ctx, ino, after.as_deref(), 1000)
-            .map_err(|e| e.to_string())?;
+        let page = fs.readdir(ctx, ino, after.as_deref(), 1000)?;
         if page.is_empty() {
             break;
         }
@@ -953,7 +998,7 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
             if e.kind == Kind::Dir {
                 remove_tree(fs, ctx, ino, &e.name, e.ino)?;
             } else {
-                fs.unlink(ctx, ino, &e.name).map_err(|e| e.to_string())?;
+                fs.unlink(ctx, ino, &e.name)?;
             }
         }
         // 删掉的条目已不在目录里，从头再读。
@@ -962,38 +1007,17 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
             break;
         }
     }
-    fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
-}
-
-/// 每个文件都要这么多份持久副本：没有绑定另设预期位置，条目写的都是数。
-fn copies_wanted(svc: &Services) -> Option<usize> {
-    use filestore_core::placement::Count;
-    let config = filestore_core::policy_store::config(&svc.meta).ok()?;
-    if config
-        .bindings
-        .iter()
-        .any(|b| b.parts.expected_placement.is_some())
-    {
-        return None;
-    }
-    let policy = config.fs_level_policy().ok()?;
-    policy
-        .expected_placement
-        .iter()
-        .map(|c| match c.count {
-            Count::N(n) => Some(n),
-            Count::All => None,
-        })
-        .sum()
+    fs.rmdir(ctx, dir, name)
 }
 
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let (missing, key_problem) = encryption_api::missing(svc);
     let survey = counts::survey(svc, false);
-    let (cache_only, protected) = survey.as_ref().map_or(((0, 0), (0, 0)), |s| {
-        (s.value.cache_only, s.value.protected_cache)
-    });
+    // 数不出来的是 null，不当成零。
+    let counted = |of: &dyn Fn(&filestore_core::data::Survey) -> u64| {
+        json::opt_u64(survey.as_ref().map(|s| of(&s.value)))
+    };
     let (total, free) = svc.layer.capacity();
     let locs = svc.live.locations();
     let online = locs
@@ -1004,27 +1028,28 @@ fn status(svc: &Services) -> Response {
         200,
         json::object(&[
             ("dirty_bytes", svc.layer.dirty_bytes().to_string()),
-            // 下面四个数是什么时候的（毫秒）：副本很多时不是每次都现数。
+            // 下面几个数是什么时候的（毫秒）：副本很多时不是每次都现数。
             (
                 "counted_at",
                 json::opt_u64(survey.as_ref().map(|s| s.at_ms)),
             ),
-            ("cache_only_object_count", cache_only.0.to_string()),
-            ("cache_only_bytes", cache_only.1.to_string()),
-            // 持久副本不到要求的份数的 object；各文件要的份数不一样时没有一个数可说，是 null。
             (
-                "short",
-                match (survey.as_ref(), copies_wanted(svc)) {
-                    (Some(s), Some(copies)) => json::object(&[
-                        ("copies", copies.to_string()),
-                        ("object_count", s.value.short_of(copies).to_string()),
-                    ]),
-                    _ => "null".into(),
-                },
+                "cache_only_object_count",
+                counted(&|s| s.cache_only.0 as u64),
+            ),
+            ("cache_only_bytes", counted(&|s| s.cache_only.1)),
+            // 副本不足的 object，和其中按现在的存储位置（都在线、可写）也补不齐的。
+            ("short_object_count", counted(&|s| s.short_count().0 as u64)),
+            (
+                "unfillable_object_count",
+                counted(&|s| s.short_count().1 as u64),
             ),
             // 靠缓存副本才达到保底份数的 object（只有缓存副本的也在其中）。
-            ("protected_cache_object_count", protected.0.to_string()),
-            ("protected_cache_bytes", protected.1.to_string()),
+            (
+                "protected_cache_object_count",
+                counted(&|s| s.protected_cache.0 as u64),
+            ),
+            ("protected_cache_bytes", counted(&|s| s.protected_cache.1)),
             ("location_count", locs.len().to_string()),
             ("online_location_count", online.to_string()),
             ("capacity_total", total.to_string()),
@@ -1062,8 +1087,6 @@ fn status(svc: &Services) -> Response {
                     .is_none_or(|l| listen_is_loopback(l))
                     .to_string(),
             ),
-            // 没有登录时也接受用别的地址打开的请求（FILESTORE_WEB_ANY_HOST）。
-            ("any_host", (!svc_is_loopback_required()).to_string()),
             (
                 // 只数挂着的：被外部卸载的留在列表里，但不算。
                 "mount_count",
@@ -1390,7 +1413,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 last_error
                     .as_ref()
                     .map(|e| e.message.clone())
-                    .or(problem)
+                    .or(problem.map(|p| p.text))
                     .map_or("null".into(), |e| json::string(&e)),
             ),
             (
@@ -1404,4 +1427,59 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
         ]));
     }
     Ok(json::array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 状态码看种类，不看说明里的字：元数据库出错不是用户写错了，也不是没有这个东西。
+    #[test]
+    fn the_status_code_follows_the_kind_of_error() {
+        let meta = || DataError::Meta("no such table：不存在".into());
+        assert_eq!(meta().status(), 500);
+        assert_eq!(FsError::Data(meta()).status(), 500);
+        assert_eq!(KeyError::from(meta()).status(), 500);
+        assert_eq!(ControlError::from(meta()).status(), 500);
+        let path = PathError {
+            path: "/已存在".into(),
+            why: FsError::NotFound,
+        };
+        assert_eq!(fs_err(path), (404, "/已存在：不存在".into()));
+        assert_eq!(FsError::Data(DataError::BufferFull).status(), 507);
+        let storage = |e| DataError::Storage(e).status();
+        assert_eq!(storage(StorageError::NoSpace), 507);
+        assert_eq!(storage(StorageError::Unavailable), 503);
+    }
+
+    /// 一个请求崩溃了：它得到 500，用户被告知，之后的请求照常。
+    #[test]
+    fn a_request_that_panics_is_answered_reported_and_does_not_stop_the_server() {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let log = said.clone();
+        let server = spawn(
+            "127.0.0.1:0",
+            Arc::new(|req| {
+                assert!(req.path != "/bad", "测试");
+                Response::json(200, "{}".into())
+            }),
+            Arc::new(move |line| log.lock().unwrap().push(line)),
+        )
+        .unwrap();
+        let get = |path: &str| {
+            let mut c = std::net::TcpStream::connect(server.addr).unwrap();
+            write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            c.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let bad = get("/bad");
+        assert!(
+            bad.starts_with("HTTP/1.1 500") && bad.contains("程序错误：测试"),
+            "{bad}"
+        );
+        assert!(get("/ok").starts_with("HTTP/1.1 200"));
+        assert_eq!(*said.lock().unwrap(), ["处理网页请求时遇到程序错误：测试"]);
+    }
 }

@@ -121,18 +121,14 @@ pub(crate) fn open_with(
         locations::attach_all(&meta, drivers.as_ref()).map_err(|e| e.to_string())?
     };
     if matches!(need, Need::Data | Need::Daemon) {
-        if let Some((name, _)) = attached
-            .problems
-            .iter()
-            .find(|(_, r)| r.contains(filestore_core::storage::BUSY))
-        {
+        if let Some((name, _)) = attached.problems.iter().find(|(_, p)| p.busy) {
             return Err(format!(
                 "存储位置 {name} 正被另一个 filestore 实例使用（可能是运行中的 serve 或 mount）。\n\
                  请通过它的网页界面或 WebDAV 操作，或先停止它；只查看目录和属性的命令不受影响。"
             ));
         }
-        for (name, reason) in attached.problems.iter().filter(|_| need == Need::Data) {
-            eprintln!("警告：存储位置 {name} 没有接入：{reason}");
+        for (name, p) in attached.problems.iter().filter(|_| need == Need::Data) {
+            eprintln!("警告：存储位置 {name} 没有接入：{}", p.text);
         }
     }
     let live = Arc::new(locations::LiveLocations::new(meta.clone(), &attached));
@@ -167,7 +163,6 @@ pub(crate) fn write_locations(
 ) -> Result<(), Failure> {
     use filestore_core::placement::{Locations, ObservedState};
     use filestore_core::reserve::{resolve, size_text};
-    use filestore_core::storage::BUSY;
     let w = |out: &mut dyn std::io::Write, line: String| {
         writeln!(out, "{line}").map_err(|e| e.to_string())
     };
@@ -223,7 +218,7 @@ pub(crate) fn write_locations(
             "正在确认是不是离线了"
         } else if l.observed == ObservedState::Online {
             "在线"
-        } else if !daemon && live.problem_of(l.id).is_some_and(|p| p.contains(BUSY)) {
+        } else if !daemon && live.problem_of(l.id).is_some_and(|p| p.busy) {
             "正被另一个实例使用，这里看不到它的状态"
         } else if waiting.is_some_and(|w| !w.attached) {
             "离线（没有接入）"
@@ -233,7 +228,7 @@ pub(crate) fn write_locations(
         let error = h
             .and_then(|h| h.last_error())
             .map(|e| e.message)
-            .or_else(|| live.problem_of(l.id))
+            .or_else(|| live.problem_of(l.id).map(|p| p.text))
             .map(|e| format!("  最近错误：{e}"))
             .unwrap_or_default();
         w(

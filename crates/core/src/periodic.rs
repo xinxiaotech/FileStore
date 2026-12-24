@@ -7,14 +7,13 @@
 
 use std::fmt;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use crate::data::DataError;
 use crate::meta::Meta;
 pub use crate::reserve::ReserveLayer as Layer;
 use crate::storage::LocationId;
-
-const DAY_MS: u64 = 24 * 3600 * 1000;
+use crate::util::{DAY_MS, HOUR_MS, parse_span};
 
 /// 内置默认：30 天（初值，推测，没有实测）。
 pub const BUILTIN: CheckEvery = CheckEvery::Every(30 * DAY_MS);
@@ -64,15 +63,7 @@ impl CheckEvery {
             return Ok(CheckEvery::Off);
         }
         let bad = || format!("看不懂的周期：{s}（例如 30d、36h，或者 off 表示不定期检查）");
-        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (num, unit) = s.split_at(split);
-        let n: u64 = num.parse().map_err(|_| bad())?;
-        let unit_ms = match unit.trim().to_ascii_lowercase().as_str() {
-            "" | "d" | "天" => DAY_MS,
-            "h" | "小时" => 3600 * 1000,
-            _ => return Err(bad()),
-        };
-        let ms = n.checked_mul(unit_ms).ok_or_else(bad)?;
+        let ms = parse_span(s, DAY_MS).ok_or_else(bad)?;
         if ms < MIN_MS {
             return Err("周期至少 1 天（两轮定期检查之间本来就至少隔一天）".into());
         }
@@ -84,7 +75,7 @@ impl CheckEvery {
         match self {
             CheckEvery::Off => "不定期检查".into(),
             CheckEvery::Every(ms) if ms % DAY_MS == 0 => format!("每 {} 天", ms / DAY_MS),
-            CheckEvery::Every(ms) => format!("每 {} 小时", ms.div_ceil(3600 * 1000)),
+            CheckEvery::Every(ms) => format!("每 {} 小时", ms.div_ceil(HOUR_MS)),
         }
     }
 }
@@ -122,30 +113,12 @@ pub fn resolve(own: Option<CheckEvery>, global: Option<CheckEvery>) -> (CheckEve
 
 /// 文件系统级的周期；没有设置时 `None`（用内置默认）。
 pub fn global(meta: &Meta) -> Result<Option<CheckEvery>, DataError> {
-    meta.with(|c| {
-        let v: Option<String> = c
-            .query_row(
-                "SELECT value FROM param WHERE key=?1",
-                params![PARAM_KEY],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(decode(v))
-    })
+    Ok(decode(meta.get_param(PARAM_KEY)?))
 }
 
 /// 设置文件系统级的周期；`None` 改回内置默认。
 pub fn set_global(meta: &Meta, value: Option<CheckEvery>) -> Result<(), DataError> {
-    meta.with(|c| {
-        match value {
-            Some(v) => c.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![PARAM_KEY, v.to_string()],
-            )?,
-            None => c.execute("DELETE FROM param WHERE key=?1", params![PARAM_KEY])?,
-        };
-        Ok(())
-    })
+    meta.put_param(PARAM_KEY, value.map(|v| v.to_string()).as_deref())
 }
 
 /// 一个存储位置（`?1`）上到期的算数的副本（最后核对时间不晚于 `?2`，或者从来没核对过）：
@@ -189,8 +162,7 @@ pub fn due_at(
 /// 每个存储位置生效的周期。
 pub fn effective(meta: &Meta) -> Result<Vec<(LocationId, CheckEvery)>, DataError> {
     let global = global(meta)?;
-    Ok(crate::locations::list(meta)
-        .map_err(|e| DataError::Meta(e.0))?
+    Ok(crate::locations::list(meta)?
         .into_iter()
         .map(|r| (r.id, resolve(r.check_every, global).0))
         .collect())
