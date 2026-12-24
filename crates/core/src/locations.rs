@@ -2272,7 +2272,7 @@ mod tests {
         meta.with(|c| {
             c.execute(
                 "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes)
-                 VALUES(?1, 4, 4, 0, 'none', 4)",
+                 VALUES(?1, 4, 4, zeroblob(32), 'none', 4)",
                 params![[object; 16].as_slice()],
             )?;
             for (loc, quarantined) in replicas {

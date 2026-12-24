@@ -12,7 +12,7 @@ use rusqlite::{OptionalExtension, params};
 use super::copies::CopyError;
 use super::repair::Found;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, replicas_of};
+use super::{Checksum, DataError, DataLayer, is_intact, replicas_of};
 use crate::keys::KeyId;
 use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -40,7 +40,7 @@ impl Refound {
 ///
 /// 恢复保护期间（`stale`）副本表是旧的，找得更宽：有一份副本丢失的（多半是搬走了），和没有一份当下
 /// 通过的（哪怕有接入不上的）都找。
-fn wanted(found: &[Found], stale: bool) -> Vec<(ObjectId, u64, u32)> {
+fn wanted(found: &[Found], stale: bool) -> Vec<(ObjectId, u64, Checksum)> {
     let mut settled: BTreeSet<ObjectId> = BTreeSet::new();
     let mut missing: BTreeSet<ObjectId> = BTreeSet::new();
     for f in found {
@@ -143,7 +143,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> Result<Option<KeyId>, StorageError> {
         let plain = self
             .plain_is_possible(object, loc)
@@ -188,7 +188,7 @@ impl DataLayer {
         loc: LocationId,
         data_key: KeyId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> Result<bool, DataError> {
         let key = params![object.0.as_slice(), loc.0.as_slice()];
         let file = params![object.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()];

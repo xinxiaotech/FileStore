@@ -368,7 +368,7 @@ fn remembering_equal_objects_changes_nothing() {
                     of.set(crate::data::BlobId(blob), policies[1].clone());
                 }
                 c.execute(
-                    "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, 0, 'none', ?2)",
+                    "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, zeroblob(32), 'none', ?2)",
                     params![object, *size as i64],
                 )?;
                 c.execute(
@@ -548,7 +548,7 @@ fn rounds_of_eviction_with_a_long_backlog_are_cheap() {
                          VALUES(?1, 0, 0, 0, 0, 0, 0, 0, 1, ?2)",
                     )?
                     .execute(params![n + 100, blob])?;
-                    tx.prepare_cached("INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, 1000, 1000, 0, 'none', 1000)")?
+                    tx.prepare_cached("INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, 1000, 1000, zeroblob(32), 'none', 1000)")?
                         .execute(params![object])?;
                     tx.prepare_cached("INSERT INTO slice VALUES(?1, 0, 0, 1000, ?2, 0, ?3)")?
                         .execute(params![blob, object, n])?;
@@ -640,7 +640,7 @@ fn measure(n: usize, equal: bool) {
         for o in 0..OBJECTS {
             let (object, blob) = (id(2, o), id(1, o % FILES));
             tx.prepare_cached(
-                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, 0, 'none', ?2)",
+                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, zeroblob(32), 'none', ?2)",
             )?
             .execute(params![object, 1000 + o % 977])?;
             tx.prepare_cached("INSERT INTO slice VALUES(?1, 0, 0, 1000, ?2, 0, ?3)")?

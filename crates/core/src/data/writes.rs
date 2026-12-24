@@ -557,7 +557,7 @@ mod tests {
         meta.with(|c| {
             c.execute(
                 "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes)
-                 VALUES(?1, 3, 3, 0, 'none', 3)",
+                 VALUES(?1, 3, 3, zeroblob(32), 'none', 3)",
                 params![object.0.as_slice()],
             )?;
             for n in 1..=5 {

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本，记在 `user_version` 里。改了表结构、或者里面存的内容的写法就加一，从不减小。
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// 能升级上来的最早的版本；更早的拒绝打开。第一个 release 之前没有要保留的元数据库，它总和
 /// [`SCHEMA_VERSION`] 一样：改表只改 [`SCHEMA`]，不写升级步骤。第一个 release 之后它停在那时的版本，每次
@@ -51,7 +51,7 @@ CREATE TABLE object(
     object_id BLOB PRIMARY KEY,
     size INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
-    checksum INTEGER NOT NULL,
+    checksum BLOB NOT NULL,
     codec TEXT NOT NULL,
     live_bytes INTEGER NOT NULL,
     incompressible INTEGER NOT NULL DEFAULT 0,

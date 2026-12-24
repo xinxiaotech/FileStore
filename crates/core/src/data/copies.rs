@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{DataError, DataLayer, is_intact};
+use super::{Checksum, DataError, DataLayer, is_intact};
 use crate::keys::{DataKey, KeyId, key_at};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 
@@ -129,7 +129,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         but: KeyId,
-        (size, checksum): (u64, u32),
+        (size, checksum): (u64, Checksum),
     ) -> Result<Option<(Vec<u8>, KeyId)>, StorageError> {
         let keys = self
             .other_keys(loc, but)

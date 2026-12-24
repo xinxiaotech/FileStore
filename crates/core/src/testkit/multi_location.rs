@@ -960,7 +960,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
     m.flush(id).unwrap();
     let (object, locs) = m.replicas().into_iter().next().unwrap();
     let locs: Vec<LocationId> = locs.into_iter().collect();
-    let (size, checksum): (i64, i64) = m
+    let (size, checksum): (i64, crate::data::Checksum) = m
         .meta
         .with(|c| {
             Ok(c.query_row(
@@ -984,7 +984,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
     let _ = m.layer.copy_replica(
         object,
         size as u64,
-        checksum as u32,
+        checksum,
         &sources,
         crate::data::Written::durable(locs[1]),
     );

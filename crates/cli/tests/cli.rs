@@ -1058,7 +1058,7 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
         meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
     };
     sql(
-        "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, 0, 'none', 1)",
+        "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, zeroblob(32), 'none', 1)",
     );
     let out = run(&db, &["location", "remove", "a", "--force"], None);
     let err = String::from_utf8_lossy(&out.stderr);

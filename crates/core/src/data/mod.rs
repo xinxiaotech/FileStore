@@ -7,6 +7,7 @@
 mod backlog;
 mod cache;
 mod check;
+mod checksum;
 mod codec;
 mod compact;
 mod confirm;
@@ -56,6 +57,7 @@ use crate::util::random16;
 
 pub use cache::EvictReport;
 pub use check::{CheckReport, HoldOutcome, LastCheck, PeriodicDue};
+pub(crate) use checksum::Checksum;
 pub use codec::Codec;
 pub use compact::{CompactOutcome, CompactReport};
 use copies::CopyError;
@@ -1411,7 +1413,7 @@ impl DataLayer {
             codec,
             incompressible,
             object_id,
-            checksum: crc32fast::hash(data),
+            checksum: Checksum::of(data),
             min: min.clone(),
             view: view.clone(),
             writes: Arc::new(ObjectWrites::new(object_id)),
@@ -1697,7 +1699,7 @@ impl DataLayer {
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, Vec<u8>>(4)?,
-                        r.get::<_, u32>(5)?,
+                        r.get::<_, Checksum>(5)?,
                         r.get::<_, i64>(6)?,
                         r.get::<_, i64>(7)?,
                         r.get::<_, Codec>(8)?,
@@ -1752,7 +1754,7 @@ codec,
         &self,
         object_id: ObjectId,
         stored_size: u64,
-        checksum: u32,
+        checksum: Checksum,
         mut candidates: Vec<Replica>,
         what_for: ReadFor,
     ) -> Result<Vec<u8>, DataError> {
@@ -1931,7 +1933,7 @@ struct Uploaded {
     codec: Codec,
     incompressible: bool,
     object_id: ObjectId,
-    checksum: u32,
+    checksum: Checksum,
     /// 写入时的保底份数和存储位置视图：看剩下的副本够不够。
     min: MinCopies,
     view: Vec<LocationInfo>,
@@ -2021,7 +2023,7 @@ pub(crate) struct SliceRow {
     object_offset: u64,
     seq: u64,
     object_id: ObjectId,
-    checksum: u32,
+    checksum: Checksum,
     stored_size: u64,
     /// 解开之后的大小。
     size: u64,
@@ -2180,7 +2182,7 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
             r.get::<_, Vec<u8>>(4)?,
-            r.get::<_, u32>(5)?,
+            r.get::<_, Checksum>(5)?,
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
             r.get::<_, Codec>(8)?,
@@ -2234,8 +2236,8 @@ impl DataLayer {
 }
 
 /// 取回的 object 内容是否完好：大小和校验和都对得上。读取、检查、复制共用这一处。
-pub(crate) fn is_intact(data: &[u8], stored_size: u64, checksum: u32) -> bool {
-    data.len() as u64 == stored_size && crc32fast::hash(data) == checksum
+pub(crate) fn is_intact(data: &[u8], stored_size: u64, checksum: Checksum) -> bool {
+    data.len() as u64 == stored_size && Checksum::of(data) == checksum
 }
 
 /// 一次回收的统计。

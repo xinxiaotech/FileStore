@@ -9,7 +9,7 @@ use rusqlite::params;
 use super::compact::tile_shape;
 use super::quarantine::QuarantineReason;
 use super::resolve::resolve;
-use super::{BlobId, Codec, DataError, DataLayer, SliceRow, to16};
+use super::{BlobId, Checksum, Codec, DataError, DataLayer, SliceRow, to16};
 use crate::placement::{
     LocationInfo, MinCopies, ReplicaRequirementClause, by_configuration, plan, plan_avoiding,
     write_targets,
@@ -246,7 +246,7 @@ pub(super) struct ReplicaRow {
 pub(super) struct VisibleObject {
     pub id: ObjectId,
     pub size: u64,
-    pub checksum: u32,
+    pub checksum: Checksum,
 }
 
 impl DataLayer {
@@ -387,7 +387,7 @@ impl DataLayer {
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, u32>(6)?,
+                    r.get::<_, Checksum>(6)?,
                     r.get::<_, i64>(7)?,
                     r.get::<_, i64>(8)?,
                     r.get::<_, Codec>(9)?,

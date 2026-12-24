@@ -230,7 +230,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert_eq!(c, 200, "{tile}");
     assert!(
         tile.contains("\"offset\":4096,\"length\":904")
-            && tile.contains("\"checksum_algo\":\"CRC32\"")
+            && tile.contains("\"checksum_algo\":\"BLAKE3\"")
             && tile.contains("\"location\":\"d1\""),
         "{tile}"
     );

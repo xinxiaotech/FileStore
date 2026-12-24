@@ -61,7 +61,7 @@ export interface ObjectInfo {
   codec: string
   /** 副本完好、却解不开的原因；没有发现过不给。 */
   undecodable?: string
-  /** 校验和算法，如 CRC32。每个 object 各记各的，以后换算法时旧 object 仍按旧的校验。 */
+  /** 校验和的算法，现在都是 BLAKE3。 */
   checksumAlgo: string
   /** 仍被 slice 引用的字节数；小于 size 说明有一部分被遮住了。 */
   liveBytes: number

@@ -10,7 +10,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::copies::CopyError;
-use super::{DataError, DataLayer, Purpose, ReadFor, is_intact, to16, ts};
+use super::{Checksum, DataError, DataLayer, Purpose, ReadFor, is_intact, to16, ts};
 use crate::keys::{KeyId, key_at};
 use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -236,7 +236,7 @@ impl DataLayer {
     /// 重写一份，返回内容的大小。
     fn rewrite_copy(&self, object: ObjectId, loc: LocationId) -> Result<u64, Skip> {
         // 旧的用哪把密钥、内容该是什么样。
-        let found: Option<(KeyId, i64, u32)> = self.meta.with(|c| {
+        let found: Option<(KeyId, i64, Checksum)> = self.meta.with(|c| {
             Ok(c.query_row(
                 "SELECT r.key_id, o.stored_size, o.checksum
                  FROM replica r JOIN object o ON o.object_id = r.object_id

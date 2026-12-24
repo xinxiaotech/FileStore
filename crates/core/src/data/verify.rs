@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::params;
 
-use super::{BlobId, DataError, DataLayer};
+use super::{BlobId, Checksum, DataError, DataLayer};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一份副本在一次核对里的状态。
@@ -126,7 +126,7 @@ struct Target {
     object: ObjectId,
     location: LocationId,
     size: u64,
-    checksum: u32,
+    checksum: Checksum,
 }
 
 struct RunState {

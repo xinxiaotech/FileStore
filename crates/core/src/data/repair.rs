@@ -23,7 +23,7 @@ use rusqlite::params;
 
 use super::quarantine::QuarantineReason;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, replica_locations, to16, ts};
+use super::{Checksum, DataError, DataLayer, replica_locations, to16, ts};
 use crate::storage::{LocationId, ObjectId};
 
 /// `repair_held` 里照常修复之后没能修复、用户已确认丢失的副本的标记（放在 reason 列）。
@@ -68,7 +68,7 @@ pub(super) struct Found {
     pub object: ObjectId,
     pub loc: LocationId,
     pub size: u64,
-    pub checksum: u32,
+    pub checksum: Checksum,
     /// 无误、丢失、损坏、接入不上之一。
     pub result: ReplicaCheck,
     /// 接入不上的：只是这一份读不出来，不是整个存储位置读不到。
@@ -331,7 +331,7 @@ impl DataLayer {
         object: ObjectId,
         bad: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> Result<Option<LocationId>, DataError> {
         let mut replicas = self.meta.with(|c| replica_locations(c, object))?;
         replicas.retain(|r| r.loc != bad);
@@ -463,7 +463,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ResumeReport, DataError> {
         let _one_at_a_time = self.repair_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let held: Vec<(ObjectId, u64, u32, u64)> = self.meta.with(|c| {
+        let held: Vec<(ObjectId, u64, Checksum, u64)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT h.object_id, o.stored_size, o.checksum, h.found_at
                  FROM repair_held h
@@ -476,14 +476,14 @@ impl DataLayer {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, Checksum>(2)?,
                     r.get::<_, i64>(3)?,
                 ))
             })?;
             let mut v = Vec::new();
             for row in rows {
                 let (o, size, sum, at) = row?;
-                v.push((ObjectId(to16(o)?), size as u64, sum as u32, at as u64));
+                v.push((ObjectId(to16(o)?), size as u64, sum, at as u64));
             }
             Ok(v)
         })?;

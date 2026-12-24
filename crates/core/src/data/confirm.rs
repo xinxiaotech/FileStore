@@ -21,7 +21,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use super::cache::ObjectInfo;
 use super::copies::CopyError;
 use super::verify::ReplicaCheck;
-use super::{BlobId, DataError, DataLayer, ObjectReplicas, is_intact, replicas_judged, ts};
+use super::{
+    BlobId, Checksum, DataError, DataLayer, ObjectReplicas, is_intact, replicas_judged, ts,
+};
 use crate::clock::Timestamp;
 use crate::confirm_window::Recent;
 use crate::keys::KeyId;
@@ -82,7 +84,7 @@ pub(super) struct Confirming {
     /// 它属于哪个 blob：策略按它问。
     pub blob: BlobId,
     pub size: u64,
-    pub checksum: u32,
+    pub checksum: Checksum,
     /// 开始处理它时的策略。
     pub policy: Rc<Policy>,
     /// 从什么时候开始处理：之后读过的都算确认过，确认有效期是 0 也一样，不重复读。
@@ -315,7 +317,7 @@ impl DataLayer {
         let file = params![object.0.as_slice(), loc.0.as_slice(), key.0.as_slice()];
         let (known, trusted, unread, taken) = self.meta.with(|c| {
             // 没有 slice 用它的，就是不用了。
-            let known: Option<(i64, u32)> = c
+            let known: Option<(i64, Checksum)> = c
                 .prepare_cached(
                     "SELECT stored_size, checksum FROM object o WHERE object_id=?1
                        AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id=o.object_id)",

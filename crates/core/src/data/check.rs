@@ -9,7 +9,7 @@ use super::copies::CopyError;
 use super::repair::{Found, Scope};
 use super::undecodable::{Decoded, Undecodable};
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, to16, ts};
+use super::{Checksum, DataError, DataLayer, is_intact, to16, ts};
 use crate::keys::KeyId;
 use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -19,7 +19,7 @@ use rusqlite::params;
 const FLUSH_EVERY: usize = 16;
 
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
-type Row = (ObjectId, LocationId, u64, u32, bool);
+type Row = (ObjectId, LocationId, u64, Checksum, bool);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckReport {
@@ -168,7 +168,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> ReplicaCheck {
         self.try_replica(object, loc, size, checksum).0
     }
@@ -180,7 +180,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> (ReplicaCheck, bool) {
         self.read_replica(object, loc, size, checksum, &mut |_| {})
     }
@@ -192,7 +192,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
         decoded: &mut Decoded,
     ) -> ReplicaCheck {
         let mut decode = |stored| decoded.check(self, object, stored);
@@ -205,7 +205,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
         intact: &mut dyn FnMut(Vec<u8>),
     ) -> (ReplicaCheck, bool) {
         if self.store(loc).is_none() {
@@ -245,7 +245,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> Result<Vec<u8>, CopyError> {
         let db = |e: DataError| CopyError::Storage(StorageError::ProcessLimit(e.to_string()));
         let mut last = None;
@@ -467,16 +467,13 @@ impl DataLayer {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
                         r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
+                        r.get::<_, Checksum>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                     ))
                 })?;
                 for row in found {
                     let (o, size, sum, at) = row?;
-                    rows.push((
-                        at,
-                        (ObjectId(to16(o)?), loc, size as u64, sum as u32, false),
-                    ));
+                    rows.push((at, (ObjectId(to16(o)?), loc, size as u64, sum, false)));
                 }
                 Ok(())
             })?;
@@ -591,7 +588,7 @@ impl DataLayer {
         const SELECT: &str = "SELECT r.object_id, r.location_id, o.stored_size, o.checksum,
                                      r.quarantined_at IS NOT NULL
                               FROM replica r JOIN object o ON o.object_id = r.object_id";
-        type Raw = (Vec<u8>, Vec<u8>, i64, i64, bool);
+        type Raw = (Vec<u8>, Vec<u8>, i64, Checksum, bool);
         let raw = |r: &rusqlite::Row| -> rusqlite::Result<Raw> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         };
@@ -622,7 +619,7 @@ impl DataLayer {
                     ObjectId(to16(o)?),
                     LocationId(to16(l)?),
                     size as u64,
-                    sum as u32,
+                    sum,
                     quarantined,
                 ));
             }

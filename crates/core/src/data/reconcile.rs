@@ -23,7 +23,7 @@ use super::cache::ObjectInfo;
 use super::confirm::{Confirmed, Confirming, Sure, still_sure};
 use super::forecast::Fate;
 use super::writes::Written;
-use super::{BlobId, DataError, DataLayer, is_intact, replicas_of, to16, ts};
+use super::{BlobId, Checksum, DataError, DataLayer, is_intact, replicas_of, to16, ts};
 use crate::placement::{LocationInfo, MinCopies, Plan, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
@@ -270,7 +270,7 @@ impl DataLayer {
     pub(crate) fn reconcile_object(&self, object: ObjectId) -> Result<ObjectReport, DataError> {
         let mut report = ObjectReport::default();
         let began = self.clock.now();
-        let info: Option<(Vec<u8>, i64, i64)> = self.meta.with(|c| {
+        let info: Option<(Vec<u8>, i64, Checksum)> = self.meta.with(|c| {
             Ok(c.query_row(
                 "SELECT s.blob_id, o.stored_size, o.checksum FROM object o
                  JOIN slice s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
@@ -284,7 +284,6 @@ impl DataLayer {
             return Ok(report);
         };
         let blob = BlobId(to16(blob)?);
-        let checksum = checksum as u32;
         // 持久要求只看持久副本；缓存副本由有效期管理，不算数也不当多余的删。
         // 被隔离的副本不算数，它所在的存储位置上也不再放这个 object 的新副本。
         let existing = self.meta.with(|c| replicas_of(c, object))?;
@@ -434,7 +433,7 @@ impl DataLayer {
         &self,
         object: ObjectId,
         stored_size: u64,
-        checksum: u32,
+        checksum: Checksum,
         min: &MinCopies,
         view: &[LocationInfo],
         settled: bool,
@@ -486,7 +485,7 @@ impl DataLayer {
         &self,
         object: ObjectId,
         stored_size: u64,
-        checksum: u32,
+        checksum: Checksum,
         sources: &[super::Replica],
         replica: Written,
     ) -> Result<bool, DataError> {
