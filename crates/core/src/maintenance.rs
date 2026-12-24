@@ -86,6 +86,8 @@ pub enum Event {
     /// 新发现的副本完好、却解不开的 object，和所属的 blob；每个只说一次。
     Undecodable(Vec<(Option<crate::data::BlobId>, crate::data::Undecodable)>),
     Failed(String),
+    /// 自动做的任务中途崩溃了。一直崩溃的，每次调和都有一条：由收下的一方限制多久记一次。
+    Crashed(String),
 }
 
 pub struct Maintainer {
@@ -722,7 +724,7 @@ fn auto_worker(
         }
         let what = kind.label(Origin::Auto);
         let Ok(result) = result else {
-            on_event(Event::Failed(format!("{what}：{}", crate::tasks::ABORTED)));
+            on_event(Event::Crashed(format!("{what}：{}", crate::tasks::ABORTED)));
             continue;
         };
         on_event(match result {
@@ -877,7 +879,7 @@ fn periodic_checks(
             Ok(Ok(Report::PeriodicCheck(r))) => Event::PeriodicChecked(r),
             Ok(Ok(_)) => unreachable!("只做定期检查"),
             Ok(Err(e)) => Event::Failed(format!("定期检查：{e}")),
-            Err(e) => Event::Failed(format!("定期检查：{e}")),
+            Err(e) => Event::Crashed(format!("定期检查：{e}")),
         });
     }
 }
@@ -1552,7 +1554,7 @@ mod tests {
             let e = events.lock().unwrap();
             let failed = e
                 .iter()
-                .filter(|e| matches!(e, Event::Failed(m) if m.contains(crate::tasks::ABORTED)))
+                .filter(|e| matches!(e, Event::Crashed(m) if m.contains(crate::tasks::ABORTED)))
                 .count();
             let reclaimed = e
                 .iter()

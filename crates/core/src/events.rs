@@ -74,12 +74,15 @@ impl Events {
     }
 
     /// 程序错误这类可能一直重复的（页面隔几秒取一次数据）：一小时内记过同样的就不再记。
-    pub fn push_crash(&self, text: String) {
+    /// 返回这次记了没有。
+    pub fn push_crash(&self, text: String) -> bool {
         let since = crate::util::now_ms().saturating_sub(crate::util::HOUR_MS);
         let said = |e: &Event| e.at_ms >= since && e.text == text;
-        if !self.list().iter().any(said) {
+        let new = !self.list().iter().any(said);
+        if new {
             self.push(text);
         }
+        new
     }
 
     /// 留着的事件，旧的在前。

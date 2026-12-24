@@ -842,6 +842,13 @@ pub(crate) fn start_daemon(
                     }
                     return;
                 }
+                if let Event::Crashed(m) = &e {
+                    let line = format!("后台任务出错：{m}");
+                    if log.push_crash(line.clone()) {
+                        eprintln!("{line}");
+                    }
+                    return;
+                }
                 let cancelled = |c: bool| if c { "（已取消）" } else { "" };
                 let line = match e {
                     Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),

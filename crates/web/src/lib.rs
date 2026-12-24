@@ -117,7 +117,9 @@ pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
     let server = spawn(
         addr,
         Arc::new(move |req| handle(&handler, req)),
-        Arc::new(move |line| events.push_crash(line)),
+        Arc::new(move |line| {
+            events.push_crash(line);
+        }),
     )?;
     let _ = svc.listen.set(server.addr.to_string());
     Ok(server)
