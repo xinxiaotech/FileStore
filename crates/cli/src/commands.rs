@@ -446,10 +446,17 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         LocationCommand::Remove {
             name,
             force,
+            yes,
             dry_run,
         } => {
-            if dry_run {
-                return preview_first(db, &name, &[LocationChange::Remove], true);
+            if dry_run || (force && !yes) {
+                refuse_removal_while_held(&*open_meta(db, true)?)?;
+                preview_first(db, &name, &[LocationChange::Remove], true)?;
+                println!(
+                    "没有移除 {name}。看过上面这些，确认要移除就运行 {}",
+                    force_remove(&name)
+                );
+                return Ok(());
             }
             let removed = if force {
                 // 会读不到多少总要先说出来，算不出来就不移除。能走到这里说明没有常驻进程。
@@ -705,6 +712,16 @@ fn preview_args(name: &str, changes: &[LocationChange]) -> Vec<String> {
     args.extend(flags);
     args.extend(["--".into(), name.into()]);
     args
+}
+
+/// 恢复保护期间反正移除不了：不列出来问要不要移除。
+pub(crate) fn refuse_removal_while_held(meta: &Meta) -> Result<(), Failure> {
+    filestore_core::recovery::refuse_while_held(meta).map_err(|e| e.to_string())
+}
+
+/// 确认强制移除的命令。
+pub(crate) fn force_remove(name: &str) -> String {
+    format!("location remove {name} --force --yes")
 }
 
 /// 改之前先给出预览。有常驻进程时请它算（存储位置被它占着，只有它看得到空间和在不在线），没有时在
@@ -2478,7 +2495,7 @@ pub(crate) fn drop_waiting_of(
             "文件过了宽限期才真的删：到时候 {location} 还离线，也照删；那时别处已经没有副本的记录了（比如移除了 {location}），就不删，重新算作副本"
         ));
         lines.push(format!(
-            "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force --dry-run 先看会丢失什么"
+            "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force，先看会丢失什么"
         ));
         let mut again = format!("maintain drop-waiting {location}");
         if surplus {

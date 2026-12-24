@@ -337,7 +337,7 @@ pub(crate) fn on_hold(c: &rusqlite::Connection) -> Result<bool, DataError> {
 }
 
 /// 恢复保护期间返回错误，说明为什么不能做。
-pub(crate) fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
+pub fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
     match hold(meta)? {
         Some(_) => Err(DataError::NotNow(HELD.into())),
         None => Ok(()),

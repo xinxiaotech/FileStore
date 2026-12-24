@@ -1351,6 +1351,9 @@ fn commands_coexist_with_a_running_serve() {
     let o = run(&["location", "remove", "disk1"]);
     assert!(!o.status.success());
     assert!(text(&o).contains("serve 或 mount 正在使用"), "{}", text(&o));
+    let o = run(&["location", "remove", "disk1", "--force", "--yes"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("serve 或 mount 正在使用"), "{}", text(&o));
     // 查看后台任务：转给 serve 回答，列出网页上开始的任务和定期任务的安排。
     let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
     assert_eq!(c, 200);
@@ -1939,8 +1942,12 @@ fn a_preview_from_the_command_line_is_answered_by_a_running_serve() {
         p.contains("符合条件的存储位置不够") && !p.contains("没有接入"),
         "{p}"
     );
-    let p = run(&["location", "remove", "d1", "--dry-run"]);
-    assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+    // 强制移除不带 --yes 时一样由它算，说清楚没有移除、要怎样才移除。
+    for flag in ["--dry-run", "--force"] {
+        let p = run(&["location", "remove", "d1", flag]);
+        assert!(p.contains("没有数据只靠这里的副本"), "{p}");
+        assert!(p.contains("没有移除 d1") && p.contains("停下 serve"), "{p}");
+    }
     // 参数和没有常驻进程时一样先核对：不对的、没有可预览的都报错，不说成“不会引起复制”。
     for (args, why) in [
         (&["--desired", "nope"][..], "期望状态只能是"),

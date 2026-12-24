@@ -415,7 +415,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
         "{refused}"
     );
     // 强制移除之后显示“已移除的存储位置”，每个各一份的条目算未达成，别处的副本都在。
-    let out = ok(&db, &["location", "remove", "d1", "--force"], None);
+    let out = ok(&db, &["location", "remove", "d1", "--force", "--yes"], None);
     assert!(out.contains("还点名它的设置："), "{out}");
     assert!(listed().contains("已移除的存储位置"));
     let status = ok(&db, &["maintain", "status"], None);
@@ -1032,13 +1032,20 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
     let remove = ["location", "remove", "a", "--force", "--dry-run"];
     let p = ok(&db, &remove, None);
     assert!(p.contains("没有数据只靠这里的副本"), "{p}");
-    ok(&db, &["location", "remove", "b", "--force"], None);
+    ok(&db, &["location", "remove", "b", "--force", "--yes"], None);
     let p = ok(&db, &remove, None);
     assert!(
         p.contains("移除后读不到") && p.contains("/相册/一.jpg"),
         "{p}"
     );
     assert!(state().contains("  a  "), "--dry-run 没有移除");
+    // 不带 --yes 时一样只列出会丢什么，说怎样才移除。
+    let q = ok(&db, &["location", "remove", "a", "--force"], None);
+    assert!(
+        q.starts_with(&p) && q.contains("没有移除 a") && q.contains("--yes"),
+        "{q}"
+    );
+    assert!(state().contains("  a  "), "没有确认就没有移除");
     // 不引起复制的改动没有预览；待启用之外的核对和真改时一样。
     let out = run(
         &db,
@@ -1060,7 +1067,7 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
     sql(
         "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, zeroblob(32), 'none', 1)",
     );
-    let out = run(&db, &["location", "remove", "a", "--force"], None);
+    let out = run(&db, &["location", "remove", "a", "--force", "--yes"], None);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && err.contains("没有移除 a：算不出"),
@@ -1070,7 +1077,7 @@ fn changes_to_a_location_are_previewed_first_and_a_dry_run_changes_nothing() {
     sql("DELETE FROM object WHERE object_id=x'01'");
     // 放置设置读不懂也照样说清丢失什么，再移除。
     sql("UPDATE replica_requirement_clause SET selector='='");
-    let p = ok(&db, &["location", "remove", "a", "--force"], None);
+    let p = ok(&db, &["location", "remove", "a", "--force", "--yes"], None);
     assert!(
         p.contains("移除后读不到")
             && p.contains("/相册/一.jpg")
@@ -1141,7 +1148,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("等待删除"));
     // 强制移除不丢数据（副本在 d2 上）。
-    let msg = ok(&db, &["location", "remove", "d1", "--force"], None);
+    let msg = ok(&db, &["location", "remove", "d1", "--force", "--yes"], None);
     assert!(!msg.contains("读不到"), "{msg}");
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "drain me");
     let list = ok(&db, &["location", "list"], None);

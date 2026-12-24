@@ -410,7 +410,12 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
         assert!(now.contains("恢复保护期间不删除任何文件"), "{now}");
         assert!(!now.contains("--yes"), "{now}");
         assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
-        fails(&r.db, &["location", "remove", "d1", "--force"]);
+        // 强制移除也一样，不列出来问。
+        for args in [&["--force"][..], &["--force", "--yes"]] {
+            let args = [&["location", "remove", "d1"], args].concat();
+            let why = fails(&r.db, &args);
+            assert!(why.contains("恢复保护") && !why.contains("预览"), "{why}");
+        }
         fails(&r.db, &["maintain", "lift-recovery-hold", "--yes"]);
         assert!(file(1).is_some());
         let out = ok(&r.db, &["maintain", "check"]);

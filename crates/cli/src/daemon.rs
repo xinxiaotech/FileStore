@@ -523,8 +523,16 @@ impl Service {
             // 命令行那一侧只转来预览，改是它自己改元数据库里的记录。
             Command::Location(
                 c @ (LocationCommand::Set { dry_run: true, .. }
-                | LocationCommand::Remove { dry_run: true, .. }),
+                | LocationCommand::Remove { dry_run: true, .. }
+                | LocationCommand::Remove {
+                    force: true,
+                    yes: false,
+                    ..
+                }),
             ) => {
+                if matches!(c, LocationCommand::Remove { .. }) {
+                    crate::commands::refuse_removal_while_held(meta)?;
+                }
                 // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
                 live.attach_added(layer, drivers);
                 live.invalidate();
@@ -534,7 +542,15 @@ impl Service {
                 crate::commands::preview_location(layer, &c, io.out, &mut |at| {
                     told(at);
                     !client.gone()
-                })
+                })?;
+                if let LocationCommand::Remove { name, .. } = &c {
+                    files::outln!(
+                        io,
+                        "没有移除 {name}。看过上面这些，确认要移除：在网页上强制移除，或者停下 serve、mount 之后运行 {}",
+                        crate::commands::force_remove(name)
+                    );
+                }
+                Ok(())
             }
             Command::Maintain(MaintainCommand::Tasks) => {
                 print_tasks(Some(tasks), layer, meta, io.out)
@@ -653,7 +669,7 @@ impl Service {
                 | LocationCommand::Rename { .. }
                 | LocationCommand::CancelDrain { .. }
                 | LocationCommand::Set { dry_run: false, .. }
-                | LocationCommand::Remove { dry_run: false, .. },
+                | LocationCommand::Remove { .. },
             )
             | Command::Maintain(MaintainCommand::LiftRecoveryHold { .. })
             | Command::Metadata(

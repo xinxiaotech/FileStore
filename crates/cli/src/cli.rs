@@ -362,10 +362,14 @@ pub enum LocationCommand {
     /// 点名它；这里被隔离的副本不挡移除，它们的记录一并丢掉，文件留着（有几份先用 usage 查看）
     Remove {
         name: String,
-        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目靠剩下的凑份数，凑不满就未达成
+        /// 即使这里还有副本、还被点名也移除：只在这里有副本的数据从此读不到，点名它的条目靠剩下的凑份数，凑不满就未达成。
+        /// 不带 --yes 时只列出会丢什么、要往别处补多少，不移除
         #[arg(long)]
         force: bool,
-        /// 只预览强制移除：哪些数据会读不到、要往别处补多少，不移除
+        /// 看过会丢什么，确认强制移除
+        #[arg(long, requires = "force")]
+        yes: bool,
+        /// 和 --force 不带 --yes 一样，只列出强制移除会怎样
         #[arg(long)]
         dry_run: bool,
     },
@@ -654,13 +658,18 @@ impl Command {
                 | L::Set { dry_run: false, .. }
                 | L::SpeedTest { last: true, .. },
             ) => Here,
-            Self::Location(L::Remove { dry_run: false, .. }) => HereAlone,
             Self::Location(
                 L::Status
                 | L::Online { .. }
                 | L::Set { dry_run: true, .. }
-                | L::Remove { dry_run: true, .. },
+                | L::Remove { dry_run: true, .. }
+                | L::Remove {
+                    force: true,
+                    yes: false,
+                    ..
+                },
             ) => Daemon,
+            Self::Location(L::Remove { .. }) => HereAlone,
             // 测速往存储位置里写临时数据。
             Self::Location(L::Encrypt { .. } | L::SpeedTest { last: false, .. }) => DaemonOrAlone,
             Self::Metadata(
