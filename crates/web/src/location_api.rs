@@ -247,7 +247,14 @@ pub(crate) fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 "merge",
                 merging.map_or("null".into(), |m| {
                     json::object(&[
-                        ("running", m.running.to_string()),
+                        // 现在是哪种情形，和给人看的一句（没有还占着的是 null）。
+                        ("case", json::string(m.case.name())),
+                        ("text", json::opt_string(m.text().as_deref())),
+                        // 过多久自己再试；不是在等时间的是 null。
+                        (
+                            "retry_ms",
+                            json::opt_u64(m.retry().map(|d| d.as_millis() as u64)),
+                        ),
                         ("freed", m.freed.to_string()),
                         ("remaining", m.remaining.to_string()),
                         ("problem", json::opt_string(m.problem.as_deref())),

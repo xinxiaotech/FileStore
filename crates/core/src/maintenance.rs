@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::data::{DataLayer, MergeAsk};
+use crate::data::{DataLayer, Keeper, MergeAsk};
 use crate::keys::KeyId;
 use crate::placement::{DesiredState, Locations, ObservedState};
 use crate::recovery::HoldCheck;
@@ -355,6 +355,17 @@ impl Maintainer {
                 }
             })));
         }
+        {
+            let tasks = Arc::downgrade(&tasks);
+            layer.set_merge_keeper(Some(Arc::new(move || {
+                let running = tasks.upgrade().map(|t| t.running()).unwrap_or_default();
+                let paused = |t: &Arc<Task>| t.kind == Kind::Merge && t.paused();
+                match running.iter().any(paused) {
+                    true => Keeper::Paused,
+                    false => Keeper::Ready,
+                }
+            })));
+        }
         // 一开始先不做：和以前一样，过了间隔才第一次调和、淘汰、回收。
         schedule(&tasks, Kind::Reconcile, opts.reconcile_every);
         schedule(&tasks, Kind::Evict, opts.reclaim_every);
@@ -570,6 +581,7 @@ impl Maintainer {
 
     fn shutdown(&mut self) -> bool {
         self.tasks.set_requester(None);
+        self.layer.set_merge_keeper(None);
         self.request_stop();
         let joined = self.ticker.is_some();
         let mut left: Vec<_> = [

@@ -370,29 +370,17 @@ impl<'a> Facts<'a> {
     fn merge(&self, l: &filestore_core::placement::LocationInfo) -> Option<String> {
         use filestore_core::reserve::size_text;
         let st = self.layer.merge_state(l.id)?;
-        let held = l.reclaimable.unwrap_or(0);
-        let how = if st.running {
-            format!("正在合并，已腾出 {}", size_text(st.freed))
-        } else if self.daemon {
-            format!(
-                "后台合并之后腾出来，想马上腾出来用 maintain merge {}",
-                l.name
-            )
-        } else {
-            format!(
-                "合并之后腾出来：serve 或 mount 运行时会自己做，或者运行 maintain merge {}",
-                l.name
-            )
-        };
-        match (held, st.problem) {
-            (0, None) => None,
-            (0, Some(why)) => Some(format!("合并不了：{why}")),
-            (_, None) => Some(format!("删掉了、还占着：{}，{how}", size_text(held))),
-            (_, Some(why)) => Some(format!(
-                "删掉了、还占着：{}，现在合并不了：{why}",
-                size_text(held)
-            )),
-        }
+        let held = l.reclaimable.filter(|h| *h > 0).zip(st.text());
+        let held = held.map(|(h, text)| {
+            let how = match st.by_hand() {
+                true => format!("（maintain merge {}）", l.name),
+                false => String::new(),
+            };
+            format!("删掉了、还占着：{}，{text}{how}", size_text(h))
+        });
+        let kept = st.problem.map(|why| format!("有合并不了的：{why}"));
+        let all: Vec<String> = held.into_iter().chain(kept).collect();
+        (!all.is_empty()).then(|| all.join("；"))
     }
 }
 

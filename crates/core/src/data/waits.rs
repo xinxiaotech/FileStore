@@ -433,10 +433,13 @@ impl DataLayer {
         DataError,
     > {
         let now = self.now_ms();
+        let merging: HashMap<LocationId, _> = (view.iter())
+            .map(|l| (l.id, self.merge_outlook(l)))
+            .collect();
         self.meta.read(|c| {
             let mut short = BTreeMap::new();
             for l in view.iter().filter(|l| l.available()) {
-                if let Some(s) = short_of_space(c, l, self.merge_needs(l.id))? {
+                if let Some(s) = short_of_space(c, l, &merging[&l.id])? {
                     short.insert(l.id, s);
                 }
             }

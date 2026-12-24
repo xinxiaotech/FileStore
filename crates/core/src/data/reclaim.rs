@@ -176,7 +176,9 @@ impl DataLayer {
                 Ok(())
             })?;
         }
-        deleted.clear();
+        for (object, loc, _) in deleted.drain(..).map(|d| d.file) {
+            self.reclaimed_evicted(loc, object);
+        }
         Ok(n)
     }
 }

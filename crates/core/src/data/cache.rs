@@ -12,6 +12,7 @@ use std::rc::Rc;
 use rusqlite::{OptionalExtension, params};
 
 use super::confirm::{Confirmed, Confirming, still_sure};
+use super::merge::Outlook;
 use super::writes::Written;
 use super::{BlobId, Checksum, DataError, DataLayer, SliceRow, replicas_of, to16, ts};
 use crate::placement::{DesiredState, LocationInfo, Policy, plan_avoiding};
@@ -502,8 +503,8 @@ impl DataLayer {
             if self.store(l.id).is_none() {
                 continue;
             }
-            let needs = self.merge_needs(l.id);
-            let Some(short) = self.meta.with(|c| short_of_space(c, l, needs))? else {
+            let merging = self.merge_outlook(l);
+            let Some(short) = self.meta.with(|c| short_of_space(c, l, &merging))? else {
                 continue;
             };
             let candidates = self.meta.read(|c| {
@@ -528,13 +529,16 @@ impl DataLayer {
                 }
                 Ok(v)
             })?;
-            if !candidates.is_empty() {
+            if candidates.is_empty() {
+                self.eviction_ended(l.id, true);
+            } else {
                 work.push((l.id, short, candidates));
             }
         }
         let total: usize = work.iter().map(|(_, _, v)| v.len()).sum();
         let mut done = 0;
         for (loc, mut short, candidates) in work {
+            let mut no_more = true;
             for (object, size) in candidates {
                 if short == 0 {
                     break;
@@ -547,6 +551,7 @@ impl DataLayer {
                 let view = self.view();
                 // 这期间有空间了，或者保留空间改小了。
                 if !short_at(&view, loc) {
+                    no_more = false;
                     break;
                 }
                 let Some(mut of) = self.confirming(object)? else {
@@ -554,9 +559,11 @@ impl DataLayer {
                 };
                 if self.evict_and_note(&mut report, &mut of, loc, &view, i64::MAX, true)? {
                     report.for_space += 1;
+                    self.evicted_for_space(loc, object, size);
                     short = short.saturating_sub(size);
                 }
             }
+            self.eviction_ended(loc, no_more && short > 0);
         }
         Ok(report)
     }
@@ -574,11 +581,12 @@ pub(super) fn short_at(view: &[LocationInfo], loc: LocationId) -> bool {
 }
 
 /// 触到保留空间的存储位置还要淘汰多少字节的缓存副本；没有触到、或者等着回收的文件删掉、合并之后就够了的
-/// 是 `None`。`merge_needs`：合并放不下，要先腾出这么多；这时只腾出它要的，够了就先合并，不接着淘汰。
+/// 是 `None`。已经为腾空间淘汰了、还没有合并出来的也算上，不再淘汰一遍；现在合并不出来的（暂停着、歇着）
+/// 不算。合并放不下时只腾出它要的，够了就先合并，不接着淘汰。
 pub(super) fn short_of_space(
     c: &rusqlite::Connection,
     l: &LocationInfo,
-    merge_needs: Option<u64>,
+    merging: &Outlook,
 ) -> Result<Option<u64>, DataError> {
     let Some(free) = l.free.filter(|_| l.reserve_hit()) else {
         return Ok(None);
@@ -597,10 +605,12 @@ pub(super) fn short_of_space(
     )?;
     let target = l.reserve.saturating_add(eviction_margin(l.reserve));
     let pending = pending.max(0) as u64;
-    if let Some(need) = merge_needs.filter(|_| l.merge_gain > 0) {
-        return Ok((pending < need).then(|| need - pending));
+    if let Some(need) = merging.need {
+        let have = pending.saturating_add(merging.held_since);
+        return Ok((have < need).then(|| need - have));
     }
-    let expected = free.saturating_add(pending).saturating_add(l.merge_gain);
+    let merged = merging.gain.saturating_add(merging.held);
+    let expected = (free.saturating_add(pending)).saturating_add(merged.min(merging.reclaimable));
     Ok((expected < target).then(|| target - expected))
 }
 
@@ -615,7 +625,8 @@ mod tests {
     fn what_merging_gives_back_is_not_evicted_for() {
         let meta = Meta::open_memory().unwrap();
         let reserve = crate::reserve::Reserve::parse("1000").unwrap();
-        let short = |free, gain, needs| {
+        let short = |free, merging: Outlook| {
+            let gain = merging.gain;
             let st = Stat {
                 free: Some(free),
                 reclaimable: Some(gain),
@@ -627,16 +638,31 @@ mod tests {
             };
             let l =
                 LocationInfo::new(LocationId([1; 16]), "s").with_space(&st, Some(reserve), None);
-            meta.with(|c| short_of_space(c, &l, needs)).unwrap()
+            meta.with(|c| short_of_space(c, &l, &merging)).unwrap()
         };
         // 目标是保留空间再多四分之一：1250。
-        assert_eq!(short(1001, 0, None), None);
-        assert_eq!(short(900, 0, None), Some(350));
-        assert_eq!(short(900, 300, None), Some(50));
-        assert_eq!(short(900, 350, None), None);
-        assert_eq!(short(900, 5000, None), None);
-        assert_eq!(short(900, 5000, Some(70)), Some(70));
-        // 没有什么可合并的，和平常一样。
-        assert_eq!(short(900, 0, Some(70)), Some(350));
+        let of = |gain, held, reclaimable| Outlook {
+            gain,
+            held,
+            reclaimable,
+            ..Outlook::default()
+        };
+        assert_eq!(short(1001, of(0, 0, 0)), None);
+        assert_eq!(short(900, of(0, 0, 0)), Some(350));
+        assert_eq!(short(900, of(300, 0, 300)), Some(50));
+        assert_eq!(short(900, of(350, 0, 350)), None);
+        assert_eq!(short(900, of(5000, 0, 5000)), None);
+        // 零散的、已经为它淘汰了的也算，但不多算：总共就占着那么多。
+        assert_eq!(short(900, of(0, 350, 400)), None);
+        assert_eq!(short(900, of(100, 200, 400)), Some(50));
+        assert_eq!(short(900, of(300, 200, 320)), Some(30));
+        let needs = |held_since| Outlook {
+            need: Some(70),
+            held_since,
+            ..of(5000, 0, 5000)
+        };
+        assert_eq!(short(900, needs(0)), Some(70));
+        assert_eq!(short(900, needs(50)), Some(20));
+        assert_eq!(short(900, needs(70)), None);
     }
 }

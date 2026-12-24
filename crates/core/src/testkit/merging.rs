@@ -69,7 +69,7 @@ impl World {
         }
     }
 
-    fn held(&self, name: &str) -> Option<u64> {
+    pub fn held(&self, name: &str) -> Option<u64> {
         self.look();
         let mut all = self.r().live.locations().into_iter();
         all.find(|l| l.name == name).unwrap().reclaimable
@@ -126,7 +126,7 @@ impl World {
         store
     }
 
-    fn bytes_on(&self, name: &str) -> u64 {
+    pub fn bytes_on(&self, name: &str) -> u64 {
         let all = files(&self.location_dir(name).join("segment"));
         all.iter().map(|f| f.metadata().unwrap().len()).sum()
     }

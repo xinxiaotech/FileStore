@@ -71,7 +71,7 @@ pub use inspect::{
     BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
-pub use merge::{MergeAsk, MergeReport, MergeState, MergedAt, OldContent};
+pub use merge::{Keeper, MergeAsk, MergeCase, MergeReport, MergeState, MergedAt, OldContent};
 pub use pending::{NOTHING_DELETED_WHILE_HELD, PendingDeletes};
 pub use quarantine::{
     QuarantineDeleted, QuarantineList, QuarantineReason, QuarantineSelection, QuarantineTotals,
