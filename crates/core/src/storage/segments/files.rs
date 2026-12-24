@@ -2,9 +2,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::super::root::make_dir;
 use super::super::sys::{self, Private};
 
 /// 存储位置里放段文件的目录，和放没写完的文件的目录。名字都从根目录算起，用 `/` 分开。
@@ -80,12 +81,21 @@ pub struct Disk(pub PathBuf);
 
 impl Files for Disk {
     fn create(&self, name: &str) -> io::Result<Arc<dyn SegmentFile>> {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .private()
-            .open(self.0.join(name))?;
+        let path = self.0.join(name);
+        let open = || {
+            let mut o = OpenOptions::new();
+            o.read(true).write(true).create_new(true);
+            o.private().open(&path)
+        };
+        let f = open().or_else(|e| {
+            // 目录是空的时，有的拷贝工具不拷它。根目录不在时不建（见 [`make_dir`]）。
+            let (dir, _) = name.split_once('/').unwrap_or_default();
+            if e.kind() != io::ErrorKind::NotFound || dir.is_empty() {
+                return Err(e);
+            }
+            make_dir(&self.0, Path::new(dir))?;
+            open()
+        })?;
         Ok(Arc::new(f))
     }
 

@@ -1091,6 +1091,22 @@ fn many_short_runs_do_not_fill_the_disk_with_directories() {
     (1..300).for_each(|n| assert_eq!(e.get(oid(n), false).unwrap(), [n as u8; 100]));
 }
 
+/// 拷过去的时候少了空的 `incoming/`：照样能合并。
+#[test]
+fn a_location_copied_without_its_empty_directories_can_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), small());
+    s.init(LOCATION).unwrap();
+    (0..20).for_each(|n| s.put(oid(n), &content(n)).unwrap());
+    std::fs::remove_dir(dir.path().join("incoming")).unwrap();
+    (0..20).step_by(2).for_each(|n| s.delete(oid(n)).unwrap());
+    let step = s.merge_step(u64::MAX, MergeUrgency::All).unwrap();
+    assert!(step.copied > 0, "{step:?}");
+    (1..20)
+        .step_by(2)
+        .for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
+}
+
 /// 整块盘换回以前的拷贝，看到的就是那时候的；只拷回一个旧的段文件，在的都还在。
 #[test]
 fn old_copies_never_hide_what_is_there() {
