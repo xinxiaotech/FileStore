@@ -680,12 +680,12 @@ pub(crate) fn start_daemon(
     let lock = DaemonLock::acquire(&o.db_path)?;
     filestore_core::recovery::clean_leftovers(&o.db_path, None);
     let snapshots = match filestore_core::snapshot::every(&o.meta) {
-        Ok((filestore_core::snapshot::Every::Off, _)) => {
+        Ok(every) if every.value == filestore_core::snapshot::Every::Off => {
             "快照设成了不定期做，只在手动时做：filestore metadata snapshot".to_string()
         }
-        Ok((every, _)) => format!(
+        Ok(every) => format!(
             "{}把快照放到各存储位置一次，见 filestore metadata snapshots",
-            every.describe()
+            every.value.describe()
         ),
         Err(e) => format!("读不出快照的设置：{e}"),
     };

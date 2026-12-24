@@ -6,10 +6,10 @@
 //!
 //! 每个存储位置一条，记在 `param` 里：`unchecked.<存储位置 id>` = `<从什么时候起> <读过没有>`。
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::data::DataError;
-use crate::meta::Meta;
+use crate::meta::{Meta, param, set_param};
 use crate::storage::LocationId;
 
 const PREFIX: &str = "unchecked.";
@@ -67,11 +67,7 @@ pub fn all(meta: &Meta) -> Result<Vec<Unchecked>, DataError> {
 }
 
 pub(crate) fn of(c: &Connection, loc: LocationId) -> Result<Option<Unchecked>, DataError> {
-    let v: Option<String> = c
-        .prepare_cached("SELECT value FROM param WHERE key=?1")?
-        .query_row([key(loc)], |r| r.get(0))
-        .optional()?;
-    Ok(v.map(|v| Unchecked::decode(loc, &v)))
+    Ok(param(c, &key(loc))?.map(|v| Unchecked::decode(loc, &v)))
 }
 
 /// 元数据库和这个存储位置可能不是同一个时候的：还没有查完。
@@ -91,16 +87,11 @@ pub(crate) fn mark(c: &Connection, loc: LocationId) -> Result<(), DataError> {
         since_ms: crate::util::now_ms(),
         read_at_ms: None,
     };
-    c.execute(
-        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-        params![key(loc), u.encode()],
-    )?;
-    Ok(())
+    set_param(c, &key(loc), Some(&u.encode()))
 }
 
 pub(crate) fn forget(c: &Connection, loc: LocationId) -> Result<(), DataError> {
-    c.execute("DELETE FROM param WHERE key=?1", [key(loc)])?;
-    Ok(())
+    set_param(c, &key(loc), None)
 }
 
 /// 一次整体检查从头到尾读到了 `u` 的存储位置；`whole` 是每份都读出了结论。检查期间又记了一次的不动。

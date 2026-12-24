@@ -15,7 +15,7 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::data::DataError;
-use crate::meta::Meta;
+use crate::meta::{Meta, param, set_param};
 use crate::placement::{
     CacheRequirement, Count, DesiredState, FallbackProvider, LocationInfo, LocationNames,
     MinCopies, Policy, ReplicaRequirementClause, Selector, Tags, WritePolicy, by_configuration,
@@ -947,10 +947,7 @@ pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
 
 /// 设置的版本号：任何改动都会让它变。
 pub fn version(c: &Connection) -> Result<String, DataError> {
-    Ok(c.prepare_cached("SELECT value FROM param WHERE key=?1")?
-        .query_row(params![VERSION_KEY], |r| r.get(0))
-        .optional()?
-        .unwrap_or_default())
+    Ok(param(c, VERSION_KEY)?.unwrap_or_default())
 }
 
 /// 把整套设置写下，替换原来的；新建的（编号不是正数）在这里得到编号，引用它们的地方跟着
@@ -1151,14 +1148,9 @@ pub fn fallback(meta: &Meta) -> Result<Option<Selector>, DataError> {
 }
 
 pub(crate) fn load_fallback(c: &Connection) -> Result<Option<Selector>, DataError> {
-    Ok(c.query_row(
-        "SELECT value FROM param WHERE key=?1",
-        params![FALLBACK_KEY],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .and_then(|s| stored_selector(&s).ok())
-    .filter(|s| !s.is_any()))
+    Ok(param(c, FALLBACK_KEY)?
+        .and_then(|s| stored_selector(&s).ok())
+        .filter(|s| !s.is_any()))
 }
 
 /// 写下备用存储位置的设置，`None` 是不用。新点名的存储位置要还在。
@@ -1166,14 +1158,11 @@ fn write_fallback(c: &Connection, selector: Option<&Selector>) -> Result<(), Dat
     if let Some(sel) = selector {
         check_fallback_exists(c, sel)?;
     }
-    c.execute(
-        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-        params![
-            FALLBACK_KEY,
-            selector.map(Selector::to_stored).unwrap_or_default()
-        ],
-    )?;
-    Ok(())
+    set_param(
+        c,
+        FALLBACK_KEY,
+        selector.map(Selector::to_stored).as_deref(),
+    )
 }
 
 // ---- 点名的存储位置 ----

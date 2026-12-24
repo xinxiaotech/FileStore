@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::data::DataError;
-use crate::meta::Meta;
+use crate::meta::{Meta, set_param};
 use crate::placement::LocationNames;
 use crate::storage::LocationId;
 
@@ -377,7 +377,7 @@ pub(crate) fn note_checked(
 fn clear(meta: &Meta) -> Result<(), DataError> {
     meta.with(|c| {
         let tx = c.transaction()?;
-        tx.execute("DELETE FROM param WHERE key=?1", [HOLD_KEY])?;
+        set_param(&tx, HOLD_KEY, None)?;
         crate::data::request_full_reconcile(&tx)?;
         tx.commit()?;
         Ok(())
@@ -472,10 +472,7 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
             "UPDATE replica SET verified_at=NULL WHERE verified_at IS NOT NULL",
             [],
         )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-            rusqlite::params![HOLD_KEY, hold.encode()],
-        )?;
+        set_param(&tx, HOLD_KEY, Some(&hold.encode()))?;
         tx.commit()?;
         Ok(())
     })

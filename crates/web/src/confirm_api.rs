@@ -27,12 +27,12 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
         };
         confirm_window::set(&svc.meta, ms).map_err(fs_err)?;
     }
-    let (ms, own) = confirm_window::get(&svc.meta).map_err(fs_err)?;
+    let window = confirm_window::get(&svc.meta).map_err(fs_err)?;
     Ok(Response::json(
         200,
         json::object(&[
-            ("ms", ms.to_string()),
-            ("set", own.to_string()),
+            ("ms", window.value.to_string()),
+            ("set", (!window.builtin).to_string()),
             ("builtin", confirm_window::BUILTIN_MS.to_string()),
             ("max", confirm_window::MAX_MS.to_string()),
         ]),

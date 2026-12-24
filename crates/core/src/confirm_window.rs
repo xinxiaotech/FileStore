@@ -2,13 +2,11 @@
 //!
 //! 文件系统级的设置，毫秒数，存在元数据库的 `param` 表里；没有设置时用内置默认。
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 
 use crate::data::DataError;
-use crate::meta::Meta;
-
-const HOUR_MS: u64 = 3600 * 1000;
-const DAY_MS: u64 = 24 * HOUR_MS;
+use crate::meta::{Meta, Setting, param};
+use crate::util::{DAY_MS, HOUR_MS, parse_span};
 
 /// 内置默认：1 天（初值，推测，没有实测）。
 pub const BUILTIN_MS: u64 = DAY_MS;
@@ -19,20 +17,15 @@ pub const MAX_MS: u64 = 30 * DAY_MS;
 
 const PARAM_KEY: &str = "confirm_window";
 
-/// 现在的设置（毫秒），和是不是用户设的。0 是每次都重读。
-pub fn get(meta: &Meta) -> Result<(u64, bool), DataError> {
+/// 现在的设置（毫秒）。0 是每次都重读。
+pub fn get(meta: &Meta) -> Result<Setting<u64>, DataError> {
     meta.with(|c| load(c))
 }
 
-pub(crate) fn load(c: &Connection) -> Result<(u64, bool), DataError> {
-    let v: Option<String> = c
-        .prepare_cached("SELECT value FROM param WHERE key=?1")?
-        .query_row([PARAM_KEY], |r| r.get(0))
-        .optional()?;
+pub(crate) fn load(c: &Connection) -> Result<Setting<u64>, DataError> {
     // 读不懂的按每次都重读算：只会多读，不会凭它少核对。
-    Ok(v.map_or((BUILTIN_MS, false), |v| {
-        (v.parse().map_or(0, |ms: u64| ms.min(MAX_MS)), true)
-    }))
+    let own = param(c, PARAM_KEY)?.map(|v| v.parse().map_or(0, |ms: u64| ms.min(MAX_MS)));
+    Ok(Setting::new(own, BUILTIN_MS))
 }
 
 /// 设置；`None` 改回内置默认。
@@ -40,33 +33,18 @@ pub fn set(meta: &Meta, ms: Option<u64>) -> Result<(), DataError> {
     if ms.is_some_and(|ms| ms > MAX_MS) {
         return Err(DataError::Invalid("最长 30 天".into()));
     }
-    meta.with(|c| {
-        match ms {
-            Some(ms) => c.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![PARAM_KEY, ms.to_string()],
-            )?,
-            None => c.execute("DELETE FROM param WHERE key=?1", [PARAM_KEY])?,
-        };
-        Ok(())
-    })
+    meta.put_param(PARAM_KEY, ms.map(|ms| ms.to_string()).as_deref())
 }
 
 /// 解析 `1d`、`1`（天）、`12h`、`0` 这样的写法。
 pub fn parse(s: &str) -> Result<u64, String> {
-    let s = s.trim();
-    let bad = || format!("看不懂的时长：{s}（例如 1d、12h，或者 0 表示每次都重读）");
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (num, unit) = s.split_at(split);
-    let n: u64 = num.parse().map_err(|_| bad())?;
-    let unit_ms = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "d" | "天" => DAY_MS,
-        "h" | "小时" => HOUR_MS,
-        _ => return Err(bad()),
-    };
-    match n.checked_mul(unit_ms) {
+    match parse_span(s, DAY_MS) {
         Some(ms) if ms <= MAX_MS => Ok(ms),
-        _ => Err("最长 30 天".into()),
+        Some(_) => Err("最长 30 天".into()),
+        None => Err(format!(
+            "看不懂的时长：{}（例如 1d、12h，或者 0 表示每次都重读）",
+            s.trim()
+        )),
     }
 }
 
@@ -90,7 +68,7 @@ pub(crate) struct Recent {
 impl Recent {
     /// `began` 是这次处理开始的时间：之后读过的都算，不管确认有效期是多少；`now` 是现在（毫秒）。
     pub(crate) fn new(c: &Connection, began: u64, now: u64) -> Result<Self, DataError> {
-        let window = load(c)?.0;
+        let window = load(c)?.value;
         Ok(Self {
             since: began.min(now.saturating_sub(window)) as i64,
             until: now as i64,
@@ -129,12 +107,30 @@ mod tests {
         assert_eq!(describe(BUILTIN_MS), "1 天");
         assert_eq!(describe(36 * HOUR_MS), "36 小时");
         let meta = Meta::open_memory().unwrap();
-        assert_eq!(get(&meta).unwrap(), (BUILTIN_MS, false));
+        assert_eq!(
+            get(&meta).unwrap(),
+            Setting {
+                value: BUILTIN_MS,
+                builtin: true
+            }
+        );
         set(&meta, Some(0)).unwrap();
-        assert_eq!(get(&meta).unwrap(), (0, true));
+        assert_eq!(
+            get(&meta).unwrap(),
+            Setting {
+                value: 0,
+                builtin: false
+            }
+        );
         assert!(set(&meta, Some(MAX_MS + 1)).is_err());
         set(&meta, None).unwrap();
-        assert_eq!(get(&meta).unwrap(), (BUILTIN_MS, false));
+        assert_eq!(
+            get(&meta).unwrap(),
+            Setting {
+                value: BUILTIN_MS,
+                builtin: true
+            }
+        );
         // 读不懂的按每次都重读。
         meta.with(|c| {
             c.execute(
@@ -144,7 +140,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(get(&meta).unwrap(), (0, true));
+        assert_eq!(
+            get(&meta).unwrap(),
+            Setting {
+                value: 0,
+                builtin: false
+            }
+        );
     }
 
     #[test]

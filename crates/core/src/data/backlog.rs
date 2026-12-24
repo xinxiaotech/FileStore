@@ -89,7 +89,7 @@ impl DataLayer {
         }
         let policy = self
             .meta
-            .with(|c| Ok((policy_store::version(c)?, confirm_window::load(c)?.0)))?;
+            .with(|c| Ok((policy_store::version(c)?, confirm_window::load(c)?.value)))?;
         policy.hash(&mut h);
         self.invalidated.lock().unwrap().last().hash(&mut h);
         self.unreadable

@@ -245,8 +245,7 @@ pub fn last(meta: &Meta, id: LocationId) -> Result<Option<SpeedResult>, DataErro
 
 /// 存储位置移除时去掉它的结果。
 pub(crate) fn forget(c: &rusqlite::Connection, id: LocationId) -> Result<(), DataError> {
-    c.execute("DELETE FROM param WHERE key=?1", params![key(id)])?;
-    Ok(())
+    crate::meta::set_param(c, &key(id), None)
 }
 
 // ---- 能不能测 ----

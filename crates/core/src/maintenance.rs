@@ -798,7 +798,7 @@ fn keep_encryption(
 /// 更新元数据库快照的排程，返回现在是不是该做了。不定期做时、还没有存储位置（`any` 是假）时去掉排程。
 fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let meta = layer.meta();
-    let (true, Ok(Some(next)), Ok((every, _))) = (
+    let (true, Ok(Some(next)), Ok(every)) = (
         any,
         crate::snapshot::due_at(layer),
         crate::snapshot::every(meta),
@@ -809,7 +809,7 @@ fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
     let now = now_ms();
     tasks.set_schedule(Schedule {
         kind: Kind::Snapshot,
-        every_ms: every.api_ms(),
+        every_ms: every.value.api_ms(),
         // 从来没做过（0）的写成现在：已经到期。
         next_at_ms: if next == 0 { now } else { next },
     });

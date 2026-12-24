@@ -13,7 +13,7 @@ use super::{
 };
 use crate::data::DataError;
 use crate::data::rewrite::settled;
-use crate::meta::Meta;
+use crate::meta::{Meta, set_param};
 use crate::storage::{LocationId, ObjectStore, StorageError};
 use crate::unchecked;
 use crate::util::{hex, now_ms, parse_hex16};
@@ -391,14 +391,8 @@ pub(crate) fn note_unopened(
     loc: LocationId,
     files: &[String],
 ) -> Result<(), DataError> {
-    match files.is_empty() {
-        true => c.execute("DELETE FROM param WHERE key=?1", [unopened_key(loc)])?,
-        false => c.execute(
-            "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-            [unopened_key(loc), files.join("\n")],
-        )?,
-    };
-    Ok(())
+    let text = (!files.is_empty()).then(|| files.join("\n"));
+    set_param(c, &unopened_key(loc), text.as_deref())
 }
 
 /// 这个存储位置上打不开的密钥文件：每个是名字和原因。

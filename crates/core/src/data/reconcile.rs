@@ -96,14 +96,7 @@ pub fn request_full_reconcile(c: &rusqlite::Connection) -> Result<(), DataError>
 
 /// 有没有还没做的全量调和的请求；有时返回它的计数。
 pub fn full_reconcile_requested(meta: &crate::meta::Meta) -> Result<Option<String>, DataError> {
-    meta.with(|c| {
-        Ok(c.query_row(
-            "SELECT value FROM param WHERE key=?1",
-            params![REQUEST_KEY],
-            |r| r.get(0),
-        )
-        .optional()?)
-    })
+    meta.get_param(REQUEST_KEY)
 }
 
 /// 等着重新规划的 blob。每次请求给一个递增的序号：全量调和结束时只去掉它开始之前请求的，

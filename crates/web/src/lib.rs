@@ -797,12 +797,12 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 };
                 compression::set(&svc.meta, on).map_err(fs_err)?;
             }
-            let (on, own) = compression::get(&svc.meta).map_err(fs_err)?;
+            let now = compression::get(&svc.meta).map_err(fs_err)?;
             Ok(Response::json(
                 200,
                 json::object(&[
-                    ("on", on.to_string()),
-                    ("set", own.to_string()),
+                    ("on", now.value.to_string()),
+                    ("set", (!now.builtin).to_string()),
                     ("builtin", compression::BUILTIN.to_string()),
                 ]),
             ))

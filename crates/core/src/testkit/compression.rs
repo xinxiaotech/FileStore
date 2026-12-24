@@ -8,6 +8,7 @@ use super::multi_location::{Multi, copies, lid};
 use super::{STRETCHED as KIB, stretch};
 use crate::compression;
 use crate::data::{Codec, CompactReport, DataError, TileCheck, VerifyRuns, undecodable_count};
+use crate::meta::Setting;
 use crate::storage::ObjectId;
 
 /// tile 是 16 KiB，object 最大 6 KiB。
@@ -51,7 +52,7 @@ fn update(m: &Multi, sql: &str) {
 #[test]
 fn the_switch_is_for_what_is_written_from_now_on() {
     let m = setup(2, 2);
-    assert_eq!(compression::get(&m.meta).unwrap(), (true, false));
+    assert_eq!(compression::get(&m.meta).unwrap(), Setting::new(None, true));
     let write = |file, byte: u8| {
         let data = content(byte);
         m.layer.write_at(file, 0, &data).unwrap();

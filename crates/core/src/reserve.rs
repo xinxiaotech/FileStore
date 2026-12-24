@@ -6,10 +6,8 @@
 
 use std::fmt;
 
-use rusqlite::{OptionalExtension, params};
-
 use crate::data::DataError;
-use crate::meta::Meta;
+use crate::meta::{Meta, param};
 use crate::storage::LocationId;
 
 /// 内置默认值：1 GiB（初值，没有实测）。
@@ -222,13 +220,7 @@ pub(crate) fn decode(s: Option<String>) -> Option<Reserve> {
 pub fn unreadable(meta: &Meta) -> Result<Vec<String>, DataError> {
     meta.with(|c| {
         let mut out = Vec::new();
-        let global: Option<String> = c
-            .query_row(
-                "SELECT value FROM param WHERE key=?1",
-                params![PARAM_KEY],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let global = param(c, PARAM_KEY)?;
         if let Some(v) = global.filter(|v| Reserve::parse(v).is_err()) {
             out.push(format!(
                 "文件系统级的保留空间“{v}”读不懂，按没有设置算（用内置默认）；重新设置一次就好"
@@ -252,16 +244,7 @@ pub fn unreadable(meta: &Meta) -> Result<Vec<String>, DataError> {
 
 /// 文件系统级的保留空间；没有设置时 `None`（用内置默认）。
 pub fn global(meta: &Meta) -> Result<Option<Reserve>, DataError> {
-    meta.with(|c| {
-        let v: Option<String> = c
-            .query_row(
-                "SELECT value FROM param WHERE key=?1",
-                params![PARAM_KEY],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(decode(v))
-    })
+    Ok(decode(meta.get_param(PARAM_KEY)?))
 }
 
 /// 设置文件系统级的保留空间；`None` 表示不设置（用内置默认）。
@@ -269,16 +252,7 @@ pub fn set_global(meta: &Meta, value: Option<Reserve>) -> Result<(), DataError> 
     if let Some(r) = &value {
         r.validate().map_err(DataError::Invalid)?;
     }
-    meta.with(|c| {
-        match value {
-            Some(r) => c.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![PARAM_KEY, r.to_string()],
-            )?,
-            None => c.execute("DELETE FROM param WHERE key=?1", params![PARAM_KEY])?,
-        };
-        Ok(())
-    })
+    meta.put_param(PARAM_KEY, value.map(|r| r.to_string()).as_deref())
 }
 
 /// 和 `of` 在同一个底层文件系统上的别的存储位置；`disks` 是各存储位置在哪个上（见

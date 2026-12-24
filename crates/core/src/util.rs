@@ -1,5 +1,22 @@
 //! 小工具。
 
+pub(crate) const HOUR_MS: u64 = 3600 * 1000;
+pub(crate) const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// `30d`、`12h`、`2 天` 这样的一段时间（毫秒）；只写数字的按 `unit` 算。看不懂、太大时是 `None`。
+pub(crate) fn parse_span(s: &str, unit: u64) -> Option<u64> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, name) = s.split_at(split);
+    let unit = match name.trim().to_ascii_lowercase().as_str() {
+        "" => unit,
+        "d" | "天" => DAY_MS,
+        "h" | "小时" => HOUR_MS,
+        _ => return None,
+    };
+    num.parse::<u64>().ok()?.checked_mul(unit)
+}
+
 /// 128 位随机数，用作各种 id。
 pub(crate) fn random16() -> [u8; 16] {
     let mut b = [0u8; 16];

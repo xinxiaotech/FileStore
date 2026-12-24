@@ -356,16 +356,8 @@ pub fn set_limit(meta: &Meta, kind: Kind, limit: Option<u64>) -> Result<(), Data
     if !kind.limitable() {
         return Err(kind.not_limitable());
     }
-    meta.with(|c| {
-        match limit.filter(|&l| l > 0) {
-            Some(l) => c.execute(
-                "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-                params![limit_key(kind), l.to_string()],
-            )?,
-            None => c.execute("DELETE FROM param WHERE key=?1", params![limit_key(kind)])?,
-        };
-        Ok(())
-    })
+    let limit = limit.filter(|&l| l > 0).map(|l| l.to_string());
+    meta.put_param(&limit_key(kind), limit.as_deref())
 }
 
 /// 一个结束了的任务。

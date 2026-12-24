@@ -264,11 +264,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             if on.is_some() || builtin {
                 compression::set(&meta, on).map_err(|e| e.to_string())?;
             }
-            let (on, own) = compression::get(&meta).map_err(|e| e.to_string())?;
+            let now = compression::get(&meta).map_err(|e| e.to_string())?;
             println!(
                 "压缩以后写入的数据：{}{}。已有的数据不动，照样读得出来（以前写的用 maintain compact 压上）",
-                if on { "开" } else { "关" },
-                if own { "" } else { "（内置默认）" }
+                if now.value { "开" } else { "关" },
+                now.note()
             );
         }
         FsCommand::ConfirmWindow { value, builtin } => {
@@ -280,11 +280,11 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             } else if builtin {
                 confirm_window::set(&meta, None).map_err(|e| e.to_string())?;
             }
-            let (ms, own) = confirm_window::get(&meta).map_err(|e| e.to_string())?;
+            let now = confirm_window::get(&meta).map_err(|e| e.to_string())?;
             println!(
                 "删副本前，最近多久内核对过的不再重读：{}{}",
-                confirm_window::describe(ms),
-                if own { "" } else { "（内置默认）" }
+                confirm_window::describe(now.value),
+                now.note()
             );
         }
         FsCommand::Policy {
@@ -1016,11 +1016,11 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             } else if let Some(v) = value {
                 set_every(&meta, Some(Every::parse(&v)?)).map_err(|e| e.to_string())?;
             }
-            let (e, b) = every(&meta).map_err(|e| e.to_string())?;
+            let now = every(&meta).map_err(|e| e.to_string())?;
             println!(
                 "元数据库快照：{}{}（serve 或 mount 运行时按它做）",
-                e.describe(),
-                if b { "（内置默认）" } else { "" }
+                now.value.describe(),
+                now.note()
             );
         }
         MetadataCommand::SnapshotKeep { value, builtin } => {
@@ -1031,10 +1031,11 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             } else if let Some(v) = value {
                 set_keep(&meta, Some(v)).map_err(|e| e.to_string())?;
             }
-            let (n, b) = keep(&meta).map_err(|e| e.to_string())?;
+            let now = keep(&meta).map_err(|e| e.to_string())?;
             println!(
-                "每个存储位置留最新的 {n} 份元数据库快照{}（下一次放好快照之后清理）",
-                if b { "（内置默认）" } else { "" }
+                "每个存储位置留最新的 {} 份元数据库快照{}（下一次放好快照之后清理）",
+                now.value,
+                now.note()
             );
         }
         MetadataCommand::Recover {
@@ -1078,16 +1079,16 @@ pub(crate) fn print_snapshots(
     };
     let err = |e: filestore_core::data::DataError| e.to_string();
     let now = SystemClock.now().0;
-    let (every, every_builtin) = snapshot::every(meta).map_err(err)?;
-    let (keep, keep_builtin) = snapshot::keep(meta).map_err(err)?;
-    let mark = |b: bool| if b { "（内置默认）" } else { "" };
+    let every = snapshot::every(meta).map_err(err)?;
+    let keep = snapshot::keep(meta).map_err(err)?;
     w(
         out,
         format!(
-            "元数据库快照：{}{}，每个存储位置留最新的 {keep} 份{}",
-            every.describe(),
-            mark(every_builtin),
-            mark(keep_builtin)
+            "元数据库快照：{}{}，每个存储位置留最新的 {} 份{}",
+            every.value.describe(),
+            every.note(),
+            keep.value,
+            keep.note()
         ),
     )?;
     w(out, format!("文件系统 id：{}", meta.fs_id().map_err(err)?))?;

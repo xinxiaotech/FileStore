@@ -4,14 +4,14 @@
 //! 文件，读回来打得开，才写进 `location.key_id`，之后的写入才用它。中间任何一步停下，留下的只是没有用过
 //! 的密钥，[`upkeep`] 会收拾。已有的副本由后台任务“重写副本”一份份换过去（见 `data/rewrite`）。
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use crate::data::{DataError, DataLayer};
 use crate::keys::{
     self, COPY_OVERHEAD, KeyError, KeyId, LockedKey, MasterInfo, MasterStatus, Secret, file,
     fs_bytes,
 };
-use crate::meta::Meta;
+use crate::meta::{Meta, param, set_param};
 use crate::placement::DesiredState;
 use crate::storage::{LocationId, ObjectStore};
 use crate::util::now_ms;
@@ -217,21 +217,12 @@ pub fn change_data_key(layer: &DataLayer, name: &str) -> Result<(), KeyError> {
 
 /// 怀疑主密钥泄露是什么时候说的；都换完了就没有了。
 pub(crate) fn leak(c: &rusqlite::Connection) -> Result<Option<u64>, DataError> {
-    let at: Option<String> = c
-        .query_row("SELECT value FROM param WHERE key=?1", [LEAK_KEY], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    Ok(at.map(|t| t.parse().unwrap_or(0)))
+    Ok(param(c, LEAK_KEY)?.map(|t| t.parse().unwrap_or(0)))
 }
 
 /// 记下从现在起要换掉泄露了的密钥。
 pub(crate) fn begin_leak(c: &rusqlite::Connection) -> Result<(), DataError> {
-    c.execute(
-        "INSERT OR REPLACE INTO param(key, value) VALUES(?1, ?2)",
-        params![LEAK_KEY, now_ms().to_string()],
-    )?;
-    Ok(())
+    set_param(c, LEAK_KEY, Some(&now_ms().to_string()))
 }
 
 /// 怀疑泄露之后还没有换完时，那是什么时候说的。
@@ -637,7 +628,7 @@ fn finish_leak(meta: &Meta) -> Result<(), DataError> {
         }
         // 期间又说了一次的留着。
         if !left && leak(&tx)? == Some(at) {
-            tx.execute("DELETE FROM param WHERE key=?1", [LEAK_KEY])?;
+            set_param(&tx, LEAK_KEY, None)?;
             tx.commit()?;
         }
         Ok(())

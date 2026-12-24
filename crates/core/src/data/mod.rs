@@ -1266,7 +1266,7 @@ impl DataLayer {
 
     /// 压缩的总开关现在开着没有。
     fn compressing(&self) -> Result<bool, DataError> {
-        Ok(crate::compression::get(&self.meta)?.0)
+        Ok(crate::compression::get(&self.meta)?.value)
     }
 
     /// 把几段内容（和各自在 blob 里的起点）编码、写成 object。
