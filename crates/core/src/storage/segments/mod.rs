@@ -1,0 +1,302 @@
+//! 段文件驱动：不管大小，object 全部接着写进少数几个大文件（设计见 `docs/design/segment-files.md`）。
+//!
+//! [`Engine`] 是一个存储位置的全部状态，按写、合并分在几个文件里；[`SegmentStore`] 把它接到驱动接口上，
+//! 加上根目录共有的那些（身份标记、锁、快照区）和一个把删除记录落盘的线程。
+
+mod driver;
+mod files;
+mod format;
+mod index;
+mod merge;
+mod recover;
+mod writer;
+
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+mod simulated;
+#[cfg(test)]
+mod tests;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub use driver::{SegmentDriver, SegmentStore};
+
+use super::root::classify;
+use super::{LocationId, ObjectId, StorageError};
+use files::{Files, INCOMING, SEGMENT, SegmentFile, read_exact, write_all};
+use format::{Kind, RecordHead, UNIT};
+use index::Index;
+use merge::Merging;
+use writer::{Queue, Writer};
+
+pub(super) use format::MAX_OBJECT;
+
+/// 各种大小和时间。都是初值，没有调优；测试里改小。
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    /// 段文件写到这么大就换下一个。
+    pub segment: u64,
+    /// 一个段文件里最多几条记录：目录要一次读进内存。
+    pub records: usize,
+    /// 一批最多写多少。
+    pub batch: u64,
+    /// 盘满时让出来写删除记录的那个文件多大。
+    pub spare: u64,
+    /// 写之前至少要剩这么多，合并另外也留这么多。
+    pub margin: u64,
+    /// 没有新的写入时，删除记录最多等多久落盘。
+    pub delete_delay: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        const MIB: u64 = 1 << 20;
+        Self {
+            segment: 1024 * MIB,
+            records: 1 << 20,
+            batch: 16 * MIB,
+            spare: 8 * MIB,
+            margin: MIB,
+            delete_delay: Duration::from_secs(5),
+        }
+    }
+}
+
+/// 字节数，给人看。
+fn size(n: u64) -> String {
+    crate::reserve::size_text(n)
+}
+
+struct State {
+    index: Index,
+    queue: Queue,
+    /// 写的人拿走，写完放回来：同一时刻只有一个在写。
+    writer: Option<Writer>,
+    closed: bool,
+}
+
+struct Dropped {
+    slot: u32,
+    from: u64,
+    to: u64,
+    at: Instant,
+}
+
+struct Engine {
+    files: Arc<dyn Files>,
+    location: LocationId,
+    tuning: Tuning,
+    /// 只是看一眼：什么也不写。
+    read_only: bool,
+    state: Mutex<State>,
+    /// 写的人把 [`State::writer`] 放回来时叫醒等着的。
+    changed: Condvar,
+    /// 合并一次只有一个，可以分许多步；锁着的时候才读写段文件、删段文件。
+    merging: Mutex<Option<Merging>>,
+    /// 要关了：合并的这一步尽快停下。
+    stopping: AtomicBool,
+    /// 从设备上读时，已经从系统缓存里去掉、还没有读过的一段。
+    dropped: Mutex<Option<Dropped>>,
+    /// `spare` 不在，有空间了再建。
+    spare_missing: AtomicBool,
+}
+
+fn spare() -> String {
+    format!("{SEGMENT}/spare")
+}
+
+impl Engine {
+    /// 从段文件建起索引。`write` 时先把上次留下的收拾好。
+    fn open(
+        files: Arc<dyn Files>,
+        location: LocationId,
+        tuning: Tuning,
+        write: bool,
+    ) -> Result<Self, StorageError> {
+        let loaded = recover::load(&*files, location, &tuning, write)?;
+        let has_spare = files.open(&spare(), false).and_then(|f| f.len());
+        let engine = Self {
+            location,
+            read_only: !write,
+            state: Mutex::new(State {
+                index: loaded.index,
+                queue: Queue::default(),
+                writer: Some(Writer {
+                    active: loaded.active,
+                }),
+                closed: false,
+            }),
+            changed: Condvar::new(),
+            merging: Mutex::new(None),
+            dropped: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            spare_missing: AtomicBool::new(has_spare.ok() != Some(tuning.spare)),
+            files,
+            tuning,
+        };
+        if write {
+            engine.make_spare();
+        }
+        Ok(engine)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// 读出一个 object 的内容。不核对内容的校验和：上层本来就要核对。
+    fn get(&self, id: ObjectId, from_device: bool) -> Result<Vec<u8>, StorageError> {
+        let mut missing = String::new();
+        // 查到之后、打开之前，合并可能把它搬走了：再查一次。
+        for _ in 0..5 {
+            let (place, segment, name) = {
+                let s = self.lock();
+                let Some(p) = s.index.objects.get(&id) else {
+                    return Err(match s.index.doubt() {
+                        Some(why) => StorageError::Transient(format!(
+                            "没有找到这个 object，可能在读不出来的地方：{why}"
+                        )),
+                        None => StorageError::NotFound,
+                    });
+                };
+                let segment = &s.index.segments[&p.slot];
+                (*p, segment.id, segment.path())
+            };
+            let file = match self.files.open(&name, false) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing = name;
+                    continue;
+                }
+                Err(e) => return Err(classify(&e)),
+            };
+            let at = u64::from(place.at) * UNIT;
+            let mut data = vec![0; UNIT as usize + place.len as usize];
+            if from_device {
+                self.skip_cache(&*file, place.slot, at, at + data.len() as u64);
+            }
+            let bad = |why: String| StorageError::Transient(format!("{name} 第 {at} 字节处{why}"));
+            read_exact(&*file, &mut data, at).map_err(|e| match classify(&e) {
+                StorageError::Transient(_) => bad(format!("读不出来：{e}")),
+                e => e,
+            })?;
+            let head = data[..UNIT as usize].try_into().unwrap();
+            return match RecordHead::decode(&segment, at, &head) {
+                Some(h) if h.kind == Kind::Object && h.id == id.0 && h.value == place.len => {
+                    data.drain(..UNIT as usize);
+                    Ok(data)
+                }
+                _ => Err(bad("坏了，读到的不是这个 object".into())),
+            };
+        }
+        Err(StorageError::Transient(format!("{missing} 不见了")))
+    }
+
+    /// 之后读 `from` 到 `to` 来自设备。一次多去掉一段：接着读后面的时候不再去掉，不然预读进来的都白读，
+    /// 机械硬盘每读一个都要等一圈。同一处再读一次时重新去掉。
+    fn skip_cache(&self, file: &dyn SegmentFile, slot: u32, from: u64, to: u64) {
+        const AHEAD: u64 = 8 << 20;
+        const LASTS: Duration = Duration::from_secs(30);
+        let mut dropped = self.dropped.lock().unwrap();
+        match &mut *dropped {
+            Some(d)
+                if d.slot == slot
+                    && (d.from..=d.to).contains(&from)
+                    && to <= d.to
+                    && d.at.elapsed() < LASTS =>
+            {
+                d.from = to;
+            }
+            other => {
+                let end = to.max(from + AHEAD);
+                file.skip_cache(from, end - from);
+                *other = Some(Dropped {
+                    slot,
+                    from: to,
+                    to: end,
+                    at: Instant::now(),
+                });
+            }
+        }
+    }
+
+    /// 从系统的缓存里去掉一个 object。
+    fn drop_cache(&self, id: ObjectId) -> bool {
+        let (name, at, len) = {
+            let s = self.lock();
+            let Some(p) = s.index.objects.get(&id) else {
+                return false;
+            };
+            let at = u64::from(p.at) * UNIT;
+            (
+                s.index.segments[&p.slot].path(),
+                at,
+                UNIT + u64::from(p.len),
+            )
+        };
+        (self.files.open(&name, false)).is_ok_and(|f| f.skip_cache(at, len))
+    }
+
+    /// 段文件的序号和在里面的位置。
+    fn position(&self, id: ObjectId) -> Option<u64> {
+        let s = self.lock();
+        let p = s.index.objects.get(&id)?;
+        let number = s.index.segments[&p.slot].id.number;
+        Some(number << 32 | u64::from(p.at))
+    }
+
+    /// 从索引里去掉，马上返回；删除记录随下一批落盘。返回要不要马上收拾：那个段文件整个用不着了。
+    fn delete(&self, id: ObjectId) -> Result<bool, StorageError> {
+        let mut s = self.lock();
+        if s.closed {
+            return Err(StorageError::Unavailable);
+        }
+        let slot = s.index.delete(id).ok_or(StorageError::NotFound)?;
+        let segment = &s.index.segments[&slot];
+        let unused = segment.live == 0 && !segment.active && !segment.merging;
+        Ok(unused || self.idle_active(segment))
+    }
+
+    /// 删掉了、还占着的字节数。
+    fn reclaimable(&self) -> u64 {
+        self.lock().index.reclaimable()
+    }
+
+    /// 占好盘满时要让出来的空间。盘上不宽裕时不建，以后再试。
+    fn make_spare(&self) {
+        let want = self.tuning.spare;
+        let roomy = |free| free >= want * 8 + self.tuning.margin;
+        if !self.spare_missing.load(Ordering::Relaxed) || !self.files.free().is_ok_and(roomy) {
+            return;
+        }
+        let name = spare();
+        // 大小不对的是上次没有建完的。
+        let _ = self.files.remove(&name);
+        let made = self.files.create(&name).and_then(|f| {
+            // 不写 0：有的文件系统会把它压没了。
+            let mut noise = blake3::Hasher::new().finalize_xof();
+            let mut part = vec![0; 1 << 20];
+            let mut at = 0;
+            while at < want {
+                let n = (want - at).min(part.len() as u64) as usize;
+                noise.fill(&mut part[..n]);
+                write_all(&*f, &part[..n], at)?;
+                at += n as u64;
+            }
+            f.sync()
+        });
+        match made {
+            Ok(()) => self.spare_missing.store(false, Ordering::Relaxed),
+            Err(_) => drop(self.files.remove(&name)),
+        }
+    }
+
+    /// 让出占着的空间；已经让出过时返回假。
+    fn release_spare(&self) -> bool {
+        let there = !self.spare_missing.swap(true, Ordering::Relaxed);
+        there && self.files.remove(&spare()).is_ok()
+    }
+}

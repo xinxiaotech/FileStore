@@ -80,6 +80,8 @@
 | 段文件驱动 | segment file driver，驱动名 `local-segments` | 界面上写“本地目录（合成大文件）” | 把 object 全部接着写进少数几个大文件的本地驱动；和一个 object 一个文件的本地目录驱动并存 |
 | 段文件 | segment，目录 `segment/`，扩展名 `.seg` | 界面上写“大文件” | 段文件驱动放 object 的文件 |
 | 合并（段文件） | merge | 按钮“现在就合并” | 把几个段文件里还在用的 object 抄进新的，删掉旧的，腾出空间；和“整理”（重写零碎的 slice）是两回事 |
+| 删除记录 | delete record，`Kind::Delete` | | 段文件里没有内容的一条，说明哪个段文件里的哪一条 object 记录删掉了 |
+| 目录记录 | directory record，`Kind::Directory`，类型 `Directory` | | 段文件末尾的一条，列出里面全部的 object 和删除记录 |
 | 合并一步 | `merge_step`，`MergeStep`、`MergeUrgency` | | 段文件驱动合并的单位：上层给出最多抄多少、有多急，返回做了多少、还剩多少 |
 | 删掉了、还占着 | `reclaimable`（`Stat` 的字段） | | object 已经删掉、它在段文件里占的地方还没有腾出来 |
 | 身份标记 | `identity` | | 写在存储位置里的存储位置 ID，接入和上线时核对，防止接错 |

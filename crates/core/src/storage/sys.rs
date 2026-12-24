@@ -72,6 +72,23 @@ pub fn skip_cache(f: &std::fs::File) {
     let _ = f;
 }
 
+/// 同 [`skip_cache`]，只管从 `at` 起的 `len` 字节；返回做没做到。Linux 上按整页丢，两头不满一页的也丢。
+pub fn skip_cache_of(f: &std::fs::File, at: u64, len: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: u64 = 1 << 16;
+        let from = at / PAGE * PAGE;
+        let len = std::num::NonZeroU64::new((at + len).next_multiple_of(PAGE) - from);
+        rustix::fs::fadvise(f, from, len, rustix::fs::Advice::DontNeed).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (at, len);
+        skip_cache(f);
+        false
+    }
+}
+
 /// 把一个已经落盘的文件从系统的缓存里去掉。只有 Linux 上做得到（[`skip_cache`] 对别的句柄之后
 /// 的读也有效）；macOS 上只能管自己的句柄，已经在缓存里的仍可能从缓存读。
 pub fn drop_cache(path: &Path) -> bool {
@@ -143,6 +160,20 @@ pub fn on_network(path: &Path) -> bool {
 #[cfg(not(target_os = "linux"))]
 pub fn on_network(_: &Path) -> bool {
     false
+}
+
+/// 目录是不是经 FUSE 挂载的：可能是网盘，也可能是本机的盘（例如 ntfs-3g 挂载的 NTFS）。只在 Linux 上
+/// 分得出，别的系统上算不是。
+pub fn on_fuse(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::statfs(path).is_ok_and(|s| s.f_type as u32 == 0x6573_5546)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。

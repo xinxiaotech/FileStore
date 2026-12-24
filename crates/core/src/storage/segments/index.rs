@@ -1,0 +1,242 @@
+//! 索引和各段文件的账：哪个 object 在哪里，每个段文件里多少在用、多少用不着，哪些删除记录还要留着。
+//! 只在内存里，不碰文件。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::super::ObjectId;
+use super::format::{Entry, SegmentId, Source, UNIT, aligned};
+
+/// 一个 object 在哪里。每个 object 一份，要小。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// [`Index::segments`] 里的哪一个。
+    pub slot: u32,
+    /// 以 [`UNIT`] 计的位置。
+    pub at: u32,
+    pub len: u32,
+    /// 先后号的低 32 位：删除记录靠它认准是哪一条。
+    pub seq: u32,
+}
+
+impl Place {
+    pub fn new(slot: u32, e: &Entry) -> Self {
+        Self {
+            slot,
+            at: e.at,
+            len: e.value,
+            seq: e.short_seq(),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        UNIT + aligned(self.len.into())
+    }
+}
+
+/// 一个段文件里全部记录的列表在哪里。
+#[derive(Clone, Debug)]
+pub enum Listing {
+    /// 文件里的目录记录，从这里开始。
+    Disk(u64),
+    /// 文件里没有（正在写的、落盘失败停用的、有读不出来的地方的）。
+    Memory(Vec<Entry>),
+}
+
+/// 一个段文件。正在写的也在这里，它的列表由写的人拿着，这里是空的。
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub id: SegmentId,
+    pub name: String,
+    pub len: u64,
+    /// object 的记录一共占多少：在用的、删掉了的、没写完的尾巴。
+    pub objects: u64,
+    /// 其中在用的。
+    pub live: u64,
+    /// 里面的删除记录，说的是哪个段文件里的，各几条。
+    pub deletes: BTreeMap<SegmentId, u32>,
+    /// 由哪几个合并来。不知道（写着它的地方坏了）时没有。
+    pub sources: Option<Vec<Source>>,
+    pub active: bool,
+    /// 一共几条 object 和删除记录。
+    pub count: usize,
+    pub listing: Listing,
+    /// 有读不出来、认不出来的地方，不合并也不删，和原因。
+    pub kept: Option<String>,
+    /// 正在合并它。
+    pub merging: bool,
+}
+
+impl Segment {
+    pub fn path(&self) -> String {
+        path(&self.name)
+    }
+}
+
+/// `segment/` 里的一个文件从根目录算起的名字。
+pub fn path(name: &str) -> String {
+    format!("{}/{name}", super::files::SEGMENT)
+}
+
+/// 该删、还没有删掉的段文件：里面的都不算数了。
+#[derive(Clone, Debug)]
+pub struct Gone {
+    pub id: SegmentId,
+    pub name: String,
+    pub len: u64,
+}
+
+/// 整个读不懂的段文件：留着，不知道里面有什么。
+#[derive(Clone, Debug)]
+pub struct Unreadable {
+    pub name: String,
+    pub why: String,
+}
+
+/// 从索引里去掉了、还没有写下删除记录的一条。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deleted {
+    pub id: ObjectId,
+    pub target: SegmentId,
+    pub seq: u32,
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub objects: HashMap<ObjectId, Place>,
+    /// 按记进来的先后编号，编号不重用。
+    pub segments: BTreeMap<u32, Segment>,
+    pub gone: Vec<Gone>,
+    pub unreadable: Vec<Unreadable>,
+    pub deleted: Vec<Deleted>,
+    pub next_slot: u32,
+    pub next_number: u64,
+    pub next_seq: u64,
+}
+
+/// 哪些段文件里的记录还可能活过来：说到它们的删除记录要留着。
+pub struct Needs {
+    present: HashSet<SegmentId>,
+    /// 写着是由它们合并来的，还在。
+    merged: HashSet<SegmentId>,
+    /// 有的段文件不知道里面是什么：全部留着。
+    all: bool,
+}
+
+impl Needs {
+    /// 说到 `target` 的删除记录要不要留着：它还在，或者有一个现有的写着由它合并来——合并抄的时候删掉的，
+    /// 抄过去的那一条要靠它。
+    pub fn wants(&self, target: &SegmentId) -> bool {
+        self.present.contains(target) || self.copied(target)
+    }
+
+    /// 它里面的记录可能抄到了别的段文件里。
+    fn copied(&self, from: &SegmentId) -> bool {
+        self.all || self.merged.contains(from)
+    }
+}
+
+impl Index {
+    pub fn add_segment(&mut self, s: Segment) -> u32 {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.segments.insert(slot, s);
+        slot
+    }
+
+    /// 记下一个 object 在 `slot` 的 `e`；它的记录已经算进 [`Segment::objects`]。返回原来的地方。
+    pub fn insert(&mut self, slot: u32, e: &Entry) -> Option<Place> {
+        let place = Place::new(slot, e);
+        let old = self.objects.insert(e.id, place);
+        if let Some(old) = old {
+            self.unlive(old);
+        }
+        if let Some(s) = self.segments.get_mut(&slot) {
+            s.live += place.size();
+        }
+        old
+    }
+
+    fn unlive(&mut self, p: Place) {
+        if let Some(s) = self.segments.get_mut(&p.slot) {
+            s.live -= p.size();
+        }
+    }
+
+    /// 从索引里去掉，记着要写一条删除记录。返回它原来所在的段文件；没有这个 object 时没有。
+    pub fn delete(&mut self, id: ObjectId) -> Option<u32> {
+        let p = self.objects.remove(&id)?;
+        self.unlive(p);
+        let target = self.segments[&p.slot].id;
+        self.deleted.push(Deleted {
+            id,
+            target,
+            seq: p.seq,
+        });
+        Some(p.slot)
+    }
+
+    /// 除去 `without` 里的段文件（要合并掉的），哪些删除记录还要留着。
+    pub fn needs(&self, without: &[u32]) -> Needs {
+        let mut out = Needs {
+            present: self.gone.iter().map(|g| g.id).collect(),
+            merged: HashSet::new(),
+            all: !self.unreadable.is_empty(),
+        };
+        for (slot, s) in &self.segments {
+            if without.contains(slot) {
+                continue;
+            }
+            out.present.insert(s.id);
+            match &s.sources {
+                Some(from) => out.merged.extend(from.iter().map(|(id, _)| *id)),
+                None => out.all = true,
+            }
+        }
+        out
+    }
+
+    /// 有读不出来的地方：索引里没有的，不能说就是没有。返回一处的说明。
+    pub fn doubt(&self) -> Option<String> {
+        let (name, why) = match self.unreadable.first() {
+            Some(u) => (&u.name, &u.why),
+            None => (self.segments.values()).find_map(|s| Some((&s.name, s.kept.as_ref()?)))?,
+        };
+        Some(format!("段文件 {name} {why}"))
+    }
+
+    /// 合并一个段文件能腾出多少：删掉了的 object、没写完的尾巴、不用再留的删除记录。
+    pub fn dead(&self, s: &Segment, needs: &Needs) -> u64 {
+        if s.kept.is_some() {
+            return 0;
+        }
+        if self.unused(s, needs) {
+            return s.len;
+        }
+        let deletes = s.deletes.iter().filter(|(t, _)| !needs.wants(t));
+        self.dead_content(s) + deletes.map(|(_, n)| u64::from(*n) * UNIT).sum::<u64>()
+    }
+
+    /// 其中 object 的内容（删掉了的和没写完的）。
+    pub fn dead_content(&self, s: &Segment) -> u64 {
+        s.objects.saturating_sub(s.live)
+    }
+
+    /// 里面一个在用的、要留的都没有：整个删掉就行，不用抄。
+    pub fn unused(&self, s: &Segment, needs: &Needs) -> bool {
+        !s.active
+            && s.live == 0
+            && s.kept.is_none()
+            // 说自己里面的那一条的，跟着自己一起没有。
+            && !(s.deletes.keys()).any(|t| match *t == s.id {
+                true => needs.copied(t),
+                false => needs.wants(t),
+            })
+    }
+
+    /// 删掉了、还占着的一共多少。
+    pub fn reclaimable(&self) -> u64 {
+        let needs = self.needs(&[]);
+        let segments = self.segments.values().map(|s| self.dead(s, &needs));
+        segments.sum::<u64>() + self.gone.iter().map(|g| g.len).sum::<u64>()
+    }
+}

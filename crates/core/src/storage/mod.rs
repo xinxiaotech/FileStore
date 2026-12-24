@@ -7,6 +7,7 @@ pub mod local;
 pub mod managed;
 pub mod memory;
 mod root;
+pub mod segments;
 pub(crate) mod sys;
 pub(super) mod types;
 
@@ -45,10 +46,38 @@ impl DriverSource for Vec<std::sync::Arc<dyn Driver>> {
     }
 }
 
-/// 内置驱动的静态注册表。只有本地目录驱动；内存驱动只用于测试，不在其中。
+/// 内置驱动的静态注册表：把数据放在本机目录里的两种。内存驱动只用于测试，不在其中。
 pub fn builtin_drivers() -> Vec<std::sync::Arc<dyn Driver>> {
-    vec![std::sync::Arc::new(local::LocalDirDriver)]
+    vec![
+        std::sync::Arc::new(local::LocalDirDriver),
+        std::sync::Arc::new(segments::SegmentDriver),
+    ]
 }
+
+/// 这个驱动的存储位置是不是本机的一个目录，在配置项 `path` 里。
+pub fn is_local_directory(driver: &str) -> bool {
+    builtin_drivers().iter().any(|d| d.info().name == driver)
+}
+
+/// 只读地打开一个目录，恢复元数据库时用：是哪一种驱动的，看里面的身份标记；没有标记的按本地目录。
+/// 另外返回它是不是正被另一个实例使用。
+pub fn read_only(
+    path: &std::path::Path,
+) -> Result<(std::sync::Arc<dyn ObjectStore>, bool), StorageError> {
+    match root::layout_of(path)? {
+        root::Layout::Files => {
+            let s = local::LocalStore::read_only(path)?;
+            let in_use = s.in_use();
+            Ok((std::sync::Arc::new(s), in_use))
+        }
+        root::Layout::Segments => {
+            let s = segments::SegmentStore::read_only(path)?;
+            let in_use = s.in_use();
+            Ok((std::sync::Arc::new(s), in_use))
+        }
+    }
+}
+
 pub use types::{
     Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeStep, MergeUrgency,
     ObjectId, Stat,
@@ -62,6 +91,11 @@ pub trait Driver: Send + Sync {
 
     /// 检查一份配置是否有效，失败时返回可展示给用户的原因。
     fn check(&self, config: &Config) -> Result<(), String>;
+
+    /// 有哪些配置项，各是什么，给人看。外部驱动的在说明文件里。
+    fn settings(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
 
     /// 补上用户没填的配置项的默认值；添加存储位置时用，补上的一起记下来。
     fn complete(&self, config: Config) -> Config {

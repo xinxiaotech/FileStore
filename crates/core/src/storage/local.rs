@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::util::hex;
 
-use super::root::{LinkMode, OBJECT, Root, classify, probe_writable};
+use super::root::{Layout, LinkMode, OBJECT, Root, classify, probe_writable};
 use super::{
     Capabilities, Config, Driver, DriverInfo, Limits, LocationId, ObjectId, ObjectStore, Stat,
     StorageError, sys,
@@ -72,11 +72,25 @@ fn parse(config: &Config) -> Result<Parsed, String> {
 impl Driver for LocalDirDriver {
     fn info(&self) -> DriverInfo {
         DriverInfo {
-            name: "local-dir".into(),
+            name: Layout::Files.driver().into(),
             description: "把 object 存成本地目录下的文件".into(),
             default_limits: default_limits(),
             capabilities: Capabilities::default(),
         }
+    }
+
+    fn settings(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("path", "目录，要已经存在（必填）"),
+            (
+                "max_object_size",
+                "object 大小的上限，字节（可选，默认 1 GiB）",
+            ),
+            (
+                "link",
+                "hardlink 或 rename：把写好的文件放到位的办法，没有硬链接的文件系统（exFAT）用 rename（可选，默认 hardlink）",
+            ),
+        ]
     }
 
     fn check(&self, config: &Config) -> Result<(), String> {
@@ -109,7 +123,7 @@ pub struct LocalStore {
 impl LocalStore {
     fn open(p: Parsed) -> Result<Self, StorageError> {
         Ok(Self {
-            root: Root::open(p.path, p.link)?,
+            root: Root::open(p.path, p.link, Layout::Files)?,
             limits: p.limits,
         })
     }
@@ -118,7 +132,7 @@ impl LocalStore {
     /// 可写，也不要求它是存储位置。正被另一个实例使用时照样能读（见 [`LocalStore::in_use`]）。
     pub fn read_only(path: &Path) -> Result<Self, StorageError> {
         Ok(Self {
-            root: Root::read_only(path.to_path_buf())?,
+            root: Root::read_only(path.to_path_buf(), Layout::Files)?,
             limits: default_limits(),
         })
     }
@@ -198,7 +212,7 @@ impl ObjectStore for LocalStore {
     }
 
     fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
-        self.root.claim(expected)
+        self.root.claim(expected).map(drop)
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {

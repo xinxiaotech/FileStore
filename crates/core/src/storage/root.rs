@@ -94,9 +94,11 @@ enum Hold {
     Closed,
 }
 
-/// 写入时在 incoming/ 里起的临时文件名的开头：object 的和快照的。之后是 `.` 和 32 个十六进制字符。
+/// 写入时在 incoming/ 里起的临时文件名的开头：object 的、合并的和快照的。之后是 `.` 和 32 个十六进制字符。
 /// 目录成为存储位置之前里面就可能有别人的文件，用日期、校验和起的名字不能和它一样。
 pub const OBJECT: &str = "filestore-object";
+/// 合并时抄出来的段文件。
+pub const SEGMENT_TEMP: &str = "filestore-segment";
 const SNAPSHOT: &str = "filestore-snapshot";
 
 /// 一个新的临时文件名：每次写入各用各的，互不冲突。
@@ -107,10 +109,74 @@ pub fn temp_name(what: &str) -> String {
 /// 是不是 [`temp_name`] 起的名字。
 pub fn is_temp_name(name: &str) -> bool {
     name.split_once('.').is_some_and(|(what, tag)| {
-        matches!(what, OBJECT | SNAPSHOT)
+        matches!(what, OBJECT | SEGMENT_TEMP | SNAPSHOT)
             && tag.len() == 32
             && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+/// 数据在根目录里怎么放。写在身份标记的第二行：两种驱动不会认错，把另一种的当成“里面什么都没有”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// 一个 object 一个文件。标记里没有第二行。
+    Files,
+    /// 段文件。
+    Segments,
+}
+
+impl Layout {
+    pub fn driver(self) -> &'static str {
+        match self {
+            Self::Files => "local-dir",
+            Self::Segments => "local-segments",
+        }
+    }
+
+    fn marker(self, id: LocationId) -> String {
+        match self {
+            Self::Files => id.to_string(),
+            Self::Segments => format!("{id}\n{}\n", self.driver()),
+        }
+    }
+
+    /// 标记里写的驱动是不是它。
+    fn check(self, marker: &str) -> Result<(), StorageError> {
+        let found = driver_in(marker);
+        if found == self.driver() {
+            return Ok(());
+        }
+        Err(StorageError::NeedsAttention(format!(
+            "这个目录是驱动 {found} 的存储位置，不能用 {} 打开：要用 {found}",
+            self.driver()
+        )))
+    }
+}
+
+/// 身份标记里写的是哪个驱动的。
+fn driver_in(marker: &str) -> &str {
+    let second = marker.lines().nth(1).unwrap_or("").trim();
+    match second {
+        "" => Layout::Files.driver(),
+        name => name,
+    }
+}
+
+/// 目录是哪一种驱动的存储位置；没有身份标记的算本地目录。
+pub fn layout_of(path: &Path) -> Result<Layout, StorageError> {
+    let marker = match fs::read_to_string(path.join(".location")) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Layout::Files),
+        Err(e) => return Err(classify(&e)),
+    };
+    let name = driver_in(&marker);
+    [Layout::Files, Layout::Segments]
+        .into_iter()
+        .find(|l| l.driver() == name)
+        .ok_or_else(|| {
+            StorageError::NeedsAttention(format!(
+                "这个目录是驱动 {name} 的存储位置，这个版本没有这个驱动"
+            ))
+        })
 }
 
 struct Inner {
@@ -122,6 +188,7 @@ struct Inner {
 pub struct Root {
     path: PathBuf,
     link: LinkMode,
+    layout: Layout,
     device: u64,
     /// 打开时看的，见 [`super::ObjectStore::network`]。
     network: bool,
@@ -131,7 +198,7 @@ pub struct Root {
 }
 
 impl Root {
-    pub fn open(path: PathBuf, link: LinkMode) -> Result<Self, StorageError> {
+    pub fn open(path: PathBuf, link: LinkMode, layout: Layout) -> Result<Self, StorageError> {
         let meta = fs::metadata(&path).map_err(|e| classify(&e))?;
         if !meta.is_dir() {
             return Err(StorageError::NeedsAttention(format!(
@@ -143,6 +210,7 @@ impl Root {
             network: sys::on_network(&path),
             path,
             link,
+            layout,
             device: device_of(&meta),
             inner: Mutex::new(Inner {
                 hold: Hold::Unclaimed,
@@ -153,10 +221,17 @@ impl Root {
     }
 
     /// 只读地打开：什么也不建、不删，不要求目录可写，也不要求它是存储位置。
-    pub fn read_only(path: PathBuf) -> Result<Self, StorageError> {
-        let root = Self::open(path, LinkMode::HardLink)?;
+    pub fn read_only(path: PathBuf, layout: Layout) -> Result<Self, StorageError> {
+        let root = Self::open(path, LinkMode::HardLink, layout)?;
+        if let Some(marker) = root.read_marker(false)? {
+            layout.check(&marker)?;
+        }
         root.inner.lock().unwrap().hold = Hold::ReadOnly;
         Ok(root)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.inner.lock().unwrap().hold, Hold::ReadOnly)
     }
 
     pub fn path(&self) -> &Path {
@@ -256,6 +331,15 @@ impl Root {
     }
 
     fn read_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
+        let Some(marker) = self.read_marker(from_device)? else {
+            return Ok(None);
+        };
+        parse_hex16(marker.lines().next().unwrap_or(""))
+            .map(|b| Some(LocationId(b)))
+            .ok_or_else(|| StorageError::NeedsAttention("身份标记内容无法识别".into()))
+    }
+
+    fn read_marker(&self, from_device: bool) -> Result<Option<String>, StorageError> {
         let read = || {
             let mut f = File::open(self.marker())?;
             if from_device {
@@ -264,9 +348,7 @@ impl Root {
             io::read_to_string(&mut f)
         };
         match read() {
-            Ok(s) => parse_hex16(&s)
-                .map(|b| Some(LocationId(b)))
-                .ok_or_else(|| StorageError::NeedsAttention("身份标记内容无法识别".into())),
+            Ok(s) => Ok(Some(s)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // 标记不存在，区分“目录不见了”和“这个目录没有标记”。
                 if self.path.is_dir() {
@@ -330,16 +412,19 @@ impl Root {
         make_dir(&self.path, sub)
     }
 
-    pub fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
+    /// 接入：核对身份和是哪一种驱动的，上锁，清理临时文件。已经接入过的返回假。
+    pub fn claim(&self, expected: LocationId) -> Result<bool, StorageError> {
         let matches = || Ok::<_, StorageError>(self.check_identity(false)? == Some(expected));
         if !matches()? {
             return Err(StorageError::IdentityMismatch);
         }
+        self.layout
+            .check(&self.read_marker(false)?.unwrap_or_default())?;
         {
             let mut inner = self.inner.lock().unwrap();
             match inner.hold {
                 Hold::Unclaimed => self.take_lock(&mut inner)?,
-                Hold::Locked(_) => return Ok(()),
+                Hold::Locked(_) => return Ok(false),
                 Hold::ReadOnly => return Err(StorageError::ReadOnly),
                 Hold::Closed => return Err(StorageError::Unavailable),
             }
@@ -350,7 +435,15 @@ impl Root {
             return Err(StorageError::IdentityMismatch);
         }
         self.clean_incoming();
-        Ok(())
+        Ok(true)
+    }
+
+    /// 接入之后没能用起来：放开锁，回到刚打开的样子。
+    pub fn release(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.hold, Hold::Locked(_)) {
+            inner.hold = Hold::Unclaimed;
+        }
     }
 
     /// 写入身份标记，把目录变成存储位置；`sub` 是放数据的目录，一起建好。
@@ -386,7 +479,7 @@ impl Root {
                 });
             }
         };
-        f.write_all(hex(&id.0).as_bytes())
+        f.write_all(self.layout.marker(id).as_bytes())
             .map_err(|e| classify(&e))?;
         f.sync_all().map_err(|e| classify(&e))?;
         make_dir(&self.path, Path::new("incoming")).map_err(|e| classify(&e))?;
