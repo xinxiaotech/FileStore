@@ -8,7 +8,7 @@ use super::multi_location::{Multi, lid};
 use super::recovered_keys::Files;
 use crate::data::{BlobId, DropWaiting};
 use crate::placement::{DesiredState, Policy, ReplicaRequirementClause, Selector};
-use crate::storage::ObjectId;
+use crate::storage::{ObjectId, StorageError};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
@@ -172,5 +172,52 @@ fn not_waiting_ends_when_the_copy_turns_out_to_be_missing() {
     assert!(m.controls[0].contains(object));
     m.set_offline(1, false);
     m.layer.check().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+// ---- 读不出来 ----
+
+/// 代替它的那份读不出来：文件留着，两份都不每分钟重读，用户看得到为什么；过一小时再试，好了就删。
+#[test]
+fn an_unreadable_copy_does_not_make_the_file_be_read_every_minute() {
+    let (m, id, object) = not_waited();
+    m.set_offline(1, false);
+    let error = StorageError::Transient("I/O error".into());
+    m.controls[1].fail_object(object, Some(error));
+    let gets = || m.controls.iter().map(|c| c.gets()).sum::<usize>();
+    assert_eq!(m.layer.reclaim().unwrap(), 0);
+    let before = gets();
+    for _ in 0..30 {
+        m.clock.advance(Duration::from_secs(60));
+        assert_eq!(m.layer.reclaim().unwrap(), 0);
+    }
+    assert_eq!(gets(), before, "一小时之内不再读");
+    let shown = m.layer.unconfirmed().unwrap();
+    assert_eq!((shown.objects, shown.at.get(&lid(1))), (1, Some(&1)));
+    m.controls[1].fail_object(object, None);
+    m.clock.advance(Duration::from_secs(3600));
+    assert_eq!(m.layer.reclaim().unwrap(), 1);
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(m.layer.unconfirmed().unwrap().objects, 0);
+}
+
+/// 要删的文件自己读不出来、别处又没有记录：也留着，也不每分钟重读。
+#[test]
+fn an_unreadable_last_file_is_kept_and_not_read_every_minute() {
+    let (m, id, object) = not_waited();
+    let gone = "DELETE FROM replica";
+    m.meta.with(|c| Ok(c.execute(gone, [])?)).unwrap();
+    let error = StorageError::Transient("I/O error".into());
+    m.controls[0].fail_object(object, Some(error));
+    assert_eq!(m.layer.reclaim().unwrap(), 0);
+    let before = m.controls[0].gets();
+    for _ in 0..30 {
+        m.clock.advance(Duration::from_secs(60));
+        assert_eq!(m.layer.reclaim().unwrap(), 0);
+    }
+    assert_eq!(m.controls[0].gets(), before);
+    m.controls[0].fail_object(object, None);
+    m.clock.advance(Duration::from_secs(3600));
+    assert_eq!(m.layer.reclaim().unwrap(), 0);
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }

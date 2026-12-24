@@ -304,7 +304,8 @@ impl DataLayer {
     ///   它；
     /// - 别处一份记录也没有、这个文件又是好的：它就是最后一份，又记成副本。
     ///
-    /// 这个文件自己也坏了的，没有什么可留的。说不准的（读不到、没有密钥）下次再看。
+    /// 这个文件自己也坏了的，没有什么可留的。说不准的（读不到、没有密钥）过一阵再看，
+    /// 期间不一遍遍重读。
     pub(super) fn still_needed(
         &self,
         object: ObjectId,
@@ -337,7 +338,11 @@ impl DataLayer {
         let Some((size, checksum)) = known else {
             return Ok(false);
         };
-        let mut others = self.replicas_with_recent(object, self.clock.now())?.counted;
+        let Some(of) = self.confirming(object)? else {
+            return Ok(false);
+        };
+        let recorded = self.replicas_with_recent(object, of.began)?;
+        let mut others = recorded.counted.clone();
         // 这个文件就是记着的那份副本，回收自己会看到。
         if others.iter().any(|r| (r.loc, r.key) == (loc, key)) {
             return Ok(false);
@@ -353,12 +358,15 @@ impl DataLayer {
         };
         if others.is_empty() {
             // 这里还有同一个 object 被隔离的一份：一个存储位置只记得下一份，等那份处理掉。
-            if taken {
+            if taken || self.known_unreadable(&of, &recorded).at.contains(&loc) {
                 return Ok(true);
             }
             return Ok(match good(loc, key) {
                 Some(false) => false,
-                None => true,
+                None => {
+                    self.kept_unread(&of, &[(loc, ReplicaCheck::Unreachable)])?;
+                    true
+                }
                 Some(true) => {
                     self.unclaim(object, loc, key)?;
                     self.record_refound(object, loc, key, size as u64, checksum)?;
@@ -388,7 +396,13 @@ impl DataLayer {
                 return Ok(true);
             }
         }
+        // 不久前读过、没有结果的，现在再读也一样。
+        let bad = self.known_unreadable(&of, &recorded).at;
+        if bad.contains(&loc) || others.iter().any(|r| bad.contains(&r.loc)) {
+            return Ok(true);
+        }
         others.sort_by_key(|r| self.over_network(r.loc));
+        let mut unread = Vec::new();
         let mut gone = Vec::new();
         for r in &others {
             match good(r.loc, r.key) {
@@ -397,14 +411,20 @@ impl DataLayer {
                     return Ok(false);
                 }
                 Some(false) => gone.push(r.loc),
-                None => {}
+                None => unread.push((r.loc, ReplicaCheck::Unreachable)),
             }
         }
         match good(loc, key) {
             Some(false) => return Ok(false),
-            None => return Ok(true),
+            None => {
+                unread.push((loc, ReplicaCheck::Unreachable));
+                self.kept_unread(&of, &unread)?;
+                return Ok(true);
+            }
             Some(true) => {}
         }
+        unread.extend(gone.iter().map(|l| (*l, ReplicaCheck::Missing)));
+        self.kept_unread(&of, &unread)?;
         self.meta.with(|c| {
             let tx = c.transaction()?;
             for l in gone {
@@ -415,6 +435,20 @@ impl DataLayer {
         })?;
         self.unclaim(object, loc, key)?;
         Ok(true)
+    }
+
+    /// 因为 `bad` 里的几份没有读出好的内容，一个等着删的文件先留着：记下来，一段时间里不再读它们，也让
+    /// 用户看得到（见 `unreadable` 模块）。
+    fn kept_unread(
+        &self,
+        of: &Confirming,
+        bad: &[(LocationId, ReplicaCheck)],
+    ) -> Result<(), DataError> {
+        for (loc, found) in bad {
+            self.remember_unreadable(of, *loc, *found)?;
+        }
+        self.unreadable.lock().unwrap().block(of.object, of.size);
+        Ok(())
     }
 
     /// 要删的文件还有用：以前认领过、没有删成的，也重新算能用。用户说过不等哪个存储位置的，也不再算：

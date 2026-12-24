@@ -2429,7 +2429,7 @@ fn unread_text(
     name: &impl Fn(&filestore_core::storage::LocationId) -> String,
 ) -> String {
     let mut out = format!(
-        "{} 个 object 的其他副本读不出来，多余的、到期的副本先留着",
+        "{} 个 object 的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着",
         u.objects
     );
     if !u.at.is_empty() {
