@@ -570,16 +570,19 @@ impl Engine {
             .and_then(|end| m.file.sync().map(|()| end))
             .map_err(Stopped::Output)?;
         let name = path(&m.id.file_name());
-        self.files.rename(&m.tmp, &name).map_err(Stopped::Output)?;
-        if let Err(e) = self.files.sync_dir() {
-            // 名字说不准有没有落盘：旧的照用，去掉新的。目录落盘之前它都可能还在。
+        let placed = match self.files.rename(&m.tmp, &name) {
+            Ok(()) => (self.files.sync_dir()).map_err(|e| Stopped::Other(classify(&e))),
+            // 报了错也可能其实做成了：网络上的目录丢了回答时就是这样。
+            Err(e) => Err(Stopped::Output(e)),
+        };
+        if placed.is_err() {
+            // 名字说不准在不在、有没有落盘：旧的照用，去掉新的。去掉并落盘之前它都可能还在。
             let mut s = self.lock();
             let slot = m.settle(&mut s.index);
             let new = s.index.segments.remove(&slot).expect("刚放进去");
             s.index.gone.push(new.into());
-            return Err(Stopped::Other(classify(&e)));
         }
-        Ok(true)
+        placed.map(|()| true)
     }
 
     /// 索引改指新的，删掉旧的。返回腾出多少。

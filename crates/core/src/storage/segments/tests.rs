@@ -157,6 +157,39 @@ fn segment_id(n: u64) -> SegmentId {
     }
 }
 
+/// 改名其实做成了，却报告出错：新的也在盘上，要算上它。
+#[test]
+fn a_merged_file_whose_rename_only_seemed_to_fail_is_not_forgotten() {
+    let mut met = 0;
+    for at in 1..25 {
+        let sim = Sim::new(1);
+        let e = open(&sim);
+        fill(&e, [3, 4, 5]);
+        e.delete(oid(3)).unwrap();
+        e.flush().unwrap();
+        let before = sim.segments().len();
+        sim.fault_after(at, Fault::Done);
+        let failed = (0..10).any(|_| e.merge_step(1 << 20, MergeUrgency::All).is_err());
+        sim.no_fault();
+        met += u32::from(failed && sim.segments().len() > before);
+        // 抄过去的那些删掉了，它里面的也要一起没有。
+        e.delete(oid(5)).unwrap();
+        e.flush().unwrap();
+        merge_all(&e, MergeUrgency::All);
+        assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+        for name in sim.segments() {
+            let bytes = sim.read(&name);
+            let there = bytes.windows(content(5).len()).any(|w| w == content(5));
+            assert!(!there, "第 {at} 步：{name}");
+        }
+        drop(e);
+        let e = open(&sim.power_cut(Unsynced::Mixed, at));
+        assert_gone(&e, [3, 5]);
+        assert_there(&e, [4]);
+    }
+    assert!(met > 0);
+}
+
 #[test]
 fn what_waits_together_is_synced_once() {
     let sim = Sim::new(1);

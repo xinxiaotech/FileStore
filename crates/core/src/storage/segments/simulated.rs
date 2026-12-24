@@ -76,6 +76,15 @@ pub enum Unsynced {
 pub enum Fault {
     Io,
     Full,
+    /// 其实做成了，却报告出错：网络上的目录丢了回答时就是这样。
+    Done,
+}
+
+impl Fault {
+    /// 照样做这一步。
+    fn done(fault: Option<Fault>) -> bool {
+        matches!(fault, None | Some(Fault::Done))
+    }
 }
 
 struct World {
@@ -128,6 +137,12 @@ impl World {
         Ok(self.fault.filter(|(n, _)| *n == self.steps).map(|f| f.1))
     }
 
+    /// 做成了的一步怎样回答。
+    fn ended(&self, fault: Option<Fault>) -> io::Result<()> {
+        self.alive()?;
+        fault.map_or(Ok(()), |f| Err(failure(f)))
+    }
+
     fn used(&self) -> u64 {
         let named = self.names.values().map(|i| self.files[i].now.len() as u64);
         named.sum()
@@ -137,6 +152,7 @@ impl World {
 fn failure(f: Fault) -> io::Error {
     match f {
         Fault::Io => io::Error::other("模拟的设备错误"),
+        Fault::Done => io::Error::other("模拟的设备错误，其实做成了"),
         Fault::Full => io::ErrorKind::StorageFull.into(),
     }
 }
@@ -366,6 +382,22 @@ impl Sim {
         let i = w.names[name];
         w.files.get_mut(&i).unwrap().bad.push(at);
     }
+
+    /// 又都读得出来了。
+    pub fn heal(&self) {
+        for d in self.world().files.values_mut() {
+            d.bad.clear();
+        }
+    }
+
+    /// 拿走一个文件，返回它的内容；用 [`Self::write`] 放回来。只在都落了盘的时候。
+    pub fn take(&self, name: &str) -> Vec<u8> {
+        let bytes = self.read(name);
+        let mut w = self.world();
+        w.names.remove(name);
+        w.durable_names.remove(name);
+        bytes
+    }
 }
 
 impl Files for Sim {
@@ -374,7 +406,8 @@ impl Files for Sim {
         if w.names.contains_key(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        if let Some(f) = w.step()? {
+        let fault = w.step()?;
+        if let Some(f) = fault.filter(|_| !Fault::done(fault)) {
             return Err(failure(f));
         }
         let file = w.next;
@@ -383,9 +416,7 @@ impl Files for Sim {
         let c = NameChange::Add(name.into(), file);
         apply(&mut w.names, &c);
         w.pending_names.push(c);
-        if w.off {
-            return Err(off());
-        }
+        w.ended(fault)?;
         Ok(Arc::new(SimFile {
             sim: self.clone(),
             file,
@@ -412,14 +443,15 @@ impl Files for Sim {
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut w = self.world();
-        if let Some(f) = w.step()? {
+        let fault = w.step()?;
+        if let Some(f) = fault.filter(|_| !Fault::done(fault)) {
             return Err(failure(f));
         }
         let file = *w.names.get(from).ok_or(io::ErrorKind::NotFound)?;
         let c = NameChange::Rename(from.into(), to.into(), file);
         apply(&mut w.names, &c);
         w.pending_names.push(c);
-        w.alive()
+        w.ended(fault)
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -431,25 +463,27 @@ impl Files for Sim {
         if w.stays.contains(name) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if let Some(f) = w.step()? {
+        let fault = w.step()?;
+        if let Some(f) = fault.filter(|_| !Fault::done(fault)) {
             return Err(failure(f));
         }
         let c = NameChange::Remove(name.into());
         apply(&mut w.names, &c);
         w.pending_names.push(c);
-        w.alive()
+        w.ended(fault)
     }
 
     fn sync_dir(&self) -> io::Result<()> {
         let mut w = self.world();
-        if let Some(f) = w.step()? {
+        let fault = w.step()?;
+        if let Some(f) = fault.filter(|_| !Fault::done(fault)) {
             return Err(failure(f));
         }
         w.alive()?;
         for c in std::mem::take(&mut w.pending_names) {
             apply(&mut w.durable_names, &c);
         }
-        Ok(())
+        w.ended(fault)
     }
 
     fn free(&self) -> io::Result<u64> {
@@ -482,7 +516,7 @@ impl SegmentFile for SimFile {
         let mut w = self.sim.world();
         let fault = w.step()?;
         let mut n = buf.len();
-        if fault.is_some() || w.short {
+        if !Fault::done(fault) || w.short {
             n = w.random.below(n as u64) as usize + usize::from(fault.is_none());
         }
         let mut full = false;
@@ -512,7 +546,7 @@ impl SegmentFile for SimFile {
         w.random.next();
         let d = w.files.get_mut(&self.file).unwrap();
         let pending = std::mem::take(&mut d.pending);
-        if let Some(f) = fault {
+        if let Some(f) = fault.filter(|_| !Fault::done(fault)) {
             // 出错之前有一些已经写下去了。
             for (at, b) in pending.iter().flat_map(sectors) {
                 match random.chance(50) {
@@ -525,7 +559,7 @@ impl SegmentFile for SimFile {
         for (at, b) in pending {
             put(&mut d.durable, at, &b);
         }
-        Ok(())
+        w.ended(fault)
     }
 
     fn len(&self) -> io::Result<u64> {
