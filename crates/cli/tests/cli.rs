@@ -623,6 +623,25 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     assert!(out.contains("复制 0"), "{out}");
 }
 
+/// 写入时只写写缓存（同时写 0 份持久副本）时，不能单独去掉写缓存：那样写入时什么都没写。
+#[test]
+fn the_write_cache_cannot_be_taken_away_while_nothing_else_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let policy = |args: &[&str]| run(&db, &[&["fs", "policy"], args].concat(), None);
+    let set = policy(&["--write-cache", "tier=ssd", "--concurrent-copies", "0"]);
+    assert!(set.status.success());
+    let before = ok(&db, &["fs", "policy"], None);
+    assert!(before.contains("同时写持久副本 0 份"), "{before}");
+    let out = policy(&["--write-cache", ""]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("写缓存"), "{said}");
+    assert_eq!(ok(&db, &["fs", "policy"], None), before);
+    let both = policy(&["--write-cache", "", "--concurrent-copies", "all"]);
+    assert!(both.status.success());
+}
+
 #[test]
 fn files_and_directories_by_path() {
     let dir = tempfile::tempdir().unwrap();

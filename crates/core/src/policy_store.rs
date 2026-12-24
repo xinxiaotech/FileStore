@@ -1970,6 +1970,16 @@ mod tests {
         );
     }
 
+    /// 备用存储位置的条件写得不对的不收，写对了的去掉多余的空白。
+    #[test]
+    fn fallback_conditions_are_checked_and_written_one_way() {
+        for bad in ["media", "=hdd", "media=hdd,", "media=hdd,,a=b", ""] {
+            assert!(parse_selector(bad).is_err(), "{bad}");
+        }
+        let sel = parse_selector(" media=hdd , place = home ").unwrap();
+        assert_eq!(sel.to_stored(), "media=hdd,place=home");
+    }
+
     /// 加一条存储位置的记录，返回它的 id。
     fn add_location(meta: &Meta, n: u8, name: &str) -> LocationId {
         let id = LocationId([n; 16]);
