@@ -549,7 +549,7 @@ impl Report {
             Report::Benchmark(r) => r.message(),
             Report::Rewrite(r) => format!("{cancelled}{}", r.message()),
             Report::Reconcile(r) => format!(
-                "{cancelled}调和：检查 {}，复制 {}，移除 {}，未达成 {}，出错 {}{}",
+                "{cancelled}调和：看了 {} 个 object，复制 {}，移除 {}，未达成 {}，出错 {}{}",
                 r.checked,
                 r.copied,
                 r.removed,

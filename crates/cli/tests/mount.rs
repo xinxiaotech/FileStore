@@ -1570,7 +1570,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
 
 /// 前台运行的 mount 在命令行上给的挂载只在这次运行里有效：命令行和网页都不能给它勾自动挂载。
 /// 它的挂载点有一条自动挂载的记录时：记录挂上了、选项也相同，照常运行；不同的，什么也不挂，
-/// 说明怎么办（没有常驻进程时 `mounts auto <目录> --off` 直接去掉本机配置里的记录）。
+/// 说明怎么办（没有常驻进程时 `mounts auto <目录> off` 直接去掉本机配置里的记录）。
 #[test]
 fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpoint() {
     use std::io::{BufRead, BufReader};
@@ -1752,7 +1752,7 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
     stop(fg);
 }
 
-/// 没有常驻进程时，`mounts auto <目录> --off` 直接去掉本机配置里的记录；没有这条记录时说明。
+/// 没有常驻进程时，`mounts auto <目录> off` 直接去掉本机配置里的记录；没有这条记录时说明。
 #[test]
 fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
     use std::io::{BufRead, BufReader};

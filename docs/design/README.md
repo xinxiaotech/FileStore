@@ -36,4 +36,4 @@
 - 界面
   - 网页界面的预期样子在 `web/ui` 的展示页里（`npm run dev` 后打开 `/showcase.html`），不是文档
 - 测量
-  - [benchmarks.md](measurements.md) — 一组粗略测量和发现的问题
+  - [measurements.md](measurements.md) — 一组粗略测量和发现的问题
