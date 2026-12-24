@@ -39,19 +39,25 @@ pub trait SegmentFile: Send + Sync {
     }
 }
 
-pub fn read_exact(f: &dyn SegmentFile, mut buf: &mut [u8], mut at: u64) -> io::Result<()> {
-    while !buf.is_empty() {
-        match f.read_at(buf, at) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buf = &mut buf[n..];
-                at += n as u64;
-            }
+/// 读满 `buf`，或者读到文件末尾为止；返回读到多少。
+pub fn read_up_to(f: &dyn SegmentFile, buf: &mut [u8], at: u64) -> io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        match f.read_at(&mut buf[done..], at + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(done)
+}
+
+pub fn read_exact(f: &dyn SegmentFile, buf: &mut [u8], at: u64) -> io::Result<()> {
+    match read_up_to(f, buf, at)? {
+        n if n < buf.len() => Err(io::ErrorKind::UnexpectedEof.into()),
+        _ => Ok(()),
+    }
 }
 
 pub fn write_all(f: &dyn SegmentFile, mut buf: &[u8], mut at: u64) -> io::Result<()> {

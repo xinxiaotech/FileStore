@@ -104,6 +104,59 @@ fn many_small_files_go_into_one_segment_and_come_back() {
     assert_eq!(cat(&db, "/8"), noise(8, 24000));
 }
 
+/// 段文件里坏一处，不管坏在记录的开头还是内容里，检查说得出，调和从另一份补回来，之后这边单独也读得出来。
+#[test]
+fn damage_in_a_segment_is_found_and_repaired_from_the_other_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let [one, two] = ["one", "two"].map(|d| dir.path().join(d));
+    create_fs(&db, &[]);
+    for (name, driver, disk) in [("d1", "local-segments", &one), ("d2", "local-dir", &two)] {
+        std::fs::create_dir(disk).unwrap();
+        ok(&db, &add(name, driver, &format!("path={}", disk.display())));
+    }
+    ok(&db, &["policy", "set", "--copies", "2"]);
+    // 最后几个小：停下时不为它们再写一遍目录，开头坏了就认不出是谁。
+    let size = |n: u64| if n < 6 { 20_000 } else { 300 };
+    for n in 0..9 {
+        put(&db, &format!("/{n}"), &noise(n, size(n)));
+    }
+    ok(&db, &["maintain", "reconcile"]);
+    let all = segments(&one);
+    assert_eq!(all.len(), 1);
+    let whole = std::fs::read(&all[0]).unwrap();
+    let place = |n: u64| {
+        let want = noise(n, size(n));
+        let at = whole.windows(64).position(|w| w == &want[..64]);
+        at.expect("内容原样在段文件里")
+    };
+    // 开头坏了、内容坏了、两处都坏了，和开头坏了而且目录里没有的。
+    let mut bytes = whole.clone();
+    bytes[place(1) - 64 + 20] ^= 1;
+    bytes[place(2) + 100] ^= 1;
+    bytes[place(3) - 64 + 20] ^= 1;
+    bytes[place(3) + 100] ^= 1;
+    bytes[place(8) - 64 + 20] ^= 1;
+    std::fs::write(&all[0], bytes).unwrap();
+
+    let checked = run(&db, &["check"], b"");
+    let checked = String::from_utf8_lossy(&checked.stdout).into_owned();
+    // 只坏了开头、目录里有的，内容核对得过，还能用。
+    assert!(checked.contains("丢失 1，损坏 2，读不到 0"), "{checked}");
+    // 坏了的留到用户确认删掉，同一个地方才再放一份。
+    ok(&db, &["maintain", "quarantine", "delete", "--all", "--yes"]);
+    ok(&db, &["maintain", "reclaim", "--now", "--yes"]);
+    ok(&db, &["maintain", "reconcile"]);
+    let checked = ok(&db, &["check"]);
+    assert!(checked.contains("丢失 0，损坏 0，读不到 0"), "{checked}");
+    // 只剩这一份时都对。
+    ok(&db, &["location", "offline", "d2"]);
+    std::fs::rename(&two, dir.path().join("away")).unwrap();
+    for n in 0..9 {
+        assert_eq!(cat(&db, &format!("/{n}")), noise(n, size(n)), "{n}");
+    }
+}
+
 #[test]
 fn a_location_of_one_driver_is_not_taken_over_by_the_other() {
     let dir = tempfile::tempdir().unwrap();

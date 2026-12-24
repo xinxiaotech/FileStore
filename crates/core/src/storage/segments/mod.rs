@@ -26,8 +26,8 @@ pub use driver::{SegmentDriver, SegmentStore};
 
 use super::root::classify;
 use super::{LocationId, ObjectId, StorageError};
-use files::{Files, INCOMING, SEGMENT, SegmentFile, read_exact, write_all};
-use format::{Kind, RecordHead, UNIT};
+use files::{Files, INCOMING, SEGMENT, SegmentFile, read_up_to, write_all};
+use format::UNIT;
 use index::Index;
 use merge::Merging;
 use writer::{Queue, Writer};
@@ -149,12 +149,13 @@ impl Engine {
         self.state.lock().unwrap()
     }
 
-    /// 读出一个 object 的内容。不核对内容的校验和：上层本来就要核对。
+    /// 读出一个 object 的内容。不核对内容的校验和，记录的开头坏了也照样给出内容：上层本来就要核对，对得上
+    /// 就能用，对不上就当作这份副本坏了，从别处补回来。只有设备真的读不出来才报错。
     fn get(&self, id: ObjectId, from_device: bool) -> Result<Vec<u8>, StorageError> {
         let mut missing = String::new();
         // 查到之后、打开之前，合并可能把它搬走了：再查一次。
         for _ in 0..5 {
-            let (place, segment, name) = {
+            let (place, name) = {
                 let s = self.lock();
                 let Some(p) = s.index.objects.get(&id) else {
                     return Err(match s.index.doubt() {
@@ -165,7 +166,7 @@ impl Engine {
                     });
                 };
                 let segment = &s.index.segments[&p.slot];
-                (*p, segment.id, segment.path())
+                (*p, segment.path())
             };
             let file = match self.files.open(&name, false) {
                 Ok(f) => f,
@@ -181,18 +182,13 @@ impl Engine {
                 self.skip_cache(&*file, place.slot, at, at + data.len() as u64);
             }
             let bad = |why: String| StorageError::Transient(format!("{name} 第 {at} 字节处{why}"));
-            read_exact(&*file, &mut data, at).map_err(|e| match classify(&e) {
+            let read = read_up_to(&*file, &mut data, at).map_err(|e| match classify(&e) {
                 StorageError::Transient(_) => bad(format!("读不出来：{e}")),
                 e => e,
             })?;
-            let head = data[..UNIT as usize].try_into().unwrap();
-            return match RecordHead::decode(&segment, at, &head) {
-                Some(h) if h.kind == Kind::Object && h.id == id.0 && h.value == place.len => {
-                    data.drain(..UNIT as usize);
-                    Ok(data)
-                }
-                _ => Err(bad("坏了，读到的不是这个 object".into())),
-            };
+            data.truncate(read);
+            data.drain(..read.min(UNIT as usize));
+            return Ok(data);
         }
         Err(StorageError::Transient(format!("{missing} 不见了")))
     }

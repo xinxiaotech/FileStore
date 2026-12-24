@@ -1023,6 +1023,30 @@ fn a_merged_file_stays_while_its_source_cannot_be_removed() {
     assert!(checked > 0);
 }
 
+/// 记录的开头坏了，内容是好的：照样给出，上层核对得过就能用。内容坏了的也给出，让上层认出这份坏了。
+#[test]
+fn a_damaged_head_is_not_a_temporary_error() {
+    for (at_byte, right) in [(20, true), (70, false)] {
+        let sim = Sim::new(1);
+        let e = open(&sim);
+        fill(&e, [1, 5]);
+        e.close(true);
+        let (name, at) = place(&e, 1);
+        let mut b = sim.read(&name);
+        b[at.start as usize + at_byte] ^= 1;
+        sim.write(&name, b);
+        let e = open(&sim);
+        let got = e.get(oid(1), true).unwrap();
+        assert_eq!(got == content(1), right);
+        // 读着的时候文件短了：给出还在的，不说是读不出来。
+        let (name, at) = place(&e, 5);
+        let mut b = sim.read(&name);
+        b.truncate(at.start as usize + 100);
+        sim.write(&name, b);
+        assert_eq!(e.get(oid(5), false).unwrap(), content(5)[..36]);
+    }
+}
+
 /// 写一点就停一次：不会每次都多一份全部的目录；以前的目录算在能腾出来的里面。
 #[test]
 fn many_short_runs_do_not_fill_the_disk_with_directories() {
