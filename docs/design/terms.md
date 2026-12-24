@@ -77,6 +77,10 @@
 | 启用（驱动） | enable，状态 `enabled` | `driver enable`、`driver disable` | 用户同意在这台机器上运行这个外部驱动，记在本机配置里；和存储位置的期望状态“启用”是两回事 |
 | 指纹（驱动） | fingerprint | | 驱动目录里全部文件一起算出的 SHA-256，启用时记下，每次启动前核对 |
 | 租约文件（rclone 驱动） | lease，文件 `.lease` | | 存储位置里的一个小文件，记着哪个程序正在用它、到什么时候；和待删除表的租约是两回事 |
+| 段文件驱动 | segment file driver，驱动名 `local-segments` | 界面上写“本地目录（合成大文件）” | 把 object 全部接着写进少数几个大文件的本地驱动；和一个 object 一个文件的本地目录驱动并存 |
+| 段文件 | segment，目录 `segment/`，扩展名 `.seg` | 界面上写“大文件” | 段文件驱动放 object 的文件 |
+| 合并（段文件） | merge | 按钮“现在就合并” | 把几个段文件里还在用的 object 抄进新的，删掉旧的，腾出空间；和“整理”（重写零碎的 slice）是两回事 |
+| 删掉了、还占着 | `reclaimable`（`Stat` 的字段） | | object 已经删掉、它在段文件里占的地方还没有腾出来 |
 | 身份标记 | `identity` | | 写在存储位置里的存储位置 ID，接入和上线时核对，防止接错 |
 | 期望状态 | `DesiredState`，字段 `desired` | `location enable`、`read-only`、`offline`、`drain` | 用户想让存储位置处于什么状态：待启用、启用、只读、下线、排空。名字描述目标，不描述是否已经完成 |
 | 观察状态 | `ObservedState`，字段 `observed` |  | 系统看到存储位置实际怎样：在线、正在确认、离线、需要处理、降级、设备只读 |
