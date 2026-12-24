@@ -98,9 +98,11 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(10);
 
-    fn wait_idle(w: &Writers, n: usize) {
+    /// 等到有闲着、下一件事用得上的线程。可能不止一个：刚做完的和别的赶在一起时会多起一个。
+    fn wait_idle(w: &Writers) {
         let deadline = std::time::Instant::now() + SOON;
-        while w.0.state.lock().unwrap().idle != n {
+        let free = |st: &State| st.idle > st.queue.len();
+        while !free(&w.0.state.lock().unwrap()) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -111,7 +113,7 @@ mod tests {
         let w = Writers::default();
         let first = run(&w, || {}).recv_timeout(SOON).unwrap();
         for _ in 0..20 {
-            wait_idle(&w, 1);
+            wait_idle(&w);
             assert_eq!(run(&w, || {}).recv_timeout(SOON).unwrap(), first);
         }
     }
@@ -125,7 +127,7 @@ mod tests {
         for _ in 0..5 {
             // 先有一个闲着的，卡住的正好用上它。
             run(&w, || {}).recv_timeout(SOON).unwrap();
-            wait_idle(&w, 1);
+            wait_idle(&w);
             let s = stuck.clone();
             held.push(run(&w, move || assert!(s.lock().unwrap().recv().is_err())));
         }
@@ -156,7 +158,7 @@ mod tests {
     fn idle_threads_end_when_it_is_no_longer_used() {
         let w = Writers::default();
         run(&w, || {}).recv_timeout(SOON).unwrap();
-        wait_idle(&w, 1);
+        wait_idle(&w);
         let shared = Arc::downgrade(&w.0);
         drop(w);
         let deadline = std::time::Instant::now() + SOON / 2;
