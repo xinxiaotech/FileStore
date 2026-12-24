@@ -1010,10 +1010,10 @@ fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let (missing, key_problem) = encryption_api::missing(svc);
     let survey = counts::survey(svc, false);
-    let (cache_only, protected, short) = survey.as_ref().map_or_else(Default::default, |s| {
-        let v = &s.value;
-        (v.cache_only, v.protected_cache, v.short_count())
-    });
+    // 数不出来的是 null，不当成零。
+    let counted = |of: &dyn Fn(&filestore_core::data::Survey) -> u64| {
+        json::opt_u64(survey.as_ref().map(|s| of(&s.value)))
+    };
     let (total, free) = svc.layer.capacity();
     let locs = svc.live.locations();
     let online = locs
@@ -1029,14 +1029,23 @@ fn status(svc: &Services) -> Response {
                 "counted_at",
                 json::opt_u64(survey.as_ref().map(|s| s.at_ms)),
             ),
-            ("cache_only_object_count", cache_only.0.to_string()),
-            ("cache_only_bytes", cache_only.1.to_string()),
+            (
+                "cache_only_object_count",
+                counted(&|s| s.cache_only.0 as u64),
+            ),
+            ("cache_only_bytes", counted(&|s| s.cache_only.1)),
             // 副本不足的 object，和其中按现在的存储位置（都在线、可写）也补不齐的。
-            ("short_object_count", short.0.to_string()),
-            ("unfillable_object_count", short.1.to_string()),
+            ("short_object_count", counted(&|s| s.short_count().0 as u64)),
+            (
+                "unfillable_object_count",
+                counted(&|s| s.short_count().1 as u64),
+            ),
             // 靠缓存副本才达到保底份数的 object（只有缓存副本的也在其中）。
-            ("protected_cache_object_count", protected.0.to_string()),
-            ("protected_cache_bytes", protected.1.to_string()),
+            (
+                "protected_cache_object_count",
+                counted(&|s| s.protected_cache.0 as u64),
+            ),
+            ("protected_cache_bytes", counted(&|s| s.protected_cache.1)),
             ("location_count", locs.len().to_string()),
             ("online_location_count", online.to_string()),
             ("capacity_total", total.to_string()),

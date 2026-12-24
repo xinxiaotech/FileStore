@@ -14,13 +14,13 @@ export interface Status {
   createdAt: number | null
   /** 还在内存里、没有存到盘上的字节数。 */
   dirtyBytes: number
-  /** 下面几个数是什么时候数的（毫秒）；没数出来时为 null。 */
+  /** 下面几个数是什么时候数的（毫秒）；没数出来时，它和那几个数都为 null。 */
   countedAt: number | null
-  cacheOnlyObjectCount: number
-  cacheOnlyBytes: number
+  cacheOnlyObjectCount: number | null
+  cacheOnlyBytes: number | null
   /** 副本不足的 object 有几个，和其中按现在的存储位置（都在线、可写）也补不齐的。 */
-  shortObjectCount: number
-  unfillableObjectCount: number
+  shortObjectCount: number | null
+  unfillableObjectCount: number | null
   locationCount: number
   onlineLocationCount: number
   capacityTotal: number

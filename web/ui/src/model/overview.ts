@@ -23,16 +23,16 @@ export interface OverviewData {
   totalBytes: number
   /** 可用空间是否已经扣掉各存储位置的保留空间。 */
   freeMinusReserve: boolean
-  /** 只有缓存副本、还没有持久副本的数据。 */
-  cacheOnlyBytes: number
-  /** 上面这个数是多久以前数的，例如“3 分钟前”；现数的不给。 */
+  /** 只有缓存副本、还没有持久副本的数据；没数出来时为 null。 */
+  cacheOnlyBytes: number | null
+  /** 它和副本不足的 object 数是多久以前数的，例如“3 分钟前”；现数的不给。 */
   cacheOnlyAgo?: string | null
   /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）；后端还没有时不给。 */
   cacheOnlyAt?: string[]
-  /** 副本不足的 object 有几个：按各文件自己的预期位置算，持久副本没有放够。 */
-  shortObjectCount: number
-  /** 其中按现在的存储位置（都在线、可写）也补不齐的。 */
-  unfillableObjectCount: number
+  /** 副本不足的 object 有几个：按各文件自己的预期位置算，持久副本没有放够；没数出来时为 null。 */
+  shortObjectCount: number | null
+  /** 其中按现在的存储位置（都在线、可写）也补不齐的；没数出来时为 null。 */
+  unfillableObjectCount: number | null
   attention: AttentionItem[]
   locations: LocationInfo[]
   /** 各后台任务一句话的状态；后端还没有时不给。其中某一项的状态还没有时，那一项不给 value。 */

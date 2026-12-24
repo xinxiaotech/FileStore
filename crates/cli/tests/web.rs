@@ -1862,9 +1862,14 @@ fn serve_two_copies_of(dir: &Path, tile: &str, extra: &[&str]) -> (Server, Strin
         );
     }
     cli(&db, &["fs", "policy", "--copies", "2"]);
+    serve(&db, extra)
+}
+
+/// 对已有的文件系统启动服务，返回它和网页的地址。
+fn serve(db: &Path, extra: &[&str]) -> (Server, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
-        .arg(&db)
+        .arg(db)
         .args(["serve", "--listen", "127.0.0.1:0"])
         .args(extra)
         .stderr(Stdio::piped())
@@ -4137,4 +4142,37 @@ fn deleted_files_are_shown_until_they_are_gone_and_can_be_deleted_now() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     panic!("没有删掉：{}", locations());
+}
+
+/// 副本不足的 object 数不出来（这里是有一条副本要求读不懂）：说没有数，不说一个也没有。
+#[test]
+fn the_status_does_not_give_counts_that_could_not_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addr) = serve_two_copies(dir.path());
+    let (c, _) = http(&addr, "POST", "/api/upload?path=/a", &[X], b"hello");
+    assert!(c < 300, "{c}");
+    drop(server);
+    let db = dir.path().join("fs.db");
+    let of = |st: &str, key: &str| {
+        let rest = st.split(&format!("\"{key}\":")).nth(1).unwrap();
+        rest.split([',', '}']).next().unwrap().to_string()
+    };
+    let counts = [
+        "short_object_count",
+        "unfillable_object_count",
+        "cache_only_object_count",
+        "cache_only_bytes",
+        "protected_cache_object_count",
+        "protected_cache_bytes",
+    ];
+    let meta = filestore_core::meta::Meta::open(&db).unwrap();
+    let wrong = "UPDATE replica_requirement_clause SET selector='='";
+    assert!(meta.with(|c| Ok(c.execute(wrong, [])?)).unwrap() > 0);
+    drop(meta);
+    let (_server, addr) = serve(&db, &[]);
+    let st = String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
+    for key in counts {
+        assert_eq!(of(&st, key), "null", "{key}：{st}");
+    }
+    assert_eq!(of(&st, "counted_at"), "null");
 }

@@ -24,6 +24,9 @@ export interface OverviewViewProps {
 const shortText = (count: number, unfillable: number) =>
   !count ? '没有' : !unfillable ? '等补齐' : unfillable === count ? '按现在的存储位置补不齐' : `其中 ${unfillable.toLocaleString()} 个按现在的存储位置补不齐`
 
+/** 没有数出来：不当成零。 */
+const uncounted = <Chip kind="warn">没有数出来</Chip>
+
 export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBackup }: OverviewViewProps) {
   const lastBackup = d.metadata.backup?.last ?? null
   const snapshot = d.metadata.snapshot
@@ -65,13 +68,13 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
           <Stat label="可用空间" value={size(d.freeBytes)} chip={<span className="muted">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? '，已扣保留空间' : ''}${d.locations.some((l) => l.sameDisk?.length) ? '，已知在同一块盘上的只算一次' : ''}`}</span>} />
           <Stat
             label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
-            value={size(d.cacheOnlyBytes)}
-            chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
+            value={d.cacheOnlyBytes == null ? '—' : size(d.cacheOnlyBytes)}
+            chip={d.cacheOnlyBytes == null ? uncounted : <Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
           <Stat
             label={<>副本不足的 object <InfoTip label="什么是副本不足的 object">持久副本还没有按预期位置放够的 object，按各文件自己的策略算。补不齐的，要改预期位置，或者添加、启用存储位置。</InfoTip></>}
-            value={d.shortObjectCount.toLocaleString()}
-            chip={<Chip kind={d.shortObjectCount ? 'warn' : 'ok'}>{shortText(d.shortObjectCount, d.unfillableObjectCount)}</Chip>}
+            value={d.shortObjectCount?.toLocaleString() ?? '—'}
+            chip={d.shortObjectCount == null ? uncounted : <Chip kind={d.shortObjectCount ? 'warn' : 'ok'}>{shortText(d.shortObjectCount, d.unfillableObjectCount ?? 0)}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
         </div>
         <Card title="需要你处理" right={<span className="muted">{attention.length} 项</span>}>
