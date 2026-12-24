@@ -75,10 +75,15 @@ export interface LocationEncryption {
   oldContent: OldContent | null
 }
 
-/** bytes 是最多多少，里面可能也有删掉了的新内容；还不知道时是 null。problem 是去不掉的原因。 */
+/**
+ * bytes 是最多多少，里面可能也有删掉了的新内容；还不知道时是 null。problem 是去不掉的原因。
+ * merge 是那里的合并现在怎样（和存储位置页面、命令行说的是同一句），离线时是 null；canMerge 是现在能要求合并。
+ */
 export interface OldContent {
   bytes: number | null
   problem: string | null
+  merge: string | null
+  canMerge: boolean
 }
 
 /** 旧内容最多还有多少：“最多 1.2 GiB”；有去不掉的时，那个文件里的不算在里面。 */

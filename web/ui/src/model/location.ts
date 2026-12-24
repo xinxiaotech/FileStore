@@ -50,7 +50,7 @@ export type DesiredState = 'pending' | 'enabled' | 'read-only' | 'offline' | 'dr
 export type ObservedState = 'online' | 'confirming' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
 
 /**
- * 删掉了、还占着的现在是哪种情形：没有还占着的、正在合并、做到一半先让快没有空间的、任务暂停着、没有常驻进程、
+ * 删掉了、还占着的现在是哪种情形：没有还占着的、正在合并、做到一半先做插进来的、该合并了等别的存储位置、任务暂停着、没有常驻进程、
  * 正在排空或没有启用、后台很快会做、占到一半才做、太零散只在要求时做、先等旧的副本换完、取消了歇着、没有地方抄、
  * 上次没有做成。
  */
@@ -58,6 +58,7 @@ export type MergeCase =
   | 'nothing'
   | 'running'
   | 'gave_way'
+  | 'waiting'
   | 'paused'
   | 'no_daemon'
   | 'not_in_use'
@@ -78,7 +79,12 @@ export interface MergeInfo {
   freed: number
   remaining: number
   problem: string | null
+  /** 可能还有该去掉的旧内容（启用加密之前的，或者用可能泄露了的密钥加密的）：没有还占着的，也还要完整地合并一遍。 */
+  oldContent: boolean
 }
+
+/** 已经在做、排着或者暂停着：不用再要求合并。 */
+export const mergeUnderWay = (m: MergeInfo): boolean => m.case === 'running' || m.case === 'gave_way' || m.case === 'waiting' || m.case === 'paused'
 
 export interface LocationInfo {
   id: string

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NoAnswer } from '../../api'
 import {
-  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionNotBackedUp, encryptionOldBackups, encryptionOldContent, encryptionOldContentStuck, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
+  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionNotBackedUp, encryptionOldBackups, encryptionOldContent, encryptionOldContentCancelled, encryptionOldContentStuck, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
   encryptionQueued, encryptionReady, encryptionRewriting, encryptionStartedOver, encryptionTurningOff, encryptionWaiting, exampleKey, lostElsewhere,
 } from '../../fixtures/encryption'
 import type { EncryptionInfo } from '../../model/encryption'
@@ -23,6 +23,7 @@ function EncryptionStory({ data }: { data: EncryptionInfo }) {
         onSwitch={(l) => setLast(`${l.encrypted ? '停用' : '启用'} ${l.name}`)}
         onOpenLocation={(id) => setLast(`详情 ${id}`)}
         onOpenTasks={() => setLast('到任务页')}
+        onMerge={(l) => setLast(`现在就合并 ${l.name}`)}
       />
     </Framed>
   )
@@ -48,6 +49,7 @@ export default {
     { id: 'enc-held', title: '元数据库刚恢复', desc: '检查做完之前不重写。', el: page(encryptionHeld) },
     { id: 'enc-turning-off', title: '停用之后还没有换完', desc: '以前加密的在后台换成不加密的。', el: page(encryptionTurningOff) },
     { id: 'enc-old-content', title: '删掉的旧内容还没有合并掉', desc: '合成大文件的盘：副本都换过来了，删掉的没有加密的旧内容还在大文件里，合并之后才没有。', el: page(encryptionOldContent) },
+    { id: 'enc-old-content-cancelled', title: '删掉的旧内容：合并取消了', desc: '说明过多久自己再做，可以现在就合并。', el: page(encryptionOldContentCancelled) },
     { id: 'enc-old-content-stuck', title: '有旧内容去不掉', desc: '有一个大文件读不出来，不能合并：一直说着，不说已经全部加密。', el: page(encryptionOldContentStuck) },
     { id: 'enc-pending', title: '新的主密钥准备了一半', desc: '还没有换上，可以接着做。', el: page(encryptionPending) },
     { id: 'enc-behind', title: '换了主密钥，有的离线', desc: '列出还要用旧主密钥打开的存储位置和手动备份，说清是上面的什么。', el: page(encryptionBehind) },

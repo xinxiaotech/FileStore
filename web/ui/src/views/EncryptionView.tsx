@@ -17,6 +17,8 @@ export interface EncryptionViewProps {
   /** 看一个存储位置的详情。 */
   onOpenLocation: (id: string) => void
   onOpenTasks: () => void
+  /** 现在就合并这个存储位置，去掉上面删掉了的旧内容。 */
+  onMerge: (l: LocationEncryption) => void
 }
 
 /** 加密页：主密钥、各存储位置的开关、正在换的进度，和加密挡得住什么、挡不住什么。 */
@@ -172,7 +174,7 @@ function LocationsCard({ data: d, onSwitch, onOpenLocation }: EncryptionViewProp
 }
 
 /** 还没有做完的事：换过来的进度、等哪些存储位置上线、泄露之后还差什么。都做完时不显示。 */
-function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
+function ProgressCard({ data: d, onOpenTasks, onMerge }: EncryptionViewProps) {
   const { running, queued, last, held } = d.rewrite
   const left = d.locations.reduce((n, l) => n + l.leftCount, 0)
   const bytes = d.locations.reduce((n, l) => n + l.leftBytes, 0)
@@ -222,7 +224,8 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
             <b>{`${l.name} 上可能还有删掉了的旧内容（${oldContentSize(l.oldContent!)}）。`}</b>
             {l.leaked ? '它们没有加密，或者用可能泄露了的密钥加密。' : '它们没有加密。'}
             还留在大文件里，拿到那块盘的人直接看文件就找得到。
-            {l.oldContent!.problem ? `现在去不掉：${l.oldContent!.problem.replace(/。$/, '')}。` : '旧的都换过来、删掉、合并掉之后才没有，在后台自动做。'}
+            {l.oldContent!.problem ? `现在去不掉：${l.oldContent!.problem.replace(/。$/, '')}。` : `旧的都换过来、删掉、完整地合并一遍之后才没有${l.oldContent!.merge ? `：${l.oldContent!.merge}。` : '，在线时在后台自动做。'}`}
+            {l.oldContent!.canMerge && <div className="row" style={{ marginTop: 6 }}><button type="button" className="btn small" aria-label={`现在就合并“${l.name}”`} onClick={() => onMerge(l)}>现在就合并</button></div>}
           </Note>
         ))}
         {plain.length > 0 && <Note kind="warn">{plain.join('、')} 上可能还有没加密的旧元数据库快照，里面有全部文件名。能写入时自动换成加密的。</Note>}
