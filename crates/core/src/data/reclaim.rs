@@ -1,6 +1,6 @@
 //! 回收：删掉到期的、不再用的文件。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, params};
 
@@ -77,6 +77,8 @@ impl DataLayer {
         })?;
         let mut report = ReclaimReport::default();
         self.notice_online();
+        // 删掉了、驱动还没有说都记在盘上了的。
+        let mut deleted: Vec<(ObjectId, LocationId, KeyId)> = Vec::new();
         let total = due.len();
         for (done, (oid, loc, data_key)) in due.into_iter().enumerate() {
             if !progress(done, total) {
@@ -129,18 +131,50 @@ impl DataLayer {
                 Ok(()) | Err(StorageError::NotFound) => {}
                 Err(_) => continue,
             }
-            self.meta.with(|c| {
-                c.execute(
-                    "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
-                    params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()],
-                )?;
-                Ok(())
-            })?;
-            report.removed += 1;
+            deleted.push((oid, loc, data_key));
+            // 删掉就算数的一个一个地去掉记录；要攒着落盘的攒一批。
+            if !store.merges() || deleted.len() >= TOGETHER {
+                report.removed += self.forget_deleted(&mut deleted)?;
+            }
         }
+        report.removed += self.forget_deleted(&mut deleted)?;
         Ok(report)
     }
+
+    /// 去掉删好了的待删除记录，返回几条。先要驱动保证它们不会又出现：进程这时被强行结束的话，没有记在盘上
+    /// 的删除不算数，那时记录还在，下次再删。做不到的留着记录。
+    fn forget_deleted(
+        &self,
+        deleted: &mut Vec<(ObjectId, LocationId, KeyId)>,
+    ) -> Result<usize, DataError> {
+        let mut at: BTreeMap<LocationId, bool> = BTreeMap::new();
+        for (_, loc, _) in &*deleted {
+            at.entry(*loc)
+                .or_insert_with(|| self.store(*loc).is_some_and(|s| s.settle_deletes().is_ok()));
+        }
+        deleted.retain(|(_, loc, _)| at[loc]);
+        let n = deleted.len();
+        if n > 0 {
+            self.meta.with(|c| {
+                let tx = c.transaction()?;
+                for (oid, loc, key) in &*deleted {
+                    tx.execute(
+                        "DELETE FROM reclaim_queue
+                         WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=1",
+                        params![oid.0.as_slice(), loc.0.as_slice(), key.0.as_slice()],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+        deleted.clear();
+        Ok(n)
+    }
 }
+
+/// 要攒着落盘的删除，攒这么多个去掉一次记录。
+const TOGETHER: usize = 512;
 
 /// 一次回收的统计。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
