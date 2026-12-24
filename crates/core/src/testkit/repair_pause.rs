@@ -260,7 +260,7 @@ fn resuming_repair_quarantines_the_held_replicas_and_lifts_the_pause() {
     let a = lid(0);
     let files = remove_files(&m, a, &objs);
     assert_eq!(m.layer.check().unwrap().paused, vec![a]);
-    // 用户照常修复之前，有两份又回来了：重新读通过的不隔离。
+    // 用户继续修复之前，有两份又回来了：重新读通过的不隔离。
     put_back(&m, a, files.into_iter().take(2).collect());
     let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
     assert_eq!((r.checked, r.quarantined_count, r.fine), (12, 10, 2));
@@ -311,7 +311,7 @@ fn a_cancelled_resume_keeps_the_rest_held() {
 
 #[test]
 fn replicas_with_no_other_copy_are_called_lost_after_resuming_and_do_not_pause_again() {
-    // 每个 object 只有一份：一个存储位置丢了一大片，暂停；用户确认之后照常修复。
+    // 每个 object 只有一份：一个存储位置丢了一大片，暂停；用户确认之后继续修复。
     let m = Multi::new(1, copies(1));
     let (_, _, objs) = objects(&m, 12);
     let a = lid(0);
@@ -500,14 +500,14 @@ fn a_file_check_finishing_during_a_resume_does_not_hold_again() {
     let a = lid(0);
     let mut files = remove_files(&m, a, &objs);
     assert_eq!(m.layer.check().unwrap().paused, vec![a]);
-    // 照常修复按 object 的顺序处理：第一个处理的是 `x`。
+    // 继续修复按 object 的顺序处理：第一个处理的是 `x`。
     let (i, x) = objs.iter().enumerate().min_by_key(|(_, o)| **o).unwrap();
     let runs = crate::data::VerifyRuns::default();
     let run = runs.begin(&m.layer, ids[i]).unwrap().unwrap();
     // 单个文件的核对读完了两份（A 上丢失），还没修复。
     assert!(run.step(&m.layer));
     assert!(run.step(&m.layer));
-    // 之后 `x` 在 A 上的文件被放回：照常修复读到它是好的，不再暂缓。
+    // 之后 `x` 在 A 上的文件被放回：继续修复读到它是好的，不再暂缓。
     files.retain(|(o, _)| o == x);
     put_back(&m, a, files);
     let (reached, wait_reached) = mpsc::channel();
@@ -534,7 +534,7 @@ fn a_file_check_finishing_during_a_resume_does_not_hold_again() {
         assert_eq!((r.quarantined_count, r.fine), (11, 1));
         settle.join().unwrap();
     });
-    // 单个文件的核对在照常修复之后才下结论：暂停已经解除，它重新读 `x` 也是好的，不再暂缓。
+    // 单个文件的核对在继续修复之后才下结论：暂停已经解除，它重新读 `x` 也是好的，不再暂缓。
     assert_eq!(m.layer.repair_pauses().unwrap(), vec![]);
     assert_eq!(m.quarantined().len(), 11);
     assert!(!m.quarantined().contains_key(&(*x, a)));
@@ -574,7 +574,7 @@ fn a_file_check_cancelled_while_waiting_for_a_resume_repairs_nothing() {
         wait_reached.recv().unwrap();
         let settle = s.spawn(|| while run.step(layer) {});
         std::thread::sleep(Duration::from_millis(100));
-        // 它在等照常修复做完：这时取消，之后就不修复。
+        // 它在等继续修复做完：这时取消，之后就不修复。
         runs.cancel(ids[i]);
         release.send(()).unwrap();
         resume.join().unwrap();
@@ -605,7 +605,7 @@ fn a_file_check_waiting_behind_a_stalled_resume_stops_when_cancelled() {
     let (release, wait_release) = mpsc::channel::<()>();
     let layer = &m.layer;
     std::thread::scope(|s| {
-        // 照常修复停在两份之间（暂停着或者等限速），不知道要停多久。
+        // 继续修复停在两份之间（暂停着或者等限速），不知道要停多久。
         let resume = s.spawn(move || {
             layer
                 .resume_repair_with(a, &mut |done, _| {
@@ -620,8 +620,8 @@ fn a_file_check_waiting_behind_a_stalled_resume_stops_when_cancelled() {
         wait_reached.recv().unwrap();
         let settle = s.spawn(|| while run.step(layer) {});
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!settle.is_finished(), "等照常修复做完再修复");
-        // 取消之后不再等：照常修复还停着，它也停下。
+        assert!(!settle.is_finished(), "等继续修复做完再修复");
+        // 取消之后不再等：继续修复还停着，它也停下。
         runs.cancel(ids[0]);
         let start = std::time::Instant::now();
         while !settle.is_finished() && start.elapsed() < Duration::from_secs(2) {
@@ -631,7 +631,7 @@ fn a_file_check_waiting_behind_a_stalled_resume_stops_when_cancelled() {
         release.send(()).unwrap();
         resume.join().unwrap();
         settle.join().unwrap();
-        assert!(stopped, "取消之后还在等照常修复");
+        assert!(stopped, "取消之后还在等继续修复");
     });
     let r = runs.report(&m.layer, ids[0]).unwrap();
     assert_eq!(r.phase, crate::data::VerifyPhase::Cancelled);

@@ -211,7 +211,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
             let names = locs.iter().map(|l| (l.id, l.name.clone())).collect();
             println!(
-                "预期位置：{}",
+                "持久副本要求：{}",
                 policy_store::clauses_text(&p.durable_requirement, &names)
             );
         }
@@ -227,9 +227,9 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 println!("注意：{w}");
             }
             match reserve::global(&meta).map_err(|e| e.to_string())? {
-                Some(r) => println!("文件系统级的保留空间：{}", r.describe()),
+                Some(r) => println!("整个文件系统的保留空间：{}", r.describe()),
                 None => println!(
-                    "文件系统级的保留空间：没有设置，用内置默认（{}）",
+                    "整个文件系统的保留空间：没有设置，用内置默认（{}）",
                     reserve::BUILTIN_RESERVE.describe()
                 ),
             }
@@ -244,9 +244,9 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 periodic::set_global(&meta, None).map_err(|e| e.to_string())?;
             }
             match periodic::global(&meta).map_err(|e| e.to_string())? {
-                Some(c) => println!("文件系统级的定期检查：{}", c.describe()),
+                Some(c) => println!("整个文件系统的定期检查：{}", c.describe()),
                 None => println!(
-                    "文件系统级的定期检查：没有设置，用内置默认（{}）",
+                    "整个文件系统的定期检查：没有设置，用内置默认（{}）",
                     periodic::BUILTIN.describe()
                 ),
             }
@@ -393,7 +393,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             write_locations(&mut std::io::stdout().lock(), &o.meta, &o.live, false)?;
         }
         LocationCommand::Usage { name } => {
-            // 排空中的要按规划算预期位置放不下的副本，规划要看存储位置现在的状态：接入它们，
+            // 排空中的要按规划算别处放不下的副本，规划要看存储位置现在的状态：接入它们，
             // 像 `location status` 一样如实报告接不上的。
             let draining = locations::list(&*open_meta(db, true)?)
                 .map_err(|e| e.to_string())?
@@ -500,7 +500,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             if !r.named_by.is_empty() {
                 let by_requirement = r.named_by.iter().any(|n| n != policy_store::FALLBACK_LABEL);
                 let effect = if by_requirement {
-                    "预期位置里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败"
+                    "持久副本要求里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败"
                 } else {
                     "没有点名别的存储位置时等于没有备用存储位置"
                 };
@@ -614,9 +614,9 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 println!(
                     "{name}：意外离线后{}",
                     if on {
-                        "自动恢复（又能访问、确认还是它自己，过一会儿就上线）"
+                        "自动上线（又能访问、确认还是它自己，过一会儿就上线）"
                     } else {
-                        "不自动恢复，等用户上线"
+                        "不自动上线，等用户上线"
                     }
                 );
             }
@@ -715,7 +715,7 @@ fn preview_args(name: &str, changes: &[LocationChange]) -> Vec<String> {
     args
 }
 
-/// 恢复保护期间反正移除不了：不列出来问要不要移除。
+/// 恢复后保护期间反正移除不了：不列出来问要不要移除。
 pub(crate) fn refuse_removal_while_held(meta: &Meta) -> Result<(), Failure> {
     filestore_core::recovery::refuse_while_held(meta).map_err(|e| e.to_string())
 }
@@ -894,13 +894,13 @@ fn named_while_draining(meta: &Meta, name: &str) -> Result<Option<String>, Failu
     }
     let mut out = format!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
     if named.iter().any(|n| n != policy_store::FALLBACK_LABEL) {
-        out += "。用作预期位置的副本要求里没有别的存储位置可选时，这里的副本搬不走，排空不会完成：用 fs requirement set 换成或加上别的存储位置；搬不走的有多少看 location usage";
+        out += "。持久副本要求里没有别的存储位置可选时，这里的副本搬不走，排空不会完成：用 fs requirement set 换成或加上别的存储位置；搬不走的有多少看 location usage";
     }
     Ok(Some(out))
 }
 
 /// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，挡着排空
-/// 完成的副本：预期位置放不下的、等别的存储位置上线的副本，和受保护的缓存副本（保底份数还要
+/// 完成的副本：别处放不下的、等别的存储位置上线的副本，和受保护的缓存副本（保底份数还要
 /// 它们、别处放不下）。`protected` 是（份数, 字节数），`named_by` 是因为点名了它、让 `waits.named`
 /// 放不下的设置。
 fn drain_note(
@@ -926,10 +926,7 @@ fn drain_note(
             "点名它的设置（{}）没有别的存储位置可选，用 fs requirement set 换成或加上别的存储位置，排空才能完成",
             named_by.join("、")
         );
-        out += &format!(
-            "；预期位置放不下的副本 {}（{} 字节）：",
-            unplaced.0, unplaced.1
-        );
+        out += &format!("；别处放不下的副本 {}（{} 字节）：", unplaced.0, unplaced.1);
         if waits.named.0 == unplaced.0 {
             out += &format!("{naming}。{why}");
         } else {
@@ -1380,12 +1377,12 @@ fn recover(
 /// 恢复成功之后接着做什么。
 fn next_steps(target: &std::path::Path) -> String {
     format!(
-        "接下来：接上所有的存储位置，启动 serve 或 mount，它会自己做一次完整性检查（也可以运行 filestore --db {} maintain check），认回后来搬过家的副本，找出读不出来的数据。检查查过全部存储位置之前不删除任何 object 文件、不移除任何副本（恢复保护）",
+        "接下来：接上所有的存储位置，启动 serve 或 mount，它会自己做一次完整性检查（也可以运行 filestore --db {} maintain check），认回后来搬过家的副本，找出读不出来的数据。检查查过全部存储位置之前不删除任何 object 文件、不移除任何副本（恢复后保护）",
         target.display()
     )
 }
 
-/// 恢复保护的说明；没有保护时是 `None`。
+/// 恢复后保护的说明；没有保护时是 `None`。
 pub(crate) fn hold_text(meta: &Meta) -> Result<Option<String>, Failure> {
     let Some(h) = filestore_core::recovery::hold(meta).map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -1573,7 +1570,7 @@ pub(crate) fn print_tasks(
                     let every = if s.kind == Kind::PeriodicCheck {
                         // 各存储位置可以另设周期；两轮之间至少隔一天。
                         format!(
-                            "按各存储位置的周期（文件系统级的是{}），到期的副本一轮查完",
+                            "按各存储位置的周期（整个文件系统的是{}），到期的副本一轮查完",
                             filestore_core::periodic::CheckEvery::from_api_ms(s.every_ms)
                                 .describe()
                         )
@@ -1591,13 +1588,13 @@ pub(crate) fn print_tasks(
     }
     let names = locations::names(meta).map_err(|e| e.to_string())?;
     if let Some(h) = hold_text(meta)? {
-        w(out, format!("恢复保护：{h}"))?;
+        w(out, format!("恢复后保护：{h}"))?;
     }
     match layer.last_check().map_err(|e| e.to_string())? {
         None => w(out, "上次检查：还没有做完过一次检查。".into())?,
         Some(c) => {
             let mut line = format!(
-                "上次检查（{}）：无误 {}，损坏 {}，丢失 {}，接入不上 {}（按副本计）；数据已丢失的 object {}",
+                "上次检查（{}）：无误 {}，损坏 {}，丢失 {}，读不到 {}（按副本计）；数据已丢失的 object {}",
                 ago(now, c.at_ms),
                 c.good,
                 c.corrupt,
@@ -1621,7 +1618,7 @@ pub(crate) fn print_tasks(
             out,
             format!(
                 "暂停了自动修复：{name}（{}发现 {} 份副本丢失、{} 份损坏，没有隔离）。\
-                 修好路径或挂载后重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
+                 修好路径或挂载后重新检查；确认真的丢了，用 maintain resume-repair {name} 继续修复",
                 ago(now, p.found_at),
                 p.missing,
                 p.corrupt
@@ -1669,13 +1666,13 @@ pub(crate) fn maintain_status(
     if let Some(w) = exposed_text(meta) {
         writeln!(out, "注意：{w}").map_err(|e| e.to_string())?;
     }
-    // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
+    // 备用存储位置上的副本只说明，不算待处理：持久副本补齐之后自己会淘汰。
     let (fallback, fallback_bytes) = survey.fallback;
     if fallback > 0 {
         writeln!(
             out,
             "{fallback} 个 object（{fallback_bytes} 字节）有副本临时放在备用存储位置上：\
-             预期位置补上之后淘汰"
+             持久副本补齐之后淘汰"
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1686,7 +1683,7 @@ pub(crate) fn maintain_status(
         .map_err(|e| e.to_string())?
     {
         todo.push(format!(
-            "{text}：用 fs requirement set 或 fs policy 去掉或换掉。预期位置里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成"
+            "{text}：用 fs requirement set 或 fs policy 去掉或换掉。持久副本要求里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成"
         ));
     }
     for l in live.waiting() {
@@ -1713,11 +1710,11 @@ pub(crate) fn maintain_status(
             let selectors = s.policy.durable_requirement.iter().map(|c| &c.selector);
             let hint = policy_store::pending_hint(selectors, &live.locations());
             let how = if hint.is_empty() {
-                "先改预期位置（fs policy、fs binding、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                "先改持久副本要求（fs policy、fs binding、fs requirement set），或者添加符合条件的存储位置、取消排空"
             } else {
                 &hint
             };
-            format!("按现在的存储位置，预期位置凑不满，maintain reconcile 补不齐：{how}")
+            format!("按现在的存储位置，持久副本要求凑不满，maintain reconcile 补不齐：{how}")
         } else {
             "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
         };
@@ -1737,9 +1734,9 @@ pub(crate) fn maintain_status(
     }
     let held = layer.recovery_hold().map_err(|e| e.to_string())?.is_some();
     for p in pending_lines(layer, meta, None)? {
-        // 离线的那一行里已经说了等它上线；恢复保护期间什么都不删。
+        // 离线的那一行里已经说了等它上线；恢复后保护期间什么都不删。
         let what = match (held, p.offline) {
-            (true, _) => "：恢复保护解除之后才删",
+            (true, _) => "：恢复后保护解除之后才删",
             (_, true) => "",
             _ => {
                 "：到期后运行 maintain reclaim，或让 serve 自动回收；不想等用 maintain reclaim --now"
@@ -1787,7 +1784,7 @@ pub(crate) fn maintain_status(
         for p in pauses {
             let name = names.show(p.location);
             todo.push(format!(
-                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 照常修复",
+                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 继续修复",
                         p.missing, p.corrupt
                     ));
         }
@@ -1902,7 +1899,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 ));
             }
             filestore_core::recovery::release(&meta).map_err(|e| e.to_string())?;
-            println!("恢复保护已解除：照常回收和移除多余的副本");
+            println!("恢复后保护已解除：照常回收和移除多余的副本");
         }
         MaintainCommand::ResumeRepair { location } => {
             let o = open_all(db, Need::Data)?;
@@ -1913,12 +1910,12 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 .resume_repair_with(id, &mut |_, _| true)
                 .map_err(|e| e.to_string())?;
             println!(
-                "照常修复 {location}：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
+                "继续修复 {location}：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，读不到 {}",
                 r.checked, r.quarantined_count, r.fine, r.unrepairable, r.unreachable
             );
             if r.unreachable > 0 {
                 println!(
-                    "接入不上的副本仍然暂缓修复，{location} 仍然暂停自动修复：等它能访问后再照常修复"
+                    "读不到的副本仍然暂缓修复，{location} 仍然暂停自动修复：等它能访问后再继续修复"
                 );
             }
             if r.changed_replicas() {
@@ -2038,7 +2035,7 @@ pub(crate) fn end_grace(
                 .id,
         ),
     };
-    // 恢复保护期间不删：先说，不列出来问要不要删。
+    // 恢复后保护期间不删：先说，不列出来问要不要删。
     if layer.recovery_hold().map_err(|e| e.to_string())?.is_some() {
         return Err(filestore_core::data::NOTHING_DELETED_WHILE_HELD.into());
     }
@@ -2111,7 +2108,7 @@ fn reconcile_and_repair(
 /// 一次调和的结果的一句话。
 fn reconcile_line(r: &filestore_core::data::ReconcileReport) -> String {
     format!(
-        "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}{}",
+        "检查 {} 个 object：复制 {}，移除多余 {}，未达成 {}，出错 {}{}",
         r.checked,
         r.copied,
         r.removed,
@@ -2131,7 +2128,7 @@ fn write_check_report(
 ) -> Result<(), Failure> {
     let names = locations::names(meta).map_err(|e| e.to_string())?;
     let mut lines = vec![format!(
-        "核对 {} 份副本{}：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已隔离 {}",
+        "核对 {} 份副本{}：丢失 {}，损坏 {}，读不到 {}，数据已丢失的 object {}，已隔离 {}",
         r.checked,
         r.earlier_note(),
         r.missing.len(),
@@ -2172,7 +2169,7 @@ fn write_check_report(
     }
     match &r.hold {
         Some(filestore_core::data::HoldOutcome::Released) => {
-            lines.push("恢复之后的检查查过了全部存储位置：恢复保护解除".into());
+            lines.push("恢复之后的检查查过了全部存储位置：恢复后保护解除".into());
         }
         Some(filestore_core::data::HoldOutcome::Waiting(_)) => lines.extend(hold_text(meta)?),
         None => {}
@@ -2199,7 +2196,7 @@ fn write_check_report(
         lines.push(format!(
             "{name} 一次丢失了大量副本，已暂停对它的自动修复：它上面 {} 份丢失、{} 份损坏的副本没有隔离，\
              这些 object 也不因为那里丢失而判为丢失。多半是路径或挂载出了问题：修好之后重新检查；\
-             确认真的丢了，用 maintain resume-repair {name} 照常修复",
+             确认真的丢了，用 maintain resume-repair {name} 继续修复",
             p.missing, p.corrupt
         ));
     }

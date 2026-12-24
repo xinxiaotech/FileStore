@@ -75,7 +75,7 @@ export const manyOrphans: NewFileRules[] = [
   })),
 ]
 
-/** 编辑第 3 条（原始录像，原来只设了不建读缓存），加上预期位置“只存一份”。 */
+/** 编辑第 3 条（原始录像，原来只设了不建读缓存），加上持久副本要求“只存一份”。 */
 export const draftRecording: BindingDraft = {
   condition: [{ key: '类型', value: '原始录像' }],
   setDurable: true,
@@ -98,7 +98,7 @@ export const draftRecording: BindingDraft = {
 /** 每个各一份、点名的两个里有一个已经强制移除：条目算未达成，去掉它或换成别的。 */
 export const requirementNamesRemoved: ReplicaRequirement = {
   name: '归档',
-  usedBy: ['第 3 条 · 预期位置'],
+  usedBy: ['第 3 条 · 持久副本要求'],
   clauses: [{ n: 'all', selector: '', named: [{ id: cloud.id, name: cloud.name }, { id: '3d5a90c17be24f68a0c1d2e3f4051627', name: null }], spreadBy: '', matched: [cloud.name], canFill: false }],
 }
 
@@ -112,7 +112,7 @@ export const requirementNamesRemovedDraining: ReplicaRequirement = {
   clauses: [{ ...requirementNamesRemoved.clauses[0], n: 1, named: [{ id: oldDisk.id, name: oldDisk.name }, requirementNamesRemoved.clauses[0].named![1]], matched: [oldDisk.name] }],
 }
 
-/** 编辑文件系统级设置：预期位置和读策略设置过，其余三部分用内置默认。没有文件标签条件。 */
+/** 编辑默认策略：持久副本要求和读策略设置过，其余三部分用内置默认。没有文件标签条件。 */
 export const draftFs: BindingDraft = {
   ...draftRecording,
   condition: [],
@@ -128,7 +128,7 @@ export const draftFs: BindingDraft = {
 export const draftFsNamed: BindingDraft = { ...draftFs, fallback: '', fallbackNamed: [{ id: cloud.id, name: cloud.name }] }
 
 /**
- * 现在的后端给得出的：绑定、副本要求、文件系统级设置都有，但没有存储形态、绑定的“预期位置是否达成”和新文件规则。
+ * 现在的后端给得出的：绑定、副本要求、默认策略都有，但没有存储形态、绑定的“持久副本要求是否达成”和新文件规则。
  * 备用存储位置是网盘，现在有一些副本临时放在那里。
  */
 export const bindingsNow: BindingRow[] = bindings.map((r) => ({ id: r.id, condition: r.condition, parts: r.parts, fileCount: r.fileCount }))
@@ -148,7 +148,7 @@ export const pendingMove: PendingChange = {
   preview: { fileCount: 0, copyBytes: 0, moves: [], reclaimBytes: 0, reclaimFrom: [], space: null },
 }
 
-/** 删除第 2 条（重要度=高 → 异地）：这些文件改用文件系统级的“保留”，网盘上的一份会被回收。 */
+/** 删除第 2 条（重要度=高 → 异地）：这些文件改用默认策略的“保留”，网盘上的一份会被回收。 */
 export const pendingDelete: PendingChange = {
   title: '删除第 2 条绑定',
   preview: {
@@ -172,7 +172,7 @@ export const requirementPreview: PolicyPreview = {
   space: { ok: false, text: '不足 · 内置 SSD 剩 410 GiB，还差约 3.0 TiB' },
 }
 
-/** 保底份数多于预期位置能凑出的份数：保存时提示，照常可以保存；凑不够的部分靠写缓存和备用存储位置，都没有时写入会失败。 */
+/** 保底份数多于持久副本要求能凑出的份数：保存时提示，照常可以保存；凑不够的部分靠写缓存和备用存储位置，都没有时写入会失败。 */
 export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: true, minCopies: 2, countBy: 'disk' }
 
 /** 写回缓存：同时写 0 份持久副本，写缓存写成就算写好，有持久性窗口。 */
@@ -199,7 +199,7 @@ export const zeroNoCacheNotes: DraftNote[] = [
 ]
 
 /**
- * 原始录像从文件系统级的“保留”（两块盘各一份）改成“只存一份”：不用复制，多出一份。
+ * 原始录像从默认策略的“保留”（两块盘各一份）改成“只存一份”：不用复制，多出一份。
  * 有一份在离线的 WD-8T 上：每份副本都读得到之前不删多余的，所以现在不回收，另外说以后会回收多少。
  */
 export const preview: PolicyPreview = {
@@ -214,10 +214,10 @@ export const preview: PolicyPreview = {
 
 export const previewConflict: PolicyPreview = {
   ...preview,
-  conflict: '保底份数要 2 份（按 disk 计），预期位置“只存一份”只放 1 份，多出的 1 份要靠写缓存或备用存储位置。现在没有设置备用存储位置：写缓存所在的内置 SSD 不接收新数据时，这些文件的写入会失败，不会悄悄只存 1 份。',
+  conflict: '保底份数要 2 份（按 disk 计），持久副本要求“只存一份”只放 1 份，多出的 1 份要靠写缓存或备用存储位置。现在没有设置备用存储位置：写缓存所在的内置 SSD 不接收新数据时，这些文件的写入会失败，不会悄悄只存 1 份。',
 }
 
-/** 把原始录像也放到“异地”：两块盘上已经各有一份（文件系统级的“保留”），还要往网盘复制一份，网盘放不下。 */
+/** 把原始录像也放到“异地”：两块盘上已经各有一份（默认策略的“保留”），还要往网盘复制一份，网盘放不下。 */
 export const draftRecordingOffsite: BindingDraft = { ...draftRecording, durable: '异地' }
 
 export const previewNoSpace: PolicyPreview = {

@@ -55,7 +55,7 @@ export function SettingsPage() {
     })
   }
 
-  // 文件系统级设置里保留空间、确认有效期和压缩接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
+  // 整个文件系统的设置里保留空间、核对有效期和压缩接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
   const fsReserve = useLoad(getFsReserve, [])
   const checkValidFor = useLoad(getCheckValidFor, [])
   const compression = useLoad(getCompression, [])
@@ -64,7 +64,7 @@ export function SettingsPage() {
     checkValidFor: toDuration(checkValidFor.data.ms),
     compression: compression.data.on,
   }
-  // 正在改的文件系统级设置；没改过时跟着保存着的值。
+  // 正在改的整个文件系统的设置；没改过时跟着保存着的值。
   const [editing, setEditing] = useState<SettingsDefaults>()
   const [saveError, setSaveError] = useState<string>()
   const defaults = editing ?? saved
@@ -77,7 +77,7 @@ export function SettingsPage() {
     try {
       if (JSON.stringify(r) !== JSON.stringify(saved.reserve)) {
         await setFsReserve(r)
-        done.push(r == null ? '文件系统级的保留空间改回内置默认。' : `文件系统级的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
+        done.push(r == null ? '整个文件系统的保留空间改回内置默认。' : `整个文件系统的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
       }
       const ms = durationMs(w)
       if (ms != null && ms !== durationMs(saved.checkValidFor)) {
@@ -196,7 +196,7 @@ export function SettingsPage() {
               busy={sent.busy}
               error={sent.error}
               onCancel={() => show(undefined)}
-              onSave={(v) => run(() => setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存没有成功')}
+              onSave={(v) => run(() => setSnapshotSettings(v).then(() => snapshots.reload()), '元数据库快照的设置已保存。', '保存失败')}
             />
           )}
           {open === 'stop' && (

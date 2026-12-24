@@ -238,7 +238,7 @@ const UPKEEP_EVERY: Duration = Duration::from_secs(60);
 /// 恢复之后的检查被取消或者没做成，过多久自己再试。
 const RECOVERY_CHECK_RETRY: Duration = Duration::from_secs(3600);
 
-/// 恢复保护（见 [`crate::recovery`]）期间，看着什么时候该再做一次整体检查。
+/// 恢复后保护（见 [`crate::recovery`]）期间，看着什么时候该再做一次整体检查。
 #[derive(Default)]
 struct RecoveryWatch {
     /// 现在在线的存储位置，和看到它上线的时间（毫秒；启动时已经接上的，是启动后第一次看的时间）。
@@ -438,7 +438,7 @@ impl Maintainer {
                         if layer.wants_rewrite() && !rewrite_resting(&shared, &layer) {
                             due.insert(Kind::Rewrite);
                         }
-                        // 元数据库是恢复出来的：自己做整体检查，查全之后恢复保护才解除。
+                        // 元数据库是恢复出来的：自己做整体检查，查全之后恢复后保护才解除。
                         if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
                             due.insert(Kind::Check);
                         }
@@ -820,7 +820,7 @@ fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
 
 /// 定期检查的线程：每隔 `periodic_poll` 看一次在线的存储位置上有没有到期的副本，有、并且离
 /// 上一轮结束已经过了 `periodic_gap`，就做一轮（常驻进程发起的后台任务）。同组的任务（检查、
-/// 照常修复、读到损坏之后的核对）正在进行时这次不做，下次再看。也在登记处记下下一轮的时间。
+/// 继续修复、读到损坏之后的核对）正在进行时这次不做，下次再看。也在登记处记下下一轮的时间。
 fn periodic_checks(
     shared: &Shared,
     layer: &DataLayer,

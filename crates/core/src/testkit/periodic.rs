@@ -1,5 +1,5 @@
 //! 定期检查：每轮只读最后核对时间早于周期的副本（从来没核对过的也算），最久没核对的先查；
-//! 周期按存储位置、文件系统级、内置默认逐层取；离线的存储位置这一轮跳过；只看了一部分，
+//! 周期按存储位置、整个文件系统、内置默认逐层取；离线的存储位置这一轮跳过；只看了一部分，
 //! 只让存储位置暂停、不解除；被取消时不修复。
 
 use std::collections::BTreeSet;
@@ -129,13 +129,13 @@ fn the_period_comes_from_the_location_then_the_file_system_then_the_default() {
     set_verified(&m, o, b, ten_days_ago);
     // 内置默认 30 天：都没到期。
     assert_eq!(round(&m).1, BTreeSet::new());
-    // 文件系统级 7 天：都到期。
+    // 整个文件系统 7 天：都到期。
     periodic::set_global(&m.meta, Some(CheckEvery::Every(7 * DAY))).unwrap();
     assert_eq!(m.layer.periodic_due().unwrap().count, 2);
     // A 自己不定期检查：只查 B。
     crate::locations::set_check_every(&m.meta, "loc0", Some(CheckEvery::Off)).unwrap();
     assert_eq!(round(&m).1, BTreeSet::from([(o, b)]));
-    // 文件系统级不定期检查、A 自己 7 天：只查 A。
+    // 整个文件系统不定期检查、A 自己 7 天：只查 A。
     periodic::set_global(&m.meta, Some(CheckEvery::Off)).unwrap();
     crate::locations::set_check_every(&m.meta, "loc0", Some(CheckEvery::Every(7 * DAY))).unwrap();
     assert_eq!(round(&m).1, BTreeSet::from([(o, a)]));
@@ -156,7 +156,7 @@ fn offline_locations_are_skipped_and_checked_after_they_come_back() {
     assert_eq!((due.count, due.offline_count), (2, 2));
     let (r, read) = round(&m);
     assert_eq!(read, objs.iter().map(|o| (*o, a)).collect());
-    assert_eq!(r.unreachable, 0, "离线的不读，也不算接入不上");
+    assert_eq!(r.unreachable, 0, "离线的不读，也不算读不到");
     m.set_offline(1, false);
     assert_eq!(round(&m).1, objs.iter().map(|o| (*o, b)).collect());
 }

@@ -25,7 +25,7 @@ const base = {
   onlyCopyFileCount: 0,
   reserveFrom: 'global',
   reserveSetting: null,
-  // 定期检查跟随文件系统级设置（每 30 天）。
+  // 定期检查和整个文件系统一样（每 30 天）。
   checkEvery: 30 * DAY,
   checkEveryFrom: 'global',
   checkEverySetting: null,
@@ -186,10 +186,10 @@ export const oldDiskHeld: LocationInfo = {
   free: 465 * GiB,
 }
 
-/** 预期位置放不下的旧盘：要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T，能搬的都搬走了，剩下的留着。 */
+/** 别处放不下的旧盘：要放到 Seagate 以外的机械硬盘，现在只有离线的 WD-8T，能搬的都搬走了，剩下的留着。 */
 export const oldDiskUnplaced: LocationInfo = {
   ...oldDisk,
-  progress: { label: '还有 1,870 份副本没搬走（其中 1,870 份预期位置放不下）', percent: 85 },
+  progress: { label: '还有 1,870 份副本没搬走（其中 1,870 份别处放不下）', percent: 85 },
   drainUnplaced: { count: 1_870, bytes: 15 * GiB },
   tasks: [],
   objectCount: 1_870,
@@ -197,11 +197,11 @@ export const oldDiskUnplaced: LocationInfo = {
   free: 465 * GiB,
 }
 
-/** 被点名的旧盘：预期位置只点名了它，没有别的存储位置可选，不改设置就搬不走。 */
+/** 被点名的旧盘：持久副本要求只点名了它，没有别的存储位置可选，不改设置就搬不走。 */
 export const oldDiskNamed: LocationInfo = {
   ...oldDiskUnplaced,
-  drainUnplaced: { count: 1_870, bytes: 15 * GiB, namedCount: 1_870, namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] },
-  namedBy: ['副本要求 归档（第 3 条 · 预期位置）', '备用存储位置'],
+  drainUnplaced: { count: 1_870, bytes: 15 * GiB, namedCount: 1_870, namedBy: ['副本要求 归档（第 3 条 · 持久副本要求）'] },
+  namedBy: ['副本要求 归档（第 3 条 · 持久副本要求）', '备用存储位置'],
 }
 
 /** 等别的存储位置上线的旧盘：别处的份数够了，但其中一份在离线的 WD-8T 上，它上线之前这里的先留着。 */

@@ -17,9 +17,9 @@ import { noop } from '../shared'
 function InfoTipShowcase() {
   return (
     <div className="fs" style={{ padding: '20px 20px 150px', display: 'flex', flexDirection: 'column', gap: 36 }}>
-      <div>收起：词的旁边有一个小“i”，点它、聚焦后回车、触屏点按都能展开。 <span className="chip warn"><i aria-hidden="true" />接入不上 17</span><InfoTip label="接入不上">所在的存储位置暂时读不到。</InfoTip></div>
+      <div>收起：词的旁边有一个小“i”，点它、聚焦后回车、触屏点按都能展开。 <span className="chip warn"><i aria-hidden="true" />读不到 17</span><InfoTip label="读不到">所在的存储位置暂时读不到。</InfoTip></div>
       <div>展开，说明框靠左：<InfoTip label="待整理" defaultOpen>这一格的 slice 太多，或被后来的写入遮住的部分太多，整理之后读起来更快、占的空间更少。</InfoTip></div>
-      <div style={{ textAlign: 'right' }}>展开，靠右（用在靠近右边缘的地方）：<InfoTip label="接入不上" align="right" defaultOpen>这份副本所在的存储位置暂时读不到：离线、需要登录，或读取时出了错。没读到内容，就没法判断副本有没有问题，所以既不算无误，也不算有问题。让存储位置恢复后再核对。</InfoTip></div>
+      <div style={{ textAlign: 'right' }}>展开，靠右（用在靠近右边缘的地方）：<InfoTip label="读不到" align="right" defaultOpen>这份副本所在的存储位置暂时读不到：离线、需要登录，或读取时出了错。没读到内容，就没法判断副本有没有问题，所以既不算无误，也不算有问题。让存储位置恢复后再核对。</InfoTip></div>
     </div>
   )
 }

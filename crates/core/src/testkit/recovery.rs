@@ -1,4 +1,4 @@
-//! 恢复保护：元数据库恢复之后，查过全部存储位置之前不删文件、不移除副本。
+//! 恢复后保护：元数据库恢复之后，查过全部存储位置之前不删文件、不移除副本。
 
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ fn nothing_is_deleted_or_dropped_until_a_check_saw_every_location() {
         location: None,
         until: None,
     });
-    assert!(e.unwrap_err().to_string().contains("恢复保护"));
+    assert!(e.unwrap_err().to_string().contains("恢复后保护"));
     m.clock.advance(Duration::from_secs(24 * 3600));
     let r = m.layer.reclaim_with(&mut |_, _| true).unwrap();
     assert!(r.held && r.removed == 0);

@@ -163,11 +163,11 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
     let out = cli(&db, &["maintain", "reconcile"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("未满足 0，出错 0"), "{text}");
+    assert!(text.contains("未达成 0，出错 0"), "{text}");
     let out = cli(&db, &["maintain", "reconcile"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
-        text.contains("复制 0，移除多余 0，未满足 0，出错 0"),
+        text.contains("复制 0，移除多余 0，未达成 0，出错 0"),
         "{text}"
     );
     let out = cli(&db, &["maintain", "check"]);

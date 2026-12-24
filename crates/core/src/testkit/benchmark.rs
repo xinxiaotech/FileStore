@@ -286,7 +286,7 @@ fn what_an_offline_location_keeps_is_reclaimed_when_it_is_back() {
         .unwrap_err();
     assert!(e.to_string().contains("不可用"), "{e}");
     assert_eq!(c.object_count(), 2);
-    // 写过的还记着，马上到期；一次读、一次删没有成功，不够判定离线。
+    // 写过的还记着，马上到期；一次读、一次删失败，不够判定离线。
     assert_eq!(r.queued(), 2);
     assert!(r.live.health_of(r.id("a")).unwrap().online());
     c.set_offline(false);

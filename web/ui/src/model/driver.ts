@@ -70,9 +70,9 @@ export type DriverUse = Pick<LocationInfo, 'name' | 'desired' | 'observed' | 'au
 export interface DriverUses {
   /** 在线（或者正在确认）：开着的进程还是启动时的那个程序。 */
   running: string[]
-  /** 离线，驱动能用之后自动恢复。 */
+  /** 离线，驱动能用之后自动上线。 */
   back: string[]
-  /** 离线，要用户上线：自己下线的、还没有启用的、关了自动恢复的。 */
+  /** 离线，要用户上线：自己下线的、还没有启用的、关了自动上线的。 */
   manual: string[]
 }
 
@@ -94,8 +94,8 @@ export function stoppedNotes(d: DriverInfo, locations: DriverUse[]): string[] {
   const { running, back, manual } = driverUses(d, locations)
   return [
     running.length > 0 && `${running.join('、')} 还在用启用时的程序，下次启动时要先${fix}。`,
-    back.length > 0 && `${back.join('、')} 现在接入不了，${fix}之后自动恢复。`,
-    manual.length > 0 && `${manual.join('、')} 不会自动恢复，${fix}之后再到存储位置页上线。`,
+    back.length > 0 && `${back.join('、')} 现在接入不了，${fix}之后自动上线。`,
+    manual.length > 0 && `${manual.join('、')} 不会自动上线，${fix}之后再到存储位置页上线。`,
   ].filter((x) => x !== false)
 }
 
@@ -104,7 +104,7 @@ export function enabledNote(d: DriverInfo, locations: DriverUse[]): string {
   const { running, back, manual } = driverUses(d, locations)
   const notes = [
     running.length > 0 && `${running.join('、')} 还在用原来的程序，下线再上线才换成新的。`,
-    back.length > 0 && `${back.join('、')} 过一会儿自动恢复。`,
+    back.length > 0 && `${back.join('、')} 过一会儿自动上线。`,
     manual.length > 0 && `${manual.join('、')} 要到存储位置页上线。`,
   ].filter((x) => x !== false)
   return notes.join('') || '添加存储位置时可以选它。'

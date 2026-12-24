@@ -48,7 +48,7 @@ pub struct EvictReport {
     pub waiting: usize,
     /// 中途被取消：没处理的过期缓存副本留给下一次。
     pub cancelled: bool,
-    /// 恢复保护期间（见 [`crate::recovery`]），一份也没淘汰。
+    /// 恢复后保护期间（见 [`crate::recovery`]），一份也没淘汰。
     pub held: bool,
 }
 

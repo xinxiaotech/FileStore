@@ -166,7 +166,7 @@ interface ApiFileTag {
 }
 
 const ENTRY_LABEL: Record<ApiFileTag['entry'], FileTag['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口', rule: '' }
-const PART_LABEL = { durable_requirement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
+const PART_LABEL = { durable_requirement: '持久副本要求', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
 
 /** 接口的文件标签 → 界面的形状。规则打的：sourceName 是规则设在的目录（目录已删除、规则已删除时是原来的路径）。 */
 const toFileTags = (tags: ApiFileTag[]): FileTag[] =>
@@ -188,11 +188,11 @@ function fallbackNote(objects: number, count: number, reason: { kind: 'by_config
   const which = objects > 1 ? `${count} / ${objects} 个 object 有副本临时放在备用存储位置上` : '有副本临时放在备用存储位置上'
   switch (reason.kind) {
     case 'by_configuration':
-      return `${which}：按配置，预期位置和写缓存就凑不够保底份数，这些副本会一直留在那里。`
+      return `${which}：按配置，持久副本要求和写缓存就凑不够保底份数，这些副本会一直留在那里。`
     case 'unavailable':
-      return `${which}：预期位置和写缓存要用的存储位置里，${reason.locations.join('、')}现在放不下新副本，补上之后备用副本会淘汰。`
+      return `${which}：持久副本要求和写缓存要用的存储位置里，${reason.locations.join('、')}现在放不下新副本，补上之后备用副本会淘汰。`
     case 'settled':
-      return `${which}：预期位置已经补上，备用副本等下一次淘汰。`
+      return `${which}：持久副本已经补齐，备用副本等下一次淘汰。`
   }
 }
 
@@ -235,7 +235,7 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
     policy: r.policy?.map((x) => ({
       part: PART_LABEL[x.part],
       value: x.text,
-      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'default_policy' ? '文件系统级设置' : '内置默认',
+      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'default_policy' ? '默认策略' : '内置默认',
     })),
     structure,
   }

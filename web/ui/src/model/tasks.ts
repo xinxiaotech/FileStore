@@ -31,13 +31,13 @@ export interface QueuedTask {
   state: string
 }
 
-/** 上次完整性检查：前四项按副本计（好、损坏、丢失、接入不上），lostObjects 按 object 计。 */
+/** 上次完整性检查：前四项按副本计（好、损坏、丢失、读不到），lostObjects 按 object 计。 */
 export interface CheckResult {
   good: number
   corrupt: number
   missing: number
   unreachable: number
-  /** 没有任何好副本、也没有接入不上的副本的 object：数据已无法找回。 */
+  /** 没有任何好副本、也没有读不到的副本的 object：数据已无法找回。 */
   lostObjects: number
   /** 丢失的 object 涉及的文件路径；后端还没有时不给。 */
   lostFiles?: string[]
@@ -45,7 +45,7 @@ export interface CheckResult {
   at: number | null
   /** 这次检查新隔离的副本数：损坏或丢失、而 object 另有一份当下通过的副本，已自动修复。 */
   quarantinedNow: number
-  /** 接入不上的副本所在的存储位置（离线或暂时读不出来）。 */
+  /** 读不到的副本所在的存储位置（离线或暂时读不出来）。 */
   unreachableLocations: string[]
 }
 
@@ -103,10 +103,10 @@ export function summarize(copies: QuarantinedCopy[]): QuarantineSummary {
 
 /**
  * 定期检查：常驻进程按轮核对最后核对时间早于周期的副本（从来没核对过的也算），做完自动修复。
- * 周期按存储位置自己的设置、文件系统级设置、内置默认逐层取；这里是文件系统级的。
+ * 周期按存储位置自己的设置、整个文件系统的设置、内置默认逐层取；这里是整个文件系统的。
  */
 export interface PeriodicCheckInfo {
-  /** 文件系统级设置；没有设置（用内置默认）时为 null。 */
+  /** 整个文件系统的设置；没有设置（用内置默认）时为 null。 */
   setting: CheckEvery | null
   builtin: CheckEvery
   /** 在线的存储位置上已经到期的副本：份数和大小，下一轮要读这么多。 */
@@ -180,7 +180,7 @@ export interface TasksData {
   unread?: Unread
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPause[]
-  /** 恢复保护：元数据库恢复之后还没有查完全部存储位置；没有时不给。 */
+  /** 恢复后保护：元数据库恢复之后还没有查完全部存储位置；没有时不给。 */
   recoveryHold?: RecoveryHold
   /** 整体检查正在进行或排着。 */
   checking?: boolean
@@ -190,7 +190,7 @@ export interface TasksData {
   orphans?: OrphanRow[]
 }
 
-/** 恢复保护：元数据库从快照或备份恢复之后，整体检查查过全部存储位置之前，不删除任何 object 文件、不移除任何副本。 */
+/** 恢复后保护：元数据库从快照或备份恢复之后，整体检查查过全部存储位置之前，不删除任何 object 文件、不移除任何副本。 */
 export interface RecoveryHold {
   /** 恢复的时间（毫秒）。 */
   since: number

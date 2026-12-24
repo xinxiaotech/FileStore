@@ -4,7 +4,7 @@
 //! 按现在的副本和存储位置，对策略变了的文件的每个 object 分别按改动前后的设置预测现在调和会做
 //! 什么（和调和器同一套判断，见 [`crate::data::forecast`]），只算两次预测的差别：改动前就该做、
 //! 还没做完的事不算在这次改动上；改动前因为要求凑不满而留着、改动后会被移除的副本算在内。
-//! 现在因为有存储位置读不到、恢复保护还没结束而留着、以后才移除的副本另外说（[`Later`]）。
+//! 现在因为有存储位置读不到、恢复后保护还没结束而留着、以后才移除的副本另外说（[`Later`]）。
 //! 是估计：调和时存储位置的状态可能已经不同。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,7 +44,7 @@ pub struct Fewer {
     pub to: usize,
 }
 
-/// 现在留着、以后才会移除的多余副本：多少字节，在等哪些存储位置上线、是不是在等恢复保护结束。
+/// 现在留着、以后才会移除的多余副本：多少字节，在等哪些存储位置上线、是不是在等恢复后保护结束。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Later {
     pub bytes: u64,
@@ -60,7 +60,7 @@ impl Later {
             until.push(format!("{} 上线", self.waiting.join("、")));
         }
         if self.on_hold {
-            until.push("恢复保护结束".into());
+            until.push("恢复后保护结束".into());
         }
         format!(
             "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
@@ -74,7 +74,7 @@ impl Later {
 pub struct Preview {
     /// 策略会变的文件数（有 inode 的普通文件）。
     pub files: usize,
-    /// 策略会变的、不属于任何文件的 blob（没有文件时用文件系统级设置）。
+    /// 策略会变的、不属于任何文件的 blob（没有文件时用默认策略）。
     pub orphan_blobs: usize,
     /// 其中有数据（有 object）的文件和没有文件的 blob 一起算出下面的量。
     pub copy_bytes: u64,
@@ -252,7 +252,7 @@ pub fn preview(
         };
         let (mut out, mut new_policies) = estimate(c, &old, &new, &changed, crate::util::now_ms())?;
         out.files = files;
-        // 文件系统级设置总在用（没有标签的文件、没有文件的 blob），它的矛盾也列出。
+        // 默认策略总在用（没有标签的文件、没有文件的 blob），它的矛盾也列出。
         let default_policy = after.resolved_default_policy()?;
         if !new_policies.contains(&default_policy) {
             new_policies.push(default_policy);
@@ -358,7 +358,7 @@ pub(crate) fn estimate(
         RoomViews::new(before.locations),
         RoomViews::new(after.locations),
     );
-    // 都读得到、恢复保护也结束了的情形：和现在的差别是现在留着、以后才移除的。
+    // 都读得到、恢复后保护也结束了的情形：和现在的差别是现在留着、以后才移除的。
     let reached = (reachable(before.locations), reachable(after.locations));
     let mut later = (RoomViews::new(&reached.0), RoomViews::new(&reached.1));
     let may_wait =
@@ -507,7 +507,7 @@ pub(crate) fn estimate(
     Ok((out, new_policies))
 }
 
-/// 新的策略下能看出的矛盾：按配置（存储位置都在线、可写）也凑不满的预期位置，以及策略自己的
+/// 新的策略下能看出的矛盾：按配置（存储位置都在线、可写）也凑不满的持久副本要求，以及策略自己的
 /// 警告。去重后加进 `out.conflicts`。
 fn conflicts(
     out: &mut Preview,
@@ -522,7 +522,7 @@ fn conflicts(
             if cp.no_match || cp.assigned < cp.needed {
                 let hint = policy_store::pending_hint([&clause.selector], locations);
                 let text = format!(
-                    "预期位置的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份{}{hint}",
+                    "持久副本要求的条目“{}”按现在的存储位置凑不满：要 {} 份，只凑得出 {} 份{}{hint}",
                     policy_store::clause_text(clause, &locations.into()),
                     cp.needed,
                     if cp.no_match { 0 } else { cp.assigned },
@@ -561,7 +561,7 @@ pub fn preview_tag_changes(
     };
     let mut changed = Vec::new();
     let mut count = 0;
-    // 新的策略点名的存储位置：预期位置和两种缓存。
+    // 新的策略点名的存储位置：持久副本要求和两种缓存。
     let mut named: BTreeSet<LocationId> = BTreeSet::new();
     for (blob, before, after) in files {
         let (old, new) = (policy(before)?, policy(after)?);
@@ -608,7 +608,7 @@ fn changes(
 }
 
 /// 每条绑定的条件命中多少个普通文件（不论前面的绑定是否已经给出了各部分），按绑定的顺序；
-/// 以及一条绑定都没命中、全部用文件系统级设置的普通文件数。
+/// 以及一条绑定都没命中、全部用默认策略的普通文件数。
 pub fn binding_hits(meta: &Meta, config: &PolicyConfig) -> Result<(Vec<usize>, usize), DataError> {
     meta.read(|c| {
         let mut tags: HashMap<i64, Tags> = HashMap::new();

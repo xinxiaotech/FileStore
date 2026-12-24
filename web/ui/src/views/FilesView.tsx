@@ -241,7 +241,7 @@ export function FileTagsBlock({ d, sources }: { d: FileDetail; sources?: boolean
     <div>
       <div className="label">文件标签</div>
       {!d.fileTags && <Pending state="未实现" />}
-      {d.fileTags && fileTags.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      {d.fileTags && fileTags.length === 0 && <span className="muted">没有标签，策略全部来自默认策略。</span>}
       {sources ? (
         <div className="stack" style={{ gap: 8 }}>
           {fileTags.map((l) => (
@@ -260,7 +260,7 @@ export function FileTagsBlock({ d, sources }: { d: FileDetail; sources?: boolean
   )
 }
 
-/** 策略五部分各自的生效值，以及它来自哪条绑定、文件系统级设置还是内置默认。 */
+/** 策略五部分各自的生效值，以及它来自哪条绑定、默认策略还是内置默认。 */
 export function PolicyBlock({ d }: { d: FileDetail }) {
   return (
     <div>

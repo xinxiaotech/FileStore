@@ -21,7 +21,7 @@ use crate::commands::print_tasks;
 use crate::open::*;
 use crate::{files, mounts, remote};
 
-/// 守护进程（serve、mount）运行期间持有的锁：同一个元数据库只能有一个守护进程，
+/// 常驻进程（serve、mount）运行期间持有的锁：同一个元数据库只能有一个常驻进程，
 /// 其他命令靠它判断能不能改动文件和目录。放在元数据库旁边的一个小文件里。
 pub(crate) struct DaemonLock(#[allow(dead_code)] std::fs::File);
 
@@ -73,8 +73,8 @@ impl DaemonLock {
         }
     }
 
-    /// 命令要改动文件和目录之前调用：有守护进程在运行就拒绝。返回的锁要持有到命令结束，
-    /// 这样命令执行期间守护进程也起不来，不会出现“检查完才启动”的空档。
+    /// 命令要改动文件和目录之前调用：有常驻进程在运行就拒绝。返回的锁要持有到命令结束，
+    /// 这样命令执行期间常驻进程也起不来，不会出现“检查完才启动”的空档。
     pub(crate) fn hold_while_modifying(
         db: &std::path::Path,
     ) -> Result<Option<std::fs::File>, Failure> {
@@ -823,7 +823,7 @@ pub(crate) fn start_daemon(
                     eprintln!("{line}");
                     added.push(line);
                 }
-                // 意外离线的又能访问够久了，自动恢复。
+                // 意外离线的又能访问够久了，自动上线。
                 live.auto_online(&layer, &drivers, std::time::Instant::now(), &recovered);
                 note(&live);
                 live.managed()
@@ -856,7 +856,7 @@ pub(crate) fn start_daemon(
                         if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
                     {
                         Some(format!(
-                            "调和{}：复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                            "调和{}：复制 {}，移除 {}，未达成 {}，出错 {}{}",
                             cancelled(r.cancelled),
                             r.copied,
                             r.removed,
@@ -1091,7 +1091,7 @@ mod tests {
             }),
             ..w(false, true, None)
         };
-        assert!(log(vec![coming(false)]).contains("马上自动恢复使用"));
+        assert!(log(vec![coming(false)]).contains("马上自动上线"));
         assert!(log(vec![coming(true)]).contains("还没有回应"));
         assert_eq!(log(vec![coming(true)]), "");
     }

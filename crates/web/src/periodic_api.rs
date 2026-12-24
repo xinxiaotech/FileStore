@@ -1,4 +1,4 @@
-//! 定期检查的设置：文件系统级的周期（任务页）和存储位置自己的周期（存储位置详情）。
+//! 定期检查的设置：整个文件系统的周期（任务页）和存储位置自己的周期（存储位置详情）。
 //!
 //! 周期在接口里写成毫秒数，0 表示不定期检查。
 
@@ -22,7 +22,7 @@ fn every_param(req: &Request) -> Result<CheckEvery, (u16, String)> {
 }
 
 /// `/api/periodic-check`：查看（GET）或设置（POST，`every`，或 `builtin=1` 改回内置默认）
-/// 文件系统级的周期。回答里带上现在的设置（没有设置是 null）、内置默认、在线的存储位置上
+/// 整个文件系统的周期。回答里带上现在的设置（没有设置是 null）、内置默认、在线的存储位置上
 /// 到期的副本有几份多大（下一轮要读的数据量）、离线的存储位置上到期的份数、下一轮的时间、
 /// 两轮之间至少隔多久，以及上一轮做完的结果。
 pub(crate) fn periodic(svc: &Services, req: &Request) -> R {
@@ -65,7 +65,7 @@ pub(crate) fn periodic(svc: &Services, req: &Request) -> R {
 }
 
 /// `/api/location/check-every`：设置存储位置自己的周期：`name` 加 `every`，或 `inherit=1`
-/// 改回跟随文件系统级的设置。
+/// 改回用整个文件系统的设置。
 pub(crate) fn location(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let setting = if flag(req, "inherit")? {

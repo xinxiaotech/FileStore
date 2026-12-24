@@ -33,7 +33,7 @@ pub enum ControlError {
     StillNamed(Vec<String>),
     /// 给的名字、标签、配置等不合要求。内容是给用户看的说明。
     Invalid(String),
-    /// 现在的状态不允许（例如名字已有、还在使用、接入不上）。内容是给用户看的说明。
+    /// 现在的状态不允许（例如名字已有、还在使用、读不到）。内容是给用户看的说明。
     NotNow(String),
     Data(DataError),
 }
@@ -97,11 +97,11 @@ pub struct LocationRecord {
     pub desired: DesiredState,
     /// 排空时可以用备用存储位置。只在期望状态是排空时有意义，其余时候是真。
     pub drain_fallback: bool,
-    /// 这个存储位置自己的保留空间；`None` 表示沿用文件系统级的设置。
+    /// 这个存储位置自己的保留空间；`None` 表示用整个文件系统的设置。
     pub reserve: Option<Reserve>,
-    /// 这个存储位置自己的定期检查周期；`None` 表示跟随文件系统级的设置。
+    /// 这个存储位置自己的定期检查周期；`None` 表示用整个文件系统的设置。
     pub check_every: Option<crate::periodic::CheckEvery>,
-    /// 意外离线后自动恢复：不是用户下线的，又能访问、确认还是它自己之后自动上线。
+    /// 离线后自动上线：不是用户下线的，又能访问、确认还是它自己之后自动上线。
     pub auto_online: bool,
     /// 回到的期望状态：下线或排空之前的期望状态（启用或只读），上线和取消排空时回到它。
     /// 不在下线或排空时、或者不知道之前是什么时，是启用。
@@ -263,7 +263,7 @@ pub fn add_with(
     result
 }
 
-/// 添加没有成功（`why`）时标记可能已经写下了，例如驱动写完、没来得及回答就退出了。留着它，再添加时会
+/// 添加失败（`why`）时标记可能已经写下了，例如驱动写完、没来得及回答就退出了。留着它，再添加时会
 /// 说已被别的文件系统使用：是刚生成的 `id` 就撤掉，撤不掉的说清楚要删什么。
 fn take_back(store: &dyn ObjectStore, id: LocationId, why: ControlError) -> ControlError {
     // 退出了的驱动隔一会儿才重新启动，等它。
@@ -483,7 +483,7 @@ pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlErro
     Ok(())
 }
 
-/// 设置存储位置自己的保留空间；`None` 表示沿用文件系统级的设置。
+/// 设置存储位置自己的保留空间；`None` 表示用整个文件系统的设置。
 pub fn set_reserve(meta: &Meta, name: &str, reserve: Option<Reserve>) -> Result<(), ControlError> {
     if let Some(r) = &reserve {
         r.validate().map_err(ControlError::Invalid)?;
@@ -499,7 +499,7 @@ pub fn set_reserve(meta: &Meta, name: &str, reserve: Option<Reserve>) -> Result<
     Ok(())
 }
 
-/// 设置存储位置自己的定期检查周期；`None` 表示跟随文件系统级的设置。
+/// 设置存储位置自己的定期检查周期；`None` 表示用整个文件系统的设置。
 pub fn set_check_every(
     meta: &Meta,
     name: &str,
@@ -516,7 +516,7 @@ pub fn set_check_every(
     Ok(())
 }
 
-/// 打开或关掉意外离线后自动恢复。
+/// 打开或关掉离线后自动上线。
 pub fn set_auto_online(meta: &Meta, name: &str, on: bool) -> Result<(), ControlError> {
     let id = by_name(meta, name)?.id;
     meta.with(|c| {
@@ -630,7 +630,7 @@ pub struct Occupancy {
     pub quarantined_count: usize,
     /// 这些被隔离的副本所属 object 的字节数（文件丢失的也按 object 的大小算）。
     pub quarantined_bytes: u64,
-    /// 其中备用副本的数目：因为预期位置和写缓存凑不够保底份数而临时放在这里的缓存副本。
+    /// 其中备用副本的数目：因为持久副本要求和写缓存凑不够保底份数而临时放在这里的缓存副本。
     pub fallback_replica_count: usize,
     /// 这些备用副本占的字节数。
     pub fallback_replica_bytes: u64,
@@ -948,10 +948,10 @@ pub struct LiveLocations {
     /// 见过的存储位置的记录：启动时就有的，和之后添加、已经试过接入一次的（见
     /// [`LiveLocations::attach_added`]）。
     known: std::sync::Mutex<std::collections::BTreeSet<LocationId>>,
-    /// 记录和文件系统级的保留空间（短暂缓存）。
+    /// 记录和整个文件系统的保留空间（短暂缓存）。
     cache: std::sync::Mutex<Option<(std::time::Instant, Records)>>,
     ttl: std::time::Duration,
-    /// 意外离线后自动恢复用的状态。
+    /// 离线后自动上线用的状态。
     auto: auto_online::AutoOnline,
 }
 
@@ -964,7 +964,7 @@ pub struct Waiting {
     pub attached: bool,
     /// 又能访问了，只等上线。
     pub reachable: bool,
-    /// 会自动恢复；`None` 是要用户上线。
+    /// 会自动上线；`None` 是要用户上线。
     pub auto: Option<AutoBack>,
     /// 为什么离线、为什么没接入；没有出过错时是 `None`。
     pub reason: Option<String>,
@@ -986,9 +986,9 @@ impl Waiting {
                     "存储位置 {name} 正在自动接入，还没有回应：可能是盘或网络卡住了，检查一下它的连接；这次接入有结果之前不能上线"
                 );
             }
-            // 试过、没有成功的：说为什么、什么时候再试，不能说成等着就行。
+            // 试过、失败的：说为什么、什么时候再试，不能说成等着就行。
             if let Some(why) = &auto.failed {
-                let failed = format!("上次自动恢复没有成功（{why}）");
+                let failed = format!("上次自动上线失败（{why}）");
                 return match auto.back_in {
                     Some(d) => format!(
                         "存储位置 {name} 又能访问了，但{failed}：{}再试；修好之后不想等就{now}",
@@ -1014,13 +1014,13 @@ impl Waiting {
                 };
             }
             return match auto.back_in {
-                Some(d) if d.is_zero() => format!("存储位置 {name} 又能访问了，马上自动恢复使用"),
+                Some(d) if d.is_zero() => format!("存储位置 {name} 又能访问了，马上自动上线"),
                 Some(d) => format!(
-                    "存储位置 {name} 又能访问了，约 {}后自动恢复使用；不想等就{now}",
+                    "存储位置 {name} 又能访问了，约 {}后自动上线；不想等就{now}",
                     auto_online::duration_text(d)
                 ),
                 None => format!(
-                    "存储位置 {name} {}{reason}：接回原来的之后，连着约 {wait}都能访问就自动恢复使用；不想等就{now}",
+                    "存储位置 {name} {}{reason}：接回原来的之后，连着约 {wait}都能访问就自动上线；不想等就{now}",
                     if self.attached {
                         "离线了"
                     } else {
@@ -1031,11 +1031,11 @@ impl Waiting {
         }
         if self.reachable {
             format!(
-                "存储位置 {name} 又能访问了，但不会自动恢复：用 location online {name} 上线，或者在网页上点“上线”"
+                "存储位置 {name} 又能访问了，但不会自动上线：用 location online {name} 上线，或者在网页上点“上线”"
             )
         } else if self.attached {
             format!(
-                "存储位置 {name} 离线了{reason}，不会自动恢复：接回后用 location online {name} 上线，或者在网页上点“上线”"
+                "存储位置 {name} 离线了{reason}，不会自动上线：接回后用 location online {name} 上线，或者在网页上点“上线”"
             )
         } else if self.reason.is_some() {
             format!(
@@ -1145,7 +1145,7 @@ impl LiveLocations {
     }
 
     /// 接入别的进程（命令行）刚添加的存储位置，各只试一次，返回接入了哪几个的名字；没接入上的和启动时
-    /// 没接入的一样记下原因，之后由用户上线，或者自动恢复。
+    /// 没接入的一样记下原因，之后由用户上线，或者自动上线。
     ///
     /// 只看这个进程没有见过的记录：启动时就有的、判定离线的、下线的这里不碰。刚添加的
     /// 那个盘没有回应时在自己的线程里等，这里最多等几秒。
@@ -1241,7 +1241,7 @@ impl LiveLocations {
         })
     }
 
-    /// 接入成功的存储位置交给数据层和视图。`auto`：是自动恢复，不是用户要的。
+    /// 接入成功的存储位置交给数据层和视图。`auto`：是自动上线，不是用户要的。
     fn put_attached(
         &self,
         layer: &crate::data::DataLayer,
@@ -1468,7 +1468,7 @@ impl LiveLocations {
         self.reattach(layer, drivers, id, false)
     }
 
-    /// 占住之后的上线。`auto`：是自动恢复，不是用户要的：只接着做还要自动恢复的（见
+    /// 占住之后的上线。`auto`：是自动上线，不是用户要的：只接着做还要自动上线的（见
     /// [`Self::still_wanted`]），下线的不动。
     fn reattach(
         &self,
@@ -1563,7 +1563,7 @@ impl LiveLocations {
     }
 
     /// 原来的实例关掉了，却没有接入：还是意外离线的，记着原因和从什么时候起（`loss`），之后照样能
-    /// 自动恢复。用户下线了、移除了它的不算意外离线，不留。
+    /// 自动上线。用户下线了、移除了它的不算意外离线，不留。
     fn keep_loss(
         &self,
         id: LocationId,
@@ -1582,7 +1582,7 @@ impl LiveLocations {
     }
 
     /// 正在接入的存储位置现在的期望状态；接入期间它被移除了、或者被改成了下线，就不该再接入。
-    /// 自动恢复的（`auto`），用户关了这个设置、下线过它（又改了回来的也算）、或者常驻进程要停止了，
+    /// 自动上线的（`auto`），用户关了这个设置、下线过它（又改了回来的也算）、或者常驻进程要停止了，
     /// 也不再接入。
     fn still_wanted(&self, id: LocationId, auto: bool) -> Result<DesiredState, Stop> {
         let now = list(&self.meta).map_err(|e| Stop::Unknown(e.to_string()))?;
@@ -1621,7 +1621,7 @@ impl LiveLocations {
     }
 }
 
-/// 存储位置的记录，和文件系统级的保留空间。
+/// 存储位置的记录，和整个文件系统的保留空间。
 type Records = (Vec<LocationRecord>, Option<Reserve>);
 
 impl crate::placement::Locations for LiveLocations {
@@ -1684,7 +1684,7 @@ pub enum BroughtOnline {
     Online(DesiredState),
 }
 
-/// 上线没有成功。
+/// 上线失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnlineError {
     /// 读到的身份标记不是这个存储位置的：接错了盘，或者是别的文件系统的存储位置。
@@ -1696,11 +1696,11 @@ pub enum OnlineError {
         /// 配置里的目录（驱动有这一项时）。
         path: Option<String>,
     },
-    /// 接入期间用户改了主意（下线、移除、关了自动恢复），或者在停止了：不是没有成功。
+    /// 接入期间用户改了主意（下线、移除、关了自动上线），或者在停止了：不是失败。
     Unwanted(&'static str),
     /// 没有这个存储位置，或者元数据库出错。
     Control(ControlError),
-    /// 接入不上，或者别的原因。
+    /// 读不到，或者别的原因。
     Failed(String),
 }
 
@@ -1708,7 +1708,7 @@ pub enum OnlineError {
 enum Stop {
     /// 用户下线了它，或者移除了它。
     User(&'static str),
-    /// 不再自动恢复：用户关了这个设置，或者常驻进程要停止了。它仍是意外离线的。
+    /// 不再自动上线：用户关了这个设置，或者常驻进程要停止了。它仍是意外离线的。
     Paused,
     /// 读不出还要不要它。
     Unknown(String),
@@ -1724,7 +1724,7 @@ impl From<Stop> for OnlineError {
     fn from(s: Stop) -> Self {
         match s {
             Stop::User(m) => Self::Unwanted(m),
-            Stop::Paused => Self::Unwanted("不再自动恢复它，没有接入"),
+            Stop::Paused => Self::Unwanted("不再自动上线它，没有接入"),
             Stop::Unknown(m) => Self::Failed(m),
         }
     }
@@ -1754,7 +1754,7 @@ impl fmt::Display for OnlineError {
 
 impl std::error::Error for OnlineError {}
 
-/// 接入一个存储位置没有成功的原因。
+/// 接入一个存储位置失败的原因。
 #[derive(Debug)]
 enum AttachError {
     /// 身份标记是另一个存储位置的。
@@ -2121,10 +2121,10 @@ mod tests {
         };
         // 都没设置：内置默认。
         assert_eq!(reserve(), BUILTIN_RESERVE.effective(None));
-        // 文件系统级的设置整体替换内置默认。
+        // 整个文件系统的设置整体替换内置默认。
         set_global(&meta, Some(Reserve::parse("5%").unwrap())).unwrap();
         assert_eq!(reserve(), (total as f64 * 0.05).ceil() as u64);
-        // 存储位置自己的设置整体替换文件系统级的；写 0 是不保留。
+        // 存储位置自己的设置整体替换整个文件系统的；写 0 是不保留。
         set_reserve(&meta, "a", Some(Reserve::parse("3MiB").unwrap())).unwrap();
         assert_eq!(reserve(), 3 << 20);
         assert_eq!(
@@ -2133,7 +2133,7 @@ mod tests {
         );
         set_reserve(&meta, "a", Some(Reserve::NONE)).unwrap();
         assert_eq!(reserve(), 0);
-        // 去掉自己的设置：沿用文件系统级的。
+        // 去掉自己的设置：用整个文件系统的。
         set_reserve(&meta, "a", None).unwrap();
         assert_eq!(reserve(), (total as f64 * 0.05).ceil() as u64);
         assert!(set_reserve(&meta, "nope", None).is_err());
@@ -2412,7 +2412,7 @@ mod tests {
         set_desired(&meta, "新名字", DesiredState::Drained).unwrap();
         let refused = remove(&meta, "新名字", false).unwrap_err().to_string();
         assert!(
-            refused.contains("副本要求 快（文件系统级设置 · 写缓存）、备用存储位置"),
+            refused.contains("副本要求 快（默认策略 · 写缓存）、备用存储位置"),
             "{refused}"
         );
         assert_eq!(list(&meta).unwrap().len(), 2);

@@ -1,6 +1,6 @@
-//! 确认有效期：删一份副本之前，别的副本最近多久内核对过的不再重读（见数据层的 `confirm` 模块）。
+//! 核对有效期：删一份副本之前，别的副本最近多久内核对过的不再重读（见数据层的 `confirm` 模块）。
 //!
-//! 文件系统级的设置，毫秒数，存在元数据库的 `param` 表里；没有设置时用内置默认。
+//! 整个文件系统的设置，毫秒数，存在元数据库的 `param` 表里；没有设置时用内置默认。
 
 use rusqlite::Connection;
 
@@ -66,7 +66,7 @@ pub(crate) struct Recent {
 }
 
 impl Recent {
-    /// `began` 是这次处理开始的时间：之后读过的都算，不管确认有效期是多少；`now` 是现在（毫秒）。
+    /// `began` 是这次处理开始的时间：之后读过的都算，不管核对有效期是多少；`now` 是现在（毫秒）。
     pub(crate) fn new(c: &Connection, began: u64, now: u64) -> Result<Self, DataError> {
         let window = load(c)?.value;
         Ok(Self {
@@ -77,7 +77,7 @@ impl Recent {
 
     /// 按现在算，没有正在处理的。
     pub(crate) fn at(c: &Connection, now: u64) -> Result<Self, DataError> {
-        // 确认有效期是 0 时没有一份算：现在这一毫秒核对过的也要重读。
+        // 核对有效期是 0 时没有一份算：现在这一毫秒核对过的也要重读。
         let mut out = Self::new(c, now, now)?;
         out.since += i64::from(out.since == out.until);
         Ok(out)

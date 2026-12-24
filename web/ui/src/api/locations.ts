@@ -10,7 +10,7 @@ import type { Reserve, SizeUnit } from '../model/units'
 export interface ApiLocation {
   id: string
   name: string
-  /** 点名它的设置，例如“副本要求 异地（第 2 条 · 预期位置）”“备用存储位置”；设置读不出来时为 null。 */
+  /** 点名它的设置，例如“副本要求 异地（第 2 条 · 持久副本要求）”“备用存储位置”；设置读不出来时为 null。 */
   namedBy: string[] | null
   driver: string
   /** 之后写进去的加不加密。 */
@@ -23,7 +23,7 @@ export interface ApiLocation {
   /** 排空中：这里受保护的缓存副本（保底份数还要它们）的份数和字节数，排空等着它们；不在排空时为 null。 */
   protectedCount: number | null
   protectedBytes: number | null
-  /** 排空中：这里预期位置放不下的副本的份数和字节数，排空等着它们；不在排空时为 null。 */
+  /** 排空中：这里别处放不下的副本的份数和字节数，排空等着它们；不在排空时为 null。 */
   unplacedCount: number | null
   unplacedBytes: number | null
   /** 其中因为设置点名了它、又没有别的存储位置可选才放不下的份数，和是哪些设置；不在排空时为 null。 */
@@ -42,13 +42,13 @@ export interface ApiLocation {
   attached: boolean
   /** 判定离线、或者没有接入之后，又能访问了（读到了它自己的身份标记）。 */
   reachable: boolean
-  /** 意外离线后自动恢复的开关。 */
+  /** 离线后自动上线的开关。 */
   autoOnline: boolean
-  /** 现在离线、会自动恢复：又能访问之后要连着多久都能访问（毫秒）；要用户上线的、在线的为 null。 */
+  /** 现在离线、会自动上线：又能访问之后要连着多久都能访问（毫秒）；要用户上线的、在线的为 null。 */
   autoBackWait: number | null
-  /** 会自动恢复、又能访问了：大约还有多久恢复（毫秒）；别的为 null。 */
+  /** 会自动上线、又能访问了：大约还有多久恢复（毫秒）；别的为 null。 */
   autoBackIn: number | null
-  /** 会自动恢复、这次离线之后已经试过：上一次没有成功的原因；没有时为 null。 */
+  /** 会自动上线、这次离线之后已经试过：上一次失败的原因；没有时为 null。 */
   autoBackFailed: string | null
   /** 正在自动上线，过了好一会儿还没有回应。 */
   autoBackStuck: boolean
@@ -76,7 +76,7 @@ export interface ApiLocation {
   reserve: number
   /** 生效值来自哪一层。 */
   reserveFrom: ReserveLayer
-  /** 这个存储位置自己的设置；沿用文件系统级的设置时为 null。 */
+  /** 这个存储位置自己的设置；用整个文件系统的设置时为 null。 */
   reserveSetting: ApiReserve | null
   /** 可用空间已经不高于保留空间，不接收新数据。 */
   reserveHit: boolean
@@ -86,7 +86,7 @@ export interface ApiLocation {
   checkEvery: number
   /** 生效的周期来自哪一层。 */
   checkEveryFrom: ReserveLayer
-  /** 这个存储位置自己的周期（毫秒，0 是不定期检查）；跟随文件系统级的设置时为 null。 */
+  /** 这个存储位置自己的周期（毫秒，0 是不定期检查）；用整个文件系统的设置时为 null。 */
   checkEverySetting: number | null
   /** 按生效的周期现在到期的副本份数和大小；不定期检查的、读不出来的为 null。 */
   checkDueCount: number | null
@@ -135,7 +135,7 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
   const unplacedCount = l.unplacedCount ?? 0
   const unreachableCount = l.unreachableCount ?? 0
   const waiting = [
-    unplacedCount > 0 ? `${unplacedCount.toLocaleString()} 份预期位置放不下` : '',
+    unplacedCount > 0 ? `${unplacedCount.toLocaleString()} 份别处放不下` : '',
     unreachableCount > 0 ? `${unreachableCount.toLocaleString()} 份等 ${l.unreachableAt?.join('、')} 上线` : '',
     protectedCount > 0 ? `${protectedCount.toLocaleString()} 份为保底份数留着` : '',
   ].filter(Boolean).join('，')
@@ -271,11 +271,11 @@ export const removeLocation = (name: string) => post<Removed>('/api/location/rem
 /** 强制移除：连同这里的副本记录。confirm 是用户看过的预览给的，会读不到的数据和那时不一样就拒绝（409）。 */
 export const forceRemoveLocation = (name: string, confirm: string) => post<Removed>('/api/location/remove', { name, force: true, confirm })
 
-/** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，沿用文件系统级的。 */
+/** 设置一个存储位置自己的保留空间；null 是去掉它自己的设置，用整个文件系统的。 */
 export const setLocationReserve = (name: string, setting: Reserve | null) =>
   post('/api/location/reserve', setting == null ? { name, inherit: true } : { name, ...reserveQuery(setting) })
 
-/** 文件系统级的保留空间（null 是没有设置）和内置默认值。 */
+/** 整个文件系统的保留空间（null 是没有设置）和内置默认值。 */
 export interface FsReserve {
   setting: ApiReserve | null
   builtin: ApiReserve
@@ -283,14 +283,14 @@ export interface FsReserve {
 
 export const getFsReserve = () => get<FsReserve>('/api/fs/reserve')
 
-/** 设置文件系统级的保留空间；null 是去掉设置，用内置默认。 */
+/** 设置整个文件系统的保留空间；null 是去掉设置，用内置默认。 */
 export const setFsReserve = (setting: Reserve | null) => post<FsReserve>('/api/fs/reserve', setting == null ? { builtin: true } : reserveQuery(setting))
 
-/** 设置一个存储位置自己的定期检查周期；null 是去掉它自己的设置，跟随文件系统级的。 */
+/** 设置一个存储位置自己的定期检查周期；null 是去掉它自己的设置，用整个文件系统的。 */
 export const setLocationCheckEvery = (name: string, setting: CheckEvery | null) =>
   post('/api/location/check-every', setting == null ? { name, inherit: true } : { name, every: checkEveryQuery(setting) })
 
-/** 打开或关掉意外离线后自动恢复。 */
+/** 打开或关掉离线后自动上线。 */
 export const setAutoOnline = (name: string, on: boolean) => post('/api/location/auto-online', { name, state: on ? 'on' : 'off' })
 
 /** 上线被拒绝：读到的身份标记不是这个存储位置的。 */

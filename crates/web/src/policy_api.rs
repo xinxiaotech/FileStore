@@ -1,4 +1,4 @@
-//! 放置设置的接口：起了名字的副本要求、绑定、文件系统级设置、备用存储位置。
+//! 放置设置的接口：起了名字的副本要求、绑定、默认策略、备用存储位置。
 //!
 //! `GET /api/policy` 给出整套设置和版本号。`POST /api/policy/change?op=…&action=preview|save`
 //! 预览或保存一次改动：要改的那一组（副本要求的名字和全部条目、一条绑定的条件和各部分、文件
@@ -267,7 +267,7 @@ fn state(svc: &Services, version: &str, config: &PolicyConfig) -> Result<String,
         ("requirements", json::array(requirements)),
         ("bindings", json::array(bindings)),
         ("default_policy", parts_json(&config.default_policy)),
-        // 各条绑定和文件系统级设置的文件数是什么时候的（毫秒）：文件很多时不是每次都现数。
+        // 各条绑定和默认策略的文件数是什么时候的（毫秒）：文件很多时不是每次都现数。
         ("files_counted_at", counted.at_ms.to_string()),
         ("default_policy_file_count", unmatched.to_string()),
         // 按标签的写在 `fallback`，点名的在 `fallback_named`；两个都是 null 就是不用。
@@ -404,14 +404,14 @@ impl Form {
             .collect()
     }
 
-    /// 策略的几个部分：给了 `durable` 才有预期位置；给了 `min_copies` 才有保底份数；
+    /// 策略的几个部分：给了 `durable` 才有持久副本要求；给了 `min_copies` 才有保底份数；
     /// `read=1` 才有读策略，`write=1` 才有写策略。
     fn parts(&self) -> Result<PolicyParts, (u16, String)> {
         let mut p = PolicyParts::default();
         if self.one("durable").is_some() {
             p.durable_requirement = Some(
                 self.requirement("durable")?
-                    .ok_or_else(|| bad("预期位置要选一个副本要求"))?,
+                    .ok_or_else(|| bad("持久副本要求要选一个副本要求"))?,
             );
         }
         if let Some(n) = self.number::<usize>("min_copies", "保底份数要是正整数")? {
@@ -501,7 +501,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
     if save && req.query.get("version") != Some(&version) {
         return Err((409, policy_store::CHANGED.into()));
     }
-    // 备用存储位置不属于策略，和文件系统级设置一起改。
+    // 备用存储位置不属于策略，和默认策略一起改。
     let mut fallback: Option<Option<Selector>> = None;
     let change = match op.as_str() {
         "create_requirement" => ConfigChange::CreateRequirement {
@@ -529,7 +529,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
         }
         "delete_requirement" => ConfigChange::DeleteRequirement(id(req)?),
         "set_default_policy" => {
-            // 一个部分都不给、也不改备用存储位置，就是把文件系统级设置全部改回内置默认：
+            // 一个部分都不给、也不改备用存储位置，就是把默认策略全部改回内置默认：
             // 要明说，免得空的请求体做成这件事。
             let given = ["durable", "min_copies", "read", "write"]
                 .iter()
@@ -539,7 +539,7 @@ pub(crate) fn change(svc: &Services, req: &mut Request) -> R {
                     .any(|k| form.one(k).is_some_and(|v| !v.trim().is_empty()));
             if !given && form.one("clear") != Some("1") {
                 return Err(bad(
-                    "没有给出任何部分：要把文件系统级设置全部改回内置默认，另给 clear=1",
+                    "没有给出任何部分：要把默认策略全部改回内置默认，另给 clear=1",
                 ));
             }
             // 标签条件写在 `fallback`，点名的 id 写在 `fallback_named`；给了而两个都空就是不用。

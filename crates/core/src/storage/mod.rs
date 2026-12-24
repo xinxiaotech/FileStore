@@ -152,7 +152,7 @@ pub trait ObjectStore: Send + Sync {
     /// 新建存储位置时写入身份标记，之后就能存取。原来就在里面的文件不动。
     fn init(&self, id: LocationId) -> Result<(), StorageError>;
 
-    /// 撤销 [`init`](Self::init)：身份标记正是 `id` 时删掉它。添加做到一半没有成功时用；做不到的驱动
+    /// 撤销 [`init`](Self::init)：身份标记正是 `id` 时删掉它。添加做到一半失败时用；做不到的驱动
     /// 返回“不支持”。
     fn uninit(&self, _id: LocationId) -> Result<(), StorageError> {
         Err(StorageError::Unsupported)

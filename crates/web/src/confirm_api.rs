@@ -1,4 +1,4 @@
-//! 删副本前的核对：确认有效期的设置，等待确认的副本，不等了直接删。
+//! 删副本前的核对：核对有效期的设置，等待确认的副本，不等了直接删。
 
 use filestore_core::check_valid_for;
 use filestore_core::data::{CHANGED, DeleteWaiting, WaitingAt};
@@ -11,7 +11,7 @@ use crate::http::{Request, Response};
 use crate::{R, Services, bad, counts, flag, fs_err, json, need_post, param};
 
 /// `/api/fs/check-valid-for`：查看（GET）或设置（POST，`ms`，0 是每次都重读；或 `builtin=1` 改回内置
-/// 默认）确认有效期。回答里带上是不是用户设的、内置默认和上限。
+/// 默认）核对有效期。回答里带上是不是用户设的、内置默认和上限。
 pub(crate) fn window(svc: &Services, req: &Request) -> R {
     if req.method == "POST" {
         let ms = if flag(req, "builtin")? {

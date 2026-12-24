@@ -9,7 +9,7 @@ export const getWaiting = (fresh = false) => get<Waiting>('/api/waiting', fresh 
 export const deleteWaiting = (location: string, kinds: DropKinds, confirm: string) =>
   post<Submitted>('/api/waiting/delete', { location, confirm, ...(kinds.cache ? { cache: 1 } : {}), ...(kinds.surplus ? { surplus: 1 } : {}) })
 
-/** 确认有效期（毫秒，0 是每次都重读）；set：是用户设的，不是内置默认。 */
+/** 核对有效期（毫秒，0 是每次都重读）；set：是用户设的，不是内置默认。 */
 export interface CheckValidFor {
   ms: number
   set: boolean

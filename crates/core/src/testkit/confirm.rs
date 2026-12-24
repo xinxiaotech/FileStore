@@ -314,7 +314,7 @@ fn what_is_known_to_wait_is_judged_again_only_when_something_changed() {
     let changes: [(&str, Change, (usize, usize)); 7] = [
         ("上线", |m, _, at| m.set_offline(at, false), (3, 0)),
         (
-            "确认有效期",
+            "核对有效期",
             |m, _, _| check_valid_for::set(&m.meta, Some(2 * 24 * 3600 * 1000)).unwrap(),
             (0, 3),
         ),
@@ -831,7 +831,7 @@ fn an_offline_copy_counts_only_when_confirmed_within_the_window() {
     m.set_offline(durable, true);
     assert_eq!(m.layer.evict_expired().unwrap(), 1);
 
-    // 确认有效期是 0：读不到的不算。
+    // 核对有效期是 0：读不到的不算。
     let (m, _, o) = expired_cache();
     let durable = durable_at(&m, o);
     check_valid_for::set(&m.meta, Some(0)).unwrap();
@@ -958,7 +958,7 @@ fn the_network_is_read_last_but_read_when_nothing_else_will_do() {
     assert_eq!(m.controls[0].gets(), 1);
 }
 
-/// 搬走一份：来源为复制读一次，写下的那份读回来确认一次；确认有效期是 0 也不多读。
+/// 搬走一份：来源为复制读一次，写下的那份读回来确认一次；核对有效期是 0 也不多读。
 #[test]
 fn moving_a_copy_reads_the_source_and_the_new_copy_once_each() {
     let m = Multi::new(2, named(&[0]));

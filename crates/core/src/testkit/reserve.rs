@@ -114,7 +114,7 @@ fn the_reconciler_does_not_copy_onto_a_location_at_its_reserve_and_does_once_spa
 
 #[test]
 fn fallback_locations_at_their_reserve_are_not_used() {
-    // 预期位置只有 loc0（`exp=y`），保底 2 份；备用存储位置是 loc1、loc2，loc1 空间多但触到了
+    // 持久副本要求只有 loc0（`exp=y`），保底 2 份；备用存储位置是 loc1、loc2，loc1 空间多但触到了
     // 保留空间。
     let mut p = Policy::new(vec![ReplicaRequirementClause::n_of(
         1,

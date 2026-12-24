@@ -1,7 +1,7 @@
 import { ask, get, post } from '../api'
 
 /**
- * 放置设置（`/api/policy`）：起了名字的副本要求、按文件标签的绑定、文件系统级设置、备用存储位置。
+ * 放置设置（`/api/policy`）：起了名字的副本要求、按文件标签的绑定、默认策略、备用存储位置。
  * 副本要求和绑定用编号互相引用；改动经 `/api/policy/change` 先预览、再保存，保存时带上读出时的版本号。
  */
 
@@ -30,7 +30,7 @@ export interface ApiRequirement {
   id: number
   name: string
   clauses: ApiClause[]
-  /** 被哪些地方引用，例如“第 2 条 · 预期位置”。 */
+  /** 被哪些地方引用，例如“第 2 条 · 持久副本要求”。 */
   usedBy: string[]
 }
 
@@ -60,7 +60,7 @@ export interface ApiPolicy {
   /** 文件数是什么时候数的（毫秒）。 */
   filesCountedAt: number
   defaultPolicyFileCount: number
-  /** 备用存储位置，写成 键=值,键=值，点名的在 fallbackNamed；两个都是 null 就是不用。它是文件系统级的设置，不属于策略。 */
+  /** 备用存储位置，写成 键=值,键=值，点名的在 fallbackNamed；两个都是 null 就是不用。它是整个文件系统的设置，不属于策略。 */
   fallback: string | null
   fallbackNamed: ApiNamed[] | null
   fallbackMatched: string[]
@@ -69,7 +69,7 @@ export interface ApiPolicy {
   fallbackCountedAt: number | null
   fallbackObjectCount: number
   fallbackBytes: number
-  /** 按现在的存储位置，文件系统级设置看得出的矛盾和需要知道的后果。 */
+  /** 按现在的存储位置，默认策略看得出的矛盾和需要知道的后果。 */
   warnings: { code: string; text: string }[]
 }
 
@@ -85,11 +85,11 @@ export interface ApiPreview {
   reclaimFrom: { location: string; bytes: number }[]
   /** 持久副本会变少的文件数和变化前后的份数；不会变少时为 null。 */
   fewer: { files: number; from: number; to: number } | null
-  /** 现在留着、以后才会回收的多余副本：在等哪些存储位置上线、是不是在等恢复保护结束；没有时为 null。 */
+  /** 现在留着、以后才会回收的多余副本：在等哪些存储位置上线、是不是在等恢复后保护结束；没有时为 null。 */
   later: { bytes: number; waiting: string[]; onHold: boolean } | null
   /** 放不下的存储位置：要放的字节数和现在的余量（不知道时为 null）。 */
   short: { location: string; need: number; room: number | null }[]
-  /** 保存后看得出的矛盾，例如保底份数多于预期位置能凑出的。 */
+  /** 保存后看得出的矛盾，例如保底份数多于持久副本要求能凑出的。 */
   conflicts: string[]
   /** 改的是副本要求时，改完的每个条目凑不凑得满（见 ApiClause.canFill），按顺序；别的改动为 null。 */
   canFill: boolean[] | null
@@ -171,8 +171,8 @@ function request(c: PolicyChange): { q: Record<string, string | number>; body: U
 export const getPolicy = () => get<ApiPolicy>('/api/policy')
 
 /**
- * 没有命中绑定的文件要存几份持久副本：文件系统级设置的预期位置里各个条目的份数加起来（每个条目各占不同的存储位置）。
- * 按配置凑不满的条目不算。没有设置预期位置时是内置默认的 1 份。
+ * 没有命中绑定的文件要存几份持久副本：默认策略的持久副本要求里各个条目的份数加起来（每个条目各占不同的存储位置）。
+ * 按配置凑不满的条目不算。没有设置持久副本要求时是内置默认的 1 份。
  */
 export function defaultPolicyCopies(p: ApiPolicy): number {
   const id = p.defaultPolicy.durableRequirement

@@ -94,7 +94,7 @@ impl Serve {
         (code, body)
     }
 
-    /// 等到整体状态里的恢复保护让 `done` 满意，返回它（JSON 原文）。
+    /// 等到整体状态里的恢复后保护让 `done` 满意，返回它（JSON 原文）。
     fn wait_hold(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
         let start = std::time::Instant::now();
         loop {
@@ -402,27 +402,27 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
         } else {
             let o = r.recover(&[1, 2], &[]);
             assert!(o.status.success(), "{}", text(&o));
-            assert!(text(&o).contains("恢复保护"), "{}", text(&o));
+            assert!(text(&o).contains("恢复后保护"), "{}", text(&o));
         }
-        assert!(ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+        assert!(ok(&r.db, &["maintain", "status"]).contains("恢复后保护"));
         // 不列出来问要不要现在就删：反正删不了。
         let now = fails(&r.db, &["maintain", "reclaim", "--now"]);
-        assert!(now.contains("恢复保护期间不删除任何文件"), "{now}");
+        assert!(now.contains("恢复后保护期间不删除任何文件"), "{now}");
         assert!(!now.contains("--yes"), "{now}");
         assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
         // 强制移除也一样，不列出来问。
         for args in [&["--force"][..], &["--force", "--yes"]] {
             let args = [&["location", "remove", "d1"], args].concat();
             let why = fails(&r.db, &args);
-            assert!(why.contains("恢复保护") && !why.contains("预览"), "{why}");
+            assert!(why.contains("恢复后保护") && !why.contains("预览"), "{why}");
         }
         fails(&r.db, &["maintain", "release-recovery-hold", "--yes"]);
         assert!(file(1).is_some());
         let out = ok(&r.db, &["maintain", "check"]);
         assert!(out.contains("找回了 1 份"), "{out}");
-        assert!(out.contains("恢复保护解除"), "{out}");
+        assert!(out.contains("恢复后保护解除"), "{out}");
         assert_eq!(r.cat("/a.txt"), b"hello");
-        assert!(!ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+        assert!(!ok(&r.db, &["maintain", "status"]).contains("恢复后保护"));
     }
 }
 
@@ -581,7 +581,7 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     let tasks = ok(&r.db, &["maintain", "tasks"]);
     assert!(tasks.contains("可能在没查到的存储位置上"), "{tasks}");
     assert!(
-        !tasks.contains("没有好副本，数据已丢失") && tasks.contains("恢复保护："),
+        !tasks.contains("没有好副本，数据已丢失") && tasks.contains("恢复后保护："),
         "{tasks}"
     );
     assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
@@ -617,7 +617,7 @@ fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
     });
     let status = ok(&r.db, &["maintain", "status"]);
     assert!(
-        status.contains("恢复保护") && status.contains("上线之后会自己再检查一次"),
+        status.contains("恢复后保护") && status.contains("上线之后会自己再检查一次"),
         "{status}"
     );
     std::fs::rename(&away, r.disk(2)).unwrap();
@@ -626,7 +626,7 @@ fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
     s.stop();
 }
 
-/// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复保护。
+/// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复后保护。
 #[test]
 fn the_hold_is_lifted_from_the_web_only_after_a_check() {
     let r = Rig::new(2);

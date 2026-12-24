@@ -1,4 +1,4 @@
-//! 意外离线后自动恢复：不是用户下线的存储位置离线了（或者没有接入成功），又能访问、确认还是它
+//! 离线后自动上线：不是用户下线的存储位置离线了（或者没有接入成功），又能访问、确认还是它
 //! 自己之后，不等用户就上线。
 //!
 //! 常驻进程每次巡视调用一次 [`LiveLocations::auto_online`]。它看着后台的探测接连从设备上读到了
@@ -26,7 +26,7 @@ use crate::util::now_ms;
 
 // 下面几个数是初值，推测，没有实测。
 
-/// 又能访问之后，要连着这么久都能访问才自动恢复。
+/// 又能访问之后，要连着这么久都能访问才自动上线。
 const STABLE: Duration = Duration::from_secs(10);
 /// 刚恢复不久又离线的，每次把要等的时间加倍，最多到这么久。
 const STABLE_MAX: Duration = Duration::from_secs(600);
@@ -37,13 +37,13 @@ const PROBES: u32 = 3;
 /// 一次自动上线过了这么久还没有做完，就告诉用户没有回应。
 const STUCK: Duration = Duration::from_secs(10);
 
-/// 第 `losses` 次离线之后，要连着能访问多久才自动恢复。
+/// 第 `losses` 次离线之后，要连着能访问多久才自动上线。
 fn wait_after(losses: u32) -> Duration {
     let doubled = STABLE * 2u32.pow(losses.saturating_sub(1).min(16));
     doubled.min(STABLE_MAX)
 }
 
-/// 一个等着的存储位置会自动恢复。
+/// 一个等着的存储位置会自动上线。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoBack {
     /// 又能访问之后，要连着多久都能访问。
@@ -51,13 +51,13 @@ pub struct AutoBack {
     /// 又能访问了：大约还有多久恢复；还访问不到时是 `None`。刚又能访问、还没有开始数的，是
     /// 要等的全部时间。
     pub back_in: Option<Duration>,
-    /// 这次离线之后已经试过，上一次没有成功的原因。
+    /// 这次离线之后已经试过，上一次失败的原因。
     pub failed: Option<String>,
     /// 正在自动上线，过了好一会儿还没有回应。
     pub stuck: bool,
 }
 
-/// 自动恢复做了什么，交给调用方记录。
+/// 自动上线做了什么，交给调用方记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoEvent {
     /// 恢复使用了。
@@ -90,7 +90,7 @@ impl AutoEvent {
                 let (lost, back) = (readable_time(*lost_ms), readable_time(*back_ms));
                 if *was_attached {
                     format!(
-                        "存储位置 {name} 自动恢复了：{lost} 离线，{back} 恢复使用（身份标记核对一致）"
+                        "存储位置 {name} 自动上线了：{lost} 离线，{back} 恢复使用（身份标记核对一致）"
                     )
                 } else {
                     format!(
@@ -99,7 +99,7 @@ impl AutoEvent {
                 }
             }
             Self::Failed { name, reason, wait } => format!(
-                "存储位置 {name} 又能访问了，但自动恢复没有成功（{reason}）；连着 {}都能访问时再试",
+                "存储位置 {name} 又能访问了，但自动上线失败（{reason}）；连着 {}都能访问时再试",
                 duration_text(*wait)
             ),
         }
@@ -133,7 +133,7 @@ struct Track {
     reachable: Option<(Instant, u32)>,
     /// 正在上线：从什么时候开始的。
     attempting: Option<Instant>,
-    /// 上一次没有成功的原因。
+    /// 上一次失败的原因。
     failure: Option<String>,
 }
 
@@ -142,7 +142,7 @@ type Watched = (LocationId, (String, Config), Arc<ManagedStore>);
 
 #[derive(Default)]
 pub(super) struct AutoOnline {
-    /// 有没有在自动恢复：一次性的命令、正在停止的常驻进程没有。
+    /// 有没有在自动上线：一次性的命令、正在停止的常驻进程没有。
     running: AtomicBool,
     tracks: Mutex<BTreeMap<LocationId, Track>>,
     watched: Mutex<Vec<Watched>>,
@@ -182,7 +182,7 @@ impl AutoOnline {
         tracks.entry(id).or_default().lost = lost;
     }
 
-    /// 用户要它上线（虽然没有成功）：不再算是用户让它下线的。
+    /// 用户要它上线（虽然失败）：不再算是用户让它下线的。
     pub(super) fn asked_online(&self, id: LocationId) {
         let mut tracks = self.tracks.lock().unwrap();
         tracks.entry(id).or_default().user_offline = false;
@@ -201,7 +201,7 @@ impl AutoOnline {
         tracks.get(&id).is_some_and(|t| t.attempting.is_some())
     }
 
-    /// 等着的存储位置会不会自动恢复、大约什么时候。`failed`：不是没有试过，而是使用中离线了，或者
+    /// 等着的存储位置会不会自动上线、大约什么时候。`failed`：不是没有试过，而是使用中离线了，或者
     /// 没有接入成功。`reachable`：又能访问了。
     pub(super) fn plan(
         &self,
@@ -241,7 +241,7 @@ impl AutoOnline {
     }
 }
 
-/// 设置上允许自动恢复：打开了，并且期望状态是要用它的。待启用的什么都不用它，等用户。
+/// 设置上允许自动上线：打开了，并且期望状态是要用它的。待启用的什么都不用它，等用户。
 pub(super) fn may_return(r: &LocationRecord) -> bool {
     let wanted = match r.desired {
         DesiredState::Enabled | DesiredState::ReadOnly | DesiredState::Drained => true,
@@ -251,12 +251,12 @@ pub(super) fn may_return(r: &LocationRecord) -> bool {
 }
 
 impl LiveLocations {
-    /// 开始自动恢复意外离线的存储位置；之后要定期调用 [`Self::auto_online`]。
+    /// 开始自动上线意外离线的存储位置；之后要定期调用 [`Self::auto_online`]。
     pub fn start_auto_online(&self) {
         self.auto.running.store(true, Ordering::SeqCst);
     }
 
-    /// 不再自动恢复：常驻进程要停止了。正在做的不再交给数据层。
+    /// 不再自动上线：常驻进程要停止了。正在做的不再交给数据层。
     pub fn stop_auto_online(&self) {
         self.auto.running.store(false, Ordering::SeqCst);
     }
@@ -396,7 +396,7 @@ impl LiveLocations {
             .claim(id)
             .map(|_claim| self.reattach(layer, drivers, id, true));
         // 没有接入时再看一次还要不要它：不要了的（用户刚下线、移除、关了这个设置，或者在停止）不算
-        // 没有成功。
+        // 失败。
         let records = list(&self.meta).unwrap_or_default();
         let record = records.into_iter().find(|r| r.id == id);
         let wanted = self.auto.running() && record.as_ref().is_some_and(may_return);
@@ -624,7 +624,7 @@ mod tests {
             self.live.waiting().first().and_then(|w| w.auto.clone())
         }
 
-        /// 过 5 秒，巡视一次：和常驻进程一样，先放开下线的，再看有没有要自动恢复的，再探测。
+        /// 过 5 秒，巡视一次：和常驻进程一样，先放开下线的，再看有没有要自动上线的，再探测。
         fn patrol(&mut self) {
             self.now += Duration::from_secs(5);
             self.live.release_taken_offline(&self.layer);
@@ -715,7 +715,7 @@ mod tests {
                 stuck: false,
             })
         );
-        assert!(w.describe().contains("就自动恢复使用"), "{}", w.describe());
+        assert!(w.describe().contains("就自动上线"), "{}", w.describe());
         // 接回来：不是一读到就恢复，要连着一会儿都读得到。
         r.disk.set_offline(false);
         r.patrol();
@@ -723,7 +723,7 @@ mod tests {
         assert!(!r.online());
         let w = &r.live.waiting()[0];
         assert!(w.reachable && r.auto().unwrap().back_in.is_some(), "{w:?}");
-        assert!(w.describe().contains("后自动恢复使用"), "{}", w.describe());
+        assert!(w.describe().contains("后自动上线"), "{}", w.describe());
         assert_eq!(r.events(), []);
         let took = r.seconds_until_online();
         assert!((5..=10).contains(&took), "{took}");
@@ -740,7 +740,7 @@ mod tests {
             panic!("{events:?}");
         };
         assert!(name == "a" && lost_ms <= back_ms);
-        assert!(events[0].describe().contains("自动恢复了"));
+        assert!(events[0].describe().contains("自动上线了"));
         assert!(r.live.waiting().is_empty());
         // 换了新的实例，原来的关掉了。
         assert!(!Arc::ptr_eq(&old, &r.live.store_of(r.id).unwrap()));
@@ -760,7 +760,7 @@ mod tests {
                 let auto = w.auto.as_ref().unwrap();
                 assert_eq!(auto.back_in.is_some(), w.reachable, "{w:?}");
                 let text = w.describe();
-                assert!(!text.contains("不会自动恢复"), "{text}");
+                assert!(!text.contains("不会自动上线"), "{text}");
             }
         };
         r.lose();
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(failed, 1);
     }
 
-    /// 又能访问却一直接入不了：说上次为什么没有成功、什么时候再试，不说成等着就行；恢复之后不再提。
+    /// 又能访问却一直接入不了：说上次为什么失败、什么时候再试，不说成等着就行；恢复之后不再提。
     #[test]
     fn a_failed_attempt_is_named_until_it_is_back() {
         let mut r = rig(|_, _| {});
@@ -797,12 +797,12 @@ mod tests {
         r.disk.set_read_only(true);
         let says = |r: &Rig| r.live.waiting()[0].describe();
         r.patrol();
-        assert!(says(&r).contains("后自动恢复使用"), "{}", says(&r));
+        assert!(says(&r).contains("后自动上线"), "{}", says(&r));
         while r.events().is_empty() {
             r.patrol();
         }
         let why = StorageError::ReadOnly.to_string();
-        let failed = format!("上次自动恢复没有成功（{why}）");
+        let failed = format!("上次自动上线失败（{why}）");
         for _ in 0..30 {
             assert!(says(&r).contains(&failed), "{}", says(&r));
             assert!(says(&r).contains("再试"), "{}", says(&r));
@@ -823,7 +823,7 @@ mod tests {
         r.disk.set_read_only(false);
         r.seconds_until_online();
         r.lose();
-        assert!(!says(&r).contains("没有成功"), "{}", says(&r));
+        assert!(!says(&r).contains("失败"), "{}", says(&r));
     }
 
     /// 自动上线卡在接入里很久：说还没有回应，不一直说马上恢复。
@@ -832,7 +832,7 @@ mod tests {
         let mut r = rig(|_, _| {});
         change_while_coming_back(&mut r, Op::Identity, |r| {
             let says = || r.live.waiting()[0].describe();
-            assert!(says().contains("马上自动恢复使用"), "{}", says());
+            assert!(says().contains("马上自动上线"), "{}", says());
             {
                 let mut tracks = r.live.auto.tracks.lock().unwrap();
                 let t = tracks.get_mut(&r.id).unwrap();
@@ -883,7 +883,7 @@ mod tests {
         r.desire(DesiredState::Offline);
         r.patrol_for(120);
         assert!(!r.online());
-        // 只把期望状态改回来，不是上线：照旧等用户，也不说会自动恢复。
+        // 只把期望状态改回来，不是上线：照旧等用户，也不说会自动上线。
         r.desire(DesiredState::Enabled);
         r.patrol_for(120);
         assert!(!r.online());
@@ -927,7 +927,7 @@ mod tests {
             r.patrol_for(1800);
             assert!(!r.online() && r.live.reachable(r.id));
             let w = r.live.waiting()[0].clone();
-            assert!(w.describe().contains("不会自动恢复"), "{}", w.describe());
+            assert!(w.describe().contains("不会自动上线"), "{}", w.describe());
             assert_eq!((w.auto, r.events()), (None, vec![]));
             // 启用了，但还没有接入：它不是用户下线的，自己回来。
             r.desire(DesiredState::Enabled);
@@ -958,7 +958,7 @@ mod tests {
         assert_eq!(r.events(), []);
     }
 
-    /// 刚添加的那次没有接入上：之后和启动时没接入上的一样自动恢复，不再当作新添加的。
+    /// 刚添加的那次没有接入上：之后和启动时没接入上的一样自动上线，不再当作新添加的。
     #[test]
     fn a_location_added_elsewhere_that_could_not_be_attached_comes_back() {
         let mut r = rig(|_, _| {});
@@ -992,7 +992,7 @@ mod tests {
         assert!(!r.online() && r.live.reachable(r.id));
         let w = &r.live.waiting()[0];
         assert!(
-            w.auto.is_none() && w.describe().contains("不会自动恢复"),
+            w.auto.is_none() && w.describe().contains("不会自动上线"),
             "{}",
             w.describe()
         );
@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     /// 自动上线卡在接入里的时候，用户（可能是别的进程）下线、关了设置、移除了它，或者常驻进程开始
-    /// 停止：以用户的为准，不接入，也不当作没有成功。
+    /// 停止：以用户的为准，不接入，也不当作失败。
     #[test]
     fn what_the_user_does_while_it_is_coming_back_wins() {
         type Change = fn(&Rig);
@@ -1121,7 +1121,7 @@ mod tests {
                 super::super::remove(&r.meta, "a", true).unwrap();
             },
         ];
-        // 这两样改回来之后，它还是意外离线的，照样自动恢复。
+        // 这两样改回来之后，它还是意外离线的，照样自动上线。
         let paused: [(Change, Change); 2] = [
             (
                 |r| set_auto_online(&r.meta, "a", false).unwrap(),

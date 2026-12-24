@@ -745,7 +745,7 @@ impl<S: ObjectStore + ?Sized> Run<'_, S> {
         }
     }
 
-    /// 添加没有成功时用 `uninit` 撤销，那里可能是用户自己的目录：只能删驱动自己建的，原来就有的空目录
+    /// 添加失败时用 `uninit` 撤销，那里可能是用户自己的目录：只能删驱动自己建的，原来就有的空目录
     /// （包括根目录）要留着。撤销前换一个实例，和驱动写下标记之后就崩溃了时一样。
     fn spares(&mut self, folder: &Path) -> Outcome {
         let there = folder.exists();

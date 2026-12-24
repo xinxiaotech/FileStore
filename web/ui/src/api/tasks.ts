@@ -23,7 +23,7 @@ export interface RunningTaskInfo {
   id: number
   task: MaintainTask
   origin: TaskOrigin
-  /** 同种任务里它针对什么（照常修复、不等了直接删的存储位置名）；没有是 null。 */
+  /** 同种任务里它针对什么（继续修复、不等了直接删的存储位置名）；没有是 null。 */
   target: string | null
   startedAt: number
   /** 进度：已经处理的份数和总数（检查按副本、调和按 object、回收按待删除记录、淘汰按缓存副本）；total 为 0 表示还没有算出总数。 */
@@ -75,7 +75,7 @@ export interface LastCheckInfo {
   lostObjectCount: number
   /** 这次检查做完修复时隔离的份数。 */
   quarantinedCount: number
-  /** 接入不上的副本所在的存储位置的名字。 */
+  /** 读不到的副本所在的存储位置的名字。 */
   unreachableAt: string[]
 }
 
@@ -144,13 +144,13 @@ export interface Submitted {
 /** 在后台开始一个任务，立刻返回；同组的任务在进行时排在它后面。 */
 export const startTask = (task: MaintainTask) => post<Submitted>('/api/tasks/start', { task })
 
-/** 不等宽限期，现在就删等着删除的旧数据（until：只删到期不晚于这个时间的，也就是列给用户看过的；name：只删这个存储位置上的），在后台进行，立刻返回。恢复保护期间、它离线时失败。 */
+/** 不等宽限期，现在就删等着删除的旧数据（until：只删到期不晚于这个时间的，也就是列给用户看过的；name：只删这个存储位置上的），在后台进行，立刻返回。恢复后保护期间、它离线时失败。 */
 export const deleteNow = (until: number, name?: string) => post<Submitted>('/api/reclaim/now', { until, name })
 
-/** 照常修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回；它没有暂停时失败，检查之类同组的任务在进行时排在后面。 */
+/** 继续修复一个暂停了自动修复的存储位置（按名字），在后台进行，立刻返回；它没有暂停时失败，检查之类同组的任务在进行时排在后面。 */
 export const resumeRepair = (location: string) => post<Submitted>('/api/repair/resume', { location })
 
-/** 同组：检查、定期检查、照常修复和读到损坏之后的核对同时只跑一个；别的每种自成一组。 */
+/** 同组：检查、定期检查、继续修复和读到损坏之后的核对同时只跑一个；别的每种自成一组。 */
 export const taskGroup = (task: MaintainTask) => (['check', 'resume-repair', 'recheck', 'periodic-check'].includes(task) ? 'check' : task)
 
 /** 要求一个进行中的任务停下，或者取消一个排着的任务；各种任务都能取消，在两份之间停下。 */
@@ -235,12 +235,12 @@ function toPeriodic(p: ApiPeriodic): PeriodicCheckInfo {
   }
 }
 
-/** 定期检查：文件系统级的周期、现在到期的副本、下一轮、上一轮的结果。 */
+/** 定期检查：整个文件系统的周期、现在到期的副本、下一轮、上一轮的结果。 */
 export const getPeriodic = async () => toPeriodic(await get<ApiPeriodic>('/api/periodic-check'))
 
-/** 设置文件系统级的定期检查周期；null 是去掉设置，用内置默认。 */
+/** 设置整个文件系统的定期检查周期；null 是去掉设置，用内置默认。 */
 export const setPeriodic = async (setting: CheckEvery | null) =>
   toPeriodic(await post<ApiPeriodic>('/api/periodic-check', setting == null ? { builtin: true } : { every: checkEveryQuery(setting) }))
 
-/** 解除恢复保护，不等没查全的存储位置。恢复之后还没有做完过检查时服务端拒绝。 */
+/** 解除恢复后保护，不等没查全的存储位置。恢复之后还没有做完过检查时服务端拒绝。 */
 export const releaseRecoveryHold = () => post('/api/recovery-hold/release')

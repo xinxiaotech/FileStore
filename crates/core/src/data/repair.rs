@@ -9,13 +9,13 @@
 //!
 //! 一个存储位置一次出现大量丢失（份数和比例都达到，只数丢失、不数损坏），多半是路径或挂载
 //! 出了问题：暂停对它的自动修复。暂停期间它上面有问题的副本（丢失的和损坏的）都不隔离，记成
-//! 暂缓修复的副本（`repair_held` 表），等用户照常修复或者重新检查；它上面丢失的副本也不让
+//! 暂缓修复的副本（`repair_held` 表），等用户继续修复或者重新检查；它上面丢失的副本也不让
 //! object 被判为丢失。暂停的状态就是这张表：存储位置上有还算数的暂缓修复的副本，就是暂停着。
 //!
-//! 照常修复之后没能修复的副本（这个 object 没有另一份当下通过的副本）在表里记成“已确认”
+//! 继续修复之后没能修复的副本（这个 object 没有另一份当下通过的副本）在表里记成“已确认”
 //! （`CONFIRMED`）：用户已经确认它们真的丢了，它们不再计入大量丢失的判定，也不再暂缓修复，
 //! 按平常的规则下结论；它们又通过核对时这一条去掉。否则只有一份副本的 object 丢了一大片时，
-//! 照常修复之后的下一次检查又会暂停。
+//! 继续修复之后的下一次检查又会暂停。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -26,7 +26,7 @@ use super::verify::ReplicaCheck;
 use super::{Checksum, DataError, DataLayer, replica_locations, to16, ts};
 use crate::storage::{LocationId, ObjectId};
 
-/// `repair_held` 里照常修复之后没能修复、用户已确认丢失的副本的标记（放在 reason 列）。
+/// `repair_held` 里继续修复之后没能修复、用户已确认丢失的副本的标记（放在 reason 列）。
 const CONFIRMED: &str = "confirmed";
 
 /// 一次检查里一个存储位置上至少丢失这么多份副本，才可能算大量丢失。初值，是推测。
@@ -34,7 +34,7 @@ pub const PAUSE_MIN_MISSING: usize = 10;
 /// 并且丢失的份数不低于这个存储位置这次核对了的副本数的百分之几。初值，是推测。
 pub const PAUSE_MIN_PERCENT: usize = 5;
 
-/// 一个存储位置这次核对了 `checked` 份副本（无误、丢失、损坏的都算，接入不上的不算），
+/// 一个存储位置这次核对了 `checked` 份副本（无误、丢失、损坏的都算，读不到的不算），
 /// 其中丢失 `missing` 份：算不算大量丢失。
 pub fn mass_loss(missing: usize, checked: usize) -> bool {
     missing >= PAUSE_MIN_MISSING && missing * 100 >= checked * PAUSE_MIN_PERCENT
@@ -69,9 +69,9 @@ pub(super) struct Found {
     pub loc: LocationId,
     pub size: u64,
     pub checksum: Checksum,
-    /// 无误、丢失、损坏、接入不上之一。
+    /// 无误、丢失、损坏、读不到之一。
     pub result: ReplicaCheck,
-    /// 接入不上的：只是这一份读不出来，不是整个存储位置读不到。
+    /// 读不到的：只是这一份读不出来，不是整个存储位置读不到。
     pub its_own: bool,
     /// 核对之前它已经被隔离。
     pub quarantined: bool,
@@ -80,7 +80,7 @@ pub(super) struct Found {
 /// 下结论和修复的结果。
 #[derive(Debug, Default)]
 pub(super) struct Settled {
-    /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object。
+    /// 没有任何好副本、也没有读不到的副本的 object。
     pub lost: Vec<ObjectId>,
     /// 同上，但有一份坏了的副本旁边还有说不准的文件，见 [`super::CheckReport::unopened`]。
     pub unopened: Vec<(ObjectId, String)>,
@@ -117,7 +117,7 @@ impl DataLayer {
         moved: &BTreeSet<ObjectId>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Settled>, DataError> {
-        // 别的修复（照常修复可能暂停着、等着限速）不知道要多久：等的时候每隔一会儿看一次
+        // 别的修复（继续修复可能暂停着、等着限速）不知道要多久：等的时候每隔一会儿看一次
         // 有没有被取消，被取消就不等了。
         let _one_at_a_time = loop {
             match self.repair_lock.try_lock() {
@@ -448,7 +448,7 @@ impl DataLayer {
     }
 }
 
-/// 照常修复一个存储位置的结果。
+/// 继续修复一个存储位置的结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResumeReport {
     /// 处理了几份暂缓修复的副本。
@@ -459,16 +459,16 @@ pub struct ResumeReport {
     pub fine: usize,
     /// 找不到另一份当下通过的副本、没法隔离的份数：和平常的修复一样留着不动。
     pub unrepairable: usize,
-    /// 重新读时接入不上的份数：仍然暂缓修复，暂停不解除。
+    /// 重新读时读不到的份数：仍然暂缓修复，暂停不解除。
     pub unreachable: usize,
     /// 中途被取消：没处理的仍然暂缓修复，暂停不解除。
     pub cancelled: bool,
 }
 
 impl DataLayer {
-    /// 照常修复一个暂停了自动修复的存储位置：它上面暂缓修复的副本按修复的规则处理（重新读一遍，
+    /// 继续修复一个暂停了自动修复的存储位置：它上面暂缓修复的副本按修复的规则处理（重新读一遍，
     /// 仍有问题、并且这个 object 另有一份当下通过的副本，才隔离），处理过的不再暂缓。全部处理完
-    /// （没有接入不上的）暂停就解除了。每处理一份之前调用 `progress(已处理的份数, 总数)`，
+    /// （没有读不到的）暂停就解除了。每处理一份之前调用 `progress(已处理的份数, 总数)`，
     /// 它返回假就取消，取消在两份之间生效，已经处理的不撤回。
     pub fn resume_repair_with(
         &self,

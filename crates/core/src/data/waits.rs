@@ -273,7 +273,7 @@ pub const CHANGED: &str = "等待确认的副本和你看到的不一样了，�
 
 impl DataLayer {
     /// 现在等待确认的副本。存储位置都读得到时不用看副本；否则要看一遍，在只读的连接上，副本很多时要
-    /// 几秒，期间别的操作照常。恢复保护期间什么都不删，没有在等的。
+    /// 几秒，期间别的操作照常。恢复后保护期间什么都不删，没有在等的。
     pub fn waits(&self) -> Result<Waits, DataError> {
         Ok(self.sum_up(&self.waiting_items()?))
     }

@@ -34,7 +34,7 @@ pub enum ReplicaCheck {
     Quarantined,
 }
 
-/// 一个 tile 的核对状态，取其中最差的：有问题、等待补齐、接入不上、还没完成、全部无误。
+/// 一个 tile 的核对状态，取其中最差的：有问题、等待补齐、读不到、还没完成、全部无误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileCheck {
     Problem,
@@ -88,7 +88,7 @@ pub struct VerifyProblem {
     pub state: ReplicaCheck,
     /// 这个 object 另有一份这次核对通过的副本：数据还在，可以修复。
     pub has_good: bool,
-    /// 没有通过的副本，但还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本，或者
+    /// 没有通过的副本，但还有读不到的副本，或者在暂停了自动修复的存储位置上丢失的副本，或者
     /// 元数据库恢复之后还有存储位置没查到（副本可能搬到了那里），或者缺密钥（`unopened`）：
     /// 可能还在，恢复之后再核对。两者都不是、并且核对已经完成时，这个 object 已经丢失。
     pub waiting: bool,
@@ -106,7 +106,7 @@ pub struct VerifyReport {
     /// 要读出的副本数和总字节数。没有核对时按现在的样子算，核对开始后是开始时定下的。
     pub replica_count: usize,
     pub bytes: u64,
-    /// 已经核对的副本数（含接入不上和有问题的）。
+    /// 已经核对的副本数（含读不到和有问题的）。
     pub done: usize,
     /// 写过的 tile 的状态，按编号排。没有核对时为空。
     pub tiles: Vec<(u64, TileCheck)>,
@@ -115,7 +115,7 @@ pub struct VerifyReport {
     pub corrupt: usize,
     pub missing: usize,
     pub unreachable: usize,
-    /// 接入不上的副本所在的存储位置。
+    /// 读不到的副本所在的存储位置。
     pub unreachable_at: Vec<LocationId>,
     pub problems: Vec<VerifyProblem>,
     /// 副本完好、却解不开的 object：所在的第一个 tile，和原因。不隔离。
@@ -135,7 +135,7 @@ struct RunState {
     phase: VerifyPhase,
     /// 下一份要核对的副本在 `targets` 里的位置，也就是已经核对的份数。
     next: usize,
-    /// 每份副本核对的结论（无误、丢失、损坏、接入不上）；修复之后也不改。
+    /// 每份副本核对的结论（无误、丢失、损坏、读不到）；修复之后也不改。
     results: HashMap<(ObjectId, LocationId), ReplicaCheck>,
     /// 解过的 object，和其中解不开的。
     decoded: Decoded,

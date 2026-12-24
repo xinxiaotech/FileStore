@@ -76,7 +76,7 @@ function TagsEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy:
   return <EditLocationTagsDialog l={l} preview={state} unchanged={unchanged} busy={busy} error={error} onTags={setTags} onAgain={again} onStop={stop} onCancel={onCancel} onSave={onSave} />
 }
 
-/** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
+/** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读整个文件系统的设置和内置默认。读不到时照样能设，不说具体的值。 */
 function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
   const fs = useLoad(getFsReserve, [])
   if (fs.data == null && fs.error == null) return null
@@ -84,7 +84,7 @@ function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; bu
   return <ReserveDialog l={l} global={global} globalError={fs.error} builtin={fs.data && toReserve(fs.data.builtin)} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
-/** 设置定期检查：对话框里要说明跟随时用的是什么，所以先读文件系统级的设置和内置默认。读不到时照样能设，不说具体的值。 */
+/** 设置定期检查：对话框里要说明跟随时用的是什么，所以先读整个文件系统的设置和内置默认。读不到时照样能设，不说具体的值。 */
 function CheckEveryEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
   const fs = useLoad(getPeriodic, [])
   if (fs.data == null && fs.error == null) return null
@@ -223,7 +223,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       await fn()
       notify('ok', done)
     } catch (e) {
-      notify('bad', failText(`${what}没有成功`, e))
+      notify('bad', failText(`${what}失败`, e))
     } finally {
       reload()
     }
@@ -249,7 +249,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       const { desired } = await cancelDrain(l.name)
       notify('ok', `已取消排空“${l.name}”，它${desired === 'read-only' ? '回到排空之前的只读' : '恢复启用'}；已经搬走的数据不会搬回。${stillOffline(l)}`)
     } catch (e) {
-      notify('bad', failText(`取消排空“${l.name}”没有成功`, e))
+      notify('bad', failText(`取消排空“${l.name}”失败`, e))
     } finally {
       reload()
     }
@@ -267,7 +267,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       if (rejected) show({ kind: 'online-rejected', id: l.id, rejected })
       else {
         show(null)
-        notify('bad', failText(`上线“${l.name}”没有成功`, e))
+        notify('bad', failText(`上线“${l.name}”失败`, e))
       }
     } finally {
       reload()
@@ -301,16 +301,16 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         return void online(l)
       case 'toggle-auto-online':
         return void run(
-          `改“${l.name}”的自动恢复`,
+          `改“${l.name}”的自动上线`,
           () => setAutoOnline(l.name, !l.autoOnline),
-          l.autoOnline ? `“${l.name}”意外离线后不再自动恢复：又能访问之后等你点“上线”。` : `“${l.name}”意外离线后会自动恢复：又能访问、确认还是原来那块盘，过一会儿就恢复使用。`,
+          l.autoOnline ? `“${l.name}”离线后不再自动上线：又能访问之后等你点“上线”。` : `“${l.name}”离线后会自动上线：又能访问、确认还是原来那块盘，过一会儿就恢复使用。`,
         )
       case 'benchmark':
         // 占用流量的先问。
         return l.benchmark?.network ? show({ kind: 'benchmark', id: l.id }) : void benchmark(l, false)
       case 'cancel-benchmark': {
         const id = l.benchmark?.running?.id
-        if (id != null) cancelTask(id).then(reload, (e: unknown) => notify('bad', failText('取消测速没有成功', e)))
+        if (id != null) cancelTask(id).then(reload, (e: unknown) => notify('bad', failText('取消测速失败', e)))
         return
       }
       case 'enable':
@@ -343,7 +343,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       if (mine === turn.current) {
         setBusy(false)
         setError(errorText(e))
-      } else notify('bad', failText('没有成功', e))
+      } else notify('bad', failText('失败', e))
     } finally {
       reload()
     }
@@ -360,13 +360,13 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const saveReserve = (l: LocationInfo, setting: Reserve | null) =>
     void save(
       () => setLocationReserve(l.name, setting),
-      setting == null ? `“${l.name}”的保留空间改为沿用文件系统级设置。` : reserveText(setting) === '不保留' ? `“${l.name}”不再保留空间。` : `“${l.name}”的保留空间设为 ${reserveText(setting)}。`,
+      setting == null ? `“${l.name}”的保留空间改为和整个文件系统一样。` : reserveText(setting) === '不保留' ? `“${l.name}”不再保留空间。` : `“${l.name}”的保留空间设为 ${reserveText(setting)}。`,
     )
 
   const saveCheckEvery = (l: LocationInfo, setting: CheckEvery | null) =>
     void save(
       () => setLocationCheckEvery(l.name, setting),
-      setting == null ? `“${l.name}”的定期检查改为跟随文件系统级设置。` : setting === 'off' ? `“${l.name}”改为不定期检查。` : `“${l.name}”的定期检查改为${checkEveryText(setting)}。`,
+      setting == null ? `“${l.name}”的定期检查改为和整个文件系统一样。` : setting === 'off' ? `“${l.name}”改为不定期检查。` : `“${l.name}”的定期检查改为${checkEveryText(setting)}。`,
     )
 
   const close = () => show(null)

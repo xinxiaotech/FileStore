@@ -4,8 +4,8 @@
 export type ReplicaCheck = 'pending' | 'checking' | 'ok' | 'missing' | 'corrupt' | 'unreachable' | 'quarantined'
 
 /**
- * 一格 tile 的核对状态，取这一格里最差的：有问题 > 等待补齐 > 接入不上 > 还没完成 > 全部无误。
- * 接入不上的副本不能说无误也不能说有问题，单独一类。
+ * 一格 tile 的核对状态，取这一格里最差的：有问题 > 等待补齐 > 读不到 > 还没完成 > 全部无误。
+ * 读不到的副本不能说无误也不能说有问题，单独一类。
  */
 export type TileCheck = 'problem' | 'refill' | 'unreachable' | 'checking' | 'pending' | 'ok'
 
@@ -41,7 +41,7 @@ export interface VerifyProblem {
   /** 所在的存储位置暂停了自动修复（一次丢失大量副本），没有隔离。 */
   held?: boolean
   /**
-   * 不能修复，但这个 object 还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本：可能还在，恢复后再核对。
+   * 不能修复，但这个 object 还有读不到的副本，或者在暂停了自动修复的存储位置上丢失的副本：可能还在，恢复后再核对。
    * 有 unopened 的也算。不能修复又不是这种情况的，object 已丢失。
    */
   waiting: boolean
@@ -63,13 +63,13 @@ export type VerifyPhase = 'idle' | 'running' | 'cancelled' | 'done'
 export interface VerifyRun {
   phase: VerifyPhase
   plan: VerifyPlan
-  /** 已核对的副本数（含接入不上、有问题的）。 */
+  /** 已核对的副本数（含读不到、有问题的）。 */
   done: number
   /** 按 tile 编号排；没写过的是 null。 */
   tiles: (TileCheck | null)[]
   /** 已核对的副本按结论计数（被隔离的按发现时的结论计）。 */
   counts: { ok: number; corrupt: number; missing: number; unreachable: number }
-  /** 接入不上的副本在哪些存储位置上。 */
+  /** 读不到的副本在哪些存储位置上。 */
   unreachableAt: string[]
   problems: VerifyProblem[]
   /** 副本完好、却解不开的 object：所在的第一个 tile 和原因。每份副本都一样，不隔离。 */
@@ -84,14 +84,14 @@ export const REPLICA_CHECK_TEXT: Record<ReplicaCheck, string> = {
   ok: '无误',
   missing: '丢失',
   corrupt: '损坏',
-  unreachable: '接入不上',
+  unreachable: '读不到',
   quarantined: '已隔离，等待补齐',
 }
 
 export const TILE_CHECK_TEXT: Record<TileCheck, string> = {
   problem: '有问题',
   refill: '等待补齐',
-  unreachable: '接入不上',
+  unreachable: '读不到',
   checking: '核对中',
   pending: '本次未核对',
   ok: '无误',

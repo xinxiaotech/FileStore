@@ -1,4 +1,4 @@
-//! 放置设置的命令：文件系统级设置（`fs policy`）、起了名字的副本要求（`fs requirement`）、
+//! 放置设置的命令：默认策略（`fs policy`）、起了名字的副本要求（`fs requirement`）、
 //! 绑定（`fs binding`）。改动先给出预览；带 `--dry-run` 时只预览。设置只改元数据库，常驻进程
 //! 在运行时照样可以改，它看到设置变了会尽快做一次全量调和。
 
@@ -20,13 +20,13 @@ use filestore_core::policy_store::{
 
 use crate::cli::Failure;
 
-/// 策略几个部分的修改：没给的不动。绑定和文件系统级设置共用。
+/// 策略几个部分的修改：没给的不动。绑定和默认策略共用。
 #[derive(Args, Default, Debug)]
 pub struct PartArgs {
-    /// 预期位置：引用哪个副本要求（写名字）
+    /// 持久副本要求：引用哪个副本要求（写名字）
     #[arg(long, value_name = "副本要求")]
     pub durable: Option<String>,
-    /// 预期位置的简写：任意存储位置上存几份持久副本（引用自动生成的副本要求）
+    /// 持久副本要求的简写：任意存储位置上存几份持久副本（引用自动生成的副本要求）
     #[arg(long, conflicts_with = "durable")]
     pub copies: Option<usize>,
     /// 和 --copies 一起用：分散条件，标签取值相同的存储位置至多放一份，例如 disk
@@ -68,7 +68,7 @@ pub struct PartArgs {
     /// 已经设置了的读缓存、写缓存的有效期一起改（秒）
     #[arg(long)]
     pub cache_ttl: Option<u64>,
-    /// 去掉这一部分，改由后面的绑定、文件系统级设置或内置默认给出：
+    /// 去掉这一部分，改由后面的绑定、默认策略或内置默认给出：
     /// durable_requirement、min_copies、read 或 write，可重复
     #[arg(long, value_name = "部分", value_parser = parse_part)]
     pub unset: Vec<Part>,
@@ -351,9 +351,9 @@ fn edit_parts(
     Ok(())
 }
 
-/// 文件系统级设置，没设置的部分写出内置默认。
+/// 默认策略，没设置的部分写出内置默认。
 fn print_default_policy(config: &PolicyConfig, fallback: Option<&Selector>, names: &LocationNames) {
-    println!("文件系统级设置：");
+    println!("默认策略：");
     for part in Part::ALL {
         match policy_store::part_text(config, &config.default_policy, part, names) {
             Some(t) => println!("  {}：{t}", part.label()),
@@ -697,13 +697,13 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
     let (after, dry_run) = match cmd {
         BindingCommand::List => {
             if before.bindings.is_empty() {
-                println!("还没有绑定：所有文件都用文件系统级设置");
+                println!("还没有绑定：所有文件都用默认策略");
             }
             let (hits, unmatched) = policy_preview::binding_hits(meta, &before).map_err(err)?;
             for (i, b) in before.bindings.iter().enumerate() {
                 print_binding(&before, i, b, hits.get(i).copied(), &names);
             }
-            println!("一条都没命中、全部用文件系统级设置的文件：{unmatched} 个");
+            println!("一条都没命中、全部用默认策略的文件：{unmatched} 个");
             return Ok(());
         }
         BindingCommand::Add {

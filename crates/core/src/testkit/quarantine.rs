@@ -90,7 +90,7 @@ fn a_quarantined_replica_is_not_read_and_does_not_count() {
 
 #[test]
 fn a_location_holding_a_quarantined_replica_gets_no_new_replica_of_that_object() {
-    // 只有两个存储位置：没有别处可放，要求保持未满足，被隔离的文件没人动。
+    // 只有两个存储位置：没有别处可放，要求保持未达成，被隔离的文件没人动。
     let m = Multi::new(2, copies(2));
     let (_, object, locs) = one_object(&m);
     let bad = locs[0];
@@ -649,7 +649,7 @@ fn a_replica_that_reads_fine_again_before_the_repair_is_not_quarantined() {
 }
 
 /// 按脚本回答读取的存储位置：第 n 次 `get` 按脚本的第 n 项回答，`Some(true)` 给真内容，
-/// `Some(false)` 给坏内容，`None` 报接入不上；脚本用完之后都给真内容。其余操作交给内存盘。
+/// `Some(false)` 给坏内容，`None` 报读不到；脚本用完之后都给真内容。其余操作交给内存盘。
 struct Scripted {
     inner: MemoryStore,
     script: Vec<Option<bool>>,
@@ -717,7 +717,7 @@ fn a_replica_is_never_quarantined_on_the_strength_of_itself() {
     let (a, b) = (locs[0], locs[1]);
     // A：扫描读坏、修复前重读也坏，之后读好（一时读错）。
     script_reads(&m, object, a, vec![Some(false), Some(false)]);
-    // B：扫描时通过，之后接入不上。
+    // B：扫描时通过，之后读不到。
     script_reads(&m, object, b, vec![Some(true), None, None, None]);
     let r = m.layer.check().unwrap();
     assert_eq!(r.corrupt, vec![(object, a)]);

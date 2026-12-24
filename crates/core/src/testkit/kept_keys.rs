@@ -1370,7 +1370,7 @@ fn a_leak_is_refused_while_a_location_can_take_no_new_key() {
     encryption::change_master(&w.r().layer, false).unwrap();
 }
 
-/// 有一把打不开的密钥，但它的名字下没有文件：删掉了的副本就是丢失，不说接入不上。
+/// 有一把打不开的密钥，但它的名字下没有文件：删掉了的副本就是丢失，不说读不到。
 #[test]
 fn a_key_that_does_not_open_does_not_hide_a_missing_copy() {
     let (mut w, _) = one(true);

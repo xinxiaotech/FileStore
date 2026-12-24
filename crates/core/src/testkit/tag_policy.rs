@@ -1,4 +1,4 @@
-//! 按文件标签求策略，从命名层一直到副本：打标签、改绑定和文件系统级设置之后，调和把副本挪到
+//! 按文件标签求策略，从命名层一直到副本：打标签、改绑定和默认策略之后，调和把副本挪到
 //! 该去的存储位置。
 
 use std::collections::BTreeSet;
@@ -142,7 +142,7 @@ fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
     let (hot, hot_blob) = file("hot");
     // 硬链接是同一个 inode：从哪条路径打标签都一样。
     fs.link(&root, hot, ROOT, "hot2").unwrap();
-    // 没有 inode 的 blob 用文件系统级设置。
+    // 没有 inode 的 blob 用默认策略。
     let orphan = fs.data.create().unwrap();
     fs.data.write_at(orphan, 0, b"xyz").unwrap();
     fs.data.flush(orphan).unwrap();
@@ -158,7 +158,7 @@ fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
     assert_eq!(tiers(&meta, hot_blob), set(&["ssd"]));
     assert_eq!(tiers(&meta, plain), set(&["hdd"]), "只动标签变了的文件");
 
-    // 条件不再符合：回到文件系统级设置。
+    // 条件不再符合：回到默认策略。
     fs.set_tag(&root, hot, "类型", "冷", XattrFlag::Any, &cli)
         .unwrap();
     replan(&fs);
@@ -279,7 +279,7 @@ fn a_preview_tells_what_reconcile_then_does() {
     assert_eq!((p.files, p.copy_bytes), (3, 0));
     assert_eq!(
         p.conflicts,
-        ["预期位置的条目“2 份，放在 tier=ssd”按现在的存储位置凑不满：要 2 份，只凑得出 1 份"],
+        ["持久副本要求的条目“2 份，放在 tier=ssd”按现在的存储位置凑不满：要 2 份，只凑得出 1 份"],
         "{:?}",
         p.lines()
     );

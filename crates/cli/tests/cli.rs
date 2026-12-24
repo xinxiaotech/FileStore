@@ -33,7 +33,7 @@ fn ok(db: &Path, args: &[&str], stdin: Option<&[u8]>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 创建文件系统，并把整个文件系统的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
 /// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
 fn create_fs(db: &Path, args: &[&str]) -> String {
     let out = ok(db, &[&["fs", "create"], args].concat(), None);
@@ -198,7 +198,7 @@ fn fallback_storage_locations_make_up_min_copies_the_durable_requirement_cannot_
         );
         ok(&db, &["location", "set", &name, "--tag", "spare=y"], None);
     }
-    // 预期位置一份、保底两份：没有备用存储位置时写入失败，错误里说没有设置。
+    // 持久副本要求一份、保底两份：没有备用存储位置时写入失败，错误里说没有设置。
     let out = ok(&db, &["fs", "policy", "--min-copies", "2"], None);
     assert!(
         out.contains("备用存储位置：不用") && out.contains("写入会失败"),
@@ -402,14 +402,14 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     let out = drain("d1");
     assert!(
         out.contains("点名它的设置：")
-            && out.contains("副本要求 两块（文件系统级设置 · 预期位置）")
+            && out.contains("副本要求 两块（默认策略 · 持久副本要求）")
             && out.contains("排空不会完成：用 fs requirement set"),
         "{out}"
     );
     let refused = fail(&["location", "remove", "d1"]);
     assert!(
-        refused.contains("副本要求 两块（文件系统级设置 · 预期位置）")
-            && refused.contains("文件系统级设置 · 写缓存")
+        refused.contains("副本要求 两块（默认策略 · 持久副本要求）")
+            && refused.contains("默认策略 · 写缓存")
             && refused.contains("备用存储位置")
             && refused.contains("fs requirement set（--clause 和 --at）改"),
         "{refused}"
@@ -420,12 +420,12 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     assert!(listed().contains("已移除的存储位置"));
     let status = ok(&db, &["maintain", "status"], None);
     assert!(
-        status.contains("副本要求 两块（文件系统级设置 · 预期位置）、")
+        status.contains("副本要求 两块（默认策略 · 持久副本要求）、")
             && status.contains("去掉或换掉"),
         "{status}"
     );
     let out = ok(&db, &["maintain", "reconcile"], None);
-    assert!(out.contains("未满足 2"), "{out}");
+    assert!(out.contains("未达成 2"), "{out}");
     assert_eq!(count_objects(&disks[0]), 2);
     // 只改名字时可以先留着它；重新给条目时去掉。
     ok(&db, &[&set[..], &["--rename", "一块"]].concat(), None);
@@ -438,7 +438,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     );
     assert!(!listed().contains("一块：每个各一份，放在 已移除"));
     let out = ok(&db, &["maintain", "reconcile"], None);
-    assert!(out.contains("未满足 0"), "{out}");
+    assert!(out.contains("未达成 0"), "{out}");
     // 只点名了这一个，排空它：副本搬不走，说出是哪个设置、怎样改。改了就搬走。
     // 这次排空不用备用存储位置，不然副本先放到那里。
     let no_fallback = ["location", "set", "新盘", "--desired", "drained"];
@@ -447,7 +447,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
     let usage = || ok(&db, &["location", "usage", "新盘"], None);
     let out = usage();
     assert!(
-        out.contains("预期位置放不下的副本 2（10 字节）：点名它的设置（副本要求 一块（")
+        out.contains("别处放不下的副本 2（10 字节）：点名它的设置（副本要求 一块（")
             && !out.contains("符合条件的存储位置不够"),
         "{out}"
     );
@@ -515,7 +515,7 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
         None,
     );
     let out = ok(&db, &["maintain", "reconcile"], None);
-    assert!(out.contains("未满足 0"), "{out}");
+    assert!(out.contains("未达成 0"), "{out}");
     assert_eq!(count_objects(&disks[0]), before);
     assert_eq!(count_objects(&disks[1]), before);
 
@@ -898,7 +898,7 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
     // 别处放不下第二份：那份留着，用量里说明排空在等什么。
     let usage = ok(&db, &["location", "usage", "d1"], None);
     assert!(
-        usage.contains("排空：不用备用存储位置；预期位置放不下的副本 1"),
+        usage.contains("排空：不用备用存储位置；别处放不下的副本 1"),
         "{usage}"
     );
     // 不给 --no-fallback 再排空一次：可以用。
@@ -909,7 +909,7 @@ fn a_drain_can_leave_out_fallback_locations_and_usage_says_what_it_waits_for() {
     );
     let usage = ok(&db, &["location", "usage", "d1"], None);
     assert!(
-        usage.contains("排空：可以用备用存储位置；预期位置放不下的副本 1"),
+        usage.contains("排空：可以用备用存储位置；别处放不下的副本 1"),
         "{usage}"
     );
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "keep me");
@@ -949,7 +949,7 @@ fn a_drain_names_the_storage_location_it_waits_for() {
     let out = usage();
     assert!(
         out.contains(&format!("等存储位置 {away} 上线的副本 1（5 字节）"))
-            && !out.contains("预期位置放不下的副本"),
+            && !out.contains("别处放不下的副本"),
         "{out}"
     );
     std::fs::rename(&elsewhere, disk(on[1])).unwrap();
@@ -1205,9 +1205,9 @@ fn policy_is_shown_and_locations_can_be_renamed() {
             None,
         );
     }
-    assert!(ok(&db, &["fs", "policy"], None).contains("预期位置：1 份，放在任意存储位置"));
+    assert!(ok(&db, &["fs", "policy"], None).contains("持久副本要求：1 份，放在任意存储位置"));
     ok(&db, &["fs", "policy", "--copies", "2"], None);
-    assert!(ok(&db, &["fs", "policy"], None).contains("预期位置：2 份，放在任意存储位置"));
+    assert!(ok(&db, &["fs", "policy"], None).contains("持久副本要求：2 份，放在任意存储位置"));
 
     ok(&db, &["location", "rename", "d1", "ssd"], None);
     let list = ok(&db, &["location", "list"], None);
@@ -1297,7 +1297,7 @@ fn maintain_status_points_at_what_needs_doing() {
     assert!(s.contains("没有待处理的事"), "{s}");
 }
 
-/// 每个 object 按它自己文件的策略、看全部条目算，不是按文件系统级设置第一个条目的份数。
+/// 每个 object 按它自己文件的策略、看全部条目算，不是按默认策略第一个条目的份数。
 #[test]
 fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
     let dir = tempfile::tempdir().unwrap();
@@ -1327,7 +1327,7 @@ fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
     fs(&["maintain", "reconcile"]);
     assert!(fs(&["maintain", "status"]).contains("没有待处理的事"));
 
-    // 绑定给它另设的预期位置凑不满：和文件系统级设置凑不凑得满无关。
+    // 绑定给它另设的持久副本要求凑不满：和默认策略凑不凑得满无关。
     fs(&["file", "tag", "set", "/a", "kind=x"]);
     fs(&["fs", "requirement", "add", "三份", "--clause", "3"]);
     fs(&["fs", "binding", "add", "kind=x", "--durable", "三份"]);
@@ -1437,7 +1437,7 @@ fn the_check_quarantines_the_bad_replica_and_the_cli_lists_and_deletes_it() {
     // 检查做完就修复：隔离，文件留着；接着调和（只有两个存储位置，补不了）。
     let s = ok(&db, &["maintain", "check"], None);
     assert!(s.contains("损坏 1") && s.contains("已隔离 1"), "{s}");
-    assert!(s.contains("调和：") && s.contains("未满足 1"), "{s}");
+    assert!(s.contains("调和：") && s.contains("未达成 1"), "{s}");
     assert!(victim.exists());
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("1 份副本被隔离"), "{s}");
@@ -1596,7 +1596,7 @@ fn a_paused_location_is_shown_and_resumed_from_the_cli() {
     );
     let s = ok(&db, &["maintain", "resume-repair", "d1"], None);
     assert!(
-        s.contains("照常修复 d1：处理 12 份暂缓修复的副本，隔离 12") && s.contains("调和："),
+        s.contains("继续修复 d1：处理 12 份暂缓修复的副本，隔离 12") && s.contains("调和："),
         "{s}"
     );
     let s = ok(&db, &["maintain", "tasks"], None);
@@ -1633,11 +1633,11 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
     assert!(ok(&db, &["fs", "reserve"], None).contains("没有设置，用内置默认（1 GiB）"));
     assert!(ok(&db, &["location", "status"], None).contains("保留 1 GiB（内置默认）"));
 
-    // 文件系统级的设置：整个盘都保留，写不进去，错误说明是触到了保留空间。
+    // 整个文件系统的设置：整个盘都保留，写不进去，错误说明是触到了保留空间。
     assert!(ok(&db, &["fs", "reserve", "100%"], None).contains("总空间的 100%"));
     let status = ok(&db, &["location", "status"], None);
     assert!(
-        status.contains("文件系统级的设置：总空间的 100%"),
+        status.contains("整个文件系统的设置：总空间的 100%"),
         "{status}"
     );
     assert!(status.contains("触到保留空间"), "{status}");
@@ -1647,7 +1647,7 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("存储位置 d1 触到保留空间"), "{err}");
 
-    // 存储位置自己写 0：不保留，整体替换文件系统级的设置。
+    // 存储位置自己写 0：不保留，整体替换整个文件系统的设置。
     ok(&db, &["location", "set", "d1", "--reserve", "0"], None);
     assert!(
         ok(&db, &["location", "status"], None).contains("保留 不保留（这个存储位置自己的设置）")
@@ -1655,17 +1655,17 @@ fn reserved_space_is_set_per_location_and_for_the_file_system_and_refuses_writes
     ok(&db, &["file", "put", "/a.txt"], Some(b"hello"));
     assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "hello");
 
-    // 去掉自己的设置：又沿用文件系统级的。
+    // 去掉自己的设置：又用整个文件系统的。
     ok(&db, &["location", "set", "d1", "--inherit-reserve"], None);
     assert!(
         !run(&db, &["file", "put", "/b.txt"], Some(b"x"))
             .status
             .success()
     );
-    // 文件系统级写 0：不保留，写得进去。
+    // 整个文件系统写 0：不保留，写得进去。
     ok(&db, &["fs", "reserve", "0"], None);
     ok(&db, &["file", "put", "/b.txt"], Some(b"x"));
-    // 去掉文件系统级的设置：用内置默认。
+    // 去掉整个文件系统的设置：用内置默认。
     assert!(ok(&db, &["fs", "reserve", "--builtin"], None).contains("没有设置，用内置默认"));
 
     // 写错了的不改任何东西。
@@ -1706,15 +1706,15 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
     // 设置的地方说明开销和现在到期多少；不定期检查的说明后果。
     assert!(
         out.contains("每 7 天")
-            && out.contains("d1：每 7 天（文件系统级的设置），现在到期 ")
+            && out.contains("d1：每 7 天（整个文件系统的设置），现在到期 ")
             && out.contains("一轮读的数据量等于到期副本的总大小")
             && !out.contains("坏了不会被发现"),
         "{out}"
     );
     assert!(
-        ok(&db, &["location", "status"], None).contains("定期检查 每 7 天（文件系统级的设置）")
+        ok(&db, &["location", "status"], None).contains("定期检查 每 7 天（整个文件系统的设置）")
     );
-    // 存储位置自己的整体替换文件系统级的。
+    // 存储位置自己的整体替换整个文件系统的。
     let out = ok(
         &db,
         &["location", "set", "d1", "--check-every", "off"],
@@ -1746,7 +1746,8 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
         None,
     );
     assert!(
-        ok(&db, &["location", "status"], None).contains("定期检查 不定期检查（文件系统级的设置）")
+        ok(&db, &["location", "status"], None)
+            .contains("定期检查 不定期检查（整个文件系统的设置）")
     );
     assert!(ok(&db, &["fs", "check-every", "--builtin"], None).contains("用内置默认"));
     // 写错了的不改任何东西。
@@ -1760,7 +1761,7 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
     }
     let status = ok(&db, &["location", "status"], None);
     assert!(
-        status.contains("定期检查 每 30 天（内置默认）  意外离线后自动恢复 开"),
+        status.contains("定期检查 每 30 天（内置默认）  离线后自动上线 开"),
         "{status}"
     );
     let off = ok(
@@ -1768,8 +1769,8 @@ fn the_periodic_check_period_is_set_per_location_and_for_the_file_system() {
         &["location", "set", "d1", "--auto-online", "off"],
         None,
     );
-    assert!(off.contains("不自动恢复，等用户上线"), "{off}");
-    assert!(ok(&db, &["location", "status"], None).contains("意外离线后自动恢复 关"));
+    assert!(off.contains("不自动上线，等用户上线"), "{off}");
+    assert!(ok(&db, &["location", "status"], None).contains("离线后自动上线 关"));
 }
 
 #[test]
@@ -1884,7 +1885,7 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
     );
     let out = ok(&db, &["fs", "binding", "list"], None);
     assert!(
-        out.contains("第 1 条：类型=热，命中 1 个文件") && out.contains("预期位置：固态盘"),
+        out.contains("第 1 条：类型=热，命中 1 个文件") && out.contains("持久副本要求：固态盘"),
         "{out}"
     );
     ok(&db, &["maintain", "reconcile"], None);
@@ -1892,13 +1893,13 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
     // 还在用的副本要求不能删。
     let refused = run(&db, &["fs", "requirement", "rm", "固态盘"], None);
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("第 1 条 · 预期位置"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("第 1 条 · 持久副本要求"));
     let out = ok(&db, &["fs", "requirement", "list"], None);
     assert!(
-        out.contains("固态盘：1 份，放在 tier=ssd\n  被引用：第 1 条 · 预期位置"),
+        out.contains("固态盘：1 份，放在 tier=ssd\n  被引用：第 1 条 · 持久副本要求"),
         "{out}"
     );
-    // 去掉标签：回到文件系统级设置。
+    // 去掉标签：回到默认策略。
     ok(&db, &["file", "tag", "rm", "/hot", "类型"], None);
     assert_eq!(ok(&db, &["file", "tag", "ls", "/hot"], None), "");
     let out = ok(&db, &["maintain", "reconcile"], None);
@@ -2354,7 +2355,7 @@ fn lowering_copies_reads_the_one_to_keep_before_removing_the_other() {
     assert_eq!(ok(&db, &["blob", "read", &id], None), "only this");
     assert_eq!(count_objects(&disks[1]), 1);
 
-    // 确认有效期：默认、改、改不了、改回去。
+    // 核对有效期：默认、改、改不了、改回去。
     let show = |args: &[&str]| ok(&db, &[&["fs", "check-valid-for"], args].concat(), None);
     assert!(show(&[]).contains("1 天（内置默认）"), "{}", show(&[]));
     assert!(show(&["12h"]).contains("12 小时\n"));

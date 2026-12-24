@@ -12,9 +12,9 @@ import { Check, Chip, DesignNote, Dialog, Field, Kv, Note, NumberBox, Pending, R
 /** 唯一副本在某个存储位置上的数据，按目录或文件一行一行列出。 */
 export type AffectedData = { what: string; fileCount: number; bytes: number }[]
 
-/** 保存没有成功的原因，留在对话框里：填的东西还在，改了可以再试。 */
+/** 保存失败的原因，留在对话框里：填的东西还在，改了可以再试。 */
 function Failed({ error }: { error?: string }) {
-  return error ? <Note kind="bad"><b>没有成功：</b>{error}</Note> : null
+  return error ? <Note kind="bad"><b>失败：</b>{error}</Note> : null
 }
 
 /**
@@ -177,7 +177,7 @@ function refusedText(r: RefusedRemoval, now: PreviewState): string {
 function forcedNamingText(l: LocationInfo): string {
   const shown = '移除后它们显示“已移除的存储位置”，'
   if (!namedByRequirement(l)) return `${shown}这里不再接下副本；没有点名别的存储位置时等于没有备用存储位置。`
-  return `${shown}预期位置里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
+  return `${shown}持久副本要求里点名它的条目只看点名的里面剩下的：凑得满份数照常算达成，凑不满的、要求每个各一份的算未达成，不会换到没有点名的存储位置；点名的里面没有别的可放时，凑不够保底份数的新写入会失败。`
 }
 
 const btnCancel = (label: string, onClick: () => void) => (
@@ -433,7 +433,7 @@ export function EnablePreviewDialog(p: PreviewProps & { name: string; adding?: b
  * fallbackMatched：备用存储位置现在匹配到的存储位置的名字；不给时不说。一个也没有（不算排空的这个）时提醒放不下。
  * policyLoading：还在读放置策略，不知道要不要问，这时还不能开始。policyError：读不到放置策略时的原因；这时不知道有没有设置备用存储位置，照样问，并说明读不到。
  * allowFallback、onFallback：这次排空可不可以用备用存储位置；改了要重新预览，所以由调用方拿着。
- * 还有设置点名它（l.namedBy）时先说明：用作预期位置的副本要求没有别的存储位置可选时排空完不成；onOpenPolicy 到放置策略页。
+ * 还有设置点名它（l.namedBy）时先说明：持久副本要求没有别的存储位置可选时排空完不成；onOpenPolicy 到放置策略页。
  */
 export function DrainDialog(p: PreviewProps & {
   l: LocationInfo
@@ -544,7 +544,7 @@ export function OnlineRejectedDialog(p: {
   expected: { name: string; id: string }
   actual: { name?: string; id: string }
   dir?: string
-  /** 换回正确的盘之后会自动恢复（不是用户下线的，自动恢复开着）。 */
+  /** 换回正确的盘之后会自动上线（不是用户下线的，自动上线开着）。 */
   autoBack?: boolean
   onClose: () => void
   onRetry: () => void
@@ -556,7 +556,7 @@ export function OnlineRejectedDialog(p: {
     >
       <Note kind="bad">{p.actual.name ? <>身份标记不符：这块盘看起来是“{p.actual.name}”，不是“{p.expected.name}”。接错盘了吗？</> : <>身份标记不符：这块盘不是“{p.expected.name}”，也不是这个文件系统里别的存储位置。接错盘了吗？</>}</Note>
       <Kv label={130} rows={[['应有的存储位置 ID', <span className="mono" key="a">{p.expected.id}</span>], ['实际读到', <span className="mono" key="b">{p.actual.id}</span>], ...(p.dir ? [['目录', <span className="mono" key="c">{p.dir}</span>] as [ReactNode, ReactNode]] : [])]} />
-      <span className="muted">“{p.expected.name}”保持离线；{p.autoBack ? '换回正确的盘后过一会儿会自动恢复，也可以点“上线”或“重试”。' : '系统不会自动恢复：换回正确的盘后再点“上线”或“重试”。'}</span>
+      <span className="muted">“{p.expected.name}”保持离线；{p.autoBack ? '换回正确的盘后过一会儿会自动上线，也可以点“上线”或“重试”。' : '系统不会自动上线：换回正确的盘后再点“上线”或“重试”。'}</span>
     </Dialog>
   )
 }
@@ -580,9 +580,9 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 }
 
 /**
- * 设置这个存储位置自己的保留空间，或沿用文件系统级设置。onSave 的 null 表示沿用。
- * global：文件系统级设置，null 表示它也没设置、用内置默认；builtin：内置默认值，不知道时不给。
- * globalError：读文件系统级设置没有成功的原因，这时不知道沿用的是什么，照实说。
+ * 设置这个存储位置自己的保留空间，或和整个文件系统一样。onSave 的 null 表示沿用。
+ * global：整个文件系统的设置，null 表示它也没设置、用内置默认；builtin：内置默认值，不知道时不给。
+ * globalError：读整个文件系统的设置失败的原因，这时不知道沿用的是什么，照实说。
  * busy：正在保存；error：上一次保存没成功的原因。
  */
 export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; globalError?: string; builtin?: Reserve; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
@@ -595,7 +595,7 @@ export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; glob
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={p.busy} onClick={() => p.onSave(inherit ? null : r)}>保存</button></>}
     >
       <span className="muted">剩余可用空间到了保留空间时，不再往这里放新数据，并淘汰这里可淘汰的缓存副本；读、删除、回收、往外搬不受影响。</span>
-      <Check label={p.globalError ? `沿用文件系统级设置（读不到它现在的值：${p.globalError}）` : p.global ? `沿用文件系统级设置（${reserveText(p.global)}）` : `沿用文件系统级设置（它没有设置，${builtin}）`} checked={inherit} onChange={setInherit} />
+      <Check label={p.globalError ? `和整个文件系统一样（读不到它现在的值：${p.globalError}）` : p.global ? `和整个文件系统一样（${reserveText(p.global)}）` : `和整个文件系统一样（它没有设置，${builtin}）`} checked={inherit} onChange={setInherit} />
       {!inherit && <ReserveField label="这个存储位置的保留空间" value={r} onChange={setR} />}
       <Failed error={p.error} />
     </Dialog>
@@ -613,9 +613,9 @@ function dueLine(l: LocationInfo) {
 }
 
 /**
- * 设置这个存储位置自己的定期检查周期，或跟随文件系统级设置。onSave 的 null 表示跟随。
- * global：文件系统级设置，null 表示它也没设置、用内置默认；builtin：内置默认，不知道时不给。
- * globalError：读文件系统级设置没有成功的原因，这时不知道跟随的是什么，照实说。
+ * 设置这个存储位置自己的定期检查周期，或和整个文件系统一样。onSave 的 null 表示跟随。
+ * global：整个文件系统的设置，null 表示它也没设置、用内置默认；builtin：内置默认，不知道时不给。
+ * globalError：读整个文件系统的设置失败的原因，这时不知道跟随的是什么，照实说。
  */
 export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null; globalError?: string; builtin?: CheckEvery; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
   const own = p.l.checkEverySetting ?? null
@@ -625,15 +625,15 @@ export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null
   const name = useId()
   const valid = inherit || off || (days != null && Number.isInteger(days) && days >= 1)
   const builtin = p.builtin ? `用内置默认 ${checkEveryText(p.builtin)}` : '用内置默认'
-  // 跟随文件系统级设置、而它是不定期检查：开销的说明不适用，说明后果。读不到它时不知道，照常说明开销。
+  // 和整个文件系统一样、而它是不定期检查：开销的说明不适用，说明后果。读不到它时不知道，照常说明开销。
   const followsOff = inherit && !p.globalError && p.global === 'off'
-  const followed = p.globalError ? `跟随文件系统级设置（读不到它现在的值：${p.globalError}）` : p.global ? `跟随文件系统级设置（${checkEveryText(p.global)}）` : `跟随文件系统级设置（它没有设置，${builtin}）`
+  const followed = p.globalError ? `和整个文件系统一样（读不到它现在的值：${p.globalError}）` : p.global ? `和整个文件系统一样（${checkEveryText(p.global)}）` : `和整个文件系统一样（它没有设置，${builtin}）`
   return (
     <Dialog
       title={`设置“${p.l.name}”的定期检查`}
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn primary" disabled={!valid || p.busy} onClick={() => p.onSave(inherit ? null : off ? 'off' : daysToCheckEvery(days ?? 1))}>保存</button></>}
     >
-      <span className="muted">这里的副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。这里的设置整体替换文件系统级设置，包括不定期检查。</span>
+      <span className="muted">这里的副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。这里的设置整体替换整个文件系统的设置，包括不定期检查。</span>
       <Check label={followed} checked={inherit} onChange={setInherit} />
       {!inherit && (
         <div role="radiogroup" aria-label={`${p.l.name} 的定期检查周期`}>
@@ -647,7 +647,7 @@ export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null
       {dueLine(p.l)}
       {!followsOff && !(!inherit && off) && <Note kind="info">{CHECK_COST_NOTE}</Note>}
       {!inherit && off && <Note kind="warn">{CHECK_OFF_NOTE}</Note>}
-      {followsOff && <Note kind="warn">{`跟随的文件系统级设置是不定期检查。${CHECK_OFF_NOTE}`}</Note>}
+      {followsOff && <Note kind="warn">{`整个文件系统设的是不定期检查。${CHECK_OFF_NOTE}`}</Note>}
       <Failed error={p.error} />
     </Dialog>
   )

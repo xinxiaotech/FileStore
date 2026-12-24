@@ -20,16 +20,16 @@ export interface SettingsViewProps {
   onSnapshotNow: () => void
   /** 改快照的间隔和保留份数。 */
   onSnapshotSettings: () => void
-  /** 正在编辑的文件系统级设置，开始时等于 data.defaults；data.defaults 没有时不用给。 */
+  /** 正在编辑的整个文件系统的设置，开始时等于 data.defaults；data.defaults 没有时不用给。 */
   defaults?: SettingsDefaults
   onDefaults: (d: SettingsDefaults) => void
   /** 上次没有保存成的原因，写在“保存”上面；改过的都还在。 */
   saveError?: string
-  /** 保存文件系统级设置；没有改动时按钮不可点。 */
+  /** 保存整个文件系统的设置；没有改动时按钮不可点。 */
   onSave: () => void
 }
 
-/** 确认有效期最长几天，和服务端的一样。 */
+/** 核对有效期最长几天，和服务端的一样。 */
 const CONFIRM_MAX_DAYS = 30
 
 export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
@@ -42,7 +42,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
   const todo = <Pending state="未实现" />
   return (
     <div className="fs">
-      <PageHead title="设置" lead="文件系统本身的信息、备份、访问方式和文件系统级设置。" />
+      <PageHead title="设置" lead="文件系统本身的信息、备份、访问方式和整个文件系统的设置。" />
       <div className="grid2 columns">
         <div className="stack">
           <Card title="文件系统">
@@ -64,7 +64,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                 rows={[
                   ['路径', <span className="mono" key="p">{m.path}</span>],
                   ['大小', size(m.size)],
-                  ['数据库自检', m.integrity ?? todo],
+                  ['检查元数据库', m.integrity ?? todo],
                   ['另外备份', !m.backup ? todo : m.backup.last == null ? <Chip kind={covered ? 'mute' : 'bad'} key="b">{covered ? '没有（有近期的快照）' : '从未备份'}</Chip> : <span key="b"><Chip kind={covered ? 'mute' : now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
                 ]}
               />
@@ -80,16 +80,16 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
         </div>
         <div className="stack">
           {f && d.defaults ? (
-          <Card title="文件系统级设置">
+          <Card title="整个文件系统的设置">
             <div className="stack" style={{ gap: 14 }}>
               <Check
                 label="保留空间用内置默认"
-                hint={`存储位置自己没设置时用文件系统级设置；这里也不设置，就用内置默认${d.builtinReserve ? `（${reserveText(d.builtinReserve)}，初值，待实测）` : ''}：一个小的固定值，不是零。`}
+                hint={`存储位置自己没设置时用整个文件系统的设置；这里也不设置，就用内置默认${d.builtinReserve ? `（${reserveText(d.builtinReserve)}，初值，待实测）` : ''}：一个小的固定值，不是零。`}
                 checked={f.reserve == null}
                 onChange={(v) => onDefaults({ ...f, reserve: v ? null : { size: { value: 20, unit: 'GiB' }, percent: null } })}
               />
               {f.reserve != null && (
-                <ReserveField label="保留空间（文件系统级）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
+                <ReserveField label="保留空间（整个文件系统）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
               )}
               <DurationField
                 label="删副本前，最近多久内核对过的不再重读"
@@ -119,11 +119,11 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
             </div>
           </Card>
           ) : d.defaultsError ? (
-          <Card title="文件系统级设置">
-            <Note kind="bad">读不到文件系统级设置：{d.defaultsError}。刷新页面再试；读到之前不能在这里修改。</Note>
+          <Card title="整个文件系统的设置">
+            <Note kind="bad">读不到整个文件系统的设置：{d.defaultsError}。刷新页面再试；读到之前不能在这里修改。</Note>
           </Card>
           ) : (
-          <Card title="文件系统级设置" right={todo}>
+          <Card title="整个文件系统的设置" right={todo}>
             <span className="muted">存储位置自己没设置时用的值：保留空间、判定离线的阈值、离线时是否通知；还有删副本前的核对和压缩。</span>
           </Card>
           )}
@@ -325,7 +325,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
   )
 }
 
-/** 改快照的间隔（按小时填，或不定期做）和每个存储位置留几份；“用内置默认”去掉文件系统级的设置。 */
+/** 改快照的间隔（按小时填，或不定期做）和每个存储位置留几份；“用内置默认”去掉整个文件系统的设置。 */
 export function SnapshotSettingsDialog(p: {
   snapshot: SnapshotInfo
   /** 内置默认的间隔（毫秒）和份数，说明里用。 */

@@ -8,22 +8,22 @@ import { TagsField } from './TagsField'
 import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pending, Select, SizeField, TagChip } from './parts'
 
 export interface PolicyViewProps {
-  /** 按先后顺序；后端还没有绑定时不给（这时所有文件都用文件系统级设置）。 */
+  /** 按先后顺序；后端还没有绑定时不给（这时所有文件都用默认策略）。 */
   bindings?: BindingRow[]
   defaultPolicy: DefaultPolicy
-  /** 现在生效的文件系统级设置按当前存储位置算出的提示，例如保底份数凑不出；没有就是空。 */
+  /** 现在生效的默认策略按当前存储位置算出的提示，例如保底份数凑不出；没有就是空。 */
   notes?: DraftNote[]
   /** 起了名字的副本要求；后端还没有时不给。 */
   replicaRequirements?: ReplicaRequirement[]
   /** 新文件规则：设在目录上的，和失效的（目录已删除）。 */
   newFileRules: NewFileRules[]
-  /** 正在编辑的绑定或文件系统级设置；没有就不显示编辑区。 */
+  /** 正在编辑的绑定或默认策略；没有就不显示编辑区。 */
   draft?: BindingDraft
-  /** 编辑的是一条绑定，还是文件系统级设置。文件系统级设置没有文件标签条件，不设置的部分用内置默认。默认是绑定。 */
+  /** 编辑的是一条绑定，还是默认策略。默认策略没有文件标签条件，不设置的部分用内置默认。默认是绑定。 */
   draftTarget?: 'binding' | 'fs'
   /** 正在编辑的是哪条绑定，例如“第 3 条”；新建时为空。 */
   draftLabel?: string
-  /** 正在编辑的绑定的 id（文件系统级设置是 'fs'），表格里高亮这一行；新建时为空。 */
+  /** 正在编辑的绑定的 id（默认策略是 'fs'），表格里高亮这一行；新建时为空。 */
   draftId?: string
   /** 正在编辑的绑定按当前存储位置算出的提示，例如持久性窗口、没有写缓存却同时写 0 份；没有就是空。 */
   draftNotes?: DraftNote[]
@@ -40,20 +40,20 @@ export interface PolicyViewProps {
   onCancelPending?: () => void
   onDraft: (d: BindingDraft) => void
   onNewBinding: () => void
-  /** id 是绑定的 id，或 'fs'（文件系统级设置）。 */
+  /** id 是绑定的 id，或 'fs'（默认策略）。 */
   onEdit: (id: string) => void
   /** 调整先后顺序：by 为 -1 上移，1 下移。 */
   onMove: (id: string, by: -1 | 1) => void
   onSave: () => void
   onCancel: () => void
-  /** 删除正在编辑的绑定；新建的绑定和文件系统级设置不给。 */
+  /** 删除正在编辑的绑定；新建的绑定和默认策略不给。 */
   onDelete?: () => void
   onNewReplicaRequirement: () => void
   /** 在编辑区的下拉框里选了“新建副本要求…”：打开下面的副本要求编辑器，保存后填回这一项。 */
   onNewReplicaRequirementFor: (part: RequirementPart) => void
   /** 正在新建的副本要求保存后要填回编辑区的哪一项；不是从下拉框来的为空。 */
   replicaRequirementFor?: RequirementPart
-  /** 编辑文件系统级设置时，备用存储位置的选择器现在匹配到的存储位置。 */
+  /** 编辑默认策略时，备用存储位置的选择器现在匹配到的存储位置。 */
   fallbackMatched?: string[]
   /** 有的存储位置加密、有的不加密时，不加密的那些的名字。 */
   notEncrypted?: string[]
@@ -88,12 +88,12 @@ export interface PolicyViewProps {
 
 /** 编辑区里选副本要求的三处。 */
 export type RequirementPart = 'durable' | 'readCache' | 'writeCache'
-const REQUIREMENT_PART_LABEL: Record<RequirementPart, string> = { durable: '预期位置', readCache: '读缓存', writeCache: '写缓存' }
+const REQUIREMENT_PART_LABEL: Record<RequirementPart, string> = { durable: '持久副本要求', readCache: '读缓存', writeCache: '写缓存' }
 /** 下拉框里“新建副本要求…”的值；副本要求的名字不会是它。 */
 const NEW_REQUIREMENT = '__new__'
 
 const PARTS: { key: keyof PolicyParts; label: string }[] = [
-  { key: 'durable', label: '预期位置' },
+  { key: 'durable', label: '持久副本要求' },
   { key: 'minCopies', label: '保底份数' },
   { key: 'read', label: '读策略' },
   { key: 'write', label: '写策略' },
@@ -123,7 +123,7 @@ export function PolicyView(p: PolicyViewProps) {
   const bindings = p.bindings ?? []
   const find = (name: string) => requirements.find((x) => x.name === name)
   const fs = p.draftTarget === 'fs'
-  const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.defaultPolicy.builtin[k]}）。` : '不设置：由排在后面的绑定或文件系统级设置决定。')
+  const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.defaultPolicy.builtin[k]}）。` : '不设置：由排在后面的绑定或默认策略决定。')
   const options = [...requirements.map((x) => ({ value: x.name, label: x.name })), { value: NEW_REQUIREMENT, label: '新建副本要求…' }]
   const pick = (part: RequirementPart) => (v: string) => (v === NEW_REQUIREMENT ? p.onNewReplicaRequirementFor(part) : set(part, v))
   const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
@@ -166,15 +166,15 @@ export function PolicyView(p: PolicyViewProps) {
   )
   return (
     <fieldset className="fs plain" disabled={p.saving}>
-      <PageHead title="放置策略" lead="决定数据放在哪些存储位置、读写时怎样用缓存。给文件打标签，再把标签绑定到策略；没有绑定管到的部分用文件系统级设置。">
+      <PageHead title="放置策略" lead="决定数据放在哪些存储位置、读写时怎样用缓存。给文件打标签，再把标签绑定到策略；没有绑定管到的部分用默认策略。">
         <button type="button" className="btn primary" onClick={p.onNewBinding}>新建绑定</button>
       </PageHead>
       <div className="stack">
         <Card title="绑定" right={p.bindings ? <Chip kind="mute">{`共 ${p.bindings.length} 条`}</Chip> : <Pending state="未实现">按文件标签绑定</Pending>}>
           <div className="stack" style={{ gap: 12 }}>
             {p.bindings
-              ? <Note kind="info">五个部分分别决定：每一部分用排在最前面、命中并且设置了它的那条绑定；都没有就用文件系统级设置。“—”表示这条绑定不管这一部分。</Note>
-              : <Note kind="info">按文件标签给文件绑定策略还没有实现：现在所有文件都用下面的文件系统级设置。</Note>}
+              ? <Note kind="info">五个部分分别决定：每一部分用排在最前面、命中并且设置了它的那条绑定；都没有就用默认策略。“—”表示这条绑定不管这一部分。</Note>
+              : <Note kind="info">按文件标签给文件绑定策略还没有实现：现在所有文件都用下面的默认策略。</Note>}
             <div className="table-wrap">
               <table className="narrow" style={{ minWidth: 860 }}>
                 <thead>
@@ -199,7 +199,7 @@ export function PolicyView(p: PolicyViewProps) {
                       <td data-label="命中的文件">
                         <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
                           {r.fileCount.toLocaleString()}
-                          {r.placement === undefined ? <Pending state="未实现">预期位置是否达成</Pending> : <PlacementState s={r.placement} files={r.fileCount} />}
+                          {r.placement === undefined ? <Pending state="未实现">持久副本要求是否达成</Pending> : <PlacementState s={r.placement} files={r.fileCount} />}
                         </div>
                       </td>
                       <td><button type="button" className="btn small" onClick={() => p.onEdit(r.id)}>编辑</button></td>
@@ -207,7 +207,7 @@ export function PolicyView(p: PolicyViewProps) {
                   ))}
                   <tr className={d && p.draftId === 'fs' ? 'selected' : undefined}>
                     <td style={{ whiteSpace: 'nowrap' }}><b>最后</b></td>
-                    <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>默认策略</td>
                     {PARTS.map((x) => (
                       <td key={x.key} data-label={x.label} style={p.defaultPolicy.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
                         <div>
@@ -229,12 +229,12 @@ export function PolicyView(p: PolicyViewProps) {
                   ? `备用存储位置：${namedText(p.defaultPolicy.fallback.named)}。`
                   : p.defaultPolicy.fallback.selector
                   ? `备用存储位置：${p.defaultPolicy.fallback.selector}（现在匹配：${p.defaultPolicy.fallback.matched.join('、') || '没有'}）。`
-                  : '备用存储位置：不用。预期位置和写缓存凑不够保底份数时，写入会失败。'}
+                  : '备用存储位置：不用。持久副本要求和写缓存凑不够保底份数时，写入会失败。'}
                 {p.defaultPolicy.onFallback && `现在有 ${p.defaultPolicy.onFallback.objectCount.toLocaleString()} 个 object（${size(p.defaultPolicy.onFallback.bytes)}）临时放在那里${p.defaultPolicy.onFallback.ago ? `（${p.defaultPolicy.onFallback.ago}数的）` : ''}。`}
-                {' 在文件系统级设置里修改。'}
+                {' 在默认策略里修改。'}
               </div>
             ) : (
-              <div className="row"><span className="muted">备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。现在凑不够时写入会失败。</span>{todo}</div>
+              <div className="row"><span className="muted">备用存储位置：持久副本要求和写缓存凑不够保底份数时临时放副本的地方。现在凑不够时写入会失败。</span>{todo}</div>
             )}
           </div>
         </Card>
@@ -255,19 +255,19 @@ export function PolicyView(p: PolicyViewProps) {
 
         {d && (
           <Card
-            title={fs ? '编辑文件系统级设置' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
+            title={fs ? '编辑默认策略' : `绑定编辑${p.draftLabel ? ` · ${p.draftLabel}` : ''}`}
           >
             <div className="stack">
               {!fs && <TagsField label="文件标签条件" kind="file" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
-                <PartSwitch offText={offText('durable')} label="预期位置" on={d.setDurable} onChange={(v) => set('setDurable', v)}>
+                <PartSwitch offText={offText('durable')} label="持久副本要求" on={d.setDurable} onChange={(v) => set('setDurable', v)}>
                   <Select label="用哪个副本要求" value={d.durable} options={d.durable ? options : [{ value: '', label: '选一个副本要求' }, ...options]} onChange={pick('durable')} />
                   <Picked of={find(d.durable)} />
                 </PartSwitch>
                 <PartSwitch offText={offText('minCopies')} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
                   <CountField label="至少保有几份" min={1} allowAll={false} value={d.minCopies} onChange={(v) => set('minCopies', v === 'all' ? 1 : v)} hint="持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份。没有这个标签的存储位置各算一份：每个存储位置本来就是独立的设备时不用打；同一块物理盘上的多个存储位置要打上相同的标签。" />
-                  <Note kind="info">预期位置和写缓存凑不够时（包括存储位置离线或写满），用备用存储位置补；还凑不够，写入会失败，不会悄悄少存。</Note>
+                  <Note kind="info">持久副本要求和写缓存凑不够时（包括存储位置离线或写满），用备用存储位置补；还凑不够，写入会失败，不会悄悄少存。</Note>
                 </PartSwitch>
                 <PartSwitch offText={offText('read')} label="读策略" on={d.setRead} onChange={(v) => set('setRead', v)}>
                   <Select label="读缓存" value={d.readCache} options={[{ value: '', label: '不建缓存' }, ...options]} onChange={pick('readCache')} hint="读到的数据不在所选副本要求的存储位置上时，在后台按它建缓存副本，过了有效期淘汰。" />
@@ -279,7 +279,7 @@ export function PolicyView(p: PolicyViewProps) {
                   )}
                 </PartSwitch>
                 <PartSwitch offText={offText('write')} label="写策略" on={d.setWrite} onChange={(v) => set('setWrite', v)}>
-                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是预期位置要求的份数。写成的副本达到保底份数就算写好，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
+                  <CountField label="同时写几份持久副本" min={0} value={d.concurrentCopies} onChange={(v) => set('concurrentCopies', v)} hint="“全部”是持久副本要求的份数。写成的副本达到保底份数就算写好，其余在后台接着写，没有同时写的由后台补齐。配了写缓存时可以填 0：写入时只写写缓存，不直接写任何持久副本，持久副本由后台从写缓存复制。" />
                   <Select label="写缓存" value={d.writeCache} options={[{ value: '', label: '不用写缓存' }, ...options]} onChange={pick('writeCache')} hint="写入时总是同时全部写到这里，不算在上面的份数里；写缓存的副本算进保底份数。写缓存的存储位置不接收新数据时（写满、触到保留空间、离线），改为直接写持久副本。" />
                   {d.writeCache && (
                     <>
@@ -303,11 +303,11 @@ export function PolicyView(p: PolicyViewProps) {
               {fs && p.defaultPolicy.fallback && (
                 <div className="stack" style={{ gap: 6 }}>
                   <LocationSelector label="备用存储位置" selector={d.fallback} named={d.fallbackNamed} locations={p.locations} placeholder="键=值，几个用逗号分隔；留空表示不用" onChange={(v) => p.onDraft({ ...d, fallback: v.selector, fallbackNamed: v.named })} />
-                  <small className="hint">预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后淘汰。不用时凑不够就写入失败。不会自动包括以后新加的存储位置，除非按标签写而标签正好符合。</small>
+                  <small className="hint">持久副本要求和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，持久副本补齐之后淘汰。不用时凑不够就写入失败。不会自动包括以后新加的存储位置，除非按标签写而标签正好符合。</small>
                   {!d.fallbackNamed && d.fallback.trim() ? <span className="muted">{p.fallbackMatched?.length ? `现在匹配：${p.fallbackMatched.join('、')}` : '现在没有存储位置符合'}</span> : null}
                 </div>
               )}
-              {p.notEncrypted && p.notEncrypted.length > 0 && <Note kind="info">{`没有加密的存储位置：${p.notEncrypted.join('、')}。预期位置、读缓存、写缓存${fs ? '、备用存储位置' : '和文件系统级设置里的备用存储位置'}用到它们时，放到那里的副本不加密。`}</Note>}
+              {p.notEncrypted && p.notEncrypted.length > 0 && <Note kind="info">{`没有加密的存储位置：${p.notEncrypted.join('、')}。持久副本要求、读缓存、写缓存${fs ? '、备用存储位置' : '和默认策略里的备用存储位置'}用到它们时，放到那里的副本不加密。`}</Note>}
               {p.draftNotes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
               {(p.preview || p.previewLoading) && <PreviewBlock preview={p.preview} />}
               {p.failed?.at === 'draft' && <Note kind="bad">{p.failed.text}</Note>}
@@ -324,13 +324,13 @@ export function PolicyView(p: PolicyViewProps) {
 
         {!p.replicaRequirements && (
           <Card title="副本要求" right={todo}>
-            <span className="muted">起了名字的副本要求：用几个条目描述在哪些存储位置各放几份，给预期位置、读缓存、写缓存选用。现在预期位置和缓存直接在文件系统级设置里填。</span>
+            <span className="muted">起了名字的副本要求：用几个条目描述在哪些存储位置各放几份，给持久副本要求、读缓存、写缓存选用。现在持久副本要求和缓存直接在默认策略里填。</span>
           </Card>
         )}
         {p.replicaRequirements && (
         <Card title="副本要求" right={<button type="button" className="btn small" onClick={p.onNewReplicaRequirement}>新建</button>}>
           <div className="stack" style={{ gap: 0 }}>
-            <Note kind="info">副本要求描述在哪些存储位置各放一份。预期位置、读缓存、写缓存都从这里选。</Note>
+            <Note kind="info">副本要求描述在哪些存储位置各放一份。持久副本要求、读缓存、写缓存都从这里选。</Note>
             {requirements.map((x) => (
               <div key={x.name} data-requirement={x.name} className={'row' + (x.name === p.focusRequirement ? ' focused' : '')} style={{ padding: '12px 0', borderBottom: '1px solid var(--line-soft)', alignItems: 'flex-start', flexWrap: 'nowrap', gap: 16 }}>
                 <div style={{ flex: '0 0 clamp(96px, 22%, 200px)', overflowWrap: 'anywhere' }}>
@@ -456,9 +456,9 @@ function ReplicaRequirementEditor({ saving, failed, d, fillsIn, notes, preview, 
   )
 }
 
-/** 绑定的预期位置是否达成。没有设置预期位置的绑定不谈达成。 */
+/** 绑定的持久副本要求是否达成。没有设置持久副本要求的绑定不谈达成。 */
 function PlacementState({ s, files }: { s: NonNullable<BindingRow['placement']> | null; files: number }) {
-  if (s == null) return <span className="muted" title="这条绑定没有设置预期位置">—</span>
+  if (s == null) return <span className="muted" title="这条绑定没有设置持久副本要求">—</span>
   if (files === 0) return <Chip kind="mute">还没有文件</Chip>
   if (s.state === 'met') return <Chip kind="ok">已达成</Chip>
   if (s.state === 'met-unavailable') {

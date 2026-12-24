@@ -6,7 +6,7 @@
 //! 路径。
 //!
 //! 恢复出的元数据库是旧的，它说的不一定对：副本后来搬过家，它说多余、待删除的那份可能已经是最后
-//! 一份好的。所以恢复时记下**恢复保护**（[`RecoveryHold`]）：整体检查查过全部存储
+//! 一份好的。所以恢复时记下**恢复后保护**（[`RecoveryHold`]）：整体检查查过全部存储
 //! 位置之前，不删任何 object 文件、不移除任何副本，只允许复制。
 
 use std::io;
@@ -206,7 +206,7 @@ pub struct HoldCheck {
     pub missing: Vec<LocationId>,
 }
 
-/// 恢复保护：元数据库恢复之后，整体检查还没有查到全部存储位置。
+/// 恢复后保护：元数据库恢复之后，整体检查还没有查到全部存储位置。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryHold {
     /// 恢复的时间（毫秒）。
@@ -220,8 +220,8 @@ pub struct RecoveryHold {
 
 const HOLD_KEY: &str = "recovery_hold";
 
-/// 恢复保护期间，会删文件或移除副本的操作不做时的说法。
-pub const HELD: &str = "元数据库是恢复出来的，恢复之后还没有查完全部存储位置，查完之前不删除任何 object 文件、不移除任何副本（恢复保护）";
+/// 恢复后保护期间，会删文件或移除副本的操作不做时的说法。
+pub const HELD: &str = "元数据库是恢复出来的，恢复之后还没有查完全部存储位置，查完之前不删除任何 object 文件、不移除任何副本（恢复后保护）";
 
 impl RecoveryHold {
     /// 第一行：恢复的时间、来源、快照的时间（没有写 `-`）；做完过检查时第二行：检查做完的时间、没查到
@@ -280,7 +280,7 @@ impl RecoveryHold {
         let from = self.origin.label();
         let Some(c) = &self.checked else {
             return format!(
-                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
+                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复后保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
             );
         };
         let pending = |id: &&LocationId| {
@@ -312,14 +312,14 @@ impl RecoveryHold {
             );
         }
         format!(
-            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。{}；确定不等它们了，运行 maintain release-recovery-hold",
+            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复后保护）。{}；确定不等它们了，运行 maintain release-recovery-hold",
             unchecked.join("；"),
             then.join("；")
         )
     }
 }
 
-/// 现在的恢复保护；没有是 `None`。
+/// 现在的恢复后保护；没有是 `None`。
 pub fn hold(meta: &Meta) -> Result<Option<RecoveryHold>, DataError> {
     Ok(meta
         .get_param(HOLD_KEY)?
@@ -336,7 +336,7 @@ pub(crate) fn on_hold(c: &rusqlite::Connection) -> Result<bool, DataError> {
     )?)
 }
 
-/// 恢复保护期间返回错误，说明为什么不能做。
+/// 恢复后保护期间返回错误，说明为什么不能做。
 pub fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
     match hold(meta)? {
         Some(_) => Err(DataError::NotNow(HELD.into())),
@@ -386,17 +386,17 @@ fn clear(meta: &Meta) -> Result<(), DataError> {
 
 /// 用户决定不等没查到的存储位置：解除保护。恢复之后还没有做完过检查时拒绝。返回解除前的保护。
 pub fn release(meta: &Meta) -> Result<RecoveryHold, DataError> {
-    let h = hold(meta)?.ok_or_else(|| DataError::NotNow("现在没有恢复保护，不用解除".into()))?;
+    let h = hold(meta)?.ok_or_else(|| DataError::NotNow("现在没有恢复后保护，不用解除".into()))?;
     if h.checked.is_none() {
         return Err(DataError::NotNow(
-            "恢复之后还没有做完过一次完整性检查，不能解除恢复保护：先检查（maintain check，或等 serve 做完）".into(),
+            "恢复之后还没有做完过一次完整性检查，不能解除恢复后保护：先检查（maintain check，或等 serve 做完）".into(),
         ));
     }
     clear(meta)?;
     Ok(h)
 }
 
-/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：开始恢复保护，快照的
+/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：开始恢复后保护，快照的
 /// 序号至少从 `seq` 往下排。
 pub(crate) fn prepare(
     tmp: &Path,
@@ -429,7 +429,7 @@ fn inode_floor(seq: i64, now_ms: u64) -> i64 {
 }
 
 /// 留下要删的文件的登记（恢复出的可能指着后来又成了最后一份好副本的文件：查过之前不删，删之前也会先看
-/// 代替它的那份在不在），记下恢复保护，清掉全部核对时间：它们说的是快照或备份那时候，之后文件可能没了、搬走了，删别的
+/// 代替它的那份在不在），记下恢复后保护，清掉全部核对时间：它们说的是快照或备份那时候，之后文件可能没了、搬走了，删别的
 /// 副本之前不能凭它们算确认过；恢复之后的检查要跳过已经核对过的，也只能凭恢复之后记下的。
 pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Result<(), DataError> {
     let hold = RecoveryHold {

@@ -30,7 +30,7 @@ export const overviewBusy: OverviewData = {
     {
       level: 'bad',
       title: '外置盘 WD-8T 离线 3 天',
-      detail: '接回来之后，连着约 10 秒都能访问就自动恢复使用。原因：读取超时：/mnt/wd8t：没有那个设备。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。',
+      detail: '接回来之后，连着约 10 秒都能访问就自动上线。原因：读取超时：/mnt/wd8t：没有那个设备。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。',
       action: { label: '去上线', page: 'locations', locationId: wd8t.id },
     },
     { level: 'warn', title: '网盘登录已过期', detail: '需要重新授权后才能继续同步；已有副本记为暂不可用。', action: { label: '重新登录', page: 'locations' } },
@@ -41,8 +41,8 @@ export const overviewBusy: OverviewData = {
       action: { label: '调整', page: 'locations' },
     },
     { level: 'warn', title: '“内置 SSD”快满了，有 9.2 GiB 腾不出来', detail: '那里有 1,240 份副本可以删，但要先等 外置盘 WD-8T 上线，确认别的副本完好。接上它就会自动腾出来；也可以选不等。在那之前新文件写到别的存储位置，都放不下时写不进去。', action: { label: '查看', page: 'tasks' } },
-    { level: 'warn', title: 'Seagate 一次丢失了大量副本，已暂停对它的自动修复', detail: '它上面 1,204 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页照常修复。', action: { label: '查看', page: 'tasks' } },
-    { level: 'warn', title: '有设置点名了已经移除的存储位置', detail: '副本要求 归档（第 3 条 · 预期位置） 点名的已移除的存储位置 3d5a90c1：预期位置里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。', action: { label: '去修改', page: 'policy' } },
+    { level: 'warn', title: 'Seagate 一次丢失了大量副本，已暂停对它的自动修复', detail: '它上面 1,204 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页继续修复。', action: { label: '查看', page: 'tasks' } },
+    { level: 'warn', title: '有设置点名了已经移除的存储位置', detail: '副本要求 归档（第 3 条 · 持久副本要求） 点名的已移除的存储位置 3d5a90c1：持久副本要求里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。', action: { label: '去修改', page: 'policy' } },
     { level: 'warn', title: '完整性检查发现 3 份副本损坏，已自动隔离', detail: '它们的 object 另有好副本，调和器在补齐。其中 1 份要先删除被隔离的副本，才能在原来的存储位置补一份，在那之前这个文件副本不足。', action: { label: '去处理', page: 'tasks' } },
   ],
   locations: mixed.slice(0, 5),
@@ -50,29 +50,29 @@ export const overviewBusy: OverviewData = {
     { label: '调和', value: '复制中 · 剩 263 个 object 1.8 GiB' },
     { label: '整理', value: '刷出之后顺带做' },
     { label: '回收', value: '空闲 · 下次约 1 分钟后，2,938 份旧数据等待删除' },
-    { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份接入不上' },
+    { label: '上次检查', value: '2 天前 · 3 份副本损坏（已隔离）· 232,158 份读不到' },
   ],
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, backup: { last: NOW - 6 * 24 * 3600_000 }, snapshot: { every: 6 * 3600_000, lastOk: NOW - 2 * 24 * 3600_000 }, integrity: '通过' },
   access: { web: '127.0.0.1:8080，本机，无登录', webdav: '/dav/', mountCount: 2, mountHost: 'nas-home', boost: false },
 }
 
-/** 离线的盘接回来了，过一会儿自动恢复。 */
+/** 离线的盘接回来了，过一会儿自动上线。 */
 export const overviewReachable: OverviewData = {
   ...overviewBusy,
   attention: overviewBusy.attention.map((a) =>
     a.action.locationId === wd8t.id
-      ? { ...a, title: '外置盘 WD-8T 又能访问了，约 8 秒后自动恢复', detail: '不用做什么；不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
+      ? { ...a, title: '外置盘 WD-8T 又能访问了，约 8 秒后自动上线', detail: '不用做什么；不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
       : a,
   ),
   locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, autoBack: { waitMs: 10_000, inMs: 8000 } } : l)),
 }
 
-/** 又能访问了，但自动恢复没有成功：说原因和什么时候再试。 */
+/** 又能访问了，但自动上线失败：说原因和什么时候再试。 */
 export const overviewBackFailed: OverviewData = {
   ...overviewBusy,
   attention: overviewBusy.attention.map((a) =>
     a.action.locationId === wd8t.id
-      ? { ...a, title: '外置盘 WD-8T 又能访问了，但自动恢复没有成功', detail: '原因：存储位置是只读的。约 35 秒后再试；修好之后不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
+      ? { ...a, title: '外置盘 WD-8T 又能访问了，但自动上线失败', detail: '原因：存储位置是只读的。约 35 秒后再试；修好之后不想等就点“上线”。其上有 4.2 GiB 的数据没有别处的副本，相关的 612 个文件现在读不了，名字和属性仍可浏览。' }
       : a,
   ),
   locations: overviewBusy.locations.map((l) => (l.id === wd8t.id ? { ...l, reachable: true, notAttached: 'failed', autoBack: { waitMs: 40_000, inMs: 35_000, failed: '存储位置是只读的' }, lastError: '存储位置是只读的' } : l)),
@@ -110,14 +110,14 @@ export const overviewFresh: OverviewData = {
     {
       text: '每个文件存两份',
       done: false,
-      detail: '再加一块盘，然后在“放置策略 → 文件系统级设置”里设置预期位置，给它新建一个要 2 份的副本要求：两块盘各存一份，坏一块不丢数据。',
+      detail: '再加一块盘，然后在“放置策略 → 默认策略”里设置持久副本要求，给它新建一个要 2 份的副本要求：两块盘各存一份，坏一块不丢数据。',
       actions: [{ label: '添加存储位置', page: 'locations' }, { label: '去放置策略', page: 'policy' }],
     },
   ],
   onlineLocationCount: 1,
   locationCount: 1,
   locationsNote: '全部在线',
-  attention: [{ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本，这块盘坏了数据就没了。再添加一块盘，并在放置策略里把预期位置设成两份，文件才会有两份副本。', action: { label: '添加', page: 'locations' } }],
+  attention: [{ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本，这块盘坏了数据就没了。再添加一块盘，并在放置策略里把持久副本要求设成两份，文件才会有两份副本。', action: { label: '添加', page: 'locations' } }],
   locations: [firstDisk],
   ...space([firstDisk]),
   cacheOnlyBytes: 0,

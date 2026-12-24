@@ -64,7 +64,7 @@ fn a_file_on_a_location_not_yet_enabled_is_not_taken() {
     let r = m.layer.check().unwrap();
     assert!(r.refound.is_empty());
     assert_eq!(r.lost, vec![object]);
-    // 恢复保护期间不说丢失，也不结束保护：那里没有找过。
+    // 恢复后保护期间不说丢失，也不结束保护：那里没有找过。
     m.meta
         .put_param("recovery_hold", Some("1 snapshot -"))
         .unwrap();
@@ -189,7 +189,7 @@ fn a_surplus_copy_waiting_for_reclaim_is_taken_back_when_it_is_the_last_one() {
 }
 
 /// 只在“可以靠它移除别处副本”的存储位置上找：在线、没有下线、现在读得到自己的身份标记。别的算没
-/// 找过，恢复保护不解除。
+/// 找过，恢复后保护不解除。
 #[test]
 fn a_location_that_cannot_be_relied_on_is_not_searched() {
     use crate::placement::{DesiredState, ObservedState};
@@ -227,7 +227,7 @@ fn a_location_that_cannot_be_relied_on_is_not_searched() {
     }
 }
 
-/// 找到一半才上线的存储位置，前面的 object 没有在它上面找过：不判为丢失，恢复保护不解除。
+/// 找到一半才上线的存储位置，前面的 object 没有在它上面找过：不判为丢失，恢复后保护不解除。
 #[test]
 fn a_location_brought_online_halfway_through_the_check_still_counts_as_not_searched() {
     let m = Multi::new(2, copies(1));

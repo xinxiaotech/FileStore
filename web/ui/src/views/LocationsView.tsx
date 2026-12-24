@@ -50,7 +50,7 @@ export interface LocationsViewProps {
   onOpenRequirement: (name: string) => void
   /** 到放置策略页，改掉点名它的设置。 */
   onOpenPolicy: () => void
-  /** 宽限期（毫秒），和是不是在恢复保护期间（不删除任何文件）。 */
+  /** 宽限期（毫秒），和是不是在恢复后保护期间（不删除任何文件）。 */
   graceMs: number
   held?: boolean
   /** 不等宽限期，现在就删这个存储位置上等着删除的旧数据（对话框由调用方弹出）。 */
@@ -199,11 +199,11 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
                 </>
               )}
             </dd>
-            <dt>意外离线后自动恢复</dt>
+            <dt>离线后自动上线</dt>
             <dd>
               {l.autoOnline == null ? <Pending state="未实现" /> : (
                 <>
-                  <span className="row">{l.autoOnline ? '开' : '关'}<button type="button" className="btn small" aria-label={`${l.autoOnline ? '关掉' : '打开'}“${l.name}”的自动恢复`} onClick={() => onAction('toggle-auto-online', l)}>{l.autoOnline ? '关掉' : '打开'}</button></span>
+                  <span className="row">{l.autoOnline ? '开' : '关'}<button type="button" className="btn small" aria-label={`${l.autoOnline ? '关掉' : '打开'}“${l.name}”的自动上线`} onClick={() => onAction('toggle-auto-online', l)}>{l.autoOnline ? '关掉' : '打开'}</button></span>
                   <span className="muted" style={{ display: 'block', marginTop: 4 }}>{autoOnlineText(l.autoOnline)}</span>
                 </>
               )}
@@ -248,7 +248,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             <div>
               <div className="label">备用副本（凑不够保底份数时临时放在这里）</div>
               <Chip kind="info">{`${l.fallbackReplicaCount.toLocaleString()} 份 · ${size(l.fallbackReplicaBytes ?? 0)}`}</Chip>
-              <div className="muted" style={{ marginTop: 6 }}>预期位置补上之后，这些副本由淘汰去掉；文件详情里写着各自为什么放在这里。</div>
+              <div className="muted" style={{ marginTop: 6 }}>持久副本补齐之后，这些副本由淘汰去掉；文件详情里写着各自为什么放在这里。</div>
             </div>
           )}
           <BenchmarkSection l={l} now={now} onAction={onAction} />

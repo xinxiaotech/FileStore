@@ -12,7 +12,7 @@ export interface MatchedRequirement {
 }
 
 export type ReserveLayer = 'location' | 'global' | 'builtin'
-export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '沿用文件系统级设置', builtin: '内置默认' }
+export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '和整个文件系统一样', builtin: '内置默认' }
 
 /** 定期检查的一层设置：周期（毫秒），或 'off'（不定期检查）。 */
 export type CheckEvery = number | 'off'
@@ -65,20 +65,20 @@ export interface LocationInfo {
   /** 排空中：保底份数还要靠它们、别处放不下而留在这里的副本（受保护的缓存副本），排空等着它们。不在排空时不给。 */
   drainProtected?: { count: number; bytes: number }
   /**
-   * 排空中：预期位置放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。
+   * 排空中：别处放不下（符合条件的存储位置不够、离线、写满或触到保留空间）而留在这里的副本，排空等着它们。不在排空时不给。
    * namedCount 是其中因为设置点名了这里、又没有别的存储位置可选才放不下的份数，namedBy 是那些设置：不改它们就搬不走。
    */
   drainUnplaced?: { count: number; bytes: number; namedCount?: number; namedBy?: string[] }
   /** 排空中：别处的份数够了、但有的在读不到的存储位置（at，名字）上，因此先留在这里的副本，排空等它们上线。不在排空时不给。 */
   drainUnreachable?: { count: number; bytes: number; at: string[] }
-  /** 意外离线（或者没有接入成功）之后又能访问了（系统读到了它自己的身份标记），等着自动恢复或者用户上线。不给等于不知道。 */
+  /** 意外离线（或者没有接入成功）之后又能访问了（系统读到了它自己的身份标记），等着自动上线或者用户上线。不给等于不知道。 */
   reachable?: boolean
-  /** 意外离线后自动恢复的开关；后端还没有时不给。 */
+  /** 离线后自动上线的开关；后端还没有时不给。 */
   autoOnline?: boolean
   /**
-   * 现在离线、会自动恢复：又能访问之后要连着多久都能访问（毫秒），和又能访问了的大约还有多久恢复（还访问不到时为 null）。
-   * failed 是这次离线之后已经试过、上一次没有成功的原因；stuck 是正在自动上线、过了好一会儿还没有回应。
-   * 要用户上线的（自己下线的、没有试过接入的、关了自动恢复的）和在线的不给。
+   * 现在离线、会自动上线：又能访问之后要连着多久都能访问（毫秒），和又能访问了的大约还有多久恢复（还访问不到时为 null）。
+   * failed 是这次离线之后已经试过、上一次失败的原因；stuck 是正在自动上线、过了好一会儿还没有回应。
+   * 要用户上线的（自己下线的、没有试过接入的、关了自动上线的）和在线的不给。
    */
   autoBack?: { waitMs: number; inMs: number | null; failed?: string; stuck?: boolean }
   /**
@@ -99,16 +99,16 @@ export interface LocationInfo {
   sameDisk?: string[]
   /** 保留空间的生效值（字节）；剩余空间不高于它就不再放入新数据（触到保留空间）。生效值是 0（不保留，或只按比例而总空间不知道）时为 null。 */
   reserve: number | null
-  /** 生效值来自哪一层：这个存储位置自己的设置、文件系统级设置，还是内置默认。保留空间后端还没有时不给。 */
+  /** 生效值来自哪一层：这个存储位置自己的设置、整个文件系统的设置，还是内置默认。保留空间后端还没有时不给。 */
   reserveFrom?: ReserveLayer
-  /** 这个存储位置自己的设置；没有设置（沿用文件系统级设置）时为 null。 */
+  /** 这个存储位置自己的设置；没有设置（和整个文件系统一样）时为 null。 */
   reserveSetting: Reserve | null
   /** 生效的设置里有比例，总空间却不知道（例如离线），比例这部分暂按 0 算；不给等于没有这种情况。 */
   reserveShareUnknown?: boolean
-  /** 定期检查生效的周期，和来自哪一层（这个存储位置自己的设置、文件系统级设置、内置默认）；后端还没有时不给。 */
+  /** 定期检查生效的周期，和来自哪一层（这个存储位置自己的设置、整个文件系统的设置、内置默认）；后端还没有时不给。 */
   checkEvery?: CheckEvery
   checkEveryFrom?: ReserveLayer
-  /** 这个存储位置自己的定期检查周期；没有设置（跟随文件系统级设置）时为 null。 */
+  /** 这个存储位置自己的定期检查周期；没有设置（和整个文件系统一样）时为 null。 */
   checkEverySetting?: CheckEvery | null
   /** 按生效的周期现在到期的副本：份数和大小（下一轮要读这么多，离线时等它上线）。不定期检查的、读不出来的为 null；后端还没有时不给。 */
   checkDue?: { count: number; bytes: number } | null
@@ -166,7 +166,7 @@ export type LocationAction =
   | 'edit-tags'
   | 'set-reserve'
   | 'set-check-every'
-  /** 打开或关掉意外离线后自动恢复（现在是开就关，是关就开）。 */
+  /** 打开或关掉离线后自动上线（现在是开就关，是关就开）。 */
   | 'toggle-auto-online'
   /** 启用或停用加密（现在加密就停用）。 */
   | 'toggle-encryption'
@@ -205,19 +205,19 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'edit-tags': '编辑标签',
   'set-reserve': '设置保留空间',
   'set-check-every': '设置定期检查',
-  'toggle-auto-online': '打开或关掉自动恢复',
+  'toggle-auto-online': '打开或关掉自动上线',
   'toggle-encryption': '启用或停用加密',
   'benchmark': '测速',
   'cancel-benchmark': '取消测速',
 }
 
-/** 意外离线后自动恢复：打开和关掉各是什么意思，设置的地方要说明。 */
+/** 离线后自动上线：打开和关掉各是什么意思，设置的地方要说明。 */
 export const autoOnlineText = (on: boolean): string =>
   on
-    ? '不是你下线的，离线之后又能访问、确认还是原来那块盘，过一会儿就自动恢复使用；时好时坏的会多等一会儿。你自己下线的总是等你上线。'
+    ? '不是你下线的，离线之后又能访问、确认还是原来那块盘，过一会儿就自动上线；时好时坏的会多等一会儿。你自己下线的总是等你上线。'
     : '离线之后即使又能访问了，也等你点“上线”。'
 
-/** 又能访问了、会自动恢复时，大约还有多久：“约 8 秒后”“马上”；别的情况返回 null。 */
+/** 又能访问了、会自动上线时，大约还有多久：“约 8 秒后”“马上”；别的情况返回 null。 */
 export function autoBackSoon(l: LocationInfo): string | null {
   const ms = l.autoBack?.inMs
   return ms == null ? null : ms <= 0 ? '马上' : `约 ${shortSpan(ms)}后`
@@ -297,19 +297,19 @@ function unreachableReason(l: LocationInfo): string | null {
       if (l.reachable) {
         const back = `${l.notAttached ? '' : '意外离线过，'}现在又能访问了（读到了它自己的身份标记），`
         const soon = autoBackSoon(l)
-        if (soon && l.autoBack?.failed) return `${back}但上次自动恢复没有成功：${l.autoBack.failed}。${soon}再试；修好之后不想等就点“上线”，${check}`
-        return soon ? `${back}${soon}自动恢复使用。不想等就点“上线”；${check}` : `${back}但系统不会自动恢复。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。`
+        if (soon && l.autoBack?.failed) return `${back}但上次自动上线失败：${l.autoBack.failed}。${soon}再试；修好之后不想等就点“上线”，${check}`
+        return soon ? `${back}${soon}自动上线。不想等就点“上线”；${check}` : `${back}但系统不会自动上线。点“上线”恢复使用；上线时会再确认接上的是原来那块盘。`
       }
       if (l.notAttached === 'never-tried') return `现在没有接入它，也没有出错：改期望状态不会接入它。点“上线”开始使用；${check}`
       if (l.autoBack?.failed) {
-        return `${l.notAttached ? '没有接入' : '意外离线了'}，上次自动恢复没有成功：${l.autoBack.failed}。能访问之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就再试；修好之后不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
+        return `${l.notAttached ? '没有接入' : '意外离线了'}，上次自动上线失败：${l.autoBack.failed}。能访问之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就再试；修好之后不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
       }
       if (l.autoBack) {
-        const how = `接回原来那块盘之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动恢复使用；不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
+        const how = `接回原来那块盘之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动上线；不想等就点“上线”。盘坏了、接不回来时，用“强制移除…”。`
         return l.notAttached ? `没有接入成功（原因见“最近错误”）。${how}` : `意外离线了（例如被拔出、断电或网络断开）。${how}`
       }
       if (l.notAttached === 'failed') return `没有接入成功（原因见“最近错误”），系统不会自动再试。接回或修好之后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
-      return `意外离线了（例如被拔出、断电或网络断开），系统不会自动恢复。接回后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
+      return `意外离线了（例如被拔出、断电或网络断开），系统不会自动上线。接回后点“上线”；${check}盘坏了、接不回来时，用“强制移除…”。`
     case 'needs-action':
       return `${l.lastError ?? '需要你处理'}，处理后才能访问。`
     default:
@@ -320,7 +320,7 @@ function unreachableReason(l: LocationInfo): string | null {
 /** 离线的存储位置排空做不完的说明：排空的对话框和进度里都要说；它不离线、或者排空完了时返回 null。 */
 export function drainOfflineText(l: LocationInfo): string | null {
   if (l.observed !== 'offline' || l.objectCount === 0) return null
-  const how = l.autoBack ? '要等它恢复使用（接回后会自动恢复，也可以点“上线”），排空才能完成。恢复之后' : '要先点“上线”，排空才能完成。上线之后'
+  const how = l.autoBack ? '要等它恢复使用（接回后会自动上线，也可以点“上线”），排空才能完成。恢复之后' : '要先点“上线”，排空才能完成。上线之后'
   return `它现在离线，只有这里有的数据读不出来，搬不走：${how}仍是排空，接着搬。`
 }
 
@@ -333,7 +333,7 @@ export const namedByRequirement = (l: LocationInfo): boolean => l.namedBy?.some(
 /** 这里的副本搬不走、是因为设置点名了它。 */
 export const drainStuckByNaming = (l: LocationInfo): boolean => l.desired === 'drained' && (l.drainUnplaced?.namedCount ?? 0) > 0
 
-/** 排空中有副本因为预期位置放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
+/** 排空中有副本因为别处放不下留在这里时，说明为什么、怎样让排空接着进行；没有时返回 null。 */
 export function drainUnplacedText(l: LocationInfo): string | null {
   if (l.desired !== 'drained' || !l.drainUnplaced?.count) return null
   const n = `${l.drainUnplaced.count.toLocaleString()} 份副本（${size(l.drainUnplaced.bytes)}）`
@@ -377,7 +377,7 @@ export function actionsOf(l: LocationInfo): LocationAction[] {
   if (l.desired === 'pending') return ['enable', 'remove']
   if (drainDone(l)) return ['remove', 'cancel-drain']
   if (l.observed === 'needs-action') out.push('resolve')
-  // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都可以上线，会自动恢复的也不必等。
+  // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都可以上线，会自动上线的也不必等。
   if (l.desired === 'offline' || l.observed === 'offline') out.push('online')
   if (l.desired === 'enabled') out.push('read-only')
   if (l.desired === 'read-only') out.push('read-write')

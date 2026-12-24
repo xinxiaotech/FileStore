@@ -733,7 +733,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/location/reserve" => {
             need_post(req)?;
-            // inherit=1：去掉这个存储位置自己的设置，沿用文件系统级的。
+            // inherit=1：去掉这个存储位置自己的设置，用整个文件系统的。
             let setting = if flag(req, "inherit")? {
                 None
             } else {
@@ -745,7 +745,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/fs/reserve" => {
             if req.method == "POST" {
-                // builtin=1：去掉文件系统级的设置，用内置默认。
+                // builtin=1：去掉整个文件系统的设置，用内置默认。
                 let setting = if flag(req, "builtin")? {
                     None
                 } else {
@@ -798,7 +798,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/waiting/delete" => confirm_api::delete_waiting(svc, req),
         "/api/periodic-check" => periodic_api::periodic(svc, req),
         "/api/location/check-every" => periodic_api::location(svc, req),
-        // 意外离线后自动恢复：`state` 是 on 或 off，要明说。
+        // 离线后自动上线：`state` 是 on 或 off，要明说。
         "/api/location/auto-online" => {
             need_post(req)?;
             let on = match param(req, "state")? {
@@ -1154,7 +1154,7 @@ fn status(svc: &Services) -> Response {
                 "master_key_problem",
                 json::opt_string(key_problem.as_deref()),
             ),
-            // 元数据库恢复之后的恢复保护；没有是 null。
+            // 元数据库恢复之后的恢复后保护；没有是 null。
             (
                 "recovery_hold",
                 repair_api::hold_json(svc).unwrap_or_else(|_| "null".into()),
@@ -1211,7 +1211,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             .get(&r.id)
             .cloned()
             .unwrap_or_default();
-        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（预期位置放不下的、等
+        // 排空中的：这次排空用不用备用存储位置，和挡着排空完成的副本（别处放不下的、等
         // 别的存储位置上线的、受保护的缓存副本）。
         let draining = r.desired == DesiredState::Drained;
         // 刚开始排空、还没有重新数完的是 null。
@@ -1321,7 +1321,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 },
             ),
             // 定期检查：生效的周期（毫秒，0 是不定期检查）、来自哪一层、存储位置自己的设置
-            // （没有是 null，跟随文件系统级的）。
+            // （没有是 null，用整个文件系统的）。
             ("check_every", check_every.api_ms().to_string()),
             ("check_every_from", json::string(check_from.name())),
             (
@@ -1343,8 +1343,8 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 "reachable",
                 waiting.is_some_and(|w| w.reachable).to_string(),
             ),
-            // 意外离线后自动恢复的开关；现在离线、会自动恢复的，还有又能访问之后要连着多久都能访问
-            // （毫秒），和又能访问了的大约还有多久恢复。不会自动恢复的是 null。
+            // 离线后自动上线的开关；现在离线、会自动上线的，还有又能访问之后要连着多久都能访问
+            // （毫秒），和又能访问了的大约还有多久恢复。不会自动上线的是 null。
             ("auto_online", r.auto_online.to_string()),
             (
                 "auto_back_wait",
@@ -1354,7 +1354,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 "auto_back_in",
                 json::opt_u64(auto.and_then(|a| a.back_in).map(|d| d.as_millis() as u64)),
             ),
-            // 这次离线之后试过、上一次没有成功的原因；和正在接入、过了好一会儿还没有回应。
+            // 这次离线之后试过、上一次失败的原因；和正在接入、过了好一会儿还没有回应。
             (
                 "auto_back_failed",
                 json::opt_string(auto.and_then(|a| a.failed.as_deref())),

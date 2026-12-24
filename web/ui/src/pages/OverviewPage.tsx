@@ -36,7 +36,7 @@ export function OverviewPage() {
   if (locations.length === 0) {
     attention.push({ level: 'info', title: '还没有存储位置', detail: '添加一块盘或一个目录后，文件才有地方存放。', action: { label: '添加', page: 'locations' } })
   } else if (locations.length === 1) {
-    attention.push({ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本，这块盘坏了数据就没了。再添加一块盘，并在放置策略里把预期位置设成两份，文件才会有两份副本。', action: { label: '添加', page: 'locations' } })
+    attention.push({ level: 'info', title: '只有一个存储位置', detail: '现在每个文件只有一份副本，这块盘坏了数据就没了。再添加一块盘，并在放置策略里把持久副本要求设成两份，文件才会有两份副本。', action: { label: '添加', page: 'locations' } })
   }
 
   const steps: NonNullable<OverviewData['quickStart']> = [
@@ -47,7 +47,7 @@ export function OverviewPage() {
     {
       text: '每个文件存两份',
       done: locations.length >= 2 && (progress?.copies ?? 1) >= 2,
-      detail: '再加一块盘，然后在“放置策略 → 文件系统级设置”里设置预期位置，给它新建一个要 2 份的副本要求：两块盘各存一份，坏一块不丢数据。',
+      detail: '再加一块盘，然后在“放置策略 → 默认策略”里设置持久副本要求，给它新建一个要 2 份的副本要求：两块盘各存一份，坏一块不丢数据。',
       actions: [{ label: '添加存储位置', page: 'locations' }, { label: '去放置策略', page: 'policy' }],
     },
   ]

@@ -36,7 +36,7 @@ pub enum Kind {
     Reclaim,
     Evict,
     Check,
-    /// 照常修复一个暂停了自动修复的存储位置。要指定存储位置，不经 [`execute`] 执行。
+    /// 继续修复一个暂停了自动修复的存储位置。要指定存储位置，不经 [`execute`] 执行。
     ResumeRepair,
     /// 读到损坏之后的核对：常驻进程核对读取时读到损坏的副本的那些 object，按检查的规则修复。
     Recheck,
@@ -104,7 +104,7 @@ impl Kind {
             (Kind::Reclaim, _) => "回收",
             (Kind::Evict, _) => "淘汰缓存",
             (Kind::Check, _) => "完整性检查",
-            (Kind::ResumeRepair, _) => "照常修复",
+            (Kind::ResumeRepair, _) => "继续修复",
             (Kind::Recheck, _) => "读到损坏之后的核对",
             (Kind::PeriodicCheck, _) => "定期检查",
             (Kind::Compact, _) => "整理",
@@ -138,7 +138,7 @@ impl Kind {
         !matches!(self, Kind::ApplyRules | Kind::DeleteWaiting)
     }
 
-    /// 同一组的任务不同时跑：检查、定期检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停
+    /// 同一组的任务不同时跑：检查、定期检查、继续修复和读到损坏之后的核对都会隔离副本、改暂停
     /// 的状态，算一组。
     fn group(self) -> u8 {
         match self {
@@ -190,7 +190,7 @@ pub struct Task {
     pub id: u64,
     pub kind: Kind,
     pub origin: Origin,
-    /// 同种任务里它针对什么（照常修复、不等了直接删的存储位置名）；没有是 `None`。
+    /// 同种任务里它针对什么（继续修复、不等了直接删的存储位置名）；没有是 `None`。
     pub target: Option<String>,
     /// 开始的时间（毫秒）。
     pub started_at_ms: u64,
@@ -550,7 +550,7 @@ impl Report {
             Report::Benchmark(r) => r.message(),
             Report::Rewrite(r) => format!("{cancelled}{}", r.message()),
             Report::Reconcile(r) => format!(
-                "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                "{cancelled}调和：检查 {}，复制 {}，移除 {}，未达成 {}，出错 {}{}",
                 r.checked,
                 r.copied,
                 r.removed,
@@ -562,7 +562,7 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}{}",
+                "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}{}",
                 r.checked,
                 r.earlier_note(),
                 r.missing.len(),
@@ -579,7 +579,7 @@ impl Report {
                 paused_note(r)
             ),
             Report::Recheck(r) => format!(
-                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
+                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -590,7 +590,7 @@ impl Report {
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
-                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
+                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
@@ -616,7 +616,7 @@ impl Report {
                 compressed_note(r)
             ),
             Report::ResumeRepair(r) => format!(
-                "{cancelled}照常修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
+                "{cancelled}继续修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，读不到 {}",
                 r.checked, r.quarantined_count, r.fine, r.unrepairable, r.unreachable
             ),
         }
@@ -681,9 +681,12 @@ fn lost_note(r: &CheckReport) -> String {
         );
     }
     match &r.hold {
-        Some(HoldOutcome::Released) => out += "；恢复之后的检查查过了全部存储位置，恢复保护解除",
+        Some(HoldOutcome::Released) => out += "；恢复之后的检查查过了全部存储位置，恢复后保护解除",
         Some(HoldOutcome::Waiting(names)) => {
-            out += &format!("；这些存储位置没有查全：{}，恢复保护还在", names.join("、"));
+            out += &format!(
+                "；这些存储位置没有查全：{}，恢复后保护还在",
+                names.join("、")
+            );
         }
         None => {}
     }
@@ -1165,7 +1168,7 @@ impl Tasks {
         self.start(events, kind, None, move |p| execute(&layer, kind, p))
     }
 
-    /// 照常修复一个存储位置：它没有暂停自动修复时拒绝。
+    /// 继续修复一个存储位置：它没有暂停自动修复时拒绝。
     pub fn start_resume_repair(
         &self,
         layer: &Arc<DataLayer>,
@@ -1529,7 +1532,7 @@ pub fn execute(
             Report::Rewrite(layer.rewrite_copies_with(&mut track)?)
         }
         Kind::ResumeRepair => {
-            return Err(DataError::Invalid("照常修复要指定存储位置".into()));
+            return Err(DataError::Invalid("继续修复要指定存储位置".into()));
         }
         Kind::DeleteWaiting => {
             return Err(DataError::Invalid(
@@ -1721,7 +1724,7 @@ mod tests {
             .unwrap()
             .end(&check(2, false));
         assert_eq!(*asked.lock().unwrap(), [Kind::Reconcile]);
-        // 照常修复隔离了副本的（取消之前隔离的也算）也要马上调和。
+        // 继续修复隔离了副本的（取消之前隔离的也算）也要马上调和。
         let resume = |quarantined_count, cancelled| {
             Ok(Report::ResumeRepair(ResumeReport {
                 checked: 3,
@@ -1763,7 +1766,7 @@ mod tests {
         let auto = tasks.begin(Kind::Check, Origin::Auto).unwrap();
         let a = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 1));
         assert!(a.queued && !a.merged);
-        // 一模一样的并进排着的那一次；针对别的存储位置的照常修复不合并。
+        // 一模一样的并进排着的那一次；针对别的存储位置的继续修复不合并。
         let b = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 2));
         assert_eq!(
             b,

@@ -67,12 +67,12 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
           <Stat label="存储位置在线" value={`${d.onlineLocationCount} / ${d.locationCount}`} chip={<Chip kind={d.onlineLocationCount < d.locationCount ? 'warn' : 'ok'}>{d.locationsNote}</Chip>} />
           <Stat label="可用空间" value={size(d.freeBytes)} chip={<span className="muted">{`共 ${size(d.totalBytes)}${d.freeMinusReserve ? '，已扣保留空间' : ''}${d.locations.some((l) => l.sameDisk?.length) ? '，已知在同一块盘上的只算一次' : ''}`}</span>} />
           <Stat
-            label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制到预期位置。复制完成后就不再算在这里。</InfoTip></>}
+            label={<>还没有持久副本的数据 <InfoTip label="什么是还没有持久副本的数据">已经存到盘上，但只在写缓存或备用存储位置里，还没复制成持久副本。复制完成后就不再算在这里。</InfoTip></>}
             value={d.cacheOnlyBytes == null ? '—' : size(d.cacheOnlyBytes)}
             chip={d.cacheOnlyBytes == null ? uncounted : <Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
           <Stat
-            label={<>副本不足的 object <InfoTip label="什么是副本不足的 object">持久副本还没有按预期位置放够的 object，按各文件自己的策略算。补不齐的，要改预期位置，或者添加、启用存储位置。</InfoTip></>}
+            label={<>副本不足的 object <InfoTip label="什么是副本不足的 object">持久副本还没有放够的 object，按各文件自己的策略算。补不齐的，要改持久副本要求，或者添加、启用存储位置。</InfoTip></>}
             value={d.shortObjectCount?.toLocaleString() ?? '—'}
             chip={d.shortObjectCount == null ? uncounted : <Chip kind={d.shortObjectCount ? 'warn' : 'ok'}>{shortText(d.shortObjectCount, d.unfillableObjectCount ?? 0)}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
@@ -126,7 +126,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 ['大小', size(d.metadata.size)],
                 ['快照', !snapshot ? '读不到' : <Chip kind={snapshot.lastOk == null && d.locationCount === 0 ? 'mute' : snapshotLevel(snapshot, now)} key="s">{snapshot.lastOk == null ? '还没有' : `${span(Math.max(0, now - snapshot.lastOk))}前`}</Chip>],
                 ['另外备份', !d.metadata.backup ? todo : lastBackup == null ? <Chip kind={covered || d.locationCount === 0 ? 'mute' : 'bad'} key="b">{covered ? '没有' : '从未备份'}</Chip> : <Chip kind={backupKind} key="b">{`${span(now - lastBackup)}前`}</Chip>],
-                ['数据库自检', d.metadata.integrity ?? todo],
+                ['检查元数据库', d.metadata.integrity ?? todo],
               ]}
             />
           </Card>

@@ -62,7 +62,7 @@ export interface Status {
   quarantinedCount: number
   /** 暂停了自动修复的存储位置。 */
   repairPaused: RepairPauseInfo[]
-  /** 点名了已经移除的存储位置的设置，每个这样的存储位置一句，例如“副本要求 归档（第 3 条 · 预期位置） 点名的已移除的存储位置 3d5a90c1”。 */
+  /** 点名了已经移除的存储位置的设置，每个这样的存储位置一句，例如“副本要求 归档（第 3 条 · 持久副本要求） 点名的已移除的存储位置 3d5a90c1”。 */
   namedRemoved: string[]
   /** 副本完好、却解不开的 object 数。 */
   undecodableObjectCount: number
@@ -70,13 +70,13 @@ export interface Status {
   masterKeyMissing: string | null
   /** 这台机器上存主密钥的文件读不出来的原因。 */
   masterKeyProblem: string | null
-  /** 恢复保护；没有是 null。 */
+  /** 恢复后保护；没有是 null。 */
   recoveryHold: RecoveryHold | null
 }
 
 export const getStatus = () => get<Status>('/api/status')
 
-/** 元数据库自检的结果写成一句话。 */
+/** 检查元数据库的结果写成一句话。 */
 export function dbCheckText(check: Status['dbCheck'], now: number): string {
   if (!check) return '这次启动以来还没有检查过'
   return check.ok ? `完好（${span(Math.max(0, now - check.at))}前检查）` : `有问题：${check.message}`
@@ -88,7 +88,7 @@ export function lastCheckText(c: LastCheckInfo | null, now: number): string {
   const bad = c.corrupt + c.missing
   const isolated = c.quarantinedCount > 0 ? `（已隔离 ${c.quarantinedCount.toLocaleString()} 份）` : ''
   const found = c.lostObjectCount > 0 ? `${c.lostObjectCount.toLocaleString()} 个 object 没有好副本` : bad > 0 ? `${bad.toLocaleString()} 份副本损坏或丢失${isolated}` : '全部通过'
-  return `${span(Math.max(0, now - c.at))}前 · ${found}${c.unreachable > 0 ? ` · ${c.unreachable.toLocaleString()} 份接入不上` : ''}`
+  return `${span(Math.max(0, now - c.at))}前 · ${found}${c.unreachable > 0 ? ` · ${c.unreachable.toLocaleString()} 份读不到` : ''}`
 }
 
 /** 还没有文件系统时，服务只提供创建页。 */

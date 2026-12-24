@@ -57,7 +57,7 @@ pub(super) fn assert_no_key_is_gone(w: &World, name: &str, what: &str) {
 
 pub(super) fn settle(w: &World) {
     encryption::upkeep(&w.r().layer);
-    // 恢复保护期间不重写。
+    // 恢复后保护期间不重写。
     let _ = w.r().layer.rewrite_copies_with(&mut |_, _| true);
     w.reclaim();
     let _ = snapshot::take(&w.r().layer, &mut |_, _| true);
@@ -173,7 +173,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
     let away = w.dir.path().join("away");
     for older in 0..STAGES.len() {
         for now in 0..STAGES.len() {
-            // 盘是旧的：不靠恢复保护，也就没有“先离线、解除”这一种。
+            // 盘是旧的：不靠恢复后保护，也就没有“先离线、解除”这一种。
             let disk_older = now < older;
             if !(disk_older && absent) {
                 let what = format!(

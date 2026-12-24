@@ -1,4 +1,4 @@
-//! 备用存储位置：预期位置和写缓存凑不够保底份数时，临时放副本的存储位置。
+//! 备用存储位置：持久副本要求和写缓存凑不够保底份数时，临时放副本的存储位置。
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use crate::placement::{
 use crate::storage::memory::Op;
 use crate::storage::{LocationId, ObjectId, StorageError};
 
-/// 预期位置：打了 `exp=y` 的存储位置里挑 `n` 份；保底 `min` 份（按存储位置计）。
+/// 持久副本要求：打了 `exp=y` 的存储位置里挑 `n` 份；保底 `min` 份（按存储位置计）。
 fn expected(n: usize, min: usize) -> Policy {
     let mut p = Policy::new(vec![ReplicaRequirementClause::n_of(
         n,
@@ -21,7 +21,7 @@ fn expected(n: usize, min: usize) -> Policy {
     p
 }
 
-/// `n` 个存储位置，`exp` 里的打上 `exp=y`（预期位置），`spare` 里的打上 `spare=y`
+/// `n` 个存储位置，`exp` 里的打上 `exp=y`（持久副本要求），`spare` 里的打上 `spare=y`
 /// 并设为备用存储位置。
 fn setup(n: usize, policy: Policy, exp: &[usize], spare: &[usize]) -> Multi {
     let m = Multi::new(n, policy);
@@ -71,7 +71,7 @@ fn reason(r: Result<(), DataError>) -> String {
 
 #[test]
 fn a_write_whose_expected_location_is_offline_puts_the_missing_copy_on_a_fallback_location() {
-    // 预期位置两份（0、1），保底 2 份，备用存储位置是 2。
+    // 持久副本要求两份（0、1），保底 2 份，备用存储位置是 2。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     // 都在线：用不着备用存储位置。
     let (_, r) = write(&m, b"abcdef");
@@ -102,7 +102,7 @@ fn a_write_whose_expected_location_is_offline_puts_the_missing_copy_on_a_fallbac
 
 #[test]
 fn a_failed_write_is_replaced_from_the_plan_before_a_fallback_location() {
-    // 预期位置在 0、1、2 里挑两份，保底 2 份；备用存储位置是 3。
+    // 持久副本要求在 0、1、2 里挑两份，保底 2 份；备用存储位置是 3。
     let m = setup(4, expected(2, 2), &[0, 1, 2], &[3]);
     // 0 写失败：换规划里的 2 补写，不用备用存储位置。
     m.controls[0].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
@@ -126,7 +126,7 @@ fn a_failed_write_is_replaced_from_the_plan_before_a_fallback_location() {
 
 #[test]
 fn when_the_durable_requirement_never_reaches_min_copies_every_write_uses_a_fallback_location() {
-    // 预期位置一份、保底 2 份：按配置就凑不够，每次写入都放一份到备用存储位置。
+    // 持久副本要求一份、保底 2 份：按配置就凑不够，每次写入都放一份到备用存储位置。
     let m = setup(3, expected(1, 2), &[0, 1], &[2]);
     for data in [b"abcdef", b"ghijkl"] {
         let (_, r) = write(&m, data);
@@ -140,7 +140,7 @@ fn when_the_durable_requirement_never_reaches_min_copies_every_write_uses_a_fall
 
 #[test]
 fn a_fallback_location_in_a_group_that_already_counts_is_not_used() {
-    // 保底 2 份按 disk 计（0、1 在 a 盘，2、3 在 b 盘）。预期位置是 0 一份；
+    // 保底 2 份按 disk 计（0、1 在 a 盘，2、3 在 b 盘）。持久副本要求是 0 一份；
     // 1 和 2 都是备用存储位置，1 和 0 在同一块盘上，算不上第二份。
     let mut p = expected(1, 2);
     p.min_copies = MinCopies::of(2).counted_by("disk");
@@ -247,12 +247,12 @@ fn only_object(m: &Multi) -> ObjectId {
 
 #[test]
 fn reconcile_puts_a_lost_copy_on_a_fallback_location_and_eviction_takes_it_back_off() {
-    // 预期位置两份（0、1），保底 2 份，备用存储位置是 2。
+    // 持久副本要求两份（0、1），保底 2 份，备用存储位置是 2。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
     r.unwrap();
     let object = only_object(&m);
-    // 1 上那份丢了、被隔离：那里删掉它之前放不了新的，预期位置一时补不上。
+    // 1 上那份丢了、被隔离：那里删掉它之前放不了新的，持久副本一时补不齐。
     m.controls[1].remove_directly(object);
     m.quarantine(object, lid(1), QuarantineReason::Missing);
     let r = m.layer.reconcile().unwrap();
@@ -306,7 +306,7 @@ fn copies_written_to_a_fallback_location_move_back_when_the_expected_location_re
 
 #[test]
 fn a_fallback_replica_that_min_copies_always_needs_stays_and_is_not_renewed_by_reads() {
-    // 预期位置一份、保底 2 份：备用副本一直要留着。备用存储位置同时也是读缓存的存储位置。
+    // 持久副本要求一份、保底 2 份：备用副本一直要留着。备用存储位置同时也是读缓存的存储位置。
     let mut p = expected(1, 2);
     p.read_cache = Some(CacheRequirement {
         clauses: vec![ReplicaRequirementClause::n_of(1, spare_selector())],
@@ -343,7 +343,7 @@ fn a_fallback_replica_the_plan_picks_becomes_durable() {
     m.set_offline(1, true);
     let (_, r) = write(&m, b"abcdef");
     r.unwrap();
-    // 备用存储位置也进了预期位置：调和直接把那份转成持久副本，标记去掉。
+    // 备用存储位置也进了持久副本要求：调和直接把那份转成持久副本，标记去掉。
     m.edit_location(2, |l| {
         l.tags.insert("exp".into(), "y".into());
     });
@@ -355,7 +355,7 @@ fn a_fallback_replica_the_plan_picks_becomes_durable() {
 
 #[test]
 fn draining_moves_copies_that_min_copies_needs_to_a_fallback_location() {
-    // 0、1 上各一份。之后预期位置一份、保底 2 份，排空 0：预期位置放不下第二份，
+    // 0、1 上各一份。之后持久副本要求一份、保底 2 份，排空 0：第二份持久副本放不下，
     // 备用存储位置 2 接下它，排空能完成。
     let m = setup(3, expected(2, 1), &[0, 1], &[]);
     let (id, r) = write(&m, b"abcdef");
@@ -395,7 +395,7 @@ fn draining_moves_copies_that_min_copies_needs_to_a_fallback_location() {
 
 #[test]
 fn a_draining_replica_goes_to_a_fallback_location_even_while_the_durable_requirement_is_short() {
-    // 预期位置要两份，排空 0 之后只剩 1 一个符合条件的存储位置：条目凑不满，但保底份数要的
+    // 持久副本要求要两份，排空 0 之后只剩 1 一个符合条件的存储位置：条目凑不满，但保底份数要的
     // 那份照样搬到备用存储位置 2，排空能完成。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
@@ -512,7 +512,7 @@ fn the_placement_status_lists_fallback_replicas_and_says_why() {
             .any(|r| r.fallback && r.location == lid(2))
     );
 
-    // 预期位置补上、还没淘汰：等下一次淘汰。
+    // 持久副本补齐、还没淘汰：等下一次淘汰。
     m.set_offline(1, false);
     m.layer.reconcile().unwrap();
     let s = m.layer.placement_status(id).unwrap();
@@ -532,7 +532,7 @@ fn the_placement_status_lists_fallback_replicas_and_says_why() {
 
 #[test]
 fn an_unexpired_cache_replica_on_a_drained_location_does_not_make_the_fallback_copy_repeat() {
-    // 预期位置一份（0），读缓存在 1（rc=y），备用存储位置是 2。排空 1 时那里的缓存副本
+    // 持久副本要求一份（0），读缓存在 1（rc=y），备用存储位置是 2。排空 1 时那里的缓存副本
     // 还没到期：它不等有效期就被淘汰，备用副本只复制一次，读取也不让它留下来。
     let mut p = expected(1, 1);
     let rc = CacheRequirement {
@@ -573,7 +573,7 @@ fn an_unexpired_cache_replica_on_a_drained_location_does_not_make_the_fallback_c
 
 #[test]
 fn the_fallback_reason_names_only_locations_that_keep_this_object_short() {
-    // 预期位置在 0、1、3 里挑两份，保底 2 份；备用存储位置是 2。3 排空中，1 离线：
+    // 持久副本要求在 0、1、3 里挑两份，保底 2 份；备用存储位置是 2。3 排空中，1 离线：
     // 原因里只有 1，排空中的 3 本来就不在规划里。
     let m = setup(4, expected(2, 2), &[0, 1, 3], &[2]);
     m.edit_location(3, |l| l.desired = DesiredState::Drained);
@@ -596,7 +596,7 @@ fn the_fallback_reason_names_only_locations_that_keep_this_object_short() {
 
 #[test]
 fn a_failed_planned_copy_uses_a_fallback_location_only_when_min_copies_is_short() {
-    // 预期位置在 0、1、3 里挑两份，保底 2 份；备用存储位置是 2。
+    // 持久副本要求在 0、1、3 里挑两份，保底 2 份；备用存储位置是 2。
     let m = setup(4, expected(2, 2), &[0, 1, 3], &[2]);
     let (id, r) = write(&m, b"abcdef");
     r.unwrap();
@@ -647,7 +647,7 @@ fn drain(m: &Multi, i: usize, fallback: bool) {
 
 #[test]
 fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallback_is_allowed() {
-    // 预期位置两份（0、1），保底 2 份，备用存储位置是 2。排空 0、不用备用存储位置：预期位置
+    // 持久副本要求两份（0、1），保底 2 份，备用存储位置是 2。排空 0、不用备用存储位置：持久副本要求
     // 放不下第二份，0 上那份原样留着，什么都不放到 2 上。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
@@ -687,7 +687,7 @@ fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallb
 
 #[test]
 fn a_drain_without_fallback_moves_what_the_durable_requirement_can_take() {
-    // 预期位置在 0、1、2 里挑两份，保底 2 份；备用存储位置是 3。排空 0、不用备用存储位置：
+    // 持久副本要求在 0、1、2 里挑两份，保底 2 份；备用存储位置是 3。排空 0、不用备用存储位置：
     // 别处放得下，照常搬走，排空完成，用不着备用存储位置。
     let m = setup(4, expected(2, 2), &[0, 1, 2], &[3]);
     let (id, r) = write(&m, b"abcdef");
@@ -704,14 +704,14 @@ fn a_drain_without_fallback_moves_what_the_durable_requirement_can_take() {
 
 #[test]
 fn a_drain_without_fallback_does_not_lean_on_a_fallback_replica_that_is_already_there() {
-    // 预期位置在 0、1 里挑一份，保底 2 份：每次写入一份在预期位置，一份在备用存储位置 2。
+    // 持久副本要求在 0、1 里挑一份，保底 2 份：每次写入一份是持久副本，一份在备用存储位置 2。
     let m = setup(3, expected(1, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
     r.unwrap();
     let from = *placed(&m)[0].iter().find(|&&i| i != 2).unwrap();
     let other = 1 - from;
     assert_eq!(on_fallback(&m).len(), 1);
-    // 排空它、不用备用存储位置：持久副本搬到另一个预期位置，但它不靠已有的备用副本凑够保底
+    // 排空它、不用备用存储位置：持久副本搬到另一个存储位置，但它不靠已有的备用副本凑够保底
     // 份数而去掉，转成受保护的缓存副本留着；备用副本这时多余了，淘汰时去掉。
     drain(&m, from, false);
     let r = m.layer.reconcile().unwrap();
@@ -736,7 +736,7 @@ fn a_drain_without_fallback_does_not_lean_on_a_fallback_replica_that_is_already_
 
 #[test]
 fn a_drain_keeps_a_replica_the_durable_requirement_cannot_take_when_no_fallback_is_set() {
-    // 预期位置两份（0、1），保底 1 份，没有设置备用存储位置。排空 0：别处放不下第二份，
+    // 持久副本要求两份（0、1），保底 1 份，没有设置备用存储位置。排空 0：别处放不下第二份，
     // 去掉它也还够保底份数，但它是策略要的那份：留在 0 上，排空不完成。
     let m = setup(2, expected(2, 1), &[0, 1], &[]);
     let (id, r) = write(&m, b"abcdef");
@@ -751,7 +751,7 @@ fn a_drain_keeps_a_replica_the_durable_requirement_cannot_take_when_no_fallback_
     m.run_like_the_daemon(Duration::from_secs(24 * 3600));
     m.reclaim_everything();
     assert_eq!(placed(&m), vec![BTreeSet::from([0, 1])]);
-    // 排空等着的就是它：预期位置放不下，不是受保护的缓存副本。
+    // 排空等着的就是它：别处放不下，不是受保护的缓存副本。
     assert_eq!(
         m.layer.drain_blockers(lid(0)).unwrap().waits.unplaced,
         (1, stored_size(&m))
@@ -795,7 +795,7 @@ fn a_drain_keeps_a_replica_the_durable_requirement_cannot_take_and_min_copies_do
 
 #[test]
 fn a_drain_waits_for_an_unreachable_copy_elsewhere_and_says_which() {
-    // 预期位置在 0、1、2 里挑两份，副本在 0、1 上。1 离线，排空 0：第二份复制到 2，但 1 上那份
+    // 持久副本要求在 0、1、2 里挑两份，副本在 0、1 上。1 离线，排空 0：第二份复制到 2，但 1 上那份
     // 读得到之前，0 上那份不移除。
     let m = setup(3, expected(2, 1), &[0, 1, 2], &[]);
     m.set_offline(2, true);
@@ -864,7 +864,7 @@ fn a_drain_keeps_a_replica_that_fits_nowhere_because_of_its_size() {
 
 #[test]
 fn a_drain_keeps_a_replica_whose_only_target_is_full() {
-    // 预期位置在 0、1、2 里挑两份，保底 1 份。副本在 0、1 上，2 写满了。排空 0：
+    // 持久副本要求在 0、1、2 里挑两份，保底 1 份。副本在 0、1 上，2 写满了。排空 0：
     // 唯一能去的 2 放不下，0 上那份留着。
     let m = setup(3, expected(2, 1), &[0, 1, 2], &[]);
     m.set_offline(2, true);
@@ -909,14 +909,14 @@ fn cancelling_a_drain_and_draining_again_with_fallback_moves_nothing_twice() {
     // 详情里教的做法：不用备用存储位置的排空停住之后，取消排空、勾着再排空一次。取消期间
     // 调和照常进行，不能把留着的副本搬来搬去：每份只搬一次。
     //
-    // 一、受保护的缓存副本：预期位置在 0、1 里挑一份，保底 2 份，备用存储位置是 2。
+    // 一、受保护的缓存副本：持久副本要求在 0、1 里挑一份，保底 2 份，备用存储位置是 2。
     let m = setup(3, expected(1, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
     r.unwrap();
     let from = *placed(&m)[0].iter().find(|&&i| i != 2).unwrap();
     let other = 1 - from;
     drain(&m, from, false);
-    // 持久副本搬到另一个预期位置，排空中的那份转成受保护的缓存副本，多余的备用副本淘汰。
+    // 持久副本搬到另一个存储位置，排空中的那份转成受保护的缓存副本，多余的备用副本淘汰。
     assert_eq!(settle(&m, 12), (1, 1));
     assert_eq!(placed(&m), vec![BTreeSet::from([from, other])]);
     assert_eq!(m.layer.drain_blockers(lid(from)).unwrap().protected.0, 1);
@@ -930,7 +930,7 @@ fn cancelling_a_drain_and_draining_again_with_fallback_moves_nothing_twice() {
     m.check_consistent().unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 
-    // 二、预期位置放不下的持久副本：预期位置两份（0、1），保底 2 份，备用存储位置是 2。
+    // 二、别处放不下的持久副本：持久副本要求两份（0、1），保底 2 份，备用存储位置是 2。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
     let (id, r) = write(&m, b"abcdef");
     r.unwrap();

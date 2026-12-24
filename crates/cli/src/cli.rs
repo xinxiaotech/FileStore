@@ -179,22 +179,22 @@ pub enum FsCommand {
     Info,
     /// 查看或修改文件系统名称（不带名称时显示当前的；空串清除）
     Name { name: Option<String> },
-    /// 查看或设置文件系统级的保留空间：存储位置自己没有设置时用它（不带参数时显示当前的）。
+    /// 查看或设置整个文件系统的保留空间：存储位置自己没有设置时用它（不带参数时显示当前的）。
     /// 写成大小（50GiB）、占总空间的比例（5%），或两者用逗号连起来（取较大者）；0 表示不保留
     Reserve {
         #[arg(value_name = "大小或比例", conflicts_with = "builtin")]
         value: Option<String>,
-        /// 去掉文件系统级的设置，用内置默认
+        /// 去掉整个文件系统的设置，用内置默认
         #[arg(long)]
         builtin: bool,
     },
-    /// 查看或设置文件系统级的定期检查周期：存储位置自己没有设置时用它（不带参数时显示当前的）。
+    /// 查看或设置整个文件系统的定期检查周期：存储位置自己没有设置时用它（不带参数时显示当前的）。
     /// 写成天数（30d 或 30）、小时数（36h），或 off（不定期检查）。常驻进程按轮做定期检查，
     /// 每轮读出最后核对时间早于周期的副本核对，要把整份数据读出来：网盘上是流量和时间
     CheckEvery {
         #[arg(value_name = "周期", conflicts_with = "builtin")]
         value: Option<String>,
-        /// 去掉文件系统级的设置，用内置默认（每 30 天）
+        /// 去掉整个文件系统的设置，用内置默认（每 30 天）
         #[arg(long)]
         builtin: bool,
     },
@@ -208,7 +208,7 @@ pub enum FsCommand {
         #[arg(long)]
         builtin: bool,
     },
-    /// 查看或设置确认有效期：删一份副本之前要确认别的副本完好，最近这么久之内核对过的不再重读
+    /// 查看或设置核对有效期：删一份副本之前要确认别的副本完好，最近这么久之内核对过的不再重读
     /// （不带参数时显示当前的）。写成天数（1d 或 1）、小时数（12h），0 表示每次都重读，最长 30 天。
     /// 重读要把整份数据读出来：网盘上是流量和时间
     CheckValidFor {
@@ -218,14 +218,14 @@ pub enum FsCommand {
         #[arg(long)]
         builtin: bool,
     },
-    /// 查看或设置文件系统级设置（策略的几个部分，没有绑定给出时用）和备用存储位置
+    /// 查看或设置默认策略（策略的几个部分，没有绑定给出时用）和备用存储位置
     /// （不带任何选项时显示当前的）。改动先给出预览
     Policy {
         #[command(flatten)]
         parts: Box<crate::policy_cmd::PartArgs>,
-        /// 备用存储位置：预期位置和写缓存凑不够保底份数时（存储位置离线、写满，或按配置就不够）
+        /// 备用存储位置：持久副本要求和写缓存凑不够保底份数时（存储位置离线、写满，或按配置就不够）
         /// 临时放副本的存储位置，写成 标签=值，几个条件用逗号分隔、全部符合才算；
-        /// 预期位置补上之后那里的副本会淘汰。空串表示不用（默认）：凑不够时写入失败
+        /// 持久副本补齐之后那里的副本会淘汰。空串表示不用（默认）：凑不够时写入失败
         #[arg(long)]
         fallback: Option<String>,
         /// 备用存储位置直接点名：写名字，可重复。记的是存储位置本身，之后改名不受影响
@@ -235,7 +235,7 @@ pub enum FsCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 起了名字的副本要求：被预期位置、读缓存、写缓存引用
+    /// 起了名字的副本要求：被持久副本要求、读缓存、写缓存引用
     #[command(subcommand)]
     Requirement(crate::policy_cmd::RequirementCommand),
     /// 绑定：带着某些文件标签的文件用哪些策略部分，按顺序各部分取第一条命中的
@@ -379,7 +379,7 @@ pub enum LocationCommand {
     CancelDrain { name: String },
     /// 上线：重新接入并核对身份标记，一致才恢复使用。下线的回到下线之前的
     /// 期望状态（启用或只读）；意外离线的（判定离线，或启动时没接入）又能访问之后
-    /// 过一会儿会自动恢复，不想等、或者用 set --auto-online off 关掉了自动恢复的，也这样上线
+    /// 过一会儿会自动上线，不想等、或者用 set --auto-online off 关掉了自动上线的，也这样上线
     Online { name: String },
     /// 测速：直接在这个存储位置上写、读一些临时数据，看大文件和小文件的读写大约有多快、适合放什么。
     /// 一般不到一分钟，测完删掉
@@ -394,7 +394,7 @@ pub enum LocationCommand {
         #[command(flatten)]
         wait: NoWait,
     },
-    /// 设置存储位置的标签（整体替换）、期望状态、保留空间、定期检查周期或意外离线后要不要自动恢复。
+    /// 设置存储位置的标签（整体替换）、期望状态、保留空间、定期检查周期或离线后要不要自动上线。
     /// 改标签、启用、排空之前先给出预览：要复制多少、从哪里到哪里，哪些搬不走
     Set {
         name: String,
@@ -414,20 +414,20 @@ pub enum LocationCommand {
         /// 512MiB）、占总空间的比例（5%），或两者用逗号连起来（取较大者）；0 表示不保留
         #[arg(long, value_name = "大小或比例", conflicts_with = "inherit_reserve")]
         reserve: Option<String>,
-        /// 去掉这个存储位置自己的保留空间，沿用文件系统级的设置（没有时用内置默认）
+        /// 去掉这个存储位置自己的保留空间，用整个文件系统的设置（没有时用内置默认）
         #[arg(long)]
         inherit_reserve: bool,
         /// 这个存储位置自己的定期检查周期：天数（30d）、小时数（36h），或 off（不定期检查：
         /// 这里的冷数据坏了不会被发现）
         #[arg(long, value_name = "周期", conflicts_with = "inherit_check_every")]
         check_every: Option<String>,
-        /// 去掉这个存储位置自己的定期检查周期，跟随文件系统级的设置
+        /// 去掉这个存储位置自己的定期检查周期，用整个文件系统的设置
         #[arg(long)]
         inherit_check_every: bool,
         /// 只预览改标签、启用或排空，不改
         #[arg(long, conflicts_with_all = ["reserve", "inherit_reserve", "check_every", "inherit_check_every", "auto_online"])]
         dry_run: bool,
-        /// 意外离线后自动恢复：on（默认）或 off。打开时，不是用户下线的存储位置离线之后，又能访问、
+        /// 离线后自动上线：on（默认）或 off。打开时，不是用户下线的存储位置离线之后，又能访问、
         /// 确认还是它自己，过一会儿就自动上线；关掉时等用户上线。用户下线的总是等用户上线
         #[arg(long, value_name = "on 或 off")]
         auto_online: Option<String>,
@@ -546,7 +546,7 @@ pub enum MaintainCommand {
     /// 被隔离的副本：列出，确认后删除
     #[command(subcommand)]
     Quarantine(QuarantineCommand),
-    /// 解除恢复保护，不等没查到的存储位置。元数据库从快照或备份恢复之后，整体检查查过全部存储位置
+    /// 解除恢复后保护，不等没查到的存储位置。元数据库从快照或备份恢复之后，整体检查查过全部存储位置
     /// 之前不删除任何 object 文件、不移除任何副本；有存储位置再也接不上时用它。不带 --yes 时只说明
     /// 后果，不解除
     ReleaseRecoveryHold {
@@ -554,7 +554,7 @@ pub enum MaintainCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// 照常修复一个暂停了自动修复的存储位置（它一次丢失了大量副本）：确认那些副本真的丢了之后用。
+    /// 继续修复一个暂停了自动修复的存储位置（它一次丢失了大量副本）：确认那些副本真的丢了之后用。
     /// 它上面暂缓修复的副本按修复的规则处理：重新读一遍，这个 object 另有一份当下通过的副本才隔离；
     /// 然后解除暂停，接着调和。路径或挂载出了问题的，应该先修好再重新检查
     ResumeRepair {
@@ -683,7 +683,7 @@ impl Command {
             Self::Metadata(D::Backup { .. } | D::Snapshots) => Daemon,
             // 往存储位置里放快照、清理更早的。
             Self::Metadata(D::Snapshot { .. }) => DaemonOrAlone,
-            // 解除恢复保护只改一个设置。
+            // 解除恢复后保护只改一个设置。
             Self::Maintain(M::ReleaseRecoveryHold { .. }) => Here,
             Self::Maintain(
                 M::Status

@@ -26,14 +26,14 @@ export interface TasksViewProps {
   onDeleteWaiting: (w: WaitingAt) => void
   /** 不等宽限期，现在就删等着删除的旧数据（对话框由调用方弹出）。 */
   onDeleteNow: () => void
-  /** 自动修复因大量丢失暂停后，用户确认照常修复这个存储位置。 */
+  /** 自动修复因大量丢失暂停后，用户确认继续修复这个存储位置。 */
   onResumeRepair: (location: string) => void
-  /** 不等没查全的存储位置，解除恢复保护（确认对话框由调用方弹出）。 */
+  /** 不等没查全的存储位置，解除恢复后保护（确认对话框由调用方弹出）。 */
   onLiftHold: () => void
   onBoost: (level: BoostLevel) => void
   /** 打开一个文件的详情（受影响的文件）。 */
   onOpenFile: (path: string) => void
-  /** 打开设置文件系统级定期检查周期的对话框（对话框由调用方弹出）。 */
+  /** 打开设置整个文件系统定期检查周期的对话框（对话框由调用方弹出）。 */
   onSetPeriodic: () => void
 }
 
@@ -122,11 +122,11 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
           {c ? (
           <Card title="完整性检查" foot={run('check', '检查', 'btn primary')} right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。接入不上的副本只计数，不下结论。</span>
+              <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。读不到的副本只计数，不下结论。</span>
               {c.at == null ? <span>还没有做完过一次检查。</span> : (
                 <>
                   <div className="grid4 figures">
-                    {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['接入不上', c.unreachable]] as const).map(([k, v]) => (
+                    {([['无误', c.good], ['损坏', c.corrupt], ['丢失', c.missing], ['读不到', c.unreachable]] as const).map(([k, v]) => (
                       <div key={k}><div className="muted">{k}</div><div className="big">{v.toLocaleString()}</div></div>
                     ))}
                   </div>
@@ -135,7 +135,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
               )}
               {c.lostObjects > 0 && (
                 <Note kind="bad">
-                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有接入不上的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再从备份找回{c.lostFiles ? '下面这些' : '受影响的'}文件、重新上传覆盖它们。
+                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有读不到的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的“检查”），再从备份找回{c.lostFiles ? '下面这些' : '受影响的'}文件、重新上传覆盖它们。
                   {c.lostFiles
                     ? <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
                     : <div className="row" style={{ marginTop: 8 }}><span>受影响的文件</span>{todo}</div>}
@@ -147,26 +147,26 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
                   {p.missing > 0 ? (
                     <>
                       <b>{`${p.location} 一次丢失了 ${p.missing.toLocaleString()} 份副本，已暂停对它的自动修复。`}</b>
-                      {`一次丢这么多，多半是这个存储位置的路径、挂载或账号出了问题，不是数据真没了。它上面这些副本${p.corrupt > 0 ? `（另有 ${p.corrupt.toLocaleString()} 份损坏的）` : ''}现在没有隔离，也不会从别处补，相关的 object 也不因此判为丢失。先检查这个存储位置，修好后重新检查；确认真的丢了，再照常修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。`}
+                      {`一次丢这么多，多半是这个存储位置的路径、挂载或账号出了问题，不是数据真没了。它上面这些副本${p.corrupt > 0 ? `（另有 ${p.corrupt.toLocaleString()} 份损坏的）` : ''}现在没有隔离，也不会从别处补，相关的 object 也不因此判为丢失。先检查这个存储位置，修好后重新检查；确认真的丢了，再继续修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。`}
                     </>
                   ) : (
                     <>
                       <b>{`${p.location} 的自动修复仍然暂停着，它上面 ${p.corrupt.toLocaleString()} 份损坏的副本没有隔离。`}</b>
-                      {'它之前一次丢失了大量副本，因此暂停了自动修复；当时丢失的那些副本已经没有记录了，剩下这些损坏的副本也不会从别处补。重新检查一次，会按那次的结果重新判定；不想等检查，可以照常修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。'}
+                      {'它之前一次丢失了大量副本，因此暂停了自动修复；当时丢失的那些副本已经没有记录了，剩下这些损坏的副本也不会从别处补。重新检查一次，会按那次的结果重新判定；不想等检查，可以继续修复：把它们重新读一遍，仍有问题、别处有好副本的隔离掉，再从别处补一份。'}
                     </>
                   )}
                   <div className="row" style={{ marginTop: 8 }}>
-                    <button type="button" className="btn" onClick={() => onResumeRepair(p.location)}>{`照常修复 ${p.location}`}</button>
+                    <button type="button" className="btn" onClick={() => onResumeRepair(p.location)}>{`继续修复 ${p.location}`}</button>
                   </div>
                 </Note>
               ))}
-              {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本接入不上（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
+              {c.unreachable > 0 && <Note kind="warn">{`${c.unreachable.toLocaleString()} 个副本读不到（在 ${c.unreachableLocations.join('、')} 上），没核对。等它们能访问后再查。`}</Note>}
             </div>
           </Card>
           ) : (
           <Card title="完整性检查" foot={run('check', '检查', 'btn primary')} right={todo}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和，做完自动修复。接入不上的副本只计数，不下结论。</span>
+              <span className="muted">逐个副本读出并核对大小和校验和，做完自动修复。读不到的副本只计数，不下结论。</span>
               <div className="row"><span className="muted">上次检查的时间和结果、受影响的文件</span>{todo}</div>
             </div>
           </Card>
@@ -226,36 +226,36 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
   )
 }
 
-/** 定期检查：文件系统级的周期、现在到期多少、下一轮和上一轮。 */
+/** 定期检查：整个文件系统的周期、现在到期多少、下一轮和上一轮。 */
 function PeriodicCard({ p, now, onSet }: { p: PeriodicCheckInfo; now: number; onSet: () => void }) {
   const every = p.setting ?? p.builtin
   const last = p.last
   const problems = last ? last.corrupt + last.missing : 0
   return (
-    <Card title="定期检查" right={<Chip kind={every === 'off' ? 'warn' : 'mute'}>{`文件系统级：${checkEveryText(every)}`}</Chip>}>
+    <Card title="定期检查" right={<Chip kind={every === 'off' ? 'warn' : 'mute'}>{`整个文件系统：${checkEveryText(every)}`}</Chip>}>
       <div className="stack" style={{ gap: 12 }}>
         <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对（从来没核对过的也算，最久没核对的先查），做完自动修复，规则和检查一样。各存储位置可以在详情里另设周期或不定期检查，没设的用这里的。离线的存储位置这一轮跳过，上线之后再查。</span>
         <Kv
           label={130}
           rows={[
-            ['文件系统级周期', <span className="row" key="e">{checkEveryText(every)}<span className="muted">{p.setting == null ? '内置默认' : '文件系统级设置'}</span><button type="button" className="btn small" onClick={onSet}>设置</button></span>],
+            ['整个文件系统周期', <span className="row" key="e">{checkEveryText(every)}<span className="muted">{p.setting == null ? '内置默认' : '整个文件系统的设置'}</span><button type="button" className="btn small" onClick={onSet}>设置</button></span>],
             ['现在到期', p.running ? `一轮正在核对${p.running.total > 0 ? `（已核对 ${p.running.done.toLocaleString()} / ${p.running.total.toLocaleString()} 份副本）` : ''}，它读完之前到期的份数里有它正在读的` : p.dueCount > 0 ? `${p.dueCount.toLocaleString()} 份副本，${size(p.dueBytes)}：下一轮要读这么多` : '没有'],
             ['下一轮', p.running ? `这一轮结束之后至少隔 ${span(p.gap)}，进度见上面的“后台任务”` : p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）' : `${after(p.nextAt - now)}（两轮之间至少隔 ${span(p.gap)}）`],
-            ['上一轮', last == null ? '还没有做完过一轮' : `${span(Math.max(0, now - last.at))}前：无误 ${last.good.toLocaleString()}，损坏 ${last.corrupt.toLocaleString()}，丢失 ${last.missing.toLocaleString()}，接入不上 ${last.unreachable.toLocaleString()}（按副本计）${problems > 0 ? `；隔离了 ${last.quarantined.toLocaleString()} 份` : ''}`],
+            ['上一轮', last == null ? '还没有做完过一轮' : `${span(Math.max(0, now - last.at))}前：无误 ${last.good.toLocaleString()}，损坏 ${last.corrupt.toLocaleString()}，丢失 ${last.missing.toLocaleString()}，读不到 ${last.unreachable.toLocaleString()}（按副本计）${problems > 0 ? `；隔离了 ${last.quarantined.toLocaleString()} 份` : ''}`],
           ]}
         />
         {p.offlineDueCount > 0 && <span className="muted">{`离线的存储位置上另有 ${p.offlineDueCount.toLocaleString()} 份到期的副本，这一轮跳过，上线之后再查。`}</span>}
-        {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的数据库自检），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
+        {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的“检查”），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
         {last && problems > last.quarantined && <span className="muted">{`上一轮发现的有问题的副本里，${(problems - last.quarantined).toLocaleString()} 份没有隔离（没有另一份好副本，或者所在的存储位置暂停了自动修复）。`}</span>}
         {(every !== 'off' || p.nextAt != null) && <Note kind="info">{CHECK_COST_NOTE}</Note>}
-        {every === 'off' && <Note kind="warn">{`文件系统级设成了不定期检查：没有另设周期的存储位置都不定期检查。${CHECK_OFF_NOTE}`}</Note>}
-        <span className="muted">一轮定期检查只看到期的副本，不算“上次检查”；它发现大量丢失时同样暂停对那个存储位置的自动修复，但不解除暂停（解除要整体检查或照常修复）。</span>
+        {every === 'off' && <Note kind="warn">{`整个文件系统设成了不定期检查：没有另设周期的存储位置都不定期检查。${CHECK_OFF_NOTE}`}</Note>}
+        <span className="muted">一轮定期检查只看到期的副本，不算“上次检查”；它发现大量丢失时同样暂停对那个存储位置的自动修复，但不解除暂停（解除要整体检查或继续修复）。</span>
       </div>
     </Card>
   )
 }
 
-/** 设置文件系统级的定期检查周期：用内置默认、每几天、不定期检查。onSave 的 null 表示用内置默认。 */
+/** 设置整个文件系统的定期检查周期：用内置默认、每几天、不定期检查。onSave 的 null 表示用内置默认。 */
 export function PeriodicCheckDialog(p: { setting: CheckEvery | null; builtin: CheckEvery; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
   const [mode, setMode] = useState<'builtin' | 'every' | 'off'>(p.setting == null ? 'builtin' : p.setting === 'off' ? 'off' : 'every')
   const [days, setDays] = useState<number | null>(checkEveryDays(p.setting ?? p.builtin))
@@ -272,8 +272,8 @@ export function PeriodicCheckDialog(p: { setting: CheckEvery | null; builtin: Ch
         </>
       }
     >
-      <span className="muted">文件系统级的周期：副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。存储位置自己设了周期或不定期检查的，不受这里影响。</span>
-      <div role="radiogroup" aria-label="文件系统级的定期检查周期">
+      <span className="muted">整个文件系统的周期：副本最后核对之后过了这么久，下一轮定期检查就把它读出来核对。存储位置自己设了周期或不定期检查的，不受这里影响。</span>
+      <div role="radiogroup" aria-label="整个文件系统的定期检查周期">
         <label className="radio"><input type="radio" name={name} checked={mode === 'builtin'} onChange={() => setMode('builtin')} /><span>{`用内置默认（${checkEveryText(p.builtin)}）`}</span></label>
         <label className="radio"><input type="radio" name={name} checked={mode === 'every'} onChange={() => setMode('every')} /><span>按周期检查</span></label>
         {mode === 'every' && (
@@ -400,11 +400,11 @@ export function DeleteQuarantinedDialog(p: { summary: QuarantineSummary; busy?: 
   )
 }
 
-/** 恢复保护的卡片：为什么保护着、检查到哪一步了、还在等哪些存储位置、怎样结束。 */
+/** 恢复后保护的卡片：为什么保护着、检查到哪一步了、还在等哪些存储位置、怎样结束。 */
 function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: RecoveryHold; now: number; checking?: boolean; onCheck: ReactNode; onLift: () => void }) {
   const from = h.origin === 'snapshot' ? '快照' : '备份'
   return (
-    <Card title="恢复保护" right={<Chip kind="warn">不删除文件、不移除副本</Chip>}>
+    <Card title="恢复后保护" right={<Chip kind="warn">不删除文件、不移除副本</Chip>}>
       <div className="stack" style={{ gap: 10 }}>
         <span>{`元数据库在 ${dateTime(h.since)}（${span(Math.max(0, now - h.since))}前）从${from}恢复${h.dataAt != null ? `，快照取于 ${dateTime(h.dataAt)}` : ''}。那之后副本可能搬过家，它记着的不一定对：完整性检查查过全部存储位置之前，不回收、不淘汰缓存、不移除多余的副本、不删除被隔离的副本；读写和复制照常。`}</span>
         {h.checkedAt == null ? (
@@ -412,7 +412,7 @@ function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: R
         ) : (
           <Note kind="warn">
             <b>{`这些存储位置没有查全：${h.missing.join('、')}。`}</b>
-            {`上次检查（${span(Math.max(0, now - h.checkedAt))}前）时它们没有接入、离线，或者有副本读不出来。${checking ? '现在正在再检查一次。' : '接上并上线之后会自己再检查一次。'}确定不等它们了，可以解除恢复保护。`}
+            {`上次检查（${span(Math.max(0, now - h.checkedAt))}前）时它们没有接入、离线，或者有副本读不出来。${checking ? '现在正在再检查一次。' : '接上并上线之后会自己再检查一次。'}确定不等它们了，可以解除恢复后保护。`}
           </Note>
         )}
         <div className="row">
@@ -424,11 +424,11 @@ function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: R
   )
 }
 
-/** 确认解除恢复保护：说明之后会照常删除，没查全的存储位置上的东西元数据库不知道。 */
+/** 确认解除恢复后保护：说明之后会照常删除，没查全的存储位置上的东西元数据库不知道。 */
 export function ReleaseRecoveryHoldDialog(p: { missing: string[]; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
-      title="解除恢复保护"
+      title="解除恢复后保护"
       foot={
         <>
           <button type="button" className="btn" onClick={p.onCancel}>取消</button>

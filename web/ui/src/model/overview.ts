@@ -29,7 +29,7 @@ export interface OverviewData {
   cacheOnlyAgo?: string | null
   /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）；后端还没有时不给。 */
   cacheOnlyAt?: string[]
-  /** 副本不足的 object 有几个：按各文件自己的预期位置算，持久副本没有放够；没数出来时为 null。 */
+  /** 副本不足的 object 有几个：按各文件自己的持久副本要求算，持久副本没有放够；没数出来时为 null。 */
   shortObjectCount: number | null
   /** 其中按现在的存储位置（都在线、可写）也补不齐的；没数出来时为 null。 */
   unfillableObjectCount: number | null
@@ -37,7 +37,7 @@ export interface OverviewData {
   locations: LocationInfo[]
   /** 各后台任务一句话的状态；后端还没有时不给。其中某一项的状态还没有时，那一项不给 value。 */
   tasks?: { label: string; value?: string }[]
-  /** size：元数据库文件的大小，取不到时为 null。lastBackup：上次备份的时间，null 是从未备份；backup 整个不给表示后端还没有记录备份时间。snapshot：放到存储位置里的元数据库快照，读不到时不给。integrity：数据库自检的结果，后端还没有时不给。 */
+  /** size：元数据库文件的大小，取不到时为 null。lastBackup：上次备份的时间，null 是从未备份；backup 整个不给表示后端还没有记录备份时间。snapshot：放到存储位置里的元数据库快照，读不到时不给。integrity：检查元数据库的结果，后端还没有时不给。 */
   metadata: { path: string; size: number | null; backup?: { last: number | null }; snapshot?: SnapshotBrief; integrity?: string }
   /** boost：加速模式是否开启；后端还没有时不给。 */
   access: { web: string; webdav: string | null; mountCount: number; mountHost: string; boost?: boolean }

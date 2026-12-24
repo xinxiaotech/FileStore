@@ -335,7 +335,7 @@ impl Place {
             }
             drop(closed);
             if let Err(e) = self.renew() {
-                eprintln!("续租没有成功，过一会儿再试：{}", e.message);
+                eprintln!("续租失败，过一会儿再试：{}", e.message);
             }
         }
     }

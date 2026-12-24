@@ -39,13 +39,13 @@ pub struct DrainBlockers {
 /// 排空中的存储位置上挡着排空完成的持久副本：份数和字节数。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrainWaits {
-    /// 预期位置放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
+    /// 别处放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
     /// 它们。
     pub unplaced: (usize, u64),
     /// `unplaced` 里因为条目点名了这个存储位置、点名的里面又没有别的可选才放不下的（见
     /// [`drain_stuck_by_naming`]）：不改设置就搬不走。
     pub named: (usize, u64),
-    /// `named` 涉及的预期位置的条目，去重。
+    /// `named` 涉及的持久副本要求的条目，去重。
     pub named_placements: Vec<Vec<ReplicaRequirementClause>>,
     /// 条目凑得满，但分到的副本里有的在读不到的存储位置上，或者剩下的副本要等读不到的存储位置上线才
     /// 确认得了完好：在那之前不移除。这里的缓存副本为同样的原因淘汰不了的也算。
@@ -60,12 +60,12 @@ enum Wait {
     Unreachable(Vec<LocationId>),
 }
 
-/// 策略相同、副本不足的 object：预期位置有条目还缺份数。
+/// 策略相同、副本不足的 object：持久副本要求有条目还缺份数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Short {
     pub policy: Policy,
     pub object_count: usize,
-    /// 按配置（存储位置都在线、可写、有空间）也凑不满：调和补不齐，要改预期位置或者添加、启用存储位置。
+    /// 按配置（存储位置都在线、可写、有空间）也凑不满：调和补不齐，要改持久副本要求或者添加、启用存储位置。
     pub unfillable: bool,
 }
 
@@ -333,7 +333,7 @@ impl DataLayer {
     }
 }
 
-/// 预期位置有没有条目还缺份数：现有的持久副本分给各条目，凑不满。
+/// 持久副本要求有没有条目还缺份数：现有的持久副本分给各条目，凑不满。
 fn short(policy: &Policy, view: &[LocationInfo], replicas: &ObjectReplicas) -> bool {
     let plan = plan_avoiding(policy, view, &replicas.durable(), &replicas.quarantined);
     plan.clauses.iter().any(|c| c.have < c.needed)

@@ -320,7 +320,7 @@ pub struct CacheRequirement {
 /// 写策略：写入时同时写哪些副本。写成的副本达到保底份数才回报完成。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WritePolicy {
-    /// 写入时同时直接写几份持久副本，其余由调和器补齐。`All` 是预期位置规划出的全部；
+    /// 写入时同时直接写几份持久副本，其余由调和器补齐。`All` 是持久副本要求规划出的全部；
     /// 大于规划出的份数时等同于全部。`N(0)` 只在配了写缓存时有意义：写入时只写写缓存。
     /// 这个份数不够达到保底份数时，按达到保底需要的份数写。
     pub concurrent_copies: Count,
@@ -339,7 +339,7 @@ impl Default for WritePolicy {
     }
 }
 
-/// 策略是一个值：预期位置（一组条目）、保底份数、读缓存和写策略。
+/// 策略是一个值：持久副本要求（一组条目）、保底份数、读缓存和写策略。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub durable_requirement: Vec<ReplicaRequirementClause>,
@@ -350,7 +350,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// 只给出预期位置，其余取默认：保底一份、同时写全部、不用缓存。
+    /// 只给出持久副本要求，其余取默认：保底一份、同时写全部、不用缓存。
     pub fn new(durable_requirement: Vec<ReplicaRequirementClause>) -> Self {
         Self {
             durable_requirement,
@@ -488,7 +488,7 @@ pub trait PolicyProvider: Send + Sync {
     }
 }
 
-/// 提供备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的存储位置。它是文件系统级的
+/// 提供备用存储位置：持久副本要求和写缓存凑不够保底份数时临时放副本的存储位置。它是整个文件系统的
 /// 一个设置，不属于策略，由使用数据层的一方实现；`None` 表示不用。
 pub trait FallbackProvider: Send + Sync {
     fn fallback_locations(&self) -> Option<Selector>;
@@ -924,7 +924,7 @@ pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
         .collect()
 }
 
-/// 排空 `loc` 时，预期位置是不是因为有条目点名了它才凑不满：按配置（都在线、可写、有空间）算，
+/// 排空 `loc` 时，持久副本要求是不是因为有条目点名了它才凑不满：按配置（都在线、可写、有空间）算，
 /// 点名它的条目少了它就缺份数。点名的里面还有别的能放、只是现在离线或写满的不算；缺份数只是
 /// 因为按标签的条目匹配到它的也不算。
 pub fn drain_stuck_by_naming(policy: &Policy, locations: &[LocationInfo], loc: LocationId) -> bool {
@@ -967,7 +967,7 @@ pub fn drain_stuck_by_naming(policy: &Policy, locations: &[LocationInfo], loc: L
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteTarget {
     pub location: LocationId,
-    /// 写成的是带有效期的缓存副本（写缓存要求的、预期位置没有选中的存储位置）。
+    /// 写成的是带有效期的缓存副本（写缓存要求的、持久副本要求没有选中的存储位置）。
     pub cache: bool,
 }
 
@@ -991,7 +991,7 @@ pub struct WriteTargets {
 
 /// 按写策略和保底份数挑出写入时同时写的副本。不改变任何状态。
 ///
-/// 写缓存要求的存储位置总是全部写，其中被预期位置选中的直接写成持久副本；规划持久副本时
+/// 写缓存要求的存储位置总是全部写，其中被持久副本要求选中的直接写成持久副本；规划持久副本时
 /// 尽量避开写缓存副本所在的计数组（见 [`plan_beside`]）。持久副本按写策略
 /// 给的份数挑，先挑能让保底计数多出一份的，其次可用空间多的；这些加上写缓存还达不到
 /// 保底份数时，接着挑能让保底计数多出一份的，直到达到或者挑完。
@@ -1621,7 +1621,7 @@ mod tests {
         p.write.cache = ssd_cache();
         p.write.concurrent_copies = Count::N(0);
         let t = write_targets(&p, &locs);
-        // 写缓存要求的 1 号同时是预期位置选中的：只写一份，是持久副本。
+        // 写缓存要求的 1 号同时是持久副本要求选中的：只写一份，是持久副本。
         assert_eq!(at_once(&t), vec![(lid(1), false)]);
         assert_eq!(t.deferred, vec![lid(2)]);
     }
@@ -1760,7 +1760,7 @@ mod tests {
 
     #[test]
     fn durable_replicas_avoid_the_groups_the_write_cache_already_covers() {
-        // 预期位置任意一份、保底 2 份、写缓存在 ssd 上：持久副本不能也落在 ssd 上，
+        // 持久副本要求任意一份、保底 2 份、写缓存在 ssd 上：持久副本不能也落在 ssd 上，
         // 否则只有一份。
         let locs = [loc(1).tag("media", "ssd"), loc(2), loc(3)];
         let mut p = policy(vec![ReplicaRequirementClause::n_of(1, Selector::any())]);

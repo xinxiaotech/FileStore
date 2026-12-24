@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn writes_of_an_abandoned_flush_record_nothing() {
         let meta = meta_with_object(oid(1), &[lid(1), lid(2), lid(3)]);
-        // 提交没有成功。
+        // 提交失败。
         let w = in_flight(oid(1), 1);
         Committing::begin([&w].into_iter()).finish(false);
         w.finished(&meta, Written::durable(lid(1)), Ok(()));

@@ -270,7 +270,7 @@ fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine(
     assert_eq!(http(&addr, "POST", disable, &[]).0, 409);
     let begun = Instant::now();
     while !r.ok(&["location", "status"]).contains("ext  在线") {
-        assert!(begun.elapsed() < Duration::from_secs(90), "没有自动恢复");
+        assert!(begun.elapsed() < Duration::from_secs(90), "没有自动上线");
         std::thread::sleep(Duration::from_millis(300));
     }
     r.write_file("/b", b"after the update");

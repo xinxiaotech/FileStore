@@ -22,7 +22,7 @@ import { openApply, useRuleEditor } from './rulesOps'
 
 const DAY = 24 * 3600
 
-/** 内置默认：文件系统级设置没有设置某一部分时用它，和后端一致。 */
+/** 内置默认：默认策略没有设置某一部分时用它，和后端一致。 */
 const BUILTIN: DefaultPolicyParts = { durable: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' }
 
 /** 秒数写成表单里的“数 + 单位”：能整除就用大的单位。 */
@@ -116,7 +116,7 @@ const NO_FALLBACK = { selector: '' }
 /** 编辑区填的内容对应的几个部分；填得不完整时给出原因。 */
 function fromDraft(d: BindingDraft, id: (name: string) => number | undefined): ApiParts | string {
   const ref = (name: string) => (name ? id(name) ?? null : null)
-  if (d.setDurable && ref(d.durable) == null) return '预期位置要选一个副本要求。'
+  if (d.setDurable && ref(d.durable) == null) return '持久副本要求要选一个副本要求。'
   if (d.setRead && d.readCache && !(toSeconds(d.readTtl) > 0)) return '读缓存的有效期要填一个大于零的数。'
   if (d.setWrite && d.writeCache && !(toSeconds(d.writeTtl) > 0)) return '写缓存的有效期要填一个大于零的数。'
   return {
@@ -328,7 +328,7 @@ export function PolicyPage() {
   const save = () => {
     if (!draft || !change || typeof change === 'string') return
     if (!draftReady) return
-    const what = draft.target.kind === 'fs' ? '文件系统级设置已保存' : draft.target.kind === 'new' ? '绑定已添加' : `第 ${draft.target.number} 条绑定已保存`
+    const what = draft.target.kind === 'fs' ? '默认策略已保存' : draft.target.kind === 'new' ? '绑定已添加' : `第 ${draft.target.number} 条绑定已保存`
     commit('draft', change, draftPreview.version, what, () => setDraft(undefined))
   }
 

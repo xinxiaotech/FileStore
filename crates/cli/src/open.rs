@@ -208,7 +208,7 @@ pub(crate) fn write_locations(
         let auto_online = record.is_none_or(|r| r.auto_online);
         let (every, every_layer) = filestore_core::periodic::resolve(own_check, check_global);
         let reserve = format!(
-            "{reserve}  定期检查 {}（{}）  意外离线后自动恢复 {}",
+            "{reserve}  定期检查 {}（{}）  离线后自动上线 {}",
             every.describe(),
             every_layer.label(),
             if auto_online { "开" } else { "关" }

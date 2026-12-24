@@ -62,10 +62,10 @@ export default {
   stories: [
     { id: 'fv-idle', title: '还没开始', desc: '先说明要读出多少份副本、多少字节（有副本在网络上的存储位置时还会提示产生流量，这个文件没有）。没有开始时不提供“核对状态”着色（这时没有“本次”的状态），格子按“能不能读”着色；核对开始后出现切换，并自动切到“核对状态”。', el: <FileVerifyStory blob={pano} v={vIdle} /> },
     { id: 'fv-running', title: '核对中（大文件）', desc: '40 GiB、640 个 tile，进度 42%：已核对的格子是绿色（无误），斜纹是正在核对的，灰色是等待核对的，红点是已经发现有问题的。可以取消，已得到的结果保留。', el: <FileVerifyStory blob={wedding} v={vRunning} /> },
-    { id: 'fv-running-offline', title: '核对中，有存储位置离线', desc: '离线的外置盘上的副本读不到，格子标成“接入不上”（黄色斜纹），不下结论。', el: <FileVerifyStory blob={pano} v={vRunningOffline} firstTile={1} /> },
+    { id: 'fv-running-offline', title: '核对中，有存储位置离线', desc: '离线的外置盘上的副本读不到，格子标成“读不到”（黄色斜纹），不下结论。', el: <FileVerifyStory blob={pano} v={vRunningOffline} firstTile={1} /> },
     { id: 'fv-cancelled', title: '已取消', desc: '已核对的结果保留，本次未核对的格子保持灰色；可以重新核对。', el: <FileVerifyStory blob={wedding} v={vCancelled} /> },
     { id: 'fv-ok', title: '核对完成，全部无误', desc: '', el: <FileVerifyStory blob={pano} v={vOk} /> },
-    { id: 'fv-unreachable', title: '核对完成，一部分接入不上', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
+    { id: 'fv-unreachable', title: '核对完成，一部分读不到', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
     { id: 'fv-problems', title: '核对完成，发现问题', desc: '核对完自动修复：另有完好副本的，有问题的副本被隔离，格子变成空心框（等待补齐）；第一个 tile 只有能修的问题，是空心框。没有另一份完好副本的 object 只能报告，数据要从备份找回；第二个 tile 里有一个这样的 object，保持红色。', el: <FileVerifyStory blob={pano} v={vProblems} /> },
     { id: 'fv-undecodable', title: '核对完成，有内容解不开', desc: '副本都是完好的，但其中一个 object 解不开：单独说明，不算副本损坏、不隔离，所在的格子标成有问题。', el: <FileVerifyStory blob={pano} v={vUndecodable} firstTile={0} /> },
     { id: 'fv-unopened', title: '核对完成，缺主密钥', desc: '没有好副本，但坏了的那份旁边还有一个打不开的文件，可能是好的：不说丢失，说出要哪把主密钥。', el: <FileVerifyStory blob={pano} v={vUnopened} firstTile={1} /> },

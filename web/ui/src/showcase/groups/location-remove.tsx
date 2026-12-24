@@ -15,7 +15,7 @@ export default {
     { id: 'dlg-remove-counting', title: '移除（正在统计）', desc: '副本很多：打开时现数，数完才能移除，因为移除会丢掉被隔离的副本的记录。', bare: true, el: <RemoveDialog l={oldDiskDrained} uncounted={{ at: 'counting' }} onRecount={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-remove-uncounted', title: '移除（没有数出来）', desc: '说明原因，重新统计之后才能移除。', bare: true, el: <RemoveDialog l={oldDiskDrained} uncounted={{ at: 'failed', error: '数不出存储位置上有多少副本：元数据库读不出来，或者服务正在停止' }} onRecount={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-remove-left', title: '移除（现数出来还有副本）', desc: '页面上的数是旧的、这里其实还有副本：说明有几份，不能移除。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, objectCount: 214 }} onCancel={noop} onConfirm={noop} /> },
-    { id: 'dlg-remove-named', title: '移除（还被点名）', desc: '已经排空，但有副本要求和备用存储位置点名它：列出是哪些，先改掉才能移除。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, namedBy: ['副本要求 归档（第 3 条 · 预期位置）', '备用存储位置'] }} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-remove-named', title: '移除（还被点名）', desc: '已经排空，但有副本要求和备用存储位置点名它：列出是哪些，先改掉才能移除。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, namedBy: ['副本要求 归档（第 3 条 · 持久副本要求）', '备用存储位置'] }} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-force', title: '强制移除（会丢失数据）', desc: '先说会永久读不到多少，列出其中一些文件（最多 20 个）；要输入名称并再确认一次，避免被随手点掉。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeLosing)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-force-safe', title: '强制移除（没有数据读不到）', desc: '没有排空就移除，但这里的数据别处都有：只要输入名称。', bare: true, el: <ForceRemoveDialog l={healthy[1]} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-force-unreadable', title: '强制移除（要等别的存储位置上线、只剩被隔离的副本）', desc: '这两种不算丢失，分开说；同样要再确认一次。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], quarantinedCount: 2 }} preview={ready(removeUnreadable)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
@@ -27,7 +27,7 @@ export default {
     { id: 'dlg-force-failed', title: '强制移除：没算出来', desc: '说明原因；不能移除，只能重新算。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={failed} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-force-stale', title: '强制移除：算好之后情况变了', desc: '重新算之前不能移除。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeLosing, true)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-force-settings', title: '强制移除：放置设置读不懂', desc: '会读不到哪些数据照样说得出，说不出别处要补多少；仍可以移除。', bare: true, el: <ForceRemoveDialog l={wd8t} preview={ready(removeSettingsUnreadable)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
-    { id: 'dlg-force-named', title: '强制移除（还被点名）', desc: '点名它的设置不挡强制移除，先说明移除之后会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['副本要求 归档（第 3 条 · 预期位置）'] }} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-force-named', title: '强制移除（还被点名）', desc: '点名它的设置不挡强制移除，先说明移除之后会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['副本要求 归档（第 3 条 · 持久副本要求）'] }} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-force-named-fallback', title: '强制移除（只有备用存储位置点名它）', desc: '没有条目点名它，不说条目未达成：说明备用存储位置少了它会怎样。', bare: true, el: <ForceRemoveDialog l={{ ...healthy[1], namedBy: ['备用存储位置'] }} preview={ready(removeSafe)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
   ],
 } satisfies StoryGroup

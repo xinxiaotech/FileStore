@@ -15,7 +15,7 @@ fn cli(db: &Path, args: &[&str]) {
     assert!(st.success(), "{args:?}");
 }
 
-/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 创建文件系统，并把整个文件系统的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
 /// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
 fn create_fs(db: &Path, args: &[&str]) {
     cli(db, &[&["fs", "create"], args].concat());
@@ -518,7 +518,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let (c, out) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
     assert_eq!(c, 409, "{}", String::from_utf8_lossy(&out));
     assert_eq!(set("drained"), 200);
-    // 放置设置：先建副本要求，文件系统级设置引用它们。
+    // 放置设置：先建副本要求，默认策略引用它们。
     for body in [
         "name=two&count=2&selector=&spread_by=",
         "name=ssd&count=1&selector=tier%3Dssd&spread_by=",
@@ -540,7 +540,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert!(
         pol.contains(&format!(
             "\"default_policy\":{{\"durable_requirement\":{two},\"min_copies\":null,\"read\":null,\"write\":{{\"concurrent_copies\":\"all\",\"cache\":{ssd},\"ttl\":60}}}}"
-        )) && pol.contains("\"used_by\":[\"文件系统级设置 · 预期位置\"]")
+        )) && pol.contains("\"used_by\":[\"默认策略 · 持久副本要求\"]")
             && pol.contains("\"warnings\":[]"),
         "{pol}"
     );
@@ -777,7 +777,7 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
             &["location", "set", name, "--tag", &format!("tier={tier}")],
         );
     }
-    // 预期位置一份，写缓存一份（在 ssd 上），保底 2 份：持久副本和写缓存的副本一起才够。
+    // 持久副本要求一份，写缓存一份（在 ssd 上），保底 2 份：持久副本和写缓存的副本一起才够。
     cli(
         &db,
         &[
@@ -1625,7 +1625,7 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
     let all = get("/api/locations");
     assert!(
         all.contains(
-            "\"named_by\":[\"副本要求 both（文件系统级设置 · 预期位置）\",\"备用存储位置\"]"
+            "\"named_by\":[\"副本要求 both（默认策略 · 持久副本要求）\",\"备用存储位置\"]"
         ),
         "{all}"
     );
@@ -2165,7 +2165,7 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
         "{last}"
     );
     let events = get("/api/events");
-    assert!(events.contains("损坏 1，接入不上 0，隔离 1"), "{events}");
+    assert!(events.contains("损坏 1，读不到 0，隔离 1"), "{events}");
     let list = get("/api/quarantine");
     let d1 = String::from_utf8(http(&addr, "GET", "/api/locations", &[], b"").1).unwrap();
     assert!(d1.contains("\"quarantined_count\":1"), "{d1}");
@@ -2252,7 +2252,7 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
     let events = get("/api/events");
     assert!(events.contains("暂停"), "{events}");
 
-    // 照常修复：要 POST、带防跨站头，要说清哪个存储位置，它要暂停着。
+    // 继续修复：要 POST、带防跨站头，要说清哪个存储位置，它要暂停着。
     assert_eq!(
         http(&addr, "POST", "/api/repair/resume?location=d1", &[], b"").0,
         403
@@ -2263,7 +2263,7 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
     assert_eq!(
         post("/api/tasks/start?task=resume-repair").0,
         400,
-        "照常修复不能不指定存储位置"
+        "继续修复不能不指定存储位置"
     );
     assert_eq!(
         post("/api/tasks/start?task=recheck").0,
@@ -2277,7 +2277,7 @@ fn a_location_that_loses_many_replicas_pauses_repair_until_resumed() {
     let mut done = false;
     for _ in 0..1200 {
         let events = get("/api/events");
-        if events.contains("d1：照常修复：处理 12 份暂缓修复的副本，隔离 12") {
+        if events.contains("d1：继续修复：处理 12 份暂缓修复的副本，隔离 12") {
             done = true;
             break;
         }
@@ -2380,7 +2380,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         http(&addr, "POST", "/api/fs/reserve?percent=100", &[], b"").0,
         403
     );
-    // 文件系统级：整个盘都保留，触到了，写入失败并说明原因。
+    // 整个文件系统：整个盘都保留，触到了，写入失败并说明原因。
     let (c, body) = post("/api/fs/reserve?percent=100");
     assert_eq!(c, 200, "{body}");
     assert!(
@@ -2415,7 +2415,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         assert_eq!(c, 400, "{target}: {body}");
     }
     assert!(get("/api/locations").contains("\"reserve_from\":\"global\""));
-    // 存储位置自己的设置：不保留（明说 bytes=0），整体替换文件系统级的。
+    // 存储位置自己的设置：不保留（明说 bytes=0），整体替换整个文件系统的。
     assert_eq!(post("/api/location/reserve?name=d1&bytes=0").0, 200);
     let locs = get("/api/locations");
     assert!(
@@ -2447,7 +2447,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     assert!(
         get("/api/locations").contains("\"reserve_setting\":{\"bytes\":1048576,\"percent\":2.5}")
     );
-    // 沿用文件系统级的；文件系统级改回内置默认。
+    // 用整个文件系统的；整个文件系统改回内置默认。
     assert_eq!(post("/api/location/reserve?name=d1&inherit=1").0, 200);
     let (c, body) = post("/api/fs/reserve?builtin=1");
     assert_eq!(c, 200, "{body}");
@@ -2467,7 +2467,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
     assert!(get("/api/locations").contains(
         "\"check_every\":2592000000,\"check_every_from\":\"builtin\",\"check_every_setting\":null"
     ));
-    // 文件系统级不定期检查：没有要查的。
+    // 整个文件系统不定期检查：没有要查的。
     let (c, body) = post("/api/periodic-check?every=0");
     assert_eq!(c, 200, "{body}");
     assert!(
@@ -2475,7 +2475,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         "{body}"
     );
     assert!(body.contains("\"next_at\":null"), "{body}");
-    // d1 自己每天一次，整体替换文件系统级的。
+    // d1 自己每天一次，整体替换整个文件系统的。
     assert_eq!(
         post("/api/location/check-every?name=d1&every=86400000").0,
         200
@@ -3371,7 +3371,7 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
     } else {
         (d1.clone(), dir.path().join("d1.away"))
     };
-    // 先关掉自动恢复：等用户上线。
+    // 先关掉自动上线：等用户上线。
     assert!(loc("d1").contains("\"auto_online\":true"), "{}", loc("d1"));
     for bad in ["", "&state=1"] {
         let (c, body) = post(&format!("/api/location/auto-online?name=d1{bad}"));
@@ -3412,7 +3412,7 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
         assert!(out.contains(what), "{args:?}: {out}");
         out
     };
-    let lost = "，不会自动恢复：接回后用 location online d1 上线";
+    let lost = "，不会自动上线：接回后用 location online d1 上线";
     says(&["location", "status"], lost);
     let s = says(&["maintain", "status"], lost);
     assert!(!s.contains("没有待处理的事"), "{s}");
@@ -3427,7 +3427,7 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
         loc("d1").contains("\"reachable\":true")
     });
     assert!(loc("d1").contains("\"online\":false"), "{}", loc("d1"));
-    let back = "存储位置 d1 又能访问了，但不会自动恢复：用 location online d1 上线";
+    let back = "存储位置 d1 又能访问了，但不会自动上线：用 location online d1 上线";
     says(&["location", "status"], back);
     says(&["maintain", "status"], back);
     wait("日志说 d1 又能访问了", &|| event(back));
@@ -3447,11 +3447,11 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
     );
     says(&["maintain", "status"], "没有待处理的事");
 
-    // 打开自动恢复，再拔掉、接回来：又能访问一会儿之后自己回来，记下什么时候离线、什么时候恢复。
+    // 打开自动上线，再拔掉、接回来：又能访问一会儿之后自己回来，记下什么时候离线、什么时候恢复。
     cli(&db, &["location", "set", "d1", "--auto-online", "on"]);
     std::fs::rename(&pulled, &away).unwrap();
-    let lost = "都能访问就自动恢复使用；不想等就用 location online d1 上线";
-    wait("日志说 d1 离线了、会自动恢复", &|| event(lost));
+    let lost = "都能访问就自动上线；不想等就用 location online d1 上线";
+    wait("日志说 d1 离线了、会自动上线", &|| event(lost));
     assert!(
         !loc("d1").contains("\"auto_back_wait\":null")
             && loc("d1").contains("\"auto_back_in\":null"),
@@ -3469,11 +3469,11 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
         );
         l.contains("\"online\":true")
     });
-    wait("日志说 d1 自动恢复了", &|| {
-        event("存储位置 d1 自动恢复了")
+    wait("日志说 d1 自动上线了", &|| {
+        event("存储位置 d1 自动上线了")
     });
     says(&["maintain", "status"], "没有待处理的事");
-    says(&["location", "status"], "意外离线后自动恢复 开");
+    says(&["location", "status"], "离线后自动上线 开");
 
     // 下线：放开它（不再接入）。之后目录里换成了 d2 的身份标记：上线被拒绝，说明这像是 d2。
     assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
@@ -3782,7 +3782,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
         panic!("没有等到：{what}");
     };
 
-    // 确认有效期：默认 1 天，改成 0。
+    // 核对有效期：默认 1 天，改成 0。
     let window = get("/api/fs/check-valid-for");
     assert!(window.contains("\"ms\":86400000,\"set\":false"), "{window}");
     assert_eq!(post("/api/fs/check-valid-for?ms=99999999999").0, 400);
