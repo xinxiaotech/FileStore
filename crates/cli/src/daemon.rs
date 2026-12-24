@@ -1,12 +1,9 @@
 //! 常驻进程（serve、mount）：独占元数据库的锁、后台维护、网页界面和命令行接口。
 
-use std::ffi::OsString;
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clap::Parser;
 use filestore_core::clock::SystemClock;
 use filestore_core::data::DataLayer;
 use filestore_core::locations::{AutoEvent, LiveLocations};
@@ -16,9 +13,9 @@ use filestore_core::storage::LocationId;
 use crate::cli::*;
 use crate::daemon_commands::Service;
 use crate::daemon_lock::DaemonLock;
-use crate::daemon_log::{new_waiting, undecodable_lines};
+use crate::daemon_log::{log_event, new_waiting};
 use crate::open::*;
-use crate::{files, mounts, remote};
+use crate::{mounts, remote};
 
 pub(crate) struct Daemon {
     pub(crate) _lock: DaemonLock,
@@ -244,17 +241,8 @@ fn lost_text(files: &[String]) -> Option<String> {
     })
 }
 
-/// 启动后台维护，可选地启动网页界面。
-/// `stop`：让这个进程像收到退出信号一样停止，网页上的“停止”用它。
-pub(crate) fn start_daemon(
-    o: Opened,
-    web: Option<&str>,
-    webdav: bool,
-    stop: Arc<dyn Fn() + Send + Sync>,
-) -> Result<Daemon, Failure> {
-    use filestore_core::maintenance::Event;
-    let lock = DaemonLock::acquire(&o.db_path)?;
-    filestore_core::recovery::clean_leftovers(&o.db_path, None);
+/// 启动时在终端上说的：元数据库在哪、快照怎么做，和要提醒的几件事。
+fn announce(o: &Opened) -> Result<(), Failure> {
     let snapshots = match filestore_core::snapshot::every(&o.meta) {
         Ok(every) if every.value == filestore_core::snapshot::Every::Off => {
             "快照设成了不定期做，只在手动时做：filestore metadata snapshot create".to_string()
@@ -278,6 +266,66 @@ pub(crate) fn start_daemon(
     if let Some(h) = crate::status_cmd::hold_text(&o.meta)? {
         eprintln!("注意：{h}");
     }
+    Ok(())
+}
+
+/// 每次探测之前要做的，返回要探测的存储位置：放开不要了的，接入新添加的和又能访问了的，记下在等用户
+/// 上线的。
+fn watch(
+    live: Arc<LiveLocations>,
+    layer: Arc<DataLayer>,
+    drivers: Arc<dyn filestore_core::storage::DriverSource>,
+    events: &Arc<filestore_core::events::Events>,
+) -> impl Fn() -> Vec<Arc<filestore_core::storage::managed::ManagedStore>> + Send + 'static {
+    let log = events.clone();
+    let added = events.clone();
+    let recovered: Arc<dyn Fn(AutoEvent) + Send + Sync> = {
+        let log = events.clone();
+        Arc::new(move |e| {
+            let line = e.describe();
+            eprintln!("{line}");
+            log.push(line);
+        })
+    };
+    let seen = std::sync::Mutex::new(Vec::new());
+    let note = move |live: &LiveLocations| {
+        let now = live.waiting();
+        for line in new_waiting(&mut seen.lock().unwrap(), now) {
+            eprintln!("{line}");
+            log.push(line);
+        }
+    };
+    live.start_auto_online();
+    // 启动时没接入的，马上说明。
+    note(&live);
+    // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
+    move || {
+        live.release_taken_offline(&layer);
+        live.check_released();
+        // 命令行在别的进程里添加的：接入它们，不用重新启动。
+        for name in live.attach_added(&layer, &drivers) {
+            let line = format!("接入了新添加的存储位置 {name}");
+            eprintln!("{line}");
+            added.push(line);
+        }
+        // 意外离线的又能访问够久了，自动上线。
+        live.auto_online(&layer, &drivers, std::time::Instant::now(), &recovered);
+        note(&live);
+        live.managed()
+    }
+}
+
+/// 启动后台维护，可选地启动网页界面。
+/// `stop`：让这个进程像收到退出信号一样停止，网页上的“停止”用它。
+pub(crate) fn start_daemon(
+    o: Opened,
+    web: Option<&str>,
+    webdav: bool,
+    stop: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Daemon, Failure> {
+    let lock = DaemonLock::acquire(&o.db_path)?;
+    filestore_core::recovery::clean_leftovers(&o.db_path, None);
+    announce(&o)?;
     let fs = Arc::new(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
@@ -311,133 +359,19 @@ pub(crate) fn start_daemon(
         live: o.live.clone(),
         drivers: o.drivers.clone(),
     };
-    let handler: Arc<remote::Handler> = Arc::new(
-        move |args: Vec<OsString>,
-              stdin: &mut dyn Read,
-              out: &mut dyn Write,
-              client: &remote::Client<'_>| {
-            let cli = Cli::try_parse_from(std::iter::once("filestore".into()).chain(args))
-                .map_err(|e| e.to_string())?;
-            let mut io = files::Io { stdin, out };
-            let run = || service.run(cli.command, &mut io, client);
-            filestore_core::util::caught(run).unwrap_or_else(|why| {
-                let line = format!("执行命令时遇到程序错误：{why}");
-                service.events.push_crash(line.clone());
-                Err(line)
-            })
-        },
-    );
-    let listener = remote::Listener::start(&o.db_path, handler)
+    let listener = remote::Listener::start(&o.db_path, service.into_handler())
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let log = events.clone();
     let notes = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
-        {
-            let (live, layer, log) = (o.live.clone(), o.layer.clone(), events.clone());
-            let added = events.clone();
-            let drivers = o.drivers;
-            let recovered: Arc<dyn Fn(AutoEvent) + Send + Sync> = {
-                let log = events.clone();
-                Arc::new(move |e| {
-                    let line = e.describe();
-                    eprintln!("{line}");
-                    log.push(line);
-                })
-            };
-            let seen = std::sync::Mutex::new(Vec::new());
-            let note = move |live: &LiveLocations| {
-                let now = live.waiting();
-                for line in new_waiting(&mut seen.lock().unwrap(), now) {
-                    eprintln!("{line}");
-                    log.push(line);
-                }
-            };
-            live.start_auto_online();
-            // 启动时没接入的，马上说明。
-            note(&live);
-            // 每次探测之前，先放开期望状态改成了下线的（可能是命令行在别的进程里改的）。
-            move || {
-                live.release_taken_offline(&layer);
-                live.check_released();
-                // 命令行在别的进程里添加的：接入它们，不用重新启动。
-                for name in live.attach_added(&layer, &drivers) {
-                    let line = format!("接入了新添加的存储位置 {name}");
-                    eprintln!("{line}");
-                    added.push(line);
-                }
-                // 意外离线的又能访问够久了，自动上线。
-                live.auto_online(&layer, &drivers, std::time::Instant::now(), &recovered);
-                note(&live);
-                live.managed()
-            }
-        },
+        watch(o.live.clone(), o.layer.clone(), o.drivers.clone(), &events),
         o.live.clone(),
         tasks.clone(),
         Default::default(),
         {
             let meta = o.meta.clone();
-            move |e| {
-                if let Event::Undecodable(news) = &e {
-                    for line in undecodable_lines(&meta, news) {
-                        eprintln!("{line}");
-                        log.push(line);
-                    }
-                    return;
-                }
-                if let Event::Crashed(m) = &e {
-                    let line = format!("后台任务出错：{m}");
-                    if log.push_crash(line.clone()) {
-                        eprintln!("{line}");
-                    }
-                    return;
-                }
-                let cancelled = |c: bool| if c { "（已取消）" } else { "" };
-                let line = match e {
-                    Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
-                    Event::Reconciled(r)
-                        if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
-                    {
-                        Some(format!(
-                            "调和{}：复制 {}，移除 {}，未达成 {}，出错 {}{}",
-                            cancelled(r.cancelled),
-                            r.copied,
-                            r.removed,
-                            r.unsatisfied,
-                            r.failed,
-                            r.protected_note()
-                        ))
-                    }
-                    // 什么也没改的不记（和任务页的最近结束的任务一样）。
-                    Event::Rechecked(r) => {
-                        let report = filestore_core::tasks::Report::Recheck(r);
-                        (report.cancelled() || report.changed_anything()).then(|| report.message())
-                    }
-                    Event::PeriodicChecked(r) => {
-                        let report = filestore_core::tasks::Report::PeriodicCheck(r);
-                        (report.cancelled() || report.changed_anything()).then(|| report.message())
-                    }
-                    Event::Checked(r) => Some(filestore_core::tasks::Report::Check(r).message()),
-                    Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
-                        "回收了 {} 个 object{}",
-                        r.removed,
-                        cancelled(r.cancelled)
-                    )),
-                    Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
-                        Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
-                    }
-                    Event::Snapshot(r) => Some(r.message()),
-                    Event::Rewritten(r) => {
-                        (r.rewritten + r.damaged + r.failed > 0).then(|| r.message())
-                    }
-                    Event::Failed(m) => Some(format!("后台任务出错：{m}")),
-                    _ => None,
-                };
-                if let Some(line) = line {
-                    eprintln!("{line}");
-                    log.push(line);
-                }
-            }
+            move |e| log_event(e, &meta, &log)
         },
     );
     let web = match web {
@@ -498,6 +432,7 @@ pub(crate) fn start_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use filestore_core::storage::memory::{MemoryDriver, Op};
     use filestore_core::storage::{Config, Driver};
 

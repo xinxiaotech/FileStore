@@ -1,7 +1,10 @@
 //! 常驻进程执行命令行转来的命令（哪些会转来见 `Command::way`）。
 
+use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
+use clap::Parser;
 use filestore_core::data::DataLayer;
 use filestore_core::locations::LiveLocations;
 use filestore_core::meta::Meta;
@@ -27,6 +30,26 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    /// 命令行接口用它执行转来的命令；执行时崩溃的只算这条命令失败，也记成事件。
+    pub(crate) fn into_handler(self) -> Arc<remote::Handler> {
+        Arc::new(
+            move |args: Vec<OsString>,
+                  stdin: &mut dyn Read,
+                  out: &mut dyn Write,
+                  client: &remote::Client<'_>| {
+                let cli = Cli::try_parse_from(std::iter::once("filestore".into()).chain(args))
+                    .map_err(|e| e.to_string())?;
+                let mut io = files::Io { stdin, out };
+                let run = || self.run(cli.command, &mut io, client);
+                filestore_core::util::caught(run).unwrap_or_else(|why| {
+                    let line = format!("执行命令时遇到程序错误：{why}");
+                    self.events.push_crash(line.clone());
+                    Err(line)
+                })
+            },
+        )
+    }
+
     /// 命令里本机的相对路径按 `client` 的当前目录算。
     pub(crate) fn run(
         &self,

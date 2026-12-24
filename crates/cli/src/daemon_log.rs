@@ -1,6 +1,8 @@
 //! 常驻进程自己说的话：后台发生的事写成日志和网页事件里的一行。
 
+use filestore_core::events::Events;
 use filestore_core::locations::Waiting;
+use filestore_core::maintenance::Event;
 use filestore_core::meta::Meta;
 
 /// 新发现的解不开的 object 写成日志里的几行，说出是哪个文件；很多时只列前几个。
@@ -49,6 +51,67 @@ pub(crate) fn new_waiting(seen: &mut Vec<Waiting>, now: Vec<Waiting>) -> Vec<Str
         .collect();
     *seen = now;
     lines
+}
+
+/// 后台维护报告的一件事：值得说的写进日志，也记成网页上的事件。
+pub(crate) fn log_event(e: Event, meta: &Meta, log: &Events) {
+    if let Event::Undecodable(news) = &e {
+        for line in undecodable_lines(meta, news) {
+            eprintln!("{line}");
+            log.push(line);
+        }
+        return;
+    }
+    if let Event::Crashed(m) = &e {
+        let line = format!("后台任务出错：{m}");
+        if log.push_crash(line.clone()) {
+            eprintln!("{line}");
+        }
+        return;
+    }
+    let cancelled = |c: bool| if c { "（已取消）" } else { "" };
+    let line = match e {
+        Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
+        Event::Reconciled(r)
+            if r.cancelled || r.copied + r.removed + r.protected + r.failed > 0 =>
+        {
+            Some(format!(
+                "调和{}：复制 {}，移除 {}，未达成 {}，出错 {}{}",
+                cancelled(r.cancelled),
+                r.copied,
+                r.removed,
+                r.unsatisfied,
+                r.failed,
+                r.protected_note()
+            ))
+        }
+        // 什么也没改的不记（和任务页的最近结束的任务一样）。
+        Event::Rechecked(r) => {
+            let report = filestore_core::tasks::Report::Recheck(r);
+            (report.cancelled() || report.changed_anything()).then(|| report.message())
+        }
+        Event::PeriodicChecked(r) => {
+            let report = filestore_core::tasks::Report::PeriodicCheck(r);
+            (report.cancelled() || report.changed_anything()).then(|| report.message())
+        }
+        Event::Checked(r) => Some(filestore_core::tasks::Report::Check(r).message()),
+        Event::Reclaimed(r) if r.cancelled || r.removed > 0 => Some(format!(
+            "回收了 {} 个 object{}",
+            r.removed,
+            cancelled(r.cancelled)
+        )),
+        Event::Evicted(r) if r.cancelled || r.evicted > 0 => {
+            Some(format!("{}{}", r.message(), cancelled(r.cancelled)))
+        }
+        Event::Snapshot(r) => Some(r.message()),
+        Event::Rewritten(r) => (r.rewritten + r.damaged + r.failed > 0).then(|| r.message()),
+        Event::Failed(m) => Some(format!("后台任务出错：{m}")),
+        _ => None,
+    };
+    if let Some(line) = line {
+        eprintln!("{line}");
+        log.push(line);
+    }
 }
 
 #[cfg(test)]
