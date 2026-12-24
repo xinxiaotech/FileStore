@@ -16,84 +16,18 @@ use filestore_web::MountFlags;
 
 use crate::cli::*;
 use crate::client::{forward, running_daemon};
-use crate::daemon::{DaemonLock, modifies_files};
+use crate::daemon::DaemonLock;
 use crate::drivers_cmd::{drivers, parse_config};
 use crate::open::*;
 use crate::{blob, files, serve};
 
 pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
-    // 测这台机器上的普通目录：和元数据库没有关系。
-    if let Command::File(files::FileCommand::SpeedTest {
-        dir, mounted: true, ..
-    }) = &cli.command
-    {
-        return crate::speed_cmd::os_dir(dir);
-    }
-    if matches!(
-        cli.command,
-        Command::File(_)
-            | Command::Blob(_)
-            | Command::Mount { .. }
-            | Command::Umount { .. }
-            | Command::Mounts { .. }
-            | Command::Location(
-                LocationCommand::Online { .. }
-                    | LocationCommand::Status
-                    | LocationCommand::SpeedTest { last: false, .. }
-                    | LocationCommand::Encrypt { .. }
-            )
-            | Command::Key(KeyCommand::Import { .. } | KeyCommand::Change { .. })
-            | Command::Maintain(
-                MaintainCommand::Status
-                    | MaintainCommand::Tasks
-                    | MaintainCommand::Check { .. }
-                    | MaintainCommand::Reconcile { .. }
-                    | MaintainCommand::Reclaim { .. }
-                    | MaintainCommand::Compact { .. }
-                    | MaintainCommand::Rewrite { .. }
-                    | MaintainCommand::Waiting
-                    | MaintainCommand::DropWaiting { .. }
-                    | MaintainCommand::Quarantine(_)
-                    | MaintainCommand::ResumeRepair { .. }
-            )
-            | Command::Location(
-                LocationCommand::Set { dry_run: true, .. }
-                    | LocationCommand::Remove { dry_run: true, .. }
-            )
-            | Command::Metadata(
-                MetadataCommand::Backup { .. }
-                    | MetadataCommand::Snapshot { .. }
-                    | MetadataCommand::Snapshots
-            )
-    ) && let Some(db) = &cli.db
+    let way = cli.command.way();
+    if matches!(way, Way::Daemon | Way::DaemonOrAlone)
+        && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
-        if let Command::Mount { web: Some(_), .. } = &cli.command {
-            return Err("服务已经在运行，网页界面请用它自己的地址".into());
-        }
-        if let Command::Location(
-            c @ (LocationCommand::Set { dry_run: true, .. }
-            | LocationCommand::Remove { dry_run: true, .. }),
-        ) = &cli.command
-        {
-            previewed(c)?;
-        }
         return forward(&cli.command, &ep);
-    }
-    if let Command::Mounts { action: None } = &cli.command {
-        return recorded_mounts(&cli.db);
-    }
-    if let Command::Mounts {
-        action: Some(MountsCommand::Auto {
-            mountpoint,
-            off: true,
-        }),
-    } = &cli.command
-    {
-        return drop_recorded_mount(&cli.db, mountpoint);
-    }
-    if matches!(cli.command, Command::Umount { .. } | Command::Mounts { .. }) {
-        return Err("没有运行中的 serve 或 mount".into());
     }
     if let Command::Maintain(
         MaintainCommand::Check { wait }
@@ -127,7 +61,9 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         filestore_core::recovery::clean_leftovers(db, None);
     }
     let _guard = match &cli.db {
-        Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
+        Some(db) if matches!(way, Way::HereAlone | Way::DaemonOrAlone) => {
+            DaemonLock::hold_while_modifying(db)?
+        }
         _ => None,
     };
     let db = &cli.db;
@@ -158,8 +94,18 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             };
             serve::mount(db, mountpoint, flags, web, webdav, subtree)
         }
-        // 上面已经处理：有常驻进程就转给它，没有就报错。
-        Command::Umount { .. } | Command::Mounts { .. } => unreachable!(),
+        // 到这里说明没有常驻进程。
+        Command::Mounts { action: None } => recorded_mounts(db),
+        Command::Mounts {
+            action:
+                Some(MountsCommand::Auto {
+                    mountpoint,
+                    off: true,
+                }),
+        } => drop_recorded_mount(db, &mountpoint),
+        Command::Umount { .. } | Command::Mounts { .. } => {
+            Err("没有运行中的 serve 或 mount".into())
+        }
     }
 }
 
@@ -503,12 +449,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             dry_run,
         } => {
             if dry_run {
-                let c = LocationCommand::Remove {
-                    name,
-                    force,
-                    dry_run,
-                };
-                return preview_first(db, c, true);
+                return preview_first(db, &name, &[LocationChange::Remove], true);
             }
             let removed = if force {
                 // 会读不到多少总要先说出来，算不出来就不移除。能走到这里说明没有常驻进程。
@@ -614,22 +555,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 return Err(NOTHING_TO_PREVIEW.into());
             }
             if !changes.is_empty() {
-                let c = LocationCommand::Set {
-                    name: name.clone(),
-                    tags: tags.clone(),
-                    clear_tags,
-                    desired: desired
-                        .filter(|d| matches!(d, DesiredState::Enabled | DesiredState::Drained))
-                        .map(|d| locations::desired_name(d).to_string()),
-                    no_fallback,
-                    reserve: None,
-                    inherit_reserve: false,
-                    check_every: None,
-                    inherit_check_every: false,
-                    dry_run: true,
-                    auto_online: None,
-                };
-                preview_first(db, c, dry_run)?;
+                preview_first(db, &name, &changes, dry_run)?;
             }
             if dry_run {
                 return Ok(());
@@ -727,7 +653,7 @@ fn set_changes(
 }
 
 /// 带着 `--dry-run` 的 `location set`、`location remove` 预览哪个存储位置的什么改动。参数不合理、
-/// 没有可以预览的改动时说明，转给常驻进程之前就要核对。
+/// 没有可以预览的改动时说明。
 fn previewed(c: &LocationCommand) -> Result<(&str, Vec<LocationChange>), Failure> {
     match c {
         LocationCommand::Remove { name, .. } => Ok((name, vec![LocationChange::Remove])),
@@ -753,20 +679,54 @@ fn previewed(c: &LocationCommand) -> Result<(&str, Vec<LocationChange>), Failure
     }
 }
 
-/// 改之前先给出预览。`c` 是带着 `--dry-run` 的命令：有常驻进程时转给它（存储位置被它占着，只有它看得
-/// 到空间和在不在线），没有时在这里接入存储位置来算。`only` 是用户只要预览：这时算不出来就报错，
-/// 否则说一声、照样改。
-fn preview_first(db: &Option<PathBuf>, c: LocationCommand, only: bool) -> Result<(), Failure> {
+/// 只预览这些改动的命令行参数（不含程序名）。
+fn preview_args(name: &str, changes: &[LocationChange]) -> Vec<String> {
+    let mut flags = Vec::new();
+    for c in changes {
+        match c {
+            LocationChange::Remove => {
+                return ["location", "remove", "--dry-run", "--", name]
+                    .map(String::from)
+                    .into();
+            }
+            // 预览的是整体替换成这些。
+            LocationChange::Tags(tags) => {
+                flags.push("--clear-tags".to_string());
+                flags.extend(tags.iter().map(|(k, v)| format!("--tag={k}={v}")));
+            }
+            LocationChange::Enable => flags.push("--desired=enabled".into()),
+            LocationChange::Drain { fallback } => {
+                flags.push("--desired=drained".into());
+                flags.extend((!fallback).then(|| "--no-fallback".into()));
+            }
+        }
+    }
+    let mut args = ["location", "set", "--dry-run"].map(String::from).to_vec();
+    args.extend(flags);
+    args.extend(["--".into(), name.into()]);
+    args
+}
+
+/// 改之前先给出预览。有常驻进程时请它算（存储位置被它占着，只有它看得到空间和在不在线），没有时在
+/// 这里接入存储位置来算。`only` 是用户只要预览：这时算不出来就报错，否则说一声、照样改。
+fn preview_first(
+    db: &Option<PathBuf>,
+    name: &str,
+    changes: &[LocationChange],
+    only: bool,
+) -> Result<(), Failure> {
     let result = (|| {
-        // 只要预览时能走到这里，说明没有常驻进程：有的话整条命令已经转给它了。
         if let Some(path) = db
             && let Some(ep) = running_daemon(path)?
         {
-            return forward(&Command::Location(c), &ep);
+            let args: Vec<_> = preview_args(name, changes)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            return crate::remote::call(&ep, &args, None, &mut std::io::stdout().lock());
         }
         let o = open_all(db, Need::Report)?;
-        let (name, changes) = previewed(&c)?;
-        preview_here(&o, name, &changes).map(drop)
+        preview_here(&o, name, changes).map(drop)
     })();
     match result {
         Err(e) if !only => {
@@ -2752,6 +2712,12 @@ pub(crate) fn quarantine(
 }
 
 pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), Failure> {
+    if let files::FileCommand::SpeedTest {
+        dir, mounted: true, ..
+    } = &cmd
+    {
+        return crate::speed_cmd::os_dir(dir);
+    }
     // 只有读写文件内容的命令才需要存储位置；ls、stat、mkdir、rm 等只动元数据。
     let need = if matches!(
         cmd,

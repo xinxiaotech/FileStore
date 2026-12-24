@@ -33,7 +33,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - 改了 Windows 或 macOS 相关代码：在本机用交叉检查确认能编译，**带和不带 `--features winfsp` 两种都要查**（不带时用的是“不支持挂载”的桩函数，改了挂载相关函数的参数要同步改它）。例如 `env CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --target x86_64-pc-windows-gnu -p filestore-cli [--features winfsp]`。macOS 的挂载前端需要临时把 `crates/fuse/Cargo.toml` 里 fuser 的特性设为 `["macos-no-mount"]` 才能交叉检查，检查完必须还原。
 - CI（`.github/workflows/ci.yml`）有 Linux、macOS、Windows 的测试，网页前端核对，Windows 上用真实 WinFsp 的挂载冒烟测试。
 
-- 给会被转发的命令（`file`、`blob`、`mount`、`umount`、`mounts`、`location online|status|speed-test`、`location set|remove` 的 `--dry-run`、`maintain status|tasks|check|reconcile|reclaim|compact`、`metadata backup|snapshot|snapshots`）加参数时，要同时改 `client.rs`（重建转发的参数）和 `daemon.rs`（常驻进程里的处理）。
+- 一条命令在哪里做（转给常驻进程、只在这个进程里、要不要独占），只写在 `cli.rs` 的 `Command::way`。命令行把参数和当前目录原样转过去，由 `daemon.rs` 的 `Service::run` 执行；加命令时这两处不补，编译不过。参数里有本机路径的，在那里用 `client.path` 按命令行的当前目录算。
 - 改元数据库的表结构：改 `crates/core/src/meta.rs` 里的 `SCHEMA`，并把 `SCHEMA_VERSION` 加一（只加不减，改了里面存的内容的写法也要加）。第一个 release 之前不写升级步骤：别的版本的元数据库、备份、快照都拒绝打开，也不改动它们。第一个 release 之后，`OLDEST_VERSION` 停在那时的版本，每次改表在 `upgrade` 里加一步，并配一个从上一版升上来的测试。
 
 ## 其他测试

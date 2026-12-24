@@ -1260,6 +1260,51 @@ fn commands_coexist_with_a_running_serve() {
             .success()
     );
     assert_eq!(std::fs::read(&saved).unwrap(), b"blob data");
+    // 相对路径按命令行的当前目录算，不是 serve 的；参数原样转过去，不管写在哪里、是不是 UTF-8。
+    let here = dir.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    std::fs::write(here.join("in.txt"), b"relative").unwrap();
+    let run_here = |args: &[&std::ffi::OsStr]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.current_dir(&here).args(args).arg("--db").arg(&db);
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        o
+    };
+    let words = |line: &'static str| line.split(' ').map(AsRef::as_ref).collect::<Vec<_>>();
+    run_here(&words("file put /docs/rel.txt --file ./in.txt"));
+    run_here(&words("metadata backup sub.db --plain"));
+    assert!(here.join("sub.db").exists());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"odd-\xff.db");
+        run_here(&["metadata".as_ref(), "backup".as_ref(), odd]);
+        assert!(here.join(odd).exists());
+    }
+    let mut read = words("blob read --out out.bin --offset 5");
+    read.push(id.as_ref());
+    let o = run_here(&read);
+    assert!(o.stdout.is_empty());
+    assert_eq!(std::fs::read(here.join("out.bin")).unwrap(), b"data");
+    // 不带 --dry-run 的设置也先请 serve 算预览，再改。
+    let o = run_here(&words(
+        "location set disk1 --tag kind=hdd --desired drained --no-fallback",
+    ));
+    let said = text(&o);
+    assert!(
+        said.starts_with("预览") && !said.contains("没能预览"),
+        "{said}"
+    );
+    run_here(&words("location cancel-drain disk1"));
+    assert!(text(&run(&["location", "list"])).contains("enabled  [kind=hdd]"));
+    // serve 那边不合要求的参数一样拒绝，说的是同一句话。
+    let o = run(&["location", "set", "disk1", "--dry-run"]);
+    assert!(
+        !o.status.success() && text(&o).contains("--dry-run 只预览"),
+        "{}",
+        text(&o)
+    );
     // 连接信息只有本人能读；令牌不对的连接被拒绝，什么也执行不了。
     let ep = dir.path().join("fs.db.daemon.addr");
     #[cfg(unix)]
@@ -1273,7 +1318,7 @@ fn commands_coexist_with_a_running_serve() {
     let text_ep = std::fs::read_to_string(&ep).unwrap();
     let cmd_addr = text_ep.split(' ').next().unwrap();
     let mut c = TcpStream::connect(cmd_addr).unwrap();
-    c.write_all(b"FILESTORE-CLI 1 wrong\n").unwrap();
+    c.write_all(b"FILESTORE-CLI 2 wrong\n").unwrap();
     let mut reply = Vec::new();
     c.read_to_end(&mut reply).unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("令牌不对"));

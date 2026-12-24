@@ -5,11 +5,12 @@
 //! 再把输出和结果带回来。这个文件只是线索：有没有常驻进程以 `.daemon` 锁为准。
 //!
 //! 帧格式：
-//! - 请求：一行 `FILESTORE-CLI 1 <令牌>`，参数个数（u32），每个参数（u32 长度加内容），
+//! - 请求：一行 `FILESTORE-CLI 2 <令牌>`，命令行的当前目录（u32 长度加内容），参数个数（u32），每个参数（同样），
 //!   随后是标准输入的若干块（u32 长度加内容），长度 0 表示结束。
 //! - 回应：若干帧（1 字节类型、u32 长度、内容）：1 标准输出，2 标准错误，3 结束（内容 1 字节，
 //!   0 成功、1 失败），4 进度（马上显示在标准错误上）。
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const MAGIC: &str = "FILESTORE-CLI 1";
+const MAGIC: &str = "FILESTORE-CLI 2";
 const OUT: u8 = 1;
 const ERR: u8 = 2;
 const DONE: u8 = 3;
@@ -67,22 +68,37 @@ fn publish(db: &Path, ep: &Endpoint) -> io::Result<()> {
 }
 
 /// 常驻进程这一侧：收到命令后执行。参数是命令行参数（不含程序名）、标准输入和输出、发来命令的那一头。
-pub type Handler = dyn Fn(Vec<String>, &mut dyn Read, &mut dyn Write, &Client<'_>) -> Result<(), String>
+pub type Handler = dyn Fn(Vec<OsString>, &mut dyn Read, &mut dyn Write, &Client<'_>) -> Result<(), String>
     + Send
     + Sync;
 
 /// 发来命令、等着结果的命令行。
-pub struct Client<'a>(&'a TcpStream);
+pub struct Client<'a> {
+    stream: &'a TcpStream,
+    /// 它的当前目录；不知道时是空的。
+    dir: PathBuf,
+}
 
 impl Client<'_> {
     /// 命令行已经退出（比如按了 Ctrl-C）。标准输入读完之后才看得出来。
     pub fn gone(&self) -> bool {
-        filestore_web::http::peer_gone(self.0)
+        filestore_web::http::peer_gone(self.stream)
+    }
+
+    /// 它给的一个本机路径：相对的按它的当前目录算。
+    pub fn path(&self, p: &Path) -> Result<PathBuf, String> {
+        if self.dir.as_os_str().is_empty() && !p.has_root() {
+            return Err(format!(
+                "不知道现在在哪个目录，请写完整的路径：{}",
+                p.display()
+            ));
+        }
+        Ok(self.dir.join(p))
     }
 
     /// 告诉它进行到哪里了。
     pub fn note(&self, text: &str) {
-        let _ = write_frame(&mut &*self.0, NOTE, text.as_bytes());
+        let _ = write_frame(&mut &*self.stream, NOTE, text.as_bytes());
     }
 }
 
@@ -159,6 +175,31 @@ fn read_line(r: &mut impl Read) -> io::Result<String> {
     Err(io::Error::other("请求头太长"))
 }
 
+/// 一个参数或路径：在 Unix 上原样，在 Windows 上换成 UTF-8。
+fn write_os(w: &mut impl Write, s: &OsStr) -> io::Result<()> {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(s);
+    #[cfg(not(unix))]
+    let text = s.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = text.as_bytes();
+    w.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    w.write_all(bytes)
+}
+
+fn read_os(r: &mut impl Read) -> io::Result<OsString> {
+    let n = read_u32(r)?;
+    if n > MAX_ARG_LEN {
+        return Err(io::Error::other("参数太长"));
+    }
+    let mut b = vec![0u8; n as usize];
+    r.read_exact(&mut b)?;
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStringExt::from_vec(b));
+    #[cfg(not(unix))]
+    return Ok(String::from_utf8_lossy(&b).into_owned().into());
+}
+
 fn write_frame(w: &mut impl Write, tag: u8, data: &[u8]) -> io::Result<()> {
     w.write_all(&[tag])?;
     w.write_all(&(data.len() as u32).to_be_bytes())?;
@@ -219,20 +260,14 @@ fn serve_one(stream: TcpStream, token: &str, handler: &Handler) -> io::Result<()
         write_frame(&mut &stream, ERR, "令牌不对".as_bytes())?;
         return write_frame(&mut &stream, DONE, &[1]);
     }
+    let dir = PathBuf::from(read_os(&mut input)?);
     let argc = read_u32(&mut input)?;
     if argc > MAX_ARGS {
         return Err(io::Error::other("参数太多"));
     }
-    let mut args = Vec::new();
-    for _ in 0..argc {
-        let n = read_u32(&mut input)?;
-        if n > MAX_ARG_LEN {
-            return Err(io::Error::other("参数太长"));
-        }
-        let mut b = vec![0u8; n as usize];
-        input.read_exact(&mut b)?;
-        args.push(String::from_utf8_lossy(&b).into_owned());
-    }
+    let args = (0..argc)
+        .map(|_| read_os(&mut input))
+        .collect::<io::Result<Vec<_>>>()?;
     // 标准输入可能很久才来，不再限时。
     stream.set_read_timeout(None)?;
     let mut stdin = ChunkReader {
@@ -244,7 +279,15 @@ fn serve_one(stream: TcpStream, token: &str, handler: &Handler) -> io::Result<()
         stream: &stream,
         tag: OUT,
     });
-    let result = handler(args, &mut stdin, &mut out, &Client(&stream));
+    let result = handler(
+        args,
+        &mut stdin,
+        &mut out,
+        &Client {
+            stream: &stream,
+            dir,
+        },
+    );
     out.flush()?;
     drop(out);
     // 命令没读完的输入要读掉：带着没读的数据关闭连接会让对方收到“连接被重置”，丢掉已发出的输出。
@@ -264,7 +307,7 @@ fn serve_one(stream: TcpStream, token: &str, handler: &Handler) -> io::Result<()
 /// 作为 `Err` 返回（已经是可以直接显示的说明）。
 pub fn call(
     ep: &Endpoint,
-    args: &[String],
+    args: &[OsString],
     stdin: Option<&mut dyn Read>,
     stdout: &mut dyn Write,
 ) -> Result<(), String> {
@@ -278,12 +321,12 @@ pub fn call(
     {
         let mut w = BufWriter::new(&stream);
         writeln!(w, "{MAGIC} {}", ep.token).map_err(io_err)?;
+        let dir = std::env::current_dir().unwrap_or_default();
+        write_os(&mut w, dir.as_os_str()).map_err(io_err)?;
         w.write_all(&(args.len() as u32).to_be_bytes())
             .map_err(io_err)?;
         for a in args {
-            w.write_all(&(a.len() as u32).to_be_bytes())
-                .map_err(io_err)?;
-            w.write_all(a.as_bytes()).map_err(io_err)?;
+            write_os(&mut w, a).map_err(io_err)?;
         }
         if let Some(src) = stdin {
             let mut buf = vec![0u8; CHUNK];
