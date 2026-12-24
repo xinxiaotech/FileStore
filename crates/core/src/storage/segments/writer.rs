@@ -499,6 +499,7 @@ impl Engine {
         let needs = s.index.needs();
         !s.index.deleted.is_empty()
             || !s.index.gone.is_empty()
+            || s.stuck.is_some()
             || (s.index.segments.values())
                 .any(|seg| s.index.unused(seg, &needs) || self.idle_active(seg))
             || self.spare_missing.load(Ordering::Relaxed)
@@ -540,6 +541,16 @@ impl Engine {
     }
 
     fn flush_deletes(&self) -> Result<(), StorageError> {
+        let r = self.write_deletes();
+        self.lock().stuck = match &r {
+            // 盘满了时再删一些才可能腾出空间，照样接受。
+            Err(StorageError::NoSpace) | Ok(()) => None,
+            Err(e) => Some(e.clone()),
+        };
+        r
+    }
+
+    fn write_deletes(&self) -> Result<(), StorageError> {
         loop {
             let (mut s, w) = self.take_writer(self.lock());
             let needs = s.index.needs();

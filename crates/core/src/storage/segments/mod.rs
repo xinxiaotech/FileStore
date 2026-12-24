@@ -76,6 +76,8 @@ struct State {
     /// 写的人拿走，写完放回来：同一时刻只有一个在写。
     writer: Option<Writer>,
     closed: bool,
+    /// 上一次删除记录写不下去的原因：写成一次之前，再删的都这样拒绝，不然说删掉了、以后又出现。
+    stuck: Option<StorageError>,
 }
 
 struct Dropped {
@@ -128,6 +130,7 @@ impl Engine {
                     active: loaded.active,
                 }),
                 closed: false,
+                stuck: None,
             }),
             changed: Condvar::new(),
             merging: Mutex::new(None),
@@ -254,6 +257,9 @@ impl Engine {
         let mut s = self.lock();
         if s.closed {
             return Err(StorageError::Unavailable);
+        }
+        if let (Some(why), true) = (&s.stuck, s.index.objects.contains_key(&id)) {
+            return Err(why.clone());
         }
         let slot = s.index.delete(id).ok_or(StorageError::NotFound)?;
         let segment = &s.index.segments[&slot];

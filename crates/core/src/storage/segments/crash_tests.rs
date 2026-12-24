@@ -189,6 +189,9 @@ impl Play {
                 match self.engine().delete(oid(n)) {
                     Ok(_) if there => self.model.set(n, Fate::Either),
                     Err(StorageError::NotFound) if !there => {}
+                    // 上一次删除记录没有写下去：没有删。
+                    Err(StorageError::Transient(_))
+                        if there && self.engine().lock().stuck.is_some() => {}
                     r => return Err(format!("删 {n}（在：{there}）：{r:?}")),
                 }
             }

@@ -1115,6 +1115,28 @@ fn many_short_runs_do_not_fill_the_disk_with_directories() {
     (1..300).for_each(|n| assert_eq!(e.get(oid(n), false).unwrap(), [n as u8; 100]));
 }
 
+/// 删除记录写不下去时，再删就报错，不说删掉了；写得下去之后照常。
+#[test]
+fn a_delete_is_refused_while_deletes_cannot_be_written() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [1, 3, 5, 8]);
+    e.delete(oid(1)).unwrap();
+    sim.fault_after(1, Fault::Io);
+    assert!(e.flush().is_err());
+    sim.no_fault();
+    assert!(matches!(e.delete(oid(3)), Err(StorageError::Transient(_))));
+    assert_eq!(e.delete(oid(77)), Err(StorageError::NotFound));
+    assert_there(&e, [3]);
+    assert!(e.has_chores());
+    e.flush().unwrap();
+    e.delete(oid(3)).unwrap();
+    e.flush().unwrap();
+    let e = open(&sim.power_cut(Unsynced::Lost, 1));
+    assert_gone(&e, [1, 3]);
+    assert_there(&e, [5, 8]);
+}
+
 /// 拷过去的时候少了空的 `incoming/`：照样能合并。
 #[test]
 fn a_location_copied_without_its_empty_directories_can_merge() {
