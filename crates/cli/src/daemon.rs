@@ -17,8 +17,8 @@ use filestore_web::MountFlags;
 
 use crate::blob::blob;
 use crate::cli::*;
-use crate::commands::print_tasks;
 use crate::open::*;
+use crate::tasks_cmd::print_tasks;
 use crate::{files, mounts, remote};
 
 /// 常驻进程（serve、mount）运行期间持有的锁：同一个元数据库只能有一个常驻进程，
@@ -550,15 +550,15 @@ impl Service {
                 }),
             ) => {
                 if matches!(c, LocationCommand::Remove { .. }) {
-                    crate::commands::refuse_removal_while_held(meta)?;
+                    crate::location_cmd::refuse_removal_while_held(meta)?;
                 }
                 // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
                 live.attach_added(layer, drivers);
                 live.invalidate();
                 // 读完（空的）标准输入，之后才看得出命令行还在不在。
                 let _ = std::io::copy(io.stdin, &mut std::io::sink());
-                let mut told = crate::commands::told_now_and_then(|t| client.note(&t));
-                crate::commands::preview_location(layer, &c, io.out, &mut |at| {
+                let mut told = crate::location_cmd::told_now_and_then(|t| client.note(&t));
+                crate::location_cmd::preview_location(layer, &c, io.out, &mut |at| {
                     told(at);
                     !client.gone()
                 })?;
@@ -566,7 +566,7 @@ impl Service {
                     files::outln!(
                         io,
                         "没有移除 {name}。看过上面这些，确认要移除：在网页上强制移除，或者停下 serve、mount 之后运行 {}",
-                        crate::commands::force_remove(name)
+                        crate::location_cmd::force_remove(name)
                     );
                 }
                 Ok(())
@@ -577,10 +577,10 @@ impl Service {
                 // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
                 live.attach_added(layer, drivers);
                 live.invalidate();
-                crate::commands::show_location(io.out, meta, layer, live, &name, true)
+                crate::location_cmd::show_location(io.out, meta, layer, live, &name, true)
             }
-            Command::Status => crate::commands::print_status(io.out, meta, layer, live, true),
-            Command::Check { wait } => crate::commands::run_in_daemon(
+            Command::Status => crate::status_cmd::print_status(io.out, meta, layer, live, true),
+            Command::Check { wait } => crate::tasks_cmd::run_in_daemon(
                 tasks,
                 layer,
                 meta,
@@ -590,7 +590,7 @@ impl Service {
                 io.out,
             ),
             Command::Location(LocationCommand::Online { name }) => {
-                let line = crate::commands::bring_online(live, layer, &name)?;
+                let line = crate::location_cmd::bring_online(live, layer, &name)?;
                 files::outln!(io, "{line}");
                 Ok(())
             }
@@ -613,7 +613,7 @@ impl Service {
                     until,
                     ..
                 } = &c
-                    && !crate::commands::end_grace(
+                    && !crate::maintain_cmd::end_grace(
                         layer,
                         meta,
                         location.as_deref(),
@@ -623,7 +623,7 @@ impl Service {
                 {
                     return Ok(());
                 }
-                crate::commands::run_in_daemon(
+                crate::tasks_cmd::run_in_daemon(
                     tasks,
                     layer,
                     meta,
@@ -634,7 +634,7 @@ impl Service {
                 )
             }
             Command::Maintain(MaintainCommand::Waiting(WaitingCommand::List)) => {
-                crate::commands::print_waiting(layer, meta, io.out)
+                crate::waiting_cmd::print_waiting(layer, meta, io.out)
             }
             Command::Maintain(MaintainCommand::Waiting(WaitingCommand::Delete {
                 location,
@@ -642,24 +642,24 @@ impl Service {
                 no_cache,
                 confirm,
             })) => {
-                let what = crate::commands::delete_waiting_of(
+                let what = crate::waiting_cmd::delete_waiting_of(
                     layer, meta, &location, !no_cache, surplus, confirm, io.out,
                 )?;
                 let Some(what) = what else { return Ok(()) };
                 let s = tasks.start_delete_waiting(layer, events, &location, what);
-                crate::commands::follow_to_end(tasks, s, Kind::DeleteWaiting, io.out)
+                crate::tasks_cmd::follow_to_end(tasks, s, Kind::DeleteWaiting, io.out)
             }
             Command::Maintain(MaintainCommand::Quarantine(c)) => {
-                crate::commands::quarantine(layer, meta, c, io.out)
+                crate::quarantine_cmd::quarantine(layer, meta, c, io.out)
             }
             Command::Maintain(MaintainCommand::ResumeRepair { location }) => {
                 let s = tasks
                     .start_resume_repair(layer, events, &location)
                     .map_err(|e| e.to_string())?;
-                crate::commands::follow_to_end(tasks, s, Kind::ResumeRepair, io.out)
+                crate::tasks_cmd::follow_to_end(tasks, s, Kind::ResumeRepair, io.out)
             }
             Command::Metadata(MetadataCommand::Snapshot(SnapshotCommand::Create { wait })) => {
-                crate::commands::run_in_daemon(
+                crate::tasks_cmd::run_in_daemon(
                     tasks,
                     layer,
                     meta,
@@ -672,7 +672,7 @@ impl Service {
             Command::Metadata(MetadataCommand::Backup { dest, plain }) => {
                 let dest = std::path::absolute(client.path(&dest)?)
                     .map_err(|e| format!("{}：{e}", dest.display()))?;
-                crate::commands::backup(meta, &dest, plain, io.out)
+                crate::metadata_cmd::backup(meta, &dest, plain, io.out)
             }
             Command::Location(LocationCommand::Encrypt { name, to, yes }) => {
                 // 可能刚添加，下一次探测还没到：先接入。
@@ -684,7 +684,7 @@ impl Service {
             }
             Command::Key(c) => crate::key_cmd::in_daemon(meta, live, layer, c, io.stdin, io.out),
             Command::Metadata(MetadataCommand::Snapshot(SnapshotCommand::List { .. })) => {
-                crate::commands::print_snapshots(Some(tasks), layer, meta, io.out)
+                crate::metadata_cmd::print_snapshots(Some(tasks), layer, meta, io.out)
             }
             // 不转来的（见 `Command::way`）。
             Command::Fs(_)
@@ -742,10 +742,10 @@ pub(crate) fn start_daemon(
     for w in filestore_core::reserve::unreadable(&o.meta).unwrap_or_default() {
         eprintln!("注意：{w}");
     }
-    if let Some(w) = crate::commands::exposed_text(&o.meta) {
+    if let Some(w) = crate::status_cmd::exposed_text(&o.meta) {
         eprintln!("注意：{w}");
     }
-    if let Some(h) = crate::commands::hold_text(&o.meta)? {
+    if let Some(h) = crate::status_cmd::hold_text(&o.meta)? {
         eprintln!("注意：{h}");
     }
     let fs = Arc::new(

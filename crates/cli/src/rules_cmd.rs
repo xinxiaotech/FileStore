@@ -108,7 +108,7 @@ fn show_rule(fs: &Fs, r: &NewFileRule, io: &mut Io) -> Result<(), String> {
                 if now.saturating_sub(at.0) < 1000 {
                     "刚刚".to_string()
                 } else {
-                    format!(" {}", crate::commands::ago(now, at.0))
+                    format!(" {}", crate::time_text::ago(now, at.0))
                 }
             )
         }

@@ -17,9 +17,9 @@ use filestore_core::storage::LocationId;
 use filestore_core::tasks::{Kind, Tasks};
 
 use crate::cli::{Failure, NoWait};
-use crate::commands::follow;
 use crate::open::{Need, open_all, open_meta};
 use crate::remote;
+use crate::tasks_cmd::follow;
 
 /// 隔两秒说一次在做什么、做到哪里；一样的不重复说。
 fn told(tell: impl Fn(&str)) -> impl FnMut(&str, usize, usize) {
@@ -95,7 +95,7 @@ pub(crate) fn print_last(db: &Option<PathBuf>, name: &str) -> Result<(), Failure
     let meta = open_meta(db, true)?;
     match benchmark::last(&meta, id_of(&meta, name)?).map_err(|e| e.to_string())? {
         Some(r) => {
-            let ago = crate::commands::ago(SystemClock.now().0, r.at_ms);
+            let ago = crate::time_text::ago(SystemClock.now().0, r.at_ms);
             println!("上次测速（{ago}）：");
             write_result(&r, &mut std::io::stdout().lock()).map_err(|e| e.to_string())
         }

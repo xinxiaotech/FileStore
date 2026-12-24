@@ -384,7 +384,7 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                     if s.rule.is_none() && !s.name.is_empty() {
                         from.push(s.name.clone());
                     }
-                    from.push(crate::commands::ago(now, s.at.0));
+                    from.push(crate::time_text::ago(now, s.at.0));
                     if !s.note.is_empty() {
                         from.push(s.note.clone());
                     }
