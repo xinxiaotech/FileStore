@@ -39,6 +39,16 @@ pub enum DataError {
     Quarantined(ObjectId),
 }
 
+impl DataError {
+    /// 说明前后各加一段。元数据库出错的还是元数据库出错，别的都成了“现在的状态不允许”。
+    pub(crate) fn told(self, before: &str, after: &str) -> Self {
+        match self {
+            Self::Meta(m) => Self::Meta(format!("{before}{m}{after}")),
+            e => Self::NotNow(format!("{before}{e}{after}")),
+        }
+    }
+}
+
 impl fmt::Display for DataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

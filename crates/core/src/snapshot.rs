@@ -965,10 +965,10 @@ pub fn take_with(
         at_ms: crate::util::now_ms(),
         ..Default::default()
     };
-    let fail = |mut report: SnapshotReport, e: String| {
-        report.error = Some(e.clone());
+    let fail = |mut report: SnapshotReport, e: DataError| {
+        report.error = Some(e.to_string());
         record(meta, &report);
-        Err(DataError::NotNow(format!("没有取成：{e}")))
+        Err(e.told("没有取成：", ""))
     };
     let mut locations = layer.location_view();
     if locations.is_empty() {
@@ -979,7 +979,7 @@ pub fn take_with(
     locations.sort_by(|a, b| a.name.cmp(&b.name));
     let fs_id = match meta.fs_id() {
         Ok(id) => id,
-        Err(e) => return fail(report, e.to_string()),
+        Err(e) => return fail(report, e),
     };
     let keep = keep(meta)?.value;
     let total = locations.len();
@@ -999,7 +999,7 @@ pub fn take_with(
         return Ok(report);
     }
     if let Err(e) = room_for_copy(meta) {
-        return fail(report, e);
+        return fail(report, DataError::NotNow(e));
     }
     // 尽快做一次的请求：做着的时候又来的留着。
     let asked = meta.get_param(SOON_KEY)?.is_some();
@@ -1011,7 +1011,7 @@ pub fn take_with(
             let _ = meta.with(|c| ask_soon(c));
         }
     };
-    let fail = |report: SnapshotReport, e: String| {
+    let fail = |report: SnapshotReport, e: DataError| {
         ask_again(&SnapshotReport::default());
         fail(report, e)
     };
@@ -1023,34 +1023,37 @@ pub fn take_with(
         match lock_for(meta) {
             Ok(l) if l.as_ref().is_none_or(|l| Some(l.master.0) == now) => break l,
             Ok(_) => {}
-            Err(e) => return fail(report, e.to_string()),
+            Err(e) => return fail(report, e),
         }
     };
     let master = lock.as_ref().map(|l| l.master.0);
     // 先记下序号再取：快照里的序号就是它自己的，从它恢复之后接着往下排。
     let seq = match next_seq(meta) {
         Ok(n) => n,
-        Err(e) => return fail(report, e.to_string()),
+        Err(e) => return fail(report, e),
     };
     if let Err(e) = meta.put_param(TAKEN_KEY, Some(&report.at_ms.to_string())) {
-        return fail(report, e.to_string());
+        return fail(report, e);
     }
     let tmp = temp_file(meta);
     if let Err(e) = meta.snapshot_to(&tmp.0) {
-        return fail(report, e.to_string());
+        return fail(report, e);
     }
     let digest = match content_digest(&tmp.0) {
         Ok(d) => d,
-        Err(e) => return fail(report, e.to_string()),
+        Err(e) => return fail(report, e),
     };
     let packed = temp_file(meta);
     if let Err(e) = pack(&tmp.0, &packed.0, lock.as_ref()) {
-        return fail(report, format!("压缩取好的快照时出错：{e}"));
+        return fail(
+            report,
+            DataError::NotNow(format!("压缩取好的快照时出错：{e}")),
+        );
     }
     drop(tmp);
     let (size, crc) = match sum_file(&packed.0) {
         Ok(v) => v,
-        Err(e) => return fail(report, format!("读不出取好的快照：{e}")),
+        Err(e) => return fail(report, DataError::NotNow(format!("读不出取好的快照：{e}"))),
     };
     let name = SnapshotName {
         fs_id: fs_id.clone(),

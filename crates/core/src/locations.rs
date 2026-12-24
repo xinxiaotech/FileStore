@@ -16,7 +16,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::clock::Clock;
 use crate::data::DataError;
-use crate::keys::KeyId;
+use crate::keys::{KeyError, KeyId};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, LocationNames, ObservedState, Tags};
 use crate::reserve::{Reserve, ReserveLayer};
@@ -54,6 +54,26 @@ impl fmt::Display for ControlError {
 }
 
 impl std::error::Error for ControlError {}
+
+impl ControlError {
+    /// 同 [`DataError::told`]。
+    fn told(self, before: &str, after: &str) -> Self {
+        match self {
+            Self::Data(e) => Self::Data(e.told(before, after)),
+            e => Self::NotNow(format!("{before}{e}{after}")),
+        }
+    }
+}
+
+impl From<KeyError> for ControlError {
+    fn from(e: KeyError) -> Self {
+        match e {
+            KeyError::Control(e) => e,
+            KeyError::Damaged(m) => Self::Data(DataError::Meta(m)),
+            KeyError::NoMaster(_) | KeyError::Other(_) => Self::NotNow(e.to_string()),
+        }
+    }
+}
 
 impl From<DataError> for ControlError {
     fn from(e: DataError) -> Self {
@@ -165,7 +185,7 @@ pub fn add_with(
         return Err(ControlError::NotNow(format!("名称 {name} 已被使用")));
     }
     if encrypt {
-        crate::encryption::ready(meta).map_err(|e| ControlError::NotNow(e.to_string()))?;
+        crate::encryption::ready(meta)?;
     }
     let d = drivers.find(driver).map_err(ControlError::Invalid)?;
     let config = d.complete(config);
@@ -184,9 +204,13 @@ pub fn add_with(
             Err(e) => return Err(ControlError::NotNow(format!("无法读取身份标记：{e}"))),
         }
         let id = LocationId(random16());
-        store
-            .init(id)
-            .map_err(|e| take_back(store.as_ref(), id, format!("无法写入身份标记：{e}")))?;
+        store.init(id).map_err(|e| {
+            take_back(
+                store.as_ref(),
+                id,
+                ControlError::NotNow(format!("无法写入身份标记：{e}")),
+            )
+        })?;
         let now = clock.now().0 as i64;
         meta.with(|c| {
             c.execute(
@@ -195,20 +219,26 @@ pub fn add_with(
             )?;
             Ok(())
         })
-        .map_err(|e| take_back(store.as_ref(), id, format!("没能记下这个存储位置：{e}")))?;
+        .map_err(|e| take_back(store.as_ref(), id, ControlError::from(e).told("没能记下这个存储位置：", "")))?;
         let key_id = if encrypt {
             crate::encryption::turn_on(meta, id, store.as_ref()).map_err(|e| {
                 let _ = meta.with(|c| {
+                    let tx = c.transaction()?;
                     for table in ["data_key", "location"] {
-                        c.execute(
+                        tx.execute(
                             &format!("DELETE FROM {table} WHERE location_id=?1"),
                             params![id.0.as_slice()],
                         )?;
                     }
+                    tx.commit()?;
                     Ok(())
                 });
                 crate::keys::file::remove_all(meta, id, store.as_ref());
-                take_back(store.as_ref(), id, format!("没能启用加密：{e}"))
+                take_back(
+                    store.as_ref(),
+                    id,
+                    ControlError::from(e).told("没能启用加密：", ""),
+                )
             })?
         } else {
             KeyId::PLAIN
@@ -235,7 +265,7 @@ pub fn add_with(
 
 /// 添加没有成功（`why`）时标记可能已经写下了，例如驱动写完、没来得及回答就退出了。留着它，再添加时会
 /// 说已被别的文件系统使用：是刚生成的 `id` 就撤掉，撤不掉的说清楚要删什么。
-fn take_back(store: &dyn ObjectStore, id: LocationId, why: String) -> ControlError {
+fn take_back(store: &dyn ObjectStore, id: LocationId, why: ControlError) -> ControlError {
     // 退出了的驱动隔一会儿才重新启动，等它。
     let begun = std::time::Instant::now();
     let found = loop {
@@ -248,18 +278,18 @@ fn take_back(store: &dyn ObjectStore, id: LocationId, why: String) -> ControlErr
     };
     let undone = match found {
         Ok(Some(found)) if found == id => store.claim(id).and_then(|()| store.uninit(id)),
-        Ok(_) => return ControlError::NotNow(why),
+        Ok(_) => return why,
         Err(e) => {
-            return ControlError::NotNow(format!(
-                "{why}。之后读不到那里（{e}），不知道标记写下了没有：再添加时如果说已有身份标记（{id}），\
+            return why.told("", &format!(
+                "。之后读不到那里（{e}），不知道标记写下了没有：再添加时如果说已有身份标记（{id}），\
                  就是这次留下的，删掉它（一般是根目录里的 .location 文件）就能重新添加"
             ));
         }
     };
-    ControlError::NotNow(match undone {
-        Ok(()) => format!("{why}。写下了的身份标记已经撤掉，可以重新添加"),
+    why.told("", &match undone {
+        Ok(()) => "。写下了的身份标记已经撤掉，可以重新添加".into(),
         Err(_) => format!(
-            "{why}。身份标记其实写下了，没能撤掉：再添加之前先删掉它，一般是根目录里的 .location 文件，\
+            "。身份标记其实写下了，没能撤掉：再添加之前先删掉它，一般是根目录里的 .location 文件，\
              内容是 {id}"
         ),
     })
@@ -1997,6 +2027,34 @@ mod tests {
         std::fs::write(&left, b"half").unwrap();
         assert_eq!(attach_all(&meta, &drivers).unwrap().stores.len(), 1);
         assert!(!left.exists());
+    }
+
+    /// 添加时元数据库出错，和“现在不允许”分得开；说明里照样有做到哪一步、标记撤掉了没有。
+    #[test]
+    fn a_metadata_error_while_adding_is_told_as_one() {
+        let (meta, drivers, clock) = setup();
+        let run = |sql: &str| meta.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let try_add = |encrypt| {
+            let config = dir_config(dir.path());
+            add_with(&meta, &drivers, &clock, "a", "local-dir", config, encrypt).unwrap_err()
+        };
+        // 没有备份过主密钥：现在不允许。
+        assert!(matches!(try_add(true), ControlError::NotNow(_)));
+        run("CREATE TRIGGER bad BEFORE INSERT ON location BEGIN SELECT RAISE(ABORT, '坏了'); END");
+        let e = try_add(false);
+        assert!(matches!(e, ControlError::Data(DataError::Meta(_))), "{e:?}");
+        let text = e.to_string();
+        assert!(
+            text.contains("没能记下这个存储位置") && text.contains("坏了"),
+            "{text}"
+        );
+        // 这个驱动撤不掉标记：说了要删哪个文件，删掉再试。
+        assert!(text.contains(".location 文件"), "{text}");
+        std::fs::remove_file(dir.path().join(".location")).unwrap();
+        run("DROP TRIGGER bad; ALTER TABLE master_key RENAME TO gone");
+        let e = try_add(true);
+        assert!(matches!(e, ControlError::Data(DataError::Meta(_))), "{e:?}");
     }
 
     #[test]

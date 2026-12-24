@@ -782,6 +782,21 @@ fn nothing_is_copied_when_no_location_can_take_it() {
     assert_eq!(snapshot::next_at(&r.meta).unwrap(), Some(0));
 }
 
+/// 取的时候元数据库出错，和“现在不允许”分得开；原因照样记下。
+#[test]
+fn a_metadata_error_while_taking_is_told_as_one() {
+    let r = rig(1);
+    let bad = "CREATE TRIGGER bad BEFORE INSERT ON param WHEN NEW.key='snapshot_taken'
+               BEGIN SELECT RAISE(ABORT, '坏了'); END";
+    r.meta.with(|c| Ok(c.execute_batch(bad)?)).unwrap();
+    let e = take(&r).unwrap_err();
+    assert!(matches!(e, crate::data::DataError::Meta(_)), "{e:?}");
+    let text = e.to_string();
+    assert!(text.contains("没有取成") && text.contains("坏了"), "{text}");
+    let last = snapshot::last(&r.meta).unwrap().0.unwrap();
+    assert!(last.error.unwrap().contains("坏了"));
+}
+
 /// 快照是在“元数据库快照”这个任务里取的，里面不带着它自己没做完的记录。
 #[test]
 fn the_snapshot_does_not_contain_its_own_unfinished_task() {

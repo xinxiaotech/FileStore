@@ -44,8 +44,8 @@ use filestore_core::naming::path::{PathError, parent_of};
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
-use filestore_core::storage::Config;
 use filestore_core::storage::external::Registry;
+use filestore_core::storage::{Config, StorageError};
 use filestore_core::util::caught;
 
 use http::{Request, Response};
@@ -413,7 +413,9 @@ impl Status for DataError {
             Self::Invalid(_) => 400,
             Self::BlobNotFound => 404,
             Self::NotNow(_) => 409,
-            Self::BufferFull | Self::MinCopiesNotMet { no_space: true, .. } => 507,
+            Self::BufferFull
+            | Self::MinCopiesNotMet { no_space: true, .. }
+            | Self::Storage(StorageError::NoSpace) => 507,
             Self::ObjectUnavailable(_)
             | Self::Storage(_)
             | Self::NoLocation
@@ -1444,6 +1446,9 @@ mod tests {
         };
         assert_eq!(fs_err(path), (404, "/已存在：不存在".into()));
         assert_eq!(FsError::Data(DataError::BufferFull).status(), 507);
+        let storage = |e| DataError::Storage(e).status();
+        assert_eq!(storage(StorageError::NoSpace), 507);
+        assert_eq!(storage(StorageError::Unavailable), 503);
     }
 
     /// 一个请求崩溃了：它得到 500，用户被告知，之后的请求照常。
