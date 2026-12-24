@@ -1,7 +1,10 @@
 //! 崩溃测试：服务进程在上传过程中被 SIGKILL，重启后：已经收到“成功”回应的文件必须完整可读，
 //! 核对工具不报丢失或损坏，数据库仍然可用。
 
-use std::io::{BufRead, BufReader, Read as _, Write};
+mod common;
+
+use common::web_address;
+use std::io::{Read as _, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -25,22 +28,7 @@ fn start(db: &Path) -> (Child, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let mut lines = BufReader::new(stderr);
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    // 继续排空标准错误，免得写满管道把服务堵住。
-    std::thread::spawn(move || {
-        let mut sink = String::new();
-        while lines.read_line(&mut sink).unwrap_or(0) > 0 {
-            sink.clear();
-        }
-    });
+    let addr = web_address(&mut child);
     (child, addr)
 }
 

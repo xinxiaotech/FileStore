@@ -1,65 +1,15 @@
 //! 端到端：启动 `serve`，用原始 HTTP 请求走一遍网页界面的接口。
 
+mod common;
+
+use common::{Server, X, cli, create_fs, http, serve, web_address};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-
-fn cli(db: &Path, args: &[&str]) {
-    let st = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .status()
-        .unwrap();
-    assert!(st.success(), "{args:?}");
-}
-
-/// 创建文件系统，并把整个文件系统的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
-/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
-fn create_fs(db: &Path, args: &[&str]) {
-    cli(db, &[&["fs", "create"], args].concat());
-    cli(db, &["fs", "set", "--reserve", "0"]);
-}
-
-struct Server(Child);
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use std::process::{Command, Stdio};
 
 /// 没有什么会读不到时，强制移除的预览给的 `confirm`。
 const NO_LOSS: &str = "00000000000000000000000000000000";
-
-fn http(
-    addr: &str,
-    method: &str,
-    target: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-) -> (u16, Vec<u8>) {
-    let mut s = TcpStream::connect(addr).unwrap();
-    let mut req = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    s.write_all(req.as_bytes()).unwrap();
-    s.write_all(body).unwrap();
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&raw[..split]).to_string();
-    let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (code, raw[split + 4..].to_vec())
-}
-
-const X: (&str, &str) = ("X-Requested-With", "filestore");
 
 /// 改放置设置：`query` 是查询串（op、action、id），`body` 是表单编码的请求体。保存时先读出版本号。
 fn policy_change(addr: &str, query: &str, body: &str) -> (u16, String) {
@@ -114,22 +64,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         ],
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    let _server = Server(child);
+    let (_server, addr) = serve(&db, &[]);
 
     let (c, page) = http(&addr, "GET", "/", &[], b"");
     assert_eq!(c, 200);
@@ -791,22 +726,7 @@ fn files_report_min_copies_and_the_cache_replicas_it_depends_on() {
             "tier=ssd",
         ],
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    let _server = Server(child);
+    let (_server, addr) = serve(&db, &[]);
 
     let payload = vec![7u8; 500];
     assert_eq!(
@@ -881,23 +801,7 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
         );
         cli(&db, &["location", "set", name, "--tag", "spare=y"]);
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
-    let _server = Server(child);
+    let (_server, addr) = serve(&db, &[]);
     let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
 
     // 默认不用。
@@ -1152,23 +1056,7 @@ fn commands_coexist_with_a_running_serve() {
             &format!("path={}", disk.display()),
         ],
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0", "--webdav"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let server = Server(child);
-    let web_addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0);
-        if let Some(rest) = l.strip_prefix("网页界面：http://") {
-            break rest.trim().trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
+    let (server, web_addr) = serve(&db, &["--webdav"]);
 
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_filestore"))
@@ -1440,23 +1328,7 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     create_fs(&db, &["--tile-size", "1024"]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let mut server = Server(child);
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0);
-        if let Some(rest) = l.strip_prefix("网页界面：http://") {
-            break rest.trim().trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
+    let (mut server, addr) = serve(&db, &[]);
     let status = || String::from_utf8(http(&addr, "GET", "/api/status", &[], b"").1).unwrap();
     let post = |target: &str| {
         let (c, body) = http(&addr, "POST", target, &[X], b"");
@@ -1867,28 +1739,6 @@ fn serve_two_copies_of(dir: &Path, tile: &str, extra: &[&str]) -> (Server, Strin
     }
     cli(&db, &["policy", "set", "--copies", "2"]);
     serve(&db, extra)
-}
-
-/// 对已有的文件系统启动服务，返回它和网页的地址。
-fn serve(db: &Path, extra: &[&str]) -> (Server, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .args(extra)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
-    (Server(child), addr)
 }
 
 /// 服务运行时从命令行添加、启用存储位置：不用重新启动，也不用上线，它自己接入，照要求复制过去。
@@ -2330,23 +2180,7 @@ fn reserved_space_is_set_and_reported_through_the_web_api() {
         ],
     );
     std::fs::remove_dir_all(&gone).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
-    let _server = Server(child);
+    let (_server, addr) = serve(&db, &[]);
     let post = |target: &str| {
         let (code, body) = http(&addr, "POST", target, &[X], b"");
         (code, String::from_utf8(body).unwrap())
@@ -2672,23 +2506,7 @@ fn file_tags_and_bindings_through_the_web_api() {
         ],
     );
     cli(&db, &["policy", "set", "--durable", "hdd"]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
-    let _server = Server(child);
+    let (_server, addr) = serve(&db, &[]);
     let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
     let form = ("Content-Type", "application/x-www-form-urlencoded");
     assert_eq!(
@@ -2899,23 +2717,7 @@ fn new_file_rules_are_set_and_applied_through_the_web_api_and_follow_uploads_and
         &db,
         &["file", "put", db.to_str().unwrap(), "/rec/sub/old.ts"],
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--listen", "127.0.0.1:0", "--webdav"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
-        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
-    let _server = Server(child);
+    let (_server, addr) = serve(&db, &["--webdav"]);
     let get = |target: &str| String::from_utf8(http(&addr, "GET", target, &[], b"").1).unwrap();
     let form = ("Content-Type", "application/x-www-form-urlencoded");
     let post = |target: &str, body: &str| {
@@ -3958,15 +3760,8 @@ fn benchmarks_run_as_tasks_and_leave_only_a_result() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let addr = loop {
-        let line = lines.next().unwrap().unwrap();
-        if let Some(rest) = line.strip_prefix("网页界面：http://") {
-            break rest.trim_end_matches('/').to_string();
-        }
-    };
+    let addr = web_address(&mut child);
     let _server = Server(child);
-    std::thread::spawn(move || lines.for_each(drop));
 
     let call = |method: &str, target: &str, headers: &[(&str, &str)]| {
         let (code, body) = http(&addr, method, target, headers, b"");
