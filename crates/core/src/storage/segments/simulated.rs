@@ -349,6 +349,17 @@ impl Sim {
         w.durable_names.insert(name.into(), i);
     }
 
+    /// 改坏这一段。没有落盘的写入之后还会盖上来，所以只用在都落了盘的时候。
+    pub fn damage(&self, name: &str, at: Range<u64>) {
+        let mut w = self.world();
+        let i = w.names[name];
+        let d = w.files.get_mut(&i).unwrap();
+        for i in at.start as usize..at.end as usize {
+            d.now[i] ^= 0x5a;
+            d.durable[i] ^= 0x5a;
+        }
+    }
+
     /// 这一段读不出来。
     pub fn make_unreadable(&self, name: &str, at: Range<u64>) {
         let mut w = self.world();

@@ -13,13 +13,13 @@ use super::super::{
     Capabilities, Config, Driver, Limits, LocationId, MergeBlocked, MergeStep, MergeUrgency,
     ObjectId, ObjectStore, Stat, StorageError, builtin_drivers,
 };
-use super::crash_tests::{LOCATION, content, oid, small};
+use super::crash_tests::{LOCATION, content, in_parallel, oid, small};
 use super::driver::{SegmentDriver, SegmentStore};
 use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
     units,
 };
-use super::index::Deleted;
+use super::index::{Deleted, Segment};
 use super::merge::Merging;
 use super::recover::NewDirectory;
 use super::simulated::{Fault, Random, Sim, Unsynced};
@@ -1236,6 +1236,171 @@ fn an_object_written_twice_and_lying_in_three_files_is_never_deleted_by_opening(
     }
 }
 
+/// 盘上摆着的一种样子，接着怎么用。
+#[derive(Debug)]
+struct Laid {
+    /// 三个段文件里各有什么：object 5 的哪一次写下（或者没有），和说到哪几次的删除记录。
+    files: [(Option<u64>, [bool; 2]); 3],
+    /// 写着由哪几个合并来：都不是合并来的；一个接一个；后面的写着前面全部；都写着同一个早就没有了的。
+    sources: u64,
+    /// 删除记录写的是哪个段文件：有那一条的；早就没有了的。
+    target_gone: bool,
+    /// 哪几个删不掉。
+    held: u64,
+    /// 每个里面另有一个一直在用的。
+    others: bool,
+    /// 第几次接入时删 object 5：前两次删不掉的还在，最后一次已经没有了。
+    deleted_at: usize,
+}
+
+/// 每一种小的样子，`n` 是第几种。
+fn laid(mut n: u64) -> Laid {
+    let mut take = |k: u64| {
+        let r = n % k;
+        n /= k;
+        r
+    };
+    let (others, target_gone) = (take(2) == 1, take(2) == 1);
+    let deleted_at = [0, 1, 3][take(3) as usize];
+    let (sources, held) = (take(4), take(8));
+    let files = [(); 3].map(|()| {
+        let object = take(3);
+        let deletes = [take(2) == 1, take(2) == 1];
+        (Some(object).filter(|o| *o > 0), deletes)
+    });
+    Laid {
+        files,
+        sources,
+        target_gone,
+        held,
+        others,
+        deleted_at,
+    }
+}
+
+const LAID: u64 = 12 * 12 * 12 * 4 * 2 * 8 * 2 * 3;
+
+/// 从这种样子起接入几次，中间合并、断电、删掉它。盘上有哪一次写下的没有删除记录说到，object 就一直在；都有，
+/// 就一次也不出现；删掉它之后也是。最后没有白白留着的。
+fn try_laid(laid: &Laid) -> Result<(), String> {
+    let mut sim = Sim::new(1);
+    let vanished = segment_id(1);
+    let ids = [2, 3, 4].map(segment_id);
+    // 说到这一次写下的删除记录，写的是哪个段文件。
+    let target = |seq: u64| {
+        let place = laid.files.iter().rposition(|f| f.0 == Some(seq));
+        let place = place.filter(|_| !laid.target_gone);
+        place.map_or(vanished, |i| ids[i])
+    };
+    // 每个段文件里的删除记录写的是哪几个。
+    let mut targets: Vec<BTreeSet<SegmentId>> = Vec::new();
+    for (i, (object, deletes)) in laid.files.iter().enumerate() {
+        let sources = match laid.sources {
+            1 => ids[i.saturating_sub(1)..i].to_vec(),
+            2 => ids[..i].to_vec(),
+            3 => vec![vanished],
+            _ => Vec::new(),
+        };
+        let mut records: Vec<_> = object.iter().map(|seq| Raw::Object(5, *seq)).collect();
+        targets.push(BTreeSet::new());
+        for seq in (1..).zip(deletes).filter(|(_, d)| **d).map(|d| d.0) {
+            records.push(Raw::Delete(5, seq, target(seq)));
+            targets[i].insert(target(seq));
+        }
+        if laid.others {
+            records.push(Raw::Object(10 + i as u64, 100 + i as u64));
+        }
+        lay(&sim, ids[i], &sources, &records);
+    }
+    let named = |seq: u64| laid.files.iter().any(|f| f.1[seq as usize - 1]);
+    let mut there = laid.files.iter().filter_map(|f| f.0).any(|seq| !named(seq));
+    // 规则本身，照字面算一遍：别的段文件里还有它说的那条。写着同一个段文件的几条一起算。
+    let index = super::recover::load(&*sim.files(), LOCATION, &small(), false);
+    let index = index.map_err(|e| e.to_string())?.index;
+    let needs = index.needs();
+    for (i, s) in index.segments.values().enumerate() {
+        for t in &targets[i] {
+            let about = |seq: u64| named(seq) && target(seq) == *t;
+            let mut others = (0..3).filter(|j| *j != i);
+            let want = others.any(|j| laid.files[j].0.is_some_and(about));
+            if needs.keeps(s, t) != want {
+                return Err(format!(
+                    "第 {i} 个里写着 {t:?} 的删除记录，应当留着：{want}"
+                ));
+            }
+        }
+    }
+    let names = sim.segments();
+    let held = |i: &usize| laid.held >> i & 1 == 1;
+    sim.cannot_remove((0..3).filter(held).map(|i| names[i].clone()));
+    for round in 0..5 {
+        let e = Engine::open(sim.files(), LOCATION, small(), true).map_err(|e| e.to_string())?;
+        let check = |there: bool, when: &str| {
+            let want = match there {
+                true => Ok(content(5)),
+                false => Err(StorageError::NotFound),
+            };
+            if e.get(oid(5), false) != want {
+                return Err(format!("第 {round} 次接入{when}：应当在：{there}"));
+            }
+            for n in (10..13).filter(|_| laid.others) {
+                if e.get(oid(n), false) != Ok(content(n)) {
+                    return Err(format!("第 {round} 次接入{when}：没有了 {n}"));
+                }
+            }
+            Ok(())
+        };
+        check(there, "")?;
+        if round == laid.deleted_at {
+            let _ = e.delete(oid(5));
+            there = false;
+            let _ = e.flush();
+            if !e.lock().index.deleted.is_empty() {
+                return Err("删除记录没有写下去".into());
+            }
+        }
+        for _ in 0..3 {
+            let _ = e.merge_step(1 << 20, MergeUrgency::All);
+        }
+        check(there, "合并后")?;
+        // 删不掉的早就又删得掉了：除了正在写的，里面都有在用的。
+        if round == 4
+            && let Some(s) = (e.lock().index.segments.values()).find(|s| s.live == 0 && !s.active)
+        {
+            return Err(format!("里面没有在用的，还留着：{s:?}"));
+        }
+        if round % 2 == 0 {
+            e.close(true);
+        }
+        drop(e);
+        sim = sim.power_cut(Unsynced::Lost, 1);
+        if round == 2 {
+            sim.cannot_remove([]);
+        }
+    }
+    Ok(())
+}
+
+/// 删除记录什么时候可以丢、有几条时用哪一条：三个段文件里各有什么，一种也不漏；另外几样（来源、删不删得掉
+/// 等）换着配，只试六十四分之一，全部的见 [`every_small_arrangement`]。
+#[test]
+fn small_arrangements_of_records_keep_what_is_there_and_nothing_else() {
+    in_parallel(0..LAID / 64, |n| arranged(n * 64 + (n * 37) % 64));
+}
+
+/// 全部三十三万种：
+/// `cargo test --release -p filestore-core --lib -- --ignored every_small_arrangement`
+#[test]
+#[ignore]
+fn every_small_arrangement() {
+    in_parallel(0..LAID, arranged);
+}
+
+fn arranged(n: u64) -> Result<(), String> {
+    let laid = laid(n);
+    try_laid(&laid).map_err(|e| format!("{laid:?}：{e}"))
+}
+
 /// 接入时落盘失败、说不准在不在盘上的，合并抄着它的时候又写了一份；合并的结果放好之后断电。
 #[test]
 fn an_unsure_object_put_again_during_a_merge_survives_every_later_open() {
@@ -1373,11 +1538,12 @@ fn a_copy_replaced_during_the_merge_is_deleted_with_its_object() {
         tried += 1;
         let old = place(&e, 5).0;
         assert_ne!(place(&e, 4).0, old);
-        for _ in 0..2 {
+        // object 4、说到 6 的删除记录、object 5。
+        for _ in 0..3 {
             e.merge_step(1, MergeUrgency::All).unwrap();
         }
         let copied = |m: &Merging| m.copied_count();
-        assert_eq!(e.merging.lock().unwrap().as_ref().map(copied), Some(2));
+        assert_eq!(e.merging.lock().unwrap().as_ref().map(copied), Some(3));
         e.put(oid(5), &content(5)).unwrap();
         // 另一条不抄了：新的里从这个来源抄来的，只有没有用的那一条。
         e.delete(oid(8)).unwrap();
@@ -1386,6 +1552,8 @@ fn a_copy_replaced_during_the_merge_is_deleted_with_its_object() {
         assert!(e.merging.lock().unwrap().is_none());
         assert_eq!(place(&e, 5).0, new);
         assert!(!sim.segments().contains(&old));
+        let holds = |s: &&Segment| s.live > 0 && !s.held.targets.is_empty();
+        assert!(e.lock().index.segments.values().any(|s| holds(&s)));
         e.delete(oid(5)).unwrap();
         e.flush().unwrap();
         drop(e);
