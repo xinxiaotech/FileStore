@@ -1,7 +1,7 @@
 //! 索引和各段文件的账：哪个 object 在哪里，每个段文件里多少在用、多少用不着，哪些删除记录还要留着。
 //! 只在内存里，不碰文件。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::ObjectId;
 use super::format::{Directory, Entry, SegmentId, UNIT, aligned};
@@ -71,15 +71,24 @@ pub struct Segment {
     pub doubt: bool,
     /// 正在合并它。
     pub merging: bool,
+    /// 接入时有认不出来的地方：里面可能还有别的 object 记录。
+    pub unknown: bool,
+    pub held: Held,
+}
+
+/// 一个段文件里可能有哪些 object 记录是删掉了的。宁可多算，不能少算。
+#[derive(Clone, Debug, Default)]
+pub struct Held {
+    /// 说到它里面某一条的删除记录，写的是哪几个段文件（[`Deleted::target`]）。
+    pub targets: BTreeSet<SegmentId>,
+    /// 可能有同一条 object 记录的段文件（合并的来源和结果）是一族，这个数相同。由 [`Index::add_segment`] 和
+    /// [`Index::join`] 定。
+    family: u32,
 }
 
 impl Segment {
     pub fn path(&self) -> String {
         path(&self.name)
-    }
-
-    fn lists(&self, id: &SegmentId) -> bool {
-        self.sources.iter().flatten().any(|s| s == id)
     }
 
     /// 以前正常停下时写的目录：后来又写了新的，不再用它们。
@@ -105,7 +114,7 @@ pub struct Gone {
     pub id: SegmentId,
     pub name: String,
     pub len: u64,
-    pub sources: Vec<SegmentId>,
+    pub held: Held,
 }
 
 impl From<Segment> for Gone {
@@ -114,7 +123,7 @@ impl From<Segment> for Gone {
             id: s.id,
             name: s.name,
             len: s.len,
-            sources: s.sources.unwrap_or_default(),
+            held: s.held,
         }
     }
 }
@@ -128,12 +137,26 @@ pub struct Unreadable {
     pub doubt: bool,
 }
 
-/// 从索引里去掉了、还没有写下删除记录的一条。
+/// 等着写下的一条删除记录。
+///
+/// 只有 [`Index::delete`] 造得出新的；另外只能从盘上已有的一条来（再写一遍）。接入、合并、写入都不能自己
+/// 决定删掉哪一条：别处又有一份的，只记在 [`Index::others`] 里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deleted {
     pub id: ObjectId,
+    /// 删掉的那条在哪个段文件里，或者在和它一族的哪一个里。只用来决定删除记录什么时候可以丢。
     pub target: SegmentId,
     pub seq: u64,
+    _by_delete: (),
+}
+
+/// 一个 object 没有在用的另一条记录：两次写下的（说不准在不在盘上的又写了一份，报了错的又写了一次），或者来自
+/// 别的拷贝。
+#[derive(Clone, Copy, Debug)]
+pub struct Other {
+    /// 在哪个段文件里，或者在和它一族的哪一个里。
+    target: SegmentId,
+    seq: u64,
 }
 
 pub struct Index {
@@ -143,6 +166,8 @@ pub struct Index {
     pub gone: Vec<Gone>,
     pub unreadable: Vec<Unreadable>,
     pub deleted: Vec<Deleted>,
+    /// 还有别的记录的那些 object（很少）：删除时一起说到。在用的一条也没有的也可能在这里。
+    pub others: HashMap<ObjectId, Vec<Other>>,
     /// 读得出来，但是接入时落盘失败、说不准在不在盘上的：不能对再写它的说“已存在”。
     pub unsure: HashSet<ObjectId>,
     pub next_slot: u32,
@@ -150,11 +175,11 @@ pub struct Index {
     pub next_seq: u64,
 }
 
-/// 哪些段文件里的记录还可能活过来：说到它们的删除记录要留着。
+/// 哪些删除记录还要留着：还可能在盘上的段文件里，有它说的那条 object 记录的。
 pub struct Needs {
     present: HashSet<SegmentId>,
-    /// 现有的段文件里，写着是由它合并来的有几个。
-    merged: HashMap<SegmentId, u32>,
+    /// 写着它的删除记录说到的 object 记录，还可能在盘上的几个段文件里有。
+    holders: HashMap<SegmentId, u32>,
     /// 有的段文件不知道里面是什么：全部留着。
     all: bool,
 }
@@ -165,29 +190,27 @@ impl Needs {
         self.present.contains(id)
     }
 
-    /// 要不要为 `target` 里的一条写下删除记录：它还在，或者现有的有一个写着由它合并来——合并抄的时候删掉
-    /// 的，抄过去的那一条要靠它。
+    /// 要不要写下写着 `target` 的删除记录。
     pub fn wants(&self, target: &SegmentId) -> bool {
-        self.all || self.present.contains(target) || self.merged.contains_key(target)
+        self.all || self.holders.contains_key(target)
     }
 
-    /// 段文件 `s` 里说到 `target` 的删除记录，`s` 没有了之后还要不要。只有 `s` 自己里面的靠它时不要：跟着
-    /// `s` 一起没有；合并时断电、`s` 还在的话，它里面的这条也还在。
+    /// 段文件 `s` 里写着 `target` 的删除记录，`s` 没有了之后还要不要：别的段文件里还可能有它说的那条。只有
+    /// `s` 自己里面有时不要：两条在同一个文件里，要么都在、要么都不在。
     pub fn keeps(&self, s: &Segment, target: &SegmentId) -> bool {
-        let lists = self.merged.get(target).copied().unwrap_or(0);
-        self.all
-            || (*target != s.id && self.present.contains(target))
-            || lists > u32::from(s.lists(target))
+        let holders = self.holders.get(target).copied().unwrap_or(0);
+        self.all || holders > u32::from(s.held.targets.contains(target))
     }
 }
 
 impl From<&Entry> for Deleted {
-    /// 一条删除记录。
+    /// 盘上已有的一条删除记录。
     fn from(e: &Entry) -> Self {
         Self {
             id: e.id,
             target: e.target(),
             seq: e.seq,
+            _by_delete: (),
         }
     }
 }
@@ -201,6 +224,7 @@ impl Default for Index {
             gone: Vec::new(),
             unreadable: Vec::new(),
             deleted: Vec::new(),
+            others: HashMap::new(),
             unsure: HashSet::new(),
             next_slot: 0,
             next_number: 0,
@@ -215,9 +239,10 @@ impl Index {
         self.objects.contains_key(id) && !self.unsure.contains(id)
     }
 
-    pub fn add_segment(&mut self, s: Segment) -> u32 {
+    pub fn add_segment(&mut self, mut s: Segment) -> u32 {
         let slot = self.next_slot;
         self.next_slot += 1;
+        s.held.family = slot;
         self.segments.insert(slot, s);
         slot
     }
@@ -229,21 +254,133 @@ impl Index {
         self.unsure.remove(&e.id);
         if let Some(old) = old {
             self.unlive(old);
-            if old.seq() != place.seq() {
-                // 是两次写下的（那一份说不准在不在盘上，又写了一份；或者来自别的拷贝）：以后删掉它时，原来
-                // 的那一份不能又冒出来。
-                let target = self.segments[&old.slot].id;
-                self.deleted.push(Deleted {
-                    id: e.id,
-                    target,
-                    seq: old.seq(),
-                });
+            match old.seq() == place.seq() {
+                true => self.join(old.slot, slot),
+                false => self.remember(e.id, old.slot, old.seq()),
             }
+        }
+        if !self.others.is_empty() {
+            self.same_as_known(slot, e.id, e.seq);
         }
         if let Some(s) = self.segments.get_mut(&slot) {
             s.live += place.size();
         }
         old
+    }
+
+    /// `slot` 里的 `e` 没有在用（在用的是别的一份，或者它没有写成）：记着，删除时一起说到。
+    pub fn skip(&mut self, slot: u32, e: &Entry) {
+        match self.objects.get(&e.id) {
+            Some(p) if p.seq() == e.seq => self.join(p.slot, slot),
+            _ => self.remember(e.id, slot, e.seq),
+        }
+    }
+
+    fn remember(&mut self, id: ObjectId, slot: u32, seq: u64) {
+        self.same_as_known(slot, id, seq);
+        let target = self.segments[&slot].id;
+        self.others
+            .entry(id)
+            .or_default()
+            .push(Other { target, seq });
+    }
+
+    /// `slot` 里也有 [`Self::others`] 记着的这一条：是一族，不再单独记着。
+    fn same_as_known(&mut self, slot: u32, id: ObjectId, seq: u64) {
+        let Some(list) = self.others.get_mut(&id) else {
+            return;
+        };
+        let same: Vec<_> = list.extract_if(.., |o| o.seq == seq).collect();
+        if list.is_empty() {
+            self.others.remove(&id);
+        }
+        for o in same {
+            if let Some(f) = self.family_of(&o.target) {
+                self.join_family(f, slot);
+            }
+        }
+    }
+
+    fn family_of(&self, id: &SegmentId) -> Option<u32> {
+        let segments = self.segments.values().map(|s| (&s.id, &s.held));
+        let mut all = segments.chain(self.gone.iter().map(|g| (&g.id, &g.held)));
+        Some(all.find(|(i, _)| *i == id)?.1.family)
+    }
+
+    fn all_held(&mut self) -> impl Iterator<Item = &mut Held> {
+        let segments = self.segments.values_mut().map(|s| &mut s.held);
+        segments.chain(self.gone.iter_mut().map(|g| &mut g.held))
+    }
+
+    /// 这两个里可能有同一条 object 记录。
+    pub fn join(&mut self, a: u32, b: u32) {
+        self.join_family(self.segments[&a].held.family, b);
+    }
+
+    fn join_family(&mut self, family: u32, slot: u32) {
+        let old = self.segments[&slot].held.family;
+        if old != family {
+            for h in self.all_held().filter(|h| h.family == old) {
+                h.family = family;
+            }
+        }
+    }
+
+    /// 要写一条删除记录。`target` 和它一族里的，都可能有这一条。
+    fn record(&mut self, id: ObjectId, target: SegmentId, seq: u64) {
+        if let Some(family) = self.family_of(&target) {
+            for h in self.all_held().filter(|h| h.family == family) {
+                h.targets.insert(target);
+            }
+        }
+        self.deleted.push(Deleted {
+            id,
+            target,
+            seq,
+            _by_delete: (),
+        });
+    }
+
+    /// 等着写的删除记录里，去掉不用写的：说的那条哪里都没有了。
+    ///
+    /// 最后一道防线：说的是在用的那一条的，不管怎么来的，都不写。[`Self::delete`] 先把它从索引里去掉，再写
+    /// 的是另一个记录号，所以对的从不这样。
+    pub fn drop_unneeded_deletes(&mut self) {
+        if self.deleted.is_empty() {
+            return;
+        }
+        let needs = self.needs();
+        let objects = &self.objects;
+        let in_use = |d: &Deleted| objects.get(&d.id).is_some_and(|p| p.seq() == d.seq);
+        self.deleted
+            .retain(|d| needs.wants(&d.target) && !in_use(d));
+    }
+
+    /// 这几个删掉了，名字也从盘上去掉了。
+    pub fn forget(&mut self, removed: &HashSet<SegmentId>) {
+        let gone = self.gone.extract_if(.., |g| removed.contains(&g.id));
+        let families: HashMap<_, _> = gone.map(|g| (g.id, g.held.family)).collect();
+        if self.others.is_empty() {
+            return;
+        }
+        // 只在它们里面的那些另一条，跟着没有了；一族的还有时，改说那一个。
+        let segments = self.segments.values().map(|s| (s.held.family, s.id));
+        let left: HashMap<u32, SegmentId> = segments
+            .chain(self.gone.iter().map(|g| (g.held.family, g.id)))
+            .collect();
+        self.others.retain(|_, list| {
+            list.retain_mut(|o| match families.get(&o.target) {
+                None => true,
+                Some(family) => match left.get(family) {
+                    Some(id) => {
+                        o.target = *id;
+                        true
+                    }
+                    None => false,
+                },
+            });
+            !list.is_empty()
+        });
     }
 
     fn unlive(&mut self, p: Place) {
@@ -252,38 +389,36 @@ impl Index {
         }
     }
 
-    /// 从索引里去掉，记着要写一条删除记录。返回它原来所在的段文件；没有这个 object 时没有。
+    /// 从索引里去掉，记着要写的删除记录：知道的每一条都要，不然没有说到的以后又冒出来。返回它原来所在的
+    /// 段文件；没有这个 object 时没有，这时别的那些照样说到。
     pub fn delete(&mut self, id: ObjectId) -> Option<u32> {
+        for o in self.others.remove(&id).unwrap_or_default() {
+            self.record(id, o.target, o.seq);
+        }
         let p = self.objects.remove(&id)?;
         self.unsure.remove(&id);
         self.unlive(p);
-        let target = self.segments[&p.slot].id;
-        self.deleted.push(Deleted {
-            id,
-            target,
-            seq: p.seq(),
-        });
+        self.record(id, self.segments[&p.slot].id, p.seq());
         Some(p.slot)
+    }
+
+    /// 有它的记录，在用的或者不在用的。
+    pub fn knows(&self, id: &ObjectId) -> bool {
+        self.objects.contains_key(id) || self.others.contains_key(id)
     }
 
     /// 哪些删除记录还要留着。
     pub fn needs(&self) -> Needs {
         let mut out = Needs {
             present: self.gone.iter().map(|g| g.id).collect(),
-            merged: HashMap::new(),
-            all: !self.unreadable.is_empty(),
+            holders: HashMap::new(),
+            all: !self.unreadable.is_empty() || self.segments.values().any(|s| s.unknown),
         };
-        let mut list = |from: &[SegmentId]| {
-            for id in from {
-                *out.merged.entry(*id).or_default() += 1;
-            }
-        };
-        self.gone.iter().for_each(|g| list(&g.sources));
-        for s in self.segments.values() {
-            out.present.insert(s.id);
-            match &s.sources {
-                Some(from) => list(from),
-                None => out.all = true,
+        out.present.extend(self.segments.values().map(|s| s.id));
+        let segments = self.segments.values().map(|s| &s.held);
+        for held in segments.chain(self.gone.iter().map(|g| &g.held)) {
+            for target in &held.targets {
+                *out.holders.entry(*target).or_default() += 1;
             }
         }
         out
@@ -318,15 +453,8 @@ impl Index {
     }
 
     /// 里面一个在用的、要留的都没有：整个删掉就行，不用抄。
-    ///
-    /// 合并来的，来源还在时不删：从它里面删掉的 object，来源里也有同样的一条，要靠它说明删除记录还不能丢。
     pub fn unused(&self, s: &Segment, needs: &Needs) -> bool {
-        let source = |id: &SegmentId| needs.present.contains(id);
-        !s.active
-            && s.live == 0
-            && s.kept.is_none()
-            && !s.sources.iter().flatten().any(source)
-            && !s.deletes.keys().any(|t| needs.keeps(s, t))
+        !s.active && s.live == 0 && s.kept.is_none() && !s.deletes.keys().any(|t| needs.keeps(s, t))
     }
 
     /// 有没有删掉了、还占着的 object，不算不能合并的段文件里的。

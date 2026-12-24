@@ -12,7 +12,7 @@ use super::format::{
     Directory, End, Entry, FileHead, FileHeadRead, Kind, RecordHead, SegmentId, UNIT, aligned,
     decode_sources, sum16, units,
 };
-use super::index::{Deleted, Index, Listing, Segment, Unreadable, path};
+use super::index::{Deleted, Held, Index, Listing, Segment, Unreadable, path};
 use super::writer::{Active, Covered};
 use super::{Tuning, size};
 
@@ -727,14 +727,24 @@ fn fill(
     mut all: Vec<Listed>,
     index: &mut Index,
 ) -> Result<Option<Active>, StorageError> {
-    let mut deletes: Vec<(ObjectId, u64)> = Vec::new();
+    let mut deletes: Vec<(ObjectId, u64, SegmentId)> = Vec::new();
     let mut objects = 0;
     for l in &all {
         let (list, _) = entries(files, l)?;
         objects += list.len();
-        deletes.extend(list.iter().filter(|e| e.delete).map(|e| (e.id, e.seq)));
+        let list = list.iter().filter(|e| e.delete);
+        deletes.extend(list.map(|e| (e.id, e.seq, e.target())));
     }
     deletes.sort_unstable();
+    // 说到这一条的删除记录，写的是哪几个段文件。
+    let named = |e: &Entry| {
+        let key = (e.id, e.seq);
+        let from = deletes.partition_point(|d| (d.0, d.1) < key);
+        let same = deletes[from..]
+            .iter()
+            .take_while(move |d| (d.0, d.1) == key);
+        same.map(|d| d.2)
+    };
     objects -= deletes.len();
     index.objects.reserve(objects);
 
@@ -767,6 +777,8 @@ fn fill(
             kept: s.error.clone(),
             doubt: s.doubt,
             merging: false,
+            unknown: s.error.is_some(),
+            held: Held::default(),
         });
         for e in &list {
             let segment = index.segments.get_mut(&slot).unwrap();
@@ -780,26 +792,27 @@ fn fill(
                 continue;
             }
             segment.objects += e.size();
-            if deletes.binary_search(&(e.id, e.seq)).is_ok() {
+            let mut deleted = false;
+            for target in named(e) {
+                deleted = true;
+                segment.held.targets.insert(target);
+            }
+            if deleted {
                 continue;
             }
-            // 同一个 object 有几条时内容都一样，随便用哪一条完好的；合并到一半断了电的用新的，旧的就整个
-            // 用不着了。
+            // 同一个 object 有几条时内容都一样，用最靠得住的一条：确实在盘上的，说不准在不在盘上的，坏了
+            // 的。一样靠得住时用新的：合并到一半断了电的，旧的就整个用不着了。没有用的只记着，不替谁删掉。
             let broken = l.read.as_ref().is_some_and(|r| r.bad.contains(&e.at));
-            // 有一份确实在盘上的就用那一份。
-            if (broken || unsure)
-                && let Some(better) = index.objects.get(&e.id)
-            {
-                // 用着的那份靠得住时，这一份才算删掉，不然以后又会冒出来。
-                let sure = !bad.contains(&e.id) && !index.unsure.contains(&e.id);
-                if sure && better.seq() != e.seq {
-                    index.deleted.push(Deleted {
-                        id: e.id,
-                        target: s.id,
-                        seq: e.seq,
-                    });
+            if (broken || unsure) && index.objects.contains_key(&e.id) {
+                let now = match () {
+                    () if bad.contains(&e.id) => 0,
+                    () if index.unsure.contains(&e.id) => 1,
+                    () => 2,
+                };
+                if now > u8::from(!broken) {
+                    index.skip(slot, e);
+                    continue;
                 }
-                continue;
             }
             match broken {
                 true => bad.insert(e.id),
@@ -811,12 +824,12 @@ fn fill(
             }
         }
         for e in l.read.iter().flat_map(|r| &r.unfinished) {
-            // 没有写完的不算数，写一条删除记录：以后目录坏了、再从头读时也不会当成坏了的 object。
-            index.deleted.push(Deleted {
-                id: e.id,
-                target: s.id,
-                seq: e.seq,
-            });
+            // 没有写完的不算数。也记着：过后又读得出来的话，删除时说到了它才不会冒出来。
+            let segment = index.segments.get_mut(&slot).unwrap();
+            segment.held.targets.extend(named(e));
+            if named(e).next().is_none() {
+                index.skip(slot, e);
+            }
         }
         let directory = match &l.read {
             Some(r) => r.directory,

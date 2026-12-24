@@ -12,10 +12,49 @@ use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
     units,
 };
-use super::index::{Gone, Index, Listing, Needs, Place, Segment, path};
+use super::index::{Held, Index, Listing, Needs, Place, Segment, path};
 use super::recover::{NewDirectory, read_directory};
 use super::writer::Appender;
 use super::{Engine, INCOMING, State};
+
+impl Merging {
+    /// 新的已经在盘上了：放进索引，还没有 object 改指它。
+    fn settle(&self, index: &mut Index) -> u32 {
+        let mut deletes = BTreeMap::new();
+        for (e, _) in self.copied.iter().filter(|(e, _)| e.delete) {
+            *deletes.entry(e.target()).or_default() += 1;
+        }
+        let mut held = Held::default();
+        for (e, old) in &self.copied {
+            // 抄的期间删掉了的，删除记录写的是原来那个段文件；新的里也有同一条。
+            if let Some(old) = old.filter(|old| index.objects.get(&e.id) != Some(old)) {
+                held.targets.insert(index.segments[&old.slot].id);
+            }
+        }
+        let objects = self.copied.iter().filter(|(e, _)| !e.delete);
+        let slot = index.add_segment(Segment {
+            id: self.id,
+            name: self.id.file_name(),
+            len: self.end,
+            objects: objects.map(|(e, _)| e.size()).sum(),
+            live: 0,
+            deletes,
+            sources: Some(self.sources.clone()),
+            active: false,
+            count: self.copied.len(),
+            listing: Listing::Disk(self.end - Directory::size_of(self.copied.len())),
+            kept: None,
+            doubt: false,
+            merging: false,
+            unknown: false,
+            held,
+        });
+        for input in &self.inputs {
+            index.join(*input, slot);
+        }
+        slot
+    }
+}
 
 /// 要抄的一条，在哪个段文件里。
 struct Item {
@@ -39,6 +78,13 @@ pub struct Merging {
     synced: u64,
     /// 抄过去的在新文件里的样子，和 object 原来在哪里。
     copied: Vec<(Entry, Option<Place>)>,
+}
+
+#[cfg(test)]
+impl Merging {
+    pub fn copied_count(&self) -> usize {
+        self.copied.len()
+    }
 }
 
 /// 这一步没有做成。
@@ -355,7 +401,7 @@ impl Engine {
         }
         let (id, sources) = {
             let mut s = self.lock();
-            // 说到要合并的这几个的删除记录也留着：断电时它们可能还在，靠它们认得出哪些是删掉了的。
+            // 要合并的这几个里还有的，删除记录也留着：断电时它们可能还在，靠它们认得出哪些是删掉了的。
             let needs = s.index.needs();
             items.retain(|i| match i.entry.delete {
                 true => needs.keeps(&s.index.segments[&i.slot], &i.entry.target()),
@@ -365,8 +411,7 @@ impl Engine {
             for slot in &inputs {
                 let input = &s.index.segments[slot];
                 sources.push(input.id);
-                // 它的来源有还在盘上的，全部写上：那里面有同样的 object，说它们删掉了的记录说的可能是中间的
-                // 哪一个，都要留到那个来源没有了为止。
+                // 它的来源有还在盘上的，全部写上：接入时看到来源还在，要先把新的落盘，才能删它们。
                 let from = input.sources.as_deref().unwrap_or_default();
                 if from.iter().any(|id| needs.present(id)) {
                     sources.extend(from);
@@ -527,15 +572,11 @@ impl Engine {
         let name = path(&m.id.file_name());
         self.files.rename(&m.tmp, &name).map_err(Stopped::Output)?;
         if let Err(e) = self.files.sync_dir() {
-            // 名字说不准有没有落盘：旧的照用，去掉新的。去不掉也没有关系，下次接入时它也算数。
-            if self.files.remove(&name).is_err() {
-                self.lock().index.gone.push(Gone {
-                    id: m.id,
-                    name: m.id.file_name(),
-                    len: m.end,
-                    sources: m.sources.clone(),
-                });
-            }
+            // 名字说不准有没有落盘：旧的照用，去掉新的。目录落盘之前它都可能还在。
+            let mut s = self.lock();
+            let slot = m.settle(&mut s.index);
+            let new = s.index.segments.remove(&slot).expect("刚放进去");
+            s.index.gone.push(new.into());
             return Err(Stopped::Other(classify(&e)));
         }
         Ok(true)
@@ -543,31 +584,11 @@ impl Engine {
 
     /// 索引改指新的，删掉旧的。返回腾出多少。
     fn switch(&self, m: Merging) -> Result<u64, StorageError> {
-        let directory = m.end - Directory::size_of(m.copied.len());
         {
             let mut s = self.lock();
-            let mut deletes = BTreeMap::new();
-            for (e, _) in m.copied.iter().filter(|(e, _)| e.delete) {
-                *deletes.entry(e.target()).or_default() += 1;
-            }
-            let objects = m.copied.iter().filter(|(e, _)| !e.delete);
-            let slot = s.index.add_segment(Segment {
-                id: m.id,
-                name: m.id.file_name(),
-                len: m.end,
-                objects: objects.map(|(e, _)| e.size()).sum(),
-                live: 0,
-                deletes,
-                sources: Some(m.sources),
-                active: false,
-                count: m.copied.len(),
-                listing: Listing::Disk(directory),
-                kept: None,
-                doubt: false,
-                merging: false,
-            });
+            let slot = m.settle(&mut s.index);
             for (e, old) in &m.copied {
-                // 抄的期间删掉了的不改指：它的删除记录说的是原来的段文件，新的写着由它合并来。
+                // 抄的期间删掉了的、又写了一份的不改指。
                 if old.is_some() && s.index.objects.get(&e.id) == old.as_ref() {
                     s.index.insert(slot, e);
                 }

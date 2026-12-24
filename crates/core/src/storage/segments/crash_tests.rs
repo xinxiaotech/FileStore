@@ -2,7 +2,7 @@
 //!
 //! 每个 object 的内容由 id 定，参照模型记着每个 id 现在应当怎样（[`Fate`]）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{LocationId, MergeUrgency, ObjectId, StorageError};
 use super::simulated::{Fault, Random, Sim, Unsynced};
@@ -44,18 +44,25 @@ pub fn content(n: u64) -> Vec<u8> {
 enum Fate {
     /// 写成功了：一定在。
     There,
-    /// 删了、还没有落盘，或者写的时候出了错：断电之后在不在都行，在的话内容要对。
+    /// 删了、还没有落盘：断电之后在不在都行，在的话内容要对。
     Either,
+    /// 写的时候报了错（或者混进了别的拷贝、坏了一处，说不准）：现在读不到，重新接入之后在不在都行。再删一次之后
+    /// 和别的删掉了的一样。
+    Unknown,
     /// 删了，也落盘了：一定不在。
     Gone,
 }
 
 #[derive(Clone, Default)]
-struct Model(BTreeMap<u64, Fate>);
+struct Model {
+    fates: BTreeMap<u64, Fate>,
+    /// 盘上有一处坏了：可以有段文件留着不合并。
+    damaged: bool,
+}
 
 impl Model {
     fn set(&mut self, n: u64, f: Fate) {
-        self.0.insert(n, f);
+        self.fates.insert(n, f);
     }
 
     /// 核对每一个。`reopened`：刚重新接入，说不准的从此看到的是什么就是什么。
@@ -67,17 +74,17 @@ impl Model {
             let kept: Vec<_> = kept
                 .chain(s.index.unreadable.iter().map(|u| &u.why))
                 .collect();
-            if !kept.is_empty() {
+            if !kept.is_empty() && !self.damaged {
                 return Err(format!("说有坏了的：{kept:?}"));
             }
             s.index.deleted.is_empty()
         };
-        for (n, fate) in &mut self.0 {
+        for (n, fate) in &mut self.fates {
             let unsure = e.lock().index.unsure.contains(&oid(*n));
             let got = e.get(oid(*n), false);
             match (&got, *fate) {
-                (Ok(d), Fate::There | Fate::Either) if *d == content(*n) => {}
-                (Err(StorageError::NotFound), Fate::Gone | Fate::Either) => {}
+                (Ok(d), Fate::There | Fate::Either | Fate::Unknown) if *d == content(*n) => {}
+                (Err(StorageError::NotFound), Fate::Gone | Fate::Either | Fate::Unknown) => {}
                 _ => {
                     let got = got.map(|d| (d.len(), d == content(*n)));
                     return Err(format!("{n} 应当 {fate:?}，读到（长度，对不对）{got:?}"));
@@ -92,6 +99,7 @@ impl Model {
                     // 接入时落盘出了错：读得出来，也说了不一定在盘上。
                     Ok(_) if unsure => *fate,
                     Ok(_) => Fate::There,
+                    Err(_) if *fate == Fate::Unknown => Fate::Unknown,
                     // 接入时落盘出了错，删除记录还等着再写一遍。
                     Err(_) if !settled && *fate == Fate::Either => Fate::Either,
                     Err(_) => Fate::Gone,
@@ -104,7 +112,7 @@ impl Model {
     /// 删除记录都落盘了。还读得到的不是删掉的：没有写成，接入时又从缓存里读了出来，说不准在不在盘上。
     fn flushed(&mut self, e: &Engine) {
         let s = e.lock();
-        for (n, f) in self.0.iter_mut().filter(|(_, f)| **f == Fate::Either) {
+        for (n, f) in self.fates.iter_mut().filter(|(_, f)| **f == Fate::Either) {
             if !s.index.objects.contains_key(&oid(*n)) {
                 *f = Fate::Gone;
             } else {
@@ -120,6 +128,18 @@ struct Play {
     model: Model,
     random: Random,
     ids: u64,
+    /// 坏了的那一处伤到的，不再管它们。
+    hit: BTreeSet<u64>,
+    /// 从同一处分开、另外接着用的一份拷贝。
+    twin: Option<Twin>,
+}
+
+struct Twin {
+    sim: Sim,
+    /// 分开之后那边删过的。
+    deleted: BTreeSet<u64>,
+    /// 分开之后这边写成的。
+    fresh: BTreeSet<u64>,
 }
 
 impl Play {
@@ -130,6 +150,8 @@ impl Play {
             model: Model::default(),
             random: Random(seed),
             ids: 24,
+            hit: BTreeSet::new(),
+            twin: None,
         }
     }
 
@@ -148,58 +170,96 @@ impl Play {
         self.engine().lock().index.unsure.contains(&oid(n))
     }
 
+    /// 一起写几个，落在同一批里。
+    fn write(&mut self, ids: &[u64]) -> Result<(), String> {
+        let mut waiting = Vec::new();
+        for &n in ids {
+            let there = self.model.fates.get(&n) == Some(&Fate::There) && !self.unsure(n);
+            let again = waiting.iter().any(|(m, _)| *m == n);
+            match self.engine().enqueue(oid(n), &content(n)) {
+                Ok(t) if !there && !again => waiting.push((n, t)),
+                Err(StorageError::AlreadyExists) if there || again => {}
+                r => return Err(format!("写 {n}（在：{there}）：{r:?}")),
+            }
+        }
+        for (n, ticket) in waiting {
+            let r = self.engine().wait(ticket);
+            match r {
+                Ok(()) => {
+                    self.model.set(n, Fate::There);
+                    if let Some(t) = &mut self.twin {
+                        t.fresh.insert(n);
+                    }
+                }
+                // 原来的那一份还在。
+                Err(_) if self.unsure(n) => {}
+                Err(_) => self.model.set(n, Fate::Unknown),
+            }
+            if r.is_err() && !self.sim.is_off() {
+                // 没有断电：说没写成就读不到。
+                let got = self.engine().get(oid(n), false);
+                if got != Err(StorageError::NotFound) && !self.unsure(n) {
+                    return Err(format!("{n} 说没有写成，却读得到"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn erase(&mut self, n: u64) -> Result<(), String> {
+        let fate = self.model.fates.get(&n).copied();
+        let there = fate == Some(Fate::There) || self.unsure(n);
+        let known = there || fate == Some(Fate::Unknown);
+        match self.engine().delete(oid(n)) {
+            Ok(_) if there => self.model.set(n, Fate::Either),
+            // 报了错的那一条也删掉。
+            Err(StorageError::NotFound) if !there => {
+                if known {
+                    self.model.set(n, Fate::Either);
+                }
+            }
+            // 上一次删除记录没有写下去：没有删。
+            Err(StorageError::Transient(_)) if known && self.engine().lock().stuck.is_some() => {}
+            r => return Err(format!("删 {n}（在：{there}）：{r:?}")),
+        }
+        Ok(())
+    }
+
+    /// 把等着的删除记录写下去。有删不掉的段文件时也出错，删除记录照样要写下去。
+    fn flush(&mut self) {
+        let _ = self.engine().flush();
+        if !self.sim.is_off() && self.engine().lock().index.deleted.is_empty() {
+            self.model.flushed(self.engine.as_ref().unwrap());
+        }
+    }
+
     /// 随机做一件事。盘断电了、出错了都照实记进模型。
     fn act(&mut self) -> Result<(), String> {
         let what = self.random.below(100);
         match what {
             // 几个一起写，落在同一批里。
             0..45 => {
-                let count = 1 + self.random.below(4);
-                let mut waiting = Vec::new();
-                for _ in 0..count {
-                    let n = self.random.below(self.ids);
-                    let there = self.model.0.get(&n) == Some(&Fate::There) && !self.unsure(n);
-                    let again = waiting.iter().any(|(m, _)| *m == n);
-                    match self.engine().enqueue(oid(n), &content(n)) {
-                        Ok(t) if !there && !again => waiting.push((n, t)),
-                        Err(StorageError::AlreadyExists) if there || again => {}
-                        r => return Err(format!("写 {n}（在：{there}）：{r:?}")),
+                let mut ids = Vec::new();
+                for _ in 0..1 + self.random.below(4) {
+                    let mut n = self.random.below(self.ids);
+                    // 说不准在不在盘上的，多写几次。
+                    if self.random.chance(20) {
+                        let s = self.engine().lock();
+                        let unsure = (0..self.ids).find(|n| s.index.unsure.contains(&oid(*n)));
+                        n = unsure.unwrap_or(n);
                     }
+                    ids.push(n);
                 }
-                for (n, ticket) in waiting {
-                    let r = self.engine().wait(ticket);
-                    match r {
-                        Ok(()) => self.model.set(n, Fate::There),
-                        // 原来的那一份还在。
-                        Err(_) if self.unsure(n) => {}
-                        Err(_) => self.model.set(n, Fate::Either),
-                    }
-                    if r.is_err() && !self.sim.is_off() {
-                        // 没有断电：说没写成就读不到。
-                        let got = self.engine().get(oid(n), false);
-                        if got != Err(StorageError::NotFound) && !self.unsure(n) {
-                            return Err(format!("{n} 说没有写成，却读得到"));
-                        }
-                    }
-                }
+                ids.retain(|n| !self.hit.contains(n));
+                self.write(&ids)?;
             }
             45..70 => {
                 let n = self.random.below(self.ids);
-                let there = self.model.0.get(&n) == Some(&Fate::There) || self.unsure(n);
-                match self.engine().delete(oid(n)) {
-                    Ok(_) if there => self.model.set(n, Fate::Either),
-                    Err(StorageError::NotFound) if !there => {}
-                    // 上一次删除记录没有写下去：没有删。
-                    Err(StorageError::Transient(_))
-                        if there && self.engine().lock().stuck.is_some() => {}
-                    r => return Err(format!("删 {n}（在：{there}）：{r:?}")),
+                if !self.hit.contains(&n) {
+                    self.erase(n)?;
                 }
             }
-            70..78 => {
-                if self.engine().flush().is_ok() {
-                    self.model.flushed(self.engine.as_ref().unwrap());
-                }
-            }
+            70..78 => self.flush(),
             78..96 => {
                 let how = [
                     MergeUrgency::Routine,
@@ -275,6 +335,10 @@ impl Play {
 
     /// 合并到没有可做的，停下，再接入：都对，没有多占空间。
     fn finish(&mut self) -> Result<(), String> {
+        self.sim.cannot_remove([]);
+        if self.model.damaged {
+            return self.finish_damaged();
+        }
         for n in 0.. {
             let s = (self.engine()).merge_step(1500, MergeUrgency::All);
             let s = s.map_err(|e| format!("合并：{e}"))?;
@@ -299,7 +363,7 @@ impl Play {
         let state = e.lock();
         let index = &state.index;
         let live: u64 = index.segments.values().map(|s| s.live).sum();
-        let there = self.model.0.iter().filter(|(_, f)| **f == Fate::There);
+        let there = self.model.fates.iter().filter(|(_, f)| **f == Fate::There);
         let want: u64 = { there }
             .map(|(n, _)| 64 + (content(*n).len() as u64).next_multiple_of(64))
             .sum();
@@ -307,9 +371,144 @@ impl Play {
         if live != want || dead != 0 || index.objects.len() as u64 > self.ids {
             return Err(format!("在用 {live}，应当 {want}；用不着的 {dead}"));
         }
+        // 删除记录没有要它的了，只有它们的段文件也就没有了。
+        if let Some(s) = (index.segments.values()).find(|s| s.live == 0 && !s.active) {
+            return Err(format!("里面没有在用的，还留着：{s:?}"));
+        }
         drop(state);
         self.engine = Some(e);
         Ok(())
+    }
+}
+
+/// 随机历史里另外的那些事，见 [`ordeal`]。
+impl Play {
+    /// 有坏了的段文件留着：合并一阵，停下再接入几次，都对。
+    fn finish_damaged(&mut self) -> Result<(), String> {
+        for _ in 0..3 {
+            for _ in 0..20 {
+                let _ = self.engine().merge_step(1500, MergeUrgency::All);
+            }
+            self.engine().close(true);
+            self.open().map_err(|e| format!("停下后接入：{e}"))?;
+            let e = self.engine.take().unwrap();
+            self.model
+                .check(&e, true)
+                .map_err(|e| format!("坏了一处，停下再接入：{e}"))?;
+            self.engine = Some(e);
+        }
+        Ok(())
+    }
+
+    /// 从现在起随便哪几个段文件删不掉，或者又都删得掉。
+    fn hold_files(&mut self) {
+        let r = &mut self.random;
+        let mut names = self.sim.segments();
+        let some = [0, 30, 60][r.below(3) as usize];
+        names.retain(|_| r.chance(some));
+        self.sim.cannot_remove(names);
+    }
+
+    /// 改坏随便一处的几个字节。只在刚断过电、没有接入的时候：都已经落盘。
+    fn damage(&mut self) {
+        let names = self.sim.segments();
+        if names.is_empty() || self.model.damaged {
+            return;
+        }
+        let r = &mut self.random;
+        let name = &names[r.below(names.len() as u64) as usize];
+        let len = self.sim.read(name).len() as u64;
+        if len == 0 {
+            return;
+        }
+        let at = r.below(len);
+        let hit = at..(at + 1 + r.below(8)).min(len);
+        // 看坏之前哪些在用的压在上面。
+        let Ok(e) = Engine::open(self.sim.copy().files(), LOCATION, small(), false) else {
+            return;
+        };
+        for n in 0..self.ids {
+            let s = e.lock();
+            if let Some(p) = s.index.objects.get(&oid(n)) {
+                let from = u64::from(p.at) * 64;
+                let to = from + 64 + u64::from(p.len).next_multiple_of(64);
+                if s.index.segments[&p.slot].path() == *name && from < hit.end && hit.start < to {
+                    self.hit.insert(n);
+                }
+            }
+        }
+        drop(e);
+        self.sim.damage(name, hit);
+        self.model.damaged = true;
+        self.model.fates.retain(|n, _| !self.hit.contains(n));
+        // 坏的可能是一条删除记录。
+        for f in self.model.fates.values_mut().filter(|f| **f != Fate::There) {
+            *f = Fate::Unknown;
+        }
+    }
+
+    /// 拷一份，另外用一阵。
+    fn split(&mut self) {
+        let sim = self.sim.copy();
+        sim.cannot_remove([]);
+        let Ok(e) = Engine::open(sim.files(), LOCATION, small(), true) else {
+            return;
+        };
+        // 分开之前删了、这边还没有落盘的，那份拷贝里可能已经有删除记录：断电之后这边又有，也算删过。
+        let there = |n: &u64| self.model.fates.get(n) == Some(&Fate::There);
+        let mut deleted: BTreeSet<u64> = (0..self.ids).filter(|n| !there(n)).collect();
+        let r = &mut self.random;
+        for _ in 0..r.below(30) {
+            let n = r.below(self.ids);
+            match r.below(10) {
+                0..5 => drop(e.put(oid(n), &content(n))),
+                5..8 => {
+                    let _ = e.delete(oid(n));
+                    deleted.insert(n);
+                }
+                8 => drop(e.flush()),
+                _ => drop(e.merge_step(r.below(6000), MergeUrgency::All)),
+            }
+        }
+        e.close(true);
+        self.twin = Some(Twin {
+            sim,
+            deleted,
+            fresh: BTreeSet::new(),
+        });
+    }
+
+    /// 把那一份的一些段文件拿过来。同名的用这边的。
+    fn mix(&mut self) {
+        let Some(t) = self.twin.take() else { return };
+        let names = self.sim.segments();
+        for name in t.sim.segments() {
+            if !names.contains(&name) && self.random.chance(70) {
+                self.sim.write(&name, t.sim.read(&name));
+            }
+        }
+        for n in (0..self.ids).filter(|n| !self.hit.contains(n)) {
+            let f = self.model.fates.entry(n).or_insert(Fate::Unknown);
+            // 分开之后这边写成的，和分开之前写的、那边没有删过的，都在。
+            if *f != Fate::There || t.deleted.contains(&n) && !t.fresh.contains(&n) {
+                *f = Fate::Unknown;
+            }
+        }
+    }
+
+    /// 接入到一半断电或者被杀掉，一连几次。
+    fn open_and_die(&mut self) {
+        for _ in 0..1 + self.random.below(4) {
+            self.sim.cut_after(1 + self.random.below(8));
+            if self.open().is_ok() && self.random.chance(50) {
+                let _ = self.engine().merge_step(5000, MergeUrgency::All);
+            }
+            self.engine = None;
+            self.sim = match self.random.chance(40) {
+                true => self.sim.restarted(),
+                false => (self.sim).power_cut(Unsynced::Mixed, self.random.next()),
+            };
+        }
     }
 }
 
@@ -427,7 +626,8 @@ fn an_error_at_every_step_loses_nothing_confirmed() {
     }
 }
 
-/// 随机的一段经历：出错、断电、进程被杀、正常停下随便接在一起，接入的时候也会出错和断电，之后接着用。
+/// 随机的一段经历：出错、断电、进程被杀、正常停下随便接在一起，接入的时候也会出错和断电，之后接着用。有的
+/// 另外还有：几个段文件删不掉，混进一份拷贝里接着用过的段文件，盘上坏了一处，接入时一连断几次。
 fn ordeal(seed: u64) -> Result<(), String> {
     let mut r = Random(seed ^ 0x5eed);
     let sim = Sim::new(seed);
@@ -435,8 +635,12 @@ fn ordeal(seed: u64) -> Result<(), String> {
         sim.short();
     }
     let mut p = Play::new(sim, seed);
+    let (holds, mixes, damages, dies) = (r.chance(40), r.chance(30), r.chance(20), r.chance(30));
     for _ in 0..2 + r.below(8) {
         p.sim.no_fault();
+        if holds && r.chance(50) {
+            p.hold_files();
+        }
         match r.below(4) {
             0 => p.sim.cut_after(1 + r.below(40)),
             1 => p.sim.fault_after(1 + r.below(30), Fault::Io),
@@ -478,6 +682,20 @@ fn ordeal(seed: u64) -> Result<(), String> {
                     Unsynced::Mixed,
                 ];
                 p.sim = p.sim.power_cut(how[r.below(4) as usize], r.next());
+                if damages && r.chance(40) {
+                    p.damage();
+                }
+            }
+        }
+        if p.engine.is_none() {
+            if mixes && r.chance(60) {
+                match p.twin.is_some() {
+                    true => p.mix(),
+                    false => p.split(),
+                }
+            }
+            if dies && r.chance(50) {
+                p.open_and_die();
             }
         }
     }
@@ -486,20 +704,133 @@ fn ordeal(seed: u64) -> Result<(), String> {
     p.recover(Unsynced::Mixed, r.next())
 }
 
-fn ordeals(seeds: std::ops::Range<u64>) {
-    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+pub fn in_parallel(cases: std::ops::Range<u64>, run: impl Fn(u64) -> Result<(), String> + Sync) {
+    let next = std::sync::atomic::AtomicU64::new(cases.start);
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 loop {
-                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if seed >= seeds.end {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n >= cases.end {
                         return;
                     }
-                    ordeal(seed).unwrap_or_else(|e| panic!("种子 {seed}：{e}"));
+                    run(n).unwrap_or_else(|e| panic!("第 {n} 种：{e}"));
+                    if (n - cases.start + 1).is_multiple_of(100_000) {
+                        println!("试过约 {} 种", n - cases.start + 1);
+                    }
                 }
             });
         }
+    });
+}
+
+fn ordeals(seeds: std::ops::Range<u64>) {
+    in_parallel(seeds, ordeal);
+}
+
+/// 围着一个 object 做的一件事。
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Put,
+    /// 写下去了，落盘出错。
+    FailedPut,
+    Delete,
+    Flush,
+    /// 合并只抄一条。
+    MergeOne,
+    MergeAll,
+    /// 现有的段文件从此都删不掉；已经这样时，又都删得掉。
+    Hold,
+    /// 写下去了、没有落盘时进程被杀掉，接入时落盘又出错：说不准在不在盘上。
+    KillUnsure,
+    /// 断电，没有落盘的都没有了；或者都在。
+    Cut(Unsynced),
+}
+
+const ACTS: [Act; 10] = [
+    Act::Put,
+    Act::FailedPut,
+    Act::Delete,
+    Act::Flush,
+    Act::MergeOne,
+    Act::MergeAll,
+    Act::Hold,
+    Act::KillUnsure,
+    Act::Cut(Unsynced::Lost),
+    Act::Cut(Unsynced::Kept),
+];
+
+/// 第 `code` 种先后（按十进制的各位取），做完之后都核对。
+fn short_history(mut code: u64, len: u32) -> Result<(), String> {
+    let mut p = Play::new(Sim::new(1), 1);
+    let opened = |p: &mut Play| {
+        p.open().map_err(|e| format!("接入：{e}"))?;
+        p.sim.no_fault();
+        let e = p.engine.take().unwrap();
+        p.model.check(&e, true)?;
+        p.engine = Some(e);
+        Ok::<_, String>(())
+    };
+    opened(&mut p)?;
+    // 一开始就有可以合并的，里面有别的还在用。
+    p.write(&[3, 5])?;
+    p.write(&[4])?;
+    p.erase(3)?;
+    p.flush();
+    let mut held = false;
+    for _ in 0..len {
+        let act = ACTS[code as usize % ACTS.len()];
+        code /= ACTS.len() as u64;
+        match act {
+            Act::Put => p.write(&[5])?,
+            Act::FailedPut => {
+                p.sim.fault_after(2, Fault::Io);
+                p.write(&[5])?;
+                p.sim.no_fault();
+            }
+            Act::Delete => p.erase(5)?,
+            Act::Flush => p.flush(),
+            Act::MergeOne => drop(p.engine().merge_step(1, MergeUrgency::All)),
+            Act::MergeAll => drop(p.engine().merge_step(1 << 20, MergeUrgency::All)),
+            Act::Hold => {
+                held = !held;
+                let names = if held { p.sim.segments() } else { Vec::new() };
+                p.sim.cannot_remove(names);
+            }
+            Act::KillUnsure => {
+                p.sim.cut_after(2);
+                p.write(&[5])?;
+                p.engine = None;
+                p.sim = p.sim.restarted();
+                p.sim.fault_after(1, Fault::Io);
+                opened(&mut p)?;
+            }
+            Act::Cut(how) => {
+                p.engine = None;
+                p.sim = p.sim.power_cut(how, 1);
+                opened(&mut p)?;
+            }
+        }
+        let e = p.engine.take().unwrap();
+        p.model.check(&e, false)?;
+        p.engine = Some(e);
+    }
+    p.engine = None;
+    p.sim = p.sim.power_cut(Unsynced::Lost, 1);
+    opened(&mut p)?;
+    p.finish()
+}
+
+/// 围着一个 object 的每一种这么长的历史，一种也不漏。`cargo test` 做四步的（一万种）；环境变量 `HISTORY` 可以
+/// 定得更长。
+#[test]
+fn every_short_history_of_one_object_ends_right() {
+    let len = std::env::var("HISTORY").map_or(4, |v| v.parse().unwrap());
+    in_parallel(0..(ACTS.len() as u64).pow(len), |code| {
+        short_history(code, len).map_err(|e| {
+            let acts = (0..len).map(|i| ACTS[(code / 10_u64.pow(i) % 10) as usize]);
+            format!("{:?}：{e}", acts.collect::<Vec<_>>())
+        })
     });
 }
 
@@ -531,7 +862,12 @@ fn a_full_disk_refuses_and_recovers() {
         p.open().unwrap();
         for _ in 0..6 {
             p.run(20).unwrap_or_else(|e| panic!("种子 {seed}：{e}"));
-            refused += p.model.0.values().filter(|f| **f == Fate::Either).count();
+            refused += p
+                .model
+                .fates
+                .values()
+                .filter(|f| **f == Fate::Unknown)
+                .count();
         }
         // 全部删掉：再满也删得掉、腾得出来。
         for n in 0..p.ids {

@@ -284,7 +284,7 @@ impl Engine {
         if s.closed {
             return Err(StorageError::Unavailable);
         }
-        if let (Some(why), true) = (&s.stuck, s.index.objects.contains_key(&id)) {
+        if let (Some(why), true) = (&s.stuck, s.index.knows(&id)) {
             return Err(why.clone());
         }
         let slot = s.index.delete(id).ok_or(StorageError::NotFound)?;

@@ -11,7 +11,7 @@ use super::files::{SEGMENT, SegmentFile, write_all};
 use super::format::{
     Directory, End, Entry, FileHead, MAX_OBJECT, SegmentId, UNIT, aligned, sum16, units,
 };
-use super::index::{Deleted, Listing, Segment};
+use super::index::{Deleted, Held, Listing, Segment};
 use super::recover::{NewDirectory, write_end};
 use super::{Engine, State};
 use crate::util::caught;
@@ -298,16 +298,12 @@ impl Engine {
     }
 
     fn take_batch(&self, s: &mut State, only_deletes: bool) -> Batch {
+        s.index.drop_unneeded_deletes();
         let mut deletes = std::mem::take(&mut s.index.deleted);
-        if !deletes.is_empty() {
-            // 那个段文件已经没有了的，不用写。
-            let needs = s.index.needs();
-            deletes.retain(|d| needs.wants(&d.target));
-            // 盘满时要放得进让出来的空间。
-            let most = (self.tuning.spare / 2 / UNIT) as usize;
-            if deletes.len() > most {
-                s.index.deleted = deletes.split_off(most);
-            }
+        // 盘满时要放得进让出来的空间。
+        let most = (self.tuning.spare / 2 / UNIT) as usize;
+        if deletes.len() > most {
+            s.index.deleted = deletes.split_off(most);
         }
         let mut puts = Vec::new();
         let mut bytes = 0;
@@ -411,6 +407,8 @@ impl Engine {
             kept: None,
             doubt: false,
             merging: false,
+            unknown: false,
+            held: Held::default(),
         });
         Ok(Active {
             slot,
@@ -556,8 +554,7 @@ impl Engine {
     fn write_deletes(&self) -> Result<(), StorageError> {
         loop {
             let (mut s, w) = self.take_writer(self.lock());
-            let needs = s.index.needs();
-            s.index.deleted.retain(|d| needs.wants(&d.target));
+            s.index.drop_unneeded_deletes();
             if s.index.deleted.is_empty() {
                 self.return_writer(&mut s, w);
                 return Ok(());
@@ -603,8 +600,7 @@ impl Engine {
             if !removed.is_empty() {
                 // 名字没有从盘上去掉之前，说到它们的删除记录还要留着。
                 self.files.sync_dir().map_err(|e| classify(&e))?;
-                let mut s = self.lock();
-                s.index.gone.retain(|g| !removed.contains(&g.id));
+                self.lock().index.forget(&removed);
                 freed += (gone.iter().filter(|g| removed.contains(&g.id)))
                     .map(|g| g.len)
                     .sum::<u64>();
@@ -663,7 +659,7 @@ impl State {
         }
     }
 
-    /// 写坏了的段文件不再往里写。报了错的可能其实写成了，给它们补上删除记录。
+    /// 写坏了的段文件不再往里写。报了错的可能其实写成了：记着，删除时说到它们。
     fn retire(&mut self, a: Active, batch: &Batch, removed: bool) {
         if removed {
             self.index.segments.remove(&a.slot);
@@ -676,11 +672,8 @@ impl State {
         seg.len = len.max(a.end);
         seg.objects += seg.len - a.end;
         seg.listing = Listing::Memory(a.entries);
-        let failed = batch.entries(a.end).into_iter().filter(|e| !e.delete);
-        self.index.deleted.extend(failed.map(|e| Deleted {
-            id: e.id,
-            target: a.id,
-            seq: e.seq,
-        }));
+        for e in batch.entries(a.end).iter().filter(|e| !e.delete) {
+            self.index.skip(a.slot, e);
+        }
     }
 }
