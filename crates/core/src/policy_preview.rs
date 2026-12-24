@@ -16,7 +16,7 @@ use crate::data::forecast::{Forecast, RoomViews, forecast};
 use crate::data::{BlobId, DataError, replicas_judged};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState, Policy, Selector, Tags};
-use crate::policy_store::{self, ConfigChange, PolicyConfig};
+use crate::policy_store::{self, PolicyConfig};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一条复制路线：从哪个存储位置（没有可读的持久副本时为空）复制到哪个，多少字节。
@@ -159,18 +159,6 @@ impl Preview {
         }
         out
     }
-}
-
-/// 预览一次改动：改动不合理时返回和保存时一样的错误。
-pub fn preview_change(
-    meta: &Meta,
-    locations: &[LocationInfo],
-    fallback: Option<&Selector>,
-    change: &ConfigChange,
-) -> Result<Preview, DataError> {
-    let before = policy_store::config(meta)?;
-    let after = before.apply(change)?;
-    preview(meta, locations, fallback, &before, &after)
 }
 
 /// 从 `before` 改成 `after` 的预览。`fallback` 是改完之后的备用存储位置。新点名的存储位置已经

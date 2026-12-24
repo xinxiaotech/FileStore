@@ -400,24 +400,6 @@ impl Registry {
         }
         Ok(out)
     }
-
-    /// 一个存储位置的配置，给人看的：密钥的值不给出；不认识的驱动，说不准哪些是密钥，都不给出。
-    pub fn shown_config(&self, driver: &str, config: &Config) -> Vec<(String, Option<String>)> {
-        let builtin = builtin_drivers().iter().any(|d| d.info().name == driver);
-        let manifest = self.get(driver).ok().and_then(|d| d.manifest);
-        config
-            .0
-            .iter()
-            .map(|(k, v)| {
-                let shown = builtin
-                    || manifest
-                        .as_ref()
-                        .and_then(|m| m.settings.iter().find(|s| s.key == *k))
-                        .is_some_and(|s| s.kind != Kind::Secret);
-                (k.clone(), shown.then(|| v.clone()))
-            })
-            .collect()
-    }
 }
 
 impl DriverSource for Registry {

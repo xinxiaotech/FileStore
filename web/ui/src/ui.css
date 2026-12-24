@@ -20,14 +20,12 @@
 @media (max-width: 760px) { .fs .page-head { flex-wrap: wrap; } .fs .page-head > :first-child { flex-basis: 100%; } .fs .page-head > :last-child { flex: 0 1 auto; } }
 .fs .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .fs .stack { display: flex; flex-direction: column; gap: 16px; }
-.fs .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-@media (max-width: 900px) { .fs .cols { grid-template-columns: minmax(0, 1fr); } }
 
 .fs .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-width: 0; }
 .fs .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .fs .card-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: auto; padding-top: 16px; }
 /* 并排的卡片一样高，底部的按钮对齐 */
-.fs .cols > .card, .fs .grid2 > .card, .fs .grid3 > .card { display: flex; flex-direction: column; }
+.fs .grid2 > .card, .fs .grid3 > .card { display: flex; flex-direction: column; }
 /* 两栏各放几张卡片：最后一张撑到同一条底边 */
 .fs .columns > .stack > .card:last-child, .fs .detailcols > .stack > .card:last-child { flex: 1; }
 /* 一张卡片里分左右两栏 */

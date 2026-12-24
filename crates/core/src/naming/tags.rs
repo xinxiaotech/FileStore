@@ -359,20 +359,6 @@ impl Fs {
         Ok(changed)
     }
 
-    /// 带着 `键=值` 这条标签的 inode，按编号排序。
-    pub fn inodes_with_tag(&self, key: &str, value: &str) -> Result<Vec<Ino>, FsError> {
-        self.read_conn(|c| {
-            let mut st =
-                c.prepare("SELECT ino FROM file_tag WHERE key=?1 AND value=?2 ORDER BY ino")?;
-            let rows = st.query_map(params![key, value], |r| r.get::<_, i64>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row? as Ino);
-            }
-            Ok(out)
-        })
-    }
-
     /// 普通文件的标签变了：它的策略可能变了，让数据层重新规划。
     fn invalidate(&self, blob: Option<crate::data::BlobId>) {
         if let Some(b) = blob {

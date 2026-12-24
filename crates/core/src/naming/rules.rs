@@ -555,16 +555,6 @@ impl Fs {
             })
         })
     }
-
-    /// 在目录 `parent` 里新建名为 `name` 的普通文件时，规则会打哪些标签（`键`→`值`）。
-    pub fn rule_tags_for(&self, parent: Ino, name: &str) -> Result<Vec<(String, String)>, FsError> {
-        self.read_conn(|c| {
-            Ok(evaluate(&chain(c, parent)?, name)
-                .into_iter()
-                .map(|(k, (v, _))| (k, v))
-                .collect())
-        })
-    }
 }
 
 #[cfg(test)]

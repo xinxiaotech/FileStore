@@ -11,8 +11,8 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
 use filestore_core::naming::{Ctx, Fs, ROOT};
-use filestore_core::placement::DesiredState;
-use filestore_core::placement::Policy;
+use filestore_core::placement::{DesiredState, MinCopies, ReplicaRequirementClause, Selector};
+use filestore_core::policy_store;
 use filestore_core::storage::{Config, builtin_drivers};
 
 fn setup(
@@ -38,17 +38,15 @@ fn setup(
         locations::set_desired(&meta, &format!("d{i}"), DesiredState::Enabled).unwrap();
     }
     // 保底份数和份数一样：刷出要等每一份都写成，测到的是写满这几份的速度。
-    let change = filestore_core::policy_store::Change {
-        copies: Some(copies),
-        min_copies: Some(copies),
-        ..Default::default()
-    };
-    filestore_core::policy_store::update(&meta, &change).unwrap();
+    let (base, mut config) = policy_store::snapshot(&meta).unwrap();
+    let clause = ReplicaRequirementClause::n_of(copies, Selector::any());
+    config.fs_level.expected_placement = Some(config.auto_requirement(&[clause]));
+    config.fs_level.min_copies = Some(MinCopies::of(copies));
+    policy_store::commit(&meta, &base, &config, None).unwrap();
     let attached = locations::attach_all(&meta, &builtin_drivers()).unwrap();
     let layer = DataLayer::new(meta.clone(), attached.stores, Arc::new(SystemClock), opts)
         .unwrap()
         .with_policy(Arc::new(TagPolicy::new(meta.clone())));
-    let _ = Policy::single_copy_anywhere();
     (meta, Arc::new(layer))
 }
 

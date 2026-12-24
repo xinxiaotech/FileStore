@@ -207,5 +207,4 @@ export const quarantinedBlob = make('IMG_3310.CR3', '/照片/2024/IMG_3310.CR3',
 export const photoBlobs: Record<string, BlobFixture> = { [small.detail.name]: small, [pano.detail.name]: pano }
 export const videoBlobs: Record<string, BlobFixture> = { [video.detail.name]: video, [vm.detail.name]: vm, [huge.detail.name]: huge }
 
-export const photoEntries: FileEntry[] = [file(small, T), file(pano, T)]
 export const videoEntries: FileEntry[] = [file(video, T), file(vm, T), file(huge, T)]
