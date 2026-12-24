@@ -86,7 +86,7 @@ function StructureBody({ s, tile, onSelectTile, now, checks, colorBy = 'read', o
   return (
     <div className="stack" style={{ gap: 14 }}>
       <div className="muted">
-        这个文件是一个 blob，被切成 {s.tiles.length.toLocaleString('en-US')} 个 tile（每个 {size(s.tileSize)}，格式化时定死）。每个 tile 里是若干 slice，每个 slice 指向一个不可变的 object（不超过 {size(s.maxObjectSize)}）。下面一格是一个 tile，从左到右、从上到下是文件从头到尾。
+        这个文件是一个 blob，被切成 {s.tiles.length.toLocaleString('en-US')} 个 tile（每个 {size(s.tileSize)}，创建文件系统时定的，不能改）。每个 tile 里是若干 slice，每个 slice 指向一个不可变的 object（不超过 {size(s.maxObjectSize)}）。下面一格是一个 tile，从左到右、从上到下是文件从头到尾。
       </div>
       {checks && onColorBy && (
         <div className="row" role="group" aria-label="格子着色方式">
@@ -210,7 +210,7 @@ function TilePanel({ t, compactAt, now, by }: { t: TileDetail; compactAt: number
               {by === 'read' ? (
                 <>
                   <span className="legend"><i className="sw seg" aria-hidden="true" />读到的部分</span>
-                  <span className="legend"><i className="sw ghost" aria-hidden="true" />被遮住的部分{hidden > 0 ? `（共 ${size(hidden)}，整理时回收）` : '（没有）'}</span>
+                  <span className="legend"><i className="sw ghost" aria-hidden="true" />被遮住的部分{hidden > 0 ? `（共 ${size(hidden)}，整理之后不再占空间）` : '（没有）'}</span>
                   <span className="legend"><i className="sw seg bad" aria-hidden="true" />副本都在离线的存储位置 {lost.length}</span>
                 </>
               ) : (

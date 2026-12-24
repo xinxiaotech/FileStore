@@ -65,6 +65,8 @@ enum Wait {
 pub struct Short {
     pub policy: Policy,
     pub object_count: usize,
+    /// 它们解开之后一共多大。
+    pub bytes: u64,
     /// 按配置（存储位置都在线、可写、有空间）也凑不满：调和补不齐，要改持久副本要求或者添加、启用存储位置。
     pub unfillable: bool,
 }
@@ -102,6 +104,11 @@ impl Survey {
             counted.map(|s| s.object_count).sum()
         };
         (of(false), of(true))
+    }
+
+    /// 副本不足的 object 解开之后一共多大。
+    pub fn short_bytes(&self) -> u64 {
+        self.short.iter().map(|s| s.bytes).sum()
     }
 }
 
@@ -265,7 +272,7 @@ impl DataLayer {
         })?;
         // 各个策略下，这样分布的 object 是不是副本不足；各有几个不足。
         let mut shorts: HashMap<(usize, u32), bool> = HashMap::new();
-        let mut short_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut short_counts: BTreeMap<usize, Amount> = BTreeMap::new();
         let mut leans: HashMap<(usize, u32), bool> = HashMap::new();
         let mut protects: HashMap<(usize, u32, LocationId), bool> = HashMap::new();
         let mut rooms = RoomViews::new(&view);
@@ -279,7 +286,7 @@ impl DataLayer {
                 .entry((k, shape))
                 .or_insert_with(|| short(policy, &view, replicas))
             {
-                *short_counts.entry(k).or_default() += 1;
+                add(short_counts.entry(k).or_default(), size);
             }
             let min = &policy.min_copies;
             if *leans
@@ -314,11 +321,14 @@ impl DataLayer {
             }
         }
         let ideal = by_configuration(&view);
-        let short = short_counts.into_iter().map(|(k, object_count)| Short {
-            unfillable: !plan(&policies[k], &ideal, &[]).full(),
-            policy: policies[k].clone(),
-            object_count,
-        });
+        let short = short_counts
+            .into_iter()
+            .map(|(k, (object_count, bytes))| Short {
+                unfillable: !plan(&policies[k], &ideal, &[]).full(),
+                policy: policies[k].clone(),
+                object_count,
+                bytes,
+            });
         Ok(Survey {
             objects: t.objects,
             stored_bytes: t.stored_bytes,

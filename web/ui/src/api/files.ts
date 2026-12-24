@@ -356,7 +356,7 @@ export function download(path: string[], onFailed: (reason: string) => void) {
     }
     // 有的浏览器给附件也发 load，这时框架里是空白页，不算失败。
     if (text === '') return
-    let reason = '没有收到常驻进程的回应。'
+    let reason = '没有收到服务的回应。'
     if (text != null) {
       try {
         reason = (JSON.parse(text) as { error?: string }).error ?? text

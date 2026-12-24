@@ -25,6 +25,7 @@ export const overviewBusy: OverviewData = {
   cacheOnlyAt: ['内置 SSD'],
   // 写缓存里正在复制的 263 个，加上只有一份、要等 WD-8T 上线才能补第二份的（Seagate 上 936 个、WD-8T 上 615 个）。
   shortObjectCount: 1814,
+  shortBytes: 11.6 * GiB,
   unfillableObjectCount: 0,
   attention: [
     {
@@ -43,7 +44,7 @@ export const overviewBusy: OverviewData = {
     { level: 'warn', title: '“内置 SSD”快满了，有 9.2 GiB 腾不出来', detail: '那里有 1,240 份副本可以删，但要先等 外置盘 WD-8T 上线，确认别的副本完好。接上它就会自动腾出来；也可以选不等。在那之前新文件写到别的存储位置，都放不下时写不进去。', action: { label: '查看', page: 'tasks' } },
     { level: 'warn', title: 'Seagate 一次丢失了大量副本，已暂停对它的自动修复', detail: '它上面 1,204 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页继续修复。', action: { label: '查看', page: 'tasks' } },
     { level: 'warn', title: '有设置点名了已经移除的存储位置', detail: '副本要求 归档（第 3 条 · 持久副本要求） 点名的已移除的存储位置 3d5a90c1：持久副本要求里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。', action: { label: '去修改', page: 'policy' } },
-    { level: 'warn', title: '完整性检查发现 3 份副本损坏，已自动隔离', detail: '它们的 object 另有好副本，调和器在补齐。其中 1 份要先删除被隔离的副本，才能在原来的存储位置补一份，在那之前这个文件副本不足。', action: { label: '去处理', page: 'tasks' } },
+    { level: 'warn', title: '完整性检查发现 3 份副本损坏，已自动隔离', detail: '它们的 object 另有好副本，调和正在补齐。其中 1 份要先删除被隔离的副本，才能在原来的存储位置补一份，在那之前这个文件副本不足。', action: { label: '去处理', page: 'tasks' } },
   ],
   locations: mixed.slice(0, 5),
   tasks: [
@@ -87,6 +88,7 @@ export const overviewCalm: OverviewData = {
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
   shortObjectCount: 0,
+  shortBytes: 0,
   unfillableObjectCount: 0,
   attention: [],
   locations: healthy,
@@ -123,6 +125,7 @@ export const overviewFresh: OverviewData = {
   cacheOnlyBytes: 0,
   cacheOnlyAt: [],
   shortObjectCount: 0,
+  shortBytes: 0,
   unfillableObjectCount: 0,
   tasks: [],
   metadata: { ...overviewBusy.metadata, backup: { last: null }, snapshot: { every: 6 * 3600_000, lastOk: null } },

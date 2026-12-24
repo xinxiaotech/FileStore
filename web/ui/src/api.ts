@@ -84,7 +84,7 @@ async function request<T>(path: string, init: RequestInit, limit?: AbortSignal, 
     if (init.signal?.aborted) throw e
     reportConnection(false)
     if (writes) throw new NoAnswer()
-    throw new Error(limit?.aborted ? `常驻进程 ${READ_LIMIT / 1000} 秒没有回应` : '连不上常驻进程')
+    throw new Error(limit?.aborted ? `服务 ${READ_LIMIT / 1000} 秒没有回应` : '连不上服务')
   }
   reportConnection(true)
   // 中间的代理没有等到服务的回应：做没做一样不知道。

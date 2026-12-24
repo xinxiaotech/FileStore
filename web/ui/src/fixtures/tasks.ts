@@ -60,7 +60,7 @@ export const tasksBusy: FullTasks = {
     { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 424 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 能搬的约 8 分搬完；另有 15 GiB 要等外置盘 WD-8T 上线', paused: false },
   ],
-  queued: [{ id: 'q1', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', state: '排队：等调和结束后开始（3 分钟前交来）' }],
+  queued: [{ id: 'q1', name: '调和', desc: '让每个 object 的副本符合放置策略：补缺的，够了之后移除多余的', state: '排队：等调和结束后开始（3 分钟前交来）' }],
   idle: ['整理：空闲', '回收：下次约 1 分钟后'],
   events: [
     { at: NOW - 26 * 3600_000, text: '存储位置状态有变化，开始调和' },
@@ -107,9 +107,9 @@ export const tasksChecking: FullTasks = {
 export const tasksPausedLimited: FullTasks = {
   ...tasksIdle,
   running: [
-    { id: '21', name: '调和', desc: '常驻进程自己发起（存储位置状态有变化时，另外每 5 分钟一次）：补缺的副本，满足后清多余的', percent: 35, state: '已调和 14,810 / 42,316 个 object · 已读写 3.1 GiB', paused: true, cancellable: true, limitable: true },
+    { id: '21', name: '调和', desc: '服务自己开始（存储位置状态有变化时，另外每 5 分钟一次）：补缺的副本，够了之后移除多余的', percent: 35, state: '已调和 14,810 / 42,316 个 object · 已读写 3.1 GiB', paused: true, cancellable: true, limitable: true },
     { id: '22', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', percent: 12, state: '已核对 64,180 / 534,821 份副本 · 已读写 9.6 GiB · 限速 20 MiB/s', paused: false, cancellable: true, limitable: true },
-    { id: '23', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: true, pausing: true, cancellable: true, limitable: false },
+    { id: '23', name: '回收', desc: '服务每 1 分钟一次：删掉已过宽限期的旧数据，腾出空间', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: true, pausing: true, cancellable: true, limitable: false },
   ],
 }
 
@@ -129,8 +129,8 @@ export const tasksQueued: FullTasks = {
  */
 export const tasksBackend: TasksData = {
   running: [
-    { id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
-    { id: '9', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
+    { id: '8', name: '调和', desc: '让每个 object 的副本符合放置策略：补缺的，够了之后移除多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
+    { id: '9', name: '回收', desc: '服务每 1 分钟一次：删掉已过宽限期的旧数据，腾出空间', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
   ],
   queued: [],
   idle: ['淘汰缓存：下次不到 1 分钟后'],

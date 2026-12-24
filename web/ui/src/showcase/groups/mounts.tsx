@@ -21,8 +21,8 @@ export default {
   title: '访问方式',
   order: 160,
   stories: [
-    { id: 'mnt-normal', title: '有四个挂载', desc: '一个被外部卸载；一个要自动挂载、常驻进程启动时没挂上（挂载点不在了），写明原因。两种都可以重新挂载或清除记录。每一行都可以勾选或取消自动挂载。新建挂载的表单收着，下面是 WebDAV 和网页。', el: <MountsStory data={mountsData} /> },
-    { id: 'mnt-config-error', title: '本机配置看不懂', desc: '记自动挂载的文件读不了或看不懂：常驻进程照常运行，启动时没有自动挂载；说明原因和怎么办，不能勾选自动挂载，那个文件不会被改写。', el: <MountsStory data={mountsConfigError} /> },
+    { id: 'mnt-normal', title: '有四个挂载', desc: '一个被外部卸载；一个要自动挂载、服务启动时没挂上（挂载点不在了），写明原因。两种都可以重新挂载或清除记录。每一行都可以勾选或取消自动挂载。新建挂载的表单收着，下面是 WebDAV 和网页。', el: <MountsStory data={mountsData} /> },
+    { id: 'mnt-config-error', title: '本机配置看不懂', desc: '记自动挂载的文件读不了或看不懂：服务照常运行，启动时没有自动挂载；说明原因和怎么办，不能勾选自动挂载，那个文件不会被改写。', el: <MountsStory data={mountsConfigError} /> },
     { id: 'mnt-foreground', title: '前台运行的 mount', desc: '没有 serve，由前台运行的 mount 管理挂载：命令行上给的那个只在这次运行里有效，“自动挂载”不能勾选并说明原因；本机配置里记着的照常自动挂上。', el: <MountsStory data={mountsForeground} /> },
     { id: 'mnt-empty', title: '还没有挂载', desc: '', el: <MountsStory data={mountsEmpty} /> },
     { id: 'mnt-failed', title: '没有挂上', desc: '原因写在“挂载”按钮上面，填的都还在。', el: <MountsStory data={mountsData} defaultFormOpen error="挂载失败：挂载点 /mnt/archive 不是空目录" /> },

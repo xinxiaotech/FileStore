@@ -158,11 +158,11 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
           )}
           {d.configError ? (
             <div style={{ marginTop: 12 }}>
-              <Note kind="bad"><b>自动挂载和 WebDAV 开关的记录现在用不了：</b>{d.configError}。这次运行里挂上的，常驻进程退出时卸载，下次不会自动挂上。</Note>
+              <Note kind="bad"><b>自动挂载和 WebDAV 开关的记录现在用不了：</b>{d.configError}。这次运行里挂上的，服务退出时卸载，下次不会自动挂上。</Note>
             </div>
           ) : (
             <p className="muted" style={{ margin: '12px 0 0' }}>
-              勾了“自动挂载”的，常驻进程每次启动时挂上；没勾的只在这次运行里有效。常驻进程退出时全部卸载。要开机就挂上，还要让常驻进程随系统启动。
+              勾了“自动挂载”的，服务每次启动时挂上；没勾的只在这次运行里有效。服务退出时全部卸载。要开机就挂上，还要让服务随系统启动。
               {d.configFile && <>自动挂载记在 <span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>。</>}
             </p>
           )}
@@ -190,8 +190,8 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
                 />
               )}
               <Check
-                label="常驻进程启动时自动挂载"
-                hint={d.configError ? '本机配置用不了，见上面的说明' : '记在这台机器上；常驻进程（serve 或 mount）每次启动时挂上。随系统启动要另外设置'}
+                label="服务启动时自动挂载"
+                hint={d.configError ? '本机配置用不了，见上面的说明' : '记在这台机器上；服务（serve 或 mount）每次启动时挂上。随系统启动要另外设置'}
                 checked={f.autoMount && !d.configError}
                 onChange={d.configError ? undefined : (v) => set('autoMount', v)}
               />
@@ -268,7 +268,7 @@ export function UnmountDialog(p: { mountpoint: string; host: string; autoMount?:
     >
       <div>卸载 {p.host} 上的 <span className="mono">{p.mountpoint}</span>？</div>
       <Note kind="warn">正在使用这个挂载点的程序会出错；有文件开着时可能卸载不掉，要先关掉它们。文件系统里的数据不受影响。</Note>
-      {p.autoMount && <Note kind="info">它是自动挂载的：卸载之后自动挂载的记录一起去掉，常驻进程下次启动时不再挂它。以后还要自动挂载，就重新挂载并勾上“自动挂载”。</Note>}
+      {p.autoMount && <Note kind="info">它是自动挂载的：卸载之后自动挂载的记录一起去掉，服务下次启动时不再挂它。以后还要自动挂载，就重新挂载并勾上“自动挂载”。</Note>}
     </Dialog>
   )
 }

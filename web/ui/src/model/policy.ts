@@ -181,5 +181,5 @@ export interface PendingChange {
 /** 现在先留着、以后才会回收的多余副本：在等哪些存储位置上线，是不是在等恢复后保护结束。 */
 export function laterText(l: { bytes: number; waiting: string[]; onHold: boolean }): string {
   const until = [...(l.waiting.length > 0 ? [`${l.waiting.join('、')} 上线、每份副本都读得到`] : []), ...(l.onHold ? ['恢复后保护结束'] : [])]
-  return `多余的副本里有 ${size(l.bytes)} 现在先留着，等${until.join('、')}之后才会回收。`
+  return `多余的副本里有 ${size(l.bytes)} 现在先留着，等${until.join('、')}之后才移除。`
 }

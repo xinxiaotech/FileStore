@@ -528,7 +528,7 @@ fn reserve_param(req: &Request) -> Result<Reserve, (u16, String)> {
         (None, Some(p)) => format!("{p}%"),
         (None, None) => {
             return Err(bad(
-                "要给 bytes 或 percent（不保留写 bytes=0）；改回沿用、用内置默认分别用 inherit=1、builtin=1",
+                "要给 bytes 或 percent（不保留写 bytes=0）；改成和整个文件系统一样、用内置默认分别用 inherit=1、builtin=1",
             ));
         }
     };
@@ -1040,6 +1040,7 @@ fn status(svc: &Services) -> Response {
             ("cache_only_bytes", counted(&|s| s.cache_only.1)),
             // 副本不足的 object，和其中按现在的存储位置（都在线、可写）也补不齐的。
             ("short_object_count", counted(&|s| s.short_count().0 as u64)),
+            ("short_bytes", counted(&|s| s.short_bytes())),
             (
                 "unfillable_object_count",
                 counted(&|s| s.short_count().1 as u64),

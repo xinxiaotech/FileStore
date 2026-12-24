@@ -57,7 +57,7 @@ export function FilesView(p: FilesViewProps) {
   const noDirHealth = p.entries.some((e) => e.kind === 'dir' && !e.health)
   return (
     <div className="fs">
-      <PageHead title="文件" lead="浏览、上传、下载和整理。离线存储位置上的数据会灰显，名字、大小和属性照常可看。">
+      <PageHead title="文件" lead="浏览、上传、下载和管理文件。存储位置离线时，名字、大小和属性照常可看，只在那里的内容读不了，显示成灰色。">
         <button type="button" className="btn" onClick={() => p.onAction('mkdir')}>新建目录</button>
         <button type="button" className="btn primary" onClick={() => p.onAction('upload')}>上传</button>
       </PageHead>

@@ -76,7 +76,7 @@ function TagsEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy:
   return <EditLocationTagsDialog l={l} preview={state} unchanged={unchanged} busy={busy} error={error} onTags={setTags} onAgain={again} onStop={stop} onCancel={onCancel} onSave={onSave} />
 }
 
-/** 设置保留空间：对话框里要说明沿用时用的是什么，所以先读整个文件系统的设置和内置默认。读不到时照样能设，不说具体的值。 */
+/** 设置保留空间：对话框里要说明“和整个文件系统一样”时用的是什么，所以先读整个文件系统的设置和内置默认。读不到时照样能设，不说具体的值。 */
 function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
   const fs = useLoad(getFsReserve, [])
   if (fs.data == null && fs.error == null) return null
@@ -84,7 +84,7 @@ function ReserveEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; bu
   return <ReserveDialog l={l} global={global} globalError={fs.error} builtin={fs.data && toReserve(fs.data.builtin)} busy={busy} error={error} onCancel={onCancel} onSave={onSave} />
 }
 
-/** 设置定期检查：对话框里要说明跟随时用的是什么，所以先读整个文件系统的设置和内置默认。读不到时照样能设，不说具体的值。 */
+/** 设置定期检查：对话框里要说明“和整个文件系统一样”时用的是什么，所以先读整个文件系统的设置和内置默认。读不到时照样能设，不说具体的值。 */
 function CheckEveryEdit({ l, busy, error, onCancel, onSave }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
   const fs = useLoad(getPeriodic, [])
   if (fs.data == null && fs.error == null) return null

@@ -72,7 +72,7 @@ export const settingsData: SettingsData = {
   defaults: { checkValidFor: { value: 1, unit: 'day' }, compression: true, reserve: { size: { value: 20, unit: 'GiB' }, percent: null }, offlineThreshold: { failures: 5, seconds: 30 }, notifyOffline: true },
   builtinReserve: { size: { value: 1, unit: 'GiB' }, percent: null },
   nodes: [
-    { name: 'nas-home（本机）', role: '常驻进程', subtree: '全部', status: '在线' },
+    { name: 'nas-home（本机）', role: '服务', subtree: '全部', status: '在线' },
     { name: 'node-2', role: '薄客户端', subtree: '/卷/ci', status: '—' },
     { name: 'node-3', role: '薄客户端', subtree: '/卷/db', status: '—' },
   ],

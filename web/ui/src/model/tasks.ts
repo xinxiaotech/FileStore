@@ -151,7 +151,7 @@ export interface OrphanRow {
 }
 
 /** 可以在页面上手动执行的维护操作。 */
-export type MaintainAction = 'replan' | 'compact' | 'reclaim' | 'check' | 'orphans'
+export type MaintainAction = 'reconcile' | 'compact' | 'reclaim' | 'check' | 'orphans'
 
 export interface TasksData {
   /** 进行中的后台任务，包括常驻进程自己发起的；后端还没有时不给（排队数和空闲任务的状态也跟着不显示）。 */

@@ -65,7 +65,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                   ['路径', <span className="mono" key="p">{m.path}</span>],
                   ['大小', size(m.size)],
                   ['检查元数据库', m.integrity ?? todo],
-                  ['另外备份', !m.backup ? todo : m.backup.last == null ? <Chip kind={covered ? 'mute' : 'bad'} key="b">{covered ? '没有（有近期的快照）' : '从未备份'}</Chip> : <span key="b"><Chip kind={covered ? 'mute' : now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
+                  ['备份', !m.backup ? todo : m.backup.last == null ? <Chip kind={covered ? 'mute' : 'bad'} key="b">{covered ? '没有（有近期的快照）' : '从未备份'}</Chip> : <span key="b"><Chip kind={covered ? 'mute' : now - m.backup.last > 3 * 24 * 3600_000 ? 'warn' : 'ok'}>{`${span(now - m.backup.last)}前`}</Chip> {m.backup.target && <span className="muted">→ {m.backup.target}</span>}</span>],
                 ]}
               />
               <Note kind="warn">元数据库丢了，文件内容就找不回来。它不在存储位置里。{snapshotNote(d.snapshot)}</Note>
@@ -92,17 +92,17 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
                 <ReserveField label="保留空间（整个文件系统）" value={f.reserve} onChange={(v) => onDefaults({ ...f, reserve: v })} hint="存储位置自己没设置时用它。绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。" />
               )}
               <DurationField
-                label="删副本前，最近多久内核对过的不再重读"
+                label="核对有效期"
                 value={f.checkValidFor}
                 onChange={(v) => onDefaults({ ...f, checkValidFor: v })}
-                hint={`删一份副本之前，会先确认别的副本还在、内容没坏：最近核对过的直接算，别的整份读一遍。调长些读得少，但刚坏的可能发现不了；填 0 表示每次都重读，网盘上要花流量和时间。默认 1 天，最长 ${CONFIRM_MAX_DAYS} 天。`}
+                hint={`核对过的副本，多久之内不用再读一遍。删一份副本之前要确认别的副本完好：这么久之内核对过的直接算，别的整份读一遍。调长些读得少，但刚坏的可能发现不了；填 0 表示每次都读，网盘上要花流量和时间。默认 1 天，最长 ${CONFIRM_MAX_DAYS} 天。`}
               />
               {!windowOk && <Note kind="bad">{`要填 0 到 ${CONFIRM_MAX_DAYS} 天。`}</Note>}
               <Check
                 label="压缩以后写入的数据"
                 checked={f.compression}
                 onChange={(v) => onDefaults({ ...f, compression: v })}
-                hint="写入时先试着压，省得下八分之一以上才压着存；照片、视频这样压不动的原样存。压着存的数据，写和读都多用一些处理器。已有的数据不动，开或关都照样读得出来；想把以前写的也压上，在任务页点“整理”（一天之内改过的先不压）。默认开。"
+                hint="省空间，写和读多用一些处理器。省得下八分之一以上才压着存，照片、视频这样压不动的原样存。只管以后写入的：已有的数据不动，开或关都照样读得出来；想把以前写的也压上，在任务页点“整理”（一天之内改过的先不压）。默认开。"
               />
               {f.offlineThreshold ? (
                 <OfflineThresholdField value={f.offlineThreshold} onChange={(v) => onDefaults({ ...f, offlineThreshold: v })} hint={<>两个条件都满足才判定离线。短暂错误由驱动自己重试，不算离线。<Pending state="待决定">阈值，以及是否让用户设置</Pending></>} />
@@ -158,7 +158,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
           </Card>
           <Card title="危险操作">
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <div><b>停止常驻进程</b><div className="muted">先卸载全部挂载，再退出。</div></div>
+              <div><b>停止服务</b><div className="muted">服务就是正在运行的 filestore serve 或 mount。停止时先卸载全部挂载，再退出。</div></div>
               <button type="button" className="btn danger" onClick={onStop}>停止</button>
             </div>
           </Card>
@@ -211,7 +211,7 @@ export function BackupDialog(p: { host: string; suggested: string; besideDb?: bo
 export function StopDialog(p: { host: string; mountCount: number; busy?: boolean; error?: string; onCancel: () => void; onStop: () => void }) {
   return (
     <Dialog
-      title="停止常驻进程？"
+      title="停止服务？"
       error={p.error}
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn danger" disabled={p.busy} onClick={p.onStop}>{p.busy ? '正在停止…' : '停止'}</button></>}
     >
@@ -225,7 +225,7 @@ export function StopDialog(p: { host: string; mountCount: number; busy?: boolean
 function snapshotNote(s: SettingsData['snapshot']): string {
   if (!s || 'error' in s) return '请定期备份，并把备份放到别处。'
   if (s.every == null) return '快照设成了不定期做，只在手动时放到各存储位置（见下面的“元数据库快照”）；请记得做，或者备份到别处。'
-  return `常驻进程每 ${span(s.every)}把快照放到各存储位置（见下面的“元数据库快照”），另外也可以备份到别处。`
+  return `服务每 ${span(s.every)}把快照放到各存储位置（见下面的“元数据库快照”），另外也可以备份到别处。`
 }
 
 /** 元数据库快照的卡片：设置、最近一次的结果、各存储位置上的快照、怎样恢复。 */
@@ -271,7 +271,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
   return (
     <Card title="元数据库快照" right={p.running ? <Chip kind="info">正在做</Chip> : null}>
       <div className="stack" style={{ gap: 12 }}>
-        <span className="muted">{p.every == null ? '不定期做：点“现在做一份快照”或用命令行时，' : `常驻进程每 ${span(p.every)}`}取一份元数据库的一致快照，放到每个能接收新数据的存储位置（只读、排空中、离线、触到保留空间的不放），读回核对，每个存储位置留最新的几份。</span>
+        <span className="muted">{p.every == null ? '不定期做：点“现在做一份快照”或用命令行时，' : `服务每 ${span(p.every)}`}取一份元数据库的一致快照，放到每个能接收新数据的存储位置（只读、排空中、离线、触到保留空间的不放），读回核对，每个存储位置留最新的几份。</span>
         <Kv
           label={110}
           rows={[
@@ -279,7 +279,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
             ['保留', <span key="k">每个存储位置留最新的 {p.keep} 份{builtin(p.keepBuiltin)}</span>],
             ['最近一次', lastText],
             ['最近一次成功', p.lastOk == null ? <Chip kind={none ? 'mute' : 'bad'} key="o">没有</Chip> : `${dateTime(p.lastOk)}（${ago(p.lastOk)}）`],
-            ['下一次', p.running ? '正在做' : p.every == null ? '不定期做' : none || p.next == null ? '还没有存储位置，添加之后才做' : p.next <= now ? '已经到期，等常驻进程开始' : `${dateTime(p.next)}（${span(p.next - now)}后）`],
+            ['下一次', p.running ? '正在做' : p.every == null ? '不定期做' : none || p.next == null ? '还没有存储位置，添加之后才做' : p.next <= now ? '已经到期，等服务开始' : `${dateTime(p.next)}（${span(p.next - now)}后）`],
           ]}
         />
         {last && last.error && <Note kind="bad">上一次快照没有取成：{last.error}。{retry}</Note>}
@@ -318,7 +318,7 @@ function SnapshotCard({ snapshot: p, now, onNow, onSettings }: { snapshot: Setti
           <button type="button" className="btn" onClick={onSettings}>修改间隔和保留份数</button>
         </div>
         <Note kind="info">
-          元数据库丢失时，在任一台机器上用命令行从存储位置的目录恢复：<span className="mono">filestore --db 新的元数据库路径 metadata recover --from 存储位置的目录</span>（可以给几个 --from）。它找出这个文件系统最新的、核对通过的快照写成新的元数据库。会丢失的：快照之后写入的数据、之后删除的文件的内容，以及之后被整理过的部分（反复小块改写的文件，内容没变也算）。文件系统 id：<span className="mono">{p.fsId}</span>
+          元数据库丢失时，在任一台机器上用命令行从存储位置的目录恢复：<span className="mono">filestore --db 新的元数据库路径 metadata snapshot restore --from 存储位置的目录</span>（可以给几个 --from）。它找出这个文件系统最新的、核对通过的快照写成新的元数据库。会丢失的：快照之后写入的数据、之后删除的文件的内容，以及之后被整理过的部分（反复小块改写的文件，内容没变也算）。文件系统 id：<span className="mono">{p.fsId}</span>
         </Note>
       </div>
     </Card>

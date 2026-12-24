@@ -33,7 +33,7 @@ export function CreateView({ form, onForm, onCreate, pathEditable = true, busy, 
           FileStore 把几块盘、分区或网盘合成一个目录树。目录结构和文件属性保存在<b>元数据库</b>里，数据保存在你之后添加的存储位置里。
         </p>
         <div className="stack">
-          <Note kind="warn"><b>元数据库很重要。</b>没有它，存储位置里的数据无法还原成文件。它不在存储位置里；添加存储位置之后，常驻进程会定期把它的快照放进去，丢了可以从那里恢复。如果这里原来有文件系统、是元数据库丢了，不要创建，用命令行 <span className="mono">metadata recover</span> 恢复。</Note>
+          <Note kind="warn"><b>元数据库很重要。</b>没有它，存储位置里的数据无法还原成文件。它不在存储位置里；添加存储位置之后，服务会定期把它的快照放进去，丢了可以从那里恢复。如果这里原来有文件系统、是元数据库丢了，不要创建，用命令行 <span className="mono">filestore metadata snapshot restore</span> 恢复。</Note>
           <Card>
             <div className="stack" style={{ gap: 16 }}>
               <Field label="文件系统名称" value={form.name} onChange={set?.('name')} hint="只用来显示，让你分清不同的文件系统；不影响数据。可以不填，以后再起。" />
@@ -52,7 +52,7 @@ export function CreateView({ form, onForm, onCreate, pathEditable = true, busy, 
                 value={form.tileSize}
                 onChange={set?.('tileSize')}
                 options={TILE_SIZES.map((t, i) => ({ value: t.label, label: i === 0 ? `${t.label}（默认）` : t.label }))}
-                hint={<>文件按这个大小切成一段段来管理，一段叫一个 tile。<b>创建后不能再改。</b>不确定就用默认值。</>}
+                hint={<><b>创建后不能再改</b>，不确定就用默认值。tile 是管理文件内容的一格：文件按这个大小切成一格一格，记下每一格的内容存在哪些 object 里。</>}
               />
               {error && <div role="alert"><Note kind="bad">{error}</Note></div>}
               {busy === 'starting' && <div role="status"><Note kind="info">文件系统已经创建好，正在等服务换成正常的界面，马上就好。</Note></div>}

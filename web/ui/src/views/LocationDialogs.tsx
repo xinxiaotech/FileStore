@@ -517,7 +517,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       foot={<>{btnCancel('取消', p.onCancel)}<button type="button" className="btn danger-fill" disabled={p.busy || typed !== p.l.name || p.uncounted != null || left > 0 || waiting || named.length > 0} onClick={p.onConfirm}>移除</button></>}
     >
       <span className="muted">{`${p.uncounted || left > 0 ? '' : `“${p.l.name}”${p.l.desired === 'drained' ? '已排空' : '上没有副本'}。`}移除只是不再管理它，存储位置里的文件不会被删除。`}{SNAPSHOTS_STAY}</span>
-      {p.uncounted && <UncountedNote u={p.uncounted} what="这里还有没有副本、等着回收的文件和被隔离的副本" onRecount={p.onRecount} />}
+      {p.uncounted && <UncountedNote u={p.uncounted} what="这里还有没有副本、等待删除的旧数据和被隔离的副本" onRecount={p.onRecount} />}
       {left > 0 && <Note kind="warn"><b>现在还不能移除：</b>{`这里还有 ${left.toLocaleString()} 份副本。先排空，搬完再来移除。`}</Note>}
       {named.length > 0 && (
         <Note kind="warn">
@@ -531,7 +531,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       )}
       {(p.pendingDeleteCount ?? 0) > 0 && (
         <Note kind="warn">
-          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 个已经不用的旧文件等着回收（过了宽限期才真正删除，一般几分钟）。删完这里会自动更新，到时再移除；不想等，关掉这个对话框，在详情里点“现在就删…”。
+          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 份旧数据等待删除（过了宽限期才真的删，一般几分钟）。删完这里会自动更新，到时再移除；不想等，关掉这个对话框，在详情里点“现在就删…”。
         </Note>
       )}
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />
@@ -580,9 +580,9 @@ export function NeedsActionDialog(p: { l: LocationInfo; onAuth: () => void; onSc
 }
 
 /**
- * 设置这个存储位置自己的保留空间，或和整个文件系统一样。onSave 的 null 表示沿用。
+ * 设置这个存储位置自己的保留空间，或和整个文件系统一样。onSave 的 null 表示和它一样。
  * global：整个文件系统的设置，null 表示它也没设置、用内置默认；builtin：内置默认值，不知道时不给。
- * globalError：读整个文件系统的设置失败的原因，这时不知道沿用的是什么，照实说。
+ * globalError：读整个文件系统的设置失败的原因，这时不知道它是什么，照实说。
  * busy：正在保存；error：上一次保存没成功的原因。
  */
 export function ReserveDialog(p: { l: LocationInfo; global: Reserve | null; globalError?: string; builtin?: Reserve; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: Reserve | null) => void }) {
@@ -613,9 +613,9 @@ function dueLine(l: LocationInfo) {
 }
 
 /**
- * 设置这个存储位置自己的定期检查周期，或和整个文件系统一样。onSave 的 null 表示跟随。
+ * 设置这个存储位置自己的定期检查周期，或和整个文件系统一样。onSave 的 null 表示和它一样。
  * global：整个文件系统的设置，null 表示它也没设置、用内置默认；builtin：内置默认，不知道时不给。
- * globalError：读整个文件系统的设置失败的原因，这时不知道跟随的是什么，照实说。
+ * globalError：读整个文件系统的设置失败的原因，这时不知道它是什么，照实说。
  */
 export function CheckEveryDialog(p: { l: LocationInfo; global: CheckEvery | null; globalError?: string; builtin?: CheckEvery; busy?: boolean; error?: string; onCancel: () => void; onSave: (setting: CheckEvery | null) => void }) {
   const own = p.l.checkEverySetting ?? null

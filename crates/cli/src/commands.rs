@@ -1499,9 +1499,9 @@ pub(crate) fn print_tasks(
         writeln!(out, "{line}").map_err(|e| e.to_string())
     };
     let now = SystemClock.now().0;
-    let name = |k: Kind, o: Origin, target: &Option<String>| match target {
-        Some(t) => format!("{} {t}", k.label(o)),
-        None => k.label(o).to_string(),
+    let name = |k: Kind, target: &Option<String>| match target {
+        Some(t) => format!("{} {t}", k.label()),
+        None => k.label().to_string(),
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",
@@ -1521,7 +1521,7 @@ pub(crate) fn print_tasks(
                 format!(
                     "  [{}] {}（{}，{}结束）：{}{}",
                     f.id,
-                    name(f.kind, f.origin, &f.target),
+                    name(f.kind, &f.target),
                     who(f.origin),
                     ago(now, f.finished_at_ms),
                     if f.ok || f.interrupted {
@@ -1571,7 +1571,7 @@ pub(crate) fn print_tasks(
                         format!(
                             "  [{}] {}（{}，{}开始）：{progress}{}",
                             t.id,
-                            name(t.kind, t.origin, &t.target),
+                            name(t.kind, &t.target),
                             who(t.origin),
                             ago(now, t.started_at_ms),
                             if t.cancelling() {
@@ -1596,7 +1596,7 @@ pub(crate) fn print_tasks(
                         format!(
                             "  [{}] {}（{}，{}交来）：等同组的任务结束",
                             q.id,
-                            name(q.kind, q.origin, &q.target),
+                            name(q.kind, &q.target),
                             who(q.origin),
                             ago(now, q.queued_at_ms)
                         ),
@@ -1628,10 +1628,7 @@ pub(crate) fn print_tasks(
                     } else {
                         format!("每 {}一次", length(s.every_ms))
                     };
-                    w(
-                        out,
-                        format!("  {}：{every}，{next}", name(s.kind, Origin::Auto, &None)),
-                    )?;
+                    w(out, format!("  {}：{every}，{next}", name(s.kind, &None)))?;
                 }
             }
             print_finished(out, &tasks.finished())?;
@@ -1774,18 +1771,24 @@ pub(crate) fn print_status(
         } else {
             "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
         };
-        todo.push(format!("{} 个 object 的副本不足：{how}", s.object_count));
+        todo.push(format!(
+            "{} 个 object（{}）的副本不足：{how}",
+            s.object_count,
+            size_text(s.bytes)
+        ));
     }
     if survey.cache_only.0 > 0 {
         todo.push(format!(
-            "{} 个 object 只有缓存副本，还没有持久副本：运行 maintain reconcile",
-            survey.cache_only.0
+            "{} 个 object（{}）只有缓存副本，还没有持久副本：运行 maintain reconcile",
+            survey.cache_only.0,
+            size_text(survey.cache_only.1)
         ));
     }
-    let protected = survey.protected_cache.0;
+    let (protected, protected_bytes) = survey.protected_cache;
     if protected > 0 {
         todo.push(format!(
-                    "{protected} 个 object 靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰"
+                    "{protected} 个 object（{}）靠缓存副本才达到保底份数（只有缓存副本的也算在内）：持久副本补够之前，这些缓存副本过期也不会淘汰",
+                    size_text(protected_bytes)
                 ));
     }
     let held = layer.recovery_hold().map_err(|e| e.to_string())?.is_some();
@@ -2323,8 +2326,8 @@ pub(crate) fn follow(
     no_wait: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<Option<filestore_core::tasks::Finished>, Failure> {
-    use filestore_core::tasks::{Origin, Status};
-    let label = kind.label(Origin::Manual);
+    use filestore_core::tasks::Status;
+    let label = kind.label();
     let state = if s.merged {
         "已经有一次一样的排着，并进那一次"
     } else if s.queued {

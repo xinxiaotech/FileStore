@@ -131,14 +131,14 @@ function fromDraft(d: BindingDraft, id: (name: string) => number | undefined): A
 function toPreview(v: ApiPreview): PolicyPreview {
   const short = v.short.map((s) => `${s.location} 要放 ${size(s.need)}，${s.room == null ? '不知道还剩多少' : `只剩 ${size(s.room)}`}`)
   const notes = [...v.conflicts]
-  if (v.orphanBlobCount > 0) notes.push(`另有 ${v.orphanBlobCount.toLocaleString()} 份不属于任何文件的数据（例如等着回收的）规划也会变。`)
+  if (v.orphanBlobCount > 0) notes.push(`另有 ${v.orphanBlobCount.toLocaleString()} 份不属于任何文件的数据（例如文件刚删掉的）也会按新的设置放。`)
   return {
     fileCount: v.fileCount,
     copyBytes: v.copyBytes,
     moves: v.routes.map((r) => `${r.from ?? '现在读不到的副本'} → ${r.to}（${size(r.bytes)}）`),
     reclaimBytes: v.reclaimBytes,
     reclaimFrom: v.reclaimFrom.map((r) => r.location),
-    fewerCopies: v.fewer ? `这 ${v.fewer.files.toLocaleString()} 个文件的持久副本会从 ${v.fewer.from} 份减到 ${v.fewer.to} 份${v.reclaimBytes > 0 ? '，多出的会被回收' : ''}。` : undefined,
+    fewerCopies: v.fewer ? `这 ${v.fewer.files.toLocaleString()} 个文件的持久副本会从 ${v.fewer.from} 份减到 ${v.fewer.to} 份${v.reclaimBytes > 0 ? '，多出的会被移除' : ''}。` : undefined,
     later: v.later ? laterText(v.later) : undefined,
     space: short.length ? { ok: false, text: `不足 · ${short.join('；')}` } : v.copyBytes ? { ok: true, text: '够' } : null,
     conflict: notes.length ? notes.join(' ') : undefined,

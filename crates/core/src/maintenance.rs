@@ -521,7 +521,7 @@ impl Maintainer {
             );
             let probe_every = opts.probe_every;
             std::thread::spawn(move || {
-                let what = kind.label(Origin::Auto);
+                let what = kind.label();
                 keep_going(what, &shared, probe_every, &*on_event, || {
                     auto_worker(kind, &shared, &layer, &tasks, probe_every, &*on_event)
                 })
@@ -722,7 +722,7 @@ fn auto_worker(
                 st.rewrite_rest = rest.map(|d| (Instant::now() + d, keys));
             }
         }
-        let what = kind.label(Origin::Auto);
+        let what = kind.label();
         let Ok(result) = result else {
             on_event(Event::Crashed(format!("{what}：{}", crate::tasks::ABORTED)));
             continue;

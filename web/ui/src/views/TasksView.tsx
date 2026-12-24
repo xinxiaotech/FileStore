@@ -4,6 +4,7 @@ import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysTo
 import { summarize, type BoostLevel, type MaintainAction, type PeriodicCheckInfo, type QuarantinedCopy, type QuarantineSummary, type RecoveryHold, type TasksData } from '../model/tasks'
 import { graceText } from '../model/pendingDelete'
 import type { WaitingAt } from '../model/waiting'
+import { MaintainTip } from './MaintainTip'
 import { PendingTable } from './PendingDelete'
 import { Bar, Card, Chip, Dialog, Kv, Note, NumberBox, PageHead, Pending } from './parts'
 import { UnreadCard, WAITING_CARD, WaitingCard } from './WaitingView'
@@ -56,8 +57,8 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
   )
   return (
     <div className="fs">
-      <PageHead title="任务与维护" lead="后台任务在这里看进度；耗时操作都能中断、重启，重复执行不会出错。">
-        {run('replan', '重新规划')}
+      <PageHead title="任务与维护" lead={<>在这里看后台任务的进度，也可以手动开始。都能取消，再做一次不会出错。<MaintainTip /></>}>
+        {run('reconcile', '调和')}
         {run('compact', '整理')}
       </PageHead>
       <div className="stack">
@@ -114,7 +115,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
             }
           >
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">{graceText(d.graceMs)}常驻进程约每分钟看一次，到期的就删。</span>
+              <span className="muted">{graceText(d.graceMs)}服务约每分钟看一次，到期的就删。</span>
               {d.pendingDeletes.length > 0 ? <PendingTable rows={d.pendingDeletes} held={d.recoveryHold != null} now={now} /> : <span>没有等着删除的旧数据。</span>}
               {d.waiting != null && d.waiting.length > 0 && <span className="muted">另有副本要先等别的存储位置上线才能确定删不删，不在这里：见<a href="#waiting" onClick={(e) => { e.preventDefault(); document.getElementById(WAITING_CARD)?.scrollIntoView({ behavior: 'smooth' }) }}>等存储位置上线才能删的副本</a>。</span>}
             </div>
@@ -122,7 +123,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
           {c ? (
           <Card title="完整性检查" foot={run('check', '检查', 'btn primary')} right={<Chip kind={c.lostObjects > 0 ? 'bad' : paused.length > 0 ? 'warn' : c.quarantinedNow > 0 ? 'info' : 'mute'}>{(c.at ? `上次 ${span(now - c.at)}前` : '从未检查') + (c.lostObjects > 0 ? ' · 有数据读不到' : paused.length > 0 ? ' · 自动修复已暂停' : c.quarantinedNow > 0 ? ' · 已自动修复' : '')}</Chip>}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和。损坏或丢失的副本，只要它的 object 另有一份当下核对通过的副本，就自动修复：有问题的副本被隔离，再由调和器从好副本补一份。读不到的副本只计数，不下结论。</span>
+              <span className="muted">把每份副本读一遍，看有没有坏。损坏或丢失的，只要别处还有好的一份就自动修复：有问题的隔离起来，调和再从好的那份补一份。读不到的只计数，不算有问题。</span>
               {c.at == null ? <span>还没有做完过一次检查。</span> : (
                 <>
                   <div className="grid4 figures">
@@ -135,13 +136,13 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
               )}
               {c.lostObjects > 0 && (
                 <Note kind="bad">
-                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有读不到的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的“检查”），再从备份找回{c.lostFiles ? '下面这些' : '受影响的'}文件、重新上传覆盖它们。
+                  <b>{c.lostObjects} 个 object 没有好副本</b>：它们的副本都损坏或丢失，也没有读不到的，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的“检查元数据库”），再从备份找回{c.lostFiles ? '下面这些' : '受影响的'}文件、重新上传覆盖它们。
                   {c.lostFiles
                     ? <ul className="note-list">{c.lostFiles.map((f) => <li key={f}><a href="#file" onClick={(e) => { e.preventDefault(); onOpenFile(f) }}>{f}</a></li>)}</ul>
                     : <div className="row" style={{ marginTop: 8 }}><span>受影响的文件</span>{todo}</div>}
                 </Note>
               )}
-              {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow.toLocaleString()} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和器正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
+              {c.quarantinedNow > 0 && <Note kind="info">{`已自动修复 ${c.quarantinedNow.toLocaleString()} 份损坏或丢失的副本：它们被隔离（不再算数，文件留着），调和正从好副本补齐。确认后可以在下面的“被隔离的副本”里删除。`}</Note>}
               {paused.map((p) => (
                 <Note kind="warn" key={p.location}>
                   {p.missing > 0 ? (
@@ -166,7 +167,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
           ) : (
           <Card title="完整性检查" foot={run('check', '检查', 'btn primary')} right={todo}>
             <div className="stack" style={{ gap: 12 }}>
-              <span className="muted">逐个副本读出并核对大小和校验和，做完自动修复。读不到的副本只计数，不下结论。</span>
+              <span className="muted">把每份副本读一遍，看有没有坏，做完自动修复。读不到的只计数，不算有问题。</span>
               <div className="row"><span className="muted">上次检查的时间和结果、受影响的文件</span>{todo}</div>
             </div>
           </Card>
@@ -174,7 +175,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
         </div>
         {d.periodic ? <PeriodicCard p={d.periodic} now={now} onSet={onSetPeriodic} /> : (
           <Card title="定期检查" right={todo}>
-            <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对，做完自动修复。</span>
+            <span className="muted">每份副本隔一段时间自动核对一次，做完自动修复。</span>
           </Card>
         )}
         {d.quarantined == null ? (
@@ -234,18 +235,18 @@ function PeriodicCard({ p, now, onSet }: { p: PeriodicCheckInfo; now: number; on
   return (
     <Card title="定期检查" right={<Chip kind={every === 'off' ? 'warn' : 'mute'}>{`整个文件系统：${checkEveryText(every)}`}</Chip>}>
       <div className="stack" style={{ gap: 12 }}>
-        <span className="muted">常驻进程按轮把最后核对时间早于周期的副本读出来核对（从来没核对过的也算，最久没核对的先查），做完自动修复，规则和检查一样。各存储位置可以在详情里另设周期或不定期检查，没设的用这里的。离线的存储位置这一轮跳过，上线之后再查。</span>
+        <span className="muted">每份副本隔一段时间自动核对一次，做完自动修复，规则和检查一样。服务一轮一轮地做：每轮核对过了周期的和从来没核对过的，最久没核对的先查；离线的存储位置跳过，上线之后再查。各存储位置可以在详情里另设周期或不定期检查，没设的用这里的。</span>
         <Kv
           label={130}
           rows={[
             ['整个文件系统周期', <span className="row" key="e">{checkEveryText(every)}<span className="muted">{p.setting == null ? '内置默认' : '整个文件系统的设置'}</span><button type="button" className="btn small" onClick={onSet}>设置</button></span>],
             ['现在到期', p.running ? `一轮正在核对${p.running.total > 0 ? `（已核对 ${p.running.done.toLocaleString()} / ${p.running.total.toLocaleString()} 份副本）` : ''}，它读完之前到期的份数里有它正在读的` : p.dueCount > 0 ? `${p.dueCount.toLocaleString()} 份副本，${size(p.dueBytes)}：下一轮要读这么多` : '没有'],
-            ['下一轮', p.running ? `这一轮结束之后至少隔 ${span(p.gap)}，进度见上面的“后台任务”` : p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）' : `${after(p.nextAt - now)}（两轮之间至少隔 ${span(p.gap)}）`],
+            ['下一轮', p.running ? `这一轮结束之后至少隔 ${span(p.gap)}，进度见上面的“后台任务”` : p.nextAt == null ? '没有要定期检查的副本' : p.nextAt <= now ? '已经到期：服务每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）' : `${after(p.nextAt - now)}（两轮之间至少隔 ${span(p.gap)}）`],
             ['上一轮', last == null ? '还没有做完过一轮' : `${span(Math.max(0, now - last.at))}前：无误 ${last.good.toLocaleString()}，损坏 ${last.corrupt.toLocaleString()}，丢失 ${last.missing.toLocaleString()}，读不到 ${last.unreachable.toLocaleString()}（按副本计）${problems > 0 ? `；隔离了 ${last.quarantined.toLocaleString()} 份` : ''}`],
           ]}
         />
         {p.offlineDueCount > 0 && <span className="muted">{`离线的存储位置上另有 ${p.offlineDueCount.toLocaleString()} 份到期的副本，这一轮跳过，上线之后再查。`}</span>}
-        {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的“检查”），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
+        {last && last.lostObjects > 0 && <Note kind="bad">{`上一轮发现 ${last.lostObjects.toLocaleString()} 个 object 没有好副本：它们的副本都损坏或丢失，这部分数据已无法找回，读到会失败。先确认元数据库完好（设置页的“检查元数据库”），再做一次完整性检查，看清范围之后从备份找回。`}</Note>}
         {last && problems > last.quarantined && <span className="muted">{`上一轮发现的有问题的副本里，${(problems - last.quarantined).toLocaleString()} 份没有隔离（没有另一份好副本，或者所在的存储位置暂停了自动修复）。`}</span>}
         {(every !== 'off' || p.nextAt != null) && <Note kind="info">{CHECK_COST_NOTE}</Note>}
         {every === 'off' && <Note kind="warn">{`整个文件系统设成了不定期检查：没有另设周期的存储位置都不定期检查。${CHECK_OFF_NOTE}`}</Note>}
@@ -307,7 +308,7 @@ export function TaskLimitDialog(p: { kindName: string; limit: number | null; bus
         </>
       }
     >
-      <span className="muted">{`限速按任务种类记在文件系统的设置里：进行中的${p.kindName}马上按它读写，以后的${p.kindName}也一样，常驻进程重启后仍然有效。前台的读写（打开文件、上传、挂载）不受限。`}</span>
+      <span className="muted">{`限速按任务种类记在文件系统的设置里：进行中的${p.kindName}马上按它读写，以后的${p.kindName}也一样，服务重启后仍然有效。前台的读写（打开文件、上传、挂载）不受限。`}</span>
       <div role="radiogroup" aria-label={`${p.kindName}的限速`}>
         <label className="radio"><input type="radio" name={name} checked={!limited} onChange={() => setLimited(false)} /><span>不限速</span></label>
         <label className="radio"><input type="radio" name={name} checked={limited} onChange={() => setLimited(true)} /><span>限速</span></label>
@@ -339,7 +340,7 @@ function QuarantineCard({ copies, total, onDelete, onOpenFile }: { copies: Quara
   return (
     <Card title="被隔离的副本" right={<Chip kind="warn">{`${total.count.toLocaleString()} 份 · 占用 ${size(total.bytes)}`}</Chip>}>
       <div className="stack" style={{ gap: 12 }}>
-        <span className="muted">修复时被隔离的损坏或丢失的副本：不再算数，读取不用，文件留在存储位置里供查看。确认没用了再删除，删除时文件交给待删除，过了宽限期删掉；丢失的副本没有文件，只删记录。所属的数据被回收时，被隔离的副本随之删除。</span>
+        <span className="muted">检查时发现损坏或丢失的副本，确认没用了就可以删除。它们不再算数，读取也不用，文件留在存储位置里供查看。删除后，文件过了宽限期才真的删；丢失的副本没有文件，只删记录。所属的数据不再用时，它们随之删除。</span>
         {total.blocked > 0 && (
           <Note kind="warn">{`其中 ${total.blocked.toLocaleString()} 份所属的 object 现在只能放在被隔离的副本所在的存储位置上，而同一个 object 在一个存储位置上只能有一个文件：删除被隔离的副本后才能在那里补一份，在那之前这些文件副本不足。`}</Note>
         )}
@@ -392,8 +393,8 @@ export function DeleteQuarantinedDialog(p: { summary: QuarantineSummary; busy?: 
     >
       <Kv label={100} rows={[['在', byLocation.map((l) => `${l.location} ${l.count.toLocaleString()} 份`).join('、')], ['释放', size(bytes)]]} />
       <span className="muted">被隔离的副本已经不算数，删除不会让任何文件的副本变少。</span>
-      <Note kind="warn">{'删除后文件交给待删除，过了宽限期删掉，之后找不回来。想先人工查看坏副本的，取消后到存储位置里看。'}</Note>
-      {missing > 0 && <Note kind="info">{`其中 ${missing} 份是丢失的副本，只删记录：删除后把文件放回原处，也不会自动认回；只有调和往那个存储位置补这份数据时会核对放回的文件，内容对就沿用。`}</Note>}
+      <Note kind="warn">{'删除后找不回来（文件过了宽限期才真的删）。想先人工查看坏副本的，取消后到存储位置里看。'}</Note>
+      {missing > 0 && <Note kind="info">{`其中 ${missing} 份是丢失的副本，只删记录：删除后把文件放回原处，也不会自动认回；只有调和往那个存储位置补这份数据时会核对放回的文件，内容对就重新算作副本。`}</Note>}
       {blocked > 0 && <span className="muted">{`删除后，其中 ${blocked.toLocaleString()} 份所属的 object 会在同一个存储位置补一份新的。`}</span>}
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
@@ -408,7 +409,7 @@ function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: R
       <div className="stack" style={{ gap: 10 }}>
         <span>{`元数据库在 ${dateTime(h.since)}（${span(Math.max(0, now - h.since))}前）从${from}恢复${h.dataAt != null ? `，快照取于 ${dateTime(h.dataAt)}` : ''}。那之后副本可能搬过家，它记着的不一定对：完整性检查查过全部存储位置之前，不回收、不淘汰缓存、不移除多余的副本、不删除被隔离的副本；读写和复制照常。`}</span>
         {h.checkedAt == null ? (
-          <Note kind="info">{checking ? '正在检查，进度在下面的“后台任务”里。查过全部存储位置就自动解除。' : '恢复之后的检查还没有做完过。常驻进程会自己开始，被打断了会接着查，已经核对过的不重读；取消了的话过一小时再试，也可以现在检查。请先把所有的存储位置都接上。'}</Note>
+          <Note kind="info">{checking ? '正在检查，进度在下面的“后台任务”里。查过全部存储位置就自动解除。' : '恢复之后的检查还没有做完过。服务会自己开始，被打断了会接着查，已经核对过的不重读；取消了的话过一小时再试，也可以现在检查。请先把所有的存储位置都接上。'}</Note>
         ) : (
           <Note kind="warn">
             <b>{`这些存储位置没有查全：${h.missing.join('、')}。`}</b>

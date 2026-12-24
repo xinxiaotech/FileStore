@@ -5,7 +5,7 @@ import { tagsText } from '../model/tag'
 import { clauseText, namedText } from './clause'
 import { LocationSelector, type PickableLocation } from './LocationSelector'
 import { TagsField } from './TagsField'
-import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pending, Select, SizeField, TagChip } from './parts'
+import { Card, Check, Chip, CountField, DurationField, Field, InfoTip, Note, PageHead, Pending, Select, SizeField, TagChip } from './parts'
 
 export interface PolicyViewProps {
   /** 按先后顺序；后端还没有绑定时不给（这时所有文件都用默认策略）。 */
@@ -180,7 +180,7 @@ export function PolicyView(p: PolicyViewProps) {
                 <thead>
                   <tr>
                     <th>顺序</th><th>文件标签</th>
-                    {PARTS.map((x) => <th key={x.key} style={{ minWidth: 76 }}>{x.label}</th>)}
+                    {PARTS.map((x) => <th key={x.key} style={{ minWidth: 76 }}>{x.label}{x.key === 'durable' && <InfoTip label="持久副本要求">持久副本放几份、放在哪里。和缓存副本不同，持久副本一直留着。</InfoTip>}</th>)}
                     <th>命中的文件</th><th />
                   </tr>
                 </thead>
@@ -265,7 +265,7 @@ export function PolicyView(p: PolicyViewProps) {
                   <Picked of={find(d.durable)} />
                 </PartSwitch>
                 <PartSwitch offText={offText('minCopies')} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
-                  <CountField label="至少保有几份" min={1} allowAll={false} value={d.minCopies} onChange={(v) => set('minCopies', v === 'all' ? 1 : v)} hint="持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
+                  <CountField label="至少保有几份" min={1} allowAll={false} value={d.minCopies} onChange={(v) => set('minCopies', v === 'all' ? 1 : v)} hint="持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、移除多余的副本都不会让副本少于它。" />
                   <Field label="按哪个存储位置标签计" mono value={d.countBy} onChange={(v) => set('countBy', v)} placeholder="例如 disk；留空按存储位置计" hint="这个标签相同的存储位置只算一份。没有这个标签的存储位置各算一份：每个存储位置本来就是独立的设备时不用打；同一块物理盘上的多个存储位置要打上相同的标签。" />
                   <Note kind="info">持久副本要求和写缓存凑不够时（包括存储位置离线或写满），用备用存储位置补；还凑不够，写入会失败，不会悄悄少存。</Note>
                 </PartSwitch>
@@ -390,7 +390,7 @@ function PreviewBlock({ preview: v }: { preview?: PolicyPreview }) {
           {v.moves.length > 0 && <div className="muted">{v.moves.join('；')}</div>}
         </div>
         <div>
-          <div className="muted">要回收</div>
+          <div className="muted">要移除</div>
           <div className="big">{v.reclaimBytes ? size(v.reclaimBytes) : '没有'}</div>
           {v.reclaimFrom.length > 0 && <div className="muted">{`多出的副本，在 ${v.reclaimFrom.join('、')} 上`}</div>}
         </div>

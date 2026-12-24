@@ -78,7 +78,7 @@ export function checkAttention(status: Status): AttentionItem[] {
     const from = h.origin === 'snapshot' ? '快照' : '备份'
     out.push(
       h.checkedAt == null
-        ? { level: 'warn', title: `元数据库是从${from}恢复的，恢复之后的检查还没有做完`, detail: '做完之前不删除任何 object 文件、不移除任何副本（恢复后保护）。常驻进程会自己做这次检查，把所有的存储位置都接上。', action }
+        ? { level: 'warn', title: `元数据库是从${from}恢复的，恢复之后的检查还没有做完`, detail: '做完之前不删除任何 object 文件、不移除任何副本（恢复后保护）。服务会自己做这次检查，把所有的存储位置都接上。', action }
         : { level: 'warn', title: `恢复后保护还在：${h.missing.join('、')} 没有查全`, detail: `元数据库是从${from}恢复的，那之后可能有副本搬到了没查全的存储位置上，所以仍然不删除任何 object 文件、不移除任何副本。接上它们会再检查一次；确定不等它们了，在任务页解除。`, action },
     )
   }
@@ -92,7 +92,7 @@ export function checkAttention(status: Status): AttentionItem[] {
     if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；修复时没有隔离它们（修复前重新核对时情况变了，或者找不到当下通过的另一份），再检查一次。', action })
   }
   if (status.quarantinedCount > 0) {
-    out.push({ level: 'warn', title: `${status.quarantinedCount.toLocaleString()} 份被隔离的副本等待确认删除`, detail: '检查时发现它们损坏或丢失，已经隔离：不再算数，调和器从好副本补一份。确认没用了在任务页删除；有的要删除后才能在原来的存储位置补一份。', action: { label: '去处理', page: 'tasks' } })
+    out.push({ level: 'warn', title: `${status.quarantinedCount.toLocaleString()} 份被隔离的副本等待确认删除`, detail: '检查时发现它们损坏或丢失，已经隔离：不再算数，调和从好副本补一份。确认没用了在任务页删除；有的要删除后才能在原来的存储位置补一份。', action: { label: '去处理', page: 'tasks' } })
   }
   return out
 }

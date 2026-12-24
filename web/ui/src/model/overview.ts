@@ -31,6 +31,8 @@ export interface OverviewData {
   cacheOnlyAt?: string[]
   /** 副本不足的 object 有几个：按各文件自己的持久副本要求算，持久副本没有放够；没数出来时为 null。 */
   shortObjectCount: number | null
+  /** 它们一共多大；没数出来时为 null。 */
+  shortBytes: number | null
   /** 其中按现在的存储位置（都在线、可写）也补不齐的；没数出来时为 null。 */
   unfillableObjectCount: number | null
   attention: AttentionItem[]

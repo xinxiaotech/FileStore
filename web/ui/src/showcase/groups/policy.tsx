@@ -123,7 +123,7 @@ export default {
   order: 130,
   stories: [
     { id: 'pol-list', title: '绑定、副本要求、新文件规则', desc: '文件标签绑定到策略的五个部分；每一部分用最前面命中并设置了它的绑定，都没有就用默认策略。↑↓ 调整顺序。最后一条新文件规则的目录已被删除，规则失效，等用户处理。', el: <PolicyStory /> },
-    { id: 'pol-edit', title: '编辑绑定：加上持久副本要求', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：有一份在离线的盘上，多余的现在不回收，单独说明以后会回收多少。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
+    { id: 'pol-edit', title: '编辑绑定：加上持久副本要求', desc: '第 3 条原来只设了不建读缓存，这次加上“只存一份”；其余三部分关着。保存按钮上方是保存后会怎样：有一份在离线的盘上，多余的现在不回收，单独说明以后会移除多少。', el: <PolicyStory draft={draftRecording} label="第 3 条" preview={preview} /> },
     { id: 'pol-saving', title: '正在保存', desc: '点了“保存”、还没有回应的这一会儿：整页先不能改，也不能取消或换去编辑别的，没有保存成的原因才有地方写。', el: <PolicyStory draft={draftRecording} label="第 1 条" preview={preview} saving /> },
     { id: 'pol-save-failed', title: '编辑绑定：没有保存', desc: '原因写在按钮上面，填的都还在。', el: <PolicyStory failed={{ at: 'draft', text: '没有保存：设置刚在别处改过，请重新预览' }} draft={draftRecording} label="第 3 条" preview={preview} /> },
     { id: 'pol-conflict', title: '编辑绑定：保底份数多于持久副本要求能凑出的', desc: '保存时提示，但可以保存：多出的份数靠写缓存或备用存储位置补，都凑不够时这些文件的写入失败，不悄悄少存。', el: <PolicyStory draft={draftConflict} label="第 3 条" preview={previewConflict} /> },
@@ -134,7 +134,7 @@ export default {
     { id: 'pol-now', title: '现在的后端', desc: '后端现在给得出的样子：绑定、副本要求、默认策略和命中的文件数都有；绑定的“持久副本要求是否达成”、存储形态标“未实现”。备用存储位置和现在放在那里的副本写在表格下面。', el: <PolicyStory now /> },
     { id: 'pol-move', title: '调整顺序：先看预览', desc: '点 ↑↓ 不马上改，先在表格下面给出保存后会怎样，确认后才保存。这两条设置的部分不重叠，换顺序不影响任何文件。', el: <PolicyStory pending={pendingMove} /> },
     { id: 'pol-delete', title: '删除绑定：先看预览', desc: '删除也先给出预览：命中的文件改用排在后面的绑定或默认策略，持久副本变少时单独提醒。', el: <PolicyStory pending={pendingDelete} /> },
-    { id: 'pol-requirement-preview', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和回收的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
+    { id: 'pol-requirement-preview', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和移除的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
     { id: 'pol-requirement', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
     { id: 'pol-requirement-named', title: '编辑副本要求：点名存储位置', desc: '不写标签条件，从列表里勾选：记的是存储位置本身，之后改名不受影响。现在不能写的注明状态。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '随身和网盘')!} /> },
     { id: 'pol-requirement-named-removed', title: '编辑副本要求：点名的已经移除', desc: '点名的存储位置里有一个被强制移除了：显示“已移除的存储位置”，只能去掉；每个各一份的条目算未达成。', el: <PolicyStory requirement={requirementNamesRemoved} /> },

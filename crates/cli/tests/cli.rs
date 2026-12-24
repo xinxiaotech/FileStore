@@ -1205,7 +1205,7 @@ fn policy_is_shown_and_locations_can_be_renamed() {
 }
 
 #[test]
-fn maintain_status_points_at_what_needs_doing() {
+fn status_points_at_what_needs_doing() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     for d in ["d1", "d2"] {
@@ -1242,7 +1242,7 @@ fn maintain_status_points_at_what_needs_doing() {
     let s = ok(&db, &["status"], None);
     // 按现在的存储位置凑不满，调和补不齐，不叫人去跑它；加了第二个之后才是。
     assert!(
-        s.contains("1 个 object 的副本不足：按现在的存储位置")
+        s.contains("1 个 object（6 B）的副本不足：按现在的存储位置")
             && !s.contains("副本不足：运行 maintain reconcile"),
         "{s}"
     );
@@ -1278,7 +1278,7 @@ fn maintain_status_points_at_what_needs_doing() {
 
 /// 每个 object 按它自己文件的策略、看全部条目算，不是按默认策略第一个条目的份数。
 #[test]
-fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
+fn status_counts_short_objects_by_every_clause_and_binding() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     create_fs(&db, &["--tile-size", "1024"]);
@@ -1300,7 +1300,7 @@ fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
     fs(&["policy", "set", "--durable", "两处"]);
     let s = fs(&["status"]);
     assert!(
-        s.contains("1 个 object 的副本不足：运行 maintain reconcile"),
+        s.contains("1 个 object（1 B）的副本不足：运行 maintain reconcile"),
         "{s}"
     );
     fs(&["maintain", "reconcile"]);
@@ -1313,7 +1313,7 @@ fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
     ok(&db, &["file", "put", "-", "/b"], Some(b"b"));
     let s = fs(&["status"]);
     assert!(
-        s.contains("1 个 object 的副本不足：按现在的存储位置") && s.contains("补不齐"),
+        s.contains("1 个 object（1 B）的副本不足：按现在的存储位置") && s.contains("补不齐"),
         "{s}"
     );
 }

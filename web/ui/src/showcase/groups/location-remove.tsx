@@ -10,7 +10,7 @@ export default {
   order: 120,
   stories: [
     { id: 'dlg-remove', title: '移除（已排空）', desc: '', bare: true, el: <RemoveDialog l={oldDiskDrained} onCancel={noop} onConfirm={noop} /> },
-    { id: 'dlg-remove-waiting', title: '移除（还有文件等着回收）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-remove-waiting', title: '移除（还有旧数据等待删除）', desc: '排空刚完成时，搬走的旧文件还在等宽限期，这时还不能移除，说明原因。', bare: true, el: <RemoveDialog l={oldDiskDrained} pendingDeleteCount={12_580} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-remove-quarantined', title: '移除（还有被隔离的副本）', desc: '已经排空，这里还有检查时隔离的副本：它们不挡移除，对话框先说明有几份，移除时记录丢掉、文件留在存储位置里。', bare: true, el: <RemoveDialog l={{ ...oldDiskDrained, quarantinedCount: 3 }} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-remove-counting', title: '移除（正在统计）', desc: '副本很多：打开时现数，数完才能移除，因为移除会丢掉被隔离的副本的记录。', bare: true, el: <RemoveDialog l={oldDiskDrained} uncounted={{ at: 'counting' }} onRecount={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-remove-uncounted', title: '移除（没有数出来）', desc: '说明原因，重新统计之后才能移除。', bare: true, el: <RemoveDialog l={oldDiskDrained} uncounted={{ at: 'failed', error: '数不出存储位置上有多少副本：元数据库读不出来，或者服务正在停止' }} onRecount={noop} onCancel={noop} onConfirm={noop} /> },

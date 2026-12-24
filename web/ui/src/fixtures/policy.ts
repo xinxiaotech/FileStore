@@ -157,7 +157,7 @@ export const pendingDelete: PendingChange = {
     moves: [],
     reclaimBytes: 3.4 * 1024 * GiB,
     reclaimFrom: ['网盘'],
-    fewerCopies: '这 20,312 个文件的持久副本会从 3 份减到 2 份，多出的一份会被回收。',
+    fewerCopies: '这 20,312 个文件的持久副本会从 3 份减到 2 份，多出的一份会被移除。',
     space: null,
   },
 }

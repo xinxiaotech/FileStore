@@ -65,6 +65,7 @@ export function OverviewPage() {
     cacheOnlyBytes: status.cacheOnlyBytes,
     cacheOnlyAgo: countedAgo(status.countedAt, now),
     shortObjectCount: status.shortObjectCount,
+    shortBytes: status.shortBytes,
     unfillableObjectCount: status.unfillableObjectCount,
     attention,
     locations,

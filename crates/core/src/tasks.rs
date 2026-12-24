@@ -96,23 +96,22 @@ impl Kind {
         }
     }
 
-    /// 给人看的名字。常驻进程发起的调和叫“调和”，手动开始的叫“重新规划”。
-    pub fn label(self, origin: Origin) -> &'static str {
-        match (self, origin) {
-            (Kind::Reconcile, Origin::Manual) => "重新规划",
-            (Kind::Reconcile, Origin::Auto) => "调和",
-            (Kind::Reclaim, _) => "回收",
-            (Kind::Evict, _) => "淘汰缓存",
-            (Kind::Check, _) => "完整性检查",
-            (Kind::ResumeRepair, _) => "继续修复",
-            (Kind::Recheck, _) => "读到损坏之后的核对",
-            (Kind::PeriodicCheck, _) => "定期检查",
-            (Kind::Compact, _) => "整理",
-            (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
-            (Kind::Snapshot, _) => "元数据库快照",
-            (Kind::DeleteWaiting, _) => "不等了，直接删",
-            (Kind::Benchmark, _) => "测速",
-            (Kind::Rewrite, _) => "重写副本",
+    /// 给人看的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Reconcile => "调和",
+            Kind::Reclaim => "回收",
+            Kind::Evict => "淘汰缓存",
+            Kind::Check => "完整性检查",
+            Kind::ResumeRepair => "继续修复",
+            Kind::Recheck => "读到损坏之后的核对",
+            Kind::PeriodicCheck => "定期检查",
+            Kind::Compact => "整理",
+            Kind::ApplyRules => "对已有文件应用新文件规则",
+            Kind::Snapshot => "元数据库快照",
+            Kind::DeleteWaiting => "不等了，直接删",
+            Kind::Benchmark => "测速",
+            Kind::Rewrite => "重写副本",
         }
     }
 
@@ -124,7 +123,7 @@ impl Kind {
 
     /// 不能限速的说明。
     fn not_limitable(self) -> DataError {
-        let label = self.label(Origin::Manual);
+        let label = self.label();
         DataError::Invalid(if self == Kind::Benchmark {
             format!("{label}要量出能有多快，不能限速")
         } else {
@@ -447,7 +446,7 @@ pub struct Busy {
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}正在进行，等它结束", self.kind.label(self.origin))
+        write!(f, "{}正在进行，等它结束", self.kind.label())
     }
 }
 
@@ -1138,7 +1137,7 @@ impl Tasks {
         let (events, about) = (events.clone(), target.map(String::from));
         let job = move |task: &Task| {
             let result = work(&mut |done, total| task.progress(done, total));
-            let label = kind.label(Origin::Manual);
+            let label = kind.label();
             events.push(match (&result, &about) {
                 // 测速的结果里没有说是在测速。
                 (Ok(r @ Report::Benchmark(_)), Some(t)) => format!("测速 {t}：{}", r.message()),

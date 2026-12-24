@@ -5,6 +5,7 @@ import type { OverviewData } from '../model/overview'
 import { snapshotLevel } from '../model/settings'
 import type { PageId } from '../model/shell'
 import { DesiredChip, ObservedChips } from './LocationChips'
+import { MaintainTip } from './MaintainTip'
 import { Card, Chip, InfoTip, Kv, PageHead, Pending, Stat } from './parts'
 import { SpaceUse } from './SpaceUse'
 
@@ -72,9 +73,9 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
             chip={d.cacheOnlyBytes == null ? uncounted : <Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
           <Stat
-            label={<>副本不足的 object <InfoTip label="什么是副本不足的 object">持久副本还没有放够的 object，按各文件自己的策略算。补不齐的，要改持久副本要求，或者添加、启用存储位置。</InfoTip></>}
+            label={<>副本不足的 object <InfoTip label="什么是副本不足的 object">持久副本还没有放够的 object，按各文件自己的策略算。object 是存数据的单位：文件内容切成一段段（最大几 MiB），每段是一个 object，在几个存储位置上各放一份副本。补不齐的，要改持久副本要求，或者添加、启用存储位置。</InfoTip></>}
             value={d.shortObjectCount?.toLocaleString() ?? '—'}
-            chip={d.shortObjectCount == null ? uncounted : <Chip kind={d.shortObjectCount ? 'warn' : 'ok'}>{shortText(d.shortObjectCount, d.unfillableObjectCount ?? 0)}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
+            chip={d.shortObjectCount == null ? uncounted : <Chip kind={d.shortObjectCount ? 'warn' : 'ok'}>{d.shortObjectCount > 0 && d.shortBytes != null && `共 ${size(d.shortBytes)} · `}{shortText(d.shortObjectCount, d.unfillableObjectCount ?? 0)}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
         </div>
         <Card title="需要你处理" right={<span className="muted">{attention.length} 项</span>}>
@@ -115,7 +116,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
           </div>
         </Card>
         <div className="grid3">
-          <Card title="后台任务" foot={<button type="button" className="btn small" onClick={() => onGo('tasks')}>任务与维护</button>}>
+          <Card title={<>后台任务 <MaintainTip /></>} foot={<button type="button" className="btn small" onClick={() => onGo('tasks')}>任务与维护</button>}>
             {d.tasks == null ? todo : d.tasks.length ? <Kv label={84} rows={d.tasks.map((t) => [t.label, t.value ?? <Pending state="未实现" key={t.label} />])} /> : <span className="muted">没有后台任务。</span>}
           </Card>
           <Card title="元数据库" foot={<button type="button" className="btn small" onClick={onBackup}>立即备份</button>}>
@@ -125,7 +126,7 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
                 ['路径', <span className="mono" key="p">{d.metadata.path}</span>],
                 ['大小', size(d.metadata.size)],
                 ['快照', !snapshot ? '读不到' : <Chip kind={snapshot.lastOk == null && d.locationCount === 0 ? 'mute' : snapshotLevel(snapshot, now)} key="s">{snapshot.lastOk == null ? '还没有' : `${span(Math.max(0, now - snapshot.lastOk))}前`}</Chip>],
-                ['另外备份', !d.metadata.backup ? todo : lastBackup == null ? <Chip kind={covered || d.locationCount === 0 ? 'mute' : 'bad'} key="b">{covered ? '没有' : '从未备份'}</Chip> : <Chip kind={backupKind} key="b">{`${span(now - lastBackup)}前`}</Chip>],
+                ['备份', !d.metadata.backup ? todo : lastBackup == null ? <Chip kind={covered || d.locationCount === 0 ? 'mute' : 'bad'} key="b">{covered ? '没有' : '从未备份'}</Chip> : <Chip kind={backupKind} key="b">{`${span(now - lastBackup)}前`}</Chip>],
                 ['检查元数据库', d.metadata.integrity ?? todo],
               ]}
             />

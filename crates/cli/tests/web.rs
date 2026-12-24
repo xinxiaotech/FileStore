@@ -4161,6 +4161,7 @@ fn the_status_does_not_give_counts_that_could_not_be_made() {
     };
     let counts = [
         "short_object_count",
+        "short_bytes",
         "unfillable_object_count",
         "cache_only_object_count",
         "cache_only_bytes",

@@ -18,8 +18,9 @@ export interface Status {
   countedAt: number | null
   cacheOnlyObjectCount: number | null
   cacheOnlyBytes: number | null
-  /** 副本不足的 object 有几个，和其中按现在的存储位置（都在线、可写）也补不齐的。 */
+  /** 副本不足的 object 有几个、一共多大，和其中按现在的存储位置（都在线、可写）也补不齐的有几个。 */
   shortObjectCount: number | null
+  shortBytes: number | null
   unfillableObjectCount: number | null
   locationCount: number
   onlineLocationCount: number

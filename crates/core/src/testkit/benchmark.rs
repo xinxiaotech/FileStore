@@ -16,7 +16,7 @@ use crate::naming::{Fs, ROOT};
 use crate::placement::DesiredState;
 use crate::storage::memory::{Control, MemoryDriver, Op};
 use crate::storage::{Config, Driver, LocationId, ObjectId, ObjectStore, StorageError};
-use crate::tasks::{Kind, Origin, Status, Tasks};
+use crate::tasks::{Kind, Status, Tasks};
 
 const MIB: u64 = 1 << 20;
 const LEASE: u64 = 600_000;
@@ -508,7 +508,7 @@ fn a_location_on_the_network_is_only_tested_after_asking() {
         Status::Finished(f) => {
             assert!(f.cancelled && f.ok, "{f:?}");
             assert_eq!((f.kind, f.target.as_deref()), (Kind::Benchmark, Some("a")));
-            assert_eq!(f.kind.label(Origin::Manual), "测速");
+            assert_eq!(f.kind.label(), "测速");
         }
         s => panic!("{s:?}"),
     }

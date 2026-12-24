@@ -87,7 +87,7 @@ export function AppShell(p: AppShellProps) {
           ))}
         </nav>
         <div className="daemon">
-          <div className={'daemon-title' + (lost ? ' lost' : '')}><i aria-hidden="true" />{lost ? '连不上常驻进程' : '常驻进程运行中'}</div>
+          <div className={'daemon-title' + (lost ? ' lost' : '')}><i aria-hidden="true" />{lost ? '连不上服务' : '服务运行中'}</div>
           <div>主机 {p.daemon.host}</div>
           <div>网页 {p.daemon.web}</div>
           <div>{p.daemon.webdav ? `WebDAV 已开启 ${p.daemon.webdav}` : 'WebDAV 未开启'}</div>
@@ -101,7 +101,7 @@ export function AppShell(p: AppShellProps) {
               <div className="note bad">
                 <i aria-hidden="true" />
                 <div>
-                  <b>{`连不上 ${p.daemon.host} 上的常驻进程。`}</b>
+                  <b>{`连不上 ${p.daemon.host} 上的服务。`}</b>
                   {`它可能已经停止，或者网络断了。页面上显示的是 ${dateTime(lost.lastOk)} 的数据，现在做的操作会失败。`}
                   <div className="row" style={{ marginTop: 8 }}>
                     {lost.retrying ? <span className="muted">正在重新连接…</span> : <button type="button" className="btn small" onClick={p.onReconnect}>重新连接</button>}

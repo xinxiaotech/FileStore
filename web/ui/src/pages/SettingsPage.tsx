@@ -82,7 +82,7 @@ export function SettingsPage() {
       const ms = durationMs(w)
       if (ms != null && ms !== durationMs(saved.checkValidFor)) {
         await setCheckValidFor(ms)
-        done.push(ms === 0 ? '删副本前每次都重读别的副本核对。' : `删副本前，最近 ${durationText(w)}内核对过的不再重读。`)
+        done.push(ms === 0 ? '核对有效期设为 0：删副本前每次都把别的副本重读一遍。' : `核对有效期设为 ${durationText(w)}。`)
       }
       if (defaults.compression !== saved.compression) {
         await setCompression(defaults.compression)
@@ -149,7 +149,7 @@ export function SettingsPage() {
     setBusy(true)
     checkMetadata()
       .then(
-        (r) => notify(r.ok ? 'ok' : 'bad', r.ok ? '元数据库完好。' : `元数据库有问题：${r.message}。请尽快恢复：停止服务，把它连同旁边的 -wal、-shm 文件挪开留着，再用命令行 metadata recover 从存储位置里的快照恢复，或者用 metadata restore 从备份恢复。`),
+        (r) => notify(r.ok ? 'ok' : 'bad', r.ok ? '元数据库完好。' : `元数据库有问题：${r.message}。请尽快恢复：停止服务，把它连同旁边的 -wal、-shm 文件挪开留着，再用命令行 filestore metadata snapshot restore 从存储位置里的快照恢复，或者用 filestore metadata restore 从备份恢复。`),
         (e: unknown) => notify('bad', `检查元数据库失败：${errorText(e)}`),
       )
       .finally(() => {
@@ -200,7 +200,7 @@ export function SettingsPage() {
             />
           )}
           {open === 'stop' && (
-            <StopDialog host={s.host} mountCount={s.mountCount} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onStop={() => run(stopDaemon, '常驻进程正在停止。', '停止失败')} />
+            <StopDialog host={s.host} mountCount={s.mountCount} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onStop={() => run(stopDaemon, '服务正在停止。', '停止失败')} />
           )}
         </Overlay>
       )}
