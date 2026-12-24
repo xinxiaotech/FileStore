@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{LocationId, MergeUrgency, ObjectId, StorageError};
+use super::format::{Kind, RecordHead, SegmentId};
 use super::simulated::{Fault, Random, Sim, Unsynced};
 use super::{Engine, Tuning};
 
@@ -58,6 +59,11 @@ struct Model {
     fates: BTreeMap<u64, Fate>,
     /// 盘上有一处坏了：可以有段文件留着不合并。
     damaged: bool,
+    /// 坏了的那一处伤到的，不再管它们。
+    hit: BTreeSet<u64>,
+    /// 坏的是没有在用的一份（合并抄走之后还没有删掉的）：在用的那一份照样要对。删了、删除记录没有落盘时，断电
+    /// 之后又读到的可能就是坏了的这一份，从那以后归 `hit`。
+    spoiled: BTreeSet<u64>,
 }
 
 impl Model {
@@ -82,6 +88,10 @@ impl Model {
         for (n, fate) in &mut self.fates {
             let unsure = e.lock().index.unsure.contains(&oid(*n));
             let got = e.get(oid(*n), false);
+            if got.is_ok() && *fate != Fate::There && self.spoiled.contains(n) {
+                self.hit.insert(*n);
+                continue;
+            }
             match (&got, *fate) {
                 (Ok(d), Fate::There | Fate::Either | Fate::Unknown) if *d == content(*n) => {}
                 (Err(StorageError::NotFound), Fate::Gone | Fate::Either | Fate::Unknown) => {}
@@ -106,6 +116,7 @@ impl Model {
                 };
             }
         }
+        self.fates.retain(|n, _| !self.hit.contains(n));
         Ok(())
     }
 
@@ -128,8 +139,6 @@ struct Play {
     model: Model,
     random: Random,
     ids: u64,
-    /// 坏了的那一处伤到的，不再管它们。
-    hit: BTreeSet<u64>,
     /// 从同一处分开、另外接着用的一份拷贝。
     twin: Option<Twin>,
 }
@@ -150,7 +159,6 @@ impl Play {
             model: Model::default(),
             random: Random(seed),
             ids: 24,
-            hit: BTreeSet::new(),
             twin: None,
         }
     }
@@ -250,12 +258,12 @@ impl Play {
                     }
                     ids.push(n);
                 }
-                ids.retain(|n| !self.hit.contains(n));
+                ids.retain(|n| !self.model.hit.contains(n));
                 self.write(&ids)?;
             }
             45..70 => {
                 let n = self.random.below(self.ids);
-                if !self.hit.contains(&n) {
+                if !self.model.hit.contains(&n) {
                     self.erase(n)?;
                 }
             }
@@ -433,14 +441,26 @@ impl Play {
                 let from = u64::from(p.at) * 64;
                 let to = from + 64 + u64::from(p.len).next_multiple_of(64);
                 if s.index.segments[&p.slot].path() == *name && from < hit.end && hit.start < to {
-                    self.hit.insert(n);
+                    self.model.hit.insert(n);
                 }
             }
         }
         drop(e);
+        let segment = name.rsplit('/').next().and_then(SegmentId::parse).unwrap();
+        for (i, b) in self.sim.read(name).as_chunks().0.iter().enumerate() {
+            let at = i as u64 * 64;
+            let head = RecordHead::decode(&segment, at, b);
+            if let Some(h) = head.filter(|h| h.kind == Kind::Object)
+                && at < hit.end
+                && hit.start < at + h.size()
+            {
+                let n = u64::from_le_bytes(h.id[..8].try_into().unwrap());
+                self.model.spoiled.insert(n);
+            }
+        }
         self.sim.damage(name, hit);
         self.model.damaged = true;
-        self.model.fates.retain(|n, _| !self.hit.contains(n));
+        self.model.fates.retain(|n, _| !self.model.hit.contains(n));
         // 坏的可能是一条删除记录。
         for f in self.model.fates.values_mut().filter(|f| **f != Fate::There) {
             *f = Fate::Unknown;
@@ -487,7 +507,7 @@ impl Play {
                 self.sim.write(&name, t.sim.read(&name));
             }
         }
-        for n in (0..self.ids).filter(|n| !self.hit.contains(n)) {
+        for n in (0..self.ids).filter(|n| !self.model.hit.contains(n)) {
             let f = self.model.fates.entry(n).or_insert(Fate::Unknown);
             // 分开之后这边写成的，和分开之前写的、那边没有删过的，都在。
             if *f != Fate::There || t.deleted.contains(&n) && !t.fresh.contains(&n) {
