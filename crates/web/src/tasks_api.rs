@@ -83,14 +83,7 @@ pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let only = match req.query.get("name") {
         None => None,
-        Some(name) => Some(
-            locations::list(&svc.meta)
-                .map_err(fs_err)?
-                .into_iter()
-                .find(|l| l.name == *name)
-                .map(|l| l.id)
-                .ok_or((404, format!("没有名为 {name} 的存储位置")))?,
-        ),
+        Some(name) => Some(locations::by_name(&svc.meta, name).map_err(fs_err)?.id),
     };
     let until: u64 = param(req, "until")?
         .parse()
@@ -153,11 +146,7 @@ pub(crate) fn check_json(
     svc: &Services,
     last: Option<filestore_core::data::LastCheck>,
 ) -> Result<String, (u16, String)> {
-    let names: std::collections::HashMap<_, _> = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .map(|l| (l.id, l.name))
-        .collect();
+    let names = locations::names(&svc.meta).map_err(fs_err)?;
     Ok(last.map_or("null".into(), |c| {
         json::object(&[
             ("at", c.at_ms.to_string()),
@@ -172,7 +161,7 @@ pub(crate) fn check_json(
                 json::array(
                     c.unreachable_at
                         .iter()
-                        .map(|l| json::string(names.get(l).map_or("已移除的存储位置", |n| n)))
+                        .map(|l| json::string(&names.show(*l)))
                         .collect(),
                 ),
             ),

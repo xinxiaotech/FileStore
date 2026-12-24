@@ -1352,16 +1352,8 @@ impl LiveLocations {
                 return Vec::new();
             }
         }
-        let records = list(&self.meta).unwrap_or_default();
-        let mut names: Vec<String> = ids
-            .into_iter()
-            .map(|id| {
-                records
-                    .iter()
-                    .find(|r| r.id == id)
-                    .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
-            })
-            .collect();
+        let all = names(&self.meta).unwrap_or_default();
+        let mut names: Vec<String> = ids.into_iter().map(|id| all.show(id)).collect();
         names.sort();
         names.dedup();
         names

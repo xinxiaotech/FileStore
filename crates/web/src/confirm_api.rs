@@ -1,7 +1,5 @@
 //! 删副本前的核对：确认有效期的设置，等待确认的副本，不等了直接删。
 
-use std::collections::HashMap;
-
 use filestore_core::confirm_window;
 use filestore_core::data::{CHANGED, DropWaiting, WaitingAt};
 use filestore_core::digest::Digest;
@@ -48,12 +46,8 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
 /// `at` 是读不出来的副本在哪里，`too_many` 是读不出来的太多、暂时不再读的存储位置。和别的份数一样留着再用一会儿；`fresh=1` 时现数。
 pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
     let waits = counts::waits(svc, flag(req, "fresh")?).ok_or_else(crate::uncounted)?;
-    let names: HashMap<LocationId, String> = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .map(|r| (r.id, r.name))
-        .collect();
-    let name = |id: &LocationId| json::string(names.get(id).map_or("已移除的存储位置", |n| n));
+    let names = locations::names(&svc.meta).map_err(fs_err)?;
+    let name = |id: &LocationId| json::string(&names.show(*id));
     let amount = |(count, bytes): (usize, u64)| {
         json::object(&[("count", count.to_string()), ("bytes", bytes.to_string())])
     };
@@ -145,12 +139,7 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
 pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let name = param(req, "location")?.to_string();
-    let location = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .find(|l| l.name == name)
-        .map(|l| l.id)
-        .ok_or_else(|| (404, format!("没有名为 {name} 的存储位置")))?;
+    let location = locations::by_name(&svc.meta, &name).map_err(fs_err)?.id;
     // 界面上看得到各种勾法删完会怎样，带回的是整批的摘要。
     let shown = Digest::parse(param(req, "confirm")?)
         .ok_or_else(|| bad("confirm 要照抄 /api/waiting 给的"))?;

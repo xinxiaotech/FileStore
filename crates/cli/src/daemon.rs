@@ -277,15 +277,8 @@ impl Daemon {
 /// 多出的几份；有丢失的（由 [`lost_text`] 说）时分不清，不说会补上。
 fn unfinished_text(meta: &Meta, left: &[LocationId], saved: bool) -> String {
     let names: std::collections::BTreeSet<String> = {
-        let records = filestore_core::locations::list(meta).unwrap_or_default();
-        left.iter()
-            .map(|id| {
-                records
-                    .iter()
-                    .find(|r| r.id == *id)
-                    .map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone())
-            })
-            .collect()
+        let names = filestore_core::locations::names(meta).unwrap_or_default();
+        left.iter().map(|id| names.show(*id)).collect()
     };
     format!(
         "存储位置 {} 离线了，不再等往那里写的 {} 份副本{}",

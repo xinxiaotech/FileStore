@@ -16,6 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::data::DataError;
 use crate::meta::Meta;
+use crate::placement::LocationNames;
 use crate::storage::LocationId;
 
 /// 路径后面加上 `suffix`。
@@ -282,14 +283,13 @@ impl RecoveryHold {
                 "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
             );
         };
-        let record = |id: &LocationId| records.iter().find(|r| r.id == *id);
         let pending = |id: &&LocationId| {
-            record(id).is_some_and(|r| r.desired == crate::placement::DesiredState::Pending)
+            let r = records.iter().find(|r| r.id == **id);
+            r.is_some_and(|r| r.desired == crate::placement::DesiredState::Pending)
         };
+        let all: LocationNames = records.iter().map(|r| (r.id, r.name.clone())).collect();
         let names = |ids: &[&LocationId]| {
-            let names = ids
-                .iter()
-                .map(|id| record(id).map_or_else(|| "已移除的存储位置".into(), |r| r.name.clone()));
+            let names = ids.iter().map(|id| all.show(**id));
             names.collect::<Vec<String>>().join("、")
         };
         let (unused, absent): (Vec<_>, Vec<_>) = c.missing.iter().partition(pending);

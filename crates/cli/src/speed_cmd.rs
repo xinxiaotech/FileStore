@@ -61,9 +61,8 @@ fn write_result(r: &SpeedResult, out: &mut dyn Write) -> std::io::Result<()> {
 }
 
 fn id_of(meta: &Meta, name: &str) -> Result<LocationId, Failure> {
-    let all = locations::list(meta).map_err(|e| e.to_string())?;
-    let found = all.iter().find(|l| l.name == name).map(|l| l.id);
-    found.ok_or_else(|| format!("没有名为 {name} 的存储位置"))
+    let found = locations::by_name(meta, name).map_err(|e| e.to_string())?;
+    Ok(found.id)
 }
 
 /// 在常驻进程里测一个存储位置：作为后台任务，等它做完给出结果。

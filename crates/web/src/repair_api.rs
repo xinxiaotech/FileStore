@@ -9,25 +9,14 @@ use crate::{R, Services, fs_err, json, need_post, param};
 /// 暂停了自动修复的存储位置（JSON 数组）：名字、id、暂缓修复的副本里丢失和损坏的份数、
 /// 最近一次发现其中的副本有问题的时间。
 pub(crate) fn paused_json(svc: &Services) -> Result<String, (u16, String)> {
-    let names: std::collections::HashMap<_, _> = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .map(|l| (l.id, l.name))
-        .collect();
+    let names = locations::names(&svc.meta).map_err(fs_err)?;
     let pauses = svc.layer.repair_pauses().map_err(fs_err)?;
     Ok(json::array(
         pauses
             .iter()
             .map(|p| {
                 json::object(&[
-                    (
-                        "location",
-                        json::string(
-                            names
-                                .get(&p.location)
-                                .map_or("已移除的存储位置", |n| n.as_str()),
-                        ),
-                    ),
+                    ("location", json::string(&names.show(p.location))),
                     ("location_id", json::string(&p.location.to_string())),
                     ("missing", p.missing.to_string()),
                     ("corrupt", p.corrupt.to_string()),
@@ -44,7 +33,7 @@ pub(crate) fn hold_json(svc: &Services) -> Result<String, (u16, String)> {
     let Some(h) = svc.layer.recovery_hold().map_err(fs_err)? else {
         return Ok("null".into());
     };
-    let records = locations::list(&svc.meta).map_err(fs_err)?;
+    let names = locations::names(&svc.meta).map_err(fs_err)?;
     let missing = h.checked.as_ref().map_or(&[][..], |c| &c.missing);
     Ok(json::object(&[
         ("since", h.since_ms.to_string()),
@@ -59,14 +48,7 @@ pub(crate) fn hold_json(svc: &Services) -> Result<String, (u16, String)> {
             json::array(
                 missing
                     .iter()
-                    .map(|id| {
-                        json::string(
-                            records
-                                .iter()
-                                .find(|r| r.id == *id)
-                                .map_or("已移除的存储位置", |r| r.name.as_str()),
-                        )
-                    })
+                    .map(|id| json::string(&names.show(*id)))
                     .collect(),
             ),
         ),
@@ -89,12 +71,7 @@ pub(crate) fn lift_hold(svc: &Services, req: &Request) -> R {
 pub(crate) fn resume(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let name = param(req, "location")?;
-    let id = locations::list(&svc.meta)
-        .map_err(fs_err)?
-        .into_iter()
-        .find(|l| l.name == name)
-        .map(|l| l.id)
-        .ok_or_else(|| (404, format!("没有名为 {name} 的存储位置")))?;
+    let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
     if !svc.layer.repair_paused_at(id).map_err(fs_err)? {
         return Err((409, format!("{name} 没有暂停自动修复")));
     }
