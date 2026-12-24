@@ -94,6 +94,31 @@ fn a_file_that_does_not_match_the_checksum_is_not_taken() {
     assert_eq!(r.lost, vec![object]);
 }
 
+/// 有意造出来的、大小和 CRC32 都一样的文件：是坏了的副本，读和检查都不接受。
+#[test]
+fn a_file_made_to_have_the_same_size_and_crc32_is_a_damaged_copy() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.flush(id).unwrap();
+    let (object, on) = m.replicas().into_iter().next().unwrap();
+    assert_eq!(on.len(), 2);
+    // 加上 CRC32 的生成多项式的倍数，CRC32 不变。
+    let mut forged = b"abcdef".to_vec();
+    for (b, x) in forged.iter_mut().zip([0x41, 0x06, 0x71, 0xdb, 0x01]) {
+        *b ^= x;
+    }
+    assert_eq!(crc32fast::hash(&forged), crc32fast::hash(b"abcdef"));
+    for c in &m.controls {
+        c.overwrite_directly(object, forged.clone());
+    }
+    assert!(m.layer.read_at(id, 0, 6).is_err());
+    m.controls[0].overwrite_directly(object, b"abcdef".to_vec());
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    let r = m.layer.check().unwrap();
+    assert_eq!((r.corrupt.len(), r.repaired), (1, 1), "{r:?}");
+}
+
 #[test]
 fn checking_one_file_finds_it_too() {
     let m = Multi::new(2, copies(1));

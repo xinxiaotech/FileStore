@@ -272,7 +272,7 @@ fn a_replica_recorded_while_removing_is_never_dropped() {
                         let tx = c.transaction()?;
                         if crate::data::takes_replicas(&tx, lid(0))? {
                             tx.execute_batch(
-                                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, 0, 'none', 1);
+                                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(x'01', 1, 1, zeroblob(32), 'none', 1);
                                  INSERT INTO slice VALUES(x'02', 0, 0, 1, x'01', 0, 1);",
                             )?;
                             tx.execute(

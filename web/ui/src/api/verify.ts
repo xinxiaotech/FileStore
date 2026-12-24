@@ -11,7 +11,7 @@ interface ApiVerify {
   tiles: { index: number; check: TileCheck }[]
   counts: { ok: number; corrupt: number; missing: number; unreachable: number }
   unreachableAt: string[]
-  problems: { tile: number; objectId: string; location: string; state: 'missing' | 'corrupt'; hasGood: boolean; waiting: boolean; quarantined: boolean; held: boolean }[]
+  problems: { tile: number; objectId: string; location: string; state: 'missing' | 'corrupt'; hasGood: boolean; waiting: boolean; unopened: string | null; quarantined: boolean; held: boolean }[]
   undecodable: { tile: number; objectId: string; why: string }[]
   /** 核对完修复时隔离的份数。 */
   quarantined: number
@@ -32,7 +32,7 @@ function toRun(v: ApiVerify, tileCount: number): VerifyRun {
     tiles,
     counts: v.counts,
     unreachableAt: v.unreachableAt,
-    problems: v.problems.map((p) => ({ tile: p.tile, objectId: p.objectId, location: p.location, state: p.state, quarantined: p.quarantined, unrepaired: p.hasGood && !p.quarantined, held: p.held, waiting: p.waiting })),
+    problems: v.problems.map((p) => ({ tile: p.tile, objectId: p.objectId, location: p.location, state: p.state, quarantined: p.quarantined, unrepaired: p.hasGood && !p.quarantined, held: p.held, waiting: p.waiting, unopened: p.unopened ?? undefined })),
     undecodable: v.undecodable,
     quarantined: v.quarantined,
   }

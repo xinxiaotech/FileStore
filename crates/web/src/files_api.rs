@@ -554,7 +554,7 @@ pub(crate) fn tile(svc: &Services, req: &Request) -> R {
                 // 副本完好、却解不开的原因；没有发现过是 null。
                 ("undecodable", json::opt_string(o.undecodable.as_deref())),
                 ("live_bytes", o.live_bytes.to_string()),
-                ("checksum_algo", json::string("CRC32")),
+                ("checksum_algo", json::string("BLAKE3")),
                 ("replicas", json::array(replicas)),
                 // 被隔离的副本另外列：它们不算副本，上面的各种状态都不看它们。
                 (
@@ -634,6 +634,10 @@ fn verify_json(r: &VerifyReport, names: &Names) -> String {
                 ("state", json::string(replica_check_name(p.state))),
                 ("has_good", p.has_good.to_string()),
                 ("waiting", p.waiting.to_string()),
+                (
+                    "unopened",
+                    p.unopened.as_deref().map_or("null".into(), json::string),
+                ),
                 ("quarantined", p.quarantined.to_string()),
                 ("held", p.held.to_string()),
             ])

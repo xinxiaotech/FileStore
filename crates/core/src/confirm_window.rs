@@ -29,7 +29,7 @@ pub(crate) fn load(c: &Connection) -> Result<(u64, bool), DataError> {
         .prepare_cached("SELECT value FROM param WHERE key=?1")?
         .query_row([PARAM_KEY], |r| r.get(0))
         .optional()?;
-    // 读不懂的（以后的版本写的）按每次都重读算：只会多读，不会凭它少核对。
+    // 读不懂的按每次都重读算：只会多读，不会凭它少核对。
     Ok(v.map_or((BUILTIN_MS, false), |v| {
         (v.parse().map_or(0, |ms: u64| ms.min(MAX_MS)), true)
     }))

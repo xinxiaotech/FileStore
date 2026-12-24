@@ -19,7 +19,7 @@ pub struct PendingDeletes {
     pub count: usize,
     /// 其中说得出大小的一共多大。
     pub bytes: u64,
-    /// 说不出大小的份数：以前的版本登记的，和没有删掉的测速数据。
+    /// 说不出大小的份数：没有删掉的测速数据。
     pub unsized_count: usize,
     /// 最早、最晚的什么时候可以删（毫秒）。已经过了的在等下一次回收，或者等存储位置上线。
     pub first_due_ms: u64,

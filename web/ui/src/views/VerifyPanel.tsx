@@ -26,7 +26,8 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
   const held = problems.filter((p) => p.unrepaired && p.held).length
   // 还没核对完的不下“丢失”的结论：这个 object 剩下的副本可能是好的。
   const lost = phase === 'done' ? new Set(problems.filter((p) => !p.quarantined && !p.unrepaired && !p.waiting).map((p) => p.objectId)) : new Set<string>()
-  const waiting = new Set(problems.filter((p) => p.waiting).map((p) => p.objectId))
+  const waiting = new Set(problems.filter((p) => p.waiting && !p.unopened).map((p) => p.objectId))
+  const unopened = new Map(problems.flatMap((p) => (p.unopened ? [[p.objectId, p.unopened]] : [])))
   const bad = counts.corrupt + counts.missing
   const percent = plan.replicaCount === 0 ? 0 : Math.round((done / plan.replicaCount) * 100)
   return (
@@ -88,7 +89,7 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
                   {' · object '}<span className="mono">{hex(p.objectId)}</span>
                   <span className="muted" style={{ display: 'block' }}>{p.location}</span>
                 </span>
-                <span className="muted">{phase !== 'done' ? '' : p.quarantined ? '已隔离，等待补齐' : p.unrepaired ? (p.held ? '暂停了自动修复，没有隔离' : '另有好副本，没有隔离') : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
+                <span className="muted">{phase !== 'done' ? '' : p.quarantined ? '已隔离，等待补齐' : p.unrepaired ? (p.held ? '暂停了自动修复，没有隔离' : '另有好副本，没有隔离') : p.unopened ? '现在读不出来' : p.waiting ? '暂时无法修复' : 'object 已丢失'}</span>
               </div>
             ))}
             {problems.length > SHOWN && <div className="muted" style={{ marginTop: 6 }}>还有 {problems.length - SHOWN} 条。</div>}
@@ -115,6 +116,12 @@ export function VerifyPanel({ run, onAction, onSelectTile }: VerifyPanelProps) {
         {lost.size > 0 && (
           <Note kind="bad">
             <b>{lost.size} 个 object 丢失</b>：没有任何一份完好的副本，也没有接入不上的副本，这部分数据已无法找回，读到它（上面列出的 tile）会失败。请从备份找回这个文件，重新上传覆盖它。系统不会自动删除或改动这部分的记录。
+          </Note>
+        )}
+        {unopened.size > 0 && (
+          <Note kind="warn">
+            <b>{unopened.size} 个 object 现在读不出来</b>：没有好副本，但坏了的那份旁边还有它的一个文件，说不准好不好，所以不算丢失：
+            {[...new Set(unopened.values())].map((why) => <span key={why} style={{ display: 'block' }}>{why}</span>)}
           </Note>
         )}
         {waiting.size > 0 && (

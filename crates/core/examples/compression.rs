@@ -121,7 +121,7 @@ fn run(root: &Path, files: &[Vec<u8>], writers: usize, on: bool, encryption: boo
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("disk")).unwrap();
     let meta = Arc::new(Meta::open(&dir.join("fs.db")).unwrap());
-    meta.init_tile_size(64 << 20).unwrap();
+    meta.init(64 << 20, 0).unwrap();
     let config = Config::new().with("path", dir.join("disk").to_str().unwrap());
     let drivers = builtin_drivers();
     if encryption && on {

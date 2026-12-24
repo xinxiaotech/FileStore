@@ -33,8 +33,7 @@ pub(crate) fn create_fs(
         std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
     }
     let meta = Meta::open(db).map_err(|e| e.to_string())?;
-    meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
-    meta.init_created_at(SystemClock.now().0)
+    meta.init(tile_size, SystemClock.now().0)
         .map_err(|e| e.to_string())?;
     if let Some(name) = name {
         meta.set_fs_name(name).map_err(|e| e.to_string())?;

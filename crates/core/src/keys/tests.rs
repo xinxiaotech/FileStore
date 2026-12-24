@@ -3,7 +3,7 @@ use super::*;
 fn meta_with_keys() -> (tempfile::TempDir, Meta) {
     let dir = tempfile::tempdir().unwrap();
     let meta = Meta::open_memory().unwrap();
-    meta.init_tile_size(16).unwrap();
+    meta.init(16, 0).unwrap();
     meta.keep_master_keys_in(dir.path().join("keys"));
     (dir, meta)
 }

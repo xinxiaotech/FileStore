@@ -521,7 +521,7 @@ impl Report {
             Report::Recheck(r) => {
                 r.changed_replicas()
                     || r.held > 0
-                    || !r.lost.is_empty()
+                    || r.lost.len() + r.unopened.len() > 0
                     || !r.undecodable.is_empty()
             }
             Report::Compact(r) => r.compacted + r.compressed + r.failed > 0,
@@ -671,6 +671,12 @@ fn lost_note(r: &CheckReport) -> String {
     let mut out = String::new();
     if !r.lost.is_empty() {
         out += &format!("；{} 个 object 没有好副本，数据已丢失", r.lost.len());
+    }
+    if let Some((_, why)) = r.unopened.first() {
+        out += &format!(
+            "；{} 个 object 现在读不出来，副本坏了，旁边还有一个文件说不准好不好：{why}",
+            r.unopened.len()
+        );
     }
     if !r.unsure.is_empty() {
         out += &format!(
@@ -955,7 +961,7 @@ fn load(meta: &Meta, mark: bool) -> Result<(u64, VecDeque<Finished>), DataError>
             })?;
             for row in rows {
                 let (id, kind, origin, target, started, finished, outcome, message) = row?;
-                // 以后的版本才有的种类：跳过。
+                // 读不懂的种类：跳过。
                 let Some(kind) = Kind::parse(&kind) else {
                     continue;
                 };

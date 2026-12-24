@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 aead-stream = { version = "0.6.0", features = ["alloc"] }
+blake3 = "1.8.9"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 crc32fast = "1.5.6"
 getrandom = "0.4.4"

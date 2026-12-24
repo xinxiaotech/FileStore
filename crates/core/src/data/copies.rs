@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{DataError, DataLayer, is_intact};
+use super::{Checksum, DataError, DataLayer, is_intact, ts};
 use crate::keys::{DataKey, KeyId, key_at};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 
@@ -96,66 +96,64 @@ impl DataLayer {
         Ok(Copies { store, key })
     }
 
-    /// `loc` 上可能有这个 object 的别的名字：元数据库和盘不是同一个时候的，副本在两者之间重写过，记着的
-    /// 密钥就不是文件用着的。`loc` 从来没有加密过时没有别的名字。
-    ///
-    /// 没有加密的名字只在还没有查过它的时候算：没有加密的文件谁都写得出大小和校验和一样的，平常只有
-    /// 记录说它没有加密才接受（见加密设计的“谁能改内容”）。用泄露了的密钥加密的别人也写得出来：换完
-    /// 之后就不找了。
-    fn other_keys(&self, loc: LocationId, but: KeyId) -> Result<Vec<KeyId>, DataError> {
-        let mut keys: Vec<KeyId> = self.meta.with(|c| {
-            let differ = crate::unchecked::may_differ(c, loc)?;
-            let leaked = differ || crate::encryption::leak(c)?.is_some();
-            let mut st = c.prepare_cached(
-                "SELECT key_id FROM data_key WHERE location_id=?1 AND (leaked=0 OR ?2)
-                 ORDER BY created_at DESC",
-            )?;
-            let rows = st.query_map(params![loc.0.as_slice(), leaked], |r| key_at(r, 0))?;
-            let mut keys: Vec<KeyId> = rows.collect::<Result<_, _>>()?;
-            if !keys.is_empty() && differ {
-                keys.push(KeyId::PLAIN);
-            }
-            Ok(keys)
-        })?;
-        keys.retain(|k| *k != but);
-        Ok(keys)
-    }
-
-    /// 记着的名字下没有时，用这个存储位置别的密钥的名字找：找到内容对得上的，返回内容和它用的密钥。
-    /// 哪个名字读的时候出了“不存在”以外的错，返回那个错误：说明不了有没有。有的密钥打不开的，别的都看过、都
-    /// 没有才这么说。
-    pub(super) fn find_under_other_keys(
+    /// 从设备上读 `loc` 上用 `key` 的那一份，解开，不核对。密钥打不开、那个名字下又没有文件的，是“不存在”：
+    /// 有没有不用密钥也看得到（驱动没有只问有没有的操作，所以要整份读一遍）。
+    pub(super) fn read_copy(
         &self,
         object: ObjectId,
         loc: LocationId,
-        but: KeyId,
-        (size, checksum): (u64, u32),
+        key: KeyId,
+    ) -> Result<Vec<u8>, CopyError> {
+        let no_key = match self.copy_at(loc, key) {
+            Ok(c) => return c.get_from_device(object),
+            Err(e @ StorageError::NoKey(_)) => e,
+            Err(e) => return Err(e.into()),
+        };
+        let store = self.store(loc).ok_or(StorageError::Unavailable)?;
+        match store.get(key.stored_name(object)) {
+            Err(e @ StorageError::NotFound) => Err(e.into()),
+            _ => Err(no_key.into()),
+        }
+    }
+
+    /// `loc` 上可能有这个 object 的名字：这里用过的每把密钥的，新的在前，再是没有加密的。
+    fn possible_keys(&self, loc: LocationId) -> Result<Vec<KeyId>, DataError> {
+        self.meta.with(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT key_id FROM data_key WHERE location_id=?1 ORDER BY created_at DESC",
+            )?;
+            let rows = st.query_map([loc.0.as_slice()], |r| key_at(r, 0))?;
+            let mut keys: Vec<KeyId> = rows.collect::<Result<_, _>>()?;
+            keys.push(KeyId::PLAIN);
+            Ok(keys)
+        })
+    }
+
+    /// 在 `loc` 上按可能的名字（`but` 的除外）找这个 object，返回内容和它用的密钥。记录说的密钥不一定是
+    /// 文件用着的：元数据库和盘不是同一个时候的，副本在两者之间重写过。内容对得上就是它，用什么密钥、
+    /// 谁放的都一样；该用别的密钥的，之后重写。
+    ///
+    /// 没有找到、又有一个名字说不准（有文件，密钥打不开，或者读的时候出错）时，返回那个错误：说明不了没有。
+    pub(super) fn find_copy(
+        &self,
+        object: ObjectId,
+        loc: LocationId,
+        but: Option<KeyId>,
+        (size, checksum): (u64, Checksum),
     ) -> Result<Option<(Vec<u8>, KeyId)>, StorageError> {
         let keys = self
-            .other_keys(loc, but)
+            .possible_keys(loc)
             .map_err(|e| StorageError::Transient(e.to_string()))?;
-        let mut no_key = None;
-        for key in keys {
-            let copies = match self.copy_at(loc, key) {
-                Err(e @ StorageError::NoKey(_)) => {
-                    no_key = Some(e);
-                    continue;
-                }
-                c => c?,
-            };
-            match copies.get_from_device(object) {
+        let mut unsure = None;
+        for key in keys.into_iter().filter(|k| Some(*k) != but) {
+            match self.read_copy(object, loc, key) {
                 Ok(d) if is_intact(&d, size, checksum) => return Ok(Some((d, key))),
                 Ok(_) | Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => {}
+                Err(CopyError::Storage(e @ StorageError::NoKey(_))) => unsure = Some(e),
                 Err(CopyError::Storage(e)) => return Err(e),
             }
         }
-        no_key.map_or(Ok(None), Err)
-    }
-
-    /// 记着的那份坏了时，别的密钥的名字下有没有好的也看看：只在还没有查过 `loc` 的时候。
-    pub(super) fn look_beside_damaged(&self, loc: LocationId) -> bool {
-        let differ = self.meta.with(|c| crate::unchecked::may_differ(c, loc));
-        differ.unwrap_or(false)
+        unsure.map_or(Ok(None), Err)
     }
 
     /// 副本记录里这份副本用的密钥；没有记录时是 `None`。
@@ -176,14 +174,17 @@ impl DataLayer {
     }
 
     /// 这份副本其实是用 `now` 加密的（内容核对过）：把记录从 `was` 改过来。那个文件登记着待删除的，撤销
-    /// 登记；回收已经在删它、记录已经变了时不改，返回假。
+    /// 登记；回收已经在删它、记录已经变了时不改，返回假。原来记着的那个文件还在、但是坏了或者
+    /// 打不开的（`left`），登记成待删除：删之前回收再读一遍现在的这份。
     pub(super) fn correct_key(
         &self,
         object: ObjectId,
         loc: LocationId,
         was: KeyId,
         now: KeyId,
+        left: bool,
     ) -> Result<bool, DataError> {
+        let due = ts(self.clock.now().plus(self.options.gc_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
             let key = params![object.0.as_slice(), loc.0.as_slice(), now.0.as_slice()];
@@ -212,6 +213,9 @@ impl DataLayer {
                     "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     key,
                 )?;
+                if left {
+                    super::queue_delete(&tx, object, loc, was, due, None)?;
+                }
             }
             tx.commit()?;
             Ok(n > 0)

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::data::DataError;
-use crate::meta::{Meta, SCHEMA_VERSION};
+use crate::meta::Meta;
 use crate::storage::LocationId;
 
 /// 路径后面加上 `suffix`。
@@ -116,8 +116,9 @@ impl Drop for TempFile {
     }
 }
 
-/// 只读地打开用户给的一个数据库文件，不改动它，也不在它旁边留下文件。旁边没有 WAL 时说明没有别的
-/// 连接在用，当作不会变的文件打开（只读的盘上也行）；有 WAL 时照常只读打开，里面的改动也读得到；
+/// 只读地打开用户给的一个数据库文件，不改动它和它的 WAL。旁边没有 WAL 时说明没有别的连接在用，当作不会
+/// 变的文件打开（只读的盘上也行），旁边不留文件；有 WAL 时照常只读打开，里面的改动也读得到，SQLite 可能
+/// 在旁边留下一个 -shm；
 /// 有回滚日志时也照常打开，由 SQLite 说它没有写完。
 pub(crate) fn open_untouched(path: &Path) -> rusqlite::Result<Connection> {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -164,10 +165,6 @@ pub fn restore(source: &Path, target: &Path) -> Result<(), String> {
     let from = |e: DataError| at(source, e);
     let c = open_untouched(source).map_err(|e| at(source, e))?;
     Meta::check_connection(&c).map_err(from)?;
-    let version = version_of(&c).map_err(|e| at(source, e))?;
-    if version > SCHEMA_VERSION {
-        return Err(at(source, newer_schema(version)));
-    }
     let tmp = TempFile::beside(target, RECOVER);
     crate::meta::copy_database(&c, &tmp.0).map_err(|e| at(&tmp.0, e))?;
     drop(c);
@@ -252,7 +249,7 @@ impl RecoveryHold {
             let (at, ids) = (f.next()?.parse().ok()?, f.next()?);
             Some(HoldCheck {
                 at_ms: at,
-                started_ms: f.next().map_or(Some(at), |s| s.parse().ok())?,
+                started_ms: f.next()?.parse().ok()?,
                 missing: ids
                     .split(',')
                     .filter(|s| !s.is_empty())
@@ -399,7 +396,7 @@ pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
     Ok(h)
 }
 
-/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：升级到现在的结构，开始恢复保护，快照的
+/// 核对过的恢复用的临时文件，放到目标之前改成能用的样子：开始恢复保护，快照的
 /// 序号至少从 `seq` 往下排。
 pub(crate) fn prepare(
     tmp: &Path,
@@ -482,16 +479,6 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
         tx.commit()?;
         Ok(())
     })
-}
-
-pub(crate) fn version_of(c: &Connection) -> rusqlite::Result<i64> {
-    c.query_row("PRAGMA user_version", [], |r| r.get(0))
-}
-
-pub(crate) fn newer_schema(version: i64) -> String {
-    format!(
-        "它是更新的版本的程序创建的（结构版本 {version}，本程序支持到 {SCHEMA_VERSION}），请升级程序再恢复"
-    )
 }
 
 /// 把核对过的 `tmp` 放到 `target`（不覆盖），再像平常使用时那样打开，用同一个连接核对一遍：最后关掉的
@@ -668,7 +655,7 @@ mod tests {
         let db = dir.path().join(odd);
         {
             let m = Meta::open(&db).unwrap();
-            m.init_tile_size(16).unwrap();
+            m.init(16, 0).unwrap();
         }
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let c = open_untouched(&db).unwrap();

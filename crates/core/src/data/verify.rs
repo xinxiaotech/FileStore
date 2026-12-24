@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::params;
 
-use super::{BlobId, DataError, DataLayer};
+use super::{BlobId, Checksum, DataError, DataLayer};
 use crate::storage::{LocationId, ObjectId};
 
 /// 一份副本在一次核对里的状态。
@@ -89,9 +89,11 @@ pub struct VerifyProblem {
     /// 这个 object 另有一份这次核对通过的副本：数据还在，可以修复。
     pub has_good: bool,
     /// 没有通过的副本，但还有接入不上的副本，或者在暂停了自动修复的存储位置上丢失的副本，或者
-    /// 元数据库恢复之后还有存储位置没查到（副本可能搬到了那里）：
+    /// 元数据库恢复之后还有存储位置没查到（副本可能搬到了那里），或者缺密钥（`unopened`）：
     /// 可能还在，恢复之后再核对。两者都不是、并且核对已经完成时，这个 object 已经丢失。
     pub waiting: bool,
+    /// 在等的是打不开的密钥（见 [`super::CheckReport::unopened`]）：原因，说出要哪把主密钥。
+    pub unopened: Option<String>,
     /// 核对完已经隔离（修复了）。
     pub quarantined: bool,
     /// 所在的存储位置暂停了自动修复，没有隔离。
@@ -126,7 +128,7 @@ struct Target {
     object: ObjectId,
     location: LocationId,
     size: u64,
-    checksum: u32,
+    checksum: Checksum,
 }
 
 struct RunState {
@@ -143,6 +145,8 @@ struct RunState {
     held: BTreeSet<(ObjectId, LocationId)>,
     /// 核对完在别的存储位置上找回、记成副本的；它们的结论也在 `results` 里（无误）。
     refound: BTreeSet<(ObjectId, LocationId)>,
+    /// 没有好副本、又说不准的 object，和原因。
+    unopened: HashMap<ObjectId, String>,
 }
 
 /// 对一个 blob 的一次核对。
@@ -242,6 +246,7 @@ impl VerifyRun {
             Some(s) => {
                 st.quarantined = s.repaired.into_iter().collect();
                 st.held = s.held.into_iter().collect();
+                st.unopened = s.unopened.into_iter().collect();
                 st.phase = VerifyPhase::Done;
             }
             // 修复之前被取消（或者修复出错）：不修复，结果照样留着。
@@ -311,6 +316,7 @@ impl VerifyRuns {
                 quarantined: BTreeSet::new(),
                 held: BTreeSet::new(),
                 refound: BTreeSet::new(),
+                unopened: HashMap::new(),
             }),
         });
         runs.insert(blob, run.clone());
@@ -393,7 +399,7 @@ impl VerifyRuns {
                 quarantined: 0,
             });
         };
-        let (phase, done, results, undecodable, quarantined, held, refound) = {
+        let (phase, done, results, undecodable, quarantined, held, refound, unopened) = {
             let st = run.state.lock().unwrap();
             (
                 st.phase,
@@ -403,6 +409,7 @@ impl VerifyRuns {
                 st.quarantined.clone(),
                 st.held.clone(),
                 st.refound.clone(),
+                st.unopened.clone(),
             )
         };
         // 这次核对过的 object 只看核对过的副本：之后才有的（比如修复后补齐的）不算，免得
@@ -482,6 +489,7 @@ impl VerifyRuns {
                 let has_good = verdicts.contains(&ReplicaCheck::Ok);
                 let waiting = !has_good
                     && (somewhere_unseen
+                        || unopened.contains_key(&o.id)
                         || list.iter().zip(&verdicts).any(|(l, v)| {
                             *v == ReplicaCheck::Unreachable
                                 || (*v == ReplicaCheck::Missing && held.contains(&(o.id, *l)))
@@ -506,6 +514,7 @@ impl VerifyRuns {
                                 state: *state,
                                 has_good,
                                 waiting,
+                                unopened: unopened.get(&o.id).cloned(),
                                 quarantined: quarantined.contains(&(o.id, *loc)),
                                 held: held.contains(&(o.id, *loc)),
                             });

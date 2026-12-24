@@ -23,7 +23,7 @@ use rusqlite::params;
 
 use super::quarantine::QuarantineReason;
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, replica_locations, to16, ts};
+use super::{Checksum, DataError, DataLayer, replica_locations, to16, ts};
 use crate::storage::{LocationId, ObjectId};
 
 /// `repair_held` 里照常修复之后没能修复、用户已确认丢失的副本的标记（放在 reason 列）。
@@ -68,7 +68,7 @@ pub(super) struct Found {
     pub object: ObjectId,
     pub loc: LocationId,
     pub size: u64,
-    pub checksum: u32,
+    pub checksum: Checksum,
     /// 无误、丢失、损坏、接入不上之一。
     pub result: ReplicaCheck,
     /// 接入不上的：只是这一份读不出来，不是整个存储位置读不到。
@@ -82,6 +82,8 @@ pub(super) struct Found {
 pub(super) struct Settled {
     /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object。
     pub lost: Vec<ObjectId>,
+    /// 同上，但有一份坏了的副本旁边还有说不准的文件，见 [`super::CheckReport::unopened`]。
+    pub unopened: Vec<(ObjectId, String)>,
     /// 隔离的副本。
     pub repaired: Vec<(ObjectId, LocationId)>,
     /// 恢复成算数的份数。
@@ -246,6 +248,17 @@ impl DataLayer {
             .filter(|(_, (good, unknown))| *good == 0 && *unknown == 0)
             .map(|(o, _)| *o)
             .collect();
+        // 要判为丢失的才再问一遍：坏了的那份旁边，这个 object 别的文件是不是说不准。
+        for f in found {
+            if f.result == ReplicaCheck::Corrupt
+                && let Ok(at) = out.lost.binary_search(&f.object)
+                && let Some(key) = self.recorded_key(f.object, f.loc)?
+                && let Err(e) = self.find_copy(f.object, f.loc, Some(key), (f.size, f.checksum))
+            {
+                out.lost.remove(at);
+                out.unopened.push((f.object, e.to_string()));
+            }
+        }
         for f in found {
             if f.quarantined && f.result == ReplicaCheck::Ok && self.restore(f)? {
                 out.restored += 1;
@@ -331,7 +344,7 @@ impl DataLayer {
         object: ObjectId,
         bad: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> Result<Option<LocationId>, DataError> {
         let mut replicas = self.meta.with(|c| replica_locations(c, object))?;
         replicas.retain(|r| r.loc != bad);
@@ -463,7 +476,7 @@ impl DataLayer {
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ResumeReport, DataError> {
         let _one_at_a_time = self.repair_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let held: Vec<(ObjectId, u64, u32, u64)> = self.meta.with(|c| {
+        let held: Vec<(ObjectId, u64, Checksum, u64)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT h.object_id, o.stored_size, o.checksum, h.found_at
                  FROM repair_held h
@@ -476,14 +489,14 @@ impl DataLayer {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, Checksum>(2)?,
                     r.get::<_, i64>(3)?,
                 ))
             })?;
             let mut v = Vec::new();
             for row in rows {
                 let (o, size, sum, at) = row?;
-                v.push((ObjectId(to16(o)?), size as u64, sum as u32, at as u64));
+                v.push((ObjectId(to16(o)?), size as u64, sum, at as u64));
             }
             Ok(v)
         })?;

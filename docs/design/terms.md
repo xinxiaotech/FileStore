@@ -28,6 +28,7 @@
 | 解不开（的 object） | undecodable，列 `object.undecodable`（原因），模块 `data/undecodable`，字段 `undecodable_object_count`，文件状态的值 `undecodable` | 存下的字节和校验和对得上，却解不出内容；每份副本都一样，不算损坏、不隔离 |
 | 存下的大小 | `stored_size`，合计写作 `stored_bytes` | object（或文件的数据）压缩之后的字节数，一份副本占的空间；`size` 是压缩之前的 |
 | 副本 | `Replica` | 某个 object 在某个存储位置上的一份拷贝 |
+| 校验和（object 的） | `Checksum`，列 `object.checksum` | 存下的字节（压缩之后、加密之前）的 BLAKE3，32 字节；各份副本共用一个 |
 | 核对 | verify，字段 `verified_at` | 把一份副本整份读出，核对大小和校验和；结果是无误、有问题，或接入不上 |
 | 完整性检查 | check | 逐个核对一批副本（一个文件或全部）的任务，发现可修复的副本时自动修复 |
 | 隔离 | 副本状态 `quarantined`，字段 `quarantined_at`、`quarantined_count` | 修复时给损坏或丢失的副本的状态：不再算数、读取不用，记录和文件留着，用户确认后删除。上次检查的字段 `repaired` 是那次隔离的份数 |

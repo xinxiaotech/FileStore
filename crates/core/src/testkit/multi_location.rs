@@ -111,7 +111,7 @@ impl Multi {
         unit: u64,
     ) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(TILE_SIZE * unit).unwrap();
+        meta.init(TILE_SIZE * unit, 0).unwrap();
         let clock = ManualClock::new(Timestamp(1_000_000));
         let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
         let mut controls = Vec::new();
@@ -960,7 +960,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
     m.flush(id).unwrap();
     let (object, locs) = m.replicas().into_iter().next().unwrap();
     let locs: Vec<LocationId> = locs.into_iter().collect();
-    let (size, checksum): (i64, i64) = m
+    let (size, checksum): (i64, crate::data::Checksum) = m
         .meta
         .with(|c| {
             Ok(c.query_row(
@@ -984,7 +984,7 @@ fn a_failed_copy_onto_a_location_that_already_records_the_replica_leaves_nothing
     let _ = m.layer.copy_replica(
         object,
         size as u64,
-        checksum as u32,
+        checksum,
         &sources,
         crate::data::Written::durable(locs[1]),
     );

@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::confirm::{Confirmed, Confirming, still_sure};
 use super::writes::Written;
-use super::{BlobId, DataError, DataLayer, SliceRow, replicas_of, to16, ts};
+use super::{BlobId, Checksum, DataError, DataLayer, SliceRow, replicas_of, to16, ts};
 use crate::placement::{DesiredState, LocationInfo, Policy, plan_avoiding};
 use crate::storage::{LocationId, ObjectId};
 
@@ -34,7 +34,7 @@ pub(crate) fn cache_only(policy: &Policy) -> Option<(Policy, std::time::Duration
 pub(crate) struct ObjectInfo {
     pub blob: BlobId,
     pub stored_size: u64,
-    pub checksum: u32,
+    pub checksum: Checksum,
 }
 
 /// 一次淘汰的统计。
@@ -96,7 +96,7 @@ pub fn eviction_margin(reserve: u64) -> u64 {
 impl DataLayer {
     /// 某个 object 所属的 blob 和校验信息；没有被引用则 `None`。
     pub(crate) fn object_info(&self, object: ObjectId) -> Result<Option<ObjectInfo>, DataError> {
-        let row: Option<(Vec<u8>, i64, i64)> = self.meta.with(|c| {
+        let row: Option<(Vec<u8>, i64, Checksum)> = self.meta.with(|c| {
             Ok(c.prepare_cached(
                 "SELECT s.blob_id, o.stored_size, o.checksum FROM object o
                  JOIN slice s ON s.object_id = o.object_id WHERE o.object_id=?1 LIMIT 1",
@@ -110,7 +110,7 @@ impl DataLayer {
             Ok(ObjectInfo {
                 blob: BlobId(to16(b)?),
                 stored_size: size as u64,
-                checksum: sum as u32,
+                checksum: sum,
             })
         })
         .transpose()

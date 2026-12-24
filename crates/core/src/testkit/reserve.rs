@@ -363,7 +363,7 @@ fn the_space_reported_to_df_counts_what_can_take_data_less_the_reserve_and_each_
         ("d", Box::new(|_| {}), stat(2000, 900, Some(8)), 0),
     ];
     let meta = std::sync::Arc::new(crate::meta::Meta::open_memory().unwrap());
-    meta.init_tile_size(16).unwrap();
+    meta.init(16, 0).unwrap();
     let mut stores: Vec<(
         crate::storage::LocationId,
         std::sync::Arc<dyn crate::storage::ObjectStore>,

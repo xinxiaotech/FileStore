@@ -947,7 +947,7 @@ mod tests {
 
     fn setup(n: usize, copies: usize) -> Rig {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(16).unwrap();
+        meta.init(16, 0).unwrap();
         let opts = ManagedOptions {
             fail_threshold: 1,
             ..Default::default()

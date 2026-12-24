@@ -19,7 +19,7 @@ fn main() {
         .unwrap_or(300);
     std::fs::create_dir_all(root.join("disk")).unwrap();
     let meta = Arc::new(Meta::open(&root.join("m.db")).unwrap());
-    meta.init_tile_size(32 << 20).unwrap();
+    meta.init(32 << 20, 0).unwrap();
     let path = root.join("disk");
     locations::add(
         &meta,

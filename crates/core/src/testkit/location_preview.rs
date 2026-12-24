@@ -98,7 +98,7 @@ fn layer_of(
     let new = !path.exists();
     let meta = Arc::new(Meta::open(&path).unwrap());
     if new {
-        meta.init_tile_size(1 << 20).unwrap();
+        meta.init(1 << 20, 0).unwrap();
         crate::naming::init_root(&meta, 0, 0, Timestamp(1)).unwrap();
         super::record_locations(&meta, infos.iter().map(|l| (l.id, l.name.as_str())));
     }
@@ -368,7 +368,7 @@ fn remembering_equal_objects_changes_nothing() {
                     of.set(crate::data::BlobId(blob), policies[1].clone());
                 }
                 c.execute(
-                    "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, 0, 'none', ?2)",
+                    "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, zeroblob(32), 'none', ?2)",
                     params![object, *size as i64],
                 )?;
                 c.execute(
@@ -437,7 +437,7 @@ fn remembering_equal_objects_changes_nothing() {
     ];
     run((
         vec![(0, 40, 1, false), (0, 105, 4, false), (2, 96, 4, false)],
-        [two.clone(), two],
+        [two.clone(), two.clone()],
         objects.map(|(size, at)| (size, false, one(at))).to_vec(),
         LocationChange::Drain { fallback: true },
         false,
@@ -451,9 +451,28 @@ fn remembering_equal_objects_changes_nothing() {
     ];
     run((
         vec![(0, 40, 0, true), (0, 40, 4, false), (0, 40, 2, false)],
-        [all.clone(), all],
+        [all.clone(), all.clone()],
         objects.map(|(size, at)| (size, false, one(at))).to_vec(),
         LocationChange::Remove,
+        false,
+    ))
+    .unwrap();
+    // 缺的那份只有一处可放、也放得下：放到第 7 个时先后变了，多余的那份换了一处。
+    let mut by_disk = two.clone();
+    by_disk.min_copies.copies = 2;
+    by_disk.min_copies.count_by = Some("disk".into());
+    run((
+        vec![
+            (1, 31, 4, false),
+            (2, 10, 2, false),
+            (1, 10, 4, false),
+            (2, 10, 4, false),
+        ],
+        [by_disk, all.clone()],
+        [3, 1, 5, 8, 3, 2, 1]
+            .map(|size| (size, false, vec![7, 0, 0, 3, 0, 0, 0]))
+            .to_vec(),
+        LocationChange::Enable,
         false,
     ))
     .unwrap();
@@ -548,7 +567,7 @@ fn rounds_of_eviction_with_a_long_backlog_are_cheap() {
                          VALUES(?1, 0, 0, 0, 0, 0, 0, 0, 1, ?2)",
                     )?
                     .execute(params![n + 100, blob])?;
-                    tx.prepare_cached("INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, 1000, 1000, 0, 'none', 1000)")?
+                    tx.prepare_cached("INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, 1000, 1000, zeroblob(32), 'none', 1000)")?
                         .execute(params![object])?;
                     tx.prepare_cached("INSERT INTO slice VALUES(?1, 0, 0, 1000, ?2, 0, ?3)")?
                         .execute(params![blob, object, n])?;
@@ -640,7 +659,7 @@ fn measure(n: usize, equal: bool) {
         for o in 0..OBJECTS {
             let (object, blob) = (id(2, o), id(1, o % FILES));
             tx.prepare_cached(
-                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, 0, 'none', ?2)",
+                "INSERT INTO object(object_id, size, stored_size, checksum, codec, live_bytes) VALUES(?1, ?2, ?2, zeroblob(32), 'none', ?2)",
             )?
             .execute(params![object, 1000 + o % 977])?;
             tx.prepare_cached("INSERT INTO slice VALUES(?1, 0, 0, 1000, ?2, 0, ?3)")?

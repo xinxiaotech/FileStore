@@ -9,7 +9,7 @@ use super::copies::CopyError;
 use super::repair::{Found, Scope};
 use super::undecodable::{Decoded, Undecodable};
 use super::verify::ReplicaCheck;
-use super::{DataError, DataLayer, is_intact, to16, ts};
+use super::{Checksum, DataError, DataLayer, is_intact, to16, ts};
 use crate::keys::KeyId;
 use crate::placement::ObservedState;
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -19,7 +19,7 @@ use rusqlite::params;
 const FLUSH_EVERY: usize = 16;
 
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
-type Row = (ObjectId, LocationId, u64, u32, bool);
+type Row = (ObjectId, LocationId, u64, Checksum, bool);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckReport {
@@ -53,6 +53,9 @@ pub struct CheckReport {
     pub unsearched: BTreeSet<LocationId>,
     /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
     pub unsure: Vec<ObjectId>,
+    /// 没有好副本，但有一份坏了的副本旁边还有这个 object 的别的文件说不准好不好（多半是打不开它的密钥）的
+    /// object，和原因：不判为丢失。
+    pub unopened: Vec<(ObjectId, String)>,
     /// 恢复保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
     pub hold: Option<HoldOutcome>,
     /// 恢复保护期间的整体检查：恢复之后已经核对通过、这次没有重读的份数，也算在 `checked` 和 `good`
@@ -120,11 +123,10 @@ pub struct LastCheck {
 }
 
 impl LastCheck {
-    /// 第三项是以前“这次检查要求了修复”的标记，现在检查总是修复，写 1、读时不看。
     pub(super) fn encode(&self) -> String {
         let at: Vec<String> = self.unreachable_at.iter().map(|l| l.to_string()).collect();
         format!(
-            "1 {} 1 {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             self.at_ms,
             self.good,
             self.corrupt,
@@ -136,22 +138,22 @@ impl LastCheck {
         )
     }
 
-    /// 认不出的写法（以后的版本写的）当作没有记录。
+    /// 认不出的写法当作没有记录。
     fn decode(line: &str) -> Option<LastCheck> {
         let f: Vec<&str> = line.split(' ').collect();
-        if f.len() != 10 || f[0] != "1" {
+        if f.len() != 8 {
             return None;
         }
         let n = |i: usize| f[i].parse::<usize>().ok();
         Some(LastCheck {
-            at_ms: f[1].parse().ok()?,
-            good: n(3)?,
-            corrupt: n(4)?,
-            missing: n(5)?,
-            unreachable: n(6)?,
-            lost: n(7)?,
-            repaired: n(8)?,
-            unreachable_at: f[9]
+            at_ms: f[0].parse().ok()?,
+            good: n(1)?,
+            corrupt: n(2)?,
+            missing: n(3)?,
+            unreachable: n(4)?,
+            lost: n(5)?,
+            repaired: n(6)?,
+            unreachable_at: f[7]
                 .split(',')
                 .filter(|s| !s.is_empty())
                 .map(|s| crate::util::parse_hex16(s).map(LocationId))
@@ -169,7 +171,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> ReplicaCheck {
         self.try_replica(object, loc, size, checksum).0
     }
@@ -181,7 +183,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> (ReplicaCheck, bool) {
         self.read_replica(object, loc, size, checksum, &mut |_| {})
     }
@@ -193,7 +195,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
         decoded: &mut Decoded,
     ) -> ReplicaCheck {
         let mut decode = |stored| decoded.check(self, object, stored);
@@ -206,7 +208,7 @@ impl DataLayer {
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
         intact: &mut dyn FnMut(Vec<u8>),
     ) -> (ReplicaCheck, bool) {
         if self.store(loc).is_none() {
@@ -239,14 +241,14 @@ impl DataLayer {
         (result, its_own)
     }
 
-    /// 从设备上读出记录说的那一份，大小和校验和对的才返回。那个名字下没有时（还没有查过这个存储位置的话，坏了时也）用别的密钥的
-    /// 名字找，找到了就把记录改对。
+    /// 从设备上读出记录说的那一份，大小和校验和对的才返回。没有，或者坏了时，用这里别的密钥的名字找，找到
+    /// 了就把记录改对。
     fn read_from_device(
         &self,
         object: ObjectId,
         loc: LocationId,
         size: u64,
-        checksum: u32,
+        checksum: Checksum,
     ) -> Result<Vec<u8>, CopyError> {
         let db = |e: DataError| CopyError::Storage(StorageError::ProcessLimit(e.to_string()));
         let mut last = None;
@@ -260,23 +262,31 @@ impl DataLayer {
                 break;
             }
             last = Some(key);
-            let key = key.unwrap_or(KeyId::PLAIN);
-            let copies = self.copy_at(loc, key).map_err(CopyError::from);
-            otherwise = match copies.and_then(|c| c.get_from_device(object)) {
+            otherwise = match self.read_copy(object, loc, key.unwrap_or(KeyId::PLAIN)) {
                 Ok(d) if is_intact(&d, size, checksum) => return Ok(d),
                 Ok(_) => Err(CopyError::Damaged),
                 Err(e) => Err(e),
             };
             match &otherwise {
-                // 记着的那把打不开：也许其实用着别的。都不是时，不知道有没有，不是不在了。
-                Err(CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_))) => {}
-                Err(CopyError::Damaged) if self.look_beside_damaged(loc) => {}
+                // 记着的那把打不开：也许别的名字下有好的。都没有时，说不准它好不好。
+                Err(
+                    CopyError::Damaged
+                    | CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_)),
+                ) => {}
                 _ => return otherwise,
             }
         }
         let was = last.flatten().unwrap_or(KeyId::PLAIN);
-        match self.find_under_other_keys(object, loc, was, (size, checksum))? {
-            Some((data, now)) if self.correct_key(object, loc, was, now).map_err(db)? => Ok(data),
+        let damaged = matches!(otherwise, Err(CopyError::Damaged));
+        let left = damaged || matches!(otherwise, Err(CopyError::Storage(StorageError::NoKey(_))));
+        match self.find_copy(object, loc, Some(was), (size, checksum)) {
+            Ok(Some((data, now)))
+                if self.correct_key(object, loc, was, now, left).map_err(db)? =>
+            {
+                Ok(data)
+            }
+            // 记着的那份坏了就是坏了，不管别的名字下说不说得准：不能再靠它，别处有好的就修复。
+            Err(e) if !damaged => Err(e.into()),
             _ => otherwise,
         }
     }
@@ -468,16 +478,13 @@ impl DataLayer {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
                         r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
+                        r.get::<_, Checksum>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                     ))
                 })?;
                 for row in found {
                     let (o, size, sum, at) = row?;
-                    rows.push((
-                        at,
-                        (ObjectId(to16(o)?), loc, size as u64, sum as u32, false),
-                    ));
+                    rows.push((at, (ObjectId(to16(o)?), loc, size as u64, sum, false)));
                 }
                 Ok(())
             })?;
@@ -592,7 +599,7 @@ impl DataLayer {
         const SELECT: &str = "SELECT r.object_id, r.location_id, o.stored_size, o.checksum,
                                      r.quarantined_at IS NOT NULL
                               FROM replica r JOIN object o ON o.object_id = r.object_id";
-        type Raw = (Vec<u8>, Vec<u8>, i64, i64, bool);
+        type Raw = (Vec<u8>, Vec<u8>, i64, Checksum, bool);
         let raw = |r: &rusqlite::Row| -> rusqlite::Result<Raw> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         };
@@ -623,7 +630,7 @@ impl DataLayer {
                     ObjectId(to16(o)?),
                     LocationId(to16(l)?),
                     size as u64,
-                    sum as u32,
+                    sum,
                     quarantined,
                 ));
             }
@@ -751,6 +758,7 @@ impl DataLayer {
         };
         count(&mut report, &settled.found);
         report.lost = settled.lost;
+        report.unopened = settled.unopened;
         report.repaired = settled.repaired.len();
         report.restored = settled.restored;
         report.held = settled.held.len();

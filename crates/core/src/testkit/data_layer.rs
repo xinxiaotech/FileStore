@@ -119,7 +119,7 @@ impl Env {
 
     fn build(threshold: usize, unit: u64) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
-        meta.init_tile_size(TILE_SIZE * unit).unwrap();
+        meta.init(TILE_SIZE * unit, 0).unwrap();
         super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
         let (store, control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
@@ -992,7 +992,7 @@ mod tests {
         let open = |first: bool| {
             let meta = Arc::new(Meta::open(&db).unwrap());
             if first {
-                meta.init_tile_size(TILE_SIZE).unwrap();
+                meta.init(TILE_SIZE, 0).unwrap();
                 crate::testkit::record_locations(&meta, [(LocationId([1; 16]), "l")]);
             }
             let store = LocalDirDriver.open(&config).unwrap();

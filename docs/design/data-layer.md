@@ -41,7 +41,7 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 - `object_id` 是 128 位随机数，是 `object` 的主键。`Put` 只创建不覆盖：id 已存在时存储层或数据库报错，数据层换新 id 重试。完整性靠 `checksum` 列校验。
 - `size` 是 object 解压后的大小，`stored_size` 是存下的大小；没有压缩的两者相等。占的空间、要读写的量、放不放得下都按 `stored_size` 算，文件的大小、tile、slice、`max_object_size`、`live_bytes` 都按解压后的算。
 - `codec` 是存下的字节怎么编码：`none` 是原样，`zstd` 是压缩过的，见“压缩”。
-- `object_offset` 是 object 解压后的偏移；`checksum` 对压缩之后、加密之前的字节计算，所以各份副本共用一个；加密的副本先解密再核对。
+- `object_offset` 是 object 解压后的偏移；`checksum` 是压缩之后、加密之前的字节的 BLAKE3（32 字节），所以各份副本共用一个；加密的副本先解密再核对。
 - `last_write` 用于判断 tile 是否闲置（整理）。
 - `live_bytes` 是该 object 中仍被 slice 引用的字节数，用来计算垃圾比。
 - 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slice` 的 `object_id` 索引反查，`object` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
@@ -190,7 +190,7 @@ repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本
 - `live_bytes` 是该 object 里仍然可见（没有被后来的 slice 遮蔽、没有被截掉）的字节数，每次刷出和截断之后按受影响的 tile 重新计算。
 - 整理以 tile 为单位，触发条件是 slice 数或被遮蔽字节的占比达到阈值；每次刷出之后立刻对受影响的 tile 检查一次，整理失败不影响这次刷出。
 - 整理保留空洞：可见数据合并成连续的段，空洞不会被写成零；整理之后如果不会更好（没有被遮蔽的字节，object 数也不会更少）就不做；整理不更新 tile 的最后写入时间。
-- object 校验和用 CRC32，读取时校验大小和校验和。
+- object 的校验和用 BLAKE3（32 字节），读取时校验大小和校验和。
 
 ## 风险与限制
 

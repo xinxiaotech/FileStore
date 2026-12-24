@@ -37,8 +37,8 @@ pub(crate) struct KeyFile {
     pub master: KeyId,
     /// 现在写入用的数据密钥；全 0 是不加密。
     pub write_key: KeyId,
-    /// 上面的副本都换成写入用的那把了。写进来是为了让序号变一次：盘换成换完之前的拷贝时看得出来，那时没有
-    /// 加密的好副本才认。
+    /// 上面的副本都换成写入用的那把了。写进来是为了让序号变一次：盘换成换完之前的拷贝时看得出来，接上就把它
+    /// 整个检查一遍，在那之前不删、不重写。
     pub settled: bool,
     pub data_keys: Vec<LockedKey>,
     pub old_masters: Vec<LockedKey>,
@@ -69,7 +69,7 @@ fn keys_from(v: &Value) -> Option<Vec<LockedKey>> {
                 created_at_ms: k["created_at_ms"].as_u64()?,
                 locked_by: KeyId::parse(k["locked_by"].as_str()?)?,
                 sealed: unhex(k["locked"].as_str()?)?,
-                leaked: k["leaked"].as_bool().unwrap_or(false),
+                leaked: k["leaked"].as_bool()?,
             })
         })
         .collect()
@@ -140,7 +140,7 @@ impl KeyFile {
                 seq: v["seq"].as_u64()?,
                 master: KeyId::parse(v["master_key"].as_str()?)?,
                 write_key: KeyId::parse(v["write_key"].as_str()?)?,
-                settled: v["settled"].as_bool().unwrap_or(false),
+                settled: v["settled"].as_bool()?,
                 data_keys: keys_from(&v["data_keys"])?,
                 old_masters: keys_from(&v["old_master_keys"])?,
             })

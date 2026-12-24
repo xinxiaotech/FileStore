@@ -28,6 +28,8 @@ const vUndecodable: VerifyFixture = {
     return i === 0 ? { ...t, objects: t.objects.map((o, n) => (n === 0 ? { ...o, codec: 'zstd', undecodable: why } : o)) } : t
   },
 }
+const noMaster = '里面的内容是加密的，这台机器上没有它的主密钥（编号 3f9a1c27）：先导入主密钥的备份（key import，或者网页的“加密”页），再上线'
+const vUnopened: VerifyFixture = { ...vProblems, run: { ...vProblems.run, problems: vProblems.run.problems.map((p) => (p.quarantined ? p : { ...p, waiting: true, unopened: noMaster })) } }
 const vProblemsPaused = verifyOf(pano, { phase: 'done', allOnline: true, faults: panoFaults, paused: true })
 
 /** 文件详情页加核对：格子可以按“能不能读”或“核对状态”着色，左边是核对的控制和结果。 */
@@ -66,6 +68,7 @@ export default {
     { id: 'fv-unreachable', title: '核对完成，一部分接入不上', desc: '能核对的都无误，离线的外置盘上的副本没有核对。', el: <FileVerifyStory blob={pano} v={vUnreachable} firstTile={1} /> },
     { id: 'fv-problems', title: '核对完成，发现问题', desc: '核对完自动修复：另有完好副本的，有问题的副本被隔离，格子变成空心框（等待补齐）；第一个 tile 只有能修的问题，是空心框。没有另一份完好副本的 object 只能报告，数据要从备份找回；第二个 tile 里有一个这样的 object，保持红色。', el: <FileVerifyStory blob={pano} v={vProblems} /> },
     { id: 'fv-undecodable', title: '核对完成，有内容解不开', desc: '副本都是完好的，但其中一个 object 解不开：单独说明，不算副本损坏、不隔离，所在的格子标成有问题。', el: <FileVerifyStory blob={pano} v={vUndecodable} firstTile={0} /> },
+    { id: 'fv-unopened', title: '核对完成，缺主密钥', desc: '没有好副本，但坏了的那份旁边还有一个打不开的文件，可能是好的：不说丢失，说出要哪把主密钥。', el: <FileVerifyStory blob={pano} v={vUnopened} firstTile={1} /> },
     { id: 'fv-problems-paused', title: '核对完成，有存储位置暂停了自动修复', desc: '和上一个是同样的问题，但丢失的副本所在的存储位置一次丢失了大量副本，暂停了自动修复：丢失的那份不隔离，格子保持红色，标“暂停了自动修复，没有隔离”，并说明到任务页处理；损坏的照常隔离。两份都有问题的 object 里丢失的那份不下结论，算“暂时无法修复”，不报告丢失。', el: <FileVerifyStory blob={pano} v={vProblemsPaused} /> },
   ],
 } satisfies StoryGroup

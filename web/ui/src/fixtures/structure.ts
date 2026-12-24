@@ -59,7 +59,7 @@ function buildTile(spec: Spec, index: number): TileDetail {
       size: len,
       storedSize: spec.ratio ? Math.round(len * spec.ratio) : len,
       codec: spec.ratio ? 'zstd' : 'none',
-      checksumAlgo: 'CRC32',
+      checksumAlgo: 'BLAKE3',
       liveBytes: len,
       replicas: down
         ? [{ location: WD, status: 'offline', verifiedAt: verifiedAt(id, 2) }]

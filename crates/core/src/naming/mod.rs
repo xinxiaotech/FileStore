@@ -9,7 +9,6 @@ mod ops;
 pub mod path;
 mod policy;
 mod position;
-pub(crate) use position::place_all;
 mod rules;
 pub(crate) use rules::dir_path;
 mod tags;
