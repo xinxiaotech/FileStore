@@ -1,7 +1,7 @@
 //! 回收：删掉到期的、不再用的文件。
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rusqlite::{OptionalExtension, params};
 
@@ -136,8 +136,9 @@ impl DataLayer {
             let at_once = !store.merges();
             deleted.push(Deleted {
                 file: (oid, loc, data_key),
-                by: store,
+                by: Arc::downgrade(&store),
             });
+            drop(store);
             // 删掉就算数的一个一个地去掉记录；要攒着落盘的攒一批。
             if at_once || deleted.len() >= TOGETHER {
                 report.removed += self.forget_deleted(&mut deleted)?;
@@ -150,14 +151,15 @@ impl DataLayer {
     /// 去掉删好了的待删除记录，返回几条。先要驱动保证它们不会又出现：进程这时被强行结束的话，没有记在盘上
     /// 的删除不算数，那时记录还在，下次再删。做不到的留着记录。
     ///
-    /// 问的是删它们的那个实例，不是现在用的：中间重新接入过的话，新的实例不知道旧的有哪些没有落盘。
+    /// 问的是删它们的那个实例，不是现在用的：中间重新接入过的话，新的实例不知道旧的有哪些没有落盘。它已经
+    /// 放开了（下线、移除）的问不到，也留着记录。
     fn forget_deleted(&self, deleted: &mut Vec<Deleted>) -> Result<usize, DataError> {
-        let mut settled: Vec<(Arc<dyn ObjectStore>, bool)> = Vec::new();
+        let mut settled: Vec<(Weak<dyn ObjectStore>, bool)> = Vec::new();
         deleted.retain(|d| {
-            if let Some((_, ok)) = settled.iter().find(|(s, _)| Arc::ptr_eq(s, &d.by)) {
+            if let Some((_, ok)) = settled.iter().find(|(s, _)| Weak::ptr_eq(s, &d.by)) {
                 return *ok;
             }
-            let ok = d.by.settle_deletes().is_ok();
+            let ok = d.by.upgrade().is_some_and(|s| s.settle_deletes().is_ok());
             settled.push((d.by.clone(), ok));
             ok
         });
@@ -183,10 +185,10 @@ impl DataLayer {
     }
 }
 
-/// 删掉了的一个文件，和删它的那个实例。
+/// 删掉了的一个文件，和删它的那个实例。只认得出它，不拿着它：回收可能暂停很久，这期间下线要马上放开那块盘。
 struct Deleted {
     file: (ObjectId, LocationId, KeyId),
-    by: Arc<dyn ObjectStore>,
+    by: Weak<dyn ObjectStore>,
 }
 
 /// 要攒着落盘的删除，攒这么多个去掉一次记录。

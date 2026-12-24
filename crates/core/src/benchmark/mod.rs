@@ -19,7 +19,7 @@ use crate::locations::{self, ControlError, LiveLocations};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, Locations, ObservedState};
 use crate::reserve::size_text;
-use crate::storage::managed::ManagedStore;
+use crate::storage::managed::{ManagedStore, WeakManaged};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::tasks::{Kind, Report, Submitted, Tasks};
 
@@ -336,9 +336,13 @@ struct LocationTarget<'a> {
     layer: &'a DataLayer,
     live: &'a LiveLocations,
     id: LocationId,
-    store: Arc<ManagedStore>,
+    /// 只认得出这几个实例，不拿着：测速可能暂停很久，这期间下线、移除要马上放开那块盘。
+    store: WeakManaged,
+    /// 一个 object 最小、最大多少；是不是在网络上。
+    sizes: (u64, u64),
+    network: bool,
     /// 这个存储位置和同一个底层文件系统上别的存储位置：数它们做完的调用，看有没有别的读写。
-    watch: Vec<Arc<ManagedStore>>,
+    watch: Vec<WeakManaged>,
     before: u64,
     mine: u64,
     disturbed: bool,
@@ -361,12 +365,16 @@ impl LocationTarget<'_> {
         self.disturbed |= seen;
         seen
     }
+
+    /// 开始时的那个实例；期间放开了、重新接入过的不再测。
+    fn store(&self) -> Result<ManagedStore, Stop> {
+        (self.store.upgrade()).ok_or_else(|| Stop::Because("它下线过，或者重新接入了".into()))
+    }
 }
 
 impl Target for LocationTarget<'_> {
     fn sizes(&self) -> (u64, u64) {
-        let l = self.store.limits();
-        (l.min, (8 * MIB).min(l.max))
+        self.sizes
     }
 
     fn begin(&mut self, n: usize) -> Result<(), Stop> {
@@ -404,35 +412,37 @@ impl Target for LocationTarget<'_> {
     fn write(&mut self, i: usize, data: &[u8]) -> Result<(), Stop> {
         self.tried[i] = true;
         self.mine += 1;
-        Ok(self.store.put(self.ids[i], data)?)
+        Ok(self.store()?.put(self.ids[i], data)?)
     }
 
     fn drop_cache(&mut self, i: usize) -> bool {
-        self.store.drop_cache(self.ids[i]) || self.store.network()
+        (self.store()).is_ok_and(|s| s.drop_cache(self.ids[i])) || self.network
     }
 
     fn read(&mut self, i: usize) -> Result<Vec<u8>, Stop> {
         self.mine += 1;
-        Ok(self.store.get(self.ids[i])?)
+        Ok(self.store()?.get(self.ids[i])?)
     }
 
     fn end(&mut self) {
         let (mut gone, mut left) = (Vec::new(), Vec::new());
+        let store = self.store().ok();
         for (id, tried) in std::mem::take(&mut self.ids).into_iter().zip(&self.tried) {
             if !tried {
                 gone.push(id);
                 continue;
             }
             // 已经有删不掉的，别的多半也一样，不再一个个去试。
-            let deleted = left.is_empty() && {
-                self.mine += 1;
-                matches!(self.store.delete(id), Ok(()) | Err(StorageError::NotFound))
-            };
+            let deleted = left.is_empty()
+                && store.as_ref().is_some_and(|s| {
+                    self.mine += 1;
+                    matches!(s.delete(id), Ok(()) | Err(StorageError::NotFound))
+                });
             if deleted { &mut gone } else { &mut left }.push(id);
         }
         // 删除还没有都落盘的，登记留着：进程这时被强行结束的话它们会又出现。
         self.mine += 1;
-        if self.store.settle_deletes().is_err() {
+        if !store.is_some_and(|s| s.settle_deletes().is_ok()) {
             left.append(&mut gone);
         }
         // 没记成的，租约到期后由回收删掉。
@@ -506,6 +516,7 @@ pub fn test_location(
             Arc::ptr_eq(m, &store)
                 || (filesystem.is_some() && m.recorded_stat().filesystem == filesystem)
         })
+        .map(|m| m.downgrade())
         .collect();
     let limits = opts.limits.clone().unwrap_or_else(|| limits_of(&store));
     let before = watch.iter().map(|m| m.calls_done()).sum();
@@ -513,7 +524,12 @@ pub fn test_location(
         layer,
         live,
         id,
-        store,
+        sizes: {
+            let l = store.limits();
+            (l.min, (8 * MIB).min(l.max))
+        },
+        network: store.network(),
+        store: store.downgrade(),
         watch,
         before,
         mine: 0,
@@ -524,6 +540,7 @@ pub fn test_location(
         renewed: Duration::ZERO,
         now: opts.now.clone(),
     };
+    drop(store);
     let m = measure(&mut target, &limits, &opts.now, progress);
     target.others();
     let stopped = match &m.stopped {
