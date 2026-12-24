@@ -7,5 +7,5 @@ license.workspace = true
 
 [dependencies]
 filestore-core = { path = "../core" }
-fuser = { version = "*", default-features = false }
+fuser = { version = "0.19", default-features = false }
 libc = "0.2"
