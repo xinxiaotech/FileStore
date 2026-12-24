@@ -16,6 +16,7 @@
   - [concurrency.md](concurrency.md) — 并发：blob 锁与缓冲、读的一致性
 - 存储层
   - [storage-layer.md](storage-layer.md) — 驱动接口、错误分类、持久性约定、存储管理器、本地目录驱动
+  - [segment-files.md](segment-files.md) — 段文件驱动：把 object 都存进少数几个大文件，格式、断电、合并、空间怎么显示
   - [external-drivers.md](external-drivers.md) — 外部驱动：说明文件、启用、进程、协议、测试命令、rclone 驱动
 - 检查工具
   - [integrity.md](integrity.md) — 数据完整性：校验和、读路径上的校验、检查与修复、局限
