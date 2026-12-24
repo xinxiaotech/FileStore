@@ -61,6 +61,8 @@ struct State {
     reads: Option<Vec<(ObjectId, Option<u32>)>>,
     /// 还在系统缓存里的内容：平常的读得到它，从设备上读时丢掉。
     cached: HashMap<ObjectId, Vec<u8>>,
+    /// 测试说的各个 object 在盘上哪里（见 [`ObjectStore::position`]）。
+    positions: HashMap<ObjectId, u64>,
     /// 读不出来的 object（盘上那一块坏了），别的照常。
     unreadable: HashMap<ObjectId, StorageError>,
     /// 被停住的调用：进来之后等到放行才继续。
@@ -119,6 +121,11 @@ impl Control {
     /// 之后算在网络上（见 [`ObjectStore::network`]）。
     pub fn set_network(&self, network: bool) {
         self.disk.lock().network = network;
+    }
+
+    /// 之后说这个 object 在盘上的 `at`（见 [`ObjectStore::position`]）；没有说过的说不出。
+    pub fn set_position(&self, id: ObjectId, at: u64) {
+        self.disk.lock().positions.insert(id, at);
     }
 
     /// 给每次调用增加固定延迟。
@@ -466,6 +473,10 @@ impl ObjectStore for MemoryStore {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn position(&self, id: ObjectId) -> Option<u64> {
+        self.disk.lock().positions.get(&id).copied()
     }
 
     fn network(&self) -> bool {

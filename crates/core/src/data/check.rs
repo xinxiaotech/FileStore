@@ -19,6 +19,10 @@ use rusqlite::params;
 /// 检查每读这么多份副本写回一次核对时间。
 const FLUSH_EVERY: usize = 16;
 
+/// 检查一次把这么多份副本按盘上的位置排好再读。问位置不读内容，但也要访问盘：太多了，两次能取消之间
+/// 隔得久；ext4 上 1024 份也只再少挪一点（量过）。
+pub(crate) const BY_POSITION: usize = 256;
+
 /// 副本表的一行：object、存储位置、大小、校验和、是不是被隔离的。
 type Row = (ObjectId, LocationId, u64, Checksum, bool);
 
@@ -692,17 +696,25 @@ impl DataLayer {
     }
 
     /// 读出这些副本，结论记进 `found`；每读一份之前调用 `progress(done + 已读, total)`。
-    /// 返回假表示被取消了。每读 [`FLUSH_EVERY`] 份写回一次核对时间：读到一半进程没了，下次不用全部重来。
+    /// 返回假表示被取消了。大致按 `rows` 的先后，每 [`BY_POSITION`] 份之内按盘上的先后。每读 [`FLUSH_EVERY`] 份写回一次核对时间：读到一半进程没了，下次不用全部重来。
     fn read_rows(
         &self,
-        rows: Vec<Row>,
+        mut rows: Vec<Row>,
         found: &mut Vec<Found>,
         decoded: &mut Decoded,
         done: usize,
         total: usize,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> bool {
-        for (i, (object, loc, size, checksum, quarantined)) in rows.into_iter().enumerate() {
+        for i in 0..rows.len() {
+            if i % BY_POSITION == 0 {
+                let end = rows.len().min(i + BY_POSITION);
+                // 说不出位置的排在最后，仍按原来的先后。
+                rows[i..end].sort_by_cached_key(|&(object, loc, ..)| {
+                    (loc, self.position_of(object, loc).unwrap_or(u64::MAX))
+                });
+            }
+            let (object, loc, size, checksum, quarantined) = rows[i];
             if i > 0 && i % FLUSH_EVERY == 0 {
                 self.flush_verified();
             }

@@ -104,6 +104,51 @@ mod sys {
         cfg!(target_os = "linux") && std::fs::File::open(path).map(|f| skip_cache(&f)).is_ok()
     }
 
+    /// 文件的内容在盘上从哪里开始（字节）。只有 Linux 上问得到，要文件系统支持（ext4、XFS、Btrfs、NTFS
+    /// 可以，exFAT、FAT 不行）；空文件、还没有定下位置的也说不出。
+    #[cfg(target_os = "linux")]
+    pub fn position(path: &Path) -> Option<u64> {
+        use rustix::ioctl::{Updater, ioctl, opcode};
+        /// 见内核文档 filesystems/fiemap：要问的范围，后面跟着放回答的地方（这里只放一段）。
+        #[repr(C)]
+        #[derive(Default)]
+        struct Request {
+            start: u64,
+            length: u64,
+            flags: u32,
+            mapped: u32,
+            room: u32,
+            reserved: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Extent {
+            logical: u64,
+            physical: u64,
+            length: u64,
+            reserved64: [u64; 2],
+            flags: u32,
+            reserved: [u32; 3],
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Fiemap(Request, Extent);
+        const UNKNOWN: u32 = 2;
+        const FS_IOC_FIEMAP: rustix::ioctl::Opcode = opcode::read_write::<Request>(b'f', 11);
+
+        let file = std::fs::File::open(path).ok()?;
+        let mut map = Fiemap::default();
+        map.0.length = u64::MAX;
+        map.0.room = 1;
+        // SAFETY: 内核读写 `Request` 和它后面 `room` 个 `Extent`，`map` 正好这么大、布局相同。
+        unsafe { ioctl(&file, Updater::<FS_IOC_FIEMAP, Fiemap>::new(&mut map)) }.ok()?;
+        (map.0.mapped > 0 && map.1.flags & UNKNOWN == 0).then_some(map.1.physical)
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn position(_: &Path) -> Option<u64> {
+        None
+    }
+
     /// 目录是不是在网络文件系统里，或者经 FUSE 挂载的目录里（可能是网盘，也可能不是）。只在 Linux
     /// 上分得出，别的系统上算不在。
     #[cfg(target_os = "linux")]
@@ -678,6 +723,14 @@ impl ObjectStore for LocalStore {
 
     fn drop_cache(&self, id: ObjectId) -> bool {
         sys::drop_cache(&self.object_path(id))
+    }
+
+    /// 网络上的不问：多半说不出，白打开一次文件。
+    fn position(&self, id: ObjectId) -> Option<u64> {
+        if self.network {
+            return None;
+        }
+        sys::position(&self.object_path(id))
     }
 
     fn network(&self) -> bool {
@@ -1277,6 +1330,20 @@ mod tests {
             rustix::io::Errno::IO.raw_os_error(),
         ));
         assert!(matches!(e, StorageError::Transient(_)), "{e:?}");
+    }
+
+    /// 说不说得出要看文件系统；说得出的，两个 object 不会在同一个地方，问了也不改变什么。
+    #[test]
+    fn the_position_on_the_disk_is_told_where_the_file_system_can() {
+        let (_dir, s) = fresh();
+        s.put(oid(1), &[1; 9000]).unwrap();
+        s.put(oid(2), &[2; 9000]).unwrap();
+        let (a, b) = (s.position(oid(1)), s.position(oid(2)));
+        assert_eq!(a.is_some(), b.is_some());
+        assert!(a.is_none() || a != b);
+        assert_eq!(s.position(oid(1)), a);
+        assert_eq!(s.position(oid(3)), None);
+        assert_eq!(s.get(oid(1)).unwrap(), [1; 9000]);
     }
 
     #[test]

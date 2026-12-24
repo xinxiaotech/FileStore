@@ -1,4 +1,5 @@
-//! 整批地读副本时的先后：按记下副本的先后，不按随机的 object id；机械硬盘上磁头少来回跑。
+//! 整批地读副本时的先后：按记下副本的先后，不按随机的 object id；检查再把每一小批按驱动说的位置排。
+//! 机械硬盘上磁头少来回跑。
 
 use std::time::Duration;
 
@@ -46,6 +47,32 @@ fn a_check_reads_in_the_order_the_copies_were_recorded() {
     }
     assert_eq!(m.layer.check().unwrap().good, 60);
     assert_eq!(reads(&m, 0), objects);
+    assert_eq!(reads(&m, 1), objects);
+}
+
+/// 驱动说得出在盘上哪里的，每一小批按位置读；说不出的排在这一批最后。批和批之间仍是记下的先后。
+#[test]
+fn a_check_reads_each_batch_in_the_order_it_lies_on_the_disk() {
+    let batch = crate::data::BY_POSITION;
+    let m = Multi::new(2, copies(2));
+    let (_, objects) = written(&m, batch);
+    // 0 号上越早写的越靠后，每十个里有一个说不出；1 号都说不出。
+    let known = |i: usize| i % 10 != 3;
+    for (i, o) in objects.iter().enumerate().filter(|(i, _)| known(*i)) {
+        m.controls[0].set_position(*o, (batch - i) as u64);
+    }
+    for c in &m.controls {
+        c.log_reads();
+    }
+    assert_eq!(m.layer.check().unwrap().good, 2 * batch);
+    // 两个存储位置各一份，所以一批里 0 号的占一半。
+    let mut want = Vec::new();
+    for half in [0..batch / 2, batch / 2..batch] {
+        want.extend(half.clone().rev().filter(|i| known(*i)));
+        want.extend(half.filter(|i| !known(*i)));
+    }
+    let want: Vec<_> = want.into_iter().map(|i| objects[i]).collect();
+    assert_eq!(reads(&m, 0), want);
     assert_eq!(reads(&m, 1), objects);
 }
 
