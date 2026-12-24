@@ -717,7 +717,7 @@ pub struct Status {
 }
 
 pub fn status(meta: &Meta) -> Result<Status, DataError> {
-    let (master, problem) = match keys::master_status(meta) {
+    let (mut master, problem) = match keys::master_status(meta) {
         Ok(m) => (m, None),
         Err(e) => (MasterStatus::default(), Some(e.to_string())),
     };
@@ -725,6 +725,11 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
     let old = old_master_use(meta)?;
     let lost = lost(meta)?;
     let unopened: Vec<KeyId> = lost.iter().flat_map(|l| l.masters.clone()).collect();
+    // 放弃了的，没有什么再要它了，就不再请用户导入。
+    let gone = meta.with(|c| keys::gone(c))?;
+    master
+        .wanted
+        .retain(|id| !gone.contains(id) || unopened.contains(id));
     let (encrypted_snapshots, unchecked) =
         meta.with(|c| Ok((keys::in_use(c)?, crate::unchecked::all_in(c)?)))?;
     let placed = crate::snapshot::all_placed(meta)?;

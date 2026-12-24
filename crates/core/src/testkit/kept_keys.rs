@@ -1314,7 +1314,9 @@ fn a_copy_under_a_lost_master_key_is_rewritten_from_a_good_one() {
     assert!(l.locations[0].count > 0);
     assert_eq!((l.only_count, l.only_bytes), (0, 0));
     settle(&w);
-    assert_eq!(encryption::status(&w.r().meta).unwrap().lost, None);
+    // 什么都不再要丢了的那把，就不再请用户导入它。
+    let s = encryption::status(&w.r().meta).unwrap();
+    assert_eq!((s.lost, s.master.wanted), (None, vec![]));
     w.assert_check_is_clean();
     w.assert_reads(&all);
 }
