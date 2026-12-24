@@ -2595,6 +2595,9 @@ pub(crate) fn drop_waiting_of(
             "删完后，{only} 个文件只剩 {location} 上的副本。它上面的副本不会先核对；在线的副本照样先读出来核对"
         ));
         lines.push(format!(
+            "文件过了宽限期才真的删：到时候 {location} 还离线，也照删；那时别处已经没有副本的记录了（比如移除了 {location}），就不删，重新算作副本"
+        ));
+        lines.push(format!(
             "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force --dry-run 先看会丢失什么"
         ));
         let mut again = format!("maintain drop-waiting {location}");

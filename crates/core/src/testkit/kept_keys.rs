@@ -710,7 +710,7 @@ fn a_key_file_that_does_not_open_is_told_until_it_is_taken_away() {
 }
 
 /// 把盘拿走，或者放回来。
-fn move_away(w: &mut World, name: &str) {
+pub(super) fn move_away(w: &mut World, name: &str) {
     w.stop();
     std::fs::rename(
         w.location_dir(name),
@@ -719,7 +719,7 @@ fn move_away(w: &mut World, name: &str) {
     .unwrap();
 }
 
-fn put_back(w: &mut World, name: &str) {
+pub(super) fn put_back(w: &mut World, name: &str) {
     w.stop();
     std::fs::rename(
         w.location_dir(&format!("{name}.away")),
@@ -762,7 +762,7 @@ fn a_checked_location_takes_no_plain_files_while_another_is_still_awaited() {
 }
 
 /// 一份副本读得出来的 blob 有几个。
-fn readable(w: &World, all: &Files) -> usize {
+pub(super) fn readable(w: &World, all: &Files) -> usize {
     let read = |id| w.r().layer.read_at(id, 0, u64::MAX);
     all.iter()
         .filter(|(id, d)| read(*id).is_ok_and(|got| got == *d))

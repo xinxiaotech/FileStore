@@ -406,7 +406,7 @@ impl DataLayer {
         if !self.still_online(&sure) || !self.still_due(of, view)? {
             return Ok(Removal::Stop);
         }
-        let fate = self.drop_replica(of.object, loc, plan, min, planned, &sure)?;
+        let fate = self.drop_replica(of, loc, plan, min, planned, &sure)?;
         Ok(Removal::Done(fate))
     }
 
@@ -666,13 +666,14 @@ impl DataLayer {
     /// `sure` 是刚才确认完好的几份：在事务里再看它们还算不算数、够不够，不够就先不移除。
     fn drop_replica(
         &self,
-        object: ObjectId,
+        of: &Confirming,
         loc: LocationId,
         plan: &Plan,
         min: &MinCopies,
         view: &[LocationInfo],
         sure: &[Sure],
     ) -> Result<Fate, DataError> {
+        let (object, trust) = (of.object, of.trust);
         let now = ts(self.clock.now());
         let due = ts(self.clock.now().plus(self.options.gc_grace));
         let fate = self.with_notes(|c, notes| {
@@ -693,7 +694,7 @@ impl DataLayer {
                         key,
                         |r| crate::keys::key_at(r, 0),
                     )?;
-                    super::queue_delete(&tx, object, loc, data_key, due)?;
+                    super::queue_delete(&tx, object, loc, data_key, due, trust)?;
                 }
                 Fate::Protect => {
                     tx.execute(

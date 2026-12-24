@@ -182,7 +182,7 @@ impl DataLayer {
 
     /// 把 `loc` 上刚核对通过的文件记成 `object` 的副本，返回记下了没有。object 已经不在、这里已经有
     /// 记录、回收正在删它、存储位置刚移除时不记。这个文件原来登记着待删除的，撤销登记：没有别的好副本，它不多余。
-    fn record_refound(
+    pub(super) fn record_refound(
         &self,
         object: ObjectId,
         loc: LocationId,

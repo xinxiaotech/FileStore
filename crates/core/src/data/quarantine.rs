@@ -389,7 +389,7 @@ impl DataLayer {
                 )?;
                 done.count += 1;
                 if reason_of(reason.as_deref())? == QuarantineReason::Corrupt {
-                    super::queue_delete(&tx, object, loc, data_key, due)?;
+                    super::queue_delete(&tx, object, loc, data_key, due, None)?;
                     done.files += 1;
                     done.bytes += size as u64;
                 }

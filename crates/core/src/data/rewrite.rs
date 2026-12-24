@@ -376,7 +376,7 @@ impl DataLayer {
             if registered == 0 || n == 0 {
                 return Ok(false);
             }
-            super::queue_delete(&tx, object, loc, old, grace)?;
+            super::queue_delete(&tx, object, loc, old, grace, None)?;
             tx.commit()?;
             Ok(true)
         });

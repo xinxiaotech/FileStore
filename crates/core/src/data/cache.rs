@@ -417,7 +417,7 @@ impl DataLayer {
             let Some(data_key) = gone else {
                 return Ok(Evicted::No);
             };
-            super::queue_delete(&tx, of.object, loc, data_key, due)?;
+            super::queue_delete(&tx, of.object, loc, data_key, due, of.trust)?;
             tx.commit()?;
             Ok(Evicted::Yes)
         })?;

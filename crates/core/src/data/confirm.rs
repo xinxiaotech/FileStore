@@ -294,32 +294,54 @@ impl DataLayer {
     /// 之后剩下的，还是淘汰的缓存副本，都是这一条规则。
     ///
     /// 登记它待删除的时候，代替它的那份是好的；之后那块盘可能换回了以前的拷贝，那时还没有新的那份，
-    /// 而元数据库、密钥文件都看不出来。所以：同一个存储位置上换了密钥重写的，总是从设备上读一遍新的；
-    /// 在别的存储位置上的，它那次上线之后核对过的、现在离线的照原来的判断，别的读一遍。
+    /// 而元数据库、密钥文件都看不出来；也可能坏了、被移除了。所以：
     ///
-    /// 都不在、这个文件又是好的：不删它，把该有新的那份的存储位置记成“还没有查过”，整体检查会重新用上
-    /// 它。这个文件自己也坏了的，没有什么可留的。说不准的（读不到、没有密钥）下次再看。
+    /// - 同一个存储位置上换了密钥重写的，总是从设备上读一遍新的；
+    /// - 在别的存储位置上的，在线的从那次上线之后核对过就算数，不然读一遍；离线的和撤销副本时一样，
+    ///   确认有效期之内核对过才算数，用户说了不等它的也算；
+    /// - 离线的都不算数、在线的又没有好的：留着，等它们上线；
+    /// - 都不在、这个文件又是好的：不删它，把该有新的那份的存储位置记成“还没有查过”，整体检查会重新用上
+    ///   它；
+    /// - 别处一份记录也没有、这个文件又是好的：它就是最后一份，又记成副本。
+    ///
+    /// 这个文件自己也坏了的，没有什么可留的。说不准的（读不到、没有密钥）下次再看。
     pub(super) fn still_needed(
         &self,
         object: ObjectId,
         loc: LocationId,
         key: KeyId,
     ) -> Result<bool, DataError> {
-        let (known, mut others, unread) = self.meta.with(|c| {
+        let file = params![object.0.as_slice(), loc.0.as_slice(), key.0.as_slice()];
+        let (known, trusted, unread, taken) = self.meta.with(|c| {
+            // 没有 slice 用它的，就是不用了。
             let known: Option<(i64, u32)> = c
-                .prepare_cached("SELECT stored_size, checksum FROM object WHERE object_id=?1")?
+                .prepare_cached(
+                    "SELECT stored_size, checksum FROM object o WHERE object_id=?1
+                       AND EXISTS (SELECT 1 FROM slice s WHERE s.object_id=o.object_id)",
+                )?
                 .query_row([object.0.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
+            let trusted: Option<Vec<u8>> = c
+                .prepare_cached(
+                    "SELECT trusted FROM gc_queue
+                     WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                )?
+                .query_row(file, |r| r.get(0))
+                .optional()?
+                .flatten();
             let marked = crate::unchecked::all_in(c)?;
             let unread: BTreeSet<LocationId> = marked.iter().map(|u| u.location).collect();
-            Ok((known, super::replica_locations(c, object)?, unread))
+            let taken = super::replicas_of(c, object)?.quarantined.contains(&loc);
+            Ok((known, trusted, unread, taken))
         })?;
-        // object 不用了；或者这个文件就是记着的那份副本，回收自己会看到。
-        let Some((size, checksum)) = known
-            .filter(|_| !others.iter().any(|r| (r.loc, r.key) == (loc, key)) && !others.is_empty())
-        else {
+        let Some((size, checksum)) = known else {
             return Ok(false);
         };
+        let mut others = self.replicas_with_recent(object, self.clock.now())?.counted;
+        // 这个文件就是记着的那份副本，回收自己会看到。
+        if others.iter().any(|r| (r.loc, r.key) == (loc, key)) {
+            return Ok(false);
+        }
         // 好不好；说不准时没有。
         let good = |loc, key| match self.copy_at(loc, key).map_err(CopyError::from) {
             Ok(c) => match c.get_from_device(object) {
@@ -329,24 +351,41 @@ impl DataLayer {
             },
             Err(_) => None,
         };
-        let here = others.iter().any(|r| r.loc == loc);
-        let mut itself = None;
-        if here {
+        if others.is_empty() {
+            // 这里还有同一个 object 被隔离的一份：一个存储位置只记得下一份，等那份处理掉。
+            if taken {
+                return Ok(true);
+            }
+            return Ok(match good(loc, key) {
+                Some(false) => false,
+                None => true,
+                Some(true) => {
+                    self.unclaim(object, loc, key)?;
+                    self.record_refound(object, loc, key, size as u64, checksum)?;
+                    true
+                }
+            });
+        }
+        let view = self.view();
+        if others.iter().any(|r| r.loc == loc) {
             others.retain(|r| r.loc == loc);
         } else {
-            let view = self.view();
-            for r in &others {
+            for r in others.iter().filter(|r| !r.held) {
                 let relied = match available(&view, r.loc) {
                     true => self.verified_since_online(object, r.loc)?,
-                    false => !unread.contains(&r.loc),
+                    false => {
+                        trusted.as_deref() == Some(r.loc.0.as_slice())
+                            || (r.recent && !unread.contains(&r.loc))
+                    }
                 };
-                if relied && !r.held {
+                if relied {
                     return Ok(false);
                 }
             }
-            itself = good(loc, key);
-            if itself == Some(false) {
-                return Ok(false);
+            // 离线的都不算数，不用去读；只有离线的，就等它们上线。
+            others.retain(|r| available(&view, r.loc));
+            if others.is_empty() {
+                return Ok(true);
             }
         }
         others.sort_by_key(|r| self.over_network(r.loc));
@@ -358,15 +397,12 @@ impl DataLayer {
                     return Ok(false);
                 }
                 Some(false) => gone.push(r.loc),
-                None => return Ok(true),
+                None => {}
             }
         }
-        if here {
-            itself = good(loc, key);
-        }
-        match itself {
-            None => return Ok(true),
+        match good(loc, key) {
             Some(false) => return Ok(false),
+            None => return Ok(true),
             Some(true) => {}
         }
         self.meta.with(|c| {
@@ -374,15 +410,24 @@ impl DataLayer {
             for l in gone {
                 crate::unchecked::mark(&tx, l)?;
             }
-            // 以前认领过、没有删成的，也重新算能用。
-            tx.execute(
-                "UPDATE gc_queue SET claimed=0 WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
-                params![object.0.as_slice(), loc.0.as_slice(), key.0.as_slice()],
-            )?;
             tx.commit()?;
             Ok(())
         })?;
+        self.unclaim(object, loc, key)?;
         Ok(true)
+    }
+
+    /// 要删的文件还有用：以前认领过、没有删成的，也重新算能用。用户说过不等哪个存储位置的，也不再算：
+    /// 那时以为那里有一份好的。
+    fn unclaim(&self, object: ObjectId, loc: LocationId, key: KeyId) -> Result<(), DataError> {
+        self.meta.with(|c| {
+            c.execute(
+                "UPDATE gc_queue SET claimed=0, trusted=NULL
+                 WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                params![object.0.as_slice(), loc.0.as_slice(), key.0.as_slice()],
+            )?;
+            Ok(())
+        })
     }
 
     /// `loc` 上那份在它最近一次上线之后从设备上读出来核对过。

@@ -2363,23 +2363,27 @@ fn file_size(tx: &Connection, object: ObjectId, key: KeyId) -> Result<Option<i64
     Ok(stored.map(|n| n + key.copy_overhead() as i64))
 }
 
-/// 一个不再是副本的文件：登记成到 `due` 就删。object 的记录可能随后就没有了，所以这时记下大小。
+/// 一个不再是副本的文件：登记成到 `due` 就删。object 的记录可能随后就没有了，所以这时记下大小。`trusted` 是
+/// 用户说了不等的存储位置：到时候它还离线，上面的那份照样算数。
 fn queue_delete(
     tx: &Connection,
     object: ObjectId,
     loc: LocationId,
     key: KeyId,
     due: i64,
+    trusted: Option<LocationId>,
 ) -> Result<(), DataError> {
     tx.execute(
-        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size)
-         VALUES(?1, ?2, ?3, 0, ?4, ?5)",
+        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size,
+                                         trusted)
+         VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
         params![
             object.0.as_slice(),
             loc.0.as_slice(),
             due,
             key.0.as_slice(),
-            file_size(tx, object, key)?
+            file_size(tx, object, key)?,
+            trusted.as_ref().map(|l| l.0.as_slice())
         ],
     )?;
     Ok(())

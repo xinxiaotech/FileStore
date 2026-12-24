@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS param(
@@ -220,6 +220,7 @@ CREATE TABLE IF NOT EXISTS gc_queue(
     lease INTEGER NOT NULL DEFAULT 0,
     key_id BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
     file_size INTEGER,
+    trusted BLOB,
     PRIMARY KEY(object_id, location_id, key_id)
 );
 CREATE TABLE IF NOT EXISTS task_record(
@@ -434,6 +435,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), DataError> {
                 tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
+    }
+    // 版本 26：待删除表记下用户说了不等哪个存储位置（`trusted`）。已有的不知道，照没有说过算。
+    if (1..26).contains(&from)
+        && has_table(&tx, "gc_queue")?
+        && !has_column(&tx, "gc_queue", "trusted")?
+    {
+        tx.execute_batch("ALTER TABLE gc_queue ADD COLUMN trusted BLOB")?;
     }
     // 版本 12：文件标签（`file_tag`）、起了名字的副本要求、绑定和文件系统级设置的表。
     // 原来存在 `param` 里的全局策略变成文件系统级设置：预期位置、读缓存、写缓存改成引用
@@ -1892,6 +1900,32 @@ mod version_tests {
     }
 
     /// 版本 24 刚有时建的库没有文件大小一列，密钥也没有泄露没有的记号：补上，记录都在。
+    #[test]
+    fn a_version_25_database_remembers_whom_the_user_did_not_wait_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        drop(Meta::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE gc_queue DROP COLUMN trusted;
+                 INSERT INTO gc_queue(object_id, location_id, due_at) VALUES(x'01', x'02', 5);
+                 PRAGMA user_version=25;",
+            )
+            .unwrap();
+        let row: (i64, Option<Vec<u8>>) = Meta::open(&path)
+            .unwrap()
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT due_at, trusted FROM gc_queue", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(row, (5, None));
+    }
+
     #[test]
     fn an_early_version_24_database_gets_the_columns_it_lacks() {
         let dir = tempfile::tempdir().unwrap();

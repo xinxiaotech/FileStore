@@ -451,7 +451,7 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
                                          AND r.location_id=gc_queue.location_id)",
             [],
         )?;
-        tx.execute("UPDATE gc_queue SET lease=0, claimed=0", [])?;
+        tx.execute("UPDATE gc_queue SET lease=0, claimed=0, trusted=NULL", [])?;
         // 每个存储位置都要查过才说得准：解除保护不去掉这个（见 [`crate::unchecked`]）。
         for loc in crate::locations::ids(&tx)? {
             crate::unchecked::mark(&tx, loc)?;

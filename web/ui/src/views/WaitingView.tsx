@@ -113,7 +113,7 @@ export function DropWaitingDialog(p: { w: WaitingAt; busy?: boolean; error?: str
             : <Note kind="info">{`删完后，没有文件只剩“${location}”上的副本。`}</Note>}
         </div>
       )}
-      <span className="muted">只删现在列出的这一批，之后新出现的照常等。</span>
+      <span className="muted">{`只删现在列出的这一批，之后新出现的照常等。文件过了宽限期才真的删：到时候“${location}”还离线，也照删；那时别处已经没有副本的记录了（比如移除了“${location}”），就不删，重新算作副本。`}</span>
       <span>{`“${location}”已经坏了、找不回来的话，不要在这里删，应当移除它：`}<button type="button" className="btn small" onClick={p.onForceRemove}>去移除它</button></span>
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
