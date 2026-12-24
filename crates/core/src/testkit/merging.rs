@@ -15,8 +15,8 @@ use crate::encryption;
 use crate::keys;
 use crate::locations;
 use crate::placement::{
-    CacheRequirement, DesiredState, Locations as _, MinCopies, Policy, ReplicaRequirementClause,
-    Selector,
+    CacheRequirement, DesiredState, LocationInfo, Locations as _, MinCopies, Policy,
+    ReplicaRequirementClause, Selector,
 };
 use crate::storage::{
     Config, Driver as _, LocationId, MergeUrgency, ObjectId, ObjectStore, TunedDriver, Tuning,
@@ -844,10 +844,17 @@ fn run(ops: &[Op]) {
                 let id = model.get(&f).map_or_else(|| l.create().unwrap(), |x| x.0);
                 l.write_at(id, 0, &data).unwrap();
                 // 可能没有能写的存储位置：没有提交的留在内存里，这里不再管它。
-                if l.flush(id).is_err() {
-                    if w.r().live.locations().iter().any(|l| l.writable()) {
-                        panic!("有能写的，却没有写成");
-                    }
+                if let Err(e) = l.flush(id) {
+                    // 写下去不会触到保留空间的才算能写；对象自己的开销留得宽一点。
+                    let need = data.len() as u64 + 2000;
+                    let takes = |l: &LocationInfo| {
+                        l.writable() && l.free.is_none_or(|f| f > l.reserve + need)
+                    };
+                    let all = w.r().live.locations();
+                    assert!(
+                        !all.iter().any(takes),
+                        "有能写的，却没有写成：{e:?} {all:?}"
+                    );
                     l.delete(id).unwrap();
                     model.remove(&f);
                     continue;

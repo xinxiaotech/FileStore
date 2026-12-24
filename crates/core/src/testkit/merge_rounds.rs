@@ -292,6 +292,8 @@ fn a_merge_that_gained_nothing_is_not_repeated_while_nothing_changes() {
         let ctl = r.shim.of("s");
         ctl.step.store(1000, Ordering::Relaxed);
         *ctl.fails.lock().unwrap() = Some((3000, fails));
+        // 真的盘上，别的测试也在写、在删。
+        *ctl.capacity.lock().unwrap() = Some(1 << 30);
         for _ in 0..200 {
             r.round(Duration::from_secs(7200));
         }
